@@ -85,6 +85,21 @@ class QnnContext {
   virtual executorch::runtime::Error AfterConfigure() {
     return executorch::runtime::Error::Ok;
   };
+  virtual QnnExecuTorchContextBinary PrepareContextBinary(
+      const QnnExecuTorchContextBinary& blob) {
+    return blob;
+  };
+
+  // Releases resources associated with the QNN context.
+  //
+  // In the normal workflow, qnn_context_free is invoked by the
+  // QnnContext's destructor. This method is provided for derived
+  // classes that require resource cleanup tasks to be performed
+  // after qnn_context_free.
+  //
+  // Derived classes must ensure that the cleanup sequence remains
+  // valid and that all lifetime dependencies are properly handled.
+  executorch::runtime::Error Reset();
 
  private:
   void WriteHeapProfile();

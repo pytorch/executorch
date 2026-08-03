@@ -146,6 +146,10 @@ Result<DelegateHandle*> QnnExecuTorchBackend::init(
   // This backend does not need its processed data after Init.
   processed->Free();
 #endif
+  // TODO: When __hexagon__ is defined and the initialized context uses an
+  // independent binary copy, such as LPAI TCM, keep the TCM buffer persistent
+  // for the context lifetime and release the original DDR buffer via
+  // processed->Free() once it is no longer referenced by the context.
 
   return cached_handle;
 }
@@ -304,6 +308,21 @@ executorch::runtime::Error QnnExecuTorchBackend::set_option(
         qnn_runtime_lpai_core_selection_.value = *val;
         qnn_runtime_lpai_core_selection_.is_set = true;
       }
+    } else if (strcmp(option.key, QNN_RUNTIME_LPAI_MEM_TYPE) == 0) {
+      if (auto* val = std::get_if<int>(&option.value)) {
+        qnn_runtime_lpai_mem_type_.value = *val;
+        qnn_runtime_lpai_mem_type_.is_set = true;
+      }
+    } else if (strcmp(option.key, QNN_RUNTIME_LPAI_START_ADDR_ALIGNMENT) == 0) {
+      if (auto* val = std::get_if<int>(&option.value)) {
+        qnn_runtime_lpai_start_addr_alignment_.value = *val;
+        qnn_runtime_lpai_start_addr_alignment_.is_set = true;
+      }
+    } else if (strcmp(option.key, QNN_RUNTIME_LPAI_SIZE_ALIGNMENT) == 0) {
+      if (auto* val = std::get_if<int>(&option.value)) {
+        qnn_runtime_lpai_size_alignment_.value = *val;
+        qnn_runtime_lpai_size_alignment_.is_set = true;
+      }
     } else if (strcmp(option.key, QNN_RUNTIME_HEAP_PROFILING_PATH) == 0) {
       if (auto* val =
               std::get_if<std::array<char, runtime::kMaxOptionValueLength>>(
@@ -370,6 +389,19 @@ executorch::runtime::Error QnnExecuTorchBackend::get_option(
         strcmp(backend_options[i].key, QNN_RUNTIME_LPAI_CORE_SELECTION) == 0 &&
         qnn_runtime_lpai_core_selection_.is_set) {
       backend_options[i].value = qnn_runtime_lpai_core_selection_.value;
+    } else if (
+        strcmp(backend_options[i].key, QNN_RUNTIME_LPAI_MEM_TYPE) == 0 &&
+        qnn_runtime_lpai_mem_type_.is_set) {
+      backend_options[i].value = qnn_runtime_lpai_mem_type_.value;
+    } else if (
+        strcmp(backend_options[i].key, QNN_RUNTIME_LPAI_START_ADDR_ALIGNMENT) ==
+            0 &&
+        qnn_runtime_lpai_start_addr_alignment_.is_set) {
+      backend_options[i].value = qnn_runtime_lpai_start_addr_alignment_.value;
+    } else if (
+        strcmp(backend_options[i].key, QNN_RUNTIME_LPAI_SIZE_ALIGNMENT) == 0 &&
+        qnn_runtime_lpai_size_alignment_.is_set) {
+      backend_options[i].value = qnn_runtime_lpai_size_alignment_.value;
     } else if (
         strcmp(backend_options[i].key, QNN_RUNTIME_HEAP_PROFILING_PATH) == 0 &&
         qnn_runtime_heap_profiling_path_.is_set) {

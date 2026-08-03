@@ -110,7 +110,7 @@ Error QnnBackend::Configure(
     BackendRegisterOpPackage(op_package_options->op_package_infos());
   }
 
-  return Error::Ok;
+  return AfterConfigure();
 }
 
 Error QnnBackend::VerifyQNNSDKVersion() {

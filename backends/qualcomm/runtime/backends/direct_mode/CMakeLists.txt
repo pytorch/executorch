@@ -55,3 +55,7 @@ target_link_libraries(
     ${HEXAGON_TOOLS_ROOT}/Tools/target/hexagon/lib/${CDSP_VERSION}/G0/pic/libc++abi.so.1
 )
 target_compile_options(qnn_executorch_skel PRIVATE "-fvisibility=default")
+
+if(DSP_TYPE STREQUAL "0")
+  target_compile_definitions(qnn_executorch_skel PRIVATE QNN_LPAI_DIRECT_MODE)
+endif()

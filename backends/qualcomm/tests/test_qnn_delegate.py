@@ -8914,6 +8914,63 @@ class TestQNNQuantizedUtils(TestQNN):
         )
         TestQNN.profile_level = 0
 
+    # This test suite is only included in TestQNNQuantizedUtils, as LPAI does not support floating point
+    def test_qnn_backend_runtime_option_lpai_mem_type(self):
+        if self.enable_x86_64:
+            self.skipTest("lpai_mem_type is not exercised by the x86_64 simulator.")
+        if not self.direct_build_folder:
+            self.skipTest(
+                "lpai_mem_type requires ADSP direct mode; "
+                "please provide --direct_build_folder"
+            )
+        is_lpai = (
+            get_backend_type(self.backend) == QnnExecuTorchBackendType.kLpaiBackend
+        )
+        captured = {}
+
+        def output_callback(log_msg):
+            captured["stdout"] = log_msg
+
+        for name, mem_type, expected_error in [
+            ("ddr", 1, None),
+            ("tcm", 3, None),
+            (
+                "rejected_on_non_adsp",
+                1,
+                "is only supported on ADSP (domain_id 0)",
+            ),
+            ("llc_rejected", 2, "qnn_executorch_load failed"),
+        ]:
+            with self.subTest(name=name, mem_type=mem_type):
+                if name == "rejected_on_non_adsp":
+                    if is_lpai:
+                        self.skipTest(
+                            f"The test {name} needs a non-LPAI backend, e.g. HTP."
+                        )
+                elif not is_lpai:
+                    self.skipTest("lpai_mem_type is only valid on the LPAI backend.")
+
+                module = Sigmoid()  # noqa: F405
+                sample_input = (torch.randn(1, 32, 28, 28),)
+                module = self.get_qdq_module(module, sample_input)
+                runtime_commands = f" --lpai_mem_type {mem_type}"
+                if expected_error is None:
+                    self.lower_module_and_test_output(
+                        module,
+                        sample_input,
+                        extra_cmds=runtime_commands,
+                    )
+                else:
+                    captured.clear()
+                    with self.assertRaises(RuntimeError):
+                        self.lower_module_and_test_output(
+                            module,
+                            sample_input,
+                            extra_cmds=runtime_commands,
+                            output_callback=output_callback,
+                        )
+                    self.assertIn(expected_error, captured.get("stdout", ""))
+
     def test_qnn_backend_shared_buffer(self):
         TestQNN.shared_buffer = True
         backend_options = generate_htp_compiler_spec(

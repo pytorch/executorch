@@ -13,7 +13,7 @@ namespace backends {
 namespace qnn {
 
 std::vector<QnnContext_CustomConfig_t>
-LpaiContextCustomConfig::CreateContextCustomConfig() {
+LpaiContextCustomConfig::CreateContextCustomConfig(QnnLpaiMem_MemType_t) {
   return {};
 }
 

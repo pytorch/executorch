@@ -20,6 +20,9 @@ interface qnn_executorch : remote_handle64 {
 
    //TODO: Support loading multiple methods since qnn_executorch_imp.cpp only use pte_path as key
    long load(in string pte_path, in long method_index);
+   // Same as load(), but additionally overrides QnnExecuTorchLpaiMemType
+   // (see qc_compiler_spec.fbs) set during AOT.
+   long load_with_lpai_mem_type(in string pte_path, in long method_index, in long lpai_mem_type);
    long execute_all(in string pte_path, in string input_list_path, in string output_folder_path, rout long num_inferences_performed, rout double total_execute_interval, rout double total_read_file_interval, rout double total_save_file_interval);
    long unload(in string pte_path);
 

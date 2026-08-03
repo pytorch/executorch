@@ -76,7 +76,7 @@ def test_output_callback_receives_stdout_after_success():
     assert callback_output == ["command output"]
 
 
-def test_output_callback_is_not_called_on_failure():
+def test_output_callback_receives_stdout_before_failure():
     completed = subprocess.CompletedProcess([], 1, stdout="command output")
     with patch(
         "executorch.backends.qualcomm.export_utils.subprocess.run",
@@ -86,7 +86,7 @@ def test_output_callback_is_not_called_on_failure():
         with pytest.raises(RuntimeError, match="device command failed"):
             ADB("device-id").run("false", callback_output.append)
 
-    assert callback_output == []
+    assert callback_output == ["command output"]
 
 
 def test_windows_bridge_commands_pass_paths_as_parameters():
