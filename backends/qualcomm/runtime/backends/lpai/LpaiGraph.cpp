@@ -6,7 +6,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-#include <executorch/backends/qualcomm/runtime/QnnBackendOptions.h>
+#include <executorch/backends/qualcomm/runtime/backends/QnnAlignment.h>
 #include <executorch/backends/qualcomm/runtime/backends/lpai/LpaiGraph.h>
 
 namespace executorch {
@@ -47,23 +47,53 @@ Error LpaiGraph::AfterRetrieveGraph(const std::string& graph_name) {
     return Error::Internal;
   }
 
-  scratch_buf_.resize(scratch_size);
+  // The graph inherits the runtime memory type same as LpaiContext to
+  // ensure consistent memory allocation behavior.
+  QnnLpaiMem_MemType_t mem_type = lpai_mem_manager_->GetMemType();
+  QNN_EXECUTORCH_LOG_INFO(
+      "Configure scratch and persistent memory type to %d", mem_type);
+
+  void* scratch_buf = lpai_mem_manager_->AllocateLpaiBuffer(scratch_size);
+  if (scratch_buf == nullptr) {
+    QNN_EXECUTORCH_LOG_ERROR(
+        "Failed to allocate %u bytes of Lpai graph scratch memory from memory type %d",
+        scratch_size,
+        mem_type);
+    return Error::Internal;
+  }
+  QNN_EXECUTORCH_LOG_INFO(
+      "Allocate %u bytes of Lpai graph scratch memory from memory type %d",
+      scratch_size,
+      mem_type);
+
   p_custom_config = AllocGraphCustomConfig();
   p_custom_config->option = QNN_LPAI_GRAPH_SET_CFG_SCRATCH_MEM;
   auto p_scratch_config = AllocMem();
-  p_scratch_config->memType = QNN_LPAI_MEM_TYPE_DDR;
-  p_scratch_config->size = scratch_size;
-  p_scratch_config->addr = scratch_buf_.data();
+  p_scratch_config->memType = mem_type;
+  p_scratch_config->size = GetRoundedSize(scratch_size);
+  p_scratch_config->addr = AlignStartAddress(scratch_buf);
   p_custom_config->config = p_scratch_config;
   graph_custom_config.push_back(p_custom_config);
 
-  persistent_buf_.resize(persistent_size);
+  void* persistent_buf = lpai_mem_manager_->AllocateLpaiBuffer(persistent_size);
+  if (persistent_buf == nullptr) {
+    QNN_EXECUTORCH_LOG_ERROR(
+        "Failed to allocate %u bytes of Lpai graph persistent memory from memory type %d",
+        persistent_size,
+        mem_type);
+    return Error::Internal;
+  }
+  QNN_EXECUTORCH_LOG_INFO(
+      "Allocate %u bytes of Lpai graph persistent memory from memory type %d",
+      persistent_size,
+      mem_type);
+
   p_custom_config = AllocGraphCustomConfig();
   p_custom_config->option = QNN_LPAI_GRAPH_SET_CFG_PERSISTENT_MEM_DEFAULT;
   auto p_persistent_config = AllocMem();
-  p_persistent_config->memType = QNN_LPAI_MEM_TYPE_DDR;
-  p_persistent_config->size = persistent_size;
-  p_persistent_config->addr = persistent_buf_.data();
+  p_persistent_config->memType = mem_type;
+  p_persistent_config->size = GetRoundedSize(persistent_size);
+  p_persistent_config->addr = AlignStartAddress(persistent_buf);
   p_custom_config->config = p_persistent_config;
   graph_custom_config.push_back(p_custom_config);
 #endif

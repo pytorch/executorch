@@ -19,6 +19,15 @@ def test_logging(request, kwargs):
     Logging.test(request, kwargs)  # noqa: F405
 
 
+# LpaiMemType is LPAI-specific (lpai_mem_type runtime option)
+@pytest.mark.skip(reason="LpaiMemType is LPAI-specific; not applicable to GPU backend")
+@pytest.mark.parametrize(
+    "kwargs", [pytest.param({"expected": nullcontext()}, id="e2e")]
+)
+def test_lpai_mem_type(request, kwargs):
+    LpaiMemType.test(request, kwargs)  # noqa: F405
+
+
 @pytest.mark.skip(reason="multiple graphs is not supported with online-prepare")
 @pytest.mark.parametrize(
     "kwargs", [pytest.param({"expected": nullcontext()}, id="e2e")]
