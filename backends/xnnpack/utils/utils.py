@@ -78,6 +78,15 @@ def is_dtype_cast(node: torch.fx.Node) -> bool:
     )
 
 
+def is_identity_to_copy(node: torch.fx.Node) -> bool:
+    return (
+        node.target == exir_ops.edge.aten._to_copy.default
+        and not is_dtype_cast(node)
+        and get_input_node(node, 0).meta["val"].dim_order()
+        == node.meta["val"].dim_order()
+    )
+
+
 def normalize_mean_dims(mean_dims: Sequence[int] | int | None, rank: int) -> List[int]:
     """Return mean dims as non-negative indices for the given rank."""
     if rank <= 0:
