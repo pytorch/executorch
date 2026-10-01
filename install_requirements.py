@@ -20,9 +20,12 @@ from install_utils import (
 )
 
 # Loaded by path because setup.py executes this file without the project directory on sys.path.
-TORCH_VERSION = runpy.run_path(
+_TORCH_PIN = runpy.run_path(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "torch_pin.py")
-)["TORCH_VERSION"]
+)
+TORCH_VERSION = _TORCH_PIN["TORCH_VERSION"]
+TORCHVISION_VERSION = _TORCH_PIN["TORCHVISION_VERSION"]
+TORCHAUDIO_VERSION = _TORCH_PIN["TORCHAUDIO_VERSION"]
 
 # The pip repository that hosts nightly torch packages.
 # This will be dynamically set based on CUDA availability and CUDA backend enabled/disabled.
