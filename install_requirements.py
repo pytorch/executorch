@@ -26,6 +26,7 @@ _TORCH_PIN = runpy.run_path(
 TORCH_VERSION = _TORCH_PIN["TORCH_VERSION"]
 TORCHVISION_VERSION = _TORCH_PIN["TORCHVISION_VERSION"]
 TORCHAUDIO_VERSION = _TORCH_PIN["TORCHAUDIO_VERSION"]
+RELEASE_WHEEL = _TORCH_PIN["RELEASE_WHEEL"]
 
 # The pip repository that hosts nightly torch packages.
 # This will be dynamically set based on CUDA availability and CUDA backend enabled/disabled.
