@@ -83,6 +83,9 @@ executorch_cuda_arch_list() {
       ;;
   esac
   # The value arrives as cu132, while some callers pass 13.2 instead.
+  if ! train="$(executorch_cuda_variant)"; then
+    return 64
+  fi
   train="${train#cu}"
 
   case "${machine}" in

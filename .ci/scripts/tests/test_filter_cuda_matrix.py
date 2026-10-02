@@ -286,7 +286,17 @@ class TestPublishedSets(unittest.TestCase):
     """
 
     def test_published_cuda_versions(self):
-        self.assertEqual(FILTER.SUPPORTED_CUDA_VERSIONS, ["cu132", "cu134"])
+        expected = {"cu132", "cu134"}
+        self.assertEqual(set(FILTER.RELEASE_CUDA_CANDIDATES), expected)
+        self.assertLessEqual(
+            set(FILTER.SUPPORTED_CUDA_VERSIONS),
+            set(FILTER.RELEASE_CUDA_CANDIDATES),
+        )
+        if RELEASE_WHEEL:
+            self.assertTrue(FILTER.SUPPORTED_CUDA_VERSIONS)
+            self.assertLessEqual(set(FILTER.SUPPORTED_CUDA_VERSIONS), expected)
+        else:
+            self.assertEqual(set(FILTER.SUPPORTED_CUDA_VERSIONS), expected)
 
     def test_published_cuda_versions_are_documented(self):
         # The install table on the getting started page is the only place a user is told
