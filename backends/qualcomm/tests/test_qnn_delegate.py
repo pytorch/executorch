@@ -769,6 +769,30 @@ class TestQNNFloatingPointOperator(TestQNN):
                         index += 1
                         self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_conv_transpose2d_batch_norm(self):
+        cases = (
+            (8, 8, 1, True),
+            (4, 8, 1, True),
+            (8, 4, 1, False),
+            (8, 12, 2, True),
+        )
+        for in_channels, out_channels, groups, bias in cases:
+            with self.subTest(
+                in_channels=in_channels,
+                out_channels=out_channels,
+                groups=groups,
+                bias=bias,
+            ):
+                module = ConvTranspose2dBatchNorm(  # noqa: F405
+                    in_channels=in_channels,
+                    out_channels=out_channels,
+                    groups=groups,
+                    bias=bias,
+                )
+                sample_input = (torch.randn(1, in_channels, 8, 8),)
+                self.lower_module_and_test_output(module, sample_input)
+                self.assert_batch_norm_folded(module, sample_input)
+
     def test_qnn_backend_conv_transpose3d(self):
         modules = [
             ConvTranspose3dSingle(),  # noqa: F405

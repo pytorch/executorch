@@ -4266,12 +4266,9 @@ class FuseBatchNormWithConv:
             return self.bn2(self.pw(x))
 
     class _ConvTranspose2dBn(torch.nn.Module):
-        """A transposed conv must NOT be folded: its weight is
-        [in, out/groups, *kernel], so scaling dim 0 hits the wrong axis."""
-
-        def __init__(self, cin=4, cout=8):
+        def __init__(self, cin=4, cout=8, groups=1, bias=True):
             super().__init__()
-            self.conv = torch.nn.ConvTranspose2d(cin, cout, 3)
+            self.conv = torch.nn.ConvTranspose2d(cin, cout, 3, groups=groups, bias=bias)
             self.bn = torch.nn.BatchNorm2d(cout)
             self.eval()
 
@@ -4298,8 +4295,10 @@ class FuseBatchNormWithConv:
     def _seed_batch_norms(module: torch.nn.Module) -> torch.nn.Module:
         """Small running variances give the large BatchNorm scales that hurt
         HTP fp16; folding them away is the point of the pass."""
-        for m in module.modules():
-            if isinstance(m, torch.nn.modules.batchnorm._BatchNorm):
+        with torch.no_grad():
+            for m in module.modules():
+                if not isinstance(m, torch.nn.modules.batchnorm._BatchNorm):
+                    continue
                 m.running_mean.uniform_(-2, 2)
                 m.running_var.uniform_(1e-3, 1e-2)
         return module
@@ -4348,22 +4347,45 @@ class FuseBatchNormWithConv:
                 assertions.assert_no_target(gm, FuseBatchNormWithConv._BN_OPS)
                 assertions.assert_target_count(gm, conv, conv_count)
 
-        # Folding a transposed conv would scale the wrong weight axis, so the
-        # pass has to leave its BatchNorm standing.
-        with subtests.test(msg="conv_transpose2d_bn_is_skipped"):
-            module = FuseBatchNormWithConv._seed_batch_norms(
-                FuseBatchNormWithConv._ConvTranspose2dBn()
-            )
-            gm = pass_pipeline.lower_edge_ep(
-                module=module,
-                sample_input=(torch.randn(1, 4, 8, 8),),
-                target_pass=target_pass,
-                backend_type=backend_type,
-                compile_spec=compile_spec,
-                quantizer=quantizer,
-            ).graph_module
-            assertions.assert_target_count(gm, conv, 1)
-            assertions.assert_target_count(gm, FuseBatchNormWithConv._BN_OPS, 1)
+    @staticmethod
+    @unpack_pass_fixtures
+    def test_transposed(
+        subtests,
+        quantizer,
+        compile_spec,
+        backend_type: QnnExecuTorchBackendType,
+        assertions: Assertions,
+        pass_pipeline: PassPipeline,
+    ):
+        target_pass = FuseBatchNormWithConvQnn
+        conv = exir_ops.edge.aten.convolution.default
+        transpose_cases = (
+            ("conv_transpose2d_bn_equal_channels", 8, 8, 1, True),
+            ("conv_transpose2d_bn_unequal_channels", 4, 8, 1, True),
+            ("conv_transpose2d_bn_no_bias", 8, 4, 1, False),
+            ("grouped_conv_transpose2d_bn", 8, 12, 2, True),
+        )
+        for msg, cin, cout, groups, bias in transpose_cases:
+            with subtests.test(msg=msg):
+                sample_input = (torch.randn(1, cin, 8, 8),)
+                module = FuseBatchNormWithConv._seed_batch_norms(
+                    FuseBatchNormWithConv._ConvTranspose2dBn(
+                        cin=cin, cout=cout, groups=groups, bias=bias
+                    )
+                )
+                expected = module(*sample_input)
+                edge_ep = pass_pipeline.lower_edge_ep(
+                    module=module,
+                    sample_input=sample_input,
+                    target_pass=target_pass,
+                    backend_type=backend_type,
+                    compile_spec=compile_spec,
+                    quantizer=quantizer,
+                )
+                gm = edge_ep.graph_module
+                assertions.assert_no_target(gm, FuseBatchNormWithConv._BN_OPS)
+                assertions.assert_target_count(gm, conv, 1)
+                torch.testing.assert_close(edge_ep.module()(*sample_input), expected)
 
 
 class FuseConsecutiveCast:
