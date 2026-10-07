@@ -18,5 +18,4 @@ ROCM_PYTORCH_VERSION = "2.14.0"
 # filtering needed for a particular release.
 CUDA_WHEEL_VERSIONS = ["cu132", "cu134"]
 
-TORCH_VERSION, NIGHTLY_VERSION = PYTORCH_VERSION.split(".", 3)[0:3], PYTORCH_VERSION.rsplit(".", 1)[-1]
-TORCH_VERSION = ".".join(TORCH_VERSION)
+TORCH_VERSION, NIGHTLY_VERSION = PYTORCH_VERSION.rsplit(".", 1)

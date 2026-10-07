@@ -90,7 +90,6 @@ HF_MODEL="$2"
 QUANT_NAME="${3:-non-quantized}"
 OUTPUT_DIR="${4:-.}"
 MODE="${5:-}"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 run_python_module() {
   if [ "$DEVICE" = "metal" ]; then
@@ -827,7 +826,10 @@ elif [ "$DEVICE" = "metal" ]; then
 fi
 
 if [ "$DEVICE" = "metal" ]; then
-  run_python_module "${SCRIPT_DIR}/export_optimum_executorch.py" \
+  # Use the same registered command path as the optimum-cli executable. The
+  # optimum.exporters.executorch module has a stale standalone parser that is
+  # missing arguments expected by its entry point (for example cache_dir).
+  run_python_module optimum.commands.optimum_cli export executorch \
       --model "$HF_MODEL" \
       --task "$TASK" \
       --recipe "$DEVICE" \
