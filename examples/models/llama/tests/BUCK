@@ -168,6 +168,7 @@ fbcode_target(_kind = python_unittest,
         "//executorch/examples/models/llama:export_library",
         "//executorch/examples/models/llama:llama_transformer",
         "//executorch/extension/pybindings:portable_lib",
+        "//executorch/runtime:runtime",
     ],
 )
 
