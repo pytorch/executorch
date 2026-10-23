@@ -7,6 +7,9 @@ from typing import Callable, final, List, Mapping, Optional, Sequence, Tuple
 
 import torch
 
+from executorch.backends.arm.operator_support.convolution_support import (
+    VgfDepthwiseConv1dSupported,
+)
 from executorch.backends.arm.operator_support.tosa_supported_operators import (
     CheckResolvedTensorShapes,
     tosa_support_factory,
@@ -76,6 +79,7 @@ class VgfPartitioner(TOSAPartitioner):
         reporter: WhyNoPartitionReporter,
     ) -> OperatorSupportBase:
         additional_checks = list(self.additional_checks or ())
+        additional_checks.append(VgfDepthwiseConv1dSupported(reporter))
         additional_checks.append(
             CheckResolvedTensorShapes(
                 reporter,
