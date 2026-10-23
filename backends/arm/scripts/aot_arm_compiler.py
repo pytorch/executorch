@@ -249,6 +249,9 @@ def _get_args():
     if args.calibration_data is not None and not args.quantize:
         parser.error("--calibration_data requires --quantize to be enabled.")
 
+    if args.enable_debug_mode is not None and not args.intermediates:
+        parser.error("--enable_debug_mode requires --intermediates")
+
     return args
 
 
