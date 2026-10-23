@@ -93,7 +93,7 @@ class CastToBlockScaledVisitor(NodeVisitor):
             TosaSpecialDtype.FP6E2M3,
             TosaSpecialDtype.FP6E3M2,
         ):
-            output_data_dtype = output_payload_dtype.get_tosa_dtype()
+            output_data_dtype = ts.DType.__members__[output_payload_dtype.name]
         elif output_data_tensor.dtype == torch.float8_e4m3fn:
             output_data_dtype = ts.DType.FP8E4M3
         elif output_data_tensor.dtype == torch.float8_e5m2:

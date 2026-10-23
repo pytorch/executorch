@@ -211,6 +211,12 @@ def _validate_rescale_unsigned(
 @register_tosa_op(
     "RESCALE(Tensor input1, int[] multiplier, int[] shift, int input_zp, int output_zp, *, ScalarType dtype, bool scale32=True, str rounding_mode='SINGLE_ROUND', bool per_channel=False, bool input_unsigned=False, bool output_unsigned=False) -> Tensor",
     INT_SPECS,
+    constant_operands={
+        "multiplier": lambda args: torch.int32 if args["scale32"] else torch.int16,
+        "shift": torch.int8,
+        "input_zp": "input1",
+        "output_zp": "dtype",
+    },
 )
 def RESCALE(
     x: torch.Tensor,

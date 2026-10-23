@@ -35,6 +35,7 @@ def validate_conv3d_args_dtypes(
 @register_tosa_op(
     "CONV3D(Tensor input, Tensor weight, Tensor bias, SymInt[6] pad, int[3] stride, int[3] dilation, Scalar input_zp, Scalar weight_zp, *, bool local_bound=False, str acc_type) -> Tensor",
     TosaSpecification.all_versions_and_profiles(),
+    constant_operands={"input_zp": "input", "weight_zp": "weight"},
 )
 def CONV3D(
     x: torch.Tensor,

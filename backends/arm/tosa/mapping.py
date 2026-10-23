@@ -10,7 +10,6 @@ TOSA serializer types and shapes used during initial compilation.
 """
 
 import operator
-from enum import Enum
 from typing import Any, Sequence
 
 import torch
@@ -30,9 +29,6 @@ MX_DTYPES = {
     TosaMxType(MXFPValueType.FP8E5M2): ts.ScaledDType.BS32_FP8UE8M0_FP8E5M2,
 }
 
-TOSA_CONTROL_FLOW_REGION_NAME_META = "tosa_control_flow_region_name"
-TOSA_CONTROL_FLOW_SOURCE_NODE_META = "tosa_control_flow_source_node"
-TOSA_TENSOR_NAME_META = "tosa_tensor_name"
 
 UNSUPPORTED_DTYPES = (
     torch.float64,
@@ -44,52 +40,23 @@ UNSUPPORTED_DTYPES = (
 )
 
 
-class TosaSpecialDtype(Enum):
-    """Special TOSA dtypes not natively expressed in PyTorch."""
+from executorch.backends.arm.tosa.dtypes import (
+    TOSA_CONTROL_FLOW_REGION_NAME_META as TOSA_CONTROL_FLOW_REGION_NAME_META,
+    TOSA_CONTROL_FLOW_SOURCE_NODE_META as TOSA_CONTROL_FLOW_SOURCE_NODE_META,
+    TOSA_TENSOR_NAME_META,
+    TosaSpecialDtype,
+)
 
-    FP4E2M1 = ts.DType.FP4E2M1
-    FP6E2M3 = ts.DType.FP6E2M3
-    FP6E3M2 = ts.DType.FP6E3M2
-    INT48 = ts.DType.INT48
-    INT4 = ts.DType.INT4
-    SHAPE = ts.DType.SHAPE
-
-    def get_tosa_dtype(self) -> ts.DType:
-        """Return the underlying ``ts.DType`` enumerant.
-
-        Returns:
-            ts.DType: Serializer dtype associated with the enum entry.
-
-        """
-        return self.value
-
-    @staticmethod
-    def meta_key() -> str:
-        """Return the FX ``meta`` key that stores special dtypes.
-
-        Returns:
-            str: Metadata key used to encode :class:`TosaSpecialDtype`.
-
-        """
-        return "tosa_special_dtype"
-
-    def max(self):
-        match self:
-            case self.INT4:
-                return 7
-            case self.INT48:
-                return 2**47 - 1
-            case _:
-                raise ValueError(f"Unrecognized TosaSpecialDtype {self}.")
-
-    def min(self):
-        match self:
-            case self.INT4:
-                return -7
-            case self.INT48:
-                return -(2**47)
-            case _:
-                raise ValueError(f"Unrecognized TosaSpecialDtype {self}.")
+__all__ = [
+    "MX_DTYPES",
+    "TOSA_CONTROL_FLOW_REGION_NAME_META",
+    "TOSA_CONTROL_FLOW_SOURCE_NODE_META",
+    "TOSA_TENSOR_NAME_META",
+    "TosaSpecialDtype",
+    "TosaArg",
+    "map_dtype",
+    "extract_tensor_meta",
+]
 
 
 def map_dtype(data_type: torch.dtype | TosaMxType) -> Any:
@@ -220,7 +187,7 @@ class TosaArg:
             if isinstance(output_dtype, ts.DType) and (
                 special_type := argument.meta.get(TosaSpecialDtype.meta_key(), None)
             ):
-                output_dtype = special_type.get_tosa_dtype()
+                output_dtype = ts.DType.__members__[special_type.name]
 
             self.dtype = output_dtype
 
