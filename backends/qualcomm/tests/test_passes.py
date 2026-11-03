@@ -4335,7 +4335,7 @@ class TestPasses(unittest.TestCase):
                 static, output = (
                     PyQnnManager.PyQnnTensorWrapper(t) for t in (static, output)
                 )
-                self.assertEqual(f"output_{node.name}@0", output.GetName())
+                self.assertEqual(f"output_1_{node.name}@0", output.GetName())
                 self.assertEqual(list(output.GetDims()), list(static.GetDims()))
 
 
