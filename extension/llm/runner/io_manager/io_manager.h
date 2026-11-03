@@ -268,6 +268,11 @@ class ET_EXPERIMENTAL IOManager {
     return model_outputs[0].toTensor();
   }
 
+  // A fixed total capacity does not imply the same maximum per-method step.
+  virtual bool has_fixed_context_limit() const {
+    return false;
+  }
+
   /**
    * @brief The most tokens one call of `method` takes, or -1 for no limit of
    * the IOManager's own (e.g. a fixed-size prompt step).

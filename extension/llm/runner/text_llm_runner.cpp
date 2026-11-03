@@ -127,6 +127,8 @@ Error TextLLMRunner::generate(
   stats_->model_execution_end_ms = 0;
 
   const int64_t max_context_len = metadata_.at(kMaxContextLen);
+  const bool fixed_context_limit =
+      io_manager_->has_fixed_context_limit() || !is_ring_only_;
 
   uint64_t cur_token = 0;
   int num_prompt_tokens = 0;
@@ -159,9 +161,9 @@ Error TextLLMRunner::generate(
     // chunks and prefills them sequentially. Models that were exported with
     // max_seq_len < max_context_len (e.g. a 1024 prefill chunk over a 4096 KV
     // cache) rely on this behavior.
-    // Only ring-only caches recycle all occupied positions. Hybrid models
-    // retain full-attention caches whose capacity includes prior turns.
-    if (!is_ring_only_) {
+    // Only ring-only caches recycle occupied positions. The HF static
+    // contract instead uses absolute positions even with sliding layers.
+    if (fixed_context_limit) {
       ET_CHECK_OR_RETURN_ERROR(
           pos_ + num_prompt_tokens < max_context_len,
           InvalidArgument,
@@ -204,8 +206,7 @@ Error TextLLMRunner::generate(
     prefill_next_token_.reset();
   }
 
-  // Only ring-only caches recycle space occupied by prior tokens.
-  const int64_t effective_pos = is_ring_only_ ? 0 : pos_;
+  const int64_t effective_pos = fixed_context_limit ? pos_ : 0;
   int max_new_tokens =
       config.resolve_max_new_tokens(max_context_len, effective_pos);
 
