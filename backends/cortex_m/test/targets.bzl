@@ -66,10 +66,35 @@ def define_common_targets(is_fbcode = False):
             ],
             deps = [
                 "//caffe2:torch",
+                "//executorch/backends/arm/_passes:core",
                 "//executorch/backends/cortex_m/passes:cortex_passes",
                 "//executorch/backends/cortex_m:utils",
                 "//executorch/backends/cortex_m/quantizer:quantizer",
+                "//executorch/exir:lib",
                 "//executorch/exir/dialects:lib",
+            ],
+        )
+
+        python_pytest(
+            name = "test_cortex_m_fuse_elementwise_to_lut",
+            srcs = ["test_cortex_m_fuse_elementwise_to_lut.py"],
+            compile = "with-source",
+            typing = False,
+            deps = [
+                "//caffe2:torch",
+                "//pytorch/ao:torchao",  # @manual
+                "//executorch/backends/arm/_passes:core",
+                "//executorch/backends/cortex_m:cmsis_nn",
+                "//executorch/backends/cortex_m:edge_compile_config",
+                "//executorch/backends/cortex_m:target_config",
+                "//executorch/backends/cortex_m:utils",
+                "//executorch/backends/cortex_m/passes:cortex_passes",
+                "//executorch/backends/cortex_m/quantizer:quantizer",
+                "//executorch/backends/transforms:utils",
+                "//executorch/exir:lib",
+                "//executorch/exir/dialects:lib",
+                ":tester",
+                "fbsource//third-party/pypi/pytest:pytest",
             ],
         )
 

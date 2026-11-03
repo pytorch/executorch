@@ -378,6 +378,41 @@ def define_common_targets():
     )
 
     runtime.python_library(
+        name = "exported_program_graph_pass",
+        srcs = ["exported_program_graph_pass.py"],
+        visibility = ["//executorch/backends/..."],
+        deps = [
+            "//caffe2:torch",
+            "//executorch/exir:_program_utils",
+            "//executorch/exir:lib",
+            "//executorch/exir:pass_base",
+        ],
+    )
+
+    runtime.python_library(
+        name = "fuse_elementwise_to_lut",
+        srcs = ["fuse_elementwise_to_lut.py"],
+        visibility = ["//executorch/backends/..."],
+        deps = [
+            ":utils",
+            "//caffe2:torch",
+            "//executorch/exir:pass_base",
+        ],
+    )
+
+    runtime.python_test(
+        name = "test_fuse_elementwise_to_lut",
+        srcs = ["test/test_fuse_elementwise_to_lut.py"],
+        deps = [
+            ":fuse_elementwise_to_lut",
+            ":utils",
+            "//caffe2:torch",
+            "//executorch/exir:lib",
+            "//executorch/exir/dialects:lib",
+        ],
+    )
+
+    runtime.python_library(
         name = "fuse_identical_input_transforms_pass",
         srcs = ["fuse_identical_input_transforms_pass.py"],
         visibility = ["//executorch/backends/..."],

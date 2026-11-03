@@ -13,11 +13,11 @@ import torch
 import torch.nn.functional as F
 from examples.arm.QAT_example.rife_vgf.passes import fuse_rife_final_warps as fuse
 from examples.arm.QAT_example.rife_vgf.shaders import final_warps, pack_warps
-from executorch.backends.arm._passes.arm_pass_manager import (
-    _ExportedProgramGraphPassAdapter,
-)
 from executorch.backends.arm._passes.tosa_lowering_utils import create_rescale_node
 from executorch.backends.arm.vgf.shaders import grid_sampler
+from executorch.backends.transforms.exported_program_graph_pass import (
+    ExportedProgramGraphPassAdapter,
+)
 from executorch.backends.transforms.utils import create_constant_placeholder
 from torch.export.graph_signature import (
     InputKind,
@@ -186,9 +186,7 @@ def test_fuses_tail_and_preserves_blend_inputs(adapted, shape):
     old_multipliers, old_shifts = phase.args[1:3]
     with patch.object(fuse, "build_final_warps_payload", return_value={}) as build:
         result = (
-            _ExportedProgramGraphPassAdapter(fuse.FuseRifeFinalWarpsPass()).call(
-                program
-            )
+            ExportedProgramGraphPassAdapter(fuse.FuseRifeFinalWarpsPass()).call(program)
             if adapted
             else fuse.FuseRifeFinalWarpsPass(program)(program.graph_module)
         )
