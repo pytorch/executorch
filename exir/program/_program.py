@@ -269,12 +269,16 @@ def _lift_constant_get_attr_node(
     first_user_input: Optional[torch.fx.Node],
     fake_mode,
     buffers: list[str],
+    taken: Set[str],
 ) -> Optional[InputSpec]:
     constant_tensor = getattr(ep.graph_module, node.target)
     if not isinstance(constant_tensor, torch.Tensor):
         return None
 
-    constant_tensor_fqn = f"_lifted_tensor_constant{len(buffers)}"
+    index = len(buffers)
+    while (constant_tensor_fqn := f"_lifted_tensor_constant{index}") in taken:
+        index += 1
+    taken.add(constant_tensor_fqn)
     with ep.graph.inserting_before(first_user_input):
         const_placeholder_node = ep.graph.placeholder(constant_tensor_fqn)
         for k, v in node.meta.items():
@@ -327,6 +331,7 @@ def lift_constant_tensor_pass(ep):
 
     graph_signature = ep.graph_signature
     buffers = list(graph_signature.buffers)
+    taken = set(buffers) | set(ep.state_dict) | set(ep.constants)
 
     fake_mode = _detect_fake_mode_from_gm(ep.graph_module)
 
@@ -339,7 +344,7 @@ def lift_constant_tensor_pass(ep):
         if node.op != "get_attr":
             continue
         lifted_input_spec = _lift_constant_get_attr_node(
-            ep, node, first_user_input, fake_mode, buffers
+            ep, node, first_user_input, fake_mode, buffers, taken
         )
         if lifted_input_spec is not None:
             lifted_constants.append(lifted_input_spec)
