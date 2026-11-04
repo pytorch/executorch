@@ -72,6 +72,7 @@ from executorch.backends.qualcomm.tests.models import (
 )
 from executorch.backends.qualcomm.tests.tester import ToEdgeTransformAndLower
 from executorch.backends.qualcomm.utils.constants import (
+    QCOM_AXIS_ORDER,
     QCOM_DTYPE,
     QCOM_ENCODING,
     QCOM_PASS_ACTIVATE_KEY,
@@ -3208,6 +3209,54 @@ class TestPasses(unittest.TestCase):
             visitor.get_tensor_type(node, native, 1),
             "indices has no consumer and must stay internal",
         )
+
+    def test_constant_graph_output_is_written_by_an_op(self):
+        """QNN only publishes a graph output that an op writes.
+
+        A constant op's static tensor has no writer, so as a graph output it was
+        left out and the delegate bound one output fewer than ExecuTorch passed.
+        """
+        import executorch.backends.qualcomm.python.PyQnnManagerAdaptor as PyQnnManager
+
+        class ConstantOut(torch.nn.Module):
+            def __init__(self, make):
+                super().__init__()
+                self.make = make
+
+            def forward(self, x):
+                return x * 2, self.make(x)
+
+        # The last case is read by a channels-last region, so both its tensors
+        # take that region's axis order.
+        cases = (
+            ("aten.full.default", lambda x: torch.full((2, 3), -1.0), None),
+            ("aten.full_like.default", lambda x: torch.full_like(x, -1.0), None),
+            ("aten.arange.start_step", lambda x: torch.arange(0, 3, 1.0), None),
+            ("scalar_tensor.default", lambda x: torch.scalar_tensor(3.0), None),
+            (
+                "aten.full.default",
+                lambda x: torch.full((1, 2, 3, 4), -1.0),
+                (0, 2, 3, 1),
+            ),
+        )
+        for target, make, axis_order in cases:
+            with self.subTest(target, axis_order=axis_order):
+                edge_program = torch.export.export(
+                    ConstantOut(make), (torch.randn(2, 3),), strict=True
+                )
+                node = edge_program.graph.output_node().args[0][1]
+                if axis_order:
+                    node.meta[QCOM_AXIS_ORDER] = axis_order
+                visitor = get_node_visitors(edge_program)[target]
+                op = visitor.define_node(node, defaultdict(dict))
+                self.assertIsNotNone(op)
+                (static,) = op.GetOpWrapper().GetInputTensors()
+                (output,) = op.GetOpWrapper().GetOutputTensors()
+                static, output = (
+                    PyQnnManager.PyQnnTensorWrapper(t) for t in (static, output)
+                )
+                self.assertEqual(f"output_{node.name}@0", output.GetName())
+                self.assertEqual(list(output.GetDims()), list(static.GetDims()))
 
 
 # Attributes PT2E compares in _union_input_edge_with when deciding whether an
