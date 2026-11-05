@@ -4,10 +4,13 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import functools
+import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -23,6 +26,37 @@ def _supported_cuda_versions():
 
     versions = runpy.run_path(str(ROOT / "install_utils.py"))["SUPPORTED_CUDA_VERSIONS"]
     return [f"{major}.{minor}" for major, minor in versions]
+
+
+@functools.lru_cache
+def _windows_model_rows(full_matrix=True):
+    workflow = yaml.safe_load(
+        (ROOT / ".github" / "workflows" / "cuda-windows.yml").read_text()
+    )
+    script = workflow["jobs"]["select-models"]["steps"][0]["run"]
+    with tempfile.TemporaryDirectory() as directory:
+        output = Path(directory) / "output"
+        subprocess.run(
+            ["bash", "-c", script],
+            env={
+                **os.environ,
+                "FULL_MATRIX": str(full_matrix).lower(),
+                "GITHUB_OUTPUT": str(output),
+            },
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return json.loads(output.read_text().removeprefix("models="))
+
+
+def _matrix_include(job):
+    rows = job["strategy"]["matrix"].get("include", [])
+    if isinstance(rows, str):
+        assert rows == "${{ fromJSON(needs.select-models.outputs.models) }}", rows
+        assert "select-models" in job["needs"]
+        return _windows_model_rows()
+    return rows
 
 
 def _matrix_cuda_versions(job):
@@ -42,13 +76,13 @@ def _matrix_cuda_versions(job):
     assert all(row.keys() == {key} for row in excludes), excludes
     excluded = {row[key] for row in excludes}
     versions = [version for version in axis if version not in excluded]
-    return versions + [row[key] for row in matrix.get("include", []) if key in row]
+    return versions + [row[key] for row in _matrix_include(job) if key in row]
 
 
 def _rendered_names(job):
     """The check names GitHub gives a job's include rows, with each row's values filled in."""
     names = []
-    for row in job["strategy"]["matrix"]["include"]:
+    for row in _matrix_include(job):
         name = job["name"]
         for key, value in row.items():
             name = name.replace(f"${{{{ matrix.{key} }}}}", str(value))
@@ -156,8 +190,24 @@ class CudaWorkflowTest(unittest.TestCase):
                     any(
                         row["quant"] == "quantized-int4-tile-packed"
                         and row["cuda-version"] == version
-                        for row in export["include"]
+                        for row in _matrix_include(jobs["export-model-cuda-windows-artifact"])
                     )
+                )
+
+    def test_reduced_windows_matrix_covers_each_train_and_quantization_path(self):
+        reduced = _windows_model_rows(False)
+        full = _windows_model_rows(True)
+        self.assertEqual(len({row["model_name"] for row in reduced}), 2)
+        self.assertEqual(len(full), 8)
+        self.assertTrue(all(row in full for row in reduced))
+        for version in _supported_cuda_versions():
+            with self.subTest(train=version):
+                quantizations = {
+                    row["quant"] for row in reduced if row["cuda-version"] == version
+                }
+                self.assertEqual(
+                    quantizations,
+                    {"non-quantized", "quantized-int4-tile-packed"},
                 )
 
     def test_one_failed_export_row_does_not_skip_the_others(self):
@@ -181,7 +231,7 @@ class CudaWorkflowTest(unittest.TestCase):
             (ROOT / ".github" / "workflows" / "cuda-windows.yml").read_text()
         )["jobs"]
         export = jobs["export-model-cuda-windows-artifact"]
-        rows = export["strategy"]["matrix"]["include"]
+        rows = _matrix_include(export)
         # Every model runs on the image's own train, so only the extra rows download.
         models = {(row["model_repo"], row["model_name"], row["quant"]) for row in rows}
         on_image = {
@@ -270,8 +320,11 @@ source() { printf 'BUILD %s\n' "$*"; printf 'LIBRARY PATH %s\n' "$LD_LIBRARY_PAT
         probes = [block.split('\n"', 1)[0] for block in script.split('python -c "')[1:]]
         probe = next(block for block in probes if "import torch" in block)
         fake_torch = """
+import functools
+import json
 import os
 import sys
+import tempfile
 from types import SimpleNamespace
 class Tensor:
     device = 'cuda'
