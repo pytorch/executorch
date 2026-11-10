@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -85,6 +86,11 @@ class MockTextDecoderRunner : public TextDecoderRunner {
       (executorch::extension::TensorPtr&, int64_t),
       ());
   MOCK_METHOD(bool, is_method_loaded, (), ());
+  MOCK_METHOD(
+      Result<executorch::aten::ScalarType>,
+      token_input_scalar_type,
+      (),
+      (const, override));
   MOCK_METHOD(Result<uint64_t>, prefill, (std::vector<uint64_t>&, int64_t), ());
   MOCK_METHOD(::executorch::runtime::Error, load, (), ());
 };
@@ -185,6 +191,11 @@ class RunnerTest : public Test {
         });
     ON_CALL(*text_decoder_runner, is_method_loaded())
         .WillByDefault(Return(true));
+    ON_CALL(*text_decoder_runner, token_input_scalar_type())
+        .WillByDefault([]() {
+          return Result<executorch::aten::ScalarType>(
+              executorch::aten::ScalarType::Long);
+        });
     return text_decoder_runner;
   }
 
@@ -579,6 +590,119 @@ TEST_F(RunnerTest, NonKvCacheGenerateCompletesSuccessfully) {
   EXPECT_TRUE(result.ok());
   EXPECT_EQ(result.get(), max_new_tokens);
   EXPECT_EQ(step_count, max_new_tokens);
+}
+
+TEST_F(RunnerTest, Int32TokenInputsPreserveValuesAndStorage) {
+  for (bool use_kv_cache : {false, true}) {
+    SCOPED_TRACE(use_kv_cache);
+    auto tokenizer = createMockTokenizer();
+    auto decoder = createMockTextDecoderRunner();
+    EXPECT_CALL(*decoder, token_input_scalar_type()).WillOnce([]() {
+      return Result<executorch::aten::ScalarType>(
+          executorch::aten::ScalarType::Int);
+    });
+    int step_count = 0;
+    const int32_t* storage = nullptr;
+    EXPECT_CALL(*decoder, step(_, _))
+        .Times(20)
+        .WillRepeatedly([&](executorch::extension::TensorPtr& tokens,
+                            int64_t pos) {
+          EXPECT_EQ(tokens->scalar_type(), executorch::aten::ScalarType::Int);
+          EXPECT_EQ(tokens->size(1), use_kv_cache ? 1 : 4 + step_count);
+          EXPECT_EQ(pos, 4 + step_count);
+          const auto* data = tokens->const_data_ptr<int32_t>();
+          if (storage == nullptr) {
+            storage = data;
+          }
+          EXPECT_EQ(storage, data);
+          if (use_kv_cache) {
+            EXPECT_EQ(data[0], step_count == 0 ? 4 : 3);
+          } else {
+            for (int index = 0; index < 4; ++index) {
+              EXPECT_EQ(data[index], index + 1);
+            }
+            for (int index = 4; index < tokens->size(1); ++index) {
+              EXPECT_EQ(data[index], 3);
+            }
+          }
+          ++step_count;
+          return Result<executorch::aten::Tensor>(tensor);
+        });
+    auto eos_ids = std::make_unique<std::unordered_set<uint64_t>>();
+    TextTokenGenerator generator(
+        tokenizer.get(),
+        decoder.get(),
+        use_kv_cache,
+        std::move(eos_ids),
+        &stats_);
+    auto result = generator.generate(
+        {1, 2, 3, 4}, 4, 20, 0.0f, [](const std::string&) {});
+    ASSERT_TRUE(result.ok());
+    EXPECT_EQ(result.get(), 20);
+    EXPECT_EQ(step_count, 20);
+  }
+}
+
+TEST_F(RunnerTest, TokenInputMetadataErrorsPreventExecution) {
+  for (bool metadata_failure : {false, true}) {
+    SCOPED_TRACE(metadata_failure);
+    auto tokenizer = createMockTokenizer();
+    auto decoder = createMockTextDecoderRunner();
+    EXPECT_CALL(*decoder, token_input_scalar_type())
+        .WillOnce([metadata_failure]() {
+          return metadata_failure
+              ? Result<executorch::aten::ScalarType>(Error::InvalidState)
+              : Result<executorch::aten::ScalarType>(
+                    executorch::aten::ScalarType::Float);
+        });
+    EXPECT_CALL(*decoder, step(_, _)).Times(0);
+    auto generator =
+        createTextTokenGenerator(tokenizer.get(), decoder.get(), &stats_);
+    auto result = generator->generate({4}, 4, 1);
+    EXPECT_EQ(
+        result.error(),
+        metadata_failure ? Error::InvalidState : Error::InvalidArgument);
+  }
+}
+
+TEST_F(RunnerTest, Int32TokenInputRejectsOverflow) {
+  auto tokenizer = createMockTokenizer();
+  auto decoder = createMockTextDecoderRunner();
+  EXPECT_CALL(*decoder, token_input_scalar_type()).WillOnce([]() {
+    return Result<executorch::aten::ScalarType>(
+        executorch::aten::ScalarType::Int);
+  });
+  EXPECT_CALL(*decoder, step(_, _)).Times(0);
+  auto generator =
+      createTextTokenGenerator(tokenizer.get(), decoder.get(), &stats_);
+  auto result = generator->generate(
+      {static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) + 1}, 4, 1);
+  EXPECT_EQ(result.error(), Error::InvalidArgument);
+}
+
+TEST_F(RunnerTest, Int64TokenInputsPreserveValuesAboveInt32) {
+  const uint64_t token =
+      static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) + 1;
+  for (bool use_kv_cache : {false, true}) {
+    auto tokenizer = createMockTokenizer();
+    auto decoder = createMockTextDecoderRunner();
+    EXPECT_CALL(*decoder, step(_, _))
+        .WillOnce([&](executorch::extension::TensorPtr& tokens, int64_t) {
+          EXPECT_EQ(tokens->scalar_type(), executorch::aten::ScalarType::Long);
+          EXPECT_EQ(tokens->const_data_ptr<int64_t>()[0], token);
+          return Result<executorch::aten::Tensor>(tensor);
+        });
+    TextTokenGenerator generator(
+        tokenizer.get(),
+        decoder.get(),
+        use_kv_cache,
+        std::make_unique<std::unordered_set<uint64_t>>(),
+        &stats_);
+    auto result =
+        generator.generate({token}, 4, 1, 0.0f, [](const std::string&) {});
+    ASSERT_TRUE(result.ok());
+    EXPECT_EQ(result.get(), 1);
+  }
 }
 
 // Test that multi-turn generation with seq_len correctly accounts for pos_.
