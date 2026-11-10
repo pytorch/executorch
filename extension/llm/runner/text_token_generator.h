@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -9,7 +10,9 @@
 // Generate tokens in a loop.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -93,36 +96,85 @@ class ET_EXPERIMENTAL TextTokenGenerator {
         InvalidArgument,
         "Temperature must be in [0, 1], got %f",
         static_cast<double>(temperature));
-    int64_t pos = start_pos; // position in the sequence
+    auto input_type = text_decoder_runner_->token_input_scalar_type();
+    ET_CHECK_OK_OR_RETURN_ERROR(input_type.error());
+    switch (input_type.get()) {
+      case executorch::aten::ScalarType::Int:
+        return generate_impl<int32_t>(
+            tokens, start_pos, max_new_tokens, temperature, token_callback);
+      case executorch::aten::ScalarType::Long:
+        return generate_impl<int64_t>(
+            tokens, start_pos, max_new_tokens, temperature, token_callback);
+      default:
+        ET_LOG(Error, "Token inputs must use INT32 or INT64");
+        return ::executorch::runtime::Error::InvalidArgument;
+    }
+  }
 
-    std::vector<uint64_t> token_data; // allocate space for the tokens
-    std::vector<executorch::aten::SizesType> token_shape;
+  /**
+   * Stop the generation loop.
+   */
+  inline void stop() {
+    should_stop_.store(true, std::memory_order_relaxed);
+  }
+
+  /**
+   * Load the necessary resources for TextTokenGenerator.
+   * This method should be called before using the generate() method.
+   */
+  ::executorch::runtime::Error load() {
+    return text_decoder_runner_->load();
+  }
+
+  /**
+   * Check if the TextTokenGenerator has been successfully loaded.
+   * @return True if the resources are loaded, false otherwise.
+   */
+  bool inline is_loaded() const {
+    return tokenizer_->is_loaded() && text_decoder_runner_->is_method_loaded();
+  }
+
+ private:
+  template <typename Token>
+  ::executorch::runtime::Result<int64_t> generate_impl(
+      const std::vector<uint64_t>& tokens,
+      int64_t start_pos,
+      int32_t max_new_tokens,
+      float temperature,
+      const std::function<void(const std::string&)>& token_callback) {
+    int64_t pos = start_pos; // position in the sequence
 
     // Token after prefill
     uint64_t cur_token = tokens.back();
     uint64_t prev_token;
 
-    if (use_kv_cache_) {
-      // hard code these to size 1 as kv cache is locked to static size right
-      // now.
-      token_data = {cur_token};
-      token_shape = {1, 1};
-    } else {
-      token_data = tokens;
-      token_shape = {1, static_cast<int>(tokens.size())};
-      // Prevent reallocation that would invalidate from_blob's data pointer.
-      token_data.reserve(token_data.size() + max_new_tokens);
+    const auto token_count = use_kv_cache_ ? 1 : tokens.size();
+    const auto capacity =
+        use_kv_cache_ ? 1 : token_count + std::max(max_new_tokens, 0);
+    std::vector<Token> token_data;
+    // Reserve before from_blob so appending tokens cannot invalidate its
+    // pointer.
+    token_data.reserve(capacity);
+    const auto begin = use_kv_cache_ ? tokens.end() - 1 : tokens.begin();
+    for (auto it = begin; it != tokens.end(); ++it) {
+      ET_CHECK_OR_RETURN_ERROR(
+          *it <= static_cast<uint64_t>(std::numeric_limits<Token>::max()),
+          InvalidArgument,
+          "Token ID does not fit the model's token input type");
+      token_data.push_back(static_cast<Token>(*it));
     }
+    std::vector<executorch::aten::SizesType> token_shape{
+        1, static_cast<int>(token_count)};
 
     // Create tensor wrapper. For non-kv-cache, use max capacity shape so
     // numel_bound_ is large enough for subsequent resize_tensor_ptr calls,
     // then resize down to the actual token count.
-    auto max_shape = use_kv_cache_
-        ? token_shape
-        : std::vector<executorch::aten::SizesType>{
-              1, static_cast<int>(tokens.size() + max_new_tokens)};
+    std::vector<executorch::aten::SizesType> max_shape{
+        1, static_cast<int>(capacity)};
     auto tokens_managed = from_blob(
-        token_data.data(), max_shape, executorch::aten::ScalarType::Long);
+        token_data.data(),
+        max_shape,
+        executorch::runtime::CppTypeToScalarType<Token>::value);
     if (!use_kv_cache_) {
       ET_CHECK_OK_OR_RETURN_ERROR(
           resize_tensor_ptr(tokens_managed, token_shape));
@@ -149,13 +201,17 @@ class ET_EXPERIMENTAL TextTokenGenerator {
 
       pos++;
 
+      ET_CHECK_OR_RETURN_ERROR(
+          cur_token <= static_cast<uint64_t>(std::numeric_limits<Token>::max()),
+          InvalidArgument,
+          "Token ID does not fit the model's token input type");
       if (use_kv_cache_) {
         // update the token tensor. token_data will not be empty.
         // NOLINTNEXTLINE(facebook-hte-LocalUncheckedArrayBounds)
-        token_data[0] = cur_token;
+        token_data[0] = static_cast<Token>(cur_token);
       } else {
         // push it to the back
-        token_data.push_back(cur_token);
+        token_data.push_back(static_cast<Token>(cur_token));
         ET_CHECK_OK_OR_RETURN_ERROR(resize_tensor_ptr(
             tokens_managed, {1, static_cast<int>(token_data.size())}));
       }
@@ -185,31 +241,6 @@ class ET_EXPERIMENTAL TextTokenGenerator {
     return pos - start_pos;
   }
 
-  /**
-   * Stop the generation loop.
-   */
-  inline void stop() {
-    should_stop_.store(true, std::memory_order_relaxed);
-  }
-
-  /**
-   * Load the necessary resources for TextTokenGenerator.
-   * This method should be called before using the generate() method.
-   */
-  ::executorch::runtime::Error load() {
-    return text_decoder_runner_->load();
-  }
-
-  /**
-   * Check if the TextTokenGenerator has been successfully loaded.
-   * @return True if the resources are loaded, false otherwise.
-   */
-  bool inline is_loaded() const {
-    // Implementation to check if resources are loaded
-    return tokenizer_->is_loaded() && text_decoder_runner_->is_method_loaded();
-  }
-
- private:
   /**
    * Note: TextTokenGenerator does not own the tokenizer_ and
    * text_decoder_runner_. The lifecycle of these objects should be managed
