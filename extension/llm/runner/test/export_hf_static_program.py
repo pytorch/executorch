@@ -77,7 +77,7 @@ def _caches(dtype=torch.float32):
     ]
 
 
-def expected_tokens(model, dtype):
+def expected_tokens(model, dtype, vocab=VOCAB):
     caches, start = _caches(dtype), 0
     generated = []
     with torch.no_grad():
@@ -89,7 +89,7 @@ def expected_tokens(model, dtype):
             logits = (output[0] if model.return_state else output)[0, len(chunk) - 1]
             start += len(chunk)
         for _ in range(NEW_TOKENS):
-            token = int(logits.argmax())
+            token = int(logits[:vocab].argmax())
             generated.append(token)
             for counter in caches[2::3]:
                 counter.fill_(start)
@@ -107,6 +107,7 @@ def _metadata(dtype=torch.float32):
         "get_n_layers": LAYERS,
         "get_max_context_len": CONTEXT,
         "get_max_seq_len": PREFILL,
+        "get_vocab_size": 1,  # Deliberately stale; method metadata is authoritative.
     }
 
 
@@ -135,7 +136,9 @@ def export(model, dtype):
     }
     metadata = _metadata(dtype)
     metadata.update(
-        get_test_prompt=PROMPT, get_test_expected=expected_tokens(model, dtype)
+        get_test_prompt=PROMPT,
+        get_test_expected=expected_tokens(model, dtype),
+        get_test_expected_small_vocab=expected_tokens(model, dtype, max(PROMPT) + 1),
     )
     return _lower(programs, metadata)
 

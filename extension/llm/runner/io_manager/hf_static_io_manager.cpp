@@ -489,7 +489,7 @@ Result<executorch::aten::Tensor> HfStaticIOManager::logits(
     const std::vector<EValue>& model_outputs,
     const std::string& method) {
   // The program returns its mutated inputs before its own outputs.
-  const size_t index = static_cast<size_t>(3 * num_layers_);
+  const size_t index = logits_output_index();
   ET_CHECK_OR_RETURN_ERROR(
       model_outputs.size() > index && model_outputs[index].isTensor(),
       InvalidState,

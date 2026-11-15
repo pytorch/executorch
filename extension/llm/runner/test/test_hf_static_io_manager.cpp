@@ -333,9 +333,9 @@ TEST(HfStaticContractTest, AllWindowCachesUseMetadataContext) {
 
 class TinyTokenizer : public ::tokenizers::Tokenizer {
  public:
-  TinyTokenizer() {
+  explicit TinyTokenizer(uint64_t vocab_size = 32) {
     initialized_ = true;
-    vocab_size_ = 32;
+    vocab_size_ = vocab_size;
     eos_tok_ = 100;
   }
   ::tokenizers::Error load(const std::string&) override {
@@ -371,6 +371,38 @@ class ObservedHfStaticIOManager : public HfStaticIOManager {
   }
   int resets = 0;
 };
+
+TEST(HfStaticRunnerTest, SamplesOnlyDecodableLogitsUsingOutputMetadata) {
+  const auto path = fixture_path("HfStaticTiny");
+  Module module(path);
+  auto stale_vocab = module.get(executorch::extension::llm::kVocabSize);
+  ASSERT_TRUE(stale_vocab.ok());
+  ASSERT_EQ(stale_vocab->toInt(), 1);
+  const auto expected = int_list(module, "get_test_expected");
+  const auto smaller_expected =
+      int_list(module, "get_test_expected_small_vocab");
+  ASSERT_NE(expected, smaller_expected);
+  for (const auto vocab_size : {33, 13}) {
+    auto runner = executorch::extension::llm::create_text_llm_runner(
+        path, std::make_unique<TinyTokenizer>(vocab_size));
+    ASSERT_NE(runner, nullptr);
+    executorch::extension::llm::GenerationConfig config;
+    config.echo = false;
+    config.ignore_eos = true;
+    config.temperature = 0.0f;
+    config.max_new_tokens = 6;
+    std::vector<int64_t> generated;
+    ASSERT_EQ(
+        runner->generate(
+            "prompt",
+            config,
+            [&](const std::string& token) {
+              generated.push_back(std::stoll(token));
+            }),
+        Error::Ok);
+    EXPECT_EQ(generated, vocab_size == 33 ? expected : smaller_expected);
+  }
+}
 
 TEST_P(HfStaticIOManagerTest, RunnerResetRegeneratesIdenticalTokens) {
   const char* path = std::getenv(GetParam());
@@ -492,8 +524,7 @@ TEST(HfStaticRunnerTest, RejectsMalformedRuntimeMetadataWithoutAborting) {
 
 TEST(HfStaticRunnerTest, RejectsOversizedStepSize) {
   auto runner = executorch::extension::llm::create_text_llm_runner(
-      fixture_path("HfStatic_step_large"),
-      std::make_unique<TinyTokenizer>());
+      fixture_path("HfStatic_step_large"), std::make_unique<TinyTokenizer>());
   EXPECT_EQ(runner, nullptr);
 }
 

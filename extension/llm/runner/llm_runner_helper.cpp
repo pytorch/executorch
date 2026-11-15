@@ -31,6 +31,7 @@
 #include <pytorch/tokenizers/tekken.h>
 #include <pytorch/tokenizers/tiktoken.h>
 
+#include <algorithm>
 #include <limits>
 
 namespace executorch::extension::llm {
@@ -185,6 +186,26 @@ get_llm_metadata(tokenizers::Tokenizer* tokenizer, Module* module) {
   return metadata;
 }
 
+// Bound sampling by both the logits row and the tokenizer's decodable IDs.
+static runtime::Result<int32_t> sampler_vocab_size(
+    Module& module,
+    const IOManager& io_manager,
+    const std::string& method,
+    uint64_t tokenizer_vocab_size) {
+  auto meta = module.method_meta(method);
+  ET_CHECK_OK_OR_RETURN_ERROR(meta.error());
+  auto logits = meta->output_tensor_meta(io_manager.logits_output_index());
+  ET_CHECK_OK_OR_RETURN_ERROR(logits.error());
+  const auto sizes = logits->sizes();
+  const auto width = sizes.empty() ? 0 : sizes[sizes.size() - 1];
+  ET_CHECK_OR_RETURN_ERROR(
+      width > 0 && tokenizer_vocab_size > 0,
+      InvalidArgument,
+      "Method %s must have a nonempty logits vocabulary.",
+      method.c_str());
+  return static_cast<int32_t>(std::min<uint64_t>(width, tokenizer_vocab_size));
+}
+
 std::unordered_set<uint64_t> get_eos_ids(
     tokenizers::Tokenizer* tokenizer,
     Module* module) {
@@ -324,10 +345,7 @@ std::unique_ptr<TextLLMRunner> create_text_llm_runner(
   }
   auto io_manager = std::move(*io_manager_result);
 
-  // Read vocab_size for Sampler
-  int32_t vocab_size = static_cast<int32_t>(metadata.at(kVocabSize));
   float init_temp = temperature == -1.0f ? 0.0f : temperature;
-  auto sampler = std::make_unique<Sampler>(vocab_size, init_temp);
 
   auto stats = std::make_unique<Stats>();
 
@@ -349,42 +367,45 @@ std::unique_ptr<TextLLMRunner> create_text_llm_runner(
   if (!io_prefill.empty()) {
     prefill_method_name = io_prefill;
   }
-  if (io_manager->load(
-          prefill_method_name,
-          io_decode.empty() ? prefill_method_name : io_decode) != Error::Ok) {
+  const std::string& decode_method_name = !io_decode.empty()
+      ? io_decode
+      : (method_names.count(kDecodeMethod) > 0 ? kDecodeMethod
+                                               : prefill_method_name);
+  if (io_manager->load(prefill_method_name, decode_method_name) != Error::Ok) {
     ET_LOG(Error, "Failed to load the IOManager");
     return nullptr;
   }
 
-  // Create text_decoder_runner
+  auto prefill_vocab = sampler_vocab_size(
+      *module, *io_manager, prefill_method_name, tokenizer->vocab_size());
+  if (!prefill_vocab.ok()) {
+    ET_LOG(Error, "Failed to read the prefill logits width.");
+    return nullptr;
+  }
+
   ET_LOG(Info, "Using method: %s", prefill_method_name.c_str());
   auto text_decoder_runner = std::make_unique<TextDecoderRunner>(
       module.get(),
       io_manager.get(),
       prefill_method_name,
-      std::move(sampler),
+      std::make_unique<Sampler>(*prefill_vocab, init_temp),
       stats.get(),
       metadata.at(kEnableDynamicShape));
 
-  // The decode stage gets its own decoder runner when the PTE exports a
-  // separate decode method; otherwise both stages share text_decoder_runner.
   std::unique_ptr<TextDecoderRunner> decode_text_decoder_runner;
-  if (!io_decode.empty() && io_decode != prefill_method_name) {
+  if (decode_method_name != prefill_method_name) {
+    auto decode_vocab = sampler_vocab_size(
+        *module, *io_manager, decode_method_name, tokenizer->vocab_size());
+    if (!decode_vocab.ok()) {
+      ET_LOG(Error, "Failed to read the decode logits width.");
+      return nullptr;
+    }
+    ET_LOG(Info, "Using decode method: %s", decode_method_name.c_str());
     decode_text_decoder_runner = std::make_unique<TextDecoderRunner>(
         module.get(),
         io_manager.get(),
-        io_decode,
-        std::make_unique<Sampler>(vocab_size, init_temp),
-        stats.get());
-  } else if (
-      io_decode.empty() && method_names.count(kDecodeMethod) > 0 &&
-      prefill_method_name != kDecodeMethod) {
-    ET_LOG(Info, "Using decode method: %s", kDecodeMethod);
-    decode_text_decoder_runner = std::make_unique<TextDecoderRunner>(
-        module.get(),
-        io_manager.get(),
-        kDecodeMethod,
-        std::make_unique<Sampler>(vocab_size, init_temp),
+        decode_method_name,
+        std::make_unique<Sampler>(*decode_vocab, init_temp),
         stats.get());
   }
   TextDecoderRunner* decode_runner = decode_text_decoder_runner
@@ -475,9 +496,13 @@ std::unique_ptr<MultimodalRunner> create_multimodal_runner(
   // Create IOManager
   std::unique_ptr<IOManager> io_manager = std::make_unique<IOManager>(*module);
 
-  // Read vocab_size for Sampler
-  int32_t vocab_size = static_cast<int32_t>(metadata.at(kVocabSize));
-  auto sampler = std::make_unique<Sampler>(vocab_size, 0.0f); // Default temp
+  auto vocab_size = sampler_vocab_size(
+      *module, *io_manager, kTextModelMethod, tokenizer->vocab_size());
+  if (!vocab_size.ok()) {
+    ET_LOG(Error, "Failed to read the multimodal logits width.");
+    return nullptr;
+  }
+  auto sampler = std::make_unique<Sampler>(*vocab_size, 0.0f);
 
   // Create text_decoder_runner
   auto text_decoder_runner = std::make_unique<MultimodalDecoderRunner>(

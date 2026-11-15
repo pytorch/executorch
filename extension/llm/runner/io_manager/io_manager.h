@@ -268,6 +268,11 @@ class ET_EXPERIMENTAL IOManager {
     return model_outputs[0].toTensor();
   }
 
+  /// Index of the logits among outputs of a loaded generation method.
+  virtual size_t logits_output_index() const {
+    return 0;
+  }
+
   // A fixed total capacity does not imply the same maximum per-method step.
   virtual bool has_fixed_context_limit() const {
     return false;

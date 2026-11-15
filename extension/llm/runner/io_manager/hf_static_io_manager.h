@@ -31,9 +31,10 @@ namespace llm {
  * Version 1 supports float32 and float16 caches. See the versioned contract
  * in docs/source/llm-hf-static-io-contract.md for metadata and padding rules.
  *
- * Sliding-window layers may hold window-sized caches (HF's): get_max_context_len
- * defines the context, and a window's mask also marks a prompt chunk's padding
- * rows (all false), so the program shifts the window by the real rows only.
+ * Sliding-window layers may hold window-sized caches (HF's):
+ * get_max_context_len defines the context, and a window's mask also marks a
+ * prompt chunk's padding rows (all false), so the program shifts the window by
+ * the real rows only.
  *
  * This IOManager owns the caches and counters, one set shared by every method
  * (from the I/O buffer allocator when there is one, so a delegate reads them in
@@ -77,6 +78,10 @@ class ET_EXPERIMENTAL HfStaticIOManager : public IOManager {
   runtime::Result<executorch::aten::Tensor> logits(
       const std::vector<runtime::EValue>& model_outputs,
       const std::string& method) override;
+
+  size_t logits_output_index() const override {
+    return 3 * static_cast<size_t>(num_layers_);
+  }
 
   std::pair<std::string, std::string> method_names(
       const std::unordered_set<std::string>& available) const override;
