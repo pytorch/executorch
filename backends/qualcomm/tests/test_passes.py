@@ -24,6 +24,7 @@ from executorch.backends.qualcomm._passes import (
     InsertReshapeForReduceOps,
     LayoutTransform,
     LiftConstantScalarOperands,
+    LpaiPartitionFallbackSupport,
     RecomposeRmsNorm,
     Remove0DTensor,
     RemoveRedundancy,
@@ -83,6 +84,7 @@ from executorch.backends.qualcomm.tests.models import (
 from executorch.backends.qualcomm.tests.tester import ToEdgeTransformAndLower
 from executorch.backends.qualcomm.utils.constants import (
     QCOM_AXIS_ORDER,
+    QCOM_BYPASS_NODE,
     QCOM_DTYPE,
     QCOM_ENCODING,
     QCOM_FALLBACK_NODE,
@@ -1975,6 +1977,42 @@ class TestPasses(unittest.TestCase):
         graph_module = ConvertFullLikeToFull()(ep.graph_module).graph_module
         with mode:
             self.assertEqual(graph_module(x)[0].device, x.device)
+    def test_lpai_partition_fallback_support_preserve_io_qdq_normalizes_16a8w_boundary_dtype(
+        self,
+    ):
+        class AddSelf(torch.nn.Module):
+            def forward(self, x):
+                return x + x
+
+        edge_program = to_edge(
+            torch.export.export(AddSelf(), (torch.randn(2, 2),), strict=True)
+        ).exported_program()
+
+        input_node = next(n for n in edge_program.graph.nodes if n.op == "placeholder")
+        # 16a8w activations (QuantDtype.use_16a8w) declare quant_min=0/quant_max=65535
+        # but get stored with dtype=torch.int32, PyTorch's container for a uint16 range.
+        input_node.meta[QCOM_QUANT_ATTRS] = {
+            QCOM_ENCODING: exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
+            QCOM_SCALE: 1 / 65535,
+            QCOM_ZERO_POINT: 0,
+            QCOM_QUANT_MIN: 0,
+            QCOM_QUANT_MAX: 65535,
+            QCOM_DTYPE: torch.int32,
+        }
+
+        LpaiPartitionFallbackSupport(edge_program=edge_program).preserve_io_qdq(
+            edge_program.graph_module
+        )
+
+        q_node = next(
+            n for n in edge_program.graph.nodes if n.meta.get(QCOM_FALLBACK_NODE)
+        )
+        dq_node = next(
+            n for n in edge_program.graph.nodes if n.meta.get(QCOM_BYPASS_NODE)
+        )
+        self.assertEqual(torch.uint16, q_node.meta["val"].dtype)
+        self.assertEqual(torch.uint16, q_node.meta[QCOM_QUANT_ATTRS][QCOM_DTYPE])
+        self.assertEqual(torch.uint16, dq_node.args[-1])
 
     def test_mha_to_sha(self):
         from executorch.backends.qualcomm.utils.utils import convert_linear_to_conv2d
