@@ -69,8 +69,11 @@ QnnManager::~QnnManager() {
 
 QnnManager::QnnManager(
     const QnnExecuTorchOptions* options,
-    const QnnExecuTorchContextBinary& qnn_executorch_context_binary)
-    : qnn_context_blob_(qnn_executorch_context_binary), options_(options) {
+    const QnnExecuTorchContextBinary& qnn_executorch_context_binary,
+    const QnnRuntimeSpecs& runtime_specs)
+    : qnn_context_blob_(qnn_executorch_context_binary),
+      options_(options),
+      runtime_specs_(runtime_specs) {
   QnnExecuTorchBackendType backend_type =
       options->backend_options()->backend_type();
 
@@ -354,7 +357,8 @@ Error QnnManager::InitContext(
         qnn_context_blob_,
         options_,
         qnn_dlc_manager_.get(),
-        spill_fill_handle);
+        spill_fill_handle,
+        runtime_specs_);
     ET_CHECK_OR_RETURN_ERROR(
         backend_params_ptr_ != nullptr,
         Internal,

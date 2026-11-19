@@ -48,7 +48,8 @@ void* align_ptr(void* ptr) {
 // Code logic below is similar to qnn_executor_runner to load pte file.
 QnnExecuTorchIdlWrapper::QnnExecuTorchIdlWrapper(
     const char* pte_path,
-    const int method_index) {
+    const int method_index,
+    const int load_flags) {
   Result<FileDataLoader> loader =
       FileDataLoader::from(pte_path, QNN_CTX_BIN_ALIGNMENT);
   FARF(RUNTIME_HIGH, "Loading file %s.", pte_path);
@@ -108,8 +109,18 @@ QnnExecuTorchIdlWrapper::QnnExecuTorchIdlWrapper(
         memory_allocator_.get(), planned_memory_.get());
   }
 
-  Result<Method> method =
-      program_->load_method(*method_name, memory_manager_.get(), &etdump_gen_);
+  if (load_flags & LOAD_FLAG_LPAI_ENABLE_ISLAND) {
+    FARF(RUNTIME_HIGH, "Requesting LPAI island mode for %s", pte_path);
+    qnn_backend_options_.set_option(QNN_RUNTIME_LPAI_ENABLE_ISLAND, true);
+    backend_options_map_.set_options(QNN_BACKEND, qnn_backend_options_.view());
+  }
+
+  Result<Method> method = program_->load_method(
+      *method_name,
+      memory_manager_.get(),
+      &etdump_gen_,
+      /*named_data_map=*/nullptr,
+      &backend_options_map_);
   if (!method.ok()) {
     FARF(
         RUNTIME_ERROR,

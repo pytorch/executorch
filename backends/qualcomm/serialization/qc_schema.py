@@ -112,7 +112,9 @@ _soc_info_table = {
     QcomChipset.SAR2230P: SocInfo(
         QcomChipset.SAR2230P, HtpInfo(HtpArch.V81, 4), LpaiInfo(LpaiHardwareVersion.V6)
     ),
-    QcomChipset.SW6100: SocInfo(QcomChipset.SW6100, HtpInfo(HtpArch.V81, 4)),
+    QcomChipset.SW6100: SocInfo(
+        QcomChipset.SW6100, HtpInfo(HtpArch.V81, 4), LpaiInfo(LpaiHardwareVersion.V6)
+    ),
     QcomChipset.QCM6490: SocInfo(QcomChipset.QCM6490, HtpInfo(HtpArch.V68, 2)),
     QcomChipset.SM8845: SocInfo(QcomChipset.SM8845, HtpInfo(HtpArch.V81, 8)),
     QcomChipset.SA8540: SocInfo(QcomChipset.SA8540, HtpInfo(HtpArch.V68, 8)),
