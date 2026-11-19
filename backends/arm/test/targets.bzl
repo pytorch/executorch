@@ -94,6 +94,7 @@ def define_arm_tests():
         "misc/test_arm_runner_server.py",
         "misc/test_version_xfail.py",
         "misc/test_compile_spec.py",
+        "misc/test_runner_utils.py",
         "misc/test_conv1d_activation_partitioning.py",
         "misc/test_diff_pte.py",
         "misc/test_parse_ethosu_delegate_metadata.py",
@@ -149,6 +150,8 @@ def define_arm_tests():
     for test_file in test_files:
         test_file_name = paths.basename(test_file)
         test_name = test_file_name.replace("test_", "").replace(".py", "")
+        if test_file == "misc/test_runner_utils.py":
+            test_name = "runner_utils_test"
         test_env = {
             "TEST_RUNTIME_IS_NOT_OSS": "1" if not runtime.is_oss else "0",
         }
