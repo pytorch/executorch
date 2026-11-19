@@ -85,6 +85,12 @@ class QnnContext {
   virtual executorch::runtime::Error AfterConfigure() {
     return executorch::runtime::Error::Ok;
   };
+  QnnImplementation* GetImplementation() const {
+    return implementation_;
+  }
+  QnnBackend* GetBackend() const {
+    return backend_;
+  }
 
  private:
   void WriteHeapProfile();
