@@ -7,11 +7,13 @@ from typing import Optional
 
 import torch
 from executorch.backends.arm.tosa.dialect.lib import TosaValueError
+from executorch.backends.arm.tosa.dialect.ops._common import validate_mx_operand
 from executorch.backends.arm.tosa.dialect.ops_registration import register_tosa_op
 from executorch.backends.arm.tosa.specification import (
     get_context_spec,
     TosaSpecification,
 )
+from executorch.backends.arm.tosa.tosa_mx_tensor import TosaMxTensor
 
 
 def validate_conv2d_args_dtypes(  # noqa: C901
@@ -21,6 +23,19 @@ def validate_conv2d_args_dtypes(  # noqa: C901
     bias: Optional[torch.Tensor] = None,
     op: str = "CONV2D",
 ) -> torch.dtype:
+    if isinstance(bias, TosaMxTensor):
+        raise TosaValueError(f"{op} requires an ordinary bias tensor", op=op)
+    if isinstance(x, TosaMxTensor) or isinstance(weight, TosaMxTensor):
+        if op != "CONV2D":
+            raise TosaValueError(
+                f"Composite operands are not implemented for {op}", op=op
+            )
+        validate_mx_operand(x, op)
+        validate_mx_operand(weight, op)
+        if bias is not None and bias.dtype != torch.float32:
+            raise TosaValueError("Composite CONV2D requires FP32 bias", op=op)
+        return torch.float32
+
     output_dtype = None
     supported_int_types = (torch.int8, torch.int16)
     supported_float_types = [
@@ -108,7 +123,7 @@ def conv_output_dim(
 @register_tosa_op(
     "CONV2D(Tensor input, "
     "Tensor weight, "
-    "Tensor bias, "
+    "Tensor? bias, "
     "int[2] stride, "
     "SymInt[4] pad, "
     "int[2] dilation) -> Tensor",  # schema
@@ -117,7 +132,7 @@ def conv_output_dim(
 def CONV2D(
     x: torch.Tensor,
     weight: torch.Tensor,
-    bias: torch.Tensor,
+    bias: Optional[torch.Tensor],
     stride: list[int],
     pad: list[int | torch.SymInt],
     dilation: list[int],
@@ -126,6 +141,26 @@ def CONV2D(
 
     output_dtype = validate_conv2d_args_dtypes(tosa_spec, x, weight, bias, op="CONV2D")
 
+    if isinstance(x, TosaMxTensor):
+        if x.ndim != 4 or weight.ndim != 4 or x.shape[-1] != weight.shape[-1]:
+            raise TosaValueError(
+                "CONV2D requires compatible NHWC/OHWI shapes", op="CONV2D"
+            )
+        if len(stride) != 2 or len(dilation) != 2 or len(pad) != 4:
+            raise TosaValueError(
+                "CONV2D requires stride/dilation pairs and four pads", op="CONV2D"
+            )
+        if any(v <= 0 for v in (*stride, *dilation, *weight.shape[1:3])) or any(
+            isinstance(v, int) and v < 0 for v in pad
+        ):
+            raise TosaValueError("CONV2D has invalid spatial parameters", op="CONV2D")
+        if bias is not None and (
+            bias.ndim != 1 or bias.shape[0] not in (1, weight.shape[0])
+        ):
+            raise TosaValueError(
+                "CONV2D requires bias with one value or one per output channel",
+                op="CONV2D",
+            )
     N = x.shape[0]
     H_in, W_in = x.shape[1:3]
     C_out = weight.shape[0]
@@ -136,4 +171,11 @@ def CONV2D(
         W_in, weight.shape[2], stride[1], pad[2], pad[3], dilation[1]
     )
     output_shape = [N, H_out, W_out, C_out]
+    if isinstance(x, TosaMxTensor):
+        return x.payload.new_empty(output_shape, dtype=output_dtype)
     return torch.empty(size=output_shape, dtype=output_dtype)
+
+
+@TosaMxTensor.implements(torch.ops.tosa.CONV2D.default)
+def _mx_conv2d_dispatch(func, types, args, kwargs):
+    return CONV2D(*args, **kwargs)
