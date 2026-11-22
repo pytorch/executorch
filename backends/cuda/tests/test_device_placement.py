@@ -184,9 +184,10 @@ class CudaDevicePlacementTest(unittest.TestCase):
     def test_nonzero_result_read_by_delegates(self):
         """The nonzero result is copied into the default dim order before
         partitioning. So a CUDA add that reads it, and one that reads an op on
-        it, are compiled for the layout they read, and a portable select reads
-        the copy. Both adds must be delegated, or the portable add would hide
-        a layout the delegate reads wrong."""
+        it, are compiled for the layout they read. to_executorch then folds the
+        copy into nonzero, which writes that layout for the adds and the
+        portable select. Both adds must be delegated, or the portable add would
+        hide a layout the delegate reads wrong."""
 
         class Model(torch.nn.Module):
             def forward(self, x):

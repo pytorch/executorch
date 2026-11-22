@@ -19,7 +19,12 @@ from executorch.exir import (
     to_edge,
     to_edge_transform_and_lower,
 )
-from executorch.exir.backend.partitioner import Partitioner, PartitionResult
+from executorch.exir.backend.partitioner import (
+    DelegationSpec,
+    Partitioner,
+    PartitionResult,
+)
+from executorch.exir.backend.test.demo_backend import DemoBackend
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
 
@@ -60,6 +65,16 @@ from torch.testing import FileCheck
 class NoOpPartitioner(Partitioner):
     def partition(self, exported_program: ExportedProgram) -> PartitionResult:
         return PartitionResult(exported_program, {})
+
+
+class NonzeroCopyPartitioner(Partitioner):
+    def partition(self, exported_program: ExportedProgram) -> PartitionResult:
+        for node in exported_program.graph.nodes:
+            if node.target == exir_ops.edge.dim_order_ops._clone_dim_order.default:
+                node.meta["delegation_tag"] = "copy"
+        return PartitionResult(
+            exported_program, {"copy": DelegationSpec(DemoBackend.__name__, [])}
+        )
 
 
 class TestMemoryFormatOpsPass(unittest.TestCase):
@@ -590,6 +605,79 @@ class TestMemoryFormatOpsPass(unittest.TestCase):
         # A caller that reads the data row by row gets the right indices.
         self.assertTrue(output.is_contiguous())
         torch.testing.assert_close(output, torch.nonzero(x))
+
+    def test_nonzero_writes_default_dim_order_without_copy(self) -> None:
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                indices = torch.nonzero(x)
+                return indices, indices + 1
+
+        model = Model()
+        x = torch.tensor([[0.0, 1.0, 2.0], [3.0, 0.0, 0.0]])
+        program = to_edge(export(model, (x,), strict=True)).to_executorch()
+        exported_program = program.exported_program()
+        nonzero, add = [
+            node
+            for node in exported_program.graph.nodes
+            if isinstance(node.target, torch._ops.OpOverload)
+        ]
+        self.assertEqual(nonzero.target, torch.ops.aten.nonzero.out)
+        self.assertEqual(add.target, torch.ops.aten.add.out)
+        self.assertEqual(list(nonzero.meta["spec"].dim_order), [0, 1])
+        names = {node.name for node in exported_program.graph.nodes}
+        for spec in exported_program.graph_signature.output_specs:
+            self.assertIn(spec.arg.name, names)
+        module = _load_for_executorch_from_buffer(program.buffer)
+        outputs = module.run_method("forward", (x,))
+        for output, expected in zip(outputs, model(x), strict=True):
+            torch.testing.assert_close(output, expected)
+
+    def test_delegated_copy_of_nonzero_result_kept(self) -> None:
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return torch.nonzero(x) + 1
+
+        # The delegate reads the result of nonzero in the layout of ATen.
+        x = torch.tensor([[0.0, 1.0, 2.0], [3.0, 0.0, 0.0]])
+        edge = to_edge(export(Model(), (x,), strict=True))
+        program = edge.to_backend(NonzeroCopyPartitioner()).to_executorch()
+        (nonzero,) = [
+            node
+            for node in program.exported_program().graph.nodes
+            if node.target == torch.ops.aten.nonzero.out
+        ]
+        (delegate,) = nonzero.users
+        self.assertEqual(
+            delegate.target, torch.ops.higher_order.executorch_call_delegate
+        )
+        self.assertEqual(list(nonzero.meta["spec"].dim_order), [1, 0])
+
+    def test_nonzero_in_cond_body_writes_default_dim_order_without_copy(
+        self,
+    ) -> None:
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                def body(x):
+                    return torch.nonzero(x).sum(dim=0)
+
+                return torch.cond(x.sum() > 0, body, body, (x,))
+
+        model = Model()
+        x = torch.tensor([[0.0, 1.0, 2.0], [3.0, 0.0, 0.0]])
+        program = to_edge(export(model, (x,), strict=True)).to_executorch()
+        nonzeros = [
+            node
+            for module in program.exported_program().graph_module.modules()
+            if isinstance(module, torch.fx.GraphModule)
+            for node in module.graph.nodes
+            if node.target == torch.ops.aten.nonzero.out
+        ]
+        self.assertTrue(nonzeros)
+        for nonzero in nonzeros:
+            self.assertEqual(list(nonzero.meta["spec"].dim_order), [0, 1])
+        module = _load_for_executorch_from_buffer(program.buffer)
+        (output,) = module.run_method("forward", (x,))
+        torch.testing.assert_close(output, model(x))
 
     def test_nonzero_dim_order_pass_skips_graph_without_nonzero(self) -> None:
         graph_module = (

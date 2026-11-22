@@ -83,7 +83,8 @@ void nonzero(KernelRuntimeContext& ctx, const Tensor& input, Tensor& output) {
       InvalidArgument, );
 
   int64_t* out_data = output.mutable_data_ptr<int64_t>();
-  // ATen returns nonzero column by column, and exported programs keep that.
+  // ATen returns nonzero column by column, in dim order (1, 0). Programs keep
+  // that order when export keeps a copy after nonzero, and in older programs.
   size_t out_strides[kTensorDimensionLimit];
   ET_KERNEL_CHECK(
       ctx,
