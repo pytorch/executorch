@@ -291,7 +291,9 @@ runtime::Error Module::load(
 runtime::Error Module::load_internal(
     const Program::Verification verification,
     bool has_backend_options) {
-  if (!is_loaded()) {
+  // Not is_loaded(), which a subclass can override: a second load would
+  // either find no loader or replace the program that loaded methods use.
+  if (!program_ && !ptn_) {
     if (!data_loader_) {
       auto data_loader_result = make_data_loader(file_path_, load_mode_);
       if (!data_loader_result.ok()) {
@@ -376,11 +378,15 @@ runtime::Error Module::load_internal(
     if (!res_program.ok()) {
       return res_program.error();
     }
-    auto program =
-        std::make_unique<std::remove_reference_t<decltype(*res_program)>>(
-            std::move(*res_program));
+    // The program reads from its loader, so it owns the loader. A pair deletes
+    // the program first. It is allocated before it takes the loader, so a
+    // failed allocation leaves the loader for a retry.
+    auto program_and_loader = std::make_shared<
+        std::pair<std::unique_ptr<runtime::DataLoader>, Program>>(
+        nullptr, std::move(*res_program));
+    program_and_loader->first = std::move(data_loader_);
     program_ = std::shared_ptr<Program>(
-        program.release(), [](Program* pointer) { delete pointer; });
+        program_and_loader, &program_and_loader->second);
   }
   return runtime::Error::Ok;
 }

@@ -24,6 +24,94 @@
 using namespace ::executorch::extension;
 using namespace ::executorch::runtime;
 
+// GCC defines __SANITIZE_*__ but has __has_feature only from version 14.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) || \
+    defined(__SANITIZE_HWADDRESS__)
+#define MODULE_TEST_SANITIZED
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || \
+    __has_feature(memory_sanitizer) || __has_feature(leak_sanitizer) ||    \
+    __has_feature(hwaddress_sanitizer)
+#define MODULE_TEST_SANITIZED
+#endif
+#endif
+
+// The scalar operator new below makes a chosen call throw, but not everywhere:
+// - Some toolchains compile with -D_GLIBCXX_RESTRICT_EXCEPTIONS against a
+//   libstdc++ patched to then declare std::allocator allocation noexcept.
+//   There, a bad_alloc from it would call std::terminate.
+// - The address, thread, memory, leak and hwaddress sanitizer runtimes define
+//   these operators themselves. With Clang's static runtimes a second
+//   definition does not link, so those builds do not use it.
+// - The MSVC standard library allocates in the move constructor of
+//   unordered_map, which the noexcept move of MergedDataMap runs, so a
+//   bad_alloc there calls std::terminate.
+#if ET_HAS_EXCEPTIONS && !defined(_GLIBCXX_RESTRICT_EXCEPTIONS) && \
+    !defined(MODULE_TEST_SANITIZED) && !defined(_MSC_VER)
+#define MODULE_TEST_FAILS_ALLOCATIONS
+#endif
+
+#ifdef MODULE_TEST_FAILS_ALLOCATIONS
+namespace {
+// When not negative, how many allocations succeed before one throws.
+thread_local int allocations_before_failure = -1;
+} // namespace
+
+void* operator new(std::size_t size) {
+  if (allocations_before_failure >= 0 && allocations_before_failure-- == 0) {
+    throw std::bad_alloc();
+  }
+  if (void* pointer = std::malloc(size == 0 ? 1 : size)) {
+    return pointer;
+  }
+  throw std::bad_alloc();
+}
+
+void operator delete(void* pointer) noexcept {
+  std::free(pointer);
+}
+
+void operator delete(void* pointer, std::size_t) noexcept {
+  std::free(pointer);
+}
+
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+  try {
+    return ::operator new(size);
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  }
+}
+
+void operator delete(void* pointer, const std::nothrow_t&) noexcept {
+  std::free(pointer);
+}
+
+namespace {
+// Fails each scalar operator new call of the first load() in turn, then checks
+// that loading again works.
+template <typename MakeModule>
+void expect_load_survives_failed_allocations(MakeModule make_module) {
+  for (int allocation = 0;; ++allocation) {
+    auto module = make_module();
+    allocations_before_failure = allocation;
+    try {
+      (void)module->load();
+    } catch (const std::bad_alloc&) {
+    }
+    const bool failed = allocations_before_failure < 0;
+    allocations_before_failure = -1;
+    EXPECT_EQ(module->load(), Error::Ok) << "allocation " << allocation;
+    EXPECT_EQ(module->load_method("forward"), Error::Ok)
+        << "allocation " << allocation;
+    if (!failed) {
+      break;
+    }
+  }
+}
+} // namespace
+#endif
+
 class ModuleTest : public ::testing::Test {
  protected:
   static void SetUpTestSuite() {
@@ -422,6 +510,116 @@ TEST_F(ModuleTest, TestProgramPersistenceAndReuseAfterModuleDestruction) {
 
   const auto expected = make_tensor_ptr({2, 2}, {2.f, 4.f, 6.f, 8.f});
   EXPECT_TENSOR_CLOSE(result->at(0).toTensor(), *expected.get());
+}
+
+namespace {
+class TrackedLoader final : public DataLoader {
+ public:
+  TrackedLoader(
+      std::unique_ptr<DataLoader> loader,
+      bool& destroyed,
+      bool& freed_after_destroyed)
+      : loader_(std::move(loader)),
+        destroyed_(destroyed),
+        freed_after_destroyed_(freed_after_destroyed) {}
+  ~TrackedLoader() override {
+    destroyed_ = true;
+  }
+  Result<FreeableBuffer> load(
+      size_t offset,
+      size_t size,
+      const SegmentInfo& segment_info) const override {
+    auto buffer = loader_->load(offset, size, segment_info);
+    if (!buffer.ok()) {
+      return buffer.error();
+    }
+    // A loader may free its buffers through its own state, so the program
+    // must free them before the loader is deleted.
+    auto* held =
+        new Held{std::move(*buffer), destroyed_, freed_after_destroyed_};
+    return FreeableBuffer(
+        held->buffer.data(),
+        held->buffer.size(),
+        [](void* context, void*, size_t) {
+          auto* held = static_cast<Held*>(context);
+          if (held->destroyed) {
+            held->freed_after_destroyed = true;
+          }
+          delete held;
+        },
+        held);
+  }
+  Result<size_t> size() const override {
+    return loader_->size();
+  }
+
+ private:
+  struct Held {
+    FreeableBuffer buffer;
+    const bool& destroyed;
+    bool& freed_after_destroyed;
+  };
+  std::unique_ptr<DataLoader> loader_;
+  bool& destroyed_;
+  bool& freed_after_destroyed_;
+};
+} // namespace
+
+TEST_F(ModuleTest, TestProgramKeepsItsLoaderAlive) {
+  auto file = FileDataLoader::from(model_path_.c_str());
+  ASSERT_EQ(file.error(), Error::Ok);
+  bool destroyed = false;
+  bool freed_after_destroyed = false;
+  std::shared_ptr<Program> program;
+  {
+    Module owner(std::make_unique<TrackedLoader>(
+        std::make_unique<FileDataLoader>(std::move(*file)),
+        destroyed,
+        freed_after_destroyed));
+    ASSERT_EQ(owner.load(), Error::Ok);
+    program = owner.program();
+  }
+  // Programs load delegate and data segments through the loader on demand.
+  EXPECT_FALSE(destroyed);
+  // A weak pointer keeps the control block, but not the program or its loader.
+  std::weak_ptr<Program> weak_program = program;
+  program.reset();
+  EXPECT_TRUE(weak_program.expired());
+  EXPECT_TRUE(destroyed);
+  EXPECT_FALSE(freed_after_destroyed);
+}
+
+TEST_F(ModuleTest, TestLoadRetriesAfterAFailedAllocation) {
+#ifdef MODULE_TEST_FAILS_ALLOCATIONS
+  expect_load_survives_failed_allocations([&] {
+    auto file = FileDataLoader::from(model_path_.c_str());
+    EXPECT_EQ(file.error(), Error::Ok);
+    return std::make_unique<Module>(
+        std::make_unique<FileDataLoader>(std::move(*file)));
+  });
+  expect_load_survives_failed_allocations(
+      [&] { return std::make_unique<Module>(model_path_); });
+#else
+  GTEST_SKIP() << "Allocations cannot be failed in this build";
+#endif
+}
+
+namespace {
+class LateModule final : public Module {
+ public:
+  using Module::Module;
+  bool is_loaded() const override {
+    return false;
+  }
+};
+} // namespace
+
+TEST_F(ModuleTest, TestLoadAgainWhenASubclassIsNotReady) {
+  auto file = FileDataLoader::from(model_path_.c_str());
+  ASSERT_EQ(file.error(), Error::Ok);
+  LateModule module(std::make_unique<FileDataLoader>(std::move(*file)));
+  ASSERT_EQ(module.load(), Error::Ok);
+  EXPECT_EQ(module.load(), Error::Ok);
 }
 
 TEST_F(ModuleTest, TestConcurrentExecutionWithSharedProgram) {
