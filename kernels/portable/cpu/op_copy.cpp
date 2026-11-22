@@ -17,6 +17,7 @@ namespace executor {
 namespace native {
 
 using Tensor = executorch::aten::Tensor;
+using namespace executorch::ET_RUNTIME_NAMESPACE;
 
 // copy.out(const Tensor& in, const Tensor& src, bool non_blocking, Tensor(a!)
 // out) -> Tensor(a!), see caffe2/aten/src/ATen/native/Copy.cpp
@@ -47,26 +48,69 @@ Tensor& copy_out(
   ET_DEFINE_OPERATOR_NAME(op_name, "copy.out");
 
   // Use direct copy fast path if broadcast is not needed and tensors are
-  // non-empty
+  // non-empty. src can be in another dim order, like the result of nonzero,
+  // and either tensor may have no strides, so read them through the dim order
+  // copies or get_data_strides(), never through strides().
   if (internal::sizes_match_ignoring_leading_1s(out.sizes(), src.sizes()) &&
       src.numel() > 0 && out.nbytes() >= src.nbytes() &&
       tensors_have_same_dtype(src, out)) {
-    std::memcpy(out.mutable_data_ptr(), src.const_data_ptr(), src.nbytes());
-  } else {
-    ET_SWITCH_REALHBBF16_TYPES(in.scalar_type(), ctx, op_name, CTYPE, [&]() {
-      utils::apply_bitensor_elementwise_fn<
-          CTYPE,
-          op_name,
-          utils::SupportedTensorDtypes::REALHBBF16>(
-          [](ET_UNUSED const CTYPE _, const CTYPE val_src) { return val_src; },
+    if (tensor_data_is_in_default_dim_order(out)) {
+      ET_KERNEL_CHECK(
           ctx,
-          in,
-          utils::SupportedTensorDtypes::REALHBBF16,
-          src,
-          utils::SupportedTensorDtypes::REALHBBF16,
+          copy_to_default_dim_order(src, out.mutable_data_ptr()) == Error::Ok,
+          InvalidArgument,
           out);
-    });
+      return out;
+    }
+    if (tensor_data_is_in_default_dim_order(src)) {
+      ET_KERNEL_CHECK(
+          ctx,
+          copy_from_default_dim_order(src.const_data_ptr(), out) == Error::Ok,
+          InvalidArgument,
+          out);
+      return out;
+    }
+    size_t src_strides[kTensorDimensionLimit];
+    size_t out_strides[kTensorDimensionLimit];
+    ET_KERNEL_CHECK(
+        ctx,
+        get_data_strides(src, src_strides) == Error::Ok &&
+            get_data_strides(out, out_strides) == Error::Ok,
+        InvalidArgument,
+        out);
+    if (src.dim() == out.dim() &&
+        std::equal(src_strides, src_strides + src.dim(), out_strides)) {
+      std::memcpy(out.mutable_data_ptr(), src.const_data_ptr(), src.nbytes());
+      return out;
+    }
   }
+
+  // The elementwise path reads the strides of out and of every input dim whose
+  // size is not 1, so only an input with one element may lack strides. An
+  // empty out reads no strides.
+  const auto has_strides = [](const Tensor& t) {
+    return t.strides().size() == static_cast<size_t>(t.dim());
+  };
+  ET_KERNEL_CHECK(
+      ctx,
+      out.numel() == 0 ||
+          ((has_strides(in) || in.numel() == 1) &&
+           (has_strides(src) || src.numel() == 1) && has_strides(out)),
+      InvalidArgument,
+      out);
+  ET_SWITCH_REALHBBF16_TYPES(in.scalar_type(), ctx, op_name, CTYPE, [&]() {
+    utils::apply_bitensor_elementwise_fn<
+        CTYPE,
+        op_name,
+        utils::SupportedTensorDtypes::REALHBBF16>(
+        [](ET_UNUSED const CTYPE _, const CTYPE val_src) { return val_src; },
+        ctx,
+        in,
+        utils::SupportedTensorDtypes::REALHBBF16,
+        src,
+        utils::SupportedTensorDtypes::REALHBBF16,
+        out);
+  });
 
   return out;
 }
