@@ -402,3 +402,74 @@ TEST_F(OpScatterAddOutTest, DynamicShapeUnbound) {
   test_dynamic_shape(
       {1, 1, 1}, torch::executor::TensorShapeDynamism::DYNAMIC_UNBOUND);
 }
+
+TEST_F(OpScatterAddOutTest, ChannelsLastInputs) {
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+
+  // self[0, c, h, w] is 4 * c + 2 * h + w and src[0, c, h, w] is 10 more,
+  // both stored channels last.
+  Tensor self =
+      tf_data.make_channels_last({1, 2, 2, 2}, {0, 4, 1, 5, 2, 6, 3, 7});
+  Tensor index = tf_index.make({1, 1, 2, 2}, {1, 0, 0, 1});
+  Tensor src = tf_data.make_channels_last(
+      {1, 2, 2, 2}, {10, 14, 11, 15, 12, 16, 13, 17});
+  Tensor out = tf_data.zeros({1, 2, 2, 2});
+  op_scatter_add_out(self, 1, index, src, out);
+  EXPECT_TENSOR_EQ(
+      out, tf_data.make({1, 2, 2, 2}, {0, 12, 14, 3, 14, 5, 6, 20}));
+}
+
+TEST_F(OpScatterAddOutTest, ColumnMajorIndex) {
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+
+  // The index is [[2, 0], [1, 0]], stored column by column.
+  Tensor self = tf_data.make({2, 3}, {10, 20, 30, 40, 50, 60});
+  Tensor index =
+      tf_index.make_with_dimorder({2, 2}, {2, 1, 0, 0}, /*dim_order=*/{1, 0});
+  Tensor src = tf_data.make({2, 2}, {1, 2, 3, 4});
+  Tensor out = tf_data.zeros({2, 3});
+  op_scatter_add_out(self, 1, index, src, out);
+  // clang-format off
+  EXPECT_TENSOR_EQ(out, tf_data.make({2, 3}, {12, 20, 31,
+                                              44, 53, 60}));
+  // clang-format on
+}
+
+TEST_F(OpScatterAddOutTest, OutInAnotherDimOrderDies) {
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+
+  Tensor self =
+      tf_data.make_channels_last({1, 2, 2, 2}, {0, 4, 1, 5, 2, 6, 3, 7});
+  Tensor index = tf_index.make({1, 1, 1, 1}, {0});
+  Tensor src = tf_data.make_channels_last({1, 1, 1, 1}, {1});
+  Tensor out = tf_data.zeros_channels_last({1, 2, 2, 2});
+  ET_SKIP_IF(
+      torch::executor::testing::SupportedFeatures::get()->is_aten,
+      "ATen kernel can handle non-default dim order");
+  ET_EXPECT_KERNEL_FAILURE(
+      context_, op_scatter_add_out(self, 1, index, src, out));
+}
+
+#ifndef USE_ATEN_LIB
+TEST_F(OpScatterAddOutTest, SrcWithoutStrides) {
+  using executorch::runtime::etensor::TensorImpl;
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+
+  TensorImpl::SizesType src_sizes[2] = {2, 2};
+  float src_data[4] = {1, 2, 3, 4};
+  TensorImpl src_impl(ScalarType::Float, 2, src_sizes, src_data);
+  Tensor src(&src_impl);
+  Tensor self = tf_data.make({2, 3}, {10, 20, 30, 40, 50, 60});
+  Tensor index = tf_index.make({2, 2}, {2, 0, 1, 0});
+  Tensor out = tf_data.zeros({2, 3});
+  op_scatter_add_out(self, 1, index, src, out);
+  // clang-format off
+  EXPECT_TENSOR_EQ(out, tf_data.make({2, 3}, {12, 20, 31,
+                                              44, 53, 60}));
+  // clang-format on
+}
+#endif // USE_ATEN_LIB
