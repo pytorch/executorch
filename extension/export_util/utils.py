@@ -12,7 +12,13 @@ from typing import Any, Dict, Optional, Tuple, Union
 import executorch.exir as exir
 
 import torch
-from executorch.exir import EdgeProgramManager, ExecutorchProgramManager, to_edge
+from executorch.exir import (
+    EdgeProgramManager,
+    ExecutorchProgram,
+    ExecutorchProgramManager,
+    to_edge,
+)
+from executorch.exir.program._program import _data_moved
 from executorch.exir.tracer import Value
 from torch.export import export, ExportedProgram
 
@@ -134,19 +140,40 @@ def export_to_exec_prog(
 
 
 def save_pte_program(
-    prog: ExecutorchProgramManager, model_name: str, output_dir: str = ""
+    prog: Union[ExecutorchProgramManager, ExecutorchProgram],
+    model_name: str,
+    output_dir: str = "",
+    *,
+    consume: bool = False,
 ) -> str:
+    """Save `prog` as a `.pte` file, and its data files into `output_dir`. `consume`
+    works as in `ExecutorchProgramManager.save`."""
     if model_name.endswith(".pte"):
         filename = model_name
     else:
         filename = os.path.join(output_dir, f"{model_name}.pte")
 
     if isinstance(prog, ExecutorchProgramManager):
-        prog.save(filename)
+        prog.save(filename, consume=consume)
+        try:
+            prog.write_tensor_data_to_file(outdir=output_dir, consume=consume)
+        except BaseException as e:
+            note = f"{filename} was saved."
+            if not consume or not _data_moved(list(prog._tensor_data.values())):
+                note += (
+                    " Only the data files failed, so a retry needs only "
+                    "write_tensor_data_to_file."
+                )
+            e.add_note(note)
+            raise
+    elif consume:
+        raise TypeError(
+            f"consume needs an ExecutorchProgramManager, not {type(prog).__name__}"
+        )
     else:  # The deprecated ExecutorchProgram has no save.
         with open(filename, "wb") as file:
             prog.write_to_file(file)
         logging.info(f"Saved exported program to {filename}")
-    prog.write_tensor_data_to_file(outdir=output_dir)
+        prog.write_tensor_data_to_file(outdir=output_dir)
 
     return filename
