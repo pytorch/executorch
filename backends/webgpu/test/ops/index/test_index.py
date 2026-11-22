@@ -13,6 +13,12 @@ serializes as int32 (downcast_64_bit). Distinct self values + reorder/repeat
 indices make a wrong-gather bug visible. Each config writes `index_<name>.pte`,
 `index_<name>.self.bin` (fp32 self), `index_<name>.idx.bin` (int32 index), and
 `index_<name>.golden.bin` so the native `test_index` self-discovers them.
+
+`gather_column_major` is a `gather` whose index input is stored column by
+column, like the result of `torch.nonzero`; its `.idx.bin` holds the index in
+that storage order. `scale_channels_last` scales the channels of a channels-last
+input, so its result is channels-last too; its `.x.bin` and `.golden.bin` hold
+that storage order.
 """
 
 import os
@@ -35,6 +41,29 @@ CONFIGS = {
 class IndexModule(torch.nn.Module):
     def forward(self, x: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
         return x[idx]
+
+
+class GatherModule(torch.nn.Module):
+    def forward(self, x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+        return torch.gather(x, 0, index)
+
+
+class ScaleChannelsModule(torch.nn.Module):
+    def forward(self, x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+        return x * scale
+
+
+def _column_major_gather_inputs():
+    x = torch.arange(15, dtype=torch.float32).reshape(5, 3) * 3.0 + 0.5
+    index = torch.tensor([[0, 1, 1, 2, 4], [1, 2, 0, 1, 2]]).t()
+    return x, index
+
+
+def _channels_last_scale_inputs():
+    x = torch.arange(120, dtype=torch.float32).reshape(2, 3, 4, 5)
+    x = x.to(memory_format=torch.channels_last)
+    scale = torch.tensor([1.0, 2.0, 3.0]).reshape(1, 3, 1, 1)
+    return x, scale
 
 
 def _inputs(self_len, index_values):
@@ -67,6 +96,16 @@ def _op_delegated(edge, op_substr: str) -> bool:
     return all(op_substr not in str(getattr(n, "target", "")) for n in gm.graph.nodes)
 
 
+def _lower_delegated(module, inputs, op_substr: str):
+    # On portable kernels the native test would pass without testing WebGPU.
+    edge = to_edge_transform_and_lower(
+        torch.export.export(module.eval(), inputs), partitioner=[VulkanPartitioner()]
+    )
+    if not _op_delegated(edge, op_substr):
+        raise ValueError(f"{op_substr} was not delegated")
+    return edge
+
+
 class TestIndex(unittest.TestCase):
     def test_export_delegates(self) -> None:
         for name, (n, iv) in CONFIGS.items():
@@ -90,7 +129,7 @@ class TestIndex(unittest.TestCase):
 
 
 def export_all_index_models(out_dir: str) -> None:
-    """Write index_<name>.pte + .self/.idx/.golden.bin for every config."""
+    """Write the .pte and .bin files of every model that test_index reads."""
     os.makedirs(out_dir, exist_ok=True)
     for name, (n, iv) in CONFIGS.items():
         x, idx = _inputs(n, iv)
@@ -103,6 +142,27 @@ def export_all_index_models(out_dir: str) -> None:
         idx.numpy().astype("<i4").tofile(base + ".idx.bin")
         golden.tofile(base + ".golden.bin")
         print(f"Exported {base}.pte; self {n} -> golden {golden.size} floats")
+
+    x, index = _column_major_gather_inputs()
+    edge = _lower_delegated(GatherModule(), (x, index), "gather")
+    base = os.path.join(out_dir, "gather_column_major")
+    with open(base + ".pte", "wb") as f:
+        f.write(edge.to_executorch().buffer)
+    x.numpy().astype("<f4").tofile(base + ".self.bin")
+    index.t().contiguous().numpy().astype("<i4").tofile(base + ".idx.bin")
+    golden = torch.gather(x, 0, index).numpy().astype("<f4")
+    golden.tofile(base + ".golden.bin")
+    print(f"Exported {base}.pte; golden {golden.size} floats")
+
+    x, scale = _channels_last_scale_inputs()
+    edge = _lower_delegated(ScaleChannelsModule(), (x, scale), "mul")
+    base = os.path.join(out_dir, "scale_channels_last")
+    with open(base + ".pte", "wb") as f:
+        f.write(edge.to_executorch().buffer)
+    x.permute(0, 2, 3, 1).numpy().astype("<f4").tofile(base + ".x.bin")
+    golden = (x * scale).permute(0, 2, 3, 1).numpy().astype("<f4")
+    golden.tofile(base + ".golden.bin")
+    print(f"Exported {base}.pte; golden {golden.size} floats")
 
 
 if __name__ == "__main__":
