@@ -33,6 +33,17 @@ def define_common_targets():
         ],
     )
 
+    runtime.cxx_test(
+        name = "slice_util_test",
+        srcs = ["slice_util_test.cpp"],
+        deps = [
+            "//executorch/runtime/core/exec_aten:lib",
+            "//executorch/runtime/core/exec_aten/testing_util:tensor_util",
+            "//executorch/runtime/kernel:kernel_includes",
+            "//executorch/kernels/portable/cpu/util:slice_util",
+        ],
+    )
+
     # this test requires ET_USE_PYTORCH_HEADERS, which doesn't work in OSS Buck.
     if not runtime.is_oss:
         runtime.cxx_test(
