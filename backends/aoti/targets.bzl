@@ -127,6 +127,7 @@ def _define_python_targets():
             "//caffe2:torch",
             "//executorch/exir/backend:partitioner",
             "//executorch/exir/backend:utils",
+            "//executorch/exir/dialects:lib",
         ],
     )
 
