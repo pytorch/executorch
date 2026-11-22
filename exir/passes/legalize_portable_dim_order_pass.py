@@ -91,6 +91,7 @@ class LegalizePortableDimOrderPass(ExportPass):
         exir_ops.edge.aten.avg_pool3d.default,
         exir_ops.edge.aten.expand_copy.default,
         exir_ops.edge.aten.mean.dim,
+        exir_ops.edge.aten.nonzero.default,
         exir_ops.edge.aten.sum.dim_IntList,
     }
 
