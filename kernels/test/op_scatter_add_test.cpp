@@ -453,6 +453,30 @@ TEST_F(OpScatterAddOutTest, OutInAnotherDimOrderDies) {
       context_, op_scatter_add_out(self, 1, index, src, out));
 }
 
+TEST_F(OpScatterAddOutTest, ValidOneDimInputZeroDimIndexAndOneDimSrc) {
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+
+  Tensor self = tf_data.make({3}, {10, 20, 30});
+  Tensor index = tf_index.make({}, {1});
+  Tensor src = tf_data.make({3}, {5, 6, 7});
+  Tensor out = tf_data.zeros({3});
+  op_scatter_add_out(self, 0, index, src, out);
+  EXPECT_TENSOR_EQ(out, tf_data.make({3}, {10, 25, 30}));
+}
+
+TEST_F(OpScatterAddOutTest, ValidZeroDimInputOneDimIndexAndOneDimSrc) {
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+
+  Tensor self = tf_data.make({}, {10});
+  Tensor index = tf_index.make({3}, {0, 0, 0});
+  Tensor src = tf_data.make({3}, {1, 2, 3});
+  Tensor out = tf_data.zeros({});
+  op_scatter_add_out(self, 0, index, src, out);
+  EXPECT_TENSOR_EQ(out, tf_data.make({}, {16}));
+}
+
 #ifndef USE_ATEN_LIB
 TEST_F(OpScatterAddOutTest, SrcWithoutStrides) {
   using executorch::runtime::etensor::TensorImpl;

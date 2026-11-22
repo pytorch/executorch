@@ -30,6 +30,11 @@ void scatter_add_helper(
     const Tensor& index,
     Tensor& out,
     int64_t dim) {
+  if (index.dim() == 0) {
+    out_data[index_data[0]] += src_data[0];
+    return;
+  }
+
   // The index and src can be in any dim order, so both are read through their
   // strides.
   size_t index_strides[kTensorDimensionLimit];
@@ -106,13 +111,8 @@ Tensor& scatter_add_out(
         InvalidArgument, );
 
     if (index.numel() != 0) {
-      if (self.dim() == 0) {
-        out_data[0] +=
-            static_cast<CTYPE>(nonempty_size(index, 0)) * src_data[0];
-      } else {
-        scatter_add_helper<CTYPE>(
-            ctx, src_data, index_data, out_data, src, index, out, dim);
-      }
+      scatter_add_helper<CTYPE>(
+          ctx, src_data, index_data, out_data, src, index, out, dim);
     }
   });
 
