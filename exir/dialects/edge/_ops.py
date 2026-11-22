@@ -331,7 +331,13 @@ class EdgeOpOverload:
             return getattr(self._op, name)
 
     def __call__(self, *args, **kwargs):
-        return self._op(*args, **kwargs)
+        result = self._op(*args, **kwargs)
+        if self._op is torch.ops.aten.nonzero.default:
+            # ATen gives the result the strides (1, N), but edge programs lay it
+            # out row by row. Delegates that retrace this op get the clone; other
+            # kernels and delegates for nonzero must write rows.
+            return result.clone(memory_format=torch.contiguous_format)
+        return result
 
     def __repr__(self):
         return "<EdgeOpOverload: {}>: schema = {}".format(

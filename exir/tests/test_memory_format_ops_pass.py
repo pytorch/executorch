@@ -519,6 +519,30 @@ class TestMemoryFormatOpsPass(unittest.TestCase):
         except AmbiguousDimOrderError:
             pass  # Expected error
 
+    def test_nonzero_result_is_written_row_by_row(self) -> None:
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                indices = torch.nonzero(x)
+                return indices, x[indices[:, 0], indices[:, 1]], indices.float() / 2
+
+        model = Model()
+        x = torch.tensor([[0.0, 1.0, 2.0], [3.0, 0.0, 0.0]])
+        for skip_dim_order in (False, True):
+            with self.subTest(skip_dim_order=skip_dim_order):
+                program = to_edge(
+                    export(model, (x,), strict=True),
+                    compile_config=EdgeCompileConfig(_skip_dim_order=skip_dim_order),
+                ).to_executorch()
+                module = _load_for_executorch_from_buffer(program.buffer)
+                for sample in (
+                    x,
+                    torch.tensor([[1.0, 0.0, 1.0], [0.0, 1.0, 1.0]]),
+                    torch.zeros(2, 3),
+                ):
+                    outputs = module.run_method("forward", (sample,))
+                    for output, expected in zip(outputs, model(sample), strict=True):
+                        torch.testing.assert_close(output, expected)
+
     # Only test dim order replacement result in lean mode test.
     # This test is irrelevant with operator mode.
     def test_dim_order_replacement(self) -> None:

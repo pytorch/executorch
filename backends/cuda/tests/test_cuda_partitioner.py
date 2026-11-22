@@ -37,7 +37,7 @@ from executorch.backends.cuda.passes.lower_offgraph_kv import (
     parse_offgraph_kv_manifest,
     ring_physical_capacity,
 )
-from executorch.exir import to_edge
+from executorch.exir import EdgeCompileConfig, to_edge
 from executorch.exir._serialize._cord import FileBackedData
 from executorch.exir._serialize._named_data_store import NamedDataStore
 from executorch.exir.backend.backend_details import PreprocessResult
@@ -1008,6 +1008,52 @@ class TestCudaPartitioner(unittest.TestCase):
                 expected_tag,
                 f"Constant placeholder {node.name} has tag '{actual_tag}' but expected '{expected_tag}'",
             )
+
+    def test_as_strided_of_nonzero_result_is_refused(self) -> None:
+        """
+        AOTInductor follows eager strides, but the retraced edge nonzero op
+        returns rows, so as_strided of the result, of a view of it or of a copy
+        that keeps its layout would read other elements than eager. Only a skip
+        dim order program records that a contiguous copy reads rows in both.
+        """
+
+        class Model(torch.nn.Module):
+            def __init__(self, source) -> None:
+                super().__init__()
+                self.source = source
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                indices = self.source(torch.nonzero(x))
+                return torch.as_strided(indices, (2,), (1,)).float()
+
+        class InCond(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return torch.cond(
+                    x.sum() > 0, Model(lambda i: i), lambda x: x[0, :2] * 0, (x,)
+                )
+
+        x = torch.tensor([[0.0, 1.0, 2.0], [3.0, 0.0, 0.0]])
+        cases = (
+            ("result", Model(lambda i: i), False, True),
+            ("view", Model(lambda i: i.view(-1, 2)), False, True),
+            ("column", Model(lambda i: i[:, 1]), False, True),
+            ("clone", Model(lambda i: i.clone()), False, True),
+            ("contiguous", Model(lambda i: i.contiguous()), False, True),
+            ("clone_skip_dim_order", Model(lambda i: i.clone()), True, True),
+            ("contiguous_skip_dim_order", Model(lambda i: i.contiguous()), True, False),
+            ("cond_body", InCond(), False, True),
+        )
+        for name, model, skip_dim_order, refused in cases:
+            with self.subTest(case=name):
+                program = to_edge(
+                    export(model, (x,)),
+                    compile_config=EdgeCompileConfig(_skip_dim_order=skip_dim_order),
+                ).exported_program()
+                if not refused:
+                    CudaPartitioner([]).partition(program)
+                    continue
+                with self.assertRaisesRegex(RuntimeError, "column layout"):
+                    CudaPartitioner([]).partition(program)
 
     def test_unread_mutated_buffer_copied_from_an_input_stays_out(self) -> None:
         """
