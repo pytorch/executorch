@@ -22,6 +22,13 @@
 #include <executorch/runtime/backend/options.h>
 #include <executorch/runtime/core/exec_aten/testing_util/tensor_util.h>
 
+#ifdef __linux__
+#include <dirent.h>
+#include <unistd.h>
+
+#include <climits>
+#endif
+
 using namespace ::executorch::extension;
 using namespace ::executorch::extension::testing;
 using namespace ::executorch::runtime;
@@ -601,6 +608,14 @@ TEST_F(ModuleTest, TestLoadRetriesAfterAFailedAllocation) {
   });
   expect_load_survives_failed_allocations(
       [&] { return std::make_unique<Module>(model_path_); });
+  expect_load_survives_failed_allocations([&] {
+    return std::make_unique<Module>(add_mul_path_, add_mul_data_path_);
+  });
+  expect_load_survives_failed_allocations([&] {
+    return std::make_unique<Module>(
+        add_mul_path_,
+        std::vector<std::string>{add_mul_data_path_, linear_data_path_});
+  });
 #else
   GTEST_SKIP() << "Allocations cannot be failed in this build";
 #endif
@@ -852,6 +867,33 @@ void copy_broken_program(const std::string& from, const std::string& to) {
   program.write("XXXX", 4);
   ASSERT_TRUE(program);
 }
+#ifdef __linux__
+// Windows cannot replace a file that is still open, so a failed load() must
+// close it. Only Linux can check this, through /proc, so the checks are Linux
+// only.
+bool is_open(const std::string& path) {
+  char real_path[PATH_MAX];
+  DIR* descriptors = opendir("/proc/self/fd");
+  if (realpath(path.c_str(), real_path) == nullptr || descriptors == nullptr) {
+    if (descriptors != nullptr) {
+      closedir(descriptors);
+    }
+    return false;
+  }
+  bool found = false;
+  while (const dirent* entry = readdir(descriptors)) {
+    const std::string link = std::string("/proc/self/fd/") + entry->d_name;
+    char target[PATH_MAX];
+    const ssize_t size = readlink(link.c_str(), target, sizeof(target) - 1);
+    if (size > 0 && std::string(target, size) == real_path) {
+      found = true;
+    }
+  }
+  closedir(descriptors);
+  return found;
+}
+#endif
+
 } // namespace
 
 TEST_F(ModuleTest, TestLoadRetriesAfterAFailedProgramLoad) {
@@ -861,8 +903,11 @@ TEST_F(ModuleTest, TestLoadRetriesAfterAFailedProgramLoad) {
   Module module(program_file.path(), data_file.path());
   // Both files are bad, and the program error wins.
   EXPECT_EQ(module.load(), Error::InvalidProgram);
+#ifdef __linux__
+  EXPECT_FALSE(is_open(program_file.path()));
+#endif
 
-  // Same size, so the program file loader that the retry keeps reads it.
+  ASSERT_EQ(std::remove(program_file.path().c_str()), 0);
   copy_file(add_mul_path_, program_file.path());
   ASSERT_EQ(std::remove(data_file.path().c_str()), 0);
   copy_file(add_mul_data_path_, data_file.path());
@@ -892,6 +937,90 @@ TEST_F(ModuleTest, TestLoadRetryDropsTheDataMapsOfAFailedProgramLoad) {
   ASSERT_EQ(module.load(), Error::Ok);
   auto tensor = make_tensor_ptr({2, 2}, {2.f, 3.f, 4.f, 2.f});
   EXPECT_EQ(module.forward(tensor).error(), Error::Ok);
+}
+
+TEST_F(ModuleTest, TestLoadRetriesAfterAMissingDataFile) {
+  // Only the unique name is kept; the file appears after the first attempt.
+  const TempFile late_file("");
+  ASSERT_EQ(std::remove(late_file.path().c_str()), 0);
+  Module module(
+      add_mul_path_,
+      std::vector<std::string>{add_mul_data_path_, late_file.path()});
+  EXPECT_EQ(module.load(), Error::AccessFailed);
+#ifdef __linux__
+  EXPECT_FALSE(is_open(add_mul_path_));
+  EXPECT_FALSE(is_open(add_mul_data_path_));
+#endif
+
+  copy_file(linear_data_path_, late_file.path());
+  // The first file must not be added twice by the second attempt.
+  EXPECT_EQ(module.load(), Error::Ok);
+  auto tensor = make_tensor_ptr({2, 2}, {2.f, 3.f, 4.f, 2.f});
+  EXPECT_EQ(module.forward(tensor).error(), Error::Ok);
+}
+
+TEST_F(ModuleTest, TestLoadRetriesAfterBothFilesAreReplaced) {
+  const TempFile program_file("");
+  copy_file(linear_path_, program_file.path());
+  const TempFile data_file(std::string(128, 'x'));
+  Module module(program_file.path(), data_file.path());
+  EXPECT_EQ(module.load(), Error::InvalidExternalData);
+  EXPECT_FALSE(module.is_loaded());
+#ifdef __linux__
+  EXPECT_FALSE(is_open(program_file.path()));
+  EXPECT_FALSE(is_open(data_file.path()));
+#endif
+
+  // New files with new contents, the way a model update writes them.
+  ASSERT_EQ(std::remove(program_file.path().c_str()), 0);
+  copy_file(add_mul_path_, program_file.path());
+  ASSERT_EQ(std::remove(data_file.path().c_str()), 0);
+  copy_file(add_mul_data_path_, data_file.path());
+  ASSERT_EQ(module.load(), Error::Ok);
+
+  Module fresh(add_mul_path_, add_mul_data_path_);
+  auto tensor = make_tensor_ptr({2, 2}, {2.f, 3.f, 4.f, 2.f});
+  const auto expected = fresh.forward(tensor);
+  ASSERT_EQ(expected.error(), Error::Ok);
+  const auto result = module.forward(tensor);
+  ASSERT_EQ(result.error(), Error::Ok);
+  EXPECT_TENSOR_CLOSE(result->at(0).toTensor(), expected->at(0).toTensor());
+}
+
+TEST_F(ModuleTest, TestLoadRetriesAfterTheSecondDataFileIsReplaced) {
+  // Both files parse, but their keys clash, so only the merge fails.
+  const TempFile second_file("");
+  copy_file(add_mul_data_path_, second_file.path());
+  Module module(
+      add_mul_path_,
+      std::vector<std::string>{add_mul_data_path_, second_file.path()});
+  EXPECT_EQ(module.load(), Error::InvalidArgument);
+#ifdef __linux__
+  EXPECT_FALSE(is_open(add_mul_path_));
+  EXPECT_FALSE(is_open(add_mul_data_path_));
+  EXPECT_FALSE(is_open(second_file.path()));
+#endif
+
+  copy_file(linear_data_path_, second_file.path());
+  EXPECT_EQ(module.load(), Error::Ok);
+  auto tensor = make_tensor_ptr({2, 2}, {2.f, 3.f, 4.f, 2.f});
+  EXPECT_EQ(module.forward(tensor).error(), Error::Ok);
+}
+
+TEST_F(ModuleTest, TestProgramKeepsItsFileOpen) {
+#ifdef __linux__
+  std::shared_ptr<Program> program;
+  {
+    Module owner(model_path_);
+    ASSERT_EQ(owner.load(), Error::Ok);
+    program = owner.program();
+  }
+  EXPECT_TRUE(is_open(model_path_));
+  program.reset();
+  EXPECT_FALSE(is_open(model_path_));
+#else
+  GTEST_SKIP() << "Open files can only be listed on Linux";
+#endif
 }
 
 TEST_F(ModuleTest, TestPTD_Multiple) {

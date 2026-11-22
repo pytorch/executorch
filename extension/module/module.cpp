@@ -294,14 +294,18 @@ runtime::Error Module::load_internal(
   // Not is_loaded(), which a subclass can override: a second load would
   // either find no loader or replace the program that loaded methods use.
   if (!program_ && !ptn_) {
+    // Open the file on every attempt, so a failed attempt leaves it closed and
+    // a retry reads it as it is now.
+    std::unique_ptr<runtime::DataLoader> file_loader;
     if (!data_loader_) {
       auto data_loader_result = make_data_loader(file_path_, load_mode_);
       if (!data_loader_result.ok()) {
         return data_loader_result.error();
       }
-      data_loader_ = std::move(*data_loader_result);
+      file_loader = std::move(*data_loader_result);
     }
-    auto ptn_detection_result = is_ptn_source(*data_loader_);
+    runtime::DataLoader& loader = file_loader ? *file_loader : *data_loader_;
+    auto ptn_detection_result = is_ptn_source(loader);
     if (!ptn_detection_result.ok()) {
       return ptn_detection_result.error();
     }
@@ -335,7 +339,7 @@ runtime::Error Module::load_internal(
       ptn_ = std::move(*ptn_load_result);
       return runtime::Error::Ok;
     }
-    auto res_program = Program::load(data_loader_.get(), verification);
+    auto res_program = Program::load(&loader, verification);
     if (!res_program.ok()) {
       return res_program.error();
     }
@@ -348,7 +352,8 @@ runtime::Error Module::load_internal(
     // Only after the program loads, so a failed attempt keeps no data maps
     // that a retry would reuse after the files change.
     ET_CHECK_OK_OR_RETURN_ERROR(load_data_maps());
-    program_and_loader->first = std::move(data_loader_);
+    program_and_loader->first =
+        std::move(file_loader ? file_loader : data_loader_);
     program_ = std::shared_ptr<Program>(
         program_and_loader, &program_and_loader->second);
   }
@@ -361,37 +366,45 @@ runtime::Error Module::load_data_maps() {
   if (merged_data_map_ || (data_files_.empty() && data_map_loaders_.empty())) {
     return runtime::Error::Ok;
   }
+  std::vector<std::unique_ptr<runtime::DataLoader>> file_loaders;
+  file_loaders.reserve(data_files_.size());
   for (const auto& data_file : data_files_) {
     auto data_map_loader_result = make_data_loader(data_file, load_mode_);
     if (!data_map_loader_result.ok()) {
       return data_map_loader_result.error();
     }
-    data_map_loaders_.push_back(std::move(*data_map_loader_result));
+    file_loaders.push_back(std::move(*data_map_loader_result));
   }
-  for (const auto& data_map_loader : data_map_loaders_) {
-    auto res_flat_tensor = FlatTensorDataMap::load(data_map_loader.get());
-    if (!res_flat_tensor.ok()) {
-      return res_flat_tensor.error();
-    }
-    named_data_maps_.push_back(
-        std::make_unique<std::remove_reference_t<decltype(*res_flat_tensor)>>(
-            std::move(*res_flat_tensor)));
-  }
-
-  // Extract raw pointers from unique_ptrs to pass to MergedDataMap::load()
+  std::vector<std::unique_ptr<NamedDataMap>> named_data_maps;
   std::vector<const NamedDataMap*> raw_data_maps;
-  raw_data_maps.reserve(named_data_maps_.size());
-  for (const auto& data_map : named_data_maps_) {
-    raw_data_maps.push_back(data_map.get());
+  for (const auto* loaders : {&data_map_loaders_, &file_loaders}) {
+    for (const auto& loader : *loaders) {
+      auto res_flat_tensor = FlatTensorDataMap::load(loader.get());
+      if (!res_flat_tensor.ok()) {
+        return res_flat_tensor.error();
+      }
+      named_data_maps.push_back(
+          std::make_unique<std::remove_reference_t<decltype(*res_flat_tensor)>>(
+              std::move(*res_flat_tensor)));
+      raw_data_maps.push_back(named_data_maps.back().get());
+    }
   }
   auto res_merged = MergedDataMap::load(runtime::Span<const NamedDataMap*>(
       raw_data_maps.data(), raw_data_maps.size()));
   if (!res_merged.ok()) {
     return res_merged.error();
   }
-  merged_data_map_ =
+  // Allocate everything first, so the members change only when nothing can
+  // throw.
+  auto merged_data_map =
       std::make_unique<std::remove_reference_t<decltype(*res_merged)>>(
           std::move(*res_merged));
+  data_map_loaders_.reserve(data_map_loaders_.size() + file_loaders.size());
+  for (auto& file_loader : file_loaders) {
+    data_map_loaders_.push_back(std::move(file_loader));
+  }
+  named_data_maps_ = std::move(named_data_maps);
+  merged_data_map_ = std::move(merged_data_map);
   return runtime::Error::Ok;
 }
 

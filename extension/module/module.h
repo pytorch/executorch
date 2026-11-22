@@ -793,7 +793,9 @@ class Module {
 
   /**
    * Loads the data maps of the .ptd files and data map loaders, and merges
-   * them. Does nothing once they are loaded.
+   * them. Does nothing once they are loaded. A failed call keeps nothing it
+   * opened, so the next call opens the .ptd files again. Data map loaders
+   * given to a constructor are reused as they are.
    *
    * @returns An Error to indicate success or failure.
    */
