@@ -83,6 +83,14 @@ class NonzeroDimOrderPass(ExportPass):
     runs before partitioning, so every op and every delegate is compiled for the
     layout it reads at run time. FoldNonzeroCopyPass removes the copy again
     where nonzero can write the default dim order itself.
+
+    The copy is a clone into the contiguous format, which MemoryFormatOpsPass
+    turns into _clone_dim_order when dim order ops are on.
+
+    Passes that run before partitioning must keep the copy, or the ops that
+    read the result read the (1, 0) layout. A delegate that takes the copy gets
+    the (1, 0) result as its input, so it must follow the dim order of its
+    inputs.
     """
 
     def __init__(self) -> None:
@@ -147,9 +155,9 @@ class NonzeroDimOrderPass(ExportPass):
         copy_meta = meta.copy()
         copy_meta.data.pop("unbacked_bindings", None)
         copy = super().call_operator(
-            exir_ops.edge.dim_order_ops._clone_dim_order.default,
+            exir_ops.edge.aten.clone.default,
             (result,),
-            {"dim_order": get_dim_order(torch.contiguous_format, 2)},
+            {"memory_format": torch.contiguous_format},
             copy_meta,
         )
         self._results[copy] = result
@@ -295,7 +303,10 @@ class FoldNonzeroCopyPass(PassBase):
                 ):
                     continue
                 (copy,) = node.users
-                if copy.target != exir_ops.edge.dim_order_ops._clone_dim_order.default:
+                if copy.target not in (
+                    exir_ops.edge.dim_order_ops._clone_dim_order.default,
+                    exir_ops.edge.aten.clone.default,
+                ):
                     continue
                 # The copy node becomes the nonzero, since the graph signature
                 # can name it as an output.

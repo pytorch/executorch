@@ -129,6 +129,16 @@ TEST_F(OpCloneTest, MismatchedMemoryFormatDie) {
           input, static_cast<executorch::aten::MemoryFormat>(55), out));
 }
 
+TEST_F(OpCloneTest, ContiguousFormatChangesDimOrder) {
+  TensorFactory<ScalarType::Long> tf;
+  // The indices (0, 1), (0, 2) and (1, 0), stored column by column.
+  Tensor input =
+      tf.make_with_dimorder({3, 2}, {0, 0, 1, 1, 2, 0}, /*dim_order=*/{1, 0});
+  Tensor out = tf.zeros({3, 2});
+  op_clone_out(input, MemoryFormat::Contiguous, out);
+  EXPECT_TENSOR_EQ(out, tf.make({3, 2}, {0, 1, 0, 2, 1, 0}));
+}
+
 TEST_F(OpCloneTest, SimpleGeneratedCase) {
   TensorFactory<ScalarType::Float> tf;
 
