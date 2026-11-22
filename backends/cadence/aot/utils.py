@@ -290,12 +290,12 @@ def save_pte_program(
     else:
         filename = os.path.join(output_dir, f"{model_name}.pte")
 
-    try:
+    if isinstance(prog, ExecutorchProgramManager):
+        prog.save(filename)
+    else:  # The deprecated ExecutorchProgram has no save.
         with open(filename, "wb") as file:
             prog.write_to_file(file)
-            logging.info(f"Saved exported program to {filename}")
-    except Exception as e:
-        logging.error(f"Error while saving to {filename}: {e}")
+        logging.info(f"Saved exported program to {filename}")
 
 
 def save_bpte_program(
@@ -307,12 +307,9 @@ def save_bpte_program(
         filename = model_name
     else:
         filename = os.path.join(output_dir, f"{model_name}.bpte")
-    try:
-        with open(filename, "wb") as f:
-            f.write(buffer)
-        logging.info(f"Saved exported program to {filename}")
-    except Exception as e:
-        logging.error(f"Error while saving to {output_dir}: {e}")
+    with open(filename, "wb") as f:
+        f.write(buffer)
+    logging.info(f"Saved exported program to {filename}")
 
 
 @dataclass
