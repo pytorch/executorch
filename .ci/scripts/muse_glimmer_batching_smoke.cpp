@@ -23,6 +23,7 @@ DECLARE_string(backend);
 DECLARE_bool(dflash);
 DECLARE_int32(max_sessions);
 DECLARE_int32(max_session_tokens);
+DECLARE_int32(max_static_method_tokens);
 DECLARE_uint64(bos_id);
 
 DEFINE_string(mode, "requests", "Correctness workload: requests");
@@ -66,6 +67,7 @@ int main(int argc, char** argv) {
     config.max_session_tokens = FLAGS_max_session_tokens;
     config.bos_id = FLAGS_bos_id;
     config.use_dflash = FLAGS_dflash;
+    config.max_static_method_tokens = FLAGS_max_static_method_tokens;
     auto backend = llm::create_muse_glimmer_backend(config);
     if (!backend.ok()) {
       throw std::runtime_error(
