@@ -17,11 +17,13 @@
 
 #include <executorch/extension/data_loader/file_data_loader.h>
 #include <executorch/extension/tensor/tensor.h>
+#include <executorch/extension/testing_util/temp_file.h>
 #include <executorch/runtime/backend/backend_options_map.h>
 #include <executorch/runtime/backend/options.h>
 #include <executorch/runtime/core/exec_aten/testing_util/tensor_util.h>
 
 using namespace ::executorch::extension;
+using namespace ::executorch::extension::testing;
 using namespace ::executorch::runtime;
 
 // GCC defines __SANITIZE_*__ but has __has_feature only from version 14.
@@ -776,6 +778,120 @@ TEST_F(ModuleTest, TestPTD) {
 
   auto tensor = make_tensor_ptr({2, 2}, {2.f, 3.f, 4.f, 2.f});
   ASSERT_EQ(module.forward(tensor).error(), Error::Ok);
+}
+
+TEST_F(ModuleTest, TestSharedProgramLoadsItsDataMap) {
+  Module owner(add_mul_path_);
+  ASSERT_EQ(owner.load(), Error::Ok);
+  auto loader = FileDataLoader::from(add_mul_data_path_.c_str());
+  ASSERT_EQ(loader.error(), Error::Ok);
+
+  Module module(
+      owner.program(),
+      nullptr,
+      nullptr,
+      nullptr,
+      std::make_unique<FileDataLoader>(std::move(*loader)));
+  ASSERT_EQ(module.load_method("forward"), Error::Ok);
+  auto tensor = make_tensor_ptr({2, 2}, {2.f, 3.f, 4.f, 2.f});
+  EXPECT_EQ(module.forward(tensor).error(), Error::Ok);
+}
+
+TEST_F(ModuleTest, TestSharedProgramReportsABadDataMapFromLoad) {
+  Module owner(add_mul_path_);
+  ASSERT_EQ(owner.load(), Error::Ok);
+  const TempFile bad_data_map(std::string(128, 'x'));
+  auto loader = FileDataLoader::from(bad_data_map.path().c_str());
+  ASSERT_EQ(loader.error(), Error::Ok);
+
+  Module module(
+      owner.program(),
+      nullptr,
+      nullptr,
+      nullptr,
+      std::make_unique<FileDataLoader>(std::move(*loader)));
+  EXPECT_EQ(module.load(), Error::InvalidExternalData);
+  EXPECT_TRUE(module.is_loaded());
+  EXPECT_EQ(module.load_method("forward"), Error::InvalidExternalData);
+}
+
+TEST_F(ModuleTest, TestLoaderModuleRetriesAfterABadDataMap) {
+  auto program_loader = FileDataLoader::from(add_mul_path_.c_str());
+  ASSERT_EQ(program_loader.error(), Error::Ok);
+  const TempFile bad_data_map(std::string(128, 'x'));
+  auto data_loader = FileDataLoader::from(bad_data_map.path().c_str());
+  ASSERT_EQ(data_loader.error(), Error::Ok);
+
+  Module module(
+      std::make_unique<FileDataLoader>(std::move(*program_loader)),
+      nullptr,
+      nullptr,
+      nullptr,
+      std::make_unique<FileDataLoader>(std::move(*data_loader)));
+  EXPECT_EQ(module.load(), Error::InvalidExternalData);
+  // A failed load() keeps the loaders the caller passed in.
+  EXPECT_EQ(module.load(), Error::InvalidExternalData);
+  EXPECT_FALSE(module.is_loaded());
+}
+
+namespace {
+void copy_file(const std::string& from, const std::string& to) {
+  std::ifstream source(from, std::ios::binary);
+  ASSERT_TRUE(source) << "cannot open " << from;
+  std::ofstream destination(to, std::ios::binary | std::ios::trunc);
+  destination << source.rdbuf();
+  destination.close();
+  ASSERT_TRUE(destination) << "cannot write " << to;
+}
+
+void copy_broken_program(const std::string& from, const std::string& to) {
+  copy_file(from, to);
+  // Break the file identifier, which follows the 4-byte root offset.
+  std::fstream program(to, std::ios::binary | std::ios::in | std::ios::out);
+  program.seekp(4);
+  program.write("XXXX", 4);
+  ASSERT_TRUE(program);
+}
+} // namespace
+
+TEST_F(ModuleTest, TestLoadRetriesAfterAFailedProgramLoad) {
+  const TempFile program_file("");
+  copy_broken_program(add_mul_path_, program_file.path());
+  const TempFile data_file(std::string(128, 'x'));
+  Module module(program_file.path(), data_file.path());
+  // Both files are bad, and the program error wins.
+  EXPECT_EQ(module.load(), Error::InvalidProgram);
+
+  // Same size, so the program file loader that the retry keeps reads it.
+  copy_file(add_mul_path_, program_file.path());
+  ASSERT_EQ(std::remove(data_file.path().c_str()), 0);
+  copy_file(add_mul_data_path_, data_file.path());
+  ASSERT_EQ(module.load(), Error::Ok);
+
+  Module fresh(add_mul_path_, add_mul_data_path_);
+  auto tensor = make_tensor_ptr({2, 2}, {2.f, 3.f, 4.f, 2.f});
+  const auto expected = fresh.forward(tensor);
+  ASSERT_EQ(expected.error(), Error::Ok);
+  const auto result = module.forward(tensor);
+  ASSERT_EQ(result.error(), Error::Ok);
+  EXPECT_TENSOR_CLOSE(result->at(0).toTensor(), expected->at(0).toTensor());
+}
+
+TEST_F(ModuleTest, TestLoadRetryDropsTheDataMapsOfAFailedProgramLoad) {
+  const TempFile program_file("");
+  copy_broken_program(add_mul_path_, program_file.path());
+  // A valid .ptd, but not the one the repaired program needs.
+  const TempFile data_file("");
+  copy_file(linear_data_path_, data_file.path());
+  Module module(program_file.path(), data_file.path());
+  EXPECT_EQ(module.load(), Error::InvalidProgram);
+
+  copy_file(add_mul_path_, program_file.path());
+  ASSERT_EQ(std::remove(data_file.path().c_str()), 0);
+  copy_file(add_mul_data_path_, data_file.path());
+  ASSERT_EQ(module.load(), Error::Ok);
+  auto tensor = make_tensor_ptr({2, 2}, {2.f, 3.f, 4.f, 2.f});
+  EXPECT_EQ(module.forward(tensor).error(), Error::Ok);
 }
 
 TEST_F(ModuleTest, TestPTD_Multiple) {

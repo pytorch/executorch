@@ -335,45 +335,6 @@ runtime::Error Module::load_internal(
       ptn_ = std::move(*ptn_load_result);
       return runtime::Error::Ok;
     }
-    if (data_files_.size() > 0) {
-      for (const auto& data_file : data_files_) {
-        auto data_map_loader_result = make_data_loader(data_file, load_mode_);
-        if (!data_map_loader_result.ok()) {
-          return data_map_loader_result.error();
-        }
-        data_map_loaders_.push_back(std::move(*data_map_loader_result));
-      }
-    }
-
-    if (data_map_loaders_.size() > 0) {
-      for (auto i = 0; i < data_map_loaders_.size(); ++i) {
-        auto res_flat_tensor =
-            FlatTensorDataMap::load(data_map_loaders_[i].get());
-        if (!res_flat_tensor.ok()) {
-          return res_flat_tensor.error();
-        }
-        named_data_maps_.push_back(
-            std::make_unique<
-                std::remove_reference_t<decltype(*res_flat_tensor)>>(
-                std::move(*res_flat_tensor)));
-      }
-
-      // Extract raw pointers from unique_ptrs to pass to MergedDataMap::load()
-      std::vector<const NamedDataMap*> raw_data_maps;
-      raw_data_maps.reserve(named_data_maps_.size());
-      for (const auto& data_map : named_data_maps_) {
-        raw_data_maps.push_back(data_map.get());
-      }
-      auto res_merged = MergedDataMap::load(runtime::Span<const NamedDataMap*>(
-          raw_data_maps.data(), raw_data_maps.size()));
-      if (!res_merged.ok()) {
-        return res_merged.error();
-      }
-      merged_data_map_ =
-          std::make_unique<std::remove_reference_t<decltype(*res_merged)>>(
-              std::move(*res_merged));
-    }
-
     auto res_program = Program::load(data_loader_.get(), verification);
     if (!res_program.ok()) {
       return res_program.error();
@@ -384,10 +345,53 @@ runtime::Error Module::load_internal(
     auto program_and_loader = std::make_shared<
         std::pair<std::unique_ptr<runtime::DataLoader>, Program>>(
         nullptr, std::move(*res_program));
+    // Only after the program loads, so a failed attempt keeps no data maps
+    // that a retry would reuse after the files change.
+    ET_CHECK_OK_OR_RETURN_ERROR(load_data_maps());
     program_and_loader->first = std::move(data_loader_);
     program_ = std::shared_ptr<Program>(
         program_and_loader, &program_and_loader->second);
   }
+  // A Module made from a shared program starts with its program set, so its
+  // data maps load here.
+  return load_data_maps();
+}
+
+runtime::Error Module::load_data_maps() {
+  if (merged_data_map_ || (data_files_.empty() && data_map_loaders_.empty())) {
+    return runtime::Error::Ok;
+  }
+  for (const auto& data_file : data_files_) {
+    auto data_map_loader_result = make_data_loader(data_file, load_mode_);
+    if (!data_map_loader_result.ok()) {
+      return data_map_loader_result.error();
+    }
+    data_map_loaders_.push_back(std::move(*data_map_loader_result));
+  }
+  for (const auto& data_map_loader : data_map_loaders_) {
+    auto res_flat_tensor = FlatTensorDataMap::load(data_map_loader.get());
+    if (!res_flat_tensor.ok()) {
+      return res_flat_tensor.error();
+    }
+    named_data_maps_.push_back(
+        std::make_unique<std::remove_reference_t<decltype(*res_flat_tensor)>>(
+            std::move(*res_flat_tensor)));
+  }
+
+  // Extract raw pointers from unique_ptrs to pass to MergedDataMap::load()
+  std::vector<const NamedDataMap*> raw_data_maps;
+  raw_data_maps.reserve(named_data_maps_.size());
+  for (const auto& data_map : named_data_maps_) {
+    raw_data_maps.push_back(data_map.get());
+  }
+  auto res_merged = MergedDataMap::load(runtime::Span<const NamedDataMap*>(
+      raw_data_maps.data(), raw_data_maps.size()));
+  if (!res_merged.ok()) {
+    return res_merged.error();
+  }
+  merged_data_map_ =
+      std::make_unique<std::remove_reference_t<decltype(*res_merged)>>(
+          std::move(*res_merged));
   return runtime::Error::Ok;
 }
 

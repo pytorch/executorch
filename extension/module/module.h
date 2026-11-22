@@ -173,6 +173,8 @@ class Module {
    * temporary data.
    * @param[in] event_tracer A EventTracer used for tracking and logging events.
    * @param[in] data_map_loader A DataLoader used for loading external weights.
+   * load() loads its data map, so if that fails, load() and every call that
+   * runs it fail, while is_loaded() stays true.
    * @param[in] share_memory_arenas When true, all methods loaded by this Module
    * share a single set of memory-planned buffers.
    */
@@ -190,7 +192,10 @@ class Module {
   Module& operator=(Module&&) = delete;
   virtual ~Module() = default;
   /**
-   * Loads the program if needed.
+   * Loads the program if needed, and the data maps of the .ptd files or the
+   * data map loader. A data map that cannot be loaded fails load(), for
+   * example a missing or bad .ptd, or keys that clash between .ptd files.
+   * The weights in these data maps are read later, by load_method().
    *
    * @param[in] verification The type of verification to do before returning
    * success.
@@ -202,7 +207,8 @@ class Module {
           Program::Verification::Minimal);
 
   /**
-   * Loads the program with per-delegate runtime options.
+   * Loads the program with per-delegate runtime options. Like load(), it
+   * also loads the data maps, and a data map that cannot be loaded fails it.
    *
    * The Module deep-copies `backend_options` into internal storage, so the
    * caller may release the input (and any backing BackendOption arrays its
@@ -242,7 +248,9 @@ class Module {
   }
 
   /**
-   * Checks if the program is loaded.
+   * Checks if the program is loaded. The data maps are not covered:
+   * for a Module made from a shared program this is true even when load()
+   * fails on a bad .ptd.
    *
    * @returns true if the program is loaded, false otherwise.
    */
@@ -782,6 +790,14 @@ class Module {
   std::vector<std::vector<runtime::BackendOption>> backend_options_storage_;
   LoadBackendOptionsMap backend_options_map_;
   bool share_memory_arenas_;
+
+  /**
+   * Loads the data maps of the .ptd files and data map loaders, and merges
+   * them. Does nothing once they are loaded.
+   *
+   * @returns An Error to indicate success or failure.
+   */
+  ET_NODISCARD runtime::Error load_data_maps();
 
   ET_NODISCARD runtime::Error load_internal(
       const Program::Verification verification,
