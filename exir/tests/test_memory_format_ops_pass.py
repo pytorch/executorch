@@ -50,6 +50,7 @@ from executorch.extension.pybindings.portable_lib import (  # @manual
 )
 
 from torch._export.verifier import SpecViolationError
+from torch._higher_order_ops.scan import scan
 from torch.export import Dim, export, ExportedProgram
 from torch.fx.passes.infra.partitioner import CapabilityBasedPartitioner
 from torch.fx.passes.operator_support import create_op_support
@@ -647,6 +648,479 @@ class TestMemoryFormatOpsPass(unittest.TestCase):
         outputs = module.run_method("forward", (x,))
         for output, expected in zip(outputs, Model()(x), strict=True):
             torch.testing.assert_close(output, expected)
+
+    def test_as_strided_of_value_computed_from_nonzero_result(self) -> None:
+        class Model(torch.nn.Module):
+            def __init__(self, compute) -> None:
+                super().__init__()
+                self.compute = compute
+
+            def forward(self, x):
+                indices = torch.nonzero(x)
+                torch._check(indices.shape[0] == 3)
+                return torch.as_strided(self.compute(indices), (2, 2), (1, 3))
+
+        x = torch.tensor([[0.0, 1.0, 2.0], [3.0, 0.0, 0.0]])
+        # Eager reads these values column by column, the program would not.
+        for name, compute in (
+            ("float", lambda i: i.float()),
+            ("chained", lambda i: i.float() * 2),
+            ("multi_output", lambda i: torch.sort(i.float(), dim=0).values),
+        ):
+            with self.subTest(name), self.assertRaisesRegex(
+                RuntimeError, "as_strided reads a value"
+            ):
+                to_edge(export(Model(compute), (x,), strict=True))
+        model = Model(lambda i: i.float().contiguous())
+        edge = to_edge(export(model, (x,), strict=True))
+        module = _load_for_executorch_from_buffer(edge.to_executorch().buffer)
+        (output,) = module.run_method("forward", (x,))
+        torch.testing.assert_close(output, model(x))
+
+    def test_as_strided_of_view_of_nonzero_result(self) -> None:
+        class Model(torch.nn.Module):
+            def __init__(self, compute) -> None:
+                super().__init__()
+                self.compute = compute
+
+            def forward(self, x):
+                indices = torch.nonzero(x)
+                torch._check(indices.shape[0] == 3)
+                return torch.as_strided(self.compute(indices), (2,), (1,))
+
+        x = torch.tensor([[0.0, 1.0, 2.0], [3.0, 0.0, 0.0]])
+        # Eager reads a view through the storage of the result, column by
+        # column, the program would read a new contiguous tensor.
+        for name, compute in (
+            ("rows", lambda i: i[1:]),
+            ("row", lambda i: i[0]),
+            ("computed_from_view", lambda i: i[1:] + 0),
+            ("split_piece", lambda i: i.split(1)[0]),
+        ):
+            with self.subTest(name), self.assertRaisesRegex(
+                RuntimeError, "as_strided reads a value"
+            ):
+                to_edge(export(Model(compute), (x,), strict=True))
+        # A value with one dim of more than one element has one layout, and a
+        # contiguous copy has the same layout in eager and in the program.
+        for name, compute in (
+            ("sum", lambda i: i[1:].sum(dim=1)),
+            ("contiguous", lambda i: i[1:].contiguous()),
+            (
+                "column_clone",
+                lambda i: i[:, 0].clone(memory_format=torch.contiguous_format),
+            ),
+        ):
+            with self.subTest(name):
+                model = Model(compute)
+                edge = to_edge(export(model, (x,), strict=True))
+                module = _load_for_executorch_from_buffer(edge.to_executorch().buffer)
+                (output,) = module.run_method("forward", (x,))
+                torch.testing.assert_close(output, model(x))
+
+    def test_as_strided_in_control_flow_of_nonzero_result(self) -> None:
+        def cond(compute):
+            return lambda i: torch.cond(i.sum() > 0, compute, compute, (i,))
+
+        def map_rows(compute):
+            return lambda i: torch._higher_order_ops.map(
+                lambda row, i: row + compute(i).sum(), torch.ones(2, 3), i
+            )
+
+        class Model(torch.nn.Module):
+            def __init__(self, compute) -> None:
+                super().__init__()
+                self.compute = compute
+
+            def forward(self, x):
+                return self.compute(torch.nonzero(x))
+
+        def as_strided(i):
+            return torch.as_strided(i.float(), (2, 2), (1, 3)).clone()
+
+        x = torch.tensor([[0.0, 1.0, 2.0], [3.0, 0.0, 0.0]])
+        # The pass cannot redirect as_strided in a body, which reads the copy,
+        # while eager reads the result column by column. The layout of what a
+        # body returns is unknown too.
+        for name, compute in (
+            ("cond_of_result", cond(as_strided)),
+            ("cond_of_computed_value", lambda i: cond(as_strided)(i * 2)),
+            ("map", map_rows(as_strided)),
+            ("map_in_cond", cond(map_rows(as_strided))),
+            ("cond_result", lambda i: as_strided(cond(lambda i: i * 2)(i))),
+        ):
+            with self.subTest(name), self.assertRaisesRegex(
+                RuntimeError, "as_strided reads a value"
+            ):
+                to_edge(export(Model(compute), (x,), strict=True))
+        model = Model(cond(lambda i: i.float() * 2))
+        edge = to_edge(export(model, (x,), strict=True))
+        module = _load_for_executorch_from_buffer(edge.to_executorch().buffer)
+        (output,) = module.run_method("forward", (x,))
+        torch.testing.assert_close(output, model(x))
+
+        def nonzero_branch(x):
+            indices = torch.nonzero(x)
+            torch._check(indices.shape[0] == 3)
+            # cond needs a result size that is known at export.
+            return indices.float() + torch.zeros(3, 2)
+
+        class NonzeroInBody(torch.nn.Module):
+            def forward(self, x):
+                result = torch.cond(x.sum() > 0, nonzero_branch, nonzero_branch, (x,))
+                return torch.as_strided(result, (2, 2), (1, 3))
+
+        # A body that calls nonzero returns a value computed from its copy.
+        with self.assertRaisesRegex(RuntimeError, "as_strided reads a value"):
+            to_edge(export(NonzeroInBody(), (x,), strict=True))
+
+        class CondWithInput(torch.nn.Module):
+            def __init__(self, body) -> None:
+                super().__init__()
+                self.body = body
+
+            def forward(self, x, y):
+                operands = (torch.nonzero(x), y)
+                return torch.cond(y.sum() > 0, self.body, self.body, operands)
+
+        # as_strided of another input reads nothing computed from the copy.
+        # The (N, 1) result of a 1-D input has the same bytes in both layouts,
+        # and a contiguous clone has the same layout in eager and here.
+        x_1d = torch.tensor([0.0, 1.0, 2.0, 0.0])
+        y = torch.tensor([10.0, 20.0, 30.0])
+        for name, body, sample in (
+            ("other_input", lambda i, y: torch.as_strided(y, (2,), (1,)) + i.sum(), x),
+            (
+                "other_input_1d",
+                lambda i, y: torch.as_strided(y, (2,), (1,)) + i.sum(),
+                x_1d,
+            ),
+            (
+                "result_1d",
+                lambda i, y: torch.as_strided(i.float(), (2,), (1,)) + y[:2],
+                x_1d,
+            ),
+            (
+                "contiguous_clone",
+                lambda i, y: torch.as_strided(
+                    i.float().clone(memory_format=torch.contiguous_format),
+                    (2,),
+                    (1,),
+                )
+                + y[:2],
+                x,
+            ),
+        ):
+            with self.subTest(name):
+                model = CondWithInput(body)
+                edge = to_edge(export(model, (sample, y), strict=True))
+                module = _load_for_executorch_from_buffer(edge.to_executorch().buffer)
+                (output,) = module.run_method("forward", (sample, y))
+                torch.testing.assert_close(output, model(sample, y))
+
+    def test_as_strided_in_loop_body_of_nonzero_result(self) -> None:
+        class Model(torch.nn.Module):
+            def __init__(self, compute) -> None:
+                super().__init__()
+                self.compute = compute
+
+            def forward(self, x):
+                indices = torch.nonzero(x).float()
+                torch._check(indices.shape[0] == 3)
+                return self.compute(indices)
+
+        def scan_rows(indices):
+            return scan(
+                lambda total, row: (
+                    total + torch.as_strided(row, (2,), (1,)),
+                    total.clone(),
+                ),
+                torch.zeros(2),
+                indices,
+            )
+
+        def while_loop(indices):
+            return torch._higher_order_ops.while_loop(
+                lambda step, value: step < 2,
+                lambda step, value: (
+                    step + 1,
+                    value + torch.as_strided(value, (3, 2), (2, 1)).clone(),
+                ),
+                (torch.zeros((), dtype=torch.int64), indices),
+            )
+
+        def in_cond(compute):
+            return lambda i: torch.cond(i.sum() > 0, compute, compute, (i,))
+
+        x = torch.tensor([[0.0, 1.0, 2.0], [3.0, 0.0, 0.0]])
+        for name, compute in (
+            ("scan", scan_rows),
+            ("while_loop", while_loop),
+            ("while_loop_in_nested_cond", in_cond(in_cond(while_loop))),
+        ):
+            with self.subTest(name), self.assertRaisesRegex(
+                RuntimeError, "as_strided reads a value"
+            ):
+                to_edge(export(Model(compute), (x,), strict=True))
+
+    def test_as_strided_of_cond_reading_size_of_nonzero_result(self) -> None:
+        class Model(torch.nn.Module):
+            def forward(self, x, y):
+                n = torch.nonzero(x).shape[0]
+                torch._check(n > 0)
+                out = torch.cond(
+                    y.sum() > 0, lambda y: y / n, lambda y: y.clone(), (y,)
+                )
+                return torch.as_strided(out, (2, 2), (1, 3))
+
+        # A size has no layout, so a cond that reads one returns nothing laid
+        # out differently than in eager.
+        model = Model()
+        x = torch.tensor([[0.0, 1.0, 2.0], [3.0, 0.0, 0.0]])
+        y = torch.arange(6.0).reshape(2, 3)
+        edge = to_edge(export(model, (x, y), strict=True))
+        module = _load_for_executorch_from_buffer(edge.to_executorch().buffer)
+        (output,) = module.run_method("forward", (x, y))
+        torch.testing.assert_close(output, model(x, y))
+
+    def test_as_strided_of_as_strided_of_nonzero_result(self) -> None:
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                indices = torch.nonzero(x)
+                torch._check(indices.shape[0] == 3)
+                first = torch.as_strided(indices, (2, 2), (1, 3))
+                return torch.as_strided(first, (2, 2), (1, 2))
+
+        # Eager reads the second as_strided from the storage of the result too,
+        # while the program reads the first one, a new tensor.
+        x = torch.tensor([[0.0, 1.0, 2.0], [3.0, 0.0, 0.0]])
+        with self.assertRaisesRegex(RuntimeError, "as_strided reads a value"):
+            to_edge(export(Model(), (x,), strict=True))
+
+    def _export_and_compare(self, model, inputs, emit=True) -> None:
+        edge = to_edge(export(model, inputs, strict=True))
+        if not emit:
+            # The emitter does not take while_loop yet, so check the edge
+            # program.
+            output = edge.exported_program().module()(*inputs)
+            torch.testing.assert_close(output, model(*inputs))
+            return
+        module = _load_for_executorch_from_buffer(edge.to_executorch().buffer)
+        (output,) = module.run_method("forward", inputs)
+        torch.testing.assert_close(output, model(*inputs))
+
+    def test_as_strided_of_control_flow_that_keeps_the_layout(self) -> None:
+        class Cond(torch.nn.Module):
+            def __init__(self, branch) -> None:
+                super().__init__()
+                self.branch = branch
+
+            def forward(self, x, y):
+                out = torch.cond(y.sum() > 0, self.branch, self.branch, (x, y))
+                return torch.as_strided(out, (2, 2), (1, 3))
+
+        x = torch.tensor([[0.0, 1.0, 2.0], [3.0, 0.0, 0.0]])
+        y = torch.arange(6.0).reshape(3, 2)
+        # A size of the result has no layout, and a reduction of it has one
+        # dim that moves elements.
+        for name, branch in (
+            ("size", lambda x, y: y * (torch.nonzero(x).shape[0] + 1)),
+            (
+                "reduction",
+                lambda x, y: torch.nonzero(x).sum(dim=0).repeat(3, 1).float() + y,
+            ),
+        ):
+            with self.subTest(name):
+                self._export_and_compare(Cond(branch), (x, y))
+
+        class NestedOutput(torch.nn.Module):
+            def forward(self, x, y):
+                def inner(a, b):
+                    return b * 2, b + torch.nonzero(a).float().sum()
+
+                def outer(a, b):
+                    return torch.cond(b.sum() > 0, inner, inner, (a, b))
+
+                out = torch.cond(y.sum() > 0, outer, outer, (x, y))
+                return torch.as_strided(out[0], (2, 2), (1, 3))
+
+        # The first output of the nested cond is not computed from nonzero.
+        with self.subTest("output_of_nested_cond"):
+            self._export_and_compare(NestedOutput(), (x, y))
+
+    def test_as_strided_in_control_flow_body_that_keeps_the_layout(self) -> None:
+        x = torch.tensor([[0.0, 1.0, 2.0], [3.0, 0.0, 0.0]])
+
+        class CondWithInput(torch.nn.Module):
+            def __init__(self, body) -> None:
+                super().__init__()
+                self.body = body
+
+            def forward(self, x, y):
+                operands = (torch.nonzero(x), y)
+                return torch.cond(y.sum() > 0, self.body, self.body, operands)
+
+        def nested_cond(body):
+            return lambda i, y: torch.cond(y.sum() > 0, body, body, (i, y))
+
+        # A copy made with .to() into the contiguous format has the same layout
+        # in eager and here, and an input of a nested cond is checked on its own.
+        for name, body in (
+            (
+                "to_contiguous",
+                lambda i, y: torch.as_strided(
+                    i.to(torch.float32, memory_format=torch.contiguous_format),
+                    (2,),
+                    (1,),
+                )
+                + y[:2],
+            ),
+            (
+                "other_input_of_nested_cond",
+                nested_cond(lambda i, y: torch.as_strided(y, (2,), (1,)) + i.sum()),
+            ),
+        ):
+            with self.subTest(name):
+                self._export_and_compare(
+                    CondWithInput(body), (x, torch.tensor([10.0, 20.0, 30.0]))
+                )
+
+    def test_as_strided_of_loop_input_that_is_not_carried(self) -> None:
+        x = torch.tensor([[0.0, 1.0, 2.0], [3.0, 0.0, 0.0]])
+        y = torch.arange(6.0).reshape(3, 2)
+
+        class LoopInput(torch.nn.Module):
+            def __init__(self, loop) -> None:
+                super().__init__()
+                self.loop = loop
+
+            def forward(self, x, y):
+                indices = torch.nonzero(x)
+                torch._check(indices.shape[0] == 3)
+                return self.loop(indices.narrow(0, 0, 2).float() * 1, y)
+
+        def while_loop(value, y):
+            return torch._higher_order_ops.while_loop(
+                lambda step, value: step < 2,
+                lambda step, value: (
+                    step + 1,
+                    value + torch.as_strided(y, (2, 2), (2, 1)),
+                ),
+                (torch.zeros((), dtype=torch.int64), value),
+            )[1]
+
+        def scan_rows(value, y):
+            return scan(
+                lambda total, row: (
+                    total + torch.as_strided(row, (2,), (1,)),
+                    total.clone(),
+                ),
+                value,
+                y,
+            )[1]
+
+        # A loop passes what a step returns only to its carried inputs, so
+        # as_strided of another input reads nothing computed from the copy.
+        for name, loop in (("while_loop", while_loop), ("scan", scan_rows)):
+            with self.subTest(name):
+                self._export_and_compare(
+                    LoopInput(loop), (x, y), emit=loop is scan_rows
+                )
+
+    def test_as_strided_of_cond_result_from_contiguous_copy(self) -> None:
+        def branch(x):
+            indices = torch.nonzero(x).contiguous()
+            torch._check(indices.shape[0] == 3)
+            return indices.float() + torch.zeros(3, 2)
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                result = torch.cond(x.sum() > 0, branch, branch, (x,))
+                return torch.as_strided(result, (2, 2), (1, 3))
+
+        # A contiguous copy in the body has the same layout as in eager.
+        model = Model()
+        x = torch.tensor([[0.0, 1.0, 2.0], [3.0, 0.0, 0.0]])
+        edge = to_edge(export(model, (x,), strict=True))
+        module = _load_for_executorch_from_buffer(edge.to_executorch().buffer)
+        (output,) = module.run_method("forward", (x,))
+        torch.testing.assert_close(output, model(x))
+
+    def test_as_strided_of_control_flow_output_not_from_nonzero(self) -> None:
+        x = torch.tensor([[0.0, 1.0, 2.0], [3.0, 0.0, 0.0]])
+
+        class OtherOutput(torch.nn.Module):
+            def __init__(self, compute) -> None:
+                super().__init__()
+                self.compute = compute
+
+            def forward(self, x):
+                output, _ = self.compute(x)
+                return torch.as_strided(output, (2, 2), (1, 3))
+
+        def other_output_branch(x):
+            return x * 2, torch.nonzero(x).sum(dim=0)
+
+        # An output that a body does not compute from nonzero keeps the layout
+        # of eager, and as_strided of it exports, as on main.
+        for name, compute in (
+            (
+                "nonzero_in_body",
+                lambda x: torch.cond(
+                    x.sum() > 0, other_output_branch, other_output_branch, (x,)
+                ),
+            ),
+            (
+                "result_as_operand",
+                lambda x: torch.cond(
+                    x.sum() > 0,
+                    lambda i, x: (x * 2, i.sum(dim=0)),
+                    lambda i, x: (x * 2, i.sum(dim=0)),
+                    (torch.nonzero(x), x),
+                ),
+            ),
+        ):
+            with self.subTest(name):
+                model = OtherOutput(compute)
+                edge = to_edge(export(model, (x,), strict=True))
+                module = _load_for_executorch_from_buffer(edge.to_executorch().buffer)
+                (output,) = module.run_method("forward", (x,))
+                torch.testing.assert_close(output, model(x))
+
+    def test_as_strided_of_value_computed_from_nonzero_result_of_1d_input(
+        self,
+    ) -> None:
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                indices = torch.nonzero(x)
+                torch._check(indices.shape[0] == 2)
+                return torch.as_strided(indices.float(), (2,), (1,))
+
+        # The result has shape (N, 1), so both layouts store the same bytes.
+        x = torch.tensor([0.0, 1.0, 2.0, 0.0])
+        model = Model()
+        edge = to_edge(export(model, (x,), strict=True))
+        module = _load_for_executorch_from_buffer(edge.to_executorch().buffer)
+        (output,) = module.run_method("forward", (x,))
+        torch.testing.assert_close(output, model(x))
+
+    def test_as_strided_of_reduction_of_nonzero_result(self) -> None:
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                indices = torch.nonzero(x)
+                torch._check(indices.shape[0] >= 2)
+                values = torch.max(indices.float(), dim=1).values
+                return torch.as_strided(values, (2,), (1,))
+
+        # max returns a tuple, and its 1-D values have the same layout as in
+        # eager, so as_strided of them exports. The size of the result is not
+        # known at export.
+        x = torch.tensor([[0.0, 1.0, 2.0], [3.0, 0.0, 0.0]])
+        model = Model()
+        edge = to_edge(export(model, (x,), strict=True))
+        module = _load_for_executorch_from_buffer(edge.to_executorch().buffer)
+        (output,) = module.run_method("forward", (x,))
+        torch.testing.assert_close(output, model(x))
 
     # Only test dim order replacement result in lean mode test.
     # This test is irrelevant with operator mode.
