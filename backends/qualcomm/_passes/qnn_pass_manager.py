@@ -69,6 +69,7 @@ from executorch.backends.qualcomm._passes import (
     InsertReshapeForReduceOps,
     LayoutTransform,
     LiftConstantScalarOperands,
+    LiftConstantTensors,
     RecomposePadMaxPool2d,
     RecomposePixelUnshuffle,
     RecomposeRmsNorm,
@@ -89,20 +90,13 @@ from executorch.backends.transforms.decompose_sdpa import (
     DecomposeScaledDotProductAttention,
 )
 from executorch.backends.transforms.utils import reserve_node_names
-from executorch.exir import ExportedProgram
-from executorch.exir.pass_manager import PassManager
-from executorch.exir.program._program import (
-    _get_updated_graph_signature,
-    lift_constant_tensor_pass,
-)
+from executorch.exir import EdgeCompileConfig, ExportedProgram
+from executorch.exir.pass_manager import ExportedProgramPassManager
+from executorch.exir.verification.verifier import EXIREdgeDialectVerifier
 from torch.fx import GraphModule
 
 
-class QnnPassManager(PassManager):
-
-    def _transform(self, graph_module: GraphModule):
-        reserve_node_names(graph_module)
-        return self(graph_module).graph_module
+class QnnPassManager(ExportedProgramPassManager):
 
     def _reset(self):
         """Reset to avoid accumulation when the same pass manager instance is reused."""
@@ -241,8 +235,9 @@ class QnnPassManager(PassManager):
             DecomposeFill,
             DecomposeVar,
             ConvertSquareToPow,
-            LiftConstantScalarOperands,
             InsertReshapeForReduceOps,
+            LiftConstantScalarOperands,
+            LiftConstantTensors,
         ]
         return passes
 
@@ -528,7 +523,11 @@ class QnnPassManager(PassManager):
             quantization_capture=True,
             linear_node_names=selected_linears,
         )
-        return self._transform(graph_module)
+        reserve_node_names(graph_module)
+        for p in self.passes:
+            graph_module = p(graph_module).graph_module
+            graph_module.recompile()
+        return graph_module
 
     def transform_for_export_pipeline(
         self,
@@ -539,57 +538,31 @@ class QnnPassManager(PassManager):
             edge_program=exported_program,
             quantization_capture=True,
         )
-        self._transform(exported_program.graph_module)
-        ep = lift_constant_tensor_pass(exported_program)
-        return ep
-
-    def transform_for_to_edge_pipeline(
-        self,
-        exported_program: ExportedProgram,
-        passes_job: OrderedDict = None,
-        dep_table: Dict = None,
-        convert_linear_to_conv2d: bool = False,
-        compiler_specs=None,
-        skip_node_id_set: set = None,
-        skip_node_op_set: set = None,
-    ):
-        transform_passes = self.get_to_edge_transform_passes(
-            exported_program,
-            passes_job=passes_job,
-            dep_table=dep_table,
-            compiler_specs=compiler_specs,
-            skip_node_id_set=skip_node_id_set,
-            skip_node_op_set=skip_node_op_set,
-            convert_linear_to_conv2d=convert_linear_to_conv2d,
-        )
-        for p in transform_passes:
-            p(exported_program.graph_module)
-        lift_constant_tensor_pass(exported_program)
-        exported_program._graph_signature = _get_updated_graph_signature(
-            exported_program.graph_signature,
-            exported_program.graph_module,
-        )
-        exported_program._validate()
-
-        return exported_program
+        reserve_node_names(exported_program.graph_module)
+        return self(exported_program).exported_program
 
     def transform_for_preprocess_pipeline(
         self,
         exported_program: ExportedProgram,
         use_mha2sha=False,
-    ):
+    ) -> ExportedProgram:
         self._instantiate_passes(
             self.get_preprocess_passes(use_mha2sha),
             edge_program=exported_program,
             force_fold=True,
             insert_permute=True,
         )
-        self._transform(exported_program.graph_module)
-        exported_program._graph_signature = _get_updated_graph_signature(
-            exported_program.graph_signature,
-            exported_program.graph_module,
-        )
-        return exported_program.graph_module
+        reserve_node_names(exported_program.graph_module)
+        # LayoutTransform leaves NHWC tensors feeding NCHW-semantic aten ops,
+        # which the edge IR validity check would reject.
+        return self(
+            exported_program,
+            override_verifiers=[
+                EXIREdgeDialectVerifier(
+                    EdgeCompileConfig(_check_ir_validity=False), class_only=True
+                )
+            ],
+        ).exported_program
 
 
 @functools.lru_cache(maxsize=1)
