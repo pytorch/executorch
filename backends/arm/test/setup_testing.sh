@@ -66,6 +66,7 @@ ops_list_u55=(
     aten::where.self_out
     aten::expand_copy.out
     aten::clamp.out
+    aten::clamp.Tensor_out
     aten::mul.out
     aten::index_select.out
     aten::fmod.Scalar_out
