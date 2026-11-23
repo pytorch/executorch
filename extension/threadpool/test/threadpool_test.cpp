@@ -22,6 +22,7 @@
 
 #if defined(__linux__) && !defined(__ANDROID__)
 #include <sched.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -386,5 +387,71 @@ TEST(ThreadPoolTest, ForkedChildReleasesInheritedSharedPthreadpool) {
   ASSERT_EQ(waitpid(child, &status, 0), child);
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS)
       << "wait status " << status;
+}
+
+// Clang and GCC 14 or newer report all of these through __has_feature. Older
+// GCC defines __SANITIZE_*__ only for address, thread and hwaddress, so with
+// -fsanitize=leak alone the test runs there and fails, because LeakSanitizer
+// reports the huge allocation as an error instead of returning null.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) || \
+    defined(__SANITIZE_HWADDRESS__)
+#define THREADPOOL_TEST_SANITIZED 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || \
+    __has_feature(memory_sanitizer) || __has_feature(leak_sanitizer) ||    \
+    __has_feature(hwaddress_sanitizer)
+#define THREADPOOL_TEST_SANITIZED 1
+#endif
+#endif
+
+TEST(ThreadPoolTest, FailedResetKeepsTheThreadpool) {
+#if defined(THREADPOOL_TEST_SANITIZED)
+  GTEST_SKIP()
+      << "sanitizers reserve too much address space or abort on huge allocations";
+#endif
+  constexpr uint64_t kAddressSpace = 32ull << 30;
+  if (sizeof(void*) < 8) {
+    GTEST_SKIP() << "needs a 64-bit address space";
+  }
+  executorch::runtime::runtime_init();
+  const size_t count =
+      ::executorch::extension::threadpool::get_threadpool()->get_thread_count();
+  constexpr int kLimitNotSet = 2;
+  // In a child, so the address space limit that makes the new threadpool fail
+  // to allocate stays out of this process.
+  const pid_t child = fork();
+  ASSERT_NE(child, -1);
+  if (child == 0) {
+    // The first call in a child replaces the inherited threadpool.
+    auto* threadpool = ::executorch::extension::threadpool::get_threadpool();
+    // Held, so that a replacement threadpool cannot reuse its address.
+    const auto kept =
+        ::executorch::extension::threadpool::get_shared_pthreadpool();
+    rlimit limit{};
+    if (getrlimit(RLIMIT_AS, &limit) != 0) {
+      std::_Exit(kLimitNotSet);
+    }
+    // Lower only the soft limit, so an inherited lower hard limit still works.
+    limit.rlim_cur =
+        std::min(limit.rlim_cur, static_cast<rlim_t>(kAddressSpace));
+    if (setrlimit(RLIMIT_AS, &limit) != 0) {
+      std::_Exit(kLimitNotSet);
+    }
+    // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+    const bool reset = threadpool->_unsafe_reset_threadpool(UINT32_MAX);
+    std::_Exit(
+        !reset && threadpool->get_thread_count() == count &&
+                ::executorch::extension::threadpool::get_pthreadpool() ==
+                    kept.get()
+            ? EXIT_SUCCESS
+            : EXIT_FAILURE);
+  }
+  int status = 0;
+  ASSERT_EQ(waitpid(child, &status, 0), child);
+  ASSERT_TRUE(WIFEXITED(status)) << "wait status " << status;
+  if (WEXITSTATUS(status) == kLimitNotSet) {
+    GTEST_SKIP() << "could not limit the address space";
+  }
+  EXPECT_EQ(WEXITSTATUS(status), EXIT_SUCCESS);
 }
 #endif

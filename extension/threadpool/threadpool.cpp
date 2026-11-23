@@ -89,6 +89,24 @@ bool ThreadPool::_unsafe_reset_threadpool(uint32_t new_thread_count) {
     return true;
   }
 
+  auto new_threadpool = create_pthreadpool(new_thread_count);
+  if (!new_threadpool) {
+    const size_t thread_count = get_thread_count();
+    if (thread_count == 0) {
+      ET_LOG(
+          Error,
+          "Cannot create a threadpool of %u threads, and there is none to keep.",
+          new_thread_count);
+    } else {
+      ET_LOG(
+          Error,
+          "Cannot create a threadpool of %u threads; keeping the one of %zu threads.",
+          new_thread_count,
+          thread_count);
+    }
+    return false;
+  }
+
   std::lock_guard<std::mutex> lock{mutex_};
   std::lock_guard<std::mutex> threadpool_lock{threadpool_mutex_};
 
@@ -98,9 +116,8 @@ bool ThreadPool::_unsafe_reset_threadpool(uint32_t new_thread_count) {
         "Methods loaded before this reset keep the old threadpool of %zu threads until they are destroyed.",
         thread_count_);
   }
-  threadpool_ = create_pthreadpool(new_thread_count);
-  thread_count_ =
-      threadpool_ ? pthreadpool_get_threads_count(threadpool_.get()) : 0;
+  threadpool_ = std::move(new_threadpool);
+  thread_count_ = pthreadpool_get_threads_count(threadpool_.get());
   return true;
 }
 
