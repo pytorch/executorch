@@ -59,6 +59,12 @@ class CPUCachingAllocator : public executorch::runtime::MemoryAllocator {
   // New invariants must be written.
   FlatHashMap<size_t, SmallVector<void*, 16>> available_map_;
   FlatHashMap<void*, size_t> allocation_map_;
+  // Number of blocks malloced for each size, cached or in use.
+  // available_map_[size].capacity() >= block_counts_[size] for every size, so
+  // reset() can cache every block without allocating. This breaks only when
+  // USE_C10_FLAT_HASH_MAP and USE_C10_SMALL_VECTOR are both set: that map moves
+  // its values as it grows, and moving an empty SmallVector drops its capacity.
+  FlatHashMap<size_t, size_t> block_counts_;
   // Since allocation_map_ and other member variables are mutated/read via
   // all public APIs, we need a mutex to protect concurrent access to these
   // instance members.

@@ -39,7 +39,9 @@
     {
         "directory": "extension/memory_allocator/test",
         "sources": [
-            "malloc_memory_allocator_test.cpp"
+            "malloc_memory_allocator_test.cpp",
+            "cpu_caching_malloc_allocator_test.cpp",
+            "../cpu_caching_malloc_allocator.cpp"
         ]
     },
     {
