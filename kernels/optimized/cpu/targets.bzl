@@ -1,3 +1,8 @@
+# Copyright 2026 Arm Limited and/or its affiliates.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 load("@fbsource//xplat/executorch/kernels/optimized:op_registration_util.bzl", "OPTIMIZED_ATEN_OPS", "define_op_target", "op_target")
 
@@ -85,27 +90,6 @@ def define_common_targets():
             "//executorch/runtime/core/portable_type/c10/c10:aten_headers_for_executorch",
             "//executorch/kernels/optimized:libvec",
             "//executorch/kernels/optimized:libutils",
-        ],
-    )
-
-    # Hardware fp16 variant of grid_sampler_2d. Needs ARMv8.2-a+fp16 so it
-    # must be a separate translation unit — op_grid_sampler_2d.cpp (the
-    # runtime dispatcher) remains on plain ARMv8 and only calls into this
-    # after cpuinfo_has_arm_neon_fp16() reports true. Scoped compile flag
-    # stays local to this library. Named without the "op_" prefix so the
-    # op_registration_util dependency check (which forbids op_target ->
-    # op_target edges) still lets op_grid_sampler_2d depend on it.
-    runtime.cxx_library(
-        name = "grid_sampler_2d_fp16_hw_impl",
-        srcs = ["op_grid_sampler_2d_fp16_hw.cpp"],
-        exported_headers = ["op_grid_sampler_2d_fp16_hw.h"],
-        visibility = ["PUBLIC"],
-        compiler_flags = select({
-            "DEFAULT": [],
-            "ovr_config//cpu:arm64": ["-march=armv8.2-a+fp16"],
-        }),
-        exported_deps = [
-            "//executorch/runtime/kernel:kernel_includes",
         ],
     )
 
