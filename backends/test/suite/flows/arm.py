@@ -12,8 +12,8 @@ from executorch.backends.arm.quantizer import get_symmetric_quantization_config
 from executorch.backends.arm.test import common
 from executorch.backends.arm.test.tester.arm_tester import ArmTester
 from executorch.backends.arm.util._factory import create_quantizer
+from executorch.backends.test.harness.stages import Quantize
 from executorch.backends.test.suite.flow import TestFlow
-from executorch.backends.xnnpack.test.tester.tester import Quantize
 
 
 def _create_arm_flow(
@@ -26,6 +26,7 @@ def _create_arm_flow(
     use_portable_ops: bool = True,
     timeout: int = 1200,
     xfail_patterns: list[str] | None = None,
+    zephyr_target: str | None = None,
 ) -> TestFlow:
 
     def _create_arm_tester(*args, **kwargs) -> ArmTester:
@@ -61,6 +62,7 @@ def _create_arm_flow(
             }
         },
         xfail_patterns=xfail_patterns or [],
+        zephyr_target=zephyr_target,
     )
 
 
@@ -79,11 +81,13 @@ ARM_TOSA_INT_FLOW = _create_arm_flow(
 ARM_ETHOS_U55_FLOW = _create_arm_flow(
     "arm_ethos_u55",
     lambda: common.get_u55_compile_spec(),
+    zephyr_target="ethos-u55",
     quantize=True,
 )
 ARM_ETHOS_U85_FLOW = _create_arm_flow(
     "arm_ethos_u85",
     lambda: common.get_u85_compile_spec(),
+    zephyr_target="ethos-u85",
     quantize=True,
     # Ethos-U85 takes these 3-D convolutions and its output does not match.
     xfail_patterns=["test_conv3d_groups", "test_conv3d_stride"],

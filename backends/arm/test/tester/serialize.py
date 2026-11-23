@@ -28,6 +28,26 @@ from torch.utils._pytree import tree_flatten
 logger = logging.getLogger(__name__)
 
 
+def _check_cpu_operators(program):
+    """Preserve the minimal Ethos-U runner's restriction on CPU fallback."""
+    allowed = {
+        ("quantized_decomposed::quantize_per_tensor", "out"),
+        ("quantized_decomposed::dequantize_per_tensor", "out"),
+        ("aten::sym_size", "int"),
+        ("aten::_local_scalar_dense", ""),
+        ("aten::sym_numel", ""),
+    }
+    cpu_ops = [
+        f"{op.name}.{op.overload}".rstrip(".")
+        for plan in program.executorch_program.execution_plan
+        for op in plan.operators
+        if not op.name.startswith("executorch_prim::")
+        and (op.name, op.overload) not in allowed
+    ]
+    if cpu_ops:
+        raise ValueError(f"use_portable_ops=False rejects CPU operators: {cpu_ops}")
+
+
 class Serialize(BaseStages.Serialize):
     def __init__(
         self,
@@ -72,6 +92,8 @@ class Serialize(BaseStages.Serialize):
         inputs_flattened, _ = tree_flatten(inputs)
         # Backend integrations supply the target when opting in to BundleIO.
         if zephyr_bundleio.runner is not None and self.zephyr_target is not None:
+            if self.zephyr_target.startswith("ethos-u") and not self.use_portable_ops:
+                _check_cpu_operators(self.executorch_program_manager)
             return zephyr_bundleio.runner.run(
                 self.executorch_program_manager,
                 inputs_flattened,

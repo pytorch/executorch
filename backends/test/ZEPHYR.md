@@ -20,6 +20,34 @@ reset or flashed during the run, so reserve the board for that session. Omit
 `-n`, or use `-n 0` if your pytest defaults enable xdist. BundleIO rejects
 parallel pytest workers.
 
+## Ethos-U
+
+Use Corstone-300 FVP for a simulator smoke test:
+
+```sh
+python -m pytest \
+  'backends/arm/test/ops/test_add.py::test_add_tensor_u55_INT[1d_ones]' \
+  --zephyr-bundleio=mps3/corstone300/fvp -v
+```
+
+Run operator tests and shared operator and model flows on a connected
+Ensemble E8 DevKit:
+
+```sh
+python -m pytest backends/arm/test/ops -k u55 \
+  --zephyr-bundleio=ensemble_e8_dk -n 0 -v
+python -m pytest backends/test/suite/operators backends/test/suite/models \
+  -m flow_arm_ethos_u55 --zephyr-bundleio=ensemble_e8_dk -n 0 -v
+```
+
+For U85, select `u85` or `flow_arm_ethos_u85`. Use
+`--zephyr-bundleio=mps4/corstone320/fvp` to simulate U85.
+The compile spec selects the NPU.
+The board profile supplies the default MAC count. An explicitly requested
+incompatible target is rejected before firmware execution. The strict
+Ethos-U `use_portable_ops=False` check still rejects CPU fallback operators
+unavailable in the minimal runner.
+
 ## Firmware and captures
 
 The first test that executes on the target builds the sample with west.
