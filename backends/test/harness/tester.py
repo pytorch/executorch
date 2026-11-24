@@ -3,10 +3,12 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import inspect
 import logging
 import os
 import random
 from collections import Counter, OrderedDict
+from collections.abc import Mapping, Sequence
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
@@ -30,6 +32,77 @@ from torch.export import ExportedProgram
 from torch.testing import FileCheck
 
 
+def _generate_random_input_shapes(
+    example_shapes: Sequence[torch.Size],
+    dynamic_shapes: Sequence[dict[int, Any] | None] | None,
+) -> list[torch.Size]:
+    """Choose input shapes, preserving shared roots and derived dimensions."""
+    if dynamic_shapes is None:
+        return list(example_shapes)
+
+    input_shapes = []
+    dim_name_to_size = {}
+    for arg_idx, example_shape in enumerate(example_shapes):
+        ex_shape = list(example_shape)
+        dynamic_dim_spec = dynamic_shapes[arg_idx]
+        for dim_idx, dim_spec in (dynamic_dim_spec or {}).items():
+            assert dim_idx < len(ex_shape)
+            # Static dimensions and inference hints retain the example size.
+            # Hints do not specify relationships needed to sample new shapes.
+            if isinstance(dim_spec, (int, type(None))) or dim_spec in (
+                torch.export.Dim.AUTO,
+                torch.export.Dim.DYNAMIC,
+                torch.export.Dim.STATIC,
+            ):
+                continue
+            if isinstance(dim_spec, torch.export.dynamic_shapes._DerivedDim):
+                # derived dims are of the form {0: 2 * torch.export.Dim() // 2}
+                # The root contains the min/max of the export dim and fn contains
+                # the function to compute the derived dim.
+                fn = dim_spec.fn
+                root = dim_spec.root
+            elif isinstance(dim_spec, torch.export.dynamic_shapes._Dim):
+                # Not derived dim so fn is just itself
+                def fn(x):
+                    return x
+
+                root = dim_spec
+
+            else:
+                raise RuntimeError(
+                    f"Expected Dynamic Dims to be of type _DerivedDim or _Dim but got {type(dim_spec)}"
+                )
+            dim_name = root.__name__
+            if dim_name not in dim_name_to_size:
+                upper_bound = min(root.max, 1000)  # unbounded int max is too large
+                lower_bound = (
+                    root.min if root.min >= 2 else 1
+                )  # 0/1 specialization means dim_spec.min can never be 1
+                # Recover the example root to choose a different shape while
+                # preserving derived dimensions, e.g. (s, 16*s). If the root
+                # is outside our capped range, any sampled root differs.
+                example_root = next(
+                    (
+                        size
+                        for size in range(lower_bound, upper_bound + 1)
+                        if fn(size) == ex_shape[dim_idx]
+                    ),
+                    None,
+                )
+                if example_root is not None and lower_bound < upper_bound:
+                    size = (
+                        example_root + 1
+                        if example_root < upper_bound
+                        else example_root - 1
+                    )
+                else:
+                    size = random.randint(lower_bound, upper_bound)
+                dim_name_to_size[dim_name] = size
+            ex_shape[dim_idx] = fn(dim_name_to_size[dim_name])
+        input_shapes.append(torch.Size(ex_shape))
+    return input_shapes
+
+
 class Tester:
     """
     Base class for a backend tester. This class is not intended to be used directly. Instead,
@@ -40,9 +113,9 @@ class Tester:
     def __init__(
         self,
         module: torch.nn.Module,
-        example_inputs: Tuple[torch.Tensor],
+        example_inputs: Tuple[torch.Tensor, ...],
         stage_classes: Dict[StageType, Callable] | None = None,
-        dynamic_shapes: Optional[Tuple[Any]] = None,
+        dynamic_shapes: dict[str, Any] | tuple[Any, ...] | list[Any] | None = None,
         training: bool = False,
     ):
         if training:
@@ -118,52 +191,19 @@ class Tester:
         return stage_class(*args, **kwargs)
 
     def generate_random_inputs(self):
-        # Get shapes of inputs
-        input_shapes = []
-        if self.dynamic_shapes is None:
-            for tensor_arg in self.example_inputs:
-                assert isinstance(tensor_arg, torch.Tensor)
-                input_shapes.append(tensor_arg.shape)
-        else:
-            # Random shapes depending on dynamic shape constraint
-            dim_name_to_size = {}
-            for arg_idx in range(len(self.example_inputs)):
-                assert isinstance(self.example_inputs[arg_idx], torch.Tensor)
-                ex_shape = list(self.example_inputs[arg_idx].shape)
-                dynamic_dim_spec = self.dynamic_shapes[arg_idx]
-                if dynamic_dim_spec is None or dynamic_dim_spec == {}:
-                    input_shapes.append(torch.Size(ex_shape))
-                    continue
-                for dim_idx, dim_spec in dynamic_dim_spec.items():
-                    assert dim_idx < len(ex_shape)
-                    if isinstance(dim_spec, torch.export.dynamic_shapes._DerivedDim):
-                        # derived dims are of the form {0: 2 * torch.export.Dim() // 2}
-                        # The root contains the min/max of the export dim and fn contains
-                        # the function to compute the derived dim.
-                        dim_spec = dim_spec.root
-                        fn = dim_spec.fn
-                    elif isinstance(dim_spec, torch.export.dynamic_shapes._Dim):
-                        # Not derived dim so fn is just itself
-                        def fn(x):
-                            return x
-
-                    else:
-                        raise RuntimeError(
-                            f"Expected Dynamic Dims to be of type _DerivedDim or _Dim but got {type(dim_spec)}"
-                        )
-                    dim_name = dim_spec.__name__
-                    if dim_name not in dim_name_to_size:
-                        upper_bound = min(
-                            dim_spec.max, 1000
-                        )  # unbounded int max is too large
-                        lower_bound = (
-                            dim_spec.min if dim_spec.min >= 2 else 1
-                        )  # 0/1 specialization means dim_spec.min can never be 1
-                        dim_name_to_size[dim_name] = fn(
-                            random.randint(lower_bound, upper_bound)
-                        )
-                    ex_shape[dim_idx] = dim_name_to_size[dim_spec.__name__]
-                input_shapes.append(torch.Size(ex_shape))
+        dynamic_shapes = self.dynamic_shapes
+        if isinstance(dynamic_shapes, Mapping):
+            # Export accepts argument names, e.g. {"x": {0: batch}}. Shape
+            # generation uses the equivalent positional form ({0: batch},).
+            input_names = (
+                inspect.signature(self.original_module.forward)
+                .bind(*self.example_inputs)
+                .arguments
+            )
+            dynamic_shapes = tuple(dynamic_shapes.get(name) for name in input_names)
+        input_shapes = _generate_random_input_shapes(
+            [tensor_arg.shape for tensor_arg in self.example_inputs], dynamic_shapes
+        )
         # create random tensor inputs with the shapes given above:
         random_inputs = []
         for arg_idx in range(len(self.example_inputs)):
@@ -207,10 +247,16 @@ class Tester:
 
     # Stages
     def quantize(self, quantize_stage: Optional[Quantize] = None):
-        return self._run_stage(
-            quantize_stage or self._get_default_stage(StageType.QUANTIZE),
-            self.example_inputs,
-        )
+        stage = quantize_stage or self._get_default_stage(StageType.QUANTIZE)
+        if self.dynamic_shapes is not None:
+            if not isinstance(stage, Quantize) or not stage.supports_dynamic_shapes():
+                raise ValueError(
+                    f"{type(stage).__name__} does not support dynamic quantization"
+                )
+            return self._run_stage(
+                stage, self.example_inputs, dynamic_shapes=self.dynamic_shapes
+            )
+        return self._run_stage(stage, self.example_inputs)
 
     def export(self, export_stage: Optional[Export] = None):
         return self._run_stage(
