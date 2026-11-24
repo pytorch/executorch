@@ -32,7 +32,7 @@ from executorch.examples.models.muse_glimmer.model.model import MuseGlimmerModel
 from executorch.examples.models.muse_glimmer.tests.test_pipeline import TINY_CONFIG
 
 
-def export(output_dir: Path) -> None:
+def export(output_dir: Path, kv_layout: str = "cell") -> None:
     torch.manual_seed(123)
     config = replace(TINY_CONFIG, dim=64, n_layers=2, head_dim=16, max_seq_len=128)
     target = MuseGlimmerModel(config).to(torch.bfloat16).eval()
@@ -61,6 +61,8 @@ def export(output_dir: Path) -> None:
         forward_sizes=(1, 2, 4, 8, 16),
         dflash_draft=draft.to(torch.bfloat16).eval(),
         max_draft_owners=4,
+        kv_layout=kv_layout,
+        max_kv_seqs=4,
     )
     print(f"Wrote {output_dir}/model.pte and aoti_cuda_blob.ptd")
 
@@ -175,13 +177,16 @@ def main() -> None:
         choices=("all", "controlled"),
         help="Export both DFlash2 fixtures (default for this flag), or only controlled/",
     )
+    parser.add_argument("--kv-layout", choices=("cell", "sequence"), default="cell")
     args = parser.parse_args()
     if args.dflash2:
+        if args.kv_layout != "cell":
+            parser.error("--kv-layout applies only to the original DFlash fixture")
         if args.dflash2 == "all":
             export_dflash2(args.output_dir)
         export_controlled_dflash2(args.output_dir / "controlled")
     else:
-        export(args.output_dir)
+        export(args.output_dir, args.kv_layout)
 
 
 if __name__ == "__main__":
