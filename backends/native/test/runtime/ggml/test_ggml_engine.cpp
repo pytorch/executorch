@@ -5308,6 +5308,49 @@ TEST(GgmlEngineGpuTest, KvCachesOfPerHeadMaskedAttentionKeepF32) {
         mask_heads == 1 ? 2 * 8 * 2 * 64 * 2 : 0);
   }
 }
+
+// A backend may reorder a graph's nodes when the scheduler splits it: Metal
+// moves c = z - x, which reads neither a nor b, ahead of b = a * x. A graph
+// laid out again after such a split must restore each node's own sources.
+TEST(GgmlEngineGpuTest, GraphReorderedBySplitKeepsItsSources) {
+  TestProgram program;
+  program.input("x", fbs::ScalarType::FLOAT, {4});
+  program.input("z", fbs::ScalarType::FLOAT, {4});
+  const auto call = [&program](
+                        const std::string& name,
+                        const char* op,
+                        const std::string& self,
+                        const std::string& other) {
+    program.call(
+        name,
+        op,
+        {{"self", self}, {"other", other}},
+        fbs::ScalarType::FLOAT,
+        {4});
+  };
+  call("a", "torch.ops.aten.add.Tensor", "x", "x");
+  call("b", "torch.ops.aten.mul.Tensor", "a", "x");
+  call("c", "torch.ops.aten.sub.Tensor", "z", "x");
+  call("y", "torch.ops.aten.add.Tensor", "b", "c");
+  const std::vector<uint8_t> package = program.finish("y");
+  for (const size_t max_cached_graphs : {size_t{0}, size_t{1}}) {
+    SCOPED_TRACE(max_cached_graphs);
+    auto host = GgmlEngineHost::create(GgmlEngineOptions{
+        .device = GgmlDevice::Gpu, .max_cached_graphs = max_cached_graphs});
+    auto context = make_context(*host, package);
+    auto executable = context->compile("forward");
+    for (const float x : {2.0f, 3.0f}) {
+      const std::vector<float> xs(4, x);
+      const std::vector<float> zs(4, 5.0f);
+      executable->set_input(0, xs.data(), xs.size(), ScalarType::Float);
+      executable->set_input(1, zs.data(), zs.size(), ScalarType::Float);
+      executable->execute();
+      std::vector<float> y(4);
+      executable->get_output(0, y.data(), y.size(), ScalarType::Float);
+      EXPECT_EQ(y, std::vector<float>(4, 2 * x * x + 5.0f - x));
+    }
+  }
+}
 #endif
 
 // Engine tests of testing options; the GPU targets run them on a GPU.

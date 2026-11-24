@@ -500,10 +500,8 @@ class GgmlExecutable final : public EngineExecutable {
   // pointing into compute buffers that may since have been freed, whose
   // earlier layout ggml's allocator would otherwise keep for it.
   static void restore_built_state(const GraphInstance& instance) {
-    for (int i = 0; i < ggml_graph_n_nodes(instance.graph); ++i) {
-      std::ranges::copy(
-          instance.sources.at(static_cast<size_t>(i)),
-          ggml_graph_node(instance.graph, i)->src);
+    for (const auto& [node, sources] : instance.sources) {
+      std::ranges::copy(sources, node->src);
     }
     for (const auto& [tensor, data] : instance.unallocated) {
       tensor->buffer = nullptr;
@@ -2941,9 +2939,10 @@ GraphInstance GgmlExecutable::build_graph(const KeyRanges& key_ranges) {
         });
   }
   for (int i = 0; i < ggml_graph_n_nodes(instance.graph); ++i) {
+    ggml_tensor* node = ggml_graph_node(instance.graph, i);
     std::array<ggml_tensor*, GGML_MAX_SRC> sources{};
-    std::ranges::copy(ggml_graph_node(instance.graph, i)->src, sources.begin());
-    instance.sources.push_back(sources);
+    std::ranges::copy(node->src, sources.begin());
+    instance.sources.emplace_back(node, sources);
   }
   ggml_context* ctx = instance.context.get();
   for (ggml_tensor* t = ggml_get_first_tensor(ctx); t != nullptr;
