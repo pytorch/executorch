@@ -20,6 +20,7 @@ from executorch.backends.arm.test.runner_utils import (
     run_target,
 )
 
+from executorch.backends.test import zephyr_bundleio
 from executorch.exir import ExecutorchProgramManager
 from torch.utils._pytree import tree_flatten
 
@@ -35,6 +36,8 @@ class Serialize(BaseStages.Serialize):
         use_portable_ops: bool = False,
         timeout: int = 120,
         build_dir_suffix: str = "",
+        *,
+        zephyr_target: str | None = None,
     ):
         """
         Args:
@@ -45,6 +48,7 @@ class Serialize(BaseStages.Serialize):
             build_dir_suffix: Suffix appended to the executor-runner build dir
                 name when resolving the ELF, letting callers select a runner
                 built for a specific target (e.g. a Cortex-M variant).
+            zephyr_target: BundleIO sample target for this test.
         """
         super().__init__()
         self.module = module
@@ -53,6 +57,7 @@ class Serialize(BaseStages.Serialize):
         self.compile_spec = compile_spec
         self.use_portable_ops = use_portable_ops
         self.build_dir_suffix = build_dir_suffix
+        self.zephyr_target = zephyr_target
 
     def run(self, artifact: ExecutorchProgramManager, inputs=None) -> None:
         super().run(artifact, inputs)
@@ -65,6 +70,14 @@ class Serialize(BaseStages.Serialize):
                 "Tried running artifact from Serialize stage without running the stage."
             )
         inputs_flattened, _ = tree_flatten(inputs)
+        # Backend integrations supply the target when opting in to BundleIO.
+        if zephyr_bundleio.runner is not None and self.zephyr_target is not None:
+            return zephyr_bundleio.runner.run(
+                self.executorch_program_manager,
+                inputs_flattened,
+                self.zephyr_target,
+                self.timeout,
+            )
         intermediate_path = self.compile_spec._get_intermediate_path()
         target_board = get_target_board(self.compile_spec)
         elf_path = get_elf_path(

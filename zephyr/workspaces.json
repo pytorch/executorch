@@ -1,0 +1,8 @@
+{
+  "upstream": {
+    "url": "https://github.com/zephyrproject-rtos/zephyr",
+    "revision": "v4.5.0",
+    "sdk": "1.0.1",
+    "toolchain": "arm-zephyr-eabi"
+  }
+}

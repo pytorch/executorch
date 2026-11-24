@@ -57,6 +57,9 @@ class TestFlow:
     supports_serialize: bool = True
     """ True if the test flow supports the Serialize stage. """
 
+    zephyr_target: str | None = None
+    """ BundleIO sample target or target family supported by this flow. """
+
     def should_skip_test(
         self, test_name: str, params: dict[str, Any] | None = None
     ) -> tuple[bool, str]:

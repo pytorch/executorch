@@ -122,31 +122,6 @@ For a direct FVP launch, use `--data /path/model.bpte@0x71000000` with the
 normal board options and `-a "$BUILD/zephyr/zephyr.elf"`.
 The model must fit the 16 MiB staging region.
 
-### Corstone-320 smoke test
-
-These CI commands use the checked-in test bundle. Run them from the west
-workspace with the ExecuTorch development environment active.
-
-<!-- RUN setup_corstone320 -->
-```sh
-ET="${ET:-$(realpath "$(west list executorch -f '{abspath}')")}"
-source "$ET/examples/arm/arm-scratch/setup_path.sh"
-```
-
-<!-- RUN test_ethos-u85_smoke -->
-```sh
-SMOKE_DIR="$ET/out/zephyr/smoke/corstone320"
-SMOKE_MODEL="$ET/extension/module/test/resources/bundled_program.bpte"
-CAPTURE="$SMOKE_DIR/capture-$(date +%Y%m%d-%H%M%S)"
-mkdir -p "$SMOKE_DIR"
-ARMFVP_EXTRA_FLAGS="-C mps4_board.subsystem.ethosu.num_macs=256 --simlimit 10" west build -p always -d "$SMOKE_DIR/embedded" -b mps4/corstone320/fvp "$ET/zephyr/samples/bundleio" -t run -- -DET_PTE_FILE_PATH="$SMOKE_MODEL" -DZEPHYR_EXTRA_MODULES="$ET" | tee "$SMOKE_DIR/embedded.log"
-grep -q 'BundleIO verification PASS' "$SMOKE_DIR/embedded.log"
-grep -q 'Model run PASS' "$SMOKE_DIR/embedded.log"
-python "$ET/zephyr/samples/bundleio/run.py" --board mps4/corstone320/fvp --target ethos-u85-256 --build-root "$SMOKE_DIR/builds" --model "$SMOKE_MODEL" --etdump --output "$CAPTURE"
-test -s "$CAPTURE/run.etdump"
-python -m pytest -q "$ET/zephyr/samples/bundleio/tests"
-```
-
 ### Board preparation
 
 Use the upstream `ensemble_e8_dk` board port in the same Zephyr workspace
@@ -261,8 +236,7 @@ select the executable for both flashing and model transfer.
 Useful options: `--testset N` selects a bundled case, `--no-verify` captures
 without reference comparison, `--timeout 120` allows longer transfers, and
 `--dry-run` with `--build-dir` checks the file and ELF without board access.
-The helper exits
-nonzero on failure. It has no pytest dependency.
+The helper exits nonzero on failure.
 
 ## Using another model
 

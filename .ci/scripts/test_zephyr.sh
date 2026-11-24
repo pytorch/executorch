@@ -10,19 +10,22 @@ set -euo pipefail
 
 SCRIPT_DIR="$(realpath "$(dirname "${BASH_SOURCE[0]}")")"
 EXECUTORCH_PROJ_ROOT="$(realpath "${SCRIPT_DIR}/../..")"
-ZEPHYR_README_PATH="zephyr/README.md"
+ZEPHYR_README="zephyr/README.md"
+EXECUTORCH_README="zephyr/DEVELOPMENT.md"
+SETUP_FROM=zephyr
 
 ZEPHYR_SAMPLES_README_PATH="zephyr/samples/hello-executorch/README.md"
 TARGETS_ARG="${TARGET_LIST:-}"
 SKIP_ZEPHYR_SETUP=0
 SETUP_ONLY=0
-ZEPHYR_DEV_ROOT="${ZEPHYR_DEV_ROOT:-zephyr_dev_root}"
+ZEPHYR_DEV_ROOT="${ZEPHYR_DEV_ROOT:-out/zephyr/workspaces/upstream}"
 
 usage() {
   cat <<EOF
 Usage: $0 [options]
 
 Options:
+  --setup-from <zephyr|executorch>     Workspace setup entry point (default: zephyr)
   --zephyr-samples-readme-path <path>  README containing test_<TARGET>* command blocks
   --targets <list>                    Comma-separated target list, e.g. ethos-u55,cortex-m55,ethos-u85
   --zephyr-dev-root <path>             Zephyr workspace directory (default: ${ZEPHYR_DEV_ROOT})
@@ -42,6 +45,11 @@ require_value() {
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --setup-from)
+      require_value "$1" "${2:-}"
+      SETUP_FROM="$2"
+      shift 2
+      ;;
     --zephyr-samples-readme-path)
       require_value "$1" "${2:-}"
       ZEPHYR_SAMPLES_README_PATH="$2"
@@ -76,6 +84,11 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ ${SETUP_FROM} != zephyr && ${SETUP_FROM} != executorch ]]; then
+  echo "ERROR: --setup-from expects zephyr or executorch" >&2
+  exit 1
+fi
 
 if [[ ${SKIP_ZEPHYR_SETUP} -eq 1 && ${SETUP_ONLY} -eq 1 ]]; then
   echo "ERROR: --skip-zephyr-setup and --setup-only cannot be used together" >&2
@@ -129,126 +142,111 @@ run_target_test_blocks_from_readme() {
   done <<< "${markers}"
 }
 
-run_west_sdk_install_with_proxy_fallback() {
-  local sdk_version proxy_port proxy_url proxy_cache_dir proxy_pid proxy_ready
+run_setup_with_sdk_cache() (
+  local guide="$1" marker="$2"
 
-  sdk_version="$(python3 "${EXECUTORCH_PROJ_ROOT}/.ci/docker/common/zephyr_sdk_release_proxy.py" --print-version)"
-
-  proxy_port="${ZEPHYR_SDK_RELEASE_PROXY_PORT:-8765}"
-  proxy_url="http://127.0.0.1:${proxy_port}/releases"
-  proxy_cache_dir="${ZEPHYR_SDK_RELEASE_PROXY_CACHE_DIR:-}"
-  if [[ -z "${proxy_cache_dir}" ]]; then
-    if [[ -d "/opt/zephyr-sdk-cache/v${sdk_version}" ]]; then
-      proxy_cache_dir="/opt/zephyr-sdk-cache/v${sdk_version}"
+  west() {
+    if [[ ${1:-} == sdk && ${2:-} == install && -n ${ZEPHYR_SDK_API_URL:-} ]]; then
+      command west "$@" --api-url "${ZEPHYR_SDK_API_URL}"
     else
-      proxy_cache_dir="${HOME}/.cache/zephyr-sdk/v${sdk_version}"
+      command west "$@"
+    fi
+  }
+
+  sdk_version="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["upstream"]["sdk"])' "${ET}/zephyr/workspaces.json")"
+  proxy_cache_dir="${ZEPHYR_SDK_RELEASE_PROXY_CACHE_DIR:-/opt/zephyr-sdk-cache/v${sdk_version}}"
+  if [[ -d "${proxy_cache_dir}" ]]; then
+    proxy_port="${ZEPHYR_SDK_RELEASE_PROXY_PORT:-8765}"
+    proxy_url="http://127.0.0.1:${proxy_port}/releases"
+    python3 "${ET}/.ci/docker/common/zephyr_sdk_release_proxy.py" \
+      --version "${sdk_version}" --cache-dir "${proxy_cache_dir}" \
+      --port "${proxy_port}" &
+    proxy_pid="$!"
+    trap 'kill "${proxy_pid}" >/dev/null 2>&1 || true; wait "${proxy_pid}" 2>/dev/null || true' EXIT
+    for _ in {1..30}; do
+      if wget -qO- "${proxy_url}?page=1" >/dev/null 2>&1; then
+        export ZEPHYR_SDK_API_URL="${proxy_url}"
+        break
+      fi
+      sleep 1
+    done
+    if [[ "${ZEPHYR_SDK_API_URL:-}" != "${proxy_url}" ]]; then
+      echo "SDK cache proxy unavailable; using direct SDK release metadata" >&2
     fi
   fi
-
-  python3 "${EXECUTORCH_PROJ_ROOT}/.ci/docker/common/zephyr_sdk_release_proxy.py" \
-    --version "${sdk_version}" \
-    --cache-dir "${proxy_cache_dir}" \
-    --port "${proxy_port}" &
-  proxy_pid="$!"
-  trap 'kill "${proxy_pid}" >/dev/null 2>&1 || true' RETURN
-
-  proxy_ready=0
-  for _ in {1..30}; do
-    if wget -qO- "${proxy_url}?page=1" >/dev/null 2>&1; then
-      proxy_ready=1
-      break
-    fi
-    sleep 1
-  done
-
-  if [[ ${proxy_ready} -ne 1 ]]; then
-    echo "Zephyr SDK release proxy did not become reachable at ${proxy_url}; retrying direct install" >&2
-    kill "${proxy_pid}" >/dev/null 2>&1 || true
-    trap - RETURN
-    run_command_block_from_readme "${ZEPHYR_README_PATH}" "<!-- RUN west_sdk_install -->"
-    return
-  fi
-
-  if west sdk install \
-    --version "${sdk_version}" \
-    --api-url "${proxy_url}" \
-    --gnu-toolchains arm-zephyr-eabi; then
-    kill "${proxy_pid}" >/dev/null 2>&1 || true
-    trap - RETURN
+  if run_command_block_from_readme "${guide}" "<!-- RUN ${marker} -->"; then
     return 0
   fi
-
+  if [[ -z "${proxy_pid:-}" || "${ZEPHYR_SDK_API_URL:-}" != "${proxy_url}" ]]; then
+    return 1
+  fi
+  echo "SDK proxy setup failed; retrying with direct release metadata" >&2
   kill "${proxy_pid}" >/dev/null 2>&1 || true
-  trap - RETURN
+  wait "${proxy_pid}" 2>/dev/null || true
+  trap - EXIT
+  unset ZEPHYR_SDK_API_URL
+  run_command_block_from_readme "${guide}" "<!-- RUN ${marker} -->"
+)
 
-  echo "west sdk install through local release proxy failed; retrying direct install"
-  run_command_block_from_readme "${ZEPHYR_README_PATH}" "<!-- RUN west_sdk_install -->"
+setup_from_zephyr() (
+  run_command_block_from_readme "${ZEPHYR_README}" "<!-- RUN install_reqs -->"
+  mkdir -p "${ET_WORKSPACE}"
+  cd "${ET_WORKSPACE}"
+  if [[ ! -f .west/config ]]; then
+    run_command_block_from_readme "${ZEPHYR_README}" "<!-- RUN west_init -->"
+  fi
+  export ZEPHYR_BASE="${ET_WORKSPACE}/zephyr"
+  run_command_block_from_readme "${ZEPHYR_README}" "<!-- RUN west_update -->"
+  run_setup_with_sdk_cache "${ZEPHYR_README}" west_sdk_install
+)
+
+setup_from_executorch() {
+  local zephyr_env
+  if [[ ${SKIP_ZEPHYR_SETUP} -eq 0 ]]; then
+    run_setup_with_sdk_cache "${EXECUTORCH_README}" setup_workspace
+  fi
+  zephyr_env="$(python "${ET}/zephyr/setup_workspace.py" --profile upstream --workspace "${ET_WORKSPACE}" --check --shell)"
+  eval "${zephyr_env}"
 }
 
-setup_zephyr_workspace() {
-  # Check that zephyr/README.md and zephyr/executorch.yaml are in sync.
+export ET="${EXECUTORCH_PROJ_ROOT}"
+export ET_WORKSPACE="$(realpath -m "${ZEPHYR_DEV_ROOT}")"
+if [[ ${SKIP_ZEPHYR_SETUP} -eq 0 ]]; then
   verify_zephyr_readme
-
-  # Based on instructions in zephyr/README.md and the selected sample README.
-  run_command_block_from_readme "${ZEPHYR_README_PATH}" "<!-- RUN install_reqs -->"
-
-  # Make sure to backup the Zephyr workspace folder if it exists to allow for local
-  # testing that does not lose code/data.
-  if [[ -d "${ZEPHYR_DEV_ROOT}" ]]; then
-    mv "${ZEPHYR_DEV_ROOT}" "${ZEPHYR_DEV_ROOT}.backup.$(date +%Y%m%d%H%M%S)"
+fi
+if [[ ${SETUP_FROM} == executorch ]]; then
+  setup_from_executorch
+else
+  if [[ ${SKIP_ZEPHYR_SETUP} -eq 0 ]]; then
+    setup_from_zephyr
   fi
-  mkdir -p "${ZEPHYR_DEV_ROOT}"
-
-  cd "${ZEPHYR_DEV_ROOT}"
-  export ZEPHYR_PROJ_ROOT="$(realpath "$(pwd)")"
-
-  cd "${ZEPHYR_PROJ_ROOT}"
-
-  run_command_block_from_readme "${ZEPHYR_README_PATH}" "<!-- RUN west_init -->"
-
-  cp "${EXECUTORCH_PROJ_ROOT}/zephyr/executorch.yaml" zephyr/submanifests/
-
-  run_command_block_from_readme "${ZEPHYR_README_PATH}" "<!-- RUN west_config -->"
-
-  # Switch to executorch in this PR e.g. replace modules/lib/executorch with the
-  # root folder of this repo instead of doing a re-checkout and figuring out the
-  # correct commit hash.
-  rm -Rf modules/lib/executorch
-  ln -s "${EXECUTORCH_PROJ_ROOT}" modules/lib/executorch
-
-  run_command_block_from_readme "${ZEPHYR_README_PATH}" "<!-- RUN west_packages_install -->"
-
-  # Install through a temporary local proxy so CI can use SDK release assets
-  # cached in the Docker image and avoid downloading them in every job.
-  run_west_sdk_install_with_proxy_fallback
-
-  # Setup git local user for Executorch git to allow
-  # modules/lib/executorch/examples/arm/setup.sh to run inside CI later.
-  if ! git config --get user.name >/dev/null 2>&1; then
-    git config --global user.name "Github Executorch"
-  fi
-  if ! git config --get user.email >/dev/null 2>&1; then
-    git config --global user.email "github_executorch@arm.com"
-  fi
-
-  run_command_block_from_readme "${ZEPHYR_README_PATH}" "<!-- RUN install_executorch -->"
-  run_command_block_from_readme "${ZEPHYR_README_PATH}" "<!-- RUN install_arm_tools -->"
-}
-
-use_existing_zephyr_workspace() {
-  if [[ ! -d "${ZEPHYR_DEV_ROOT}" ]]; then
-    echo "ERROR: --skip-zephyr-setup requires an existing ${ZEPHYR_DEV_ROOT} directory" >&2
+  export ZEPHYR_BASE="${ET_WORKSPACE}/zephyr"
+  if [[ ! -f "${ZEPHYR_BASE}/west.yml" ]]; then
+    echo "ERROR: No Zephyr workspace at ${ET_WORKSPACE}" >&2
     exit 1
   fi
-  cd "${ZEPHYR_DEV_ROOT}"
-  export ZEPHYR_PROJ_ROOT="$(realpath "$(pwd)")"
-}
-
-if [[ ${SKIP_ZEPHYR_SETUP} -eq 1 ]]; then
-  use_existing_zephyr_workspace
-else
-  setup_zephyr_workspace
+  export PYTHONPATH="${ET}/src${PYTHONPATH:+:${PYTHONPATH}}"
+  run_command_block_from_readme "${EXECUTORCH_README}" "<!-- RUN use_checkout -->"
 fi
+export ZEPHYR_PROJ_ROOT="${ET_WORKSPACE}"
+
+if [[ ${SKIP_ZEPHYR_SETUP} -eq 0 ]]; then
+  if ! python -c 'import executorch.kernels.quantized; import torch; torch.ops.quantized_decomposed.quantize_per_tensor.out; torch.ops.quantized_decomposed.dequantize_per_tensor.out' >/dev/null 2>&1 ||
+    { [[ "$(dirname "${ZEPHYR_SAMPLES_README_PATH}")" == */mv2-ethosu ]] && ! python -c 'import torchvision' >/dev/null 2>&1; }; then
+    run_command_block_from_readme "${ZEPHYR_README}" "<!-- RUN install_executorch -->"
+  fi
+fi
+if [[ ${SKIP_ZEPHYR_SETUP} -eq 0 && -f "${ET}/examples/arm/arm-scratch/setup_path.sh" ]]; then
+  . "${ET}/examples/arm/arm-scratch/setup_path.sh"
+fi
+if [[ ${SKIP_ZEPHYR_SETUP} -eq 0 ]] && ! {
+  FVP_Corstone_SSE-300_Ethos-U55 --version &&
+  FVP_Corstone_SSE-320 --version &&
+  python -c 'import ethosu.vela.vela; import tosa_serializer'
+} >/dev/null 2>&1; then
+  run_command_block_from_readme "${ZEPHYR_README}" "<!-- RUN install_arm_tools -->"
+fi
+cd "${ET_WORKSPACE}"
 
 if [[ ${SETUP_ONLY} -eq 1 ]]; then
   exit 0
@@ -258,7 +256,6 @@ for TARGET in "${TARGETS[@]}"; do
   TARGET="$(echo "${TARGET}" | xargs)"
 
   echo "---- ${TARGET} ----"
-  rm -Rf build
 
   if [[ ${TARGET} == "ethos-u55" || ${TARGET} == "cortex-m55" ]]; then
     BOARD="corstone300"

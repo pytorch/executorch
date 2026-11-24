@@ -436,6 +436,7 @@ class Session:
     prepared: dict = field(default_factory=dict, init=False)
     active_target: str | None = field(default=None, init=False)
     failure: Exception | None = field(default=None, init=False)
+    environment: dict | None = field(default=None, init=False)
 
     def __post_init__(self):
         import yaml
@@ -472,7 +473,7 @@ class Session:
         """Run a bounded setup command with a retained log and limited jobs."""
         logs = self.build_root / "logs"
         logs.mkdir(parents=True, exist_ok=True)
-        env = dict(os.environ)
+        env = dict(self.environment)
         env.setdefault("CMAKE_BUILD_PARALLEL_LEVEL", "2")
         with tempfile.NamedTemporaryFile(
             mode="w", prefix=label + "-", suffix=".log", dir=logs, delete=False
@@ -481,6 +482,7 @@ class Session:
                 subprocess.run(
                     args,
                     check=True,
+                    cwd=env["ET_WORKSPACE"],
                     stdout=log,
                     stderr=subprocess.STDOUT,
                     timeout=timeout,
@@ -491,6 +493,9 @@ class Session:
 
     def build(self, target):
         """Incrementally build the selected board and runtime variant."""
+        if self.environment is None:
+            setup = runpy.run_path(str(REPO_ROOT / "zephyr/setup_workspace.py"))
+            self.environment = setup["Environment"].for_board(self.board).prepare()
         variant = self.profile["targets"][target]
         build_dir = self.build_root / self.board.replace("/", "_") / target
         args = [sys.executable, "-m", "west", "build", "-d", str(build_dir)]
@@ -501,7 +506,7 @@ class Session:
                 str(SAMPLE_DIR),
             ]
         desired = {
-            "ZEPHYR_EXTRA_MODULES": str(REPO_ROOT),
+            "ZEPHYR_EXTRA_MODULES": self.environment["ZEPHYR_EXTRA_MODULES"],
             "EXTRA_CONF_FILE": variant.get("conf", ""),
             "EXTRA_DTC_OVERLAY_FILE": variant.get("overlay", ""),
             "USER_CACHE_DIR": str(self.build_root / "cache"),
@@ -511,6 +516,16 @@ class Session:
         cache = (
             cmake_cache(build_dir) if (build_dir / "CMakeCache.txt").is_file() else {}
         )
+        cached_base = cache.get("ZEPHYR_BASE")
+        if (
+            cached_base
+            and Path(cached_base).resolve()
+            != Path(self.environment["ZEPHYR_BASE"]).resolve()
+        ):
+            raise ValueError(
+                f"{build_dir} was configured for {cached_base}. "
+                "Use another build root for the selected Zephyr workspace."
+            )
         if cache and not (build_dir / "zephyr/zephyr.elf").is_file():
             args.append("-c")
         if any(
@@ -556,7 +571,7 @@ class Session:
                         self.profile["runner"],
                         "--",
                         "--commander",
-                        os.environ.get("JLINK_EXE", "JLinkExe"),
+                        (self.environment or os.environ).get("JLINK_EXE", "JLinkExe"),
                     ],
                     f"flash-{target}",
                     120,
@@ -589,7 +604,7 @@ class Session:
             timeout=timeout,
             testset=testset,
             verify=verify,
-            jlink=os.environ.get("JLINK_EXE", "JLinkExe"),
+            jlink=(self.environment or os.environ).get("JLINK_EXE", "JLinkExe"),
             **jlink_options(build_dir),
         )
 

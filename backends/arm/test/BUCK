@@ -57,6 +57,7 @@ fbcode_target(_kind = runtime.python_library,
     name = "arm_tester_serialize",
     srcs = ["tester/serialize.py"],
     deps = [
+        "//executorch/backends/test:zephyr_bundleio",
         "//executorch/backends/test/harness:tester",
         "//executorch/devtools/backend_debug:delegation_info",
     ]
