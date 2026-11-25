@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -240,9 +241,25 @@ def _nodes_written_in_place(
     return written
 
 
+def _fits_constant_size_limit(node: torch.fx.Node, max_bytes: int) -> bool:
+    if "val" not in node.meta:
+        return False
+
+    total_bytes = 0
+    for value in pytree.tree_leaves(node.meta["val"]):
+        if isinstance(value, torch.Tensor):
+            numel = value.numel()
+            if not isinstance(numel, int):
+                return False
+            total_bytes += numel * value.element_size()
+    return total_bytes <= max_bytes
+
+
 def get_propagated_const_tensor_dict(
     exported_program: ExportedProgram,
     custom_skip_targets: Optional[set[EdgeOpOverload]],
+    *,
+    max_folded_bytes: Optional[int] = None,
 ) -> OrderedDict[torch.fx.Node, torch.Tensor]:
     """
     Propagates constants and returns a dictionary of node->constant tensors.
@@ -279,6 +296,12 @@ def get_propagated_const_tensor_dict(
             node.kwargs,
             exported_program,
             const_node_to_tensor,
+        ):
+            continue
+
+        # Check the dense result size before evaluating the op or cloning a view.
+        if max_folded_bytes is not None and not _fits_constant_size_limit(
+            node, max_folded_bytes
         ):
             continue
 
@@ -499,6 +522,8 @@ def constant_prop_pass(
     exported_program: ExportedProgram,
     custom_skip_targets: Optional[set[EdgeOpOverload]] = None,
     _skip_dim_order: bool = True,
+    *,
+    max_folded_bytes: Optional[int] = None,
 ) -> ExportedProgram:
     """
     This pass is for constant propagation for Exported Program with lifted parameters,
@@ -509,6 +534,8 @@ def constant_prop_pass(
     Args:
         exported_program: The ExportedProgram to perform constant propagation on.
         custom_skip_targets: Optional set of EdgeOpOverload targets to skip during constant propagation.
+        max_folded_bytes: Maximum total dense tensor bytes for one operator's outputs.
+            When set, skip operators whose output size cannot be determined.
 
     Returns:
         The modified ExportedProgram with constant propagation applied.
@@ -530,7 +557,7 @@ def constant_prop_pass(
         )
 
     const_node_to_tensor = get_propagated_const_tensor_dict(
-        exported_program, custom_skip_targets
+        exported_program, custom_skip_targets, max_folded_bytes=max_folded_bytes
     )
 
     # Get old input specs.
