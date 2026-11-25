@@ -137,12 +137,18 @@ class TestCudaBackendCompileOptions(unittest.TestCase):
         an unwritten page takes no host memory."""
         from executorch.backends.cuda.cuda_backend import _full_zeros_preserving_strides
 
-        # A sequence-major off-graph KV pool: [1, rows * columns, heads, dim].
+        # A sequence-major off-graph KV pool, [1, rows * columns, heads, dim],
+        # with each row padded to twice its width, so zeros sized by numel() or
+        # laid out contiguously fail the stride and storage checks. Declared on
+        # the meta device, so zeros that follow x's device fail the CPU check.
         declared = torch.empty_strided(
-            (1, 1 << 20, 4, 128), (1 << 29, 512, 128, 1), dtype=torch.bfloat16
+            (1, 1 << 20, 4, 128),
+            (1 << 30, 1024, 128, 1),
+            dtype=torch.bfloat16,
+            device="meta",
         )
-        declared.untyped_storage().resize_(0)
-        nbytes = (1 << 29) * declared.element_size()
+        # The last row has no padding after it.
+        nbytes = ((1 << 30) - 512) * declared.element_size()
         before = resident_bytes()
         zeros = _full_zeros_preserving_strides(declared)
         self.assertLess(resident_bytes() - before, nbytes // 8)
@@ -151,8 +157,9 @@ class TestCudaBackendCompileOptions(unittest.TestCase):
         self.assertEqual(zeros.dtype, torch.bfloat16)
         self.assertEqual(zeros.device.type, "cpu")
         self.assertEqual(zeros.untyped_storage().nbytes(), nbytes)
-        self.assertEqual(torch.count_nonzero(zeros[0, :1024]), 0)
-        self.assertEqual(torch.count_nonzero(zeros[0, -1024:]), 0)
+        # Reading every page must not back it either; a shared mapping would.
+        self.assertEqual(torch.count_nonzero(zeros), 0)
+        self.assertLess(resident_bytes() - before, nbytes // 8)
         zeros[0, :2].fill_(1)
         self.assertEqual(torch.count_nonzero(zeros), 2 * 4 * 128)
 
