@@ -1400,7 +1400,7 @@ TEST_F(CudaKVPoolTest, ProgramMissingSideBuffersIsRejected) {
 
 TEST_F(CudaKVPoolTest, FailedSideBufferAllocationLeavesThePoolRetryable) {
   // A side buffer too large for any device fails the first allocation, which
-  // must release the layers it already allocated.
+  // must leave nothing allocated.
   cu::CudaKVPool pool(
       {{kHeads, kDim, kDeclaredRows, /*growable=*/true}},
       {{"__et_offgraph_kv_huge",
@@ -1433,6 +1433,57 @@ TEST_F(CudaKVPoolTest, FailedSideBufferAllocationLeavesThePoolRetryable) {
   EXPECT_NE(pool.prepare(1, 0, cudaStreamPerThread), Error::Ok);
   EXPECT_FALSE(pool.allocated());
   EXPECT_EQ(pool.allocated_bytes(), 0);
+  pool.forget_handle(&handle);
+}
+
+TEST_F(CudaKVPoolTest, FailedFirstAllocationReleasesSideBuffers) {
+  // The side buffers are allocated before the widest-fit probes. When no
+  // width of these layers fits, they must be released again.
+  constexpr int kHugeHeads = 64;
+  constexpr int kHugeDim = 1 << 20;
+  constexpr int64_t kRows = 1 << 12;
+  constexpr int64_t kSideBytes = int64_t{256} << 20;
+  cu::CudaKVPool pool(
+      {{kHugeHeads, kHugeDim, kRows, /*growable=*/true}},
+      {{"__et_offgraph_kv_side", slimc10::ScalarType::Byte, {kSideBytes}}},
+      slimc10::ScalarType::BFloat16,
+      kRows);
+  FakeContainer container{
+      {"k", "v", "side"},
+      {"__et_offgraph_kv_layer_0_k",
+       "__et_offgraph_kv_layer_0_v",
+       "__et_offgraph_kv_side"},
+      {},
+      0};
+  for (const char* fqn :
+       {"__et_offgraph_kv_layer_0_k", "__et_offgraph_kv_layer_0_v"}) {
+    declare(
+        container,
+        fqn,
+        slimc10::ScalarType::BFloat16,
+        {1, kRows, kHugeHeads, kHugeDim});
+  }
+  declare(
+      container,
+      "__et_offgraph_kv_side",
+      slimc10::ScalarType::Byte,
+      {kSideBytes});
+  auto handle = make_handle(container);
+  ASSERT_TRUE(pool.note_handle(&handle).get());
+  int device = 0;
+  ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  ::executorch::extension::cuda::CudaAllocator::release_cached_memory(device);
+  size_t before = 0, after = 0, total = 0;
+  ASSERT_EQ(cudaMemGetInfo(&before, &total), cudaSuccess);
+  EXPECT_NE(pool.prepare(1, 0, cudaStreamPerThread), Error::Ok);
+  EXPECT_FALSE(pool.allocated());
+  EXPECT_EQ(pool.allocated_bytes(), 0);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  ::executorch::extension::cuda::CudaAllocator::release_cached_memory(device);
+  ASSERT_EQ(cudaMemGetInfo(&after, &total), cudaSuccess);
+  // A leaked side buffer would keep 256 MiB from the driver.
+  EXPECT_GT(after + (size_t{64} << 20), before);
   pool.forget_handle(&handle);
 }
 
