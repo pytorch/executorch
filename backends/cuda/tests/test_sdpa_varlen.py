@@ -9,7 +9,15 @@ import unittest
 
 import torch
 import torch.nn.functional as F
-from executorch.backends.cuda.triton.kernels.sdpa_varlen import sdpa_varlen
+from executorch.backends.cuda.triton.kernels import sdpa_varlen as sv
+from executorch.backends.cuda.triton.kernels.sdpa_varlen import (
+    _attn_smem_bytes,
+    _decode_num_stages,
+    _device_smem,
+    _generic_num_stages,
+    _num_splits,
+    sdpa_varlen,
+)
 from executorch.examples.models.muse_glimmer.model.dflash_model import (
     build_dflash_swa_mask,
 )
@@ -452,6 +460,287 @@ class SdpaVarlenTest(unittest.TestCase):
             rows=4096,
             t=4,
         )
+
+    def test_small_steps_split_their_keys(self):
+        # One or two decode rows split up to 128 programs; four keep 16.
+        self.assertEqual(_num_splits(1, 1 << 17, 2), 64)
+        self.assertEqual(_num_splits(2, 1 << 17, 2), 32)
+        self.assertEqual(_num_splits(4, 1 << 17, 2), 16)
+        self.assertEqual(_num_splits(1, 1 << 17), 16)
+        self.assertEqual(_num_splits(1, 1000, 2), 4)
+        # Generic-kernel steps of up to 64 rows split too.
+        self.assertEqual(_num_splits(8, 1 << 17, 2), 8)
+        self.assertEqual(_num_splits(32, 1 << 17, 2), 2)
+        self.assertEqual(_num_splits(65, 1 << 17, 2), 1)
+        # Eight decoding sequences and a chunk, rows past the step uncovered.
+        self._run(
+            [(0, 1, 0, 3000), (1, 1, 1, 8000), (2, 5, 2, 700), (7, 1, 3, 1)],
+            hq=32,
+            hkv=2,
+            d=128,
+            rows=8192,
+            t=12,
+        )
+        self._run(
+            [(0, 8, 1, 4000), (0, 0, 0, 0)],
+            hq=32,
+            hkv=2,
+            d=128,
+            rows=8192,
+            cols=3,
+            window=2048,
+        )
+        # One long sequence over many splits, owned by a segment row other
+        # than its token's index (the scan, not the own-row lookup).
+        self._run(
+            [(0, 0, 0, 0), (0, 1, 2, 8000)],
+            hq=32,
+            hkv=2,
+            d=128,
+            rows=8192,
+            cols=3,
+            t=2,
+        )
+        self._run(
+            [(0, 1, 2, 8000), (1, 1, 0, 3000)],
+            hq=32,
+            hkv=2,
+            d=128,
+            rows=8192,
+            cols=3,
+            window=2048,
+        )
+
+    def test_decode_stage_count_fits_shared_memory(self):
+        sm90, sm80, sm86 = 232448, 166912, 101376  # opt-in bytes per block
+        # A split launch of at most 128 programs pipelines three deep; more
+        # programs, or one split, keep two.
+        self.assertEqual(_decode_num_stages(128, 64, 128, 16, sm90, 9), 3)
+        self.assertEqual(_decode_num_stages(128, 16, 128, 16, sm90, 9), 3)
+        self.assertEqual(_decode_num_stages(512, 16, 128, 16, sm90, 9), 2)
+        self.assertEqual(_decode_num_stages(2, 1, 128, 16, sm90, 9), 2)
+        # Shared memory caps the depth: D=128 keeps two on 99 KiB parts
+        # (sm86/sm89/sm120), also with a 64-row group tile; D=256 runs two on
+        # sm80/sm90 (also with a 32-row group tile on sm80) and one on them.
+        self.assertEqual(_decode_num_stages(128, 64, 128, 16, sm86, 8), 2)
+        self.assertEqual(_decode_num_stages(128, 64, 128, 16, sm86, 12), 2)
+        self.assertEqual(_decode_num_stages(128, 64, 128, 64, sm86, 8), 2)
+        self.assertEqual(_decode_num_stages(128, 128, 256, 16, sm90, 9), 2)
+        self.assertEqual(_decode_num_stages(128, 128, 256, 16, sm80, 8), 2)
+        self.assertEqual(_decode_num_stages(128, 128, 256, 32, sm80, 8), 2)
+        self.assertEqual(_decode_num_stages(128, 128, 256, 16, sm86, 8), 1)
+        # A 64-row group tile takes wgmma/tcgen05 from sm90 on (sm110 too,
+        # but not sm12x), which buffers K and V at every stage.
+        for major in (9, 10, 11):
+            self.assertEqual(_decode_num_stages(512, 16, 256, 64, sm90, major), 1)
+            self.assertEqual(_decode_num_stages(128, 64, 128, 64, sm90, major), 3)
+        # When even one stage does not fit, tracing fails with a clear error.
+        with self.assertRaisesRegex(ValueError, "shared memory"):
+            _decode_num_stages(128, 64, 256, 64, sm86, 8)
+        # The generic kernel's depth is capped the same way.
+        self.assertEqual(_generic_num_stages(True, 128, 64, sm86, 8), 3)
+        self.assertEqual(_generic_num_stages(True, 256, 16, sm80, 8), 3)
+        self.assertEqual(_generic_num_stages(True, 256, 64, sm80, 8), 2)
+        self.assertEqual(_generic_num_stages(True, 256, 16, sm86, 12), 2)
+        self.assertEqual(_generic_num_stages(False, 256, 64, sm86, 8), 1)
+
+    def _compile_shared(self, target, fn, consts, stages):
+        """Triton's shared memory for ``fn`` compiled at ``stages`` for this
+        GPU."""
+        import triton
+        from triton.compiler import ASTSource
+
+        # Constexpr parameters the launch leaves at their defaults.
+        consts = dict(consts)
+        for param in fn.params:
+            if param.is_constexpr and param.has_default:
+                consts.setdefault(param.name, param.default)
+        sig = {}
+        for name in fn.arg_names:
+            if name in consts:
+                sig[name] = "constexpr"
+            elif name in ("O_part_ptr", "M_part_ptr", "L_part_ptr"):
+                sig[name] = "*fp32"
+            elif name == "Info_ptr":
+                sig[name] = "*i32"
+            elif name.endswith("_ptr"):
+                sig[name] = "*bf16"
+            elif name == "sm_scale":
+                sig[name] = "fp32"
+            else:
+                sig[name] = "i32"
+        src = ASTSource(
+            fn=fn,
+            signature=sig,
+            constexprs={(fn.arg_names.index(k),): v for k, v in consts.items()},
+        )
+        kernel = triton.compile(
+            src, target=target, options={"num_warps": 4, "num_stages": stages}
+        )
+        return kernel.metadata.shared
+
+    def _check_decode_stage_counts(self, target, limit, major):
+        """Compiles the decode kernel at its chosen depth, or checks that a
+        geometry is refused; returns how many compiled and were refused."""
+        compiled = refused = 0
+        for g, d, (programs, splits) in itertools.product(
+            (16, 32, 64, 128), (128, 256), ((128, 64), (512, 16))
+        ):
+            try:
+                stages = _decode_num_stages(programs, splits, d, g, limit, major)
+            except ValueError:
+                self.assertGreater(
+                    _attn_smem_bytes(1, d, g, sv._DECODE_BLOCK_N, major), limit
+                )
+                refused += 1
+                continue
+            consts = {
+                "NUM_SEGMENTS": 64,
+                "NUM_SPLITS": splits,
+                "IS_CAUSAL": True,
+                "CONTEXT_WINDOW": False,
+                "SYMMETRIC_WINDOW": False,
+                "WINDOW": 0,
+                "RING": 0,
+                "BLOCK_N": sv._DECODE_BLOCK_N,
+                "HEAD_DIM": d,
+                "NUM_GROUPS": g,
+                "BLOCK_G": g,
+                "SEG_BLOCK": 64,
+            }
+            shared = self._compile_shared(
+                target, sv._sdpa_varlen_decode_kernel, consts, stages
+            )
+            with self.subTest(kernel="decode", g=g, d=d, stages=stages):
+                self.assertLessEqual(shared, limit)
+                self.assertLessEqual(
+                    shared, _attn_smem_bytes(stages, d, g, sv._DECODE_BLOCK_N, major)
+                )
+            compiled += 1
+        return compiled, refused
+
+    def _check_generic_stage_counts(self, target, limit, major):
+        """Compiles the generic kernel at its chosen depth; returns how many
+        configs compiled."""
+        compiled = 0
+        for block_m, d, small in itertools.product((16, 64), (128, 256), (True, False)):
+            stages = _generic_num_stages(small, d, block_m, limit, major)
+            consts = {
+                "NUM_SPLITS": 8 if small else 1,
+                "IS_CAUSAL": True,
+                "CONTEXT_WINDOW": False,
+                "SYMMETRIC_WINDOW": False,
+                "WINDOW": 0,
+                "RING": 0,
+                "BLOCK_M": block_m,
+                "BLOCK_N": sv._GENERIC_BLOCK_N,
+                "HEAD_DIM": d,
+                "NUM_GROUPS": 4,
+            }
+            shared = self._compile_shared(
+                target, sv._sdpa_varlen_kernel, consts, stages
+            )
+            with self.subTest(kernel="generic", block_m=block_m, d=d, stages=stages):
+                self.assertLessEqual(shared, limit)
+                self.assertLessEqual(
+                    shared,
+                    _attn_smem_bytes(stages, d, block_m, sv._GENERIC_BLOCK_N, major),
+                )
+            compiled += 1
+        return compiled
+
+    def test_selected_stage_counts_compile_within_shared_memory(self):
+        # Compile the decode and generic kernels at the depth sdpa_varlen
+        # picks on this GPU for a range of geometries and check what Triton
+        # allocates against the opt-in limit and the estimate.
+        from triton.backends.compiler import GPUTarget
+
+        dev = torch.device("cuda")
+        limit, major = _device_smem(dev)
+        cc = torch.cuda.get_device_capability(dev)
+        target = GPUTarget("cuda", cc[0] * 10 + cc[1], 32)
+        compiled, refused = self._check_decode_stage_counts(target, limit, major)
+        compiled += self._check_generic_stage_counts(target, limit, major)
+        # Every config was compiled or refused (a 99 KiB part refuses the 64-
+        # and 128-row group tiles at D=256 even at one stage); most compile.
+        self.assertEqual(compiled + refused, 24)
+        self.assertGreaterEqual(compiled, 16)
+
+    def test_decode_splits_across_head_geometries(self):
+        # One KV head: 128 splits at T=1 (D=256 runs two stages on H100,
+        # since three would not fit), 32 at T=4.
+        self.assertEqual(_num_splits(1, 32768, 1), 128)
+        self.assertEqual(_num_splits(4, 32768, 1), 32)
+        for d in (128, 256):
+            self._run([(0, 1, 1, 30000)], hq=16, hkv=1, d=d, rows=32768, cols=2)
+        self._run(
+            [(0, 1, 0, 20000), (1, 3, 1, 700)],
+            hq=16,
+            hkv=1,
+            d=256,
+            rows=32768,
+            cols=2,
+            t=4,
+        )
+        self._run(
+            [(0, 1, 0, 9000), (1, 1, 1, 3000)],
+            hq=16,
+            hkv=1,
+            d=256,
+            rows=12288,
+            cols=2,
+            window=2048,
+        )
+        # Eight KV heads: 16 splits, three stages at T=1 (128 programs) and two
+        # at T=4 (512).
+        self.assertEqual(_num_splits(1, 16384, 8), 16)
+        self._run([(0, 1, 2, 16000)], hq=64, hkv=8, d=128, rows=16384, cols=3)
+        self._run(
+            [(0, 1, 0, 9000), (1, 1, 1, 4000), (2, 1, 2, 100), (3, 1, 3, 1)],
+            hq=64,
+            hkv=8,
+            d=128,
+            rows=16384,
+            cols=4,
+        )
+
+    def test_graph_replay_switches_between_own_row_and_scan(self):
+        # One captured decode graph (T=2, 32 splits, three stages) replayed
+        # over steps where each token finds its segment at its own row, by the
+        # scan, or not at all.
+        torch.manual_seed(3)
+        dev = "cuda"
+        q = torch.randn(1, 32, 2, 128, device=dev, dtype=torch.bfloat16)
+        k = torch.randn(8192, 4, 2, 128, device=dev, dtype=torch.bfloat16)
+        v = torch.randn_like(k)
+        idle = [0, 0, 0, 0]
+        info = _info([[0, 1, 0, 3000], [1, 1, 1, 100], idle, idle], 4, dev)
+        sdpa_varlen(q, k, v, info, 0.125)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = sdpa_varlen(q, k, v, info, 0.125)
+        scenarios = (
+            # Both tokens at their own rows.
+            [[0, 1, 0, 3000], [1, 1, 1, 8000], idle, idle],
+            # Both by the scan: their segments sit at rows 2 and 3.
+            [idle, idle, [0, 1, 2, 5000], [1, 1, 3, 7000]],
+            # Token 0 at its own row, token 1 by the scan.
+            [[0, 1, 1, 6000], idle, idle, [1, 1, 0, 2000]],
+            # One segment of two rows: token 1 scans back to row 0.
+            [[0, 2, 2, 4000], idle, idle, idle],
+            # Token 1 uncovered: its output is zero.
+            [[0, 1, 3, 500], idle, idle, idle],
+            [[0, 1, 0, 3000], [1, 1, 1, 8000], idle, idle],
+        )
+        for segments in scenarios:
+            info.copy_(_info(segments, k.shape[1], dev))
+            graph.replay()
+            want = _reference(q, k, v, segments, 0.125, True, 0, 0)
+            torch.testing.assert_close(out.float(), want, atol=2e-2, rtol=2e-2)
+            covered = torch.zeros(2, dtype=torch.bool)
+            for s, n, _, _ in segments:
+                covered[s : s + n] = True
+            self.assertTrue((out[0, :, ~covered] == 0).all())
 
     def test_small_t_ring_and_uncovered_rows(self):
         self._run(
