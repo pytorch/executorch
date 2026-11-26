@@ -5,12 +5,29 @@
 
 import pytest
 import torch
+from executorch.backends.arm._passes.arm_pass_manager import ArmPassManager
 from executorch.backends.arm.ao_ext import MXFPOpConfig, to_mxfp
 from executorch.backends.arm.ao_ext.mxfp import mxfp_dtype_to_str, MXFPDType
 from executorch.backends.arm.ao_ext.ops import MXFPLinearOp
+from executorch.backends.arm.test.runner_utils import TosaReferenceModelDispatch
+from executorch.backends.arm.tosa.compile_spec import TosaCompileSpec
+from executorch.backends.arm.tosa.partitioner import TOSAPartitioner
+from executorch.backends.arm.tosa.specification import TosaSpecification
+
+from executorch.backends.arm.tosa.tosa_mx_tensor import TosaMxTensor, TosaMxType
+from executorch.exir import EdgeCompileConfig, to_edge, to_edge_transform_and_lower
+from executorch.exir.dialects._ops import ops as exir_ops
 
 from torch.export import export
 from torchao.prototype.mx_formats.mx_tensor import DTYPE_FP6_E2M3, DTYPE_FP6_E3M2
+
+MXFP_DTYPES = {
+    "f4e2m1": torch.float4_e2m1fn_x2,
+    "fp6e2m3": DTYPE_FP6_E2M3,
+    "fp6e3m2": DTYPE_FP6_E3M2,
+    "f8e4m3": torch.float8_e4m3fn,
+    "f8e5m2": torch.float8_e5m2,
+}
 
 
 @pytest.mark.parametrize("convolution", [False, True], ids=["linear", "conv2d"])
@@ -226,3 +243,219 @@ def test_mxfp_linear_export_preserves_inferred_bfloat16_output_dtype() -> None:
     cast_input = cast_nodes[0].args[0]
     assert isinstance(cast_input, torch.fx.Node)
     assert cast_input.target == torch.ops.tosa_mxfp.linear.default
+
+
+class _LayoutBeforeMXFP(torch.nn.Module):
+    def __init__(self, operation, dtype):
+        super().__init__()
+        self.operation = operation
+        self.linear = torch.nn.Linear(64, 8)
+        to_mxfp(
+            self,
+            MXFPOpConfig(weight_dtype=dtype),
+        )
+
+    def forward(self, x):
+        if self.operation == "reshape":
+            x = x.reshape(-1, 64)
+        elif self.operation == "transpose":
+            x = x.transpose(0, 1)
+        elif self.operation == "slice":
+            x = x[..., 32:96]
+        elif self.operation == "misaligned-slice":
+            x = x[..., 16:80]
+        elif self.operation == "partial-concat":
+            x = torch.cat([x, x, x, x], dim=-1)
+        elif self.operation == "concat":
+            x = torch.cat([x, x], dim=-1)
+        elif self.operation == "split-blocks":
+            x = x.transpose(-2, -1)
+        elif self.operation == "cast":
+            x = x.to(torch.bfloat16).to(torch.float32)
+        elif self.operation == "fanout":
+            return self.linear(x.reshape(-1, 64)), x + 1
+        return self.linear(x)
+
+
+@pytest.mark.parametrize("format_name", MXFP_DTYPES)
+@pytest.mark.parametrize(
+    "operation,shape,composite_op",
+    [
+        ("reshape", (2, 3, 64), "RESHAPE"),
+        ("transpose", (2, 3, 64), "TRANSPOSE"),
+        ("slice", (2, 128), "SLICE"),
+        ("concat", (2, 32), "CONCAT"),
+        ("split-blocks", (2, 64, 8), None),
+        ("misaligned-slice", (2, 128), None),
+        ("partial-concat", (2, 16), None),
+        ("cast", (2, 64), None),
+        ("fanout", (2, 3, 64), "RESHAPE"),
+    ],
+)
+def test_layout_conversion_propagation_end_to_end(
+    format_name, operation, shape, composite_op
+):
+    model = _LayoutBeforeMXFP(operation, MXFP_DTYPES[format_name]).eval()
+    input = torch.randn(shape)
+    tensor_type = TosaMxType.from_payload_format(format_name)
+    spec = TosaSpecification.create_from_string(
+        f"TOSA-1.1+FP+mx_common+{tensor_type.format_extension}+matmul_t+bf16"
+    )
+    exported = torch.export.export(model, (input,), strict=False)
+    edge = to_edge_transform_and_lower(
+        exported,
+        partitioner=[TOSAPartitioner(TosaCompileSpec(spec))],
+        compile_config=EdgeCompileConfig(_check_ir_validity=False),
+    )
+    with TosaReferenceModelDispatch():
+        actual = edge.exported_program().module()(input)
+    torch.testing.assert_close(actual, model(input), rtol=1e-5, atol=1e-6)
+    assert edge.to_executorch().buffer
+    # Inspect a second lowering without encapsulating the backend graph.
+    program = to_edge(
+        torch.export.export(model, (input,), strict=False),
+        compile_config=EdgeCompileConfig(_check_ir_validity=False),
+    ).exported_program()
+    graph = ArmPassManager(TosaCompileSpec(spec)).transform_to_backend_pipeline(
+        program, program.graph_module
+    )
+    if composite_op:
+        target = getattr(exir_ops.backend.tosa, composite_op).default
+        assert any(
+            n.target == target and isinstance(n.meta.get("val"), TosaMxTensor)
+            for n in graph.graph.nodes
+        )
+    else:
+        forbidden = {
+            "split-blocks": exir_ops.backend.tosa.TRANSPOSE.default,
+            "misaligned-slice": exir_ops.backend.tosa.SLICE.default,
+            "partial-concat": exir_ops.backend.tosa.CONCAT.default,
+        }
+        if operation in forbidden:
+            assert not any(
+                n.target == forbidden[operation]
+                and isinstance(n.meta.get("val"), TosaMxTensor)
+                for n in graph.graph.nodes
+            )
+        if operation == "cast":
+            float_casts = [
+                n
+                for n in graph.graph.nodes
+                if n.target
+                in (
+                    exir_ops.backend.tosa.CAST.default,
+                    exir_ops.edge.dim_order_ops._to_dim_order_copy.default,
+                )
+                and not isinstance(n.meta.get("val"), TosaMxTensor)
+            ]
+            assert len(float_casts) == 2
+            assert any(
+                n.target == exir_ops.backend.tosa.CAST.default
+                and isinstance(n.meta.get("val"), TosaMxTensor)
+                and n.args[0] in float_casts
+                for n in graph.graph.nodes
+            )
+
+
+class _ResizeBeforeMXFP(torch.nn.Module):
+    def __init__(self, mode, size, dtype):
+        super().__init__()
+        self.mode = mode
+        self.size = size
+        self.conv = torch.nn.Conv2d(64, 8, 1)
+        to_mxfp(
+            self,
+            MXFPOpConfig(weight_dtype=dtype),
+        )
+
+    def forward(self, x):
+        y = torch.nn.functional.interpolate(x, size=self.size, mode=self.mode)
+        return self.conv(y), y
+
+
+@pytest.mark.parametrize("format_name", MXFP_DTYPES)
+@pytest.mark.parametrize(
+    "mode,size",
+    [
+        ("nearest", (10, 14)),
+        ("nearest", (2, 3)),
+        ("nearest", (8, 11)),
+        ("bilinear", (8, 11)),
+    ],
+)
+def test_resize_conversion_propagation_end_to_end(format_name, mode, size):
+    model = _ResizeBeforeMXFP(mode, size, MXFP_DTYPES[format_name]).eval()
+    input = torch.randn(1, 64, 5, 7)
+    tensor_type = TosaMxType.from_payload_format(format_name)
+    spec = TosaSpecification.create_from_string(
+        f"TOSA-1.1+FP+mx_common+{tensor_type.format_extension}"
+    )
+    edge = to_edge_transform_and_lower(
+        torch.export.export(model, (input,), strict=False),
+        partitioner=[TOSAPartitioner(TosaCompileSpec(spec))],
+        compile_config=EdgeCompileConfig(_check_ir_validity=False),
+    )
+    with TosaReferenceModelDispatch():
+        actual = edge.exported_program().module()(input)
+    torch.testing.assert_close(actual, model(input), rtol=1e-5, atol=1e-6)
+    assert edge.to_executorch().buffer
+    program = to_edge(
+        torch.export.export(model, (input,), strict=False),
+        compile_config=EdgeCompileConfig(_check_ir_validity=False),
+    ).exported_program()
+    graph = ArmPassManager(TosaCompileSpec(spec)).transform_to_backend_pipeline(
+        program, program.graph_module
+    )
+    composite_resizes = [
+        n
+        for n in graph.graph.nodes
+        if n.target == exir_ops.backend.tosa.RESIZE.default
+        and isinstance(n.meta.get("val"), TosaMxTensor)
+    ]
+    assert bool(composite_resizes) == (mode == "nearest")
+
+
+class _SharedMXFPInput(torch.nn.Module):
+    def __init__(self, fallback=False):
+        super().__init__()
+        self.a = torch.nn.Linear(64, 8)
+        self.b = torch.nn.Linear(64, 8)
+        self.fallback = fallback
+        to_mxfp(
+            self,
+            MXFPOpConfig(weight_dtype=torch.float4_e2m1fn_x2),
+            lambda _, name: name == "a",
+        )
+        to_mxfp(
+            self,
+            MXFPOpConfig(weight_dtype=torch.float8_e4m3fn),
+            lambda _, name: name == "b",
+        )
+
+    def forward(self, x):
+        if self.fallback:
+            x = torch.lgamma(x.abs() + 1)
+        x = x.reshape(-1, 64)
+        return self.a(x), self.b(x), x
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_shared_input_different_formats_and_fallback(fallback):
+    model = _SharedMXFPInput(fallback).eval()
+    x = torch.randn(2, 3, 64)
+    spec = TosaSpecification.create_from_string(
+        "TOSA-1.1+FP+mx_common+mx_fp4e2m1fn+mx_fp8e4m3fn+matmul_t"
+    )
+    edge = to_edge_transform_and_lower(
+        torch.export.export(model, (x,), strict=False),
+        partitioner=[TOSAPartitioner(TosaCompileSpec(spec))],
+        compile_config=EdgeCompileConfig(_check_ir_validity=False),
+    )
+    if fallback:
+        assert any(
+            "lgamma" in str(n.target) for n in edge.exported_program().graph.nodes
+        )
+    with TosaReferenceModelDispatch():
+        actual = edge.exported_program().module()(x)
+    torch.testing.assert_close(actual, model(x), rtol=1e-5, atol=1e-6)
+    assert edge.to_executorch().buffer
