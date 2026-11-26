@@ -123,8 +123,9 @@ prefill needs none, and `R = max_write` would keep every ring sequence about
 ring saves.
 
 `R` is chosen at export (`--kv-rollback-margin`, stated as `rollback_margin`)
-and may be lowered at run time (`CudaExecutorConfig::kv_rollback_margin`;
-`CacheConfig::rollback_margin` in the neutral cache). The runtime uses the config's margin, else the program's,
+and may be lowered at run time (`CudaExecutorConfig::kv_rollback_margin`,
+Muse Glimmer `--kv_rollback_margin`; `CacheConfig::rollback_margin` in the
+neutral cache). The runtime uses the config's margin, else the program's,
 else 64, and refuses to start when the program's `max_pages_ring` cannot hold
 it for every sequence.
 
