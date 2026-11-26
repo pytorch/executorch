@@ -14,6 +14,7 @@
 #include <executorch/extension/cuda/cuda_allocator.h>
 #include <executorch/extension/llm/cache/cache_registry.h>
 #include <executorch/extension/llm/cache/cell_cache.h>
+#include <executorch/extension/llm/cache/paged_cache.h>
 #include <executorch/runtime/core/evalue.h>
 #include <gtest/gtest.h>
 #include <array>
@@ -23,8 +24,10 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <map>
 #include <memory>
 #include <numeric>
+#include <random>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -6220,4 +6223,686 @@ TEST_F(CudaKVPoolTest, DISABLED_GrowthCostToALongContext) {
       cu::CudaAllocator::release_cached_memory(-1);
     }
   }
+}
+
+namespace {
+
+// A paged program over one flat layer and one sliding-window layer, and the
+// device side of a forward emulated from the host: each token's K/V row goes
+// where the uploaded page tables say, exactly as the lowered graph addresses
+// it (page_table[s][p / 64] * 64 + p % 64, the ring table at (p / 64) % Pr).
+class CudaPagedCacheTest : public CudaKVCacheTest {
+ protected:
+  static constexpr int kPagedHeads = 8;
+  static constexpr int kPagedDim = 128;
+  static constexpr int kRowElems = kPagedHeads * kPagedDim;
+  static constexpr int kRowBytes = kRowElems * 2;
+
+  struct Program {
+    std::shared_ptr<cache::Cache> cache;
+    cache::PagedCache* paged{nullptr};
+    cu::CudaKVCache* kv{nullptr};
+    FakeContainer container;
+    cu::CudaDelegateHandle handle;
+    // The page group of each model layer.
+    std::vector<cache::PageGroup> layer_groups;
+  };
+
+  static cache::CacheGeometry paged_geometry(int window, bool flat, bool ring) {
+    cache::CacheGeometry geometry;
+    if (flat) {
+      geometry.layers.push_back(
+          {{cache::LayerPolicy::Kind::Flat, 0}, kPagedHeads, kPagedDim});
+    }
+    if (ring) {
+      geometry.layers.push_back(
+          {{cache::LayerPolicy::Kind::Ring, window}, kPagedHeads, kPagedDim});
+    }
+    return geometry;
+  }
+
+  static cache::CacheConfig paged_config(
+      int capacity,
+      int max_seqs,
+      int max_write,
+      std::optional<int> rollback = std::nullopt) {
+    cache::CacheConfig cfg = config(capacity, 64, max_write);
+    cfg.max_seqs = max_seqs;
+    cfg.rollback_margin = rollback;
+    return cfg;
+  }
+
+  static std::unique_ptr<Program> make_program(
+      const cache::CacheGeometry& geometry,
+      const cache::CacheConfig& cfg,
+      bool in_place = true) {
+    auto program = std::make_unique<Program>();
+    program->cache = cu::make_cuda_paged_kv_cache(geometry, cfg, in_place);
+    if (!program->cache) {
+      return nullptr;
+    }
+    program->paged = program->cache->as<cache::PagedStepper>() != nullptr
+        ? static_cast<cache::PagedCache*>(
+              program->cache->as<cache::BatchControl>())
+        : nullptr;
+    program->kv = program->cache->as<cu::CudaKVCache>();
+    const cache::PagedShape shape = *cache::paged_shape(geometry, cfg);
+    FakeContainer& container = program->container;
+    const auto bf16 = slimc10::ScalarType::BFloat16;
+    for (size_t layer = 0; layer < geometry.layers.size(); ++layer) {
+      const auto group =
+          geometry.layers[layer].policy.kind == cache::LayerPolicy::Kind::Ring
+          ? cache::PageGroup::Ring
+          : cache::PageGroup::Global;
+      program->layer_groups.push_back(group);
+      const int64_t rows = int64_t{shape.max_pages(group)} * cache::kPageTokens;
+      for (const char* suffix : {"k", "v"}) {
+        const std::string fqn = cu::offgraph_kv_layer_fqn(layer, suffix);
+        container.internal_names.push_back(fqn);
+        container.fqns.push_back(fqn);
+        declare(
+            container,
+            fqn,
+            bf16,
+            {rows,
+             geometry.layers[layer].n_kv_heads,
+             geometry.layers[layer].head_dim});
+      }
+    }
+    auto side = [&](const std::string& fqn,
+                    slimc10::ScalarType dtype,
+                    std::initializer_list<int64_t> sizes) {
+      container.internal_names.push_back(fqn);
+      container.fqns.push_back(fqn);
+      declare(container, fqn, dtype, sizes);
+    };
+    side(
+        "__et_offgraph_kv_seq_info",
+        slimc10::ScalarType::Int,
+        {2 * shape.max_seqs, 5});
+    side(
+        "__et_offgraph_kv_seq_cols",
+        slimc10::ScalarType::Long,
+        {shape.max_write});
+    for (const auto group :
+         {cache::PageGroup::Global, cache::PageGroup::Ring}) {
+      if (shape.has(group)) {
+        side(
+            cu::paged_kv_table_fqn(group),
+            slimc10::ScalarType::Int,
+            {shape.table_rows(), shape.table_width(group)});
+      }
+    }
+    program->handle = make_handle(container);
+    return program;
+  }
+
+  static std::vector<int32_t> read_ints(void* device, size_t count) {
+    std::vector<int32_t> values(count);
+    EXPECT_EQ(
+        cudaMemcpy(
+            values.data(),
+            device,
+            count * sizeof(int32_t),
+            cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    return values;
+  }
+
+  static std::vector<uint16_t> row_of(int64_t value) {
+    std::vector<uint16_t> row(kRowElems);
+    for (int index = 0; index < kRowElems; ++index) {
+      row[index] = static_cast<uint16_t>(value * 131 + index * 7 + 1);
+    }
+    return row;
+  }
+
+  // Where the device tables put position `p` of row `s`, per group.
+  struct Tables {
+    std::vector<int32_t> global;
+    std::vector<int32_t> ring;
+    int global_width{0};
+    int ring_width{0};
+    int64_t slot(cache::PageGroup group, int s, int p) const {
+      const int l = p / cache::kPageTokens;
+      const int32_t page = group == cache::PageGroup::Global
+          ? global.at(static_cast<size_t>(s) * global_width + l)
+          : ring.at(static_cast<size_t>(s) * ring_width + l % ring_width);
+      return int64_t{page} * cache::kPageTokens + p % cache::kPageTokens;
+    }
+  };
+
+  static Tables read_tables(Program& program) {
+    const cache::PagedShape& shape = program.paged->shape();
+    Tables tables;
+    if (shape.has_global) {
+      tables.global_width = shape.table_width(cache::PageGroup::Global);
+      tables.global = read_ints(
+          program.container.bound["__et_offgraph_kv_page_table_global"].data,
+          static_cast<size_t>(shape.table_rows()) * tables.global_width);
+    }
+    if (shape.has_ring) {
+      tables.ring_width = shape.table_width(cache::PageGroup::Ring);
+      tables.ring = read_ints(
+          program.container.bound["__et_offgraph_kv_page_table_ring"].data,
+          static_cast<size_t>(shape.table_rows()) * tables.ring_width);
+    }
+    return tables;
+  }
+
+  static void* storage(Program& program, size_t layer, bool value) {
+    return program.container
+        .bound[cu::offgraph_kv_layer_fqn(layer, value ? "v" : "k")]
+        .data;
+  }
+
+  // The forward: writes each declared token's row into every layer through
+  // the uploaded tables. Padding rows go through the padding row.
+  static void emulate_writes(
+      Program& program,
+      const std::vector<int32_t>& rows,
+      const std::vector<int32_t>& positions,
+      const std::vector<int64_t>& values,
+      int width) {
+    const Tables tables = read_tables(program);
+    const cache::PagedShape& shape = program.paged->shape();
+    const auto& layers = program.layer_groups;
+    for (int t = 0; t < width; ++t) {
+      const bool pad = t >= static_cast<int>(rows.size());
+      const int s = pad ? shape.max_seqs : rows[t];
+      const int p = pad ? 0 : positions[t];
+      const auto row = row_of(pad ? -1 : values[t]);
+      for (size_t layer = 0; layer < layers.size(); ++layer) {
+        const int64_t slot = tables.slot(layers[layer], s, p);
+        for (const bool value : {false, true}) {
+          ASSERT_EQ(
+              cudaMemcpy(
+                  static_cast<uint8_t*>(storage(program, layer, value)) +
+                      slot * kRowBytes,
+                  row.data(),
+                  kRowBytes,
+                  cudaMemcpyHostToDevice),
+              cudaSuccess);
+        }
+      }
+    }
+  }
+
+  // Every live sequence reads back its history through the device tables:
+  // all of it in the flat layer, its window in the ring layer.
+  static void expect_history(
+      Program& program,
+      const std::map<int32_t, std::vector<int64_t>>& reference) {
+    const Tables tables = read_tables(program);
+    const cache::PagedShape& shape = program.paged->shape();
+    const auto& layers = program.layer_groups;
+    for (const auto& [id, values] : reference) {
+      const int len = static_cast<int>(values.size());
+      ASSERT_EQ(program.paged->pos(id), len);
+      for (size_t layer = 0; layer < layers.size(); ++layer) {
+        const int first = layers[layer] == cache::PageGroup::Ring
+            ? std::max(0, len - shape.window + 1)
+            : 0;
+        for (int p = first; p < len; ++p) {
+          std::vector<uint16_t> row(kRowElems);
+          ASSERT_EQ(
+              cudaMemcpy(
+                  row.data(),
+                  static_cast<uint8_t*>(storage(program, layer, true)) +
+                      tables.slot(layers[layer], id, p) * kRowBytes,
+                  kRowBytes,
+                  cudaMemcpyDeviceToHost),
+              cudaSuccess);
+          ASSERT_EQ(row, row_of(values[p]))
+              << "seq " << id << " layer " << layer << " position " << p;
+        }
+      }
+    }
+  }
+};
+
+} // namespace
+
+TEST_F(CudaPagedCacheTest, BuilderValidatesAndIsRegistered) {
+  EXPECT_EQ(
+      cu::make_cuda_paged_kv_cache(
+          paged_geometry(128, true, true), config(1024, 64, 64)),
+      nullptr); // no max_seqs
+  auto dflash = paged_geometry(128, true, false);
+  dflash.dflash_block_size = 4;
+  EXPECT_EQ(
+      cu::make_cuda_paged_kv_cache(dflash, paged_config(1024, 2, 64)), nullptr);
+  auto built = cache::CacheFactory::global().build(
+      cu::kCudaBackendId,
+      cache::kind::kBatchedPaged,
+      paged_geometry(128, true, true),
+      paged_config(1024, 2, 64));
+  ASSERT_TRUE(built.ok());
+  EXPECT_NE(built.get()->as<cache::BatchControl>(), nullptr);
+  EXPECT_NE(built.get()->as<cache::PagedStepper>(), nullptr);
+  EXPECT_NE(built.get()->as<cu::CudaKVCache>(), nullptr);
+  // The ring pool must hold every sequence's window and rollback margin at
+  // once. Pr = ceil((128 + 64 - 1) / 64) + 1 = 4; the default margin (one
+  // page) needs 2 * (4 + 1) + 1 ring pages, a 128-position margin one more
+  // page per sequence.
+  auto declared = paged_config(1024, 2, 64);
+  declared.max_pages_ring = cache::paged_ring_pool_pages(2, 4, 64);
+  EXPECT_EQ(*declared.max_pages_ring, 11);
+  EXPECT_NE(
+      cu::make_cuda_paged_kv_cache(paged_geometry(128, true, true), declared),
+      nullptr);
+  declared.rollback_margin = 128;
+  EXPECT_EQ(
+      cu::make_cuda_paged_kv_cache(paged_geometry(128, true, true), declared),
+      nullptr);
+  declared.max_pages_ring = 13;
+  EXPECT_NE(
+      cu::make_cuda_paged_kv_cache(paged_geometry(128, true, true), declared),
+      nullptr);
+}
+
+// seq_info, seq_cols and the page tables arrive together, and a forward that
+// writes where they say leaves every sequence's history readable -- across
+// clones that copy shared pages only when a second writer needs to, rewinds,
+// a failed forward, and the ring letting go of pages behind its window.
+TEST_F(CudaPagedCacheTest, StepsClonesAndRewindsKeepDeviceHistory) {
+  constexpr int kWindow = 96;
+  const auto geometry = paged_geometry(kWindow, true, true);
+  const auto cfg = paged_config(1024, 4, 80, 40);
+  compiled() = Compiled{geometry, cfg};
+  auto program = make_program(geometry, cfg);
+  ASSERT_NE(program, nullptr);
+  auto& kv = *program->kv;
+  auto& ctl = *program->cache->as<cache::BatchControl>();
+  ASSERT_TRUE(kv.note_handle(&program->handle).get());
+
+  std::map<int32_t, std::vector<int64_t>> reference;
+  int64_t next_value = 1;
+  std::mt19937 rng(7);
+  auto step = [&](const std::vector<int32_t>& ids, int width, bool fail) {
+    ASSERT_TRUE(ctl.declare_step(ids));
+    std::map<int32_t, int> next;
+    std::vector<int32_t> positions;
+    for (const int32_t id : ids) {
+      if (next.count(id) == 0) {
+        next[id] = ctl.pos(id);
+      }
+      positions.push_back(next[id]++);
+    }
+    ASSERT_EQ(kv.prepare_step(width, cudaStreamPerThread), Error::Ok);
+    ASSERT_EQ(kv.rebind_for_execute(&program->handle), Error::Ok);
+    ASSERT_EQ(cudaStreamSynchronize(cudaStreamPerThread), cudaSuccess);
+    // One upload: seq_cols names each token's row, padding the padding row.
+    const auto cols = [&] {
+      std::vector<int64_t> values(width);
+      EXPECT_EQ(
+          cudaMemcpy(
+              values.data(),
+              program->container.bound["__et_offgraph_kv_seq_cols"].data,
+              width * sizeof(int64_t),
+              cudaMemcpyDeviceToHost),
+          cudaSuccess);
+      return values;
+    }();
+    for (int t = 0; t < width; ++t) {
+      EXPECT_EQ(
+          cols[t], t < static_cast<int>(ids.size()) ? ids[t] : 4 /*padding*/);
+    }
+    const auto info = read_ints(
+        program->container.bound["__et_offgraph_kv_seq_info"].data, 8 * 5);
+    EXPECT_EQ(info[2], ids[0]);
+    EXPECT_EQ(info[4], 5); // table rows
+    std::vector<int64_t> values;
+    for (size_t i = 0; i < ids.size(); ++i) {
+      values.push_back(next_value++);
+    }
+    emulate_writes(*program, ids, positions, values, width);
+    if (fail) {
+      ASSERT_EQ(kv.abort_step(), Error::Ok);
+      return;
+    }
+    ASSERT_EQ(kv.commit_step(width), Error::Ok);
+    for (size_t i = 0; i < ids.size(); ++i) {
+      reference[ids[i]].push_back(values[i]);
+    }
+  };
+
+  const auto a = ctl.seq_new();
+  const auto b = ctl.seq_new();
+  ASSERT_TRUE(a && b);
+  reference[*a];
+  reference[*b];
+  step(std::vector<int32_t>(70, *a), 80, false);
+  step({*b, *b, *b, *a}, 4, false);
+  expect_history(*program, reference);
+
+  // A clone shares; the source writing past the fill copies nothing.
+  const auto c = ctl.seq_clone(*a, std::nullopt);
+  ASSERT_TRUE(c);
+  reference[*c] = reference[*a];
+  const auto before = kv.metrics();
+  step({*a}, 1, false);
+  EXPECT_EQ(kv.metrics().cow_copies, before.cow_copies);
+  // The clone writing inside the shared fill copies its page, on device.
+  step({*c, *c}, 2, false);
+  EXPECT_EQ(kv.metrics().cow_copies, before.cow_copies + 2);
+  expect_history(*program, reference);
+
+  // A failed forward leaves every sequence where it stood.
+  step({*a, *c, *b}, 4, true);
+  expect_history(*program, reference);
+
+  // Random traffic across the ring window, with rewinds inside the margin.
+  for (int round = 0; round < 40; ++round) {
+    std::vector<int32_t> ids;
+    for (const auto& [id, values] : reference) {
+      const int count = std::uniform_int_distribution<int>(0, 25)(rng);
+      if (static_cast<int>(values.size()) + count < 1000 &&
+          static_cast<int>(ids.size()) + count <= 80) {
+        ids.insert(ids.end(), count, id);
+      }
+    }
+    if (!ids.empty()) {
+      step(
+          ids,
+          round % 3 == 0 ? 80 : static_cast<int>(ids.size()),
+          round % 11 == 5);
+    }
+    if (round % 7 == 3) {
+      auto& history = reference[*b];
+      const int target = std::max<int>(0, history.size() - 30);
+      ASSERT_TRUE(ctl.rewind(*b, target));
+      history.resize(target);
+    }
+    expect_history(*program, reference);
+  }
+  // Beyond the margin a rewind and a clone are refused -- a safe miss: every
+  // sequence keeps its history and its length, and no sequence is handed out.
+  int refused = 0;
+  for (const auto& [id, values] : reference) {
+    const int oldest = program->paged->retained_from(id);
+    if (oldest < cache::kPageTokens) {
+      continue;
+    }
+    EXPECT_FALSE(ctl.rewind(id, oldest - cache::kPageTokens));
+    EXPECT_FALSE(ctl.seq_clone(id, oldest - cache::kPageTokens).has_value());
+    EXPECT_EQ(ctl.pos(id), static_cast<int>(values.size()));
+    ++refused;
+  }
+  EXPECT_GT(refused, 0);
+  EXPECT_EQ(kv.metrics().live_sequences, 3);
+  expect_history(*program, reference);
+  // The ring kept only window + margin of pages per sequence.
+  const auto metrics = kv.metrics();
+  EXPECT_LT(
+      program->paged->live_pages(cache::PageGroup::Ring),
+      program->paged->live_pages(cache::PageGroup::Global));
+  EXPECT_GT(metrics.upload_bytes_total, 0);
+  EXPECT_EQ(metrics.live_sequences, 3);
+  kv.forget_handle(&program->handle);
+}
+
+// The pools grow by mapping, so a graph captured before growth keeps
+// replaying: no rebinding, no recapture, the same addresses.
+TEST_F(CudaPagedCacheTest, GraphReplaysAcrossGrowthWithoutRecapture) {
+  if (cu::CudaVirtualBuffer::granularity(0) == 0) {
+    GTEST_SKIP() << "no CUDA virtual memory management";
+  }
+  const auto geometry = paged_geometry(128, true, true);
+  const auto cfg = paged_config(8192, 4, 256);
+  compiled() = Compiled{geometry, cfg};
+  for (const bool in_place : {true, false}) {
+    auto program = make_program(geometry, cfg, in_place);
+    ASSERT_NE(program, nullptr);
+    auto& kv = *program->kv;
+    auto& ctl = *program->cache->as<cache::BatchControl>();
+    ASSERT_TRUE(kv.note_handle(&program->handle).get());
+    const auto a = ctl.seq_new();
+    ASSERT_TRUE(ctl.declare_step({*a}));
+    ASSERT_EQ(kv.prepare_step(1, cudaStreamPerThread), Error::Ok);
+    ASSERT_EQ(kv.rebind_for_execute(&program->handle), Error::Ok);
+    ASSERT_EQ(kv.commit_step(1), Error::Ok);
+    auto& graph = program->handle.cuda_graph_state;
+    graph.phase = cu::CudaGraphPhase::Replay;
+    void* static_input = nullptr;
+    ASSERT_EQ(cudaMalloc(&static_input, 16), cudaSuccess);
+    graph.static_input_ptrs = {static_input};
+    graph.static_input_nbytes = {16};
+    graph.static_input_sizes = {{4}};
+    const int updates = program->container.updates;
+    void* const k = storage(*program, 0, false);
+    void* const table =
+        program->container.bound["__et_offgraph_kv_page_table_global"].data;
+    const auto start = kv.metrics();
+    // 8000 tokens: 125 pages a group, many granules past the first mapping.
+    for (int i = 0; i < 32; ++i) {
+      ASSERT_TRUE(ctl.declare_step(std::vector<int32_t>(250, *a)));
+      ASSERT_EQ(kv.prepare_step(256, cudaStreamPerThread), Error::Ok);
+      ASSERT_EQ(kv.rebind_for_execute(&program->handle), Error::Ok);
+      ASSERT_EQ(kv.commit_step(256), Error::Ok);
+    }
+    const auto grown = kv.metrics();
+    EXPECT_GT(grown.growth_count, start.growth_count);
+    EXPECT_GT(grown.mapped_pages, start.mapped_pages);
+    EXPECT_GE(grown.mapped_pages, grown.live_pages);
+    EXPECT_EQ(
+        program->container.bound["__et_offgraph_kv_page_table_global"].data,
+        table);
+    if (in_place) {
+      EXPECT_EQ(program->container.updates, updates);
+      EXPECT_EQ(storage(*program, 0, false), k);
+      EXPECT_EQ(graph.phase, cu::CudaGraphPhase::Replay);
+    } else {
+      // Without VMM the storage moves: rebind and recapture, which releases
+      // the graph's static inputs.
+      EXPECT_GT(program->container.updates, updates);
+      EXPECT_EQ(graph.phase, cu::CudaGraphPhase::Warmup);
+      EXPECT_TRUE(graph.static_input_ptrs.empty());
+    }
+    kv.forget_handle(&program->handle);
+    if (in_place) {
+      EXPECT_EQ(cudaFree(static_input), cudaSuccess);
+    }
+  }
+}
+
+// Idle release unmaps the pages past the last one in use, without moving
+// anything; the next growth maps them again from the arena.
+TEST_F(CudaPagedCacheTest, IdleReleaseUnmapsTheFreedTail) {
+  if (cu::CudaVirtualBuffer::granularity(0) == 0) {
+    GTEST_SKIP() << "no CUDA virtual memory management";
+  }
+  const auto geometry = paged_geometry(128, true, true);
+  const auto cfg = paged_config(16384, 4, 512);
+  compiled() = Compiled{geometry, cfg};
+  auto program = make_program(geometry, cfg);
+  ASSERT_NE(program, nullptr);
+  auto& kv = *program->kv;
+  auto& ctl = *program->cache->as<cache::BatchControl>();
+  ASSERT_TRUE(kv.note_handle(&program->handle).get());
+  const auto keep = ctl.seq_new();
+  const auto big = ctl.seq_new();
+  ASSERT_TRUE(ctl.declare_step({*keep}));
+  ASSERT_EQ(kv.prepare_step(1, cudaStreamPerThread), Error::Ok);
+  ASSERT_EQ(kv.rebind_for_execute(&program->handle), Error::Ok);
+  ASSERT_EQ(kv.commit_step(1), Error::Ok);
+  void* const k = storage(*program, 0, false);
+  for (int i = 0; i < 30; ++i) {
+    ASSERT_TRUE(ctl.declare_step(std::vector<int32_t>(512, *big)));
+    ASSERT_EQ(kv.prepare_step(512, cudaStreamPerThread), Error::Ok);
+    ASSERT_EQ(kv.commit_step(512), Error::Ok);
+  }
+  const auto full = kv.metrics();
+  // Quiet interval not yet over: nothing happens.
+  ASSERT_EQ(kv.release_idle_memory(std::chrono::hours(1)), Error::Ok);
+  EXPECT_EQ(kv.metrics().allocated_bytes, full.allocated_bytes);
+  ASSERT_TRUE(ctl.seq_rm(*big));
+  ASSERT_EQ(kv.release_idle_memory(std::chrono::milliseconds(0)), Error::Ok);
+  const auto idle = kv.metrics();
+  EXPECT_LT(idle.allocated_bytes, full.allocated_bytes * 2 / 3);
+  EXPECT_LT(idle.mapped_pages, full.mapped_pages);
+  EXPECT_EQ(idle.live_pages, 2);
+  ASSERT_EQ(kv.rebind_for_execute(&program->handle), Error::Ok);
+  EXPECT_EQ(storage(*program, 0, false), k);
+  // And the cache carries on, growing back into the same range.
+  const auto again = ctl.seq_new();
+  ASSERT_TRUE(ctl.declare_step(std::vector<int32_t>(512, *again)));
+  ASSERT_EQ(kv.prepare_step(512, cudaStreamPerThread), Error::Ok);
+  ASSERT_EQ(kv.commit_step(512), Error::Ok);
+  EXPECT_EQ(storage(*program, 0, false), k);
+  kv.forget_handle(&program->handle);
+}
+
+// A step declared wider than the program that runs it is refused before it
+// is placed, so nothing is left placed and the next declaration replaces it.
+TEST_F(CudaPagedCacheTest, StepWiderThanTheProgramIsRefusedBeforePlacing) {
+  const auto geometry = paged_geometry(128, true, true);
+  const auto cfg = paged_config(1024, 2, 64);
+  compiled() = Compiled{geometry, cfg};
+  auto program = make_program(geometry, cfg);
+  ASSERT_NE(program, nullptr);
+  auto& kv = *program->kv;
+  auto& ctl = *program->cache->as<cache::BatchControl>();
+  ASSERT_TRUE(kv.note_handle(&program->handle).get());
+  const auto a = ctl.seq_new();
+  ASSERT_TRUE(ctl.declare_step({*a, *a, *a, *a, *a}));
+  EXPECT_EQ(kv.prepare_step(4, cudaStreamPerThread), Error::InvalidArgument);
+  EXPECT_EQ(ctl.pos(*a), 0);
+  EXPECT_EQ(program->paged->live_pages(cache::PageGroup::Global), 0);
+  // Not stuck: the next declaration places and commits.
+  ASSERT_TRUE(ctl.declare_step({*a, *a, *a, *a}));
+  ASSERT_EQ(kv.prepare_step(4, cudaStreamPerThread), Error::Ok);
+  ASSERT_EQ(kv.commit_step(4), Error::Ok);
+  EXPECT_EQ(ctl.pos(*a), 4);
+  kv.forget_handle(&program->handle);
+}
+
+// Each group's pool decides alone. A one-head sliding-window layer's pool is
+// allocated whole (static), and does not keep the wide global pool from
+// growing in place, mapping at admission and releasing idle pages.
+TEST_F(CudaPagedCacheTest, SmallRingPoolDoesNotHoldBackTheGlobalPool) {
+  if (cu::CudaVirtualBuffer::granularity(0) == 0) {
+    GTEST_SKIP() << "no CUDA virtual memory management";
+  }
+  cache::CacheGeometry geometry;
+  geometry.layers = {
+      {{cache::LayerPolicy::Kind::Flat, 0}, kPagedHeads, kPagedDim},
+      {{cache::LayerPolicy::Kind::Ring, 128}, 1, kPagedDim}};
+  const auto cfg = paged_config(16384, 4, 512);
+  compiled() = Compiled{geometry, cfg};
+  auto program = make_program(geometry, cfg);
+  ASSERT_NE(program, nullptr);
+  auto& kv = *program->kv;
+  auto& ctl = *program->cache->as<cache::BatchControl>();
+  ASSERT_TRUE(kv.note_handle(&program->handle).get());
+  const auto keep = ctl.seq_new();
+  const auto big = ctl.seq_new();
+  ASSERT_TRUE(ctl.declare_step({*keep}));
+  ASSERT_EQ(kv.prepare_step(1, cudaStreamPerThread), Error::Ok);
+  ASSERT_EQ(kv.rebind_for_execute(&program->handle), Error::Ok);
+  ASSERT_EQ(kv.commit_step(1), Error::Ok);
+  void* const flat_k = storage(*program, 0, false);
+  void* const ring_k = storage(*program, 1, false);
+  const int updates = program->container.updates;
+  const auto start = kv.metrics();
+  for (int i = 0; i < 30; ++i) {
+    ASSERT_TRUE(ctl.declare_step(std::vector<int32_t>(512, *big)));
+    ASSERT_EQ(kv.prepare_step(512, cudaStreamPerThread), Error::Ok);
+    ASSERT_EQ(kv.rebind_for_execute(&program->handle), Error::Ok);
+    ASSERT_EQ(kv.commit_step(512), Error::Ok);
+  }
+  const auto full = kv.metrics();
+  // The global pool grew in place; the ring pool never grew; nothing moved.
+  EXPECT_GT(full.growth_count, start.growth_count);
+  EXPECT_EQ(program->container.updates, updates);
+  EXPECT_EQ(storage(*program, 0, false), flat_k);
+  EXPECT_EQ(storage(*program, 1, false), ring_k);
+  // Idle release still unmaps the global pool's freed tail.
+  ASSERT_TRUE(ctl.seq_rm(*big));
+  ASSERT_EQ(kv.release_idle_memory(std::chrono::milliseconds(0)), Error::Ok);
+  EXPECT_LT(kv.metrics().allocated_bytes, full.allocated_bytes * 2 / 3);
+  EXPECT_LT(kv.metrics().mapped_pages, full.mapped_pages);
+  kv.forget_handle(&program->handle);
+}
+
+// A step whose pages the device cannot hold is refused at admission, and the
+// cache stays usable for steps that fit.
+TEST_F(CudaPagedCacheTest, StepBeyondDeviceMemoryIsRefusedAtAdmission) {
+  if (cu::CudaVirtualBuffer::granularity(0) == 0) {
+    GTEST_SKIP() << "no CUDA virtual memory management";
+  }
+  // One flat layer whose page holds 64 rows of 8 MiB: 512 MiB per page per
+  // buffer.
+  cache::CacheGeometry geometry;
+  geometry.layers = {{{cache::LayerPolicy::Kind::Flat, 0}, 1, 1 << 22}};
+  // A step of `tokens` needs 16 MiB of K and V per token: more than twice
+  // what this device holds, whatever the device.
+  size_t free_bytes = 0;
+  size_t total_bytes = 0;
+  ASSERT_EQ(cudaMemGetInfo(&free_bytes, &total_bytes), cudaSuccess);
+  constexpr int64_t kTokenBytes = int64_t{16} << 20;
+  const int tokens = static_cast<int>(std::max<int64_t>(
+      8192,
+      (2 * static_cast<int64_t>(total_bytes) / kTokenBytes / 64 + 1) * 64));
+  auto cfg = paged_config(2 * tokens, 1, tokens);
+  compiled() = Compiled{geometry, cfg};
+  auto cache_ptr = cu::make_cuda_paged_kv_cache(geometry, cfg);
+  ASSERT_NE(cache_ptr, nullptr);
+  auto& kv = *cache_ptr->as<cu::CudaKVCache>();
+  auto& ctl = *cache_ptr->as<cache::BatchControl>();
+  const cache::PagedShape shape = *cache::paged_shape(geometry, cfg);
+  FakeContainer container;
+  for (const char* suffix : {"k", "v"}) {
+    const std::string fqn = cu::offgraph_kv_layer_fqn(0, suffix);
+    container.internal_names.push_back(fqn);
+    container.fqns.push_back(fqn);
+    declare(
+        container,
+        fqn,
+        slimc10::ScalarType::BFloat16,
+        {int64_t{shape.max_pages(cache::PageGroup::Global)} * 64, 1, 1 << 22});
+  }
+  for (const auto& [fqn, dtype, sizes] :
+       {std::tuple{
+            std::string("__et_offgraph_kv_seq_info"),
+            slimc10::ScalarType::Int,
+            std::vector<int64_t>{2, 5}},
+        std::tuple{
+            std::string("__et_offgraph_kv_seq_cols"),
+            slimc10::ScalarType::Long,
+            std::vector<int64_t>{tokens}},
+        std::tuple{
+            cu::paged_kv_table_fqn(cache::PageGroup::Global),
+            slimc10::ScalarType::Int,
+            std::vector<int64_t>{
+                2, shape.table_width(cache::PageGroup::Global)}}}) {
+    container.internal_names.push_back(fqn);
+    container.fqns.push_back(fqn);
+    size_t bytes = slimc10::elementSize(dtype);
+    for (const int64_t size : sizes) {
+      bytes *= static_cast<size_t>(size);
+    }
+    container.declared[fqn] = {static_cast<int32_t>(dtype), bytes};
+    container.shapes[fqn] = sizes;
+  }
+  auto handle = make_handle(container);
+  ASSERT_TRUE(kv.note_handle(&handle).get());
+  const auto a = ctl.seq_new();
+  ASSERT_TRUE(ctl.declare_step(std::vector<int32_t>(64, *a)));
+  ASSERT_EQ(kv.prepare_step(64, cudaStreamPerThread), Error::Ok);
+  ASSERT_EQ(kv.commit_step(64), Error::Ok);
+  const auto before = kv.metrics();
+  EXPECT_FALSE(ctl.declare_step(std::vector<int32_t>(tokens, *a)));
+  EXPECT_EQ(ctl.pos(*a), 64);
+  // Nothing of the refused step stays mapped; under that pressure the cache
+  // also gave back what it had mapped ahead.
+  EXPECT_LE(kv.metrics().allocated_bytes, before.allocated_bytes);
+  EXPECT_GE(kv.metrics().mapped_pages, kv.metrics().live_pages);
+  // Still serving.
+  ASSERT_TRUE(ctl.declare_step(std::vector<int32_t>(64, *a)));
+  ASSERT_EQ(kv.prepare_step(64, cudaStreamPerThread), Error::Ok);
+  ASSERT_EQ(kv.commit_step(64), Error::Ok);
+  EXPECT_EQ(ctl.pos(*a), 128);
+  kv.forget_handle(&handle);
+  cu::CudaVirtualBuffer::release_arena(0);
 }

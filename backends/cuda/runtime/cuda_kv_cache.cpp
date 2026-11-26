@@ -280,7 +280,8 @@ constexpr size_t kFirstMaskBuffer = 2;
 // forward, prepare_step places the declared tokens and writes the placement
 // (cells), the extent (read_len) and one visibility mask per window into
 // buffers the program reads at fixed addresses -- so a captured CUDA graph
-// serves any mix of sequences, and only growth forces a recapture.
+// serves any mix of sequences, and only growth that moves the storage forces a
+// recapture.
 //
 // A program may be wider than the step it runs: a static method of width W
 // serves any T <= W declared tokens, and rows T..W-1 are padding. Padding is
@@ -1769,6 +1770,10 @@ const bool cuda_cache_builders_registered = [] {
       {cache::kind::kSingle, make_cuda_sequence_kv_cache},
       {cache::kind::kBatchedCell, make_cuda_cell_kv_cache},
       {cache::kind::kBatchedSequence, make_cuda_batched_sequence_kv_cache},
+      {cache::kind::kBatchedPaged,
+       [](const cache::CacheGeometry& geometry, const cache::CacheConfig& cfg) {
+         return make_cuda_paged_kv_cache(geometry, cfg);
+       }},
       // The cell layout is the batch layout this backend serves.
       {cache::kind::kBatched, make_cuda_cell_kv_cache},
   };

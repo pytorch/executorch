@@ -76,6 +76,8 @@ inline constexpr const char* kBatched = "batched";
 inline constexpr const char* kBatchedCell = "batched-cell";
 // Many sequences, each over its own private history.
 inline constexpr const char* kBatchedSequence = "batched-sequence";
+// Many sequences over fixed-size pages from a shared, refcounted pool.
+inline constexpr const char* kBatchedPaged = "batched-paged";
 } // namespace kind
 
 // Cache kind is expressed by which factory you call: backends register a

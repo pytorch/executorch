@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
 
 #include <executorch/backends/cuda/runtime/backend_options.h>
@@ -26,12 +27,20 @@
 namespace executorch::backends::cuda {
 
 namespace cache = ::executorch::extension::llm::cache;
+} // namespace executorch::backends::cuda
+
+namespace executorch::extension::llm::cache {
+enum class PageGroup : int;
+} // namespace executorch::extension::llm::cache
+
+namespace executorch::backends::cuda {
 
 struct OffGraphKVMetrics {
   int64_t logical_length{0};
   // Rows currently allocated for each flat layer.
   int64_t flat_capacity{0};
   // Times flat row storage has grown. Column resizes are counted separately.
+  // Unless the pool grows in place, every growth moves the storage.
   int64_t growth_count{0};
   // Live K/V allocations, excluding step buffers and allocator retention.
   int64_t allocated_bytes{0};
@@ -50,6 +59,17 @@ struct OffGraphKVMetrics {
   // Spare physical memory the device's VMM arena keeps for pools that grow in
   // place (shared by every pool on the device, not counted above).
   int64_t arena_bytes{0};
+  // Paged layout. Pages in use and pages the pools hold, over both groups;
+  // logical tokens over live sequences (a shared prefix once per sharer);
+  // allocated_bytes beyond the rows live pages have filled; and, cumulative
+  // since construction, shared pages a write copied and bytes the per-step
+  // host-to-device uploads sent (successful copies only).
+  int64_t live_pages{0};
+  int64_t mapped_pages{0};
+  int64_t live_tokens{0};
+  int64_t kv_slack_bytes{0};
+  int64_t cow_copies{0};
+  int64_t upload_bytes_total{0};
 };
 
 // Backend face of the off-graph KV cache: what the CUDA delegate needs from
@@ -81,7 +101,8 @@ class CudaKVCache {
   virtual void forget_handle(CudaDelegateHandle* handle) = 0;
 
   // Execute time, after prepare_step. Points the program's storage constants
-  // at the current allocations, which move whenever the cache grows.
+  // at the current allocations, which move when the cache grows unless it
+  // grows in place.
   virtual runtime::Error rebind_for_execute(CudaDelegateHandle* handle) = 0;
 
   // Between steps. prepare_step() admits a step of write_length tokens and
@@ -128,6 +149,15 @@ class CudaKVCache {
   // owner operations. Zero explicitly bypasses the quiet interval.
   virtual runtime::Error compact_columns(
       int /*spare_columns*/,
+      std::chrono::milliseconds /*quiet_for*/) {
+    return runtime::Error::NotSupported;
+  }
+
+  // Between forwards, once the cache has been quiet for `quiet_for`: gives
+  // back physical memory no live sequence uses, without moving storage, so
+  // neither bindings nor captured graphs change. NotSupported for a layout
+  // that releases memory another way (compact_columns) or not at all.
+  virtual runtime::Error release_idle_memory(
       std::chrono::milliseconds /*quiet_for*/) {
     return runtime::Error::NotSupported;
   }
@@ -278,5 +308,40 @@ std::shared_ptr<cache::Cache> make_cuda_batched_sequence_kv_cache(
 // spare columns. Returns false only if a compaction attempt failed; a cache
 // with fixed columns needs none.
 bool compact_idle_columns(CudaKVCache& kv, std::chrono::milliseconds quiet_for);
+
+// Builder for cache::kind::kBatchedPaged: many sequences over 64-token pages
+// from one pool per window group (flat layers; sliding-window layers of one
+// window), for a program lowered in the paged layout (paged_kv.md).
+//
+// cfg.capacity is one sequence's capacity (the program's context), cfg.max_seqs
+// its page-table rows less padding, cfg.max_write its widest step; all fix
+// shapes the program declared, so they must match the export exactly.
+// cfg.rollback_margin (default one page, 64 positions) is how many ring
+// positions a sliding-window sequence keeps below its window when a step
+// ends: a rewind or clone up to that far behind the length the step ended at
+// succeeds unless an earlier step already released them, and one below the
+// retained boundary (cache::PagedCache::retained_from) is refused. A rewind
+// does not pull the boundary back (a rewind to 0 resets it), and a clone
+// inherits its source's. The ring pool must hold it for every sequence at
+// once (cache::paged_ring_pool_pages).
+// Each group's storage is declared at cache::PagedShape::max_pages pages and
+// backed only as far as the pages handed out, mapped in place where the device
+// has virtual memory management, so growth moves nothing and captured graphs
+// survive it; elsewhere growth reallocates and recaptures. Clones share pages;
+// a shared page is copied on the step stream when a second writer writes
+// inside its filled part. Admission (declare_step) maps the step's pages and
+// refuses a step whose memory cannot be had. DFlash is unsupported.
+std::shared_ptr<cache::Cache> make_cuda_paged_kv_cache(
+    const cache::CacheGeometry& geometry,
+    const cache::CacheConfig& cfg);
+// The same with growth by mapping (where the device supports it) or, with
+// `allow_in_place_growth` false, always by reallocation.
+std::shared_ptr<cache::Cache> make_cuda_paged_kv_cache(
+    const cache::CacheGeometry& geometry,
+    const cache::CacheConfig& cfg,
+    bool allow_in_place_growth);
+
+// The FQN of a page group's page table, [max_seqs + 1, table_width] int32.
+std::string paged_kv_table_fqn(cache::PageGroup group);
 
 } // namespace executorch::backends::cuda

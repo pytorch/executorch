@@ -123,7 +123,7 @@ def define_common_targets(is_fbcode = False):
             "cuda_mutable_state.cpp",
             "cuda_virtual_buffer.cpp",
             "cuda_weight_cache.cpp",
-        ] + (["cuda_kv_cache.cpp", "cuda_kv_pool.cpp"] if with_llm_cache else []),
+        ] + (["cuda_kv_cache.cpp", "cuda_kv_pool.cpp", "cuda_paged_kv_cache.cpp"] if with_llm_cache else []),
         exported_headers = [
             "backend_options.h",
             "cuda_delegate_handle.h",
