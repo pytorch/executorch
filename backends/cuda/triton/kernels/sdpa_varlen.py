@@ -31,9 +31,23 @@ Rows are the segment's newest positions: row ``r`` sits at
 ``kv_end - q_len + r``. Active segments must be disjoint and in bounds;
 ``seq_info`` is read on the device, so a captured CUDA graph replays it with new
 contents. Head dimension ``D`` must be a power of two in ``[16, 256]``.
+
+Paged storage
+-------------
+With a ``page_table`` the K/V storage is one shared pool ``[pages * PAGE, H_kv,
+D]`` of ``PAGE``-token pages instead of a column per sequence. ``col`` then names
+the sequence's row of ``page_table`` (``Int32[max_seqs + 1, P]``), whose entry
+``l`` is the pool page holding logical positions ``[l * PAGE, (l + 1) * PAGE)``.
+A sliding-window group keeps a ring of table entries (``page_wrap``): logical
+page ``l`` sits at entry ``l % P``. Rows are still logical positions, so keys
+are visited in the same order as the column layout, and a windowed query sweeps
+only the pages its window overlaps. Each key tile reads its page id once, and
+the next tile's id is loaded while the current tile computes. The physical
+column count (field 4) is unused.
 """
 
 import functools
+from typing import Optional
 
 import torch
 import triton
@@ -54,15 +68,78 @@ _SPLITK_GENERIC_MAX_QUERY = 64
 _SPLITK_GENERIC_CTAS = 128
 # Rows per K/V tile of the decode kernel; its in-tile offsets are int32.
 _DECODE_BLOCK_N = 128
+# Tokens per page of the paged storage. The generic kernel's key tile is one
+# page, the decode kernel's two.
+PAGE_SIZE = 64
 # Software-pipelining depth of the decode kernel's key loop: three stages for
 # a launch of at most _SPLITK_FEW_PROGRAM_CTAS programs (each then sweeps
-# several tiles of a long context), two otherwise, where the extra stage costs
-# more than it hides. Either is lowered to what the device's shared memory
-# holds; see _decode_num_stages.
+# several tiles of a long context; a paged tile's loads, whose addresses come
+# from the page id loaded during the previous tile, then issue a tile ahead),
+# two otherwise, where the extra stage costs more than it hides. Either is
+# lowered to what the device's shared memory holds; see _decode_num_stages.
 _DECODE_STAGES = 2
 _DECODE_DEEP_STAGES = 3
 # Rows per K/V tile of the generic kernel; its in-tile offsets are int32 too.
 _GENERIC_BLOCK_N = 64
+
+
+@triton.jit
+def _page_id(pt_row, lpage, valid, PT_COLS: tl.constexpr, PAGE_WRAP: tl.constexpr):
+    """Pool page of logical page ``lpage``; page 0 (scratch) when not valid."""
+    if PAGE_WRAP:
+        lpage = lpage % PT_COLS
+    else:
+        valid = valid & (lpage < PT_COLS)
+    return tl.load(pt_row + lpage, mask=valid, other=0).to(tl.int64)
+
+
+@triton.jit
+def _decode_span(
+    kv_end,
+    q_len,
+    q_start,
+    t,
+    split,
+    owned,
+    rows_available,
+    NUM_SPLITS: tl.constexpr,
+    IS_CAUSAL: tl.constexpr,
+    CONTEXT_WINDOW: tl.constexpr,
+    SYMMETRIC_WINDOW: tl.constexpr,
+    WINDOW: tl.constexpr,
+    RING: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    PAGED: tl.constexpr,
+    PAGE: tl.constexpr,
+):
+    """Query row ``t``'s position, first visible key, and this split's keys."""
+    pos = kv_end - q_len + t - q_start
+    if RING > 0:
+        lo = 0
+        hi = tl.minimum(kv_end, RING)
+    else:
+        hi = pos + 1 if IS_CAUSAL else kv_end
+        if SYMMETRIC_WINDOW and WINDOW > 0:
+            hi = tl.minimum(hi, pos + WINDOW)
+        lo = 0
+        if WINDOW > 0:
+            if CONTEXT_WINDOW:
+                lo = tl.maximum(kv_end - q_len - WINDOW, 0)
+            else:
+                lo = tl.maximum(pos - WINDOW + 1, 0)
+    # A row no segment covers reads nothing.
+    hi = tl.where(owned, hi, 0)
+    lo_seen = lo
+    if PAGED:
+        # Tiles start on page boundaries (see the generic kernel).
+        lo = (lo // PAGE) * PAGE
+    else:
+        hi = tl.minimum(hi, rows_available)
+    span = tl.maximum(hi - lo, 0)
+    chunk = tl.cdiv(tl.cdiv(span, NUM_SPLITS), BLOCK_N) * BLOCK_N
+    start = lo + split * chunk
+    stop = tl.minimum(start + chunk, hi)
+    return pos, lo_seen, start, stop
 
 
 @triton.jit
@@ -75,6 +152,7 @@ def _sdpa_varlen_kernel(  # noqa: C901
     M_part_ptr,
     L_part_ptr,
     Info_ptr,
+    PT_ptr,
     Hq,
     T,
     stride_qh,
@@ -85,6 +163,7 @@ def _sdpa_varlen_kernel(  # noqa: C901
     stride_vh,
     stride_oh,
     stride_ot,
+    stride_pt,
     sm_scale,
     rows_available,
     num_qb,
@@ -98,6 +177,10 @@ def _sdpa_varlen_kernel(  # noqa: C901
     BLOCK_N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     NUM_GROUPS: tl.constexpr,
+    PAGED: tl.constexpr = False,
+    PAGE: tl.constexpr = 64,
+    PT_COLS: tl.constexpr = 1,
+    PAGE_WRAP: tl.constexpr = False,
 ):
     sm_scale = sm_scale.to(tl.float32)
     pid0 = tl.program_id(0)
@@ -110,15 +193,21 @@ def _sdpa_varlen_kernel(  # noqa: C901
     q_len = tl.load(Info_ptr + seg * 5 + 1)
     col = tl.load(Info_ptr + seg * 5 + 2)
     kv_end = tl.load(Info_ptr + seg * 5 + 3)
-    # Offsets within a BLOCK_N-row tile use int32: they stay below
-    # BLOCK_N * columns * H_kv * D, which sdpa_varlen bounds by 2**31 at the
-    # declared width. Each tile's base pointer is computed in 64 bits, so
-    # offsets across the whole storage may exceed int32.
-    columns = tl.load(Info_ptr + 4)
-    # A row holds whole power-of-two head dims, as sdpa_varlen checks, so the
-    # runtime pitch keeps the 16-element alignment a static stride would show.
-    stride_kr = tl.multiple_of(columns * stride_kc, 16)
-    stride_vr = tl.multiple_of(columns * stride_vc, 16)
+    if PAGED:
+        # A pool row is one token; stride_kc/stride_vc are the row strides.
+        stride_kr = stride_kc
+        stride_vr = stride_vc
+    else:
+        # Offsets within a BLOCK_N-row tile use int32: they stay below
+        # BLOCK_N * columns * H_kv * D, which sdpa_varlen bounds by 2**31 at
+        # the declared width. Each tile's base pointer is computed in 64 bits,
+        # so offsets across the whole storage may exceed int32.
+        columns = tl.load(Info_ptr + 4)
+        # A row holds whole power-of-two head dims, as sdpa_varlen checks, so
+        # the runtime pitch keeps the 16-element alignment a static stride
+        # would show.
+        stride_kr = tl.multiple_of(columns * stride_kc, 16)
+        stride_vr = tl.multiple_of(columns * stride_vc, 16)
     if qb * BLOCK_M >= q_len * NUM_GROUPS:
         return
 
@@ -154,7 +243,14 @@ def _sdpa_varlen_kernel(  # noqa: C901
                 lo = tl.maximum(kv_end - q_len - WINDOW, 0)
             else:
                 lo = tl.maximum(kv_end - q_len + r_first - WINDOW + 1, 0)
-    hi = tl.minimum(hi, rows_available)
+    lo_seen = lo
+    if PAGED:
+        # Tiles start on page boundaries; rows below the window's first
+        # position are masked off the loads, since a page may hold anything
+        # there (stale rows of a released page included).
+        lo = (lo // PAGE) * PAGE
+    else:
+        hi = tl.minimum(hi, rows_available)
     span = tl.maximum(hi - lo, 0)
     chunk = tl.cdiv(tl.cdiv(span, NUM_SPLITS), BLOCK_N) * BLOCK_N
     start = lo + split * chunk
@@ -164,21 +260,36 @@ def _sdpa_varlen_kernel(  # noqa: C901
     l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
     acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
     offs_b = tl.arange(0, BLOCK_N)
-    row0 = start.to(tl.int64)
-    k_row = K_ptr + col * stride_kc + h_kv * stride_kh + row0 * stride_kr
-    v_row = V_ptr + col * stride_vc + h_kv * stride_vh + row0 * stride_vr
+    if PAGED:
+        tl.static_assert(PAGE % BLOCK_N == 0)
+        pt_row = PT_ptr + col.to(tl.int64) * stride_pt
+        k_base = K_ptr + h_kv * stride_kh
+        v_base = V_ptr + h_kv * stride_vh
+        # The first tile's page id; each tile then loads the next one's.
+        next_page = _page_id(pt_row, start // PAGE, start < stop, PT_COLS, PAGE_WRAP)
+    else:
+        row0 = start.to(tl.int64)
+        k_row = K_ptr + col * stride_kc + h_kv * stride_kh + row0 * stride_kr
+        v_row = V_ptr + col * stride_vc + h_kv * stride_vh + row0 * stride_vr
 
     for n0 in tl.range(start, stop, BLOCK_N):
         offs_n = n0 + offs_b
-        n_valid = offs_n < stop
-        tile = (n0 - start).to(tl.int64)
-        k_tile = k_row + tile * stride_kr
-        v_tile = v_row + tile * stride_vr
-        k = tl.load(
-            k_tile + offs_b[:, None] * stride_kr + offs_d[None, :],
-            mask=n_valid[:, None],
-            other=0.0,
-        )
+        if PAGED:
+            n_valid = (offs_n < stop) & (offs_n >= lo_seen)
+            page = next_page
+            n1 = n0 + BLOCK_N
+            next_page = _page_id(pt_row, n1 // PAGE, n1 < stop, PT_COLS, PAGE_WRAP)
+            rows = page * PAGE + (n0 % PAGE) + offs_b
+            k_ptrs = k_base + rows[:, None] * stride_kr + offs_d[None, :]
+            v_ptrs = v_base + rows[:, None] * stride_vr + offs_d[None, :]
+        else:
+            n_valid = offs_n < stop
+            tile = (n0 - start).to(tl.int64)
+            k_tile = k_row + tile * stride_kr
+            v_tile = v_row + tile * stride_vr
+            k_ptrs = k_tile + offs_b[:, None] * stride_kr + offs_d[None, :]
+            v_ptrs = v_tile + offs_b[:, None] * stride_vr + offs_d[None, :]
+        k = tl.load(k_ptrs, mask=n_valid[:, None], other=0.0)
         qk = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale
         if RING > 0:
             # The newest logical position that landed in each ring row.
@@ -202,11 +313,7 @@ def _sdpa_varlen_kernel(  # noqa: C901
         m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
         p = tl.where(m_ij[:, None] > -float("inf"), tl.exp(qk - m_ij[:, None]), 0.0)
         alpha = tl.where(m_ij > -float("inf"), tl.exp(m_i - m_ij), 0.0)
-        v = tl.load(
-            v_tile + offs_b[:, None] * stride_vr + offs_d[None, :],
-            mask=n_valid[:, None],
-            other=0.0,
-        )
+        v = tl.load(v_ptrs, mask=n_valid[:, None], other=0.0)
         acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
         l_i = l_i * alpha + tl.sum(p, axis=1)
         m_i = m_ij
@@ -241,6 +348,7 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
     M_part_ptr,
     L_part_ptr,
     Info_ptr,
+    PT_ptr,
     Hq,
     T,
     stride_qh,
@@ -251,6 +359,7 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
     stride_vh,
     stride_oh,
     stride_ot,
+    stride_pt,
     sm_scale,
     rows_available,
     NUM_SEGMENTS: tl.constexpr,
@@ -264,7 +373,11 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
     HEAD_DIM: tl.constexpr,
     NUM_GROUPS: tl.constexpr,
     BLOCK_G: tl.constexpr,
-    SEG_BLOCK: tl.constexpr,
+    PAGED: tl.constexpr = False,
+    PAGE: tl.constexpr = 64,
+    PT_COLS: tl.constexpr = 1,
+    PAGE_WRAP: tl.constexpr = False,
+    SEG_BLOCK: tl.constexpr = 1,
 ):
     sm_scale = sm_scale.to(tl.float32)
     t = tl.program_id(0)
@@ -301,8 +414,12 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
     # stay below BLOCK_N * columns * H_kv * D, which sdpa_varlen bounds by
     # 2**31 at the declared width. Row pointers advance in 64 bits, so offsets
     # across the whole storage may exceed int32.
-    stride_kr = columns * stride_kc
-    stride_vr = columns * stride_vc
+    if PAGED:
+        stride_kr = stride_kc
+        stride_vr = stride_vc
+    else:
+        stride_kr = columns * stride_kc
+        stride_vr = columns * stride_vc
 
     offs_g = tl.arange(0, BLOCK_G)
     offs_d = tl.arange(0, HEAD_DIM)
@@ -315,43 +432,78 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
         other=0.0,
     )
 
-    pos = kv_end - q_len + t - q_start
-    if RING > 0:
-        lo = 0
-        hi = tl.minimum(kv_end, RING)
-    else:
-        hi = pos + 1 if IS_CAUSAL else kv_end
-        if SYMMETRIC_WINDOW and WINDOW > 0:
-            hi = tl.minimum(hi, pos + WINDOW)
-        lo = 0
-        if WINDOW > 0:
-            if CONTEXT_WINDOW:
-                lo = tl.maximum(kv_end - q_len - WINDOW, 0)
-            else:
-                lo = tl.maximum(pos - WINDOW + 1, 0)
-    # A row no segment covers reads nothing.
-    hi = tl.where(owned, hi, 0)
-    hi = tl.minimum(hi, rows_available)
-    span = tl.maximum(hi - lo, 0)
-    chunk = tl.cdiv(tl.cdiv(span, NUM_SPLITS), BLOCK_N) * BLOCK_N
-    start = lo + split * chunk
-    stop = tl.minimum(start + chunk, hi)
+    pos, lo_seen, start, stop = _decode_span(
+        kv_end,
+        q_len,
+        q_start,
+        t,
+        split,
+        owned,
+        rows_available,
+        NUM_SPLITS,
+        IS_CAUSAL,
+        CONTEXT_WINDOW,
+        SYMMETRIC_WINDOW,
+        WINDOW,
+        RING,
+        BLOCK_N,
+        PAGED,
+        PAGE,
+    )
 
     m_i = tl.full([BLOCK_G], -float("inf"), dtype=tl.float32)
     l_i = tl.zeros([BLOCK_G], dtype=tl.float32)
     acc = tl.zeros([BLOCK_G, HEAD_DIM], dtype=tl.float32)
-    row0 = start.to(tl.int64)
-    k_row = K_ptr + col * stride_kc + h_kv * stride_kh + row0 * stride_kr
-    v_row = V_ptr + col * stride_vc + h_kv * stride_vh + row0 * stride_vr
     offs_b = tl.arange(0, BLOCK_N)
+    if PAGED:
+        # A tile spans one or two whole pages: BLOCK_N is PAGE or 2 * PAGE,
+        # and tiles start page-aligned.
+        tl.static_assert(BLOCK_N == PAGE or BLOCK_N == 2 * PAGE)
+        pt_row = PT_ptr + col.to(tl.int64) * stride_pt
+        k_head = K_ptr + h_kv * stride_kh
+        v_head = V_ptr + h_kv * stride_vh
+        in_second = (offs_b >= PAGE)[:, None]
+        # In-page offsets are int32 and loop-invariant; each tile only picks
+        # its pages' 64-bit base pointers.
+        k_in_page = (offs_b % PAGE)[:, None] * stride_kr + offs_d[None, :]
+        v_in_page = (offs_b % PAGE)[:, None] * stride_vr + offs_d[None, :]
+        k_page_pitch = PAGE * stride_kr
+        v_page_pitch = PAGE * stride_vr
+        # The first tile's page ids; each tile then loads the next one's.
+        lp = start // PAGE
+        nx0 = _page_id(pt_row, lp, start < stop, PT_COLS, PAGE_WRAP)
+        nx1 = nx0
+        if BLOCK_N > PAGE:
+            nx1 = _page_id(pt_row, lp + 1, start + PAGE < stop, PT_COLS, PAGE_WRAP)
+    else:
+        row0 = start.to(tl.int64)
+        k_row = K_ptr + col * stride_kc + h_kv * stride_kh + row0 * stride_kr
+        v_row = V_ptr + col * stride_vc + h_kv * stride_vh + row0 * stride_vr
     for n0 in tl.range(start, stop, BLOCK_N):
         offs_n = n0 + offs_b
-        n_valid = offs_n < stop
-        k = tl.load(
-            k_row + offs_b[:, None] * stride_kr + offs_d[None, :],
-            mask=n_valid[:, None] & owned,
-            other=0.0,
-        )
+        if PAGED:
+            n_valid = offs_n < stop
+            if WINDOW > 0:
+                n_valid &= offs_n >= lo_seen
+            pg0 = nx0
+            pg1 = nx1
+            n1 = n0 + BLOCK_N
+            nx0 = _page_id(pt_row, n1 // PAGE, n1 < stop, PT_COLS, PAGE_WRAP)
+            if BLOCK_N > PAGE:
+                nx1 = _page_id(
+                    pt_row, n1 // PAGE + 1, n1 + PAGE < stop, PT_COLS, PAGE_WRAP
+                )
+            if BLOCK_N > PAGE:
+                pg = tl.where(in_second, pg1, pg0)
+            else:
+                pg = pg0
+            k_ptrs = (k_head + pg * k_page_pitch) + k_in_page
+            v_ptrs = (v_head + pg * v_page_pitch) + v_in_page
+        else:
+            n_valid = offs_n < stop
+            k_ptrs = k_row + offs_b[:, None] * stride_kr + offs_d[None, :]
+            v_ptrs = v_row + offs_b[:, None] * stride_vr + offs_d[None, :]
+        k = tl.load(k_ptrs, mask=n_valid[:, None] & owned, other=0.0)
         qk = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale
         if RING > 0:
             kv_pos = offs_n + RING * ((kv_end - 1 - offs_n) // RING)
@@ -374,16 +526,13 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
         m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
         p = tl.where(m_ij[:, None] > -float("inf"), tl.exp(qk - m_ij[:, None]), 0.0)
         alpha = tl.where(m_ij > -float("inf"), tl.exp(m_i - m_ij), 0.0)
-        v = tl.load(
-            v_row + offs_b[:, None] * stride_vr + offs_d[None, :],
-            mask=n_valid[:, None] & owned,
-            other=0.0,
-        )
+        v = tl.load(v_ptrs, mask=n_valid[:, None] & owned, other=0.0)
         acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
         l_i = l_i * alpha + tl.sum(p, axis=1)
         m_i = m_ij
-        k_row += BLOCK_N * stride_kr
-        v_row += BLOCK_N * stride_vr
+        if not PAGED:
+            k_row += BLOCK_N * stride_kr
+            v_row += BLOCK_N * stride_vr
 
     if NUM_SPLITS == 1:
         out = acc * tl.where(l_i > 0, 1.0 / l_i, 0.0)[:, None]
@@ -572,6 +721,18 @@ def _generic_num_stages(
     )
 
 
+def paged_sweep_extent(page_table_cols: int, window: int, query_rows: int) -> int:
+    """The most logical positions one row of a paged step may sweep.
+
+    A full-history group spans its whole table; a windowed one at most the
+    window plus the step's other rows, from a page-aligned start.
+    """
+    extent = page_table_cols * PAGE_SIZE
+    if window > 0:
+        extent = min(extent, window + query_rows - 1 + PAGE_SIZE - 1)
+    return extent
+
+
 @triton_op("triton::sdpa_varlen", mutates_args={})
 def sdpa_varlen(  # noqa: C901
     query: torch.Tensor,
@@ -585,6 +746,8 @@ def sdpa_varlen(  # noqa: C901
     rows_available: int = -1,
     context_window: bool = False,
     symmetric_window: bool = False,
+    page_table: Optional[torch.Tensor] = None,
+    page_wrap: bool = False,
 ) -> torch.Tensor:
     """Attend each segment of ``query`` to its own sequence's K/V.
 
@@ -592,19 +755,24 @@ def sdpa_varlen(  # noqa: C901
         query: ``[1, H_q, T, D]`` bfloat16, the step's queries in packed order.
         key, value: ``[rows, columns, H_kv, D]`` bfloat16 storage; one column per
             sequence. Head and column lanes must be contiguous. The row pitch
-            is field 4 times the column stride, not key.stride(0).
+            is field 4 times the column stride, not key.stride(0). With a
+            ``page_table``, ``[pages * PAGE_SIZE, H_kv, D]`` instead: the
+            shared page pool, one token per row, head lanes contiguous.
         seq_info: ``Int32[S, 5]`` on the query's device, ``(q_start, q_len,
             col, kv_end, physical_columns)`` per segment; see the module
-            docstring.
+            docstring. With a ``page_table``, ``col`` is the sequence's
+            page-table row and the last field is unused.
         scale: softmax scale.
         is_causal: row ``r`` sees positions up to its own; otherwise every
             row sees all of ``[0, kv_end)``.
         window: a sliding window: a row sees only its last ``window``
             positions. Zero for full attention.
         ring: the storage holds a ring of this many rows, indexed by
-            ``position % ring``. Zero when the row is the position.
+            ``position % ring``. Zero when the row is the position. Not used
+            with a ``page_table``, whose groups wrap table entries instead.
         rows_available: rows actually backed by storage, when fewer than its
-            declared extent; negative means all of them.
+            declared extent; negative means all of them. Ignored with a
+            ``page_table``: every page it names is backed.
         context_window: non-causal draft queries share the last ``window``
             context positions before ``kv_end - q_len`` and see the entire
             query block. Ordinary attention keeps its per-query window.
@@ -612,17 +780,29 @@ def sdpa_varlen(  # noqa: C901
             ``abs(query_position - key_position) < window``, as in DFlash.
             Mutually exclusive with ``context_window``; zero window is full
             attention in either mode.
+        page_table: ``Int32[max_seqs + 1, P]`` on the query's device, row
+            ``col`` lists the pool pages of that sequence's logical pages.
+            None for column storage.
+        page_wrap: logical page ``l`` sits at table entry ``l % P`` (a
+            sliding-window group's ring of entries) rather than entry ``l``.
     Returns:
         ``[1, H_q, T, D]``; rows no segment covers are zero.
     """
-    if query.dim() != 4 or key.dim() != 4 or value.dim() != 4:
-        raise ValueError("query, key, and value must be rank 4")
+    paged = page_table is not None
+    if query.dim() != 4 or key.dim() != (3 if paged else 4) or value.dim() != key.dim():
+        raise ValueError(
+            "query must be rank 4, and key and value rank 3 with a page table "
+            "or rank 4 without"
+        )
     if query.shape[0] != 1:
         raise ValueError("query must have shape [1, H_q, T, D]")
     if key.shape != value.shape:
         raise ValueError("key and value must have the same shape")
     _, Hq, T, D = query.shape
-    rows, _, Hkv, Dkv = key.shape
+    if paged:
+        rows, Hkv, Dkv = key.shape
+    else:
+        rows, _, Hkv, Dkv = key.shape
     if D != Dkv:
         raise ValueError("query, key, and value must have the same head dimension")
     if (
@@ -652,13 +832,40 @@ def sdpa_varlen(  # noqa: C901
         raise ValueError("seq_info must be Int32[S, 5]")
     if seq_info.device != query.device or not seq_info.is_contiguous():
         raise ValueError("seq_info must be contiguous on the query device")
-    if (
-        key.stride(2) != D
-        or key.stride(1) != Hkv * D
-        or value.stride(2) != D
-        or value.stride(1) != Hkv * D
-    ):
-        raise ValueError("runtime-pitch KV needs contiguous column and head lanes")
+    if paged:
+        if (
+            page_table.dtype != torch.int32
+            or page_table.dim() != 2
+            or page_table.shape[0] < 1
+            or page_table.shape[1] < 1
+        ):
+            raise ValueError("page_table must be Int32[max_seqs + 1, P]")
+        if page_table.device != query.device or page_table.stride(1) != 1:
+            raise ValueError("page_table must have contiguous rows on the query device")
+        if key.stride(1) != D or value.stride(1) != D:
+            raise ValueError("paged KV needs contiguous head lanes")
+        if rows % PAGE_SIZE != 0:
+            raise ValueError(f"paged KV rows must be a multiple of {PAGE_SIZE}")
+        if ring:
+            raise ValueError("paged KV wraps page-table entries (page_wrap), not rows")
+        if page_wrap and window <= 0:
+            raise ValueError("page_wrap needs a sliding window")
+        if context_window or symmetric_window:
+            raise ValueError(
+                "paged KV serves causal or full attention with an optional "
+                "sliding window; context_window and symmetric_window need "
+                "column storage"
+            )
+    else:
+        if page_wrap:
+            raise ValueError("page_wrap needs a page_table")
+        if (
+            key.stride(2) != D
+            or key.stride(1) != Hkv * D
+            or value.stride(2) != D
+            or value.stride(1) != Hkv * D
+        ):
+            raise ValueError("runtime-pitch KV needs contiguous column and head lanes")
     if context_window and is_causal:
         raise ValueError("context_window requires non-causal attention")
     if symmetric_window and (is_causal or context_window):
@@ -670,16 +877,23 @@ def sdpa_varlen(  # noqa: C901
     static = isinstance(T, int)
     use_decode = static and T <= _SPLITK_MAX_QUERY
     # The runtime pitch never exceeds the declared columns, so bounding a
-    # tile at the declared width checks it once, when traced or lowered.
+    # tile at the declared width checks it once, when traced or lowered. A
+    # paged tile's offsets are 64-bit.
     block_n = _DECODE_BLOCK_N if use_decode else _GENERIC_BLOCK_N
-    if block_n * key.shape[1] * key.stride(1) >= 2**31:
+    if not paged and block_n * key.shape[1] * key.stride(1) >= 2**31:
         raise ValueError(
             f"sdpa_varlen needs {block_n} * columns * H_kv * D < 2**31 for its "
             f"int32 tile offsets; got columns={key.shape[1]}, H_kv={Hkv}, D={D}"
         )
     block_m = 16 if static and T * groups <= 16 else 64
     num_qb = (T * groups + block_m - 1) // block_m
-    splits = _num_splits(T, rows, Hkv) if static else 1
+    if not static:
+        splits = 1
+    elif paged:
+        extent = paged_sweep_extent(page_table.shape[1], window, T)
+        splits = _num_splits(T, extent, Hkv)
+    else:
+        splits = _num_splits(T, rows, Hkv)
     # The row-complete decode path writes uncovered rows and empty split
     # slots, and the split reduction writes every row.
     if use_decode or splits > 1:
@@ -702,29 +916,49 @@ def sdpa_varlen(  # noqa: C901
         l_part = torch.empty((splits, Hq, T), device=query.device, dtype=torch.float32)
     else:
         o_part = m_part = l_part = out
+    if paged:
+        pt, stride_pt, pt_cols = page_table, page_table.stride(0), page_table.shape[1]
+        stride_kc, stride_vc = key.stride(0), value.stride(0)
+        stride_kh, stride_vh = key.stride(1), value.stride(1)
+    else:
+        # Unused by the column path; any int32 tensor on the device will do.
+        pt, stride_pt, pt_cols = seq_info, 0, 1
+        stride_kc, stride_vc = key.stride(1), value.stride(1)
+        stride_kh, stride_vh = key.stride(2), value.stride(2)
+    common = (
+        query,
+        key,
+        value,
+        out,
+        o_part,
+        m_part,
+        l_part,
+        seq_info,
+        pt,
+        Hq,
+        T,
+        query.stride(1),
+        query.stride(2),
+        stride_kc,
+        stride_kh,
+        stride_vc,
+        stride_vh,
+        out.stride(1),
+        out.stride(2),
+        stride_pt,
+        scale,
+        available,
+    )
+    paging = {
+        "PAGED": paged,
+        "PAGE": PAGE_SIZE,
+        "PT_COLS": pt_cols,
+        "PAGE_WRAP": page_wrap,
+    }
     if use_decode:
         grid = (T, Hkv, splits)
         wrap_triton(_sdpa_varlen_decode_kernel)[grid](
-            query,
-            key,
-            value,
-            out,
-            o_part,
-            m_part,
-            l_part,
-            seq_info,
-            Hq,
-            T,
-            query.stride(1),
-            query.stride(2),
-            key.stride(1),
-            key.stride(2),
-            value.stride(1),
-            value.stride(2),
-            out.stride(1),
-            out.stride(2),
-            scale,
-            available,
+            *common,
             NUM_SEGMENTS=seq_info.shape[0],
             NUM_SPLITS=splits,
             IS_CAUSAL=is_causal,
@@ -736,6 +970,7 @@ def sdpa_varlen(  # noqa: C901
             HEAD_DIM=D,
             NUM_GROUPS=groups,
             BLOCK_G=triton.next_power_of_2(groups),
+            **paging,
             SEG_BLOCK=triton.next_power_of_2(seq_info.shape[0]),
             num_warps=4,
             num_stages=_decode_num_stages(
@@ -755,26 +990,7 @@ def sdpa_varlen(  # noqa: C901
         )
         grid = (seq_info.shape[0] * num_qb, Hkv, splits)
         wrap_triton(_sdpa_varlen_kernel)[grid](
-            query,
-            key,
-            value,
-            out,
-            o_part,
-            m_part,
-            l_part,
-            seq_info,
-            Hq,
-            T,
-            query.stride(1),
-            query.stride(2),
-            key.stride(1),
-            key.stride(2),
-            value.stride(1),
-            value.stride(2),
-            out.stride(1),
-            out.stride(2),
-            scale,
-            available,
+            *common,
             num_qb,
             NUM_SPLITS=splits,
             IS_CAUSAL=is_causal,
@@ -786,6 +1002,7 @@ def sdpa_varlen(  # noqa: C901
             BLOCK_N=_GENERIC_BLOCK_N,
             HEAD_DIM=D,
             NUM_GROUPS=groups,
+            **paging,
             num_warps=4,
             num_stages=generic_num_stages,
         )
@@ -819,5 +1036,7 @@ def _sdpa_varlen_fake(
     rows_available=-1,
     context_window=False,
     symmetric_window=False,
+    page_table=None,
+    page_wrap=False,
 ):
     return torch.empty_like(query)
