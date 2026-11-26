@@ -20,7 +20,7 @@ def define_operator_test_target(op):
     runtime.cxx_test(
         name = "op_{}_test".format(op),
         srcs = [
-            "op_{}_test.cpp".format(op),
+            "//executorch/backends/cortex_m/tests/kernels:op_{}_test.cpp".format(op),
         ],
         platforms = CXX,
         deps = [

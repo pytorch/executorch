@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -12,6 +13,8 @@
 #include <executorch/runtime/core/exec_aten/testing_util/tensor_util.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 #include <gtest/gtest.h>
+
+namespace {
 
 using executorch::aten::ScalarType;
 using executorch::aten::Tensor;
@@ -109,8 +112,11 @@ void test_dtype_int16_clamp() {
   EXPECT_TENSOR_EQ(out, expected);
 }
 
+// cppcheck-suppress syntaxError
 TEST(OpQuantizeOutTest, AllDtypesSupported) {
   test_dtype_int8();
   test_dtype_int16();
   test_dtype_int16_clamp();
 }
+
+} // namespace
