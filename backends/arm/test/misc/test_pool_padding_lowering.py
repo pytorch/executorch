@@ -13,8 +13,7 @@ from executorch.backends.arm.ethosu.backend import EthosUBackend
 from executorch.backends.arm.tosa.backend import TOSABackend
 from executorch.backends.arm.tosa.compile_spec import TosaCompileSpec
 from executorch.exir import to_edge
-from tosa.Op import Op  # type: ignore[import-untyped]
-from tosa.TosaGraph import TosaGraph  # type: ignore[import-untyped]
+from tosa_tools import tosa_serializer as ts
 
 
 class Pool(torch.nn.Module):
@@ -44,17 +43,15 @@ def test_internal_pool_padding_option(enabled, conditional, dtype):
             ArmPassPipelineConfig(large_stride_pool_padding=enabled)
         )
         result = TOSABackend._preprocess(program, compile_spec)
-    graph = TosaGraph.GetRootAs(result.processed_bytes, 0)
+    graph = ts.TosaSerializer()
+    assert graph.deserializeFlatbuffer(bytes(result.processed_bytes))
     pad_count = 0
     pool_count = 0
-    for r in range(graph.RegionsLength()):
-        region = graph.Regions(r)
-        for b in range(region.BlocksLength()):
-            block = region.Blocks(b)
-            for i in range(block.OperatorsLength()):
-                op = block.Operators(i).Op()
-                pad_count += op == Op.PAD
-                pool_count += op == Op.MAX_POOL2D
+    for region in graph.regions:
+        for block in region.basicBlocks:
+            for operator in block.operators:
+                pad_count += operator.op == ts.Op.PAD
+                pool_count += operator.op == ts.Op.MAX_POOL2D
     assert pool_count == (2 if conditional else 1)
     assert pad_count == (pool_count if enabled else 0)
 
