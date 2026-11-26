@@ -1,6 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
-# Copyright 2025 Arm Limited and/or its affiliates.
+# Copyright 2025-2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -22,6 +22,7 @@ from torch._subclasses.fake_tensor import (
     FakeTensor,
     FakeTensorConverter,
     FakeTensorMode,
+    maybe_get_fake_mode,
 )
 from torch.export.graph_signature import (
     ExportGraphSignature,
@@ -40,7 +41,10 @@ def _fake_mode_from_node(node: torch.fx.Node) -> FakeTensorMode:
     val = node.meta["val"]
     if isinstance(val, (tuple, list)):
         val = next(v for v in val if isinstance(v, FakeTensor))
-    return val.fake_mode
+    mode = maybe_get_fake_mode(val)
+    if mode is None:
+        raise RuntimeError("Expected fake tensor metadata to determine the fake mode")
+    return mode
 
 
 def _get_fake_tensor_mode(graph: torch.fx.Graph, data: torch.Tensor) -> torch.Tensor:
