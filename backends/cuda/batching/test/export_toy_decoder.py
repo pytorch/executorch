@@ -9,7 +9,8 @@
 Writes two artifacts, each ``model.pte`` and ``aoti_cuda_blob.ptd`` -- a
 two-layer decoder (one full-history layer, one sliding-window layer) exported
 as the static ``forward_{N}`` methods and the dynamic ``forward_others``
-CudaExecutor drives, lowered in the cell layout:
+CudaExecutor drives, lowered in the cell layout (or, with ``--layout``, the
+batched-sequence or paged layout over ``MAX_SEQS`` sequences):
 
 - ``dense/``: forward_{1,2,4,8}, and forward_others over [8, 32] tokens;
 - ``sparse/``: forward_{1,4}, and forward_others over [4, 32] tokens selecting
@@ -31,7 +32,8 @@ greedy argmax therefore keeps a wide margin over bf16 noise, so the exported
 program must reproduce the eager tokens exactly, yet attention still feeds
 every logit.
 
-    python -m executorch.backends.cuda.batching.test.export_toy_decoder --output-dir DIR
+    python -m executorch.backends.cuda.batching.test.export_toy_decoder --output-dir DIR \
+        [--layout cell|batched-sequence|paged]
 """
 
 import argparse
@@ -50,6 +52,9 @@ WINDOWS = (0, 4)  # layer 0 keeps its whole history, layer 1 a window of 4
 MAX_CONTEXT = 64
 MAX_STEP = 32  # forward_others' widest step: longer batches slice
 MAX_CELLS = 256
+# Sequence layouts (batched-sequence, paged): sequences resident at once.
+MAX_SEQS = 8
+LAYOUTS = ("cell", "batched-sequence", "paged")
 EMBED_SCALE = 4.0
 
 PROMPTS = ([3], [5, 9, 1], [7, 2, 2, 8, 4, 6, 1], list(range(1, 21)))
@@ -97,20 +102,45 @@ class ToyDecoder(nn.Module):
         return self.head(x[:, logits_to_keep, :])[0].float()
 
 
-def _manifest(max_step: int, max_cells: int) -> str:
-    return json.dumps(
-        {
-            "version": 1,
-            "layout": "cell",
-            "maximum_capacity": max_cells,
-            "max_cells": max_cells,
-            "max_write": max_step,
-            "layers": [
-                {"layer_id": i, "policy": "ring" if w else "flat", "window": w}
-                for i, w in enumerate(WINDOWS)
-            ],
-        }
+def _sequence_capacity(max_step: int) -> int:
+    """One sequence's capacity in a sequence layout: the context, at least a
+    whole step (the lowering bounds max_write by it)."""
+    return max(MAX_CONTEXT, max_step)
+
+
+def _manifest(max_step: int, max_cells: int, layout: str = "cell") -> str:
+    layers = [
+        {"layer_id": i, "policy": "ring" if w else "flat", "window": w}
+        for i, w in enumerate(WINDOWS)
+    ]
+    if layout == "cell":
+        return json.dumps(
+            {
+                "version": 1,
+                "layout": "cell",
+                "maximum_capacity": max_cells,
+                "max_cells": max_cells,
+                "max_write": max_step,
+                "layers": layers,
+            }
+        )
+    from executorch.backends.cuda.passes.lower_offgraph_kv import (
+        batched_sequence_max_segments,
+        paged_geometry,
     )
+
+    manifest = {
+        "version": 1,
+        "layout": layout,
+        "maximum_capacity": _sequence_capacity(max_step),
+        "max_write": max_step,
+        "max_seqs": MAX_SEQS,
+        "max_segments": batched_sequence_max_segments(MAX_SEQS),
+        "layers": layers,
+    }
+    if layout == "paged":
+        manifest.update(paged_geometry(manifest))
+    return json.dumps(manifest)
 
 
 def _greedy(model: ToyDecoder, prompt, new_tokens: int = NEW_TOKENS) -> list:
@@ -184,6 +214,7 @@ def export(
     max_cells: int = MAX_CELLS,
     prompts=PROMPTS,
     new_tokens: int = NEW_TOKENS,
+    layout: str = "cell",
 ) -> None:
     import torch._inductor.config as inductor_config
     from executorch.backends.cuda.cuda_backend import CudaBackend
@@ -258,6 +289,9 @@ def export(
             BatchArgmax(), (logits,), dynamic_shapes=({0: sample_rows},), strict=True
         )
 
+    manifest = _manifest(max_step, max_cells, layout)
+    context = MAX_CONTEXT if layout == "cell" else _sequence_capacity(max_step)
+
     def partitioner(name: str) -> CudaPartitioner:
         if name not in forward_methods:
             return CudaPartitioner(
@@ -267,23 +301,31 @@ def export(
             [
                 CudaBackend.generate_method_name_compile_spec(name),
                 CompileSpec("low_memory_mode", b"ON"),
-                CompileSpec(
-                    OFFGRAPH_KV_COMPILE_SPEC, _manifest(max_step, max_cells).encode()
-                ),
+                CompileSpec(OFFGRAPH_KV_COMPILE_SPEC, manifest.encode()),
                 CompileSpec(OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC, b"1:0"),
             ]
         )
 
     constant_methods = {
-        **write_max_context_len(MAX_CONTEXT),
+        **write_max_context_len(context),
         **write_max_seq_len(max_step),
         **write_vocab_size(VOCAB),
         **write_logits_to_keep_mode("selected"),
         **write_cache_geometry(
             [N_KV_HEADS] * len(WINDOWS), [HEAD_DIM] * len(WINDOWS), list(WINDOWS)
         ),
-        "get_offgraph_kv_max_cells": max_cells,
     }
+    if layout == "cell":
+        constant_methods["get_offgraph_kv_max_cells"] = max_cells
+    else:
+        # What CudaExecutor reads to pick a sequence layout, and the paged
+        # geometry beside it (backends/cuda/runtime/paged_kv.md).
+        constant_methods["get_offgraph_kv_max_seqs"] = MAX_SEQS
+        if layout == "paged":
+            from executorch.backends.cuda.passes.lower_offgraph_kv import paged_geometry
+
+            for key, value in paged_geometry(json.loads(manifest)).items():
+                constant_methods[f"get_offgraph_kv_{key}"] = value
     if min_rows > 1:
         constant_methods["get_min_prefill_chunk"] = min_rows
     # With device sampling the forwards' logits stay on the device, planned in
@@ -328,8 +370,13 @@ def export(
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output-dir", required=True)
-    output_dir = parser.parse_args().output_dir
+    parser.add_argument("--layout", choices=LAYOUTS, default="cell")
+    parser.add_argument("--only", default="", help="comma-separated artifacts")
+    args = parser.parse_args()
+    output_dir = args.output_dir
     for name, artifact in ARTIFACTS.items():
+        if args.only and name not in args.only.split(","):
+            continue
         export(
             os.path.join(output_dir, name),
             artifact["static"],
@@ -339,6 +386,7 @@ def main() -> None:
             artifact.get("max_cells", MAX_CELLS),
             artifact.get("prompts", PROMPTS),
             artifact.get("new_tokens", NEW_TOKENS),
+            args.layout,
         )
 
 
