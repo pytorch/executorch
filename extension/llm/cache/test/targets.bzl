@@ -12,3 +12,11 @@ def define_common_targets(is_fbcode = False):
             "//executorch/test/utils:utils",
         ],
     )
+
+    runtime.cxx_test(
+        name = "paged_cache_test",
+        srcs = ["paged_cache_test.cpp"],
+        deps = [
+            "//executorch/extension/llm/cache:kv_cache",
+        ],
+    )

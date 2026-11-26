@@ -2,7 +2,7 @@ load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 
 def define_common_targets():
     # Mirrors the extension_llm_cache CMake target: the neutral core
-    # (cache.h, sequence_cache.h, cell_cache) and the ExecuTorch rendezvous
+    # (cache.h, sequence_cache.h, cell_cache, paged_cache) and the ExecuTorch rendezvous
     # registry build as one unit. See README.md for the split they are meant
     # to have eventually.
     runtime.cxx_library(
@@ -10,11 +10,13 @@ def define_common_targets():
         srcs = [
             "cache_registry.cpp",
             "cell_cache.cpp",
+            "paged_cache.cpp",
         ],
         exported_headers = [
             "cache.h",
             "cache_registry.h",
             "cell_cache.h",
+            "paged_cache.h",
             "sequence_cache.h",
         ],
         visibility = ["PUBLIC"],

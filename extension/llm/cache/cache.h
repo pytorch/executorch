@@ -186,6 +186,20 @@ struct ET_EXPERIMENTAL CacheConfig {
   // storage width is fixed when the program is compiled. Unset = no fixed
   // bound; the capacity they share is the only limit.
   std::optional<int> max_seqs;
+  // Paged layout: ring positions a sequence keeps below its window when a
+  // step ends, so a rewind or clone up to that far behind the length the step
+  // ended at succeeds unless an earlier step had already released them (a
+  // rewind keeps the retained boundary; see PagedCache::retained_from). One
+  // further back is refused. Unset = one page (64 positions); nonnegative,
+  // and the ring pool must hold it (see paged_cache.h). Other layouts ignore
+  // it.
+  std::optional<int> rollback_margin;
+  // Paged layout: each window group's declared pool extent in pages, scratch
+  // page included, as the program was lowered with. Unset = the smallest
+  // pool every sequence fits at once (paged_cache.h). Other layouts ignore
+  // them.
+  std::optional<int> max_pages_global;
+  std::optional<int> max_pages_ring;
 };
 
 ET_EXPERIMENTAL inline bool valid(const CacheGeometry& geometry) {
@@ -214,7 +228,10 @@ ET_EXPERIMENTAL inline bool valid(const CacheConfig& cfg) {
   // byte layer clamps it.
   return cfg.capacity > 0 && cfg.initial_capacity >= 0 &&
       (!cfg.max_write || *cfg.max_write > 0) &&
-      (!cfg.max_seqs || *cfg.max_seqs > 0);
+      (!cfg.max_seqs || *cfg.max_seqs > 0) &&
+      (!cfg.rollback_margin || *cfg.rollback_margin >= 0) &&
+      (!cfg.max_pages_global || *cfg.max_pages_global >= 2) &&
+      (!cfg.max_pages_ring || *cfg.max_pages_ring >= 2);
 }
 
 ET_EXPERIMENTAL inline bool valid(
