@@ -11,7 +11,11 @@ formula below; keep them in step.
 
 ## Export
 
-The lowering manifest (compile spec `offgraph_kv_manifest`, JSON) carries:
+`export_solo.py --use-offgraph-kv-cache --kv-layout sequence --paged-kv
+[--kv-rollback-margin N]` (BF16 KV; neither a DFlash draft nor the vision
+methods of `--mmproj` are supported yet; `N` is kept in whole pages and at
+most `--max-seq-len`). The lowering manifest (compile spec
+`offgraph_kv_manifest`, JSON) carries:
 
 | key | meaning |
 | --- | --- |
@@ -118,7 +122,7 @@ prefill needs none, and `R = max_write` would keep every ring sequence about
 `W + max_write` positions resident, giving back most of the memory paging the
 ring saves.
 
-`R` is chosen at export (stated as `rollback_margin`)
+`R` is chosen at export (`--kv-rollback-margin`, stated as `rollback_margin`)
 and may be lowered at run time (`CudaExecutorConfig::kv_rollback_margin`;
 `CacheConfig::rollback_margin` in the neutral cache). The runtime uses the config's margin, else the program's,
 else 64, and refuses to start when the program's `max_pages_ring` cannot hold

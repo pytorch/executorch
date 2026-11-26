@@ -1251,7 +1251,8 @@ def main() -> None:
         add_kv_layout_arguments,
     )
 
-    add_kv_layout_arguments(parser)
+    # The paged layout does not serve a DFlash draft yet: no paged flags.
+    add_kv_layout_arguments(parser, paged=False)
     parser.add_argument("--forward-sizes", default="1,2,4,8,16,32,64")
     args = parser.parse_args()
     logging.basicConfig()
