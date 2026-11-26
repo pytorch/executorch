@@ -59,6 +59,7 @@ from executorch.backends.qualcomm._passes import (
     FixedLinearKeepDim,
     FoldParameterSplits,
     FoldQDQ,
+    FoldZeroPadIntoLinear,
     FuseBatchNormWithConv,
     FuseConsecutiveCast,
     FuseConsecutiveReshape,
@@ -212,6 +213,7 @@ class QnnPassManager(PassManager):
             DecomposeSelectScatter,
             DecomposeLinalgVectorNorm,
             DecomposeLogVariants,
+            FoldZeroPadIntoLinear,
             LiftConstantScalarOperands,
             InsertReshapeForReduceOps,
         ]
@@ -518,6 +520,7 @@ class QnnPassManager(PassManager):
         graph_module: GraphModule,
         convert_linear_to_conv2d: bool = False,
         linear_node_names: Optional[Set[str]] = None,
+        per_block_linear_names: Optional[Set[str]] = None,
     ):
         # convert_linear_to_conv2d converts every linear; otherwise only the
         # linears in linear_node_names are converted.
@@ -529,6 +532,7 @@ class QnnPassManager(PassManager):
             ),
             quantization_capture=True,
             linear_node_names=selected_linears,
+            per_block_linear_names=per_block_linear_names,
         )
         return self._transform(graph_module)
 

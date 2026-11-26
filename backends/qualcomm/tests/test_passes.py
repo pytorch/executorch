@@ -8,6 +8,7 @@ from collections import defaultdict
 from unittest.mock import MagicMock, patch, PropertyMock
 
 import torch
+import torch.nn.functional as F
 from executorch.backends.qualcomm._passes import (
     AnnotateQuantAttrs,
     ConstantFolding,
@@ -20,6 +21,7 @@ from executorch.backends.qualcomm._passes import (
     DecomposeWrapWithAutocast,
     ExpandBroadcastTensorShape,
     FoldQDQ,
+    FoldZeroPadIntoLinear,
     I64toI32,
     InsertIOQDQ,
     InsertReshapeForReduceOps,
@@ -52,7 +54,10 @@ from executorch.backends.qualcomm.builders.qnn_constants import (
     OpContextLoader,
     OpQuantize,
 )
-from executorch.backends.qualcomm.builders.utils import is_parameter
+from executorch.backends.qualcomm.builders.utils import (
+    get_attr_from_target,
+    is_parameter,
+)
 from executorch.backends.qualcomm.partition.qnn_partitioner import (
     QnnOperatorSupport,
     QnnPartitioner,
@@ -120,7 +125,12 @@ from torch.export.graph_signature import ExportGraphSignature
 from torch.fx.passes.infra.partitioner import CapabilityBasedPartitioner, Partition
 from torch.library import Library
 from torchao.quantization import IntxWeightOnlyConfig, PerAxis, quantize_
-from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e
+from torchao.quantization.pt2e import FakeQuantizeBase
+from torchao.quantization.pt2e.quantize_pt2e import (
+    convert_pt2e,
+    prepare_pt2e,
+    prepare_qat_pt2e,
+)
 
 
 class ConstantBranches(torch.nn.Module):
@@ -1332,6 +1342,190 @@ class TestPasses(unittest.TestCase):
         self.assertTrue(
             torch.equal(*out, ref), f"Output mismatch: got {out}, expected {ref}"
         )
+
+    def test_fold_zero_pad_into_linear(self):
+        class PadLinear(torch.nn.Module):
+            def __init__(
+                self,
+                pad,
+                mode="constant",
+                value=0.0,
+                relu=False,
+                bias=True,
+                pad_fn=F.pad,
+            ):
+                super().__init__()
+                self.pad, self.mode, self.value, self.relu = pad, mode, value, relu
+                self.pad_fn = pad_fn
+                self.linear = torch.nn.Linear(32, 64, bias=bias)
+
+            def forward(self, x):
+                if self.mode == "constant":
+                    padded = self.pad_fn(x, self.pad, value=self.value)
+                else:
+                    padded = F.pad(x, self.pad, mode=self.mode)
+                out = self.linear(padded)
+                return (out, torch.relu(padded)) if self.relu else out
+
+        class PadTwoLinears(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear_a = torch.nn.Linear(32, 64)
+                self.linear_b = torch.nn.Linear(32, 16)
+
+            def forward(self, x):
+                padded = F.pad(x, (0, 24))
+                return self.linear_a(padded), self.linear_b(padded)
+
+        class TiedPadLinear(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear_a = torch.nn.Linear(32, 64)
+                self.linear_b = torch.nn.Linear(32, 64)
+                self.linear_b.weight = self.linear_a.weight
+
+            def forward(self, x, y):
+                return self.linear_a(F.pad(x, (0, 24))), self.linear_b(y)
+
+        class PadLinearWeightInput(torch.nn.Module):
+            def forward(self, x, weight):
+                return F.linear(F.pad(x, (0, 24)), weight)
+
+        def linear_weights(graph_module):
+            return {
+                n.args[1].target: get_attr_from_target(graph_module, n.args[1].target)
+                for n in graph_module.graph.nodes
+                if n.target == torch.ops.aten.linear.default
+                and n.args[1].op == "get_attr"
+            }
+
+        x = torch.randn(1, 2, 8)
+        y = torch.randn(1, 2, 32)
+        cases = [
+            # (module, inputs, folded)
+            (PadLinear((0, 24)), (x,), True),
+            (PadLinear((3, 21)), (x,), True),
+            (PadLinear((0, 24), bias=False), (x,), True),
+            (PadLinear((0, 24), pad_fn=torch.ops.aten.constant_pad_nd), (x,), True),
+            (PadTwoLinears(), (x,), True),
+            (TiedPadLinear(), (x, y), False),
+            (PadLinear((0, 24), value=1.0), (x,), False),
+            (PadLinear((0, 24, 0, 1)), (x,), False),
+            (PadLinear((-2, 26)), (x,), False),
+            (PadLinear((26, -2)), (x,), False),
+            (PadLinear((0, 24), mode="replicate"), (x,), False),
+            (PadLinear((0, 24), relu=True), (x,), False),
+            (PadLinearWeightInput(), (x, torch.randn(64, 32)), False),
+        ]
+        for i, (module, inputs, folded) in enumerate(cases):
+            with self.subTest(i=i, module=type(module).__name__):
+                module = module.eval()
+                with torch.no_grad():
+                    reference = module(*inputs)
+                graph_module = torch.export.export(module, inputs).module()
+                result = FoldZeroPadIntoLinear()(graph_module)
+                self.assertEqual(result.modified, folded)
+                if folded:
+                    self.assertFalse(
+                        any(
+                            n.target in FoldZeroPadIntoLinear._PAD_TARGETS
+                            for n in result.graph_module.graph.nodes
+                        )
+                    )
+                with torch.no_grad():
+                    out = result.graph_module(*inputs)
+                torch.testing.assert_close(out, reference)
+
+        with self.subTest(msg="sliced columns"):
+            module = PadLinear((3, 21)).eval()
+            graph_module = torch.export.export(module, (x,)).module()
+            weights = linear_weights(FoldZeroPadIntoLinear()(graph_module).graph_module)
+            (weight,) = weights.values()
+            self.assertTrue(torch.equal(weight, module.linear.weight[:, 3:11]))
+
+        with self.subTest(msg="folded weight keeps its name and stays trainable"):
+            graph_module = torch.export.export(PadLinear((0, 24)), (x,)).module()
+            graph_module = FoldZeroPadIntoLinear()(graph_module).graph_module
+            weight = dict(graph_module.named_parameters())["linear.weight"]
+            self.assertEqual(tuple(weight.shape), (64, 8))
+            self.assertTrue(weight.requires_grad)
+
+        with self.subTest(msg="per-block linear skipped"):
+            graph_module = torch.export.export(PadLinear((0, 24)), (x,)).module()
+            (linear,) = [
+                n.name
+                for n in graph_module.graph.nodes
+                if n.target == torch.ops.aten.linear.default
+            ]
+            result = FoldZeroPadIntoLinear(per_block_linear_names={linear})(
+                graph_module
+            )
+            self.assertFalse(result.modified)
+
+    def test_fold_zero_pad_into_linear_qat(self):
+        class PadLinear(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(32, 64)
+
+            def forward(self, x):
+                return self.linear(F.pad(x, (3, 21)))
+
+        x = torch.randn(1, 2, 8)
+        quantizer = QnnQuantizer()
+        quantizer.set_default_quant_config(
+            QuantDtype.use_8a8w, is_qat=True, is_linear_per_channel=True
+        )
+        exported = torch.export.export(PadLinear().train(), (x,)).module()
+        prepared = prepare_qat_pt2e(exported, quantizer)
+        self.assertFalse(
+            any(
+                n.target in FoldZeroPadIntoLinear._PAD_TARGETS
+                for n in prepared.graph.nodes
+            )
+        )
+        (linear,) = [
+            n for n in prepared.graph.nodes if n.target == torch.ops.aten.linear.default
+        ]
+        weight_fq = linear.args[1]
+        self.assertEqual(weight_fq.op, "call_module")
+        self.assertIsInstance(
+            prepared.get_submodule(weight_fq.target), FakeQuantizeBase
+        )
+        self.assertEqual(weight_fq.args[0].target, "linear.weight")
+
+        prepared(x).sum().backward()
+        weight = dict(prepared.named_parameters())["linear.weight"]
+        self.assertEqual(tuple(weight.shape), (64, 8))
+        self.assertIsNotNone(weight.grad)
+        self.assertTrue(weight.grad.abs().sum() > 0)
+
+    def test_fold_zero_pad_into_linear_skips_per_block_linear(self):
+        class PadLinear(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(32, 64)
+
+            def forward(self, x):
+                return self.linear(F.pad(x, (0, 24)))
+
+        x = torch.randn(1, 2, 8)
+        for block_size_map, folded in (({}, True), ({"linear": (1, 16)}, False)):
+            with self.subTest(block_size_map=block_size_map):
+                quantizer = QnnQuantizer()
+                quantizer.set_default_quant_config(QuantDtype.use_16a4w_block)
+                quantizer.set_block_size_map(block_size_map)
+                exported = torch.export.export(PadLinear().eval(), (x,)).module()
+                prepared = prepare_pt2e(exported, quantizer)
+                prepared(x)
+                converted = convert_pt2e(prepared)
+                self.assertEqual(
+                    not any(
+                        n.target in FoldZeroPadIntoLinear._PAD_TARGETS
+                        for n in converted.graph.nodes
+                    ),
+                    folded,
+                )
 
     def test_remove_0d_tensor_keeps_select_it_cannot_replace(self):
         class TableLookup(torch.nn.Module):
