@@ -174,6 +174,43 @@ Result<std::unique_ptr<ModuleExecutor>> ModuleExecutor::create(
     }
   }
 
+  if (cache_kind == cache::kind::kBatchedPaged) {
+    // A paged program's shapes fix one sequence's capacity (its context), its
+    // page-table rows and its widest step; sessions share the page pool.
+    const auto declared_seqs =
+        ::executorch::extension::llm::detail::read_int_method(
+            *module, "get_offgraph_kv_max_seqs");
+    if (!declared_seqs.ok() || !declared_seqs->has_value() ||
+        **declared_seqs < max_sessions ||
+        **declared_seqs > std::numeric_limits<int>::max() ||
+        *max_context_length > std::numeric_limits<int>::max()) {
+      ET_LOG(
+          Error,
+          "ModuleExecutor: a paged program must publish room for %d sequences",
+          max_sessions);
+      return Error::InvalidProgram;
+    }
+    cfg.capacity = static_cast<int>(*max_context_length);
+    cfg.max_seqs = static_cast<int>(**declared_seqs);
+    cfg.max_write = static_cast<int>(token_sizes[1]);
+    // Pool extents, rollback margin, page size and the geometry cross-checks,
+    // as CudaExecutor reads and checks them.
+    const Error paged = configure_paged_cache(
+        [&](const char* name) {
+          return ::executorch::extension::llm::detail::read_int_method(
+              *module, name);
+        },
+        "ModuleExecutor",
+        *geometry,
+        std::nullopt,
+        max_sessions,
+        max_session_tokens,
+        cfg);
+    if (paged != Error::Ok) {
+      return paged;
+    }
+  }
+
   if (meta->num_outputs() == 0) {
     ET_LOG(Error, "ModuleExecutor: %s publishes no outputs", method.c_str());
     return Error::InvalidProgram;
