@@ -205,6 +205,7 @@ class CudaSequenceKVCache final : public cache::SequenceCache,
     metrics.allocated_bytes = pool_.allocated_bytes();
     metrics.reserved_bytes = pool_.reserved_bytes();
     metrics.peak_reserved_bytes = pool_.peak_reserved_bytes();
+    metrics.arena_bytes = pool_.arena_bytes();
     return metrics;
   }
 
@@ -569,6 +570,7 @@ class CudaCellCache final : public cache::CellCache, public CudaKVCache {
     metrics.allocated_bytes = pool_.allocated_bytes();
     metrics.reserved_bytes = pool_.reserved_bytes();
     metrics.peak_reserved_bytes = pool_.peak_reserved_bytes();
+    metrics.arena_bytes = pool_.arena_bytes();
     return metrics;
   }
 
@@ -1263,6 +1265,7 @@ class CudaBatchedSequenceCache final : public cache::Cache,
     metrics.allocated_bytes = pool_.allocated_bytes();
     metrics.reserved_bytes = pool_.reserved_bytes();
     metrics.peak_reserved_bytes = pool_.peak_reserved_bytes();
+    metrics.arena_bytes = pool_.arena_bytes();
     metrics.physical_columns = columns_;
     metrics.declared_columns = max_seqs_ + 1;
     metrics.live_sequences = seqs_.size();
