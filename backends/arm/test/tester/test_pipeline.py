@@ -28,7 +28,6 @@ from typing import (
 import executorch.backends.arm.test.tester.arm_tester as arm_tester_module
 
 import torch
-import tosa_serializer as ts
 from executorch.backends.arm.common.arm_compile_spec import ArmCompileSpec
 from executorch.backends.arm.ethosu import EthosUCompileSpec
 
@@ -69,7 +68,7 @@ from executorch.exir.pass_base import ExportPass
 from executorch.exir.pass_manager import PassType
 from torch.export.graph_signature import InputKind, OutputKind
 from torchao.quantization.pt2e.quantizer import QuantizationSpec
-from tosa.TosaGraph import TosaGraph  # type: ignore[import-untyped]
+from tosa_tools import tosa_serializer as ts
 
 DType = ts.DType
 logger = logging.getLogger(__name__)
@@ -1632,17 +1631,17 @@ class VgfPipeline(BasePipeline, Generic[T]):
 
         forbidden_tensors = []
         for tosa_path in tosa_paths:
-            tosa_graph = TosaGraph.GetRootAsTosaGraph(tosa_path.read_bytes(), 0)
-            for region_index in range(tosa_graph.RegionsLength()):
-                region = tosa_graph.Regions(region_index)
-                for block_index in range(region.BlocksLength()):
-                    block = region.Blocks(block_index)
-                    for tensor_index in range(block.TensorsLength()):
-                        tensor = block.Tensors(tensor_index)
-                        if tensor.Type() in self.forbidden_tosa_dtypes:
+            tosa_graph = ts.TosaSerializer()
+            if not tosa_graph.deserializeFlatbuffer(tosa_path.read_bytes()):
+                raise ValueError(f"Invalid or unsupported TOSA FlatBuffer: {tosa_path}")
+            for region in tosa_graph.regions:
+                for block in region.basicBlocks:
+                    for name in block.tensors:
+                        tensor = block.tensors[name]
+                        if tensor.dtype in self.forbidden_tosa_dtypes:
                             forbidden_tensors.append(
-                                f"{tosa_path.name}: {tensor.Name().decode()} "
-                                f"({ts.DTypeNames[tensor.Type()]})"
+                                f"{tosa_path.name}: {tensor.name} "
+                                f"({ts.DTypeNames[tensor.dtype]})"
                             )
 
         if forbidden_tensors:

@@ -106,41 +106,23 @@ def _run_model(model: torch.nn.Module, out_dir: str) -> Path:
 
 
 def _assert_all_transposes_shape_consistent(tosa_path: Path) -> None:
-    import tosa.Op as Op  # type: ignore[import-untyped]
-    from tosa.TosaGraph import TosaGraph  # type: ignore[import-untyped]
-    from tosa.TransposeAttribute import (  # type: ignore[import-untyped]
-        TransposeAttribute,
-    )
+    from executorch.backends.arm.test.runner_utils import dbg_tosa_fb_to_json
 
-    graph = TosaGraph.GetRootAs(tosa_path.read_bytes(), 0)
-    block = graph.Regions(0).Blocks(0)
+    graph = dbg_tosa_fb_to_json(tosa_path.read_bytes())
+    block = graph["regions"][0]["blocks"][0]
+    shape_by_name = {tensor["name"]: tensor["shape"] for tensor in block["tensors"]}
 
-    shape_by_name = {
-        block.Tensors(i).Name().decode(): list(block.Tensors(i).ShapeAsNumpy())
-        for i in range(block.TensorsLength())
-    }
-
-    op_enum = Op.Op()
-    op_value_to_name = {
-        getattr(op_enum, name): name for name in dir(op_enum) if name.isupper()
-    }
-
-    for i in range(block.OperatorsLength()):
-        op = block.Operators(i)
-        if op_value_to_name.get(op.Op()) != "TRANSPOSE":
+    for i, op in enumerate(block["operators"]):
+        if op["op"] != "TRANSPOSE":
             continue
 
-        inputs = [op.Inputs(j).decode() for j in range(op.InputsLength())]
-        outputs = [op.Outputs(j).decode() for j in range(op.OutputsLength())]
+        inputs = op["inputs"]
+        outputs = op["outputs"]
         assert len(inputs) == 1 and len(outputs) == 1, (
             f"Unexpected TRANSPOSE arity at op #{i}: "
             f"{len(inputs)} inputs, {len(outputs)} outputs"
         )
-
-        attr_tbl = op.Attribute()
-        transpose_attr = TransposeAttribute()
-        transpose_attr.Init(attr_tbl.Bytes, attr_tbl.Pos)
-        perms = list(transpose_attr.PermsAsNumpy())
+        perms = op["attribute"]["perms"]
 
         in_shape = shape_by_name[inputs[0]]
         out_shape = shape_by_name[outputs[0]]
