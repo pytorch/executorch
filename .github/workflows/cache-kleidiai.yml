@@ -1,0 +1,52 @@
+name: Cache KleidiAI archive to S3
+
+# Populates the S3 mirror that backends/xnnpack/cmake/Dependencies.cmake
+# prefers when downloading KleidiAI, so builds do not depend on
+# gitlab.arm.com being up. The archive only changes when the XNNPACK
+# pin bumps the KleidiAI version, so a weekly refresh (plus a manual
+# dispatch after a pin bump) is enough. KLEIDIAI_VERSION and
+# KLEIDIAI_SHA256 must match Dependencies.cmake and XNNPACK's
+# cmake/DownloadKleidiAI.cmake.
+
+on:
+  schedule:
+    - cron: "0 8 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: cache-kleidiai
+  cancel-in-progress: false
+
+jobs:
+  cache-kleidiai:
+    if: ${{ github.repository_owner == 'pytorch' }}
+    runs-on: ubuntu-22.04
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      KLEIDIAI_VERSION: "b87ef9c94f45f11c81a6b1fdaed1b2b45ea58c0c"
+      KLEIDIAI_SHA256: "b147799b94c51f5e57492930bfd9e5294fb7ffe44fee1dbcd3f8048adeedd5e3"
+      S3_URL: "s3://ossci-android/executorch/deps"
+    steps:
+      - name: Download KleidiAI from gitlab.arm.com (with retries)
+        run: |
+          set -euo pipefail
+          curl -fL --retry 5 --retry-all-errors \
+            "https://gitlab.arm.com/kleidi/kleidiai/-/archive/${KLEIDIAI_VERSION}/kleidiai-${KLEIDIAI_VERSION}.zip" \
+            -o "kleidiai-${KLEIDIAI_VERSION}.zip"
+          echo "${KLEIDIAI_SHA256}  kleidiai-${KLEIDIAI_VERSION}.zip" | sha256sum -c -
+
+      - name: configure aws credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::308535385114:role/gha_executorch_upload-frameworks-android
+          aws-region: us-east-1
+
+      - name: Upload to S3 mirror
+        run: |
+          set -euo pipefail
+          pip install awscli==1.32.18
+          aws s3 cp "kleidiai-${KLEIDIAI_VERSION}.zip" \
+            "${S3_URL}/kleidiai-${KLEIDIAI_VERSION}.zip" --acl public-read
+          echo "Mirrored to https://ossci-android.s3.amazonaws.com/executorch/deps/kleidiai-${KLEIDIAI_VERSION}.zip"
