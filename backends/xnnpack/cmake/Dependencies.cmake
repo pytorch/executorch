@@ -78,14 +78,24 @@ if(EXECUTORCH_XNNPACK_ENABLE_KLEIDI)
         if(KLEIDIAI_DOWNLOADED)
           break()
         endif()
+        # No EXPECTED_HASH: on a failed download that makes CMake raise a fatal
+        # "cannot compute hash" error instead of just reporting the status.
+        # Verify the hash manually instead.
         file(
           DOWNLOAD "${KLEIDIAI_URL}" "${KLEIDIAI_ZIP}"
-          EXPECTED_HASH
-            SHA256=b147799b94c51f5e57492930bfd9e5294fb7ffe44fee1dbcd3f8048adeedd5e3
           STATUS KLEIDIAI_STATUS
           TIMEOUT 180
         )
         list(GET KLEIDIAI_STATUS 0 KLEIDIAI_CODE)
+        if(KLEIDIAI_CODE EQUAL 0)
+          file(SHA256 "${KLEIDIAI_ZIP}" KLEIDIAI_ACTUAL_SHA256)
+          if(NOT KLEIDIAI_ACTUAL_SHA256 STREQUAL
+             "b147799b94c51f5e57492930bfd9e5294fb7ffe44fee1dbcd3f8048adeedd5e3"
+          )
+            set(KLEIDIAI_CODE 1)
+            set(KLEIDIAI_STATUS "SHA-256 mismatch: ${KLEIDIAI_ACTUAL_SHA256}")
+          endif()
+        endif()
         if(KLEIDIAI_CODE EQUAL 0)
           set(KLEIDIAI_DOWNLOADED TRUE)
           message(STATUS "Downloaded KleidiAI from ${KLEIDIAI_URL}")
