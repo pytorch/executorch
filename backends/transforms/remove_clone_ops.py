@@ -100,6 +100,15 @@ class RemoveCloneOpsTransform(ExportPass):
             if self._is_input_output_copy(n) and self._preserve_input_output_copies:
                 continue
 
+            # Do not fold a clone onto an input when both the clone node and its input node
+            # produce a graph output, preserving distinct nodes in the graph output tuple.
+            if (
+                isinstance(n.args[0], torch.fx.Node)
+                and self._produces_output(n)
+                and self._produces_output(n.args[0])
+            ):
+                continue
+
             modified = True
             to_be_removed = n
             for user_n in list(n.users.keys()):

@@ -354,6 +354,42 @@ class TestRemoveCloneOpsTransform(TestCase):
             assert torch.allclose(actual, expected)
             assert is_channel_last_dim_order(actual)
 
+    def test_clone_not_folded_when_both_input_and_clone_produce_output(self):
+        """Verify RemoveCloneOpsTransform does not fold a clone onto an input when both produce a graph output (#25774)."""
+
+        class Model(torch.nn.Module):
+            def forward(self, x: torch.Tensor):
+                y = (x * 2).permute(0, 2, 1)
+                return y, y.contiguous()
+
+        x = torch.randn(1, 4, 8)
+        exported = export(Model().eval(), (x,), strict=True)
+        before_epm = to_edge(exported)
+
+        # Before transform, output contains two distinct nodes: (y, clone)
+        output_node = [
+            n for n in before_epm.exported_program().graph.nodes if n.op == "output"
+        ][0]
+        self.assertEqual(len(output_node.args[0]), 2)
+        self.assertNotEqual(output_node.args[0][0], output_node.args[0][1])
+
+        updated_epm = before_epm.transform([RemoveCloneOpsTransform()])
+
+        # After transform, output must still contain two distinct nodes, not folded into (y, y)
+        updated_output_node = [
+            n for n in updated_epm.exported_program().graph.nodes if n.op == "output"
+        ][0]
+        self.assertEqual(len(updated_output_node.args[0]), 2)
+        self.assertNotEqual(
+            updated_output_node.args[0][0], updated_output_node.args[0][1]
+        )
+
+        # Verify numerical equivalence
+        expected = before_epm.exported_program().module()(x)
+        actual = updated_epm.exported_program().module()(x)
+        self.assertTrue(torch.allclose(actual[0], expected[0]))
+        self.assertTrue(torch.allclose(actual[1], expected[1]))
+
 
 if __name__ == "__main__":
     unittest.main()
