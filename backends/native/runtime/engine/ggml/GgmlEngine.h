@@ -60,8 +60,9 @@ struct GgmlEngineOptions {
   // f32_gpu_kv_cache_for_testing). It is asked only about attentions whose
   // shapes the lowering accepts.
   bool (*gpu_runs_f16_attention_for_testing)() = nullptr;
-  // Prints each newly built graph's node count per ggml op to stderr, which
-  // shows whether a lowering rewrite fired.
+  // Prints each newly built graph's node count per ggml op, and the experts
+  // and tokens of each expert matmul, to stderr, which shows whether a
+  // lowering rewrite fired.
   bool print_graph_ops = false;
   // Prints, after each compile and when the context is destroyed, the
   // context's constant and compute buffer bytes and the device's free memory

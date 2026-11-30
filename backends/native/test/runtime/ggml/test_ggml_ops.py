@@ -552,6 +552,8 @@ def _run_ggml(  # noqa: C901
             graph_ops.update(
                 {op: int(n) for op, n in (item.split("=") for item in line.split()[3:])}
             )
+        elif line.startswith("ggml mul_mat_id experts x tokens:"):
+            graph_ops.update(f"MUL_MAT_ID {shape}" for shape in line.split()[5:])
     for line in result.stderr.splitlines() if memory is not None else []:
         if match := re.match(
             r"ggml memory (.+): constants \d+ bytes, compute (\d+) bytes in (\d+)",
@@ -1694,6 +1696,72 @@ class GgmlOpsTest(unittest.TestCase):
                 )
                 self.assertGreater(ops["MUL_MAT_ID"], 0)
                 self.assertEqual(ops["REPEAT"] > 0, repeats > 0)
+
+    def test_expert_ids_of_a_top_k_group_per_token(self):
+        # A router's top 2 of 4 experts for 3 tokens are 3 tokens of 2 experts.
+        weight = torch.randn(4, 16, 32) / 8
+
+        def fn(x, logits):
+            ids = torch.topk(logits, 2).indices.reshape(-1)
+            return torch.bmm(weight[ids], x.unsqueeze(-1)).squeeze(-1)
+
+        ops = collections.Counter()
+        self._check(
+            Lambda(fn),
+            (torch.randn(6, 32), torch.randperm(12).float().reshape(3, 4)),
+            graph_ops=ops,
+            **_MATMUL_TOL,
+        )
+        self.assertGreater(ops["MUL_MAT_ID 2x3"], 0)
+
+    def test_expert_ids_not_of_a_top_k_are_one_per_token(self):
+        # Ids [1, 6] that are no top-k's repeat experts, which one token of six
+        # experts may not.
+        weight = torch.randn(4, 16, 32) / 8
+
+        def fn(x, ids):
+            return torch.bmm(weight[ids.reshape(-1)], x.unsqueeze(-1)).squeeze(-1)
+
+        ops = collections.Counter()
+        self._check(
+            Lambda(fn),
+            (torch.randn(6, 32), torch.tensor([[1, 1, 2, 2, 3, 3]])),
+            graph_ops=ops,
+            **_MATMUL_TOL,
+        )
+        self.assertGreater(ops["MUL_MAT_ID 1x6"], 0)
+        self.assertEqual(ops["MUL_MAT_ID 6x1"], 0)
+
+    def test_expert_ids_past_1024_per_token_are_one_per_token(self):
+        # A token holds up to 1024 experts; its top 1025 run as 1025 tokens.
+        weight = torch.randn(1032, 4, 8) / 4
+        for k, layout in ((1024, "1024x1"), (1025, "1x1025")):
+            with self.subTest(k=k):
+
+                def fn(x, logits, k=k):
+                    ids = torch.topk(logits, k).indices.reshape(-1)
+                    return torch.bmm(weight[ids], x.unsqueeze(-1)).squeeze(-1)
+
+                ops = collections.Counter()
+                self._check(
+                    Lambda(fn),
+                    (torch.randn(k, 8), torch.randperm(1032).float().reshape(1, 1032)),
+                    graph_ops=ops,
+                    **_MATMUL_TOL,
+                )
+                self.assertGreater(ops[f"MUL_MAT_ID {layout}"], 0)
+
+    def test_expert_matmul_over_no_ids_is_refused(self):
+        # No experts per token flatten to no ids.
+        weight = torch.randn(4, 16, 32) / 8
+
+        def fn(x, ids):
+            return torch.bmm(weight[ids.reshape(-1)], x.unsqueeze(-1)).squeeze(-1)
+
+        with self.assertRaisesRegex(AssertionError, "without elements"):
+            self._check(
+                Lambda(fn), (torch.randn(0, 32), torch.zeros(3, 0, dtype=torch.long))
+            )
 
     def test_half_and_bfloat16_expert_matmuls(self):
         ids = torch.tensor([3, 0, 1, 3, 2, 0])

@@ -3110,6 +3110,20 @@ GraphInstance GgmlExecutable::build_graph(const HostKey& host_key) {
       line += " " + op + "=" + std::to_string(count);
     }
     std::fprintf(stderr, "%s\n", line.c_str());
+    std::string expert_matmuls;
+    for (int i = 0; i < ggml_graph_n_nodes(instance.graph); ++i) {
+      const ggml_tensor* node = ggml_graph_node(instance.graph, i);
+      if (node->op == GGML_OP_MUL_MAT_ID) {
+        expert_matmuls += " " + std::to_string(node->src[2]->ne[0]) + "x" +
+            std::to_string(node->src[2]->ne[1]);
+      }
+    }
+    if (!expert_matmuls.empty()) {
+      std::fprintf(
+          stderr,
+          "ggml mul_mat_id experts x tokens:%s\n",
+          expert_matmuls.c_str());
+    }
     if (!instance.host_integer_checks.empty()) {
       std::fprintf(
           stderr,

@@ -254,10 +254,41 @@ std::optional<std::pair<ValueId, int64_t>> GraphBuilder::repeated_tokens(
   return std::pair{x, repeated[1]};
 }
 
+// The k of expert ids [S] that flatten a top-k's [S / k, k] indices, else 1.
+// ggml-cuda's ids helper keeps one slot per token and expert and numbers the
+// slots in 10 bits, so a token may neither repeat an expert, as a top-k's
+// indices never do, nor hold more than 1024 of them.
+int64_t GraphBuilder::experts_per_row(ValueId ids, int64_t count) const {
+  constexpr int64_t kMaxExpertsPerToken = 1024;
+  const Node* flat = producer_of(
+      method_,
+      ids,
+      {"aten.view.default",
+       "aten.view_copy.default",
+       "aten.reshape.default",
+       "aten._unsafe_view.default"});
+  if (flat == nullptr) {
+    return 1;
+  }
+  const ValueId indices = self_of(*flat);
+  const Node* topk = producer_of(method_, indices, {"aten.topk.default"});
+  if (topk == nullptr || topk->outputs.size() != 2 ||
+      topk->outputs[1].value_id != indices) {
+    return 1;
+  }
+  const std::vector<int64_t> sizes = view(indices).sizes;
+  return sizes.size() == 2 && sizes[0] * sizes[1] == count &&
+          sizes[1] <= kMaxExpertsPerToken
+      ? sizes[1]
+      : 1;
+}
+
 // y[s] = W[ids[s]] @ x[s] as ggml_mul_mat_id over W's [I, O, E] layout, so the
-// gathered [S, O, I] weights are never materialized. When x repeats each of T
-// tokens k times, the tokens are read once, as ggml's [I, 1, T] activations
-// with ids [k, T], and are quantized once each, as llama.cpp's MoE does.
+// gathered [S, O, I] weights are never materialized. Rows go to ggml as T
+// tokens of k experts each, activations [I, k, T] and ids [k, T], where the ids
+// flatten [T, k], as llama.cpp lays out MoE: ggml's kernels choose by T, so a
+// decode step runs the matrix-vector kernels. When x repeats each token k
+// times, the tokens are read once, as [I, 1, T], and quantized once each.
 void GraphBuilder::lower_expert_matmul(const Node& bmm, const Node& index) {
   const TensorRef weight = tensor_arg(index, "self", 0);
   const ValueId ids_id = row_index_id(index);
@@ -271,6 +302,10 @@ void GraphBuilder::lower_expert_matmul(const Node& bmm, const Node& index) {
     throw std::runtime_error(
         "ggml: expert bmm needs activations [S, I, 1] for S expert ids");
   }
+  if (count == 0) {
+    throw std::runtime_error(
+        "ggml: tensors without elements are not supported");
+  }
   check_row_indices(ids_id, experts);
   ggml_context* ctx = instance_.context.get();
   ggml_tensor* activations = nullptr;
@@ -282,8 +317,10 @@ void GraphBuilder::lower_expert_matmul(const Node& bmm, const Node& index) {
     activations = reshape(ctx, as_f32(tokens_ref.tensor), {tokens, 1, in});
     rows = reshape(ctx, as_i32(ids.tensor), {tokens, repeat->second});
   } else {
-    activations = reshape(ctx, as_f32(input.tensor), {count, 1, in});
-    rows = reshape(ctx, as_i32(ids.tensor), {count, 1});
+    const int64_t per_row = experts_per_row(ids_id, count);
+    activations =
+        reshape(ctx, as_f32(input.tensor), {count / per_row, per_row, in});
+    rows = reshape(ctx, as_i32(ids.tensor), {count / per_row, per_row});
   }
   // ggml-cpu's mul_mat_id reads F32 activations only.
   ggml_tensor* result = ggml_mul_mat_id(ctx, weight.tensor, activations, rows);
