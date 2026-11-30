@@ -1036,9 +1036,39 @@ class TestProgramManagers(unittest.TestCase):
             ),
             1,
         )
-        et = edge.to_executorch()
-        self.assertIsNotNone(et.buffer)
-        self.assertGreater(len(et.buffer), 0)
+        program = _load_for_executorch_from_buffer(edge.to_executorch().buffer)
+        torch.testing.assert_close(
+            program.forward(inputs)[0], MaskedSelectModel()(*inputs)
+        )
+
+        # Test varying number of selected elements (all-true and all-false)
+        for mask in (
+            torch.tensor([True, True, True, True]),
+            torch.tensor([False, False, False, False]),
+        ):
+            test_inputs = (inputs[0], mask)
+            torch.testing.assert_close(
+                program.forward(test_inputs)[0], MaskedSelectModel()(*test_inputs)
+            )
+
+        # Test broadcast case where mask broadcasts x to a larger shape
+        x_broadcast = torch.tensor([1.0, 2.0, 3.0])
+        mask_broadcast = torch.tensor([[True, False, True], [False, True, False]])
+        ep_broadcast = export(
+            MaskedSelectModel(), (x_broadcast, mask_broadcast), strict=True
+        )
+        edge_broadcast = to_edge(
+            ep_broadcast,
+            compile_config=EdgeCompileConfig(_check_ir_validity=True),
+        )
+        program_broadcast = _load_for_executorch_from_buffer(
+            edge_broadcast.to_executorch().buffer
+        )
+        mask_all_true = torch.tensor([[True, True, True], [True, True, True]])
+        torch.testing.assert_close(
+            program_broadcast.forward((x_broadcast, mask_all_true))[0],
+            MaskedSelectModel()(x_broadcast, mask_all_true),
+        )
 
     @staticmethod
     def _count_nodes(graph_module, targets):
