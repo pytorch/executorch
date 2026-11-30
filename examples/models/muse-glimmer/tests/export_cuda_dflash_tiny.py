@@ -146,6 +146,10 @@ def export_controlled_dflash2(output_dir: Path) -> None:
     target.activation_dtype = torch.bfloat16
     draft = DFlashDraftModel(dc, max_context_length=config.max_seq_len).eval()
     initialize_controlled_weights(target, draft, owner_sensitive=True)
+    with torch.no_grad():
+        # Anchor 9 selects a non-finite predecessor row. Anchors 7 and 8 stay healthy.
+        target.embed_tokens.weight[9, 2] = 2
+        draft.candidate_selector.predecessor_codebook.weight[9, 0] = float("nan")
     draft.candidate_selector = RejectByAnchor(draft.candidate_selector)
     output_dir.mkdir(parents=True, exist_ok=True)
     export_cuda_batching(

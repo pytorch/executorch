@@ -358,14 +358,15 @@ class CudaDFlashNative : public ::testing::Test {
 
 rt::Result<llm::MuseGlimmerBackend> create_dflash2_fixture(
     const std::string& dir,
-    std::optional<int> n_draft) {
+    std::optional<int> n_draft,
+    int max_sessions = 2) {
   llm::MuseGlimmerBackendConfig config;
   config.backend = "cuda";
   config.model_path = dir + "/model.pte";
   config.data_path = dir + "/aoti_cuda_blob.ptd";
   config.use_dflash = n_draft.has_value();
   config.dflash_n_draft = n_draft.value_or(0);
-  config.max_sessions = 2;
+  config.max_sessions = max_sessions;
   config.max_session_tokens = 48;
   return llm::create_muse_glimmer_backend(config);
 }
@@ -478,6 +479,57 @@ TEST(CudaDFlash2Native, PackedOwnersCommitDifferentAcceptedPrefixes) {
   EXPECT_EQ(second.proposed - first.proposed, 6u);
   EXPECT_EQ(second.accepted - first.accepted, 4u);
   EXPECT_EQ(second.bonuses - first.bonuses, 1u);
+}
+
+TEST(CudaDFlash2Native, NonFiniteScoreFailsOnlyTheScheduledBatch) {
+  const char* dir = std::getenv("ET_MUSE_DFLASH2_TINY_DIR");
+  if (!dir || !*dir) {
+    GTEST_SKIP() << "Set ET_MUSE_DFLASH2_TINY_DIR to the --dflash2 fixture";
+  }
+  rt::runtime_init();
+  auto backend = create_dflash2_fixture(std::string(dir) + "/controlled", 3, 4);
+  ASSERT_TRUE(backend.ok());
+  auto& executor = static_cast<DFlash&>(*backend.get().executor);
+  ASSERT_TRUE(executor.initialize());
+  const auto idle = executor.open_session();
+  const auto healthy = executor.open_session();
+  const auto bad = executor.open_session();
+  ASSERT_TRUE(idle && healthy && bad);
+  for (auto session : {*idle, *healthy, *bad}) {
+    executor.set_sampling(session, {}, 0);
+  }
+  b::BatchOutput out;
+  ASSERT_TRUE(executor.execute({{input(*idle, 0, {1, 7})}}, out));
+  ASSERT_TRUE(out.outputs.at(0));
+  EXPECT_EQ(out.outputs[0]->tokens, (Tokens{7, 7, 7}));
+  Peer::check(executor, *idle, 4);
+
+  // Only anchor 9 has a NaN in its selected predecessor row.
+  EXPECT_FALSE(executor.execute(
+      {{input(*healthy, 0, {2, 8}), input(*bad, 0, {2, 9})}}, out));
+  ASSERT_EQ(out.outputs.size(), 2u);
+  EXPECT_FALSE(out.outputs[0]);
+  EXPECT_FALSE(out.outputs[1]);
+  EXPECT_TRUE(Peer::poisoned(executor, *bad));
+  EXPECT_TRUE(Peer::poisoned(executor, *healthy));
+  EXPECT_EQ(executor.stats().failed_batches, 1u);
+  EXPECT_FALSE(executor.execute({{input(*healthy, 0, {2, 8})}}, out));
+
+  Peer::check(executor, *idle, 4);
+  ASSERT_TRUE(executor.execute({{input(*idle, 4, {7})}}, out));
+  ASSERT_TRUE(out.outputs.at(0));
+  EXPECT_EQ(out.outputs[0]->tokens, (Tokens{7, 7}));
+  Peer::check(executor, *idle, 6);
+
+  const auto fresh = executor.open_session();
+  ASSERT_TRUE(fresh);
+  executor.set_sampling(*fresh, {}, 0);
+  executor.close_session(*healthy);
+  executor.close_session(*bad);
+  ASSERT_TRUE(executor.execute({{input(*fresh, 0, {1, 8})}}, out));
+  ASSERT_TRUE(out.outputs.at(0));
+  EXPECT_EQ(out.outputs[0]->tokens, (Tokens{8, 8, 8, 8, 8}));
+  Peer::check(executor, *fresh, 6);
 }
 
 TEST_F(

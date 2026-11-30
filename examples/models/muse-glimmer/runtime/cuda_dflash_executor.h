@@ -257,18 +257,20 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
   std::vector<float> verify_params(const State& state, batching::Position first)
       const;
   bool drain(batching::SessionId owner);
-  bool draft(
+  enum class DraftStatus { Ok, NonFiniteScore, Failed };
+  DraftStatus draft(
       const std::vector<batching::SessionId>& owners,
       const std::vector<batching::Token>& anchors,
       int context_limit,
       std::vector<std::vector<batching::Token>>* proposals);
-  bool speculate(
+  DraftStatus speculate(
       const batching::BatchInput& batch,
       batching::BatchOutput& out,
       bool pending_decode);
   bool fail_batch(
       const batching::BatchInput& batch,
-      batching::BatchOutput& out);
+      batching::BatchOutput& out,
+      DraftStatus cause = DraftStatus::Failed);
 
   // Both guards exist before either cache delegate loads. Destruction releases
   // the target-owned Module/delegates before removing the draft registry entry.
@@ -290,8 +292,7 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
   // static_drafts_[n]: the program has draft_forward_{n}.
   std::array<bool, cuda_dflash_detail::kOwnerLimit + 1> static_drafts_{};
   bool initialized_ = false;
-  // A failed co-batch invalidates every draft owner. Only model restart
-  // recovers.
+  // An execution or shared-cache error invalidates the executor.
   bool failed_ = false;
 };
 
