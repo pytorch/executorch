@@ -81,11 +81,13 @@ HostIntEvaluator::HostIntEvaluator(
     const Method& method,
     const std::vector<InputSlot>& inputs,
     ConstantReader constants,
-    StaticCache& static_values)
+    StaticCache& static_values,
+    size_t max_elements)
     : method_(method),
       inputs_(inputs),
       constants_(std::move(constants)),
-      static_values_(static_values) {}
+      static_values_(static_values),
+      max_elements_(max_elements) {}
 
 // nullptr when the value is outside the op set or element budget. The
 // pointee lives as long as this evaluator (or the static cache).
@@ -116,7 +118,7 @@ const HostInts* HostIntEvaluator::tensor(ValueId id) {
   } catch (const std::exception&) {
     result.reset();
   }
-  if (result && result->data.size() > kHostEvalMaxElements) {
+  if (result && result->data.size() > max_elements_) {
     result.reset();
   }
   if (result) {
@@ -237,7 +239,7 @@ std::optional<HostInts> HostIntEvaluator::compute(ValueId id) {
         : std::optional<int64_t>(1);
     if (!start || !end || !step || *step <= 0 || *end < *start ||
         static_cast<size_t>((*end - *start + *step - 1) / *step) >
-            kHostEvalMaxElements) {
+            max_elements_) {
       return std::nullopt;
     }
     HostInts out;
