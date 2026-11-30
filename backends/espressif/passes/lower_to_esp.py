@@ -476,7 +476,8 @@ def _lower_softmax(program, node, target, kernel_mode) -> bool:
         size_query = queries.softmax_scratch_size
     except AttributeError:
         return False
-    scratch_bytes = size_query(width=width, height=value.numel() // width)
+    num_rows = value.numel() // width
+    scratch_bytes = size_query(width=width, height=num_rows)
     if not 0 <= scratch_bytes <= torch.iinfo(torch.int32).max:
         raise RuntimeError("ESP-NN returned an invalid softmax scratch size")
     with node.graph.inserting_before(node):
@@ -487,7 +488,7 @@ def _lower_softmax(program, node, target, kernel_mode) -> bool:
         )
         replacement = node.graph.call_function(
             exir_ops.edge.esp_nn.quantized_softmax_int8.default,
-            (inp, *parameters, scratch),
+            (inp, num_rows, *parameters, scratch),
         )
     replacement.meta = node.meta.copy()
     node.replace_all_uses_with(replacement)

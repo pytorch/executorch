@@ -24,6 +24,7 @@ using executorch::runtime::KernelRuntimeContext;
 Tensor& quantized_softmax_int8_out(
     KernelRuntimeContext& ctx,
     const Tensor& input,
+    int64_t num_rows,
     int64_t input_multiplier,
     int64_t input_shift,
     int64_t diff_min,
@@ -35,12 +36,14 @@ Tensor& quantized_softmax_int8_out(
   ET_KERNEL_CHECK(
       ctx,
       width > 0 && width <= 255 && count > 0 &&
-          count <= std::numeric_limits<int32_t>::max() &&
+          count <= std::numeric_limits<int32_t>::max() && num_rows > 0 &&
+          num_rows <= std::numeric_limits<int32_t>::max() &&
+          num_rows * width == count &&
           static_cast<size_t>(count) <= input.nbytes() &&
           static_cast<size_t>(count) <= out.nbytes(),
       InvalidArgument,
       out);
-  const auto height = static_cast<int32_t>(count / width);
+  const auto height = static_cast<int32_t>(num_rows);
   const auto required = esp_nn_get_softmax_scratch_size(width, height);
   ET_KERNEL_CHECK(
       ctx,

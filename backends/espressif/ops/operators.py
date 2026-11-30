@@ -77,12 +77,12 @@ lib.define(
     "int output_multiplier, int output_shift, *, Tensor(a!) out) -> Tensor(a!)"
 )
 lib.define(
-    "quantized_softmax_int8(Tensor input, int input_multiplier, int input_shift, "
-    "int diff_min, Tensor scratch) -> Tensor"
+    "quantized_softmax_int8(Tensor input, int num_rows, int input_multiplier, "
+    "int input_shift, int diff_min, Tensor scratch) -> Tensor"
 )
 lib.define(
-    "quantized_softmax_int8.out(Tensor input, int input_multiplier, int input_shift, "
-    "int diff_min, Tensor scratch, *, Tensor(a!) out) -> Tensor(a!)"
+    "quantized_softmax_int8.out(Tensor input, int num_rows, int input_multiplier, "
+    "int input_shift, int diff_min, Tensor scratch, *, Tensor(a!) out) -> Tensor(a!)"
 )
 lib.define(
     "quantized_linear_int8(Tensor input, Tensor weight, Tensor? bias, "
@@ -191,23 +191,24 @@ def quantized_mean_int8(
 
 @register_fake("esp_nn::quantized_softmax_int8")
 def quantized_softmax_int8_meta(
-    input, input_multiplier, input_shift, diff_min, scratch
+    input, num_rows, input_multiplier, input_shift, diff_min, scratch
 ):
     return input.new_empty(input.shape)
 
 
 @impl(lib, "quantized_softmax_int8", "CompositeExplicitAutograd")
-def quantized_softmax_int8(input, input_multiplier, input_shift, diff_min, scratch):
+def quantized_softmax_int8(
+    input, num_rows, input_multiplier, input_shift, diff_min, scratch
+):
     scale = math.ldexp(input_multiplier / float(1 << 31), input_shift - 26)
-    differences = input.to(torch.int32) - input.amax(dim=-1, keepdim=True).to(
-        torch.int32
-    )
+    rows = input.reshape(num_rows, input.shape[-1])
+    differences = rows.to(torch.int32) - rows.amax(dim=-1, keepdim=True).to(torch.int32)
     logits = torch.where(
         differences >= diff_min, differences.float() * scale, -math.inf
     )
     # ESP-NN's fixed-point exponential can differ by one output quantization step.
     result = torch.round(torch.softmax(logits, dim=-1) * 256) - 128
-    return result.clamp(-128, 127).to(torch.int8)
+    return result.clamp(-128, 127).to(torch.int8).reshape(input.shape)
 
 
 @register_fake("esp_nn::quantized_mul_int8")
