@@ -37,6 +37,7 @@ jobs:
       # that don't touch their relevant paths. Without this, push events
       # emit '*' and `contains('*', 'path')` is always false.
       include-push-diff: true
+      include-removed-paths: true
 
   run-decision:
     name: CI run decision
