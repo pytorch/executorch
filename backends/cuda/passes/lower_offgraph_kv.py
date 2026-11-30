@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 
@@ -188,16 +188,55 @@ def ring_attention_mask(
     return live.unsqueeze(0).unsqueeze(0)
 
 
-def _write(k_storage, v_storage, slots, k, v) -> None:
-    """Write BHSD ``k``/``v`` into rows ``slots`` of their BSHD storage."""
+class _Slots(NamedTuple):
+    """The storage row of each token t of a step: ``cells[t]`` where the
+    runtime placed it, else ``(position[t] % rows) * columns + seq_cols[t]``
+    (without ``seq_cols``, one column)."""
+
+    position: torch.Tensor | None
+    rows: int = 0
+    columns: int = 1
+    seq_cols: torch.Tensor | None = None
+    cells: torch.Tensor | None = None
+
+    def tensor(self) -> torch.Tensor:
+        if self.cells is not None:
+            return self.cells
+        slots = self.position % self.rows
+        if self.seq_cols is None:
+            return slots
+        return slots * self.columns + self.seq_cols
+
+
+def _write(k_storage, v_storage, slots: _Slots, k, v, k_norm_eps, inv_freq) -> None:
+    """Write BHSD ``k``/``v`` into rows ``slots`` of their BSHD storage.
+
+    ``k_norm_eps`` / ``inv_freq`` mean ``k`` is K before its RMS norm / RoPE,
+    which only the NVFP4 store applies (``LowerOffGraphKVPass`` fuses them).
+    """
     if k_storage.dtype == torch.uint8:
-        nvfp4_kv_store(k, v, slots, k_storage, v_storage)
+        nvfp4_kv_store(
+            k,
+            v,
+            slots.position,
+            k_storage,
+            v_storage,
+            slots.rows,
+            slots.columns,
+            slots.seq_cols,
+            slots.cells,
+            inv_freq,
+            k_norm_eps,
+        )
         return
+    if k_norm_eps is not None or inv_freq is not None:
+        raise ValueError("only NVFP4 storage applies K's RMS norm and RoPE")
+    rows = slots.tensor()
     # Index the contiguous BSHD buffer directly. Writing through a BHSD
     # transpose of it makes Inductor copy the whole declared buffer out and
     # back every step, which also reaches past what the runtime allocated.
-    k_storage.index_copy_(1, slots, k.transpose(1, 2))
-    v_storage.index_copy_(1, slots, v.transpose(1, 2))
+    k_storage.index_copy_(1, rows, k.transpose(1, 2))
+    v_storage.index_copy_(1, rows, v.transpose(1, 2))
 
 
 def _attend(q, k_storage, v_storage, mask, is_causal, scale, kv_len):
@@ -237,6 +276,8 @@ def offgraph_step(
     buf_size: int,
     mask: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
+    k_norm_eps: float | None = None,
+    inv_freq: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Write this step's K/V into their slots, then attend.
 
@@ -248,11 +289,10 @@ def offgraph_step(
 
     ``k``/``v`` are BHSD; the storage is BSHD (see ``LowerOffGraphKVPass``).
     sdpa returns the query's dtype; ``out_dtype`` is the neutral op's requested
-    output dtype.
+    output dtype. ``k_norm_eps`` / ``inv_freq``: see ``_write``.
     """
     position = position.reshape(-1)
-    slots = position % buf_size
-    _write(k_storage, v_storage, slots, k, v)
+    _write(k_storage, v_storage, _Slots(position, buf_size), k, v, k_norm_eps, inv_freq)
     # A GPU scalar, so the bound still tracks the sequence under CUDA-graph
     # replay while shapes stay static. It is also safe on a ring: before the
     # ring wraps, ring_attention_mask marks every slot at or past
@@ -283,6 +323,9 @@ def cell_step(
     mask: torch.Tensor,
     scale: float,
     out_dtype: torch.dtype | None = None,
+    position: torch.Tensor | None = None,
+    k_norm_eps: float | None = None,
+    inv_freq: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Write this step's K/V into the cells the cache placed it in, then attend.
 
@@ -297,9 +340,13 @@ def cell_step(
     first K/V-width cells and attention uses the first query-width mask rows.
     ``k``/``v`` are BHSD; the pools are BSHD. sdpa returns
     the query's dtype; ``out_dtype`` is the neutral op's requested output dtype.
+    ``k_norm_eps`` / ``inv_freq``: see ``_write``; RoPE needs ``position``.
     """
     query_width = q.shape[2]
-    _write(k_pool, v_pool, cells[: k.shape[2]], k, v)
+    if position is not None:
+        position = position.reshape(-1)
+    slots = _Slots(position, cells=cells[: k.shape[2]])
+    _write(k_pool, v_pool, slots, k, v, k_norm_eps, inv_freq)
     out = _attend(
         q, k_pool, v_pool, mask[:, :, :query_width, :], False, scale, read_len
     )
@@ -325,6 +372,8 @@ def batched_sequence_step(
     causal: bool,
     out_dtype: torch.dtype | None = None,
     context_window: bool = False,
+    k_norm_eps: float | None = None,
+    inv_freq: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Write this step's K/V into each sequence's column, then attend.
 
@@ -339,10 +388,11 @@ def batched_sequence_step(
     K/V-width entries. ``k``/``v`` are BHSD; the storage is BSHD.
     ``context_window`` gives every draft block query the same retained context
     before the block; ordinary attention uses each query's own window.
+    ``k_norm_eps`` / ``inv_freq``: see ``_write``.
     """
     position = position.reshape(-1)
-    slots = (position % rows) * columns + seq_cols[: k.shape[2]]
-    _write(k_storage, v_storage, slots, k, v)
+    slots = _Slots(position, rows, columns, seq_cols[: k.shape[2]])
+    _write(k_storage, v_storage, slots, k, v, k_norm_eps, inv_freq)
     heads, dim = k_storage.shape[2], k_storage.shape[3]
     out = torch.ops.triton.sdpa_varlen(
         q,
@@ -360,6 +410,14 @@ def batched_sequence_step(
     return out
 
 
+def _store_operands(prologue, k, v):
+    """The step's K/V and K's norm eps: the BHSD views of a fused store's
+    [B, T, H, D] operands, or the neutral op's own."""
+    if prologue is None:
+        return k, v, None
+    return k.transpose(1, 2), v.transpose(1, 2), prologue.k_norm_eps
+
+
 def _batched_sequence_step_fn(
     scale: float,
     rows: int,
@@ -369,8 +427,10 @@ def _batched_sequence_step_fn(
     causal: bool,
     out_dtype,
     context_window: bool = False,
+    prologue=None,
 ):
-    def fn(q, k, v, position, k_storage, v_storage, seq_cols, seq_info):
+    def fn(q, k, v, position, k_storage, v_storage, seq_cols, seq_info, *inv_freq):
+        k, v, k_norm_eps = _store_operands(prologue, k, v)
         return batched_sequence_step(
             q,
             k,
@@ -388,15 +448,31 @@ def _batched_sequence_step_fn(
             causal,
             out_dtype,
             context_window,
+            k_norm_eps,
+            *inv_freq,
         )
 
     return fn
 
 
-def _cell_step_fn(scale: float, out_dtype):
-    def fn(q, k, v, k_pool, v_pool, cells, read_len, mask):
+def _cell_step_fn(scale: float, out_dtype, prologue=None):
+    def fn(q, k, v, k_pool, v_pool, cells, read_len, mask, *rope):
+        k, v, k_norm_eps = _store_operands(prologue, k, v)
+        position, inv_freq = rope or (None, None)
         return cell_step(
-            q, k, v, k_pool, v_pool, cells, read_len, mask, scale, out_dtype
+            q,
+            k,
+            v,
+            k_pool,
+            v_pool,
+            cells,
+            read_len,
+            mask,
+            scale,
+            out_dtype,
+            position,
+            k_norm_eps,
+            inv_freq,
         )
 
     return fn
@@ -416,37 +492,24 @@ def _mask_fn(buf_size: int, window: int):
     return fn
 
 
-def _step_fn(scale: float, buf_size: int, masked: bool, out_dtype):
-    if masked:
-
-        def fn(q, k, v, position, k_storage, v_storage, mask):
-            return offgraph_step(
-                q,
-                k,
-                v,
-                position,
-                k_storage,
-                v_storage,
-                scale,
-                buf_size,
-                mask,
-                out_dtype,
-            )
-
-    else:
-
-        def fn(q, k, v, position, k_storage, v_storage):
-            return offgraph_step(
-                q,
-                k,
-                v,
-                position,
-                k_storage,
-                v_storage,
-                scale,
-                buf_size,
-                out_dtype=out_dtype,
-            )
+def _step_fn(scale: float, buf_size: int, masked: bool, out_dtype, prologue=None):
+    def fn(q, k, v, position, k_storage, v_storage, *extra):
+        k, v, k_norm_eps = _store_operands(prologue, k, v)
+        mask = extra[0] if masked else None
+        return offgraph_step(
+            q,
+            k,
+            v,
+            position,
+            k_storage,
+            v_storage,
+            scale,
+            buf_size,
+            mask,
+            out_dtype,
+            k_norm_eps,
+            *extra[masked:],
+        )
 
     return fn
 
@@ -518,6 +581,193 @@ def _cell_position_source(node):
         else:
             break
     return node
+
+
+class _StorePrologue(NamedTuple):
+    """K before its RMS norm and RoPE, and V, both [B, T, H_kv, D] graph values.
+
+    The NVFP4 store reads them in place of the neutral op's BHSD K/V and
+    normalizes and rotates K itself in fp32, as ``triton::nvfp4_kv_write``
+    does in the in-graph cache, so the off-graph cache holds the same bytes
+    and the step runs no separate kernels for them.
+    """
+
+    k: torch.fx.Node
+    v: torch.fx.Node
+    k_norm_eps: float | None
+    inv_freq: torch.fx.Node | None
+
+
+_SLICES = (exir_ops.edge.aten.slice.Tensor, exir_ops.edge.aten.slice_copy.Tensor)
+
+
+def _call(node, *targets) -> bool:
+    return (
+        isinstance(node, torch.fx.Node)
+        and node.op == "call_function"
+        and node.target in targets
+    )
+
+
+def _cast_source(node, dtype):
+    """``x`` when ``node`` only casts ``x`` to ``dtype``."""
+    if _call(node, exir_ops.edge.aten._to_copy.default):
+        cast = node.kwargs == {"dtype": dtype}
+    elif _call(node, exir_ops.edge.dim_order_ops._to_dim_order_copy.default):
+        order = node.kwargs.get("dim_order")
+        cast = (
+            node.kwargs.keys() <= {"dtype", "dim_order"}
+            and node.kwargs.get("dtype") == dtype
+            and (order is None or list(order) == sorted(order))
+        )
+    else:
+        return None
+    return node.args[0] if cast else None
+
+
+def _head_transpose_source(node):
+    """``x`` [B, T, H, D] when ``node`` is its BHSD transpose."""
+    edge = exir_ops.edge.aten
+    if _call(node, edge.transpose_copy.int):
+        dims = tuple(sorted(node.args[1:3]))
+    elif _call(node, edge.permute_copy.default):
+        dims = tuple(node.args[1])
+    else:
+        return None
+    if node.meta["val"].dim() != 4 or dims not in ((1, 2), (0, 2, 1, 3)):
+        return None
+    return node.args[0]
+
+
+def _gainless_rms_norm(node, head_dim: int):
+    """``(x, eps)`` when ``node`` is ``F.rms_norm(x, (head_dim,), None, eps)``."""
+    if not _call(node, exir_ops.edge.aten.rms_norm.default):
+        return None
+    x, shape, *rest = node.args
+    weight = rest[0] if rest else node.kwargs.get("weight")
+    eps = rest[1] if len(rest) > 1 else node.kwargs.get("eps")
+    if list(shape) != [head_dim] or weight is not None or not isinstance(eps, float):
+        return None
+    return x, eps
+
+
+def _angle_table(node, trig):
+    """``(position, inv_freq)`` when ``node`` is
+    ``trig(outer(position.float(), inv_freq))`` unsqueezed to [1, 1, T, D/2]."""
+    table = node
+    for _ in range(2):
+        if not _call(table, exir_ops.edge.aten.unsqueeze_copy.default):
+            return None
+        table = table.args[0]
+    if not _call(table, trig):
+        return None
+    if tuple(node.meta["val"].shape) != (1, 1, *table.meta["val"].shape):
+        return None
+    freqs = table.args[0]
+    if not _call(freqs, exir_ops.edge.aten.outer.default):
+        return None
+    position = _cast_source(freqs.args[0], torch.float32)
+    return None if position is None else (position, freqs.args[1])
+
+
+def _rotation_terms(stack):
+    """``(x1, x2, cos, sin)`` when ``stack`` interleaves
+    ``x1 * cos - x2 * sin`` and ``x1 * sin + x2 * cos``."""
+    if not _call(stack, exir_ops.edge.aten.stack.default):
+        return None
+    if stack.args[1] not in (-1, 4):
+        return None
+    even, odd = stack.args[0]
+    if not (
+        _call(even, exir_ops.edge.aten.sub.Tensor)
+        and _call(odd, exir_ops.edge.aten.add.Tensor)
+        and not even.kwargs
+        and not odd.kwargs
+    ):
+        return None
+    terms = []
+    for mul in (*even.args, *odd.args):
+        if not _call(mul, exir_ops.edge.aten.mul.Tensor):
+            return None
+        a, b = mul.args
+        terms.append((a, b) if _call(a, *_SLICES) else (b, a))
+    (x1, cos), (x2, sin) = terms[:2]
+    if {terms[2], terms[3]} != {(x1, sin), (x2, cos)}:
+        return None
+    return x1, x2, cos, sin
+
+
+def _interleaved_rope(node, head_dim: int):
+    """``(x, position, inv_freq)`` when ``node`` is ``rotate_interleaved``
+    (examples/models/muse-glimmer/model/model.py) of BHSD ``x`` in fp32 by
+    the angles ``position * inv_freq``, cast back to ``x``'s dtype."""
+    flat = _cast_source(node, node.meta["val"].dtype)
+    if not _call(flat, exir_ops.edge.aten.view_copy.default):
+        return None
+    terms = _rotation_terms(flat.args[0])
+    if terms is None:
+        return None
+    x1, x2, cos, sin = terms
+    if not all(_call(x, *_SLICES) and len(x.args) == 5 for x in (x1, x2)):
+        return None
+    xc, dim, start, end, step = x1.args
+    if x2.args[0] is not xc or list(x2.args[1:]) != [dim, 1, end, 2]:
+        return None
+    if dim not in (-1, 3) or end < head_dim or (start, step) != (0, 2):
+        return None
+    x = _cast_source(xc, torch.float32)
+    tables = (
+        _angle_table(cos, exir_ops.edge.aten.cos.default),
+        _angle_table(sin, exir_ops.edge.aten.sin.default),
+    )
+    if x is None or None in tables or tables[0] != tables[1]:
+        return None
+    if x.meta["val"].dtype != node.meta["val"].dtype:
+        return None
+    position, inv_freq = tables[0]
+    inv = inv_freq.meta["val"]
+    if inv.dtype != torch.float32 or tuple(inv.shape) != (head_dim // 2,):
+        return None
+    return x, position, inv_freq
+
+
+def _store_prologue(node) -> _StorePrologue | None:
+    """What the NVFP4 store can take over from the graph around ``node``.
+
+    Matches the K of the Muse Glimmer attention (``_offgraph_attention_forward``
+    in examples/models/muse-glimmer/source_transformations/cuda.py): an
+    optional gainless RMS norm over [B, T, H, D], the head transpose, then an
+    optional interleaved RoPE at the step's positions; and V's head transpose.
+    Anything else keeps the neutral op's K/V.
+    """
+    k, v, position = node.args[1:4]
+    head_dim = k.meta["val"].shape[-1]
+    v = _head_transpose_source(v)
+    rope = _interleaved_rope(k, head_dim)
+    inv_freq = None
+    if rope is not None:
+        k, rope_position, inv_freq = rope
+        if _source_input(rope_position) is not _source_input(position):
+            return None
+    k = _head_transpose_source(k)
+    if k is None or v is None:
+        return None
+    norm = _gainless_rms_norm(k, head_dim)
+    if norm is None:
+        return _StorePrologue(k, v, None, inv_freq)
+    return _StorePrologue(norm[0], v, norm[1], inv_freq)
+
+
+def _qkv(node, prologue):
+    """The step's q, k, v graph values: K/V a fused store reads, or the op's."""
+    q, k, v = node.args[0:3]
+    return (q, k, v) if prologue is None else (q, prologue.k, prologue.v)
+
+
+def _rope_args(prologue):
+    if prologue is None or prologue.inv_freq is None:
+        return ()
+    return (prologue.inv_freq,)
 
 
 class CheckOffGraphKVStepWidthPass:
@@ -729,7 +979,7 @@ class LowerOffGraphKVPass:
         return node
 
     def _lower_cell(
-        self, exported_program, node, layer, k_storage, v_storage, out_dtype
+        self, exported_program, node, layer, k_storage, v_storage, out_dtype, prologue
     ):
         max_write = self._manifest["max_write"]
         max_cells = self._manifest["max_cells"]
@@ -748,19 +998,22 @@ class LowerOffGraphKVPass:
             torch.bool,
             device,
         )
+        rope = _rope_args(prologue)
         call_args = (
-            *node.args[0:3],  # q, k, v
+            *_qkv(node, prologue),
             k_storage,
             v_storage,
             cells,
             read_len,
             mask,
+            *((node.args[3], *rope) if rope else ()),
         )
         example_args = tuple(n.meta["val"] for n in call_args)
-        return _cell_step_fn(node.args[5], out_dtype), call_args, example_args
+        fn = _cell_step_fn(node.args[5], out_dtype, prologue)
+        return fn, call_args, example_args
 
     def _lower_batched_sequence(
-        self, exported_program, node, layer, k_storage, v_storage, out_dtype
+        self, exported_program, node, layer, k_storage, v_storage, out_dtype, prologue
     ):
         device = node.args[1].meta["val"].device
         seq_cols = self._cell_buffer(
@@ -777,7 +1030,15 @@ class LowerOffGraphKVPass:
             torch.int32,
             device,
         )
-        call_args = (*node.args[0:4], k_storage, v_storage, seq_cols, seq_info)
+        call_args = (
+            *_qkv(node, prologue),
+            node.args[3],
+            k_storage,
+            v_storage,
+            seq_cols,
+            seq_info,
+            *_rope_args(prologue),
+        )
         example_args = tuple(n.meta["val"] for n in call_args)
         ring = layer["policy"] == "ring"
         fn = _batched_sequence_step_fn(
@@ -789,6 +1050,7 @@ class LowerOffGraphKVPass:
             self._manifest["causal"],
             out_dtype,
             self._manifest.get("context_window", False),
+            prologue,
         )
         return fn, call_args, example_args
 
@@ -814,18 +1076,26 @@ class LowerOffGraphKVPass:
         self._masks[key] = mask
         return mask
 
-    def _lower_sequence(self, graph, node, layer, k_storage, v_storage, out_dtype):
-        inputs = list(node.args[0:4])  # q, k, v, position
-        call_args = (*inputs, k_storage, v_storage)
-        example_args = tuple(n.meta["val"] for n in call_args)
+    def _lower_sequence(
+        self, graph, node, layer, k_storage, v_storage, out_dtype, prologue
+    ):
+        position = node.args[3]
         buf_size = self._layer_capacity(layer)
         masked = layer["policy"] == "ring"
+        mask = ()
         if masked:
-            mask = self._ring_mask(graph, inputs[3], buf_size, layer["window"], node)
-            call_args = (*call_args, mask)
-            example_args = (*example_args, mask.meta["val"])
+            mask = (self._ring_mask(graph, position, buf_size, layer["window"], node),)
+        call_args = (
+            *_qkv(node, prologue),
+            position,
+            k_storage,
+            v_storage,
+            *mask,
+            *_rope_args(prologue),
+        )
+        example_args = tuple(n.meta["val"] for n in call_args)
         return (
-            _step_fn(node.args[5], buf_size, masked, out_dtype),
+            _step_fn(node.args[5], buf_size, masked, out_dtype, prologue),
             call_args,
             example_args,
         )
@@ -862,13 +1132,15 @@ class LowerOffGraphKVPass:
         self._check_supported(node)
         out_dtype = node.args[6] if len(node.args) > 6 else node.kwargs.get("out_dtype")
         k_storage, v_storage = self._storage_nodes(exported_program, node, layer)
+        nvfp4 = self._manifest.get("kv_dtype", "bf16") == "nvfp4"
+        prologue = _store_prologue(node) if nvfp4 else None
         if self._cell_layout:
             return self._lower_cell(
-                exported_program, node, layer, k_storage, v_storage, out_dtype
+                exported_program, node, layer, k_storage, v_storage, out_dtype, prologue
             )
         if self._batched_sequence_layout:
             return self._lower_batched_sequence(
-                exported_program, node, layer, k_storage, v_storage, out_dtype
+                exported_program, node, layer, k_storage, v_storage, out_dtype, prologue
             )
         return self._lower_sequence(
             exported_program.graph_module.graph,
@@ -877,6 +1149,7 @@ class LowerOffGraphKVPass:
             k_storage,
             v_storage,
             out_dtype,
+            prologue,
         )
 
     def __call__(self, exported_program: ExportedProgram) -> ExportedProgram:

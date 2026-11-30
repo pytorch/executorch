@@ -17,9 +17,11 @@ import json
 import unittest
 
 import torch
+import torch.nn.functional as F
 from executorch.backends.cuda.cuda_backend import CudaBackend
 from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
 from executorch.backends.cuda.passes.lower_offgraph_kv import (
+    _Slots,
     batched_sequence_max_segments,
     batched_sequence_step,
     cell_step,
@@ -47,6 +49,7 @@ from executorch.backends.cuda.triton.kernels.nvfp4_kv import (
 )
 from executorch.exir import EdgeCompileConfig, to_edge, to_edge_transform_and_lower
 from executorch.exir.backend.compile_spec_schema import CompileSpec
+from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.extension.llm.cache.reference_cache import (
     BatchedSequenceReferenceCache,
     CacheConfig,
@@ -109,12 +112,22 @@ def _bf16(rows: int, head_dim: int):
     )
 
 
-def _held(k, v):
-    """The K/V an NVFP4 cache holds for ``k``/``v``, dequantized (BHSD fp32)."""
+def _held(k, v, position=None, inv_freq=None, k_norm_eps=None):
+    """The K/V an NVFP4 cache holds for ``k``/``v``, dequantized (BHSD fp32);
+    with ``k_norm_eps`` / ``inv_freq``, for K before its norm / RoPE."""
     head_dim = k.shape[-1]
     k_rows, v_rows = _packed(k.shape[2], head_dim)
     slots = torch.arange(k.shape[2], device="cuda")
-    nvfp4_kv_store(k, v, slots, k_rows, v_rows)
+    nvfp4_kv_store(
+        k,
+        v,
+        position,
+        k_rows,
+        v_rows,
+        cells=slots,
+        inv_freq=inv_freq,
+        k_norm_eps=k_norm_eps,
+    )
     return tuple(
         nvfp4_kv_dequantize_reference(*nvfp4_kv_unpack(rows, head_dim))
         for rows in (k_rows, v_rows)
@@ -130,6 +143,14 @@ def _in_graph(q, k_storage, v_storage, mask, is_causal, kv_len):
         for t in nvfp4_kv_unpack(rows, head_dim)
     ]
     return torch.ops.triton.nvfp4_sdpa(q, *caches, mask, is_causal, SCALE, kv_len)
+
+
+EPS = 1e-5
+
+
+def _inv_freq(head_dim: int) -> torch.Tensor:
+    exponents = torch.arange(0, head_dim, 2, device="cuda") / head_dim
+    return 1.0 / (500_000.0 ** exponents.float())
 
 
 def _max_abs_diff(actual, expected) -> float:
@@ -193,8 +214,8 @@ class _Oracle:
             )
         )
 
-    def step(self, q, k, v, position, layer_id=0):
-        k_held, v_held = _held(k, v)
+    def step(self, q, k, v, position, layer_id=0, held=None):
+        k_held, v_held = held or _held(k, v)
         with REGISTRY.active(self._key):
             return torch.ops.kvcache.update_and_attend(
                 q.float().cpu(),
@@ -256,6 +277,68 @@ class NVFP4StoreTest(unittest.TestCase):
         k_rows, v_rows = _bf16(8, 64)
         with self.assertRaisesRegex(ValueError, "nvfp4_kv_store"):
             nvfp4_kv_store(k, v, torch.arange(4, device="cuda"), k_rows, v_rows)
+
+    def test_fused_norm_and_rope_write_the_in_graph_write_bytes(self) -> None:
+        # Every layout's row rule, with K before its norm and RoPE: token t
+        # holds the bytes the in-graph write stores for it at its position.
+        torch.manual_seed(5)
+        tokens, rows, cols = 10, 24, 3
+        for head_dim in HEAD_DIMS:
+            _, k, v, _ = _inputs(0, tokens, head_dim)
+            k = k * torch.logspace(-3, 2, tokens, device="cuda")[None, None, :, None]
+            k = k.to(torch.bfloat16)
+            # Distinct rows in every layout below.
+            position = torch.randperm(rows, device="cuda")[:tokens]
+            position += rows * torch.randint(0, 160, (tokens,), device="cuda")
+            inv_freq = _inv_freq(head_dim)
+            in_graph = [
+                torch.zeros(1, N_KV_HEADS, 4000, w, device="cuda", dtype=torch.uint8)
+                for w in (head_dim // 2, head_dim // 16) * 2
+            ]
+            torch.ops.triton.nvfp4_kv_write(
+                k.transpose(1, 2),
+                v.transpose(1, 2),
+                position,
+                *in_graph,
+                inv_freq,
+                False,
+                EPS,
+            )
+            expected_rows = [
+                torch.cat([c[0, :, position], s[0, :, position]], -1).transpose(0, 1)
+                for c, s in (in_graph[:2], in_graph[2:])
+            ]
+            seq_cols = torch.randint(0, cols, (tokens,), device="cuda")
+            cells = torch.randperm(rows * cols, device="cuda")[:tokens]
+            for slots in (
+                _Slots(position, rows),
+                _Slots(position, rows, cols, seq_cols),
+                _Slots(position, cells=cells),
+            ):
+                k_rows, v_rows = _packed(rows * cols, head_dim)
+                nvfp4_kv_store(
+                    k, v, *slots[:1], k_rows, v_rows, *slots[1:], inv_freq, EPS
+                )
+                for actual, expected in zip((k_rows, v_rows), expected_rows):
+                    self.assertTrue(torch.equal(actual[0, slots.tensor()], expected))
+                    self.assertEqual(
+                        actual.flatten(2).any(-1).sum().item(), tokens, head_dim
+                    )
+
+    def test_store_rows_follow_the_slot_rule(self) -> None:
+        # The kernel's rows are _Slots.tensor()'s (torch.remainder for
+        # negative positions), which the BF16 storage indexes with.
+        torch.manual_seed(6)
+        rows, cols = 7, 3
+        _, k, v, _ = _inputs(0, 6, 64)
+        position = torch.tensor([-9, -1, 0, 8, 16, 24], device="cuda")
+        seq_cols = torch.tensor([2, 0, 1, 1, 0, 2], device="cuda")
+        for slots in (_Slots(position, rows), _Slots(position, rows, cols, seq_cols)):
+            k_rows, v_rows = _packed(rows * cols, 64)
+            nvfp4_kv_store(k, v, slots.position, k_rows, v_rows, *slots[1:4])
+            expected, _ = _packed(rows * cols, 64)
+            nvfp4_kv_store(k, v, slots.tensor(), expected, torch.empty_like(expected))
+            self.assertTrue(torch.equal(k_rows, expected))
 
 
 class NVFP4SequenceStepTest(unittest.TestCase):
@@ -572,6 +655,8 @@ class LowerOffGraphKVNVFP4PassTest(unittest.TestCase):
     MAX_WRITE = 8
     WINDOW = 4
     HEAD_DIM = 64
+    # The module's q/k/v dim of the step's tokens.
+    TOKEN_DIM = 2
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -595,17 +680,41 @@ class LowerOffGraphKVNVFP4PassTest(unittest.TestCase):
         manifest.update(overrides)
         return manifest
 
+    def _module(self, head_dim):
+        return _FlatAndRing()
+
+    def _module_args(self, q, k, v, position):
+        return q, k, v, position.reshape(-1, 1)
+
+    def _layer_inputs(self, q, k, v, position):
+        """Per layer, the query its neutral op receives and the K/V its cache
+        holds (dequantized)."""
+        held = _held(k, v)
+        return [(q, held), (q, held)]
+
+    def _expected(self, oracles, q, k, v, position):
+        return sum(
+            oracle.step(layer_q, None, None, position, layer, held=held)
+            for (oracle, layer), (layer_q, held) in zip(
+                oracles, self._layer_inputs(q, k, v, position)
+            )
+        )
+
     def _lowered(self, manifest, head_dim=HEAD_DIM):
         q, k, v, position = _inputs(0, self.MAX_WRITE, head_dim)
         t = torch.export.Dim("t", min=1, max=self.MAX_WRITE)
+        args = self._module_args(q, k, v, position)
         program = torch.export.export(
-            _FlatAndRing(),
-            (q, k, v, position.reshape(-1, 1)),
-            dynamic_shapes=({2: t}, {2: t}, {2: t}, {0: t}),
+            self._module(head_dim),
+            args,
+            dynamic_shapes=(*({self.TOKEN_DIM: t},) * 3, {0: t}),
             strict=False,
         )
         edge = to_edge(
-            program, compile_config=EdgeCompileConfig(_check_ir_validity=False)
+            program,
+            compile_config=EdgeCompileConfig(
+                _check_ir_validity=False, preserve_ops=_PRESERVED
+            ),
         ).exported_program()
         parsed = parse_offgraph_kv_manifest(json.dumps(manifest).encode())
         lowered = LowerOffGraphKVPass(parsed)(edge)
@@ -678,8 +787,8 @@ class LowerOffGraphKVNVFP4PassTest(unittest.TestCase):
         self.addCleanup(ring.close)
         for start, length in ((0, 8), (8, 1), (9, 1), (10, 6)):
             q, k, v, position = _inputs(start, length, self.HEAD_DIM)
-            out = module(q, k, v, position.reshape(-1, 1))
-            expected = flat.step(q, k, v, position) + ring.step(q, k, v, position)
+            out = module(*self._module_args(q, k, v, position))
+            expected = self._expected(((flat, 0), (ring, 0)), q, k, v, position)
             self.assertLess(_max_abs_diff(out, expected), 3e-2)
 
     def test_lowered_cell_program_matches_the_neutral_op(self) -> None:
@@ -692,9 +801,7 @@ class LowerOffGraphKVNVFP4PassTest(unittest.TestCase):
         for groups in _INTERLEAVED:
             seq_ids, q, k, v, position = _batch(groups, self.HEAD_DIM)
             oracle.cache.declare_step(seq_ids)
-            expected = oracle.step(q, k, v, position, 0) + oracle.step(
-                q, k, v, position, 1
-            )
+            expected = self._expected(((oracle, 0), (oracle, 1)), q, k, v, position)
             plan = oracle.cache._plan
             width, read_len = plan.cells.numel(), plan.base.shape[-1]
             runtime[OFFGRAPH_KV_CELLS_FQN][:width] = plan.cells.to("cuda")
@@ -703,7 +810,7 @@ class LowerOffGraphKVNVFP4PassTest(unittest.TestCase):
                 mask = runtime[offgraph_kv_mask_fqn(window)]
                 mask.zero_()
                 mask[0, 0, :width, :read_len] = plan.mask_for(window).to("cuda")
-            out = module(q, k, v, position.reshape(-1, 1))
+            out = module(*self._module_args(q, k, v, position))
             self.assertLess(_max_abs_diff(out, expected), 3e-2)
 
     def test_lowered_batched_sequence_program_matches_the_neutral_op(self) -> None:
@@ -732,16 +839,117 @@ class LowerOffGraphKVNVFP4PassTest(unittest.TestCase):
         for groups in _SEQUENCES:
             seq_ids, q, k, v, position = _batch(groups, self.HEAD_DIM)
             oracle.cache.declare_step(seq_ids)
-            expected = oracle.step(q, k, v, position, 0) + oracle.step(
-                q, k, v, position, 1
-            )
+            expected = self._expected(((oracle, 0), (oracle, 1)), q, k, v, position)
             seq_cols, seq_info, _ = _plan(
                 seq_ids, position, self.MAX_WRITE, max_segments, MAX_SEQS
             )
             runtime[OFFGRAPH_KV_SEQ_COLS_FQN].copy_(seq_cols)
             runtime[OFFGRAPH_KV_SEQ_INFO_FQN].copy_(seq_info)
-            out = module(q, k, v, position.reshape(-1, 1))
+            out = module(*self._module_args(q, k, v, position))
             self.assertLess(_max_abs_diff(out, expected), 3e-2)
+
+
+def _rotate(x, cos, sin):
+    """rotate_interleaved of examples/models/muse-glimmer/model/model.py."""
+    xc = x.float()
+    x1, x2 = xc[..., 0::2], xc[..., 1::2]
+    rotated = torch.stack([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
+    return rotated.flatten(-2).to(x.dtype)
+
+
+def _angles(position, inv_freq):
+    freqs = torch.outer(position.float(), inv_freq)
+    return torch.cos(freqs)[None, None], torch.sin(freqs)[None, None]
+
+
+class _NormRopeAttention(torch.nn.Module):
+    """Muse Glimmer's off-graph attention (``_offgraph_attention_forward``)
+    from the [B, T, H, D] projections on: QK-norm, then RoPE on the flat
+    layer and none (NoPE) on the ring layer."""
+
+    def __init__(self, head_dim: int):
+        super().__init__()
+        self.register_buffer("inv_freq", _inv_freq(head_dim))
+
+    def forward(self, q, k, v, position):
+        q, k = (F.rms_norm(t, (t.shape[-1],), None, EPS) for t in (q, k))
+        q, k, v = (t.transpose(1, 2) for t in (q, k, v))
+        cos, sin = _angles(position, self.inv_freq)
+        pos = position.reshape(-1, 1)
+        flat = torch.ops.kvcache.update_and_attend(
+            _rotate(q, cos, sin), _rotate(k, cos, sin), v, pos, 0, SCALE, q.dtype
+        )
+        ring = torch.ops.kvcache.update_and_attend(q, k, v, pos, 1, SCALE, q.dtype)
+        return flat + ring
+
+
+# What the CUDA partitioner keeps whole in the edge program.
+_PRESERVED = [
+    torch.ops.aten.rms_norm.default,
+    torch.ops.aten.outer.default,
+    torch.ops.aten.stack.default,
+]
+
+
+class LowerOffGraphKVNVFP4FusedStoreTest(LowerOffGraphKVNVFP4PassTest):
+    """The same lowered steps, with K's norm and RoPE in the graph: the NVFP4
+    store takes them over and reads the [B, T, H, D] K/V directly."""
+
+    TOKEN_DIM = 1
+
+    def _module(self, head_dim):
+        return _NormRopeAttention(head_dim)
+
+    def _module_args(self, q, k, v, position):
+        return q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), position
+
+    def _layer_inputs(self, q, k, v, position):
+        inv_freq = _inv_freq(self.HEAD_DIM)
+        q = F.rms_norm(q, (q.shape[-1],), None, EPS)
+        return [
+            (
+                _rotate(q, *_angles(position, inv_freq)),
+                _held(k, v, position, inv_freq, EPS),
+            ),
+            (q, _held(k, v, position, None, EPS)),
+        ]
+
+    def test_store_takes_over_k_norm_and_rope(self) -> None:
+        manifests = (
+            self.manifest(),
+            self.manifest("cell"),
+            self.manifest(
+                "batched-sequence",
+                max_seqs=MAX_SEQS,
+                max_segments=batched_sequence_max_segments(MAX_SEQS),
+            ),
+        )
+        for manifest in manifests:
+            lowered, _ = self._lowered(manifest)
+            targets = [n.target for n in lowered.graph.nodes if n.op == "call_function"]
+            name = manifest["layout"]
+            # Only Q's norm and RoPE are left; nothing transposes K or V.
+            self.assertEqual(
+                targets.count(exir_ops.edge.aten.rms_norm.default), 1, name
+            )
+            self.assertEqual(targets.count(exir_ops.edge.aten.stack.default), 1, name)
+            self.assertEqual(
+                targets.count(exir_ops.edge.aten.permute_copy.default), 1, name
+            )
+            stores = [
+                n
+                for n in lowered.graph.nodes
+                if n.target is triton_kernel_wrapper_functional
+            ]
+            self.assertEqual(len(stores), 2, name)
+            launches = [n.kwargs["kwargs"] for n in stores]
+            self.assertEqual([a["HAS_ROPE"] for a in launches], [True, False], name)
+            self.assertEqual([a["eps"] for a in launches], [EPS, EPS], name)
+            self.assertEqual(launches[0]["INVF_ptr"].name, "b_inv_freq", name)
+            # The module's own inputs, through views of the traced step.
+            for launch in launches:
+                self.assertEqual(launch["K_ptr"].args[0].name, "k", name)
+                self.assertEqual(launch["V_ptr"].args[0].name, "v", name)
 
 
 class _CellAttention(torch.nn.Module):
@@ -763,28 +971,38 @@ class OffGraphKVNVFP4CompileTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         _skip_if_no_cuda()
 
-    def _assert_lowers(self, **layout) -> None:
+    def _assert_lowers(self, fused=False, **layout) -> None:
         import torch._inductor.config as inductor_config
 
+        layers = [{"layer_id": 0, "policy": "flat"}]
+        module, token_dim = _CellAttention(), 2
+        if fused:
+            layers.append({"layer_id": 1, "policy": "ring", "window": 16})
+            module, token_dim = _NormRopeAttention(128), 1
         manifest = json.dumps(
             {
                 "version": 1,
                 "kv_dtype": "nvfp4",
                 "maximum_capacity": self.MAX_CELLS,
                 "max_write": self.MAX_WRITE,
-                "layers": [{"layer_id": 0, "policy": "flat"}],
+                "layers": layers,
                 **layout,
             }
         ).encode()
+
+        def args(length):
+            q, k, v, position = _inputs(0, length, 128)
+            if fused:
+                return q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), position
+            return q, k, v, position
+
         t = torch.export.Dim("t", min=2, max=self.MAX_WRITE)
         programs = {
-            "decode": torch.export.export(
-                _CellAttention(), _inputs(0, 1, 128), strict=True
-            ),
+            "decode": torch.export.export(module, args(1), strict=True),
             "prefill": torch.export.export(
-                _CellAttention(),
-                _inputs(0, 8, 128),
-                dynamic_shapes=({2: t}, {2: t}, {2: t}, {0: t}),
+                module,
+                args(8),
+                dynamic_shapes=(*({token_dim: t},) * 3, {0: t}),
                 strict=True,
             ),
         }
@@ -815,6 +1033,15 @@ class OffGraphKVNVFP4CompileTest(unittest.TestCase):
 
     def test_batched_sequence_layout_lowers(self) -> None:
         self._assert_lowers(
+            layout="batched-sequence",
+            max_seqs=MAX_SEQS,
+            max_segments=batched_sequence_max_segments(MAX_SEQS),
+        )
+
+    def test_store_with_k_norm_and_rope_lowers(self) -> None:
+        self._assert_lowers(fused=True, layout="cell", max_cells=self.MAX_CELLS)
+        self._assert_lowers(
+            fused=True,
             layout="batched-sequence",
             max_seqs=MAX_SEQS,
             max_segments=batched_sequence_max_segments(MAX_SEQS),
