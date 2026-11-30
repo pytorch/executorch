@@ -13,7 +13,6 @@ import pytest
 import torch
 from executorch.backends.espressif.lowering import get_operator_library_report
 from executorch.backends.espressif.scratch import get_scratch_queries
-from executorch.backends.espressif.target import EspKernelMode, EspTarget
 from executorch.backends.espressif.test.tester import EspTester
 from executorch.examples.models.mlperf_tiny.deep_autoencoder import DeepAutoEncoderModel
 from executorch.examples.models.mlperf_tiny.ds_cnn import DSCNNKWSModel
@@ -36,6 +35,8 @@ class ModelCase:
     portable_ops: dict[str, int]
     quantization_ops: dict[str, int]
     layout_ops: dict[str, int]
+    qtol: int = 0
+    atol: float = 1e-3
 
 
 test_cases = {
@@ -129,18 +130,17 @@ test_cases = {
 def model_case(request):
     name = request.param
     case = test_cases[name]
-    if (
-        _ESP.quantized_conv2d_int8.default in case.ops_after_transforms
-        and get_scratch_queries(EspTarget.ESP32S3, EspKernelMode.OPTIMIZED) is None
-    ):
-        pytest.skip("Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON")
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(0)
         wrapper = case.model_factory()
         model = wrapper.get_eager_model()
         inputs = wrapper.get_example_inputs()
         calibration = [wrapper.get_example_inputs() for _ in range(4)]
-    return name, case, EspTester(model, inputs, calibration)
+    tester = EspTester(model, inputs, calibration)
+    assert (
+        get_scratch_queries(tester.target, tester.kernel_mode) is not None
+    ), "Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON"
+    return name, case, tester
 
 
 @torch.no_grad()
@@ -149,8 +149,8 @@ def test_dialect_mlperf_tiny(model_case):
     tester.test_dialect(
         case.ops_before_transforms,
         case.ops_after_transforms,
-        qtol=1 if name == "deep_autoencoder" else 0,
-        atol=0 if name == "deep_autoencoder" else 1e-3,
+        qtol=case.qtol,
+        atol=case.atol,
         rtol=torch.finfo(torch.float32).eps,
     )
     edge = tester.get_artifact()
@@ -182,7 +182,7 @@ def test_dialect_mlperf_tiny(model_case):
 
 @pytest.mark.skipif(
     not os.environ.get("ESPRESSIF_BUILD_DIR"),
-    reason="Set ESPRESSIF_BUILD_DIR to the ESP32-S3 build directory",
+    reason="Set ESPRESSIF_BUILD_DIR to the ESP32 build directory",
 )
 @torch.no_grad()
 def test_implementation_mlperf_tiny(model_case, pytestconfig):
