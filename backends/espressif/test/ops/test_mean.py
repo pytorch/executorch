@@ -182,7 +182,7 @@ def test_mean_uses_independent_qparams():
         ("left_shift_overflow", 1, 1e-8, 35, False),
         ("float_rounding_limit", 1, 1, 2**23 + 1, False),
         ("reciprocal_overflow", 1e-38, 1e-39, 35, False),
-        ("float_accumulation_overflow", 1e38, 1e38, 2, False),
+        ("float_accumulation_overflow", 1e36, 1e36, 2, False),
     ],
 )
 def test_mean_arithmetic_bounds(case, input_scale, output_scale, count, supported):
