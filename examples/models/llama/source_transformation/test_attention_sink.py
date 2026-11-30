@@ -39,7 +39,9 @@ class EnableAttentionSinkTest(unittest.TestCase):
         model.rope = Rope(params)
         model.attention = AttentionMHA(params, 0, model.rope)
         model.double()
-        enable_attention_sink(model, params, sink_size=0, window_size=8)
+        enable_attention_sink(
+            model, params, sink_size=0, window_size=8, max_seq_len=chunk_size
+        )
 
         cache = model.attention.kv_cache
         self.assertIsInstance(cache, RingKVCache)
@@ -433,7 +435,10 @@ class KVCacheWithAttentionSinkTest(unittest.TestCase):
             max_seq_len=64,
         )
         rope = RopeWithAttentionSink(
-            params=params, window_size=window_size, sink_size=0
+            params=params,
+            window_size=window_size,
+            sink_size=0,
+            max_seq_len=params.max_seq_len,
         )
         cache = KVCacheWithAttentionSink(
             n_heads=params.n_heads,
@@ -500,6 +505,9 @@ class AttentionSinkE2ETest(unittest.TestCase):
             params=args,
             sink_size=sink_size,
             window_size=window_size,
+            max_seq_len=(
+                args.max_context_len if args.max_seq_len is None else args.max_seq_len
+            ),
         )
 
         if use_custom_sdpa:

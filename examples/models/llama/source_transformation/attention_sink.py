@@ -73,20 +73,18 @@ class RopeWithAttentionSink(Rope):
         params: ModelArgs,
         window_size: int,
         sink_size: int,
+        *,
+        max_seq_len: Optional[int] = None,
     ):
         super().__init__(params)
         self.window_size = window_size
         self.sink_size = sink_size
-        max_seq_len = (
-            params.max_context_len
-            if getattr(params, "max_seq_len", None) is None
-            else int(params.max_seq_len)
-        )
-        cache_size = _get_attention_sink_cache_size(
-            params.max_context_len,
-            window_size,
-            sink_size,
-            max_seq_len,
+        cache_size = (
+            sink_size + window_size * 2
+            if max_seq_len is None
+            else _get_attention_sink_cache_size(
+                params.max_context_len, window_size, sink_size, max_seq_len
+            )
         )
         self.ring_size = cache_size - sink_size
         if self.freqs_cos.size(0) < cache_size:
@@ -236,6 +234,7 @@ class KVCacheWithAttentionSink(KVCache):
     the first sink_size tokens fixed. This avoids dynamic shape operations.
 
     Cache layout: [fixed sink tokens] [ring buffer for one window + one chunk]
+    Without sizing overrides the ring retains the legacy 2x window capacity.
     """
 
     def __init__(
@@ -246,11 +245,16 @@ class KVCacheWithAttentionSink(KVCache):
         rope: RopeWithAttentionSink,
         window_size: int,
         sink_size: int,
-        max_context_length: int,
-        max_seq_len: Optional[int] = None,
         max_batch_size: int = 1,
         dtype=torch.float32,
+        *,
+        max_context_length: Optional[int] = None,
+        max_seq_len: Optional[int] = None,
     ):
+        if max_context_length is None:
+            max_context_length = sink_size + window_size * 2
+            if max_seq_len is None:
+                max_seq_len = window_size
         self.full_context_length = max_context_length
         self.max_seq_len = (
             max_context_length if max_seq_len is None else int(max_seq_len)
@@ -365,7 +369,7 @@ def _replace_attention(
     rope_with_attention_sink: RopeWithAttentionSink,
     sink_size: int,
     window_size: int,
-    max_seq_len: Optional[int],
+    max_seq_len: Optional[int] = None,
 ):
     for _, child_module in module._modules.items():
         if len(list(child_module.children())) > 0:  # pyre-ignore [16]
@@ -400,7 +404,9 @@ def _replace_attention(
                     max_batch_size=kv_cache.max_batch_size,
                     window_size=window_size,
                     sink_size=sink_size,
-                    max_context_length=kv_cache.max_context_length,
+                    max_context_length=(
+                        kv_cache.max_context_length if max_seq_len is not None else None
+                    ),
                     max_seq_len=max_seq_len,
                     dtype=kv_cache.k_cache.dtype,
                 )
@@ -413,6 +419,8 @@ def enable_attention_sink(
     params: ModelArgs,
     sink_size: int,
     window_size: int,
+    *,
+    max_seq_len: Optional[int] = None,
 ) -> torch.nn.Module:
     """
     Transform the model to be able to run inference with Attention Sink.
@@ -424,8 +432,8 @@ def enable_attention_sink(
         params=params,
         window_size=window_size,
         sink_size=sink_size,
+        max_seq_len=max_seq_len,
     )
-    max_seq_len = getattr(params, "max_seq_len", None)
     _replace_rope(module, rope_with_attention_sink)
     _replace_attention(
         module=module,

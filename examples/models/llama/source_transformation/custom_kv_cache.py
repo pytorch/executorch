@@ -818,7 +818,7 @@ class QuantizedRingKVCache(QuantizedKVCache):
         cls,
         kv_cache,
         sliding_window_size,
-        max_seq_len,
+        max_seq_len=None,
     ):
         assert isinstance(
             kv_cache, QuantizedKVCache
@@ -826,13 +826,13 @@ class QuantizedRingKVCache(QuantizedKVCache):
         max_batch_size, max_context_length, n_heads, head_dim = kv_cache.k_cache.shape
         return cls(
             max_batch_size,
-            max_context_length,
+            sliding_window_size if max_seq_len is None else max_context_length,
             n_heads,
             head_dim,
             kv_cache.cache_type,
             kv_cache.use_custom_update_cache_op,
             kv_cache.return_float_values,
-            window_size=sliding_window_size,
+            window_size=None if max_seq_len is None else sliding_window_size,
             max_seq_len=max_seq_len,
         )
 
@@ -844,24 +844,30 @@ class CustomKVCacheWithAttentionSink(CustomKVCache):
     Uses the custom update_cache_with_indices op for performance while
     supporting sink tokens (fixed slots) + ring buffer (sliding window).
     Modeled after CustomRingKVCache but with CachePositionsManagerWithSink.
+    Omitting the optional sizing keywords preserves the legacy 2x window.
     """
 
     def __init__(
         self,
         max_batch_size,
-        max_context_length,
         n_heads,
         head_dim,
         window_size,
         sink_size,
-        max_seq_len=None,
         dtype=torch.float32,
+        *,
+        max_context_length: Optional[int] = None,
+        max_seq_len: Optional[int] = None,
     ):
         from executorch.examples.models.llama.source_transformation.attention_sink import (
             _get_attention_sink_cache_size,
             CachePositionsManagerWithSink,
         )
 
+        if max_context_length is None:
+            max_context_length = sink_size + window_size * 2
+            if max_seq_len is None:
+                max_seq_len = window_size
         self.full_context_length = max_context_length
         self.max_seq_len = (
             max_context_length if max_seq_len is None else int(max_seq_len)
@@ -920,16 +926,16 @@ class CustomKVCacheWithAttentionSink(CustomKVCache):
     @classmethod
     def from_kv_cache_with_attention_sink(cls, kv_cache):
         """Create from an existing KVCacheWithAttentionSink."""
-        max_batch_size, n_heads, _, head_dim = kv_cache.k_cache.shape
+        max_batch_size, n_heads, cache_size, head_dim = kv_cache.k_cache.shape
         return cls(
             max_batch_size,
-            kv_cache.full_context_length,
             n_heads,
             head_dim,
             kv_cache.window_size,
             kv_cache.sink_size,
-            max_seq_len=kv_cache.max_seq_len,
             dtype=kv_cache.k_cache.dtype,
+            max_context_length=cache_size,
+            max_seq_len=cache_size - kv_cache.sink_size - kv_cache.window_size,
         )
 
 
@@ -995,23 +1001,23 @@ class CustomRingKVCache(CustomKVCache):
         cls,
         kv_cache,
         sliding_window_size,
-        max_seq_len,
+        max_seq_len=None,
     ):
         # CustomKVCache storage is [B, S, H, D].
         max_batch_size, max_context_length, n_heads, head_dim = kv_cache.k_cache.shape
         return cls(
             max_batch_size,
-            max_context_length,
+            sliding_window_size if max_seq_len is None else max_context_length,
             n_heads,
             head_dim,
             dtype=kv_cache.k_cache.dtype,
-            window_size=sliding_window_size,
+            window_size=None if max_seq_len is None else sliding_window_size,
             max_seq_len=max_seq_len,
         )
 
 
 def _replace_kv_cache_with_ring_kv_cache(
-    attention, layer_size: int, max_seq_len: Optional[int]
+    attention, layer_size: int, max_seq_len: Optional[int] = None
 ):
     sliding_window_size = layer_size
     assert (
@@ -1021,12 +1027,12 @@ def _replace_kv_cache_with_ring_kv_cache(
     if isinstance(kv_cache, KVCache):
         attention.kv_cache = RingKVCache(
             kv_cache.max_batch_size,
-            kv_cache.max_context_length,
+            sliding_window_size if max_seq_len is None else kv_cache.max_context_length,
             kv_cache.n_heads,
             kv_cache.head_dim,
             kv_cache.enable_dynamic_shape,
             kv_cache.k_cache.dtype,
-            window_size=sliding_window_size,
+            window_size=None if max_seq_len is None else sliding_window_size,
             max_seq_len=max_seq_len,
         )
     elif isinstance(kv_cache, CustomKVCache):
@@ -1075,7 +1081,8 @@ def replace_kv_cache_with_ring_kv_cache(
             full_context_length if max_seq_len is None else max_seq_len
         )
         if (
-            not logged_full_context_cache
+            max_seq_len is not None
+            and not logged_full_context_cache
             and sliding_window_size + effective_max_seq_len >= full_context_length
         ):
             logging.info(
