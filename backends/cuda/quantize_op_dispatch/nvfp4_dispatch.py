@@ -17,13 +17,13 @@ is compiled into the program:
   required).
 * ``ET_CUDA_NVFP4_PREFILL_OUTPUT``: ``input`` (default) keeps the activation
   dtype; ``fp32`` returns FP32 from prefill linears (M not statically <= 4).
-* ``ET_CUDA_NVFP4_PREFILL_IMPL``: for M not statically <= 64, ``auto``
+* ``ET_CUDA_NVFP4_PREFILL_IMPL``: for M not statically <= 128, ``auto``
   (default) uses the fused kernels with native FP4 (SM120+) and whole-weight
   dequant + matmul otherwise (including ROCm); ``kernel`` / ``dequant`` force
   one for any M not statically <= 4. ``w4a4`` and the FP32 prefill output
   policy always take the fused kernels. The choice is made per linear at
   export, from that linear's M bound (so one method can mix both: a dynamic
-  method's LM head over at most 64 selected rows stays fused), and ``auto``
+  method's LM head over at most 128 selected rows stays fused), and ``auto``
   assumes a dynamic-M method is exported with its largest
   M as the example, as the Muse Glimmer and Gemma 4 prefill methods are: the
   fused kernels are tuned at the example M, so short prompts run a large-M
@@ -33,13 +33,12 @@ is compiled into the program:
   without that measurement. The variable applies to every method traced in
   the process; set ``kernel`` to keep the fused kernels for all of them.
 * ``ET_CUDA_NVFP4_SMALL_M``: ``1`` (default) routes ``auto``/``w4a16`` linears
-  whose M is in 2..16 (static, or dynamic with an upper bound <= 16), and
-  ``w4a8`` ones with M in 5..16, to the small-M bucket ops, which time a rows
-  GEMV, W4A16 and (``auto`` with native FP4) W4A4; with native FP4, ``auto``
-  and ``w4a16`` M <= 4 keep the decode GEMVs (``nvfp4_auto_decode`` /
-  ``nvfp4_gemv``), and the FP32 prefill output policy and an explicit
-  ``ET_CUDA_NVFP4_PREFILL_IMPL=dequant`` keep M 5..16 off them. ``0`` keeps
-  the decode and prefill paths.
+  whose M is in 2..64 (static, or dynamic with an upper bound <= 64), and
+  ``w4a8`` ones with M in 5..64, to the small-M bucket ops, which time a rows
+  GEMV, W4A16 and (``auto`` with native FP4) W4A4; with native FP4, M above
+  16 keeps the prefill kernels, and the FP32 prefill output policy and an
+  explicit ``ET_CUDA_NVFP4_PREFILL_IMPL=dequant`` keep M 5..64 off them.
+  ``0`` keeps the decode and prefill paths.
 * ``ET_CUDA_NVFP4_MXFP8_EMULATE``: ``0`` (default) or ``1``; see below.
 
 Weights whose ``act_dtype`` is ``mxfp8`` or ``bf16`` never take FP4
@@ -48,8 +47,9 @@ the FP32 prefill output policy (outputs keep the activation dtype; FP32
 activations under that policy run in BF16). Decode runs the W4A16 GEMV;
 ``mxfp8`` weights run the W4A8 GEMV under ``w4a8``, and under ``auto`` without
 native FP4 time the two (W4A16 only with ``ET_CUDA_NVFP4_MXFP8_EMULATE=1``).
-M 2..16 take the small-M buckets weight-only, except decode-size M where the
-decode GEMVs serve it (with native FP4, and for ``mxfp8`` under ``w4a8``).
+M 2..64 take the small-M buckets weight-only, except decode-size ``mxfp8``
+under ``w4a8`` (its W4A8 GEMV) and M above 16 with native FP4 (or, for
+``mxfp8``, with ``ET_CUDA_NVFP4_MXFP8_EMULATE=1``).
 Other prefill of ``mxfp8`` weights with K % 32 == 0, unless
 ``ET_CUDA_NVFP4_ACT=w4a16`` or ``ET_CUDA_NVFP4_PREFILL_IMPL=dequant``, runs
 MXFP8 x MXFP8 (``nvfp4_mxfp8``) with native FP4 conversion; without it, BF16
@@ -288,9 +288,10 @@ def _dequant_prefill(flat, mode, output_dtype, impl):
 
     auto (default): only without native FP4 (SM120+) and for M not statically
     <= ``NVFP4_FUSED_PREFILL_MAX_ROWS``, where the dense matmul beats in-register
-    dequant for dynamic M (measured; static M above it was not); smaller M
-    keep the fused kernels, which read the packed weight once. Decided per
-    linear at export, from its M's upper bound.
+    dequant (A100, Muse Glimmer's linears: the fused kernel is about 1.2x
+    faster at a static M of 128, dequant + matmul 1.3-2x faster at 256 and
+    512); smaller M keep the fused kernels, which read the packed weight once.
+    Decided per linear at export, from its M's upper bound.
     """
     rows = flat.shape[0]
     if (
@@ -330,7 +331,7 @@ def nvfp4_gated_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     with native FP4 and BF16 (or FP32 under the FP32 prefill policy)
     activations, outside ``w4a16``/``w4a8``, it
     runs the fused kernels (in ``auto`` only for M not statically <=
-    ``NVFP4_DECODE_MAX_ROWS``, whose decode kernels ``F.linear`` times) unless
+    ``NVFP4_DECODE_MAX_ROWS``, which ``F.linear`` serves) unless
     ``F.linear`` would take dequant + matmul; otherwise it is ``F.linear``
     (NVFP4 dispatch) followed by SiLU-gating.
 
@@ -433,22 +434,29 @@ def _small_m_enabled():
     return small_m == "1"
 
 
+_NATIVE_SMALL_M_MAX_ROWS = 16
+
+
 def _small_m_op(flat, w, mode, output_dtype, impl, enabled):
     """The small-M bucket op and its arguments for this linear, or None.
 
-    ``auto``/``w4a16`` take the buckets for M in 2..16, and ``w4a8`` for M
+    ``auto``/``w4a16`` take the buckets for M in 2..64, and ``w4a8`` for M
     above decode size (its W4A8 GEMV serves decode); only ``auto`` may time
     FP4 activations, and only it passes the static activation scale. With
-    native FP4, decode-size ``auto``/``w4a16`` keep ``nvfp4_auto_decode`` /
-    ``nvfp4_gemv`` (equal or faster than the buckets on an RTX 5090 at
-    M = 2..4).
+    native FP4, M above 16 keeps the native prefill kernels (fused W4A4,
+    MXFP8), which match or beat the 32- and 64-row buckets there except for
+    tiny N. Without native FP4 those buckets replace the FP32-decode W4A16
+    tile (A100, Muse Glimmer linears at M = 32 / 64: 1.5x).
     """
     rows = flat.shape[0]
     small = statically_known_true(rows <= NVFP4_DECODE_MAX_ROWS)
-    native_decode = small and mode in ("auto", "w4a16") and _has_native_fp4()
+    native = _has_native_fp4()
+    native_prefill = native and not statically_known_true(
+        rows <= _NATIVE_SMALL_M_MAX_ROWS
+    )
     if (
         not enabled
-        or native_decode
+        or native_prefill
         or not (mode in ("auto", "w4a16") or (mode == "w4a8" and not small))
         or output_dtype is not None
         or statically_known_true(rows <= 1)
@@ -459,7 +467,7 @@ def _small_m_op(flat, w, mode, output_dtype, impl, enabled):
         NVFP4_SMALL_M_GEMM,
     )
 
-    fp4 = mode == "auto" and _has_native_fp4()
+    fp4 = mode == "auto" and native
     op_args = (
         flat,
         w.qdata,
@@ -492,7 +500,15 @@ def _bf16_act_linear(flat, w, mode, impl, use_small_m):
     # The buckets run these weights weight-only: as under w4a16, or for
     # mxfp8 under w4a8 above decode size (its W4A8 GEMV serves decode).
     small_m_mode = "w4a8" if mxfp8 and mode == "w4a8" else "w4a16"
-    small_m = _small_m_op(flat, w, small_m_mode, None, impl, use_small_m)
+    # The emulation follows SM120, where M above 16 keeps the MXFP8 kernel.
+    emulated_prefill = (
+        mxfp8
+        and emulate == "1"
+        and not statically_known_true(flat.shape[0] <= _NATIVE_SMALL_M_MAX_ROWS)
+    )
+    small_m = _small_m_op(
+        flat, w, small_m_mode, None, impl, use_small_m and not emulated_prefill
+    )
     if small_m is not None:
         op, op_args = small_m
         return op(*op_args)

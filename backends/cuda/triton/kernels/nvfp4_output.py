@@ -14,7 +14,7 @@ NVFP4_DECODE_MAX_ROWS = 4
 # without native FP4 and with input-dtype output, a prefill M statically <= this
 # (inclusive) keeps the fused W4A16 kernel; any other M (including a dynamic M
 # with a larger upper bound) takes whole-weight dequant + matmul.
-NVFP4_FUSED_PREFILL_MAX_ROWS = 64
+NVFP4_FUSED_PREFILL_MAX_ROWS = 128
 
 
 @torch._dynamo.assume_constant_result

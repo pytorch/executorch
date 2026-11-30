@@ -69,7 +69,8 @@ def cold_pick_cache(monkeypatch):
         ("w4a8", 1, None, False),
         ("auto", 1, None, False),
         ("auto", 16, 64, False),
-        # Small-M bucket ops: static M 2..16 and a dynamic M bounded by 16.
+        # Small-M bucket ops: static M 2..16 and a dynamic M bounded by 16
+        # (and by 64 without native FP4).
         ("w4a16", 8, None, False),
         ("auto", 4, None, False),
         ("auto", 8, None, False),
@@ -131,15 +132,15 @@ def test_packed_linear_pte(mode, m, dynamic, fp32, monkeypatch):  # noqa: C901
     )
     rows = dynamic or m
     bucketed = mode in ("auto", "w4a16") or (mode == "w4a8" and rows > 4)
-    bucketed &= not fp32 and m > 1 and rows <= 16
-    # With native FP4, decode-size auto keeps nvfp4_auto_decode.
-    bucketed &= not (rows <= 4 and _has_native_fp4())
+    bucketed &= not fp32 and m > 1 and rows <= 64
+    # With native FP4, M above 16 keeps the prefill kernels.
+    bucketed &= not (rows > 16 and _has_native_fp4())
     small_m_picks = [
         pick
         for pick in observed_picks
         if pick.function.endswith("nvfp4_small_m_gemm._launch_impl")
     ]
-    assert bool(small_m_picks) == bucketed, "small-M bucket op lowered iff M 2..16"
+    assert bool(small_m_picks) == bucketed, "small-M bucket op lowered iff M 2..64"
     if mode == "auto":
         picks = [pick for pick in observed_picks if pick.param == "mode_split"]
         assert (

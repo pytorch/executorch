@@ -331,22 +331,19 @@ class TestDispatchDecisions(CleanEnv):
     def test_mxfp8_never_w4a4(self):
         expected = {
             True: {1: "nvfp4_gemv", 64: "nvfp4_mxfp8", 4096: "nvfp4_mxfp8"},
-            # Static M <= 64 keeps the fused W4A16 kernel, like fp4 weights.
-            False: {1: "nvfp4_auto_decode", 64: "nvfp4_w4a16", 4096: "dequant"},
+            False: {1: "nvfp4_auto_decode", 4096: "dequant"},
         }
         for native in (True, False):
             for m in (1, 2, 3, 4, 5, 8, 9, 16, 17, 64, 4096):
                 calls = self._calls("mxfp8", m, native)
                 self.assertEqual(len(calls), 1, (native, m, calls))
                 self.assertFalse(is_w4a4_op(calls[0], native), (native, m, calls))
-                # With native FP4 the W4A16 GEMV keeps decode-size M.
-                if (5 if native else 2) <= m <= 16:
-                    bucket = next(b for b in (2, 4, 8, 16) if m <= b)
+                # With native FP4, MXFP8 keeps M above 16.
+                if 2 <= m <= (16 if native else 64):
+                    bucket = next(b for b in (2, 4, 8, 16, 32, 64) if m <= b)
                     self.assertEqual(
                         calls[0], f"nvfp4_small_m_gemm_m{bucket}:weight_only"
                     )
-                elif native and m <= 4:
-                    self.assertEqual(calls[0], "nvfp4_gemv", m)
                 elif m in expected[native]:
                     self.assertEqual(calls[0], expected[native][m], (native, m))
             calls = self._calls("mxfp8", 64, native, dynamic=True)
@@ -359,7 +356,7 @@ class TestDispatchDecisions(CleanEnv):
             for m, kernel in (
                 (1, "nvfp4_gemv"),
                 (8, "nvfp4_small_m_gemm_m8:weight_only"),
-                (64, "nvfp4_w4a16"),
+                (64, "nvfp4_w4a16" if native else "nvfp4_small_m_gemm_m64:weight_only"),
                 (4096, "nvfp4_w4a16" if native else "dequant"),
             ):
                 self.assertEqual(self._calls("bf16", m, native), [kernel], (native, m))
@@ -411,12 +408,20 @@ class TestDispatchDecisions(CleanEnv):
                 "nvfp4_mxfp8",
             ),
             ("mxfp8", 8, True, {"ET_CUDA_NVFP4_SMALL_M": "0"}, "nvfp4_mxfp8"),
+            # The emulation follows SM120 above 16 rows, not the buckets.
             (
                 "mxfp8",
                 64,
                 False,
                 {"ET_CUDA_NVFP4_MXFP8_EMULATE": "1"},
                 "mxfp8_emulated",
+            ),
+            (
+                "mxfp8",
+                8,
+                False,
+                {"ET_CUDA_NVFP4_MXFP8_EMULATE": "1"},
+                "nvfp4_small_m_gemm_m8:weight_only",
             ),
             # The emulation reproduces SM120 decode too: the W4A16 GEMV.
             ("mxfp8", 1, False, {"ET_CUDA_NVFP4_MXFP8_EMULATE": "1"}, "nvfp4_gemv"),
@@ -438,7 +443,7 @@ class TestDispatchDecisions(CleanEnv):
         # dense FP32 fallback.
         fp32 = {"ET_CUDA_NVFP4_PREFILL_OUTPUT": "fp32"}
         self.assertEqual(
-            self._calls("bf16", 64, False, env=fp32, dtype=torch.float32),
+            self._calls("bf16", 4096, True, env=fp32, dtype=torch.float32),
             ["nvfp4_w4a16"],
         )
         self.assertEqual(
@@ -459,6 +464,15 @@ class TestDispatchDecisions(CleanEnv):
         with mock.patch.object(torch.version, "hip", "6.0"):
             with self.assertRaisesRegex(RuntimeError, "NVIDIA GPU"):
                 self._calls("mxfp8", 1, False, env={"ET_CUDA_NVFP4_ACT": "w4a8"})
+
+    def test_rocm_takes_the_small_m_buckets(self):
+        # Their W4A16 tile decodes without PTX there.
+        with mock.patch.object(torch.version, "hip", "6.0"):
+            for m, bucket in ((2, 2), (8, 8), (37, 64)):
+                self.assertEqual(
+                    self._calls("bf16", m, False),
+                    [f"nvfp4_small_m_gemm_m{bucket}:weight_only"],
+                )
 
     def test_mxfp8_partial_k32_group_takes_w4a16_policy(self):
         for native in (True, False):

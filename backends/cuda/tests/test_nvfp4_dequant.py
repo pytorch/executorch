@@ -120,9 +120,9 @@ def test_dequant_rejects_malformed_operands():
 @pytest.mark.parametrize(
     "env,native,rows,mode,fp32,expected",
     [
-        # auto: only without native FP4, and past the M <= 64 bucket.
-        (None, False, 65, "auto", False, True),
-        (None, False, 64, "auto", False, False),
+        # auto: only without native FP4, and past M = 128.
+        (None, False, 129, "auto", False, True),
+        (None, False, 128, "auto", False, False),
         (None, True, 65, "auto", False, False),
         ("kernel", False, 65, "auto", False, False),
         ("dequant", True, 5, "w4a16", False, True),

@@ -93,11 +93,12 @@ def record_calls(monkeypatch, module, names, calls):
 @pytest.mark.parametrize(
     "mode,native,rows,fp32,impl,expected",
     [
-        ("w4a16", False, 37, False, "auto", "nvfp4_w4a16"),
+        ("w4a16", True, 37, False, "auto", "nvfp4_w4a16"),
         ("w4a16", False, 1, False, "auto", "nvfp4_gemv"),
-        # Without native FP4, auto dequantizes only above the M <= 64 bucket.
-        ("auto", False, 37, False, "auto", "nvfp4_w4a16"),
-        ("auto", False, 65, False, "auto", "nvfp4_dequant"),
+        # Without native FP4, auto dequantizes only above 128 rows: the
+        # 64-row bucket (test_small_m_routing), then the fused W4A16 kernel.
+        ("auto", False, 129, False, "auto", "nvfp4_dequant"),
+        ("auto", False, 128, False, "auto", "nvfp4_w4a16"),
         ("auto", False, 65, False, "kernel", "nvfp4_w4a16"),
         ("w4a16", False, 37, False, "dequant", "nvfp4_dequant"),
         # The FP32 prefill policy and w4a4 keep the fused kernels.
@@ -108,7 +109,7 @@ def record_calls(monkeypatch, module, names, calls):
         ("w4a8", False, 1, False, "auto", "nvfp4_w4a8_gemv"),
         ("w4a8", True, 1, False, "auto", "nvfp4_w4a8_gemv"),
         ("w4a8", True, 37, True, "auto", "nvfp4_w4a16"),
-        ("w4a8", False, 65, False, "auto", "nvfp4_dequant"),
+        ("w4a8", False, 129, False, "auto", "nvfp4_dequant"),
         ("auto", True, 37, False, "auto", "nvfp4_auto_prefill"),
         ("auto", True, 65, False, "auto", "nvfp4_auto_prefill"),
         ("auto", True, 37, True, "auto", "nvfp4_auto_prefill"),
@@ -116,9 +117,9 @@ def record_calls(monkeypatch, module, names, calls):
         ("w4a4", True, 37, False, "auto", "nvfp4_w4a4"),
         ("w4a4", True, 1, True, "auto", "nvfp4_w4a4"),
         # A dynamic M is never statically small: prefill. Bounded by 64 it
-        # keeps the fused kernels without native FP4.
+        # keeps the fused kernels (without native FP4 the 64-row bucket).
         ("auto", True, ("dynamic", 64), True, "auto", "nvfp4_auto_prefill"),
-        ("w4a16", False, ("dynamic", 64), False, "auto", "nvfp4_w4a16"),
+        ("w4a16", True, ("dynamic", 64), False, "auto", "nvfp4_w4a16"),
         ("auto", False, ("dynamic", 4096), False, "auto", "nvfp4_dequant"),
     ],
 )
@@ -195,12 +196,19 @@ def test_linear_routing(mode, native, rows, fp32, impl, expected, monkeypatch):
         ("w4a8", False, 8, {}, (8, False, True)),
         ("w4a8", True, 8, {}, (8, False, True)),
         ("auto", True, 1, {}, None),
+        # Above 16 rows only GPUs without native FP4 take the buckets.
         ("auto", True, 17, {}, None),
+        ("auto", False, 17, {}, (32, False, False)),
+        ("auto", False, 64, {}, (64, False, False)),
+        ("w4a8", False, 37, {}, (64, False, True)),
+        ("auto", False, 65, {}, None),
         ("auto", True, 8, {"ET_CUDA_NVFP4_SMALL_M": "0"}, None),
-        # The FP32 prefill policy and an explicit dequant keep M 5..16 off the
+        # The FP32 prefill policy and an explicit dequant keep M 5..64 off the
         # buckets; decode-size M keeps them.
         ("auto", True, 8, {"ET_CUDA_NVFP4_PREFILL_OUTPUT": "fp32"}, None),
         ("auto", True, 8, {"ET_CUDA_NVFP4_PREFILL_IMPL": "dequant"}, None),
+        ("auto", False, 37, {"ET_CUDA_NVFP4_PREFILL_OUTPUT": "fp32"}, None),
+        ("auto", False, 37, {"ET_CUDA_NVFP4_PREFILL_IMPL": "dequant"}, None),
         (
             "auto",
             False,
@@ -208,14 +216,16 @@ def test_linear_routing(mode, native, rows, fp32, impl, expected, monkeypatch):
             {"ET_CUDA_NVFP4_PREFILL_IMPL": "dequant"},
             (4, False, False),
         ),
-        # With native FP4, decode-size auto and w4a16 keep their decode GEMVs.
-        ("auto", True, 4, {}, None),
-        ("auto", True, 2, {}, None),
-        ("w4a16", True, 4, {}, None),
-        ("w4a16", True, 2, {}, None),
+        # With native FP4 too, decode sizes above one row take the buckets.
+        ("auto", True, 4, {}, (4, True, False)),
+        ("auto", True, 2, {}, (2, True, False)),
+        ("w4a16", True, 4, {}, (4, False, True)),
+        ("w4a16", True, 2, {}, (2, False, True)),
         # A dynamic M bounded by a bucket takes it; a wider bound does not.
         ("auto", True, ("dynamic", 16), {}, (16, True, False)),
         ("auto", True, ("dynamic", 64), {}, None),
+        ("w4a16", False, ("dynamic", 64), {}, (64, False, True)),
+        ("auto", False, ("dynamic", 65), {}, None),
     ],
 )
 def test_small_m_routing(mode, native, rows, env, expected, monkeypatch):
