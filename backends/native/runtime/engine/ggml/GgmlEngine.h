@@ -62,8 +62,8 @@ struct GgmlEngineOptions {
   bool (*gpu_runs_f16_attention_for_testing)() = nullptr;
   // Prints, for each newly built graph, its node count per ggml op, the
   // experts and tokens of each expert matmul, the key extents it was built
-  // for and its widest input-dependent dim to stderr, which shows whether a
-  // lowering rewrite fired.
+  // for, its widest input-dependent dim and its count of matmuls of quantized
+  // weights to stderr, which shows whether a lowering rewrite fired.
   bool print_graph_ops = false;
   // Prints, after each compile and when the context is destroyed, the
   // context's constant and compute buffer bytes and the device's free memory
