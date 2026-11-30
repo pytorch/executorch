@@ -24,8 +24,8 @@ DEFINE_bool(
     print_graph_ops,
     false,
     "Print each built graph's node count per ggml op, each expert matmul's "
-    "experts and tokens, its key extents and its widest input-dependent dim "
-    "to stderr.");
+    "experts and tokens, its key extents, its widest input-dependent dim and "
+    "its matmuls of quantized weights to stderr.");
 DEFINE_bool(
     exact_topk_for_testing,
     false,

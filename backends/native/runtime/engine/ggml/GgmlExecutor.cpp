@@ -3081,9 +3081,9 @@ GraphBuilder GgmlExecutable::graph_builder(
 }
 
 // Prints a graph's op counts, the experts and tokens of each expert matmul,
-// the key extents it was built for, and the longest dim of a tensor the call
+// the key extents it was built for, the longest dim of a tensor the call
 // computes from its inputs (not a view or write of a persistent tensor such as
-// a KV cache).
+// a KV cache), and its matmuls of quantized weights.
 void print_graph(
     const GraphInstance& instance,
     const std::vector<int64_t>& key_extents) {
@@ -3096,12 +3096,17 @@ void print_graph(
   }
   int64_t widest = 0;
   std::string expert_matmuls;
+  int quantized_matmuls = 0;
   for (int i = 0; i < ggml_graph_n_nodes(instance.graph); ++i) {
     const ggml_tensor* node = ggml_graph_node(instance.graph, i);
     ++counts[ggml_op_desc(node)];
     if (node->op == GGML_OP_MUL_MAT_ID) {
       expert_matmuls += " " + std::to_string(node->src[2]->ne[0]) + "x" +
           std::to_string(node->src[2]->ne[1]);
+    }
+    if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) &&
+        ggml_is_quantized(node->src[0]->type)) {
+      ++quantized_matmuls;
     }
     if (from_inputs.contains(node->view_src) ||
         std::ranges::any_of(node->src, [&](const ggml_tensor* src) {
@@ -3125,6 +3130,8 @@ void print_graph(
     line += " " + std::to_string(extent);
   }
   line += "\nggml graph widest input-dependent dim: " + std::to_string(widest);
+  line +=
+      "\nggml graph quantized matmuls: " + std::to_string(quantized_matmuls);
   std::fprintf(stderr, "%s\n", line.c_str());
 }
 

@@ -30,6 +30,7 @@ from executorch.backends.native.examples.hf_llm.export_hf_llm import (
 from executorch.exir.native import to_native
 from executorch.extension.llm.export.gguf import ExportableGGUFTensor
 from gguf import GGML_QUANT_SIZES, GGMLQuantizationType
+from gguf.quants import quantize as gguf_quantize
 from torch.export import Dim
 from torchao.quantization import (
     Int8DynamicActivationIntxWeightConfig,
@@ -556,6 +557,8 @@ def _run_ggml(  # noqa: C901
     for line in result.stderr.splitlines() if graph_ops is not None else []:
         if line.startswith("ggml host integer checks per run:"):
             graph_ops["host integer checks"] += int(line.split()[-1])
+        elif line.startswith("ggml graph quantized matmuls:"):
+            graph_ops["quantized_matmuls"] += int(line.split()[-1])
         elif line.startswith("ggml graph ops:"):
             graph_ops.update(
                 {op: int(n) for op, n in (item.split("=") for item in line.split()[3:])}
@@ -4421,17 +4424,26 @@ class GgmlMoeTest(unittest.TestCase):
     """Tiny transformers MoE text models with batched_mm experts, whose expert
     projections run as ggml_mul_mat_id."""
 
-    def _check_model(self, config, tokens=3):
+    def _check_model(
+        self,
+        config,
+        tokens=3,
+        quantize=False,
+        allow_activation_quant_for_weight_only=False,
+        tol=1e-3,
+    ):
         torch.manual_seed(3)
         model = AutoModelForCausalLM.from_config(
             config, experts_implementation="batched_mm"
         ).eval()
+        if quantize:
+            self._q8_0_matmul_weights(model)
         model.config._attn_implementation = "sdpa"
         model.generation_config.use_cache = True
         model.generation_config.cache_implementation = "static"
         wrapper = LastTokenLM(model, 16).eval()
         inputs = (torch.randint(0, 64, (1, tokens)), torch.arange(tokens))
-        with torch.no_grad():
+        with native_gdn_rules(model), torch.no_grad():
             ep = torch.export.export(wrapper, inputs, strict=True)
             expected = copy.deepcopy(wrapper)(*inputs)
         ops = collections.Counter()
@@ -4439,13 +4451,87 @@ class GgmlMoeTest(unittest.TestCase):
             outdir = Path(tmp)
             package = outdir / "moe.ptn"
             to_native(ep).save(str(package))
-            (((raw, shape),),) = _run_ggml(package, [inputs], outdir, 1, graph_ops=ops)
+            (((raw, shape),),) = _run_ggml(
+                package,
+                [inputs],
+                outdir,
+                1,
+                graph_ops=ops,
+                allow_activation_quant_for_weight_only=(
+                    allow_activation_quant_for_weight_only
+                ),
+            )
         actual = torch.frombuffer(bytearray(raw), dtype=torch.float32)
-        torch.testing.assert_close(
-            actual.reshape(shape), expected, atol=1e-3, rtol=1e-3
-        )
-        self.assertGreater(ops["MUL_MAT_ID"], 0)
+        torch.testing.assert_close(actual.reshape(shape), expected, atol=tol, rtol=tol)
         return ops
+
+    @staticmethod
+    def _q8_0_matmul_weights(model):
+        """Every linear's weight and stacked expert projection as GGUF Q8_0
+        blocks of its values."""
+        for module in list(model.modules()):
+            for name, param in list(module.named_parameters(recurse=False)):
+                if (
+                    isinstance(module, torch.nn.Embedding)
+                    or param.dim() not in (2, 3)
+                    or (param.dim() == 2 and not isinstance(module, torch.nn.Linear))
+                    or param.shape[-1] % 32
+                ):
+                    continue
+                raw = gguf_quantize(
+                    param.detach().float().numpy(), GGMLQuantizationType.Q8_0
+                )
+                setattr(
+                    module,
+                    name,
+                    torch.nn.Parameter(
+                        ExportableGGUFTensor.from_raw(
+                            torch.from_numpy(raw), "q8_0", torch.float32
+                        ),
+                        requires_grad=False,
+                    ),
+                )
+
+    def test_quantized_matmuls_run_in_f32_without_activation_quant(self):
+        # Q8_0 linears and experts of a dense, an MoE and a Gemma 4 MoE model.
+        # Without activation quantization every matmul reads F32 weights and
+        # the logits match eager's as closely as float weights do; with it,
+        # ggml's quantized matmuls run.
+        dense = Qwen3_5TextConfig(
+            vocab_size=64,
+            hidden_size=64,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            layer_types=["linear_attention", "full_attention"],
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            linear_num_key_heads=2,
+            linear_num_value_heads=4,
+            linear_key_head_dim=16,
+            linear_value_head_dim=16,
+            max_position_embeddings=64,
+            tie_word_embeddings=False,
+            rope_parameters=self._qwen3_5_moe_config().rope_parameters,
+        )
+        # The dense model's Gated DeltaNet layer exports decode only.
+        for name, config, tokens in (
+            ("qwen3_5", dense, 1),
+            ("qwen3_5_moe", self._qwen3_5_moe_config(), 3),
+            ("gemma4_moe", self._gemma4_moe_config(), 3),
+        ):
+            for allow in (False, True):
+                with self.subTest(name, allow=allow):
+                    ops = self._check_model(
+                        config,
+                        tokens,
+                        quantize=True,
+                        allow_activation_quant_for_weight_only=allow,
+                        tol=5e-2 if allow else 1e-3,
+                    )
+                    self.assertGreater(ops["MUL_MAT"], 0)
+                    self.assertEqual(ops["MUL_MAT_ID"] > 0, name != "qwen3_5")
+                    self.assertEqual(ops["quantized_matmuls"] > 0, allow)
 
     def test_qwen3_5_moe(self):
         # For one token the experts' packed gate_up runs as gate and up expert
@@ -4482,25 +4568,28 @@ class GgmlMoeTest(unittest.TestCase):
             },
         )
 
-    def test_gemma4_moe(self):
-        self._check_model(
-            Gemma4TextConfig(
-                vocab_size=64,
-                hidden_size=64,
-                intermediate_size=64,
-                num_hidden_layers=1,
-                layer_types=["full_attention"],
-                num_attention_heads=4,
-                num_key_value_heads=2,
-                head_dim=16,
-                global_head_dim=16,
-                enable_moe_block=True,
-                num_experts=4,
-                top_k_experts=2,
-                moe_intermediate_size=32,
-                max_position_embeddings=64,
-            )
+    @staticmethod
+    def _gemma4_moe_config():
+        return Gemma4TextConfig(
+            vocab_size=64,
+            hidden_size=64,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            layer_types=["full_attention"],
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            global_head_dim=16,
+            enable_moe_block=True,
+            num_experts=4,
+            top_k_experts=2,
+            moe_intermediate_size=32,
+            max_position_embeddings=64,
         )
+
+    def test_gemma4_moe(self):
+        ops = self._check_model(self._gemma4_moe_config())
+        self.assertGreater(ops["MUL_MAT_ID"], 0)
 
 
 class GgmlKeyExtentTest(unittest.TestCase):
