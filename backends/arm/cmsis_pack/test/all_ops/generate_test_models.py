@@ -427,16 +427,18 @@ def _assert_arity_matches_schema(
     """
     if category != "Cortex-M":
         return
-    want = _schema_arity(source_dir, op_name)
-    if want is None:
-        return
     wanted = f"cortex_m.{op_name}"
     for node in program.exported_program("forward").graph_module.graph.nodes:
-        if node.op == "call_function" and wanted in str(node.target).replace("::", "."):
+        target = str(node.target).replace("::", ".")
+        if node.op == "call_function" and wanted in target:
+            actual_name = target.split("cortex_m.", 1)[1].split(".", 1)[0]
+            want = _schema_arity(source_dir, actual_name)
+            if want is None:
+                return
             got = len(node.args)
             if got != want:
                 raise RuntimeError(
-                    f"{wanted} exported with {got} positional args but the "
+                    f"cortex_m.{actual_name} exported with {got} positional args but the "
                     f"shipped schema declares {want}; the .pte would fail at "
                     "runtime (KernelCall arity mismatch). This is the stale-"
                     "executorch signature skew -- reinstall executorch from "

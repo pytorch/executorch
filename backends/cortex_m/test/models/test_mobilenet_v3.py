@@ -10,7 +10,7 @@ from executorch.backends.arm.test.common import parametrize
 
 from executorch.backends.cortex_m.test.tester import CortexMTester, McuTestCase
 from executorch.backends.test.harness.stages import StageType
-from torchvision import models  # type: ignore[import-untyped]
+from torchvision import models  # type: ignore[import-not-found,import-untyped]
 
 
 ops_before_transforms: dict[str, int] = {
