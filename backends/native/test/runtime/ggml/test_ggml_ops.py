@@ -2682,6 +2682,21 @@ class GgmlOpsTest(unittest.TestCase):
         )
         self.assertEqual(ops["ARGSORT"], 2 * ops["SOFT_MAX"])
 
+    def test_residual_sum_chains_through_its_left_operand(self):
+        # A residual, read again, plus a sum only it reads, reshaped as a MoE
+        # layer's output is: the sum is the left operand, unreshaped.
+        def block(residual, routed, shared):
+            out = (routed + shared).reshape(1, 3, 64)
+            return residual * 2, residual + out
+
+        ops = collections.Counter()
+        self._check(
+            Lambda(block),
+            (torch.randn(1, 3, 64), torch.randn(3, 64), torch.randn(3, 64)),
+            graph_ops=ops,
+        )
+        self.assertEqual(ops["RESHAPE"], 0)
+
     def test_sum_and_product_broadcast_their_left_operand_unrepeated(self):
         # A gate per token times its hidden state, as MoE shared experts scale
         # theirs, and a row added to a matrix: ggml broadcasts the left operand
