@@ -591,16 +591,17 @@ class TestCoreMLPartitioner(unittest.TestCase):
             out = program.load_method("forward").execute((x,))[0]
             self.assertTrue(torch.allclose(out, model(x), atol=1e-2))
 
-    def test_bitwise_and_of_integers_is_skipped(self):
+    def test_bitwise_ops_of_integers_are_skipped(self):
         """
-        coremltools raises on a bitwise and of integer tensors.  The partitioner
-        must leave those ops to the portable backend and still delegate the
-        rest, including a bitwise and of bool tensors.
+        Core ML has no bitwise op on integers, so coremltools raises on ``&``,
+        ``|`` and ``^`` of integer tensors.  The partitioner must leave those
+        ops to the portable backend and still delegate the rest, including a
+        bitwise and of bool tensors.
         """
 
         class Model(torch.nn.Module):
             def forward(self, x, y):
-                masked = (x & y) + (x & 3)
+                masked = (x & y) + (x & 3) + (x | y) + (x ^ 3)
                 both = ((x > 3) & (y > 3)).to(torch.int64)
                 return masked + both + x
 
@@ -619,6 +620,8 @@ class TestCoreMLPartitioner(unittest.TestCase):
         self.assertIn("executorch_call_delegate", op_names)
         self.assertEqual(op_names.count("aten.bitwise_and.Tensor"), 1)
         self.assertEqual(op_names.count("aten.bitwise_and.Scalar"), 1)
+        self.assertEqual(op_names.count("aten.bitwise_or.Tensor"), 1)
+        self.assertEqual(op_names.count("aten.bitwise_xor.Scalar"), 1)
         if _TEST_RUNTIME:
             program = Runtime.get().load_program(edge.to_executorch().buffer)
             out = program.load_method("forward").execute((x, y))[0]

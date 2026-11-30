@@ -751,23 +751,32 @@ def _is_min_max_of_bool(node: torch.fx.Node) -> bool:
     return isinstance(val, torch.Tensor) and val.dtype == torch.bool
 
 
-_BITWISE_AND_TARGETS = (
-    torch.ops.aten.bitwise_and.Tensor,
-    torch.ops.aten.bitwise_and.Scalar,
+# Export emits ``aten.__and__``, ``__or__`` and ``__xor__`` for ``&``, ``|`` and
+# ``^``, which the partitioner keeps whole, and lowering turns them into the
+# edge ops.
+_BITWISE_TARGETS = (
+    torch.ops.aten.__and__.Tensor,
+    torch.ops.aten.__and__.Scalar,
+    torch.ops.aten.__or__.Tensor,
+    torch.ops.aten.__or__.Scalar,
+    torch.ops.aten.__xor__.Tensor,
+    torch.ops.aten.__xor__.Scalar,
     exir_ops.edge.aten.bitwise_and.Tensor,
     exir_ops.edge.aten.bitwise_and.Scalar,
+    exir_ops.edge.aten.bitwise_or.Tensor,
+    exir_ops.edge.aten.bitwise_or.Scalar,
+    exir_ops.edge.aten.bitwise_xor.Tensor,
+    exir_ops.edge.aten.bitwise_xor.Scalar,
 )
 
 
-# No upstream issue yet. For example, converting x & y of two int64 tensors
-# raises 'The `bitwise_and` op only supports boolean input'.
-def _is_bitwise_and_of_integers(node: torch.fx.Node) -> bool:
-    """coremltools 9.0 can only compute a bitwise and of bool tensors.
-
-    It raises ``NotImplementedError`` for an integer one, such as ``x & 3``,
-    instead of reporting the op as unsupported.
+def _is_bitwise_op_of_integers(node: torch.fx.Node) -> bool:
+    """Core ML has no bitwise op on integers, so coremltools converts ``&``,
+    ``|`` and ``^`` only for bool tensors and raises ``NotImplementedError``
+    for an integer one, such as ``x & 3``, instead of reporting the op as
+    unsupported.
     """
-    if node.target not in _BITWISE_AND_TARGETS:
+    if node.target not in _BITWISE_TARGETS:
         return False
     val = node.meta.get("val")
     return isinstance(val, torch.Tensor) and val.dtype != torch.bool
@@ -937,7 +946,7 @@ class _OperatorsSupportedForCoreMLBackend(OperatorSupportBase):
         if _is_min_max_of_bool(node):
             return f"{name} on bool tensors is not supported by CoreML."
 
-        if _is_bitwise_and_of_integers(node):
+        if _is_bitwise_op_of_integers(node):
             return f"{name} on integer tensors is not supported by CoreML."
 
         refusal = _index_put_refusal(node, self.minimum_deployment_target)
