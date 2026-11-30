@@ -111,7 +111,11 @@ if [[ "${installed_pin}" == "${expected_pin}" || "${verify_only}" == true ]]; th
   exit 0
 fi
 
-build_root=$(mktemp -d "${TMPDIR:-/tmp}/executorch-pytorch.XXXXXXXX")
+build_root="${TMPDIR:-/tmp}/executorch-pytorch"
+# Prefer a stable path for sccache, with a private fallback on collision.
+if ! mkdir -m 700 "${build_root}" 2>/dev/null; then
+  build_root=$(mktemp -d "${build_root}.XXXXXXXX")
+fi
 trap '
   status=$?
   if [[ ${status} -ne 0 ]]; then

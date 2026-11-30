@@ -88,6 +88,11 @@ class TestPinnedPytorch(unittest.TestCase):
     def run_installer(self, installed="", ref=PIN, verify=False, system="Linux", **env):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            existing_build_root = env.pop("TEST_EXISTING_BUILD_ROOT", False)
+            if existing_build_root:
+                build_root = root / "executorch-pytorch"
+                build_root.mkdir()
+                (build_root / "keep").touch()
             (root / "bin").mkdir()
             (root / "installed").write_text(installed)
             (root / "torch/lib").mkdir(parents=True)
@@ -133,7 +138,36 @@ class TestPinnedPytorch(unittest.TestCase):
                 else []
             )
             self.assertEqual(list(root.glob("executorch-pytorch.*")), [])
+            if existing_build_root:
+                self.assertEqual(
+                    list((root / "executorch-pytorch").iterdir()),
+                    [root / "executorch-pytorch/keep"],
+                )
+            else:
+                self.assertFalse((root / "executorch-pytorch").exists())
             return result, calls
+
+    def test_build_uses_stable_path_and_cleans_up(self):
+        result, calls = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(
+            any(
+                call[:2] == ["git", "clone"]
+                and call[-1].endswith("/executorch-pytorch/pytorch")
+                for call in calls
+            )
+        )
+
+    def test_existing_build_directory_uses_temporary_fallback(self):
+        result, calls = self.run_installer(TEST_EXISTING_BUILD_ROOT=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(
+            any(
+                call[:2] == ["git", "clone"]
+                and Path(call[-1]).parent.match("executorch-pytorch.*")
+                for call in calls
+            )
+        )
 
     def test_matching_pin_installs_domains_without_rebuilding_torch(self):
         for ref in (PIN, "release/2.15"):
