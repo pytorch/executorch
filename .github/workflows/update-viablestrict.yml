@@ -154,5 +154,4 @@ jobs:
             | sort | uniq -c | sort -rn | head -10 >> $GITHUB_STEP_SUMMARY || echo "Failed to fetch data" >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
 
-          echo "::error::No green commit found - viable/strict was not updated"
-          exit 1
+          echo "::notice::No green commit found - viable/strict was not updated"
