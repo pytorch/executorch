@@ -300,6 +300,7 @@ class GraphBuilder {
   void lower_expert_matmul(const Node& bmm, const Node& index);
   std::optional<std::pair<ValueId, int64_t>> repeated_tokens(
       ValueId mat2) const;
+  int64_t experts_per_row(ValueId ids, int64_t count) const;
   void check_row_indices(ValueId id, int64_t rows);
   void require_exact_integers(
       ValueId id,
