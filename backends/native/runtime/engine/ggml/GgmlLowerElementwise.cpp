@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -130,8 +131,141 @@ void GraphBuilder::lower_cast(const Node& node) {
       TensorRef{ggml_cast(instance_.context.get(), source, type), input.sizes});
 }
 
+// A product with a host flag of 1 (see host_flags_) is its other operand when
+// that has the product's type: shared as materialize() shares, so storage the
+// graph writes in place is copied, and copied when the graph returns it.
+bool GraphBuilder::lower_mul_by_host_flag(const Node& node) {
+  if (host_flags_.empty()) {
+    return false;
+  }
+  const ValueId self = tensor_arg_id(node, "self", 0);
+  const ValueId other = tensor_arg_id(node, "other", 1);
+  auto flag = host_flags_.find(other);
+  ValueId kept = self;
+  if (flag == host_flags_.end()) {
+    flag = host_flags_.find(self);
+    kept = other;
+  }
+  if (flag == host_flags_.end() || flag->second != 1) {
+    return false;
+  }
+  const ValueId out = output_ids(node).at(0);
+  const TensorRef value = tensor(kept);
+  const TensorMeta& meta = method_.graph.value(out).tensor_meta();
+  if (method_.graph.value(flag->first).tensor_meta().ndim() >
+          value.sizes.size() ||
+      (meta.dtype != ScalarType::Float && meta.dtype != ScalarType::Half &&
+       meta.dtype != ScalarType::BFloat16) ||
+      value.tensor->type != compute_type(meta)) {
+    return false;
+  }
+  const bool returned = std::ranges::find(method_.graph.output_ids, out) !=
+      method_.graph.output_ids.end();
+  set(out,
+      TensorRef{
+          returned ? ggml_cont(instance_.context.get(), value.tensor)
+                   : materialize(value.tensor),
+          value.sizes});
+  return true;
+}
+
+namespace {
+
+// A block of each row of a matmul's result: `t` views columns [first, first +
+// rows) of every one of `mm`'s rows, through views and reshapes, which ggml
+// records as one view of `mm` at an offset.
+struct RowBlock {
+  ggml_tensor* mm = nullptr;
+  int64_t first = 0;
+  int64_t rows = 0;
+};
+
+std::optional<RowBlock> row_block(const ggml_tensor* t) {
+  ggml_tensor* mm = t->view_src;
+  if (mm == nullptr ||
+      (mm->op != GGML_OP_MUL_MAT && mm->op != GGML_OP_MUL_MAT_ID) ||
+      mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm) ||
+      t->type != GGML_TYPE_F32) {
+    return std::nullopt;
+  }
+  const size_t element = ggml_element_size(mm);
+  const int64_t width = mm->ne[0];
+  const int64_t first = static_cast<int64_t>(t->view_offs / element);
+  const int64_t rows = t->ne[0];
+  const int64_t count = ggml_nelements(t) / rows;
+  if (t->view_offs % element != 0 || first + rows > width ||
+      count * width != ggml_nelements(mm)) {
+    return std::nullopt;
+  }
+  // Row r of the view is row r of the result; a dim of one has any stride.
+  size_t stride = static_cast<size_t>(width) * element;
+  for (int dim = 1; dim < 4; ++dim) {
+    if (t->ne[dim] != 1 && t->nb[dim] != stride) {
+      return std::nullopt;
+    }
+    stride *= t->ne[dim];
+  }
+  return RowBlock{mm, first, rows};
+}
+
+} // namespace
+
+// The GLU `op` of gate and up. When gate and up are two blocks of one
+// matmul's output rows for one token, as a packed gate_up projection's halves
+// are in a decode step, each is its own matmul of the weight's rows, then one
+// GLU, as llama.cpp's FFN and MoE graphs are, which ggml-cuda fuses (with a
+// shared expert's gate and up when one follows).
+ggml_tensor* GraphBuilder::glu_of_row_blocks(
+    ggml_glu_op op,
+    ggml_tensor* gate,
+    ggml_tensor* up) {
+  ggml_context* ctx = instance_.context.get();
+  const std::optional<RowBlock> g = row_block(gate);
+  const std::optional<RowBlock> u = row_block(up);
+  ggml_tensor* mm = g ? g->mm : nullptr;
+  ggml_tensor* weight = mm ? mm->src[0] : nullptr;
+  // One token's matrix-vector products only, which ggml-cuda fuses with the
+  // GLU; over more tokens one matmul of the packed rows is the faster.
+  const int64_t tokens = mm && mm->op == GGML_OP_MUL_MAT_ID
+      ? mm->src[1]->ne[2]
+      : (mm ? ggml_nrows(mm->src[1]) : 0);
+  // ggml-hip's fused gate, up and GLU matrix-vector kernel is wrong for rows
+  // shorter than its 64-lane wavefront, so shorter rows keep one matmul.
+  constexpr int64_t kMinFusedRow = 64;
+  if (!g || !u || u->mm != mm || g->rows != u->rows || tokens != 1 ||
+      weight->op != GGML_OP_NONE || weight->buffer == nullptr ||
+      weight->ne[1] != mm->ne[0] || weight->ne[3] != 1 ||
+      weight->ne[0] < kMinFusedRow) {
+    return ggml_glu_split(ctx, gate, up, op);
+  }
+  // The rows as a weight of their own: a leaf over the weight's memory, as a
+  // separately stored gate or up matrix is, not a view node between the
+  // matmuls.
+  const auto rows_of = [&](const RowBlock& block) {
+    ggml_tensor* rows = ggml_new_tensor_3d(
+        ctx, weight->type, weight->ne[0], block.rows, weight->ne[2]);
+    rows->nb[1] = weight->nb[1];
+    rows->nb[2] = weight->nb[2];
+    rows->nb[3] = weight->nb[3];
+    rows->view_src = weight->view_src ? weight->view_src : weight;
+    rows->view_offs = weight->view_offs + block.first * weight->nb[1];
+    rows->buffer = weight->buffer;
+    rows->data = static_cast<char*>(weight->data) + block.first * weight->nb[1];
+    return mm->op == GGML_OP_MUL_MAT_ID
+        ? ggml_mul_mat_id(ctx, rows, mm->src[1], mm->src[2])
+        : mul_mat(rows, mm->src[1]);
+  };
+  ggml_tensor* gates = rows_of(*g);
+  ggml_tensor* ups = rows_of(*u);
+  return ggml_reshape(ctx, ggml_glu_split(ctx, gates, ups, op), gate);
+}
+
 void GraphBuilder::lower_binary(const Node& node, const std::string& key) {
   const NamedArgument& rhs_arg = require_arg(node, "other", 1);
+  if (key == "aten.mul.Tensor" && rhs_arg.arg.kind() == ArgKind::Tensor &&
+      lower_mul_by_host_flag(node)) {
+    return;
+  }
   // ggml's binary kernels read the right operand at any strides and the left
   // one at any outer strides; a scalar right operand needs ggml_scale's
   // contiguous input.
@@ -176,13 +310,13 @@ void GraphBuilder::lower_binary(const Node& node, const std::string& key) {
         }
         const ggml_unary_op op = ggml_get_unary_op(gate);
         if (op == GGML_UNARY_OP_SILU) {
-          return ggml_swiglu_split(ctx, x, up);
+          return glu_of_row_blocks(GGML_GLU_OP_SWIGLU, x, up);
         }
         if (op == GGML_UNARY_OP_GELU) {
-          return ggml_geglu_split(ctx, x, up);
+          return glu_of_row_blocks(GGML_GLU_OP_GEGLU, x, up);
         }
         if (op == GGML_UNARY_OP_GELU_ERF) {
-          return ggml_geglu_erf_split(ctx, x, up);
+          return glu_of_row_blocks(GGML_GLU_OP_GEGLU_ERF, x, up);
         }
         return nullptr;
       };
@@ -378,7 +512,151 @@ void GraphBuilder::lower_mean(const Node& node) {
   set_single_output(node, TensorRef{result, std::move(sizes)});
 }
 
+namespace {
+
+// ggml-cuda adds up to 15 weighted slices in one kernel.
+constexpr int64_t kMaxSummedSlices = 15;
+
+// `product`'s operands when it multiplies a tensor of its shape by one scale
+// per row (ne0 1), as MoE weights its experts' rows.
+std::optional<std::pair<ggml_tensor*, ggml_tensor*>> row_scaled(
+    const ggml_tensor* product) {
+  if (product->op != GGML_OP_MUL || product->type != GGML_TYPE_F32) {
+    return std::nullopt;
+  }
+  const auto scales = [product](const ggml_tensor* t) {
+    return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && t->ne[0] == 1 &&
+        t->ne[1] == product->ne[1] && t->ne[2] == product->ne[2] &&
+        t->ne[3] == product->ne[3];
+  };
+  const auto full = [product](const ggml_tensor* t) {
+    return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) &&
+        ggml_are_same_shape(t, product);
+  };
+  ggml_tensor* a = product->src[0];
+  ggml_tensor* b = product->src[1];
+  if (full(a) && scales(b)) {
+    return std::pair{a, b};
+  }
+  if (full(b) && scales(a)) {
+    return std::pair{b, a};
+  }
+  return std::nullopt;
+}
+
+} // namespace
+
+// A sum over one middle dim of 2 to 15 slices adds strided views of them
+// rather than copying the dim innermost for a row reduction. A row-scaled
+// product, as MoE weights its experts, is formed in the [inner, n, outer] shape
+// the views read, as llama.cpp does, so ggml-cuda runs the product and the sum
+// as one kernel.
+bool GraphBuilder::lower_sum_of_slices(const Node& node) {
+  const TensorRef input = tensor_arg(node, "self", 0);
+  const NamedArgument* dtype = find_arg(node, "dtype", 3);
+  const NamedArgument* dim_arg = find_arg(node, "dim", 1);
+  if ((dtype != nullptr && dtype->arg.kind() != ArgKind::None) ||
+      dim_arg == nullptr || dim_arg->arg.kind() == ArgKind::None ||
+      (input.tensor->type != GGML_TYPE_F32 &&
+       input.tensor->type != GGML_TYPE_F16 &&
+       input.tensor->type != GGML_TYPE_BF16)) {
+    return false;
+  }
+  const std::vector<int64_t> dims = int_list(dim_arg->arg);
+  const size_t rank = input.sizes.size();
+  if (dims.size() != 1 || rank < 2) {
+    return false;
+  }
+  const auto dim = static_cast<size_t>(normalize_dim(dims[0], rank));
+  const int64_t n = input.sizes[dim];
+  if (dim == rank - 1 || n < 2 || n > kMaxSummedSlices) {
+    return false;
+  }
+  const auto product = [&](size_t begin, size_t end) {
+    return std::accumulate(
+        input.sizes.begin() + static_cast<std::ptrdiff_t>(begin),
+        input.sizes.begin() + static_cast<std::ptrdiff_t>(end),
+        int64_t{1},
+        std::multiplies<>());
+  };
+  const int64_t outer = product(0, dim);
+  const int64_t inner = product(dim + 1, rank);
+  ggml_context* ctx = instance_.context.get();
+  ggml_tensor* x = contiguous(as_f32(input.tensor));
+  const ggml_tensor* source = x;
+  while (source->op == GGML_OP_RESHAPE) {
+    source = source->src[0];
+  }
+  // The product is formed again here, after any in-place write lowered since
+  // the original: so only when the sum is its one reader, through views, and
+  // neither operand is storage the graph may write.
+  const auto sole_reader = [this](ValueId id) {
+    while (method_.graph.value(id).consumer_ids.size() == 1) {
+      const NodeId producer = method_.graph.value(id).producer_id;
+      if (!valid(producer)) {
+        return true;
+      }
+      const Node& view = method_.graph.node(producer);
+      const std::string key = view.is_call() ? op_key(view.target) : "";
+      if (key != "aten.view.default" && key != "aten.view_copy.default" &&
+          key != "aten.reshape.default" && key != "aten._unsafe_view.default") {
+        return true;
+      }
+      id = tensor_arg_id(view, "self", 0);
+    }
+    return false;
+  };
+  const auto writable = [this](const ggml_tensor* t) {
+    const ggml_tensor* root = storage_root(t);
+    return persistent_storage_.contains(root) ||
+        written_storage_.contains(root);
+  };
+  auto scaled =
+      source->ne[0] == inner && sole_reader(tensor_arg_id(node, "self", 0))
+      ? row_scaled(source)
+      : std::nullopt;
+  if (scaled && (writable(scaled->first) || writable(scaled->second))) {
+    scaled.reset();
+  }
+  ggml_tensor* slices = scaled
+      ? ggml_mul(
+            ctx,
+            ggml_reshape_3d(ctx, scaled->first, inner, n, outer),
+            ggml_reshape_3d(ctx, scaled->second, 1, n, outer))
+      : ggml_reshape_3d(ctx, x, inner, n, outer);
+  // The views enter the graph before the adds, as llama.cpp orders them, which
+  // ggml-cuda's fusion of consecutive adds needs.
+  std::vector<ggml_tensor*> views;
+  for (int64_t j = 0; j < n; ++j) {
+    views.push_back(ggml_view_2d(
+        ctx,
+        slices,
+        inner,
+        outer,
+        slices->nb[2],
+        static_cast<size_t>(j) * slices->nb[1]));
+    ggml_build_forward_expand(instance_.graph, views.back());
+  }
+  ggml_tensor* sum = views.front();
+  for (size_t j = 1; j < views.size(); ++j) {
+    sum = ggml_add(ctx, sum, views[j]);
+    ggml_build_forward_expand(instance_.graph, sum);
+  }
+  std::vector<int64_t> sizes = input.sizes;
+  if (bool_arg(node, "keepdim", 2, false)) {
+    sizes[dim] = 1;
+  } else {
+    sizes.erase(sizes.begin() + static_cast<std::ptrdiff_t>(dim));
+  }
+  set_as_output_type(
+      output_ids(node).at(0), TensorRef{reshape(ctx, sum, sizes), sizes});
+  return true;
+}
+
 void GraphBuilder::lower_sum(const Node& node) {
+  if (lower_sum_of_slices(node)) {
+    return;
+  }
   auto [rows, sizes] = reduced_rows(node, "sum");
   ggml_context* ctx = instance_.context.get();
   ggml_tensor* result = reshape(ctx, ggml_sum_rows(ctx, rows), sizes);
