@@ -88,6 +88,8 @@ jobs:
     needs: [changed-files, run-decision]
     if: |
       github.event_name == 'pull_request' ||
+      startsWith(github.ref, 'refs/heads/release/') ||
+      contains(needs.changed-files.outputs.changed-files, '*') ||
       contains(needs.changed-files.outputs.changed-files, 'backends/arm') ||
       contains(needs.changed-files.outputs.changed-files, 'backends/cortex_m') ||
       contains(needs.changed-files.outputs.changed-files, 'examples/arm') ||
@@ -109,10 +111,12 @@ jobs:
       id-token: write
 
   test-models-linux-aarch64:
-    needs: [docker-image, run-decision]
-    # Sampled on push: see _ci-run-decision.yml for the sampling policy.
+    needs: [docker-image, changed-files, run-decision]
+    # Sample main pushes; release pushes and unknown changes run full coverage.
     if: |
       github.event_name == 'pull_request' ||
+      startsWith(github.ref, 'refs/heads/release/') ||
+      contains(needs.changed-files.outputs.changed-files, '*') ||
       needs.run-decision.outputs.is-full-run == 'true'
     name: test-models-linux-aarch64
     uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
@@ -218,10 +222,12 @@ jobs:
         PYTHON_EXECUTABLE=python ${CONDA_RUN} bash examples/selective_build/test_selective_build.sh "${BUILD_TOOL}"
 
   test-demo-backend-delegation:
-    needs: [docker-image, run-decision]
-    # Sampled on push: see _ci-run-decision.yml for the sampling policy.
+    needs: [docker-image, changed-files, run-decision]
+    # Sample main pushes; release pushes and unknown changes run full coverage.
     if: |
       github.event_name == 'pull_request' ||
+      startsWith(github.ref, 'refs/heads/release/') ||
+      contains(needs.changed-files.outputs.changed-files, '*') ||
       needs.run-decision.outputs.is-full-run == 'true'
     name: test-demo-backend-delegation
     uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
@@ -346,10 +352,12 @@ jobs:
         ${CONDA_RUN} sh .ci/scripts/test_llama_torchao_lowbit.sh
 
   test-llama-runner-linux:
-    needs: [docker-image, run-decision]
-    # Sampled on push: see _ci-run-decision.yml for the sampling policy.
+    needs: [docker-image, changed-files, run-decision]
+    # Sample main pushes; release pushes and unknown changes run full coverage.
     if: |
       github.event_name == 'pull_request' ||
+      startsWith(github.ref, 'refs/heads/release/') ||
+      contains(needs.changed-files.outputs.changed-files, '*') ||
       needs.run-decision.outputs.is-full-run == 'true'
     # Test Both linux x86 and linux aarch64
     name: test-llama-runner-linux
@@ -462,10 +470,12 @@ jobs:
         PYTHON_EXECUTABLE=python ${CONDA_RUN} bash .ci/scripts/test_llama.sh -model stories110M -build_tool cmake -dtype "${DTYPE}" -mode "${MODE}"
 
   test-torchao-huggingface-checkpoints:
-    needs: [docker-image, run-decision]
-    # Sampled on push: see _ci-run-decision.yml for the sampling policy.
+    needs: [docker-image, changed-files, run-decision]
+    # Sample main pushes; release pushes and unknown changes run full coverage.
     if: |
       github.event_name == 'pull_request' ||
+      startsWith(github.ref, 'refs/heads/release/') ||
+      contains(needs.changed-files.outputs.changed-files, '*') ||
       needs.run-decision.outputs.is-full-run == 'true'
     name: test-torchao-huggingface-checkpoints
     uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
@@ -563,9 +573,12 @@ jobs:
   test-qnn-model:
     needs: [docker-image, changed-files, run-decision]
     # Runs on every trunk PR (trunk only triggers on PRs touching CI scripts or
-    # the PyTorch pin); on push, path-filtered + sampled per _ci-run-decision.yml.
+    # the PyTorch pin); main pushes are path-filtered and sampled. Release
+    # pushes and unknown changes run full coverage.
     if: |
       github.event_name == 'pull_request' ||
+      startsWith(github.ref, 'refs/heads/release/') ||
+      contains(needs.changed-files.outputs.changed-files, '*') ||
       contains(needs.changed-files.outputs.changed-files, 'backends/qualcomm') ||
       contains(needs.changed-files.outputs.changed-files, 'examples/qualcomm') ||
       contains(needs.changed-files.outputs.changed-files, '.ci/scripts/build-qnn-sdk.sh') ||
@@ -602,9 +615,12 @@ jobs:
   test-qnn-optimum-model:
     needs: [docker-image, changed-files, run-decision]
     # Runs on every trunk PR (trunk only triggers on PRs touching CI scripts or
-    # the PyTorch pin); on push, path-filtered + sampled per _ci-run-decision.yml.
+    # the PyTorch pin); main pushes are path-filtered and sampled. Release
+    # pushes and unknown changes run full coverage.
     if: |
       github.event_name == 'pull_request' ||
+      startsWith(github.ref, 'refs/heads/release/') ||
+      contains(needs.changed-files.outputs.changed-files, '*') ||
       contains(needs.changed-files.outputs.changed-files, 'backends/qualcomm') ||
       contains(needs.changed-files.outputs.changed-files, 'examples/qualcomm') ||
       contains(needs.changed-files.outputs.changed-files, '.ci/scripts/build-qnn-sdk.sh') ||
@@ -690,12 +706,14 @@ jobs:
         PYTHON_EXECUTABLE=python ${CONDA_RUN} bash .ci/scripts/test_model.sh "${MODEL_NAME}" "${BUILD_TOOL}" "${BACKEND}"
 
   test-huggingface-transformers-xnnpack:
-    needs: [docker-image, run-decision]
+    needs: [docker-image, changed-files, run-decision]
     # NB: Don't run this on fork PRs because they won't have access to the secret and would fail anyway
-    # Sampled on push: see _ci-run-decision.yml for the sampling policy.
+    # Sample main pushes; release pushes and unknown changes run full coverage.
     if: |
       (!github.event.pull_request.head.repo.fork) && (
         github.event_name == 'pull_request' ||
+        startsWith(github.ref, 'refs/heads/release/') ||
+        contains(needs.changed-files.outputs.changed-files, '*') ||
         needs.run-decision.outputs.is-full-run == 'true')
     name: test-huggingface-transformers-xnnpack
     uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
@@ -863,9 +881,12 @@ jobs:
   test-llama-runner-qnn-linux:
     needs: [docker-image, changed-files, run-decision]
     # Runs on every trunk PR (trunk only triggers on PRs touching CI scripts or
-    # the PyTorch pin); on push, path-filtered + sampled per _ci-run-decision.yml.
+    # the PyTorch pin); main pushes are path-filtered and sampled. Release
+    # pushes and unknown changes run full coverage.
     if: |
       github.event_name == 'pull_request' ||
+      startsWith(github.ref, 'refs/heads/release/') ||
+      contains(needs.changed-files.outputs.changed-files, '*') ||
       contains(needs.changed-files.outputs.changed-files, 'backends/qualcomm') ||
       contains(needs.changed-files.outputs.changed-files, 'examples/qualcomm') ||
       contains(needs.changed-files.outputs.changed-files, '.ci/scripts/build-qnn-sdk.sh') ||
@@ -932,10 +953,12 @@ jobs:
               - 'examples/models/llama/**'
 
   unittest-release:
-    needs: run-decision
-    # Sampled on push: see _ci-run-decision.yml for the sampling policy.
+    needs: [changed-files, run-decision]
+    # Sample main pushes; release pushes and unknown changes run full coverage.
     if: |
       github.event_name == 'pull_request' ||
+      startsWith(github.ref, 'refs/heads/release/') ||
+      contains(needs.changed-files.outputs.changed-files, '*') ||
       needs.run-decision.outputs.is-full-run == 'true'
     uses: ./.github/workflows/_unittest.yml
     permissions:
@@ -1005,10 +1028,13 @@ jobs:
   test-samsung-quantmodels-linux:
     needs: [docker-image, changed-files, run-decision]
     # Runs on every trunk PR (trunk only triggers on PRs touching CI scripts or
-    # the PyTorch pin); on push, path-filtered + sampled per _ci-run-decision.yml.
+    # the PyTorch pin); main pushes are path-filtered and sampled. Release
+    # pushes and unknown changes run full coverage.
     if: |
       (github.event.pull_request.head.repo.full_name == github.repository || github.event_name != 'pull_request') && (
         github.event_name == 'pull_request' ||
+        startsWith(github.ref, 'refs/heads/release/') ||
+        contains(needs.changed-files.outputs.changed-files, '*') ||
         contains(needs.changed-files.outputs.changed-files, 'backends/samsung') ||
         contains(needs.changed-files.outputs.changed-files, 'examples/samsung') ||
         contains(needs.changed-files.outputs.changed-files, '.ci/scripts/setup-samsung-linux-deps.sh') ||
@@ -1055,10 +1081,13 @@ jobs:
   test-samsung-models-linux:
     needs: [docker-image, changed-files, run-decision]
     # Runs on every trunk PR (trunk only triggers on PRs touching CI scripts or
-    # the PyTorch pin); on push, path-filtered + sampled per _ci-run-decision.yml.
+    # the PyTorch pin); main pushes are path-filtered and sampled. Release
+    # pushes and unknown changes run full coverage.
     if: |
       (github.event.pull_request.head.repo.full_name == github.repository || github.event_name != 'pull_request') && (
         github.event_name == 'pull_request' ||
+        startsWith(github.ref, 'refs/heads/release/') ||
+        contains(needs.changed-files.outputs.changed-files, '*') ||
         contains(needs.changed-files.outputs.changed-files, 'backends/samsung') ||
         contains(needs.changed-files.outputs.changed-files, 'examples/samsung') ||
         contains(needs.changed-files.outputs.changed-files, '.ci/scripts/setup-samsung-linux-deps.sh') ||
