@@ -27,8 +27,11 @@ name: Promote commit to viable/strict
 # hardcoded value, so it has no effect either way.)
 #
 # Scheduled runs tag the newest commit ahead of viable/strict that
-# is at least ``CANDIDATE_MIN_AGE_HOURS`` old and already green on its
-# push-side required checks (`pull`, `Lint`, `Build documentation`).
+# is at least ``CANDIDATE_MIN_AGE_HOURS`` old, already green on its
+# push-side required checks (`pull`, `Lint`, `Build documentation`),
+# and has no job the updater would count as blocking in any existing
+# required run, such as a red push-side `trunk` job that a green tag
+# run cannot override.
 # Tagging the raw tip spent full CI on commits whose push-side rows
 # were still running or already red; and the intermediate commits of
 # a multi-commit push never get push-side rows at all (push workflows
@@ -82,11 +85,13 @@ jobs:
     environment: update-commit-hash
     permissions:
       # The checkout and the tag push use the bot token below.
-      # GITHUB_TOKEN is only used to read workflow runs when a
-      # scheduled run picks its candidate, hence actions: read;
-      # contents stays read-only so it cannot push anything.
+      # GITHUB_TOKEN is only used to read workflow runs and unstable
+      # issues when a scheduled run picks its candidate, hence the
+      # read scopes; contents stays read-only so it cannot push
+      # anything.
       contents: read
       actions: read
+      issues: read
     steps:
       # Checked before the tag is pushed rather than after, so a missing
       # secret is reported as itself instead of as an opaque checkout
@@ -138,21 +143,41 @@ jobs:
               echo $(( NOW - commit_time ))
             }
 
-            # True only if every push-side required workflow has a
-            # successful push-event run for the commit and none has a
-            # failed one: those rows can never be created by a tag,
-            # and one failure row is fatal to the updater.
-            push_side_green() {
-              local candidate="$1" runs workflow ok bad
-              runs=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=${candidate}&event=push&per_page=100" 2>/dev/null) || return 1
+            # The updater ignores jobs named in an open `UNSTABLE <job>`
+            # issue anywhere in the org. If the search fails, nothing
+            # is exempt, which can only reject more candidates.
+            UNSTABLE_JOBS=$(gh api -X GET search/issues \
+              -f q='org:pytorch label:unstable is:issue is:open' -f per_page=100 \
+              --jq '[.items[].title | select(startswith("UNSTABLE")) | ltrimstr("UNSTABLE") | gsub("^\\s+|\\s+$"; "")]') \
+              || UNSTABLE_JOBS='[]'
+
+            # Mirrors update-viablestrict: in every existing run of a
+            # required workflow, the latest attempt of each job that is
+            # not unstable must be success or skipped, since the updater
+            # keeps every run's jobs and a failure in any run is fatal.
+            # pull, Lint and Build documentation must already have a run,
+            # since a tag cannot create one; trunk and Apple can come
+            # from the tag alone.
+            updater_green() {
+              local candidate="$1" runs workflow id name conclusion blocking
+              runs=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=${candidate}&per_page=100" \
+                --jq '.workflow_runs[] | select(.name | ascii_downcase | IN("pull", "lint", "trunk", "build documentation", "apple")) | [.id, .name, .conclusion // "pending"] | @tsv') || return 1
               for workflow in "pull" "lint" "build documentation"; do
-                ok=$(printf '%s' "$runs" | jq -r --arg n "$workflow" '[.workflow_runs[] | select((.name | ascii_downcase) == $n and .conclusion == "success")] | length')
-                bad=$(printf '%s' "$runs" | jq -r --arg n "$workflow" '[.workflow_runs[] | select((.name | ascii_downcase) == $n and (.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out"))] | length')
-                if [ "$ok" -lt 1 ] || [ "$bad" -gt 0 ]; then
+                grep -qiF $'\t'"$workflow"$'\t' <<< "$runs" || return 1
+              done
+              while IFS=$'\t' read -r id name conclusion; do
+                [ "$conclusion" != "success" ] || continue
+                blocking=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${id}/jobs?filter=latest&per_page=100" \
+                  | jq -r --arg run "$name" --argjson unstable "$UNSTABLE_JOBS" '
+                      def unstable: contains("unstable") or IN($unstable[])
+                        or (first(capture("^(?<w>.*) \\((?<c>[^,]*),.*\\)") | "\(.w) (\(.c))" | IN($unstable[])) // false);
+                      .jobs[] | select(.conclusion != "success" and .conclusion != "skipped")
+                        | "\($run) / \(.name)" | select(unstable | not)') || return 1
+                if [ -n "$blocking" ]; then
+                  printf 'Skipping %s, blocking jobs:\n%s\n' "$candidate" "$blocking"
                   return 1
                 fi
-              done
-              return 0
+              done <<< "$runs"
             }
 
             TAGGED_SHAS=""
@@ -176,14 +201,14 @@ jobs:
               if [ "$(commit_age_sec "$COMMIT")" -lt "$MIN_AGE_SEC" ]; then
                 continue
               fi
-              if push_side_green "$COMMIT"; then
+              if updater_green "$COMMIT"; then
                 SHA="$COMMIT"
                 break
               fi
             done < <(git rev-list origin/viable/strict..origin/main)
 
             if [ -z "$SHA" ]; then
-              echo "No untagged commit ahead of viable/strict is at least ${CANDIDATE_MIN_AGE_HOURS}h old and green on its push-side required checks; nothing to promote on this tick."
+              echo "No untagged commit ahead of viable/strict is at least ${CANDIDATE_MIN_AGE_HOURS}h old and free of blocking jobs; nothing to promote on this tick."
               exit 0
             fi
             echo "Selected newest eligible candidate $SHA for promotion."
