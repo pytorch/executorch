@@ -19,6 +19,7 @@ struct Audio {
 };
 
 // Reads a PCM (8, 16, 24 or 32 bit) or float WAV file, averaging channels.
+// Throws std::runtime_error on an unreadable or unsupported file.
 Audio read_wav(const std::string& path);
 
 // Writes mono samples as a 16-bit PCM WAV file.

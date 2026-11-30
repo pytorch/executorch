@@ -20,20 +20,24 @@ set(_helper_sources runtime/reverb_audio.cpp runtime/reverb_sampler.cpp
                     runtime/reverb_text.cpp runtime/reverb_voice.cpp
 )
 
-# Pure helpers: text, sampling, audio and voice files. No ExecuTorch needed.
-enable_testing()
-add_executable(
-  reverb_runtime_test runtime/tests/reverb_runtime_test.cpp ${_helper_sources}
-)
-target_include_directories(reverb_runtime_test PRIVATE runtime ${_json_include})
-add_test(NAME reverb_runtime_helpers COMMAND reverb_runtime_test)
-
 set(gflags_DIR ${CMAKE_CURRENT_BINARY_DIR}/../../../third-party/gflags)
 find_package(gflags REQUIRED)
 
 list(APPEND CMAKE_FIND_ROOT_PATH ${CMAKE_CURRENT_BINARY_DIR}/../../..)
 find_package(executorch CONFIG REQUIRED FIND_ROOT_PATH_BOTH)
 executorch_target_link_options_shared_lib(executorch)
+
+# Pure helpers: text, sampling, audio and voice files. They need only the
+# runtime core (for the shared WAV loader's logging), not a program.
+enable_testing()
+add_executable(
+  reverb_runtime_test runtime/tests/reverb_runtime_test.cpp ${_helper_sources}
+)
+target_include_directories(
+  reverb_runtime_test PRIVATE ${EXECUTORCH_ROOT}/.. runtime ${_json_include}
+)
+target_link_libraries(reverb_runtime_test PRIVATE executorch_core)
+add_test(NAME reverb_runtime_helpers COMMAND reverb_runtime_test)
 
 set(link_libraries
     executorch

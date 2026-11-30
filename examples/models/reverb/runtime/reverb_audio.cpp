@@ -8,10 +8,11 @@
 
 #include "reverb_audio.h"
 
+#include <executorch/extension/llm/runner/wav_loader.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <fstream>
 #include <numeric>
 #include <stdexcept>
@@ -21,15 +22,6 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kSilenceDb = -50.0;
-
-uint32_t read_u32(const uint8_t* p) {
-  return p[0] | (p[1] << 8) | (p[2] << 16) |
-      (static_cast<uint32_t>(p[3]) << 24);
-}
-
-uint16_t read_u16(const uint8_t* p) {
-  return static_cast<uint16_t>(p[0] | (p[1] << 8));
-}
 
 void write_u32(std::ofstream& out, uint32_t value) {
   const uint8_t bytes[4] = {
@@ -89,78 +81,20 @@ double bessel_i0(double x) {
 } // namespace
 
 Audio read_wav(const std::string& path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) {
-    throw std::runtime_error("cannot open " + path);
-  }
-  std::vector<uint8_t> data(
-      (std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-  if (data.size() < 12 || std::memcmp(data.data(), "RIFF", 4) ||
-      std::memcmp(data.data() + 8, "WAVE", 4)) {
-    throw std::runtime_error(path + " is not a WAV file");
-  }
-  uint16_t format = 0, channels = 0, bits = 0;
-  uint32_t rate = 0;
-  const uint8_t* samples = nullptr;
-  size_t samples_bytes = 0;
-  size_t at = 12;
-  while (at + 8 <= data.size()) {
-    const size_t size = read_u32(data.data() + at + 4);
-    const size_t remaining = data.size() - at - 8;
-    const uint8_t* body = data.data() + at + 8;
-    const size_t available = std::min(size, remaining);
-    if (!std::memcmp(data.data() + at, "fmt ", 4) && available >= 16) {
-      format = read_u16(body);
-      channels = read_u16(body + 2);
-      rate = read_u32(body + 4);
-      bits = read_u16(body + 14);
-      if (format == 0xFFFE && available >= 26) {
-        format = read_u16(body + 24); // WAVE_FORMAT_EXTENSIBLE sub-format
-      }
-    } else if (!std::memcmp(data.data() + at, "data", 4)) {
-      samples = body;
-      samples_bytes = available;
-    }
-    if (size >= remaining) {
-      break; // the last chunk, possibly truncated
-    }
-    at += 8 + size + (size & 1);
-  }
-  const bool pcm =
-      format == 1 && (bits == 8 || bits == 16 || bits == 24 || bits == 32);
-  const bool floating = format == 3 && bits == 32;
-  if (!samples || channels == 0 || rate == 0 || !(pcm || floating)) {
+  auto wav = ::executorch::extension::llm::load_wav_audio(path);
+  if (!wav.ok()) {
     throw std::runtime_error(
-        path + ": expected PCM 8/16/24/32-bit or float32 WAV data");
+        "cannot read " + path + " as a PCM or float WAV file");
   }
-  const size_t width = bits / 8;
-  const size_t frames = samples_bytes / (width * channels);
+  const size_t channels = wav->num_channels;
+  const size_t frames = wav->samples.size() / channels;
   Audio audio;
-  audio.sample_rate = static_cast<int>(rate);
+  audio.sample_rate = static_cast<int>(wav->sample_rate);
   audio.samples.resize(frames);
   for (size_t f = 0; f < frames; ++f) {
     double sum = 0.0;
     for (size_t c = 0; c < channels; ++c) {
-      const uint8_t* p = samples + (f * channels + c) * width;
-      double v = 0.0;
-      if (floating) {
-        float x;
-        std::memcpy(&x, p, 4);
-        v = x;
-      } else if (bits == 8) {
-        v = (static_cast<int>(p[0]) - 128) / 128.0;
-      } else if (bits == 16) {
-        v = static_cast<int16_t>(read_u16(p)) / 32768.0;
-      } else if (bits == 24) {
-        int32_t x = p[0] | (p[1] << 8) | (p[2] << 16);
-        if (x & 0x800000) {
-          x |= ~0xFFFFFF;
-        }
-        v = x / 8388608.0;
-      } else {
-        v = static_cast<int32_t>(read_u32(p)) / 2147483648.0;
-      }
-      sum += v;
+      sum += wav->samples[f * channels + c];
     }
     audio.samples[f] = static_cast<float>(sum / channels);
   }

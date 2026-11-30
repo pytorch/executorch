@@ -14,6 +14,8 @@
 #include "reverb_text.h"
 #include "reverb_voice.h"
 
+#include <executorch/runtime/platform/runtime.h>
+
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -297,6 +299,7 @@ void test_voice() {
 } // namespace
 
 int main() {
+  executorch::runtime::runtime_init();
   test_text();
   test_schedule();
   test_main_passes();
