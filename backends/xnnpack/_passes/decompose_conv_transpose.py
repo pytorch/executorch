@@ -80,24 +80,27 @@ class DecomposeConvTransposePass(XNNPACKPass):
     dense conv's phases is a view, a permute and a view.
 
     A dense transposed conv (groups == 1) computes all phases in one conv with
-    s**dims * out_channels output channels. That needs the same taps in every
-    phase, so it computes the output before the padding p is cropped, where
-    that holds whenever the kernel is a multiple of the stride, and a slice
-    drops the padding. A chain of ReLUs and Hardtanhs that are each their
-    producer's only user moves onto each phase conv, where FuseActivationPass
-    fuses it: both commute with the concatenation, the interleave and the
-    slice.
+    s**dims * out_channels output channels. With a kernel size divisible by
+    the stride, every phase of the uncropped output has the same number of
+    taps. A slice then drops the padding. This plan requires
+    output_padding <= padding.
 
     A depthwise transposed conv (groups == in_channels == out_channels)
     computes each phase in its own depthwise conv, since XNNPACK only runs its
     depthwise microkernels with one output channel per group. Each phase reads
     the input through its own zero pad, so only an output size that is not a
-    multiple of s needs a slice. A single-channel transposed conv that the
-    dense plan rejects is lowered as depthwise.
+    multiple of s needs a slice. Single-channel transposed convs try the dense
+    plan first, then the depthwise plan. This also lets dynamic 2-D inputs
+    use depthwise phases when only the dense plan would need a slice.
 
-    Grouped transposed convs, dilation, unequal 2-D strides, a weight or bias
-    that is not a constant, and phases without taps or that would need a
-    negative pad stay on XNNPACK's own node.
+    In either plan, ReLU and Hardtanh commute with the interleave and slice.
+    A chain of these activations moves onto the phase convs for fusion when
+    each activation is its producer's only user.
+
+    Other grouped transposed convs, dilation, unequal 2-D strides, a
+    nonconstant weight or bias, and phases with no taps or negative
+    padding stay on XNNPACK's deconvolution. The 1-D interleave and any
+    output slice require a static input shape.
     """
 
     def call(self, graph_module: torch.fx.GraphModule):
@@ -199,24 +202,17 @@ class DecomposeConvTransposePass(XNNPACKPass):
                 )
                 for i in range(dims)
             ]
-            if None not in axes:
-                break
-        else:
-            return None
-        # The 1-D interleave and the slice take explicit sizes.
-        needs_static = dims == 1 or any(axis.crop for axis in axes)
-        if needs_static and not all(isinstance(d, int) for d in x_shape):
-            return None
-        out_channels = w_shape[0] if depthwise else w_shape[1]
-        return _Plan(
-            s,
-            padding,
-            output_padding,
-            depthwise,
-            out_channels,
-            x_shape,
-            cast(List[_Axis], axes),
-        )
+            if None in axes:
+                continue
+            valid_axes = cast(List[_Axis], axes)
+            needs_static = dims == 1 or any(axis.crop for axis in valid_axes)
+            if needs_static and not all(isinstance(d, int) for d in x_shape):
+                continue
+            out_channels = w_shape[0] if depthwise else w_shape[1]
+            return _Plan(
+                s, padding, output_padding, depthwise, out_channels, x_shape, valid_axes
+            )
+        return None
 
     def _decompose(self, graph: torch.fx.Graph, node: torch.fx.Node, plan: _Plan):
         x, weight_node, bias_node = node.args[0], node.args[1], node.args[2]
@@ -290,8 +286,11 @@ class DecomposeConvTransposePass(XNNPACKPass):
         # input and need its own conversion, so zero taps make every phase pad
         # symmetric instead.
         dims = len(plan.axes)
+        weight_suffix = f"_s{plan.stride}_p{'x'.join(map(str, plan.padding))}"
         if dims == 1:
             x = _call(graph, exir_ops.edge.aten.unsqueeze_copy.default, x, -1)
+            # Only the 1-D zero taps depend on output padding.
+            weight_suffix += f"_o{plan.output_padding[0]}"
         phase_convs = []
         for phase, w in self._phase_weights(weight_node, plan):
             pads = [plan.axes[i].pads[a] for i, a in enumerate(phase)]
@@ -301,16 +300,10 @@ class DecomposeConvTransposePass(XNNPACKPass):
                     w, (max(after - before, 0), max(before - after, 0))
                 )
                 w, pads = w.unsqueeze(-1), [(max(before, after),) * 2, (0, 0)]
-            # The phase weight depends on s, the padding and, through the zero
-            # taps, the output padding, so a weight shared by differently
-            # configured deconvs must not reuse the placeholders
-            # create_constant_placeholder finds by name.
             w_node = self._constant_like(
                 graph,
                 weight_node,
-                f"_s{plan.stride}_p{'x'.join(map(str, plan.padding))}"
-                f"_o{'x'.join(map(str, plan.output_padding))}"
-                f"_phase_{'_'.join(map(str, phase))}",
+                f"{weight_suffix}_phase_{'_'.join(map(str, phase))}",
                 w.contiguous(),
             )
             conv_input, conv_padding = x, [before for before, _ in pads]

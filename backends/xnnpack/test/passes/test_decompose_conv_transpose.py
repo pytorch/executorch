@@ -1,4 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
+# Copyright (c) 2026 Software Mansion
 # All rights reserved.
 #
 # This source code is licensed under the BSD-style license found in the
@@ -16,6 +17,9 @@ from executorch.backends.xnnpack._passes.decompose_conv_transpose import (
     DecomposeConvTransposePass,
 )
 from executorch.backends.xnnpack._passes.fuse_activation_pass import FuseActivationPass
+from executorch.backends.xnnpack._passes.fuse_pad_into_conv_pass import (
+    FusePadIntoConvPass,
+)
 from executorch.backends.xnnpack.test.tester import RunPasses, Tester
 from executorch.exir._serialize import _deserialize_pte_binary
 from executorch.exir.dialects._ops import ops as exir_ops
@@ -48,11 +52,10 @@ class TestDecomposeConvTransposePass(unittest.TestCase):
         return {k: 2 * v for k, v in nodes.items()}
 
     @staticmethod
-    def depthwise(phases, transposes=2, **nodes):
+    def depthwise(phases, *, transposes=2):
         return {
             "XNNDepthwiseConv2d": phases,
             "XNNStaticTranspose": transposes,
-            **nodes,
         }
 
     def setUp(self):
@@ -111,13 +114,16 @@ class TestDecomposeConvTransposePass(unittest.TestCase):
         with self._count_decompose() as decompose:
             tester.to_edge_transform_and_lower()
         self.assertEqual(decompose.call_count, num_deconvs)
-        tester.check_count({"torch.ops.higher_order.executorch_call_delegate": 1})
+        tester.check_count(
+            {"torch.ops.higher_order.executorch_call_delegate": 1}
+        ).check_not([self.conv])
         node_types = tester.xnnpack_node_types()
         expected = {
             "XNNConvTranspose2d": 0,
             "XNNConv2d": 0,
             "XNNDepthwiseConv2d": 0,
             "XNNClamp": 0,
+            "XNNDepthToSpace2d": num_deconvs if inputs[0].dim() == 4 else 0,
             **nodes,
         }
         self.assertEqual(
@@ -216,6 +222,13 @@ class TestDecomposeConvTransposePass(unittest.TestCase):
                 (5, 7),
                 {self.conv: 1, self.d2s: 1, self.slice: 2},
                 self.dense_2d,
+            ),
+            (
+                "depthwise 2d without bias",
+                self._deconv(2, 8, 8, 4, 2, padding=1, bias=False, groups=8),
+                (5, 7),
+                {self.conv: 4, self.pad: 4, self.d2s: 1},
+                self.depthwise(4, transposes=5),
             ),
         ):
             with self.subTest(name):
@@ -424,33 +437,38 @@ class TestDecomposeConvTransposePass(unittest.TestCase):
             self.exported_program = torch.export.export(tagged, inputs, strict=True)
 
     def test_external_constants(self):
-        # The phase weight and bias inherit the external-constant tag of the
-        # constants they replace. The original weight and bias would make two
-        # entries as well, so check that the pass replaced them.
-        module = self._deconv(1, 6, 3, 8, 4).eval()
-        inputs = (torch.randn(1, 6, 7),)
-        tester = Tester(module, inputs)
-        tester.export(self.ExportWithExternalConstants())
-        with self._count_decompose() as decompose:
-            tester.to_edge_transform_and_lower()
-        self.assertEqual(decompose.call_count, 1)
-        self.assertEqual(tester.xnnpack_node_types()["XNNConvTranspose2d"], 0)
-        tester.check_count(
-            {"torch.ops.higher_order.executorch_call_delegate": 1}
-        ).to_executorch()
-        program = tester.get_artifact()
-        self.assertIsNone(_deserialize_pte_binary(program.buffer).named_data)
-        ptd = _deserialize_to_flat_tensor(bytes(program._tensor_data["model"]))
-        self.assertEqual(len(ptd.named_data), 2)
-
         from executorch.extension.pybindings import portable_lib as runtime
 
-        loaded = runtime._load_for_executorch_from_buffer(
-            program.buffer, bytes(program._tensor_data["model"])
-        )
-        self.assertTrue(
-            torch.allclose(loaded.forward(inputs)[0], module(*inputs), atol=1e-4)
-        )
+        for module, shape, constants in (
+            (self._deconv(1, 6, 3, 8, 4), (1, 6, 7), 2),
+            (self._deconv(2, 8, 8, 4, 2, padding=1, groups=8), (1, 8, 6, 10), 5),
+        ):
+            with self.subTest(shape=shape):
+                module.eval()
+                inputs = (torch.randn(*shape),)
+                tester = Tester(module, inputs)
+                tester.export(self.ExportWithExternalConstants())
+                with self._count_decompose() as decompose:
+                    tester.to_edge_transform_and_lower()
+                self.assertEqual(decompose.call_count, 1)
+                self.assertEqual(tester.xnnpack_node_types()["XNNConvTranspose2d"], 0)
+                tester.check_count(
+                    {"torch.ops.higher_order.executorch_call_delegate": 1}
+                ).to_executorch()
+                program = tester.get_artifact()
+                self.assertIsNone(_deserialize_pte_binary(program.buffer).named_data)
+                self.assertEqual(list(program._tensor_data), ["model"])
+                ptd = _deserialize_to_flat_tensor(bytes(program._tensor_data["model"]))
+                self.assertEqual(len(ptd.named_data), constants)
+
+                loaded = runtime._load_for_executorch_from_buffer(
+                    program.buffer, bytes(program._tensor_data["model"])
+                )
+                self.assertTrue(
+                    torch.allclose(
+                        loaded.forward(inputs)[0], module(*inputs), atol=1e-4
+                    )
+                )
 
     def test_depthwise_1d(self):
         # Zero taps make every phase pad symmetric, so the phases take it as
@@ -493,75 +511,268 @@ class TestDecomposeConvTransposePass(unittest.TestCase):
                 )
                 self._check_lowered(module, inputs, self.depthwise(stride))
 
-    class DepthwiseDeconvTwoOutputPaddings(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.weight = torch.nn.Parameter(torch.randn(8, 1, 4))
-
-        def forward(self, x):
-            return tuple(
-                torch.nn.functional.conv_transpose1d(
-                    x, self.weight, stride=2, padding=1, output_padding=o, groups=8
+    def test_depthwise_shared_weight_at_two_output_paddings(self):
+        class TwoOutputPaddings(torch.nn.Module):
+            def __init__(self, dims):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.randn(8, 1, *([4] * dims)))
+                self.deconv = (
+                    torch.nn.functional.conv_transpose1d
+                    if dims == 1
+                    else torch.nn.functional.conv_transpose2d
                 )
-                for o in (0, 1)
-            )
 
-    def test_depthwise_1d_shared_weight_at_two_output_paddings(self):
-        # The zero taps depend on the output padding, so each deconv gets its
-        # own phase weights.
-        module = self.DepthwiseDeconvTwoOutputPaddings()
-        inputs = (torch.randn(1, 8, 5),)
-        tester = self._check_rewritten(module, inputs, {self.conv: 4, self.pad: 0})
-        placeholders = [
-            node.name
-            for node in tester.get_artifact(StageType.RUN_PASSES)
-            .exported_program()
-            .graph_module.graph.nodes
-            if node.op == "placeholder" and "_phase_" in node.name
-        ]
-        self.assertEqual(len(placeholders), 4, placeholders)
-        self._check_lowered(module, inputs, self.depthwise(4, 4), num_deconvs=2)
+            def forward(self, x):
+                return tuple(
+                    self.deconv(
+                        x, self.weight, stride=2, padding=1, output_padding=o, groups=8
+                    )
+                    for o in (0, 1)
+                )
+
+        # Only the 1-D phase kernels have zero taps that depend on output padding.
+        for dims, shape, convs, pads, transposes in (
+            (1, (5,), 4, 0, 4),
+            (2, (5, 6), 8, 7, 10),
+        ):
+            with self.subTest(dims=dims):
+                module = TwoOutputPaddings(dims)
+                inputs = (torch.randn(1, 8, *shape),)
+                tester = self._check_rewritten(
+                    module, inputs, {self.conv: convs, self.pad: pads}
+                )
+                self.assertEqual(self._count_phase_placeholders(tester), 4)
+                self._check_lowered(
+                    module,
+                    inputs,
+                    self.depthwise(convs, transposes=transposes),
+                    num_deconvs=2,
+                )
 
     def test_depthwise_2d(self):
-        # The NCHW input is converted once for the unpadded phase and once
-        # for each pad.
-        for kernel, padding, output_padding, pads in (
-            # 2H + 3 outputs, sliced from 2H + 4
-            (5, 0, 0, 3),
-            (4, 0, 1, 4),
+        for (
+            kernel,
+            stride,
+            padding,
+            output_padding,
+            shape,
+            pads,
+            slices,
+            transposes,
+        ) in (
+            (4, 2, 1, 0, (1, 8, 6, 10), 4, 0, 5),  # StyleGAN upfirdn
+            (4, 2, 1, 0, (3, 8, 6, 10), 4, 0, 5),
+            (3, 2, 1, 1, (1, 8, 6, 6), 3, 0, 5),
+            (2, 2, 0, 0, (1, 8, 4, 6), 0, 0, 2),
+            (3, 3, 0, 0, (1, 4, 4, 5), 0, 0, 2),
+            (4, 2, 0, 0, (1, 8, 6, 6), 0, 0, 2),
+            (5, 2, 0, 0, (1, 8, 4, 6), 3, 2, 5),
+            (4, 2, 0, 1, (1, 8, 4, 6), 4, 2, 5),
         ):
             with self.subTest(
-                kernel=kernel, padding=padding, output_padding=output_padding
+                kernel=kernel,
+                stride=stride,
+                padding=padding,
+                output_padding=output_padding,
+                shape=shape,
             ):
+                channels = shape[1]
                 module = self._deconv(
                     2,
-                    8,
-                    8,
+                    channels,
+                    channels,
                     kernel,
-                    2,
+                    stride,
                     padding=padding,
                     output_padding=output_padding,
-                    groups=8,
+                    groups=channels,
                 )
-                inputs = (torch.randn(1, 8, 4, 6),)
+                inputs = (torch.randn(*shape),)
                 self._check_rewritten(
                     module,
                     inputs,
                     {
-                        self.conv: 4,
+                        self.conv: stride**2,
                         self.pad: pads,
                         self.cat: 1,
                         self.d2s: 1,
-                        self.slice: 2,
+                        self.slice: slices,
                     },
                 )
-                self._check_lowered(module, inputs, self.depthwise(4, 5))
+                self._check_lowered(
+                    module, inputs, self.depthwise(stride**2, transposes=transposes)
+                )
+
+    def test_conv_before_deconv(self):
+        # The phase pads read the conv's output rather than a graph input.
+        module = torch.nn.Sequential(
+            torch.nn.Conv2d(8, 8, 3, padding=1),
+            self._deconv(2, 8, 8, 4, 2, padding=1, groups=8),
+        )
+        inputs = (torch.randn(1, 8, 6, 10),)
+        tester = self._check_rewritten(
+            module, inputs, {self.conv: 5, self.pad: 4, self.cat: 1, self.d2s: 1}
+        )
+        graph = (
+            tester.get_artifact(StageType.RUN_PASSES)
+            .exported_program()
+            .graph_module.graph
+        )
+        for node in graph.nodes:
+            if node.target == exir_ops.edge.aten.constant_pad_nd.default:
+                self.assertEqual(
+                    node.args[0].target, exir_ops.edge.aten.convolution.default
+                )
+        self._check_lowered(module, inputs, {**self.depthwise(4), "XNNConv2d": 1})
+
+    def test_two_depthwise_deconvs_in_a_row(self):
+        # The second deconv's input is the first one's depth_to_space_2d.
+        module = torch.nn.Sequential(
+            self._deconv(2, 8, 8, 4, 2, padding=1, groups=8),
+            self._deconv(2, 8, 8, 4, 2, padding=1, groups=8),
+        )
+        inputs = (torch.randn(1, 8, 4, 6),)
+        self._check_rewritten(
+            module, inputs, {self.conv: 8, self.pad: 8, self.cat: 2, self.d2s: 2}
+        )
+        self._check_lowered(
+            module, inputs, self.depthwise(8, transposes=5), num_deconvs=2
+        )
+
+    class SharedWeightDeconvs(torch.nn.Module):
+        def __init__(self, kernel, stride, paddings, output_paddings):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.randn(8, 1, kernel, kernel))
+            self.stride = stride
+            self.configs = list(zip(paddings, output_paddings))
+
+        def forward(self, x):
+            return sum(
+                torch.nn.functional.conv_transpose2d(
+                    x,
+                    self.weight,
+                    stride=self.stride,
+                    padding=padding,
+                    output_padding=output_padding,
+                    groups=8,
+                )
+                for padding, output_padding in self.configs
+            )
+
+    def _count_phase_placeholders(self, tester):
+        graph = (
+            tester.get_artifact(StageType.RUN_PASSES)
+            .exported_program()
+            .graph_module.graph
+        )
+        return sum(
+            1
+            for node in graph.nodes
+            if node.op == "placeholder" and "_phase_" in node.name
+        )
+
+    def test_shared_weight_different_padding(self):
+        # Both deconvs are clean x3 upscales of the same weight, but their
+        # phase taps differ, so they must not share the phase placeholders.
+        module = self.SharedWeightDeconvs(
+            kernel=9, stride=3, paddings=(3, 4), output_paddings=(0, 2)
+        )
+        inputs = (torch.randn(1, 8, 5, 6),)
+        tester = self._check_rewritten(
+            module, inputs, {self.conv: 18, self.cat: 2, self.d2s: 2}
+        )
+        self.assertEqual(self._count_phase_placeholders(tester), 18)
+        self._check_lowered(
+            module, inputs, self.depthwise(18, transposes=7), num_deconvs=2
+        )
+
+    def test_shared_weight_same_params(self):
+        # Identical deconvs on one weight share one set of phase placeholders.
+        module = self.SharedWeightDeconvs(
+            kernel=9, stride=3, paddings=(3, 3), output_paddings=(0, 0)
+        )
+        inputs = (torch.randn(1, 8, 5, 6),)
+        tester = self._check_rewritten(
+            module, inputs, {self.conv: 18, self.cat: 2, self.d2s: 2}
+        )
+        self.assertEqual(self._count_phase_placeholders(tester), 9)
+        self._check_lowered(module, inputs, self.depthwise(18), num_deconvs=2)
+
+    def test_single_element_spatial_params(self):
+        class Deconv(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.randn(8, 1, 4, 4))
+
+            def forward(self, x):
+                return torch.ops.aten.convolution.default(
+                    x, self.weight, None, [2], [1], [1], True, [0], 8
+                )
+
+        inputs = (torch.randn(1, 8, 6, 10),)
+        module = Deconv()
+        self._check_rewritten(module, inputs, {self.conv: 4, self.pad: 4, self.d2s: 1})
+        self._check_lowered(module, inputs, self.depthwise(4, transposes=5))
+
+    def test_deconv_relu(self):
+        # The activation moves onto every phase conv and fuses there, which
+        # relies on the pass running before FuseActivationPass in the default
+        # pass list. The phase pads read the NHWC output of the leading conv
+        # and fold into the phase convs through FusePadIntoConvPass at the end
+        # of that list.
+        module = torch.nn.Sequential(
+            torch.nn.Conv2d(8, 8, 3, padding=1),
+            self._deconv(2, 8, 8, 4, 2, padding=1, groups=8),
+            torch.nn.ReLU(),
+        )
+        inputs = (torch.randn(1, 8, 6, 10),)
+        default_passes = XNNPACKPassManager(
+            Tester(module.eval(), inputs).export().get_artifact()
+        ).passes
+        tester = (
+            Tester(module.eval(), inputs)
+            .export()
+            .to_edge()
+            .run_passes(RunPasses(default_passes))
+            .check_count({self.conv: 5, self.pad: 4, self.d2s: 1})
+        )
+        graph = (
+            tester.get_artifact(StageType.RUN_PASSES)
+            .exported_program()
+            .graph_module.graph
+        )
+        self.assertFalse(
+            any(n.target == exir_ops.edge.aten.relu.default for n in graph.nodes)
+        )
+        convs = [
+            n for n in graph.nodes if n.target == exir_ops.edge.aten.convolution.default
+        ]
+        self.assertEqual(
+            sum(FuseActivationPass.get_fused_activation(n) is not None for n in convs),
+            4,
+        )
+        self.assertEqual(
+            sum(FusePadIntoConvPass.get_fused_padding(n) is not None for n in convs), 4
+        )
+        self.assertEqual(
+            sum(
+                FusePadIntoConvPass.is_folded_pad(n)
+                for n in graph.nodes
+                if n.target == exir_ops.edge.aten.constant_pad_nd.default
+            ),
+            4,
+        )
+        self._check_lowered(module, inputs, {**self.depthwise(4), "XNNConv2d": 1})
 
     def test_single_channel_2d(self):
         # k=3 gives the dense plan unequal phase pads, so it is lowered as
         # depthwise; k=4 stays dense.
         for kernel, counts, nodes in (
-            (3, {self.conv: 4, self.cat: 1, self.d2s: 1}, self.depthwise(4, 5)),
+            (
+                3,
+                {self.conv: 4, self.cat: 1, self.d2s: 1},
+                self.depthwise(4, transposes=5),
+            ),
             # XNNPACK takes a conv with one input channel as depthwise.
             (4, {self.conv: 1, self.cat: 0, self.d2s: 1}, self.depthwise(1)),
         ):
@@ -590,9 +801,21 @@ class TestDecomposeConvTransposePass(unittest.TestCase):
                 {self.conv: 4, self.pad: 0},
                 self.depthwise(4),
             ),
+            (
+                "padded depthwise",
+                self._deconv(2, 8, 8, 4, 2, padding=1, groups=8),
+                {self.conv: 4, self.pad: 4, self.cat: 1},
+                self.depthwise(4, transposes=5),
+            ),
+            (
+                "single channel with a dynamic dense crop",
+                self._deconv(2, 1, 1, 4, 2, padding=1),
+                {self.conv: 4, self.pad: 4, self.cat: 1},
+                self.depthwise(4, transposes=5),
+            ),
         ):
             with self.subTest(name):
-                inputs = (torch.randn(1, 8, 6, 10),)
+                inputs = (torch.randn(1, module.in_channels, 6, 10),)
                 self._check_rewritten(
                     module,
                     inputs,
@@ -654,6 +877,21 @@ class TestDecomposeConvTransposePass(unittest.TestCase):
     def test_left_alone(self):
         for name, module, shape in (
             ("grouped", self._deconv(1, 4, 4, 4, 2, groups=2), (1, 4, 5)),
+            (
+                "depthwise channel multiplier",
+                self._deconv(1, 4, 8, 4, 2, groups=4),
+                (1, 4, 5),
+            ),
+            (
+                "grouped 2d",
+                self._deconv(2, 8, 8, 4, 2, padding=1, groups=4),
+                (1, 8, 6, 6),
+            ),
+            (
+                "depthwise 2d with a negative pad",
+                self._deconv(2, 8, 8, 3, 2, padding=2, groups=8),
+                (1, 8, 6, 6),
+            ),
             ("dilated", self._deconv(1, 4, 4, 4, 2, dilation=2), (1, 4, 5)),
             ("kernel not a multiple", self._deconv(1, 4, 4, 3, 2), (1, 4, 5)),
             ("stride 1", self._deconv(1, 4, 4, 2, 1), (1, 4, 5)),
@@ -726,3 +964,23 @@ class TestDecomposeConvTransposePass(unittest.TestCase):
                 return torch.nn.functional.conv_transpose1d(x, weight, stride=2)
 
         self._check_left_alone(QuantizedDeconv(), (torch.randn(1, 4, 6),))
+
+    class QuantizedDwDeconv(torch.nn.Module):
+        # The XNNPACK quantizer never annotates grouped transposed convs, so
+        # build the dequantized weight by hand.
+        def __init__(self):
+            super().__init__()
+            self.register_buffer(
+                "weight", torch.randint(-128, 127, (8, 1, 4, 4), dtype=torch.int8)
+            )
+
+        def forward(self, x):
+            weight = torch.ops.quantized_decomposed.dequantize_per_tensor(
+                self.weight, 0.02, 0, -128, 127, torch.int8
+            )
+            return torch.nn.functional.conv_transpose2d(
+                x, weight, stride=2, padding=1, groups=8
+            )
+
+    def test_dequantized_depthwise_weight_is_left_alone(self):
+        self._check_left_alone(self.QuantizedDwDeconv(), (torch.randn(1, 8, 6, 6),))
