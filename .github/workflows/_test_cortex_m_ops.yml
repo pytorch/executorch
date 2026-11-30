@@ -39,6 +39,7 @@ jobs:
       submodules: 'recursive'
       ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       timeout: ${{ inputs.timeout }}
+      upload-test-run-reports: true
       script: |
         # The generic Linux job chooses to use base env, not the one setup by the image
         CONDA_ENV=$(conda env list --json | jq -r ".envs | .[-1]")
@@ -59,6 +60,8 @@ jobs:
         # op set, implementation tests check FVP numerics. Both are parametrized
         # over --cortex-m-target, so a future target-dependent lowering change is
         # caught here. (cortex-m55 runs on pull via the full-suite job.)
-        pytest -c backends/arm/test/pytest.ini \
+        source .ci/scripts/torchci-report-args.sh cortex-m-ops-${{ matrix.target }}
+        pytest "${TORCHCI_REPORT_ARGS[@]}" --rootdir=. \
+          -c backends/arm/test/pytest.ini \
           backends/cortex_m/test/ops \
           --cortex-m-target=${{ matrix.target }}
