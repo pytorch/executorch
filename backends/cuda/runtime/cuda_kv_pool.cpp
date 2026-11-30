@@ -56,11 +56,13 @@ CudaKVPool::CudaKVPool(
     std::vector<Layer> layers,
     std::vector<SideBuffer> side_buffers,
     slimc10::ScalarType storage_dtype,
-    int64_t initial_rows)
+    int64_t initial_rows,
+    bool allow_in_place_growth)
     : layers_(std::move(layers)),
       side_specs_(std::move(side_buffers)),
       storage_dtype_(storage_dtype),
-      initial_rows_(initial_rows) {
+      initial_rows_(initial_rows),
+      allow_in_place_growth_(allow_in_place_growth) {
   for (const Layer& layer : layers_) {
     if (layer.growable) {
       max_rows_ = std::max(max_rows_, layer.declared_rows);
@@ -80,9 +82,8 @@ CudaKVPool::~CudaKVPool() {
   const auto device = CUDAGuard::create(device_);
   (void)device;
   (void)cudaDeviceSynchronize();
-  for (auto& allocation : allocations_) {
-    release(allocation.k, cudaStreamPerThread);
-    release(allocation.v, cudaStreamPerThread);
+  for (size_t index = 0; index < allocations_.size(); ++index) {
+    discard(layers_[index], allocations_[index], cudaStreamPerThread);
   }
   for (void* buffer : side_buffers_) {
     release(buffer, cudaStreamPerThread);
@@ -244,6 +245,38 @@ Error CudaKVPool::allocate_layer(
   return Error::Ok;
 }
 
+Error CudaKVPool::reserve_layer(const Layer& layer, Allocation& out) {
+  const size_t bytes =
+      row_bytes(layer) * static_cast<size_t>(layer.declared_rows);
+  for (auto* buffer : {&out.mapped_k, &out.mapped_v}) {
+    auto reserved = CudaVirtualBuffer::reserve(device_, bytes);
+    ET_CHECK_OK_OR_RETURN_ERROR(reserved.error());
+    *buffer = std::move(reserved.get());
+  }
+  out.k = out.mapped_k->data();
+  out.v = out.mapped_v->data();
+  return Error::Ok;
+}
+
+// Maps at least `rows` rows of both reservations. The granule rounding may map
+// more, and every whole row mapped counts as held. On failure the layer keeps
+// what was mapped, and counted, before.
+Error CudaKVPool::map_layer(const Layer& layer, int64_t rows, Allocation& out) {
+  const size_t bytes = row_bytes(layer);
+  for (CudaVirtualBuffer* buffer : {out.mapped_k.get(), out.mapped_v.get()}) {
+    const size_t before = buffer->mapped_bytes();
+    const Error error = buffer->map(bytes * static_cast<size_t>(rows));
+    allocated_bytes_ += static_cast<int64_t>(buffer->mapped_bytes() - before);
+    ET_CHECK_OK_OR_RETURN_ERROR(error);
+  }
+  out.rows = std::min<int64_t>(
+      layer.declared_rows,
+      static_cast<int64_t>(
+          std::min(out.mapped_k->mapped_bytes(), out.mapped_v->mapped_bytes()) /
+          bytes));
+  return Error::Ok;
+}
+
 void CudaKVPool::release(void* ptr, cudaStream_t stream) {
   if (device_known_ && ptr != nullptr) {
     CudaAllocator::deallocate_async(ptr, device_, stream);
@@ -254,10 +287,16 @@ void CudaKVPool::discard(
     const Layer& layer,
     Allocation& allocation,
     cudaStream_t stream) {
-  allocated_bytes_ -=
-      static_cast<int64_t>(2 * row_bytes(layer) * allocation.rows);
-  release(allocation.k, stream);
-  release(allocation.v, stream);
+  if (allocation.mapped_k) {
+    allocated_bytes_ -= static_cast<int64_t>(
+        allocation.mapped_k->mapped_bytes() +
+        (allocation.mapped_v ? allocation.mapped_v->mapped_bytes() : 0));
+  } else {
+    allocated_bytes_ -=
+        static_cast<int64_t>(2 * row_bytes(layer) * allocation.rows);
+    release(allocation.k, stream);
+    release(allocation.v, stream);
+  }
   allocation = Allocation{};
 }
 
@@ -284,8 +323,19 @@ Error CudaKVPool::follow_previous_step(cudaStream_t stream) {
 // A first step wider than the initial rows is allocated at its own width
 // rather than allocated and immediately grown. All or nothing: a failure frees
 // what was allocated so far, and the next step may try again.
+//
+// A pool that grows in place maps the growable layers spanning more than one
+// granule and allocates the others whole, as their first granule would hold
+// them anyway.
 Error CudaKVPool::allocate_initial(int64_t required_rows, cudaStream_t stream) {
   const int64_t growable_rows = std::max<int64_t>(initial_rows_, required_rows);
+  const size_t granule =
+      allow_in_place_growth_ ? CudaVirtualBuffer::granularity(device_) : 0;
+  const auto mappable = [&](const Layer& layer) {
+    return granule > 0 && layer.growable &&
+        row_bytes(layer) * static_cast<size_t>(layer.declared_rows) > granule;
+  };
+  in_place_ = std::any_of(layers_.begin(), layers_.end(), mappable);
   std::vector<Allocation> allocated;
   allocated.reserve(layers_.size());
   auto roll_back = [&]() {
@@ -294,16 +344,25 @@ Error CudaKVPool::allocate_initial(int64_t required_rows, cudaStream_t stream) {
     }
   };
   for (const Layer& layer : layers_) {
-    const int64_t rows = layer.growable
+    const int64_t rows = layer.growable && (!in_place_ || mappable(layer))
         ? std::min(growable_rows, layer.declared_rows)
         : layer.declared_rows;
     Allocation allocation;
-    const Error error = allocate_layer(layer, rows, stream, allocation);
+    Error error = Error::Ok;
+    if (in_place_ && mappable(layer)) {
+      error = reserve_layer(layer, allocation);
+      if (error == Error::Ok) {
+        error = map_layer(layer, rows, allocation);
+      }
+    } else {
+      error = allocate_layer(layer, rows, stream, allocation);
+    }
     if (error != Error::Ok) {
+      discard(layer, allocation, stream);
       roll_back();
       return error;
     }
-    allocated.push_back(allocation);
+    allocated.push_back(std::move(allocation));
   }
   const Error side_error = allocate_side_buffers(stream);
   if (side_error != Error::Ok) {
@@ -311,13 +370,15 @@ Error CudaKVPool::allocate_initial(int64_t required_rows, cudaStream_t stream) {
     return side_error;
   }
   allocations_ = std::move(allocated);
-  rows_ = growable_rows;
+  rows_ = in_place_ ? held_rows() : growable_rows;
   allocated_ = true;
   ET_LOG(
       Info,
-      "offgraph_kv: initialized flat_capacity=%lld allocated_bytes=%lld",
+      "offgraph_kv: initialized flat_capacity=%lld allocated_bytes=%lld "
+      "in_place=%d",
       static_cast<long long>(rows_),
-      static_cast<long long>(allocated_bytes_));
+      static_cast<long long>(allocated_bytes_),
+      static_cast<int>(in_place_));
   return Error::Ok;
 }
 
@@ -368,6 +429,9 @@ Error CudaKVPool::grow(
     int64_t new_rows,
     int64_t live_rows,
     cudaStream_t stream) {
+  if (in_place_) {
+    return grow_in_place(new_rows);
+  }
   const int64_t old_rows = rows_;
   std::vector<std::pair<size_t, Allocation>> replacements;
   auto roll_back = [&]() {
@@ -387,7 +451,7 @@ Error CudaKVPool::grow(
       roll_back();
       return error;
     }
-    replacements.emplace_back(index, replacement);
+    replacements.emplace_back(index, std::move(replacement));
   }
   for (const auto& [index, replacement] : replacements) {
     const Allocation& current = allocations_.at(index);
@@ -414,7 +478,7 @@ Error CudaKVPool::grow(
   for (auto& [index, replacement] : replacements) {
     Allocation& current = allocations_.at(index);
     discard(layers_[index], current, stream);
-    current = replacement;
+    current = std::move(replacement);
   }
   rows_ = new_rows;
   growth_count_++;
@@ -446,6 +510,71 @@ Error CudaKVPool::grow(
       static_cast<long long>(allocated_bytes_),
       static_cast<long long>(growth_count_));
   return Error::Ok;
+}
+
+// Maps more of every growable layer's reservation. Nothing moves, so the rows
+// already written stay where they are, every binding stays valid and every
+// captured graph keeps replaying. The new rows lie past any row queued work
+// may touch, so mapping them needs no ordering on the stream. All or nothing:
+// a failure unmaps what this growth mapped, and nothing reads those rows yet.
+Error CudaKVPool::grow_in_place(int64_t new_rows) {
+  const int64_t old_rows = rows_;
+  struct Mapped {
+    size_t index;
+    size_t k_bytes;
+    size_t v_bytes;
+    int64_t rows;
+  };
+  std::vector<Mapped> grown;
+  for (size_t index = 0; index < layers_.size(); ++index) {
+    const Layer& layer = layers_[index];
+    Allocation& allocation = allocations_.at(index);
+    const int64_t rows = std::min(new_rows, layer.declared_rows);
+    if (!layer.growable || rows <= allocation.rows) {
+      continue;
+    }
+    grown.push_back(
+        {index,
+         allocation.mapped_k->mapped_bytes(),
+         allocation.mapped_v->mapped_bytes(),
+         allocation.rows});
+    const Error error = map_layer(layer, rows, allocation);
+    if (error != Error::Ok) {
+      for (const Mapped& before : grown) {
+        Allocation& undone = allocations_[before.index];
+        allocated_bytes_ -= static_cast<int64_t>(
+            undone.mapped_k->mapped_bytes() + undone.mapped_v->mapped_bytes() -
+            before.k_bytes - before.v_bytes);
+        undone.mapped_k->truncate(before.k_bytes);
+        undone.mapped_v->truncate(before.v_bytes);
+        undone.rows = before.rows;
+      }
+      return error;
+    }
+  }
+  rows_ = held_rows();
+  growth_count_++;
+  ET_LOG(
+      Info,
+      "offgraph_kv: grew in place flat_capacity=%lld->%lld "
+      "allocated_bytes=%lld growth_count=%lld",
+      static_cast<long long>(old_rows),
+      static_cast<long long>(rows_),
+      static_cast<long long>(allocated_bytes_),
+      static_cast<long long>(growth_count_));
+  return Error::Ok;
+}
+
+// The shared row count every growable layer holds, up to its declared rows.
+int64_t CudaKVPool::held_rows() const {
+  int64_t rows = max_rows_;
+  for (size_t index = 0; index < layers_.size(); ++index) {
+    const Layer& layer = layers_[index];
+    if (layer.growable && allocations_[index].rows < layer.declared_rows) {
+      rows = std::min(rows, allocations_[index].rows);
+    }
+  }
+  return rows;
 }
 
 Error CudaKVPool::build_descriptors(CudaDelegateHandle* handle) {

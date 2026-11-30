@@ -16,11 +16,14 @@
 // `forward_{N}` methods of exactly N tokens, each captured into a CUDA graph,
 // and optionally one dynamic `forward_others` for anything wider. Each forward
 // runs the method with the smallest width that holds it; a static method's
-// extra rows are padding.
+// extra rows are padding. The forwards share their planned device memory (the
+// logits): they run one at a time, and each one's outputs are consumed before
+// the next runs.
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -34,6 +37,8 @@
 #include <executorch/extension/llm/cache/cache_registry.h>
 #include <executorch/extension/module/module.h>
 #include <executorch/extension/tensor/tensor_ptr.h>
+#include <executorch/runtime/core/device_memory_buffer.h>
+#include <executorch/runtime/core/hierarchical_allocator.h>
 #include <executorch/runtime/core/result.h>
 #include <executorch/runtime/platform/compiler.h> // ET_EXPERIMENTAL
 
@@ -51,13 +56,14 @@ inline constexpr char kMaxCellsMethod[] = "get_offgraph_kv_max_cells";
 // Published instead of the cell count by a program whose KV cache keeps a
 // private history per sequence.
 inline constexpr char kMaxSeqsMethod[] = "get_offgraph_kv_max_seqs";
-// Optional: the fewest selected rows forward_others was exported for. Its
-// selector is padded up to it. Defaults to 1.
+// Optional: the fewest tokens and selected rows forward_others was exported
+// for. Narrower steps and selectors are padded up to it. Defaults to 1.
 inline constexpr char kMinSelectedRowsMethod[] = "get_min_prefill_chunk";
 // Optional device samplers (extension/llm/batching/sampler.py). With them the
 // forward methods may return device-resident logits: kSampleMethod takes
 // (logits [R, V], params [R, 4] float32) and kArgmaxMethod (logits [R, V]),
-// both returning Long [R], and only the tokens come back to the host.
+// both returning Long [R], and only the tokens come back to the host. Rows
+// past a sampler's widest R are sampled in several calls.
 inline constexpr char kSampleMethod[] = "sample";
 inline constexpr char kArgmaxMethod[] = "sample_argmax";
 // Optional dynamic forward over the same cache that takes decoder inputs
@@ -75,6 +81,15 @@ struct CudaExecutorOptions {
   bool cuda_graph_for_static_methods = true;
   // Other static methods of the program to capture, e.g. a model adapter's.
   std::vector<std::string> additional_cuda_graph_methods;
+  // Static methods wider than this many tokens are left out, neither loaded
+  // nor captured, and the steps they would serve run through forward_others,
+  // so a padded static method and the dynamic one can be compared at one
+  // batch size. The program must export a forward_others that takes every
+  // width above the widest static method left; narrower steps pad to
+  // kMinSelectedRowsMethod tokens. That bound is not published, so an older
+  // artifact whose forward_others starts at its widest static method is not
+  // rejected and may compute wrong steps. Negative keeps every static method.
+  int max_static_method_tokens = -1;
 };
 
 struct CudaExecutorConfig {
@@ -85,6 +100,7 @@ struct CudaExecutorConfig {
   int max_sessions = 1;
   // Zero divides the available cell pool across sessions, capped by context.
   int max_session_tokens = 0;
+  // Overridden by a program that publishes kOffGraphKVDtypeMethod.
   int kv_dtype = static_cast<int>(::executorch::aten::ScalarType::BFloat16);
   int initial_capacity = -1;
   CudaExecutorOptions options;
@@ -155,8 +171,10 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   //
   // `max_sessions` counts every resident session, clones included, and each
   // reserves `max_session_tokens` cells; together they must fit the program's
-  // max_cells. `kv_dtype` is the ET ScalarType K/V is stored in; a negative
-  // `initial_capacity` starts the pools at the cache's default.
+  // max_cells. `kv_dtype` is the ET ScalarType K/V is stored in, unless the
+  // program publishes kOffGraphKVDtypeMethod. The pools start at
+  // `initial_capacity` (a negative one takes the cache's default) and grow on
+  // demand; a capacity holding every session's budget never grows.
   static ::executorch::runtime::Result<std::unique_ptr<CudaExecutor>> create(
       std::unique_ptr<::executorch::extension::Module> module,
       int max_sessions,
@@ -171,7 +189,8 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   }
 
   // Loads every method here, so the delegate that resolves the cache binds on
-  // the thread that runs it.
+  // the thread that runs it, then runs each forward on a scratch sequence so
+  // the static methods are captured before the first request.
   bool initialize() override;
 
   std::optional<llm_batching::SessionId> open_session() override;
@@ -251,8 +270,9 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
       std::int32_t vocab_size,
       std::vector<ForwardMethod> methods,
       int min_selected_rows,
-      bool has_sampler,
-      bool has_argmax);
+      int max_dynamic_rows,
+      int sample_rows,
+      int argmax_rows);
 
   // Draws one token per row of `logits`, rows [0, sessions.size()), on the
   // device; returns them in row order.
@@ -267,10 +287,25 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   bool execute_embeddings(
       const RawTargetStep& step,
       const std::function<bool(const RawTargetOutput&)>& consume);
+  bool prewarm();
+  ::executorch::runtime::Error share_planned_memory();
+
+  // One method's planned buffers: its own host buffers, and views of the
+  // shared device buffers.
+  struct PlannedMemory {
+    std::vector<std::vector<std::uint8_t>> host;
+    std::vector<::executorch::runtime::Span<std::uint8_t>> buffers;
+    std::vector<::executorch::runtime::etensor::Device> devices;
+    std::unique_ptr<::executorch::runtime::HierarchicalAllocator> allocator;
+  };
 
   // Ordered so the module dies first, releasing the delegates that resolved
-  // the cache before the registry entry naming it goes.
+  // the cache before the registry entry naming it goes, and the methods before
+  // the planned memory they hold.
   llm_cache::InstallGuard install_guard_;
+  std::vector<::executorch::runtime::DeviceMemoryBuffer>
+      shared_planned_buffers_;
+  std::map<std::string, PlannedMemory> planned_memory_;
   std::unique_ptr<::executorch::extension::Module> module_;
   llm_cache::BatchControl* const ctl_;
   const CudaKVCache* const kv_;
@@ -283,6 +318,7 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   struct EmbeddingsMethod {
     int max_tokens;
     int min_tokens;
+    int max_rows;
     std::int64_t hidden;
     ::executorch::aten::ScalarType dtype;
     std::uint64_t calls = 0;
@@ -290,7 +326,12 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   std::optional<EmbeddingsMethod> embeddings_method_;
   std::optional<InputEmbedder> embedder_;
   int min_selected_rows_;
+  // The widest selector forward_others takes.
+  int max_dynamic_rows_;
   llm_batching::util::SessionTable sessions_;
+  // Each device sampler's widest call, or 0 without it.
+  int sample_rows_;
+  int argmax_rows_;
   bool has_sampler_;
   bool has_argmax_;
   // Device staging for the sampler's params, grown to the widest row count.
@@ -299,6 +340,9 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   // Where the first forward's logits lived. Host and device sampling advance
   // separate generators, so every forward must agree.
   std::optional<bool> device_logits_;
+  bool capture_static_methods_ = true;
+  int prewarm_tokens_ = 0;
+  bool prewarmed_ = false;
   bool initialized_ = false;
   bool raw_executing_ = false;
 };

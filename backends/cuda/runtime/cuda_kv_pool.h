@@ -18,6 +18,7 @@
 #include <executorch/backends/aoti/slim/c10/core/ScalarType.h>
 #include <executorch/backends/aoti/slim/core/slim_tensor.h>
 #include <executorch/backends/cuda/runtime/cuda_delegate_handle.h>
+#include <executorch/backends/cuda/runtime/cuda_virtual_buffer.h>
 #include <executorch/extension/cuda/runtime_api.h>
 #include <executorch/runtime/core/error.h>
 #include <executorch/runtime/core/result.h>
@@ -30,9 +31,15 @@ namespace executorch::backends::cuda {
 // what is the owning cache's business, never this class's.
 //
 // Growable layers share one row count that grows geometrically, each layer
-// holding that many rows up to its declared rows, moving their storage; fixed
-// layers and side buffers are allocated once and never move, so a program may
-// capture their addresses.
+// holding that many rows up to its declared rows. Where the device supports
+// virtual memory management, each growable layer reserves address space for
+// its declared rows and maps more of it as it grows, so its storage never
+// moves; otherwise growth reallocates the layers and copies their live rows.
+// A growable layer that fits in one mapping granule gains nothing from
+// mapping: a pool that grows in place allocates it whole, and a pool made
+// only of such layers grows by copying.
+// Fixed layers and side buffers are allocated once and never move, so a
+// program may capture their addresses.
 //
 // Not thread-safe: the owning cache serializes every call.
 class CudaKVPool final {
@@ -53,11 +60,13 @@ class CudaKVPool final {
     std::vector<int64_t> sizes;
   };
 
+  // `allow_in_place_growth` false keeps the copying growth on any device.
   CudaKVPool(
       std::vector<Layer> layers,
       std::vector<SideBuffer> side_buffers,
       ::executorch::backends::aoti::slim::c10::ScalarType storage_dtype,
-      int64_t initial_rows);
+      int64_t initial_rows,
+      bool allow_in_place_growth = true);
 
   CudaKVPool(const CudaKVPool&) = delete;
   CudaKVPool& operator=(const CudaKVPool&) = delete;
@@ -106,7 +115,7 @@ class CudaKVPool final {
   void* side_buffer(size_t index) const;
   size_t side_buffer_bytes(size_t index) const;
   // Device pointer of layer `index`'s K or V storage, which moves when a
-  // growable layer grows. Precondition: allocated().
+  // growable layer grows unless grows_in_place(). Precondition: allocated().
   void* layer_data(size_t index, bool value) const;
   // The stream of the latest step, on which side-buffer writes must be issued.
   cudaStream_t stream() const {
@@ -127,12 +136,20 @@ class CudaKVPool final {
   int64_t growth_count() const {
     return growth_count_;
   }
+  // Whether growth maps more of a reservation instead of moving the storage.
+  // Decided by the first prepare().
+  bool grows_in_place() const {
+    return in_place_;
+  }
 
  private:
   struct Allocation {
     void* k{nullptr};
     void* v{nullptr};
     int64_t rows{0};
+    // Set for a growable layer of a pool that grows in place.
+    std::unique_ptr<CudaVirtualBuffer> mapped_k;
+    std::unique_ptr<CudaVirtualBuffer> mapped_v;
   };
 
   enum class Slot { Key, Value, Side };
@@ -156,11 +173,15 @@ class CudaKVPool final {
       int64_t rows,
       cudaStream_t stream,
       Allocation& out);
+  runtime::Error reserve_layer(const Layer& layer, Allocation& out);
+  runtime::Error map_layer(const Layer& layer, int64_t rows, Allocation& out);
   void release(void* ptr, cudaStream_t stream);
   void discard(const Layer& layer, Allocation& allocation, cudaStream_t stream);
   runtime::Error allocate_initial(int64_t required_rows, cudaStream_t stream);
   runtime::Error allocate_side_buffers(cudaStream_t stream);
   runtime::Error grow(int64_t new_rows, int64_t live_rows, cudaStream_t stream);
+  runtime::Error grow_in_place(int64_t new_rows);
+  int64_t held_rows() const;
   runtime::Error build_descriptors(CudaDelegateHandle* handle);
   runtime::Error check_compiled(
       CudaDelegateHandle* handle,
@@ -174,6 +195,8 @@ class CudaKVPool final {
   ::executorch::backends::aoti::slim::c10::ScalarType storage_dtype_;
   int64_t initial_rows_;
   int64_t max_rows_{0};
+  bool allow_in_place_growth_;
+  bool in_place_{false};
 
   int device_{0};
   bool device_known_{false};
