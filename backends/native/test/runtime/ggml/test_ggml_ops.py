@@ -2553,6 +2553,54 @@ class GgmlOpsTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, r"2\^24"):
             self._check(Lambda(topk), (torch.tensor([[16777217, 2, 1]]),))
 
+    def test_topk_of_softmax_sorts_once(self):
+        # A router's probabilities over 16 experts, the top 4 of each token,
+        # also as the graph's last op.
+        logits = torch.randperm(48).float().reshape(3, 16) / 5
+        for name, router in (
+            ("values_and_indices", lambda x: torch.topk(torch.softmax(x, -1), 4)),
+            ("values", lambda x: torch.topk(torch.softmax(x, -1), 4).values),
+            (
+                "rank_3",
+                lambda x: torch.topk(torch.softmax(x.reshape(3, 1, 16), -1), 4),
+            ),
+        ):
+            with self.subTest(name):
+                ops = collections.Counter()
+                self._check(Lambda(router), (logits,), graph_ops=ops)
+                # One argsort and one gather per graph, not the NaN order's two
+                # sorts, three gathers and fill.
+                self.assertEqual(ops["ARGSORT"], ops["SOFT_MAX"])
+                self.assertEqual(ops["GET_ROWS"], ops["SOFT_MAX"])
+                self.assertEqual(ops["FILL"], 0)
+
+    @requires_option_tests
+    def test_exact_topk_of_softmax_keeps_nan_rows(self):
+        # exact_topk_for_testing ranks a softmax's NaN row as eager does, with
+        # the exact order's two argsorts instead of the router's one.
+        logits = torch.arange(32.0).reshape(2, 16) / 7
+        logits[0, 3] = float("nan")
+        ops = collections.Counter()
+        self._check(
+            Lambda(lambda x: torch.topk(torch.softmax(x, dim=-1), 4).values),
+            (logits,),
+            graph_ops=ops,
+            exact_topk_for_testing=True,
+        )
+        self.assertEqual(ops["ARGSORT"], 2 * ops["SOFT_MAX"])
+
+    @unittest.skipIf(
+        _BACKEND in ("cuda", "hip"),
+        "ggml-cuda's fused top-k of a softmax returns -FLT_MAX for a NaN row",
+    )
+    def test_topk_of_softmax_keeps_nan_rows(self):
+        logits = torch.arange(32.0).reshape(2, 16) / 7
+        logits[0, 3] = float("nan")
+        self._check(
+            Lambda(lambda x: torch.topk(torch.softmax(x, dim=-1), 4).values),
+            (logits,),
+        )
+
     def test_symbolic_neg_slices_from_the_end(self):
         class Tail(torch.nn.Module):
             def forward(self, x, buffer):
