@@ -169,6 +169,19 @@ bool GraphBuilder::lower_mul_by_host_flag(const Node& node) {
   return true;
 }
 
+// The sum `id` holds when only one op reads it, through reshapes that keep
+// its shape, else nullptr.
+ggml_tensor* GraphBuilder::single_use_sum(ValueId id) const {
+  if (method_.graph.value(id).consumer_ids.size() != 1) {
+    return nullptr;
+  }
+  ggml_tensor* t = view(id).tensor;
+  while (t->op == GGML_OP_RESHAPE && ggml_are_same_shape(t, t->src[0])) {
+    t = t->src[0];
+  }
+  return t->op == GGML_OP_ADD && t->type == GGML_TYPE_F32 ? t : nullptr;
+}
+
 // The top k of a router's softmax divided by their sum over the last dim
 // lowers to llama.cpp's normalization of its routing weights: reshape,
 // sum_rows, clamp, div and reshape, entered right after the top k's
@@ -363,6 +376,24 @@ void GraphBuilder::lower_binary(const Node& node, const std::string& key) {
         reversed_extents(rhs_ref.sizes) == reversed_extents(out_sizes)) {
       lhs_ref = rows_arg(node, "other", 1);
       rhs_ref = view(tensor_arg_id(node, "self", 0));
+    }
+    // ggml-cuda adds consecutive sums that chain through their left operand
+    // in one kernel, so a sum of a value other ops read too and a sum only
+    // this one reads, e.g. a residual and a MoE layer's routed plus shared
+    // output, puts the latter on the left, as llama.cpp adds them.
+    if (key == "aten.add.Tensor" && lhs_ref.sizes == rhs_ref.sizes &&
+        lhs_ref.tensor->type == GGML_TYPE_F32 &&
+        rhs_ref.tensor->type == GGML_TYPE_F32) {
+      const ValueId self = tensor_arg_id(node, "self", 0);
+      const ValueId other = rhs_arg.arg.as_tensor().id;
+      ggml_tensor* left_sum = single_use_sum(self);
+      if (ggml_tensor* right_sum = single_use_sum(other);
+          left_sum == nullptr && right_sum != nullptr) {
+        lhs_ref = TensorRef{right_sum, rhs_ref.sizes};
+        rhs_ref = view(self);
+      } else if (left_sum != nullptr) {
+        lhs_ref.tensor = left_sum;
+      }
     }
     BinaryOperands operands =
         tensor_operands(lhs_ref, rhs_ref, /*force_f32=*/false);

@@ -378,6 +378,7 @@ class GraphBuilder {
   void lower_softplus(const Node& node);
   bool lower_mul_by_host_flag(const Node& node);
   bool lower_normalized_topk(const Node& node);
+  ggml_tensor* single_use_sum(ValueId id) const;
   ggml_tensor* nan_mask(ggml_tensor* x);
   TensorRef permuted(const TensorRef& input, const std::vector<int64_t>& dims);
   // The `self` of a reduction as ggml rows of the reduced elements, and the
