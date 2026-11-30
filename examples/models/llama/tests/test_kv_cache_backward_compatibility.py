@@ -91,16 +91,21 @@ class KVCacheBackwardCompatibilityTest(unittest.TestCase):
         self.assertEqual(converted.k_cache.shape, (1, 10, 2, 8))
 
     def test_ring_factories_keep_legacy_two_argument_calls(self):
-        custom = CustomRingKVCache.from_custom_kv_cache(
-            CustomKVCache(1, 64, 2, 8, torch.float64), 4
-        )
+        for source in [
+            CustomKVCache(1, 64, 2, 8, torch.float64),
+            KVCache(1, 64, 2, 8, True, torch.float64),
+        ]:
+            with self.subTest(source=type(source)):
+                custom = CustomRingKVCache.from_custom_kv_cache(source, 4)
+                self.assertEqual(custom.k_cache.shape, (1, 8, 2, 8))
+                self.assertEqual(custom.k_cache.dtype, torch.float64)
+                self.assertEqual(custom.window_size, 4)
+                sized = CustomRingKVCache.from_custom_kv_cache(source, 4, max_seq_len=3)
+                self.assertEqual(sized.k_cache.shape, (1, 7, 2, 8))
         quantized = QuantizedRingKVCache.from_quantized_kv_cache(
             QuantizedKVCache(1, 64, 2, 8), 4
         )
-        self.assertEqual(custom.k_cache.shape, (1, 8, 2, 8))
-        self.assertEqual(custom.k_cache.dtype, torch.float64)
         self.assertEqual(quantized.k_cache.shape, (1, 8, 2, 8))
-        self.assertEqual(custom.window_size, 4)
         self.assertEqual(quantized.window_size, 4)
 
     def test_ring_transformation_keeps_legacy_capacity_and_new_opt_in(self):

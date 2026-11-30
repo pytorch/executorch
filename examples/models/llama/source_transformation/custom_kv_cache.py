@@ -1003,8 +1003,12 @@ class CustomRingKVCache(CustomKVCache):
         sliding_window_size,
         max_seq_len=None,
     ):
-        # CustomKVCache storage is [B, S, H, D].
-        max_batch_size, max_context_length, n_heads, head_dim = kv_cache.k_cache.shape
+        max_batch_size, n_heads, max_context_length, head_dim = kv_cache.k_cache.shape
+        if isinstance(kv_cache, CustomKVCache):
+            # CustomKVCache storage is [B, S, H, D].
+            max_batch_size, max_context_length, n_heads, head_dim = (
+                kv_cache.k_cache.shape
+            )
         return cls(
             max_batch_size,
             sliding_window_size if max_seq_len is None else max_context_length,
