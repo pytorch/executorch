@@ -85,6 +85,7 @@ struct CudaExecutorConfig {
   int max_sessions = 1;
   // Zero divides the available cell pool across sessions, capped by context.
   int max_session_tokens = 0;
+  // Overridden by a program that publishes kOffGraphKVDtypeMethod.
   int kv_dtype = static_cast<int>(::executorch::aten::ScalarType::BFloat16);
   int initial_capacity = -1;
   CudaExecutorOptions options;
@@ -155,8 +156,10 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   //
   // `max_sessions` counts every resident session, clones included, and each
   // reserves `max_session_tokens` cells; together they must fit the program's
-  // max_cells. `kv_dtype` is the ET ScalarType K/V is stored in; a negative
-  // `initial_capacity` starts the pools at the cache's default.
+  // max_cells. `kv_dtype` is the ET ScalarType K/V is stored in, unless the
+  // program publishes kOffGraphKVDtypeMethod. The pools start at
+  // `initial_capacity` (a negative one takes the cache's default) and grow on
+  // demand; a capacity holding every session's budget never grows.
   static ::executorch::runtime::Result<std::unique_ptr<CudaExecutor>> create(
       std::unique_ptr<::executorch::extension::Module> module,
       int max_sessions,
@@ -171,7 +174,8 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   }
 
   // Loads every method here, so the delegate that resolves the cache binds on
-  // the thread that runs it.
+  // the thread that runs it, then runs each forward on a scratch sequence so
+  // the static methods are captured before the first request.
   bool initialize() override;
 
   std::optional<llm_batching::SessionId> open_session() override;
@@ -267,6 +271,7 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   bool execute_embeddings(
       const RawTargetStep& step,
       const std::function<bool(const RawTargetOutput&)>& consume);
+  bool prewarm();
 
   // Ordered so the module dies first, releasing the delegates that resolved
   // the cache before the registry entry naming it goes.
@@ -299,6 +304,9 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   // Where the first forward's logits lived. Host and device sampling advance
   // separate generators, so every forward must agree.
   std::optional<bool> device_logits_;
+  bool capture_static_methods_ = true;
+  int prewarm_tokens_ = 0;
+  bool prewarmed_ = false;
   bool initialized_ = false;
   bool raw_executing_ = false;
 };
