@@ -407,3 +407,46 @@ export.
 For direct HTTP requests, the opt-out is
 `"chat_template_kwargs": { "return_reasoning": false }`. The flag must be a JSON
 boolean; strings, numbers, and `null` return a 400 error.
+
+## NVFP4 GGUF on CUDA
+
+NVFP4 (GGML type 40) GGUF weights are paired with their `.scale` (and
+`.input_scale`) companions by tensor name, losslessly repacked, and packed for
+the CUDA NVFP4 kernels at export time. Q/K/O-gate and gate/up projections are
+fused.
+
+```bash
+python -m executorch.examples.models.muse_glimmer.export.export_solo \
+  --backend cuda --gguf /path/to/model-nvfp4.gguf \
+  --output-dir /path/to/export --max-seq-len 131072 --nvfp4-act auto
+```
+
+`--nvfp4-act` (also accepted by `export_dflash`) sets `ET_CUDA_NVFP4_ACT`:
+`auto` times NVFP4 (W4A4) against BF16 (W4A16) activations per shape at export
+time where native FP4 is available (SM120), and on other NVIDIA GPUs times
+single-token decode W4A16 against INT8 activations (W4A8, dp4a); `w4a4` forces
+NVFP4 activations (SM120 required), `w4a8` forces the W4A8 decode GEMV (NVIDIA
+only), and `w4a16` forces BF16 activations. Linears with 5..16 rows (static,
+or dynamic bounded by 16) take the small-M bucket kernels, as do `auto`/`w4a16`
+linears with 2..4 rows without native FP4; `w4a4`, and fused gate/up
+projections on SM120 under `auto` with BF16 activations, keep their FP4 kernels
+(`ET_CUDA_NVFP4_SMALL_M=0` turns the buckets off). The choice is compiled
+into each exported method. `--nvfp4-static-act` (`export_solo` only) uses the checkpoint's
+`.input_scale` as a static activation scale; by default activations are scaled
+per row, as llama.cpp does. A fused group whose shards carry different
+`.input_scale` values stays unfused in every layer.
+
+Without native FP4 (below SM120, and on ROCm), each NVFP4 prefill linear whose
+M is not statically at most 64 compiles to whole-weight dequant + matmul by
+default. That is decided per linear from its M bound at export: the decoder
+linears of a dynamic-M prefill method dequantize, while its LM head over at
+most 64 selected rows stays fused. Dequant + matmul is faster for long prompts
+(and, on A100, short ones; about 13% slower per layer for prompts up to 64
+tokens on H100). Setting `ET_CUDA_NVFP4_PREFILL_IMPL=kernel` at export keeps
+the fused NVFP4 kernels for every method; `dequant` forces dequant + matmul,
+except under `--nvfp4-act w4a4` or `ET_CUDA_NVFP4_PREFILL_OUTPUT=fp32`, which
+always keep the fused kernels.
+
+The converter follows llama.cpp's bit patterns, including positive zero for
+FP4 code 8. It rejects GGML scale byte `0xff`: llama.cpp decodes that byte as
+480, which cannot be represented losslessly by a finite E4M3 scale.
