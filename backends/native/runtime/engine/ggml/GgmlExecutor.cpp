@@ -141,18 +141,40 @@ struct KeyRanges {
   bool operator==(const KeyRanges&) const = default;
 };
 
+// A one-element product operand cast from compare(x, c), with x an integer
+// the host computes from the call's inputs, such as a position flag: the
+// graph for a call where it is 1 skips the product.
+struct HostFlag {
+  ValueId operand = kInvalid;
+  ValueId compared = kInvalid;
+  std::string compare; // eq, ne, lt, le, gt or ge
+  int64_t other = 0;
+};
+
+// What a call's graph depends on besides input shapes: the attention key
+// ranges and, per host flag, 1 where the host computed it to be 1, else -1.
+struct HostKey {
+  KeyRanges key_ranges;
+  std::vector<int64_t> flags;
+
+  bool operator==(const HostKey&) const = default;
+};
+
 struct KeyRange {
   int64_t start = 0;
   int64_t end = 0;
 };
 
-// The bucketed range of keys that some query attends.
+// The bucketed range of keys that some query attends. A key index in
+// ascending order is searched in log time; any other is scanned.
 KeyRange attended_keys(
     const KeyCompare& mask,
     int64_t keys,
     const HostInts& key_index,
-    const HostInts& query) {
-  if (key_index.data.size() != static_cast<size_t>(keys) ||
+    const HostInts& query,
+    bool ascending) {
+  if (key_index.data.empty() ||
+      key_index.data.size() != static_cast<size_t>(keys) ||
       query.data.empty()) {
     return {0, keys};
   }
@@ -167,16 +189,30 @@ KeyRange attended_keys(
     }
     return mask.key_lhs ? key < hi : key > lo;
   };
-  int64_t last = -1;
-  for (int64_t j = keys - 1; j >= 0 && last < 0; --j) {
-    if (attended(key_index.data[static_cast<size_t>(j)])) {
-      last = j;
-    }
-  }
   int64_t first = 0;
-  while (first < last &&
-         !attended(key_index.data[static_cast<size_t>(first)])) {
-    ++first;
+  int64_t last = -1;
+  if (ascending) {
+    // Attended keys are a prefix of the index when it is the compare's left
+    // operand, and a suffix otherwise.
+    const std::vector<int64_t>& index = key_index.data;
+    if (mask.key_lhs) {
+      last = std::ranges::partition_point(index, attended) - index.begin() - 1;
+    } else if (attended(index.back())) {
+      last = keys - 1;
+      first = std::ranges::partition_point(
+                  index, [&](int64_t key) { return !attended(key); }) -
+          index.begin();
+    }
+  } else {
+    for (int64_t j = keys - 1; j >= 0 && last < 0; --j) {
+      if (attended(key_index.data[static_cast<size_t>(j)])) {
+        last = j;
+      }
+    }
+    while (first < last &&
+           !attended(key_index.data[static_cast<size_t>(first)])) {
+      ++first;
+    }
   }
   const int64_t needed = std::max<int64_t>(last + 1, 1);
   // Starts round down from the key before the first attended one, so a
@@ -220,6 +256,7 @@ class GgmlExecutable final : public EngineExecutable {
     index_rope_frequencies();
     index_mask_extents();
     index_offgraph_attention();
+    index_host_flags();
     fold_constants(materialized_constant_bytes);
     if (heap_copied_constant_bytes != nullptr) {
       *heap_copied_constant_bytes += heap_copied_constant_bytes_;
@@ -227,7 +264,7 @@ class GgmlExecutable final : public EngineExecutable {
     // Rejects unsupported ops and shapes at compile time, and sizes the
     // context's compute buffers for the largest inputs and key extents.
     worst_case_ =
-        std::make_shared<const GraphInstance>(build_graph(full_key_ranges()));
+        std::make_shared<const GraphInstance>(build_graph(full_host_key()));
     state_.reserved.push_back(worst_case_);
     check_host_integers_boundable(*worst_case_);
     reserve(*worst_case_);
@@ -327,7 +364,7 @@ class GgmlExecutable final : public EngineExecutable {
         bind_offgraph(offgraph_step_->rows);
       }
       if (options_.max_cached_graphs == 0) {
-        GraphInstance instance = build_graph(evaluate_key_ranges());
+        GraphInstance instance = build_graph(evaluate_host_key());
         check_host_integers(instance);
         grow_scheduler(scheduler_size(instance));
         step = prepare_offgraph(instance);
@@ -385,19 +422,19 @@ class GgmlExecutable final : public EngineExecutable {
  private:
   struct CachedGraph {
     std::vector<std::vector<int64_t>> input_sizes;
-    // Attention key ranges follow input values (positions), so they are
-    // part of the key along with the input shapes.
-    KeyRanges key_ranges;
+    // Attention key ranges and host flags follow input values (positions), so
+    // they are part of the key along with the input shapes.
+    HostKey host_key;
     GraphInstance instance;
   };
 
   // Lowering depends on input shapes, constants and the attention key ranges
-  // computed from input values, so a graph built for the same key replays
-  // with fresh input bytes. The most recently used graph is last.
+  // and host flags computed from input values, so a graph built for the same
+  // key replays with fresh input bytes. The most recently used graph is last.
   CachedGraph& cached_graph() {
-    KeyRanges key_ranges = evaluate_key_ranges();
-    const auto same_key = [this, &key_ranges](const CachedGraph& cached) {
-      if (cached.key_ranges != key_ranges) {
+    HostKey host_key = evaluate_host_key();
+    const auto same_key = [this, &host_key](const CachedGraph& cached) {
+      if (cached.host_key != host_key) {
         return false;
       }
       for (size_t i = 0; i < inputs_.size(); ++i) {
@@ -420,11 +457,10 @@ class GgmlExecutable final : public EngineExecutable {
       }
       cached_graphs_.erase(cached_graphs_.begin());
     }
-    GraphInstance instance = build_graph(key_ranges);
+    GraphInstance instance = build_graph(host_key);
     check_host_integers(instance);
     grow_scheduler(scheduler_size(instance));
-    CachedGraph cached{
-        .key_ranges = key_ranges, .instance = std::move(instance)};
+    CachedGraph cached{.host_key = host_key, .instance = std::move(instance)};
     for (const InputSlot& input : inputs_) {
       cached.input_sizes.push_back(input.sizes);
     }
@@ -2180,8 +2216,9 @@ class GgmlExecutable final : public EngineExecutable {
   GraphBuilder graph_builder(
       std::unordered_map<ValueId, int64_t> truncated,
       std::unordered_map<ValueId, int64_t> key_starts = {},
+      std::unordered_map<ValueId, int64_t> flags = {},
       const OffGraphCacheBinding* offgraph_cache = nullptr);
-  GraphInstance build_graph(const KeyRanges& key_ranges);
+  GraphInstance build_graph(const HostKey& host_key);
 
   static std::optional<int64_t> static_dim(const TensorMeta& meta, size_t i) {
     if (i >= meta.sizes.size() ||
@@ -2400,12 +2437,140 @@ class GgmlExecutable final : public EngineExecutable {
     return out;
   }
 
+  // The full key ranges, and every host flag unknown.
+  HostKey full_host_key() const {
+    return {
+        .key_ranges = full_key_ranges(),
+        .flags = std::vector<int64_t>(host_flags_.size(), -1)};
+  }
+
+  HostKey evaluate_host_key() {
+    HostKey out{.key_ranges = evaluate_key_ranges()};
+    if (host_flags_.empty()) {
+      return out;
+    }
+    HostIntEvaluator host = host_evaluator();
+    for (const HostFlag& flag : host_flags_) {
+      const HostInts* x = host.tensor(flag.compared);
+      if (x == nullptr || x->data.size() != 1) {
+        out.flags.push_back(-1);
+        continue;
+      }
+      const int64_t a = x->data.front();
+      const int64_t b = flag.other;
+      const std::string& op = flag.compare;
+      const bool truth = op == "eq" ? a == b
+          : op == "ne"              ? a != b
+          : op == "lt"              ? a < b
+          : op == "le"              ? a <= b
+          : op == "gt"              ? a > b
+                                    : a >= b;
+      // Only a flag of 1 specializes the product, so 0 shares the graph of a
+      // flag the host cannot compute.
+      out.flags.push_back(truth ? 1 : -1);
+    }
+    return out;
+  }
+
+  // Products with a one-element operand whose value follows from comparing
+  // an integer the host computes, such as a recurrent state's reset flag.
+  void index_host_flags() {
+    const Graph& graph = method_.graph;
+    std::unordered_set<ValueId> seen;
+    for (const NodeId id : graph.schedule) {
+      const Node& node = graph.node(id);
+      if (!node.is_call() || op_key(node.target) != "aten.mul.Tensor") {
+        continue;
+      }
+      for (const auto& [name, index] :
+           {std::pair<const char*, size_t>{"self", 0}, {"other", 1}}) {
+        const NamedArgument* arg = find_arg(node, name, index);
+        if (arg == nullptr || arg->arg.kind() != ArgKind::Tensor ||
+            !seen.insert(arg->arg.as_tensor().id).second) {
+          continue;
+        }
+        if (std::optional<HostFlag> flag =
+                match_host_flag(arg->arg.as_tensor().id)) {
+          host_flags_.push_back(*flag);
+        }
+      }
+    }
+  }
+
+  std::optional<HostFlag> match_host_flag(ValueId operand) const {
+    const Graph& graph = method_.graph;
+    const auto one_element = [&](ValueId id) {
+      const Value& value = graph.value(id);
+      if (!value.is_tensor()) {
+        return false;
+      }
+      const TensorMeta& meta = value.tensor_meta();
+      for (size_t i = 0; i < meta.ndim(); ++i) {
+        if (static_dim(meta, i) != 1) {
+          return false;
+        }
+      }
+      return true;
+    };
+    ValueId id = operand;
+    for (size_t depth = 0; depth < 8 && one_element(id); ++depth) {
+      const NodeId producer = graph.value(id).producer_id;
+      if (!valid(producer) || !graph.node(producer).is_call()) {
+        return std::nullopt;
+      }
+      const Node& node = graph.node(producer);
+      const std::string op = op_key(node.target);
+      const NamedArgument* self = find_arg(node, "self", 0);
+      if (self == nullptr || self->arg.kind() != ArgKind::Tensor) {
+        return std::nullopt;
+      }
+      static const std::unordered_set<std::string> kCompares = {
+          "aten.eq.Scalar",
+          "aten.ne.Scalar",
+          "aten.lt.Scalar",
+          "aten.le.Scalar",
+          "aten.gt.Scalar",
+          "aten.ge.Scalar"};
+      if (kCompares.contains(op)) {
+        const NamedArgument* other = find_arg(node, "other", 1);
+        const ValueId x = self->arg.as_tensor().id;
+        if (other == nullptr || other->arg.kind() != ArgKind::Int ||
+            valid(other->arg.as_int().id) || !one_element(x) ||
+            !is_integer(graph.value(x).tensor_meta().dtype)) {
+          return std::nullopt;
+        }
+        return HostFlag{
+            .operand = operand,
+            .compared = x,
+            .compare = op.substr(5, 2),
+            .other = other->arg.as_int().value};
+      }
+      if (op != "aten._to_copy.default" && op != "aten.clone.default" &&
+          op != "aten.alias.default") {
+        return std::nullopt;
+      }
+      id = self->arg.as_tensor().id;
+    }
+    return std::nullopt;
+  }
+
+  // Key positions of a mask span the cache's keys, so the budget of
+  // host-evaluated integers is at least the longest cache an attention
+  // reads.
   HostIntEvaluator host_evaluator() {
+    size_t max_elements = kHostEvalMaxElements;
+    // cppcheck-suppress-begin useStlAlgorithm ; the explicit loop reads clearer
+    // here
+    for (const MaskExtent& extent : mask_extents_) {
+      max_elements = std::max(max_elements, static_cast<size_t>(extent.keys));
+    }
+    // cppcheck-suppress-end useStlAlgorithm
     return HostIntEvaluator(
         method_,
         inputs_,
         [this](ValueId id) { return host_constant(id); },
-        host_static_values_);
+        host_static_values_,
+        max_elements);
   }
 
   KeyRanges evaluate_key_ranges() {
@@ -2423,8 +2588,12 @@ class GgmlExecutable final : public EngineExecutable {
           const HostInts* key_index = host.tensor(compare.key_operand);
           const HostInts* query = host.tensor(compare.query_operand);
           if (key_index != nullptr && query != nullptr) {
-            const KeyRange range =
-                attended_keys(compare, extent.keys, *key_index, *query);
+            const KeyRange range = attended_keys(
+                compare,
+                extent.keys,
+                *key_index,
+                *query,
+                ascending(compare, *key_index));
             attended.start = std::max(attended.start, range.start);
             attended.end = std::min(attended.end, range.end);
           }
@@ -2445,6 +2614,20 @@ class GgmlExecutable final : public EngineExecutable {
               kKeyExtentBucket));
     }
     return out;
+  }
+
+  // Whether a comparison's key index is in ascending order; once per
+  // executable for one that reads no input, which the evaluator keeps.
+  bool ascending(const KeyCompare& compare, const HostInts& key_index) {
+    if (const auto known = key_index_ascending_.find(compare.key_operand);
+        known != key_index_ascending_.end()) {
+      return known->second;
+    }
+    const bool sorted = std::ranges::is_sorted(key_index.data);
+    if (host_static_values_.contains(compare.key_operand)) {
+      key_index_ascending_.emplace(compare.key_operand, sorted);
+    }
+    return sorted;
   }
 
   // Binds the off-graph cache to a method that calls update_and_attend.
@@ -2504,7 +2687,7 @@ class GgmlExecutable final : public EngineExecutable {
     }
     if (worst_case_) {
       worst_case_ =
-          std::make_shared<const GraphInstance>(build_graph(full_key_ranges()));
+          std::make_shared<const GraphInstance>(build_graph(full_host_key()));
       state_.reserved.push_back(worst_case_);
       reserve(*worst_case_);
     }
@@ -2709,11 +2892,7 @@ class GgmlExecutable final : public EngineExecutable {
     if (instance.host_integer_checks.empty()) {
       return;
     }
-    HostIntEvaluator host(
-        method_,
-        inputs_,
-        [this](ValueId id) { return host_constant(id); },
-        host_static_values_);
+    HostIntEvaluator host = host_evaluator();
     for (const HostIntegerCheck& check : instance.host_integer_checks) {
       const std::optional<int64_t> peak = host.peak_bound(check.id);
       if (!peak) {
@@ -2853,8 +3032,10 @@ class GgmlExecutable final : public EngineExecutable {
   // context's compute buffers.
   std::shared_ptr<const GraphInstance> worst_case_;
   std::vector<MaskExtent> mask_extents_;
+  std::vector<HostFlag> host_flags_;
   std::unordered_map<ValueId, std::optional<HostInts>> host_constants_;
   HostIntEvaluator::StaticCache host_static_values_;
+  std::unordered_map<ValueId, bool> key_index_ascending_;
   ggml_backend_buffer_ptr output_staging_;
   std::vector<uint8_t> output_host_;
   std::unordered_map<ValueId, ggml_tensor*> persistent_;
@@ -2876,6 +3057,7 @@ class GgmlExecutable final : public EngineExecutable {
 GraphBuilder GgmlExecutable::graph_builder(
     std::unordered_map<ValueId, int64_t> truncated,
     std::unordered_map<ValueId, int64_t> key_starts,
+    std::unordered_map<ValueId, int64_t> flags,
     const OffGraphCacheBinding* offgraph_cache) {
   return GraphBuilder(
       method_,
@@ -2887,6 +3069,7 @@ GraphBuilder GgmlExecutable::graph_builder(
       batch_norms_,
       std::move(truncated),
       std::move(key_starts),
+      std::move(flags),
       options_.graph_size,
       options_.device == GgmlDevice::Gpu,
       options_.exact_topk_for_testing,
@@ -2895,13 +3078,68 @@ GraphBuilder GgmlExecutable::graph_builder(
       offgraph_cache);
 }
 
-GraphInstance GgmlExecutable::build_graph(const KeyRanges& key_ranges) {
+// Prints a graph's op counts, the experts and tokens of each expert matmul,
+// the key extents it was built for, and the longest dim of a tensor the call
+// computes from its inputs (not a view or write of a persistent tensor such as
+// a KV cache).
+void print_graph(
+    const GraphInstance& instance,
+    const std::vector<int64_t>& key_extents) {
+  std::map<std::string, int> counts;
+  std::unordered_set<const ggml_tensor*> from_inputs;
+  for (const Upload& upload : instance.uploads) {
+    if (upload.input) {
+      from_inputs.insert(upload.tensor);
+    }
+  }
+  int64_t widest = 0;
+  std::string expert_matmuls;
+  for (int i = 0; i < ggml_graph_n_nodes(instance.graph); ++i) {
+    const ggml_tensor* node = ggml_graph_node(instance.graph, i);
+    ++counts[ggml_op_desc(node)];
+    if (node->op == GGML_OP_MUL_MAT_ID) {
+      expert_matmuls += " " + std::to_string(node->src[2]->ne[0]) + "x" +
+          std::to_string(node->src[2]->ne[1]);
+    }
+    if (from_inputs.contains(node->view_src) ||
+        std::ranges::any_of(node->src, [&](const ggml_tensor* src) {
+          return from_inputs.contains(src);
+        })) {
+      from_inputs.insert(node);
+      if (storage_root(node)->buffer == nullptr) {
+        widest = std::max(widest, *std::ranges::max_element(node->ne));
+      }
+    }
+  }
+  std::string line = "ggml graph ops:";
+  for (const auto& [op, count] : counts) {
+    line += " " + op + "=" + std::to_string(count);
+  }
+  if (!expert_matmuls.empty()) {
+    line += "\nggml mul_mat_id experts x tokens:" + expert_matmuls;
+  }
+  line += "\nggml graph key extents:";
+  for (const int64_t extent : key_extents) {
+    line += " " + std::to_string(extent);
+  }
+  line += "\nggml graph widest input-dependent dim: " + std::to_string(widest);
+  std::fprintf(stderr, "%s\n", line.c_str());
+}
+
+GraphInstance GgmlExecutable::build_graph(const HostKey& host_key) {
+  const KeyRanges& key_ranges = host_key.key_ranges;
   std::unordered_map<ValueId, int64_t> truncated;
   for (size_t i = 0; i < mask_extents_.size(); ++i) {
     if (key_ranges.extents.at(i) < mask_extents_[i].keys) {
       for (const ValueId id : mask_extents_[i].chain) {
         truncated.emplace(id, key_ranges.extents.at(i));
       }
+    }
+  }
+  std::unordered_map<ValueId, int64_t> flags;
+  for (size_t i = 0; i < host_flags_.size(); ++i) {
+    if (const int64_t value = host_key.flags.at(i); value >= 0) {
+      flags.emplace(host_flags_[i].operand, value);
     }
   }
   OffGraphCacheBinding offgraph_cache = offgraph_cache_;
@@ -2912,6 +3150,7 @@ GraphInstance GgmlExecutable::build_graph(const KeyRanges& key_ranges) {
       graph_builder(
           std::move(truncated),
           key_ranges.starts,
+          std::move(flags),
           valid(offgraph_position_) ? &offgraph_cache : nullptr)
           .build();
   // Boundability without a per-run check: shapes are part of a graph's key,
@@ -2953,15 +3192,7 @@ GraphInstance GgmlExecutable::build_graph(const KeyRanges& key_ranges) {
     }
   }
   if (options_.print_graph_ops) {
-    std::map<std::string, int> counts;
-    for (int i = 0; i < ggml_graph_n_nodes(instance.graph); ++i) {
-      ++counts[ggml_op_desc(ggml_graph_node(instance.graph, i))];
-    }
-    std::string line = "ggml graph ops:";
-    for (const auto& [op, count] : counts) {
-      line += " " + op + "=" + std::to_string(count);
-    }
-    std::fprintf(stderr, "%s\n", line.c_str());
+    print_graph(instance, key_ranges.extents);
     if (!instance.host_integer_checks.empty()) {
       std::fprintf(
           stderr,
