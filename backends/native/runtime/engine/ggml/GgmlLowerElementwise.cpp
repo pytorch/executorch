@@ -130,8 +130,50 @@ void GraphBuilder::lower_cast(const Node& node) {
       TensorRef{ggml_cast(instance_.context.get(), source, type), input.sizes});
 }
 
+// A product with a host flag of 1 (see host_flags_) is its other operand when
+// that has the product's type: shared as materialize() shares, so storage the
+// graph writes in place is copied, and copied when the graph returns it.
+bool GraphBuilder::lower_mul_by_host_flag(const Node& node) {
+  if (host_flags_.empty()) {
+    return false;
+  }
+  const ValueId self = tensor_arg_id(node, "self", 0);
+  const ValueId other = tensor_arg_id(node, "other", 1);
+  auto flag = host_flags_.find(other);
+  ValueId kept = self;
+  if (flag == host_flags_.end()) {
+    flag = host_flags_.find(self);
+    kept = other;
+  }
+  if (flag == host_flags_.end() || flag->second != 1) {
+    return false;
+  }
+  const ValueId out = output_ids(node).at(0);
+  const TensorRef value = tensor(kept);
+  const TensorMeta& meta = method_.graph.value(out).tensor_meta();
+  if (method_.graph.value(flag->first).tensor_meta().ndim() >
+          value.sizes.size() ||
+      (meta.dtype != ScalarType::Float && meta.dtype != ScalarType::Half &&
+       meta.dtype != ScalarType::BFloat16) ||
+      value.tensor->type != compute_type(meta)) {
+    return false;
+  }
+  const bool returned = std::ranges::find(method_.graph.output_ids, out) !=
+      method_.graph.output_ids.end();
+  set(out,
+      TensorRef{
+          returned ? ggml_cont(instance_.context.get(), value.tensor)
+                   : materialize(value.tensor),
+          value.sizes});
+  return true;
+}
+
 void GraphBuilder::lower_binary(const Node& node, const std::string& key) {
   const NamedArgument& rhs_arg = require_arg(node, "other", 1);
+  if (key == "aten.mul.Tensor" && rhs_arg.arg.kind() == ArgKind::Tensor &&
+      lower_mul_by_host_flag(node)) {
+    return;
+  }
   // ggml's binary kernels read the right operand at any strides and the left
   // one at any outer strides; a scalar right operand needs ggml_scale's
   // contiguous input.

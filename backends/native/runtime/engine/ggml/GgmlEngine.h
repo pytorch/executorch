@@ -44,8 +44,9 @@ struct GgmlEngineOptions {
   // Minimum node capacity of each ggml graph and of the backend scheduler;
   // a method whose lowerings need more nodes gets the room they need.
   size_t graph_size = 4096;
-  // Graphs each executable keeps, keyed by the shapes of all inputs and, for
-  // each host-evaluated attention mask, the range of keys some query attends,
+  // Graphs each executable keeps, keyed by the shapes of all inputs, whether
+  // each host-computed flag a product is multiplied by is 1 and, for each
+  // host-evaluated attention mask, the range of keys some query attends,
   // rounded out to 256 keys: a decode step whose range crosses a 256-key
   // boundary builds a new graph. A call matching a cached key replays the
   // graph with fresh input bytes, skipping lowering. Entries share the
