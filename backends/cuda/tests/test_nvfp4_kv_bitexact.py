@@ -128,7 +128,7 @@ def _tile_kernel(
     offs_n = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
     n_valid = offs_n >= 0
     lo, hi = K._load_kv_tile_f16(
-        KQ, KS, 0, 0, offs_n, n_valid, BLOCK_N, D, ARCH, SF_GATHER
+        KQ, KS, 0, 0, offs_n, n_valid, D // 2, D // 16, BLOCK_N, D, ARCH, SF_GATHER
     )
     half = tl.arange(0, D // 2)
     tl.store(LO + offs_n[:, None] * (D // 2) + half[None, :], lo)

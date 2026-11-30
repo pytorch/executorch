@@ -21,11 +21,23 @@ DeepSeek-V4.1): ``s = e4m3(min(amax(|block|) / 6, 448))`` and the codes
 saturate at +-6, so magnitudes above 6 * 448 = 2688 clip to 2688.  Storage is
 4.5 bits / element (D=128: 72 bytes per token-head vs 256 for BF16, 28.1%).
 
+The off-graph KV cache (``backends/cuda/passes/lower_offgraph_kv.py``) keeps
+each layer's K or V in one runtime-owned uint8 buffer of packed rows instead,
+sequence-major like its BF16 storage:
+
+    [B, S, H_kv, D/2 + D/16]   per token and head: the D/2 code bytes, then
+                               the D/16 scale bytes
+
+``nvfp4_kv_unpack`` views it as the code and scale tensors above (strided), and
+``nvfp4_kv_store`` writes it.
+
 Kernels
   * ``triton::nvfp4_kv_write``  -- fused (optional) K RMS-norm + (optional)
     interleaved RoPE + NVFP4 quantization, written straight into the cache slot
     (``pos`` or ``pos % ring`` for sliding-window ring buffers).  Mutates the
     four cache tensors in place; replaces the BF16 ``index_copy_``.
+  * ``nvfp4_kv_store``          -- NVFP4 quantization of K/V written straight
+    into given rows of packed storage (the off-graph cache's write).
   * ``triton::nvfp4_sdpa``      -- attention over the NVFP4 cache:
       - L_q == 1           : split-K flash decoding (+ reduce)
       - 2 <= L_q <= 16     : small-query split-K (statically known L_q)
@@ -132,12 +144,17 @@ def _load_kv_tile_f16(
     base_s,
     offs_n,
     n_valid,
+    stride_qn,
+    stride_sn,
     BLOCK_N: tl.constexpr,
     D: tl.constexpr,
     ARCH: tl.constexpr,
     SF_GATHER: tl.constexpr = False,
 ):
     """Load a [BLOCK_N, D] NVFP4 tile and decode it in registers.
+
+    Row n's codes start at ``Q_ptr + base_q + n * stride_qn`` and its scales at
+    ``S_ptr + base_s + n * stride_sn``.
 
     Returns (lo, hi) as FP16 [BLOCK_N, D/2]: lo[:, m] = x[:, 2m] and
     hi[:, m] = x[:, 2m+1].  e2m1 * e4m3 has <= 6 significant bits and a
@@ -147,13 +164,13 @@ def _load_kv_tile_f16(
     half = tl.arange(0, D // 2)
     grp = tl.arange(0, D // 16)
     q = tl.load(
-        Q_ptr + base_q + offs_n[:, None] * (D // 2) + half[None, :],
+        Q_ptr + base_q + offs_n[:, None] * stride_qn + half[None, :],
         mask=n_valid[:, None],
         other=0,
     )
     sf_idx = (half // 8)[None, :] if SF_GATHER else grp[None, :]
     sf_raw = tl.load(
-        S_ptr + base_s + offs_n[:, None] * (D // 16) + sf_idx,
+        S_ptr + base_s + offs_n[:, None] * stride_sn + sf_idx,
         mask=n_valid[:, None],
         other=0,
     )
@@ -198,16 +215,41 @@ def _load_kv_tile_f16(
     return lo, hi
 
 
+def nvfp4_kv_packed_dim(head_dim: int) -> int:
+    """Bytes per token-head of packed NVFP4 storage."""
+    return head_dim // 2 + head_dim // 16
+
+
+def nvfp4_kv_unpack(storage: torch.Tensor, head_dim: int):
+    """The code [B, H_kv, S, D/2] and scale [B, H_kv, S, D/16] views of packed
+    storage [B, S, H_kv, D/2 + D/16], as ``nvfp4_sdpa`` reads them."""
+    codes = storage[..., : head_dim // 2]
+    scales = storage[..., head_dim // 2 :]
+    return codes.transpose(1, 2), scales.transpose(1, 2)
+
+
 # ---------------------------------------------------------------------------
 # operand checks (op and fake)
 # ---------------------------------------------------------------------------
-def _check_cache(k_q, k_s, v_q, v_s):
-    """The four cache tensors: contiguous uint8 [B, H_kv, L, D/2] codes and
-    [B, H_kv, L, D/16] scales, K and V alike. Returns (B, H_kv, D)."""
+def _check_cache(k_q, k_s, v_q, v_s, contiguous=True):
+    """The four cache tensors: uint8 [B, H_kv, L, D/2] codes and
+    [B, H_kv, L, D/16] scales, K and V alike. Returns (B, H_kv, D).
+
+    The write needs them contiguous; attention takes any strides with a
+    contiguous last dim, the same for K and V (``nvfp4_kv_unpack``'s views)."""
     if any(t.dtype != torch.uint8 or t.dim() != 4 for t in (k_q, k_s, v_q, v_s)):
         raise ValueError("NVFP4 KV cache tensors must be 4-D uint8")
-    if not all(t.is_contiguous() for t in (k_q, k_s, v_q, v_s)):
+    if contiguous and not all(t.is_contiguous() for t in (k_q, k_s, v_q, v_s)):
         raise ValueError("NVFP4 KV cache tensors must be contiguous")
+    if (
+        any(t.stride(3) != 1 for t in (k_q, k_s))
+        or v_q.stride() != k_q.stride()
+        or v_s.stride() != k_s.stride()
+    ):
+        raise ValueError(
+            "NVFP4 KV cache tensors need a contiguous last dim and the same "
+            "strides for K and V"
+        )
     B, H, L, half = k_q.shape
     if (
         v_q.shape != k_q.shape
@@ -243,7 +285,7 @@ def _check_write(k, v, input_pos, k_q, k_s, v_q, v_s, inv_freq, k_norm_eps):
 
 
 def _check_sdpa(query, k_q, k_s, v_q, v_s, attn_mask, is_causal, kv_len, window):
-    B, H_kv, D = _check_cache(k_q, k_s, v_q, v_s)
+    B, H_kv, D = _check_cache(k_q, k_s, v_q, v_s, contiguous=False)
     if attn_mask is not None and (
         attn_mask.dtype != torch.bool
         or attn_mask.shape != (B, 1, query.shape[2], k_q.shape[2])
@@ -265,9 +307,10 @@ def _check_sdpa(query, k_q, k_s, v_q, v_s, attn_mask, is_causal, kv_len, window)
 # ---------------------------------------------------------------------------
 @triton.jit
 def _quantize_row_store(
-    even, odd, Q_ptr, S_ptr, row, in_range, D: tl.constexpr, ARCH: tl.constexpr
+    even, odd, Q_ptr, S_ptr, in_range, D: tl.constexpr, ARCH: tl.constexpr
 ):
-    """Quantize one head row given as even/odd fp32 halves [D/2] and store it."""
+    """Quantize one head row given as even/odd fp32 halves [D/2] and store its
+    codes at ``Q_ptr`` and its scales at ``S_ptr``."""
     e2 = tl.reshape(even, (D // 16, 8))
     o2 = tl.reshape(odd, (D // 16, 8))
     bmax = tl.maximum(tl.max(tl.abs(e2), 1), tl.max(tl.abs(o2), 1))  # [D/16]
@@ -278,8 +321,8 @@ def _quantize_row_store(
     den = tl.where(sff > 0, sff, 1.0)[:, None]
     qb = _e2m1x2(tl.div_rn(e2, den), tl.div_rn(o2, den), ARCH)  # [D/16, 8]
     qb = tl.reshape(qb, (D // 2,))
-    tl.store(Q_ptr + row * (D // 2) + tl.arange(0, D // 2), qb, mask=in_range)
-    tl.store(S_ptr + row * (D // 16) + tl.arange(0, D // 16), sf_bits, mask=in_range)
+    tl.store(Q_ptr + tl.arange(0, D // 2), qb, mask=in_range)
+    tl.store(S_ptr + tl.arange(0, D // 16), sf_bits, mask=in_range)
 
 
 @triton.jit
@@ -342,12 +385,16 @@ def _nvfp4_kv_write_kernel(
         r2 = ke * s + ko * c
         ke = r1
         ko = r2
-    _quantize_row_store(ke, ko, KQ, KS, row, in_range, D, ARCH)
+    _quantize_row_store(
+        ke, ko, KQ + row * (D // 2), KS + row * (D // 16), in_range, D, ARCH
+    )
 
     vbase = V_ptr + b * stride_vb + t * stride_vt + h * stride_vh
     ve = tl.load(vbase + (2 * half) * stride_vd).to(tl.float32)
     vo = tl.load(vbase + (2 * half + 1) * stride_vd).to(tl.float32)
-    _quantize_row_store(ve, vo, VQ, VS, row, in_range, D, ARCH)
+    _quantize_row_store(
+        ve, vo, VQ + row * (D // 2), VS + row * (D // 16), in_range, D, ARCH
+    )
 
 
 def _nvfp4_kv_write_impl(
@@ -455,6 +502,100 @@ def _nvfp4_kv_write_fake(
 
 
 # ---------------------------------------------------------------------------
+# store into packed storage (off-graph cache)
+# ---------------------------------------------------------------------------
+@triton.jit
+def _nvfp4_kv_store_kernel(
+    K_ptr,
+    V_ptr,
+    SLOT_ptr,
+    KC,
+    VC,
+    stride_kb,
+    stride_kh,
+    stride_kt,
+    stride_kd,
+    stride_vb,
+    stride_vh,
+    stride_vt,
+    stride_vd,
+    H,
+    S,
+    D: tl.constexpr,
+    ARCH: tl.constexpr,
+):
+    t = tl.program_id(0)
+    bh = tl.program_id(1)
+    b = bh // H
+    h = bh % H
+    slot = tl.load(SLOT_ptr + t)
+    row = ((b * S + slot).to(tl.int64) * H + h) * (D // 2 + D // 16)
+    half = tl.arange(0, D // 2)
+    kbase = K_ptr + b * stride_kb + h * stride_kh + t * stride_kt
+    ke = tl.load(kbase + (2 * half) * stride_kd).to(tl.float32)
+    ko = tl.load(kbase + (2 * half + 1) * stride_kd).to(tl.float32)
+    _quantize_row_store(ke, ko, KC + row, KC + row + D // 2, slot >= 0, D, ARCH)
+    vbase = V_ptr + b * stride_vb + h * stride_vh + t * stride_vt
+    ve = tl.load(vbase + (2 * half) * stride_vd).to(tl.float32)
+    vo = tl.load(vbase + (2 * half + 1) * stride_vd).to(tl.float32)
+    _quantize_row_store(ve, vo, VC + row, VC + row + D // 2, slot >= 0, D, ARCH)
+
+
+def nvfp4_kv_store(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    slots: torch.Tensor,
+    k_storage: torch.Tensor,
+    v_storage: torch.Tensor,
+) -> None:
+    """Quantize ``k``/``v`` [B, H_kv, T, D] (any strides) to NVFP4 and write
+    token t into row ``slots[t]`` of packed storage [B, S, H_kv, D/2 + D/16].
+
+    The quantization is ``triton::nvfp4_kv_write``'s without K norm and RoPE,
+    so a cache written from the same K/V holds the same bytes. Tokens at
+    negative slots are not written. A plain launch, not an op: the off-graph
+    lowering traces it into the program, which owns the storage mutation.
+    """
+    B, H, T, D = k.shape
+    if (
+        v.shape != k.shape
+        or k_storage.dtype != torch.uint8
+        or k_storage.shape != (B, k_storage.shape[1], H, nvfp4_kv_packed_dim(D))
+        or v_storage.shape != k_storage.shape
+        or not (k_storage.is_contiguous() and v_storage.is_contiguous())
+        or slots.shape != (T,)
+        or not slots.is_contiguous()
+        or D < 32
+        or D & (D - 1)
+    ):
+        raise ValueError(
+            "nvfp4_kv_store: k and v [B, H_kv, T, D] (D a power of two >= 32), "
+            "contiguous uint8 storage [B, S, H_kv, D/2 + D/16] and contiguous "
+            "slots [T]"
+        )
+    wrap_triton(_nvfp4_kv_store_kernel)[(T, B * H)](
+        k,
+        v,
+        slots,
+        k_storage,
+        v_storage,
+        k.stride(0),
+        k.stride(1),
+        k.stride(2),
+        k.stride(3),
+        v.stride(0),
+        v.stride(1),
+        v.stride(2),
+        v.stride(3),
+        H,
+        k_storage.shape[1],
+        D=D,
+        ARCH=cuda_arch(),
+        num_warps=1,
+    )
+
+
+# ---------------------------------------------------------------------------
 # split-K attention (decode L_q == 1 and small query blocks)
 # ---------------------------------------------------------------------------
 @autotune_inputs(KV_LEN_ptr=_kv_len_scenarios, Mask_ptr=_visible_mask_scenarios)
@@ -503,6 +644,12 @@ def _nvfp4_splitk_kernel(
     stride_mk,
     sm_scale: tl.float32,
     chunk_size,
+    CODE_SB: tl.constexpr,
+    CODE_SH: tl.constexpr,
+    CODE_SN: tl.constexpr,
+    SCALE_SB: tl.constexpr,
+    SCALE_SH: tl.constexpr,
+    SCALE_SN: tl.constexpr,
     HAS_MASK: tl.constexpr,
     HAS_KV_LEN: tl.constexpr,
     MASK_IS_CAUSAL: tl.constexpr,
@@ -532,6 +679,11 @@ def _nvfp4_splitk_kernel(
         range_lo = tl.maximum(tl.maximum(kv_len - LQ - WINDOW + 1, kv_len - Lk), 0)
     else:
         range_lo = 0
+        if HAS_KV_LEN:
+            # Split the live keys rather than the buffer, so that a short
+            # history in a long buffer (an off-graph cell pool) still spreads
+            # over every split instead of queueing on the first few.
+            chunk_size = tl.cdiv(tl.cdiv(kv_len, tl.num_programs(0)), BLOCK_N) * BLOCK_N
     start_n = range_lo + split_id * chunk_size
     end_n = tl.minimum(start_n + chunk_size, kv_len)
 
@@ -559,9 +711,8 @@ def _nvfp4_splitk_kernel(
     acc_lo = tl.zeros([BLOCK_M, D // 2], dtype=tl.float32)
     acc_hi = tl.zeros([BLOCK_M, D // 2], dtype=tl.float32)
 
-    head_row = (b * H_kv + h_kv).to(tl.int64) * Lk
-    base_q = head_row * (D // 2)
-    base_s = head_row * (D // 16)
+    base_q = b.to(tl.int64) * CODE_SB + h_kv.to(tl.int64) * CODE_SH
+    base_s = b.to(tl.int64) * SCALE_SB + h_kv.to(tl.int64) * SCALE_SH
     offs_n_init = tl.arange(0, BLOCK_N)
 
     for tile_start in tl.range(start_n, end_n, BLOCK_N):
@@ -584,7 +735,17 @@ def _nvfp4_splitk_kernel(
             visible = tl.max(tl.max(mask_block.to(tl.int32), axis=1), axis=0)
         if visible > 0:
             k_lo, k_hi = _load_kv_tile_f16(
-                KQ, KS, base_q, base_s, slots, n_valid, BLOCK_N, D, ARCH
+                KQ,
+                KS,
+                base_q,
+                base_s,
+                slots,
+                n_valid,
+                CODE_SN,
+                SCALE_SN,
+                BLOCK_N,
+                D,
+                ARCH,
             )
             qk = tl.dot(q_even, tl.trans(k_lo))
             qk = tl.dot(q_odd, tl.trans(k_hi), qk)
@@ -607,7 +768,17 @@ def _nvfp4_splitk_kernel(
             alpha = tl.exp(m_i - safe_m)
             l_i = l_i * alpha + tl.sum(p, axis=1)
             v_lo, v_hi = _load_kv_tile_f16(
-                VQ, VS, base_q, base_s, slots, n_valid, BLOCK_N, D, ARCH
+                VQ,
+                VS,
+                base_q,
+                base_s,
+                slots,
+                n_valid,
+                CODE_SN,
+                SCALE_SN,
+                BLOCK_N,
+                D,
+                ARCH,
             )
             pv = p.to(tl.float16)
             acc_lo = tl.dot(pv, v_lo, acc_lo * alpha[:, None])
@@ -634,6 +805,13 @@ def _nvfp4_splitk_kernel(
     )
     tl.store(M_partial_ptr + mp, m_i, mask=row_valid)
     tl.store(L_partial_ptr + mp, l_i, mask=row_valid)
+
+
+def _cache_strides(k_q, k_s):
+    """Batch, head and row strides of the codes, then of the scales. They fix
+    the cache's addressing, so they are compile-time constants of the kernels:
+    unknown to Triton, a stride's alignment would scalarize the tile loads."""
+    return (*k_q.stride()[:3], *k_s.stride()[:3])
 
 
 def _launch_nvfp4_splitk(
@@ -703,6 +881,7 @@ def _launch_nvfp4_splitk(
         smk,
         sm_scale,
         chunk_size,
+        *_cache_strides(k_q, k_s),
         HAS_MASK=HAS_MASK,
         HAS_KV_LEN=kv_len_t is not None,
         MASK_IS_CAUSAL=mask_is_causal,
@@ -793,6 +972,12 @@ def _nvfp4_prefill_kernel(
     stride_mq,
     stride_mk,
     sm_scale: tl.float32,
+    CODE_SB: tl.constexpr,
+    CODE_SH: tl.constexpr,
+    CODE_SN: tl.constexpr,
+    SCALE_SB: tl.constexpr,
+    SCALE_SH: tl.constexpr,
+    SCALE_SN: tl.constexpr,
     HAS_MASK: tl.constexpr,
     HAS_KV_LEN: tl.constexpr,
     MASK_IS_CAUSAL: tl.constexpr,
@@ -809,7 +994,6 @@ def _nvfp4_prefill_kernel(
     pid_bh = tl.program_id(1)
     b = pid_bh // H_q
     h_q = pid_bh % H_q
-    H_kv = H_q // NUM_GROUPS
     h_kv = h_q // NUM_GROUPS
 
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -847,9 +1031,8 @@ def _nvfp4_prefill_kernel(
             tl.maximum((kv_len - Lq) + pid_m * BLOCK_M - WINDOW + 1, kv_len - Lk), 0
         )
 
-    head_row = (b * H_kv + h_kv).to(tl.int64) * Lk
-    base_q = head_row * (D // 2)
-    base_s = head_row * (D // 16)
+    base_q = b.to(tl.int64) * CODE_SB + h_kv.to(tl.int64) * CODE_SH
+    base_s = b.to(tl.int64) * SCALE_SB + h_kv.to(tl.int64) * SCALE_SH
     offs_n_init = tl.arange(0, BLOCK_N)
 
     for start_n in tl.range(start_lo, end_n, BLOCK_N):
@@ -872,7 +1055,18 @@ def _nvfp4_prefill_kernel(
             active = tl.max(tl.max(mask_block.to(tl.int32), axis=1), axis=0)
         if active > 0:
             k_lo, k_hi = _load_kv_tile_f16(
-                KQ, KS, base_q, base_s, slots, n_valid, BLOCK_N, D, ARCH, True
+                KQ,
+                KS,
+                base_q,
+                base_s,
+                slots,
+                n_valid,
+                CODE_SN,
+                SCALE_SN,
+                BLOCK_N,
+                D,
+                ARCH,
+                True,
             )
             qk = tl.dot(q_even, tl.trans(k_lo))
             qk = tl.dot(q_odd, tl.trans(k_hi), qk)
@@ -893,7 +1087,18 @@ def _nvfp4_prefill_kernel(
             alpha = tl.exp(m_i - safe_m)
             l_i = l_i * alpha + tl.sum(p, axis=1)
             v_lo, v_hi = _load_kv_tile_f16(
-                VQ, VS, base_q, base_s, slots, n_valid, BLOCK_N, D, ARCH, True
+                VQ,
+                VS,
+                base_q,
+                base_s,
+                slots,
+                n_valid,
+                CODE_SN,
+                SCALE_SN,
+                BLOCK_N,
+                D,
+                ARCH,
+                True,
             )
             pv = p.to(tl.float16)
             acc_lo = tl.dot(pv, v_lo, acc_lo * alpha[:, None])
@@ -964,6 +1169,7 @@ def _launch_nvfp4_prefill(
         smq,
         smk,
         sm_scale,
+        *_cache_strides(k_q, k_s),
         HAS_MASK=HAS_MASK,
         HAS_KV_LEN=kv_len_t is not None,
         MASK_IS_CAUSAL=mask_is_causal,

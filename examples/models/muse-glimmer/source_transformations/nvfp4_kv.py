@@ -151,13 +151,18 @@ def _nvfp4_kv_attention_forward(
     return self.o_proj(y.reshape(B, T, -1))
 
 
+def check_nvfp4_kv_cache_supported(model: nn.Module) -> None:
+    """The unit global scale relies on the gainless K norm bounding K."""
+    for layer in model.layers:
+        if not isinstance(layer.self_attn.k_norm, RMSNormNoWeight):
+            raise ValueError("The NVFP4 KV cache requires the gainless QK norm")
+
+
 def install_nvfp4_kv_cache(model: nn.Module) -> None:
     """Swap every layer to the NVFP4 KV cache (same lengths as the BF16 caches)."""
+    check_nvfp4_kv_cache_supported(model)
     for layer in model.layers:
         attn = layer.self_attn
-        # The unit global scale relies on the gainless K norm bounding K.
-        if not isinstance(attn.k_norm, RMSNormNoWeight):
-            raise ValueError("The NVFP4 KV cache requires the gainless QK norm")
         old = attn.kv_cache
         device = old.k_cache.device if old.k_cache.device.type != "meta" else "cpu"
         attn.kv_cache = NVFP4KVCache(
