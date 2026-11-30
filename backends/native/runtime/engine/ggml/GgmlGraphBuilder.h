@@ -140,6 +140,10 @@ struct GraphInstance {
   // Integer inputs some op computes on in F32, rechecked on every replay.
   std::vector<ValueId> exact_integer_checks;
   std::vector<HostIntegerCheck> host_integer_checks;
+  // The nodes in the order built. A backend may reorder a split's nodes in
+  // place, as ggml-cuda moves an MoE layer's shared expert next to its routed
+  // experts to fuse them, so a graph allocated again starts from these.
+  std::vector<ggml_tensor*> nodes;
   // Each node's sources as built. A scheduler's split points sources that
   // cross backends at copies it owns, so a graph allocated again, by a
   // scheduler that may have split others since, starts from these.
@@ -338,6 +342,8 @@ class GraphBuilder {
       const TensorRef& right,
       bool force_f32);
   void lower_binary(const Node& node, const std::string& key);
+  ggml_tensor*
+  glu_of_row_blocks(ggml_glu_op op, ggml_tensor* gate, ggml_tensor* up);
   static void require_float(const Node& node, const ggml_tensor* tensor);
 
   using Unary = ggml_tensor* (*)(ggml_context*, ggml_tensor*);

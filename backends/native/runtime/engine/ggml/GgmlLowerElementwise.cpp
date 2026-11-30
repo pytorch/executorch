@@ -169,6 +169,97 @@ bool GraphBuilder::lower_mul_by_host_flag(const Node& node) {
   return true;
 }
 
+namespace {
+
+// A block of each row of a matmul's result: `t` views columns [first, first +
+// rows) of every one of `mm`'s rows, through views and reshapes, which ggml
+// records as one view of `mm` at an offset.
+struct RowBlock {
+  ggml_tensor* mm = nullptr;
+  int64_t first = 0;
+  int64_t rows = 0;
+};
+
+std::optional<RowBlock> row_block(const ggml_tensor* t) {
+  ggml_tensor* mm = t->view_src;
+  if (mm == nullptr ||
+      (mm->op != GGML_OP_MUL_MAT && mm->op != GGML_OP_MUL_MAT_ID) ||
+      mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm) ||
+      t->type != GGML_TYPE_F32) {
+    return std::nullopt;
+  }
+  const size_t element = ggml_element_size(mm);
+  const int64_t width = mm->ne[0];
+  const int64_t first = static_cast<int64_t>(t->view_offs / element);
+  const int64_t rows = t->ne[0];
+  const int64_t count = ggml_nelements(t) / rows;
+  if (t->view_offs % element != 0 || first + rows > width ||
+      count * width != ggml_nelements(mm)) {
+    return std::nullopt;
+  }
+  // Row r of the view is row r of the result; a dim of one has any stride.
+  size_t stride = static_cast<size_t>(width) * element;
+  for (int dim = 1; dim < 4; ++dim) {
+    if (t->ne[dim] != 1 && t->nb[dim] != stride) {
+      return std::nullopt;
+    }
+    stride *= t->ne[dim];
+  }
+  return RowBlock{mm, first, rows};
+}
+
+} // namespace
+
+// The GLU `op` of gate and up. When gate and up are two blocks of one
+// matmul's output rows for one token, as a packed gate_up projection's halves
+// are in a decode step, each is its own matmul of the weight's rows, then one
+// GLU, as llama.cpp's FFN and MoE graphs are, which ggml-cuda fuses (with a
+// shared expert's gate and up when one follows).
+ggml_tensor* GraphBuilder::glu_of_row_blocks(
+    ggml_glu_op op,
+    ggml_tensor* gate,
+    ggml_tensor* up) {
+  ggml_context* ctx = instance_.context.get();
+  const std::optional<RowBlock> g = row_block(gate);
+  const std::optional<RowBlock> u = row_block(up);
+  ggml_tensor* mm = g ? g->mm : nullptr;
+  ggml_tensor* weight = mm ? mm->src[0] : nullptr;
+  // One token's matrix-vector products only, which ggml-cuda fuses with the
+  // GLU; over more tokens one matmul of the packed rows is the faster.
+  const int64_t tokens = mm && mm->op == GGML_OP_MUL_MAT_ID
+      ? mm->src[1]->ne[2]
+      : (mm ? ggml_nrows(mm->src[1]) : 0);
+  // ggml-hip's fused gate, up and GLU matrix-vector kernel is wrong for rows
+  // shorter than its 64-lane wavefront, so shorter rows keep one matmul.
+  constexpr int64_t kMinFusedRow = 64;
+  if (!g || !u || u->mm != mm || g->rows != u->rows || tokens != 1 ||
+      weight->op != GGML_OP_NONE || weight->buffer == nullptr ||
+      weight->ne[1] != mm->ne[0] || weight->ne[3] != 1 ||
+      weight->ne[0] < kMinFusedRow) {
+    return ggml_glu_split(ctx, gate, up, op);
+  }
+  // The rows as a weight of their own: a leaf over the weight's memory, as a
+  // separately stored gate or up matrix is, not a view node between the
+  // matmuls.
+  const auto rows_of = [&](const RowBlock& block) {
+    ggml_tensor* rows = ggml_new_tensor_3d(
+        ctx, weight->type, weight->ne[0], block.rows, weight->ne[2]);
+    rows->nb[1] = weight->nb[1];
+    rows->nb[2] = weight->nb[2];
+    rows->nb[3] = weight->nb[3];
+    rows->view_src = weight->view_src ? weight->view_src : weight;
+    rows->view_offs = weight->view_offs + block.first * weight->nb[1];
+    rows->buffer = weight->buffer;
+    rows->data = static_cast<char*>(weight->data) + block.first * weight->nb[1];
+    return mm->op == GGML_OP_MUL_MAT_ID
+        ? ggml_mul_mat_id(ctx, rows, mm->src[1], mm->src[2])
+        : mul_mat(rows, mm->src[1]);
+  };
+  ggml_tensor* gates = rows_of(*g);
+  ggml_tensor* ups = rows_of(*u);
+  return ggml_reshape(ctx, ggml_glu_split(ctx, gates, ups, op), gate);
+}
+
 void GraphBuilder::lower_binary(const Node& node, const std::string& key) {
   const NamedArgument& rhs_arg = require_arg(node, "other", 1);
   if (key == "aten.mul.Tensor" && rhs_arg.arg.kind() == ArgKind::Tensor &&
@@ -219,13 +310,13 @@ void GraphBuilder::lower_binary(const Node& node, const std::string& key) {
         }
         const ggml_unary_op op = ggml_get_unary_op(gate);
         if (op == GGML_UNARY_OP_SILU) {
-          return ggml_swiglu_split(ctx, x, up);
+          return glu_of_row_blocks(GGML_GLU_OP_SWIGLU, x, up);
         }
         if (op == GGML_UNARY_OP_GELU) {
-          return ggml_geglu_split(ctx, x, up);
+          return glu_of_row_blocks(GGML_GLU_OP_GEGLU, x, up);
         }
         if (op == GGML_UNARY_OP_GELU_ERF) {
-          return ggml_geglu_erf_split(ctx, x, up);
+          return glu_of_row_blocks(GGML_GLU_OP_GEGLU_ERF, x, up);
         }
         return nullptr;
       };

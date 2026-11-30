@@ -532,10 +532,12 @@ class GgmlExecutable final : public EngineExecutable {
   }
 
   // Returns a graph to its state as built, for a scheduler that may have
-  // split and allocated others since: sources as built, and no tensor
+  // split and allocated others since: nodes in their order and sources as
+  // built, and no tensor
   // pointing into compute buffers that may since have been freed, whose
   // earlier layout ggml's allocator would otherwise keep for it.
   static void restore_built_state(const GraphInstance& instance) {
+    std::ranges::copy(instance.nodes, ggml_graph_nodes(instance.graph));
     for (int i = 0; i < ggml_graph_n_nodes(instance.graph); ++i) {
       std::ranges::copy(
           instance.sources.at(static_cast<size_t>(i)),
@@ -3180,6 +3182,7 @@ GraphInstance GgmlExecutable::build_graph(const HostKey& host_key) {
         });
   }
   for (int i = 0; i < ggml_graph_n_nodes(instance.graph); ++i) {
+    instance.nodes.push_back(ggml_graph_node(instance.graph, i));
     std::array<ggml_tensor*, GGML_MAX_SRC> sources{};
     std::ranges::copy(ggml_graph_node(instance.graph, i)->src, sources.begin());
     instance.sources.push_back(sources);
