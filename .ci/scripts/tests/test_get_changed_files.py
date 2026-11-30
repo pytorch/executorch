@@ -22,7 +22,9 @@ SCRIPT = yaml.safe_load(
 
 
 class ChangedFilesTest(unittest.TestCase):
-    def run_workflow(self, response, event="push", fail=False, before="a" * 40):
+    def run_workflow(
+        self, response, event="push", fail=False, before="a" * 40, complete=True
+    ):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             fixture = root / "response.json"
@@ -57,6 +59,7 @@ class ChangedFilesTest(unittest.TestCase):
                     "API_RESPONSE": str(fixture),
                     "FAIL_API": str(fail).lower(),
                     "INCLUDE_PUSH_DIFF": "true",
+                    "INCLUDE_REMOVED_PATHS": str(complete).lower(),
                     "GITHUB_OUTPUT": str(output),
                 },
                 check=True,
@@ -103,6 +106,32 @@ class ChangedFilesTest(unittest.TestCase):
         self.assertEqual(self.run_workflow({"files": []}), "*")
         self.assertEqual(self.run_workflow({}, fail=True), "*")
         self.assertEqual(self.run_workflow({}, before="0" * 40), "*")
+
+    def test_default_explicit_file_consumers_only_receive_current_paths(self):
+        files = [
+            {"filename": "removed.py", "status": "removed"},
+            {
+                "filename": "renamed.py",
+                "previous_filename": "old.py",
+                "status": "renamed",
+            },
+            {"filename": "present.py", "status": "modified"},
+        ]
+        for event, response in [("push", {"files": files}), ("pull_request", files)]:
+            with self.subTest(event=event):
+                self.assertEqual(
+                    self.run_workflow(response, event, complete=False).split(),
+                    ["renamed.py", "present.py"],
+                )
+
+    def test_default_consumers_do_not_receive_compound_unknown_markers(self):
+        files = [
+            {"filename": f"docs/{index}.md", "status": "modified"}
+            for index in range(300)
+        ]
+        paths = self.run_workflow({"files": files}, complete=False).split()
+        self.assertNotIn("*", paths)
+        self.assertEqual(len(paths), 300)
 
 
 if __name__ == "__main__":
