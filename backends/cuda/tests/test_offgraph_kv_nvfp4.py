@@ -639,6 +639,53 @@ class NVFP4BatchedSequenceStepTest(unittest.TestCase):
         self.assertFalse(grid[1:, cols - 1].any())
 
 
+class NVFP4SdpaVarlenTest(unittest.TestCase):
+    """Both sdpa_varlen kernels over packed rows match BF16 storage of the
+    values those rows hold, at Muse Glimmer's attention geometry."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        _skip_if_no_cuda()
+
+    def test_decode_and_generic_paths_match_held_values(self) -> None:
+        torch.manual_seed(24)
+        rows, cols, head_dim = 1024, 5, 128
+        packed = []
+        for _ in range(2):
+            p = torch.randint(
+                0, 256, (rows, cols, N_KV_HEADS, nvfp4_kv_packed_dim(head_dim))
+            ).to(device="cuda", dtype=torch.uint8)
+            # E4M3 scales in [0.5, 1).
+            p[..., head_dim // 2 :] = 0x30 + p[..., head_dim // 2 :] % 8
+            packed.append(p)
+        held = [
+            nvfp4_kv_dequantize_reference(
+                p[..., : head_dim // 2], p[..., head_dim // 2 :]
+            ).to(torch.bfloat16)
+            for p in packed
+        ]
+        cases = (
+            ([(0, 1, 1, 700), (1, 1, 3, 90), (2, 5, 0, 260)], True, 0, 0, False),
+            ([(0, 4, 2, 1000), (4, 1, 0, 60)], True, 64, 96, False),
+            ([(0, 16, 0, 700), (16, 16, 2, 300)], False, 128, 144, True),
+        )
+        for segments, causal, window, ring, context_window in cases:
+            t = max(s + n for s, n, _, _ in segments)
+            q = torch.randn(1, 32, 80, head_dim, device="cuda", dtype=torch.bfloat16)
+            info = torch.tensor(
+                segments + [(0, 0, 0, 0)] * 4, device="cuda", dtype=torch.int32
+            )
+            step = (info, SCALE, causal, window, ring)
+            for width in (t, 80):
+                got = torch.ops.triton.sdpa_varlen(
+                    q[:, :, :width], *packed, *step, context_window=context_window
+                )
+                want = torch.ops.triton.sdpa_varlen(
+                    q[:, :, :width], *held, *step, context_window=context_window
+                )
+                self.assertLess(_rel(got, want), 1e-2)
+
+
 class _FlatAndRing(torch.nn.Module):
     def forward(self, q, k, v, position):
         flat = torch.ops.kvcache.update_and_attend(

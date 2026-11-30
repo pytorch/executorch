@@ -39,7 +39,7 @@ import torch
 import triton
 import triton.language as tl
 from executorch.backends.cuda.triton.kernels.nvfp4_kv import (
-    _load_packed_kv_tile_f16,
+    _load_kv_tile_f16,
     cuda_arch,
     nvfp4_kv_packed_dim,
 )
@@ -137,6 +137,7 @@ def _generic_tile(  # noqa: C901
     HEAD_DIM: tl.constexpr,
     NUM_GROUPS: tl.constexpr,
     NVFP4: tl.constexpr,
+    SF_GATHER: tl.constexpr,
     ARCH: tl.constexpr,
 ):
     """Query tile `tile` of the step, for this program's KV head. MODE 0
@@ -186,9 +187,20 @@ def _generic_tile(  # noqa: C901
             m_i = m_ij
     else:
         q_ptrs = Q_ptr + h_q[:, None] * stride_qh + t[:, None] * stride_qt
-        q = tl.load(q_ptrs + offs_d[None, :], mask=row_valid[:, None], other=0.0)
         if NVFP4:
-            q = q.to(tl.float16)
+            # Even and odd dims apart, as the NVFP4 tiles decode.
+            half = tl.arange(0, HEAD_DIM // 2)
+            q_even = tl.load(
+                q_ptrs + 2 * half[None, :], mask=row_valid[:, None], other=0.0
+            ).to(tl.float16)
+            q_odd = tl.load(
+                q_ptrs + 2 * half[None, :] + 1, mask=row_valid[:, None], other=0.0
+            ).to(tl.float16)
+            acc_even = tl.zeros([BLOCK_M, HEAD_DIM // 2], dtype=tl.float32)
+            acc_odd = tl.zeros([BLOCK_M, HEAD_DIM // 2], dtype=tl.float32)
+        else:
+            q = tl.load(q_ptrs + offs_d[None, :], mask=row_valid[:, None], other=0.0)
+            acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
 
         # The rows this tile may see.
         r_last = tl.minimum(q_len - 1, (qb * BLOCK_M + BLOCK_M - 1) // NUM_GROUPS)
@@ -221,7 +233,6 @@ def _generic_tile(  # noqa: C901
 
         m_i = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
         l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
-        acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
         if NVFP4:
             # A constant head stride keeps the rows' alignment known to Triton.
             k_base = K_ptr + col * stride_kc + h_kv * (HEAD_DIM // 2 + HEAD_DIM // 16)
@@ -239,16 +250,30 @@ def _generic_tile(  # noqa: C901
             else:
                 rows = offs_n
             if NVFP4:
-                k = _load_packed_kv_tile_f16(
-                    k_base, rows, n_valid, stride_kr, BLOCK_N, HEAD_DIM, ARCH
+                k_even, k_odd = _load_kv_tile_f16(
+                    k_base,
+                    k_base + HEAD_DIM // 2,
+                    0,
+                    0,
+                    rows,
+                    n_valid,
+                    stride_kr,
+                    stride_kr,
+                    BLOCK_N,
+                    HEAD_DIM,
+                    ARCH,
+                    SF_GATHER,
                 )
+                qk = tl.dot(q_even, tl.trans(k_even))
+                qk = tl.dot(q_odd, tl.trans(k_odd), qk)
             else:
                 k = tl.load(
                     k_base + rows[:, None] * stride_kr + offs_d[None, :],
                     mask=n_valid[:, None],
                     other=0.0,
                 )
-            qk = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale
+                qk = tl.dot(q, tl.trans(k))
+            qk = qk.to(tl.float32) * sm_scale
             # Rows past the segment stay unmasked: their output is never stored.
             if (n0 < inner_lo) | (n0 + BLOCK_N > inner_hi):
                 visible = n_valid[None, :]
@@ -263,18 +288,35 @@ def _generic_tile(  # noqa: C901
             p = tl.exp(qk - safe_m[:, None])
             alpha = tl.exp(m_i - safe_m)
             if NVFP4:
-                v = _load_packed_kv_tile_f16(
-                    v_base, rows, n_valid, stride_vr, BLOCK_N, HEAD_DIM, ARCH
+                v_even, v_odd = _load_kv_tile_f16(
+                    v_base,
+                    v_base + HEAD_DIM // 2,
+                    0,
+                    0,
+                    rows,
+                    n_valid,
+                    stride_vr,
+                    stride_vr,
+                    BLOCK_N,
+                    HEAD_DIM,
+                    ARCH,
+                    SF_GATHER,
                 )
+                pv = p.to(tl.float16)
+                acc_even = tl.dot(pv, v_even, acc_even * alpha[:, None])
+                acc_odd = tl.dot(pv, v_odd, acc_odd * alpha[:, None])
             else:
                 v = tl.load(
                     v_base + rows[:, None] * stride_vr + offs_d[None, :],
                     mask=n_valid[:, None],
                     other=0.0,
                 )
-            acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+                acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
             l_i = l_i * alpha + tl.sum(p, axis=1)
             m_i = m_ij
+
+        if NVFP4:
+            acc = tl.reshape(tl.join(acc_even, acc_odd), (BLOCK_M, HEAD_DIM))
     if MODE == 1:
         part = (first + split * step) * BLOCK_M + offs_m
         # A split that saw no key leaves its partial unread (see the merge).
@@ -332,6 +374,7 @@ def _sdpa_varlen_kernel(
     HEAD_DIM: tl.constexpr,
     NUM_GROUPS: tl.constexpr,
     NVFP4: tl.constexpr,
+    SF_GATHER: tl.constexpr,
     ARCH: tl.constexpr,
 ):
     # The grid spans the step's tiles rather than every segment times the
@@ -392,6 +435,7 @@ def _sdpa_varlen_kernel(
                 HEAD_DIM,
                 NUM_GROUPS,
                 NVFP4,
+                SF_GATHER,
                 ARCH,
             )
     elif pid0 < total:
@@ -433,6 +477,7 @@ def _sdpa_varlen_kernel(
                 HEAD_DIM,
                 NUM_GROUPS,
                 NVFP4,
+                SF_GATHER,
                 ARCH,
             )
         else:
@@ -473,6 +518,7 @@ def _sdpa_varlen_kernel(
                 HEAD_DIM,
                 NUM_GROUPS,
                 NVFP4,
+                SF_GATHER,
                 ARCH,
             )
 
@@ -514,6 +560,7 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
     NUM_GROUPS: tl.constexpr,
     BLOCK_G: tl.constexpr,
     NVFP4: tl.constexpr,
+    SF_GATHER: tl.constexpr,
     ARCH: tl.constexpr,
 ):
     sm_scale = sm_scale.to(tl.float32)
@@ -551,9 +598,20 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
     row_valid = owned & g_valid
     h_q = h_kv * NUM_GROUPS + offs_g
     q_ptrs = Q_ptr + h_q[:, None] * stride_qh + t * stride_qt
-    q = tl.load(q_ptrs + offs_d[None, :], mask=row_valid[:, None], other=0.0)
     if NVFP4:
-        q = q.to(tl.float16)
+        # Even and odd dims apart, as the NVFP4 tiles decode.
+        half = tl.arange(0, HEAD_DIM // 2)
+        q_even = tl.load(
+            q_ptrs + 2 * half[None, :], mask=row_valid[:, None], other=0.0
+        ).to(tl.float16)
+        q_odd = tl.load(
+            q_ptrs + 2 * half[None, :] + 1, mask=row_valid[:, None], other=0.0
+        ).to(tl.float16)
+        acc_even = tl.zeros([BLOCK_G, HEAD_DIM // 2], dtype=tl.float32)
+        acc_odd = tl.zeros([BLOCK_G, HEAD_DIM // 2], dtype=tl.float32)
+    else:
+        q = tl.load(q_ptrs + offs_d[None, :], mask=row_valid[:, None], other=0.0)
+        acc = tl.zeros([BLOCK_G, HEAD_DIM], dtype=tl.float32)
 
     pos = kv_end - q_len + t - q_start
     lo = 0
@@ -575,7 +633,6 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
 
     m_i = tl.full([BLOCK_G], -float("inf"), dtype=tl.float32)
     l_i = tl.zeros([BLOCK_G], dtype=tl.float32)
-    acc = tl.zeros([BLOCK_G, HEAD_DIM], dtype=tl.float32)
     if NVFP4:
         k_base = K_ptr + col * stride_kc + h_kv * (HEAD_DIM // 2 + HEAD_DIM // 16)
         v_base = V_ptr + col * stride_vc + h_kv * (HEAD_DIM // 2 + HEAD_DIM // 16)
@@ -591,16 +648,30 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
         else:
             rows = offs_n
         if NVFP4:
-            k = _load_packed_kv_tile_f16(
-                k_base, rows, n_valid, stride_kr, BLOCK_N, HEAD_DIM, ARCH
+            k_even, k_odd = _load_kv_tile_f16(
+                k_base,
+                k_base + HEAD_DIM // 2,
+                0,
+                0,
+                rows,
+                n_valid,
+                stride_kr,
+                stride_kr,
+                BLOCK_N,
+                HEAD_DIM,
+                ARCH,
+                SF_GATHER,
             )
+            qk = tl.dot(q_even, tl.trans(k_even))
+            qk = tl.dot(q_odd, tl.trans(k_odd), qk)
         else:
             k = tl.load(
                 k_base + rows[:, None] * stride_kr + offs_d[None, :],
                 mask=n_valid[:, None],
                 other=0.0,
             )
-        qk = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale
+            qk = tl.dot(q, tl.trans(k))
+        qk = qk.to(tl.float32) * sm_scale
         visible = n_valid[None, :] & row_valid[:, None]
         qk = tl.where(visible, qk, -float("inf"))
 
@@ -608,19 +679,35 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
         p = tl.where(m_ij[:, None] > -float("inf"), tl.exp(qk - m_ij[:, None]), 0.0)
         alpha = tl.where(m_ij > -float("inf"), tl.exp(m_i - m_ij), 0.0)
         if NVFP4:
-            v = _load_packed_kv_tile_f16(
-                v_base, rows, n_valid, stride_vr, BLOCK_N, HEAD_DIM, ARCH
+            v_even, v_odd = _load_kv_tile_f16(
+                v_base,
+                v_base + HEAD_DIM // 2,
+                0,
+                0,
+                rows,
+                n_valid,
+                stride_vr,
+                stride_vr,
+                BLOCK_N,
+                HEAD_DIM,
+                ARCH,
+                SF_GATHER,
             )
+            pv = p.to(tl.float16)
+            acc_even = tl.dot(pv, v_even, acc_even * alpha[:, None])
+            acc_odd = tl.dot(pv, v_odd, acc_odd * alpha[:, None])
         else:
             v = tl.load(
                 v_base + rows[:, None] * stride_vr + offs_d[None, :],
                 mask=n_valid[:, None],
                 other=0.0,
             )
-        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+            acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
         l_i = l_i * alpha + tl.sum(p, axis=1)
         m_i = m_ij
 
+    if NVFP4:
+        acc = tl.reshape(tl.join(acc_even, acc_odd), (BLOCK_G, HEAD_DIM))
     if NUM_SPLITS == 1:
         out = acc * tl.where(l_i > 0, 1.0 / l_i, 0.0)[:, None]
         # Every token's rows are written, uncovered ones as zero.
@@ -798,13 +885,15 @@ def sdpa_varlen(  # noqa: C901
         query = query.as_strided(query.shape, query.stride(), query.storage_offset())
         # Uncovered rows stay zero.
         out = torch.zeros_like(query)
-        # (BLOCK_M, num_warps, programs resident per SM), from sweeps at Muse
-        # Glimmer's shapes. Without native FP4, wider NVFP4 tiles amortize
-        # their software decode.
+        # (BLOCK_M, BLOCK_N, num_warps, programs resident per SM), from sweeps
+        # at Muse Glimmer's shapes. Without native FP4, wider NVFP4 tiles
+        # amortize their software decode, and a full-history layer's long
+        # spans amortize each key tile's rescale of the accumulator over 128
+        # keys. NVFP4 tiles with native FP4 decode (SM120) run best at 32 keys.
         if nvfp4 and arch < 120:
-            block_m, num_warps, per_sm = 128, 8, 1
+            block_m, block_n, num_warps, per_sm = 128, 64 if window else 128, 8, 1
         else:
-            block_m, num_warps, per_sm = 64, 4, 2
+            block_m, block_n, num_warps, per_sm = 64, 32 if arch >= 120 else 64, 4, 2
         wave_ctas = per_sm * _sm_count(query.device)
         split_tiles = triton.cdiv(_GENERIC_SPLIT_WAVES * wave_ctas, Hkv)
         slots = (split_tiles * Hkv, block_m)
@@ -851,10 +940,11 @@ def sdpa_varlen(  # noqa: C901
                 WINDOW=window,
                 RING=ring,
                 BLOCK_M=block_m,
-                BLOCK_N=64,
+                BLOCK_N=block_n,
                 HEAD_DIM=D,
                 NUM_GROUPS=groups,
                 NVFP4=nvfp4,
+                SF_GATHER=True,
                 ARCH=arch,
                 num_warps=num_warps,
                 num_stages=2,
@@ -923,6 +1013,7 @@ def sdpa_varlen(  # noqa: C901
         NUM_GROUPS=groups,
         BLOCK_G=triton.next_power_of_2(groups),
         NVFP4=nvfp4,
+        SF_GATHER=False,
         ARCH=arch,
         num_warps=4,
         num_stages=2,
