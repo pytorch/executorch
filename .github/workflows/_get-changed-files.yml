@@ -14,7 +14,7 @@ on:
         default: false
     outputs:
       changed-files:
-        description: "Space-separated list of changed files for PR events (and push events when include-push-diff=true); '*' otherwise."
+        description: "Space-separated changed files; '*' marks unavailable or potentially truncated changes."
         value: ${{ jobs.get-changed-files.outputs.changed-files }}
 
 permissions:
@@ -42,8 +42,8 @@ jobs:
           if [ "$EVENT_NAME" = "pull_request" ] || [ "$EVENT_NAME" = "pull_request_target" ]; then
             echo "Running in PR context"
             PR_NUMBER="${{ github.event.number }}"
-            CHANGED_FILES=$(gh api "repos/$REPO/pulls/$PR_NUMBER/files" --paginate \
-              --jq '.[] | select(.status != "removed") | .filename' | tr '\n' ' ' | sed 's/ $//')
+            CHANGED_FILES=$(gh api "repos/$REPO/pulls/$PR_NUMBER/files" --paginate --slurp \
+              --jq 'add as $files | (if ($files | length) >= 3000 then "*" else empty end), ($files[] | .filename, (.previous_filename // empty))' | tr '\n' ' ' | sed 's/ $//')
 
             if [ -z "$CHANGED_FILES" ]; then
               echo "No changed files found, setting to '*'"
@@ -73,8 +73,10 @@ jobs:
             fi
 
             echo "Running in push context: comparing $BEFORE..$AFTER"
-            CHANGED_FILES=$(gh api "repos/$REPO/compare/$BEFORE...$AFTER" --paginate \
-              --jq '.files[]? | select(.status != "removed") | .filename' 2>/dev/null \
+            # Compare exposes at most 300 files. Mark that limit as unknown,
+            # retaining the returned paths for callers that do not use the marker.
+            CHANGED_FILES=$(gh api "repos/$REPO/compare/$BEFORE...$AFTER" \
+              --jq '(.files // []) as $files | (if ($files | length) >= 300 then "*" else empty end), ($files[] | .filename, (.previous_filename // empty))' 2>/dev/null \
               | tr '\n' ' ' | sed 's/ $//' || echo "")
 
             if [ -z "$CHANGED_FILES" ]; then
