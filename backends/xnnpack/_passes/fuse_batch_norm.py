@@ -102,6 +102,11 @@ class FuseBatchNormPass(XNNPACKPass):
 
         is_conv = input_node.target == exir_ops.edge.aten.convolution.default
 
+        # Keep the bf16 output rounding before normalization. DecomposeBatchNorm
+        # centers that result and applies the affine transform in fp32.
+        if "val" in input_node.meta and input_node.meta["val"].dtype == torch.bfloat16:
+            return False
+
         # Fusing changes what the input node computes, so nothing else may use it.
         if len(input_node.users) != 1:
             if why:

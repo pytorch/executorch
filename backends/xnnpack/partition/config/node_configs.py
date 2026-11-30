@@ -17,7 +17,6 @@ from executorch.backends.xnnpack.partition.config.xnnpack_config import (
 )
 from executorch.backends.xnnpack.utils.utils import is_param_node
 from executorch.exir.backend.utils import WhyNoPartition
-from executorch.exir.dialects._ops import ops as exir_ops
 from torch.export import ExportedProgram
 
 logger = logging.getLogger(__name__)
@@ -26,6 +25,7 @@ why = WhyNoPartition(logger=logger)
 
 class BatchNormConfig(XNNPartitionerConfig):
     target_name = "_native_batch_norm_legit_no_training.default"
+    supports_fp32_params_for_bf16_input = True
 
     def check_constraints(self, node: torch.fx.Node, ep: ExportedProgram) -> bool:
         if not self.check_common_constraints(node, ep):
@@ -39,17 +39,6 @@ class BatchNormConfig(XNNPartitionerConfig):
 
         if not can_fuse and not can_decompose:
             why(node, f"BatchNorm cannot be decomposed or fused with {input_node}")
-            return False
-
-        # Folding the BatchNorm scale and offset into bf16 convolution constants
-        # can lose cancellation even for an input equal to the running mean.
-        if input_node.meta["val"].dtype == torch.bfloat16 and not (
-            can_fuse and input_node.target == exir_ops.edge.aten.linear.default
-        ):
-            why(
-                node,
-                "XNNPACK supports a bf16 BatchNorm only when it fuses into a linear",
-            )
             return False
 
         return True

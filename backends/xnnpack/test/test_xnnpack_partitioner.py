@@ -184,7 +184,6 @@ class TestXnnpackPartitioner(unittest.TestCase):
 
         modules = {
             "avg_pool2d": torch.nn.AvgPool2d(2),
-            "batch_norm": torch.nn.BatchNorm2d(4),
             "max_pool2d": torch.nn.MaxPool2d(2),
             "upsample_bilinear2d": torch.nn.Upsample(scale_factor=2, mode="bilinear"),
         }
@@ -205,18 +204,63 @@ class TestXnnpackPartitioner(unittest.TestCase):
                 ).forward((bf16_x,))[0]
                 torch.testing.assert_close(output, module(bf16_x))
 
+    def test_bf16_conv_batch_norm_preserves_cancellation(self):
+        for groups, bn_dtype in ((1, torch.float32), (2, torch.bfloat16)):
+            with self.subTest(groups=groups, bn_dtype=bn_dtype):
+                conv = torch.nn.Conv2d(2, 2, 1, groups=groups).bfloat16()
+                with torch.no_grad():
+                    torch.nn.init.dirac_(conv.weight, groups=groups)
+                    conv.bias.fill_(1)
+                bn = torch.nn.BatchNorm2d(2).to(bn_dtype)
+                bn.running_mean.copy_(torch.tensor([1000, -1000]))
+                bn.running_var.copy_(torch.tensor([3, 5]))
+                module = torch.nn.Sequential(conv, bn).eval()
+                x = torch.tensor([996, 1000, 1004], dtype=torch.bfloat16)
+                x = torch.stack((x, -x)).reshape(1, 2, 1, 3)
+
+                program = to_edge_transform_and_lower(
+                    export(module, (x,)),
+                    partitioner=[XnnpackPartitioner(enable_bf16=True)],
+                )
+                self.assertEqual(
+                    _ops_outside_delegates(program),
+                    ["executorch_call_delegate", "getitem"],
+                )
+                output = _load_for_executorch_from_buffer(
+                    program.to_executorch().buffer
+                ).forward((x,))[0]
+                torch.testing.assert_close(output, module(x), atol=1e-4, rtol=0)
+
+    def test_bf16_batch_norm_without_affine_dynamic_shape(self):
+        module = torch.nn.BatchNorm1d(3, affine=False).eval().bfloat16()
+        module.running_mean.copy_(torch.tensor([4, -2, 1]))
+        module.running_var.copy_(torch.tensor([3, 5, 2]))
+        x = torch.randn(2, 3, 5, dtype=torch.bfloat16)
+        ep = export(
+            module,
+            (x,),
+            dynamic_shapes=(
+                {
+                    0: torch.export.Dim("batch", max=8),
+                    2: torch.export.Dim("length", max=16),
+                },
+            ),
+        )
+        program = to_edge_transform_and_lower(
+            ep, partitioner=[XnnpackPartitioner(enable_bf16=True)]
+        )
+        self.assertEqual(
+            _ops_outside_delegates(program), ["executorch_call_delegate", "getitem"]
+        )
+        runtime = _load_for_executorch_from_buffer(program.to_executorch().buffer)
+        for inputs in (x, torch.randn(4, 3, 7, dtype=torch.bfloat16)):
+            torch.testing.assert_close(runtime.forward((inputs,))[0], module(inputs))
+
     @unittest.skipIf(
         is_fbcode(),
         "skipping for fbcode",
     )
-    def test_enable_bf16_fuses_batch_norm_into_a_linear(self):
-        """
-        XNNPACK cannot define a bf16 BatchNorm on its own, but one that follows a
-        linear folds into it, so the whole bf16 block still runs in XNNPACK. It
-        does not fold when the linear output has another user, so then it stays
-        on the portable kernels.
-        """
-
+    def test_enable_bf16_delegates_linear_and_batch_norm(self):
         class LinearBatchNorm(torch.nn.Module):
             def __init__(self, reuse_linear_output):
                 super().__init__()
@@ -232,18 +276,17 @@ class TestXnnpackPartitioner(unittest.TestCase):
                 return z + y if self.reuse_linear_output else z
 
         x = torch.randn(2, 8, dtype=torch.bfloat16)
-        delegated = {"executorch_call_delegate", "getitem"}
-        for reuse_linear_output, ops_outside in (
-            (False, delegated),
-            (True, delegated | {"aten._native_batch_norm_legit_no_training.default"}),
-        ):
+        for reuse_linear_output in (False, True):
             with self.subTest(reuse_linear_output=reuse_linear_output):
                 module = LinearBatchNorm(reuse_linear_output).eval().to(torch.bfloat16)
                 program = to_edge_transform_and_lower(
                     export(module, (x,)),
                     partitioner=[XnnpackPartitioner(enable_bf16=True)],
                 )
-                self.assertEqual(set(_ops_outside_delegates(program)), ops_outside)
+                self.assertEqual(
+                    _ops_outside_delegates(program),
+                    ["executorch_call_delegate", "getitem"],
+                )
                 output = _load_for_executorch_from_buffer(
                     program.to_executorch().buffer
                 ).forward((x,))[0]
