@@ -552,6 +552,8 @@ def _run_ggml(  # noqa: C901
             graph_ops.update(
                 {op: int(n) for op, n in (item.split("=") for item in line.split()[3:])}
             )
+        elif line.startswith("ggml mul_mat_id experts x tokens:"):
+            graph_ops.update(f"MUL_MAT_ID {shape}" for shape in line.split()[5:])
     for line in result.stderr.splitlines() if memory is not None else []:
         if match := re.match(
             r"ggml memory (.+): constants \d+ bytes, compute (\d+) bytes in (\d+)",
@@ -1695,6 +1697,72 @@ class GgmlOpsTest(unittest.TestCase):
                 self.assertGreater(ops["MUL_MAT_ID"], 0)
                 self.assertEqual(ops["REPEAT"] > 0, repeats > 0)
 
+    def test_expert_ids_of_a_top_k_group_per_token(self):
+        # A router's top 2 of 4 experts for 3 tokens are 3 tokens of 2 experts.
+        weight = torch.randn(4, 16, 32) / 8
+
+        def fn(x, logits):
+            ids = torch.topk(logits, 2).indices.reshape(-1)
+            return torch.bmm(weight[ids], x.unsqueeze(-1)).squeeze(-1)
+
+        ops = collections.Counter()
+        self._check(
+            Lambda(fn),
+            (torch.randn(6, 32), torch.randperm(12).float().reshape(3, 4)),
+            graph_ops=ops,
+            **_MATMUL_TOL,
+        )
+        self.assertGreater(ops["MUL_MAT_ID 2x3"], 0)
+
+    def test_expert_ids_not_of_a_top_k_are_one_per_token(self):
+        # Ids [1, 6] that are no top-k's repeat experts, which one token of six
+        # experts may not.
+        weight = torch.randn(4, 16, 32) / 8
+
+        def fn(x, ids):
+            return torch.bmm(weight[ids.reshape(-1)], x.unsqueeze(-1)).squeeze(-1)
+
+        ops = collections.Counter()
+        self._check(
+            Lambda(fn),
+            (torch.randn(6, 32), torch.tensor([[1, 1, 2, 2, 3, 3]])),
+            graph_ops=ops,
+            **_MATMUL_TOL,
+        )
+        self.assertGreater(ops["MUL_MAT_ID 1x6"], 0)
+        self.assertEqual(ops["MUL_MAT_ID 6x1"], 0)
+
+    def test_expert_ids_past_1024_per_token_are_one_per_token(self):
+        # A token holds up to 1024 experts; its top 1025 run as 1025 tokens.
+        weight = torch.randn(1032, 4, 8) / 4
+        for k, layout in ((1024, "1024x1"), (1025, "1x1025")):
+            with self.subTest(k=k):
+
+                def fn(x, logits, k=k):
+                    ids = torch.topk(logits, k).indices.reshape(-1)
+                    return torch.bmm(weight[ids], x.unsqueeze(-1)).squeeze(-1)
+
+                ops = collections.Counter()
+                self._check(
+                    Lambda(fn),
+                    (torch.randn(k, 8), torch.randperm(1032).float().reshape(1, 1032)),
+                    graph_ops=ops,
+                    **_MATMUL_TOL,
+                )
+                self.assertGreater(ops[f"MUL_MAT_ID {layout}"], 0)
+
+    def test_expert_matmul_over_no_ids_is_refused(self):
+        # No experts per token flatten to no ids.
+        weight = torch.randn(4, 16, 32) / 8
+
+        def fn(x, ids):
+            return torch.bmm(weight[ids.reshape(-1)], x.unsqueeze(-1)).squeeze(-1)
+
+        with self.assertRaisesRegex(AssertionError, "without elements"):
+            self._check(
+                Lambda(fn), (torch.randn(0, 32), torch.zeros(3, 0, dtype=torch.long))
+            )
+
     def test_half_and_bfloat16_expert_matmuls(self):
         ids = torch.tensor([3, 0, 1, 3, 2, 0])
         for dtype in (torch.float16, torch.bfloat16):
@@ -2484,6 +2552,116 @@ class GgmlOpsTest(unittest.TestCase):
         self._check(Lambda(topk), (torch.tensor([[4, 9, -1]]),))
         with self.assertRaisesRegex(AssertionError, r"2\^24"):
             self._check(Lambda(topk), (torch.tensor([[16777217, 2, 1]]),))
+
+    def test_sum_of_few_slices_adds_them(self):
+        def experts(x, w):
+            # 3 tokens' 8 expert rows, weighted and summed per token.
+            return (x * w.unsqueeze(-1)).view(3, 8, 64).sum(1)
+
+        cases = (
+            ("weighted_experts", experts, (torch.randn(24, 64), torch.rand(24))),
+            (
+                "keepdim",
+                lambda x: x.sum(1, keepdim=True),
+                (torch.randn(2, 5, 3, 4),),
+            ),
+            ("first_dim", lambda x: x.sum(0), (torch.randn(15, 6),)),
+        )
+        for name, fn, inputs in cases:
+            with self.subTest(name):
+                ops = collections.Counter()
+                self._check(Lambda(fn), inputs, graph_ops=ops)
+                self.assertEqual(ops["SUM_ROWS"], 0)
+                self.assertEqual(ops["CONT"], 0)
+
+    def test_weighted_sum_of_slices_forms_its_product_once(self):
+        # 3 tokens' 8 weighted expert rows: one product and 7 adds per graph,
+        # also when the graph returns the product too.
+        def summed(x, w):
+            return (x * w.unsqueeze(-1)).view(3, 8, 64).sum(1)
+
+        def summed_and_returned(x, w):
+            weighted = x * w.unsqueeze(-1)
+            return weighted, weighted.view(3, 8, 64).sum(1)
+
+        for name, fn in (("summed", summed), ("also_returned", summed_and_returned)):
+            with self.subTest(name):
+                ops = collections.Counter()
+                self._check(
+                    Lambda(fn), (torch.randn(24, 64), torch.rand(24)), graph_ops=ops
+                )
+                self.assertGreater(ops["MUL"], 0)
+                self.assertEqual(7 * ops["MUL"], ops["ADD"])
+
+    def test_weighted_sum_of_a_buffer_written_before_the_sum(self):
+        # The product reads the rows before the write, as eager does.
+        class WeightedRowsThenWrite(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("rows", torch.randn(1, 3, 8))
+
+            def forward(self, w, x, row):
+                weighted = self.rows * w
+                self.rows.index_copy_(1, row, x)
+                return weighted.sum(1)
+
+        self._check(
+            WeightedRowsThenWrite(),
+            (torch.rand(1, 3, 1), torch.randn(1, 1, 8), torch.tensor([1])),
+        )
+
+    def test_sum_of_many_slices_reduces_rows(self):
+        ops = collections.Counter()
+        self._check(Lambda(lambda x: x.sum(1)), (torch.randn(2, 16, 3),), graph_ops=ops)
+        self.assertGreater(ops["SUM_ROWS"], 0)
+
+    def test_topk_of_softmax_sorts_once(self):
+        # A router's probabilities over 16 experts, the top 4 of each token,
+        # also as the graph's last op.
+        logits = torch.randperm(48).float().reshape(3, 16) / 5
+        for name, router in (
+            ("values_and_indices", lambda x: torch.topk(torch.softmax(x, -1), 4)),
+            ("values", lambda x: torch.topk(torch.softmax(x, -1), 4).values),
+            (
+                "rank_3",
+                lambda x: torch.topk(torch.softmax(x.reshape(3, 1, 16), -1), 4),
+            ),
+        ):
+            with self.subTest(name):
+                ops = collections.Counter()
+                self._check(Lambda(router), (logits,), graph_ops=ops)
+                # One argsort and one gather per graph, not the NaN order's two
+                # sorts, three gathers and fill.
+                self.assertEqual(ops["ARGSORT"], ops["SOFT_MAX"])
+                self.assertEqual(ops["GET_ROWS"], ops["SOFT_MAX"])
+                self.assertEqual(ops["FILL"], 0)
+
+    @requires_option_tests
+    def test_exact_topk_of_softmax_keeps_nan_rows(self):
+        # exact_topk_for_testing ranks a softmax's NaN row as eager does, with
+        # the exact order's two argsorts instead of the router's one.
+        logits = torch.arange(32.0).reshape(2, 16) / 7
+        logits[0, 3] = float("nan")
+        ops = collections.Counter()
+        self._check(
+            Lambda(lambda x: torch.topk(torch.softmax(x, dim=-1), 4).values),
+            (logits,),
+            graph_ops=ops,
+            exact_topk_for_testing=True,
+        )
+        self.assertEqual(ops["ARGSORT"], 2 * ops["SOFT_MAX"])
+
+    @unittest.skipIf(
+        _BACKEND in ("cuda", "hip"),
+        "ggml-cuda's fused top-k of a softmax returns -FLT_MAX for a NaN row",
+    )
+    def test_topk_of_softmax_keeps_nan_rows(self):
+        logits = torch.arange(32.0).reshape(2, 16) / 7
+        logits[0, 3] = float("nan")
+        self._check(
+            Lambda(lambda x: torch.topk(torch.softmax(x, dim=-1), 4).values),
+            (logits,),
+        )
 
     def test_symbolic_neg_slices_from_the_end(self):
         class Tail(torch.nn.Module):
@@ -4187,6 +4365,19 @@ def _gated_delta_rule_inputs(tokens: int, heads: int = 4, dim: int = 16):
     return (*qkv, g, beta)
 
 
+class _ResetAtStart(torch.nn.Module):
+    """A state the call keeps, zeroed by a flag where a sequence starts."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("state", torch.ones(4, 8))
+
+    def forward(self, x, position):
+        self.state.mul_((position[:1] != 0).to(self.state.dtype))
+        self.state.add_(x)
+        return self.state + x
+
+
 class _GatedDeltaRule(torch.nn.Module):
     def __init__(self, qk_l2norm: bool, snapshots: int = 1) -> None:
         super().__init__()
@@ -4210,6 +4401,92 @@ class _StatefulGatedDeltaRule(torch.nn.Module):
         out, state = gated_delta_rule_op(q, k, v, g, beta, self.state, True)
         self.state.copy_(state)
         return out
+
+
+class _IntegerTimesHalfFlag(torch.nn.Module):
+    """An integer tensor times a half flag: the product is half."""
+
+    def forward(self, counts, position):
+        return counts * (position[:1] != 0).half()
+
+
+class _FlagProductOfWrittenCache(torch.nn.Module):
+    """A flag product of a cache read between two writes: eager's product is a
+    new tensor, so a sum after the second write still sees the first."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("cache", torch.zeros(1, 4, 8))
+
+    def forward(self, x, row, position):
+        written = self.cache.index_copy_(1, row, x)
+        kept = written * (position[:1] != 0).to(x.dtype)
+        self.cache.index_copy_(1, row, x * 2.0)
+        return kept + 1.0
+
+
+class GgmlHostFlagTest(unittest.TestCase):
+    """A product with a flag the host computes from a call's integer inputs
+    skips the product where the flag is 1; elsewhere it multiplies."""
+
+    def _check_steps(self, module, steps, graph_ops=None):
+        ep = torch.export.export(copy.deepcopy(module), steps[0])
+        eager = copy.deepcopy(module)
+        expected = [eager(*inputs) for inputs in steps]
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp) / "flag.ptn"
+            to_native(ep).save(str(package))
+            outputs = _run_ggml(package, steps, Path(tmp), 1, graph_ops=graph_ops)
+        for step, ((raw, shape), want) in enumerate(
+            zip((o for (o,) in outputs), expected, strict=True)
+        ):
+            with self.subTest(step=step):
+                got = torch.frombuffer(bytearray(raw), dtype=want.dtype)
+                torch.testing.assert_close(got.reshape(shape), want, rtol=0, atol=0)
+
+    def test_reset_flag_specializes_per_call(self):
+        self._check_steps(
+            _ResetAtStart(),
+            [
+                (torch.randn(4, 8), torch.tensor([position]))
+                for position in (0, 1, 2, 0, 1)
+            ],
+        )
+
+    def test_flag_of_one_skips_the_product(self):
+        ops = collections.Counter()
+        self._check_steps(
+            _ResetAtStart(),
+            [(torch.randn(4, 8), torch.tensor([position])) for position in (1, 2, 3)],
+            graph_ops=ops,
+        )
+        # Only the graph compile builds, before any flag is known, multiplies.
+        self.assertEqual(ops["MUL"], 1)
+
+    def test_flag_of_zero_multiplies(self):
+        ops = collections.Counter()
+        self._check_steps(
+            _ResetAtStart(),
+            [(torch.randn(4, 8), torch.tensor([0])) for _ in range(2)],
+            graph_ops=ops,
+        )
+        # The calls' graph multiplies, not only the one compile builds.
+        self.assertGreater(ops["MUL"], 1)
+
+    def test_integer_operand_of_a_half_product(self):
+        self._check_steps(
+            _IntegerTimesHalfFlag(),
+            [(torch.arange(6), torch.tensor([position])) for position in (1, 0, 2)],
+        )
+
+    def test_product_of_written_cache_keeps_the_first_write(self):
+        self._check_steps(
+            _FlagProductOfWrittenCache(),
+            [
+                (torch.randn(1, 1, 8), torch.tensor([row]), torch.tensor([position]))
+                for row, position in ((1, 1), (2, 1), (3, 0))
+            ],
+        )
 
 
 class GgmlGatedDeltaRuleTest(unittest.TestCase):
