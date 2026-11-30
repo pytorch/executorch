@@ -16,33 +16,37 @@ lib.define(
 )
 lib.define(
     "quantized_mul_int8(Tensor input1, Tensor input2, int input1_offset, "
-    "int input2_offset, int output_offset, int output_multiplier, int output_shift) -> Tensor"
+    "int input2_offset, int output_offset, int output_multiplier, int output_shift, "
+    "int activation_min, int activation_max) -> Tensor"
 )
 lib.define(
     "quantized_mul_int8.out(Tensor input1, Tensor input2, int input1_offset, "
     "int input2_offset, int output_offset, int output_multiplier, int output_shift, "
-    "*, Tensor(a!) out) -> Tensor(a!)"
+    "int activation_min, int activation_max, *, Tensor(a!) out) -> Tensor(a!)"
 )
 lib.define(
     "quantized_mul_broadcast_int8(Tensor input1, Tensor input2, int input1_offset, "
-    "int input2_offset, int output_offset, int output_multiplier, int output_shift) -> Tensor"
+    "int input2_offset, int output_offset, int output_multiplier, int output_shift, "
+    "int activation_min, int activation_max) -> Tensor"
 )
 lib.define(
     "quantized_mul_broadcast_int8.out(Tensor input1, Tensor input2, int input1_offset, "
     "int input2_offset, int output_offset, int output_multiplier, int output_shift, "
-    "*, Tensor(a!) out) -> Tensor(a!)"
+    "int activation_min, int activation_max, *, Tensor(a!) out) -> Tensor(a!)"
 )
 lib.define(
     "quantized_add_int8(Tensor input1, Tensor input2, int input1_offset, "
     "int input2_offset, int output_offset, int input1_multiplier, int input1_shift, "
     "int input2_multiplier, int input2_shift, int left_shift, "
-    "int output_multiplier, int output_shift) -> Tensor"
+    "int output_multiplier, int output_shift, "
+    "int activation_min, int activation_max) -> Tensor"
 )
 lib.define(
     "quantized_add_int8.out(Tensor input1, Tensor input2, int input1_offset, "
     "int input2_offset, int output_offset, int input1_multiplier, int input1_shift, "
     "int input2_multiplier, int input2_shift, int left_shift, "
-    "int output_multiplier, int output_shift, *, Tensor(a!) out) -> Tensor(a!)"
+    "int output_multiplier, int output_shift, int activation_min, int activation_max, "
+    "*, Tensor(a!) out) -> Tensor(a!)"
 )
 
 
@@ -64,35 +68,40 @@ lib.define(
 )
 lib.define(
     "quantized_linear_int8(Tensor input, Tensor weight, Tensor? bias, "
-    "Tensor output_multiplier, Tensor output_shift, int input_offset, int output_offset) -> Tensor"
+    "Tensor output_multiplier, Tensor output_shift, int input_offset, int output_offset, "
+    "int activation_min, int activation_max) -> Tensor"
 )
 lib.define(
     "quantized_linear_int8.out(Tensor input, Tensor weight, Tensor? bias, "
     "Tensor output_multiplier, Tensor output_shift, int input_offset, int output_offset, "
-    "*, Tensor(a!) out) -> Tensor(a!)"
+    "int activation_min, int activation_max, *, Tensor(a!) out) -> Tensor(a!)"
 )
 
 lib.define(
     "quantized_conv2d_int8(Tensor input, Tensor weight, Tensor? bias, "
     "int[2] stride, int[2] padding, Tensor output_multiplier, Tensor output_shift, "
-    "int input_offset, int output_offset, Tensor scratch) -> Tensor"
+    "int input_offset, int output_offset, int activation_min, int activation_max, "
+    "Tensor scratch) -> Tensor"
 )
 lib.define(
     "quantized_conv2d_int8.out(Tensor input, Tensor weight, Tensor? bias, "
     "int[2] stride, int[2] padding, Tensor output_multiplier, Tensor output_shift, "
-    "int input_offset, int output_offset, Tensor scratch, *, Tensor(a!) out) -> Tensor(a!)"
+    "int input_offset, int output_offset, int activation_min, int activation_max, "
+    "Tensor scratch, *, Tensor(a!) out) -> Tensor(a!)"
 )
 lib.define(
     "quantized_depthwise_conv2d_int8(Tensor input, Tensor weight, Tensor? bias, "
     "int[2] stride, int[2] padding, int channel_multiplier, "
     "Tensor output_multiplier, Tensor output_shift, "
-    "int input_offset, int output_offset, Tensor scratch) -> Tensor"
+    "int input_offset, int output_offset, int activation_min, int activation_max, "
+    "Tensor scratch) -> Tensor"
 )
 lib.define(
     "quantized_depthwise_conv2d_int8.out(Tensor input, Tensor weight, Tensor? bias, "
     "int[2] stride, int[2] padding, int channel_multiplier, "
     "Tensor output_multiplier, Tensor output_shift, "
-    "int input_offset, int output_offset, Tensor scratch, *, Tensor(a!) out) -> Tensor(a!)"
+    "int input_offset, int output_offset, int activation_min, int activation_max, "
+    "Tensor scratch, *, Tensor(a!) out) -> Tensor(a!)"
 )
 
 
@@ -154,6 +163,8 @@ def quantized_mul_int8_meta(
     output_offset,
     output_multiplier,
     output_shift,
+    activation_min,
+    activation_max,
 ):
     return torch.empty_like(input1)
 
@@ -167,6 +178,8 @@ def quantized_mul_broadcast_int8_meta(
     output_offset,
     output_multiplier,
     output_shift,
+    activation_min,
+    activation_max,
 ):
     return input1.new_empty(torch.broadcast_shapes(input1.shape, input2.shape))
 
@@ -181,12 +194,14 @@ def quantized_mul_int8(
     output_offset,
     output_multiplier,
     output_shift,
+    activation_min,
+    activation_max,
 ):
     product = (input1.to(torch.int32) + input1_offset) * (
         input2.to(torch.int32) + input2_offset
     )
     result = requantize(product, output_multiplier, output_shift) + output_offset
-    return result.clamp(-128, 127).to(torch.int8)
+    return result.clamp(activation_min, activation_max).to(torch.int8)
 
 
 @register_fake("esp_nn::quantized_add_int8")
@@ -203,6 +218,8 @@ def quantized_add_int8_meta(
     left_shift,
     output_multiplier,
     output_shift,
+    activation_min,
+    activation_max,
 ):
     return torch.empty_like(input1)
 
@@ -221,6 +238,8 @@ def quantized_add_int8(
     left_shift,
     output_multiplier,
     output_shift,
+    activation_min,
+    activation_max,
 ):
     lhs = (input1.to(torch.int32) + input1_offset) << left_shift
     rhs = (input2.to(torch.int32) + input2_offset) << left_shift
@@ -228,19 +247,35 @@ def quantized_add_int8(
         rhs, input2_multiplier, input2_shift
     )
     result = requantize(total, output_multiplier, output_shift) + output_offset
-    return result.clamp(-128, 127).to(torch.int8)
+    return result.clamp(activation_min, activation_max).to(torch.int8)
 
 
 @register_fake("esp_nn::quantized_linear_int8")
 def quantized_linear_int8_meta(
-    input, weight, bias, output_multiplier, output_shift, input_offset, output_offset
+    input,
+    weight,
+    bias,
+    output_multiplier,
+    output_shift,
+    input_offset,
+    output_offset,
+    activation_min,
+    activation_max,
 ):
     return input.new_empty((*input.shape[:-1], weight.shape[0]))
 
 
 @impl(lib, "quantized_linear_int8", "CompositeExplicitAutograd")
 def quantized_linear_int8(
-    input, weight, bias, output_multiplier, output_shift, input_offset, output_offset
+    input,
+    weight,
+    bias,
+    output_multiplier,
+    output_shift,
+    input_offset,
+    output_offset,
+    activation_min,
+    activation_max,
 ):
     accumulator = (input.to(torch.int64) + input_offset) @ weight.to(torch.int64).T
     if bias is not None:
@@ -254,7 +289,7 @@ def quantized_linear_int8(
         ],
         dim=-1,
     )
-    return (result + output_offset).clamp(-128, 127).to(torch.int8)
+    return (result + output_offset).clamp(activation_min, activation_max).to(torch.int8)
 
 
 @register_fake("esp_nn::quantized_conv2d_int8")
@@ -268,6 +303,8 @@ def quantized_conv2d_int8_meta(
     output_shift,
     input_offset,
     output_offset,
+    activation_min,
+    activation_max,
     scratch,
 ):
     batch, height, width, _ = input.shape
@@ -293,6 +330,8 @@ def quantized_conv2d_int8(
     output_shift,
     input_offset,
     output_offset,
+    activation_min,
+    activation_max,
     scratch,
 ):
     centered = input.to(torch.int64).permute(0, 3, 1, 2) + input_offset
@@ -311,6 +350,8 @@ def quantized_conv2d_int8(
         output_shift,
         0,
         output_offset,
+        activation_min,
+        activation_max,
     )
 
 
@@ -326,6 +367,8 @@ def quantized_depthwise_conv2d_int8_meta(
     output_shift,
     input_offset,
     output_offset,
+    activation_min,
+    activation_max,
     scratch,
 ):
     batch, height, width, channels = input.shape
@@ -352,6 +395,8 @@ def quantized_depthwise_conv2d_int8(
     output_shift,
     input_offset,
     output_offset,
+    activation_min,
+    activation_max,
     scratch,
 ):
     centered = input.to(torch.int64).permute(0, 3, 1, 2) + input_offset
@@ -377,4 +422,4 @@ def quantized_depthwise_conv2d_int8(
         ],
         dim=-1,
     )
-    return (result + output_offset).clamp(-128, 127).to(torch.int8)
+    return (result + output_offset).clamp(activation_min, activation_max).to(torch.int8)
