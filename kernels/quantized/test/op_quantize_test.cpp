@@ -70,6 +70,7 @@ void test_input_dtype() {
 TEST(OpQuantizeOutTest, AllInputDtypesSupported) {
   test_input_dtype<ScalarType::Float>();
   test_input_dtype<ScalarType::Half>();
+  test_input_dtype<ScalarType::BFloat16>();
   test_input_dtype<ScalarType::Double>();
 }
 
@@ -208,6 +209,7 @@ TEST(OpQuantizeOutTest, NonFiniteValuesHaveDeterministicOutputs) {
   test_non_finite_values<ScalarType::Float, ScalarType::Bits16>();
   test_non_finite_values<ScalarType::Float, ScalarType::Int>();
   test_non_finite_values<ScalarType::Half, ScalarType::Char>();
+  test_non_finite_values<ScalarType::BFloat16, ScalarType::Char>();
   test_non_finite_values<ScalarType::Double, ScalarType::Char>();
 }
 
@@ -464,6 +466,28 @@ TEST(OpQuantizeOutTest, QuantizePerChannelDifferentInputTypes) {
   // Channel 0: 3.14159 / 0.01 + 0 = 314 -> clamped to 127
   // Channel 1: 3.14159 / 0.02 + 100 = 257 -> clamped to 127
   Tensor expected = tfo.make({2, 2}, {127, 127, 127, 127});
+  quantize_per_channel_out(
+      input, scale, zero_point, 1, quant_min, quant_max, ScalarType::Char, out);
+
+  EXPECT_TENSOR_EQ(out, expected);
+}
+
+TEST(OpQuantizeOutTest, QuantizePerChannelBFloat16Input) {
+  TensorFactory<ScalarType::BFloat16> tf_bf16;
+  TensorFactory<ScalarType::Double> tf_double;
+  TensorFactory<ScalarType::Long> tf_long;
+
+  Tensor input = tf_bf16.full({2, 2}, 3);
+  Tensor scale = tf_double.make({2}, {0.5, 1.0});
+  Tensor zero_point = tf_long.make({2}, {0, 10});
+  int64_t quant_min = -128;
+  int64_t quant_max = 127;
+
+  TensorFactory<ScalarType::Char> tfo;
+  Tensor out = tfo.zeros({2, 2});
+  // Channel 0: 3 / 0.5 + 0 = 6
+  // Channel 1: 3 / 1.0 + 10 = 13
+  Tensor expected = tfo.make({2, 2}, {6, 13, 6, 13});
   quantize_per_channel_out(
       input, scale, zero_point, 1, quant_min, quant_max, ScalarType::Char, out);
 

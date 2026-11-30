@@ -98,6 +98,7 @@ TEST(OpDequantizeOutTest, AllOutputDtypesSupported) {
   test_output_dtype<ScalarType::Float>();
   test_output_dtype<ScalarType::Double>();
   test_output_dtype<ScalarType::Half>();
+  test_output_dtype<ScalarType::BFloat16>();
 }
 
 TEST(OpDequantizeOutTest, HalfOutput) {
@@ -124,6 +125,33 @@ TEST(OpDequantizeOutTest, HalfOutput) {
       out);
 
   // The expected result should be (10 - 100000) * 0.5 = -49995
+  Tensor expected = tfo.full({3, 5}, -49995);
+  EXPECT_TENSOR_EQ(out, expected);
+}
+
+TEST(OpDequantizeOutTest, BFloat16Output) {
+  et_pal_init();
+  TensorFactory<ScalarType::Byte> tf;
+
+  Tensor input = tf.full({3, 5}, 10);
+  double scale = 0.5;
+  int64_t zero_point = 100000;
+  int64_t quant_min = 0;
+  int64_t quant_max = 255;
+
+  TensorFactory<ScalarType::BFloat16> tfo;
+  Tensor out = tfo.zeros({3, 5});
+  dequantize_per_tensor_out(
+      input,
+      scale,
+      zero_point,
+      quant_min,
+      quant_max,
+      ScalarType::Byte,
+      optional<ScalarType>(ScalarType::BFloat16),
+      out);
+
+  // (10 - 100000) * 0.5 = -49995, rounded once to bfloat16
   Tensor expected = tfo.full({3, 5}, -49995);
   EXPECT_TENSOR_EQ(out, expected);
 }
@@ -316,6 +344,57 @@ TEST(OpDequantizeOutTest, DequantizePerChannel) {
   et_pal_init();
   test_per_channel_dtype<ScalarType::Byte>();
   test_per_channel_dtype<ScalarType::Char>();
+}
+
+TEST(OpDequantizeOutTest, DequantizePerChannelBFloat16Output) {
+  et_pal_init();
+  TensorFactory<ScalarType::Char> tf;
+  TensorFactory<ScalarType::Double> tf_double;
+  TensorFactory<ScalarType::Long> tf_long;
+
+  Tensor input = tf.full({3, 2}, 100);
+  Tensor scale = tf_double.make({2}, {0.5, 1});
+  Tensor zero_point = tf_long.make({2}, {30, 60});
+
+  TensorFactory<ScalarType::BFloat16> tfo;
+  Tensor out = tfo.zeros({3, 2});
+  // (100 - 30) * 0.5
+  // (100 - 60) * 1
+  Tensor expected = tfo.make({3, 2}, {35, 40, 35, 40, 35, 40});
+  dequantize_per_channel_out(
+      input,
+      scale,
+      zero_point,
+      /*axis=*/1,
+      -128,
+      127,
+      ScalarType::Char,
+      optional<ScalarType>(ScalarType::BFloat16),
+      out);
+
+  EXPECT_TENSOR_EQ(out, expected);
+
+  // A 1-D input takes a separate path. 259 is not representable in bfloat16,
+  // so the result is only right if the product is rounded once.
+  TensorFactory<ScalarType::UInt16> tf_uint16;
+  input = tf_uint16.make({1}, {259});
+  scale = tf_double.make({1}, {0.75});
+  zero_point = tf_long.make({1}, {0});
+  out = tfo.zeros({1});
+  // 259 * 0.75 = 194.25
+  expected = tfo.make({1}, {194.25});
+  dequantize_per_channel_out(
+      input,
+      scale,
+      zero_point,
+      /*axis=*/0,
+      0,
+      65535,
+      ScalarType::UInt16,
+      optional<ScalarType>(ScalarType::BFloat16),
+      out);
+
+  EXPECT_TENSOR_EQ(out, expected);
 }
 
 // Per-channel dequantize on a channels-last input. Each element's expected
