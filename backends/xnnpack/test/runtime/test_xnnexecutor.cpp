@@ -288,6 +288,74 @@ TEST(XNNCompilerTest, RuntimeKeepsItsThreadpoolAcrossReset) {
   EXPECT_TRUE(loaded_with.expired());
 }
 
+// The compiled graph expects fp32 externals. Supplying a half-precision
+// output tensor would let XNNPACK write 4-byte elements into a buffer
+// sized for 2-byte elements, so execution must be rejected before the
+// graph runs and the output must be left untouched.
+TEST(XNNCompilerTest, RejectsExternalWithSmallerElementType) {
+  runtime::runtime_init();
+  auto* backend = runtime::get_backend_class(xnnpack_backend_key);
+  ASSERT_NE(backend, nullptr);
+
+  flatbuffers::FlatBufferBuilder builder;
+  std::vector<flatbuffers::Offset<fb_xnnpack::XValue>> values;
+  for (uint32_t id = 0; id < 3; ++id) {
+    const auto tensor = fb_xnnpack::CreateXNNTensorValue(
+        builder,
+        fb_xnnpack::XNNDatatype::xnn_datatype_fp32,
+        1,
+        builder.CreateVector<uint32_t>({4}),
+        0,
+        id,
+        id == 2 ? XNN_VALUE_FLAG_EXTERNAL_OUTPUT
+                : XNN_VALUE_FLAG_EXTERNAL_INPUT,
+        id);
+    values.push_back(fb_xnnpack::CreateXValue(
+        builder, fb_xnnpack::XValueUnion::XNNTensorValue, tensor.Union()));
+  }
+  const auto add = fb_xnnpack::Create_XNNNode2x1(builder, 0, 1, 2);
+  const auto node = fb_xnnpack::CreateXNode(
+      builder, fb_xnnpack::XNodeUnion::XNNAdd, add.Union());
+  const auto graph = fb_xnnpack::CreateXNNGraph(
+      builder,
+      builder.CreateString("0"),
+      builder.CreateVector(&node, 1),
+      builder.CreateVector(values),
+      3,
+      builder.CreateVector<uint32_t>({0, 1}),
+      builder.CreateVector<uint32_t>({2}));
+  fb_xnnpack::FinishXNNGraphBuffer(builder, graph);
+
+  std::array<uint8_t, 4096> memory{};
+  runtime::MemoryAllocator allocator(memory.size(), memory.data());
+  runtime::BackendInitContext context(&allocator);
+  runtime::FreeableBuffer processed(
+      builder.GetBufferPointer(), builder.GetSize(), nullptr);
+  auto handle = backend->init(context, &processed, {});
+  ASSERT_TRUE(handle.ok());
+
+  TensorFactory<executorch::aten::ScalarType::Float> tf;
+  TensorFactory<executorch::aten::ScalarType::Half> tf_half;
+  EValue a(tf.make({4}, {1, 2, 3, 4}));
+  EValue b(tf.make({4}, {10, 20, 30, 40}));
+  EValue out(tf_half.zeros({4}));
+  std::array<EValue*, 3> args{&a, &b, &out};
+  runtime::BackendExecutionContext execution_context;
+  EXPECT_EQ(
+      backend->execute(execution_context, handle.get(), {args.data(), 3}),
+      Error::InvalidArgument);
+
+  const std::array<uint8_t, 8> expected_zeros{};
+  EXPECT_EQ(
+      std::memcmp(
+          out.toTensor().const_data_ptr(),
+          expected_zeros.data(),
+          expected_zeros.size()),
+      0);
+
+  backend->destroy(handle.get());
+}
+
 namespace {
 
 constexpr uint32_t kChannels = 4;

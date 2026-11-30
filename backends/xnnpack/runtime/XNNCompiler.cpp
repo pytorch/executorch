@@ -309,6 +309,7 @@ Error defineTensor(
     uint64_t constant_data_size,
     std::vector<uint32_t>& input_ids,
     std::vector<uint32_t>& output_ids,
+    std::vector<std::pair<uint32_t, xnn_datatype>>& external_datatypes,
     CompileAllocator& allocator,
     const NamedDataMap* named_data_map,
     std::vector<FreeableBuffer>& freeable_buffers,
@@ -678,6 +679,19 @@ Error defineTensor(
   }
   if (tensor_value->flags() & XNN_VALUE_FLAG_EXTERNAL_OUTPUT) {
     output_ids.push_back(tensor_value->external_id());
+  }
+
+  // Remember the datatype XNNPACK expects for this external value so
+  // the executor can check the live tensor against it. Every branch
+  // above defines the externally visible value with
+  // getDataType(tensor_value->datatype()): for dynamically quantized
+  // inputs that is the floating-point value, while the quantized
+  // value itself is internal and carries no external id.
+  if ((tensor_value->flags() &
+       (XNN_VALUE_FLAG_EXTERNAL_INPUT | XNN_VALUE_FLAG_EXTERNAL_OUTPUT)) != 0 &&
+      tensor_value->external_id() != XNN_INVALID_VALUE_ID) {
+    external_datatypes.emplace_back(
+        tensor_value->external_id(), getDataType(tensor_value->datatype()));
   }
 
   return Error::Ok;
@@ -2611,6 +2625,8 @@ ET_NODISCARD Error XNNCompiler::compileModel(
   // External Ids for inputs and outputs
   std::vector<uint32_t> input_ids;
   std::vector<uint32_t> output_ids;
+  // Datatypes XNNPACK expects for external values, keyed by external id.
+  std::vector<std::pair<uint32_t, xnn_datatype>> external_datatypes;
   Error err = Error::Ok;
   for (auto value : *flatbuffer_graph->xvalues()) {
     size_t prev_buffers = unpacked_buffers.size();
@@ -2627,6 +2643,7 @@ ET_NODISCARD Error XNNCompiler::compileModel(
         constant_data_size,
         input_ids,
         output_ids,
+        external_datatypes,
         compile_allocator,
         named_data_map,
         unpacked_buffers,
@@ -2729,7 +2746,8 @@ ET_NODISCARD Error XNNCompiler::compileModel(
       runtime_ptr,
       std::move(input_ids),
       std::move(output_ids),
-      std::move(packed_weights_names));
+      std::move(packed_weights_names),
+      std::move(external_datatypes));
 
   return err;
 };
