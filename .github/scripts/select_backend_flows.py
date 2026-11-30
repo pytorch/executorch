@@ -15,6 +15,7 @@ SHARED_PATHS = (
     "backends/transforms/**",
     "codegen/**",
     "exir/**",
+    "devtools/etrecord/**",
     "runtime/**",
     "kernels/**",
     "extension/**",

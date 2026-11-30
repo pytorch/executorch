@@ -5,6 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import yaml
+
 from select_backend_flows import changed_files, select_flows
 
 
@@ -31,6 +33,7 @@ class BackendFlowPolicyTest(unittest.TestCase):
         for path in [
             "backends/demo/operator.py",
             "exir/pass.py",
+            "devtools/etrecord/_etrecord.py",
             "runtime/core.cc",
             "extension/pybindings/module.cpp",
             "backends/test/suite/flows/demo.py",
@@ -43,6 +46,29 @@ class BackendFlowPolicyTest(unittest.TestCase):
         ]:
             with self.subTest(path=path):
                 self.assertEqual(self.select([path]), ["fp", "int"])
+
+    def test_arm_borrowed_quantization_tester_keeps_all_flows(self):
+        path = Path(__file__).resolve().parents[1] / "workflows/test-backend-arm.yml"
+        jobs = yaml.safe_load(path.read_text())["jobs"]
+        configs = [
+            job["with"]
+            for job in jobs.values()
+            if "reduced-flows" in job.get("with", {})
+        ]
+        self.assertTrue(configs)
+        for config in configs:
+            full = json.loads(config["flows"])
+            with self.subTest(flows=full):
+                selected, _ = select_flows(
+                    full,
+                    json.loads(config["reduced-flows"]),
+                    json.loads(config["backend-paths"]),
+                    "push",
+                    "refs/heads/main",
+                    ["backends/xnnpack/test/tester/tester.py"],
+                    False,
+                )
+                self.assertEqual(selected, full)
 
     def test_unrelated_changes_use_reduced_flows(self):
         self.assertEqual(self.select(["docs/source/tutorial.md"]), ["fp"])
