@@ -43,9 +43,14 @@ bool is_ring(const cache::LayerGeometry& layer) {
 }
 
 // The slim enum shares ExecuTorch's ScalarType numbering. The storage layer
-// accepts these dense scalar types; which one a program can use is decided
-// by its compiled constants, which note_handle() checks the dtype against.
+// accepts these dense scalar types, and NVFP4 rows as bytes; which one a
+// program can use is decided by its compiled constants, which note_handle()
+// checks the dtype against.
 bool storage_dtype_of(int kv_dtype, slimc10::ScalarType& out) {
+  if (kv_dtype == kNVFP4KVDtype) {
+    out = slimc10::ScalarType::Byte;
+    return true;
+  }
   switch (static_cast<slimc10::ScalarType>(kv_dtype)) {
     case slimc10::ScalarType::Byte:
     case slimc10::ScalarType::Char:
@@ -62,6 +67,26 @@ bool storage_dtype_of(int kv_dtype, slimc10::ScalarType& out) {
     default:
       return false;
   }
+}
+
+// The geometry of what the storage holds, in storage_dtype_of() elements: an
+// NVFP4 token-head row is head_dim / 2 + head_dim / 16 bytes, which the
+// program declares in place of head_dim. Null for a head_dim NVFP4 cannot
+// pack (a power of two of at least 32, as the lowering requires).
+std::optional<cache::CacheGeometry> storage_geometry(
+    const cache::CacheGeometry& geometry,
+    int kv_dtype) {
+  cache::CacheGeometry storage = geometry;
+  if (kv_dtype != kNVFP4KVDtype) {
+    return storage;
+  }
+  for (cache::LayerGeometry& layer : storage.layers) {
+    if (layer.head_dim < 32 || (layer.head_dim & (layer.head_dim - 1)) != 0) {
+      return std::nullopt;
+    }
+    layer.head_dim = layer.head_dim / 2 + layer.head_dim / 16;
+  }
+  return storage;
 }
 
 // Slots a ring layer needs to serve one step of up to max_write tokens: the
@@ -1360,9 +1385,10 @@ std::shared_ptr<cache::Cache> make_cuda_sequence_kv_cache(
     return nullptr;
   }
   slimc10::ScalarType storage_dtype = slimc10::ScalarType::BFloat16;
+  const auto storage = storage_geometry(geometry, cfg.kv_dtype);
   // Checked before constructing: SequenceCache asserts on an invalid geometry,
   // and returning null lets CacheFactory report the failure instead.
-  if (!cache::valid(geometry, cfg) || geometry.dflash_block_size ||
+  if (!storage || !cache::valid(geometry, cfg) || geometry.dflash_block_size ||
       cfg.initial_capacity <= 0 || cfg.initial_capacity > cfg.capacity ||
       !storage_dtype_of(cfg.kv_dtype, storage_dtype)) {
     ET_LOG(Error, "offgraph_kv: invalid cache geometry or config");
@@ -1379,14 +1405,15 @@ std::shared_ptr<cache::Cache> make_cuda_sequence_kv_cache(
       }
     }
   }
-  return std::make_shared<CudaSequenceKVCache>(geometry, cfg, storage_dtype);
+  return std::make_shared<CudaSequenceKVCache>(*storage, cfg, storage_dtype);
 }
 
 std::shared_ptr<cache::Cache> make_cuda_cell_kv_cache(
     const cache::CacheGeometry& geometry,
     const cache::CacheConfig& cfg) {
   slimc10::ScalarType storage_dtype = slimc10::ScalarType::BFloat16;
-  if (!cache::valid(geometry, cfg) || cfg.initial_capacity <= 0 ||
+  const auto storage = storage_geometry(geometry, cfg.kv_dtype);
+  if (!storage || !cache::valid(geometry, cfg) || cfg.initial_capacity <= 0 ||
       cfg.initial_capacity > cfg.capacity ||
       !storage_dtype_of(cfg.kv_dtype, storage_dtype)) {
     ET_LOG(Error, "offgraph_kv: invalid cache geometry or config");
@@ -1411,7 +1438,7 @@ std::shared_ptr<cache::Cache> make_cuda_cell_kv_cache(
     windows.insert(layer_window(layer));
   }
   return std::make_shared<CudaCellCache>(
-      geometry,
+      *storage,
       cfg,
       storage_dtype,
       std::vector<int>(windows.begin(), windows.end()));
@@ -1421,7 +1448,8 @@ std::shared_ptr<cache::Cache> make_cuda_batched_sequence_kv_cache(
     const cache::CacheGeometry& geometry,
     const cache::CacheConfig& cfg) {
   slimc10::ScalarType storage_dtype = slimc10::ScalarType::BFloat16;
-  if (!cache::valid(geometry, cfg) || cfg.initial_capacity <= 0 ||
+  const auto storage = storage_geometry(geometry, cfg.kv_dtype);
+  if (!storage || !cache::valid(geometry, cfg) || cfg.initial_capacity <= 0 ||
       cfg.initial_capacity > cfg.capacity ||
       !storage_dtype_of(cfg.kv_dtype, storage_dtype)) {
     ET_LOG(Error, "offgraph_kv: invalid cache geometry or config");
@@ -1440,7 +1468,7 @@ std::shared_ptr<cache::Cache> make_cuda_batched_sequence_kv_cache(
     return nullptr;
   }
   return std::make_shared<CudaBatchedSequenceCache>(
-      geometry, cfg, storage_dtype);
+      *storage, cfg, storage_dtype);
 }
 
 runtime::Error attach_offgraph_kv_cache(
