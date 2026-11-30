@@ -7,10 +7,10 @@
 """Tests for IntxUnpackedToInt8Tensor F.linear dispatch via int8_dispatch.
 
 After importing int8_dispatch, F.linear with a weight-only INT8
-IntxUnpackedToInt8Tensor routes decode-sized M to
-``triton::int8_quantized_gemm_m{M}`` and everything else (prefill, unbounded
-dynamic M, unsupported inputs, CPU eager) to inline dequant + F.linear, never an
-error. Other IntxUnpackedToInt8Tensor configurations keep their own dequantize.
+IntxUnpackedToInt8Tensor routes M <= 128 to the smallest covering
+``triton::int8_quantized_gemm_m{M}`` bucket and everything else (prefill,
+unbounded dynamic M, unsupported inputs, CPU eager) to inline dequant +
+F.linear, never an error. Other IntxUnpackedToInt8Tensor configurations keep their own dequantize.
 The kernels themselves are covered by test_int8_quantized_gemm.py.
 
     python -m pytest backends/cuda/tests/test_int8_dispatch.py -v
@@ -188,13 +188,30 @@ class TestDecodeDispatch(unittest.TestCase):
             {"triton.int8_quantized_gemm_m3.default"},
         )
 
+    def test_rows_up_to_128_use_the_smallest_covering_tile_bucket(self):
+        t, _ = _make_int8_tensor(256, 512, device="cuda")
+        module = _Linear(t)
+        for m, bucket in ((5, 8), (8, 8), (9, 16), (33, 64), (64, 64), (65, 128)):
+            x = torch.randn(m, 512, dtype=torch.bfloat16, device="cuda")
+            self.assertEqual(
+                self._bucket_ops(module, x),
+                {f"triton.int8_quantized_gemm_m{bucket}.default"},
+                m,
+            )
+        x8 = torch.randn(8, 512, dtype=torch.bfloat16, device="cuda")
+        for dynamic_m, bucket in (((5, 8), 8), ((5, 64), 64), ((1, 128), 128)):
+            self.assertEqual(
+                self._bucket_ops(module, x8, dynamic_m),
+                {f"triton.int8_quantized_gemm_m{bucket}.default"},
+                dynamic_m,
+            )
+
     def test_prefill_and_unbounded_dynamic_m_use_dequant(self):
         t, _ = _make_int8_tensor(256, 512, device="cuda")
         module = _Linear(t)
-        x8 = torch.randn(8, 512, dtype=torch.bfloat16, device="cuda")
-        self.assertFalse(self._bucket_ops(module, x8))
-        self.assertFalse(self._bucket_ops(module, x8, (5, 64)))
-        self.assertFalse(self._bucket_ops(module, x8, (1, 64)))
+        x129 = torch.randn(129, 512, dtype=torch.bfloat16, device="cuda")
+        self.assertFalse(self._bucket_ops(module, x129))
+        self.assertFalse(self._bucket_ops(module, x129, (5, 512)))
 
 
 class TestFallbacks(unittest.TestCase):
@@ -231,9 +248,11 @@ class TestFallbacks(unittest.TestCase):
         t, ref_w = _make_int8_tensor(64, 512, group_size=16, device="cuda")
         self._check(t, ref_w, torch.randn(2, 512, dtype=torch.bfloat16, device="cuda"))
 
-    def test_more_than_four_rows(self):
+    def test_more_than_128_rows(self):
         t, ref_w = _make_int8_tensor(64, 512, device="cuda")
-        self._check(t, ref_w, torch.randn(5, 512, dtype=torch.bfloat16, device="cuda"))
+        self._check(
+            t, ref_w, torch.randn(129, 512, dtype=torch.bfloat16, device="cuda")
+        )
 
 
 if __name__ == "__main__":
