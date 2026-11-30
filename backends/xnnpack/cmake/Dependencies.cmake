@@ -53,14 +53,9 @@ if(EXECUTORCH_XNNPACK_ENABLE_KLEIDI)
       ON
       CACHE BOOL ""
   )
-  # XNNPACK downloads KleidiAI with ExternalProject, which never retries: a
-  # transient 502 from gitlab.arm.com fails the whole build (seen repeatedly in
-  # test-models-linux-aarch64). Download it here instead and point XNNPACK at
-  # the local copy (XNNPACK skips its own download when KLEIDIAI_SOURCE_DIR is
-  # defined). Prefer the S3 mirror populated by cache-kleidiai.yml and fall back
-  # to XNNPACK's pinned URL, verifying the pinned SHA-256 either way and
-  # retrying across both sources. The gating mirrors XNNPACK's CMakeLists.txt so
-  # this only runs when XNNPACK would build its bundled KleidiAI.
+  # ExternalProject doesn't retry HTTP errors (e.g. a 502 from gitlab.arm.com),
+  # so fetch KleidiAI here with retries, preferring the cache-kleidiai.yml S3
+  # mirror. XNNPACK skips its own download when KLEIDIAI_SOURCE_DIR is defined.
   if(CMAKE_OSX_ARCHITECTURES)
     set(KLEIDIAI_TARGET_PROCESSOR "${CMAKE_OSX_ARCHITECTURES}")
   else()
@@ -87,67 +82,70 @@ if(EXECUTORCH_XNNPACK_ENABLE_KLEIDI)
     set(KLEIDIAI_SHA256 "${CMAKE_MATCH_1}")
     if(NOT KLEIDIAI_VERSION OR NOT KLEIDIAI_SHA256)
       message(
-        FATAL_ERROR
-          "Could not parse the KleidiAI URL and SHA-256 from ${XNNPACK_SOURCE_DIR}/cmake/DownloadKleidiAI.cmake"
+        WARNING
+          "Could not parse the KleidiAI URL and SHA-256 from ${XNNPACK_SOURCE_DIR}/cmake/DownloadKleidiAI.cmake; leaving the download to XNNPACK"
       )
-    endif()
-    set(KLEIDIAI_URLS
-        "https://ossci-android.s3.amazonaws.com/executorch/deps/kleidiai-${KLEIDIAI_VERSION}.zip"
-        "${KLEIDIAI_UPSTREAM_URL}"
-    )
-    set(KLEIDIAI_DOWNLOAD_DIR "${CMAKE_BINARY_DIR}/kleidiai-download")
-    set(KLEIDIAI_ZIP "${KLEIDIAI_DOWNLOAD_DIR}/kleidiai.zip")
-    file(MAKE_DIRECTORY "${KLEIDIAI_DOWNLOAD_DIR}")
-    set(KLEIDIAI_DOWNLOADED FALSE)
-    foreach(KLEIDIAI_ATTEMPT RANGE 1 3)
-      foreach(KLEIDIAI_URL IN LISTS KLEIDIAI_URLS)
-        if(KLEIDIAI_DOWNLOADED)
-          break()
-        endif()
-        # No EXPECTED_HASH: on a failed download that makes CMake raise a fatal
-        # "cannot compute hash" error instead of just reporting the status.
-        # Verify the hash manually instead.
-        file(
-          DOWNLOAD "${KLEIDIAI_URL}" "${KLEIDIAI_ZIP}"
-          STATUS KLEIDIAI_STATUS
-          TIMEOUT 180
-        )
-        list(GET KLEIDIAI_STATUS 0 KLEIDIAI_CODE)
-        if(KLEIDIAI_CODE EQUAL 0)
-          file(SHA256 "${KLEIDIAI_ZIP}" KLEIDIAI_ACTUAL_SHA256)
-          if(NOT KLEIDIAI_ACTUAL_SHA256 STREQUAL KLEIDIAI_SHA256)
-            set(KLEIDIAI_CODE 1)
+    else()
+      set(KLEIDIAI_URLS
+          "https://ossci-android.s3.amazonaws.com/executorch/deps/kleidiai-${KLEIDIAI_VERSION}.zip"
+          "${KLEIDIAI_UPSTREAM_URL}"
+      )
+      set(KLEIDIAI_DOWNLOAD_DIR "${CMAKE_BINARY_DIR}/kleidiai-download")
+      set(KLEIDIAI_ZIP "${KLEIDIAI_DOWNLOAD_DIR}/kleidiai.zip")
+      set(KLEIDIAI_EXTRACTED_DIR
+          "${KLEIDIAI_DOWNLOAD_DIR}/kleidiai-${KLEIDIAI_VERSION}"
+      )
+      file(MAKE_DIRECTORY "${KLEIDIAI_DOWNLOAD_DIR}")
+      set(KLEIDIAI_DOWNLOADED FALSE)
+      foreach(KLEIDIAI_ATTEMPT RANGE 1 3)
+        foreach(KLEIDIAI_URL IN LISTS KLEIDIAI_URLS)
+          # No EXPECTED_HASH: it makes a failed download a fatal error.
+          file(
+            DOWNLOAD "${KLEIDIAI_URL}" "${KLEIDIAI_ZIP}"
+            STATUS KLEIDIAI_STATUS
+            TIMEOUT 180
+          )
+          list(GET KLEIDIAI_STATUS 0 KLEIDIAI_CODE)
+          if(KLEIDIAI_CODE EQUAL 0)
+            file(SHA256 "${KLEIDIAI_ZIP}" KLEIDIAI_ACTUAL_SHA256)
+            if(KLEIDIAI_ACTUAL_SHA256 STREQUAL KLEIDIAI_SHA256)
+              set(KLEIDIAI_DOWNLOADED TRUE)
+              message(STATUS "Downloaded KleidiAI from ${KLEIDIAI_URL}")
+              break()
+            endif()
             set(KLEIDIAI_STATUS "SHA-256 mismatch: ${KLEIDIAI_ACTUAL_SHA256}")
           endif()
-        endif()
-        if(KLEIDIAI_CODE EQUAL 0)
-          set(KLEIDIAI_DOWNLOADED TRUE)
-          message(STATUS "Downloaded KleidiAI from ${KLEIDIAI_URL}")
-        else()
           message(
             STATUS
-              "KleidiAI download from ${KLEIDIAI_URL} failed (${KLEIDIAI_STATUS}); trying next source..."
+              "KleidiAI download from ${KLEIDIAI_URL} failed (${KLEIDIAI_STATUS})"
           )
+        endforeach()
+        if(KLEIDIAI_DOWNLOADED OR KLEIDIAI_ATTEMPT EQUAL 3)
+          break()
         endif()
+        execute_process(COMMAND "${CMAKE_COMMAND}" -E sleep 10)
       endforeach()
       if(NOT KLEIDIAI_DOWNLOADED)
-        execute_process(COMMAND "${CMAKE_COMMAND}" -E sleep 10)
+        message(
+          FATAL_ERROR
+            "Failed to download KleidiAI ${KLEIDIAI_VERSION} from any source after retries: ${KLEIDIAI_STATUS}"
+        )
       endif()
-    endforeach()
-    if(NOT KLEIDIAI_DOWNLOADED)
-      message(
-        FATAL_ERROR
-          "Failed to download KleidiAI ${KLEIDIAI_VERSION} from any source after retries: ${KLEIDIAI_STATUS}"
+      execute_process(
+        COMMAND "${CMAKE_COMMAND}" -E tar xzf "${KLEIDIAI_ZIP}"
+        WORKING_DIRECTORY "${KLEIDIAI_DOWNLOAD_DIR}" COMMAND_ERROR_IS_FATAL ANY
+      )
+      if(NOT EXISTS "${KLEIDIAI_EXTRACTED_DIR}/CMakeLists.txt")
+        message(
+          FATAL_ERROR
+            "KleidiAI archive did not extract to ${KLEIDIAI_EXTRACTED_DIR}"
+        )
+      endif()
+      set(KLEIDIAI_SOURCE_DIR
+          "${KLEIDIAI_EXTRACTED_DIR}"
+          CACHE PATH "KleidiAI source directory (pre-downloaded by ExecuTorch)"
       )
     endif()
-    execute_process(
-      COMMAND "${CMAKE_COMMAND}" -E tar xzf "${KLEIDIAI_ZIP}"
-      WORKING_DIRECTORY "${KLEIDIAI_DOWNLOAD_DIR}" COMMAND_ERROR_IS_FATAL ANY
-    )
-    set(KLEIDIAI_SOURCE_DIR
-        "${KLEIDIAI_DOWNLOAD_DIR}/kleidiai-${KLEIDIAI_VERSION}"
-        CACHE PATH "KleidiAI source directory (pre-downloaded by ExecuTorch)"
-    )
   endif()
 else()
   set(XNNPACK_ENABLE_KLEIDIAI

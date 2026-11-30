@@ -1,12 +1,7 @@
 name: Cache KleidiAI archive to S3
 
-# Populates the S3 mirror that backends/xnnpack/cmake/Dependencies.cmake
-# prefers when downloading KleidiAI, so builds do not depend on
-# gitlab.arm.com being up. The archive and its hash are read from the
-# vendored XNNPACK's cmake/DownloadKleidiAI.cmake at the pinned submodule
-# commit. The archive only changes when the XNNPACK pin bumps the KleidiAI
-# version, so a weekly refresh (plus a manual dispatch after a pin bump) is
-# enough.
+# Mirrors the KleidiAI archive pinned by the vendored XNNPACK to S3, which
+# backends/xnnpack/cmake/Dependencies.cmake prefers over gitlab.arm.com.
 
 on:
   schedule:
