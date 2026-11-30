@@ -399,6 +399,38 @@ TEST_P(
   }
 }
 
+// Without an initial capacity the pool starts at the cache's default, plus
+// the padding scratch row, which for this program is the whole pool, so
+// serving never grows it. initialize() has already run every forward on it,
+// leaving no call, cell or sequence behind.
+TEST_P(CudaExecutorTest, DefaultCapacityStartsAtTheCacheDefault) {
+  ASSERT_EQ(cases_.size(), 4u);
+  constexpr int kSessions = 4;
+  constexpr int kBudget = 63;
+  auto created =
+      cb::CudaExecutor::create(module(), kSessions, kBudget, kBFloat16);
+  ASSERT_EQ(created.error(), Error::Ok);
+  auto exec = std::move(created.get());
+  ASSERT_TRUE(exec->initialize());
+  const auto warmed = exec->kv_metrics();
+  EXPECT_EQ(
+      warmed.flat_capacity,
+      std::min(
+          kMaxCells,
+          ::executorch::extension::llm::cache::CacheConfig{}.initial_capacity +
+              1));
+  EXPECT_EQ(warmed.logical_length, 0);
+  for (const auto& method : exec->method_calls()) {
+    EXPECT_EQ(method.calls, 0u) << method.name;
+  }
+  const std::vector<Step> schedule = {{{3, 20}}, {{0, 1}, {1, 3}, {2, 7}}};
+  const auto generated = run_schedule(*exec, schedule);
+  for (size_t i = 0; i < cases_.size(); ++i) {
+    EXPECT_EQ(generated[i], cases_[i].expected) << "prompt " << i;
+  }
+  EXPECT_EQ(exec->kv_metrics().growth_count, 0);
+}
+
 // Only the device_sampling program has the device samplers, so this suite is
 // instantiated for it alone: a skipped instance would read, in CI, as the toy
 // programs missing.
@@ -598,10 +630,57 @@ INSTANTIATE_TEST_SUITE_P(
     CudaExecutorTest,
     ::testing::Values("dense", "sparse", "device_sampling"));
 
+// dynamic_from_min/: forward_others takes any width from five tokens, so the
+// static methods above a width may be left out, and its samplers take two
+// rows, so four decodes sample in two calls.
+class CudaExecutorDynamicTest : public CudaExecutorTest {};
+
+TEST_P(CudaExecutorDynamicTest, LeftOutStaticMethodsRunThroughForwardOthers) {
+  ASSERT_EQ(cases_.size(), 4u);
+  // Steps of 20, 1, 4, 2, 4, 7 and 3 tokens, then four decodes together.
+  const std::vector<Step> schedule = {
+      {{3, 20}},
+      {{3, 1}},
+      {{1, 3}, {3, 1}},
+      {{0, 1}, {1, 1}},
+      {{2, 3}, {3, 1}},
+      {{2, 4}, {0, 1}, {1, 1}, {3, 1}},
+      {{0, 1}, {1, 1}, {3, 1}},
+  };
+  // Every static method, those up to 4 and 1 tokens, and none: below five
+  // tokens forward_others pads.
+  const std::map<int, size_t> kept = {{-1, 4}, {4, 3}, {1, 1}, {0, 0}};
+  for (const auto& [max_static, statics] : kept) {
+    SCOPED_TRACE(max_static);
+    cb::CudaExecutorOptions options;
+    options.max_static_method_tokens = max_static;
+    auto exec = executor(options);
+    ASSERT_NE(exec, nullptr);
+    ASSERT_TRUE(exec->initialize());
+    const auto generated = run_schedule(*exec, schedule);
+    for (size_t i = 0; i < cases_.size(); ++i) {
+      EXPECT_EQ(generated[i], cases_[i].expected) << "prompt " << i;
+    }
+    const auto calls = exec->method_calls();
+    ASSERT_EQ(calls.size(), statics + 1);
+    EXPECT_EQ(calls.back().name, "forward_others");
+    EXPECT_GT(calls.back().calls, 0u);
+    for (size_t m = 0; m < statics; ++m) {
+      const int width = std::stoi(calls[m].name.substr(8));
+      EXPECT_TRUE(max_static < 0 || width <= max_static) << calls[m].name;
+    }
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(
     Toy,
     CudaExecutorDeviceSamplingTest,
-    ::testing::Values("device_sampling"));
+    ::testing::Values("device_sampling", "dynamic_from_min"));
+
+INSTANTIATE_TEST_SUITE_P(
+    Toy,
+    CudaExecutorDynamicTest,
+    ::testing::Values("dynamic_from_min"));
 
 namespace {
 

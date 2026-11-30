@@ -30,8 +30,9 @@ struct OffGraphKVMetrics {
   int64_t logical_length{0};
   // Rows currently allocated for each flat layer.
   int64_t flat_capacity{0};
-  // Times flat storage has been reallocated. Every growth moves the storage,
-  // so this also identifies the addresses a compiled program was bound to.
+  // Times flat storage has grown. Unless the pool grows in place, every
+  // growth moves the storage, and this identifies the addresses a compiled
+  // program was bound to.
   int64_t growth_count{0};
   int64_t allocated_bytes{0};
 };
@@ -65,14 +66,16 @@ class CudaKVCache {
   virtual void forget_handle(CudaDelegateHandle* handle) = 0;
 
   // Execute time, after prepare_step. Points the program's storage constants
-  // at the current allocations, which move whenever the cache grows.
+  // at the current allocations, which move when the cache grows unless it
+  // grows in place.
   virtual runtime::Error rebind_for_execute(CudaDelegateHandle* handle) = 0;
 
   // Between steps. prepare_step() admits a step of write_length tokens and
   // grows the flat layers to fit it; commit_step() advances the logical length
-  // past it. `stream` is the stream the step executes on: the growth copy and
-  // the release of the old storage are ordered on it, behind every earlier
-  // step that read that storage and ahead of the kernels that read the new.
+  // past it. `stream` is the stream the step executes on: a growth that moves
+  // the storage orders its copy and the release of the old storage on it,
+  // behind every earlier step that read that storage and ahead of the kernels
+  // that read the new.
   //
   // Named apart from the base's commit(SeqStepPlan), which applies one layer's
   // already-computed plan: these take a token count and speak for the whole
@@ -87,6 +90,14 @@ class CudaKVCache {
 
 // Compile spec naming where a method's inputs carry the step width.
 inline constexpr char kOffGraphKVStepWidthSpec[] = "offgraph_kv_step_width";
+
+// cfg.kv_dtype of NVFP4 storage, which a program lowered with "kv_dtype":
+// "nvfp4" publishes under kOffGraphKVDtypeMethod: every token-head row holds
+// head_dim / 2 bytes of E2M1 code pairs (hence Bits4x2), then head_dim / 16
+// E4M3 block scales. The builders below store such rows as Byte.
+inline constexpr int kNVFP4KVDtype =
+    static_cast<int>(::executorch::aten::ScalarType::Bits4x2);
+inline constexpr char kOffGraphKVDtypeMethod[] = "get_offgraph_kv_dtype";
 
 namespace detail {
 // Parses a non-negative decimal int that spans the whole of `text`.
@@ -177,7 +188,8 @@ runtime::Error attach_offgraph_kv_cache(
 // Every layer starts at cfg.initial_capacity rows and grows geometrically: a
 // flat layer up to cfg.capacity, a ring layer up to window + max_write - 1.
 // cfg.kv_dtype is an ExecuTorch ScalarType; the slim enum the storage uses
-// shares its numbering, and unsupported values are rejected here.
+// shares its numbering, and unsupported values are rejected here. Every
+// builder also takes kNVFP4KVDtype.
 std::shared_ptr<cache::Cache> make_cuda_sequence_kv_cache(
     const cache::CacheGeometry& geometry,
     const cache::CacheConfig& cfg);
