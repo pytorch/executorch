@@ -485,7 +485,7 @@ def _run_ggml(  # noqa: C901
     cuda_f32_accumulation_for_testing: bool = False,
     graph_ops: collections.Counter | None = None,
     method: str = "forward",
-    allow_activation_quant_for_weight_only: bool = False,
+    dequantize_weight_only_for_testing: bool = True,
     exact_topk_for_testing: bool = False,
     exact_gelu_for_testing: bool = False,
     f32_gpu_kv_cache_for_testing: bool = False,
@@ -527,8 +527,8 @@ def _run_ggml(  # noqa: C901
         command.append("--cuda_f32_accumulation_for_testing")
     if graph_ops is not None or widest is not None or key_extents is not None:
         command.append("--print_graph_ops")
-    if allow_activation_quant_for_weight_only:
-        command.append("--allow_activation_quant_for_weight_only")
+    if dequantize_weight_only_for_testing:
+        command.append("--dequantize_weight_only_for_testing")
     if exact_topk_for_testing:
         command.append("--exact_topk_for_testing")
     if exact_gelu_for_testing:
@@ -698,14 +698,14 @@ class GgmlOpsTest(unittest.TestCase):
             (representable,),
             atol=5e-4,
             rtol=2e-4 if gpu else 1e-5,
-            allow_activation_quant_for_weight_only=True,
+            dequantize_weight_only_for_testing=False,
         )
         self._check(
             model,
             (torch.randn(2, cols) / 8,),
             atol=0.35,
             rtol=0.02,
-            allow_activation_quant_for_weight_only=True,
+            dequantize_weight_only_for_testing=False,
         )
 
     def test_gguf_q6_k_embedding(self):
@@ -746,7 +746,7 @@ class GgmlOpsTest(unittest.TestCase):
             (representable,),
             atol=5e-4,
             rtol=1e-5,
-            allow_activation_quant_for_weight_only=True,
+            dequantize_weight_only_for_testing=False,
         )
         # ggml rounds each block of activations to int8 in steps of at most
         # max|x| / 127. Modeling the rounding errors as independent and
@@ -762,7 +762,7 @@ class GgmlOpsTest(unittest.TestCase):
             (x,),
             atol=float(5 * rounding * row_norm),
             rtol=0,
-            allow_activation_quant_for_weight_only=True,
+            dequantize_weight_only_for_testing=False,
         )
 
     def _check_random_gguf_embedding(self, ggml_type):
@@ -808,7 +808,7 @@ class GgmlOpsTest(unittest.TestCase):
                     outdir,
                     1,
                     resize=True,
-                    allow_activation_quant_for_weight_only=True,
+                    dequantize_weight_only_for_testing=False,
                 )
                 self.assertEqual(len(actual), len(steps))
                 for x, [(raw, shape)] in zip(inputs, actual):
@@ -909,7 +909,7 @@ class GgmlOpsTest(unittest.TestCase):
         atol=1e-5,
         rtol=1e-5,
         graph_ops=None,
-        allow_activation_quant_for_weight_only=False,
+        dequantize_weight_only_for_testing=True,
         exact_topk_for_testing=False,
         exact_gelu_for_testing=False,
     ):
@@ -928,9 +928,7 @@ class GgmlOpsTest(unittest.TestCase):
                 outdir,
                 len(expected),
                 graph_ops=graph_ops,
-                allow_activation_quant_for_weight_only=(
-                    allow_activation_quant_for_weight_only
-                ),
+                dequantize_weight_only_for_testing=(dequantize_weight_only_for_testing),
                 exact_topk_for_testing=exact_topk_for_testing,
                 exact_gelu_for_testing=exact_gelu_for_testing,
             )
@@ -2329,7 +2327,7 @@ class GgmlOpsTest(unittest.TestCase):
                     (x,),
                     atol=1e-6,
                     rtol=1e-5,
-                    allow_activation_quant_for_weight_only=True,
+                    dequantize_weight_only_for_testing=False,
                 )
 
     @unittest.skipIf(
@@ -4540,7 +4538,7 @@ class GgmlMoeTest(unittest.TestCase):
         config,
         tokens=3,
         quantize=False,
-        allow_activation_quant_for_weight_only=False,
+        dequantize_weight_only_for_testing=True,
         tol=1e-3,
     ):
         torch.manual_seed(3)
@@ -4568,9 +4566,7 @@ class GgmlMoeTest(unittest.TestCase):
                 outdir,
                 1,
                 graph_ops=ops,
-                allow_activation_quant_for_weight_only=(
-                    allow_activation_quant_for_weight_only
-                ),
+                dequantize_weight_only_for_testing=(dequantize_weight_only_for_testing),
             )
         actual = torch.frombuffer(bytearray(raw), dtype=torch.float32)
         torch.testing.assert_close(actual.reshape(shape), expected, atol=tol, rtol=tol)
@@ -4637,7 +4633,7 @@ class GgmlMoeTest(unittest.TestCase):
                         config,
                         tokens,
                         quantize=True,
-                        allow_activation_quant_for_weight_only=allow,
+                        dequantize_weight_only_for_testing=not allow,
                         tol=5e-2 if allow else 1e-3,
                     )
                     self.assertGreater(ops["MUL_MAT"], 0)

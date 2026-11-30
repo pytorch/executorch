@@ -39,6 +39,9 @@ _FP32_KV_ONLY = ("vulkan_ptn_runner",)
 _MAX_SEQ = 16
 
 
+_ACTIVATION_QUANT = ("--nodequantize_weight_only_for_testing",)
+
+
 def _run(
     runner: str,
     package: Path,
@@ -66,6 +69,9 @@ def _run(
     ]
     if resize:
         command.append(f"--input_sizes={';'.join(shapes)}")
+    # Eager-matching numerics; a test of ggml's activation quantization passes
+    # _ACTIVATION_QUANT after it.
+    command.append("--dequantize_weight_only_for_testing")
     command.extend(flags)
     resources = files(__package__)
     with as_file(resources / runner) as binary, as_file(
@@ -935,7 +941,7 @@ class CrossEngineTest(unittest.TestCase):
             engine_overrides={
                 "ggml_ptn_runner": (
                     1e-1,
-                    ("--allow_activation_quant_for_weight_only",),
+                    _ACTIVATION_QUANT,
                 )
             },
         )
@@ -996,7 +1002,7 @@ class CrossEngineTest(unittest.TestCase):
         rows[1, ::2] *= -1
         lengths = (9, 1, 33)
         tokens = Dim("tokens", min=1, max=64)
-        flags = {"ggml_ptn_runner": ("--allow_activation_quant_for_weight_only",)}
+        flags = {"ggml_ptn_runner": _ACTIVATION_QUANT}
         for name, model, inputs in (
             ("linear", linear, [rows[torch.arange(n) % 2] for n in lengths]),
             ("embedding", embedding, [torch.arange(n) % 8 for n in lengths]),
