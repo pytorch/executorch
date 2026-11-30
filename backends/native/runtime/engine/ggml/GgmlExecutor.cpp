@@ -165,13 +165,16 @@ struct KeyRange {
   int64_t end = 0;
 };
 
-// The bucketed range of keys that some query attends.
+// The bucketed range of keys that some query attends. A key index in
+// ascending order is searched in log time; any other is scanned.
 KeyRange attended_keys(
     const KeyCompare& mask,
     int64_t keys,
     const HostInts& key_index,
-    const HostInts& query) {
-  if (key_index.data.size() != static_cast<size_t>(keys) ||
+    const HostInts& query,
+    bool ascending) {
+  if (key_index.data.empty() ||
+      key_index.data.size() != static_cast<size_t>(keys) ||
       query.data.empty()) {
     return {0, keys};
   }
@@ -186,16 +189,30 @@ KeyRange attended_keys(
     }
     return mask.key_lhs ? key < hi : key > lo;
   };
-  int64_t last = -1;
-  for (int64_t j = keys - 1; j >= 0 && last < 0; --j) {
-    if (attended(key_index.data[static_cast<size_t>(j)])) {
-      last = j;
-    }
-  }
   int64_t first = 0;
-  while (first < last &&
-         !attended(key_index.data[static_cast<size_t>(first)])) {
-    ++first;
+  int64_t last = -1;
+  if (ascending) {
+    // Attended keys are a prefix of the index when it is the compare's left
+    // operand, and a suffix otherwise.
+    const std::vector<int64_t>& index = key_index.data;
+    if (mask.key_lhs) {
+      last = std::ranges::partition_point(index, attended) - index.begin() - 1;
+    } else if (attended(index.back())) {
+      last = keys - 1;
+      first = std::ranges::partition_point(
+                  index, [&](int64_t key) { return !attended(key); }) -
+          index.begin();
+    }
+  } else {
+    for (int64_t j = keys - 1; j >= 0 && last < 0; --j) {
+      if (attended(key_index.data[static_cast<size_t>(j)])) {
+        last = j;
+      }
+    }
+    while (first < last &&
+           !attended(key_index.data[static_cast<size_t>(first)])) {
+      ++first;
+    }
   }
   const int64_t needed = std::max<int64_t>(last + 1, 1);
   // Starts round down from the key before the first attended one, so a
@@ -2537,12 +2554,23 @@ class GgmlExecutable final : public EngineExecutable {
     return std::nullopt;
   }
 
+  // Key positions of a mask span the cache's keys, so the budget of
+  // host-evaluated integers is at least the longest cache an attention
+  // reads.
   HostIntEvaluator host_evaluator() {
+    size_t max_elements = kHostEvalMaxElements;
+    // cppcheck-suppress-begin useStlAlgorithm ; the explicit loop reads clearer
+    // here
+    for (const MaskExtent& extent : mask_extents_) {
+      max_elements = std::max(max_elements, static_cast<size_t>(extent.keys));
+    }
+    // cppcheck-suppress-end useStlAlgorithm
     return HostIntEvaluator(
         method_,
         inputs_,
         [this](ValueId id) { return host_constant(id); },
-        host_static_values_);
+        host_static_values_,
+        max_elements);
   }
 
   KeyRanges evaluate_key_ranges() {
@@ -2560,8 +2588,12 @@ class GgmlExecutable final : public EngineExecutable {
           const HostInts* key_index = host.tensor(compare.key_operand);
           const HostInts* query = host.tensor(compare.query_operand);
           if (key_index != nullptr && query != nullptr) {
-            const KeyRange range =
-                attended_keys(compare, extent.keys, *key_index, *query);
+            const KeyRange range = attended_keys(
+                compare,
+                extent.keys,
+                *key_index,
+                *query,
+                ascending(compare, *key_index));
             attended.start = std::max(attended.start, range.start);
             attended.end = std::min(attended.end, range.end);
           }
@@ -2582,6 +2614,20 @@ class GgmlExecutable final : public EngineExecutable {
               kKeyExtentBucket));
     }
     return out;
+  }
+
+  // Whether a comparison's key index is in ascending order; once per
+  // executable for one that reads no input, which the evaluator keeps.
+  bool ascending(const KeyCompare& compare, const HostInts& key_index) {
+    if (const auto known = key_index_ascending_.find(compare.key_operand);
+        known != key_index_ascending_.end()) {
+      return known->second;
+    }
+    const bool sorted = std::ranges::is_sorted(key_index.data);
+    if (host_static_values_.contains(compare.key_operand)) {
+      key_index_ascending_.emplace(compare.key_operand, sorted);
+    }
+    return sorted;
   }
 
   // Binds the off-graph cache to a method that calls update_and_attend.
@@ -2846,11 +2892,7 @@ class GgmlExecutable final : public EngineExecutable {
     if (instance.host_integer_checks.empty()) {
       return;
     }
-    HostIntEvaluator host(
-        method_,
-        inputs_,
-        [this](ValueId id) { return host_constant(id); },
-        host_static_values_);
+    HostIntEvaluator host = host_evaluator();
     for (const HostIntegerCheck& check : instance.host_integer_checks) {
       const std::optional<int64_t> peak = host.peak_bound(check.id);
       if (!peak) {
@@ -2993,6 +3035,7 @@ class GgmlExecutable final : public EngineExecutable {
   std::vector<HostFlag> host_flags_;
   std::unordered_map<ValueId, std::optional<HostInts>> host_constants_;
   HostIntEvaluator::StaticCache host_static_values_;
+  std::unordered_map<ValueId, bool> key_index_ascending_;
   ggml_backend_buffer_ptr output_staging_;
   std::vector<uint8_t> output_host_;
   std::unordered_map<ValueId, ggml_tensor*> persistent_;
@@ -3033,6 +3076,54 @@ GraphBuilder GgmlExecutable::graph_builder(
       options_.exact_gelu_for_testing,
       f32_accumulation_,
       offgraph_cache);
+}
+
+// Prints a graph's op counts, the experts and tokens of each expert matmul,
+// the key extents it was built for, and the longest dim of a tensor the call
+// computes from its inputs (not a view or write of a persistent tensor such as
+// a KV cache).
+void print_graph(
+    const GraphInstance& instance,
+    const std::vector<int64_t>& key_extents) {
+  std::map<std::string, int> counts;
+  std::unordered_set<const ggml_tensor*> from_inputs;
+  for (const Upload& upload : instance.uploads) {
+    if (upload.input) {
+      from_inputs.insert(upload.tensor);
+    }
+  }
+  int64_t widest = 0;
+  std::string expert_matmuls;
+  for (int i = 0; i < ggml_graph_n_nodes(instance.graph); ++i) {
+    const ggml_tensor* node = ggml_graph_node(instance.graph, i);
+    ++counts[ggml_op_desc(node)];
+    if (node->op == GGML_OP_MUL_MAT_ID) {
+      expert_matmuls += " " + std::to_string(node->src[2]->ne[0]) + "x" +
+          std::to_string(node->src[2]->ne[1]);
+    }
+    if (from_inputs.contains(node->view_src) ||
+        std::ranges::any_of(node->src, [&](const ggml_tensor* src) {
+          return from_inputs.contains(src);
+        })) {
+      from_inputs.insert(node);
+      if (storage_root(node)->buffer == nullptr) {
+        widest = std::max(widest, *std::ranges::max_element(node->ne));
+      }
+    }
+  }
+  std::string line = "ggml graph ops:";
+  for (const auto& [op, count] : counts) {
+    line += " " + op + "=" + std::to_string(count);
+  }
+  if (!expert_matmuls.empty()) {
+    line += "\nggml mul_mat_id experts x tokens:" + expert_matmuls;
+  }
+  line += "\nggml graph key extents:";
+  for (const int64_t extent : key_extents) {
+    line += " " + std::to_string(extent);
+  }
+  line += "\nggml graph widest input-dependent dim: " + std::to_string(widest);
+  std::fprintf(stderr, "%s\n", line.c_str());
 }
 
 GraphInstance GgmlExecutable::build_graph(const HostKey& host_key) {
@@ -3101,29 +3192,7 @@ GraphInstance GgmlExecutable::build_graph(const HostKey& host_key) {
     }
   }
   if (options_.print_graph_ops) {
-    std::map<std::string, int> counts;
-    for (int i = 0; i < ggml_graph_n_nodes(instance.graph); ++i) {
-      ++counts[ggml_op_desc(ggml_graph_node(instance.graph, i))];
-    }
-    std::string line = "ggml graph ops:";
-    for (const auto& [op, count] : counts) {
-      line += " " + op + "=" + std::to_string(count);
-    }
-    std::fprintf(stderr, "%s\n", line.c_str());
-    std::string expert_matmuls;
-    for (int i = 0; i < ggml_graph_n_nodes(instance.graph); ++i) {
-      const ggml_tensor* node = ggml_graph_node(instance.graph, i);
-      if (node->op == GGML_OP_MUL_MAT_ID) {
-        expert_matmuls += " " + std::to_string(node->src[2]->ne[0]) + "x" +
-            std::to_string(node->src[2]->ne[1]);
-      }
-    }
-    if (!expert_matmuls.empty()) {
-      std::fprintf(
-          stderr,
-          "ggml mul_mat_id experts x tokens:%s\n",
-          expert_matmuls.c_str());
-    }
+    print_graph(instance, key_ranges.extents);
     if (!instance.host_integer_checks.empty()) {
       std::fprintf(
           stderr,
