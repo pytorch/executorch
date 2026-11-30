@@ -2290,7 +2290,9 @@ def _sdpa_small_query_reduce_kernel(
         + query_row * stride_op_m
         + offs_d[None, :] * stride_op_d
     )
-    o = tl.load(o_ptrs, mask=s_valid[:, None], other=0.0)
+    # A split that saw no key holds a zero accumulator, which it may leave
+    # unwritten.
+    o = tl.load(o_ptrs, mask=(alpha > 0)[:, None], other=0.0)
 
     l_global = tl.sum(l_values * alpha, axis=0)
     acc = tl.sum(o * alpha[:, None], axis=0)
