@@ -1266,6 +1266,25 @@ class GgmlOpsTest(unittest.TestCase):
                     rtol=2e-3,
                 )
 
+    def test_swiglu_of_packed_gate_up_runs_gate_and_up_matmuls(self):
+        # For one token as llama.cpp's FFN: one matmul per half of the packed
+        # weight, then one GLU, which ggml-cuda fuses into one matrix-vector
+        # kernel; more tokens keep the one matmul.
+        for tokens, matmuls in ((1, 2), (3, 1)):
+            with self.subTest(tokens=tokens):
+                ops = collections.Counter()
+                self._check(PackedGateUp(64), (torch.randn(tokens, 64),), graph_ops=ops)
+                self.assertGreater(ops["SWIGLU"], 0)
+                self.assertEqual(ops["MUL_MAT"], matmuls * ops["SWIGLU"])
+
+    def test_swiglu_of_packed_gate_up_with_short_rows(self):
+        # Rows shorter than 64 keep one matmul of the packed rows: ggml-hip's
+        # fused gate, up and GLU matrix-vector kernel is wrong for them.
+        ops = collections.Counter()
+        self._check(PackedGateUp(16), (torch.randn(1, 16),), graph_ops=ops)
+        self.assertGreater(ops["SWIGLU"], 0)
+        self.assertEqual(ops["MUL_MAT"], ops["SWIGLU"])
+
     def test_sigmoid(self):
         self._check(Lambda(torch.sigmoid), (torch.randn(2, 3, 4),))
 
@@ -1666,11 +1685,12 @@ class GgmlOpsTest(unittest.TestCase):
                 self._check(
                     model, (torch.randn(tokens, 64),), graph_ops=ops, **_MATMUL_TOL
                 )
-                # Per built graph: the router's softmax and mul_mat, and one
-                # mul_mat_id per expert projection.
+                # Per built graph: the router's softmax and mul_mat, and a
+                # mul_mat_id per expert projection, for one token one each
+                # for the packed gate_up's halves.
                 graphs = ops["SOFT_MAX"]
                 self.assertGreater(graphs, 0)
-                self.assertEqual(ops["MUL_MAT_ID"], 2 * graphs)
+                self.assertEqual(ops["MUL_MAT_ID"], (3 if tokens == 1 else 2) * graphs)
                 self.assertEqual(ops["MUL_MAT"], graphs)
 
     @unittest.skipIf(
@@ -4387,11 +4407,21 @@ class GgmlQwen35Test(unittest.TestCase):
                 )
 
 
+class PackedGateUp(torch.nn.Module):
+    def __init__(self, features: int) -> None:
+        super().__init__()
+        self.gate_up = torch.nn.Linear(features, 64, bias=False)
+
+    def forward(self, x):
+        gate, up = self.gate_up(x).chunk(2, dim=-1)
+        return F.silu(gate) * up
+
+
 class GgmlMoeTest(unittest.TestCase):
     """Tiny transformers MoE text models with batched_mm experts, whose expert
     projections run as ggml_mul_mat_id."""
 
-    def _check_model(self, config):
+    def _check_model(self, config, tokens=3):
         torch.manual_seed(3)
         model = AutoModelForCausalLM.from_config(
             config, experts_implementation="batched_mm"
@@ -4400,7 +4430,7 @@ class GgmlMoeTest(unittest.TestCase):
         model.generation_config.use_cache = True
         model.generation_config.cache_implementation = "static"
         wrapper = LastTokenLM(model, 16).eval()
-        inputs = (torch.randint(0, 64, (1, 3)), torch.arange(3))
+        inputs = (torch.randint(0, 64, (1, tokens)), torch.arange(tokens))
         with torch.no_grad():
             ep = torch.export.export(wrapper, inputs, strict=True)
             expected = copy.deepcopy(wrapper)(*inputs)
@@ -4415,31 +4445,41 @@ class GgmlMoeTest(unittest.TestCase):
             actual.reshape(shape), expected, atol=1e-3, rtol=1e-3
         )
         self.assertGreater(ops["MUL_MAT_ID"], 0)
+        return ops
 
     def test_qwen3_5_moe(self):
-        self._check_model(
-            Qwen3_5MoeTextConfig(
-                vocab_size=64,
-                hidden_size=64,
-                num_hidden_layers=1,
-                layer_types=["full_attention"],
-                num_attention_heads=4,
-                num_key_value_heads=2,
-                head_dim=16,
-                num_experts=4,
-                num_experts_per_tok=2,
-                moe_intermediate_size=32,
-                shared_expert_intermediate_size=32,
-                max_position_embeddings=64,
-                tie_word_embeddings=False,
-                rope_parameters={
-                    "rope_type": "default",
-                    "rope_theta": 1e7,
-                    "partial_rotary_factor": 0.25,
-                    "mrope_section": [2, 1, 1],
-                    "mrope_interleaved": True,
-                },
-            )
+        # For one token the experts' packed gate_up runs as gate and up expert
+        # matmuls, then one GLU, as llama.cpp runs MoE, and so does the shared
+        # expert; more tokens keep one expert matmul of the packed rows.
+        for tokens, matmuls in ((1, 3), (3, 2)):
+            with self.subTest(tokens=tokens):
+                ops = self._check_model(self._qwen3_5_moe_config(), tokens)
+                self.assertEqual(ops["MUL_MAT_ID"], matmuls * ops["ARGSORT"])
+                self.assertEqual(ops["SWIGLU"], 2 * ops["ARGSORT"])
+
+    @staticmethod
+    def _qwen3_5_moe_config():
+        return Qwen3_5MoeTextConfig(
+            vocab_size=64,
+            hidden_size=64,
+            num_hidden_layers=1,
+            layer_types=["full_attention"],
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            num_experts=4,
+            num_experts_per_tok=2,
+            moe_intermediate_size=32,
+            shared_expert_intermediate_size=32,
+            max_position_embeddings=64,
+            tie_word_embeddings=False,
+            rope_parameters={
+                "rope_type": "default",
+                "rope_theta": 1e7,
+                "partial_rotary_factor": 0.25,
+                "mrope_section": [2, 1, 1],
+                "mrope_interleaved": True,
+            },
         )
 
     def test_gemma4_moe(self):
