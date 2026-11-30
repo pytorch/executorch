@@ -6,7 +6,9 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <unordered_map>
 
@@ -14,6 +16,8 @@
 #include <executorch/extension/flat_tensor/flat_tensor_data_map.h>
 #include <executorch/extension/runner_util/inputs.h>
 #include <executorch/runtime/core/exec_aten/exec_aten.h>
+#include <executorch/runtime/core/freeable_buffer.h>
+#include <executorch/runtime/core/named_data_map.h>
 #include <executorch/runtime/executor/method.h>
 #include <executorch/runtime/executor/program.h>
 #include <executorch/runtime/executor/test/managed_memory_manager.h>
@@ -26,9 +30,12 @@ using executorch::extension::FlatTensorDataMap;
 using executorch::extension::prepare_input_tensors;
 using executorch::runtime::Error;
 using executorch::runtime::EValue;
+using executorch::runtime::FreeableBuffer;
 using executorch::runtime::Method;
+using executorch::runtime::NamedDataMap;
 using executorch::runtime::Program;
 using executorch::runtime::Result;
+using executorch::runtime::TensorLayout;
 using executorch::runtime::testing::ManagedMemoryManager;
 using torch::executor::util::FileDataLoader;
 
@@ -755,6 +762,57 @@ TEST_F(MethodTest, ProgramDataSeparationTest) {
   // Can execute the method.
   Error err = method->execute();
   ASSERT_EQ(err, Error::Ok);
+}
+
+// Presents the real tensor layout for every key, but reports only the
+// first byte of the real data. A program that trusts the layout therefore
+// expects more bytes than this map supplies.
+class TruncatingNamedDataMap final : public NamedDataMap {
+ public:
+  explicit TruncatingNamedDataMap(const NamedDataMap* inner) : inner_(inner) {}
+
+  Result<const TensorLayout> get_tensor_layout(
+      std::string_view key) const override {
+    return inner_->get_tensor_layout(key);
+  }
+
+  Result<FreeableBuffer> get_data(std::string_view key) const override {
+    Result<FreeableBuffer> buffer = inner_->get_data(key);
+    if (!buffer.ok() || buffer.get().size() == 0) {
+      return buffer;
+    }
+    std::memcpy(&first_byte_, buffer.get().data(), sizeof(first_byte_));
+    return FreeableBuffer(&first_byte_, sizeof(first_byte_), nullptr);
+  }
+
+  Error load_data_into(std::string_view key, void* buffer, size_t size)
+      const override {
+    return inner_->load_data_into(key, buffer, size);
+  }
+
+  Result<uint32_t> get_num_keys() const override {
+    return inner_->get_num_keys();
+  }
+
+  Result<const char*> get_key(uint32_t index) const override {
+    return inner_->get_key(index);
+  }
+
+ private:
+  const NamedDataMap* inner_;
+  mutable uint8_t first_byte_ = 0;
+};
+
+TEST_F(MethodTest, RejectsExternalConstantShorterThanTensorLayout) {
+  ManagedMemoryManager mmm(kDefaultNonConstMemBytes, kDefaultRuntimeMemBytes);
+  TruncatingNamedDataMap truncating_map(data_maps_["add_mul_data"].get());
+  Result<Method> method = programs_["add_mul_program"]->load_method(
+      "forward", &mmm.get(), nullptr, &truncating_map);
+  EXPECT_FALSE(method.ok());
+  if (method.ok()) {
+    return;
+  }
+  EXPECT_EQ(method.error(), Error::InvalidExternalData);
 }
 
 TEST_F(MethodTest, MethodGetAttributeTest) {

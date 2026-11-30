@@ -472,12 +472,22 @@ Error Method::parse_external_constants(const NamedDataMap* external_data_map) {
     // Save the key.
     external_constants_[n_external_constants_].key = key;
 
-    // Save the buffer.
+    // Save the buffer. The layout was already checked against the program
+    // above, so the supplied buffer must hold at least that many bytes.
+    // Accepting a shorter buffer would publish a tensor view wider than
+    // its backing storage, letting later kernels read or write past it.
     Result<FreeableBuffer> buffer = external_data_map->get_data(key);
     ET_CHECK_OR_RETURN_ERROR(
         buffer.ok(),
         InvalidExternalData,
         "Buffer retrieved from get_data is not valid");
+    ET_CHECK_OR_RETURN_ERROR(
+        buffer.get().size() >= tensor_layout.get().nbytes(),
+        InvalidExternalData,
+        "External data for key %s is %zu bytes, smaller than tensor size %zu",
+        key,
+        buffer.get().size(),
+        tensor_layout.get().nbytes());
     new (&external_constants_[n_external_constants_].buffer)
         FreeableBuffer(std::move(buffer.get()));
 
