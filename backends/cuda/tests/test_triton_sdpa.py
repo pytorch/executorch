@@ -940,6 +940,44 @@ class TestTritonSdpa(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.sdpa(q, k, v, is_causal=True)
 
+    def test_symbolic_query_length_keeps_its_range(self):
+        """Lowering a masked call with a symbolic L_q keeps the declared range:
+        a guard on L_q (head_dim 128 picks its TMA tiles by L_q) would pin the
+        method's width to the side of the example it took."""
+        from executorch.backends.cuda.cuda_backend import CudaBackend
+        from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
+        from executorch.exir import EdgeCompileConfig, to_edge_transform_and_lower
+
+        class Attend(torch.nn.Module):
+            def forward(self, q, k, v, mask):
+                return torch.ops.triton.sdpa(q, k, v, mask, enable_gqa=True)
+
+        H_q, H_kv, Lq, Lk, D = 32, 2, 576, 256, 128
+        q = torch.randn(1, H_q, Lq, D, dtype=torch.bfloat16, device="cuda")
+        k = torch.randn(1, H_kv, Lk, D, dtype=torch.bfloat16, device="cuda")
+        mask = torch.ones(1, 1, Lq, Lk, dtype=torch.bool, device="cuda")
+        width = torch.export.Dim("width", min=65, max=4096)
+        program = torch.export.export(
+            Attend(),
+            (q, k, k, mask),
+            dynamic_shapes=({2: width}, None, None, {2: width}),
+        )
+        plan = (
+            to_edge_transform_and_lower(
+                program,
+                partitioner=[
+                    CudaPartitioner(
+                        [CudaBackend.generate_method_name_compile_spec("forward")]
+                    )
+                ],
+                compile_config=EdgeCompileConfig(_check_ir_validity=False),
+            )
+            .to_executorch()
+            .executorch_program.execution_plan[0]
+        )
+        widths = [plan.values[i].val.sizes[2] for i in (plan.inputs[0], plan.inputs[3])]
+        self.assertEqual(widths, [4096, 4096])
+
 
 if __name__ == "__main__":
     unittest.main()
