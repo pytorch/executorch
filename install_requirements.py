@@ -20,9 +20,13 @@ from install_utils import (
 )
 
 # Loaded by path because setup.py executes this file without the project directory on sys.path.
-TORCH_VERSION = runpy.run_path(
+_TORCH_PIN = runpy.run_path(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "torch_pin.py")
-)["TORCH_VERSION"]
+)
+TORCH_VERSION = _TORCH_PIN["TORCH_VERSION"]
+TORCHVISION_VERSION = _TORCH_PIN["TORCHVISION_VERSION"]
+TORCHAUDIO_VERSION = _TORCH_PIN["TORCHAUDIO_VERSION"]
+RELEASE_WHEEL = _TORCH_PIN["RELEASE_WHEEL"]
 
 # The pip repository that hosts nightly torch packages.
 # This will be dynamically set based on CUDA availability and CUDA backend enabled/disabled.
@@ -36,9 +40,6 @@ ROCM_TORCHAO_NIGHTLY_VERSION = "0.19.0.dev20260805"
 # The rocm7.2 index publishes no torch release newer than 2.14.0.
 ROCM_TORCH_VERSION = "2.14.0"
 
-# The domain releases that go with torch_pin.py's TORCH_VERSION; bump them with it.
-TORCHVISION_VERSION = "0.29.2"
-TORCHAUDIO_VERSION = "2.11.1"
 
 
 def torchao_from_source():
