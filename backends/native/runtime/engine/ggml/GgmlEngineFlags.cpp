@@ -30,7 +30,8 @@ DEFINE_bool(
     false,
     "Testing only. Default: topk is one argsort, as in llama.cpp, which leaves "
     "a row holding NaN unordered. Set: NaN ranks above every value as eager "
-    "does, at a NaN key map and a second argsort. Ops: topk.");
+    "does, at a NaN key map and a second argsort. Ops: topk, including the "
+    "softmax router pattern.");
 DEFINE_bool(
     exact_gelu_for_testing,
     false,
