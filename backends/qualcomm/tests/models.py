@@ -1136,6 +1136,7 @@ class ConvTranspose2dBatchNorm(torch.nn.Module):
         out_channels=8,
         groups=1,
         bias=True,
+        dilation=1,
     ):
         super().__init__()
         self.conv_transpose = torch.nn.ConvTranspose2d(
@@ -1144,6 +1145,7 @@ class ConvTranspose2dBatchNorm(torch.nn.Module):
             kernel_size=3,
             groups=groups,
             bias=bias,
+            dilation=dilation,
         )
         self.batch_norm = torch.nn.BatchNorm2d(out_channels)
         with torch.no_grad():
@@ -1151,6 +1153,28 @@ class ConvTranspose2dBatchNorm(torch.nn.Module):
             self.batch_norm.running_var.uniform_(1e-3, 1e-2)
             self.batch_norm.weight.uniform_(0.5, 2)
             self.batch_norm.bias.uniform_(-1, 1)
+        self.eval()
+
+    def forward(self, x):
+        return self.batch_norm(self.conv_transpose(x))
+
+
+class ConvTranspose1dBatchNorm(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv_transpose = torch.nn.ConvTranspose1d(4, 8, kernel_size=3)
+        self.batch_norm = torch.nn.BatchNorm1d(8)
+        self.eval()
+
+    def forward(self, x):
+        return self.batch_norm(self.conv_transpose(x))
+
+
+class ConvTranspose3dBatchNorm(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv_transpose = torch.nn.ConvTranspose3d(4, 8, kernel_size=3)
+        self.batch_norm = torch.nn.BatchNorm3d(8)
         self.eval()
 
     def forward(self, x):

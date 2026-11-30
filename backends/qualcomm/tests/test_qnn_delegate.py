@@ -770,28 +770,47 @@ class TestQNNFloatingPointOperator(TestQNN):
                         self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_conv_transpose2d_batch_norm(self):
+        torch.manual_seed(0)
         cases = (
-            (8, 8, 1, True),
-            (4, 8, 1, True),
-            (8, 4, 1, False),
-            (8, 12, 2, True),
+            (8, 8, 1, True, 1),
+            (4, 8, 1, True, 1),
+            (8, 4, 1, False, 1),
+            (8, 12, 2, True, 1),
+            (8, 8, 8, True, 1),
+            (4, 8, 1, True, 2),
         )
-        for in_channels, out_channels, groups, bias in cases:
+        for in_channels, out_channels, groups, bias, dilation in cases:
             with self.subTest(
                 in_channels=in_channels,
                 out_channels=out_channels,
                 groups=groups,
                 bias=bias,
+                dilation=dilation,
             ):
                 module = ConvTranspose2dBatchNorm(  # noqa: F405
                     in_channels=in_channels,
                     out_channels=out_channels,
                     groups=groups,
                     bias=bias,
+                    dilation=dilation,
                 )
                 sample_input = (torch.randn(1, in_channels, 8, 8),)
                 self.lower_module_and_test_output(module, sample_input)
                 self.assert_batch_norm_folded(module, sample_input)
+
+    def test_qnn_backend_conv_transpose1d_batch_norm(self):
+        torch.manual_seed(0)
+        module = ConvTranspose1dBatchNorm()  # noqa: F405
+        sample_input = (torch.randn(1, 4, 8),)
+        self.lower_module_and_test_output(module, sample_input)
+        self.assert_batch_norm_folded(module, sample_input)
+
+    def test_qnn_backend_conv_transpose3d_batch_norm(self):
+        torch.manual_seed(0)
+        module = ConvTranspose3dBatchNorm()  # noqa: F405
+        sample_input = (torch.randn(1, 4, 6, 6, 6),)
+        self.lower_module_and_test_output(module, sample_input)
+        self.assert_batch_norm_folded(module, sample_input)
 
     def test_qnn_backend_conv_transpose3d(self):
         modules = [

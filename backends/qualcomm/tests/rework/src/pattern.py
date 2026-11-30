@@ -16,7 +16,7 @@ import pytest
 import torch
 
 from executorch.backends.qualcomm import _passes
-from executorch.backends.qualcomm._passes.fuse_batch_norm_with_conv import (
+from executorch.backends.qualcomm._passes import (
     FuseBatchNormWithConv as FuseBatchNormWithConvQnn,
 )
 
@@ -4266,10 +4266,32 @@ class FuseBatchNormWithConv:
             return self.bn2(self.pw(x))
 
     class _ConvTranspose2dBn(torch.nn.Module):
-        def __init__(self, cin=4, cout=8, groups=1, bias=True):
+        def __init__(self, cin=4, cout=8, groups=1, bias=True, dilation=1):
             super().__init__()
-            self.conv = torch.nn.ConvTranspose2d(cin, cout, 3, groups=groups, bias=bias)
+            self.conv = torch.nn.ConvTranspose2d(
+                cin, cout, 3, groups=groups, bias=bias, dilation=dilation
+            )
             self.bn = torch.nn.BatchNorm2d(cout)
+            self.eval()
+
+        def forward(self, x):
+            return self.bn(self.conv(x))
+
+    class _ConvTranspose1dBn(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = torch.nn.ConvTranspose1d(4, 8, 3)
+            self.bn = torch.nn.BatchNorm1d(8)
+            self.eval()
+
+        def forward(self, x):
+            return self.bn(self.conv(x))
+
+    class _ConvTranspose3dBn(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = torch.nn.ConvTranspose3d(4, 8, 3)
+            self.bn = torch.nn.BatchNorm3d(8)
             self.eval()
 
         def forward(self, x):
@@ -4357,22 +4379,50 @@ class FuseBatchNormWithConv:
         assertions: Assertions,
         pass_pipeline: PassPipeline,
     ):
+        torch.manual_seed(0)
         target_pass = FuseBatchNormWithConvQnn
         conv = exir_ops.edge.aten.convolution.default
         transpose_cases = (
-            ("conv_transpose2d_bn_equal_channels", 8, 8, 1, True),
-            ("conv_transpose2d_bn_unequal_channels", 4, 8, 1, True),
-            ("conv_transpose2d_bn_no_bias", 8, 4, 1, False),
-            ("grouped_conv_transpose2d_bn", 8, 12, 2, True),
+            (
+                "conv_transpose1d_bn",
+                FuseBatchNormWithConv._ConvTranspose1dBn(),
+                (1, 4, 8),
+            ),
+            (
+                "conv_transpose2d_bn_unequal_channels",
+                FuseBatchNormWithConv._ConvTranspose2dBn(cin=4, cout=8),
+                (1, 4, 8, 8),
+            ),
+            (
+                "conv_transpose2d_bn_no_bias",
+                FuseBatchNormWithConv._ConvTranspose2dBn(cin=8, cout=4, bias=False),
+                (1, 8, 8, 8),
+            ),
+            (
+                "grouped_conv_transpose2d_bn",
+                FuseBatchNormWithConv._ConvTranspose2dBn(cin=8, cout=12, groups=2),
+                (1, 8, 8, 8),
+            ),
+            (
+                "depthwise_conv_transpose2d_bn",
+                FuseBatchNormWithConv._ConvTranspose2dBn(cin=8, cout=8, groups=8),
+                (1, 8, 8, 8),
+            ),
+            (
+                "dilated_conv_transpose2d_bn",
+                FuseBatchNormWithConv._ConvTranspose2dBn(dilation=2),
+                (1, 4, 8, 8),
+            ),
+            (
+                "conv_transpose3d_bn",
+                FuseBatchNormWithConv._ConvTranspose3dBn(),
+                (1, 4, 6, 6, 6),
+            ),
         )
-        for msg, cin, cout, groups, bias in transpose_cases:
+        for msg, module, shape in transpose_cases:
             with subtests.test(msg=msg):
-                sample_input = (torch.randn(1, cin, 8, 8),)
-                module = FuseBatchNormWithConv._seed_batch_norms(
-                    FuseBatchNormWithConv._ConvTranspose2dBn(
-                        cin=cin, cout=cout, groups=groups, bias=bias
-                    )
-                )
+                sample_input = (torch.randn(*shape),)
+                module = FuseBatchNormWithConv._seed_batch_norms(module)
                 expected = module(*sample_input)
                 edge_ep = pass_pipeline.lower_edge_ep(
                     module=module,
