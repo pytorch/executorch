@@ -18,6 +18,10 @@ CudaExecutor drives, lowered in the cell layout:
 - ``device_sampling/``: dense's methods with their logits kept on the device,
   plus the ``sample`` and ``sample_argmax`` device samplers
   (extension/llm/batching/sampler.py).
+- ``dynamic_from_min/``: device_sampling's methods, but forward_others over
+  [5, 32] tokens as Muse Glimmer exports it, so it may serve the steps of left
+  out static methods, and samplers of at most two rows, so a step's rows are
+  sampled in several calls.
 - ``mg_widths/``: Muse Glimmer's method set: forward_{1,2,4,...,64}, and
   forward_others from 64 tokens selecting at least five rows, over longer
   prompts, so steps of every width up to 65 can be formed.
@@ -159,6 +163,13 @@ ARTIFACTS = {
     "dense": {"static": (1, 2, 4, 8), "min_rows": 1},
     "sparse": {"static": (1, 4), "min_rows": 5},
     "device_sampling": {"static": (1, 2, 4, 8), "min_rows": 1, "device_sampling": True},
+    "dynamic_from_min": {
+        "static": (1, 2, 4, 8),
+        "min_rows": 5,
+        "min_width": 5,
+        "device_sampling": True,
+        "sample_rows": 2,
+    },
     # Each prompt plus its continuation fits MAX_CONTEXT; together they hold
     # far more than the widest static step.
     "mg_widths": {
@@ -184,6 +195,8 @@ def export(
     max_cells: int = MAX_CELLS,
     prompts=PROMPTS,
     new_tokens: int = NEW_TOKENS,
+    min_width: int | None = None,
+    sample_rows: int = 8,
 ) -> None:
     import torch._inductor.config as inductor_config
     from executorch.backends.cuda.cuda_backend import CudaBackend
@@ -230,7 +243,7 @@ def export(
         )
 
     widest_static = max(static_widths)
-    width = Dim("width", min=widest_static, max=max_step)
+    width = Dim("width", min=min_width or widest_static, max=max_step)
     rows = Dim("rows", min=min_rows, max=max_step)
     programs = {}
     with torch.no_grad():
@@ -246,16 +259,16 @@ def export(
         )
     forward_methods = list(programs)
     if device_sampling:
-        sample_rows = Dim("sample_rows", min=1, max=8)
-        logits = torch.zeros(8, VOCAB)
+        rows_dim = Dim("sample_rows", min=1, max=sample_rows)
+        logits = torch.zeros(sample_rows, VOCAB)
         programs["sample"] = torch.export.export(
             BatchSampler(),
-            (logits, torch.zeros(8, NUM_PARAMS)),
-            dynamic_shapes=({0: sample_rows}, {0: sample_rows}),
+            (logits, torch.zeros(sample_rows, NUM_PARAMS)),
+            dynamic_shapes=({0: rows_dim}, {0: rows_dim}),
             strict=True,
         )
         programs["sample_argmax"] = torch.export.export(
-            BatchArgmax(), (logits,), dynamic_shapes=({0: sample_rows},), strict=True
+            BatchArgmax(), (logits,), dynamic_shapes=({0: rows_dim},), strict=True
         )
 
     def partitioner(name: str) -> CudaPartitioner:
@@ -339,6 +352,8 @@ def main() -> None:
             artifact.get("max_cells", MAX_CELLS),
             artifact.get("prompts", PROMPTS),
             artifact.get("new_tokens", NEW_TOKENS),
+            artifact.get("min_width"),
+            artifact.get("sample_rows", 8),
         )
 
 
