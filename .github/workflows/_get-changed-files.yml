@@ -12,6 +12,14 @@ on:
         type: boolean
         required: false
         default: false
+      include-removed-paths:
+        description: |
+          Include deleted paths and both sides of renames for coverage gates.
+          Mark potentially truncated results with '*'. The default returns
+          current paths only, preserving explicit-file consumers such as lint.
+        type: boolean
+        required: false
+        default: false
     outputs:
       changed-files:
         description: "Space-separated changed files; '*' marks unavailable or potentially truncated changes."
@@ -32,6 +40,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           INCLUDE_PUSH_DIFF: ${{ inputs.include-push-diff }}
+          INCLUDE_REMOVED_PATHS: ${{ inputs.include-removed-paths }}
         run: |
           set -eu
 
@@ -42,8 +51,12 @@ jobs:
           if [ "$EVENT_NAME" = "pull_request" ] || [ "$EVENT_NAME" = "pull_request_target" ]; then
             echo "Running in PR context"
             PR_NUMBER="${{ github.event.number }}"
+            FILTER='add[] | select(.status != "removed") | .filename'
+            if [ "$INCLUDE_REMOVED_PATHS" = "true" ]; then
+              FILTER='add as $files | (if ($files | length) >= 3000 then "*" else empty end), ($files[] | .filename, (.previous_filename // empty))'
+            fi
             CHANGED_FILES=$(gh api "repos/$REPO/pulls/$PR_NUMBER/files" --paginate --slurp \
-              --jq 'add as $files | (if ($files | length) >= 3000 then "*" else empty end), ($files[] | .filename, (.previous_filename // empty))' | tr '\n' ' ' | sed 's/ $//')
+              --jq "$FILTER" | tr '\n' ' ' | sed 's/ $//')
 
             if [ -z "$CHANGED_FILES" ]; then
               echo "No changed files found, setting to '*'"
@@ -73,10 +86,14 @@ jobs:
             fi
 
             echo "Running in push context: comparing $BEFORE..$AFTER"
-            # Compare exposes at most 300 files. Mark that limit as unknown,
-            # retaining the returned paths for callers that do not use the marker.
+            FILTER='.files[]? | select(.status != "removed") | .filename'
+            if [ "$INCLUDE_REMOVED_PATHS" = "true" ]; then
+              # Compare exposes at most 300 files. Coverage gates must not
+              # treat a result at that limit as complete.
+              FILTER='(.files // []) as $files | (if ($files | length) >= 300 then "*" else empty end), ($files[] | .filename, (.previous_filename // empty))'
+            fi
             CHANGED_FILES=$(gh api "repos/$REPO/compare/$BEFORE...$AFTER" \
-              --jq '(.files // []) as $files | (if ($files | length) >= 300 then "*" else empty end), ($files[] | .filename, (.previous_filename // empty))' 2>/dev/null \
+              --jq "$FILTER" 2>/dev/null \
               | tr '\n' ' ' | sed 's/ $//' || echo "")
 
             if [ -z "$CHANGED_FILES" ]; then
