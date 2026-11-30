@@ -299,10 +299,10 @@ jobs:
           git push origin "$TAG"
 
           # Only the workflows that list ciflow/trunk/* under `on.push.tags`
-          # start from this tag. Four of them are in update-viablestrict's
-          # required set; the other three run but do not gate. `lint` and
-          # `Build documentation` are required too, and neither has a
-          # ciflow/trunk trigger, so their rows come from the earlier push
-          # to main; if either was cancelled on that push, this tag cannot
+          # start from this tag. Three of them are in update-viablestrict's
+          # required set; the other three run but do not gate. `pull`,
+          # `lint` and `Build documentation` are required too, and none has
+          # a ciflow/trunk trigger, so their rows come from the earlier push
+          # to main; if one was cancelled on that push, this tag cannot
           # revive it.
           echo "::notice::Pushed $TAG. Workflow runs started by this tag: trunk, Apple, viable-strict-gate, Windows MSVC Build, Test RISC-V Backend, Test QNN Windows MSVC build. Of those, update-viablestrict only requires trunk, Apple and viable-strict-gate; the other three do not gate advancement. The three remaining required checks, pull, Lint and Build documentation, do not start from a ciflow/trunk tag and must already be green from the push to main. Once all six required checks are green, the next update-viablestrict cron (every 30 min) will advance viable/strict."
