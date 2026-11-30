@@ -379,7 +379,21 @@ python -m executorch.examples.models.muse_glimmer.export.export_solo \
 
 `--forward-sizes` (default `1,2,4,8,16,32,64`), `--max-step-tokens` (default
 4096) and `--max-cells` (default 65536) size the methods and the shared KV
-pool; `--logits` samples on the host instead. Add `--mmproj` for images: the
+pool; `--kv-layout sequence --max-kv-seqs N` keeps a private history per
+sequence instead, for up to N sessions. Batched decode beyond 64 sessions needs
+that layout and, to replay it from CUDA graphs, wider static sizes, e.g.
+`--forward-sizes 1,2,4,8,16,32,64,128,256,512 --max-kv-seqs 512`;
+`forward_others` and the device samplers take one selected row per session.
+Past 128 sessions `forward_others`' Q8_0 LM head may select more rows than the
+INT8 tile kernel covers, so it dequantizes the whole head on every step, even
+one that selects few rows (about 5 ms on A100 for the 30B head). The worker's
+`--max_static_method_tokens N` runs steps wider than N through
+`forward_others` (exported from five tokens) instead of the static methods, so
+the two can be compared at one batch size, with that head cost on the dynamic
+side. `--tune-step-tokens` (default 512 plus the widest forward size, or
+`--max-step-tokens` with `--kv-layout sequence --max-kv-seqs 1`) is the step
+width the dynamic methods tune their GEMMs at; `--logits` samples on the host
+instead. Add `--mmproj` for images: the
 token forwards are unchanged, and the artifact gains `vision_encoder`,
 `embed_text` and a dynamic `forward_from_embeddings` over the same cache, which
 runs only the prefill steps that carry an image.

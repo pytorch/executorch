@@ -24,10 +24,10 @@ is compiled into the program:
   policy always take the fused kernels. The choice is made per linear at
   export, from that linear's M bound (so one method can mix both: a dynamic
   method's LM head over at most 128 selected rows stays fused), and ``auto``
-  assumes a dynamic-M method is exported with its largest
-  M as the example, as the Muse Glimmer and Gemma 4 prefill methods are: the
-  fused kernels are tuned at the example M, so short prompts run a large-M
-  tile (dequant + matmul is faster there on A100 and about 13% slower per
+  assumes a dynamic-M method is exported with its largest M as the example,
+  as the in-graph Muse Glimmer and Gemma 4 prefill methods are: the fused
+  kernels are tuned at the example M, so short prompts run a large-M tile
+  (dequant + matmul is faster there on A100 and about 13% slower per
   layer on H100, against 1.5-2x faster for long prompts). The DFlash packed
   draft is traced with 2 context rows, so its dynamic linears dequantize
   without that measurement. The variable applies to every method traced in
