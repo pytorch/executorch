@@ -118,12 +118,10 @@ T quantize_val(
     K value,
     int64_t quant_min,
     int64_t quant_max) {
+  // Take 1.0 / scale in double and narrow it once, as the eager per-tensor op
+  // does. The product stays in float (the eager per-channel op uses double).
   return quantize_val_with_inv_scale<T>(
-      1.0f / static_cast<float>(scale),
-      zero_point,
-      value,
-      quant_min,
-      quant_max);
+      static_cast<float>(1.0 / scale), zero_point, value, quant_min, quant_max);
 }
 
 #if defined(__aarch64__) || defined(__ARM_NEON__)
@@ -295,7 +293,7 @@ Tensor& quantize_per_tensor_out(
           input.const_data_ptr<float>(),
           out.mutable_data_ptr<uint8_t>(),
           input.numel(),
-          1.0f / static_cast<float>(scale),
+          static_cast<float>(1.0 / scale),
           static_cast<int32_t>(zero_point),
           static_cast<int32_t>(quant_min),
           static_cast<int32_t>(quant_max));
@@ -305,7 +303,7 @@ Tensor& quantize_per_tensor_out(
           input.const_data_ptr<float>(),
           out.mutable_data_ptr<int8_t>(),
           input.numel(),
-          1.0f / static_cast<float>(scale),
+          static_cast<float>(1.0 / scale),
           static_cast<int32_t>(zero_point),
           static_cast<int32_t>(quant_min),
           static_cast<int32_t>(quant_max));
@@ -476,16 +474,27 @@ Tensor& quantize_per_channel_out(
   const double* scale_data = scale.const_data_ptr<double>();
   const int64_t* zero_point_data = zero_point.const_data_ptr<int64_t>();
 
+  const int64_t axis_size = input.size(axis);
+  // Distance between consecutive channels in memory, for any dim order. An
+  // ATen tensor can have a zero stride on a size-1 axis.
+  const int64_t axis_stride =
+      std::max<int64_t>(static_cast<int64_t>(input.strides()[axis]), 1);
+
+  // Try ARM NEON optimized path for float->int8/uint8 quantization. It walks
+  // contiguous blocks, so it needs a contiguous input.
+#if defined(__aarch64__) || defined(__ARM_NEON__)
   // Calculate the block size for each channel
   int64_t axis_block_size = 1;
   for (int64_t i = axis + 1; i < input.dim(); i++) {
     axis_block_size *= input.size(i);
   }
-  const int64_t axis_size = input.size(axis);
-
-  // Try ARM NEON optimized path for float->int8/uint8 quantization
-#if defined(__aarch64__) || defined(__ARM_NEON__)
-  if (input.scalar_type() == ScalarType::Float) {
+#ifdef USE_ATEN_LIB
+  const bool is_contiguous = input.is_contiguous();
+#else
+  const bool is_contiguous = executorch::runtime::is_contiguous_dim_order(
+      input.dim_order().data(), input.dim());
+#endif
+  if (input.scalar_type() == ScalarType::Float && is_contiguous) {
     const int64_t num_blocks = input.numel() / axis_block_size;
     const int64_t total_elements = input.numel();
     constexpr int64_t MIN_ELEMENTS_FOR_PARALLEL = 512;
@@ -501,7 +510,7 @@ Tensor& quantize_per_channel_out(
               for (int64_t block = begin; block < end; ++block) {
                 int64_t channel_idx = block % axis_size;
                 float inv_scale =
-                    1.0f / static_cast<float>(scale_data[channel_idx]);
+                    static_cast<float>(1.0 / scale_data[channel_idx]);
                 int32_t zp = static_cast<int32_t>(zero_point_data[channel_idx]);
 
                 const float* in_ptr = input_data_ptr + block * axis_block_size;
@@ -522,7 +531,7 @@ Tensor& quantize_per_channel_out(
         // scale/zero_point)
         for (int64_t block = 0; block < num_blocks; ++block) {
           int64_t channel_idx = block % axis_size;
-          float inv_scale = 1.0f / static_cast<float>(scale_data[channel_idx]);
+          float inv_scale = static_cast<float>(1.0 / scale_data[channel_idx]);
           int32_t zp = static_cast<int32_t>(zero_point_data[channel_idx]);
 
           const float* in_ptr = input_data_ptr + block * axis_block_size;
@@ -549,7 +558,7 @@ Tensor& quantize_per_channel_out(
               for (int64_t block = begin; block < end; ++block) {
                 int64_t channel_idx = block % axis_size;
                 float inv_scale =
-                    1.0f / static_cast<float>(scale_data[channel_idx]);
+                    static_cast<float>(1.0 / scale_data[channel_idx]);
                 int32_t zp = static_cast<int32_t>(zero_point_data[channel_idx]);
 
                 const float* in_ptr = input_data_ptr + block * axis_block_size;
@@ -570,7 +579,7 @@ Tensor& quantize_per_channel_out(
         // scale/zero_point)
         for (int64_t block = 0; block < num_blocks; ++block) {
           int64_t channel_idx = block % axis_size;
-          float inv_scale = 1.0f / static_cast<float>(scale_data[channel_idx]);
+          float inv_scale = static_cast<float>(1.0 / scale_data[channel_idx]);
           int32_t zp = static_cast<int32_t>(zero_point_data[channel_idx]);
 
           const float* in_ptr = input_data_ptr + block * axis_block_size;
@@ -600,7 +609,7 @@ Tensor& quantize_per_channel_out(
     /* Single loop over all elements */                                  \
     for (int64_t i = 0; i < input_numel; i++) {                          \
       /* Calculate which channel this element belongs to */              \
-      int64_t channel_idx = (i / axis_block_size) % axis_size;           \
+      int64_t channel_idx = (i / axis_stride) % axis_size;               \
       /* Get quantization parameters for this channel */                 \
       double _scale = scale_data[channel_idx];                           \
       int64_t _zero_point = zero_point_data[channel_idx];                \

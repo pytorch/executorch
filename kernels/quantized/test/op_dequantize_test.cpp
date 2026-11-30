@@ -397,6 +397,149 @@ TEST(OpDequantizeOutTest, DequantizePerChannelBFloat16Output) {
   EXPECT_TENSOR_EQ(out, expected);
 }
 
+TEST(OpDequantizeOutTest, DequantizePerChannelWideIntermediates) {
+  et_pal_init();
+  TensorFactory<ScalarType::Int> tf;
+  TensorFactory<ScalarType::Double> tf_double;
+  TensorFactory<ScalarType::Long> tf_long;
+  TensorFactory<ScalarType::BFloat16> tf_bf16;
+  TensorFactory<ScalarType::Float> tf_float;
+  constexpr int32_t kMin = std::numeric_limits<int32_t>::min();
+  constexpr int32_t kMax = std::numeric_limits<int32_t>::max();
+  Tensor scale = tf_double.make({1}, {1.0});
+
+  // 16777217 is not representable in float, so a float64 scale must keep a
+  // double intermediate for a Double output.
+  for (const std::vector<int32_t>& sizes :
+       {std::vector<int32_t>{1}, std::vector<int32_t>{1, 1}}) {
+    Tensor out = tf_double.zeros(sizes);
+    dequantize_per_channel_out(
+        tf.full(sizes, 16777217),
+        scale,
+        tf_long.make({1}, {0}),
+        /*axis=*/0,
+        kMin,
+        kMax,
+        ScalarType::Int,
+        optional<ScalarType>(ScalarType::Double),
+        out);
+    EXPECT_TENSOR_EQ(out, tf_double.full(sizes, 16777217));
+
+    // kMax - (-1) does not fit in int32.
+    Tensor out_bf16 = tf_bf16.zeros(sizes);
+    dequantize_per_channel_out(
+        tf.full(sizes, kMax),
+        scale,
+        tf_long.make({1}, {-1}),
+        /*axis=*/0,
+        kMin,
+        kMax,
+        ScalarType::Int,
+        optional<ScalarType>(ScalarType::BFloat16),
+        out_bf16);
+    EXPECT_TENSOR_EQ(out_bf16, tf_bf16.full(sizes, 2147483648.0));
+
+    Tensor out_float = tf_float.zeros(sizes);
+    dequantize_per_channel_out(
+        tf.full(sizes, kMax),
+        scale,
+        tf_long.make({1}, {-1}),
+        /*axis=*/0,
+        kMin,
+        kMax,
+        ScalarType::Int,
+        optional<ScalarType>(ScalarType::Float),
+        out_float);
+    EXPECT_TENSOR_EQ(out_float, tf_float.full(sizes, 2147483648.0));
+  }
+
+  // A contiguous Char input with a Float output can take an optimized path; it
+  // must still multiply by the float64 scale in double, like the other inputs.
+  TensorFactory<ScalarType::Char> tf_char;
+  Tensor out_float = tf_float.zeros({1});
+  dequantize_per_channel_out(
+      tf_char.make({1}, {-124}),
+      tf_double.make({1}, {0.1}),
+      tf_long.make({1}, {0}),
+      /*axis=*/0,
+      -128,
+      127,
+      ScalarType::Char,
+      optional<ScalarType>(ScalarType::Float),
+      out_float);
+  EXPECT_TENSOR_EQ(out_float, tf_float.make({1}, {-12.4}));
+}
+
+TEST(OpDequantizeOutTest, DequantizePerTensorFollowsEagerArithmetic) {
+  et_pal_init();
+  constexpr int32_t kMin = std::numeric_limits<int32_t>::min();
+  constexpr int32_t kMax = std::numeric_limits<int32_t>::max();
+
+  // The eager op converts the input to bfloat16 before subtracting the zero
+  // point, which is rounded to bfloat16 too: 257 becomes 256 on either side.
+  TensorFactory<ScalarType::Short> tf_short;
+  TensorFactory<ScalarType::BFloat16> tf_bf16;
+  Tensor out_bf16 = tf_bf16.zeros({1});
+  dequantize_per_tensor_out(
+      tf_short.make({1}, {257}),
+      1.0,
+      256,
+      -32768,
+      32767,
+      ScalarType::Short,
+      optional<ScalarType>(ScalarType::BFloat16),
+      out_bf16);
+  EXPECT_TENSOR_EQ(out_bf16, tf_bf16.make({1}, {0}));
+  dequantize_per_tensor_out(
+      tf_short.make({1}, {256}),
+      1.0,
+      257,
+      -32768,
+      32767,
+      ScalarType::Short,
+      optional<ScalarType>(ScalarType::BFloat16),
+      out_bf16);
+  EXPECT_TENSOR_EQ(out_bf16, tf_bf16.make({1}, {0}));
+  // bfloat16(-7815) = -7808 and bfloat16(-6290) = -6304, so eager gives -150.
+  dequantize_per_tensor_out(
+      tf_short.make({1}, {-7815}),
+      0.1,
+      -6290,
+      -32768,
+      32767,
+      ScalarType::Short,
+      optional<ScalarType>(ScalarType::BFloat16),
+      out_bf16);
+  EXPECT_TENSOR_EQ(out_bf16, tf_bf16.make({1}, {-150}));
+
+  TensorFactory<ScalarType::Int> tf;
+  TensorFactory<ScalarType::Double> tf_double;
+  Tensor out_double = tf_double.zeros({1});
+  dequantize_per_tensor_out(
+      tf.make({1}, {16777217}),
+      1.0,
+      0,
+      kMin,
+      kMax,
+      ScalarType::Int,
+      optional<ScalarType>(ScalarType::Double),
+      out_double);
+  EXPECT_TENSOR_EQ(out_double, tf_double.make({1}, {16777217}));
+
+  TensorFactory<ScalarType::Float> tf_float;
+  Tensor out_float = tf_float.zeros({1});
+  dequantize_per_tensor_out(
+      tf.make({1}, {kMax}),
+      1.0,
+      -1,
+      kMin,
+      kMax,
+      ScalarType::Int,
+      optional<ScalarType>(ScalarType::Float),
+      out_float);
+  EXPECT_TENSOR_EQ(out_float, tf_float.make({1}, {2147483648.0}));
+}
+
 // Per-channel dequantize on a channels-last input. Each element's expected
 // value depends only on its channel, never on where it sits in memory, so this
 // only passes if the kernel honors the tensor's dim order. Before the

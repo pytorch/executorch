@@ -494,6 +494,63 @@ TEST(OpQuantizeOutTest, QuantizePerChannelBFloat16Input) {
   EXPECT_TENSOR_EQ(out, expected);
 }
 
+template <ScalarType INPUT_DTYPE>
+void test_scale_reciprocal_precision() {
+  TensorFactory<INPUT_DTYPE> tf;
+  TensorFactory<ScalarType::Double> tf_double;
+  TensorFactory<ScalarType::Long> tf_long;
+  TensorFactory<ScalarType::Char> tfo;
+
+  // With 1.0 / scale taken in double, 3 * (1 / 0.24) is 12.5 and rounds to 12,
+  // as in eager. The reciprocal of the float-rounded scale gives 12.500001.
+  Tensor out = tfo.zeros({1});
+  quantize_per_tensor_out(
+      tf.make({1}, {3}), 0.24, 0, -128, 127, ScalarType::Char, out);
+  EXPECT_TENSOR_EQ(out, tfo.make({1}, {12}));
+
+  out = tfo.zeros({1});
+  quantize_per_channel_out(
+      tf.make({1}, {3}),
+      tf_double.make({1}, {0.24}),
+      tf_long.make({1}, {0}),
+      0,
+      -128,
+      127,
+      ScalarType::Char,
+      out);
+  EXPECT_TENSOR_EQ(out, tfo.make({1}, {12}));
+}
+
+TEST(OpQuantizeOutTest, ScaleReciprocalPrecision) {
+  test_scale_reciprocal_precision<ScalarType::Float>();
+  test_scale_reciprocal_precision<ScalarType::BFloat16>();
+}
+
+template <ScalarType INPUT_DTYPE>
+void test_quantize_per_channel_channels_last() {
+  TensorFactory<INPUT_DTYPE> tf;
+  TensorFactory<ScalarType::Double> tf_double;
+  TensorFactory<ScalarType::Long> tf_long;
+  TensorFactory<ScalarType::Char> tfo;
+
+  Tensor input = tf.channels_last_like(tf.ones({1, 2, 1, 2}));
+  Tensor scale = tf_double.make({2}, {1.0, 0.5});
+  Tensor zero_point = tf_long.make({2}, {0, 0});
+  Tensor out = tfo.channels_last_like(tfo.zeros({1, 2, 1, 2}));
+  // Channel 0: 1 / 1.0 = 1, channel 1: 1 / 0.5 = 2
+  Tensor expected =
+      tfo.channels_last_like(tfo.make({1, 2, 1, 2}, {1, 1, 2, 2}));
+  quantize_per_channel_out(
+      input, scale, zero_point, 1, -128, 127, ScalarType::Char, out);
+
+  EXPECT_TENSOR_EQ(out, expected);
+}
+
+TEST(OpQuantizeOutTest, QuantizePerChannelChannelsLast) {
+  test_quantize_per_channel_channels_last<ScalarType::Float>();
+  test_quantize_per_channel_channels_last<ScalarType::BFloat16>();
+}
+
 TEST(OpQuantizeOutTest, QuantizePerChannelDifferentOutputTypes) {
   TensorFactory<ScalarType::Float> tf_float;
   TensorFactory<ScalarType::Double> tf_double;
@@ -1028,7 +1085,7 @@ TEST(OpQuantizeOutTest, VeryLargePerChannel2DUInt8) {
   // Compute expected values
   std::vector<uint8_t> expected_data(total_elements);
   for (int ch = 0; ch < num_channels; ch++) {
-    float inv_scale = 1.0f / static_cast<float>(scales[ch]);
+    float inv_scale = static_cast<float>(1.0 / scales[ch]);
     int64_t ch_zero_point = zero_points[ch];
 
     for (int i = 0; i < block_size; i++) {
