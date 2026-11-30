@@ -506,7 +506,8 @@ def prepare_cuda_packed_draft(
         }
     )
     if config.selector_top_k:
-        # DFlash2 can vary the projected prefix at a fixed owner count.
+        # One dynamic method projects the prefix chosen at worker startup.
+        # Capturing the full prefix would add a static method per owner count.
         metadata[SELECTOR_TOP_K_METHOD] = config.selector_top_k
     else:
         programs.update(

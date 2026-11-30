@@ -179,7 +179,8 @@ struct CudaDFlashStats {
 
 // Image and text prompts feed target hidden states into the same draft cache.
 // Original DFlash can capture fixed-size decode drafts in CUDA graphs.
-// DFlash2 uses the dynamic draft method and samples its proposals on device.
+// DFlash2 uses one dynamic draft method for every proposal count, including
+// the full block minus its anchor. The worker samples that prefix on device.
 // Both use greedy proposals and the session's target sampling policy.
 class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
  public:

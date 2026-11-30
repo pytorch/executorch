@@ -380,6 +380,7 @@ TEST(CudaDFlash2Native, PackedGreedyMatchesTargetOnly) {
     GTEST_SKIP() << "Set ET_MUSE_DFLASH2_TINY_DIR to the --dflash2 fixture";
   }
   rt::runtime_init();
+  constexpr int kMaxProposals = 16 - 1; // Exclude the anchor.
   auto generate = [&](std::optional<int> n_draft,
                       std::vector<Tokens>& generated) {
     auto backend = create_dflash2_fixture(dir, n_draft);
@@ -419,15 +420,18 @@ TEST(CudaDFlash2Native, PackedGreedyMatchesTargetOnly) {
       }
       batch = std::move(next);
     }
-    if (n_draft) {
+    if (n_draft.has_value()) {
       const auto& stats = static_cast<DFlash&>(executor).stats();
-      EXPECT_GT(stats.proposed, 0u);
+      const int effective_proposals = *n_draft == 0 ? kMaxProposals : *n_draft;
+      EXPECT_GT(stats.cycles, 0u);
+      EXPECT_EQ(stats.proposed, stats.cycles * effective_proposals);
       EXPECT_GT(stats.draft_forwards, 0u);
     }
   };
   std::vector<Tokens> expected;
   ASSERT_NO_FATAL_FAILURE(generate(std::nullopt, expected));
-  for (const int proposals : {3, 0}) {
+  for (const int proposals : {3, 7, kMaxProposals, 0}) {
+    SCOPED_TRACE(::testing::Message() << "dflash_n_draft=" << proposals);
     std::vector<Tokens> actual;
     ASSERT_NO_FATAL_FAILURE(generate(proposals, actual));
     EXPECT_EQ(actual, expected);
