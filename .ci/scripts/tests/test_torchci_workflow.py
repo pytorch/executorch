@@ -156,7 +156,9 @@ class TorchciWorkflowTest(unittest.TestCase):
         self.assertIn(' --build-mode "${{ inputs.build-mode }}"', script)
         self.assertIn(' --editable "${{ inputs.editable }}"', script)
 
-    @unittest.skipUnless(os.name != "nt" and shutil.which("bash"), "requires POSIX Bash")
+    @unittest.skipUnless(
+        os.name != "nt" and shutil.which("bash"), "requires POSIX Bash"
+    )
     def test_only_reporting_editable_jobs_set_the_test_config(self):
         script = load_workflow("_unittest.yml")["jobs"]["linux"]["with"]["script"]
         guard = (
