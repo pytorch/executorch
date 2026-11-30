@@ -751,6 +751,28 @@ def _is_min_max_of_bool(node: torch.fx.Node) -> bool:
     return isinstance(val, torch.Tensor) and val.dtype == torch.bool
 
 
+_BITWISE_AND_TARGETS = (
+    torch.ops.aten.bitwise_and.Tensor,
+    torch.ops.aten.bitwise_and.Scalar,
+    exir_ops.edge.aten.bitwise_and.Tensor,
+    exir_ops.edge.aten.bitwise_and.Scalar,
+)
+
+
+# No upstream issue yet. For example, converting x & y of two int64 tensors
+# raises 'The `bitwise_and` op only supports boolean input'.
+def _is_bitwise_and_of_integers(node: torch.fx.Node) -> bool:
+    """coremltools 9.0 can only compute a bitwise and of bool tensors.
+
+    It raises ``NotImplementedError`` for an integer one, such as ``x & 3``,
+    instead of reporting the op as unsupported.
+    """
+    if node.target not in _BITWISE_AND_TARGETS:
+        return False
+    val = node.meta.get("val")
+    return isinstance(val, torch.Tensor) and val.dtype != torch.bool
+
+
 _INDEX_PUT_TARGETS = (
     torch.ops.aten.index_put.default,
     exir_ops.edge.aten.index_put.default,
@@ -914,6 +936,9 @@ class _OperatorsSupportedForCoreMLBackend(OperatorSupportBase):
 
         if _is_min_max_of_bool(node):
             return f"{name} on bool tensors is not supported by CoreML."
+
+        if _is_bitwise_and_of_integers(node):
+            return f"{name} on integer tensors is not supported by CoreML."
 
         refusal = _index_put_refusal(node, self.minimum_deployment_target)
         if refusal is not None:
