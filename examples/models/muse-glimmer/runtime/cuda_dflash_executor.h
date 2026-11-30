@@ -46,6 +46,7 @@ inline constexpr char kStaticForwardPrefix[] = "draft_forward_";
 // model/dflash_token_sampler.py.
 inline constexpr char kVerify[] = "dflash_verify";
 inline constexpr char kVerifyArgmax[] = "dflash_verify_argmax";
+inline constexpr char kDFlash2Sample[] = "dflash2_sample_argmax";
 inline constexpr int kOwnerLimit = 4;
 
 struct Burst {
@@ -241,7 +242,8 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
       int fresh_context,
       int max_sessions,
       int max_context,
-      int hidden_width);
+      int hidden_width,
+      int selector_top_k);
   bool rewind(State& state, int position);
   bool run_target(
       const RawStep& step,
@@ -277,7 +279,7 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
   std::unique_ptr<Target> target_;
   cache::BatchControl* const draft_ctl_;
   int block_, proposals_, max_owners_, fresh_context_, max_sessions_,
-      max_context_, hidden_width_;
+      max_context_, hidden_width_, selector_top_k_;
   batching::Token mask_;
   std::size_t row_bytes_;
   batching::SessionId next_session_ = 1;

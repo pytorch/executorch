@@ -99,7 +99,8 @@ struct CudaDFlashTestPeer {
         32,
         4,
         96,
-        128));
+        128,
+        0));
   }
   static int frontier(DFlash& executor, b::SessionId sid) {
     return executor.sessions_.at(sid).frontier;
@@ -123,7 +124,7 @@ struct CudaDFlashTestPeer {
     const int draft = executor.draft_ctl_->pos(state.draft_id);
     ASSERT_GE(draft, 0);
     ASSERT_LE(draft, expected);
-    EXPECT_EQ(state.hidden.size(), (expected - draft) * 256u);
+    EXPECT_EQ(state.hidden.size(), (expected - draft) * executor.row_bytes_);
   }
   static bool rewind(DFlash& executor, b::SessionId sid, int position) {
     return executor.rewind(executor.sessions_.at(sid), position);
@@ -354,6 +355,130 @@ class CudaDFlashNative : public ::testing::Test {
   FixtureModule* fixture_ = nullptr;
   std::unique_ptr<DFlash> executor_;
 };
+
+rt::Result<llm::MuseGlimmerBackend> create_dflash2_fixture(
+    const std::string& dir,
+    std::optional<int> n_draft) {
+  llm::MuseGlimmerBackendConfig config;
+  config.backend = "cuda";
+  config.model_path = dir + "/model.pte";
+  config.data_path = dir + "/aoti_cuda_blob.ptd";
+  config.use_dflash = n_draft.has_value();
+  config.dflash_n_draft = n_draft.value_or(0);
+  config.max_sessions = 2;
+  config.max_session_tokens = 48;
+  return llm::create_muse_glimmer_backend(config);
+}
+
+// Exercise the production factory (including metadata validation) and the real
+// quantized candidate selector. Compare two packed owners with target-only
+// greedy decoding across repeated rounds and a sliding-window boundary.
+TEST(CudaDFlash2Native, PackedGreedyMatchesTargetOnly) {
+  const char* dir = std::getenv("ET_MUSE_DFLASH2_TINY_DIR");
+  if (!dir || !*dir) {
+    GTEST_SKIP() << "Set ET_MUSE_DFLASH2_TINY_DIR to the --dflash2 fixture";
+  }
+  rt::runtime_init();
+  auto generate = [&](std::optional<int> n_draft,
+                      std::vector<Tokens>& generated) {
+    auto backend = create_dflash2_fixture(dir, n_draft);
+    ASSERT_TRUE(backend.ok());
+    auto& executor = *backend.get().executor;
+    ASSERT_TRUE(executor.initialize());
+    std::vector<b::SessionId> owners;
+    const std::vector<Tokens> prompts{{1, 7, 2}, {5, 2, 9, 11, 6, 4}};
+    b::BatchInput batch;
+    for (const auto& prompt : prompts) {
+      auto owner = executor.open_session();
+      ASSERT_TRUE(owner);
+      owners.push_back(*owner);
+      executor.set_sampling(*owner, {}, 0);
+      batch.inputs.push_back(input(*owner, 0, prompt));
+    }
+    generated.resize(owners.size());
+    while (!batch.inputs.empty()) {
+      b::BatchOutput out;
+      ASSERT_TRUE(executor.execute(batch, out));
+      ASSERT_EQ(out.outputs.size(), batch.inputs.size());
+      b::BatchInput next;
+      for (std::size_t i = 0; i < out.outputs.size(); ++i) {
+        const auto owner = batch.inputs[i].sid;
+        const auto idx = owner == owners[0] ? 0 : 1;
+        ASSERT_TRUE(out.outputs[i]);
+        const auto& tokens = out.outputs[i]->tokens;
+        ASSERT_FALSE(tokens.empty());
+        auto& seq = generated[idx];
+        seq.insert(seq.end(), tokens.begin(), tokens.end());
+        if (seq.size() < 18) {
+          next.inputs.push_back(
+              input(owner, prompts[idx].size() + seq.size() - 1, {seq.back()}));
+        } else {
+          seq.resize(18);
+        }
+      }
+      batch = std::move(next);
+    }
+    if (n_draft) {
+      const auto& stats = static_cast<DFlash&>(executor).stats();
+      EXPECT_GT(stats.proposed, 0u);
+      EXPECT_GT(stats.draft_forwards, 0u);
+    }
+  };
+  std::vector<Tokens> expected;
+  ASSERT_NO_FATAL_FAILURE(generate(std::nullopt, expected));
+  for (const int proposals : {3, 0}) {
+    std::vector<Tokens> actual;
+    ASSERT_NO_FATAL_FAILURE(generate(proposals, actual));
+    EXPECT_EQ(actual, expected);
+  }
+}
+
+TEST(CudaDFlash2Native, PackedOwnersCommitDifferentAcceptedPrefixes) {
+  const char* dir = std::getenv("ET_MUSE_DFLASH2_TINY_DIR");
+  if (!dir || !*dir) {
+    GTEST_SKIP() << "Set ET_MUSE_DFLASH2_TINY_DIR to the --dflash2 fixture";
+  }
+  rt::runtime_init();
+  auto backend = create_dflash2_fixture(std::string(dir) + "/controlled", 3);
+  ASSERT_TRUE(backend.ok());
+  auto& executor = static_cast<DFlash&>(*backend.get().executor);
+  ASSERT_TRUE(executor.initialize());
+  const auto partial = executor.open_session();
+  const auto full = executor.open_session();
+  ASSERT_TRUE(partial && full);
+  executor.set_sampling(*partial, {}, 0);
+  executor.set_sampling(*full, {}, 0);
+
+  // Anchor 7 drafts [7, 8, 8] and anchor 8 drafts [8, 8, 8].
+  // Prefill emits the anchor, then the accepted prefix and correction or bonus.
+  b::BatchOutput out;
+  ASSERT_TRUE(executor.execute(
+      {{input(*partial, 0, {1, 7}), input(*full, 0, {2, 3, 8})}}, out));
+  ASSERT_EQ(out.outputs.size(), 2u);
+  ASSERT_TRUE(out.outputs[0] && out.outputs[1]);
+  EXPECT_EQ(out.outputs[0]->tokens, (Tokens{7, 7, 7}));
+  EXPECT_EQ(out.outputs[1]->tokens, (Tokens{8, 8, 8, 8, 8}));
+  Peer::check(executor, *partial, 4);
+  Peer::check(executor, *full, 7);
+  const auto first = executor.stats();
+  EXPECT_EQ(first.proposed, 6u);
+  EXPECT_EQ(first.accepted, 4u);
+  EXPECT_EQ(first.bonuses, 1u);
+
+  // Reverse the packed rows and refeed only the uncommitted correction/bonus.
+  ASSERT_TRUE(
+      executor.execute({{input(*full, 7, {8}), input(*partial, 4, {7})}}, out));
+  ASSERT_EQ(out.outputs.size(), 2u);
+  ASSERT_TRUE(out.outputs[0] && out.outputs[1]);
+  EXPECT_EQ(out.outputs[0]->tokens, (Tokens{8, 8, 8, 8}));
+  EXPECT_EQ(out.outputs[1]->tokens, (Tokens{7, 7}));
+  Peer::check(executor, *full, 11);
+  Peer::check(executor, *partial, 6);
+  const auto second = executor.stats();
+  EXPECT_EQ(second.proposed - first.proposed, 6u);
+  EXPECT_EQ(second.accepted - first.accepted, 4u);
+  EXPECT_EQ(second.bonuses - first.bonuses, 1u);
+}
 
 TEST_F(
     CudaDFlashNative,

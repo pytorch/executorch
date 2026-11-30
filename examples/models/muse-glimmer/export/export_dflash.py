@@ -33,11 +33,9 @@ def validate_dflash_export_options(
     if (
         draft_config is not None
         and (draft_config.selector_top_k or draft_config.conv_kernel_size)
-        and (backend != "mlx" or not use_offgraph_kv_cache)
+        and not use_offgraph_kv_cache
     ):
-        raise ValueError(
-            "DFlash2 currently requires --backend mlx --use-offgraph-kv-cache"
-        )
+        raise ValueError("DFlash2 currently requires --use-offgraph-kv-cache")
 
 
 def _share_graph_mutable_buffers(backend: str) -> bool:
@@ -110,13 +108,15 @@ def _export_cuda_sampler_methods(
 STATIC_DRAFT_PREFIX = "draft_forward_"
 VERIFY_METHOD = "dflash_verify"
 VERIFY_ARGMAX_METHOD = "dflash_verify_argmax"
+DFLASH2_SAMPLE_METHOD = "dflash2_sample_argmax"
 
 
 def cuda_owner_verifier_programs(
-    vocab_size: int, max_owners: int, block: int
+    vocab_size: int, max_owners: int, block: int, selector_top_k: int = 0
 ) -> dict[str, torch.export.ExportedProgram]:
     """Batched on-device verification of up to ``max_owners`` draft blocks."""
     from executorch.examples.models.muse_glimmer.model.dflash_token_sampler import (
+        DFlash2ArgmaxSampler,
         DFlashOwnerArgmaxVerifier,
         DFlashOwnerVerifier,
     )
@@ -132,7 +132,7 @@ def cuda_owner_verifier_programs(
     logits = torch.zeros(max_owners, block, vocab_size)
     candidates = torch.zeros(max_owners, block, dtype=torch.long)
     params = torch.zeros(max_owners, block + 3)
-    return {
+    methods = {
         VERIFY_METHOD: export(
             DFlashOwnerVerifier(),
             (logits, candidates, params),
@@ -150,6 +150,22 @@ def cuda_owner_verifier_programs(
             strict=True,
         ),
     }
+    if selector_top_k:
+        # Register the CUDA Triton implementation used by the exported sampler.
+        from executorch.examples.models.muse_glimmer.source_transformations import cuda  # noqa: F401
+
+        # CUDA's off-graph draft keeps both of these outputs on device.
+        proposals = Dim("sample_proposals", min=1, max=block - 1)
+        shape = {0: owners, 1: proposals}
+        ids = torch.zeros(max_owners, block - 1, selector_top_k, dtype=torch.long)
+        scores = torch.zeros(*ids.shape, selector_top_k)
+        methods[DFLASH2_SAMPLE_METHOD] = export(
+            DFlash2ArgmaxSampler(),
+            (ids, scores),
+            dynamic_shapes=(shape, shape),
+            strict=True,
+        )
+    return methods
 
 
 def _cuda_propagate_device_config() -> dict[str, PropagateDeviceConfig]:
@@ -354,6 +370,7 @@ def prepare_cuda_packed_draft(
     )
     from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
         add_dflash_hidden_tapping,
+        dflash2_top_candidates,
         enable_dflash_offgraph_kv_cache,
         offgraph_kv_cache_geometry,
     )
@@ -399,7 +416,9 @@ def prepare_cuda_packed_draft(
         if sequence_layout
         else cell_manifest(single_manifest, max_cells)
     )
-    combined = DFlashPackedExportModel(target_model, draft_model)
+    combined = DFlashPackedExportModel(
+        target_model, draft_model, dflash2_top_candidates
+    )
     owners = (
         Dim.STATIC if max_owners == 1 else Dim("draft_owners", min=1, max=max_owners)
     )
@@ -411,6 +430,12 @@ def prepare_cuda_packed_draft(
     )
     sample_owners = min(2, max_owners)
     sample_queries = sample_owners * block
+    proposal_inputs, proposal_shapes = (), ()
+    if config.selector_top_k:
+        proposal_inputs = (torch.arange(1, block),)
+        proposal_shapes = (
+            {0: Dim("draft_proposals", min=1, max=block - 1)} if block > 2 else None,
+        )
     with torch.no_grad():
         program = export(
             combined,
@@ -421,21 +446,25 @@ def prepare_cuda_packed_draft(
                 ),
                 torch.arange(2 + sample_queries, dtype=torch.long),
                 torch.arange(2 + sample_queries, dtype=torch.long),
-            ),
+            )
+            + proposal_inputs,
             dynamic_shapes=(
                 {0: owners} if max_owners > 1 else None,
                 {1: context},
                 {0: kv_width},
                 {0: kv_width},
-            ),
+            )
+            + proposal_shapes,
             strict=True,
         )
     programs = {"draft_forward": program}
     # Static decode drafts for CUDA graphs: N owners, each with at most one
     # block of fresh context. The runtime pads unused context rows into the
     # cache's scratch cell, as forward_N pads unused tokens.
+    # DFlash2 uses the dynamic method: N proposals can vary at fixed owner count.
+    static_owners = () if config.selector_top_k else range(1, max_owners + 1)
     with torch.no_grad():
-        for count in range(1, max_owners + 1):
+        for count in static_owners:
             width = count * block
             # Context and queries write 2 * width K/V rows into one step.
             if 2 * width > max_write:
@@ -472,6 +501,8 @@ def prepare_cuda_packed_draft(
             "get_dflash_draft_cache_key": "muse_glimmer_draft",
         }
     )
+    if config.selector_top_k:
+        metadata["get_dflash_selector_top_k"] = config.selector_top_k
     if sequence_layout:
         metadata[DRAFT_MAX_KV_SEQS_METHOD] = max_kv_seqs
         # Fixes each sequence column's rows, which the runtime must match.

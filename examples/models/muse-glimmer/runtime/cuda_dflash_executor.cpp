@@ -440,7 +440,8 @@ MuseGlimmerCudaDFlashExecutor::MuseGlimmerCudaDFlashExecutor(
     int fresh_context,
     int max_sessions,
     int max_context,
-    int hidden_width)
+    int hidden_width,
+    int selector_top_k)
     : draft_cache_(std::move(draft_cache)),
       draft_install_(draft_cache_),
       target_(std::move(target)),
@@ -452,6 +453,7 @@ MuseGlimmerCudaDFlashExecutor::MuseGlimmerCudaDFlashExecutor(
       max_sessions_(max_sessions),
       max_context_(max_context),
       hidden_width_(hidden_width),
+      selector_top_k_(selector_top_k),
       mask_(mask),
       row_bytes_(static_cast<std::size_t>(hidden_width) * 2) {}
 
@@ -625,12 +627,21 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
         "DFlash target taps have incompatible shape/dtype");
     hidden_width = taps.sizes()[2];
   }
+  ET_ASSIGN_OR_RETURN(
+      selector, detail::read_int_method(module, "get_dflash_selector_top_k"));
+  const auto top_k = selector.value_or(0);
+  ET_CHECK_OR_RETURN_ERROR(
+      top_k >= 0 && top_k <= target->vocab_size() &&
+          (!top_k || names.count(df::kDFlash2Sample)),
+      InvalidProgram,
+      "Invalid DFlash selector metadata or missing sampler");
   ET_ASSIGN_OR_RETURN(draft_meta, module.method_meta(df::kForward));
   ET_CHECK_OR_RETURN_ERROR(
-      draft_meta.num_inputs() == 4 && draft_meta.num_outputs() == 1 &&
+      draft_meta.num_inputs() == (top_k ? 5 : 4) &&
+          draft_meta.num_outputs() == (top_k ? 2 : 1) &&
           draft_meta.num_backends() > 0,
       InvalidProgram,
-      "DFlash draft needs four packed inputs and one logits output");
+      "DFlash draft input/output count does not match its selector metadata");
   for (std::size_t i = 0; i < draft_meta.num_backends(); ++i) {
     ET_ASSIGN_OR_RETURN(backend, draft_meta.get_backend_name(i));
     ET_CHECK_OR_RETURN_ERROR(
@@ -654,13 +665,34 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
           draft_positions.sizes().size() == 1 &&
           draft_order.scalar_type() == aten::ScalarType::Long &&
           draft_order.sizes().size() == 1 &&
-          draft_order.sizes()[0] == draft_positions.sizes()[0] &&
-          draft_logits.scalar_type() == aten::ScalarType::Float &&
-          draft_logits.sizes().size() >= 2 &&
-          draft_logits.sizes()[draft_logits.sizes().size() - 1] ==
-              target->vocab_size(),
+          draft_order.sizes()[0] == draft_positions.sizes()[0],
       InvalidProgram,
-      "DFlash draft packed tensor ABI mismatch");
+      "DFlash draft packed input mismatch");
+  if (top_k) {
+    ET_ASSIGN_OR_RETURN(rows, draft_meta.input_tensor_meta(4));
+    ET_ASSIGN_OR_RETURN(scores, draft_meta.output_tensor_meta(1));
+    const auto ids = draft_logits.sizes();
+    const auto dims = scores.sizes();
+    ET_CHECK_OR_RETURN_ERROR(
+        rows.scalar_type() == aten::ScalarType::Long &&
+            rows.sizes().size() == 1 && rows.sizes()[0] == block - 1 &&
+            draft_logits.scalar_type() == aten::ScalarType::Long &&
+            ids.size() == 3 && ids[0] == max_owners && ids[1] == block - 1 &&
+            ids[2] == top_k &&
+            scores.scalar_type() == aten::ScalarType::Float &&
+            dims.size() == 4 && dims[0] == max_owners && dims[1] == block - 1 &&
+            dims[2] == top_k && dims[3] == top_k,
+        InvalidProgram,
+        "DFlash2 candidate tensor ABI mismatch");
+  } else {
+    ET_CHECK_OR_RETURN_ERROR(
+        draft_logits.scalar_type() == aten::ScalarType::Float &&
+            draft_logits.sizes().size() >= 2 &&
+            draft_logits.sizes()[draft_logits.sizes().size() - 1] ==
+                target->vocab_size(),
+        InvalidProgram,
+        "DFlash draft packed tensor ABI mismatch");
+  }
   ET_ASSIGN_OR_RETURN(geometry, draft_geometry(module, block));
   const int temporary = max_owners * block;
   // A history column holds its context and, while drafting, its own block.
@@ -720,7 +752,8 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
           max_write - temporary,
           config.max_sessions,
           max_context,
-          hidden_width));
+          hidden_width,
+          static_cast<int>(top_k)));
   executor->embeddings_ = std::move(embeddings);
   return MuseGlimmerBackend{std::move(executor), std::move(spec)};
 }
@@ -743,6 +776,8 @@ bool MuseGlimmerCudaDFlashExecutor::initialize() {
           df::kForward,
           ::executorch::backends::cuda::kCudaBackendId,
           draft_install_) != Error::Ok ||
+      (selector_top_k_ &&
+       module.load_method(df::kDFlash2Sample) != Error::Ok) ||
       module.load_method(df::kVerify) != Error::Ok ||
       module.load_method(df::kVerifyArgmax) != Error::Ok) {
     ET_LOG(
@@ -772,8 +807,8 @@ bool MuseGlimmerCudaDFlashExecutor::initialize() {
                  sizes.begin(),
                  sizes.end());
     };
-    if (!meta.ok() || meta->num_inputs() != 4 || meta->num_outputs() != 1 ||
-        !shaped(0, true, {n, block_}) ||
+    if (selector_top_k_ || !meta.ok() || meta->num_inputs() != 4 ||
+        meta->num_outputs() != 1 || !shaped(0, true, {n, block_}) ||
         !shaped(1, true, {1, width, hidden_width_}) ||
         !shaped(2, true, {2 * width}) || !shaped(3, true, {2 * width}) ||
         !shaped(0, false, {1, width, target_->vocab_size()}) ||
@@ -1206,26 +1241,76 @@ bool MuseGlimmerCudaDFlashExecutor::draft(
   const std::string method = use_static
       ? df::kStaticForwardPrefix + std::to_string(owners.size())
       : std::string(df::kForward);
-  auto result =
-      target_->module().execute(method, {tokens, hidden, positions, order});
-  if (!result.ok() || result->size() != 1 || !result->at(0).isTensor()) {
+  std::vector<runtime::EValue> inputs{*tokens, *hidden, *positions, *order};
+  const int steps = proposals ? proposals_ : 1;
+  ::executorch::extension::TensorPtr selector;
+  if (selector_top_k_) {
+    selector = make_tensor_ptr({steps}, std::vector<int64_t>(steps));
+    inputs.emplace_back(*selector);
+  }
+  auto result = target_->module().execute(method, inputs);
+  if (!result.ok() || result->size() != (selector_top_k_ ? 2 : 1) ||
+      !result->at(0).isTensor()) {
     return false;
   }
   ++stats_.draft_forwards;
   stats_.static_draft_forwards += use_static;
-  const auto logits = result->at(0).toTensor();
-  if (logits.dim() < 2 || logits.scalar_type() != aten::ScalarType::Float ||
-      !dense(logits) ||
-      logits.numel() != static_cast<std::int64_t>(q) * target_->vocab_size() ||
-      logits.size(logits.dim() - 1) != target_->vocab_size()) {
-    return false;
-  }
-  std::optional<std::vector<Token>> picked;
-  if (proposals) {
-    picked = target_->argmax_rows(logits, q);
-    if (!picked) {
+  const auto first = result->at(0).toTensor();
+  std::vector<Token> picked;
+  if (selector_top_k_) {
+    if (!result->at(1).isTensor()) {
       return false;
     }
+    const auto scores = result->at(1).toTensor();
+    const int k = selector_top_k_;
+    if (!dense(first) || first.scalar_type() != aten::ScalarType::Long ||
+        first.dim() != 3 || first.size(0) != static_cast<int>(owners.size()) ||
+        first.size(1) != steps || first.size(2) != k || !dense(scores) ||
+        scores.scalar_type() != aten::ScalarType::Float || scores.dim() != 4 ||
+        scores.size(0) != first.size(0) || scores.size(1) != steps ||
+        scores.size(2) != k || scores.size(3) != k) {
+      return false;
+    }
+    if (proposals) {
+      if (first.device_type() != aten::DeviceType::CUDA ||
+          scores.device_type() != aten::DeviceType::CUDA) {
+        return false;
+      }
+      auto sampled =
+          target_->module().execute(df::kDFlash2Sample, {first, scores});
+      if (!sampled.ok() || sampled->size() != 1 || !sampled->at(0).isTensor()) {
+        return false;
+      }
+      const auto ids = sampled->at(0).toTensor();
+      if (!dense(ids) || ids.scalar_type() != aten::ScalarType::Long ||
+          ids.dim() != 2 || ids.size(0) != first.size(0) ||
+          ids.size(1) != steps) {
+        return false;
+      }
+      picked.resize(ids.numel());
+      if (!copy_host(picked.data(), ids, ids.nbytes()) ||
+          std::any_of(picked.begin(), picked.end(), [this](Token id) {
+            return id >= static_cast<Token>(target_->vocab_size());
+          })) {
+        return false;
+      }
+    }
+  } else {
+    if (first.dim() < 2 || first.scalar_type() != aten::ScalarType::Float ||
+        !dense(first) ||
+        first.numel() != static_cast<std::int64_t>(q) * target_->vocab_size() ||
+        first.size(first.dim() - 1) != target_->vocab_size()) {
+      return false;
+    }
+    if (proposals) {
+      auto rows = target_->argmax_rows(first, q);
+      if (!rows) {
+        return false;
+      }
+      picked = std::move(*rows);
+    }
+  }
+  if (proposals) {
     proposals->clear();
   }
   for (std::size_t i = 0; i < owners.size(); ++i) {
@@ -1240,11 +1325,9 @@ bool MuseGlimmerCudaDFlashExecutor::draft(
         state.hidden.begin() +
             static_cast<std::size_t>(plan->counts[i]) * row_bytes_);
     if (proposals) {
-      std::vector<Token> prefix;
-      for (int j = 1; j <= proposals_; ++j) {
-        prefix.push_back((*picked)[i * block_ + j]);
-      }
-      proposals->push_back(std::move(prefix));
+      const auto offset = selector_top_k_ ? i * steps : i * block_ + 1;
+      proposals->emplace_back(
+          picked.begin() + offset, picked.begin() + offset + proposals_);
     }
   }
   stats_.warmed_context_tokens += c;

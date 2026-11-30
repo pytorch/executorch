@@ -518,19 +518,6 @@ class DFlash2CheckpointTest(TestCase):
         )
         self.assertEqual(DFlashConfig.from_gguf_metadata({}).selector_top_k, 0)
 
-    def test_cuda_packed_rejects_dflash2_before_transform(self):
-        from executorch.examples.models.muse_glimmer.export.export_dflash import (
-            prepare_cuda_packed_draft,
-        )
-
-        draft = SimpleNamespace(
-            config=SimpleNamespace(selector_top_k=4, conv_kernel_size=2)
-        )
-        with self.assertRaisesRegex(ValueError, "DFlash2 currently requires"):
-            prepare_cuda_packed_draft(
-                None, None, draft, max_step_tokens=16, max_cells=128, max_owners=2
-            )
-
     def test_invalid_gguf_rejects_before_target_weights(self):
         from executorch.examples.models.muse_glimmer.export.export_dflash import (
             export_dflash,
@@ -584,7 +571,7 @@ class DFlash2CheckpointTest(TestCase):
             writer.write_kv_data_to_file()
             writer.write_tensors_to_file()
             writer.close()
-            for backend, offgraph in (("mlx", False), ("cuda", False), ("cuda", True)):
+            for backend, offgraph in (("mlx", False), ("cuda", False)):
                 with (
                     self.subTest(backend=backend, offgraph=offgraph),
                     patch(

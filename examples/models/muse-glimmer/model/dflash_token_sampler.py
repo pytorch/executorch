@@ -6,7 +6,7 @@
 
 """Exportable DFlash sampling.
 
-The two modules below are exported as CUDA DFlash methods so draft sampling,
+These modules are exported as CUDA DFlash methods so draft sampling,
 speculative verification, and correction sampling run on the device. They
 mirror the host sampler in ``runtime/engine/sampling.h``: stable top-k,
 top-p over the sorted distribution, inverse-CDF sampling in original token
@@ -271,6 +271,16 @@ def verify_owners_greedy(
     accepted = greedy[:, :-1] == candidates[:, 1:]
     count = torch.cumprod(accepted.to(torch.int64), dim=1).sum(dim=1)
     return torch.stack([count, greedy.gather(1, count.unsqueeze(1)).squeeze(1)], 1)
+
+
+class DFlash2ArgmaxSampler(nn.Module):
+    """Greedy proposal sampling from a DFlash2 conditional candidate table."""
+
+    def forward(
+        self, candidate_ids: torch.Tensor, scores: torch.Tensor
+    ) -> torch.Tensor:
+        """Return one token per owner and proposal, starting from the anchor."""
+        return torch.ops.triton.dflash2_sample_argmax(candidate_ids, scores)
 
 
 class DFlashOwnerVerifier(nn.Module):

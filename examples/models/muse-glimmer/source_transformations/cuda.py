@@ -365,7 +365,7 @@ def dflash_cuda_source_transformations(model: nn.Module) -> None:
         model: ``DFlashDraftModel`` instance to transform in place.
     """
     if model.config.selector_top_k or model.config.conv_kernel_size:
-        raise ValueError("CUDA DFlash2 export is unsupported")
+        raise ValueError("CUDA DFlash2 requires off-graph KV cache")
     block_size = model.config.block_size
     n_swapped = 0
     for layer in model.layers:
@@ -410,8 +410,11 @@ def _packed_dflash_attention_forward(self, x, target_hidden, positions, kv_order
 
 
 def _packed_dflash_layer_forward(self, x, ctx, positions, kv_order):
-    x = x + self.self_attn(self.input_layernorm(x), ctx, positions, kv_order)
-    return x + self.mlp(self.post_attention_layernorm(x))
+    # Convolve within each owner's block, packing only the attention queries.
+    h, coefficients = self.prepare_attention(x)
+    h = self.self_attn(h.reshape(1, -1, h.shape[-1]), ctx, positions, kv_order)
+    x = x + self.finish_attention(h.reshape_as(x), coefficients)
+    return x + self.feed_forward(x)
 
 
 def _packed_dflash_model_forward(
@@ -421,13 +424,98 @@ def _packed_dflash_model_forward(
     x = noise_embedding
     for layer in self.layers:
         x = layer(x, ctx, positions, kv_order)
-    return self.norm(x)
+    return self.norm(x).reshape(1, -1, x.shape[-1])
+
+
+@triton.jit
+def _dflash2_sample_argmax_kernel(
+    ids, scores, output, steps, K: tl.constexpr, BLOCK: tl.constexpr
+):
+    owner = tl.program_id(0)
+    lanes = tl.arange(0, BLOCK)
+    previous = 0
+    for step in range(steps):
+        row = owner * steps + step
+        values = tl.load(
+            scores + (row * K + previous) * K + lanes,
+            mask=lanes < K,
+            other=-float("inf"),
+        )
+        valid = (
+            tl.sum(
+                ((lanes < K) & ~(tl.abs(values) < float("inf"))).to(tl.int32), axis=0
+            )
+            == 0
+        )
+        previous = tl.where(valid, tl.argmax(values, axis=0, tie_break_left=True), 0)
+        token = tl.load(ids + row * K + previous)
+        tl.store(output + row, tl.where(valid, token, -1))
+
+
+@triton_op("triton::dflash2_sample_argmax", mutates_args={})
+def dflash2_sample_argmax(ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
+    """Walk each owner's conditional candidate rows; only token IDs leave the GPU."""
+    if (
+        ids.ndim != 3
+        or scores.ndim != 4
+        or ids.dtype != torch.long
+        or scores.dtype != torch.float32
+    ):
+        raise ValueError(
+            "expected int64 IDs [owners, steps, K] and float scores [owners, steps, K, K]"
+        )
+    owners, steps, k = ids.shape
+    torch._check(k > 0)
+    for i, size in enumerate((owners, steps, k, k)):
+        torch._check(scores.shape[i] == size)
+    if ids.device != scores.device:
+        raise ValueError("DFlash2 IDs and scores must share a device")
+    output = ids.new_empty((owners, steps))
+    wrap_triton(_dflash2_sample_argmax_kernel)[(owners,)](
+        ids.contiguous(),
+        scores.contiguous(),
+        output,
+        steps,
+        K=k,
+        BLOCK=triton.next_power_of_2(k),
+        num_warps=1,
+    )
+    return output
+
+
+@dflash2_sample_argmax.register_fake
+def _dflash2_sample_argmax_fake(ids, scores):
+    return ids.new_empty(ids.shape[:2])
+
+
+def dflash2_top_candidates(logits, k):
+    """Compute vocabulary-wide top-k with CUDA's single-block top-k kernels."""
+    # The CUDA replacement for aten.topk handles at most 4096 columns.
+    tile = 4096
+    vocab = logits.shape[-1]
+    if vocab <= tile:
+        return torch.topk(logits, k, dim=-1)
+    chunks, tail = divmod(vocab, tile)
+    if chunks * k + min(tail, k) > tile or k > tile:
+        values, ids = torch.sort(logits, dim=-1, descending=True, stable=True)
+        return values[..., :k].contiguous(), ids[..., :k].contiguous()
+
+    # A global winner is in its own tile's top k. Rank the real tail separately
+    # so even tied minima cannot select an index beyond the vocabulary.
+    boundary = chunks * tile
+    values, ids = torch.topk(logits[..., :boundary].unflatten(-1, (chunks, tile)), k)
+    offsets = torch.arange(chunks, device=logits.device)[:, None] * tile
+    values, ids = values.flatten(-2), (ids + offsets).flatten(-2)
+    if tail:
+        last, local = torch.topk(logits[..., boundary:], min(k, tail))
+        values = torch.cat((values, last), dim=-1)
+        ids = torch.cat((ids, local + boundary), dim=-1)
+    unary, selected = torch.topk(values, k)
+    return unary, ids.gather(-1, selected)
 
 
 def enable_dflash_offgraph_kv_cache(model: nn.Module, max_write: int) -> str:
-    """Packed cell-cache draft, with block-only queries and real context K/V."""
-    if model.config.selector_top_k or model.config.conv_kernel_size:
-        raise ValueError("CUDA DFlash2 export is unsupported")
+    """Packed off-graph draft, with block-only queries and real context K/V."""
     layers = []
     for i, layer in enumerate(model.layers):
         attn = layer.self_attn

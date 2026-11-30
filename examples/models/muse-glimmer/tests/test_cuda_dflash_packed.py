@@ -170,6 +170,110 @@ class PackedDraftMathTest(unittest.TestCase):
             torch.testing.assert_close(cache.calls[-1][1][:, 0], pos[order])
             self.assertEqual(tuple(actual.shape), (1, 8, target.config.vocab_size))
 
+    def test_dflash2_candidate_scores_match_independent_owners(self):
+        """Check the packed convolution, projection and selector against separate requests."""
+        target, original = models()
+        config = replace(
+            original.config,
+            conv_kernel_size=2,
+            conv_group_size=8,
+            selector_rank=8,
+            selector_top_k=4,
+            output_multiplier=0.5,
+            final_logit_softcapping=3.0,
+        )
+        target = target.float()
+        target.activation_dtype = torch.float32
+        draft = DFlashDraftModel(config, max_context_length=64).eval()
+        reference = MuseGlimmerWithDFlash(
+            target, copy.deepcopy(draft), target.config, config
+        )
+        enable_dflash_offgraph_kv_cache(draft, 32)
+        packed = MuseGlimmerWithDFlash(target, draft, target.config, config)
+        key = "packed-dflash2-parity"
+        REGISTRY.install(key, PackedOracleCache([2, 1], 4))
+        self.addCleanup(REGISTRY.uninstall, key)
+        tokens = torch.tensor([[11, 0, 0, 0], [22, 0, 0, 0]])
+        hidden = torch.randn(1, 3, 64)
+        selector = torch.tensor([1, 2])
+        with torch.no_grad(), REGISTRY.active(key):
+            ids, scores = packed.draft_forward_packed(
+                tokens,
+                hidden,
+                torch.tensor([0, 1, 0, 2, 3, 4, 5, 1, 2, 3, 4]),
+                torch.tensor([0, 1, 3, 4, 5, 6, 2, 7, 8, 9, 10]),
+                selector,
+            )
+            for owner, ctx in enumerate((hidden[:, :2], hidden[:, 2:])):
+                expected_ids, expected_scores = reference.draft_forward(
+                    tokens[owner : owner + 1],
+                    ctx,
+                    torch.tensor([0]),
+                    proposal_rows=selector,
+                )
+                torch.testing.assert_close(ids[owner : owner + 1], expected_ids)
+                torch.testing.assert_close(
+                    scores[owner : owner + 1], expected_scores, atol=2e-5, rtol=2e-5
+                )
+
+    def test_dflash2_tiled_topk(self):
+        """Compare exact winners across tile boundaries and the full-sort fallback."""
+        from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
+            dflash2_top_candidates,
+        )
+
+        for vocab, k in ((64, 16), (4099, 16), (202048, 16), (202048, 128)):
+            # Unique scores identify the exact tokens, including a winner in the tail.
+            logits = torch.randperm(vocab).float()[None, None]
+            logits[..., -1] = vocab
+            result = dflash2_top_candidates(logits, k)
+            torch.testing.assert_close(result, torch.topk(logits, k))
+        logits = torch.full((2, 4099), -float("inf"))
+        _, ids = dflash2_top_candidates(logits, 16)
+        for row in ids:
+            self.assertEqual(row.unique().numel(), 16)
+            self.assertTrue(((0 <= row) & (row < 4099)).all())
+
+    def test_dflash2_export_contract(self):
+        """Exercise dynamic owner and prefix sizes with the exported draft."""
+        target, original = models()
+        config = replace(
+            original.config,
+            conv_kernel_size=2,
+            conv_group_size=8,
+            selector_rank=8,
+            selector_top_k=4,
+        )
+        draft = (
+            DFlashDraftModel(config, max_context_length=64).to(torch.bfloat16).eval()
+        )
+        programs, _, metadata = prepare_cuda_packed_draft(
+            target,
+            target.config,
+            draft,
+            max_step_tokens=16,
+            max_cells=64,
+            max_owners=2,
+        )
+        self.assertEqual(metadata["get_dflash_selector_top_k"], 4)
+        call = programs["draft_forward"].module()
+        key = "packed-dflash2-contract"
+        for owners, steps in ((1, 1), (2, 2), (1, 3)):
+            REGISTRY.install(key, PackedOracleCache([0] * owners, 4))
+            try:
+                with torch.no_grad(), REGISTRY.active(key):
+                    ids, scores = call(
+                        torch.zeros(owners, 4, dtype=torch.long),
+                        torch.empty(1, 0, 64, dtype=torch.bfloat16),
+                        torch.arange(4).repeat(owners),
+                        torch.arange(4 * owners),
+                        torch.arange(steps),
+                    )
+                self.assertEqual(ids.shape, (owners, steps, 4))
+                self.assertEqual(scores.shape, (owners, steps, 4, 4))
+            finally:
+                REGISTRY.uninstall(key)
+
     def test_taps_keep_every_row_and_selected_logits_match(self):
         target, _ = models()
         ordinary = copy.deepcopy(target)
@@ -219,7 +323,8 @@ class PackedDraftMathTest(unittest.TestCase):
             self.assertFalse(hasattr(target, "_dflash_target_layer_ids"))
             self.assertTrue(hasattr(draft.layers[0].self_attn, "kv_cache"))
 
-    def test_dflash2_rejects_before_cuda_transform(self):
+    def test_dflash2_rejects_legacy_in_graph_transform(self):
+        """Keep in-graph CUDA exports from dropping DFlash2 layers."""
         _, original = models(block=4)
         config = replace(
             original.config,
@@ -228,19 +333,13 @@ class PackedDraftMathTest(unittest.TestCase):
             selector_rank=4,
             selector_top_k=3,
         )
-        for transform in (
-            dflash_cuda_source_transformations,
-            lambda model: enable_dflash_offgraph_kv_cache(model, 32),
-        ):
-            draft = DFlashDraftModel(config).eval()
-            layer_forward = draft.layers[0].forward.__func__
-            attention = draft.layers[0].self_attn
-            with self.subTest(transform=transform), self.assertRaisesRegex(
-                ValueError, "CUDA DFlash2 export is unsupported"
-            ):
-                transform(draft)
-            self.assertIs(draft.layers[0].forward.__func__, layer_forward)
-            self.assertIs(draft.layers[0].self_attn, attention)
+        draft = DFlashDraftModel(config).eval()
+        layer_forward = draft.layers[0].forward.__func__
+        attention = draft.layers[0].self_attn
+        with self.assertRaisesRegex(ValueError, "DFlash2 requires off-graph KV cache"):
+            dflash_cuda_source_transformations(draft)
+        self.assertIs(draft.layers[0].forward.__func__, layer_forward)
+        self.assertIs(draft.layers[0].self_attn, attention)
 
     def test_single_owner_export_and_malformed_width(self):
         target, draft = models(block=16)
@@ -319,6 +418,31 @@ class PackedDraftMathTest(unittest.TestCase):
 
 
 class PackedDraftCudaTest(unittest.TestCase):
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_dflash2_gpu_sampler_walks_the_chosen_predecessor(self):
+        """Check chained argmax, ties and invalid scores against a scalar walk."""
+        from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
+            dflash2_sample_argmax,
+        )
+
+        for owners, steps, k in ((1, 1, 3), (2, 7, 16), (4, 15, 16)):
+            generator = torch.Generator().manual_seed(123)
+            ids = torch.randint(200048, (owners, steps, k), generator=generator)
+            scores = torch.randn(owners, steps, k, k, generator=generator)
+            scores[:, 0, 0] = 0  # Ties choose the first candidate.
+            expected = torch.empty(owners, steps, dtype=torch.long)
+            for owner in range(owners):
+                previous = 0
+                for step in range(steps):
+                    previous = scores[owner, step, previous].argmax().item()
+                    expected[owner, step] = ids[owner, step, previous]
+            actual = dflash2_sample_argmax(ids.cuda(), scores.cuda())
+            torch.testing.assert_close(actual.cpu(), expected)
+        scores[0, 0, 0, 0] = float("nan")
+        self.assertEqual(
+            dflash2_sample_argmax(ids.cuda(), scores.cuda())[0, 0].item(), -1
+        )
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_exported_lowered_model_numerics_all_owner_counts(self):
         from executorch.backends.cuda.passes.lower_offgraph_kv import (

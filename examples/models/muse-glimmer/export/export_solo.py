@@ -634,6 +634,7 @@ def export_cuda_batching(  # noqa: C901
                 config.vocab_size,
                 max_draft_owners,
                 draft_metadata["get_block_size"],
+                draft_metadata.get("get_dflash_selector_top_k", 0),
             )
             print(f"Exporting {', '.join(verifiers)}...")
             programs.update(verifiers)

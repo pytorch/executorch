@@ -1,4 +1,6 @@
-# Muse Glimmer MLX DFlash tests
+# Muse Glimmer DFlash tests
+
+## MLX
 
 The native suite loads serialized PTEs through `MuseGlimmerMLXExecutor::create`.
 Controlled fixtures use small hidden dimensions and a 200,096-token vocabulary;
@@ -36,3 +38,23 @@ including sliding-window boundaries. Native sampling checks target-only,
 original DFlash, and DFlash2 at temperature 0.8 with top-k/top-p filtering;
 a separate temperature control detects ignored settings. The MLX CI job runs
 these fixtures; backend cache and primitive suites cover window semantics and TF32.
+
+## CUDA off-graph batching
+
+The CUDA CI job exports the original tiny fixture and a DFlash2 fixture with
+the same synthetic Q4_K/Q6_K GGUF used by the MLX tests. From the checkout:
+
+```sh
+export ET_MUSE_DFLASH_TINY_DIR=/tmp/muse-glimmer-dflash
+export ET_MUSE_DFLASH2_TINY_DIR=/tmp/muse-glimmer-dflash2
+python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py --output-dir "$ET_MUSE_DFLASH_TINY_DIR"
+python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py --dflash2 --output-dir "$ET_MUSE_DFLASH2_TINY_DIR"
+ctest --test-dir cmake-out/examples/models/muse-glimmer-batching -R '^muse_glimmer_cuda_dflash$' --output-on-failure --no-tests=error
+```
+
+CUDA loads the quantized DFlash2 export through the production backend factory
+and compares two sessions' greedy continuations with target-only execution across
+a sliding-window boundary. A second fixture in `controlled/` forces one session
+to accept all three proposals and the other to accept one. The native test checks
+the emitted tokens and committed cache positions, then reverses the packed order
+and checks the next round.
