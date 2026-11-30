@@ -14,6 +14,7 @@ from executorch.backends.arm._passes.arm_pass_utils import (
     POW_LOG_POSITIVE_LOWER_BOUND_META,
 )
 from executorch.backends.arm._passes.quant_args import QuantArgs
+from executorch.backends.arm._passes.tosa_lowering_utils import create_rescale_node
 from executorch.backends.transforms.utils import create_constant_placeholder
 
 from executorch.exir import ExportedProgram
@@ -61,11 +62,13 @@ class TableOps:
         exir_ops.edge.aten.acos.default: torch.acos,
         exir_ops.edge.aten.tan.default: torch.tan,
         exir_ops.edge.aten.silu.default: torch.nn.functional.silu,
+        exir_ops.edge.aten.mish.default: torch.nn.functional.mish,
         exir_ops.edge.aten.round.default: torch.round,
     }
 
     # Targets that must be treated explicitly
     special_table_ops: Set[EdgeOpOverload] = {
+        exir_ops.edge.aten.softplus.default,
         exir_ops.edge.aten.pow.Tensor_Scalar,
         exir_ops.edge.aten.gelu.default,
         exir_ops.edge.aten.elu.default,
@@ -87,6 +90,26 @@ class TableOps:
             return self.unary_table_ops[target]
         elif target in self.special_table_ops:
             match target:
+                case exir_ops.edge.aten.softplus.default:
+                    beta = cast(
+                        float,
+                        (
+                            node.args[1]
+                            if len(node.args) > 1
+                            else node.kwargs.get("beta", 1)
+                        ),
+                    )
+                    threshold = cast(
+                        float,
+                        (
+                            node.args[2]
+                            if len(node.args) > 2
+                            else node.kwargs.get("threshold", 20)
+                        ),
+                    )
+                    return lambda x: torch.nn.functional.softplus(
+                        x, beta=beta, threshold=threshold
+                    ).flatten()
                 case exir_ops.edge.aten.pow.Tensor_Scalar:
                     # Exponent is a constant. Embed it into a lambda.
                     exp = cast(int, node.args[1])
@@ -384,13 +407,15 @@ class InsertTableOpsPass(ArmPass):
                     op_target=exir_ops.backend.tosa.TABLE.default,
                     args=(node.args[0], const_table_node),
                 )
+                table_op_node.meta["val"] = exir_ops.backend.tosa.TABLE.default(
+                    node.args[0].meta["val"], const_table_node.meta["val"]
+                )
                 output_node = table_op_node
 
                 if lshift != 0:
                     scale = 2.0**lshift
-                    rescale_node = create_node(
+                    rescale_node = create_rescale_node(
                         graph=graph_module.graph,
-                        op_target=exir_ops.backend.tosa.RESCALE.default,
                         args=(table_op_node, output_qparams[0].dtype, [scale], 0, 0),
                     )
                     output_node = rescale_node

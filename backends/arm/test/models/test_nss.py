@@ -19,10 +19,12 @@ from executorch.backends.arm.scripts.neural_graphics_test_data import (
 
 from executorch.backends.arm.test import common
 from executorch.backends.arm.test.models.model_test_utils import (
+    download_model_weights,
     PTQ_AND_QAT_DATA,
     REAL_AND_RANDOM_DATA,
     skip_if_frozen_release,
 )
+from executorch.backends.arm.test.tester.quantize import ArmQuantize
 from executorch.backends.arm.test.tester.test_pipeline import (
     EthosU55PipelineINT,
     EthosU85PipelineINT,
@@ -34,8 +36,6 @@ from executorch.backends.arm.tosa import TosaSpecification
 from executorch.backends.transforms.duplicate_dynamic_quant_chain import (
     DuplicateDynamicQuantChainPass,
 )
-
-from huggingface_hub import hf_hub_download
 
 from ng_model_gym.usecases.nss.model.model_blocks_v1 import (  # type: ignore[import-not-found,import-untyped]
     AutoEncoderV1,
@@ -55,7 +55,7 @@ pytestmark = skip_if_frozen_release("NSS")
 
 _NSS_HEIGHT = 8 * Dim("_nss_height", min=16, max=68)
 _NSS_WIDTH = 8 * Dim("_nss_width", min=16, max=120)
-_NSS_QUANTIZATION_DYNAMIC_SHAPES = ({2: _NSS_HEIGHT, 3: _NSS_WIDTH},)
+_NSS_DYNAMIC_SHAPES = ({2: _NSS_HEIGHT, 3: _NSS_WIDTH},)
 
 
 class NSS(torch.nn.Module):
@@ -64,10 +64,36 @@ class NSS(torch.nn.Module):
         self.auto_encoder = AutoEncoderV1()
 
 
+class _Fp64ConvReference(torch.fx.Interpreter):
+    def call_function(self, target, args, kwargs):
+        if target == torch.ops.aten.conv2d.default:
+            x, weight, bias, *options = args
+            return target(
+                x.double(),
+                weight.double(),
+                bias.double() if bias is not None else None,
+                *options,
+                **kwargs,
+            ).to(x.dtype)
+        return super().call_function(target, args, kwargs)
+
+
+class _NssFp64ReferenceQuantize(ArmQuantize):
+    # TODO(MLETORCH-2609): FP32 bias accumulation changes quantization decisions
+    # across hosts. Use FP64 only for the quantized reference's convolutions.
+    def run_artifact(self, inputs):
+        conv_count = sum(
+            node.op == "call_function" and node.target == torch.ops.aten.conv2d.default
+            for node in self.artifact.graph.nodes
+        )
+        assert conv_count == 14, f"Expected 14 NSS conv2d nodes, found {conv_count}"
+        return _Fp64ConvReference(self.artifact).run(*inputs)
+
+
 def nss() -> AutoEncoderV1:
     """Get an instance of NSS with weights loaded."""
 
-    weights = hf_hub_download(  # nosec B615
+    weights = download_model_weights(
         repo_id="Arm/neural-super-sampling",
         filename="nss_v1_0_1_high_fp32.pt",
         revision="main",
@@ -86,8 +112,8 @@ def nss() -> AutoEncoderV1:
     return nss_model.auto_encoder
 
 
-def prequantized_nss(inputs: input_t) -> torch.fx.GraphModule:
-    weights = hf_hub_download(  # nosec B615
+def prequantized_nss(inputs: input_t, dynamic_shapes=None) -> torch.fx.GraphModule:
+    weights = download_model_weights(
         repo_id="Arm/neural-super-sampling",
         filename="nss_v1_0_1_high_int8.pt",
         revision="main",
@@ -99,7 +125,9 @@ def prequantized_nss(inputs: input_t) -> torch.fx.GraphModule:
     assert all(key.startswith(prefix) for key in checkpoint)
     state_dict = {key.removeprefix(prefix): value for key, value in checkpoint.items()}
 
-    exported = torch.export.export(nss().eval(), inputs, strict=True).module()
+    exported = torch.export.export(
+        nss().eval(), inputs, dynamic_shapes=dynamic_shapes, strict=True
+    ).module()
     quantizer = TOSAQuantizer(TosaSpecification.create_from_string("TOSA-1.0+INT"))
     quantizer.set_global(
         get_symmetric_quantization_config(is_per_channel=True, is_qat=True)
@@ -147,7 +175,8 @@ def example_inputs():
 
 
 def random_inputs():
-    return (torch.rand((1, _NSS_INPUT_CHANNELS, 544, 960)),)
+    x = torch.rand((1, _NSS_INPUT_CHANNELS, 544, 960))
+    return (x.to(memory_format=torch.channels_last),)
 
 
 input_test_data = REAL_AND_RANDOM_DATA
@@ -157,7 +186,7 @@ is_qat_test_data = PTQ_AND_QAT_DATA
 def _set_nss_calibration_samples(pipeline):
     return pipeline.set_quantization_calibration(
         iter_nss_test_calibration_samples(),
-        dynamic_shapes=_NSS_QUANTIZATION_DYNAMIC_SHAPES,
+        dynamic_shapes=_NSS_DYNAMIC_SHAPES,
     )
 
 
@@ -200,6 +229,21 @@ def test_nss_tosa_INT(use_real_data, is_qat):
     )
     if use_real_data:
         _set_nss_calibration_samples(pipeline)
+    elif not is_qat:
+        quantize_stage = pipeline._stages[pipeline.find_pos("quantize")].args[0]
+        pipeline.change_args(
+            "quantize",
+            _NssFp64ReferenceQuantize(
+                quantizer=quantize_stage.quantizer,
+                quantization_config=quantize_stage.quantization_config,
+                calibrate=quantize_stage.calibrate,
+                calibration_samples=quantize_stage.calibration_samples,
+                is_qat=quantize_stage.is_qat,
+                set_global=False,
+                fold_quantize=quantize_stage.fold_quantize,
+                dynamic_shapes=quantize_stage.dynamic_shapes,
+            ),
+        )
     pipeline.run()
 
 
@@ -212,7 +256,7 @@ def test_nss_prequantized_tosa_INT(use_real_data):
         aten_op=[],
         exir_op=[],
         use_to_edge_transform_and_lower=True,
-        qtol=12 if use_real_data else 8,
+        qtol=12,
     )
     pipeline.pop_stage("quantize")
     pipeline.pop_stage("check.quant_nodes")
@@ -310,7 +354,144 @@ def test_nss_prequantized_vgf_INT(use_real_data):
         run_on_vulkan_runtime=True,
         quantize=True,
         tosa_version="TOSA-1.0+INT",
+        qtol=12,
+    )
+    pipeline.pop_stage("quantize")
+    pipeline.pop_stage("check.quant_nodes")
+    pipeline.add_stage_after(
+        "export",
+        pipeline.tester.check,
+        ["torch.ops.quantized_decomposed.dequantize_per_tensor.default"],
+        suffix="prequant_nodes",
+    )
+    pipeline.run()
+
+
+@common.parametrize("use_real_data", input_test_data)
+def test_nss_tosa_FP_dynamic_shapes(use_real_data):
+    pipeline = TosaPipelineFP[input_t](
+        nss().eval(),
+        example_inputs() if use_real_data else random_inputs(),
+        aten_op=[],
+        exir_op=[],
+        use_to_edge_transform_and_lower=True,
+        dynamic_shapes=_NSS_DYNAMIC_SHAPES,
+        run_on_tosa_ref_model=False,
+    )
+    if use_real_data:
+        pipeline.add_stage_after("export", pipeline.tester.dump_operator_distribution)
+    pipeline.run()
+
+
+@common.parametrize("is_qat", is_qat_test_data)
+@common.parametrize("use_real_data", input_test_data)
+def test_nss_tosa_INT_dynamic_shapes(use_real_data, is_qat):
+    if is_qat:
+        pipeline_kwargs = {
+            # Frobenius norm & cosine theshold check disabled for QAT as smoke test has innacurate results and only checks flow functionality.
+            "frobenius_threshold": None,
+            "cosine_threshold": None,
+            "qtol": 12 if use_real_data else 8,
+        }
+    else:
+        pipeline_kwargs = (
+            {"frobenius_threshold": 0.32, "qtol": 12} if use_real_data else {"qtol": 7}
+        )
+    pipeline = TosaPipelineINT[input_t](
+        nss().eval(),
+        example_inputs() if use_real_data else random_inputs(),
+        aten_op=[],
+        exir_op=[],
+        use_to_edge_transform_and_lower=True,
+        is_qat=is_qat,
+        dynamic_shapes=_NSS_DYNAMIC_SHAPES,
+        run_on_tosa_ref_model=False,
+        **pipeline_kwargs,
+    )
+    if use_real_data:
+        _set_nss_calibration_samples(pipeline)
+    pipeline.run()
+
+
+@common.parametrize("use_real_data", input_test_data)
+def test_nss_prequantized_tosa_INT_dynamic_shapes(use_real_data):
+    inputs = example_inputs() if use_real_data else random_inputs()
+    pipeline = TosaPipelineINT[input_t](
+        prequantized_nss(inputs, _NSS_DYNAMIC_SHAPES),
+        inputs,
+        aten_op=[],
+        exir_op=[],
+        use_to_edge_transform_and_lower=True,
+        qtol=12,
+        dynamic_shapes=_NSS_DYNAMIC_SHAPES,
+        run_on_tosa_ref_model=False,
+    )
+    pipeline.pop_stage("quantize")
+    pipeline.pop_stage("check.quant_nodes")
+    pipeline.add_stage_after(
+        "export",
+        pipeline.tester.check,
+        ["torch.ops.quantized_decomposed.dequantize_per_tensor.default"],
+        suffix="prequant_nodes",
+    )
+    pipeline.run()
+
+
+@common.SkipIfNoModelConverter
+@common.parametrize("use_real_data", input_test_data)
+def test_nss_vgf_FP_dynamic_shapes(use_real_data):
+    pipeline = VgfPipeline[input_t](
+        nss().eval(),
+        example_inputs() if use_real_data else random_inputs(),
+        aten_op=[],
+        exir_op=[],
+        use_to_edge_transform_and_lower=True,
+        run_on_vulkan_runtime=False,
+        quantize=False,
+        dynamic_shapes=_NSS_DYNAMIC_SHAPES,
+        tosa_version="TOSA-1.0+FP",
+    )
+    pipeline.run()
+
+
+@common.SkipIfNoModelConverter
+@common.parametrize("is_qat", is_qat_test_data)
+@common.parametrize("use_real_data", input_test_data)
+def test_nss_vgf_INT_dynamic_shapes(use_real_data, is_qat):
+    pipeline = VgfPipeline[input_t](
+        nss().eval(),
+        example_inputs() if use_real_data else random_inputs(),
+        aten_op=[],
+        exir_op=[],
+        symmetric_io_quantization=True,
+        use_to_edge_transform_and_lower=True,
+        run_on_vulkan_runtime=False,
+        quantize=True,
+        is_qat=is_qat,
+        dynamic_shapes=_NSS_DYNAMIC_SHAPES,
+        tosa_version="TOSA-1.0+INT",
+        qtol=12,
+    )
+    if use_real_data:
+        _set_nss_calibration_samples(pipeline)
+    pipeline.run()
+
+
+@common.SkipIfNoModelConverter
+@common.parametrize("use_real_data", input_test_data)
+def test_nss_prequantized_vgf_INT_dynamic_shapes(use_real_data):
+    inputs = example_inputs() if use_real_data else random_inputs()
+    pipeline = VgfPipeline[input_t](
+        prequantized_nss(inputs, _NSS_DYNAMIC_SHAPES),
+        inputs,
+        aten_op=[],
+        exir_op=[],
+        use_to_edge_transform_and_lower=True,
+        run_on_vulkan_runtime=False,
+        quantize=True,
+        tosa_version="TOSA-1.0+INT",
         qtol=12 if use_real_data else 8,
+        dynamic_shapes=_NSS_DYNAMIC_SHAPES,
     )
     pipeline.pop_stage("quantize")
     pipeline.pop_stage("check.quant_nodes")

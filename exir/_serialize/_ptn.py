@@ -16,11 +16,17 @@ so renaming the package does not break it:
     program.ptg           native Program flatbuffer (file identifier "NPTG")
     program.safetensors   referenced constants, content-deduped (owners only)
     aliases.json          duplicate data_key -> owner key, only when duplicates exist
+    metadata.json         producer-defined name -> JSON scalar or list, when given
 
 Byte-identical *immutable* tensors (same dtype, shape, and content) are stored
 once: the first key owns the safetensors entry and the rest alias to it. An owner
 is always a real safetensors key and never appears in the alias map, so resolution
 is ``owner = aliases.get(key, key)``.
+
+Tensor data is laid out so a reader can map the package and use constants in
+place: the data section of program.safetensors starts 64-byte aligned in the
+file, padded through a zip extra field, and each tensor starts at a multiple of
+its element size.
 
 An alias means only "these keys had identical bytes at save time, so one copy was
 stored". It never asserts that two keys share runtime state, which is why mutable
@@ -31,6 +37,9 @@ format.
 Sits alongside the PTE and PTD serializers here because the format is independent
 of any backend: write_ptn treats the graph blob as opaque bytes. Its producer is
 ``exir.native.to_native``, whose NativeProgramManager.save calls it.
+
+Members carry fixed metadata (timestamp, permissions, host system) rather than the
+writer's clock, so equal inputs give byte-identical packages.
 
 The safetensors payload is written a tensor at a time, straight into the zip entry,
 so the writer never materializes the whole model as Python bytes. Owner tensors are
@@ -45,16 +54,34 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import zipfile
-from typing import IO
 
 import torch
 
 PTG_ENTRY = "program.ptg"
 SAFETENSORS_ENTRY = "program.safetensors"
 ALIASES_ENTRY = "aliases.json"
+METADATA_ENTRY = "metadata.json"
 _SAFETENSORS_METADATA_KEY = "__metadata__"
+
+# Tensor data starts on this boundary in the file, and each tensor is naturally
+# aligned within it, so a reader that maps the package can use constants in place.
+_DATA_ALIGNMENT = 64
+# Zip extra-field id for padding, as used by Android's zipalign: a u16 alignment
+# followed by zeros.
+_ALIGNMENT_EXTRA_ID = 0xD935
+# Fixed part of a zip local file header, and the zip64 extra field Python's
+# zipfile appends to it when force_zip64 is set.
+_LOCAL_HEADER_SIZE = 30
+_ZIP64_LOCAL_EXTRA_SIZE = 20
+
+# Every member's zip metadata: the earliest zip timestamp, owner read/write, and
+# Unix as the host system so the permissions are read as such.
+_ZIP_DATE_TIME = (1980, 1, 1, 0, 0, 0)
+_ZIP_EXTERNAL_ATTR = 0o600 << 16
+_ZIP_CREATE_SYSTEM = 3
 
 # safetensors dtype codes; mirrors safetensors.torch._TYPES inverted.
 _DTYPE_CODES: dict[torch.dtype, str] = {
@@ -196,30 +223,104 @@ def _dedup(
     return owners, aliases
 
 
-def _write_safetensors(stream: IO[bytes], owners: dict[str, torch.Tensor]) -> None:
-    """Emit the safetensors format: header length, JSON header, then tensor data.
+def _zip_entry(name: str) -> zipfile.ZipInfo:
+    """A stored member with fixed metadata, so equal inputs write equal bytes."""
+    info = zipfile.ZipInfo(name, _ZIP_DATE_TIME)
+    info.compress_type = zipfile.ZIP_STORED
+    info.external_attr = _ZIP_EXTERNAL_ATTR
+    info.create_system = _ZIP_CREATE_SYSTEM
+    return info
 
-    Offsets in the header are relative to the start of the data section, and the
-    header is space-padded so that section begins 8-byte aligned.
+
+def _safetensors_header(owners: dict[str, torch.Tensor]) -> tuple[bytes, list[str]]:
+    """Encode the safetensors length prefix and JSON header.
+
+    Returns the encoded bytes and the order to write tensor data in. Data is laid
+    out widest element first, so with the data section aligned every tensor starts
+    at a multiple of its element size without leaving holes, which safetensors
+    forbids. The header is space-padded so the data section begins
+    _DATA_ALIGNMENT-aligned relative to the start of the member.
     """
-    header: dict[str, object] = {}
+    order = sorted(owners, key=lambda key: -owners[key].element_size())
+    offsets: dict[str, tuple[int, int]] = {}
     offset = 0
-    for key, tensor in owners.items():
+    for key in order:
+        tensor = owners[key]
         size = tensor.numel() * tensor.element_size()
-        header[key] = {
-            "dtype": _DTYPE_CODES[tensor.dtype],
-            "shape": list(tensor.shape),
-            "data_offsets": [offset, offset + size],
-        }
+        offsets[key] = (offset, offset + size)
         offset += size
 
+    header = {
+        key: {
+            "dtype": _DTYPE_CODES[tensor.dtype],
+            "shape": list(tensor.shape),
+            "data_offsets": list(offsets[key]),
+        }
+        for key, tensor in owners.items()
+    }
     encoded = json.dumps(header, separators=(",", ":")).encode("utf-8")
-    encoded += b" " * ((8 - len(encoded) % 8) % 8)
+    encoded += b" " * ((-8 - len(encoded)) % _DATA_ALIGNMENT)
+    return len(encoded).to_bytes(8, "little") + encoded, order
 
-    stream.write(len(encoded).to_bytes(8, "little"))
-    stream.write(encoded)
-    for tensor in owners.values():
-        stream.write(_raw(tensor))
+
+def _write_safetensors(
+    pkg: zipfile.ZipFile,
+    owners: dict[str, torch.Tensor],
+    entry: str = SAFETENSORS_ENTRY,
+) -> None:
+    """Stream a safetensors member into `pkg` with its data section aligned."""
+    header, order = _safetensors_header(owners)
+    size = len(header) + sum(t.numel() * t.element_size() for t in owners.values())
+    zip64 = size > zipfile.ZIP64_LIMIT
+
+    zinfo = _zip_entry(entry)
+    local_header_size = (
+        _LOCAL_HEADER_SIZE
+        + len(entry.encode("utf-8"))
+        + (_ZIP64_LOCAL_EXTRA_SIZE if zip64 else 0)
+    )
+    assert pkg.fp is not None
+    # The padding field needs 6 bytes of its own: id, length and the u16.
+    data_start = pkg.fp.tell() + local_header_size + 6
+    padding = (-data_start) % _DATA_ALIGNMENT
+    zinfo.extra = (
+        _ALIGNMENT_EXTRA_ID.to_bytes(2, "little")
+        + (2 + padding).to_bytes(2, "little")
+        + _DATA_ALIGNMENT.to_bytes(2, "little")
+        + bytes(padding)
+    )
+
+    with pkg.open(zinfo, "w", force_zip64=zip64) as stream:
+        stream.write(header)
+        for key in order:
+            stream.write(_raw(owners[key]))
+
+
+MetadataValue = bool | int | float | str | list[bool | int | float | str]
+
+
+def _check_metadata(metadata: dict[str, MetadataValue], where: str) -> None:
+    """Names are non-empty strings; values are JSON scalars or flat lists of them.
+
+    Floats must be finite: JSON has no infinity or NaN.
+    """
+    if not isinstance(metadata, dict):
+        raise TypeError(f"{where}: metadata must be a dict.")
+
+    def check_scalar(name: str, value: object) -> None:
+        if not isinstance(value, (bool, int, float, str)):
+            raise TypeError(
+                f"{where}: metadata {name!r} holds a {type(value).__name__}; "
+                "values are bool, int, float, str, or a list of those."
+            )
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"{where}: metadata {name!r} holds a non-finite float.")
+
+    for name, value in metadata.items():
+        if not isinstance(name, str) or not name:
+            raise TypeError(f"{where}: metadata names must be non-empty strings.")
+        for item in value if isinstance(value, list) else [value]:
+            check_scalar(name, item)
 
 
 def write_ptn(
@@ -227,6 +328,7 @@ def write_ptn(
     ptg: bytes,
     constants: dict[str, torch.Tensor],
     mutable_keys: frozenset[str] = frozenset(),
+    metadata: dict[str, MetadataValue] | None = None,
 ) -> None:
     """Write a .ptn package, streaming the constants a tensor at a time.
 
@@ -239,15 +341,21 @@ def write_ptn(
             dedup, since equal bytes do not make two mutable buffers the same
             state. Passed in rather than derived here, so this stays independent of
             the graph format. Every mutable key must occur in ``constants``.
+        metadata: Producer-defined values a runtime reads by name, such as an
+            LLM's cache geometry; written as metadata.json when non-empty.
 
     Raises:
         KeyError: If a constant has a dtype safetensors cannot represent.
-        TypeError: If a data key is not a string or a value is not a tensor.
-        ValueError: If mutable-key policy is inconsistent or a data key is reserved.
+        TypeError: If a data key is not a string, a value is not a tensor, or
+            metadata is not a name -> scalar-or-list dict.
+        ValueError: If mutable-key policy is inconsistent, a data key is reserved,
+            or a metadata float is not finite.
     """
     # TODO: save atomically. This opens the destination directly, so a failure
     # part way through truncates an existing valid package. Write to a temporary
     # file beside the destination and os.replace it once complete.
+    metadata = metadata or {}
+    _check_metadata(metadata, "write_ptn")
     owners, aliases = _dedup(constants, mutable_keys)
     parent = os.path.dirname(path)
     if parent:
@@ -256,14 +364,34 @@ def write_ptn(
     # ZIP_STORED keeps entries byte-addressable; allowZip64 lifts the format's
     # 4GiB per-entry and total-size limits.
     with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED, allowZip64=True) as pkg:
-        pkg.writestr(PTG_ENTRY, ptg)
+        pkg.writestr(_zip_entry(PTG_ENTRY), ptg)
         if owners:
-            with pkg.open(SAFETENSORS_ENTRY, "w") as stream:
-                _write_safetensors(stream, owners)
+            _write_safetensors(pkg, owners)
             if aliases:
                 pkg.writestr(
-                    ALIASES_ENTRY, json.dumps(aliases, indent=2, sort_keys=True)
+                    _zip_entry(ALIASES_ENTRY),
+                    json.dumps(aliases, indent=2, sort_keys=True),
                 )
+        if metadata:
+            pkg.writestr(
+                METADATA_ENTRY,
+                json.dumps(metadata, indent=2, sort_keys=True, allow_nan=False),
+            )
+
+
+def read_metadata(path: str) -> dict[str, MetadataValue]:
+    """The package's metadata.json, or an empty dict when it has none.
+
+    Raises:
+        TypeError: If metadata.json is not a name -> scalar-or-list object.
+        ValueError: If metadata.json is not valid JSON.
+    """
+    with zipfile.ZipFile(path) as pkg:
+        if METADATA_ENTRY not in pkg.namelist():
+            return {}
+        metadata = json.loads(pkg.read(METADATA_ENTRY))
+    _check_metadata(metadata, "read_metadata")
+    return metadata
 
 
 def read_ptn(path: str) -> tuple[bytes, dict[str, torch.Tensor]]:
@@ -318,4 +446,12 @@ def read_ptn(path: str) -> tuple[bytes, dict[str, torch.Tensor]]:
     return ptg, constants
 
 
-__all__ = ["ALIASES_ENTRY", "PTG_ENTRY", "SAFETENSORS_ENTRY", "read_ptn", "write_ptn"]
+__all__ = [
+    "ALIASES_ENTRY",
+    "METADATA_ENTRY",
+    "PTG_ENTRY",
+    "SAFETENSORS_ENTRY",
+    "read_metadata",
+    "read_ptn",
+    "write_ptn",
+]

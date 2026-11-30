@@ -79,6 +79,7 @@ def define_common_targets():
             "//executorch/backends/native/runtime/deserialize:checked_math",
             "//executorch/backends/native/runtime/deserialize:deserialize_error",
             "//executorch/backends/native/runtime/deserialize:limits",
+            "//executorch/backends/native/runtime/graph:graph_utils",
         ],
         visibility = ["PUBLIC"],
     )
@@ -98,6 +99,29 @@ def define_common_targets():
             "//executorch/backends/native/runtime/graph:string_format",
         ],
         visibility = ["PUBLIC"],
+    )
+
+    # Reference decoding of GGUF PackedQuant codecs, for correctness
+    # testing and as a temporary engine fallback; not a performance path.
+    runtime.cxx_library(
+        name = "reference_gguf_quant",
+        srcs = [
+            "utils/ReferenceGgufQuant.cpp",
+        ],
+        exported_headers = [
+            "utils/ReferenceGgufQuant.h",
+        ],
+        visibility = ["//executorch/backends/native/..."],
+    )
+
+    runtime.cxx_test(
+        name = "reference_gguf_quant_test",
+        srcs = ["test/ReferenceGgufQuantTest.cpp"],
+        deps = [
+            ":reference_gguf_quant",
+            # ggml's own dequantization is the oracle.
+            "fbsource//third-party/llama.cpp:ggml_base",
+        ],
     )
 
     runtime.cxx_test(
@@ -124,6 +148,22 @@ def define_common_targets():
             "//executorch/backends/native/runtime/graph:value",
         ],
         visibility = ["//executorch/backends/native/..."],
+    )
+
+    # Header-only: the off-graph KV cache a method's update_and_attend calls
+    # need, for the LLM runners and executors that build it.
+    runtime.cxx_library(
+        name = "offgraph_cache",
+        exported_headers = [
+            "OffGraphCache.h",
+        ],
+        exported_deps = [
+            ":method",
+            "//executorch/backends/native/runtime/deserialize:package",
+            "//executorch/extension/llm/cache:kv_cache",
+            "//executorch/extension/llm/runner:constants",
+        ],
+        visibility = ["PUBLIC"],
     )
 
     runtime.cxx_library(

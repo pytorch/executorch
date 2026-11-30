@@ -21,8 +21,20 @@ import executorch.backends.arm.ao_ext  # noqa: F401
 import torch
 import torch.fx as fx
 from executorch.backends.arm._passes.arm_pass_utils import (
+    get_compute_dtype,
     get_first_fake_tensor,
     is_submodule_node,
+)
+from executorch.backends.arm._passes.cast_zero_dim_int64_operands_pass import (
+    ZERO_DIM_INT32_OPS,
+    ZERO_DIM_NARROW_OPS,
+)
+from executorch.backends.arm._passes.decompose_topk_pass import (
+    get_static_topk_config,
+    is_topk_indices_getitem,
+    is_topk_indices_int32_cast,
+    topk_indices_only_feed_int32_casts,
+    TOPK_OPS,
 )
 from executorch.backends.arm._passes.fuse_constant_ops_pass import (
     ComputeConstantOpsAOTPass,
@@ -46,6 +58,7 @@ from executorch.backends.arm.constants import DQ_OPS, MAX_RANK, Q_OPS
 from executorch.backends.arm.operator_support.control_flow_support import (
     ControlFlowOpSupported,
     ControlFlowSubmoduleSupported,
+    ControlFlowSubmoduleSupportList,
 )
 from executorch.backends.arm.operator_support.ethos_u55_support import (
     EthosU55CastCheck,
@@ -58,7 +71,11 @@ from executorch.backends.arm.operator_support.ethos_u55_support import (
     EthosU55UnfoldCopyCheck,
 )
 from executorch.backends.arm.operator_support.tosa_profile_supported_op_lists import (
+    TOSA_EXT_CONTROL_FLOW_SupportList,
+    TOSA_EXT_MXFP_SupportList,
+    TOSA_EXT_SHAPE_SupportList,
     TOSA_PRO_FP_SupportList,
+    TOSA_PRO_INT_EXT_INT64_SupportList,
     TOSA_PRO_INT_SupportList,
     TOSA_PRO_MIXED_INT_SupportList,
 )
@@ -109,7 +126,7 @@ class SupportedTOSAOperatorCheck(OperatorSupportBase):
     def is_node_supported(
         self, submodules: typing.Mapping[str, torch.nn.Module], node: fx.Node
     ) -> bool:
-        """Return True if the node matches targets and subclass-specific checks.
+        """Apply the subclass-specific check to matching targets.
 
         Args:
             submodules (typing.Mapping[str, torch.nn.Module]): Exported program
@@ -117,11 +134,11 @@ class SupportedTOSAOperatorCheck(OperatorSupportBase):
             node (fx.Node): Node to evaluate.
 
         Returns:
-            bool: True if both the target and TOSA-specific checks pass.
+            bool: True for unrelated nodes or when the TOSA-specific check passes.
 
         """
         if node.target not in self.targets:
-            return False
+            return True
         return self.is_node_tosa_supported(node, self.tosa_spec)
 
     def is_node_tosa_supported(
@@ -238,10 +255,10 @@ def _is_quantized_constant(node: torch.fx.Node) -> bool:
 def _floating_profile_negative_checks(
     tosa_spec: TosaSpecification, reporter: WhyNoPartitionReporter
 ) -> list[OperatorSupportBase]:
-    checks: list[OperatorSupportBase] = [CheckMixedFloatingInputs(reporter)]
-    if not tosa_spec.support_integer():
-        checks.append(CheckFPComparisonInputs(reporter))
-    return checks
+    return [
+        CheckMixedFloatingInputs(reporter),
+        CheckFPComparisonInputs(reporter, tosa_spec.support_integer()),
+    ]
 
 
 def is_quantized(node: torch.fx.Node) -> bool:
@@ -311,13 +328,11 @@ def get_registered_tosa_support_checks(
     return checks
 
 
-class MXOpsSupportList(OperatorSupportBase):
-    """Accept Arm MX custom ops when the active spec enables MX support."""
+class TOSAExtensionSupportList(OperatorSupportBase):
+    """Accept operators belonging to an enabled TOSA extension."""
 
-    targets = (
-        exir_ops.edge.tosa_mxfp.conv2d.default,
-        exir_ops.edge.tosa_mxfp.linear.default,
-    )
+    def __init__(self, targets: typing.Container[object]) -> None:
+        self.targets = targets
 
     def is_node_supported(
         self, submodules: typing.Mapping[str, torch.nn.Module], node: fx.Node
@@ -563,48 +578,41 @@ class _AllowDynamicW8A8QParamsOr(OperatorSupportBase):
         ) or self.wrapped.is_node_supported(submodules, node)
 
 
-def _profile_support_check(
-    tosa_spec: TosaSpecification,
-) -> Optional[OperatorSupportBase]:
-    if tosa_spec.support_integer() and tosa_spec.support_float():
-        return TOSAProINTFPSupportList()
-    if tosa_spec.support_integer():
-        return TOSAProINTSupportList()
-    if tosa_spec.support_float():
-        return TOSAProFPSupportList()
-    return None
-
-
-def _registered_support_checks(
+def _registered_negative_checks(
     tosa_spec: TosaSpecification,
     reporter: WhyNoPartitionReporter,
 ) -> list[OperatorSupportBase]:
-    return [
-        check(tosa_spec, reporter)
-        for check in get_registered_tosa_support_checks(tosa_spec)
-    ]
+    check_types = dict.fromkeys(get_registered_tosa_support_checks(tosa_spec))
+    return [check(tosa_spec, reporter) for check in check_types]
 
 
 def _positive_checks(
     tosa_spec: TosaSpecification,
-    exported_program: ExportedProgram,
-    reporter: WhyNoPartitionReporter,
 ) -> list[OperatorSupportBase]:
-    checks: list[OperatorSupportBase] = [
-        ControlFlowSubmoduleSupported(exported_program, tosa_spec, reporter),
-        ControlFlowOpSupported(exported_program, tosa_spec, reporter),
-    ]
+    checks: list[OperatorSupportBase] = []
 
-    if profile_check := _profile_support_check(tosa_spec):
-        # Dynamic W8A8 qparam helper nodes are a narrow exemption from
-        # the normal profile support list, not an additional global gate.
-        checks.append(_AllowDynamicW8A8QParamsOr(profile_check, tosa_spec))
+    if tosa_spec.support_integer() and tosa_spec.support_float():
+        checks.append(
+            TOSAExtensionSupportList(
+                TOSA_PRO_MIXED_INT_SupportList | TOSA_PRO_FP_SupportList
+            )
+        )
+    elif tosa_spec.support_integer():
+        checks.append(TOSAExtensionSupportList(TOSA_PRO_INT_SupportList))
+    elif tosa_spec.support_float():
+        checks.append(TOSAExtensionSupportList(TOSA_PRO_FP_SupportList))
+
+    checks.append(DynamicW8A8QParamsSupport(tosa_spec))
+
+    if tosa_spec.support_extension("cf"):
+        checks.append(TOSAExtensionSupportList(TOSA_EXT_CONTROL_FLOW_SupportList))
+        checks.append(ControlFlowSubmoduleSupportList())
 
     if tosa_spec.support_extension("mxfp"):
-        checks.append(MXOpsSupportList())
+        checks.append(TOSAExtensionSupportList(TOSA_EXT_MXFP_SupportList))
 
-    # TODO: Refactor to use TOSAProSupportLists + negtive checks
-    checks.extend(_registered_support_checks(tosa_spec, reporter))
+    if tosa_spec.support_extension("shape"):
+        checks.append(TOSAExtensionSupportList(TOSA_EXT_SHAPE_SupportList))
 
     return checks
 
@@ -626,18 +634,6 @@ def _disallowed_dtypes(tosa_spec: TosaSpecification) -> list[torch.dtype]:
     return dtypes
 
 
-def _wrapped_additional_checks(
-    additional_checks: Optional[Sequence[OperatorSupportBase]],
-    reporter: WhyNoPartitionReporter,
-) -> list[OperatorSupportBase]:
-    if not additional_checks:
-        return []
-    return [
-        reporter.wrap_check(check, f"Rejected by {check.__class__.__name__}")
-        for check in additional_checks
-    ]
-
-
 def _negative_checks(
     tosa_spec: TosaSpecification,
     exported_program: ExportedProgram,
@@ -646,18 +642,23 @@ def _negative_checks(
 ) -> list[OperatorSupportBase]:
     checks: list[OperatorSupportBase] = [RankCheck(reporter, MAX_RANK)]
     checks.append(CheckKnownUnsupportedTOSASemantics(reporter))
+    checks.append(ControlFlowSubmoduleSupported(exported_program, tosa_spec, reporter))
+    checks.append(ControlFlowOpSupported(exported_program, tosa_spec, reporter))
+    checks.extend(_registered_negative_checks(tosa_spec, reporter))
 
-    if not tosa_spec.support_extension("int64"):
-        checks.append(
-            _AllowDynamicW8A8QParamsOr(
-                CheckInt64InputsAndOutputs(exported_program, reporter, tosa_spec),
-                tosa_spec,
-            )
+    if tosa_spec.support_integer() and tosa_spec.support_float():
+        checks.append(CheckMixedProfileOperatorSupport(reporter))
+
+    checks.append(
+        _AllowDynamicW8A8QParamsOr(
+            CheckInt64InputsAndOutputs(exported_program, reporter, tosa_spec),
+            tosa_spec,
         )
+    )
 
     checks.append(CheckScalarReductionInputs(reporter))
 
-    checks.extend(_wrapped_additional_checks(additional_checks, reporter))
+    checks.extend(additional_checks or ())
 
     if tosa_spec.support_float():
         checks.extend(
@@ -678,7 +679,7 @@ def _negative_checks(
     )
 
     if tosa_spec.is_U55_subset:
-        checks.append(EthosU55NotSupported(reporter))
+        checks.append(EthosU55NotSupported(reporter, tosa_spec))
         checks.append(EthosU55ResizeCheck(reporter))
         checks.append(EthosU55ReverseCheck(reporter))
         checks.append(EthosU55UnfoldCopyCheck(reporter))
@@ -690,12 +691,21 @@ def _negative_checks(
     if not tosa_spec.support_extension("shape"):
         checks.append(SymbolicShapeSupportCheck(reporter))
 
-    return checks
+    return [
+        reporter.wrap_check(check, f"Rejected by {check.__class__.__name__}")
+        for check in checks
+    ]
 
 
-_ARGMAX_OPS = (
+_ARGMIN_OPS = (
+    torch.ops.aten.argmin.default,
+    exir_ops.edge.aten.argmin.default,
+)
+
+_ARG_REDUCTION_OPS = (
     torch.ops.aten.argmax.default,
     exir_ops.edge.aten.argmax.default,
+    *_ARGMIN_OPS,
 )
 
 _TO_DIM_ORDER_COPY_OPS = (
@@ -704,12 +714,12 @@ _TO_DIM_ORDER_COPY_OPS = (
 )
 
 
-def _argmax_all_users_cast_to_int32(node: fx.Node) -> bool:
+def _arg_reduction_all_users_cast_to_int32(node: fx.Node) -> bool:
     # TOSA ARGMAX produces int32 indices. This is only a faithful lowering
-    # when every user immediately narrows aten.argmax's int64 result:
+    # when every user immediately narrows the ATen index result:
     #
-    #   aten.argmax -> _to_dim_order_copy(dtype=int32) -> users
-    if node.target not in _ARGMAX_OPS or not node.users:
+    #   argmax/argmin -> _to_dim_order_copy(dtype=int32) -> users
+    if node.target not in _ARG_REDUCTION_OPS or not node.users:
         return False
 
     return all(
@@ -725,13 +735,13 @@ class CheckKnownUnsupportedTOSASemantics(OperatorSupportBase):
     def __init__(self, reporter: WhyNoPartitionReporter):
         self.reporter = reporter
 
-    def _check_argmax(self, node: fx.Node) -> bool:
-        if _argmax_all_users_cast_to_int32(node):
+    def _check_arg_reduction(self, node: fx.Node) -> bool:
+        if _arg_reduction_all_users_cast_to_int32(node):
             return True
 
         self.reporter.report_reject(
             node,
-            "TOSA ARGMAX produces int32 but aten.argmax returns int64.",
+            "TOSA ARGMAX produces int32 but the ATen reduction returns int64.",
         )
         return False
 
@@ -739,10 +749,22 @@ class CheckKnownUnsupportedTOSASemantics(OperatorSupportBase):
         self, submodules: typing.Mapping[str, torch.nn.Module], node: fx.Node
     ) -> bool:
         if node.target in (
-            torch.ops.aten.argmax.default,
-            exir_ops.edge.aten.argmax.default,
+            torch.ops.aten.linear.default,
+            exir_ops.edge.aten.linear.default,
         ):
-            return self._check_argmax(node)
+            if any(
+                isinstance(dim, int) and dim == 0
+                for tensor_node in (*node.all_input_nodes, node)
+                for dim in get_first_fake_tensor(tensor_node).shape
+            ):
+                self.reporter.report_reject(
+                    node,
+                    "TOSA linear requires nonempty input, weight and output tensors.",
+                )
+                return False
+
+        if node.target in _ARG_REDUCTION_OPS:
+            return self._check_arg_reduction(node)
 
         return True
 
@@ -776,7 +798,7 @@ def tosa_support_factory(
         OperatorSupportBase: Composite checker for the given spec.
 
     """
-    positive_checks = _positive_checks(tosa_spec, exported_program, reporter)
+    positive_checks = _positive_checks(tosa_spec)
     if additional_positive_checks:
         positive_checks.extend(additional_positive_checks)
     negative_checks = _negative_checks(
@@ -897,11 +919,13 @@ class SymbolicShapeSupportCheck(OperatorSupportBase):
             return True
 
         if node.target == exir_ops.edge.aten.convolution.default:
-            return (
-                bool(node.args[6])
-                or bool(get_slices_convolution(node))
-                or has_dynamic_conv_padding(node)
-            )
+            if node.args[6]:
+                groups = node.args[8]
+                return bool(groups != 1)
+            return bool(get_slices_convolution(node)) or has_dynamic_conv_padding(node)
+        if node.target == torch.ops.aten.conv_transpose2d.input:
+            groups = node.args[6]
+            return bool(groups != 1)
         if node.target in (
             exir_ops.edge.aten.avg_pool2d.default,
             exir_ops.edge.aten.max_pool2d.default,
@@ -1005,21 +1029,53 @@ class SymbolicShapeSupportCheck(OperatorSupportBase):
 class CheckResolvedTensorShapes(OperatorSupportBase):
     """Reject nodes with unresolved tensor input or output shapes."""
 
-    def __init__(self, reporter: WhyNoPartitionReporter):
+    def __init__(
+        self,
+        reporter: WhyNoPartitionReporter,
+        *,
+        targets: Optional[Sequence[object]] = None,
+        reject_symbolic_scalars: bool = False,
+    ):
         """Initialize the check with a reporter.
 
         Args:
             reporter (WhyNoPartitionReporter): Reporter for rejection reasons.
+            targets (Optional[Sequence[object]]): Operators requiring resolved
+                tensor shapes. None checks all operators.
+            reject_symbolic_scalars (bool): Reject symbolic scalar inputs and
+                outputs on all call_function nodes, regardless of targets.
 
         """
         self.reporter = reporter
+        self.targets = targets
+        self.reject_symbolic_scalars = reject_symbolic_scalars
 
     def is_node_supported(
         self, submodules: typing.Mapping[str, torch.nn.Module], node: fx.Node
     ) -> bool:
-        """Return False when the node depends on unresolved tensor shapes."""
+        """Return False for unresolved shapes or disallowed symbolic scalars."""
         del submodules
         if node.op in ("placeholder", "output"):
+            return True
+
+        if (
+            self.reject_symbolic_scalars
+            and node.op == "call_function"
+            and any(
+                isinstance(
+                    value.meta.get("val"), (torch.SymInt, torch.SymFloat, torch.SymBool)
+                )
+                for value in (node, *node.all_input_nodes)
+            )
+        ):
+            self.reporter.report_reject(
+                node, "Target does not support scalar symbolic inputs or outputs."
+            )
+            return False
+
+        # Require resolved tensor shapes only for the selected operators.
+        # Symbolic scalar restrictions above apply to all operators.
+        if self.targets is not None and node.target not in self.targets:
             return True
         if node.op == "call_function" and node.target in (*Q_OPS, *DQ_OPS):
             return True
@@ -1036,59 +1092,35 @@ class CheckResolvedTensorShapes(OperatorSupportBase):
         return True
 
 
-class TOSAProINTSupportList(OperatorSupportBase):
-    """Provide the INT profile support list for TOSA.
+class CheckMixedProfileOperatorSupport(OperatorSupportBase):
+    """Constrain mixed-profile operators to their quantization-side list."""
 
-    TOSA_PRO_INT_SupportList enumerates ops supported in the INT profile via
-    native TOSA ops, decompositions, pre-compute steps, or TableOps.
-
-    Note:
-        Ops supported via pre-quantization decompositions are not included
-        here.
-
-    """
-
-    def is_node_supported(
-        self, submodules: typing.Mapping[str, torch.nn.Module], node: fx.Node
-    ) -> bool:
-        """Return True if the node is in the INT profile support list."""
-        return node.op == "call_function" and node.target in TOSA_PRO_INT_SupportList
-
-
-class TOSAProFPSupportList(OperatorSupportBase):
-    """Provide the FP profile support list for TOSA.
-
-    Includes ops supported natively, via decomposition/transformation, and pre-
-    compute.
-
-    """
-
-    def is_node_supported(
-        self, submodules: typing.Mapping[str, torch.nn.Module], node: fx.Node
-    ) -> bool:
-        """Return True if the node is in the FP profile support list."""
-        return node.op == "call_function" and node.target in TOSA_PRO_FP_SupportList
-
-
-class TOSAProINTFPSupportList(OperatorSupportBase):
-    """
-    TOSA_PRO_INT_FP_SupportList:
-        Ops supported in INT+FP profile via native TOSA ops, decomposition/transformation, pre-compute, or TableOp.
-    """
+    def __init__(self, reporter: WhyNoPartitionReporter) -> None:
+        self.reporter = reporter
 
     def is_node_supported(
         self, submodules: typing.Mapping[str, torch.nn.Module], node: fx.Node
     ) -> bool:
         if node.op != "call_function":
-            return False
+            return True
 
-        # Select list based on whether the node is quantized.
-        if is_quantized(node) or node.target in (*Q_OPS, *DQ_OPS):
-            support_list = TOSA_PRO_MIXED_INT_SupportList
-        else:
-            support_list = TOSA_PRO_FP_SupportList
+        is_int_node = is_quantized(node) or node.target in (*Q_OPS, *DQ_OPS)
+        support_list = (
+            TOSA_PRO_MIXED_INT_SupportList if is_int_node else TOSA_PRO_FP_SupportList
+        )
+        if node.target in support_list:
+            return True
 
-        return node.target in support_list
+        combined_support_list = TOSA_PRO_MIXED_INT_SupportList | TOSA_PRO_FP_SupportList
+        if node.target not in combined_support_list:
+            return True
+
+        profile = "INT" if is_int_node else "FP"
+        self.reporter.report_reject(
+            node,
+            f"Operator {node.target} is not supported on the {profile} side of the mixed INT+FP profile.",
+        )
+        return False
 
 
 class CheckArmQuantized(OperatorSupportBase):
@@ -1216,6 +1248,38 @@ class CheckProperQuantization(OperatorSupportBase):
         return True
 
 
+def _can_handle_int64_operands(node: fx.Node) -> bool:
+    """Return whether the backend lowers the int64 operands of a node, either in
+    int64 or by casting zero-dimensional int64 operands to a narrower dtype.
+    """
+    dtypes = {
+        arg.meta["val"].dtype
+        for arg in node.all_input_nodes
+        if isinstance(arg.meta.get("val"), torch.Tensor)
+    }
+    if torch.int64 not in dtypes:
+        return True
+    if not dtypes <= {torch.int64, torch.int32, torch.int16, torch.int8, torch.bool}:
+        return False
+    if node.target == exir_ops.edge.dim_order_ops._to_dim_order_copy.default:
+        return True
+    compute_dtype = get_compute_dtype(node)
+    if compute_dtype == torch.int64:
+        return True
+    if node.target in ZERO_DIM_NARROW_OPS:
+        narrow_dtypes: tuple[torch.dtype, ...] = (torch.int8, torch.int16, torch.int32)
+    elif node.meta["val"].dtype == torch.bool or node.target in ZERO_DIM_INT32_OPS:
+        narrow_dtypes = (torch.int32,)
+    else:
+        return False
+    return compute_dtype in narrow_dtypes and all(
+        arg.meta["val"].dim() == 0
+        for arg in node.all_input_nodes
+        if isinstance(arg.meta.get("val"), torch.Tensor)
+        and arg.meta["val"].dtype == torch.int64
+    )
+
+
 class CheckInt64InputsAndOutputs(OperatorSupportBase):
     """Reject general int64 tensors while allowing safe exceptions.
 
@@ -1260,8 +1324,10 @@ class CheckInt64InputsAndOutputs(OperatorSupportBase):
     ) -> bool:
         if is_safe_int32_to_int64_gather_boundary(node):
             return False
-        if node.target in _ARGMAX_OPS:
-            return not self._is_tosa_argmax_supported(node)
+        if node.target in _ARG_REDUCTION_OPS:
+            return not self._is_tosa_arg_reduction_supported(node)
+        if self._is_prepared_topk_index(node):
+            return False
 
         return any(
             tensor.dtype == torch.int64
@@ -1269,7 +1335,17 @@ class CheckInt64InputsAndOutputs(OperatorSupportBase):
             if isinstance(tensor, FakeTensor)
         )
 
-    def _is_argmax_int32_cast(
+    def _is_prepared_topk_index(self, node: torch.fx.Node) -> bool:
+        if node.target in TOPK_OPS:
+            source = node
+        elif is_topk_indices_getitem(node):
+            source = typing.cast(torch.fx.Node, node.args[0])
+        else:
+            return False
+        config, _ = get_static_topk_config(source, self.tosa_spec)
+        return config is not None and topk_indices_only_feed_int32_casts(source)
+
+    def _is_arg_reduction_int32_cast(
         self,
         node: torch.fx.Node,
         input_node: torch.fx.Node,
@@ -1280,13 +1356,13 @@ class CheckInt64InputsAndOutputs(OperatorSupportBase):
         if node.kwargs.get("dtype") != torch.int32:
             return False
 
-        if input_node.target not in _ARGMAX_OPS:
+        if input_node.target not in _ARG_REDUCTION_OPS:
             return False
 
-        if not _argmax_all_users_cast_to_int32(input_node):
+        if not _arg_reduction_all_users_cast_to_int32(input_node):
             return False
 
-        return self._is_tosa_argmax_supported(input_node)
+        return self._is_tosa_arg_reduction_supported(input_node)
 
     def _is_tosa_argmax_dtype_supported(
         self, node: torch.fx.Node, input_dtype: torch.dtype
@@ -1328,7 +1404,7 @@ class CheckInt64InputsAndOutputs(OperatorSupportBase):
             return False
         return True
 
-    def _is_tosa_argmax_supported(self, node: torch.fx.Node) -> bool:
+    def _is_tosa_arg_reduction_supported(self, node: torch.fx.Node) -> bool:
         dim = node.kwargs.get("dim", node.args[1] if len(node.args) > 1 else None)
         if dim is None:
             self.reporter.report_reject(
@@ -1343,7 +1419,21 @@ class CheckInt64InputsAndOutputs(OperatorSupportBase):
 
         input_node = typing.cast(torch.fx.Node, node.args[0])
         input_tensor = get_first_fake_tensor(input_node)
-        if not self._is_tosa_argmax_dtype_supported(node, input_tensor.dtype):
+        input_dtype = input_tensor.dtype
+        if node.target in _ARGMIN_OPS and (
+            input_dtype not in (torch.float16, torch.float32, torch.bfloat16)
+            or input_node.target in DQ_OPS
+        ):
+            self.reporter.report_reject(
+                node, "ARGMIN requires non-quantized floating-point input."
+            )
+            return False
+        if input_node.target in DQ_OPS:
+            # The quantizer annotated argmax's input: the dequantize is folded
+            # before lowering and TOSA ARGMAX sees the quantized dtype.
+            dq_input = typing.cast(torch.fx.Node, input_node.args[0])
+            input_dtype = get_first_fake_tensor(dq_input).dtype
+        if not self._is_tosa_argmax_dtype_supported(node, input_dtype):
             return False
 
         input_rank = len(input_tensor.shape)
@@ -1360,6 +1450,14 @@ class CheckInt64InputsAndOutputs(OperatorSupportBase):
                 f"TOSA ARGMAX axis must be in [0, {input_rank - 1}] but got {dim}.",
             )
             return False
+
+        if node.target in _ARGMIN_OPS:
+            size = input_tensor.shape[axis]
+            if not isinstance(size, int) or not 0 < size <= self.int32_max:
+                self.reporter.report_reject(
+                    node, "ARGMIN requires a static, int32-sized reduction axis."
+                )
+                return False
 
         keepdim = node.kwargs.get(
             "keepdim", node.args[2] if len(node.args) > 2 else False
@@ -1393,10 +1491,13 @@ class CheckInt64InputsAndOutputs(OperatorSupportBase):
             ):
                 continue
 
-            # aten.argmax is nominally int64, but TOSA ARGMAX produces int32.
-            # Allow the explicit argmax -> int32 narrowing pattern so both nodes
-            # can be placed in the same delegate.
-            if self._is_argmax_int32_cast(node, input_node):
+            # ATen index reductions return int64, but TOSA ARGMAX produces int32.
+            # Allow explicit narrowing so both nodes can share a delegate.
+            if self._is_arg_reduction_int32_cast(node, input_node):
+                continue
+            if is_topk_indices_int32_cast(node) and self._is_prepared_topk_index(
+                input_node
+            ):
                 continue
 
             # Constant placeholder
@@ -1424,6 +1525,13 @@ class CheckInt64InputsAndOutputs(OperatorSupportBase):
     ) -> bool:
         """Return True when int64 use is absent or safe per exceptions."""
         if is_submodule_node(node):
+            return True
+        if (
+            self.tosa_spec.support_integer()
+            and self.tosa_spec.support_extension("int64")
+            and node.target in TOSA_PRO_INT_EXT_INT64_SupportList
+            and _can_handle_int64_operands(node)
+        ):
             return True
         vals = node.meta["val"]
         tensor_list = vals if isinstance(vals, (list, tuple)) else [vals]
@@ -1548,7 +1656,7 @@ class CheckMixedFloatingInputs(OperatorSupportBase):
         ):
             return True
 
-        if node.target in MXOpsSupportList.targets:
+        if node.target in TOSA_EXT_MXFP_SupportList:
             return True
 
         floating_dtypes = set()
@@ -1575,7 +1683,7 @@ class CheckMixedFloatingInputs(OperatorSupportBase):
 
 
 class CheckFPComparisonInputs(OperatorSupportBase):
-    """Reject unsupported comparison inputs under the FP profile."""
+    """Reject comparison inputs without a supported TOSA promotion."""
 
     comparison_ops = {
         exir_ops.edge.aten.eq.Tensor,
@@ -1596,10 +1704,14 @@ class CheckFPComparisonInputs(OperatorSupportBase):
         exir_ops.edge.aten.isnan.default,
     }
     supported_dtypes = {torch.float16, torch.float32, torch.bfloat16}
-    castable_comparison_dtypes = {torch.int8, torch.int16}
+    castable_comparison_dtypes = {torch.int8, torch.int16, torch.int32}
+    integer_dtypes = {torch.bool, torch.int8, torch.int16, torch.int32}
 
-    def __init__(self, reporter: WhyNoPartitionReporter) -> None:
+    def __init__(
+        self, reporter: WhyNoPartitionReporter, int_supported: bool = False
+    ) -> None:
         self.reporter = reporter
+        self.int_supported = int_supported
         super().__init__()
 
     def is_node_supported(
@@ -1616,8 +1728,30 @@ class CheckFPComparisonInputs(OperatorSupportBase):
         if all(dtype in self.supported_dtypes for dtype in input_dtypes):
             return True
 
-        if node.target in self.comparison_ops and all(
-            dtype in self.castable_comparison_dtypes for dtype in input_dtypes
+        if node.target in {
+            exir_ops.edge.aten.eq.Tensor,
+            exir_ops.edge.aten.ne.Tensor,
+        } and all(dtype == torch.bool for dtype in input_dtypes):
+            return True
+
+        if (
+            self.int_supported
+            and node.target in self.comparison_ops
+            and all(dtype in self.integer_dtypes for dtype in input_dtypes)
+        ):
+            return True
+
+        if (
+            node.target in self.comparison_ops
+            and all(
+                dtype in self.supported_dtypes | self.castable_comparison_dtypes
+                for dtype in input_dtypes
+            )
+            and (
+                self.int_supported
+                or torch.int32 not in input_dtypes
+                or any(dtype in self.supported_dtypes for dtype in input_dtypes)
+            )
         ):
             return True
 
@@ -1626,7 +1760,7 @@ class CheckFPComparisonInputs(OperatorSupportBase):
         )
         self.reporter.report_reject(
             node,
-            f"FP profile does not support {unsupported_dtype} comparison inputs.",
+            f"Comparison input {unsupported_dtype} has no supported promotion for this profile.",
         )
         return False
 

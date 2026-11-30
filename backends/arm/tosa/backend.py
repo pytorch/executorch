@@ -121,10 +121,8 @@ class TOSABackend(BackendDetails):
         Args:
             edge_program (ExportedProgram): Program to lower to TOSA.
             compile_spec (TosaCompileSpec): Backend options. Recognized keys:
-                - output_format: Must be "tosa".
                 - tosa_spec: Target TOSA version/capabilities.
                 - debug_artifact_path: Directory for debug outputs.
-                - compile_flags: Optional backend flags.
                 - dump_debug_info: Enable extra debug JSON dump.
 
         Returns:
@@ -145,7 +143,7 @@ class TOSABackend(BackendDetails):
         if dump_debug_info is not None:
             debug_hook = DebugHook(dump_debug_info)
 
-        logger.info(f"Converting ExportedProgram to TOSA: {tosa_spec}")
+        logger.debug(f"Converting ExportedProgram to TOSA: {tosa_spec}")
 
         # Converted output for this subgraph, serializer needs path early as it emits
         # const data directly. Path created and data written only in debug builds.
@@ -317,7 +315,9 @@ class TOSABackend(BackendDetails):
         # TODO: Fix the need to lazily import this.
         from executorch.backends.arm._passes import ArmPassManager
 
-        graph_module = ArmPassManager(compile_spec).transform_to_backend_pipeline(  # type: ignore
+        graph_module = ArmPassManager(
+            compile_spec
+        ).transform_to_backend_pipeline(  # type: ignore
             exported_program=edge_program, graph_module=graph_module
         )
 
@@ -341,9 +341,15 @@ class TOSABackend(BackendDetails):
                 if node.op == "call_function":
                     process_call_function(node, tosa_graph, node_visitors, tosa_spec)
                 elif node.op == "placeholder":
-                    if len(node.users) == 0 and submodule_name is None:
-                        # In top level module, we don't need to handle unused placeholders.
-                        # In submodules, we do need to handle them to preserve call signature.
+                    if (
+                        len(node.users) == 0
+                        and submodule_name is None
+                        and node.name not in edge_program.graph_signature.user_inputs
+                    ):
+                        # Unused parameters, buffers and constants are skipped.
+                        # Unused user inputs stay because the runtime binds
+                        # delegate arguments by position. In submodules, all
+                        # placeholders are kept to preserve the call signature.
                         continue
                     process_placeholder(
                         node,
@@ -353,7 +359,7 @@ class TOSABackend(BackendDetails):
                         tosa_spec,
                     )
                 elif node.op == "output":
-                    process_output(node, tosa_graph, tosa_spec)
+                    process_output(node, tosa_graph, tosa_spec, edge_program)
                 elif node.op == "get_attr":
                     attr = getattr(graph_module, str(node.target), None)
                     if attr is None:

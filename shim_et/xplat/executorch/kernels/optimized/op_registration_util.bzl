@@ -1,5 +1,4 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
-# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under both the MIT license found in the
 # LICENSE-MIT file in the root directory of this source tree and the Apache
@@ -175,15 +174,6 @@ OPTIMIZED_ATEN_OPS = (
         ],
     ),
     op_target(
-        name = "op_upsample_nearest2d",
-        deps = [
-            ":upsample_nearest2d_neon_impl",
-            "//executorch/extension/threadpool:threadpool",
-            "//executorch/kernels/portable/cpu:op_upsample_nearest2d",
-            "//executorch/kernels/portable/cpu/util:upsample_util",
-        ],
-    ),
-    op_target(
         name = "op_bmm",
         deps = [
             "//executorch/kernels/optimized:libblas",
@@ -222,6 +212,15 @@ OPTIMIZED_ATEN_OPS = (
         ],
     ),
     op_target(
+        name = "op_embedding_bag",
+        deps = [
+            "//executorch/extension/threadpool:threadpool",
+            "//executorch/kernels/portable/cpu:op_embedding_bag",
+            "//executorch/kernels/portable/cpu/util:embedding_bag_util",
+            "//executorch/runtime/core/portable_type/c10/c10:aten_headers_for_executorch",
+        ],
+    ),
+    op_target(
         name = "op_exp",
         deps = [
             "//executorch/runtime/core/portable_type/c10/c10:aten_headers_for_executorch",
@@ -254,6 +253,7 @@ OPTIMIZED_ATEN_OPS = (
         name = "op_grid_sampler_2d",
         deps = [
             "//executorch/kernels/portable/cpu:op_grid_sampler_2d",
+            "//executorch/kernels/portable/cpu/util:grid_sampler_2d_util",
             # Hardware fp16 path lives in a separate translation unit so the
             # ARMv8.2-a+fp16 compile flag can be scoped locally. A runtime
             # cpuinfo_has_arm_neon_fp16() check in op_grid_sampler_2d.cpp

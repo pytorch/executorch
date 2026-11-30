@@ -19,6 +19,11 @@ namespace ptn {
 // unit that includes the header.
 EngineExecutable::~EngineExecutable() = default;
 
+// NOLINTNEXTLINE(clang-diagnostic-missing-noreturn): overrides may return.
+void EngineExecutable::resize_input(size_t, const std::vector<int64_t>&) {
+  throw std::runtime_error("engine does not support resizing inputs");
+}
+
 EngineContext::EngineContext(
     std::shared_ptr<const Program> program,
     std::shared_ptr<const Package> package)
@@ -26,6 +31,7 @@ EngineContext::EngineContext(
   if (program_ == nullptr || package_ == nullptr) {
     throw std::invalid_argument("engine context requires program and package");
   }
+  validate_program_state(*program_);
 }
 
 EngineContext::~EngineContext() = default;
@@ -50,5 +56,17 @@ std::unique_ptr<EngineExecutable> EngineContext::compile(
 }
 
 EngineHost::~EngineHost() = default;
+
+std::unique_ptr<EngineContext> EngineHost::create_context_with_options(
+    std::shared_ptr<const Program> program,
+    std::shared_ptr<const Package> package,
+    const EngineContextOptions& options) {
+  if (!options.empty()) {
+    throw std::invalid_argument(
+        name() + ": unsupported context option '" + options.begin()->first +
+        "'");
+  }
+  return create_context(std::move(program), std::move(package));
+}
 
 } // namespace ptn
