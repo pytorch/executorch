@@ -24,6 +24,9 @@ struct ForwardMethod {
   // slice as it is.
   int max_tokens;
   bool is_static;
+  // The fewest tokens the dynamic method takes; a narrower slice is padded up
+  // to it.
+  int min_tokens = 1;
 };
 
 struct StepSlice {
@@ -33,7 +36,8 @@ struct StepSlice {
   // Index into the method table.
   int method;
   // The tokens the method runs: max_tokens for a static method, whose rows
-  // past `length` are padding, and `length` for the dynamic one.
+  // past `length` are padding, and `length` for the dynamic one, padded up to
+  // its min_tokens.
   int width;
 };
 
@@ -43,9 +47,10 @@ struct StepSlice {
 // `methods` must be sorted by max_tokens, ascending. Slices take up to the
 // widest method's max_tokens each, and each runs through the method with the
 // smallest max_tokens that still holds it. The dynamic method is only ever
-// reached for slices wider than every static method, so it must be exported
-// from (at most) one token past the widest static method. The widest method
-// must take at least one token, or no slice would advance through the batch.
+// reached for slices wider than every static method, so it must take every
+// width from one token past the widest static method, or pad up to its
+// min_tokens. The widest method must take at least one token, or no slice
+// would advance through the batch.
 inline std::vector<StepSlice> plan_slices(
     int total,
     const std::vector<ForwardMethod>& methods) {
@@ -66,7 +71,11 @@ inline std::vector<StepSlice> plan_slices(
     }
     const ForwardMethod& method = methods[index];
     slices.push_back(
-        {offset, length, index, method.is_static ? method.max_tokens : length});
+        {offset,
+         length,
+         index,
+         method.is_static ? method.max_tokens
+                          : std::max(length, method.min_tokens)});
     offset += length;
   }
   return slices;
