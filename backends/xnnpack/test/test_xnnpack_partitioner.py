@@ -173,9 +173,7 @@ class TestXnnpackPartitioner(unittest.TestCase):
 
     def test_enable_bf16_leaves_ops_xnnpack_cannot_define_in_bf16(self):
         """
-        XNNPACK refuses these ops on bf16 tensors when the program loads, so even
-        with enable_bf16 their bf16 nodes must run on the portable kernels. The
-        same modules are delegated in fp32, so bf16 is what keeps them out.
+        These ops run on the portable kernels in bf16 and delegate in fp32.
         """
 
         def lower(module, x):
@@ -187,9 +185,6 @@ class TestXnnpackPartitioner(unittest.TestCase):
         modules = {
             "avg_pool2d": torch.nn.AvgPool2d(2),
             "batch_norm": torch.nn.BatchNorm2d(4),
-            "conv_batch_norm": torch.nn.Sequential(
-                torch.nn.Conv2d(4, 4, 3), torch.nn.BatchNorm2d(4)
-            ),
             "max_pool2d": torch.nn.MaxPool2d(2),
             "upsample_bilinear2d": torch.nn.Upsample(scale_factor=2, mode="bilinear"),
         }

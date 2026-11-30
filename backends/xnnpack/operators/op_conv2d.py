@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from dataclasses import replace
 from typing import cast, Dict, List
 
 import torch
@@ -13,16 +14,21 @@ from executorch.backends.xnnpack._passes.fuse_pad_into_conv_pass import (
     FusePadIntoConvPass,
 )
 from executorch.backends.xnnpack.operators.node_visitor import (
+    get_tensor_value,
     NodeVisitor,
     register_node_visitor,
 )
 from executorch.backends.xnnpack.operators.quant_params import QuantParams
 from executorch.backends.xnnpack.serialization.xnnpack_graph_schema import (
     XNNConv2d,
+    XNNConvert,
     XNNConvTranspose2d,
+    XNNDatatype,
     XNNDepthwiseConv2d,
     XNNGraph,
+    XNNNodeConv,
     XNode,
+    XValue,
 )
 from executorch.backends.xnnpack.utils.utils import check_or_raise, get_input_node
 
@@ -105,7 +111,7 @@ class Conv2d(NodeVisitor):
             swap_in_out_for_weights=is_depthwise_conv or is_transpose,
             quant_params=weight_quant_params,
             groups=groups if is_transpose else 1,
-            force_fp32=True,
+            force_fp32=kernel_node.meta["val"].dtype != torch.bfloat16,
         )
         kwargs["filter_id"] = vals_to_ids[get_input_node(node, 1)]
 
@@ -130,15 +136,21 @@ class Conv2d(NodeVisitor):
                 bias_node, weight_quant_params, input_quant_params
             )
 
+            shared_bf16_bias = (
+                bias_node.meta["val"].dtype == torch.bfloat16
+                and len(bias_node.users) > 1
+            )
+            # Keep the fp32 copy private so other consumers still get bf16.
+            bias_ids = {} if shared_bf16_bias else vals_to_ids
             self.define_tensor(
-                get_input_node(node, 2),
+                bias_node,
                 xnn_graph,
-                vals_to_ids,
+                bias_ids,
                 convert_to_nhwc=False,
                 quant_params=bias_quant_params,
                 force_fp32=True,
             )
-            kwargs["bias_id"] = vals_to_ids[get_input_node(node, 2)]
+            kwargs["bias_id"] = bias_ids[bias_node]
 
         stride = cast(List[int], node.args[3])
         padding = cast(List[int], node.args[4])
@@ -189,11 +201,43 @@ class Conv2d(NodeVisitor):
         else:
             conv_node_type = XNNConv2d
 
-        ser_node = XNode(
-            xnode_union=conv_node_type(
-                **kwargs,
-            ),
-            debug_handle=debug_handle,
-            output_min_max=output_min_max,
+        conv = conv_node_type(**kwargs)
+        xnn_graph.xnodes.append(
+            XNode(
+                xnode_union=conv,
+                debug_handle=debug_handle,
+                output_min_max=output_min_max,
+            )
         )
-        xnn_graph.xnodes.append(ser_node)
+        self._round_bf16_output(xnn_graph, conv, debug_handle)
+
+    @staticmethod
+    def _round_bf16_output(
+        xnn_graph: XNNGraph, conv: XNNNodeConv, debug_handle: int
+    ) -> None:
+        output = get_tensor_value(xnn_graph.xvalues[conv.output_id])
+        weight = get_tensor_value(xnn_graph.xvalues[conv.filter_id])
+        if (
+            output.datatype != XNNDatatype.xnn_datatype_bf16
+            or weight.datatype != XNNDatatype.xnn_datatype_bf16
+        ):
+            return
+
+        # Preserve the bf16 rounding before an fp32 consumer such as BatchNorm.
+        conv.output_id = len(xnn_graph.xvalues)
+        accumulator = replace(
+            output,
+            datatype=XNNDatatype.xnn_datatype_fp32,
+            id_out=conv.output_id,
+            external_id=XNN_INVALID_VALUE_ID,
+            flags=0,
+        )
+        xnn_graph.xvalues.append(XValue(accumulator))
+        xnn_graph.xnodes.append(
+            XNode(
+                xnode_union=XNNConvert(
+                    input_id=conv.output_id, output_id=output.id_out, flags=0
+                ),
+                debug_handle=debug_handle,
+            )
+        )

@@ -41,8 +41,8 @@ class BatchNormConfig(XNNPartitionerConfig):
             why(node, f"BatchNorm cannot be decomposed or fused with {input_node}")
             return False
 
-        # Unless it fuses into a linear, a BatchNorm becomes a depthwise convolution
-        # or folds into a convolution, and the pinned XNNPACK defines neither in bf16.
+        # Folding the BatchNorm scale and offset into bf16 convolution constants
+        # can lose cancellation even for an input equal to the running mean.
         if input_node.meta["val"].dtype == torch.bfloat16 and not (
             can_fuse and input_node.target == exir_ops.edge.aten.linear.default
         ):

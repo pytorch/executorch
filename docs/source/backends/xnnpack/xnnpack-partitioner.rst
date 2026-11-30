@@ -8,6 +8,7 @@ The XNNPACK partitioner API allows for configuration of the model delegation to 
 - ``config_precisions``: Filter operators by data type. By default, delegate all precisions. One or more of ``ConfigPrecisionType.FP32``, ``ConfigPrecisionType.STATIC_QUANT``, or ``ConfigPrecisionType.DYNAMIC_QUANT``. See `ConfigPrecisionType <https://github.com/pytorch/executorch/blob/main/backends/xnnpack/partition/config/xnnpack_config.py#L30>`_.
 - ``per_op_mode``: If true, emit individual delegate calls for every operator. This is an advanced option intended to reduce memory overhead in some contexts at the cost of a small amount of runtime overhead. Defaults to false.
 - ``verbose``: If true, print additional information during lowering.
+- Pass ``enable_bf16=True`` to delegate supported BF16 operators, including regular, grouped, and depthwise 1D and 2D convolutions. BF16 transposed convolutions run on the portable kernels. XNNPACK selects native BF16 kernels or computes in FP32 according to the operator and CPU.
 
 ================
 Operator Support
