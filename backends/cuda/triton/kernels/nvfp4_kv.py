@@ -215,6 +215,24 @@ def _load_kv_tile_f16(
     return lo, hi
 
 
+@triton.jit
+def _load_packed_kv_tile_f16(
+    ptr,
+    offs_n,
+    n_valid,
+    stride_n,
+    BLOCK_N: tl.constexpr,
+    D: tl.constexpr,
+    ARCH: tl.constexpr,
+):
+    """Decode a [BLOCK_N, D] FP16 tile of packed rows (row n at ``ptr + n *
+    stride_n``: D/2 code bytes, then D/16 scale bytes)."""
+    lo, hi = _load_kv_tile_f16(
+        ptr, ptr + D // 2, 0, 0, offs_n, n_valid, stride_n, stride_n, BLOCK_N, D, ARCH
+    )
+    return tl.reshape(tl.join(lo, hi), (BLOCK_N, D))
+
+
 def nvfp4_kv_packed_dim(head_dim: int) -> int:
     """Bytes per token-head of packed NVFP4 storage."""
     return head_dim // 2 + head_dim // 16

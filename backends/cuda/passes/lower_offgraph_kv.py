@@ -113,8 +113,6 @@ def parse_offgraph_kv_manifest(value: bytes) -> dict[str, Any]:  # noqa: C901
         raise ValueError(f"invalid off-graph KV layout {layout!r}")
     if manifest.setdefault("kv_dtype", "bf16") not in KV_DTYPES:
         raise ValueError(f"invalid off-graph KV dtype {manifest['kv_dtype']!r}")
-    if manifest["kv_dtype"] == "nvfp4" and layout == "batched-sequence":
-        raise ValueError("NVFP4 off-graph KV supports the sequence and cell layouts")
     if layout == "batched-sequence":
         for key in ("max_seqs", "max_segments"):
             if not isinstance(manifest.get(key), int) or manifest[key] <= 0:

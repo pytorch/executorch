@@ -20,6 +20,8 @@ import torch
 from executorch.backends.cuda.cuda_backend import CudaBackend
 from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
 from executorch.backends.cuda.passes.lower_offgraph_kv import (
+    batched_sequence_max_segments,
+    batched_sequence_step,
     cell_step,
     LowerOffGraphKVPass,
     OFFGRAPH_KV_CELLS_FQN,
@@ -27,6 +29,8 @@ from executorch.backends.cuda.passes.lower_offgraph_kv import (
     OFFGRAPH_KV_FQN_PREFIX,
     offgraph_kv_mask_fqn,
     OFFGRAPH_KV_READ_LEN_FQN,
+    OFFGRAPH_KV_SEQ_COLS_FQN,
+    OFFGRAPH_KV_SEQ_INFO_FQN,
     OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC,
     offgraph_step,
     parse_offgraph_kv_manifest,
@@ -44,6 +48,7 @@ from executorch.backends.cuda.triton.kernels.nvfp4_kv import (
 from executorch.exir import EdgeCompileConfig, to_edge, to_edge_transform_and_lower
 from executorch.exir.backend.compile_spec_schema import CompileSpec
 from executorch.extension.llm.cache.reference_cache import (
+    BatchedSequenceReferenceCache,
     CacheConfig,
     CellReferenceCache,
     LayerPolicy,
@@ -171,9 +176,9 @@ class _Oracle:
         )
 
     @classmethod
-    def cells(cls, max_cells: int, head_dim: int, windows):
+    def cells(cls, max_cells: int, head_dim: int, windows, kind=CellReferenceCache):
         return cls(
-            CellReferenceCache(
+            kind(
                 CacheConfig(
                     n_layers=len(windows),
                     n_kv_heads=N_KV_HEADS,
@@ -425,6 +430,132 @@ class NVFP4CellStepTest(unittest.TestCase):
             self.assertTrue(changed[max_cells - 1])
 
 
+# Two sequences prefilling in one step, decoding together, then one decoding
+# beside the other's chunk, then a third joining late.
+_SEQUENCES = (
+    ((0, 0, 5), (1, 0, 3)),
+    ((0, 5, 1), (1, 3, 1)),
+    ((1, 4, 4), (0, 6, 1)),
+    ((2, 0, 6), (0, 7, 1), (1, 8, 1)),
+    ((0, 8, 1), (2, 6, 1)),
+)
+
+
+MAX_SEQS = 3
+
+
+def _plan(seq_ids, position, width, max_segments, scratch):
+    """The runtime's step buffers, sequence s in column s: each token's column
+    and one (q_start, q_len, col, kv_end) row per run of one sequence. Also
+    returns those runs."""
+    seq_cols = seq_ids + [scratch] * (width - len(seq_ids))
+    segments, start, positions = [], 0, position.tolist()
+    while start < len(seq_ids):
+        end = start
+        while end < len(seq_ids) and seq_ids[end] == seq_ids[start]:
+            end += 1
+        segments.append((start, end - start, seq_ids[start], positions[end - 1] + 1))
+        start = end
+    info = segments + [(0, 0, 0, 0)] * (max_segments - len(segments))
+    return (
+        torch.tensor(seq_cols, dtype=torch.long, device="cuda"),
+        torch.tensor(info, dtype=torch.int32, device="cuda"),
+        segments,
+    )
+
+
+class NVFP4BatchedSequenceStepTest(unittest.TestCase):
+    """batched_sequence_step over NVFP4 columns: sdpa_varlen decodes them."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        _skip_if_no_cuda()
+
+    def _run(self, steps, capacity, head_dim, window=0, max_write=16):
+        oracle = _Oracle.cells(
+            4 * capacity, head_dim, (window,), BatchedSequenceReferenceCache
+        )
+        self.addCleanup(oracle.close)
+        cols = MAX_SEQS + 1
+        rows = (
+            min(capacity, ring_physical_capacity(window, max_write))
+            if window
+            else capacity
+        )
+        k_rows, v_rows = _packed(rows * cols, head_dim)
+        k_bf16, v_bf16 = _bf16(rows * cols, head_dim)
+        max_segments = batched_sequence_max_segments(MAX_SEQS)
+        for groups in steps:
+            seq_ids, q, k, v, position = _batch(groups, head_dim)
+            oracle.cache.declare_step(seq_ids)
+            expected = oracle.step(q, k, v, position)
+            # A static method one wider than the step: one padding row.
+            width = len(seq_ids) + 1
+            seq_cols, seq_info, segments = _plan(
+                seq_ids, position, max_write, max_segments, cols - 1
+            )
+            padded = [
+                torch.cat([t, torch.zeros_like(t[:, :, :1])], 2) for t in (q, k, v)
+            ]
+            pos = torch.cat([position, position.new_zeros(1)])
+            step = (seq_cols, seq_info, SCALE, rows, cols, window, window > 0, True)
+            out = batched_sequence_step(*padded, pos, k_rows, v_rows, *step)
+            self.assertLess(_max_abs_diff(out[:, :, : width - 1], expected), 1e-2)
+            self.assertTrue((out[:, :, width - 1 :] == 0).all())
+            bf16 = batched_sequence_step(*padded, pos, k_bf16, v_bf16, *step)
+            self.assertLess(_rel(out, bf16), _BF16_REL_TOL)
+            # Each sequence's column read as an in-graph cache.
+            grid = (r.view(rows, cols, N_KV_HEADS, -1) for r in (k_rows, v_rows))
+            k_grid, v_grid = grid
+            for q_start, q_len, col, kv_end in segments:
+                seq_q = q[:, :, q_start : q_start + q_len]
+                column = [g[:, col].unsqueeze(0) for g in (k_grid, v_grid)]
+                kv_len = torch.tensor([kv_end], device="cuda")
+                caches = [
+                    t.contiguous() for c in column for t in nvfp4_kv_unpack(c, head_dim)
+                ]
+                if window:
+                    in_graph = torch.ops.triton.nvfp4_sdpa(
+                        seq_q, *caches, None, False, SCALE, kv_len, window
+                    )
+                else:
+                    in_graph = torch.ops.triton.nvfp4_sdpa(
+                        seq_q, *caches, None, True, SCALE, kv_len
+                    )
+                actual = out[:, :, q_start : q_start + q_len]
+                self.assertLess((actual - in_graph).abs().max().item(), 1e-2)
+        return k_rows, rows, cols
+
+    def test_sequences_see_only_their_own_history(self) -> None:
+        torch.manual_seed(20)
+        for head_dim in HEAD_DIMS:
+            self._run(_SEQUENCES, 32, head_dim)
+
+    def test_windowed_ring_wraps(self) -> None:
+        torch.manual_seed(21)
+        steps = sweep(
+            _SEQUENCES + (((0, 9, 8),), ((0, 17, 8),), ((0, 25, 2),)),
+            (((0, 0, 8),), ((0, 8, 8),), ((0, 16, 8),), ((0, 24, 2),)),
+        )
+        for head_dim in HEAD_DIMS:
+            self._run(steps, 32, head_dim, window=4)
+
+    def test_long_prefill_and_split_k_decode(self) -> None:
+        torch.manual_seed(22)
+        steps = (((0, 0, 300), (1, 0, 6)),) + tuple(
+            ((0, 300 + i, 1), (1, 6 + i, 1)) for i in range(sweep(4, 2))
+        )
+        for head_dim in HEAD_DIMS:
+            self._run(steps, 512, head_dim, max_write=320)
+
+    def test_padding_writes_only_the_scratch_column(self) -> None:
+        torch.manual_seed(23)
+        k_rows, rows, cols = self._run(_SEQUENCES[:1], 16, 64)
+        grid = k_rows.view(rows, cols, N_KV_HEADS, -1)
+        self.assertFalse(grid[:, 2].any())
+        self.assertFalse(grid[1:, cols - 1].any())
+
+
 class _FlatAndRing(torch.nn.Module):
     def forward(self, q, k, v, position):
         flat = torch.ops.kvcache.update_and_attend(
@@ -498,12 +629,10 @@ class LowerOffGraphKVNVFP4PassTest(unittest.TestCase):
         self.assertEqual(
             parse_offgraph_kv_manifest(json.dumps(unset).encode())["kv_dtype"], "bf16"
         )
-        for bad in (
-            self.manifest(kv_dtype="fp8"),
-            self.manifest("batched-sequence", max_seqs=2, max_segments=4),
-        ):
-            with self.assertRaises(ValueError):
-                parse_offgraph_kv_manifest(json.dumps(bad).encode())
+        with self.assertRaises(ValueError):
+            parse_offgraph_kv_manifest(
+                json.dumps(self.manifest(kv_dtype="fp8")).encode()
+            )
         with self.assertRaisesRegex(ValueError, "power-of-two head_dim"):
             self._lowered(self.manifest(), head_dim=16)
 
@@ -577,6 +706,43 @@ class LowerOffGraphKVNVFP4PassTest(unittest.TestCase):
             out = module(q, k, v, position.reshape(-1, 1))
             self.assertLess(_max_abs_diff(out, expected), 3e-2)
 
+    def test_lowered_batched_sequence_program_matches_the_neutral_op(self) -> None:
+        torch.manual_seed(24)
+        max_segments = batched_sequence_max_segments(MAX_SEQS)
+        manifest = self.manifest(
+            "batched-sequence", max_seqs=MAX_SEQS, max_segments=max_segments
+        )
+        lowered, runtime = self._lowered(manifest)
+        cols = MAX_SEQS + 1
+        ring = min(self.CAPACITY, ring_physical_capacity(self.WINDOW, self.MAX_WRITE))
+        width = nvfp4_kv_packed_dim(self.HEAD_DIM)
+        for layer, rows in ((0, self.CAPACITY), (1, ring)):
+            storage = lowered.constants[f"{OFFGRAPH_KV_FQN_PREFIX}layer_{layer}_k"]
+            self.assertEqual(tuple(storage.shape), (1, rows * cols, N_KV_HEADS, width))
+            self.assertEqual(storage.dtype, torch.uint8)
+        lowered.constants.update(runtime)
+        module = lowered.module()
+        oracle = _Oracle.cells(
+            4 * self.CAPACITY,
+            self.HEAD_DIM,
+            (0, self.WINDOW),
+            BatchedSequenceReferenceCache,
+        )
+        self.addCleanup(oracle.close)
+        for groups in _SEQUENCES:
+            seq_ids, q, k, v, position = _batch(groups, self.HEAD_DIM)
+            oracle.cache.declare_step(seq_ids)
+            expected = oracle.step(q, k, v, position, 0) + oracle.step(
+                q, k, v, position, 1
+            )
+            seq_cols, seq_info, _ = _plan(
+                seq_ids, position, self.MAX_WRITE, max_segments, MAX_SEQS
+            )
+            runtime[OFFGRAPH_KV_SEQ_COLS_FQN].copy_(seq_cols)
+            runtime[OFFGRAPH_KV_SEQ_INFO_FQN].copy_(seq_info)
+            out = module(q, k, v, position.reshape(-1, 1))
+            self.assertLess(_max_abs_diff(out, expected), 3e-2)
+
 
 class _CellAttention(torch.nn.Module):
     def forward(self, q, k, v, position):
@@ -646,6 +812,13 @@ class OffGraphKVNVFP4CompileTest(unittest.TestCase):
 
     def test_cell_layout_lowers(self) -> None:
         self._assert_lowers(layout="cell", max_cells=self.MAX_CELLS)
+
+    def test_batched_sequence_layout_lowers(self) -> None:
+        self._assert_lowers(
+            layout="batched-sequence",
+            max_seqs=MAX_SEQS,
+            max_segments=batched_sequence_max_segments(MAX_SEQS),
+        )
 
 
 if __name__ == "__main__":
