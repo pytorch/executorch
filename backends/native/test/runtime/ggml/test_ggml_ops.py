@@ -2494,6 +2494,74 @@ class GgmlOpsTest(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, r"2\^24"):
                     _run_ggml(package, steps, outdir, 1)
 
+    def test_le_and_lt_are_false_for_nan_operands(self):
+        nan, inf = float("nan"), float("inf")
+        a = torch.tensor([[nan, 1.0, 2.0, nan, 3.0, 0.5, inf, -inf]])
+        b = torch.tensor([[0.0, nan, 2.0, nan, 1.0, 0.75, inf, -inf]])
+        for name, fn in {"le": torch.le, "lt": torch.lt}.items():
+            for other in (nan, inf, 1.0):
+                with self.subTest(op=name, other=other):
+                    self._check(
+                        Lambda(lambda a, fn=fn, o=other: fn(a, o).float()),
+                        (a,),
+                        atol=0,
+                        rtol=0,
+                    )
+            with self.subTest(op=name, other="tensor"):
+                self._check(
+                    Lambda(lambda a, b, fn=fn: fn(a, b).float()),
+                    (a, b),
+                    atol=0,
+                    rtol=0,
+                )
+
+    def test_le_is_false_for_nan_by_dtype_and_broadcast(self):
+        nan, inf = float("nan"), float("inf")
+        values = torch.tensor([[nan, 1.0, 2.0, nan, 3.0, 0.5, inf, -inf]])
+        others = torch.tensor([[0.0, nan, 2.0, nan, 1.0, 0.75, inf, -inf]])
+        cases = {
+            # Integer and bool tensors compare with NaN as eager does.
+            "int64_nan_scalar": (
+                lambda i: torch.le(i, nan).float(),
+                (torch.tensor([[1, 2, 3]]),),
+            ),
+            "int64_nan_tensor": (
+                lambda i, y: torch.le(i, y).float(),
+                (torch.tensor([[1, 2, 3]]), torch.tensor([[nan, 2.0, 0.5]])),
+            ),
+            "bool_nan_scalar": (
+                lambda x: torch.le(x < 0, nan).float(),
+                (torch.tensor([[1.0, -1.0, 0.0]]),),
+            ),
+            "f16": (
+                lambda x, y: torch.le(x.half(), y.half()).float(),
+                (values, others),
+            ),
+            "bf16": (
+                lambda x, y: torch.le(x.bfloat16(), y.bfloat16()).float(),
+                (values, others),
+            ),
+            "f16_nan_scalar": (lambda x: torch.le(x.half(), nan).float(), (values,)),
+            "broadcast": (
+                lambda x, y: torch.le(x, y).float(),
+                (values, others.view(8, 1)),
+            ),
+        }
+        for name, (fn, inputs) in cases.items():
+            with self.subTest(case=name):
+                self._check(Lambda(fn), inputs, atol=0, rtol=0)
+
+    def test_le_of_integers_builds_no_nan_term(self):
+        ops = collections.Counter()
+        self._check(
+            Lambda(lambda i: torch.le(i, torch.arange(4)).float()),
+            (torch.tensor([[0, 2, 2, 3], [3, 1, -2, 0]]),),
+            atol=0,
+            rtol=0,
+            graph_ops=ops,
+        )
+        self.assertEqual(ops["ABS"], 0)
+
     def test_le_and_lt_round_to_half_types_as_eager(self):
         x = torch.tensor([[0.5, 0.25, 0.75]])
         cases = {

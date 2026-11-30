@@ -208,9 +208,18 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
       ge_float.floats_bf16
       ge_float.floats_f16
       ge_float.floats_f32
+      ge_float.inf_scalar_bf16
+      ge_float.inf_scalar_f16
+      ge_float.inf_scalar_f32
+      ge_float.nan_scalar_bf16
+      ge_float.nan_scalar_f16
+      ge_float.nan_scalar_f32
       ge_float.offset_arange_bf16
       ge_float.offset_arange_f16
       ge_float.offset_arange_f32
+      ge_float.special_pairs_bf16
+      ge_float.special_pairs_f16
+      ge_float.special_pairs_f32
       ge_float.window_bound_bf16
       ge_float.window_bound_f16
       ge_float.window_bound_f32

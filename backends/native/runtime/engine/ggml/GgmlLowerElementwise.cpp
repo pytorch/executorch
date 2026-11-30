@@ -935,15 +935,16 @@ ScalarType compare_dtype(
 
 } // namespace
 
-// Comparisons produce 0/1 floats: a <= b is 1 - step(a - b) and a < b is
-// step(b - a), with a and b in F32. a != b is step(step(a - b) + step(b - a)
-// + n), where n is 1 where an operand is NaN, since equal infinities also
-// differ by NaN. Each operand is first rounded to its own dtype (a lowering
-// may have left an F16 result in F32), then to the dtype eager compares in
-// when that is F16 or BF16; a scalar takes a tensor's dtype within its
-// category. Two integers compare exactly, which F32 matches within +-2^24, so
-// integer operands must be ones F32 holds exactly (see
-// require_exact_integers). Every comparison also defers integers computed
+// Comparisons produce 0/1 floats, with a and b in F32: a < b is step(b - a),
+// a != b is step(step(a - b) + step(b - a) + n) and a <= b is
+// 1 - step(step(a - b) + n), where n is positive where an operand is NaN
+// (step(NaN) is 0, and equal infinities also differ by NaN); integer and bool
+// operands hold no NaN, so le leaves n out for them. Each operand is first
+// rounded to its own dtype (a lowering may have left an F16 result in F32),
+// then to the dtype eager compares in when that is F16 or BF16; a scalar takes
+// a tensor's dtype within its category. Two integers compare exactly, which F32
+// matches within +-2^24, so integer operands must be ones F32 holds exactly
+// (see require_exact_integers). Every comparison also defers integers computed
 // from those by adds and subtracts, such as the positions an attention mask
 // compares, to the host, which bounds each integer of that computation within
 // +-2^24 from constants and shapes, or else on every run. F32 then keeps the
@@ -969,9 +970,14 @@ void GraphBuilder::lower_compare(const Node& node, Comparison comparison) {
   };
   ggml_tensor* difference = nullptr;
   const bool equality = comparison == Comparison::Ne;
-  // 1 where an operand is NaN, for ne.
+  // Positive where an operand is NaN, for ne, and for le of floating operands.
   ggml_tensor* nan_operand = nullptr;
   std::vector<int64_t> sizes = left.sizes;
+  const auto needs_nan = [&](ScalarType dtype) {
+    return equality ||
+        (comparison == Comparison::Le && !is_integer(dtype) &&
+         dtype != ScalarType::Bool);
+  };
   if (other.arg.kind() == ArgKind::Tensor) {
     const ValueId right_id = other.arg.as_tensor().id;
     TensorRef right = tensor(right_id);
@@ -993,7 +999,7 @@ void GraphBuilder::lower_compare(const Node& node, Comparison comparison) {
     }
     BinaryOperands operands = tensor_operands(left, right, /*force_f32=*/true);
     difference = ggml_sub(ctx, operands.lhs, operands.rhs);
-    if (equality) {
+    if (needs_nan(dtype)) {
       nan_operand =
           ggml_add(ctx, nan_mask(operands.lhs), nan_mask(operands.rhs));
     }
@@ -1016,16 +1022,22 @@ void GraphBuilder::lower_compare(const Node& node, Comparison comparison) {
     }
     ggml_tensor* self = contiguous(as_f32(round_to(left.tensor, left_dtype)));
     difference = ggml_scale_bias(ctx, self, 1.0f, -scalar);
-    if (equality) {
+    if (needs_nan(std::isnan(scalar) ? ScalarType::Float : left_dtype)) {
       // A NaN scalar makes every difference NaN.
       nan_operand = nan_mask(std::isnan(scalar) ? difference : self);
     }
   }
   ggml_tensor* result = nullptr;
   switch (comparison) {
-    case Comparison::Le:
-      result = ggml_scale_bias(ctx, ggml_step(ctx, difference), -1.0f, 1.0f);
+    case Comparison::Le: {
+      // A NaN operand makes a <= b false, as in eager.
+      ggml_tensor* above = ggml_step(ctx, difference);
+      if (nan_operand != nullptr) {
+        above = ggml_step(ctx, ggml_add(ctx, above, nan_operand));
+      }
+      result = ggml_scale_bias(ctx, above, -1.0f, 1.0f);
       break;
+    }
     case Comparison::Lt:
       result = ggml_step(ctx, ggml_neg(ctx, difference));
       break;
