@@ -2,11 +2,11 @@ name: Cache KleidiAI archive to S3
 
 # Populates the S3 mirror that backends/xnnpack/cmake/Dependencies.cmake
 # prefers when downloading KleidiAI, so builds do not depend on
-# gitlab.arm.com being up. The archive only changes when the XNNPACK
-# pin bumps the KleidiAI version, so a weekly refresh (plus a manual
-# dispatch after a pin bump) is enough. KLEIDIAI_VERSION and
-# KLEIDIAI_SHA256 must match Dependencies.cmake and XNNPACK's
-# cmake/DownloadKleidiAI.cmake.
+# gitlab.arm.com being up. The archive and its hash are read from the
+# vendored XNNPACK's cmake/DownloadKleidiAI.cmake at the pinned submodule
+# commit. The archive only changes when the XNNPACK pin bumps the KleidiAI
+# version, so a weekly refresh (plus a manual dispatch after a pin bump) is
+# enough.
 
 on:
   schedule:
@@ -25,15 +25,33 @@ jobs:
       id-token: write
       contents: read
     env:
-      KLEIDIAI_VERSION: "b87ef9c94f45f11c81a6b1fdaed1b2b45ea58c0c"
-      KLEIDIAI_SHA256: "b147799b94c51f5e57492930bfd9e5294fb7ffe44fee1dbcd3f8048adeedd5e3"
       S3_URL: "s3://ossci-android/executorch/deps"
     steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the KleidiAI pin from the vendored XNNPACK
+        run: |
+          set -euo pipefail
+          xnnpack_sha=$(git ls-tree HEAD backends/xnnpack/third-party/XNNPACK | awk '{print $3}')
+          declaration=$(curl -fsSL --retry 5 --retry-all-errors \
+            "https://raw.githubusercontent.com/google/XNNPACK/${xnnpack_sha}/cmake/DownloadKleidiAI.cmake")
+          url=$(echo "${declaration}" | sed -nE 's|^ *URL (https://.*/kleidiai-[^/]+\.zip)$|\1|p')
+          version=$(echo "${url}" | sed -nE 's|.*/kleidiai-([^/]+)\.zip$|\1|p')
+          sha256=$(echo "${declaration}" | sed -nE 's|^ *URL_HASH SHA256=([0-9a-f]+)$|\1|p')
+          if [ -z "${version}" ] || [ -z "${sha256}" ]; then
+            echo "Could not parse the KleidiAI URL and SHA-256 from XNNPACK ${xnnpack_sha}"
+            exit 1
+          fi
+          {
+            echo "KLEIDIAI_URL=${url}"
+            echo "KLEIDIAI_VERSION=${version}"
+            echo "KLEIDIAI_SHA256=${sha256}"
+          } >> "${GITHUB_ENV}"
+
       - name: Download KleidiAI from gitlab.arm.com (with retries)
         run: |
           set -euo pipefail
-          curl -fL --retry 5 --retry-all-errors \
-            "https://gitlab.arm.com/kleidi/kleidiai/-/archive/${KLEIDIAI_VERSION}/kleidiai-${KLEIDIAI_VERSION}.zip" \
+          curl -fL --retry 5 --retry-all-errors "${KLEIDIAI_URL}" \
             -o "kleidiai-${KLEIDIAI_VERSION}.zip"
           echo "${KLEIDIAI_SHA256}  kleidiai-${KLEIDIAI_VERSION}.zip" | sha256sum -c -
 

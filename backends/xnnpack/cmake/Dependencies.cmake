@@ -58,16 +58,42 @@ if(EXECUTORCH_XNNPACK_ENABLE_KLEIDI)
   # test-models-linux-aarch64). Download it here instead and point XNNPACK at
   # the local copy (XNNPACK skips its own download when KLEIDIAI_SOURCE_DIR is
   # defined). Prefer the S3 mirror populated by cache-kleidiai.yml and fall back
-  # to gitlab.arm.com, verifying the SHA-256 either way and retrying across both
-  # sources. The version and hash must match XNNPACK's
-  # cmake/DownloadKleidiAI.cmake and cache-kleidiai.yml.
-  if(NOT DEFINED KLEIDIAI_SOURCE_DIR AND CMAKE_SYSTEM_PROCESSOR MATCHES
-                                         "^(aarch64|arm64|ARM64)$"
+  # to XNNPACK's pinned URL, verifying the pinned SHA-256 either way and
+  # retrying across both sources. The gating mirrors XNNPACK's CMakeLists.txt so
+  # this only runs when XNNPACK would build its bundled KleidiAI.
+  if(CMAKE_OSX_ARCHITECTURES)
+    set(KLEIDIAI_TARGET_PROCESSOR "${CMAKE_OSX_ARCHITECTURES}")
+  else()
+    set(KLEIDIAI_TARGET_PROCESSOR "${CMAKE_SYSTEM_PROCESSOR}")
+  endif()
+  if(NOT DEFINED KLEIDIAI_SOURCE_DIR
+     AND XNNPACK_ENABLE_KLEIDIAI
+     AND NOT XNNPACK_USE_SYSTEM_LIBS
+     AND NOT (DEFINED XNNPACK_ENABLE_ARM_I8MM AND NOT XNNPACK_ENABLE_ARM_I8MM)
+     AND NOT CMAKE_SYSTEM_NAME STREQUAL "Windows"
+     AND KLEIDIAI_TARGET_PROCESSOR MATCHES "^(aarch64|ARM64)$|^arm64"
   )
-    set(KLEIDIAI_VERSION "b87ef9c94f45f11c81a6b1fdaed1b2b45ea58c0c")
+    file(READ "${XNNPACK_SOURCE_DIR}/cmake/DownloadKleidiAI.cmake"
+         KLEIDIAI_DECLARATION
+    )
+    string(REGEX MATCH "URL (https://[^\n]+/kleidiai-([^/\n]+)\\.zip)\n" _
+                 "${KLEIDIAI_DECLARATION}"
+    )
+    set(KLEIDIAI_UPSTREAM_URL "${CMAKE_MATCH_1}")
+    set(KLEIDIAI_VERSION "${CMAKE_MATCH_2}")
+    string(REGEX MATCH "URL_HASH SHA256=([0-9a-f]+)" _
+                 "${KLEIDIAI_DECLARATION}"
+    )
+    set(KLEIDIAI_SHA256 "${CMAKE_MATCH_1}")
+    if(NOT KLEIDIAI_VERSION OR NOT KLEIDIAI_SHA256)
+      message(
+        FATAL_ERROR
+          "Could not parse the KleidiAI URL and SHA-256 from ${XNNPACK_SOURCE_DIR}/cmake/DownloadKleidiAI.cmake"
+      )
+    endif()
     set(KLEIDIAI_URLS
         "https://ossci-android.s3.amazonaws.com/executorch/deps/kleidiai-${KLEIDIAI_VERSION}.zip"
-        "https://gitlab.arm.com/kleidi/kleidiai/-/archive/${KLEIDIAI_VERSION}/kleidiai-${KLEIDIAI_VERSION}.zip"
+        "${KLEIDIAI_UPSTREAM_URL}"
     )
     set(KLEIDIAI_DOWNLOAD_DIR "${CMAKE_BINARY_DIR}/kleidiai-download")
     set(KLEIDIAI_ZIP "${KLEIDIAI_DOWNLOAD_DIR}/kleidiai.zip")
@@ -89,9 +115,7 @@ if(EXECUTORCH_XNNPACK_ENABLE_KLEIDI)
         list(GET KLEIDIAI_STATUS 0 KLEIDIAI_CODE)
         if(KLEIDIAI_CODE EQUAL 0)
           file(SHA256 "${KLEIDIAI_ZIP}" KLEIDIAI_ACTUAL_SHA256)
-          if(NOT KLEIDIAI_ACTUAL_SHA256 STREQUAL
-             "b147799b94c51f5e57492930bfd9e5294fb7ffe44fee1dbcd3f8048adeedd5e3"
-          )
+          if(NOT KLEIDIAI_ACTUAL_SHA256 STREQUAL KLEIDIAI_SHA256)
             set(KLEIDIAI_CODE 1)
             set(KLEIDIAI_STATUS "SHA-256 mismatch: ${KLEIDIAI_ACTUAL_SHA256}")
           endif()
@@ -118,7 +142,7 @@ if(EXECUTORCH_XNNPACK_ENABLE_KLEIDI)
     endif()
     execute_process(
       COMMAND "${CMAKE_COMMAND}" -E tar xzf "${KLEIDIAI_ZIP}"
-      WORKING_DIRECTORY "${KLEIDIAI_DOWNLOAD_DIR}"
+      WORKING_DIRECTORY "${KLEIDIAI_DOWNLOAD_DIR}" COMMAND_ERROR_IS_FATAL ANY
     )
     set(KLEIDIAI_SOURCE_DIR
         "${KLEIDIAI_DOWNLOAD_DIR}/kleidiai-${KLEIDIAI_VERSION}"
