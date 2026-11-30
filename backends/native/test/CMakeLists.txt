@@ -168,7 +168,7 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
   add_dependencies(native_ggml_sample_test native_op_samples)
   add_test(NAME native_ggml_sample_test
            COMMAND native_ggml_sample_test --packages=${_native_op_samples}
-                   --device=cpu
+                   --device=cpu --dequantize_weight_only_for_testing
   )
   # TODO: Enable once every case passes.
   set_tests_properties(native_ggml_sample_test PROPERTIES DISABLED TRUE)
@@ -220,13 +220,13 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
     NAME native_ggml_sample_test_act_quant
     COMMAND
       native_ggml_sample_test --packages=${_native_op_samples} --device=cpu
-      --allow_activation_quant_for_weight_only
       --gtest_filter=-elu_float.elu_f32_alpha_*:moe_gguf_q4_1.quantized_gemma4_block_f32:gdn_*.recurrent_*:gdn_*.quantized_layer_decode*:${_native_ggml_gaps}:${_native_exact_filter}
   )
   add_test(
     NAME native_ggml_sample_test_no_linear
     COMMAND
       native_ggml_sample_test --packages=${_native_op_samples} --device=cpu
+      --dequantize_weight_only_for_testing
       --gtest_filter=-linear_*:*.quantized_*:elu_float.elu_f32_alpha_*:gdn_*.recurrent_*:${_native_ggml_gaps}:${_native_exact_filter}
   )
   target_compile_options(
