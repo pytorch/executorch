@@ -525,7 +525,13 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
   llm_cache::CacheConfig cfg{};
   cfg.capacity =
       static_cast<int>(sequence_layout ? max_context_length : max_cells);
-  cfg.kv_dtype = kv_dtype;
+  // A program lowered for another storage than BF16 names it: its compiled
+  // storage takes no other.
+  ET_ASSIGN_OR_RETURN(
+      declared_kv_dtype,
+      metadata::detail::read_int_method(*module, kOffGraphKVDtypeMethod));
+  cfg.kv_dtype =
+      declared_kv_dtype ? static_cast<int>(*declared_kv_dtype) : kv_dtype;
   cfg.max_write = max_step_tokens;
   if (sequence_layout) {
     cfg.max_seqs = static_cast<int>(*declared_seqs);
