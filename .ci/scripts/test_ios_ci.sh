@@ -10,12 +10,14 @@ set -e
 APP_PATH="executorch-examples/mv3/apple/ExecuTorchDemo/ExecuTorchDemo"
 MODEL_NAME="mv3"
 SIMULATOR_NAME="executorch"
+TEST_LOG="$(mktemp)"
 
 # If this is set, copy the build artifacts to this directory
 ARTIFACTS_DIR_NAME="$1"
 
 finish() {
   EXIT_STATUS=$?
+  rm -f "$TEST_LOG"
   if xcrun simctl list | grep -q "$SIMULATOR_NAME"; then
     say "Deleting Simulator"
     xcrun simctl delete "$SIMULATOR_NAME"
@@ -100,15 +102,8 @@ xcrun simctl create "$SIMULATOR_NAME" "iPhone 15"
 
 say "Running Tests"
 
-# Parallel testing runs on cloned simulators, which intermittently fail to
-# launch the app on hosted runners.
-#
-# The app also intermittently crashes on launch before any test starts:
-# xcodebuild relaunches the test bundle, every test then passes, but the run
-# is still reported as TEST FAILED. Retry once only in that case, so test
-# failures and crashes inside a test still fail CI.
-TEST_LOG="$(mktemp)"
-
+# Parallel testing and the first app launch both flake on hosted runners. Retry
+# once only if the app crashed before any test and the relaunch passed.
 run_tests() {
   xcodebuild test \
     -project "$APP_PATH.xcodeproj" \
@@ -120,9 +115,9 @@ run_tests() {
 
 crashed_on_launch_then_passed() {
   awk '
-    /Test Case .* started\./ { exit 1 }
-    /Restarting after unexpected exit, crash, or test timeout/ { crashed = 1; exit }
-    END { exit !crashed }
+    /Restarting after unexpected exit, crash, or test timeout/ { restarts++ }
+    /Test Case .* started\./ && !restarts { exit 1 }
+    END { exit (restarts != 1) }
   ' "$TEST_LOG" &&
     grep -E 'Executed [0-9]+ tests?, with' "$TEST_LOG" | tail -n 1 |
     grep -qE 'Executed [1-9][0-9]* tests?, with (.* and )?0 failures \(0 unexpected\)'
