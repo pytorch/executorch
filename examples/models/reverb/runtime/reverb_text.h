@@ -1,5 +1,5 @@
 /*
- * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * Copyright (c) Software Mansion
  * All rights reserved.
  *
  * This source code is licensed under the BSD-style license found in the
@@ -33,13 +33,14 @@ int estimate_frames(
     const std::string& reference_text,
     int reference_frames);
 
-// The text whole when it is estimated at most `longest` frames, else cut at
-// sentence ends into pieces of about `piece` frames. A sentence longer than a
-// piece stays whole.
+// The text whole when it is estimated at most `longest` frames at `speed`,
+// else cut at sentence ends into pieces of about `piece` frames. A sentence
+// longer than a piece stays whole.
 std::vector<std::string> split_text(
     const std::string& text,
     const std::string& reference_text,
     int reference_frames,
+    float speed,
     int longest,
     int piece);
 

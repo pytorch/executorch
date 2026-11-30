@@ -1,5 +1,5 @@
 /*
- * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * Copyright (c) Software Mansion
  * All rights reserved.
  *
  * This source code is licensed under the BSD-style license found in the
@@ -94,7 +94,7 @@ void test_text() {
     text += "One sentence here. ";
   }
   text += "The end.";
-  const auto pieces = reverb::split_text(text, reference, 120, 750, 375);
+  const auto pieces = reverb::split_text(text, reference, 120, 1.0f, 750, 375);
   const std::vector<size_t> expected = {132, 132, 132, 132, 46};
   check_eq(pieces.size(), expected.size(), "piece count");
   for (size_t i = 0; i < std::min(pieces.size(), expected.size()); ++i) {
@@ -104,9 +104,20 @@ void test_text() {
         "piece " + std::to_string(i) + " length");
   }
   check_eq(
-      reverb::split_text("Short.", reference, 120, 750, 375).size(),
+      reverb::split_text("Short.", reference, 120, 1.0f, 750, 375).size(),
       size_t{1},
       "short text stays whole");
+  std::string medium;
+  for (int i = 0; i < 10; ++i) {
+    medium += "One sentence here. ";
+  }
+  check_eq(
+      reverb::split_text(medium, reference, 120, 1.0f, 750, 375).size(),
+      size_t{1},
+      "a text under the limit stays whole");
+  check(
+      reverb::split_text(medium, reference, 120, 0.5f, 750, 375).size() > 1,
+      "a slower speed splits the same text");
 
   check(reverb::is_supported_language("pl"), "pl is supported");
   check(!reverb::is_supported_language("ja"), "ja is not supported");
@@ -250,6 +261,16 @@ void test_audio() {
       tone(0.1, 0.5, rate)[100],
       1.0 / 32767,
       "WAV sample round trip");
+  {
+    // A chunk size near 4 GiB must not wrap the chunk offset.
+    std::ofstream out(path, std::ios::binary | std::ios::app);
+    const unsigned char junk[8] = {'J', 'U', 'N', 'K', 0xF8, 0xFF, 0xFF, 0xFF};
+    out.write(reinterpret_cast<const char*>(junk), sizeof(junk));
+  }
+  check_eq(
+      reverb::read_wav(path).samples.size(),
+      size_t{2400},
+      "WAV with an oversized trailing chunk");
   std::remove(path.c_str());
 }
 

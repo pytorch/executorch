@@ -1,4 +1,4 @@
-# Copyright (c) Meta Platforms, Inc. and affiliates.
+# Copyright (c) Software Mansion
 # All rights reserved.
 #
 # This source code is licensed under the BSD-style license found in the
@@ -18,21 +18,9 @@ Module names follow the released checkpoint, so its state dict loads as is.
 import torch
 import torch.nn.functional as F
 from torch import nn
+from transformers.models.qwen3.modeling_qwen3 import Qwen3MLP, Qwen3RMSNorm
 
 from .config import CODEBOOKS, CODES, MAIN_CODEBOOKS, MASK, ReverbConfig
-
-
-class RMSNorm(nn.Module):
-    def __init__(self, dim: int, eps: float) -> None:
-        super().__init__()
-        self.weight = nn.Parameter(torch.ones(dim))
-        self.eps = eps
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        dtype = x.dtype
-        x = x.float()
-        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
-        return self.weight * x.to(dtype)
 
 
 class FactorizedEmbedding(nn.Module):
@@ -64,8 +52,8 @@ class Attention(nn.Module):
         self.k_proj = nn.Linear(hidden, kv_dim, bias=False)
         self.v_proj = nn.Linear(hidden, kv_dim, bias=False)
         self.o_proj = nn.Linear(q_dim, hidden, bias=False)
-        self.q_norm = RMSNorm(config.head_dim, config.rms_norm_eps)
-        self.k_norm = RMSNorm(config.head_dim, config.rms_norm_eps)
+        self.q_norm = Qwen3RMSNorm(config.head_dim, config.rms_norm_eps)
+        self.k_norm = Qwen3RMSNorm(config.head_dim, config.rms_norm_eps)
 
     def _repeat_kv(self, x: torch.Tensor) -> torch.Tensor:
         repeats = self.num_heads // self.num_kv_heads
@@ -106,25 +94,15 @@ class Attention(nn.Module):
         return self.o_proj(out), k, v
 
 
-class MLP(nn.Module):
-    def __init__(self, config: ReverbConfig) -> None:
-        super().__init__()
-        hidden, inner = config.hidden_size, config.intermediate_size
-        self.gate_proj = nn.Linear(hidden, inner, bias=False)
-        self.up_proj = nn.Linear(hidden, inner, bias=False)
-        self.down_proj = nn.Linear(inner, hidden, bias=False)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
-
-
 class DecoderLayer(nn.Module):
     def __init__(self, config: ReverbConfig) -> None:
         super().__init__()
         self.self_attn = Attention(config)
-        self.mlp = MLP(config)
-        self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
-        self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.mlp = Qwen3MLP(config)
+        self.input_layernorm = Qwen3RMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.post_attention_layernorm = Qwen3RMSNorm(
+            config.hidden_size, config.rms_norm_eps
+        )
 
     def forward(self, x, cos, sin, past_key=None, past_value=None, bias=None):
         attended, k, v = self.self_attn(
@@ -149,7 +127,7 @@ class LanguageModel(nn.Module):
         self.layers = nn.ModuleList(
             DecoderLayer(config) for _ in range(config.num_layers)
         )
-        self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.norm = Qwen3RMSNorm(config.hidden_size, config.rms_norm_eps)
 
 
 class AudioHeads(nn.Module):

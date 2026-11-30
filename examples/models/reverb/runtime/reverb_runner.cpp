@@ -1,5 +1,5 @@
 /*
- * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * Copyright (c) Software Mansion
  * All rights reserved.
  *
  * This source code is licensed under the BSD-style license found in the
@@ -127,7 +127,10 @@ class ReverbRunner::Impl {
     }
     limits_.prompt_tokens = read_int(backbone_, "get_max_prompt_tokens");
     limits_.reference_frames = read_int(backbone_, "get_max_reference_frames");
-    limits_.target_frames = read_int(backbone_, "get_max_target_frames");
+    // The programs can be exported separately, with different limits.
+    limits_.target_frames = std::min(
+        read_int(backbone_, "get_max_target_frames"),
+        read_int(codec_, "get_max_decode_frames"));
     limits_.sample_rate = read_int(codec_, "get_sample_rate");
     limits_.hop_length = read_int(codec_, "get_hop_length");
     limits_.min_encode_frames = read_int(codec_, "get_min_encode_frames");
@@ -218,12 +221,14 @@ class ReverbRunner::Impl {
           std::max(
               1, static_cast<int>(std::lround(options.duration * kFrameRate))));
     } else {
+      const int limit = static_cast<int>(limits_.target_frames);
       for (const auto& part : split_text(
                options.text,
                voice.transcript,
                pace,
-               static_cast<int>(kLongestSeconds * kFrameRate),
-               static_cast<int>(kPieceSeconds * kFrameRate))) {
+               options.speed,
+               std::min(limit, static_cast<int>(kLongestSeconds * kFrameRate)),
+               std::min(limit, static_cast<int>(kPieceSeconds * kFrameRate)))) {
         const double estimate =
             estimate_frames(part, voice.transcript, pace) / options.speed;
         pieces.emplace_back(

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * Copyright (c) Software Mansion
  * All rights reserved.
  *
  * This source code is licensed under the BSD-style license found in the
@@ -163,16 +163,20 @@ std::vector<std::string> split_text(
     const std::string& text,
     const std::string& reference_text,
     int reference_frames,
+    float speed,
     int longest,
     int piece) {
-  if (estimate_frames(text, reference_text, reference_frames) <= longest) {
+  const auto frames = [&](const std::string& part) {
+    return estimate_frames(part, reference_text, reference_frames) / speed;
+  };
+  if (frames(text) <= longest) {
     return {text};
   }
   std::vector<std::string> pieces;
   for (const auto& sentence : split_sentences(text)) {
     if (!pieces.empty()) {
       const std::string joined = pieces.back() + " " + sentence;
-      if (estimate_frames(joined, reference_text, reference_frames) <= piece) {
+      if (frames(joined) <= piece) {
         pieces.back() = joined;
         continue;
       }

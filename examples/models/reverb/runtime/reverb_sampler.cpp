@@ -1,5 +1,5 @@
 /*
- * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * Copyright (c) Software Mansion
  * All rights reserved.
  *
  * This source code is licensed under the BSD-style license found in the

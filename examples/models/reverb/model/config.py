@@ -1,4 +1,4 @@
-# Copyright (c) Meta Platforms, Inc. and affiliates.
+# Copyright (c) Software Mansion
 # All rights reserved.
 #
 # This source code is licensed under the BSD-style license found in the
@@ -28,6 +28,7 @@ class ReverbConfig:
     head_dim: int
     rms_norm_eps: float
     rope_theta: float
+    hidden_act: str = "silu"
     embedding_rank: int | None = None
 
     def __post_init__(self) -> None:
@@ -61,6 +62,7 @@ class ReverbConfig:
             head_dim=llm["head_dim"],
             rms_norm_eps=llm["rms_norm_eps"],
             rope_theta=rope.get("rope_theta", llm.get("rope_theta", 10000.0)),
+            hidden_act=llm.get("hidden_act", "silu"),
             embedding_rank=architecture.get("embedding_rank"),
         )
 

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * Copyright (c) Software Mansion
  * All rights reserved.
  *
  * This source code is licensed under the BSD-style license found in the
@@ -105,9 +105,10 @@ Audio read_wav(const std::string& path) {
   size_t samples_bytes = 0;
   size_t at = 12;
   while (at + 8 <= data.size()) {
-    const uint32_t size = read_u32(data.data() + at + 4);
+    const size_t size = read_u32(data.data() + at + 4);
+    const size_t remaining = data.size() - at - 8;
     const uint8_t* body = data.data() + at + 8;
-    const size_t available = std::min<size_t>(size, data.size() - at - 8);
+    const size_t available = std::min(size, remaining);
     if (!std::memcmp(data.data() + at, "fmt ", 4) && available >= 16) {
       format = read_u16(body);
       channels = read_u16(body + 2);
@@ -119,6 +120,9 @@ Audio read_wav(const std::string& path) {
     } else if (!std::memcmp(data.data() + at, "data", 4)) {
       samples = body;
       samples_bytes = available;
+    }
+    if (size >= remaining) {
+      break; // the last chunk, possibly truncated
     }
     at += 8 + size + (size & 1);
   }
