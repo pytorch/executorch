@@ -363,6 +363,7 @@ class GraphBuilder {
   void lower_max_pool2d(const Node& node);
   void lower_mean(const Node& node);
   void lower_sum(const Node& node);
+  bool lower_sum_of_slices(const Node& node);
   void lower_amax(const Node& node);
   void lower_softmax(const Node& node);
   void lower_softplus(const Node& node);
