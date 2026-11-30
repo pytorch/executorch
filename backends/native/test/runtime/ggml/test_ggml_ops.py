@@ -2553,6 +2553,68 @@ class GgmlOpsTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, r"2\^24"):
             self._check(Lambda(topk), (torch.tensor([[16777217, 2, 1]]),))
 
+    def test_sum_of_few_slices_adds_them(self):
+        def experts(x, w):
+            # 3 tokens' 8 expert rows, weighted and summed per token.
+            return (x * w.unsqueeze(-1)).view(3, 8, 64).sum(1)
+
+        cases = (
+            ("weighted_experts", experts, (torch.randn(24, 64), torch.rand(24))),
+            (
+                "keepdim",
+                lambda x: x.sum(1, keepdim=True),
+                (torch.randn(2, 5, 3, 4),),
+            ),
+            ("first_dim", lambda x: x.sum(0), (torch.randn(15, 6),)),
+        )
+        for name, fn, inputs in cases:
+            with self.subTest(name):
+                ops = collections.Counter()
+                self._check(Lambda(fn), inputs, graph_ops=ops)
+                self.assertEqual(ops["SUM_ROWS"], 0)
+                self.assertEqual(ops["CONT"], 0)
+
+    def test_weighted_sum_of_slices_forms_its_product_once(self):
+        # 3 tokens' 8 weighted expert rows: one product and 7 adds per graph,
+        # also when the graph returns the product too.
+        def summed(x, w):
+            return (x * w.unsqueeze(-1)).view(3, 8, 64).sum(1)
+
+        def summed_and_returned(x, w):
+            weighted = x * w.unsqueeze(-1)
+            return weighted, weighted.view(3, 8, 64).sum(1)
+
+        for name, fn in (("summed", summed), ("also_returned", summed_and_returned)):
+            with self.subTest(name):
+                ops = collections.Counter()
+                self._check(
+                    Lambda(fn), (torch.randn(24, 64), torch.rand(24)), graph_ops=ops
+                )
+                self.assertGreater(ops["MUL"], 0)
+                self.assertEqual(7 * ops["MUL"], ops["ADD"])
+
+    def test_weighted_sum_of_a_buffer_written_before_the_sum(self):
+        # The product reads the rows before the write, as eager does.
+        class WeightedRowsThenWrite(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("rows", torch.randn(1, 3, 8))
+
+            def forward(self, w, x, row):
+                weighted = self.rows * w
+                self.rows.index_copy_(1, row, x)
+                return weighted.sum(1)
+
+        self._check(
+            WeightedRowsThenWrite(),
+            (torch.rand(1, 3, 1), torch.randn(1, 1, 8), torch.tensor([1])),
+        )
+
+    def test_sum_of_many_slices_reduces_rows(self):
+        ops = collections.Counter()
+        self._check(Lambda(lambda x: x.sum(1)), (torch.randn(2, 16, 3),), graph_ops=ops)
+        self.assertGreater(ops["SUM_ROWS"], 0)
+
     def test_topk_of_softmax_sorts_once(self):
         # A router's probabilities over 16 experts, the top 4 of each token,
         # also as the graph's last op.

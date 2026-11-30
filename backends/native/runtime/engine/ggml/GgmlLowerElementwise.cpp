@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -420,7 +421,151 @@ void GraphBuilder::lower_mean(const Node& node) {
   set_single_output(node, TensorRef{result, std::move(sizes)});
 }
 
+namespace {
+
+// ggml-cuda adds up to 15 weighted slices in one kernel.
+constexpr int64_t kMaxSummedSlices = 15;
+
+// `product`'s operands when it multiplies a tensor of its shape by one scale
+// per row (ne0 1), as MoE weights its experts' rows.
+std::optional<std::pair<ggml_tensor*, ggml_tensor*>> row_scaled(
+    const ggml_tensor* product) {
+  if (product->op != GGML_OP_MUL || product->type != GGML_TYPE_F32) {
+    return std::nullopt;
+  }
+  const auto scales = [product](const ggml_tensor* t) {
+    return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && t->ne[0] == 1 &&
+        t->ne[1] == product->ne[1] && t->ne[2] == product->ne[2] &&
+        t->ne[3] == product->ne[3];
+  };
+  const auto full = [product](const ggml_tensor* t) {
+    return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) &&
+        ggml_are_same_shape(t, product);
+  };
+  ggml_tensor* a = product->src[0];
+  ggml_tensor* b = product->src[1];
+  if (full(a) && scales(b)) {
+    return std::pair{a, b};
+  }
+  if (full(b) && scales(a)) {
+    return std::pair{b, a};
+  }
+  return std::nullopt;
+}
+
+} // namespace
+
+// A sum over one middle dim of 2 to 15 slices adds strided views of them
+// rather than copying the dim innermost for a row reduction. A row-scaled
+// product, as MoE weights its experts, is formed in the [inner, n, outer] shape
+// the views read, as llama.cpp does, so ggml-cuda runs the product and the sum
+// as one kernel.
+bool GraphBuilder::lower_sum_of_slices(const Node& node) {
+  const TensorRef input = tensor_arg(node, "self", 0);
+  const NamedArgument* dtype = find_arg(node, "dtype", 3);
+  const NamedArgument* dim_arg = find_arg(node, "dim", 1);
+  if ((dtype != nullptr && dtype->arg.kind() != ArgKind::None) ||
+      dim_arg == nullptr || dim_arg->arg.kind() == ArgKind::None ||
+      (input.tensor->type != GGML_TYPE_F32 &&
+       input.tensor->type != GGML_TYPE_F16 &&
+       input.tensor->type != GGML_TYPE_BF16)) {
+    return false;
+  }
+  const std::vector<int64_t> dims = int_list(dim_arg->arg);
+  const size_t rank = input.sizes.size();
+  if (dims.size() != 1 || rank < 2) {
+    return false;
+  }
+  const auto dim = static_cast<size_t>(normalize_dim(dims[0], rank));
+  const int64_t n = input.sizes[dim];
+  if (dim == rank - 1 || n < 2 || n > kMaxSummedSlices) {
+    return false;
+  }
+  const auto product = [&](size_t begin, size_t end) {
+    return std::accumulate(
+        input.sizes.begin() + static_cast<std::ptrdiff_t>(begin),
+        input.sizes.begin() + static_cast<std::ptrdiff_t>(end),
+        int64_t{1},
+        std::multiplies<>());
+  };
+  const int64_t outer = product(0, dim);
+  const int64_t inner = product(dim + 1, rank);
+  ggml_context* ctx = instance_.context.get();
+  ggml_tensor* x = contiguous(as_f32(input.tensor));
+  const ggml_tensor* source = x;
+  while (source->op == GGML_OP_RESHAPE) {
+    source = source->src[0];
+  }
+  // The product is formed again here, after any in-place write lowered since
+  // the original: so only when the sum is its one reader, through views, and
+  // neither operand is storage the graph may write.
+  const auto sole_reader = [this](ValueId id) {
+    while (method_.graph.value(id).consumer_ids.size() == 1) {
+      const NodeId producer = method_.graph.value(id).producer_id;
+      if (!valid(producer)) {
+        return true;
+      }
+      const Node& view = method_.graph.node(producer);
+      const std::string key = view.is_call() ? op_key(view.target) : "";
+      if (key != "aten.view.default" && key != "aten.view_copy.default" &&
+          key != "aten.reshape.default" && key != "aten._unsafe_view.default") {
+        return true;
+      }
+      id = tensor_arg_id(view, "self", 0);
+    }
+    return false;
+  };
+  const auto writable = [this](const ggml_tensor* t) {
+    const ggml_tensor* root = storage_root(t);
+    return persistent_storage_.contains(root) ||
+        written_storage_.contains(root);
+  };
+  auto scaled =
+      source->ne[0] == inner && sole_reader(tensor_arg_id(node, "self", 0))
+      ? row_scaled(source)
+      : std::nullopt;
+  if (scaled && (writable(scaled->first) || writable(scaled->second))) {
+    scaled.reset();
+  }
+  ggml_tensor* slices = scaled
+      ? ggml_mul(
+            ctx,
+            ggml_reshape_3d(ctx, scaled->first, inner, n, outer),
+            ggml_reshape_3d(ctx, scaled->second, 1, n, outer))
+      : ggml_reshape_3d(ctx, x, inner, n, outer);
+  // The views enter the graph before the adds, as llama.cpp orders them, which
+  // ggml-cuda's fusion of consecutive adds needs.
+  std::vector<ggml_tensor*> views;
+  for (int64_t j = 0; j < n; ++j) {
+    views.push_back(ggml_view_2d(
+        ctx,
+        slices,
+        inner,
+        outer,
+        slices->nb[2],
+        static_cast<size_t>(j) * slices->nb[1]));
+    ggml_build_forward_expand(instance_.graph, views.back());
+  }
+  ggml_tensor* sum = views.front();
+  for (size_t j = 1; j < views.size(); ++j) {
+    sum = ggml_add(ctx, sum, views[j]);
+    ggml_build_forward_expand(instance_.graph, sum);
+  }
+  std::vector<int64_t> sizes = input.sizes;
+  if (bool_arg(node, "keepdim", 2, false)) {
+    sizes[dim] = 1;
+  } else {
+    sizes.erase(sizes.begin() + static_cast<std::ptrdiff_t>(dim));
+  }
+  set_as_output_type(
+      output_ids(node).at(0), TensorRef{reshape(ctx, sum, sizes), sizes});
+  return true;
+}
+
 void GraphBuilder::lower_sum(const Node& node) {
+  if (lower_sum_of_slices(node)) {
+    return;
+  }
   auto [rows, sizes] = reduced_rows(node, "sum");
   ggml_context* ctx = instance_.context.get();
   ggml_tensor* result = reshape(ctx, ggml_sum_rows(ctx, rows), sizes);
