@@ -702,3 +702,79 @@ TEST(OpScaledDotProductAttentionTest, SequenceTest) {
       out);
   EXPECT_TENSOR_CLOSE_WITH_TOL(ret, ret_expected_3, 1e-4, 1e-4);
 }
+
+// The cache copy must write exactly the span the caller validated: a
+// non-negative start, a non-negative length that fits after the start,
+// and exactly seq_len rows from each projected tensor. Both cases below
+// are safe to run before the fix: the first copies a single in-bounds
+// row, the second copies one in-bounds row for a two-row span, and
+// attention then reads only in-bounds cache rows. What differs after
+// the fix is that both are rejected before any copy happens.
+TEST(OpScaledDotProductAttentionTest, RejectsInvalidCacheCopySpan) {
+  TensorFactory<executorch::aten::ScalarType::Float> tfFloat;
+
+  const std::optional<executorch::aten::Tensor> attn_mask;
+  const std::optional<double> scale;
+
+  // A negative length passes the old checks (start + length still fits)
+  // but is not a length at all.
+  {
+    executorch::aten::Tensor query = tfFloat.ones({1, 1, 4, 4});
+    executorch::aten::Tensor key = tfFloat.ones({1, 1, 4, 4});
+    executorch::aten::Tensor value = tfFloat.ones({1, 1, 4, 4});
+    executorch::aten::Tensor key_cache = tfFloat.zeros({1, 5, 4, 4});
+    executorch::aten::Tensor value_cache = tfFloat.zeros({1, 5, 4, 4});
+    executorch::aten::Tensor out = tfFloat.zeros({1, 1, 4, 4});
+
+    executorch::runtime::KernelRuntimeContext context{};
+    torch::executor::native::sdpa_with_kv_cache_out(
+        context,
+        query,
+        key,
+        value,
+        key_cache,
+        value_cache,
+        /*start_pos=*/0,
+        /*seq_len=*/-1,
+        attn_mask,
+        /*dropout_p=*/0,
+        /*is_causal=*/false,
+        scale,
+        out);
+
+    EXPECT_EQ(context.failure_state(), torch::executor::Error::InvalidArgument);
+    EXPECT_TENSOR_EQ(key_cache, tfFloat.zeros({1, 5, 4, 4}));
+    EXPECT_TENSOR_EQ(value_cache, tfFloat.zeros({1, 5, 4, 4}));
+  }
+
+  // A two-row span validated against one-row projected tensors would
+  // copy a row the caller never validated.
+  {
+    executorch::aten::Tensor query = tfFloat.ones({1, 1, 4, 4});
+    executorch::aten::Tensor key = tfFloat.ones({1, 1, 4, 4});
+    executorch::aten::Tensor value = tfFloat.ones({1, 1, 4, 4});
+    executorch::aten::Tensor key_cache = tfFloat.zeros({1, 5, 4, 4});
+    executorch::aten::Tensor value_cache = tfFloat.zeros({1, 5, 4, 4});
+    executorch::aten::Tensor out = tfFloat.zeros({1, 1, 4, 4});
+
+    executorch::runtime::KernelRuntimeContext context{};
+    torch::executor::native::sdpa_with_kv_cache_out(
+        context,
+        query,
+        key,
+        value,
+        key_cache,
+        value_cache,
+        /*start_pos=*/0,
+        /*seq_len=*/2,
+        attn_mask,
+        /*dropout_p=*/0,
+        /*is_causal=*/false,
+        scale,
+        out);
+
+    EXPECT_EQ(context.failure_state(), torch::executor::Error::InvalidArgument);
+    EXPECT_TENSOR_EQ(key_cache, tfFloat.zeros({1, 5, 4, 4}));
+    EXPECT_TENSOR_EQ(value_cache, tfFloat.zeros({1, 5, 4, 4}));
+  }
+}
