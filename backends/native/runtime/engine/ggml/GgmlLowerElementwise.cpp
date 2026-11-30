@@ -352,8 +352,20 @@ void GraphBuilder::lower_binary(const Node& node, const std::string& key) {
   ggml_tensor* result = nullptr;
   std::vector<int64_t> sizes = left.sizes;
   if (rhs_arg.arg.kind() == ArgKind::Tensor) {
-    BinaryOperands operands = tensor_operands(
-        left, view(rhs_arg.arg.as_tensor().id), /*force_f32=*/false);
+    // ggml broadcasts only the right operand, so a sum or product whose left
+    // operand broadcasts takes it as the right one rather than repeating it.
+    TensorRef lhs_ref = left;
+    TensorRef rhs_ref = view(rhs_arg.arg.as_tensor().id);
+    const std::vector<int64_t> out_sizes =
+        broadcast_shape(left.sizes, rhs_ref.sizes);
+    if ((key == "aten.add.Tensor" || key == "aten.mul.Tensor") &&
+        reversed_extents(left.sizes) != reversed_extents(out_sizes) &&
+        reversed_extents(rhs_ref.sizes) == reversed_extents(out_sizes)) {
+      lhs_ref = rows_arg(node, "other", 1);
+      rhs_ref = view(tensor_arg_id(node, "self", 0));
+    }
+    BinaryOperands operands =
+        tensor_operands(lhs_ref, rhs_ref, /*force_f32=*/false);
     ggml_tensor* lhs = operands.lhs;
     ggml_tensor* right = operands.rhs;
     sizes = std::move(operands.sizes);
