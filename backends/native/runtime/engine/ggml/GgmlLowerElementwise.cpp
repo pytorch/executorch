@@ -169,6 +169,75 @@ bool GraphBuilder::lower_mul_by_host_flag(const Node& node) {
   return true;
 }
 
+// The top k of a router's softmax divided by their sum over the last dim
+// lowers to llama.cpp's normalization of its routing weights: reshape,
+// sum_rows, clamp, div and reshape, entered right after the top k's
+// get_rows, so ggml-cuda runs them with the softmax and top k as one kernel.
+// llama.cpp clamps the sum to at least 2^-14; this clamp's -inf bound keeps
+// every sum, as eager does.
+bool GraphBuilder::lower_normalized_topk(const Node& node) {
+  const ValueId self = tensor_arg_id(node, "self", 0);
+  const NodeId producer =
+      method_.graph.value(tensor_arg_id(node, "other", 1)).producer_id;
+  if (!valid(producer)) {
+    return false;
+  }
+  const Node& sum = method_.graph.node(producer);
+  const size_t rank = method_.graph.value(self).tensor_meta().sizes.size();
+  const NamedArgument* dim = find_arg(sum, "dim", 1);
+  const NamedArgument* dtype = find_arg(sum, "dtype", 3);
+  if (!sum.is_call() || op_key(sum.target) != "aten.sum.dim_IntList" ||
+      tensor_arg_id(sum, "self", 0) != self ||
+      !bool_arg(sum, "keepdim", 2, false) || dim == nullptr ||
+      dim->arg.kind() == ArgKind::None ||
+      (dtype != nullptr && dtype->arg.kind() != ArgKind::None)) {
+    return false;
+  }
+  const std::vector<int64_t> dims = int_list(dim->arg);
+  if (dims.size() != 1 ||
+      normalize_dim(dims.front(), rank) != static_cast<int64_t>(rank) - 1) {
+    return false;
+  }
+  const TensorRef values = view(self);
+  ggml_tensor* picked = values.tensor;
+  while (picked->op == GGML_OP_VIEW || picked->op == GGML_OP_RESHAPE) {
+    picked = picked->src[0];
+  }
+  // The views back to the router's gather, [1, k, rows], keep all of it as
+  // rows of k, so the sum's rows are the top k's.
+  const int nodes = ggml_graph_n_nodes(instance_.graph);
+  if (picked->op != GGML_OP_GET_ROWS || picked->type != GGML_TYPE_F32 ||
+      nodes == 0 || ggml_graph_node(instance_.graph, nodes - 1) != picked ||
+      picked->ne[0] != 1 || picked->ne[3] != 1 ||
+      !ggml_is_contiguous(values.tensor) ||
+      ggml_nelements(values.tensor) != ggml_nelements(picked) ||
+      values.sizes.back() != picked->ne[1]) {
+    return false;
+  }
+  ggml_context* ctx = instance_.context.get();
+  const int64_t k = picked->ne[1];
+  const int64_t rows = picked->ne[2];
+  ggml_tensor* weights = ggml_reshape_2d(ctx, picked, k, rows);
+  ggml_tensor* total = ggml_clamp(
+      ctx,
+      ggml_sum_rows(ctx, weights),
+      -std::numeric_limits<float>::infinity(),
+      std::numeric_limits<float>::infinity());
+  ggml_tensor* normalized =
+      ggml_reshape_3d(ctx, ggml_div(ctx, weights, total), 1, k, rows);
+  ggml_build_forward_expand(instance_.graph, normalized);
+  // The call's sizes: the declared ones bound dynamic dims.
+  const std::vector<int64_t>& sizes = values.sizes;
+  ggml_tensor* weights_view =
+      ggml_view_2d(ctx, normalized, k, rows, normalized->nb[2], 0);
+  set_single_output(
+      node,
+      TensorRef{
+          sizes.size() > 2 ? reshape(ctx, weights_view, sizes) : weights_view,
+          sizes});
+  return true;
+}
+
 namespace {
 
 // A block of each row of a matmul's result: `t` views columns [first, first +
@@ -264,6 +333,10 @@ void GraphBuilder::lower_binary(const Node& node, const std::string& key) {
   const NamedArgument& rhs_arg = require_arg(node, "other", 1);
   if (key == "aten.mul.Tensor" && rhs_arg.arg.kind() == ArgKind::Tensor &&
       lower_mul_by_host_flag(node)) {
+    return;
+  }
+  if (key == "aten.div.Tensor" && rhs_arg.arg.kind() == ArgKind::Tensor &&
+      lower_normalized_topk(node)) {
     return;
   }
   // ggml's binary kernels read the right operand at any strides and the left
