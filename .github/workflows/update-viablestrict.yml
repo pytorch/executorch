@@ -30,11 +30,8 @@ jobs:
           clickhouse-username: ${{ secrets.CLICKHOUSE_VIABLESTRICT_USERNAME }}
           clickhouse-password: ${{ secrets.CLICKHOUSE_VIABLESTRICT_PASSWORD }}
 
-      # Reporting only: a failure here (e.g. a transient GitHub API
-      # error while collecting failed jobs) must never turn the whole
-      # workflow red. "No green commit" is an expected outcome on some
-      # ticks, and the workflow conclusion should reflect the update
-      # step above, not this summary.
+      # Reporting only: "no green commit" is an expected outcome, and
+      # this summary must never turn the workflow red.
       - name: Summarize CI failures
         if: steps.update.outputs.latest_viable_sha == 'None'
         continue-on-error: true
