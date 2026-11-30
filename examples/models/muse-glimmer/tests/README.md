@@ -55,6 +55,8 @@ ctest --test-dir cmake-out/examples/models/muse-glimmer-batching -R '^muse_glimm
 CUDA loads the quantized DFlash2 export through the production backend factory
 and compares two sessions' greedy continuations with target-only execution across
 a sliding-window boundary. A second fixture in `controlled/` forces one session
-to accept all three proposals and the other to accept one. The native test checks
-the emitted tokens and committed cache positions, then reverses the packed order
-and checks the next round.
+to accept all three proposals and the other to accept one. Only the selected
+predecessor's row favors the expected next proposal. The native test checks the
+emitted tokens and cache positions, then reverses the packed order for the next
+round. A CUDA numerical test compares the lowered draft's tiled top-k IDs and
+all conditional scores with eager execution across one to four sessions.

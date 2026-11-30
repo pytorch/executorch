@@ -413,7 +413,7 @@ clone a session's cells by reference, sharing the prompt's KV rather than copyin
 For DFlash or DFlash2, export the tapped target and packed draft with
 `export_dflash --backend cuda --use-offgraph-kv-cache` (add `--draft-max-cells`
 and `--max-draft-owners`), then add `--dflash` to the serve command above. The
-CUDA verifier accepts 2 to D − 1 proposals for a trained block of size D.
+CUDA verifier accepts 2 to D - 1 proposals for a trained block of size D.
 Original DFlash can run static decode drafts in CUDA graphs. DFlash2 uses the
 dynamic draft method so the output projection can select the requested prefix.
 

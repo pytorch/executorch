@@ -322,7 +322,7 @@ CUDA DFlash and both DFlash2 backends run draft attention over the trained block
 For example, a D = 16 artifact processes 16 positions when N = 3. DFlash2
 projects and scores only the first N proposals. Changing D requires a new export.
 
-The CUDA batching verifier accepts 2 to D − 1 proposals. Draft proposals are
+The CUDA batching verifier accepts 2 to D - 1 proposals. Draft proposals are
 greedy on both batching backends. Per-request temperature, top-p, and top-k
 apply to target sampling.
 

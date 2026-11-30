@@ -6,12 +6,10 @@
 
 """Exportable DFlash sampling.
 
-These modules are exported as CUDA DFlash methods so draft sampling,
-speculative verification, and correction sampling run on the device. They
-mirror the host sampler in ``runtime/engine/sampling.h``: stable top-k,
-top-p over the sorted distribution, inverse-CDF sampling in original token
-order, and exact argmax at temperature 0. Uniforms are drawn in-graph; the
-pure functions take them explicitly so tests can pin them.
+The CUDA methods sample draft proposals and verify them against the target.
+Target sampling uses the filtering and inverse-CDF rules in
+``runtime/engine/sampling.h``. The DFlash2 sampler walks conditional scores
+in predecessor order, as in ``runtime/engine/dflash2_sampling.h``.
 """
 
 from __future__ import annotations

@@ -108,13 +108,14 @@ def _export_cuda_sampler_methods(
 STATIC_DRAFT_PREFIX = "draft_forward_"
 VERIFY_METHOD = "dflash_verify"
 VERIFY_ARGMAX_METHOD = "dflash_verify_argmax"
+SELECTOR_TOP_K_METHOD = "get_dflash_selector_top_k"
 DFLASH2_SAMPLE_METHOD = "dflash2_sample_argmax"
 
 
 def cuda_owner_verifier_programs(
     vocab_size: int, max_owners: int, block: int, selector_top_k: int = 0
 ) -> dict[str, torch.export.ExportedProgram]:
-    """Batched on-device verification of up to ``max_owners`` draft blocks."""
+    """Export target verification and, for DFlash2, greedy draft sampling."""
     from executorch.examples.models.muse_glimmer.model.dflash_token_sampler import (
         DFlash2ArgmaxSampler,
         DFlashOwnerArgmaxVerifier,
@@ -387,8 +388,6 @@ def prepare_cuda_packed_draft(
     session. Sliding layers use a symmetric per-query window; flat layers see
     all of the context and draft block.
     """
-    validate_dflash_export_options("cuda", True, draft_model.config)
-
     from executorch.examples.models.muse_glimmer.export.export_solo import (
         batched_sequence_manifest,
         cell_manifest,
@@ -508,7 +507,7 @@ def prepare_cuda_packed_draft(
     )
     if config.selector_top_k:
         # DFlash2 can vary the projected prefix at a fixed owner count.
-        metadata["get_dflash_selector_top_k"] = config.selector_top_k
+        metadata[SELECTOR_TOP_K_METHOD] = config.selector_top_k
     else:
         programs.update(
             _cuda_static_draft_programs(
@@ -556,7 +555,7 @@ def _dflash_constant_methods(
         "get_block_size": exported_block_size,
         "get_mask_token_id": draft_config.mask_token_id,
         "get_n_target_layers": draft_config.n_target_layers,
-        "get_dflash_selector_top_k": draft_config.selector_top_k,
+        SELECTOR_TOP_K_METHOD: draft_config.selector_top_k,
         "get_draft_sliding_window": (
             draft_config.sliding_window or 0
             if draft_config.sliding_window_pattern is not None

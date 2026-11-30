@@ -27,6 +27,10 @@ from torch.fx import Node
 from torch.library import triton_op, wrap_triton
 
 
+# A row must fit in one Triton thread block.
+MAX_TOPK_WIDTH = 4096
+
+
 def _next_power_of_2(x: int) -> int:
     """Return the smallest power of 2 >= x."""
     n = 1
@@ -137,9 +141,9 @@ def topk(
         raise ValueError(f"k ({k}) must be non-negative")
     if k > N:
         raise ValueError(f"k ({k}) is too big for dimension {dim} of size {N}")
-    if N > 4096:
+    if N > MAX_TOPK_WIDTH:
         raise ValueError(
-            f"N={N} exceeds max supported size 4096. "
+            f"N={N} exceeds max supported size {MAX_TOPK_WIDTH}. "
             "The kernel loads entire rows into one thread block."
         )
 
@@ -227,20 +231,14 @@ def _topk_abstract(
     return values, indices
 
 
-# The kernel loads an entire row into a single thread block via
-# tl.arange(0, BLOCK). For large N (e.g., vocab-sized topk with N=248K), this
-# exceeds Triton's register/shared memory limits.
-_MAX_N = 4096
-
-
 def plan(node: Node) -> ReplacementPlan:
     """The replacement pass's preflight for ``topk``: the Triton kernel for
-    rows of at most ``_MAX_N`` elements."""
+    rows of at most ``MAX_TOPK_WIDTH`` elements."""
     input_shape = node.args[0].meta["val"].shape
     dim = node.args[2] if len(node.args) > 2 else -1
     N = input_shape[dim]
-    if N > _MAX_N:
-        return regular_only("topk", f"N={N} > {_MAX_N}")
+    if N > MAX_TOPK_WIDTH:
+        return regular_only("topk", f"N={N} > {MAX_TOPK_WIDTH}")
     return ReplacementPlan(
         "topk",
         (

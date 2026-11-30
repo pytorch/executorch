@@ -621,23 +621,24 @@ def export_cuda_batching(  # noqa: C901
         del draft_programs, dflash_draft
     draft_methods = [name for name in programs if name.startswith("draft_forward")]
     cache_methods = forward_methods + draft_methods
-    verifiers = {}
+    speculative_methods = {}
     if device_sampling:
         print(f"Exporting {SAMPLE_METHOD} and {ARGMAX_METHOD}...")
         programs.update(sampler_programs(config.vocab_size))
         if "draft_forward" in programs:
             from executorch.examples.models.muse_glimmer.export.export_dflash import (
                 cuda_owner_verifier_programs,
+                SELECTOR_TOP_K_METHOD,
             )
 
-            verifiers = cuda_owner_verifier_programs(
+            speculative_methods = cuda_owner_verifier_programs(
                 config.vocab_size,
                 max_draft_owners,
                 draft_metadata["get_block_size"],
-                draft_metadata.get("get_dflash_selector_top_k", 0),
+                draft_metadata.get(SELECTOR_TOP_K_METHOD, 0),
             )
-            print(f"Exporting {', '.join(verifiers)}...")
-            programs.update(verifiers)
+            print(f"Exporting {', '.join(speculative_methods)}...")
+            programs.update(speculative_methods)
 
     def partitioner(name: str) -> CudaPartitioner:
         if name not in cache_methods:
@@ -706,7 +707,7 @@ def export_cuda_batching(  # noqa: C901
             do_quant_fusion_and_const_prop=True,
             memory_planning_pass=MemoryPlanningPass(alloc_graph_input=False),
             propagate_device_config=device_residency(
-                cache_methods, device_sampling, tuple(verifiers)
+                cache_methods, device_sampling, tuple(speculative_methods)
             ),
             emit_mutable_buffer_names=True,
         ),

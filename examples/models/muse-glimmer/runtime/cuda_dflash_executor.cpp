@@ -628,7 +628,7 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
     hidden_width = taps.sizes()[2];
   }
   ET_ASSIGN_OR_RETURN(
-      selector, detail::read_int_method(module, "get_dflash_selector_top_k"));
+      selector, detail::read_int_method(module, df::kSelectorTopK));
   const auto top_k = selector.value_or(0);
   ET_CHECK_OR_RETURN_ERROR(
       top_k >= 0 && top_k <= target->vocab_size() &&
@@ -1215,8 +1215,8 @@ bool MuseGlimmerCudaDFlashExecutor::draft(
   }
   const int q = static_cast<int>(owners.size()) * block_;
   const int c = static_cast<int>(plan->hidden.size() / row_bytes_);
-  // Decode contexts fit one block per owner; take the static, graph-captured
-  // draft. Longer contexts drain through the dynamic one.
+  // Original DFlash has a captured method for decode contexts that fit one
+  // block per owner.
   const bool use_static = proposals && static_drafts_[owners.size()] &&
       std::all_of(plan->counts.begin(), plan->counts.end(), [this](int n) {
                             return n <= block_;
@@ -1227,7 +1227,7 @@ bool MuseGlimmerCudaDFlashExecutor::draft(
     return false;
   }
   const int padded = static_cast<int>(plan->hidden.size() / row_bytes_);
-  const int k = padded + q;
+  const int kv_rows = padded + q;
   // Host-owned inputs are staged by the export's normal H2D boundary. Keep
   // their backing alive through the forward and its stream-fenced argmax.
   auto tokens = make_tensor_ptr(
@@ -1236,8 +1236,8 @@ bool MuseGlimmerCudaDFlashExecutor::draft(
       {1, padded, hidden_width_},
       std::move(plan->hidden),
       aten::ScalarType::BFloat16);
-  auto positions = make_tensor_ptr({k}, std::move(plan->positions));
-  auto order = make_tensor_ptr({k}, std::move(plan->kv_order));
+  auto positions = make_tensor_ptr({kv_rows}, std::move(plan->positions));
+  auto order = make_tensor_ptr({kv_rows}, std::move(plan->kv_order));
   const std::string method = use_static
       ? df::kStaticForwardPrefix + std::to_string(owners.size())
       : std::string(df::kForward);
@@ -1262,13 +1262,13 @@ bool MuseGlimmerCudaDFlashExecutor::draft(
       return false;
     }
     const auto scores = result->at(1).toTensor();
-    const int k = selector_top_k_;
     if (!dense(first) || first.scalar_type() != aten::ScalarType::Long ||
         first.dim() != 3 || first.size(0) != static_cast<int>(owners.size()) ||
-        first.size(1) != steps || first.size(2) != k || !dense(scores) ||
-        scores.scalar_type() != aten::ScalarType::Float || scores.dim() != 4 ||
-        scores.size(0) != first.size(0) || scores.size(1) != steps ||
-        scores.size(2) != k || scores.size(3) != k) {
+        first.size(1) != steps || first.size(2) != selector_top_k_ ||
+        !dense(scores) || scores.scalar_type() != aten::ScalarType::Float ||
+        scores.dim() != 4 || scores.size(0) != first.size(0) ||
+        scores.size(1) != steps || scores.size(2) != selector_top_k_ ||
+        scores.size(3) != selector_top_k_) {
       return false;
     }
     if (proposals) {

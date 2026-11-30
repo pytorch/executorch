@@ -24,9 +24,16 @@ class RejectByAnchor(torch.nn.Module):
         steps = torch.arange(candidate_ids.shape[1], device=candidate_ids.device)
         anchors = anchor_token_ids[:, None]
         selected = torch.where(steps[None] < anchors * 2 - 13, anchors, 15 - anchors)
-        return (
-            scores + (candidate_ids == selected[:, :, None])[:, :, None].float() * 100
+        chosen = candidate_ids == selected.unsqueeze(-1)
+        # Only the actual predecessor row favors the requested token. All other
+        # rows retain their unary scores, so a walk down the wrong row can diverge.
+        first_row = (
+            torch.arange(candidate_ids.shape[-1], device=candidate_ids.device) == 0
         )
+        predecessor = torch.cat(
+            (first_row.expand_as(chosen[:, :1]), chosen[:, :-1]), dim=1
+        )
+        return scores + (predecessor.unsqueeze(-1) & chosen.unsqueeze(-2)).float() * 100
 
 
 def initialize_controlled_weights(target, draft, owner_sensitive):

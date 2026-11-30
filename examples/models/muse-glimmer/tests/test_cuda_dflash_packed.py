@@ -38,9 +38,16 @@ from executorch.extension.llm.cache.reference_cache import AttendSpec, MaskKind
 from executorch.extension.llm.cache.update_and_attend import REGISTRY
 
 
-def models(block=4, head_dim=8):
+def models(block=4, head_dim=8, vocab_size=256, **draft_options):
     torch.manual_seed(123)
-    tc = replace(TINY_CONFIG, dim=32, n_layers=2, head_dim=head_dim, max_seq_len=128)
+    tc = replace(
+        TINY_CONFIG,
+        dim=32,
+        n_layers=2,
+        head_dim=head_dim,
+        max_seq_len=128,
+        vocab_size=vocab_size,
+    )
     target = MuseGlimmerModel(tc).to(torch.bfloat16).eval()
     target.activation_dtype = torch.bfloat16
     dc = DFlashConfig(
@@ -55,6 +62,7 @@ def models(block=4, head_dim=8):
         block_size=block,
         mask_token_id=255,
         max_seq_len=128,
+        **draft_options,
     )
     draft = DFlashDraftModel(dc, max_context_length=64).to(torch.bfloat16).eval()
     return target, draft
@@ -445,6 +453,50 @@ class PackedDraftCudaTest(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_exported_lowered_model_numerics_all_owner_counts(self):
+        target, draft = models(block=16, head_dim=16)
+        for owners, _, actual, expected in self._lowered_draft_outputs(target, draft):
+            torch.testing.assert_close(actual, expected, atol=0.035, rtol=0.035)
+            self.assertEqual(actual.shape, (1, owners * 16, 256))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_lowered_dflash2_candidate_ids_and_conditional_scores(self):
+        """Compare the tiled top-k and every predecessor row to eager on CUDA."""
+        from executorch.backends.cuda.triton.kernels.topk import MAX_TOPK_WIDTH
+
+        vocab = MAX_TOPK_WIDTH + 3
+        target, draft = models(
+            block=16,
+            head_dim=16,
+            vocab_size=vocab,
+            conv_kernel_size=2,
+            conv_group_size=8,
+            selector_rank=8,
+            selector_top_k=4,
+        )
+        # Separate the unary winners at BF16 precision. Either sign of h[..., 0]
+        # puts a winner in the short tail. The conditional codebooks stay random.
+        with torch.no_grad():
+            target.embed_tokens.weight[::2, 0] = 4
+            target.embed_tokens.weight[1::2, 0] = -4
+            target.lm_head.weight.zero_()
+            target.lm_head.weight[[1, 2, 3, vocab - 1, 5, 6, 7, vocab - 2], 0] = (
+                torch.tensor([1, 2, 4, 8, -1, -2, -4, -8], dtype=torch.bfloat16)
+            )
+        for owners, steps, actual, expected in self._lowered_draft_outputs(
+            target, draft
+        ):
+            ids, scores = actual
+            self.assertEqual(ids.shape, (owners, steps, 4))
+            self.assertEqual(scores.shape, (owners, steps, 4, 4))
+            torch.testing.assert_close(ids, expected[0], rtol=0, atol=0)
+            # Both terms of a conditional score originate in BF16 and can cancel.
+            # One BF16 ULP at 16 covers that cancellation near zero.
+            torch.testing.assert_close(scores, expected[1], rtol=0.025, atol=0.125)
+            self.assertTrue((ids[..., 0] >= MAX_TOPK_WIDTH).all())
+            if steps > 1:
+                self.assertFalse(torch.allclose(scores[:, 1:, 0], scores[:, 1:, 1]))
+
+    def _lowered_draft_outputs(self, target, draft):
         from executorch.backends.cuda.passes.lower_offgraph_kv import (
             CheckOffGraphKVStepWidthPass,
             LowerOffGraphKVPass,
@@ -453,9 +505,11 @@ class PackedDraftCudaTest(unittest.TestCase):
             OFFGRAPH_KV_READ_LEN_FQN,
             parse_offgraph_kv_manifest,
         )
+        from executorch.backends.cuda.triton.replacement_pass import (
+            ReplaceEdgeOpWithTritonOpPass,
+        )
         from executorch.exir import EdgeCompileConfig, to_edge
 
-        target, draft = models(block=16, head_dim=16)
         programs, manifest, _ = prepare_cuda_packed_draft(
             target,
             target.config,
@@ -474,6 +528,14 @@ class PackedDraftCudaTest(unittest.TestCase):
         )
         from executorch.backends.cuda.cuda_backend import _move_graph_nodes_to_device
 
+        if draft.candidate_selector is not None:
+            ReplaceEdgeOpWithTritonOpPass()(lowered.graph_module)
+            self.assertTrue(
+                any(
+                    node.target is torch.ops.triton.topk
+                    for node in lowered.graph_module.graph.nodes
+                )
+            )
         # Lowering deliberately frees runtime-owned cache storage for compilation.
         # The numerical harness supplies actual storage before the device move.
         for name, value in list(lowered.constants.items()):
@@ -489,15 +551,15 @@ class PackedDraftCudaTest(unittest.TestCase):
             target, draft, target.config, draft.config
         ).cuda()
         key = "tiny-lowered-model"
-        for counts in (
-            [0],
-            [3, 1],
-            [0, 2, 4],
-            [0, 0, 0, 0],
-            [1, 0, 3, 2],
-            [4, 4, 4, 4],
+        for counts, steps in (
+            ([0], 1),
+            ([3, 1], 3),
+            ([0, 2, 4], 7),
+            ([0, 0, 0, 0], 15),
+            ([1, 0, 3, 2], 3),
+            ([4, 4, 4, 4], 15),
         ):
-            context, queries = sum(counts), 16 * len(counts)
+            context = sum(counts)
             order, ctx_pos, block_pos = [], [], []
             offset = 0
             mask = torch.zeros(1, 1, 80, 128, dtype=torch.bool, device="cuda")
@@ -518,6 +580,8 @@ class PackedDraftCudaTest(unittest.TestCase):
                 torch.tensor(ctx_pos + block_pos, device="cuda"),
                 torch.tensor(order, device="cuda"),
             )
+            if draft.candidate_selector is not None:
+                args += (torch.arange(steps, device="cuda"),)
             lowered.constants[OFFGRAPH_KV_CELLS_FQN] = torch.arange(80, device="cuda")
             lowered.constants[OFFGRAPH_KV_READ_LEN_FQN] = torch.tensor(
                 [grouped], device="cuda"
@@ -536,10 +600,9 @@ class PackedDraftCudaTest(unittest.TestCase):
                 with torch.no_grad(), REGISTRY.active(key):
                     expected = oracle.draft_forward_packed(*args)
                     actual = module(*args)
-                torch.testing.assert_close(actual, expected, atol=0.035, rtol=0.035)
-                self.assertEqual(tuple(actual.shape), (1, queries, 256))
             finally:
                 REGISTRY.uninstall(key)
+            yield len(counts), steps, actual, expected
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_cell_step_writes_k_width_and_reads_only_block_queries(self):

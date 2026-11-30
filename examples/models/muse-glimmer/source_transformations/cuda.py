@@ -26,6 +26,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import triton
 import triton.language as tl
+from executorch.backends.cuda.triton.kernels.topk import MAX_TOPK_WIDTH
 from executorch.examples.models.muse_glimmer.model.dflash_model import (
     build_dflash_swa_mask,
     rotate_half,
@@ -490,13 +491,12 @@ def _dflash2_sample_argmax_fake(ids, scores):
 
 def dflash2_top_candidates(logits, k):
     """Compute vocabulary-wide top-k with CUDA's single-block top-k kernels."""
-    # The CUDA replacement for aten.topk handles at most 4096 columns.
-    tile = 4096
+    tile = MAX_TOPK_WIDTH
     vocab = logits.shape[-1]
     if vocab <= tile:
         return torch.topk(logits, k, dim=-1)
     chunks, tail = divmod(vocab, tile)
-    if chunks * k + min(tail, k) > tile or k > tile:
+    if chunks * k + min(tail, k) > tile:
         values, ids = torch.sort(logits, dim=-1, descending=True, stable=True)
         return values[..., :k].contiguous(), ids[..., :k].contiguous()
 

@@ -9,9 +9,10 @@
     python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py --output-dir DIR
     ET_MUSE_DFLASH_TINY_DIR=DIR ctest -R muse_glimmer_cuda_dflash
 
-The original fixture has vocabulary 256 and supports four owners. With
-`--dflash2`, export a synthetic quantized GGUF with the full vocabulary and
-a controlled model under `controlled/` for testing per-owner acceptance.
+The original fixture has vocabulary 256, 128 tapped hidden columns, a 16-token
+block, 32-token steps, and four owners. With `--dflash2`, export a quantized
+GGUF with the full vocabulary and a controlled model under `controlled/`
+for testing per-owner acceptance.
 """
 
 import argparse

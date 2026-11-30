@@ -34,6 +34,7 @@ inline constexpr char kForward[] = "draft_forward";
 inline constexpr char kBlock[] = "get_block_size";
 inline constexpr char kMask[] = "get_mask_token_id";
 inline constexpr char kTargetLayers[] = "get_n_target_layers";
+inline constexpr char kSelectorTopK[] = "get_dflash_selector_top_k";
 inline constexpr char kMaxOwners[] = "get_draft_max_owners";
 inline constexpr char kMaxWrite[] = "get_draft_max_step_tokens";
 inline constexpr char kMaxCells[] = "get_draft_offgraph_kv_max_cells";
@@ -42,10 +43,10 @@ inline constexpr char kMaxSeqs[] = "get_draft_offgraph_kv_max_seqs";
 inline constexpr char kSeqCapacity[] = "get_draft_offgraph_kv_seq_capacity";
 // Static draft_forward_{N}: N owners, each with at most one block of context.
 inline constexpr char kStaticForwardPrefix[] = "draft_forward_";
-// On-device verification of [owners, width] candidates; see
-// model/dflash_token_sampler.py.
+// Verify target logits against each owner's proposed tokens.
 inline constexpr char kVerify[] = "dflash_verify";
 inline constexpr char kVerifyArgmax[] = "dflash_verify_argmax";
+// Walk the DFlash2 draft's conditional scores to select those proposals.
 inline constexpr char kDFlash2Sample[] = "dflash2_sample_argmax";
 inline constexpr int kOwnerLimit = 4;
 
@@ -176,13 +177,10 @@ struct CudaDFlashStats {
   std::uint64_t failed_batches = 0;
 };
 
-// Model adapter over the existing CUDA target executor. Image prompts prefill
-// through the target's embeddings forward; their rows' taps then feed the
-// draft like any other context. Decode drafts
-// run the static draft_forward_{N} in CUDA graphs, as the target's static
-// methods do; longer contexts drain through the dynamic draft_forward. Drafts
-// are greedy; dflash_verify accepts or resamples them under each session's
-// sampling on the device, so only token IDs return to the host.
+// Image and text prompts feed target hidden states into the same draft cache.
+// Original DFlash can capture fixed-size decode drafts in CUDA graphs.
+// DFlash2 uses the dynamic draft method and samples its proposals on device.
+// Both use greedy proposals and the session's target sampling policy.
 class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
  public:
   static runtime::Result<MuseGlimmerBackend> create(
