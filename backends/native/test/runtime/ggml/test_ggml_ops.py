@@ -30,6 +30,7 @@ from executorch.backends.native.examples.hf_llm.export_hf_llm import (
 from executorch.exir.native import to_native
 from executorch.extension.llm.export.gguf import ExportableGGUFTensor
 from gguf import GGML_QUANT_SIZES, GGMLQuantizationType
+from gguf.quants import quantize as gguf_quantize
 from torch.export import Dim
 from torchao.quantization import (
     Int8DynamicActivationIntxWeightConfig,
@@ -491,6 +492,8 @@ def _run_ggml(  # noqa: C901
     fold_constants: bool = True,
     constant_bytes: list[int] | None = None,
     memory: list[tuple[str, int, int]] | None = None,
+    widest: list[int] | None = None,
+    key_extents: list[list[int]] | None = None,
 ):
     """Runs each step's inputs in order on one executable and returns each
     step's outputs as (bytes, shape) pairs. `graph_ops`, if given, collects
@@ -522,7 +525,7 @@ def _run_ggml(  # noqa: C901
         command.append(f"--input_sizes={';'.join(map(_shape_text, steps))}")
     if cuda_f32_accumulation_for_testing:
         command.append("--cuda_f32_accumulation_for_testing")
-    if graph_ops is not None:
+    if graph_ops is not None or widest is not None or key_extents is not None:
         command.append("--print_graph_ops")
     if allow_activation_quant_for_weight_only:
         command.append("--allow_activation_quant_for_weight_only")
@@ -545,13 +548,23 @@ def _run_ggml(  # noqa: C901
         )
     if result.returncode != 0:
         raise AssertionError(f"ggml_ptn_runner failed:\n{result.stderr}")
+    for line in result.stderr.splitlines() if widest is not None else []:
+        if line.startswith("ggml graph widest input-dependent dim:"):
+            widest.append(int(line.split()[-1]))
+    for line in result.stderr.splitlines() if key_extents is not None else []:
+        if line.startswith("ggml graph key extents:"):
+            key_extents.append([int(x) for x in line.split()[4:]])
     for line in result.stderr.splitlines() if graph_ops is not None else []:
         if line.startswith("ggml host integer checks per run:"):
             graph_ops["host integer checks"] += int(line.split()[-1])
+        elif line.startswith("ggml graph quantized matmuls:"):
+            graph_ops["quantized_matmuls"] += int(line.split()[-1])
         elif line.startswith("ggml graph ops:"):
             graph_ops.update(
                 {op: int(n) for op, n in (item.split("=") for item in line.split()[3:])}
             )
+        elif line.startswith("ggml mul_mat_id experts x tokens:"):
+            graph_ops.update(f"MUL_MAT_ID {shape}" for shape in line.split()[5:])
     for line in result.stderr.splitlines() if memory is not None else []:
         if match := re.match(
             r"ggml memory (.+): constants \d+ bytes, compute (\d+) bytes in (\d+)",
@@ -1256,6 +1269,25 @@ class GgmlOpsTest(unittest.TestCase):
                     rtol=2e-3,
                 )
 
+    def test_swiglu_of_packed_gate_up_runs_gate_and_up_matmuls(self):
+        # For one token as llama.cpp's FFN: one matmul per half of the packed
+        # weight, then one GLU, which ggml-cuda fuses into one matrix-vector
+        # kernel; more tokens keep the one matmul.
+        for tokens, matmuls in ((1, 2), (3, 1)):
+            with self.subTest(tokens=tokens):
+                ops = collections.Counter()
+                self._check(PackedGateUp(64), (torch.randn(tokens, 64),), graph_ops=ops)
+                self.assertGreater(ops["SWIGLU"], 0)
+                self.assertEqual(ops["MUL_MAT"], matmuls * ops["SWIGLU"])
+
+    def test_swiglu_of_packed_gate_up_with_short_rows(self):
+        # Rows shorter than 64 keep one matmul of the packed rows: ggml-hip's
+        # fused gate, up and GLU matrix-vector kernel is wrong for them.
+        ops = collections.Counter()
+        self._check(PackedGateUp(16), (torch.randn(1, 16),), graph_ops=ops)
+        self.assertGreater(ops["SWIGLU"], 0)
+        self.assertEqual(ops["MUL_MAT"], ops["SWIGLU"])
+
     def test_sigmoid(self):
         self._check(Lambda(torch.sigmoid), (torch.randn(2, 3, 4),))
 
@@ -1656,11 +1688,12 @@ class GgmlOpsTest(unittest.TestCase):
                 self._check(
                     model, (torch.randn(tokens, 64),), graph_ops=ops, **_MATMUL_TOL
                 )
-                # Per built graph: the router's softmax and mul_mat, and one
-                # mul_mat_id per expert projection.
+                # Per built graph: the router's softmax and mul_mat, and a
+                # mul_mat_id per expert projection, for one token one each
+                # for the packed gate_up's halves.
                 graphs = ops["SOFT_MAX"]
                 self.assertGreater(graphs, 0)
-                self.assertEqual(ops["MUL_MAT_ID"], 2 * graphs)
+                self.assertEqual(ops["MUL_MAT_ID"], (3 if tokens == 1 else 2) * graphs)
                 self.assertEqual(ops["MUL_MAT"], graphs)
 
     @unittest.skipIf(
@@ -1694,6 +1727,72 @@ class GgmlOpsTest(unittest.TestCase):
                 )
                 self.assertGreater(ops["MUL_MAT_ID"], 0)
                 self.assertEqual(ops["REPEAT"] > 0, repeats > 0)
+
+    def test_expert_ids_of_a_top_k_group_per_token(self):
+        # A router's top 2 of 4 experts for 3 tokens are 3 tokens of 2 experts.
+        weight = torch.randn(4, 16, 32) / 8
+
+        def fn(x, logits):
+            ids = torch.topk(logits, 2).indices.reshape(-1)
+            return torch.bmm(weight[ids], x.unsqueeze(-1)).squeeze(-1)
+
+        ops = collections.Counter()
+        self._check(
+            Lambda(fn),
+            (torch.randn(6, 32), torch.randperm(12).float().reshape(3, 4)),
+            graph_ops=ops,
+            **_MATMUL_TOL,
+        )
+        self.assertGreater(ops["MUL_MAT_ID 2x3"], 0)
+
+    def test_expert_ids_not_of_a_top_k_are_one_per_token(self):
+        # Ids [1, 6] that are no top-k's repeat experts, which one token of six
+        # experts may not.
+        weight = torch.randn(4, 16, 32) / 8
+
+        def fn(x, ids):
+            return torch.bmm(weight[ids.reshape(-1)], x.unsqueeze(-1)).squeeze(-1)
+
+        ops = collections.Counter()
+        self._check(
+            Lambda(fn),
+            (torch.randn(6, 32), torch.tensor([[1, 1, 2, 2, 3, 3]])),
+            graph_ops=ops,
+            **_MATMUL_TOL,
+        )
+        self.assertGreater(ops["MUL_MAT_ID 1x6"], 0)
+        self.assertEqual(ops["MUL_MAT_ID 6x1"], 0)
+
+    def test_expert_ids_past_1024_per_token_are_one_per_token(self):
+        # A token holds up to 1024 experts; its top 1025 run as 1025 tokens.
+        weight = torch.randn(1032, 4, 8) / 4
+        for k, layout in ((1024, "1024x1"), (1025, "1x1025")):
+            with self.subTest(k=k):
+
+                def fn(x, logits, k=k):
+                    ids = torch.topk(logits, k).indices.reshape(-1)
+                    return torch.bmm(weight[ids], x.unsqueeze(-1)).squeeze(-1)
+
+                ops = collections.Counter()
+                self._check(
+                    Lambda(fn),
+                    (torch.randn(k, 8), torch.randperm(1032).float().reshape(1, 1032)),
+                    graph_ops=ops,
+                    **_MATMUL_TOL,
+                )
+                self.assertGreater(ops[f"MUL_MAT_ID {layout}"], 0)
+
+    def test_expert_matmul_over_no_ids_is_refused(self):
+        # No experts per token flatten to no ids.
+        weight = torch.randn(4, 16, 32) / 8
+
+        def fn(x, ids):
+            return torch.bmm(weight[ids.reshape(-1)], x.unsqueeze(-1)).squeeze(-1)
+
+        with self.assertRaisesRegex(AssertionError, "without elements"):
+            self._check(
+                Lambda(fn), (torch.randn(0, 32), torch.zeros(3, 0, dtype=torch.long))
+            )
 
     def test_half_and_bfloat16_expert_matmuls(self):
         ids = torch.tensor([3, 0, 1, 3, 2, 0])
@@ -2485,6 +2584,227 @@ class GgmlOpsTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, r"2\^24"):
             self._check(Lambda(topk), (torch.tensor([[16777217, 2, 1]]),))
 
+    def test_sum_of_few_slices_adds_them(self):
+        def experts(x, w):
+            # 3 tokens' 8 expert rows, weighted and summed per token.
+            return (x * w.unsqueeze(-1)).view(3, 8, 64).sum(1)
+
+        cases = (
+            ("weighted_experts", experts, (torch.randn(24, 64), torch.rand(24))),
+            (
+                "keepdim",
+                lambda x: x.sum(1, keepdim=True),
+                (torch.randn(2, 5, 3, 4),),
+            ),
+            ("first_dim", lambda x: x.sum(0), (torch.randn(15, 6),)),
+        )
+        for name, fn, inputs in cases:
+            with self.subTest(name):
+                ops = collections.Counter()
+                self._check(Lambda(fn), inputs, graph_ops=ops)
+                self.assertEqual(ops["SUM_ROWS"], 0)
+                self.assertEqual(ops["CONT"], 0)
+
+    def test_weighted_sum_of_slices_forms_its_product_once(self):
+        # 3 tokens' 8 weighted expert rows: one product and 7 adds per graph,
+        # also when the graph returns the product too.
+        def summed(x, w):
+            return (x * w.unsqueeze(-1)).view(3, 8, 64).sum(1)
+
+        def summed_and_returned(x, w):
+            weighted = x * w.unsqueeze(-1)
+            return weighted, weighted.view(3, 8, 64).sum(1)
+
+        for name, fn in (("summed", summed), ("also_returned", summed_and_returned)):
+            with self.subTest(name):
+                ops = collections.Counter()
+                self._check(
+                    Lambda(fn), (torch.randn(24, 64), torch.rand(24)), graph_ops=ops
+                )
+                self.assertGreater(ops["MUL"], 0)
+                self.assertEqual(7 * ops["MUL"], ops["ADD"])
+
+    def test_weighted_sum_of_a_buffer_written_before_the_sum(self):
+        # The product reads the rows before the write, as eager does.
+        class WeightedRowsThenWrite(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("rows", torch.randn(1, 3, 8))
+
+            def forward(self, w, x, row):
+                weighted = self.rows * w
+                self.rows.index_copy_(1, row, x)
+                return weighted.sum(1)
+
+        self._check(
+            WeightedRowsThenWrite(),
+            (torch.rand(1, 3, 1), torch.randn(1, 1, 8), torch.tensor([1])),
+        )
+
+    def test_sum_of_many_slices_reduces_rows(self):
+        ops = collections.Counter()
+        self._check(Lambda(lambda x: x.sum(1)), (torch.randn(2, 16, 3),), graph_ops=ops)
+        self.assertGreater(ops["SUM_ROWS"], 0)
+
+    def test_topk_of_softmax_sorts_once(self):
+        # A router's probabilities over 16 experts, the top 4 of each token,
+        # also as the graph's last op.
+        logits = torch.randperm(48).float().reshape(3, 16) / 5
+        for name, router in (
+            ("values_and_indices", lambda x: torch.topk(torch.softmax(x, -1), 4)),
+            ("values", lambda x: torch.topk(torch.softmax(x, -1), 4).values),
+            (
+                "rank_3",
+                lambda x: torch.topk(torch.softmax(x.reshape(3, 1, 16), -1), 4),
+            ),
+        ):
+            with self.subTest(name):
+                ops = collections.Counter()
+                self._check(Lambda(router), (logits,), graph_ops=ops)
+                # One argsort and one gather per graph, not the NaN order's two
+                # sorts, three gathers and fill.
+                self.assertEqual(ops["ARGSORT"], ops["SOFT_MAX"])
+                self.assertEqual(ops["GET_ROWS"], ops["SOFT_MAX"])
+                self.assertEqual(ops["FILL"], 0)
+
+    @requires_option_tests
+    def test_exact_topk_of_softmax_keeps_nan_rows(self):
+        # exact_topk_for_testing ranks a softmax's NaN row as eager does, with
+        # the exact order's two argsorts instead of the router's one.
+        logits = torch.arange(32.0).reshape(2, 16) / 7
+        logits[0, 3] = float("nan")
+        ops = collections.Counter()
+        self._check(
+            Lambda(lambda x: torch.topk(torch.softmax(x, dim=-1), 4).values),
+            (logits,),
+            graph_ops=ops,
+            exact_topk_for_testing=True,
+        )
+        self.assertEqual(ops["ARGSORT"], 2 * ops["SOFT_MAX"])
+
+    def test_residual_sum_chains_through_its_left_operand(self):
+        # A residual, read again, plus a sum only it reads, reshaped as a MoE
+        # layer's output is: the sum is the left operand, unreshaped.
+        def block(residual, routed, shared):
+            out = (routed + shared).reshape(1, 3, 64)
+            return residual * 2, residual + out
+
+        ops = collections.Counter()
+        self._check(
+            Lambda(block),
+            (torch.randn(1, 3, 64), torch.randn(3, 64), torch.randn(3, 64)),
+            graph_ops=ops,
+        )
+        self.assertEqual(ops["RESHAPE"], 0)
+
+    def test_sum_and_product_broadcast_their_left_operand_unrepeated(self):
+        # A gate per token times its hidden state, as MoE shared experts scale
+        # theirs, and a row added to a matrix: ggml broadcasts the left operand
+        # as the right one, with no repeat.
+        x = torch.randn(3, 64)
+        for name, fn, left in (
+            ("gate_times_rows", lambda g, x: torch.sigmoid(g) * x, torch.randn(3, 1)),
+            ("row_plus_rows", lambda b, x: b + x, torch.randn(64)),
+            ("scale_times_rows", lambda w, x: w * x, torch.randn(1, 64)),
+        ):
+            with self.subTest(name):
+                ops = collections.Counter()
+                self._check(Lambda(fn), (left, x), graph_ops=ops)
+                self.assertEqual(ops["REPEAT"], 0)
+
+    def test_normalized_topk_of_softmax_follows_its_gather(self):
+        # A router's top 4 weights over their sum: llama.cpp's sum, clamp and
+        # division right after the gather, once per graph, also when the
+        # normalized weights are the graph's last op.
+        def normalized(x):
+            values, ids = torch.topk(torch.softmax(x, -1, dtype=torch.float), 4)
+            return ids, values / values.sum(dim=-1, keepdim=True)
+
+        logits = torch.randperm(48).float().reshape(3, 16) / 5
+        for name, router in (
+            ("indices_and_weights", normalized),
+            ("weights", lambda x: normalized(x)[1]),
+            ("rank_3", lambda x: normalized(x.reshape(3, 1, 16))),
+        ):
+            with self.subTest(name):
+                ops = collections.Counter()
+                self._check(Lambda(router), (logits,), graph_ops=ops)
+                self.assertEqual(ops["CLAMP"], ops["SOFT_MAX"])
+                self.assertEqual(ops["SUM_ROWS"], ops["SOFT_MAX"])
+                self.assertEqual(ops["DIV"], ops["SOFT_MAX"])
+                self.assertEqual(ops["ARGSORT"], ops["SOFT_MAX"])
+
+    def test_normalized_topk_of_softmax_through_views_that_keep_its_rows(self):
+        # A reshape that keeps rows of 4 still follows the gather.
+        def normalized(x):
+            values = torch.topk(torch.softmax(x, -1, dtype=torch.float), 4).values
+            values = values.reshape(3, 1, 4)
+            return values / values.sum(dim=-1, keepdim=True)
+
+        ops = collections.Counter()
+        logits = torch.randperm(48).float().reshape(3, 16) / 5
+        self._check(Lambda(normalized), (logits,), graph_ops=ops)
+        self.assertGreater(ops["CLAMP"], 0)
+        self.assertEqual(ops["CLAMP"], ops["SOFT_MAX"])
+
+    def test_normalized_topk_of_softmax_through_views_that_regroup_it(self):
+        # A slice, a trailing unit dim and rows of 2: the sum's rows are no
+        # longer the top k's, so it is an ordinary division.
+        logits = torch.randperm(32).float().reshape(2, 16) / 5
+        for name, regroup in (
+            ("slice", lambda v: v[..., :2]),
+            ("unsqueeze", lambda v: v.unsqueeze(-1)),
+            ("rows_of_two", lambda v: v.reshape(2, 2, 2)),
+        ):
+            with self.subTest(name):
+
+                def normalized(x, regroup=regroup):
+                    v = torch.topk(torch.softmax(x, -1, dtype=torch.float), 4).values
+                    v = regroup(v)
+                    return v / v.sum(dim=-1, keepdim=True)
+
+                ops = collections.Counter()
+                self._check(Lambda(normalized), (logits,), graph_ops=ops)
+                self.assertEqual(ops["CLAMP"], 0)
+
+    def test_normalized_topk_of_softmax_resizes_with_its_tokens(self):
+        # A router exported for up to 8 tokens and called with 5 and 2.
+        class Router(torch.nn.Module):
+            def forward(self, x):
+                values, ids = torch.topk(torch.softmax(x, -1, dtype=torch.float), 4)
+                return ids, values / values.sum(dim=-1, keepdim=True)
+
+        model = Router()
+        steps = [(torch.randperm(16 * n).float().reshape(n, 16) / 9,) for n in (5, 2)]
+        ep = torch.export.export(
+            model, steps[0], dynamic_shapes={"x": {0: Dim("tokens", min=2, max=8)}}
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            outdir = Path(tmp)
+            package = outdir / "model.ptn"
+            to_native(ep).save(str(package))
+            actual = _run_ggml(package, steps, outdir, 2, resize=True)
+        for inputs, outputs in zip(steps, actual):
+            expected = model(*inputs)
+            (raw, shape) = outputs[1]
+            self.assertEqual(shape, tuple(expected[1].shape))
+            torch.testing.assert_close(
+                torch.frombuffer(bytearray(raw), dtype=torch.float32).reshape(shape),
+                expected[1],
+            )
+
+    @unittest.skipIf(
+        _BACKEND in ("cuda", "hip"),
+        "ggml-cuda's fused top-k of a softmax returns -FLT_MAX for a NaN row",
+    )
+    def test_topk_of_softmax_keeps_nan_rows(self):
+        logits = torch.arange(32.0).reshape(2, 16) / 7
+        logits[0, 3] = float("nan")
+        self._check(
+            Lambda(lambda x: torch.topk(torch.softmax(x, dim=-1), 4).values),
+            (logits,),
+        )
+
     def test_symbolic_neg_slices_from_the_end(self):
         class Tail(torch.nn.Module):
             def forward(self, x, buffer):
@@ -2819,6 +3139,101 @@ class GgmlOpsTest(unittest.TestCase):
                 for ((raw, shape),), inputs in zip(outputs, steps):
                     actual = torch.frombuffer(bytearray(raw), dtype=torch.float32)
                     torch.testing.assert_close(actual.reshape(shape), model(*inputs))
+
+    def test_sdpa_key_prefix_of_a_cache_past_65536_keys(self):
+        # The keys' positions span the whole cache, which the host evaluates
+        # to find the attended prefix: past 2^16 keys too, so the call computes
+        # over the 256-key bucket of its positions. Only the positions of all
+        # keys, which read no input, still span the cache.
+        key_extents, widest = [], []
+        self._check_key_extents(
+            LongCacheMask(131072),
+            (torch.randn(1, 2, 3, 32), torch.tensor([7, 8, 9])),
+            key_extents,
+            widest,
+        )
+        # The compile-time graph covers the whole cache, the call's a bucket.
+        self.assertEqual(key_extents, [[131072], [256]])
+        self.assertEqual(widest, [131072, 256])
+
+    def test_sdpa_key_prefix_of_a_sliding_window_past_65536_keys(self):
+        # The causal comparison times a window bound over a cache past 2^16
+        # keys: both search the ascending key positions; the window's suffix
+        # leaves the causal comparison's bucket.
+        key_extents = []
+        self._check_key_extents(
+            LongCacheMask(131072, window=4),
+            (torch.randn(1, 2, 3, 32), torch.tensor([7, 8, 9])),
+            key_extents,
+        )
+        self.assertEqual(key_extents, [[131072], [256]])
+
+    def test_sdpa_key_prefix_of_keys_out_of_order(self):
+        # Key positions out of order are scanned: key 400 holds position 0,
+        # which every query attends, so attention covers keys up to it. In
+        # order, the same queries attend only the first bucket.
+        class KeyPositionsMask(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("keys", torch.randn(1, 2, 512, 32))
+                self.register_buffer("values", torch.randn(1, 2, 512, 32))
+
+            def forward(self, q, key_positions, positions):
+                mask = key_positions[None, :] <= positions[:, None]
+                return F.scaled_dot_product_attention(
+                    q, self.keys, self.values, attn_mask=mask
+                )
+
+        out_of_order = torch.arange(512)
+        out_of_order[400] = 0
+        for key_positions, extent in ((out_of_order, 512), (torch.arange(512), 256)):
+            with self.subTest(extent=extent):
+                key_extents = []
+                self._check_key_extents(
+                    KeyPositionsMask(),
+                    (torch.randn(1, 2, 2, 32), key_positions, torch.tensor([3, 4])),
+                    key_extents,
+                )
+                self.assertEqual(key_extents, [[512], [extent]])
+
+    def test_sdpa_over_no_keys_is_refused(self):
+        # The key positions are the compare's right operand, and there are none.
+        class NoKeys(torch.nn.Module):
+            def forward(self, q, k, v, key_positions, positions):
+                mask = positions[:, None] < key_positions[None, :]
+                return F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+
+        inputs = (
+            torch.randn(1, 2, 3, 32),
+            torch.randn(1, 2, 0, 32),
+            torch.randn(1, 2, 0, 32),
+            torch.zeros(0, dtype=torch.long),
+            torch.tensor([7, 8, 9]),
+        )
+        with self.assertRaisesRegex(AssertionError, "without elements"):
+            self._check(NoKeys(), inputs)
+
+    def _check_key_extents(self, model, inputs, key_extents, widest=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            outdir = Path(tmp)
+            package = outdir / "model.ptn"
+            to_native(torch.export.export(model, inputs)).save(str(package))
+            ((raw, shape),) = _run_ggml(
+                package,
+                [inputs],
+                outdir,
+                1,
+                widest=widest,
+                key_extents=key_extents,
+            )[0]
+        with torch.no_grad():
+            expected = model(*inputs)
+        torch.testing.assert_close(
+            torch.frombuffer(bytearray(raw), dtype=torch.float32).reshape(shape),
+            expected,
+            atol=1e-2,
+            rtol=1e-2,
+        )
 
     def test_sdpa_key_prefix_of_overflowing_positions(self):
         # The host folds positions + 1 for the key extent before the engine
@@ -3977,6 +4392,54 @@ class GgmlQwen35Test(unittest.TestCase):
         self.assertGreater(compiled[1], 0)
         self.assertEqual(memory[-1][1:], compiled[1:])
 
+    def test_calls_on_a_128k_cache_compute_over_one_key_bucket(self):
+        # A cache past 2^16 keys: a prefill from position 0 and the decode
+        # steps after it attend the first 256-key bucket, and nothing they
+        # compute from their inputs spans the cache.
+        model = self._model()
+        tokens = torch.randint(0, 128, (18,))
+        steps = [(tokens[:16].view(1, 16), torch.arange(16))] + [
+            (tokens[i : i + 1].view(1, 1), torch.tensor([i])) for i in (16, 17)
+        ]
+        with native_gdn_rules(model), torch.no_grad():
+            wrapper = LastTokenLM(model, 131072).eval()
+            one = (
+                torch.zeros(1, 1, dtype=torch.long),
+                torch.zeros(1, dtype=torch.long),
+            )
+            programs = {
+                "forward": torch.export.export(wrapper, one, strict=True),
+                "prefill": export_prefill(wrapper, 64),
+            }
+            eager = copy.deepcopy(wrapper)
+            expected = [eager(*inputs) for inputs in steps]
+        key_extents, widest = [], []
+        with tempfile.TemporaryDirectory() as tmp:
+            outdir = Path(tmp)
+            package = outdir / "tiny_qwen35.ptn"
+            to_native(programs).save(str(package))
+            outputs = _run_ggml(
+                package,
+                steps,
+                outdir,
+                1,
+                resize=True,
+                method="prefill;forward;forward",
+                key_extents=key_extents,
+                widest=widest,
+            )
+        # Each method's compile-time graph covers the cache; the prefill and
+        # the first decode step build their own.
+        self.assertEqual(key_extents, [[131072], [131072], [256], [256]])
+        self.assertEqual(widest[2:], [256, 256])
+        for step, (step_outputs, reference) in enumerate(zip(outputs, expected)):
+            ((raw, shape),) = step_outputs
+            with self.subTest(step=step):
+                actual = torch.frombuffer(bytearray(raw), dtype=torch.float32)
+                torch.testing.assert_close(
+                    actual.reshape(shape), reference, **_MATMUL_TOL
+                )
+
     def _model(self):
         torch.manual_seed(5)
         config = Qwen3_5TextConfig(
@@ -4058,21 +4521,40 @@ class GgmlQwen35Test(unittest.TestCase):
                 )
 
 
+class PackedGateUp(torch.nn.Module):
+    def __init__(self, features: int) -> None:
+        super().__init__()
+        self.gate_up = torch.nn.Linear(features, 64, bias=False)
+
+    def forward(self, x):
+        gate, up = self.gate_up(x).chunk(2, dim=-1)
+        return F.silu(gate) * up
+
+
 class GgmlMoeTest(unittest.TestCase):
     """Tiny transformers MoE text models with batched_mm experts, whose expert
     projections run as ggml_mul_mat_id."""
 
-    def _check_model(self, config):
+    def _check_model(
+        self,
+        config,
+        tokens=3,
+        quantize=False,
+        allow_activation_quant_for_weight_only=False,
+        tol=1e-3,
+    ):
         torch.manual_seed(3)
         model = AutoModelForCausalLM.from_config(
             config, experts_implementation="batched_mm"
         ).eval()
+        if quantize:
+            self._q8_0_matmul_weights(model)
         model.config._attn_implementation = "sdpa"
         model.generation_config.use_cache = True
         model.generation_config.cache_implementation = "static"
         wrapper = LastTokenLM(model, 16).eval()
-        inputs = (torch.randint(0, 64, (1, 3)), torch.arange(3))
-        with torch.no_grad():
+        inputs = (torch.randint(0, 64, (1, tokens)), torch.arange(tokens))
+        with native_gdn_rules(model), torch.no_grad():
             ep = torch.export.export(wrapper, inputs, strict=True)
             expected = copy.deepcopy(wrapper)(*inputs)
         ops = collections.Counter()
@@ -4080,58 +4562,145 @@ class GgmlMoeTest(unittest.TestCase):
             outdir = Path(tmp)
             package = outdir / "moe.ptn"
             to_native(ep).save(str(package))
-            (((raw, shape),),) = _run_ggml(package, [inputs], outdir, 1, graph_ops=ops)
+            (((raw, shape),),) = _run_ggml(
+                package,
+                [inputs],
+                outdir,
+                1,
+                graph_ops=ops,
+                allow_activation_quant_for_weight_only=(
+                    allow_activation_quant_for_weight_only
+                ),
+            )
         actual = torch.frombuffer(bytearray(raw), dtype=torch.float32)
-        torch.testing.assert_close(
-            actual.reshape(shape), expected, atol=1e-3, rtol=1e-3
+        torch.testing.assert_close(actual.reshape(shape), expected, atol=tol, rtol=tol)
+        return ops
+
+    @staticmethod
+    def _q8_0_matmul_weights(model):
+        """Every linear's weight and stacked expert projection as GGUF Q8_0
+        blocks of its values."""
+        for module in list(model.modules()):
+            for name, param in list(module.named_parameters(recurse=False)):
+                if (
+                    isinstance(module, torch.nn.Embedding)
+                    or param.dim() not in (2, 3)
+                    or (param.dim() == 2 and not isinstance(module, torch.nn.Linear))
+                    or param.shape[-1] % 32
+                ):
+                    continue
+                raw = gguf_quantize(
+                    param.detach().float().numpy(), GGMLQuantizationType.Q8_0
+                )
+                setattr(
+                    module,
+                    name,
+                    torch.nn.Parameter(
+                        ExportableGGUFTensor.from_raw(
+                            torch.from_numpy(raw), "q8_0", torch.float32
+                        ),
+                        requires_grad=False,
+                    ),
+                )
+
+    def test_quantized_matmuls_run_in_f32_without_activation_quant(self):
+        # Q8_0 linears and experts of a dense, an MoE and a Gemma 4 MoE model.
+        # Without activation quantization every matmul reads F32 weights and
+        # the logits match eager's as closely as float weights do; with it,
+        # ggml's quantized matmuls run.
+        dense = Qwen3_5TextConfig(
+            vocab_size=64,
+            hidden_size=64,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            layer_types=["linear_attention", "full_attention"],
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            linear_num_key_heads=2,
+            linear_num_value_heads=4,
+            linear_key_head_dim=16,
+            linear_value_head_dim=16,
+            max_position_embeddings=64,
+            tie_word_embeddings=False,
+            rope_parameters=self._qwen3_5_moe_config().rope_parameters,
         )
-        self.assertGreater(ops["MUL_MAT_ID"], 0)
+        # The dense model's Gated DeltaNet layer exports decode only.
+        for name, config, tokens in (
+            ("qwen3_5", dense, 1),
+            ("qwen3_5_moe", self._qwen3_5_moe_config(), 3),
+            ("gemma4_moe", self._gemma4_moe_config(), 3),
+        ):
+            for allow in (False, True):
+                with self.subTest(name, allow=allow):
+                    ops = self._check_model(
+                        config,
+                        tokens,
+                        quantize=True,
+                        allow_activation_quant_for_weight_only=allow,
+                        tol=5e-2 if allow else 1e-3,
+                    )
+                    self.assertGreater(ops["MUL_MAT"], 0)
+                    self.assertEqual(ops["MUL_MAT_ID"] > 0, name != "qwen3_5")
+                    self.assertEqual(ops["quantized_matmuls"] > 0, allow)
 
     def test_qwen3_5_moe(self):
-        self._check_model(
-            Qwen3_5MoeTextConfig(
-                vocab_size=64,
-                hidden_size=64,
-                num_hidden_layers=1,
-                layer_types=["full_attention"],
-                num_attention_heads=4,
-                num_key_value_heads=2,
-                head_dim=16,
-                num_experts=4,
-                num_experts_per_tok=2,
-                moe_intermediate_size=32,
-                shared_expert_intermediate_size=32,
-                max_position_embeddings=64,
-                tie_word_embeddings=False,
-                rope_parameters={
-                    "rope_type": "default",
-                    "rope_theta": 1e7,
-                    "partial_rotary_factor": 0.25,
-                    "mrope_section": [2, 1, 1],
-                    "mrope_interleaved": True,
-                },
-            )
+        # For one token the experts' packed gate_up runs as gate and up expert
+        # matmuls, then one GLU, as llama.cpp runs MoE, and so does the shared
+        # expert; more tokens keep one expert matmul of the packed rows.
+        for tokens, matmuls in ((1, 3), (3, 2)):
+            with self.subTest(tokens=tokens):
+                ops = self._check_model(self._qwen3_5_moe_config(), tokens)
+                self.assertEqual(ops["MUL_MAT_ID"], matmuls * ops["ARGSORT"])
+                self.assertEqual(ops["SWIGLU"], 2 * ops["ARGSORT"])
+
+    @staticmethod
+    def _qwen3_5_moe_config():
+        return Qwen3_5MoeTextConfig(
+            vocab_size=64,
+            hidden_size=64,
+            num_hidden_layers=1,
+            layer_types=["full_attention"],
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            num_experts=4,
+            num_experts_per_tok=2,
+            moe_intermediate_size=32,
+            shared_expert_intermediate_size=32,
+            max_position_embeddings=64,
+            tie_word_embeddings=False,
+            rope_parameters={
+                "rope_type": "default",
+                "rope_theta": 1e7,
+                "partial_rotary_factor": 0.25,
+                "mrope_section": [2, 1, 1],
+                "mrope_interleaved": True,
+            },
+        )
+
+    @staticmethod
+    def _gemma4_moe_config():
+        return Gemma4TextConfig(
+            vocab_size=64,
+            hidden_size=64,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            layer_types=["full_attention"],
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            global_head_dim=16,
+            enable_moe_block=True,
+            num_experts=4,
+            top_k_experts=2,
+            moe_intermediate_size=32,
+            max_position_embeddings=64,
         )
 
     def test_gemma4_moe(self):
-        self._check_model(
-            Gemma4TextConfig(
-                vocab_size=64,
-                hidden_size=64,
-                intermediate_size=64,
-                num_hidden_layers=1,
-                layer_types=["full_attention"],
-                num_attention_heads=4,
-                num_key_value_heads=2,
-                head_dim=16,
-                global_head_dim=16,
-                enable_moe_block=True,
-                num_experts=4,
-                top_k_experts=2,
-                moe_intermediate_size=32,
-                max_position_embeddings=64,
-            )
-        )
+        ops = self._check_model(self._gemma4_moe_config())
+        self.assertGreater(ops["MUL_MAT_ID"], 0)
 
 
 class GgmlKeyExtentTest(unittest.TestCase):
@@ -4187,6 +4756,19 @@ def _gated_delta_rule_inputs(tokens: int, heads: int = 4, dim: int = 16):
     return (*qkv, g, beta)
 
 
+class _ResetAtStart(torch.nn.Module):
+    """A state the call keeps, zeroed by a flag where a sequence starts."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("state", torch.ones(4, 8))
+
+    def forward(self, x, position):
+        self.state.mul_((position[:1] != 0).to(self.state.dtype))
+        self.state.add_(x)
+        return self.state + x
+
+
 class _GatedDeltaRule(torch.nn.Module):
     def __init__(self, qk_l2norm: bool, snapshots: int = 1) -> None:
         super().__init__()
@@ -4210,6 +4792,92 @@ class _StatefulGatedDeltaRule(torch.nn.Module):
         out, state = gated_delta_rule_op(q, k, v, g, beta, self.state, True)
         self.state.copy_(state)
         return out
+
+
+class _IntegerTimesHalfFlag(torch.nn.Module):
+    """An integer tensor times a half flag: the product is half."""
+
+    def forward(self, counts, position):
+        return counts * (position[:1] != 0).half()
+
+
+class _FlagProductOfWrittenCache(torch.nn.Module):
+    """A flag product of a cache read between two writes: eager's product is a
+    new tensor, so a sum after the second write still sees the first."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("cache", torch.zeros(1, 4, 8))
+
+    def forward(self, x, row, position):
+        written = self.cache.index_copy_(1, row, x)
+        kept = written * (position[:1] != 0).to(x.dtype)
+        self.cache.index_copy_(1, row, x * 2.0)
+        return kept + 1.0
+
+
+class GgmlHostFlagTest(unittest.TestCase):
+    """A product with a flag the host computes from a call's integer inputs
+    skips the product where the flag is 1; elsewhere it multiplies."""
+
+    def _check_steps(self, module, steps, graph_ops=None):
+        ep = torch.export.export(copy.deepcopy(module), steps[0])
+        eager = copy.deepcopy(module)
+        expected = [eager(*inputs) for inputs in steps]
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp) / "flag.ptn"
+            to_native(ep).save(str(package))
+            outputs = _run_ggml(package, steps, Path(tmp), 1, graph_ops=graph_ops)
+        for step, ((raw, shape), want) in enumerate(
+            zip((o for (o,) in outputs), expected, strict=True)
+        ):
+            with self.subTest(step=step):
+                got = torch.frombuffer(bytearray(raw), dtype=want.dtype)
+                torch.testing.assert_close(got.reshape(shape), want, rtol=0, atol=0)
+
+    def test_reset_flag_specializes_per_call(self):
+        self._check_steps(
+            _ResetAtStart(),
+            [
+                (torch.randn(4, 8), torch.tensor([position]))
+                for position in (0, 1, 2, 0, 1)
+            ],
+        )
+
+    def test_flag_of_one_skips_the_product(self):
+        ops = collections.Counter()
+        self._check_steps(
+            _ResetAtStart(),
+            [(torch.randn(4, 8), torch.tensor([position])) for position in (1, 2, 3)],
+            graph_ops=ops,
+        )
+        # Only the graph compile builds, before any flag is known, multiplies.
+        self.assertEqual(ops["MUL"], 1)
+
+    def test_flag_of_zero_multiplies(self):
+        ops = collections.Counter()
+        self._check_steps(
+            _ResetAtStart(),
+            [(torch.randn(4, 8), torch.tensor([0])) for _ in range(2)],
+            graph_ops=ops,
+        )
+        # The calls' graph multiplies, not only the one compile builds.
+        self.assertGreater(ops["MUL"], 1)
+
+    def test_integer_operand_of_a_half_product(self):
+        self._check_steps(
+            _IntegerTimesHalfFlag(),
+            [(torch.arange(6), torch.tensor([position])) for position in (1, 0, 2)],
+        )
+
+    def test_product_of_written_cache_keeps_the_first_write(self):
+        self._check_steps(
+            _FlagProductOfWrittenCache(),
+            [
+                (torch.randn(1, 1, 8), torch.tensor([row]), torch.tensor([position]))
+                for row, position in ((1, 1), (2, 1), (3, 0))
+            ],
+        )
 
 
 class GgmlGatedDeltaRuleTest(unittest.TestCase):
