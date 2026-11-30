@@ -303,11 +303,11 @@ _EXACT_GELU_ONLY_ON_CPU = [
     )
     for v in _VARIANTS
     for name, flags, excluded in [
-        ("", [], []),
-        ("_act_quant", ["--allow_activation_quant_for_weight_only"], ["elu_float.elu_f32_alpha_*"] + _INT8_ACT_UNMODELED + _EXACT_TOPK_ONLY + (_EXACT_GELU_ONLY_ON_CPU if v["device"] == "cpu" else [])),
-        ("_no_linear", [], ["linear_*", "*.quantized_*", "elu_float.elu_f32_alpha_*"] + _EXACT_TOPK_ONLY + (_EXACT_GELU_ONLY_ON_CPU if v["device"] == "cpu" else [])),
+        ("", ["--dequantize_weight_only_for_testing"], []),
+        ("_act_quant", [], ["elu_float.elu_f32_alpha_*"] + _INT8_ACT_UNMODELED + _EXACT_TOPK_ONLY + (_EXACT_GELU_ONLY_ON_CPU if v["device"] == "cpu" else [])),
+        ("_no_linear", ["--dequantize_weight_only_for_testing"], ["linear_*", "*.quantized_*", "elu_float.elu_f32_alpha_*"] + _EXACT_TOPK_ONLY + (_EXACT_GELU_ONLY_ON_CPU if v["device"] == "cpu" else [])),
         # Every sample with the engine's testing options on.
-        ("_testing_options", ["--exact_topk_for_testing", "--exact_gelu_for_testing"], []),
+        ("_testing_options", ["--dequantize_weight_only_for_testing", "--exact_topk_for_testing", "--exact_gelu_for_testing"], []),
     ]
 ]
 
