@@ -160,6 +160,7 @@ from executorch.backends.arm._passes import (  # type: ignore[attr-defined]
     NormalizeTransformInputPlaceholdersPass,
     NormalizeWhileInitialArgsPass,
     PrepareGatherIndicesPass,
+    PrepareIntegerClampPass,
     PromoteBoolOperandsPass,
     PropagateViewCopyPermuteDownPass,
     PropagateViewCopyPermuteUpPass,
@@ -504,7 +505,10 @@ class ArmPassManager(ExportedProgramPassManager):
         # Resolve shape-only dependencies before delegate inputs are chosen.
         # Late conversion can leave an unused input, breaking the agreement
         # between ExecuTorch's argument list and the compiled NPU program.
-        passes: list[ExportPass] = [ConvertFullLikeToFullPass(tfa_pass=True)]
+        passes: list[ExportPass] = [
+            PrepareIntegerClampPass(exported_program),
+            ConvertFullLikeToFullPass(tfa_pass=True),
+        ]
 
         if config.sdpa_safe_softmax_guard is SDPASafeSoftmaxGuardPolicy.AUTO:
             passes.append(DecomposeSDPAWithRegularSoftmaxPass())
