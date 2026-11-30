@@ -230,6 +230,7 @@ class GraphBuilder {
       const FoldedBatchNorms& batch_norms,
       std::unordered_map<ValueId, int64_t> key_extents,
       std::unordered_map<ValueId, int64_t> key_starts,
+      std::unordered_map<ValueId, int64_t> host_flags,
       size_t graph_size,
       bool gpu,
       bool exact_topk,
@@ -299,6 +300,7 @@ class GraphBuilder {
   void lower_expert_matmul(const Node& bmm, const Node& index);
   std::optional<std::pair<ValueId, int64_t>> repeated_tokens(
       ValueId mat2) const;
+  int64_t experts_per_row(ValueId ids, int64_t count) const;
   void check_row_indices(ValueId id, int64_t rows);
   void require_exact_integers(
       ValueId id,
@@ -364,6 +366,7 @@ class GraphBuilder {
   void lower_amax(const Node& node);
   void lower_softmax(const Node& node);
   void lower_softplus(const Node& node);
+  bool lower_mul_by_host_flag(const Node& node);
   ggml_tensor* nan_mask(ggml_tensor* x);
   TensorRef permuted(const TensorRef& input, const std::vector<int64_t>& dims);
   // The `self` of a reduction as ggml rows of the reduced elements, and the
@@ -424,6 +427,8 @@ class GraphBuilder {
   std::unordered_map<ValueId, int64_t> key_extents_;
   // SDPA masks under which every query masks the keys before a start.
   std::unordered_map<ValueId, int64_t> key_starts_;
+  // One-element product operands the host computed to be 1 for this call.
+  std::unordered_map<ValueId, int64_t> host_flags_;
   size_t graph_size_;
   // The primary backend is a GPU.
   bool gpu_;
