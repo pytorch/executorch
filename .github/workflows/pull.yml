@@ -972,6 +972,7 @@ jobs:
       id-token: write
       contents: read
     with:
+      upload-test-run-reports: true
       build-mode: Debug
       build-tool: cmake
       editable: true
