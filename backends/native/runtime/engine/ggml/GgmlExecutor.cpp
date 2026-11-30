@@ -64,7 +64,7 @@ struct GgmlLoadPlan {
   std::optional<std::vector<float>> row_scales;
   bool narrow = false;
   // Weight-only quantized weights dequantized to F32, with activation
-  // quantization off (allow_activation_quant_for_weight_only).
+  // quantization off (dequantize_weight_only_for_testing).
   bool dequant = false;
   const std::vector<float>* scales = nullptr;
   std::string transforms;
@@ -1056,12 +1056,13 @@ class GgmlExecutable final : public EngineExecutable {
             "'");
       }
       if (op == "aten.linear.default" &&
-          !options_.allow_activation_quant_for_weight_only &&
+          options_.dequantize_weight_only_for_testing &&
           !dequantizes_to_f32(id) && !has_dequantized_input(node)) {
         throw std::runtime_error(
             "ggml: weight-only quantized linear '" + node.name +
             "' shares its weight with a linear that quantizes its own "
-            "activations, so it needs allow_activation_quant_for_weight_only");
+            "activations, so it cannot run with "
+            "dequantize_weight_only_for_testing");
       }
     }
   }
@@ -1071,7 +1072,7 @@ class GgmlExecutable final : public EngineExecutable {
   // own activations. Embeddings gather rows exactly from either form.
   bool dequantizes_to_f32(ValueId id) const {
     const TensorMeta& meta = method_.graph.value(id).tensor_meta();
-    if (options_.allow_activation_quant_for_weight_only ||
+    if (!options_.dequantize_weight_only_for_testing ||
         (packed_quant(meta) == nullptr && affine_quant(meta) == nullptr)) {
       return false;
     }

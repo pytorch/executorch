@@ -336,7 +336,7 @@ numerics default to llama.cpp's behaviour; the testing ones end in
 
 | Option (flag) | Default, as in llama.cpp | Set | Ops | Backends |
 | --- | --- | --- | --- | --- |
-| `allow_activation_quant_for_weight_only` | quantizes the activations of matmuls with weight-only quantized weights in their block format | false (debugging): those weights load dequantized to F32, about 4-12x their packed size by type | `linear` | all |
+| `dequantize_weight_only_for_testing` | quantizes the activations of matmuls with weight-only quantized weights in their block format | those weights load dequantized to F32, about 4-12x their packed size by type (q8_0 ~3.8x, q4_k ~7x, q2_k ~12x), and their matmuls run without activation quantization | `linear`, expert gathers | all |
 | `exact_topk_for_testing` | one argsort (`ggml_argsort_top_k`), which leaves a row holding NaN unordered | NaN ranks above every value, +inf included, at a NaN key map and a second argsort | `topk`, the softmax router pattern included | all |
 | `exact_gelu_for_testing` | one `ggml_gelu`, which ggml-cpu reads from an F16 table, a few 1e-4 off eager | the CPU builds tanh GELU from exact ops, at five more kernels | `gelu` (`approximate="tanh"`) | CPU |
 | `cuda_f32_accumulation_for_testing` | matrix multiplies with an F16 operand accumulate in F16 | they accumulate in F32, at 2-3x prefill and 4x decode GEMM time | F16 `linear`, `matmul`, `mm`, `bmm`, `convolution` | CUDA |
@@ -466,13 +466,13 @@ install/bin/run_hf_llm_ggml --device cpu --cpu_threads 4 \
 The GGML runner accepts `--device cpu|gpu`, `--device_index`, `--cpu_threads`,
 and `--max_cached_graphs` (default 1, 0 rebuilds each call). For GPU execution,
 enable the desired `GGML_*` backend when configuring ExecuTorch, as above.
-GGML quantizes the activations of its quantized matmuls, as llama.cpp does
-(`--allow_activation_quant_for_weight_only`, the default). For debugging,
-`--allow_activation_quant_for_weight_only=false` dequantizes weight-only
+GGML quantizes the activations of its quantized matmuls, as llama.cpp does.
+For debugging, `--dequantize_weight_only_for_testing` dequantizes weight-only
 quantized weights (int4 or GGUF) that linears and expert gathers read to F32
 at load and runs those matmuls without activation quantization, at about 4-12x
 their packed weight memory by type: a tail it removes comes from activation quantization. The test
-drivers (`ptn_runner_main`, `sample_test_main`) run that mode by default.
+drivers (`ptn_runner_main`, `sample_test_main`) take the same flag, and the
+ggml op-sample suites other than `_act_quant` pass it.
 
 `--kv_dtype=auto|fp32|fp16` sets the KV cache storage. `auto`, the default,
 takes the engine's, as llama.cpp stores it: F16 on a ggml GPU, F32 on the
