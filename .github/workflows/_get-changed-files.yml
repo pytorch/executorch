@@ -56,7 +56,7 @@ jobs:
               FILTER='add as $files | (if ($files | length) >= 3000 then "*" else empty end), ($files[] | .filename, (.previous_filename // empty))'
             fi
             CHANGED_FILES=$(gh api "repos/$REPO/pulls/$PR_NUMBER/files" --paginate --slurp \
-              --jq "$FILTER" | tr '\n' ' ' | sed 's/ $//')
+              | jq -r "$FILTER" | tr '\n' ' ' | sed 's/ $//')
 
             if [ -z "$CHANGED_FILES" ]; then
               echo "No changed files found, setting to '*'"

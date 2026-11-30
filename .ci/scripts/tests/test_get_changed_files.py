@@ -34,11 +34,14 @@ class ChangedFilesTest(unittest.TestCase):
                 "#!/usr/bin/env python3\n"
                 "import json, os, subprocess, sys\n"
                 'if os.environ.get("FAIL_API") == "true": sys.exit(1)\n'
-                'query = sys.argv[sys.argv.index("--jq") + 1]\n'
+                "if '--slurp' in sys.argv and '--jq' in sys.argv: sys.exit(2)\n"
                 'with open(os.environ["API_RESPONSE"]) as response:\n'
                 "    data = json.load(response)\n"
                 "if '--slurp' in sys.argv: data = [data]\n"
-                'sys.exit(subprocess.run(["jq", "-r", query], input=json.dumps(data), text=True).returncode)\n'
+                "if '--jq' in sys.argv:\n"
+                '    query = sys.argv[sys.argv.index("--jq") + 1]\n'
+                '    sys.exit(subprocess.run(["jq", "-r", query], input=json.dumps(data), text=True).returncode)\n'
+                "print(json.dumps(data))\n"
             )
             gh.chmod(0o755)
             output = root / "output"
