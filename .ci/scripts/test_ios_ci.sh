@@ -103,23 +103,38 @@ say "Running Tests"
 # Parallel testing runs on cloned simulators, which intermittently fail to
 # launch the app on hosted runners.
 #
-# The first app launch also intermittently crashes on hosted runners:
-# xcodebuild relaunches the test bundle, every test then passes, but the
-# run is still reported as TEST FAILED because of the crashed launch.
-# Retry the whole test invocation once so that flake does not fail CI.
-TEST_ATTEMPT=1
-until xcodebuild test \
-  -project "$APP_PATH.xcodeproj" \
-  -scheme MobileNetClassifierTest \
-  -destination name="$SIMULATOR_NAME" \
-  -parallel-testing-enabled NO; do
-  if [ "$TEST_ATTEMPT" -ge 2 ]; then
-    say "iOS tests failed after $TEST_ATTEMPT attempts"
-    exit 1
-  fi
-  TEST_ATTEMPT=$((TEST_ATTEMPT + 1))
-  say "iOS tests failed; retrying (attempt $TEST_ATTEMPT)"
-done
+# The app also intermittently crashes on launch before any test starts:
+# xcodebuild relaunches the test bundle, every test then passes, but the run
+# is still reported as TEST FAILED. Retry once only in that case, so test
+# failures and crashes inside a test still fail CI.
+TEST_LOG="$(mktemp)"
+
+run_tests() {
+  xcodebuild test \
+    -project "$APP_PATH.xcodeproj" \
+    -scheme MobileNetClassifierTest \
+    -destination name="$SIMULATOR_NAME" \
+    -parallel-testing-enabled NO 2>&1 | tee "$TEST_LOG"
+  return "${PIPESTATUS[0]}"
+}
+
+crashed_on_launch_then_passed() {
+  awk '
+    /Test Case .* started\./ { exit 1 }
+    /Restarting after unexpected exit, crash, or test timeout/ { crashed = 1; exit }
+    END { exit !crashed }
+  ' "$TEST_LOG" &&
+    grep -E 'Executed [0-9]+ tests?, with' "$TEST_LOG" | tail -n 1 |
+    grep -qE 'Executed [1-9][0-9]* tests?, with (.* and )?0 failures \(0 unexpected\)'
+}
+
+TEST_STATUS=0
+run_tests || TEST_STATUS=$?
+if [ "$TEST_STATUS" -ne 0 ]; then
+  crashed_on_launch_then_passed || exit "$TEST_STATUS"
+  say "App crashed on launch, retrying iOS tests once"
+  run_tests
+fi
 
 # NB: https://docs.aws.amazon.com/devicefarm/latest/developerguide/test-types-ios-xctest-ui.html
 say "Package The Test Suite"
