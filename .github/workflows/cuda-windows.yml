@@ -26,6 +26,13 @@ on:
       - install_requirements.py
       - install_utils.py
       - torch_pin.py
+      - .ci/docker/ci_commit_pins/pytorch.txt
+      - third-party/ao
+      - .gitmodules
+      - examples/models/parakeet/**
+      - examples/models/voxtral/**
+      - examples/models/voxtral_realtime/**
+      - examples/models/dinov2/**
       # Only unittest-cuda-runtime-windows runs for these alone; the other jobs
       # filter on their own paths and stay skipped.
       - .ci/scripts/test_cuda_runtime_windows.ps1
@@ -56,33 +63,55 @@ jobs:
     uses: ./.github/workflows/_ci-run-decision.yml
 
   select-models:
+    needs: [changed-files, run-decision]
     name: Select CUDA Windows models
-    # Every model costs ~46 min on windows.g5.4xlarge.nvidia.gpu plus an export
-    # on an A10G. PRs and pushes to main run CORE_MODELS, which still cover both
-    # the non-quantized and int4 paths on CUDA 13.2 and 13.4; nightly, release branches, manual
-    # runs and ciflow/cuda tags run CORE_MODELS + EXTENDED_MODELS.
+    # Generic CUDA changes run representative rows on both supported trains,
+    # including tile-packed and weight-only INT4. Model, dependency and workflow
+    # changes, sampled pushes and forced runs keep the complete matrix.
     runs-on: ubuntu-latest
     outputs:
       models: ${{ steps.select.outputs.models }}
+      full-matrix: ${{ steps.select.outputs.full-matrix }}
     steps:
       - name: Select models
         id: select
         env:
-          FULL_MATRIX: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/ciflow/') }}
+          FULL_MATRIX: >-
+            ${{ github.event_name == 'schedule' ||
+                github.event_name == 'workflow_dispatch' ||
+                startsWith(github.ref, 'refs/heads/release/') ||
+                startsWith(github.ref, 'refs/tags/ciflow/') ||
+                needs.run-decision.outputs.is-full-run == 'true' ||
+                contains(needs.changed-files.outputs.changed-files, '*') ||
+                contains(needs.changed-files.outputs.changed-files, 'examples/models/parakeet') ||
+                contains(needs.changed-files.outputs.changed-files, 'examples/models/voxtral') ||
+                contains(needs.changed-files.outputs.changed-files, 'examples/models/dinov2') ||
+                contains(needs.changed-files.outputs.changed-files, '.github/workflows/cuda-windows.yml') ||
+                contains(needs.changed-files.outputs.changed-files, '.ci/scripts/tests/test_cuda_workflow.py') ||
+                contains(needs.changed-files.outputs.changed-files, '.ci/scripts/test_model_e2e_windows.ps1') ||
+                contains(needs.changed-files.outputs.changed-files, '.ci/scripts/export_model_artifact.sh') ||
+                contains(needs.changed-files.outputs.changed-files, '.ci/scripts/wheel/install_cuda_redist.py') ||
+                contains(needs.changed-files.outputs.changed-files, 'install_requirements.py') ||
+                contains(needs.changed-files.outputs.changed-files, 'install_utils.py') ||
+                contains(needs.changed-files.outputs.changed-files, 'torch_pin.py') ||
+                contains(needs.changed-files.outputs.changed-files, '.ci/docker/ci_commit_pins/pytorch.txt') ||
+                contains(needs.changed-files.outputs.changed-files, 'third-party/ao') ||
+                contains(needs.changed-files.outputs.changed-files, '.gitmodules') ||
+                contains(needs.changed-files.outputs.changed-files, 'CMakeLists.txt') }}
         run: |
           set -euo pipefail
           CORE_MODELS='[
             {"model_repo": "facebook", "model_name": "dinov2-small-imagenet1k-1-layer", "quant": "non-quantized", "cuda-version": "13.2"},
             {"model_repo": "mistralai", "model_name": "Voxtral-Mini-4B-Realtime-2602", "quant": "quantized-int4-tile-packed", "mode": "vr-offline", "cuda-version": "13.2"},
             {"model_repo": "facebook", "model_name": "dinov2-small-imagenet1k-1-layer", "quant": "non-quantized", "cuda-version": "13.4"},
-            {"model_repo": "mistralai", "model_name": "Voxtral-Mini-4B-Realtime-2602", "quant": "quantized-int4-tile-packed", "mode": "vr-offline", "cuda-version": "13.4"}
+            {"model_repo": "mistralai", "model_name": "Voxtral-Mini-4B-Realtime-2602", "quant": "quantized-int4-tile-packed", "mode": "vr-offline", "cuda-version": "13.4"},
+            {"model_repo": "mistralai", "model_name": "Voxtral-Mini-3B-2507", "quant": "quantized-int4-weight-only", "cuda-version": "13.2"}
           ]'
           # TODO: sortformer produces 0 segments on Windows after D97788666.
           # Temporarily disabled until root cause is debugged:
           #   {"model_repo": "nvidia", "model_name": "diar_streaming_sortformer_4spk-v2", "quant": "non-quantized"}
           EXTENDED_MODELS='[
             {"model_repo": "mistralai", "model_name": "Voxtral-Mini-3B-2507", "quant": "non-quantized", "cuda-version": "13.2"},
-            {"model_repo": "mistralai", "model_name": "Voxtral-Mini-3B-2507", "quant": "quantized-int4-weight-only", "cuda-version": "13.2"},
             {"model_repo": "nvidia", "model_name": "parakeet-tdt", "quant": "non-quantized", "cuda-version": "13.2"},
             {"model_repo": "nvidia", "model_name": "parakeet-tdt", "quant": "quantized-int4-weight-only", "cuda-version": "13.2"}
           ]'
@@ -92,6 +121,7 @@ jobs:
             MODELS=$(jq -cn --argjson a "${CORE_MODELS}" '$a')
           fi
           echo "models=${MODELS}" | tee -a "${GITHUB_OUTPUT}"
+          echo "full-matrix=${FULL_MATRIX}" >> "${GITHUB_OUTPUT}"
 
   export-model-cuda-windows-artifact:
     name: export-model-cuda-windows-artifact-${{ matrix.cuda-version }} (${{ matrix.model_name }}, ${{ matrix.quant }})
@@ -104,6 +134,7 @@ jobs:
     if: |
       (github.event.pull_request.head.repo.full_name == github.repository || github.event_name != 'pull_request') &&
       (
+        needs.select-models.outputs.full-matrix == 'true' ||
         github.event_name == 'schedule' ||
         contains(needs.changed-files.outputs.changed-files, 'backends/cuda') ||
         contains(needs.changed-files.outputs.changed-files, 'backends/aoti') ||
@@ -213,6 +244,7 @@ jobs:
       !cancelled() &&
       needs.export-model-cuda-windows-artifact.result != 'skipped' &&
       (
+        needs.select-models.outputs.full-matrix == 'true' ||
         github.event_name == 'schedule' ||
         contains(needs.changed-files.outputs.changed-files, 'backends/cuda') ||
         contains(needs.changed-files.outputs.changed-files, 'backends/aoti') ||

@@ -1,0 +1,24 @@
+name: Test CUDA Windows CI coverage
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/cuda-windows.yml
+      - .github/workflows/_get-changed-files.yml
+      - .github/workflows/test-cuda-windows-ci-policy.yml
+      - .ci/scripts/tests/test_cuda_workflow.py
+      - .ci/scripts/tests/workflow_test_utils.py
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: python -m pip install pyyaml
+      - run: python -m unittest discover -s .ci/scripts/tests -p test_cuda_workflow.py
