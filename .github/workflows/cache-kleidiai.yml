@@ -30,7 +30,7 @@ jobs:
           xnnpack_sha=$(git ls-tree HEAD backends/xnnpack/third-party/XNNPACK | awk '{print $3}')
           declaration=$(curl -fsSL --retry 5 --retry-all-errors \
             "https://raw.githubusercontent.com/google/XNNPACK/${xnnpack_sha}/cmake/DownloadKleidiAI.cmake")
-          url=$(echo "${declaration}" | sed -nE 's|^ *URL (https://.*/kleidiai-[^/]+\.zip)$|\1|p')
+          url=$(echo "${declaration}" | sed -nE 's|^ *URL (https://.*/kleidiai-[^/]+\.zip)$|\1|p') # @lint-ignore
           version=$(echo "${url}" | sed -nE 's|.*/kleidiai-([^/]+)\.zip$|\1|p')
           sha256=$(echo "${declaration}" | sed -nE 's|^ *URL_HASH SHA256=([0-9a-f]+)$|\1|p')
           if [ -z "${version}" ] || [ -z "${sha256}" ]; then
