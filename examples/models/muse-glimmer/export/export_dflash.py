@@ -152,7 +152,9 @@ def cuda_owner_verifier_programs(
     }
     if selector_top_k:
         # Register the CUDA Triton implementation used by the exported sampler.
-        from executorch.examples.models.muse_glimmer.source_transformations import cuda  # noqa: F401
+        from executorch.examples.models.muse_glimmer.source_transformations import (  # noqa: F401
+            cuda,
+        )
 
         # CUDA's off-graph draft keeps both of these outputs on device.
         proposals = Dim("sample_proposals", min=1, max=block - 1)
@@ -341,6 +343,33 @@ def export_dflash(
     )
 
 
+def _cuda_static_draft_programs(combined, block, hidden_width, max_owners, max_write):
+    """Trace fixed owner counts that the CUDA runtime can capture in a graph."""
+    from torch.export import export
+
+    programs = {}
+    with torch.no_grad():
+        for count in range(1, max_owners + 1):
+            width = count * block
+            # Context and queries write 2 * width K/V rows into one step.
+            if 2 * width > max_write:
+                break
+            programs[f"{STATIC_DRAFT_PREFIX}{count}"] = export(
+                combined,
+                (
+                    torch.zeros((count, block), dtype=torch.long),
+                    torch.zeros(
+                        (1, width, hidden_width),
+                        dtype=torch.bfloat16,
+                    ),
+                    torch.arange(2 * width, dtype=torch.long),
+                    torch.arange(2 * width, dtype=torch.long),
+                ),
+                strict=True,
+            )
+    return programs
+
+
 def prepare_cuda_packed_draft(
     target_model,
     target_config,
@@ -458,30 +487,6 @@ def prepare_cuda_packed_draft(
             strict=True,
         )
     programs = {"draft_forward": program}
-    # Static decode drafts for CUDA graphs: N owners, each with at most one
-    # block of fresh context. The runtime pads unused context rows into the
-    # cache's scratch cell, as forward_N pads unused tokens.
-    # DFlash2 uses the dynamic method: N proposals can vary at fixed owner count.
-    static_owners = () if config.selector_top_k else range(1, max_owners + 1)
-    with torch.no_grad():
-        for count in static_owners:
-            width = count * block
-            # Context and queries write 2 * width K/V rows into one step.
-            if 2 * width > max_write:
-                break
-            programs[f"{STATIC_DRAFT_PREFIX}{count}"] = export(
-                combined,
-                (
-                    torch.zeros((count, block), dtype=torch.long),
-                    torch.zeros(
-                        (1, width, config.n_target_layers * config.dim),
-                        dtype=torch.bfloat16,
-                    ),
-                    torch.arange(2 * width, dtype=torch.long),
-                    torch.arange(2 * width, dtype=torch.long),
-                ),
-                strict=True,
-            )
     geometry = offgraph_kv_cache_geometry(draft_model)
     metadata = {
         key.replace("get_", "get_draft_", 1): value for key, value in geometry.items()
@@ -502,7 +507,18 @@ def prepare_cuda_packed_draft(
         }
     )
     if config.selector_top_k:
+        # DFlash2 can vary the projected prefix at a fixed owner count.
         metadata["get_dflash_selector_top_k"] = config.selector_top_k
+    else:
+        programs.update(
+            _cuda_static_draft_programs(
+                combined,
+                block,
+                config.n_target_layers * config.dim,
+                max_owners,
+                max_write,
+            )
+        )
     if sequence_layout:
         metadata[DRAFT_MAX_KV_SEQS_METHOD] = max_kv_seqs
         # Fixes each sequence column's rows, which the runtime must match.
