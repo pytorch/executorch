@@ -17,6 +17,7 @@
 #include <numeric>
 #include <set>
 #include <string_view>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -187,15 +188,16 @@ bool is_long_vector(const MethodMeta& meta, std::size_t output) {
       tensor->sizes().size() == 1;
 }
 
-// Validates an optional device sampler; false when the program lacks it.
-Result<bool> check_sampler(
+// Validates an optional device sampler and returns the most rows it takes, or
+// 0 when the program lacks it.
+Result<int> check_sampler(
     Module& module,
     const std::unordered_set<std::string>& names,
     const char* method,
     std::size_t num_inputs,
     std::int64_t vocab_size) {
   if (names.count(method) == 0) {
-    return false;
+    return 0;
   }
   ET_ASSIGN_OR_RETURN(meta, module.method_meta(method));
   bool valid = meta.num_inputs() == num_inputs && meta.num_outputs() == 1 &&
@@ -215,7 +217,19 @@ Result<bool> check_sampler(
       "CudaExecutor: %s must map [R, vocab] logits%s to Long [R] tokens",
       method,
       num_inputs == 2 ? " and Float [R, 4] params" : "");
-  return true;
+  const auto rows = meta.input_tensor_meta(0)->sizes()[0];
+  ET_CHECK_OR_RETURN_ERROR(
+      rows > 0 && rows <= std::numeric_limits<int>::max(),
+      InvalidProgram,
+      "CudaExecutor: %s takes no rows",
+      method);
+  return static_cast<int>(rows);
+}
+
+// The widest selector `method` takes: its extent, the upper bound of a
+// dynamic one.
+int selector_rows(const MethodMeta& meta) {
+  return static_cast<int>(meta.input_tensor_meta(2)->sizes()[0]);
 }
 
 Error set_backend_options(
@@ -268,8 +282,9 @@ CudaExecutor::CudaExecutor(
     std::int32_t vocab_size,
     std::vector<ForwardMethod> methods,
     int min_selected_rows,
-    bool has_sampler,
-    bool has_argmax)
+    int max_dynamic_rows,
+    int sample_rows,
+    int argmax_rows)
     : install_guard_(cache),
       module_(std::move(module)),
       ctl_(cache->as<llm_cache::BatchControl>()),
@@ -280,9 +295,12 @@ CudaExecutor::CudaExecutor(
       methods_(std::move(methods)),
       calls_(methods_.size(), 0),
       min_selected_rows_(min_selected_rows),
+      max_dynamic_rows_(max_dynamic_rows),
       sessions_(*ctl_, max_sessions, max_session_tokens, vocab_size),
-      has_sampler_(has_sampler),
-      has_argmax_(has_argmax) {}
+      sample_rows_(sample_rows),
+      argmax_rows_(argmax_rows),
+      has_sampler_(sample_rows > 0),
+      has_argmax_(argmax_rows > 0) {}
 
 CudaExecutor::~CudaExecutor() {
   if (device_params_ != nullptr) {
@@ -406,12 +424,16 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
     }
   }
 
-  // Every forward_{N} and forward_others the program exports, narrowest first.
+  // Every forward_{N} and forward_others the program exports, narrowest first,
+  // but the static methods the options leave out.
   ET_ASSIGN_OR_RETURN(names, module->method_names());
   std::vector<ForwardMethod> methods;
   std::string backend_id;
   std::int64_t method_vocab = 0;
   std::set<int> static_widths;
+  bool exports_static = false;
+  bool left_out_static = false;
+  int max_dynamic_rows = 0;
   for (const std::string& name : names) {
     const std::optional<int> declared = static_method_width(name);
     const bool dynamic = name == kDynamicMethod;
@@ -434,16 +456,35 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
         "CudaExecutor: the forward methods disagree on the vocabulary");
     method_vocab = vocab;
     backend_id = backend;
-    if (declared) {
+    exports_static = exports_static || declared;
+    if (dynamic) {
+      max_dynamic_rows = selector_rows(meta);
+    } else if (
+        options.max_static_method_tokens >= 0 &&
+        width > options.max_static_method_tokens) {
+      left_out_static = true;
+      continue;
+    } else {
       static_widths.insert(width);
     }
     methods.push_back({name, width, !dynamic});
   }
   ET_CHECK_OR_RETURN_ERROR(
-      !static_widths.empty(),
+      exports_static,
       InvalidProgram,
       "CudaExecutor: the program exports no %sN method",
       kStaticMethodPrefix);
+  const bool exports_dynamic =
+      std::any_of(methods.begin(), methods.end(), [](const ForwardMethod& m) {
+        return !m.is_static;
+      });
+  ET_CHECK_OR_RETURN_ERROR(
+      !left_out_static || exports_dynamic,
+      InvalidArgument,
+      "CudaExecutor: max_static_method_tokens %d leaves out static methods "
+      "but the program exports no %s to serve their steps",
+      options.max_static_method_tokens,
+      kDynamicMethod);
   std::sort(
       methods.begin(),
       methods.end(),
@@ -457,7 +498,8 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
         return !m.is_static;
       });
   ET_CHECK_OR_RETURN_ERROR(
-      dynamic == methods.end() || dynamic->max_tokens > *static_widths.rbegin(),
+      dynamic == methods.end() || static_widths.empty() ||
+          dynamic->max_tokens > *static_widths.rbegin(),
       InvalidProgram,
       "CudaExecutor: %s must be wider than every static method",
       kDynamicMethod);
@@ -490,16 +532,24 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
         "CudaExecutor: %" PRId64 " selected rows exceed the widest step",
         requested_min_rows);
     min_selected_rows = static_cast<int>(requested_min_rows);
+    ET_CHECK_OR_RETURN_ERROR(
+        max_dynamic_rows >= min_selected_rows,
+        InvalidProgram,
+        "CudaExecutor: %s selects at most %d rows, fewer than %d",
+        kDynamicMethod,
+        max_dynamic_rows,
+        min_selected_rows);
+    dynamic->min_tokens = min_selected_rows;
   }
   ET_ASSIGN_OR_RETURN(published_vocab, metadata::read_vocab_size(*module));
   ET_ASSIGN_OR_RETURN(
       vocab_size, metadata::check_vocab_size(published_vocab, method_vocab));
   ET_ASSIGN_OR_RETURN(
-      has_sampler, check_sampler(*module, names, kSampleMethod, 2, vocab_size));
+      sample_rows, check_sampler(*module, names, kSampleMethod, 2, vocab_size));
   ET_ASSIGN_OR_RETURN(
-      has_argmax, check_sampler(*module, names, kArgmaxMethod, 1, vocab_size));
+      argmax_rows, check_sampler(*module, names, kArgmaxMethod, 1, vocab_size));
   ET_CHECK_OR_RETURN_ERROR(
-      has_sampler || !has_argmax,
+      sample_rows > 0 || argmax_rows == 0,
       InvalidProgram,
       "CudaExecutor: %s needs %s for non-greedy rows",
       kArgmaxMethod,
@@ -577,16 +627,17 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
     ET_ASSIGN_OR_RETURN(width, embeddings_width(meta, &dtype));
     ET_ASSIGN_OR_RETURN(vocab, logits_width(meta, kEmbeddingsMethod));
     ET_CHECK_OK_OR_RETURN_ERROR(backend_of(meta, kEmbeddingsMethod).error());
+    const int rows = selector_rows(meta);
     ET_CHECK_OR_RETURN_ERROR(
         vocab == method_vocab && width.first <= max_step_tokens &&
-            min_selected_rows <= width.first,
+            min_selected_rows <= width.first && min_selected_rows <= rows,
         InvalidProgram,
         "CudaExecutor: %s disagrees with the token forwards",
         kEmbeddingsMethod);
     // Exported, like forward_others, from min_selected_rows tokens; narrower
     // steps pad up to it.
-    embeddings_method =
-        EmbeddingsMethod{width.first, min_selected_rows, width.second, dtype};
+    embeddings_method = EmbeddingsMethod{
+        width.first, min_selected_rows, rows, width.second, dtype};
   }
 
   ET_CHECK_OK_OR_RETURN_ERROR(set_backend_options(options, methods));
@@ -599,8 +650,9 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
       vocab_size,
       std::move(methods),
       min_selected_rows,
-      has_sampler,
-      has_argmax));
+      max_dynamic_rows,
+      sample_rows,
+      argmax_rows));
   executor->embeddings_method_ = embeddings_method;
   executor->capture_static_methods_ = options.cuda_graph_for_static_methods;
   // The widest step the initial pool holds without growing, which may move
@@ -610,7 +662,87 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
   return executor;
 }
 
+// Gives every forward method its planned buffers before it loads: host buffers
+// of its own, and device buffers shared with the other forwards, each as large
+// as the largest method's.
+Error CudaExecutor::share_planned_memory() {
+  using Key = std::tuple<std::size_t, int, int>;
+  std::vector<std::string> names;
+  for (const ForwardMethod& method : methods_) {
+    names.push_back(method.name);
+  }
+  if (embeddings_method_) {
+    names.emplace_back(kEmbeddingsMethod);
+  }
+  std::map<Key, std::size_t> sizes;
+  std::size_t unshared = 0;
+  for (const std::string& name : names) {
+    ET_ASSIGN_OR_RETURN(meta, module_->method_meta(name));
+    for (std::size_t i = 0; i < meta.num_memory_planned_buffers(); ++i) {
+      ET_ASSIGN_OR_RETURN(size, meta.memory_planned_buffer_size(i));
+      ET_ASSIGN_OR_RETURN(device, meta.memory_planned_buffer_device(i));
+      if (!device.is_cpu()) {
+        auto& shared =
+            sizes[{i, static_cast<int>(device.type()), device.index()}];
+        shared = std::max(shared, static_cast<std::size_t>(size));
+        unshared += size;
+      }
+    }
+  }
+  std::map<Key, std::uint8_t*> bases;
+  std::size_t total = 0;
+  for (const auto& [key, size] : sizes) {
+    ET_ASSIGN_OR_RETURN(
+        buffer,
+        ::executorch::runtime::DeviceMemoryBuffer::create(
+            size,
+            static_cast<::executorch::aten::DeviceType>(std::get<1>(key)),
+            static_cast<::executorch::runtime::etensor::DeviceIndex>(
+                std::get<2>(key))));
+    bases[key] = static_cast<std::uint8_t*>(buffer.data());
+    total += size;
+    shared_planned_buffers_.push_back(std::move(buffer));
+  }
+  for (const std::string& name : names) {
+    ET_ASSIGN_OR_RETURN(meta, module_->method_meta(name));
+    PlannedMemory& planned = planned_memory_[name];
+    const std::size_t count = meta.num_memory_planned_buffers();
+    planned.host.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+      ET_ASSIGN_OR_RETURN(size, meta.memory_planned_buffer_size(i));
+      ET_ASSIGN_OR_RETURN(device, meta.memory_planned_buffer_device(i));
+      std::uint8_t* base = nullptr;
+      if (device.is_cpu()) {
+        base = planned.host.emplace_back(size).data();
+      } else {
+        base = bases.at({i, static_cast<int>(device.type()), device.index()});
+      }
+      planned.buffers.emplace_back(base, static_cast<std::size_t>(size));
+      planned.devices.push_back(device);
+    }
+    planned.allocator = std::make_unique<
+        ::executorch::runtime::HierarchicalAllocator>(
+        ::executorch::runtime::Span<::executorch::runtime::Span<std::uint8_t>>(
+            planned.buffers.data(), planned.buffers.size()),
+        ::executorch::runtime::Span<
+            const ::executorch::runtime::etensor::Device>(
+            planned.devices.data(), planned.devices.size()));
+  }
+  ET_LOG(
+      Info,
+      "CudaExecutor: %zu forward methods share %zu bytes of planned device "
+      "memory, %zu unshared",
+      names.size(),
+      total,
+      unshared);
+  return Error::Ok;
+}
+
 bool CudaExecutor::initialize() {
+  if (planned_memory_.empty() && share_planned_memory() != Error::Ok) {
+    ET_LOG(Error, "CudaExecutor: could not plan the forwards' memory");
+    return false;
+  }
   // The delegate resolves the cache from this key while each method loads.
   ::executorch::runtime::BackendOptions<1> options;
   ::executorch::runtime::LoadBackendOptionsMap options_map;
@@ -623,7 +755,7 @@ bool CudaExecutor::initialize() {
   for (const ForwardMethod& method : methods_) {
     if (module_->load_method(
             method.name,
-            /*planned_memory=*/nullptr,
+            planned_memory_.at(method.name).allocator.get(),
             /*event_tracer=*/nullptr,
             &options_map) != Error::Ok) {
       ET_LOG(Error, "CudaExecutor: could not load %s", method.name.c_str());
@@ -633,7 +765,7 @@ bool CudaExecutor::initialize() {
   if (embeddings_method_ &&
       module_->load_method(
           kEmbeddingsMethod,
-          /*planned_memory=*/nullptr,
+          planned_memory_.at(kEmbeddingsMethod).allocator.get(),
           /*event_tracer=*/nullptr,
           &options_map) != Error::Ok) {
     ET_LOG(Error, "CudaExecutor: could not load %s", kEmbeddingsMethod);
@@ -821,9 +953,9 @@ bool CudaExecutor::execute_raw(
       }
     }
     // Static selector widths are fixed; dynamic selectors have an independent
-    // axis but are still bounded by the exported maximum step.
+    // axis, bounded by the exported selector.
     const auto row_limit = static_cast<std::size_t>(
-        method.is_static ? slice.width : method.max_tokens);
+        method.is_static ? slice.width : max_dynamic_rows_);
     if (selected.size() > row_limit) {
       ET_LOG(
           Error,
@@ -924,43 +1056,14 @@ std::optional<std::vector<Token>> CudaExecutor::argmax_rows(
     ET_LOG(Error, "CudaExecutor: device raw logits require %s", kArgmaxMethod);
     return std::nullopt;
   }
-  auto view = make_tensor_ptr(
-      {static_cast<SizesType>(rows), static_cast<SizesType>(vocab_size_)},
-      logits.mutable_data_ptr(),
-      logits.scalar_type(),
-      ::executorch::aten::Device(
-          ::executorch::aten::DeviceType::CUDA, logits.device_index()));
-  auto result =
-      module_->execute(kArgmaxMethod, std::vector<runtime::EValue>{view});
-  if (!result.ok() || result->size() != 1 || !result->at(0).isTensor()) {
-    return std::nullopt;
-  }
-  const auto tokens = result->at(0).toTensor();
-  if (tokens.scalar_type() != ScalarType::Long ||
-      tokens.numel() != static_cast<std::int64_t>(rows)) {
-    return std::nullopt;
-  }
-  std::vector<std::int64_t> host(rows);
-  const auto stream = ::executorch::extension::cuda::getCallerStream().value_or(
-      cudaStreamPerThread);
-  const auto kind = tokens.device_type() == ::executorch::aten::DeviceType::CUDA
-      ? cudaMemcpyDeviceToHost
-      : cudaMemcpyHostToHost;
-  if (cudaMemcpyAsync(
-          host.data(),
-          tokens.const_data_ptr(),
-          rows * sizeof(std::int64_t),
-          kind,
-          stream) != cudaSuccess ||
-      cudaStreamSynchronize(stream) != cudaSuccess) {
-    return std::nullopt;
-  }
-  if (std::any_of(host.begin(), host.end(), [this](auto token) {
+  auto tokens = run_device_sampler(logits, rows, {}, /*all_greedy=*/true);
+  if (!tokens ||
+      std::any_of(tokens->begin(), tokens->end(), [this](auto token) {
         return token < 0 || token >= vocab_size_;
       })) {
     return std::nullopt;
   }
-  return std::vector<Token>(host.begin(), host.end());
+  return tokens;
 }
 
 bool CudaExecutor::execute(const BatchInput& batch, BatchOutput& out) {
@@ -1103,74 +1206,91 @@ std::optional<std::vector<Token>> CudaExecutor::run_device_sampler(
   using ::executorch::aten::SizesType;
   const ::executorch::aten::Device cuda(
       ::executorch::aten::DeviceType::CUDA, logits.device_index());
-  const auto rows = static_cast<SizesType>(row_count);
-  // The rows that sample lead the logits; the rest are padding.
-  auto row_logits = make_tensor_ptr(
-      {rows, static_cast<SizesType>(vocab_size_)},
-      logits.mutable_data_ptr(),
-      logits.scalar_type(),
-      cuda);
-
+  const bool argmax = all_greedy && has_argmax_;
   const cudaStream_t stream =
       ::executorch::extension::cuda::getCallerStream().value_or(
           cudaStreamPerThread);
-  auto run_sampler =
-      [&]() -> Result<std::vector<::executorch::runtime::EValue>> {
-    if (all_greedy && has_argmax_) {
-      return module_->execute(
-          kArgmaxMethod,
-          std::vector<::executorch::runtime::EValue>{row_logits});
-    }
+  if (!argmax) {
     if (row_count > device_params_rows_) {
       if (device_params_ != nullptr) {
         (void)cudaFree(device_params_);
         device_params_ = nullptr;
         device_params_rows_ = 0;
       }
-      ET_CHECK_OR_RETURN_ERROR(
-          cudaMalloc(&device_params_, row_count * 4 * sizeof(float)) ==
-              cudaSuccess,
-          MemoryAllocationFailed,
-          "CudaExecutor: could not stage the sampler's params");
+      if (cudaMalloc(&device_params_, row_count * 4 * sizeof(float)) !=
+          cudaSuccess) {
+        ET_LOG(Error, "CudaExecutor: could not stage the sampler's params");
+        return std::nullopt;
+      }
       device_params_rows_ = row_count;
     }
     // The backend runs every method on the caller's stream if one is set,
     // else the per-thread stream; ordering the upload there puts it ahead of
     // the sampler.
-    ET_CHECK_OR_RETURN_ERROR(
-        cudaMemcpyAsync(
+    if (cudaMemcpyAsync(
             device_params_,
             params.data(),
             params.size() * sizeof(float),
             cudaMemcpyHostToDevice,
-            stream) == cudaSuccess,
-        Internal,
-        "CudaExecutor: could not upload the sampler's params");
-    auto device_params =
-        make_tensor_ptr({rows, 4}, device_params_, ScalarType::Float, cuda);
-    return module_->execute(kSampleMethod, {row_logits, device_params});
-  };
-  const auto result = run_sampler();
-  if (!result.ok() || result->empty() || !result->at(0).isTensor()) {
-    ET_LOG(Error, "CudaExecutor: the device sampler failed");
+            stream) != cudaSuccess) {
+      ET_LOG(Error, "CudaExecutor: could not upload the sampler's params");
+      return std::nullopt;
+    }
+  }
+  // The rows that sample lead the logits; the rest are padding. A sampler
+  // takes at most its exported rows per call.
+  const std::size_t chunk = argmax ? argmax_rows_ : sample_rows_;
+  if (chunk == 0) {
+    ET_LOG(Error, "CudaExecutor: the program has no %s", kSampleMethod);
     return std::nullopt;
   }
-  const auto& tokens = result->at(0).toTensor();
-  if (tokens.numel() != rows || tokens.scalar_type() != ScalarType::Long) {
-    ET_LOG(Error, "CudaExecutor: the device sampler returned a bad shape");
-    return std::nullopt;
-  }
+  const std::size_t row_bytes = static_cast<std::size_t>(vocab_size_) *
+      ::executorch::runtime::elementSize(logits.scalar_type());
   std::vector<std::int64_t> host(row_count);
-  const auto kind = tokens.device_type() == ::executorch::aten::DeviceType::CUDA
-      ? cudaMemcpyDeviceToHost
-      : cudaMemcpyHostToHost;
-  if (cudaMemcpyAsync(
-          host.data(),
-          tokens.const_data_ptr(),
-          host.size() * sizeof(std::int64_t),
-          kind,
-          stream) != cudaSuccess ||
-      cudaStreamSynchronize(stream) != cudaSuccess) {
+  for (std::size_t first = 0; first < row_count; first += chunk) {
+    const auto rows =
+        static_cast<SizesType>(std::min(chunk, row_count - first));
+    auto row_logits = make_tensor_ptr(
+        {rows, static_cast<SizesType>(vocab_size_)},
+        static_cast<std::uint8_t*>(logits.mutable_data_ptr()) +
+            first * row_bytes,
+        logits.scalar_type(),
+        cuda);
+    const auto result = argmax
+        ? module_->execute(
+              kArgmaxMethod,
+              std::vector<::executorch::runtime::EValue>{row_logits})
+        : module_->execute(
+              kSampleMethod,
+              {row_logits,
+               make_tensor_ptr(
+                   {rows, 4},
+                   static_cast<float*>(device_params_) + first * 4,
+                   ScalarType::Float,
+                   cuda)});
+    if (!result.ok() || result->empty() || !result->at(0).isTensor()) {
+      ET_LOG(Error, "CudaExecutor: the device sampler failed");
+      return std::nullopt;
+    }
+    const auto& tokens = result->at(0).toTensor();
+    if (tokens.numel() != rows || tokens.scalar_type() != ScalarType::Long) {
+      ET_LOG(Error, "CudaExecutor: the device sampler returned a bad shape");
+      return std::nullopt;
+    }
+    // Ordered ahead of the next call, which reuses the output.
+    if (cudaMemcpyAsync(
+            host.data() + first,
+            tokens.const_data_ptr(),
+            rows * sizeof(std::int64_t),
+            tokens.device_type() == ::executorch::aten::DeviceType::CUDA
+                ? cudaMemcpyDeviceToHost
+                : cudaMemcpyHostToHost,
+            stream) != cudaSuccess) {
+      ET_LOG(Error, "CudaExecutor: could not read the sampled tokens");
+      return std::nullopt;
+    }
+  }
+  if (cudaStreamSynchronize(stream) != cudaSuccess) {
     ET_LOG(Error, "CudaExecutor: could not read the sampled tokens");
     return std::nullopt;
   }
@@ -1229,7 +1349,7 @@ bool CudaExecutor::execute_embeddings(
         indices.push_back(i);
       }
     }
-    if (selected.size() > static_cast<std::size_t>(method.max_tokens)) {
+    if (selected.size() > static_cast<std::size_t>(method.max_rows)) {
       return false;
     }
     const std::size_t rows =

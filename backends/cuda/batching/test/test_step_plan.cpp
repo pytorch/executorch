@@ -96,6 +96,25 @@ TEST(StepPlanTest, SparseStaticMethodsPadAcrossGaps) {
   expect_plan(5, sparse, {{0, 5, "forward_others", 5}});
 }
 
+TEST(StepPlanTest, DynamicSlicesPadToTheDynamicMinimum) {
+  // forward_others takes 5..32 tokens; the static methods above one token are
+  // left out, so it serves 2..4-token slices padded to 5.
+  const std::vector<cb::ForwardMethod> dynamic_first = {
+      {"forward_1", 1, true},
+      {"forward_others", 32, false, 5},
+  };
+  expect_plan(1, dynamic_first, {{0, 1, "forward_1", 1}});
+  expect_plan(3, dynamic_first, {{0, 3, "forward_others", 5}});
+  expect_plan(5, dynamic_first, {{0, 5, "forward_others", 5}});
+  expect_plan(
+      34,
+      dynamic_first,
+      {{0, 32, "forward_others", 32}, {32, 2, "forward_others", 5}});
+  // Without static methods every slice runs the dynamic method.
+  expect_plan(
+      1, {{"forward_others", 32, false, 5}}, {{0, 1, "forward_others", 5}});
+}
+
 TEST(StepPlanTest, StaticOnlyProgramsSliceAtTheirWidest) {
   const std::vector<cb::ForwardMethod> static_only = {
       {"forward_1", 1, true},
