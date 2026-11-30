@@ -15,8 +15,7 @@ name: Test CUDA Builds
 
 on:
   schedule:
-    # Nightly: the only automatic main-branch run of the A100 muse-glimmer e2e
-    # matrix (see test-muse-glimmer-cuda-e2e).
+    # Nightly: run every full-model Muse Glimmer case.
     - cron: 0 6 * * *
   push:
     branches:
@@ -43,6 +42,12 @@ on:
       - .ci/scripts/tests/test_muse_glimmer_batching_workload.py
       - .ci/scripts/tests/muse_glimmer_batching_workload_test.cpp
       - examples/models/muse-glimmer/**
+      - install_requirements.py
+      - install_utils.py
+      - torch_pin.py
+      - .ci/docker/ci_commit_pins/pytorch.txt
+      - third-party/ao
+      - .gitmodules
       - examples/models/phonon/**
       - extension/pybindings/**
       - runtime/__init__.py
@@ -1273,39 +1278,75 @@ jobs:
           schema-version: v3
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
+  select-muse-glimmer-models:
+    needs: [changed-files, run-decision]
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+      enabled: ${{ steps.select.outputs.enabled }}
+    steps:
+      - name: Select full-model Muse Glimmer coverage
+        id: select
+        env:
+          FULL_MATRIX: >-
+            ${{ github.event_name == 'schedule' ||
+                github.event_name == 'workflow_dispatch' ||
+                startsWith(github.ref, 'refs/heads/release/') ||
+                startsWith(github.ref, 'refs/tags/ciflow/') ||
+                needs.run-decision.outputs.is-full-run == 'true' ||
+                contains(needs.changed-files.outputs.changed-files, '*') ||
+                contains(needs.changed-files.outputs.changed-files, '.ci/scripts/build_muse_glimmer_batching_smoke.sh') ||
+                contains(needs.changed-files.outputs.changed-files, '.ci/scripts/muse_glimmer_batching_smoke.cpp') ||
+                contains(needs.changed-files.outputs.changed-files, '.ci/scripts/muse_glimmer_batching_workload.h') ||
+                contains(needs.changed-files.outputs.changed-files, '.ci/scripts/tests/test_muse_glimmer_batching_ci.py') ||
+                contains(needs.changed-files.outputs.changed-files, '.ci/scripts/tests/test_muse_glimmer_batching_workload.py') ||
+                contains(needs.changed-files.outputs.changed-files, '.ci/scripts/tests/muse_glimmer_batching_workload_test.cpp') ||
+                contains(needs.changed-files.outputs.changed-files, 'examples/models/muse-glimmer') ||
+                contains(needs.changed-files.outputs.changed-files, '.github/workflows/cuda.yml') ||
+                contains(needs.changed-files.outputs.changed-files, '.ci/scripts/test-cuda-build.sh') ||
+                contains(needs.changed-files.outputs.changed-files, '.ci/scripts/export_model_artifact.sh') ||
+                contains(needs.changed-files.outputs.changed-files, '.ci/scripts/test_model_e2e.sh') ||
+                contains(needs.changed-files.outputs.changed-files, 'install_requirements.py') ||
+                contains(needs.changed-files.outputs.changed-files, 'install_utils.py') ||
+                contains(needs.changed-files.outputs.changed-files, 'torch_pin.py') ||
+                contains(needs.changed-files.outputs.changed-files, '.ci/docker/ci_commit_pins/pytorch.txt') ||
+                contains(needs.changed-files.outputs.changed-files, 'third-party/ao') ||
+                contains(needs.changed-files.outputs.changed-files, '.gitmodules') }}
+          RUN_SMOKE: >-
+            ${{ contains(needs.changed-files.outputs.changed-files, 'backends/cuda') ||
+                contains(needs.changed-files.outputs.changed-files, 'backends/aoti') ||
+                contains(needs.changed-files.outputs.changed-files, 'extension/cuda') ||
+                contains(needs.changed-files.outputs.changed-files, 'runtime/') ||
+                contains(needs.changed-files.outputs.changed-files, 'kernels/') ||
+                contains(needs.changed-files.outputs.changed-files, 'schema/') ||
+                contains(needs.changed-files.outputs.changed-files, 'extension/pybindings/') }}
+        run: |
+          set -euo pipefail
+          if [ "${FULL_MATRIX}" = "true" ]; then
+            MATRIX='{"include":[{"variant":"kquant-17gb","mode":"dflash-image-batching"},{"variant":"kquant-dynamic","mode":"solo-text"},{"variant":"kquant-dynamic","mode":"dflash-image"}]}'
+          else
+            MATRIX='{"include":[{"variant":"kquant-dynamic","mode":"solo-text"}]}'
+          fi
+          ENABLED=false
+          if [ "${FULL_MATRIX}" = "true" ] || [ "${RUN_SMOKE}" = "true" ]; then
+            ENABLED=true
+          fi
+          echo "matrix=${MATRIX}" >> "${GITHUB_OUTPUT}"
+          echo "enabled=${ENABLED}" >> "${GITHUB_OUTPUT}"
+
   test-muse-glimmer-cuda-e2e:
     name: test-muse-glimmer-cuda-e2e-${{ matrix.variant }}-${{ matrix.mode }}
-    needs: changed-files
-    # Five variants, ~520 A100 minutes per run (the longest is ~200 min). Gate
-    # them on muse-glimmer's own files only, and run the full matrix nightly
-    # instead of on generic backends/cuda + aoti changes and the 25% push
-    # sample. ciflow/cuda tags and workflow_dispatch still force a run.
-    if: |
-      contains(needs.changed-files.outputs.changed-files, '.ci/scripts/build_muse_glimmer_batching_smoke.sh') ||
-      contains(needs.changed-files.outputs.changed-files, '.ci/scripts/muse_glimmer_batching_smoke.cpp') ||
-      contains(needs.changed-files.outputs.changed-files, '.ci/scripts/muse_glimmer_batching_workload.h') ||
-      contains(needs.changed-files.outputs.changed-files, '.ci/scripts/tests/test_muse_glimmer_batching_ci.py') ||
-      contains(needs.changed-files.outputs.changed-files, '.ci/scripts/tests/test_muse_glimmer_batching_workload.py') ||
-      contains(needs.changed-files.outputs.changed-files, '.ci/scripts/tests/muse_glimmer_batching_workload_test.cpp') ||
-      contains(needs.changed-files.outputs.changed-files, 'examples/models/muse-glimmer') ||
-      contains(needs.changed-files.outputs.changed-files, '.github/workflows/cuda.yml') ||
-      github.event_name == 'schedule' ||
-      github.event_name == 'workflow_dispatch' ||
-      startsWith(github.ref, 'refs/tags/ciflow/')
+    needs: select-muse-glimmer-models
+    # Keep a full-checkpoint smoke on shared CUDA changes. Model, release,
+    # sampled, unknown and forced changes retain every image/batching case.
+    if: needs.select-muse-glimmer-models.outputs.enabled == 'true'
     uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
     permissions:
       id-token: write
       contents: read
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - variant: kquant-17gb
-            mode: dflash-image-batching
-          - variant: kquant-dynamic
-            mode: solo-text
-          - variant: kquant-dynamic
-            mode: dflash-image
+      matrix: ${{ fromJSON(needs.select-muse-glimmer-models.outputs.matrix) }}
     with:
       timeout: 240
       runner: mt-l-x86iavx512-11-125-a100
