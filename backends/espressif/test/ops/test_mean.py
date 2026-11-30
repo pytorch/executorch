@@ -6,11 +6,14 @@
 
 import math
 from dataclasses import replace
+from unittest.mock import Mock
 
 import pytest
 import torch
 from executorch.backends.espressif.lowering import get_esp_fused_quant_recipe
 from executorch.backends.espressif.passes.lower_to_esp import _mean_multiplier, _QParams
+from executorch.backends.espressif.scratch import get_scratch_queries
+from executorch.backends.espressif.target import EspKernelMode, EspTarget
 from executorch.backends.espressif.test.tester import EspTestCase, EspTester
 from executorch.backends.test.suite.operators.test_mean import MeanModel
 from executorch.backends.transforms.fused_quant.graph_utils import (
@@ -170,6 +173,33 @@ def test_mean_uses_independent_qparams():
     torch.testing.assert_close(
         actual, expected, atol=output_scale, rtol=torch.finfo(torch.float32).eps
     )
+
+
+@pytest.mark.parametrize(
+    "target,kernel_mode",
+    [
+        (EspTarget.ESP32S3, EspKernelMode.OPTIMIZED),
+        (EspTarget.ESP32P4, EspKernelMode.OPTIMIZED),
+        (EspTarget.ESP32, EspKernelMode.OPTIMIZED),
+        (EspTarget.ESP32S3, EspKernelMode.ANSI),
+    ],
+)
+def test_mean_with_scratch_falls_back(target, kernel_mode, monkeypatch):
+    queries = get_scratch_queries(target, kernel_mode)
+    assert queries is not None, "Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON"
+    size_query = Mock(return_value=16)
+    monkeypatch.setattr(queries, "mean_scratch_size", size_query)
+    case = test_cases["batches"]
+    EspTester(
+        case.model, case.example_inputs, target=target, kernel_mode=kernel_mode
+    ).test_dialect(
+        case.model.ops_before_transforms,
+        {_FQ_MEAN: 0, _ESP_MEAN: 0, _MEAN: 1},
+        qtol=0,
+        atol=0,
+        rtol=0,
+    ).to_executorch().serialize()
+    size_query.assert_called_once_with(height=5, width=9, channels=7)
 
 
 @pytest.mark.parametrize(

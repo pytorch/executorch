@@ -365,7 +365,7 @@ def _mean_multiplier(input_params, output_params, count):
     return multiplier, shift
 
 
-def _lower_mean(program, node) -> bool:
+def _lower_mean(program, node, target, kernel_mode) -> bool:
     inp = get_arg(node, "inp", torch.fx.Node)
     value = inp.meta.get("val")
     if (
@@ -394,6 +394,12 @@ def _lower_mean(program, node) -> bool:
     batch, channels, height, width = value.shape
     multiplier = _mean_multiplier(input_params, output_params, height * width)
     if multiplier is None:
+        return False
+    queries = get_scratch_queries(target, kernel_mode)
+    if (
+        queries is None
+        or queries.mean_scratch_size(height=height, width=width, channels=channels) != 0
+    ):
         return False
     graph = node.graph
     with graph.inserting_before(node):
@@ -759,7 +765,6 @@ def _lower_conv2d(program, node, constants, target, kernel_mode):
 
 
 _UNARY_LOWERINGS = {
-    exir_ops.edge.fused_quant.mean.dim: _lower_mean,
     exir_ops.edge.fused_quant.avg_pool2d_channels_last.default: _lower_avg_pool2d,
     exir_ops.edge.fused_quant.max_pool2d_with_indices_channels_last.default: _lower_max_pool2d,
     **dict.fromkeys(_LUT_OPS, _lower_lut),
@@ -805,6 +810,11 @@ class LowerToEsp(ExportedProgramPassBase):
                 continue
             if node.target == exir_ops.edge.fused_quant.linear.default:
                 modified |= _lower_linear(exported_program, node, constants)
+                continue
+            if node.target == exir_ops.edge.fused_quant.mean.dim:
+                modified |= _lower_mean(
+                    exported_program, node, self.target, self.kernel_mode
+                )
                 continue
             if (
                 node.target
