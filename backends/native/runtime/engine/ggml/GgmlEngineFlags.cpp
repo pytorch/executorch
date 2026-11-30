@@ -23,7 +23,8 @@ DEFINE_int32(
 DEFINE_bool(
     print_graph_ops,
     false,
-    "Print each built graph's node count per ggml op to stderr.");
+    "Print each built graph's node count per ggml op, and each expert "
+    "matmul's experts and tokens, to stderr.");
 DEFINE_bool(
     exact_topk_for_testing,
     false,
