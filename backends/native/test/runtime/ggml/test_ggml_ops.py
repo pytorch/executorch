@@ -2682,6 +2682,21 @@ class GgmlOpsTest(unittest.TestCase):
         )
         self.assertEqual(ops["ARGSORT"], 2 * ops["SOFT_MAX"])
 
+    def test_sum_and_product_broadcast_their_left_operand_unrepeated(self):
+        # A gate per token times its hidden state, as MoE shared experts scale
+        # theirs, and a row added to a matrix: ggml broadcasts the left operand
+        # as the right one, with no repeat.
+        x = torch.randn(3, 64)
+        for name, fn, left in (
+            ("gate_times_rows", lambda g, x: torch.sigmoid(g) * x, torch.randn(3, 1)),
+            ("row_plus_rows", lambda b, x: b + x, torch.randn(64)),
+            ("scale_times_rows", lambda w, x: w * x, torch.randn(1, 64)),
+        ):
+            with self.subTest(name):
+                ops = collections.Counter()
+                self._check(Lambda(fn), (left, x), graph_ops=ops)
+                self.assertEqual(ops["REPEAT"], 0)
+
     def test_normalized_topk_of_softmax_follows_its_gather(self):
         # A router's top 4 weights over their sum: llama.cpp's sum, clamp and
         # division right after the gather, once per graph, also when the

@@ -44,6 +44,9 @@ require_arg(const Node& node, std::string_view name, size_t positional);
 std::vector<ValueId> output_ids(const Node& node);
 
 int64_t normalize_dim(int64_t dim, size_t rank);
+std::vector<int64_t> broadcast_shape(
+    const std::vector<int64_t>& a,
+    const std::vector<int64_t>& b);
 
 struct TensorRef {
   ggml_tensor* tensor = nullptr;
