@@ -86,7 +86,8 @@ struct GgmlEngineOptions {
   // argsort that leaves a row holding NaN in an unspecified order.
   // Set: NaN ranks above every value, +inf included (below, for the smallest),
   // as eager does, at a NaN key map and a second argsort per topk.
-  // Ops: topk.
+  // Ops: topk, including the largest topk of an F32 last-dim softmax, which
+  // otherwise runs as llama.cpp's MoE router.
   bool exact_topk_for_testing = false;
   // Testing only. Default (false): tanh GELU is ggml_gelu, as in llama.cpp;
   // ggml-cpu reads it from an F16 table, a few 1e-4 off eager in F32.
