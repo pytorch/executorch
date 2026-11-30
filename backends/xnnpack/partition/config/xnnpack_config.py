@@ -64,10 +64,7 @@ class XNNPartitionerConfig(PartitionerConfig):
         self.force_non_static_weights_for_f32_linear = kwargs.get(
             "force_non_static_weights_for_f32_linear", False
         )
-        # Opt-in flag for bf16 delegation (e.g. bf16 fully-connected). XNNPACK
-        # only supports bf16 fully-connected on new enough revisions, so this
-        # stays off by default and bf16 nodes fall back to the portable op
-        # unless the caller explicitly enables it.
+        # Delegate supported bf16 operators only when the caller opts in.
         self.enable_bf16 = kwargs.get("enable_bf16", False)
 
     def get_partition(

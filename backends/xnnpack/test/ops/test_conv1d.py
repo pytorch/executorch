@@ -56,7 +56,7 @@ class TestConv1d(unittest.TestCase):
                     )
                     tester.run_method_and_compare_outputs(inputs=(inputs,))
 
-    def test_bf16_conv1d_fallback(self):
+    def test_bf16_conv1d(self):
         (
             Tester(
                 torch.nn.Conv1d(2, 2, 3).eval().to(torch.bfloat16),
@@ -68,7 +68,8 @@ class TestConv1d(unittest.TestCase):
                     partitioners=[XnnpackPartitioner(enable_bf16=True)]
                 )
             )
-            .check_count({"torch.ops.higher_order.executorch_call_delegate": 0})
+            .check_xnnpack_node_count({"XNNConv2d": 1})
+            .check_not(["executorch_exir_dialects_edge__ops_aten_convolution_default"])
             .to_executorch()
             .serialize()
             .run_method_and_compare_outputs(atol=0.01, rtol=0.01)

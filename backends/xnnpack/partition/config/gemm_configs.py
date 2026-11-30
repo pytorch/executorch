@@ -389,14 +389,6 @@ class GEMMConfig(XNNPartitionerConfig):
         self, node: torch.fx.Node, ep: ExportedProgram, precision: ConfigPrecisionType
     ) -> Tuple[bool, List[torch.fx.Node]]:
         gemm_deps = []
-        if (
-            precision == ConfigPrecisionType.FP32
-            and self.force_non_static_weights_for_f32_linear
-        ):
-            # if force_non_static_weights_for_f32_linear is enabled, then we
-            # do not partition the weight node
-            return (True, gemm_deps)
-
         if len(node.all_input_nodes) > 2 and self.bias_idx is not None:
             bias_node = get_input_node(node, self.bias_idx)
             if bias_node:
@@ -467,6 +459,16 @@ class LinearConfig(GEMMConfig):
     def get_original_aten(self) -> Optional[torch._ops.OpOverload]:
         return torch.ops.aten.linear.default
 
+    def _get_bias_deps(
+        self, node: torch.fx.Node, ep: ExportedProgram, precision: ConfigPrecisionType
+    ) -> Tuple[bool, List[torch.fx.Node]]:
+        if (
+            precision == ConfigPrecisionType.FP32
+            and self.force_non_static_weights_for_f32_linear
+        ):
+            return True, []
+        return super()._get_bias_deps(node, ep, precision)
+
     def _get_weight_deps(
         self, node: torch.fx.Node, ep: ExportedProgram, precision: ConfigPrecisionType
     ) -> Tuple[bool, List[torch.fx.Node]]:
@@ -497,7 +499,6 @@ class LinearConfig(GEMMConfig):
 
 class ConvolutionConfig(GEMMConfig):
     target_name = "convolution.default"
-    supports_bf16 = False
 
     def __init__(self, **kwargs):
         super().__init__(
@@ -543,8 +544,17 @@ class ConvolutionConfig(GEMMConfig):
         groups = cast(int, node.args[8])
         is_transpose = node.args[6]
 
+        precision = self._detect_precision(node)
+        if kernel_node.meta["val"].dtype == torch.bfloat16:
+            if is_transpose:
+                why(node, "XNNPACK does not support bf16 transposed convolution")
+                return None
+            if precision != ConfigPrecisionType.FP32:
+                why(node, "XNNPACK does not delegate quantized convolution in bf16")
+                return None
+
         # XNNPACK does not support dynamic quantization convs that are not 2D or are depthwise
-        if self._detect_precision(node) == ConfigPrecisionType.DYNAMIC_QUANT and (
+        if precision == ConfigPrecisionType.DYNAMIC_QUANT and (
             conv_dim != 2 or is_depthwise_conv(kernel_shape, groups, is_transpose)
         ):
             why(
@@ -628,6 +638,16 @@ class AddmmConfig(GEMMConfig):
         )
         self.src_partitions = None
         self.linear_modules = [torch.nn.functional.linear, torch.nn.Linear]
+
+    def _get_bias_deps(
+        self, node: torch.fx.Node, ep: ExportedProgram, precision: ConfigPrecisionType
+    ) -> Tuple[bool, List[torch.fx.Node]]:
+        if (
+            precision == ConfigPrecisionType.FP32
+            and self.force_non_static_weights_for_f32_linear
+        ):
+            return True, []
+        return super()._get_bias_deps(node, ep, precision)
 
     def _get_weight_deps(
         self, node: torch.fx.Node, ep: ExportedProgram, precision: ConfigPrecisionType

@@ -191,9 +191,7 @@ class TestXnnpackPartitioner(unittest.TestCase):
 
     def test_enable_bf16_leaves_ops_xnnpack_cannot_define_in_bf16(self):
         """
-        XNNPACK refuses these ops on bf16 tensors when the program loads, so even
-        with enable_bf16 their bf16 nodes must run on the portable kernels. The
-        same modules are delegated in fp32, so bf16 is what keeps them out.
+        These ops run on the portable kernels in bf16 and delegate in fp32.
         """
 
         def lower(module, x):
@@ -205,9 +203,6 @@ class TestXnnpackPartitioner(unittest.TestCase):
         modules = {
             "avg_pool2d": torch.nn.AvgPool2d(2),
             "batch_norm": torch.nn.BatchNorm2d(4),
-            "conv_batch_norm": torch.nn.Sequential(
-                torch.nn.Conv2d(4, 4, 3), torch.nn.BatchNorm2d(4)
-            ),
             "max_pool2d": torch.nn.MaxPool2d(2),
             "upsample_bilinear2d": torch.nn.Upsample(scale_factor=2, mode="bilinear"),
         }
@@ -227,6 +222,23 @@ class TestXnnpackPartitioner(unittest.TestCase):
                     program.to_executorch().buffer
                 ).forward((bf16_x,))[0]
                 torch.testing.assert_close(output, module(bf16_x))
+
+    def test_bf16_conv_delegates_before_portable_batch_norm(self):
+        model = (
+            torch.nn.Sequential(torch.nn.Conv2d(3, 4, 3), torch.nn.BatchNorm2d(4))
+            .eval()
+            .bfloat16()
+        )
+        x = torch.randn(2, 3, 5, 7, dtype=torch.bfloat16)
+        program = to_edge_transform_and_lower(
+            export(model, (x,)), partitioner=[XnnpackPartitioner(enable_bf16=True)]
+        )
+        ops = _ops_outside_delegates(program)
+        self.assertEqual(ops.count("executorch_call_delegate"), 1)
+        self.assertNotIn("aten.convolution.default", ops)
+        self.assertIn("aten._native_batch_norm_legit_no_training.default", ops)
+        runtime = _load_for_executorch_from_buffer(program.to_executorch().buffer)
+        torch.testing.assert_close(runtime.forward((x,))[0], model(x))
 
     @unittest.skipIf(
         is_fbcode(),

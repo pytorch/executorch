@@ -9,10 +9,10 @@ cat,"fp16, fp32",PT2E: static int8,
 ceil,"fp16, fp32",,
 clamp,"fp16, fp32",,
 constant_pad_nd,"fp16, fp32",,no negative padding values
-conv1d,"fp16, fp32","PT2E: static or dynamic int8 activations
-8-bit weights, symmetric per-tensor or per-channel",constant weights
-conv2d,"fp16, fp32","PT2E: static or dynamic int8 activations
-8-bit weights, symmetric per-tensor or per-channel",constant weights
+conv1d,"bf16, fp16, fp32","PT2E: static or dynamic int8 activations
+8-bit weights, symmetric per-tensor or per-channel","constant weights and bias (if present), bf16 requires enable_bf16 and a non-transposed convolution"
+conv2d,"bf16, fp16, fp32","PT2E: static or dynamic int8 activations
+8-bit weights, symmetric per-tensor or per-channel","constant weights and bias (if present), bf16 requires enable_bf16 and a non-transposed convolution"
 dequantize_per_tensor,"fp16, fp32",,
 div,"bf16, fp16, fp32",,bf16 requires enable_bf16
 elu,"fp16, fp32",,"alpha positive and normal in the compute dtype, scale = 1, input_scale = 1"

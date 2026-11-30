@@ -105,7 +105,7 @@ class Conv2d(NodeVisitor):
             swap_in_out_for_weights=is_depthwise_conv or is_transpose,
             quant_params=weight_quant_params,
             groups=groups if is_transpose else 1,
-            force_fp32=True,
+            force_fp32=kernel_node.meta["val"].dtype != torch.bfloat16,
         )
         kwargs["filter_id"] = vals_to_ids[get_input_node(node, 1)]
 

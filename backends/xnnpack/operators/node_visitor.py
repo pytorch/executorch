@@ -423,7 +423,17 @@ class NodeVisitor:
             quant_params is not None and quant_params.dtype == torch.int32
         )
         if tensor in vals_to_ids and not is_quantized_bias:
-            return
+            cached = xnn_graph.xvalues[vals_to_ids[tensor]].xvalue_union
+            # A shared constant may be a GEMM's fp32 bias and another op's
+            # fp16/bf16 input. Each consumer must reference its requested dtype.
+            if (
+                quant_params is not None
+                or not isinstance(cached, XNNTensorValue)
+                or cached.constant_buffer_idx == 0
+                or cached.datatype
+                == self.get_serialized_dtype(None, tensor, force_fp32=force_fp32)
+            ):
+                return
 
         if quant_params is not None and not is_quantized_bias:
             if quant_params.q_input in vals_to_ids:

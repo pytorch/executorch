@@ -8,6 +8,7 @@ The XNNPACK partitioner API allows for configuration of the model delegation to 
 - ``config_precisions``: Filter operators by data type. By default, delegate all precisions. One or more of ``ConfigPrecisionType.FP32``, ``ConfigPrecisionType.STATIC_QUANT``, or ``ConfigPrecisionType.DYNAMIC_QUANT``. See `ConfigPrecisionType <https://github.com/pytorch/executorch/blob/main/backends/xnnpack/partition/config/xnnpack_config.py#L30>`_.
 - ``per_op_mode``: If true, emit individual delegate calls for every operator. This is an advanced option intended to reduce memory overhead in some contexts at the cost of a small amount of runtime overhead. Defaults to false.
 - ``verbose``: If true, print additional information during lowering.
+- ``enable_bf16``: Delegate supported BF16 operators. Defaults to false. XNNPACK may compute in FP32 internally depending on the operator and CPU.
 
 ================
 Operator Support
@@ -15,7 +16,7 @@ Operator Support
 
 This section lists the operators supported by the XNNPACK backend. Operators are the building blocks of the ML model. See `IRs <https://docs.pytorch.org/docs/stable/torch.compiler_ir.html>`_ for more information on the PyTorch operator set.
 
-Pass ``XnnpackPartitioner(enable_bf16=True)`` to delegate operators that list BF16 tensor support. XNNPACK may compute in FP32 internally depending on the operator and CPU.
+Regular, grouped, and depthwise 1D and 2D convolutions support BF16 delegation. BF16 transposed convolutions run on the portable kernels.
 
 All operators support dynamic input shapes unless otherwise noted.
 

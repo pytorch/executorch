@@ -872,10 +872,9 @@ Error convertIfDistinct(
 }
 
 /*
-XNNPACK multiplies bf16 matrices only into an fp32 result. When the serialized
-graph multiplies bf16 matrices into a bf16 output, define an fp32 value for the
-op to write instead, which the caller converts into the output. Otherwise the
-op writes the output itself.
+XNNPACK accumulates bf16 matrix multiplications and convolutions in fp32.
+For a serialized bf16 output, define an fp32 value for the op to write and
+let the caller convert it to the output.
 */
 Error defineBf16MatMulResult(
     xnn_subgraph_t subgraph_ptr,
@@ -1088,14 +1087,23 @@ Error defineConv2dNode(
     const std::unordered_map<uint32_t, uint32_t>& remapped_ids,
     const NodePtr node,
     const fb_xnnpack::XNNGraph* graph) noexcept {
-  MAYBE_UNUSED(graph);
-
   auto graph_node = node->xnode_union_as_XNNConv2d();
   std::pair<float, float> min_max = getOutputMinMax(node);
   REMAP_ID(remapped_ids, graph_node->input1_id(), conv_input1);
   REMAP_ID(remapped_ids, graph_node->filter_id(), conv_filter);
   REMAP_ID(remapped_ids, graph_node->bias_id(), conv_bias);
   REMAP_ID(remapped_ids, graph_node->output_id(), conv_output);
+
+  uint32_t conv_result = XNN_INVALID_VALUE_ID;
+  ET_CHECK_OK_OR_RETURN_ERROR(defineBf16MatMulResult(
+      subgraph_ptr,
+      graph,
+      graph_node->input1_id(),
+      graph_node->filter_id(),
+      graph_node->output_id(),
+      conv_output,
+      node,
+      &conv_result));
 
   xnn_status status = xnn_define_convolution_2d(
       subgraph_ptr,
@@ -1117,7 +1125,7 @@ Error defineConv2dNode(
       conv_input1,
       conv_filter,
       conv_bias,
-      conv_output,
+      conv_result,
       graph_node->flags());
   ET_CHECK_OR_RETURN_ERROR(
       status == xnn_status_success,
@@ -1126,7 +1134,7 @@ Error defineConv2dNode(
       node->debug_handle(),
       xnn_status_to_string(status));
 
-  return Error::Ok;
+  return convertIfDistinct(subgraph_ptr, conv_result, conv_output, node);
 }
 
 /*
@@ -1358,14 +1366,23 @@ Error defineDepthwiseConv2dNode(
     const std::unordered_map<uint32_t, uint32_t>& remapped_ids,
     const NodePtr node,
     const fb_xnnpack::XNNGraph* graph) noexcept {
-  MAYBE_UNUSED(graph);
-
   auto graph_node = node->xnode_union_as_XNNDepthwiseConv2d();
   std::pair<float, float> min_max = getOutputMinMax(node);
   REMAP_ID(remapped_ids, graph_node->input1_id(), dw_input1);
   REMAP_ID(remapped_ids, graph_node->filter_id(), dw_filter);
   REMAP_ID(remapped_ids, graph_node->bias_id(), dw_bias);
   REMAP_ID(remapped_ids, graph_node->output_id(), dw_output);
+
+  uint32_t dw_result = XNN_INVALID_VALUE_ID;
+  ET_CHECK_OK_OR_RETURN_ERROR(defineBf16MatMulResult(
+      subgraph_ptr,
+      graph,
+      graph_node->input1_id(),
+      graph_node->filter_id(),
+      graph_node->output_id(),
+      dw_output,
+      node,
+      &dw_result));
 
   xnn_status status = xnn_define_depthwise_convolution_2d(
       subgraph_ptr,
@@ -1387,7 +1404,7 @@ Error defineDepthwiseConv2dNode(
       dw_input1,
       dw_filter,
       dw_bias,
-      dw_output,
+      dw_result,
       graph_node->flags());
 
   ET_CHECK_OR_RETURN_ERROR(
@@ -1397,7 +1414,7 @@ Error defineDepthwiseConv2dNode(
       node->debug_handle(),
       xnn_status_to_string(status));
 
-  return Error::Ok;
+  return convertIfDistinct(subgraph_ptr, dw_result, dw_output, node);
 }
 
 Error defineStaticReshapeNode(

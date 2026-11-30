@@ -221,23 +221,136 @@ class TestConv2d(unittest.TestCase):
     def setUp(self):
         torch._dynamo.reset()
 
-    def test_bf16_conv2d_fallback(self):
-        (
-            Tester(
-                torch.nn.Conv2d(2, 2, 3).eval().to(torch.bfloat16),
-                (torch.randn(2, 2, 7, 7, dtype=torch.bfloat16),),
-            )
-            .export()
-            .to_edge_transform_and_lower(
-                ToEdgeTransformAndLower(
-                    partitioners=[XnnpackPartitioner(enable_bf16=True)]
+    def test_bf16_conv2d(self):
+        for groups, out_channels, bias in (
+            (1, 4, True),
+            (2, 4, False),
+            (4, 4, True),
+            (4, 8, False),
+        ):
+            with self.subTest(groups=groups, out_channels=out_channels, bias=bias):
+                model = Conv2d(
+                    in_channels=4,
+                    out_channels=out_channels,
+                    groups=groups,
+                    bias=bias,
+                    dtype=torch.bfloat16,
                 )
-            )
-            .check_count({"torch.ops.higher_order.executorch_call_delegate": 0})
-            .to_executorch()
-            .serialize()
-            .run_method_and_compare_outputs(atol=0.01, rtol=0.01)
-        )
+                (
+                    Tester(model.eval(), model.get_inputs())
+                    .export()
+                    .to_edge_transform_and_lower(
+                        ToEdgeTransformAndLower([XnnpackPartitioner(enable_bf16=True)])
+                    )
+                    .check_xnnpack_node_count(
+                        {"XNNDepthwiseConv2d" if groups == 4 else "XNNConv2d": 1}
+                    )
+                    .to_executorch()
+                    .serialize()
+                    .run_method_and_compare_outputs(atol=0.01, rtol=0.01)
+                )
+
+    def test_bf16_conv2d_fused_relu_then_fp32(self):
+        class ConvReluFloat(torch.nn.Conv2d):
+            def forward(self, x):
+                return super().forward(x).relu().float()
+
+        for groups in (1, 2):
+            with self.subTest(groups=groups):
+                model = ConvReluFloat(
+                    2, 2, (1, 2), groups=groups, bias=False
+                ).bfloat16()
+                with torch.no_grad():
+                    model.weight.zero_()
+                    model.weight[:, 0, 0, :] = torch.tensor([1.0, 2.0**-9])
+                # The positive windows accumulate to 1 + 2^-9, which rounds
+                # to 1 in bf16. Negative windows must be clamped to zero.
+                x = torch.tensor([1, 1, -1, -1], dtype=torch.bfloat16).repeat(
+                    1, 2, 2, 1
+                )
+                (
+                    Tester(model.eval(), (x,))
+                    .export()
+                    .to_edge_transform_and_lower(
+                        ToEdgeTransformAndLower([XnnpackPartitioner(enable_bf16=True)])
+                    )
+                    .check_node_count({exir_ops.edge.aten.relu.default: 0})
+                    .check_xnnpack_node_count(
+                        {
+                            "XNNDepthwiseConv2d" if groups == 2 else "XNNConv2d": 1,
+                            "XNNClamp": 0,
+                        }
+                    )
+                    .to_executorch()
+                    .serialize()
+                    .run_method_and_compare_outputs(inputs=(x,), atol=0, rtol=0)
+                )
+
+    def test_conv2d_static_bias_with_non_static_linear_weights(self):
+        for dtype in (torch.float32, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                model = torch.nn.Conv2d(3, 4, 3).eval().to(dtype)
+                tester = (
+                    Tester(model, (torch.randn(2, 3, 5, 7, dtype=dtype),))
+                    .export()
+                    .to_edge_transform_and_lower(
+                        ToEdgeTransformAndLower(
+                            [
+                                XnnpackPartitioner(
+                                    enable_bf16=True,
+                                    force_non_static_weights_for_f32_linear=True,
+                                )
+                            ]
+                        )
+                    )
+                    .check_xnnpack_node_count({"XNNConv2d": 1})
+                )
+                self.assertFalse(
+                    tester.get_artifact().exported_program().graph_signature.parameters
+                )
+                (
+                    tester.to_executorch()
+                    .serialize()
+                    .run_method_and_compare_outputs(atol=0.01, rtol=0.01)
+                )
+
+    def test_conv2d_shared_bias(self):
+        class ConvSharedBias(torch.nn.Conv2d):
+            def forward(self, x):
+                return super().forward(x) + self.bias.view(-1, 1, 1)
+
+        for dtype in (torch.float16, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                model = ConvSharedBias(3, 4, 3).eval().to(dtype)
+                (
+                    Tester(model, (torch.randn(2, 3, 5, 7, dtype=dtype),))
+                    .export()
+                    .to_edge_transform_and_lower(
+                        ToEdgeTransformAndLower([XnnpackPartitioner(enable_bf16=True)])
+                    )
+                    .check_xnnpack_node_count({"XNNConv2d": 1, "XNNAdd": 1})
+                    .to_executorch()
+                    .serialize()
+                    .run_method_and_compare_outputs(atol=0.01, rtol=0.01)
+                )
+
+    def test_bf16_conv2d_fallback(self):
+        for transpose, enable_bf16 in ((False, False), (True, True)):
+            with self.subTest(transpose=transpose, enable_bf16=enable_bf16):
+                model = Conv2d(transpose=transpose, dtype=torch.bfloat16)
+                (
+                    Tester(model.eval(), model.get_inputs())
+                    .export()
+                    .to_edge_transform_and_lower(
+                        ToEdgeTransformAndLower(
+                            [XnnpackPartitioner(enable_bf16=enable_bf16)]
+                        )
+                    )
+                    .check_count({"torch.ops.higher_order.executorch_call_delegate": 0})
+                    .to_executorch()
+                    .serialize()
+                    .run_method_and_compare_outputs(atol=0.01, rtol=0.01)
+                )
 
     def _test(
         self,
@@ -308,6 +421,39 @@ class TestConv2d(unittest.TestCase):
         tester.to_executorch()
         tester.serialize()
         tester.run_method_and_compare_outputs(qtol=2)
+
+    def test_quantized_conv2d_dequantized_dtype(self):
+        class QuantizedConv(torch.nn.Module):
+            def __init__(self, dtype):
+                super().__init__()
+                self.dtype = dtype
+                self.register_buffer("weight", torch.ones(4, 2, 3, 3, dtype=torch.int8))
+
+            def forward(self, x):
+                ops = torch.ops.quantized_decomposed
+                x = ops.dequantize_per_tensor.default(
+                    x, 0.25, 0, -128, 127, torch.int8, out_dtype=self.dtype
+                )
+                weight = ops.dequantize_per_tensor.default(
+                    self.weight, 0.125, 0, -128, 127, torch.int8, out_dtype=self.dtype
+                )
+                return ops.quantize_per_tensor.default(
+                    torch.nn.functional.conv2d(x, weight), 0.5, 0, -128, 127, torch.int8
+                )
+
+        inputs = (torch.ones(1, 2, 5, 5, dtype=torch.int8),)
+        for dtype, portable_convs in ((torch.float32, 0), (torch.bfloat16, 1)):
+            with self.subTest(dtype=dtype):
+                (
+                    Tester(QuantizedConv(dtype), inputs)
+                    .export()
+                    .to_edge_transform_and_lower(
+                        ToEdgeTransformAndLower([XnnpackPartitioner(enable_bf16=True)])
+                    )
+                    .check_node_count(
+                        {exir_ops.edge.aten.convolution.default: portable_convs}
+                    )
+                )
 
     def test_fp16_conv2d(self) -> None:
         for transpose in (True, False):
