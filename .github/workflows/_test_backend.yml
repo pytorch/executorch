@@ -69,7 +69,6 @@ on:
 
 jobs:
   run-decision:
-    if: ${{ inputs.reduced-flows != '' }}
     uses: ./.github/workflows/_ci-run-decision.yml
 
   select-flows:

@@ -38,6 +38,8 @@ class BackendFlowPolicyTest(unittest.TestCase):
             ".ci/docker/ci_commit_pins/pytorch.txt",
             "tools/cmake/Utils.cmake",
             ".github/scripts/select_backend_flows.py",
+            "conftest.py",
+            "pytest.ini",
         ]:
             with self.subTest(path=path):
                 self.assertEqual(self.select([path]), ["fp", "int"])

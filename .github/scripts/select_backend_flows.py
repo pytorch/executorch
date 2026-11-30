@@ -28,6 +28,8 @@ SHARED_PATHS = (
     "CMakePresets.json",
     "setup.py",
     "pyproject.toml",
+    "conftest.py",
+    "pytest.ini",
     "install_*",
     "requirements*",
     "torch_pin.py",
