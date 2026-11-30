@@ -121,12 +121,14 @@ def define_common_targets(is_fbcode = False):
         srcs = [
             "cuda_backend.cpp",
             "cuda_mutable_state.cpp",
+            "cuda_virtual_buffer.cpp",
             "cuda_weight_cache.cpp",
         ] + (["cuda_kv_cache.cpp", "cuda_kv_pool.cpp"] if with_llm_cache else []),
         exported_headers = [
             "backend_options.h",
             "cuda_delegate_handle.h",
             "cuda_mutable_state.h",
+            "cuda_virtual_buffer.h",
             "cuda_weight_cache.h",
         ] + (["cuda_kv_cache.h", "cuda_kv_pool.h"] if with_llm_cache else []),
         # @lint-ignore BUCKLINT: Avoid `link_whole=True` (https://fburl.com/avoid-link-whole)
@@ -232,6 +234,7 @@ def define_common_targets(is_fbcode = False):
             ":cuda_backend",
             "//executorch/backends/aoti:aoti_common_slim",
             "//executorch/backends/aoti/slim/core:slimtensor",
+            "//executorch/extension/cuda:cuda_allocator",
             "//executorch/runtime/core:core",
         ],
         external_deps = [

@@ -301,7 +301,8 @@ constexpr size_t kFirstMaskBuffer = 2;
 // forward, prepare_step places the declared tokens and writes the placement
 // (cells), the extent (read_len) and one visibility mask per window into
 // buffers the program reads at fixed addresses -- so a captured CUDA graph
-// serves any mix of sequences, and only growth forces a recapture.
+// serves any mix of sequences, and only growth that moves the storage forces a
+// recapture.
 //
 // A program may be wider than the step it runs: a static method of width W
 // serves any T <= W declared tokens, and rows T..W-1 are padding. Padding is

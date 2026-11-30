@@ -88,7 +88,6 @@ constexpr char kSkipCopyOutputToCpuForMethod[] =
 constexpr char kUseSharedCudaStream[] = "use_shared_cuda_stream";
 
 constexpr char kEnableCudaGraphForMethod[] = "enable_cuda_graph_for_method";
-constexpr int kCudaGraphWarmupSteps = 3;
 constexpr char kWeightSharingAcrossMethods[] = "weight_sharing_across_methods";
 } // anonymous namespace
 
@@ -855,7 +854,11 @@ class ET_EXPERIMENTAL CudaBackend final
           "cudaGraphLaunch failed: %s",
           cudaGetErrorString(gerr));
 
-      // Copy outputs from static buffers into the planned GPU ET buffers (D2D)
+      // Copy outputs from static buffers into the planned GPU ET buffers (D2D).
+      // Like an eager run, the replay returns with its work still queued: a
+      // consumer on this stream is ordered behind it, and a host read goes
+      // through a copy that synchronizes, so the host can queue the next
+      // method (a device sampler, say) while the graph runs.
       for (size_t i = 0; i < n_outputs; i++) {
         auto* et_output = &(args[i + n_inputs]->toTensor());
         ET_CUDA_CHECK_OR_RETURN_ERROR(cudaMemcpyAsync(
@@ -865,7 +868,6 @@ class ET_EXPERIMENTAL CudaBackend final
             cudaMemcpyDeviceToDevice,
             cs));
       }
-      ET_CUDA_CHECK_OR_RETURN_ERROR(cudaStreamSynchronize(cs));
 
       return commit_offgraph_kv_step(handle, kv_step_width);
     }

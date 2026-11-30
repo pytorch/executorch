@@ -14,6 +14,7 @@
 #include <cctype>
 #include <cinttypes>
 #include <limits>
+#include <numeric>
 #include <set>
 #include <string_view>
 #include <unordered_set>
@@ -536,8 +537,13 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
   if (sequence_layout) {
     cfg.max_seqs = static_cast<int>(*declared_seqs);
   }
+  // By default the pools start at the cache's initial capacity and grow on
+  // demand; a cell pool holds that many cells beside its padding scratch row.
   if (initial_capacity >= 0) {
     cfg.initial_capacity = std::min(initial_capacity, cfg.capacity);
+  } else {
+    cfg.initial_capacity = std::min(
+        cfg.capacity, cfg.initial_capacity + (sequence_layout ? 0 : 1));
   }
   ET_CHECK_OR_RETURN_ERROR(
       llm_cache::valid(geometry, cfg),
@@ -596,6 +602,11 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
       has_sampler,
       has_argmax));
   executor->embeddings_method_ = embeddings_method;
+  executor->capture_static_methods_ = options.cuda_graph_for_static_methods;
+  // The widest step the initial pool holds without growing, which may move
+  // the storage under any graph captured before it.
+  executor->prewarm_tokens_ = std::min(
+      max_session_tokens, cfg.initial_capacity - (sequence_layout ? 0 : 1));
   return executor;
 }
 
@@ -642,6 +653,81 @@ bool CudaExecutor::initialize() {
     return false;
   }
   initialized_ = true;
+  if (!prewarmed_) {
+    if (!prewarm()) {
+      initialized_ = false;
+      return false;
+    }
+    prewarmed_ = true;
+  }
+  return true;
+}
+
+// Runs every forward on a scratch sequence before the first request: a static
+// method through its warmup into a captured graph, the dynamic method and the
+// device samplers once. Serving then neither runs a forward eagerly nor pays
+// for lazy kernel loads and captures. Steps wider than the initial pool holds
+// are left to serving: growing the pool here would commit memory no request
+// asked for, and, where the storage moves, recapture every graph.
+bool CudaExecutor::prewarm() {
+  using ::executorch::aten::DeviceType;
+  // The dynamic method serves only steps wider than every static method.
+  const int min_dynamic =
+      methods_.size() > 1 ? methods_[methods_.size() - 2].max_tokens + 1 : 1;
+  bool sampled = false;
+  for (const ForwardMethod& method : methods_) {
+    const int width = method.is_static ? method.max_tokens : min_dynamic;
+    if (width > prewarm_tokens_) {
+      continue;
+    }
+    const int runs = method.is_static && capture_static_methods_
+        ? kCudaGraphWarmupSteps + 1
+        : 1;
+    for (int run = 0; run < runs; ++run) {
+      const std::optional<std::int32_t> seq = ctl_->seq_new();
+      if (!seq) {
+        ET_LOG(
+            Error,
+            "CudaExecutor: no sequence to prewarm %s",
+            method.name.c_str());
+        return false;
+      }
+      RawTargetStep step;
+      step.tokens.assign(width, 0);
+      step.positions.resize(width);
+      std::iota(step.positions.begin(), step.positions.end(), 0);
+      step.seq_ids.assign(width, *seq);
+      step.logit_indices = {width - 1};
+      const bool ran = execute_raw(step, [&](const RawTargetOutput& output) {
+        if (sampled || !has_sampler_ ||
+            output.logits.device_type() != DeviceType::CUDA) {
+          return true;
+        }
+        sampled = true;
+        const std::vector<float> params{1.0f, 1.0f, 0.0f, 0.5f};
+        return run_device_sampler(output.logits, 1, params, true) &&
+            run_device_sampler(output.logits, 1, params, false);
+      });
+      if (!ctl_->seq_rm(*seq) || !ran) {
+        ET_LOG(
+            Error, "CudaExecutor: could not prewarm %s", method.name.c_str());
+        return false;
+      }
+    }
+  }
+  std::fill(calls_.begin(), calls_.end(), 0);
+  // The last forward may still be running; the first request's step must not
+  // wait behind it.
+  const cudaError_t synced = cudaStreamSynchronize(
+      ::executorch::extension::cuda::getCallerStream().value_or(
+          cudaStreamPerThread));
+  if (synced != cudaSuccess) {
+    ET_LOG(
+        Error,
+        "CudaExecutor: prewarming failed: %s",
+        cudaGetErrorString(synced));
+    return false;
+  }
   return true;
 }
 

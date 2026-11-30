@@ -13,6 +13,11 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <thread>
+
 namespace aoti = ::executorch::backends::aoti;
 using namespace ::executorch::runtime;
 using namespace ::executorch::backends::cuda;
@@ -41,6 +46,19 @@ Error fake_run(
     delete reinterpret_cast<aoti::slim::SlimTensor*>(inputs[i]);
   }
   return Error::Ok;
+}
+
+std::atomic<bool> graph_released{false};
+
+// Holds a graph until the test releases it, or for at most ten seconds, so a
+// replay that waited for its graph returns only after the hold times out.
+void CUDART_CB hold_until_released(void*) {
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!graph_released.load() &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
 }
 
 class CudaBackendExecuteTest : public ::testing::Test {
@@ -122,6 +140,55 @@ TEST_F(CudaBackendExecuteTest, InputInHostMemoryIsAnError) {
 TEST_F(CudaBackendExecuteTest, OutputWithBufferRuns) {
   EXPECT_EQ(execute(input_, output_), Error::Ok);
   EXPECT_TRUE(program_ran);
+}
+
+// A replay returns with its graph still queued, as an eager run does, and the
+// output copy that follows it is ordered behind the graph.
+TEST_F(CudaBackendExecuteTest, ReplayReturnsBeforeItsGraphFinishes) {
+  constexpr size_t kBytes = sizeof(float) * 4;
+  void* static_input = nullptr;
+  void* static_output = nullptr;
+  ASSERT_EQ(cudaMalloc(&static_input, kBytes), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&static_output, kBytes), cudaSuccess);
+  cudaStream_t capture = nullptr;
+  ASSERT_EQ(
+      cudaStreamCreateWithFlags(&capture, cudaStreamNonBlocking), cudaSuccess);
+  auto& graph = handle_.cuda_graph_state;
+  ASSERT_EQ(
+      cudaStreamBeginCapture(capture, cudaStreamCaptureModeRelaxed),
+      cudaSuccess);
+  ASSERT_EQ(
+      cudaLaunchHostFunc(capture, hold_until_released, nullptr), cudaSuccess);
+  ASSERT_EQ(cudaMemsetAsync(static_output, 0x3f, kBytes, capture), cudaSuccess);
+  ASSERT_EQ(cudaStreamEndCapture(capture, &graph.graph), cudaSuccess);
+  ASSERT_EQ(cudaStreamDestroy(capture), cudaSuccess);
+  ASSERT_EQ(
+      cudaGraphInstantiate(&graph.graph_exec, graph.graph, 0), cudaSuccess);
+  graph.phase = CudaGraphPhase::Replay;
+  graph.static_input_ptrs = {static_input};
+  graph.static_input_nbytes = {kBytes};
+  graph.static_input_sizes = {{4}};
+  graph.static_output_ptrs = {static_output};
+  graph.static_output_nbytes = {kBytes};
+  ASSERT_EQ(cudaMemset(output_, 0, kBytes), cudaSuccess);
+
+  graph_released = false;
+  const Error replayed = execute(input_, output_);
+  const cudaError_t pending = cudaStreamQuery(cudaStreamPerThread);
+  graph_released = true;
+  ASSERT_EQ(cudaStreamSynchronize(cudaStreamPerThread), cudaSuccess);
+  EXPECT_EQ(replayed, Error::Ok);
+  EXPECT_EQ(pending, cudaErrorNotReady);
+  EXPECT_FALSE(program_ran);
+
+  unsigned char result[kBytes];
+  ASSERT_EQ(
+      cudaMemcpy(result, output_, kBytes, cudaMemcpyDeviceToHost), cudaSuccess);
+  unsigned char expected[kBytes];
+  std::memset(expected, 0x3f, kBytes);
+  EXPECT_EQ(std::memcmp(result, expected, kBytes), 0);
+  graph.release();
+  cudaFree(static_output);
 }
 
 } // namespace
