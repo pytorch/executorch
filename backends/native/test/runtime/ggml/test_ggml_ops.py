@@ -491,6 +491,8 @@ def _run_ggml(  # noqa: C901
     fold_constants: bool = True,
     constant_bytes: list[int] | None = None,
     memory: list[tuple[str, int, int]] | None = None,
+    widest: list[int] | None = None,
+    key_extents: list[list[int]] | None = None,
 ):
     """Runs each step's inputs in order on one executable and returns each
     step's outputs as (bytes, shape) pairs. `graph_ops`, if given, collects
@@ -522,7 +524,7 @@ def _run_ggml(  # noqa: C901
         command.append(f"--input_sizes={';'.join(map(_shape_text, steps))}")
     if cuda_f32_accumulation_for_testing:
         command.append("--cuda_f32_accumulation_for_testing")
-    if graph_ops is not None:
+    if graph_ops is not None or widest is not None or key_extents is not None:
         command.append("--print_graph_ops")
     if allow_activation_quant_for_weight_only:
         command.append("--allow_activation_quant_for_weight_only")
@@ -545,6 +547,12 @@ def _run_ggml(  # noqa: C901
         )
     if result.returncode != 0:
         raise AssertionError(f"ggml_ptn_runner failed:\n{result.stderr}")
+    for line in result.stderr.splitlines() if widest is not None else []:
+        if line.startswith("ggml graph widest input-dependent dim:"):
+            widest.append(int(line.split()[-1]))
+    for line in result.stderr.splitlines() if key_extents is not None else []:
+        if line.startswith("ggml graph key extents:"):
+            key_extents.append([int(x) for x in line.split()[4:]])
     for line in result.stderr.splitlines() if graph_ops is not None else []:
         if line.startswith("ggml host integer checks per run:"):
             graph_ops["host integer checks"] += int(line.split()[-1])
@@ -2998,6 +3006,101 @@ class GgmlOpsTest(unittest.TestCase):
                     actual = torch.frombuffer(bytearray(raw), dtype=torch.float32)
                     torch.testing.assert_close(actual.reshape(shape), model(*inputs))
 
+    def test_sdpa_key_prefix_of_a_cache_past_65536_keys(self):
+        # The keys' positions span the whole cache, which the host evaluates
+        # to find the attended prefix: past 2^16 keys too, so the call computes
+        # over the 256-key bucket of its positions. Only the positions of all
+        # keys, which read no input, still span the cache.
+        key_extents, widest = [], []
+        self._check_key_extents(
+            LongCacheMask(131072),
+            (torch.randn(1, 2, 3, 32), torch.tensor([7, 8, 9])),
+            key_extents,
+            widest,
+        )
+        # The compile-time graph covers the whole cache, the call's a bucket.
+        self.assertEqual(key_extents, [[131072], [256]])
+        self.assertEqual(widest, [131072, 256])
+
+    def test_sdpa_key_prefix_of_a_sliding_window_past_65536_keys(self):
+        # The causal comparison times a window bound over a cache past 2^16
+        # keys: both search the ascending key positions; the window's suffix
+        # leaves the causal comparison's bucket.
+        key_extents = []
+        self._check_key_extents(
+            LongCacheMask(131072, window=4),
+            (torch.randn(1, 2, 3, 32), torch.tensor([7, 8, 9])),
+            key_extents,
+        )
+        self.assertEqual(key_extents, [[131072], [256]])
+
+    def test_sdpa_key_prefix_of_keys_out_of_order(self):
+        # Key positions out of order are scanned: key 400 holds position 0,
+        # which every query attends, so attention covers keys up to it. In
+        # order, the same queries attend only the first bucket.
+        class KeyPositionsMask(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("keys", torch.randn(1, 2, 512, 32))
+                self.register_buffer("values", torch.randn(1, 2, 512, 32))
+
+            def forward(self, q, key_positions, positions):
+                mask = key_positions[None, :] <= positions[:, None]
+                return F.scaled_dot_product_attention(
+                    q, self.keys, self.values, attn_mask=mask
+                )
+
+        out_of_order = torch.arange(512)
+        out_of_order[400] = 0
+        for key_positions, extent in ((out_of_order, 512), (torch.arange(512), 256)):
+            with self.subTest(extent=extent):
+                key_extents = []
+                self._check_key_extents(
+                    KeyPositionsMask(),
+                    (torch.randn(1, 2, 2, 32), key_positions, torch.tensor([3, 4])),
+                    key_extents,
+                )
+                self.assertEqual(key_extents, [[512], [extent]])
+
+    def test_sdpa_over_no_keys_is_refused(self):
+        # The key positions are the compare's right operand, and there are none.
+        class NoKeys(torch.nn.Module):
+            def forward(self, q, k, v, key_positions, positions):
+                mask = positions[:, None] < key_positions[None, :]
+                return F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+
+        inputs = (
+            torch.randn(1, 2, 3, 32),
+            torch.randn(1, 2, 0, 32),
+            torch.randn(1, 2, 0, 32),
+            torch.zeros(0, dtype=torch.long),
+            torch.tensor([7, 8, 9]),
+        )
+        with self.assertRaisesRegex(AssertionError, "without elements"):
+            self._check(NoKeys(), inputs)
+
+    def _check_key_extents(self, model, inputs, key_extents, widest=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            outdir = Path(tmp)
+            package = outdir / "model.ptn"
+            to_native(torch.export.export(model, inputs)).save(str(package))
+            ((raw, shape),) = _run_ggml(
+                package,
+                [inputs],
+                outdir,
+                1,
+                widest=widest,
+                key_extents=key_extents,
+            )[0]
+        with torch.no_grad():
+            expected = model(*inputs)
+        torch.testing.assert_close(
+            torch.frombuffer(bytearray(raw), dtype=torch.float32).reshape(shape),
+            expected,
+            atol=1e-2,
+            rtol=1e-2,
+        )
+
     def test_sdpa_key_prefix_of_overflowing_positions(self):
         # The host folds positions + 1 for the key extent before the engine
         # range-checks the int64 input, so the fold must not overflow.
@@ -4154,6 +4257,54 @@ class GgmlQwen35Test(unittest.TestCase):
         compiled = memory[-2]
         self.assertGreater(compiled[1], 0)
         self.assertEqual(memory[-1][1:], compiled[1:])
+
+    def test_calls_on_a_128k_cache_compute_over_one_key_bucket(self):
+        # A cache past 2^16 keys: a prefill from position 0 and the decode
+        # steps after it attend the first 256-key bucket, and nothing they
+        # compute from their inputs spans the cache.
+        model = self._model()
+        tokens = torch.randint(0, 128, (18,))
+        steps = [(tokens[:16].view(1, 16), torch.arange(16))] + [
+            (tokens[i : i + 1].view(1, 1), torch.tensor([i])) for i in (16, 17)
+        ]
+        with native_gdn_rules(model), torch.no_grad():
+            wrapper = LastTokenLM(model, 131072).eval()
+            one = (
+                torch.zeros(1, 1, dtype=torch.long),
+                torch.zeros(1, dtype=torch.long),
+            )
+            programs = {
+                "forward": torch.export.export(wrapper, one, strict=True),
+                "prefill": export_prefill(wrapper, 64),
+            }
+            eager = copy.deepcopy(wrapper)
+            expected = [eager(*inputs) for inputs in steps]
+        key_extents, widest = [], []
+        with tempfile.TemporaryDirectory() as tmp:
+            outdir = Path(tmp)
+            package = outdir / "tiny_qwen35.ptn"
+            to_native(programs).save(str(package))
+            outputs = _run_ggml(
+                package,
+                steps,
+                outdir,
+                1,
+                resize=True,
+                method="prefill;forward;forward",
+                key_extents=key_extents,
+                widest=widest,
+            )
+        # Each method's compile-time graph covers the cache; the prefill and
+        # the first decode step build their own.
+        self.assertEqual(key_extents, [[131072], [131072], [256], [256]])
+        self.assertEqual(widest[2:], [256, 256])
+        for step, (step_outputs, reference) in enumerate(zip(outputs, expected)):
+            ((raw, shape),) = step_outputs
+            with self.subTest(step=step):
+                actual = torch.frombuffer(bytearray(raw), dtype=torch.float32)
+                torch.testing.assert_close(
+                    actual.reshape(shape), reference, **_MATMUL_TOL
+                )
 
     def _model(self):
         torch.manual_seed(5)
