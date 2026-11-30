@@ -4,7 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Exhaustive tests for the decode-sized INT8 Triton GEMM.
+"""Exhaustive tests for the decode-sized (W8A8, M <= 4) INT8 Triton GEMM. The
+W8A16 buckets 8-64 are covered by test_int8_large_quantized_gemm.py.
 
 The default run covers every autotune candidate. For focused development,
 ``INT8_TEST_K`` may select a comma-separated subset of 256, 512, and 4096, and
@@ -346,7 +347,7 @@ class Int8QuantizedGemmLegalityTest(unittest.TestCase):
         self._expect_unsupported(1, args, "static M must be within \\[1, 1\\]")
 
     def test_ops_are_registered_per_bucket(self) -> None:
-        self.assertEqual(SUPPORTED_BUCKETS, (1, 2, 3, 4))
+        self.assertEqual(SUPPORTED_BUCKETS, (1, 2, 3, 4, 8, 16, 32, 64, 128))
         self.assertEqual(INT8_QUANTIZED_GEMM.buckets, SUPPORTED_BUCKETS)
         for bucket in SUPPORTED_BUCKETS:
             self.assertTrue(
@@ -416,7 +417,7 @@ class Int8QuantizedGemmNumericsTest(unittest.TestCase):
     def test_every_split_matches_reference(self) -> None:
         with torch.no_grad():
             weights = _weights(_N, 4096, 32, seed=424242)
-            for bucket in SUPPORTED_BUCKETS:
+            for bucket in int8_kernel._SMALL_BUCKETS:
                 x = _activation(bucket, 4096, seed=4242 + bucket)
                 ref = _unit_dq_mm_int8(x, *weights, 32)
                 for split in SPLIT_K_CANDIDATES:
@@ -439,7 +440,7 @@ class Int8QuantizedGemmNumericsTest(unittest.TestCase):
                     weights = _weights(
                         _N, k, group_size, seed=100000 + k * 10 + group_size
                     )
-                    for bucket in SUPPORTED_BUCKETS:
+                    for bucket in int8_kernel._SMALL_BUCKETS:
                         x = _activation(
                             bucket,
                             k,

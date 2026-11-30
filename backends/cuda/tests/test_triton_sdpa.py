@@ -316,7 +316,10 @@ class TestTritonSdpa(unittest.TestCase):
             kernel.configs, None, HEAD_DIM=D, NUM_GROUPS=H_q // H_kv
         )
         self.assertEqual({c.kwargs["PACK_GQA"] for c in configs}, {False, True})
-        for Lq in (5, 32, 64):
+        # 5 is the narrowest (each packed tile spans the most heads) and 37 is
+        # not a tile multiple; small-query split-K is switched off so the
+        # standard kernel serves every width, as for symbolic widths.
+        for Lq in (5, 37, 32, 64):
             q = torch.randn(B, H_q, Lq, D, dtype=torch.bfloat16, device="cuda")
             # Query i sees an interleaved subset of the live cells, as a cell
             # step's mask does.
@@ -334,6 +337,12 @@ class TestTritonSdpa(unittest.TestCase):
                 single = triton.autotune(configs=[config], key=kernel.keys)(kernel.fn)
                 with self.subTest(Lq=Lq, config=str(config)), mock.patch.object(
                     sdpa_module, "_sdpa_fwd_kernel", single
+                ), mock.patch.object(
+                    sdpa_module, "_small_query_tile_fits", lambda *args: False
+                ), mock.patch.object(
+                    sdpa_module,
+                    "_launch_small_query_splitk",
+                    side_effect=AssertionError("standard kernel expected"),
                 ):
                     out = self.sdpa(
                         q, k, v, attn_mask=mask, enable_gqa=True, kv_len=kv_len_t
@@ -700,10 +709,13 @@ class TestTritonSdpa(unittest.TestCase):
                 self.assertLess(_max_abs_error(out_dense, ref), MAX_ABS_TOL)
 
     def test_mask_is_causal_small_query_splitk(self):
-        """Verifier-sized query blocks retain bottom-right causal masking."""
+        """Small-query split-K (L_q 2..16) keeps bottom-right causal masking."""
+        sdpa_module = importlib.import_module(
+            "executorch.backends.cuda.triton.kernels.sdpa"
+        )
         B, H_q, H_kv, D = 1, 8, 2, 128
         kv_len, Lk = 131, 256
-        for Lq in (2, 3, 4):
+        for Lq in (2, 3, 4, 5, 8, 16):
             with self.subTest(Lq=Lq):
                 torch.manual_seed(Lq)
                 q = torch.randn(B, H_q, Lq, D, dtype=torch.bfloat16, device="cuda")
@@ -712,14 +724,20 @@ class TestTritonSdpa(unittest.TestCase):
                 kv_len_t = torch.tensor([kv_len], dtype=torch.int32, device="cuda")
                 dense = self._dense_bottom_right_causal_mask(B, Lq, kv_len, Lk, "cuda")
 
-                out = self.sdpa(
-                    q,
-                    k,
-                    v,
-                    enable_gqa=True,
-                    kv_len=kv_len_t,
-                    is_causal=True,
-                )
+                with mock.patch.object(
+                    sdpa_module,
+                    "_launch_small_query_splitk",
+                    wraps=sdpa_module._launch_small_query_splitk,
+                ) as small_query_launcher:
+                    out = self.sdpa(
+                        q,
+                        k,
+                        v,
+                        enable_gqa=True,
+                        kv_len=kv_len_t,
+                        is_causal=True,
+                    )
+                self.assertEqual(small_query_launcher.call_count, 1)
                 ref = _reference_sdpa(q, k, v, attn_mask=dense)
 
                 self.assertFalse(torch.isnan(out).any())
@@ -921,6 +939,44 @@ class TestTritonSdpa(unittest.TestCase):
         v = torch.randn(B, H, Lk, D, dtype=torch.bfloat16, device="cuda")
         with self.assertRaises(RuntimeError):
             self.sdpa(q, k, v, is_causal=True)
+
+    def test_symbolic_query_length_keeps_its_range(self):
+        """Lowering a masked call with a symbolic L_q keeps the declared range:
+        a guard on L_q (head_dim 128 picks its TMA tiles by L_q) would pin the
+        method's width to the side of the example it took."""
+        from executorch.backends.cuda.cuda_backend import CudaBackend
+        from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
+        from executorch.exir import EdgeCompileConfig, to_edge_transform_and_lower
+
+        class Attend(torch.nn.Module):
+            def forward(self, q, k, v, mask):
+                return torch.ops.triton.sdpa(q, k, v, mask, enable_gqa=True)
+
+        H_q, H_kv, Lq, Lk, D = 32, 2, 576, 256, 128
+        q = torch.randn(1, H_q, Lq, D, dtype=torch.bfloat16, device="cuda")
+        k = torch.randn(1, H_kv, Lk, D, dtype=torch.bfloat16, device="cuda")
+        mask = torch.ones(1, 1, Lq, Lk, dtype=torch.bool, device="cuda")
+        width = torch.export.Dim("width", min=65, max=4096)
+        program = torch.export.export(
+            Attend(),
+            (q, k, k, mask),
+            dynamic_shapes=({2: width}, None, None, {2: width}),
+        )
+        plan = (
+            to_edge_transform_and_lower(
+                program,
+                partitioner=[
+                    CudaPartitioner(
+                        [CudaBackend.generate_method_name_compile_spec("forward")]
+                    )
+                ],
+                compile_config=EdgeCompileConfig(_check_ir_validity=False),
+            )
+            .to_executorch()
+            .executorch_program.execution_plan[0]
+        )
+        widths = [plan.values[i].val.sizes[2] for i in (plan.inputs[0], plan.inputs[3])]
+        self.assertEqual(widths, [4096, 4096])
 
 
 if __name__ == "__main__":
