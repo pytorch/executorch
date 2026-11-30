@@ -1490,6 +1490,7 @@ if(EXECUTORCH_BUILD_PYBIND)
     target_include_directories(
       aten_bridge PUBLIC ${_common_include_directories} ${TORCH_INCLUDE_DIRS}
     )
+    executorch_target_use_torch_headers(aten_bridge)
     target_compile_definitions(
       aten_bridge PUBLIC C10_USING_CUSTOM_GENERATED_MACROS
     )
