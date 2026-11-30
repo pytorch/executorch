@@ -2682,6 +2682,87 @@ class GgmlOpsTest(unittest.TestCase):
         )
         self.assertEqual(ops["ARGSORT"], 2 * ops["SOFT_MAX"])
 
+    def test_normalized_topk_of_softmax_follows_its_gather(self):
+        # A router's top 4 weights over their sum: llama.cpp's sum, clamp and
+        # division right after the gather, once per graph, also when the
+        # normalized weights are the graph's last op.
+        def normalized(x):
+            values, ids = torch.topk(torch.softmax(x, -1, dtype=torch.float), 4)
+            return ids, values / values.sum(dim=-1, keepdim=True)
+
+        logits = torch.randperm(48).float().reshape(3, 16) / 5
+        for name, router in (
+            ("indices_and_weights", normalized),
+            ("weights", lambda x: normalized(x)[1]),
+            ("rank_3", lambda x: normalized(x.reshape(3, 1, 16))),
+        ):
+            with self.subTest(name):
+                ops = collections.Counter()
+                self._check(Lambda(router), (logits,), graph_ops=ops)
+                self.assertEqual(ops["CLAMP"], ops["SOFT_MAX"])
+                self.assertEqual(ops["SUM_ROWS"], ops["SOFT_MAX"])
+                self.assertEqual(ops["DIV"], ops["SOFT_MAX"])
+                self.assertEqual(ops["ARGSORT"], ops["SOFT_MAX"])
+
+    def test_normalized_topk_of_softmax_through_views_that_keep_its_rows(self):
+        # A reshape that keeps rows of 4 still follows the gather.
+        def normalized(x):
+            values = torch.topk(torch.softmax(x, -1, dtype=torch.float), 4).values
+            values = values.reshape(3, 1, 4)
+            return values / values.sum(dim=-1, keepdim=True)
+
+        ops = collections.Counter()
+        logits = torch.randperm(48).float().reshape(3, 16) / 5
+        self._check(Lambda(normalized), (logits,), graph_ops=ops)
+        self.assertGreater(ops["CLAMP"], 0)
+        self.assertEqual(ops["CLAMP"], ops["SOFT_MAX"])
+
+    def test_normalized_topk_of_softmax_through_views_that_regroup_it(self):
+        # A slice, a trailing unit dim and rows of 2: the sum's rows are no
+        # longer the top k's, so it is an ordinary division.
+        logits = torch.randperm(32).float().reshape(2, 16) / 5
+        for name, regroup in (
+            ("slice", lambda v: v[..., :2]),
+            ("unsqueeze", lambda v: v.unsqueeze(-1)),
+            ("rows_of_two", lambda v: v.reshape(2, 2, 2)),
+        ):
+            with self.subTest(name):
+
+                def normalized(x, regroup=regroup):
+                    v = torch.topk(torch.softmax(x, -1, dtype=torch.float), 4).values
+                    v = regroup(v)
+                    return v / v.sum(dim=-1, keepdim=True)
+
+                ops = collections.Counter()
+                self._check(Lambda(normalized), (logits,), graph_ops=ops)
+                self.assertEqual(ops["CLAMP"], 0)
+
+    def test_normalized_topk_of_softmax_resizes_with_its_tokens(self):
+        # A router exported for up to 8 tokens and called with 5 and 2.
+        class Router(torch.nn.Module):
+            def forward(self, x):
+                values, ids = torch.topk(torch.softmax(x, -1, dtype=torch.float), 4)
+                return ids, values / values.sum(dim=-1, keepdim=True)
+
+        model = Router()
+        steps = [(torch.randperm(16 * n).float().reshape(n, 16) / 9,) for n in (5, 2)]
+        ep = torch.export.export(
+            model, steps[0], dynamic_shapes={"x": {0: Dim("tokens", min=2, max=8)}}
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            outdir = Path(tmp)
+            package = outdir / "model.ptn"
+            to_native(ep).save(str(package))
+            actual = _run_ggml(package, steps, outdir, 2, resize=True)
+        for inputs, outputs in zip(steps, actual):
+            expected = model(*inputs)
+            (raw, shape) = outputs[1]
+            self.assertEqual(shape, tuple(expected[1].shape))
+            torch.testing.assert_close(
+                torch.frombuffer(bytearray(raw), dtype=torch.float32).reshape(shape),
+                expected[1],
+            )
+
     @unittest.skipIf(
         _BACKEND in ("cuda", "hip"),
         "ggml-cuda's fused top-k of a softmax returns -FLT_MAX for a NaN row",
