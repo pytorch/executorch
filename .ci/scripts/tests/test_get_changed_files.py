@@ -1,0 +1,109 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[3]
+SCRIPT = yaml.safe_load(
+    (ROOT / ".github/workflows/_get-changed-files.yml").read_text()
+)["jobs"]["get-changed-files"]["steps"][0]["run"]
+
+
+class ChangedFilesTest(unittest.TestCase):
+    def run_workflow(self, response, event="push", fail=False, before="a" * 40):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = root / "response.json"
+            fixture.write_text(json.dumps(response))
+            gh = root / "gh"
+            gh.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, subprocess, sys\n"
+                'if os.environ.get("FAIL_API") == "true": sys.exit(1)\n'
+                'query = sys.argv[sys.argv.index("--jq") + 1]\n'
+                'with open(os.environ["API_RESPONSE"]) as response:\n'
+                "    data = json.load(response)\n"
+                "if '--slurp' in sys.argv: data = [data]\n"
+                'sys.exit(subprocess.run(["jq", "-r", query], input=json.dumps(data), text=True).returncode)\n'
+            )
+            gh.chmod(0o755)
+            output = root / "output"
+            script = SCRIPT
+            for expression, value in {
+                "${{ github.event_name }}": event,
+                "${{ github.repository }}": "pytorch/executorch",
+                "${{ github.event.number }}": "1",
+                "${{ github.event.before }}": before,
+                "${{ github.sha }}": "b" * 40,
+            }.items():
+                script = script.replace(expression, value)
+            subprocess.run(
+                ["bash", "-c", script],
+                env={
+                    **os.environ,
+                    "PATH": f'{root}:{Path(sys.executable).parent}:{os.environ["PATH"]}',
+                    "API_RESPONSE": str(fixture),
+                    "FAIL_API": str(fail).lower(),
+                    "INCLUDE_PUSH_DIFF": "true",
+                    "GITHUB_OUTPUT": str(output),
+                },
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            return output.read_text().strip().removeprefix("changed-files=")
+
+    def test_removed_and_both_renamed_paths_are_reported(self):
+        files = [
+            {"filename": "backends/samsung/removed.py", "status": "removed"},
+            {
+                "filename": "docs/moved.py",
+                "previous_filename": "backends/qualcomm/old.py",
+                "status": "renamed",
+            },
+        ]
+        for event, response in [("push", {"files": files}), ("pull_request", files)]:
+            with self.subTest(event=event):
+                paths = self.run_workflow(response, event).split()
+                self.assertEqual(
+                    set(paths),
+                    {f["filename"] for f in files} | {"backends/qualcomm/old.py"},
+                )
+
+    def test_compare_file_limit_forces_full_coverage(self):
+        files = [{"filename": f"docs/{index}.md"} for index in range(300)]
+        paths = self.run_workflow({"files": files}).split()
+        self.assertEqual(paths[0], "*")
+        self.assertEqual(set(paths[1:]), {f["filename"] for f in files})
+        self.assertNotIn("*", self.run_workflow({"files": files[:299]}).split())
+
+    def test_large_pr_file_list_is_not_truncated(self):
+        files = [{"filename": f"docs/{index}.md"} for index in range(310)]
+        self.assertEqual(len(self.run_workflow(files, "pull_request").split()), 310)
+
+    def test_pr_file_limit_marks_unknown_without_hiding_returned_paths(self):
+        files = [{"filename": f"docs/{index}.md"} for index in range(3000)]
+        paths = self.run_workflow(files, "pull_request").split()
+        self.assertEqual(paths[0], "*")
+        self.assertEqual(len(paths), 3001)
+
+    def test_unknown_comparison_and_new_branch_force_full_coverage(self):
+        self.assertEqual(self.run_workflow({"files": []}), "*")
+        self.assertEqual(self.run_workflow({}, fail=True), "*")
+        self.assertEqual(self.run_workflow({}, before="0" * 40), "*")
+
+
+if __name__ == "__main__":
+    unittest.main()
