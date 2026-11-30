@@ -126,6 +126,10 @@ advanced inputs.
 | DFlash | CUDA | `target_forward_from_embeddings`, `target_prefill_from_embeddings`, `embed_text`, `draft_forward`, `draft_prefill`, `dflash_sample_tokens`, `dflash_verify_speculative` |
 | DFlash | MLX | `target_forward_from_embeddings`, `embed_text`, `draft_forward` |
 
+The CUDA target's `forward_from_embeddings` returns the sampled token as a
+float32 `[1, 1]` tensor and `decode_from_embedding` returns it as int64, which
+the runtime feeds to the next step's `embed_text` without leaving the device.
+
 Vision adds `vision_encoder` to each method set. CUDA DFlash samples draft
 proposals, verifies them, and samples corrections through its two
 `dflash_*` methods, so vocabulary-wide logits and probabilities stay on the
@@ -171,6 +175,13 @@ The binaries are written to `cmake-out/examples/models/muse-glimmer/`:
 - `muse_glimmer_worker`
 
 Run a binary with `--help` for its model-specific arguments.
+
+With CUDA graphs, `solo_runner` enqueues each decode step before reading the
+previous token back (`--pipelined_decode`, on by default). A program that
+embeds `MuseGlimmerEngine` opts in with `MuseGlimmerConfig::pipelined_decode`;
+its sessions may move between threads, but a thread that makes a decode call
+must not exit before the session's next call, because the step it enqueued
+runs on that thread's CUDA stream.
 
 ## Serve
 

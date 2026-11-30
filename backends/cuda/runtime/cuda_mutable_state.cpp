@@ -565,16 +565,16 @@ void mutable_state_destroy_session(MutableStateContext ctx, int token) {
 
 } // namespace detail
 
-void mutable_state_note_handle(CudaDelegateHandle* handle) {
+bool mutable_state_note_handle(CudaDelegateHandle* handle) {
   MutableStateContext ctx = tl_loading_ctx;
   if (ctx == kInvalidMutableContext) {
-    return;
+    return false;
   }
   auto& m = mgr();
   std::lock_guard<std::mutex> g(m.mu);
   auto it = m.contexts.find(ctx);
   if (it == m.contexts.end()) {
-    return;
+    return false;
   }
   Context& c = it->second;
   c.handles_associated = true;
@@ -588,6 +588,7 @@ void mutable_state_note_handle(CudaDelegateHandle* handle) {
       c.build_error = e;
     }
   }
+  return true;
 }
 
 void mutable_state_forget_handle(CudaDelegateHandle* handle) {
