@@ -420,15 +420,42 @@ TEST_P(CudaExecutorTest, DefaultCapacityStartsAtTheCacheDefault) {
           ::executorch::extension::llm::cache::CacheConfig{}.initial_capacity +
               1));
   EXPECT_EQ(warmed.logical_length, 0);
+  int64_t static_methods = 0;
   for (const auto& method : exec->method_calls()) {
     EXPECT_EQ(method.calls, 0u) << method.name;
+    static_methods += method.name != "forward_others";
   }
+  // Every static method fits the 63-token budget, so each was captured.
+  EXPECT_EQ(warmed.captured_graphs, static_methods);
   const std::vector<Step> schedule = {{{3, 20}}, {{0, 1}, {1, 3}, {2, 7}}};
   const auto generated = run_schedule(*exec, schedule);
   for (size_t i = 0; i < cases_.size(); ++i) {
     EXPECT_EQ(generated[i], cases_[i].expected) << "prompt " << i;
   }
   EXPECT_EQ(exec->kv_metrics().growth_count, 0);
+}
+
+// With 3 tokens per session, the widest static methods need several scratch
+// sequences to prewarm; prewarm off leaves every capture to serving.
+TEST_P(CudaExecutorTest, PrewarmCapturesStaticMethodsWiderThanASession) {
+  for (const bool prewarm : {true, false}) {
+    SCOPED_TRACE(prewarm ? "prewarm" : "no prewarm");
+    cb::CudaExecutorOptions options;
+    options.prewarm = prewarm;
+    auto created = cb::CudaExecutor::create(
+        module(), 4, 3, kBFloat16, /*initial_capacity=*/-1, options);
+    ASSERT_EQ(created.error(), Error::Ok);
+    auto exec = std::move(created.get());
+    ASSERT_TRUE(exec->initialize());
+    int64_t static_methods = 0;
+    for (const auto& method : exec->method_calls()) {
+      EXPECT_EQ(method.calls, 0u) << method.name;
+      static_methods += method.name != "forward_others";
+    }
+    const auto metrics = exec->kv_metrics();
+    EXPECT_EQ(metrics.captured_graphs, prewarm ? static_methods : 0);
+    EXPECT_EQ(metrics.logical_length, 0);
+  }
 }
 
 // Only the device_sampling program has the device samplers, so this suite is
@@ -628,7 +655,7 @@ TEST_P(CudaExecutorTest, ConfigRefusesOvercommitAndLegacyZeroBudget) {
 INSTANTIATE_TEST_SUITE_P(
     Toy,
     CudaExecutorTest,
-    ::testing::Values("dense", "sparse", "device_sampling"));
+    ::testing::Values("dense", "sparse", "device_sampling", "nvfp4"));
 
 INSTANTIATE_TEST_SUITE_P(
     Toy,
