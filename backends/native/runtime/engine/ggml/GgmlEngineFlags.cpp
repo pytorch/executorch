@@ -41,6 +41,15 @@ DEFINE_bool(
     "as eager does, at five more kernels. Ops: gelu with approximate=tanh; "
     "CPU only.");
 DEFINE_bool(
+    f32_attention_kv_for_testing,
+    false,
+    "Testing only. Default: F32 keys and values are cast to F16 right before "
+    "flash attention, as the reference GGUF runtime does, a few 1e-4 RMS from "
+    "eager; CUDA and HIP flash attention reads F16 keys and values either "
+    "way. Set: the CPU's flash attention reads F32 keys and values as they "
+    "are. Ops: scaled_dot_product_attention, the custom SDPA, "
+    "update_and_attend; all backends.");
+DEFINE_bool(
     cuda_f32_accumulation_for_testing,
     false,
     "Testing only. Default: matrix multiplies with an F16 operand accumulate "
@@ -87,6 +96,7 @@ GgmlEngineOptions ggml_engine_options_from_flags() {
   options.print_graph_ops = FLAGS_print_graph_ops;
   options.exact_topk_for_testing = FLAGS_exact_topk_for_testing;
   options.exact_gelu_for_testing = FLAGS_exact_gelu_for_testing;
+  options.f32_attention_kv_for_testing = FLAGS_f32_attention_kv_for_testing;
   options.cuda_f32_accumulation_for_testing =
       FLAGS_cuda_f32_accumulation_for_testing;
   options.fold_constants = FLAGS_fold_constants;

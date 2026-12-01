@@ -104,8 +104,8 @@ ggml_tensor* GraphBuilder::attend(
     float scale) {
   ggml_context* ctx = instance_.context.get();
   if (flash_attention_) {
-    ggml_tensor* result =
-        ggml_flash_attn_ext(ctx, q, k, v, mask, scale, 0.0f, 0.0f);
+    ggml_tensor* result = ggml_flash_attn_ext(
+        ctx, q, attention_kv(k), attention_kv(v), mask, scale, 0.0f, 0.0f);
     ggml_prec_set_acc(result, GGML_PREC_F32);
     return result;
   }
@@ -549,6 +549,14 @@ ggml_tensor* GraphBuilder::attention_mask(
     attention_masks_.emplace(cache_key, result);
   }
   return result;
+}
+
+// An F32 key or value is cast to F16 before flash attention, as the reference
+// GGUF runtime does, unless f32_attention_kv_for_testing is set.
+ggml_tensor* GraphBuilder::attention_kv(ggml_tensor* kv) const {
+  return !f32_attention_kv_ && kv->type == GGML_TYPE_F32
+      ? ggml_cast(instance_.context.get(), kv, GGML_TYPE_F16)
+      : kv;
 }
 
 void GraphBuilder::lower_sdpa(const Node& node) {
