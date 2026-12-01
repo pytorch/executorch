@@ -702,6 +702,43 @@ class NVFP4SdpaVarlenTest(unittest.TestCase):
                 )
                 self.assertLess(_rel(got, want), 1e-2, (head_dim, segments))
 
+    def test_decode_and_generic_paths_match_held_values(self) -> None:
+        # Muse Glimmer's attention geometry: the per-token path at the step's
+        # width, and the generic one with the query padded past 64 rows.
+        torch.manual_seed(24)
+        head_dim = 128
+        packed, held = _random_rows(1024, 5, head_dim)
+        cases = (
+            ([(0, 1, 1, 700), (1, 1, 3, 90), (2, 5, 0, 260)], True, 0, 0, False),
+            ([(0, 4, 2, 1000), (4, 1, 0, 60)], True, 64, 96, False),
+            ([(0, 16, 0, 700), (16, 16, 2, 300)], False, 128, 144, True),
+            # Every program sweeps several key tiles: an unsplit full-history
+            # prefill, and a decode-kernel step over 1000 keys.
+            ([(0, 1000, 0, 1000)], True, 0, 0, False),
+            ([(0, 32, 2, 1000)], True, 0, 0, False),
+        )
+        for segments, causal, window, ring, context_window in cases:
+            t = max(s + n for s, n, _, _ in segments)
+            q = torch.randn(
+                1, 32, max(t, 80), head_dim, device="cuda", dtype=torch.bfloat16
+            )
+            info = torch.tensor(
+                segments + [(0, 0, 0, 0)] * 4, device="cuda", dtype=torch.int32
+            )
+            step = (info, SCALE, causal, window, ring)
+            for width in sorted({t, max(t, 80)}):
+                got, want = (
+                    torch.ops.triton.sdpa_varlen(
+                        q[:, :, :width], *kv, *step, context_window=context_window
+                    )
+                    for kv in (packed, held)
+                )
+                for s, n, _, _ in segments:
+                    rows = slice(s, s + n)
+                    self.assertLess(
+                        _rel(got[:, :, rows], want[:, :, rows]), 1e-2, (segments, width)
+                    )
+
     def test_rejects_storage_it_cannot_read(self) -> None:
         info = torch.tensor([(0, 1, 0, 1)], device="cuda", dtype=torch.int32)
 

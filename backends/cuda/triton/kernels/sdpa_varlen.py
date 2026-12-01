@@ -73,6 +73,7 @@ def _generic_plan(
     seg_q_len,
     span,
     BLOCK_M,
+    BLOCK_N,
     NUM_GROUPS,
     WINDOW,
     WAVE_CTAS,
@@ -84,8 +85,9 @@ def _generic_plan(
 
     Tiles cover the segments of more than one row (the decode kernel takes
     the others). A split count s puts tiles * H_kv * s programs in waves of
-    WAVE_CTAS, each sweeping 1/s of the longest span plus SPLIT_OVERHEAD keys
-    if s > 1; the cheapest s with tiles * s <= SPLIT_TILES wins.
+    WAVE_CTAS, each sweeping 1/s of the longest span in whole BLOCK_N tiles
+    plus SPLIT_OVERHEAD keys if s > 1; the cheapest s with
+    tiles * s <= SPLIT_TILES wins.
 
     Takes q_len and kv_end already loaded: PyTorch's write analysis counts
     every argument of a call whose result feeds a store address as written,
@@ -99,7 +101,9 @@ def _generic_plan(
     longest = tl.max(tl.where(tiles > 0, span, 0), 0)
     s = tl.arange(0, NUM_SPLITS) + 1
     waves = tl.cdiv(total * tl.num_programs(1) * s, WAVE_CTAS)
-    cost = waves * (tl.cdiv(longest, s) + tl.where(s > 1, SPLIT_OVERHEAD, 0))
+    cost = waves * (
+        tl.cdiv(longest, s * BLOCK_N) * BLOCK_N + tl.where(s > 1, SPLIT_OVERHEAD, 0)
+    )
     cost = tl.where((s == 1) | (total * s <= SPLIT_TILES), cost, 1 << 30)
     splits = tl.min(tl.where(cost == tl.min(cost, 0), s, NUM_SPLITS), 0)
     splits = tl.where(total * splits <= SPLIT_TILES, splits, 1)
@@ -196,9 +200,20 @@ def _generic_tile(  # noqa: C901
             m_i = m_ij
     else:
         q_ptrs = Q_ptr + h_q[:, None] * stride_qh + t[:, None] * stride_qt
-        q = tl.load(q_ptrs + offs_d[None, :], mask=row_valid[:, None], other=0.0)
         if NVFP4:
-            q = q.to(tl.float16)
+            # Even and odd dims apart, as the NVFP4 tiles decode.
+            half = tl.arange(0, HEAD_DIM // 2)
+            q_even = tl.load(
+                q_ptrs + 2 * half[None, :], mask=row_valid[:, None], other=0.0
+            ).to(tl.float16)
+            q_odd = tl.load(
+                q_ptrs + 2 * half[None, :] + 1, mask=row_valid[:, None], other=0.0
+            ).to(tl.float16)
+            acc_even = tl.zeros([BLOCK_M, HEAD_DIM // 2], dtype=tl.float32)
+            acc_odd = tl.zeros([BLOCK_M, HEAD_DIM // 2], dtype=tl.float32)
+        else:
+            q = tl.load(q_ptrs + offs_d[None, :], mask=row_valid[:, None], other=0.0)
+            acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
 
         # The rows this tile may see.
         r_last = tl.minimum(q_len - 1, (qb * BLOCK_M + BLOCK_M - 1) // NUM_GROUPS)
@@ -235,7 +250,6 @@ def _generic_tile(  # noqa: C901
 
         m_i = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
         l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
-        acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
         if NVFP4:
             # A constant head stride keeps the rows' alignment known to Triton,
             # which also needs the column and row strides to be multiples of 16
@@ -255,16 +269,19 @@ def _generic_tile(  # noqa: C901
             else:
                 rows = offs_n
             if NVFP4:
-                k = _load_packed_kv_tile_f16(
-                    k_base, rows, n_valid, stride_kr, BLOCK_N, HEAD_DIM, ARCH
+                k_even, k_odd = _load_packed_kv_tile_f16(
+                    k_base, rows, n_valid, stride_kr, BLOCK_N, HEAD_DIM, ARCH, True
                 )
+                qk = tl.dot(q_even, tl.trans(k_even))
+                qk = tl.dot(q_odd, tl.trans(k_odd), qk)
             else:
                 k = tl.load(
                     k_base + rows[:, None] * stride_kr + offs_d[None, :],
                     mask=n_valid[:, None],
                     other=0.0,
                 )
-            qk = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale
+                qk = tl.dot(q, tl.trans(k))
+            qk = qk.to(tl.float32) * sm_scale
             # Rows past the segment stay unmasked: their output is never stored.
             if (n0 < inner_lo) | (n0 + BLOCK_N > inner_hi):
                 visible = n_valid[None, :]
@@ -281,18 +298,24 @@ def _generic_tile(  # noqa: C901
             p = tl.exp(qk - safe_m[:, None])
             alpha = tl.exp(m_i - safe_m)
             if NVFP4:
-                v = _load_packed_kv_tile_f16(
-                    v_base, rows, n_valid, stride_vr, BLOCK_N, HEAD_DIM, ARCH
+                v_even, v_odd = _load_packed_kv_tile_f16(
+                    v_base, rows, n_valid, stride_vr, BLOCK_N, HEAD_DIM, ARCH, True
                 )
+                pv = p.to(tl.float16)
+                acc_even = tl.dot(pv, v_even, acc_even * alpha[:, None])
+                acc_odd = tl.dot(pv, v_odd, acc_odd * alpha[:, None])
             else:
                 v = tl.load(
                     v_base + rows[:, None] * stride_vr + offs_d[None, :],
                     mask=n_valid[:, None],
                     other=0.0,
                 )
-            acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+                acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
             l_i = l_i * alpha + tl.sum(p, axis=1)
             m_i = m_ij
+
+        if NVFP4:
+            acc = tl.reshape(tl.join(acc_even, acc_odd), (BLOCK_M, HEAD_DIM))
     if MODE == 1:
         part = (first + split * step) * BLOCK_M + offs_m
         # A split that saw no key leaves its partial unread (see the merge).
@@ -364,6 +387,7 @@ def _sdpa_varlen_kernel(
         tl.load(Info_ptr + offs_s * 4 + 1, mask=s_valid, other=0),
         tl.load(Info_ptr + offs_s * 4 + 3, mask=s_valid, other=0),
         BLOCK_M,
+        BLOCK_N,
         NUM_GROUPS,
         WINDOW,
         WAVE_CTAS,
@@ -567,9 +591,20 @@ def _decode_row(  # noqa: C901
     g_valid = offs_g < NUM_GROUPS
     h_q = h_kv * NUM_GROUPS + offs_g
     q_ptrs = Q_ptr + h_q[:, None] * stride_qh + t * stride_qt
-    q = tl.load(q_ptrs + offs_d[None, :], mask=g_valid[:, None], other=0.0)
     if NVFP4:
-        q = q.to(tl.float16)
+        # Even and odd dims apart, as the NVFP4 tiles decode.
+        half = tl.arange(0, HEAD_DIM // 2)
+        q_even = tl.load(
+            q_ptrs + 2 * half[None, :], mask=g_valid[:, None], other=0.0
+        ).to(tl.float16)
+        q_odd = tl.load(
+            q_ptrs + 2 * half[None, :] + 1, mask=g_valid[:, None], other=0.0
+        ).to(tl.float16)
+        acc_even = tl.zeros([BLOCK_G, HEAD_DIM // 2], dtype=tl.float32)
+        acc_odd = tl.zeros([BLOCK_G, HEAD_DIM // 2], dtype=tl.float32)
+    else:
+        q = tl.load(q_ptrs + offs_d[None, :], mask=g_valid[:, None], other=0.0)
+        acc = tl.zeros([BLOCK_G, HEAD_DIM], dtype=tl.float32)
 
     pos = kv_end - q_len + row
     lo = 0
@@ -593,7 +628,6 @@ def _decode_row(  # noqa: C901
 
     m_i = tl.full([BLOCK_G], -float("inf"), dtype=tl.float32)
     l_i = tl.zeros([BLOCK_G], dtype=tl.float32)
-    acc = tl.zeros([BLOCK_G, HEAD_DIM], dtype=tl.float32)
     if NVFP4:
         # A constant head stride keeps the rows' alignment known to Triton,
         # which also needs the column and row strides to be multiples of 16
@@ -612,16 +646,19 @@ def _decode_row(  # noqa: C901
         else:
             rows = offs_n
         if NVFP4:
-            k = _load_packed_kv_tile_f16(
+            k_even, k_odd = _load_packed_kv_tile_f16(
                 k_base, rows, n_valid, stride_kr, BLOCK_N, HEAD_DIM, ARCH
             )
+            qk = tl.dot(q_even, tl.trans(k_even))
+            qk = tl.dot(q_odd, tl.trans(k_odd), qk)
         else:
             k = tl.load(
                 k_base + rows[:, None] * stride_kr + offs_d[None, :],
                 mask=n_valid[:, None],
                 other=0.0,
             )
-        qk = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale
+            qk = tl.dot(q, tl.trans(k))
+        qk = qk.to(tl.float32) * sm_scale
         visible = n_valid[None, :] & g_valid[:, None]
         qk = tl.where(visible, qk, -float("inf"))
 
@@ -629,19 +666,24 @@ def _decode_row(  # noqa: C901
         p = tl.where(m_ij[:, None] > -float("inf"), tl.exp(qk - m_ij[:, None]), 0.0)
         alpha = tl.where(m_ij > -float("inf"), tl.exp(m_i - m_ij), 0.0)
         if NVFP4:
-            v = _load_packed_kv_tile_f16(
+            v_even, v_odd = _load_packed_kv_tile_f16(
                 v_base, rows, n_valid, stride_vr, BLOCK_N, HEAD_DIM, ARCH
             )
+            pv = p.to(tl.float16)
+            acc_even = tl.dot(pv, v_even, acc_even * alpha[:, None])
+            acc_odd = tl.dot(pv, v_odd, acc_odd * alpha[:, None])
         else:
             v = tl.load(
                 v_base + rows[:, None] * stride_vr + offs_d[None, :],
                 mask=n_valid[:, None],
                 other=0.0,
             )
-        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+            acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
         l_i = l_i * alpha + tl.sum(p, axis=1)
         m_i = m_ij
 
+    if NVFP4:
+        acc = tl.reshape(tl.join(acc_even, acc_odd), (BLOCK_G, HEAD_DIM))
     if (splits == 1) & alone:
         out = acc * tl.where(l_i > 0, 1.0 / l_i, 0.0)[:, None]
         tl.store(
@@ -1139,13 +1181,18 @@ def sdpa_varlen(  # noqa: C901
         query = query.as_strided(query.shape, query.stride(), query.storage_offset())
         # Uncovered rows stay zero.
         out = torch.zeros_like(query)
-        # (BLOCK_M, num_warps, programs resident per SM), from sweeps at Muse
-        # Glimmer's shapes. Without native FP4, wider NVFP4 tiles amortize
-        # their software decode.
+        # (BLOCK_M, BLOCK_N, num_warps, programs resident per SM), from sweeps
+        # at Muse Glimmer's shapes (measured on A100 and RTX 5090). Without
+        # native FP4, wider NVFP4 tiles amortize their software decode, and
+        # 128-key tiles amortize each key tile's rescale of the accumulator
+        # over a full-history layer's long spans for D <= 128 (at D = 256 they
+        # spill). NVFP4 tiles with native FP4 decode (SM120) run best at 32
+        # keys.
         if nvfp4 and arch < 120:
+            block_n = 128 if D <= 128 and not window else 64
             block_m, num_warps, per_sm = 128, 8, 1
         else:
-            block_m, num_warps, per_sm = 64, 4, 2
+            block_m, block_n, num_warps, per_sm = 64, 32 if arch >= 120 else 64, 4, 2
         wave_ctas = per_sm * _sm_count(query.device)
         split_tiles = triton.cdiv(_GENERIC_SPLIT_WAVES * wave_ctas, Hkv)
         slots = (split_tiles * Hkv, block_m)
@@ -1198,7 +1245,7 @@ def sdpa_varlen(  # noqa: C901
                 WINDOW=window,
                 RING=ring,
                 BLOCK_M=block_m,
-                BLOCK_N=64,
+                BLOCK_N=block_n,
                 HEAD_DIM=D,
                 NUM_GROUPS=groups,
                 NVFP4=nvfp4,
