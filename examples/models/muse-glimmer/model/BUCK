@@ -42,3 +42,17 @@ fbcode_target(
         "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
     ],
 )
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "vision_tower",
+    srcs = ["vision_tower.py"],
+    _is_external_target = True,
+    base_module = "executorch.examples.models.muse_glimmer.model",
+    visibility = ["//executorch/examples/models/muse-glimmer/..."],
+    deps = [
+        ":muse_glimmer_model",
+        "//caffe2:torch",
+        "//executorch/examples/models/muse-glimmer/vision:precompute",
+    ],
+)

@@ -4,13 +4,64 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Generate a reduced-width DFlash2 checkpoint with synthetic K-quant weights."""
+"""Generate small original DFlash and quantized DFlash2 GGUF test checkpoints."""
 
 import argparse
 from pathlib import Path
 
 import numpy as np
 from gguf import GGMLQuantizationType, GGUFWriter
+
+
+def write_original_dflash_gguf(path: Path) -> None:
+    """Write an original DFlash GGUF with a 64-token checkpoint context."""
+    from executorch.examples.models.muse_glimmer.model.dflash_model import (
+        DFlashConfig,
+        DFlashDraftModel,
+    )
+
+    metadata = {
+        "embedding_length": 32,
+        "block_count": 1,
+        "attention.head_count": 4,
+        "attention.head_count_kv": 2,
+        "attention.key_length": 8,
+        "feed_forward_length": 64,
+        "block_size": 4,
+        "context_length": 64,
+    }
+    config = DFlashConfig.from_gguf_metadata(
+        {"dflash." + key: value for key, value in metadata.items()}
+        | {"dflash.target_layers": [0, 1], "tokenizer.ggml.mask_token_id": 0}
+    )
+    weights = dict(DFlashDraftModel(config).named_parameters())
+    names = {
+        "fc.weight": "fc.weight",
+        "enc.output_norm.weight": "hidden_norm.weight",
+        "output_norm.weight": "norm.weight",
+        "blk.0.attn_q.weight": "layers.0.self_attn.q_proj.weight",
+        "blk.0.attn_k.weight": "layers.0.self_attn.k_proj.weight",
+        "blk.0.attn_v.weight": "layers.0.self_attn.v_proj.weight",
+        "blk.0.attn_output.weight": "layers.0.self_attn.o_proj.weight",
+        "blk.0.attn_q_norm.weight": "layers.0.self_attn.q_norm.weight",
+        "blk.0.attn_k_norm.weight": "layers.0.self_attn.k_norm.weight",
+        "blk.0.attn_norm.weight": "layers.0.input_layernorm.weight",
+        "blk.0.ffn_norm.weight": "layers.0.post_attention_layernorm.weight",
+        "blk.0.ffn_gate.weight": "layers.0.mlp.gate_proj.weight",
+        "blk.0.ffn_up.weight": "layers.0.mlp.up_proj.weight",
+        "blk.0.ffn_down.weight": "layers.0.mlp.down_proj.weight",
+    }
+    writer = GGUFWriter(str(path), "dflash")
+    for key, value in metadata.items():
+        writer.add_uint32("dflash." + key, value)
+    writer.add_array("dflash.target_layers", [0, 1])
+    writer.add_uint32("tokenizer.ggml.mask_token_id", 0)
+    for name, parameter in names.items():
+        writer.add_tensor(name, weights[parameter].detach().numpy())
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
 
 
 def write_dflash_gguf(path: Path) -> None:

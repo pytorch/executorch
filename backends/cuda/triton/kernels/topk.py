@@ -10,8 +10,9 @@ Triton Top-K Kernel for ExecuTorch CUDA Backend.
 Replaces aten.topk with a Triton implementation so the op is compiled
 directly into the AOTInductor .so (no C++ fallback shim needed).
 
-Algorithm: iterative argmax/argmin with masking. One program per row,
-single thread block loads the entire row (N <= 4096).
+One program loads each row into a single thread block. Sorted output uses
+iterative argmax/argmin. Unsorted float32 output uses the CUDA radix cutoff
+and preserves ATen's gather order.
 """
 
 import torch
@@ -25,6 +26,10 @@ from executorch.backends.cuda.triton.routing import (
 )
 from torch.fx import Node
 from torch.library import triton_op, wrap_triton
+
+
+# A row must fit in one Triton thread block.
+MAX_TOPK_WIDTH = 4096
 
 
 def _next_power_of_2(x: int) -> int:
@@ -103,6 +108,46 @@ def _topk_kernel(
         consumed = consumed | (idxs == arg)
 
 
+@triton.jit
+def _unsorted_f32_topk_kernel(
+    X,
+    OUT_V,
+    OUT_I,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK: tl.constexpr,
+    TOP_BLOCK: tl.constexpr,
+    LARGEST: tl.constexpr,
+):
+    # ATen's CUDA radix top-k gathers strict winners in input order, then
+    # fills the remaining slots with the first elements equal to the cutoff.
+    row = tl.program_id(0)
+    lanes = tl.arange(0, BLOCK)
+    valid = lanes < N
+    values = tl.load(X + row * N + lanes, mask=valid, other=0.0)
+    bits = values.to(tl.uint32, bitcast=True)
+    # TopKTypeConfig<float> orders -0 below +0 and gives all NaNs the largest rank.
+    ranks = bits ^ tl.where((bits >> 31) != 0, 0xFFFFFFFF, 0x80000000)
+    ranks = tl.where((bits & 0x7FFFFFFF) > 0x7F800000, 0xFFFFFFFF, ranks)
+    padding: tl.constexpr = 0 if LARGEST else 0xFFFFFFFF
+    padded = tl.where(valid, ranks, padding)
+    if K == 1:
+        cutoff = tl.max(padded, axis=0) if LARGEST else tl.min(padded, axis=0)
+    else:
+        best = tl.topk(padded, TOP_BLOCK, descending=LARGEST)
+        cutoff = tl.sum(tl.where(tl.arange(0, TOP_BLOCK) == K - 1, best, 0), axis=0)
+    better = valid & ((ranks > cutoff) if LARGEST else (ranks < cutoff))
+    equal = valid & (ranks == cutoff)
+    strict_pos = tl.cumsum(better.to(tl.int32), axis=0) - 1
+    equal_pos = (
+        tl.sum(better.to(tl.int32), axis=0) + tl.cumsum(equal.to(tl.int32), axis=0) - 1
+    )
+    position = tl.where(better, strict_pos, equal_pos)
+    write = (better | equal) & (position < K)
+    tl.store(OUT_V + row * K + position, values, mask=write)
+    tl.store(OUT_I + row * K + position, lanes, mask=write)
+
+
 @triton_op("triton::topk", mutates_args={})
 def topk(
     self: torch.Tensor,
@@ -122,7 +167,7 @@ def topk(
         k: Number of top elements.
         dim: Dimension to operate on (default -1).
         largest: If True return largest, else smallest.
-        sorted: If True return in sorted order (inherent in iterative algo).
+        sorted: If True, order by value. Unsorted float32 follows CUDA's gather order.
 
     Returns:
         (values, indices) tensors with the topk dimension replaced by k.
@@ -137,9 +182,9 @@ def topk(
         raise ValueError(f"k ({k}) must be non-negative")
     if k > N:
         raise ValueError(f"k ({k}) is too big for dimension {dim} of size {N}")
-    if N > 4096:
+    if N > MAX_TOPK_WIDTH:
         raise ValueError(
-            f"N={N} exceeds max supported size 4096. "
+            f"N={N} exceeds max supported size {MAX_TOPK_WIDTH}. "
             "The kernel loads entire rows into one thread block."
         )
 
@@ -181,18 +226,30 @@ def topk(
     BLOCK = _next_power_of_2(N)
 
     grid = (num_rows,)
-    wrap_triton(_topk_kernel)[grid](
-        x_flat,
-        values,
-        indices,
-        x_flat.stride(0),
-        values.stride(0),
-        indices.stride(0),
-        N=N,
-        K=k,
-        BLOCK=BLOCK,
-        LARGEST=largest,
-    )
+    if not sorted and self.dtype == torch.float32:
+        wrap_triton(_unsorted_f32_topk_kernel)[grid](
+            x_flat,
+            values,
+            indices,
+            N=N,
+            K=k,
+            BLOCK=BLOCK,
+            TOP_BLOCK=_next_power_of_2(k),
+            LARGEST=largest,
+        )
+    else:
+        wrap_triton(_topk_kernel)[grid](
+            x_flat,
+            values,
+            indices,
+            x_flat.stride(0),
+            values.stride(0),
+            indices.stride(0),
+            N=N,
+            K=k,
+            BLOCK=BLOCK,
+            LARGEST=largest,
+        )
 
     # Reshape back to original batch shape with k replacing dim size
     out_shape = list(orig_shape)
@@ -227,20 +284,14 @@ def _topk_abstract(
     return values, indices
 
 
-# The kernel loads an entire row into a single thread block via
-# tl.arange(0, BLOCK). For large N (e.g., vocab-sized topk with N=248K), this
-# exceeds Triton's register/shared memory limits.
-_MAX_N = 4096
-
-
 def plan(node: Node) -> ReplacementPlan:
     """The replacement pass's preflight for ``topk``: the Triton kernel for
-    rows of at most ``_MAX_N`` elements."""
+    rows of at most ``MAX_TOPK_WIDTH`` elements."""
     input_shape = node.args[0].meta["val"].shape
     dim = node.args[2] if len(node.args) > 2 else -1
     N = input_shape[dim]
-    if N > _MAX_N:
-        return regular_only("topk", f"N={N} > {_MAX_N}")
+    if N > MAX_TOPK_WIDTH:
+        return regular_only("topk", f"N={N} > {MAX_TOPK_WIDTH}")
     return ReplacementPlan(
         "topk",
         (
