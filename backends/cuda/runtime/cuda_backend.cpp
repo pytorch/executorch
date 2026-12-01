@@ -89,6 +89,7 @@ constexpr char kUseSharedCudaStream[] = "use_shared_cuda_stream";
 
 constexpr char kEnableCudaGraphForMethod[] = "enable_cuda_graph_for_method";
 constexpr char kWeightSharingAcrossMethods[] = "weight_sharing_across_methods";
+constexpr char kOffGraphKVInPlaceGrowth[] = "offgraph_kv_in_place_growth";
 } // anonymous namespace
 
 bool CudaGraphState::start_warmup() {
@@ -364,6 +365,14 @@ class ET_EXPERIMENTAL CudaBackend final
               kWeightSharingAcrossMethods);
           return Error::InvalidArgument;
         }
+      } else if (std::strcmp(option.key, kOffGraphKVInPlaceGrowth) == 0) {
+        if (auto* val = std::get_if<bool>(&option.value)) {
+          offgraph_kv_in_place_growth_.store(*val, std::memory_order_relaxed);
+        } else {
+          ET_LOG(
+              Error, "Option %s must be a boolean.", kOffGraphKVInPlaceGrowth);
+          return Error::InvalidArgument;
+        }
       } else if (std::strcmp(option.key, kEnableCudaGraphForMethod) == 0) {
 #if defined(EXECUTORCH_USE_HIP)
         // HIP ignores the graph-instantiation flag required by this path.
@@ -583,8 +592,11 @@ class ET_EXPERIMENTAL CudaBackend final
     const char* cache_key =
         resolved_cache_key->empty() ? nullptr : resolved_cache_key->c_str();
     if (cache_key != nullptr) {
-      ET_CHECK_OK_OR_RETURN_ERROR(
-          attach_offgraph_kv_cache(*handle, cache_key, kv_step_width));
+      ET_CHECK_OK_OR_RETURN_ERROR(attach_offgraph_kv_cache(
+          *handle,
+          cache_key,
+          kv_step_width,
+          offgraph_kv_in_place_growth_.load(std::memory_order_relaxed)));
     }
 #endif
     const auto needs_offgraph_kv = requires_offgraph_kv_storage(*handle);
@@ -1397,6 +1409,10 @@ class ET_EXPERIMENTAL CudaBackend final
   // Toggled by the kWeightSharingAcrossMethods runtime backend option. Default
   // OFF; versioned FQN artifacts do not consult this option.
   std::atomic<bool> weight_sharing_across_methods_{false};
+
+  // The kOffGraphKVInPlaceGrowth runtime backend option, handed to the
+  // off-graph KV cache when a program attaches to it. Default ON.
+  std::atomic<bool> offgraph_kv_in_place_growth_{true};
 
   // Delegates alive right now. The device memory pool is shared, so it can only
   // be released once none of them are left.

@@ -56,13 +56,11 @@ CudaKVPool::CudaKVPool(
     std::vector<Layer> layers,
     std::vector<SideBuffer> side_buffers,
     slimc10::ScalarType storage_dtype,
-    int64_t initial_rows,
-    bool allow_in_place_growth)
+    int64_t initial_rows)
     : layers_(std::move(layers)),
       side_specs_(std::move(side_buffers)),
       storage_dtype_(storage_dtype),
-      initial_rows_(initial_rows),
-      allow_in_place_growth_(allow_in_place_growth) {
+      initial_rows_(initial_rows) {
   for (const Layer& layer : layers_) {
     if (layer.growable) {
       max_rows_ = std::max(max_rows_, layer.declared_rows);
@@ -113,6 +111,13 @@ runtime::Result<bool> CudaKVPool::note_handle(CudaDelegateHandle* handle) {
 void CudaKVPool::forget_handle(CudaDelegateHandle* handle) {
   descriptors_.erase(handle);
   bound_.erase(handle);
+}
+
+int64_t CudaKVPool::captured_graphs() const {
+  return std::count_if(
+      descriptors_.begin(), descriptors_.end(), [](const auto& entry) {
+        return entry.first->cuda_graph_state.phase == CudaGraphPhase::Replay;
+      });
 }
 
 bool CudaKVPool::serves(CudaDelegateHandle* handle) const {
@@ -326,11 +331,29 @@ Error CudaKVPool::follow_previous_step(cudaStream_t stream) {
 //
 // A pool that grows in place maps the growable layers spanning more than one
 // granule and allocates the others whole, as their first granule would hold
-// them anyway.
+// them anyway. If any reservation or mapping fails, it allocates for copying
+// growth instead.
 Error CudaKVPool::allocate_initial(int64_t required_rows, cudaStream_t stream) {
-  const int64_t growable_rows = std::max<int64_t>(initial_rows_, required_rows);
   const size_t granule =
       allow_in_place_growth_ ? CudaVirtualBuffer::granularity(device_) : 0;
+  if (granule > 0) {
+    const Error error = allocate_layers(required_rows, granule, stream);
+    if (error == Error::Ok || !in_place_) {
+      return error;
+    }
+    ET_LOG(
+        Info,
+        "offgraph_kv: cannot grow in place (error 0x%x); growing by copying",
+        static_cast<unsigned>(error));
+  }
+  return allocate_layers(required_rows, 0, stream);
+}
+
+Error CudaKVPool::allocate_layers(
+    int64_t required_rows,
+    size_t granule,
+    cudaStream_t stream) {
+  const int64_t growable_rows = std::max<int64_t>(initial_rows_, required_rows);
   const auto mappable = [&](const Layer& layer) {
     return granule > 0 && layer.growable &&
         row_bytes(layer) * static_cast<size_t>(layer.declared_rows) > granule;

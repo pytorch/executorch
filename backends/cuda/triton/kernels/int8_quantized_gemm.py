@@ -20,10 +20,11 @@ Dynamic M dispatches explicit variants to exactly the active row count.
 
 Buckets 8-128 use W8A16 tensor-core tiles: each K256 weight tile is dequantized
 to BF16 (bit-identical to the dequant fallback's weight) and multiplied by the
-BF16 activation, so a large weight such as an lm_head is read once instead of
-being materialized in BF16. A static M autotunes generic
+BF16 activation, so a large weight such as an lm_head is read once per row
+block (twice on the 65-128 tile) instead of being materialized in BF16. A static M autotunes generic
 BLOCK_M/BLOCK_N/warp/stage tiles with M in the key; a dynamic M launches one
-fixed tile per row range (``_DYNAMIC_M_TILES``).
+fixed tile per row range (``_DYNAMIC_M_TILES``), on weights large enough for
+them to beat dequant + matmul (``dynamic_m_prefers_dequant``).
 
 Every load/store is row masked. The output is BF16; split-K partials and all
 kernel accumulators are FP32.
@@ -37,6 +38,7 @@ import triton.language as tl
 from executorch.backends.cuda.autotune.launch_params import autotune_launch_param
 from executorch.backends.cuda.triton.kernels.quantized_gemm_family import (
     _compile_every_candidate_at_once,
+    launch_dynamic_m_tiles,
     launch_split_k_gemm,
     QuantizedGemmFamily,
 )
@@ -57,7 +59,6 @@ from executorch.backends.cuda.triton.kernels.quantized_gemm_utils import (
     SPLIT_K_CANDIDATES,
     tile_autotune_configs,
 )
-from torch.library import wrap_triton
 
 _GROUP_SIZE = 32
 _SUPER_BLOCK = 256
@@ -75,7 +76,10 @@ SUPPORTED_BUCKETS = (*_SMALL_BUCKETS, *_LARGE_BUCKETS)
 # A dynamic M therefore launches one fixed tile per row range instead, and only
 # the one holding M does any work: (rows, BLOCK_M, BLOCK_N, num_warps, stages),
 # picked from A100 and RTX 5090 sweeps of a 202048 x 6656 lm_head. The range
-# past 64 rows spans two row blocks.
+# past 64 rows spans two row blocks. launch_dynamic_m_tiles picks split-K from
+# the SM count, as a split timed at the example size misses at other row
+# counts; the other tile families still tune a dynamic M at its example size
+# and could adopt it.
 _DYNAMIC_M_TILES = (
     (8, 8, 32, 4, 3),
     (16, 16, 64, 4, 3),
@@ -83,6 +87,11 @@ _DYNAMIC_M_TILES = (
     (64, 64, 128, 4, 2),
     (128, 64, 128, 4, 2),
 )
+# Below these N * K, dequant + matmul beats the fixed tiles of a dynamic M up
+# to the bucket's rows on A100 or RTX 5090 (CUDA-graph replays, N 1024-32768,
+# K 1024-13312): a small weight's BF16 copy stays in L2, and past 32 rows the
+# tiles reread the weight per row block.
+_DYNAMIC_M_MIN_WEIGHT = ((32, 1 << 23), (64, 1 << 25), (128, 1 << 28))
 
 
 @triton.jit
@@ -1393,6 +1402,22 @@ def _launch_rows(
     )
 
 
+def _w8a16_shape_args(x, qdata, scale, zero) -> tuple:
+    return (
+        x.shape[0],
+        qdata.shape[0],
+        x.shape[1],
+        x.stride(0),
+        x.stride(1),
+        qdata.stride(0),
+        qdata.stride(1),
+        scale.stride(0),
+        scale.stride(1),
+        zero.stride(0),
+        zero.stride(1),
+    )
+
+
 @autotune_launch_param(
     "split_k",
     SPLIT_K_CANDIDATES,
@@ -1431,19 +1456,7 @@ def _launch_w8a16(
         split_k=split_k,
         block_m=min(bucket, 32),
         inputs=(x, qdata, scale, zero),
-        shape_args=(
-            M,
-            N,
-            K,
-            x.stride(0),
-            x.stride(1),
-            qdata.stride(0),
-            qdata.stride(1),
-            scale.stride(0),
-            scale.stride(1),
-            zero.stride(0),
-            zero.stride(1),
-        ),
+        shape_args=_w8a16_shape_args(x, qdata, scale, zero),
         GROUP_SIZE=group_size,
         MIN_M=0,
         MAX_M=bucket,
@@ -1460,45 +1473,19 @@ def _launch_w8a16_dynamic(
     group_size: int,
 ) -> torch.Tensor:
     M, K = x.shape
-    N = qdata.shape[0]
-    out = torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
-    min_m = 0
-    for rows, block_m, block_n, warps, stages in _DYNAMIC_M_TILES:
-        if rows > bucket:
-            break
-        grid = (triton.cdiv(N, block_n), triton.cdiv(rows, block_m), 1)
-        wrap_triton(_int8_w8a16_tile_kernel)[grid](
-            x,
-            qdata,
-            scale,
-            zero,
-            out,
-            M,
-            N,
-            K,
-            x.stride(0),
-            x.stride(1),
-            qdata.stride(0),
-            qdata.stride(1),
-            scale.stride(0),
-            scale.stride(1),
-            zero.stride(0),
-            zero.stride(1),
-            0,
-            out.stride(0),
-            out.stride(1),
-            GROUP_SIZE=group_size,
-            MIN_M=min_m,
-            MAX_M=rows,
-            BLOCK_M=block_m,
-            BLOCK_N=block_n,
-            SPLIT_K=1,
-            PIPELINE_STAGES=stages,
-            num_warps=warps,
-            num_stages=stages,
-        )
-        min_m = rows
-    return out
+    return launch_dynamic_m_tiles(
+        _int8_w8a16_tile_kernel,
+        _DYNAMIC_M_TILES,
+        bucket=bucket,
+        m=M,
+        n=qdata.shape[0],
+        k_split_units=K // _SUPER_BLOCK,
+        device=x.device,
+        block_m=min(bucket, 32),
+        inputs=(x, qdata, scale, zero),
+        shape_args=_w8a16_shape_args(x, qdata, scale, zero),
+        GROUP_SIZE=group_size,
+    )
 
 
 def _launch(
@@ -1517,6 +1504,16 @@ def _launch(
     else:
         launch = _launch_w8a16_dynamic
     return launch(bucket, x, qdata, scale, zero, group_size, **launch_params)
+
+
+def dynamic_m_prefers_dequant(bucket: int, x: torch.Tensor, qdata, *_) -> bool:
+    """Whether a dynamic M served by ``bucket``'s fixed tiles is faster
+    through dequant + matmul (see ``_DYNAMIC_M_MIN_WEIGHT``)."""
+    if bucket in _SMALL_BUCKETS or isinstance(x.shape[0], int):
+        return False
+    return qdata.numel() < next(
+        w for rows, w in _DYNAMIC_M_MIN_WEIGHT if bucket <= rows
+    )
 
 
 def _prototype(
@@ -1545,4 +1542,9 @@ INT8_QUANTIZED_GEMM = QuantizedGemmFamily(
 )
 
 
-__all__ = ["INT8_QUANTIZED_GEMM", "SUPPORTED_BUCKETS", "int8_autotune_configs"]
+__all__ = [
+    "INT8_QUANTIZED_GEMM",
+    "SUPPORTED_BUCKETS",
+    "dynamic_m_prefers_dequant",
+    "int8_autotune_configs",
+]

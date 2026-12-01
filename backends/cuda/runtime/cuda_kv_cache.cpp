@@ -218,6 +218,11 @@ class CudaSequenceKVCache final : public cache::SequenceCache,
     return pool_.mark_step_done();
   }
 
+  void set_in_place_growth(bool allowed) override {
+    std::lock_guard<std::mutex> guard(mutex_);
+    pool_.set_in_place_growth(allowed);
+  }
+
   OffGraphKVMetrics metrics() const override {
     std::lock_guard<std::mutex> guard(mutex_);
     OffGraphKVMetrics metrics;
@@ -227,6 +232,7 @@ class CudaSequenceKVCache final : public cache::SequenceCache,
     metrics.flat_capacity = std::min<int64_t>(pool_.rows(), capacity());
     metrics.growth_count = pool_.growth_count();
     metrics.allocated_bytes = pool_.allocated_bytes();
+    metrics.captured_graphs = pool_.captured_graphs();
     return metrics;
   }
 
@@ -583,6 +589,11 @@ class CudaCellCache final : public cache::CellCache, public CudaKVCache {
   }
 
   // logical_length is the read extent: every occupied cell is below it.
+  void set_in_place_growth(bool allowed) override {
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    pool_.set_in_place_growth(allowed);
+  }
+
   OffGraphKVMetrics metrics() const override {
     std::lock_guard<std::recursive_mutex> guard(mutex_);
     OffGraphKVMetrics metrics;
@@ -590,6 +601,7 @@ class CudaCellCache final : public cache::CellCache, public CudaKVCache {
     metrics.flat_capacity = pool_.rows();
     metrics.growth_count = pool_.growth_count();
     metrics.allocated_bytes = pool_.allocated_bytes();
+    metrics.captured_graphs = pool_.captured_graphs();
     return metrics;
   }
 
@@ -1166,6 +1178,11 @@ class CudaBatchedSequenceCache final : public cache::Cache,
   }
 
   // logical_length is the longest sequence: every column holds that many rows.
+  void set_in_place_growth(bool allowed) override {
+    std::lock_guard<std::mutex> guard(mutex_);
+    pool_.set_in_place_growth(allowed);
+  }
+
   OffGraphKVMetrics metrics() const override {
     std::lock_guard<std::mutex> guard(mutex_);
     OffGraphKVMetrics metrics;
@@ -1177,6 +1194,7 @@ class CudaBatchedSequenceCache final : public cache::Cache,
         std::min<int64_t>(pool_.rows() / columns_, cfg_.capacity);
     metrics.growth_count = pool_.growth_count();
     metrics.allocated_bytes = pool_.allocated_bytes();
+    metrics.captured_graphs = pool_.captured_graphs();
     return metrics;
   }
 
@@ -1475,7 +1493,8 @@ std::shared_ptr<cache::Cache> make_cuda_batched_sequence_kv_cache(
 runtime::Error attach_offgraph_kv_cache(
     CudaDelegateHandle& handle,
     const char* cache_key,
-    const std::optional<OffGraphKVStepWidth>& step_width) {
+    const std::optional<OffGraphKVStepWidth>& step_width,
+    bool in_place_growth) {
   handle.kv_cache_shared = cache::CacheRegistry::global().get(cache_key);
   ET_CHECK_OR_RETURN_ERROR(
       handle.kv_cache_shared != nullptr,
@@ -1497,6 +1516,7 @@ runtime::Error attach_offgraph_kv_cache(
     handle.kv_cache_shared.reset();
     return runtime::Error::Ok;
   }
+  handle.kv_cache->set_in_place_growth(in_place_growth);
   ET_CHECK_OR_RETURN_ERROR(
       step_width.has_value(),
       InvalidArgument,

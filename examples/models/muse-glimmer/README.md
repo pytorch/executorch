@@ -426,10 +426,11 @@ python -m executorch.examples.models.muse_glimmer.export.export_solo \
 time where native FP4 is available (SM120), and on other NVIDIA GPUs times
 single-token decode W4A16 against INT8 activations (W4A8, dp4a); `w4a4` forces
 NVFP4 activations (SM120 required), `w4a8` forces the W4A8 decode GEMV (NVIDIA
-only), and `w4a16` forces BF16 activations. Linears with 5..16 rows (static,
-or dynamic bounded by 16) take the small-M bucket kernels, as do `auto`/`w4a16`
-linears with 2..4 rows without native FP4; `w4a4`, and fused gate/up
-projections on SM120 under `auto` with BF16 activations, keep their FP4 kernels
+only), and `w4a16` forces BF16 activations. Linears with 2..64 rows (static,
+or dynamic bounded by 64) take the small-M bucket kernels; with native FP4,
+`auto` linears above 16 rows and MXFP8 attention projections above 16 rows
+keep their native prefill kernels, and `w4a4` and fused gate/up projections on
+SM120 under `auto` with BF16 activations keep their FP4 kernels
 (`ET_CUDA_NVFP4_SMALL_M=0` turns the buckets off). The choice is compiled
 into each exported method. `--nvfp4-static-act` (`export_solo` only) uses the checkpoint's
 `.input_scale` as a static activation scale; by default activations are scaled
@@ -437,14 +438,15 @@ per row, as llama.cpp does. A fused group whose shards carry different
 `.input_scale` values stays unfused in every layer.
 
 Without native FP4 (below SM120, and on ROCm), each NVFP4 prefill linear whose
-M is not statically at most 128 compiles to whole-weight dequant + matmul by
-default. That is decided per linear from its M bound at export: the decoder
-linears of a dynamic-M prefill method dequantize, while its LM head over at
-most 128 selected rows stays fused. Dequant + matmul is faster for long prompts
-and, on A100, from 256 rows; the fused kernel is about 1.2x faster at 128 rows
-on A100, and dequant + matmul about 13% slower per layer for prompts up to 64
-tokens on H100. The 128-row bound was measured on A100 only, not on H100 or
-ROCm. Setting `ET_CUDA_NVFP4_PREFILL_IMPL=kernel` at export keeps
+M is not statically at most 128 (or, for a dynamic M, bounded by 64) compiles
+to whole-weight dequant + matmul by default. That is decided per linear from
+its M bound at export: the decoder linears of a dynamic-M prefill method
+dequantize, while its LM head over at most 64 selected rows stays fused.
+Dequant + matmul is faster for long prompts and, on A100, from 256 rows; the
+fused kernel is about 1.2x faster at 128 rows on A100, and dequant + matmul
+about 13% slower per layer for prompts up to 64 tokens on H100. The 128-row
+bound was measured on A100 only, at static M, not on H100 or ROCm.
+Setting `ET_CUDA_NVFP4_PREFILL_IMPL=kernel` at export keeps
 the fused NVFP4 kernels for every method; `dequant` forces dequant + matmul,
 except under `--nvfp4-act w4a4` or `ET_CUDA_NVFP4_PREFILL_OUTPUT=fp32`, which
 always keep the fused kernels.
