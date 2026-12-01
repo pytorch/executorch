@@ -12,7 +12,8 @@
 The original fixture has vocabulary 256, 128 tapped hidden columns, a 16-token
 block, 32-token steps, and four owners. With `--dflash2`, export a quantized
 GGUF with the full vocabulary and a controlled model under `controlled/`
-for testing per-owner acceptance.
+for testing per-owner acceptance. Use `--dflash2 controlled` to export just
+the latter fixture.
 """
 
 import argparse
@@ -169,12 +170,15 @@ def main() -> None:
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument(
         "--dflash2",
-        action="store_true",
-        help="Export the quantized and controlled DFlash2 fixtures",
+        nargs="?",
+        const="all",
+        choices=("all", "controlled"),
+        help="Export both DFlash2 fixtures (default for this flag), or only controlled/",
     )
     args = parser.parse_args()
     if args.dflash2:
-        export_dflash2(args.output_dir)
+        if args.dflash2 == "all":
+            export_dflash2(args.output_dir)
         export_controlled_dflash2(args.output_dir / "controlled")
     else:
         export(args.output_dir)

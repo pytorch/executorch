@@ -41,8 +41,11 @@ these fixtures; backend cache and primitive suites cover window semantics and TF
 
 ## CUDA off-graph batching
 
-The Buck target `cuda_dflash_native_test` exports a fixture on each GPU worker
-and runs the matching GoogleTest suite. A skipped native case fails the target.
+Buck checks exact CUDA top-k ordering, compares the DFlash2 proposal path to
+the reference, and exports one controlled fixture for `cuda_dflash_native_test`.
+The native smoke test opens the PTE through the production factory and checks
+two sessions' tokens and cache positions across two decode rounds. A skipped
+case fails the target. The full Python suites are available with `--extended-tests`.
 
 The CUDA CI job exports the original tiny fixture and a DFlash2 fixture with
 the same synthetic Q4_K/Q6_K GGUF used by the MLX tests. From the checkout:

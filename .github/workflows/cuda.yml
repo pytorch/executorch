@@ -549,6 +549,7 @@ jobs:
           backends/cuda/tests/test_fused_deltanet_decode.py
           backends/cuda/tests/test_chunk_gated_delta_rule.py
           backends/cuda/tests/test_topk.py
+          backends/cuda/tests/test_topk_order.py
           backends/cuda/tests/test_autotune_inputs.py
           backends/cuda/tests/test_autotune_launch_params.py
           backends/cuda/tests/test_triton_mutation_cache.py
@@ -712,6 +713,7 @@ jobs:
         pip install gguf
         python -m pytest -v -o "addopts=" \
           examples/models/muse-glimmer/tests/test_cuda_batching_pipeline.py \
+          examples/models/muse-glimmer/tests/test_cuda_dflash2_selection.py \
           examples/models/muse-glimmer/tests/test_cuda_dflash_packed.py \
           examples/models/muse-glimmer/tests/test_dflash2.py::DFlash2CheckpointTest::test_unsupported_export_rejects_before_loading_weights \
           examples/models/muse-glimmer/tests/test_dflash_token_sampler.py \

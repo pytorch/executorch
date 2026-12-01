@@ -103,10 +103,18 @@ fbcode_target(
 
 fbcode_target(
     _kind = runtime.python_library,
+    name = "dflash_reference",
+    srcs = ["dflash_reference.py"],
+    _is_external_target = True,
+    base_module = "executorch.examples.models.muse_glimmer.tests",
+    deps = ["//caffe2:torch"],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
     name = "dflash_fixtures",
     srcs = [
         "dflash_controlled_fixture.py",
-        "dflash_reference.py",
         "generate_dflash_gguf_fixture.py",
         "test_mlx_pipeline.py",
         "test_pipeline.py",
@@ -133,8 +141,10 @@ fbcode_target(
     _kind = python_unittest,
     name = "dflash2_test",
     srcs = ["test_dflash2.py"],
+    labels = ["extended"],
     deps = [
         ":dflash_fixtures",
+        ":dflash_reference",
         "//caffe2:torch",
         "//executorch/examples/models/muse-glimmer/model:dflash_model",
         "//executorch/examples/models/muse-glimmer:cuda_export",
@@ -146,8 +156,29 @@ fbcode_target(
 
 fbcode_target(
     _kind = python_unittest_remote_gpu,
+    name = "cuda_dflash2_selection_test",
+    srcs = ["test_cuda_dflash2_selection.py"],
+    keep_gpu_sections = True,
+    package_style = "inplace",
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        subplatform = "A100",
+    ),
+    deps = [
+        ":dflash_reference",
+        "//caffe2:torch",
+        "//executorch/backends/cuda:triton_replacement_pass",
+        "//executorch/examples/models/muse-glimmer/model:dflash_model",
+        "//executorch/examples/models/muse-glimmer/source_transformations:cuda",
+        "//executorch/exir:lib",
+    ],
+)
+
+fbcode_target(
+    _kind = python_unittest_remote_gpu,
     name = "cuda_dflash_packed_test",
     srcs = ["test_cuda_dflash_packed.py"],
+    labels = ["extended"],
     keep_gpu_sections = True,
     package_style = "inplace",
     remote_execution = re_test_utils.remote_execution(
