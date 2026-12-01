@@ -896,7 +896,7 @@ void GraphBuilder::lower(const Node& node) {
     lower_mean(node);
   } else if (key == "aten.sum.dim_IntList") {
     lower_sum(node);
-  } else if (key == "aten.amax.default") {
+  } else if (key == "aten.amax.default" || key == "aten.max.default") {
     lower_amax(node);
   } else if (key == "aten._softmax.default") {
     lower_softmax(node);

@@ -38,7 +38,7 @@ from torch.fx import GraphModule, Node
 from torch.fx.passes.infra.partitioner import CapabilityBasedPartitioner
 from torch.fx.passes.operator_support import OperatorSupportBase
 
-# Non-core ops the native backend supports. Also preserved (not decomposed).
+# Ops kept intact for native fusion or direct lowering.
 _SUPPORTED_NON_CORE_OPS = [
     torch.ops.aten.matmul.default,
     torch.ops.aten.linear.default,
@@ -56,6 +56,7 @@ _SUPPORTED_NON_CORE_OPS = [
     # Attention over a runtime-owned KV cache; engines bind the cache at load.
     torch.ops.kvcache.update_and_attend.default,
     torch.ops.aten.softplus.default,
+    torch.ops.aten.max.default,
 ]
 
 # A SymInt, and any op arg that references one, is an execution-time value. An
