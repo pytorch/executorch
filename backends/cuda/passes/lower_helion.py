@@ -34,6 +34,7 @@ from collections.abc import Callable, Mapping
 from types import ModuleType
 from typing import Any, cast, NamedTuple
 
+import sympy
 import torch
 
 from executorch.backends.cuda.passes import helion_cute
@@ -716,27 +717,37 @@ def _check_index_range(kernel: Any, tensors: Any) -> None:
         measures.append((fake.numel(), "element count"))
     # An unbounded dimension is planned at the example size whatever
     # the index dtype, so it is rejected before the int64 exemption.
+    bounds = []
     for measure, what in measures:
         if isinstance(measure, torch.SymInt):
-            upper = measure.node.shape_env.bound_sympy(measure.node.expr).upper
+            shape_env = measure.node.shape_env
+            if shape_env is None:
+                raise NotImplementedError(
+                    f"Helion lowering cannot bound the {what} without a shape environment"
+                )
+            expr = measure.node.expr
+            if not isinstance(expr, sympy.Expr):
+                raise NotImplementedError(
+                    f"Helion lowering cannot bound the {what}: expected a numeric expression"
+                )
+            upper = shape_env.bound_sympy(expr).upper
             if not upper <= 2**63:
                 raise NotImplementedError(
                     "Helion lowering does not support dynamic shapes "
                     f"whose {what} is unbounded; give every dynamic "
                     "dimension a max="
                 )
+            bounds.append((upper, what))
     if kernel.settings.index_dtype is torch.int64:
         return
-    for measure, what in measures:
-        if isinstance(measure, torch.SymInt):
-            upper = measure.node.shape_env.bound_sympy(measure.node.expr).upper
-            if upper > 2**31 - 1:
-                raise NotImplementedError(
-                    "Helion lowering does not support dynamic shapes "
-                    f"whose {what} exceeds 2**31 - 1 without "
-                    "index_dtype=torch.int64; for bounded ranges that "
-                    "still exceed it, set index_dtype=torch.int64"
-                )
+    for upper, what in bounds:
+        if upper > 2**31 - 1:
+            raise NotImplementedError(
+                "Helion lowering does not support dynamic shapes "
+                f"whose {what} exceeds 2**31 - 1 without "
+                "index_dtype=torch.int64; for bounded ranges that "
+                "still exceed it, set index_dtype=torch.int64"
+            )
 
 
 def _check_outputs_do_not_alias_inputs(traced: GraphModule) -> None:
@@ -929,6 +940,9 @@ def _refresh_node_layout(
     if not ((is_view and replay_views) or downstream):
         return
     try:
+        target = node.target
+        if not callable(target):
+            raise TypeError(f"Expected callable FX target, got {target!r}")
         args = map_arg(node.args, lambda n: n.meta["val"])
         kwargs = map_arg(node.kwargs, lambda n: n.meta["val"])
         with (
@@ -936,7 +950,7 @@ def _refresh_node_layout(
             if shape_env is not None
             else contextlib.nullcontext()
         ):
-            value = node.target(*args, **kwargs)
+            value = target(*args, **kwargs)
     except Exception:
         stale.add(node)
         changed.add(node)
@@ -1239,10 +1253,10 @@ class LowerHelionPass:
 
         def starts_aligned(name: str) -> bool:
             fake = placeholders[name].meta.get("val")
-            return (
-                not isinstance(fake, torch.Tensor)
-                or (fake.storage_offset() * fake.element_size()) % 16 == 0
-            )
+            if not isinstance(fake, torch.Tensor):
+                return True
+            offset = fake.storage_offset()
+            return isinstance(offset, int) and (offset * fake.element_size()) % 16 == 0
 
         aligned_names = frozenset(
             spec.arg.name

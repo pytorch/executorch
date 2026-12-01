@@ -162,6 +162,7 @@ fbcode_target(
     ],
     deps = [
         "//caffe2:torch",
+        "fbsource//third-party/pypi/sympy:sympy",
     ],
 )
 

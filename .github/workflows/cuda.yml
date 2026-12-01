@@ -627,8 +627,8 @@ jobs:
           pip install "helion==1.5.2"
           python -c "import helion._compiler._dynamo.higher_order_ops, helion._compiler._dynamo.variables, helion.runtime.kernel"
 
-          # With Helion installed on this job's runner, the only skip left in
-          # the lowering tests is a missing GPU (the SM80 padded case is
+          # With Helion installed on this job's runner, the only skips left in
+          # the lowering tests are a missing GPU or CUDA toolkit (the SM80 padded case is
           # skipped only under the internal Buck runner), and pytest exits 0
           # on a skip. Run them here, before the long builds, and treat a
           # skip as a failure like the device placement test above.
@@ -642,7 +642,7 @@ jobs:
             exit "${lower_helion_status}"
           fi
           if grep -qE "[0-9]+ skipped" /tmp/lower_helion_test.log; then
-            echo "::error::a Helion lowering test skipped in the CUDA job, which means the CUDA backend or a visible GPU is missing"
+            echo "::error::a Helion lowering test skipped in the CUDA job, which means the CUDA backend, a visible GPU or a CUDA toolkit is missing"
             exit 1
           fi
         fi
@@ -743,6 +743,11 @@ jobs:
           examples/models/muse-glimmer/tests/test_cuda_dflash_packed.py \
           examples/models/muse-glimmer/tests/test_dflash_token_sampler.py \
           examples/models/muse-glimmer/tests/test_checkpoint_context.py
+
+        # The on-device sampler: eager, under torch.compile, and exported and
+        # compiled with AOTInductor under the CUDA backend's compile options.
+        python -m pytest -v -o "addopts=" \
+          examples/models/muse-glimmer/tests/test_sampler.py
 
         # CUDA DFlash executor on a tiny exported target + draft. The native
         # tests skip without the artifact, so fail if any skipped.
