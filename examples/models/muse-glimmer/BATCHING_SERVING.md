@@ -94,6 +94,9 @@ these rows on the host. CUDA keeps both outputs on device and passes them to
 the exported `dflash2_sample_argmax` method. Only the selected token IDs return
 to the host to construct the target verification step. Both backends use greedy
 draft proposals and apply the request's sampling policy during verification.
+CUDA orders the shortlist by descending unary logit and picks its first maximum
+when conditional scores tie. The upstream reference uses an unsorted shortlist,
+so it can propose a different equally scoring token in that case.
 If the selected DFlash2 score row contains a NaN or infinity, both backends
 fail the requests in that execution batch. Other sessions can continue.
 

@@ -14,6 +14,7 @@ import unittest
 import unittest.mock
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 from executorch.examples.models.muse_glimmer.export import common
@@ -98,6 +99,21 @@ class PackedOracleCache:
         return specs
 
 
+def packed_draft_positions(starts, contexts, block):
+    """Build absolute positions and the owner-by-owner order of the packed K/V."""
+    ctx_positions, block_positions, order = [], [], []
+    ctx_offset, block_offset = 0, sum(contexts)
+    for start, count in zip(starts, contexts):
+        end = start + count
+        ctx_positions.extend(range(start, end))
+        block_positions.extend(range(end, end + block))
+        order.extend(range(ctx_offset, ctx_offset + count))
+        order.extend(range(block_offset, block_offset + block))
+        ctx_offset += count
+        block_offset += block
+    return torch.tensor(ctx_positions + block_positions), torch.tensor(order)
+
+
 class PackedDraftMathTest(unittest.TestCase):
     def test_gguf_context_capacity_survives_sequence_export(self):
         from executorch.examples.models.muse_glimmer.loaders.dflash_loader import (
@@ -142,18 +158,10 @@ class PackedDraftMathTest(unittest.TestCase):
             cache.contexts = contexts
             tokens = torch.randint(0, 32, (2, 4))
             hidden = torch.randn(1, sum(contexts), 64, dtype=torch.bfloat16)
-            ctx_pos, block_pos, order = [], [], []
+            pos, order = packed_draft_positions(starts, contexts, 4)
             offset = 0
             expected = []
             for owner, count in enumerate(contexts):
-                ctx_pos.extend(range(starts[owner], starts[owner] + count))
-                block_pos.extend(
-                    range(starts[owner] + count, starts[owner] + count + 4)
-                )
-                order.extend(range(offset, offset + count))
-                order.extend(
-                    range(sum(contexts) + owner * 4, sum(contexts) + (owner + 1) * 4)
-                )
                 with torch.no_grad():
                     emb = target.embed_tokens(tokens[owner : owner + 1]).to(
                         torch.bfloat16
@@ -166,11 +174,8 @@ class PackedDraftMathTest(unittest.TestCase):
                     expected.append(target.lm_head(h).float())
                 offset += count
                 starts[owner] += count
-            pos = torch.tensor(ctx_pos + block_pos)
             with torch.no_grad(), REGISTRY.active(key):
-                actual = combined.draft_forward_packed(
-                    tokens, hidden, pos, torch.tensor(order)
-                )
+                actual = combined.draft_forward_packed(tokens, hidden, pos, order)
             torch.testing.assert_close(
                 actual, torch.cat(expected, dim=1), atol=0.025, rtol=0.025
             )
@@ -178,8 +183,8 @@ class PackedDraftMathTest(unittest.TestCase):
             torch.testing.assert_close(cache.calls[-1][1][:, 0], pos[order])
             self.assertEqual(tuple(actual.shape), (1, 8, target.config.vocab_size))
 
-    def test_dflash2_candidate_scores_match_independent_owners(self):
-        """Check the packed convolution, projection and selector against separate requests."""
+    def test_dflash2_cached_rounds_match_independent_owners(self):
+        """Compare candidate IDs and every conditional score as each owner's history grows."""
         target, original = models()
         config = replace(
             original.config,
@@ -193,36 +198,41 @@ class PackedDraftMathTest(unittest.TestCase):
         target = target.float()
         target.activation_dtype = torch.float32
         draft = DFlashDraftModel(config, max_context_length=64).eval()
-        reference = MuseGlimmerWithDFlash(
-            target, copy.deepcopy(draft), target.config, config
-        )
+        references = [
+            MuseGlimmerWithDFlash(target, copy.deepcopy(draft), target.config, config)
+            for _ in range(2)
+        ]
         enable_dflash_offgraph_kv_cache(draft, 32)
         packed = MuseGlimmerWithDFlash(target, draft, target.config, config)
         key = "packed-dflash2-parity"
-        REGISTRY.install(key, PackedOracleCache([2, 1], 4))
+        cache = PackedOracleCache([3, 1], config.block_size)
+        REGISTRY.install(key, cache)
         self.addCleanup(REGISTRY.uninstall, key)
         tokens = torch.tensor([[11, 0, 0, 0], [22, 0, 0, 0]])
-        hidden = torch.randn(1, 3, 64)
         selector = torch.tensor([1, 2])
-        with torch.no_grad(), REGISTRY.active(key):
-            ids, scores = packed.draft_forward_packed(
-                tokens,
-                hidden,
-                torch.tensor([0, 1, 0, 2, 3, 4, 5, 1, 2, 3, 4]),
-                torch.tensor([0, 1, 3, 4, 5, 6, 2, 7, 8, 9, 10]),
-                selector,
-            )
-            for owner, ctx in enumerate((hidden[:, :2], hidden[:, 2:])):
-                expected_ids, expected_scores = reference.draft_forward(
-                    tokens[owner : owner + 1],
-                    ctx,
-                    torch.tensor([0]),
-                    proposal_rows=selector,
+        starts = [0, 0]
+        for contexts in ([3, 1], [0, 0], [1, 2]):
+            with self.subTest(contexts=contexts), torch.no_grad(), REGISTRY.active(key):
+                cache.contexts = contexts
+                pos, order = packed_draft_positions(starts, contexts, config.block_size)
+                hidden = torch.randn(
+                    1, sum(contexts), config.n_target_layers * config.dim
                 )
-                torch.testing.assert_close(ids[owner : owner + 1], expected_ids)
-                torch.testing.assert_close(
-                    scores[owner : owner + 1], expected_scores, atol=2e-5, rtol=2e-5
+                ids, scores = packed.draft_forward_packed(
+                    tokens, hidden, pos, order, selector
                 )
+                for owner, ctx in enumerate(hidden.split(contexts, dim=1)):
+                    expected_ids, expected_scores = references[owner].draft_forward(
+                        tokens[owner : owner + 1],
+                        ctx,
+                        torch.tensor([starts[owner]]),
+                        proposal_rows=selector,
+                    )
+                    torch.testing.assert_close(ids[owner : owner + 1], expected_ids)
+                    torch.testing.assert_close(
+                        scores[owner : owner + 1], expected_scores, atol=2e-5, rtol=2e-5
+                    )
+                    starts[owner] += contexts[owner]
 
     def test_dflash2_tiled_topk(self):
         """Compare exact winners across tile boundaries and the full-sort fallback."""
@@ -427,6 +437,51 @@ class PackedDraftMathTest(unittest.TestCase):
 
 class PackedDraftCudaTest(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    @torch.no_grad()
+    def test_dflash2_proposal_selection_against_upstream(self):
+        """Check a unique winner and a conditional tie with distinct unary logits."""
+        from executorch.examples.models.muse_glimmer.model.dflash2 import (
+            CandidateSelector,
+        )
+        from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
+            dflash2_sample_argmax,
+            dflash2_top_candidates,
+        )
+        from executorch.examples.models.muse_glimmer.tests import dflash_reference
+
+        config = SimpleNamespace(
+            vocab_size=4, hidden_size=1, selector_rank=1, selector_top_k=3
+        )
+        reference = dflash_reference.CandidateSelector(config).cuda()
+        reference.hidden_projection.weight.fill_(1)
+        reference.predecessor_codebook.weight.fill_(1)
+        reference.successor_codebook.weight[:, 0] = torch.tensor(
+            [0.0, -2.0, -2.0, -3.0], device="cuda"
+        )
+        selector = CandidateSelector(1, 4, 1, 3).cuda()
+        selector.load_state_dict(reference.state_dict())
+
+        logits = torch.arange(4, dtype=torch.float32, device="cuda").expand(2, 1, 4)
+        hidden = torch.tensor([1.0, 1.5], device="cuda").reshape(2, 1, 1)
+        anchors = torch.zeros(2, dtype=torch.long, device="cuda")
+        reference_path, reference_ids, _ = reference.select(
+            hidden, logits, anchors, temperature=0
+        )
+        unary, ids = dflash2_top_candidates(logits, 3)
+        scores = selector(ids, unary, hidden, anchors)
+        path = dflash2_sample_argmax(ids, scores)
+        torch.testing.assert_close(ids.sort().values, reference_ids.sort().values)
+
+        # Tokens 2 and 3 tie for the first owner. Upstream can return either first.
+        tied_row = scores[0, 0, 0]
+        self.assertEqual(ids[0, 0][tied_row == tied_row.max()].tolist(), [3, 2])
+        self.assertIn(reference_path[0].item(), (2, 3))
+        self.assertEqual(path[0].item(), 3)
+        # Token 2 uniquely wins for the second owner, even though token 3 leads on unary score.
+        self.assertEqual(reference_path[1].item(), 2)
+        torch.testing.assert_close(path[1], reference_path[1])
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_dflash2_gpu_sampler_walks_the_chosen_predecessor(self):
         """Check chained argmax, ties and invalid scores against a scalar walk."""
         from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
@@ -463,7 +518,7 @@ class PackedDraftCudaTest(unittest.TestCase):
         """Compare the tiled top-k and every predecessor row to eager on CUDA."""
         from executorch.backends.cuda.triton.kernels.topk import MAX_TOPK_WIDTH
 
-        vocab = MAX_TOPK_WIDTH + 3
+        vocab = 2 * MAX_TOPK_WIDTH + 3
         target, draft = models(
             block=16,
             head_dim=16,
@@ -474,14 +529,14 @@ class PackedDraftCudaTest(unittest.TestCase):
             selector_top_k=4,
         )
         # Separate the unary winners at BF16 precision. Either sign of h[..., 0]
-        # puts a winner in the short tail. The conditional codebooks stay random.
+        # puts winners in both full tiles and the short tail.
         with torch.no_grad():
             target.embed_tokens.weight[::2, 0] = 4
             target.embed_tokens.weight[1::2, 0] = -4
             target.lm_head.weight.zero_()
-            target.lm_head.weight[[1, 2, 3, vocab - 1, 5, 6, 7, vocab - 2], 0] = (
-                torch.tensor([1, 2, 4, 8, -1, -2, -4, -8], dtype=torch.bfloat16)
-            )
+            weights = torch.tensor([1, 2, 4, 8], dtype=torch.bfloat16)
+            target.lm_head.weight[[1, 2, MAX_TOPK_WIDTH + 3, vocab - 1], 0] = weights
+            target.lm_head.weight[[5, 6, MAX_TOPK_WIDTH + 7, vocab - 2], 0] = -weights
         for owners, steps, actual, expected in self._lowered_draft_outputs(
             target, draft
         ):
@@ -492,7 +547,12 @@ class PackedDraftCudaTest(unittest.TestCase):
             # Both terms of a conditional score originate in BF16 and can cancel.
             # One BF16 ULP at 16 covers that cancellation near zero.
             torch.testing.assert_close(scores, expected[1], rtol=0.025, atol=0.125)
-            self.assertTrue((ids[..., 0] >= MAX_TOPK_WIDTH).all())
+            self.assertTrue((ids[..., 0] >= 2 * MAX_TOPK_WIDTH).all())
+            self.assertTrue(
+                (
+                    (ids[..., 1] >= MAX_TOPK_WIDTH) & (ids[..., 1] < 2 * MAX_TOPK_WIDTH)
+                ).all()
+            )
             if steps > 1:
                 self.assertFalse(torch.allclose(scores[:, 1:, 0], scores[:, 1:, 1]))
 
