@@ -60,13 +60,11 @@ class CudaKVPool final {
     std::vector<int64_t> sizes;
   };
 
-  // `allow_in_place_growth` false keeps the copying growth on any device.
   CudaKVPool(
       std::vector<Layer> layers,
       std::vector<SideBuffer> side_buffers,
       ::executorch::backends::aoti::slim::c10::ScalarType storage_dtype,
-      int64_t initial_rows,
-      bool allow_in_place_growth = true);
+      int64_t initial_rows);
 
   CudaKVPool(const CudaKVPool&) = delete;
   CudaKVPool& operator=(const CudaKVPool&) = delete;
@@ -136,10 +134,17 @@ class CudaKVPool final {
   int64_t growth_count() const {
     return growth_count_;
   }
+  // Programs on the pool that currently replay a captured CUDA graph.
+  int64_t captured_graphs() const;
   // Whether growth maps more of a reservation instead of moving the storage.
-  // Decided by the first prepare().
+  // Decided by the first prepare(): in place where the device supports it,
+  // unless disallowed or the reservation or mapping fails.
   bool grows_in_place() const {
     return in_place_;
+  }
+  // Read by the first allocation; an allocated pool keeps how it grows.
+  void set_in_place_growth(bool allowed) {
+    allow_in_place_growth_ = allowed;
   }
 
  private:
@@ -178,6 +183,8 @@ class CudaKVPool final {
   void release(void* ptr, cudaStream_t stream);
   void discard(const Layer& layer, Allocation& allocation, cudaStream_t stream);
   runtime::Error allocate_initial(int64_t required_rows, cudaStream_t stream);
+  runtime::Error
+  allocate_layers(int64_t required_rows, size_t granule, cudaStream_t stream);
   runtime::Error allocate_side_buffers(cudaStream_t stream);
   runtime::Error grow(int64_t new_rows, int64_t live_rows, cudaStream_t stream);
   runtime::Error grow_in_place(int64_t new_rows);
@@ -195,7 +202,7 @@ class CudaKVPool final {
   ::executorch::backends::aoti::slim::c10::ScalarType storage_dtype_;
   int64_t initial_rows_;
   int64_t max_rows_{0};
-  bool allow_in_place_growth_;
+  bool allow_in_place_growth_{true};
   bool in_place_{false};
 
   int device_{0};

@@ -24,6 +24,7 @@ using ::executorch::extension::llm::read_cache_geometry;
 using ::executorch::extension::llm::read_logits_to_keep_mode;
 using ::executorch::extension::llm::read_max_context_length;
 using ::executorch::extension::llm::read_max_seq_len;
+using ::executorch::extension::llm::read_offgraph_kv_dtype;
 using ::executorch::extension::llm::read_vocab_size;
 using ::executorch::runtime::Error;
 
@@ -83,6 +84,11 @@ TEST_P(ModelMetadataTest, ReadsPythonExportedConstants) {
   const auto logits_to_keep_mode = read_logits_to_keep_mode(*module);
   ASSERT_TRUE(logits_to_keep_mode.ok());
   EXPECT_EQ(*logits_to_keep_mode, GetParam().expected_mode);
+
+  // Bits4x2, over a BFloat16 default.
+  const auto offgraph_kv_dtype = read_offgraph_kv_dtype(*module, 15);
+  ASSERT_TRUE(offgraph_kv_dtype.ok());
+  EXPECT_EQ(*offgraph_kv_dtype, 20);
 }
 
 TEST(ModelMetadataTest, RejectsNonPositiveSizes) {
@@ -124,6 +130,10 @@ TEST(ModelMetadataTest, RejectsMissingRequiredFields) {
   EXPECT_FALSE(read_activation_dtype(*module).ok());
   EXPECT_FALSE(read_logits_to_keep_mode(*module).ok());
   EXPECT_FALSE(read_cache_geometry(*module).ok());
+  // Optional: absent means the caller's default.
+  const auto offgraph_kv_dtype = read_offgraph_kv_dtype(*module, 15);
+  ASSERT_TRUE(offgraph_kv_dtype.ok());
+  EXPECT_EQ(*offgraph_kv_dtype, 15);
 }
 
 TEST(ModelMetadataTest, RejectsMalformedCacheGeometry) {

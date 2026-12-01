@@ -192,3 +192,17 @@ TEST_F(CudaBackendExecuteTest, ReplayReturnsBeforeItsGraphFinishes) {
 }
 
 } // namespace
+
+TEST_F(CudaBackendExecuteTest, OffGraphKVInPlaceGrowthOptionIsABoolean) {
+  BackendOptionContext context;
+  BackendOptions<1> not_bool;
+  ASSERT_EQ(not_bool.set_option("offgraph_kv_in_place_growth", 1), Error::Ok);
+  EXPECT_EQ(
+      backend_->set_option(context, not_bool.view()), Error::InvalidArgument);
+  for (const bool allowed : {false, true}) {
+    BackendOptions<1> options;
+    ASSERT_EQ(
+        options.set_option("offgraph_kv_in_place_growth", allowed), Error::Ok);
+    EXPECT_EQ(backend_->set_option(context, options.view()), Error::Ok);
+  }
+}
