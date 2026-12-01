@@ -41,6 +41,9 @@ these fixtures; backend cache and primitive suites cover window semantics and TF
 
 ## CUDA off-graph batching
 
+The Buck target `cuda_dflash_native_test` exports a fixture on each GPU worker
+and runs the matching GoogleTest suite. A skipped native case fails the target.
+
 The CUDA CI job exports the original tiny fixture and a DFlash2 fixture with
 the same synthetic Q4_K/Q6_K GGUF used by the MLX tests. From the checkout:
 

@@ -7,7 +7,6 @@ load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 
 oncall("executorch")
 
-# The native PTE tests run with their matching CUDA fixture exports in CMake CI.
 fbcode_target(
     _kind = cpp_unittest,
     name = "cuda_dflash_executor_test",
@@ -19,6 +18,40 @@ fbcode_target(
     ),
     deps = ["//executorch/examples/models/muse-glimmer/runtime:cuda_dflash_executor"],
     external_deps = [("cuda", None, "cuda-lazy"), "nlohmann_json"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_binary,
+    name = "cuda_dflash_native_runner",
+    srcs = ["cuda_dflash_native_test.cpp"],
+    keep_gpu_sections = True,
+    # The exported AOTI libraries resolve their shims from this executable.
+    linker_flags = ["--export-dynamic"],
+    visibility = [":cuda_dflash_native_test"],
+    deps = [
+        "//executorch/examples/models/muse-glimmer/runtime:cuda_dflash_executor",
+        "//executorch/extension/cuda:caller_stream",
+        "//executorch/extension/llm/runner:stats",
+        "//executorch/extension/tensor:tensor",
+        "//executorch/kernels/portable:generated_lib",
+        "//executorch/runtime/platform:platform",
+        "//executorch/test/utils:utils",
+    ],
+    external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+fbcode_target(
+    _kind = python_unittest_remote_gpu,
+    name = "cuda_dflash_native_test",
+    srcs = ["run_cuda_dflash_native.py"],
+    env = {
+        "ET_MUSE_DFLASH_EXPORTER": "$(location :export_cuda_dflash_tiny)",
+        "ET_MUSE_DFLASH_NATIVE_RUNNER": "$(location :cuda_dflash_native_runner)",
+    },
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        subplatform = "A100",
+    ),
 )
 
 fbcode_target(

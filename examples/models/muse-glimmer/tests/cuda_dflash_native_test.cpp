@@ -6,6 +6,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 #include <cuda_runtime.h>
+#include <executorch/examples/models/muse-glimmer/runtime/backend_factory.h>
 #include <executorch/examples/models/muse-glimmer/runtime/cuda_dflash_executor.h>
 #include <executorch/extension/cuda/caller_stream.h>
 #include <executorch/extension/llm/runner/model_metadata.h>
