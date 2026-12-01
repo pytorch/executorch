@@ -18,6 +18,7 @@ from executorch.backends.native.test.samples import (
     gelu,
     global_max,
     linear,
+    log10,
     moe,
     pad_pool,
 )
@@ -58,5 +59,6 @@ def ops() -> dict[str, Op]:
         "sdpa": Op(attention.sdpa_cases, dtypes=("f32",)),
         "sdpa_grouped": Op(attention.sdpa_grouped_cases, dtypes=("f32", "f16")),
         "rms_norm": Op(core_ops.rms_norm_cases, dtypes=("f32",)),
+        "log10": Op(log10.cases, dtypes=("f32",)),
         "global_max": Op(global_max.cases),
     }

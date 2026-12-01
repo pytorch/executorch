@@ -869,6 +869,8 @@ void GraphBuilder::lower(const Node& node) {
     lower_layer_norm(node);
   } else if (key == "aten.constant_pad_nd.default") {
     lower_constant_pad(node);
+  } else if (key == "aten.log10.default") {
+    lower_log10(node);
   } else if (key == "aten.log.default") {
     lower_unary(node, ggml_log);
   } else if (key == "aten.exp.default") {

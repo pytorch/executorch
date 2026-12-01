@@ -56,6 +56,7 @@ _SUPPORTED_NON_CORE_OPS = [
     # Attention over a runtime-owned KV cache; engines bind the cache at load.
     torch.ops.kvcache.update_and_attend.default,
     torch.ops.aten.softplus.default,
+    torch.ops.aten.log10.default,
     torch.ops.aten.max.default,
 ]
 
