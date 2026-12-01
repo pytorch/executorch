@@ -16,8 +16,6 @@
 #                     --pack-staging <path>
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PACK_DIR="$(cd "$SCRIPT_DIR/../../cmsis_pack" && pwd)"
 
 # ---------------------------------------------------------------------------
 # Parse arguments
@@ -87,20 +85,6 @@ for d in core executor kernel platform backend; do
 done
 strip_non_essential "${PACK_SRC}/src/runtime"
 
-# Apply pack-local patch to runtime/platform/default/minimal.cpp.
-# Marks each et_pal_* fallback ET_WEAK on its definition; required for
-# GCC 13/14/15 and armclang 6.24 (see the patch header for details).
-# Using `patch` rather than overlaying a full pristine copy makes the
-# delta self-documenting and surfaces conflicts loudly if upstream
-# minimal.cpp changes.
-MINIMAL_PATCH="${PACK_DIR}/contributions/runtime/platform/default/minimal.cpp.patch"
-if [[ ! -f "$MINIMAL_PATCH" ]]; then
-    echo "ERROR: minimal.cpp.patch not found at $MINIMAL_PATCH" >&2
-    exit 1
-fi
-patch --quiet --strip=1 --directory="${PACK_SRC}/src" \
-      --input="$MINIMAL_PATCH"
-
 cp -r "${PACK_SRC}/src/runtime" "${PACK_SRC}/include/executorch/"
 
 echo "  Copying kernel sources..."
@@ -111,6 +95,7 @@ for d in portable quantized prim_ops; do
     fi
 done
 strip_non_essential "${PACK_SRC}/src/kernels"
+
 cp -r "${PACK_SRC}/src/kernels" "${PACK_SRC}/include/executorch/"
 
 echo "  Copying extension sources..."

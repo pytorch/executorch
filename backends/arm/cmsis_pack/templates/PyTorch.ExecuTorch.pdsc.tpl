@@ -13,13 +13,17 @@
   <name>ExecuTorch</name>
   <description overview="Documentation/README.md">ExecuTorch: PyTorch Edge Runtime for on-device AI inference on Arm Cortex-M processors.</description>
   
-  <!-- Release tags carry a leading 'v'; without it this path 404s. -->
   <url>https://github.com/pytorch/executorch/releases/download/v%{RELEASE_VERSION}%/</url>
   <license>LICENSE</license>
+  <licenseSets>
+    <licenseSet id="all" default="true" gating="false">
+      <license name="LICENSE" title="BSD 3-Clause (ExecuTorch)" spdx="BSD-3-Clause"/>
+    </licenseSet>
+  </licenseSets>
   <repository type="git">https://github.com/pytorch/executorch.git</repository>
-  
+
   <releases>
-    <release version="%{RELEASE_VERSION}%" date="%{RELEASE_DATE}%">
+    <release version="%{RELEASE_VERSION}%" date="%{RELEASE_DATE}%"%{RELEASE_ATTRS}%>
       ExecuTorch %{RELEASE_VERSION}% - PyTorch Edge Runtime
       - Portable operators for Cortex-M
       - Ethos-U NPU backend support
@@ -43,7 +47,7 @@
   <conditions>
     <!-- Toolchain conditions -->
     <condition id="Cortex-M">
-      <description>Cortex-M processor</description>
+      <description>Cortex-M / STAR-MC processor</description>
       <accept Dcore="Cortex-M0"/>
       <accept Dcore="Cortex-M0+"/>
       <accept Dcore="Cortex-M3"/>
@@ -51,8 +55,12 @@
       <accept Dcore="Cortex-M7"/>
       <accept Dcore="Cortex-M23"/>
       <accept Dcore="Cortex-M33"/>
+      <accept Dcore="Cortex-M35P"/>
+      <accept Dcore="Cortex-M52"/>
       <accept Dcore="Cortex-M55"/>
       <accept Dcore="Cortex-M85"/>
+      <accept Dcore="Star-MC1"/>
+      <accept Dcore="Star-MC3"/>
     </condition>
 
     <condition id="GCC">
@@ -119,11 +127,6 @@
       <files>
 %{RUNTIME_FILES}%
         <file category="include" name="include/"/>
-        <!-- AC6 sysroot has no <sys/types.h>; runtime/platform/compiler.h
-             includes it unconditionally on non-MSVC. The shim under
-             armclang_shims/sys/types.h forwards to #include_next on
-             GCC/CLANG (which both ship the real header) and supplies
-             ssize_t directly under AC6. -->
         <file category="include" name="armclang_shims/" condition="AC6"/>
       </files>
     </component>
@@ -151,12 +154,6 @@
     </component>
 
     <!-- ==================== Kernel Registration ==================== -->
-    <!-- 
-      This component provides unified kernel registration for all operators.
-      Each operator registration is guarded by #ifdef RTE_ML_EXECUTORCH_OP_<NAME>,
-      which is defined by the corresponding operator component.
-      This allows selective registration based on which operators are selected.
-    -->
     <component Cclass="Machine Learning" Cgroup="ExecuTorch" Csub="Kernel Registration" Cversion="%{RELEASE_VERSION}%" condition="Kernel Utils">
       <description>ExecuTorch Kernel Registration - Registers all selected operators</description>
       <RTE_Components_h>
@@ -174,20 +171,13 @@
 %{QUANTIZED_OPERATOR_COMPONENTS}%
 
     <!-- ==================== Cortex-M Operators ==================== -->
-    <!-- Each per-op component ships its own op_*.cpp from the Cortex-M
-         backend ops/ tree. The ones that route through CMSIS-NN add a
-         <require condition="CMSIS-NN"/> on top of "Kernel Utils" via
-         their generated condition; quantize/dequantize/softmax are
-         pure-CPU and require only "Kernel Utils". -->
 %{CORTEX_M_OPERATOR_COMPONENTS}%
 
     <!-- ==================== Backends ==================== -->
 
     <!-- Ethos-U Backend (core driver, bare-metal) -->
-    <!-- Ships only EthosUBackend_CoreDriver.cpp. The Linux driver variant is
-         intentionally not exposed in this pack and may be added later. -->
     <component Cclass="Machine Learning" Cgroup="ExecuTorch" Csub="Backend EthosU" Cversion="%{RELEASE_VERSION}%" condition="Ethos-U">
-      <description>ExecuTorch Ethos-U NPU Backend - Cortex-M host (bare-metal). Hardware acceleration for Ethos-U55/U65</description>
+      <description>ExecuTorch Ethos-U NPU Backend - Cortex-M host (bare-metal). Hardware acceleration for Ethos-U55/U65/U85</description>
       <RTE_Components_h>
         #define RTE_ML_EXECUTORCH_BACKEND_ETHOS_U     /* ExecuTorch Ethos-U Backend (Cortex-M host) */
       </RTE_Components_h>
