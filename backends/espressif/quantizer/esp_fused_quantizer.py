@@ -137,7 +137,9 @@ def _annotate_bias(node: torch.fx.Node) -> None:
     )
 
 
-class _AvgPoolQuantizer(OpQuantizer):
+class _SharedQparamsQuantizer(OpQuantizer):
+    """Use the same observer for a unary operator's input and output."""
+
     def annotate_node(self, node: torch.fx.Node) -> None:
         super().annotate_node(node)
         annotate_output_qspec(node, SharedQuantizationSpec((node.args[0], node)))
@@ -264,18 +266,27 @@ class _EspFusedQuantizer(FusedQuantQuantizer):
                 _ConvolutionQuantizer(
                     weighted_config=weighted_config, grouped_transposed_config=config
                 ),
-                _AvgPoolQuantizer(
+                _SharedQparamsQuantizer(
                     torch.ops.aten.avg_pool2d.default,
                     torch.ops.fused_quant.avg_pool2d.default,
                     config,
                     node_filter=lambda node: get_arg(node, "divisor_override") is None,
                 ),
-                *get_core_aten_quantizers(config, weighted_config),
-                OpQuantizer(
+                _SharedQparamsQuantizer(
                     torch.ops.aten.constant_pad_nd.default,
                     torch.ops.fused_quant.constant_pad_nd.default,
-                    QuantizationConfig(None, None, None, None),
+                    config,
+                    node_filter=lambda node: (
+                        node.meta["val"].dim() == 4
+                        and len(get_arg(node, "pad")) <= 4
+                        and all(
+                            type(size) is int and size >= 0
+                            for size in get_arg(node, "pad")
+                        )
+                        and get_arg(node, "value") == 0
+                    ),
                 ),
+                *get_core_aten_quantizers(config, weighted_config),
             ]
         )
 
@@ -328,32 +339,6 @@ class _EspFusedQuantizer(FusedQuantQuantizer):
                 producer_annotation.output_qspec = None
                 activation_annotation.input_qspec_map[producer] = None
         _share_softmax_qparams(model, existing_annotations)
-        for node in model.graph.find_nodes(
-            op="call_function", target=torch.ops.aten.constant_pad_nd.default
-        ):
-            pad = get_arg(node, "pad")
-            if (
-                node in existing_annotations
-                or Q_ANNOTATION_KEY not in node.meta
-                or len(node.users) != 1
-                or node.meta["val"].dim() != 4
-                or len(pad) > 4
-                or any(type(size) is not int or size < 0 for size in pad)
-                or get_arg(node, "value") != 0
-            ):
-                continue
-            consumer = next(iter(node.users))
-            if consumer in existing_annotations:
-                continue
-            annotation = consumer.meta.get(Q_ANNOTATION_KEY)
-            if annotation is None:
-                continue
-            qspec = annotation.input_qspec_map.get(node)
-            if not isinstance(qspec, (QuantizationSpec, FixedQParamsQuantizationSpec)):
-                continue
-            # Keep observing the padded values, using the consumer's existing spec.
-            annotate_output_qspec(node, qspec)
-            annotation.input_qspec_map[node] = SharedQuantizationSpec(node)
         return model
 
 

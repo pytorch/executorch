@@ -125,8 +125,8 @@ test_cases = {
             "aten::constant_pad_nd": 5,
         },
         quantization_ops={
-            "quantized_decomposed::quantize_per_tensor": 2,
-            "quantized_decomposed::dequantize_per_tensor": 2,
+            "quantized_decomposed::quantize_per_tensor": 1,
+            "quantized_decomposed::dequantize_per_tensor": 1,
         },
         layout_ops={"aten::view_copy": 2, "aten::permute_copy": 1},
     ),

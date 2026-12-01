@@ -4,12 +4,9 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-import copy
-
 import pytest
 import torch
 from executorch.backends.espressif.passes import EspPassManager
-from executorch.backends.espressif.quantizer import get_esp_fused_quant_quantizer
 from executorch.backends.espressif.test.tester import EspTestCase, EspTester
 from executorch.backends.test.program_builder import ProgramBuilder
 from executorch.backends.transforms.fused_quant.graph_utils import (
@@ -79,9 +76,7 @@ test_cases = {
     "channels_last": EspTestCase(
         EspPadBetweenConvolutions(), (torch.linspace(-2, 3, 280).reshape(2, 4, 5, 7),)
     ),
-    "output_users_fallback": EspTestCase(
-        EspPadWithOutputUsers(supported=False), (_INPUT,)
-    ),
+    "output_users": EspTestCase(EspPadWithOutputUsers(), (_INPUT,)),
     "crop_fallback": EspTestCase(EspPad((-1, 2, 0, 1), supported=False), (_INPUT,)),
     "fill_fallback": EspTestCase(EspPad(value=1.25, supported=False), (_INPUT,)),
     "channel_pad_fallback": EspTestCase(
@@ -122,42 +117,24 @@ def test_implementation_pad(pad_case, pytestconfig):
     )
 
 
-def test_pad_reuses_consumer_calibration():
+def test_pad_shares_input_output_qparams():
     model = EspPad((2, 3, 1, 4))
     calibration = [(_INPUT,), (_INPUT * 0.3,)]
-    quantizer = get_esp_fused_quant_quantizer()
-    quantizer.quantizers = [
-        q
-        for q in quantizer.child_quantizers
-        if torch.ops.aten.constant_pad_nd.default not in q.preserved_ops()
-    ]
-    before = (
-        EspTester(copy.deepcopy(model), (_INPUT,), calibration)
-        .export_fused_quant(quantizer)
-        .to_edge()
-        .get_artifact()
-        .exported_program()
-    )
-    after = (
-        EspTester(copy.deepcopy(model), (_INPUT,), calibration)
+    program = (
+        EspTester(model, (_INPUT,), calibration)
         .export_fused_quant()
         .to_edge()
         .get_artifact()
         .exported_program()
     )
-    (old_consumer,) = before.graph.find_nodes(
-        op="call_function", target=exir_ops.edge.fused_quant.relu.default
+    (pad,) = program.graph.find_nodes(op="call_function", target=_FQ_PAD)
+    input_params = get_qparams_from_node(pad, "inp")
+    output_params = get_qparams_from_node(pad, "out")
+    assert input_params is not None and output_params is not None
+    assert get_scale(program, input_params) == get_scale(program, output_params)
+    assert get_zero_point(program, input_params) == get_zero_point(
+        program, output_params
     )
-    (pad,) = after.graph.find_nodes(op="call_function", target=_FQ_PAD)
-    old_params = get_qparams_from_node(old_consumer, "inp")
-    new_params = get_qparams_from_node(pad, "out")
-    assert get_scale(before, old_params) == get_scale(after, new_params)
-    assert get_zero_point(before, old_params) == get_zero_point(after, new_params)
-    assert get_qparams_from_node(pad, "inp") is None
-    for inputs in [*calibration, (_INPUT - 1,)]:
-        torch.testing.assert_close(
-            before.module()(*inputs), after.module()(*inputs), atol=0, rtol=0
-        )
 
 
 @pytest.mark.parametrize(
