@@ -1112,8 +1112,12 @@ def _launch_pow2_kernel(
     # Hopper/Blackwell: TMA materially improves the long-context global
     # causal path. Sliding-window attention keeps the existing kernel, as do
     # pre-SM90 GPUs. The same TMA kernel is safe for short chunks and avoids a
-    # host sync on the device-resident kv_len scalar.
-    tma_config = _tma_prefill_config(D, L_q)
+    # host sync on the device-resident kv_len scalar. A symbolic L_q picks the
+    # path and tile at its traced size, as autotuning does: comparing it would
+    # guard and pin the method's exported range.
+    from executorch.backends.cuda.autotune.launch_params import _size_hint
+
+    q_rows = _size_hint(L_q)
     if (
         HAS_KV_LEN
         and mask_is_causal
@@ -1121,10 +1125,10 @@ def _launch_pow2_kernel(
         and query.stride(-1) == 1
         and key.stride(-1) == 1
         and value.stride(-1) == 1
-        and tma_config is not None
-        and L_kv >= _TMA_PREFILL_LKV_THRESHOLD
-        and L_q > 4
         and _cuda_compile_target_is_sm90_or_newer()
+        and q_rows > 4
+        and (tma_config := _tma_prefill_config(D, q_rows)) is not None
+        and L_kv >= _TMA_PREFILL_LKV_THRESHOLD
     ):
         block_m, block_n, tma_num_stages, tma_num_warps = tma_config
         wrap_triton(_sdpa_prefill_tma_kernel)[(triton.cdiv(L_q, block_m), B * H_q)](
