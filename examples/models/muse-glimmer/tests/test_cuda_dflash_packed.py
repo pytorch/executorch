@@ -13,6 +13,7 @@ import tempfile
 import unittest
 import unittest.mock
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -26,6 +27,7 @@ from executorch.examples.models.muse_glimmer.export.export_solo import step_forw
 from executorch.examples.models.muse_glimmer.model.dflash_model import (
     DFlashConfig,
     DFlashDraftModel,
+    DFlashPackedExportModel,
     MuseGlimmerWithDFlash,
 )
 from executorch.examples.models.muse_glimmer.model.model import MuseGlimmerModel
@@ -244,8 +246,11 @@ class PackedDraftMathTest(unittest.TestCase):
             # Unique scores identify the exact tokens, including a winner in the tail.
             logits = torch.randperm(vocab).float()[None, None]
             logits[..., -1] = vocab
-            result = dflash2_top_candidates(logits, k)
-            torch.testing.assert_close(result, torch.topk(logits, k))
+            values, ids = dflash2_top_candidates(logits, k)
+            order = values.argsort(dim=-1, descending=True)
+            expected = torch.topk(logits, k)
+            torch.testing.assert_close(values.gather(-1, order), expected.values)
+            torch.testing.assert_close(ids.gather(-1, order), expected.indices)
         logits = torch.full((2, 4099), -float("inf"))
         _, ids = dflash2_top_candidates(logits, 16)
         for row in ids:
@@ -437,9 +442,15 @@ class PackedDraftMathTest(unittest.TestCase):
 
 class PackedDraftCudaTest(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    @unittest.skipIf(
+        torch.version.hip is not None, "Checks the pinned NVIDIA CUDA order"
+    )
     @torch.no_grad()
     def test_dflash2_proposal_selection_against_upstream(self):
         """Check a unique winner and a conditional tie with distinct unary logits."""
+        from executorch.backends.cuda.triton.replacement_pass import (
+            ReplaceEdgeOpWithTritonOpPass,
+        )
         from executorch.examples.models.muse_glimmer.model.dflash2 import (
             CandidateSelector,
         )
@@ -448,38 +459,65 @@ class PackedDraftCudaTest(unittest.TestCase):
             dflash2_top_candidates,
         )
         from executorch.examples.models.muse_glimmer.tests import dflash_reference
+        from executorch.exir import EdgeCompileConfig, to_edge
 
-        config = SimpleNamespace(
-            vocab_size=4, hidden_size=1, selector_rank=1, selector_top_k=3
-        )
-        reference = dflash_reference.CandidateSelector(config).cuda()
-        reference.hidden_projection.weight.fill_(1)
-        reference.predecessor_codebook.weight.fill_(1)
-        reference.successor_codebook.weight[:, 0] = torch.tensor(
-            [0.0, -2.0, -2.0, -3.0], device="cuda"
-        )
-        selector = CandidateSelector(1, 4, 1, 3).cuda()
-        selector.load_state_dict(reference.state_dict())
+        class CudaSelector(CandidateSelector):
+            def forward(self, hidden, logits, anchors):
+                unary, ids = dflash2_top_candidates(logits, self.top_k)
+                scores = super().forward(ids, unary, hidden, anchors)
+                return ids, scores, dflash2_sample_argmax(ids, scores)
 
-        logits = torch.arange(4, dtype=torch.float32, device="cuda").expand(2, 1, 4)
-        hidden = torch.tensor([1.0, 1.5], device="cuda").reshape(2, 1, 1)
-        anchors = torch.zeros(2, dtype=torch.long, device="cuda")
-        reference_path, reference_ids, _ = reference.select(
-            hidden, logits, anchors, temperature=0
-        )
-        unary, ids = dflash2_top_candidates(logits, 3)
-        scores = selector(ids, unary, hidden, anchors)
-        path = dflash2_sample_argmax(ids, scores)
-        torch.testing.assert_close(ids.sort().values, reference_ids.sort().values)
+        for vocab, k in ((4, 3), (4099, 16), (202048, 16), (202048, 128)):
+            with self.subTest(vocab=vocab, k=k):
+                config = SimpleNamespace(
+                    vocab_size=vocab, hidden_size=1, selector_rank=1, selector_top_k=k
+                )
+                reference = dflash_reference.CandidateSelector(config).cuda()
+                middle, last = vocab // 2, vocab - 1
+                reference.hidden_projection.weight.fill_(1)
+                reference.predecessor_codebook.weight.fill_(1)
+                reference.predecessor_codebook.weight[middle, 0] = 0
+                reference.successor_codebook.weight.fill_(-4)
+                reference.successor_codebook.weight[[1, middle, last], 0] = (
+                    torch.tensor([-2.0, -2.0, -3.0], device="cuda")
+                )
+                selector = CudaSelector(1, vocab, 1, k).cuda()
+                selector.load_state_dict(reference.state_dict())
 
-        # Tokens 2 and 3 tie for the first owner. Upstream can return either first.
-        tied_row = scores[0, 0, 0]
-        self.assertEqual(ids[0, 0][tied_row == tied_row.max()].tolist(), [3, 2])
-        self.assertIn(reference_path[0].item(), (2, 3))
-        self.assertEqual(path[0].item(), 3)
-        # Token 2 uniquely wins for the second owner, even though token 3 leads on unary score.
-        self.assertEqual(reference_path[1].item(), 2)
-        torch.testing.assert_close(path[1], reference_path[1])
+                logits = torch.full((2, 2, vocab), -8.0, device="cuda")
+                if vocab > 4:
+                    # The second row cuts through signed zeros. The last three
+                    # tokens are strict winners even in a tail shorter than k.
+                    logits[:, 1, ::2] = -0.0
+                    logits[:, 1, 1::2] = 0.0
+                    logits[..., -3:-1] = torch.tensor([0.25, 0.5], device="cuda")
+                logits[..., [0, 1, middle, last]] = torch.arange(
+                    4, dtype=torch.float32, device="cuda"
+                )
+                hidden = (
+                    torch.tensor([1.0, 1.5], device="cuda")
+                    .reshape(2, 1, 1)
+                    .expand(2, 2, 1)
+                )
+                anchors = torch.zeros(2, dtype=torch.long, device="cuda")
+                args = (hidden, logits, anchors)
+                reference_path, reference_ids, _ = reference.select(
+                    *args, temperature=0
+                )
+                edge = to_edge(
+                    torch.export.export(selector, args),
+                    compile_config=EdgeCompileConfig(_check_ir_validity=False),
+                ).exported_program()
+                ReplaceEdgeOpWithTritonOpPass()(edge.graph_module)
+                ids, scores, path = edge.module()(*args)
+                torch.testing.assert_close(ids, reference_ids)
+                # Owner zero has a genuine conditional tie on the first step.
+                tied_row = scores[0, 0, 0]
+                self.assertEqual(
+                    set(ids[0, 0][tied_row == tied_row.max()].tolist()), {middle, last}
+                )
+                self.assertEqual(reference_path[1, 0].item(), middle)  # unique winner
+                torch.testing.assert_close(path, reference_path)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_dflash2_gpu_sampler_walks_the_chosen_predecessor(self):
@@ -547,11 +585,9 @@ class PackedDraftCudaTest(unittest.TestCase):
             # Both terms of a conditional score originate in BF16 and can cancel.
             # One BF16 ULP at 16 covers that cancellation near zero.
             torch.testing.assert_close(scores, expected[1], rtol=0.025, atol=0.125)
-            self.assertTrue((ids[..., 0] >= 2 * MAX_TOPK_WIDTH).all())
+            self.assertTrue((ids >= 2 * MAX_TOPK_WIDTH).any(dim=-1).all())
             self.assertTrue(
-                (
-                    (ids[..., 1] >= MAX_TOPK_WIDTH) & (ids[..., 1] < 2 * MAX_TOPK_WIDTH)
-                ).all()
+                ((ids >= MAX_TOPK_WIDTH) & (ids < 2 * MAX_TOPK_WIDTH)).any(dim=-1).all()
             )
             if steps > 1:
                 self.assertFalse(torch.allclose(scores[:, 1:, 0], scores[:, 1:, 1]))
@@ -607,8 +643,8 @@ class PackedDraftCudaTest(unittest.TestCase):
         # The lowered graph is intentionally mutable, so use CUDA's rewrite
         # rather than the upstream functional-ATen export verifier.
         _move_graph_nodes_to_device(lowered.graph_module, torch.device("cuda"))
-        oracle = MuseGlimmerWithDFlash(
-            target, draft, target.config, draft.config
+        oracle = DFlashPackedExportModel(
+            target, draft, top_candidates=partial(torch.topk, sorted=False)
         ).cuda()
         key = "tiny-lowered-model"
         for counts, steps in (
@@ -658,7 +694,7 @@ class PackedDraftCudaTest(unittest.TestCase):
             REGISTRY.install(key, PackedOracleCache(counts, 16))
             try:
                 with torch.no_grad(), REGISTRY.active(key):
-                    expected = oracle.draft_forward_packed(*args)
+                    expected = oracle(*args)
                     actual = module(*args)
             finally:
                 REGISTRY.uninstall(key)

@@ -490,27 +490,42 @@ def _dflash2_sample_argmax_fake(ids, scores):
 
 
 def dflash2_top_candidates(logits, k):
-    """Compute vocabulary-wide top-k with CUDA's single-block top-k kernels."""
+    """Preserve PyTorch CUDA's unsorted float32 top-k order for the conditional walk."""
     tile = MAX_TOPK_WIDTH
     vocab = logits.shape[-1]
     if vocab <= tile:
-        return torch.topk(logits, k, dim=-1)
+        return torch.topk(logits, k, dim=-1, sorted=False)
     chunks, tail = divmod(vocab, tile)
     if chunks * k + min(tail, k) > tile:
-        values, ids = torch.sort(logits, dim=-1, descending=True, stable=True)
-        return values[..., :k].contiguous(), ids[..., :k].contiguous()
+        # The finalists exceed the single-block limit. Stable sorting CUDA's
+        # float radix ranks keeps the lowest token IDs at a tied cutoff.
+        bits = logits.contiguous().view(torch.int32)
+        ranks = bits ^ ((bits >> 31) & 0x7FFFFFFF)
+        ranks = torch.where(logits.isnan(), 0x7FFFFFFF, ranks)
+        ranks, ids = torch.sort(ranks, dim=-1, descending=True, stable=True)
+        ranks, ids = ranks[..., :k], ids[..., :k]
+        gather_order = ids + (ranks == ranks[..., -1:]).long() * vocab
+        ids = ids.gather(-1, torch.argsort(gather_order, dim=-1, stable=True))
+        return logits.gather(-1, ids), ids
 
-    # A global winner is in its own tile's top k. Rank the real tail separately
-    # so even tied minima cannot select an index beyond the vocabulary.
+    # Each full tile keeps strict winners in token order, then cutoff ties in
+    # token order. The merge can therefore perform the same gather globally.
     boundary = chunks * tile
-    values, ids = torch.topk(logits[..., :boundary].unflatten(-1, (chunks, tile)), k)
+    values, ids = torch.topk(
+        logits[..., :boundary].unflatten(-1, (chunks, tile)), k, sorted=False
+    )
     offsets = torch.arange(chunks, device=logits.device)[:, None] * tile
     values, ids = values.flatten(-2), (ids + offsets).flatten(-2)
     if tail:
-        last, local = torch.topk(logits[..., boundary:], min(k, tail))
+        last = logits[..., boundary:]
+        if tail > k:
+            last, local = torch.topk(last, k, sorted=False)
+        else:
+            # Every tail element reaches the merge in its original order.
+            local = torch.arange(tail, device=logits.device).expand_as(last)
         values = torch.cat((values, last), dim=-1)
         ids = torch.cat((ids, local + boundary), dim=-1)
-    unary, selected = torch.topk(values, k)
+    unary, selected = torch.topk(values, k, sorted=False)
     return unary, ids.gather(-1, selected)
 
 
