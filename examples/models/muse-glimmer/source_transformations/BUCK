@@ -14,3 +14,23 @@ fbcode_target(
         "//caffe2:torch",
     ],
 )
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "cuda",
+    srcs = ["cuda.py"],
+    _is_external_target = True,
+    base_module = "executorch.examples.models.muse_glimmer.source_transformations",
+    visibility = ["//executorch/examples/models/muse-glimmer/..."],
+    deps = [
+        ":sampler",
+        "//caffe2:torch",
+        "//executorch/backends/cuda:triton_kernels",
+        "//executorch/examples/models/muse-glimmer/model:dflash_model",
+        "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
+        "//executorch/extension/llm/cache:cache",
+        "//executorch/extension/llm/export:model_metadata",
+        "//executorch/extension/llm/modules:turboquant",
+        "fbsource//third-party/pypi/triton:triton",
+    ],
+)
