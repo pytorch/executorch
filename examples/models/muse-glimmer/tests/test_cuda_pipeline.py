@@ -96,6 +96,7 @@ class TestMutableBufferMetadataTest(unittest.TestCase):
         self.assertEqual(1, manifest["version"])
         self.assertEqual(TINY_CONFIG.max_seq_len, manifest["maximum_capacity"])
         self.assertEqual(8, manifest["max_write"])
+        self.assertEqual("bf16", manifest["kv_dtype"])
         self.assertEqual(TINY_CONFIG.n_layers, len(manifest["layers"]))
         self.assertFalse(
             any(hasattr(layer.self_attn, "kv_cache") for layer in model.layers)
@@ -103,6 +104,10 @@ class TestMutableBufferMetadataTest(unittest.TestCase):
         self.assertEqual(
             {"flat", "ring"}, {layer["policy"] for layer in manifest["layers"]}
         )
+        nvfp4 = json.loads(
+            enable_offgraph_kv_cache(build_random_tiny_model(), 8, "nvfp4")
+        )
+        self.assertEqual("nvfp4", nvfp4["kv_dtype"])
 
     def test_offgraph_geometry_matches_the_model_layers(self):
         model = build_random_tiny_model()

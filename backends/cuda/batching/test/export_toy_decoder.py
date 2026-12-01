@@ -6,7 +6,7 @@
 
 """Export the toy decoder the CudaExecutor GPU test runs.
 
-Writes two artifacts, each ``model.pte`` and ``aoti_cuda_blob.ptd`` -- a
+Writes several artifacts, each ``model.pte`` and ``aoti_cuda_blob.ptd`` -- a
 two-layer decoder (one full-history layer, one sliding-window layer) exported
 as the static ``forward_{N}`` methods and the dynamic ``forward_others``
 CudaExecutor drives, lowered in the cell layout:
@@ -21,6 +21,10 @@ CudaExecutor drives, lowered in the cell layout:
 - ``mg_widths/``: Muse Glimmer's method set: forward_{1,2,4,...,64}, and
   forward_others from 64 tokens selecting at least five rows, over longer
   prompts, so steps of every width up to 65 can be formed.
+- ``nvfp4/``: forward_{1,4} and forward_others over [4, 32] tokens with NVFP4
+  K/V storage, which the program publishes (get_offgraph_kv_dtype), at head
+  dim 32, the least NVFP4 packs. Its eager continuation passes K/V through
+  NVFP4, as the cache stores them.
 
 Each has ``expected.txt``: one ``prompt;continuation`` line per prompt, the
 greedy continuation computed eagerly with the neutral reference cache.
@@ -57,8 +61,12 @@ NEW_TOKENS = 6
 
 
 class ToyDecoder(nn.Module):
-    def __init__(self) -> None:
+    def __init__(self, head_dim: int = HEAD_DIM) -> None:
         super().__init__()
+        self.head_dim = head_dim
+        # Applied to K and V before the cache, for an eager reference of a
+        # quantizing cache.
+        self.kv_roundtrip = None
         generator = torch.Generator().manual_seed(0)
         self.embed = nn.Embedding(VOCAB, DIM)
         self.q = nn.ModuleList()
@@ -66,10 +74,10 @@ class ToyDecoder(nn.Module):
         self.v = nn.ModuleList()
         self.o = nn.ModuleList()
         for _ in WINDOWS:
-            self.q.append(nn.Linear(DIM, N_HEADS * HEAD_DIM, bias=False))
-            self.k.append(nn.Linear(DIM, N_KV_HEADS * HEAD_DIM, bias=False))
-            self.v.append(nn.Linear(DIM, N_KV_HEADS * HEAD_DIM, bias=False))
-            self.o.append(nn.Linear(N_HEADS * HEAD_DIM, DIM, bias=False))
+            self.q.append(nn.Linear(DIM, N_HEADS * head_dim, bias=False))
+            self.k.append(nn.Linear(DIM, N_KV_HEADS * head_dim, bias=False))
+            self.v.append(nn.Linear(DIM, N_KV_HEADS * head_dim, bias=False))
+            self.o.append(nn.Linear(N_HEADS * head_dim, DIM, bias=False))
         self.head = nn.Linear(DIM, VOCAB, bias=False)
         with torch.no_grad():
             self.embed.weight.zero_()
@@ -87,21 +95,25 @@ class ToyDecoder(nn.Module):
         length = tokens.shape[1]
         position = input_pos.reshape(-1, 1)
         for layer in range(len(WINDOWS)):
-            q = self.q[layer](x).view(1, length, N_HEADS, HEAD_DIM).transpose(1, 2)
-            k = self.k[layer](x).view(1, length, N_KV_HEADS, HEAD_DIM).transpose(1, 2)
-            v = self.v[layer](x).view(1, length, N_KV_HEADS, HEAD_DIM).transpose(1, 2)
+            d = self.head_dim
+            q = self.q[layer](x).view(1, length, N_HEADS, d).transpose(1, 2)
+            k = self.k[layer](x).view(1, length, N_KV_HEADS, d).transpose(1, 2)
+            v = self.v[layer](x).view(1, length, N_KV_HEADS, d).transpose(1, 2)
+            if self.kv_roundtrip is not None:
+                k, v = self.kv_roundtrip(k), self.kv_roundtrip(v)
             y = torch.ops.kvcache.update_and_attend(
-                q, k, v, position, layer, HEAD_DIM**-0.5, q.dtype
+                q, k, v, position, layer, d**-0.5, q.dtype
             )
             x = x + self.o[layer](y.transpose(1, 2).reshape(1, length, -1))
         return self.head(x[:, logits_to_keep, :])[0].float()
 
 
-def _manifest(max_step: int, max_cells: int) -> str:
+def _manifest(max_step: int, max_cells: int, kv_dtype: str) -> str:
     return json.dumps(
         {
             "version": 1,
             "layout": "cell",
+            "kv_dtype": kv_dtype,
             "maximum_capacity": max_cells,
             "max_cells": max_cells,
             "max_write": max_step,
@@ -111,6 +123,29 @@ def _manifest(max_step: int, max_cells: int) -> str:
             ],
         }
     )
+
+
+def _nvfp4_roundtrip(t: torch.Tensor) -> torch.Tensor:
+    """BHSD K or V as NVFP4 storage holds it: stored and decoded on the GPU."""
+    from executorch.backends.cuda.triton.kernels.nvfp4_kv import (
+        nvfp4_kv_dequantize_reference,
+        nvfp4_kv_packed_dim,
+        nvfp4_kv_store,
+    )
+
+    _, heads, length, dim = t.shape
+    x = t.to("cuda", torch.bfloat16)
+    rows = [
+        torch.zeros(
+            1, length, heads, nvfp4_kv_packed_dim(dim), device="cuda", dtype=torch.uint8
+        )
+        for _ in range(2)
+    ]
+    nvfp4_kv_store(x, x, torch.arange(length, device="cuda"), *rows)
+    held = nvfp4_kv_dequantize_reference(
+        rows[0][..., : dim // 2], rows[0][..., dim // 2 :]
+    )
+    return held.transpose(1, 2).to(t)
 
 
 def _greedy(model: ToyDecoder, prompt, new_tokens: int = NEW_TOKENS) -> list:
@@ -125,7 +160,7 @@ def _greedy(model: ToyDecoder, prompt, new_tokens: int = NEW_TOKENS) -> list:
         CacheConfig(
             n_layers=len(WINDOWS),
             n_kv_heads=N_KV_HEADS,
-            head_dim=HEAD_DIM,
+            head_dim=model.head_dim,
             capacity=MAX_CONTEXT,
             layers=tuple(
                 LayerPolicy.ring(w) if w else LayerPolicy.flat() for w in WINDOWS
@@ -172,6 +207,7 @@ ARTIFACTS = {
             for i, n in enumerate((1, 3, 7, 12, 20, 28, 40, 50))
         ),
     },
+    "nvfp4": {"static": (1, 4), "min_rows": 1, "kv_dtype": "nvfp4", "head_dim": 32},
 }
 
 
@@ -184,6 +220,8 @@ def export(
     max_cells: int = MAX_CELLS,
     prompts=PROMPTS,
     new_tokens: int = NEW_TOKENS,
+    kv_dtype: str = "bf16",
+    head_dim: int = HEAD_DIM,
 ) -> None:
     import torch._inductor.config as inductor_config
     from executorch.backends.cuda.cuda_backend import CudaBackend
@@ -210,14 +248,18 @@ def export(
         write_logits_to_keep_mode,
         write_max_context_len,
         write_max_seq_len,
+        write_offgraph_kv_dtype,
         write_vocab_size,
     )
     from torch.export import Dim
 
     inductor_config.aot_inductor.precompile_headers = False
     torch.manual_seed(0)
-    model = ToyDecoder().eval()
+    model = ToyDecoder(head_dim).eval()
+    if kv_dtype == "nvfp4":
+        model.kv_roundtrip = _nvfp4_roundtrip
     expected = [_greedy(model, prompt, new_tokens) for prompt in prompts]
+    model.kv_roundtrip = None
 
     model = model.to(dtype=torch.bfloat16)
     long = {"dtype": torch.long}
@@ -268,7 +310,8 @@ def export(
                 CudaBackend.generate_method_name_compile_spec(name),
                 CompileSpec("low_memory_mode", b"ON"),
                 CompileSpec(
-                    OFFGRAPH_KV_COMPILE_SPEC, _manifest(max_step, max_cells).encode()
+                    OFFGRAPH_KV_COMPILE_SPEC,
+                    _manifest(max_step, max_cells, kv_dtype).encode(),
                 ),
                 CompileSpec(OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC, b"1:0"),
             ]
@@ -280,8 +323,9 @@ def export(
         **write_vocab_size(VOCAB),
         **write_logits_to_keep_mode("selected"),
         **write_cache_geometry(
-            [N_KV_HEADS] * len(WINDOWS), [HEAD_DIM] * len(WINDOWS), list(WINDOWS)
+            [N_KV_HEADS] * len(WINDOWS), [head_dim] * len(WINDOWS), list(WINDOWS)
         ),
+        **write_offgraph_kv_dtype(kv_dtype),
         "get_offgraph_kv_max_cells": max_cells,
     }
     if min_rows > 1:
@@ -339,6 +383,8 @@ def main() -> None:
             artifact.get("max_cells", MAX_CELLS),
             artifact.get("prompts", PROMPTS),
             artifact.get("new_tokens", NEW_TOKENS),
+            artifact.get("kv_dtype", "bf16"),
+            artifact.get("head_dim", HEAD_DIM),
         )
 
 
