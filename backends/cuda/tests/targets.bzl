@@ -501,13 +501,16 @@ def define_common_targets(is_fbcode = False):
         name = "test_int8_quantized_gemm",
         srcs = [
             "test_int8_dispatch.py",
+            "test_int8_large_quantized_gemm.py",
             "test_int8_quantized_gemm.py",
         ],
         visibility = [
             "//executorch/...",
         ],
         deps = [
+            ":nvfp4_test_utils",
             "//caffe2:torch",
+            "//executorch/backends/cuda:autotune",
             "//executorch/backends/cuda:quantize_op_dispatch",
             "//executorch/backends/cuda:triton_kernels",
             "//pytorch/ao:torchao",

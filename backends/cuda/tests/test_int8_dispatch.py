@@ -7,11 +7,13 @@
 """Tests for IntxUnpackedToInt8Tensor F.linear dispatch via int8_dispatch.
 
 After importing int8_dispatch, F.linear with a weight-only INT8
-IntxUnpackedToInt8Tensor routes decode-sized M to
-``triton::int8_quantized_gemm_m{M}`` and everything else (prefill, unbounded
-dynamic M, unsupported inputs, CPU eager) to inline dequant + F.linear, never an
-error. Other IntxUnpackedToInt8Tensor configurations keep their own dequantize.
-The kernels themselves are covered by test_int8_quantized_gemm.py.
+IntxUnpackedToInt8Tensor routes M <= 128 to the smallest covering
+``triton::int8_quantized_gemm_m{M}`` bucket (a dynamic M past 4 rows only on
+weights large enough for the fixed tiles) and everything else (prefill,
+unbounded dynamic M, unsupported inputs, CPU eager) to inline dequant +
+F.linear, never an error. Other IntxUnpackedToInt8Tensor configurations keep their own dequantize.
+The kernels themselves are covered by test_int8_quantized_gemm.py (M <= 4)
+and test_int8_large_quantized_gemm.py (8-128).
 
     python -m pytest backends/cuda/tests/test_int8_dispatch.py -v
 """
@@ -21,6 +23,7 @@ import unittest
 from unittest import mock
 
 import executorch.backends.cuda.quantize_op_dispatch.int8_dispatch  # noqa: F401
+import executorch.backends.cuda.triton.kernels.int8_quantized_gemm as kernels
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -140,7 +143,7 @@ class _Linear(nn.Module):
 
 
 class TestDecodeDispatch(unittest.TestCase):
-    """CUDA export: decode-sized M captures the INT8 bucket op."""
+    """CUDA export: M <= 128 captures the smallest covering INT8 bucket op."""
 
     def setUp(self):
         _require_cuda(self)
@@ -188,13 +191,71 @@ class TestDecodeDispatch(unittest.TestCase):
             {"triton.int8_quantized_gemm_m3.default"},
         )
 
+    def test_rows_up_to_128_use_the_smallest_covering_tile_bucket(self):
+        # K = 256 is one super-block: one stage and split, a cheap autotune.
+        t, ref_w = _make_int8_tensor(256, 256, device="cuda")
+        module = _Linear(t)
+        for m, bucket in ((5, 8), (8, 8), (9, 16), (33, 64), (64, 64), (65, 128)):
+            x = torch.randn(m, 256, dtype=torch.bfloat16, device="cuda")
+            self.assertEqual(
+                self._bucket_ops(module, x),
+                {f"triton.int8_quantized_gemm_m{bucket}.default"},
+                m,
+            )
+            with torch.no_grad():
+                out = module(x)
+            self.assertLess(_rel(out, F.linear(x, ref_w)), 0.01, m)
+        x8 = torch.randn(8, 256, dtype=torch.bfloat16, device="cuda")
+        # The fixed tiles of a dynamic M would lose to dequant on this weight.
+        no_min_weight = ((32, 0), (64, 0), (128, 0))
+        with mock.patch.object(kernels, "_DYNAMIC_M_MIN_WEIGHT", no_min_weight):
+            for dynamic_m, bucket in (((5, 8), 8), ((5, 64), 64), ((1, 128), 128)):
+                self.assertEqual(
+                    self._bucket_ops(module, x8, dynamic_m),
+                    {f"triton.int8_quantized_gemm_m{bucket}.default"},
+                    dynamic_m,
+                )
+
+    def test_dynamic_m_on_a_small_weight_uses_dequant(self):
+        t, _ = _make_int8_tensor(256, 256, device="cuda")
+        module = _Linear(t)
+        x8 = torch.randn(8, 256, dtype=torch.bfloat16, device="cuda")
+        # Each bucket's threshold sits just above or at this 65536-element weight.
+        for thresholds, expected in (
+            (((32, 65537), (64, 0), (128, 0)), {(5, 32): False, (5, 64): True}),
+            (((32, 0), (64, 65537), (128, 0)), {(5, 32): True, (5, 64): False}),
+            (((32, 0), (64, 0), (128, 65536)), {(5, 64): True, (5, 128): True}),
+            (((32, 0), (64, 0), (128, 65537)), {(5, 64): True, (5, 128): False}),
+        ):
+            with mock.patch.object(kernels, "_DYNAMIC_M_MIN_WEIGHT", thresholds):
+                for dynamic_m, tiles in expected.items():
+                    with self.subTest(thresholds=thresholds, dynamic_m=dynamic_m):
+                        self.assertEqual(
+                            bool(self._bucket_ops(module, x8, dynamic_m)), tiles
+                        )
+        # Static M and the DP4A buckets ignore the threshold.
+        big = ((32, 1 << 40), (64, 1 << 40), (128, 1 << 40))
+        with mock.patch.object(kernels, "_DYNAMIC_M_MIN_WEIGHT", big):
+            self.assertEqual(
+                self._bucket_ops(module, x8),
+                {"triton.int8_quantized_gemm_m8.default"},
+            )
+            self.assertEqual(
+                self._bucket_ops(module, x8[:4], (2, 4)),
+                {"triton.int8_quantized_gemm_m4.default"},
+            )
+
+    def test_dynamic_m_thresholds_cover_every_tile_bucket(self):
+        bounds = [rows for rows, _ in kernels._DYNAMIC_M_MIN_WEIGHT]
+        self.assertEqual(bounds, sorted(bounds))
+        self.assertGreaterEqual(bounds[-1], kernels._LARGE_BUCKETS[-1])
+
     def test_prefill_and_unbounded_dynamic_m_use_dequant(self):
         t, _ = _make_int8_tensor(256, 512, device="cuda")
         module = _Linear(t)
-        x8 = torch.randn(8, 512, dtype=torch.bfloat16, device="cuda")
-        self.assertFalse(self._bucket_ops(module, x8))
-        self.assertFalse(self._bucket_ops(module, x8, (5, 64)))
-        self.assertFalse(self._bucket_ops(module, x8, (1, 64)))
+        x129 = torch.randn(129, 512, dtype=torch.bfloat16, device="cuda")
+        self.assertFalse(self._bucket_ops(module, x129))
+        self.assertFalse(self._bucket_ops(module, x129, (5, 512)))
 
 
 class TestFallbacks(unittest.TestCase):
@@ -231,9 +292,11 @@ class TestFallbacks(unittest.TestCase):
         t, ref_w = _make_int8_tensor(64, 512, group_size=16, device="cuda")
         self._check(t, ref_w, torch.randn(2, 512, dtype=torch.bfloat16, device="cuda"))
 
-    def test_more_than_four_rows(self):
+    def test_more_than_128_rows(self):
         t, ref_w = _make_int8_tensor(64, 512, device="cuda")
-        self._check(t, ref_w, torch.randn(5, 512, dtype=torch.bfloat16, device="cuda"))
+        self._check(
+            t, ref_w, torch.randn(129, 512, dtype=torch.bfloat16, device="cuda")
+        )
 
 
 if __name__ == "__main__":

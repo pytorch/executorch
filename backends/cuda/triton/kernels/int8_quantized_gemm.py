@@ -5,19 +5,29 @@
 # LICENSE file in the root directory of this source tree.
 # Optimized by KernelAgent-Oink(https://github.com/meta-pytorch/KernelAgent)
 
-"""Decode-sized (M <= 4) W8A8 GEMM for natural-order INT8 weights.
+"""INT8 GEMM for M <= 128 on natural-order INT8 weights.
 
 The weight contract is qdata [N, K] INT8 and scale/zero [N, K/group_size]
-BF16/INT8, with ``w = (qdata - zero) * scale``. Activations are quantized to
-signed INT8 in natural-order K32 blocks. Each lane owns one K32 block and each
-warp owns one output n. Signed weight bytes are biased to unsigned for the
-shared U8xS8 DP4A helper, then corrected in FP32 by ``(zero + 128) * x_sum``.
-The output is BF16; split-K partials and all kernel accumulators are FP32.
+BF16/INT8, with ``w = (qdata - zero) * scale``.
 
-Each M bucket has an independent autotuner over the generic row-blocked kernel,
-its explicit row count, and the next larger explicit count where one exists.
-Dynamic M dispatches explicit variants to exactly the active row count, and
-every load/store is row masked.
+Buckets 1-4 use W8A8 DP4A. Activations are quantized to signed INT8 in
+natural-order K32 blocks. Each lane owns one K32 block and each warp owns one
+output n. Signed weight bytes are biased to unsigned for the shared U8xS8 DP4A
+helper, then corrected in FP32 by ``(zero + 128) * x_sum``. Each of these
+buckets has an independent autotuner over the generic row-blocked kernel, its
+explicit row count, and the next larger explicit count where one exists.
+Dynamic M dispatches explicit variants to exactly the active row count.
+
+Buckets 8-128 use W8A16 tensor-core tiles: each K256 weight tile is dequantized
+to BF16 (bit-identical to the dequant fallback's weight) and multiplied by the
+BF16 activation, so a large weight such as an lm_head is read once per row
+block (twice on the 65-128 tile) instead of being materialized in BF16. A static M autotunes generic
+BLOCK_M/BLOCK_N/warp/stage tiles with M in the key; a dynamic M launches one
+fixed tile per row range (``_DYNAMIC_M_TILES``), on weights large enough for
+them to beat dequant + matmul (``dynamic_m_prefers_dequant``).
+
+Every load/store is row masked. The output is BF16; split-K partials and all
+kernel accumulators are FP32.
 """
 
 from typing import Optional
@@ -28,6 +38,7 @@ import triton.language as tl
 from executorch.backends.cuda.autotune.launch_params import autotune_launch_param
 from executorch.backends.cuda.triton.kernels.quantized_gemm_family import (
     _compile_every_candidate_at_once,
+    launch_dynamic_m_tiles,
     launch_split_k_gemm,
     QuantizedGemmFamily,
 )
@@ -46,13 +57,41 @@ from executorch.backends.cuda.triton.kernels.quantized_gemm_utils import (
     prune_by_main_loop_trips,
     quantize_activations_q8,
     SPLIT_K_CANDIDATES,
+    tile_autotune_configs,
 )
 
 _GROUP_SIZE = 32
 _SUPER_BLOCK = 256
 _TL_GROUP_SIZE = tl.constexpr(32)
+_TL_SUPER_BLOCK = tl.constexpr(256)
 
-SUPPORTED_BUCKETS = (1, 2, 3, 4)
+_SMALL_BUCKETS = (1, 2, 3, 4)
+# Each row block dequantizes the whole weight again: past 128 rows the dequant
+# fallback's dense matmul wins (A100, 202048 x 6656 lm_head: 3.7 ms against
+# 5.2 ms at 128 rows, 7.6 against 5.8 at 256, 15.6 against 8.6 at 512).
+_LARGE_BUCKETS = (8, 16, 32, 64, 128)
+SUPPORTED_BUCKETS = (*_SMALL_BUCKETS, *_LARGE_BUCKETS)
+# A dynamic M is tuned at its one example size, and a tile tuned for 5 rows
+# rereads the weight per row block at 64 rows (about 8x slower on an lm_head).
+# A dynamic M therefore launches one fixed tile per row range instead, and only
+# the one holding M does any work: (rows, BLOCK_M, BLOCK_N, num_warps, stages),
+# picked from A100 and RTX 5090 sweeps of a 202048 x 6656 lm_head. The range
+# past 64 rows spans two row blocks. launch_dynamic_m_tiles picks split-K from
+# the SM count, as a split timed at the example size misses at other row
+# counts; the other tile families still tune a dynamic M at its example size
+# and could adopt it.
+_DYNAMIC_M_TILES = (
+    (8, 8, 32, 4, 3),
+    (16, 16, 64, 4, 3),
+    (32, 32, 64, 4, 2),
+    (64, 64, 128, 4, 2),
+    (128, 64, 128, 4, 2),
+)
+# Below these N * K, dequant + matmul beats the fixed tiles of a dynamic M up
+# to the bucket's rows on A100 or RTX 5090 (CUDA-graph replays, N 1024-32768,
+# K 1024-13312): a small weight's BF16 copy stays in L2, and past 32 rows the
+# tiles reread the weight per row block.
+_DYNAMIC_M_MIN_WEIGHT = ((32, 1 << 23), (64, 1 << 25), (128, 1 << 28))
 
 
 @triton.jit
@@ -1079,6 +1118,102 @@ def _int8_w8a8_dp4a_exact_rows(
         )
 
 
+@triton.jit
+def _int8_w8a16_tile_kernel(
+    x,
+    qdata,
+    scale,
+    zero,
+    out,
+    M,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    stride_xm: tl.constexpr,
+    stride_xk: tl.constexpr,
+    stride_qn: tl.constexpr,
+    stride_qk: tl.constexpr,
+    stride_sn: tl.constexpr,
+    stride_sk: tl.constexpr,
+    stride_zn: tl.constexpr,
+    stride_zk: tl.constexpr,
+    stride_os: tl.constexpr,
+    stride_om: tl.constexpr,
+    stride_on: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    MIN_M: tl.constexpr,
+    MAX_M: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    PIPELINE_STAGES: tl.constexpr,
+):
+    """W8A16 K256 tiles: each weight is dequantized to BF16 exactly as the
+    dequant fallback does, then multiplied on tensor cores with FP32
+    accumulation. Row blocks at or above runtime M, and every block when M is
+    outside (MIN_M, MAX_M], exit without reading the weight."""
+    pid_n = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    split_id = tl.program_id(2)
+    if M <= MIN_M or M > MAX_M or pid_m * BLOCK_M >= M:
+        return
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    n_mask = offs_n < N
+    m_mask = offs_m < M
+    offs_k = tl.arange(0, 256)
+    offs_group = tl.arange(0, 256 // _TL_GROUP_SIZE)
+    tile_qdata = qdata + (pid_n * BLOCK_N).to(tl.int64) * stride_qn
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+    num_super_blocks: tl.constexpr = K // _TL_SUPER_BLOCK
+    super_blocks_per_split: tl.constexpr = tl.cdiv(num_super_blocks, SPLIT_K)
+    first_super = split_id * super_blocks_per_split
+    last_super = tl.minimum(first_super + super_blocks_per_split, num_super_blocks)
+    for super_block in tl.range(first_super, last_super, num_stages=PIPELINE_STAGES):
+        q = tl.load(
+            tile_qdata
+            + tl.arange(0, BLOCK_N)[:, None] * stride_qn
+            + (super_block * 256 + offs_k[None, :]) * stride_qk,
+            mask=n_mask[:, None],
+            other=0,
+        )
+        group = (super_block * 256 + offs_group * _TL_GROUP_SIZE) // GROUP_SIZE
+        weight_scale = tl.load(
+            scale + offs_n[:, None] * stride_sn + group[None, :] * stride_sk,
+            mask=n_mask[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        weight_zero = tl.load(
+            zero + offs_n[:, None] * stride_zn + group[None, :] * stride_zk,
+            mask=n_mask[:, None],
+            other=0,
+        ).to(tl.float32)
+        weight = (
+            tl.reshape(q, (BLOCK_N, 256 // _TL_GROUP_SIZE, _TL_GROUP_SIZE)).to(
+                tl.float32
+            )
+            - weight_zero[:, :, None]
+        ) * weight_scale[:, :, None]
+        weight = tl.reshape(weight, (BLOCK_N, 256)).to(tl.bfloat16)
+        activation = tl.load(
+            x
+            + offs_m[:, None] * stride_xm
+            + (super_block * 256 + offs_k[None, :]) * stride_xk,
+            mask=m_mask[:, None],
+            other=0.0,
+        )
+        acc += tl.dot(activation, tl.trans(weight), out_dtype=tl.float32)
+
+    tl.store(
+        out
+        + split_id * stride_os
+        + offs_m[:, None] * stride_om
+        + offs_n[None, :] * stride_on,
+        acc.to(tl.float32) if SPLIT_K > 1 else acc.to(tl.bfloat16),
+        mask=m_mask[:, None] & n_mask[None, :],
+    )
+
+
 def _main_loop_trips(args) -> int:
     """Main-loop trips at 32 K32 groups per trip for one split."""
     groups_per_split = triton.cdiv(int(args["K"]) // _GROUP_SIZE, int(args["SPLIT_K"]))
@@ -1087,12 +1222,22 @@ def _main_loop_trips(args) -> int:
 
 def int8_autotune_configs(bucket: int) -> list[triton.Config]:
     """Generic, bucket-row, and deduplicated next-bucket implementations."""
-    rows = sorted({bucket, min(bucket + 1, max(SUPPORTED_BUCKETS))})
+    rows = sorted({bucket, min(bucket + 1, max(_SMALL_BUCKETS))})
     return autotune_configs([{"ROWS": 0}] + [{"ROWS": row} for row in rows])
 
 
 def _prune(configs, named_args, **kwargs):
     return prune_by_main_loop_trips(_main_loop_trips, configs, named_args, **kwargs)
+
+
+def _tile_main_loop_trips(args) -> int:
+    return max(1, triton.cdiv(int(args["K"]) // _SUPER_BLOCK, int(args["SPLIT_K"])))
+
+
+def _prune_tiles(configs, named_args, **kwargs):
+    return prune_by_main_loop_trips(
+        _tile_main_loop_trips, configs, named_args, **kwargs
+    )
 
 
 _BUCKET_KERNELS = {
@@ -1102,8 +1247,19 @@ _BUCKET_KERNELS = {
         prune_configs_by={"early_config_prune": _prune},
         do_bench=autotune_do_bench,
     )(_int8_w8a8_bucket_kernel)
-    for bucket in SUPPORTED_BUCKETS
+    for bucket in _SMALL_BUCKETS
 }
+_BUCKET_KERNELS.update(
+    {
+        bucket: triton.autotune(
+            configs=tile_autotune_configs(bucket),
+            key=["M", "N", "K", "SPLIT_K"],
+            prune_configs_by={"early_config_prune": _prune_tiles},
+            do_bench=autotune_do_bench,
+        )(_int8_w8a16_tile_kernel)
+        for bucket in _LARGE_BUCKETS
+    }
+)
 
 
 def _unsupported_reason(
@@ -1174,7 +1330,7 @@ def _unsupported_reason(
     return None
 
 
-def _launch(
+def _launch_w8a8(
     bucket: int,
     x: torch.Tensor,
     qdata: torch.Tensor,
@@ -1246,6 +1402,120 @@ def _launch_rows(
     )
 
 
+def _w8a16_shape_args(x, qdata, scale, zero) -> tuple:
+    return (
+        x.shape[0],
+        qdata.shape[0],
+        x.shape[1],
+        x.stride(0),
+        x.stride(1),
+        qdata.stride(0),
+        qdata.stride(1),
+        scale.stride(0),
+        scale.stride(1),
+        zero.stride(0),
+        zero.stride(1),
+    )
+
+
+@autotune_launch_param(
+    "split_k",
+    SPLIT_K_CANDIDATES,
+    candidate_prepass=_compile_every_candidate_at_once,
+)
+def _launch_w8a16(
+    bucket: int,
+    x: torch.Tensor,
+    qdata: torch.Tensor,
+    scale: torch.Tensor,
+    zero: torch.Tensor,
+    group_size: int,
+    *,
+    split_k: int,
+    config: Optional[triton.Config] = None,
+) -> torch.Tensor:
+    M, K = x.shape
+    N = qdata.shape[0]
+    check_split_k(split_k, int(K), _SUPER_BLOCK)
+    if config is None:
+        kernel = _BUCKET_KERNELS[bucket]
+        launch_options = {}
+    else:
+        kernel = _int8_w8a16_tile_kernel
+        launch_options = {
+            **config.kwargs,
+            "num_warps": config.num_warps,
+            "num_stages": config.num_stages,
+        }
+    return launch_split_k_gemm(
+        kernel,
+        bucket=bucket,
+        m=M,
+        n=N,
+        device=x.device,
+        split_k=split_k,
+        block_m=min(bucket, 32),
+        inputs=(x, qdata, scale, zero),
+        shape_args=_w8a16_shape_args(x, qdata, scale, zero),
+        GROUP_SIZE=group_size,
+        MIN_M=0,
+        MAX_M=bucket,
+        **launch_options,
+    )
+
+
+def _launch_w8a16_dynamic(
+    bucket: int,
+    x: torch.Tensor,
+    qdata: torch.Tensor,
+    scale: torch.Tensor,
+    zero: torch.Tensor,
+    group_size: int,
+) -> torch.Tensor:
+    M, K = x.shape
+    return launch_dynamic_m_tiles(
+        _int8_w8a16_tile_kernel,
+        _DYNAMIC_M_TILES,
+        bucket=bucket,
+        m=M,
+        n=qdata.shape[0],
+        k_split_units=K // _SUPER_BLOCK,
+        device=x.device,
+        block_m=min(bucket, 32),
+        inputs=(x, qdata, scale, zero),
+        shape_args=_w8a16_shape_args(x, qdata, scale, zero),
+        GROUP_SIZE=group_size,
+    )
+
+
+def _launch(
+    bucket: int,
+    x: torch.Tensor,
+    qdata: torch.Tensor,
+    scale: torch.Tensor,
+    zero: torch.Tensor,
+    group_size: int,
+    **launch_params,
+) -> torch.Tensor:
+    if bucket in _SMALL_BUCKETS:
+        launch = _launch_w8a8
+    elif isinstance(x.shape[0], int):
+        launch = _launch_w8a16
+    else:
+        launch = _launch_w8a16_dynamic
+    return launch(bucket, x, qdata, scale, zero, group_size, **launch_params)
+
+
+def dynamic_m_prefers_dequant(bucket: int, x: torch.Tensor, qdata, *_) -> bool:
+    """Whether a dynamic M served by ``bucket``'s fixed tiles is faster
+    through dequant + matmul (see ``_DYNAMIC_M_MIN_WEIGHT``)."""
+    if bucket in _SMALL_BUCKETS or isinstance(x.shape[0], int):
+        return False
+    return qdata.numel() < next(
+        w for rows, w in _DYNAMIC_M_MIN_WEIGHT if bucket <= rows
+    )
+
+
 def _prototype(
     x: torch.Tensor,
     qdata: torch.Tensor,
@@ -1264,7 +1534,7 @@ def _fake(bucket: int, x: torch.Tensor, qdata: torch.Tensor, *args) -> torch.Ten
 
 INT8_QUANTIZED_GEMM = QuantizedGemmFamily(
     "int8_quantized_gemm",
-    (1, 2, 3, 4),
+    SUPPORTED_BUCKETS,
     _prototype,
     _launch,
     _fake,
@@ -1272,4 +1542,9 @@ INT8_QUANTIZED_GEMM = QuantizedGemmFamily(
 )
 
 
-__all__ = ["INT8_QUANTIZED_GEMM", "SUPPORTED_BUCKETS", "int8_autotune_configs"]
+__all__ = [
+    "INT8_QUANTIZED_GEMM",
+    "SUPPORTED_BUCKETS",
+    "dynamic_m_prefers_dequant",
+    "int8_autotune_configs",
+]
