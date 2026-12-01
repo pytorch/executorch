@@ -90,6 +90,11 @@ def eq(a: _SymScalar, b: _SymScalar) -> bool:
     return a == b
 
 
+@bind_pattern_to_op(executorch_prims_lib, "ne.Scalar(Scalar a, Scalar b) -> bool")
+def ne(a: _SymScalar, b: _SymScalar) -> bool:
+    return a != b
+
+
 @bind_pattern_to_op(executorch_prims_lib, "mod.Scalar(SymInt a, SymInt b) -> SymInt")
 def mod(a: SymInt, b: SymInt) -> SymInt:
     return SymInt(int(a) % int(b))
@@ -134,6 +139,16 @@ def sym_not(a: _SymScalar) -> bool:
     return not a  # pyre-ignore
 
 
+@bind_pattern_to_op(executorch_prims_lib, "sym_and.Scalar(Scalar a, Scalar b) -> bool")
+def sym_and(a: _SymScalar, b: _SymScalar) -> bool:
+    return a & b  # pyre-ignore
+
+
+@bind_pattern_to_op(executorch_prims_lib, "sym_or.Scalar(Scalar a, Scalar b) -> bool")
+def sym_or(a: _SymScalar, b: _SymScalar) -> bool:
+    return a | b  # pyre-ignore
+
+
 @bind_pattern_to_op(
     executorch_prims_lib, "sym_ite.Scalar(Scalar b, Scalar t, Scalar f) -> Scalar"
 )
@@ -151,6 +166,9 @@ _PYTHON_SYM_OPS_TO_EXECUTORCH_SYM_OPS: Dict[Any, OpOverload] = {
     operator.floordiv: ops.backend.executorch_prim.floordiv.Scalar,
     operator.truediv: ops.backend.executorch_prim.truediv.Scalar,
     operator.eq: ops.backend.executorch_prim.eq.Scalar,
+    operator.ne: ops.backend.executorch_prim.ne.Scalar,
+    operator.and_: ops.backend.executorch_prim.sym_and.Scalar,
+    operator.or_: ops.backend.executorch_prim.sym_or.Scalar,
     operator.gt: ops.backend.executorch_prim.gt.Scalar,
     operator.lt: ops.backend.executorch_prim.lt.Scalar,
     operator.ge: ops.backend.executorch_prim.ge.Scalar,

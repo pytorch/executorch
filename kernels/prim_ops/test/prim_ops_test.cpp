@@ -45,6 +45,9 @@ TEST_F(RegisterPrimOpsTest, OpRegistered) {
   EXPECT_TRUE(hasOpsFn("executorch_prim::sym_not.Scalar"));
   EXPECT_TRUE(hasOpsFn("executorch_prim::sym_int.Scalar"));
   EXPECT_TRUE(hasOpsFn("executorch_prim::sym_ite.Scalar"));
+  EXPECT_TRUE(hasOpsFn("executorch_prim::ne.Scalar"));
+  EXPECT_TRUE(hasOpsFn("executorch_prim::sym_and.Scalar"));
+  EXPECT_TRUE(hasOpsFn("executorch_prim::sym_or.Scalar"));
 }
 
 TEST_F(RegisterPrimOpsTest, SymSizeReturnsCorrectValue) {
@@ -189,6 +192,56 @@ TEST_F(RegisterPrimOpsTest, SymNotReturnsCorrectValue) {
   values[1] = EValue(false);
   getOpsFn("executorch_prim::sym_not.Scalar")(context_, Span<EValue*>(stack));
   EXPECT_EQ(stack[1]->toBool(), true);
+}
+
+TEST_F(RegisterPrimOpsTest, NeSymAndSymOrReturnCorrectValues) {
+  EValue values[3];
+  EValue* stack[3];
+  for (size_t i = 0; i < 3; i++) {
+    stack[i] = &values[i];
+  }
+
+  values[0] = EValue(int64_t(5));
+  values[1] = EValue(int64_t(7));
+  getOpsFn("executorch_prim::ne.Scalar")(context_, Span<EValue*>(stack));
+  EXPECT_EQ(stack[2]->toBool(), true);
+  values[1] = EValue(5.0);
+  getOpsFn("executorch_prim::ne.Scalar")(context_, Span<EValue*>(stack));
+  EXPECT_EQ(stack[2]->toBool(), false);
+  values[0] = EValue(true);
+  values[1] = EValue(false);
+  getOpsFn("executorch_prim::ne.Scalar")(context_, Span<EValue*>(stack));
+  EXPECT_EQ(stack[2]->toBool(), true);
+
+  for (bool a : {false, true}) {
+    for (bool b : {false, true}) {
+      values[0] = EValue(a);
+      values[1] = EValue(b);
+      getOpsFn("executorch_prim::sym_and.Scalar")(
+          context_, Span<EValue*>(stack));
+      EXPECT_EQ(stack[2]->toBool(), a && b);
+      getOpsFn("executorch_prim::sym_or.Scalar")(
+          context_, Span<EValue*>(stack));
+      EXPECT_EQ(stack[2]->toBool(), a || b);
+    }
+  }
+}
+
+TEST_F(RegisterPrimOpsTest, SymAndSymOrRejectNonBoolInputs) {
+  for (const char* op_name :
+       {"executorch_prim::sym_and.Scalar", "executorch_prim::sym_or.Scalar"}) {
+    for (bool a_is_bool : {false, true}) {
+      context_ = KernelRuntimeContext();
+      EValue values[3] = {
+          a_is_bool ? EValue(true) : EValue(int64_t(1)),
+          EValue(int64_t(1)),
+          EValue(false)};
+      EValue* stack[3] = {&values[0], &values[1], &values[2]};
+      ET_EXPECT_KERNEL_FAILURE(
+          context_, getOpsFn(op_name)(context_, Span<EValue*>(stack)));
+      EXPECT_EQ(context_.failure_state(), Error::InvalidType) << op_name;
+    }
+  }
 }
 
 TEST_F(RegisterPrimOpsTest, SymFloatHandlesBoolInput) {
