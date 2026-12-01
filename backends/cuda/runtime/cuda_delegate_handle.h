@@ -297,10 +297,13 @@ struct CudaGraphState {
 struct CudaDelegateHandle : public aoti::AOTIDelegateHandle {
   // AOTI's run() records a completion event on the stream and queries it at
   // the start of the next run. Captured into a CUDA graph, that record belongs
-  // to the graph, so the first run() after the graph is dropped (to recapture
-  // against moved KV storage) fails the query. The single-threaded entry point
-  // skips the event, and a CUDA-graph method runs single-threaded by design.
-  // Null when the .so does not export it; run() is used then.
+  // to the graph, so every later run() fails the query, whether this backend
+  // captured the graph or a caller recorded the call into one of its own. The
+  // single-threaded entry point skips the event, so every call uses it, as
+  // torch's AOTI runner can for CUDA graphs. A method never runs on two
+  // threads at once, so the container's locking is not needed. Null when the
+  // .so does not export it; run() is used then, and calls inside a capture the
+  // backend did not start are refused.
   aoti::AOTInductorModelContainerRunFunc run_single_threaded{nullptr};
 
   // Extra AOTI metadata used to validate per-FQN weights before binding.

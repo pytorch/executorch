@@ -35,6 +35,10 @@ inline constexpr cudaMemoryType cudaMemoryTypeDevice = hipMemoryTypeDevice;
 inline constexpr cudaMemoryType cudaMemoryTypeManaged = hipMemoryTypeManaged;
 inline constexpr cudaStreamCaptureMode cudaStreamCaptureModeRelaxed =
     hipStreamCaptureModeRelaxed;
+inline constexpr cudaStreamCaptureStatus cudaStreamCaptureStatusActive =
+    hipStreamCaptureStatusActive;
+inline constexpr cudaStreamCaptureStatus cudaStreamCaptureStatusInvalidated =
+    hipStreamCaptureStatusInvalidated;
 inline constexpr cudaStreamCaptureStatus cudaStreamCaptureStatusNone =
     hipStreamCaptureStatusNone;
 inline constexpr unsigned long long cudaGraphInstantiateFlagAutoFreeOnLaunch =
