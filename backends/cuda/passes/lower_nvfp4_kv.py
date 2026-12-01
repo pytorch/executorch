@@ -27,6 +27,7 @@ import operator
 
 import torch
 from executorch.backends.cuda.triton.kernels import triton_mutation_cache
+from executorch.backends.cuda.triton.kernels.nvfp4_kv import _nvfp4_kv_write_impl
 
 from torch.export import ExportedProgram
 from torch.export.graph_signature import TensorArgument
@@ -36,10 +37,6 @@ _MUTATED = ("k_q", "k_s", "v_q", "v_s")
 
 
 def _write_fn(ring: bool, eps: float | None, has_rope: bool):
-    # Imported here so that importing the CUDA backend does not load the
-    # NVFP4 kernel modules.
-    from executorch.backends.cuda.triton.kernels.nvfp4_kv import _nvfp4_kv_write_impl
-
     if has_rope:
 
         def fn(k, v, pos, kq, ks, vq, vs, inv):
@@ -79,10 +76,6 @@ class LowerNVFP4KVWritePass:
     requires_exported_program = True
 
     def __call__(self, ep: ExportedProgram) -> ExportedProgram:
-        # Registered by importing the NVFP4 KV kernels: without them the
-        # program cannot contain the op.
-        if not hasattr(torch.ops.triton, "nvfp4_kv_write"):
-            return ep
         gm = ep.graph_module
         graph = gm.graph
         hops = (

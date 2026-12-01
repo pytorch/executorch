@@ -109,17 +109,12 @@ _SUPPORTED_BACKENDS = ("cuda", "mlx")
 
 
 def _check_kv_cache_dtype(
-    kv_cache_dtype: str, backend: str, use_offgraph_kv_cache: bool, use_turboquant: bool
+    kv_cache_dtype: str, backend: str, use_turboquant: bool
 ) -> None:
     if kv_cache_dtype not in ("bf16", "nvfp4"):
         raise ValueError(f"Unsupported kv_cache_dtype: {kv_cache_dtype!r}")
-    if kv_cache_dtype == "nvfp4" and (
-        backend != "cuda" or use_offgraph_kv_cache or use_turboquant
-    ):
-        raise ValueError(
-            "The NVFP4 KV cache requires the CUDA in-graph cache path (no "
-            "off-graph KV cache, no TurboQuant)"
-        )
+    if kv_cache_dtype == "nvfp4" and (backend != "cuda" or use_turboquant):
+        raise ValueError("The NVFP4 KV cache requires CUDA without TurboQuant")
 
 
 def export_and_lower(
@@ -146,9 +141,7 @@ def export_and_lower(
 ) -> None:
     if use_offgraph_kv_cache and use_turboquant:
         raise ValueError("off-graph KV cache and TurboQuant are mutually exclusive")
-    _check_kv_cache_dtype(
-        kv_cache_dtype, backend, use_offgraph_kv_cache, use_turboquant
-    )
+    _check_kv_cache_dtype(kv_cache_dtype, backend, use_turboquant)
     if backend == "mlx" and use_offgraph_kv_cache:
         if activation_dtype not in (torch.float16, torch.bfloat16):
             raise ValueError(
@@ -180,6 +173,7 @@ def export_and_lower(
             vision_model=vision_model,
             pos_embed_table=pos_embed_table,
             max_vision_patches=max_vision_patches,
+            kv_cache_dtype=kv_cache_dtype,
         )
     elif backend == "cuda":
         _export_cuda(
@@ -478,12 +472,14 @@ def export_cuda_batching(  # noqa: C901
     max_vision_patches: int = 16384,
     kv_layout: str = "cell",
     max_kv_seqs: int = 4,
+    kv_cache_dtype: str = "bf16",
 ):
     """Exports the forward methods and writes the artifact.
 
     ``kv_layout`` picks the KV cache the program addresses: ``cell`` shares
     one pool of ``max_cells`` cells among every sequence, ``sequence`` keeps
     ``max_kv_seqs`` private histories of up to ``config.max_seq_len`` each.
+    ``kv_cache_dtype="nvfp4"`` stores it as NVFP4 (``nvfp4_kv.py``).
 
     With ``vision_model`` the token forwards are unchanged, and image prompts run
     through three more methods: ``vision_encoder``, ``embed_text`` and a dynamic
@@ -516,6 +512,7 @@ def export_cuda_batching(  # noqa: C901
     from executorch.extension.llm.export.model_metadata import (
         write_logits_to_keep_mode,
         write_max_context_len,
+        write_offgraph_kv_dtype,
     )
     from torch.export import Dim, export
 
@@ -524,6 +521,18 @@ def export_cuda_batching(  # noqa: C901
     sequence_layout = kv_layout == "sequence"
     if sequence_layout and max_kv_seqs <= 0:
         raise ValueError("the sequence layout needs max_kv_seqs > 0")
+    nvfp4_kv = kv_cache_dtype == "nvfp4"
+    if nvfp4_kv:
+        if dflash_draft is not None or sequence_layout:
+            raise ValueError(
+                "the NVFP4 off-graph KV cache supports the cell layout without "
+                "DFlash"
+            )
+        from executorch.examples.models.muse_glimmer.source_transformations.nvfp4_kv import (
+            check_nvfp4_kv_cache_supported,
+        )
+
+        check_nvfp4_kv_cache_supported(model)
     has_vision = vision_model is not None and pos_embed_table is not None
     if (vision_model is None) != (pos_embed_table is None):
         raise ValueError("vision_model and pos_embed_table must be given together")
@@ -579,7 +588,7 @@ def export_cuda_batching(  # noqa: C901
         print(
             f"[muse_glimmer cuda batching] NVFP4 gate/up epilogues: {nvfp4_epilogues}"
         )
-    single_manifest = enable_offgraph_kv_cache(model, max_step_tokens)
+    single_manifest = enable_offgraph_kv_cache(model, max_step_tokens, kv_cache_dtype)
     manifest = (
         batched_sequence_manifest(single_manifest, max_kv_seqs)
         if sequence_layout
@@ -742,6 +751,7 @@ def export_cuda_batching(  # noqa: C901
         constant_methods[MAX_KV_SEQS_METHOD] = max_kv_seqs
     else:
         constant_methods[MAX_CELLS_METHOD] = max_cells
+    constant_methods.update(write_offgraph_kv_dtype(kv_cache_dtype))
     if "draft_forward" in programs:
         constant_methods.update(draft_metadata)
 
@@ -1183,12 +1193,16 @@ def _validate_nvfp4_args(
         parser.error("--nvfp4-static-act requires --backend cuda and --gguf.")
     if args.nvfp4_attn_act != "fp4" and args.backend != "cuda":
         parser.error("--nvfp4-attn-act requires --backend cuda.")
-    if args.kv_cache_dtype == "nvfp4" and (
-        args.backend != "cuda" or args.turboquant or args.use_offgraph_kv_cache
+    if args.kv_cache_dtype == "nvfp4" and (args.backend != "cuda" or args.turboquant):
+        parser.error("--kv-cache-dtype nvfp4 requires CUDA without --turboquant.")
+    if (
+        args.kv_cache_dtype == "nvfp4"
+        and args.use_offgraph_kv_cache
+        and args.kv_layout != "cell"
     ):
         parser.error(
-            "--kv-cache-dtype nvfp4 requires the CUDA in-graph cache path without "
-            "--turboquant or --use-offgraph-kv-cache."
+            "--kv-cache-dtype nvfp4 with --use-offgraph-kv-cache needs "
+            "--kv-layout cell."
         )
 
 
@@ -1356,11 +1370,13 @@ def main() -> None:
         "--kv-cache-dtype",
         choices=("bf16", "nvfp4"),
         default="bf16",
-        help="CUDA in-graph KV cache dtype. nvfp4 stores K/V as E2M1 codes with "
+        help="CUDA KV cache dtype. nvfp4 stores K/V as E2M1 codes with "
         "E4M3 block scales per 16 head_dim elements and a unit global scale "
-        "(72 bytes per token-head at head_dim 128), written by one fused "
-        "norm/RoPE/quantize kernel and read by attention kernels that decode "
-        "K/V exactly to FP16 in registers.",
+        "(72 bytes per token-head at head_dim 128), read by attention kernels "
+        "that decode K/V exactly to FP16 in registers. The in-graph cache is "
+        "written by one fused norm/RoPE/quantize kernel; with "
+        "--use-offgraph-kv-cache the runtime-owned cache quantizes the "
+        "normalized, rotated BF16 K.",
     )
     parser.add_argument(
         "--nvfp4-attn-act",
