@@ -1603,6 +1603,29 @@ class CudaBatchedSequenceCache final : public cache::Cache,
 
 } // namespace
 
+bool compact_idle_columns(
+    CudaKVCache& kv,
+    std::chrono::milliseconds quiet_for) {
+  const auto metrics = kv.metrics();
+  // Time controls when this runs, never which owners can be removed.
+  if (metrics.physical_columns <= 2 ||
+      4 * metrics.live_sequences + 1 >= metrics.physical_columns) {
+    return true;
+  }
+  const Error error =
+      kv.compact_columns(static_cast<int>(metrics.live_sequences), quiet_for);
+  if (error == Error::NotSupported) {
+    return true;
+  }
+  if (error != Error::Ok) {
+    ET_LOG(
+        Error,
+        "offgraph_kv: idle KV compaction failed (%d)",
+        static_cast<int>(error));
+  }
+  return error == Error::Ok;
+}
+
 std::shared_ptr<cache::Cache> make_cuda_sequence_kv_cache(
     const cache::CacheGeometry& geometry,
     const cache::CacheConfig& cfg) {

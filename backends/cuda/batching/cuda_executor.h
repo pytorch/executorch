@@ -246,6 +246,10 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   // Runner. Explicit compaction preserves inactive but still-open owners.
   ::executorch::runtime::Error compact_kv_columns(int spare_columns = 1);
   bool on_idle() override;
+  // The quiet interval idle maintenance waits for; nullopt disables it.
+  std::optional<std::chrono::milliseconds> kv_column_compaction_delay() const {
+    return column_compaction_delay_;
+  }
   // Every method, narrowest first, with how many forwards it ran. Read it
   // between executes, not while one runs.
   std::vector<ForwardMethodCalls> method_calls() const;

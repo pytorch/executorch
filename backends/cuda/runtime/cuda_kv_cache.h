@@ -264,4 +264,11 @@ std::shared_ptr<cache::Cache> make_cuda_batched_sequence_kv_cache(
     const cache::CacheGeometry& geometry,
     const cache::CacheConfig& cfg);
 
+// Idle maintenance for a cache with runtime-sized columns, such as a target
+// or DFlash draft cache: below 25% non-scratch occupancy, once `quiet_for` has
+// passed without cache mutations, compacts to the live owners plus as many
+// spare columns. Returns false only if a compaction attempt failed; a cache
+// with fixed columns needs none.
+bool compact_idle_columns(CudaKVCache& kv, std::chrono::milliseconds quiet_for);
+
 } // namespace executorch::backends::cuda

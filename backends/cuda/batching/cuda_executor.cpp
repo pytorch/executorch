@@ -1114,25 +1114,7 @@ bool CudaExecutor::on_idle() {
   if (!column_compaction_delay_ || raw_executing_) {
     return true;
   }
-  const auto metrics = kv_->metrics();
-  // Below 25% non-scratch occupancy, retain spare room equal to the live count.
-  // Time controls when this runs, never which owners can be removed.
-  if (metrics.physical_columns <= 2 ||
-      4 * metrics.live_sequences + 1 >= metrics.physical_columns) {
-    return true;
-  }
-  const Error error = kv_->compact_columns(
-      static_cast<int>(metrics.live_sequences), *column_compaction_delay_);
-  if (error == Error::NotSupported) {
-    return true; // Fixed physical columns need no idle maintenance.
-  }
-  if (error != Error::Ok) {
-    ET_LOG(
-        Error,
-        "CudaExecutor: idle KV compaction failed (%d)",
-        static_cast<int>(error));
-  }
-  return error == Error::Ok;
+  return compact_idle_columns(*kv_, *column_compaction_delay_);
 }
 
 std::vector<ForwardMethodCalls> CudaExecutor::method_calls() const {

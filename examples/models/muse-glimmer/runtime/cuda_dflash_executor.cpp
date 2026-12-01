@@ -447,6 +447,7 @@ MuseGlimmerCudaDFlashExecutor::MuseGlimmerCudaDFlashExecutor(
       draft_install_(draft_cache_),
       target_(std::move(target)),
       draft_ctl_(draft_cache_->as<cache::BatchControl>()),
+      draft_kv_(draft_cache_->as<::executorch::backends::cuda::CudaKVCache>()),
       block_(block),
       proposals_(proposals),
       max_owners_(max_owners),
@@ -831,8 +832,16 @@ bool MuseGlimmerCudaDFlashExecutor::initialize() {
 }
 
 bool MuseGlimmerCudaDFlashExecutor::on_idle() {
-  // Draft columns remain fixed; only target owner storage is compacted.
-  return failed_ || target_->on_idle();
+  if (failed_) {
+    return true;
+  }
+  // The target and draft caches compact independently, under the target's
+  // policy; each moves only its own owners' columns.
+  const bool target = target_->on_idle();
+  const auto delay = target_->kv_column_compaction_delay();
+  const bool draft_compacted = !delay ||
+      ::executorch::backends::cuda::compact_idle_columns(*draft_kv_, *delay);
+  return target && draft_compacted;
 }
 
 std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::open_session() {

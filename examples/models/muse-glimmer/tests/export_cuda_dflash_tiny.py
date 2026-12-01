@@ -46,6 +46,12 @@ from executorch.examples.models.muse_glimmer.model.model import MuseGlimmerModel
 from executorch.examples.models.muse_glimmer.tests.test_pipeline import TINY_CONFIG
 
 
+# With --kv-layout sequence, eight sequences: five sessions widen the caches to
+# nine columns, so one survivor falls below the 25% column occupancy at which
+# idle compaction runs.
+SEQUENCE_MAX_KV_SEQS = 8
+
+
 def export(output_dir: Path, kv_layout: str = "cell") -> None:
     torch.manual_seed(123)
     config = replace(TINY_CONFIG, dim=64, n_layers=2, head_dim=16, max_seq_len=128)
@@ -76,14 +82,11 @@ def export(output_dir: Path, kv_layout: str = "cell") -> None:
         dflash_draft=draft.to(torch.bfloat16).eval(),
         max_draft_owners=4,
         kv_layout=kv_layout,
-        max_kv_seqs=4,
+        max_kv_seqs=SEQUENCE_MAX_KV_SEQS,
     )
     print(f"Wrote {output_dir}/model.pte and aoti_cuda_blob.ptd")
 
 
-# With --kv-layout sequence: room for five sessions, so one survivor falls below
-# the 25% target column occupancy at which idle compaction runs.
-DFLASH2_MAX_KV_SEQS = 8
 # Both DFlash2 fixtures: steps, draft owners and the target's context.
 DFLASH2_MAX_STEP_TOKENS = 32
 DFLASH2_MAX_DRAFT_OWNERS = 2
@@ -138,7 +141,7 @@ def export_dflash2(output_dir: Path, kv_layout: str = "cell") -> None:
         dflash_draft=draft,
         max_draft_owners=DFLASH2_MAX_DRAFT_OWNERS,
         kv_layout=kv_layout,
-        max_kv_seqs=DFLASH2_MAX_KV_SEQS,
+        max_kv_seqs=SEQUENCE_MAX_KV_SEQS,
     )
 
 
@@ -204,7 +207,7 @@ def export_controlled_dflash2(output_dir: Path, kv_layout: str = "cell") -> None
         dflash_draft=draft.to(torch.bfloat16),
         max_draft_owners=DFLASH2_MAX_DRAFT_OWNERS,
         kv_layout=kv_layout,
-        max_kv_seqs=DFLASH2_MAX_KV_SEQS,
+        max_kv_seqs=SEQUENCE_MAX_KV_SEQS,
     )
 
 

@@ -26,7 +26,8 @@ struct MuseGlimmerBackendConfig {
   batching::Token bos_id = 200000;
   bool use_dflash = false;
   int dflash_n_draft = 0; // zero uses the exported maximum minus one
-  // CUDA target column compaction; nullopt disables it. Open sessions persist.
+  // CUDA target and DFlash draft column compaction; nullopt disables it. Open
+  // sessions persist.
   std::optional<std::chrono::milliseconds> kv_column_compaction_delay{
       std::chrono::milliseconds{500}};
 };

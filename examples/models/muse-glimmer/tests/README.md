@@ -69,9 +69,13 @@ a sliding-window boundary. A second fixture in `controlled/` forces one session
 to accept all three proposals and the other to accept one. Only the selected
 predecessor's row favors the expected next proposal. The native test checks the
 emitted tokens and cache positions, then reverses the packed order for the next
-round. The sequence-layout DFlash2 fixture repeats these cases. It also admits
-sessions while speculation runs, so the target's KV columns grow, then closes
-all but one so idle compaction moves the survivor's column. Each session must
-still match target-only greedy decoding. A CUDA numerical test compares the
+round. The sequence-layout DFlash2 fixture repeats these cases. With both the
+original DFlash and DFlash2 sequence fixtures, sessions are admitted while
+speculation runs, so the target's and the draft's KV columns grow, then all but
+one close and idle compaction moves the survivor's columns in both caches. At
+3, 7 and 15 proposals, each session must still match target-only greedy
+decoding, and proposal counts and accepted prefixes must match a run whose
+caches never resize; for the original DFlash every target and draft logit
+must match that run bit for bit. A CUDA numerical test compares the
 lowered draft's tiled top-k IDs and all conditional scores with eager execution
 across one to four sessions.

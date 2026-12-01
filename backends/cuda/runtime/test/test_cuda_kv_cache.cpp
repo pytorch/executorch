@@ -4604,6 +4604,9 @@ TEST_F(
   ASSERT_EQ(kv->abort_step(), Error::Ok);
   EXPECT_FALSE(control->seq_new().has_value());
   EXPECT_FALSE(control->seq_clone(*a, 1).has_value());
+  EXPECT_EQ(
+      kv->compact_columns(0, std::chrono::milliseconds{0}),
+      Error::InvalidState);
   EXPECT_NE(step(*cache_ptr, handle, draft_ids({*a}, 1, kBlock)), Error::Ok);
   control->clear();
   const auto fresh = control->seq_new();
@@ -5168,6 +5171,147 @@ TEST_F(CudaRuntimeColumnCacheTest, CacheMutationsRestartQuietInterval) {
     EXPECT_EQ(kv->metrics().physical_columns, kv->metrics().live_sequences + 1);
     kv->forget_handle(&handle);
   }
+}
+
+TEST_F(CudaRuntimeColumnCacheTest, DraftCompactionMovesSparseOwnersAndRings) {
+  constexpr int kBlock = 4;
+  auto cache_ptr = make_draft(kBlock);
+  auto* control = cache_ptr->as<cache::BatchControl>();
+  auto* kv = cache_ptr->as<cu::CudaKVCache>();
+  auto fake = container();
+  auto handle = make_handle(fake);
+  ASSERT_TRUE(kv->note_handle(&handle).get());
+  std::vector<int32_t> ids;
+  for (int owner = 0; owner < 5; ++owner) {
+    const auto id = control->seq_new();
+    ASSERT_TRUE(id.has_value());
+    ids.push_back(*id);
+    ASSERT_EQ(step(*cache_ptr, handle, draft_ids(ids, 2, kBlock)), Error::Ok);
+  }
+  ASSERT_EQ(kv->metrics().physical_columns, 9);
+  for (const int index : {0, 2, 3}) {
+    ASSERT_TRUE(control->seq_rm(ids[index]));
+  }
+  const int32_t first = ids[1];
+  const int32_t second = ids[4];
+  // The survivors draft past the 33-row ring, so it wraps.
+  for (int round = 0; round < 4; ++round) {
+    ASSERT_EQ(
+        step(*cache_ptr, handle, draft_ids({first, second}, 10, kBlock)),
+        Error::Ok);
+  }
+  const int first_position = control->pos(first);
+  const int second_position = control->pos(second);
+  ASSERT_EQ(first_position, 48);
+  ASSERT_EQ(second_position, 42);
+  std::array<std::array<std::vector<uint16_t>, 4>, 2> expected;
+  for (size_t layer = 0; layer < 4; ++layer) {
+    const int rows = layer < 2 ? first_position : 33;
+    std::vector<uint16_t> values(rows * 9 * kRow);
+    for (int row = 0; row < rows; ++row) {
+      for (int column = 0; column < 9; ++column) {
+        for (int element = 0; element < kRow; ++element) {
+          values[(row * 9 + column) * kRow + element] = static_cast<uint16_t>(
+              1000 * layer + 50 * row + 5 * column + element);
+        }
+      }
+    }
+    ASSERT_EQ(
+        cudaMemcpy(
+            fake.bound[fake.internal_names[layer]].data,
+            values.data(),
+            values.size() * sizeof(uint16_t),
+            cudaMemcpyHostToDevice),
+        cudaSuccess);
+    expected[0][layer] =
+        read_column(fake.bound[fake.internal_names[layer]].data, rows, 9, 1);
+    expected[1][layer] =
+        read_column(fake.bound[fake.internal_names[layer]].data, rows, 9, 4);
+  }
+  // A prepared draft forward claims its block; compaction waits for it.
+  ASSERT_TRUE(control->declare_step(draft_ids({first}, 1, kBlock)));
+  ASSERT_EQ(kv->prepare_step(1 + kBlock, cudaStreamPerThread), Error::Ok);
+  EXPECT_EQ(
+      kv->compact_columns(0, std::chrono::milliseconds{0}),
+      Error::InvalidState);
+  ASSERT_EQ(kv->rebind_for_execute(&handle), Error::Ok);
+  ASSERT_EQ(kv->commit_step(1 + kBlock), Error::Ok);
+  const auto before = kv->metrics();
+  ASSERT_EQ(kv->compact_columns(0, std::chrono::milliseconds{0}), Error::Ok);
+  const auto after = kv->metrics();
+  EXPECT_EQ(after.physical_columns, 3);
+  EXPECT_EQ(after.column_resize_count, before.column_resize_count + 1);
+  EXPECT_LT(after.allocated_bytes, before.allocated_bytes);
+  EXPECT_EQ(control->pos(first), first_position + 1);
+  EXPECT_EQ(control->pos(second), second_position);
+  ASSERT_EQ(kv->rebind_for_execute(&handle), Error::Ok);
+  // The owner already below the new scratch column stays; the other moves
+  // into free column 0, so its ID (4) is no longer its column.
+  for (size_t layer = 0; layer < 4; ++layer) {
+    const int rows = layer < 2 ? first_position : 33;
+    const int second_rows = layer < 2 ? second_position : 33;
+    EXPECT_EQ(
+        read_column(fake.bound[fake.internal_names[layer]].data, rows, 3, 1),
+        expected[0][layer]);
+    EXPECT_EQ(
+        read_column(
+            fake.bound[fake.internal_names[layer]].data, second_rows, 3, 0),
+        std::vector<uint16_t>(
+            expected[1][layer].begin(),
+            expected[1][layer].begin() + second_rows * kRow));
+  }
+  ASSERT_EQ(
+      step(*cache_ptr, handle, draft_ids({first, second}, 1, kBlock)),
+      Error::Ok);
+  const auto info = read_info(fake.bound["seq_info"].data, 2);
+  EXPECT_EQ(
+      info[0],
+      (std::array<int32_t, 5>{0, kBlock, 1, first_position + 2 + kBlock, 3}));
+  EXPECT_EQ(
+      info[1],
+      (std::array<int32_t, 5>{
+          kBlock, kBlock, 0, second_position + 1 + kBlock, 3}));
+  kv->forget_handle(&handle);
+}
+
+TEST_F(CudaRuntimeColumnCacheTest, IdleCompactionAppliesToTheDraftCache) {
+  constexpr int kBlock = 4;
+  auto cache_ptr = make_draft(kBlock);
+  auto* control = cache_ptr->as<cache::BatchControl>();
+  auto* kv = cache_ptr->as<cu::CudaKVCache>();
+  auto fake = container();
+  auto handle = make_handle(fake);
+  ASSERT_TRUE(kv->note_handle(&handle).get());
+  std::vector<int32_t> ids;
+  for (int owner = 0; owner < 5; ++owner) {
+    const auto id = control->seq_new();
+    ASSERT_TRUE(id.has_value());
+    ids.push_back(*id);
+  }
+  ASSERT_EQ(step(*cache_ptr, handle, draft_ids(ids, 2, kBlock)), Error::Ok);
+  ASSERT_EQ(kv->metrics().physical_columns, 9);
+  for (size_t index = 0; index + 1 < ids.size(); ++index) {
+    ASSERT_TRUE(control->seq_rm(ids[index]));
+  }
+  // One live owner in nine columns is below 25% occupancy, but the cache
+  // was just mutated.
+  EXPECT_TRUE(cu::compact_idle_columns(*kv, std::chrono::hours{1}));
+  EXPECT_EQ(kv->metrics().physical_columns, 9);
+  EXPECT_TRUE(cu::compact_idle_columns(*kv, std::chrono::milliseconds{0}));
+  EXPECT_EQ(kv->metrics().physical_columns, 3);
+  // Two owners in three columns are left alone.
+  const auto fresh = control->seq_new();
+  ASSERT_TRUE(fresh.has_value());
+  const auto resizes = kv->metrics().column_resize_count;
+  EXPECT_TRUE(cu::compact_idle_columns(*kv, std::chrono::milliseconds{0}));
+  EXPECT_EQ(kv->metrics().physical_columns, 3);
+  EXPECT_EQ(kv->metrics().column_resize_count, resizes);
+  ASSERT_EQ(
+      step(*cache_ptr, handle, draft_ids({ids.back(), *fresh}, 1, kBlock)),
+      Error::Ok);
+  EXPECT_EQ(control->pos(ids.back()), 3);
+  EXPECT_EQ(control->pos(*fresh), 1);
+  kv->forget_handle(&handle);
 }
 
 TEST_F(CudaBatchedSequenceCacheTest, BuilderValidatesAndIsRegistered) {
