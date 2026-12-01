@@ -48,13 +48,18 @@ two sessions' tokens and cache positions across two decode rounds. A skipped
 case fails the target. The full Python suites are available with `--extended-tests`.
 
 The CUDA CI job exports the original tiny fixture and a DFlash2 fixture with
-the same synthetic Q4_K/Q6_K GGUF used by the MLX tests. From the checkout:
+the same synthetic Q4_K/Q6_K GGUF used by the MLX tests, each in the default
+cell layout and with `--kv-layout sequence`. From the checkout:
 
 ```sh
 export ET_MUSE_DFLASH_TINY_DIR=/tmp/muse-glimmer-dflash
 export ET_MUSE_DFLASH2_TINY_DIR=/tmp/muse-glimmer-dflash2
+export ET_MUSE_DFLASH_SEQUENCE_TINY_DIR=/tmp/muse-glimmer-dflash-sequence
+export ET_MUSE_DFLASH2_SEQUENCE_TINY_DIR=/tmp/muse-glimmer-dflash2-sequence
 python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py --output-dir "$ET_MUSE_DFLASH_TINY_DIR"
 python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py --dflash2 --output-dir "$ET_MUSE_DFLASH2_TINY_DIR"
+python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py --kv-layout sequence --output-dir "$ET_MUSE_DFLASH_SEQUENCE_TINY_DIR"
+python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py --dflash2 --kv-layout sequence --output-dir "$ET_MUSE_DFLASH2_SEQUENCE_TINY_DIR"
 ctest --test-dir cmake-out/examples/models/muse-glimmer-batching -R '^muse_glimmer_cuda_dflash$' --output-on-failure --no-tests=error
 ```
 
@@ -64,5 +69,9 @@ a sliding-window boundary. A second fixture in `controlled/` forces one session
 to accept all three proposals and the other to accept one. Only the selected
 predecessor's row favors the expected next proposal. The native test checks the
 emitted tokens and cache positions, then reverses the packed order for the next
-round. A CUDA numerical test compares the lowered draft's tiled top-k IDs and
-all conditional scores with eager execution across one to four sessions.
+round. The sequence-layout DFlash2 fixture repeats these cases. It also admits
+sessions while speculation runs, so the target's KV columns grow, then closes
+all but one so idle compaction moves the survivor's column. Each session must
+still match target-only greedy decoding. A CUDA numerical test compares the
+lowered draft's tiled top-k IDs and all conditional scores with eager execution
+across one to four sessions.

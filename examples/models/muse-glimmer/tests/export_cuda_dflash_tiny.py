@@ -14,6 +14,12 @@ For the sequence-layout continuation case, also export a second fixture:
     python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py --output-dir SEQ_DIR --kv-layout sequence
     ET_MUSE_DFLASH_TINY_DIR=DIR ET_MUSE_DFLASH_SEQUENCE_TINY_DIR=SEQ_DIR ctest -R muse_glimmer_cuda_dflash
 
+For the DFlash2 cases on the sequence layout, export the DFlash2 fixtures with
+`--kv-layout sequence` too:
+
+    python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py --output-dir SEQ2_DIR --dflash2 --kv-layout sequence
+    ET_MUSE_DFLASH_TINY_DIR=DIR ET_MUSE_DFLASH2_SEQUENCE_TINY_DIR=SEQ2_DIR ctest -R muse_glimmer_cuda_dflash
+
 The native suite requires the cell fixture variable for setup, including when
 running only the sequence-layout case.
 
@@ -21,7 +27,7 @@ The original fixture has vocabulary 256, 128 tapped hidden columns, a 16-token
 block, 32-token steps, and four owners. With `--dflash2`, export a quantized
 GGUF with the full vocabulary and a controlled model under `controlled/`
 for testing per-owner acceptance. Use `--dflash2 controlled` to export just
-the latter fixture.
+the latter fixture. `--kv-layout` applies to every fixture.
 """
 
 import argparse
@@ -75,7 +81,26 @@ def export(output_dir: Path, kv_layout: str = "cell") -> None:
     print(f"Wrote {output_dir}/model.pte and aoti_cuda_blob.ptd")
 
 
-def export_dflash2(output_dir: Path) -> None:
+# With --kv-layout sequence: room for five sessions, so one survivor falls below
+# the 25% target column occupancy at which idle compaction runs.
+DFLASH2_MAX_KV_SEQS = 8
+# Both DFlash2 fixtures: steps, draft owners and the target's context.
+DFLASH2_MAX_STEP_TOKENS = 32
+DFLASH2_MAX_DRAFT_OWNERS = 2
+DFLASH2_TARGET_CONTEXT = 48
+
+
+def dflash2_draft_context(kv_layout: str, block: int, cell_context: int) -> int:
+    """The draft context: on the sequence layout each draft history column
+    holds a whole session plus its drafted block, and must exceed the widest
+    packed draft step."""
+    if kv_layout == "cell":
+        return cell_context
+    widest_step = DFLASH2_MAX_STEP_TOKENS + DFLASH2_MAX_DRAFT_OWNERS * block
+    return max(DFLASH2_TARGET_CONTEXT + block, widest_step + 1)
+
+
+def export_dflash2(output_dir: Path, kv_layout: str = "cell") -> None:
     """Export the quantized GGUF fixture through the CUDA batching exporter."""
     from executorch.examples.models.muse_glimmer.loaders.dflash_loader import (
         load_dflash_gguf,
@@ -86,8 +111,9 @@ def export_dflash2(output_dir: Path) -> None:
 
     torch.manual_seed(73)
     checkpoint = output_dir / "draft.gguf"
-    write_dflash_gguf(checkpoint)
-    draft, dc = load_dflash_gguf(str(checkpoint), backend="cuda", max_seq_len=64)
+    context = dflash2_draft_context(kv_layout, block=16, cell_context=64)
+    write_dflash_gguf(checkpoint, context_length=context)
+    draft, dc = load_dflash_gguf(str(checkpoint), backend="cuda", max_seq_len=context)
     config = replace(
         TINY_CONFIG,
         dim=dc.dim,
@@ -98,7 +124,7 @@ def export_dflash2(output_dir: Path) -> None:
         ffn_dim_multiplier=1.0,
         vocab_size=dc.vocab_size,
         global_attn_cfg="[16,0]",
-        max_seq_len=48,
+        max_seq_len=DFLASH2_TARGET_CONTEXT,
     )
     target = MuseGlimmerModel(config).to(torch.bfloat16).eval()
     target.activation_dtype = torch.bfloat16
@@ -106,15 +132,17 @@ def export_dflash2(output_dir: Path) -> None:
         target,
         config,
         str(output_dir),
-        max_step_tokens=32,
+        max_step_tokens=DFLASH2_MAX_STEP_TOKENS,
         max_cells=512,
         forward_sizes=(1, 4),
         dflash_draft=draft,
-        max_draft_owners=2,
+        max_draft_owners=DFLASH2_MAX_DRAFT_OWNERS,
+        kv_layout=kv_layout,
+        max_kv_seqs=DFLASH2_MAX_KV_SEQS,
     )
 
 
-def export_controlled_dflash2(output_dir: Path) -> None:
+def export_controlled_dflash2(output_dir: Path, kv_layout: str = "cell") -> None:
     """Export distinct acceptance lengths for sessions anchored at tokens 7 and 8."""
     from executorch.examples.models.muse_glimmer.tests.dflash_controlled_fixture import (
         initialize_controlled_weights,
@@ -129,10 +157,13 @@ def export_controlled_dflash2(output_dir: Path) -> None:
         n_kv_heads=1,
         head_dim=16,
         vocab_size=200096,
-        max_seq_len=48,
+        max_seq_len=DFLASH2_TARGET_CONTEXT,
         global_attn_cfg="[4,0]",
         output_multiplier=1.0,
         output_soft_cap_temp=64.0,
+    )
+    draft_context = dflash2_draft_context(
+        kv_layout, block=4, cell_context=config.max_seq_len
     )
     dc = DFlashConfig(
         dim=config.dim,
@@ -144,7 +175,7 @@ def export_controlled_dflash2(output_dir: Path) -> None:
         vocab_size=config.vocab_size,
         block_size=4,
         target_layers=[0],
-        max_seq_len=config.max_seq_len,
+        max_seq_len=draft_context,
         mask_token_id=0,
         sliding_window=3,
         sliding_window_pattern=[True, False],
@@ -155,7 +186,7 @@ def export_controlled_dflash2(output_dir: Path) -> None:
     )
     target = MuseGlimmerModel(config).eval()
     target.activation_dtype = torch.bfloat16
-    draft = DFlashDraftModel(dc, max_context_length=config.max_seq_len).eval()
+    draft = DFlashDraftModel(dc, max_context_length=draft_context).eval()
     initialize_controlled_weights(target, draft, owner_sensitive=True)
     with torch.no_grad():
         # Anchor 9 selects a non-finite predecessor row. Anchors 7 and 8 stay healthy.
@@ -167,11 +198,13 @@ def export_controlled_dflash2(output_dir: Path) -> None:
         target.to(torch.bfloat16),
         config,
         str(output_dir),
-        max_step_tokens=32,
+        max_step_tokens=DFLASH2_MAX_STEP_TOKENS,
         max_cells=512,
         forward_sizes=(1, 4),
         dflash_draft=draft.to(torch.bfloat16),
-        max_draft_owners=2,
+        max_draft_owners=DFLASH2_MAX_DRAFT_OWNERS,
+        kv_layout=kv_layout,
+        max_kv_seqs=DFLASH2_MAX_KV_SEQS,
     )
 
 
@@ -188,11 +221,9 @@ def main() -> None:
     parser.add_argument("--kv-layout", choices=("cell", "sequence"), default="cell")
     args = parser.parse_args()
     if args.dflash2:
-        if args.kv_layout != "cell":
-            parser.error("--kv-layout applies only to the original DFlash fixture")
         if args.dflash2 == "all":
-            export_dflash2(args.output_dir)
-        export_controlled_dflash2(args.output_dir / "controlled")
+            export_dflash2(args.output_dir, args.kv_layout)
+        export_controlled_dflash2(args.output_dir / "controlled", args.kv_layout)
     else:
         export(args.output_dir, args.kv_layout)
 
