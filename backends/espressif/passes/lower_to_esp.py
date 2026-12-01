@@ -8,6 +8,7 @@ import math
 import operator
 from ctypes import c_float
 from dataclasses import dataclass
+from functools import partial
 
 import executorch.backends.espressif.ops.operators  # noqa: F401
 
@@ -62,7 +63,11 @@ def _mul_multiplier(
 
 
 def _add_multipliers(
-    input1: _QParams, input2: _QParams, output: _QParams
+    input1: _QParams,
+    input2: _QParams,
+    output: _QParams,
+    *,
+    subtract: bool = False,
 ) -> tuple[int, ...] | None:
     left_shift = 20
     twice_max_scale = 2 * max(input1.scale, input2.scale)
@@ -85,7 +90,14 @@ def _add_multipliers(
     ).value
     if max_float1 + max_float2 > torch.finfo(torch.float32).max:
         return None
-    return *multipliers[0], *multipliers[1], left_shift, *multipliers[2]
+    input2_multiplier, input2_shift = multipliers[1]
+    return (
+        *multipliers[0],
+        -input2_multiplier if subtract else input2_multiplier,
+        input2_shift,
+        left_shift,
+        *multipliers[2],
+    )
 
 
 def _prepare_binary(node, params, target, rescale_fn) -> tuple | None:
@@ -136,7 +148,7 @@ def _prepare_binary(node, params, target, rescale_fn) -> tuple | None:
     )
 
 
-def _qparams(program, node, prefix):
+def _qparams(program, node, prefix, *, allow_output_clamp=False):
     params = get_qparams_from_node(node, prefix)
     dtype = torch.int8 if prefix == "out" else torch.float32
     if params is None or not params.is_per_tensor() or params.dtype != dtype:
@@ -156,7 +168,10 @@ def _qparams(program, node, prefix):
         raise ValueError(f"{node.name}: {prefix} scale must be finite and positive")
     if not -128 <= zero_point <= 127:
         raise ValueError(f"{node.name}: {prefix} has an invalid int8 zero point")
-    if (params.quant_min, params.quant_max) != (-128, 127):
+    if not (prefix == "out" and allow_output_clamp) and (
+        params.quant_min,
+        params.quant_max,
+    ) != (-128, 127):
         return None
     return _QParams(scale, zero_point)
 
@@ -170,7 +185,57 @@ _BINARY_LOWERINGS = {
         exir_ops.edge.esp_nn.quantized_add_int8.default,
         _add_multipliers,
     ),
+    exir_ops.edge.fused_quant.sub.default: (
+        exir_ops.edge.esp_nn.quantized_add_int8.default,
+        partial(_add_multipliers, subtract=True),
+    ),
 }
+
+
+_LUT_OPS = {
+    exir_ops.edge.fused_quant.sigmoid.default,
+    exir_ops.edge.fused_quant.tanh.default,
+    exir_ops.edge.fused_quant.gelu.default,
+    exir_ops.edge.fused_quant.silu.default,
+    exir_ops.edge.fused_quant.hardswish.default,
+    exir_ops.edge.fused_quant.hardsigmoid.default,
+    exir_ops.edge.fused_quant.relu.default,
+    exir_ops.edge.fused_quant.hard_tanh.default,
+}
+
+
+def _lower_lut(program, node) -> bool:
+    inp = get_arg(node, "inp", torch.fx.Node)
+    if not all(
+        isinstance(value, torch.Tensor)
+        and value.dtype == torch.int8
+        and all(type(dim) is int for dim in value.shape)
+        and 0 < value.numel() <= torch.iinfo(torch.int32).max
+        and value.is_contiguous()
+        for value in (inp.meta.get("val"), node.meta.get("val"))
+    ):
+        return False
+    if any(_qparams(program, node, prefix) is None for prefix in ("inp", "out")):
+        return False
+
+    # ESP-NN indexes the table by casting int8 input to uint8.
+    codes = torch.arange(256, dtype=torch.int32).to(torch.int8)
+    args, kwargs = torch.fx.map_arg(
+        (node.args, node.kwargs),
+        lambda arg: codes if arg is inp else get_constant(program, arg),
+    )
+    table = node.target(*args, **kwargs)
+    table_node = add_constant(
+        program, f"{node.name}_table", table, node, InputKind.CONSTANT_TENSOR
+    )
+    with node.graph.inserting_before(node):
+        replacement = node.graph.call_function(
+            exir_ops.edge.esp_nn.quantized_lut_int8.default, (inp, table_node)
+        )
+    replacement.meta = node.meta.copy()
+    node.replace_all_uses_with(replacement)
+    node.graph.erase_node(node)
+    return True
 
 
 def _pool_kernel_args(program, node, output_value) -> tuple | None:
@@ -339,7 +404,8 @@ def _linear_kernel_args(program, node, constants):
             "input and output must be nonempty, static, contiguous int8 tensors"
         )
     input_params, output_params = (
-        _qparams(program, node, name) for name in ("inp", "out")
+        _qparams(program, node, name, allow_output_clamp=True)
+        for name in ("inp", "out")
     )
     if input_params is None or output_params is None:
         raise ValueError("input and output require constant per-tensor int8 qparams")
@@ -371,6 +437,8 @@ def _linear_kernel_args(program, node, constants):
         shift_node,
         -input_params.zp,
         output_params.zp,
+        get_arg(node, "out_quant_min"),
+        get_arg(node, "out_quant_max"),
     )
 
 
@@ -517,7 +585,8 @@ def _conv2d_kernel_args(program, node, constants, size_query, *, depthwise=False
     ):
         return None
     input_params, output_params = (
-        _qparams(program, node, name) for name in ("inp", "out")
+        _qparams(program, node, name, allow_output_clamp=True)
+        for name in ("inp", "out")
     )
     if input_params is None or output_params is None:
         return None
@@ -559,6 +628,8 @@ def _conv2d_kernel_args(program, node, constants, size_query, *, depthwise=False
         shift_node,
         -input_params.zp,
         output_params.zp,
+        get_arg(node, "out_quant_min"),
+        get_arg(node, "out_quant_max"),
         scratch,
     )
 
@@ -644,6 +715,9 @@ class LowerToEsp(ExportedProgramPassBase):
 
         modified = False
         for node in list(graph.nodes):
+            if node.target in _LUT_OPS:
+                modified |= _lower_lut(exported_program, node)
+                continue
             if node.target == exir_ops.edge.fused_quant.linear.default:
                 modified |= _lower_linear(exported_program, node, constants)
                 continue
@@ -671,13 +745,17 @@ class LowerToEsp(ExportedProgramPassBase):
             if lowering is None:
                 continue
             if (
-                node.target == exir_ops.edge.fused_quant.add.default
+                node.target
+                in (
+                    exir_ops.edge.fused_quant.add.default,
+                    exir_ops.edge.fused_quant.sub.default,
+                )
                 and get_arg(node, "alpha") != 1
             ):
                 continue
             target, rescale_fn = lowering
             params = [
-                _qparams(exported_program, node, prefix)
+                _qparams(exported_program, node, prefix, allow_output_clamp=True)
                 for prefix in ("inp", "other", "out")
             ]
             if any(param is None for param in params):
@@ -687,7 +765,14 @@ class LowerToEsp(ExportedProgramPassBase):
                 continue
             target, args = prepared
             with graph.inserting_before(node):
-                replacement = graph.call_function(target, args)
+                replacement = graph.call_function(
+                    target,
+                    (
+                        *args,
+                        get_arg(node, "out_quant_min"),
+                        get_arg(node, "out_quant_max"),
+                    ),
+                )
             replacement.meta = node.meta.copy()
             node.replace_all_uses_with(replacement)
             graph.erase_node(node)

@@ -12,6 +12,8 @@ from executorch.backends.arm.test.tester.test_pipeline import (
     PassPipeline,
     TosaPipelineFP,
 )
+from executorch.exir import EdgeCompileConfig, to_edge
+from executorch.exir.dialects._ops import ops as exir_ops
 
 input_t = Tuple[torch.Tensor]  # Input x
 
@@ -277,3 +279,67 @@ def test_fuse_batch_norm2d_tosa_FP_shared_conv() -> None:
     )
     pipeline.count_tosa_ops({"CONV2D": 2, "MUL": 0, "SUB": 0})
     pipeline.run()
+
+
+@common.parametrize("shared_conv", {"non_conv_input": False, "shared_conv_input": True})
+def test_batch_norm_replacement_conv_preserves_provenance(shared_conv: bool) -> None:
+    class Model(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.producer = (
+                torch.nn.Conv2d(3, 3, kernel_size=1) if shared_conv else torch.nn.ReLU()
+            )
+            self.batch_norm = torch.nn.BatchNorm2d(3)
+
+        def forward(self, x):
+            y = self.producer(x)
+            z = self.batch_norm(y)
+            return (y, z) if shared_conv else (z,)
+
+    model = Model().eval()
+    ep = to_edge(
+        torch.export.export(model, (torch.randn(1, 3, 8, 8),)),
+        compile_config=EdgeCompileConfig(_check_ir_validity=False),
+    ).exported_program()
+    bn_op = exir_ops.edge.aten._native_batch_norm_legit_no_training.default
+    conv_op = exir_ops.edge.aten.convolution.default
+    bn_nodes = [node for node in ep.graph.nodes if node.target == bn_op]
+    assert len(bn_nodes) == 1
+    bn = bn_nodes[0]
+    producer = bn.all_input_nodes[0]
+    if shared_conv:
+        assert producer.target == conv_op
+        assert len(producer.users) > 1
+    else:
+        assert producer.target != conv_op
+        assert len(producer.users) == 1
+
+    original_stack = bn.meta.get("nn_module_stack")
+    assert original_stack
+    assert original_stack != producer.meta.get("nn_module_stack")
+    original_source = [("batch_norm.forward", torch.nn.BatchNorm2d)]
+    bn.meta["source_fn_stack"] = original_source
+    bn.meta["stack_trace"] = "originating BatchNorm stack trace"
+    bn.meta["debug_handle"] = 987654321
+    producer.meta["debug_handle"] = 987654322
+
+    result = FuseBatchNorm2dPass(ep)(ep.graph_module)
+    assert result is not None and result.modified
+    nodes = list(result.graph_module.graph.nodes)
+    assert not any(node.target == bn_op for node in nodes)
+    convs = [node for node in nodes if node.target == conv_op]
+    assert len(convs) == (2 if shared_conv else 1)
+    replacements = [
+        node for node in convs if node.all_input_nodes[0].op == "call_function"
+    ]
+    assert len(replacements) == 1
+    replacement = replacements[0]
+    assert replacement.meta.get("nn_module_stack") == original_stack
+    assert replacement.meta.get("source_fn_stack") == original_source
+    assert "originating BatchNorm stack trace" in replacement.meta.get(
+        "stack_trace", ""
+    )
+    assert replacement.meta.get("debug_handle") == 987654321
+    assert replacement.all_input_nodes[0].meta.get("debug_handle") == 987654322
+    assert isinstance(replacement.meta.get("val"), torch.Tensor)
+    assert tuple(replacement.meta["val"].shape) == (1, 3, 8, 8)

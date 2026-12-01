@@ -17,6 +17,7 @@ from executorch.extension.llm.export.model_metadata import (
     write_logits_to_keep_mode,
     write_max_context_len,
     write_max_seq_len,
+    write_offgraph_kv_dtype,
     write_vocab_size,
 )
 
@@ -37,6 +38,7 @@ def all_methods(logits_to_keep: str, activation_dtype: str) -> dict[str, object]
         **write_activation_dtype(activation_dtype),
         **write_logits_to_keep_mode(logits_to_keep),
         **write_max_seq_len(512),
+        **write_offgraph_kv_dtype("nvfp4"),
         **write_cache_geometry(
             kv_heads=[8, 4, 2],
             head_dims=[64, 80, 96],
