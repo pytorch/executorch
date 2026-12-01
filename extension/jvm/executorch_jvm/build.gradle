@@ -1,0 +1,62 @@
+plugins {
+    id 'java-library'
+    id 'org.jetbrains.kotlin.jvm' version '1.9.23'
+    id 'com.diffplug.spotless' version '8.0.0'
+}
+
+spotless {
+    kotlin {
+        target 'src/**/*.kt'
+        ktfmt()
+    }
+}
+
+repositories {
+    mavenCentral()
+    google()
+}
+
+// The desktop jar targets Java 17 (the AAR stays on Java 11). fbjni's
+// java-only jar requires 17+, and desktop/server deployments are not bound
+// by the Android API-level constraints that keep the AAR on 11.
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}
+
+compileKotlin {
+    kotlinOptions {
+        jvmTarget = "17"
+        freeCompilerArgs += ["-Xjvm-default=all"]
+    }
+}
+
+sourceSets {
+    main {
+        // Platform-neutral API sources shared with the Android AAR
+        // (see extension/java/README.md). Compiled directly into this jar,
+        // keeping it self-contained; spotless cannot target that directory
+        // because it lives outside this module's project dir.
+        java.srcDirs += ['../../java/src/main/java']
+    }
+}
+
+dependencies {
+    // Referenced by the shared sources; both are pure-JVM artifacts and are
+    // never initialized on desktop (native loading goes through
+    // DesktopNativeLoader instead). fbjni ships a dedicated java-only jar for
+    // non-Android consumers; nativeloader publishes a plain jar next to its
+    // AAR.
+    compileOnly 'com.facebook.fbjni:fbjni-java-only:0.7.0'
+    compileOnly 'com.facebook.soloader:nativeloader:0.10.5@jar'
+
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.jetbrains.kotlin:kotlin-test'
+}
+
+test {
+    useJUnit()
+    testLogging {
+        events "passed", "skipped", "failed"
+    }
+}

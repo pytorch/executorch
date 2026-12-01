@@ -1,0 +1,12 @@
+pluginManagement {
+  repositories {
+    google()
+    gradlePluginPortal()
+    mavenCentral()
+    mavenLocal()
+  }
+}
+
+rootProject.name = 'executorch-jvm'
+
+include('executorch_jvm')
