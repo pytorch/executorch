@@ -529,16 +529,17 @@ def _nvfp4_kv_store_kernel(
     b = bh // H
     h = bh % H
     slot = tl.load(SLOT_ptr + t)
+    live = (slot >= 0) & (slot < S)
     row = ((b * S + slot).to(tl.int64) * H + h) * (D // 2 + D // 16)
     half = tl.arange(0, D // 2)
     kbase = K_ptr + b * stride_kb + h * stride_kh + t * stride_kt
     ke = tl.load(kbase + (2 * half) * stride_kd).to(tl.float32)
     ko = tl.load(kbase + (2 * half + 1) * stride_kd).to(tl.float32)
-    _quantize_row_store(ke, ko, KC + row, KC + row + D // 2, slot >= 0, D, ARCH)
+    _quantize_row_store(ke, ko, KC + row, KC + row + D // 2, live, D, ARCH)
     vbase = V_ptr + b * stride_vb + h * stride_vh + t * stride_vt
     ve = tl.load(vbase + (2 * half) * stride_vd).to(tl.float32)
     vo = tl.load(vbase + (2 * half + 1) * stride_vd).to(tl.float32)
-    _quantize_row_store(ve, vo, VC + row, VC + row + D // 2, slot >= 0, D, ARCH)
+    _quantize_row_store(ve, vo, VC + row, VC + row + D // 2, live, D, ARCH)
 
 
 def nvfp4_kv_store(
@@ -553,13 +554,14 @@ def nvfp4_kv_store(
 
     The quantization is ``triton::nvfp4_kv_write``'s without K norm and RoPE,
     so a cache written from the same K/V holds the same bytes. Tokens at
-    negative slots are not written. A plain launch, not an op: the off-graph
+    slots outside [0, S) are not written. A plain launch, not an op: the off-graph
     lowering traces it into the program, which owns the storage mutation.
     """
     B, H, T, D = k.shape
     if (
         v.shape != k.shape
         or k_storage.dtype != torch.uint8
+        or v_storage.dtype != k_storage.dtype
         or k_storage.shape != (B, k_storage.shape[1], H, nvfp4_kv_packed_dim(D))
         or v_storage.shape != k_storage.shape
         or not (k_storage.is_contiguous() and v_storage.is_contiguous())

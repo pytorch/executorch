@@ -14,6 +14,7 @@ quantization error.
 """
 
 import json
+import re
 import unittest
 
 import torch
@@ -51,6 +52,7 @@ from executorch.extension.llm.cache.reference_cache import (
 )
 from executorch.extension.llm.cache.update_and_attend import REGISTRY
 from torch._higher_order_ops.triton_kernel_wrap import triton_kernel_wrapper_functional
+from torch._inductor.utils import run_and_get_cpp_code
 
 N_KV_HEADS = 2
 N_Q_HEADS = 4
@@ -223,15 +225,22 @@ class NVFP4StoreTest(unittest.TestCase):
             v[..., :16] = 0
             slots = torch.randperm(rows, device="cuda")[:tokens]
             slots[3] = -1
-            k_rows, v_rows = _packed(rows, head_dim)
+            slots[5] = rows
+            # One row past the storage, which a slot of `rows` must not reach.
+            k_buf, v_buf = _packed(rows + 1, head_dim)
+            k_rows, v_rows = k_buf[:, :rows], v_buf[:, :rows]
             nvfp4_kv_store(k, v, slots, k_rows, v_rows)
 
             in_graph = [
                 torch.zeros(1, N_KV_HEADS, rows, w, device="cuda", dtype=torch.uint8)
                 for w in (head_dim // 2, head_dim // 16) * 2
             ]
+            # The in-graph write refuses a position past its cache up front.
             torch.ops.triton.nvfp4_kv_write(
-                k.transpose(1, 2), v.transpose(1, 2), slots, *in_graph
+                k.transpose(1, 2),
+                v.transpose(1, 2),
+                torch.where(slots < rows, slots, -1),
+                *in_graph,
             )
             packed = [
                 t
@@ -240,17 +249,22 @@ class NVFP4StoreTest(unittest.TestCase):
             ]
             for actual, expected in zip(packed, in_graph):
                 self.assertTrue(torch.equal(actual, expected), head_dim)
-            # The token at a negative slot is dropped, as the in-graph write
-            # drops a negative position.
+            # Tokens at slots outside the storage are dropped, as the in-graph
+            # write drops them.
             written = torch.zeros(rows, dtype=torch.bool, device="cuda")
-            written[slots[slots >= 0]] = True
+            written[slots[(slots >= 0) & (slots < rows)]] = True
             self.assertFalse(k_rows[:, ~written].any())
+            self.assertFalse(k_buf[:, rows].any() or v_buf[:, rows].any())
 
     def test_store_rejects_storage_of_another_width(self) -> None:
         _, k, v, _ = _inputs(0, 4, 64)
         k_rows, v_rows = _bf16(8, 64)
-        with self.assertRaisesRegex(ValueError, "nvfp4_kv_store"):
-            nvfp4_kv_store(k, v, torch.arange(4, device="cuda"), k_rows, v_rows)
+        packed, _ = _packed(8, 64)
+        for k_storage, v_storage in ((k_rows, v_rows), (packed, v_rows)):
+            with self.assertRaisesRegex(ValueError, "nvfp4_kv_store"):
+                nvfp4_kv_store(
+                    k, v, torch.arange(4, device="cuda"), k_storage, v_storage
+                )
 
 
 class NVFP4SequenceStepTest(unittest.TestCase):
@@ -632,7 +646,8 @@ class OffGraphKVNVFP4CompileTest(unittest.TestCase):
             ]
 
         with inductor_config.patch({"aot_inductor.precompile_headers": False}):
-            lowered = to_edge_transform_and_lower(
+            lowered, code = run_and_get_cpp_code(
+                to_edge_transform_and_lower,
                 programs,
                 partitioner={name: [CudaPartitioner(specs(name))] for name in programs},
                 compile_config=EdgeCompileConfig(_check_ir_validity=False),
@@ -643,9 +658,29 @@ class OffGraphKVNVFP4CompileTest(unittest.TestCase):
                 any("executorch_call_delegate" in str(n.target) for n in graph.nodes),
                 name,
             )
+        # The store writes the runtime-bound storage in place: no uint8 buffer
+        # stands in for it and nothing copies it.
+        launches = re.findall(
+            r"^\s*call__nvfp4_kv_store_kernel_\d+\((.*)\);$", code, re.M
+        )
+        self.assertTrue(launches)
+        for launch in launches:
+            self.assertRegex(
+                launch, r"__et_offgraph_kv_layer_(\d+)_k, __et_offgraph_kv_layer_\1_v"
+            )
+        self.assertNotRegex(
+            code, r"aoti_torch_empty_strided\([^;]*cached_torch_dtype_uint8"
+        )
+        self.assertNotRegex(
+            code, r"aoti_torch_(copy_|clone)\w*\(__et_offgraph_kv_layer"
+        )
 
     def test_cell_layout_lowers(self) -> None:
         self._assert_lowers(layout="cell", max_cells=self.MAX_CELLS)
+
+    @unittest.skipUnless(EXHAUSTIVE, "EXECUTORCH_CUDA_EXHAUSTIVE_TESTS=1")
+    def test_sequence_layout_lowers(self) -> None:
+        self._assert_lowers()
 
 
 if __name__ == "__main__":
