@@ -189,15 +189,21 @@ void GraphBuilder::lower_rope(const Node& node) {
   // of a transposed projection then needs no copy.
   const TensorRef input = rows_arg(node, "input", 0);
   const TensorRef positions = tensor_arg(node, "position_ids", 1);
-  const auto found =
-      rope_factors_.find(require_arg(node, "inv_freq", 2).arg.as_tensor().id);
+  const ValueId inv_freq = require_arg(node, "inv_freq", 2).arg.as_tensor().id;
+  const auto found = rope_factors_.find(inv_freq);
   if (found == rope_factors_.end()) {
     throw std::runtime_error("ggml: rope inv_freq was not indexed at load");
   }
+  // The table may be padded past this rope's pairs: index_rope_frequencies.
+  const auto pairs = static_cast<int64_t>(
+      checked_numel(method_.graph.value(inv_freq).tensor_meta().sizes));
   ggml_tensor* factors = found->second;
+  if (ggml_nelements(factors) != pairs) {
+    factors = ggml_view_1d(instance_.context.get(), factors, pairs, 0);
+  }
   const bool interleaved = bool_arg(node, "interleaved", 3, false);
   const double scale = float_arg(node, "attention_scale", 4, 1.0, true);
-  const int n_dims = 2 * static_cast<int>(ggml_nelements(factors));
+  const int n_dims = 2 * static_cast<int>(pairs);
   if (input.sizes.size() != 4 || positions.sizes.size() != 2 ||
       positions.sizes[0] != 1 || positions.sizes[1] != input.sizes[2] ||
       n_dims > input.sizes[3]) {

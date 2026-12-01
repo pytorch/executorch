@@ -2162,10 +2162,12 @@ class GgmlExecutable final : public EngineExecutable {
   }
 
   // Rope frequency factors are uploaded once, one tensor per distinct table:
-  // layers often hold equal inv_freq constants.
+  // layers often hold equal inv_freq constants. ggml-cpu reads a factor for
+  // every pair of a rotated row, rotated or not, so a table for a partial
+  // rope is padded with unit factors to half its rows' length.
   void index_rope_frequencies() {
     std::map<std::vector<uint8_t>, std::vector<ValueId>> tables;
-    std::unordered_set<ValueId> seen;
+    std::unordered_map<ValueId, int64_t> row_pairs;
     for (const NodeId id : method_.graph.schedule) {
       const Node& node = method_.graph.node(id);
       if (!node.is_call() || op_key(node.target) != "native.rope.default") {
@@ -2176,7 +2178,14 @@ class GgmlExecutable final : public EngineExecutable {
         throw std::runtime_error("ggml: rope inv_freq must be a tensor");
       }
       const ValueId inv_freq = arg.as_tensor().id;
-      if (!seen.insert(inv_freq).second) {
+      const std::vector<int64_t>& rows =
+          method_.graph.value(require_arg(node, "input", 0).arg.as_tensor().id)
+              .tensor_meta()
+              .sizes;
+      const int64_t pairs = rows.empty() ? 0 : rows.back() / 2;
+      const auto [entry, inserted] = row_pairs.emplace(inv_freq, pairs);
+      if (!inserted) {
+        entry->second = std::max(entry->second, pairs);
         continue;
       }
       const auto binding = std::ranges::find_if(
@@ -2216,11 +2225,18 @@ class GgmlExecutable final : public EngineExecutable {
     if (!rope_context_) {
       throw std::runtime_error("ggml: failed to create rope factor context");
     }
+    std::vector<std::vector<float>> padded;
     for (const auto& [raw, users] : tables) {
-      ggml_tensor* tensor = ggml_new_tensor_1d(
-          rope_context_.get(),
-          GGML_TYPE_F32,
-          static_cast<int64_t>(raw.size() / sizeof(float)));
+      int64_t length = static_cast<int64_t>(raw.size() / sizeof(float));
+      for (const ValueId inv_freq : users) {
+        // cppcheck-suppress useStlAlgorithm
+        length = std::max(length, row_pairs.at(inv_freq));
+      }
+      std::vector<float> values(length, 1.0f);
+      std::memcpy(values.data(), raw.data(), raw.size());
+      padded.push_back(std::move(values));
+      ggml_tensor* tensor =
+          ggml_new_tensor_1d(rope_context_.get(), GGML_TYPE_F32, length);
       for (const ValueId inv_freq : users) {
         rope_factors_.emplace(inv_freq, tensor);
       }
@@ -2230,9 +2246,14 @@ class GgmlExecutable final : public EngineExecutable {
     if (!rope_buffer_) {
       throw std::runtime_error("ggml: failed to allocate rope factors");
     }
+    size_t table = 0;
     for (const auto& [raw, users] : tables) {
+      const std::vector<float>& values = padded[table++];
       ggml_backend_tensor_set(
-          rope_factors_.at(users.front()), raw.data(), 0, raw.size());
+          rope_factors_.at(users.front()),
+          values.data(),
+          0,
+          values.size() * sizeof(float));
     }
     ggml_backend_buffer_set_usage(
         rope_buffer_.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
