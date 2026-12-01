@@ -190,6 +190,32 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
       gelu_float.tanh_f32
       gelu_float.tanh_wide_f32
       moe_float.quantized_gemma4_block_f32
+      sdpa_float.causal_decode_d128_f32
+      sdpa_float.causal_decode_d256_f32
+      sdpa_float.causal_decode_d512_f32
+      sdpa_float.causal_decode_d64_f32
+      sdpa_float.causal_decode_gqa8_f32
+      sdpa_float.causal_prefill_d128_f32
+      sdpa_float.causal_prefill_d256_f32
+      sdpa_float.causal_prefill_d512_f32
+      sdpa_float.causal_prefill_d64_f32
+      sdpa_float.causal_prefill_gqa1_f32
+      sdpa_float.causal_prefill_gqa4_f32
+      sdpa_float.causal_prefill_repeat_kv_f32
+      sdpa_float.dynamic_kv_cache_causal_f32
+      sdpa_float.dynamic_kv_cache_gemma_global_f32
+      sdpa_float.dynamic_kv_cache_sliding_f32
+      sdpa_float.dynamic_tokens_f32
+      sdpa_float.gemma_global_decode_256_keys_f32
+      sdpa_float.gemma_global_decode_f32
+      sdpa_float.gemma_global_prefill_f32
+      sdpa_float.gemma_sliding_decode_f32
+      sdpa_float.shared_masks_decode_f32
+      sdpa_float.shared_masks_prefill_f32
+      sdpa_float.sliding_decode_f32
+      sdpa_float.sliding_prefill_f32
+      sdpa_grouped_float.gqa6_d256_decode_f32
+      sdpa_grouped_float.gqa6_d256_prefill_f32
   )
   list(JOIN _native_exact_only ":" _native_exact_filter)
   # Samples of ops the engine does not lower yet. test/runtime/ggml/BUCK keeps
