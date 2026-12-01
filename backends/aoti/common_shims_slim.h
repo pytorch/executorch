@@ -11,6 +11,7 @@
 #include <executorch/backends/aoti/export.h>
 #include <executorch/backends/aoti/slim/core/slim_tensor.h>
 #include <executorch/runtime/core/error.h>
+#include <cstddef>
 #include <cstdint>
 
 namespace executorch {
@@ -92,6 +93,7 @@ AOTI_SHIM_EXPORT int32_t aoti_torch_dtype_int16();
 AOTI_SHIM_EXPORT int32_t aoti_torch_dtype_int8();
 AOTI_SHIM_EXPORT int32_t aoti_torch_dtype_uint8();
 AOTI_SHIM_EXPORT int32_t aoti_torch_dtype_bool();
+AOTI_SHIM_EXPORT size_t aoti_torch_dtype_element_size(int32_t dtype);
 
 // Bytes per element of a dtype code, or 0 for an unsupported one.
 AOTI_SHIM_EXPORT size_t aoti_torch_dtype_element_size(int32_t dtype);

@@ -19,26 +19,23 @@ from install_utils import (
     python_is_compatible,
 )
 
-# Loaded by path because setup.py executes this file without the project directory on sys.path.
-TORCH_VERSION = runpy.run_path(
+_DEPENDENCY_CONFIG = runpy.run_path(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "torch_pin.py")
-)["TORCH_VERSION"]
+)
+PYTORCH_VERSION = _DEPENDENCY_CONFIG["PYTORCH_VERSION"]
+PYTORCH_INDEX_URL = _DEPENDENCY_CONFIG["PYTORCH_INDEX_URL"]
+TORCHVISION_VERSION = _DEPENDENCY_CONFIG["TORCHVISION_VERSION"]
+TORCHAUDIO_VERSION = _DEPENDENCY_CONFIG["TORCHAUDIO_VERSION"]
+TORCHAO_INDEX_URL = _DEPENDENCY_CONFIG["TORCHAO_INDEX_URL"]
+TORCHAO_NIGHTLY_VERSION = _DEPENDENCY_CONFIG["TORCHAO_NIGHTLY_VERSION"]
 
 # The pip repository that hosts nightly torch packages.
 # This will be dynamically set based on CUDA availability and CUDA backend enabled/disabled.
-TORCH_URL_BASE = "https://download.pytorch.org/whl/test"
-TORCHAO_URL_BASE = "https://download.pytorch.org/whl/nightly"
+TORCH_URL_BASE = PYTORCH_INDEX_URL
+TORCHAO_URL_BASE = TORCHAO_INDEX_URL
 TORCHAO_STABLE_VERSION = "0.18.0"
-TORCHAO_NIGHTLY_VERSION = "0.19.0.dev20261118"
-# Newest rocm7.2 TorchAO nightly with compiled kernels (cp310-abi3); later ROCm nightlies
-# are py3-none-any only, and none are published after 0.19.0.dev20260831.
 ROCM_TORCHAO_NIGHTLY_VERSION = "0.19.0.dev20260805"
-# The rocm7.2 index publishes no torch release newer than 2.14.0.
 ROCM_TORCH_VERSION = "2.14.0"
-
-# The domain releases that go with torch_pin.py's TORCH_VERSION; bump them with it.
-TORCHVISION_VERSION = "0.29.2"
-TORCHAUDIO_VERSION = "2.11.1"
 
 
 def torchao_from_source():
@@ -68,8 +65,8 @@ def get_torch_url():
 # Since ExecuTorch often uses main-branch features of pytorch, only the nightly
 # pip versions will have the required features.
 #
-# NOTE: If a newly-fetched version of the executorch repo changes the value of
-# NIGHTLY_VERSION, you should re-run this script to install the necessary
+# NOTE: If a newly-fetched version of the executorch repo changes PYTORCH_VERSION,
+# you should re-run this script to install the necessary
 # package versions.
 #
 # NOTE: If you're changing, make the corresponding change in .ci/docker/ci_commit_pins/pytorch.txt
@@ -110,9 +107,10 @@ def install_requirements(use_pytorch_nightly):
         # Setting use_pytorch_nightly to false to test the pinned PyTorch commit. Note
         # that we don't need to set any version number there because they have already
         # been installed on CI before this step, so pip won't reinstall them
-        (f"torch=={TORCH_VERSION}" if use_pytorch_nightly else "torch"),
-        f"torchao=={torchao_version}",
+        (f"torch=={PYTORCH_VERSION}" if use_pytorch_nightly else "torch"),
     ]
+    if not torchao_from_source():
+        TORCH_PACKAGE.append(f"torchao=={torchao_version}")
 
     # Install the requirements for core ExecuTorch package.
     # `--extra-index-url` tells pip to look for package

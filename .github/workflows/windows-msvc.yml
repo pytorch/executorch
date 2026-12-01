@@ -100,7 +100,8 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $ErrorActionPreference = 'Stop'
-          $torchVersion, $torchIndex = python -c "from install_requirements import TORCH_URL_BASE; from torch_pin import TORCH_VERSION; print(TORCH_VERSION); print(TORCH_URL_BASE)"
+          $torchVersion = python -c "from torch_pin import PYTORCH_VERSION; print(PYTORCH_VERSION)"
+          $torchIndex = python -c "from torch_pin import PYTORCH_INDEX_URL; print(PYTORCH_INDEX_URL)"
           python -m pip install pyyaml "torch==$torchVersion" --extra-index-url "$torchIndex/cpu"
 
       - name: Build ExecuTorch
