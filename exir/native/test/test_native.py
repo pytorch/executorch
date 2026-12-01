@@ -885,19 +885,20 @@ class PackageDeterminismTest(unittest.TestCase):
 
         x = torch.randn(2, 8)
         golden = SampleSet([Sample([Call("forward", [x])])])
-        digests = []
-        with tempfile.TemporaryDirectory() as td:
-            # Saved an hour apart: no writer clock may reach the bytes.
-            for i, now in enumerate((1.7e9, 1.7e9 + 3600)):
-                torch.manual_seed(0)
-                ep = torch.export.export(Model().eval(), (x,))
-                path = os.path.join(td, f"{i}.ptn")
-                with mock.patch("time.time", return_value=now):
-                    to_native(ep).save(path)
-                    write_samples(path, "golden", golden)
-                with open(path, "rb") as f:
-                    digests.append(hashlib.sha256(f.read()).hexdigest())
-        self.assertEqual(digests[0], digests[1])
+        for metadata in (None, {"get_windows": [0, 8], "arch": "llama"}):
+            digests = []
+            with self.subTest(metadata=metadata), tempfile.TemporaryDirectory() as td:
+                # Saved an hour apart: no writer clock may reach the bytes.
+                for i, now in enumerate((1.7e9, 1.7e9 + 3600)):
+                    torch.manual_seed(0)
+                    ep = torch.export.export(Model().eval(), (x,))
+                    path = os.path.join(td, f"{i}.ptn")
+                    with mock.patch("time.time", return_value=now):
+                        to_native(ep, metadata=metadata).save(path)
+                        write_samples(path, "golden", golden)
+                    with open(path, "rb") as f:
+                        digests.append(hashlib.sha256(f.read()).hexdigest())
+                self.assertEqual(digests[0], digests[1])
 
     def test_buffer_access_order_does_not_reach_the_program(self):
         # Gemma 4 computes one rotary table per layer type in the iteration

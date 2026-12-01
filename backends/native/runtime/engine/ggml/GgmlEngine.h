@@ -44,12 +44,15 @@ struct GgmlEngineOptions {
   // Minimum node capacity of each ggml graph and of the backend scheduler;
   // a method whose lowerings need more nodes gets the room they need.
   size_t graph_size = 4096;
-  // Graphs each executable keeps, keyed by the shapes of all inputs and, for
-  // each attention mask that leaves only a key prefix open, that prefix
-  // rounded up to 256 keys: a decode step crossing a 256-key boundary builds
-  // a new graph. A call matching a cached key replays the graph with fresh
-  // input bytes, skipping lowering and allocation; every entry holds its own
-  // scheduler allocation. 0 rebuilds the graph on every call; at most 16.
+  // Graphs each executable keeps, keyed by the shapes of all inputs, whether
+  // each host-computed flag a product is multiplied by is 1 and, for each
+  // host-evaluated attention mask, the range of keys some query attends,
+  // rounded out to 256 keys: a decode step whose range crosses a 256-key
+  // boundary builds a new graph. A call matching a cached key replays the
+  // graph with fresh input bytes, skipping lowering. Entries share the
+  // context's compute buffers, reserved at compile for each method's worst
+  // case, so a hit after another graph ran is laid out in them again. 0
+  // rebuilds the graph on every call; at most 16.
   size_t max_cached_graphs = 1;
   // For testing: answers in place of the GPU whether it runs an attention
   // that reads a KV cache over F16 keys and values, so that a test on any
@@ -57,28 +60,36 @@ struct GgmlEngineOptions {
   // f32_gpu_kv_cache_for_testing). It is asked only about attentions whose
   // shapes the lowering accepts.
   bool (*gpu_runs_f16_attention_for_testing)() = nullptr;
-  // Prints each newly built graph's node count per ggml op to stderr, which
-  // shows whether a lowering rewrite fired.
+  // Prints, for each newly built graph, its node count per ggml op, the
+  // experts and tokens of each expert matmul, the key extents it was built
+  // for, its widest input-dependent dim and its count of matmuls of quantized
+  // weights to stderr, which shows whether a lowering rewrite fired.
   bool print_graph_ops = false;
+  // Prints, after each compile and when the context is destroyed, the
+  // context's constant and compute buffer bytes and the device's free memory
+  // to stderr.
+  bool print_memory = false;
   // Testing only. Default (false): matrix multiplies with an F16 operand
   // accumulate in F16 on CUDA, as llama.cpp's cuBLAS GEMMs do. Set: they
   // accumulate in F32, at 2-3x prefill and 4x decode GEMM time plus a
   // transient F32 weight copy. Ops: F16 linear, matmul, mm, bmm and
   // convolution; CUDA only.
   bool cuda_f32_accumulation_for_testing = false;
-  // ggml backends quantize the activations of a matmul with quantized
-  // weights in their own block format, as llama.cpp does. False is a
-  // debugging mode: weight-only quantized weights (int4 or GGUF) that a
-  // linear or an expert gather reads load dequantized to F32, at 4-8x their
-  // memory, and those matmuls run without activation quantization. Weights
-  // of linears whose activations the model quantizes itself keep their
-  // blocks, as do weights only embeddings read.
-  bool allow_activation_quant_for_weight_only = true;
+  // Testing only. Default (false): ggml backends quantize the activations of
+  // a matmul whose weights alone are quantized (int4 or GGUF) in the weights'
+  // block format, as llama.cpp does. Set: those weights load dequantized to
+  // F32, about 4-12x their packed size by type (q8_0 ~3.8x, q4_k ~7x, q2_k
+  // ~12x), and their matmuls run without activation quantization; weights of
+  // linears whose activations the model quantizes itself keep their blocks,
+  // as do weights only embeddings read. Ops: linear and expert gathers over
+  // weight-only quantized weights.
+  bool dequantize_weight_only_for_testing = false;
   // Testing only. Default (false): topk is llama.cpp's ggml_argsort_top_k, one
   // argsort that leaves a row holding NaN in an unspecified order.
   // Set: NaN ranks above every value, +inf included (below, for the smallest),
   // as eager does, at a NaN key map and a second argsort per topk.
-  // Ops: topk.
+  // Ops: topk, including the largest topk of an F32 last-dim softmax, which
+  // otherwise runs as llama.cpp's MoE router.
   bool exact_topk_for_testing = false;
   // Testing only. Default (false): tanh GELU is ggml_gelu, as in llama.cpp;
   // ggml-cpu reads it from an F16 table, a few 1e-4 off eager in F32.
@@ -98,6 +109,10 @@ struct GgmlEngineOptions {
   // read by scaled_dot_product_attention and the custom SDPA; CUDA and HIP
   // only.
   bool f32_gpu_kv_cache_for_testing = false;
+  // Default (true): nodes that read only unquantized constants are computed
+  // once, when the executable is compiled, and every call reads their
+  // results. False (testing only): they are computed on every call.
+  bool fold_constants = true;
 };
 
 class GgmlEngineContext;
@@ -146,6 +161,10 @@ class GgmlEngineContext final : public EngineContext {
   size_t heap_copied_constant_bytes() const;
   // Bytes of F32 KV caches stored in F16 (see f32_gpu_kv_cache_for_testing).
   size_t f16_kv_cache_bytes() const;
+  // Bytes of the compute buffers every executable of the context shares, and
+  // how often they grew: once per method whose worst case needs more room.
+  size_t compute_buffer_bytes() const;
+  size_t compute_buffer_allocations() const;
 
  private:
   friend class GgmlEngineHost;
@@ -161,6 +180,8 @@ class GgmlEngineContext final : public EngineContext {
 
   std::unique_ptr<EngineExecutable> compile_method(
       const Method& method) override;
+
+  void print_memory(const std::string& when) const;
 
   std::unique_ptr<Impl> impl_;
 };
