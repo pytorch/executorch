@@ -121,7 +121,8 @@ def test_rows_and_w4a16_match_reference(m, pts_kind, dtype):
 def test_w4a16_decode_is_exact(dtype, hip):
     """Every code byte against every finite scale byte: the byte-permute
     decode (and ROCm's FP32 decode, run here on NVIDIA) yields E2M1 * E4M3
-    exactly in the activation dtype, so only FP32 accumulation order and
+    exactly in the activation dtype. An identity input checks exactness; a
+    random one checks the scaled path, where only FP32 accumulation order and
     output rounding separate it from FP64."""
     k = 4096
     q = torch.arange(256, device="cuda", dtype=torch.uint8).repeat(k // 512, 1)
@@ -134,6 +135,28 @@ def test_w4a16_decode_is_exact(dtype, hip):
     w = torch.tensor(E2M1, device="cuda", dtype=torch.float64)[codes]
     w = w * s.view(torch.float8_e4m3fn).double().repeat_interleave(16, 1)
     expected = (x.double() @ w.T) * pts.double()
+    # Columns 0..511 hold every code byte under every scale row.
+    eye = torch.eye(512, k, device="cuda", dtype=dtype)
+    cfg = small_m._w4a16_permute.configs[0]
+    y = torch.empty((1, 512, 126), device="cuda")
+    grid = (triton.cdiv(512, cfg.kwargs["BM"]) * triton.cdiv(126, cfg.kwargs["BN"]), 1)
+    small_m._w4a16_permute.fn[grid](
+        eye,
+        q,
+        s,
+        torch.ones(1, device="cuda"),
+        y,
+        512,
+        126,
+        k,
+        1,
+        **cfg.kwargs,
+        PERMUTE=hip is None,
+        UNIT_SCALE=True,
+        num_warps=cfg.num_warps,
+        num_stages=cfg.num_stages,
+    )
+    assert torch.equal(y[0], w[:, :512].T.float())
     for split in (1, 4):
         with mock.patch.object(torch.version, "hip", hip):
             y = small_m.launch_w4a16(x, q, s, pts, False, split)
@@ -152,8 +175,10 @@ def test_w4a16_decode_is_exact(dtype, hip):
     ),
     ids=str,
 )
-def test_w4a16_large_tiles_match_reference(config):
-    """Buckets 32 and 64 may pick any tile; autotuning checks only the pick."""
+@pytest.mark.parametrize("permute", [True, False])
+def test_w4a16_large_tiles_match_reference(config, permute):
+    """Buckets 32 and 64 may pick any tile, in either decode (ROCm takes the
+    FP32 one); autotuning checks only the pick."""
     n, k, m = 200, 1040, 33
     q, s = weight(n, k, seed=2)
     pts = make_pts("row", n)
@@ -174,7 +199,7 @@ def test_w4a16_large_tiles_match_reference(config):
             k,
             split,
             **meta,
-            PERMUTE=True,
+            PERMUTE=permute,
             ROW_PTS=True,
             num_warps=config.num_warps,
             num_stages=config.num_stages,

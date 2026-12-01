@@ -13,6 +13,7 @@ heads (for GQA/MQA) in float32 for numerical stability.
 Test parametrization adapted from FlashAttention (tests/cute/test_flash_attn.py).
 """
 
+import contextlib
 import importlib
 import itertools
 import unittest
@@ -792,10 +793,11 @@ class TestTritonSdpa(unittest.TestCase):
             )
         )
         B, H_q, H_kv = 1, 4, 2
-        Lq, kv_len, Lk = 512, 4096, 16384
+        kv_len, Lk = 4096, 16384
 
-        for D in (64, 128):
-            with self.subTest(D=D):
+        # Five rows: a query block shorter than the TMA tile.
+        for D, Lq in ((64, 512), (128, 512), (64, 5)):
+            with self.subTest(D=D, Lq=Lq):
                 self.assertIsNotNone(sdpa_module._tma_prefill_config(D, Lq))
                 torch.manual_seed(D)
                 q = torch.randn(B, H_q, Lq, D, dtype=torch.bfloat16, device="cuda")
@@ -941,42 +943,87 @@ class TestTritonSdpa(unittest.TestCase):
             self.sdpa(q, k, v, is_causal=True)
 
     def test_symbolic_query_length_keeps_its_range(self):
-        """Lowering a masked call with a symbolic L_q keeps the declared range:
-        a guard on L_q (head_dim 128 picks its TMA tiles by L_q) would pin the
+        """Lowering a call with a symbolic L_q keeps the declared range: a
+        guard on L_q (the TMA path and its tiles depend on it) would pin the
         method's width to the side of the example it took."""
         from executorch.backends.cuda.cuda_backend import CudaBackend
         from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
         from executorch.exir import EdgeCompileConfig, to_edge_transform_and_lower
 
-        class Attend(torch.nn.Module):
-            def forward(self, q, k, v, mask):
-                return torch.ops.triton.sdpa(q, k, v, mask, enable_gqa=True)
+        sdpa_module = importlib.import_module(
+            "executorch.backends.cuda.triton.kernels.sdpa"
+        )
 
-        H_q, H_kv, Lq, Lk, D = 32, 2, 576, 256, 128
-        q = torch.randn(1, H_q, Lq, D, dtype=torch.bfloat16, device="cuda")
-        k = torch.randn(1, H_kv, Lk, D, dtype=torch.bfloat16, device="cuda")
-        mask = torch.ones(1, 1, Lq, Lk, dtype=torch.bool, device="cuda")
-        width = torch.export.Dim("width", min=65, max=4096)
-        program = torch.export.export(
-            Attend(),
-            (q, k, k, mask),
-            dynamic_shapes=({2: width}, None, None, {2: width}),
-        )
-        plan = (
-            to_edge_transform_and_lower(
-                program,
-                partitioner=[
-                    CudaPartitioner(
-                        [CudaBackend.generate_method_name_compile_spec("forward")]
+        class Attend(torch.nn.Module):
+            def forward(self, q, k, v, mask, kv_len):
+                return torch.ops.triton.sdpa(
+                    q, k, v, mask, 0.0, mask is None, 0.0, True, kv_len
+                )
+
+        # (D, traced L_q, masked, SM90): the masked call; a call that can
+        # take TMA; one that cannot (D = 256) whose L_kv check came first; the
+        # same D = 128 call before SM90; a D = 64 call at a short traced L_q.
+        cases = [
+            (128, 576, True, None),
+            (128, 576, False, True),
+            (256, 4, False, True),
+            (128, 576, False, False),
+            (64, 4, False, True),
+        ]
+        H_q, H_kv, Lk = 4, 2, 16384
+        for D, Lq, masked, sm90 in cases:
+            with self.subTest(D=D, Lq=Lq, masked=masked, sm90=sm90):
+                torch._dynamo.reset()
+                q = torch.randn(1, H_q, Lq, D, dtype=torch.bfloat16, device="cuda")
+                k = torch.randn(1, H_kv, Lk, D, dtype=torch.bfloat16, device="cuda")
+                mask = (
+                    torch.ones(1, 1, Lq, Lk, dtype=torch.bool, device="cuda")
+                    if masked
+                    else None
+                )
+                kv_len = torch.tensor([Lk // 2], device="cuda")
+                width = torch.export.Dim("width", min=2, max=4096)
+                program = torch.export.export(
+                    Attend(),
+                    (q, k, k, mask, kv_len),
+                    dynamic_shapes=(
+                        {2: width},
+                        None,
+                        None,
+                        {2: width} if masked else None,
+                        None,
+                    ),
+                )
+                arch = (
+                    contextlib.nullcontext()
+                    if sm90 is None
+                    else mock.patch.object(
+                        sdpa_module,
+                        "_cuda_compile_target_is_sm90_or_newer",
+                        return_value=sm90,
                     )
-                ],
-                compile_config=EdgeCompileConfig(_check_ir_validity=False),
-            )
-            .to_executorch()
-            .executorch_program.execution_plan[0]
-        )
-        widths = [plan.values[i].val.sizes[2] for i in (plan.inputs[0], plan.inputs[3])]
-        self.assertEqual(widths, [4096, 4096])
+                )
+                with arch:
+                    plan = (
+                        to_edge_transform_and_lower(
+                            program,
+                            partitioner=[
+                                CudaPartitioner(
+                                    [
+                                        CudaBackend.generate_method_name_compile_spec(
+                                            "forward"
+                                        )
+                                    ]
+                                )
+                            ],
+                            compile_config=EdgeCompileConfig(_check_ir_validity=False),
+                        )
+                        .to_executorch()
+                        .executorch_program.execution_plan[0]
+                    )
+                carrying = (0, 3) if masked else (0,)
+                widths = [plan.values[plan.inputs[i]].val.sizes[2] for i in carrying]
+                self.assertEqual(widths, [4096] * len(carrying))
 
 
 if __name__ == "__main__":

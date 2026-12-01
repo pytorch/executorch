@@ -93,16 +93,16 @@ def record_calls(monkeypatch, module, names, calls):
 @pytest.mark.parametrize(
     "mode,native,rows,fp32,impl,expected",
     [
-        ("w4a16", True, 37, False, "auto", "nvfp4_w4a16"),
+        ("w4a16", True, 65, False, "auto", "nvfp4_w4a16"),
         ("w4a16", False, 1, False, "auto", "nvfp4_gemv"),
         # Without native FP4, auto dequantizes only above 128 rows: the
         # 64-row bucket (test_small_m_routing), then the fused W4A16 kernel.
         ("auto", False, 129, False, "auto", "nvfp4_dequant"),
         ("auto", False, 128, False, "auto", "nvfp4_w4a16"),
-        ("auto", False, 65, False, "kernel", "nvfp4_w4a16"),
+        ("auto", False, 129, False, "kernel", "nvfp4_w4a16"),
         ("w4a16", False, 37, False, "dequant", "nvfp4_dequant"),
         # The FP32 prefill policy and w4a4 keep the fused kernels.
-        ("auto", False, 65, True, "auto", "nvfp4_w4a16"),
+        ("auto", False, 129, True, "auto", "nvfp4_w4a16"),
         ("w4a4", True, 65, False, "dequant", "nvfp4_w4a4"),
         # Without native FP4, auto decode times W4A16 against W4A8.
         ("auto", False, 1, False, "dequant", "nvfp4_auto_decode"),
@@ -119,7 +119,9 @@ def record_calls(monkeypatch, module, names, calls):
         # A dynamic M is never statically small: prefill. Bounded by 64 it
         # keeps the fused kernels (without native FP4 the 64-row bucket).
         ("auto", True, ("dynamic", 64), True, "auto", "nvfp4_auto_prefill"),
-        ("w4a16", True, ("dynamic", 64), False, "auto", "nvfp4_w4a16"),
+        ("w4a16", True, ("dynamic", 128), False, "auto", "nvfp4_w4a16"),
+        # Without native FP4 a dynamic M stays fused only bounded by 64.
+        ("auto", False, ("dynamic", 128), False, "auto", "nvfp4_dequant"),
         ("auto", False, ("dynamic", 4096), False, "auto", "nvfp4_dequant"),
     ],
 )
@@ -196,8 +198,11 @@ def test_linear_routing(mode, native, rows, fp32, impl, expected, monkeypatch):
         ("w4a8", False, 8, {}, (8, False, True)),
         ("w4a8", True, 8, {}, (8, False, True)),
         ("auto", True, 1, {}, None),
-        # Above 16 rows only GPUs without native FP4 take the buckets.
+        # Above 16 rows, native FP4 keeps auto on its native prefill kernel;
+        # weight-only linears take the buckets on every GPU.
         ("auto", True, 17, {}, None),
+        ("w4a16", True, 37, {}, (64, False, True)),
+        ("w4a8", True, 37, {}, (64, False, True)),
         ("auto", False, 17, {}, (32, False, False)),
         ("auto", False, 64, {}, (64, False, False)),
         ("w4a8", False, 37, {}, (64, False, True)),

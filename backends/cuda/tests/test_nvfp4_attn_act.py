@@ -356,7 +356,7 @@ class TestDispatchDecisions(CleanEnv):
             for m, kernel in (
                 (1, "nvfp4_gemv"),
                 (8, "nvfp4_small_m_gemm_m8:weight_only"),
-                (64, "nvfp4_w4a16" if native else "nvfp4_small_m_gemm_m64:weight_only"),
+                (64, "nvfp4_small_m_gemm_m64:weight_only"),
                 (4096, "nvfp4_w4a16" if native else "dequant"),
             ):
                 self.assertEqual(self._calls("bf16", m, native), [kernel], (native, m))
@@ -364,7 +364,13 @@ class TestDispatchDecisions(CleanEnv):
     def test_policies(self):
         cases = [
             # w4a16 keeps BF16 activations: no MXFP8 prefill, no W4A8 decode.
-            ("mxfp8", 64, True, {"ET_CUDA_NVFP4_ACT": "w4a16"}, "nvfp4_w4a16"),
+            (
+                "mxfp8",
+                64,
+                True,
+                {"ET_CUDA_NVFP4_ACT": "w4a16"},
+                "nvfp4_small_m_gemm_m64:weight_only",
+            ),
             ("mxfp8", 4096, True, {"ET_CUDA_NVFP4_ACT": "w4a16"}, "nvfp4_w4a16"),
             ("mxfp8", 4096, False, {"ET_CUDA_NVFP4_ACT": "w4a16"}, "dequant"),
             ("mxfp8", 1, False, {"ET_CUDA_NVFP4_ACT": "w4a16"}, "nvfp4_gemv"),
@@ -447,6 +453,10 @@ class TestDispatchDecisions(CleanEnv):
             ["nvfp4_w4a16"],
         )
         self.assertEqual(
+            self._calls("bf16", 64, False, env=fp32, dtype=torch.float32),
+            ["nvfp4_small_m_gemm_m64:weight_only"],
+        )
+        self.assertEqual(
             self._calls("mxfp8", 256, True, env=fp32, dtype=torch.float32),
             ["nvfp4_mxfp8"],
         )
@@ -478,7 +488,8 @@ class TestDispatchDecisions(CleanEnv):
         for native in (True, False):
             env = {"ET_CUDA_NVFP4_MXFP8_EMULATE": "1"}
             self.assertEqual(
-                self._calls("mxfp8", 64, native, env=env, k=1040), ["nvfp4_w4a16"]
+                self._calls("mxfp8", 64, native, env=env, k=1040),
+                ["nvfp4_small_m_gemm_m64:weight_only"],
             )
             self.assertEqual(
                 self._calls("mxfp8", 4096, native, env=env, k=1040),
