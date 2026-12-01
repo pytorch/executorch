@@ -1881,6 +1881,61 @@ TEST(GgmlEngineTest, Fp16CacheUpdateSkipsCastOfFreshSource) {
   EXPECT_EQ(run("state", cache), fresh_copies + 1);
 }
 
+// --flash_attention: auto and on lower attention to one flash_attn_ext; off to
+// the attention without it (two mul_mats around a masked soft_max).
+TEST(GgmlEngineTest, FlashAttentionOptionSelectsTheAttentionLowering) {
+  const auto run = [](GgmlFlashAttention mode, std::vector<float>& out) {
+    TestProgram program;
+    program.input("q", fbs::ScalarType::FLOAT, {1, 2, 3, 8});
+    program.input("k", fbs::ScalarType::FLOAT, {1, 2, 5, 8});
+    program.input("v", fbs::ScalarType::FLOAT, {1, 2, 5, 8});
+    program.call(
+        "attended",
+        "torch.ops.aten.scaled_dot_product_attention.default",
+        {{"query", std::string("q")},
+         {"key", std::string("k")},
+         {"value", std::string("v")},
+         {"is_causal", BoolValue{true}}},
+        fbs::ScalarType::FLOAT,
+        {1, 2, 3, 8});
+    auto host = GgmlEngineHost::create(
+        GgmlEngineOptions{.print_graph_ops = true, .flash_attention = mode});
+    auto context = make_context(*host, program.finish("attended"));
+    auto executable = context->compile("forward");
+    for (size_t input = 0; input < 3; ++input) {
+      const size_t n = input == 0 ? 48 : 80;
+      std::vector<float> x(n);
+      for (size_t i = 0; i < n; ++i) {
+        x[i] = static_cast<float>((i * 7 + input * 3) % 11) / 8.0f - 0.6f;
+      }
+      executable->set_input(input, x.data(), x.size(), ScalarType::Float);
+    }
+    ::testing::internal::CaptureStderr();
+    executable->execute();
+    const std::string ops = ::testing::internal::GetCapturedStderr();
+    out.resize(48);
+    executable->get_output(0, out.data(), out.size(), ScalarType::Float);
+    const auto count = [&](const std::string& op) {
+      const size_t at = ops.find(" " + op + "=");
+      return at == std::string::npos
+          ? 0
+          : std::stoi(ops.substr(at + op.size() + 2));
+    };
+    return std::array<int, 3>{
+        count("FLASH_ATTN_EXT"), count("SOFT_MAX"), count("MUL_MAT")};
+  };
+  std::vector<float> automatic, on, off;
+  const auto automatic_ops = run(GgmlFlashAttention::Auto, automatic);
+  EXPECT_EQ(automatic_ops, (std::array<int, 3>{1, 0, 0}));
+  EXPECT_EQ(run(GgmlFlashAttention::On, on), automatic_ops);
+  EXPECT_EQ(on, automatic);
+  EXPECT_EQ(run(GgmlFlashAttention::Off, off), (std::array<int, 3>{0, 1, 2}));
+  for (size_t i = 0; i < off.size(); ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_NEAR(off[i], on[i], 1e-5f);
+  }
+}
+
 TEST(GgmlEngineTest, RejectsDtypesGgmlCannotConvert) {
   for (const fbs::ScalarType dtype :
        {fbs::ScalarType::BYTE,
