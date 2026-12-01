@@ -1,4 +1,5 @@
 import contextlib
+import functools
 import logging
 import operator
 import os
@@ -24,6 +25,9 @@ from executorch.backends.qualcomm._passes import (
     RecomposeRmsNorm,
     Remove0DTensor,
     RemoveRedundancy,
+    ResolveDebugHandle,
+    TagPositionalSinCos,
+    TagQuantIO,
 )
 from executorch.backends.qualcomm._passes.qnn_pass_manager import (
     get_qnn_pass_manager_cls,
@@ -55,6 +59,7 @@ from executorch.backends.qualcomm.partition.utils import (
 from executorch.backends.qualcomm.qnn_preprocess import QnnBackend
 from executorch.backends.qualcomm.quantizer.quantizer import QnnQuantizer, QuantDtype
 from executorch.backends.qualcomm.recipes.qnn_recipe_provider import QNNRecipeProvider
+from executorch.backends.qualcomm.recipes.qnn_recipe_types import QNNRecipeType
 from executorch.backends.qualcomm.serialization.qc_schema import (
     QcomChipset,
     QnnExecuTorchBackendType,
@@ -77,6 +82,7 @@ from executorch.backends.qualcomm.utils.constants import (
     QCOM_AXIS_ORDER,
     QCOM_DTYPE,
     QCOM_ENCODING,
+    QCOM_FALLBACK_NODE,
     QCOM_PASS_ACTIVATE_KEY,
     QCOM_QUANT_ATTRS,
     QCOM_QUANT_MAX,
@@ -90,10 +96,11 @@ from executorch.backends.qualcomm.utils.utils import (
     generate_gpu_compiler_spec,
     generate_htp_compiler_spec,
     generate_qnn_executorch_compiler_spec,
+    qnn_edge_config,
     skip_annotation,
     to_edge_transform_and_lower_to_qnn,
 )
-from executorch.exir import EdgeCompileConfig, to_edge
+from executorch.exir import EdgeCompileConfig, to_edge, to_edge_transform_and_lower
 from executorch.exir.backend.backend_details import PreprocessResult
 from executorch.exir.debug_handle_utils import DEBUG_HANDLE_KEY
 from executorch.exir.dialects._ops import ops as exir_ops
@@ -350,6 +357,17 @@ def skip_without_qnn_sdk(test, reason):
     # real error that the caller reports, not a reason to skip.
     if not QNN_SDK_SET_UP:
         test.skipTest(f"QNN SDK not available: {reason}")
+
+
+@contextlib.contextmanager
+def stubbed_recipe_setup():
+    # Builds QNN recipes without setting up the QNN SDK or changing torch
+    # flags for the other tests.
+    provider = "executorch.backends.qualcomm.recipes.qnn_recipe_provider"
+    with patch(f"{provider}.setup_qnn_sdk"), patch(
+        f"{provider}.disable_mkldnn_on_amd"
+    ), patch("executorch.backends.qualcomm.utils.utils.setup_qnn_sdk"):
+        yield
 
 
 def stubbed_compiler_specs(backend_options):
@@ -1302,12 +1320,17 @@ class TestPasses(unittest.TestCase):
                 self.state.fill_(1.0)
                 return x + super().forward(self.state)
 
+        class ChainedNorm(ScaledNorm):  # a norm of a norm
+            def forward(self, x):
+                return super().forward(super().forward(x))
+
         # QNN's RmsNorm takes a mean over the last of 1 to 4 dims, kept as a
         # dim, with static sizes and a constant eps. Anything else stays
         # decomposed, since rms_norm has no CPU kernel. With the HTP float16
         # specs passed here, a norm whose weight is not one value per channel
-        # has its normalization rebuilt alone. A norm of constants is rebuilt
-        # here, since its result meets the input.
+        # has its normalization rebuilt alone. A norm of constants stays
+        # decomposed, since it reads no runtime value, but one of a buffer the
+        # model updates does read one.
         bf16 = torch.bfloat16
         dynamic = {"x": {0: torch.export.Dim("n", min=2)}}
         scale, weight = torch.tensor(2.0), torch.randn(32)
@@ -1323,9 +1346,10 @@ class TestPasses(unittest.TestCase):
                 (ScaledNorm(weight, dim=0), torch.randn(32, 32), None, []),
                 (ScaledNorm(weight, dim=None), torch.randn(32, 32), None, []),
                 (ScaledNorm(weight, keepdim=False), torch.randn(32, 32), None, []),
-                (TableNorm(scale), torch.randn(4, 32), None, [False]),
-                (TableNorm(weight), torch.randn(4, 32), None, [True]),
+                (TableNorm(scale), torch.randn(4, 32), None, []),
+                (TableNorm(weight), torch.randn(4, 32), None, []),
                 (StateNorm(), torch.randn(4, 32), None, [False]),
+                (ChainedNorm(weight), torch.randn(4, 32), None, [True, True]),
             )
         ):
             with self.subTest(row=i, model=type(model).__name__):
@@ -1488,10 +1512,11 @@ class TestPasses(unittest.TestCase):
                 return x + norm if self.add_input else norm
 
         # Only HTP drops a partition that reads nothing at runtime, so a norm of
-        # constants in a graph that reads no runtime value stays decomposed for
-        # HTP and for a pass that does not know the backend. A buffer the model
-        # updates is a runtime value, also in the program fresh from
-        # torch.export that to_edge_transform_and_lower_to_qnn passes in.
+        # constants stays decomposed for HTP and for a pass that does not know
+        # the backend, even when its result meets an input: later passes may
+        # fold or move what its partition reads. A buffer the model updates is
+        # a runtime value, also in the program fresh from torch.export that
+        # to_edge_transform_and_lower_to_qnn passes in.
         x = torch.randn(4, 32)
         for backend, backend_options, kept_alone in (
             ("htp", generate_htp_compiler_spec(use_fp16=True), []),
@@ -1520,7 +1545,7 @@ class TestPasses(unittest.TestCase):
                     )(ep.graph_module)
                     self.assertEqual(
                         self._rms_norm_kept_weights(ep.graph_module),
-                        [True] if add_input or update else kept_alone,
+                        [True] if update else kept_alone,
                     )
                     torch.testing.assert_close(ep.module()(x), model(x))
 
@@ -1538,16 +1563,12 @@ class TestPasses(unittest.TestCase):
                 norm = self.weight * (t * rms)
                 return self.use(x, norm)
 
-        # The partitioner merges the norm into a partition that reads x, also
-        # one it is not connected to, unless a CPU op between them would make a
-        # cycle. With only CPU ops reading x, or with such a cycle, the norm is
-        # in a partition of constants, which HTP drops, and rms_norm has no CPU
-        # kernel.
+        # For HTP a norm of constants stays decomposed, whatever reads it.
         x = torch.randn(4, 32)
         for name, use, skip_ops, rebuilt in (
-            ("add", lambda x, norm: x + norm, None, True),
+            ("add", lambda x, norm: x + norm, None, False),
             ("skipped sub", lambda x, norm: x - norm, {"aten.sub.Tensor"}, False),
-            ("mask index", lambda x, norm: norm[x > 0], None, True),
+            ("mask index", lambda x, norm: norm[x > 0], None, False),
             ("prod", lambda x, norm: x + norm.prod(-1, keepdim=True), None, False),
         ):
             with self.subTest(use=name):
@@ -1572,7 +1593,7 @@ class TestPasses(unittest.TestCase):
                 )
                 torch.testing.assert_close(ep.module()(x), model(x))
 
-    def test_recompose_rms_norm_counts_cpu_results_as_runtime_values(self):
+    def test_recompose_rms_norm_leaves_a_norm_of_a_cpu_result_of_constants(self):
         class ShiftedTableNorm(torch.nn.Module):
             def __init__(self):
                 super().__init__()
@@ -1585,11 +1606,13 @@ class TestPasses(unittest.TestCase):
                 return self.weight * (t * rms)
 
         # A skipped sub runs on CPU, and the partitioner counts its output as a
-        # runtime value, so it delegates the norm, which overflows in fp16
-        # unless it is rebuilt. Without the skip nothing reads a runtime value.
+        # runtime value. ConstantFolding still folds the sub of a buffer, which
+        # would leave a rebuilt norm in a partition of constants, so the norm
+        # stays decomposed, and folding computes it in float32. With
+        # ConstantFolding off, HTP float16 runs it in float16.
         x = torch.randn(4, 32)
         model = ShiftedTableNorm()
-        for skip_ops, kept_weights in (({"aten.sub.Tensor"}, [True]), (None, [])):
+        for skip_ops, kept_weights in (({"aten.sub.Tensor"}, []), (None, [])):
             with self.subTest(skip_ops=skip_ops):
                 exported = get_qnn_pass_manager_cls()().transform_for_export_pipeline(
                     torch.export.export(model, (x,), strict=True)
@@ -2860,6 +2883,551 @@ class TestPasses(unittest.TestCase):
                     exir_ops.edge.aten.linear.default,
                     [node.target for node in cpu_nodes],
                 )
+
+    def test_partitioner_keeps_positional_sin_cos_in_float32(self):
+        class Embedding(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(8, 8)
+
+            def forward(self, t, x):
+                period = 4e-3 * 1000 ** torch.linspace(0, 1, 8)
+                return torch.sin(t * (2 * torch.pi / period)) + torch.cos(
+                    self.linear(x)
+                )
+
+        sample_input = (torch.rand(4, 1), torch.randn(4, 8))
+        compiler_specs = generate_qnn_executorch_compiler_spec(
+            soc_model=QcomChipset.SM8650,
+            backend_options=generate_htp_compiler_spec(use_fp16=True),
+        )
+        passes_job = get_qnn_pass_manager_cls().get_capture_program_passes()
+        passes_job[TagPositionalSinCos][QCOM_PASS_ACTIVATE_KEY] = False
+        for job in (None, passes_job):
+            with self.subTest(tag_positional_sin_cos=job is None):
+                try:
+                    edge = to_edge_transform_and_lower_to_qnn(
+                        Embedding().eval(),
+                        sample_input,
+                        compiler_specs,
+                        passes_job=job,
+                    )
+                except RuntimeError as e:
+                    if "Failed to initialize QNN backend" in str(e):
+                        skip_without_qnn_sdk(self, e)
+                    raise
+                nodes = [
+                    node
+                    for node in edge.exported_program().graph.nodes
+                    if node.op == "call_function"
+                ]
+                cpu_sin = [
+                    node
+                    for node in nodes
+                    if node.target == exir_ops.edge.aten.sin.default
+                ]
+                # The sin of a positional angle and the mul computing the angle
+                # run on CPU in float32 unless the pass is off, while the cos
+                # of an activation stays delegated with the linear before it,
+                # in one delegate either way.
+                self.assertEqual(len(cpu_sin), int(job is None))
+                for sin in cpu_sin:
+                    self.assertEqual(sin.args[0].target, exir_ops.edge.aten.mul.Tensor)
+                self.assertNotIn(
+                    exir_ops.edge.aten.cos.default, [node.target for node in nodes]
+                )
+                self.assertEqual(
+                    sum("call_delegate" in str(node.target) for node in nodes), 1
+                )
+
+    @staticmethod
+    def _positional_edge_graph(
+        module, sample_input, compiler_specs, backend_type, **kwargs
+    ):
+        # The graph after the QNN to_edge passes. Without the partitioner,
+        # the ops it keeps whole, like stack and linear, are decomposed.
+        pass_manager = get_qnn_pass_manager_cls(backend_type)()
+        program = pass_manager.transform_for_export_pipeline(
+            torch.export.export(
+                module,
+                sample_input,
+                dynamic_shapes=kwargs.pop("dynamic_shapes", None),
+                strict=True,
+            )
+        )
+        return to_edge_transform_and_lower(
+            program,
+            transform_passes=pass_manager.get_to_edge_transform_passes(
+                program, compiler_specs=compiler_specs, **kwargs
+            ),
+            compile_config=qnn_edge_config(),
+        ).exported_program()
+
+    @staticmethod
+    def _computing_nodes(node):
+        nodes, stack = {node}, list(node.all_input_nodes)
+        while stack:
+            arg = stack.pop()
+            if arg not in nodes and arg.op == "call_function":
+                nodes.add(arg)
+                stack.extend(arg.all_input_nodes)
+        return nodes
+
+    @classmethod
+    def _is_fully_tagged(cls, node):
+        return all(
+            arg.meta.get(QCOM_FALLBACK_NODE)
+            for arg in cls._computing_nodes(node)
+            if not isinstance(arg.meta["val"], torch.SymInt)
+        )
+
+    def test_tag_positional_sin_cos(self):
+        class Embeddings(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("freqs", torch.linspace(1, 1000, 8))
+                self.linear = torch.nn.Linear(8, 8)
+
+            def forward(self, t, mask, x):
+                # An integer cumsum is exact, so it is followed as a position.
+                positions = mask.cumsum(-1).unsqueeze(-1).float()
+                # Offset positions, as a decoder step after a prefix builds them.
+                offsets = (mask > 0).sum(-1) + torch.ones(4, dtype=torch.bool).cumsum(0)
+                float_offsets = (mask > 0).sum(-1) + torch.ones(4).cumsum(0)
+                return (
+                    torch.sin(t * torch.linspace(1, 1000, 8)),
+                    torch.cos(positions * self.freqs),
+                    torch.cos(offsets.unsqueeze(-1).float() * self.freqs),
+                    torch.cos(float_offsets.unsqueeze(-1) * self.freqs),
+                    torch.sin(
+                        t * (torch.arange(8) * -torch.log(torch.tensor(1e4))).exp()
+                    ),
+                    # Buffers, as large as a batch one angle, are not inputs,
+                    # nor are integers built from constants, like linspace's.
+                    torch.sin(t[:1] * self.freqs),
+                    torch.sin(t[:1] * torch.linspace(1, 1000, 8)),
+                    # Integer positions may read a mask as large as the angle.
+                    torch.cos((x > 0).sum(-1, keepdim=True).float() * self.freqs),
+                    torch.sin(self.linear(x) * self.freqs),
+                    torch.sin(t),
+                    torch.sin(t.view(-1)),
+                    # Larger than t, but made by views only, so it holds no
+                    # new angles.
+                    torch.sin(t.expand(4, 8)),
+                    torch.sin((t * self.freqs).half()),
+                    # Integers computed from an activation stay delegated, and
+                    # so does their angle.
+                    torch.cos(
+                        (self.linear(x).sum(-1) > 0).cumsum(-1).unsqueeze(-1).float()
+                        * self.freqs
+                    ),
+                    torch.cos(
+                        (x.sum(-1) > 0).cumsum(-1).unsqueeze(-1).float()
+                        * torch.linspace(1, 1000, 16)
+                    ),
+                    # Not larger than its inputs, so not a positional angle.
+                    torch.sin(x * 30),
+                    torch.sin(torch.cat([t, t]) * 30),
+                    torch.sin(mask.float() * 30),
+                    torch.sin(mask * 30),
+                )
+
+        htp_fp16 = stubbed_compiler_specs(generate_htp_compiler_spec(use_fp16=True))
+        htp, gpu = (
+            QnnExecuTorchBackendType.kHtpBackend,
+            QnnExecuTorchBackendType.kGpuBackend,
+        )
+        passes_job = get_qnn_pass_manager_cls().get_capture_program_passes()
+        passes_job[TagPositionalSinCos][QCOM_PASS_ACTIVATE_KEY] = False
+        sample_input = (
+            torch.rand(4, 1),
+            torch.ones(4, dtype=torch.int64),
+            torch.randn(4, 8),
+        )
+        none = [False] * 19
+        for name, compiler_specs, backend_type, quantized, expected in (
+            ("htp fp16", htp_fp16, htp, None, [True] * 8 + none[8:]),
+            ("quantized sin and cos", htp_fp16, htp, "sin_cos", none),
+            ("quantized angles", htp_fp16, htp, "angle", none),
+            (
+                "htp quantized",
+                stubbed_compiler_specs(generate_htp_compiler_spec(use_fp16=False)),
+                htp,
+                None,
+                none,
+            ),
+            (
+                "gpu",
+                stubbed_compiler_specs(generate_gpu_compiler_spec()),
+                gpu,
+                None,
+                none,
+            ),
+        ):
+            with self.subTest(name):
+                edge_program = self._positional_edge_graph(
+                    Embeddings(),
+                    sample_input,
+                    compiler_specs,
+                    backend_type,
+                    passes_job=passes_job if quantized else None,
+                )
+                graph_module = edge_program.graph_module
+                outputs = graph_module.graph.output_node().args[0]
+                for node in outputs if quantized else []:
+                    node = node.args[0] if quantized == "angle" else node
+                    node.meta[QCOM_QUANT_ATTRS] = {}
+                # The GPU pass manager does not list the pass, so run it here
+                # to check that it leaves GPU graphs alone.
+                if quantized or backend_type == gpu:
+                    TagPositionalSinCos(edge_program, compiler_specs)(graph_module)
+                # A tagged sin or cos takes its whole angle with it, integers
+                # included, so the casts I64toI32 adds stay with their
+                # producers.
+                self.assertEqual(
+                    [self._is_fully_tagged(node) for node in outputs], expected
+                )
+                for nodes in (outputs, [node.args[0] for node in outputs]):
+                    self.assertEqual(
+                        [node.meta.get(QCOM_FALLBACK_NODE, False) for node in nodes],
+                        expected,
+                    )
+                # Ops that only the untagged outputs read, like the linear of
+                # sin(linear(x) * freqs), stay delegated.
+                tagged = {
+                    node
+                    for node in graph_module.graph.nodes
+                    if node.meta.get(QCOM_FALLBACK_NODE)
+                }
+                kept = [
+                    self._computing_nodes(n) for n, e in zip(outputs, expected) if e
+                ]
+                self.assertLessEqual(tagged, set().union(*kept))
+
+    def test_tag_positional_sin_cos_dynamic_size(self):
+        class Rotary(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("inv_freq", torch.rand(8))
+
+            def forward(self, x, m: int):
+                n = x.shape[0]
+                return (
+                    torch.cos(torch.arange(n)[:, None] * self.inv_freq),
+                    torch.cos(
+                        torch.arange(n, dtype=torch.float32)[:, None] * self.inv_freq
+                    ),
+                    torch.cos(
+                        torch.arange(m, dtype=torch.float32)[:, None] * self.inv_freq
+                    ),
+                    # Without a frequency axis, an int input counts as a size.
+                    torch.sin(torch.arange(m) * 0.5),
+                    torch.sin(torch.arange(n) * 0.5),
+                    torch.cos(x * 30),
+                )
+
+        # With a dynamic size the aranges read a symbolic integer, a size or
+        # an int input.
+        graph_module = self._positional_edge_graph(
+            Rotary(),
+            (torch.rand(4, 8), 6),
+            self._htp_compiler_specs(True),
+            QnnExecuTorchBackendType.kHtpBackend,
+            dynamic_shapes={
+                "x": {0: torch.export.Dim("n", min=2, max=1024)},
+                "m": torch.export.Dim.DYNAMIC(min=1, max=1024),
+            },
+        ).graph_module
+        self.assertEqual(
+            [
+                self._is_fully_tagged(n)
+                for n in graph_module.graph.output_node().args[0]
+            ],
+            [True, True, True, True, True, False],
+        )
+
+    def test_tag_positional_sin_cos_size_limit(self):
+        class Fourier(torch.nn.Module):
+            def forward(self, x):
+                return torch.sin(x[..., None] * torch.linspace(1, 1000, 16))
+
+        class SlicedTable(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("inv_freq", torch.rand(64))
+
+            def forward(self, x):
+                # A table of a dynamic size is not folded into a constant.
+                n = x.shape[0]
+                table = torch.arange(n * 2048).float()[:, None] * self.inv_freq
+                return x + torch.cos(table[:n])
+
+        class MaskSumPositions(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("inv_freq", torch.rand(64))
+
+            def forward(self, mask):
+                positions = mask.sum(-1)
+                return torch.sin(positions[..., None].float() * self.inv_freq)
+
+        def is_tagged(x, dynamic_shapes=None, module=Fourier):
+            graph_module = self._positional_edge_graph(
+                module(),
+                (x,),
+                self._htp_compiler_specs(True),
+                QnnExecuTorchBackendType.kHtpBackend,
+                dynamic_shapes=dynamic_shapes,
+            ).graph_module
+            (sin_cos,) = [
+                node
+                for node in graph_module.graph.nodes
+                if node.target
+                in (exir_ops.edge.aten.sin.default, exir_ops.edge.aten.cos.default)
+            ]
+            return self._is_fully_tagged(sin_cos)
+
+        # 1024 positions times 256 is the most a tagged sin or cos may have.
+        self.assertTrue(is_tagged(torch.rand(1024, 16)))
+        self.assertFalse(is_tagged(torch.rand(1025, 16)))
+        # The ops of the angle count too.
+        self.assertFalse(
+            is_tagged(
+                torch.rand(16, 64),
+                {"x": {0: torch.export.Dim("n", min=2, max=16)}},
+                module=SlicedTable,
+            )
+        )
+        # So does what a reduction reads.
+        for size, expected in ((64, True), (2048, False)):
+            mask = torch.ones(1, 1, size, size, dtype=torch.bool)
+            self.assertEqual(is_tagged(mask, module=MaskSumPositions), expected)
+        # A dynamic size counts with its largest value, and one without a max
+        # is left delegated with a debug message.
+        with self.assertLogs(
+            TagPositionalSinCos.__module__, level=logging.DEBUG
+        ) as logs:
+            self.assertFalse(
+                is_tagged(torch.rand(4, 16), {"x": {0: torch.export.Dim("n", min=2)}})
+            )
+        self.assertTrue(any("needs a max" in line for line in logs.output))
+        for max_size, expected in ((1024, True), (1025, False)):
+            self.assertEqual(
+                is_tagged(
+                    torch.rand(4, 16),
+                    {"x": {0: torch.export.Dim("n", min=2, max=max_size)}},
+                ),
+                expected,
+            )
+
+    def test_tag_positional_sin_cos_mutable_buffer(self):
+        class State(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("state", torch.zeros(4, 8))
+                self.register_buffer("cache", torch.zeros(4, 8))
+                self.register_buffer("parts", torch.zeros(4, 8))
+                self.register_buffer("scaled", torch.zeros(4, 8))
+                self.register_buffer("step", torch.zeros(1))
+                self.register_buffer("freqs", torch.linspace(1, 1000, 8))
+
+            def forward(self, x):
+                outputs = (
+                    torch.sin(self.state * 30),
+                    torch.sin(self.cache * 30),
+                    torch.sin(self.parts * 30),
+                    torch.sin(self.scaled * 30),
+                    torch.sin(self.step[:, None] * self.freqs),
+                )
+                self.state.add_(x)
+                self.cache[:, :2] = x[:, :2]
+                self.parts.split(2)[0].add_(x[:2])
+                torch.mul(x, 2, out=self.scaled)
+                self.step.add_(1)
+                return outputs
+
+        # A buffer the graph changes, directly, through a view or as an out=
+        # argument, counts as an input, so sin(state * 30) is not larger than
+        # what it reads, while a step counter spread over frequencies still
+        # is. The program fresh from torch.export writes its buffers in place,
+        # and the edge program lists them in its signature instead.
+        compiler_specs = self._htp_compiler_specs(True)
+        sample_input = (torch.rand(4, 8),)
+        exported_program = self._positional_edge_graph(
+            State(), sample_input, compiler_specs, QnnExecuTorchBackendType.kHtpBackend
+        )
+        edge_program = to_edge(
+            torch.export.export(State(), sample_input, strict=True)
+        ).exported_program()
+        TagPositionalSinCos(edge_program, compiler_specs)(edge_program.graph_module)
+        for program in (exported_program, edge_program):
+            sin_nodes = [
+                node
+                for node in program.graph.nodes
+                if node.target == exir_ops.edge.aten.sin.default
+            ]
+            self.assertEqual(
+                [self._is_fully_tagged(node) for node in sin_nodes],
+                [False, False, False, False, True],
+            )
+
+    def test_tag_positional_sin_cos_long_integer_chain(self):
+        class Chain(torch.nn.Module):
+            def forward(self, mask):
+                positions = mask.cumsum(-1)
+                for _ in range(1000):
+                    positions = positions + 1
+                return torch.sin(
+                    positions.unsqueeze(-1).float() * torch.linspace(1, 1000, 8)
+                )
+
+        # Longer than the recursion limit.
+        graph_module = self._positional_edge_graph(
+            Chain(),
+            (torch.ones(4, dtype=torch.int64),),
+            self._htp_compiler_specs(True),
+            QnnExecuTorchBackendType.kHtpBackend,
+        ).graph_module
+        self.assertTrue(
+            self._is_fully_tagged(graph_module.graph.output_node().args[0][0])
+        )
+
+    def test_tag_positional_sin_cos_logs_without_compiler_specs(self):
+        program = torch.export.export(
+            torch.nn.Linear(8, 8), (torch.rand(4, 8),), strict=True
+        )
+        with self.assertLogs(
+            TagPositionalSinCos.__module__, level=logging.DEBUG
+        ) as logs:
+            TagPositionalSinCos(program)
+        self.assertIn("no compiler_specs", logs.output[0])
+
+    def test_recompose_rms_norm_leaves_a_norm_of_constants_to_later_passes(self):
+        class TableNormAndTimestep(torch.nn.Module):
+            def __init__(self, variant):
+                super().__init__()
+                self.variant = variant
+                self.register_buffer("table", torch.linspace(1, 200, 32).reshape(4, 8))
+                self.register_buffer("weight", torch.rand(8))
+                self.register_buffer("freqs", torch.linspace(1, 1000, 8))
+
+            def forward(self, t):
+                x = self.table
+                if self.variant == "cos table":
+                    x = torch.cos(torch.arange(4)[:, None] * self.freqs)
+                freqs = self.freqs
+                if self.variant == "sqrt freqs":
+                    freqs = freqs.sqrt()
+                rms = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)
+                return self.weight * (x * rms), torch.sin(t[:, None] * freqs)
+
+        # Only the sin reads a runtime value. Once TagPositionalSinCos leaves
+        # it on CPU, a rebuilt norm sits in a partition of constants, which HTP
+        # drops, and rms_norm has no CPU kernel. ConstantFolding and
+        # TagPositionalSinCos run after RecomposeRmsNorm and change which ops
+        # are constant or on CPU: folding the sqrt makes the sin one to tag, and
+        # folding the cos removes the op the norm read. So the norm, whose input
+        # reads no runtime value, stays decomposed, whatever they do.
+        compiler_specs = self._htp_compiler_specs(True)
+        for variant in ("table", "sqrt freqs", "cos table"):
+            for folding in (True, False):
+                for active in (True, False):
+                    passes_job = (
+                        get_qnn_pass_manager_cls().get_capture_program_passes()
+                        if folding
+                        else passes_job_without_constant_folding()
+                    )
+                    passes_job[TagPositionalSinCos][QCOM_PASS_ACTIVATE_KEY] = active
+                    with self.subTest(
+                        variant=variant, folding=folding, active=active
+                    ), stubbed_qnn_backend():
+                        edge = to_edge_transform_and_lower_to_qnn(
+                            TableNormAndTimestep(variant),
+                            (torch.rand(2),),
+                            compiler_specs,
+                            passes_job=passes_job,
+                        )
+                        ops = delegated_ops(edge)
+                        self.assertNotIn(exir_ops.edge.aten.rms_norm.default, ops)
+                        # Unfolded, the sqrt is not an op of a positional angle.
+                        self.assertEqual(
+                            exir_ops.edge.aten.sin.default in ops,
+                            not active or (variant == "sqrt freqs" and not folding),
+                        )
+
+    def test_to_edge_passes_keep_tag_positional_sin_cos_last(self):
+        program = torch.export.export(
+            torch.nn.Linear(8, 8), (torch.rand(4, 8),), strict=True
+        )
+        pass_manager = get_qnn_pass_manager_cls()()
+        # A dep_table with no entry for it, like the base one, still runs it
+        # last before ResolveDebugHandle, after I64toI32 and the other passes,
+        # and so does one that orders a pass after ResolveDebugHandle, or it
+        # before ResolveDebugHandle.
+        base_dep_table = get_qnn_pass_manager_cls(
+            QnnExecuTorchBackendType.kGpuBackend
+        ).get_passes_dependency_for_capture_program()
+        for name, dep_table in (
+            ("default", None),
+            ("base", base_dep_table),
+            ("late", {RemoveRedundancy: [ResolveDebugHandle]}),
+            (
+                "before terminal",
+                {ResolveDebugHandle: [TagQuantIO, TagPositionalSinCos]},
+            ),
+        ):
+            with self.subTest(name):
+                passes = pass_manager.get_to_edge_transform_passes(
+                    program, dep_table=dep_table
+                )
+                self.assertEqual(
+                    [type(p) for p in passes[-2:]],
+                    [TagPositionalSinCos, ResolveDebugHandle],
+                )
+        # One that orders a pass after it cannot hold, unless passes_job turns
+        # it off.
+        for after in (TagPositionalSinCos, functools.partial(TagPositionalSinCos)):
+            with self.subTest(after=after), self.assertRaisesRegex(
+                ValueError, "orders RemoveRedundancy after TagPositionalSinCos"
+            ):
+                pass_manager.get_to_edge_transform_passes(
+                    program, dep_table={RemoveRedundancy: [after]}
+                )
+        passes_job = pass_manager.get_capture_program_passes()
+        passes_job[TagPositionalSinCos][QCOM_PASS_ACTIVATE_KEY] = False
+        passes = pass_manager.get_to_edge_transform_passes(
+            program,
+            passes_job=passes_job,
+            dep_table={RemoveRedundancy: [TagPositionalSinCos]},
+        )
+        self.assertNotIn(TagPositionalSinCos, map(type, passes))
+
+    @stubbed_recipe_setup()
+    def test_qnn_recipe_can_turn_off_tag_positional_sin_cos(self):
+        program = torch.export.export(
+            torch.nn.Linear(8, 8), (torch.rand(4, 8),), strict=True
+        )
+        passes_job = get_qnn_pass_manager_cls().get_capture_program_passes()
+        passes_job[TagPositionalSinCos][QCOM_PASS_ACTIVATE_KEY] = False
+        passes = {}
+        for job in (None, passes_job):
+            recipe = QNNRecipeProvider().create_recipe(
+                QNNRecipeType.FP16, soc_model=QcomChipset.SM8650, passes_job=job
+            )
+            edge_passes = recipe.lowering_recipe.edge_transform_passes[0](None, program)
+            passes[job is None] = {type(p) for p in edge_passes}
+        self.assertEqual(passes[True] - passes[False], {TagPositionalSinCos})
+        self.assertEqual(passes[False] - passes[True], set())
+        with self.assertRaisesRegex(ValueError, "must be a dict or None"):
+            QNNRecipeProvider().create_recipe(
+                QNNRecipeType.FP16, soc_model=QcomChipset.SM8650, passes_job=[]
+            )
+        with self.assertRaisesRegex(ValueError, "not by method name"):
+            QNNRecipeProvider().create_recipe(
+                QNNRecipeType.FP16,
+                soc_model=QcomChipset.SM8650,
+                passes_job={"forward": passes_job},
+            )
 
     def test_partitioner_falls_back_on_data_dependent_shape(self):
         class MaskedStack(torch.nn.Module):

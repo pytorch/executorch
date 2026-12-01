@@ -351,12 +351,22 @@ class QnnPassManager(PassManager):
     def _get_terminal_passes(cls):
         return [ResolveDebugHandle]
 
+    @staticmethod
+    def _pass_class(p):
+        return p.func if isinstance(p, functools.partial) else p
+
+    @classmethod
+    def _move_to_end(cls, passes, classes):
+        last = [p for c in classes for p in passes if cls._pass_class(p) is c]
+        return [p for p in passes if p not in last] + last
+
     @classmethod
     def _move_terminal_passes_to_end(cls, passes):
-        for p in cls._get_terminal_passes():
-            passes.remove(p)
-            passes.append(p)
-        return passes
+        return cls._move_to_end(passes, cls._get_terminal_passes())
+
+    def _check_dep_table(self, dep_table: Dict, passes_job: OrderedDict) -> None:
+        """Lets a subclass reject a dep_table that orders an active pass of
+        passes_job in a way the manager overrides."""
 
     @classmethod
     def get_capture_program_passes(cls):
@@ -414,6 +424,7 @@ class QnnPassManager(PassManager):
             if dep_table is not None
             else self.get_passes_dependency_for_capture_program()
         )
+        self._check_dep_table(dep_table, passes_job)
         for that, these in dep_table.items():
             for this in these:
                 self.add_constraint(this_before_that_pass_constraint(this, that))

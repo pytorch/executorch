@@ -14,10 +14,6 @@ from executorch.backends.qualcomm.builders.node_visitor import (
     q_ops,
     QNN_TENSOR_TYPE_MAP,
 )
-from executorch.backends.qualcomm.builders.node_visitor_manager import (
-    _node_visitor_dict,
-)
-from executorch.backends.qualcomm.builders.qnn_constants import OpContextLoader
 from executorch.backends.qualcomm.builders.utils import (
     is_mutable_buffer_input,
     is_parameter,
@@ -40,12 +36,7 @@ from executorch.exir.backend.compile_spec_schema import CompileSpec
 from executorch.exir.dialects._ops import ops as exir_ops
 from torch.utils import _pytree as pytree
 
-from .common_defs import (
-    allow_list_operator,
-    constant_operator,
-    not_supported_operator,
-    to_be_implemented_operator,
-)
+from .common_defs import constant_operator
 
 logger = logging.getLogger(__name__)
 
@@ -288,8 +279,7 @@ def get_htp_skip_reason(
 ) -> Optional[str]:
     """
     Why HTP cannot take the node although QNN's op check may accept it, or
-    None. QnnOperatorSupport and the passes that estimate its decisions both
-    ask this, so they apply the same rules.
+    None. QnnOperatorSupport asks this for each node it checks.
     - Constant ops skip the QNN op check, but HTP cannot build one of more
       than 5 dims as a partition output (see define_constant). Whether it
       will be one is not known per node, so every such constant stays on CPU.
@@ -309,39 +299,6 @@ def get_htp_skip_reason(
     if is_htp_fp16 and _is_bool_cat_of_static_tensor(node, edge_program):
         return "bool concat of a static tensor"
     return None
-
-
-def may_be_delegated(
-    node: torch.fx.Node,
-    edge_program: Optional[torch.export.ExportedProgram],
-    skip_node_id_set: Set[str],
-    skip_node_op_set: Set[str],
-    backend_info: Tuple[bool, bool, Set[str]],
-) -> bool:
-    """
-    Whether QnnPartitioner may take the node, as far as can be told without
-    QNN's op validation. `backend_info` comes from get_backend_info.
-    """
-    is_htp, is_htp_fp16, op_package_ops = backend_info
-    if node.op != "call_function":
-        return False
-    if (
-        node.target in allow_list_operator
-        or getattr(node.target, "namespace", None) == OpContextLoader.namespace
-    ):
-        return True
-    return (
-        (
-            getattr(node.target, "__name__", None) in _node_visitor_dict
-            or getattr(node.target, "__name__", None) in op_package_ops
-        )
-        and node.target not in not_supported_operator
-        and node.target not in to_be_implemented_operator
-        and node.name not in skip_node_id_set
-        and node.target.__name__ not in skip_node_op_set
-        and not must_stay_on_cpu(node)
-        and get_htp_skip_reason(node, edge_program, is_htp, is_htp_fp16) is None
-    )
 
 
 def find_nodes_left_on_cpu(

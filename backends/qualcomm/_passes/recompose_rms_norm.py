@@ -9,11 +9,7 @@ from executorch.backends.qualcomm.builders.node_visitor import (
     dq_ops,
     QNN_TENSOR_TYPE_MAP,
 )
-from executorch.backends.qualcomm.partition.utils import (
-    find_nodes_left_on_cpu,
-    get_backend_info,
-    may_be_delegated,
-)
+from executorch.backends.qualcomm.partition.utils import get_backend_info
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 from executorch.exir.passes import dead_code_elimination_pass
@@ -94,8 +90,7 @@ class RecomposeRmsNorm(ExportPass):
         self.edge_program = edge_program
         self.skip_node_id_set = skip_node_id_set or set()
         self.skip_node_op_set = skip_node_op_set or set()
-        self.backend_info = get_backend_info(compiler_specs)
-        self.may_be_htp, self.htp_fp16, _ = self.backend_info
+        self.may_be_htp, self.htp_fp16, _ = get_backend_info(compiler_specs)
         self.rms_norm_target = exir_ops.edge.aten.rms_norm.default
         self.skip_targets = [
             exir_ops.edge.aten.to.dtype,
@@ -188,9 +183,14 @@ class RecomposeRmsNorm(ExportPass):
         has to be in `dtype`. Unless the norm is about to be quantized, QNN also
         needs a type for it, and for HTP the norm must not be in a partition
         that reads only constants, which HTP drops. The pass cannot see the
-        partitions, so it estimates them. And the partitioner must not skip a
-        node the rebuild removes. These last two hold because rms_norm has no
-        CPU kernel to fall back on.
+        partitions, so it rebuilds only a norm whose input reads a runtime
+        input: later passes that fold constants or move ops to CPU can then
+        change its partition, but not leave it without a runtime value. And
+        the partitioner must not skip a node the rebuild removes. These last
+        two hold because rms_norm has no CPU kernel to fall back on. A norm
+        left decomposed this way relies on ConstantFolding to compute it in
+        float32: with ConstantFolding off, HTP float16 runs it in float16,
+        which can overflow.
         """
         if not self._squares_the_scaled_tensor(pattern, dtype):
             return None
@@ -206,7 +206,7 @@ class RecomposeRmsNorm(ExportPass):
                 not self.quantization_capture
                 and (
                     dtype not in QNN_TENSOR_TYPE_MAP
-                    or (self.may_be_htp and output_node in self.left_on_cpu)
+                    or (self.may_be_htp and output_node not in self.reads_runtime_input)
                 )
             )
             or self._is_skipped(input_node, output_node, gamma_node)
@@ -214,7 +214,7 @@ class RecomposeRmsNorm(ExportPass):
             return None
         return input_node
 
-    def _find_nodes_left_on_cpu(self, graph):
+    def _find_nodes_reading_runtime_inputs(self, graph):
         # A captured graph may come without the program, and then every
         # placeholder counts.
         runtime_inputs = (
@@ -226,22 +226,13 @@ class RecomposeRmsNorm(ExportPass):
             if node.op == "placeholder"
             and (runtime_inputs is None or node.name in runtime_inputs)
         }
-        nodes = list(graph.nodes)
-        self.left_on_cpu = find_nodes_left_on_cpu(
-            nodes,
-            {
-                node
-                for node in nodes
-                if may_be_delegated(
-                    node,
-                    self.edge_program,
-                    self.skip_node_id_set,
-                    self.skip_node_op_set,
-                    self.backend_info,
-                )
-            },
-            lambda arg: arg.op == "call_function" or arg in self.runtime_placeholders,
-        )
+        self.reads_runtime_input = set()
+        for node in graph.nodes:
+            if (
+                node in self.runtime_placeholders
+                or not self.reads_runtime_input.isdisjoint(node.all_input_nodes)
+            ):
+                self.reads_runtime_input.add(node)
 
     def _get_norm_input(self, pattern, gamma_node):
         last_mul_node = pattern[0]
@@ -269,7 +260,7 @@ class RecomposeRmsNorm(ExportPass):
         graph = graph_module.graph
         # _is_skipped counts users, so dead ones must not be left over.
         graph.eliminate_dead_code()
-        self._find_nodes_left_on_cpu(graph)
+        self._find_nodes_reading_runtime_inputs(graph)
 
         # Root Mean Square normalization math equivalent implementation
         patterns = [
