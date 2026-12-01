@@ -539,9 +539,10 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
   if (sequence_layout) {
     cfg.max_seqs = static_cast<int>(*declared_seqs);
   }
-  if (initial_capacity >= 0) {
-    cfg.initial_capacity = std::min(initial_capacity, cfg.capacity);
-  }
+  // The default initial rows can exceed a short sequence export's capacity.
+  cfg.initial_capacity = std::min(
+      initial_capacity >= 0 ? initial_capacity : cfg.initial_capacity,
+      cfg.capacity);
   ET_CHECK_OR_RETURN_ERROR(
       llm_cache::valid(geometry, cfg),
       InvalidProgram,

@@ -714,6 +714,8 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
   cache_config.capacity = max_cells;
   cache_config.kv_dtype = static_cast<int>(aten::ScalarType::BFloat16);
   cache_config.max_write = max_write;
+  cache_config.initial_capacity =
+      std::min(cache_config.initial_capacity, cache_config.capacity);
   if (sequence_layout) {
     ET_CHECK_OR_RETURN_ERROR(
         *draft_seqs > 0 && *draft_seqs <= std::numeric_limits<int>::max(),

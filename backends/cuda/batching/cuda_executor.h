@@ -165,7 +165,8 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   // `max_sessions` counts every resident session, clones included, and each
   // reserves `max_session_tokens` cells; together they must fit the program's
   // max_cells. `kv_dtype` is the ET ScalarType K/V is stored in; a negative
-  // `initial_capacity` starts the pools at the cache's default.
+  // `initial_capacity` starts the pools at the cache's default, clamped to the
+  // program's capacity.
   // `column_compaction_delay` controls idle maintenance; nullopt disables it.
   static ::executorch::runtime::Result<std::unique_ptr<CudaExecutor>> create(
       std::unique_ptr<::executorch::extension::Module> module,
