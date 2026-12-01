@@ -2865,8 +2865,7 @@ class CudaRuntimeColumnCacheTest : public CudaKVCacheTest {
   // block, fill the rest in small blocks and give `budget` of those back.
   class DeviceMemoryHold {
    public:
-    explicit DeviceMemoryHold(size_t budget) {
-      constexpr size_t kBlock = size_t{2} << 20;
+    explicit DeviceMemoryHold(size_t budget) : budget_(budget) {
       constexpr size_t kHeadroom = size_t{512} << 20;
       size_t free_bytes = 0, total_bytes = 0;
       if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
@@ -2901,6 +2900,22 @@ class CudaRuntimeColumnCacheTest : public CudaKVCacheTest {
     bool held() const {
       return held_;
     }
+    // Takes back what other processes freed since, so the budget holds for
+    // the next operation.
+    void top_up() {
+      size_t free_bytes = 0, total_bytes = 0;
+      if (!held_ || cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+        return;
+      }
+      void* block = nullptr;
+      for (; free_bytes > budget_ + kBlock; free_bytes -= kBlock) {
+        if (cudaMalloc(&block, kBlock) != cudaSuccess) {
+          (void)cudaGetLastError();
+          return;
+        }
+        small_.push_back(block);
+      }
+    }
     void release() {
       for (void* block : small_) {
         (void)cudaFree(block);
@@ -2914,6 +2929,8 @@ class CudaRuntimeColumnCacheTest : public CudaKVCacheTest {
     }
 
    private:
+    static constexpr size_t kBlock = size_t{2} << 20;
+    const size_t budget_;
     void* large_ = nullptr;
     std::vector<void*> small_;
     bool held_ = false;
@@ -3674,15 +3691,11 @@ TEST_F(CudaRuntimeColumnCacheTest, FailedAdmissionKeepsLiveOwnersUsable) {
     GTEST_SKIP()
         << "Insufficient free memory for a controlled admission failure";
   }
-  void* reservation = nullptr;
-  const auto result = cudaMalloc(&reservation, free_bytes - kMargin);
-  if (result != cudaSuccess) {
-    (void)cudaGetLastError();
+  auto held = std::make_unique<DeviceMemoryHold>(kMargin);
+  if (!held->held()) {
     kv->forget_handle(&handle);
     GTEST_SKIP() << "Cannot reserve free memory for a controlled failure";
   }
-  auto release = [](void* data) { (void)cudaFree(data); };
-  std::unique_ptr<void, decltype(release)> held(reservation, release);
   const auto before = kv->metrics();
   const int updates = fake.updates;
   handle.cuda_graph_state.phase = cu::CudaGraphPhase::Replay;
@@ -3813,16 +3826,14 @@ TEST_F(CudaRuntimeColumnCacheTest, AdmissionRetriesAtRequiredWidth) {
       kv->forget_handle(&handle);
       GTEST_SKIP() << "Insufficient free memory for controlled growth fallback";
     }
-    void* reservation = nullptr;
-    if (cudaMalloc(&reservation, free_bytes - kMargin) != cudaSuccess) {
-      (void)cudaGetLastError();
+    auto held = std::make_unique<DeviceMemoryHold>(kMargin);
+    if (!held->held()) {
       kv->forget_handle(&handle);
       GTEST_SKIP()
           << "Cannot reserve free memory for controlled growth fallback";
     }
-    auto release = [](void* data) { (void)cudaFree(data); };
-    std::unique_ptr<void, decltype(release)> held(reservation, release);
     const auto before = kv->metrics();
+    held->top_up();
     const auto admitted =
         clone ? control->seq_clone(*owner, 2) : control->seq_new();
     ASSERT_TRUE(admitted.has_value());
@@ -3914,15 +3925,12 @@ TEST_F(CudaRuntimeColumnCacheTest, FirstAllocationFallsBackToTheWidestFit) {
       kv->forget_handle(&handle);
       GTEST_SKIP() << "Insufficient free memory for controlled first fallback";
     }
-    void* reservation = nullptr;
-    if (cudaMalloc(&reservation, free_bytes - kMargin) != cudaSuccess) {
-      (void)cudaGetLastError();
+    auto held = std::make_unique<DeviceMemoryHold>(kMargin);
+    if (!held->held()) {
       kv->forget_handle(&handle);
       GTEST_SKIP()
           << "Cannot reserve free memory for controlled first fallback";
     }
-    auto release = [](void* data) { (void)cudaFree(data); };
-    std::unique_ptr<void, decltype(release)> held(reservation, release);
     auto read_info = [&]() {
       std::array<int32_t, 5> info;
       EXPECT_EQ(
@@ -4036,14 +4044,11 @@ TEST_F(CudaRuntimeColumnCacheTest, FirstAllocationKeepsSparseOwnerColumns) {
     kv->forget_handle(&handle);
     GTEST_SKIP() << "Insufficient free memory for controlled first fallback";
   }
-  void* reservation = nullptr;
-  if (cudaMalloc(&reservation, free_bytes - kMargin) != cudaSuccess) {
-    (void)cudaGetLastError();
+  auto held = std::make_unique<DeviceMemoryHold>(kMargin);
+  if (!held->held()) {
     kv->forget_handle(&handle);
     GTEST_SKIP() << "Cannot reserve free memory for controlled first fallback";
   }
-  auto release = [](void* data) { (void)cudaFree(data); };
-  std::unique_ptr<void, decltype(release)> held(reservation, release);
   EXPECT_EQ(step(*ptr, handle, {0}), Error::MemoryAllocationFailed);
   EXPECT_EQ(kv->metrics().physical_columns, 9);
   EXPECT_EQ(kv->metrics().allocated_bytes, 0);
