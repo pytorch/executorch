@@ -36,8 +36,9 @@ Kernels
     interleaved RoPE + NVFP4 quantization, written straight into the cache slot
     (``pos`` or ``pos % ring`` for sliding-window ring buffers).  Mutates the
     four cache tensors in place; replaces the BF16 ``index_copy_``.
-  * ``nvfp4_kv_store``          -- NVFP4 quantization of K/V written straight
-    into given rows of packed storage (the off-graph cache's write).
+  * ``nvfp4_kv_store``          -- the same (optional) K RMS-norm + RoPE and
+    NVFP4 quantization, written straight into the rows of packed storage the
+    off-graph cache's layout places each token in.
   * ``triton::nvfp4_sdpa``      -- attention over the NVFP4 cache:
       - L_q == 1           : split-K flash decoding (+ reduce)
       - 2 <= L_q <= 16     : small-query split-K (statically known L_q)
@@ -344,6 +345,39 @@ def _quantize_row_store(
 
 
 @triton.jit
+def _load_k_row(
+    kbase,
+    stride_kd,
+    pos,
+    INVF_ptr,
+    eps,
+    HAS_ROPE: tl.constexpr,
+    NORM_K: tl.constexpr,
+    D: tl.constexpr,
+):
+    """One K head row as even/odd fp32 halves [D/2], RMS-normalized and rotated
+    to ``pos`` when asked, in fp32 throughout: the K both NVFP4 writes quantize."""
+    half = tl.arange(0, D // 2)
+    ke = tl.load(kbase + (2 * half) * stride_kd).to(tl.float32)
+    ko = tl.load(kbase + (2 * half + 1) * stride_kd).to(tl.float32)
+    if NORM_K:
+        ms = (tl.sum(ke * ke, 0) + tl.sum(ko * ko, 0)) / D
+        r = 1.0 / tl.sqrt(ms + eps)
+        ke = ke * r
+        ko = ko * r
+    if HAS_ROPE:
+        inv = tl.load(INVF_ptr + half)
+        ang = pos.to(tl.float32) * inv
+        c = tl.cos(ang)
+        s = tl.sin(ang)
+        r1 = ke * c - ko * s
+        r2 = ke * s + ko * c
+        ke = r1
+        ko = r2
+    return ke, ko
+
+
+@triton.jit
 def _nvfp4_kv_write_kernel(
     K_ptr,
     V_ptr,
@@ -387,22 +421,7 @@ def _nvfp4_kv_write_kernel(
     half = tl.arange(0, D // 2)
 
     kbase = K_ptr + b * stride_kb + t * stride_kt + h * stride_kh
-    ke = tl.load(kbase + (2 * half) * stride_kd).to(tl.float32)
-    ko = tl.load(kbase + (2 * half + 1) * stride_kd).to(tl.float32)
-    if NORM_K:
-        ms = (tl.sum(ke * ke, 0) + tl.sum(ko * ko, 0)) / D
-        r = 1.0 / tl.sqrt(ms + eps)
-        ke = ke * r
-        ko = ko * r
-    if HAS_ROPE:
-        inv = tl.load(INVF_ptr + half)
-        ang = pos.to(tl.float32) * inv
-        c = tl.cos(ang)
-        s = tl.sin(ang)
-        r1 = ke * c - ko * s
-        r2 = ke * s + ko * c
-        ke = r1
-        ko = r2
+    ke, ko = _load_k_row(kbase, stride_kd, pos, INVF_ptr, eps, HAS_ROPE, NORM_K, D)
     _quantize_row_store(
         ke, ko, KQ + row * (D // 2), KS + row * (D // 16), in_range, D, ARCH
     )
@@ -526,7 +545,10 @@ def _nvfp4_kv_write_fake(
 def _nvfp4_kv_store_kernel(
     K_ptr,
     V_ptr,
-    SLOT_ptr,
+    POS_ptr,
+    CELL_ptr,
+    COL_ptr,
+    INVF_ptr,
     KC,
     VC,
     stride_kb,
@@ -539,21 +561,41 @@ def _nvfp4_kv_store_kernel(
     stride_vd,
     H,
     S,
+    rows,
+    columns,
+    eps: tl.float32,
+    CELLS: tl.constexpr,
+    WRAP: tl.constexpr,
+    COLUMNS: tl.constexpr,
+    HAS_ROPE: tl.constexpr,
+    NORM_K: tl.constexpr,
     D: tl.constexpr,
     ARCH: tl.constexpr,
 ):
     t = tl.program_id(0)
     bh = tl.program_id(1)
+    eps = eps.to(tl.float32)  # AOTI passes Python floats as f64
     b = bh // H
     h = bh % H
-    slot = tl.load(SLOT_ptr + t)
+    pos = 0
+    if HAS_ROPE or not CELLS:
+        pos = tl.load(POS_ptr + t)
+    if CELLS:
+        slot = tl.load(CELL_ptr + t)
+    else:
+        slot = pos
+        if WRAP:
+            # torch.remainder: a non-negative row for any position.
+            slot = slot % rows
+            slot = tl.where(slot < 0, slot + rows, slot)
+        if COLUMNS:
+            slot = slot * columns + tl.load(COL_ptr + t)
     live = (slot >= 0) & (slot < S)
     row = ((b * S + slot).to(tl.int64) * H + h) * (D // 2 + D // 16)
-    half = tl.arange(0, D // 2)
     kbase = K_ptr + b * stride_kb + h * stride_kh + t * stride_kt
-    ke = tl.load(kbase + (2 * half) * stride_kd).to(tl.float32)
-    ko = tl.load(kbase + (2 * half + 1) * stride_kd).to(tl.float32)
+    ke, ko = _load_k_row(kbase, stride_kd, pos, INVF_ptr, eps, HAS_ROPE, NORM_K, D)
     _quantize_row_store(ke, ko, KC + row, KC + row + D // 2, live, D, ARCH)
+    half = tl.arange(0, D // 2)
     vbase = V_ptr + b * stride_vb + h * stride_vh + t * stride_vt
     ve = tl.load(vbase + (2 * half) * stride_vd).to(tl.float32)
     vo = tl.load(vbase + (2 * half + 1) * stride_vd).to(tl.float32)
@@ -563,17 +605,28 @@ def _nvfp4_kv_store_kernel(
 def nvfp4_kv_store(
     k: torch.Tensor,
     v: torch.Tensor,
-    slots: torch.Tensor,
+    positions: Optional[torch.Tensor],
     k_storage: torch.Tensor,
     v_storage: torch.Tensor,
+    rows: int = 0,
+    columns: int = 1,
+    seq_cols: Optional[torch.Tensor] = None,
+    cells: Optional[torch.Tensor] = None,
+    inv_freq: Optional[torch.Tensor] = None,
+    k_norm_eps: Optional[float] = None,
 ) -> None:
     """Quantize ``k``/``v`` [B, H_kv, T, D] (any strides) to NVFP4 and write
-    token t into row ``slots[t]`` of packed storage [B, S, H_kv, D/2 + D/16].
+    token t into one row of packed storage [B, S, H_kv, D/2 + D/16].
 
-    The quantization is ``triton::nvfp4_kv_write``'s without K norm and RoPE,
-    so a cache written from the same K/V holds the same bytes. Tokens at
-    slots outside [0, S) are not written. A plain launch, not an op: the off-graph
-    lowering traces it into the program, which owns the storage mutation.
+    The row is ``cells[t]`` when given; otherwise ``positions[t]``, modulo
+    ``rows`` when positive (as ``torch.remainder``), times ``columns`` plus
+    ``seq_cols[t]`` when given. Tokens at rows outside [0, S) are not written.
+
+    With ``k_norm_eps`` and/or ``inv_freq``, ``k`` is K before its gainless
+    RMS norm and interleaved RoPE at ``positions``, applied here in fp32 by
+    ``triton::nvfp4_kv_write``'s code, so the same K/V and positions write the
+    same bytes. A plain launch, not an op: the off-graph lowering traces it
+    into the program, which owns the storage mutation.
     """
     B, H, T, D = k.shape
     if (
@@ -583,20 +636,30 @@ def nvfp4_kv_store(
         or k_storage.shape != (B, k_storage.shape[1], H, nvfp4_kv_packed_dim(D))
         or v_storage.shape != k_storage.shape
         or not (k_storage.is_contiguous() and v_storage.is_contiguous())
-        or slots.shape != (T,)
-        or not slots.is_contiguous()
+        or (positions is None and (cells is None or inv_freq is not None))
+        or not all(
+            i is None or (i.shape == (T,) and i.is_contiguous())
+            for i in (positions, seq_cols, cells)
+        )
+        or (inv_freq is not None and inv_freq.shape != (D // 2,))
+        or (k_norm_eps is not None and k_norm_eps < 0)
         or D < 32
         or D & (D - 1)
     ):
         raise ValueError(
             "nvfp4_kv_store: k and v [B, H_kv, T, D] (D a power of two >= 32), "
-            "contiguous uint8 storage [B, S, H_kv, D/2 + D/16] and contiguous "
-            "slots [T]"
+            "contiguous uint8 storage [B, S, H_kv, D/2 + D/16], contiguous [T] "
+            "positions (needed unless cells place every token without RoPE), "
+            "seq_cols and cells, inv_freq [D/2] and k_norm_eps >= 0"
         )
+    index = positions if positions is not None else cells
     wrap_triton(_nvfp4_kv_store_kernel)[(T, B * H)](
         k,
         v,
-        slots,
+        index,
+        index if cells is None else cells,
+        index if seq_cols is None else seq_cols,
+        index if inv_freq is None else inv_freq,
         k_storage,
         v_storage,
         k.stride(0),
@@ -609,6 +672,14 @@ def nvfp4_kv_store(
         v.stride(3),
         H,
         k_storage.shape[1],
+        rows,
+        columns,
+        0.0 if k_norm_eps is None else float(k_norm_eps),
+        CELLS=cells is not None,
+        WRAP=rows > 0,
+        COLUMNS=seq_cols is not None,
+        HAS_ROPE=inv_freq is not None,
+        NORM_K=k_norm_eps is not None,
         D=D,
         ARCH=cuda_arch(),
         num_warps=1,
