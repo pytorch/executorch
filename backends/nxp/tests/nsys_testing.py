@@ -47,6 +47,7 @@ from executorch.backends.nxp.tests.executorch_pipeline import (
 from executorch.backends.nxp.tests.executors import graph_contains_any_of_ops
 from executorch.backends.nxp.tests.graph_verifier import GraphVerifier
 from executorch.backends.nxp.tests.outputs_dir_importer import outputs_dir
+from executorch.backends.nxp.tests.target_selection import DEFAULT_NEUTRON_TARGET
 from executorch.backends.nxp.tests.utils import (
     process_input_sample,
     process_output_sample,
@@ -117,10 +118,12 @@ def _run_delegated_executorch_program(
     use_qat: bool = False,
     train_fn: Callable[[torch.fx.GraphModule], None] | None = None,
     use_profiling: bool = False,
+    use_sequencer: bool = False,
     use_neutron_for_format_conversion=True,
     operators_not_to_delegate: list[str] = None,
     remove_quant_io_ops: bool = False,
     use_recipe_export: bool = False,
+    target: str = "imxrt700",
 ) -> tuple[ExportedProgram, str, list[InputQuantizationSpec] | None]:
     input_quant_spec = None
     try:
@@ -143,12 +146,14 @@ def _run_delegated_executorch_program(
         delegated_program = to_quantized_executorch_program(
             model,
             input_spec,
+            target=target,
             intermediates_dir=test_dir,
             dataset_dir=calibration_dataset_dir,
             delegate_to_npu=True,
             use_qat=use_qat,
             train_fn=train_fn,
             use_profiling=use_profiling,
+            use_sequencer=use_sequencer,
             use_neutron_for_format_conversion=use_neutron_for_format_conversion,
             operators_not_to_delegate=operators_not_to_delegate,
             remove_quant_io_ops=remove_quant_io_ops,
@@ -177,7 +182,7 @@ def _run_delegated_executorch_program(
         os.makedirs(os.path.dirname(etrecord_path), exist_ok=True)
         # Save ETRecord
         delegated_program.get_etrecord().save(etrecord_path)
-        logging.info(f"The ETRecord for the model was saved to {etrecord_path}.")
+        logger.info(f"The ETRecord for the model was saved to {etrecord_path}.")
 
     # Preparation of quantized dataset, requires quantization parameters from converted delegated model
     if remove_quant_io_ops:
@@ -395,6 +400,15 @@ def assert_NSYS():
     assert os.path.exists(NSYS_FIRMWARE_PATH)
 
 
+def _assert_nsys_supports_target(target: str):
+    # The NSYS config and firmware are only set up for the default target. Without this check, a test for another
+    #  target would lower for that target, but simulate it with the default target's firmware.
+    if target != DEFAULT_NEUTRON_TARGET:
+        raise NotImplementedError(
+            f"NSYS simulation is currently supported only for `{DEFAULT_NEUTRON_TARGET}`, not for `{target}`."
+        )
+
+
 def lower_run_compare(
     model: torch.nn.Module,
     model_input_spec: Iterable[ModelInputSpec] | tuple[int, ...],
@@ -408,10 +422,12 @@ def lower_run_compare(
     use_qat: bool = False,
     train_fn: Callable[[torch.fx.GraphModule], None] | None = None,
     use_profiling: bool = False,
+    use_sequencer: bool = False,
     use_neutron_for_format_conversion=True,
     operators_not_to_delegate: list[str] = None,
     remove_quant_io_ops: bool = False,
     use_recipe_export: bool = _USE_RECIPE_EXPORT,
+    target: str = "imxrt700",
 ):
     """
     Run provided program twice with neutron-test and check if results correspond. At first,
@@ -431,6 +447,7 @@ def lower_run_compare(
     :param use_qat: If True, applies quantization-aware training before conversion (without the QAT training).
     :param train_fn: Train/finetune function for QAT training. Is used only when `use_qat=True`.
     :param use_profiling: Enable profiling for neutron delegated model.
+    :param use_sequencer: Compile the neutron delegated model in sequencer mode.
     :param use_neutron_for_format_conversion: If True, the EdgeProgramToIRConverter will insert `Transpose` ops to
                                                 ensure that the IO matches the executorch partition, which will be
                                                 delegated to Neutron,
@@ -438,8 +455,10 @@ def lower_run_compare(
     :param remove_quant_io_ops: If true, IO q-ops are removed and verification is done on quantized
         version of dataset (quantized INT8 input samples).
     :param use_recipe_export: If True, the applicable models will be exported and lowered using the Neutron recipes.
+    :param target: Neutron target platform used for the delegated program (e.g. "imxrt700", "imx95", "imx943").
 
     """
+    _assert_nsys_supports_target(target)
     assert_NSYS()
 
     if not dataset_creator:
@@ -512,10 +531,12 @@ def lower_run_compare(
             use_qat=use_qat,
             train_fn=train_fn,
             use_profiling=use_profiling,
+            use_sequencer=use_sequencer,
             use_neutron_for_format_conversion=use_neutron_for_format_conversion,
             operators_not_to_delegate=operators_not_to_delegate,
             remove_quant_io_ops=remove_quant_io_ops,
             use_recipe_export=use_recipe_export,
+            target=target,
         )
     )
 
@@ -731,6 +752,7 @@ def lower_run_compare_ptq_qat(
     mocker: MockerFixture = None,
     operators_not_to_delegate: list[str] = None,
     use_recipe_export: bool = _USE_RECIPE_EXPORT,
+    target: str = "imxrt700",
 ):
     """
     Run provided program twice and compare its results.
@@ -747,7 +769,9 @@ def lower_run_compare_ptq_qat(
     :param mocker: Mocker instance used by visualizer.
     :param operators_not_to_delegate: list of operators not to delegate.
     :param use_recipe_export: If True, the models will be exported and lowered using the Neutron recipes.
+    :param target: Neutron target platform used for the delegated programs (e.g. "imxrt700", "imx95", "imx943").
     """
+    _assert_nsys_supports_target(target)
     assert_NSYS()
 
     if not dataset_creator:
@@ -789,6 +813,7 @@ def lower_run_compare_ptq_qat(
         use_qat=False,
         operators_not_to_delegate=operators_not_to_delegate,
         use_recipe_export=use_recipe_export,
+        target=target,
     )
 
     _ = _run_delegated_executorch_program(
@@ -805,6 +830,7 @@ def lower_run_compare_ptq_qat(
         train_fn=train_fn,
         operators_not_to_delegate=operators_not_to_delegate,
         use_recipe_export=use_recipe_export,
+        target=target,
     )
 
     output_tensor_spec = _get_program_output_spec(delegated_program_ptq)

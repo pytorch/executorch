@@ -41,8 +41,8 @@ Kernels
     off-graph cache's layout places each token in.
   * ``triton::nvfp4_sdpa``      -- attention over the NVFP4 cache:
       - L_q == 1           : split-K flash decoding (+ reduce)
-      - 2 <= L_q <= 16, or <= 64 masked : small-query split-K (statically
-        known L_q), its rows tiled over CTAs
+      - 2 <= L_q <= 64     : small-query split-K (statically known L_q), its
+        rows tiled over CTAs
       - otherwise          : chunked-prefill flash attention.
     Every path decodes K and V exactly from E2M1 x E4M3 to FP16 in registers
     (the products have <= 6 significant bits and fit FP16), converts the BF16
@@ -63,7 +63,6 @@ from executorch.backends.cuda.triton.kernels.sdpa import (
     _kv_len_scenarios,
     _next_power_of_2_unclamped,
     _sdpa_small_query_reduce_kernel,
-    _SMALL_QUERY_MAX_LQ,
     _small_query_tile_fits,
     _visible_mask_scenarios,
 )
@@ -215,6 +214,36 @@ def _load_kv_tile_f16(
     lo = (prod & 65535).to(tl.uint16).to(tl.float16, bitcast=True)
     hi = (prod >> 16).to(tl.uint16).to(tl.float16, bitcast=True)
     return lo, hi
+
+
+@triton.jit
+def _load_packed_kv_tile_f16(
+    ptr,
+    offs_n,
+    n_valid,
+    stride_n,
+    BLOCK_N: tl.constexpr,
+    D: tl.constexpr,
+    ARCH: tl.constexpr,
+    SF_GATHER: tl.constexpr = False,
+):
+    """The (even, odd) halves of a [BLOCK_N, D] tile of packed rows (row n at
+    ``ptr + n * stride_n``: D/2 code bytes, then D/16 scale bytes), decoded to
+    FP16 as ``_load_kv_tile_f16`` does."""
+    return _load_kv_tile_f16(
+        ptr,
+        ptr + D // 2,
+        0,
+        0,
+        offs_n,
+        n_valid,
+        stride_n,
+        stride_n,
+        BLOCK_N,
+        D,
+        ARCH,
+        SF_GATHER,
+    )
 
 
 def nvfp4_kv_packed_dim(head_dim: int) -> int:
@@ -573,19 +602,16 @@ def _nvfp4_kv_store_kernel(
             slot = tl.where(slot < 0, slot + rows, slot)
         if COLUMNS:
             slot = slot * columns + tl.load(COL_ptr + t)
+    live = (slot >= 0) & (slot < S)
     row = ((b * S + slot).to(tl.int64) * H + h) * (D // 2 + D // 16)
     kbase = K_ptr + b * stride_kb + h * stride_kh + t * stride_kt
     ke, ko = _load_k_row(kbase, stride_kd, pos, INVF_ptr, eps, HAS_ROPE, NORM_K, D)
-    _quantize_row_store(ke, ko, KC + row, KC + row + D // 2, slot >= 0, D, ARCH)
+    _quantize_row_store(ke, ko, KC + row, KC + row + D // 2, live, D, ARCH)
     half = tl.arange(0, D // 2)
     vbase = V_ptr + b * stride_vb + h * stride_vh + t * stride_vt
     ve = tl.load(vbase + (2 * half) * stride_vd).to(tl.float32)
     vo = tl.load(vbase + (2 * half + 1) * stride_vd).to(tl.float32)
-    _quantize_row_store(ve, vo, VC + row, VC + row + D // 2, slot >= 0, D, ARCH)
-
-
-def _check_index(index: Optional[torch.Tensor], tokens: int) -> bool:
-    return index is None or (index.shape == (tokens,) and index.is_contiguous())
+    _quantize_row_store(ve, vo, VC + row, VC + row + D // 2, live, D, ARCH)
 
 
 def nvfp4_kv_store(
@@ -606,7 +632,7 @@ def nvfp4_kv_store(
 
     The row is ``cells[t]`` when given; otherwise ``positions[t]``, modulo
     ``rows`` when positive (as ``torch.remainder``), times ``columns`` plus
-    ``seq_cols[t]`` when given. Tokens at negative rows are not written.
+    ``seq_cols[t]`` when given. Tokens at rows outside [0, S) are not written.
 
     With ``k_norm_eps`` and/or ``inv_freq``, ``k`` is K before its gainless
     RMS norm and interleaved RoPE at ``positions``, applied here in fp32 by
@@ -618,11 +644,15 @@ def nvfp4_kv_store(
     if (
         v.shape != k.shape
         or k_storage.dtype != torch.uint8
+        or v_storage.dtype != k_storage.dtype
         or k_storage.shape != (B, k_storage.shape[1], H, nvfp4_kv_packed_dim(D))
         or v_storage.shape != k_storage.shape
         or not (k_storage.is_contiguous() and v_storage.is_contiguous())
         or (positions is None and (cells is None or inv_freq is not None))
-        or not all(_check_index(i, T) for i in (positions, seq_cols, cells))
+        or not all(
+            i is None or (i.shape == (T,) and i.is_contiguous())
+            for i in (positions, seq_cols, cells)
+        )
         or (inv_freq is not None and inv_freq.shape != (D // 2,))
         or (k_norm_eps is not None and k_norm_eps < 0)
         or D < 32
@@ -874,8 +904,8 @@ def _nvfp4_splitk_kernel(
 
     acc = tl.reshape(tl.join(acc_lo, acc_hi), (BLOCK_M, D))
     offs_d = tl.arange(0, D)
-    # An empty split leaves its accumulator unwritten: the reduce reads a
-    # split's accumulator only where its running max is finite.
+    # A row that saw no key leaves its accumulator unwritten: the reduce reads
+    # a split's accumulator only where its running max is finite.
     tl.store(
         O_partial_ptr
         + split_id * stride_op_s
@@ -884,7 +914,7 @@ def _nvfp4_splitk_kernel(
         + query_rows[:, None] * stride_op_m
         + offs_d[None, :],
         acc,
-        mask=row_valid[:, None] & (start_n < end_n),
+        mask=row_valid[:, None] & (m_i > -float("inf"))[:, None],
     )
     mp = (
         split_id * stride_mp_s
@@ -896,40 +926,23 @@ def _nvfp4_splitk_kernel(
     tl.store(L_partial_ptr + mp, l_i, mask=row_valid)
 
 
-# Widest static masked query block split-K serves (packed multi-sequence
-# decode over an off-graph cell pool); unmasked blocks keep sdpa.py's
-# small-query caps.
+# Widest static query block split-K serves (packed multi-sequence decode over
+# an off-graph cell pool, short static in-graph steps).
 _SPLITK_MAX_LQ = 64
-
-
-def _splitk_row_tile(head_dim):
-    """Most rows one split-K CTA holds; wider blocks spread over the grid's
-    third axis, each CTA sweeping the keys for its own rows. Native E2M1
-    decode makes re-decoding a tile per CTA cheap, so narrower CTAs, which
-    skip more of a cell pool's masked tiles, win there; the software decode
-    amortizes over more rows. Wider accumulators spill."""
-    return (64 if cuda_arch() >= 120 else 128) * 128 // max(head_dim, 128)
 
 
 def _splitk_block_m(L_q, block_g, head_dim, has_mask):
     """Rows per split-K CTA, or None when the query block takes the prefill
-    kernel."""
+    kernel. Wider blocks spread over the grid's third axis, each CTA sweeping
+    the keys for its own rows. Native E2M1 decode makes re-decoding a tile per
+    CTA cheap, so narrower CTAs, which skip more of a cell pool's masked
+    tiles, win there; the software decode amortizes over more rows. Wider
+    accumulators spill."""
     rows = L_q * block_g
-    block_m = min(
-        max(16, _next_power_of_2_unclamped(rows)),
-        max(_splitk_row_tile(head_dim), block_g),
-    )
-    if (
-        L_q == 1
-        or (
-            L_q <= _SMALL_QUERY_MAX_LQ
-            and _small_query_tile_fits(rows, head_dim, has_mask)
-        )
-        or (
-            has_mask
-            and L_q <= _SPLITK_MAX_LQ
-            and _small_query_tile_fits(block_m, head_dim, True)
-        )
+    row_tile = (64 if cuda_arch() >= 120 else 128) * 128 // max(head_dim, 128)
+    block_m = min(max(16, _next_power_of_2_unclamped(rows)), max(row_tile, block_g))
+    if L_q == 1 or (
+        L_q <= _SPLITK_MAX_LQ and _small_query_tile_fits(block_m, head_dim, has_mask)
     ):
         return block_m
     return None

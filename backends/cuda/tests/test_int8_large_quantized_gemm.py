@@ -7,10 +7,11 @@
 """INT8 W8A16 tile buckets M = 8, 16, 32, 64, 128.
 
 EXECUTORCH_CUDA_EXHAUSTIVE_TESTS=1 checks every legal config instead of a
-sample.
+sample (over an hour on an A100; no CI job sets it).
 """
 
 import unittest
+import warnings
 from unittest import mock
 
 import torch
@@ -18,13 +19,17 @@ import triton
 
 from executorch.backends.cuda.autotune.launch_params import InvalidLaunchParam
 from executorch.backends.cuda.quantize_op_dispatch.int8_dispatch import _unit_dq_mm_int8
+from executorch.backends.cuda.tests import nvfp4_test_utils
 from executorch.backends.cuda.tests.nvfp4_test_utils import sweep
 from executorch.backends.cuda.tests.test_int8_quantized_gemm import (
     _activation,
     _check_close,
     _weights,
 )
-from executorch.backends.cuda.triton.kernels import int8_quantized_gemm as kernels
+from executorch.backends.cuda.triton.kernels import (
+    int8_quantized_gemm as kernels,
+    quantized_gemm_family,
+)
 from executorch.backends.cuda.triton.kernels.int8_quantized_gemm import (
     INT8_QUANTIZED_GEMM,
 )
@@ -42,11 +47,29 @@ def legal_configs(bucket: int, k: int, split_k: int = 1):
     )
 
 
-def sampled(configs, count=4):
-    if len(configs) <= count:
+def sampled(configs, offset):
+    """Four configs four apart from `offset`; rotating the offset per case
+    covers every tile dimension over a bucket's cases."""
+    if len(configs) <= 4:
         return configs
-    step = len(configs) / count
-    return sweep(configs, [configs[int(i * step)] for i in range(count)])
+    return sweep(configs, [configs[(offset + 4 * i) % len(configs)] for i in range(4)])
+
+
+def cases(bucket):
+    """(n, k, group_size, split_k, configs) to check for `bucket`: K = 6656 is
+    26 super-blocks, so split 16 leaves splits empty."""
+    shapes = sweep(
+        [(n, k, g) for n in (37, 257) for k in (256, 6656) for g in (32, 128, 512)],
+        [(37, 6656, 32), (257, 256, 128), (257, 6656, 512)],
+    )
+    for shape_index, (n, k, group_size) in enumerate(shapes):
+        if k % group_size:
+            continue
+        widest = max(c for c in SPLIT_K_CANDIDATES if c <= k // 256)
+        for split_index, split_k in enumerate(sorted({1, widest})):
+            offset = 5 * (2 * shape_index + split_index)
+            configs = sampled(legal_configs(bucket, k, split_k), offset)
+            yield n, k, group_size, split_k, configs
 
 
 class Int8LargeRulesTest(unittest.TestCase):
@@ -57,6 +80,34 @@ class Int8LargeRulesTest(unittest.TestCase):
             self.assertEqual(len(tile_autotune_configs(bucket)), expected)
             self.assertEqual(len(legal_configs(bucket, 256)), expected // 3)
             self.assertEqual(len(legal_configs(bucket, 6656)), expected)
+
+    def test_quick_sample_covers_every_tile_dimension(self):
+        with mock.patch.object(nvfp4_test_utils, "EXHAUSTIVE", False):
+            for bucket in LARGE_BUCKETS:
+                configs = [
+                    c
+                    for _, k, _, _, sample in cases(bucket)
+                    if k == 6656
+                    for c in sample
+                ]
+                seen = {
+                    (c.kwargs["BLOCK_N"], c.kwargs["PIPELINE_STAGES"]) for c in configs
+                }
+                self.assertEqual(
+                    seen,
+                    {
+                        (n, s)
+                        for c in tile_autotune_configs(bucket)
+                        for n, s in [(c.kwargs["BLOCK_N"], c.kwargs["PIPELINE_STAGES"])]
+                    },
+                    bucket,
+                )
+                self.assertEqual(
+                    {c.kwargs["BLOCK_M"] for c in configs},
+                    {c.kwargs["BLOCK_M"] for c in tile_autotune_configs(bucket)},
+                    bucket,
+                )
+                self.assertEqual({c.num_warps for c in configs}, {4, 8}, bucket)
 
     def test_dynamic_tiles_cover_every_large_bucket(self):
         tiles = kernels._DYNAMIC_M_TILES
@@ -75,27 +126,22 @@ class Int8LargeRulesTest(unittest.TestCase):
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
 class Int8LargeNumericsTest(unittest.TestCase):
     def _check_configs(self, bucket):
-        for n, k, group_size in sweep(
-            [(n, k, g) for n in (37, 257) for k in (256, 4096) for g in (32, 128, 512)],
-            [(37, 4096, 32), (257, 256, 128), (257, 4096, 512)],
-        ):
-            if k % group_size:
-                continue
+        for n, k, group_size, split_k, configs in cases(bucket):
             weights = _weights(n, k, group_size, seed=n * k + group_size)
-            widest = max(c for c in SPLIT_K_CANDIDATES if c <= k // 256)
             for m in (bucket, bucket // 2 + 1):
                 x = _activation(m, k, seed=bucket * m + k)
                 ref = _unit_dq_mm_int8(x, *weights, group_size)
-                for split_k in sorted({1, widest}):
-                    for config in sampled(legal_configs(bucket, k, split_k)):
-                        with self.subTest(
-                            n=n,
-                            k=k,
-                            group_size=group_size,
-                            m=m,
-                            split_k=split_k,
-                            config=str(config),
-                        ):
+                checked = 0
+                for config in configs:
+                    with self.subTest(
+                        n=n,
+                        k=k,
+                        group_size=group_size,
+                        m=m,
+                        split_k=split_k,
+                        config=str(config),
+                    ):
+                        try:
                             out = kernels._launch_w8a16(
                                 bucket,
                                 x,
@@ -104,9 +150,16 @@ class Int8LargeNumericsTest(unittest.TestCase):
                                 split_k=split_k,
                                 config=config,
                             )
-                            self.assertEqual(out.shape, (m, n))
-                            self.assertEqual(out.dtype, torch.bfloat16)
-                            _check_close(self, out, ref)
+                        except triton.runtime.errors.OutOfResources as e:
+                            # A config may not fit a smaller device's shared
+                            # memory (e.g. 64x128 with 3 stages on an A10G).
+                            warnings.warn(f"{config}: {e}", stacklevel=1)
+                            continue
+                        checked += 1
+                        self.assertEqual(out.shape, (m, n))
+                        self.assertEqual(out.dtype, torch.bfloat16)
+                        _check_close(self, out, ref)
+                self.assertGreater(checked, 0, f"{n=} {k=} {group_size=} {m=}")
 
     def test_bucket_8_configs(self):
         self._check_configs(8)
@@ -148,25 +201,62 @@ class Int8LargeNumericsTest(unittest.TestCase):
         self.assertTrue(torch.equal(out, ref))
 
     def test_dynamic_rows_take_the_fixed_tile_of_their_range(self):
+        # K = 256 writes the output directly; K = 6656 with N = 257 leaves the
+        # narrowest grid 3 CTAs, so every GPU splits 16 ways, 3 splits empty.
+        group_size = 32
+        for bucket, k, rows in (
+            (32, 256, (32, 17, 9, 5)),
+            (128, 6656, (128, 100, 65, 64, 33, 32, 17, 16, 9, 8, 5)),
+        ):
+            torch._dynamo.reset()
+            weights = _weights(257, k, group_size, seed=17)
+            op = INT8_QUANTIZED_GEMM.op(bucket)
+
+            def linear(x, op=op, weights=weights):
+                return op(x, *weights, group_size)
+
+            inputs = [_activation(m, k, seed=m) for m in rows]
+            for x in inputs:
+                torch._dynamo.mark_dynamic(x, 0, min=5, max=bucket)
+            with mock.patch.dict(kernels._BUCKET_KERNELS, {bucket: None}):
+                compiled = torch.compile(linear, fullgraph=True)
+                for m, x in zip(rows, inputs):
+                    with self.subTest(bucket=bucket, m=m):
+                        out = compiled(x)
+                        self.assertEqual(out.shape, (m, 257))
+                        _check_close(
+                            self, out, _unit_dq_mm_int8(x, *weights, group_size)
+                        )
+
+    def test_dynamic_rows_above_a_tiles_range_skip_it(self):
         torch._dynamo.reset()
         k, group_size = 512, 32
-        weights = _weights(257, k, group_size, seed=17)
+        weights = _weights(257, k, group_size, seed=19)
         op = INT8_QUANTIZED_GEMM.op(128)
-
-        def linear(x):
-            return op(x, *weights, group_size)
-
-        rows = (128, 100, 65, 64, 33, 32, 17, 16, 9, 8, 5)
-        inputs = [_activation(m, k, seed=m) for m in rows]
-        for x in inputs:
-            torch._dynamo.mark_dynamic(x, 0, min=5, max=128)
-        with mock.patch.dict(kernels._BUCKET_KERNELS, {128: None}):
-            compiled = torch.compile(linear, fullgraph=True)
-            for m, x in zip(rows, inputs):
-                with self.subTest(m=m):
-                    out = compiled(x)
-                    self.assertEqual(out.shape, (m, 257))
-                    _check_close(self, out, _unit_dq_mm_int8(x, *weights, group_size))
+        x = _activation(100, k, seed=100)
+        torch._dynamo.mark_dynamic(x, 0, min=65, max=128)
+        launch = mock.patch.object(
+            quantized_gemm_family,
+            "wrap_triton",
+            wraps=quantized_gemm_family.wrap_triton,
+        )
+        traced = mock.patch.object(
+            kernels, "_launch_w8a16_dynamic", wraps=kernels._launch_w8a16_dynamic
+        )
+        with launch as wrap, traced as dynamic, mock.patch.dict(
+            kernels._BUCKET_KERNELS, {128: None}
+        ):
+            compiled = torch.compile(
+                lambda x: op(x, *weights, group_size), fullgraph=True
+            )
+            out = compiled(x)
+        tiles = [
+            c
+            for c in wrap.call_args_list
+            if c.args[0] is kernels._int8_w8a16_tile_kernel
+        ]
+        self.assertEqual(len(tiles), dynamic.call_count)
+        _check_close(self, out, _unit_dq_mm_int8(x, *weights, group_size))
 
     def test_a_dynamic_tile_only_works_inside_its_row_range(self):
         n, k, group_size = 37, 256, 32

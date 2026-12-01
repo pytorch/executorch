@@ -164,8 +164,8 @@ struct CudaGraphState {
   // Starts the warmup that leads to capture, when the current device can
   // capture: without memory pools the allocator falls back to cudaMalloc,
   // which a captured graph cannot own, so the phase stays Disabled there.
-  // Returns whether it started. Defined with the backend, which owns the
-  // warmup length.
+  // Returns whether it started. Defined with the backend; the warmup length is
+  // kCudaGraphWarmupSteps (backend_options.h).
   bool start_warmup();
 
   ~CudaGraphState() {

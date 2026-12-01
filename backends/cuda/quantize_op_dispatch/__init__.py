@@ -13,7 +13,7 @@ dequant logic instead of torchao's defaults. It registers:
   * INT4 (``CudaCoalescedInt4Tensor``)  → ``triton::int4_quantized_gemm_m{1,2,3,4}``
   * INT5 (``CudaDp4aPlanarInt5Tensor``) → ``triton::int5_quantized_gemm_m{1,2,3,4}``
   * INT6 (``CudaDp4aPlanarInt6Tensor``) → ``triton::int6_quantized_gemm_m{1,2,3,4}``
-  * INT8 (``IntxUnpackedToInt8Tensor``) → ``triton::int8_quantized_gemm_m{1,2,3,4}``
+  * INT8 (``IntxUnpackedToInt8Tensor``) → ``triton::int8_quantized_gemm_m{1,2,3,4,8,16,32,64,128}``
   * NVFP4 (``CudaNVFP4Tensor``)         → ``triton::nvfp4_*`` (linear and embedding)
 
 See ``int4_dispatch``, ``int5_dispatch``, ``int6_dispatch``, ``int8_dispatch``
