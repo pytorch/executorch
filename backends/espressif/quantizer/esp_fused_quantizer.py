@@ -115,6 +115,21 @@ class _EspFusedQuantizer(FusedQuantQuantizer):
         weighted_config = get_symmetric_quantization_config(is_per_channel=True)
         super().__init__(
             [
+                OpQuantizer(
+                    torch.ops.aten.hardswish.default,
+                    torch.ops.fused_quant.hardswish.default,
+                    config,
+                ),
+                OpQuantizer(
+                    torch.ops.aten.hardsigmoid.default,
+                    torch.ops.fused_quant.hardsigmoid.default,
+                    config,
+                ),
+                OpQuantizer(
+                    torch.ops.aten.silu.default,
+                    torch.ops.fused_quant.silu.default,
+                    config,
+                ),
                 _LinearQuantizer(weighted_config),
                 _ConvolutionQuantizer(
                     weighted_config=weighted_config, grouped_transposed_config=config
@@ -128,6 +143,53 @@ class _EspFusedQuantizer(FusedQuantQuantizer):
                 *get_core_aten_quantizers(config, weighted_config),
             ]
         )
+
+    def annotate(self, model: torch.fx.GraphModule) -> torch.fx.GraphModule:
+        groups = []
+        for activation in model.graph.nodes:
+            if activation.target not in (
+                torch.ops.aten.relu.default,
+                torch.ops.aten.hardtanh.default,
+            ):
+                continue
+            producer = activation.args[0]
+            if (
+                producer.target
+                not in (
+                    torch.ops.aten.add.Tensor,
+                    torch.ops.aten.sub.Tensor,
+                    torch.ops.aten.mul.Tensor,
+                    torch.ops.aten.linear.default,
+                    torch.ops.aten.convolution.default,
+                )
+                or len(producer.users) != 1
+                or Q_ANNOTATION_KEY in producer.meta
+                or Q_ANNOTATION_KEY in activation.meta
+            ):
+                continue
+            if producer.target in (
+                torch.ops.aten.add.Tensor,
+                torch.ops.aten.sub.Tensor,
+                torch.ops.aten.mul.Tensor,
+            ) and (
+                not isinstance(get_arg(producer, "other"), torch.fx.Node)
+                or (
+                    producer.target != torch.ops.aten.mul.Tensor
+                    and get_arg(producer, "alpha") != 1
+                )
+            ):
+                continue
+            groups.append((producer, activation))
+
+        super().annotate(model)
+        for producer, activation in groups:
+            producer_annotation = producer.meta.get(Q_ANNOTATION_KEY)
+            activation_annotation = activation.meta.get(Q_ANNOTATION_KEY)
+            if producer_annotation is not None and activation_annotation is not None:
+                # Observe the pattern's output, without rounding its internal edge.
+                producer_annotation.output_qspec = None
+                activation_annotation.input_qspec_map[producer] = None
+        return model
 
 
 def get_esp_fused_quant_quantizer() -> FusedQuantQuantizer:
