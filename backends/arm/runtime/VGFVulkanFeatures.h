@@ -7,7 +7,7 @@
 
 #pragma once
 
-#include <volk.h>
+#include <executorch/backends/vulkan/runtime/vk_api/vk_api.h>
 
 namespace executorch {
 namespace backends {
