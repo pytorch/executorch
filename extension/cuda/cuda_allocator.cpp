@@ -239,8 +239,12 @@ bool stream_is_capturing(cudaStream_t stream) {
 
 // Memory passed to deallocate_after_device_wait() for one device.
 struct MemoryAfterDeviceWait {
+  struct Block {
+    void* ptr;
+    void (*free)(void*);
+  };
   std::mutex mutex;
-  std::vector<void*> blocks;
+  std::vector<Block> blocks;
   // Whether the free pass in progress took blocks out of the list and has not
   // freed them yet. Kept under `mutex` with the list, so queued memory is
   // always seen in one or the other.
@@ -815,13 +819,16 @@ void CudaAllocator::deallocate_async(
 }
 
 #if !defined(EXECUTORCH_USE_HIP)
-void CudaAllocator::deallocate_after_device_wait(void* ptr, DeviceIndex index) {
+void CudaAllocator::deallocate_after_device_wait(
+    void* ptr,
+    DeviceIndex index,
+    void (*free)(void*)) {
   if (ptr == nullptr) {
     return;
   }
   auto& state = memory_after_device_wait(resolve_device(index));
   const std::lock_guard<std::mutex> lock(state.mutex);
-  state.blocks.push_back(ptr);
+  state.blocks.push_back({ptr, free});
 }
 
 cudaError_t CudaAllocator::synchronize_device(DeviceIndex index) {
@@ -834,7 +841,7 @@ cudaError_t CudaAllocator::synchronize_device(DeviceIndex index) {
     (void)cudaGetLastError();
     return cudaErrorInvalidDevice;
   }
-  std::vector<void*> pending;
+  std::vector<MemoryAfterDeviceWait::Block> pending;
   {
     const std::lock_guard<std::mutex> lock(state.mutex);
     pending.swap(state.blocks);
@@ -855,12 +862,16 @@ cudaError_t CudaAllocator::synchronize_device(DeviceIndex index) {
   // wait does not refuse the frees.
   cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
   (void)cudaThreadExchangeStreamCaptureMode(&mode);
-  // A free that still fails, such as one that a capture on a blocking stream
-  // refuses, is queued again, or its memory would be lost.
-  std::vector<void*> rejected;
-  for (void* block : pending) {
-    if (deallocate_stream_ordered(
-            block, static_cast<DeviceIndex>(device), nullptr) != Error::Ok) {
+  // A pool free that still fails, such as one that a capture on a blocking
+  // stream refuses, is queued again, or its memory would be lost.
+  std::vector<MemoryAfterDeviceWait::Block> rejected;
+  for (const auto& block : pending) {
+    if (block.free != nullptr) {
+      block.free(block.ptr);
+    } else if (
+        deallocate_stream_ordered(
+            block.ptr, static_cast<DeviceIndex>(device), nullptr) !=
+        Error::Ok) {
       rejected.push_back(block);
     }
   }

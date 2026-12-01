@@ -106,10 +106,16 @@ class EXECUTORCH_EXTENSION_CUDA_API CudaAllocator final
    *
    * Not declared on ROCm, where the allocator keeps no pool to hand the memory
    * out again early.
+   *
+   * @param free Frees `ptr` instead of deallocate_stream_ordered(), for
+   *     memory that did not come from allocate_async(). Runs after the device
+   *     wait. It cannot report a failure, so memory it fails to free is not
+   *     queued again.
    */
   static void deallocate_after_device_wait(
       void* ptr,
-      executorch::runtime::etensor::DeviceIndex index);
+      executorch::runtime::etensor::DeviceIndex index,
+      void (*free)(void*) = nullptr);
 
   /**
    * Waits for all work on a device, then frees the memory passed to

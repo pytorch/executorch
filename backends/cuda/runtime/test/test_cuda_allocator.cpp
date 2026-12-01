@@ -967,6 +967,80 @@ TEST_F(CudaAllocatorTest, CaptureKeepsQueuedMemoryQueued) {
   ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 
+// A pool free that fails after the device wait, here because a capture on a
+// blocking stream began meanwhile, keeps its memory queued for the next wait.
+// The wait itself succeeded, so it reports success.
+TEST_F(CudaAllocatorTest, RejectedFreeKeepsItsMemoryQueued) {
+  ASSERT_EQ(CudaAllocator::synchronize_device(0), cudaSuccess);
+  auto queued = CudaAllocator::allocate_async(1u << 20, 0, nullptr);
+  ASSERT_TRUE(queued.ok());
+  static cudaStream_t blocking = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&blocking), cudaSuccess);
+  // Freed in order, so the capture spans only the pool free.
+  static int begin = 0;
+  static int end = 0;
+  CudaAllocator::deallocate_after_device_wait(&begin, 0, [](void*) {
+    (void)cudaStreamBeginCapture(blocking, cudaStreamCaptureModeGlobal);
+  });
+  CudaAllocator::deallocate_after_device_wait(queued.get(), 0);
+  CudaAllocator::deallocate_after_device_wait(&end, 0, [](void*) {
+    cudaGraph_t graph = nullptr;
+    (void)cudaStreamEndCapture(blocking, &graph);
+    if (graph != nullptr) {
+      (void)cudaGraphDestroy(graph);
+    }
+  });
+  EXPECT_EQ(CudaAllocator::synchronize_device(0), cudaSuccess);
+  // Without memory pools the free is a cudaFree, which relaxed mode lets run
+  // during the capture, so there the block is released instead of queued.
+  cudaPointerAttributes attributes{};
+  ASSERT_EQ(cudaPointerGetAttributes(&attributes, queued.get()), cudaSuccess);
+  const bool rejected = attributes.type == cudaMemoryTypeDevice;
+  if (CudaAllocator::memory_pools_supported(0)) {
+    EXPECT_TRUE(rejected) << "the capture did not refuse the pool free";
+  }
+  EXPECT_EQ(CudaAllocator::has_memory_after_device_wait(0), rejected)
+      << (rejected ? "the rejected free lost its memory"
+                   : "the released block stayed queued");
+  ASSERT_EQ(CudaAllocator::synchronize_device(0), cudaSuccess);
+  EXPECT_FALSE(CudaAllocator::has_memory_after_device_wait(0));
+  ASSERT_EQ(cudaStreamDestroy(blocking), cudaSuccess);
+}
+
+// The frees run in relaxed capture mode, so a capture in global mode that
+// begins after the device wait, here from the first free, neither refuses a
+// free function nor ends because of it.
+TEST_F(CudaAllocatorTest, CaptureBegunAfterTheWaitLetsAFreeRun) {
+  ASSERT_EQ(CudaAllocator::synchronize_device(0), cudaSuccess);
+  static cudaStream_t stream = nullptr;
+  ASSERT_EQ(
+      cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+  void* block = nullptr;
+  ASSERT_EQ(cudaMalloc(&block, 1u << 20), cudaSuccess);
+  static int begin = 0;
+  static int end = 0;
+  static cudaError_t freed = cudaErrorUnknown;
+  static cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+  CudaAllocator::deallocate_after_device_wait(&begin, 0, [](void*) {
+    (void)cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
+  });
+  CudaAllocator::deallocate_after_device_wait(
+      block, 0, [](void* ptr) { freed = cudaFree(ptr); });
+  CudaAllocator::deallocate_after_device_wait(&end, 0, [](void*) {
+    (void)cudaStreamIsCapturing(stream, &status);
+    cudaGraph_t graph = nullptr;
+    (void)cudaStreamEndCapture(stream, &graph);
+    if (graph != nullptr) {
+      (void)cudaGraphDestroy(graph);
+    }
+  });
+  EXPECT_EQ(CudaAllocator::synchronize_device(0), cudaSuccess);
+  EXPECT_EQ(freed, cudaSuccess) << "the capture refused the free";
+  EXPECT_EQ(status, cudaStreamCaptureStatusActive)
+      << "the free ended the capture";
+  ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
 // allocate_async() and allocate_stream_ordered() do not switch devices. With
 // device 0 current, one that runs out on device 1 waits for device 1, whose
 // queue holds the memory it can get back.

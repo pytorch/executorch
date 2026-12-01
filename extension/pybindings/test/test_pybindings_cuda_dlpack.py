@@ -407,6 +407,669 @@ class CudaDLPackTest(unittest.TestCase):
         torch.cuda.synchronize()
         self.assertEqual(y.tolist(), [6.0] * 4)
 
+    def test_call_on_a_capturing_stream_leaves_the_capture_intact(self):
+        from executorch.runtime import cuda
+
+        # A program without a delegate shows that the call itself keeps the
+        # capture intact.
+        data = self._device_identity(0, torch.ones(2, 3, 4, 5))
+        method = self.bindings._load_program_from_buffer(data).load_method("forward")
+        module = self.bindings._load_for_executorch_from_buffer(data)
+        from executorch.exir import to_edge
+
+        class AddOne(torch.nn.Module):
+            def forward(self, value):
+                return value + 1.0
+
+        host_program = to_edge(torch.export.export(AddOne(), (torch.ones(2),)))
+        host_method = self.bindings._load_program_from_buffer(
+            host_program.to_executorch().buffer
+        ).load_method("forward")
+        value = torch.ones(2, 3, 4, 5, device=self.device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            doubled = value * 2
+            stream = torch.cuda.current_stream()
+            with cuda.stream(stream):
+                output = method(doubled, clone_outputs=False)[0]
+                # Its producer writes on the capturing stream. Waiting for work
+                # on a stream outside the capture would end it.
+                producer = CudaDLPackOnly(doubled, stream)
+                produced = method(producer, clone_outputs=False)[0]
+                # Refused before they record anything, so the capture goes on.
+                with self.assertRaisesRegex(RuntimeError, "clone_outputs=True is not"):
+                    method.get_outputs()
+                with self.assertRaisesRegex(RuntimeError, "clone_outputs=True is not"):
+                    module.forward(doubled)
+                # Copying a CPU output needs no GPU.
+                host = torch.from_dlpack(host_method(torch.ones(2))[0])
+        self.assertEqual(producer.requested_streams, [stream.cuda_stream])
+        torch.testing.assert_close(host, torch.full((2,), 2.0))
+        value.fill_(3.0)
+        graph.replay()
+        torch.cuda.synchronize()
+        for result in (output, produced):
+            torch.testing.assert_close(
+                self._tensor(result), torch.full_like(value, 6.0)
+            )
+
+        for inputs, clone_outputs, message in (
+            (value, True, "clone_outputs=True is not supported"),
+            # Converting an input's layout waits for the GPU.
+            (value.to(memory_format=torch.channels_last), False, "has to wait"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, message):
+                with torch.cuda.graph(torch.cuda.CUDAGraph()):
+                    with cuda.stream(torch.cuda.current_stream()):
+                        method(inputs, clone_outputs=clone_outputs)
+
+        # A relaxed capture lets cudaMalloc through, so only the bindings stop
+        # an unplanned GPU output from getting new memory.
+        delegate = self._load_method()
+        ones = torch.ones(self.shape, device=self.device)
+        with self.assertRaisesRegex(RuntimeError, "Output 0 needs new GPU memory"):
+            with torch.cuda.graph(torch.cuda.CUDAGraph(), capture_error_mode="relaxed"):
+                with cuda.stream(torch.cuda.current_stream()):
+                    delegate(ones, clone_outputs=False)
+
+    def test_calls_after_a_failed_capture_are_refused(self):
+        from executorch.runtime import cuda
+
+        # Without a delegate, only the bindings can refuse the call.
+        data = self._device_identity(0, torch.ones(4))
+        method = self.bindings._load_program_from_buffer(data).load_method("forward")
+        method(torch.ones(4, device=self.device), clone_outputs=False)
+        twos = torch.full((4,), 2.0, device=self.device)
+        refusal = ""
+        # Ending the failed capture raises, so the call's result is checked
+        # after it.
+        with self.assertRaises(RuntimeError):
+            with torch.cuda.graph(torch.cuda.CUDAGraph()):
+                stream = torch.cuda.current_stream()
+                # A query of a capturing stream fails the capture.
+                with self.assertRaises(RuntimeError):
+                    stream.query()
+                with cuda.stream(stream):
+                    try:
+                        method(twos, clone_outputs=False)
+                    except RuntimeError as error:
+                        refusal = str(error)
+        self.assertIn("has already failed", refusal)
+        # The refused call installed nothing.
+        method.execute()
+        torch.testing.assert_close(
+            self._tensor(method.get_outputs(clone_outputs=False)[0]).cpu(),
+            torch.ones(4),
+        )
+
+    def test_module_outputs_freed_during_a_capture_leave_it_intact(self):
+        from executorch.runtime import cuda
+
+        program = self.program_path.read_bytes()
+        data = self.data_path.read_bytes() if self.data_path else None
+        module = self.bindings._load_for_executorch_from_buffer(program, data)
+        ones = torch.ones(self.shape, device=self.device)
+        # The first result becomes the only owner of its output memory, and the
+        # module the only owner of the second call's.
+        first = module.forward(ones)[0]
+        module.forward(ones, clone_outputs=False)
+        value = torch.ones(self.shape, device=self.device)
+        graph = torch.cuda.CUDAGraph()
+        # Torch captures in global mode, where cudaFree ends the capture.
+        with torch.cuda.graph(graph):
+            with cuda.stream(torch.cuda.current_stream()):
+                with self.assertRaisesRegex(
+                    RuntimeError, "Output 0 needs new GPU memory"
+                ):
+                    module.forward(ones, clone_outputs=False)
+                del first
+                gc.collect()
+            doubled = value * 2
+        value.fill_(3.0)
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(doubled, torch.full_like(value, 6.0))
+
+    def test_method_outputs_dropped_during_a_capture_are_freed_with_the_graph(
+        self,
+    ):
+        import time
+
+        from executorch.runtime import cuda
+
+        program = self.program_path.read_bytes()
+        data = self.data_path.read_bytes() if self.data_path else None
+        module = self.bindings._load_for_executorch_from_buffer(program, data)
+        ones = torch.ones(self.shape, device=self.device)
+        # This result becomes the only owner of the first call's output memory.
+        first = module.forward(ones, clone_outputs=False)[0]
+        address = self._tensor(first).data_ptr()
+        module.forward(ones, clone_outputs=False)
+        small = self.bindings.ExecuTorchResult.from_host(
+            memoryview(bytearray(16)), self.device.index
+        )
+        value = torch.ones(4, device=self.device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            with cuda.stream(torch.cuda.current_stream()):
+                value.mul_(2)
+                del first
+                gc.collect()
+
+        def allocated():
+            ordinal = ctypes.c_int()
+            device_ordinal = 9  # CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL
+            status = self.driver.cuPointerGetAttribute(
+                ctypes.byref(ordinal), device_ordinal, address
+            )
+            return status == 0
+
+        # The graph keeps the memory, which a replay may still use.
+        small.to_host()
+        self.assertTrue(allocated())
+        del graph
+        gc.collect()
+        # CUDA hands the memory back on a thread of its own, soon after the
+        # graph is destroyed, and the next wait frees it.
+        for _ in range(100):
+            small.to_host()
+            if not allocated():
+                break
+            time.sleep(0.01)
+        self.assertFalse(allocated())
+
+    def test_results_made_or_dropped_during_a_capture_leave_it_intact(self):
+        from executorch.runtime import cuda
+
+        count = torch.Size(self.shape).numel()
+        host = (
+            memoryview(array.array("f", [3.0]) * count).cast("B").cast("f", self.shape)
+        )
+        uploaded = self.bindings.ExecuTorchResult.from_host(host, self.device.index)
+        value = torch.ones(self.shape, device=self.device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            with cuda.stream(torch.cuda.current_stream()):
+                # Reading a result back waits for the device.
+                with self.assertRaisesRegex(
+                    RuntimeError, r"has to wait.*to_host\(\).*outside the capture"
+                ):
+                    uploaded.to_host()
+                with self.assertRaisesRegex(RuntimeError, "has to wait"):
+                    torch.from_dlpack(uploaded)
+                # Dropped during the capture, its memory is kept, so the capture
+                # goes on.
+                del uploaded
+                with self.assertRaisesRegex(
+                    RuntimeError, "An ExecuTorchResult needs new GPU memory"
+                ):
+                    self.bindings.ExecuTorchResult.from_host(host, self.device.index)
+            doubled = value * 2
+        value.fill_(3.0)
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(doubled, torch.full_like(value, 6.0))
+
+    def test_results_dropped_during_a_capture_keep_their_memory(self):
+        from executorch.runtime import cuda
+
+        if not self._memory_pools_supported():
+            self.skipTest("the device has no memory pools")
+        count = torch.Size(self.shape).numel()
+
+        def host(value):
+            return (
+                memoryview(array.array("f", [value]) * count)
+                .cast("B")
+                .cast("f", self.shape)
+            )
+
+        uploaded = torch.from_dlpack(
+            self.bindings.ExecuTorchResult.from_host(host(3.0), self.device.index)
+        )
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            with cuda.stream(torch.cuda.current_stream()):
+                doubled = uploaded * 2
+                # Lets go of the result while the graph still reads its memory.
+                del uploaded
+                gc.collect()
+        # The wait of to_host() frees dropped memory, which the next upload
+        # would then reuse.
+        self.bindings.ExecuTorchResult.from_host(
+            host(99.0), self.device.index
+        ).to_host()
+        overwrite = self.bindings.ExecuTorchResult.from_host(
+            host(99.0), self.device.index
+        )
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(
+            doubled, torch.full(self.shape, 6.0, device=self.device)
+        )
+        del overwrite
+
+    def test_results_dropped_after_a_device_switch_keep_their_memory(self):
+        from executorch.runtime import cuda
+
+        # cudaStreamPerThread names a stream of the current device, so the
+        # capture has to be checked on its own device after the switch.
+        if torch.cuda.device_count() < 2:
+            self.skipTest("needs two CUDA devices")
+        count = torch.Size(self.shape).numel()
+
+        def host(value):
+            return (
+                memoryview(array.array("f", [value]) * count)
+                .cast("B")
+                .cast("f", self.shape)
+            )
+
+        torch.ones(1, device="cuda:1")
+        uploaded = torch.from_dlpack(
+            self.bindings.ExecuTorchResult.from_host(host(3.0), self.device.index)
+        )
+        per_thread = torch.cuda.ExternalStream(2, device=self.device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=per_thread):
+            with cuda.stream(per_thread):
+                doubled = uploaded * 2
+                with torch.cuda.device(1):
+                    del uploaded
+                    gc.collect()
+        self.bindings.ExecuTorchResult.from_host(
+            host(99.0), self.device.index
+        ).to_host()
+        overwrite = self.bindings.ExecuTorchResult.from_host(
+            host(99.0), self.device.index
+        )
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(
+            doubled, torch.full(self.shape, 6.0, device=self.device)
+        )
+        del overwrite
+
+    def test_results_dropped_during_a_capture_are_freed_with_the_graph(self):
+        import time
+
+        from executorch.runtime import cuda
+
+        if not self._memory_pools_supported():
+            self.skipTest("the device has no memory pools")
+        host = memoryview(bytearray(32 << 20))
+        small = self.bindings.ExecuTorchResult.from_host(
+            memoryview(bytearray(16)), self.device.index
+        )
+        pool = self._pool_of(small)
+        small.to_host()
+        used = self._pool_bytes(pool, self._USED_MEM_CURRENT)
+
+        def used_after_waits():
+            # CUDA hands back what a graph kept on a thread of its own, soon
+            # after the graph is destroyed.
+            for _ in range(100):
+                small.to_host()
+                now = self._pool_bytes(pool, self._USED_MEM_CURRENT)
+                if now <= used:
+                    break
+                time.sleep(0.01)
+            return now
+
+        value = torch.ones(4, device=self.device)
+        for fails in (False, True):
+            uploaded = self.bindings.ExecuTorchResult.from_host(host, self.device.index)
+            graph = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(graph):
+                    with cuda.stream(torch.cuda.current_stream()):
+                        value.mul_(2)
+                        del uploaded
+                        if fails:
+                            # A wait ends the capture, which then makes no graph.
+                            torch.cuda.synchronize()
+            except RuntimeError:
+                self.assertTrue(fails)
+            else:
+                self.assertFalse(fails)
+            if not fails:
+                small.to_host()
+                self.assertGreaterEqual(
+                    self._pool_bytes(pool, self._USED_MEM_CURRENT),
+                    used + host.nbytes,
+                )
+            del graph
+            gc.collect()
+            self.assertLessEqual(used_after_waits(), used)
+
+    def test_calls_after_a_recorded_call_still_run(self):
+        from executorch.runtime import cuda
+
+        # The CUDA delegate's AOTI library would record its completion event
+        # into the graph, and every later call would fail to query it.
+        method = self._load_method()
+        static = torch.ones(self.shape, device=self.device)
+        method(static, clone_outputs=False)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, capture_error_mode="relaxed"):
+            with cuda.stream(torch.cuda.current_stream()):
+                method(static, clone_outputs=False)
+        graph.replay()
+        torch.cuda.synchronize()
+        for _ in range(2):
+            output = self._tensor(method(static, clone_outputs=False)[0])
+            torch.testing.assert_close(output, torch.full_like(output, 4.0))
+        del graph
+        gc.collect()
+        output = self._tensor(method(static, clone_outputs=False)[0])
+        torch.testing.assert_close(output, torch.full_like(output, 4.0))
+
+    def test_recorded_call_replays_and_default_reads_copy(self):
+        from executorch.runtime import cuda
+
+        method = self._load_method()
+        static = torch.ones(self.shape, device=self.device)
+        # Its results are let go of, so the recorded call reuses its buffer.
+        method(static, clone_outputs=False)
+        graph = torch.cuda.CUDAGraph()
+        # The default global mode, which torch uses.
+        with torch.cuda.graph(graph):
+            with cuda.stream(torch.cuda.current_stream()):
+                method(static, clone_outputs=False)
+        read = method.get_outputs()[0]
+        static.fill_(10.0)
+        graph.replay()
+        torch.cuda.synchronize()
+        # The replay ran the delegate's work again, into the method's buffer,
+        # and left the result of the default read alone.
+        torch.testing.assert_close(
+            self._tensor(method.get_outputs(clone_outputs=False)[0]),
+            torch.full(self.shape, 22.0, device=self.device),
+        )
+        torch.testing.assert_close(
+            self._tensor(read), torch.full(self.shape, 4.0, device=self.device)
+        )
+
+    def test_refused_call_during_a_capture_leaves_hand_over_alone(self):
+        from executorch.runtime import cuda, Runtime
+
+        if not self._memory_pools_supported():
+            self.skipTest("the device has no memory pools")
+        method = self._load_method()
+        ones = torch.ones(self.shape, device=self.device)
+        value = torch.ones(4, device=self.device)
+        with torch.cuda.graph(torch.cuda.CUDAGraph()):
+            value.mul_(2)
+            with cuda.stream(torch.cuda.current_stream()):
+                # The first call needs new memory for its output.
+                with self.assertRaisesRegex(
+                    RuntimeError, "Output 0 needs new GPU memory"
+                ):
+                    method(ones, clone_outputs=False)
+
+        def assert_handed_over(method):
+            # Nothing was recorded, so a default read still hands over the
+            # method's buffer instead of copying it.
+            handed = self._tensor(method(ones)[0])
+            borrowed = self._tensor(method.get_outputs(clone_outputs=False)[0])
+            self.assertEqual(handed.data_ptr(), borrowed.data_ptr())
+            torch.testing.assert_close(handed, torch.full_like(handed, 4.0))
+
+        assert_handed_over(method)
+        # A run in a capture that a wait already ended records nothing either.
+        with self.assertRaises(RuntimeError):
+            with torch.cuda.graph(torch.cuda.CUDAGraph()):
+                value.mul_(2)
+                with cuda.stream(torch.cuda.current_stream()):
+                    with self.assertRaises(RuntimeError):
+                        torch.cuda.synchronize()
+                    # The delegate may or may not report the ended capture.
+                    with contextlib.suppress(RuntimeError):
+                        method(ones, clone_outputs=False)
+        assert_handed_over(method)
+        # Nor does a call that the CUDA delegate refuses, as it does for a
+        # method that replays CUDA graphs of its own.
+        registry = Runtime.get().backend_registry
+        registry.set_option("CudaBackend", {"enable_cuda_graph_for_method": "forward"})
+        try:
+            graphed = self._load_method()
+        finally:
+            registry.set_option("CudaBackend", {"enable_cuda_graph_for_method": ""})
+        graphed(ones, clone_outputs=False)
+        with torch.cuda.graph(torch.cuda.CUDAGraph()):
+            value.mul_(2)
+            with cuda.stream(torch.cuda.current_stream()):
+                with self.assertRaisesRegex(
+                    RuntimeError, "caller-provided CUDA stream"
+                ):
+                    graphed(ones, clone_outputs=False)
+        assert_handed_over(graphed)
+
+    def test_loads_during_a_capture_are_refused(self):
+        from executorch.devtools.bundled_program.config import (
+            MethodTestCase,
+            MethodTestSuite,
+        )
+        from executorch.devtools.bundled_program.core import BundledProgram
+        from executorch.devtools.bundled_program.serialize import (
+            serialize_from_bundled_program_to_flatbuffer,
+        )
+        from executorch.exir import to_edge
+        from executorch.runtime import cuda, Runtime
+
+        program = Runtime.get().load_program(
+            self.program_path, data_path=self.data_path
+        )
+        data = self.data_path.read_bytes() if self.data_path else None
+        module = self.bindings._load_for_executorch_from_buffer(
+            self.program_path.read_bytes(), data
+        )
+        loaded = self.bindings._load_for_executorch_from_buffer(
+            self.program_path.read_bytes(), data
+        )
+        loaded.load_method("forward")
+
+        class AddOne(torch.nn.Module):
+            def forward(self, value):
+                return value + 1.0
+
+        example = (torch.ones(2),)
+        bundled = self.bindings._load_bundled_program_from_buffer(
+            serialize_from_bundled_program_to_flatbuffer(
+                BundledProgram(
+                    to_edge(torch.export.export(AddOne(), example)).to_executorch(),
+                    [
+                        MethodTestSuite(
+                            "forward",
+                            [MethodTestCase(example, (torch.full((2,), 2.0),))],
+                        )
+                    ],
+                )
+            )
+        )
+        value = torch.ones(4, device=self.device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            with cuda.stream(torch.cuda.current_stream()):
+                # Loading allocates GPU memory, which would end the capture.
+                for load in (
+                    lambda: program.load_method("forward"),
+                    lambda: module.load_method("forward"),
+                    lambda: bundled.load_method("forward"),
+                ):
+                    with self.assertRaisesRegex(
+                        RuntimeError, "cannot be loaded during"
+                    ):
+                        load()
+                with self.assertRaisesRegex(RuntimeError, "Verify outside"):
+                    bundled.verify_result_with_bundled_expected_output("forward", 0)
+                # A method loaded before the capture needs no new memory.
+                loaded.load_method("forward")
+            doubled = value * 2
+        value.fill_(3.0)
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(doubled, torch.full_like(value, 6.0))
+        output = bundled.verify_result_with_bundled_expected_output("forward", 0)[0]
+        torch.testing.assert_close(torch.from_dlpack(output), torch.full((2,), 2.0))
+
+    def test_tensors_on_another_device_are_refused_during_a_capture(self):
+        from executorch.runtime import cuda
+
+        if torch.cuda.device_count() < 2:
+            self.skipTest("needs two CUDA devices")
+        example = torch.ones(2, 3, 4, 5)
+        method = self.bindings._load_program_from_buffer(
+            self._device_identity(1, example)
+        ).load_method("forward")
+        count = example.numel()
+        host = (
+            memoryview(array.array("f", [1.0]) * count)
+            .cast("B")
+            .cast("f", (2, 3, 4, 5))
+        )
+        uploaded = self.bindings.ExecuTorchResult.from_host(host, 1)
+        method(uploaded, clone_outputs=False)
+        other = self.bindings.ExecuTorchResult.from_host(
+            memoryview(array.array("f", [2.0]) * count)
+            .cast("B")
+            .cast("f", (2, 3, 4, 5)),
+            1,
+        )
+        producer = CudaDLPackOnly(
+            torch.ones(2, 3, 4, 5, device="cuda:1"), torch.cuda.Stream(device=1)
+        )
+        value = torch.ones(self.shape, device=self.device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            with cuda.stream(torch.cuda.current_stream()):
+                # The capture orders work on device 0 only, and a wait for
+                # device 1 would end it.
+                for call in (
+                    lambda: method(other, clone_outputs=False),
+                    lambda: method(producer, clone_outputs=False),
+                    method.execute,
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "on CUDA device 1"):
+                        call()
+            doubled = value * 2
+        # Refused before the producer is asked to order its work.
+        self.assertEqual(producer.requested_streams, [])
+        value.fill_(3.0)
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(doubled, torch.full_like(value, 6.0))
+        # Refused before they installed inputs or marked the outputs stale.
+        expected = torch.ones(2, 3, 4, 5, device="cuda:1")
+        torch.testing.assert_close(
+            self._tensor(method.get_outputs(clone_outputs=False)[0], 1), expected
+        )
+        method.execute()
+        torch.testing.assert_close(
+            self._tensor(method.get_outputs(clone_outputs=False)[0], 1), expected
+        )
+
+    def test_refused_calls_during_a_capture_keep_the_method_state(self):
+        import io
+
+        from executorch.runtime import cuda
+
+        program = self.program_path.read_bytes()
+        data = self.data_path.read_bytes() if self.data_path else None
+        module = self.bindings._load_for_executorch_from_buffer(program, data)
+        method = self._load_method()
+        ones = torch.ones(self.shape, device=self.device)
+        twos = torch.full(self.shape, 2.0, device=self.device)
+        # Both of the method's buffers stay with these handed-over results.
+        held = [method(ones)[0], method(ones)[0]]
+        expected = self._tensor(held[1]).clone()
+        # The module is the only owner of this call's output memory.
+        module.forward(ones, clone_outputs=False)
+        logs = io.StringIO()
+        with torch.cuda.graph(torch.cuda.CUDAGraph(), capture_error_mode="relaxed"):
+            with cuda.stream(torch.cuda.current_stream()):
+                for call in (
+                    lambda: method(twos, clone_outputs=False),
+                    method.execute,
+                    lambda: module.forward(twos, clone_outputs=False),
+                ):
+                    with contextlib.redirect_stderr(logs):
+                        with self.assertRaisesRegex(
+                            RuntimeError, "Output 0 needs new GPU memory"
+                        ):
+                            call()
+        # Nothing was dropped, installed or marked stale. Only the results kept
+        # for get_outputs() were let go of, which these reads do not use.
+        self.assertNotIn("not freed", logs.getvalue())
+        torch.testing.assert_close(
+            self._tensor(method.get_outputs(clone_outputs=False)[0]), expected
+        )
+        method.execute()
+        torch.testing.assert_close(
+            self._tensor(method.get_outputs(clone_outputs=False)[0]), expected
+        )
+
+    def test_first_module_call_during_a_capture_is_refused(self):
+        from executorch.runtime import cuda
+
+        program = self.program_path.read_bytes()
+        data = self.data_path.read_bytes() if self.data_path else None
+        module = self.bindings._load_for_executorch_from_buffer(program, data)
+        ones = torch.ones(self.shape, device=self.device)
+        value = torch.ones(self.shape, device=self.device)
+        graph = torch.cuda.CUDAGraph()
+        # Loading a method can allocate its planned GPU memory, which would end
+        # the capture.
+        with torch.cuda.graph(graph):
+            with cuda.stream(torch.cuda.current_stream()):
+                with self.assertRaisesRegex(RuntimeError, "cannot be loaded during"):
+                    module.forward(ones, clone_outputs=False)
+            doubled = value * 2
+        value.fill_(3.0)
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(doubled, torch.full_like(value, 6.0))
+        torch.testing.assert_close(
+            self._tensor(module.forward(ones)[0]),
+            torch.full(self.shape, 4.0, device=self.device),
+        )
+
+    def test_bound_outputs_are_not_refused_during_a_capture(self):
+        from executorch.runtime import cuda
+        from torch.profiler import profile, ProfilerActivity
+
+        if not self._memory_pools_supported():
+            self.skipTest("the device has no memory pools")
+        method = self._load_method()
+        ones = torch.ones(self.shape, device=self.device)
+        wrong = torch.ones(self.shape[0] // 2, self.shape[1], device=self.device)
+        # This result keeps the buffer of the method's first run.
+        held = method(ones)[0]
+        bound = torch.empty(self.shape, device=self.device)
+        method.set_output(bound, 0)
+        with torch.cuda.graph(torch.cuda.CUDAGraph(), capture_error_mode="relaxed"):
+            with cuda.stream(torch.cuda.current_stream()):
+                # Neither the held result nor the default clone_outputs stops
+                # these calls, since the output goes into the bound tensor; only
+                # their input does.
+                for clone_outputs in (False, True):
+                    with self.assertRaisesRegex(
+                        RuntimeError, "resizing tensor at input 0"
+                    ):
+                        method(wrong, clone_outputs=clone_outputs)
+        # The bound output needs no new buffer while the held one is in use.
+        with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as trace:
+            method(ones, clone_outputs=False)
+        calls = {event.key: event.count for event in trace.key_averages()}
+        # Seeing the call's device waits shows the profiler traces its calls.
+        self.assertGreater(calls.get("cudaDeviceSynchronize", 0), 0)
+        self.assertEqual(calls.get("cudaMalloc", 0), 0)
+        with torch.cuda.graph(torch.cuda.CUDAGraph(), capture_error_mode="relaxed"):
+            with cuda.stream(torch.cuda.current_stream()):
+                outputs = method.get_outputs()
+        self.assertEqual(outputs[0].data_ptr(), bound.data_ptr())
+        torch.testing.assert_close(bound, self._tensor(held))
+
     @staticmethod
     def _close_after_teardown(stream):
         import threading
@@ -863,6 +1526,18 @@ assert re.search(r"/lib(?:torch|aten|c10|gomp)[^/]*$", maps, re.M) is None
                     device_type=DeviceType.CUDA, device_index=device_index
                 )
         return bytes(serialize_pte_binary(PTEFile(schema)))
+
+    def test_call_on_another_device_runs_on_the_load_device(self):
+        # The method's AOTI container lives on the device it was loaded on, so
+        # the call selects that device and then gives the caller's device back.
+        if torch.cuda.device_count() < 2:
+            self.skipTest("needs two CUDA devices")
+        method = self._load_method()
+        value = torch.ones(self.shape, device=self.device)
+        with torch.cuda.device(1):
+            output = method(value)[0]
+            self.assertEqual(torch.cuda.current_device(), 1)
+        self._assert_ready_value(output, 4.0)
 
     def test_cuda_input_in_another_layout(self):
         data = self._device_identity(0, torch.ones(2, 3, 4, 5))
@@ -2039,6 +2714,21 @@ print("Host callback ran")
         self.assertLess(time.monotonic() - start, 3.0)
         self.assertLessEqual(self._pool_bytes(pool, self._USED_MEM_CURRENT), used)
 
+    def test_module_frees_previous_outputs_before_allocating_new_ones(self):
+        program = self.program_path.read_bytes()
+        data = self.data_path.read_bytes() if self.data_path else None
+        module = self.bindings._load_for_executorch_from_buffer(program, data)
+        ones = torch.ones(self.shape, device=self.device)
+        # Once this result is gone, the module alone keeps the output memory.
+        output = self._tensor(module.forward(ones, clone_outputs=False)[0])
+        address = output.data_ptr()
+        del output
+        gc.collect()
+        # The new output gets that address only if the old one is freed first.
+        output = self._tensor(module.forward(ones, clone_outputs=False)[0])
+        self.assertEqual(output.data_ptr(), address)
+        torch.testing.assert_close(output, torch.full_like(output, 4.0))
+
     def _pool_bytes(self, pool, attribute):
         value = ctypes.c_uint64()
         self.assertEqual(
@@ -2075,6 +2765,10 @@ print("Host callback ran")
         self.assertGreaterEqual(
             kept - self._pool_bytes(pool, self._RESERVED_MEM_CURRENT), 256 << 20
         )
+        with self.assertRaisesRegex(RuntimeError, "has to wait"):
+            with torch.cuda.graph(torch.cuda.CUDAGraph()):
+                with cuda.stream(torch.cuda.current_stream()):
+                    cuda.empty_cache()
 
     def _require_linux(self):
         # The torch-free chain checks loaded libraries through /proc.

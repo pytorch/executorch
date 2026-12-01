@@ -163,8 +163,11 @@ and import torch to do so unless `EXECUTORCH_PYBINDINGS_TENSOR_OUTPUT` is
 CUDA inputs, torch tensors or DLPack, and return borrowed CUDA results.
 
 Execution is synchronous at the Python boundary: a call returns after its device
-work has finished, so its outputs are ready on any stream. How long a call with
-only host inputs and outputs waits depends on where it runs:
+work has finished, so its outputs are ready on any stream. The exception is a
+call while the stream selected with `executorch.runtime.cuda.stream()` captures
+a CUDA graph: it does not wait, and the graph writes its outputs when it
+replays, as the `executorch.runtime.cuda` documentation describes. How long a
+call with only host inputs and outputs waits depends on where it runs:
 
 - Inside an `executorch.runtime.cuda.stream()` block with a non-blocking stream,
   such as `executorch.runtime.cuda.Stream()`, it waits for that stream. A
@@ -224,11 +227,12 @@ thread.
 A dropped result that only these bindings used gives its memory back to the
 pool at once. These bindings use such memory only in copies on the legacy
 default stream and in method calls, which wait for the device before they
-return. The drop frees it on a stream these bindings make for each device,
-which runs after work on the legacy default stream, then waits for the free, so
-CUDA can hand the memory to a `cudaMalloc` that needs it, such as one from
-torch. Nothing captures on that stream, so the drop also works while the
-dropping thread captures a CUDA graph.
+return, except a call recorded into a CUDA graph, whose results must stay
+alive while the graph is in use. The drop frees it on a stream these bindings
+make for each device, which runs after work on the legacy default stream, then
+waits for the free, so CUDA can hand the memory to a `cudaMalloc` that needs
+it, such as one from torch. Nothing captures on that stream, so the drop also
+works while the dropping thread captures a CUDA graph.
 
 A result whose memory may have left these bindings is different. That is a
 result passed to `__dlpack__`, for example with `torch.from_dlpack(result)`, or
@@ -273,6 +277,10 @@ ends a capture on a blocking stream in any mode.
 A copy of a CUDA result, through `clone_outputs=True` or
 `__dlpack__(copy=True)`, always waits for the device, which ends a capture on
 any thread.
+
+What happens to memory dropped while the stream selected with
+`executorch.runtime.cuda.stream()` captures a CUDA graph is described in the
+docs of `executorch.runtime.cuda`.
 
 Like torch's allocator, the pool keeps freed memory reserved for later results
 and delegates of the same process. Other processes on the same GPU cannot use
