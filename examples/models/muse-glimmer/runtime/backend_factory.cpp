@@ -36,6 +36,11 @@ runtime::Result<MuseGlimmerBackend> create_muse_glimmer_backend(
         config.use_dflash || config.dflash_n_draft == 0,
         InvalidArgument,
         "Muse Glimmer CUDA: dflash_n_draft requires DFlash");
+    ET_CHECK_OR_RETURN_ERROR(
+        !config.use_dflash || config.max_static_method_tokens < 0,
+        InvalidArgument,
+        "Muse Glimmer CUDA: max_static_method_tokens is not supported with "
+        "DFlash");
     if (config.use_dflash) {
       return MuseGlimmerCudaDFlashExecutor::create(config);
     }
@@ -46,6 +51,8 @@ runtime::Result<MuseGlimmerBackend> create_muse_glimmer_backend(
     }
     executor_config.max_sessions = config.max_sessions;
     executor_config.max_session_tokens = config.max_session_tokens;
+    executor_config.options.max_static_method_tokens =
+        config.max_static_method_tokens;
     ET_ASSIGN_OR_RETURN(executor, cb::CudaExecutor::create(executor_config));
     const auto vocab = executor->vocab_size();
     const auto session_tokens = executor->max_session_tokens();

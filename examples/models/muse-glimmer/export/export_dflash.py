@@ -191,6 +191,7 @@ def export_dflash(
     forward_sizes=None,
     kv_layout: str = "cell",
     max_kv_seqs: int = 4,
+    tune_step_tokens: int | None = None,
 ) -> None:
     """Export DFlash target + draft to one CUDA or MLX .pte.
 
@@ -306,6 +307,7 @@ def export_dflash(
             max_vision_patches=max_vision_patches,
             kv_layout=kv_layout,
             max_kv_seqs=max_kv_seqs,
+            tune_step_tokens=tune_step_tokens,
         )
         return
 
@@ -1248,6 +1250,7 @@ def main() -> None:
         forward_sizes=[int(n) for n in args.forward_sizes.split(",") if n],
         kv_layout=args.kv_layout,
         max_kv_seqs=args.max_kv_seqs,
+        tune_step_tokens=args.tune_step_tokens,
     )
 
 
