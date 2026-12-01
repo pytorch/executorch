@@ -1068,6 +1068,20 @@ void GraphBuilder::set_as_output_type(ValueId id, TensorRef result) {
   set(id, std::move(result));
 }
 
+void GraphBuilder::lower_log10(const Node& node) {
+  const ValueId id = tensor_arg_id(node, "self", 0);
+  if (method_.graph.value(id).tensor_meta().dtype != ScalarType::Float) {
+    throw std::runtime_error("ggml: log10 requires float32 input");
+  }
+  const TensorRef input = tensor(id);
+  require_f32(node, input.tensor);
+  ggml_context* ctx = instance_.context.get();
+  constexpr float kInvLn10 = 0.4342944819032518f;
+  ggml_tensor* result =
+      ggml_scale(ctx, ggml_log(ctx, contiguous(input.tensor)), kInvLn10);
+  set_single_output(node, TensorRef{result, input.sizes});
+}
+
 // 1 where x is NaN, else 0, in F32: |x| + 1 is NaN only for a NaN x.
 ggml_tensor* GraphBuilder::nan_mask(ggml_tensor* x) {
   ggml_context* ctx = instance_.context.get();
