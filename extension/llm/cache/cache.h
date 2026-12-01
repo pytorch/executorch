@@ -112,16 +112,19 @@ class ET_EXPERIMENTAL BatchControl : public CacheControl {
   // seq_new() may still refuse below it if storage allocation fails.
   virtual std::optional<int> max_seqs() const = 0;
   // An id no live sequence is using, held until that sequence's last slot is
-  // freed. nullopt = no free id, insufficient resources to admit it, or a
-  // cache poisoned by a failed device fence, until a successful clear(). Ids
-  // may also be chosen by the caller; this only guarantees the one it returns
-  // is not already taken.
+  // freed. nullopt = no free id, insufficient resources to admit it, a
+  // forward prepared but not yet committed or aborted, rows an aborted
+  // forward claimed and has not dropped (a DFlash draft's block) until
+  // clear(), or a cache poisoned by a failed device fence, until a successful
+  // clear(). Ids may also be chosen by the caller; this only guarantees the
+  // one it returns is not already taken.
   virtual std::optional<int32_t> seq_new() = 0;
   // An independently writable snapshot of src below `upto`, all of it when
   // unset. The source is unchanged, and later writes to either sequence must
   // not affect the other. A layout may share slots or copy them; cloning can
   // therefore require capacity as well as a free id. nullopt = an unknown or
-  // empty source, unavailable retained history, insufficient resources, or a
+  // empty source, unavailable retained history, insufficient resources, the
+  // prepared forward or aborted rows that seq_new() also refuses for, or a
   // cache poisoned by a failed device fence, until a successful clear().
   // The caller owns the returned id until seq_rm. On failure, including an
   // allocation exception, the implementation retains no new caller-owned id.
@@ -129,7 +132,9 @@ class ET_EXPERIMENTAL BatchControl : public CacheControl {
       int32_t src,
       std::optional<int> upto) = 0;
   // Release the whole sequence and its id. A slot frees only once no sequence
-  // owns it. False = an unknown sequence.
+  // owns it. False = an unknown sequence. A layout may drop a declared step
+  // that names the sequence; the caller then declares again before the
+  // forward.
   virtual bool seq_rm(int32_t seq_id) = 0;
   // Keep the sequence's [0, position), dropping the rest. False = an unknown
   // sequence, a target it has not reached, or one older than an evicting layer

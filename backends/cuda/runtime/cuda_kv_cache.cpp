@@ -820,7 +820,10 @@ class CudaCellCache final : public cache::CellCache, public CudaKVCache {
 //
 // A DFlash draft step declares, per owner, its new context then its block;
 // only the block is queried, it sees all of that owner's history, and it is
-// dropped again after the forward, as on the cell layout.
+// dropped again after the forward, as on the cell layout. Draft owner columns
+// grow on admission like any other. Admission is refused while a block is
+// claimed, by a prepared forward or one aborted until clear(), so a resize
+// never moves storage under a forward and only ever copies committed context.
 constexpr char kSeqColsFqn[] = "__et_offgraph_kv_seq_cols";
 constexpr char kSeqInfoFqn[] = "__et_offgraph_kv_seq_info";
 constexpr size_t kSeqColsBuffer = 0;
@@ -841,7 +844,7 @@ class CudaBatchedSequenceCache final : public cache::Cache,
         max_write_(*cfg.max_write),
         max_segments_(batched_sequence_max_segments(*cfg.max_seqs)),
         dflash_block_size_(geometry.dflash_block_size),
-        columns_(geometry.dflash_block_size ? *cfg.max_seqs + 1 : 2),
+        columns_(2),
         pool_(
             pool_layers(geometry, cfg),
             {{kSeqColsFqn, slimc10::ScalarType::Long, {*cfg.max_write}},
@@ -852,7 +855,7 @@ class CudaBatchedSequenceCache final : public cache::Cache,
             storage_dtype,
             static_cast<int64_t>(cfg.initial_capacity) * (*cfg.max_seqs + 1),
             *cfg.max_seqs + 1,
-            geometry.dflash_block_size ? *cfg.max_seqs + 1 : 2) {
+            /*columns=*/2) {
     for (const cache::LayerGeometry& layer : geometry.layers) {
       layer_rows_.push_back(rows_of(layer, cfg));
     }
@@ -939,18 +942,19 @@ class CudaBatchedSequenceCache final : public cache::Cache,
   std::optional<int32_t> seq_new() override {
     std::lock_guard<std::mutex> guard(mutex_);
     const auto id = free_sequence_id();
-    if (!id || poisoned_ || (grow_columns() && inflight_)) {
+    // A pending draft block, even of an aborted forward, is still claimed.
+    if (!id || poisoned_ || inflight_ || !pending_owners_.empty()) {
       return std::nullopt;
     }
-    const int column = grow_columns() ? -1 : *id;
-    seqs_.emplace(*id, Sequence{column, cache::SequenceCache(geometry_, cfg_)});
+    // ensure_columns() gives the new owner a free physical column.
+    seqs_.emplace(*id, Sequence{-1, cache::SequenceCache(geometry_, cfg_)});
     bool admitted = false;
     aoti::ScopeGuard rollback([&]() noexcept {
       if (!admitted) {
         seqs_.erase(*id);
       }
     });
-    if (grow_columns() && ensure_columns(cudaStreamPerThread) != Error::Ok) {
+    if (ensure_columns(cudaStreamPerThread) != Error::Ok) {
       return std::nullopt;
     }
     admitted = true;
@@ -965,7 +969,7 @@ class CudaBatchedSequenceCache final : public cache::Cache,
     const auto source = seqs_.find(src);
     const auto id = free_sequence_id();
     if (source == seqs_.end() || !id || !pool_.allocated() || poisoned_ ||
-        (grow_columns() && inflight_)) {
+        inflight_ || !pending_owners_.empty()) {
       return std::nullopt;
     }
     // The copies below run on this thread's stream, which may not be the
@@ -981,26 +985,23 @@ class CudaBatchedSequenceCache final : public cache::Cache,
     if (keep <= 0 || !plan.rewind(keep)) {
       return std::nullopt;
     }
-    const int column = grow_columns() ? -1 : *id;
-    seqs_.emplace(*id, Sequence{column, std::move(plan)});
+    seqs_.emplace(*id, Sequence{-1, std::move(plan)});
     bool admitted = false;
     aoti::ScopeGuard rollback([&]() noexcept {
       if (!admitted) {
         seqs_.erase(*id);
       }
     });
-    if (grow_columns() && ensure_columns(cudaStreamPerThread) != Error::Ok) {
+    if (ensure_columns(cudaStreamPerThread) != Error::Ok) {
       return std::nullopt;
     }
-    const cudaStream_t stream =
-        grow_columns() ? cudaStreamPerThread : pool_.stream();
+    const cudaStream_t stream = cudaStreamPerThread;
     if (copy_column(
             source->second.column, seqs_.at(*id).column, keep, stream) !=
             Error::Ok ||
         pool_.mark_step_done(stream) != Error::Ok) {
       // A failed copy must finish before its column can be reused.
-      if (grow_columns() &&
-          pool_.synchronize(/*all_streams=*/true) != Error::Ok) {
+      if (pool_.synchronize(/*all_streams=*/true) != Error::Ok) {
         poisoned_ = true;
       }
       return std::nullopt;
@@ -1115,16 +1116,13 @@ class CudaBatchedSequenceCache final : public cache::Cache,
     for (const auto& [seq_id, end] : ends) {
       required = std::max<int64_t>(required, end);
     }
-    if (grow_columns()) {
-      ET_CHECK_OR_RETURN_ERROR(
-          static_cast<int>(seqs_.size()) < columns_,
-          InvalidState,
-          "offgraph_kv: admission must provide every owner a column");
-    }
+    ET_CHECK_OR_RETURN_ERROR(
+        static_cast<int>(seqs_.size()) < columns_,
+        InvalidState,
+        "offgraph_kv: admission must provide every owner a column");
     bool prepared = false;
     aoti::ScopeGuard fence_failed_prepare([&]() noexcept {
-      if (grow_columns() && !prepared &&
-          pool_.synchronize(/*all_streams=*/true) != Error::Ok) {
+      if (!prepared && pool_.synchronize(/*all_streams=*/true) != Error::Ok) {
         poisoned_ = true;
       }
     });
@@ -1132,10 +1130,8 @@ class CudaBatchedSequenceCache final : public cache::Cache,
     // first allocation may fall back to fewer columns, as long as every
     // owner's column and the scratch column remain.
     int min_columns = 0;
-    if (grow_columns()) {
-      for (const auto& [seq_id, sequence] : seqs_) {
-        min_columns = std::max(min_columns, sequence.column + 2);
-      }
+    for (const auto& [seq_id, sequence] : seqs_) {
+      min_columns = std::max(min_columns, sequence.column + 2);
     }
     const Error pooled = pool_.prepare(
         std::min<int64_t>(required, cfg_.capacity) * columns_,
@@ -1190,7 +1186,7 @@ class CudaBatchedSequenceCache final : public cache::Cache,
       }
     }
     step_seq_ids_.clear();
-    inflight_ = grow_columns();
+    inflight_ = true;
     prepared = true;
     return Error::Ok;
   }
@@ -1200,9 +1196,7 @@ class CudaBatchedSequenceCache final : public cache::Cache,
     ET_CHECK_OR_RETURN_ERROR(
         write_length > 0, InvalidArgument, "write length must be positive");
     ET_CHECK_OR_RETURN_ERROR(
-        !grow_columns() || inflight_,
-        InvalidState,
-        "offgraph_kv: no prepared forward to commit");
+        inflight_, InvalidState, "offgraph_kv: no prepared forward to commit");
     ET_CHECK_OK_OR_RETURN_ERROR(error_);
     ET_CHECK_OR_RETURN_ERROR(
         !poisoned_,
@@ -1299,12 +1293,6 @@ class CudaBatchedSequenceCache final : public cache::Cache,
           /*growable=*/true});
     }
     return layers;
-  }
-
-  // Without DFlash the physical owner columns grow at runtime; a DFlash cache
-  // allocates every column up front and an owner keeps its ID as its column.
-  bool grow_columns() const {
-    return !dflash_block_size_;
   }
 
   std::optional<int> free_sequence_id() const {

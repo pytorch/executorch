@@ -228,8 +228,9 @@ inline int batched_sequence_max_segments(int max_seqs) {
 // Every layer starts at cfg.initial_capacity rows and grows geometrically: a
 // flat layer to cfg.capacity, a ring layer to min(capacity, window +
 // max_write - 1). Physical owner columns start at one and grow on admission
-// up to cfg.max_seqs, with one additional scratch column. DFlash retains its
-// declared width; both paths use the same five-field sequence metadata.
+// up to cfg.max_seqs, with one additional scratch column. A DFlash draft's
+// owner columns grow the same way, between its committed forwards; both use the
+// same five-field sequence metadata.
 // A column resize temporarily holds both the old and replacement storage.
 // Under memory pressure, growth takes the widest width that fits, down to the
 // live owners plus scratch. Admission can therefore fail below max_seqs if
