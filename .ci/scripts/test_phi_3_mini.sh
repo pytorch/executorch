@@ -14,6 +14,7 @@ BUILD_DIR=${3:-cmake-out}
 MODEL_DIR=examples/models/phi-3-mini
 HF_MODEL_ID=microsoft/Phi-3-mini-4k-instruct
 HF_MODEL_DIR=phi-3-mini-hf
+HF_MODEL_FILES="['config.json', 'generation_config.json', 'model*.safetensors*']"
 
 echo "Building with BUILD_TYPE: $BUILD_TYPE, BUILD_DIR: $BUILD_DIR"
 
@@ -61,12 +62,12 @@ prepare_checkpoint() {
   local snapshot local_only=True
   [ "${HF_CACHE_REFRESH:-0}" != 1 ] || local_only=False
   rm -rf "${HF_MODEL_DIR}"
-  if snapshot=$(${PYTHON_EXECUTABLE} -c "from huggingface_hub import snapshot_download; print(snapshot_download('${HF_MODEL_ID}', local_files_only=${local_only}))") \
+  if snapshot=$(${PYTHON_EXECUTABLE} -c "from huggingface_hub import snapshot_download; print(snapshot_download('${HF_MODEL_ID}', allow_patterns=${HF_MODEL_FILES}, local_files_only=${local_only}))") \
       && cp -rL --no-preserve=mode "${snapshot}" "${HF_MODEL_DIR}"; then
     return
   fi
   rm -rf "${HF_MODEL_DIR}"
-  ${PYTHON_EXECUTABLE} -c "from huggingface_hub import snapshot_download; snapshot_download('${HF_MODEL_ID}', local_dir='${HF_MODEL_DIR}')"
+  ${PYTHON_EXECUTABLE} -c "from huggingface_hub import snapshot_download; snapshot_download('${HF_MODEL_ID}', allow_patterns=${HF_MODEL_FILES}, local_dir='${HF_MODEL_DIR}')"
 }
 
 # Export phi-3-mini model to pte
