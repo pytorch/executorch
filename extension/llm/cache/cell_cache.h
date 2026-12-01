@@ -77,6 +77,12 @@ class ET_EXPERIMENTAL CellCache : public Cache,
   // -- BatchControl ------------------------------------------------------
 
   bool declare_step(const std::vector<int32_t>& seq_ids) override;
+  // Not on a DFlash draft layout, whose steps are owner blocks.
+  bool supports_tree_steps() const override;
+  bool declare_tree_step(
+      const std::vector<int32_t>& seq_ids,
+      const std::vector<int32_t>& parents) override;
+  bool retain_tree(const std::vector<int32_t>& keep) override;
   // kMaxSeqs: one bit each in the owner bitset.
   std::optional<int> max_seqs() const override;
   std::optional<int32_t> seq_new() override;
@@ -126,6 +132,12 @@ class ET_EXPERIMENTAL CellCache : public Cache,
 
   // Whether every position is the next one for its sequence.
   bool continues(const int32_t* positions, int length) const;
+  // Tree steps: a root continues its sequence; a child sits one past its
+  // parent.
+  bool tree_continues(const int32_t* positions, int length) const;
+  // Settles an unretained tree before another verb: each tree keeps its root
+  // and the single path below it, up to the first branch.
+  void resolve_tree();
 
   // Placement policy: the lowest free cell, so freed cells refill before the
   // extent grows. The choice moves only the read window's width and how often a
@@ -160,7 +172,10 @@ class ET_EXPERIMENTAL CellCache : public Cache,
   // Query i attends cell j iff j is occupied, shares a sequence with i, is no
   // newer than i, and on a windowed layer no older than its window. The step's
   // cells are already placed, so a query sees itself and its earlier tokens.
+  // In a tree step a query sees, of the step's own cells, only its ancestors.
   std::vector<uint8_t> build_mask(int window) const;
+
+  friend struct CellCacheTestPeer;
 
   int capacity_;
   const std::optional<int> dflash_block_size_;
@@ -172,6 +187,16 @@ class ET_EXPERIMENTAL CellCache : public Cache,
   uint64_t reserved_ = 0; // ids handed out by seq_new
 
   std::vector<int32_t> step_seq_ids_; // set by declare_step
+  // Parent step index per token of a declared tree step; empty otherwise.
+  std::vector<int32_t> step_parents_;
+  // The last placed tree step, until retain_tree or another verb resolves it.
+  struct PlacedTree {
+    std::vector<int32_t> cells, seq_ids, parents;
+  };
+  std::optional<PlacedTree> tree_;
+  // Test-only (CellCacheTestPeer): tree masks fall back to the position rule,
+  // so siblings see one another. Verification against it must fail.
+  bool tree_siblings_visible_ = false;
   std::vector<int32_t> step_pos_; // set when the step is placed
   std::vector<int32_t> cells_; // the step's placement, shared by every layer
   std::vector<int> windows_; // per layer; 0 = keeps all history
