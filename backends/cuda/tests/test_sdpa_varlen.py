@@ -607,6 +607,36 @@ class SdpaVarlenTest(unittest.TestCase):
             del store
             torch.cuda.empty_cache()
 
+    def test_long_scan_past_int32(self):
+        # A causal scan from row 0 across a storage of more than 2**31
+        # elements: the generic kernel (t=8) walks every 64-row tile, and the
+        # third tile starts 2**31 elements past the scan's start. Only the
+        # last rows hold keys; scaled up, they take all the attention.
+        hq, hkv, d, t = 8, 2, 128, 8
+        # The narrowest pitch at which two 64-row tiles span 2**31 elements.
+        cols = 2**31 // (128 * hkv * d)
+        rows, tail = 160, 32
+        need = rows * cols * hkv * d * 2
+        free, _ = torch.cuda.mem_get_info()
+        if free < need + 2**30:
+            self.skipTest(
+                f"needs {need / 2**30:.1f} GiB of free device memory for a "
+                f"storage past 2**31 elements; {free / 2**30:.1f} GiB free"
+            )
+        store = torch.zeros(rows, cols, hkv, d, device="cuda", dtype=torch.bfloat16)
+        try:
+            torch.manual_seed(0)
+            store[-tail:, 1].normal_(std=30.0)
+            small = store[-tail:, 1:2].clone()
+            q = torch.randn(1, hq, t, d, device="cuda", dtype=torch.bfloat16)
+            info = _info([(0, t, 1, rows)], cols, "cuda")
+            got = sdpa_varlen(q, store, store, info, d**-0.5, True)
+            want = _reference(q, small, small, [(0, t, 0, tail)], d**-0.5, True, 0, 0)
+            torch.testing.assert_close(got.float(), want, atol=2e-2, rtol=2e-2)
+        finally:
+            del store
+            torch.cuda.empty_cache()
+
     def test_rejects_unsupported_layouts(self):
         dev = "cuda"
         q = torch.randn(1, 8, 1, 64, device=dev, dtype=torch.bfloat16)
@@ -643,6 +673,26 @@ class SdpaVarlenTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"< 2\*\*31 for its int32 tile"):
             sdpa_varlen(q, wide, wide, info, 0.125)
         del wide
+
+        # The generic kernel's 64-row tiles bound twice the width: the first
+        # width that overflows is rejected, one column narrower runs.
+        q = torch.randn(1, 2, 8, 128, device=dev, dtype=torch.bfloat16)
+        columns = 2**31 // (64 * 2 * 128)
+        for width, fits in ((columns, False), (columns - 1, True)):
+            with self.subTest(width=width):
+                wide = torch.zeros(1, width, 2, 128, device=dev, dtype=torch.bfloat16)
+                info = torch.tensor(
+                    [[0, 8, 0, 1, width]], dtype=torch.int32, device=dev
+                )
+                if fits:
+                    out = sdpa_varlen(q, wide, wide, info, 0.125, False)
+                    self.assertEqual(out.shape, q.shape)
+                else:
+                    with self.assertRaisesRegex(
+                        ValueError, r"< 2\*\*31 for its int32 tile"
+                    ):
+                        sdpa_varlen(q, wide, wide, info, 0.125, False)
+                del wide
 
         q = torch.randn(1, 8, 1, 64, device=dev, dtype=torch.bfloat16)
         k = torch.randn(128, 2, 2, 64, device=dev, dtype=torch.bfloat16)

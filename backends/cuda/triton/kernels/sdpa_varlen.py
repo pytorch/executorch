@@ -41,8 +41,10 @@ from torch.library import triton_op, wrap_triton
 _SPLITK_MAX_QUERY = 4
 _SPLITK_ROWS_PER_SPLIT = 256
 _SPLITK_MAX_SPLITS = 16
-# Rows per K/V tile of the decode kernel; its in-tile offsets are int32.
+# Rows per K/V tile of the decode and generic kernels; in-tile offsets are
+# int32 in both.
 _DECODE_BLOCK_N = 128
+_GENERIC_BLOCK_N = 64
 
 
 @triton.jit
@@ -90,9 +92,15 @@ def _sdpa_varlen_kernel(  # noqa: C901
     q_len = tl.load(Info_ptr + seg * 5 + 1)
     col = tl.load(Info_ptr + seg * 5 + 2)
     kv_end = tl.load(Info_ptr + seg * 5 + 3)
-    columns = tl.load(Info_ptr + 4).to(tl.int64)
-    stride_kr = columns * stride_kc
-    stride_vr = columns * stride_vc
+    # Offsets within a BLOCK_N-row tile use int32: they stay below
+    # BLOCK_N * columns * H_kv * D, which sdpa_varlen bounds by 2**31 at the
+    # declared width. Each tile's base pointer is computed in 64 bits, so
+    # offsets across the whole storage may exceed int32.
+    columns = tl.load(Info_ptr + 4)
+    # A row holds whole power-of-two head dims, as sdpa_varlen checks, so the
+    # runtime pitch keeps the 16-element alignment a static stride would show.
+    stride_kr = tl.multiple_of(columns * stride_kc, 16)
+    stride_vr = tl.multiple_of(columns * stride_vc, 16)
     if qb * BLOCK_M >= q_len * NUM_GROUPS:
         return
 
@@ -137,14 +145,19 @@ def _sdpa_varlen_kernel(  # noqa: C901
     m_i = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
     l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
     acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
-    k_base = K_ptr + col * stride_kc + h_kv * stride_kh
-    v_base = V_ptr + col * stride_vc + h_kv * stride_vh
+    offs_b = tl.arange(0, BLOCK_N)
+    row0 = start.to(tl.int64)
+    k_row = K_ptr + col * stride_kc + h_kv * stride_kh + row0 * stride_kr
+    v_row = V_ptr + col * stride_vc + h_kv * stride_vh + row0 * stride_vr
 
     for n0 in tl.range(start, stop, BLOCK_N):
-        offs_n = n0 + tl.arange(0, BLOCK_N)
+        offs_n = n0 + offs_b
         n_valid = offs_n < stop
+        tile = (n0 - start).to(tl.int64)
+        k_tile = k_row + tile * stride_kr
+        v_tile = v_row + tile * stride_vr
         k = tl.load(
-            k_base + offs_n[:, None] * stride_kr + offs_d[None, :],
+            k_tile + offs_b[:, None] * stride_kr + offs_d[None, :],
             mask=n_valid[:, None],
             other=0.0,
         )
@@ -172,7 +185,7 @@ def _sdpa_varlen_kernel(  # noqa: C901
         p = tl.where(m_ij[:, None] > -float("inf"), tl.exp(qk - m_ij[:, None]), 0.0)
         alpha = tl.where(m_ij > -float("inf"), tl.exp(m_i - m_ij), 0.0)
         v = tl.load(
-            v_base + offs_n[:, None] * stride_vr + offs_d[None, :],
+            v_tile + offs_b[:, None] * stride_vr + offs_d[None, :],
             mask=n_valid[:, None],
             other=0.0,
         )
@@ -498,12 +511,12 @@ def sdpa_varlen(  # noqa: C901
     static = isinstance(T, int)
     use_decode = static and T <= _SPLITK_MAX_QUERY
     # The runtime pitch never exceeds the declared columns, so bounding a
-    # decode tile at the declared width checks it once, when traced or lowered.
-    if use_decode and _DECODE_BLOCK_N * key.shape[1] * key.stride(1) >= 2**31:
+    # tile at the declared width checks it once, when traced or lowered.
+    block_n = _DECODE_BLOCK_N if use_decode else _GENERIC_BLOCK_N
+    if block_n * key.shape[1] * key.stride(1) >= 2**31:
         raise ValueError(
-            f"sdpa_varlen decode needs {_DECODE_BLOCK_N} * columns * H_kv * D "
-            f"< 2**31 for its int32 tile offsets; got columns={key.shape[1]}, "
-            f"H_kv={Hkv}, D={D}"
+            f"sdpa_varlen needs {block_n} * columns * H_kv * D < 2**31 for its "
+            f"int32 tile offsets; got columns={key.shape[1]}, H_kv={Hkv}, D={D}"
         )
     block_m = 16 if static and T * groups <= 16 else 64
     num_qb = (T * groups + block_m - 1) // block_m
@@ -587,7 +600,7 @@ def sdpa_varlen(  # noqa: C901
             WINDOW=window,
             RING=ring,
             BLOCK_M=block_m,
-            BLOCK_N=64,
+            BLOCK_N=_GENERIC_BLOCK_N,
             HEAD_DIM=D,
             NUM_GROUPS=groups,
             num_warps=4,
