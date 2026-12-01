@@ -1607,9 +1607,15 @@ class TorchTensorView final {
     THROW_IF_ERROR(status, "Invalid dimension order for torch tensor input");
     if (nbytes_ != 0 && !has_layout(sizes_, strides_, dim_order)) {
       // torch copies on its current stream, which may run before a write the
-      // producer queued on another stream, so wait for the device first.
+      // producer queued on another stream, so wait for the device first. The
+      // bindings' wait also frees dropped results, which the copy may need.
       if (device_.type() == executorch::aten::DeviceType::CUDA) {
-        synchronize_torch_cuda_device(device_.index());
+#ifdef EXECUTORCH_PYBINDINGS_CUDA
+        // As torch.cuda.synchronize() did here, so a queued host callback
+        // that needs Python can run during the wait.
+        py::gil_scoped_release release;
+#endif
+        synchronize_device(device_.index());
       }
       owner_ = py::reinterpret_borrow<py::object>(loaded_torch_module())
                    .attr("empty_strided")(
@@ -1789,10 +1795,13 @@ class DLPackTensorView final {
       const auto result = owner_.cast<std::shared_ptr<PyExecuTorchResult>>();
       // A method may write its inputs, so read-only memory is read from a
       // copy.
-      capsule_ = result->read_only()
-          ? result->to_dlpack(
-                py::none(), py::none(), py::none(), py::bool_(true))
-          : result->capsule();
+      capsule_ = result->read_only() ? result->make_dlpack_capsule(
+                                           py::none(),
+                                           py::none(),
+                                           py::none(),
+                                           py::bool_(true),
+                                           /*shared=*/false)
+                                     : result->capsule();
     } else {
       capsule_ = advertised_device_.first == dlpack::CUDA
           ? cuda_dlpack_capsule(owner_, advertised_device_.second)
@@ -2372,13 +2381,32 @@ py::sequence normalize_inputs(const py::object& inputs) {
   return py::reinterpret_borrow<py::sequence>(inputs);
 }
 
+// Dropped results that another library got keep their memory until the next
+// wait for their device. Loading a method makes no such wait, and a call makes
+// it only after it allocates its outputs. So, as torch's allocator gives back
+// its own cache when it runs out, a failed allocation waits, which frees that
+// memory, and tries once more.
+Result<DeviceMemoryBuffer> create_device_buffer(
+    size_t nbytes,
+    runtime::etensor::DeviceType type,
+    runtime::etensor::DeviceIndex index) {
+  auto buffer = DeviceMemoryBuffer::create(nbytes, type, index);
+#if defined(EXECUTORCH_PYBINDINGS_CUDA) && !defined(EXECUTORCH_USE_HIP)
+  if (!buffer.ok() && type == runtime::etensor::DeviceType::CUDA &&
+      has_dropped_cuda_results(index)) {
+    synchronize_cuda_device(index);
+    return DeviceMemoryBuffer::create(nbytes, type, index);
+  }
+#endif
+  return buffer;
+}
+
 #ifndef USE_ATEN_LIB
 std::shared_ptr<DeviceMemoryBuffer> allocate_device_output(
     size_t index,
     size_t nbytes,
     executorch::aten::Device device) {
-  auto buffer =
-      DeviceMemoryBuffer::create(nbytes, device.type(), device.index());
+  auto buffer = create_device_buffer(nbytes, device.type(), device.index());
   THROW_IF_ERROR(buffer.error(), "Failed to allocate device output %zu", index);
   return std::make_shared<DeviceMemoryBuffer>(std::move(buffer.get()));
 }
@@ -2688,11 +2716,27 @@ class PyCallerStreamScope final {
 };
 #endif
 
+void mark_owned_results_shared(const py::handle& owner) {
+  if (py::isinstance<PyExecuTorchResult>(owner)) {
+    owner.cast<PyExecuTorchResult&>().mark_shared();
+  } else if (PyList_CheckExact(owner.ptr())) {
+    for (const auto item : py::reinterpret_borrow<py::list>(owner)) {
+      mark_owned_results_shared(item);
+    }
+  }
+}
+
 py::object portable_tensor_result(
     const executorch::aten::Tensor& tensor,
     PortableTensorOutput output,
     bool clone = true,
     py::object owner = py::none()) {
+  if (!clone) {
+    // An output returned without a copy can be the memory of a result, such as
+    // an input the method returns, and the caller may hand it to another
+    // library, as with __dlpack__.
+    mark_owned_results_shared(owner);
+  }
   if (output == PortableTensorOutput::ExecuTorch) {
     return py::cast(std::make_shared<PyExecuTorchResult>(
         tensor, clone, clone ? py::none() : std::move(owner)));
@@ -3877,14 +3921,16 @@ struct PyModule final {
     synchronize_tensor_devices(method);
 #endif
     auto outputs = module_->execute(method_name);
+#ifndef USE_ATEN_LIB
+    // Before the error check too: a failed run can leave work queued on its
+    // inputs, and a drop can free their memory at once.
+    synchronize_tensor_devices(method);
+#endif
     THROW_IF_ERROR(
         outputs.error(),
         "Failed to execute method %s, error: 0x%" PRIx32,
         method_name.c_str(),
         static_cast<uint32_t>(outputs.error()));
-#ifndef USE_ATEN_LIB
-    synchronize_tensor_devices(method);
-#endif
     // DLPack producers may supply storage returned directly by the graph.
     // Keep each output's allocation alive after local adapters go out of scope.
     py::object output_owner = native_output_owner();
@@ -4399,7 +4445,7 @@ class ProgramMemory {
         result.emplace_back();
         continue;
       }
-      auto buffer = DeviceMemoryBuffer::create(
+      auto buffer = create_device_buffer(
           planned_sizes_[i],
           planned_devices_[i].type(),
           planned_devices_[i].index());
@@ -4919,13 +4965,15 @@ struct PyMethod final {
     synchronize_tensor_devices(*storage_->method);
 #endif
     Error execute_status = storage_->method->execute();
+#ifndef USE_ATEN_LIB
+    // Before the error check too: a failed run can leave work queued on its
+    // inputs, and a drop can free their memory at once.
+    synchronize_tensor_devices(*storage_->method);
+#endif
     THROW_IF_ERROR(
         execute_status,
         "method->execute() failed with error 0x%" PRIx32,
         static_cast<uint32_t>(execute_status));
-#ifndef USE_ATEN_LIB
-    synchronize_tensor_devices(*storage_->method);
-#endif
     outputs_valid_ = true;
   }
 
@@ -5831,6 +5879,7 @@ PYBIND11_MODULE(EXECUTORCH_PYTHON_MODULE_NAME, m) {
              const py::object&,
              const py::object&,
              const py::object&) { scope.exit(); });
+  m.def("_empty_cache", &empty_cuda_cache, call_guard);
 #endif
 
 #ifdef USE_ATEN_LIB

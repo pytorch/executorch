@@ -43,6 +43,9 @@ class CudaDLPackOnly:
 
 
 class CudaDLPackTest(unittest.TestCase):
+    _RESERVED_MEM_CURRENT = 5  # CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT
+    _USED_MEM_CURRENT = 7  # CU_MEMPOOL_ATTR_USED_MEM_CURRENT
+
     @classmethod
     def setUpClass(cls):
         required = os.environ.get("EXECUTORCH_PYBIND_TEST_REQUIRE_CUDA") == "1"
@@ -1312,6 +1315,660 @@ print("Input on a non-current device was read")
         final = value.to_host() if self.executorch_output else value.cpu()
         torch.testing.assert_close(
             torch.from_dlpack(final), torch.full(self.shape, expected)
+        )
+
+    def _memory_pools_supported(self):
+        supported = ctypes.c_int()
+        device = ctypes.c_int()
+        memory_pools_supported = 115  # CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED
+        self.assertEqual(
+            self.driver.cuDeviceGet(ctypes.byref(device), self.device.index), 0
+        )
+        self.assertEqual(
+            self.driver.cuDeviceGetAttribute(
+                ctypes.byref(supported), memory_pools_supported, device
+            ),
+            0,
+        )
+        return bool(supported.value)
+
+    def test_host_uploads_take_memory_from_the_pool(self):
+        # cudaMalloc and cudaFree enter the driver, where one call can wait
+        # behind other processes, so an upload made and dropped on every call
+        # takes its memory from a pool.
+        from torch.profiler import profile, ProfilerActivity
+
+        if not self._memory_pools_supported():
+            self.skipTest("the device has no memory pools")
+        count = torch.Size(self.shape).numel()
+        host = (
+            memoryview(array.array("f", [3.0]) * count).cast("B").cast("f", self.shape)
+        )
+        self.bindings.ExecuTorchResult.from_host(host, self.device.index)
+        with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as trace:
+            for _ in range(8):
+                self.bindings.ExecuTorchResult.from_host(host, self.device.index)
+        calls = {event.key: event.count for event in trace.key_averages()}
+        # Seeing the pool allocations shows the profiler traces these calls.
+        self.assertEqual(calls.get("cudaMallocFromPoolAsync", 0), 8)
+        self.assertEqual(calls.get("cudaMalloc", 0) + calls.get("cudaFree", 0), 0)
+        # Each upload is dropped after the next one is made, and the wait of
+        # torch.from_dlpack() frees it, so the pool does not grow.
+        pool = self._pool_of(
+            self.bindings.ExecuTorchResult.from_host(host, self.device.index)
+        )
+        used = set()
+        for _ in range(8):
+            uploaded = self.bindings.ExecuTorchResult.from_host(host, self.device.index)
+            torch.from_dlpack(uploaded)
+            used.add(self._pool_bytes(pool, self._USED_MEM_CURRENT))
+        self.assertEqual(len(used), 1)
+
+    def test_another_device_writes_an_upload(self):
+        if torch.cuda.device_count() < 2:
+            self.skipTest("needs two CUDA devices")
+        if not torch.cuda.can_device_access_peer(1, 0):
+            self.skipTest("device 1 cannot access device 0")
+        count = torch.Size(self.shape).numel()
+        host = (
+            memoryview(array.array("f", [0.0]) * count).cast("B").cast("f", self.shape)
+        )
+        uploaded = self.bindings.ExecuTorchResult.from_host(host, 0)
+        # torch copies between devices that can access each other on the source
+        # device, which then writes the upload's memory directly.
+        torch.from_dlpack(uploaded).copy_(torch.full(self.shape, 7.0, device="cuda:1"))
+        torch.cuda.synchronize(0)
+        torch.testing.assert_close(
+            torch.from_dlpack(uploaded).cpu(), torch.full(self.shape, 7.0)
+        )
+
+    def test_side_stream_reads_of_dropped_uploads_stay_intact(self):
+        # The free and the next upload run on streams that do not wait for
+        # torch side streams, so a dropped upload's memory must not serve the
+        # next upload while one still reads it.
+        count = torch.Size(self.shape).numel()
+        side = torch.cuda.Stream(device=self.device)
+        doubled = []
+        with torch.cuda.stream(side):
+            for value in range(4):
+                host = (
+                    memoryview(array.array("f", [float(value)]) * count)
+                    .cast("B")
+                    .cast("f", self.shape)
+                )
+                uploaded = torch.from_dlpack(
+                    self.bindings.ExecuTorchResult.from_host(host, self.device.index)
+                )
+                # Still reading when the next upload is made.
+                torch.cuda._sleep(100_000_000)
+                doubled.append(uploaded * 2)
+                del uploaded
+        torch.cuda.synchronize(self.device)
+        for value, result in enumerate(doubled):
+            torch.testing.assert_close(
+                result.cpu(), torch.full(self.shape, 2.0 * value)
+            )
+
+    def test_side_stream_reads_of_dropped_aliased_outputs_stay_intact(self):
+        # An output that returns its input hands the upload's memory to the
+        # caller, so its drop must not free that memory under a side stream read.
+        program = self._device_identity(self.device.index, torch.ones(self.shape))
+        method = self.bindings._load_program_from_buffer(program).load_method("forward")
+        module = self.bindings._load_for_executorch_from_buffer(program)
+        count = torch.Size(self.shape).numel()
+
+        def host(value):
+            return (
+                memoryview(array.array("f", [value]) * count)
+                .cast("B")
+                .cast("f", self.shape)
+            )
+
+        other = self.bindings.ExecuTorchResult.from_host(host(-1.0), self.device.index)
+        side = torch.cuda.Stream(device=self.device)
+        for call in (
+            lambda value: method(value, clone_outputs=False),
+            lambda value: module.forward([value], clone_outputs=False),
+        ):
+            doubled, uploads = [], []
+            for value in range(4):
+                uploaded = self.bindings.ExecuTorchResult.from_host(
+                    host(float(value)), self.device.index
+                )
+                output = torch.from_dlpack(call(uploaded)[0])
+                del uploaded
+                # The call lets go of the upload, so only the output keeps it.
+                call(other)
+                with torch.cuda.stream(side):
+                    torch.cuda._sleep(100_000_000)
+                    doubled.append(output * 2)
+                del output
+                uploads.append(
+                    self.bindings.ExecuTorchResult.from_host(
+                        host(99.0), self.device.index
+                    )
+                )
+            torch.cuda.synchronize(self.device)
+            for value, result in enumerate(doubled):
+                torch.testing.assert_close(
+                    result.cpu(), torch.full(self.shape, 2.0 * value)
+                )
+
+    def test_side_stream_reads_of_dropped_dlpack_copies_stay_intact(self):
+        # A __dlpack__(copy=True) copy exists to be handed to another library,
+        # so its drop must not free its memory under a side stream read either.
+        count = torch.Size(self.shape).numel()
+        refill = (
+            memoryview(array.array("f", [99.0]) * count).cast("B").cast("f", self.shape)
+        )
+        side = torch.cuda.Stream(device=self.device)
+        doubled, uploads = [], []
+        for value in range(4):
+            host = (
+                memoryview(array.array("f", [float(value)]) * count)
+                .cast("B")
+                .cast("f", self.shape)
+            )
+            uploaded = self.bindings.ExecuTorchResult.from_host(host, self.device.index)
+            copied = torch.from_dlpack(uploaded.__dlpack__(copy=True))
+            with torch.cuda.stream(side):
+                torch.cuda._sleep(100_000_000)
+                doubled.append(copied * 2)
+            del copied
+            uploads.append(
+                self.bindings.ExecuTorchResult.from_host(refill, self.device.index)
+            )
+        torch.cuda.synchronize(self.device)
+        for value, result in enumerate(doubled):
+            torch.testing.assert_close(
+                result.cpu(), torch.full(self.shape, 2.0 * value)
+            )
+
+    def test_results_dropped_on_another_thread_leave_a_capture_intact(self):
+        import threading
+
+        count = torch.Size(self.shape).numel()
+        host = (
+            memoryview(array.array("f", [3.0]) * count).cast("B").cast("f", self.shape)
+        )
+        held = [self.bindings.ExecuTorchResult.from_host(host, self.device.index)]
+        pools = self._memory_pools_supported()
+        used = 0
+        if pools:
+            # Through another upload, since torch would get held[0]'s memory.
+            pool = self._pool_of(
+                self.bindings.ExecuTorchResult.from_host(
+                    memoryview(bytearray(16)), self.device.index
+                )
+            )
+            used = self._pool_bytes(pool, self._USED_MEM_CURRENT)
+        value = torch.ones(self.shape, device=self.device)
+        graph = torch.cuda.CUDAGraph()
+        # In the default global mode, a CUDA call on any thread ends the capture,
+        # unless that thread is in relaxed capture mode.
+        with torch.cuda.graph(graph):
+            doubled = value * 2
+            dropper = threading.Thread(target=held.clear)
+            dropper.start()
+            dropper.join()
+        value.fill_(3.0)
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(doubled, torch.full_like(value, 6.0))
+        if not pools:
+            return
+        # No other library got the memory, so the drop freed it.
+        self.assertLessEqual(
+            self._pool_bytes(pool, self._USED_MEM_CURRENT), used - host.nbytes
+        )
+
+    def test_results_dropped_on_another_thread_leave_a_blocking_capture_intact(self):
+        import threading
+
+        # A blocking stream, such as a CuPy stream with default flags, waits for
+        # the legacy default stream, so work queued there would end its capture.
+        self.driver.cuStreamCreate.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_uint,
+        ]
+        self.driver.cuStreamDestroy_v2.argtypes = [ctypes.c_void_p]
+        handle = ctypes.c_void_p()
+        self.assertEqual(self.driver.cuStreamCreate(ctypes.byref(handle), 0), 0)
+        self.addCleanup(self.driver.cuStreamDestroy_v2, handle)
+        count = torch.Size(self.shape).numel()
+        host = (
+            memoryview(array.array("f", [3.0]) * count).cast("B").cast("f", self.shape)
+        )
+        held = [self.bindings.ExecuTorchResult.from_host(host, self.device.index)]
+        value = torch.ones(self.shape, device=self.device)
+        graph = torch.cuda.CUDAGraph()
+        stream = torch.cuda.ExternalStream(handle.value, device=self.device)
+        with torch.cuda.graph(graph, stream=stream):
+            doubled = value * 2
+            dropper = threading.Thread(target=held.clear)
+            dropper.start()
+            dropper.join()
+        value.fill_(3.0)
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(doubled, torch.full_like(value, 6.0))
+
+    def test_results_dropped_during_a_per_thread_stream_capture_leave_it_intact(self):
+        from executorch.runtime import cuda
+
+        count = torch.Size(self.shape).numel()
+        host = (
+            memoryview(array.array("f", [3.0]) * count).cast("B").cast("f", self.shape)
+        )
+        held = [self.bindings.ExecuTorchResult.from_host(host, self.device.index)]
+        pools = self._memory_pools_supported()
+        used = 0
+        if pools:
+            # Through another upload, since torch would get held[0]'s memory.
+            pool = self._pool_of(
+                self.bindings.ExecuTorchResult.from_host(
+                    memoryview(bytearray(16)), self.device.index
+                )
+            )
+            used = self._pool_bytes(pool, self._USED_MEM_CURRENT)
+        value = torch.ones(self.shape, device=self.device)
+        graph = torch.cuda.CUDAGraph()
+        # A drop frees on cudaStreamPerThread (handle 2), where this thread
+        # captures.
+        per_thread = torch.cuda.ExternalStream(2, device=self.device)
+        with torch.cuda.graph(graph, stream=per_thread):
+            doubled = value * 2
+            held.clear()
+        value.fill_(3.0)
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(doubled, torch.full_like(value, 6.0))
+        if not pools:
+            return
+        # The next wait for the device frees it.
+        cuda.empty_cache()
+        self.assertLessEqual(
+            self._pool_bytes(pool, self._USED_MEM_CURRENT), used - host.nbytes
+        )
+
+    def test_uploads_on_another_thread_leave_a_capture_intact(self):
+        import threading
+
+        count = torch.Size(self.shape).numel()
+        host = (
+            memoryview(array.array("f", [3.0]) * count).cast("B").cast("f", self.shape)
+        )
+        # Dropped memory waits for the next wait for the device, which an upload
+        # on another thread must not make during the capture.
+        self.bindings.ExecuTorchResult.from_host(host, self.device.index)
+        uploaded = []
+        value = torch.ones(self.shape, device=self.device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, capture_error_mode="thread_local"):
+            doubled = value * 2
+            uploader = threading.Thread(
+                target=lambda: uploaded.append(
+                    self.bindings.ExecuTorchResult.from_host(host, self.device.index)
+                )
+            )
+            uploader.start()
+            uploader.join()
+        self.assertEqual(len(uploaded), 1)
+        value.fill_(3.0)
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(doubled, torch.full_like(value, 6.0))
+        torch.testing.assert_close(
+            torch.from_dlpack(uploaded[0]).cpu(), torch.full(self.shape, 3.0)
+        )
+
+    def test_full_pool_takes_back_dropped_upload_memory(self):
+        from executorch.runtime import cuda
+
+        if not self._memory_pools_supported():
+            self.skipTest("the device has no memory pools")
+        size = 256 << 20
+        host = memoryview(bytearray(size))
+        cuda.empty_cache()
+        torch.cuda.empty_cache()
+        free, _ = torch.cuda.mem_get_info(self.device)
+        # Leaves room for one upload, but not for two.
+        filler = torch.empty(
+            free - size - size // 2, dtype=torch.uint8, device=self.device
+        )
+        try:
+            first = self.bindings.ExecuTorchResult.from_host(host, self.device.index)
+            address = torch.from_dlpack(first).data_ptr()
+            del first
+            # The pool cannot grow, so the upload waits for the device and takes
+            # back the dropped memory.
+            second = self.bindings.ExecuTorchResult.from_host(host, self.device.index)
+            self.assertEqual(torch.from_dlpack(second).data_ptr(), address)
+        finally:
+            del filler
+            torch.cuda.empty_cache()
+
+    def _share(self, result):
+        # Another library now has the memory, so a drop keeps it until the
+        # next wait for the device.
+        result.__dlpack__(stream=-1)
+
+    def _take_all_free_memory(self):
+        self.driver.cuMemAlloc_v2.argtypes = [
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.c_size_t,
+        ]
+        self.driver.cuMemFree_v2.argtypes = [ctypes.c_uint64]
+        taken = []
+        size = torch.cuda.mem_get_info(self.device)[0]
+        while size >= 512:
+            pointer = ctypes.c_uint64()
+            if self.driver.cuMemAlloc_v2(ctypes.byref(pointer), size) == 0:
+                taken.append(pointer.value)
+            else:
+                size //= 2
+        return taken
+
+    def test_cuda_malloc_reuses_dropped_upload_memory(self):
+        from executorch.runtime import cuda
+
+        if not self._memory_pools_supported():
+            self.skipTest("the device has no memory pools")
+        size = 256 << 20
+        cuda.empty_cache()
+        torch.cuda.empty_cache()
+        uploaded = self.bindings.ExecuTorchResult.from_host(
+            memoryview(bytearray(size)).cast("f"), self.device.index
+        )
+        # A copied output does not share its input, so the upload stays unshared.
+        method = self.bindings._load_program_from_buffer(
+            self._device_identity(self.device.index, torch.ones(size // 4))
+        ).load_method("forward")
+        method(uploaded)
+        del method
+        torch.cuda.empty_cache()
+        taken = self._take_all_free_memory()
+        try:
+            # No other library got the memory, so the drop frees it, with no
+            # wait through the bindings.
+            del uploaded
+            # Only the dropped upload's memory can serve this.
+            pointer = ctypes.c_uint64()
+            self.assertEqual(self.driver.cuMemAlloc_v2(ctypes.byref(pointer), size), 0)
+            taken.append(pointer.value)
+        finally:
+            for pointer in taken:
+                self.driver.cuMemFree_v2(pointer)
+
+    def test_delegate_allocations_reuse_dropped_upload_memory(self):
+        # A CUDA delegate call with host inputs and outputs makes no wait
+        # through the bindings, and the delegate aborts the process when its
+        # allocation fails, so a child process runs it.
+        if not self._memory_pools_supported():
+            self.skipTest("the device has no memory pools")
+        program_path, data_path = self._export_delegate(
+            "host_io", inputs_on_device=False, outputs_on_device=False
+        )
+        script = r"""
+import ctypes
+import sys
+
+import torch
+from executorch.extension.pybindings import portable_lib
+from executorch.runtime import cuda, Runtime
+
+method = (
+    Runtime.get()
+    .load_program(sys.argv[1], data_path=sys.argv[2] or None)
+    .load_method("forward")
+    ._method
+)
+shape = (256, 256)
+method(torch.ones(shape))
+cuda.empty_cache()
+torch.cuda.empty_cache()
+uploaded = portable_lib.ExecuTorchResult.from_host(memoryview(bytearray(256 << 20)), 0)
+driver = ctypes.CDLL("libcuda.so.1")
+driver.cuMemAlloc_v2.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
+size = torch.cuda.mem_get_info(0)[0]
+while size >= 512:
+    pointer = ctypes.c_uint64()
+    if driver.cuMemAlloc_v2(ctypes.byref(pointer), size) != 0:
+        size //= 2
+del uploaded
+output = torch.from_dlpack(method(torch.ones(shape))[0])
+assert torch.equal(output, torch.full(shape, 4.0)), output
+print("Delegate call ran")
+"""
+        completed = subprocess.run(
+            [sys.executable, "-c", script, str(program_path), str(data_path or "")],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        self.assertEqual(
+            completed.returncode,
+            0,
+            f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}",
+        )
+        self.assertIn("Delegate call ran", completed.stdout)
+
+    def test_upload_that_still_does_not_fit_fails_cleanly(self):
+        from executorch.runtime import cuda
+
+        if not self._memory_pools_supported():
+            self.skipTest("the device has no memory pools")
+        cuda.empty_cache()
+        torch.cuda.empty_cache()
+        small = self.bindings.ExecuTorchResult.from_host(
+            memoryview(bytearray(16)), self.device.index
+        )
+        self._share(small)
+        taken = self._take_all_free_memory()
+        try:
+            # Taking back the dropped memory is not enough for this upload.
+            del small
+            with self.assertRaisesRegex(RuntimeError, "Failed to allocate CUDA"):
+                self.bindings.ExecuTorchResult.from_host(
+                    memoryview(bytearray(64 << 20)), self.device.index
+                )
+        finally:
+            for pointer in taken:
+                self.driver.cuMemFree_v2(pointer)
+        # No CUDA error is left for the next call, and the bindings still work.
+        torch.cuda.synchronize()
+        count = torch.Size(self.shape).numel()
+        host = (
+            memoryview(array.array("f", [5.0]) * count).cast("B").cast("f", self.shape)
+        )
+        uploaded = self.bindings.ExecuTorchResult.from_host(host, self.device.index)
+        torch.testing.assert_close(
+            torch.from_dlpack(uploaded).cpu(), torch.full(self.shape, 5.0)
+        )
+
+    def test_device_outputs_take_back_dropped_upload_memory(self):
+        from executorch.runtime import cuda
+
+        if not self._memory_pools_supported():
+            self.skipTest("the device has no memory pools")
+        method = self._load_method()
+        ones = torch.ones(self.shape, device=self.device)
+        # This result keeps the output buffer, so the next call needs a new one.
+        held = method(ones)[0]
+        cuda.empty_cache()
+        torch.cuda.empty_cache()
+        uploaded = self.bindings.ExecuTorchResult.from_host(
+            memoryview(bytearray(256 << 20)), self.device.index
+        )
+        self._share(uploaded)
+        taken = self._take_all_free_memory()
+        try:
+            # No wait frees the upload before the call allocates its output.
+            del uploaded
+            output = self._tensor(method(ones, clone_outputs=False)[0])
+        finally:
+            for pointer in taken:
+                self.driver.cuMemFree_v2(pointer)
+        torch.testing.assert_close(output, torch.full_like(output, 4.0))
+        torch.testing.assert_close(self._tensor(held), output)
+
+    def test_method_load_takes_back_dropped_upload_memory(self):
+        from executorch.runtime import cuda, Runtime
+
+        if not self._memory_pools_supported():
+            self.skipTest("the device has no memory pools")
+        program_path, data_path = self._export_delegate(
+            "reclaimed_planned_outputs", plan_outputs=True
+        )
+        program = Runtime.get().load_program(program_path, data_path=data_path)
+        cuda.empty_cache()
+        torch.cuda.empty_cache()
+        uploaded = self.bindings.ExecuTorchResult.from_host(
+            memoryview(bytearray(256 << 20)), self.device.index
+        )
+        self._share(uploaded)
+        taken = self._take_all_free_memory()
+        try:
+            # Loading allocates the planned GPU output, and makes no wait that
+            # would free the upload first.
+            del uploaded
+            method = program.load_method("forward")._method
+        finally:
+            for pointer in taken:
+                self.driver.cuMemFree_v2(pointer)
+        output = self._tensor(
+            method(torch.ones(self.shape, device=self.device), clone_outputs=False)[0]
+        )
+        torch.testing.assert_close(output, torch.full_like(output, 4.0))
+
+    def test_layout_conversion_takes_back_dropped_upload_memory(self):
+        from executorch.runtime import cuda
+
+        if not self._memory_pools_supported():
+            self.skipTest("the device has no memory pools")
+        example = torch.ones(16, 64, 128, 128)
+        method = self.bindings._load_program_from_buffer(
+            self._device_identity(0, example)
+        ).load_method("forward")
+        value = example.to(self.device, memory_format=torch.channels_last)
+        cuda.empty_cache()
+        torch.cuda.empty_cache()
+        uploaded = self.bindings.ExecuTorchResult.from_host(
+            memoryview(bytearray(256 << 20)), self.device.index
+        )
+        self._share(uploaded)
+        taken = self._take_all_free_memory()
+        try:
+            # Converting the input allocates its copy before the call's wait.
+            del uploaded
+            output = method(value, clone_outputs=False)[0]
+        finally:
+            for pointer in taken:
+                self.driver.cuMemFree_v2(pointer)
+        torch.testing.assert_close(self._tensor(output), value)
+
+    def test_layout_conversion_lets_queued_host_callbacks_run(self):
+        # A host callback that needs Python runs only while the waiting thread
+        # lets go of the interpreter lock, so a child process runs the call,
+        # which would hang otherwise.
+        path = Path(self.directory.name) / "layout_identity.pte"
+        path.write_bytes(self._device_identity(0, torch.ones(2, 3, 4, 5)))
+        script = r"""
+import ctypes
+import sys
+from pathlib import Path
+
+import torch
+from executorch.extension.pybindings import portable_lib
+
+method = portable_lib._load_program_from_buffer(
+    Path(sys.argv[1]).read_bytes()
+).load_method("forward")
+value = torch.ones(2, 3, 4, 5, device="cuda").to(memory_format=torch.channels_last)
+torch.cuda.synchronize()
+driver = ctypes.CDLL("libcuda.so.1")
+called = []
+callback = ctypes.CFUNCTYPE(None, ctypes.c_void_p)(lambda _: called.append(True))
+side = torch.cuda.Stream()
+with torch.cuda.stream(side):
+    torch.cuda._sleep(1_000_000_000)
+status = driver.cuLaunchHostFunc(ctypes.c_void_p(side.cuda_stream), callback, None)
+assert status == 0, status
+method(value, clone_outputs=False)
+assert called
+print("Host callback ran")
+"""
+        completed = subprocess.run(
+            [sys.executable, "-c", script, str(path)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(
+            completed.returncode,
+            0,
+            f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}",
+        )
+        self.assertIn("Host callback ran", completed.stdout)
+
+    def test_many_dropped_uploads_are_freed_quickly(self):
+        import time
+
+        # Without memory pools each drop is a synchronous cudaFree at the wait.
+        if not self._memory_pools_supported():
+            self.skipTest("the device has no memory pools")
+        # A loop with no wait in between can drop many shared uploads, which
+        # the next wait frees together.
+        host = memoryview(bytearray(16))
+        small = self.bindings.ExecuTorchResult.from_host(host, self.device.index)
+        pool = self._pool_of(small)
+        small.to_host()
+        used = self._pool_bytes(pool, self._USED_MEM_CURRENT)
+        for _ in range(200_000):
+            self._share(
+                self.bindings.ExecuTorchResult.from_host(host, self.device.index)
+            )
+        self.assertGreater(self._pool_bytes(pool, self._USED_MEM_CURRENT), used)
+        start = time.monotonic()
+        small.to_host()
+        self.assertLess(time.monotonic() - start, 3.0)
+        self.assertLessEqual(self._pool_bytes(pool, self._USED_MEM_CURRENT), used)
+
+    def _pool_bytes(self, pool, attribute):
+        value = ctypes.c_uint64()
+        self.assertEqual(
+            self.driver.cuMemPoolGetAttribute(pool, attribute, ctypes.byref(value)),
+            0,
+        )
+        return value.value
+
+    def _pool_of(self, result):
+        # The result's own pool, which other processes on the GPU cannot change.
+        pool = ctypes.c_void_p()
+        mempool_handle = 17  # CU_POINTER_ATTRIBUTE_MEMPOOL_HANDLE
+        self.assertEqual(
+            self.driver.cuPointerGetAttribute(
+                ctypes.byref(pool),
+                mempool_handle,
+                torch.from_dlpack(result).data_ptr(),
+            ),
+            0,
+        )
+        return pool
+
+    def test_empty_cache_releases_dropped_upload_memory(self):
+        from executorch.runtime import cuda
+
+        if not self._memory_pools_supported():
+            self.skipTest("the device has no memory pools")
+        host = memoryview(bytearray(256 << 20))
+        uploaded = self.bindings.ExecuTorchResult.from_host(host, self.device.index)
+        pool = self._pool_of(uploaded)
+        del uploaded
+        kept = self._pool_bytes(pool, self._RESERVED_MEM_CURRENT)
+        cuda.empty_cache()
+        self.assertGreaterEqual(
+            kept - self._pool_bytes(pool, self._RESERVED_MEM_CURRENT), 256 << 20
         )
 
     def _require_linux(self):

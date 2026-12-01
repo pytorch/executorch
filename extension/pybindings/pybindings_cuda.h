@@ -8,10 +8,14 @@
 
 #pragma once
 
+#include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #ifdef EXECUTORCH_PYBINDINGS_CUDA
 #include <executorch/extension/cuda/cuda_allocator.h>
@@ -21,12 +25,212 @@
 
 namespace executorch::extension::pybindings {
 
+#if defined(EXECUTORCH_PYBINDINGS_CUDA) && !defined(EXECUTORCH_USE_HIP)
+// Memory of dropped results that another library got, through __dlpack__ or as
+// a method output returned without a copy. That library may still use it on a
+// stream the default stream does not wait for, such as a torch side stream, and
+// the pool would hand it out again at once, so it is freed only after the next
+// wait for its device. A drop runs on whatever thread lets go of the last
+// reference, and a device wait there would end a CUDA graph capture on another
+// thread, so the drop only records it.
+struct DroppedCudaBlock {
+  void* data;
+  int device;
+};
+
+struct DroppedCudaResults {
+  std::mutex mutex;
+  std::vector<DroppedCudaBlock> blocks;
+};
+
+inline DroppedCudaResults& dropped_cuda_results() {
+  // Never destroyed: results can still be dropped while the process exits.
+  static auto* dropped = new DroppedCudaResults();
+  return *dropped;
+}
+
+inline bool has_dropped_cuda_results(int index) {
+  auto& dropped = dropped_cuda_results();
+  const std::lock_guard<std::mutex> lock(dropped.mutex);
+  for (const auto& block : dropped.blocks) {
+    if (block.device == index) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Waits for device `index`, which must be selected, then frees the memory of
+// results dropped before the wait started. Results dropped during the wait
+// stay recorded for the next one. If the wait fails, the memory stays recorded
+// and the error is cleared, so the next CUDA call, even in another library,
+// does not report it.
+inline cudaError_t synchronize_and_free_dropped_cuda_results(int index) {
+  auto& dropped = dropped_cuda_results();
+  std::vector<void*> pending;
+  {
+    const std::lock_guard<std::mutex> lock(dropped.mutex);
+    // One pass, since a loop that shares and drops results can record many
+    // blocks.
+    auto& blocks = dropped.blocks;
+    const auto first_pending = std::partition(
+        blocks.begin(), blocks.end(), [index](const DroppedCudaBlock& block) {
+          return block.device != index;
+        });
+    for (auto it = first_pending; it != blocks.end(); ++it) {
+      pending.push_back(it->data);
+    }
+    blocks.erase(first_pending, blocks.end());
+  }
+  const auto status = cudaDeviceSynchronize();
+  if (status != cudaSuccess) {
+    (void)cudaGetLastError();
+    const std::lock_guard<std::mutex> lock(dropped.mutex);
+    for (void* data : pending) {
+      dropped.blocks.push_back({data, index});
+    }
+    return status;
+  }
+  if (pending.empty()) {
+    return cudaSuccess;
+  }
+  for (void* data : pending) {
+    executorch::extension::cuda::CudaAllocator::deallocate_async(
+        data, index, nullptr);
+  }
+  // A cudaMalloc, such as one from torch, and a trim of the pool can use the
+  // memory only once these frees have run.
+  const auto freed_status = cudaStreamSynchronize(nullptr);
+  if (freed_status != cudaSuccess) {
+    (void)cudaGetLastError();
+  }
+  return freed_status;
+}
+
+inline void record_dropped_cuda_result(void* data, int index) {
+  auto& dropped = dropped_cuda_results();
+  const std::lock_guard<std::mutex> lock(dropped.mutex);
+  dropped.blocks.push_back({data, index});
+}
+
+// Memory of a result that no other library got is used only by these bindings:
+// by copies on the legacy default stream, and by method calls, which wait for
+// the device before they return. So its drop frees it at once on
+// cudaStreamPerThread, which runs after work on the legacy default stream but,
+// unlike that stream, does not wait for other blocking streams, one of which
+// may be capturing a CUDA graph. The drop then waits for that stream, so that a
+// cudaMalloc, such as one from torch, can use the memory, as it could after the
+// cudaFree this replaced. In relaxed mode, these calls do not end a CUDA graph
+// capture on another thread.
+inline void free_unshared_cuda_result(void* data, int index) {
+  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+  (void)cudaThreadExchangeStreamCaptureMode(&mode);
+  {
+    auto guard = executorch::extension::cuda::CUDAGuard::create(index);
+    // While this thread captures a CUDA graph on cudaStreamPerThread, a free
+    // and a wait there would end the capture, so the next wait for the device
+    // frees the memory instead.
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (guard.ok() &&
+        cudaStreamIsCapturing(cudaStreamPerThread, &capture) == cudaSuccess &&
+        capture == cudaStreamCaptureStatusNone) {
+      executorch::extension::cuda::CudaAllocator::deallocate_async(
+          data, index, cudaStreamPerThread);
+      (void)cudaStreamSynchronize(cudaStreamPerThread);
+    } else {
+      record_dropped_cuda_result(data, index);
+    }
+    (void)cudaGetLastError();
+  }
+  (void)cudaThreadExchangeStreamCaptureMode(&mode);
+}
+
+// Frees memory from allocate_cuda_result when its last owner drops it.
+inline void release_cuda_result(void* data, int index, bool shared) {
+  if (shared) {
+    record_dropped_cuda_result(data, index);
+    return;
+  }
+  free_unshared_cuda_result(data, index);
+}
+
+// The deleter of memory from allocate_cuda_result.
+struct CudaResultRelease {
+  explicit CudaResultRelease(int index) : index(index) {}
+  CudaResultRelease(const CudaResultRelease& other)
+      : index(other.index), shared(other.shared.load()) {}
+
+  void operator()(void* data) const {
+    release_cuda_result(data, index, shared.load());
+  }
+
+  int index;
+  // Set once another library can get the memory, through __dlpack__ or as a
+  // method output returned without a copy.
+  std::atomic<bool> shared{false};
+};
+
+// Memory for allocate_cuda_result, on the default stream, which the copies
+// into and out of results use. A device wait would end a CUDA graph capture on
+// another thread, so the memory of dropped shared results is taken back only
+// when the pool cannot grow without it.
+inline executorch::runtime::Result<void*> allocate_result_memory(
+    size_t nbytes,
+    int index) {
+  using executorch::extension::cuda::CudaAllocator;
+  auto allocation = CudaAllocator::allocate_async(nbytes, index, nullptr);
+  if (allocation.ok() || !has_dropped_cuda_results(index)) {
+    return allocation;
+  }
+  const auto status = synchronize_and_free_dropped_cuda_results(index);
+  if (status != cudaSuccess) {
+    throw std::runtime_error(
+        std::string("Failed to synchronize CUDA device ") +
+        std::to_string(index) + ": " + cudaGetErrorString(status));
+  }
+  return CudaAllocator::allocate_async(nbytes, index, nullptr);
+}
+#endif
+
+// Marks memory from allocate_cuda_result as got by another library, so its
+// drop waits for the next wait for its device. Other memory is left alone.
+inline void mark_cuda_result_shared(const std::shared_ptr<void>& memory) {
+#if defined(EXECUTORCH_PYBINDINGS_CUDA) && !defined(EXECUTORCH_USE_HIP)
+  if (auto* release = std::get_deleter<CudaResultRelease>(memory)) {
+    release->shared = true;
+  }
+#else
+  (void)memory;
+#endif
+}
+
+// Memory for uploads, clones and DLPack copies. Callers make and drop these on
+// every call, and cudaMalloc and cudaFree can each wait in the driver behind
+// other processes, so on a device with memory pools they use the CUDA
+// allocator's pool, which keeps freed memory for later allocations. ROCm builds
+// keep cudaMalloc and cudaFree, since the ROCm allocator has no fallback for a
+// device without memory pools.
 inline std::shared_ptr<void> allocate_cuda_result(size_t nbytes, int index) {
-#ifdef EXECUTORCH_PYBINDINGS_CUDA
+#if defined(EXECUTORCH_PYBINDINGS_CUDA) && !defined(EXECUTORCH_USE_HIP)
+  // The allocator serves the pool of the current device, so this also keeps the
+  // memory on the requested device.
+  auto guard = executorch::extension::cuda::CUDAGuard::create(index);
+  if (!guard.ok()) {
+    (void)cudaGetLastError();
+    throw std::runtime_error(
+        "Failed to select CUDA device " + std::to_string(index));
+  }
+  auto allocation = allocate_result_memory(nbytes, index);
+  if (!allocation.ok()) {
+    throw std::runtime_error(
+        "Failed to allocate CUDA memory for an ExecuTorchResult");
+  }
+  return std::shared_ptr<void>(allocation.get(), CudaResultRelease(index));
+#elif defined(EXECUTORCH_PYBINDINGS_CUDA) && defined(EXECUTORCH_USE_HIP)
   const auto type = executorch::runtime::etensor::DeviceType::CUDA;
   auto* allocator = executorch::runtime::get_device_allocator(type);
   if (allocator == nullptr) {
-    // Windows ships the allocator without registering the CUDA delegate.
+    // The CUDA delegate registers the allocator, and may not be linked.
     allocator = &executorch::extension::cuda::CudaAllocator::instance();
   }
   auto allocation = allocator->allocate(nbytes, index);
@@ -75,7 +279,11 @@ inline void synchronize_cuda_device(int index) {
     throw std::runtime_error(
         "Failed to select CUDA device " + std::to_string(index));
   }
+#ifndef EXECUTORCH_USE_HIP
+  const auto status = synchronize_and_free_dropped_cuda_results(index);
+#else
   const auto status = cudaDeviceSynchronize();
+#endif
   if (status != cudaSuccess) {
     throw std::runtime_error(
         std::string("Failed to synchronize CUDA tensor storage: ") +
@@ -85,6 +293,63 @@ inline void synchronize_cuda_device(int index) {
   (void)index;
   throw std::runtime_error(
       "CUDA tensor interchange requires bindings built with CUDA support");
+#endif
+}
+
+// Gives memory the CUDA allocator's pools hold but no result uses back to the
+// GPU, for other processes, as torch.cuda.empty_cache() does for torch.
+inline void empty_cuda_cache() {
+#if defined(EXECUTORCH_PYBINDINGS_CUDA) && !defined(EXECUTORCH_USE_HIP)
+  std::vector<int> devices;
+  {
+    auto& dropped = dropped_cuda_results();
+    const std::lock_guard<std::mutex> lock(dropped.mutex);
+    for (const auto& block : dropped.blocks) {
+      devices.push_back(block.device);
+    }
+  }
+  int count = 0;
+  if (cudaGetDeviceCount(&count) != cudaSuccess) {
+    (void)cudaGetLastError();
+    count = 0;
+  }
+  for (int device = 0; device < count; ++device) {
+    if (executorch::extension::cuda::CudaAllocator::pool_for_device(device) !=
+        nullptr) {
+      devices.push_back(device);
+    }
+  }
+  std::sort(devices.begin(), devices.end());
+  devices.erase(std::unique(devices.begin(), devices.end()), devices.end());
+  // One failing device does not keep the others from giving memory back.
+  std::string failure;
+  for (const int device : devices) {
+    try {
+      synchronize_cuda_device(device);
+    } catch (const std::runtime_error& error) {
+      if (failure.empty()) {
+        failure = error.what();
+      }
+      continue;
+    }
+    auto* pool =
+        executorch::extension::cuda::CudaAllocator::pool_for_device(device);
+    if (pool == nullptr) {
+      continue;
+    }
+    const auto status = cudaMemPoolTrimTo(pool, 0);
+    if (status != cudaSuccess) {
+      (void)cudaGetLastError();
+      if (failure.empty()) {
+        failure = std::string("Failed to release cached CUDA memory: ") +
+            cudaGetErrorString(status);
+      }
+    }
+  }
+  if (!failure.empty()) {
+    throw std::runtime_error(failure);
+  }
+
 #endif
 }
 

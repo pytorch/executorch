@@ -159,8 +159,8 @@ class EXECUTORCH_EXTENSION_CUDA_API CudaAllocator final
    * The shared memory pool this allocator uses on a device, or nullptr if it
    * has not allocated there or the pool could not be created.
    *
-   * Exposed so a test can observe what the pool is holding, which is not
-   * visible through the device default pool. No production caller.
+   * Exposed so a caller can observe or trim this pool alone, which is not
+   * visible through the device default pool.
    *
    * Not declared on ROCm: the pool code is compiled out there, so there is
    * nothing to observe and the pool type needs no HIP alias.
