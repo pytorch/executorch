@@ -63,9 +63,25 @@ Tensor& _to_dim_order_copy_out(
       executorch::runtime::isComplexType(out.scalar_type());
 
   if (in_is_complex && out_is_complex) {
-    // Complex to complex: same type copy
-    ET_SWITCH_COMPLEXH_TYPES(self.scalar_type(), ctx, op_name, CTYPE, [&] {
-      _to_dim_order_copy_impl<CTYPE, CTYPE>(self, out);
+    // Complex to complex: convert the real and imaginary parts separately,
+    // since c10::complex<Half> cannot be constructed from c10::complex<double>.
+    ET_SWITCH_COMPLEXH_TYPES(self.scalar_type(), ctx, op_name, CTYPE_IN, [&] {
+      ET_SWITCH_COMPLEXH_TYPES(out.scalar_type(), ctx, op_name, CTYPE_OUT, [&] {
+        using OUT_REAL = decltype(CTYPE_OUT::real_);
+        auto self_data = self.const_data_ptr<CTYPE_IN>();
+        auto out_data = out.mutable_data_ptr<CTYPE_OUT>();
+        for (const auto [unused_index, self_data_index, out_data_index] :
+             BroadcastIndexesRange<
+                 2,
+                 /*support_noncontiguous_input_tensors=*/true>(
+                 /*dummy output*/ self, self, out)) {
+          (void)unused_index;
+          out_data[out_data_index].real_ =
+              static_cast<OUT_REAL>(self_data[self_data_index].real_);
+          out_data[out_data_index].imag_ =
+              static_cast<OUT_REAL>(self_data[self_data_index].imag_);
+        }
+      });
     });
   } else if (!in_is_complex && out_is_complex) {
     // Real to complex: convert real value to complex with zero imaginary part
