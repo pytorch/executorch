@@ -655,6 +655,9 @@ def _refresh_node_layout(
     if not ((is_view and replay_views) or downstream):
         return
     try:
+        target = node.target
+        if not callable(target):
+            raise TypeError(f"Expected callable FX target, got {target!r}")
         args = map_arg(node.args, lambda n: n.meta["val"])
         kwargs = map_arg(node.kwargs, lambda n: n.meta["val"])
         with (
@@ -662,7 +665,7 @@ def _refresh_node_layout(
             if shape_env is not None
             else contextlib.nullcontext()
         ):
-            value = node.target(*args, **kwargs)
+            value = target(*args, **kwargs)
     except Exception:
         stale.add(node)
         changed.add(node)
