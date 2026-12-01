@@ -4,18 +4,13 @@ load("@fbsource//tools/build_defs/android:fb_android_library.bzl", "fb_android_l
 oncall("executorch")
 
 # NOTE: the platform-neutral sources live in the shared source directory
-# extension/java/src/main/java and are consumed here as filegroup labels
-# exported from extension/java/BUCK, so the Android targets keep their
-# historical names, ownership, and attributes (required_for_source_only_abi,
-# pure_kotlin, deps) while compiling the exact same classes as before the
-# move. Log.kt is the Android-backed implementation of the
-# org.pytorch.executorch.Log facade that the shared sources reference.
-#
-# MAINTENANCE: both Gradle (java.srcDirs glob) and the filegroups in
-# extension/java/BUCK (glob) pick up new shared sources automatically, so no
-# per-file lists need updating. The ASR and image-processing sources are
-# intentionally Gradle-only (as before this change); add Buck targets for them
-# when an internal build needs them.
+# extension/java/src/main/java (see extension/java/README.md for the
+# contract) and are consumed here as filegroup labels exported from
+# extension/java/BUCK, so the Android targets keep their historical names,
+# ownership, and attributes (required_for_source_only_abi, pure_kotlin,
+# deps). Log.kt is the Android-backed implementation of the
+# org.pytorch.executorch.Log facade that the shared sources reference, so
+# :executorch compiles one class more than before the move.
 
 non_fbcode_target(_kind = fb_android_library,
     name = "executorch",

@@ -50,8 +50,8 @@ android {
     sourceSets {
         main {
             jniLibs.srcDirs = ['../../../cmake-out-android-so/']
-            // Platform-neutral API sources shared with the desktop JVM artifact.
-            // They are compiled directly into this AAR, keeping it self-contained.
+            // Platform-neutral API sources (extension/java), compiled
+            // directly into this AAR to keep it self-contained.
             java.srcDirs += ['../../java/src/main/java']
         }
         androidTest {

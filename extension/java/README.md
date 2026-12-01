@@ -1,6 +1,6 @@
-# ExecuTorch shared Java sources
+# ExecuTorch shared Java/Kotlin sources
 
-This directory holds the **platform-neutral** Java/Kotlin API sources
+This directory holds the **platform-neutral** Kotlin API sources
 (`Module`, `Tensor`, `EValue`, `DType`, `LlmModule`, `AsrModule`, training,
 …) that are shared by every Java-platform artifact.
 
@@ -14,35 +14,52 @@ referencing this directory as an additional source root:
   `../../java/src/main/java` via `java.srcDirs`, so the shipping AAR embeds
   the same classes it always has — no new transitive dependency, unchanged
   bytecode target (Java 11), unchanged manifest.
-- **Desktop JVM** (`extension/jvm`, added separately) compiles the same
-  sources into its own jar.
+- A **desktop JVM** artifact is planned to compile the same sources into
+  its own jar; tracked in https://github.com/pytorch/executorch/pull/20761.
 
 ## Contract for sources in this directory
 
 1. **No platform APIs.** Sources here must not import `android.*`,
-   `java.awt.*`, or any other platform-specific API. The only permitted
-   dependencies are the JDK, fbjni, and soloader.
+   `androidx.*`, `java.awt.*`, or any other platform-specific API. The only
+   permitted dependencies are the JDK, the Kotlin standard library, fbjni,
+   and soloader. The import rule is enforced by the `ETJAVANEUTRAL`
+   lintrunner check (`.lintrunner.toml`).
 2. **Logging goes through the `org.pytorch.executorch.Log` facade.** The
-   facade is referenced by simple name (same package, no import) and is
-   *not* defined in this directory. Each platform artifact compiles exactly
-   one implementation (Android: backed by `android.util.Log`; desktop:
-   console-backed), so there is never a duplicate-class collision and each
-   platform keeps its native logging behavior.
-3. **Native library loading stays per-platform.** Shared sources load the
-   native library through soloader's `NativeLoader`, whose delegate is
-   configured by the platform runtime, not by a cross-platform mutable
-   global.
+   facade is *not* defined in this directory; each platform artifact
+   compiles exactly one implementation, so there is never a duplicate-class
+   collision and each platform keeps its native logging behavior (Android:
+   backed by `android.util.Log`). The required facade API is exactly
+   `e(tag: String, msg: String): Int`. Files in the root package reference
+   `Log` by simple name; files in subpackages (`training/`,
+   `extension/llm/`, `extension/asr/`) import it explicitly.
+3. **Native library loading.** Today the shared call sites
+   (`ExecuTorchRuntime`, `Module`, `TrainingModule`, `SGD`) each load the
+   native library through soloader's process-wide `NativeLoader`,
+   initializing it with `SystemDelegate` if no delegate is set yet.
+   `AsrModule` bypasses `NativeLoader` and calls `System.loadLibrary`
+   directly. A platform that needs different loading must therefore
+   initialize `NativeLoader` with its own delegate *before* any ExecuTorch
+   class initializes. The desktop artifact will replace this with an
+   explicit per-platform loading hook (same facade pattern as `Log`).
 
 ## Adding a source here
 
-Both consumers pick up new files automatically — Gradle
-(`extension/android/executorch_android/build.gradle`) globs this directory via
-`java.srcDirs`, and the Buck side globs it via the filegroups in
-`extension/java/BUCK` (`core_sources`, `training_sources`, `llm_sources`), so
-no per-file lists need updating. Keep every file ktfmt-formatted (the Android
-module's Spotless cannot target this directory — Spotless requires all target
-files to live under the module's project dir).
+Files added to the directories already covered — the root package,
+`annotations/`, `training/`, and `extension/llm/` — are picked up
+automatically by both consumers: Gradle via `java.srcDirs` in
+`extension/android/executorch_android/build.gradle`, and Buck via the
+filegroups in `extension/java/BUCK` (`core_sources`, `training_sources`,
+`llm_sources`). The Buck globs are **not** recursive: a source added to any
+*new* subpackage must also be added to a glob (or a new filegroup) in
+`extension/java/BUCK`, otherwise it ships in the AAR but is silently left
+out of the internal Buck build.
 
-The ASR (`extension/asr/`) sources and the Android-only `ImageProcessor` are
-Gradle/AAR-only today and intentionally have no Buck targets, matching the
-pre-move state; add Buck targets for them when an internal build needs them.
+Keep every file ktfmt-formatted. The Android module's Spotless cannot
+target this directory (Spotless requires all target files to live under
+the module's project dir), so formatting is verified manually with the
+pinned ktfmt release.
+
+The ASR (`extension/asr/`) sources and the Android-only `ImageProcessor`
+are Gradle/AAR-only today and intentionally have no Buck targets, matching
+the pre-move state; add Buck targets for them when an internal build needs
+them.
