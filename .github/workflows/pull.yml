@@ -885,6 +885,7 @@ jobs:
       submodules: 'recursive'
       ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       timeout: 120
+      upload-test-run-reports: true
       script: |
         # The generic Linux job chooses to use base env, not the one setup by the image
         CONDA_ENV=$(conda env list --json | jq -r ".envs | .[-1]")
@@ -905,8 +906,10 @@ jobs:
         # To build cortex-m test runner
         backends/cortex_m/test/build_test_runner.sh
 
-        # To run cortex_m tests
-        pytest -c backends/arm/test/pytest.ini backends/cortex_m/test
+        # Use repo-relative report identities without loading the root seed hook.
+        source .ci/scripts/torchci-report-args.sh cortex-m
+        pytest ${TORCHCI_REPORT_ARGS[@]+"${TORCHCI_REPORT_ARGS[@]}"} --rootdir=. \
+          -c backends/arm/test/pytest.ini backends/cortex_m/test
 
   android:
     uses: ./.github/workflows/_android.yml
