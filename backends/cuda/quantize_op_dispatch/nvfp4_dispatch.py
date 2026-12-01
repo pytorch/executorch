@@ -24,15 +24,18 @@ is compiled into the program:
   and the FP32 prefill output policy always take the fused kernels. The
   choice is made per linear at export, from that linear's M bound (so one
   method can mix both: a dynamic method's LM head over at most 64 selected
-  rows stays fused), and ``auto``
-  assumes a dynamic-M method is exported with its largest
-  M as the example, as the Muse Glimmer and Gemma 4 prefill methods are: the
-  fused kernels are tuned at the example M, so short prompts run a large-M
-  tile (dequant + matmul is faster there on A100 and about 13% slower per
-  layer on H100, against 1.5-2x faster for long prompts). The DFlash packed
-  draft is traced with 2 context rows, so its dynamic linears dequantize
-  without that measurement. The variable applies to every method traced in
-  the process; set ``kernel`` to keep the fused kernels for all of them.
+  rows stays fused), and ``auto`` assumes a dynamic-M method is exported with
+  its largest M as the example, as the in-graph Muse Glimmer and Gemma 4
+  prefill methods are: the fused kernels are tuned at the example M, so short
+  prompts run a large-M tile (dequant + matmul is faster there on A100 and
+  about 13% slower per layer on H100, against 1.5-2x faster for long
+  prompts). The DFlash packed draft is traced with 2 context rows, so its
+  dynamic linears dequantize without that measurement. The Muse Glimmer
+  batching ``forward_others`` and ``forward_from_embeddings`` are traced at
+  their tune width (576 rows by default, ``--tune-step-tokens``), so their
+  fused kernels are tuned there and ``auto`` picks for them without that
+  measurement too. The variable applies to every method traced in the
+  process; set ``kernel`` to keep the fused kernels for all of them.
 * ``ET_CUDA_NVFP4_SMALL_M``: ``1`` (default) routes ``auto``/``w4a16`` linears
   whose M is in 2..64 (static, or dynamic with an upper bound <= 64), and
   ``w4a8`` ones with M in 5..64, to the small-M bucket ops, which time W4A16,

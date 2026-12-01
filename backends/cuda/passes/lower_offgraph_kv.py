@@ -64,6 +64,11 @@ PACKED_LAYOUTS = ("cell", "batched-sequence")
 KV_DTYPES = ("bf16", "nvfp4")
 
 
+# Sequences a cell-layout cache holds at once: CellCache::kMaxSeqs in
+# extension/llm/cache/cell_cache.h.
+CELL_MAX_SEQS = 64
+
+
 def batched_sequence_max_segments(max_seqs: int) -> int:
     """Rows of seq_info: one per run of a sequence's query rows in a step.
 

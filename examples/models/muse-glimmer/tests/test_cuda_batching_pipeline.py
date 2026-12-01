@@ -416,6 +416,7 @@ class BatchingExportTest(unittest.TestCase):
             self.assertEqual(constant("get_n_caches"), TINY_CONFIG.n_layers)
             self.assertEqual(constant("get_max_prefill_chunk"), self.MAX_STEP)
             self.assertEqual(constant("get_min_prefill_chunk"), 5)
+            self.assertEqual(constant("get_forward_others_min_tokens"), 5)
             # LogitsToKeepMode::Selected.
             self.assertEqual(constant("get_logits_to_keep_mode"), 2)
 
