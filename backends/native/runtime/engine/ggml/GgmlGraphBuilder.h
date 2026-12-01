@@ -67,6 +67,8 @@ struct InputSlot {
   TensorMeta meta;
   std::vector<int64_t> sizes;
   std::vector<uint8_t> bytes;
+
+  std::vector<uint8_t> upload_bytes() const;
 };
 
 struct OutputSlot {
@@ -371,6 +373,8 @@ class GraphBuilder {
   void lower_batch_norm(const Node& node);
   void lower_max_pool2d(const Node& node);
   void lower_mean(const Node& node);
+  void lower_reflection_pad(const Node& node, size_t spatial_dims);
+  void lower_log10(const Node& node);
   void lower_sum(const Node& node);
   bool lower_sum_of_slices(const Node& node);
   void lower_amax(const Node& node);
@@ -393,6 +397,10 @@ class GraphBuilder {
   void lower_topk(const Node& node);
   ggml_tensor* softmax_rows(ValueId id) const;
   void set_as_output_type(ValueId id, TensorRef result);
+  void lower_where(const Node& node);
+  ggml_tensor* broadcast_f32(
+      const TensorRef& ref,
+      const std::vector<int64_t>& sizes);
   ggml_tensor* last_dim_gather(ggml_tensor* table, ggml_tensor* indices);
   void lower_slice(const Node& node, bool copy);
   void lower_select(const Node& node, bool copy);
