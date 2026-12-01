@@ -25,6 +25,8 @@ from dataclasses import replace
 import executorch.backends.cuda.quantize_op_dispatch as _quantize_op_dispatch  # noqa: F401
 import torch
 from executorch.backends.cuda.coalesced_int4_tensor import CudaCoalescedInt4Tensor
+from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
+from executorch.backends.cuda.passes.lower_offgraph_kv import _store_prologue
 from executorch.examples.models.muse_glimmer.export.common import (
     mutable_buffer_metadata,
 )
@@ -38,7 +40,10 @@ from executorch.examples.models.muse_glimmer.inference import (
     generate,
 )
 from executorch.examples.models.muse_glimmer.loaders.checkpoint_loader import _finalize
-from executorch.examples.models.muse_glimmer.model.model import FlatKVCache
+from executorch.examples.models.muse_glimmer.model.model import (
+    FlatKVCache,
+    materialize_runtime_buffers,
+)
 from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
     add_dflash_hidden_tapping,
     add_on_device_sampler,
@@ -53,6 +58,8 @@ from executorch.examples.models.muse_glimmer.tests.test_pipeline import (
     save_checkpoint,
     TINY_CONFIG,
 )
+from executorch.exir import EdgeCompileConfig, to_edge
+from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.extension.llm.cache.reference_cache import (
     CacheConfig,
     LayerPolicy,
@@ -123,6 +130,29 @@ class TestMutableBufferMetadataTest(unittest.TestCase):
             [layer.self_attn.is_sliding for layer in model.layers],
             [window > 0 for window in geometry["get_windows"].tolist()],
         )
+
+    def test_offgraph_nvfp4_store_takes_over_k_norm_and_rope(self):
+        # LowerOffGraphKVPass matches the attention's K norm and RoPE in the
+        # edge program the CUDA partitioner keeps whole.
+        model = build_random_tiny_model()
+        enable_offgraph_kv_cache(model, 8)
+        materialize_runtime_buffers(model, dtype=torch.bfloat16)
+        tokens = torch.zeros(1, 4, dtype=torch.long)
+        with torch.no_grad():
+            program = torch.export.export(model, (tokens, torch.arange(4)))
+        preserved, _ = CudaPartitioner([]).ops_to_not_decompose(program)
+        edge = to_edge(
+            program,
+            compile_config=EdgeCompileConfig(
+                _check_ir_validity=False, preserve_ops=preserved
+            ),
+        ).exported_program()
+        target = exir_ops.edge.kvcache.update_and_attend.default
+        prologues = [_store_prologue(n) for n in edge.graph.nodes if n.target == target]
+        self.assertEqual(TINY_CONFIG.n_layers, len(prologues))
+        for layer, prologue in zip(model.layers, prologues):
+            self.assertEqual(TINY_CONFIG.norm_eps, prologue.k_norm_eps)
+            self.assertEqual(layer.self_attn.use_rope, prologue.inv_freq is not None)
 
     def test_offgraph_model_matches_the_in_graph_model(self):
         # Swapping the graph-owned caches for the neutral op must not change
