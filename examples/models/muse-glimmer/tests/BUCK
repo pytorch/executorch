@@ -3,6 +3,7 @@ load("@fbcode_macros//build_defs:cpp_unittest.bzl", "cpp_unittest")
 load("@fbcode_macros//build_defs:python_unittest.bzl", "python_unittest")
 load("@fbcode_macros//build_defs:python_unittest_remote_gpu.bzl", "python_unittest_remote_gpu")
 load("@fbcode_macros//build_defs/lib:re_test_utils.bzl", "re_test_utils")
+load("@fbsource//tools/build_defs:testpilot_defs.bzl", "tpx_labels")
 load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 
 oncall("executorch")
@@ -47,7 +48,12 @@ fbcode_target(
     env = {
         "ET_MUSE_DFLASH_EXPORTER": "$(location :export_cuda_dflash_tiny)",
         "ET_MUSE_DFLASH_NATIVE_RUNNER": "$(location :cuda_dflash_native_runner)",
+        "PYTHONUNBUFFERED": "1",
+        # Use the compiler defaults on GPU workers without a configuration service.
+        "PYTORCH_DISABLE_JUSTKNOBS": "1",
     },
+    # The timeout includes AOT compilation of every exported method.
+    labels = [tpx_labels.long_running],
     remote_execution = re_test_utils.remote_execution(
         platform = "gpu-remote-execution",
         subplatform = "A100",
