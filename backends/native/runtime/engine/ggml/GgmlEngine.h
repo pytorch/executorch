@@ -35,6 +35,19 @@ enum class GgmlDevice {
   Gpu,
 };
 
+// Attention lowering, as the reference GGUF runtime's flash attention
+// setting. One device runs a context, so Auto does not probe per layer as
+// that runtime's auto does: it is On.
+enum class GgmlFlashAttention {
+  Auto,
+  // Every attention is one ggml_flash_attn_ext with F32 accumulation.
+  On,
+  // The reference GGUF runtime's attention without flash attention: K^T Q in
+  // a mul_mat that must not accumulate in F16, a masked scaled soft_max, then
+  // V times the probabilities, V transposed into a copy per call.
+  Off,
+};
+
 struct GgmlEngineOptions {
   GgmlDevice device = GgmlDevice::Cpu;
   int device_index = 0;
@@ -113,6 +126,9 @@ struct GgmlEngineOptions {
   // once, when the executable is compiled, and every call reads their
   // results. False (testing only): they are computed on every call.
   bool fold_constants = true;
+  // Ops: scaled_dot_product_attention, the custom SDPA and
+  // kvcache.update_and_attend.
+  GgmlFlashAttention flash_attention = GgmlFlashAttention::Auto;
 };
 
 class GgmlEngineContext;
