@@ -73,6 +73,11 @@ struct CudaExecutorOptions {
   // Capture every static method into a CUDA graph. forward_others stays
   // eager: its width varies.
   bool cuda_graph_for_static_methods = true;
+  // False keeps the off-graph KV storage growing by copying.
+  bool kv_in_place_growth = true;
+  // Run every forward in initialize(), so the first request pays no warmup or
+  // capture; false leaves that to serving.
+  bool prewarm = true;
   // Other static methods of the program to capture, e.g. a model adapter's.
   std::vector<std::string> additional_cuda_graph_methods;
 };
@@ -157,8 +162,11 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   // `max_sessions` counts every resident session, clones included, and each
   // reserves `max_session_tokens` cells; together they must fit the program's
   // max_cells. `kv_dtype` is the ET ScalarType K/V is stored in, unless the
-  // program publishes llm::kOffGraphKVDtype; a negative `initial_capacity`
-  // starts the pools at the cache's default.
+  // program publishes llm::kOffGraphKVDtype. The pools start at
+  // `initial_capacity`: tokens per sequence in the sequence layout, cells
+  // beside the padding scratch row in the cell layout; a negative one takes
+  // the cache's default. They grow on demand; a capacity holding every
+  // session's budget never grows.
   static ::executorch::runtime::Result<std::unique_ptr<CudaExecutor>> create(
       std::unique_ptr<::executorch::extension::Module> module,
       int max_sessions,
@@ -173,7 +181,8 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   }
 
   // Loads every method here, so the delegate that resolves the cache binds on
-  // the thread that runs it.
+  // the thread that runs it, then runs each forward on a scratch sequence so
+  // the static methods are captured before the first request.
   bool initialize() override;
 
   std::optional<llm_batching::SessionId> open_session() override;
@@ -269,6 +278,7 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   bool execute_embeddings(
       const RawTargetStep& step,
       const std::function<bool(const RawTargetOutput&)>& consume);
+  bool prewarm();
 
   // Ordered so the module dies first, releasing the delegates that resolved
   // the cache before the registry entry naming it goes.
@@ -301,6 +311,11 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   // Where the first forward's logits lived. Host and device sampling advance
   // separate generators, so every forward must agree.
   std::optional<bool> device_logits_;
+  bool capture_static_methods_ = true;
+  // Tokens of one prewarm scratch sequence, and of the widest prewarm step.
+  int prewarm_seq_tokens_ = 1;
+  int prewarm_tokens_ = 0;
+  bool prewarm_pending_ = true;
   bool initialized_ = false;
   bool raw_executing_ = false;
 };
