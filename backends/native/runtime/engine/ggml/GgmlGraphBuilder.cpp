@@ -76,7 +76,7 @@ std::vector<ValueId> output_ids(const Node& node) {
   return ids;
 }
 
-static std::vector<int64_t> broadcast_shape(
+std::vector<int64_t> broadcast_shape(
     const std::vector<int64_t>& a,
     const std::vector<int64_t>& b) {
   const size_t rank = std::max(a.size(), b.size());
@@ -241,6 +241,7 @@ GraphBuilder::GraphBuilder(
     const FoldedBatchNorms& batch_norms,
     std::unordered_map<ValueId, int64_t> key_extents,
     std::unordered_map<ValueId, int64_t> key_starts,
+    std::unordered_map<ValueId, int64_t> host_flags,
     size_t graph_size,
     bool gpu,
     bool exact_topk,
@@ -256,6 +257,7 @@ GraphBuilder::GraphBuilder(
       batch_norms_(batch_norms),
       key_extents_(std::move(key_extents)),
       key_starts_(std::move(key_starts)),
+      host_flags_(std::move(host_flags)),
       graph_size_(graph_size),
       gpu_(gpu),
       exact_topk_(exact_topk),

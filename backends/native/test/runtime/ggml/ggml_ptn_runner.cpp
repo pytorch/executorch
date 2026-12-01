@@ -26,9 +26,14 @@ namespace ptn::testing {
 std::unique_ptr<EngineHost> make_engine_host(const HostOptions& host_options) {
   GgmlEngineOptions options = ggml_engine_options_from_flags();
   options.f32_gpu_kv_cache_for_testing = FLAGS_f32_gpu_kv_cache_for_testing;
-  options.allow_activation_quant_for_weight_only =
-      host_options.allow_activation_quant_for_weight_only;
+  options.dequantize_weight_only_for_testing =
+      host_options.dequantize_weight_only_for_testing;
   return GgmlEngineHost::create(options);
+}
+
+// cppcheck-suppress unusedFunction
+bool quantizes_weight_only_activations(const HostOptions& options) {
+  return !options.dequantize_weight_only_for_testing;
 }
 
 } // namespace ptn::testing
