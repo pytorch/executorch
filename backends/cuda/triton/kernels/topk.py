@@ -130,8 +130,12 @@ def _unsorted_f32_topk_kernel(
     ranks = bits ^ tl.where((bits >> 31) != 0, 0xFFFFFFFF, 0x80000000)
     ranks = tl.where((bits & 0x7FFFFFFF) > 0x7F800000, 0xFFFFFFFF, ranks)
     padding: tl.constexpr = 0 if LARGEST else 0xFFFFFFFF
-    best = tl.topk(tl.where(valid, ranks, padding), TOP_BLOCK, descending=LARGEST)
-    cutoff = tl.sum(tl.where(tl.arange(0, TOP_BLOCK) == K - 1, best, 0), axis=0)
+    padded = tl.where(valid, ranks, padding)
+    if K == 1:
+        cutoff = tl.max(padded, axis=0) if LARGEST else tl.min(padded, axis=0)
+    else:
+        best = tl.topk(padded, TOP_BLOCK, descending=LARGEST)
+        cutoff = tl.sum(tl.where(tl.arange(0, TOP_BLOCK) == K - 1, best, 0), axis=0)
     better = valid & ((ranks > cutoff) if LARGEST else (ranks < cutoff))
     equal = valid & (ranks == cutoff)
     strict_pos = tl.cumsum(better.to(tl.int32), axis=0) - 1
