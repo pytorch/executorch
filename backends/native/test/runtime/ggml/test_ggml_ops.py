@@ -489,6 +489,7 @@ def _run_ggml(  # noqa: C901
     exact_topk_for_testing: bool = False,
     exact_gelu_for_testing: bool = False,
     f32_gpu_kv_cache_for_testing: bool = False,
+    f32_attention_kv_for_testing: bool = False,
     fold_constants: bool = True,
     constant_bytes: list[int] | None = None,
     memory: list[tuple[str, int, int]] | None = None,
@@ -535,6 +536,8 @@ def _run_ggml(  # noqa: C901
         command.append("--exact_gelu_for_testing")
     if f32_gpu_kv_cache_for_testing:
         command.append("--f32_gpu_kv_cache_for_testing")
+    if f32_attention_kv_for_testing:
+        command.append("--f32_attention_kv_for_testing")
     if not fold_constants:
         command.append("--nofold_constants")
     if constant_bytes is not None or memory is not None:
@@ -912,6 +915,7 @@ class GgmlOpsTest(unittest.TestCase):
         dequantize_weight_only_for_testing=True,
         exact_topk_for_testing=False,
         exact_gelu_for_testing=False,
+        f32_attention_kv_for_testing=False,
     ):
         model = model.eval()
         # Eager writes buffers in place; the package must keep them as constructed.
@@ -931,6 +935,7 @@ class GgmlOpsTest(unittest.TestCase):
                 dequantize_weight_only_for_testing=(dequantize_weight_only_for_testing),
                 exact_topk_for_testing=exact_topk_for_testing,
                 exact_gelu_for_testing=exact_gelu_for_testing,
+                f32_attention_kv_for_testing=f32_attention_kv_for_testing,
             )
         self.assertEqual(len(outputs), len(expected))
         for (raw, shape), reference in zip(outputs, expected):
@@ -3103,6 +3108,29 @@ class GgmlOpsTest(unittest.TestCase):
             expected = model(*inputs)
         torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
 
+    def test_sdpa_casts_f32_keys_and_values_to_f16(self):
+        # Flash attention reads F32 keys and values cast to F16 right before
+        # it, as the reference GGUF runtime does, unless
+        # f32_attention_kv_for_testing feeds them as they are.
+        model = Lambda(lambda q, k, v: F.scaled_dot_product_attention(q, k, v))
+        inputs = (
+            torch.randn(1, 2, 3, 32),
+            torch.randn(1, 2, 8, 32),
+            torch.randn(1, 2, 8, 32),
+        )
+        for f32, casts, tol in ((False, 2, 1e-2), (True, 0, 1e-5)):
+            with self.subTest(f32_attention_kv_for_testing=f32):
+                ops = collections.Counter()
+                self._check(
+                    model,
+                    inputs,
+                    atol=tol,
+                    rtol=tol,
+                    graph_ops=ops,
+                    f32_attention_kv_for_testing=f32,
+                )
+                self.assertEqual(ops["CPY"], casts * ops["FLASH_ATTN_EXT"])
+
     def test_sdpa_reuses_computed_bool_mask(self):
         def forward(q, k, v, mask_input):
             mask = mask_input.le(0.7)
@@ -3123,8 +3151,11 @@ class GgmlOpsTest(unittest.TestCase):
             rtol=1e-2,
             graph_ops=ops,
         )
-        # One F16 conversion of the shared mask serves both attention ops.
-        self.assertEqual(ops["CPY"] * 2, ops["FLASH_ATTN_EXT"])
+        # Each attention casts its F32 keys and values to F16, and one F16
+        # conversion of the shared mask serves both attention ops.
+        self.assertEqual(
+            ops["CPY"], 2 * ops["FLASH_ATTN_EXT"] + ops["FLASH_ATTN_EXT"] // 2
+        )
 
     def test_sdpa_reuses_bool_mask_through_views(self):
         def forward(q, k, v, mask_input):
@@ -3170,8 +3201,11 @@ class GgmlOpsTest(unittest.TestCase):
             rtol=1e-2,
             graph_ops=ops,
         )
-        # One F16 conversion of the shared mask serves both attention ops.
-        self.assertEqual(ops["CPY"] * 2, ops["FLASH_ATTN_EXT"])
+        # Each attention casts its F32 keys and values to F16, and one F16
+        # conversion of the shared mask serves both attention ops.
+        self.assertEqual(
+            ops["CPY"], 2 * ops["FLASH_ATTN_EXT"] + ops["FLASH_ATTN_EXT"] // 2
+        )
 
     def test_sdpa_key_prefix_of_a_transposed_key(self):
         # When every query masks the keys past its position, attention covers
@@ -3218,6 +3252,7 @@ class GgmlOpsTest(unittest.TestCase):
                     LongCacheMask(131072, window),
                     (torch.randn(1, 2, 3, 32), torch.tensor([7, 8, 9])),
                     graph_ops=ops,
+                    f32_attention_kv_for_testing=True,
                 )
                 self.assertEqual(ops["host integer checks"], checks)
 
@@ -3234,7 +3269,12 @@ class GgmlOpsTest(unittest.TestCase):
             with self.subTest(rows=rows):
                 ops = collections.Counter()
                 written = inputs if rows is None else (*inputs, rows)
-                self._check(WrittenCacheMask(16), written, graph_ops=ops)
+                self._check(
+                    WrittenCacheMask(16),
+                    written,
+                    graph_ops=ops,
+                    f32_attention_kv_for_testing=True,
+                )
                 self.assertEqual(ops["host integer checks"], checks)
 
     def test_cache_positions_past_the_cache_fail_before_any_compare(self):
@@ -3680,6 +3720,7 @@ class GgmlOpsTest(unittest.TestCase):
                     1,
                     method=";".join(names),
                     max_cached_graphs=graphs,
+                    f32_attention_kv_for_testing=True,
                 )
                 for graphs in (0, 2)
             )
