@@ -18,6 +18,7 @@ fbcode_target(
         "moe.py",
         "ops.py",
         "pad_pool.py",
+        "global_max.py",
         "record.py",
         "schemes.py",
     ],
