@@ -13,6 +13,7 @@ from executorch.backends.xnnpack.quantizer.xnnpack_quantizer import (
     get_symmetric_quantization_config,
 )
 from executorch.frontends.fused_quant.quantizer.quantizer import (
+    annotate_output_qspec,
     ConvolutionQuantizer,
     FusedQuantQuantizer,
     get_core_aten_quantizers,
@@ -26,10 +27,7 @@ from torchao.quantization.pt2e.quantizer import (
     SharedQuantizationSpec,
 )
 from torchao.quantization.pt2e.quantizer.quantizer import Q_ANNOTATION_KEY
-from torchao.quantization.pt2e.quantizer.utils import (
-    annotate_input_qspec_map,
-    annotate_output_qspec,
-)
+from torchao.quantization.pt2e.quantizer.utils import annotate_input_qspec_map
 
 
 _SOFTMAX_OUTPUT_FIXED_QSPEC = FixedQParamsQuantizationSpec(
@@ -273,6 +271,11 @@ class _EspFusedQuantizer(FusedQuantQuantizer):
                     node_filter=lambda node: get_arg(node, "divisor_override") is None,
                 ),
                 *get_core_aten_quantizers(config, weighted_config),
+                OpQuantizer(
+                    torch.ops.aten.constant_pad_nd.default,
+                    torch.ops.fused_quant.constant_pad_nd.default,
+                    QuantizationConfig(None, None, None, None),
+                ),
             ]
         )
 
@@ -325,6 +328,32 @@ class _EspFusedQuantizer(FusedQuantQuantizer):
                 producer_annotation.output_qspec = None
                 activation_annotation.input_qspec_map[producer] = None
         _share_softmax_qparams(model, existing_annotations)
+        for node in model.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.constant_pad_nd.default
+        ):
+            pad = get_arg(node, "pad")
+            if (
+                node in existing_annotations
+                or Q_ANNOTATION_KEY not in node.meta
+                or len(node.users) != 1
+                or node.meta["val"].dim() != 4
+                or len(pad) > 4
+                or any(type(size) is not int or size < 0 for size in pad)
+                or get_arg(node, "value") != 0
+            ):
+                continue
+            consumer = next(iter(node.users))
+            if consumer in existing_annotations:
+                continue
+            annotation = consumer.meta.get(Q_ANNOTATION_KEY)
+            if annotation is None:
+                continue
+            qspec = annotation.input_qspec_map.get(node)
+            if not isinstance(qspec, (QuantizationSpec, FixedQParamsQuantizationSpec)):
+                continue
+            # Keep observing the padded values, using the consumer's existing spec.
+            annotate_output_qspec(node, qspec)
+            annotation.input_qspec_map[node] = SharedQuantizationSpec(node)
         return model
 
 
