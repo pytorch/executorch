@@ -555,6 +555,7 @@ def define_common_targets(is_fbcode = False):
         ],
         deps = [
             ":nvfp4_test_utils",
+            ":offgraph_kv_test_utils",
             "//caffe2:torch",
             "//executorch/backends/cuda:cuda_backend",
             "//executorch/backends/cuda:cuda_partitioner",
@@ -582,6 +583,7 @@ def define_common_targets(is_fbcode = False):
             "//executorch/...",
         ],
         deps = [
+            ":offgraph_kv_test_utils",
             "//caffe2:torch",
             "//executorch/backends/cuda:cuda_backend",
             "//executorch/backends/cuda:cuda_partitioner",
@@ -699,6 +701,12 @@ def define_common_targets(is_fbcode = False):
             "//executorch/exir/backend:compile_spec_schema",
             "//executorch/exir/backend/test:device_util",
         ],
+    )
+
+    runtime.python_library(
+        name = "offgraph_kv_test_utils",
+        srcs = ["offgraph_kv_test_utils.py"],
+        deps = ["//caffe2:torch"],
     )
 
     runtime.python_library(
