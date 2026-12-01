@@ -19,6 +19,8 @@
 #include <executorch/runtime/platform/runtime.h>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
+#include <utility>
 
 using executorch::aten::SizesType;
 using torch::executor::Error;
@@ -328,6 +330,8 @@ TEST_F(RegisterPrimOpsTest, TestModTakesSignOfDivisor) {
   // Same results as Python's %, which these ops implement.
   const int64_t cases[][3] = {
       {7, 3, 1},
+      {7, -1, 0},
+      {-7, -1, 0},
       {-5, 8, 3},
       {5, -8, -3},
       {-5, -8, -5},
@@ -350,6 +354,8 @@ TEST_F(RegisterPrimOpsTest, TestFloordivRoundsTowardNegativeInfinity) {
   // Same results as Python's //, which these ops implement.
   const int64_t cases[][3] = {
       {7, 3, 2},
+      {7, -1, -7},
+      {-7, -1, 7},
       {-5, 8, -1},
       {5, -8, -1},
       {-5, -8, 0},
@@ -391,6 +397,39 @@ TEST_F(RegisterPrimOpsTest, TestFloordivAndModIntSatisfyDivisionIdentity) {
     getOpsFn("executorch_prim::mod.int")(context_, Span<EValue*>(mod_stack));
     EXPECT_EQ(values[2].toInt() * c[1] + values[3].toInt(), c[0])
         << "(" << c[0] << ", " << c[1] << ")";
+  }
+}
+
+TEST_F(RegisterPrimOpsTest, TestIntegerDivisionByZeroFails) {
+  for (const char* op_name :
+       {"executorch_prim::floordiv.int",
+        "executorch_prim::floordiv.Scalar",
+        "executorch_prim::mod.int",
+        "executorch_prim::mod.Scalar"}) {
+    context_ = KernelRuntimeContext();
+    EValue values[3] = {
+        EValue(int64_t(5)), EValue(int64_t(0)), EValue(int64_t(0))};
+    EValue* stack[3] = {&values[0], &values[1], &values[2]};
+    ET_EXPECT_KERNEL_FAILURE(
+        context_, getOpsFn(op_name)(context_, Span<EValue*>(stack)));
+    EXPECT_EQ(context_.failure_state(), Error::InvalidArgument) << op_name;
+  }
+}
+
+TEST_F(RegisterPrimOpsTest, TestMostNegativeByMinusOne) {
+  const int64_t min = std::numeric_limits<int64_t>::min();
+  // INT64_MIN // -1 has no int64 result and wraps like portable floor_divide.
+  const std::pair<const char*, int64_t> cases[] = {
+      {"executorch_prim::floordiv.int", min},
+      {"executorch_prim::floordiv.Scalar", min},
+      {"executorch_prim::mod.int", 0},
+      {"executorch_prim::mod.Scalar", 0},
+  };
+  for (const auto& [op_name, expected] : cases) {
+    EValue values[3] = {EValue(min), EValue(int64_t(-1)), EValue(int64_t(1))};
+    EValue* stack[3] = {&values[0], &values[1], &values[2]};
+    getOpsFn(op_name)(context_, Span<EValue*>(stack));
+    EXPECT_EQ(stack[2]->toInt(), expected) << op_name;
   }
 }
 
