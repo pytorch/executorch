@@ -5,7 +5,11 @@
 # LICENSE file in the root directory of this source tree.
 
 import operator
+import tempfile
 import unittest
+import zipfile
+from itertools import product
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import torch
@@ -22,7 +26,10 @@ from executorch.backends.native.passes import (
     backend_inplace_aten_variants,
     get_default_passes,
 )
-from executorch.backends.native.serialization import deserialize_graph
+from executorch.backends.native.serialization import (
+    deserialize_graph,
+    deserialize_program,
+)
 from executorch.backends.native.serialization.schema import GraphArg
 from executorch.exir import to_edge_transform_and_lower
 from executorch.exir.dialects._ops import ops as _edge_ops
@@ -30,6 +37,7 @@ from executorch.exir.lowered_backend_module import (
     executorch_call_delegate,
     get_lowered_submodules,
 )
+from executorch.exir.native import to_native
 
 
 def _make_node(op, target, args=()):
@@ -219,6 +227,13 @@ class NativeSupportedOperatorsTest(unittest.TestCase):
 
 
 class NativePartitionerOpsToNotDecomposeTest(unittest.TestCase):
+    def test_other_padding_modes_do_not_preserve_reflection(self):
+        for model in (nn.ConstantPad1d((2, 1), 0), nn.ReplicationPad1d((2, 1))):
+            with self.subTest(model=model):
+                ep = torch.export.export(model, (torch.randn(2, 8),))
+                ops, _ = NativePartitioner().ops_to_not_decompose(ep)
+                self.assertEqual(ops, [])
+
     def test_collects_supported_non_core_ops(self):
         ep = torch.export.export(nn.Linear(4, 4), (torch.randn(1, 4),))
         ops, filt = NativePartitioner().ops_to_not_decompose(ep)
@@ -261,6 +276,60 @@ class NativePartitionerOpsToNotDecomposeTest(unittest.TestCase):
 
 
 class NativePartitionerE2ETest(unittest.TestCase):
+    def test_reflection_padding_delegates_in_both_export_modes(self):
+        class Reflection1d(nn.Module):
+            def forward(self, x):
+                return torch.nn.functional.pad(x, (2, 1), mode="reflect")
+
+        cases = (
+            (Reflection1d(), (2, 8), torch.ops.aten.reflection_pad1d.default),
+            (
+                nn.ReflectionPad2d((2, 1, 0, 1)),
+                (2, 4, 5),
+                torch.ops.aten.reflection_pad2d.default,
+            ),
+            (
+                nn.ReflectionPad3d((1, 0, 0, 2, 2, 1)),
+                (1, 2, 3, 4, 5),
+                torch.ops.aten.reflection_pad3d.default,
+            ),
+        )
+        for (model, shape, op), dtype in product(
+            cases, (torch.float32, torch.float16, torch.bfloat16)
+        ):
+            with self.subTest(model=model, dtype=dtype):
+                ep = torch.export.export(model, (torch.randn(shape, dtype=dtype),))
+                partitioner = NativePartitioner(external_constants_tag=None)
+                self.assertIn(
+                    torch.ops.aten.pad.default, [n.target for n in ep.graph.nodes]
+                )
+                preserved, _ = partitioner.ops_to_not_decompose(ep)
+                self.assertEqual(preserved, [op])
+                lowered = to_edge_transform_and_lower(ep, partitioner=[partitioner])
+                modules = get_lowered_submodules(
+                    lowered.exported_program().graph_module
+                )
+                self.assertEqual(len(modules), 1)
+                graph = deserialize_graph(modules[0][1].processed_bytes)
+                self.assertIn(
+                    f"torch.ops.{op}",
+                    [node.target for node in graph.nodes],
+                )
+                self.assertGreater(len(lowered.to_executorch().buffer), 0)
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / "reflection.ptn"
+                    to_native(ep).save(str(path))
+                    with zipfile.ZipFile(path) as package:
+                        program = deserialize_program(package.read("program.ptg"))
+                    self.assertIn(
+                        f"torch.ops.{op}",
+                        [
+                            node.target
+                            for method in program.methods
+                            for node in method.graph.nodes
+                        ],
+                    )
+
     def test_global_max_delegates_in_both_export_modes(self):
         class GlobalMax(nn.Module):
             def forward(self, x):

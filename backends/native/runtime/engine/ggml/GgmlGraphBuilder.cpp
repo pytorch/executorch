@@ -869,6 +869,12 @@ void GraphBuilder::lower(const Node& node) {
     lower_layer_norm(node);
   } else if (key == "aten.constant_pad_nd.default") {
     lower_constant_pad(node);
+  } else if (key == "aten.reflection_pad1d.default") {
+    lower_reflection_pad(node, 1);
+  } else if (key == "aten.reflection_pad2d.default") {
+    lower_reflection_pad(node, 2);
+  } else if (key == "aten.reflection_pad3d.default") {
+    lower_reflection_pad(node, 3);
   } else if (key == "aten.log10.default") {
     lower_log10(node);
   } else if (key == "aten.log.default") {
