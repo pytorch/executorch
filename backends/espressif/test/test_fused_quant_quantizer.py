@@ -36,6 +36,54 @@ def _quantize(model, inputs):
     return interpreter
 
 
+@pytest.mark.parametrize(
+    "owner", [torch.ops.aten.add.Tensor, torch.ops.aten.relu.default]
+)
+def test_activation_group_preserves_existing_annotations(owner):
+    class Model(torch.nn.Module):
+        def forward(self, x, y):
+            return torch.relu(x + y)
+
+    module = torch.export.export(Model(), (torch.ones(3), torch.ones(3))).module()
+    (node,) = module.graph.find_nodes(op="call_function", target=owner)
+    annotation = QuantizationAnnotation()
+    node.meta[Q_ANNOTATION_KEY] = annotation
+    get_esp_fused_quant_quantizer().annotate(module)
+    assert node.meta[Q_ANNOTATION_KEY] is annotation
+    assert annotation.input_qspec_map == {}
+    assert annotation.output_qspec is None
+    other_target = (
+        torch.ops.aten.relu.default
+        if owner == torch.ops.aten.add.Tensor
+        else torch.ops.aten.add.Tensor
+    )
+    (other,) = module.graph.find_nodes(op="call_function", target=other_target)
+    assert other.meta[Q_ANNOTATION_KEY].output_qspec is not None
+
+
+@pytest.mark.parametrize(
+    "activation, target",
+    [
+        (torch.nn.Sigmoid, torch.ops.fused_quant.sigmoid.default),
+        (torch.nn.SiLU, torch.ops.fused_quant.silu.default),
+        (torch.nn.Hardswish, torch.ops.fused_quant.hardswish.default),
+        (torch.nn.Hardsigmoid, torch.ops.fused_quant.hardsigmoid.default),
+    ],
+    ids=["sigmoid", "silu", "hardswish", "hardsigmoid"],
+)
+def test_lut_output_qparams_are_calibrated(activation, target):
+    scales = []
+    for low, high in [(-16, 16), (-3, -1)]:
+        interpreter = _quantize(activation(), (torch.linspace(low, high, 257),))
+        (node,) = interpreter.module.graph.find_nodes(op="call_function", target=target)
+        params = get_qparams_from_node(node, "out")
+        assert params.dtype == torch.int8
+        assert (params.quant_min, params.quant_max) == (-128, 127)
+        scales.append(interpreter.env[params.scale].item())
+        assert interpreter.env[get_arg(node, "inp")].dtype == torch.int8
+    assert scales[0] > scales[1]
+
+
 def _check_bias(interpreter, node, original_bias):
     values = interpreter.env
     inp = get_qparams_from_node(node, "inp")
@@ -53,9 +101,12 @@ def _check_bias(interpreter, node, original_bias):
 
 
 @pytest.mark.parametrize("shape", [(2,), (3, 2), (2, 3, 2)])
-def test_linear_preservation_and_int32_bias(linear, shape):
+@pytest.mark.parametrize(
+    "activation", [torch.nn.Identity, torch.nn.ReLU, torch.nn.Hardtanh]
+)
+def test_linear_preservation_and_int32_bias(linear, shape, activation):
     inputs = (torch.linspace(-2, 3, math.prod(shape)).reshape(shape),)
-    interpreter = _quantize(linear, inputs)
+    interpreter = _quantize(torch.nn.Sequential(linear, activation()), inputs)
     (node,) = interpreter.module.graph.find_nodes(
         op="call_function", target=torch.ops.fused_quant.linear.default
     )
@@ -66,6 +117,9 @@ def test_linear_preservation_and_int32_bias(linear, shape):
     assert torch.count_nonzero(interpreter.env[weight_qparams.zero_point]) == 0
     _check_bias(interpreter, node, linear.bias)
     assert interpreter.env[node].shape == (*shape[:-1], 3)
+    assert (get_qparams_from_node(node, "out") is None) == (
+        activation is not torch.nn.Identity
+    )
 
 
 def test_linear_without_bias():
@@ -110,6 +164,25 @@ def test_scalar_linear_bias_stays_float(out_features):
     torch.testing.assert_close(
         runtime.forward(inputs)[0], reference.module()(*inputs), atol=1e-6, rtol=1e-6
     )
+
+
+@pytest.mark.parametrize("groups", [1, 4])
+@pytest.mark.parametrize(
+    "activation", [torch.nn.Identity, torch.nn.ReLU, torch.nn.Hardtanh]
+)
+def test_convolution_preservation_and_int32_bias(groups, activation):
+    conv = torch.nn.Conv2d(4, 8, 3, groups=groups)
+    inputs = (torch.linspace(-2, 3, 4 * 5 * 7).reshape(1, 4, 5, 7),)
+    interpreter = _quantize(torch.nn.Sequential(conv, activation()), inputs)
+    (node,) = interpreter.module.graph.find_nodes(
+        op="call_function", target=torch.ops.fused_quant.convolution.default
+    )
+    weights = interpreter.env[get_arg(node, "weight")]
+    params = get_qparams_from_node(node, "weight")
+    assert weights.dtype == torch.int8
+    assert interpreter.env[params.scale].shape == (8, 1, 1, 1)
+    assert torch.count_nonzero(interpreter.env[params.zero_point]) == 0
+    _check_bias(interpreter, node, conv.bias)
 
 
 def test_runtime_linear_weights_stay_float():
