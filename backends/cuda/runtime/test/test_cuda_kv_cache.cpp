@@ -1984,10 +1984,10 @@ TEST_F(CudaCellCacheTest, DFlashUploadsKVWideCellsAndQueryWideOwnerMasks) {
   EXPECT_EQ(
       read_mask(fake.bound["mask2"].data, 4, 8),
       Mask(
-          {{0, 1, 1, 1, 1, 0, 0, 0},
-           {0, 1, 1, 1, 1, 0, 0, 0},
+          {{0, 0, 1, 1, 1, 0, 0, 0},
+           {0, 0, 0, 1, 1, 0, 0, 0},
            {0, 0, 0, 0, 0, 1, 1, 1},
-           {0, 0, 0, 0, 0, 1, 1, 1}}));
+           {0, 0, 0, 0, 0, 0, 1, 1}}));
   EXPECT_EQ(control->pos(b), 3);
   EXPECT_EQ(control->pos(a), 1);
   // Block removal leaves holes; the next owner order is reversed.
@@ -2004,6 +2004,13 @@ TEST_F(CudaCellCacheTest, DFlashUploadsKVWideCellsAndQueryWideOwnerMasks) {
            {0, 0, 0, 1, 1, 1, 0, 0},
            {1, 1, 1, 0, 0, 0, 1, 1},
            {1, 1, 1, 0, 0, 0, 1, 1}}));
+  EXPECT_EQ(
+      read_mask(fake.bound["mask2"].data, 4, 8),
+      Mask(
+          {{0, 0, 0, 1, 1, 1, 0, 0},
+           {0, 0, 0, 1, 1, 0, 0, 0},
+           {0, 0, 1, 0, 0, 0, 1, 1},
+           {0, 0, 0, 0, 0, 0, 1, 1}}));
   EXPECT_EQ(handle.cuda_graph_state.phase, cu::CudaGraphPhase::Replay);
   EXPECT_EQ(fake.bound["cells"].data, cells);
   EXPECT_EQ(control->pos(b), 3);
@@ -2455,6 +2462,80 @@ TEST_F(CudaBatchedSequenceCacheTest, CloneCopiesThePrefixIntoAFreeColumn) {
   ASSERT_EQ(step(*cache_ptr, handle, {*c}), Error::Ok);
   EXPECT_EQ(read_info(fake.bound["seq_info"].data, 1), Info({{0, 1, *c, 4}}));
   EXPECT_FALSE(control->seq_clone(99, std::nullopt).has_value());
+  kv->forget_handle(&handle);
+}
+
+TEST_F(CudaBatchedSequenceCacheTest, NVFP4CloneCopiesPackedRows) {
+  // A 64-wide head packs into 36 bytes: the clone copies whole packed slots.
+  constexpr int kPacked = 36;
+  cache::CacheGeometry geometry;
+  geometry.layers = {{{cache::LayerPolicy::Kind::Flat, 0}, kHeads, 64}};
+  auto cfg = sequence_config(8);
+  cfg.kv_dtype = cu::kNVFP4KVDtype;
+  auto cache_ptr = cu::make_cuda_batched_sequence_kv_cache(geometry, cfg);
+  ASSERT_NE(cache_ptr, nullptr);
+  auto* control = cache_ptr->as<cache::BatchControl>();
+  auto* kv = cache_ptr->as<cu::CudaKVCache>();
+  FakeContainer fake{
+      {"f_k", "f_v", "seq_cols", "seq_info"},
+      {"__et_offgraph_kv_layer_0_k",
+       "__et_offgraph_kv_layer_0_v",
+       "__et_offgraph_kv_seq_cols",
+       "__et_offgraph_kv_seq_info"},
+      {},
+      0};
+  for (size_t index = 0; index < 2; ++index) {
+    declare(
+        fake,
+        fake.fqns[index],
+        slimc10::ScalarType::Byte,
+        {1, kCapacity * kColumns, kHeads, kPacked});
+  }
+  declare(
+      fake,
+      "__et_offgraph_kv_seq_cols",
+      slimc10::ScalarType::Long,
+      {kMaxWrite});
+  declare(
+      fake,
+      "__et_offgraph_kv_seq_info",
+      slimc10::ScalarType::Int,
+      {kSegments, 4});
+  auto handle = make_handle(fake);
+  ASSERT_TRUE(kv->note_handle(&handle).get());
+  const int32_t a = *control->seq_new();
+  ASSERT_EQ(step(*cache_ptr, handle, {a, a, a, a}), Error::Ok);
+  EXPECT_EQ(fake.bound["f_k"].dtype, slimc10::ScalarType::Byte);
+
+  const size_t slot = kHeads * kPacked;
+  const size_t pitch = slot * kColumns;
+  std::vector<uint8_t> rows(pitch * 8, 0);
+  for (int r = 0; r < 4; ++r) {
+    std::fill_n(rows.begin() + r * pitch, slot, static_cast<uint8_t>(r + 1));
+  }
+  ASSERT_EQ(
+      cudaMemcpy(
+          fake.bound["f_k"].data,
+          rows.data(),
+          rows.size(),
+          cudaMemcpyHostToDevice),
+      cudaSuccess);
+  const auto c = control->seq_clone(a, 3);
+  ASSERT_TRUE(c.has_value());
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  std::vector<uint8_t> after(rows.size());
+  ASSERT_EQ(
+      cudaMemcpy(
+          after.data(),
+          fake.bound["f_k"].data,
+          after.size(),
+          cudaMemcpyDeviceToHost),
+      cudaSuccess);
+  for (int r = 0; r < 4; ++r) {
+    for (const size_t byte : {size_t{0}, slot - 1}) {
+      EXPECT_EQ(after[r * pitch + *c * slot + byte], r < 3 ? r + 1 : 0) << r;
+    }
+  }
   kv->forget_handle(&handle);
 }
 

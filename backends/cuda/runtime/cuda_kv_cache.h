@@ -88,13 +88,13 @@ class CudaKVCache {
 // Compile spec naming where a method's inputs carry the step width.
 inline constexpr char kOffGraphKVStepWidthSpec[] = "offgraph_kv_step_width";
 
-// cfg.kv_dtype of NVFP4 storage, which a program lowered with "kv_dtype":
-// "nvfp4" publishes under kOffGraphKVDtypeMethod: every token-head row holds
-// head_dim / 2 bytes of E2M1 code pairs (hence Bits4x2), then head_dim / 16
-// E4M3 block scales. The builders below store such rows as Byte.
+// cfg.kv_dtype of NVFP4 storage, which read_offgraph_kv_dtype returns for a
+// program whose exporter published write_offgraph_kv_dtype("nvfp4"): every
+// token-head row holds head_dim / 2 bytes of E2M1 code pairs (hence Bits4x2),
+// then head_dim / 16 E4M3 block scales. The builders below store such rows as
+// Byte.
 inline constexpr int kNVFP4KVDtype =
     static_cast<int>(::executorch::aten::ScalarType::Bits4x2);
-inline constexpr char kOffGraphKVDtypeMethod[] = "get_offgraph_kv_dtype";
 
 namespace detail {
 // Parses a non-negative decimal int that spans the whole of `text`.
