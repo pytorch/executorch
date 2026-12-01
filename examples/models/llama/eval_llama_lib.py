@@ -241,8 +241,10 @@ def gen_eval_wrapper(
         return ETPybindEvalWrapper(
             model=model,
             tokenizer=tokenizer,
-            # Exported model takes at most (max_seq_length - 1) tokens.
-            # Note that the eager model takes at most max_seq_length tokens.
+            # Dynamic-shape exports without a KV cache take at most
+            # (max_seq_length - 1) tokens, and so do KV exports made by
+            # ExecuTorch versions that capped the token dim there. The eager
+            # wrappers below are given max_seq_length.
             max_seq_length=llm_config.export.max_seq_length - 1,
         )
 

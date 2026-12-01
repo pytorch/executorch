@@ -911,6 +911,60 @@ def _calibrate_static_kv_cache(
     )
 
 
+def _check_ring_kv_cache_tokens_per_call(
+    model: torch.nn.Module, max_seq_length: int, max_context_length: int
+) -> None:
+    """Refuse a max_seq_length that would make a ring KV cache overwrite context.
+
+    A ring cache of window w holds 2 * w entries (plus the sink, with attention
+    sink), so one call can take at most w + 1 tokens without overwriting tokens
+    still in the window. Longer calls are still safe when max_context_length is
+    at most 2 * w and the model also has a full-attention cache: the C++
+    runner's generate() then keeps every position below max_context_length, so
+    each position has its own slot. It does not check positions for a ring-only
+    model.
+    """
+    windows = [
+        module.window_size
+        for module in model.modules()
+        if getattr(module, "is_ring_buffer", False)
+    ]
+    if not windows:
+        return
+    window = min(windows)
+    if max_seq_length <= window + 1:
+        return
+    ring_only = _is_ring_only(model)
+    if not ring_only and max_context_length <= 2 * window:
+        return
+    exemption = (
+        ""
+        if ring_only
+        else f", or both it and export.max_context_length ({max_context_length}) "
+        f"must be at most {2 * window}"
+    )
+    raise ValueError(
+        f"export.max_seq_length ({max_seq_length}) must be at most the smallest "
+        f"sliding window + 1 ({window + 1}){exemption}. The runner sends up to "
+        "max_seq_length tokens per call, and a longer call would overwrite "
+        "context the window still attends to."
+    )
+
+
+def _check_export_tokens_per_call(
+    manager: LLMEdgeManager, llm_config: LlmConfig
+) -> None:
+    # Exports only. The lm-eval wrapper calls the model once from position 0,
+    # which is safe for up to 2 * window tokens. The eager runner prefills each
+    # prompt and chat turn in one call, and this check does not cover it.
+    if llm_config.model.use_kv_cache and llm_config.model.enable_dynamic_shape:
+        _check_ring_kv_cache_tokens_per_call(
+            manager.model,
+            llm_config.export.max_seq_length,
+            llm_config.export.max_context_length,
+        )
+
+
 def _prepare_for_llama_export(llm_config: LlmConfig) -> LLMEdgeManager:
     """
     Helper function for export_llama. Loads the model from checkpoint and params,
@@ -1908,6 +1962,7 @@ def _export_llama_multimethod(llm_config: LlmConfig) -> LLMEdgeManager:
 
         # Load and prepare model for this method
         builder = _prepare_for_llama_export(method_config)
+        _check_export_tokens_per_call(builder, method_config)
         builder = builder.export()
         builder.run_canonical_optimizations()
 
@@ -1985,6 +2040,7 @@ def _export_llama(llm_config: LlmConfig) -> LLMEdgeManager:  # noqa: C901
 
     # export_to_edge
     builder_manager = _prepare_for_llama_export(llm_config)
+    _check_export_tokens_per_call(builder_manager, llm_config)
     if llm_config.model.static_quantize_kv_cache:
         _calibrate_static_kv_cache(builder_manager, llm_config)
     if (

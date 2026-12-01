@@ -13,6 +13,11 @@ model:
   use_attention_sink: "4,124"
 
 export:
+  # At most window_size + 1, so one prefill call never overwrites tokens that
+  # are still in the window. The C++ runner prefills longer prompts in chunks
+  # of this size. The pybind Python runner (runner/native.py) sends the whole
+  # prompt in one call, so it takes prompts of at most 125 tokens.
+  max_seq_length: 125
   # Attention sink maps positions into [0, sink_size + 2 * window_size), so the
   # RoPE frequency table needs at least 252 rows. It has max_context_length
   # rows, or twice that when the params set ffn_dim_multiplier, as Llama 3
