@@ -776,6 +776,9 @@ def _refresh_node_layout(
     if not ((is_view and replay_views) or downstream):
         return
     try:
+        target = node.target
+        if not callable(target):
+            raise TypeError(f"Expected callable FX target, got {target!r}")
         args = map_arg(node.args, lambda n: n.meta["val"])
         kwargs = map_arg(node.kwargs, lambda n: n.meta["val"])
         with (
@@ -783,7 +786,7 @@ def _refresh_node_layout(
             if shape_env is not None
             else contextlib.nullcontext()
         ):
-            value = node.target(*args, **kwargs)
+            value = target(*args, **kwargs)
     except Exception:
         stale.add(node)
         changed.add(node)
@@ -1061,10 +1064,10 @@ class LowerHelionPass:
 
         def starts_aligned(name: str) -> bool:
             fake = placeholders[name].meta.get("val")
-            return (
-                not isinstance(fake, torch.Tensor)
-                or (fake.storage_offset() * fake.element_size()) % 16 == 0
-            )
+            if not isinstance(fake, torch.Tensor):
+                return True
+            offset = fake.storage_offset()
+            return isinstance(offset, int) and (offset * fake.element_size()) % 16 == 0
 
         aligned_names = frozenset(
             spec.arg.name
