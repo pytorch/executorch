@@ -14,7 +14,7 @@ BUILD_DIR=${3:-cmake-out}
 MODEL_DIR=examples/models/phi-3-mini
 HF_MODEL_ID=microsoft/Phi-3-mini-4k-instruct
 HF_MODEL_DIR=phi-3-mini-hf
-HF_MODEL_FILES="['config.json', 'generation_config.json', 'model*.safetensors*']"
+HF_MODEL_FILES="['config.json', 'model*.safetensors*']"
 
 echo "Building with BUILD_TYPE: $BUILD_TYPE, BUILD_DIR: $BUILD_DIR"
 
