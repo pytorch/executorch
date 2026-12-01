@@ -32,6 +32,7 @@ from executorch.backends.cuda.tests.nvfp4_test_utils import shards
 from executorch.backends.cuda.triton.kernels import (
     nvfp4_gated_gemm,
     nvfp4_quantized_gemm,
+    nvfp4_small_m_gemm,
     nvfp4_w4a8_gemv,
 )
 from executorch.backends.cuda.triton.kernels.nvfp4_gated_gemm import (
@@ -112,12 +113,16 @@ def recorder(name, calls, original=None):
             True,
             ("nvfp4_auto_gate_up_prefill", None),
         ),
-        # Without native FP4, auto never reaches the fused W4A4 candidates.
-        ("auto", torch.bfloat16, 37, False, False, ("nvfp4_w4a16", None)),
+        # Without native FP4, auto never reaches the fused W4A4 candidates:
+        # F.linear takes the 64-row small-M bucket.
+        ("auto", torch.bfloat16, 37, False, False, ("nvfp4_small_m_gemm", None)),
         ("w4a4", torch.bfloat16, 37, False, True, ("nvfp4_w4a4_gate_up", None)),
-        ("w4a16", torch.bfloat16, 37, False, True, ("nvfp4_w4a16", None)),
+        # Weight-only modes have no native prefill kernel to keep: the 64-row
+        # bucket with native FP4 too, the W4A16 tile above it.
+        ("w4a16", torch.bfloat16, 37, False, True, ("nvfp4_small_m_gemm", None)),
+        ("w4a16", torch.bfloat16, 65, False, True, ("nvfp4_w4a16", None)),
         # w4a8 never takes the fused FP4 kernels.
-        ("w4a8", torch.bfloat16, 37, False, True, ("nvfp4_w4a16", None)),
+        ("w4a8", torch.bfloat16, 37, False, True, ("nvfp4_small_m_gemm", None)),
         ("w4a8", torch.bfloat16, 2, False, True, ("nvfp4_w4a8_gemv", None)),
         # Without native FP4, decode auto times W4A16 against W4A8.
         ("auto", torch.bfloat16, 1, False, False, ("nvfp4_auto_decode", None)),
@@ -125,7 +130,7 @@ def recorder(name, calls, original=None):
         # Decode-size auto takes the decode kernels through F.linear; forced
         # w4a4 keeps the fused W4A4 kernel.
         ("auto", torch.bfloat16, 1, False, True, ("nvfp4_auto_decode", None)),
-        ("auto", torch.bfloat16, 4, False, True, ("nvfp4_auto_decode", None)),
+        ("auto", torch.bfloat16, 4, False, True, ("nvfp4_small_m_gemm", None)),
         ("auto", torch.bfloat16, 5, False, True, ("nvfp4_auto_gate_up_prefill", None)),
         ("w4a4", torch.bfloat16, 4, False, True, ("nvfp4_w4a4_gate_up", None)),
         (
@@ -155,6 +160,10 @@ def test_gated_linear_routing(mode, dtype, rows, fp32, native, expected, monkeyp
     ):
         for name in names:
             monkeypatch.setattr(module, name, recorder(name, calls))
+    small_m = recorder("nvfp4_small_m_gemm", calls)
+    monkeypatch.setattr(
+        nvfp4_small_m_gemm.NVFP4_SMALL_M_GEMM, "op", lambda bucket: small_m
+    )
     monkeypatch.setattr(nvfp4_dispatch, "_has_native_fp4", lambda: native)
     # The routing is NVIDIA's; w4a8 raises on ROCm.
     monkeypatch.setattr(torch.version, "hip", None)

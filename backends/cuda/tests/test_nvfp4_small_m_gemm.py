@@ -2,13 +2,14 @@
 # All rights reserved.
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
-"""NVFP4 linears for small M (2..16): rows / W4A4 / W4A16 per bucket."""
+"""NVFP4 linears for small M (2..64): rows / W4A4 / W4A16 per bucket."""
 
 from unittest import mock
 
 import pytest
 import torch
 import torch.nn.functional as F
+import triton
 from executorch.backends.cuda.autotune.launch_params import InvalidLaunchParam
 from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
 from executorch.backends.cuda.quantize_op_dispatch._gemm_family_dispatch import (
@@ -77,17 +78,18 @@ def make_pts(kind, n):
     sweep(
         [
             (m, p, d)
-            for m in (2, 3, 4, 5, 8, 13, 16)
+            for m in (2, 3, 4, 5, 8, 13, 16, 33, 64)
             for p in ("unit", "scalar", "row")
             for d in (torch.bfloat16, torch.float16)
         ],
-        # Every global-scale kind and both dtypes on buckets 2, 4 and 8
+        # Every global-scale kind and both dtypes on buckets 2, 4, 8 and 64
         # (test_bucket_op_matches_reference covers bucket 16).
         [
             (2, "unit", torch.bfloat16),
             (3, "row", torch.float16),
             (5, "row", torch.bfloat16),
             (8, "scalar", torch.float16),
+            (64, "scalar", torch.bfloat16),
         ],
     ),
 )
@@ -104,21 +106,124 @@ def test_rows_and_w4a16_match_reference(m, pts_kind, dtype):
     x = (torch.randn(m, k, device="cuda") * 0.0625).to(dtype)
     expected = reference(x, q, s, pts)
     for split in sweep((1, 2, 8), (1, 8)):
-        rows = small_m.launch_rows(bucket, x, q, s, pts, unit, split)
-        w4a16 = small_m.launch_w4a16(x, q, s, pts, split)
-        for name, y in (("rows", rows), ("w4a16", w4a16)):
+        results = [("w4a16", small_m.launch_w4a16(x, q, s, pts, unit, split))]
+        if bucket <= small_m._ROWS_MAX_BUCKET and not native_fp4():
+            results.append(
+                ("rows", small_m.launch_rows(bucket, x, q, s, pts, unit, split))
+            )
+        for name, y in results:
             assert y.shape == (m, n) and y.dtype == x.dtype
             assert relative_error(y, expected) < 1e-2, (name, split)
 
 
-def test_rows_without_native_fp4_matches_native_decode():
-    """The software E2M1 decode feeds the rows kernel the same weights."""
-    n, k, m = 128, 512, 8
+@pytest.mark.parametrize("hip", [None, "6.2"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_w4a16_decode_is_exact(dtype, hip):
+    """Every code byte against every finite scale byte: the byte-permute
+    decode (and ROCm's FP32 decode, run here on NVIDIA) yields E2M1 * E4M3
+    exactly in the activation dtype. An identity input checks exactness; a
+    random one checks the scaled path, where only FP32 accumulation order and
+    output rounding separate it from FP64."""
+    k = 4096
+    q = torch.arange(256, device="cuda", dtype=torch.uint8).repeat(k // 512, 1)
+    q = q.reshape(1, k // 2).repeat(126, 1)
+    s = torch.arange(1, 127, device="cuda", dtype=torch.uint8)[:, None]
+    s = s.repeat(1, k // 16)
+    pts = torch.rand(126, device="cuda") + 0.5
+    x = (torch.randn(16, k, device="cuda") * 0.01).to(dtype)
+    codes = torch.stack((q & 15, q >> 4), -1).reshape(126, -1).long()
+    w = torch.tensor(E2M1, device="cuda", dtype=torch.float64)[codes]
+    w = w * s.view(torch.float8_e4m3fn).double().repeat_interleave(16, 1)
+    expected = (x.double() @ w.T) * pts.double()
+    # Columns 0..511 hold every code byte under every scale row.
+    eye = torch.eye(512, k, device="cuda", dtype=dtype)
+    cfg = small_m._w4a16_permute.configs[0]
+    y = torch.empty((1, 512, 126), device="cuda")
+    grid = (triton.cdiv(512, cfg.kwargs["BM"]) * triton.cdiv(126, cfg.kwargs["BN"]), 1)
+    small_m._w4a16_permute.fn[grid](
+        eye,
+        q,
+        s,
+        torch.ones(1, device="cuda"),
+        y,
+        512,
+        126,
+        k,
+        1,
+        **cfg.kwargs,
+        PERMUTE=hip is None,
+        UNIT_SCALE=True,
+        num_warps=cfg.num_warps,
+        num_stages=cfg.num_stages,
+    )
+    assert torch.equal(y[0], w[:, :512].T.float())
+    for split in (1, 4):
+        with mock.patch.object(torch.version, "hip", hip):
+            y = small_m.launch_w4a16(x, q, s, pts, False, split)
+        error = (y.double() - expected).abs() / expected.abs().amax(1, keepdim=True)
+        assert float(error.max()) < 4e-3, split
+
+
+@pytest.mark.parametrize(
+    "config",
+    sweep(
+        [c for c in small_m._w4a16_permute.configs if c.kwargs["BM"] > 16],
+        [
+            next(c for c in small_m._w4a16_permute.configs if c.kwargs["BM"] == bm)
+            for bm in (32, 64)
+        ],
+    ),
+    ids=str,
+)
+@pytest.mark.parametrize("permute", [True, False])
+def test_w4a16_large_tiles_match_reference(config, permute):
+    """Buckets 32 and 64 may pick any tile, in either decode (ROCm takes the
+    FP32 one); autotuning checks only the pick."""
+    n, k, m = 200, 1040, 33
+    q, s = weight(n, k, seed=2)
+    pts = make_pts("row", n)
+    x = (torch.randn(m, k, device="cuda") * 0.0625).to(torch.bfloat16)
+    expected = reference(x, q, s, pts)
+    for split in (1, 2):
+        y = torch.empty((split, m, n), device="cuda")
+        meta = config.kwargs
+        grid = (triton.cdiv(m, meta["BM"]) * triton.cdiv(n, meta["BN"]), split)
+        small_m._w4a16_permute.fn[grid](
+            x,
+            q,
+            s,
+            pts,
+            y,
+            m,
+            n,
+            k,
+            split,
+            **meta,
+            PERMUTE=permute,
+            ROW_PTS=True,
+            num_warps=config.num_warps,
+            num_stages=config.num_stages,
+        )
+        assert relative_error(y.sum(0), expected) < 1e-2, split
+
+
+def test_rows_limited_to_small_buckets():
+    q, s = weight(64, 256)
+    x = torch.randn(8, 256, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(InvalidLaunchParam):
+        small_m.launch_rows(8, x, q, s, torch.ones(1, device="cuda"), False, 1)
+
+
+def test_rows_serves_only_gpus_without_native_fp4():
+    n, k, m = 128, 512, 4
     q, s = weight(n, k, seed=1)
     pts = torch.tensor([0.37], device="cuda")
     x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    with mock.patch.object(small_m, "_has_native_fp4_conversion", return_value=True):
+        with pytest.raises(InvalidLaunchParam):
+            small_m.launch_rows(4, x, q, s, pts, False, 1)
     with mock.patch.object(small_m, "_has_native_fp4_conversion", return_value=False):
-        y = small_m.launch_rows(8, x, q, s, pts, False, 1)
+        y = small_m.launch_rows(4, x, q, s, pts, False, 1)
     assert relative_error(y, reference(x, q, s, pts)) < 1e-2
 
 
@@ -164,7 +269,7 @@ def test_bucket_op_matches_reference(m):
     x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
     bucket = bucket_of(x, q, s, pts)
     assert bucket == next(b for b in small_m.SMALL_M_BUCKETS if m <= b)
-    # Outside autotuning the op runs its first candidate: rows, split 1.
+    # Outside autotuning the op runs its first candidate: w4a16, split 1.
     y = small_m.NVFP4_SMALL_M_GEMM.op(bucket)(x, q, s, pts, None, False, False)
     assert relative_error(y, reference(x, q, s, pts)) < 1e-2
 
@@ -179,7 +284,7 @@ def test_bucket_selection():
     x = lambda m, k=256, dtype=torch.bfloat16: torch.empty(  # noqa: E731
         m, k, device="cuda", dtype=dtype
     )
-    assert [bucket_of(x(m), q, s, pts) for m in (2, 3, 4, 5, 8, 9, 16)] == [
+    assert [bucket_of(x(m), q, s, pts) for m in (2, 3, 4, 5, 8, 9, 16, 17, 33, 64)] == [
         2,
         4,
         4,
@@ -187,8 +292,11 @@ def test_bucket_selection():
         8,
         16,
         16,
+        32,
+        64,
+        64,
     ]
-    assert bucket_of(x(17), q, s, pts) is None
+    assert bucket_of(x(65), q, s, pts) is None
     assert bucket_of(x(4, dtype=torch.float32), q, s, pts) is None
     assert bucket_of(x(4, k=128), q, s, pts) is None
 
@@ -211,13 +319,14 @@ def test_bucket_op_autotunes_mode_and_split(weight_only):
     modes = {c // small_m._MODE_STRIDE for c in pick.times_us}
     fp4 = native_fp4() and not weight_only
     ids = small_m._MODE_IDS
-    expected = {ids["rows"], ids["w4a16"]} | ({ids["w4a4"]} if fp4 else set())
+    # rows serves buckets 2 and 4 only.
+    expected = {ids["w4a16"]} | ({ids["w4a4"]} if fp4 else set())
     assert modes == expected
     tolerance = 0.2 if pick.choice // small_m._MODE_STRIDE == ids["w4a4"] else 1e-2
     assert relative_error(y, reference(x, q, s, pts)) < tolerance
 
 
-@pytest.mark.parametrize("m", sweep([1, 2, 8, 16, 17], [1, 8, 17]))
+@pytest.mark.parametrize("m", sweep([1, 2, 8, 16, 17, 64, 65], [1, 8, 17, 65]))
 def test_linear_dispatch_routes_small_m(m, monkeypatch):
     from executorch.backends.cuda.quantize_op_dispatch import nvfp4_dispatch
 
@@ -234,9 +343,10 @@ def test_linear_dispatch_routes_small_m(m, monkeypatch):
 
     with mock.patch.object(small_m.NVFP4_SMALL_M_GEMM, "op", op):
         y = F.linear(x, w)
-    # With native FP4, decode-size M keeps nvfp4_auto_decode.
-    decode = m == 1 or (m <= 4 and nvfp4_dispatch._has_native_fp4())
-    expected = [] if decode or m == 17 else [bucket_of(x, q, s, w.per_tensor_scale)]
+    # With native FP4, M above 16 keeps the prefill kernels.
+    native = nvfp4_dispatch._has_native_fp4()
+    bucketed = 1 < m <= 64 and not (native and m > 16)
+    expected = [bucket_of(x, q, s, w.per_tensor_scale)] if bucketed else []
     assert calls == expected
     # Eager runs each op's first candidate, which keeps BF16 activations.
     assert relative_error(y, reference(x, q, s, w.per_tensor_scale)) < 3e-2
