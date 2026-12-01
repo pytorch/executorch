@@ -345,6 +345,99 @@ TEST_F(MethodTest, SetOutputDataPtrChecksUpperBound) {
       Error::InvalidArgument);
 }
 
+TEST_F(MethodTest, ExecuteFailsWhenNonPlannedOutputDataPtrUnset) {
+  ManagedMemoryManager mmm(kDefaultNonConstMemBytes, kDefaultRuntimeMemBytes);
+  Result<Method> method = programs_["cat"]->load_method("forward", &mmm.get());
+  ASSERT_EQ(method.error(), Error::Ok);
+
+  auto output_meta = method->method_meta().output_tensor_meta(0);
+  ASSERT_EQ(output_meta.error(), Error::Ok);
+  ASSERT_FALSE(output_meta->is_memory_planned());
+
+  float input[4] = {2.f, 2.f, 2.f, 2.f};
+  int32_t sizes[2] = {1, 4};
+  uint8_t dim_order[2] = {0, 1};
+  int32_t strides[2] = {4, 1};
+  executorch::aten::TensorImpl impl(
+      executorch::aten::ScalarType::Float, 2, sizes, input, dim_order, strides);
+  ASSERT_EQ(
+      method->set_input(EValue(executorch::aten::Tensor(&impl)), 0), Error::Ok);
+
+  // Executing without setting the non-planned output buffer must return an
+  // error instead of crashing inside a kernel.
+  EXPECT_EQ(method->execute(), Error::InvalidState);
+  EXPECT_FALSE(method->in_progress());
+
+  // Setting the output buffer afterwards should allow execution to succeed.
+  float output[16] = {};
+  ASSERT_EQ(method->set_output_data_ptr(output, sizeof(output), 0), Error::Ok);
+  ASSERT_EQ(method->execute(), Error::Ok);
+
+  const auto& out_tensor = method->get_output(0).toTensor();
+  ASSERT_EQ(out_tensor.sizes()[0], 2);
+  ASSERT_EQ(out_tensor.sizes()[1], 4);
+  for (size_t i = 0; i < 4; ++i) {
+    EXPECT_FLOAT_EQ(out_tensor.const_data_ptr<float>()[i], 2.f);
+    EXPECT_FLOAT_EQ(out_tensor.const_data_ptr<float>()[4 + i], 1.f);
+  }
+}
+
+TEST_F(MethodTest, StepFailsWhenNonPlannedOutputDataPtrUnset) {
+  ManagedMemoryManager mmm(kDefaultNonConstMemBytes, kDefaultRuntimeMemBytes);
+  Result<Method> method = programs_["cat"]->load_method("forward", &mmm.get());
+  ASSERT_EQ(method.error(), Error::Ok);
+
+  float input[4] = {3.f, 3.f, 3.f, 3.f};
+  int32_t sizes[2] = {1, 4};
+  uint8_t dim_order[2] = {0, 1};
+  int32_t strides[2] = {4, 1};
+  executorch::aten::TensorImpl impl(
+      executorch::aten::ScalarType::Float, 2, sizes, input, dim_order, strides);
+  ASSERT_EQ(
+      method->set_input(EValue(executorch::aten::Tensor(&impl)), 0), Error::Ok);
+
+  EXPECT_EQ(method->step(), Error::InvalidState);
+  EXPECT_FALSE(method->in_progress());
+
+  // Setting the output buffer afterwards should allow step() to run cleanly.
+  float output[16] = {};
+  ASSERT_EQ(method->set_output_data_ptr(output, sizeof(output), 0), Error::Ok);
+  Error err = Error::Ok;
+  while (err != Error::EndOfMethod) {
+    err = method->step();
+    ASSERT_TRUE(err == Error::Ok || err == Error::EndOfMethod);
+  }
+
+  const auto& out_tensor = method->get_output(0).toTensor();
+  ASSERT_EQ(out_tensor.sizes()[0], 2);
+  ASSERT_EQ(out_tensor.sizes()[1], 4);
+  for (size_t i = 0; i < 4; ++i) {
+    EXPECT_FLOAT_EQ(out_tensor.const_data_ptr<float>()[i], 3.f);
+    EXPECT_FLOAT_EQ(out_tensor.const_data_ptr<float>()[4 + i], 1.f);
+  }
+}
+
+TEST_F(MethodTest, SetOutputDataPtrRejectsNullBufferForNonEmptyOutput) {
+  ManagedMemoryManager mmm(kDefaultNonConstMemBytes, kDefaultRuntimeMemBytes);
+  Result<Method> method = programs_["cat"]->load_method("forward", &mmm.get());
+  ASSERT_EQ(method.error(), Error::Ok);
+
+  EXPECT_EQ(
+      method->set_output_data_ptr(nullptr, 16 * sizeof(float), 0),
+      Error::InvalidArgument);
+  EXPECT_EQ(method->get_output(0).toTensor().const_data_ptr(), nullptr);
+
+  float input[4] = {};
+  int32_t sizes[2] = {1, 4};
+  uint8_t dim_order[2] = {0, 1};
+  int32_t strides[2] = {4, 1};
+  executorch::aten::TensorImpl impl(
+      executorch::aten::ScalarType::Float, 2, sizes, input, dim_order, strides);
+  ASSERT_EQ(
+      method->set_input(EValue(executorch::aten::Tensor(&impl)), 0), Error::Ok);
+  EXPECT_EQ(method->execute(), Error::InvalidState);
+}
+
 TEST_F(MethodTest, SetInputRejectsOverflowingSizes) {
   // The "cat" model (ModuleDynamicCatUnallocatedIO) has a 2D input.
   // set_input validates numel/nbytes overflow before resize_tensor.
