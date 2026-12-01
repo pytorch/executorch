@@ -23,13 +23,16 @@ DEFINE_int32(
 DEFINE_bool(
     print_graph_ops,
     false,
-    "Print each built graph's node count per ggml op to stderr.");
+    "Print each built graph's node count per ggml op, each expert matmul's "
+    "experts and tokens, its key extents, its widest input-dependent dim and "
+    "its matmuls of quantized weights to stderr.");
 DEFINE_bool(
     exact_topk_for_testing,
     false,
     "Testing only. Default: topk is one argsort, as in llama.cpp, which leaves "
     "a row holding NaN unordered. Set: NaN ranks above every value as eager "
-    "does, at a NaN key map and a second argsort. Ops: topk.");
+    "does, at a NaN key map and a second argsort. Ops: topk, including the "
+    "softmax router pattern.");
 DEFINE_bool(
     exact_gelu_for_testing,
     false,
@@ -44,6 +47,18 @@ DEFINE_bool(
     "in F16 on CUDA, as in llama.cpp. Set: they accumulate in F32, at 2-3x "
     "prefill and 4x decode GEMM time. Ops: F16 linear, matmul, mm, bmm and "
     "convolution; CUDA only.");
+DEFINE_bool(
+    fold_constants,
+    true,
+    "Default: nodes that read only unquantized constants are computed once, "
+    "at compile, and every call reads their results. False (testing only): "
+    "they are computed on every call.");
+DEFINE_bool(
+    print_memory,
+    false,
+    "Print, after each compile and when the context is destroyed, the "
+    "context's constant and compute buffer bytes and the device's free "
+    "memory to stderr.");
 namespace ptn {
 
 // cppcheck-suppress unusedFunction ; called by the ggml runners
@@ -66,6 +81,8 @@ GgmlEngineOptions ggml_engine_options_from_flags() {
   options.exact_gelu_for_testing = FLAGS_exact_gelu_for_testing;
   options.cuda_f32_accumulation_for_testing =
       FLAGS_cuda_f32_accumulation_for_testing;
+  options.fold_constants = FLAGS_fold_constants;
+  options.print_memory = FLAGS_print_memory;
   return options;
 }
 
