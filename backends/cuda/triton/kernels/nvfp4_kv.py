@@ -225,13 +225,25 @@ def _load_packed_kv_tile_f16(
     BLOCK_N: tl.constexpr,
     D: tl.constexpr,
     ARCH: tl.constexpr,
+    SF_GATHER: tl.constexpr = False,
 ):
-    """Decode a [BLOCK_N, D] FP16 tile of packed rows (row n at ``ptr + n *
-    stride_n``: D/2 code bytes, then D/16 scale bytes)."""
-    lo, hi = _load_kv_tile_f16(
-        ptr, ptr + D // 2, 0, 0, offs_n, n_valid, stride_n, stride_n, BLOCK_N, D, ARCH
+    """The (even, odd) halves of a [BLOCK_N, D] tile of packed rows (row n at
+    ``ptr + n * stride_n``: D/2 code bytes, then D/16 scale bytes), decoded to
+    FP16 as ``_load_kv_tile_f16`` does."""
+    return _load_kv_tile_f16(
+        ptr,
+        ptr + D // 2,
+        0,
+        0,
+        offs_n,
+        n_valid,
+        stride_n,
+        stride_n,
+        BLOCK_N,
+        D,
+        ARCH,
+        SF_GATHER,
     )
-    return tl.reshape(tl.join(lo, hi), (BLOCK_N, D))
 
 
 def nvfp4_kv_packed_dim(head_dim: int) -> int:
