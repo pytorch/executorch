@@ -124,7 +124,7 @@ def test_dequant_rejects_malformed_operands():
         (None, False, 129, "auto", False, True),
         (None, False, 128, "auto", False, False),
         (None, True, 65, "auto", False, False),
-        ("kernel", False, 65, "auto", False, False),
+        ("kernel", False, 129, "auto", False, False),
         ("dequant", True, 5, "w4a16", False, True),
         # Decode, w4a4 and the FP32 prefill policy keep the fused kernels.
         ("dequant", True, 4, "auto", False, False),

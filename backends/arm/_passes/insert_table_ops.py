@@ -406,6 +406,8 @@ class InsertTableOpsPass(ArmPass):
                     graph=graph_module.graph,
                     op_target=exir_ops.backend.tosa.TABLE.default,
                     args=(node.args[0], const_table_node),
+                    from_node=node,
+                    inherit_qparams=True,
                 )
                 table_op_node.meta["val"] = exir_ops.backend.tosa.TABLE.default(
                     node.args[0].meta["val"], const_table_node.meta["val"]
@@ -417,13 +419,12 @@ class InsertTableOpsPass(ArmPass):
                     rescale_node = create_rescale_node(
                         graph=graph_module.graph,
                         args=(table_op_node, output_qparams[0].dtype, [scale], 0, 0),
+                        from_node=node,
                     )
                     output_node = rescale_node
 
                 node.replace_all_uses_with(output_node)
             graph_module.graph.erase_node(node)
-            table_op_node.meta["input_qparams"] = input_qparams
-            table_op_node.meta["output_qparams"] = output_qparams
             modified = True
 
         if modified:

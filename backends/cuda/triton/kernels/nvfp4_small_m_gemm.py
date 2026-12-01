@@ -11,12 +11,11 @@ op (``triton::nvfp4_small_m_gemm_m{M}``) times three kernels and split-K at AOTI
 compile time and keeps the fastest:
 
 - ``rows``: CUDA-core GEMV that decodes each weight tile once and applies it to
-  all M rows (activations stay BF16/FP16). Buckets 2 and 4 only: its
-  ``[M, BN, BK/2]`` product spills registers above that, which made it 4-8x
-  slower than ``w4a16`` at every Muse Glimmer shape on A100 and RTX 5090.
-  Not with native FP4, where it never beat ``w4a16`` by more than the
-  near-tie margin at a Muse Glimmer shape, yet Muse Glimmer exports picked it
-  for the qko projection at 2 and 4 rows (twice the ``w4a16`` time).
+  all M rows (activations stay BF16/FP16). Buckets 2 and 4 only, and only
+  without native FP4: its ``[M, BN, BK/2]`` product spills registers above 4
+  rows (4-8x slower than ``w4a16`` at every Muse Glimmer shape on A100 and
+  RTX 5090), and with native FP4 it never beat ``w4a16`` by more than the
+  near-tie margin at a Muse Glimmer shape, so it is not timed there.
 - ``w4a4``: native FP4 tensor-core GEMM (``dot_scaled``) on a 16-row tile; the
   activation is quantized to NVFP4 per row (K16 E4M3 + a row global scale, or
   the static activation scale when the weight has one).
@@ -41,6 +40,7 @@ import triton
 import triton.language as tl
 
 from executorch.backends.cuda.autotune.launch_params import (
+    _size_hint,
     autotune_launch_param,
     InvalidLaunchParam,
 )
@@ -73,22 +73,9 @@ from torch.library import wrap_triton
 
 SMALL_M_BUCKETS = (2, 4, 8, 16, 32, 64)
 _MODE_STRIDE = 64
-# By activation precision: autotune near-ties pick the smallest candidate.
-_MODE_IDS = {"rows": 0, "w4a16": 1, "w4a4": 2}
-# Register budget of the rows kernel's [MB, BN, BK/2] product.
-_ROWS_MAX_ELEMENTS = 32768
+# By precision: autotune near-ties pick the smallest candidate.
+_MODE_IDS = {"w4a16": 0, "rows": 1, "w4a4": 2}
 _ROWS_MAX_BUCKET = 4
-
-
-def _prune_rows(configs, named_args, **kwargs):
-    values = {**named_args, **kwargs}
-    mb = int(values["MB"])
-    fit = [
-        c
-        for c in configs
-        if mb * c.kwargs["BN"] * (c.kwargs["BK"] // 2) <= _ROWS_MAX_ELEMENTS
-    ]
-    return prune_nvfp4_stages(fit or configs[:1], named_args, **kwargs)
 
 
 @triton.autotune(
@@ -105,7 +92,7 @@ def _prune_rows(configs, named_args, **kwargs):
         for st in (1, 2)
     ],
     key=["M", "N", "K", "SPLIT", "MB", "ROW_PTS", "UNIT_SCALE"],
-    prune_configs_by={"early_config_prune": _prune_rows},
+    prune_configs_by={"early_config_prune": prune_nvfp4_stages},
     do_bench=autotune_do_bench,
 )
 @triton.jit
@@ -234,7 +221,7 @@ def _decode_permute(q, scale):
 
 
 def _prune_w4a16(configs, named_args, **kwargs):
-    rows = max(16, triton.next_power_of_2(int({**named_args, **kwargs}["M"])))
+    rows = max(16, triton.next_power_of_2(_size_hint({**named_args, **kwargs}["M"])))
     fit = [c for c in configs if c.kwargs["BM"] <= rows]
     return prune_nvfp4_stages(fit, named_args, **kwargs)
 
@@ -418,12 +405,10 @@ def launch_w4a4(x, qdata, scale, pts, act_scale, split):
 # Split-K 32 never wins at these shapes; dropping it keeps AOTI compile time sane.
 SMALL_M_SPLITS = tuple(s for s in SPLIT_K_CANDIDATES if s <= 16)
 # "w4a16" split 1 first: the untimed default, legal for every input.
-_DEFAULT = _MODE_IDS["w4a16"] * _MODE_STRIDE + 1
-_CANDIDATES = (_DEFAULT,) + tuple(
+_CANDIDATES = tuple(
     mode * _MODE_STRIDE + split
     for mode in sorted(_MODE_IDS.values())
     for split in SMALL_M_SPLITS
-    if mode * _MODE_STRIDE + split != _DEFAULT
 )
 
 
