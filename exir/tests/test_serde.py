@@ -7,6 +7,7 @@
 # pyre-strict
 
 import io
+import json
 import math
 import operator
 import os
@@ -40,17 +41,36 @@ from executorch.exir.program._program import (
 from executorch.exir.serde.export_serialize import (
     _CURRENT_DESERIALIZER,
     _reconstruct_fake_tensor,
+    canonicalize,
     deserialize_torch_artifact,
     GraphModuleDeserializer,
     serialize_torch_artifact,
+    SerializedArtifact,
     SerializeError,
 )
-from executorch.exir.serde.serialize import deserialize, serialize
+from executorch.exir.serde.schema import (
+    Argument,
+    Graph,
+    NamedArgument,
+    Node,
+    SymExpr,
+    SymExprHint,
+    SymFloat,
+    SymFloatArgument,
+    SymInt,
+    SymIntArgument,
+)
+from executorch.exir.serde.serialize import (
+    deserialize,
+    ExportedProgramSerializer,
+    serialize,
+)
 from torch import nn
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 from torch.export import Dim, export
 from torch.export.exported_program import ExportedProgram as TorchExportedProgram
 from torch.export.graph_signature import InputKind
+from torch.fx.experimental import symbolic_shapes
 from torch.utils import _pytree as pytree
 
 
@@ -607,6 +627,209 @@ class TestSerde(unittest.TestCase):
                     if n.op == "call_function" and n.target is math.floor
                 ]
                 self.assertEqual(len(floor_nodes), 1)
+
+    def test_sym_float_truediv_round_trip(self) -> None:
+        class SymFloorDivSlice(nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x[: math.floor(x.shape[0] / 3)]
+
+        class SymFloatExpressions(nn.Module):
+            def forward(
+                self, x: torch.Tensor
+            ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                a = x + math.floor(x.shape[0] / 3.0)
+                b = x + math.floor(-x.shape[0] / 3)
+                c = x + (x.shape[0] / 3)
+                return a, b, c
+
+        batch_dim = Dim("batch", min=6, max=20)
+        example_input = torch.randn(8, 4)
+
+        slice_aten = export(
+            SymFloorDivSlice(),
+            (example_input,),
+            dynamic_shapes={"x": {0: batch_dim}},
+        )
+        slice_edge = to_edge(slice_aten)
+
+        # Verify canonicalize handles SymFloat values and arguments.
+        serialized_slice = (
+            ExportedProgramSerializer().serialize(slice_aten).exported_program
+        )
+        canonicalized = canonicalize(serialized_slice)
+        self.assertEqual(len(canonicalized.graph_module.graph.sym_float_values), 1)
+
+        slice_aten_loaded = deserialize(serialize(slice_aten))
+        slice_edge_loaded = deserialize(serialize(slice_edge.exported_program()))
+        buffer = io.BytesIO()
+        exir.save(slice_edge.exported_program(), buffer)
+        buffer.seek(0)
+        slice_edge_from_zip = exir.load(buffer)
+
+        for orig_ep, loaded_ep in (
+            (slice_aten, slice_aten_loaded),
+            (slice_edge.exported_program(), slice_edge_loaded),
+            (slice_edge.exported_program(), slice_edge_from_zip),
+        ):
+            self.check_ep(
+                orig_ep,
+                loaded_ep,
+                (example_input,),
+                compare_closeness=True,
+            )
+            out8 = loaded_ep.module()(example_input)
+            self.assertEqual(out8.shape, (2, 4))
+            self.assertTrue(torch.equal(out8, example_input[:2]))
+            for n in (6, 9, 14, 20):
+                self.check_ep(orig_ep, loaded_ep, (torch.randn(n, 4),))
+            truediv_nodes = [
+                node
+                for node in loaded_ep.graph.nodes
+                if node.op == "call_function" and node.target is operator.truediv
+            ]
+            self.assertEqual(len(truediv_nodes), 1)
+            self.assertIsInstance(truediv_nodes[0].meta["val"], torch.SymFloat)
+
+        # Lowered ExecuTorch program (executorch_prim.truediv.Scalar -> SymFloat)
+        # also round-trips cleanly. Lower after serializing slice_edge since
+        # to_executorch() mutates the edge program in place.
+        slice_et = slice_edge.to_executorch().exported_program()
+        slice_et_loaded = deserialize(serialize(slice_et))
+        prim_truediv_nodes = [
+            node
+            for node in slice_et_loaded.graph.nodes
+            if node.op == "call_function"
+            and "executorch_prim.truediv" in str(node.target)
+        ]
+        self.assertEqual(len(prim_truediv_nodes), 1)
+        self.assertIsInstance(prim_truediv_nodes[0].meta["val"], torch.SymFloat)
+
+        # Float denominator (ToFloat + FloatTrueDiv), unary negation,
+        # and direct SymFloat consumer.
+        expr_aten = export(
+            SymFloatExpressions(),
+            (example_input,),
+            dynamic_shapes={"x": {0: batch_dim}},
+        )
+        expr_edge = to_edge(expr_aten)
+        for orig_ep in (expr_aten, expr_edge.exported_program()):
+            loaded_ep = deserialize(serialize(orig_ep))
+            self.check_ep(orig_ep, loaded_ep, (example_input,), compare_closeness=True)
+            for n in (6, 11, 20):
+                self.check_ep(orig_ep, loaded_ep, (torch.randn(n, 4),))
+
+    def test_deserialize_sym_float_bare_symbol_preserves_hint_and_assumptions(
+        self,
+    ) -> None:
+        graph = Graph(
+            inputs=[
+                Argument.create(as_sym_float=SymFloatArgument.create(as_name="f0"))
+            ],
+            outputs=[Argument.create(as_sym_int=SymIntArgument.create(as_name="fl"))],
+            nodes=[
+                Node(
+                    name="fl",
+                    target="math.floor",
+                    inputs=[
+                        NamedArgument(
+                            name="x",
+                            arg=Argument.create(
+                                as_sym_float=SymFloatArgument.create(as_name="f0")
+                            ),
+                        )
+                    ],
+                    outputs=[
+                        Argument.create(as_sym_int=SymIntArgument.create(as_name="fl"))
+                    ],
+                    metadata={},
+                )
+            ],
+            tensor_values={},
+            sym_int_values={
+                "fl": SymInt.create(
+                    as_expr=SymExpr(
+                        expr_str="FloorToInt(f0)",
+                        hint=SymExprHint.create(as_int=2),
+                    )
+                )
+            },
+            sym_float_values={
+                "f0": SymFloat.create(
+                    as_expr=SymExpr(
+                        expr_str="f0",
+                        hint=SymExprHint.create(as_float=2.5),
+                    )
+                ),
+                "f_inf": SymFloat.create(
+                    as_expr=SymExpr(
+                        expr_str="f_inf",
+                        hint=SymExprHint.create(as_float=float("inf")),
+                    )
+                ),
+                "f_nan": SymFloat.create(
+                    as_expr=SymExpr(
+                        expr_str="f_nan",
+                        hint=SymExprHint.create(as_float=float("nan")),
+                    )
+                ),
+            },
+            sym_bool_values={},
+        )
+        deserializer = GraphModuleDeserializer()
+        deserializer.shape_env = symbolic_shapes.ShapeEnv(assume_static_by_default=True)
+        deserializer.symbol_name_to_symbol = {}
+        deserializer.symbol_name_to_range = {}
+        deserializer.deserialize_graph(graph)
+
+        f0_meta = deserializer.serialized_name_to_meta["f0"]
+        fl_meta = deserializer.serialized_name_to_meta["fl"]
+        f_inf_meta = deserializer.serialized_name_to_meta["f_inf"]
+        f_nan_meta = deserializer.serialized_name_to_meta["f_nan"]
+        assert isinstance(f0_meta, torch.SymFloat)
+        assert isinstance(fl_meta, torch.SymInt)
+        assert isinstance(f_inf_meta, torch.SymFloat)
+        assert isinstance(f_nan_meta, torch.SymFloat)
+
+        f0_sym = f0_meta.node.expr
+        self.assertTrue(f0_sym.is_real)
+        self.assertIsNone(f0_sym.is_integer)
+        self.assertEqual(f0_meta.node.hint, 2.5)
+        var_to_val = (
+            deserializer.shape_env.backed_var_to_val
+            if hasattr(deserializer.shape_env, "backed_var_to_val")
+            else deserializer.shape_env.var_to_val
+        )
+        self.assertEqual(float(var_to_val[f0_sym]), 2.5)
+        self.assertEqual(str(fl_meta.node.expr), "FloorToInt(f0)")
+        self.assertTrue(math.isinf(f_inf_meta.node.hint))
+        self.assertTrue(math.isnan(f_nan_meta.node.hint))
+
+    def test_deserialize_legacy_schema_without_sym_float_values(self) -> None:
+        class LegacySymFloor(nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x + math.floor(x.shape[0])
+
+        inputs = (torch.randn(4, 3),)
+        program = to_edge(
+            export(
+                LegacySymFloor(),
+                inputs,
+                dynamic_shapes={"x": {0: Dim("batch", min=2, max=10)}},
+            )
+        ).exported_program()
+        artifact = serialize(program)
+        payload = json.loads(artifact.exported_program.decode("utf-8"))
+        payload["schema_version"] = {"major": 5, "minor": 6}
+        payload["graph_module"]["graph"].pop("sym_float_values", None)
+        legacy_artifact = SerializedArtifact(
+            json.dumps(payload).encode("utf-8"),
+            artifact.state_dict,
+            artifact.constants,
+            artifact.example_inputs,
+        )
+        loaded = deserialize(legacy_artifact)
+        self.check_ep(program, loaded, inputs, compare_closeness=True)
+        self.check_ep(program, loaded, (torch.randn(7, 3),))
 
 
 class TestFakeTensorArtifacts(unittest.TestCase):

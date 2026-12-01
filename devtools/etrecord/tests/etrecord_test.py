@@ -9,6 +9,7 @@
 import copy
 import json
 import math
+import operator
 import tempfile
 import unittest
 from typing import List
@@ -2141,3 +2142,106 @@ class TestETRecord(unittest.TestCase):
             for n in (2, 4, 7):
                 inp = torch.randn(n, 3)
                 self.assertTrue(torch.allclose(program.module()(inp), model(inp)))
+
+    def _check_graph_nodes_without_arg_split(self, graph_a, graph_b):
+        """Compare graph nodes/metadata without enforcing positional vs kwarg split."""
+        self.assertEqual(len(graph_a.graph.nodes), len(graph_b.graph.nodes))
+        for node_a, node_b in zip(
+            graph_a.graph.nodes, graph_b.graph.nodes, strict=True
+        ):
+            self.assertEqual(node_a.target, node_b.target)
+            self.assertEqual(node_a.op, node_b.op)
+            self.assertEqual(node_a.type, node_b.type)
+            if node_a.op != "output":
+                self.assertEqual(node_a.name, node_b.name)
+            if node_a.op not in {"placeholder", "output"}:
+                self.assertEqual(
+                    node_a.meta.get("debug_handle"), node_b.meta.get("debug_handle")
+                )
+                from_node_a = node_a.meta.get("from_node")
+                from_node_b = node_b.meta.get("from_node")
+                if from_node_a is None:
+                    self.assertIsNone(from_node_b)
+                else:
+                    self.assertIsNotNone(from_node_b)
+                    for source_a, source_b in zip(
+                        from_node_a, from_node_b, strict=True
+                    ):
+                        self.assertEqual(source_a.to_dict(), source_b.to_dict())
+
+    def test_etrecord_round_trip_sym_floor_truediv_slice(self):
+        class SymFloorDivSliceModel(torch.nn.Module):
+            def forward(self, x):
+                return x[: math.floor(x.shape[0] / 3)]
+
+        model = SymFloorDivSliceModel().eval()
+        example_input = torch.randn(8, 4)
+        batch_dim = Dim("batch", min=6, max=20)
+        aten_dialect = export(
+            model,
+            (example_input,),
+            dynamic_shapes={"x": {0: batch_dim}},
+        )
+        edge_program = to_edge(aten_dialect, generate_etrecord=True)
+        expected_edge_graph = copy.deepcopy(
+            edge_program.exported_program().graph_module
+        )
+        et_program = edge_program.to_executorch()
+
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            etrecord_path = tmpdirname + "/etrecord_sym_floor_truediv.bin"
+            et_program.get_etrecord().save(etrecord_path)
+            parsed_etrecord = parse_etrecord(etrecord_path)
+
+        self.assertIsNotNone(parsed_etrecord.exported_program)
+        self.assertIsNotNone(parsed_etrecord.edge_dialect_program)
+        self._check_graph_nodes_without_arg_split(
+            parsed_etrecord.exported_program, aten_dialect.graph_module
+        )
+        self._check_graph_nodes_without_arg_split(
+            parsed_etrecord.edge_dialect_program, expected_edge_graph
+        )
+
+        expected_truediv_node = next(
+            node
+            for node in aten_dialect.graph.nodes
+            if node.op == "call_function" and node.target is operator.truediv
+        )
+        expected_floor_node = next(
+            node
+            for node in aten_dialect.graph.nodes
+            if node.op == "call_function" and node.target is math.floor
+        )
+        for program in (
+            parsed_etrecord.exported_program,
+            parsed_etrecord.edge_dialect_program,
+        ):
+            truediv_nodes = [
+                node
+                for node in program.graph.nodes
+                if node.op == "call_function" and node.target is operator.truediv
+            ]
+            self.assertEqual(len(truediv_nodes), 1)
+            self.assertIsInstance(truediv_nodes[0].meta["val"], torch.SymFloat)
+            self.assertIs(
+                type(truediv_nodes[0].meta["val"].node.expr),
+                type(expected_truediv_node.meta["val"].node.expr),
+            )
+            floor_nodes = [
+                node
+                for node in program.graph.nodes
+                if node.op == "call_function" and node.target is math.floor
+            ]
+            self.assertEqual(len(floor_nodes), 1)
+            self.assertIsInstance(floor_nodes[0].meta["val"], torch.SymInt)
+            self.assertIs(
+                type(floor_nodes[0].meta["val"].node.expr),
+                type(expected_floor_node.meta["val"].node.expr),
+            )
+            inp8 = torch.randn(8, 4)
+            out8 = program.module()(inp8)
+            self.assertEqual(out8.shape, (2, 4))
+            self.assertTrue(torch.equal(out8, inp8[:2]))
+            for n in (6, 9, 14, 20):
+                inp = torch.randn(n, 4)
+                self.assertTrue(torch.equal(program.module()(inp), model(inp)))
