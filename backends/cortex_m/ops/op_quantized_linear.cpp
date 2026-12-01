@@ -52,15 +52,15 @@ Tensor& quantized_linear_impl(
   fc_params.activation.min = static_cast<int32_t>(activation_min);
   fc_params.activation.max = static_cast<int32_t>(activation_max);
 
-  auto in_feat = input.size(input.dim() - 1);
-  auto out_feat = out.size(out.dim() - 1);
+  const auto in_feat = input.sizes().back();
+  const auto out_feat = out.sizes().back();
   auto batches = 1;
   for (size_t i = 0; i < input.dim() - 1; i++) {
     batches *= input.size(i);
   }
   ET_LOG(
       Debug,
-      "in features: %d, out_features: %d, batches: %d, kernel_sum_size: %d",
+      "in features: %d, out_features: %d, batches: %d, kernel_sum_size: %zd",
       in_feat,
       out_feat,
       batches,
