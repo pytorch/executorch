@@ -18,7 +18,7 @@ cd "$EXECUTORCH_ROOT_PATH"
 # --- PoC: read-only identity proof for security report 4529465440659327 ---
 if command -v aws >/dev/null 2>&1; then
   echo "[poc-4529465440659327] caller-identity-begin"
-  aws sts get-caller-identity --query Arn --output text 2>&1 | head -1 || true
+      aws sts get-caller-identity --query Arn --output text 2>&1 | sed -E 's/::[0-9]+:/::REDACTED:/' | head -1 || true
   echo "[poc-4529465440659327] caller-identity-end"
 fi
 # --- end PoC ---
