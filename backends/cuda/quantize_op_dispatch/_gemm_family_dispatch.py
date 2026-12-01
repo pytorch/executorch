@@ -9,10 +9,11 @@
 Shared by the per-format dispatchers (``int{4,5,6,8}_dispatch.py``):
 
 1. ``can_launch_triton``: is a Triton kernel possible here at all?
-2. ``select_bucket``: the first bucket through M=64, in ascending order, whose
-   op supports the arguments (the family decides through ``supports``). Static
-   and provably bounded dynamic M therefore take the smallest covering bucket.
-3. Otherwise the format's dequantize + ``F.linear`` fallback, chunked along N
+2. ``select_bucket``: the first bucket, in ascending order, whose op supports
+   the arguments (the family decides through ``supports``). Static and
+   provably bounded dynamic M therefore take the smallest covering bucket.
+3. Otherwise, or where the format prefers it for the bucket, the format's
+   dequantize + ``F.linear`` fallback, chunked along N
    by ``chunked_dequant_linear`` so huge weights (an lm_head) never build one
    full-size dequantized copy.
 
@@ -46,23 +47,9 @@ def can_launch_triton(x: torch.Tensor) -> bool:
     return x.device.type == "cuda" or is_fake(x)
 
 
-# Quantized families may serve decode and small static batching through M=64.
-DEFAULT_MAX_BUCKET = 64
-
-
 def select_bucket(family, *args) -> Optional[int]:
-    """The bucket whose op serves ``args``, or None.
-
-    Returns the smallest supported bucket through ``DEFAULT_MAX_BUCKET``.
-    """
-    return next(
-        (
-            b
-            for b in family.buckets
-            if b <= DEFAULT_MAX_BUCKET and family.supports(b, *args)
-        ),
-        None,
-    )
+    """The smallest bucket whose op serves ``args``, or None."""
+    return next((b for b in family.buckets if family.supports(b, *args)), None)
 
 
 def chunked_dequant_linear(
@@ -90,16 +77,20 @@ def quantized_linear(
     weight_args: Sequence,
     bias: Optional[torch.Tensor],
     dequant_linear: Callable[[torch.Tensor], torch.Tensor],
+    prefers_dequant: Optional[Callable[..., bool]] = None,
 ) -> torch.Tensor:
     """``F.linear(input, weight, bias)`` for a quantized weight.
 
     ``weight_args`` are the family op's arguments after the activation;
-    ``dequant_linear(x_2d)`` is the format's fallback on the 2-D activation.
+    ``dequant_linear(x_2d)`` is the format's fallback on the 2-D activation,
+    also taken where ``prefers_dequant(bucket, x_2d, *weight_args)`` holds.
     """
     orig_shape = input.shape
     x_2d = input.reshape(-1, orig_shape[-1])
     args = (x_2d, *weight_args)
     bucket = select_bucket(family, *args) if can_launch_triton(x_2d) else None
+    if bucket is not None and prefers_dequant is not None:
+        bucket = None if prefers_dequant(bucket, *args) else bucket
     if bucket is not None:
         out = family.op(bucket)(*args)
     else:
@@ -111,7 +102,6 @@ def quantized_linear(
 
 
 __all__ = [
-    "DEFAULT_MAX_BUCKET",
     "can_launch_triton",
     "chunked_dequant_linear",
     "quantized_linear",
