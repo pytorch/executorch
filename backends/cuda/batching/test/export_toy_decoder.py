@@ -18,6 +18,12 @@ CudaExecutor drives, lowered in the cell layout:
 - ``device_sampling/``: dense's methods with their logits kept on the device,
   plus the ``sample`` and ``sample_argmax`` device samplers
   (extension/llm/batching/sampler.py).
+- ``dynamic_from_min/``: device_sampling's methods, but forward_others over
+  [5, 32] tokens as Muse Glimmer exports it, publishing that minimum
+  (get_forward_others_min_tokens), so it may serve the steps of left out
+  static methods; its selector holds [5, 6] rows, narrower than its width,
+  and its samplers at most two rows, so a step's rows are sampled in several
+  calls.
 - ``mg_widths/``: Muse Glimmer's method set: forward_{1,2,4,...,64}, and
   forward_others from 64 tokens selecting at least five rows, over longer
   prompts, so steps of every width up to 65 can be formed.
@@ -191,13 +197,25 @@ def _greedy(model: ToyDecoder, prompt, new_tokens: int = NEW_TOKENS) -> list:
 
 
 ARTIFACTS = {
-    "dense": {"static": (1, 2, 4, 8), "min_rows": 1},
-    "sparse": {"static": (1, 4), "min_rows": 5},
-    "device_sampling": {"static": (1, 2, 4, 8), "min_rows": 1, "device_sampling": True},
+    "dense": {"static_widths": (1, 2, 4, 8), "min_rows": 1},
+    "sparse": {"static_widths": (1, 4), "min_rows": 5},
+    "device_sampling": {
+        "static_widths": (1, 2, 4, 8),
+        "min_rows": 1,
+        "device_sampling": True,
+    },
+    "dynamic_from_min": {
+        "static_widths": (1, 2, 4, 8),
+        "min_rows": 5,
+        "max_rows": 6,
+        "min_width": 5,
+        "device_sampling": True,
+        "sample_rows": 2,
+    },
     # Each prompt plus its continuation fits MAX_CONTEXT; together they hold
     # far more than the widest static step.
     "mg_widths": {
-        "static": (1, 2, 4, 8, 16, 32, 64),
+        "static_widths": (1, 2, 4, 8, 16, 32, 64),
         "min_rows": 5,
         "max_step": 96,
         "max_cells": 1024,
@@ -207,7 +225,12 @@ ARTIFACTS = {
             for i, n in enumerate((1, 3, 7, 12, 20, 28, 40, 50))
         ),
     },
-    "nvfp4": {"static": (1, 4), "min_rows": 1, "kv_dtype": "nvfp4", "head_dim": 32},
+    "nvfp4": {
+        "static_widths": (1, 4),
+        "min_rows": 1,
+        "kv_dtype": "nvfp4",
+        "head_dim": 32,
+    },
 }
 
 
@@ -215,11 +238,14 @@ def export(
     output_dir: str,
     static_widths,
     min_rows: int,
+    max_rows: int | None = None,
     device_sampling: bool = False,
     max_step: int = MAX_STEP,
     max_cells: int = MAX_CELLS,
     prompts=PROMPTS,
     new_tokens: int = NEW_TOKENS,
+    min_width: int | None = None,
+    sample_rows: int = 8,
     kv_dtype: str = "bf16",
     head_dim: int = HEAD_DIM,
 ) -> None:
@@ -272,8 +298,8 @@ def export(
         )
 
     widest_static = max(static_widths)
-    width = Dim("width", min=widest_static, max=max_step)
-    rows = Dim("rows", min=min_rows, max=max_step)
+    width = Dim("width", min=min_width or widest_static, max=max_step)
+    rows = Dim("rows", min=min_rows, max=max_rows or max_step)
     programs = {}
     with torch.no_grad():
         for n in static_widths:
@@ -282,22 +308,22 @@ def export(
             )
         programs["forward_others"] = torch.export.export(
             model,
-            inputs(max_step),
+            inputs(max_step)[:2] + (torch.zeros(max_rows or max_step, **long),),
             dynamic_shapes=({1: width}, {0: width}, {0: rows}),
             strict=True,
         )
     forward_methods = list(programs)
     if device_sampling:
-        sample_rows = Dim("sample_rows", min=1, max=8)
-        logits = torch.zeros(8, VOCAB)
+        rows_dim = Dim("sample_rows", min=1, max=sample_rows)
+        logits = torch.zeros(sample_rows, VOCAB)
         programs["sample"] = torch.export.export(
             BatchSampler(),
-            (logits, torch.zeros(8, NUM_PARAMS)),
-            dynamic_shapes=({0: sample_rows}, {0: sample_rows}),
+            (logits, torch.zeros(sample_rows, NUM_PARAMS)),
+            dynamic_shapes=({0: rows_dim}, {0: rows_dim}),
             strict=True,
         )
         programs["sample_argmax"] = torch.export.export(
-            BatchArgmax(), (logits,), dynamic_shapes=({0: sample_rows},), strict=True
+            BatchArgmax(), (logits,), dynamic_shapes=({0: rows_dim},), strict=True
         )
 
     def partitioner(name: str) -> CudaPartitioner:
@@ -330,6 +356,8 @@ def export(
     }
     if min_rows > 1:
         constant_methods["get_min_prefill_chunk"] = min_rows
+    if min_width is not None:
+        constant_methods["get_forward_others_min_tokens"] = min_width
     # With device sampling the forwards' logits stay on the device, planned in
     # device memory, and the samplers take them there.
     device = {
@@ -374,18 +402,7 @@ def main() -> None:
     parser.add_argument("--output-dir", required=True)
     output_dir = parser.parse_args().output_dir
     for name, artifact in ARTIFACTS.items():
-        export(
-            os.path.join(output_dir, name),
-            artifact["static"],
-            artifact["min_rows"],
-            artifact.get("device_sampling", False),
-            artifact.get("max_step", MAX_STEP),
-            artifact.get("max_cells", MAX_CELLS),
-            artifact.get("prompts", PROMPTS),
-            artifact.get("new_tokens", NEW_TOKENS),
-            artifact.get("kv_dtype", "bf16"),
-            artifact.get("head_dim", HEAD_DIM),
-        )
+        export(os.path.join(output_dir, name), **artifact)
 
 
 if __name__ == "__main__":
