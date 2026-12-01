@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess  # nosec B404 - invoked only for trusted toolchain binaries
 import sys
+import sysconfig
 import tempfile
 from collections.abc import Iterable
 from pathlib import Path
@@ -41,7 +42,7 @@ from executorch.exir import ExecutorchProgramManager, ExportedProgram
 from executorch.exir.lowered_backend_module import LoweredBackendModule
 from torch.fx.node import Node
 from torch.overrides import TorchFunctionMode
-from tosa.TosaGraph import TosaGraph  # type: ignore[import-not-found, import-untyped]
+from tosa.TosaGraph import TosaGraph  # type: ignore[import-untyped]
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +79,16 @@ def _get_qdq_memory_format_ops() -> tuple[object, ...]:
 
 
 _QDQ_MEMORY_FORMAT_OPS = _get_qdq_memory_format_ops()
+_QDQ_MEMORY_FORMAT_OP_NAMES = frozenset(
+    f"quantized_decomposed.{op_name}.{overload_name}"
+    for op_name, overload_names in _QDQ_TORCH_OVERLOADS
+    for overload_name in overload_names + dict(_QDQ_BACKWARD_COMPAT_OVERLOADS)[op_name]
+)
+
+
+def _is_qdq_memory_format_op(func: object) -> bool:
+    return func in _QDQ_MEMORY_FORMAT_OPS or str(func) in _QDQ_MEMORY_FORMAT_OP_NAMES
+
 
 # Copied from PyTorch.
 # From torch/testing/_internal/common_utils.py:torch_to_numpy_dtype_dict
@@ -114,6 +125,8 @@ INFER_SHAPES_PATH = "infer_shapes"
 VULKAN_VALIDATION_LAYER = "VK_LAYER_KHRONOS_validation"
 VULKAN_VALIDATION_ENV = "EXECUTORCH_VGF_VULKAN_VALIDATION"
 VULKAN_VALIDATION_MESSAGE_FILTER_ENV = "VK_LAYER_MESSAGE_ID_FILTER"
+VULKAN_VALIDATION_OBJECT_LIFETIME_ENV = "VK_LAYER_OBJECT_LIFETIME"
+VULKAN_VALIDATION_CORE_ENV = "VK_LAYER_VALIDATE_CORE"
 
 # Temporary VKML workaround: BF16 shaders execute, but VKML currently
 # does not advertise VK_KHR_shader_bfloat16/shaderBFloat16Type.
@@ -131,6 +144,22 @@ KNOWN_VKML_VALIDATION_VUIDS = (
     "VUID-VkComputePipelineCreateInfo-layout-07988",
     "VUID-vkCmdDispatch-None-08114",
 )
+
+
+def _find_infer_shapes_binary() -> str:
+    if path := shutil.which(INFER_SHAPES_PATH):
+        return path
+
+    purelib_path = sysconfig.get_path("purelib")
+    if purelib_path is not None:
+        package_bin = Path(purelib_path) / "bin"
+        if package_binary := shutil.which(INFER_SHAPES_PATH, path=str(package_bin)):
+            return package_binary
+
+    raise FileNotFoundError(
+        "Could not find infer_shapes. Install tosa-tools and ensure its binary is "
+        "on PATH or in the active Python environment site-packages/bin."
+    )
 
 
 class QuantizationParams:
@@ -298,8 +327,14 @@ def numpy_to_torch_tensor(array: np.ndarray, output_node: Node) -> torch.Tensor:
         return all(isinstance(dim, numbers.Integral) for dim in shape_like)
 
     def to_torch_tensor() -> torch.Tensor:
-        if output_tensor.dtype == torch.bfloat16 or array.dtype.type is np.void:
-            return torch.frombuffer(array, dtype=output_tensor.dtype)
+        if (
+            output_tensor.dtype
+            in (torch.bfloat16, torch.float8_e4m3fn, torch.float8_e5m2)
+            or array.dtype.type is np.void
+        ):
+            return torch.frombuffer(array, dtype=output_tensor.dtype).reshape(
+                array.shape
+            )
         return torch.from_numpy(array)
 
     if dim_order == NHWC_ORDER:
@@ -359,6 +394,9 @@ class TosaReferenceModelDispatch(TorchFunctionMode):
         self._generate_shape_inference_json(
             tosa_buffer, tosa_sym_int_model, test_case_file, input_names, inputs
         )
+        if infer_shapes_path == INFER_SHAPES_PATH:
+            infer_shapes_path = _find_infer_shapes_binary()
+
         subprocess.run(
             [
                 infer_shapes_path,
@@ -412,8 +450,7 @@ class TosaReferenceModelDispatch(TorchFunctionMode):
 
         # This is a hack since Q/DQ ops does not handle channels last input correctly: the simplest and most robust
         # workaround is to simply run them in channels first format and then convert back to channels last.
-        if func in _QDQ_MEMORY_FORMAT_OPS:
-
+        if _is_qdq_memory_format_op(func):
             input_dim_order = args[0].dim_order()
             if input_dim_order in (NHWC_ORDER, NNHWC_ORDER):
                 args = [args[0].to(memory_format=torch.contiguous_format), *args[1:]]
@@ -862,6 +899,11 @@ def _enable_vulkan_validation(env: dict[str, str]) -> dict[str, str]:
         "stdout",
     )
 
+    # Keep VGF's lifetime-validation contract explicit rather than relying on
+    # the current Validation Layer defaults.
+    env[VULKAN_VALIDATION_OBJECT_LIFETIME_ENV] = "1"
+    env[VULKAN_VALIDATION_CORE_ENV] = "1"
+
     logger.info(
         "Vulkan validation enabled for VKML runtime: %s",
         env["VK_INSTANCE_LAYERS"],
@@ -1278,7 +1320,7 @@ def run_tosa_graph(
     inputs_np = [torch_tensor_to_numpy(input_tensor) for input_tensor in inputs]
 
     if isinstance(tosa_version, Tosa_1_00):
-        import tosa_reference_model as reference_model  # type: ignore[import-not-found, import-untyped]
+        import tosa_reference_model as reference_model  # type: ignore[import-untyped]
 
         debug_mode = "ALL" if logger.getEffectiveLevel() <= logging.DEBUG else None
         outputs_np, status = reference_model.run(

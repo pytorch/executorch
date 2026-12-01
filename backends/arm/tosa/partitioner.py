@@ -27,30 +27,27 @@ from executorch.backends.arm._passes.arm_pass_utils import get_first_fake_tensor
 from executorch.backends.arm._passes.convert_expand_copy_to_repeat import (
     calculate_multiples,
 )
-from executorch.backends.arm._passes.decompose_large_stride_maxpool2d_pass import (
-    can_decompose_large_stride_maxpool2d,
-)
-from executorch.backends.arm._passes.decompose_roll_pass import can_decompose_roll
-from executorch.backends.arm._passes.decompose_unsupported_bilinear_resize_pass import (
-    is_exact_tosa_boundary_bilinear_downscale,
+from executorch.backends.arm._passes.decompose_topk_pass import (
+    is_topk_indices_getitem,
+    is_topk_indices_int32_cast,
+    TOPK_OPS,
 )
 from executorch.backends.arm._passes.prepare_gather_indices_pass import (
     is_safe_int32_to_int64_gather_boundary,
 )
 from executorch.backends.arm.common.arm_compile_spec import ArmCompileSpec
 from executorch.backends.arm.common.type import ensure_type
-from executorch.backends.arm.constants import DQ_OPS, MAX_RANK, Q_OPS
+from executorch.backends.arm.constants import DQ_OPS, Q_OPS
+from executorch.backends.arm.operator_support.roll_support import (
+    is_decomposable_roll_node,
+)
 from executorch.backends.arm.operator_support.tosa_supported_operators import (
     CheckResolvedTensorShapes,
-    is_quantized,
     tosa_support_factory,
 )
 from executorch.backends.arm.tosa.backend import TOSABackend
 from executorch.backends.arm.tosa.compile_spec import TosaCompileSpec
-from executorch.backends.arm.tosa.specification import (
-    TosaLoweringContext,
-    TosaSpecification,
-)
+from executorch.backends.arm.tosa.specification import TosaLoweringContext
 from executorch.exir.backend.partitioner import (
     DelegationSpec,
     Partitioner,
@@ -69,113 +66,34 @@ from torch.fx.passes.operator_support import OperatorSupportBase
 logger = logging.getLogger(__name__)
 
 
-class DecomposableLargeStrideMaxPool2dForU55Supported(OperatorSupportBase):
-    """Accept U55 max-pool nodes that backend preprocessing can legalize.
+def _tag_delegate_owned_buffers(exported_program: ExportedProgram) -> None:
+    """Tag each mutable buffer into the partition that reads and updates it.
 
-    Non-U55 profiles, including U85, use the standard max-pool support path.
-    This positive check is only for the U55 stride > 3 workaround.
-
-    """
-
-    def __init__(self, tosa_spec: TosaSpecification) -> None:
-        self.tosa_spec = tosa_spec
-
-    def is_node_supported(
-        self,
-        submodules: Mapping[str, torch.nn.Module],
-        node: torch.fx.Node,
-    ) -> bool:
-        """Return True when backend preprocessing can legalize the max pool."""
-        del submodules
-        # The with_indices form is accepted because RemoveGetItemPass runs
-        # before backend preprocessing and canonicalizes value-only users to
-        # max_pool2d.default. If indices are used, RemoveGetItemPass rejects
-        # the node, matching the existing MaxPool2dSupported contract.
-        if not self.tosa_spec.is_U55_subset or node.target not in {
-            exir_ops.edge.aten.max_pool2d.default,
-            exir_ops.edge.aten.max_pool2d_with_indices.default,
-        }:
-            return False
-
-        input_shape = get_first_fake_tensor(node.all_input_nodes[0]).shape
-        return can_decompose_large_stride_maxpool2d(
-            node.args[1],
-            node.args[2] if len(node.args) >= 3 and node.args[2] else node.args[1],
-            node.args[3] if len(node.args) >= 4 else (0, 0),
-            node.args[4] if len(node.args) >= 5 else (1, 1),
-            node.args[5] if len(node.args) >= 6 else False,
-            input_shape,
-        )
-
-
-class DecomposableResizeSupported(OperatorSupportBase):
-    """Accept exact boundary bilinear downscales.
-
-    These are decomposed later.
+    The partition takes the buffer only when it holds every reader and the
+    update. A buffer shared with another partition or with ops left outside the
+    delegate is left untagged, so it stays a program buffer passed in and out of
+    the delegate.
 
     """
-
-    def __init__(self, tosa_spec: TosaSpecification) -> None:
-        """Initialize the check with the active TOSA specification."""
-        self.tosa_spec = tosa_spec
-
-    def is_node_supported(
-        self,
-        submodules: Mapping[str, torch.nn.Module],
-        node: torch.fx.Node,
-    ) -> bool:
-        """Return True when the resize matches the decomposable boundary case.
-
-        This keeps the node delegatable so a later pass can rewrite it.
-
-        """
-        del submodules
-        return is_exact_tosa_boundary_bilinear_downscale(node, self.tosa_spec)
-
-
-def _is_decomposable_roll_node(
-    node: torch.fx.Node, tosa_spec: TosaSpecification
-) -> bool:
-    """Return whether backend preprocessing can decompose a roll node."""
-    if node.target not in {
-        torch.ops.aten.roll.default,
-        exir_ops.edge.aten.roll.default,
-    }:
-        return False
-    if (
-        tosa_spec.support_integer()
-        and not tosa_spec.support_float()
-        and not is_quantized(node)
-    ):
-        return False
-    input_node = ensure_type(torch.fx.Node, node.args[0])
-    input_tensor = get_first_fake_tensor(input_node)
-    if not 0 < len(input_tensor.shape) <= MAX_RANK:
-        return False
-    if input_tensor.dtype not in {torch.float16, torch.float32} and not (
-        input_tensor.dtype == torch.bfloat16 and tosa_spec.support_extension("bf16")
-    ):
-        return False
-
-    dims = node.args[2] if len(node.args) > 2 else ()
-    return can_decompose_roll(input_tensor.shape, node.args[1], dims)
-
-
-class DecomposableRollSupported(OperatorSupportBase):
-    """Accept static rolls that backend preprocessing can decompose."""
-
-    def __init__(self, tosa_spec: TosaSpecification) -> None:
-        """Initialize the check with the active TOSA specification."""
-        self.tosa_spec = tosa_spec
-
-    def is_node_supported(
-        self,
-        submodules: Mapping[str, torch.nn.Module],
-        node: torch.fx.Node,
-    ) -> bool:
-        """Return True when backend preprocessing can decompose the roll."""
-        del submodules
-        return _is_decomposable_roll_node(node, self.tosa_spec)
+    signature = exported_program.graph_signature
+    writer_names = {
+        target: name for name, target in signature.buffers_to_mutate.items()
+    }
+    nodes = {node.name: node for node in exported_program.graph.nodes}
+    for node in exported_program.graph.find_nodes(op="placeholder"):
+        target = signature.inputs_to_buffers.get(node.name)
+        if target not in writer_names:
+            continue
+        accesses = [*node.users, nodes[writer_names[target]]]
+        tags = {access.meta.get("delegation_tag") for access in accesses}
+        if len(tags) == 1 and None not in tags:
+            node.meta["delegation_tag"] = tags.pop()
+        elif tags != {None}:
+            logger.warning(
+                f"Mutable buffer {target} is accessed outside a single delegate "
+                "partition, so it stays a program buffer instead of being "
+                "owned by the delegate."
+            )
 
 
 def _is_custom_partition_op(
@@ -357,6 +275,32 @@ def reject_partition(
             )
 
 
+def _has_symbolic_scalar_boundary(nodes: Iterable[torch.fx.Node]) -> bool:
+    """Return whether a symbolic scalar crosses the partition boundary.
+
+    Args:
+        nodes (Iterable[torch.fx.Node]): Nodes in the proposed partition.
+
+    Returns:
+        bool: Whether a symbolic scalar is an input or output of the partition.
+
+    """
+    partition_nodes = set(nodes)
+    symbolic_scalars = (torch.SymInt, torch.SymFloat, torch.SymBool)
+    for node in partition_nodes:
+        if isinstance(node.meta.get("val"), symbolic_scalars) and any(
+            user not in partition_nodes for user in node.users
+        ):
+            return True
+        if any(
+            input_node not in partition_nodes
+            and isinstance(input_node.meta.get("val"), symbolic_scalars)
+            for input_node in node.all_input_nodes
+        ):
+            return True
+    return False
+
+
 def _validate_partition(nodes: set[torch.fx.Node]) -> bool:
     """Check whether a set of nodes can be extracted.
 
@@ -425,6 +369,32 @@ def _find_connected_components(nodes: set[torch.fx.Node]) -> list[set[torch.fx.N
         remaining -= component
         components.append(component)
     return components
+
+
+def _detag_incomplete_topk_chains(nodes: Iterable[torch.fx.Node]) -> set[str]:
+    """Keep TopK, tuple extraction, and index narrowing in one delegate."""
+    affected_tags: set[str] = set()
+    for topk in nodes:
+        if topk.target not in TOPK_OPS:
+            continue
+        chain = {topk, *topk.users}
+        for extraction in topk.users:
+            if is_topk_indices_getitem(extraction):
+                chain.update(
+                    user
+                    for user in extraction.users
+                    if is_topk_indices_int32_cast(user)
+                )
+        tag = topk.meta.get("delegation_tag")
+        if tag is not None and all(
+            node.meta.get("delegation_tag") == tag for node in chain
+        ):
+            continue
+        for node in chain:
+            node_tag = node.meta.pop("delegation_tag", None)
+            if node_tag is not None:
+                affected_tags.add(node_tag)
+    return affected_tags
 
 
 def _detag_mixed_delegate_gather_boundaries(
@@ -539,6 +509,8 @@ class TOSAPartitioner(Partitioner):
     """
 
     compile_spec: ArmCompileSpec
+    # Only backends whose runtime keeps a persistent region can own mutable buffers.
+    delegate_mutable_buffers: bool = False
 
     def __init__(
         self,
@@ -564,7 +536,6 @@ class TOSAPartitioner(Partitioner):
         self.tosa_spec = compile_spec.tosa_spec
         self.additional_checks = additional_checks
         self._requires_resolved_tensor_shapes = False
-        self._decomposable_resize_support = DecomposableResizeSupported(self.tosa_spec)
         self._custom_partition_ops: set[torch._ops.OpOverload] = set()
         self.intermediate_path = compile_spec._get_intermediate_path()
 
@@ -810,7 +781,7 @@ class TOSAPartitioner(Partitioner):
                 surviving = {n for n in partition.nodes if is_partitioned(n, tag)}
                 if surviving and not _validate_partition(surviving):
                     components = _find_connected_components(surviving)
-                    logger.info(
+                    logger.debug(
                         f"Partition {tag} has dependency cycle after Q/DQ "
                         f"de-tagging. Splitting into {len(components)} "
                         f"sub-partition(s)."
@@ -857,6 +828,7 @@ class TOSAPartitioner(Partitioner):
                     if active_tag in tags:
                         tags.remove(active_tag)
         affected_tags = _detag_mixed_delegate_gather_boundaries(module.graph.nodes)
+        affected_tags.update(_detag_incomplete_topk_chains(module.graph.nodes))
         if affected_tags:
             _retag_affected_partitions(
                 module.graph.nodes,
@@ -865,6 +837,20 @@ class TOSAPartitioner(Partitioner):
                 tag_iterator,
                 reporter,
             )
+
+        final_partitions: dict[str, list[torch.fx.Node]] = {}
+        for node in module.graph.nodes:
+            node_tag = node.meta.get("delegation_tag")
+            if node_tag in tags:
+                final_partitions.setdefault(node_tag, []).append(node)
+        for tag, nodes in final_partitions.items():
+            if _has_symbolic_scalar_boundary(nodes):
+                reject_partition(
+                    "Partition has unsupported scalar symbolic inputs or outputs.",
+                    Partition(nodes=nodes),
+                    reporter,
+                )
+                tags.remove(tag)
         return tags
 
     def _create_operator_support(
@@ -887,11 +873,6 @@ class TOSAPartitioner(Partitioner):
             containing_program,
             reporter,
             additional_checks=additional_checks,
-            additional_positive_checks=[
-                self._decomposable_resize_support,
-                DecomposableLargeStrideMaxPool2dForU55Supported(self.tosa_spec),
-                DecomposableRollSupported(self.tosa_spec),
-            ],
             additional_positive_overrides=positive_overrides,
         )
 
@@ -912,7 +893,7 @@ class TOSAPartitioner(Partitioner):
             and a mapping of partition tags to delegation specs.
 
         """
-        logger.info("TOSAPartitioner::partition")
+        logger.debug("TOSAPartitioner::partition")
         logger.info(
             f"Partitioning for {self.delegation_spec.backend_id}: {self.tosa_spec}"
         )
@@ -927,6 +908,9 @@ class TOSAPartitioner(Partitioner):
         partition_tags = {tag: self.delegation_spec for tag in tags}
 
         tag_constant_data(exported_program)
+        if self.delegate_mutable_buffers:
+            _tag_delegate_owned_buffers(exported_program)
+        file_handler = None
         if (
             self.intermediate_path is not None
             and logger.getEffectiveLevel() <= logging.INFO
@@ -937,9 +921,15 @@ class TOSAPartitioner(Partitioner):
                 intermediate_path / "partition_report.txt"
             )
             logger.addHandler(file_handler)
-        logger.info(f"The following nodes were rejected for {self.tosa_spec}:")
-        logger.info("\n" + reporter.get_table_report())
-        logger.info("(Placeholders and outputs are not included in this list)")
+        try:
+            logger.info(f"The following nodes were rejected for {self.tosa_spec}:")
+            logger.info("\n" + reporter.get_table_report())
+            logger.info("(Placeholders and outputs are not included in this list)")
+        finally:
+            if file_handler is not None:
+                logger.removeHandler(file_handler)
+                logger.info("Saved partition report to %s.", file_handler.baseFilename)
+                file_handler.close()
         return PartitionResult(
             tagged_exported_program=exported_program, partition_tags=partition_tags
         )
@@ -970,6 +960,8 @@ class TOSAPartitioner(Partitioner):
             torch.ops.aten.linear.default,
             torch.ops.aten.linspace.default,
             torch.ops.aten.silu.default,
+            torch.ops.aten.mish.default,
+            torch.ops.aten.softplus.default,
             torch.ops.aten.pad.default,
         }
         ops_to_not_decompose_if_fp = {
@@ -1025,13 +1017,22 @@ class TOSAPartitioner(Partitioner):
             """
             if _is_custom_partition_op(self._custom_partition_ops, node.target):
                 return True
+            # BF16 pad must decompose when the selected TOSA spec lacks +bf16.
+            # Otherwise it is left on the CPU as aten.pad, which has no
+            # portable out variant. Decomposition produces constant_pad_nd.
+            if (
+                node.target == torch.ops.aten.pad.default
+                and get_first_fake_tensor(node).dtype == torch.bfloat16
+                and not self.tosa_spec.support_extension("bf16")
+            ):
+                return False
             if (
                 node.target in ops_to_not_decompose
                 and get_first_fake_tensor(node).dtype == torch.float64
             ):
                 return False
             if node.target in ops_to_not_decompose_conditionally:
-                return _is_decomposable_roll_node(node, self.tosa_spec)
+                return is_decomposable_roll_node(node, self.tosa_spec)
             if (
                 self.tosa_spec.support_float()
                 and node.target in ops_to_not_decompose_if_fp

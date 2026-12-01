@@ -57,6 +57,7 @@ from executorch.backends.cadence.aot.typing_stubs import expand
 from executorch.backends.test.graph_builder import GraphBuilder, single_op_builder
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, ProxyValue
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.passes.infra.pass_base import PassResult
 from torch.utils import _pytree as pytree
 
@@ -328,6 +329,33 @@ class TestReplaceOpsPasses(unittest.TestCase):
 
     @expand(
         [
+            ["add", exir_ops.edge.aten.add.Scalar, exir_ops.edge.aten.add.Tensor],
+            ["sub", exir_ops.edge.aten.sub.Scalar, exir_ops.edge.aten.sub.Tensor],
+        ]
+    )
+    @torch.no_grad()
+    def test_replace_scalar_with_tensor_arg_positional_alpha(
+        self,
+        _,
+        scalar_op: torch._ops.OpOverload,
+        tensor_op: torch._ops.OpOverload,
+    ) -> None:
+        x = torch.randn(7, 5)
+        original_gm = single_op_builder(
+            placeholders=(x,),
+            op=scalar_op,
+            args=(x, 1.5, 2),
+        )
+        gm_before = copy.deepcopy(original_gm)
+        p = ReplaceScalarWithTensorArgPass()
+        graph_after_passes = cast(PassResult, p(original_gm)).graph_module
+
+        validate(gm_before, graph_after_passes, [x], "ReplaceScalarWithTensorArgPass")
+        self.assertEqual(count_node(graph_after_passes, tensor_op), 1)
+        self.assertEqual(count_node(graph_after_passes, scalar_op), 0)
+
+    @expand(
+        [
             ["3d", (7, 5, 6), 1.23],
             ["2d", (7, 5), 2],
             ["1d", (10,), 42949],
@@ -520,6 +548,8 @@ class TestReplaceOpsPasses(unittest.TestCase):
                 groups,
             ),
         )
+        if not bias_enabled:
+            convolution.node.meta["debug_handle"] = 1234
         builder.output([convolution])
         original_gm = builder.get_graph_module()
 
@@ -550,11 +580,169 @@ class TestReplaceOpsPasses(unittest.TestCase):
             count_node(graph_after_passes, exir_ops.edge.cadence.conv1d.default),
             1,
         )
+        for node in graph_after_passes.graph.nodes:
+            if node.target == exir_ops.edge.cadence.conv1d.default:
+                self.assertIsNotNone(node.args[2])
+                if not bias_enabled:
+                    bias_node = node.args[2]
+                    self.assertIsInstance(bias_node, torch.fx.Node)
+                    self.assertEqual(
+                        exir_ops.edge.aten.full.default,
+                        cast(torch.fx.Node, bias_node).target,
+                    )
+                    self.assertEqual(
+                        1234, cast(torch.fx.Node, bias_node).meta["debug_handle"]
+                    )
+                    self.assertEqual(
+                        (out_channels,),
+                        tuple(cast(torch.fx.Node, bias_node).meta["val"].shape),
+                    )
         self.assertEqual(
             count_node(
                 graph_after_passes, exir_ops.edge.cadence.transposed_convolution.default
             ),
             0,
+        )
+
+    @expand([[2], [3]])
+    @torch.no_grad()
+    def test_replace_aten_multidimensional_conv_materializes_zero_bias(
+        self,
+        spatial_dims: int,
+    ) -> None:
+        in_channels = 4
+        out_channels = 6
+        builder = GraphBuilder()
+        x_tensor = torch.randn(
+            1,
+            in_channels,
+            *([8] * spatial_dims),
+            dtype=torch.float32,
+        )
+        weights_tensor = torch.randn(
+            out_channels,
+            in_channels,
+            *([3] * spatial_dims),
+            dtype=torch.float32,
+        )
+        x = builder.placeholder("x", x_tensor)
+        weights = builder.placeholder("weights", weights_tensor)
+        convolution = builder.call_operator(
+            op=exir_ops.edge.aten.convolution.default,
+            args=(
+                x,
+                weights,
+                None,
+                [1] * spatial_dims,
+                [0] * spatial_dims,
+                [1] * spatial_dims,
+                False,
+                [0] * spatial_dims,
+                1,
+            ),
+        )
+        convolution.node.meta["debug_handle"] = 1234
+        convolution.node.meta["stack_trace"] = "convolution-only provenance"
+        builder.output([convolution])
+        original_gm = builder.get_graph_module()
+        gm_before = copy.deepcopy(original_gm)
+
+        result = cast(
+            PassResult,
+            ReplaceAtenConvolutionWithCadenceConvolutionPass()(original_gm),
+        )
+        self.assertTrue(result.modified)
+        graph_after_passes = result.graph_module
+        validate(
+            gm_before,
+            graph_after_passes,
+            (x_tensor, weights_tensor),
+            "ReplaceAtenConvolutionWithCadenceConvolutionPass",
+        )
+
+        target = (
+            exir_ops.edge.cadence.conv2d.default
+            if spatial_dims == 2
+            else exir_ops.edge.cadence.conv3d.default
+        )
+        replacement = next(
+            node for node in graph_after_passes.graph.nodes if node.target == target
+        )
+        bias_node = replacement.args[2]
+        self.assertIsInstance(bias_node, torch.fx.Node)
+        assert isinstance(bias_node, torch.fx.Node)
+        self.assertEqual(exir_ops.edge.aten.full.default, bias_node.target)
+        self.assertEqual((out_channels,), tuple(bias_node.meta["val"].shape))
+        self.assertEqual(1234, bias_node.meta["debug_handle"])
+        self.assertNotIn("stack_trace", bias_node.meta)
+
+    @torch.no_grad()
+    def test_materialized_zero_bias_metadata_matches_runtime_value(self) -> None:
+        for weight_dtype, bias_dtype in (
+            (torch.float32, torch.float32),
+            (torch.float64, torch.float64),
+        ):
+            with self.subTest(weight_dtype=weight_dtype):
+                graph = torch.fx.Graph()
+                input_node = graph.placeholder("x")
+                weight = graph.placeholder("weight")
+                weight.meta["val"] = torch.ones(6, 2, 3, dtype=weight_dtype)
+                source = graph.call_function(
+                    exir_ops.edge.aten.relu.default,
+                    args=(input_node,),
+                )
+                source.meta["val"] = torch.ones(2, 6, 4, dtype=torch.float32)
+                source.meta["debug_handle"] = 1234
+
+                zero_bias = ReplaceAtenConvolutionWithCadenceConvolutionPass().materialize_zero_bias(
+                    source,
+                    weight,
+                )
+
+                self.assertEqual(exir_ops.edge.aten.full.default, zero_bias.target)
+                self.assertEqual(([6], 0.0), zero_bias.args)
+                self.assertEqual({"dtype": bias_dtype}, zero_bias.kwargs)
+                torch.testing.assert_close(
+                    zero_bias.meta["val"],
+                    weight.meta["val"].new_zeros(6, dtype=bias_dtype),
+                )
+                self.assertEqual(bias_dtype, zero_bias.meta["val"].dtype)
+                self.assertEqual(
+                    weight.meta["val"].device,
+                    zero_bias.meta["val"].device,
+                )
+                self.assertEqual(1234, zero_bias.meta["debug_handle"])
+                self.assertLess(
+                    list(graph.nodes).index(zero_bias),
+                    list(graph.nodes).index(source),
+                )
+
+    @torch.no_grad()
+    def test_rejected_convolution_does_not_materialize_zero_bias(self) -> None:
+        builder = GraphBuilder()
+        x = builder.placeholder("x", torch.randn(1, 4, 8))
+        weights = builder.placeholder("weights", torch.randn(6, 4, 3))
+        convolution = builder.call_operator(
+            op=exir_ops.edge.aten.convolution.default,
+            args=(x, weights, None, [1], [0], [1], False, [1], 1),
+        )
+        builder.output([convolution])
+
+        result = cast(
+            PassResult,
+            ReplaceAtenConvolutionWithCadenceConvolutionPass()(
+                builder.get_graph_module()
+            ),
+        )
+
+        self.assertFalse(result.modified)
+        self.assertEqual(
+            1,
+            count_node(result.graph_module, exir_ops.edge.aten.convolution.default),
+        )
+        self.assertEqual(
+            0,
+            count_node(result.graph_module, exir_ops.edge.aten.full.default),
         )
 
     @expand(
@@ -649,6 +837,16 @@ class TestReplaceOpsPasses(unittest.TestCase):
             ),
             1,
         )
+        for node in graph_after_passes.graph.nodes:
+            if node.target == exir_ops.edge.cadence.transposed_convolution.default:
+                self.assertIsNotNone(node.args[2])
+                if not bias_enabled:
+                    bias_node = node.args[2]
+                    self.assertIsInstance(bias_node, torch.fx.Node)
+                    self.assertEqual(
+                        exir_ops.edge.aten.full.default,
+                        cast(torch.fx.Node, bias_node).target,
+                    )
 
     @expand(
         [
@@ -947,7 +1145,7 @@ class TestReplaceOpsPasses(unittest.TestCase):
     def test_replace_masked_scalar_tensor_with_full(
         self,
         shape: Tuple[int],
-        mask_shape: Union[Tuple[int, ...], None] = None,
+        mask_shape: Optional[Tuple[int, ...]] = None,
     ) -> None:
         builder = GraphBuilder()
         x = builder.placeholder("x", torch.randn(*shape, dtype=torch.float32))
@@ -1008,6 +1206,84 @@ class TestReplaceOpsPasses(unittest.TestCase):
             count_node(graph_after_passes, exir_ops.edge.aten.scalar_tensor.default),
             0,
         )
+
+    def test_linear_on_a_1d_input_becomes_fully_connected(self) -> None:
+        """A 1-D input is one row, so the pass replaces it and the meta accepts it."""
+        out_features, in_features = 4, 6
+        src = torch.randint(-8, 8, (in_features,), dtype=torch.int8)
+        weight = torch.randint(-8, 8, (out_features, in_features), dtype=torch.int8)
+        bias = torch.randint(-16, 16, (out_features,), dtype=torch.int32)
+        gm = single_op_builder(
+            placeholders=(src, weight, bias),
+            op=exir_ops.edge.cadence.quantized_linear.per_tensor,
+            args=(src, weight, bias, 0, 0, 1 << 30, 0, 0, None),
+        )
+
+        gm_after = cast(
+            PassResult, ReplaceLinearWithFullyConnectedOpPass()(gm)
+        ).graph_module
+
+        fc = exir_ops.edge.cadence.quantized_fully_connected.per_tensor
+        self.assertEqual(count_node(gm_after, fc), 1)
+        node = gm_after.graph.find_nodes(op="call_function", target=fc)[0]
+        self.assertEqual(tuple(node.meta["val"].shape), (out_features,))
+
+    @expand(
+        [
+            ("float", "fully_connected"),
+            ("quantized", "quantized_fully_connected"),
+            ("per_tensor", "quantized_fully_connected.per_tensor"),
+            ("packed", "quantized_fully_connected_packed"),
+            ("asym8s", "quantized_fully_connected_asym8sxasym8s_asym8s.per_tensor"),
+            ("asym8u", "quantized_fully_connected_asym8uxasym8u_asym8u.per_tensor"),
+        ]
+    )
+    def test_fully_connected_meta_accepts_exactly_one_row(
+        self, _: str, op: str
+    ) -> None:
+        """Every fully_connected meta takes one row: a 1-D input, but not [2, in]."""
+        name, _, overload = op.partition(".")
+        target = getattr(getattr(torch.ops.cadence, name), overload or "default")
+        if name == "fully_connected":
+            dtype = torch.float32
+        else:
+            dtype = torch.uint8 if "asym8u" in name else torch.int8
+        out_features, in_features = 4, 6
+        w = torch.zeros(out_features, in_features, dtype=dtype)
+        b = torch.zeros(out_features, dtype=torch.int32)
+        qparams = torch.zeros(1, dtype=torch.int32)
+
+        def args(src: torch.Tensor) -> tuple[object, ...]:
+            if name == "fully_connected":
+                return (src, w, None)
+            if op == "quantized_fully_connected":
+                return (src, w, b, 0, None, qparams, qparams, 0, None)
+            if name == "quantized_fully_connected_packed":
+                packed = torch.zeros(out_features, in_features // 2, dtype=torch.int8)
+                return (
+                    src,
+                    packed,
+                    b,
+                    in_features,
+                    4,
+                    0,
+                    None,
+                    qparams,
+                    qparams,
+                    0,
+                    None,
+                )
+            return (src, w, b, 0, 0, 1 << 30, 0, 0, None)
+
+        with FakeTensorMode(allow_non_fake_inputs=True):
+            out = target(*args(torch.zeros(in_features, dtype=dtype)))
+            self.assertEqual(tuple(out.shape), (out_features,))
+            for shape in ((2, in_features), (1, 2, in_features)):
+                with self.subTest(shape=shape):
+                    with self.assertRaisesRegex(
+                        RuntimeError, "expected batch size of 1"
+                    ):
+                        target(*args(torch.zeros(shape, dtype=dtype)))
 
     @torch.no_grad()
     def test_replace_linear_with_fully_connected(self) -> None:
@@ -2176,6 +2452,53 @@ class TestReplaceWhereWithFullArgsWithWhereScalar(unittest.TestCase):
                 exir_ops.edge.aten.mul.Tensor,
             ),
             0,
+        )
+
+    @expand([[2.0], [3.0]])
+    def test_replace_pow_with_mul_not_applied_on_type_promotion(
+        self, exponent: float
+    ) -> None:
+        # int32 ** float promotes to float32, but int32 * int32 stays int32.
+        x = torch.randint(0, 8, (2, 1, 64), dtype=torch.int32)
+        original_gm = single_op_builder(
+            placeholders=(x,),
+            op=exir_ops.edge.aten.pow.Tensor_Scalar,
+            args=(x, exponent),
+        )
+        p = ReplacePowWithMulPass()
+        result = cast(PassResult, p(original_gm))
+
+        self.assertFalse(result.modified)
+        self.assertEqual(
+            count_node(result.graph_module, exir_ops.edge.aten.pow.Tensor_Scalar),
+            1,
+        )
+        self.assertEqual(
+            count_node(result.graph_module, exir_ops.edge.aten.mul.Tensor), 0
+        )
+
+    @expand([[2], [3]])
+    def test_replace_pow_with_mul_int_input_int_exponent(self, exponent: int) -> None:
+        # int32 ** int stays int32, so the dtype guard still allows the rewrite.
+        x = torch.randint(0, 8, (2, 1, 64), dtype=torch.int32)
+        original_gm = single_op_builder(
+            placeholders=(x,),
+            op=exir_ops.edge.aten.pow.Tensor_Scalar,
+            args=(x, exponent),
+        )
+        gm_before = copy.deepcopy(original_gm)
+        p = ReplacePowWithMulPass()
+        result = cast(PassResult, p(original_gm))
+
+        self.assertTrue(result.modified)
+        validate(gm_before, result.graph_module, [x], "ReplacePowWithMulPass")
+        self.assertEqual(
+            count_node(result.graph_module, exir_ops.edge.aten.pow.Tensor_Scalar),
+            0,
+        )
+        self.assertEqual(
+            count_node(result.graph_module, exir_ops.edge.aten.mul.Tensor),
+            exponent - 1,
         )
 
 

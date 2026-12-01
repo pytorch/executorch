@@ -3,6 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import copy
 import operator
 from typing import Callable, Dict, Tuple
 
@@ -13,6 +14,12 @@ from executorch.backends.arm._passes import (
     ArmPassManager,
     ConvertInt64OutputOpsToInt32Pass,
     PrepareGatherIndicesPass,
+)
+from executorch.backends.arm._passes.decompose_topk_pass import (
+    is_topk_indices_getitem,
+    is_topk_indices_int32_cast,
+    topk_indices_only_feed_int32_casts,
+    TOPK_OPS,
 )
 from executorch.backends.arm._passes.prepare_gather_indices_pass import (
     is_safe_int32_to_int64_gather_boundary,
@@ -28,6 +35,7 @@ from executorch.exir import EdgeCompileConfig, to_edge, to_edge_transform_and_lo
 from executorch.exir.backend.operator_support import DontPartition, DontPartitionName
 from executorch.exir.dialects._ops import ops as exir_ops
 from torch.fx import Graph, GraphModule
+from torch.utils import _pytree as pytree
 
 input_t1 = Tuple[torch.Tensor]  # Input x
 
@@ -691,7 +699,10 @@ def test_topk_mixed_dtype_cat_stays_int64(use_edge_ops: bool):
 
     result = ConvertInt64OutputOpsToInt32Pass().call(exported_program.graph_module)
 
-    assert not result.modified
+    # to_edge casts y to int64 for the cat, and the pass removes that cast again.
+    # The mixed-dtype cat left behind is not valid edge IR. Arm flows that run this
+    # pass after to_edge, through transform_passes, lower with _check_ir_validity=False.
+    assert result.modified == use_edge_ops
     assert not _cast_nodes(result.graph_module)
     actual = exported_program.module()(x, y)
     assert actual.dtype == torch.int64
@@ -1279,3 +1290,360 @@ def test_on_overflow_skip():
 def test_on_overflow_invalid():
     with pytest.raises(ValueError, match="on_overflow must be"):
         ConvertInt64OutputOpsToInt32Pass(on_overflow="blah")
+
+
+class TopKPreparedConsumers(torch.nn.Module):
+    def __init__(self, output):
+        super().__init__()
+        self.output = output
+
+    def forward(self, scores):
+        values, indices = torch.topk(scores, 3)
+        if self.output == "values":
+            return values
+        if self.output == "indices":
+            return indices
+        if self.output == "both":
+            return values, indices
+        if self.output == "int32":
+            return indices.int()
+        if self.output == "arithmetic":
+            return indices, indices * indices
+        return indices, torch.gather(scores, 1, indices), indices.unsqueeze(-1)
+
+
+@pytest.mark.parametrize("edge", [False, True])
+@pytest.mark.parametrize(
+    "output", ["values", "indices", "both", "int32", "arithmetic", "gather"]
+)
+def test_topk_target_preparation_preserves_interfaces_and_is_idempotent(edge, output):
+    model = TopKPreparedConsumers(output)
+    scores = torch.tensor([[3.0, 1.0, 7.0, 2.0, 4.0, 6.0, 0.0, 5.0]])
+    ep = torch.export.export(model, (scores,))
+    if edge:
+        ep = to_edge(
+            ep, compile_config=EdgeCompileConfig(_check_ir_validity=False)
+        ).exported_program()
+    prepare = ConvertInt64OutputOpsToInt32Pass(
+        convert_cast_ops=False,
+        tosa_spec=TosaSpecification.create_from_string("TOSA-1.0+FP+INT"),
+    )
+    result = prepare(ep.graph_module)
+    actual = result.graph_module(scores)
+    expected = pytree.tree_leaves(model(scores))
+    for a, b in zip(actual, expected, strict=True):
+        torch.testing.assert_close(a, b, atol=0, rtol=0)
+    topk = next(n for n in result.graph_module.graph.nodes if n.target in TOPK_OPS)
+    assert topk_indices_only_feed_int32_casts(topk)
+    if output == "gather":
+        graph = result.graph_module.graph
+        gather = next(
+            n
+            for n in graph.nodes
+            if n.target
+            in (torch.ops.aten.gather.default, exir_ops.edge.aten.gather.default)
+        )
+        boundary = gather.args[2]
+        assert set(boundary.users) == {gather}
+        assert boundary is not graph.output_node().args[0][0]
+        assert boundary.meta["val"].dtype == torch.int64
+        assert boundary.args[0].meta["val"].dtype == torch.int32
+    graph_before = str(result.graph_module.graph)
+    repeated = prepare(result.graph_module)
+    assert not repeated.modified
+    assert str(repeated.graph_module.graph) == graph_before
+
+
+@pytest.mark.parametrize(
+    "tosa_spec,convert_cast_ops",
+    [(None, False), ("TOSA-1.0+FP", False), (None, True)],
+)
+def test_topk_existing_int32_indices_need_no_conversion(tosa_spec, convert_cast_ops):
+    model = TopKPreparedConsumers("int32")
+    scores = torch.tensor([[3.0, 1.0, 0.0, 2.0]])
+    ep = to_edge(
+        torch.export.export(model, (scores,)),
+        compile_config=EdgeCompileConfig(_check_ir_validity=False),
+    ).exported_program()
+    before = str(ep.graph)
+    result = ConvertInt64OutputOpsToInt32Pass(
+        convert_cast_ops=convert_cast_ops,
+        tosa_spec=(
+            TosaSpecification.create_from_string(tosa_spec) if tosa_spec else None
+        ),
+    )(ep.graph_module)
+    assert not result.modified
+    assert str(result.graph_module.graph) == before
+    torch.testing.assert_close(result.graph_module(scores)[0], model(scores))
+
+
+def test_topk_target_preparation_does_not_narrow_unsafe_arithmetic():
+    scores = torch.zeros(1, 50001)
+    scores[0, -3:] = torch.tensor([1.0, 2.0, 3.0])
+    ep = torch.export.export(TopKPreparedConsumers("arithmetic"), (scores,))
+    result = ConvertInt64OutputOpsToInt32Pass(
+        convert_cast_ops=False,
+        tosa_spec=TosaSpecification.create_from_string("TOSA-1.0+FP+INT"),
+    )(ep.graph_module)
+    indices, squares = result.graph_module(scores)
+    assert indices.dtype == squares.dtype == torch.int64
+    assert squares[0, 0].item() == 2500000000
+
+
+def test_topk_target_preparation_leaves_unsupported_target_unchanged():
+    ep = torch.export.export(TopKPreparedConsumers("indices"), (torch.randn(2, 8),))
+    before = str(ep.graph)
+    result = ConvertInt64OutputOpsToInt32Pass(
+        convert_cast_ops=False,
+        tosa_spec=TosaSpecification.create_from_string("TOSA-1.0+FP"),
+    )(ep.graph_module)
+    assert not result.modified
+    assert str(result.graph_module.graph) == before
+
+
+def test_topk_target_preparation_repeated_index_extractions():
+    scores = torch.tensor([[3.0, 1.0, 0.0, 2.0]])
+    ep = torch.export.export(TopKPreparedConsumers("indices"), (scores,))
+    graph = ep.graph_module.graph
+    indices = next(n for n in graph.nodes if is_topk_indices_getitem(n))
+    output = graph.output_node()
+    with graph.inserting_before(output):
+        duplicate = graph.call_function(operator.getitem, (indices.args[0], 1))
+        duplicate.meta = indices.meta.copy()
+    output.args = ((indices, duplicate),)
+    spec = TosaSpecification.create_from_string("TOSA-1.0+FP+INT")
+    result = ConvertInt64OutputOpsToInt32Pass(convert_cast_ops=False, tosa_spec=spec)(
+        ep.graph_module
+    )
+    expected = scores.topk(3).indices
+    first, second = result.graph_module(scores)
+    torch.testing.assert_close(first, expected)
+    torch.testing.assert_close(second, expected)
+    assert topk_indices_only_feed_int32_casts(
+        next(n for n in result.graph_module.graph.nodes if n.target in TOPK_OPS)
+    )
+
+
+@pytest.mark.parametrize("edge", [False, True])
+@pytest.mark.parametrize("tosa_spec", [None, "TOSA-1.0+FP", "TOSA-1.0+FP+INT"])
+def test_topk_reuses_existing_int32_cast(edge, tosa_spec):
+    scores = torch.tensor([[3.0, 1.0, 0.0, 2.0]])
+    model = TopKPreparedConsumers("gather")
+    ep = torch.export.export(model, (scores,))
+    if edge:
+        ep = to_edge(
+            ep, compile_config=EdgeCompileConfig(_check_ir_validity=False)
+        ).exported_program()
+    partial = ConvertInt64OutputOpsToInt32Pass(convert_cast_ops=False)(
+        ep.graph_module
+    ).graph_module
+    assert sum(is_topk_indices_int32_cast(n) for n in partial.graph.nodes) == 1
+    assert not topk_indices_only_feed_int32_casts(
+        next(n for n in partial.graph.nodes if n.target in TOPK_OPS)
+    )
+    result = ConvertInt64OutputOpsToInt32Pass(
+        convert_cast_ops=False,
+        tosa_spec=(
+            TosaSpecification.create_from_string(tosa_spec) if tosa_spec else None
+        ),
+    )(partial)
+    int32_casts = [
+        n for n in _cast_nodes(result.graph_module) if n.kwargs["dtype"] == torch.int32
+    ]
+    assert len(int32_casts) == 1
+    assert is_topk_indices_int32_cast(int32_casts[0])
+    topk = next(n for n in result.graph_module.graph.nodes if n.target in TOPK_OPS)
+    assert topk_indices_only_feed_int32_casts(topk) == (tosa_spec == "TOSA-1.0+FP+INT")
+    for actual, expected in zip(
+        result.graph_module(scores), pytree.tree_leaves(model(scores)), strict=True
+    ):
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("edge", [False, True])
+@pytest.mark.parametrize("case", ["missing_int", "large_k", "symbolic"])
+def test_topk_target_preparation_retains_generic_conversion(edge, case):
+    class Model(torch.nn.Module):
+        def forward(self, scores):
+            # K=9 is outside the supported static TopK range (1..8).
+            indices = torch.topk(scores, 9 if case == "large_k" else 3).indices
+            return indices, indices.unsqueeze(-1)
+
+    # TopK requires K <= E; keep other test inputs unchanged.
+    scores = torch.randn(2, 10 if case == "large_k" else 8)
+    shapes = (
+        ({1: torch.export.Dim("experts", min=5, max=16)},)
+        if case == "symbolic"
+        else None
+    )
+    ep = torch.export.export(Model(), (scores,), dynamic_shapes=shapes)
+    if edge:
+        ep = to_edge(
+            ep, compile_config=EdgeCompileConfig(_check_ir_validity=False)
+        ).exported_program()
+    generic = ConvertInt64OutputOpsToInt32Pass(convert_cast_ops=False)(
+        copy.deepcopy(ep.graph_module)
+    )
+    result = ConvertInt64OutputOpsToInt32Pass(
+        convert_cast_ops=False,
+        tosa_spec=TosaSpecification.create_from_string(
+            "TOSA-1.0+FP" if case == "missing_int" else "TOSA-1.0+FP+INT"
+        ),
+    )(ep.graph_module)
+    assert generic.modified and result.modified
+    assert str(result.graph_module.graph) == str(generic.graph_module.graph)
+    assert not topk_indices_only_feed_int32_casts(
+        next(n for n in result.graph_module.graph.nodes if n.target in TOPK_OPS)
+    )
+    torch.testing.assert_close(
+        result.graph_module(scores), Model()(scores), atol=0, rtol=0
+    )
+
+
+def test_topk_target_preparation_requires_preserved_casts():
+    with pytest.raises(ValueError, match="requires convert_cast_ops=False"):
+        ConvertInt64OutputOpsToInt32Pass(
+            tosa_spec=TosaSpecification.create_from_string("TOSA-1.0+FP+INT")
+        )
+
+
+class ArgmaxScalarRemainder(torch.nn.Module):
+    def __init__(self, divisor: int = 7, dtype: torch.dtype = torch.float32):
+        super().__init__()
+        self.divisor = divisor
+        self.dtype = dtype
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return (x.argmax(-1) % self.divisor).to(self.dtype)
+
+
+@pytest.mark.parametrize("use_edge_ops", [False, True], ids=["aten", "edge"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int64])
+def test_argmax_scalar_remainder_int32_path(use_edge_ops, dtype):
+    model = ArgmaxScalarRemainder(dtype=dtype)
+    scores = torch.eye(16).repeat(4, 1)
+    ep = torch.export.export(model, (scores,))
+    if use_edge_ops:
+        ep = to_edge(
+            ep, compile_config=EdgeCompileConfig(_check_ir_validity=False)
+        ).exported_program()
+
+    result = ConvertInt64OutputOpsToInt32Pass(
+        convert_cast_ops=False,
+        tosa_spec=TosaSpecification.create_from_string("TOSA-1.0+FP+INT"),
+    ).call(ep.graph_module)
+
+    remainder = next(
+        node
+        for node in result.graph_module.graph.nodes
+        if node.target
+        in (
+            torch.ops.aten.remainder.Scalar,
+            exir_ops.edge.aten.remainder.Scalar,
+        )
+    )
+    assert result.modified
+    assert remainder.args[0].meta["val"].dtype == torch.int32
+    assert remainder.meta["val"].dtype == torch.int32
+    actual = result.graph_module(scores)[0]
+    expected = model(scores)
+    assert actual.dtype == expected.dtype
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "divisor,tosa_spec",
+    [
+        (0, "TOSA-1.0+FP+INT"),
+        (-7, "TOSA-1.0+FP+INT"),
+        (2**31, "TOSA-1.0+FP+INT"),
+        (7, "TOSA-1.0+FP"),
+    ],
+    ids=["zero", "negative", "oversized", "fp_only"],
+)
+def test_argmax_scalar_remainder_keeps_int64(divisor, tosa_spec):
+    model = ArgmaxScalarRemainder(divisor)
+    scores = torch.eye(16)
+    ep = torch.export.export(model, (scores,))
+    result = ConvertInt64OutputOpsToInt32Pass(
+        convert_cast_ops=False,
+        tosa_spec=TosaSpecification.create_from_string(tosa_spec),
+    ).call(ep.graph_module)
+    remainder = next(
+        node
+        for node in result.graph_module.graph.nodes
+        if node.target == torch.ops.aten.remainder.Scalar
+    )
+    assert not result.modified
+    assert remainder.args[0].meta["val"].dtype == torch.int64
+    assert remainder.meta["val"].dtype == torch.int64
+    if divisor != 0:
+        torch.testing.assert_close(
+            result.graph_module(scores)[0], model(scores), atol=0, rtol=0
+        )
+
+
+def test_unbounded_scalar_remainder_keeps_int64():
+    class ScalarRemainder(torch.nn.Module):
+        def forward(self, x):
+            return (x % 7).to(torch.float32)
+
+    scores = torch.tensor([-(2**40), 2**40], dtype=torch.int64)
+    model = ScalarRemainder()
+    ep = torch.export.export(model, (scores,))
+    result = ConvertInt64OutputOpsToInt32Pass(
+        convert_cast_ops=False,
+        tosa_spec=TosaSpecification.create_from_string("TOSA-1.0+FP+INT"),
+    ).call(ep.graph_module)
+    assert not result.modified
+    torch.testing.assert_close(
+        result.graph_module(scores)[0], model(scores), atol=0, rtol=0
+    )
+
+
+def test_argmax_scalar_remainder_tosa():
+    from executorch.backends.arm.test.tester.test_pipeline import TOSAPipeline
+
+    scores = torch.eye(16).repeat(4, 1)
+    pipeline = TOSAPipeline[input_t1](
+        ArgmaxScalarRemainder(),
+        (scores,),
+        ["torch.ops.aten.argmax.default", "torch.ops.aten.remainder.Scalar"],
+        common.get_tosa_compile_spec("TOSA-1.0+FP+INT"),
+        [
+            "executorch_exir_dialects_edge__ops_aten_argmax_default",
+            "executorch_exir_dialects_edge__ops_aten_remainder_Scalar",
+            "executorch_exir_dialects_edge__ops_dim_order_ops__to_dim_order_copy_default",
+        ],
+    )
+    pipeline.count_tosa_ops({"ARGMAX": 1, "INTDIV": 1})
+    pipeline.add_stage(
+        pipeline.tester.run_method_and_compare_outputs,
+        atol=0,
+        rtol=0,
+        qtol=0,
+        inputs=(scores,),
+    )
+    pipeline.run()
+
+
+@common.SkipIfNoModelConverter
+def test_argmax_scalar_remainder_vgf():
+    from executorch.backends.arm.vgf import VgfPartitioner
+
+    scores = torch.randn(64, 16)
+    ep = torch.export.export(ArgmaxScalarRemainder(), (scores,))
+    edge = to_edge_transform_and_lower(
+        ep,
+        partitioner=[VgfPartitioner(VgfCompileSpec())],
+        compile_config=EdgeCompileConfig(_check_ir_validity=False),
+    )
+    targets = [
+        node.target
+        for node in edge.exported_program().graph.nodes
+        if node.op == "call_function"
+    ]
+    delegate = torch.ops.higher_order.executorch_call_delegate
+    assert targets.count(delegate) == 1
+    assert all(target in (delegate, operator.getitem) for target in targets)
+    edge.to_executorch()

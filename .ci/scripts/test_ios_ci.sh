@@ -10,12 +10,14 @@ set -e
 APP_PATH="executorch-examples/mv3/apple/ExecuTorchDemo/ExecuTorchDemo"
 MODEL_NAME="mv3"
 SIMULATOR_NAME="executorch"
+TEST_LOG="$(mktemp)"
 
 # If this is set, copy the build artifacts to this directory
 ARTIFACTS_DIR_NAME="$1"
 
 finish() {
   EXIT_STATUS=$?
+  rm -f "$TEST_LOG"
   if xcrun simctl list | grep -q "$SIMULATOR_NAME"; then
     say "Deleting Simulator"
     xcrun simctl delete "$SIMULATOR_NAME"
@@ -100,18 +102,49 @@ xcrun simctl create "$SIMULATOR_NAME" "iPhone 15"
 
 say "Running Tests"
 
-xcodebuild test \
-  -project "$APP_PATH.xcodeproj" \
-  -scheme MobileNetClassifierTest \
-  -destination name="$SIMULATOR_NAME"
+# Parallel testing and the first app launch both flake on hosted runners. Retry
+# once only if the app crashed before any test and the relaunch passed.
+run_tests() {
+  xcodebuild test \
+    -project "$APP_PATH.xcodeproj" \
+    -scheme MobileNetClassifierTest \
+    -destination name="$SIMULATOR_NAME" \
+    -parallel-testing-enabled NO 2>&1 | tee "$TEST_LOG"
+  return "${PIPESTATUS[0]}"
+}
+
+crashed_on_launch_then_passed() {
+  awk '
+    /Restarting after unexpected exit, crash, or test timeout/ { restarts++ }
+    /Test Case .* started\./ && !restarts { exit 1 }
+    END { exit (restarts != 1) }
+  ' "$TEST_LOG" &&
+    grep -E 'Executed [0-9]+ tests?, with' "$TEST_LOG" | tail -n 1 |
+    grep -qE 'Executed [1-9][0-9]* tests?, with (.* and )?0 failures \(0 unexpected\)'
+}
+
+TEST_STATUS=0
+run_tests || TEST_STATUS=$?
+if [ "$TEST_STATUS" -ne 0 ]; then
+  crashed_on_launch_then_passed || exit "$TEST_STATUS"
+  say "App crashed on launch, retrying iOS tests once"
+  run_tests
+fi
 
 # NB: https://docs.aws.amazon.com/devicefarm/latest/developerguide/test-types-ios-xctest-ui.html
 say "Package The Test Suite"
 
+DERIVED_DATA_PATH="$(pwd)/cmake-out/ios-demo-derived-data"
+BUILD_DIR="${DERIVED_DATA_PATH}/Build/Products"
+MODE="Debug"
+PLATFORM="iphoneos"
+
 xcodebuild build-for-testing \
   -project "$APP_PATH.xcodeproj" \
   -scheme MobileNetClassifierTest \
-  -destination platform="iOS" \
+  -configuration "${MODE}" \
+  -derivedDataPath "${DERIVED_DATA_PATH}" \
+  -destination "generic/platform=iOS" \
   -allowProvisioningUpdates \
   DEVELOPMENT_TEAM=78E7V7QP35 \
   CODE_SIGN_STYLE=Manual \
@@ -120,12 +153,7 @@ xcodebuild build-for-testing \
   CODE_SIGNING_REQUIRED=No \
   CODE_SIGNING_ALLOWED=No
 
-# The hack to figure out where the xctest package locates
-BUILD_DIR=$(xcodebuild -showBuildSettings -project "$APP_PATH.xcodeproj" -json | jq -r ".[0].buildSettings.BUILD_DIR")
-
 # Prepare the demo app
-MODE="Debug"
-PLATFORM="iphoneos"
 pushd "${BUILD_DIR}/${MODE}-${PLATFORM}"
 
 rm -rf Payload && mkdir Payload

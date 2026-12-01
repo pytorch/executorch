@@ -12,6 +12,7 @@ TurboQuant KV cache. Sliding-window RoPE layers retain their ring buffers.
 
 from __future__ import annotations
 
+import json
 import types
 
 # Register the length-aware global-attention operator.
@@ -19,29 +20,44 @@ import executorch.backends.cuda.triton.kernels.sdpa  # noqa: F401
 
 # Register the TurboQuant attention operator.
 import executorch.backends.cuda.triton.kernels.tq4_sdpa  # noqa: F401
-
+import executorch.extension.llm.cache.update_and_attend  # noqa: F401
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import triton
 import triton.language as tl
-
+from executorch.backends.cuda.triton.kernels.topk import MAX_TOPK_WIDTH
 from executorch.examples.models.muse_glimmer.model.dflash_model import (
     build_dflash_swa_mask,
     rotate_half,
 )
-from executorch.examples.models.muse_glimmer.model.model import FlatKVCache, RingKVCache
+from executorch.examples.models.muse_glimmer.model.model import (
+    apply_rotary_emb,
+    FlatKVCache,
+    RingKVCache,
+)
 from executorch.examples.models.muse_glimmer.source_transformations.sampler import (
     sample,
 )
-from executorch.extension.llm.modules.turboquant import TurboQuantKVCache
+from executorch.extension.llm.export.model_metadata import write_cache_geometry
 from torch.library import triton_op, wrap_triton
 
 
 def add_dflash_hidden_tapping(model: nn.Module, target_layer_ids: list[int]) -> None:
     """Make a CUDA Muse Glimmer target return logits and DFlash tapped hidden states."""
+    if (
+        not target_layer_ids
+        or any(
+            type(i) is not int or not 0 <= i < len(model.layers)
+            for i in target_layer_ids
+        )
+        or target_layer_ids != sorted(set(target_layer_ids))
+    ):
+        raise ValueError(
+            "DFlash tap IDs must be nonempty, ascending, unique and in range"
+        )
     target_set = set(target_layer_ids)
-    model._dflash_target_layer_ids = target_layer_ids
+    model._dflash_target_layer_ids = tuple(target_layer_ids)
 
     def _run_embeddings_with_hidden(
         self, x: torch.Tensor, input_pos: torch.Tensor
@@ -349,6 +365,8 @@ def dflash_cuda_source_transformations(model: nn.Module) -> None:
     Args:
         model: ``DFlashDraftModel`` instance to transform in place.
     """
+    if model.config.selector_top_k or model.config.conv_kernel_size:
+        raise ValueError("CUDA DFlash2 requires off-graph KV cache")
     block_size = model.config.block_size
     n_swapped = 0
     for layer in model.layers:
@@ -361,6 +379,195 @@ def dflash_cuda_source_transformations(model: nn.Module) -> None:
     print(
         f"[muse_glimmer cuda] DFlash: swapped {n_swapped} attention layers with "
         f"CUDADFlashAttention (flat KV cache + length-aware triton.sdpa)"
+    )
+
+
+def _packed_dflash_attention_forward(self, x, target_hidden, positions, kv_order):
+    batch, width, _ = x.shape
+    context = target_hidden.shape[1]
+    torch._check(positions.shape[0] == context + width)
+    torch._check(kv_order.shape[0] == context + width)
+    # Project each real stream separately, preserving CUDA BF16 GEMM arithmetic.
+    k = torch.cat([self.k_proj(target_hidden), self.k_proj(x)], dim=1)
+    v = torch.cat([self.v_proj(target_hidden), self.v_proj(x)], dim=1)
+    k = self.k_norm(k.view(batch, context + width, self.n_kv_heads, self.head_dim))
+    v = v.view(batch, context + width, self.n_kv_heads, self.head_dim)
+    q = self.q_norm(self.q_proj(x).view(batch, width, self.n_heads, self.head_dim))
+    phase = torch.outer(positions.float(), self.inv_freq)
+    cos, sin = phase.cos()[None, None], phase.sin()[None, None]
+    q = rotate_half(q.transpose(1, 2), cos[:, :, context:], sin[:, :, context:])
+    k = rotate_half(k.transpose(1, 2), cos, sin).index_select(2, kv_order)
+    v = v.transpose(1, 2).index_select(2, kv_order)
+    y = torch.ops.kvcache.update_and_attend(
+        q,
+        k,
+        v,
+        positions.index_select(0, kv_order).reshape(-1, 1),
+        self.layer_idx,
+        self.attn_scale,
+        q.dtype,
+    )
+    return self.o_proj(y.transpose(1, 2).contiguous().reshape(batch, width, -1))
+
+
+def _packed_dflash_layer_forward(self, x, ctx, positions, kv_order):
+    # Convolve within each owner's block, packing only the attention queries.
+    h, coefficients = self.prepare_attention(x)
+    h = self.self_attn(h.reshape(1, -1, h.shape[-1]), ctx, positions, kv_order)
+    x = x + self.finish_attention(h.reshape_as(x), coefficients)
+    return x + self.feed_forward(x)
+
+
+def _packed_dflash_model_forward(
+    self, noise_embedding, target_hidden, positions, kv_order
+):
+    ctx = self.hidden_norm(self.fc(target_hidden))
+    x = noise_embedding
+    for layer in self.layers:
+        x = layer(x, ctx, positions, kv_order)
+    return self.norm(x).reshape(1, -1, x.shape[-1])
+
+
+@triton.jit
+def _dflash2_sample_argmax_kernel(
+    ids, scores, output, steps, K: tl.constexpr, BLOCK: tl.constexpr
+):
+    owner = tl.program_id(0)
+    lanes = tl.arange(0, BLOCK)
+    previous = 0
+    for step in range(steps):
+        row = owner * steps + step
+        values = tl.load(
+            scores + (row * K + previous) * K + lanes,
+            mask=lanes < K,
+            other=-float("inf"),
+        )
+        valid = (
+            tl.sum(
+                ((lanes < K) & ~(tl.abs(values) < float("inf"))).to(tl.int32), axis=0
+            )
+            == 0
+        )
+        previous = tl.where(valid, tl.argmax(values, axis=0, tie_break_left=True), 0)
+        token = tl.load(ids + row * K + previous)
+        tl.store(output + row, tl.where(valid, token, -1))
+
+
+@triton_op("triton::dflash2_sample_argmax", mutates_args={})
+def dflash2_sample_argmax(ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
+    """Walk each owner's conditional candidate rows; only token IDs leave the GPU."""
+    if (
+        ids.ndim != 3
+        or scores.ndim != 4
+        or ids.dtype != torch.long
+        or scores.dtype != torch.float32
+    ):
+        raise ValueError(
+            "expected int64 IDs [owners, steps, K] and float scores [owners, steps, K, K]"
+        )
+    owners, steps, k = ids.shape
+    torch._check(k > 0)
+    for i, size in enumerate((owners, steps, k, k)):
+        torch._check(scores.shape[i] == size)
+    if ids.device != scores.device:
+        raise ValueError("DFlash2 IDs and scores must share a device")
+    output = ids.new_empty((owners, steps))
+    wrap_triton(_dflash2_sample_argmax_kernel)[(owners,)](
+        ids.contiguous(),
+        scores.contiguous(),
+        output,
+        steps,
+        K=k,
+        BLOCK=triton.next_power_of_2(k),
+        num_warps=1,
+    )
+    return output
+
+
+@dflash2_sample_argmax.register_fake
+def _dflash2_sample_argmax_fake(ids, scores):
+    return ids.new_empty(ids.shape[:2])
+
+
+def dflash2_top_candidates(logits, k):
+    """Preserve PyTorch CUDA's unsorted float32 top-k order for the conditional walk."""
+    tile = MAX_TOPK_WIDTH
+    vocab = logits.shape[-1]
+    if vocab <= tile:
+        return torch.topk(logits, k, dim=-1, sorted=False)
+    chunks, tail = divmod(vocab, tile)
+    if chunks * k + min(tail, k) > tile:
+        # The finalists exceed the single-block limit. Stable sorting CUDA's
+        # float radix ranks keeps the lowest token IDs at a tied cutoff.
+        bits = logits.contiguous().view(torch.int32)
+        ranks = bits ^ ((bits >> 31) & 0x7FFFFFFF)
+        ranks = torch.where(logits.isnan(), 0x7FFFFFFF, ranks)
+        ranks, ids = torch.sort(ranks, dim=-1, descending=True, stable=True)
+        ranks, ids = ranks[..., :k], ids[..., :k]
+        gather_order = ids + (ranks == ranks[..., -1:]).long() * vocab
+        ids = ids.gather(-1, torch.argsort(gather_order, dim=-1, stable=True))
+        return logits.gather(-1, ids), ids
+
+    # Each full tile keeps strict winners in token order, then cutoff ties in
+    # token order. The merge can therefore perform the same gather globally.
+    boundary = chunks * tile
+    values, ids = torch.topk(
+        logits[..., :boundary].unflatten(-1, (chunks, tile)), k, sorted=False
+    )
+    offsets = torch.arange(chunks, device=logits.device)[:, None] * tile
+    values, ids = values.flatten(-2), (ids + offsets).flatten(-2)
+    if tail:
+        last = logits[..., boundary:]
+        if tail > k:
+            last, local = torch.topk(last, k, sorted=False)
+        else:
+            # Every tail element reaches the merge in its original order.
+            local = torch.arange(tail, device=logits.device).expand_as(last)
+        values = torch.cat((values, last), dim=-1)
+        ids = torch.cat((ids, local + boundary), dim=-1)
+    unary, selected = torch.topk(values, k, sorted=False)
+    return unary, ids.gather(-1, selected)
+
+
+def enable_dflash_offgraph_kv_cache(model: nn.Module, max_write: int) -> str:
+    """Packed off-graph draft, with block-only queries and real context K/V."""
+    layers = []
+    for i, layer in enumerate(model.layers):
+        attn = layer.self_attn
+        attn.layer_idx = i
+        attn.register_buffer(
+            "inv_freq",
+            1.0
+            / (
+                attn.rope_theta
+                ** (
+                    torch.arange(0, attn.head_dim, 2, dtype=torch.float32)
+                    / attn.head_dim
+                )
+            ),
+            persistent=False,
+        )
+        layers.append(
+            {
+                "layer_id": i,
+                "policy": "ring" if attn.is_sliding else "flat",
+                "window": attn.window_size if attn.is_sliding else 0,
+            }
+        )
+        if hasattr(attn, "kv_cache"):
+            del attn.kv_cache
+        attn.forward = types.MethodType(_packed_dflash_attention_forward, attn)
+        layer.forward = types.MethodType(_packed_dflash_layer_forward, layer)
+    model.forward = types.MethodType(_packed_dflash_model_forward, model)
+    return json.dumps(
+        {
+            "version": 1,
+            "maximum_capacity": model.config.max_seq_len,
+            "max_write": max_write,
+            "layers": layers,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
     )
 
 
@@ -564,6 +771,99 @@ def _lenaware_attention_forward(
     return self.o_proj(y)
 
 
+def _offgraph_attention_forward(
+    self,
+    x: torch.Tensor,
+    input_pos: torch.Tensor,
+    attn_mask: torch.Tensor,
+) -> torch.Tensor:
+    B, T, _ = x.shape
+    h = self.qkv_proj_norm(x)
+    xq, xk, xv, og = _project_qkvo(self, h)
+    xq = xq.view(B, T, self.n_heads, self.head_dim)
+    xk = xk.view(B, T, self.n_kv_heads, self.head_dim)
+    xv = xv.view(B, T, self.n_kv_heads, self.head_dim)
+
+    if self.q_norm is not None:
+        xq = self.q_norm(xq)
+        xk = self.k_norm(xk)
+
+    xq = xq.transpose(1, 2)
+    xk = xk.transpose(1, 2)
+    xv = xv.transpose(1, 2)
+    if self.use_rope:
+        freqs = torch.outer(input_pos.float(), self.inv_freq)
+        cos = torch.cos(freqs).unsqueeze(0).unsqueeze(0)
+        sin = torch.sin(freqs).unsqueeze(0).unsqueeze(0)
+        xq, xk = apply_rotary_emb(xq, xk, cos, sin)
+
+    # The neutral op takes per-token positions as [q_len, n_dims].
+    y = torch.ops.kvcache.update_and_attend(
+        xq,
+        xk,
+        xv,
+        input_pos.reshape(-1, 1),
+        self.layer_idx,
+        self.attn_scale,
+        xq.dtype,
+    )
+    y = y.transpose(1, 2).contiguous()
+    if self.use_o_gate and og is not None:
+        og = og.view(B, T, self.n_heads, self.head_dim)
+        y = torch.sigmoid(og) * y
+    return self.o_proj(y.reshape(B, T, -1))
+
+
+def enable_offgraph_kv_cache(model: nn.Module, max_write: int) -> str:
+    """Replace graph-owned caches and return the CUDA lowering manifest.
+
+    ``max_write`` is the largest number of tokens one forward writes, which is
+    what a ring layer sizes its slots from.
+    """
+    layers = []
+    for layer in model.layers:
+        attn = layer.self_attn
+        # Only what the graph cannot express: head counts, head dim and dtype
+        # are read off the step's K tensor by the lowering pass.
+        layers.append(
+            {
+                "layer_id": attn.layer_idx,
+                "policy": "ring" if attn.is_sliding else "flat",
+                "window": attn.window_size if attn.is_sliding else 0,
+            }
+        )
+        del attn.kv_cache
+        attn.forward = types.MethodType(_offgraph_attention_forward, attn)
+
+    return json.dumps(
+        {
+            "version": 1,
+            "maximum_capacity": model.config.max_seq_len,
+            "max_write": max_write,
+            "layers": layers,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def offgraph_kv_cache_geometry(model: nn.Module) -> dict[str, object]:
+    """Neutral cache-geometry constant methods for the off-graph runtime.
+
+    The runtime reads these through read_cache_geometry() rather than parsing
+    the lowering manifest, so CUDA and MLX describe a cache the same way.
+    """
+    kv_heads = []
+    head_dims = []
+    windows = []
+    for layer in model.layers:
+        attn = layer.self_attn
+        kv_heads.append(attn.n_kv_heads)
+        head_dims.append(attn.head_dim)
+        windows.append(attn.window_size if attn.is_sliding else 0)
+    return write_cache_geometry(kv_heads, head_dims, windows)
+
+
 def cuda_source_transformations(
     model: nn.Module,
     *,
@@ -605,6 +905,8 @@ def cuda_source_transformations(
         return
 
     config = model.config
+    from executorch.extension.llm.modules.turboquant import TurboQuantKVCache
+
     n_swapped = 0
     for layer in model.layers:
         attn = layer.self_attn
@@ -646,8 +948,9 @@ def _forward_from_embeddings_sampling(
 
     Runs the decoder stack over pre-computed ``inputs_embeds`` (built by the
     runner from ``embed_text`` plus any image splice) and returns a single
-    Gumbel-max token id ``(B, 1)`` from the last position. Only the last
-    position's logits are computed, so ``lm_head`` runs on ``(B, 1, H)``.
+    token id ``(B, 1)`` from the last position: a Gumbel-max sample, or the
+    argmax at temperature 0. Only the last position's logits are computed, so
+    ``lm_head`` runs on ``(B, 1, H)``.
     """
     x = self._run_blocks(inputs_embeds, input_pos)
     x = self.output_norm(x)

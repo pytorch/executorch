@@ -1,5 +1,6 @@
 # Owner(s): ["oncall: mobile"]
 import copy
+import itertools
 import operator
 
 import torch
@@ -8,6 +9,7 @@ from executorch.backends.xnnpack.quantizer.xnnpack_quantizer import (
     get_symmetric_quantization_config,
     XNNPACKQuantizer,
 )
+from parameterized import parameterized
 from torch.ao.ns.fx.utils import compute_sqnr
 from torch.ao.quantization import (
     default_dynamic_fake_quant,
@@ -479,6 +481,75 @@ class TestXNNPACKQuantizer(PT2EQuantizationTestCase):
         ]
         self._test_quantizer(m, example_inputs, quantizer, node_occurrence, node_list)
 
+    def test_set_module_type_conv2d(self):
+        # The weight/bias of a conv are get_attr nodes without nn_module_stack,
+        # so the module type filter must only be checked on the conv itself.
+        class M(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.conv = torch.nn.Conv2d(3, 8, 3)
+                self.linear = torch.nn.Linear(6, 6)
+
+            def forward(self, x):
+                return self.linear(self.conv(x))
+
+        m = M().eval()
+        example_inputs = (torch.randn(1, 3, 8, 8),)
+        quantizer = XNNPACKQuantizer()
+        quantization_config = get_symmetric_quantization_config(is_per_channel=True)
+        quantizer.set_module_type(torch.nn.Conv2d, quantization_config)
+        node_occurrence = {
+            # conv weight only; the linear is not quantized
+            torch.ops.quantized_decomposed.dequantize_per_channel.default: 1,
+            # input and output of the conv
+            torch.ops.quantized_decomposed.quantize_per_tensor.default: 2,
+            torch.ops.quantized_decomposed.dequantize_per_tensor.default: 2,
+        }
+        node_list = [
+            torch.ops.quantized_decomposed.quantize_per_tensor.default,
+            torch.ops.quantized_decomposed.dequantize_per_tensor.default,
+            torch.ops.aten.conv2d.default,
+            torch.ops.quantized_decomposed.quantize_per_tensor.default,
+            torch.ops.quantized_decomposed.dequantize_per_tensor.default,
+            torch.ops.aten.linear.default,
+        ]
+        self._test_quantizer(m, example_inputs, quantizer, node_occurrence, node_list)
+
+    def test_set_module_type_conv2d_relu(self):
+        # The relu is called in the parent's forward, so only the conv carries
+        # Conv2d in its nn_module_stack. The relu is fused under the conv's config.
+        class M(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.conv = torch.nn.Conv2d(3, 8, 3)
+                self.linear = torch.nn.Linear(6, 6)
+
+            def forward(self, x):
+                return self.linear(torch.nn.functional.relu(self.conv(x)))
+
+        m = M().eval()
+        example_inputs = (torch.randn(1, 3, 8, 8),)
+        quantizer = XNNPACKQuantizer()
+        quantization_config = get_symmetric_quantization_config(is_per_channel=True)
+        quantizer.set_module_type(torch.nn.Conv2d, quantization_config)
+        node_occurrence = {
+            # conv weight only; the linear is not quantized
+            torch.ops.quantized_decomposed.dequantize_per_channel.default: 1,
+            # conv input and relu output, nothing between conv and relu
+            torch.ops.quantized_decomposed.quantize_per_tensor.default: 2,
+            torch.ops.quantized_decomposed.dequantize_per_tensor.default: 2,
+        }
+        node_list = [
+            torch.ops.quantized_decomposed.quantize_per_tensor.default,
+            torch.ops.quantized_decomposed.dequantize_per_tensor.default,
+            torch.ops.aten.conv2d.default,
+            torch.ops.aten.relu.default,
+            torch.ops.quantized_decomposed.quantize_per_tensor.default,
+            torch.ops.quantized_decomposed.dequantize_per_tensor.default,
+            torch.ops.aten.linear.default,
+        ]
+        self._test_quantizer(m, example_inputs, quantizer, node_occurrence, node_list)
+
     def test_set_module_name_with_underscores(self) -> None:
         """Test that if a module name has an underscore, we can still quantize it"""
 
@@ -565,6 +636,28 @@ class TestXNNPACKQuantizer(PT2EQuantizationTestCase):
         ]
         self._test_quantizer(m, example_inputs, quantizer, node_occurrence, node_list)
 
+    def test_set_module_type_skips_cat_outside_the_module(self):
+        class M(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.linear = torch.nn.Linear(5, 5)
+
+            def forward(self, x):
+                return torch.cat([self.linear(x), x], 1)
+
+        quantizer = XNNPACKQuantizer().set_module_type(
+            torch.nn.Linear, get_symmetric_quantization_config()
+        )
+        m = export(M().eval(), (torch.randn(3, 5),), strict=True).module()
+        m = quantizer.annotate(m)
+        annotated = {
+            node.target
+            for node in m.graph.nodes
+            if node.meta.get("quantization_annotation") is not None
+        }
+        self.assertIn(torch.ops.aten.linear.default, annotated)
+        self.assertNotIn(torch.ops.aten.cat.default, annotated)
+
     def test_set_module_type_case_2(self):
         class M(torch.nn.Module):
             def __init__(self) -> None:
@@ -627,6 +720,92 @@ class TestXNNPACKQuantizer(PT2EQuantizationTestCase):
             torch.ops.quantized_decomposed.dequantize_per_tensor.default,
         ]
         self._test_quantizer(m, example_inputs, quantizer, node_occurrence, node_list)
+
+    @parameterized.expand(
+        [
+            ("transpose", torch.ops.aten.transpose.int, lambda x: x.transpose(0, 1)),
+            (
+                "transpose_copy",
+                torch.ops.aten.transpose_copy.int,
+                lambda x: torch.transpose_copy(x, 0, 1),
+            ),
+            ("t", torch.ops.aten.t.default, torch.t),
+            ("t_copy", torch.ops.aten.t_copy.default, torch.t_copy),
+            (
+                "swapaxes",
+                torch.ops.aten.swapaxes.default,
+                lambda x: torch.swapaxes(x, 0, 1),
+            ),
+            (
+                "swapdims",
+                torch.ops.aten.swapdims.default,
+                lambda x: torch.swapdims(x, 0, 1),
+            ),
+        ]
+    )
+    def test_transpose_cat_shared_qparams(self, _name, target, transpose_fn):
+        """transpose feeding cat must share quantization parameters.
+
+        When a transpose output feeds into cat alongside a branch with a larger
+        activation range, XNNPACK's cat annotator ties the transpose output to
+        the combined-range scale while the transpose input keeps the upstream
+        (narrow) scale.  Without SharedQuantizationSpec on transpose the two
+        scales diverge and XNNPACK rejects the model with
+        xnn_status_invalid_parameter at load_method time.
+        """
+
+        class TransposeCat(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.l1 = torch.nn.Linear(16, 16)
+                self.l2 = torch.nn.Linear(8, 8)
+
+            def forward(self, x, y):
+                a = transpose_fn(self.l1(x))  # (16, 8) — narrow range
+                b = self.l2(y)  # (16, 8) — large range
+                return torch.cat([a, b], dim=0)
+
+        torch.manual_seed(0)
+        quantizer = XNNPACKQuantizer()
+        quantizer.set_global(get_symmetric_quantization_config())
+        example_inputs = (torch.randn(8, 16), torch.randn(16, 8) * 8.0)
+        m = TransposeCat().eval()
+        m = export(m, example_inputs, strict=True).module()
+        m = prepare_pt2e(m, quantizer)
+
+        torch.manual_seed(0)
+        for _ in range(30):
+            m(torch.randn(8, 16), torch.randn(16, 8) * 8.0)
+
+        m = convert_pt2e(m)
+
+        # After convert_pt2e, the Q/DQ flanking the transpose must carry
+        # identical scale/zero_point; XNNStaticTranspose hard-requires this.
+        nodes = [
+            n for n in m.graph.nodes if n.op == "call_function" and n.target == target
+        ]
+        self.assertEqual(len(nodes), 1, f"expected exactly one {target} node")
+        n = nodes[0]
+        dq_in = n.args[0]
+        q_out = next(
+            (
+                u
+                for u in n.users
+                if u.op == "call_function" and "quantize" in str(u.target)
+            ),
+            None,
+        )
+        self.assertIsNotNone(q_out, "expected a quantize node after transpose")
+        self.assertEqual(
+            dq_in.args[1],
+            q_out.args[1],
+            "transpose input/output scale must match for XNNPACK",
+        )
+        self.assertEqual(
+            dq_in.args[2],
+            q_out.args[2],
+            "transpose input/output zero_point must match for XNNPACK",
+        )
 
     def test_propagate_annotation(self):
         quantizer = XNNPACKQuantizer()
@@ -710,6 +889,55 @@ class TestXNNPACKQuantizer(PT2EQuantizationTestCase):
                 True,
                 qconfig_mapping,
             )
+
+    def test_bf16_is_not_quantized(self):
+        class Cat(torch.nn.Module):
+            def forward(self, x):
+                return torch.cat([x, x.float()], 1)
+
+        class LinearMean(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(8, 8)
+
+            def forward(self, x):
+                return torch.mean(self.linear(x), -1, dtype=torch.bfloat16)
+
+        linear = torch.nn.Linear(8, 8).to(torch.bfloat16)
+        conv = torch.nn.Conv2d(3, 3, 1).to(torch.bfloat16)
+        x2d = torch.randn(9, 8, dtype=torch.bfloat16)
+        x4d = torch.randn(1, 3, 4, 4, dtype=torch.bfloat16)
+        cases = [
+            (linear, x2d),
+            (torch.nn.Sequential(linear, torch.nn.ReLU()), x2d),
+            (conv, x4d),
+            # The cat output is float32 but one of its inputs is bfloat16.
+            (Cat(), x4d),
+            # The linear is float32; only the mean it feeds is bfloat16.
+            (LinearMean(), x2d.float()),
+        ]
+        for (m_eager, x), is_dynamic in itertools.product(cases, (False, True)):
+            quantizer = XNNPACKQuantizer().set_global(
+                get_symmetric_quantization_config(
+                    is_per_channel=True, is_dynamic=is_dynamic
+                )
+            )
+            m = export(m_eager.eval(), (x,), strict=True).module()
+            m = prepare_pt2e(m, quantizer)
+            m(x)
+            m = convert_pt2e(m)
+            quantized = [
+                node.args[0].meta["val"].dtype
+                for node in m.graph.nodes
+                if node.target
+                in (
+                    torch.ops.quantized_decomposed.quantize_per_tensor.default,
+                    torch.ops.quantized_decomposed.quantize_per_tensor.tensor,
+                )
+            ]
+            self.assertNotIn(torch.bfloat16, quantized)
+            if isinstance(m_eager, LinearMean):
+                self.assertTrue(quantized)
 
     def test_dynamic_linear_int4_weight(self):
         quantizer = XNNPACKQuantizer()
@@ -1123,9 +1351,6 @@ class TestXNNPACKQuantizer(PT2EQuantizationTestCase):
         )
 
     def test_int64_scalar_add_used_as_index(self):
-        """Scalars lifted to attrs must keep the op's output dtype; an int64
-        add chain used as an index must not be promoted to float32."""
-
         class M(torch.nn.Module):
             def forward(self, x):
                 return x[:, torch.arange(4) + 0]
@@ -1136,15 +1361,59 @@ class TestXNNPACKQuantizer(PT2EQuantizationTestCase):
         example_inputs = (torch.randn(1, 4, 5),)
         m = export(M(), example_inputs, strict=True).module()
         m = quantizer.transform_for_annotation(m)
-        lifted_constants = [
-            m.get_buffer(n.target)
-            for n in m.graph.nodes
-            if n.op == "get_attr" and n.target.startswith("_tensor_constant_")
-        ]
-        self.assertEqual(len(lifted_constants), 1)
-        self.assertEqual(lifted_constants[0].dtype, torch.int64)
         m = prepare_pt2e(m, quantizer)
-        m(*example_inputs)
+        torch.testing.assert_close(m(*example_inputs), M()(*example_inputs))
+
+    def test_scalar_type_promotion(self):
+        class M(torch.nn.Module):
+            def __init__(self, op, scalar):
+                super().__init__()
+                self.op = op
+                self.scalar = scalar
+
+            def forward(self, x):
+                return self.op(x, self.scalar)
+
+        cases = [
+            (torch.float16, 1e-4, 100000.0),
+            (torch.float16, 1e-4, 100000),
+            (torch.float16, 10000.0, 1e-8),
+            (torch.bfloat16, 100.0, 1.0039),
+            (torch.float64, 1.0, 1.0 + 2**-30),
+            (torch.int64, 2**54 + 1, 1),
+            (torch.int32, 1, 1),
+            (torch.int32, 1, 2**31),
+            (torch.int8, 1, 256),
+            (torch.bool, True, False),
+            (torch.int32, 1, 0.5),
+            (torch.float32, 1.0, 2),
+            (torch.float32, 1.0, 1 + 2j),
+            (torch.complex64, 1j, 1 + 2j),
+        ]
+        for op, (dtype, value, scalar), shape, configured in itertools.product(
+            (torch.add, torch.mul), cases, ((), (2,)), (False, True)
+        ):
+            with self.subTest(
+                op=op, dtype=dtype, scalar=scalar, shape=shape, configured=configured
+            ):
+                model = M(op, scalar)
+                example_inputs = (torch.full(shape, value, dtype=dtype),)
+                expected = model(*example_inputs)
+                quantizer = XNNPACKQuantizer()
+                if configured:
+                    quantizer.set_global(get_symmetric_quantization_config())
+                m = export(model, example_inputs, strict=True).module()
+                m = prepare_pt2e(m, quantizer)
+                torch.testing.assert_close(m(*example_inputs), expected, rtol=0, atol=0)
+                if (
+                    configured
+                    and dtype == torch.float32
+                    and isinstance(scalar, complex)
+                ):
+                    m = convert_pt2e(m)
+                    torch.testing.assert_close(
+                        m(*example_inputs), expected, rtol=0, atol=0
+                    )
 
     def test_cat_same_node(self):
         """Ensure that concatenating the same node does not cause any unexpected behavior"""

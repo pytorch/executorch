@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import numpy as np
+import pytest
 import torch
 from executorch.backends.arm.test import runner_utils
 
@@ -20,6 +21,57 @@ class _FakeExecutorchProgramManager:
 
     def exported_program(self):
         return object()
+
+
+def test_find_infer_shapes_binary_uses_path(monkeypatch) -> None:
+    monkeypatch.setattr(
+        runner_utils.shutil, "which", lambda name, path=None: "/tools/infer_shapes"
+    )
+
+    assert runner_utils._find_infer_shapes_binary() == "/tools/infer_shapes"
+
+
+def test_find_infer_shapes_binary_uses_site_packages(
+    monkeypatch, tmp_path: Path
+) -> None:
+    binary = tmp_path / "bin" / "infer_shapes"
+    binary.parent.mkdir()
+    binary.write_text("")
+    binary.chmod(0o755)
+    monkeypatch.setattr(
+        runner_utils.shutil,
+        "which",
+        lambda name, path=None: str(binary) if path else None,
+    )
+    monkeypatch.setattr(runner_utils.sysconfig, "get_path", lambda name: str(tmp_path))
+
+    assert runner_utils._find_infer_shapes_binary() == str(binary)
+
+
+def test_find_infer_shapes_binary_uses_windows_executable(
+    monkeypatch, tmp_path: Path
+) -> None:
+    binary = tmp_path / "bin" / "infer_shapes.exe"
+    binary.parent.mkdir()
+    binary.write_text("")
+    monkeypatch.setattr(
+        runner_utils.shutil,
+        "which",
+        lambda name, path=None: str(binary) if path == str(binary.parent) else None,
+    )
+    monkeypatch.setattr(runner_utils.sysconfig, "get_path", lambda name: str(tmp_path))
+
+    assert runner_utils._find_infer_shapes_binary() == str(binary)
+
+
+def test_find_infer_shapes_binary_reports_missing_tool(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(runner_utils.shutil, "which", lambda name, path=None: None)
+    monkeypatch.setattr(runner_utils.sysconfig, "get_path", lambda name: str(tmp_path))
+
+    with pytest.raises(FileNotFoundError, match="Install tosa-tools"):
+        runner_utils._find_infer_shapes_binary()
 
 
 def test_run_corstone_uses_short_input_aliases_in_semihosting_cmd(
@@ -118,6 +170,14 @@ def test_get_elf_path_accepts_nested_runner_output(monkeypatch, tmp_path: Path) 
     monkeypatch.setattr(runner_utils, "_elf_search_roots", lambda: [tmp_path])
 
     assert runner_utils.get_elf_path("corstone-300") == str(elf_path)
+
+
+def test_qdq_memory_format_op_recognizes_out_overloads() -> None:
+    class _QdqOutOverload:
+        def __str__(self) -> str:
+            return "quantized_decomposed.quantize_per_tensor.out"
+
+    assert runner_utils._is_qdq_memory_format_op(_QdqOutOverload())
 
 
 def test_shape_inference_json_uses_tosa_input_layout(tmp_path: Path) -> None:
@@ -321,3 +381,43 @@ def test_add_known_vkml_validation_filters_uses_platform_separator() -> None:
         *runner_utils.KNOWN_VKML_VALIDATION_VUIDS,
     ]
     assert filters.count(first_known_vuid) == 1
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.float8_e4m3fn, torch.float8_e5m2, torch.bfloat16]
+)
+@pytest.mark.parametrize(
+    "shape, order",
+    [
+        ((3, 4), (0, 1)),
+        ((1, 3, 4, 5), runner_utils.NHWC_ORDER),
+        ((1, 2, 3, 4, 5), runner_utils.NNHWC_ORDER),
+    ],
+)
+@pytest.mark.parametrize("symbolic", [False, True])
+@pytest.mark.parametrize("opaque", [False, True])
+def test_raw_output_preserves_dtype_bytes_and_shape(
+    monkeypatch, dtype, shape, order, symbolic, opaque
+):
+    storage_dtype = np.uint16 if dtype == torch.bfloat16 else np.uint8
+    array = np.arange(np.prod(shape), dtype=storage_dtype).reshape(
+        tuple(shape[index] for index in order)
+    )
+    inverse_order = tuple(order.index(index) for index in range(len(shape)))
+    expected = torch.from_numpy(array).view(dtype).permute(inverse_order).contiguous()
+    metadata_shape = (object(), *shape[1:]) if symbolic else shape
+    output_tensor = SimpleNamespace(
+        shape=metadata_shape, dtype=dtype, dim_order=lambda: order
+    )
+    monkeypatch.setattr(
+        runner_utils, "get_first_fake_tensor", lambda node: output_tensor
+    )
+    if opaque:
+        array = array.view(np.dtype(f"V{array.itemsize}"))
+
+    result = runner_utils.numpy_to_torch_tensor(array, None)
+
+    assert result.dtype == dtype
+    assert tuple(result.shape) == shape
+    assert result.is_contiguous()
+    torch.testing.assert_close(result.view(torch.uint8), expected.view(torch.uint8))

@@ -32,8 +32,11 @@ namespace cache {
 struct ET_EXPERIMENTAL CellStep {
   int length;
   int read_len; // the window is cells [0, read_len)
-  std::vector<int32_t> cells; // cell per query token
+  std::vector<int32_t> cells; // cell per written K/V token
   std::vector<uint8_t> mask_bits; // [length, read_len], 1 = attend
+  // Full-mask rows to use as queries, in first-owner-appearance block order.
+  // Empty for ordinary attention, which uses every row.
+  std::vector<int32_t> query_rows;
 };
 
 // Backend face of the cell layout. The step's first layer places its tokens and
@@ -93,6 +96,16 @@ class ET_EXPERIMENTAL CellCache : public Cache,
   const CellStep* place_step(int layer, const int32_t* positions, int length)
       override;
 
+  // -- Forward outcome (the byte layer) -----------------------------------
+
+  // Ends the placed step once its forward has run, so a later forward
+  // declares again instead of re-serving it.
+  void end_step();
+  // Ends the placed step after its forward failed: each of its sequences
+  // drops back to its first position in the step, giving back the cells the
+  // step claimed. Does nothing without a placed step.
+  void abandon_step();
+
  protected:
   void* face(FaceId id) override {
     return expose<BatchControl, CellStepper>(this, id);
@@ -150,6 +163,7 @@ class ET_EXPERIMENTAL CellCache : public Cache,
   std::vector<uint8_t> build_mask(int window) const;
 
   int capacity_;
+  const std::optional<int> dflash_block_size_;
   std::vector<int32_t> pos_; // per cell; -1 = free
   std::vector<uint64_t> owners_; // per cell; owning-sequence bitset
   int used_count_ = 0; // occupied cells, so admission stays O(1)

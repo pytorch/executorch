@@ -38,6 +38,15 @@ set(_root "${CMAKE_CURRENT_LIST_DIR}/../../..")
 # runtime this install actually contains.
 include("${CMAKE_CURRENT_LIST_DIR}/ExecuTorchTargets.cmake")
 
+if(TARGET vulkan_backend)
+  get_target_property(
+    _vulkan_link_libraries vulkan_backend INTERFACE_LINK_LIBRARIES
+  )
+  if("${_vulkan_link_libraries}" MATCHES "Boost::stacktrace_")
+    find_dependency(Boost 1.89 COMPONENTS stacktrace_basic stacktrace_addr2line)
+  endif()
+endif()
+
 # A shared build installs libexecutorch.a and libexecutorch.so side by side, and
 # naming the static runtime as well as the shared one gives a consumer two
 # kernel registries, which aborts during registration before main. The shared
@@ -96,6 +105,7 @@ set(optional_lib_list
     coreml_util
     coreml_inmemoryfs
     coremldelegate
+    coreaidelegate
     mlxdelegate
     mlx
     metal_backend
@@ -114,6 +124,7 @@ set(optional_lib_list
     extension_threadpool
     extension_training
     xnnpack_backend
+    cpu_backend
     vulkan_backend
     optimized_kernels
     optimized_portable_kernels
@@ -127,6 +138,8 @@ set(optional_lib_list
     openvino_backend
     torchao_ops_executorch
     torchao_kernels_aarch64
+    enn_backend
+    enn_logging
 )
 
 foreach(lib ${optional_lib_list})
@@ -172,13 +185,15 @@ if(TARGET mlxdelegate)
       add_library(mlx STATIC IMPORTED)
       set_target_properties(mlx PROPERTIES IMPORTED_LOCATION "${_mlx_library}")
       # libmlx.a is a static archive with no transitive link deps, so re-add the
-      # frameworks MLX links PUBLIC (mirrors
-      # third-party/mlx/CMakeLists.txt:209). Must match the in-tree imported
-      # target in backends/mlx/CMakeLists.txt.
+      # frameworks MLX links PUBLIC (mirrors third-party/mlx/CMakeLists.txt).
+      # Must match the in-tree imported target in backends/mlx/CMakeLists.txt.
       if(APPLE)
         find_library(METAL_FRAMEWORK Metal)
         find_library(FOUNDATION_FRAMEWORK Foundation)
         find_library(QUARTZ_FRAMEWORK QuartzCore)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+          find_library(IOKIT_FRAMEWORK IOKit REQUIRED)
+        endif()
         if(METAL_FRAMEWORK
            AND FOUNDATION_FRAMEWORK
            AND QUARTZ_FRAMEWORK
@@ -187,7 +202,7 @@ if(TARGET mlxdelegate)
             mlx
             PROPERTIES
               INTERFACE_LINK_LIBRARIES
-              "${METAL_FRAMEWORK};${FOUNDATION_FRAMEWORK};${QUARTZ_FRAMEWORK}"
+              "${METAL_FRAMEWORK};${FOUNDATION_FRAMEWORK};${QUARTZ_FRAMEWORK};${IOKIT_FRAMEWORK}"
           )
         endif()
       endif()

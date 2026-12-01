@@ -15,10 +15,11 @@
 #pragma GCC diagnostic ignored "-Wdouble-promotion"
 #endif
 
+#include <executorch/backends/arm/runtime/EthosUIOPlan.h>
 #include <executorch/backends/arm/runtime/VelaBinStream.h>
 #include <executorch/runtime/backend/interface.h>
 #include <executorch/runtime/core/error.h>
-#include <executorch/runtime/core/evalue.h>
+#include <executorch/runtime/core/span.h>
 #include <cstddef>
 #include <cstdint>
 
@@ -32,14 +33,19 @@
 using executorch::runtime::EventTracer;
 using executorch::runtime::EventTracerEntry;
 
+/** Ends an event-tracer profiling scope when the current C++ scope exits. */
 class EventTraceScope {
  public:
   EventTraceScope(EventTracer* event_tracer_, const char* name) {
     event_tracer = event_tracer_;
-    event_tracer_entry_scope = event_tracer->start_profiling(name);
+    if (event_tracer != nullptr) {
+      event_tracer_entry_scope = event_tracer->start_profiling(name);
+    }
   }
   ~EventTraceScope() {
-    event_tracer->end_profiling(event_tracer_entry_scope);
+    if (event_tracer != nullptr) {
+      event_tracer->end_profiling(event_tracer_entry_scope);
+    }
   }
 
  private:
@@ -58,17 +64,23 @@ class EventTraceScope {
 #define EXECUTORCH_PROF_END(EVENTTRACER, SCOPE)
 #endif
 
-#define ETHOSU_NUM_BASE_ADDRS 3
-
 namespace executorch {
 namespace backends {
 namespace arm {
 
+inline constexpr size_t ETHOSU_SCRATCH_ALIGNMENT = 16;
+
 struct PlatformState;
 
 struct ExecutionHandle {
-  PlatformState* platform_state;
+  PlatformState* platform_state = nullptr;
   VelaHandles handles{};
+  // Dedicated persistent (Vela region 5) buffer for delegate-owned streaming
+  // state, base address 5. Kept separate from the scratch region (base 1) so
+  // state is isolated from both intermediates and the read-only weights.
+  // Allocated from the model-lifetime runtime allocator and zeroed once at
+  // init(); null when the model has no persistent state.
+  char* persistent_region{nullptr};
 };
 
 extern "C" {
@@ -98,24 +110,7 @@ bool needs_scratch_allocation();
 executorch::runtime::Error platform_execute(
     executorch::runtime::BackendExecutionContext& context,
     const ExecutionHandle* execution_handle,
-    const VelaHandles& handles,
-    int input_count,
-    int output_count,
-    executorch::runtime::Span<executorch::runtime::EValue*> args,
-    char* ethosu_scratch);
-
-executorch::runtime::Error copy_with_layout_adjustment(
-    const VelaIO& output_io,
-    int output_index,
-    const char* src,
-    executorch::aten::Tensor& tensor_out,
-    size_t tensor_bytes);
-
-void calculate_dimensions(
-    const executorch::aten::Tensor tensor,
-    VelaIO* io,
-    int* tensor_count,
-    int* io_count);
+    IOPlan& io_plan);
 
 } // namespace arm
 } // namespace backends

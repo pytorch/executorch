@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -35,14 +36,20 @@ class EngineExecutable {
   EngineExecutable& operator=(EngineExecutable&&) = delete;
   virtual ~EngineExecutable();
 
-  // Counts, dtypes, and static shapes of user inputs and outputs in graph
-  // order.
+  // Counts, dtypes, and current shapes of user inputs and outputs in graph
+  // order. Dynamic inputs start at their allocation upper bounds.
   virtual size_t num_inputs() const = 0;
   virtual size_t num_outputs() const = 0;
   virtual std::vector<int64_t> input_sizes(size_t i) const = 0;
   virtual std::vector<int64_t> output_sizes(size_t i) const = 0;
   virtual ScalarType input_dtype(size_t i) const = 0;
   virtual ScalarType output_dtype(size_t i) const = 0;
+
+  // Change a dynamic input's logical shape within its serialized bounds.
+  // Direct engine clients must call this before set_input(); the Model and
+  // Module adapters currently accept only the serialized upper-bound shape.
+  // The default throws, for engines that run only at the upper-bound shape.
+  virtual void resize_input(size_t i, const std::vector<int64_t>& sizes);
 
   // Copy `numel` elements from host `data` into input i, converting from
   // `src_dtype` to the input's dtype when they differ. `numel` must equal the
@@ -89,12 +96,19 @@ class EngineContext {
 
   // Compile the named Method and prepack its constants. Returns non-null or
   // throws std::runtime_error for an absent, invalid, or unsupported method.
+  // A method is unsupported if the engine cannot honor all of its semantics,
+  // including remaining assert ops, mutation writeback, and the dim_order of
+  // graph inputs and user outputs; engines reject rather than approximate.
   std::unique_ptr<EngineExecutable> compile(const std::string& method_name);
 
  private:
   std::shared_ptr<const Program> program_;
   std::shared_ptr<const Package> package_;
 };
+
+// Named load-time settings for one context, such as the registry key of an
+// off-graph KV cache the caller installed.
+using EngineContextOptions = std::map<std::string, std::string>;
 
 // Process-wide backend and device resources shared by its contexts. Must
 // outlive every context and executable it creates.
@@ -120,6 +134,16 @@ class EngineHost {
   virtual std::unique_ptr<EngineContext> create_context(
       std::shared_ptr<const Program> program,
       std::shared_ptr<const Package> package) = 0;
+
+  // create_context with `options`. Throws std::invalid_argument on an option
+  // the engine does not recognize; the default recognizes none. An option may
+  // bind caller-owned state, such as a KV cache, into the context. Contexts
+  // bound to the same state are not isolated from each other: the caller must
+  // serialize their executables as if they shared one context.
+  virtual std::unique_ptr<EngineContext> create_context_with_options(
+      std::shared_ptr<const Program> program,
+      std::shared_ptr<const Package> package,
+      const EngineContextOptions& options);
 };
 
 } // namespace ptn
