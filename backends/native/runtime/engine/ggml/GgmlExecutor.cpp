@@ -480,10 +480,7 @@ class GgmlExecutable final : public EngineExecutable {
     }
     for (Upload& upload : instance.uploads) {
       if (upload.input) {
-        const InputSlot& input = inputs_.at(*upload.input);
-        upload.bytes = input.meta.dtype == ScalarType::Long
-            ? narrow_to_int32(input.bytes)
-            : input.bytes;
+        upload.bytes = inputs_.at(*upload.input).upload_bytes();
       }
     }
   }
