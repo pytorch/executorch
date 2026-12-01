@@ -657,10 +657,133 @@ INSTANTIATE_TEST_SUITE_P(
     CudaExecutorTest,
     ::testing::Values("dense", "sparse", "device_sampling", "nvfp4"));
 
+// dynamic_from_min/: forward_others takes any width from five tokens, so the
+// static methods above a width may be left out, and its samplers take two
+// rows, so four decodes sample in two calls.
+class CudaExecutorDynamicTest : public CudaExecutorTest {};
+
+TEST_P(CudaExecutorDynamicTest, LeftOutStaticMethodsRunThroughForwardOthers) {
+  ASSERT_EQ(cases_.size(), 4u);
+  // Steps of 20, 1, 4, 2, 4, 7 and 3 tokens, then four decodes together.
+  const std::vector<Step> schedule = {
+      {{3, 20}},
+      {{3, 1}},
+      {{1, 3}, {3, 1}},
+      {{0, 1}, {1, 1}},
+      {{2, 3}, {3, 1}},
+      {{2, 4}, {0, 1}, {1, 1}, {3, 1}},
+      {{0, 1}, {1, 1}, {3, 1}},
+  };
+  // Every static method, those up to 4 and 1 tokens, and none: below five
+  // tokens forward_others pads. The all-static run comes first.
+  const std::map<int, size_t> kept = {{-1, 4}, {4, 3}, {1, 1}, {0, 0}};
+  std::map<std::string, size_t> baseline;
+  for (const auto& [max_static, statics] : kept) {
+    SCOPED_TRACE(max_static);
+    cb::CudaExecutorOptions options;
+    options.max_static_method_tokens = max_static;
+    auto exec = executor(options);
+    ASSERT_NE(exec, nullptr);
+    ASSERT_TRUE(exec->initialize());
+    const auto generated = run_schedule(*exec, schedule);
+    for (size_t i = 0; i < cases_.size(); ++i) {
+      EXPECT_EQ(generated[i], cases_[i].expected) << "prompt " << i;
+    }
+    const auto calls = exec->method_calls();
+    ASSERT_EQ(calls.size(), statics + 1);
+    EXPECT_EQ(calls.back().name, "forward_others");
+    EXPECT_GT(calls.back().calls, 0u);
+    if (max_static < 0) {
+      for (const auto& method : calls) {
+        baseline[method.name] = method.calls;
+      }
+      continue;
+    }
+    // Every step fits one slice, so each step of a left-out static method
+    // runs once through forward_others instead.
+    size_t moved = baseline["forward_others"];
+    for (const auto& [name, count] : baseline) {
+      if (name != "forward_others" && std::stoi(name.substr(8)) > max_static) {
+        moved += count;
+      }
+    }
+    EXPECT_EQ(calls.back().calls, moved);
+    for (size_t m = 0; m < statics; ++m) {
+      const int width = std::stoi(calls[m].name.substr(8));
+      EXPECT_LE(width, max_static) << calls[m].name;
+      EXPECT_EQ(calls[m].calls, baseline[calls[m].name]) << calls[m].name;
+    }
+  }
+}
+
+// forward_others selects at most six rows: one step may decode at most that
+// many sessions.
+TEST_P(
+    CudaExecutorDynamicTest,
+    RefusesMoreSessionsThanTheDynamicSelectorHolds) {
+  for (const int sessions : {7, 6}) {
+    auto created = cb::CudaExecutor::create(
+        module(),
+        sessions,
+        std::min((kMaxCells - 1) / sessions, kMaxContext),
+        kBFloat16,
+        16,
+        {});
+    EXPECT_EQ(
+        created.error(), sessions > 6 ? Error::InvalidArgument : Error::Ok);
+  }
+}
+
+TEST_P(CudaExecutorDynamicTest, RawStepsSelectingPastTheDynamicSelectorFail) {
+  auto exec = executor();
+  ASSERT_NE(exec, nullptr);
+  ASSERT_TRUE(exec->initialize());
+  for (const int first : {0, 6}) {
+    SCOPED_TRACE(first);
+    const auto seq = exec->cache_control().seq_new();
+    ASSERT_TRUE(seq.has_value());
+    cb::RawTargetStep step;
+    step.tokens.assign(12, 0);
+    for (int row = 0; row < 12; ++row) {
+      step.positions.push_back(row);
+    }
+    step.seq_ids.assign(12, *seq);
+    for (int row = first; row < 12 && row < first + 7; ++row) {
+      step.logit_indices.push_back(row);
+    }
+    // Seven selected rows exceed the selector; six fit.
+    EXPECT_EQ(
+        exec->execute_raw(
+            step, [](const cb::RawTargetOutput&) { return true; }),
+        first != 0);
+    EXPECT_TRUE(exec->cache_control().seq_rm(*seq));
+  }
+}
+
+// None of these programs publishes forward_others' fewest tokens, so leaving
+// out static methods is refused.
+TEST_P(
+    CudaExecutorTest,
+    RefusesLeftOutStaticMethodsWithoutAPublishedDynamicMinimum) {
+  for (const int max_static : {1, 1000}) {
+    cb::CudaExecutorOptions options;
+    options.max_static_method_tokens = max_static;
+    auto created =
+        cb::CudaExecutor::create(module(), 4, 63, kBFloat16, 16, options);
+    EXPECT_EQ(
+        created.error(), max_static == 1 ? Error::InvalidArgument : Error::Ok);
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(
     Toy,
     CudaExecutorDeviceSamplingTest,
-    ::testing::Values("device_sampling"));
+    ::testing::Values("device_sampling", "dynamic_from_min"));
+
+INSTANTIATE_TEST_SUITE_P(
+    Toy,
+    CudaExecutorDynamicTest,
+    ::testing::Values("dynamic_from_min"));
 
 namespace {
 
