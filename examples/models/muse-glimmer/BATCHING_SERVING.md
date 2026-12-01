@@ -42,12 +42,64 @@ an error. The three relevant limits are independent:
 The DFlash exporter accepts `--backend mlx --use-offgraph-kv-cache`.
 Serve that artifact with `--dflash`. Draft proposals are always greedy;
 temperature, top-p, and top-k apply only to the target distribution.
-Set `--dflash-n-draft N` at startup to propose N tokens using block size N+1.
+Set `--dflash-n-draft N` at startup to propose N tokens. On MLX, original DFlash uses
+block size N+1; DFlash2 keeps its trained block size as described below.
 Omitted or zero uses the exported maximum minus one; larger values are rejected.
 Re-export older fixed-block artifacts before using this option. One updated
 artifact supports different draft counts without another export. Draft tokens
-have separate `[owners, block_size]` axes; each block ranges from 2 to the
-exported maximum. Torch infers the concatenated context-plus-block K/V length.
+have separate `[owners, block_size]` axes. Original DFlash blocks range from 2
+to the exported maximum.
+
+Both draft formats use a per-query sliding window with the official PyTorch
+DFlash rule `abs(query - key) < window`, including within the draft block.
+
+### DFlash2 on MLX and CUDA
+
+DFlash2 GGUF drafts use the same exporter and serving flags. For example:
+
+```sh
+python -m executorch.examples.models.muse_glimmer.export.export_dflash \
+  --backend mlx --use-offgraph-kv-cache \
+  --target-gguf /path/to/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf \
+  --draft-gguf /path/to/Muse-Glimmer-30B-DFlash2-Q4_K_M.gguf \
+  --activation-dtype bfloat16 \
+  --output-dir /path/to/muse-dflash2
+```
+
+Serve the resulting artifact with the batching worker and `--dflash`. DFlash2
+requires off-graph export on both backends. For CUDA, use `--backend cuda` and
+`--activation-dtype bfloat16` and pass the exported `aoti_cuda_blob.ptd` to the
+worker. The GGUF must explicitly set `dflash.attention.causal` to false.
+Existing DFlash artifacts keep their logits ABI.
+
+DFlash2 runs its full trained block (16 positions for this checkpoint), even
+with `--dflash-n-draft 3`; this option limits the output projection and
+verification to three proposals. Keeping the full block preserves its draft
+conditioning; this is an execution policy, not a correctness requirement.
+Unlike reference paths that shorten the draft block, this path falls back to
+the target near the context limit when a full block does not fit.
+Each session's convolution stays within its own block.
+
+The artifact identifies the draft through `get_dflash_selector_top_k`: absent
+or zero selects the existing DFlash logits ABI; a positive value selects
+DFlash2. The exporter reads this value from the GGUF's `dflash.selector_top_k`
+metadata. Renaming a model file does not change its behavior.
+
+The shared PyTorch model computes convolution, top-k candidates, and conditional
+candidate scores. DFlash2's `draft_forward` has a fifth, length-N selector input;
+only its length is used to select the first N proposals. Its values are ignored.
+It returns token IDs `[owners, N, K]` and float scores `[owners, N, K, K]`.
+Each proposal is conditioned on the previously selected candidate. MLX walks
+these rows on the host. CUDA keeps both outputs on device and passes them to
+the exported `dflash2_sample_argmax` method. Only the selected token IDs return
+to the host to construct the target verification step. Both backends use greedy
+draft proposals and apply the request's sampling policy during verification.
+CUDA follows the pinned PyTorch CUDA reference's unsorted top-k order. Candidates
+above the unary cutoff appear in token-ID order, followed by candidates at the
+cutoff in token-ID order. A conditional-score tie selects the first maximum in
+that shortlist. Re-export earlier CUDA DFlash2 artifacts to use this ordering.
+If the selected DFlash2 score row contains a NaN or infinity, both backends
+fail the requests in that execution batch. Other sessions can continue.
 
 ## Build
 
@@ -364,12 +416,12 @@ reduce the context or slot counts if they do not fit.
 The cell pool tracks at most 64 resident sessions. Unlike on MLX, prefix snapshots
 clone a session's cells by reference, sharing the prompt's KV rather than copying it.
 
-For DFlash, export the tapped target and packed draft with
+For DFlash or DFlash2, export the tapped target and packed draft with
 `export_dflash --backend cuda --use-offgraph-kv-cache` (add `--draft-max-cells`
 and `--max-draft-owners`), then add `--dflash` to the serve command above. The
-draft ABI and `--dflash-n-draft` behave as on MLX. Drafts are greedy; the target
-accepts or resamples them on the device under each request's sampling. Decode
-drafts of up to four owners run in CUDA graphs.
+CUDA verifier accepts 2 to D - 1 proposals for a trained block of size D.
+Original DFlash can run static decode drafts in CUDA graphs. DFlash2 uses the
+dynamic draft method so the output projection can select the requested prefix.
 
 ATEM tool intent must start a line outside Markdown code or immediately follow a
 tool recipient header. User-directed examples and quoted markers remain content.
