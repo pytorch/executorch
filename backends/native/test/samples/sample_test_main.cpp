@@ -12,7 +12,7 @@
 //
 // Usage:
 //   <test> --packages=a.ptn,dir [--rmse_ratio --max_ratio --rtol --sigmas]
-//          [--allow_activation_quant_for_weight_only]
+//          [--dequantize_weight_only_for_testing]
 //          [--gpu_fp16_block_scales] [engine host flags] [gtest flags]
 
 #include <algorithm>
@@ -63,10 +63,12 @@ DEFINE_double(
     ptn::testing::Policy{}.sigmas,
     "Standard errors the fitted biases may deviate by.");
 DEFINE_bool(
-    allow_activation_quant_for_weight_only,
+    dequantize_weight_only_for_testing,
     false,
-    "Let the engine quantize the activations of weight-only quantized linears, "
-    "judging it against golden-int8_act samples where a package has them.");
+    "Testing only. Default: ggml quantizes the activations of weight-only "
+    "quantized linears, as llama.cpp does, judged against golden-int8_act "
+    "samples where a package has them. Set: it runs them in F32 on "
+    "dequantized weights. Engines that never quantize activations ignore it.");
 DEFINE_bool(
     gpu_fp16_block_scales,
     false,
@@ -89,8 +91,8 @@ struct Bundle {
 EngineHost& host() {
   static const std::unique_ptr<EngineHost> instance = [] {
     std::unique_ptr<EngineHost> made = make_engine_host(
-        {.allow_activation_quant_for_weight_only =
-             FLAGS_allow_activation_quant_for_weight_only});
+        {.dequantize_weight_only_for_testing =
+             FLAGS_dequantize_weight_only_for_testing});
     std::printf(
         "engine %s on %s\n", made->name().c_str(), made->device_name().c_str());
     return made;
@@ -406,7 +408,10 @@ void register_package(const std::filesystem::path& path) {
   const ZipReader zip = ZipReader::open(path.string());
   // Eager outputs with int8 per-token dynamic activations, which packages with
   // weight-only quantized linears also carry.
-  const bool act_quant_golden = FLAGS_allow_activation_quant_for_weight_only &&
+  const bool act_quant_golden =
+      quantizes_weight_only_activations(
+          {.dequantize_weight_only_for_testing =
+               FLAGS_dequantize_weight_only_for_testing}) &&
       zip.member_size("samples/golden-int8_act/index.json").has_value();
   bundle->golden_set = act_quant_golden ? "golden-int8_act" : "golden";
   bundle->golden = read_sample_set(zip, bundle->golden_set);

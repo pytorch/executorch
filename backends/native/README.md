@@ -218,6 +218,7 @@ engine uses as they are. Each has a test in
 | `tanh` and tanh GELU use fast-math `tanhf` | CUDA | errors of a few 1e-6 |
 | BF16 matrix multiplies round the product before the bias is added | HIP | BF16 `linear` with bias, one BF16 ulp |
 | Flash attention shrinks its outputs on CUDA, by rel_bias alone on F16 K and V: `sdpa_grouped_float.gqa6_d256_decode_f16` and `_prefill_f16` measure -8.24e-5 and -6.61e-5 while rmse, max_abs and abs_bias pass; the `_f32` IDs measure -9.38e-5 and -7.08e-5 and also fail rmse and max_abs from the F16 K and V read. Declared range: rel_bias -1.0e-4 to -6.0e-5 against judge bounds of 2.3e-5 to 4.0e-5. HIP (MI300X) fails these IDs by rmse too: on the `_f16` IDs rmse 9.0e-5 to 1.03e-4 (bounds 8.6e-5 and 9.3e-5), max_abs up to 7.9e-4, rel_bias -3.8e-5 to -7.0e-5 | CUDA (MMA kernel); HIP | `scaled_dot_product_attention` that ggml runs on the GPU. The samples (`test/samples/attention.py`): q [1, 24, T, 256] over k, v [1, 4, 256, 256], query head h reading KV head h // 6, mask `arange(256) <= positions`, scale 1/16, q, k and v drawn by `randn` from one generator seeded 0; decode T = 1 at positions 200 and 255, prefill T = 8 at 248-255. Excluded on CUDA and HIP (`test/runtime/ggml/BUCK`) |
+| The top-k of an F32 softmax over 2^n experts (up to 512), or 288, 384 or 576, which ggml-cuda fuses into one kernel as llama.cpp's MoE router, ranks NaN as -FLT_MAX and returns a NaN row's values as -FLT_MAX where eager returns NaN; for testing, the engine option `exact_topk_for_testing` takes eager's order | CUDA, HIP | `topk` of a `softmax` over its last dim, NaN logits |
 
 The engine keeps these ggml defaults, as llama.cpp does; an engine option
 named in this table exists only to test the stricter numerics.
@@ -335,8 +336,8 @@ numerics default to llama.cpp's behaviour; the testing ones end in
 
 | Option (flag) | Default, as in llama.cpp | Set | Ops | Backends |
 | --- | --- | --- | --- | --- |
-| `allow_activation_quant_for_weight_only` | quantizes the activations of matmuls with weight-only quantized weights in their block format | false (debugging): those weights load dequantized to F32, about 4-12x their packed size by type | `linear` | all |
-| `exact_topk_for_testing` (`--exact_topk_for_testing`) | one argsort (`ggml_argsort_top_k`), which leaves a row holding NaN unordered | NaN ranks above every value, +inf included, at a NaN key map and a second argsort | `topk` | all |
+| `dequantize_weight_only_for_testing` | quantizes the activations of matmuls with weight-only quantized weights in their block format | those weights load dequantized to F32, about 4-12x their packed size by type (q8_0 ~3.8x, q4_k ~7x, q2_k ~12x), and their matmuls run without activation quantization | `linear`, expert gathers | all |
+| `exact_topk_for_testing` | one argsort (`ggml_argsort_top_k`), which leaves a row holding NaN unordered | NaN ranks above every value, +inf included, at a NaN key map and a second argsort | `topk`, the softmax router pattern included | all |
 | `exact_gelu_for_testing` | one `ggml_gelu`, which ggml-cpu reads from an F16 table, a few 1e-4 off eager | the CPU builds tanh GELU from exact ops, at five more kernels | `gelu` (`approximate="tanh"`) | CPU |
 | `cuda_f32_accumulation_for_testing` | matrix multiplies with an F16 operand accumulate in F16 | they accumulate in F32, at 2-3x prefill and 4x decode GEMM time | F16 `linear`, `matmul`, `mm`, `bmm`, `convolution` | CUDA |
 | `f32_gpu_kv_cache_for_testing` (`ggml_ptn_runner`; `run_hf_llm_ggml --kv_dtype=fp32`) | an in-graph F32 KV cache that only attention reads is stored in F16 | it stays F32; off-graph caches take the cache config's dtype | in-graph KV caches read by `scaled_dot_product_attention` and the custom SDPA | CUDA, HIP |
@@ -465,13 +466,13 @@ install/bin/run_hf_llm_ggml --device cpu --cpu_threads 4 \
 The GGML runner accepts `--device cpu|gpu`, `--device_index`, `--cpu_threads`,
 and `--max_cached_graphs` (default 1, 0 rebuilds each call). For GPU execution,
 enable the desired `GGML_*` backend when configuring ExecuTorch, as above.
-GGML quantizes the activations of its quantized matmuls, as llama.cpp does
-(`--allow_activation_quant_for_weight_only`, the default). For debugging,
-`--allow_activation_quant_for_weight_only=false` dequantizes weight-only
+GGML quantizes the activations of its quantized matmuls, as llama.cpp does.
+For debugging, `--dequantize_weight_only_for_testing` dequantizes weight-only
 quantized weights (int4 or GGUF) that linears and expert gathers read to F32
 at load and runs those matmuls without activation quantization, at about 4-12x
 their packed weight memory by type: a tail it removes comes from activation quantization. The test
-drivers (`ptn_runner_main`, `sample_test_main`) run that mode by default.
+drivers (`ptn_runner_main`, `sample_test_main`) take the same flag, and the
+ggml op-sample suites other than `_act_quant` pass it.
 
 `--kv_dtype=auto|fp32|fp16` sets the KV cache storage. `auto`, the default,
 takes the engine's, as llama.cpp stores it: F16 on a ggml GPU, F32 on the
