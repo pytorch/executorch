@@ -1,6 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
-# Copyright 2024-2025 Arm Limited and/or its affiliates.
 # All rights reserved.
+# Copyright 2024-2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -72,15 +72,18 @@ else()
 endif()
 
 # Generate the headers from the .fbs files.
+list(TRANSFORM _xnnpack_schema__srcs
+     PREPEND "${EXECUTORCH_ROOT}/" OUTPUT_VARIABLE _xnnpack_schema__inputs
+)
 add_custom_command(
   OUTPUT ${_xnnpack_schema__outputs}
   COMMAND
     flatc --cpp --cpp-std c++11 --scoped-enums -o
     "${_xnnpack_schema__include_dir}/executorch/backends/xnnpack/serialization"
-    ${_xnnpack_schema__srcs}
+    ${_xnnpack_schema__inputs}
   COMMAND ${MV_COMMAND}
   WORKING_DIRECTORY ${EXECUTORCH_ROOT}
-  DEPENDS flatc
+  DEPENDS flatc ${_xnnpack_schema__inputs}
   COMMENT "Generating xnnpack_schema headers"
   VERBATIM
 )
