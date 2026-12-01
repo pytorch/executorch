@@ -2930,12 +2930,31 @@ class CudaRuntimeColumnCacheTest : public CudaKVCacheTest {
   // One cudaMalloc of nearly all of cudaMemGetInfo's free memory can fail by
   // tens of MiB depending on the device's state, so take most of it in one
   // block, fill the rest in small blocks and give `budget` of those back.
+  //
+  // With `slack`, it instead takes a single block that leaves between `budget`
+  // and `budget + slack` free. Filling to exhaustion lets some drivers hand
+  // other memory pools' idle memory over, which a test of that idle memory
+  // must keep.
   class DeviceMemoryHold {
    public:
-    explicit DeviceMemoryHold(size_t budget) : budget_(budget) {
+    explicit DeviceMemoryHold(size_t budget, size_t slack = 0)
+        : budget_(budget) {
       constexpr size_t kHeadroom = size_t{512} << 20;
       size_t free_bytes = 0, total_bytes = 0;
       if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+        return;
+      }
+      if (slack > 0) {
+        void* block = nullptr;
+        for (size_t extra = 0; extra <= slack; extra += kBlock) {
+          if (free_bytes > budget + extra &&
+              cudaMalloc(&block, free_bytes - budget - extra) == cudaSuccess) {
+            large_ = block;
+            held_ = true;
+            return;
+          }
+          (void)cudaGetLastError();
+        }
         return;
       }
       void* block = nullptr;
@@ -4040,7 +4059,8 @@ TEST_F(CudaRuntimeColumnCacheTest, FailedAdmissionKeepsLiveOwnersUsable) {
     GTEST_SKIP()
         << "Insufficient free memory for a controlled admission failure";
   }
-  auto held = std::make_unique<DeviceMemoryHold>(kMargin);
+  auto held =
+      std::make_unique<DeviceMemoryHold>(kMargin - std::min(kv_slack, kMargin));
   if (!held->held()) {
     kv->forget_handle(&handle);
     GTEST_SKIP() << "Cannot reserve free memory for a controlled failure";
@@ -4178,7 +4198,8 @@ TEST_F(CudaRuntimeColumnCacheTest, AdmissionRetriesAtRequiredWidth) {
       kv->forget_handle(&handle);
       GTEST_SKIP() << "Insufficient free memory for controlled growth fallback";
     }
-    auto held = std::make_unique<DeviceMemoryHold>(kMargin);
+    auto held = std::make_unique<DeviceMemoryHold>(
+        kMargin - std::min(kv_slack, kMargin));
     if (!held->held()) {
       kv->forget_handle(&handle);
       GTEST_SKIP()
@@ -4280,7 +4301,8 @@ TEST_F(CudaRuntimeColumnCacheTest, FirstAllocationFallsBackToTheWidestFit) {
       kv->forget_handle(&handle);
       GTEST_SKIP() << "Insufficient free memory for controlled first fallback";
     }
-    auto held = std::make_unique<DeviceMemoryHold>(kMargin);
+    auto held = std::make_unique<DeviceMemoryHold>(
+        kMargin - std::min(kv_slack, kMargin));
     if (!held->held()) {
       kv->forget_handle(&handle);
       GTEST_SKIP()
@@ -4840,7 +4862,7 @@ TEST_F(CudaRuntimeColumnCacheTest, KVAllocationReclaimsSharedAllocatorCache) {
   // Leaves `idle` bytes cached in the shared allocator pool, as AOTI
   // intermediates do between steps, then takes all but kMargin of what the
   // driver still has free.
-  auto squeeze = [&](size_t idle) -> void* {
+  auto squeeze = [&](size_t idle) -> std::unique_ptr<DeviceMemoryHold> {
     EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     ::executorch::extension::cuda::CudaAllocator::release_cached_memory(device);
     auto cached = ::executorch::extension::cuda::CudaAllocator::allocate_async(
@@ -4862,20 +4884,17 @@ TEST_F(CudaRuntimeColumnCacheTest, KVAllocationReclaimsSharedAllocatorCache) {
     EXPECT_GE(reserved, idle);
     size_t free_bytes = 0, total_bytes = 0;
     EXPECT_EQ(cudaMemGetInfo(&free_bytes, &total_bytes), cudaSuccess);
-    void* reservation = nullptr;
-    if (free_bytes <= kMargin + 128 * 1024 * 1024 ||
-        cudaMalloc(&reservation, free_bytes - kMargin) != cudaSuccess) {
-      (void)cudaGetLastError();
+    if (free_bytes <= kMargin + 128 * 1024 * 1024) {
       return nullptr;
     }
-    return reservation;
+    // Up to 96 MiB more stays free: still short of either resize below.
+    auto held = std::make_unique<DeviceMemoryHold>(kMargin, size_t{96} << 20);
+    return held->held() ? std::move(held) : nullptr;
   };
-  auto release = [](void* data) { (void)cudaFree(data); };
   {
     // Growing five columns to nine needs 576 MiB at once; only the shared
     // pool's idle 640 MiB can provide it.
-    std::unique_ptr<void, decltype(release)> held(
-        squeeze(10 * kColumnBytes), release);
+    const auto held = squeeze(10 * kColumnBytes);
     if (held == nullptr) {
       kv->forget_handle(&handle);
       GTEST_SKIP() << "Cannot set up shared-pool memory pressure";
@@ -4893,8 +4912,7 @@ TEST_F(CudaRuntimeColumnCacheTest, KVAllocationReclaimsSharedAllocatorCache) {
   {
     // Compacting to three columns needs 192 MiB of replacement storage, more
     // than the driver has free outside the shared pool's idle 384 MiB.
-    std::unique_ptr<void, decltype(release)> held(
-        squeeze(6 * kColumnBytes), release);
+    const auto held = squeeze(6 * kColumnBytes);
     if (held == nullptr) {
       kv->forget_handle(&handle);
       GTEST_SKIP() << "Cannot set up shared-pool memory pressure";
@@ -5000,10 +5018,9 @@ TEST_F(CudaRuntimeColumnCacheTest, FailedContractionPreservesSparseOwners) {
     // fails instead of retrying below the requested spare columns.
     constexpr size_t kColumnBytes = size_t{2} * 2 * kLargeDim * 2;
     constexpr size_t kSpareMargin = 9 * kColumnBytes / 2;
-    void* spare_reservation = nullptr;
-    if (cudaMalloc(&spare_reservation, free_bytes - kSpareMargin) !=
-        cudaSuccess) {
-      (void)cudaGetLastError();
+    DeviceMemoryHold spare_hold(
+        kSpareMargin - std::min(kv_slack, kSpareMargin));
+    if (!spare_hold.held()) {
       kv->forget_handle(&handle);
       GTEST_SKIP() << "Cannot reserve free memory for a controlled failure";
     }
@@ -5021,21 +5038,18 @@ TEST_F(CudaRuntimeColumnCacheTest, FailedContractionPreservesSparseOwners) {
       EXPECT_GT(failed.peak_reserved_bytes, before.reserved_bytes);
       EXPECT_LE(failed.reserved_bytes, before.reserved_bytes);
     }
-    ASSERT_EQ(cudaFree(spare_reservation), cudaSuccess);
+    spare_hold.release();
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     ::executorch::extension::cuda::CudaAllocator::release_cached_memory(device);
-    const size_t kv_slack_after = kv_pool_slack(*kv);
-    ASSERT_EQ(cudaMemGetInfo(&free_bytes, &total_bytes), cudaSuccess);
-    free_bytes += kv_slack_after;
   }
-  void* reservation = nullptr;
-  if (cudaMalloc(&reservation, free_bytes - kMargin) != cudaSuccess) {
-    (void)cudaGetLastError();
+  // KV allocations also draw on the KV pool's unused reservation.
+  const size_t kv_slack_after = kv_pool_slack(*kv);
+  auto held = std::make_unique<DeviceMemoryHold>(
+      kMargin - std::min(kv_slack_after, kMargin));
+  if (!held->held()) {
     kv->forget_handle(&handle);
     GTEST_SKIP() << "Cannot reserve free memory for a controlled failure";
   }
-  auto release = [](void* data) { (void)cudaFree(data); };
-  std::unique_ptr<void, decltype(release)> held(reservation, release);
   const auto before = kv->metrics();
   const int updates = fake.updates;
   handle.cuda_graph_state.phase = cu::CudaGraphPhase::Replay;
