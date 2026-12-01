@@ -93,6 +93,13 @@ class Program final {
    *     instance.
    * @param[in] verification The type of verification to do before returning
    *     success.
+   *
+   * @returns The loaded Program on success, or an error on failure.
+   * @retval Error::InvalidProgram The data is malformed, for example shorter
+   *     than its header or than the sizes its header states, when the
+   *     DataLoader reports its size.
+   * @returns Other errors, for example the DataLoader's error when a read
+   *     fails.
    */
   ET_NODISCARD static Result<Program> load(
       DataLoader* loader,

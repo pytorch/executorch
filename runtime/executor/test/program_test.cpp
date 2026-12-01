@@ -625,6 +625,143 @@ TEST_F(ProgramTest, ShortDataHeader) {
       Program::HeaderStatus::ShortData);
 }
 
+TEST_F(ProgramTest, LoadShortDataIsInvalidProgram) {
+  const uint8_t data[8] = {};
+  BufferDataLoader loader(data, sizeof(data));
+  EXPECT_EQ(Program::load(&loader).error(), Error::InvalidProgram);
+}
+
+namespace {
+std::vector<uint8_t> read_program(FileDataLoader& loader) {
+  const size_t size = loader.size().get();
+  Result<FreeableBuffer> bytes = loader.load(
+      0, size, DataLoader::SegmentInfo(DataLoader::SegmentInfo::Type::Program));
+  EXPECT_EQ(bytes.error(), Error::Ok);
+  const auto* begin = static_cast<const uint8_t*>(bytes->data());
+  return std::vector<uint8_t>(begin, begin + size);
+}
+
+// Reads the whole program and gives its header the 24-byte length of headers
+// written before segment_data_size existed, so that field reads as 0. A loader
+// of unknown size can still load such a program.
+std::vector<uint8_t> read_with_legacy_header(FileDataLoader& loader) {
+  std::vector<uint8_t> data = read_program(loader);
+  EXPECT_EQ(std::memcmp(data.data() + 8, "eh00", 4), 0);
+  const uint32_t legacy_header_length = 24;
+  std::memcpy(
+      data.data() + 12, &legacy_header_length, sizeof(legacy_header_length));
+  return data;
+}
+
+// Inserts a header that states the program size and no segments. The
+// serializer writes no header for a program without segments, so only a
+// hand-made file has this shape.
+std::vector<uint8_t> with_header_without_segments(
+    const std::vector<uint8_t>& program) {
+  EXPECT_NE(std::memcmp(program.data() + 8, "eh00", 4), 0);
+  constexpr uint32_t kHeaderSize = 32;
+  std::vector<uint8_t> data(program.size() + kHeaderSize);
+  std::memcpy(data.data(), program.data(), 8);
+  std::memcpy(
+      data.data() + 8 + kHeaderSize, program.data() + 8, program.size() - 8);
+  // The root offset counts from the start, so it moves with the header.
+  uint32_t root_offset;
+  std::memcpy(&root_offset, data.data(), sizeof(root_offset));
+  root_offset += kHeaderSize;
+  std::memcpy(data.data(), &root_offset, sizeof(root_offset));
+  const uint64_t fields[3] = {data.size(), 0, 0};
+  std::memcpy(data.data() + 8, "eh00", 4);
+  std::memcpy(data.data() + 12, &kHeaderSize, sizeof(kHeaderSize));
+  std::memcpy(data.data() + 16, fields, sizeof(fields));
+  return data;
+}
+
+class UnknownSizeLoader final : public DataLoader {
+ public:
+  UnknownSizeLoader(const void* data, size_t size) : loader_(data, size) {}
+  Result<FreeableBuffer> load(
+      size_t offset,
+      size_t size,
+      const SegmentInfo& segment_info) const override {
+    return loader_.load(offset, size, segment_info);
+  }
+  Result<size_t> size() const override {
+    return Error::NotSupported;
+  }
+
+ private:
+  BufferDataLoader loader_;
+};
+
+// Reports a size of 0 until its first read, like a loader that learns the size
+// of its source when it opens it.
+class SizeAfterFirstReadLoader final : public DataLoader {
+ public:
+  explicit SizeAfterFirstReadLoader(const DataLoader& loader)
+      : loader_(loader) {}
+  Result<FreeableBuffer> load(
+      size_t offset,
+      size_t size,
+      const SegmentInfo& segment_info) const override {
+    Result<FreeableBuffer> buffer = loader_.load(offset, size, segment_info);
+    read_ = read_ || buffer.ok();
+    return buffer;
+  }
+  Result<size_t> size() const override {
+    if (!read_) {
+      return 0;
+    }
+    return loader_.size();
+  }
+
+ private:
+  const DataLoader& loader_;
+  mutable bool read_ = false;
+};
+} // namespace
+
+TEST_F(ProgramTest, LoadLegacyHeaderWithoutDataSize) {
+  std::vector<uint8_t> data = read_with_legacy_header(*multi_loader_);
+  UnknownSizeLoader loader(data.data(), data.size());
+  EXPECT_EQ(Program::load(&loader).error(), Error::Ok);
+}
+
+TEST_F(ProgramTest, LoadFromLoaderThatReportsItsSizeAfterItsFirstRead) {
+  // Both need the size: ModuleAdd has no header, and ModuleMultipleEntry has
+  // segments.
+  SizeAfterFirstReadLoader add_loader(*add_loader_);
+  EXPECT_EQ(Program::load(&add_loader).error(), Error::Ok);
+  SizeAfterFirstReadLoader multi_loader(*multi_loader_);
+  EXPECT_EQ(Program::load(&multi_loader).error(), Error::Ok);
+}
+
+TEST_F(ProgramTest, LoadHeaderWithoutSegmentsFromLoaderOfUnknownSize) {
+  std::vector<uint8_t> data =
+      with_header_without_segments(read_program(*add_loader_));
+  BufferDataLoader known_size_loader(data.data(), data.size());
+  ASSERT_EQ(Program::load(&known_size_loader).error(), Error::Ok);
+  // The header states the program size and there are no segments to check.
+  UnknownSizeLoader loader(data.data(), data.size());
+  EXPECT_EQ(Program::load(&loader).error(), Error::Ok);
+}
+
+TEST_F(ProgramTest, LoadProgramShorterThanItsHeaderSaysIsInvalidProgram) {
+  std::vector<uint8_t> data = read_with_legacy_header(*multi_loader_);
+  // Keep the header, but less than the program size it states.
+  BufferDataLoader loader(data.data(), Program::kMinHeadBytes + 16);
+  EXPECT_EQ(Program::load(&loader).error(), Error::InvalidProgram);
+}
+
+TEST_F(ProgramTest, LoadProgramSizeLargerThanTheDataIsInvalidProgram) {
+  std::vector<uint8_t> data = read_program(*multi_loader_);
+  // The segments still end within the data, so only the program size check
+  // can catch this.
+  const uint64_t program_size = data.size() + 1;
+  std::memcpy(data.data() + 16, &program_size, sizeof(program_size));
+  BufferDataLoader loader(data.data(), data.size());
+  EXPECT_EQ(Program::load(&loader).error(), Error::InvalidProgram);
+}
+
 TEST_F(ProgramTest, IncompatibleHeader) {
   // Make a local copy of the header.
   size_t data_len = Program::kMinHeadBytes;
@@ -957,13 +1094,16 @@ TEST_F(ProgramTest, LoadAndCheckPTESize) {
   Result<Program> program = Program::load(&linear_loader.get());
   ASSERT_EQ(program.error(), Error::Ok);
 
-  // Create a truncated file.
+  // Cut the file 1 byte short, inside its segment data.
+  const size_t truncated_size = linear_loader->size().get() - 1;
   Result<FreeableBuffer> truncated_file = linear_loader->load(
-      0, 200, DataLoader::SegmentInfo(DataLoader::SegmentInfo::Type::Program));
+      0,
+      truncated_size,
+      DataLoader::SegmentInfo(DataLoader::SegmentInfo::Type::Program));
   ASSERT_EQ(truncated_file.error(), Error::Ok);
 
   BufferDataLoader truncated_loader =
-      BufferDataLoader(truncated_file->data(), 200);
+      BufferDataLoader(truncated_file->data(), truncated_size);
   Result<Program> truncated_program = Program::load(&truncated_loader);
   ASSERT_EQ(truncated_program.error(), Error::InvalidProgram);
 }
