@@ -116,6 +116,25 @@ class Rope(torch.nn.Module):
         return q
 
 
+class PartialRope(torch.nn.Module):
+    """Rotates the first `rotary` dims of each head and passes the rest, so
+    inv_freq holds rotary / 2 frequencies, fewer than the head's pairs."""
+
+    def __init__(self, head_dim: int, rotary: int):
+        super().__init__()
+        config = LlamaConfig(
+            hidden_size=4 * head_dim, num_attention_heads=4, head_dim=rotary
+        )
+        self.rotary = LlamaRotaryEmbedding(config)
+        self.dims = rotary
+
+    def forward(self, x, position_ids):
+        cos, sin = self.rotary(x, position_ids)
+        rotated, rest = x[..., : self.dims], x[..., self.dims :]
+        rotated, _ = apply_rotary_pos_emb(rotated, rotated, cos, sin)
+        return torch.cat([rotated, rest], dim=-1)
+
+
 class RopeOfPermute(torch.nn.Module):
     """Rotates `x` permuted by `dims` to [B, H, T, D], then transposes the
     result to [B, T, H, D]."""
@@ -4318,6 +4337,20 @@ class GgmlOpsTest(unittest.TestCase):
             atol=1e-3,
             rtol=1e-3,
         )
+
+    def test_rope_of_partial_dims(self):
+        # 32 frequencies for a 256-wide head: ggml-cpu reads a factor for
+        # each of the row's 128 pairs, so the table must cover them all
+        # (an address sanitizer build catches a shorter one).
+        ops = collections.Counter()
+        self._check(
+            PartialRope(head_dim=256, rotary=64),
+            (torch.randn(1, 4, 5, 256), torch.tensor([[3, 40, 200, 6, 100]])),
+            atol=1e-3,
+            rtol=1e-3,
+            graph_ops=ops,
+        )
+        self.assertGreater(ops["ROPE"], 0)
 
     def test_rope_zero_frequency_leaves_dims_unrotated(self):
         # Partial RoPE written as zero inverse frequencies, e.g. Gemma 4's
