@@ -23,13 +23,16 @@ DEFINE_int32(
 DEFINE_bool(
     print_graph_ops,
     false,
-    "Print each built graph's node count per ggml op to stderr.");
+    "Print each built graph's node count per ggml op, each expert matmul's "
+    "experts and tokens, its key extents, its widest input-dependent dim and "
+    "its matmuls of quantized weights to stderr.");
 DEFINE_bool(
     exact_topk_for_testing,
     false,
     "Testing only. Default: topk is one argsort, as in llama.cpp, which leaves "
     "a row holding NaN unordered. Set: NaN ranks above every value as eager "
-    "does, at a NaN key map and a second argsort. Ops: topk.");
+    "does, at a NaN key map and a second argsort. Ops: topk, including the "
+    "softmax router pattern.");
 DEFINE_bool(
     exact_gelu_for_testing,
     false,
