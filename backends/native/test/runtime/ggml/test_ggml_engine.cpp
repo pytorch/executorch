@@ -255,7 +255,7 @@ std::vector<uint8_t> make_linear_program(
 
 // For tests of quantized linears whose activation numerics aren't under test.
 constexpr GgmlEngineOptions kAllowActivationQuant{
-    .allow_activation_quant_for_weight_only = true};
+    .dequantize_weight_only_for_testing = false};
 
 // `weight_key` names the packaged block; `aliases` maps other keys to it.
 std::unique_ptr<GgmlEngineContext> make_context(
@@ -731,7 +731,7 @@ TEST(GgmlEngineTest, RepeatedExecutionsReadFreshInputs) {
     SCOPED_TRACE(max_cached_graphs);
     auto host = GgmlEngineHost::create(GgmlEngineOptions{
         .max_cached_graphs = max_cached_graphs,
-        .allow_activation_quant_for_weight_only = true});
+        .dequantize_weight_only_for_testing = false});
     auto context = make_context(*host, make_linear_program());
     auto executable = context->compile("forward");
     for (const float value : {1.0f, 2.0f, -1.0f}) {
@@ -1047,7 +1047,7 @@ TEST(GgmlEngineTest, WeightOnlyQuantizedLinearsRunInF32WithoutActivationQuant) {
     std::vector<float> outputs;
     for (const bool allow : {true, false}) {
       auto host = GgmlEngineHost::create(
-          GgmlEngineOptions{.allow_activation_quant_for_weight_only = allow});
+          GgmlEngineOptions{.dequantize_weight_only_for_testing = !allow});
       auto context = gguf ? make_context(*host, make_linear_program())
                           : int4_context(*host);
       auto executable = context->compile("forward");
@@ -3585,7 +3585,7 @@ TEST(GgmlEngineTest, MethodsShareOneComputeBuffer) {
     SCOPED_TRACE(max_cached_graphs);
     auto host = GgmlEngineHost::create(GgmlEngineOptions{
         .max_cached_graphs = max_cached_graphs,
-        .allow_activation_quant_for_weight_only = true});
+        .dequantize_weight_only_for_testing = false});
     size_t largest = 0;
     std::vector<std::vector<float>> expected;
     for (const std::string& method : methods) {
@@ -4867,7 +4867,7 @@ TEST(GgmlEngineTest, PackedExpertsRunInF32WithoutActivationQuant) {
   std::vector<double> errors;
   for (const bool allow : {true, false}) {
     auto host = GgmlEngineHost::create(
-        GgmlEngineOptions{.allow_activation_quant_for_weight_only = allow});
+        GgmlEngineOptions{.dequantize_weight_only_for_testing = !allow});
     auto context = make_constants_context(
         *host,
         make_expert_matmul_program(
