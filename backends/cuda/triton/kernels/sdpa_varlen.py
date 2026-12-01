@@ -78,6 +78,7 @@ def _sdpa_varlen_kernel(  # noqa: C901
     NUM_SPLITS: tl.constexpr,
     IS_CAUSAL: tl.constexpr,
     CONTEXT_WINDOW: tl.constexpr,
+    SYMMETRIC_WINDOW: tl.constexpr,
     WINDOW: tl.constexpr,
     RING: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -127,6 +128,8 @@ def _sdpa_varlen_kernel(  # noqa: C901
         hi = kv_end
         if IS_CAUSAL:
             hi = kv_end - q_len + r_last + 1
+        elif SYMMETRIC_WINDOW and WINDOW > 0:
+            hi = tl.minimum(hi, kv_end - q_len + r_last + WINDOW)
         lo = 0
         if WINDOW > 0:
             if CONTEXT_WINDOW:
@@ -143,7 +146,9 @@ def _sdpa_varlen_kernel(  # noqa: C901
     l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
     acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
     if NVFP4:
-        # A constant head stride keeps the rows' alignment known to Triton.
+        # A constant head stride keeps the rows' alignment known to Triton,
+        # which also needs the column and row strides to be multiples of 16
+        # (H_kv * D a multiple of 256, as Muse Glimmer's 2 x 128).
         k_base = K_ptr + col * stride_kc + h_kv * (HEAD_DIM // 2 + HEAD_DIM // 16)
         v_base = V_ptr + col * stride_vc + h_kv * (HEAD_DIM // 2 + HEAD_DIM // 16)
     else:
@@ -179,6 +184,8 @@ def _sdpa_varlen_kernel(  # noqa: C901
                 visible = visible & (kv_pos[None, :] >= kv_end - q_len - WINDOW)
             else:
                 visible = visible & (kv_pos[None, :] > pos[:, None] - WINDOW)
+            if SYMMETRIC_WINDOW:
+                visible = visible & (kv_pos[None, :] < pos[:, None] + WINDOW)
         qk = tl.where(visible, qk, -float("inf"))
 
         m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
@@ -244,6 +251,7 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
     NUM_SPLITS: tl.constexpr,
     IS_CAUSAL: tl.constexpr,
     CONTEXT_WINDOW: tl.constexpr,
+    SYMMETRIC_WINDOW: tl.constexpr,
     WINDOW: tl.constexpr,
     RING: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -292,6 +300,8 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
         hi = tl.minimum(kv_end, RING)
     else:
         hi = pos + 1 if IS_CAUSAL else kv_end
+        if SYMMETRIC_WINDOW and WINDOW > 0:
+            hi = tl.minimum(hi, pos + WINDOW)
         lo = 0
         if WINDOW > 0:
             if CONTEXT_WINDOW:
@@ -308,6 +318,9 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
     l_i = tl.zeros([BLOCK_G], dtype=tl.float32)
     acc = tl.zeros([BLOCK_G, HEAD_DIM], dtype=tl.float32)
     if NVFP4:
+        # A constant head stride keeps the rows' alignment known to Triton,
+        # which also needs the column and row strides to be multiples of 16
+        # (H_kv * D a multiple of 256, as Muse Glimmer's 2 x 128).
         k_base = K_ptr + col * stride_kc + h_kv * (HEAD_DIM // 2 + HEAD_DIM // 16)
         v_base = V_ptr + col * stride_vc + h_kv * (HEAD_DIM // 2 + HEAD_DIM // 16)
     else:
@@ -341,6 +354,8 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
                 visible &= kv_pos[None, :] >= kv_end - q_len - WINDOW
             else:
                 visible &= kv_pos[None, :] > pos - WINDOW
+            if SYMMETRIC_WINDOW:
+                visible &= kv_pos[None, :] < pos + WINDOW
         qk = tl.where(visible, qk, -float("inf"))
 
         m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
@@ -433,6 +448,7 @@ def sdpa_varlen(  # noqa: C901
     ring: int = 0,
     rows_available: int = -1,
     context_window: bool = False,
+    symmetric_window: bool = False,
 ) -> torch.Tensor:
     """Attend each segment of ``query`` to its own sequence's K/V.
 
@@ -456,6 +472,10 @@ def sdpa_varlen(  # noqa: C901
         context_window: non-causal draft queries share the last ``window``
             context positions before ``kv_end - q_len`` and see the entire
             query block. Ordinary attention keeps its per-query window.
+        symmetric_window: non-causal per-query visibility with
+            ``abs(query_position - key_position) < window``, as in DFlash.
+            Mutually exclusive with ``context_window``; zero window is full
+            attention in either mode.
     Returns:
         ``[1, H_q, T, D]``; rows no segment covers are zero.
     """
@@ -469,7 +489,10 @@ def sdpa_varlen(  # noqa: C901
     rows, _, Hkv, Dkv = key.shape
     nvfp4 = key.dtype == torch.uint8
     if Dkv != (nvfp4_kv_packed_dim(D) if nvfp4 else D):
-        raise ValueError("query, key, and value must have the same head dimension")
+        raise ValueError(
+            "key and value must hold the query's head dimension D, or D/2 + D/16 "
+            "bytes per head when NVFP4 uint8"
+        )
     if (
         query.dtype != torch.bfloat16
         or key.dtype != (torch.uint8 if nvfp4 else torch.bfloat16)
@@ -486,8 +509,9 @@ def sdpa_varlen(  # noqa: C901
         raise ValueError("query, key, and value must be on the same CUDA device")
     if Hkv == 0 or Hq % Hkv != 0:
         raise ValueError(f"H_q={Hq} is not a multiple of H_kv={Hkv}")
-    if D < (32 if nvfp4 else 16) or D > 256 or D & (D - 1):
-        raise ValueError("head dimension must be a power of two in [16, 256]")
+    min_d = 32 if nvfp4 else 16
+    if D < min_d or D > 256 or D & (D - 1):
+        raise ValueError(f"head dimension must be a power of two in [{min_d}, 256]")
     if query.stride(-1) != 1 or key.stride(-1) != 1 or value.stride(-1) != 1:
         raise ValueError("sdpa_varlen needs a contiguous head dimension")
     if nvfp4 and (key.stride(2) != Dkv or value.stride(2) != Dkv):
@@ -498,6 +522,8 @@ def sdpa_varlen(  # noqa: C901
         raise ValueError("seq_info must be contiguous on the query device")
     if context_window and is_causal:
         raise ValueError("context_window requires non-causal attention")
+    if symmetric_window and (is_causal or context_window):
+        raise ValueError("symmetric_window requires non-causal per-query attention")
     groups = Hq // Hkv
     arch = cuda_arch() if nvfp4 else 0
     available = rows if rows_available < 0 else min(rows_available, rows)
@@ -548,6 +574,7 @@ def sdpa_varlen(  # noqa: C901
             NUM_SPLITS=splits,
             IS_CAUSAL=is_causal,
             CONTEXT_WINDOW=context_window,
+            SYMMETRIC_WINDOW=symmetric_window,
             WINDOW=window,
             RING=ring,
             # NVFP4 tiles decode in registers; smaller ones run faster.
@@ -589,6 +616,7 @@ def sdpa_varlen(  # noqa: C901
             NUM_SPLITS=splits,
             IS_CAUSAL=is_causal,
             CONTEXT_WINDOW=context_window,
+            SYMMETRIC_WINDOW=symmetric_window,
             WINDOW=window,
             RING=ring,
             BLOCK_M=block_m,
@@ -629,5 +657,6 @@ def _sdpa_varlen_fake(
     ring=0,
     rows_available=-1,
     context_window=False,
+    symmetric_window=False,
 ):
     return torch.empty_like(query)

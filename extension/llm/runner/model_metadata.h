@@ -35,9 +35,9 @@ enum class LogitsToKeepMode : std::int64_t {
 
 // Readers for the metadata a program publishes as constant methods. Each
 // required field's reader returns Error::InvalidProgram (and logs which method)
-// if it is absent or malformed (non-positive size, unknown enum). A genuinely
-// optional field added later should read through detail::read_int_method
-// (nullopt when absent) so old programs stay readable; there are none today.
+// if it is absent or malformed (non-positive size, unknown enum). An optional
+// field reads through detail::read_int_method (nullopt when absent) so old
+// programs stay readable.
 // vocab_size is returned as published (int64); check_vocab_size() narrows it to
 // int32 after cross-checking the forward output.
 
@@ -182,6 +182,26 @@ inline runtime::Result<aten::ScalarType> read_activation_dtype(Module& module) {
           *value);
       return runtime::Error::InvalidProgram;
   }
+}
+
+// The ScalarType off-graph K/V storage holds: `default_kv_dtype` unless the
+// program publishes one. Bits4x2 (packed NVFP4 rows) is the only one published.
+inline runtime::Result<int> read_offgraph_kv_dtype(
+    Module& module,
+    int default_kv_dtype) {
+  ET_ASSIGN_OR_RETURN(value, detail::read_int_method(module, kOffGraphKVDtype));
+  if (!value.has_value()) {
+    return default_kv_dtype;
+  }
+  if (*value != static_cast<std::int64_t>(aten::ScalarType::Bits4x2)) {
+    ET_LOG(
+        Error,
+        "metadata %s has unsupported value %" PRId64,
+        kOffGraphKVDtype,
+        *value);
+    return runtime::Error::InvalidProgram;
+  }
+  return static_cast<int>(*value);
 }
 
 inline runtime::Result<LogitsToKeepMode> read_logits_to_keep_mode(

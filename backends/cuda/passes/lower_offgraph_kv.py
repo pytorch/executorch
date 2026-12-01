@@ -57,13 +57,11 @@ OFFGRAPH_KV_SEQ_INFO_FQN = OFFGRAPH_KV_FQN_PREFIX + "seq_info"
 PACKED_LAYOUTS = ("cell", "batched-sequence")
 
 # What the storage holds: BF16 K/V, or NVFP4 packed rows (nvfp4_kv.py) that
-# the same steps write and read. A program lowered for NVFP4 publishes
-# OFFGRAPH_KV_DTYPE_METHOD = NVFP4_KV_DTYPE, the CacheConfig.kv_dtype
-# (kNVFP4KVDtype in backends/cuda/runtime/cuda_kv_cache.h) under which the
-# runtime cache allocates those rows.
+# the same steps write and read. The pass only declares the storage; the
+# exporter publishes write_offgraph_kv_dtype(manifest["kv_dtype"])
+# (extension/llm/export/model_metadata.py) so the runtime allocates the same
+# rows.
 KV_DTYPES = ("bf16", "nvfp4")
-OFFGRAPH_KV_DTYPE_METHOD = "get_offgraph_kv_dtype"
-NVFP4_KV_DTYPE = 20
 
 
 def batched_sequence_max_segments(max_seqs: int) -> int:
@@ -130,6 +128,14 @@ def parse_offgraph_kv_manifest(value: bytes) -> dict[str, Any]:  # noqa: C901
             raise ValueError("off-graph context_window must be a bool")
         if manifest["context_window"] and manifest["causal"]:
             raise ValueError("off-graph context_window requires non-causal attention")
+        if not isinstance(manifest.setdefault("symmetric_window", False), bool):
+            raise ValueError("off-graph symmetric_window must be a bool")
+        if manifest["symmetric_window"] and (
+            manifest["causal"] or manifest["context_window"]
+        ):
+            raise ValueError(
+                "off-graph symmetric_window requires non-causal per-query attention"
+            )
     if layout == "cell":
         # A cell step packs tokens of several sequences into the shared pool,
         # so the pool bounds its width, not one sequence's capacity.
@@ -325,6 +331,7 @@ def batched_sequence_step(
     causal: bool,
     out_dtype: torch.dtype | None = None,
     context_window: bool = False,
+    symmetric_window: bool = False,
 ) -> torch.Tensor:
     """Write this step's K/V into each sequence's column, then attend.
 
@@ -338,7 +345,8 @@ def batched_sequence_step(
     ``seq_cols`` is declared at the widest step; writes use the first
     K/V-width entries. ``k``/``v`` are BHSD; the storage is BSHD.
     ``context_window`` gives every draft block query the same retained context
-    before the block; ordinary attention uses each query's own window.
+    before the block; ``symmetric_window`` uses strict per-query distance as in
+    DFlash. Ordinary attention uses each query's own past-window bound.
     """
     position = position.reshape(-1)
     slots = (position % rows) * columns + seq_cols[: k.shape[2]]
@@ -354,6 +362,7 @@ def batched_sequence_step(
         window,
         rows if ring else 0,
         context_window=context_window,
+        symmetric_window=symmetric_window,
     )
     if out_dtype is not None and out.dtype != out_dtype:
         out = out.to(out_dtype)
@@ -369,6 +378,7 @@ def _batched_sequence_step_fn(
     causal: bool,
     out_dtype,
     context_window: bool = False,
+    symmetric_window: bool = False,
 ):
     def fn(q, k, v, position, k_storage, v_storage, seq_cols, seq_info):
         return batched_sequence_step(
@@ -388,6 +398,7 @@ def _batched_sequence_step_fn(
             causal,
             out_dtype,
             context_window,
+            symmetric_window,
         )
 
     return fn
@@ -607,6 +618,10 @@ class LowerOffGraphKVPass:
         return self._manifest.get("layout", "sequence") == "batched-sequence"
 
     @property
+    def _nvfp4(self) -> bool:
+        return self._manifest.get("kv_dtype") == "nvfp4"
+
+    @property
     def _columns(self) -> int:
         # One per sequence, and a scratch column static-width padding writes.
         return self._manifest["max_seqs"] + 1
@@ -670,7 +685,7 @@ class LowerOffGraphKVPass:
             )
         head_dim = kv.shape[3]
         dtype, row = kv.dtype, head_dim
-        if self._manifest.get("kv_dtype", "bf16") == "nvfp4":
+        if self._nvfp4:
             if head_dim < 32 or head_dim & (head_dim - 1):
                 raise ValueError(
                     "the NVFP4 off-graph KV cache needs a power-of-two head_dim "
@@ -789,6 +804,7 @@ class LowerOffGraphKVPass:
             self._manifest["causal"],
             out_dtype,
             self._manifest.get("context_window", False),
+            self._manifest.get("symmetric_window", False),
         )
         return fn, call_args, example_args
 
@@ -886,7 +902,6 @@ class LowerOffGraphKVPass:
         self._masks = {}
         self._cell_buffers = {}
         target = exir_ops.edge.kvcache.update_and_attend.default
-        nvfp4 = self._manifest.get("kv_dtype", "bf16") == "nvfp4"
         modified = False
         # Every layer traces the same NVFP4 store kernel.
         with triton_mutation_cache.enabled():
@@ -900,7 +915,7 @@ class LowerOffGraphKVPass:
                 if layer is None:
                     raise ValueError(f"off-graph manifest has no layer {layer_id}")
                 fn, call_args, example_args = self._lower(exported_program, node, layer)
-                if nvfp4:
+                if self._nvfp4:
                     # FX counts no Triton kernel call as a side effect, and
                     # unlifting the program eliminates dead code: trace the
                     # NVFP4 store functionally, its result copied back into
