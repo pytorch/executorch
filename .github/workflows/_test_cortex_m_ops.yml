@@ -61,7 +61,7 @@ jobs:
         # over --cortex-m-target, so a future target-dependent lowering change is
         # caught here. (cortex-m55 runs on pull via the full-suite job.)
         source .ci/scripts/torchci-report-args.sh cortex-m-ops-${{ matrix.target }}
-        pytest "${TORCHCI_REPORT_ARGS[@]}" --rootdir=. \
+        pytest ${TORCHCI_REPORT_ARGS[@]+"${TORCHCI_REPORT_ARGS[@]}"} --rootdir=. \
           -c backends/arm/test/pytest.ini \
           backends/cortex_m/test/ops \
           --cortex-m-target=${{ matrix.target }}
