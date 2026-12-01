@@ -220,3 +220,25 @@ def stream(s: Any) -> _StreamScope:
         A context manager whose ``as`` value is ``s``.
     """
     return _StreamScope(s)
+
+
+def empty_cache() -> None:
+    """Gives GPU memory that the CUDA allocator's pool holds unused back to the GPU.
+
+    The memory of a dropped ``ExecuTorchResult`` upload or copy stays in the
+    CUDA allocator's pool, so later results reuse it without asking the driver,
+    as torch keeps freed tensors in its cache. Like ``torch.cuda.empty_cache()``,
+    this releases everything the pool holds unused, so other processes can use
+    it, including results that another library got, through ``__dlpack__`` or
+    as a method output returned without a copy, and that were dropped since
+    the last wait for the GPU. It also trims unused CUDA graph memory on those
+    GPUs, as destroying the last CUDA delegate does. The CUDA delegates share
+    the pool, so their next run grows it again. It waits for each GPU it
+    releases memory on, which ends a CUDA graph capture running on another
+    thread. It does nothing in a build without CUDA support, or on ROCm, where
+    results do not use the pool.
+    """
+    from executorch.extension.pybindings import _C as native
+
+    if hasattr(native, "_empty_cache"):
+        native._empty_cache()

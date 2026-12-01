@@ -188,17 +188,108 @@ once for each device that holds a non-empty CUDA input or output. Another
 library may still be writing such an input: a torch CUDA tensor, a CUDA DLPack
 input, or a result of these bindings passed back in, which can share memory a
 caller handed to that library. It may also still be reading the memory of an
-output from an earlier call, which this call writes again. After it runs, a call
-waits once for each device that holds a CUDA input or output, since the method
-may have updated an input in place. Each cloned CUDA output waits once more for
+output from an earlier call, which this call writes again. After it runs, even
+when the run fails, a call waits once for each device that holds a CUDA input or
+output, since the method may have updated an input in place. Each cloned CUDA output waits once more for
 its copy. A torch CUDA input in another layout also waits before torch copies it
 into the exported layout. Reading a CUDA result through `__dlpack__` or
 `to_host()` waits once as well. In CUDA-enabled bindings a wait holds the GIL,
 so other Python threads pause until it ends, and a queued CUDA host callback
-that needs the GIL makes the wait hang. Bindings built without CUDA wait through
+that needs the GIL makes the wait hang. The wait before torch copies an input
+into the exported layout releases the GIL, as `torch.cuda.synchronize` did
+there. Bindings built without CUDA wait through
 `torch.cuda.synchronize`, which releases the GIL. On an idle device a wait is
 short: `cudaDeviceSynchronize` took a median of 1.5 microseconds on an A100. The
 synchronization has no C++ ATen dependency.
+
+On a device with memory pools, these results take their memory from the pool
+that the CUDA delegates use:
+
+- `from_host()` results.
+- Copies of a CUDA output into an `ExecuTorchResult`, which `clone_outputs=True`
+  makes.
+- `__dlpack__` copies into GPU memory, of a CPU result or with `copy=True`.
+
+Making and dropping them does not call `cudaMalloc` or `cudaFree`. In torch
+output mode such a copy is a torch tensor from torch's own allocator. Output
+memory that the bindings allocate for a call still uses `cudaMalloc` and
+`cudaFree`. An output returned without a copy can also be the memory of an
+input, such as a `from_host()` result. Pool memory cannot be shared with another
+process through `cudaIpcGetMemHandle`, so copy it into a torch tensor first for
+that. ROCm builds keep `cudaMalloc` and `cudaFree` for these results, and free
+a dropped one at once, which ends a `global` CUDA graph capture on another
+thread.
+
+A dropped result that only these bindings used gives its memory back to the
+pool at once. These bindings use such memory only in copies on the legacy
+default stream and in method calls, which wait for the device before they
+return. The drop frees it on a stream these bindings make for each device,
+which runs after work on the legacy default stream, then waits for the free, so
+CUDA can hand the memory to a `cudaMalloc` that needs it, such as one from
+torch. Nothing captures on that stream, so the drop also works while the
+dropping thread captures a CUDA graph.
+
+A result whose memory may have left these bindings is different. That is a
+result passed to `__dlpack__`, for example with `torch.from_dlpack(result)`, or
+a result that a method returns as an output without a copy, such as an input
+returned with `clone_outputs=False`. Another library may still use that memory
+on another stream, such as a torch side stream, so a drop leaves it to the CUDA
+allocator, which frees it after the next wait for its device. The bindings wait,
+for example, in a method call with CUDA inputs or outputs, in `to_host()` and
+`get_attribute()`, in a `__dlpack__` call without `stream=-1`, in a copy of a
+CUDA result in executorch output mode, and in
+`executorch.runtime.cuda.empty_cache()`. A wait outside the bindings, such as
+`torch.cuda.synchronize()`, does not free it. An allocation by the CUDA
+allocator that runs out of memory while such memory is waiting for its device
+waits for the device, frees that memory, and tries once more. That covers
+`from_host()`, the copies above, the outputs and planned memory of a method,
+and a CUDA delegate's own allocations. There is no retry when the stream of the
+allocation captures a CUDA graph. A capture on another stream or thread is not
+visible to the allocator. The wait ends that capture and then fails, so the
+allocation fails too. Converting a torch input into the exported layout waits too,
+before torch allocates the copy. A torch allocation does not take this memory
+back, so call `empty_cache()` after dropping such results on a nearly full GPU
+before torch needs that memory. On a device without memory pools, these results
+use `cudaMalloc` and `cudaFree` in the same way.
+
+The pool lets the other GPUs read and write its memory, so a torch copy from
+another GPU into an upload works. The wait before a free covers only the device
+that owns the memory. So work on another GPU that reads a result must finish
+before the result is dropped.
+
+On a device with memory pools, a drop makes no device wait. The free of a result
+that only these bindings used runs in relaxed capture mode, on a stream that
+waits only for the legacy default stream, so it does not end a CUDA graph
+capture on another thread, whatever the capture mode and stream. An allocation
+for a result waits for the device only when it runs out of memory while dropped
+memory is waiting for that device, and that wait ends a capture on any thread. Otherwise an
+upload from host memory, through `from_host()` or a `__dlpack__` copy of a CPU
+result, does not end a `thread_local` capture on another
+thread either, such as the one `torch.compile` makes in `reduce-overhead` mode,
+if that capture runs on a non-blocking stream, as torch's streams do. The upload
+runs on the legacy default stream, which waits for every blocking stream, so it
+ends a capture on a blocking stream in any mode.
+A copy of a CUDA result, through `clone_outputs=True` or
+`__dlpack__(copy=True)`, always waits for the device, which ends a capture on
+any thread.
+
+Like torch's allocator, the pool keeps freed memory reserved for later results
+and delegates of the same process. Other processes on the same GPU cannot use
+reserved memory: after dropping a 16 GiB result, the process still holds
+16 GiB of the device. As `torch.cuda.empty_cache()` does for torch,
+`executorch.runtime.cuda.empty_cache()` gives the unused memory back to the
+GPU, including the memory of shared results dropped since the last wait:
+
+```python
+from executorch.runtime import cuda
+
+del device_input
+cuda.empty_cache()
+```
+
+The pool also gives its unused memory back when the last CUDA delegate is
+destroyed, but not the memory of shared results dropped since the last wait
+through these bindings.
 
 For bfloat16 inputs, raw byte buffers use the shape declared by the exported
 method. NumPy and PEP 3118 do not define bfloat16, so the buffer protocol shows

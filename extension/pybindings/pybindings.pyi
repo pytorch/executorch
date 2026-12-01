@@ -590,3 +590,9 @@ class _CallerStreamScope:
     can_check_device: ClassVar[bool]
     def __enter__(self) -> None: ...
     def __exit__(self, *args: Any) -> None: ...
+
+def _empty_cache() -> None:
+    """Gives memory the CUDA allocator's pools hold unused back to the GPU. Only
+    with CUDA; use executorch.runtime.cuda.empty_cache.
+    """
+    ...

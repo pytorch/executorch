@@ -91,6 +91,47 @@ class EXECUTORCH_EXTENSION_CUDA_API CudaAllocator final
       executorch::runtime::etensor::DeviceIndex index,
       cudaStream_t stream);
 
+#if !defined(EXECUTORCH_USE_HIP)
+  /**
+   * Frees memory from allocate_async() once all work on its device has
+   * finished, for memory that other code may still use on streams this
+   * allocator cannot see. The memory is freed by the next
+   * synchronize_device() for its device, or by an allocation on that device
+   * that runs out of memory: allocate(), allocate_async() and
+   * allocate_stream_ordered() then wait for the device and try once more,
+   * unless their stream captures a CUDA graph. A caller that cannot wait for
+   * the whole device itself uses this: such a wait ends a CUDA graph capture
+   * on another stream or thread, and then fails, so the memory stays queued
+   * and the allocation fails.
+   *
+   * Not declared on ROCm, where the allocator keeps no pool to hand the memory
+   * out again early.
+   */
+  static void deallocate_after_device_wait(
+      void* ptr,
+      executorch::runtime::etensor::DeviceIndex index);
+
+  /**
+   * Waits for all work on a device, then frees the memory passed to
+   * deallocate_after_device_wait() for it before the wait started, and waits
+   * for those frees. If the wait fails, that memory stays queued and the
+   * last error is cleared. A sticky error, such as a fault in a kernel, still
+   * fails later CUDA calls.
+   *
+   * @param index The device, which this switches to for the wait.
+   * @return The result of the wait, or of the wait for the frees.
+   */
+  static cudaError_t synchronize_device(
+      executorch::runtime::etensor::DeviceIndex index);
+
+  /**
+   * Whether memory passed to deallocate_after_device_wait() for a device is
+   * still waiting to be freed.
+   */
+  static bool has_memory_after_device_wait(
+      executorch::runtime::etensor::DeviceIndex index);
+#endif // !EXECUTORCH_USE_HIP
+
   /**
    * Whether a device supports the stream-ordered allocator (memory pools).
    * Data-center GPUs in TCC mode on Windows do not; there cudaMallocAsync and
@@ -159,8 +200,8 @@ class EXECUTORCH_EXTENSION_CUDA_API CudaAllocator final
    * The shared memory pool this allocator uses on a device, or nullptr if it
    * has not allocated there or the pool could not be created.
    *
-   * Exposed so a test can observe what the pool is holding, which is not
-   * visible through the device default pool. No production caller.
+   * Exposed so a caller can observe this pool alone, which is not visible
+   * through the device default pool.
    *
    * Not declared on ROCm: the pool code is compiled out there, so there is
    * nothing to observe and the pool type needs no HIP alias.
