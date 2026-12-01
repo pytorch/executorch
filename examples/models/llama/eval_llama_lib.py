@@ -7,6 +7,7 @@
 
 
 import argparse
+import logging
 
 from typing import Optional, Union
 
@@ -159,11 +160,22 @@ class ETPybindEvalWrapper(EagerEvalWrapper):
 
         self._et_model = _load_for_executorch(self._model)
         self._use_kv_cache = self._et_model.run_method("use_kv_cache")[0]  # pyre-ignore
+        # Tokens per call: up to this for dynamic shapes, exactly this for static ones.
+        limit = self._et_model.method_meta("forward").input_tensor_meta(0).sizes()[1]
+        if self._use_kv_cache and limit == 1:
+            raise ValueError(
+                "A static-shape KV cache .pte takes 1 token per call, so lm-eval would "
+                "score each token from only the one before it. This eval needs a "
+                "dynamic-shape export, the default (no --disable_dynamic_shape)."
+            )
+        if limit < self._max_seq_length:
+            logging.warning("Lowering max_seq_length to %d, the .pte's limit", limit)
+            self._max_seq_length = limit
 
     def _model_call(self, inps):
         # Given inps (tokens), return the logits from a single forward call
-        # inps: Tensor of shape (1, max_seq_len - 1)
-        # logits: Tensor of shape (1, max_seq_len - 1, vocab_size)
+        # inps: Tensor of shape (1, max_length)
+        # logits: Tensor of shape (1, max_length, vocab_size)
         result = []
         if self._use_kv_cache:
             pos_tensor = torch.tensor([0], dtype=torch.int64, device=self.device)
@@ -241,9 +253,7 @@ def gen_eval_wrapper(
         return ETPybindEvalWrapper(
             model=model,
             tokenizer=tokenizer,
-            # Exported model takes at most (max_seq_length - 1) tokens.
-            # Note that the eager model takes at most max_seq_length tokens.
-            max_seq_length=llm_config.export.max_seq_length - 1,
+            max_seq_length=llm_config.export.max_seq_length,
         )
 
     pt2e_quant_params, quantizers, quant_dtype = get_quantizer_and_quant_params(

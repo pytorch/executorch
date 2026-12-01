@@ -13,6 +13,10 @@ model:
   use_attention_sink: "4,124"
 
 export:
+  # window_size + 1, the most tokens one call can take. The pybind Python
+  # runner (runner/native.py) sends the whole prompt in one call, so it takes
+  # prompts of at most 125 tokens.
+  max_seq_length: 125
   # sink_size + 2 * window_size: attention sink reads that many RoPE rows.
   max_context_length: 252
 
