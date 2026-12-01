@@ -31,6 +31,13 @@ DEFINE_int32(
     0,
     "Context cap; zero uses model metadata (CUDA: the cell pool shared evenly)");
 DEFINE_int32(max_decode_sequences, 4, "Maximum decodes in a batch");
+DEFINE_int32(
+    max_static_method_tokens,
+    -1,
+    "CUDA without DFlash: leave out the static forward_N methods wider than "
+    "this; the steps they would serve run through forward_others. Needs an "
+    "artifact that publishes get_forward_others_min_tokens. Negative keeps "
+    "every static method");
 DEFINE_int32(max_inflight_requests, 4, "Maximum admitted requests");
 DEFINE_int32(
     prefix_cache_entries,
@@ -133,6 +140,7 @@ create_muse_glimmer_batching_runtime() {
   backend.bos_id = FLAGS_bos_id;
   backend.use_dflash = FLAGS_dflash;
   backend.dflash_n_draft = FLAGS_dflash_n_draft;
+  backend.max_static_method_tokens = FLAGS_max_static_method_tokens;
   auto created = create_muse_glimmer_backend(backend);
   if (!created.ok())
     throw std::runtime_error(

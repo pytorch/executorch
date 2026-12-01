@@ -14,7 +14,7 @@ from dataclasses import replace
 from unittest.mock import patch
 
 import torch
-from executorch.examples.models.muse_glimmer.export import common
+from executorch.examples.models.muse_glimmer.export import common, export_solo
 from executorch.examples.models.muse_glimmer.export.export_solo import (
     export_cuda_batching,
 )
@@ -32,50 +32,90 @@ class CapturedPrograms(Exception):
     pass
 
 
+CONFIG = replace(
+    TINY_CONFIG,
+    dim=32,
+    n_layers=2,
+    head_dim=8,
+    max_seq_len=128,
+    global_attn_cfg="[16,0]",
+)
+
+
+def capture_programs(target, test, max_kv_seqs=4, **kwargs):
+    """The programs and constant methods export_cuda_batching hands to
+    lowering."""
+    captured = {}
+    constants = {}
+
+    def capture(programs, **lowering):
+        captured.update(programs)
+        constants.update(lowering["constant_methods"])
+        raise CapturedPrograms
+
+    stub = torch.export.export(torch.nn.Identity(), (torch.ones(2, 2),))
+    with (
+        tempfile.TemporaryDirectory() as out,
+        patch("executorch.exir.to_edge_transform_and_lower", side_effect=capture),
+        patch.object(common, "export_vision_encoder", return_value=stub),
+        test.assertRaises(CapturedPrograms),
+    ):
+        export_cuda_batching(
+            target,
+            CONFIG,
+            out,
+            **{
+                "max_step_tokens": 32,
+                "max_cells": 128,
+                "forward_sizes": (1, 2, 4, 8),
+                "kv_layout": "sequence",
+                "max_kv_seqs": max_kv_seqs,
+                "vision_model": torch.nn.Identity(),
+                "pos_embed_table": torch.ones(4, 32),
+                "max_vision_patches": 4,
+                **kwargs,
+            },
+        )
+    return captured, constants
+
+
+def dim_range(program, input_index, dim):
+    """The exported range of one user input's dimension."""
+    names = program.graph_signature.user_inputs
+    node = next(
+        n
+        for n in program.graph.nodes
+        if n.op == "placeholder" and n.name == names[input_index]
+    )
+    size = node.meta["val"].shape[dim]
+    if isinstance(size, int):
+        return size, size
+    bounds = program.range_constraints[size.node.expr]
+    return int(bounds.lower), int(bounds.upper)
+
+
+def tiny_target():
+    torch.manual_seed(42)
+    target = MuseGlimmerModel(CONFIG).to(torch.bfloat16).eval()
+    target.activation_dtype = torch.bfloat16
+    return target
+
+
 @unittest.skipUnless(
     importlib.util.find_spec("triton"), "export_cuda_batching needs Triton"
 )
 class SequenceExportInputsTest(unittest.TestCase):
     def test_small_logits_example_preserves_token_and_embedding_capacity(self):
-        torch.manual_seed(42)
-        config = replace(
-            TINY_CONFIG,
-            dim=32,
-            n_layers=2,
-            head_dim=8,
-            max_seq_len=128,
-            global_attn_cfg="[16,0]",
-        )
-        target = MuseGlimmerModel(config).to(torch.bfloat16).eval()
-        target.activation_dtype = torch.bfloat16
+        config = CONFIG
+        target = tiny_target()
         reference = copy.deepcopy(target)
         reference.set_max_prefill_chunk(32)
-        captured = {}
-
-        def capture(programs, **kwargs):
-            captured.update(programs)
-            raise CapturedPrograms
-
-        stub = torch.export.export(torch.nn.Identity(), (torch.ones(2, 2),))
-        with (
-            tempfile.TemporaryDirectory() as out,
-            patch("executorch.exir.to_edge_transform_and_lower", side_effect=capture),
-            patch.object(common, "export_vision_encoder", return_value=stub),
-            self.assertRaises(CapturedPrograms),
-        ):
-            export_cuda_batching(
-                target,
-                config,
-                out,
-                max_step_tokens=32,
-                max_cells=128,
-                forward_sizes=(1, 2, 4, 8),
-                kv_layout="sequence",
-                max_kv_seqs=4,
-                vision_model=torch.nn.Identity(),
-                pos_embed_table=torch.ones(4, 32),
-                max_vision_patches=4,
-            )
+        # 32 sequences let a step select every row of its widest width, and
+        # tuning at 12 tokens runs the 32-token call away from the traced
+        # width.
+        captured, _ = capture_programs(
+            target, self, max_kv_seqs=32, tune_step_tokens=12
+        )
 
         cache_config = CacheConfig(
             n_layers=config.n_layers,
@@ -117,3 +157,68 @@ class SequenceExportInputsTest(unittest.TestCase):
                     torch.testing.assert_close(
                         actual, expected[:count], atol=5e-2, rtol=0
                     )
+
+    def test_dynamic_bounds_follow_the_widest_forward_and_the_sequences(self):
+        # forward_others takes any width from five tokens, below the widest
+        # static method, and it and sample_argmax take a row per resident
+        # sequence, but never fewer than the widest static method's rows or
+        # six; sample takes at most SAMPLE_CALL_ROWS of them per call.
+        for sizes, max_kv_seqs, rows in (
+            ((1, 2, 4), 1, 6),
+            ((1, 2, 4), 4, 6),
+            ((1, 2, 4, 8), 4, 8),
+            ((1, 2, 4, 8), 16, 16),
+            ((1, 2, 4, 8), 64, 32),
+        ):
+            with (
+                self.subTest(forward_sizes=sizes, max_kv_seqs=max_kv_seqs),
+                patch.object(export_solo, "SAMPLE_CALL_ROWS", 6),
+            ):
+                captured, constants = capture_programs(
+                    tiny_target(), self, forward_sizes=sizes, max_kv_seqs=max_kv_seqs
+                )
+                others = captured["forward_others"]
+                self.assertEqual(dim_range(others, 0, 1), (5, 32))
+                self.assertEqual(
+                    constants["get_forward_others_min_tokens"],
+                    dim_range(others, 0, 1)[0],
+                )
+                self.assertEqual(dim_range(others, 2, 0), (5, rows))
+                self.assertEqual(
+                    dim_range(captured["forward_from_embeddings"], 2, 0), (5, rows)
+                )
+                self.assertEqual(dim_range(captured["sample_argmax"], 0, 0), (1, rows))
+                self.assertEqual(dim_range(captured["sample"], 0, 0), (1, min(rows, 6)))
+        # The cell layout bounds the rows by CELL_MAX_SEQS, capped by the
+        # widest step, traces the selector at that bound, and tunes no
+        # narrower than it.
+        captured, _ = capture_programs(tiny_target(), self, kv_layout="cell")
+        others = captured["forward_others"]
+        self.assertEqual(dim_range(others, 2, 0), (5, 32))
+        self.assertEqual(others.example_inputs[0][2].numel(), 32)
+        self.assertEqual(dim_range(captured["sample_argmax"], 0, 0), (1, 32))
+        with self.assertRaisesRegex(ValueError, "tune_step_tokens"):
+            capture_programs(tiny_target(), self, kv_layout="cell", tune_step_tokens=31)
+
+    def test_dynamic_methods_tune_at_the_requested_width(self):
+        target = tiny_target()
+        captured, _ = capture_programs(target, self, tune_step_tokens=12)
+        for name in ("forward_others", "forward_from_embeddings"):
+            with self.subTest(method=name):
+                tokens, positions, _ = captured[name].example_inputs[0]
+                self.assertEqual(tokens.shape[1], 12)
+                self.assertEqual(positions.numel(), 12)
+        # By default batched steps tune at a prompt chunk beside the widest
+        # static step, and a single sequence's prompt chunks at their full width.
+        with patch.object(export_solo, "DEFAULT_TUNE_PREFILL_CHUNK", 4):
+            for max_kv_seqs, width in ((4, 12), (1, 32)):
+                captured, _ = capture_programs(
+                    tiny_target(), self, max_kv_seqs=max_kv_seqs
+                )
+                tokens, _, _ = captured["forward_others"].example_inputs[0]
+                self.assertEqual(tokens.shape[1], width)
+        for width in (7, 33):
+            with self.subTest(tune_step_tokens=width), self.assertRaisesRegex(
+                ValueError, "tune_step_tokens"
+            ):
+                capture_programs(target, self, tune_step_tokens=width)

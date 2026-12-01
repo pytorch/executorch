@@ -17,4 +17,8 @@ namespace executorch::backends::cuda {
 // Backend id under which the CUDA backend registers (see cuda_backend.cpp).
 inline constexpr char kCudaBackendId[] = "CudaBackend";
 
+// Eager calls a graph-enabled method runs before the next one captures its
+// CUDA graph; every call after the capture replays it.
+inline constexpr int kCudaGraphWarmupSteps = 3;
+
 } // namespace executorch::backends::cuda

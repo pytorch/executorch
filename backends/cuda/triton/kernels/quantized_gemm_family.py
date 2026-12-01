@@ -41,8 +41,12 @@ from typing import Callable, Optional, Sequence
 
 import torch
 import triton
-from executorch.backends.cuda.triton.kernels.quantized_gemm_utils import splitk_reduce
+from executorch.backends.cuda.triton.kernels.quantized_gemm_utils import (
+    SPLIT_K_CANDIDATES,
+    splitk_reduce,
+)
 from executorch.backends.cuda.utils.cpu_count import available_cpu_count
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.library import triton_op, wrap_triton
 
 try:
@@ -577,4 +581,73 @@ def launch_split_k_gemm(
     return out
 
 
-__all__ = ["QuantizedGemmFamily", "launch_split_k_gemm"]
+def launch_dynamic_m_tiles(
+    kernel,
+    tiles: Sequence,
+    *,
+    bucket: int,
+    m,
+    n: int,
+    k_split_units: int,
+    device: torch.device,
+    block_m: int,
+    inputs: Sequence,
+    shape_args: Sequence,
+    **constexprs,
+) -> torch.Tensor:
+    """Runs one fixed tile per row range of a dynamic M up to ``bucket`` and
+    returns the BF16 [m, n] output, with ``launch_split_k_gemm``'s calling
+    convention plus the ``MIN_M``/``MAX_M`` row range each tile guards.
+
+    ``tiles`` are (rows, BLOCK_M, BLOCK_N, num_warps, stages), ascending, each
+    serving M in (previous rows, rows]; a range provably below M is not
+    launched. Split-K is the smallest candidate whose narrowest launched grid
+    covers the device's SMs: a split timed at one row count misses at others.
+    """
+    launched = []
+    min_m = 0
+    for tile in tiles:
+        if tile[0] > bucket:
+            break
+        if not statically_known_true(m > tile[0]):
+            launched.append((min_m, tile))
+        min_m = tile[0]
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    ctas = min(
+        triton.cdiv(n, bn) * triton.cdiv(rows, bm)
+        for _, (rows, bm, bn, _, _) in launched
+    )
+    legal = [c for c in SPLIT_K_CANDIDATES if c <= k_split_units]
+    split_k = next((c for c in legal if ctas * c >= sms), legal[-1])
+    out = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+    if split_k > 1:
+        partial = torch.empty((split_k, bucket, n), dtype=torch.float32, device=device)
+        stride_os = partial.stride(0)
+    else:
+        partial = out
+        stride_os = 0
+    # One tile serves M; it writes every row below M, zeros from an empty split.
+    for min_m, (rows, bm, bn, warps, stages) in launched:
+        wrap_triton(kernel)[(triton.cdiv(n, bn), triton.cdiv(rows, bm), split_k)](
+            *inputs,
+            partial,
+            *shape_args,
+            stride_os,
+            partial.stride(-2),
+            partial.stride(-1),
+            SPLIT_K=split_k,
+            MIN_M=min_m,
+            MAX_M=rows,
+            BLOCK_M=bm,
+            BLOCK_N=bn,
+            PIPELINE_STAGES=stages,
+            num_warps=warps,
+            num_stages=stages,
+            **constexprs,
+        )
+    if split_k > 1:
+        splitk_reduce(partial, out, block_m)
+    return out
+
+
+__all__ = ["QuantizedGemmFamily", "launch_dynamic_m_tiles", "launch_split_k_gemm"]

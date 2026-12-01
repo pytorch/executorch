@@ -190,6 +190,18 @@ class BatchingStepForwardTest(unittest.TestCase):
                 vision_fp32_mm="triton",
             )
 
+    def test_nvfp4_kv_cache_rejects_dflash(self) -> None:
+        with self.assertRaisesRegex(ValueError, "NVFP4 off-graph KV cache"):
+            export_cuda_batching(
+                build_random_tiny_model(),
+                TINY_CONFIG,
+                ".",
+                max_step_tokens=16,
+                max_cells=128,
+                dflash_draft=torch.nn.Module(),
+                kv_cache_dtype="nvfp4",
+            )
+
 
 class BatchingExportTest(unittest.TestCase):
     MAX_STEP = 16
@@ -404,5 +416,53 @@ class BatchingExportTest(unittest.TestCase):
             self.assertEqual(constant("get_n_caches"), TINY_CONFIG.n_layers)
             self.assertEqual(constant("get_max_prefill_chunk"), self.MAX_STEP)
             self.assertEqual(constant("get_min_prefill_chunk"), 5)
+            self.assertEqual(constant("get_forward_others_min_tokens"), 5)
             # LogitsToKeepMode::Selected.
             self.assertEqual(constant("get_logits_to_keep_mode"), 2)
+
+    def test_nvfp4_kv_cache_publishes_its_storage_dtype(self) -> None:
+        from executorch.backends.cuda.passes.lower_offgraph_kv import (
+            OFFGRAPH_KV_COMPILE_SPEC,
+        )
+        from executorch.exir.lowered_backend_module import get_lowered_submodules
+        from executorch.extension.llm.export.model_metadata import (
+            OFFGRAPH_KV_DTYPE_METHOD,
+            write_offgraph_kv_dtype,
+        )
+        from executorch.runtime import Runtime, Verification
+
+        with (
+            tempfile.TemporaryDirectory() as ckpt_dir,
+            tempfile.TemporaryDirectory() as out_dir,
+        ):
+            save_checkpoint(ckpt_dir)
+            model, config = load_prequantized_model(
+                ckpt_dir, max_seq_len=TINY_CONFIG.max_seq_len
+            )
+            program = export_cuda_batching(
+                model,
+                config,
+                out_dir,
+                max_step_tokens=self.MAX_STEP,
+                forward_sizes=(1, 4),
+                max_cells=self.MAX_CELLS,
+                kv_cache_dtype="nvfp4",
+            )
+            for name in ("forward_1", "forward_4", "forward_others"):
+                (lowered,) = get_lowered_submodules(
+                    program.exported_program(name).graph_module
+                )
+                specs = {spec.key: spec.value for spec in lowered[1].compile_specs}
+                manifest = json.loads(specs[OFFGRAPH_KV_COMPILE_SPEC])
+                self.assertEqual(manifest["kv_dtype"], "nvfp4", name)
+            loaded = Runtime.get().load_program(
+                os.path.join(out_dir, "model.pte"), verification=Verification.Minimal
+            )
+            self.assertEqual(
+                {
+                    OFFGRAPH_KV_DTYPE_METHOD: loaded.load_method(
+                        OFFGRAPH_KV_DTYPE_METHOD
+                    ).execute([])[0]
+                },
+                write_offgraph_kv_dtype("nvfp4"),
+            )

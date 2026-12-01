@@ -12,23 +12,26 @@ torchao's default. Like the INT4 path, the code here runs during eager inference
 and AOTI export tracing — it does NOT run at .pte runtime.
 
 At .pte runtime, the captured graph is executed by the AOTI-generated .so:
-  - ``triton::int8_quantized_gemm_m{M}`` is a Triton W8A8 DP4A kernel compiled
-    into it (see triton/kernels/int8_quantized_gemm.py).
+  - ``triton::int8_quantized_gemm_m{M}`` is a Triton kernel compiled into it:
+    W8A8 DP4A for M <= 4, W8A16 tensor-core tiles for M in 8..128 (see
+    triton/kernels/int8_quantized_gemm.py).
   - The inline dequant + F.linear is compiled by inductor into fused Triton
     dequant + matmul kernels.
 
 Only weight-only INT8 (``target_dtype`` int8, no activation quantization) takes
 this path; anything else uses the tensor's own dequantize + F.linear. Within it
 (``_gemm_family_dispatch.quantized_linear``): when a Triton kernel can run, the
-smallest bucket of ``INT8_QUANTIZED_GEMM`` that supports the inputs (static
-M <= 4 takes its own bucket; a dynamic M provably within [1, 4] takes the
-smallest bucket that holds it). Everything else (prefill, an unbounded dynamic
-M, unsupported group sizes, K or dtypes, CPU eager) uses inline dequant +
-F.linear, never an error.
+smallest bucket of ``INT8_QUANTIZED_GEMM`` that supports the inputs (a static
+M or a dynamic M provably within [1, 128] takes the smallest bucket that holds
+it), except a dynamic M past 4 rows on a weight too small for the fixed tiles
+to pay off (``dynamic_m_prefers_dequant``). Everything else (prefill, an
+unbounded dynamic M, unsupported group sizes, K or dtypes, CPU eager) uses
+inline dequant + F.linear, never an error.
 
-Keeping INT8 on a fused DP4A path lets mixed-precision recipes (e.g. INT8
-edge-layer v_proj/down_proj + INT4 elsewhere) keep ALL decode linears fused
-instead of materializing the full dequantized weight in HBM.
+Keeping INT8 on fused Triton kernels (W8A8 DP4A for M <= 4, W8A16 tiles up
+to 128 rows) lets mixed-precision recipes (e.g. INT8 edge-layer
+v_proj/down_proj + INT4 elsewhere) keep ALL decode linears fused instead of
+materializing the full dequantized weight in HBM.
 
 INT8 weights use the torchao ``IntxUnpackedToInt8Tensor`` subclass:
   qdata : [N, K]          int8 (one value per element, natural k order)
@@ -95,6 +98,7 @@ def _(func, types, args, kwargs):
         return F.linear(input_tensor, weight.dequantize(), bias)
 
     from executorch.backends.cuda.triton.kernels.int8_quantized_gemm import (
+        dynamic_m_prefers_dequant,
         INT8_QUANTIZED_GEMM,
     )
 
@@ -110,4 +114,5 @@ def _(func, types, args, kwargs):
         weight_args,
         bias,
         lambda x_2d: _unit_dq_mm_int8(x_2d, *weight_args),
+        dynamic_m_prefers_dequant,
     )

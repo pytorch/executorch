@@ -19,18 +19,28 @@ and decode methods:
 - ``forward_{N}`` for each N in ``--forward-sizes`` (default 1, 2, 4, ..., 64):
   T = K = N, static, each captured into a CUDA graph at runtime, its quantized
   linears traced through the smallest QuantizedGemmFamily bucket holding N.
-- ``forward_others``: T in [max N, ``--max-step-tokens``], dynamic.
+- ``forward_others``: T in [5, ``--max-step-tokens``], dynamic, its kernels
+  tuned at ``--tune-step-tokens``; it publishes that minimum
+  (``get_forward_others_min_tokens``). CudaExecutor runs it for the steps wider
+  than every static method, or in place of the wider static methods with
+  ``CudaExecutorOptions::max_static_method_tokens``, so the two can be compared
+  at one batch size on one artifact.
 - ``sample`` / ``sample_argmax`` (extension/llm/batching/sampler.py), so logits
   stay on the device; ``--logits`` returns them to the host instead.
 
-Every sequence of a batch shares one pool of ``--max-cells`` per-token cells.
-The sizes stop at 64, the widest quantized GEMM bucket: above it the quantized
-linears take dequant + matmul, which ``forward_others`` runs unpadded.
+Every sequence of a batch shares one pool of ``--max-cells`` per-token cells,
+or, with ``--kv-layout sequence``, keeps its own of ``--max-kv-seqs`` columns.
+The default sizes stop at 64; batched decode of more sequences adds wider ones
+(e.g. up to 512 for ``--max-kv-seqs 512``), whose quantized linears take the
+INT8 tiles up to 128 rows and the NVFP4 prefill kernels or dequant + matmul.
+``forward_others`` and the samplers take one selected row per sequence the
+cache holds, and at least the widest static size's.
 """
 
 import argparse
 import gc
 import json
+import os
 import types
 import warnings
 
@@ -107,6 +117,15 @@ _SUPPORTED_BACKENDS = ("cuda", "mlx")
 # Export + lower
 
 
+def _check_kv_cache_dtype(
+    kv_cache_dtype: str, backend: str, use_turboquant: bool
+) -> None:
+    if kv_cache_dtype not in ("bf16", "nvfp4"):
+        raise ValueError(f"Unsupported kv_cache_dtype: {kv_cache_dtype!r}")
+    if kv_cache_dtype == "nvfp4" and (backend != "cuda" or use_turboquant):
+        raise ValueError("The NVFP4 KV cache requires CUDA without TurboQuant")
+
+
 def export_and_lower(
     model: MuseGlimmerModel,
     config: MuseGlimmerConfig,
@@ -126,9 +145,13 @@ def export_and_lower(
     max_cells: int = 65536,
     kv_layout: str = "cell",
     max_kv_seqs: int = 4,
+    kv_cache_dtype: str = "bf16",
+    nvfp4_attn_act: str = "fp4",
+    tune_step_tokens: int | None = None,
 ) -> None:
     if use_offgraph_kv_cache and use_turboquant:
         raise ValueError("off-graph KV cache and TurboQuant are mutually exclusive")
+    _check_kv_cache_dtype(kv_cache_dtype, backend, use_turboquant)
     if backend == "mlx" and use_offgraph_kv_cache:
         if activation_dtype not in (torch.float16, torch.bfloat16):
             raise ValueError(
@@ -136,6 +159,14 @@ def export_and_lower(
             )
         if not 1 <= max_prefill_chunk <= config.max_seq_len:
             raise ValueError("max_prefill_chunk must be within [1, max_seq_len]")
+    if nvfp4_attn_act != "fp4":
+        if backend != "cuda":
+            raise ValueError("nvfp4_attn_act requires the CUDA backend")
+        from executorch.examples.models.muse_glimmer.source_transformations.nvfp4_attn_act import (
+            mark_attention_act,
+        )
+
+        mark_attention_act(model, nvfp4_attn_act)
     if backend == "cuda" and use_offgraph_kv_cache:
         if vision_fp32_mm != "none":
             raise ValueError("CUDA batching does not support vision_fp32_mm")
@@ -147,11 +178,13 @@ def export_and_lower(
             max_cells=max_cells,
             forward_sizes=forward_sizes or DEFAULT_FORWARD_SIZES,
             device_sampling=sample,
+            tune_step_tokens=tune_step_tokens,
             kv_layout=kv_layout,
             max_kv_seqs=max_kv_seqs,
             vision_model=vision_model,
             pos_embed_table=pos_embed_table,
             max_vision_patches=max_vision_patches,
+            kv_cache_dtype=kv_cache_dtype,
         )
     elif backend == "cuda":
         _export_cuda(
@@ -164,6 +197,7 @@ def export_and_lower(
             pos_embed_table=pos_embed_table,
             max_vision_patches=max_vision_patches,
             vision_fp32_mm=vision_fp32_mm,
+            kv_cache_dtype=kv_cache_dtype,
         )
     elif backend == "mlx":
         _export_mlx(
@@ -250,17 +284,31 @@ MAX_CELLS_METHOD = "get_offgraph_kv_max_cells"
 # Read by CudaExecutor in place of the cell count when each sequence keeps a
 # private history: the sequence columns of every layer's storage.
 MAX_KV_SEQS_METHOD = "get_offgraph_kv_max_seqs"
+# Read by CudaExecutor: the fewest tokens forward_others was exported for,
+# which its max_static_method_tokens requires (kDynamicMinTokensMethod).
+DYNAMIC_MIN_TOKENS_METHOD = "get_forward_others_min_tokens"
 # Read by MuseGlimmerCudaDFlashExecutor for the draft's own sequence columns,
 # mirroring kMaxSeqs in runtime/cuda_dflash_executor.h.
 DRAFT_MAX_KV_SEQS_METHOD = "get_draft_offgraph_kv_max_seqs"
 KV_LAYOUTS = ("cell", "sequence")
 # Static methods by default: powers of two up to the widest GEMM bucket.
 DEFAULT_FORWARD_SIZES = (1, 2, 4, 8, 16, 32, 64)
-# The device samplers' widest call: one row per resident session, and the cell
-# cache holds at most 64 sequences.
-MAX_SAMPLE_ROWS = 64
+# The dynamic methods' GEMM tiles are tuned at their example width. By default
+# that is a 512-token prompt (the batching smoke's) admitted beside a full
+# widest static decode batch: tiles tuned at the 4096-token bound fit 512 rows
+# in one wave on an A100 but need two for 513. The worker's prompt chunks reach
+# max_step_tokens minus its decodes, and such wide steps run about 2% (A100) to
+# 8% (RTX 5090) slower on these tiles; --tune-step-tokens trades the two.
+DEFAULT_TUNE_PREFILL_CHUNK = 512
 SAMPLE_METHOD = "sample"
 ARGMAX_METHOD = "sample_argmax"
+# The full sampler sorts each row's vocabulary, so its temporaries grow with the
+# rows of a call (vocabulary 202048: 0.65 GB at 64 rows, 3.5 GB at 512) while
+# its time per row does not shrink (A100: 2.6 ms per 64 rows, 19 ms for 512).
+# It takes at most this many rows per call, and CudaExecutor samples a wider
+# step in several; all-greedy steps take sample_argmax, which needs no sort,
+# over every selected row at once.
+SAMPLE_CALL_ROWS = 64
 
 
 def step_width_spec(method: str) -> bytes:
@@ -331,6 +379,39 @@ def add_kv_layout_arguments(parser) -> None:
         default=4,
         help="CUDA with --kv-layout sequence: sequences resident at once.",
     )
+    parser.add_argument(
+        "--tune-step-tokens",
+        type=int,
+        default=None,
+        help="CUDA with --use-offgraph-kv-cache: the step width forward_others "
+        "(and forward_from_embeddings) tune their kernels at. Default: "
+        f"{DEFAULT_TUNE_PREFILL_CHUNK} plus the widest --forward-sizes, at most "
+        "--max-step-tokens; --max-step-tokens with --kv-layout sequence "
+        "--max-kv-seqs 1.",
+    )
+
+
+def add_nvfp4_act_argument(parser) -> None:
+    parser.add_argument(
+        "--nvfp4-act",
+        choices=("auto", "w4a4", "w4a8", "w4a16"),
+        default=None,
+        help="CUDA NVFP4 activation mode, sets ET_CUDA_NVFP4_ACT (default: "
+        "the environment's value, else auto). auto times W4A4 against W4A16 "
+        "per shape when native FP4 is available, and single-token decode W4A16 "
+        "against the INT8-activation W4A8 GEMV on other NVIDIA GPUs (2..64 rows "
+        "take the small-M kernels, see ET_CUDA_NVFP4_SMALL_M); w4a4 forces FP4 "
+        "activations (native FP4 required), w4a8 forces the W4A8 decode GEMV "
+        "(NVIDIA only), w4a16 forces BF16 activations.",
+    )
+
+
+def apply_nvfp4_act_argument(parser, args) -> None:
+    if args.nvfp4_act is None:
+        return
+    if args.backend != "cuda":
+        parser.error("--nvfp4-act is only supported with --backend cuda.")
+    os.environ["ET_CUDA_NVFP4_ACT"] = args.nvfp4_act
 
 
 def batched_sequence_manifest(
@@ -365,8 +446,26 @@ def cell_manifest(sequence_manifest: str, max_cells: int) -> str:
     return json.dumps(manifest, sort_keys=True, separators=(",", ":"))
 
 
-def sampler_programs(vocab_size: int, max_rows: int = MAX_SAMPLE_ROWS):
-    """The device samplers, over up to ``max_rows`` float32 logits rows."""
+def max_selected_rows(widest_static: int, max_step_tokens: int, step_rows: int) -> int:
+    """The most logits rows one step selects, and so the samplers' widest call.
+
+    A static step selects every one of its rows; any other step at most
+    ``step_rows`` (one per resident sequence, or every row of a DFlash
+    verification's blocks), and no step more than it carries. Bounding the
+    dynamic selector here rather than at the step width keeps its
+    memory-planned FP32 logits output at this many rows instead of
+    ``max_step_tokens``. It stays above forward_others' narrowest step, as
+    torch.export needs a Dim's max above its min.
+    """
+    return min(
+        max_step_tokens, max(_CUDA_MIN_PREFILL_CHUNK + 1, widest_static, step_rows)
+    )
+
+
+def sampler_programs(vocab_size: int, max_rows: int):
+    """The device samplers for steps of up to ``max_rows`` float32 logits rows:
+    ``sample_argmax`` over all of them, ``sample`` over at most
+    ``SAMPLE_CALL_ROWS`` per call."""
     from executorch.extension.llm.batching.sampler import (
         BatchArgmax,
         BatchSampler,
@@ -374,18 +473,24 @@ def sampler_programs(vocab_size: int, max_rows: int = MAX_SAMPLE_ROWS):
     )
     from torch.export import Dim, export
 
-    rows = Dim("sample_rows", min=1, max=max_rows)
-    logits = torch.zeros(max_rows, vocab_size)
-    params = torch.zeros(max_rows, NUM_PARAMS)
+    sample_rows = min(max_rows, SAMPLE_CALL_ROWS)
+    rows = Dim("sample_rows", min=1, max=sample_rows)
+    argmax_rows = Dim("argmax_rows", min=1, max=max_rows)
     return {
         SAMPLE_METHOD: export(
             BatchSampler(),
-            (logits, params),
+            (
+                torch.zeros(sample_rows, vocab_size),
+                torch.zeros(sample_rows, NUM_PARAMS),
+            ),
             dynamic_shapes=({0: rows}, {0: rows}),
             strict=True,
         ),
         ARGMAX_METHOD: export(
-            BatchArgmax(), (logits,), dynamic_shapes=({0: rows},), strict=True
+            BatchArgmax(),
+            (torch.zeros(max_rows, vocab_size),),
+            dynamic_shapes=({0: argmax_rows},),
+            strict=True,
         ),
     }
 
@@ -426,12 +531,19 @@ def export_cuda_batching(  # noqa: C901
     max_vision_patches: int = 16384,
     kv_layout: str = "cell",
     max_kv_seqs: int = 4,
+    kv_cache_dtype: str = "bf16",
+    tune_step_tokens: int | None = None,
 ):
     """Exports the forward methods and writes the artifact.
 
     ``kv_layout`` picks the KV cache the program addresses: ``cell`` shares
     one pool of ``max_cells`` cells among every sequence, ``sequence`` keeps
     ``max_kv_seqs`` private histories of up to ``config.max_seq_len`` each.
+    ``kv_cache_dtype="nvfp4"`` stores it as NVFP4 (``nvfp4_kv.py``).
+    ``tune_step_tokens`` is the width the dynamic methods are traced and their
+    kernels tuned at (default: a 512-token chunk plus the widest static size,
+    capped at ``max_step_tokens``; ``max_step_tokens`` for a single sequence);
+    they still take any width up to ``max_step_tokens``.
 
     With ``vision_model`` the token forwards are unchanged, and image prompts run
     through three more methods: ``vision_encoder``, ``embed_text`` and a dynamic
@@ -444,12 +556,16 @@ def export_cuda_batching(  # noqa: C901
     from executorch.backends.cuda.cuda_backend import CudaBackend
     from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
     from executorch.backends.cuda.passes.lower_offgraph_kv import (
+        CELL_MAX_SEQS,
         OFFGRAPH_KV_COMPILE_SPEC,
         OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC,
     )
     from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
         enable_offgraph_kv_cache,
         offgraph_kv_cache_geometry,
+    )
+    from executorch.examples.models.muse_glimmer.source_transformations.nvfp4 import (
+        install_nvfp4_gate_up_epilogues,
     )
     from executorch.exir import (
         EdgeCompileConfig,
@@ -461,6 +577,7 @@ def export_cuda_batching(  # noqa: C901
     from executorch.extension.llm.export.model_metadata import (
         write_logits_to_keep_mode,
         write_max_context_len,
+        write_offgraph_kv_dtype,
     )
     from torch.export import Dim, export
 
@@ -469,6 +586,15 @@ def export_cuda_batching(  # noqa: C901
     sequence_layout = kv_layout == "sequence"
     if sequence_layout and max_kv_seqs <= 0:
         raise ValueError("the sequence layout needs max_kv_seqs > 0")
+    nvfp4_kv = kv_cache_dtype == "nvfp4"
+    if nvfp4_kv:
+        if dflash_draft is not None:
+            raise ValueError("the NVFP4 off-graph KV cache does not support DFlash")
+        from executorch.examples.models.muse_glimmer.source_transformations.nvfp4_kv import (
+            check_nvfp4_kv_cache_supported,
+        )
+
+        check_nvfp4_kv_cache_supported(model)
     has_vision = vision_model is not None and pos_embed_table is not None
     if (vision_model is None) != (pos_embed_table is None):
         raise ValueError("vision_model and pos_embed_table must be given together")
@@ -492,8 +618,8 @@ def export_cuda_batching(  # noqa: C901
     widest_static = forward_sizes[-1] if forward_sizes else 0
     if not forward_sizes or forward_sizes[0] != 1:
         raise ValueError(f"forward_sizes must include 1, got {forward_sizes}")
-    # forward_others is dynamic from the widest static size, and its linears
-    # trace from five tokens.
+    # forward_others' linears trace from five tokens; narrower steps must fit a
+    # static method.
     if widest_static < _CUDA_MIN_PREFILL_CHUNK - 1:
         raise ValueError(
             f"the widest forward size must be at least {_CUDA_MIN_PREFILL_CHUNK - 1}, "
@@ -510,6 +636,29 @@ def export_cuda_batching(  # noqa: C901
         )
     if max_step_tokens >= config.max_seq_len:
         raise ValueError("max_step_tokens must be below the model's context")
+    if tune_step_tokens is None:
+        # A single sequence never shares a step with decodes: its dynamic
+        # steps are prompt chunks, tuned at their full width like the in-graph
+        # prefill.
+        if sequence_layout and max_kv_seqs == 1:
+            tune_step_tokens = max_step_tokens
+        else:
+            tune_step_tokens = min(
+                max_step_tokens, DEFAULT_TUNE_PREFILL_CHUNK + widest_static
+            )
+    step_rows = max_kv_seqs if sequence_layout else CELL_MAX_SEQS
+    if dflash_draft is not None:
+        step_rows = max(step_rows, max_draft_owners * draft_metadata["get_block_size"])
+    selected_rows = max_selected_rows(widest_static, max_step_tokens, step_rows)
+    # The cell layout's selected-rows example must fit the traced step.
+    narrowest = max(
+        widest_static, _CUDA_MIN_PREFILL_CHUNK, 0 if sequence_layout else selected_rows
+    )
+    if not narrowest <= tune_step_tokens <= max_step_tokens:
+        raise ValueError(
+            f"tune_step_tokens must be in [{narrowest}, {max_step_tokens}], "
+            f"got {tune_step_tokens}"
+        )
 
     inductor_config.coordinate_descent_tuning = False
     inductor_config.aot_inductor.compile_wrapper_opt_level = "O0"
@@ -519,7 +668,12 @@ def export_cuda_batching(  # noqa: C901
     if hasattr(inductor_config, "cpp_cache_precompile_headers"):
         inductor_config.cpp_cache_precompile_headers = False
 
-    single_manifest = enable_offgraph_kv_cache(model, max_step_tokens)
+    nvfp4_epilogues = install_nvfp4_gate_up_epilogues(model)
+    if nvfp4_epilogues:
+        print(
+            f"[muse_glimmer cuda batching] NVFP4 gate/up epilogues: {nvfp4_epilogues}"
+        )
+    single_manifest = enable_offgraph_kv_cache(model, max_step_tokens, kv_cache_dtype)
     manifest = (
         batched_sequence_manifest(single_manifest, max_kv_seqs)
         if sequence_layout
@@ -530,16 +684,11 @@ def export_cuda_batching(  # noqa: C901
         materialize_runtime_buffers(model, dtype=torch.bfloat16)
     geometry = offgraph_kv_cache_geometry(model)
 
-    # The selected logits feed the device samplers, which take at most
-    # MAX_SAMPLE_ROWS rows, so a step never selects more. Bounding the selector
-    # there instead of at the step width keeps the memory-planned FP32 logits
-    # output at MAX_SAMPLE_ROWS * vocab rather than max_step_tokens * vocab.
-    max_selected_rows = min(max_step_tokens, MAX_SAMPLE_ROWS)
-    example_rows = _CUDA_MIN_PREFILL_CHUNK if sequence_layout else max_selected_rows
-    width = Dim(
-        "width", min=max(widest_static, _CUDA_MIN_PREFILL_CHUNK), max=max_step_tokens
-    )
-    rows = Dim("rows", min=_CUDA_MIN_PREFILL_CHUNK, max=max_selected_rows)
+    example_rows = _CUDA_MIN_PREFILL_CHUNK if sequence_layout else selected_rows
+    # forward_others takes any width its linears trace for, not only the steps
+    # wider than every static method, so a runtime may run it in their place.
+    width = Dim("width", min=_CUDA_MIN_PREFILL_CHUNK, max=max_step_tokens)
+    rows = Dim("rows", min=_CUDA_MIN_PREFILL_CHUNK, max=selected_rows)
     programs = {}
     with (
         common.BoundMethodForward(model, types.MethodType(step_forward, model)),
@@ -557,14 +706,14 @@ def export_cuda_batching(  # noqa: C901
                 strict=True,
             )
         print(
-            f"Exporting forward_others (T in [{max(widest_static, _CUDA_MIN_PREFILL_CHUNK)}, "
+            f"Exporting forward_others (T in [{_CUDA_MIN_PREFILL_CHUNK}, "
             f"{max_step_tokens}])..."
         )
         programs["forward_others"] = export(
             model,
             (
-                torch.zeros((1, max_step_tokens), dtype=torch.long),
-                torch.arange(max_step_tokens, dtype=torch.long),
+                torch.zeros((1, tune_step_tokens), dtype=torch.long),
+                torch.arange(tune_step_tokens, dtype=torch.long),
                 torch.zeros(example_rows, dtype=torch.long),
             ),
             dynamic_shapes=({1: width}, {0: width}, {0: rows}),
@@ -587,8 +736,10 @@ def export_cuda_batching(  # noqa: C901
             programs[EMBEDDINGS_METHOD] = export(
                 model,
                 (
-                    torch.zeros((1, max_step_tokens, config.dim), dtype=torch.bfloat16),
-                    torch.arange(max_step_tokens, dtype=torch.long),
+                    torch.zeros(
+                        (1, tune_step_tokens, config.dim), dtype=torch.bfloat16
+                    ),
+                    torch.arange(tune_step_tokens, dtype=torch.long),
                     torch.zeros(example_rows, dtype=torch.long),
                 ),
                 dynamic_shapes=(
@@ -624,7 +775,7 @@ def export_cuda_batching(  # noqa: C901
     verifiers = {}
     if device_sampling:
         print(f"Exporting {SAMPLE_METHOD} and {ARGMAX_METHOD}...")
-        programs.update(sampler_programs(config.vocab_size))
+        programs.update(sampler_programs(config.vocab_size, selected_rows))
         if "draft_forward" in programs:
             from executorch.examples.models.muse_glimmer.export.export_dflash import (
                 cuda_owner_verifier_programs,
@@ -677,11 +828,13 @@ def export_cuda_batching(  # noqa: C901
     constant_methods.update(write_max_context_len(config.max_seq_len))
     constant_methods.update(write_logits_to_keep_mode("selected"))
     constant_methods["get_min_prefill_chunk"] = _CUDA_MIN_PREFILL_CHUNK
+    constant_methods[DYNAMIC_MIN_TOKENS_METHOD] = _CUDA_MIN_PREFILL_CHUNK
     constant_methods["use_sampling"] = False
     if sequence_layout:
         constant_methods[MAX_KV_SEQS_METHOD] = max_kv_seqs
     else:
         constant_methods[MAX_CELLS_METHOD] = max_cells
+    constant_methods.update(write_offgraph_kv_dtype(kv_cache_dtype))
     if "draft_forward" in programs:
         constant_methods.update(draft_metadata)
 
@@ -731,6 +884,7 @@ def _export_cuda(
     pos_embed_table: torch.Tensor | None = None,
     max_vision_patches: int = 16384,
     vision_fp32_mm: str = "none",
+    kv_cache_dtype: str = "bf16",
 ) -> None:
     import torch._inductor.config as inductor_config
     from executorch.backends.cuda.cuda_backend import CudaBackend
@@ -767,13 +921,19 @@ def _export_cuda(
         vision_cuda_source_transformations,
     )
 
-    # Always applied: bounds global-attention SDPA to the valid context via a
-    # runtime kv_len (O(context) decode). With use_turboquant=True it also swaps
-    # the global KV caches for TurboQuant TQ4.
+    # Swaps fused NVFP4 gate/up MLPs for the fused gated kernel and bounds
+    # global-attention SDPA to the valid context via a runtime kv_len
+    # (O(context) decode). With use_turboquant=True it also swaps the global KV
+    # caches for TurboQuant TQ4; with kv_cache_dtype="nvfp4" every layer gets an
+    # NVFP4 KV cache instead.
 
     max_prefill = min(config.max_seq_len - 1, model._sliding_window * 2)
     model.set_max_prefill_chunk(max_prefill)
-    cuda_source_transformations(model, use_turboquant=use_turboquant)
+    cuda_source_transformations(
+        model,
+        use_turboquant=use_turboquant,
+        use_nvfp4_kv_cache=kv_cache_dtype == "nvfp4",
+    )
 
     has_vision = vision_model is not None
     programs: dict[str, "torch.export.ExportedProgram"] = {}
@@ -1109,6 +1269,17 @@ def _export_mlx(
     print("Done.")
 
 
+def _validate_nvfp4_args(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> None:
+    if args.nvfp4_static_act and (args.backend != "cuda" or not args.gguf):
+        parser.error("--nvfp4-static-act requires --backend cuda and --gguf.")
+    if args.nvfp4_attn_act != "fp4" and args.backend != "cuda":
+        parser.error("--nvfp4-attn-act requires --backend cuda.")
+    if args.kv_cache_dtype == "nvfp4" and (args.backend != "cuda" or args.turboquant):
+        parser.error("--kv-cache-dtype nvfp4 requires CUDA without --turboquant.")
+
+
 def _validate_offgraph_prefill(
     parser: argparse.ArgumentParser,
     args: argparse.Namespace,
@@ -1262,8 +1433,41 @@ def main() -> None:
         help="Optional FP32-output linear implementation for vision blocks "
         "0-34. The default preserves the original all-BF16 encoder.",
     )
+    add_nvfp4_act_argument(parser)
+    parser.add_argument(
+        "--nvfp4-static-act",
+        action="store_true",
+        help="CUDA with an NVFP4 GGUF: use each weight's .input_scale as a "
+        "static activation scale instead of dynamic per-row scales.",
+    )
+    parser.add_argument(
+        "--kv-cache-dtype",
+        choices=("bf16", "nvfp4"),
+        default="bf16",
+        help="CUDA KV cache dtype. nvfp4 stores K/V as E2M1 codes with "
+        "E4M3 block scales per 16 head_dim elements and a unit global scale "
+        "(72 bytes per token-head at head_dim 128), read by attention kernels "
+        "that decode K/V exactly to FP16 in registers. The in-graph cache is "
+        "written by one fused norm/RoPE/quantize kernel; with "
+        "--use-offgraph-kv-cache the runtime-owned cache quantizes the "
+        "normalized, rotated BF16 K.",
+    )
+    parser.add_argument(
+        "--nvfp4-attn-act",
+        choices=("fp4", "mxfp8", "bf16"),
+        default="fp4",
+        help="Activation format of the NVFP4 attention projections (qko/qkv or "
+        "q/k/og, v, o): fp4 keeps the --nvfp4-act path; mxfp8 never uses FP4 "
+        "activations: large-M prefill runs MXFP8 x MXFP8 with the NVFP4 weights "
+        "converted in registers on native FP4 (SM120), BF16 activations "
+        "elsewhere (ET_CUDA_NVFP4_MXFP8_EMULATE=1 emulates MXFP8), and decode "
+        "and small M keep 8+-bit activations (W4A16, or W4A8 decode); bf16 "
+        "runs them weight-only (W4A16). The exact policy, including the "
+        "ET_CUDA_NVFP4_* overrides, is in the nvfp4_dispatch docstring.",
+    )
     args = parser.parse_args()
-
+    apply_nvfp4_act_argument(parser, args)
+    _validate_nvfp4_args(parser, args)
     _validate_offgraph_prefill(parser, args)
 
     if args.backend == "cuda" and not torch.cuda.is_available():
@@ -1297,6 +1501,7 @@ def main() -> None:
             max_seq_len=max_seq_len,
             backend=args.backend,
             activation_dtype=activation_dtype,
+            nvfp4_static_act_scale=args.nvfp4_static_act,
             **loader_kwargs,
         )
     elif args.mlx:
@@ -1361,6 +1566,9 @@ def main() -> None:
         max_cells=args.max_cells,
         kv_layout=args.kv_layout,
         max_kv_seqs=args.max_kv_seqs,
+        kv_cache_dtype=args.kv_cache_dtype,
+        nvfp4_attn_act=args.nvfp4_attn_act,
+        tune_step_tokens=args.tune_step_tokens,
     )
 
 

@@ -191,6 +191,7 @@ def export_dflash(
     forward_sizes=None,
     kv_layout: str = "cell",
     max_kv_seqs: int = 4,
+    tune_step_tokens: int | None = None,
 ) -> None:
     """Export DFlash target + draft to one CUDA or MLX .pte.
 
@@ -306,6 +307,7 @@ def export_dflash(
             max_vision_patches=max_vision_patches,
             kv_layout=kv_layout,
             max_kv_seqs=max_kv_seqs,
+            tune_step_tokens=tune_step_tokens,
         )
         return
 
@@ -1202,13 +1204,17 @@ def main() -> None:
     parser.add_argument("--max-draft-owners", type=int, default=4)
     from executorch.examples.models.muse_glimmer.export.export_solo import (
         add_kv_layout_arguments,
+        add_nvfp4_act_argument,
+        apply_nvfp4_act_argument,
     )
 
     add_kv_layout_arguments(parser)
     parser.add_argument("--forward-sizes", default="1,2,4,8,16,32,64")
+    add_nvfp4_act_argument(parser)
     args = parser.parse_args()
     logging.basicConfig()
     logging.getLogger("executorch.backends.cuda.cuda_backend").setLevel(logging.INFO)
+    apply_nvfp4_act_argument(parser, args)
 
     try:
         validate_dflash_export_options(args.backend, args.use_offgraph_kv_cache)
@@ -1244,6 +1250,7 @@ def main() -> None:
         forward_sizes=[int(n) for n in args.forward_sizes.split(",") if n],
         kv_layout=args.kv_layout,
         max_kv_seqs=args.max_kv_seqs,
+        tune_step_tokens=args.tune_step_tokens,
     )
 
 
