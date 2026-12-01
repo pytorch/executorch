@@ -7,6 +7,8 @@
  */
 
 #include <executorch/runtime/kernel/kernel_includes.h>
+#include <executorch/runtime/kernel/thread_parallel_interface.h>
+#include <algorithm>
 #include <cmath>
 #include <tuple>
 #include <type_traits>
@@ -77,16 +79,26 @@ void layer_norm(
   // avoids SIMD setup/tail-handling overhead for small normalized dimensions.
   constexpr size_t kSmallNThreshold = 256;
   if (N < kSmallNThreshold || !std::is_same_v<CTYPE, acc_t<CTYPE>>) {
-    layer_norm_scalar<CTYPE>(
-        input_data,
-        gamma_data,
-        beta_data,
-        out_data,
-        mean_data,
-        rstd_data,
-        M,
-        N,
-        eps);
+    auto normalize_rows = [&](int64_t begin, int64_t end) {
+      layer_norm_scalar<CTYPE>(
+          input_data + begin * N,
+          gamma_data,
+          beta_data,
+          out_data + begin * N,
+          mean_data + begin,
+          rstd_data + begin,
+          end - begin,
+          N,
+          eps);
+    };
+    const size_t rows_per_task =
+        std::max<size_t>(1, ::executorch::extension::internal::GRAIN_SIZE / N);
+    if (M <= rows_per_task) {
+      normalize_rows(0, M);
+    } else {
+      ::executorch::extension::parallel_for(
+          0, M, rows_per_task, normalize_rows);
+    }
     return;
   }
 

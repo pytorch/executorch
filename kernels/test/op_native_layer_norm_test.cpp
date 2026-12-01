@@ -668,6 +668,35 @@ TEST_F(OpNativeLayerNormTest, BFloat16LargeRows) {
   test_reduced_precision_large_rows<ScalarType::BFloat16>();
 }
 
+TEST_F(OpNativeLayerNormTest, BFloat16ManyRows) {
+  TensorFactory<ScalarType::BFloat16> tf;
+  using T = decltype(tf)::ctype;
+  constexpr int32_t rows = 137;
+  constexpr int32_t width = 514;
+  std::vector<T> values(rows * width), expected(rows * width);
+  std::vector<T> means(rows), rstds(rows);
+  for (int32_t row = 0; row < rows; ++row) {
+    const float center = 1 + row % 13;
+    const float amplitude = 1 + row % 2;
+    means[row] = center;
+    rstds[row] = 1 / amplitude;
+    for (int32_t col = 0; col < width; ++col) {
+      const float sign = (row + col) % 2 == 0 ? -1.0f : 1.0f;
+      values[row * width + col] = center + amplitude * sign;
+      expected[row * width + col] = sign;
+    }
+  }
+  auto input = tf.make({rows, width}, values);
+  auto out = tf.zeros({rows, width});
+  auto mean = tf.zeros({rows, 1});
+  auto rstd = tf.zeros({rows, 1});
+  op_native_layer_norm_out(
+      input, {width}, std::nullopt, std::nullopt, 0.0, out, mean, rstd);
+  EXPECT_TENSOR_EQ(out, tf.make({rows, width}, expected));
+  EXPECT_TENSOR_EQ(mean, tf.make({rows, 1}, means));
+  EXPECT_TENSOR_EQ(rstd, tf.make({rows, 1}, rstds));
+}
+
 TEST_F(OpNativeLayerNormTest, FloatLargeMeanRows) {
   test_large_mean_rows<ScalarType::Float>(3000, 0.125, {192}, 1e-3);
 }
