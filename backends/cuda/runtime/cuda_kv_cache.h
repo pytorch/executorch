@@ -35,6 +35,8 @@ struct OffGraphKVMetrics {
   // program was bound to.
   int64_t growth_count{0};
   int64_t allocated_bytes{0};
+  // Programs sharing the cache that currently replay a captured CUDA graph.
+  int64_t captured_graphs{0};
 };
 
 // Backend face of the off-graph KV cache: what the CUDA delegate needs from
@@ -85,19 +87,23 @@ class CudaKVCache {
       cudaStream_t stream) = 0;
   virtual runtime::Error commit_step(int64_t write_length) = 0;
 
+  // Load time, before the first step: false keeps the storage growing by
+  // copying even where it could grow in place.
+  virtual void set_in_place_growth(bool allowed) = 0;
+
   virtual OffGraphKVMetrics metrics() const = 0;
 };
 
 // Compile spec naming where a method's inputs carry the step width.
 inline constexpr char kOffGraphKVStepWidthSpec[] = "offgraph_kv_step_width";
 
-// cfg.kv_dtype of NVFP4 storage, which a program lowered with "kv_dtype":
-// "nvfp4" publishes under kOffGraphKVDtypeMethod: every token-head row holds
-// head_dim / 2 bytes of E2M1 code pairs (hence Bits4x2), then head_dim / 16
-// E4M3 block scales. The builders below store such rows as Byte.
+// cfg.kv_dtype of NVFP4 storage, which read_offgraph_kv_dtype returns for a
+// program whose exporter published write_offgraph_kv_dtype("nvfp4"): every
+// token-head row holds head_dim / 2 bytes of E2M1 code pairs (hence Bits4x2),
+// then head_dim / 16 E4M3 block scales. The builders below store such rows as
+// Byte.
 inline constexpr int kNVFP4KVDtype =
     static_cast<int>(::executorch::aten::ScalarType::Bits4x2);
-inline constexpr char kOffGraphKVDtypeMethod[] = "get_offgraph_kv_dtype";
 
 namespace detail {
 // Parses a non-negative decimal int that spans the whole of `text`.
@@ -172,14 +178,16 @@ inline runtime::Result<int64_t> read_offgraph_kv_step_width(
 // Load time. Resolves the cache the runner published under `cache_key` and
 // associates it with `handle` if the program carries off-graph storage; a
 // program that does not (an embedding or vision pass) is left without one.
-// A program that does needs `step_width` from its compile specs.
+// A program that does needs `step_width` from its compile specs;
+// `in_place_growth` is the backend's offgraph_kv_in_place_growth option.
 //
 // Defined only when the backend is built with EXECUTORCH_BUILD_EXTENSION_LLM,
 // whose neutral cache the off-graph cache builds on.
 runtime::Error attach_offgraph_kv_cache(
     CudaDelegateHandle& handle,
     const char* cache_key,
-    const std::optional<OffGraphKVStepWidth>& step_width);
+    const std::optional<OffGraphKVStepWidth>& step_width,
+    bool in_place_growth);
 
 // Builder for cache::kind::kSingle. Returns null when the geometry or config is
 // invalid, so CacheFactory reports the failure instead of the cache asserting
