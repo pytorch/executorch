@@ -39,6 +39,7 @@ def ops() -> dict[str, Op]:
         "max_pool2d": Op(pad_pool.max_pool2d_cases),
         "gelu": Op(gelu.cases),
         "ne": Op(core_ops.ne_cases),
+        "where": Op(core_ops.where_cases),
         "split": Op(core_ops.split_cases),
         "softplus": Op(core_ops.softplus_cases),
         "topk": Op(core_ops.topk_cases),
