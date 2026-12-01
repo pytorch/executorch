@@ -523,11 +523,8 @@ def export_cuda_batching(  # noqa: C901
         raise ValueError("the sequence layout needs max_kv_seqs > 0")
     nvfp4_kv = kv_cache_dtype == "nvfp4"
     if nvfp4_kv:
-        if dflash_draft is not None or sequence_layout:
-            raise ValueError(
-                "the NVFP4 off-graph KV cache supports the cell layout without "
-                "DFlash"
-            )
+        if dflash_draft is not None:
+            raise ValueError("the NVFP4 off-graph KV cache does not support DFlash")
         from executorch.examples.models.muse_glimmer.source_transformations.nvfp4_kv import (
             check_nvfp4_kv_cache_supported,
         )
@@ -1195,15 +1192,6 @@ def _validate_nvfp4_args(
         parser.error("--nvfp4-attn-act requires --backend cuda.")
     if args.kv_cache_dtype == "nvfp4" and (args.backend != "cuda" or args.turboquant):
         parser.error("--kv-cache-dtype nvfp4 requires CUDA without --turboquant.")
-    if (
-        args.kv_cache_dtype == "nvfp4"
-        and args.use_offgraph_kv_cache
-        and args.kv_layout != "cell"
-    ):
-        parser.error(
-            "--kv-cache-dtype nvfp4 with --use-offgraph-kv-cache needs "
-            "--kv-layout cell."
-        )
 
 
 def _validate_offgraph_prefill(

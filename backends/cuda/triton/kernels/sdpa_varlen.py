@@ -28,11 +28,21 @@ Rows are the segment's newest positions: row ``r`` sits at
 ``kv_end - q_len + r``. Active segments must be disjoint and in bounds;
 ``seq_info`` is read on the device, so a captured CUDA graph replays it with new
 contents. Head dimension ``D`` must be a power of two in ``[16, 256]``.
+
+The storage may also be NVFP4 (``uint8 [rows, columns, H_kv, D/2 + D/16]``
+packed rows, see ``nvfp4_kv.py``): its tiles decode exactly to FP16 in
+registers, and the query is converted to FP16, so both products run on FP16
+MMAs like ``triton::nvfp4_sdpa``. ``D`` must then be at least 32.
 """
 
 import torch
 import triton
 import triton.language as tl
+from executorch.backends.cuda.triton.kernels.nvfp4_kv import (
+    _load_packed_kv_tile_f16,
+    cuda_arch,
+    nvfp4_kv_packed_dim,
+)
 from torch.library import triton_op, wrap_triton
 
 _SPLITK_MAX_QUERY = 4
@@ -75,6 +85,8 @@ def _sdpa_varlen_kernel(  # noqa: C901
     BLOCK_N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     NUM_GROUPS: tl.constexpr,
+    NVFP4: tl.constexpr,
+    ARCH: tl.constexpr,
 ):
     sm_scale = sm_scale.to(tl.float32)
     pid0 = tl.program_id(0)
@@ -103,6 +115,8 @@ def _sdpa_varlen_kernel(  # noqa: C901
         mask=row_valid[:, None],
         other=0.0,
     )
+    if NVFP4:
+        q = q.to(tl.float16)
 
     # The rows this tile may see, before the split divides them.
     r_last = tl.minimum(q_len - 1, (qb * BLOCK_M + BLOCK_M - 1) // NUM_GROUPS)
@@ -131,17 +145,29 @@ def _sdpa_varlen_kernel(  # noqa: C901
     m_i = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
     l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
     acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
-    k_base = K_ptr + col * stride_kc + h_kv * stride_kh
-    v_base = V_ptr + col * stride_vc + h_kv * stride_vh
+    if NVFP4:
+        # A constant head stride keeps the rows' alignment known to Triton,
+        # which also needs the column and row strides to be multiples of 16
+        # (H_kv * D a multiple of 256, as Muse Glimmer's 2 x 128).
+        k_base = K_ptr + col * stride_kc + h_kv * (HEAD_DIM // 2 + HEAD_DIM // 16)
+        v_base = V_ptr + col * stride_vc + h_kv * (HEAD_DIM // 2 + HEAD_DIM // 16)
+    else:
+        k_base = K_ptr + col * stride_kc + h_kv * stride_kh
+        v_base = V_ptr + col * stride_vc + h_kv * stride_vh
 
     for n0 in tl.range(start, stop, BLOCK_N):
         offs_n = n0 + tl.arange(0, BLOCK_N)
         n_valid = offs_n < stop
-        k = tl.load(
-            k_base + offs_n[:, None] * stride_kr + offs_d[None, :],
-            mask=n_valid[:, None],
-            other=0.0,
-        )
+        if NVFP4:
+            k = _load_packed_kv_tile_f16(
+                k_base, offs_n, n_valid, stride_kr, BLOCK_N, HEAD_DIM, ARCH
+            )
+        else:
+            k = tl.load(
+                k_base + offs_n[:, None] * stride_kr + offs_d[None, :],
+                mask=n_valid[:, None],
+                other=0.0,
+            )
         qk = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale
         if RING > 0:
             # The newest logical position that landed in each ring row.
@@ -165,11 +191,16 @@ def _sdpa_varlen_kernel(  # noqa: C901
         m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
         p = tl.where(m_ij[:, None] > -float("inf"), tl.exp(qk - m_ij[:, None]), 0.0)
         alpha = tl.where(m_ij > -float("inf"), tl.exp(m_i - m_ij), 0.0)
-        v = tl.load(
-            v_base + offs_n[:, None] * stride_vr + offs_d[None, :],
-            mask=n_valid[:, None],
-            other=0.0,
-        )
+        if NVFP4:
+            v = _load_packed_kv_tile_f16(
+                v_base, offs_n, n_valid, stride_vr, BLOCK_N, HEAD_DIM, ARCH
+            )
+        else:
+            v = tl.load(
+                v_base + offs_n[:, None] * stride_vr + offs_d[None, :],
+                mask=n_valid[:, None],
+                other=0.0,
+            )
         acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
         l_i = l_i * alpha + tl.sum(p, axis=1)
         m_i = m_ij
@@ -227,6 +258,8 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
     HEAD_DIM: tl.constexpr,
     NUM_GROUPS: tl.constexpr,
     BLOCK_G: tl.constexpr,
+    NVFP4: tl.constexpr,
+    ARCH: tl.constexpr,
 ):
     sm_scale = sm_scale.to(tl.float32)
     t = tl.program_id(0)
@@ -258,6 +291,8 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
         mask=row_valid[:, None],
         other=0.0,
     )
+    if NVFP4:
+        q = q.to(tl.float16)
 
     pos = kv_end - q_len + t - q_start
     if RING > 0:
@@ -282,16 +317,28 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
     m_i = tl.full([BLOCK_G], -float("inf"), dtype=tl.float32)
     l_i = tl.zeros([BLOCK_G], dtype=tl.float32)
     acc = tl.zeros([BLOCK_G, HEAD_DIM], dtype=tl.float32)
-    k_base = K_ptr + col * stride_kc + h_kv * stride_kh
-    v_base = V_ptr + col * stride_vc + h_kv * stride_vh
+    if NVFP4:
+        # A constant head stride keeps the rows' alignment known to Triton,
+        # which also needs the column and row strides to be multiples of 16
+        # (H_kv * D a multiple of 256, as Muse Glimmer's 2 x 128).
+        k_base = K_ptr + col * stride_kc + h_kv * (HEAD_DIM // 2 + HEAD_DIM // 16)
+        v_base = V_ptr + col * stride_vc + h_kv * (HEAD_DIM // 2 + HEAD_DIM // 16)
+    else:
+        k_base = K_ptr + col * stride_kc + h_kv * stride_kh
+        v_base = V_ptr + col * stride_vc + h_kv * stride_vh
     for n0 in tl.range(start, stop, BLOCK_N):
         offs_n = n0 + tl.arange(0, BLOCK_N)
         n_valid = offs_n < stop
-        k = tl.load(
-            k_base + offs_n[:, None] * stride_kr + offs_d[None, :],
-            mask=n_valid[:, None] & owned,
-            other=0.0,
-        )
+        if NVFP4:
+            k = _load_packed_kv_tile_f16(
+                k_base, offs_n, n_valid & owned, stride_kr, BLOCK_N, HEAD_DIM, ARCH
+            )
+        else:
+            k = tl.load(
+                k_base + offs_n[:, None] * stride_kr + offs_d[None, :],
+                mask=n_valid[:, None] & owned,
+                other=0.0,
+            )
         qk = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale
         if RING > 0:
             kv_pos = offs_n + RING * ((kv_end - 1 - offs_n) // RING)
@@ -314,11 +361,16 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
         m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
         p = tl.where(m_ij[:, None] > -float("inf"), tl.exp(qk - m_ij[:, None]), 0.0)
         alpha = tl.where(m_ij > -float("inf"), tl.exp(m_i - m_ij), 0.0)
-        v = tl.load(
-            v_base + offs_n[:, None] * stride_vr + offs_d[None, :],
-            mask=n_valid[:, None] & owned,
-            other=0.0,
-        )
+        if NVFP4:
+            v = _load_packed_kv_tile_f16(
+                v_base, offs_n, n_valid & owned, stride_vr, BLOCK_N, HEAD_DIM, ARCH
+            )
+        else:
+            v = tl.load(
+                v_base + offs_n[:, None] * stride_vr + offs_d[None, :],
+                mask=n_valid[:, None] & owned,
+                other=0.0,
+            )
         acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
         l_i = l_i * alpha + tl.sum(p, axis=1)
         m_i = m_ij
@@ -403,7 +455,9 @@ def sdpa_varlen(  # noqa: C901
     Args:
         query: ``[1, H_q, T, D]`` bfloat16, the step's queries in packed order.
         key, value: ``[rows, columns, H_kv, D]`` bfloat16 storage; one column per
-            sequence. Only the head dimension must be contiguous.
+            sequence. Only the head dimension must be contiguous. Or NVFP4
+            ``uint8 [rows, columns, H_kv, D/2 + D/16]`` packed rows, contiguous
+            past the column dim.
         seq_info: ``Int32[S, 4]`` on the query's device, ``(q_start, q_len,
             col, kv_end)`` per segment; see the module docstring.
         scale: softmax scale.
@@ -433,14 +487,20 @@ def sdpa_varlen(  # noqa: C901
         raise ValueError("key and value must have the same shape")
     _, Hq, T, D = query.shape
     rows, _, Hkv, Dkv = key.shape
-    if D != Dkv:
-        raise ValueError("query, key, and value must have the same head dimension")
+    nvfp4 = key.dtype == torch.uint8
+    if Dkv != (nvfp4_kv_packed_dim(D) if nvfp4 else D):
+        raise ValueError(
+            "key and value must hold the query's head dimension D, or D/2 + D/16 "
+            "bytes per head when NVFP4 uint8"
+        )
     if (
         query.dtype != torch.bfloat16
-        or key.dtype != torch.bfloat16
-        or value.dtype != torch.bfloat16
+        or key.dtype != (torch.uint8 if nvfp4 else torch.bfloat16)
+        or value.dtype != key.dtype
     ):
-        raise ValueError("query, key, and value must be bfloat16")
+        raise ValueError(
+            "query must be bfloat16, and key and value bfloat16 or NVFP4 uint8"
+        )
     if (
         query.device.type != "cuda"
         or key.device != query.device
@@ -449,10 +509,13 @@ def sdpa_varlen(  # noqa: C901
         raise ValueError("query, key, and value must be on the same CUDA device")
     if Hkv == 0 or Hq % Hkv != 0:
         raise ValueError(f"H_q={Hq} is not a multiple of H_kv={Hkv}")
-    if D < 16 or D > 256 or D & (D - 1):
-        raise ValueError("head dimension must be a power of two in [16, 256]")
+    min_d = 32 if nvfp4 else 16
+    if D < min_d or D > 256 or D & (D - 1):
+        raise ValueError(f"head dimension must be a power of two in [{min_d}, 256]")
     if query.stride(-1) != 1 or key.stride(-1) != 1 or value.stride(-1) != 1:
         raise ValueError("sdpa_varlen needs a contiguous head dimension")
+    if nvfp4 and (key.stride(2) != Dkv or value.stride(2) != Dkv):
+        raise ValueError("NVFP4 storage must be contiguous past the column dim")
     if seq_info.dtype != torch.int32 or seq_info.dim() != 2 or seq_info.shape[1] != 4:
         raise ValueError("seq_info must be Int32[S, 4]")
     if seq_info.device != query.device or not seq_info.is_contiguous():
@@ -462,6 +525,7 @@ def sdpa_varlen(  # noqa: C901
     if symmetric_window and (is_causal or context_window):
         raise ValueError("symmetric_window requires non-causal per-query attention")
     groups = Hq // Hkv
+    arch = cuda_arch() if nvfp4 else 0
     available = rows if rows_available < 0 else min(rows_available, rows)
     # Branching on a symbolic T would guard (and AOTI then pin) the exported
     # range, so a dynamic step takes the generic path, valid for any T.
@@ -513,10 +577,13 @@ def sdpa_varlen(  # noqa: C901
             SYMMETRIC_WINDOW=symmetric_window,
             WINDOW=window,
             RING=ring,
-            BLOCK_N=128,
+            # NVFP4 tiles decode in registers; smaller ones run faster.
+            BLOCK_N=64 if nvfp4 else 128,
             HEAD_DIM=D,
             NUM_GROUPS=groups,
             BLOCK_G=triton.next_power_of_2(groups),
+            NVFP4=nvfp4,
+            ARCH=arch,
             num_warps=4,
             num_stages=2,
         )
@@ -556,6 +623,8 @@ def sdpa_varlen(  # noqa: C901
             BLOCK_N=64,
             HEAD_DIM=D,
             NUM_GROUPS=groups,
+            NVFP4=nvfp4,
+            ARCH=arch,
             num_warps=4,
             num_stages=generic_num_stages,
         )
