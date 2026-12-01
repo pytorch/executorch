@@ -34,8 +34,10 @@ DEFINE_int32(max_decode_sequences, 4, "Maximum decodes in a batch");
 DEFINE_int32(
     max_static_method_tokens,
     -1,
-    "CUDA: run steps wider than this through forward_others instead of the "
-    "static forward_N methods; negative uses every static method");
+    "CUDA without DFlash: leave out the static forward_N methods wider than "
+    "this; the steps they would serve run through forward_others. Needs an "
+    "artifact that publishes get_forward_others_min_tokens. Negative keeps "
+    "every static method");
 DEFINE_int32(max_inflight_requests, 4, "Maximum admitted requests");
 DEFINE_int32(
     prefix_cache_entries,

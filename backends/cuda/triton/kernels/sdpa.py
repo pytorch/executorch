@@ -173,11 +173,11 @@ def _decode_splitk_config(
 ) -> tuple[int, int]:
     """Hardware-derived split count for the flash-decoding decode path.
 
-    The split kernel launches a (num_splits, grid_y) grid where
-    grid_y = B * H_kv. We size num_splits so the total launched CTAs
-    (num_splits * grid_y) target 16/9 waves of this device's SM array, capped by
-    cdiv(L_kv, 128) so a short KV buffer is not needlessly over-split and
-    clamped to >= 1.
+    The split kernel launches num_splits x grid_y CTAs, where grid_y is
+    B * H_kv (times the row blocks of a row-tiled NVFP4 query block). We size
+    num_splits so the total launched CTAs (num_splits * grid_y) target 16/9
+    waves of this device's SM array, capped by cdiv(L_kv, 128) so a short KV
+    buffer is not needlessly over-split and clamped to >= 1.
 
     num_splits depends only on host-side constants (L_kv buffer size, the
     static grid_y, and the device SM count), so it is fixed before cuda-graph
@@ -1112,8 +1112,12 @@ def _launch_pow2_kernel(
     # Hopper/Blackwell: TMA materially improves the long-context global
     # causal path. Sliding-window attention keeps the existing kernel, as do
     # pre-SM90 GPUs. The same TMA kernel is safe for short chunks and avoids a
-    # host sync on the device-resident kv_len scalar. The checks on L_q come
-    # last: on a symbolic L_q each one guards, and pins the exported range.
+    # host sync on the device-resident kv_len scalar. A symbolic L_q picks the
+    # path and tile at its traced size, as autotuning does: comparing it would
+    # guard and pin the method's exported range.
+    from executorch.backends.cuda.autotune.launch_params import _size_hint
+
+    q_rows = _size_hint(L_q)
     if (
         HAS_KV_LEN
         and mask_is_causal
@@ -1122,9 +1126,9 @@ def _launch_pow2_kernel(
         and key.stride(-1) == 1
         and value.stride(-1) == 1
         and _cuda_compile_target_is_sm90_or_newer()
+        and q_rows > 4
+        and (tma_config := _tma_prefill_config(D, q_rows)) is not None
         and L_kv >= _TMA_PREFILL_LKV_THRESHOLD
-        and L_q > 4
-        and (tma_config := _tma_prefill_config(D, L_q)) is not None
     ):
         block_m, block_n, tma_num_stages, tma_num_warps = tma_config
         wrap_triton(_sdpa_prefill_tma_kernel)[(triton.cdiv(L_q, block_m), B * H_q)](

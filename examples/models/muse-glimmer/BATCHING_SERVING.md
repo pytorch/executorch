@@ -384,16 +384,21 @@ sequence instead, for up to N sessions. Batched decode beyond 64 sessions needs
 that layout and, to replay it from CUDA graphs, wider static sizes, e.g.
 `--forward-sizes 1,2,4,8,16,32,64,128,256,512 --max-kv-seqs 512`;
 `forward_others` and the device samplers take one selected row per session.
-Past 128 sessions `forward_others`' Q8_0 LM head may select more rows than the
-INT8 tile kernel covers, so it dequantizes the whole head on every step, even
-one that selects few rows (about 5 ms on A100 for the 30B head). The worker's
-`--max_static_method_tokens N` runs steps wider than N through
-`forward_others` (exported from five tokens) instead of the static methods, so
+When `forward_others` may select more than 128 rows (one per session the
+cache holds, all rows of the widest forward size, or a DFlash verification's),
+no INT8 tile covers its Q8_0 LM head, so it and `forward_from_embeddings`
+dequantize the whole head on every step, even one that selects few rows (about
+5 ms on A100 for the 30B head). The worker's `--max_static_method_tokens N`
+leaves out the static methods wider than N, and the steps they would serve run
+through `forward_others` (exported from five tokens, which it publishes), so
 the two can be compared at one batch size, with that head cost on the dynamic
-side. `--tune-step-tokens` (default 512 plus the widest forward size, or
-`--max-step-tokens` with `--kv-layout sequence --max-kv-seqs 1`) is the step
-width the dynamic methods tune their GEMMs at; `--logits` samples on the host
-instead. Add `--mmproj` for images: the
+side; it needs an artifact exported with `get_forward_others_min_tokens` and
+rejects older ones. `--tune-step-tokens` (default 512 plus the widest forward
+size, or `--max-step-tokens` with `--kv-layout sequence --max-kv-seqs 1`) is
+the step width the dynamic methods tune their GEMMs at: the default favors
+prompts of about 512 tokens admitted beside running decodes; steps near
+`--max-step-tokens` run about 2% (A100) to 8% (RTX 5090) slower on it.
+`--logits` samples on the host instead. Add `--mmproj` for images: the
 token forwards are unchanged, and the artifact gains `vision_encoder`,
 `embed_text` and a dynamic `forward_from_embeddings` over the same cache, which
 runs only the prefill steps that carry an image.

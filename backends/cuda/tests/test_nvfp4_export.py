@@ -69,8 +69,8 @@ def cold_pick_cache(monkeypatch):
         ("w4a8", 1, None, False),
         ("auto", 1, None, False),
         ("auto", 16, 64, False),
-        # Small-M bucket ops: static M 2..16 and a dynamic M bounded by 16
-        # (and by 64 without native FP4).
+        # Small-M bucket ops: static M 2..16, and a dynamic M bounded by 16
+        # (by 64 without native FP4: ("auto", 16, 64)).
         ("w4a16", 8, None, False),
         ("auto", 4, None, False),
         ("auto", 8, None, False),
@@ -79,9 +79,9 @@ def cold_pick_cache(monkeypatch):
     ],
 )
 def test_packed_linear_pte(mode, m, dynamic, fp32, monkeypatch):  # noqa: C901
-    # Auto up to 16 rows needs no native FP4 (W4A16 against W4A8 at M=1, the
+    # Auto up to 64 rows needs no native FP4 (W4A16 against W4A8 at M=1, the
     # small-M buckets above); its prefill pick asserts W4A4 timing.
-    if mode == "w4a4" or (mode == "auto" and (dynamic or m) > 16):
+    if mode == "w4a4" or (mode == "auto" and (dynamic or m) > 64):
         if not _has_native_fp4():
             pytest.skip("native FP4 required")
     monkeypatch.setenv("ET_CUDA_NVFP4_ACT", mode)
@@ -133,8 +133,8 @@ def test_packed_linear_pte(mode, m, dynamic, fp32, monkeypatch):  # noqa: C901
     rows = dynamic or m
     bucketed = mode in ("auto", "w4a16") or (mode == "w4a8" and rows > 4)
     bucketed &= not fp32 and m > 1 and rows <= 64
-    # With native FP4, M above 16 keeps the prefill kernels.
-    bucketed &= not (rows > 16 and _has_native_fp4())
+    # With native FP4, auto M above 16 keeps its native prefill kernel.
+    bucketed &= not (rows > 16 and _has_native_fp4() and mode == "auto")
     small_m_picks = [
         pick
         for pick in observed_picks

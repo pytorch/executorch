@@ -5,7 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 """Exhaustive tests for the decode-sized (W8A8, M <= 4) INT8 Triton GEMM. The
-W8A16 buckets 8-64 are covered by test_int8_large_quantized_gemm.py.
+W8A16 buckets 8-128 are covered by test_int8_large_quantized_gemm.py.
 
 The default run covers every autotune candidate. For focused development,
 ``INT8_TEST_K`` may select a comma-separated subset of 256, 512, and 4096, and

@@ -117,9 +117,12 @@ def recorder(name, calls, original=None):
         # F.linear takes the 64-row small-M bucket.
         ("auto", torch.bfloat16, 37, False, False, ("nvfp4_small_m_gemm", None)),
         ("w4a4", torch.bfloat16, 37, False, True, ("nvfp4_w4a4_gate_up", None)),
-        ("w4a16", torch.bfloat16, 37, False, True, ("nvfp4_w4a16", None)),
+        # Weight-only modes have no native prefill kernel to keep: the 64-row
+        # bucket with native FP4 too, the W4A16 tile above it.
+        ("w4a16", torch.bfloat16, 37, False, True, ("nvfp4_small_m_gemm", None)),
+        ("w4a16", torch.bfloat16, 65, False, True, ("nvfp4_w4a16", None)),
         # w4a8 never takes the fused FP4 kernels.
-        ("w4a8", torch.bfloat16, 37, False, True, ("nvfp4_w4a16", None)),
+        ("w4a8", torch.bfloat16, 37, False, True, ("nvfp4_small_m_gemm", None)),
         ("w4a8", torch.bfloat16, 2, False, True, ("nvfp4_w4a8_gemv", None)),
         # Without native FP4, decode auto times W4A16 against W4A8.
         ("auto", torch.bfloat16, 1, False, False, ("nvfp4_auto_decode", None)),

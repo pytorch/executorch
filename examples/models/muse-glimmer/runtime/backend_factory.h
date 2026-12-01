@@ -24,7 +24,7 @@ struct MuseGlimmerBackendConfig {
   batching::Token bos_id = 200000;
   bool use_dflash = false;
   int dflash_n_draft = 0; // zero uses the exported maximum minus one
-  // CUDA: CudaExecutorOptions::max_static_method_tokens.
+  // CUDA without DFlash: CudaExecutorOptions::max_static_method_tokens.
   int max_static_method_tokens = -1;
 };
 

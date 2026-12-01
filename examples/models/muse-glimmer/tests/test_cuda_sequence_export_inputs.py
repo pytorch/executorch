@@ -43,11 +43,14 @@ CONFIG = replace(
 
 
 def capture_programs(target, test, max_kv_seqs=4, **kwargs):
-    """The programs export_cuda_batching hands to lowering."""
+    """The programs and constant methods export_cuda_batching hands to
+    lowering."""
     captured = {}
+    constants = {}
 
-    def capture(programs, **unused):
+    def capture(programs, **lowering):
         captured.update(programs)
+        constants.update(lowering["constant_methods"])
         raise CapturedPrograms
 
     stub = torch.export.export(torch.nn.Identity(), (torch.ones(2, 2),))
@@ -73,7 +76,7 @@ def capture_programs(target, test, max_kv_seqs=4, **kwargs):
                 **kwargs,
             },
         )
-    return captured
+    return captured, constants
 
 
 def dim_range(program, input_index, dim):
@@ -107,7 +110,12 @@ class SequenceExportInputsTest(unittest.TestCase):
         target = tiny_target()
         reference = copy.deepcopy(target)
         reference.set_max_prefill_chunk(32)
-        captured = capture_programs(target, self)
+        # 32 sequences let a step select every row of its widest width, and
+        # tuning at 12 tokens runs the 32-token call away from the traced
+        # width.
+        captured, _ = capture_programs(
+            target, self, max_kv_seqs=32, tune_step_tokens=12
+        )
 
         cache_config = CacheConfig(
             n_layers=config.n_layers,
@@ -132,7 +140,7 @@ class SequenceExportInputsTest(unittest.TestCase):
             program = captured[name]
             self.assertLessEqual(program.example_inputs[0][2].numel(), 5)
             call = program.module()
-            for count in (5, 8):
+            for count in (5, 9, 32):
                 with self.subTest(method=name, selected_rows=count):
                     key = f"export-inputs-{name}-{count}"
                     REGISTRY.install(key, SequenceReferenceCache(cache_config))
@@ -166,21 +174,35 @@ class SequenceExportInputsTest(unittest.TestCase):
                 self.subTest(forward_sizes=sizes, max_kv_seqs=max_kv_seqs),
                 patch.object(export_solo, "SAMPLE_CALL_ROWS", 6),
             ):
-                captured = capture_programs(
+                captured, constants = capture_programs(
                     tiny_target(), self, forward_sizes=sizes, max_kv_seqs=max_kv_seqs
                 )
                 others = captured["forward_others"]
                 self.assertEqual(dim_range(others, 0, 1), (5, 32))
+                self.assertEqual(
+                    constants["get_forward_others_min_tokens"],
+                    dim_range(others, 0, 1)[0],
+                )
                 self.assertEqual(dim_range(others, 2, 0), (5, rows))
                 self.assertEqual(
                     dim_range(captured["forward_from_embeddings"], 2, 0), (5, rows)
                 )
                 self.assertEqual(dim_range(captured["sample_argmax"], 0, 0), (1, rows))
                 self.assertEqual(dim_range(captured["sample"], 0, 0), (1, min(rows, 6)))
+        # The cell layout bounds the rows by CELL_MAX_SEQS, capped by the
+        # widest step, traces the selector at that bound, and tunes no
+        # narrower than it.
+        captured, _ = capture_programs(tiny_target(), self, kv_layout="cell")
+        others = captured["forward_others"]
+        self.assertEqual(dim_range(others, 2, 0), (5, 32))
+        self.assertEqual(others.example_inputs[0][2].numel(), 32)
+        self.assertEqual(dim_range(captured["sample_argmax"], 0, 0), (1, 32))
+        with self.assertRaisesRegex(ValueError, "tune_step_tokens"):
+            capture_programs(tiny_target(), self, kv_layout="cell", tune_step_tokens=31)
 
     def test_dynamic_methods_tune_at_the_requested_width(self):
         target = tiny_target()
-        captured = capture_programs(target, self, tune_step_tokens=12)
+        captured, _ = capture_programs(target, self, tune_step_tokens=12)
         for name in ("forward_others", "forward_from_embeddings"):
             with self.subTest(method=name):
                 tokens, positions, _ = captured[name].example_inputs[0]
@@ -188,13 +210,9 @@ class SequenceExportInputsTest(unittest.TestCase):
                 self.assertEqual(positions.numel(), 12)
         # By default batched steps tune at a prompt chunk beside the widest
         # static step, and a single sequence's prompt chunks at their full width.
-        with patch(
-            "executorch.examples.models.muse_glimmer.export.export_solo."
-            "DEFAULT_TUNE_PREFILL_CHUNK",
-            4,
-        ):
+        with patch.object(export_solo, "DEFAULT_TUNE_PREFILL_CHUNK", 4):
             for max_kv_seqs, width in ((4, 12), (1, 32)):
-                captured = capture_programs(
+                captured, _ = capture_programs(
                     tiny_target(), self, max_kv_seqs=max_kv_seqs
                 )
                 tokens, _, _ = captured["forward_others"].example_inputs[0]
@@ -203,14 +221,4 @@ class SequenceExportInputsTest(unittest.TestCase):
             with self.subTest(tune_step_tokens=width), self.assertRaisesRegex(
                 ValueError, "tune_step_tokens"
             ):
-                export_cuda_batching(
-                    target,
-                    CONFIG,
-                    "unused",
-                    max_step_tokens=32,
-                    max_cells=128,
-                    forward_sizes=(1, 2, 4, 8),
-                    kv_layout="sequence",
-                    max_kv_seqs=4,
-                    tune_step_tokens=width,
-                )
+                capture_programs(target, self, tune_step_tokens=width)

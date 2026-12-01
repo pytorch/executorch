@@ -416,16 +416,19 @@ class BatchingExportTest(unittest.TestCase):
             self.assertEqual(constant("get_n_caches"), TINY_CONFIG.n_layers)
             self.assertEqual(constant("get_max_prefill_chunk"), self.MAX_STEP)
             self.assertEqual(constant("get_min_prefill_chunk"), 5)
+            self.assertEqual(constant("get_forward_others_min_tokens"), 5)
             # LogitsToKeepMode::Selected.
             self.assertEqual(constant("get_logits_to_keep_mode"), 2)
 
     def test_nvfp4_kv_cache_publishes_its_storage_dtype(self) -> None:
         from executorch.backends.cuda.passes.lower_offgraph_kv import (
-            NVFP4_KV_DTYPE,
             OFFGRAPH_KV_COMPILE_SPEC,
-            OFFGRAPH_KV_DTYPE_METHOD,
         )
         from executorch.exir.lowered_backend_module import get_lowered_submodules
+        from executorch.extension.llm.export.model_metadata import (
+            OFFGRAPH_KV_DTYPE_METHOD,
+            write_offgraph_kv_dtype,
+        )
         from executorch.runtime import Runtime, Verification
 
         with (
@@ -456,6 +459,10 @@ class BatchingExportTest(unittest.TestCase):
                 os.path.join(out_dir, "model.pte"), verification=Verification.Minimal
             )
             self.assertEqual(
-                loaded.load_method(OFFGRAPH_KV_DTYPE_METHOD).execute([])[0],
-                NVFP4_KV_DTYPE,
+                {
+                    OFFGRAPH_KV_DTYPE_METHOD: loaded.load_method(
+                        OFFGRAPH_KV_DTYPE_METHOD
+                    ).execute([])[0]
+                },
+                write_offgraph_kv_dtype("nvfp4"),
             )
