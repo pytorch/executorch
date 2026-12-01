@@ -13,11 +13,13 @@ from executorch.backends.qualcomm._passes import (
     ConstantFolding,
     ConvertBmmToMatmul,
     ConvertFullLikeToFull,
+    ConvertLinearToConv2d,
     ConvertMhaToSha,
     DecomposeColIm,
     DecomposeWrapWithAutocast,
     ExpandBroadcastTensorShape,
     FoldQDQ,
+    I64toI32,
     InsertIOQDQ,
     InsertReshapeForReduceOps,
     LayoutTransform,
@@ -84,6 +86,7 @@ from executorch.backends.qualcomm.utils.constants import (
     QCOM_ENCODING,
     QCOM_FALLBACK_NODE,
     QCOM_PASS_ACTIVATE_KEY,
+    QCOM_PASS_ARGS_KWARGS_DEFAULTS_KEY,
     QCOM_QUANT_ATTRS,
     QCOM_QUANT_MAX,
     QCOM_QUANT_MIN,
@@ -3354,6 +3357,121 @@ class TestPasses(unittest.TestCase):
                             exir_ops.edge.aten.sin.default in ops,
                             not active or (variant == "sqrt freqs" and not folding),
                         )
+
+    @stubbed_recipe_setup()
+    def test_to_edge_passes_need_resolve_debug_handle(self):
+        program = torch.export.export(
+            torch.nn.Linear(8, 8), (torch.rand(4, 8),), strict=True
+        )
+        pass_manager = get_qnn_pass_manager_cls()()
+        passes_job = pass_manager.get_capture_program_passes()
+        message = f"{type(pass_manager).__name__}.get_capture_program_passes"
+        partial = {RemoveRedundancy: passes_job[RemoveRedundancy]}
+        inactive = {
+            **passes_job,
+            ResolveDebugHandle: {
+                **passes_job[ResolveDebugHandle],
+                QCOM_PASS_ACTIVATE_KEY: False,
+            },
+        }
+        # An entry that only turns a pass on has no build arguments.
+        bare_entry = {**passes_job, TagQuantIO: {QCOM_PASS_ACTIVATE_KEY: True}}
+        no_arguments = {
+            **passes_job,
+            TagQuantIO: {
+                QCOM_PASS_ACTIVATE_KEY: True,
+                QCOM_PASS_ARGS_KWARGS_DEFAULTS_KEY: None,
+            },
+        }
+        no_activation = {
+            **passes_job,
+            RemoveRedundancy: {
+                k: v
+                for k, v in passes_job[RemoveRedundancy].items()
+                if k != QCOM_PASS_ACTIVATE_KEY
+            },
+        }
+        not_a_dict = {**passes_job, TagQuantIO: False}
+        by_method = {**passes_job, "forward": passes_job[RemoveRedundancy]}
+        by_instance = {**passes_job, RemoveRedundancy(): passes_job[RemoveRedundancy]}
+        for job, problem in (
+            (partial, "must turn on ResolveDebugHandle"),
+            (inactive, "must turn on ResolveDebugHandle"),
+            ({}, "must turn on ResolveDebugHandle"),
+            (bare_entry, "TagQuantIO has no"),
+            (no_arguments, "TagQuantIO has no"),
+            (no_activation, "RemoveRedundancy is not a dict"),
+            (not_a_dict, "TagQuantIO is not a dict"),
+            (by_method, "not by 'forward'"),
+            (by_instance, "not by <.*RemoveRedundancy"),
+        ):
+            with self.subTest(problem=problem), self.assertRaisesRegex(
+                ValueError, f"{problem}.*{message}"
+            ):
+                pass_manager.get_to_edge_transform_passes(program, passes_job=job)
+        # Also when convert_linear_to_conv2d turns on a pass that is not a dict.
+        with self.assertRaisesRegex(
+            ValueError, f"ConvertLinearToConv2d is not a dict.*{message}"
+        ):
+            pass_manager.get_to_edge_transform_passes(
+                program,
+                passes_job={**passes_job, ConvertLinearToConv2d: False},
+                convert_linear_to_conv2d=True,
+            )
+        # The QNN recipe hands passes_job to the same check.
+        recipe = QNNRecipeProvider().create_recipe(
+            QNNRecipeType.FP16, soc_model=QcomChipset.SM8650, passes_job=partial
+        )
+        with self.assertRaisesRegex(ValueError, message):
+            recipe.lowering_recipe.edge_transform_passes[0](None, program)
+        # A reduced job that keeps ResolveDebugHandle runs only what it lists.
+        reduced = {p: passes_job[p] for p in (RemoveRedundancy, ResolveDebugHandle)}
+        self.assertEqual(
+            [
+                type(p)
+                for p in pass_manager.get_to_edge_transform_passes(
+                    program, passes_job=reduced
+                )
+            ],
+            [RemoveRedundancy, ResolveDebugHandle],
+        )
+        # A key may be a functools.partial of a pass class, also for the passes
+        # the manager moves to the end, and dep_table still orders it.
+        with_partial = {
+            functools.partial(ResolveDebugHandle): passes_job[ResolveDebugHandle],
+            functools.partial(TagPositionalSinCos): passes_job[TagPositionalSinCos],
+            functools.partial(I64toI32): passes_job[I64toI32],
+            functools.partial(RemoveRedundancy): passes_job[RemoveRedundancy],
+        }
+        self.assertEqual(
+            [
+                type(p)
+                for p in pass_manager.get_to_edge_transform_passes(
+                    program, passes_job=with_partial
+                )
+            ],
+            [RemoveRedundancy, I64toI32, TagPositionalSinCos, ResolveDebugHandle],
+        )
+        # dep_table may name a functools.partial too.
+        self.assertEqual(
+            [
+                type(p)
+                for p in pass_manager.get_to_edge_transform_passes(
+                    program,
+                    passes_job=with_partial,
+                    dep_table={
+                        functools.partial(I64toI32): [
+                            functools.partial(RemoveRedundancy)
+                        ]
+                    },
+                )
+            ],
+            [RemoveRedundancy, I64toI32, TagPositionalSinCos, ResolveDebugHandle],
+        )
+        # LPAI also needs LpaiPartitionFallbackSupport after ResolveDebugHandle.
+        lpai = get_qnn_pass_manager_cls(QnnExecuTorchBackendType.kLpaiBackend)()
+        with self.assertRaisesRegex(ValueError, "QnnLpaiPassManager"):
+            lpai.get_to_edge_transform_passes(program, passes_job=reduced)
 
     def test_to_edge_passes_keep_tag_positional_sin_cos_last(self):
         program = torch.export.export(
