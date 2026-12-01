@@ -730,6 +730,8 @@ static Kernel prim_ops[] = {
             out = EValue(static_cast<int64_t>(val));
           } else if (a.isInt()) {
             out = EValue(a.toInt());
+          } else if (a.isBool()) {
+            out = EValue(static_cast<int64_t>(a.toBool()));
           } else {
             ET_KERNEL_CHECK_MSG(
                 context,

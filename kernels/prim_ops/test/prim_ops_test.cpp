@@ -822,6 +822,16 @@ TEST_F(RegisterPrimOpsTest, TestFloor) {
     EXPECT_EQ(context_.failure_state(), Error::Ok) << "input=" << v;
     EXPECT_EQ(stack[1]->toInt(), v);
   }
+
+  const std::pair<bool, int64_t> bool_cases[] = {{false, 0}, {true, 1}};
+  for (const auto& [in, expected] : bool_cases) {
+    EValue values[2] = {EValue(in), EValue()};
+    EValue* stack[2] = {&values[0], &values[1]};
+    getOpsFn("executorch_prim::floor.Scalar")(context_, Span<EValue*>(stack));
+    EXPECT_EQ(context_.failure_state(), Error::Ok) << "input=" << in;
+    EXPECT_TRUE(stack[1]->isInt()) << "input=" << in;
+    EXPECT_EQ(stack[1]->toInt(), expected) << "input=" << in;
+  }
 }
 
 TEST_F(RegisterPrimOpsTest, TestFloorInvalidInputs) {
@@ -847,7 +857,7 @@ TEST_F(RegisterPrimOpsTest, TestFloorInvalidInputs) {
   }
 
   context_ = KernelRuntimeContext();
-  EValue values[2] = {EValue(true), EValue(int64_t(0))};
+  EValue values[2] = {EValue(), EValue(int64_t(0))};
   EValue* stack[2] = {&values[0], &values[1]};
   ET_EXPECT_KERNEL_FAILURE(
       context_,

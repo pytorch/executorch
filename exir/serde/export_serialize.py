@@ -53,6 +53,7 @@ from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 from torch.fx.experimental import symbolic_shapes
 from torch.utils import _pytree as pytree
 from torch.utils._pytree import treespec_dumps, treespec_loads
+from torch.utils._sympy.functions import FloorToInt
 from torch.utils._sympy.numbers import int_oo
 from torch.utils._sympy.value_ranges import ValueRanges
 
@@ -186,6 +187,7 @@ _SERIALIZE_TO_TORCH_MEMORY_FORMAT = _reverse_map(_TORCH_TO_SERIALIZE_MEMORY_FORM
 
 
 _SYM_INT_OPS = {
+    math.floor,
     operator.mul,
     operator.add,
     operator.sub,
@@ -197,6 +199,11 @@ _SYM_INT_OPS = {
     torch.sym_max,
     torch.sym_min,
     torch.sym_sqrt,
+}
+
+
+_SYMPY_FUNCTIONS = {
+    "FloorToInt": FloorToInt,
 }
 
 
@@ -1496,6 +1503,9 @@ class GraphModuleDeserializer:
         elif serialized_target.startswith("torch"):
             module = torch  # type: ignore[misc]
             serialized_target_names = serialized_target.split(".")[1:]
+        elif serialized_target.startswith("math."):
+            module = math  # type: ignore[misc]
+            serialized_target_names = serialized_target.split(".")[1:]
         else:  # TODO(zhxchen17) Don't catch all here.
             return serialized_target
 
@@ -1525,7 +1535,10 @@ class GraphModuleDeserializer:
                     if hint is not None:
                         self.shape_env.add_var_to_val(sym, hint)
             else:
-                sym = sympy.sympify(val.expr_str, locals=self.symbol_name_to_symbol)
+                sym = sympy.sympify(
+                    val.expr_str,
+                    locals={**_SYMPY_FUNCTIONS, **self.symbol_name_to_symbol},
+                )
                 # NOTE(avik): Assumptions on symbols are not explicitly serialized.
                 # This seems dangerous: it might cause unknown differences in shape env behavior
                 # on deserialization? Probably deserves a follow-up.
@@ -1575,7 +1588,10 @@ class GraphModuleDeserializer:
     def deserialize_sym_bool(self, s: SymBool) -> Union[bool, torch.SymBool]:
         val = s.value
         if s.type == "as_expr":
-            expr = sympy.sympify(val.expr_str, locals=self.symbol_name_to_symbol)
+            expr = sympy.sympify(
+                val.expr_str,
+                locals={**_SYMPY_FUNCTIONS, **self.symbol_name_to_symbol},
+            )
             return self.shape_env.create_symboolnode(expr)
         elif s.type == "as_bool":
             assert isinstance(val, bool)

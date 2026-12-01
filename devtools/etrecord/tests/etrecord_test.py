@@ -6,7 +6,9 @@
 
 # pyre-unsafe
 
+import copy
 import json
+import math
 import tempfile
 import unittest
 from typing import List
@@ -33,7 +35,7 @@ from executorch.exir import EdgeCompileConfig, EdgeProgramManager
 from executorch.exir.program._program import to_edge, to_edge_transform_and_lower
 
 from executorch.export import export as etexport, ExportRecipe, StageType
-from torch.export import export
+from torch.export import Dim, export
 
 
 # TODO : T154728484  Add test cases to cover multiple entry points
@@ -2080,3 +2082,62 @@ class TestETRecord(unittest.TestCase):
                 etrecord.graph_map,
                 "graph_map should NOT contain 'edge_after_transform/forward' when no transform_passes are applied",
             )
+
+    def test_etrecord_round_trip_sym_floor(self):
+        class SymFloorModel(torch.nn.Module):
+            def forward(self, x):
+                return x + math.floor(x.shape[0])
+
+        model = SymFloorModel().eval()
+        example_input = torch.randn(4, 3)
+        batch_dim = Dim("batch", min=2, max=10)
+        aten_dialect = export(
+            model,
+            (example_input,),
+            dynamic_shapes={"x": {0: batch_dim}},
+        )
+        edge_program = to_edge(aten_dialect, generate_etrecord=True)
+        expected_edge_graph = copy.deepcopy(
+            edge_program.exported_program().graph_module
+        )
+        et_program = edge_program.to_executorch()
+
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            etrecord_path = tmpdirname + "/etrecord_sym_floor.bin"
+            et_program.get_etrecord().save(etrecord_path)
+            parsed_etrecord = parse_etrecord(etrecord_path)
+
+        self.assertIsNotNone(parsed_etrecord.exported_program)
+        self.check_graph_closeness(
+            parsed_etrecord.exported_program,
+            aten_dialect.graph_module,
+        )
+        self.assertIsNotNone(parsed_etrecord.edge_dialect_program)
+        self.check_graph_closeness(
+            parsed_etrecord.edge_dialect_program,
+            expected_edge_graph,
+        )
+
+        expected_floor_node = next(
+            node
+            for node in aten_dialect.graph.nodes
+            if node.op == "call_function" and node.target is math.floor
+        )
+        for program in (
+            parsed_etrecord.exported_program,
+            parsed_etrecord.edge_dialect_program,
+        ):
+            floor_nodes = [
+                node
+                for node in program.graph.nodes
+                if node.op == "call_function" and node.target is math.floor
+            ]
+            self.assertEqual(len(floor_nodes), 1)
+            self.assertIsInstance(floor_nodes[0].meta["val"], torch.SymInt)
+            self.assertIs(
+                type(floor_nodes[0].meta["val"].node.expr),
+                type(expected_floor_node.meta["val"].node.expr),
+            )
+            for n in (2, 4, 7):
+                inp = torch.randn(n, 3)
+                self.assertTrue(torch.allclose(program.module()(inp), model(inp)))

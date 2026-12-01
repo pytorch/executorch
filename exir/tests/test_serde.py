@@ -7,6 +7,7 @@
 # pyre-strict
 
 import io
+import math
 import operator
 import os
 import tempfile
@@ -47,7 +48,7 @@ from executorch.exir.serde.export_serialize import (
 from executorch.exir.serde.serialize import deserialize, serialize
 from torch import nn
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
-from torch.export import export
+from torch.export import Dim, export
 from torch.export.exported_program import ExportedProgram as TorchExportedProgram
 from torch.export.graph_signature import InputKind
 from torch.utils import _pytree as pytree
@@ -571,6 +572,41 @@ class TestSerde(unittest.TestCase):
             torch.randn(10, 10),
         )
         self.check_serde(MemoryOpsModule(), inputs)
+
+    def test_sym_floor_round_trip(self) -> None:
+        class SymFloorAdd(nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x + math.floor(x.shape[0])
+
+        class SymFloorShape(nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return torch.zeros(math.floor(x.shape[0]), x.shape[1], dtype=x.dtype)
+
+        batch_dim = Dim("batch", min=2, max=10)
+        example_input = torch.randn(4, 3)
+        for model in (SymFloorAdd(), SymFloorShape()):
+            aten = export(
+                model,
+                (example_input,),
+                dynamic_shapes={"x": {0: batch_dim}},
+            )
+            aten_new = deserialize(serialize(aten))
+            edge = to_edge(aten)
+            edge_new = deserialize(serialize(edge.exported_program()))
+            for orig_ep, loaded_ep in (
+                (aten, aten_new),
+                (edge.exported_program(), edge_new),
+            ):
+                self.check_ep(
+                    orig_ep, loaded_ep, (example_input,), compare_closeness=True
+                )
+                self.check_ep(orig_ep, loaded_ep, (torch.randn(7, 3),))
+                floor_nodes = [
+                    n
+                    for n in loaded_ep.graph.nodes
+                    if n.op == "call_function" and n.target is math.floor
+                ]
+                self.assertEqual(len(floor_nodes), 1)
 
 
 class TestFakeTensorArtifacts(unittest.TestCase):
