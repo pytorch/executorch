@@ -27,7 +27,7 @@ _TUNED_CONFIGS = {}
 
 def setUpModule():
     # These tests check numerics, not tuning: two configs per attention kernel
-    # (the small BLOCK_N fits the widest split-K tile), all of them with
+    # (the small BLOCK_N fits every split-K tile), all of them with
     # EXECUTORCH_CUDA_EXHAUSTIVE_TESTS=1.
     if EXHAUSTIVE:
         return
@@ -219,12 +219,10 @@ class TestNVFP4KVCache(unittest.TestCase):
             self._global(131072, n, 1)
 
     def test_global_small_query(self):
-        # Unmasked at 16:1 GQA, L_q 2..8 take split-K (up to a 128x128 tile)
-        # and 9 takes the prefill kernel.
-        for n, lq in sweep(
-            ((5000, 2), (5000, 4), (33333, 8), (33333, 9)),
-            ((5000, 2), (33333, 8), (33333, 9)),
-        ):
+        # Unmasked at 16:1 GQA, L_q 2..64 take split-K, past one CTA's tile
+        # on row-tiled CTAs (a partial last row block at 17).
+        cases = ((5000, 2), (5000, 4), (33333, 8), (33333, 17), (33333, 64))
+        for n, lq in sweep(cases, cases[2:]):
             self._global(131072, n, lq)
 
     def test_prefill_kernel_small_query(self):
@@ -288,12 +286,12 @@ class TestNVFP4KVCache(unittest.TestCase):
         self._sliding(100, 1)
 
     def test_sliding_small_query(self):
-        for n_before, lq in sweep(((9000, 8), (3000, 4)), ((9000, 8),)):
+        for n_before, lq in sweep(((9000, 8), (3000, 4), (9000, 16)), ((9000, 16),)):
             self._sliding(n_before, lq)
 
-    def test_masked_split_k_widest_tile(self):
+    def test_masked_split_k_row_tiled(self):
         # A masked L_q 16 step at 16:1 GQA (the packed-decode shape) runs
-        # split-K on its widest tile, BLOCK_M 256 (a partial mask: the masked
+        # split-K, its 256 rows over row-tiled CTAs (a partial mask: the masked
         # calls only, not the in-kernel window's prefill kernel).
         with mock.patch.object(
             K, "_launch_nvfp4_splitk", wraps=K._launch_nvfp4_splitk
@@ -320,6 +318,49 @@ class TestNVFP4KVCache(unittest.TestCase):
         # A ring of window + chunk - 1 slots keeps every row's whole window.
         mask = self._sliding(4096 * 2, 4096, buf=2048 + 4096 - 1)
         self.assertTrue(bool((mask.sum(-1) == 2048).all()))
+
+    def test_packed_decode_over_a_cell_pool(self):
+        # Decode of L_q sequences whose cells interleave in one pool: past one
+        # CTA's tile split-K spreads the rows over CTAs (a partial last block
+        # at L_q 17); one long sequence spreads over every split; splits past
+        # a short occupied extent stay empty and the reduce never reads their
+        # unwritten (here NaN) accumulators.
+        pool, written = 16384, 9000
+        kc, vc = new_cache(pool), new_cache(pool)
+        k = unit_rows(
+            torch.randn(1, written, HKV, D, device="cuda", dtype=torch.bfloat16)
+        )
+        v = (torch.randn(1, written, HKV, D, device="cuda") * 2).to(torch.bfloat16)
+        pos = torch.arange(written, device="cuda")
+        torch.ops.triton.nvfp4_kv_write(k, v, pos, *kc, *vc, None, False, None)
+        empty = torch.empty
+
+        def nan_partials(*args, **kwargs):
+            out = empty(*args, **kwargs)
+            return out.fill_(float("nan")) if out.dtype == torch.float32 else out
+
+        cases = ((1, 9000), (17, 700), (32, 700), (64, 700))
+        for lq, read_len in sweep(cases, cases[:2] + cases[3:]):
+            owner = torch.randint(0, lq, (pool,), device="cuda")
+            owner[:lq] = torch.arange(lq, device="cuda")
+            mask = owner[None, :] == torch.arange(lq, device="cuda")[:, None]
+            mask[:, read_len:] = False
+            mask = mask[None, None]
+            q = unit_rows(
+                torch.randn(1, HQ, lq, D, device="cuda", dtype=torch.bfloat16)
+            )
+            kv_len = torch.tensor([read_len], device="cuda")
+            with mock.patch.object(
+                K, "_launch_nvfp4_splitk", wraps=K._launch_nvfp4_splitk
+            ) as launcher, mock.patch("torch.empty", nan_partials):
+                out = torch.ops.triton.nvfp4_sdpa(
+                    q, *kc, *vc, mask, False, SCALE, kv_len
+                )
+            self.assertEqual(launcher.call_count, 1)
+            ref = ref_attn(q, deq(*kc), deq(*vc), mask)
+            tag = f"cell pool Lq={lq} read_len={read_len}"
+            self.assertLess(rel(out, ref), 1e-2, tag)
+            self.assertLess(row_err(out, ref), 2e-2, tag)
 
 
 class _WriteAndAttend(torch.nn.Module):
@@ -369,6 +410,38 @@ SEQ_SHAPES = ({2: SEQ_DIM}, {1: SEQ_DIM}, {1: SEQ_DIM}, {0: SEQ_DIM})
 
 def layer(ring, rope=True):
     return _WriteAndAttend(48 if ring else 64, ring, rope)
+
+
+class TestNVFP4SplitKRouting(unittest.TestCase):
+    """Which kernel and tile a query block gets (no GPU needed)."""
+
+    def test_query_block_routing(self):
+        # Decode and query blocks up to _SPLITK_MAX_LQ queries take split-K,
+        # their rows over CTAs whose tile fits; wider blocks take the prefill
+        # kernel.
+        for arch, tiles in ((80, (128, 128, 64, 32)), (120, (64, 64, 32, 16))):
+            with mock.patch.object(K, "cuda_arch", return_value=arch):
+                for head_dim, block_g in itertools.product(
+                    (64, 128, 256, 512), (1, 4, 16)
+                ):
+                    for lq in range(1, K._SPLITK_MAX_LQ + 1):
+                        block_m = K._splitk_block_m(lq, block_g, head_dim, True)
+                        self.assertTrue(
+                            K._small_query_tile_fits(block_m, head_dim, True)
+                        )
+                        self.assertEqual(block_m & (block_m - 1), 0)
+                        self.assertGreaterEqual(block_m, block_g)
+                    self.assertIsNone(
+                        K._splitk_block_m(K._SPLITK_MAX_LQ + 1, block_g, head_dim, True)
+                    )
+                for head_dim, tile in zip((64, 128, 256, 512), tiles):
+                    self.assertEqual(
+                        K._splitk_block_m(K._SPLITK_MAX_LQ, 16, head_dim, True), tile
+                    )
+                for lq in range(2, K._SPLITK_MAX_LQ + 1):
+                    block_m = K._splitk_block_m(lq, 16, D, False)
+                    self.assertTrue(K._small_query_tile_fits(block_m, D, False))
+                self.assertIsNone(K._splitk_block_m(K._SPLITK_MAX_LQ + 1, 16, D, False))
 
 
 class TestNVFP4KVValidation(unittest.TestCase):
