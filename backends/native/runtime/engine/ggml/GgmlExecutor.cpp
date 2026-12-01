@@ -3143,6 +3143,7 @@ GraphBuilder GgmlExecutable::graph_builder(
       options_.exact_gelu_for_testing,
       f32_accumulation_,
       options_.flash_attention != GgmlFlashAttention::Off,
+      options_.f32_attention_kv_for_testing,
       offgraph_cache);
 }
 

@@ -111,6 +111,13 @@ struct GgmlEngineOptions {
   // Ops: gelu with approximate="tanh"; CPU only (GPU backends evaluate
   // ggml_gelu in F32 either way).
   bool exact_gelu_for_testing = false;
+  // Testing only. Default (false): F32 keys and values are cast to F16 right
+  // before flash attention, as the reference GGUF runtime does, a few 1e-4
+  // RMS from eager; CUDA and HIP flash attention reads F16 keys and values
+  // either way. Set: the CPU's flash attention reads F32 keys and values as
+  // they are. Ops: scaled_dot_product_attention, the custom SDPA and
+  // update_and_attend; all backends.
+  bool f32_attention_kv_for_testing = false;
   // Testing only. Default (false): on CUDA and HIP, a mutable F32 buffer that
   // starts zeroed, that only row writes update and that only attention reads
   // is stored in F16, as llama.cpp stores KV caches. Those backends' flash

@@ -40,6 +40,7 @@ _MAX_SEQ = 16
 
 
 _ACTIVATION_QUANT = ("--nodequantize_weight_only_for_testing",)
+_F32_ATTENTION_KV = ("--f32_attention_kv_for_testing",)
 
 
 def _run(
@@ -971,7 +972,16 @@ class CrossEngineTest(unittest.TestCase):
             atol, rtol = golden.tol
             for i, sample in enumerate(golden.samples):
                 steps = [tuple(call.inputs) for call in sample.calls]
-                outputs = _run("ggml_ptn_runner", package, steps, outdir, resize=True)
+                # Golden samples hold eager's tolerance, so attention reads its
+                # keys and values in F32 as eager does.
+                outputs = _run(
+                    "ggml_ptn_runner",
+                    package,
+                    steps,
+                    outdir,
+                    resize=True,
+                    flags=_F32_ATTENTION_KV,
+                )
                 for step, (got, call) in enumerate(
                     zip(outputs, sample.calls, strict=True)
                 ):

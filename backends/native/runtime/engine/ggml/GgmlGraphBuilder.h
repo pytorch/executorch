@@ -244,6 +244,7 @@ class GraphBuilder {
       bool exact_gelu,
       bool f32_accumulation,
       bool flash_attention,
+      bool f32_attention_kv,
       const OffGraphCacheBinding* offgraph_cache = nullptr);
 
   GraphInstance build();
@@ -433,6 +434,7 @@ class GraphBuilder {
   ggml_tensor*
   attention_mask(ValueId id, int64_t tokens, int64_t start, int64_t keys);
   void lower_sdpa(const Node& node);
+  ggml_tensor* attention_kv(ggml_tensor* kv) const;
   void lower_update_and_attend(const Node& node);
   void lower_sym_size(const Node& node);
   int64_t symbolic_operand(const Argument& arg) const;
@@ -461,6 +463,8 @@ class GraphBuilder {
   // Matrix multiplies with an F16 operand request F32 accumulation.
   bool f32_accumulation_;
   bool flash_attention_;
+  // GgmlEngineOptions::f32_attention_kv_for_testing.
+  bool f32_attention_kv_;
   const OffGraphCacheBinding* offgraph_cache_;
   std::vector<RuntimeValue> values_;
   std::map<std::pair<ValueId, int64_t>, ggml_tensor*> attention_masks_;
