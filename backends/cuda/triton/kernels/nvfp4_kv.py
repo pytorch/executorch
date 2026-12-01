@@ -41,7 +41,8 @@ Kernels
     off-graph cache's layout places each token in.
   * ``triton::nvfp4_sdpa``      -- attention over the NVFP4 cache:
       - L_q == 1           : split-K flash decoding (+ reduce)
-      - 2 <= L_q <= 16     : small-query split-K (statically known L_q)
+      - 2 <= L_q <= 64     : small-query split-K (statically known L_q), its
+        rows tiled over CTAs
       - otherwise          : chunked-prefill flash attention.
     Every path decodes K and V exactly from E2M1 x E4M3 to FP16 in registers
     (the products have <= 6 significant bits and fit FP16), converts the BF16
@@ -62,7 +63,6 @@ from executorch.backends.cuda.triton.kernels.sdpa import (
     _kv_len_scenarios,
     _next_power_of_2_unclamped,
     _sdpa_small_query_reduce_kernel,
-    _SMALL_QUERY_MAX_LQ,
     _small_query_tile_fits,
     _visible_mask_scenarios,
 )
@@ -790,7 +790,14 @@ def _nvfp4_splitk_kernel(
     start_n = range_lo + split_id * chunk_size
     end_n = tl.minimum(start_n + chunk_size, kv_len)
 
-    offs_m = tl.arange(0, BLOCK_M)
+    # Query rows and GQA groups flatten to rows; a block wider than one CTA's
+    # tile spreads its rows over the third grid axis.
+    offs_m = tl.program_id(2) * BLOCK_M + tl.arange(0, BLOCK_M)
+    QUERIES: tl.constexpr = BLOCK_M // BLOCK_G
+    mask_q = tl.program_id(2) * QUERIES + tl.arange(0, QUERIES)
+    # Past a 64 x 128 accumulator, broadcasting each scale over its 8 code
+    # bytes costs far more than gathering it per byte; below, it is faster.
+    SF_GATHER: tl.constexpr = BLOCK_M * D > 64 * 128
     query_rows = offs_m // BLOCK_G
     group_heads = offs_m % BLOCK_G
     row_valid = (query_rows < LQ) & (group_heads < NUM_GROUPS)
@@ -827,15 +834,20 @@ def _nvfp4_splitk_kernel(
             slots = offs_n
         visible = 1
         if HAS_MASK:
-            mask_block = tl.load(
+            # One mask row per query row, broadcast over its GQA group rows.
+            mask_rows = tl.load(
                 Mask_ptr
                 + b * stride_mb
-                + query_rows[:, None] * stride_mq
+                + mask_q[:, None] * stride_mq
                 + slots[None, :] * stride_mk,
-                mask=row_valid[:, None] & n_valid[None, :],
+                mask=(mask_q < LQ)[:, None] & n_valid[None, :],
                 other=False,
             )
-            visible = tl.max(tl.max(mask_block.to(tl.int32), axis=1), axis=0)
+            visible = tl.max(tl.max(mask_rows.to(tl.int32), axis=1), axis=0)
+            mask_block = tl.reshape(
+                tl.broadcast_to(mask_rows[:, None, :], (QUERIES, BLOCK_G, BLOCK_N)),
+                (BLOCK_M, BLOCK_N),
+            )
         if visible > 0:
             k_lo, k_hi = _load_kv_tile_f16(
                 KQ,
@@ -849,6 +861,7 @@ def _nvfp4_splitk_kernel(
                 BLOCK_N,
                 D,
                 ARCH,
+                SF_GATHER,
             )
             qk = tl.dot(q_even, tl.trans(k_lo))
             qk = tl.dot(q_odd, tl.trans(k_hi), qk)
@@ -882,6 +895,7 @@ def _nvfp4_splitk_kernel(
                 BLOCK_N,
                 D,
                 ARCH,
+                SF_GATHER,
             )
             pv = p.to(tl.float16)
             acc_lo = tl.dot(pv, v_lo, acc_lo * alpha[:, None])
@@ -890,6 +904,8 @@ def _nvfp4_splitk_kernel(
 
     acc = tl.reshape(tl.join(acc_lo, acc_hi), (BLOCK_M, D))
     offs_d = tl.arange(0, D)
+    # A row that saw no key leaves its accumulator unwritten: the reduce reads
+    # a split's accumulator only where its running max is finite.
     tl.store(
         O_partial_ptr
         + split_id * stride_op_s
@@ -898,7 +914,7 @@ def _nvfp4_splitk_kernel(
         + query_rows[:, None] * stride_op_m
         + offs_d[None, :],
         acc,
-        mask=row_valid[:, None],
+        mask=row_valid[:, None] & (m_i > -float("inf"))[:, None],
     )
     mp = (
         split_id * stride_mp_s
@@ -908,6 +924,28 @@ def _nvfp4_splitk_kernel(
     )
     tl.store(M_partial_ptr + mp, m_i, mask=row_valid)
     tl.store(L_partial_ptr + mp, l_i, mask=row_valid)
+
+
+# Widest static query block split-K serves (packed multi-sequence decode over
+# an off-graph cell pool, short static in-graph steps).
+_SPLITK_MAX_LQ = 64
+
+
+def _splitk_block_m(L_q, block_g, head_dim, has_mask):
+    """Rows per split-K CTA, or None when the query block takes the prefill
+    kernel. Wider blocks spread over the grid's third axis, each CTA sweeping
+    the keys for its own rows. Native E2M1 decode makes re-decoding a tile per
+    CTA cheap, so narrower CTAs, which skip more of a cell pool's masked
+    tiles, win there; the software decode amortizes over more rows. Wider
+    accumulators spill."""
+    rows = L_q * block_g
+    row_tile = (64 if cuda_arch() >= 120 else 128) * 128 // max(head_dim, 128)
+    block_m = min(max(16, _next_power_of_2_unclamped(rows)), max(row_tile, block_g))
+    if L_q == 1 or (
+        L_q <= _SPLITK_MAX_LQ and _small_query_tile_fits(block_m, head_dim, has_mask)
+    ):
+        return block_m
+    return None
 
 
 def _cache_strides(k_q, k_s):
@@ -933,7 +971,12 @@ def _launch_nvfp4_splitk(
     B, H_q, L_q, D = query.shape
     H_kv, L_kv = k_q.shape[1], k_q.shape[2]
     num_groups = H_q // H_kv
-    num_splits, chunk_size = _decode_splitk_config(L_kv, B * H_kv, query.device)
+    block_g = _next_power_of_2_unclamped(num_groups)
+    block_m = _splitk_block_m(L_q, block_g, D, mask is not None)
+    row_blocks = triton.cdiv(L_q * block_g, block_m)
+    num_splits, chunk_size = _decode_splitk_config(
+        L_kv, B * H_kv * row_blocks, query.device
+    )
     if window > 0:
         chunk_size = triton.cdiv(window + L_q - 1, num_splits)
     O_partial = torch.empty(
@@ -953,8 +996,7 @@ def _launch_nvfp4_splitk(
     sq = query.stride()
     sop = O_partial.stride()
     smp = M_partial.stride()
-    block_g = _next_power_of_2_unclamped(num_groups)
-    wrap_triton(_nvfp4_splitk_kernel)[(num_splits, B * H_kv)](
+    wrap_triton(_nvfp4_splitk_kernel)[(num_splits, B * H_kv, row_blocks)](
         query,
         k_q,
         k_s,
@@ -992,7 +1034,7 @@ def _launch_nvfp4_splitk(
         NUM_GROUPS=num_groups,
         LQ=L_q,
         BLOCK_G=block_g,
-        BLOCK_M=max(16, _next_power_of_2_unclamped(L_q * block_g)),
+        BLOCK_M=block_m,
         ARCH=cuda_arch(),
         WINDOW=window,
     )
@@ -1328,12 +1370,12 @@ def nvfp4_sdpa(
         kv_len_t = None
     mask_is_causal = bool(is_causal) and kv_len_t is not None
     # The split-K launcher bakes L_q as a constexpr: only a concrete L_q, and
-    # (beyond decode) within sdpa.py's small-query tile caps, takes it.
-    rows = L_q * _next_power_of_2_unclamped(H_q // k_q.shape[1])
+    # (beyond decode) one whose rows tile, takes it.
+    block_g = _next_power_of_2_unclamped(H_q // k_q.shape[1])
     if statically_known_true(L_q == 1) or (
         isinstance(L_q, int)
-        and 2 <= L_q <= _SMALL_QUERY_MAX_LQ
-        and _small_query_tile_fits(rows, D, attn_mask is not None)
+        and L_q >= 2
+        and _splitk_block_m(L_q, block_g, D, attn_mask is not None) is not None
     ):
         _launch_nvfp4_splitk(
             query,

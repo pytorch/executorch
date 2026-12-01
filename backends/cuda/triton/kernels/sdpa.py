@@ -173,11 +173,11 @@ def _decode_splitk_config(
 ) -> tuple[int, int]:
     """Hardware-derived split count for the flash-decoding decode path.
 
-    The split kernel launches a (num_splits, grid_y) grid where
-    grid_y = B * H_kv. We size num_splits so the total launched CTAs
-    (num_splits * grid_y) target 16/9 waves of this device's SM array, capped by
-    cdiv(L_kv, 128) so a short KV buffer is not needlessly over-split and
-    clamped to >= 1.
+    The split kernel launches num_splits x grid_y CTAs, where grid_y is
+    B * H_kv (times the row blocks of a row-tiled NVFP4 query block). We size
+    num_splits so the total launched CTAs (num_splits * grid_y) target 16/9
+    waves of this device's SM array, capped by cdiv(L_kv, 128) so a short KV
+    buffer is not needlessly over-split and clamped to >= 1.
 
     num_splits depends only on host-side constants (L_kv buffer size, the
     static grid_y, and the device SM count), so it is fixed before cuda-graph
@@ -2294,7 +2294,9 @@ def _sdpa_small_query_reduce_kernel(
         + query_row * stride_op_m
         + offs_d[None, :] * stride_op_d
     )
-    o = tl.load(o_ptrs, mask=s_valid[:, None], other=0.0)
+    # A split that saw no key holds a zero accumulator, which it may leave
+    # unwritten.
+    o = tl.load(o_ptrs, mask=(alpha > 0)[:, None], other=0.0)
 
     l_global = tl.sum(l_values * alpha, axis=0)
     acc = tl.sum(o * alpha[:, None], axis=0)
