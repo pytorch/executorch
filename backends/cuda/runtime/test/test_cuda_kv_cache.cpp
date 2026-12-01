@@ -1398,6 +1398,63 @@ TEST_F(CudaKVPoolTest, ProgramMissingSideBuffersIsRejected) {
   EXPECT_EQ(pool->validate(), Error::InvalidProgram);
 }
 
+// Scripted widest-fit searches: `fits(width, attempt)` decides each probe.
+struct WidestFitScript {
+  std::vector<int> probes;
+  int releases = 0;
+  template <typename Fits>
+  ::executorch::runtime::Result<int> run(int widest, int narrowest, Fits fits) {
+    return cu::detail::allocate_widest(
+        widest,
+        narrowest,
+        [&](int width) {
+          probes.push_back(width);
+          return fits(width, static_cast<int>(probes.size()));
+        },
+        [&]() { ++releases; });
+  }
+};
+
+TEST(CudaKVPoolWidestFitTest, RefusalCostsTwoProbes) {
+  WidestFitScript script;
+  const auto width =
+      script.run(9, 3, [](int, int) { return Error::MemoryAllocationFailed; });
+  EXPECT_EQ(width.error(), Error::MemoryAllocationFailed);
+  EXPECT_EQ(script.probes, (std::vector<int>{9, 3}));
+  EXPECT_EQ(script.releases, 0);
+}
+
+TEST(CudaKVPoolWidestFitTest, PartialFitFindsTheWidestWidth) {
+  WidestFitScript script;
+  const auto width = script.run(9, 3, [](int width, int) {
+    return width <= 6 ? Error::Ok : Error::MemoryAllocationFailed;
+  });
+  ASSERT_TRUE(width.ok());
+  EXPECT_EQ(width.get(), 6);
+  EXPECT_EQ(script.probes, (std::vector<int>{9, 3, 6, 8, 7, 6}));
+  EXPECT_EQ(script.releases, 2);
+}
+
+TEST(CudaKVPoolWidestFitTest, OtherErrorsReturnImmediately) {
+  WidestFitScript script;
+  const auto width = script.run(9, 3, [](int, int) { return Error::Internal; });
+  EXPECT_EQ(width.error(), Error::Internal);
+  EXPECT_EQ(script.probes, (std::vector<int>{9}));
+}
+
+TEST(CudaKVPoolWidestFitTest, RestartsWhenAFitNoLongerFits) {
+  // Six columns fit until the sixth probe; then only four do.
+  WidestFitScript script;
+  const auto width = script.run(9, 3, [](int width, int attempt) {
+    return width <= (attempt < 6 ? 6 : 4) ? Error::Ok
+                                          : Error::MemoryAllocationFailed;
+  });
+  ASSERT_TRUE(width.ok());
+  EXPECT_EQ(width.get(), 4);
+  EXPECT_EQ(script.probes, (std::vector<int>{9, 3, 6, 8, 7, 6, 3, 5, 4}));
+  EXPECT_EQ(script.releases, 3);
+}
+
 TEST_F(CudaKVPoolTest, FailedSideBufferAllocationLeavesThePoolRetryable) {
   // A side buffer too large for any device fails the first allocation, which
   // must leave nothing allocated.

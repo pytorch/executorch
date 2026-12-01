@@ -235,4 +235,52 @@ class CudaKVPool final {
 // The FQN the lowering pass gives a layer's K or V storage constant.
 std::string offgraph_kv_layer_fqn(int64_t layer_id, const char* suffix);
 
+namespace detail {
+// Calls allocate(widest) and, while that runs out of memory, finds the widest
+// width in [narrowest, widest) whose allocation fits. After the widest width
+// fails, the narrowest is tried, so an allocation that cannot fit at all costs
+// two attempts; otherwise a binary search narrows the rest. allocate(width)
+// is all or nothing, and release() frees what a successful allocate() holds;
+// both must have the memory they freed back before returning, so the next
+// probe can use it. A fit found below a failed width is released before a
+// wider probe, so the two never compete, and allocated again when nothing
+// wider fits.
+template <typename Allocate, typename Release>
+::executorch::runtime::Result<int>
+allocate_widest(int widest, int narrowest, Allocate allocate, Release release) {
+  using ::executorch::runtime::Error;
+  // The widest width known to fit, and the narrowest known not to.
+  int fits = narrowest - 1;
+  int fails = widest + 1;
+  int probe = widest;
+  while (true) {
+    const Error error = allocate(probe);
+    if (error == Error::Ok) {
+      if (probe + 1 == fails) {
+        return probe;
+      }
+      release();
+      fits = probe;
+    } else if (error != Error::MemoryAllocationFailed) {
+      return error;
+    } else {
+      fails = probe;
+      if (fits >= fails) {
+        // A width that fitted a moment ago no longer does.
+        fits = narrowest - 1;
+      }
+    }
+    if (fits + 1 < fails) {
+      // With nothing known to fit, the narrowest width decides whether
+      // anything does.
+      probe = fits < narrowest ? narrowest : fits + 1 + (fails - fits - 1) / 2;
+    } else if (fits >= narrowest) {
+      probe = fits;
+    } else {
+      return Error::MemoryAllocationFailed;
+    }
+  }
+}
+} // namespace detail
+
 } // namespace executorch::backends::cuda

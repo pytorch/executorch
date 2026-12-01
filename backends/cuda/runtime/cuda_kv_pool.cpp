@@ -50,47 +50,6 @@ auto shape_string(const std::vector<int64_t>& sizes) {
       ::executorch::runtime::Span<const int64_t>(sizes.data(), sizes.size()));
 }
 
-// Calls allocate(widest) and, while that runs out of memory, binary-searches
-// for the widest width in [narrowest, widest) whose allocation fits, in a
-// logarithmic number of attempts. allocate(width) is all or nothing, and
-// release() frees what a successful allocate() holds; both must have the
-// memory they freed back before returning, so the next probe can use it. A fit
-// found below a failed width is released before a wider probe, so the two
-// never compete, and allocated again when nothing wider fits.
-template <typename Allocate, typename Release>
-::executorch::runtime::Result<int>
-allocate_widest(int widest, int narrowest, Allocate allocate, Release release) {
-  // The widest width known to fit, and the narrowest known not to.
-  int fits = narrowest - 1;
-  int fails = widest + 1;
-  int probe = widest;
-  while (true) {
-    const Error error = allocate(probe);
-    if (error == Error::Ok) {
-      if (probe + 1 == fails) {
-        return probe;
-      }
-      release();
-      fits = probe;
-    } else if (error != Error::MemoryAllocationFailed) {
-      return error;
-    } else {
-      fails = probe;
-      if (fits >= fails) {
-        // A width that fitted a moment ago no longer does.
-        fits = narrowest - 1;
-      }
-    }
-    if (fits + 1 < fails) {
-      probe = fits + 1 + (fails - fits - 1) / 2;
-    } else if (fits >= narrowest) {
-      probe = fits;
-    } else {
-      return Error::MemoryAllocationFailed;
-    }
-  }
-}
-
 } // namespace
 
 CudaKVPool::CudaKVPool(
@@ -399,7 +358,8 @@ Error CudaKVPool::allocate_initial(
   };
   // The side buffers do not depend on the width, so the probes leave them be.
   ET_CHECK_OK_OR_RETURN_ERROR(allocate_side_buffers(stream));
-  const auto width = allocate_widest(columns_, narrowest, allocate, roll_back);
+  const auto width =
+      detail::allocate_widest(columns_, narrowest, allocate, roll_back);
   if (!width.ok()) {
     for (void* buffer : side_buffers_) {
       release(buffer, stream);
@@ -410,6 +370,12 @@ Error CudaKVPool::allocate_initial(
   allocations_ = std::move(allocated);
   rows_ = rows_at(width.get());
   if (width.get() != columns_) {
+    ET_LOG(
+        Info,
+        "offgraph_kv: %d of %d requested columns fit; the failed probes' "
+        "out-of-memory errors were handled",
+        width.get(),
+        columns_);
     initial_rows_ = initial_rows_ / columns_ * width.get();
     max_rows_ = max_rows_ / columns_ * width.get();
     columns_ = width.get();
@@ -580,9 +546,11 @@ Error CudaKVPool::resize_columns(
           columns <= declared_columns_ && min_columns >= 2 &&
           min_columns <= columns && live_rows >= 0,
       InvalidArgument,
-      "offgraph_kv: invalid physical columns %d/%d",
+      "offgraph_kv: invalid physical columns %d (min %d) of %d, live rows %lld",
       columns,
-      declared_columns_);
+      min_columns,
+      declared_columns_,
+      static_cast<long long>(live_rows));
   for (const Layer& layer : layers_) {
     ET_CHECK_OR_RETURN_ERROR(
         layer.growable && layer.declared_rows % declared_columns_ == 0,
@@ -637,7 +605,7 @@ Error CudaKVPool::resize_columns(
   // Only the replacement storage is probed: the copy and the commit below run
   // once, at the widest width that fits. Growth never falls back to the
   // current width.
-  const auto width = allocate_widest(
+  const auto width = detail::allocate_widest(
       columns,
       std::max(min_columns, old_columns + 1),
       allocate,
@@ -645,6 +613,14 @@ Error CudaKVPool::resize_columns(
   // A failed probe has already released its replacements, and a fit found
   // below it was released before the wider probe.
   ET_CHECK_OK_OR_RETURN_ERROR(width.error());
+  if (width.get() != columns) {
+    ET_LOG(
+        Info,
+        "offgraph_kv: %d of %d requested columns fit; the failed probes' "
+        "out-of-memory errors were handled",
+        width.get(),
+        columns);
+  }
   columns = width.get();
   for (size_t index = 0; index < layers_.size(); ++index) {
     const Allocation& current = allocations_[index];
