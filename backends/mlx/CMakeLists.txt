@@ -187,7 +187,6 @@ message(
 # each patch file under patches/ for its rationale.
 set(_mlx_patches
     ${CMAKE_CURRENT_SOURCE_DIR}/patches/mlx_metal_sdk_per_platform.patch
-    ${CMAKE_CURRENT_SOURCE_DIR}/patches/mlx_metal_remove_addrspace_compat.patch
 )
 
 # Prefer the preset's per-slice DEPLOYMENT_TARGET; fall back to the toolchain
