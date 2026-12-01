@@ -216,6 +216,36 @@ def _load_kv_tile_f16(
     return lo, hi
 
 
+@triton.jit
+def _load_packed_kv_tile_f16(
+    ptr,
+    offs_n,
+    n_valid,
+    stride_n,
+    BLOCK_N: tl.constexpr,
+    D: tl.constexpr,
+    ARCH: tl.constexpr,
+    SF_GATHER: tl.constexpr = False,
+):
+    """The (even, odd) halves of a [BLOCK_N, D] tile of packed rows (row n at
+    ``ptr + n * stride_n``: D/2 code bytes, then D/16 scale bytes), decoded to
+    FP16 as ``_load_kv_tile_f16`` does."""
+    return _load_kv_tile_f16(
+        ptr,
+        ptr + D // 2,
+        0,
+        0,
+        offs_n,
+        n_valid,
+        stride_n,
+        stride_n,
+        BLOCK_N,
+        D,
+        ARCH,
+        SF_GATHER,
+    )
+
+
 def nvfp4_kv_packed_dim(head_dim: int) -> int:
     """Bytes per token-head of packed NVFP4 storage."""
     return head_dim // 2 + head_dim // 16
@@ -572,19 +602,16 @@ def _nvfp4_kv_store_kernel(
             slot = tl.where(slot < 0, slot + rows, slot)
         if COLUMNS:
             slot = slot * columns + tl.load(COL_ptr + t)
+    live = (slot >= 0) & (slot < S)
     row = ((b * S + slot).to(tl.int64) * H + h) * (D // 2 + D // 16)
     kbase = K_ptr + b * stride_kb + h * stride_kh + t * stride_kt
     ke, ko = _load_k_row(kbase, stride_kd, pos, INVF_ptr, eps, HAS_ROPE, NORM_K, D)
-    _quantize_row_store(ke, ko, KC + row, KC + row + D // 2, slot >= 0, D, ARCH)
+    _quantize_row_store(ke, ko, KC + row, KC + row + D // 2, live, D, ARCH)
     half = tl.arange(0, D // 2)
     vbase = V_ptr + b * stride_vb + h * stride_vh + t * stride_vt
     ve = tl.load(vbase + (2 * half) * stride_vd).to(tl.float32)
     vo = tl.load(vbase + (2 * half + 1) * stride_vd).to(tl.float32)
-    _quantize_row_store(ve, vo, VC + row, VC + row + D // 2, slot >= 0, D, ARCH)
-
-
-def _check_index(index: Optional[torch.Tensor], tokens: int) -> bool:
-    return index is None or (index.shape == (tokens,) and index.is_contiguous())
+    _quantize_row_store(ve, vo, VC + row, VC + row + D // 2, live, D, ARCH)
 
 
 def nvfp4_kv_store(
@@ -605,7 +632,7 @@ def nvfp4_kv_store(
 
     The row is ``cells[t]`` when given; otherwise ``positions[t]``, modulo
     ``rows`` when positive (as ``torch.remainder``), times ``columns`` plus
-    ``seq_cols[t]`` when given. Tokens at negative rows are not written.
+    ``seq_cols[t]`` when given. Tokens at rows outside [0, S) are not written.
 
     With ``k_norm_eps`` and/or ``inv_freq``, ``k`` is K before its gainless
     RMS norm and interleaved RoPE at ``positions``, applied here in fp32 by
@@ -617,11 +644,15 @@ def nvfp4_kv_store(
     if (
         v.shape != k.shape
         or k_storage.dtype != torch.uint8
+        or v_storage.dtype != k_storage.dtype
         or k_storage.shape != (B, k_storage.shape[1], H, nvfp4_kv_packed_dim(D))
         or v_storage.shape != k_storage.shape
         or not (k_storage.is_contiguous() and v_storage.is_contiguous())
         or (positions is None and (cells is None or inv_freq is not None))
-        or not all(_check_index(i, T) for i in (positions, seq_cols, cells))
+        or not all(
+            i is None or (i.shape == (T,) and i.is_contiguous())
+            for i in (positions, seq_cols, cells)
+        )
         or (inv_freq is not None and inv_freq.shape != (D // 2,))
         or (k_norm_eps is not None and k_norm_eps < 0)
         or D < 32
