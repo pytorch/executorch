@@ -98,6 +98,11 @@ struct ET_EXPERIMENTAL PagedShape {
   // PagedCache::retained_from). Nonnegative; the ring pool must hold it
   // (paged_ring_pool_pages).
   int rollback = 0;
+  // DFlash draft: tokens of the temporary block that ends each owner's run
+  // in a step (CacheGeometry::dflash_block_size); 0 for ordinary attention.
+  // The byte layer queries only those rows and drops them once the forward
+  // ran, so a ring group's margin must hold one block.
+  int dflash_block = 0;
 
   bool has(PageGroup group) const {
     return group == PageGroup::Global ? has_global : has_ring;
@@ -123,7 +128,8 @@ struct ET_EXPERIMENTAL PagedShape {
 
 // The paged shape of a model and config, or nullopt when the layout cannot
 // serve it: invalid geometry or config, missing max_seqs or max_write, a
-// DFlash geometry, ring layers that disagree on their window, a negative
+// DFlash block outside [1, max_write] (or, with a ring group, above the
+// rollback margin), ring layers that disagree on their window, a negative
 // rollback margin, a declared ring extent below paged_ring_pool_pages() for
 // that margin, or a pool extent below two pages or past int32 rows.
 // cfg.rollback_margin unset = kDefaultRollbackMargin.
@@ -308,7 +314,7 @@ class ET_EXPERIMENTAL PagedCache : public Cache,
   // leaves it in place (a later step must carry the length `rollback` past it
   // before it rises again), a rewind to 0 resets it, and a clone starts from
   // its source's, raised as if a step had ended at the clone's length.
-  int retained_from(int32_t seq_id) const;
+  int retained_from(int32_t seq_id) const override;
 
  protected:
   void* face(FaceId id) override {

@@ -143,6 +143,12 @@ class ET_EXPERIMENTAL BatchControl : public CacheControl {
   // Where the sequence stands: one past its newest position, and so where it
   // continues. Positions are dense from 0, so this is also how many it holds.
   virtual int pos(int32_t seq_id) const = 0;
+  // The lowest position a rewind of the sequence can keep, other than a
+  // rewind to 0: a layout that releases history below a sliding window raises
+  // it as the sequence grows. 0 when every position is retained.
+  virtual int retained_from(int32_t /*seq_id*/) const {
+    return 0;
+  }
 };
 
 // Per-layer cache kind and its parameters.

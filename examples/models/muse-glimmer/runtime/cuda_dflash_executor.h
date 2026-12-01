@@ -41,6 +41,10 @@ inline constexpr char kMaxCells[] = "get_draft_offgraph_kv_max_cells";
 // Published instead of kMaxCells when the draft keeps a history per sequence.
 inline constexpr char kMaxSeqs[] = "get_draft_offgraph_kv_max_seqs";
 inline constexpr char kSeqCapacity[] = "get_draft_offgraph_kv_seq_capacity";
+// Published beside kMaxSeqs when the draft keeps its histories in pages.
+inline constexpr char kPageSize[] = "get_draft_offgraph_kv_page_size";
+inline constexpr char kRollbackMargin[] =
+    "get_draft_offgraph_kv_rollback_margin";
 // Static draft_forward_{N}: N owners, each with at most one block of context.
 inline constexpr char kStaticForwardPrefix[] = "draft_forward_";
 // Verify target logits against each owner's proposed tokens.
@@ -175,6 +179,9 @@ struct CudaDFlashStats {
   std::uint64_t rejected = 0; // cycles ended by a rejection, not tokens
   std::uint64_t bonuses = 0;
   std::uint64_t failed_batches = 0;
+  // Draft steps the draft cache refused at admission (for example, no device
+  // memory for their pages); their owners decoded target-only that step.
+  std::uint64_t draft_refusals = 0;
 };
 
 // Image and text prompts feed target hidden states into the same draft cache.
@@ -258,8 +265,12 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
       std::vector<std::int64_t>& results);
   std::vector<float> verify_params(const State& state, batching::Position first)
       const;
-  bool drain(batching::SessionId owner);
-  enum class DraftStatus { Ok, NonFiniteScore, Failed };
+  // Refused: the draft cache turned the step away before placing anything;
+  // its owners decode target-only for the step.
+  enum class DraftStatus { Ok, NonFiniteScore, Refused, Failed };
+  DraftStatus drain(batching::SessionId owner);
+  // Whether both caches still hold the history a rewind to `position` keeps.
+  bool rewind_retained(const State& state, int position) const;
   DraftStatus draft(
       const std::vector<batching::SessionId>& owners,
       const std::vector<batching::Token>& anchors,
@@ -279,7 +290,7 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
   std::shared_ptr<cache::Cache> draft_cache_;
   cache::InstallGuard draft_install_;
   std::unique_ptr<Target> target_;
-  cache::BatchControl* const draft_ctl_;
+  cache::BatchControl* draft_ctl_;
   ::executorch::backends::cuda::CudaKVCache* const draft_kv_;
   int block_, proposals_, max_owners_, fresh_context_, max_sessions_,
       max_context_, hidden_width_, selector_top_k_;

@@ -49,17 +49,22 @@ case fails the target. The full Python suites are available with `--extended-tes
 
 The CUDA CI job exports the original tiny fixture and a DFlash2 fixture with
 the same synthetic Q4_K/Q6_K GGUF used by the MLX tests, each in the default
-cell layout and with `--kv-layout sequence`. From the checkout:
+cell layout, with `--kv-layout sequence` and with `--kv-layout paged`. From the
+checkout:
 
 ```sh
 export ET_MUSE_DFLASH_TINY_DIR=/tmp/muse-glimmer-dflash
 export ET_MUSE_DFLASH2_TINY_DIR=/tmp/muse-glimmer-dflash2
 export ET_MUSE_DFLASH_SEQUENCE_TINY_DIR=/tmp/muse-glimmer-dflash-sequence
 export ET_MUSE_DFLASH2_SEQUENCE_TINY_DIR=/tmp/muse-glimmer-dflash2-sequence
+export ET_MUSE_DFLASH_PAGED_TINY_DIR=/tmp/muse-glimmer-dflash-paged
+export ET_MUSE_DFLASH2_PAGED_TINY_DIR=/tmp/muse-glimmer-dflash2-paged
 python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py --output-dir "$ET_MUSE_DFLASH_TINY_DIR"
 python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py --dflash2 --output-dir "$ET_MUSE_DFLASH2_TINY_DIR"
 python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py --kv-layout sequence --output-dir "$ET_MUSE_DFLASH_SEQUENCE_TINY_DIR"
 python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py --dflash2 --kv-layout sequence --output-dir "$ET_MUSE_DFLASH2_SEQUENCE_TINY_DIR"
+python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py --kv-layout paged --output-dir "$ET_MUSE_DFLASH_PAGED_TINY_DIR"
+python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py --dflash2 --kv-layout paged --output-dir "$ET_MUSE_DFLASH2_PAGED_TINY_DIR"
 ctest --test-dir cmake-out/examples/models/muse-glimmer-batching -R '^muse_glimmer_cuda_dflash$' --output-on-failure --no-tests=error
 ```
 
@@ -78,7 +83,16 @@ decoding, and proposal counts and accepted prefixes must match a run whose
 caches never resize; for the original DFlash every target and draft logit
 must match that run bit for bit. With `ET_MUSE_PAGED_TOY_DIR` set to the CUDA
 batching toy decoder exported with `--layout paged`, the suite also checks that
-`--dflash` refuses a paged program before loading it. A CUDA numerical test
-compares the
-lowered draft's tiled top-k IDs and all conditional scores with eager execution
-across one to four sessions.
+`--dflash` refuses a program without a draft. The paged DFlash2 fixture, whose
+target and draft both keep their histories in pages, repeats the first three
+cases at 3, 7 and 15 proposals and admits and closes sessions mid-run; its
+controlled fixture checks that a rollback margin below the draft block is
+refused as an invalid argument. The paged original fixture replays its
+captured static drafts over page tables the draft cache rewrites in place,
+must compute every target and draft logit bit for bit as the sequence fixture
+(same weights) does, and decodes target-only for the steps whose draft its
+cache refuses. Its `wide/` variant, whose pools grow in place, checks that idle
+release unmaps target and draft pages while a survivor keeps decoding, and
+that a rewind below the retained history is refused without failing the
+executor. A CUDA numerical test compares the lowered draft's tiled top-k IDs
+and all conditional scores with eager execution across one to four sessions.

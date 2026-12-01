@@ -665,9 +665,82 @@ TEST(PagedCacheTest, ShapeFormulas) {
   auto no_seqs = config_of(1024, 4, 64);
   no_seqs.max_seqs.reset();
   EXPECT_FALSE(paged_shape(geometry_of(1, 0, 0), no_seqs));
+  // A DFlash draft's block lies in [1, max_write], and with a ring group the
+  // rollback margin must hold it (the block is dropped by a rewind).
   auto dflash = geometry_of(1, 0, 0);
   dflash.dflash_block_size = 4;
-  EXPECT_FALSE(paged_shape(dflash, config_of(1024, 4, 64)));
+  const auto flat_draft = paged_shape(dflash, config_of(1024, 4, 64, 0));
+  ASSERT_TRUE(flat_draft);
+  EXPECT_EQ(flat_draft->dflash_block, 4);
+  EXPECT_EQ(
+      paged_shape(geometry_of(1, 0, 0), config_of(1024, 4, 64))->dflash_block,
+      0);
+  for (const int block : {0, 65}) {
+    dflash.dflash_block_size = block;
+    EXPECT_FALSE(paged_shape(dflash, config_of(1024, 4, 64)));
+  }
+  auto ring_draft = geometry_of(1, 1, 128);
+  ring_draft.dflash_block_size = 16;
+  EXPECT_TRUE(paged_shape(ring_draft, config_of(1024, 4, 64, 16)));
+  EXPECT_FALSE(paged_shape(ring_draft, config_of(1024, 4, 64, 15)));
+  EXPECT_TRUE(paged_shape(ring_draft, config_of(1024, 4, 64)));
+}
+
+// A DFlash draft step writes each owner's new context then its block, and the
+// byte layer drops the block with a rewind once the forward ran. With a margin
+// of one block the rewind always lands above the boundary the step raised,
+// the block's pages go back, and the next block finds its window.
+TEST(PagedCacheTest, DFlashBlocksAreDroppedByARewind) {
+  constexpr int kWindow = 128;
+  constexpr int kBlock = 16;
+  for (const int margin : {kBlock, 64}) {
+    auto geometry = geometry_of(1, 1, kWindow);
+    geometry.dflash_block_size = kBlock;
+    PagedCache cache(geometry, config_of(4096, 3, 96, margin));
+    const auto a = cache.seq_new();
+    const auto b = cache.seq_new();
+    std::map<int32_t, int> length{{*a, 0}, {*b, 0}};
+    std::mt19937 rng(margin);
+    for (int round = 0; round < 40; ++round) {
+      // Fresh context of 0..40 rows for a, 0..24 for b, then each block: at
+      // most max_write tokens.
+      const int ca = static_cast<int>(rng() % 41);
+      const int cb = static_cast<int>(rng() % 25);
+      std::vector<int32_t> ids(ca + kBlock, *a);
+      ids.insert(ids.end(), cb + kBlock, *b);
+      ASSERT_TRUE(cache.declare_step(ids));
+      const PagedStep* step = cache.place_step();
+      ASSERT_NE(step, nullptr);
+      ASSERT_EQ(step->segments.size(), 2u);
+      EXPECT_EQ(step->segments[0].end, length[*a] + ca + kBlock);
+      EXPECT_EQ(step->segments[1].end, length[*b] + cb + kBlock);
+      cache.end_step();
+      length[*a] += ca;
+      length[*b] += cb;
+      for (const auto& [id, len] : length) {
+        ASSERT_GE(len, cache.retained_from(id));
+        ASSERT_TRUE(cache.rewind(id, len)) << "round " << round;
+        ASSERT_EQ(cache.pos(id), len);
+        // No global page past the context survives the block.
+        EXPECT_EQ(
+            cache.pages_of(id, PageGroup::Global).size(),
+            static_cast<size_t>((len + P - 1) / P));
+      }
+    }
+    // A prefix snapshot shares the context; drafting on both copies the
+    // shared page only where a block lands inside its filled part.
+    const auto snapshot = cache.seq_clone(*a, length[*a]);
+    ASSERT_TRUE(snapshot);
+    const int64_t copies = cache.cow_copies();
+    std::vector<int32_t> ids(kBlock, *a);
+    ids.insert(ids.end(), kBlock, *snapshot);
+    ASSERT_TRUE(cache.declare_step(ids));
+    ASSERT_NE(cache.place_step(), nullptr);
+    cache.end_step();
+    EXPECT_LE(cache.cow_copies() - copies, 2);
+    EXPECT_TRUE(cache.rewind(*a, length[*a]));
+    EXPECT_TRUE(cache.rewind(*snapshot, length[*a]));
+  }
 }
 
 TEST(PagedCacheTest, FacesAndPaddingRow) {

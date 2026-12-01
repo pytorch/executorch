@@ -43,8 +43,11 @@ int PagedShape::table_width(PageGroup group) const {
 std::optional<PagedShape> paged_shape(
     const CacheGeometry& geometry,
     const CacheConfig& cfg) {
-  if (!valid(geometry, cfg) || geometry.dflash_block_size || !cfg.max_seqs ||
-      !cfg.max_write || *cfg.max_write > cfg.capacity) {
+  if (!valid(geometry, cfg) || !cfg.max_seqs || !cfg.max_write ||
+      *cfg.max_write > cfg.capacity ||
+      (geometry.dflash_block_size &&
+       (*geometry.dflash_block_size < 1 ||
+        *geometry.dflash_block_size > *cfg.max_write))) {
     return std::nullopt;
   }
   PagedShape shape;
@@ -52,6 +55,7 @@ std::optional<PagedShape> paged_shape(
   shape.max_write = *cfg.max_write;
   shape.capacity = cfg.capacity;
   shape.rollback = cfg.rollback_margin.value_or(kDefaultRollbackMargin);
+  shape.dflash_block = geometry.dflash_block_size.value_or(0);
   if (shape.rollback < 0) {
     return std::nullopt;
   }
@@ -65,6 +69,11 @@ std::optional<PagedShape> paged_shape(
     } else {
       shape.has_global = true;
     }
+  }
+  // A DFlash step ends with a block it drops again: the rewind past it must
+  // stay above the boundary the step raised (see retained_from).
+  if (shape.has_ring && shape.rollback < shape.dflash_block) {
+    return std::nullopt;
   }
   // Every table and pool index must fit int32 with room to spare.
   for (const PageGroup group : kGroups) {

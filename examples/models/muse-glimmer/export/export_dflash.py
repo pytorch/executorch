@@ -210,6 +210,8 @@ def export_dflash(
     forward_sizes=None,
     kv_layout: str = "cell",
     max_kv_seqs: int = 4,
+    paged_kv: bool = False,
+    kv_rollback_margin: int | None = None,
 ) -> None:
     """Export DFlash target + draft to one CUDA or MLX .pte.
 
@@ -221,6 +223,13 @@ def export_dflash(
     mmproj loader and vision export contract to add ``vision_encoder``.
     """
     validate_dflash_export_options(backend, use_offgraph_kv_cache)
+    if (paged_kv or kv_rollback_margin is not None) and not (
+        backend == "cuda" and use_offgraph_kv_cache and kv_layout == "sequence"
+    ):
+        raise ValueError(
+            "paged_kv and kv_rollback_margin need the CUDA off-graph KV cache "
+            "on the sequence layout"
+        )
 
     import executorch.extension.llm.export.gguf  # noqa: F401
     import executorch.extension.llm.export.int4  # noqa: F401
@@ -325,6 +334,8 @@ def export_dflash(
             max_vision_patches=max_vision_patches,
             kv_layout=kv_layout,
             max_kv_seqs=max_kv_seqs,
+            paged_kv=paged_kv,
+            kv_rollback_margin=kv_rollback_margin,
         )
         return
 
@@ -371,6 +382,39 @@ def _cuda_static_draft_programs(combined, block, hidden_width, max_owners, max_w
     return programs
 
 
+def _draft_manifest(
+    single_manifest: str,
+    kv_layout: str,
+    max_kv_seqs: int,
+    max_cells: int,
+    paged_kv: bool,
+    kv_rollback_margin: int | None,
+) -> str:
+    """The draft's lowering manifest: cell, or a symmetric-window step over a
+    column or (``paged_kv``) pages per sequence."""
+    from executorch.examples.models.muse_glimmer.export.export_solo import (
+        batched_sequence_manifest,
+        cell_manifest,
+        paged_manifest,
+    )
+
+    if paged_kv:
+        if kv_layout != "sequence":
+            raise ValueError("a paged draft needs kv_layout='sequence'")
+        return paged_manifest(
+            single_manifest,
+            max_kv_seqs,
+            causal=False,
+            rollback_margin=kv_rollback_margin,
+            symmetric_window=True,
+        )
+    if kv_layout == "sequence":
+        return batched_sequence_manifest(
+            single_manifest, max_kv_seqs, causal=False, symmetric_window=True
+        )
+    return cell_manifest(single_manifest, max_cells)
+
+
 def prepare_cuda_packed_draft(
     target_model,
     target_config,
@@ -381,17 +425,20 @@ def prepare_cuda_packed_draft(
     max_owners: int,
     kv_layout: str = "cell",
     max_kv_seqs: int = 4,
+    paged_kv: bool = False,
+    kv_rollback_margin: int | None = None,
 ):
     """Trace the packed draft and publish its independent cache geometry.
 
     On the sequence layout the draft keeps one private history per resident
     session. Sliding layers use a symmetric per-query window; flat layers see
-    all of the context and draft block.
+    all of the context and draft block. With ``paged_kv`` those histories are
+    pages of a shared pool per window group, as for the target; the draft
+    publishes its paged geometry as ``get_draft_offgraph_kv_*``.
     """
     from executorch.examples.models.muse_glimmer.export.export_solo import (
-        batched_sequence_manifest,
-        cell_manifest,
         DRAFT_MAX_KV_SEQS_METHOD,
+        paged_kv_constant_methods,
     )
     from executorch.examples.models.muse_glimmer.model.dflash_model import (
         DFlashPackedExportModel,
@@ -437,12 +484,8 @@ def prepare_cuda_packed_draft(
     convert_quantized_tensors_for_cuda(draft_model)
     draft_model.to(torch.bfloat16)
     single_manifest = enable_dflash_offgraph_kv_cache(draft_model, max_write)
-    manifest = (
-        batched_sequence_manifest(
-            single_manifest, max_kv_seqs, causal=False, symmetric_window=True
-        )
-        if sequence_layout
-        else cell_manifest(single_manifest, max_cells)
+    manifest = _draft_manifest(
+        single_manifest, kv_layout, max_kv_seqs, max_cells, paged_kv, kv_rollback_margin
     )
     combined = DFlashPackedExportModel(
         target_model, draft_model, dflash2_top_candidates
@@ -527,6 +570,13 @@ def prepare_cuda_packed_draft(
         ]
     else:
         metadata["get_draft_offgraph_kv_max_cells"] = max_cells
+    # A paged draft's geometry, under the draft prefix; none for other layouts.
+    metadata.update(
+        {
+            key.replace("get_", "get_draft_", 1): value
+            for key, value in paged_kv_constant_methods(manifest).items()
+        }
+    )
     return programs, manifest, metadata
 
 
@@ -1251,8 +1301,7 @@ def main() -> None:
         add_kv_layout_arguments,
     )
 
-    # The paged layout does not serve a DFlash draft yet: no paged flags.
-    add_kv_layout_arguments(parser, paged=False)
+    add_kv_layout_arguments(parser)
     parser.add_argument("--forward-sizes", default="1,2,4,8,16,32,64")
     args = parser.parse_args()
     logging.basicConfig()
@@ -1270,6 +1319,21 @@ def main() -> None:
         args.activation_dtype = "float16" if args.backend == "mlx" else "bfloat16"
     if args.backend == "cuda" and args.activation_dtype != "bfloat16":
         parser.error("The CUDA DFlash path currently requires bfloat16 activations.")
+    if args.paged_kv and not (
+        args.backend == "cuda"
+        and args.use_offgraph_kv_cache
+        and args.kv_layout == "sequence"
+    ):
+        parser.error(
+            "--paged-kv requires --backend cuda --use-offgraph-kv-cache "
+            "--kv-layout sequence."
+        )
+    if args.kv_rollback_margin is not None and (
+        not args.paged_kv or args.kv_rollback_margin < 0
+    ):
+        parser.error("--kv-rollback-margin needs --paged-kv and a value >= 0.")
+    if args.paged_kv and args.mmproj:
+        parser.error("--paged-kv with --mmproj is not validated yet.")
 
     activation_dtype = common.ACTIVATION_DTYPES[args.activation_dtype]
 
@@ -1292,6 +1356,8 @@ def main() -> None:
         forward_sizes=[int(n) for n in args.forward_sizes.split(",") if n],
         kv_layout=args.kv_layout,
         max_kv_seqs=args.max_kv_seqs,
+        paged_kv=args.paged_kv,
+        kv_rollback_margin=args.kv_rollback_margin,
     )
 
 

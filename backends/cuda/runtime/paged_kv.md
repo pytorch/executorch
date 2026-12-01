@@ -12,17 +12,18 @@ formula below; keep them in step.
 ## Export
 
 `export_solo.py --use-offgraph-kv-cache --kv-layout sequence --paged-kv
-[--kv-rollback-margin N]` (BF16 KV; neither a DFlash draft nor the vision
-methods of `--mmproj` are supported yet; `N` is kept in whole pages and at
-most `--max-seq-len`). The lowering manifest (compile spec
-`offgraph_kv_manifest`, JSON) carries:
+[--kv-rollback-margin N]` (BF16 KV; the vision methods of `--mmproj` are not
+supported yet; `N` is kept in whole pages and at most `--max-seq-len`).
+`export_dflash.py` takes the same flags for a DFlash or DFlash2 export; then
+the target and the draft are both paged (see DFlash below). The lowering
+manifest (compile spec `offgraph_kv_manifest`, JSON) carries:
 
 | key | meaning |
 | --- | --- |
 | `layout` | `"paged"` |
 | `maximum_capacity`, `max_write`, `layers` | as for every layout |
 | `max_seqs`, `max_segments` | as batched-sequence; `max_segments == 2 * max_seqs` |
-| `causal` | as batched-sequence; `context_window` and `symmetric_window` (DFlash draft attention) are refused |
+| `causal` | as batched-sequence; a DFlash draft states `causal: false` with `symmetric_window`, read over pages as on the column layout; `context_window` is refused, since it reads below the window and margin a paged sequence retains |
 | `page_size` | 64 (tokens per page; fixed) |
 | `page_table_cols_global` | `Pg = ceil(maximum_capacity / 64)`; present iff a flat layer exists |
 | `max_pages_global` | declared global pool extent in pages, scratch page included; default `max_seqs * Pg + 1`; the lowering accepts any value >= 2 (a smaller pool is overcommitted and refuses steps at its extent), but the CUDA executors refuse to start unless it holds `max_sessions * ceil(max_session_tokens / 64) + 1` pages (see Runtime) |
@@ -128,6 +129,38 @@ Muse Glimmer `--kv_rollback_margin`; `CacheConfig::rollback_margin` in the
 neutral cache). The runtime uses the config's margin, else the program's,
 else 64, and refuses to start when the program's `max_pages_ring` cannot hold
 it for every sequence.
+
+## DFlash
+
+A DFlash or DFlash2 export pages both models. The target's manifest and
+constants are as above. The draft has its own manifest (`causal: false`,
+`symmetric_window: true`, one page pool per window group of the draft's
+layers, its own `max_write` = target step plus every owner's block) and
+publishes the same constants under its own prefix, `get_draft_offgraph_kv_<key>`
+next to `get_draft_offgraph_kv_max_seqs`; the runtime builds the draft's
+cache from those (`configure_paged_cache` with that prefix).
+
+* **Draft blocks.** A draft step declares, per owner, its new context then a
+  block of `block` draft queries (`CacheGeometry::dflash_block_size`). Only the
+  blocks are queried: `seq_info` row `i` is `(i * block, block, row, end)`.
+  After the forward the runtime rewinds each owner by `block`, which gives back
+  any page only the block used; the next draft overwrites those rows.
+* **Margins.** Both rewinds stay within the rollback margin: the draft drops
+  `block` positions after every step, and the target drops up to
+  `block - 1` rejected proposals after every verification. So `R` must be at
+  least `block` (`paged_shape` refuses a draft ring group with a smaller one;
+  the export and the DFlash executor check it), which the default of one page
+  holds for every Muse Glimmer draft.
+* **Graphs.** A draft program captured in a CUDA graph (original DFlash's
+  `draft_forward_N`) reads its page tables in place, as the target's do.
+  DFlash2's dynamic draft method is not captured; it reads and writes the
+  draft cache through the same tables.
+* **Admission.** A draft step the draft cache refuses (no device memory for
+  its pages) leaves both caches as they were, and its owners decode
+  target-only for that step. A client rewind below either cache's retained
+  boundary is refused before either cache is truncated.
+* **Idle release.** The DFlash executor unmaps the draft's idle pages after the
+  same quiet interval as the target's.
 
 ## Runtime (cache kind `batched-paged`)
 

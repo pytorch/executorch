@@ -35,14 +35,14 @@ DEFINE_int64(
 DEFINE_int32(
     kv_rollback_margin,
     -1,
-    "CUDA paged programs without DFlash (not MLX): ring positions a "
+    "CUDA paged programs (not MLX): ring positions a "
     "sliding-window sequence keeps below its window when a step ends, so a "
     "rewind or prefix clone up to this far behind the length the step ended "
     "at succeeds unless an earlier step already released them (a rewind does "
     "not pull that boundary back, except one to 0; a clone inherits it); "
     "further back is a safe cache miss. -1 uses the margin the program was "
     "exported with (--kv-rollback-margin, default 64). The program's ring "
-    "pool must hold it");
+    "pool must hold it; with --dflash it must hold a draft block");
 DEFINE_int32(
     max_session_tokens,
     0,

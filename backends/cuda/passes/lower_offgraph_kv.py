@@ -214,6 +214,12 @@ def parse_offgraph_kv_manifest(value: bytes) -> dict[str, Any]:  # noqa: C901
     if not isinstance(layers, list) or not layers:
         raise ValueError("off-graph manifest must contain layers")
     if layout == "paged":
+        if manifest.get("context_window"):
+            # It reads from kv_end - q_len - window, below the window + margin
+            # a paged sequence is guaranteed to retain.
+            raise ValueError(
+                "off-graph paged KV does not serve context_window attention"
+            )
         _check_paged_manifest(manifest)
     by_id = {}
     for layer in layers:
@@ -242,14 +248,9 @@ def _check_paged_manifest(manifest: dict[str, Any]) -> None:
     The export writes them all, so the runtime reads the same numbers from the
     manifest that this lowering declares.
     """
-    if manifest.get("context_window") or manifest.get("symmetric_window"):
-        # DFlash draft attention. context_window reads the window below the
-        # draft block, which the paged contract does not require the runtime to
-        # map, and the paged runtime serves no DFlash geometry.
-        raise ValueError(
-            "off-graph paged layout does not support context_window or "
-            "symmetric_window"
-        )
+    # DFlash draft attention (symmetric_window) reads the window below each
+    # draft block; the runtime keeps it mapped by holding a rollback margin of
+    # at least one block (paged_kv.md).
     if not _paged_layers_valid(manifest["layers"]):
         return  # The per-layer checks report it.
     rollback = manifest.get("rollback_margin", DEFAULT_ROLLBACK_MARGIN)
@@ -571,6 +572,8 @@ def paged_step(
     page_wrap: bool,
     causal: bool,
     out_dtype: torch.dtype | None = None,
+    context_window: bool = False,
+    symmetric_window: bool = False,
 ) -> torch.Tensor:
     """Write this step's K/V into each sequence's pages, then attend.
 
@@ -582,6 +585,8 @@ def paged_step(
     overlaps in a ring of table entries; the runtime maps every page a step
     touches before the forward. ``seq_cols`` is declared at the widest step;
     writes use the first K/V-width entries. ``k``/``v`` are BHSD.
+    ``context_window`` and ``symmetric_window`` are the DFlash draft's
+    attention modes, as in batched_sequence_step.
     """
     position = position.reshape(-1)
     slots = paged_slots(position, seq_cols[: k.shape[2]], page_table, page_wrap)
@@ -597,6 +602,8 @@ def paged_step(
         causal,
         window,
         0,
+        context_window=context_window,
+        symmetric_window=symmetric_window,
         page_table=page_table,
         page_wrap=page_wrap,
     )
@@ -611,6 +618,8 @@ def _paged_step_fn(
     page_wrap: bool,
     causal: bool,
     out_dtype,
+    context_window: bool = False,
+    symmetric_window: bool = False,
 ):
     def fn(q, k, v, position, k_pool, v_pool, seq_cols, seq_info, page_table):
         return paged_step(
@@ -628,6 +637,8 @@ def _paged_step_fn(
             page_wrap,
             causal,
             out_dtype,
+            context_window,
+            symmetric_window,
         )
 
     return fn
@@ -1115,13 +1126,14 @@ class LowerOffGraphKVPass:
             page_table,
         )
         example_args = tuple(n.meta["val"] for n in call_args)
-        # The manifest check refused context_window and symmetric_window.
         fn = _paged_step_fn(
             node.args[5],
             layer["window"] if ring else 0,
             ring,
             self._manifest["causal"],
             out_dtype,
+            self._manifest.get("context_window", False),
+            self._manifest.get("symmetric_window", False),
         )
         return fn, call_args, example_args
 

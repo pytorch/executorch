@@ -9,6 +9,7 @@
 #include <executorch/examples/models/muse-glimmer/runtime/backend_factory.h>
 #include <executorch/examples/models/muse-glimmer/runtime/cuda_dflash_executor.h>
 #include <executorch/extension/cuda/caller_stream.h>
+#include <executorch/extension/llm/batching/executor_utils.h>
 #include <executorch/extension/llm/runner/model_metadata.h>
 #include <executorch/extension/tensor/tensor_ptr_maker.h>
 #include <executorch/runtime/platform/runtime.h>
@@ -20,6 +21,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <iostream>
 #include <numeric>
 #include <utility>
 
@@ -44,7 +47,8 @@ struct CudaDFlashTestPeer {
       bool draft_graphs,
       int max_sessions = 4,
       std::optional<std::chrono::milliseconds> column_compaction_delay =
-          std::chrono::milliseconds{0}) {
+          std::chrono::milliseconds{0},
+      int max_session_tokens = 96) {
     // Capture the static drafts in CUDA graphs, as the production create does.
     cb::CudaExecutorOptions options;
     for (int n = 1; draft_graphs && n <= cuda_dflash_detail::kOwnerLimit; ++n) {
@@ -54,7 +58,7 @@ struct CudaDFlashTestPeer {
     auto target = cb::CudaExecutor::create(
         std::move(module),
         max_sessions,
-        96,
+        max_session_tokens,
         static_cast<int>(aten::ScalarType::BFloat16),
         /*initial_capacity=*/512,
         std::move(options),
@@ -106,9 +110,35 @@ struct CudaDFlashTestPeer {
       config.initial_capacity =
           std::min(config.initial_capacity, config.capacity);
     }
+    // A paged draft takes its paged geometry from the program, as the
+    // production create does.
+    auto page_size =
+        detail::read_int_method(program, cuda_dflash_detail::kPageSize);
+    if (!page_size.ok()) {
+      return nullptr;
+    }
+    if (*page_size) {
+      const auto configured = b::configure_paged_cache(
+          [&program](const char* name) {
+            const std::string draft = std::string("get_draft_") + (name + 4);
+            return detail::read_int_method(program, draft.c_str());
+          },
+          "test draft",
+          geometry,
+          std::nullopt,
+          4,
+          0,
+          config);
+      EXPECT_EQ(configured, rt::Error::Ok);
+      if (configured != rt::Error::Ok) {
+        return nullptr;
+      }
+    }
     auto draft = c::CacheFactory::global().build(
         executorch::backends::cuda::kCudaBackendId,
-        *sequence_count ? c::kind::kBatchedSequence : c::kind::kBatchedCell,
+        *page_size            ? c::kind::kBatchedPaged
+            : *sequence_count ? c::kind::kBatchedSequence
+                              : c::kind::kBatchedCell,
         geometry,
         config);
     EXPECT_EQ(draft.error(), rt::Error::Ok);
@@ -124,7 +154,7 @@ struct CudaDFlashTestPeer {
         4,
         32,
         max_sessions,
-        96,
+        max_session_tokens,
         128,
         0));
   }
@@ -170,6 +200,16 @@ struct CudaDFlashTestPeer {
         ->as<::executorch::backends::cuda::CudaKVCache>()
         ->graph_metrics(
             std::string(cuda_dflash_detail::kStaticForwardPrefix) + "1");
+  }
+  static bool draft_is_paged(DFlash& executor) {
+    return executor.draft_cache_->as<c::PagedStepper>() != nullptr;
+  }
+  // The draft cache's control verbs, which a test may wrap.
+  static c::BatchControl* draft_control(DFlash& executor) {
+    return executor.draft_ctl_;
+  }
+  static void set_draft_control(DFlash& executor, c::BatchControl* control) {
+    executor.draft_ctl_ = control;
   }
   static rt::Error compact_target(DFlash& executor) {
     return executor.target_->compact_kv_columns(0);
@@ -447,6 +487,9 @@ rt::Result<llm::MuseGlimmerBackend> create_dflash2_fixture(
 // --kv-layout sequence, whose target KV columns grow and compact at runtime.
 constexpr char kDFlash2Fixture[] = "ET_MUSE_DFLASH2_TINY_DIR";
 constexpr char kDFlash2SequenceFixture[] = "ET_MUSE_DFLASH2_SEQUENCE_TINY_DIR";
+// Exported with --kv-layout paged: the target and the draft both keep their
+// histories in pages.
+constexpr char kDFlash2PagedFixture[] = "ET_MUSE_DFLASH2_PAGED_TINY_DIR";
 
 const char* fixture_dir(const char* variable) {
   const char* dir = std::getenv(variable);
@@ -523,10 +566,10 @@ void check_packed_greedy_matches_target_only(const std::string& dir) {
   }
 }
 
-// A paged program (here the CUDA batching toy decoder exported with --layout
-// paged) has no draft: --dflash refuses it with NotSupported before loading
-// the target, and the startup error says why without the executor log.
-TEST(CudaDFlashPagedProgram, DFlashRefusesAPagedProgramBeforeLoading) {
+// A program without a draft (here the CUDA batching toy decoder exported with
+// --layout paged) is refused under --dflash with InvalidProgram, and the
+// startup error says which programs --dflash serves without the executor log.
+TEST(CudaDFlashPagedProgram, DFlashRefusesAProgramWithoutADraft) {
   const char* dir = std::getenv("ET_MUSE_PAGED_TOY_DIR");
   if (!dir || !*dir) {
     GTEST_SKIP() << "Set ET_MUSE_PAGED_TOY_DIR to the output of "
@@ -538,14 +581,15 @@ TEST(CudaDFlashPagedProgram, DFlashRefusesAPagedProgramBeforeLoading) {
   config.use_dflash = true;
   config.model_path = std::string(dir) + "/dense/model.pte";
   config.data_path = std::string(dir) + "/dense/aoti_cuda_blob.ptd";
-  // More sessions than the program holds would fail the target's own checks;
-  // the refusal comes first.
-  config.max_sessions = 64;
+  config.max_sessions = 2;
   auto backend = llm::create_muse_glimmer_backend(config);
   ASSERT_FALSE(backend.ok());
-  EXPECT_EQ(backend.error(), rt::Error::NotSupported);
+  EXPECT_EQ(backend.error(), rt::Error::InvalidProgram);
   const std::string text = llm::backend_creation_error(config, backend.error());
-  EXPECT_NE(text.find("--paged-kv has no draft"), std::string::npos) << text;
+  EXPECT_NE(
+      text.find("--dflash needs a program exported by export_dflash.py"),
+      std::string::npos)
+      << text;
 }
 
 TEST(CudaDFlash2Native, PackedGreedyMatchesTargetOnly) {
@@ -555,6 +599,11 @@ TEST(CudaDFlash2Native, PackedGreedyMatchesTargetOnly) {
 
 TEST(CudaDFlash2Native, SequencePackedGreedyMatchesTargetOnly) {
   SKIP_WITHOUT_DFLASH2_FIXTURE(dir, kDFlash2SequenceFixture);
+  check_packed_greedy_matches_target_only(dir);
+}
+
+TEST(CudaDFlash2Native, PagedPackedGreedyMatchesTargetOnly) {
+  SKIP_WITHOUT_DFLASH2_FIXTURE(dir, kDFlash2PagedFixture);
   check_packed_greedy_matches_target_only(dir);
 }
 
@@ -608,6 +657,11 @@ TEST(CudaDFlash2Native, PackedOwnersCommitDifferentAcceptedPrefixes) {
 
 TEST(CudaDFlash2Native, SequencePackedOwnersCommitDifferentAcceptedPrefixes) {
   SKIP_WITHOUT_DFLASH2_FIXTURE(dir, kDFlash2SequenceFixture);
+  check_owners_commit_different_accepted_prefixes(dir);
+}
+
+TEST(CudaDFlash2Native, PagedPackedOwnersCommitDifferentAcceptedPrefixes) {
+  SKIP_WITHOUT_DFLASH2_FIXTURE(dir, kDFlash2PagedFixture);
   check_owners_commit_different_accepted_prefixes(dir);
 }
 
@@ -667,6 +721,146 @@ TEST(CudaDFlash2Native, NonFiniteScoreFailsOnlyTheScheduledBatch) {
 TEST(CudaDFlash2Native, SequenceNonFiniteScoreFailsOnlyTheScheduledBatch) {
   SKIP_WITHOUT_DFLASH2_FIXTURE(dir, kDFlash2SequenceFixture);
   check_non_finite_score_fails_only_the_scheduled_batch(dir);
+}
+
+TEST(CudaDFlash2Native, PagedNonFiniteScoreFailsOnlyTheScheduledBatch) {
+  SKIP_WITHOUT_DFLASH2_FIXTURE(dir, kDFlash2PagedFixture);
+  check_non_finite_score_fails_only_the_scheduled_batch(dir);
+}
+
+// Paged target and draft: sessions open while DFlash2 speculates (their
+// pages map at admission), all but one close, and idle maintenance runs while
+// the survivor is still decoding. Every session decodes exactly as
+// target-only greedy decoding does, with exact target and draft positions, at
+// 3, 7 and 15 proposals. This fixture's pools are held whole; the wide paged
+// fixture checks that idle release unmaps pages
+// (CudaDFlashPaged.IdleReleaseUnmapsBothCaches).
+TEST(CudaDFlash2Native, PagedSessionsGrowCloseAndReleaseIdlePages) {
+  SKIP_WITHOUT_DFLASH2_FIXTURE(dir, kDFlash2PagedFixture);
+  rt::runtime_init();
+  const std::vector<Tokens> prompts{
+      {1, 7, 2}, {5, 2, 9, 11, 6, 4}, {3, 8}, {6, 6, 1, 4}, {2, 9, 5}};
+  constexpr std::size_t kSurvivorTokens = 24, kShortTokens = 6;
+  constexpr std::size_t kSurvivorPause = 12;
+  struct Run {
+    std::vector<Tokens> generated;
+    std::int64_t target_live_before = 0, target_live_after = 0;
+    std::int64_t draft_live_before = 0, draft_live_after = 0;
+    std::int64_t target_mapped_after = 0, draft_mapped_after = 0;
+    llm::CudaDFlashStats at_release, final_stats;
+  };
+  auto run = [&](std::optional<int> n_draft, Run& result) {
+    const auto count = prompts.size();
+    auto backend = create_dflash2_fixture(
+        dir, n_draft, static_cast<int>(count), std::chrono::milliseconds{0});
+    ASSERT_TRUE(backend.ok()) << static_cast<int>(backend.error());
+    auto& executor = *backend.get().executor;
+    ASSERT_TRUE(executor.initialize());
+    auto* dflash = n_draft ? static_cast<DFlash*>(&executor) : nullptr;
+    std::vector<std::optional<b::SessionId>> sids(count);
+    std::vector<Tokens> emitted(count);
+    std::vector<bool> done(count, false);
+    result.generated.assign(count, {});
+    auto limit = [&](std::size_t i) {
+      return i == 0 ? kSurvivorTokens : kShortTokens;
+    };
+    auto frontier = [&](std::size_t i) {
+      return static_cast<int>(prompts[i].size() + emitted[i].size()) - 1;
+    };
+    std::size_t admitted = 0;
+    auto admit = [&]() {
+      auto sid = executor.open_session();
+      ASSERT_TRUE(sid);
+      executor.set_sampling(*sid, {}, 0);
+      sids[admitted++] = *sid;
+    };
+    ASSERT_NO_FATAL_FAILURE(admit());
+    bool released = false;
+    for (int step = 0; step < 64 && !done[0]; ++step) {
+      if (admitted < count && !emitted[0].empty()) {
+        ASSERT_NO_FATAL_FAILURE(admit());
+      }
+      b::BatchInput batch;
+      for (std::size_t i = 0; i < admitted; ++i) {
+        if (done[i] ||
+            (i == 0 && !released && emitted[0].size() >= kSurvivorPause)) {
+          continue;
+        }
+        batch.inputs.push_back(
+            emitted[i].empty()
+                ? input(*sids[i], 0, prompts[i])
+                : input(*sids[i], frontier(i), {emitted[i].back()}));
+      }
+      ASSERT_FALSE(batch.inputs.empty());
+      b::BatchOutput out;
+      ASSERT_TRUE(executor.execute(batch, out));
+      ASSERT_EQ(out.outputs.size(), batch.inputs.size());
+      for (std::size_t j = 0; j < out.outputs.size(); ++j) {
+        const auto i = static_cast<std::size_t>(
+            std::find(sids.begin(), sids.end(), batch.inputs[j].sid) -
+            sids.begin());
+        ASSERT_LT(i, count);
+        ASSERT_TRUE(out.outputs[j]);
+        const auto& tokens = out.outputs[j]->tokens;
+        ASSERT_FALSE(tokens.empty());
+        emitted[i].insert(emitted[i].end(), tokens.begin(), tokens.end());
+        if (dflash) {
+          Peer::check(*dflash, *sids[i], frontier(i));
+        }
+        if (emitted[i].size() >= limit(i)) {
+          done[i] = true;
+          result.generated[i].assign(
+              emitted[i].begin(), emitted[i].begin() + limit(i));
+        }
+      }
+      if (released || admitted < count ||
+          !std::all_of(
+              done.begin() + 1, done.end(), [](bool d) { return d; })) {
+        continue;
+      }
+      ASSERT_FALSE(done[0]) << "The survivor finished before the release";
+      if (dflash) {
+        result.target_live_before = Peer::target_metrics(*dflash).live_pages;
+        result.draft_live_before = Peer::draft_metrics(*dflash).live_pages;
+      }
+      for (std::size_t i = 1; i < count; ++i) {
+        executor.close_session(*sids[i]);
+      }
+      EXPECT_TRUE(executor.on_idle());
+      released = true;
+      if (dflash) {
+        const auto target = Peer::target_metrics(*dflash);
+        const auto draft = Peer::draft_metrics(*dflash);
+        result.target_live_after = target.live_pages;
+        result.draft_live_after = draft.live_pages;
+        result.target_mapped_after = target.mapped_pages;
+        result.draft_mapped_after = draft.mapped_pages;
+        EXPECT_EQ(target.live_sequences, 1);
+        Peer::check(*dflash, *sids[0], frontier(0));
+        result.at_release = dflash->stats();
+      }
+    }
+    ASSERT_TRUE(released);
+    ASSERT_TRUE(done[0]);
+    if (dflash) {
+      result.final_stats = dflash->stats();
+      EXPECT_EQ(result.final_stats.failed_batches, 0u);
+    }
+  };
+  Run expected;
+  ASSERT_NO_FATAL_FAILURE(run(std::nullopt, expected));
+  for (const int proposals : {3, 7, 15}) {
+    SCOPED_TRACE(::testing::Message() << "dflash_n_draft=" << proposals);
+    Run actual;
+    ASSERT_NO_FATAL_FAILURE(run(proposals, actual));
+    EXPECT_EQ(actual.generated, expected.generated);
+    // Closing four of five sessions gives back their pages in both caches.
+    EXPECT_LT(actual.target_live_after, actual.target_live_before);
+    EXPECT_LT(actual.draft_live_after, actual.draft_live_before);
+    EXPECT_GT(actual.draft_live_after, 0);
+    // The survivor kept speculating after the release.
+    EXPECT_GT(actual.final_stats.cycles, actual.at_release.cycles);
+  }
 }
 
 // One run of the grow-and-compact scenario: sessions are admitted one per step
@@ -1506,12 +1700,17 @@ TEST_F(CudaDFlashNative, SequenceDraftColumnsGrowAndCompactDuringSpeculation) {
 
 // The production adapter captures draft_forward_{N} in CUDA graphs; on real
 // outputs those replays must decode exactly as the eager static drafts do.
-TEST_F(CudaDFlashNative, CapturedStaticDraftsMatchEager) {
+// With --kv-layout paged the captured drafts read page tables the draft cache
+// rewrites in place between replays.
+void check_captured_static_drafts_match_eager(
+    const std::function<void(bool)>& create,
+    std::unique_ptr<DFlash>& executor_,
+    const std::function<b::SessionId()>& open) {
   auto run = [&](bool draft_graphs) {
     std::vector<Tokens> emitted;
     // The graph method list is a process-wide backend option set at load.
     executor_.reset();
-    create(/*deterministic=*/false, /*proposals=*/15, draft_graphs);
+    create(draft_graphs);
     if (!executor_) {
       return std::pair{emitted, llm::CudaDFlashStats{}};
     }
@@ -1553,5 +1752,520 @@ TEST_F(CudaDFlashNative, CapturedStaticDraftsMatchEager) {
   EXPECT_EQ(graph_stats.bonuses, eager_stats.bonuses);
   EXPECT_EQ(graph_stats.failed_batches, 0);
   EXPECT_EQ(eager_stats.failed_batches, 0);
+}
+
+TEST_F(CudaDFlashNative, CapturedStaticDraftsMatchEager) {
+  check_captured_static_drafts_match_eager(
+      [this](bool graphs) { create(/*deterministic=*/false, 15, graphs); },
+      executor_,
+      [this] { return open(); });
+}
+
+TEST_F(CudaDFlashNative, PagedCapturedStaticDraftsMatchEager) {
+  const char* paged_dir = std::getenv("ET_MUSE_DFLASH_PAGED_TINY_DIR");
+  if (!paged_dir || !*paged_dir) {
+    GTEST_SKIP() << "Set ET_MUSE_DFLASH_PAGED_TINY_DIR to a tiny export with "
+                    "--kv-layout paged";
+  }
+  dir_ = paged_dir;
+  check_captured_static_drafts_match_eager(
+      [this](bool graphs) {
+        create(/*deterministic=*/false, 15, graphs);
+        if (executor_) {
+          EXPECT_TRUE(Peer::draft_is_paged(*executor_));
+        }
+      },
+      executor_,
+      [this] { return open(); });
+}
+// Paged-only checks of the DFlash executor, on the original fixture exported
+// with --kv-layout paged (and its wide/ variant, whose pools grow in place).
+const char* paged_dflash_dir() {
+  return fixture_dir("ET_MUSE_DFLASH_PAGED_TINY_DIR");
+}
+
+#define SKIP_WITHOUT_PAGED_DFLASH(dir)                                    \
+  const char* dir = paged_dflash_dir();                                   \
+  if (!dir) {                                                             \
+    GTEST_SKIP() << "Set ET_MUSE_DFLASH_PAGED_TINY_DIR to a tiny export " \
+                    "with --kv-layout paged";                             \
+  }
+
+std::unique_ptr<cb::CudaExecutor>
+target_only(const std::string& dir, int sessions, int max_session_tokens = 96) {
+  auto target = cb::CudaExecutor::create(
+      std::make_unique<Module>(
+          dir + "/model.pte",
+          std::vector<std::string>{dir + "/aoti_cuda_blob.ptd"}),
+      sessions,
+      max_session_tokens,
+      static_cast<int>(aten::ScalarType::BFloat16),
+      /*initial_capacity=*/512,
+      {},
+      /*column_compaction_delay=*/std::nullopt);
+  EXPECT_EQ(target.error(), rt::Error::Ok);
+  if (!target.ok()) {
+    return nullptr;
+  }
+  EXPECT_TRUE(target.get()->initialize());
+  return std::move(target.get());
+}
+
+std::unique_ptr<DFlash> paged_dflash(
+    const std::string& dir,
+    int sessions,
+    FixtureModule** fixture = nullptr,
+    std::optional<std::chrono::milliseconds> idle_delay = std::nullopt,
+    int max_session_tokens = 96) {
+  auto module = std::make_unique<FixtureModule>(dir, /*deterministic=*/false);
+  module->require_finite_logits = fixture != nullptr;
+  if (fixture) {
+    *fixture = module.get();
+  }
+  auto executor = Peer::create(
+      std::move(module),
+      /*proposals=*/7,
+      /*draft_graphs=*/true,
+      sessions,
+      idle_delay,
+      max_session_tokens);
+  EXPECT_TRUE(executor);
+  if (executor) {
+    EXPECT_TRUE(executor->initialize());
+  }
+  return executor;
+}
+
+// A deterministic prompt per session.
+Tokens prompt_tokens(int session, std::size_t length) {
+  Tokens tokens(length);
+  for (std::size_t j = 0; j < length; ++j) {
+    tokens[j] = 1 + (7 * j + 13 * static_cast<std::size_t>(session)) % 200;
+  }
+  return tokens;
+}
+
+// One session's prompt in 32-token chunks; the last chunk produces output.
+void prefill(
+    b::Executor& executor,
+    b::SessionId sid,
+    const Tokens& prompt,
+    Tokens& emitted) {
+  for (std::size_t at = 0; at < prompt.size(); at += 32) {
+    const auto n = std::min<std::size_t>(32, prompt.size() - at);
+    const bool last = at + n == prompt.size();
+    b::BatchOutput out;
+    ASSERT_TRUE(executor.execute(
+        {{input(
+            sid,
+            static_cast<int>(at),
+            Tokens(prompt.begin() + at, prompt.begin() + at + n),
+            last)}},
+        out));
+    if (last) {
+      ASSERT_TRUE(out.outputs[0]);
+      const auto& tokens = out.outputs[0]->tokens;
+      emitted.insert(emitted.end(), tokens.begin(), tokens.end());
+    }
+  }
+}
+
+// One decode step of every listed session, each fed its newest token.
+void decode_step(
+    b::Executor& executor,
+    const std::vector<b::SessionId>& sids,
+    const std::vector<Tokens>& prompts,
+    std::vector<Tokens>& emitted,
+    const std::vector<std::size_t>& which,
+    std::vector<std::size_t>* produced = nullptr) {
+  b::BatchInput batch;
+  for (const auto i : which) {
+    batch.inputs.push_back(input(
+        sids[i],
+        static_cast<int>(prompts[i].size() + emitted[i].size()) - 1,
+        {emitted[i].back()}));
+  }
+  b::BatchOutput out;
+  ASSERT_TRUE(executor.execute(batch, out));
+  ASSERT_EQ(out.outputs.size(), which.size());
+  for (std::size_t j = 0; j < which.size(); ++j) {
+    ASSERT_TRUE(out.outputs[j]);
+    const auto& tokens = out.outputs[j]->tokens;
+    ASSERT_FALSE(tokens.empty());
+    emitted[which[j]].insert(
+        emitted[which[j]].end(), tokens.begin(), tokens.end());
+    if (produced) {
+      produced->push_back(tokens.size());
+    }
+  }
+}
+
+b::SessionId open_greedy(b::Executor& executor) {
+  auto sid = executor.open_session();
+  EXPECT_TRUE(sid);
+  if (!sid) {
+    return -1;
+  }
+  executor.set_sampling(*sid, {}, 0);
+  return *sid;
+}
+
+// The tiny drafts rarely get a proposal accepted, so greedy parity alone
+// cannot see a draft that attends the wrong keys. The sequence and paged
+// exports of the original fixture share their weights: run one multi-owner
+// scenario on both and compare what every forward computes: every target and
+// draft logit must match bit for bit (the paged kernels visit the same keys in
+// the same order and tiles), as must the tokens, draft forwards and accepted
+// proposals.
+TEST(CudaDFlashPaged, DraftComputesAsTheSequenceDraft) {
+  SKIP_WITHOUT_PAGED_DFLASH(paged);
+  const char* sequence = fixture_dir("ET_MUSE_DFLASH_SEQUENCE_TINY_DIR");
+  if (!sequence) {
+    GTEST_SKIP() << "Set ET_MUSE_DFLASH_SEQUENCE_TINY_DIR to a tiny export "
+                    "with --kv-layout sequence";
+  }
+  rt::runtime_init();
+  struct Run {
+    std::vector<Tokens> emitted;
+    std::vector<std::vector<float>> logits;
+    llm::CudaDFlashStats stats;
+  };
+  auto run = [](const std::string& dir, Run& result) {
+    FixtureModule* fixture = nullptr;
+    auto executor = paged_dflash(dir, 3, &fixture);
+    ASSERT_TRUE(executor);
+    std::vector<b::SessionId> sids;
+    std::vector<Tokens> prompts;
+    b::BatchInput batch;
+    for (int i = 0; i < 3; ++i) {
+      sids.push_back(open_greedy(*executor));
+      prompts.push_back(prompt_tokens(i, 5 + 9 * i));
+      batch.inputs.push_back(input(sids[i], 0, prompts[i]));
+    }
+    result.emitted.assign(3, {});
+    b::BatchOutput out;
+    ASSERT_TRUE(executor->execute(batch, out));
+    for (int i = 0; i < 3; ++i) {
+      ASSERT_TRUE(out.outputs[i]);
+      result.emitted[i] = out.outputs[i]->tokens;
+    }
+    for (int round = 0; round < 8; ++round) {
+      ASSERT_NO_FATAL_FAILURE(
+          decode_step(*executor, sids, prompts, result.emitted, {0, 1, 2}));
+    }
+    result.logits = std::move(fixture->observed_logits);
+    result.stats = executor->stats();
+  };
+  Run column, paged_run;
+  ASSERT_NO_FATAL_FAILURE(run(sequence, column));
+  ASSERT_NO_FATAL_FAILURE(run(paged, paged_run));
+  EXPECT_EQ(paged_run.emitted, column.emitted);
+  EXPECT_EQ(paged_run.stats.draft_forwards, column.stats.draft_forwards);
+  EXPECT_EQ(paged_run.stats.accepted, column.stats.accepted);
+  EXPECT_GT(paged_run.stats.draft_forwards, 0u);
+  ASSERT_FALSE(column.logits.empty());
+  ASSERT_EQ(paged_run.logits.size(), column.logits.size());
+  float worst = 0.0f;
+  for (std::size_t i = 0; i < column.logits.size(); ++i) {
+    ASSERT_EQ(paged_run.logits[i].size(), column.logits[i].size());
+    for (std::size_t j = 0; j < column.logits[i].size(); ++j) {
+      worst = std::max(
+          worst, std::fabs(paged_run.logits[i][j] - column.logits[i][j]));
+    }
+    EXPECT_EQ(
+        std::memcmp(
+            paged_run.logits[i].data(),
+            column.logits[i].data(),
+            column.logits[i].size() * sizeof(float)),
+        0)
+        << "Logits differ at forward " << i;
+  }
+  std::cout << "paged vs sequence: " << column.logits.size()
+            << " forwards, max |logit diff| " << worst << std::endl;
+}
+
+// Session length for the wide fixture (1024 positions, 16-token blocks).
+constexpr int kWideSessionTokens = 512;
+
+struct ReleaseRun {
+  Tokens survivor;
+  executorch::backends::cuda::OffGraphKVMetrics target_before, target_after,
+      draft_before, draft_after;
+  llm::CudaDFlashStats at_release, final_stats;
+};
+
+// The survivor prefills six whole pages and starts decoding alone, so its
+// pages are the lowest in both caches and the pools' first mapping covers
+// them. Seven more sessions prefill seven pages each above it, so the pools
+// map more, decode together with it, and close. Idle release must then unmap
+// what they used, in both caches, while the survivor keeps decoding.
+void run_release(b::Executor& executor, DFlash* dflash, ReleaseRun& result) {
+  constexpr std::size_t kSessions = 8, kSurvivorTokens = 24;
+  std::vector<b::SessionId> sids;
+  std::vector<Tokens> prompts, emitted(kSessions);
+  sids.push_back(open_greedy(executor));
+  prompts.push_back(prompt_tokens(0, 6 * 64));
+  ASSERT_NO_FATAL_FAILURE(prefill(executor, sids[0], prompts[0], emitted[0]));
+  while (emitted[0].size() < 4) {
+    ASSERT_NO_FATAL_FAILURE(decode_step(executor, sids, prompts, emitted, {0}));
+  }
+  for (std::size_t i = 1; i < kSessions; ++i) {
+    sids.push_back(open_greedy(executor));
+    prompts.push_back(prompt_tokens(static_cast<int>(i), 7 * 64));
+    ASSERT_NO_FATAL_FAILURE(prefill(executor, sids[i], prompts[i], emitted[i]));
+  }
+  for (int step = 0; step < 3; ++step) {
+    ASSERT_NO_FATAL_FAILURE(decode_step(
+        executor, sids, prompts, emitted, {0, 1, 2, 3, 4, 5, 6, 7}));
+  }
+  if (dflash) {
+    result.target_before = Peer::target_metrics(*dflash);
+    result.draft_before = Peer::draft_metrics(*dflash);
+  }
+  for (std::size_t i = 1; i < kSessions; ++i) {
+    executor.close_session(sids[i]);
+  }
+  EXPECT_TRUE(executor.on_idle());
+  if (dflash) {
+    result.target_after = Peer::target_metrics(*dflash);
+    result.draft_after = Peer::draft_metrics(*dflash);
+    result.at_release = dflash->stats();
+  }
+  while (emitted[0].size() < kSurvivorTokens) {
+    ASSERT_NO_FATAL_FAILURE(decode_step(executor, sids, prompts, emitted, {0}));
+  }
+  result.survivor.assign(
+      emitted[0].begin(), emitted[0].begin() + kSurvivorTokens);
+  if (dflash) {
+    Peer::check(
+        *dflash,
+        sids[0],
+        static_cast<int>(prompts[0].size() + emitted[0].size()) - 1);
+    result.final_stats = dflash->stats();
+  }
+}
+
+TEST(CudaDFlashPaged, IdleReleaseUnmapsBothCaches) {
+  SKIP_WITHOUT_PAGED_DFLASH(paged);
+  rt::runtime_init();
+  const std::string dir = std::string(paged) + "/wide";
+  ReleaseRun expected, actual;
+  {
+    auto target = target_only(dir, 8, kWideSessionTokens);
+    ASSERT_TRUE(target);
+    ASSERT_NO_FATAL_FAILURE(run_release(*target, nullptr, expected));
+  }
+  auto executor = paged_dflash(
+      dir, 8, nullptr, std::chrono::milliseconds{0}, kWideSessionTokens);
+  ASSERT_TRUE(executor);
+  ASSERT_TRUE(Peer::draft_is_paged(*executor));
+  ASSERT_NO_FATAL_FAILURE(run_release(*executor, executor.get(), actual));
+  EXPECT_EQ(actual.survivor, expected.survivor);
+  // Both caches gave back the closed sessions' pages and unmapped them.
+  EXPECT_LT(actual.target_after.live_pages, actual.target_before.live_pages);
+  EXPECT_LT(actual.draft_after.live_pages, actual.draft_before.live_pages);
+  EXPECT_LT(
+      actual.target_after.mapped_pages, actual.target_before.mapped_pages);
+  EXPECT_LT(actual.draft_after.mapped_pages, actual.draft_before.mapped_pages);
+  EXPECT_GE(actual.draft_after.mapped_pages, actual.draft_after.live_pages);
+  RecordProperty(
+      "mapped_pages",
+      "target " + std::to_string(actual.target_before.mapped_pages) + "->" +
+          std::to_string(actual.target_after.mapped_pages) + ", draft " +
+          std::to_string(actual.draft_before.mapped_pages) + "->" +
+          std::to_string(actual.draft_after.mapped_pages));
+  std::cout << "mapped pages: target " << actual.target_before.mapped_pages
+            << " -> " << actual.target_after.mapped_pages << ", draft "
+            << actual.draft_before.mapped_pages << " -> "
+            << actual.draft_after.mapped_pages << std::endl;
+  // The survivor kept speculating after the release.
+  EXPECT_GT(actual.final_stats.cycles, actual.at_release.cycles);
+  EXPECT_EQ(actual.final_stats.failed_batches, 0u);
+}
+
+// Forwards the draft cache's verbs, refusing the next `refuse` declarations
+// as a draft cache that cannot map its pages does.
+class RefusingDraftControl final : public c::BatchControl {
+ public:
+  c::BatchControl* inner = nullptr;
+  int refuse = 0;
+  int refused = 0;
+  int capacity() const override {
+    return inner->capacity();
+  }
+  void clear() override {
+    inner->clear();
+  }
+  bool declare_step(const std::vector<int32_t>& seq_ids) override {
+    if (refuse > 0) {
+      --refuse;
+      ++refused;
+      return false;
+    }
+    return inner->declare_step(seq_ids);
+  }
+  std::optional<int> max_seqs() const override {
+    return inner->max_seqs();
+  }
+  std::optional<int32_t> seq_new() override {
+    return inner->seq_new();
+  }
+  std::optional<int32_t> seq_clone(int32_t src, std::optional<int> upto)
+      override {
+    return inner->seq_clone(src, upto);
+  }
+  bool seq_rm(int32_t seq_id) override {
+    return inner->seq_rm(seq_id);
+  }
+  bool rewind(int32_t seq_id, int position) override {
+    return inner->rewind(seq_id, position);
+  }
+  int pos(int32_t seq_id) const override {
+    return inner->pos(seq_id);
+  }
+  int retained_from(int32_t seq_id) const override {
+    return inner->retained_from(seq_id);
+  }
+};
+
+// A draft step the draft cache refuses is not a failure: its owners decode
+// target-only for that step (one token each, as target-only decoding emits),
+// nothing is poisoned, and speculation resumes once drafts are admitted again.
+TEST(CudaDFlashPaged, RefusedDraftStepsDecodeTargetOnly) {
+  SKIP_WITHOUT_PAGED_DFLASH(dir);
+  rt::runtime_init();
+  constexpr std::size_t kTokens = 20;
+  const std::vector<Tokens> prompts{prompt_tokens(0, 9), prompt_tokens(1, 14)};
+  auto generate = [&](b::Executor& executor,
+                      RefusingDraftControl* control,
+                      std::vector<Tokens>& emitted,
+                      std::vector<std::size_t>& refused_step) {
+    std::vector<b::SessionId> sids{
+        open_greedy(executor), open_greedy(executor)};
+    emitted.assign(2, {});
+    b::BatchOutput out;
+    ASSERT_TRUE(executor.execute(
+        {{input(sids[0], 0, prompts[0]), input(sids[1], 0, prompts[1])}}, out));
+    for (int i = 0; i < 2; ++i) {
+      ASSERT_TRUE(out.outputs[i]);
+      emitted[i] = out.outputs[i]->tokens;
+    }
+    for (int round = 0;
+         emitted[0].size() < kTokens || emitted[1].size() < kTokens;
+         ++round) {
+      ASSERT_LT(round, 64);
+      if (control && round == 2) {
+        control->refuse = 3;
+      }
+      std::vector<std::size_t> produced;
+      ASSERT_NO_FATAL_FAILURE(
+          decode_step(executor, sids, prompts, emitted, {0, 1}, &produced));
+      if (control && round == 2) {
+        refused_step = produced;
+        // Both owners stand where target-only decoding leaves them.
+        auto& dflash = static_cast<DFlash&>(executor);
+        for (std::size_t i = 0; i < sids.size(); ++i) {
+          Peer::check(
+              dflash,
+              sids[i],
+              static_cast<int>(prompts[i].size() + emitted[i].size()) - 1);
+        }
+      }
+    }
+    for (auto& tokens : emitted) {
+      tokens.resize(kTokens);
+    }
+  };
+  std::vector<Tokens> expected, actual;
+  std::vector<std::size_t> unused, refused_step;
+  {
+    auto target = target_only(dir, 2);
+    ASSERT_TRUE(target);
+    ASSERT_NO_FATAL_FAILURE(generate(*target, nullptr, expected, unused));
+  }
+  RefusingDraftControl control;
+  auto executor = paged_dflash(dir, 2);
+  ASSERT_TRUE(executor);
+  control.inner = Peer::draft_control(*executor);
+  Peer::set_draft_control(*executor, &control);
+  ASSERT_NO_FATAL_FAILURE(generate(*executor, &control, actual, refused_step));
+  EXPECT_EQ(actual, expected);
+  EXPECT_EQ(control.refused, 3);
+  EXPECT_EQ(executor->stats().draft_refusals, 3u);
+  EXPECT_EQ(executor->stats().failed_batches, 0u);
+  // The refused step emitted one token per owner, as target-only decoding.
+  EXPECT_EQ(refused_step, (std::vector<std::size_t>{1, 1}));
+  const auto cycles = executor->stats().cycles;
+  EXPECT_GT(cycles, 0u);
+  Peer::set_draft_control(*executor, control.inner);
+}
+
+// A client rewind below the paged target's retained history (its ring layers
+// keep only the window and rollback margin) is refused cleanly: the batch is
+// rejected before either cache is truncated, the session keeps decoding, and a
+// rewind within the margin still replays exactly.
+TEST(CudaDFlashPaged, RewindBelowRetainedHistoryIsRefusedCleanly) {
+  SKIP_WITHOUT_PAGED_DFLASH(paged);
+  rt::runtime_init();
+  const std::string dir = std::string(paged) + "/wide";
+  auto executor =
+      paged_dflash(dir, 2, nullptr, std::nullopt, kWideSessionTokens);
+  ASSERT_TRUE(executor);
+  std::vector<b::SessionId> sids{open_greedy(*executor)};
+  std::vector<Tokens> prompts{prompt_tokens(0, 5 * 64)}, emitted(1);
+  ASSERT_NO_FATAL_FAILURE(prefill(*executor, sids[0], prompts[0], emitted[0]));
+  while (emitted[0].size() < 8) {
+    ASSERT_NO_FATAL_FAILURE(
+        decode_step(*executor, sids, prompts, emitted, {0}));
+  }
+  auto all = [&] {
+    Tokens tokens = prompts[0];
+    tokens.insert(tokens.end(), emitted[0].begin(), emitted[0].end());
+    return tokens;
+  };
+  const int frontier = Peer::frontier(*executor, sids[0]);
+  {
+    b::BatchOutput out;
+    EXPECT_FALSE(executor->execute({{input(sids[0], 5, {all()[5]})}}, out));
+  }
+  Peer::check(*executor, sids[0], frontier);
+  EXPECT_EQ(executor->stats().failed_batches, 0u);
+  ASSERT_NO_FATAL_FAILURE(decode_step(*executor, sids, prompts, emitted, {0}));
+  // Within the margin: replaying from a few positions back predicts the token
+  // that followed there.
+  const Tokens history = all();
+  const int back = Peer::frontier(*executor, sids[0]) - 4;
+  b::BatchOutput out;
+  ASSERT_TRUE(
+      executor->execute({{input(sids[0], back, {history[back]})}}, out));
+  ASSERT_TRUE(out.outputs[0]);
+  EXPECT_EQ(out.outputs[0]->tokens.front(), history[back + 1]);
+  EXPECT_EQ(executor->stats().failed_batches, 0u);
+}
+
+// The draft rewinds a whole block after every step, so a paged draft with a
+// ring group needs a rollback margin of at least one block: a smaller one is
+// an invalid argument whose startup hint names it.
+TEST(CudaDFlash2Native, PagedMarginBelowTheDraftBlockIsAnInvalidArgument) {
+  SKIP_WITHOUT_DFLASH2_FIXTURE(dir, kDFlash2PagedFixture);
+  rt::runtime_init();
+  // The controlled fixture's draft has a 4-token block and a ring group.
+  llm::MuseGlimmerBackendConfig config;
+  config.backend = "cuda";
+  config.model_path = std::string(dir) + "/controlled/model.pte";
+  config.data_path = std::string(dir) + "/controlled/aoti_cuda_blob.ptd";
+  config.use_dflash = true;
+  config.dflash_n_draft = 2;
+  config.max_sessions = 2;
+  config.max_session_tokens = 48;
+  config.kv_rollback_margin = 3;
+  auto refused = llm::create_muse_glimmer_backend(config);
+  ASSERT_FALSE(refused.ok());
+  EXPECT_EQ(refused.error(), rt::Error::InvalidArgument);
+  const std::string text = llm::backend_creation_error(config, refused.error());
+  EXPECT_NE(text.find("below the draft block size"), std::string::npos) << text;
+  config.kv_rollback_margin = 4;
+  auto accepted = llm::create_muse_glimmer_backend(config);
+  EXPECT_EQ(accepted.error(), rt::Error::Ok);
 }
 } // namespace

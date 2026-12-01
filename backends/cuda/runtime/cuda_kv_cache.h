@@ -330,7 +330,10 @@ bool compact_idle_columns(CudaKVCache& kv, std::chrono::milliseconds quiet_for);
 // survive it; elsewhere growth reallocates and recaptures. Clones share pages;
 // a shared page is copied on the step stream when a second writer writes
 // inside its filled part. Admission (declare_step) maps the step's pages and
-// refuses a step whose memory cannot be had. DFlash is unsupported.
+// refuses a step whose memory cannot be had. With geometry.dflash_block_size
+// set, it serves a DFlash draft: each owner drafts one block past its history,
+// and commit_step drops that block again, so a ring group's rollback margin
+// must hold a block (cache::paged_shape).
 std::shared_ptr<cache::Cache> make_cuda_paged_kv_cache(
     const cache::CacheGeometry& geometry,
     const cache::CacheConfig& cfg);

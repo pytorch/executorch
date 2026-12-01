@@ -65,6 +65,12 @@ enum SideBuffer : size_t {
 // A static method of width W runs T <= W declared tokens; rows T..W-1 are
 // padding. Their seq_cols name the padding row, whose page-table entries are
 // all the scratch page 0, which no sequence holds and no query reads.
+//
+// A DFlash draft (PagedShape::dflash_block) declares, per owner, its new
+// context then its block of draft queries. Only the blocks are queried,
+// packed owner by owner, and commit_step drops each block again with a
+// rewind, which gives back any page only the block used; the margin holds a
+// block, so the rewind never falls below the boundary the step raised.
 class CudaPagedCache final : public cache::PagedCache, public CudaKVCache {
  public:
   CudaPagedCache(
@@ -189,6 +195,7 @@ class CudaPagedCache final : public cache::PagedCache, public CudaKVCache {
     cache::PagedCache::clear();
     poisoned_ = false;
     inflight_ = false;
+    draft_owners_.clear();
     touch();
   }
 
@@ -201,7 +208,7 @@ class CudaPagedCache final : public cache::PagedCache, public CudaKVCache {
       return false;
     }
     const auto need = cache::PagedCache::need(seq_ids);
-    if (!need) {
+    if (!need || !draft_runs_valid(seq_ids)) {
       return false;
     }
     // Pools that grow in place map the step's pages now; a static pool needs
@@ -360,6 +367,11 @@ class CudaPagedCache final : public cache::PagedCache, public CudaKVCache {
     const cache::PagedStep* step = place_step();
     ET_CHECK_OR_RETURN_ERROR(
         step != nullptr, InvalidState, "offgraph_kv: the step lost its pages");
+    const Error drafted = take_draft_owners(*step);
+    if (drafted != Error::Ok) {
+      abandon_step(); // nothing issued yet
+      return drafted;
+    }
     if (step->length > write_length) {
       // Unreachable after the check above; never leave a step placed.
       abandon_step();
@@ -406,6 +418,16 @@ class CudaPagedCache final : public cache::PagedCache, public CudaKVCache {
     end_step();
     inflight_ = false;
     touch();
+    // A draft's blocks are scratch: the next draft rewrites them.
+    for (const int32_t owner : draft_owners_) {
+      if (!rewind(owner, pos(owner) - shape().dflash_block)) {
+        draft_owners_.clear();
+        poisoned_ = true;
+        ET_LOG(Error, "offgraph_kv: cannot drop a draft block");
+        return Error::InvalidState;
+      }
+    }
+    draft_owners_.clear();
     return Error::Ok;
   }
 
@@ -423,6 +445,7 @@ class CudaPagedCache final : public cache::PagedCache, public CudaKVCache {
     }
     abandon_step();
     inflight_ = false;
+    draft_owners_.clear();
     return Error::Ok;
   }
 
@@ -587,6 +610,48 @@ class CudaPagedCache final : public cache::PagedCache, public CudaKVCache {
     return Error::Ok;
   }
 
+  // A draft step declares one run of context and block per owner, each at
+  // least a block long; checked at admission, before any page is mapped.
+  bool draft_runs_valid(const std::vector<int32_t>& seq_ids) const {
+    const int block = shape().dflash_block;
+    std::vector<int32_t> owners;
+    for (std::size_t i = 0; block && i < seq_ids.size();) {
+      std::size_t end = i;
+      while (end < seq_ids.size() && seq_ids[end] == seq_ids[i]) {
+        ++end;
+      }
+      if (static_cast<int>(end - i) < block ||
+          std::find(owners.begin(), owners.end(), seq_ids[i]) != owners.end()) {
+        return false;
+      }
+      owners.push_back(seq_ids[i]);
+      i = end;
+    }
+    return true;
+  }
+
+  // A draft step's owners, whose blocks commit_step drops: one run per owner,
+  // each at least a block long. Refused before anything is issued.
+  Error take_draft_owners(const cache::PagedStep& step) {
+    draft_owners_.clear();
+    const int block = shape().dflash_block;
+    if (!block) {
+      return Error::Ok;
+    }
+    for (const cache::PagedSegment& segment : step.segments) {
+      ET_CHECK_OR_RETURN_ERROR(
+          segment.q_len >= block &&
+              std::find(
+                  draft_owners_.begin(), draft_owners_.end(), segment.row) ==
+                  draft_owners_.end(),
+          InvalidArgument,
+          "offgraph_kv: a draft step needs one run of context and block per "
+          "owner");
+      draft_owners_.push_back(segment.row);
+    }
+    return Error::Ok;
+  }
+
   // Rows [0, rows) of page src to page dst, in every layer of the group, K
   // and V, ordered on the step stream after the previous forward and before
   // this one.
@@ -655,11 +720,13 @@ class CudaPagedCache final : public cache::PagedCache, public CudaKVCache {
     for (int index = 0; index < segments; ++index) {
       info[index * kSequenceInfoFields + 4] = s.table_rows();
     }
+    const int block = s.dflash_block;
     for (size_t index = 0; index < step.segments.size(); ++index) {
       const cache::PagedSegment& segment = step.segments[index];
       int32_t* row = info + index * kSequenceInfoFields;
-      row[0] = segment.q_start;
-      row[1] = segment.q_len;
+      // A draft queries only each owner's block, packed owner by owner.
+      row[0] = block ? static_cast<int32_t>(index) * block : segment.q_start;
+      row[1] = block ? block : segment.q_len;
       row[2] = segment.row;
       row[3] = segment.end;
     }
@@ -731,6 +798,8 @@ class CudaPagedCache final : public cache::PagedCache, public CudaKVCache {
   // before the step is placed.
   int64_t declared_length_{0};
   bool inflight_{false};
+  // Owners of the placed draft step (see take_draft_owners).
+  std::vector<int32_t> draft_owners_;
   bool validated_{false};
   bool idle_trimmed_{false};
   // A failed device fence or a half-issued step requires a successful clear().
@@ -778,8 +847,8 @@ std::shared_ptr<cache::Cache> make_cuda_paged_kv_cache(
     ET_LOG(
         Error,
         "offgraph_kv: the paged layout needs max_seqs, max_write <= capacity, "
-        "one ring window, a nonnegative rollback margin its ring pool holds, "
-        "no DFlash and a supported dtype");
+        "one ring window, a nonnegative rollback margin its ring pool holds "
+        "(and that holds a DFlash block) and a supported dtype");
     return nullptr;
   }
   return std::make_shared<CudaPagedCache>(
