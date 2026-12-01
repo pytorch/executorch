@@ -55,13 +55,27 @@ namespace {
 #if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
     defined(INCLUDE_EXECUTORCH_PRIM_FLOORDIV_SCALAR) ||     \
     defined(INCLUDE_EXECUTORCH_PRIM_FLOORDIV_INT)
-int64_t floor_div_int(int64_t a, int64_t b) {
+// For int/int operands, division by zero is an error. INT64_MIN // -1 has no
+// int64 result; like the portable floor_divide kernel, it wraps to INT64_MIN.
+bool floor_div_int(
+    KernelRuntimeContext& context,
+    int64_t a,
+    int64_t b,
+    int64_t& res) {
+  ET_KERNEL_CHECK_MSG(
+      context, b != 0, InvalidArgument, false, "Integer division by zero");
+  if (a == std::numeric_limits<int64_t>::min() && b == -1) {
+    res = a;
+    return true;
+  }
   const int64_t quot = a / b;
   if ((a < 0) == (b < 0)) {
-    return quot;
+    res = quot;
+    return true;
   }
   const int64_t rem = a % b;
-  return rem ? quot - 1 : quot;
+  res = rem ? quot - 1 : quot;
+  return true;
 }
 #endif
 
@@ -90,9 +104,21 @@ double floor_div_double(double a, double b) {
     defined(INCLUDE_EXECUTORCH_PRIM_MOD_INT) ||             \
     defined(INCLUDE_EXECUTORCH_PRIM_MOD_SCALAR)
 // Python's % takes the sign of the divisor, C++'s % the sign of the dividend.
-int64_t python_mod(int64_t a, int64_t b) {
+bool python_mod(
+    KernelRuntimeContext& context,
+    int64_t a,
+    int64_t b,
+    int64_t& res) {
+  ET_KERNEL_CHECK_MSG(
+      context, b != 0, InvalidArgument, false, "Integer modulo by zero");
+  // Any value mod -1 is 0, and INT64_MIN % -1 overflows in C++.
+  if (b == -1) {
+    res = 0;
+    return true;
+  }
   const int64_t rem = a % b;
-  return (rem != 0 && (rem < 0) != (b < 0)) ? rem + b : rem;
+  res = (rem != 0 && (rem < 0) != (b < 0)) ? rem + b : rem;
+  return true;
 }
 #endif
 
@@ -200,7 +226,9 @@ ET_NOINLINE void binary_scalar_op(
     defined(INCLUDE_EXECUTORCH_PRIM_FLOORDIV_INT)
       case BinaryScalarOp::Floordiv:
       case BinaryScalarOp::FloordivInt:
-        res = floor_div_int(ia, ib);
+        if (!floor_div_int(context, ia, ib, res)) {
+          return;
+        }
         break;
 #endif
 #if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
@@ -219,7 +247,9 @@ ET_NOINLINE void binary_scalar_op(
     defined(INCLUDE_EXECUTORCH_PRIM_MOD_INT) ||             \
     defined(INCLUDE_EXECUTORCH_PRIM_MOD_SCALAR)
       case BinaryScalarOp::Mod:
-        res = python_mod(ia, ib);
+        if (!python_mod(context, ia, ib, res)) {
+          return;
+        }
         break;
 #endif
       default:

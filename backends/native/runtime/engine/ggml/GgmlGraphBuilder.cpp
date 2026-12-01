@@ -76,7 +76,7 @@ std::vector<ValueId> output_ids(const Node& node) {
   return ids;
 }
 
-static std::vector<int64_t> broadcast_shape(
+std::vector<int64_t> broadcast_shape(
     const std::vector<int64_t>& a,
     const std::vector<int64_t>& b) {
   const size_t rank = std::max(a.size(), b.size());
@@ -241,6 +241,7 @@ GraphBuilder::GraphBuilder(
     const FoldedBatchNorms& batch_norms,
     std::unordered_map<ValueId, int64_t> key_extents,
     std::unordered_map<ValueId, int64_t> key_starts,
+    std::unordered_map<ValueId, int64_t> host_flags,
     size_t graph_size,
     bool gpu,
     bool exact_topk,
@@ -256,6 +257,7 @@ GraphBuilder::GraphBuilder(
       batch_norms_(batch_norms),
       key_extents_(std::move(key_extents)),
       key_starts_(std::move(key_starts)),
+      host_flags_(std::move(host_flags)),
       graph_size_(graph_size),
       gpu_(gpu),
       exact_topk_(exact_topk),
@@ -484,19 +486,34 @@ ggml_tensor* GraphBuilder::snapshot(ggml_tensor* tensor) {
   return tensor;
 }
 
+std::vector<uint8_t> InputSlot::upload_bytes() const {
+  if (meta.dtype == ScalarType::Long) {
+    return narrow_to_int32(bytes);
+  }
+  if (meta.dtype != ScalarType::Bool || bytes.empty()) {
+    return bytes;
+  }
+  std::vector<uint8_t> packed(checked_nbytes(sizes, ScalarType::Float));
+  for (size_t i = 0; i < bytes.size(); ++i) {
+    const float truth = bytes[i] != 0 ? 1.0f : 0.0f;
+    std::memcpy(packed.data() + i * sizeof(truth), &truth, sizeof(truth));
+  }
+  return packed;
+}
+
 void GraphBuilder::seed_values() {
   for (size_t i = 0; i < inputs_.size(); ++i) {
     const InputSlot& input = inputs_[i];
-    const bool narrow = input.meta.dtype == ScalarType::Long;
-    ggml_tensor* tensor = new_tensor(
-        instance_.context.get(), compute_type(input.meta), input.sizes);
+    const ggml_type type = input.meta.dtype == ScalarType::Bool
+        ? GGML_TYPE_F32
+        : compute_type(input.meta);
+    ggml_tensor* tensor =
+        new_tensor(instance_.context.get(), type, input.sizes);
     ggml_set_name(tensor, method_.graph.value(input.id).name.c_str());
     ggml_set_input(tensor);
     set(input.id, TensorRef{tensor, input.sizes});
-    instance_.uploads.push_back(Upload{
-        .tensor = tensor,
-        .bytes = narrow ? narrow_to_int32(input.bytes) : input.bytes,
-        .input = i});
+    instance_.uploads.push_back(
+        Upload{.tensor = tensor, .bytes = input.upload_bytes(), .input = i});
   }
   for (const auto& [id, tensor] : persistent_) {
     set(id, TensorRef{tensor, method_.graph.value(id).tensor_meta().sizes});
@@ -852,6 +869,14 @@ void GraphBuilder::lower(const Node& node) {
     lower_layer_norm(node);
   } else if (key == "aten.constant_pad_nd.default") {
     lower_constant_pad(node);
+  } else if (key == "aten.reflection_pad1d.default") {
+    lower_reflection_pad(node, 1);
+  } else if (key == "aten.reflection_pad2d.default") {
+    lower_reflection_pad(node, 2);
+  } else if (key == "aten.reflection_pad3d.default") {
+    lower_reflection_pad(node, 3);
+  } else if (key == "aten.log10.default") {
+    lower_log10(node);
   } else if (key == "aten.log.default") {
     lower_unary(node, ggml_log);
   } else if (key == "aten.exp.default") {
@@ -879,7 +904,7 @@ void GraphBuilder::lower(const Node& node) {
     lower_mean(node);
   } else if (key == "aten.sum.dim_IntList") {
     lower_sum(node);
-  } else if (key == "aten.amax.default") {
+  } else if (key == "aten.amax.default" || key == "aten.max.default") {
     lower_amax(node);
   } else if (key == "aten._softmax.default") {
     lower_softmax(node);
@@ -925,6 +950,8 @@ void GraphBuilder::lower(const Node& node) {
     lower_compare(node, Comparison::Lt);
   } else if (key == "aten.ne.Tensor" || key == "aten.ne.Scalar") {
     lower_compare(node, Comparison::Ne);
+  } else if (key == "aten.where.self") {
+    lower_where(node);
   } else if (key == "aten.arange.start_step") {
     lower_arange(node);
   } else if (key == "torchao.choose_qparams_affine.default") {
@@ -1059,6 +1086,10 @@ void GraphBuilder::require_exact_integers(
     const Node& node = method_.graph.node(producer);
     if (!node.is_call()) {
       break;
+    }
+    // lower_where checks both candidates, including on cached graph replays.
+    if (op_key(node.target) == "aten.where.self") {
+      return;
     }
     if (op_key(node.target) == "aten.arange.start_step") {
       const int64_t start = int_arg(node, "start", 0, 0);

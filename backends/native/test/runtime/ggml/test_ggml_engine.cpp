@@ -255,7 +255,7 @@ std::vector<uint8_t> make_linear_program(
 
 // For tests of quantized linears whose activation numerics aren't under test.
 constexpr GgmlEngineOptions kAllowActivationQuant{
-    .allow_activation_quant_for_weight_only = true};
+    .dequantize_weight_only_for_testing = false};
 
 // `weight_key` names the packaged block; `aliases` maps other keys to it.
 std::unique_ptr<GgmlEngineContext> make_context(
@@ -731,7 +731,7 @@ TEST(GgmlEngineTest, RepeatedExecutionsReadFreshInputs) {
     SCOPED_TRACE(max_cached_graphs);
     auto host = GgmlEngineHost::create(GgmlEngineOptions{
         .max_cached_graphs = max_cached_graphs,
-        .allow_activation_quant_for_weight_only = true});
+        .dequantize_weight_only_for_testing = false});
     auto context = make_context(*host, make_linear_program());
     auto executable = context->compile("forward");
     for (const float value : {1.0f, 2.0f, -1.0f}) {
@@ -1047,7 +1047,7 @@ TEST(GgmlEngineTest, WeightOnlyQuantizedLinearsRunInF32WithoutActivationQuant) {
     std::vector<float> outputs;
     for (const bool allow : {true, false}) {
       auto host = GgmlEngineHost::create(
-          GgmlEngineOptions{.allow_activation_quant_for_weight_only = allow});
+          GgmlEngineOptions{.dequantize_weight_only_for_testing = !allow});
       auto context = gguf ? make_context(*host, make_linear_program())
                           : int4_context(*host);
       auto executable = context->compile("forward");
@@ -3585,7 +3585,7 @@ TEST(GgmlEngineTest, MethodsShareOneComputeBuffer) {
     SCOPED_TRACE(max_cached_graphs);
     auto host = GgmlEngineHost::create(GgmlEngineOptions{
         .max_cached_graphs = max_cached_graphs,
-        .allow_activation_quant_for_weight_only = true});
+        .dequantize_weight_only_for_testing = false});
     size_t largest = 0;
     std::vector<std::vector<float>> expected;
     for (const std::string& method : methods) {
@@ -4327,6 +4327,66 @@ TEST(GgmlEngineTest, AmaxOverTrailingDims) {
   }
 }
 
+// where(condition, self, other) over [4] F32 inputs self and other.
+TestProgram where_program(fbs::ScalarType condition_dtype) {
+  TestProgram program;
+  program.input("condition", condition_dtype, {4});
+  program.input("self", fbs::ScalarType::FLOAT, {4});
+  program.input("other", fbs::ScalarType::FLOAT, {4});
+  return program;
+}
+
+TEST(GgmlEngineTest, WhereRejectsAConditionThatIsNotBool) {
+  TestProgram program = where_program(fbs::ScalarType::FLOAT);
+  program.call(
+      "y",
+      "torch.ops.aten.where.self",
+      {{"condition", std::string("condition")},
+       {"self", std::string("self")},
+       {"other", std::string("other")}},
+      fbs::ScalarType::FLOAT,
+      {4});
+  expect_compile_error(program.finish("y"), "condition must be a bool");
+}
+
+// A package can declare a bool that holds other values: 2 * (x < 0) here.
+TEST(GgmlEngineTest, WhereKeepsItsGatherInsideTheCandidates) {
+  TestProgram program = where_program(fbs::ScalarType::FLOAT);
+  program.call(
+      "negative",
+      "torch.ops.aten.lt.Scalar",
+      {{"self", std::string("condition")}, {"other", 0.0}},
+      fbs::ScalarType::BOOL,
+      {4});
+  program.call(
+      "two",
+      "torch.ops.aten.mul.Tensor",
+      {{"self", std::string("negative")}, {"other", 2.0}},
+      fbs::ScalarType::BOOL,
+      {4});
+  program.call(
+      "y",
+      "torch.ops.aten.where.self",
+      {{"condition", std::string("two")},
+       {"self", std::string("self")},
+       {"other", std::string("other")}},
+      fbs::ScalarType::FLOAT,
+      {4});
+  auto host = GgmlEngineHost::create();
+  auto context = make_context(*host, program.finish("y"));
+  auto executable = context->compile("forward");
+  const std::vector<float> condition{1.0f, -1.0f, 3.0f, 0.0f};
+  const std::vector<float> self{10.0f, 11.0f, 12.0f, 13.0f};
+  const std::vector<float> other{20.0f, 21.0f, 22.0f, 23.0f};
+  executable->set_input(0, condition.data(), 4, ScalarType::Float);
+  executable->set_input(1, self.data(), 4, ScalarType::Float);
+  executable->set_input(2, other.data(), 4, ScalarType::Float);
+  executable->execute();
+  std::vector<float> y(4);
+  executable->get_output(0, y.data(), y.size(), ScalarType::Float);
+  EXPECT_EQ(y, (std::vector<float>{20.0f, 11.0f, 22.0f, 23.0f}));
+}
+
 // A split of an [extent] F32 input into `pieces` declared [1] outputs, with
 // `args` after self and dim 0; returns the first piece.
 std::vector<uint8_t> make_split_program(
@@ -4867,7 +4927,7 @@ TEST(GgmlEngineTest, PackedExpertsRunInF32WithoutActivationQuant) {
   std::vector<double> errors;
   for (const bool allow : {true, false}) {
     auto host = GgmlEngineHost::create(
-        GgmlEngineOptions{.allow_activation_quant_for_weight_only = allow});
+        GgmlEngineOptions{.dequantize_weight_only_for_testing = !allow});
     auto context = make_constants_context(
         *host,
         make_expert_matmul_program(
