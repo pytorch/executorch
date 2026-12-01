@@ -357,6 +357,32 @@ if(MUSE_GLIMMER_BUILD_BATCHING OR MUSE_GLIMMER_BUILD_BATCHING_TESTS)
                                          extension_llm_serving Threads::Threads
     )
     add_test(NAME muse_glimmer_batching COMMAND muse_glimmer_batching_test)
+    # Tokenizer include paths contain regex.h; keep GoogleTest and its users on
+    # the same simple-regex ABI instead of the shadowed POSIX header. Only the
+    # tests below build it.
+    add_subdirectory(
+      ${EXECUTORCH_ROOT}/third-party/googletest
+      ${CMAKE_CURRENT_BINARY_DIR}/dflash_googletest EXCLUDE_FROM_ALL
+    )
+    target_compile_definitions(gtest PUBLIC GTEST_HAS_POSIX_RE=0)
+    add_executable(
+      muse_glimmer_dflash2_pairtree_test tests/dflash2_pairtree_test.cpp
+    )
+    target_include_directories(
+      muse_glimmer_dflash2_pairtree_test PRIVATE ${_common_include_directories}
+    )
+    target_link_libraries(
+      muse_glimmer_dflash2_pairtree_test PRIVATE GTest::gtest_main
+    )
+    add_test(NAME muse_glimmer_dflash2_pairtree
+             COMMAND muse_glimmer_dflash2_pairtree_test
+    )
+    set_tests_properties(
+      muse_glimmer_dflash2_pairtree
+      PROPERTIES
+        ENVIRONMENT
+        "MUSE_GLIMMER_PAIRTREE_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/tests/data/pairtree_reference.bin"
+    )
     if(MUSE_GLIMMER_BUILD_BATCHING AND _batching_backend STREQUAL "mlx")
       add_executable(
         muse_glimmer_mlx_dflash_test tests/mlx_dflash_native_test.cpp
@@ -377,13 +403,6 @@ if(MUSE_GLIMMER_BUILD_BATCHING OR MUSE_GLIMMER_BUILD_BATCHING_TESTS)
       endif()
     endif()
     if(MUSE_GLIMMER_BUILD_BATCHING AND _batching_backend STREQUAL "cuda")
-      # Tokenizer include paths contain regex.h; keep GoogleTest and its users
-      # on the same simple-regex ABI instead of the shadowed POSIX header.
-      add_subdirectory(
-        ${EXECUTORCH_ROOT}/third-party/googletest
-        ${CMAKE_CURRENT_BINARY_DIR}/dflash_googletest EXCLUDE_FROM_ALL
-      )
-      target_compile_definitions(gtest PUBLIC GTEST_HAS_POSIX_RE=0)
       add_executable(
         muse_glimmer_cuda_dflash_test tests/cuda_dflash_executor_test.cpp
                                       tests/cuda_dflash_native_test.cpp

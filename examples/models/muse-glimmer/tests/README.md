@@ -66,3 +66,47 @@ predecessor's row favors the expected next proposal. The native test checks the
 emitted tokens and cache positions, then reverses the packed order for the next
 round. A CUDA numerical test compares the lowered draft's tiled top-k IDs and
 all conditional scores with eager execution across one to four sessions.
+
+## PairTree DFlash2 builder
+
+`dflash2_pairtree_test` checks the tree builder and greedy walk on the CPU
+against `data/pairtree_reference.bin`: trees and walks produced by the original
+PairTree code (github.com/Eliran-Turgeman/pairtree at b62eb90,
+`src/dflash2_tree.py::build_dflash2_verifier_tree` with
+`dflash2_pairwise_k16`, `require_checkpoint_shape=False`,
+`anchor_final_scores = scores[0, 0]`, `pairwise_final_scores = scores[1:]`,
+exact `torch.topk` ties broken by lower index, and its
+`compile_ddtree_tree` / `follow_verified_tree` walk given the target's greedy
+continuation). The fixture holds four synthetic 6-step tables (random, low
+retained mass, flat, and repeated candidates, which the reference refuses) at
+budgets 7 and 31, and two 15-step tables recorded from the Muse Glimmer 30B
+DFlash2 draft on CUDA at budgets 15, 63 and 255. Tables with exact score ties
+are left out: there the builder's double-accumulated float32 reductions may
+order candidates within a fraction of an ulp differently from torch's.
+
+The file is little-endian: `PTREE001`, an int32 round count, then per round
+int32 steps S and candidates K, int64 ids [S, K], float32 scores [S, K, K],
+float32 unary logits and logsumexp [S, K + 1], an int32 length and the int64
+greedy continuation, and an int32 budget count. Each budget holds int32 budget,
+int32 built (0 = the reference refused) and node count, then per node int64
+token and int32 parent and depth; for a built tree, an int32 accepted-path
+length (-1 = not walked), the int32 node indices and the int64 next token.
+
+```sh
+ctest --test-dir cmake-out/examples/models/muse-glimmer-batching -R '^muse_glimmer_dflash2_pairtree$' --output-on-failure --no-tests=error
+```
+
+`gen_pairtree_reference.py` writes the fixture with a PairTree checkout at
+b62eb90, using torch and numpy only. With `--tables` it recomputes every
+expected tree and walk for the tables already in the file and reproduces it
+byte for byte; `--synthetic N --seed S --budgets 7,31` adds new synthetic
+tables. The recorded tables came from a Serial DFlash2 run of the 30B draft
+and are kept in the fixture.
+
+```sh
+git clone https://github.com/Eliran-Turgeman/pairtree /tmp/pairtree
+git -C /tmp/pairtree checkout b62eb9020d6e1e6c6125f81876c9ae7df9cd2383
+python examples/models/muse-glimmer/tests/gen_pairtree_reference.py --pairtree /tmp/pairtree \
+  --tables examples/models/muse-glimmer/tests/data/pairtree_reference.bin \
+  --out examples/models/muse-glimmer/tests/data/pairtree_reference.bin
+```
