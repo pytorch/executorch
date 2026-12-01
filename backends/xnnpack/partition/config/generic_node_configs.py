@@ -641,7 +641,7 @@ class FloorConfig(GenericNodePartitionerConfig):
 
 class GeluConfig(GenericNodePartitionerConfig):
     target_name = "gelu.default"
-    supports_bf16 = False
+    supports_bf16 = True
 
     def supported_precision_types(self) -> List[ConfigPrecisionType]:
         return [ConfigPrecisionType.FP32]
