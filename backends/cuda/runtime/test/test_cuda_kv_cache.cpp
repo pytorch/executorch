@@ -484,72 +484,76 @@ TEST_F(CudaKVCacheTest, GrowthIsOrderedOnTheStepStream) {
 }
 
 TEST_F(CudaKVCacheTest, FailedGrowthLeavesTheCacheAsItWas) {
-  // Layer 0 grows first and fits (4 MiB, so where the pool grows in place it
-  // spans two granules and maps the second); layer 1 is sized so its growth
+  // Layer 0 grows first and fits (4 MiB); layer 1 is sized so its growth
   // cannot be allocated on any device (tens of GB per row times tens of
-  // thousands of rows), so the failure lands after one layer has already
-  // grown.
+  // thousands of rows), so the failure lands after layer 0 has grown: by
+  // mapping a second granule in place, or by allocating its replacement when
+  // copying.
   constexpr int kHugeDim = 1 << 22;
   cache::CacheGeometry geometry;
   geometry.layers = {
       {{cache::LayerPolicy::Kind::Flat, 0}, kHeads, 2 * kDim},
       {{cache::LayerPolicy::Kind::Flat, 0}, 1, kHugeDim},
   };
-  auto cache_ptr = make_cache(geometry, config(1 << 16, 4, 1 << 16));
-  ASSERT_NE(cache_ptr, nullptr);
-  auto& kv = *cache_ptr->as<cu::CudaKVCache>();
-  FakeContainer container{
-      {"small_k", "small_v", "huge_k", "huge_v"},
-      {"__et_offgraph_kv_layer_0_k",
-       "__et_offgraph_kv_layer_0_v",
-       "__et_offgraph_kv_layer_1_k",
-       "__et_offgraph_kv_layer_1_v"},
-      {},
-      0};
-  auto handle = make_handle(container);
-  ASSERT_TRUE(kv.note_handle(&handle).get());
+  for (const bool in_place : {true, false}) {
+    SCOPED_TRACE(in_place ? "in place" : "copying");
+    auto cache_ptr = make_cache(geometry, config(1 << 16, 4, 1 << 16));
+    ASSERT_NE(cache_ptr, nullptr);
+    auto& kv = *cache_ptr->as<cu::CudaKVCache>();
+    kv.set_in_place_growth(in_place);
+    FakeContainer container{
+        {"small_k", "small_v", "huge_k", "huge_v"},
+        {"__et_offgraph_kv_layer_0_k",
+         "__et_offgraph_kv_layer_0_v",
+         "__et_offgraph_kv_layer_1_k",
+         "__et_offgraph_kv_layer_1_v"},
+        {},
+        0};
+    auto handle = make_handle(container);
+    ASSERT_TRUE(kv.note_handle(&handle).get());
 
-  ASSERT_EQ(kv.prepare_step(3, cudaStreamPerThread), Error::Ok);
-  ASSERT_EQ(kv.rebind_for_execute(&handle), Error::Ok);
-  const auto history = iota_rows(3);
-  ASSERT_EQ(
-      cudaMemcpy(
-          container.bound["small_k"].data,
-          history.data(),
-          history.size() * sizeof(uint16_t),
-          cudaMemcpyHostToDevice),
-      cudaSuccess);
-  ASSERT_EQ(kv.commit_step(3), Error::Ok);
-  const auto before = kv.metrics();
-  void* small_k = container.bound["small_k"].data;
-  void* huge_k = container.bound["huge_k"].data;
-  const int updates = container.updates;
+    ASSERT_EQ(kv.prepare_step(3, cudaStreamPerThread), Error::Ok);
+    ASSERT_EQ(kv.rebind_for_execute(&handle), Error::Ok);
+    const auto history = iota_rows(3);
+    ASSERT_EQ(
+        cudaMemcpy(
+            container.bound["small_k"].data,
+            history.data(),
+            history.size() * sizeof(uint16_t),
+            cudaMemcpyHostToDevice),
+        cudaSuccess);
+    ASSERT_EQ(kv.commit_step(3), Error::Ok);
+    const auto before = kv.metrics();
+    void* small_k = container.bound["small_k"].data;
+    void* huge_k = container.bound["huge_k"].data;
+    const int updates = container.updates;
 
-  EXPECT_EQ(
-      kv.prepare_step(60000, cudaStreamPerThread),
-      Error::MemoryAllocationFailed);
+    EXPECT_EQ(
+        kv.prepare_step(60000, cudaStreamPerThread),
+        Error::MemoryAllocationFailed);
 
-  // Nothing moved: the bindings still point at live storage, which still holds
-  // the history, and capacity and accounting are unchanged.
-  const auto after = kv.metrics();
-  EXPECT_EQ(after.flat_capacity, before.flat_capacity);
-  EXPECT_EQ(after.growth_count, 0);
-  EXPECT_EQ(after.allocated_bytes, before.allocated_bytes);
-  EXPECT_EQ(after.logical_length, 3);
-  ASSERT_EQ(kv.rebind_for_execute(&handle), Error::Ok);
-  EXPECT_EQ(container.updates, updates);
-  EXPECT_EQ(container.bound["small_k"].data, small_k);
-  EXPECT_EQ(container.bound["huge_k"].data, huge_k);
-  EXPECT_EQ(read_rows(small_k, 3), history);
+    // Nothing moved: the bindings still point at live storage, which still
+    // holds the history, and capacity and accounting are unchanged.
+    const auto after = kv.metrics();
+    EXPECT_EQ(after.flat_capacity, before.flat_capacity);
+    EXPECT_EQ(after.growth_count, 0);
+    EXPECT_EQ(after.allocated_bytes, before.allocated_bytes);
+    EXPECT_EQ(after.logical_length, 3);
+    ASSERT_EQ(kv.rebind_for_execute(&handle), Error::Ok);
+    EXPECT_EQ(container.updates, updates);
+    EXPECT_EQ(container.bound["small_k"].data, small_k);
+    EXPECT_EQ(container.bound["huge_k"].data, huge_k);
+    EXPECT_EQ(read_rows(small_k, 3), history);
 
-  // And the cache is still usable: a step that fits runs, and a modest growth
-  // succeeds.
-  ASSERT_EQ(kv.prepare_step(1, cudaStreamPerThread), Error::Ok);
-  ASSERT_EQ(kv.commit_step(1), Error::Ok);
-  ASSERT_EQ(kv.prepare_step(1, cudaStreamPerThread), Error::Ok);
-  EXPECT_EQ(kv.metrics().flat_capacity, 8);
-  EXPECT_EQ(kv.metrics().growth_count, 1);
-  kv.forget_handle(&handle);
+    // And the cache is still usable: a step that fits runs, and a modest growth
+    // succeeds.
+    ASSERT_EQ(kv.prepare_step(1, cudaStreamPerThread), Error::Ok);
+    ASSERT_EQ(kv.commit_step(1), Error::Ok);
+    ASSERT_EQ(kv.prepare_step(1, cudaStreamPerThread), Error::Ok);
+    EXPECT_EQ(kv.metrics().flat_capacity, 8);
+    EXPECT_EQ(kv.metrics().growth_count, 1);
+    kv.forget_handle(&handle);
+  }
 }
 
 TEST_F(CudaKVCacheTest, FailedFirstAllocationCanBeRetried) {
@@ -1278,7 +1282,7 @@ TEST_F(CudaKVCacheTest, GrowthInPlaceKeepsBindingsAndCapturedGraphs) {
   EXPECT_TRUE(std::equal(row.begin(), row.end(), history.begin()));
   ASSERT_EQ(kv.commit_step(1), Error::Ok);
   kv.forget_handle(&handle);
-  EXPECT_EQ(cudaFree(static_input), cudaSuccess);
+  graph.release();
 }
 
 namespace {
@@ -1439,8 +1443,8 @@ TEST_F(CudaKVPoolTest, CopyingGrowthCanBeChosenForLargeLayers) {
         {{kWideHeads, kWideDim, rows, /*growable=*/true}},
         {},
         slimc10::ScalarType::BFloat16,
-        4,
-        in_place);
+        4);
+    pool.set_in_place_growth(in_place);
     FakeContainer container{
         {"k", "v"},
         {"__et_offgraph_kv_layer_0_k", "__et_offgraph_kv_layer_0_v"},
@@ -1467,6 +1471,48 @@ TEST_F(CudaKVPoolTest, CopyingGrowthCanBeChosenForLargeLayers) {
     EXPECT_EQ(pool.layer_data(0, false) == k, in_place);
     pool.forget_handle(&handle);
   }
+}
+
+TEST_F(CudaKVPoolTest, InPlaceGrowthFallsBackToCopyingWhenItCannotReserve) {
+  if (cu::CudaVirtualBuffer::granularity(0) == 0) {
+    GTEST_SKIP() << "no CUDA virtual memory management";
+  }
+  // 8 MiB rows declared 2^39 deep: a 2^62-byte reservation no GPU's address
+  // space holds.
+  constexpr int64_t kHugeDim = 1 << 22;
+  constexpr int64_t kDeclared = int64_t{1} << 39;
+  constexpr int64_t kRowBytes = kHugeDim * 2;
+  cu::CudaKVPool pool(
+      {{1, kHugeDim, kDeclared, /*growable=*/true}},
+      {},
+      slimc10::ScalarType::BFloat16,
+      4);
+  FakeContainer container{
+      {"k", "v"},
+      {"__et_offgraph_kv_layer_0_k", "__et_offgraph_kv_layer_0_v"},
+      {},
+      0};
+  for (const char* fqn :
+       {"__et_offgraph_kv_layer_0_k", "__et_offgraph_kv_layer_0_v"}) {
+    declare(
+        container,
+        fqn,
+        slimc10::ScalarType::BFloat16,
+        {1, kDeclared, 1, kHugeDim});
+  }
+  auto handle = make_handle(container);
+  ASSERT_TRUE(pool.note_handle(&handle).get());
+  ASSERT_EQ(pool.prepare(4, 0, cudaStreamPerThread), Error::Ok);
+  EXPECT_FALSE(pool.grows_in_place());
+  EXPECT_EQ(pool.rows(), 4);
+  EXPECT_EQ(pool.allocated_bytes(), 2 * 4 * kRowBytes);
+  void* const k = pool.layer_data(0, false);
+  ASSERT_EQ(pool.mark_step_done(), Error::Ok);
+  ASSERT_EQ(pool.prepare(8, 4, cudaStreamPerThread), Error::Ok);
+  EXPECT_EQ(pool.rows(), 8);
+  EXPECT_EQ(pool.growth_count(), 1);
+  EXPECT_NE(pool.layer_data(0, false), k);
+  pool.forget_handle(&handle);
 }
 
 // In a pool that grows in place, a growable layer within one granule is
@@ -1574,8 +1620,8 @@ TEST_F(CudaKVPoolTest, GrowthCostToALongContext) {
       ASSERT_EQ(cudaMemGetInfo(&free_before, &total), cudaSuccess);
       size_t peak_used = 0;
       {
-        cu::CudaKVPool pool(
-            std::move(layers), {}, storage.dtype, 512, in_place);
+        cu::CudaKVPool pool(std::move(layers), {}, storage.dtype, 512);
+        pool.set_in_place_growth(in_place);
         auto handle = make_handle(container);
         ASSERT_TRUE(pool.note_handle(&handle).get());
         double growth_ms = 0;
@@ -2277,10 +2323,10 @@ TEST_F(CudaCellCacheTest, DFlashUploadsKVWideCellsAndQueryWideOwnerMasks) {
   EXPECT_EQ(
       read_mask(fake.bound["mask2"].data, 4, 8),
       Mask(
-          {{0, 1, 1, 1, 1, 0, 0, 0},
-           {0, 1, 1, 1, 1, 0, 0, 0},
+          {{0, 0, 1, 1, 1, 0, 0, 0},
+           {0, 0, 0, 1, 1, 0, 0, 0},
            {0, 0, 0, 0, 0, 1, 1, 1},
-           {0, 0, 0, 0, 0, 1, 1, 1}}));
+           {0, 0, 0, 0, 0, 0, 1, 1}}));
   EXPECT_EQ(control->pos(b), 3);
   EXPECT_EQ(control->pos(a), 1);
   // Block removal leaves holes; the next owner order is reversed.
@@ -2297,6 +2343,13 @@ TEST_F(CudaCellCacheTest, DFlashUploadsKVWideCellsAndQueryWideOwnerMasks) {
            {0, 0, 0, 1, 1, 1, 0, 0},
            {1, 1, 1, 0, 0, 0, 1, 1},
            {1, 1, 1, 0, 0, 0, 1, 1}}));
+  EXPECT_EQ(
+      read_mask(fake.bound["mask2"].data, 4, 8),
+      Mask(
+          {{0, 0, 0, 1, 1, 1, 0, 0},
+           {0, 0, 0, 1, 1, 0, 0, 0},
+           {0, 0, 1, 0, 0, 0, 1, 1},
+           {0, 0, 0, 0, 0, 0, 1, 1}}));
   EXPECT_EQ(handle.cuda_graph_state.phase, cu::CudaGraphPhase::Replay);
   EXPECT_EQ(fake.bound["cells"].data, cells);
   EXPECT_EQ(control->pos(b), 3);
@@ -2748,6 +2801,80 @@ TEST_F(CudaBatchedSequenceCacheTest, CloneCopiesThePrefixIntoAFreeColumn) {
   ASSERT_EQ(step(*cache_ptr, handle, {*c}), Error::Ok);
   EXPECT_EQ(read_info(fake.bound["seq_info"].data, 1), Info({{0, 1, *c, 4}}));
   EXPECT_FALSE(control->seq_clone(99, std::nullopt).has_value());
+  kv->forget_handle(&handle);
+}
+
+TEST_F(CudaBatchedSequenceCacheTest, NVFP4CloneCopiesPackedRows) {
+  // A 64-wide head packs into 36 bytes: the clone copies whole packed slots.
+  constexpr int kPacked = 36;
+  cache::CacheGeometry geometry;
+  geometry.layers = {{{cache::LayerPolicy::Kind::Flat, 0}, kHeads, 64}};
+  auto cfg = sequence_config(8);
+  cfg.kv_dtype = cu::kNVFP4KVDtype;
+  auto cache_ptr = cu::make_cuda_batched_sequence_kv_cache(geometry, cfg);
+  ASSERT_NE(cache_ptr, nullptr);
+  auto* control = cache_ptr->as<cache::BatchControl>();
+  auto* kv = cache_ptr->as<cu::CudaKVCache>();
+  FakeContainer fake{
+      {"f_k", "f_v", "seq_cols", "seq_info"},
+      {"__et_offgraph_kv_layer_0_k",
+       "__et_offgraph_kv_layer_0_v",
+       "__et_offgraph_kv_seq_cols",
+       "__et_offgraph_kv_seq_info"},
+      {},
+      0};
+  for (size_t index = 0; index < 2; ++index) {
+    declare(
+        fake,
+        fake.fqns[index],
+        slimc10::ScalarType::Byte,
+        {1, kCapacity * kColumns, kHeads, kPacked});
+  }
+  declare(
+      fake,
+      "__et_offgraph_kv_seq_cols",
+      slimc10::ScalarType::Long,
+      {kMaxWrite});
+  declare(
+      fake,
+      "__et_offgraph_kv_seq_info",
+      slimc10::ScalarType::Int,
+      {kSegments, 4});
+  auto handle = make_handle(fake);
+  ASSERT_TRUE(kv->note_handle(&handle).get());
+  const int32_t a = *control->seq_new();
+  ASSERT_EQ(step(*cache_ptr, handle, {a, a, a, a}), Error::Ok);
+  EXPECT_EQ(fake.bound["f_k"].dtype, slimc10::ScalarType::Byte);
+
+  const size_t slot = kHeads * kPacked;
+  const size_t pitch = slot * kColumns;
+  std::vector<uint8_t> rows(pitch * 8, 0);
+  for (int r = 0; r < 4; ++r) {
+    std::fill_n(rows.begin() + r * pitch, slot, static_cast<uint8_t>(r + 1));
+  }
+  ASSERT_EQ(
+      cudaMemcpy(
+          fake.bound["f_k"].data,
+          rows.data(),
+          rows.size(),
+          cudaMemcpyHostToDevice),
+      cudaSuccess);
+  const auto c = control->seq_clone(a, 3);
+  ASSERT_TRUE(c.has_value());
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  std::vector<uint8_t> after(rows.size());
+  ASSERT_EQ(
+      cudaMemcpy(
+          after.data(),
+          fake.bound["f_k"].data,
+          after.size(),
+          cudaMemcpyDeviceToHost),
+      cudaSuccess);
+  for (int r = 0; r < 4; ++r) {
+    for (const size_t byte : {size_t{0}, slot - 1}) {
+      EXPECT_EQ(after[r * pitch + *c * slot + byte], r < 3 ? r + 1 : 0) << r;
+    }
+  }
   kv->forget_handle(&handle);
 }
 
