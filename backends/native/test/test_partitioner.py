@@ -10,7 +10,6 @@ from unittest.mock import MagicMock
 
 import torch
 import torch.nn as nn
-
 from executorch.backends.native import get_default_compile_config
 from executorch.backends.native.partitioner import (
     _SUPPORTED_NON_CORE_OPS,
@@ -262,6 +261,62 @@ class NativePartitionerOpsToNotDecomposeTest(unittest.TestCase):
 
 
 class NativePartitionerE2ETest(unittest.TestCase):
+    def test_global_max_delegates_in_both_export_modes(self):
+        class GlobalMax(nn.Module):
+            def forward(self, x):
+                return x.max()
+
+        for ptn in (False, True):
+            for dtype in (torch.float32, torch.float16, torch.bfloat16):
+                with self.subTest(ptn=ptn, dtype=dtype):
+                    exported = torch.export.export(
+                        GlobalMax(), (torch.randn(4, dtype=dtype),)
+                    )
+                    partitioner = NativePartitioner(
+                        external_constants_tag=None, _serialize_as_ptn=ptn
+                    )
+                    preserved, _ = partitioner.ops_to_not_decompose(exported)
+                    self.assertIn(torch.ops.aten.max.default, preserved)
+                    lowered = to_edge_transform_and_lower(
+                        exported, partitioner=[partitioner]
+                    )
+                    graph_module = lowered.exported_program().graph_module
+                    submodules = get_lowered_submodules(graph_module)
+                    self.assertEqual(len(submodules), 1)
+                    native_graph = deserialize_graph(submodules[0][1].processed_bytes)
+                    self.assertIn(
+                        "torch.ops.aten.max.default",
+                        [node.target for node in native_graph.nodes],
+                    )
+                    self.assertFalse(
+                        any(
+                            node.op == "call_function"
+                            and node.target is _edge_ops.edge.aten.max.default
+                            for node in graph_module.graph.nodes
+                        )
+                    )
+                    if not ptn:
+                        self.assertGreater(len(lowered.to_executorch().buffer), 0)
+
+    def test_integer_global_max_delegates(self):
+        class GlobalMax(nn.Module):
+            def forward(self, x):
+                return x.max()
+
+        source = torch.tensor([2**40, 2**40 + 1], dtype=torch.int64)
+        lowered = to_edge_transform_and_lower(
+            torch.export.export(GlobalMax(), (source,)),
+            partitioner=[NativePartitioner()],
+        )
+        graph_module = lowered.exported_program().graph_module
+        modules = get_lowered_submodules(graph_module)
+        self.assertEqual(len(modules), 1)
+        graph = deserialize_graph(modules[0][1].processed_bytes)
+        self.assertIn(
+            "torch.ops.aten.max.default", [node.target for node in graph.nodes]
+        )
+        self.assertGreater(len(lowered.to_executorch().buffer), 0)
+
     def test_linear_delegates_all_ops(self):
         model = nn.Linear(4, 4)
         ep = torch.export.export(model, (torch.randn(1, 4),))
