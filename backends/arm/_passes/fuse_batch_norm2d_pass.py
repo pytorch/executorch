@@ -222,6 +222,7 @@ class FuseBatchNorm2dPass(ArmPass):
                         graph_module.graph,
                         exir_ops.edge.aten.convolution.default,
                         conv_args,
+                        from_node=node,
                     )
                     node.replace_input_with(input_node, new_input_node)
                     input_node = new_input_node
