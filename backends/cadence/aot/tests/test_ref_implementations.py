@@ -254,7 +254,7 @@ class TestRefImplementations(unittest.TestCase):
                     ),  # out_multiplier (0.5 * 2^31)
                     torch.tensor([0], dtype=torch.int32),  # out_shift
                     0,  # out_zero_point
-                    torch.tensor([[-2, -8]], dtype=dtype),  # expected_output
+                    torch.tensor([[2, 8]], dtype=dtype),  # expected_output
                     per_tensor,
                     False,
                     False,
@@ -279,7 +279,7 @@ class TestRefImplementations(unittest.TestCase):
                     ),  # out_multiplier (0.5 * 2^31)
                     torch.tensor([0], dtype=torch.int32),  # out_shift
                     0,  # out_zero_point
-                    torch.tensor([[0, 0]], dtype=dtype),  # expected_output
+                    torch.tensor([[2, 8]], dtype=dtype),  # expected_output
                     per_tensor,
                     False,
                     False,
@@ -304,7 +304,7 @@ class TestRefImplementations(unittest.TestCase):
                     torch.tensor([0], dtype=torch.int32),  # out_shift
                     0,  # out_zero_point
                     torch.tensor(
-                        [[[0, -2, -4], [-2, -7, -12]]], dtype=dtype
+                        [[[0, 2, 4], [2, 7, 12]]], dtype=dtype
                     ),  # expected_output
                     per_tensor,
                     False,
@@ -328,7 +328,7 @@ class TestRefImplementations(unittest.TestCase):
                     torch.tensor([1, 1], dtype=dtype),  # weight_zero_point
                     torch.tensor(
                         [268435456], dtype=torch.int32
-                    ),  # out_multiplier (1.0 * 2^31)
+                    ),  # out_multiplier (0.125 * 2^31)
                     torch.tensor([0], dtype=torch.int32),  # out_shift
                     1,  # out_zero_point
                     torch.tensor([[1, 1]], dtype=dtype),  # expected_output
@@ -355,7 +355,7 @@ class TestRefImplementations(unittest.TestCase):
                     torch.tensor([1, 2], dtype=dtype),  # weight_zero_point
                     torch.tensor(
                         [268435456], dtype=torch.int32
-                    ),  # out_multiplier (1.0 * 2^31)
+                    ),  # out_multiplier (0.125 * 2^31)
                     torch.tensor([0], dtype=torch.int32),  # out_shift
                     1,  # out_zero_point
                     torch.tensor([[1, 1]], dtype=dtype),  # expected_output
@@ -384,7 +384,7 @@ class TestRefImplementations(unittest.TestCase):
                         [1], dtype=torch.int32
                     ),  # out_shift (shift=1, doubles the scale)
                     1,  # out_zero_point
-                    torch.tensor([[1, 2]], dtype=dtype),  # expected_output
+                    torch.tensor([[1, 0]], dtype=dtype),  # expected_output
                     per_tensor,
                     False,
                     False,
@@ -411,7 +411,7 @@ class TestRefImplementations(unittest.TestCase):
                         [1], dtype=torch.int32
                     ),  # out_shift (shift=1, doubles the scale)
                     1,  # out_zero_point
-                    torch.tensor([[1, 2]], dtype=dtype),  # expected_output
+                    torch.tensor([[1, 0]], dtype=dtype),  # expected_output
                     per_tensor,
                     matmul,
                     transposed_matmul,
@@ -434,7 +434,7 @@ class TestRefImplementations(unittest.TestCase):
                         [1], dtype=torch.int32
                     ),  # out_shift (shift=1, doubles the scale)
                     1,  # out_zero_point
-                    torch.tensor([[[1, 2]], [[0, -1]]], dtype=dtype),  # expected_output
+                    torch.tensor([[[1, 0]], [[2, 3]]], dtype=dtype),  # expected_output
                     per_tensor,
                     matmul,
                     transposed_matmul,
@@ -586,9 +586,9 @@ class TestRefImplementations(unittest.TestCase):
             typing.cast(torch.Tensor, None),
         )
 
-        # accumulators are [8, 16]; requant scale is -m/2^31 * 2^shift, so
-        # channel 0 scales by -0.5 and channel 1 by -1.0
-        expected = torch.tensor([[-4, -16]], dtype=torch.int8)
+        # accumulators are [8, 16]; requant scale is m/2^31 * 2^shift, so
+        # channel 0 scales by 0.5 and channel 1 by 1.0
+        expected = torch.tensor([[4, 16]], dtype=torch.int8)
         self.assertEqual(output.dtype, torch.int8)
         self.assertTrue(
             torch.equal(output, expected),
@@ -617,8 +617,8 @@ class TestRefImplementations(unittest.TestCase):
             typing.cast(torch.Tensor, None),
         )
 
-        # accumulators are [-2, -4], requant scale is -1.0 for both channels
-        expected = torch.tensor([[2, 4]], dtype=torch.int8)
+        # accumulators are [-2, -4], requant scale is 1.0 for both channels
+        expected = torch.tensor([[-2, -4]], dtype=torch.int8)
         self.assertTrue(
             torch.equal(output, expected),
             f"Values don't match: got {output}, expected {expected}",
@@ -1906,7 +1906,7 @@ class TestRefImplementations(unittest.TestCase):
 
     @expand(
         [
-            # Test case 1: Basic int8 case with negative scale
+            # Test case 1: Basic int8 case
             *[
                 (
                     "basic_int8",
@@ -1917,8 +1917,8 @@ class TestRefImplementations(unittest.TestCase):
                     0,  # out_shift
                     dtype,  # dtype
                     torch.tensor(
-                        [0, 0, 0, -2], dtype=dtype
-                    ),  # expected: relu(-1,0,1,3) = (0,0,1,3) * (-0.5) + 0 = (0,0,-0.5,-1.5) -> (0,0,0,-2)
+                        [0, 0, 0, 2], dtype=dtype
+                    ),  # expected: relu(-1,0,1,3) = (0,0,1,3) * 0.5 + 0 = (0,0,0.5,1.5) -> (0,0,0,2)
                 )
                 for dtype in [torch.int8]
             ],
@@ -1933,8 +1933,8 @@ class TestRefImplementations(unittest.TestCase):
                     0,  # out_shift
                     dtype,  # dtype
                     torch.tensor(
-                        [64, 64, 64, 63], dtype=dtype
-                    ),  # expected: relu(-2,0,2,4) = (0,0,2,4) * (-0.25) + 64 = (64,64,63.5,63) -> (64,64,64,63)
+                        [64, 64, 64, 65], dtype=dtype
+                    ),  # expected: relu(-2,0,2,4) = (0,0,2,4) * 0.25 + 64 = (64,64,64.5,65) -> (64,64,64,65)
                 )
                 for dtype in [torch.uint8]
             ],
@@ -1950,11 +1950,11 @@ class TestRefImplementations(unittest.TestCase):
                     dtype,  # dtype
                     torch.tensor(
                         [10, 10, 10], dtype=dtype
-                    ),  # expected: relu(-5,-3,-1) = (0,0,0) * (-0.5) + 10 = (10,10,10)
+                    ),  # expected: relu(-5,-3,-1) = (0,0,0) * 0.5 + 10 = (10,10,10)
                 )
                 for dtype in [torch.int8]
             ],
-            # Test case 4: All positive values with shift (scale becomes -0.25)
+            # Test case 4: All positive values with shift (scale becomes 1.0)
             *[
                 (
                     "positive_with_shift",
@@ -1965,8 +1965,8 @@ class TestRefImplementations(unittest.TestCase):
                     1,  # out_shift (multiply by 2^1 = 2)
                     dtype,  # dtype
                     torch.tensor(
-                        [4, 2, 0, -2], dtype=dtype
-                    ),  # expected: relu(1,3,5,7) = (1,3,5,7) * (-1.0) + 5 = (4,2,0,-2)
+                        [6, 8, 10, 12], dtype=dtype
+                    ),  # expected: relu(1,3,5,7) = (1,3,5,7) * 1.0 + 5 = (6,8,10,12)
                 )
                 for dtype in [torch.int8]
             ],
@@ -1979,7 +1979,7 @@ class TestRefImplementations(unittest.TestCase):
                     1073741824,  # out_multiplier (0.5 * 2^31)
                     1,  # out_shift (multiply by 2^1 = 2)
                     dtype,  # dtype
-                    torch.tensor([4, 2, 0, 0], dtype=dtype),
+                    torch.tensor([6, 8, 10, 12], dtype=dtype),
                 )
                 for dtype in [torch.uint8]
             ],
@@ -1994,9 +1994,7 @@ class TestRefImplementations(unittest.TestCase):
                     1073741824,  # out_multiplier (0.5 * 2^31)
                     0,  # out_shift
                     dtype,  # dtype
-                    torch.tensor(
-                        [-70], dtype=dtype
-                    ),  # shifted = 140; 140 * (-0.5) = -70
+                    torch.tensor([70], dtype=dtype),  # shifted = 140; 140 * 0.5 = 70
                 )
                 for dtype in [torch.int8]
             ],
