@@ -66,15 +66,19 @@ from omegaconf import DictConfig, OmegaConf
 from torch.export import ExportedProgram
 
 from ..model_factory import EagerModelFactory
-from .attention import AttentionGatedDeltaNet, KVCache
+from .attention import AttentionGatedDeltaNet, KVCache, RingKVCache
 from .source_transformation.apply_spin_quant_r1_r2 import (
     fuse_layer_norms,
     get_model_with_r1_r2,
 )
 from .source_transformation.attention import replace_attention_to_attention_sha
+from .source_transformation.attention_sink import KVCacheWithAttentionSink
 from .source_transformation.custom_kv_cache import (
+    CustomKVCacheWithAttentionSink,
+    CustomRingKVCache,
     enable_static_kv_cache_calibration,
     finalize_static_kv_cache_calibration,
+    QuantizedRingKVCache,
     replace_kv_cache_with_custom_kv_cache,
     replace_kv_cache_with_quantized_kv_cache,
     replace_kv_cache_with_ring_kv_cache,
@@ -908,6 +912,43 @@ def _calibrate_static_kv_cache(
     )
 
 
+def _check_ring_kv_cache_tokens_per_call(
+    model: torch.nn.Module, max_seq_length: int, max_context_length: int
+) -> None:
+    """Refuse a max_seq_length that would make a ring KV cache overwrite context.
+
+    A ring cache of window w holds 2 * w entries (plus the sink, with attention
+    sink), so one call can take at most w + 1 tokens without overwriting tokens
+    still in the window. A longer call is still safe when max_seq_length equals
+    max_context_length and that is at most 2 * w: the runner then keeps every
+    position below max_context_length, so each position has its own slot. The
+    sink does not raise that bound, because the attention sink cache cannot
+    export a call of more than 2 * w tokens.
+    """
+    for module in model.modules():
+        if not isinstance(
+            module,
+            (
+                RingKVCache,
+                KVCacheWithAttentionSink,
+                QuantizedRingKVCache,
+                CustomRingKVCache,
+                CustomKVCacheWithAttentionSink,
+            ),
+        ):
+            continue
+        window = module.window_size
+        never_wraps = max_seq_length == max_context_length <= 2 * window
+        if max_seq_length > window + 1 and not never_wraps:
+            raise ValueError(
+                f"export.max_seq_length ({max_seq_length}) must be at most the "
+                f"sliding window + 1 ({window + 1}), or equal to "
+                f"export.max_context_length with both at most {2 * window}. "
+                "The runner sends up to max_seq_length tokens per call, and a longer "
+                "call would overwrite context the window still attends to."
+            )
+
+
 def _prepare_for_llama_export(llm_config: LlmConfig) -> LLMEdgeManager:
     """
     Helper function for export_llama. Loads the model from checkpoint and params,
@@ -1028,6 +1069,13 @@ def _prepare_for_llama_export(llm_config: LlmConfig) -> LLMEdgeManager:
             use_moe_quantized_op=llm_config.model.use_moe_quantized_op,
         )
     )
+
+    if llm_config.model.use_kv_cache and llm_config.model.enable_dynamic_shape:
+        _check_ring_kv_cache_tokens_per_call(
+            edge_manager.model,
+            llm_config.export.max_seq_length,
+            llm_config.export.max_context_length,
+        )
 
     return edge_manager
 

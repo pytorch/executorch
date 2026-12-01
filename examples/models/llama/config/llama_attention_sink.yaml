@@ -13,11 +13,15 @@ model:
   use_attention_sink: "4,124"
 
 export:
+  # At most window_size + 1, so one prefill call never overwrites tokens that
+  # are still in the window.
+  max_seq_length: 125
   # max_context_length controls the RoPE frequency table size.
   # It must be >= sink_size + window_size (128), but larger values are
   # recommended to support generation beyond the sliding window.
-  # The model default (e.g., 8192 or 131072) is typically used if not specified.
-  # For testing, we use the model's default by not setting this explicitly.
+  # It is left at the ExportConfig default of 128 here. Since max_seq_length
+  # is smaller, the runner treats the model as a sliding-window model and
+  # keeps generating past max_context_length.
 
 quantization:
   qmode: 8da4w
