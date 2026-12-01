@@ -187,6 +187,66 @@ every greedy session of such a round); sampled sessions count in neither; for
 a tree, `proposed` counts its nodes and a bonus is an accepted path that ends
 at a leaf.
 
+### PairTree DFlash2 on MLX
+
+The MLX export takes the same flag: `--backend mlx --use-offgraph-kv-cache
+--dflash2-pairtree` adds `draft_forward_pairtree`, and the `.pte` stores the
+draft's weights once (about 0.1 MB more for the 30B export). A worker started
+with `--dflash` on it runs PairTree DFlash2 at B = 15, or at
+`--dflash_tree_budget B`; `--dflash_serial_only` and budget 0 behave as on
+CUDA, and the worker prints the mode the same way. Serial-only on the 30B
+export matched Serial DFlash2 on a separately exported plain program bit for
+bit. The MLX target forward is dynamic, so no forward sizes are needed; a
+round's trees and chains share at most 256 rows and the exported prefill
+width.
+
+MLX rounds mix greedy and sampled sessions as CUDA's do: a round with a greedy
+session drafts every session with one `draft_forward_pairtree` call and
+verifies them in one target forward. Each sampled session's chain takes its
+full `proposals + 1` rows, greedy sessions share the rows the chains leave, and
+a round of sampled sessions only runs Serial DFlash2. Owners keep Serial
+DFlash2's order. On MLX each session attends separately, and moving a sampled
+session ahead of the greedy ones changed none of its tokens on the tiny
+fixtures or the 30B export.
+
+In PairTree mode the MLX worker runs every draft call, tree or not, through
+`draft_forward_pairtree`, which drafts as `draft_forward` does, and never loads
+`draft_forward`: each MLX method materializes its own constants, and the two
+draft methods reference 3.5 GB each on the 30B export. Draft calls outside tree
+rounds, such as rounds of sampled sessions only, then also compute the unused
+logsumexp. Serial DFlash2 and serial-only load only `draft_forward`, so they
+run exactly as on a plain export. A `draft_forward_pairtree` whose inputs or
+outputs do not match `draft_forward` counts as absent: the default runs Serial
+DFlash2, and an explicit budget fails. `MuseGlimmerMLXExecutor::stats()` counts
+target forwards and, as `CudaDFlashStats` does, greedy tree cycles and greedy
+cycles that fell back.
+
+The default MLX target cache keeps one history per session. A tree step stores
+its tokens after that history and attends with an explicit mask: each token
+sees its history, within a sliding layer's window counted from its own tree
+position, and its ancestors in the step. After the forward, the accepted path
+moves next to the history and the other branches are dropped. Sessions may
+interleave in a tree step, as in the cell cache. The cell layout
+(`batched-cell`) runs the shared cell-cache tree step. A tree step whose
+forward stops before its last layer is dropped: each of its sequences continues
+from its history, and pos() reports it as before the step. The MLX caches track
+the layers a step reached and drop such a step themselves on the next resolving
+verb. A tree step takes one attend per cache layer, so a model with KV-shared
+layers, which re-serve their donor's layer, must verify linearly
+(`--dflash_tree_budget 0`).
+
+The default budget follows the target's verify cost per row. For the 17 GB
+Muse Glimmer 30B target with the DFlash2 Q4_K_M draft, one session:
+
+| backend | hardware | verify cost, 32 vs 16 rows | default B |
+|---|---|---|---|
+| MLX | Apple M5 Max | about 1.4x | 15 |
+| CUDA | RTX 5090 | about 1.0x | 31 |
+
+B = 15 verifies as many rows as Serial DFlash2's 15 proposals, so on the
+M5 Max its acceptance gain is not spent on a wider verify; B = 31 accepts more
+but its wider verify costs more than it gains there.
+
 ## Build
 
 On Apple Silicon, run the Make target from the ExecuTorch checkout:

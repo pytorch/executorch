@@ -23,10 +23,9 @@ runtime::Result<MuseGlimmerBackend> create_muse_glimmer_backend(
     const MuseGlimmerBackendConfig& config,
     std::string* note) {
   const char* refusal = nullptr;
-  if (config.dflash_tree_budget.value_or(0) &&
-      !(config.backend == "cuda" && config.use_dflash)) {
+  if (config.dflash_tree_budget.value_or(0) && !config.use_dflash) {
     refusal =
-        "Muse Glimmer: PairTree DFlash2 (dflash_tree_budget) requires CUDA DFlash";
+        "Muse Glimmer: PairTree DFlash2 (dflash_tree_budget) requires DFlash";
   } else if (config.dflash_serial_only && !config.use_dflash) {
     refusal = "Muse Glimmer: dflash_serial_only requires DFlash";
   }
@@ -39,7 +38,7 @@ runtime::Result<MuseGlimmerBackend> create_muse_glimmer_backend(
   }
 #if defined(EXECUTORCH_BUILD_MLX)
   if (config.backend == "mlx") {
-    return MuseGlimmerMLXExecutor::create(config);
+    return MuseGlimmerMLXExecutor::create(config, note);
   }
 #endif
 #if defined(EXECUTORCH_BUILD_CUDA)

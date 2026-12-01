@@ -209,11 +209,18 @@ def test_cuda_launcher_forwards_pairtree_budget(arguments, tmp_path):
         ) == expected
 
 
+def test_mlx_launcher_forwards_pairtree_budget(arguments):
+    args = serve_batching._parse_args(
+        arguments + ["--dflash", "--dflash-tree-budget", "15"]
+    )
+    flags = dict(arg.split("=", 1) for arg in serve_batching._worker_command(args)[1:])
+    assert (flags["--backend"], flags["--dflash_tree_budget"]) == ("mlx", "15")
+
+
 @pytest.mark.parametrize(
     "options",
     [
         ["--dflash-tree-budget", "8"],
-        ["--dflash", "--dflash-tree-budget", "8"],
         ["--backend", "cuda", "--dflash", "--dflash-tree-budget", "-1"],
         ["--backend", "cuda", "--dflash", "--dflash-tree-budget", "256"],
         ["--backend", "cuda", "--dflash-serial-only"],

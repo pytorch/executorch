@@ -68,7 +68,7 @@ def _parse_args(argv=None):
     parser.add_argument(
         "--dflash-tree-budget",
         type=int,
-        help="PairTree DFlash2 nodes per greedy session and round (CUDA, needs a "
+        help="PairTree DFlash2 nodes per greedy session and round (needs a "
         "--dflash2-pairtree export); 0 runs Serial DFlash2. Unset: PairTree "
         "DFlash2 at the backend's default budget on a --dflash2-pairtree export, "
         "otherwise Serial DFlash2.",
@@ -157,8 +157,8 @@ def _parse_args(argv=None):
     budget = args.dflash_tree_budget
     if budget is not None and not 0 <= budget < _MAX_TREE_ROWS:
         parser.error(f"--dflash-tree-budget must be in [0, {_MAX_TREE_ROWS - 1}]")
-    if budget and not (args.dflash and args.backend == "cuda"):
-        parser.error("--dflash-tree-budget requires --dflash and --backend cuda")
+    if budget and not args.dflash:
+        parser.error("--dflash-tree-budget requires --dflash")
     if args.dflash_serial_only and (budget or not args.dflash):
         parser.error(
             "--dflash-serial-only requires --dflash and no nonzero --dflash-tree-budget"

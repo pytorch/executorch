@@ -21,7 +21,7 @@ DEFINE_int32(dflash_n_draft, 0, "DFlash proposals; zero uses exported maximum");
 DEFINE_int32(
     dflash_tree_budget,
     -1,
-    "PairTree DFlash2 (CUDA, greedy sessions) nodes per session and round; "
+    "PairTree DFlash2 (greedy sessions) nodes per session and round; "
     "zero runs Serial DFlash2. Negative (default): PairTree DFlash2 at the "
     "backend's default budget on a --dflash2-pairtree program, otherwise "
     "Serial DFlash2");

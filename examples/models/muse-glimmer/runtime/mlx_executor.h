@@ -8,6 +8,7 @@
 #pragma once
 
 #include <executorch/examples/models/muse-glimmer/runtime/backend_factory.h>
+#include <executorch/examples/models/muse-glimmer/runtime/dflash2_pairtree.h>
 #include <executorch/extension/llm/cache/cache_registry.h>
 #include <executorch/extension/module/module.h>
 
@@ -23,10 +24,24 @@ namespace executorch::extension::llm {
 
 class MuseGlimmerModelEmbeddings;
 
+// DFlash round counters since creation.
+struct MuseGlimmerMLXDFlashStats {
+  // Every decoder forward call: prefill chunks, decode and verification.
+  uint64_t target_forwards = 0;
+  // Greedy per-owner cycles verified as a tree, and greedy cycles of rounds
+  // in which the tree builder refused a candidate table, which run Serial
+  // DFlash2 instead. Sampled sessions count in neither.
+  uint64_t tree_cycles = 0, tree_fallback_cycles = 0;
+};
+
 class MuseGlimmerMLXExecutor final : public batching::Executor {
+  friend struct MuseGlimmerMLXTestPeer;
+
  public:
+  // `note`, if given, receives the DFlash mode and why, or the refusal.
   static runtime::Result<MuseGlimmerBackend> create(
-      const MuseGlimmerBackendConfig& config);
+      const MuseGlimmerBackendConfig& config,
+      std::string* note = nullptr);
   ~MuseGlimmerMLXExecutor() override;
 
   bool initialize() override;
@@ -43,6 +58,9 @@ class MuseGlimmerMLXExecutor final : public batching::Executor {
   bool accepts(const batching::PreparedInput& input) const override;
   bool execute(const batching::BatchInput& batch, batching::BatchOutput& out)
       override;
+  MuseGlimmerMLXDFlashStats stats() const {
+    return stats_;
+  }
 
  private:
   struct DFlash;
@@ -54,6 +72,13 @@ class MuseGlimmerMLXExecutor final : public batching::Executor {
     std::vector<uint8_t> hidden;
   };
   using Rewinds = std::vector<std::pair<batching::SessionId, int>>;
+  // One PairTree DFlash2 round: each owner's node budget, then its tree, a
+  // chain of its Serial DFlash2 proposals for a sampled owner. No trees: the
+  // builder refused a table and the round runs Serial DFlash2.
+  struct TreeRound {
+    std::vector<int> budgets;
+    std::vector<std::vector<pairtree::Node>> trees;
+  };
 
   MuseGlimmerMLXExecutor(
       std::unique_ptr<Module> module,
@@ -73,7 +98,14 @@ class MuseGlimmerMLXExecutor final : public batching::Executor {
       const std::vector<batching::SessionId>& owners,
       const std::vector<batching::Token>& anchors,
       int context_limit,
-      batching::BatchInput* verification);
+      batching::BatchInput* verification,
+      TreeRound* tree = nullptr);
+  bool speculate_tree(
+      const std::vector<batching::SessionId>& owners,
+      const std::vector<batching::Token>& anchors,
+      const std::vector<size_t>& indices,
+      const std::vector<std::vector<pairtree::Node>>& trees,
+      batching::BatchOutput& out);
   bool speculate(
       const batching::BatchInput& batch,
       batching::BatchOutput& out,
@@ -103,6 +135,7 @@ class MuseGlimmerMLXExecutor final : public batching::Executor {
   bool target_taps_ = false;
   batching::SessionId next_session_ = 1;
   std::unordered_map<batching::SessionId, SessionState> sessions_;
+  MuseGlimmerMLXDFlashStats stats_;
 };
 
 } // namespace executorch::extension::llm

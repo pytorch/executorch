@@ -118,6 +118,32 @@ class AttentionLayer {
       const UpdateInfo& update,
       StreamOrDevice s,
       std::optional<detail::CachedMask>& mask) = 0;
+
+  // Token-tree steps, see MLXSequenceCache::attend_tree. tree_window() is
+  // nullopt when unsupported, zero for full history, else the causal window.
+  virtual std::optional<int> tree_window() const {
+    return std::nullopt;
+  }
+  virtual int tree_history_begin(int /*position*/) const {
+    throw std::logic_error("sequence: tree steps are unsupported");
+  }
+  // Attends over [tree_history_begin(position), position + tokens).
+  virtual Tensor update_and_attend_tree(
+      int /*position*/,
+      const Tensor& /*q*/,
+      const KV& /*incoming*/,
+      float /*scale*/,
+      const UpdateInfo& /*update*/,
+      const Tensor& /*mask*/,
+      StreamOrDevice /*s*/) {
+    throw std::logic_error("sequence: tree steps are unsupported");
+  }
+  virtual void retain_tree(
+      int /*position*/,
+      const std::vector<int>& /*keep*/,
+      StreamOrDevice /*s*/) {
+    throw std::logic_error("sequence: tree steps are unsupported");
+  }
 };
 
 // Immutable shared factory for attention layers. Invoke the hook on the owner
@@ -326,6 +352,35 @@ class Storage {
         ::mlx::core::concatenate({segments.head->v, segments.tail->v}, 2, s)};
   }
 
+  // Moves position + keep[i] to position + i and ends at position +
+  // keep.size().
+  void compact(
+      int position,
+      const std::vector<int>& keep,
+      int required_begin,
+      StreamOrDevice s) {
+    const int n = static_cast<int>(keep.size());
+    bool moved = false;
+    for (int i = 0; i < n; ++i) {
+      detail::require(
+          keep[i] >= i && (i == 0 || keep[i] > keep[i - 1]) &&
+              int64_t{position} + keep[i] < length_,
+          "storage: invalid compaction");
+      moved = moved || keep[i] != i;
+    }
+    if (moved) {
+      const KV kv = *read(position, position + keep.back() + 1, s);
+      const ::mlx::core::array index(
+          keep.data(), ::mlx::core::Shape{n}, ::mlx::core::int32);
+      update(
+          position,
+          KV{::mlx::core::take(kv.k, index, 2, s),
+             ::mlx::core::take(kv.v, index, 2, s)},
+          s);
+    }
+    rewind(position + n, required_begin);
+  }
+
  private:
   int growth_target(int current, int needed) const {
     detail::require(
@@ -494,6 +549,10 @@ class KVAttentionPolicy : public AttentionLayerFactory {
       StreamOrDevice s,
       std::optional<detail::CachedMask>& mask) const = 0;
 
+  virtual std::optional<int> tree_window() const {
+    return std::nullopt;
+  }
+
  protected:
   explicit KVAttentionPolicy(bool causal, bool history_updates = false)
       : is_causal(causal), allows_history_updates(history_updates) {}
@@ -515,6 +574,9 @@ class Full final : public KVAttentionPolicy {
   }
   int64_t required_slots(int capacity, int /*max_write*/) const override {
     return capacity;
+  }
+  std::optional<int> tree_window() const override {
+    return 0;
   }
   Tensor update_and_attend(
       Storage& storage,
@@ -553,6 +615,9 @@ class SWA final : public KVAttentionPolicy {
   }
   int64_t required_slots(int capacity, int max_write) const override {
     return std::min<int64_t>(capacity, int64_t{window_} + max_write - 1);
+  }
+  std::optional<int> tree_window() const override {
+    return window_;
   }
   Tensor update_and_attend(
       Storage& storage,
@@ -788,6 +853,49 @@ class KVAttentionLayer final : public AttentionLayer {
     storage_ = std::move(staged);
     return output;
   }
+  std::optional<int> tree_window() const override {
+    return policy_->tree_window();
+  }
+  int tree_history_begin(int position) const override {
+    return policy_->required_history_begin(position);
+  }
+  Tensor update_and_attend_tree(
+      int position,
+      const Tensor& q,
+      const KV& incoming,
+      float scale,
+      const UpdateInfo& update,
+      const Tensor& mask,
+      StreamOrDevice s) override {
+    require(tree_window().has_value(), "sequence: tree steps are unsupported");
+    Storage staged = storage_;
+    staged.update(position, incoming, s);
+    const KV kv = *staged.read(tree_history_begin(position), update.end, s);
+    Tensor output = ::mlx::core::fast::scaled_dot_product_attention(
+        q,
+        detail::cast_if_needed(kv.k, q.dtype(), s),
+        detail::cast_if_needed(kv.v, q.dtype(), s),
+        scale,
+        -1,
+        "",
+        mask,
+        std::nullopt,
+        false,
+        s);
+    require(
+        staged.length() == std::max(length(), update.end),
+        "sequence: tree step changed persistent growth");
+    storage_ = std::move(staged);
+    return output;
+  }
+  void retain_tree(int position, const std::vector<int>& keep, StreamOrDevice s)
+      override {
+    const int end = position + static_cast<int>(keep.size());
+    Storage staged = storage_;
+    staged.compact(
+        position, keep, end == 0 ? 0 : policy_->required_history_begin(end), s);
+    storage_ = std::move(staged);
+  }
 
   std::shared_ptr<const KVAttentionPolicy> policy_;
   Storage storage_;
@@ -976,6 +1084,7 @@ class MLXSequenceCache final : public cache::Cache,
       layer.attention->clear();
     }
     cached_mask_.reset();
+    tree_masks_.reset();
     reset_forward(0);
   }
 
@@ -1010,6 +1119,101 @@ class MLXSequenceCache final : public cache::Cache,
         positions.front(), length_, q, incoming, scale);
     return attend_validated(
         l, positions.front(), q, incoming, update, scale, s);
+  }
+
+  // One layer of a token-tree step appended at length(). parents[i] is token
+  // i's parent within the step, or -1 for a root. A token sits one position
+  // past its parent and sees its history window and its in-step ancestors,
+  // never its siblings. K/V are stored densely in step order until
+  // retain_tree moves the kept tokens, strictly increasing step indices, to
+  // follow the history and drops the rest. One attend per layer and step: a
+  // KV-shared layer cannot re-serve its donor's tree step.
+  Tensor attend_tree(
+      int layer,
+      const std::vector<int32_t>& parents,
+      const Tensor& q,
+      const Tensor& k,
+      const Tensor& v,
+      float scale,
+      StreamOrDevice s) {
+    using sequence::detail::require;
+    const size_t l = checked_layer(layer);
+    require(
+        k.ndim() > 2 && !parents.empty() &&
+            parents.size() == static_cast<size_t>(k.shape(2)),
+        "sequence: expected one parent per incoming K/V token");
+    for (size_t i = 0; i < parents.size(); ++i) {
+      require(
+          parents[i] >= -1 && parents[i] < static_cast<int32_t>(i),
+          "sequence: a tree parent must precede its child");
+    }
+    require(
+        layers_[l].attention->tree_window().has_value(),
+        "sequence: tree steps are unsupported");
+    const sequence::KV incoming{k, v};
+    const auto update =
+        layers_[l].attention->validate(length_, length_, q, incoming, scale);
+    require(!update.overwrite, "sequence: a tree step must append");
+    const Tensor mask = tree_mask(l, length_, parents, s);
+    return attend_validated(l, length_, q, incoming, update, scale, s, &mask);
+  }
+
+  // Drops what an unfinished append-only (tree) forward already wrote, back
+  // to length().
+  bool abandon_forward() {
+    if (!pending_end_) {
+      return true;
+    }
+    for (const auto& layer : layers_) {
+      if (layer.visited && !layer.attention->can_rewind(length_)) {
+        return false;
+      }
+    }
+    for (auto& layer : layers_) {
+      if (layer.visited) {
+        layer.attention->rewind(length_);
+      }
+    }
+    tree_masks_.reset();
+    reset_forward(length_);
+    return true;
+  }
+
+  bool can_retain_tree(int position, const std::vector<int>& keep) const {
+    if (pending_end_ || position < 0 || position > length_ ||
+        !can_rewind(position) ||
+        !can_rewind(position + static_cast<int>(keep.size()))) {
+      return false;
+    }
+    for (size_t i = 0; i < keep.size(); ++i) {
+      if (keep[i] < 0 || keep[i] >= length_ - position ||
+          (i > 0 && keep[i] <= keep[i - 1])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool retain_tree(
+      int position,
+      const std::vector<int>& keep,
+      StreamOrDevice s = {}) {
+    if (!can_retain_tree(position, keep)) {
+      return false;
+    }
+    // Staged copies, so a failure leaves every layer as it was.
+    std::vector<std::unique_ptr<sequence::AttentionLayer>> staged;
+    staged.reserve(layers_.size());
+    for (const auto& layer : layers_) {
+      staged.push_back(layer.attention->clone(length_));
+      staged.back()->retain_tree(position, keep, s);
+    }
+    for (size_t l = 0; l < layers_.size(); ++l) {
+      layers_[l].attention = std::move(staged[l]);
+    }
+    tree_masks_.reset();
+    reset_forward(position + static_cast<int>(keep.size()));
+    return true;
   }
 
  protected:
@@ -1048,6 +1252,59 @@ class MLXSequenceCache final : public cache::Cache,
     }
   }
 
+  // Visibility for one tree step and window, shared by every layer using it:
+  // a history column test on the device, then the [T, T] ancestor block.
+  Tensor tree_mask(
+      size_t l,
+      int position,
+      const std::vector<int32_t>& parents,
+      StreamOrDevice s) {
+    using namespace ::mlx::core;
+    const Stream stream = to_stream(s);
+    const int window = *layers_[l].attention->tree_window();
+    const int begin = layers_[l].attention->tree_history_begin(position);
+    if (!tree_masks_ || tree_masks_->position != position ||
+        tree_masks_->parents != parents) {
+      tree_masks_ = TreeMasks{position, parents, {}};
+    }
+    for (const auto& entry : tree_masks_->masks) {
+      if (entry.window == window && entry.begin == begin &&
+          entry.stream == stream) {
+        return entry.mask;
+      }
+    }
+    const int T = static_cast<int>(parents.size());
+    const int history = position - begin;
+    std::vector<int> depth(T, 0);
+    std::vector<int32_t> first(T, 0);
+    std::vector<uint8_t> ancestors(static_cast<size_t>(T) * T, 0);
+    for (int i = 0; i < T; ++i) {
+      depth[i] = parents[i] < 0 ? 0 : depth[parents[i]] + 1;
+      // Window rule by tree position: key >= position + depth - window + 1.
+      const int oldest = window ? position + depth[i] - window + 1 : begin;
+      first[i] = std::max(0, oldest - begin);
+      for (int a = i; a >= 0; a = parents[a]) {
+        ancestors[static_cast<size_t>(i) * T + a] =
+            position + depth[a] >= oldest;
+      }
+    }
+    Tensor mask = array(ancestors.data(), Shape{T, T}, bool_);
+    if (history > 0) {
+      check_allocation_bounded({T, history + T}, bool_, "tree mask");
+      mask = concatenate(
+          {greater_equal(
+               reshape(arange(history, int32, stream), {1, history}, stream),
+               reshape(array(first.data(), Shape{T}, int32), {T, 1}, stream),
+               stream),
+           mask},
+          1,
+          stream);
+    }
+    tree_masks_->masks.push_back(
+        {window, begin, stream, reshape(mask, {1, 1, T, history + T}, stream)});
+    return tree_masks_->masks.back().mask;
+  }
+
   Tensor attend_validated(
       size_t l,
       int position,
@@ -1055,7 +1312,8 @@ class MLXSequenceCache final : public cache::Cache,
       const sequence::KV& incoming,
       const sequence::AttentionLayer::UpdateInfo& update,
       float scale,
-      StreamOrDevice s) {
+      StreamOrDevice s,
+      const Tensor* tree_mask = nullptr) {
     using sequence::detail::require;
     auto& layer = layers_[l];
     require(
@@ -1070,8 +1328,11 @@ class MLXSequenceCache final : public cache::Cache,
           !pending_end_ || *pending_end_ == update.end,
           "sequence: unequal persistent ends");
     }
-    Tensor output = layer.attention->update_and_attend(
-        position, q, incoming, scale, update, s, cached_mask_);
+    Tensor output = tree_mask
+        ? layer.attention->update_and_attend_tree(
+              position, q, incoming, scale, update, *tree_mask, s)
+        : layer.attention->update_and_attend(
+              position, q, incoming, scale, update, s, cached_mask_);
     if (!update.overwrite) {
       pending_end_ = update.end;
       layer.visited = true;
@@ -1089,9 +1350,21 @@ class MLXSequenceCache final : public cache::Cache,
     return static_cast<size_t>(layer);
   }
 
+  struct TreeMasks {
+    struct Entry {
+      int window, begin;
+      ::mlx::core::Stream stream;
+      Tensor mask;
+    };
+    int position;
+    std::vector<int32_t> parents;
+    std::vector<Entry> masks;
+  };
+
   int capacity_;
   std::vector<sequence::detail::LayerEntry> layers_;
   std::optional<sequence::detail::CachedMask> cached_mask_;
+  std::optional<TreeMasks> tree_masks_;
   size_t visited_count_ = 0;
   int length_ = 0;
   std::optional<int> pending_end_;

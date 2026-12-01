@@ -335,6 +335,9 @@ chains in the same rounds;
 `--dflash-serial-only` or `--dflash-tree-budget 0` runs the export with Serial
 DFlash2's methods and steps. See
 [PairTree DFlash2](BATCHING_SERVING.md#pairtree-dflash2-on-cuda).
+On MLX, a `--backend mlx --dflash2-pairtree` export runs PairTree DFlash2
+the same way, with B = 15 by default; see
+[PairTree DFlash2 on MLX](BATCHING_SERVING.md#pairtree-dflash2-on-mlx).
 
 Choose concurrency and prefix-cache limits to fit available memory. Prefix
 snapshots are disabled by default; omit `--prefix-cache-entries` to disable them.

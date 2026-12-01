@@ -36,8 +36,26 @@ Input-sensitive continuations check shared-payload slices against target-only de
 A vendored stateless official reference separately checks DFlash2 model semantics,
 including sliding-window boundaries. Native sampling checks target-only,
 original DFlash, and DFlash2 at temperature 0.8 with top-k/top-p filtering;
-a separate temperature control detects ignored settings. The MLX CI job runs
-these fixtures; backend cache and primitive suites cover window semantics and TF32.
+a separate temperature control detects ignored settings. Fixtures exported with
+the PairTree DFlash2 outputs check tree verification at budgets 1 to 31 against
+target-only greedy decoding, the one-node acceptance bound, multi-node
+acceptance, greedy trees beside a sampled session, and Serial DFlash2's
+sampling distribution for sampled sessions. Serial-only on the random,
+always-accepting and quantized fixtures must match Serial DFlash2 on their
+plain twins bit for bit, at 1, 4 and 16 sessions (with 4 and 16, also sampled
+sessions, a replaced session and second turns): tokens and, after every
+execution, each session's target position and pending target hidden rows; it
+never loads `draft_forward_pairtree`. PairTree mode drafts with that method
+alone. On the same script, through the replaced session and the second turns,
+it must verify trees, and every token a greedy session emits must be the
+target-only greedy token after the tokens before it. With only sampled
+sessions it matches Serial DFlash2 the same way, and in one turn of mixed
+greedy and sampled sessions, whose tree rounds verify the sampled sessions'
+Serial DFlash2 chains, every session emits Serial DFlash2's tokens. So does it
+on a fixture whose candidate tables the tree builder refuses, and a fixture
+with an invalid `draft_forward_pairtree` runs Serial DFlash2 by default. The
+MLX CI job runs these fixtures; backend cache and primitive suites cover window
+semantics and TF32.
 
 ## CUDA off-graph batching
 
