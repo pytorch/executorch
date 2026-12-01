@@ -56,9 +56,14 @@ inline constexpr char kMaxCellsMethod[] = "get_offgraph_kv_max_cells";
 // Published instead of the cell count by a program whose KV cache keeps a
 // private history per sequence.
 inline constexpr char kMaxSeqsMethod[] = "get_offgraph_kv_max_seqs";
-// Optional: the fewest tokens and selected rows forward_others was exported
-// for. Narrower steps and selectors are padded up to it. Defaults to 1.
+// Optional: the fewest selected rows forward_others was exported for. Its
+// selector is padded up to it. Defaults to 1.
 inline constexpr char kMinSelectedRowsMethod[] = "get_min_prefill_chunk";
+// Optional: the fewest tokens forward_others was exported for; narrower slices
+// pad up to it. max_static_method_tokens may leave out static methods only
+// when the program publishes it.
+inline constexpr char kDynamicMinTokensMethod[] =
+    "get_forward_others_min_tokens";
 // Optional device samplers (extension/llm/batching/sampler.py). With them the
 // forward methods may return device-resident logits: kSampleMethod takes
 // (logits [R, V], params [R, 4] float32) and kArgmaxMethod (logits [R, V]),
@@ -79,16 +84,19 @@ struct CudaExecutorOptions {
   // Capture every static method into a CUDA graph. forward_others stays
   // eager: its width varies.
   bool cuda_graph_for_static_methods = true;
+  // False keeps the off-graph KV storage growing by copying.
+  bool kv_in_place_growth = true;
+  // Run every forward in initialize(), so the first request pays no warmup or
+  // capture; false leaves that to serving.
+  bool prewarm = true;
   // Other static methods of the program to capture, e.g. a model adapter's.
   std::vector<std::string> additional_cuda_graph_methods;
   // Static methods wider than this many tokens are left out, neither loaded
   // nor captured, and the steps they would serve run through forward_others,
   // so a padded static method and the dynamic one can be compared at one
-  // batch size. The program must export a forward_others that takes every
-  // width above the widest static method left; narrower steps pad to
-  // kMinSelectedRowsMethod tokens. That bound is not published, so an older
-  // artifact whose forward_others starts at its widest static method is not
-  // rejected and may compute wrong steps. Negative keeps every static method.
+  // batch size. create() refuses a value that leaves out static methods
+  // unless the program publishes kDynamicMinTokensMethod; narrower steps pad
+  // up to it. Negative keeps every static method.
   int max_static_method_tokens = -1;
 };
 
@@ -100,7 +108,7 @@ struct CudaExecutorConfig {
   int max_sessions = 1;
   // Zero divides the available cell pool across sessions, capped by context.
   int max_session_tokens = 0;
-  // Overridden by a program that publishes kOffGraphKVDtypeMethod.
+  // Overridden by a program that publishes llm::kOffGraphKVDtype.
   int kv_dtype = static_cast<int>(::executorch::aten::ScalarType::BFloat16);
   int initial_capacity = -1;
   CudaExecutorOptions options;
@@ -172,9 +180,11 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   // `max_sessions` counts every resident session, clones included, and each
   // reserves `max_session_tokens` cells; together they must fit the program's
   // max_cells. `kv_dtype` is the ET ScalarType K/V is stored in, unless the
-  // program publishes kOffGraphKVDtypeMethod. The pools start at
-  // `initial_capacity` (a negative one takes the cache's default) and grow on
-  // demand; a capacity holding every session's budget never grows.
+  // program publishes llm::kOffGraphKVDtype. The pools start at
+  // `initial_capacity`: tokens per sequence in the sequence layout, cells
+  // beside the padding scratch row in the cell layout; a negative one takes
+  // the cache's default. They grow on demand; a capacity holding every
+  // session's budget never grows.
   static ::executorch::runtime::Result<std::unique_ptr<CudaExecutor>> create(
       std::unique_ptr<::executorch::extension::Module> module,
       int max_sessions,
@@ -341,8 +351,10 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   // separate generators, so every forward must agree.
   std::optional<bool> device_logits_;
   bool capture_static_methods_ = true;
+  // Tokens of one prewarm scratch sequence, and of the widest prewarm step.
+  int prewarm_seq_tokens_ = 1;
   int prewarm_tokens_ = 0;
-  bool prewarmed_ = false;
+  bool prewarm_pending_ = true;
   bool initialized_ = false;
   bool raw_executing_ = false;
 };
