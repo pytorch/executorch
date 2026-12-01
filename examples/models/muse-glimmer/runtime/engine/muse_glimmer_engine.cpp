@@ -528,11 +528,14 @@ Result<OffGraphKVPlan> read_offgraph_kv_plan(
         kMaxCacheInt);
   }
 
+  ET_ASSIGN_OR_RETURN(
+      kv_dtype,
+      ::executorch::extension::llm::read_offgraph_kv_dtype(
+          module, static_cast<int>(executorch::aten::ScalarType::BFloat16)));
   OffGraphKVPlan plan;
   plan.geometry = std::move(geometry);
   plan.config.capacity = static_cast<int>(capacity_it->second);
-  plan.config.kv_dtype =
-      static_cast<int>(executorch::aten::ScalarType::BFloat16);
+  plan.config.kv_dtype = kv_dtype;
   plan.config.initial_capacity = static_cast<int>(initial_capacity);
   plan.config.max_write = static_cast<int>(chunk_it->second);
   ET_CHECK_OR_RETURN_ERROR(

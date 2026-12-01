@@ -33,6 +33,7 @@ N_CACHES_METHOD = "get_n_caches"
 KV_HEADS_METHOD = "get_kv_heads"
 HEAD_DIMS_METHOD = "get_head_dims"
 WINDOWS_METHOD = "get_windows"
+OFFGRAPH_KV_DTYPE_METHOD = "get_offgraph_kv_dtype"
 
 # Serialized logits-to-keep modes. Keep in sync with LogitsToKeepMode in
 # extension/llm/runner/model_metadata.h.
@@ -75,6 +76,19 @@ def write_activation_dtype(activation_dtype: str) -> dict[str, int]:
         return {ACTIVATION_DTYPE_METHOD: int(table[activation_dtype])}
     except KeyError as error:
         raise ValueError(f"Unsupported activation dtype: {activation_dtype}") from error
+
+
+def write_offgraph_kv_dtype(kv_dtype: str) -> dict[str, int]:
+    """Off-graph KV storage name -> get_offgraph_kv_dtype; BF16 publishes nothing.
+
+    NVFP4 rows are packed E2M1 code pairs, published as ScalarType::Bits4x2
+    (20), which exir's ScalarType does not list.
+    """
+    if kv_dtype == "bf16":
+        return {}
+    if kv_dtype == "nvfp4":
+        return {OFFGRAPH_KV_DTYPE_METHOD: 20}
+    raise ValueError(f"Unsupported off-graph KV dtype: {kv_dtype}")
 
 
 def write_logits_to_keep_mode(logits_to_keep: str) -> dict[str, int]:

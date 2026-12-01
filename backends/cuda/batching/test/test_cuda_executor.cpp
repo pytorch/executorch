@@ -596,7 +596,7 @@ TEST_P(CudaExecutorTest, ConfigRefusesOvercommitAndLegacyZeroBudget) {
 INSTANTIATE_TEST_SUITE_P(
     Toy,
     CudaExecutorTest,
-    ::testing::Values("dense", "sparse", "device_sampling"));
+    ::testing::Values("dense", "sparse", "device_sampling", "nvfp4"));
 
 INSTANTIATE_TEST_SUITE_P(
     Toy,

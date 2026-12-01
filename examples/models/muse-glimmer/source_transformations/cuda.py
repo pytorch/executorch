@@ -711,11 +711,14 @@ def _offgraph_attention_forward(
     return self.o_proj(y.reshape(B, T, -1))
 
 
-def enable_offgraph_kv_cache(model: nn.Module, max_write: int) -> str:
+def enable_offgraph_kv_cache(
+    model: nn.Module, max_write: int, kv_dtype: str = "bf16"
+) -> str:
     """Replace graph-owned caches and return the CUDA lowering manifest.
 
     ``max_write`` is the largest number of tokens one forward writes, which is
-    what a ring layer sizes its slots from.
+    what a ring layer sizes its slots from; ``kv_dtype`` is the storage
+    (``KV_DTYPES`` in ``backends/cuda/passes/lower_offgraph_kv.py``).
     """
     layers = []
     for layer in model.layers:
@@ -737,6 +740,7 @@ def enable_offgraph_kv_cache(model: nn.Module, max_write: int) -> str:
             "version": 1,
             "maximum_capacity": model.config.max_seq_len,
             "max_write": max_write,
+            "kv_dtype": kv_dtype,
             "layers": layers,
         },
         sort_keys=True,
