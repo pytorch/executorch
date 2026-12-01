@@ -155,6 +155,12 @@ class Program final {
    *     during initialization.
    *
    * @returns The loaded method on success, or an error on failure.
+   * @retval Error::NotFound Something the method needs is missing. For
+   *     example, the runtime loads a tensor of the method from outside the
+   *     PTE file and `named_data_map` is null, or a backend that the method
+   *     uses is not registered or not available. When `named_data_map` lacks
+   *     a tensor, its own error comes through, which is NotFound for
+   *     FlatTensorDataMap.
    */
   Result<Method> load_method(
       const char* method_name,
