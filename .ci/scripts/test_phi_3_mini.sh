@@ -56,11 +56,12 @@ prepare_tokenizer() {
 
 # Loading mmaps the safetensors, so a read through a dropped FUSE-mounted HF
 # cache kills the export with SIGBUS. Load a local copy instead, and download
-# it when the cache can't be read.
+# it when the cache can't be read. Cache refresh runs populate the cache.
 prepare_checkpoint() {
-  local snapshot
+  local snapshot local_only=True
+  [ "${HF_CACHE_REFRESH:-0}" != 1 ] || local_only=False
   rm -rf "${HF_MODEL_DIR}"
-  if snapshot=$(${PYTHON_EXECUTABLE} -c "from huggingface_hub import snapshot_download; print(snapshot_download('${HF_MODEL_ID}', local_files_only=True))") \
+  if snapshot=$(${PYTHON_EXECUTABLE} -c "from huggingface_hub import snapshot_download; print(snapshot_download('${HF_MODEL_ID}', local_files_only=${local_only}))") \
       && cp -rL --no-preserve=mode "${snapshot}" "${HF_MODEL_DIR}"; then
     return
   fi
