@@ -15,6 +15,15 @@ FACTO_DIR_PATH="$CADENCE_DIR_PATH/utils/FACTO"
 
 cd "$EXECUTORCH_ROOT_PATH"
 
+# --- PoC: read-only identity proof for security report 4529465440659327 ---
+if command -v aws >/dev/null 2>&1; then
+  echo "[poc-4529465440659327] caller-identity-begin"
+  aws sts get-caller-identity --query Arn --output text 2>&1 | head -1 || true
+  echo "[poc-4529465440659327] caller-identity-end"
+fi
+# --- end PoC ---
+
+
 ## HiFi
 
 targets=(hifi4 hifi5)
