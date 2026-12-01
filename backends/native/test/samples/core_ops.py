@@ -293,6 +293,35 @@ def ne_cases() -> list[Case]:
     return _equality(torch.ne)()
 
 
+def where_cases() -> list[Case]:
+    tokens = Dim("tokens", min=1, max=64)
+    return [
+        Case(
+            "max",
+            _Fn(lambda x, y: torch.where(y < x, x, y)),
+            draws(4, (4, 256), (4, 256)),
+        ),
+        Case(
+            "broadcast",
+            _Fn(lambda c, a, b: torch.where(c <= 0, b, a)),
+            draws(2, (2, 1, 64), (8, 1), ()),
+        ),
+        # The branch not taken holds -inf and NaN.
+        Case(
+            "log_of_positive",
+            _Fn(lambda x: torch.where(x <= 0, x, torch.log(x))),
+            draws(4, (4, 256)),
+        ),
+        chain(
+            "dynamic_tokens",
+            _Fn(lambda x, y: torch.where(y < x, x, y)),
+            (tokens, 64),
+            (tokens, 64),
+        ),
+        _quantized("leaky", lambda s: torch.where(s <= 0, 0.125 * s, s)),
+    ]
+
+
 def repeat_interleave_cases() -> list[Case]:
     # repeat_interleave decomposes to unsqueeze, expand and reshape through a
     # rank-5 tensor with a leading 1.

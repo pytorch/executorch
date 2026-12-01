@@ -2573,6 +2573,100 @@ class GgmlOpsTest(unittest.TestCase):
                 with self.subTest(op=name, dtype=dtype):
                     self._check(Lambda(fn), (x.to(dtype),), atol=0, rtol=0)
 
+    def test_where(self):
+        cases = {
+            "same shapes": (
+                lambda x, y: torch.where(y < x, x, y),
+                (torch.randn(2, 3, 4), torch.randn(2, 3, 4)),
+            ),
+            "broadcast": (
+                lambda c, a, b: torch.where(c <= 0, b, a),
+                (torch.randn(2, 1, 4), torch.randn(3, 1), torch.randn(())),
+            ),
+            "int64": (
+                lambda x, i, j: torch.where(x <= 0, j, i),
+                (
+                    torch.randn(2, 3),
+                    torch.arange(6).reshape(2, 3),
+                    torch.arange(6).reshape(2, 3) * 2,
+                ),
+            ),
+        }
+        for name, (fn, inputs) in cases.items():
+            with self.subTest(case=name):
+                self._check(Lambda(fn), inputs)
+
+    def test_where_drops_infinities_of_the_branch_not_taken(self):
+        inf, nan = float("inf"), float("nan")
+        self._check(
+            Lambda(lambda c, a, b: torch.where(c <= 0, b, a)),
+            (
+                torch.tensor([1.0, -1.0, 1.0, -1.0, 1.0]),
+                torch.tensor([1.0, inf, 3.0, nan, -inf]),
+                torch.tensor([inf, 5.0, nan, 6.0, 7.0]),
+            ),
+        )
+
+    def test_where_uses_the_current_bool_input_on_replay(self):
+        mask = torch.tensor([[0], [255]], dtype=torch.uint8).view(torch.bool)
+        a = torch.tensor([1.0, 2.0, 3.0])
+        b = torch.tensor(-1.0)
+        self._check_steps(Lambda(torch.where), [(mask, a, b), (~mask, a, b)])
+
+    def test_where_with_constant_and_computed_integer_candidates(self):
+        class SelectIds(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("fallback", torch.tensor(0, dtype=torch.int32))
+
+            def forward(self, mask, ids):
+                return torch.where(mask, ids + 1, self.fallback)
+
+        mask = torch.tensor([False, True])
+        self._check(SelectIds(), (mask, torch.tensor([4, 5], dtype=torch.int32)))
+        with self.assertRaisesRegex(AssertionError, r"2\^24"):
+            self._check(
+                SelectIds(), (mask, torch.tensor([0, 1 << 24], dtype=torch.int32))
+            )
+
+    def test_nested_integer_where(self):
+        model = Lambda(
+            lambda x, i, j, k: torch.where(x <= 1, torch.where(x < 0, i, j), k)
+        )
+        x = torch.tensor([-1.0, 0.0, 2.0])
+        i = torch.tensor([4, 5, 6])
+        self._check(model, (x, i, i + 10, i + 20))
+        with self.assertRaisesRegex(AssertionError, r"2\^24"):
+            self._check(model, (x, i + (1 << 24), i + 10, i + 20))
+
+    def test_where_promotes_a_bool_candidate_to_integer(self):
+        self._check(
+            Lambda(lambda mask, a, b, ids: torch.where(mask, a + b, ids)),
+            (
+                torch.tensor([True, True, False]),
+                torch.tensor([True, False, True]),
+                torch.tensor([True, False, False]),
+                torch.tensor([7, 8, 9]),
+            ),
+        )
+
+    def test_where_of_integers_checks_that_f32_holds_them(self):
+        def where(c, a, b):
+            return torch.where(c <= 0, b, a)
+
+        c = torch.tensor([[1.0, -1.0]])
+        self._check(Lambda(where), (c, torch.tensor([[5, 6]]), torch.tensor([[7, 8]])))
+        with self.assertRaisesRegex(AssertionError, r"2\^24"):
+            self._check(
+                Lambda(where),
+                (c, torch.tensor([[16777217, 6]]), torch.tensor([[7, 8]])),
+            )
+        with self.assertRaisesRegex(AssertionError, "must be an integer"):
+            self._check(
+                Lambda(lambda c, i: torch.where(c <= 0, i * 2, i)),
+                (c, torch.tensor([[5, 6]])),
+            )
+
     def test_empty_tensors_are_refused(self):
         # Eager splits an empty dim into one empty piece.
         cases = {

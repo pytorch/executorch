@@ -1139,4 +1139,82 @@ void GraphBuilder::lower_softplus(const Node& node) {
           input.sizes});
 }
 
+// `ref` in F32, repeated to `sizes` if it broadcasts, contiguous.
+ggml_tensor* GraphBuilder::broadcast_f32(
+    const TensorRef& ref,
+    const std::vector<int64_t>& sizes) {
+  ggml_context* ctx = instance_.context.get();
+  ggml_tensor* t = as_f32(ref.tensor);
+  if (reversed_extents(ref.sizes) != reversed_extents(sizes)) {
+    t = ggml_repeat(ctx, t, new_tensor(ctx, GGML_TYPE_F32, sizes));
+  }
+  return contiguous(t);
+}
+
+void GraphBuilder::lower_where(const Node& node) {
+  const ValueId condition_id = tensor_arg_id(node, "condition", 0);
+  if (method_.graph.value(condition_id).tensor_meta().dtype !=
+      ScalarType::Bool) {
+    throw std::runtime_error("ggml: where's condition must be a bool tensor");
+  }
+  const TensorRef condition = tensor(condition_id);
+  const ValueId output = output_ids(node).at(0);
+  const bool integer_output =
+      is_integer(method_.graph.value(output).tensor_meta().dtype);
+  ggml_context* ctx = instance_.context.get();
+  const auto candidate = [&](const char* name, size_t index) {
+    const ValueId id = tensor_arg_id(node, name, index);
+    TensorRef ref = tensor(id);
+    const ScalarType dtype = method_.graph.value(id).tensor_meta().dtype;
+    if (dtype == ScalarType::Bool) {
+      ref.tensor =
+          ggml_step(ctx, ggml_abs(ctx, contiguous(as_f32(ref.tensor))));
+    } else if (integer_output) {
+      if (!is_integer(dtype)) {
+        throw std::runtime_error(
+            "ggml: floating where candidate for integer output");
+      }
+      require_exact_integers(
+          id, std::string("where's ") + name, /*defer_to_host=*/true);
+    }
+    return ref;
+  };
+  const TensorRef self = candidate("self", 1);
+  const TensorRef other = candidate("other", 2);
+  const std::vector<int64_t> sizes = broadcast_shape(
+      broadcast_shape(condition.sizes, self.sizes), other.sizes);
+  const auto count = static_cast<int64_t>(checked_numel(sizes));
+  if (count == 0) {
+    throw std::runtime_error(
+        "ggml: tensors without elements are not supported");
+  }
+  ggml_tensor* self_values = broadcast_f32(self, sizes);
+  ggml_tensor* other_rows =
+      ggml_reshape_3d(ctx, broadcast_f32(other, sizes), 1, 1, count);
+  ggml_tensor* truth =
+      ggml_step(ctx, ggml_abs(ctx, broadcast_f32(condition, sizes)));
+  ggml_tensor* picks =
+      ggml_cast(ctx, ggml_reshape_2d(ctx, truth, 1, count), GGML_TYPE_I32);
+  ggml_tensor* result;
+  if (gpu_ && count <= std::numeric_limits<int>::max() / 2) {
+    // CUDA and HIP scatter one element per thread. False entries overwrite
+    // self in the first plane and true entries write to the scratch plane.
+    // The pad kernel indexes both planes in signed 32-bit arithmetic.
+    ggml_tensor* planes =
+        ggml_pad(ctx, ggml_reshape_1d(ctx, self_values, count), 0, 1, 0, 0);
+    ggml_tensor* rows =
+        ggml_view_3d(ctx, planes, 1, 2, count, planes->nb[1], planes->nb[0], 0);
+    result = ggml_view_1d(
+        ctx, ggml_set_rows(ctx, rows, other_rows, picks), count, 0);
+  } else {
+    ggml_tensor* candidates = ggml_concat(
+        ctx,
+        other_rows,
+        ggml_reshape_3d(ctx, self_values, 1, 1, count),
+        /*dim=*/1);
+    result = ggml_get_rows(ctx, candidates, picks);
+  }
+  set_as_output_type(output, TensorRef{reshape(ctx, result, sizes), sizes});
+}
+
 } // namespace ptn::ggml_detail
