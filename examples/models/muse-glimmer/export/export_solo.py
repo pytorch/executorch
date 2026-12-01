@@ -384,6 +384,7 @@ def batched_sequence_manifest(
     max_seqs: int,
     causal: bool = True,
     context_window: bool = False,
+    symmetric_window: bool = False,
 ) -> str:
     """The batched-sequence lowering manifest: one column per sequence."""
     from executorch.backends.cuda.passes.lower_offgraph_kv import (
@@ -397,6 +398,8 @@ def batched_sequence_manifest(
     manifest["causal"] = causal
     if context_window:
         manifest["context_window"] = True
+    if symmetric_window:
+        manifest["symmetric_window"] = True
     return json.dumps(manifest, sort_keys=True, separators=(",", ":"))
 
 
@@ -489,9 +492,7 @@ def export_cuda_batching(  # noqa: C901
     from executorch.backends.cuda.cuda_backend import CudaBackend
     from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
     from executorch.backends.cuda.passes.lower_offgraph_kv import (
-        NVFP4_KV_DTYPE,
         OFFGRAPH_KV_COMPILE_SPEC,
-        OFFGRAPH_KV_DTYPE_METHOD,
         OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC,
     )
     from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
@@ -511,6 +512,7 @@ def export_cuda_batching(  # noqa: C901
     from executorch.extension.llm.export.model_metadata import (
         write_logits_to_keep_mode,
         write_max_context_len,
+        write_offgraph_kv_dtype,
     )
     from torch.export import Dim, export
 
@@ -583,13 +585,7 @@ def export_cuda_batching(  # noqa: C901
         print(
             f"[muse_glimmer cuda batching] NVFP4 gate/up epilogues: {nvfp4_epilogues}"
         )
-    single_manifest = enable_offgraph_kv_cache(model, max_step_tokens)
-    if nvfp4_kv:
-        single_manifest = json.dumps(
-            dict(json.loads(single_manifest), kv_dtype="nvfp4"),
-            sort_keys=True,
-            separators=(",", ":"),
-        )
+    single_manifest = enable_offgraph_kv_cache(model, max_step_tokens, kv_cache_dtype)
     manifest = (
         batched_sequence_manifest(single_manifest, max_kv_seqs)
         if sequence_layout
@@ -752,8 +748,7 @@ def export_cuda_batching(  # noqa: C901
         constant_methods[MAX_KV_SEQS_METHOD] = max_kv_seqs
     else:
         constant_methods[MAX_CELLS_METHOD] = max_cells
-    if nvfp4_kv:
-        constant_methods[OFFGRAPH_KV_DTYPE_METHOD] = NVFP4_KV_DTYPE
+    constant_methods.update(write_offgraph_kv_dtype(kv_cache_dtype))
     if "draft_forward" in programs:
         constant_methods.update(draft_metadata)
 

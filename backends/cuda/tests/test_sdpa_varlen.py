@@ -7,17 +7,35 @@
 import itertools
 import re
 import unittest
+from unittest import mock
+
+import executorch.backends.cuda.triton.kernels.sdpa_varlen as sdpa_varlen_module
 
 import torch
 import torch.nn.functional as F
-
-from executorch.backends.cuda.tests.nvfp4_test_utils import sweep
-from executorch.backends.cuda.triton.kernels.sdpa_varlen import sdpa_varlen
+from executorch.backends.cuda.tests.nvfp4_test_utils import EXHAUSTIVE
+from executorch.backends.cuda.triton.kernels.sdpa_varlen import (
+    _DECODE_MAX_QUERY,
+    sdpa_varlen,
+)
+from executorch.examples.models.muse_glimmer.model.dflash_model import (
+    build_dflash_swa_mask,
+)
 from torch._inductor.utils import run_and_get_code
 
 
 def _reference(
-    q, k_store, v_store, segments, scale, causal, window, ring, context_window=False
+    q,
+    k_store,
+    v_store,
+    segments,
+    scale,
+    causal,
+    window,
+    ring,
+    context_window=False,
+    rows_available=-1,
+    symmetric=False,
 ):
     """Per-segment attention over logical positions, in float32."""
     _, hq, t_total, d = q.shape
@@ -29,6 +47,8 @@ def _reference(
         positions = torch.arange(kv_end, device=q.device)
         rows = positions % ring if ring else positions
         keep = positions > kv_end - 1 - ring if ring else positions >= 0
+        if rows_available >= 0:
+            keep &= rows < rows_available
         k = k_store[rows, col].float()  # [kv, H, D]
         v = v_store[rows, col].float()
         k = k.repeat_interleave(hq // hkv, dim=1).transpose(0, 1)
@@ -43,17 +63,15 @@ def _reference(
             visible &= positions[None, :] >= kv_end - q_len - window
         elif window:
             visible &= positions[None, :] > query_pos[:, None] - window
+            if symmetric:
+                visible &= positions[None, :] < query_pos[:, None] + window
         scores = scores.masked_fill(~visible, float("-inf"))
         out[0, :, q_start : q_start + q_len] = torch.softmax(scores, -1) @ v
     return out
 
 
 def _dflash_reference(q, k_store, v_store, segments, scale, window, ring):
-    """Use the original drafter's context-ring + whole-block mask."""
-    from executorch.examples.models.muse_glimmer.model.dflash_model import (
-        build_dflash_swa_mask,
-    )
-
+    """Use the drafter's per-query mask over retained context and draft K/V."""
     out = torch.zeros_like(q, dtype=torch.float32)
     groups = q.shape[1] // k_store.shape[2]
     for start, block, col, end in segments:
@@ -79,7 +97,9 @@ def _dflash_reference(q, k_store, v_store, segments, scale, window, ring):
     return out
 
 
-def _dflash_inputs(contexts, block, window, ring, *, hq=8, hkv=2, d=64):
+def _dflash_inputs(
+    contexts, block, window, ring, *, hq=8, hkv=2, d=64, visible_values=False
+):
     rows = ring or max(contexts) + block
     q = torch.zeros(
         1, hq, len(contexts) * block, d, device="cuda", dtype=torch.bfloat16
@@ -95,14 +115,57 @@ def _dflash_inputs(contexts, block, window, ring, *, hq=8, hkv=2, d=64):
         # per-query windows omit this key from every draft block query.
         k[row, col, :, 0] = 100
         v[row, col] = 1
+        if visible_values:
+            values = (
+                2 * (col + 1)
+                + context / window
+                + torch.arange(hkv, device=q.device)[:, None]
+                + torch.arange(d, device=q.device)[None, :] / d
+            )
+            # The first key is visible only to query zero; the draft key stays
+            # visible to every query. Keep the excluded boundary sentinel above.
+            for position, contribution in (
+                (context - window + 1, values + 8),
+                (context + block - 1, values),
+            ):
+                row = position % ring if ring else position
+                k[row, col, :, 0] = 96
+                v[row, col] = contribution
         segments.append((col * block, block, col, context + block))
     padded = segments + [(0, 0, 0, 0)] * (4 - len(segments))
     info = torch.tensor(padded, device="cuda", dtype=torch.int32)
     return q, k, v, info, segments
 
 
+# Past _DECODE_MAX_QUERY, so a static step takes the generic kernel.
+_GENERIC_T = _DECODE_MAX_QUERY + 16
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
 class SdpaVarlenTest(unittest.TestCase):
+    def _nonzero_dflash_reference(self, q, k, v, segments, scale, window, ring):
+        want = _dflash_reference(q, k, v, segments, scale, window, ring)
+        positions = _reference(
+            q, k, v, segments, scale, False, window, ring, symmetric=True
+        )
+        torch.testing.assert_close(want, positions, atol=1e-5, rtol=1e-5)
+        self.assertTrue(torch.isfinite(want).all())
+        self.assertGreater(want.abs().min().item(), 0.5)
+        groups = q.shape[1] // k.shape[2]
+        for start, block, _, _ in segments:
+            self.assertGreater(
+                (want[:, :, start] - want[:, :, start + 1]).abs().min().item(), 1
+            )
+            first_group = want[:, 0, start : start + block]
+            next_group = want[:, groups, start : start + block]
+            self.assertGreater((first_group - next_group).abs().min().item(), 0.5)
+        for previous, current in zip(segments, segments[1:]):
+            self.assertGreater(
+                (want[:, :, previous[0]] - want[:, :, current[0]]).abs().min().item(),
+                0.5,
+            )
+        return want
+
     def _run(
         self,
         segments,
@@ -116,6 +179,8 @@ class SdpaVarlenTest(unittest.TestCase):
         causal=True,
         window=0,
         ring=0,
+        rows_available=-1,
+        symmetric=False,
         seed=0,
     ):
         torch.manual_seed(seed)
@@ -126,8 +191,30 @@ class SdpaVarlenTest(unittest.TestCase):
         v = torch.randn(rows, cols, hkv, d, device=dev, dtype=torch.bfloat16)
         info = torch.tensor(segments, dtype=torch.int32, device=dev)
         scale = d**-0.5
-        got = sdpa_varlen(q, k, v, info, scale, causal, window, ring)
-        want = _reference(q, k, v, segments, scale, causal, window, ring)
+        got = sdpa_varlen(
+            q,
+            k,
+            v,
+            info,
+            scale,
+            causal,
+            window,
+            ring,
+            rows_available,
+            symmetric_window=symmetric,
+        )
+        want = _reference(
+            q,
+            k,
+            v,
+            segments,
+            scale,
+            causal,
+            window,
+            ring,
+            rows_available=rows_available,
+            symmetric=symmetric,
+        )
         torch.testing.assert_close(got.float(), want, atol=2e-2, rtol=2e-2)
         covered = torch.zeros(t, dtype=torch.bool)
         for s, n, _, _ in segments:
@@ -139,8 +226,7 @@ class SdpaVarlenTest(unittest.TestCase):
             self._run([(0, 1, 3, kv), (1, 1, 0, 37), (2, 1, 1, 512), (3, 1, 4, 5)])
 
     def test_long_context_decode_splits(self):
-        # 16k rows split a batch-1 decode up to 128 ways; most splits of the
-        # shorter histories are empty.
+        # A batch-1 decode splits its live history over two waves of programs.
         for kv in (1, 700, 9000, 16384):
             self._run([(0, 1, 1, kv), (1, 0, 0, 0)], t=1, rows=16384, cols=2)
         self._run(
@@ -152,15 +238,82 @@ class SdpaVarlenTest(unittest.TestCase):
             ring=600,
         )
 
+    def test_long_decodes_in_wide_and_mixed_steps(self):
+        # A long decode takes most of the step's splits, beside a prompt
+        # (by segment) or beside many short decodes (per token).
+        for window, ring in ((0, 0), (512, 600)):
+            self._run(
+                [(0, 70, 0, 70), (70, 1, 1, 16000), (71, 1, 2, 5)]
+                + [(0, 0, 0, 0)] * 125,
+                t=72,
+                rows=ring or 16384,
+                cols=3,
+                window=window,
+                ring=ring,
+            )
+        short = [(i, 1, i % 2, 50 + i) for i in range(63)]
+        self._run(short + [(63, 1, 2, 16000)], t=64, rows=16384, cols=3)
+
+    def test_rows_past_their_base_splits(self):
+        # A row longer than its base splits take is split on the device by
+        # its length: a long verify block beside short decodes (per token) and
+        # a long decode beside a prompt in a short table (by segment), both
+        # with several base splits; then, with one base split as on a GPU of
+        # few SMs, two long rows of which only one splits.
+        short = [(i, 1, i % 2, 40 + i) for i in range(60)]
+        self._run(short + [(60, 4, 2, 9000)], rows=9000, cols=3)
+        self._run(
+            [(0, 70, 0, 70), (70, 1, 1, 30000), (71, 1, 2, 5)] + [(0, 0, 0, 0)] * 13,
+            t=72,
+            rows=30000,
+            cols=3,
+        )
+        with mock.patch.object(sdpa_varlen_module, "_sm_count", return_value=4):
+            self._run(
+                short[:11] + [(11, 1, 2, 2100), (12, 1, 1, 9000)], rows=9000, cols=3
+            )
+            self._run(
+                [(0, 70, 0, 70), (70, 1, 1, 9000), (71, 1, 2, 2100), (72, 1, 2, 5)],
+                t=73,
+                rows=9000,
+                cols=3,
+            )
+
+    @unittest.skipUnless(EXHAUSTIVE, "EXECUTORCH_CUDA_EXHAUSTIVE_TESTS=1")
+    def test_storage_past_2gib(self):
+        # Row offsets past 2^31 bytes: a 513-column NVFP4 store read at 32k
+        # rows, against the same bytes in a two-column copy.
+        torch.manual_seed(13)
+        big = torch.randint(
+            0, 256, (33000, 513, 2, 72), device="cuda", dtype=torch.uint8
+        )
+        big[..., 64:] = 0x30 + big[..., 64:] % 8
+        small = big[:, 511:513].contiguous()
+        q = torch.randn(1, 4, 80, 128, device="cuda", dtype=torch.bfloat16)
+
+        def attend(store, first_col):
+            info = torch.tensor(
+                [(0, 70, first_col, 32768), (70, 1, first_col + 1, 32000)],
+                device="cuda",
+                dtype=torch.int32,
+            )
+            return sdpa_varlen(q, store, store, info, 128**-0.5)
+
+        torch.testing.assert_close(
+            attend(big, 511), attend(small, 0), atol=1e-2, rtol=1e-2
+        )
+
     def test_prefill_and_decode_mix(self):
         self._run([(0, 100, 2, 150), (100, 1, 0, 300), (101, 30, 4, 30)])
 
     def test_padding_segments_and_rows(self):
-        self._run([(0, 3, 1, 90), (0, 0, 0, 0), (3, 2, 2, 7)], t=16)
+        for t in (16, _GENERIC_T):
+            self._run([(0, 3, 1, 90), (0, 0, 0, 0), (3, 2, 2, 7)], t=t)
 
     def test_one_owner_split_across_segments(self):
         # The second segment's rows see the first's, written in the same step.
-        self._run([(0, 4, 2, 44), (4, 3, 1, 10), (7, 5, 2, 49)])
+        for t in (None, _GENERIC_T):
+            self._run([(0, 4, 2, 44), (4, 3, 1, 10), (7, 5, 2, 49)], t=t)
 
     def test_sliding_window(self):
         for window in (1, 16, 100):
@@ -168,72 +321,104 @@ class SdpaVarlenTest(unittest.TestCase):
 
     def test_ring(self):
         ring = 96
-        for kv_end in (40, 96, 97, 300):
+        for kv_end, t in itertools.product((40, 96, 97, 300), (None, _GENERIC_T)):
             self._run(
                 [(0, 8, 1, kv_end), (8, 1, 2, max(kv_end - 3, 1))],
+                t=t,
                 window=64,
                 ring=ring,
                 rows=ring,
             )
 
     def test_non_causal_draft_block(self):
-        self._run([(0, 16, 0, 80), (16, 16, 3, 16)], causal=False)
+        for t in (None, _GENERIC_T):
+            self._run([(0, 16, 0, 80), (16, 16, 3, 16)], t=t, causal=False)
 
     def test_dflash_context_window_matches_original_mask(self):
         window = 2048
-        for block, ring in itertools.product((2, 16), (0, 2175)):
-            q, k, v, info, segments = _dflash_inputs((3000, 7100), block, window, ring)
-            got = sdpa_varlen(
-                q, k, v, info, 0.125, False, window, ring, context_window=True
+        for block, ring, visible_values in itertools.product(
+            (2, 16), (0, 2175), (False, True)
+        ):
+            q, k, v, info, segments = _dflash_inputs(
+                (3000, 7100), block, window, ring, visible_values=visible_values
             )
-            want = _dflash_reference(q, k, v, segments, 0.125, window, ring)
+            got = sdpa_varlen(
+                q, k, v, info, 0.125, False, window, ring, symmetric_window=True
+            )
+            if visible_values:
+                want = self._nonzero_dflash_reference(
+                    q, k, v, segments, 0.125, window, ring
+                )
+            else:
+                want = _dflash_reference(q, k, v, segments, 0.125, window, ring)
+                self.assertTrue((want == 0).all())
             torch.testing.assert_close(got.float(), want, atol=2e-2, rtol=2e-2)
             ordinary = sdpa_varlen(q, k, v, info, 0.125, False, window, ring)
             ordinary_want = _reference(q, k, v, segments, 0.125, False, window, ring)
             torch.testing.assert_close(
                 ordinary.float(), ordinary_want, atol=2e-2, rtol=2e-2
             )
-            self.assertGreater((got.float() - ordinary.float()).abs().max().item(), 0.9)
+            shared = sdpa_varlen(
+                q, k, v, info, 0.125, False, window, ring, context_window=True
+            )
+            self.assertGreater((shared.float() - got.float()).abs().max().item(), 0.9)
 
     def test_dflash_context_window_muse_head_geometry(self):
         window = 2048
         for block in (2, 16):
             ring = window + block
             q, k, v, info, segments = _dflash_inputs(
-                (3000, 7100), block, window, ring, hq=32, hkv=8, d=128
+                (3000, 7100),
+                block,
+                window,
+                ring,
+                hq=32,
+                hkv=8,
+                d=128,
+                visible_values=True,
             )
             scale = 128**-0.5
             got = sdpa_varlen(
-                q, k, v, info, scale, False, window, ring, context_window=True
+                q, k, v, info, scale, False, window, ring, symmetric_window=True
             )
-            want = _dflash_reference(q, k, v, segments, scale, window, ring)
+            want = self._nonzero_dflash_reference(
+                q, k, v, segments, scale, window, ring
+            )
             torch.testing.assert_close(got.float(), want, atol=2e-2, rtol=2e-2)
 
     def test_dflash_context_window_graph_replay(self):
         window, ring, block = 2048, 2175, 16
-        q, k, v, info, _ = _dflash_inputs((4096, 6000), block, window, ring)
-        sdpa_varlen(q, k, v, info, 0.125, False, window, ring, context_window=True)
+        q, k, v, info, _ = _dflash_inputs(
+            (4096, 6000), block, window, ring, visible_values=True
+        )
+        sdpa_varlen(q, k, v, info, 0.125, False, window, ring, symmetric_window=True)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             out = sdpa_varlen(
-                q, k, v, info, 0.125, False, window, ring, context_window=True
+                q, k, v, info, 0.125, False, window, ring, symmetric_window=True
             )
+        previous_want = None
         for contexts in ((4096, 6000), (8192, 2500)):
             _, new_k, new_v, new_info, segments = _dflash_inputs(
-                contexts, block, window, ring
+                contexts, block, window, ring, visible_values=True
             )
             k.copy_(new_k)
             v.copy_(new_v)
             info.copy_(new_info)
             graph.replay()
-            want = _dflash_reference(q, k, v, segments, 0.125, window, ring)
+            want = self._nonzero_dflash_reference(
+                q, k, v, segments, 0.125, window, ring
+            )
+            if previous_want is not None:
+                self.assertGreater((want - previous_want).abs().min().item(), 0.5)
             torch.testing.assert_close(out.float(), want, atol=2e-2, rtol=2e-2)
+            previous_want = want.clone()
 
     def test_dynamic_dflash_context_window(self):
         window, ring, block = 2048, 2175, 16
         compiled = torch.compile(
             lambda q, k, v, info: sdpa_varlen(
-                q, k, v, info, 0.125, False, window, ring, context_window=True
+                q, k, v, info, 0.125, False, window, ring, symmetric_window=True
             ),
             fullgraph=True,
             dynamic=True,
@@ -243,18 +428,100 @@ class SdpaVarlenTest(unittest.TestCase):
         before = frames["unique_graphs"]
         for owners in (2, 3, 4):
             q, k, v, info, segments = _dflash_inputs(
-                (3000, 5000, 7000, 9000)[:owners], block, window, ring
+                (3000, 5000, 7000, 9000)[:owners],
+                block,
+                window,
+                ring,
+                visible_values=True,
             )
             got = compiled(q, k, v, info)
-            want = _dflash_reference(q, k, v, segments, 0.125, window, ring)
+            want = self._nonzero_dflash_reference(
+                q, k, v, segments, 0.125, window, ring
+            )
             torch.testing.assert_close(got.float(), want, atol=2e-2, rtol=2e-2)
         self.assertEqual(frames["unique_graphs"] - before, 1)
 
+    def test_dflash_symmetric_windows_match_position_and_model_oracles(self):
+        for window, block in itertools.product((1, 3, 8), (1, 2, 4, 16)):
+            for ring in (0, window + block - 1, 512):
+                with self.subTest(window=window, block=block, ring=ring):
+                    q, k, v, info, segments = _dflash_inputs(
+                        (0, window - 1, window + 1, 3 * window), block, window, ring
+                    )
+                    k.zero_()
+                    slots = torch.arange(k.shape[0], device=q.device)
+                    for _, _, col, end in segments:
+                        positions = (
+                            slots + ring * ((end - 1 - slots) // ring)
+                            if ring
+                            else slots
+                        )
+                        v[:, col] = positions[:, None, None] / 16
+                    got = sdpa_varlen(
+                        q, k, v, info, 0.125, False, window, ring, symmetric_window=True
+                    )
+                    want = _reference(
+                        q, k, v, segments, 0.125, False, window, ring, symmetric=True
+                    )
+                    model = _dflash_reference(q, k, v, segments, 0.125, window, ring)
+                    torch.testing.assert_close(model, want, atol=1e-6, rtol=1e-6)
+                    torch.testing.assert_close(got.float(), want, atol=2e-2, rtol=2e-2)
+
+    def test_dflash_strict_right_boundary(self):
+        window, block, context = 3, 8, 20
+        for ring in (0, window + block - 1):
+            q, k, v, info, segments = _dflash_inputs((context,), block, window, ring)
+            k.zero_()
+            v.zero_()
+            row = (context + window) % ring if ring else context + window
+            k[row, 0, :, 0] = 100
+            v[row, 0] = 1
+            got = sdpa_varlen(
+                q, k, v, info, 0.125, False, window, ring, symmetric_window=True
+            )
+            want = _dflash_reference(q, k, v, segments, 0.125, window, ring)
+            torch.testing.assert_close(got.float(), want, atol=2e-2, rtol=2e-2)
+            self.assertTrue((got[:, :, 0] == 0).all())
+            self.assertTrue((got[:, :, 1:6] > 0.9).all())
+            self.assertTrue((got[:, :, 6:] == 0).all())
+            ordinary = sdpa_varlen(q, k, v, info, 0.125, False, window, ring)
+            self.assertTrue((ordinary[:, :, 0] > 0.9).all())
+
+    def test_dflash_zero_window_remains_full_attention(self):
+        self._run([(0, 2, 0, 80)], causal=False)
+        q, k, v, info, segments = _dflash_inputs((20,), 2, 8, 0)
+        got = sdpa_varlen(q, k, v, info, 0.125, False, symmetric_window=True)
+        want = _reference(q, k, v, segments, 0.125, False, 0, 0)
+        torch.testing.assert_close(got.float(), want, atol=2e-2, rtol=2e-2)
+
+    def test_dflash_graph_replay_reads_new_query_lengths(self):
+        window, ring = 3, 512
+        q, k, v, info, _ = _dflash_inputs((20,), 16, window, ring)
+        k.zero_()
+        v[:, 0] = torch.arange(ring, device=q.device)[:, None, None] / 32
+        sdpa_varlen(q, k, v, info, 0.125, False, window, ring, symmetric_window=True)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = sdpa_varlen(
+                q, k, v, info, 0.125, False, window, ring, symmetric_window=True
+            )
+        for length, end in ((1, 1), (2, 513), (8, 1030), (16, 900)):
+            segments = [(0, length, 0, end)]
+            info.copy_(torch.tensor(segments + [(0, 0, 0, 0)] * 3, dtype=torch.int32))
+            graph.replay()
+            want = _reference(
+                q, k, v, segments, 0.125, False, window, ring, symmetric=True
+            )
+            model = _dflash_reference(q, k, v, segments, 0.125, window, ring)
+            torch.testing.assert_close(model, want, atol=1e-6, rtol=1e-6)
+            torch.testing.assert_close(out.float(), want, atol=2e-2, rtol=2e-2)
+            self.assertTrue((out[:, :, length:] == 0).all())
+
     def test_head_layouts(self):
-        for hq, hkv, d in itertools.product((4, 16), (1, 4), (64, 128)):
-            if hq % hkv:
-                continue
-            self._run([(0, 2, 0, 130), (2, 9, 1, 9)], hq=hq, hkv=hkv, d=d)
+        for hq, hkv, d, t in itertools.product(
+            (4, 16), (1, 4), (64, 128), (None, _GENERIC_T)
+        ):
+            self._run([(0, 2, 0, 130), (2, 9, 1, 9)], hq=hq, hkv=hkv, d=d, t=t)
 
     def test_graph_replay_reads_new_lengths(self):
         torch.manual_seed(1)
@@ -342,7 +609,7 @@ class SdpaVarlenTest(unittest.TestCase):
         mixed = decodes[:300] + [(300, 200, free, 650)]
         for segments in (decodes, mixed):
             segments = segments + [(0, 0, 0, 0)] * (1024 - len(segments))
-            for window, ring in sweep(((0, 0), (256, 704)), ((256, 704),)):
+            for window, ring in ((0, 0), (256, 704)):
                 self._run(
                     segments,
                     hq=32,
@@ -392,7 +659,11 @@ class SdpaVarlenTest(unittest.TestCase):
             ([(0, 70, 1, 1100), (70, 1, 0, 40), (71, 5, 2, 5)], 1152),
             ([(0, 1000, 1, 1100), (1000, 24, 0, 30)], 1152),
         ):
-            for window, ring in ((0, 0), (256, 1024)):
+            for causal, window, ring in (
+                (True, 0, 0),
+                (True, 256, 1024),
+                (False, 256, 1024),
+            ):
                 self._run(
                     segments,
                     hq=32,
@@ -400,18 +671,21 @@ class SdpaVarlenTest(unittest.TestCase):
                     d=128,
                     rows=rows,
                     cols=3,
+                    causal=causal,
                     window=window,
                     ring=ring,
+                    symmetric=not causal,
                 )
 
     def test_generic_long_spans(self):
         # Long spans sweep mostly unmasked interior key tiles between the
         # masked ones at a window's start and at the causal diagonal.
-        for causal, window, ring in (
-            (True, 0, 0),
-            (True, 700, 1024),
-            (False, 700, 1024),
-            (False, 0, 0),
+        for causal, window, ring, symmetric in (
+            (True, 0, 0, False),
+            (True, 700, 1024, False),
+            (False, 700, 1024, False),
+            (False, 700, 1024, True),
+            (False, 0, 0, False),
         ):
             self._run(
                 [(0, 90, 1, 3000), (90, 40, 0, 1500), (0, 0, 0, 0)],
@@ -423,6 +697,7 @@ class SdpaVarlenTest(unittest.TestCase):
                 causal=causal,
                 window=window,
                 ring=ring,
+                symmetric=symmetric,
             )
 
     def test_generic_tiles_of_many_segments(self):
@@ -504,6 +779,52 @@ class SdpaVarlenTest(unittest.TestCase):
             got[0, :, 0].float(), want[:, 0], atol=2e-2, rtol=2e-2
         )
 
+    def test_rows_available_generic(self):
+        for segments, window, ring, available in (
+            ([(0, 70, 0, 300), (70, 1, 1, 200)], 0, 0, 128),
+            ([(0, 20, 1, 300), (20, 1, 2, 250)], 64, 96, 64),
+        ):
+            self._run(
+                segments,
+                rows=ring or 512,
+                t=_GENERIC_T,
+                window=window,
+                ring=ring,
+                rows_available=available,
+            )
+
+    def test_graph_replay_of_wide_static_step(self):
+        # Steps wider than _DECODE_MAX_QUERY plan their tiles and key splits
+        # on the device, so each replay plans them from the new seq_info.
+        torch.manual_seed(12)
+        dev = "cuda"
+        q = torch.randn(1, 8, _GENERIC_T, 64, device=dev, dtype=torch.bfloat16)
+        k = torch.randn(2048, 4, 2, 64, device=dev, dtype=torch.bfloat16)
+        v = torch.randn_like(k)
+        split = [[0, 70, 1, 1100], [70, 1, 0, 40], [71, 5, 2, 5], [0, 0, 0, 0]]
+        unsplit = [[0, 80, 2, 100], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]
+        decodes = [[0, 1, 0, 900], [1, 1, 1, 30], [2, 1, 3, 2000], [0, 0, 0, 0]]
+        info = torch.tensor(split, dtype=torch.int32, device=dev)
+        sdpa_varlen(q, k, v, info, 0.125)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = sdpa_varlen(q, k, v, info, 0.125)
+        for segments in (unsplit, decodes, split):
+            info.copy_(torch.tensor(segments, dtype=torch.int32))
+            graph.replay()
+            want = _reference(q, k, v, segments, 0.125, True, 0, 0)
+            torch.testing.assert_close(out.float(), want, atol=2e-2, rtol=2e-2)
+
+    def test_empty_step_or_segment_table(self):
+        dev = "cuda"
+        k = torch.randn(64, 2, 2, 64, device=dev, dtype=torch.bfloat16)
+        info = torch.tensor([[0, 1, 0, 10]], dtype=torch.int32, device=dev)
+        for t, table in ((0, info), (4, info[:0])):
+            q = torch.randn(1, 8, t, 64, device=dev, dtype=torch.bfloat16)
+            got = sdpa_varlen(q, k, k, table, 0.125)
+            self.assertEqual(got.shape, q.shape)
+            self.assertTrue((got == 0).all())
+
     def test_torch_compile(self):
         torch.manual_seed(4)
         dev = "cuda"
@@ -523,10 +844,10 @@ class SdpaVarlenTest(unittest.TestCase):
     def test_torch_compile_generic(self):
         torch.manual_seed(5)
         dev = "cuda"
-        q = torch.randn(1, 8, 16, 64, device=dev, dtype=torch.bfloat16)
+        q = torch.randn(1, 8, _GENERIC_T, 64, device=dev, dtype=torch.bfloat16)
         k = torch.randn(512, 2, 2, 64, device=dev, dtype=torch.bfloat16)
         v = torch.randn_like(k)
-        segments = [(0, 16, 0, 500), (0, 0, 1, 0)]
+        segments = [(0, 72, 0, 500), (0, 0, 1, 0)]
         info = torch.tensor(segments, dtype=torch.int32, device=dev)
 
         def fn(q, k, v, info):
@@ -603,6 +924,19 @@ class SdpaVarlenTest(unittest.TestCase):
         v = torch.randn_like(k)
         with self.assertRaisesRegex(ValueError, "context_window requires non-causal"):
             sdpa_varlen(q, k, v, info, 0.125, context_window=True)
+        with self.assertRaisesRegex(ValueError, "symmetric_window requires"):
+            sdpa_varlen(q, k, v, info, 0.125, symmetric_window=True)
+        with self.assertRaisesRegex(ValueError, "symmetric_window requires"):
+            sdpa_varlen(
+                q,
+                k,
+                v,
+                info,
+                0.125,
+                False,
+                context_window=True,
+                symmetric_window=True,
+            )
 
 
 if __name__ == "__main__":
