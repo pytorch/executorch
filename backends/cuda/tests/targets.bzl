@@ -18,6 +18,29 @@ def define_common_targets(is_fbcode = False):
     )
 
     python_unittest_remote_gpu(
+        name = "test_topk",
+        srcs = ["test_topk.py"],
+        env = {
+            "EXECUTORCH_EXECUTOR_RUNNER": "$(location //executorch/examples/portable/executor_runner:cuda_executor_runner)",
+        },
+        keep_gpu_sections = True,
+        package_style = "inplace",
+        remote_execution = re_test_utils.remote_execution(
+            platform = "gpu-remote-execution",
+            subplatform = "A100",
+        ),
+        deps = [
+            "//caffe2:torch",
+            "//executorch/backends/cuda:cuda_backend",
+            "//executorch/backends/cuda:cuda_partitioner",
+            "//executorch/backends/cuda:triton_kernels",
+            "//executorch/exir:lib",
+            "//executorch/exir/passes:lib",
+            "fbsource//third-party/pypi/numpy:numpy",
+        ],
+    )
+
+    python_unittest_remote_gpu(
         name = "test_cuda_export",
         srcs = [
             "test_cuda_export.py",

@@ -98,6 +98,8 @@ fbcode_target(
     ],
     visibility = [
         "//executorch/backends/cuda/...",
+        "//executorch/examples/models/muse-glimmer:cuda_export",
+        "//executorch/examples/models/muse-glimmer/tests/...",
     ],
     deps = [
         ":triton_kernels",
@@ -240,6 +242,8 @@ fbcode_target(
     ],
     visibility = [
         "//executorch/backends/cuda/...",
+        "//executorch/examples/models/muse-glimmer/source_transformations:cuda",
+        "//executorch/examples/models/muse-glimmer/tests/...",
     ],
     deps = [
         ":autotune",

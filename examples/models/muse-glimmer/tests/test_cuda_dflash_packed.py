@@ -121,7 +121,7 @@ class PackedDraftMathTest(unittest.TestCase):
         from executorch.examples.models.muse_glimmer.loaders.dflash_loader import (
             load_dflash_gguf,
         )
-        from executorch.examples.models.muse_glimmer.tests.test_dflash2 import (
+        from executorch.examples.models.muse_glimmer.tests.generate_dflash_gguf_fixture import (
             write_original_dflash_gguf,
         )
 
@@ -745,13 +745,16 @@ class PackedDraftCudaTest(unittest.TestCase):
         read_resource = importlib.resources.read_binary
 
         def owned_schema(package, name):
-            # Source-only launchers omit the wheel's copied schema resources.
-            if package == "executorch.exir._serialize" and name in (
-                "program.fbs",
-                "scalar_type.fbs",
-            ):
-                return (source / "schema" / name).read_bytes()
-            return read_resource(package, name)
+            try:
+                return read_resource(package, name)
+            except FileNotFoundError:
+                # Source-only launchers omit the wheel's copied schema resources.
+                if package == "executorch.exir._serialize" and name in (
+                    "program.fbs",
+                    "scalar_type.fbs",
+                ):
+                    return (source / "schema" / name).read_bytes()
+                raise
 
         with (
             tempfile.TemporaryDirectory() as out,
