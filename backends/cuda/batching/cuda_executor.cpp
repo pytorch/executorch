@@ -236,9 +236,11 @@ Error set_backend_options(
       graph_methods.size() < ::executorch::runtime::kMaxOptionValueLength,
       InvalidArgument,
       "CudaExecutor: too many static methods to name in one backend option");
-  ::executorch::runtime::BackendOptions<2> backend_options;
+  ::executorch::runtime::BackendOptions<3> backend_options;
   ET_CHECK_OK_OR_RETURN_ERROR(backend_options.set_option(
       "weight_sharing_across_methods", options.weight_sharing_across_methods));
+  ET_CHECK_OK_OR_RETURN_ERROR(backend_options.set_option(
+      "offgraph_kv_in_place_growth", options.kv_in_place_growth));
   ET_CHECK_OK_OR_RETURN_ERROR(backend_options.set_option(
       "enable_cuda_graph_for_method", graph_methods.c_str()));
   return ::executorch::runtime::set_option(
@@ -534,9 +536,12 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
   if (sequence_layout) {
     cfg.max_seqs = static_cast<int>(*declared_seqs);
   }
-  if (initial_capacity >= 0) {
-    cfg.initial_capacity = std::min(initial_capacity, cfg.capacity);
-  }
+  // By default the pools start at the cache's initial capacity and grow on
+  // demand; a cell pool holds that many cells beside its padding scratch row.
+  const int initial =
+      initial_capacity >= 0 ? initial_capacity : cfg.initial_capacity;
+  cfg.initial_capacity =
+      std::min(cfg.capacity, initial + (sequence_layout ? 0 : 1));
   ET_CHECK_OR_RETURN_ERROR(
       llm_cache::valid(geometry, cfg),
       InvalidProgram,
@@ -594,6 +599,20 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
       has_sampler,
       has_argmax));
   executor->embeddings_method_ = embeddings_method;
+  executor->capture_static_methods_ = options.cuda_graph_for_static_methods;
+  executor->prewarm_pending_ = options.prewarm;
+  // The widest step up to max_sessions scratch sequences, each within its
+  // budget, place in the initial pool without growing it, which may move the
+  // storage under any graph captured before.
+  executor->prewarm_seq_tokens_ = std::max(
+      1,
+      sequence_layout ? std::min(max_session_tokens, cfg.initial_capacity)
+                      : max_session_tokens);
+  executor->prewarm_tokens_ = static_cast<int>(
+      sequence_layout ? int64_t{max_sessions} * executor->prewarm_seq_tokens_
+                      : std::min<int64_t>(
+                            int64_t{max_sessions} * max_session_tokens,
+                            cfg.initial_capacity - 1));
   return executor;
 }
 
@@ -640,6 +659,90 @@ bool CudaExecutor::initialize() {
     return false;
   }
   initialized_ = true;
+  if (prewarm_pending_) {
+    if (!prewarm()) {
+      initialized_ = false;
+      return false;
+    }
+    prewarm_pending_ = false;
+  }
+  return true;
+}
+
+// Runs every forward before the first request, spreading each step across
+// scratch sequences within their budgets: a static method through its warmup
+// into a captured graph, the dynamic method and the device samplers once.
+// Serving then neither runs a forward eagerly nor pays for lazy kernel loads
+// and captures. Steps wider than those sequences place in the initial pool are
+// left to serving: growing the pool here would commit memory no request asked
+// for, and, where the storage moves, recapture every graph.
+bool CudaExecutor::prewarm() {
+  using ::executorch::aten::DeviceType;
+  // The dynamic method serves only steps wider than every static method.
+  const int min_dynamic =
+      methods_.size() > 1 ? methods_[methods_.size() - 2].max_tokens + 1 : 1;
+  bool sampled = false;
+  for (const ForwardMethod& method : methods_) {
+    const int width = method.is_static ? method.max_tokens : min_dynamic;
+    if (width > prewarm_tokens_) {
+      continue;
+    }
+    const int runs = method.is_static && capture_static_methods_
+        ? kCudaGraphWarmupSteps + 1
+        : 1;
+    const int seqs = (width + prewarm_seq_tokens_ - 1) / prewarm_seq_tokens_;
+    for (int run = 0; run < runs; ++run) {
+      std::vector<std::int32_t> scratch;
+      bool admitted = true;
+      for (int i = 0; i < seqs && admitted; ++i) {
+        const std::optional<std::int32_t> seq = ctl_->seq_new();
+        admitted = seq.has_value();
+        if (admitted) {
+          scratch.push_back(*seq);
+        }
+      }
+      RawTargetStep step;
+      step.tokens.assign(width, 0);
+      for (int row = 0; row < width && admitted; ++row) {
+        step.positions.push_back(row % prewarm_seq_tokens_);
+        step.seq_ids.push_back(scratch[row / prewarm_seq_tokens_]);
+      }
+      step.logit_indices = {width - 1};
+      const bool ran =
+          admitted && execute_raw(step, [&](const RawTargetOutput& output) {
+            if (sampled || !has_sampler_ ||
+                output.logits.device_type() != DeviceType::CUDA) {
+              return true;
+            }
+            sampled = true;
+            const std::vector<float> params{1.0f, 1.0f, 0.0f, 0.5f};
+            return run_device_sampler(output.logits, 1, params, true) &&
+                run_device_sampler(output.logits, 1, params, false);
+          });
+      bool released = true;
+      for (const std::int32_t seq : scratch) {
+        released = ctl_->seq_rm(seq) && released;
+      }
+      if (!ran || !released) {
+        ET_LOG(
+            Error, "CudaExecutor: could not prewarm %s", method.name.c_str());
+        return false;
+      }
+    }
+  }
+  std::fill(calls_.begin(), calls_.end(), 0);
+  // The last forward may still be running; the first request's step must not
+  // wait behind it.
+  const cudaError_t synced = cudaStreamSynchronize(
+      ::executorch::extension::cuda::getCallerStream().value_or(
+          cudaStreamPerThread));
+  if (synced != cudaSuccess) {
+    ET_LOG(
+        Error,
+        "CudaExecutor: prewarming failed: %s",
+        cudaGetErrorString(synced));
+    return false;
+  }
   return true;
 }
 
