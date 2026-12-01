@@ -12,17 +12,116 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #ifdef EXECUTORCH_PYBINDINGS_CUDA
+#include <executorch/extension/cuda/caller_stream.h>
 #include <executorch/extension/cuda/cuda_allocator.h>
 #include <executorch/extension/cuda/device_guard.h>
 #include <executorch/extension/cuda/runtime_api.h>
 #endif
 
 namespace executorch::extension::pybindings {
+
+#ifdef EXECUTORCH_PYBINDINGS_CUDA
+// Runs a query of the selected stream's capture with device 0 current, where
+// captures are taken to be; see refuse_other_device_during_capture(). A handle
+// such as cudaStreamPerThread names a stream of the current device, which a
+// device switch inside the capture would change.
+template <typename Query>
+cudaError_t query_on_capture_device(Query query) {
+  auto guard = executorch::extension::cuda::CUDAGuard::create(0);
+  if (!guard.ok()) {
+    (void)cudaGetLastError();
+    return cudaErrorInvalidDevice;
+  }
+  return query();
+}
+
+// A failed query counts as no capture, so the call goes on as it would outside
+// one.
+inline cudaStreamCaptureStatus caller_stream_capture_status() {
+  const auto stream = executorch::extension::cuda::getCallerStream();
+  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+  if (stream.has_value() && query_on_capture_device([&] {
+                              return cudaStreamIsCapturing(*stream, &capture);
+                            }) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return cudaStreamCaptureStatusNone;
+  }
+  return capture;
+}
+#endif
+
+// Whether the stream selected with executorch.runtime.cuda.stream() is
+// capturing a CUDA graph. Nothing runs during a capture, so the boundary has
+// nothing to wait for: the capture orders a call after the work recorded on
+// that stream before it, and before the work recorded after it. A device wait
+// would also end the capture.
+inline bool caller_stream_is_capturing() {
+#ifdef EXECUTORCH_PYBINDINGS_CUDA
+  return caller_stream_capture_status() != cudaStreamCaptureStatusNone;
+#else
+  return false;
+#endif
+}
+
+// Whether that capture still records into a graph. Unlike
+// caller_stream_is_capturing(), false for an invalidated capture: the bindings
+// still refuse calls during one, but it makes no graph.
+inline bool caller_stream_capture_is_active() {
+#ifdef EXECUTORCH_PYBINDINGS_CUDA
+  return caller_stream_capture_status() == cudaStreamCaptureStatusActive;
+#else
+  return false;
+#endif
+}
+
+// The number of nodes in the graph that the selected stream's capture records
+// into, which grows with every piece of work recorded. Empty without an active
+// capture, if CUDA cannot report the count, and in ROCm builds.
+inline std::optional<size_t> caller_capture_node_count() {
+#if defined(EXECUTORCH_PYBINDINGS_CUDA) && !defined(EXECUTORCH_USE_HIP)
+  const auto stream = executorch::extension::cuda::getCallerStream();
+  if (!stream.has_value()) {
+    return std::nullopt;
+  }
+  cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+  cudaGraph_t graph = nullptr;
+  size_t count = 0;
+  if (query_on_capture_device([&] {
+        return cudaStreamGetCaptureInfo(*stream, &status, nullptr, &graph);
+      }) != cudaSuccess ||
+      (status == cudaStreamCaptureStatusActive &&
+       cudaGraphGetNodes(graph, nullptr, &count) != cudaSuccess)) {
+    (void)cudaGetLastError();
+    return std::nullopt;
+  }
+  if (status != cudaStreamCaptureStatusActive) {
+    return std::nullopt;
+  }
+  return count;
+#else
+  return std::nullopt;
+#endif
+}
+
+// The capture orders only work on the selected stream's device, so a GPU tensor
+// on another device would need a wait, which would end the capture. Selecting a
+// stream on another device is refused where CUDA can tell, so the capture is
+// taken to be on device 0.
+inline void refuse_other_device_during_capture(int index) {
+  if (index != 0 && caller_stream_is_capturing()) {
+    throw std::runtime_error(
+        "A tensor on CUDA device " + std::to_string(index) +
+        " needs a wait for that device, which the CUDA graph capture on the "
+        "selected stream does not allow. During a capture, use only CPU "
+        "tensors and tensors on CUDA device 0");
+  }
+}
 
 #if defined(EXECUTORCH_PYBINDINGS_CUDA) && !defined(EXECUTORCH_USE_HIP)
 // The stream that frees dropped results on the current device `index`. It is
@@ -86,6 +185,72 @@ inline void free_unshared_cuda_result(void* data, int index) {
   (void)cudaThreadExchangeStreamCaptureMode(&mode);
 }
 
+// Memory a CUDA graph keeps, freed once the graph is destroyed.
+struct CudaMemoryKeptByGraph {
+  void* data;
+  int device;
+  void (*free)(void*);
+};
+
+// CUDA runs this on a thread of its own, which must not call CUDA, once the
+// graph that kept the memory, and every graph made from it, is destroyed.
+inline void CUDART_CB release_memory_kept_by_graph(void* kept) {
+  const std::unique_ptr<CudaMemoryKeptByGraph> memory(
+      static_cast<CudaMemoryKeptByGraph*>(kept));
+  executorch::extension::cuda::CudaAllocator::deallocate_after_device_wait(
+      memory->data, memory->device, memory->free);
+}
+
+// For memory dropped while the selected stream captures a CUDA graph. A replay
+// of the graph may still use it, so the graph keeps it until the graph and
+// every graph made from it are destroyed, and then the allocator frees it after
+// the next wait for its device, with `free` unless it is pool memory. A failed
+// capture makes no graph, so the memory only waits for that wait.
+inline void
+keep_cuda_memory_during_capture(void* data, int index, void (*free)(void*)) {
+  using executorch::extension::cuda::CudaAllocator;
+  cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+  cudaGraph_t graph = nullptr;
+  if (query_on_capture_device([&] {
+        return cudaStreamGetCaptureInfo(
+            executorch::extension::cuda::getCallerStream().value_or(nullptr),
+            &status,
+            nullptr,
+            &graph);
+      }) != cudaSuccess) {
+    (void)cudaGetLastError();
+    ET_LOG(
+        Error,
+        "GPU memory was dropped during a CUDA graph capture, and CUDA could "
+        "not report the capture; the memory is not freed");
+    return;
+  }
+  if (status != cudaStreamCaptureStatusActive) {
+    CudaAllocator::deallocate_after_device_wait(data, index, free);
+    return;
+  }
+  auto kept = std::make_unique<CudaMemoryKeptByGraph>(
+      CudaMemoryKeptByGraph{data, index, free});
+  cudaUserObject_t owner = nullptr;
+  if (cudaUserObjectCreate(
+          &owner,
+          kept.get(),
+          release_memory_kept_by_graph,
+          1,
+          cudaUserObjectNoDestructorSync) == cudaSuccess) {
+    kept.release();
+    if (cudaGraphRetainUserObject(graph, owner, 1, cudaGraphUserObjectMove) ==
+        cudaSuccess) {
+      return;
+    }
+  }
+  (void)cudaGetLastError();
+  ET_LOG(
+      Error,
+      "GPU memory was dropped during a CUDA graph capture, and the graph "
+      "could not keep it; the memory is not freed");
+}
+
 // Frees memory from allocate_cuda_result when its last owner drops it. Memory
 // another library got, through __dlpack__ or as a method output returned
 // without a copy, may still be used on a stream the default stream does not
@@ -95,6 +260,10 @@ inline void free_unshared_cuda_result(void* data, int index) {
 // a CUDA graph capture on another thread. So the allocator frees it after the
 // next device wait.
 inline void release_cuda_result(void* data, int index, bool shared) {
+  if (caller_stream_is_capturing()) {
+    keep_cuda_memory_during_capture(data, index, nullptr);
+    return;
+  }
   if (shared) {
     executorch::extension::cuda::CudaAllocator::deallocate_after_device_wait(
         data, index);
@@ -140,6 +309,13 @@ inline void mark_cuda_result_shared(const std::shared_ptr<void>& memory) {
 // keep cudaMalloc and cudaFree, since the ROCm allocator has no fallback for a
 // device without memory pools.
 inline std::shared_ptr<void> allocate_cuda_result(size_t nbytes, int index) {
+  if (caller_stream_is_capturing()) {
+    throw std::runtime_error(
+        "An ExecuTorchResult needs new GPU memory during a CUDA graph capture "
+        "on the selected stream, and the graph could keep using that memory "
+        "after the result is freed. Make uploads and copies before the "
+        "capture");
+  }
 #if defined(EXECUTORCH_PYBINDINGS_CUDA) && !defined(EXECUTORCH_USE_HIP)
   // The allocator serves the pool of the current device, so this also keeps the
   // memory on the requested device.
@@ -173,8 +349,17 @@ inline std::shared_ptr<void> allocate_cuda_result(size_t nbytes, int index) {
         "Failed to allocate CUDA memory for an ExecuTorchResult");
   }
   return std::shared_ptr<void>(
-      allocation.get(),
-      [allocator, index](void* data) { allocator->deallocate(data, index); });
+      allocation.get(), [allocator, index](void* data) {
+        // As in release_cuda_result, the graph may still use the memory.
+        if (caller_stream_is_capturing()) {
+          ET_LOG(
+              Error,
+              "An ExecuTorchResult was dropped during a CUDA graph capture; "
+              "its memory is not freed");
+          return;
+        }
+        allocator->deallocate(data, index);
+      });
 #else
   (void)nbytes;
   (void)index;
@@ -203,11 +388,28 @@ inline std::shared_ptr<void> allocate_pinned_host_buffer(size_t nbytes) {
 #endif
 }
 
+// A device wait cannot finish while the selected stream captures a graph, and
+// the failed wait would end the capture, so the call is refused with what to
+// change instead.
+inline void refuse_device_wait_during_capture() {
+  if (caller_stream_is_capturing()) {
+    throw std::runtime_error(
+        "This call has to wait for the GPU, which the CUDA graph capture on "
+        "the selected stream does not allow. Converting a torch input into "
+        "the exported layout waits, so pass inputs in that layout. "
+        "ExecuTorchResult.to_host(), get_attribute(), torch.from_dlpack() and "
+        "other __dlpack__() calls without stream=-1 wait too, so make them "
+        "outside the capture");
+  }
+}
+
 // A tensor handed across the Python boundary carries no readiness event, and
 // another library may write it on any stream, so the boundary waits for the
-// whole device, even inside an executorch.runtime.cuda stream block.
+// whole device, even inside an executorch.runtime.cuda stream block. While that
+// block's stream captures a CUDA graph, the wait is refused instead.
 inline void synchronize_cuda_device(int index) {
 #ifdef EXECUTORCH_PYBINDINGS_CUDA
+  refuse_device_wait_during_capture();
   auto guard = executorch::extension::cuda::CUDAGuard::create(index);
   if (!guard.ok()) {
     throw std::runtime_error(
@@ -236,6 +438,7 @@ inline void synchronize_cuda_device(int index) {
 inline void empty_cuda_cache() {
 #if defined(EXECUTORCH_PYBINDINGS_CUDA) && !defined(EXECUTORCH_USE_HIP)
   using executorch::extension::cuda::CudaAllocator;
+  refuse_device_wait_during_capture();
   int count = 0;
   if (cudaGetDeviceCount(&count) != cudaSuccess) {
     (void)cudaGetLastError();

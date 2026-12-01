@@ -128,6 +128,7 @@ inline PyObject* loaded_torch_module() {
 }
 
 inline void synchronize_torch_cuda_device(int index) {
+  refuse_device_wait_during_capture();
   py::reinterpret_borrow<py::object>(loaded_torch_module())
       .attr("cuda")
       .attr("synchronize")(index);

@@ -239,8 +239,12 @@ bool stream_is_capturing(cudaStream_t stream) {
 
 // Memory passed to deallocate_after_device_wait() for one device.
 struct MemoryAfterDeviceWait {
+  struct Block {
+    void* ptr;
+    void (*free)(void*);
+  };
   std::mutex mutex;
-  std::vector<void*> blocks;
+  std::vector<Block> blocks;
   // Held for a whole free pass. A pass takes the blocks out of the list before
   // it waits and frees them only after, so an allocation that runs out of
   // memory meanwhile waits for the pass instead of failing.
@@ -812,13 +816,16 @@ void CudaAllocator::deallocate_async(
 }
 
 #if !defined(EXECUTORCH_USE_HIP)
-void CudaAllocator::deallocate_after_device_wait(void* ptr, DeviceIndex index) {
+void CudaAllocator::deallocate_after_device_wait(
+    void* ptr,
+    DeviceIndex index,
+    void (*free)(void*)) {
   if (ptr == nullptr) {
     return;
   }
   auto& state = memory_after_device_wait(resolve_device(index));
   const std::lock_guard<std::mutex> lock(state.mutex);
-  state.blocks.push_back(ptr);
+  state.blocks.push_back({ptr, free});
 }
 
 cudaError_t CudaAllocator::synchronize_device(DeviceIndex index) {
@@ -838,7 +845,7 @@ cudaError_t CudaAllocator::synchronize_device(DeviceIndex index) {
     (void)cudaGetLastError();
     return cudaErrorInvalidDevice;
   }
-  std::vector<void*> pending;
+  std::vector<MemoryAfterDeviceWait::Block> pending;
   {
     const std::lock_guard<std::mutex> lock(state.mutex);
     pending.swap(state.blocks);
@@ -853,8 +860,12 @@ cudaError_t CudaAllocator::synchronize_device(DeviceIndex index) {
   if (pending.empty()) {
     return cudaSuccess;
   }
-  for (void* block : pending) {
-    deallocate_async(block, static_cast<DeviceIndex>(device), nullptr);
+  for (const auto& block : pending) {
+    if (block.free != nullptr) {
+      block.free(block.ptr);
+    } else {
+      deallocate_async(block.ptr, static_cast<DeviceIndex>(device), nullptr);
+    }
   }
   // A cudaMalloc, such as one from torch, and a trim of the pool can use the
   // memory only once these frees have run.

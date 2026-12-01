@@ -163,8 +163,11 @@ and import torch to do so unless `EXECUTORCH_PYBINDINGS_TENSOR_OUTPUT` is
 CUDA inputs, torch tensors or DLPack, and return borrowed CUDA results.
 
 Execution is synchronous at the Python boundary: a call returns after its device
-work has finished, so its outputs are ready on any stream. How long a call with
-only host inputs and outputs waits depends on where it runs:
+work has finished, so its outputs are ready on any stream. The exception is a
+call while the stream selected with `executorch.runtime.cuda.stream()` captures
+a CUDA graph: it does not wait, and the graph writes its outputs when it
+replays, as the `executorch.runtime.cuda` documentation describes. How long a
+call with only host inputs and outputs waits depends on where it runs:
 
 - Inside an `executorch.runtime.cuda.stream()` block with a non-blocking stream,
   such as `executorch.runtime.cuda.Stream()`, it waits for that stream. A
@@ -272,6 +275,17 @@ ends a capture on a blocking stream in any mode.
 A copy of a CUDA result, through `clone_outputs=True` or
 `__dlpack__(copy=True)`, always waits for the device, which ends a capture on
 any thread.
+
+While the stream selected with `executorch.runtime.cuda.stream()` captures a
+CUDA graph, a result or method output dropped inside that `stream()` block stays
+allocated until the graph, and every graph made from it, is destroyed, since a
+replay may still use it. The next wait through these bindings after that frees
+it. On ROCm it stays allocated until the process exits. A result dropped outside
+the block or on another thread is freed as described above, at once or at the
+next wait, even while the graph still reads it. Outside the block, a method
+output whose memory the bindings allocated is freed with `cudaFree`, which a
+`global` capture refuses on every thread. So keep every input, output and result
+the graph reads alive while the graph is in use.
 
 Like torch's allocator, the pool keeps freed memory reserved for later results
 and delegates of the same process. Other processes on the same GPU cannot use

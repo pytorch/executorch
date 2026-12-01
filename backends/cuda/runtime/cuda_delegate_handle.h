@@ -297,11 +297,27 @@ struct CudaGraphState {
 struct CudaDelegateHandle : public aoti::AOTIDelegateHandle {
   // AOTI's run() records a completion event on the stream and queries it at
   // the start of the next run. Captured into a CUDA graph, that record belongs
-  // to the graph, so the first run() after the graph is dropped (to recapture
-  // against moved KV storage) fails the query. The single-threaded entry point
-  // skips the event, and a CUDA-graph method runs single-threaded by design.
-  // Null when the .so does not export it; run() is used then.
+  // to the graph, so every later run() fails the query, whether this backend
+  // captured the graph or a caller recorded the call into one of its own. The
+  // single-threaded entry point skips the event. It cannot follow a run() of
+  // the container's one model, which run() leaves pending, so every call uses
+  // it, as torch's AOTI runner can for CUDA graphs. The container's locking is
+  // not needed: running one method on two threads at once is not supported, as
+  // a Module is not thread-safe. Null when the .so does not export it; run() is
+  // used then, and calls inside a capture the backend did not start are
+  // refused.
   aoti::AOTInductorModelContainerRunFunc run_single_threaded{nullptr};
+
+  // The single-threaded entry point does not wait for the previous run, as
+  // run() does on the host. So each call outside a capture makes its stream
+  // wait for this event, which the previous such call recorded on its stream,
+  // also when that call failed, and calls of a method on different streams
+  // stay in order. Null until the first call records it.
+  cudaEvent_t last_run_done{nullptr};
+
+  // The device the method was loaded on, where its AOTI container, event and
+  // memory live. Calls on another device are refused.
+  int run_device{-1};
 
   // Extra AOTI metadata used to validate per-FQN weights before binding.
   AOTInductorModelContainerGetConstantDtypeFunc get_constant_dtype{nullptr};
