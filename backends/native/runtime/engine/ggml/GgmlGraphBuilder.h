@@ -245,6 +245,7 @@ class GraphBuilder {
       bool exact_topk,
       bool exact_gelu,
       bool f32_accumulation,
+      bool flash_attention,
       const OffGraphCacheBinding* offgraph_cache = nullptr);
 
   GraphInstance build();
@@ -413,6 +414,14 @@ class GraphBuilder {
   void lower_update_cache(const Node& node);
   TensorRef active_cache(const TensorRef& cache, int64_t length);
   TensorRef causal_mask(int64_t tokens, int64_t keys, int64_t start);
+  // Attention of q [D, T, H, B] over k, v [D, keys, Hkv, B] under an
+  // additive mask, as [Dv, H, T, B].
+  ggml_tensor* attend(
+      ggml_tensor* q,
+      ggml_tensor* k,
+      ggml_tensor* v,
+      ggml_tensor* mask,
+      float scale);
   void lower_custom_sdpa(const Node& node);
   enum class Comparison { Le, Lt, Ne };
   void lower_compare(const Node& node, Comparison comparison);
@@ -459,6 +468,7 @@ class GraphBuilder {
   bool exact_gelu_;
   // Matrix multiplies with an F16 operand request F32 accumulation.
   bool f32_accumulation_;
+  bool flash_attention_;
   const OffGraphCacheBinding* offgraph_cache_;
   std::vector<RuntimeValue> values_;
   std::map<std::pair<ValueId, int64_t>, ggml_tensor*> attention_masks_;

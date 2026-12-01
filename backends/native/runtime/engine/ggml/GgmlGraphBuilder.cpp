@@ -247,6 +247,7 @@ GraphBuilder::GraphBuilder(
     bool exact_topk,
     bool exact_gelu,
     bool f32_accumulation,
+    bool flash_attention,
     const OffGraphCacheBinding* offgraph_cache)
     : method_(method),
       inputs_(inputs),
@@ -263,6 +264,7 @@ GraphBuilder::GraphBuilder(
       exact_topk_(exact_topk),
       exact_gelu_(exact_gelu),
       f32_accumulation_(f32_accumulation),
+      flash_attention_(flash_attention),
       offgraph_cache_(offgraph_cache),
       values_(method.graph.values.size()) {
   for (const auto& [id, tensor] : persistent) {

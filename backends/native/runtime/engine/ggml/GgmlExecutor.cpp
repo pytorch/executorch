@@ -982,12 +982,26 @@ class GgmlExecutable final : public EngineExecutable {
     if (custom && !explicit_mask) {
       key_counts.push_back(1);
     }
+    // Up to 2 query counts x 2 key counts x 2 mask types x 9 tensors.
     const ggml_init_params params{
-        .mem_size = 24 * ggml_tensor_overhead(),
+        .mem_size = 72 * ggml_tensor_overhead(),
         .mem_buffer = nullptr,
         .no_alloc = true,
     };
     const ggml_context_ptr ctx(ggml_init(params));
+    if (options_.flash_attention == GgmlFlashAttention::Off) {
+      return gpu_runs_f16_attention_without_flash(
+          ctx.get(),
+          q,
+          k,
+          v,
+          heads,
+          tokens,
+          key_counts,
+          masked,
+          mask_heads,
+          mask_batch);
+    }
     for (const int64_t rows : {int64_t{1}, q[tokens]}) {
       for (const int64_t keys : key_counts) {
         ggml_tensor* attention = ggml_flash_attn_ext(
@@ -1012,6 +1026,56 @@ class GgmlExecutable final : public EngineExecutable {
         ggml_prec_set_acc(attention, GGML_PREC_F32);
         if (!ggml_backend_dev_supports_op(gpu_device_, attention)) {
           return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  // The reference GGUF runtime's attention without flash attention over F16
+  // keys and values: K^T Q, the masked soft_max (an F32 mask, or F16 for a
+  // bool one), then the transposed V copy times the probabilities.
+  bool gpu_runs_f16_attention_without_flash(
+      ggml_context* ctx,
+      const std::vector<int64_t>& q,
+      const std::vector<int64_t>& k,
+      const std::vector<int64_t>& v,
+      size_t heads,
+      size_t tokens,
+      const std::vector<int64_t>& key_counts,
+      bool masked,
+      int64_t mask_heads,
+      int64_t mask_batch) const {
+    for (const int64_t rows : {int64_t{1}, q[tokens]}) {
+      for (const int64_t keys : key_counts) {
+        for (const ggml_type mask_type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+          ggml_tensor* kq = ggml_mul_mat(
+              ctx,
+              ggml_new_tensor_4d(
+                  ctx, GGML_TYPE_F16, k[3], keys, k[heads], k[0]),
+              ggml_new_tensor_4d(
+                  ctx, GGML_TYPE_F32, q[3], rows, q[heads], q[0]));
+          ggml_prec_set_acc(kq, GGML_PREC_BF16);
+          ggml_tensor* probabilities = ggml_soft_max_ext(
+              ctx,
+              kq,
+              masked ? ggml_new_tensor_4d(
+                           ctx, mask_type, keys, rows, mask_heads, mask_batch)
+                     : nullptr,
+              1.0f,
+              0.0f);
+          ggml_tensor* values = ggml_cont(
+              ctx,
+              ggml_transpose(
+                  ctx,
+                  ggml_new_tensor_4d(
+                      ctx, GGML_TYPE_F16, v[3], keys, v[heads], v[0])));
+          ggml_tensor* attention = ggml_mul_mat(ctx, values, probabilities);
+          for (ggml_tensor* t : {kq, probabilities, values, attention}) {
+            if (!ggml_backend_dev_supports_op(gpu_device_, t)) {
+              return false;
+            }
+          }
         }
       }
     }
@@ -3075,6 +3139,7 @@ GraphBuilder GgmlExecutable::graph_builder(
       options_.exact_topk_for_testing,
       options_.exact_gelu_for_testing,
       f32_accumulation_,
+      options_.flash_attention != GgmlFlashAttention::Off,
       offgraph_cache);
 }
 
