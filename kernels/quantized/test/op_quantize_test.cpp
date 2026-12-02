@@ -283,6 +283,58 @@ TEST(OpQuantizeOutTest, PerChannelNonFiniteValuesHaveDeterministicOutputs) {
   EXPECT_TENSOR_EQ(out, expected);
 }
 
+// The vectorized paths add the zero point in int16 after a saturating
+// narrowing, which is only exact for a zero point close to the quantized range.
+// Nine values reach a vectorized loop and its scalar tail.
+TEST(OpQuantizeOutTest, ZeroPointFarFromQuantRange) {
+  TensorFactory<ScalarType::Float> tf;
+  TensorFactory<ScalarType::Double> tf_double;
+  TensorFactory<ScalarType::Long> tf_long;
+  TensorFactory<ScalarType::Char> tfo;
+  TensorFactory<ScalarType::Byte> tfo_byte;
+
+  // -39990 + 40000 = 10, but 40000 does not fit in int16.
+  Tensor out = tfo.zeros({9});
+  quantize_per_tensor_out(
+      tf.full({9}, -39990), 1.0, 40000, -128, 127, ScalarType::Char, out);
+  EXPECT_TENSOR_EQ(out, tfo.full({9}, 10));
+
+  // 40000 - 32768 = 7232 clamps to 127, but 40000 saturates in int16 first.
+  out = tfo.zeros({9});
+  quantize_per_tensor_out(
+      tf.full({9}, 40000), 1.0, -32768, -128, 127, ScalarType::Char, out);
+  EXPECT_TENSOR_EQ(out, tfo.full({9}, 127));
+
+  // A zero point that does not fit in int32.
+  out = tfo.zeros({9});
+  quantize_per_tensor_out(
+      tf.full({9}, 1), 1.0, 4294967301, -128, 127, ScalarType::Char, out);
+  EXPECT_TENSOR_EQ(out, tfo.full({9}, 127));
+
+  // 32640 is the largest zero point the vectorized path still handles for this
+  // range: -32630 + 32640 = 10, and -40000 saturates but still clamps to -128.
+  out = tfo.zeros({9});
+  quantize_per_tensor_out(
+      tf.full({9}, -32630), 1.0, 32640, -128, 127, ScalarType::Char, out);
+  EXPECT_TENSOR_EQ(out, tfo.full({9}, 10));
+  out = tfo.zeros({9});
+  quantize_per_tensor_out(
+      tf.full({9}, -40000), 1.0, 32640, -128, 127, ScalarType::Char, out);
+  EXPECT_TENSOR_EQ(out, tfo.full({9}, -128));
+
+  Tensor out_byte = tfo_byte.zeros({1, 9});
+  quantize_per_channel_out(
+      tf.full({1, 9}, -39990),
+      tf_double.make({1}, {1.0}),
+      tf_long.make({1}, {40000}),
+      0,
+      0,
+      255,
+      ScalarType::Byte,
+      out_byte);
+  EXPECT_TENSOR_EQ(out_byte, tfo_byte.full({1, 9}, 10));
+}
+
 TEST(OpQuantizeOutTest, QuantizePerChannel) {
   TensorFactory<ScalarType::Float> tf_float;
   TensorFactory<ScalarType::Double> tf_double;
