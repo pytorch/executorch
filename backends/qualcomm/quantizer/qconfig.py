@@ -45,7 +45,7 @@ class QuantizationConfig:
     per_channel_embedding: bool = False
 
 
-# float32 represents this exactly; 2**31 - 1 rounds to 2**31 and overflows int32.
+# Exact in float32, and one float32 step above it (2**31 - 2**7) is still below 2**31.
 _INT32_BIAS_MAX = 2**31 - 2**8
 
 
