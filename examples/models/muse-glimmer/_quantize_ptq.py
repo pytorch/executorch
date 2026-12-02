@@ -250,23 +250,7 @@ def _pack(weight, group_size):
     return {"codes": codes, "scale": scales, "offset": offsets}
 
 
-@torch.no_grad()
-def quantize_checkpoint(checkpoint_dir, output_dir, group_size=256):
-    """Write a state dict for the default fused text decoder."""
-    src, out = Path(checkpoint_dir), Path(output_dir)
-    if group_size not in GROUP_SIZES:
-        raise ValueError(f"group_size must be one of {GROUP_SIZES}")
-    if os.path.lexists(out):
-        raise FileExistsError(out)
-    hf = json.loads((src / "config.json").read_text())
-    if (
-        hf.get("model_type") != "muse_glimmer"
-        or hf.get("quantization_config")
-        or hf.get("quantization")
-    ):
-        raise ValueError("Expected the original Muse Glimmer BF16 checkpoint")
-    config = hf["text_config"]
-    params = _native_params(config)
+def _load_and_pack_weights(src, config, group_size):
     names = _decoder_weights(config)
     index = json.loads((src / "model.safetensors.index.json").read_text())["weight_map"]
     shards = defaultdict(list)
@@ -302,6 +286,27 @@ def quantize_checkpoint(checkpoint_dir, output_dir, group_size=256):
                         .reshape_as(weight)
                     )
                 packed[key] = _pack(weight, group_size)
+    return packed
+
+
+@torch.no_grad()
+def quantize_checkpoint(checkpoint_dir, output_dir, group_size=256):
+    """Write a state dict for the default fused text decoder."""
+    src, out = Path(checkpoint_dir), Path(output_dir)
+    if group_size not in GROUP_SIZES:
+        raise ValueError(f"group_size must be one of {GROUP_SIZES}")
+    if os.path.lexists(out):
+        raise FileExistsError(out)
+    hf = json.loads((src / "config.json").read_text())
+    if (
+        hf.get("model_type") != "muse_glimmer"
+        or hf.get("quantization_config")
+        or hf.get("quantization")
+    ):
+        raise ValueError("Expected the original Muse Glimmer BF16 checkpoint")
+    config = hf["text_config"]
+    params = _native_params(config)
+    packed = _load_and_pack_weights(src, config, group_size)
     for i in range(config["num_hidden_layers"]):
         for module, projections, fused in (
             ("self_attn", ("q", "k", "v", "og"), "qkv"),
