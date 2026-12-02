@@ -471,6 +471,25 @@ class SiluConfig(GenericNodePartitionerConfig):
         )
 
 
+class MishConfig(GenericNodePartitionerConfig):
+    target_name = "mish.default"
+    supports_bf16 = False
+
+    def supported_precision_types(self) -> List[ConfigPrecisionType]:
+        return [ConfigPrecisionType.FP32]
+
+    def get_original_aten(self) -> Optional[torch._ops.OpOverload]:
+        return torch.ops.aten.mish.default
+
+    def check_constraints(self, node: torch.fx.Node, ep: ExportedProgram) -> bool:
+        if not self.check_common_constraints(node, ep):
+            return False
+        x = get_input_node(node, 0).meta.get("val")
+        # XNNPACK represents a scalar constant as [1], so broadcasting it with
+        # a scalar input would change the output rank.
+        return isinstance(x, torch.Tensor) and x.dtype == torch.float32 and x.dim() > 0
+
+
 class MulConfig(BroadcastBinaryConfig):
     target_name = "mul.Tensor"
 
