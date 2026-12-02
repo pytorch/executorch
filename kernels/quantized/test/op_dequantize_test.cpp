@@ -24,6 +24,7 @@ using std::optional;
 using torch::executor::native::dequantize_per_channel_out;
 using torch::executor::native::dequantize_per_tensor_out;
 using torch::executor::native::dequantize_per_tensor_tensor_args_out;
+using torch::executor::native::dequantize_per_token_out;
 using torch::executor::testing::TensorFactory;
 
 /// A generic smoke test that works for any dtype that supports ones() and
@@ -451,23 +452,89 @@ TEST(OpDequantizeOutTest, DequantizePerChannelWideIntermediates) {
         optional<ScalarType>(ScalarType::Float),
         out_float);
     EXPECT_TENSOR_EQ(out_float, tf_float.full(sizes, 2147483648.0));
+
+    // Eager subtracts in the type promoted from the input and the zero point
+    // tensor, so an Int zero point keeps the difference in int32, which wraps.
+    dequantize_per_channel_out(
+        tf.full(sizes, kMax),
+        scale,
+        tf.make({1}, {-1}),
+        /*axis=*/0,
+        kMin,
+        kMax,
+        ScalarType::Int,
+        optional<ScalarType>(ScalarType::BFloat16),
+        out_bf16);
+    EXPECT_TENSOR_EQ(out_bf16, tf_bf16.full(sizes, -2147483648.0));
+
+    dequantize_per_channel_out(
+        tf.full(sizes, kMax),
+        scale,
+        tf.make({1}, {-1}),
+        /*axis=*/0,
+        kMin,
+        kMax,
+        ScalarType::Int,
+        optional<ScalarType>(ScalarType::Float),
+        out_float);
+    EXPECT_TENSOR_EQ(out_float, tf_float.full(sizes, -2147483648.0));
+
+    // With a Long zero point the difference wraps in int64.
+    TensorFactory<ScalarType::Short> tf_short;
+    dequantize_per_channel_out(
+        tf_short.full(sizes, 1),
+        scale,
+        tf_long.make({1}, {std::numeric_limits<int64_t>::min()}),
+        /*axis=*/0,
+        -32768,
+        32767,
+        ScalarType::Short,
+        optional<ScalarType>(ScalarType::Float),
+        out_float);
+    EXPECT_TENSOR_EQ(out_float, tf_float.full(sizes, -9223372036854775808.0));
   }
 
-  // A contiguous Char input with a Float output can take an optimized path; it
-  // must still multiply by the float64 scale in double, like the other inputs.
+  // A contiguous Char input with a Float output can take an optimized path. It
+  // must give the product by the float64 scale rounded once, whether float
+  // represents the scale exactly (0.125) or not (0.1). Seventeen values reach
+  // the vectorized loop and its scalar tail.
   TensorFactory<ScalarType::Char> tf_char;
-  Tensor out_float = tf_float.zeros({1});
-  dequantize_per_channel_out(
-      tf_char.make({1}, {-124}),
-      tf_double.make({1}, {0.1}),
-      tf_long.make({1}, {0}),
-      /*axis=*/0,
-      -128,
-      127,
-      ScalarType::Char,
-      optional<ScalarType>(ScalarType::Float),
-      out_float);
-  EXPECT_TENSOR_EQ(out_float, tf_float.make({1}, {-12.4}));
+  for (const double channel_scale : {0.1, 0.125}) {
+    std::vector<int8_t> values(17);
+    std::vector<float> expected(17);
+    for (int i = 0; i < 17; ++i) {
+      values[i] = static_cast<int8_t>(-124 + 15 * i);
+      expected[i] = static_cast<float>((values[i] - 3) * channel_scale);
+    }
+    Tensor out_float = tf_float.zeros({1, 17});
+    dequantize_per_channel_out(
+        tf_char.make({1, 17}, values),
+        tf_double.make({1}, {channel_scale}),
+        tf_long.make({1}, {3}),
+        /*axis=*/0,
+        -128,
+        127,
+        ScalarType::Char,
+        optional<ScalarType>(ScalarType::Float),
+        out_float);
+    EXPECT_TENSOR_EQ(out_float, tf_float.make({1, 17}, expected));
+
+    // A zero point outside int8 cannot go through the vectorized loop.
+    for (int i = 0; i < 17; ++i) {
+      expected[i] = static_cast<float>((values[i] - 300) * channel_scale);
+    }
+    dequantize_per_channel_out(
+        tf_char.make({1, 17}, values),
+        tf_double.make({1}, {channel_scale}),
+        tf_long.make({1}, {300}),
+        /*axis=*/0,
+        -1000,
+        1000,
+        ScalarType::Char,
+        optional<ScalarType>(ScalarType::Float),
+        out_float);
+    EXPECT_TENSOR_EQ(out_float, tf_float.make({1, 17}, expected));
+  }
 }
 
 TEST(OpDequantizeOutTest, DequantizePerTensorFollowsEagerArithmetic) {
@@ -538,6 +605,118 @@ TEST(OpDequantizeOutTest, DequantizePerTensorFollowsEagerArithmetic) {
       optional<ScalarType>(ScalarType::Float),
       out_float);
   EXPECT_TENSOR_EQ(out_float, tf_float.make({1}, {2147483648.0}));
+
+  // With a zero point at the int64 limits the difference leaves the int64
+  // range. Eager subtracts in floating point and gives 2^63 or -2^63.
+  TensorFactory<ScalarType::Char> tf_char;
+  TensorFactory<ScalarType::Half> tf_half;
+  constexpr int64_t kLongMin = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kLongMax = std::numeric_limits<int64_t>::max();
+  const float inf = std::numeric_limits<float>::infinity();
+  Tensor out_half = tf_half.zeros({1});
+  for (const auto& [value, zero_point, expected] :
+       {std::tuple<int8_t, int64_t, float>{1, kLongMin, 9223372036854775808.0f},
+        std::tuple<int8_t, int64_t, float>{
+            -2, kLongMax, -9223372036854775808.0f}}) {
+    dequantize_per_tensor_out(
+        tf_char.make({1}, {value}),
+        1.0,
+        zero_point,
+        -128,
+        127,
+        ScalarType::Char,
+        optional<ScalarType>(ScalarType::Float),
+        out_float);
+    EXPECT_TENSOR_EQ(out_float, tf_float.make({1}, {expected}));
+    dequantize_per_tensor_out(
+        tf_char.make({1}, {value}),
+        1.0,
+        zero_point,
+        -128,
+        127,
+        ScalarType::Char,
+        optional<ScalarType>(ScalarType::Half),
+        out_half);
+    EXPECT_TENSOR_EQ(out_half, tf_half.make({1}, {expected > 0 ? inf : -inf}));
+    // The Half difference is already infinite, whatever the scale.
+    dequantize_per_tensor_out(
+        tf_char.make({1}, {value}),
+        0x1p-60,
+        zero_point,
+        -128,
+        127,
+        ScalarType::Char,
+        optional<ScalarType>(ScalarType::Half),
+        out_half);
+    EXPECT_TENSOR_EQ(out_half, tf_half.make({1}, {expected > 0 ? inf : -inf}));
+    dequantize_per_tensor_out(
+        tf_char.make({1}, {value}),
+        1.0,
+        zero_point,
+        -128,
+        127,
+        ScalarType::Char,
+        optional<ScalarType>(ScalarType::BFloat16),
+        out_bf16);
+    EXPECT_TENSOR_EQ(out_bf16, tf_bf16.make({1}, {expected}));
+    dequantize_per_tensor_out(
+        tf_char.make({1}, {value}),
+        1.0,
+        zero_point,
+        -128,
+        127,
+        ScalarType::Char,
+        optional<ScalarType>(ScalarType::Double),
+        out_double);
+    EXPECT_TENSOR_EQ(out_double, tf_double.make({1}, {expected}));
+  }
+}
+
+template <ScalarType OUT_DTYPE>
+void test_dequantize_per_token_channels_last() {
+  TensorFactory<ScalarType::Char> tf;
+  TensorFactory<ScalarType::Double> tf_double;
+  TensorFactory<ScalarType::Long> tf_long;
+  TensorFactory<OUT_DTYPE> tfo;
+
+  // A token spans the last dimension, so here each channel is one token.
+  Tensor out = tfo.channels_last_like(tfo.zeros({1, 2, 1, 2}));
+  dequantize_per_token_out(
+      tf.channels_last_like(tf.ones({1, 2, 1, 2})),
+      tf_double.make({2}, {1.0, 2.0}),
+      tf_long.make({2}, {0, 0}),
+      -128,
+      127,
+      ScalarType::Char,
+      OUT_DTYPE,
+      out);
+  EXPECT_TENSOR_EQ(
+      out, tfo.channels_last_like(tfo.make({1, 2, 1, 2}, {1, 1, 2, 2})));
+
+  // With the token index as zero point, each output is 10 - its token. The
+  // zero point tensor may be Int.
+  TensorFactory<ScalarType::Int> tf_int;
+  out = tfo.channels_last_like(tfo.zeros({2, 2, 2, 3}));
+  dequantize_per_token_out(
+      tf.channels_last_like(tf.full({2, 2, 2, 3}, 10)),
+      tf_double.make({8}, {1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0}),
+      tf_int.make({8}, {0, 1, 2, 3, 4, 5, 6, 7}),
+      -128,
+      127,
+      ScalarType::Char,
+      OUT_DTYPE,
+      out);
+  EXPECT_TENSOR_EQ(
+      out,
+      tfo.channels_last_like(
+          tfo.make({2, 2, 2, 3}, {10, 10, 10, 9, 9, 9, 8, 8, 8, 7, 7, 7,
+                                  6,  6,  6,  5, 5, 5, 4, 4, 4, 3, 3, 3})));
+}
+
+TEST(OpDequantizeOutTest, DequantizePerTokenChannelsLast) {
+  et_pal_init();
+  test_dequantize_per_token_channels_last<ScalarType::Float>();
+  test_dequantize_per_token_channels_last<ScalarType::BFloat16>();
 }
 
 // Per-channel dequantize on a channels-last input. Each element's expected
