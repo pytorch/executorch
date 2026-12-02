@@ -42,6 +42,7 @@ from executorch.backends.cadence.aot.quantizer.patterns import (
 )
 from executorch.backends.cadence.aot.quantizer.quantizer import (
     CadenceAtenQuantizer,
+    CadenceDefaultQuantizer,
     CadenceFusedConvReluQuantizer,
     CadenceQuantizer,
     qconfig_A8W8sym,
@@ -2143,6 +2144,57 @@ class ConvBNReluEndToEndFusionTest(unittest.TestCase):
         self._assert_fused_conv_no_bn(cadence_prog.exported_program().graph_module)
 
 
+class PerTensorRequantEndToEndTest(unittest.TestCase):
+    """The ops that requantize from the Q31 multiplier track the float model.
+
+    Fusion emits a positive multiplier for a positive requantize scale; a
+    reference that negates it flips the output's sign.
+    """
+
+    class LinearModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.linear = torch.nn.Linear(16, 8)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.linear(x)
+
+    class MatmulModel(torch.nn.Module):
+        def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            return torch.matmul(x, y)
+
+    class ReluModel(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.relu(x)
+
+    @parameterized.expand(
+        [
+            ("linear", LinearModel, ((4, 16),)),
+            ("matmul", MatmulModel, ((4, 16), (16, 8))),
+            ("relu", ReluModel, ((4, 16),)),
+        ]
+    )
+    def test_lowered_output_tracks_float(
+        self,
+        _: str,
+        model_class: type[torch.nn.Module],
+        shapes: tuple[tuple[int, ...], ...],
+    ) -> None:
+        torch.manual_seed(0)
+        model = model_class().eval()
+        inputs = tuple(torch.randn(shape) for shape in shapes)
+
+        fused = compiler.quantize_pt2(model, inputs, CadenceDefaultQuantizer())
+        gm = compiler._lower_ep_to_cadence(fused).exported_program().module()
+
+        output = gm(*inputs)
+        expected = model(*inputs)
+        rel_rms = (output - expected).pow(2).mean().sqrt() / expected.std()
+        self.assertLess(
+            rel_rms, 0.1, f"quantized output does not track float: {rel_rms}"
+        )
+
+
 class PerChannelEndToEndTest(unittest.TestCase):
     """Quantize with per-channel weights, lower, and execute the result.
 
@@ -2265,10 +2317,7 @@ class PerChannelEndToEndTest(unittest.TestCase):
         output = gm(*inputs)
         expected = model(*inputs)
         self.assertEqual(output.shape, expected.shape)
-        # No float comparison here. quantized_linear requantizes by
-        # -out_multiplier/2^31 * 2^out_shift (matching the generic kernel) while
-        # fusion emits a positive multiplier, so its output comes out
-        # sign-flipped. That predates per-channel: a per-tensor linear through
-        # CadenceDefaultQuantizer shows the same relative RMS of ~1.9. The conv
-        # test above can compare against float because the conv reference
-        # requantizes from bias_scale/out_scale instead.
+        # No float comparison here: the lowered per-channel linear is 0.17 to
+        # 0.34 relative RMS off the float model, where its convert_pt2e model
+        # is 0.01. The per-tensor linear in PerTensorRequantEndToEndTest
+        # tracks float.
