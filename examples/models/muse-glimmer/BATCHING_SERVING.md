@@ -514,13 +514,26 @@ python -m executorch.examples.models.muse_glimmer.serving.serve_batching \
   --max-context 8192
 ```
 
+For images, export with `export/export_native.py` instead. Besides `model.ptn`,
+it writes the vision encoder to `vision.ptn` and its position embeddings to
+`pos_embed.bin`:
+
+```sh
+python -m executorch.examples.models.muse_glimmer.export.export_native \
+  --hf /path/to/models/mg-hf \
+  --gguf /path/to/models/mg/model.gguf \
+  --mmproj /path/to/models/mg/projector.gguf \
+  --output-dir /path/to/models/mg-native
+```
+
 Sessions are sequences of the engine's cell cache: a batch puts several in one
 forward, and prefix snapshots clone a session's cells rather than copy them.
 The pool holds `--max-context` cells for every resident session
 (`--max-sessions`, `--prefix-cache-entries` snapshots and capture slots), and
 its storage grows with the cells in use. `--max-context` must fit the context
-length the package was exported with. The native worker serves text only and
-reads its weights from the `.ptn`: `--dflash`, `--pos-embed-path` and
-`--data-path` are rejected. `--native-device` picks `cpu` (default) or
-`gpu`, and `--native-kv-dtype` stores the cache as `fp32` (default) or
-`fp16`.
+length the package was exported with. The native worker serves images when
+`vision.ptn` is beside the model, reading the `pos_embed.bin` beside it unless
+`--pos-embed-path` names another; the encoder runs in its own engine context.
+It reads its weights from the `.ptn`: `--dflash` and `--data-path` are
+rejected. `--native-device` picks `cpu` (default) or `gpu`, and
+`--native-kv-dtype` stores the cache as `fp32` (default) or `fp16`.

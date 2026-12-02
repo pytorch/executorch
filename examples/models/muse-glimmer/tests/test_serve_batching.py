@@ -243,11 +243,10 @@ def test_other_backends_reject_native_options(arguments, capsys, extra, message)
     ("extra", "message"),
     [
         (["--dflash"], "does not support --dflash"),
-        (["--pos-embed-path", "FILE"], "omit --pos-embed-path"),
         (["--data-path", "FILE"], "omit --data-path"),
     ],
 )
-def test_native_launcher_rejects_dflash_vision_and_data(
+def test_native_launcher_rejects_dflash_and_data(
     arguments, capsys, tmp_path, extra, message
 ):
     path = tmp_path / "file.bin"
@@ -257,6 +256,16 @@ def test_native_launcher_rejects_dflash_vision_and_data(
         serve_batching._parse_args(arguments + ["--backend", "native"] + extra)
     assert error.value.code == 2
     assert message in capsys.readouterr().err
+
+
+def test_native_launcher_forwards_vision(arguments, tmp_path):
+    table = tmp_path / "pos_embed.bin"
+    table.touch()
+    args = serve_batching._parse_args(
+        arguments + ["--backend", "native", "--pos-embed-path", str(table)]
+    )
+    flags = dict(arg.split("=", 1) for arg in serve_batching._worker_command(args)[1:])
+    assert flags["--pos_embed_path"] == str(table)
 
 
 @pytest.mark.parametrize("shortfall", [0, 1])

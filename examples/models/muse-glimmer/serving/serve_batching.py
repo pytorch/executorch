@@ -8,10 +8,9 @@
 
 Requires an off-graph batching export: export_solo.py --use-offgraph-kv-cache
 for MLX; add --backend cuda for CUDA. Both serve text and images when exported
-with --mmproj. --backend native serves a .ptn from backends/native's
-export_hf_llm.py --offgraph_cache --logits_to_keep selected on the ggml engine
-(text only). DFlash is opt-in and requires a matching export; the legacy
-launcher and runners remain separate.
+with --mmproj. --backend native serves a .ptn from export_native.py on the
+ggml engine, with images when exported with --mmproj. DFlash is opt-in and
+requires a matching export; the legacy launcher and runners remain separate.
 """
 
 import argparse
@@ -175,8 +174,6 @@ def _validate_backend(parser, args):
     if args.backend == "native":
         if args.dflash:
             parser.error("--backend native does not support --dflash")
-        if args.pos_embed_path is not None:
-            parser.error("--backend native serves text only; omit --pos-embed-path")
         if args.data_path is not None:
             parser.error(
                 "--backend native reads its weights from the .ptn; omit --data-path"
