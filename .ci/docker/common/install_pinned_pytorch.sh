@@ -135,8 +135,8 @@ if [[ "${system_name}" == Darwin ]]; then
   platform=$("${python_executable}" -c 'import sysconfig; import platform; v=platform.mac_ver()[0].split(".")[0]; platform=sysconfig.get_platform().split("-"); platform[1]=f"{v}_0"; print("_".join(platform))')
   python_version=$("${python_executable}" -c 'import platform; v=platform.python_version_tuple(); print(f"{v[0]}{v[1]}")')
   torch_release=$(cat version.txt)
-  torch_short_hash=$(git rev-parse --short=7 HEAD)
-  torch_wheel_path="cached_artifacts/pytorch/executorch/pytorch_wheels/${system_name}/${python_version}"
+  torch_short_hash=${expected_pin:0:7}
+  torch_wheel_path="cached_artifacts/pytorch/executorch/pytorch_wheels/${system_name}/${python_version}/${expected_pin}"
   torch_wheel_name="torch-${torch_release}+git${torch_short_hash}-cp${python_version}-cp${python_version}-${platform}.whl"
   cached_torch_wheel="https://gha-artifacts.s3.us-east-1.amazonaws.com/${torch_wheel_path}/${torch_wheel_name//+/%2B}"
   if "${python_executable}" -m pip download --no-deps --dest dist "${cached_torch_wheel}"; then

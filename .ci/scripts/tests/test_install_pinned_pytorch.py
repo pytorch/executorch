@@ -42,7 +42,8 @@ elif name == 'git':
         if not refs:
             sys.exit(2)
     elif args[0] == 'rev-parse':
-        print('a' * (7 if '--short=7' in args else 40))
+        # Git extends the abbreviation when seven characters are ambiguous.
+        print('a' * (8 if '--short=7' in args else 40))
 elif name in ('chosen-python', 'python'):
     if args[:2] == ['-m', 'venv']:
         directory = pathlib.Path(args[-1]) / 'bin'
@@ -111,6 +112,14 @@ class TestPinnedPytorch(unittest.TestCase):
             pin = root / ".ci/docker/ci_commit_pins/pytorch.txt"
             pin.parent.mkdir(parents=True)
             pin.write_text(ref)
+            installer_env = os.environ.copy()
+            for name in (
+                "TORCH_VERSION",
+                "TORCHAUDIO_VERSION",
+                "TORCHVISION_VERSION",
+                "PYTORCH_BUILD_MAX_JOBS",
+            ):
+                installer_env.pop(name, None)
             result = subprocess.run(
                 [
                     "bash",
@@ -119,7 +128,7 @@ class TestPinnedPytorch(unittest.TestCase):
                     str(root),
                 ],
                 env={
-                    **os.environ,
+                    **installer_env,
                     "PATH": f"{root}/bin:" + os.environ["PATH"],
                     "PYTHON_EXECUTABLE": str(root / "bin/chosen-python"),
                     "TMPDIR": str(root),
@@ -300,6 +309,10 @@ class TestPinnedPytorch(unittest.TestCase):
     def test_macos_uses_cached_wheel(self):
         result, calls = self.run_installer(system="Darwin", TEST_CACHE_HIT="1")
         self.assertEqual(result.returncode, 0, result.stderr)
+        download = next(
+            call for call in calls if call[1:4] == ["-m", "pip", "download"]
+        )
+        self.assertIn(f"/{PIN}/", download[-1])
         self.assertFalse(any(call[1:3] == ["-m", "build"] for call in calls))
 
     def test_macos_cache_miss_builds_matching_wheel(self):
