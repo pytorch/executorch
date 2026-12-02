@@ -26,6 +26,7 @@ fbcode_target(
     deps = [
         ":gguf_hf",
         ":hf_utils",
+        ":source_metadata",
         "//caffe2:torch",
         "//executorch/backends/native:lib",
         "//executorch/exir:lib",
@@ -40,6 +41,28 @@ fbcode_target(
         "fbsource//third-party/pypi/safetensors:safetensors",
         "fbsource//third-party/pypi/transformers:transformers",
         "//pytorch/ao:torchao",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "source_metadata",
+    srcs = ["source_metadata.py"],
+    deps = [
+        "fbsource//third-party/pypi/httpx:httpx",
+        "fbsource//third-party/pypi/huggingface-hub:huggingface-hub",
+        "fbsource//third-party/pypi/transformers:transformers",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_test,
+    name = "test_source_metadata",
+    srcs = ["test_source_metadata.py"],
+    deps = [
+        ":source_metadata",
+        "fbsource//third-party/pypi/httpx:httpx",
+        "fbsource//third-party/pypi/huggingface-hub:huggingface-hub",
     ],
 )
 
