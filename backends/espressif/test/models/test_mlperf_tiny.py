@@ -189,9 +189,16 @@ def test_dialect_mlperf_tiny(model_case):
     not os.environ.get("ESPRESSIF_BUILD_DIR"),
     reason="Set ESPRESSIF_BUILD_DIR to the ESP32 build directory",
 )
+@pytest.mark.parametrize(
+    "select_ops", [True, False], ids=["selected", "default_library"]
+)
 @torch.no_grad()
-def test_implementation_mlperf_tiny(model_case, pytestconfig):
+def test_implementation_mlperf_tiny(model_case, pytestconfig, select_ops):
     _, _, tester = model_case
     tester.test_implementation(
-        pytestconfig.rootpath, atol=1e-6, rtol=1e-5, num_inferences=2
+        pytestconfig.rootpath,
+        atol=1e-6,
+        rtol=1e-5,
+        num_inferences=2,
+        select_ops=select_ops,
     )

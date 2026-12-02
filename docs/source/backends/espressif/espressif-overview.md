@@ -217,7 +217,7 @@ idf.py -C examples/espressif/project -B build-esp-ops \
     build flash monitor
 ```
 
-The component registers all portable, Q/DQ and Espressif kernels by default. Add `-DEXECUTORCH_SELECT_OPS_MODEL="$PWD/model_esp_ops.pte"` to narrow registration to the program's operators. Firmware selection works with either the reusable runtime above or one sized for the same selection. This flow does not link the separate `executorch_selected_kernels` or `quantized_ops_lib` registration libraries.
+The component registers all Espressif kernels and a default portable/Q/DQ subset for boundaries and fallback, listed in [`backends/espressif/CMakeLists.txt`](https://github.com/pytorch/executorch/blob/main/backends/espressif/CMakeLists.txt). Add `-DEXECUTORCH_SELECT_OPS_MODEL="$PWD/model_esp_ops.pte"` to replace the default selection with the program's operators, including portable operators outside the default set. Firmware selection works with either the reusable runtime above or one sized for the same selection. This flow does not link the separate `executorch_selected_kernels` or `quantized_ops_lib` registration libraries.
 
 For a BundleIO program (`.bpte`), add `-DET_BUNDLE_IO=ON` with tolerances such as `-DET_ATOL=1e-5 -DET_RTOL=1e-5`. The runner then compares the outputs with the bundled reference outputs and logs `Test_result: PASS` or `FAIL`.
 

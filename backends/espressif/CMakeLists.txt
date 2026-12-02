@@ -36,7 +36,61 @@ if(EXECUTORCH_SELECT_OPS_MODEL)
     LIB_NAME espressif_ops_lib OPS_FROM_MODEL "${EXECUTORCH_SELECT_OPS_MODEL}"
   )
 else()
-  gen_selected_ops(LIB_NAME espressif_ops_lib INCLUDE_ALL_OPS TRUE)
+  # Boundary operations and portable fallbacks for the ESP operator library.
+  set(_default_ops
+      aten::_softmax.out
+      aten::_to_copy.out
+      aten::add.out
+      aten::add.Scalar_out
+      aten::addmm.out
+      aten::alias_copy.out
+      aten::avg_pool2d.out
+      aten::bmm.out
+      aten::cat.out
+      aten::clamp.out
+      aten::clamp.Tensor_out
+      aten::clone.out
+      aten::constant_pad_nd.out
+      aten::convolution.out
+      aten::div.out
+      aten::div.Scalar_out
+      aten::expand_copy.out
+      aten::gelu.out
+      aten::hardtanh.out
+      aten::max_pool2d_with_indices.out
+      aten::mean.out
+      aten::mean.dtype_out
+      aten::mm.out
+      aten::mul.out
+      aten::mul.Scalar_out
+      aten::neg.out
+      aten::permute_copy.out
+      aten::relu.out
+      aten::select_copy.int_out
+      aten::sigmoid.out
+      aten::slice_copy.Tensor_out
+      aten::split_copy.Tensor_out
+      aten::split_with_sizes_copy.out
+      aten::squeeze_copy.dim_out
+      aten::squeeze_copy.dims_out
+      aten::sub.out
+      aten::sub.Scalar_out
+      aten::t_copy.out
+      aten::tanh.out
+      aten::transpose_copy.int_out
+      aten::unbind_copy.int_out
+      aten::unsqueeze_copy.out
+      aten::view_copy.out
+      quantized_decomposed::dequantize_per_channel.out
+      quantized_decomposed::dequantize_per_tensor.out
+      quantized_decomposed::quantize_per_channel.out
+      quantized_decomposed::quantize_per_tensor.out
+  )
+  list(JOIN _default_ops "," _default_ops)
+  gen_selected_ops(
+    LIB_NAME espressif_ops_lib OPS_SCHEMA_YAML "${_esp_yaml}" ROOT_OPS
+    "${_default_ops}"
+  )
 endif()
 merge_yaml(
   FUNCTIONS_YAML "${_esp_yaml}" FALLBACK_YAML "${_quantized_yaml}" OUTPUT_DIR

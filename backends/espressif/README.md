@@ -398,9 +398,11 @@ that pool on the portable path.
 
 For this flow, build the existing runner with `-DET_ESPRESSIF_OPS=ON` and
 `-DET_ESPNN_BACKEND=OFF`, using `model_esp_ops.pte` as the model. The component
-registers the portable, Q/DQ and Espressif kernels together. It includes the
-whole library by default; `EXECUTORCH_SELECT_OPS_MODEL` optionally narrows
-registration to the operators used by one or more PTE files.
+registers all Espressif kernels together with a default set of portable and
+Q/DQ kernels for boundaries and fallback. The default set is listed in
+[`CMakeLists.txt`](CMakeLists.txt). `EXECUTORCH_SELECT_OPS_MODEL` optionally
+replaces that selection with the operators used by one or more PTE files,
+including portable operators outside the default set.
 `to_espnn_edge()` is the separate delegate entry point; its former
 `use_operator_library` option is replaced by this recipe.
 
@@ -502,10 +504,11 @@ idf.py -C examples/espressif/project -B build-esp-ops \
     build flash monitor
 ```
 
-This registers all portable, Q/DQ and Espressif operators. Add
+This registers all Espressif operators and the default portable/Q/DQ subset. Add
 `-DEXECUTORCH_SELECT_OPS_MODEL="$PWD/model_esp_ops.pte"` to register only that
-program's operators. Firmware selection also works with the reusable runtime
-above; rebuilding the runtime is only needed to reduce its registry capacity.
+program's operators, including any portable operators it needs outside the
+default set. Firmware selection also works with the reusable runtime above;
+rebuilding the runtime is only needed to reduce its registry capacity.
 The operator-library runner does not link the separate
 `executorch_selected_kernels` or `quantized_ops_lib` registration libraries.
 
