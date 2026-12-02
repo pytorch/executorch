@@ -17,6 +17,9 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[3]
+TEST_URL = (
+    "https://example.invalid/archive.zip"  # @lint-ignore: intentional test address
+)
 SPEC = importlib.util.spec_from_file_location(
     "install_cuda_redist", ROOT / ".ci/scripts/wheel/install_cuda_redist.py"
 )
@@ -54,7 +57,7 @@ class CudaRedistDownloadTest(unittest.TestCase):
                     "urlopen",
                     side_effect=[failure, Response(b"complete")],
                 ) as request, mock.patch.object(REDIST.time, "sleep"):
-                    REDIST._fetch("https://example.invalid/archive.zip", destination)
+                    REDIST._fetch(TEST_URL, destination)
                 self.assertEqual(request.call_count, 2)
                 self.assertEqual(destination.read_bytes(), b"complete")
                 self.assertEqual(list(Path(directory).iterdir()), [destination])
@@ -63,14 +66,12 @@ class CudaRedistDownloadTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             destination = Path(directory) / "archive.zip"
             destination.write_bytes(b"previous")
-            failure = urllib.error.HTTPError(
-                "https://example.invalid/archive.zip", 403, "Forbidden", None, None
-            )
+            failure = urllib.error.HTTPError(TEST_URL, 403, "Forbidden", None, None)
             with mock.patch.object(
                 REDIST.urllib.request, "urlopen", side_effect=failure
             ) as request, mock.patch.object(REDIST.time, "sleep") as sleep:
                 with self.assertRaises(urllib.error.HTTPError):
-                    REDIST._fetch("https://example.invalid/archive.zip", destination)
+                    REDIST._fetch(TEST_URL, destination)
             self.assertEqual(request.call_count, 1)
             sleep.assert_not_called()
             self.assertEqual(destination.read_bytes(), b"previous")
@@ -85,7 +86,7 @@ class CudaRedistDownloadTest(unittest.TestCase):
                 side_effect=urllib.error.URLError("connection reset"),
             ) as request, mock.patch.object(REDIST.time, "sleep"):
                 with self.assertRaises(urllib.error.URLError):
-                    REDIST._fetch("https://example.invalid/archive.zip", destination)
+                    REDIST._fetch(TEST_URL, destination)
             self.assertEqual(request.call_count, 3)
             self.assertEqual(destination.read_bytes(), b"previous")
             self.assertFalse(destination.with_name("archive.zip.part").exists())
