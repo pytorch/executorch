@@ -137,6 +137,24 @@ class TestMemoryFormatOpsPass(unittest.TestCase):
             output = module.run_method("forward", (torch.tensor(size), y))[0]
             self.assertTrue(torch.equal(output, y.expand(size, 3)))
 
+    def test_masked_transpose_data_dependent_size(self) -> None:
+        # Mask leaves unknown row count u, so contiguous transpose has strides (u, 1).
+        class MaskTranspose(torch.nn.Module):
+            def forward(self, x: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
+                return x[keep].transpose(0, 1).contiguous() * 2
+
+        model = MaskTranspose()
+        x = torch.randn(4, 3)
+        keep = torch.tensor([True, False, True, False])
+        ep = export(model, (x, keep))
+        program = to_edge_transform_and_lower(ep).to_executorch()
+        module = _load_for_executorch_from_buffer(program.buffer)
+
+        for rows in (0, 1, 2):
+            keep = torch.arange(4) < rows
+            output = module.run_method("forward", (x, keep))[0]
+            self.assertTrue(torch.equal(output, model(x, keep)))
+
     def test_op_empty_like_follows_layout_of_input(self) -> None:
         class EmptyLikeCopy(torch.nn.Module):
             def __init__(self, transform=lambda x: x, **kwargs):
