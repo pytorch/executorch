@@ -328,6 +328,12 @@ if(EXECUTORCH_BUILD_NATIVE_CPU)
       # CPU engine: functionalize_aliases rejects the select.int view.
       gdn_float.recurrent_qwen35_f32
       gdn_float.recurrent_small_f32
+      # CPU engine has no provider for aten.silu.default.
+      silu_float.activation_bf16
+      silu_float.activation_f16
+      silu_float.activation_f32
+      moe_float.quantized_experts_top2_f32
+      moe_float.quantized_experts_top8_f32
       # CPU engine: functionalize_aliases rejects the expand view.
       moe_float.quantized_experts_top1_f32
       # CPU engine: provider selection fails (error 16).
