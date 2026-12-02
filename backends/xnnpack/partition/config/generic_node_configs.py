@@ -652,6 +652,38 @@ class ViewCopyConfig(GenericNodePartitionerConfig):
         return True
 
 
+class SqueezeDimsConfig(GenericNodePartitionerConfig):
+    target_name = "squeeze_copy.dims"
+
+    def supported_precision_types(self) -> List[ConfigPrecisionType]:
+        return [ConfigPrecisionType.FP32, ConfigPrecisionType.STATIC_QUANT]
+
+    def check_constraints(self, node: torch.fx.Node, ep: ExportedProgram) -> bool:
+        if not self.check_common_constraints(node, ep):
+            return False
+        input_node = get_input_node(node, 0)
+        if is_shape_dynamic(input_node):
+            why(node, reason="Squeeze to a fixed reshape requires a static input shape")
+            return False
+        if is_dequant(input_node) and len(node.users) == 1:
+            user = next(iter(node.users))
+            # A folded reshape copies quantized bytes. It cannot requantize or
+            # remap a per-channel axis after singleton dimensions are removed.
+            if is_quant(user) and not (
+                format_target_name(input_node.target.__name__)
+                == "dequantize_per_tensor.default"
+                and format_target_name(user.target.__name__)
+                == "quantize_per_tensor.default"
+                and _q_dq_quantization_params_match(input_node, user, ep)
+            ):
+                why(
+                    node,
+                    reason="Quantized squeeze requires matching static per-tensor qparams",
+                )
+                return False
+        return True
+
+
 class FloorConfig(GenericNodePartitionerConfig):
     target_name = "floor.default"
 
