@@ -10,6 +10,7 @@
 #include <executorch/backends/cuda/runtime/backend_options.h>
 #include <executorch/backends/cuda/runtime/cuda_kv_cache.h>
 #include <executorch/backends/cuda/runtime/cuda_kv_pool.h>
+#include <executorch/backends/cuda/runtime/cuda_virtual_buffer.h>
 #include <executorch/extension/cuda/cuda_allocator.h>
 #include <executorch/extension/llm/cache/cache_registry.h>
 #include <executorch/extension/llm/cache/cell_cache.h>
@@ -21,6 +22,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <numeric>
 #include <string>
@@ -483,13 +485,15 @@ TEST_F(CudaKVCacheTest, GrowthIsOrderedOnTheStepStream) {
 }
 
 TEST_F(CudaKVCacheTest, FailedGrowthLeavesTheCacheAsItWas) {
-  // Layer 0 grows first and fits; layer 1 is sized so its growth cannot be
-  // allocated on any device (tens of GB per row times tens of thousands of
-  // rows), so the failure lands after one layer has already grown.
+  // Layer 0 grows first and fits (4 MiB, so where the pool grows in place it
+  // spans two granules and maps the second); layer 1 is sized so its growth
+  // cannot be allocated on any device (tens of GB per row times tens of
+  // thousands of rows), so the failure lands after one layer has already
+  // grown.
   constexpr int kHugeDim = 1 << 22;
   cache::CacheGeometry geometry;
   geometry.layers = {
-      {{cache::LayerPolicy::Kind::Flat, 0}, kHeads, kDim},
+      {{cache::LayerPolicy::Kind::Flat, 0}, kHeads, 2 * kDim},
       {{cache::LayerPolicy::Kind::Flat, 0}, 1, kHugeDim},
   };
   auto cache_ptr = make_cache(geometry, config(1 << 16, 4, 1 << 16));
@@ -538,13 +542,20 @@ TEST_F(CudaKVCacheTest, FailedGrowthLeavesTheCacheAsItWas) {
   EXPECT_EQ(container.bound["small_k"].data, small_k);
   EXPECT_EQ(container.bound["huge_k"].data, huge_k);
   EXPECT_EQ(read_rows(small_k, 3), history);
+  if (cu::CudaVirtualBuffer::granularity(0) > 0) {
+    EXPECT_EQ(cu::CudaVirtualBuffer::arena_bytes(0) % (1 << 20), 0u);
+  }
 
   // And the cache is still usable: a step that fits runs, and a modest growth
   // succeeds.
   ASSERT_EQ(kv.prepare_step(1, cudaStreamPerThread), Error::Ok);
   ASSERT_EQ(kv.commit_step(1), Error::Ok);
   ASSERT_EQ(kv.prepare_step(1, cudaStreamPerThread), Error::Ok);
-  EXPECT_EQ(kv.metrics().flat_capacity, 8);
+  // Copying growth doubles; mapping adds an eighth (nothing here, at 4 rows)
+  // and layer 1's 8 MiB rows map exactly.
+  EXPECT_EQ(
+      kv.metrics().flat_capacity,
+      cu::CudaVirtualBuffer::granularity(0) > 0 ? 5 : 8);
   EXPECT_EQ(kv.metrics().growth_count, 1);
   kv.forget_handle(&handle);
 }
@@ -5333,4 +5344,880 @@ TEST_F(CudaBatchedSequenceCacheTest, BuilderValidatesAndIsRegistered) {
   ASSERT_TRUE(built.ok());
   EXPECT_NE(built.get()->as<cache::BatchControl>(), nullptr);
   EXPECT_NE(built.get()->as<cu::CudaKVCache>(), nullptr);
+}
+
+// Layers spanning several mapping granules grow by mapping more of their
+// reservation: the storage, its bindings and a captured graph all stay, and
+// the rows already written are never copied.
+TEST_F(CudaKVCacheTest, GrowthInPlaceKeepsBindingsAndCapturedGraphs) {
+  const size_t granule = cu::CudaVirtualBuffer::granularity(0);
+  if (granule == 0) {
+    GTEST_SKIP() << "no CUDA virtual memory management";
+  }
+  constexpr int kWideHeads = 8;
+  constexpr int kWideDim = 128;
+  constexpr size_t kRowBytes = kWideHeads * kWideDim * sizeof(uint16_t);
+  const int64_t granule_rows = static_cast<int64_t>(granule / kRowBytes);
+  const int capacity = static_cast<int>(4 * granule_rows);
+  cache::CacheGeometry geometry;
+  geometry.layers = {
+      {{cache::LayerPolicy::Kind::Flat, 0}, kWideHeads, kWideDim}};
+  auto cache_ptr =
+      make_cache(geometry, config(capacity, 4, static_cast<int>(granule_rows)));
+  ASSERT_NE(cache_ptr, nullptr);
+  auto& kv = *cache_ptr->as<cu::CudaKVCache>();
+  FakeContainer container{
+      {"flat_k", "flat_v"},
+      {"__et_offgraph_kv_layer_0_k", "__et_offgraph_kv_layer_0_v"},
+      {},
+      0};
+  auto handle = make_handle(container);
+  ASSERT_TRUE(kv.note_handle(&handle).get());
+
+  // Four rows asked for, a whole granule held.
+  ASSERT_EQ(kv.prepare_step(3, cudaStreamPerThread), Error::Ok);
+  EXPECT_EQ(kv.metrics().flat_capacity, granule_rows);
+  ASSERT_EQ(kv.rebind_for_execute(&handle), Error::Ok);
+  void* const flat_k = container.bound["flat_k"].data;
+  std::vector<uint8_t> history(3 * kRowBytes);
+  for (size_t index = 0; index < history.size(); ++index) {
+    history[index] = static_cast<uint8_t>(index * 7 + 1);
+  }
+  ASSERT_EQ(
+      cudaMemcpy(
+          flat_k, history.data(), history.size(), cudaMemcpyHostToDevice),
+      cudaSuccess);
+  auto& graph = handle.cuda_graph_state;
+  graph.phase = cu::CudaGraphPhase::Replay;
+  void* static_input = nullptr;
+  ASSERT_EQ(cudaMalloc(&static_input, 16), cudaSuccess);
+  graph.static_input_ptrs = {static_input};
+  graph.static_input_nbytes = {16};
+  graph.static_input_sizes = {{4}};
+  ASSERT_EQ(kv.commit_step(3), Error::Ok);
+  ASSERT_EQ(kv.prepare_step(granule_rows - 3, cudaStreamPerThread), Error::Ok);
+  ASSERT_EQ(kv.commit_step(granule_rows - 3), Error::Ok);
+  EXPECT_EQ(kv.metrics().growth_count, 0);
+
+  const int updates = container.updates;
+  ASSERT_EQ(kv.prepare_step(1, cudaStreamPerThread), Error::Ok);
+  ASSERT_EQ(kv.rebind_for_execute(&handle), Error::Ok);
+  const auto grown = kv.metrics();
+  EXPECT_EQ(grown.growth_count, 1);
+  EXPECT_EQ(grown.flat_capacity, 2 * granule_rows);
+  EXPECT_EQ(
+      grown.allocated_bytes,
+      static_cast<int64_t>(2 * 2 * granule_rows * kRowBytes));
+  EXPECT_EQ(container.updates, updates);
+  EXPECT_EQ(container.bound["flat_k"].data, flat_k);
+  EXPECT_EQ(graph.phase, cu::CudaGraphPhase::Replay);
+  EXPECT_EQ(graph.static_input_ptrs.size(), 1);
+
+  std::vector<uint8_t> read(history.size());
+  ASSERT_EQ(
+      cudaMemcpy(read.data(), flat_k, read.size(), cudaMemcpyDeviceToHost),
+      cudaSuccess);
+  EXPECT_EQ(read, history);
+  // The newly mapped rows are usable up to the last one held.
+  auto* last = static_cast<uint8_t*>(flat_k) +
+      (2 * granule_rows - 1) * static_cast<int64_t>(kRowBytes);
+  ASSERT_EQ(
+      cudaMemcpy(last, history.data(), kRowBytes, cudaMemcpyHostToDevice),
+      cudaSuccess);
+  std::vector<uint8_t> row(kRowBytes);
+  ASSERT_EQ(
+      cudaMemcpy(row.data(), last, kRowBytes, cudaMemcpyDeviceToHost),
+      cudaSuccess);
+  EXPECT_TRUE(std::equal(row.begin(), row.end(), history.begin()));
+  ASSERT_EQ(kv.commit_step(1), Error::Ok);
+  kv.forget_handle(&handle);
+  EXPECT_EQ(cudaFree(static_input), cudaSuccess);
+}
+
+// A pool kept on the copying path moves its storage as it grows even where
+// it could grow in place.
+TEST_F(CudaKVPoolTest, CopyingGrowthCanBeChosenForLargeLayers) {
+  const size_t granule = cu::CudaVirtualBuffer::granularity(0);
+  if (granule == 0) {
+    GTEST_SKIP() << "no CUDA virtual memory management";
+  }
+  constexpr int kWideHeads = 8;
+  constexpr int kWideDim = 128;
+  const int64_t rows =
+      static_cast<int64_t>(2 * granule / (kWideHeads * kWideDim * 2));
+  for (const bool in_place : {true, false}) {
+    cu::CudaKVPool pool(
+        {{kWideHeads, kWideDim, rows, /*growable=*/true}},
+        {},
+        slimc10::ScalarType::BFloat16,
+        4);
+    pool.set_in_place_growth(in_place);
+    FakeContainer container{
+        {"k", "v"},
+        {"__et_offgraph_kv_layer_0_k", "__et_offgraph_kv_layer_0_v"},
+        {},
+        0};
+    for (const char* fqn :
+         {"__et_offgraph_kv_layer_0_k", "__et_offgraph_kv_layer_0_v"}) {
+      declare(
+          container,
+          fqn,
+          slimc10::ScalarType::BFloat16,
+          {1, rows, kWideHeads, kWideDim});
+    }
+    auto handle = make_handle(container);
+    ASSERT_TRUE(pool.note_handle(&handle).get());
+    ASSERT_EQ(pool.prepare(4, 0, cudaStreamPerThread), Error::Ok);
+    EXPECT_EQ(pool.grows_in_place(), in_place);
+    EXPECT_EQ(pool.rows(), in_place ? rows / 2 : 4);
+    void* const k = pool.layer_data(0, false);
+    ASSERT_EQ(pool.mark_step_done(cudaStreamPerThread), Error::Ok);
+    ASSERT_EQ(pool.prepare(rows, 4, cudaStreamPerThread), Error::Ok);
+    EXPECT_EQ(pool.rows(), rows);
+    EXPECT_EQ(pool.growth_count(), 1);
+    EXPECT_EQ(pool.layer_data(0, false) == k, in_place);
+    pool.forget_handle(&handle);
+  }
+}
+
+// In a pool that grows in place, a growable layer within one granule is
+// allocated whole and never grows; the layer spanning several granules maps
+// more as the shared rows grow, and neither moves.
+TEST_F(CudaKVPoolTest, SmallGrowableLayersAreHeldWholeBesideMappedOnes) {
+  const size_t granule = cu::CudaVirtualBuffer::granularity(0);
+  if (granule == 0) {
+    GTEST_SKIP() << "no CUDA virtual memory management";
+  }
+  constexpr int kWideHeads = 8;
+  constexpr int kWideDim = 128;
+  constexpr int64_t kWideRowBytes = kWideHeads * kWideDim * 2;
+  const int64_t granule_rows = static_cast<int64_t>(granule) / kWideRowBytes;
+  cu::CudaKVPool pool(
+      {{kWideHeads, kWideDim, 4 * granule_rows, /*growable=*/true},
+       {kHeads, kDim, kDeclaredRows, /*growable=*/true}},
+      {},
+      slimc10::ScalarType::BFloat16,
+      4);
+  FakeContainer container{
+      {"wide_k", "wide_v", "small_k", "small_v"},
+      {"__et_offgraph_kv_layer_0_k",
+       "__et_offgraph_kv_layer_0_v",
+       "__et_offgraph_kv_layer_1_k",
+       "__et_offgraph_kv_layer_1_v"},
+      {},
+      0};
+  const auto bf16 = slimc10::ScalarType::BFloat16;
+  for (const char* fqn :
+       {"__et_offgraph_kv_layer_0_k", "__et_offgraph_kv_layer_0_v"}) {
+    declare(container, fqn, bf16, {1, 4 * granule_rows, kWideHeads, kWideDim});
+  }
+  for (const char* fqn :
+       {"__et_offgraph_kv_layer_1_k", "__et_offgraph_kv_layer_1_v"}) {
+    declare(container, fqn, bf16, {1, kDeclaredRows, kHeads, kDim});
+  }
+  auto handle = make_handle(container);
+  ASSERT_TRUE(pool.note_handle(&handle).get());
+  ASSERT_EQ(pool.prepare(4, 0, cudaStreamPerThread), Error::Ok);
+  EXPECT_TRUE(pool.grows_in_place());
+  EXPECT_EQ(pool.rows(), granule_rows);
+  const int64_t small_bytes = 2 * kDeclaredRows * kRow * 2;
+  EXPECT_EQ(
+      pool.allocated_bytes(), 2 * static_cast<int64_t>(granule) + small_bytes);
+  void* const wide = pool.layer_data(0, false);
+  void* const small = pool.layer_data(1, true);
+  ASSERT_EQ(pool.mark_step_done(cudaStreamPerThread), Error::Ok);
+
+  ASSERT_EQ(
+      pool.prepare(granule_rows + 1, granule_rows, cudaStreamPerThread),
+      Error::Ok);
+  EXPECT_EQ(pool.rows(), 2 * granule_rows);
+  EXPECT_EQ(pool.growth_count(), 1);
+  EXPECT_EQ(
+      pool.allocated_bytes(), 4 * static_cast<int64_t>(granule) + small_bytes);
+  EXPECT_EQ(pool.layer_data(0, false), wide);
+  EXPECT_EQ(pool.layer_data(1, true), small);
+  pool.forget_handle(&handle);
+}
+
+// A page pool: storage FQNs named by model layer, a [rows, H, D] declaration,
+// side buffers in one block, growth toward a target with a fallback to what is
+// needed, and a trim that gives back the tail without moving anything.
+TEST_F(CudaKVPoolTest, PagePoolMapsAheadAndTrimsInPlace) {
+  const size_t granule = cu::CudaVirtualBuffer::granularity(0);
+  if (granule == 0) {
+    GTEST_SKIP() << "no CUDA virtual memory management";
+  }
+  constexpr int64_t kRowBytes = kRow * 2;
+  const int64_t granule_rows = static_cast<int64_t>(granule) / kRowBytes;
+  const int64_t declared = 8 * granule_rows;
+  cu::CudaKVPool pool(
+      {{kHeads, kDim, declared, /*growable=*/true, /*fqn_id=*/3}},
+      {{"__et_offgraph_kv_seq_info", slimc10::ScalarType::Int, {6, 5}},
+       {"__et_offgraph_kv_seq_cols", slimc10::ScalarType::Long, {3}}},
+      slimc10::ScalarType::BFloat16,
+      granule_rows);
+  FakeContainer container{
+      {"k", "v", "info", "cols"},
+      {"__et_offgraph_kv_layer_3_k",
+       "__et_offgraph_kv_layer_3_v",
+       "__et_offgraph_kv_seq_info",
+       "__et_offgraph_kv_seq_cols"},
+      {},
+      0};
+  const auto bf16 = slimc10::ScalarType::BFloat16;
+  for (const char* fqn :
+       {"__et_offgraph_kv_layer_3_k", "__et_offgraph_kv_layer_3_v"}) {
+    declare(container, fqn, bf16, {declared, kHeads, kDim});
+  }
+  declare(
+      container, "__et_offgraph_kv_seq_info", slimc10::ScalarType::Int, {6, 5});
+  declare(
+      container, "__et_offgraph_kv_seq_cols", slimc10::ScalarType::Long, {3});
+  auto handle = make_handle(container);
+  ASSERT_TRUE(pool.note_handle(&handle).get());
+  ASSERT_EQ(pool.validate(), Error::Ok);
+  ASSERT_EQ(
+      pool.ensure_rows(10, 2 * granule_rows, cudaStreamPerThread), Error::Ok);
+  EXPECT_TRUE(pool.grows_in_place());
+  EXPECT_EQ(pool.rows(), 2 * granule_rows);
+  // One block, the second buffer aligned after the first.
+  EXPECT_EQ(pool.side_buffer(0), pool.side_block());
+  EXPECT_EQ(
+      static_cast<uint8_t*>(pool.side_buffer(1)) -
+          static_cast<uint8_t*>(pool.side_block()),
+      static_cast<ptrdiff_t>(pool.side_offset(1)));
+  EXPECT_EQ(pool.side_offset(1) % 256, 0u);
+  ASSERT_EQ(pool.bind(&handle), Error::Ok);
+  EXPECT_EQ(
+      container.bound["k"].sizes,
+      (std::vector<int64_t>{declared, kHeads, kDim}));
+  void* const k = container.bound["k"].data;
+  const int updates = container.updates;
+
+  // Needed rows already held: a pool that maps grows ahead anyway.
+  ASSERT_EQ(
+      pool.ensure_rows(2 * granule_rows, 4 * granule_rows, cudaStreamPerThread),
+      Error::Ok);
+  EXPECT_EQ(pool.rows(), 4 * granule_rows);
+  ASSERT_EQ(pool.bind(&handle), Error::Ok);
+  EXPECT_EQ(container.updates, updates);
+  EXPECT_EQ(pool.layer_data(0, false), k);
+  // A target no device holds falls back to what is needed.
+  ASSERT_EQ(
+      pool.ensure_rows(5 * granule_rows, declared * 1024, cudaStreamPerThread),
+      Error::Ok);
+  EXPECT_GE(pool.rows(), 5 * granule_rows);
+  const int64_t held = pool.allocated_bytes();
+  ASSERT_EQ(pool.synchronize(true), Error::Ok);
+  ASSERT_EQ(pool.trim_in_place(granule_rows), Error::Ok);
+  EXPECT_LT(pool.allocated_bytes(), held);
+  EXPECT_GE(pool.rows(), granule_rows);
+  EXPECT_EQ(pool.layer_data(0, false), k);
+  // The rows kept are still mapped and writable.
+  std::vector<uint16_t> row(kRow, 7);
+  ASSERT_EQ(
+      cudaMemcpy(
+          static_cast<uint8_t*>(k) + (granule_rows - 1) * kRowBytes,
+          row.data(),
+          kRowBytes,
+          cudaMemcpyHostToDevice),
+      cudaSuccess);
+  // Growing again reuses the arena's chunks.
+  ASSERT_EQ(
+      pool.ensure_rows(3 * granule_rows, 3 * granule_rows, cudaStreamPerThread),
+      Error::Ok);
+  EXPECT_GE(pool.rows(), 3 * granule_rows);
+  EXPECT_EQ(pool.layer_data(0, false), k);
+  pool.forget_handle(&handle);
+}
+
+using VmmFaults = cu::CudaVirtualBuffer::FaultInjection;
+VmmFaults fail_create_from(int nth) {
+  VmmFaults faults;
+  faults.fail_create_from = nth;
+  return faults;
+}
+VmmFaults fail_map_from(int nth) {
+  VmmFaults faults;
+  faults.fail_map_from = nth;
+  return faults;
+}
+VmmFaults fail_reserve() {
+  VmmFaults faults;
+  faults.fail_reserve = true;
+  return faults;
+}
+VmmFaults fail_set_access() {
+  VmmFaults faults;
+  faults.fail_set_access = true;
+  return faults;
+}
+VmmFaults no_vmm() {
+  VmmFaults faults;
+  faults.no_vmm = true;
+  return faults;
+}
+
+// Fault injection resets itself, so a failing check cannot leak it into later
+// tests.
+struct InjectedFaults {
+  explicit InjectedFaults(const VmmFaults& faults) {
+    cu::CudaVirtualBuffer::set_fault_injection(faults);
+  }
+  ~InjectedFaults() {
+    cu::CudaVirtualBuffer::set_fault_injection({});
+  }
+};
+
+// A wide pool layer (several granules) over one flat model layer, with its
+// container: what the in-place tests below grow.
+struct WidePool {
+  static constexpr int kWideHeads = 8;
+  static constexpr int kWideDim = 128;
+  static constexpr int64_t kWideRowBytes = kWideHeads * kWideDim * 2;
+  int64_t granule_rows;
+  int64_t declared;
+  std::unique_ptr<cu::CudaKVPool> pool;
+  FakeContainer container;
+  cu::CudaDelegateHandle handle;
+
+  WidePool(size_t granule, int64_t granules)
+      : granule_rows(static_cast<int64_t>(granule) / kWideRowBytes),
+        declared(granules * granule_rows) {
+    pool = std::make_unique<cu::CudaKVPool>(
+        std::vector<cu::CudaKVPool::Layer>{
+            {kWideHeads, kWideDim, declared, /*growable=*/true}},
+        std::vector<cu::CudaKVPool::SideBuffer>{},
+        slimc10::ScalarType::BFloat16,
+        4);
+    container = FakeContainer{
+        {"k", "v"},
+        {"__et_offgraph_kv_layer_0_k", "__et_offgraph_kv_layer_0_v"},
+        {},
+        0};
+    for (const char* fqn :
+         {"__et_offgraph_kv_layer_0_k", "__et_offgraph_kv_layer_0_v"}) {
+      declare(
+          container,
+          fqn,
+          slimc10::ScalarType::BFloat16,
+          {1, declared, kWideHeads, kWideDim});
+    }
+    handle = make_handle(container);
+  }
+  ~WidePool() {
+    pool->forget_handle(&handle);
+  }
+};
+
+// A map() that fails gives back what it took: chunks it took from the arena
+// return to it, and chunks it created go back to the driver instead of
+// filling the arena with memory no other allocator could then use.
+TEST(CudaVirtualBufferTest, FailedMapRestoresTheArenaAndReleasesFreshChunks) {
+  const size_t granule = cu::CudaVirtualBuffer::granularity(0);
+  if (granule == 0) {
+    GTEST_SKIP() << "no CUDA virtual memory management";
+  }
+  cu::CudaVirtualBuffer::release_arena(0);
+  auto keeper = cu::CudaVirtualBuffer::reserve(0, granule);
+  ASSERT_TRUE(keeper.ok()); // keeps the arena alive between buffers
+  {
+    // One spare chunk of two granules in the arena.
+    auto donor = cu::CudaVirtualBuffer::reserve(0, 2 * granule);
+    ASSERT_TRUE(donor.ok());
+    ASSERT_EQ(donor.get()->map(2 * granule), Error::Ok);
+    donor.get()->truncate(0);
+  }
+  const size_t arena = cu::CudaVirtualBuffer::arena_bytes(0);
+  ASSERT_EQ(arena, 2 * granule);
+  auto buffer = cu::CudaVirtualBuffer::reserve(0, size_t{512} << 20);
+  ASSERT_TRUE(buffer.ok());
+  const size_t created = cu::CudaVirtualBuffer::chunks_created();
+  const size_t released = cu::CudaVirtualBuffer::chunks_released();
+  {
+    // 160 MiB: the spare chunk, then 64 MiB chunks; the third creation and
+    // every later one (the retry included) run out of memory.
+    InjectedFaults faults(fail_create_from(3));
+    bool reclaimed = false;
+    cu::CudaVirtualBuffer::MapOptions options;
+    options.reclaim = [&] { reclaimed = true; };
+    EXPECT_EQ(
+        buffer.get()->map(size_t{160} << 20, options),
+        Error::MemoryAllocationFailed);
+    EXPECT_TRUE(reclaimed);
+  }
+  EXPECT_EQ(buffer.get()->mapped_bytes(), 0u);
+  EXPECT_EQ(cu::CudaVirtualBuffer::chunks_created() - created, 2u);
+  EXPECT_EQ(cu::CudaVirtualBuffer::chunks_released() - released, 2u);
+  EXPECT_EQ(cu::CudaVirtualBuffer::arena_bytes(0), arena);
+  // A mapping the driver refuses (not out of memory) rolls back the same way.
+  {
+    InjectedFaults faults(fail_map_from(2));
+    EXPECT_EQ(buffer.get()->map(size_t{160} << 20), Error::Internal);
+  }
+  EXPECT_EQ(buffer.get()->mapped_bytes(), 0u);
+  EXPECT_EQ(
+      cu::CudaVirtualBuffer::chunks_created(),
+      cu::CudaVirtualBuffer::chunks_released() - released + created);
+  EXPECT_EQ(cu::CudaVirtualBuffer::arena_bytes(0), arena);
+  // And it still maps once the faults are gone.
+  ASSERT_EQ(buffer.get()->map(4 * granule), Error::Ok);
+  EXPECT_EQ(buffer.get()->mapped_bytes(), 4 * granule);
+}
+
+// A quiet map (mapping ahead) never reclaims, and refuses what the device's
+// free memory cannot hold without asking the driver.
+TEST(CudaVirtualBufferTest, QuietMapNeitherReclaimsNorProbes) {
+  const size_t granule = cu::CudaVirtualBuffer::granularity(0);
+  if (granule == 0) {
+    GTEST_SKIP() << "no CUDA virtual memory management";
+  }
+  cu::CudaVirtualBuffer::release_arena(0);
+  size_t free_bytes = 0;
+  size_t total_bytes = 0;
+  ASSERT_EQ(cudaMemGetInfo(&free_bytes, &total_bytes), cudaSuccess);
+  auto buffer = cu::CudaVirtualBuffer::reserve(0, total_bytes);
+  ASSERT_TRUE(buffer.ok());
+  bool reclaimed = false;
+  cu::CudaVirtualBuffer::MapOptions quiet;
+  quiet.quiet = true;
+  quiet.reclaim = [&] { reclaimed = true; };
+  {
+    InjectedFaults faults(VmmFaults{});
+    EXPECT_EQ(
+        buffer.get()->map(free_bytes + (size_t{1} << 30), quiet),
+        Error::MemoryAllocationFailed);
+    EXPECT_EQ(cu::CudaVirtualBuffer::create_attempts(), 0);
+  }
+  {
+    InjectedFaults faults(fail_create_from(1));
+    EXPECT_EQ(
+        buffer.get()->map(4 * granule, quiet), Error::MemoryAllocationFailed);
+    EXPECT_EQ(cu::CudaVirtualBuffer::create_attempts(), 1); // no retry
+  }
+  EXPECT_FALSE(reclaimed);
+  EXPECT_EQ(buffer.get()->mapped_bytes(), 0u);
+}
+
+// The arena keeps spare chunks up to its limit and releases the rest, and it
+// empties once the last buffer on the device is gone.
+TEST(CudaVirtualBufferTest, ArenaHoldsUpToItsLimitAndGoesWithTheLastBuffer) {
+  const size_t granule = cu::CudaVirtualBuffer::granularity(0);
+  if (granule == 0) {
+    GTEST_SKIP() << "no CUDA virtual memory management";
+  }
+  cu::CudaVirtualBuffer::release_arena(0);
+  cu::CudaVirtualBuffer::set_arena_limit(0, 2 * granule);
+  {
+    auto a = cu::CudaVirtualBuffer::reserve(0, 2 * granule);
+    auto b = cu::CudaVirtualBuffer::reserve(0, 2 * granule);
+    ASSERT_TRUE(a.ok() && b.ok());
+    ASSERT_EQ(a.get()->map(2 * granule), Error::Ok);
+    ASSERT_EQ(b.get()->map(2 * granule), Error::Ok);
+    const size_t released = cu::CudaVirtualBuffer::chunks_released();
+    a.get()->truncate(0);
+    EXPECT_EQ(cu::CudaVirtualBuffer::arena_bytes(0), 2 * granule);
+    b.get()->truncate(0); // past the limit: released, not kept
+    EXPECT_EQ(cu::CudaVirtualBuffer::arena_bytes(0), 2 * granule);
+    EXPECT_EQ(cu::CudaVirtualBuffer::chunks_released() - released, 1u);
+    // b maps again from the arena.
+    ASSERT_EQ(b.get()->map(2 * granule), Error::Ok);
+    EXPECT_EQ(cu::CudaVirtualBuffer::arena_bytes(0), 0u);
+    b.get()->truncate(0);
+    EXPECT_EQ(cu::CudaVirtualBuffer::arena_bytes(0), 2 * granule);
+  }
+  // Both buffers gone: nothing on the device can map the spare chunk.
+  EXPECT_EQ(cu::CudaVirtualBuffer::arena_bytes(0), 0u);
+  cu::CudaVirtualBuffer::set_arena_limit(
+      0, cu::CudaVirtualBuffer::kDefaultArenaLimitBytes);
+}
+
+// A virtual-memory failure other than running out of memory at the first
+// allocation (no address space, a refused mapping) falls back to copying
+// growth instead of failing the pool; running out of memory does not.
+TEST_F(CudaKVPoolTest, VirtualMemoryFailureFallsBackToCopyingGrowth) {
+  const size_t granule = cu::CudaVirtualBuffer::granularity(0);
+  if (granule == 0) {
+    GTEST_SKIP() << "no CUDA virtual memory management";
+  }
+  for (const VmmFaults& faults :
+       {fail_reserve(), fail_map_from(1), fail_set_access(), no_vmm()}) {
+    WidePool wide(granule, 4);
+    ASSERT_TRUE(wide.pool->note_handle(&wide.handle).get());
+    {
+      InjectedFaults injected(faults);
+      ASSERT_EQ(wide.pool->prepare(4, 0, cudaStreamPerThread), Error::Ok);
+    }
+    EXPECT_FALSE(wide.pool->grows_in_place());
+    EXPECT_EQ(wide.pool->rows(), 4);
+    ASSERT_EQ(wide.pool->mark_step_done(cudaStreamPerThread), Error::Ok);
+    ASSERT_EQ(
+        wide.pool->prepare(wide.granule_rows + 1, 4, cudaStreamPerThread),
+        Error::Ok);
+    EXPECT_GE(wide.pool->rows(), wide.granule_rows + 1);
+  }
+  WidePool wide(granule, 4);
+  ASSERT_TRUE(wide.pool->note_handle(&wide.handle).get());
+  {
+    InjectedFaults injected(fail_create_from(1));
+    EXPECT_EQ(
+        wide.pool->prepare(4, 0, cudaStreamPerThread),
+        Error::MemoryAllocationFailed);
+    EXPECT_FALSE(wide.pool->allocated());
+  }
+  ASSERT_EQ(wide.pool->prepare(4, 0, cudaStreamPerThread), Error::Ok);
+  EXPECT_TRUE(wide.pool->grows_in_place());
+}
+
+// Mapping ahead that fails is quiet and backs off: the step still gets what it
+// needs, and the next steps do not try again until memory frees up (here, a
+// trim fills the arena).
+TEST_F(CudaKVPoolTest, FailedMapAheadBacksOffUntilMemoryFreesUp) {
+  const size_t granule = cu::CudaVirtualBuffer::granularity(0);
+  if (granule == 0) {
+    GTEST_SKIP() << "no CUDA virtual memory management";
+  }
+  cu::CudaVirtualBuffer::release_arena(0);
+  WidePool wide(granule, 16);
+  ASSERT_TRUE(wide.pool->note_handle(&wide.handle).get());
+  const int64_t g = wide.granule_rows;
+  auto& pool = *wide.pool;
+  ASSERT_EQ(pool.ensure_rows(g, g, cudaStreamPerThread), Error::Ok);
+  ASSERT_TRUE(pool.grows_in_place());
+  {
+    // Every creation fails: the needed growth (one granule more) still fails
+    // loudly, but first the quiet map ahead fails once.
+    InjectedFaults injected(fail_create_from(1));
+    EXPECT_EQ(pool.ensure_rows(g, 4 * g, cudaStreamPerThread), Error::Ok);
+    EXPECT_EQ(pool.rows(), g);
+    EXPECT_EQ(cu::CudaVirtualBuffer::create_attempts(), 1);
+    // Blocked: neither a map ahead nor a needed growth's map ahead tries again.
+    EXPECT_EQ(pool.ensure_rows(g, 4 * g, cudaStreamPerThread), Error::Ok);
+    EXPECT_EQ(cu::CudaVirtualBuffer::create_attempts(), 1);
+  }
+  // A needed growth is not blocked, and takes only what it needs.
+  ASSERT_EQ(pool.ensure_rows(2 * g, 8 * g, cudaStreamPerThread), Error::Ok);
+  EXPECT_EQ(pool.rows(), 2 * g);
+  // A trim fills the arena, which lifts the block.
+  ASSERT_EQ(pool.synchronize(true), Error::Ok);
+  ASSERT_EQ(pool.trim_in_place(g), Error::Ok);
+  EXPECT_GT(pool.arena_bytes(), 0);
+  ASSERT_EQ(pool.ensure_rows(g, 4 * g, cudaStreamPerThread), Error::Ok);
+  EXPECT_EQ(pool.rows(), 4 * g);
+  EXPECT_GE(pool.reserved_bytes(), pool.allocated_bytes());
+  EXPECT_GE(pool.peak_reserved_bytes(), pool.reserved_bytes());
+}
+
+// Chunks created minus chunks released, process-wide: what VMM growth holds.
+long long net_chunks() {
+  return static_cast<long long>(cu::CudaVirtualBuffer::chunks_created()) -
+      static_cast<long long>(cu::CudaVirtualBuffer::chunks_released());
+}
+
+// A quiet map ahead that maps K and then fails on V undoes K too, and the
+// chunks K created go back to the driver: the arena ends as it was and no
+// chunk stays held. The step still gets what it needs.
+TEST_F(CudaKVPoolTest, FailedMapAheadAcrossBuffersHoldsNoNewChunks) {
+  const size_t granule = cu::CudaVirtualBuffer::granularity(0);
+  if (granule == 0) {
+    GTEST_SKIP() << "no CUDA virtual memory management";
+  }
+  cu::CudaVirtualBuffer::release_arena(0);
+  WidePool wide(granule, 256);
+  ASSERT_TRUE(wide.pool->note_handle(&wide.handle).get());
+  const int64_t g = wide.granule_rows;
+  auto& pool = *wide.pool;
+  ASSERT_EQ(pool.ensure_rows(g, g, cudaStreamPerThread), Error::Ok);
+  const size_t arena = cu::CudaVirtualBuffer::arena_bytes(0);
+  const long long held = net_chunks();
+  const int64_t allocated = pool.allocated_bytes();
+  {
+    // 128 granules ahead: K takes four fresh 64 MiB chunks, V's first
+    // creation (the fifth) fails.
+    InjectedFaults injected(fail_create_from(5));
+    EXPECT_EQ(pool.ensure_rows(g, 129 * g, cudaStreamPerThread), Error::Ok);
+    EXPECT_EQ(cu::CudaVirtualBuffer::create_attempts(), 5);
+  }
+  EXPECT_EQ(pool.rows(), g);
+  EXPECT_EQ(pool.allocated_bytes(), allocated);
+  EXPECT_EQ(cu::CudaVirtualBuffer::arena_bytes(0), arena);
+  EXPECT_EQ(net_chunks(), held);
+}
+
+// A growth the step needs that fails after its map ahead failed leaves nothing
+// behind either: the step fails, the pool stays as it was, and every chunk
+// either attempt created is released.
+TEST_F(CudaKVPoolTest, FailedNeededGrowthHoldsNoNewChunks) {
+  const size_t granule = cu::CudaVirtualBuffer::granularity(0);
+  if (granule == 0) {
+    GTEST_SKIP() << "no CUDA virtual memory management";
+  }
+  cu::CudaVirtualBuffer::release_arena(0);
+  WidePool wide(granule, 256);
+  ASSERT_TRUE(wide.pool->note_handle(&wide.handle).get());
+  const int64_t g = wide.granule_rows;
+  auto& pool = *wide.pool;
+  ASSERT_EQ(pool.prepare(4, 0, cudaStreamPerThread), Error::Ok);
+  ASSERT_EQ(pool.mark_step_done(cudaStreamPerThread), Error::Ok);
+  const int64_t rows = pool.rows();
+  const long long held = net_chunks();
+  {
+    InjectedFaults injected(fail_create_from(5));
+    EXPECT_EQ(
+        pool.prepare(128 * g, 4, cudaStreamPerThread),
+        Error::MemoryAllocationFailed);
+  }
+  EXPECT_EQ(pool.rows(), rows);
+  EXPECT_EQ(cu::CudaVirtualBuffer::arena_bytes(0), 0u);
+  EXPECT_EQ(net_chunks(), held);
+  ASSERT_EQ(pool.prepare(128 * g, 4, cudaStreamPerThread), Error::Ok);
+  EXPECT_GE(pool.rows(), 128 * g);
+}
+
+// A first allocation that fails part way releases the chunks it created even
+// while another pool keeps the device's arena alive, rather than parking them
+// there.
+TEST_F(CudaKVPoolTest, FailedFirstAllocationHoldsNoNewChunks) {
+  const size_t granule = cu::CudaVirtualBuffer::granularity(0);
+  if (granule == 0) {
+    GTEST_SKIP() << "no CUDA virtual memory management";
+  }
+  WidePool other(granule, 4);
+  ASSERT_TRUE(other.pool->note_handle(&other.handle).get());
+  ASSERT_EQ(other.pool->prepare(4, 0, cudaStreamPerThread), Error::Ok);
+  ASSERT_TRUE(other.pool->grows_in_place());
+  cu::CudaVirtualBuffer::release_arena(0);
+  const long long held = net_chunks();
+  WidePool wide(granule, 256);
+  ASSERT_TRUE(wide.pool->note_handle(&wide.handle).get());
+  const int64_t g = wide.granule_rows;
+  {
+    InjectedFaults injected(fail_create_from(5));
+    EXPECT_EQ(
+        wide.pool->prepare(128 * g, 0, cudaStreamPerThread),
+        Error::MemoryAllocationFailed);
+  }
+  EXPECT_FALSE(wide.pool->allocated());
+  EXPECT_EQ(cu::CudaVirtualBuffer::arena_bytes(0), 0u);
+  EXPECT_EQ(net_chunks(), held);
+}
+
+// A quiet growth checks what all its buffers take against the device's free
+// memory at once: K alone would fit, K and V together do not, so neither is
+// mapped and the driver is never asked.
+TEST_F(CudaKVPoolTest, MapAheadChecksItsWholeExtensionFirst) {
+  const size_t granule = cu::CudaVirtualBuffer::granularity(0);
+  if (granule == 0) {
+    GTEST_SKIP() << "no CUDA virtual memory management";
+  }
+  cu::CudaVirtualBuffer::release_arena(0);
+  size_t free_bytes = 0;
+  size_t total_bytes = 0;
+  ASSERT_EQ(cudaMemGetInfo(&free_bytes, &total_bytes), cudaSuccess);
+  const int64_t granules = static_cast<int64_t>(free_bytes / granule * 3 / 5);
+  WidePool wide(granule, granules);
+  ASSERT_TRUE(wide.pool->note_handle(&wide.handle).get());
+  const int64_t g = wide.granule_rows;
+  auto& pool = *wide.pool;
+  ASSERT_EQ(pool.ensure_rows(g, g, cudaStreamPerThread), Error::Ok);
+  {
+    InjectedFaults injected(VmmFaults{});
+    EXPECT_EQ(
+        pool.ensure_rows(g, granules * g, cudaStreamPerThread), Error::Ok);
+    EXPECT_EQ(cu::CudaVirtualBuffer::create_attempts(), 0);
+  }
+  EXPECT_EQ(pool.rows(), g);
+}
+
+// After a failed map ahead, a pool whose own growth keeps the device's free
+// memory down still maps ahead again within a few steps, rather than growing
+// by just what each step needs from then on.
+TEST_F(CudaKVPoolTest, MapAheadResumesAfterBackingOff) {
+  const size_t granule = cu::CudaVirtualBuffer::granularity(0);
+  if (granule == 0) {
+    GTEST_SKIP() << "no CUDA virtual memory management";
+  }
+  cu::CudaVirtualBuffer::release_arena(0);
+  WidePool wide(granule, 64);
+  ASSERT_TRUE(wide.pool->note_handle(&wide.handle).get());
+  const int64_t g = wide.granule_rows;
+  auto& pool = *wide.pool;
+  ASSERT_EQ(pool.ensure_rows(g, g, cudaStreamPerThread), Error::Ok);
+  {
+    InjectedFaults injected(fail_create_from(1));
+    ASSERT_EQ(pool.ensure_rows(g, 8 * g, cudaStreamPerThread), Error::Ok);
+    ASSERT_EQ(pool.rows(), g);
+  }
+  // Each step needs a quarter granule more and asks for 8 granules ahead.
+  int64_t needed = g;
+  for (int step = 0; step < 16; ++step) {
+    needed += g / 4;
+    ASSERT_EQ(
+        pool.ensure_rows(needed, needed + 8 * g, cudaStreamPerThread),
+        Error::Ok);
+  }
+  EXPECT_GE(pool.rows(), needed + 4 * g);
+}
+
+// A pool held whole (every layer within one granule) counts only the rows it
+// holds, however far past them a step asks to map ahead.
+TEST_F(CudaKVPoolTest, WholePoolRowsStopAtTheDeclaredRows) {
+  const size_t granule = cu::CudaVirtualBuffer::granularity(0);
+  if (granule == 0) {
+    GTEST_SKIP() << "no CUDA virtual memory management";
+  }
+  WidePool wide(granule, 1);
+  ASSERT_TRUE(wide.pool->note_handle(&wide.handle).get());
+  const int64_t declared = wide.declared;
+  ASSERT_EQ(
+      wide.pool->ensure_rows(declared / 2, 4 * declared, cudaStreamPerThread),
+      Error::Ok);
+  EXPECT_FALSE(wide.pool->grows_in_place());
+  EXPECT_EQ(wide.pool->rows(), declared);
+  EXPECT_EQ(
+      wide.pool->allocated_bytes(), 2 * declared * WidePool::kWideRowBytes);
+}
+
+// A real captured CUDA graph that reads and writes the pool's storage keeps
+// replaying, at the same addresses, after the pool grows in place.
+TEST_F(CudaKVPoolTest, CapturedGraphReplaysAfterGrowthInPlace) {
+  const size_t granule = cu::CudaVirtualBuffer::granularity(0);
+  if (granule == 0) {
+    GTEST_SKIP() << "no CUDA virtual memory management";
+  }
+  WidePool wide(granule, 8);
+  auto& pool = *wide.pool;
+  ASSERT_TRUE(pool.note_handle(&wide.handle).get());
+  ASSERT_EQ(pool.prepare(4, 0, cudaStreamPerThread), Error::Ok);
+  ASSERT_TRUE(pool.grows_in_place());
+  ASSERT_EQ(pool.mark_step_done(cudaStreamPerThread), Error::Ok);
+  auto* k = static_cast<uint8_t*>(pool.layer_data(0, false));
+  const size_t row = WidePool::kWideRowBytes;
+  void* out = nullptr;
+  ASSERT_EQ(cudaMalloc(&out, row), cudaSuccess);
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(
+      cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+  // The graph writes row 1 and copies it to `out`.
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t exec = nullptr;
+  ASSERT_EQ(
+      cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+      cudaSuccess);
+  ASSERT_EQ(cudaMemsetAsync(k + row, 0x5a, row, stream), cudaSuccess);
+  ASSERT_EQ(
+      cudaMemcpyAsync(out, k + row, row, cudaMemcpyDeviceToDevice, stream),
+      cudaSuccess);
+  ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+  ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+  // Grow by several granules, in place.
+  const int64_t rows = 5 * wide.granule_rows;
+  ASSERT_EQ(pool.prepare(rows, 4, cudaStreamPerThread), Error::Ok);
+  ASSERT_EQ(pool.growth_count(), 1);
+  ASSERT_GE(pool.rows(), rows);
+  ASSERT_EQ(pool.layer_data(0, false), k);
+  ASSERT_EQ(cudaStreamSynchronize(cudaStreamPerThread), cudaSuccess);
+  ASSERT_EQ(cudaMemset(k, 0, 2 * row), cudaSuccess);
+  // The new rows are usable, and the graph replays over the same storage.
+  ASSERT_EQ(cudaMemset(k + (rows - 1) * row, 0x33, row), cudaSuccess);
+  ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  std::vector<uint8_t> got(row);
+  ASSERT_EQ(
+      cudaMemcpy(got.data(), out, row, cudaMemcpyDeviceToHost), cudaSuccess);
+  EXPECT_EQ(got, std::vector<uint8_t>(row, 0x5a));
+  ASSERT_EQ(
+      cudaMemcpy(got.data(), k + (rows - 1) * row, row, cudaMemcpyDeviceToHost),
+      cudaSuccess);
+  EXPECT_EQ(got, std::vector<uint8_t>(row, 0x33));
+  EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+  EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+  EXPECT_EQ(cudaFree(out), cudaSuccess);
+}
+
+// Not a check: the cost of growing a sequence pool from 512 rows to 127k in
+// 4096-row prefill chunks, in place and by copying, with the Muse Glimmer 30B
+// geometry (52 layers of 2 KV heads, every fourth keeping its whole history
+// and the rest a 2048-token window, NVFP4 and BF16 rows). A copying pool also
+// drops every captured graph at each growth, which this does not count.
+// Disabled, so it neither runs nor skips by default; run it with
+// --gtest_also_run_disabled_tests --gtest_filter='*GrowthCostToALongContext'.
+TEST_F(CudaKVPoolTest, DISABLED_GrowthCostToALongContext) {
+  constexpr int kLayers = 52;
+  constexpr int64_t kDeclared = 131072;
+  constexpr int64_t kPrompt = 127000;
+  constexpr int64_t kChunk = 4096;
+  constexpr int64_t kRing = 2048 + kChunk - 1;
+  struct Storage {
+    const char* name;
+    int64_t head_dim;
+    slimc10::ScalarType dtype;
+  };
+  for (const Storage& storage :
+       {Storage{"nvfp4", 72, slimc10::ScalarType::Byte},
+        Storage{"bf16", 128, slimc10::ScalarType::BFloat16}}) {
+    for (const bool in_place : {true, false}) {
+      std::vector<cu::CudaKVPool::Layer> layers;
+      FakeContainer container;
+      for (int layer = 0; layer < kLayers; ++layer) {
+        const int64_t rows = layer % 4 == 3 ? kDeclared : kRing;
+        layers.push_back({kHeads, storage.head_dim, rows, /*growable=*/true});
+        for (const char* suffix : {"k", "v"}) {
+          const std::string fqn = cu::offgraph_kv_layer_fqn(layer, suffix);
+          container.internal_names.push_back(fqn);
+          container.fqns.push_back(fqn);
+          declare(
+              container,
+              fqn,
+              storage.dtype,
+              {1, rows, kHeads, storage.head_dim});
+        }
+      }
+      size_t free_before = 0;
+      size_t total = 0;
+      ASSERT_EQ(cudaMemGetInfo(&free_before, &total), cudaSuccess);
+      size_t peak_used = 0;
+      {
+        cu::CudaKVPool pool(std::move(layers), {}, storage.dtype, 512);
+        pool.set_in_place_growth(in_place);
+        auto handle = make_handle(container);
+        ASSERT_TRUE(pool.note_handle(&handle).get());
+        double growth_ms = 0;
+        double worst_ms = 0;
+        for (int64_t start_row = 0; start_row < kPrompt; start_row += kChunk) {
+          const int64_t end = std::min(start_row + kChunk, kPrompt);
+          const int64_t before = pool.growth_count();
+          const auto start = std::chrono::steady_clock::now();
+          ASSERT_EQ(
+              pool.prepare(end, start_row, cudaStreamPerThread), Error::Ok);
+          ASSERT_EQ(cudaStreamSynchronize(cudaStreamPerThread), cudaSuccess);
+          const double ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - start)
+                                .count();
+          ASSERT_EQ(pool.mark_step_done(cudaStreamPerThread), Error::Ok);
+          size_t free_now = 0;
+          ASSERT_EQ(cudaMemGetInfo(&free_now, &total), cudaSuccess);
+          peak_used = std::max(peak_used, free_before - free_now);
+          if (pool.growth_count() > before) {
+            growth_ms += ms;
+            worst_ms = std::max(worst_ms, ms);
+          }
+        }
+        printf(
+            "%s %s: %lld growths, %.3f ms total, %.3f ms worst, %.1f MiB held, "
+            "%.1f MiB peak device use\n",
+            storage.name,
+            in_place ? "in place" : "copying",
+            static_cast<long long>(pool.growth_count()),
+            growth_ms,
+            worst_ms,
+            pool.allocated_bytes() / 1048576.0,
+            peak_used / 1048576.0);
+        pool.forget_handle(&handle);
+      }
+      cu::CudaVirtualBuffer::release_arena(0);
+      cu::CudaAllocator::release_cached_memory(-1);
+    }
+  }
 }

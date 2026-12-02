@@ -361,7 +361,7 @@ install(
 # CUDA backend implementation
 set(_aoti_cuda_backend_sources
     runtime/cuda_backend.cpp runtime/cuda_mutable_state.cpp
-    runtime/cuda_weight_cache.cpp
+    runtime/cuda_virtual_buffer.cpp runtime/cuda_weight_cache.cpp
 )
 # The off-graph KV cache builds on the LLM extension's neutral cache.
 if(EXECUTORCH_BUILD_EXTENSION_LLM)

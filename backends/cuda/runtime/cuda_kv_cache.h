@@ -41,11 +41,15 @@ struct OffGraphKVMetrics {
   // Logical owners, including cloned prefix owners.
   int64_t live_sequences{0};
   int64_t column_resize_count{0};
-  // Device memory the KV storage pool holds, live K/V included, and the most it
-  // has held since the latest column resize began. 0 when storage comes from
-  // the shared allocator (no memory pools).
+  // Device memory the KV storage holds, live K/V included -- what its memory
+  // pool reserves plus what is mapped for layers that grow in place -- and
+  // the most it has held since the latest column resize began. Without memory
+  // pools (shared allocator), only the mapped part.
   int64_t reserved_bytes{0};
   int64_t peak_reserved_bytes{0};
+  // Spare physical memory the device's VMM arena keeps for pools that grow in
+  // place (shared by every pool on the device, not counted above).
+  int64_t arena_bytes{0};
 };
 
 // Backend face of the off-graph KV cache: what the CUDA delegate needs from

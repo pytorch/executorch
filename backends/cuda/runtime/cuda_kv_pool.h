@@ -20,6 +20,7 @@
 #include <executorch/backends/aoti/slim/c10/core/ScalarType.h>
 #include <executorch/backends/aoti/slim/core/slim_tensor.h>
 #include <executorch/backends/cuda/runtime/cuda_delegate_handle.h>
+#include <executorch/backends/cuda/runtime/cuda_virtual_buffer.h>
 #include <executorch/extension/cuda/runtime_api.h>
 #include <executorch/runtime/core/error.h>
 #include <executorch/runtime/core/result.h>
@@ -31,10 +32,25 @@ namespace executorch::backends::cuda {
 // the AOTI bindings that point every compiled program at them. Which rows mean
 // what is the owning cache's business, never this class's.
 //
-// Growable layers share one row count that grows geometrically, each layer
-// holding that many rows up to its declared rows, moving their storage; fixed
-// layers and side buffers are allocated once and never move, so a program may
-// capture their addresses.
+// Growable layers share one row count that grows (geometrically when it
+// copies, by an eighth when it maps), each layer holding that many rows up to
+// its declared rows. Where the device supports
+// virtual memory management and the pool has a single column, each growable
+// layer reserves address space for its declared rows and maps more of it as it
+// grows, so its storage never moves and neither bindings nor captured CUDA
+// graphs are touched; otherwise growth reallocates the layers and copies
+// their live rows. A growable layer that fits in one mapping granule gains
+// nothing from mapping: a pool that grows in place allocates it whole, and a
+// pool made only of such layers grows by copying. Multi-column pools, whose
+// column resizes reallocate anyway, keep the copying growth, and so does a
+// pool whose first allocation hits a virtual-memory failure other than
+// running out of memory (no address space, mapping not supported): it logs
+// the failure and allocates as if the device had no VMM.
+//
+// Fixed layers and side buffers are allocated once and never move, so a
+// program may capture their addresses. The side buffers share one device
+// block, in declaration order, so a layout can refresh all of them with one
+// host-to-device copy.
 //
 // Not thread-safe: the owning cache serializes every call.
 class CudaKVPool final {
@@ -45,6 +61,8 @@ class CudaKVPool final {
     // Rows the compiled program declares for this layer's storage.
     int64_t declared_rows{0};
     bool growable{false};
+    // The model layer whose storage FQNs this is; -1 = its index here.
+    int64_t fqn_id{-1};
   };
 
   // A constant the program declares by FQN with a fixed, contiguous shape.
@@ -92,6 +110,21 @@ class CudaKVPool final {
       cudaStream_t stream,
       int min_columns = 0);
 
+  // For a layout whose live rows can lie anywhere in what the pool holds (a
+  // page pool): makes the growable layers hold at least `needed` rows, aiming
+  // for `wanted`. Growth to `wanted` that runs out of memory retries at
+  // `needed`. When `needed` is already held, a pool that grows in place still
+  // maps ahead toward `wanted`, ignoring a failure, so mapping overlaps the
+  // device instead of stalling a later step; a copying pool does not, since
+  // its growth moves the storage. A copying growth carries every held row.
+  //
+  // Mapping ahead is quiet: it neither reclaims other allocators' memory nor
+  // logs, and after it fails it is not tried again until the device's free
+  // memory grows or the pool trims (so a pool near the device's limit does
+  // not pay for a failing attempt every step).
+  runtime::Error
+  ensure_rows(int64_t needed, int64_t wanted, cudaStream_t stream);
+
   // Flattened row counts remain multiples of the current physical width.
   // Each pair is a retained old column and its new column. Dummy data is not
   // retained. live_rows is the retained logical prefix, capped by each ring.
@@ -107,6 +140,22 @@ class CudaKVPool final {
       int64_t live_rows,
       cudaStream_t stream,
       int min_columns = 0);
+
+  // Growth in place (VMM) when the device supports it; false keeps the
+  // copying growth. Decided at the first prepare(), so set it before.
+  void set_in_place_growth(bool allow) {
+    allow_in_place_growth_ = allow;
+  }
+  // Whether growth maps more of a reservation instead of moving the storage.
+  // Decided by the first prepare().
+  bool grows_in_place() const {
+    return in_place_;
+  }
+  // Gives back the mapped tail of every growable layer past `rows`, in whole
+  // chunks, without moving anything. The caller must have fenced every use of
+  // those rows: unmapping is not stream-ordered. NotSupported unless
+  // grows_in_place().
+  runtime::Error trim_in_place(int64_t rows);
 
   // Records where the step's work ends on its stream, for the next step to
   // follow if it runs on another.
@@ -133,8 +182,16 @@ class CudaKVPool final {
   // allocated().
   void* side_buffer(size_t index) const;
   size_t side_buffer_bytes(size_t index) const;
+  // The block holding every side buffer, and where each starts in it.
+  void* side_block() const {
+    return side_block_;
+  }
+  size_t side_block_bytes() const;
+  size_t side_offset(size_t index) const {
+    return side_offsets_.at(index);
+  }
   // Device pointer of layer `index`'s K or V storage, which moves when a
-  // growable layer grows. Precondition: allocated().
+  // growable layer grows unless grows_in_place(). Precondition: allocated().
   void* layer_data(size_t index, bool value) const;
   // The stream of the latest step, on which side-buffer writes must be issued.
   cudaStream_t stream() const {
@@ -173,10 +230,14 @@ class CudaKVPool final {
   // when creating the pool fails) storage comes from the shared allocator,
   // these report 0 and trim_storage() does nothing.
   //
-  // Device memory the storage pool holds, live storage included, and the most
-  // it has held since the latest column resize began.
+  // Device memory the pool holds for its layers, live storage included: what
+  // the storage memory pool reserves plus what is mapped for layers that grow
+  // in place. And the most it has held since the latest column resize began.
   int64_t reserved_bytes() const;
   int64_t peak_reserved_bytes() const;
+  // Spare physical memory the device's VMM arena keeps for reuse (shared by
+  // every pool on the device; not part of reserved_bytes()).
+  int64_t arena_bytes() const;
   // Returns the storage pool's unused memory to the driver. Only frees a
   // fence has observed can be returned, so call after one.
   void trim_storage();
@@ -186,6 +247,9 @@ class CudaKVPool final {
     void* k{nullptr};
     void* v{nullptr};
     int64_t rows{0};
+    // Set for a growable layer of a pool that grows in place.
+    std::unique_ptr<CudaVirtualBuffer> mapped_k;
+    std::unique_ptr<CudaVirtualBuffer> mapped_v;
   };
 
   enum class Slot { Key, Value, Side };
@@ -194,6 +258,8 @@ class CudaKVPool final {
     std::string internal_name;
     Slot slot{Slot::Key};
     size_t index{0};
+    // The shape the program compiled the constant with.
+    std::vector<int64_t> sizes;
   };
 
   // The tensors a handle's AOTI constants currently point at.
@@ -211,6 +277,26 @@ class CudaKVPool final {
       int64_t rows,
       cudaStream_t stream,
       Allocation& out);
+  bool mappable(const Layer& layer) const;
+  runtime::Error reserve_layer(const Layer& layer, Allocation& out);
+  runtime::Error map_layer(
+      const Layer& layer,
+      int64_t rows,
+      Allocation& out,
+      bool quiet = false);
+  runtime::Error grow_in_place(int64_t new_rows, bool quiet = false);
+  // Bytes mapped for layers that grow in place.
+  int64_t mapped_bytes() const;
+  // Whether mapping ahead may be tried, and recording how a try went.
+  bool ahead_allowed();
+  void note_ahead_result(runtime::Error result);
+  bool quiet_fits(size_t bytes) const;
+  size_t map_extension(
+      const Layer& layer,
+      int64_t rows,
+      const CudaVirtualBuffer* buffer) const;
+  int64_t held_rows() const;
+  int64_t layer_fqn_id(size_t index) const;
   void release(void* ptr, cudaStream_t stream);
   runtime::Result<void*> allocate_storage(size_t bytes, cudaStream_t stream);
   void release_storage(void* ptr, cudaStream_t stream);
@@ -219,10 +305,17 @@ class CudaKVPool final {
   bool release_shared_cache(cudaStream_t stream);
 #endif
   void discard(const Layer& layer, Allocation& allocation, cudaStream_t stream);
-  runtime::Error
-  allocate_initial(int64_t required_rows, int min_columns, cudaStream_t stream);
+  runtime::Error allocate_initial(
+      int64_t required_rows,
+      int min_columns,
+      cudaStream_t stream,
+      bool quiet = false);
   runtime::Error allocate_side_buffers(cudaStream_t stream);
-  runtime::Error grow(int64_t new_rows, int64_t live_rows, cudaStream_t stream);
+  runtime::Error grow(
+      int64_t new_rows,
+      int64_t live_rows,
+      cudaStream_t stream,
+      bool quiet = false);
   runtime::Error build_descriptors(CudaDelegateHandle* handle);
   runtime::Error check_compiled(
       CudaDelegateHandle* handle,
@@ -236,6 +329,9 @@ class CudaKVPool final {
   ::executorch::backends::aoti::slim::c10::ScalarType storage_dtype_;
   int64_t initial_rows_;
   int64_t max_rows_{0};
+  bool allow_in_place_growth_{true};
+  bool in_place_{false};
+  size_t granule_{0};
   const int declared_columns_;
   int columns_;
   int64_t column_resize_count_{0};
@@ -251,9 +347,21 @@ class CudaKVPool final {
 
   int64_t rows_{0};
   int64_t allocated_bytes_{0};
+  int64_t peak_mapped_bytes_{0};
   int64_t growth_count_{0};
+  // Set when mapping ahead failed, with the device's free memory and this
+  // pool's bytes then, the chances to map ahead left to pass up, and the
+  // failures in a row.
+  static constexpr int kAheadBackoff = 8;
+  bool ahead_blocked_{false};
+  size_t ahead_blocked_free_{0};
+  int64_t ahead_blocked_allocated_{0};
+  int ahead_skips_left_{0};
+  int ahead_failures_{0};
   std::vector<Allocation> allocations_;
   std::vector<void*> side_buffers_;
+  std::vector<size_t> side_offsets_;
+  void* side_block_{nullptr};
 
   std::unordered_map<CudaDelegateHandle*, std::vector<Descriptor>> descriptors_;
   std::unordered_map<CudaDelegateHandle*, Bound> bound_;

@@ -46,6 +46,7 @@
 #include <executorch/backends/cuda/runtime/backend_options.h>
 #include <executorch/backends/cuda/runtime/cuda_delegate_handle.h>
 #include <executorch/backends/cuda/runtime/cuda_mutable_state.h>
+#include <executorch/backends/cuda/runtime/cuda_virtual_buffer.h>
 #include <executorch/backends/cuda/runtime/cuda_weight_cache.h>
 #include <executorch/backends/cuda/runtime/platform/platform.h>
 #include <executorch/backends/cuda/runtime/shims/memory.h>
@@ -980,6 +981,9 @@ class ET_EXPERIMENTAL CudaBackend final
       }
       // This also releases unused blocks cached by other allocator users.
       CudaAllocator::release_cached_memory(-1);
+      // And the spare chunks the off-graph KV pools' VMM arenas keep (the
+      // arena of a device also empties when its last mapped buffer goes).
+      CudaVirtualBuffer::release_all_arenas();
     }
   }
 
