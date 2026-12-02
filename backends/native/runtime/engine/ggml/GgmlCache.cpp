@@ -39,14 +39,18 @@ ggml_type kv_type(int kv_dtype) {
   }
 }
 
+// A DFlash geometry needs cells: its steps attend bidirectionally within a
+// block, through masks only CellCache builds.
 const cache::CacheGeometry& checked(
     const cache::CacheGeometry& geometry,
-    const cache::CacheConfig& cfg) {
+    const cache::CacheConfig& cfg,
+    bool cells) {
   if (!cache::valid(geometry, cfg)) {
     throw std::invalid_argument("ggml cache: invalid geometry or config");
   }
-  if (geometry.dflash_block_size) {
-    throw std::invalid_argument("ggml cache: DFlash geometry is unsupported");
+  if (geometry.dflash_block_size && !cells) {
+    throw std::invalid_argument(
+        "ggml cache: a DFlash geometry needs the batched cell cache");
   }
   return geometry;
 }
@@ -86,7 +90,7 @@ GgmlKvPool::GgmlKvPool(
 GgmlSequenceCache::GgmlSequenceCache(
     const cache::CacheGeometry& geometry,
     const cache::CacheConfig& cfg)
-    : SequenceCache(checked(geometry, cfg), cfg),
+    : SequenceCache(checked(geometry, cfg, /*cells=*/false), cfg),
       pool_(
           geometry,
           cfg.kv_dtype,
@@ -181,7 +185,7 @@ void* GgmlSequenceCache::face(cache::FaceId id) {
 GgmlCellCache::GgmlCellCache(
     const cache::CacheGeometry& geometry,
     const cache::CacheConfig& cfg)
-    : CellCache(checked(geometry, cfg), cfg),
+    : CellCache(checked(geometry, cfg, /*cells=*/true), cfg),
       pool_(
           geometry,
           cfg.kv_dtype,
