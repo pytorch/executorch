@@ -18,7 +18,7 @@ div,"fp16, fp32",,
 elu,"fp16, fp32",,"alpha positive and normal in the compute dtype, scale = 1, input_scale = 1"
 exp,"fp16, fp32",,
 floor,"fp16, fp32",,
-gelu,"fp16, fp32",,
+gelu,"fp16, fp32",,"with enable_bf16, exact and tanh-approximate bf16 GELU are computed in fp32"
 hardswish,"fp16, fp32",,
 hardtanh,"fp16, fp32",,
 leaky_relu,"fp16, fp32",,
