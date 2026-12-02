@@ -51,7 +51,7 @@ class InsertExplicitPaddingPass(ArmOpTargetedPass):
         elif op == exir_ops.backend.tosa.AVG_POOL2D.default:
             padding_index = 5
         else:
-            padding_index = 4
+            padding_index = 3
         padding = args[padding_index]
         static_pool_padding = (
             self.large_stride_pool_padding
@@ -110,12 +110,13 @@ class InsertExplicitPaddingPass(ArmOpTargetedPass):
 
         pad_value = args[6] if len(args) == 8 else None
         if pad_value is None:
-            value = (
+            pad_value = (
                 torch.iinfo(input_tensor.data.dtype).min if static_pool_padding else 0
             )
+        if not isinstance(pad_value, ProxyValue):
             pad_value = super().call_operator(
                 exir_ops.backend.tosa.CONST.default,
-                ([value], [1], input_tensor.data.dtype),
+                ([pad_value], [1], input_tensor.data.dtype),
                 {},
                 meta,
                 True,
