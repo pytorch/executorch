@@ -517,6 +517,21 @@ class LeakyReLUTest(OpTestCase):
         return (x,)
 
 
+@register_test
+class SiluBFloat16Test(OpTestCase):
+    name = "silu_bfloat16_rounding"
+    expected_node_counts = {"SiluNode": 1}
+    rtol = 0.0
+    atol = 0.0
+
+    def create_model(self) -> nn.Module:
+        return nn.SiLU()
+
+    def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        # The tail also catches a flushed sigmoid intermediate in FP32.
+        return (torch.tensor([-88.0, -4.0, -2.0, 0.5, 6.0], dtype=torch.bfloat16),)
+
+
 class GELUModel(nn.Module):
     """Simple model using GELU activation."""
 

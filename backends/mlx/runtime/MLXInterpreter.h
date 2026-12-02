@@ -644,6 +644,13 @@ exec_arange(const ARangeNode& n, ExecutionState& st, StreamOrDevice s) {
 
 inline void exec_silu(const SiluNode& n, ExecutionState& st, StreamOrDevice s) {
   const auto& x = st.const_tensor_ref(n.x);
+  if (x.dtype() == bfloat16) {
+    // Match PyTorch BF16 SiLU: compute in FP32 and round the result once.
+    const auto xf = astype(x, float32, s);
+    const auto denominator = add(array(1.0f), exp(negative(xf, s), s), s);
+    st.set_tensor(n.out, astype(divide(xf, denominator, s), bfloat16, s));
+    return;
+  }
   st.set_tensor(n.out, multiply(x, sigmoid(x, s), s));
 }
 
