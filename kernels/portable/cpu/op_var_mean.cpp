@@ -7,6 +7,7 @@
  */
 
 #include <c10/util/irange.h>
+#include <algorithm>
 #include <cmath>
 
 #include <executorch/kernels/portable/cpu/scalar_utils.h>
@@ -35,7 +36,7 @@ void compute_var_mean(
   };
   CTYPE_OUT* var_data = var_out.mutable_data_ptr<CTYPE_OUT>();
   CTYPE_OUT* mean_data = mean_out.mutable_data_ptr<CTYPE_OUT>();
-  if (num == 0 || denominator <= 0) {
+  if (num == 0) {
     for (const auto out_ix : c10::irange(var_out.numel())) {
       var_data[out_ix] = NAN;
       mean_data[out_ix] = NAN;
@@ -146,7 +147,7 @@ std::tuple<Tensor&, Tensor&> var_mean_correction_out(
   }
 
   const size_t num = get_reduced_dim_product(in, dim_list);
-  const double denom = num - correction_val;
+  const double denom = std::max(num - correction_val, 0.0);
 
   ET_SWITCH_FLOATHBF16_TYPES(in.scalar_type(), ctx, name, CTYPE_IN, [&] {
     ET_SWITCH_FLOATHBF16_TYPES(out0.scalar_type(), ctx, name, CTYPE_OUT, [&] {

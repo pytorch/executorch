@@ -535,3 +535,15 @@ TEST_F(OpVarOutTest, EmptyInput) {
   op_var_out(x, dim_list, unbiased, /*keepdim=*/true, out);
   EXPECT_TENSOR_CLOSE(out, tf.make({2, 0, 1}, {}));
 }
+
+TEST_F(OpVarCorrectionOutTest, CorrectionAtLeastNumDividesByZero) {
+  TensorFactory<ScalarType::Float> tf;
+  Tensor x = tf.make({2, 2}, {1, 2, 3, 3});
+  Tensor out = tf.zeros({2});
+  for (const double c : {2.0, 2.5, 3.0}) {
+    optional<Scalar> correction(c);
+    op_var_correction_out(
+        x, ArrayRef<int64_t>{1}, correction, /*keepdim=*/false, out);
+    EXPECT_TENSOR_CLOSE(out, tf.make({2}, {INFINITY, NAN}));
+  }
+}

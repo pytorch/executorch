@@ -7,6 +7,7 @@
  */
 
 #include <c10/util/irange.h>
+#include <algorithm>
 #include <cmath>
 
 #include <executorch/kernels/portable/cpu/scalar_utils.h>
@@ -34,7 +35,7 @@ void compute_variance(
     return static_cast<ACC>(static_cast<CTYPE_OUT>(v));
   };
   CTYPE_OUT* out_data = out.mutable_data_ptr<CTYPE_OUT>();
-  if (num == 0 || denominator <= 0) {
+  if (num == 0) {
     for (const auto out_ix : c10::irange(out.numel())) {
       out_data[out_ix] = NAN;
     }
@@ -134,7 +135,7 @@ Tensor& var_correction_out(
   }
 
   const size_t num = get_reduced_dim_product(in, dim_list);
-  const double denom = num - correction_val;
+  const double denom = std::max(num - correction_val, 0.0);
 
   ET_SWITCH_FLOATHBF16_TYPES(in.scalar_type(), ctx, name, CTYPE_IN, [&] {
     ET_SWITCH_FLOATHBF16_TYPES(out.scalar_type(), ctx, name, CTYPE_OUT, [&] {

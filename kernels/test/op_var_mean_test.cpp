@@ -763,3 +763,59 @@ TEST_F(OpVarMeanCorrectionOutTest, InfinityAndNANTest) {
     }));
   // clang-format on
 }
+
+TEST_F(OpVarMeanCorrectionOutTest, CorrectionAtLeastNumKeepsMean) {
+  TensorFactory<ScalarType::Float> tf;
+  Tensor var = tf.zeros({2});
+  Tensor mean = tf.zeros({2});
+  for (const double c : {2.0, 2.5, 3.0}) {
+    optional<Scalar> correction(c);
+    // Innermost dim of a contiguous tensor.
+    op_var_mean_correction_out(
+        tf.make({2, 2}, {1, 2, 3, 3}),
+        ArrayRef<int64_t>{1},
+        correction,
+        /*keepdim=*/false,
+        var,
+        mean);
+    EXPECT_TENSOR_CLOSE(var, tf.make({2}, {INFINITY, NAN}));
+    EXPECT_TENSOR_CLOSE(mean, tf.make({2}, {1.5, 3}));
+
+    op_var_mean_correction_out(
+        tf.make({2, 2}, {1, 3, 2, 3}),
+        ArrayRef<int64_t>{0},
+        correction,
+        /*keepdim=*/false,
+        var,
+        mean);
+    EXPECT_TENSOR_CLOSE(var, tf.make({2}, {INFINITY, NAN}));
+    EXPECT_TENSOR_CLOSE(mean, tf.make({2}, {1.5, 3}));
+  }
+}
+
+TEST_F(OpVarMeanCorrectionOutTest, DefaultCorrectionOverSizeOneDim) {
+  TensorFactory<ScalarType::Float> tf;
+  optional<Scalar> correction;
+  Tensor var = tf.zeros({3});
+  Tensor mean = tf.zeros({3});
+
+  op_var_mean_correction_out(
+      tf.make({3, 1}, {4, 5, 6}),
+      ArrayRef<int64_t>{1},
+      correction,
+      /*keepdim=*/false,
+      var,
+      mean);
+  EXPECT_TENSOR_CLOSE(var, tf.make({3}, {NAN, NAN, NAN}));
+  EXPECT_TENSOR_CLOSE(mean, tf.make({3}, {4, 5, 6}));
+
+  op_var_mean_correction_out(
+      tf.make({1, 3}, {4, 5, 6}),
+      ArrayRef<int64_t>{0},
+      correction,
+      /*keepdim=*/false,
+      var,
+      mean);
+  EXPECT_TENSOR_CLOSE(var, tf.make({3}, {NAN, NAN, NAN}));
+  EXPECT_TENSOR_CLOSE(mean, tf.make({3}, {4, 5, 6}));
+}
