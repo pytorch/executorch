@@ -163,6 +163,14 @@ struct CudaDFlashTestPeer {
         ->as<::executorch::backends::cuda::CudaKVCache>()
         ->metrics();
   }
+  // Graph counters of the single-owner static draft, which the survivor runs
+  // alone after compaction.
+  static auto draft_graph_metrics(DFlash& executor) {
+    return executor.draft_cache_
+        ->as<::executorch::backends::cuda::CudaKVCache>()
+        ->graph_metrics(
+            std::string(cuda_dflash_detail::kStaticForwardPrefix) + "1");
+  }
   static rt::Error compact_target(DFlash& executor) {
     return executor.target_->compact_kv_columns(0);
   }
@@ -652,6 +660,9 @@ struct GrowCompactRun {
   // Admissions that widened a cache while speculation was under way.
   int target_growth = 0, draft_growth = 0;
   llm::CudaDFlashStats at_compaction, final_stats;
+  // Single-owner static draft graph counters at compaction and at the end.
+  ::executorch::backends::cuda::CudaGraphMetrics draft_graph_at_compaction,
+      draft_graph_final;
 };
 
 const std::vector<Tokens> kGrowCompactPrompts{
@@ -799,12 +810,14 @@ void run_grow_and_compact(
           Peer::draft_metrics(*dflash).physical_columns);
       Peer::check(*dflash, *sids[survivor], frontier(survivor));
       result.at_compaction = dflash->stats();
+      result.draft_graph_at_compaction = Peer::draft_graph_metrics(*dflash);
     }
   }
   ASSERT_TRUE(compacted);
   ASSERT_TRUE(done[survivor]);
   if (dflash) {
     result.final_stats = dflash->stats();
+    result.draft_graph_final = Peer::draft_graph_metrics(*dflash);
     EXPECT_EQ(result.final_stats.failed_batches, 0u);
   }
 }
@@ -1438,6 +1451,16 @@ TEST_F(CudaDFlashNative, SequenceDraftColumnsGrowAndCompactDuringSpeculation) {
     EXPECT_EQ(
         runs[1].final_stats.static_draft_forwards,
         runs[0].final_stats.static_draft_forwards);
+    // ...as graph replays captured against the moved storage. A failed
+    // capture would run the draft eagerly from then on, still counted as
+    // static and computing the same logits.
+    EXPECT_GT(
+        runs[1].draft_graph_final.captures,
+        runs[1].draft_graph_at_compaction.captures);
+    EXPECT_GT(
+        runs[1].draft_graph_final.replays,
+        runs[1].draft_graph_at_compaction.replays);
+    EXPECT_EQ(runs[1].draft_graph_final.capture_failures, 0u);
     // The tiny draft rarely gets a proposal accepted, so compare what it
     // computes: every draft and target forward's logits must match the run
     // whose caches never resize, bit for bit.
