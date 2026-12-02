@@ -28,8 +28,9 @@ using ::executorch::runtime::testing::TensorFactory;
 
 // The kernel computes -out_multiplier / (1 << 31) * 2^out_shift, and 1 << 31 is
 // INT_MIN, so the scale is +out_multiplier / 2^31 * 2^out_shift, as
-// quantize_tensor_multiplier produces and aot/ref_implementations.py
-// computes: 1 << 29 is 1/4.
+// quantize_tensor_multiplier produces: 1 << 29 is 1/4.
+// aot/ref_implementations.py computes -out_multiplier / 2^31, so the expected
+// values come from it with -(1 << 29).
 constexpr int64_t kQuarter = 1 << 29;
 
 class GenericQuantizedMatmulAsym8uTest : public OperatorTest {

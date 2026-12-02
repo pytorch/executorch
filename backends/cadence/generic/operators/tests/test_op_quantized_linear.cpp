@@ -143,8 +143,9 @@ TEST_F(GenericQuantizedLinearPerChannelTest, LengthOneMatchesPerTensor) {
 
 // The uint8 typed entry. The kernel computes -out_multiplier / (1 << 31), and
 // 1 << 31 is INT_MIN, so the scale is +out_multiplier / 2^31, as
-// quantize_tensor_multiplier produces and aot/ref_implementations.py
-// computes: (src - 128) @ (weight - 128)^T + bias =
+// quantize_tensor_multiplier produces. aot/ref_implementations.py computes
+// -out_multiplier / 2^31, so the expected values come from it with the
+// multiplier negated: (src - 128) @ (weight - 128)^T + bias =
 // [[-3, 80], [-4, 0]], times 1/4, plus 100.
 TEST_F(GenericQuantizedLinearPerChannelTest, Asym8uPerTensor) {
   TensorFactory<ScalarType::Byte> tf_uint8;
