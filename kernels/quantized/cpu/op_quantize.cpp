@@ -183,12 +183,10 @@ void quantize_arm(
     const int32_t quant_min,
     const int32_t quant_max) {
   using Traits = NeonQuantizeTraits<T>;
-  // The vector loops narrow the rounded value to int16 with saturation and
-  // then add the zero point in int16. That gives the clamped result only when
-  // a saturated value still lands outside [quant_min, quant_max]; any other
-  // zero point takes the scalar path.
-  if (zero_point < quant_max - std::numeric_limits<int16_t>::max() ||
-      zero_point > quant_min - std::numeric_limits<int16_t>::min()) {
+  constexpr int64_t kInt16Min = std::numeric_limits<int16_t>::min();
+  constexpr int64_t kInt16Max = std::numeric_limits<int16_t>::max();
+  if (zero_point < std::max(quant_max - kInt16Max, kInt16Min) ||
+      zero_point > std::min(quant_min - kInt16Min, kInt16Max)) {
     for (int64_t i = 0; i < N; ++i) {
       out[i] = quantize_val_with_inv_scale<T>(
           inv_scale, zero_point, in[i], quant_min, quant_max);
