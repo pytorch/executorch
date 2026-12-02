@@ -290,6 +290,32 @@ static Kernel prim_ops[] = {
 #endif
 
 #if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
+    defined(INCLUDE_EXECUTORCH_PRIM_POW_SCALAR)
+    // executorch_prim::pow.Scalar(Scalar, Scalar) -> Scalar
+    Kernel(
+        "executorch_prim::pow.Scalar",
+        [](KernelRuntimeContext& context, Span<EValue*> stack) {
+          ET_UNUSED(context);
+          EValue& a = *stack[0];
+          EValue& b = *stack[1];
+          EValue& out = *stack[2];
+          if (a.isInt() && b.isInt()) {
+            int64_t base = a.toInt();
+            int64_t exp = b.toInt();
+            if (exp >= 0) {
+              out = EValue(static_cast<int64_t>(std::pow(base, exp)));
+            } else {
+              out = EValue(std::pow(static_cast<double>(base), static_cast<double>(exp)));
+            }
+          } else {
+            double base = a.isInt() ? static_cast<double>(a.toInt()) : a.toDouble();
+            double exp = b.isInt() ? static_cast<double>(b.toInt()) : b.toDouble();
+            out = EValue(std::pow(base, exp));
+          }
+        }),
+#endif
+
+#if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
     defined(INCLUDE_EXECUTORCH_PRIM_FLOORDIV_SCALAR)
     /**
      * Python's __floordiv__ operator is more complicated than just floor(a /

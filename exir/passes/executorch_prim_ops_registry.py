@@ -53,6 +53,11 @@ def truediv(a: _SymScalar, b: _SymScalar) -> _SymScalar:
     return a / b  # pyre-ignore
 
 
+@bind_pattern_to_op(executorch_prims_lib, "pow.Scalar(Scalar a, Scalar b) -> Scalar")
+def pow_op(a: _SymScalar, b: _SymScalar) -> _SymScalar:
+    return a**b  # pyre-ignore
+
+
 @bind_pattern_to_op(executorch_prims_lib, "sym_float.Scalar(Scalar a) -> Scalar")
 def sym_float(a: _SymScalar) -> _SymScalar:
     return float(a)  # pyre-ignore
