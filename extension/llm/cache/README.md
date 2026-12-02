@@ -91,11 +91,11 @@ auto* ctl = cache->as<SequenceControl>();   // null if this cache does not offer
 `Cache` has one virtual method. Each face declares its own name, and an
 implementation lists the faces it offers through `expose`.
 
-|                  | single sequence   | pooled cells   |
-| ---------------- | ----------------- | -------------- |
-| control plane    | `SequenceControl` | `BatchControl` |
-| backend          | `SequencePlanner` | `CellStepper`  |
-| backend-specific | each backend names its own, such as `MLXCache` ||
+|                  | single sequence   | pooled cells   | pages          |
+| ---------------- | ----------------- | -------------- | -------------- |
+| control plane    | `SequenceControl` | `BatchControl` | `BatchControl` |
+| backend          | `SequencePlanner` | `CellStepper`  | `PagedStepper` |
+| backend-specific | each backend names its own, such as `MLXCache` |||
 
 Control-plane faces live in `cache.h`. A runner calls `as<SequenceControl>()`
 on something it got from the registry, so it must see the face without choosing
@@ -132,6 +132,20 @@ window, so a model that mixes both stays coherent. Offers `SequenceControl` and
 **`CellCache`** holds many sequences over a shared pool of per-token cells. A
 cell is freed once no sequence owns it. Offers `BatchControl` and `CellStepper`.
 
+**`PagedCache`** holds many sequences, each a list of 64-token pages drawn from
+a shared pool, and publishes them as one page table per window group (flat
+layers, and sliding-window layers of one window). Page ids are refcounted: a
+clone shares its source's pages, and a shared page is copied only when a second
+writer writes inside its filled part. When a step ends, a sliding-window
+sequence returns pages that fall below its window plus a rollback margin
+(`CacheConfig::rollback_margin`, default one page). A rewind or clone may
+target any position from `retained_from()` on (or 0) and is refused below it.
+That boundary only rises: after a step it is at most the margin behind the
+length the step ended at, unless it was already higher (a rewind leaves it in
+place, except that a rewind to 0 resets it), and a clone inherits its
+source's. The ring pool must hold every sequence's window and margin at
+once. Offers `BatchControl` and `PagedStepper`.
+
 ## Cache kinds
 
 | constant                 | value              | layout                            |
@@ -165,8 +179,9 @@ remain alive for as long as new delegates may still need to resolve it.
 
 ## Two layers
 
-`cache.h`, `sequence_cache.h`, and `cell_cache.{h,cpp}` include nothing but the
-C++ standard library. No tensors and no ExecuTorch. They describe where bytes
+`cache.h`, `sequence_cache.h`, `cell_cache.{h,cpp}` and `paged_cache.{h,cpp}`
+include nothing but the C++ standard library. No tensors and no ExecuTorch.
+They describe where bytes
 go using integers: which physical rows a step writes, which it reads, what the
 mask should be. Failures come back as `bool` and `std::optional`.
 
@@ -187,6 +202,7 @@ disappears.
 cache.h                 faces, the face mechanism, config           neutral
 sequence_cache.h        SequenceCache, SequencePlanner, flat/ring    neutral
 cell_cache.{h,cpp}      CellCache, CellStepper, the cell pool        neutral
+paged_cache.{h,cpp}     PagedCache, PagedStepper, page tables        neutral
 cache_registry.{h,cpp}  CacheRegistry, CacheFactory, InstallGuard    ExecuTorch
 ```
 
