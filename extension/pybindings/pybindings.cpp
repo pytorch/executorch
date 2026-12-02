@@ -1709,8 +1709,8 @@ class BorrowedInput final {
 };
 
 #ifndef USE_ATEN_LIB
-// Asks for a DLPack 1.0 capsule, which can mark memory read-only, and falls
-// back to a legacy capsule for producers that predate it.
+// Asks for a versioned DLPack capsule, which can mark memory read-only, and
+// falls back to a legacy capsule for producers that predate versioned capsules.
 py::object dlpack_capsule(
     const py::object& producer,
     const py::object& stream) {
@@ -1720,7 +1720,8 @@ py::object dlpack_capsule(
       arguments["stream"] = stream;
     }
     if (versioned) {
-      arguments["max_version"] = py::make_tuple(1, 0);
+      arguments["max_version"] =
+          py::make_tuple(dlpack::kVersion.major, dlpack::kVersion.minor);
     }
     return producer.attr("__dlpack__")(**arguments);
   };
@@ -1889,7 +1890,7 @@ class DLPackTensorView final {
   }
 
  private:
-  // The tensor in capsule_, legacy or DLPack 1.0. The capsule keeps owning it
+  // The tensor in capsule_, legacy or versioned. The capsule keeps owning it
   // until mark_used(), so a failure before then lets the capsule free it.
   const dlpack::Tensor& take_capsule() {
     if (PyCapsule_IsValid(capsule_.ptr(), "dltensor")) {
@@ -1906,7 +1907,7 @@ class DLPackTensorView final {
       if (versioned == nullptr) {
         throw py::error_already_set();
       }
-      if (versioned->version.major != 1) {
+      if (versioned->version.major != dlpack::kVersion.major) {
         throw py::value_error(
             "DLPack version " + std::to_string(versioned->version.major) +
             " is not supported");
@@ -1989,6 +1990,20 @@ class DLPackTensorView final {
     }
     if (dtype.code == dlpack::DataTypeCode::BFloat && dtype.bits == 16) {
       return ScalarType::BFloat16;
+    }
+    if (dtype.code == dlpack::DataTypeCode::Float8_e4m3fn && dtype.bits == 8) {
+      return ScalarType::Float8_e4m3fn;
+    }
+    if (dtype.code == dlpack::DataTypeCode::Float8_e4m3fnuz &&
+        dtype.bits == 8) {
+      return ScalarType::Float8_e4m3fnuz;
+    }
+    if (dtype.code == dlpack::DataTypeCode::Float8_e5m2 && dtype.bits == 8) {
+      return ScalarType::Float8_e5m2;
+    }
+    if (dtype.code == dlpack::DataTypeCode::Float8_e5m2fnuz &&
+        dtype.bits == 8) {
+      return ScalarType::Float8_e5m2fnuz;
     }
     if (dtype.code == dlpack::DataTypeCode::Complex && dtype.bits == 32) {
       return ScalarType::ComplexHalf;
@@ -2969,6 +2984,71 @@ inline py::list get_outputs_as_py_list(
 
 static constexpr size_t kDEFAULT_BUNDLED_INPUT_POOL_SIZE = 16 * 1024U;
 
+// The method-scoped kernels Python passes to load_method: the address of an
+// array of `num_kernels` Kernels, which must outlive the method.
+Span<const Kernel> kernels_at(uintptr_t kernels, size_t num_kernels) {
+  if (kernels == 0 && num_kernels != 0) {
+    throw std::invalid_argument("kernels is 0, but num_kernels is not");
+  }
+  return Span<const Kernel>(
+      reinterpret_cast<const Kernel*>(kernels), num_kernels);
+}
+
+// The method-scoped kernels that the shared library at `path` exports as
+// `extern "C" const Kernel* symbol(size_t* num_kernels)`. The library is
+// loaded with ctypes, and stays loaded while this object exists.
+class KernelLibrary final {
+ public:
+  KernelLibrary(const std::string& path, const std::string& symbol)
+      : library_(py::module_::import("ctypes").attr("CDLL")(path)),
+        kernels_(exported_kernels(library_, symbol)) {}
+
+  Span<const Kernel> kernels() const {
+    return kernels_;
+  }
+
+ private:
+  static Span<const Kernel> exported_kernels(
+      const py::object& library,
+      const std::string& symbol) {
+    const py::object ctypes = py::module_::import("ctypes");
+    const auto address =
+        ctypes.attr("cast")(library[py::str(symbol)], ctypes.attr("c_void_p"))
+            .attr("value")
+            .cast<uintptr_t>();
+    size_t num_kernels = 0;
+    const Kernel* const kernels =
+        reinterpret_cast<const Kernel* (*)(size_t*)>(address)(&num_kernels);
+    return kernels_at(reinterpret_cast<uintptr_t>(kernels), num_kernels);
+  }
+
+  py::object library_;
+  Span<const Kernel> kernels_;
+};
+
+void load_method_with_kernels(
+    Module& module,
+    const std::string& method_name,
+    Span<const Kernel> kernels) {
+  // Module::load_method would ignore them for a method it has loaded.
+  if (!kernels.empty() && module.is_method_loaded(method_name)) {
+    throw std::runtime_error(
+        "Method '" + method_name +
+        "' is already loaded, and kernels only apply to its first load.");
+  }
+  const Error status = module.load_method(
+      method_name,
+      nullptr,
+      nullptr,
+      nullptr,
+      std::vector<Kernel>(kernels.begin(), kernels.end()));
+  THROW_IF_ERROR(
+      status,
+      "Failed to load method %s, error: 0x%" PRIx32,
+      method_name.c_str(),
+      static_cast<uint32_t>(status));
+}
+
 struct PyBundledModule : public BundledModule {
   explicit PyBundledModule(
       const py::bytes& buffer,
@@ -3915,6 +3995,12 @@ struct PyModule final {
         static_cast<uint32_t>(result.error()));
     const auto& method_set = result.get();
     return std::vector<std::string>(method_set.begin(), method_set.end());
+  }
+
+  // Methods otherwise load when they first run, without kernels.
+  void load_method(const std::string& method_name, Span<const Kernel> kernels) {
+    ObjectLock lock(mutex_);
+    load_method_with_kernels(*module_, method_name, kernels);
   }
 
  private:
@@ -5539,7 +5625,9 @@ struct PyProgram final {
     return std::string(res.get());
   }
 
-  std::unique_ptr<PyMethod> load_method(const std::string& method_name) {
+  std::unique_ptr<PyMethod> load_method(
+      const std::string& method_name,
+      Span<const Kernel> kernels) {
     Result<MethodMeta> meta =
         state_->program_->method_meta(method_name.c_str());
     THROW_IF_ERROR(
@@ -5558,7 +5646,8 @@ struct PyProgram final {
         memory->mem_manager(),
         state_->event_tracer_.get(),
         state_->data_map_.get(),
-        &state_->backend_options_);
+        &state_->backend_options_,
+        kernels);
     THROW_IF_ERROR(
         res.error(),
         "Failed to load method %s, error: 0x%" PRIx32,
@@ -6003,6 +6092,13 @@ PYBIND11_MODULE(EXECUTORCH_PYTHON_MODULE_NAME, m) {
       },
       call_guard);
 
+  py::class_<KernelLibrary>(m, "KernelLibrary", py::module_local())
+      .def(
+          py::init<const std::string&, const std::string&>(),
+          py::arg("path"),
+          py::arg("symbol"),
+          call_guard);
+
   py::class_<PyModule>(m, "ExecuTorchModule", py::module_local())
       .def(
           "plan_execute",
@@ -6016,6 +6112,29 @@ PYBIND11_MODULE(EXECUTORCH_PYTHON_MODULE_NAME, m) {
           py::arg("method_name"),
           call_guard)
       .def("method_names", &PyModule::method_names, call_guard)
+      .def(
+          "load_method",
+          [](PyModule& self,
+             const std::string& method_name,
+             const KernelLibrary& kernels) {
+            self.load_method(method_name, kernels.kernels());
+          },
+          py::arg("method_name"),
+          py::arg("kernels"),
+          py::keep_alive<1, 3>(),
+          call_guard)
+      .def(
+          "load_method",
+          [](PyModule& self,
+             const std::string& method_name,
+             uintptr_t kernels,
+             size_t num_kernels) {
+            self.load_method(method_name, kernels_at(kernels, num_kernels));
+          },
+          py::arg("method_name"),
+          py::arg("kernels") = 0,
+          py::arg("num_kernels") = 0,
+          call_guard)
       .def(
           "run_method",
           &PyModule::run_method,
@@ -6044,6 +6163,30 @@ PYBIND11_MODULE(EXECUTORCH_PYTHON_MODULE_NAME, m) {
           call_guard);
 
   py::class_<PyBundledModule>(m, "BundledModule", py::module_local())
+      .def(
+          "load_method",
+          [](PyBundledModule& self,
+             const std::string& method_name,
+             const KernelLibrary& kernels) {
+            load_method_with_kernels(self, method_name, kernels.kernels());
+          },
+          py::arg("method_name"),
+          py::arg("kernels"),
+          py::keep_alive<1, 3>(),
+          call_guard)
+      .def(
+          "load_method",
+          [](PyBundledModule& self,
+             const std::string& method_name,
+             uintptr_t kernels,
+             size_t num_kernels) {
+            load_method_with_kernels(
+                self, method_name, kernels_at(kernels, num_kernels));
+          },
+          py::arg("method_name"),
+          py::arg("kernels") = 0,
+          py::arg("num_kernels") = 0,
+          call_guard)
       .def(
           "verify_result_with_bundled_expected_output",
           &PyBundledModule::verify_result_with_bundled_expected_output,
@@ -6112,8 +6255,27 @@ PYBIND11_MODULE(EXECUTORCH_PYTHON_MODULE_NAME, m) {
           call_guard)
       .def(
           "load_method",
-          &PyProgram::load_method,
+          [](PyProgram& self,
+             const std::string& method_name,
+             const KernelLibrary& kernels) {
+            return self.load_method(method_name, kernels.kernels());
+          },
           py::arg("method_name"),
+          py::arg("kernels"),
+          py::keep_alive<0, 3>(),
+          call_guard)
+      .def(
+          "load_method",
+          [](PyProgram& self,
+             const std::string& method_name,
+             uintptr_t kernels,
+             size_t num_kernels) {
+            return self.load_method(
+                method_name, kernels_at(kernels, num_kernels));
+          },
+          py::arg("method_name"),
+          py::arg("kernels") = 0,
+          py::arg("num_kernels") = 0,
           call_guard)
       .def(
           "method_meta",
