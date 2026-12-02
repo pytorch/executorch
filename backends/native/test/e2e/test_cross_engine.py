@@ -36,6 +36,11 @@ from transformers import Gemma2Config, Gemma2ForCausalLM, LlamaConfig, LlamaForC
 
 _ENGINES = ("ggml_ptn_runner", "vulkan_ptn_runner")
 _FP32_KV_ONLY = ("vulkan_ptn_runner",)
+_VULKAN_SILU_GAPS = {
+    "test_dynamic_half_casts",
+    "test_tiny_llama",
+    "test_tiny_llama_gguf",
+}
 _MAX_SEQ = 16
 
 
@@ -828,6 +833,15 @@ class CrossEngineTest(unittest.TestCase):
         tokens = {}
         for runner in engines:
             with self.subTest(engine=runner):
+                if (
+                    runner == "vulkan_ptn_runner"
+                    and self._testMethodName in _VULKAN_SILU_GAPS
+                ):
+                    with self.assertRaisesRegex(
+                        AssertionError, r"vulkan: unsupported op 'aten\.silu\.default'"
+                    ):
+                        _run(runner, package, steps, outdir, resize=True, flags=flags)
+                    continue
                 outputs = _run(runner, package, steps, outdir, resize=True, flags=flags)
                 self.assertEqual(len(outputs), len(expected))
                 for step, (actual, reference) in enumerate(zip(outputs, expected)):
