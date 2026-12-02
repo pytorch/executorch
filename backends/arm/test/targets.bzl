@@ -34,6 +34,7 @@ def define_arm_tests():
         "ops/test_linear.py",
         "ops/test_log10.py",
         "ops/test_max_pool1d.py",
+        "ops/test_max_pool.py",
         "ops/test_mul.py",
         "ops/test_mxfp_conv2d.py",
         "ops/mxfp/test_mxfp_linear.py",
@@ -82,6 +83,8 @@ def define_arm_tests():
     # Quantization
     test_files += [
         "quantizer/test_generic_annotater.py",
+        "quantizer/test_quantization_config.py",
+        "quantizer/test_sdpa_quantization.py",
         "quantizer/test_uint8_io_quantization.py",
         "quantizer/test_vgf_snorm_quantization.py",
     ]
@@ -99,10 +102,12 @@ def define_arm_tests():
         "misc/test_delegated_state_partitioning.py",
         # "misc/test_evaluate_model.py",
         "misc/test_pass_pipeline_config.py",
+        "misc/test_pool_padding_lowering.py",
         "misc/test_tosa_constant_pool.py",
         "misc/test_tosa_mx_tensor.py",
         "misc/test_tosa_operator_support.py",
         "misc/tosa_dialect/test_tosa_dialect_cast_to_block_scaled.py",
+        "misc/tosa_dialect/test_tosa_dialect_conversion_ops.py",
         "misc/tosa_dialect/test_tosa_dialect_mxfp_conv2d.py",
         "misc/tosa_dialect/test_tosa_dialect_mxfp_linear.py",
         "misc/tosa_dialect/test_tosa_resize.py",
@@ -217,6 +222,10 @@ def define_arm_tests():
                 "fbsource//third-party/pypi/transformers:transformers",
                 "fbsource//third-party/pypi/typing-extensions:typing-extensions",
             ] if test_file == "modules/test_moe.py" else []) + ([
+                "//executorch/examples/models/llama:custom_kv_cache",
+                "//executorch/examples/models/llama:transformer_modules",
+                "fbsource//third-party/pypi/ethos-u-vela:ethos-u-vela",
+            ] if test_file == "quantizer/test_sdpa_quantization.py" else []) + ([
                 "fbsource//third-party/pypi/ethos-u-vela:ethos-u-vela",
                 "fbsource//third-party/pypi/packaging:packaging",
             ] if test_file == "misc/test_version_xfail.py" else []) + ([

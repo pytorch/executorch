@@ -209,10 +209,16 @@ def test_adaptive_avg_pool2d_u55_INT(test_module):
     pipeline.run()
 
 
-# Remove high_channel_count & output_1x1_from_19 due to 2MB SRAM access on U55
-u55_test_modules = test_modules
-for key in ["high_channel_count", "output_1x1_from_19"]:
-    u55_test_modules.pop(key)
+u55_test_modules = test_modules.copy()
+# Keep these U55 A16W8 cases within the 2 MiB SRAM scratch budget.
+u55_test_modules["high_channel_count"] = lambda: (
+    AdaptiveAvgPool2d((2, 2)),
+    (torch.rand(1, 1024, 16, 16),),
+)
+u55_test_modules["output_1x1_from_19"] = lambda: (
+    AdaptiveAvgPool2d((1, 1)),
+    (torch.rand(1, 1024, 19, 19),),
+)
 
 
 @common.parametrize("test_module", u55_test_modules)
