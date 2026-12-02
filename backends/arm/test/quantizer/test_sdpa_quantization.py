@@ -433,7 +433,7 @@ def test_attention_quantization_preserves_delegated_variable_cache(
         assert help_exit.value.code == 0
         if "--separate-persistent-region" not in capsys.readouterr().out:
             pytest.skip(
-                "Vela lacks --separate-persistent-region (repository pin: 5.2.0); "
+                "Vela lacks --separate-persistent-region; "
                 "real INT16 compilation requires Vela 5.3.0 or a compatible dev build"
             )
     generator = torch.Generator().manual_seed(71)

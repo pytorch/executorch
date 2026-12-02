@@ -105,12 +105,11 @@ replacement separately. `StaticQuantizedKVCache` defaults its scale to
 scales and calibrated scales are preserved. INT16 persistent variables remain
 an experimental Vela-specific path, not a portable TOSA capability.
 
-The repository currently pins Vela 5.2.0. Tests using that pin check INT16 TOSA
-variable lowering with a stubbed compiler, but skip the real INT16 Vela
-persistent-region compilation case. That case requires Vela 5.3.0 or a
-compatible development build exposing `--separate-persistent-region`; the skip
-reason identifies this requirement. TOSA dtype checks are not evidence of
-successful Vela compilation or device execution.
+The repository currently pins Vela 5.3.0. Tests using that pin check INT16 TOSA
+variable lowering with a stubbed compiler and real INT16 Vela persistent-region
+compilation using `--separate-persistent-region`. The real compilation case is
+skipped with older Vela builds that lack this option. Compilation checks are not
+evidence of device execution.
 
 ### Quantization API
 
