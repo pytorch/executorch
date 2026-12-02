@@ -33,6 +33,8 @@ Rows are the segment's newest positions: row ``r`` sits at
 contents. Head dimension ``D`` must be a power of two in ``[16, 256]``.
 """
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
@@ -41,9 +43,25 @@ from torch.library import triton_op, wrap_triton
 _SPLITK_MAX_QUERY = 4
 _SPLITK_ROWS_PER_SPLIT = 256
 _SPLITK_MAX_SPLITS = 16
-# Rows per K/V tile of the decode and generic kernels; in-tile offsets are
-# int32 in both.
+# A decode step with few programs (one long sequence) splits its keys further,
+# up to this many programs in total and this many splits.
+_SPLITK_FEW_PROGRAM_CTAS = 128
+_SPLITK_FEW_PROGRAM_MAX_SPLITS = 128
+# A static step of a few more rows (several decoding sequences, a short
+# chunk) runs the generic kernel; it splits its keys up to this many programs
+# per segment-row block, up to this many query rows.
+_SPLITK_GENERIC_MAX_QUERY = 64
+_SPLITK_GENERIC_CTAS = 128
+# Rows per K/V tile of the decode kernel; its in-tile offsets are int32.
 _DECODE_BLOCK_N = 128
+# Software-pipelining depth of the decode kernel's key loop: three stages for
+# a launch of at most _SPLITK_FEW_PROGRAM_CTAS programs (each then sweeps
+# several tiles of a long context), two otherwise, where the extra stage costs
+# more than it hides. Either is lowered to what the device's shared memory
+# holds; see _decode_num_stages.
+_DECODE_STAGES = 2
+_DECODE_DEEP_STAGES = 3
+# Rows per K/V tile of the generic kernel; its in-tile offsets are int32 too.
 _GENERIC_BLOCK_N = 64
 
 
@@ -202,10 +220,12 @@ def _sdpa_varlen_kernel(  # noqa: C901
         )
     else:
         part = (split * Hq + h_q) * T + t
+        # A split that saw no key leaves its partial unwritten; the reduction
+        # reads a partial only where its maximum is finite.
         tl.store(
             O_part_ptr + part[:, None] * HEAD_DIM + offs_d[None, :],
             acc,
-            mask=row_valid[:, None],
+            mask=(row_valid & (m_i > -float("inf")))[:, None],
         )
         tl.store(M_part_ptr + part, m_i, mask=row_valid)
         tl.store(L_part_ptr + part, l_i, mask=row_valid)
@@ -244,6 +264,7 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
     HEAD_DIM: tl.constexpr,
     NUM_GROUPS: tl.constexpr,
     BLOCK_G: tl.constexpr,
+    SEG_BLOCK: tl.constexpr,
 ):
     sm_scale = sm_scale.to(tl.float32)
     t = tl.program_id(0)
@@ -252,20 +273,30 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
 
     # Issued ahead of the segment scan so its latency overlaps the scan's.
     columns = tl.load(Info_ptr + 4)
-    owned = False
-    q_start = 0
-    q_len = 0
-    col = 0
-    kv_end = 0
-    for seg in range(NUM_SEGMENTS):
-        seg_q_start = tl.load(Info_ptr + seg * 5)
-        seg_q_len = tl.load(Info_ptr + seg * 5 + 1)
-        take = (t >= seg_q_start) & (t < seg_q_start + seg_q_len)
-        owned |= take
-        q_start = tl.where(take, seg_q_start, q_start)
-        q_len = tl.where(take, seg_q_len, q_len)
-        col = tl.where(take, tl.load(Info_ptr + seg * 5 + 2), col)
-        kv_end = tl.where(take, tl.load(Info_ptr + seg * 5 + 3), kv_end)
+    # A decode step usually gives token t segment row t. Active segments
+    # are disjoint, so if row t covers the token it is the owner and no
+    # scan is needed.
+    own_row = t < NUM_SEGMENTS
+    q_start = tl.load(Info_ptr + t * 5, mask=own_row, other=0)
+    q_len = tl.load(Info_ptr + t * 5 + 1, mask=own_row, other=0)
+    col = tl.load(Info_ptr + t * 5 + 2, mask=own_row, other=0)
+    kv_end = tl.load(Info_ptr + t * 5 + 3, mask=own_row, other=0)
+    owned = own_row & (t >= q_start) & (t < q_start + q_len)
+    if not owned:
+        # Every segment row at once: one round of loads rather than a
+        # chain of NUM_SEGMENTS.
+        offs_s = tl.arange(0, SEG_BLOCK)
+        s_valid = offs_s < NUM_SEGMENTS
+        seg_q_start = tl.load(Info_ptr + offs_s * 5, mask=s_valid, other=0)
+        seg_q_len = tl.load(Info_ptr + offs_s * 5 + 1, mask=s_valid, other=0)
+        seg_col = tl.load(Info_ptr + offs_s * 5 + 2, mask=s_valid, other=0)
+        seg_kv_end = tl.load(Info_ptr + offs_s * 5 + 3, mask=s_valid, other=0)
+        take = s_valid & (t >= seg_q_start) & (t < seg_q_start + seg_q_len)
+        owned = tl.max(take.to(tl.int32), axis=0) > 0
+        q_start = tl.sum(tl.where(take, seg_q_start, 0), axis=0)
+        q_len = tl.sum(tl.where(take, seg_q_len, 0), axis=0)
+        col = tl.sum(tl.where(take, seg_col, 0), axis=0)
+        kv_end = tl.sum(tl.where(take, seg_kv_end, 0), axis=0)
     # Offsets within a BLOCK_N-row tile, and a tile's advance, use int32: they
     # stay below BLOCK_N * columns * H_kv * D, which sdpa_varlen bounds by
     # 2**31 at the declared width. Row pointers advance in 64 bits, so offsets
@@ -298,6 +329,8 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
                 lo = tl.maximum(kv_end - q_len - WINDOW, 0)
             else:
                 lo = tl.maximum(pos - WINDOW + 1, 0)
+    # A row no segment covers reads nothing.
+    hi = tl.where(owned, hi, 0)
     hi = tl.minimum(hi, rows_available)
     span = tl.maximum(hi - lo, 0)
     chunk = tl.cdiv(tl.cdiv(span, NUM_SPLITS), BLOCK_N) * BLOCK_N
@@ -364,7 +397,7 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
         tl.store(
             O_part_ptr + part[:, None] * HEAD_DIM + offs_d[None, :],
             acc,
-            mask=g_valid[:, None],
+            mask=(g_valid & (m_i > -float("inf")))[:, None],
         )
         tl.store(M_part_ptr + part, m_i, mask=g_valid)
         tl.store(L_part_ptr + part, l_i, mask=g_valid)
@@ -392,12 +425,14 @@ def _sdpa_varlen_reduce_kernel(
     part = (offs_s * Hq + h_q) * T + t
     m = tl.load(M_part_ptr + part, mask=s_valid, other=-float("inf"))
     m_max = tl.max(m, axis=0)
-    alpha = tl.where(s_valid & (m > -float("inf")), tl.exp(m - m_max), 0.0)
-    l_sum = tl.sum(tl.load(L_part_ptr + part, mask=s_valid, other=0.0) * alpha, 0)
+    seen = s_valid & (m > -float("inf"))
+    alpha = tl.where(seen, tl.exp(m - m_max), 0.0)
+    l_sum = tl.sum(tl.load(L_part_ptr + part, mask=seen, other=0.0) * alpha, 0)
     offs_d = tl.arange(0, HEAD_DIM)
+    # Only splits that saw a key wrote their partial.
     o = tl.load(
         O_part_ptr + part[:, None] * HEAD_DIM + offs_d[None, :],
-        mask=s_valid[:, None],
+        mask=seen[:, None],
         other=0.0,
     )
     out = tl.sum(o * alpha[:, None], axis=0) * tl.where(l_sum > 0, 1.0 / l_sum, 0.0)
@@ -407,10 +442,134 @@ def _sdpa_varlen_reduce_kernel(
     )
 
 
-def _num_splits(T: int, rows: int) -> int:
+def _num_splits(T: int, rows: int, kv_heads: int = 0) -> int:
+    """Static key splits of a step of ``T`` query rows.
+
+    ``rows`` is the longest span a row may sweep. With ``kv_heads``, a step with
+    few programs (``T * kv_heads`` small, e.g. one long sequence) may split up
+    to ``_SPLITK_FEW_PROGRAM_CTAS`` programs in total rather than stopping at
+    ``_SPLITK_MAX_SPLITS``; a step that already has many keeps the fixed cap.
+    A generic-kernel step of up to ``_SPLITK_GENERIC_MAX_QUERY`` rows splits
+    so that ``T * kv_heads * splits`` stays near ``_SPLITK_GENERIC_CTAS``.
+    """
     if T > _SPLITK_MAX_QUERY:
-        return 1
-    return max(1, min(_SPLITK_MAX_SPLITS, triton.cdiv(rows, _SPLITK_ROWS_PER_SPLIT)))
+        if kv_heads <= 0 or T > _SPLITK_GENERIC_MAX_QUERY:
+            return 1
+        cap = max(1, _SPLITK_GENERIC_CTAS // (T * kv_heads))
+        return max(1, min(cap, triton.cdiv(rows, _SPLITK_ROWS_PER_SPLIT)))
+    cap = _SPLITK_MAX_SPLITS
+    if kv_heads > 0:
+        few = _SPLITK_FEW_PROGRAM_CTAS // (T * kv_heads)
+        cap = max(cap, min(_SPLITK_FEW_PROGRAM_MAX_SPLITS, few))
+    return max(1, min(cap, triton.cdiv(rows, _SPLITK_ROWS_PER_SPLIT)))
+
+
+def _attn_smem_bytes(
+    stages: int, head_dim: int, block_m: int, block_n: int, major: int
+) -> int:
+    """Upper bound on an attention kernel's shared memory at ``stages``.
+
+    For a ``block_m``-row query tile (the decode kernel's group tile) swept
+    over ``block_n``-row K and V tiles on a device of compute capability
+    ``major``. Bounds what Triton allocates for the decode and generic
+    kernels, cross-compiled for sm80, sm86, sm89, sm90, sm100, sm103, sm110,
+    sm120 and sm121: with the mma.sync path, one K or V tile at one stage and
+    ``stages - 1`` buffered K and V tiles beyond, plus the query and
+    probability tiles; with the wgmma/tcgen05 path that a 64-row query tile
+    takes on sm90 and later (except the mma.sync-only sm12x parts), K and V
+    tiles at every stage plus the query and a few barriers.
+    """
+    tile = block_n * head_dim * 2
+    query = block_m * head_dim * 2
+    if block_m >= 64 and major >= 9 and major != 12:
+        return 2 * tile * max(1, stages) + query + 1024
+    buffers = tile if stages <= 1 else 2 * tile * (stages - 1)
+    return buffers + query + block_m * block_n * 2
+
+
+@functools.lru_cache(maxsize=None)
+def _device_smem(device: torch.device) -> "tuple[int, int]":
+    """Opt-in shared memory per block of ``device`` and its major version."""
+    props = torch.cuda.get_device_properties(device)
+    return props.shared_memory_per_block_optin, props.major
+
+
+def _fit_stages(
+    stages: int,
+    head_dim: int,
+    block_m: int,
+    block_n: int,
+    smem_limit: int,
+    major: int,
+    kernel: str,
+) -> int:
+    """Lower ``stages`` until the estimate fits ``smem_limit`` bytes.
+
+    Raises ``ValueError`` when even one stage would not fit, so the failure
+    surfaces when the op is traced rather than as a launch error.
+    """
+    while (
+        stages > 1
+        and _attn_smem_bytes(stages, head_dim, block_m, block_n, major) > smem_limit
+    ):
+        stages -= 1
+    need = _attn_smem_bytes(stages, head_dim, block_m, block_n, major)
+    if need > smem_limit:
+        raise ValueError(
+            f"sdpa_varlen {kernel} kernel needs up to {need} bytes of shared "
+            f"memory per block for D={head_dim} with a {block_m}-row query tile; "
+            f"this device (sm{major}x) allows {smem_limit}"
+        )
+    return stages
+
+
+def _decode_num_stages(
+    programs: int,
+    splits: int,
+    head_dim: int,
+    block_g: int,
+    smem_limit: int,
+    major: int,
+) -> int:
+    """Pipelining depth of a decode launch of ``programs`` programs.
+
+    Three stages when the launch is split and has at most
+    ``_SPLITK_FEW_PROGRAM_CTAS`` programs (one to four decode rows over few KV
+    heads); two otherwise. On H100 the third stage saves 1.4-3 us per layer at
+    32K-128K context in that case but costs up to 0.7 us at 1K, and costs
+    10-20% once there are more programs. The context is a runtime value under a
+    captured graph, so only the program count decides. The depth then drops
+    until the estimate fits ``smem_limit`` bytes
+    (``shared_memory_per_block_optin``) on a device of compute capability
+    ``major``: D=128 keeps two stages on sm86/sm89/sm120 (99 KiB), and D=256
+    runs two on sm80/sm90 and one there.
+    """
+    deep = splits > 1 and programs <= _SPLITK_FEW_PROGRAM_CTAS
+    stages = _DECODE_DEEP_STAGES if deep else _DECODE_STAGES
+    return _fit_stages(
+        stages, head_dim, block_g, _DECODE_BLOCK_N, smem_limit, major, "decode"
+    )
+
+
+def _generic_num_stages(
+    static_small: bool,
+    head_dim: int,
+    block_m: int,
+    smem_limit: int,
+    major: int,
+) -> int:
+    """Pipelining depth of a generic-kernel launch.
+
+    Three stages for a static step of at most ``_SPLITK_GENERIC_MAX_QUERY``
+    rows (``static_small``), two otherwise, lowered to what ``smem_limit``
+    holds as in ``_decode_num_stages``. Only D=256 drops: to two stages on
+    sm80 with a 64-row query tile and on the 99 KiB parts (sm86/sm89/sm12x)
+    with a 16-row one, and to one on those parts with a 64-row tile.
+    """
+    stages = 3 if static_small else 2
+    return _fit_stages(
+        stages, head_dim, block_m, _GENERIC_BLOCK_N, smem_limit, major, "generic"
+    )
 
 
 @triton_op("triton::sdpa_varlen", mutates_args={})
@@ -520,15 +679,26 @@ def sdpa_varlen(  # noqa: C901
         )
     block_m = 16 if static and T * groups <= 16 else 64
     num_qb = (T * groups + block_m - 1) // block_m
-    generic_num_stages = 3 if static and T <= 64 else 2
-    splits = _num_splits(T, rows) if static else 1
-    # The row-complete decode path writes uncovered rows and empty split slots.
-    out = torch.empty_like(query) if use_decode else torch.zeros_like(query)
+    splits = _num_splits(T, rows, Hkv) if static else 1
+    # The row-complete decode path writes uncovered rows and empty split
+    # slots, and the split reduction writes every row.
+    if use_decode or splits > 1:
+        out = torch.empty_like(query)
+    else:
+        out = torch.zeros_like(query)
     if splits > 1:
         o_part = torch.empty(
             (splits, Hq, T, D), device=query.device, dtype=torch.float32
         )
-        m_part = torch.empty((splits, Hq, T), device=query.device, dtype=torch.float32)
+        shape = (splits, Hq, T)
+        if use_decode:
+            m_part = torch.empty(shape, device=query.device, dtype=torch.float32)
+        else:
+            # The generic kernel writes only rows a segment covers; the rest
+            # read as splits that saw no key.
+            m_part = torch.full(
+                shape, -float("inf"), device=query.device, dtype=torch.float32
+            )
         l_part = torch.empty((splits, Hq, T), device=query.device, dtype=torch.float32)
     else:
         o_part = m_part = l_part = out
@@ -566,10 +736,23 @@ def sdpa_varlen(  # noqa: C901
             HEAD_DIM=D,
             NUM_GROUPS=groups,
             BLOCK_G=triton.next_power_of_2(groups),
+            SEG_BLOCK=triton.next_power_of_2(seq_info.shape[0]),
             num_warps=4,
-            num_stages=2,
+            num_stages=_decode_num_stages(
+                T * Hkv * splits,
+                splits,
+                D,
+                triton.next_power_of_2(groups),
+                *_device_smem(query.device),
+            ),
         )
     else:
+        generic_num_stages = _generic_num_stages(
+            static and T <= _SPLITK_GENERIC_MAX_QUERY,
+            D,
+            block_m,
+            *_device_smem(query.device),
+        )
         grid = (seq_info.shape[0] * num_qb, Hkv, splits)
         wrap_triton(_sdpa_varlen_kernel)[grid](
             query,
