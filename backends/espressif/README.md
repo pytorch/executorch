@@ -397,8 +397,10 @@ that absorbs a following requantization can change the output qparams and leave
 that pool on the portable path.
 
 For this flow, build the existing runner with `-DET_ESPRESSIF_OPS=ON` and
-`-DET_ESPNN_BACKEND=OFF`, using `model_esp_ops.pte` as the model. The runtime
-still needs the portable fallback operators and Q/DQ kernels described below.
+`-DET_ESPNN_BACKEND=OFF`, using `model_esp_ops.pte` as the model. The component
+registers the portable, Q/DQ and Espressif kernels together. It includes the
+whole library by default; `EXECUTORCH_SELECT_OPS_MODEL` optionally narrows
+registration to the operators used by one or more PTE files.
 `to_espnn_edge()` is the separate delegate entry point; its former
 `use_operator_library` option is replaced by this recipe.
 
@@ -410,11 +412,11 @@ matching ESP-IDF and the emulator.
 
 ### 1. Cross-compile ExecuTorch
 
-Build the runtime with the `esp-baremetal` preset. Select the portable CPU
-operators your program needs. The quantized kernels provide the
-quantize/dequantize operators, and the ESP-IDF component provides the ESP-NN
-operators. Both export examples above retain the serialized program manager
-as `program`; use it to collect portable operators across all methods:
+Build the runtime with the `esp-baremetal` preset. For the delegate flow,
+select the portable CPU operators your program needs. The quantized kernels
+provide the quantize/dequantize operators, and the ESP-IDF component provides
+the ESP-NN operators. Use the exported program to collect portable operators
+across all methods:
 
 ```python
 print(",".join(sorted({
@@ -441,16 +443,37 @@ For the ESP32-P4 and ESP32-S31, use the toolchain file that ESP-IDF writes
 when a project configures for the target, as described in
 [Cross-Compiling ExecuTorch](../../examples/espressif/README.md#cross-compiling-executorch).
 
-- `quantized_ops_lib` registers kernels beyond the selected list, so
-  `MAX_KERNEL_NUM` is set explicitly instead of being sized from the
+- In the delegate flow, `quantized_ops_lib` registers kernels beyond the selected
+  list, so `MAX_KERNEL_NUM` is set explicitly instead of being sized from the
   selection.
 - pthreadpool needs POSIX calls that ESP-IDF doesn't provide. With it off,
   the quantized kernels run single-threaded.
-- The runner links `executorch_selected_kernels`, which only exists when a
-  selection is given. A program with no portable CPU operators
+- The delegate runner links `executorch_selected_kernels`, which only exists
+  when a selection is given. A program with no portable CPU operators
   still needs at least one selected operator, such as `aten::add.out`.
 
-### 2. Build the runner with the ESP-NN backend
+For the operator-library flow, no operator list is required:
+
+```bash
+cmake --preset esp-baremetal -G Ninja -B cmake-out-esp-ops \
+    -DCMAKE_TOOLCHAIN_FILE="${IDF_PATH}/tools/cmake/toolchain-esp32s3.cmake" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DEXECUTORCH_BUILD_DEVTOOLS=ON \
+    -DEXECUTORCH_BUILD_KERNELS_QUANTIZED=ON \
+    -DEXECUTORCH_BUILD_PTHREADPOOL=OFF -DEXECUTORCH_BUILD_CPUINFO=OFF
+cmake --build cmake-out-esp-ops --target install
+```
+
+This runtime uses the default registry capacity and can be reused for multiple
+models. To size the registry for a model instead, add
+`-DEXECUTORCH_SELECT_OPS_MODEL="$PWD/model_esp_ops.pte"` to the runtime
+configuration and pass the same selection when building the firmware. Multiple
+PTE paths can be separated by semicolons inside the quoted value. A runtime
+built for a selection must cover all operators registered by the firmware.
+
+### 2. Build the runner
+
+For a delegate program:
 
 ```bash
 idf.py -C examples/espressif/project -B build-espnn \
@@ -467,6 +490,24 @@ component pulls in `espressif/esp-nn` from the component registry, links
 against the ExecuTorch targets that `executor_runner` imports, and registers
 `EspNNBackend` at startup. It defines no platform layer; the runner's
 `esp_pal.cpp` provides it.
+
+For an operator-library program:
+
+```bash
+idf.py -C examples/espressif/project -B build-esp-ops \
+    -DIDF_TARGET=esp32s3 \
+    -DET_ESPRESSIF_OPS=ON -DET_ESPNN_BACKEND=OFF \
+    -DET_BUILD_DIR_PATH=$PWD/cmake-out-esp-ops \
+    -DET_PTE_FILE_PATH=$PWD/model_esp_ops.pte \
+    build flash monitor
+```
+
+This registers all portable, Q/DQ and Espressif operators. Add
+`-DEXECUTORCH_SELECT_OPS_MODEL="$PWD/model_esp_ops.pte"` to register only that
+program's operators. Firmware selection also works with the reusable runtime
+above; rebuilding the runtime is only needed to reduce its registry capacity.
+The operator-library runner does not link the separate
+`executorch_selected_kernels` or `quantized_ops_lib` registration libraries.
 
 ESP-NN defaults to `CONFIG_NN_OPTIMIZED=y` and selects its implementation from
 ESP-IDF's `IDF_TARGET`. For `esp32s3`, this enables the S3 assembly kernels;

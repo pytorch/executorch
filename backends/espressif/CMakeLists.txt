@@ -28,29 +28,19 @@ get_filename_component(
 idf_build_get_property(PYTHON_EXECUTABLE PYTHON)
 include(${EXECUTORCH_ROOT}/tools/cmake/Codegen.cmake)
 
-if(NOT EXECUTORCH_SELECT_OPS_MODEL)
-  message(
-    FATAL_ERROR
-      "Set EXECUTORCH_SELECT_OPS_MODEL to the PTE files used to build the runtime"
-  )
-endif()
-
 set(_out_dir "${CMAKE_CURRENT_BINARY_DIR}/espressif_ops_lib")
 set(_esp_yaml "${CMAKE_CURRENT_SOURCE_DIR}/ops/operators.yaml")
 set(_quantized_yaml "${EXECUTORCH_ROOT}/kernels/quantized/quantized.yaml")
-gen_selected_ops(
-  LIB_NAME espressif_ops_lib OPS_FROM_MODEL "${EXECUTORCH_SELECT_OPS_MODEL}"
-)
-add_custom_command(
-  OUTPUT "${_out_dir}/merged.yaml"
-  COMMAND
-    "${PYTHON_EXECUTABLE}" -m codegen.tools.merge_yaml --functions-yaml-path
-    "${_esp_yaml}" --fallback-yaml-path "${_quantized_yaml}" --output_dir
-    "${_out_dir}"
-  DEPENDS "${_esp_yaml}" "${_quantized_yaml}"
-          "${EXECUTORCH_ROOT}/codegen/tools/merge_yaml.py"
-  WORKING_DIRECTORY "${EXECUTORCH_ROOT}"
-  VERBATIM
+if(EXECUTORCH_SELECT_OPS_MODEL)
+  gen_selected_ops(
+    LIB_NAME espressif_ops_lib OPS_FROM_MODEL "${EXECUTORCH_SELECT_OPS_MODEL}"
+  )
+else()
+  gen_selected_ops(LIB_NAME espressif_ops_lib INCLUDE_ALL_OPS TRUE)
+endif()
+merge_yaml(
+  FUNCTIONS_YAML "${_esp_yaml}" FALLBACK_YAML "${_quantized_yaml}" OUTPUT_DIR
+  "${_out_dir}"
 )
 generate_bindings_for_kernels(
   LIB_NAME espressif_ops_lib FUNCTIONS_YAML

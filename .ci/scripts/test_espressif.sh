@@ -73,8 +73,8 @@ python examples/espressif/export_smoke_model.py \
 python examples/espressif/export_espnn_test_programs.py \
     --output-dir "${build_dir}/espnn-tests" 2>&1 | tee "${build_dir}/espnn-export.log"
 
-# One runtime serves the smoke test and the ESP-NN programs. quantized_ops_lib
-# registers kernels outside the selected list, so the registry is sized
+# One runtime serves the smoke, delegate and operator-library tests.
+# quantized_ops_lib registers kernels outside the selected list, so the registry is sized
 # explicitly instead of from the list. The quantized kernels' parallel_for
 # runs inline without pthreadpool, which needs POSIX calls ESP-IDF lacks.
 espnn_ops=$(tr -d '\n' < "${build_dir}/espnn-tests/operators.txt" \
