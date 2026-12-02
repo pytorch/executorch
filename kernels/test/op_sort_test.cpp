@@ -91,11 +91,10 @@ TEST_F(OpSortTest, DefaultSortWithDuplicateValues) {
     SCOPED_TRACE(descending);
     sort_outf(context_, x, 0, descending, values, indices);
     const auto* sorted = values.const_data_ptr<int64_t>();
-    EXPECT_TRUE(
-        std::is_sorted(
-            sorted, sorted + size, [descending](int64_t a, int64_t b) {
-              return descending ? a > b : a < b;
-            }));
+    EXPECT_TRUE(std::is_sorted(
+        sorted, sorted + size, [descending](int64_t a, int64_t b) {
+          return descending ? a > b : a < b;
+        }));
     std::array<bool, size> seen{};
     for (int32_t i = 0; i < size; ++i) {
       const int64_t index = indices.const_data_ptr<int64_t>()[i];
