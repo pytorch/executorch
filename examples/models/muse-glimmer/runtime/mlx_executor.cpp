@@ -7,8 +7,10 @@
  */
 #include <executorch/examples/models/muse-glimmer/runtime/mlx_executor.h>
 
-#include <executorch/examples/models/muse-glimmer/runtime/embedding_materializer.h>
+#include <executorch/backends/mlx/runtime/backend_options.h>
+#include <executorch/examples/models/muse-glimmer/runtime/engine/dflash2_sampling.h>
 #include <executorch/examples/models/muse-glimmer/runtime/engine/sampling.h>
+#include <executorch/examples/models/muse-glimmer/runtime/model_embeddings.h>
 #include <executorch/extension/llm/batching/executor_utils.h>
 #include <executorch/extension/llm/runner/model_metadata.h>
 #include <executorch/extension/llm/sampler/sampler.h>
@@ -20,122 +22,20 @@
 #include <exception>
 #include <initializer_list>
 #include <limits>
+#include <numeric>
 #include <random>
 
 namespace executorch::extension::llm {
 namespace {
+using muse_glimmer_abi::check_constant_method;
+using muse_glimmer_abi::dense_tensor;
+using muse_glimmer_abi::tensor_abi;
 using runtime::Error;
 constexpr const char* kDecoder = "forward_from_embeddings";
 constexpr const char* kBackend = "MLXBackend";
 
-bool tensor_abi(
-    const runtime::TensorInfo& info,
-    aten::ScalarType dtype,
-    std::initializer_list<int64_t> shape) {
-  if (info.scalar_type() != dtype || info.sizes().size() != shape.size() ||
-      info.dim_order().size() != shape.size()) {
-    return false;
-  }
-  size_t bytes = runtime::elementSize(dtype);
-  size_t dim = 0;
-  for (int64_t size : shape) {
-    if (size <= 0 || size != info.sizes()[dim] ||
-        info.dim_order()[dim] != dim ||
-        static_cast<uint64_t>(size) >
-            std::numeric_limits<size_t>::max() / bytes) {
-      return false;
-    }
-    bytes *= static_cast<size_t>(size);
-    ++dim;
-  }
-  return info.nbytes() == bytes;
-}
-
-bool dense_tensor(const aten::Tensor& tensor) {
-  int64_t stride = 1;
-  for (int dim = tensor.dim() - 1; dim >= 0; --dim) {
-    if (tensor.size(dim) <= 0 ||
-        (tensor.size(dim) != 1 && tensor.strides()[dim] != stride) ||
-        stride > std::numeric_limits<int64_t>::max() / tensor.size(dim)) {
-      return false;
-    }
-    stride *= tensor.size(dim);
-  }
-  return tensor.device().is_cpu() && tensor.const_data_ptr() != nullptr;
-}
-
 Error check_mlx_backends(const runtime::MethodMeta& meta) {
-  if (meta.num_backends() == 0) {
-    return Error::InvalidProgram;
-  }
-  for (size_t i = 0; i < meta.num_backends(); ++i) {
-    ET_ASSIGN_OR_RETURN(name, meta.get_backend_name(i));
-    if (std::string(name) != kBackend) {
-      return Error::NotSupported;
-    }
-  }
-  return Error::Ok;
-}
-
-// Metadata can be read during create(), but no backend may load off-engine.
-Error check_constant_method(Module& module, const char* name) {
-  ET_ASSIGN_OR_RETURN(meta, module.method_meta(name));
-  if (meta.num_inputs() != 0 || meta.num_outputs() != 1 ||
-      meta.num_backends() != 0 || meta.num_instructions() != 0) {
-    ET_LOG(Error, "Muse Glimmer metadata %s must be constant", name);
-    return Error::InvalidProgram;
-  }
-  return Error::Ok;
-}
-
-runtime::Result<int64_t> check_vision_abi(
-    Module& module,
-    int32_t hidden,
-    aten::ScalarType dtype,
-    int max_patches) {
-  ET_CHECK_OK_OR_RETURN_ERROR(
-      check_constant_method(module, "get_max_vision_patches"));
-  ET_ASSIGN_OR_RETURN(
-      published_patches,
-      detail::read_required_positive_int(module, "get_max_vision_patches"));
-  if (published_patches < 4 ||
-      published_patches > std::numeric_limits<int32_t>::max()) {
-    return Error::InvalidProgram;
-  }
-  // Export bounds patches in complete 2x2 downsampling groups, but publishes
-  // the original limit (which need not be divisible by four).
-  const int64_t patches = (published_patches / 4) * 4;
-  ET_ASSIGN_OR_RETURN(meta, module.method_meta("vision_encoder"));
-  if (meta.num_inputs() != 9 || meta.num_outputs() != 1) {
-    return Error::InvalidProgram;
-  }
-  ET_CHECK_OK_OR_RETURN_ERROR(check_mlx_backends(meta));
-  // Host preprocessing's nine-input ABI; inspect it without loading vision.
-  for (size_t i = 0; i < 9; ++i) {
-    ET_ASSIGN_OR_RETURN(input, meta.input_tensor_meta(i));
-    bool valid = false;
-    if (i == 0) {
-      valid = tensor_abi(input, aten::ScalarType::Float, {1, patches, 1176});
-    } else if (i == 1) {
-      // Positional interpolation is always BF16, even for an FP16 decoder.
-      valid = tensor_abi(input, aten::ScalarType::BFloat16, {1, patches, 1536});
-    } else if (i == 2 || i == 3) {
-      valid = tensor_abi(input, aten::ScalarType::Float, {patches, 48});
-    } else if (i == 6 || i == 7) {
-      valid =
-          tensor_abi(input, aten::ScalarType::Bool, {1, 1, patches, patches});
-    } else {
-      valid = tensor_abi(input, aten::ScalarType::Long, {patches});
-    }
-    if (!valid) {
-      return Error::InvalidProgram;
-    }
-  }
-  ET_ASSIGN_OR_RETURN(output, meta.output_tensor_meta(0));
-  if (!tensor_abi(output, dtype, {1, patches / 4, hidden})) {
-    return Error::InvalidProgram;
-  }
-  return std::min<int64_t>(patches, max_patches) / 4;
+  return muse_glimmer_abi::check_backends(meta, kBackend);
 }
 
 uint64_t prediction_seed(uint64_t seed, batching::Position position) {
@@ -166,69 +66,9 @@ struct MuseGlimmerMLXExecutor::DFlash {
   std::unique_ptr<cache::InstallGuard> guard;
   cache::BatchControl* ctl = nullptr;
   int block = 0, mask = 0, hidden = 0, context = 0, max_owners = 0;
+  int verify_block = 0, selector_top_k = 0;
   size_t row_bytes() const {
     return static_cast<size_t>(hidden) * runtime::elementSize(activation_dtype);
-  }
-};
-
-struct MuseGlimmerMLXExecutor::EngineEmbeddings {
-  std::shared_ptr<const MuseGlimmerPreparationSpec> spec;
-  MuseGlimmerMaterializer materializer;
-  std::string pos_embed_path;
-  std::mutex vision_mutex;
-  std::unique_ptr<MuseGlimmerVisionRuntime> vision;
-
-  EngineEmbeddings(
-      std::shared_ptr<const MuseGlimmerPreparationSpec> spec,
-      std::string path)
-      : spec(std::move(spec)),
-        materializer(this->spec),
-        pos_embed_path(std::move(path)) {}
-
-  Error initialize(Module& module) {
-    ET_CHECK_OK_OR_RETURN_ERROR(module.load_method("embed_text"));
-    if (spec->has_vision) {
-      ET_CHECK_OK_OR_RETURN_ERROR(module.load_method("vision_encoder"));
-      MuseGlimmerVisionRuntimeConfig config;
-      config.module = &module;
-      config.execution_mutex = &vision_mutex;
-      config.pos_embed_path = pos_embed_path;
-      config.activation_dtype = spec->activation_dtype;
-      config.expected_hidden_dim = spec->hidden_dim;
-      config.max_image_tokens = spec->max_soft_tokens;
-      config.max_encoded_bytes = spec->image_limits.max_encoded_bytes;
-      config.max_image_dimension = spec->image_limits.max_image_dimension;
-      config.max_image_pixels = spec->image_limits.max_image_pixels;
-      vision = std::make_unique<MuseGlimmerVisionRuntime>(std::move(config));
-    }
-    return Error::Ok;
-  }
-
-  runtime::Result<TensorPtr> materialize(
-      Module& module,
-      const std::vector<batching::Input>& inputs) {
-    return materializer.materialize(
-        inputs,
-        [&](const MuseGlimmerRGBImage& image)
-            -> runtime::Result<PreparedMuseGlimmerImage> {
-          return vision->prepare_decoded_image(
-              image.rgb.data(), image.width, image.height);
-        },
-        [&](const std::vector<int64_t>& tokens) -> runtime::Result<TensorPtr> {
-          auto input = make_tensor_ptr(
-              {1, static_cast<aten::SizesType>(tokens.size())}, tokens);
-          ET_ASSIGN_OR_RETURN(
-              outputs,
-              module.execute(
-                  "embed_text", std::vector<runtime::EValue>{input}));
-          if (outputs.size() != 1 || !outputs[0].isTensor() ||
-              !dense_tensor(outputs[0].toTensor())) {
-            return Error::InvalidProgram;
-          }
-          // The materializer copies these rows before another method can reuse
-          // the module's shared output arena.
-          return make_tensor_ptr(outputs[0].toTensor());
-        });
   }
 };
 
@@ -242,8 +82,9 @@ MuseGlimmerMLXExecutor::MuseGlimmerMLXExecutor(
       module_(std::move(module)),
       ctl_(cache->as<cache::BatchControl>()),
       spec_(std::move(spec)),
-      embeddings_(
-          std::make_unique<EngineEmbeddings>(spec_, std::move(pos_embed_path))),
+      embeddings_(std::make_unique<MuseGlimmerModelEmbeddings>(
+          spec_,
+          std::move(pos_embed_path))),
       max_sessions_(max_sessions) {}
 
 MuseGlimmerMLXExecutor::~MuseGlimmerMLXExecutor() = default;
@@ -363,7 +204,8 @@ runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
     if (has_vision) {
       ET_ASSIGN_OR_RETURN(
           soft_tokens,
-          check_vision_abi(*module, hidden, dtype, config.max_vision_patches));
+          muse_glimmer_abi::check_vision_abi(
+              *module, hidden, dtype, config.max_vision_patches, kBackend));
       max_soft_tokens = soft_tokens;
     }
     const int session_capacity = config.max_session_tokens
@@ -393,12 +235,26 @@ runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
       ET_ASSIGN_OR_RETURN(
           max_block,
           detail::read_required_positive_int(*module, "get_block_size"));
-      const int64_t block = config.dflash_n_draft
+      if (names.count("get_dflash_selector_top_k")) {
+        ET_CHECK_OK_OR_RETURN_ERROR(
+            check_constant_method(*module, "get_dflash_selector_top_k"));
+      }
+      ET_ASSIGN_OR_RETURN(
+          selector_top_k,
+          detail::read_int_method(*module, "get_dflash_selector_top_k"));
+      const int64_t top_k = selector_top_k.value_or(0);
+      if (top_k < 0 || top_k > vocab) {
+        return Error::InvalidProgram;
+      }
+      const int64_t verify_block = config.dflash_n_draft
           ? static_cast<int64_t>(config.dflash_n_draft) + 1
           : max_block;
-      if (block < 2 || block > max_block) {
+      if (verify_block < 2 || verify_block > max_block) {
         return Error::InvalidArgument;
       }
+      // DFlash2 attention and convolution use the full trained block, even
+      // when the caller asks to verify fewer proposals.
+      const int64_t block = top_k ? max_block : verify_block;
       ET_ASSIGN_OR_RETURN(
           mask, detail::read_int_method(*module, "get_mask_token_id"));
       ET_ASSIGN_OR_RETURN(
@@ -416,10 +272,10 @@ runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
           detail::read_int_tensor_method(*module, "get_draft_windows"));
       ET_ASSIGN_OR_RETURN(dm, module->method_meta("draft_forward"));
       ET_CHECK_OK_OR_RETURN_ERROR(check_mlx_backends(dm));
-      if (dm.num_inputs() != 4 || dm.num_outputs() != 1 || block > context ||
-          !mask || *mask < 0 || *mask >= vocab ||
-          taps > geometry.layers.size() || nc != heads.size() ||
-          nc != dims.size() || nc != windows.size()) {
+      if (dm.num_inputs() != (top_k ? 5 : 4) ||
+          dm.num_outputs() != (top_k ? 2 : 1) || block > context || !mask ||
+          *mask < 0 || *mask >= vocab || taps > geometry.layers.size() ||
+          nc != heads.size() || nc != dims.size() || nc != windows.size()) {
         return Error::InvalidProgram;
       }
       ET_ASSIGN_OR_RETURN(dt, dm.input_tensor_meta(0));
@@ -442,8 +298,23 @@ runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
           !tensor_abi(dh, dtype, {1, c, h}) ||
           !tensor_abi(dp, aten::ScalarType::Long, {c + q}) ||
           !tensor_abi(order, aten::ScalarType::Long, {c + q}) ||
-          !tensor_abi(dl, aten::ScalarType::Float, {1, q, vocab}) ||
           !tensor_abi(th, dtype, {1, width, h})) {
+        return Error::InvalidProgram;
+      }
+      if (top_k) {
+        ET_ASSIGN_OR_RETURN(proposal_rows, dm.input_tensor_meta(4));
+        ET_ASSIGN_OR_RETURN(scores, dm.output_tensor_meta(1));
+        if (!tensor_abi(
+                proposal_rows, aten::ScalarType::Long, {max_block - 1}) ||
+            !tensor_abi(
+                dl, aten::ScalarType::Long, {owners, max_block - 1, top_k}) ||
+            !tensor_abi(
+                scores,
+                aten::ScalarType::Float,
+                {owners, max_block - 1, top_k, top_k})) {
+          return Error::InvalidProgram;
+        }
+      } else if (!tensor_abi(dl, aten::ScalarType::Float, {1, q, vocab})) {
         return Error::InvalidProgram;
       }
       cache::CacheGeometry dg;
@@ -475,6 +346,8 @@ runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
       dflash->guard = std::make_unique<cache::InstallGuard>(dcache);
       dflash->ctl = dctl;
       dflash->block = static_cast<int>(block);
+      dflash->verify_block = static_cast<int>(verify_block);
+      dflash->selector_top_k = static_cast<int>(top_k);
       dflash->mask = static_cast<int>(*mask);
       dflash->hidden = static_cast<int>(h);
       dflash->context = static_cast<int>(c);
@@ -547,11 +420,15 @@ bool MuseGlimmerMLXExecutor::initialize() {
 #if ET_HAS_EXCEPTIONS
   try {
 #endif
-    auto error = batching::load_method_with_cache(
-        *module_, kDecoder, kBackend, install_guard_);
+    runtime::BackendOptions<2> options;
+    auto error = options.set_option(backends::mlx::kClearCacheIntervalKey, 1);
+    if (error == Error::Ok) {
+      error = batching::load_method_with_cache(
+          *module_, kDecoder, kBackend, install_guard_, options);
+    }
     if (error == Error::Ok && dflash_) {
       error = batching::load_method_with_cache(
-          *module_, "draft_forward", kBackend, *dflash_->guard);
+          *module_, "draft_forward", kBackend, *dflash_->guard, options);
     }
     if (error == Error::Ok) {
       error = embeddings_->initialize(*module_);
@@ -564,6 +441,14 @@ bool MuseGlimmerMLXExecutor::initialize() {
       return false;
     }
     initialized_ = true;
+    if (dflash_) {
+      ET_LOG(
+          Info,
+          "Muse Glimmer %s: draft block %d, up to %d greedy proposals per round",
+          dflash_->selector_top_k ? "DFlash2" : "DFlash",
+          dflash_->block,
+          dflash_->verify_block - 1);
+    }
     return true;
 #if ET_HAS_EXCEPTIONS
   } catch (const std::exception& error) {
@@ -706,7 +591,7 @@ void MuseGlimmerMLXExecutor::set_sampling(
 
 bool MuseGlimmerMLXExecutor::accepts(
     const batching::PreparedInput& input) const {
-  return embeddings_->materializer.accepts(input);
+  return embeddings_->accepts(input);
 }
 
 runtime::Result<MuseGlimmerMLXExecutor::Rewinds>
@@ -774,7 +659,6 @@ std::optional<batching::Token> MuseGlimmerMLXExecutor::sample_row(
     int row,
     batching::SessionId session,
     batching::Position prediction_position,
-    std::vector<float>* probabilities,
     bool draft) {
   const auto it = sessions_.find(session);
   if (it == sessions_.end() || !it->second.sampling || row < 0 ||
@@ -790,18 +674,10 @@ std::optional<batching::Token> MuseGlimmerMLXExecutor::sample_row(
         })) {
       return std::nullopt;
     }
-    if (draft) {
+    if (draft || params.temperature == 0) {
       return muse_glimmer::argmax_index(values, spec_->vocab_size);
     }
-    std::vector<float> scratch;
-    auto& p = probabilities ? *probabilities : scratch;
-    if (params.temperature == 0) {
-      const auto token = muse_glimmer::argmax_index(values, spec_->vocab_size);
-      p.assign(spec_->vocab_size, 0.0f);
-      p[token] = 1.0f;
-      return token;
-    }
-    p = muse_glimmer::sampling_probabilities(
+    const auto p = muse_glimmer::sampling_probabilities(
         values,
         spec_->vocab_size,
         params.temperature,
@@ -917,14 +793,45 @@ bool MuseGlimmerMLXExecutor::draft(
   if (!dflash_->ctl->declare_step(ids)) {
     return false;
   }
-  auto result = module_->execute(
-      "draft_forward",
-      {token_tensor, hidden_tensor, position_tensor, order_tensor});
-  if (!result.ok() || result->size() != 1 || !result->at(0).isTensor()) {
+  const int k = dflash_->selector_top_k;
+  const int v = dflash_->verify_block;
+  const int proposals = verification ? v - 1 : 1;
+  std::vector<runtime::EValue> inputs{
+      *token_tensor, *hidden_tensor, *position_tensor, *order_tensor};
+  TensorPtr proposal_tensor;
+  if (k) {
+    std::vector<int64_t> proposal_rows(proposals);
+    std::iota(proposal_rows.begin(), proposal_rows.end(), 1);
+    proposal_tensor = make_tensor_ptr({proposals}, std::move(proposal_rows));
+    inputs.emplace_back(*proposal_tensor);
+  }
+  auto result = module_->execute("draft_forward", inputs);
+  if (!result.ok() || result->size() != (k ? 2 : 1) ||
+      !result->at(0).isTensor()) {
     return false;
   }
   auto logits = result->at(0).toTensor();
-  if (logits.dim() != 3 || logits.size(0) != 1 || logits.size(1) != q ||
+  const int64_t* candidate_ids = nullptr;
+  const float* candidate_scores = nullptr;
+  if (k) {
+    if (!result->at(1).isTensor()) {
+      return false;
+    }
+    const auto scores = result->at(1).toTensor();
+    if (logits.dim() != 3 || logits.size(0) != owners.size() ||
+        logits.size(1) != proposals || logits.size(2) != k ||
+        logits.scalar_type() != aten::ScalarType::Long ||
+        !dense_tensor(logits) || scores.dim() != 4 ||
+        scores.size(0) != owners.size() || scores.size(1) != proposals ||
+        scores.size(2) != k || scores.size(3) != k ||
+        scores.scalar_type() != aten::ScalarType::Float ||
+        !dense_tensor(scores)) {
+      return false;
+    }
+    candidate_ids = logits.const_data_ptr<int64_t>();
+    candidate_scores = scores.const_data_ptr<float>();
+  } else if (
+      logits.dim() != 3 || logits.size(0) != 1 || logits.size(1) != q ||
       logits.size(2) != spec_->vocab_size ||
       logits.scalar_type() != aten::ScalarType::Float ||
       !dense_tensor(logits)) {
@@ -940,16 +847,38 @@ bool MuseGlimmerMLXExecutor::draft(
         state.hidden.begin() + counts[i] * dflash_->row_bytes());
     if (verification) {
       auto block =
-          std::make_shared<std::vector<batching::Token>>(b, anchors[i]);
-      for (int j = 1; j < b; ++j) {
-        auto token = sample_row(
-            logits, i * b + j, owners[i], ends[i] + j, nullptr, true);
-        if (!token) {
+          std::make_shared<std::vector<batching::Token>>(v, anchors[i]);
+      if (k) {
+        std::vector<std::vector<float>> probabilities;
+        muse_glimmer::SamplingWorkspace workspace;
+        auto rng = draw_rng(state.seed, ends[i], 1);
+        // Preserve the existing greedy proposal policy: verification below
+        // accepts against a point-mass draft distribution.
+        if (!muse_glimmer::sample_dflash2_path(
+                rng,
+                candidate_ids + i * proposals * k,
+                candidate_scores + i * proposals * k * k,
+                v - 1,
+                k,
+                spec_->vocab_size,
+                0,
+                true,
+                *block,
+                probabilities,
+                workspace)) {
           return false;
         }
-        (*block)[j] = *token;
+      } else {
+        for (int j = 1; j < v; ++j) {
+          auto token =
+              sample_row(logits, i * b + j, owners[i], ends[i] + j, true);
+          if (!token) {
+            return false;
+          }
+          (*block)[j] = *token;
+        }
       }
-      for (int j = 0; j < b; ++j) {
+      for (int j = 0; j < v; ++j) {
         verification->inputs.push_back(
             {owners[i],
              true,
@@ -965,8 +894,9 @@ bool MuseGlimmerMLXExecutor::draft(
 
 bool MuseGlimmerMLXExecutor::speculate(
     const batching::BatchInput& batch,
-    batching::BatchOutput& out) {
-  const int b = dflash_->block;
+    batching::BatchOutput& out,
+    bool input_anchors) {
+  const int b = dflash_->verify_block;
   size_t cursor = 0;
   while (cursor < batch.inputs.size()) {
     std::vector<batching::SessionId> owners;
@@ -976,9 +906,10 @@ bool MuseGlimmerMLXExecutor::speculate(
     while (cursor < batch.inputs.size()) {
       const auto& input = batch.inputs[cursor];
       auto& state = sessions_.at(input.sid);
-      const int end = input.position + input.offset + input.size;
+      const int end = input.position + input.offset + input.size -
+          static_cast<int>(input_anchors);
       if (!out.outputs[cursor] || end != ctl_->pos(state.seq_id) ||
-          end > spec_->max_context_length - b) {
+          end > spec_->max_context_length - dflash_->block) {
         ++cursor;
         continue;
       }
@@ -992,7 +923,10 @@ bool MuseGlimmerMLXExecutor::speculate(
       }
       context += count;
       owners.push_back(input.sid);
-      anchors.push_back(out.outputs[cursor]->tokens.front());
+      anchors.push_back(
+          input_anchors ? (*std::get<batching::TokenInputPtr>(
+                              input.payload))[input.offset]
+                        : out.outputs[cursor]->tokens.front());
       indices.push_back(cursor++);
     }
     if (owners.empty()) {
@@ -1002,9 +936,8 @@ bool MuseGlimmerMLXExecutor::speculate(
     if (!draft(owners, anchors, dflash_->context, &verification)) {
       return false;
     }
-    Probabilities p(verification.inputs.size());
     batching::BatchOutput predictions;
-    if (!execute_impl(verification, predictions, &p)) {
+    if (!execute_impl(verification, predictions, true)) {
       return false;
     }
     for (size_t i = 0; i < owners.size(); ++i) {
@@ -1013,28 +946,18 @@ bool MuseGlimmerMLXExecutor::speculate(
       const auto& input = verification.inputs[i * b];
       const auto& block = *std::get<batching::TokenInputPtr>(input.payload);
       for (int j = 0; j < b; ++j) {
-        auto& target = p[i * b + j];
+        const auto& prediction = predictions.outputs[i * b + j];
+        if (!prediction || prediction->tokens.size() != 1) {
+          return false;
+        }
+        const auto token = prediction->tokens.front();
         const int position = input.position + j + 1;
-        if (j + 1 < b) {
-          const auto proposal = block[j + 1];
-          auto rng = draw_rng(state.seed, position, 2);
-          if (muse_glimmer::accept_with_probability(rng, target[proposal])) {
-            output.push_back(proposal);
-            continue;
-          }
+        // For a greedy draft, matching a target draw accepts with p(proposal).
+        // Reuse its per-position RNG so batching/chunking cannot change draws.
+        output.push_back(token);
+        if (j + 1 < b && token == block[j + 1]) {
+          continue;
         }
-        auto rng = draw_rng(state.seed, position, j + 1 == b ? 4 : 3);
-        batching::Token correction;
-        if (state.sampling->temperature == 0) {
-          correction = muse_glimmer::argmax_index(target.data(), target.size());
-        } else if (j + 1 == b) {
-          correction = muse_glimmer::categorical_sample(
-              rng, target.data(), target.size());
-        } else {
-          correction = muse_glimmer::sample_excluding_token_in_place(
-              rng, target, block[j + 1]);
-        }
-        output.push_back(correction);
         // Leave the returned correction/bonus uncommitted.
         if (!rewind(state, position)) {
           return false;
@@ -1049,13 +972,13 @@ bool MuseGlimmerMLXExecutor::speculate(
 bool MuseGlimmerMLXExecutor::execute(
     const batching::BatchInput& batch,
     batching::BatchOutput& out) {
-  return execute_impl(batch, out, nullptr);
+  return execute_impl(batch, out, false);
 }
 
 bool MuseGlimmerMLXExecutor::execute_impl(
     const batching::BatchInput& batch,
     batching::BatchOutput& out,
-    Probabilities* probabilities) {
+    bool verification) {
 #if ET_HAS_EXCEPTIONS
   try {
 #endif
@@ -1076,6 +999,42 @@ bool MuseGlimmerMLXExecutor::execute_impl(
     }
     batching::BatchOutput pending;
     pending.outputs.resize(batch.inputs.size());
+    // Verification can commit a single input token as the draft anchor.
+    if (dflash_ && !verification && !batch.inputs.empty()) {
+      std::vector<batching::SessionId> owners;
+      bool input_anchors = true;
+      for (const auto& input : batch.inputs) {
+        const auto& state = sessions_.at(input.sid);
+        const int start = input.position + input.offset;
+        // Older draft artifacts require at least one new context row.
+        if (!input.produce_output || input.size != 1 ||
+            !std::holds_alternative<batching::TokenInputPtr>(input.payload) ||
+            start != ctl_->pos(state.seq_id) || state.hidden.empty() ||
+            start > spec_->max_context_length - dflash_->block ||
+            std::find(owners.begin(), owners.end(), input.sid) !=
+                owners.end()) {
+          input_anchors = false;
+          break;
+        }
+        owners.push_back(input.sid);
+      }
+      if (input_anchors) {
+        for (size_t i = 0; i < batch.inputs.size(); ++i) {
+          pending.outputs[i] = batching::Output{batch.inputs[i].sid, {}};
+        }
+        if (!speculate(batch, pending, true) ||
+            std::any_of(
+                pending.outputs.begin(),
+                pending.outputs.end(),
+                [](const auto& output) {
+                  return !output || output->tokens.empty();
+                })) {
+          return false;
+        }
+        out = std::move(pending);
+        return true;
+      }
+    }
     size_t input_index = 0;
     size_t consumed = 0;
     while (input_index < batch.inputs.size()) {
@@ -1117,7 +1076,7 @@ bool MuseGlimmerMLXExecutor::execute_impl(
         selectors.push_back(n - 1);
       }
       const auto rows = static_cast<aten::SizesType>(selectors.size());
-      if (dflash_ && !probabilities) {
+      if (dflash_ && !verification) {
         for (const auto& slice : slices) {
           if (!drain(slice.sid)) {
             return false;
@@ -1181,12 +1140,8 @@ bool MuseGlimmerMLXExecutor::execute_impl(
         const auto& input = batch.inputs[index];
         const auto end = static_cast<batching::Position>(
             static_cast<int64_t>(input.position) + input.offset + input.size);
-        const auto token = sample_row(
-            logits,
-            static_cast<int>(row),
-            input.sid,
-            end,
-            probabilities ? &probabilities->at(index) : nullptr);
+        const auto token =
+            sample_row(logits, static_cast<int>(row), input.sid, end);
         if (!token) {
           return false;
         }
@@ -1194,7 +1149,7 @@ bool MuseGlimmerMLXExecutor::execute_impl(
         pending.outputs[index] = batching::Output{input.sid, {*token}};
       }
     }
-    if (dflash_ && !probabilities && !speculate(batch, pending)) {
+    if (dflash_ && !verification && !speculate(batch, pending)) {
       return false;
     }
     out = std::move(pending);

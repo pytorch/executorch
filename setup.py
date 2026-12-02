@@ -105,10 +105,6 @@ _UNSHIPPABLE_HEADERS = frozenset(
         "runtime/executor/tensor_parser.h",
         # Reads processor details through cpuinfo, whose headers the wheel does not publish.
         "extension/threadpool/cpuinfo_utils.h",
-        # Holds a pthreadpool member by value, so it needs that library's header, which the wheel does not
-        # publish either. The component it belongs to is a link dependency the runtime carries, not
-        # something a consumer includes.
-        "extension/threadpool/threadpool.h",
         # Declares CPUCachingAllocator, whose implementation is in a component no shipped library links,
         # so including it compiles and then fails at link time with an undefined reference.
         "extension/memory_allocator/cpu_caching_malloc_allocator.h",
@@ -177,6 +173,7 @@ def _minimal_cmake_flags() -> List[str]:
         "-DEXECUTORCH_BUILD_VULKAN=OFF",
         "-DEXECUTORCH_BUILD_XNNPACK=OFF",
         "-DEXECUTORCH_BUILD_CMSIS_NN_PYBINDS=OFF",
+        "-DEXECUTORCH_BUILD_ESP_NN_PYBINDS=OFF",
     ]
 
 
@@ -735,9 +732,9 @@ def _cuda_train() -> str:
 
     Raises when a release row names a train the installed toolkit does not provide. The
     declared packages and the loader paths both come from this value, so disagreeing with
-    the toolkit that compiled the libraries produces a wheel that installs cleanly and then
-    cannot load: a cu126 row built against a 13.0 toolkit declares the CUDA 12 runtime for
-    binaries that need libcudart.so.13.
+    the toolkit that compiled the libraries produces a wheel that installs cleanly but
+    declares a train it was not compiled for, such as a cu134 row built against a 13.2
+    toolkit.
     """
     # An explicit OFF first, ahead of the release field. A CPU row on a builder that has a
     # toolkit installed sets both, so reading the row field first would declare a runtime
@@ -1136,12 +1133,8 @@ def _torchao_requirement() -> str:
     sys.modules.setdefault("install_utils", install_utils)
     spec.loader.exec_module(module)
 
-    version = module.TORCHAO_NIGHTLY_VERSION
-    if (
-        install_utils.determine_torch_url(module.TORCH_URL_BASE).endswith("/cu134")
-        and not module.torchao_from_source()
-    ):
-        version = module.CU134_TORCHAO_NIGHTLY_VERSION
+    torch_url = install_utils.determine_torch_url(module.TORCH_URL_BASE)
+    version = module.get_torchao_version(torch_url)
     major, minor = (int(part) for part in version.split(".")[:2])
     return f"torchao>={version},<{major}.{minor + 1}"
 
@@ -1172,9 +1165,8 @@ def _base_dependencies() -> List[str]:
         # The MLX backend needs it too, though indirectly: it registers a torchao operator that
         # only exists once torchao has been imported.
         #
-        # The lower bound is the nightly install_requirements.py pins, so that installing this
-        # package over a development checkout leaves that pin in place. A bound at the stable
-        # release instead would evict it, because a dev release sorts below its own final.
+        # Match the version selected by install_requirements.py so installing the
+        # package preserves the CPU release or the selected nightly.
         #
         # The upper bound is what makes naming a pre-release safe. A specifier that names one
         # accepts pre-releases for this requirement, so without the bound pip would resolve a
@@ -1394,6 +1386,18 @@ def _windows_import_libraries() -> List["BuiltFile"]:
             "executorch_backend_xnnpack",
             None,
             ["EXECUTORCH_BUILD_XNNPACK"],
+        ),
+        (
+            "backends/xnnpack/",
+            "executorch_xnnpack",
+            None,
+            ["EXECUTORCH_BUILD_XNNPACK", "EXECUTORCH_BUILD_NATIVE_CPU"],
+        ),
+        (
+            "backends/cpu/",
+            "executorch_backend_cpu",
+            None,
+            ["EXECUTORCH_BUILD_CPU"],
         ),
         (
             "backends/cuda/",
@@ -2721,7 +2725,7 @@ class CustomBuild(build):
                     ]
             else:
                 if windows_cuda_home:
-                    log.warning(
+                    log.warn(
                         "building the CUDA backend with the Visual Studio generator, "
                         "because ninja, clang-cl and cl are not all on PATH; run from "
                         "a Visual Studio developer prompt with ninja for the Ninja "
@@ -2903,9 +2907,14 @@ class CustomBuild(build):
 
             if cmake_cache.is_enabled("EXECUTORCH_BUILD_VULKAN"):
                 cmake_build_args += ["--target", "vulkan_backend"]
+            if cmake_cache.is_enabled("EXECUTORCH_VULKAN_SHARED_RUNTIME_REQUIRED"):
+                cmake_build_args += ["--target", "executorch_vulkan_shared_runtime"]
 
             if cmake_cache.is_enabled("EXECUTORCH_BUILD_CMSIS_NN_PYBINDS"):
                 cmake_build_args += ["--target", "cmsis_nn"]
+
+            if cmake_cache.is_enabled("EXECUTORCH_BUILD_ESP_NN_PYBINDS"):
+                cmake_build_args += ["--target", "_esp_nn_scratch"]
 
             if cmake_cache.is_enabled("EXECUTORCH_BUILD_CUDA"):
                 # The stream helper is not named here: the delegate links it PUBLIC, so
@@ -2938,6 +2947,8 @@ class CustomBuild(build):
                 cmake_build_args += ["--target", "etdump"]
                 if cmake_cache.is_enabled("EXECUTORCH_COREML_DELEGATE_LIBRARY_BUILT"):
                     cmake_build_args += ["--target", "coremldelegate"]
+                if cmake_cache.is_enabled("EXECUTORCH_BUILD_COREAI"):
+                    cmake_build_args += ["--target", "coreaidelegate"]
                 if cmake_cache.is_enabled(
                     "EXECUTORCH_BUILD_PTHREADPOOL"
                 ) and cmake_cache.is_enabled("EXECUTORCH_BUILD_CPUINFO"):
@@ -2950,6 +2961,8 @@ class CustomBuild(build):
                     cmake_build_args += ["--target", "executorch_kernels_torchao"]
                 if cmake_cache.is_enabled("EXECUTORCH_BUILD_XNNPACK"):
                     cmake_build_args += ["--target", "xnnpack_backend"]
+                if cmake_cache.is_enabled("EXECUTORCH_BUILD_CPU"):
+                    cmake_build_args += ["--target", "cpu_backend"]
 
             if cmake_cache.is_enabled("EXECUTORCH_BUILD_KERNELS_LLM_AOT"):
                 cmake_build_args += ["--target", "custom_ops_aot_lib"]
@@ -3192,6 +3205,26 @@ setup(
                         "EXECUTORCH_BUILD_XNNPACK",
                     ],
                 ),
+                BuiltFile(
+                    src_dir="%CMAKE_CACHE_DIR%/backends/xnnpack/" + _CFG,
+                    src_name=get_dynamic_lib_name("executorch_xnnpack"),
+                    dst="executorch/lib/" + get_dynamic_lib_name("executorch_xnnpack"),
+                    dependent_cmake_flags=[
+                        "EXECUTORCH_BUILD_SHARED",
+                        "EXECUTORCH_BUILD_XNNPACK",
+                        "EXECUTORCH_BUILD_NATIVE_CPU",
+                    ],
+                ),
+                BuiltFile(
+                    src_dir="%CMAKE_CACHE_DIR%/backends/cpu/" + _CFG,
+                    src_name=get_dynamic_lib_name("executorch_backend_cpu"),
+                    dst="executorch/lib/"
+                    + get_dynamic_lib_name("executorch_backend_cpu"),
+                    dependent_cmake_flags=[
+                        "EXECUTORCH_BUILD_SHARED",
+                        "EXECUTORCH_BUILD_CPU",
+                    ],
+                ),
                 # Install the MLX delegate beside them, so a C++ consumer can link
                 # it out of the wheel rather than only reaching it from Python.
                 BuiltFile(
@@ -3216,6 +3249,23 @@ setup(
                         # extension on non-Apple platforms, where this shared library
                         # is not built. This flag is set only when it actually is.
                         "EXECUTORCH_COREML_DELEGATE_LIBRARY_BUILT",
+                    ],
+                ),
+                # Both delegates need one registry DSO.
+                BuiltFile(
+                    src_dir="%CMAKE_CACHE_DIR%/backends/vulkan_shared/%BUILD_TYPE%/",
+                    src_name=get_dynamic_lib_name("executorch_vulkan_shared_runtime"),
+                    dst="executorch/lib/",
+                    dependent_cmake_flags=["EXECUTORCH_VULKAN_SHARED_RUNTIME_REQUIRED"],
+                ),
+                BuiltFile(
+                    src_dir="%CMAKE_CACHE_DIR%/backends/apple/coreai/",
+                    src_name=get_dynamic_lib_name("executorch_backend_coreai"),
+                    dst="executorch/lib/"
+                    + get_dynamic_lib_name("executorch_backend_coreai"),
+                    dependent_cmake_flags=[
+                        "EXECUTORCH_BUILD_SHARED",
+                        "EXECUTORCH_BUILD_COREAI",
                     ],
                 ),
                 *_windows_import_libraries(),
@@ -3276,6 +3326,19 @@ setup(
                         "EXECUTORCH_BUILD_CMSIS_NN_PYBINDS",
                     ],
                 ),
+                *[
+                    BuiltExtension(
+                        src=(
+                            f"_esp_nn_scratch_{profile}.cp*"
+                            if _is_windows()
+                            else f"_esp_nn_scratch_{profile}.*"
+                        ),
+                        src_dir="backends/espressif/scratch/%BUILD_TYPE%/",
+                        modpath=f"executorch.backends.espressif._esp_nn_scratch_{profile}",
+                        dependent_cmake_flags=["EXECUTORCH_BUILD_ESP_NN_PYBINDS"],
+                    )
+                    for profile in ("esp32s3", "riscv_pie", "generic", "ansi")
+                ],
                 BuiltExtension(
                     src="extension/llm/runner/_llm_runner.*",  # @lint-ignore https://github.com/pytorch/executorch/blob/cb3eba0d7f630bc8cec0a9cc1df8ae2f17af3f7a/scripts/lint_xrefs.sh
                     modpath="executorch.extension.llm.runner._llm_runner",

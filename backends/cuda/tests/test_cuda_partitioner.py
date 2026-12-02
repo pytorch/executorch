@@ -16,6 +16,7 @@ from unittest.mock import patch
 import torch
 from executorch.backends.cuda.cuda_backend import (
     _aoti_device_type_for_weight,
+    _moved_program_tensors,
     CudaBackend,
 )
 from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
@@ -25,6 +26,7 @@ from executorch.backends.cuda.cuda_weight_collector import (
     CUDA_AOTI_METADATA_MAGIC,
     CudaAotiVariant,
     CudaWeightCollector,
+    decode_cuda_aoti_metadata,
     encode_cuda_aoti_metadata,
 )
 from executorch.backends.cuda.passes.lower_offgraph_kv import (
@@ -32,6 +34,7 @@ from executorch.backends.cuda.passes.lower_offgraph_kv import (
     parse_offgraph_kv_manifest,
     ring_physical_capacity,
 )
+from executorch.exir import to_edge
 from executorch.exir._serialize._cord import FileBackedData
 from executorch.exir._serialize._named_data_store import NamedDataStore
 from executorch.exir.backend.backend_details import PreprocessResult
@@ -45,12 +48,21 @@ from torch.export.pt2_archive._package_weights import TensorProperties, Weights
 from torch.fx.passes.utils.fuser_utils import validate_partition
 
 
+class _LinearModule(torch.nn.Module):
+    def __init__(self, device=None) -> None:
+        super().__init__()
+        self.linear = torch.nn.Linear(256, 256, device=device)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.linear(x)
+
+
 class TestCudaLowMemoryExport(unittest.TestCase):
     @staticmethod
     def _materialize(weights, directory, device_type=AOTI_DEVICE_TYPE_CPU):
-        return CudaWeightCollector().materialize(
-            weights, directory, lambda _: device_type
-        )
+        collector = CudaWeightCollector()
+        with collector.capture(lambda _: device_type) as capture:
+            return collector.materialize(weights, directory, capture)
 
     @staticmethod
     def _parent_result(so_key: str) -> PreprocessResult:
@@ -220,9 +232,9 @@ class TestCudaLowMemoryExport(unittest.TestCase):
         weights = Weights({"weight": (tensor, TensorProperties(tensor))})
 
         with tempfile.TemporaryDirectory() as directory:
-            artifact = CudaWeightCollector().materialize(
-                weights, directory, _aoti_device_type_for_weight
-            )
+            collector = CudaWeightCollector()
+            with collector.capture(_aoti_device_type_for_weight) as capture:
+                artifact = collector.materialize(weights, directory, capture)
             self.assertEqual(artifact.entries[0].device_type, AOTI_DEVICE_TYPE_CUDA)
             for storage in artifact.storages.values():
                 storage.close()
@@ -431,7 +443,11 @@ class TestCudaLowMemoryExport(unittest.TestCase):
             self.assertNotEqual(
                 first_result.processed_bytes, second_result.processed_bytes
             )
-            weight_key = first_artifact.entries[0].storage_key
+            weight_key = (
+                decode_cuda_aoti_metadata(first_result.processed_bytes)
+                .entries[0]
+                .storage_key
+            )
             self.assertIn(
                 weight_key,
                 first_result.data_store_output.external_data["aoti_cuda_blob"],
@@ -481,12 +497,14 @@ class TestCudaLowMemoryExport(unittest.TestCase):
             external_data = first_result.data_store_output.external_data[
                 "aoti_cuda_blob"
             ]
-            first_key = "cuda_fqn_weight:cpu:first_so:_tensor_constant0"
-            second_key = "cuda_fqn_weight:cpu:second_so:_tensor_constant0"
-            self.assertIn(first_key, external_data)
-            self.assertIn(second_key, external_data)
-            self.assertIn(first_key.encode(), first_result.processed_bytes)
-            self.assertIn(second_key.encode(), second_result.processed_bytes)
+            for result, library in ((first_result, "first"), (second_result, "second")):
+                (entry,) = decode_cuda_aoti_metadata(result.processed_bytes).entries
+                self.assertTrue(
+                    entry.storage_key.startswith(
+                        f"cuda_fqn_weight:cpu:{library}_so:_tensor_constant0:"
+                    )
+                )
+                self.assertIn(entry.storage_key, external_data)
 
             for artifact in (first_artifact, second_artifact):
                 for storage in artifact.storages.values():
@@ -511,7 +529,11 @@ class TestCudaLowMemoryExport(unittest.TestCase):
             self.assertIs(
                 first_result.data_store_output, second_result.data_store_output
             )
-            weight_key = first_artifact.entries[0].storage_key
+            weight_key = (
+                decode_cuda_aoti_metadata(first_result.processed_bytes)
+                .entries[0]
+                .storage_key
+            )
             self.assertIn(
                 weight_key,
                 first_result.data_store_output.external_data["aoti_cuda_blob"],
@@ -575,19 +597,24 @@ class TestCudaLowMemoryExport(unittest.TestCase):
             self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
             self.assertFalse(os.path.exists(path))
 
-    def test_low_memory_program_copy_shares_tensor_storage(self) -> None:
+    def test_program_copy_shares_tensor_storage_when_asked(self) -> None:
         module = torch.nn.Linear(4, 3)
         program = export(module, (torch.randn(2, 4),), strict=True)
 
-        copied = CudaBackend.copy_exported_program_for_preprocess(
-            program, [CompileSpec("low_memory_mode", b"ON")]
-        )
+        for spec in (
+            CompileSpec("low_memory_mode", b"ON"),
+            CompileSpec("share_weights", b"ON"),
+        ):
+            with self.subTest(spec=spec):
+                copied = CudaBackend.copy_exported_program_for_preprocess(
+                    program, [spec]
+                )
 
-        self.assertIsNot(program, copied)
-        self.assertIsNot(program.graph_module, copied.graph_module)
-        self.assertIs(program.state_dict["weight"], copied.state_dict["weight"])
-        copied._state_dict["weight"] = torch.nn.Parameter(torch.zeros(3, 4))
-        self.assertFalse(torch.count_nonzero(program.state_dict["weight"]) == 0)
+                self.assertIsNot(program, copied)
+                self.assertIsNot(program.graph_module, copied.graph_module)
+                self.assertIs(program.state_dict["weight"], copied.state_dict["weight"])
+                copied._state_dict["weight"] = torch.nn.Parameter(torch.zeros(3, 4))
+                self.assertFalse(torch.count_nonzero(program.state_dict["weight"]) == 0)
 
     def test_default_program_copy_has_independent_tensor_storage(self) -> None:
         module = torch.nn.Linear(4, 3)
@@ -600,6 +627,82 @@ class TestCudaLowMemoryExport(unittest.TestCase):
             program.state_dict["weight"].data_ptr(),
             copied.state_dict["weight"].data_ptr(),
         )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
+    def test_sharing_move_copies_gpu_tensors_the_graph_writes(self) -> None:
+        class State(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("count", torch.zeros(4, device="cuda"))
+                self.scale = torch.nn.Parameter(
+                    torch.ones(4, device="cuda"), requires_grad=False
+                )
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                self.count.add_(1)
+                self.scale.mul_(2)
+                return self.count * self.scale + x
+
+        program = to_edge(
+            export(State(), (torch.ones(4, device="cuda"),), strict=True)
+        ).exported_program()
+        caller = [program.state_dict[name] for name in ("count", "scale")]
+        share = CompileSpec("share_weights", b"ON")
+        low_memory = CompileSpec("low_memory_mode", b"ON")
+        off = CompileSpec("autotune_at_compile_time", b"OFF")
+        for compile_specs, copies in (
+            ([share], False),
+            ([low_memory], False),
+            ([share, off], True),
+            ([low_memory, off], True),
+        ):
+            with self.subTest(compile_specs=compile_specs):
+                copied = CudaBackend.copy_exported_program_for_preprocess(
+                    program, compile_specs
+                )
+                with CudaWeightCollector().capture(_aoti_device_type_for_weight):
+                    moved = CudaBackend.move_program_to_device(
+                        copied, "cuda", compile_specs
+                    )
+                moved.module()  # Fails unless a copied parameter stays a Parameter.
+                compiled = [moved.state_dict[name] for name in ("count", "scale")]
+                moved_pointers = [t.data_ptr() for t in _moved_program_tensors()]
+                for tensor, value in zip(caller, compiled):
+                    self.assertEqual(copies, tensor.data_ptr() != value.data_ptr())
+                    self.assertEqual(copies, value.data_ptr() in moved_pointers)
+                    self.assertTrue(torch.equal(tensor, value))
+                CudaBackend.release_moved_tensors(moved, compile_specs)
+
+                for tensor, value in zip(caller, compiled):
+                    self.assertEqual(16, tensor.untyped_storage().nbytes())
+                    self.assertEqual(
+                        0 if copies else 16, value.untyped_storage().nbytes()
+                    )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
+    def test_sharing_release_frees_only_what_the_move_created(self) -> None:
+        module = _LinearModule(device="cuda")
+        module.register_buffer("scale", torch.ones(256))
+        expected = module.linear.weight.detach().clone()
+        program = export(module, (torch.randn(2, 256, device="cuda"),), strict=True)
+        compile_specs = [CompileSpec("share_weights", b"ON")]
+
+        copied = CudaBackend.copy_exported_program_for_preprocess(
+            program, compile_specs
+        )
+        moved = CudaBackend.move_program_to_device(copied, "cuda", compile_specs)
+        scale = moved.state_dict["scale"]
+        self.assertEqual(
+            [scale.data_ptr()], [t.data_ptr() for t in _moved_program_tensors()]
+        )
+        CudaBackend.release_moved_tensors(moved, compile_specs)
+
+        self.assertEqual(0, scale.untyped_storage().nbytes())
+        self.assertEqual(
+            expected.untyped_storage().nbytes(),
+            module.linear.weight.untyped_storage().nbytes(),
+        )
+        self.assertTrue(torch.equal(expected, module.linear.weight))
 
 
 class TestCudaPartitioner(unittest.TestCase):
@@ -806,6 +909,86 @@ class TestCudaPartitioner(unittest.TestCase):
                 expected_tag,
                 f"Constant placeholder {node.name} has tag '{actual_tag}' but expected '{expected_tag}'",
             )
+
+    def test_unread_mutated_buffer_copied_from_an_input_stays_out(self) -> None:
+        """
+        A mutated buffer that no op reads stays in the owning program when its
+        new value is a method input, as in self.state.copy_(x). When the only
+        partition computes the new value, the buffer goes to that delegate.
+        """
+
+        class WriteState(torch.nn.Module):
+            def __init__(self, copy_input: bool) -> None:
+                super().__init__()
+                self.copy_input = copy_input
+                self.register_buffer("state", torch.zeros(2))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                self.state.copy_(x if self.copy_input else x + x)
+                return torch.sin(x)
+
+        for copy_input in (False, True):
+            # to_edge removes the copy, so the new value comes straight from x or x + x.
+            edge = to_edge(export(WriteState(copy_input), (torch.randn(2),)))
+            result = CudaPartitioner([]).partition(edge.exported_program())
+            program = result.tagged_exported_program
+            state = next(
+                n
+                for n in program.graph.nodes
+                if n.op == "placeholder" and is_buffer(program, n)
+            )
+            tag = state.meta.get("delegation_tag")
+            if copy_input:
+                self.assertIsNone(tag)
+            else:
+                self.assertIn(tag, result.partition_tags)
+
+    def test_unread_mutated_buffer_goes_to_the_partition_that_writes_it(
+        self,
+    ) -> None:
+        """
+        With several partitions, a mutated buffer that no op reads goes to the
+        delegate whose op computes its new value, even when that partition is
+        not the one listed first.
+        """
+
+        class WriteState(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("state", torch.zeros(2))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                s = x + x
+                self.state.copy_(s)
+                return torch.cos(s * 3)
+
+        program = to_edge(export(WriteState(), (torch.randn(2),))).exported_program()
+        graph = program.graph_module.graph
+        nodes = {n.name: n for n in graph.nodes}
+        add, mul, cos = (
+            nodes[name]
+            for name in ("aten_add_tensor", "aten_mul_tensor", "aten_cos_default")
+        )
+        # A delegate of another backend between mul and cos splits this
+        # backend's ops into two partitions.
+        program.graph_module.lowered_module_0 = torch.nn.Module()
+        with graph.inserting_before(cos):
+            lowered = graph.get_attr("lowered_module_0")
+            delegate = graph.call_function(executorch_call_delegate, (lowered, mul))
+            output = graph.call_function(operator.getitem, (delegate, 0))
+        cos.replace_input_with(mul, output)
+        graph.lint()
+
+        result = CudaPartitioner([]).partition(program)
+        state = next(
+            n
+            for n in program.graph.nodes
+            if n.op == "placeholder" and is_buffer(program, n)
+        )
+        self.assertNotEqual(
+            add.meta["delegation_tag"], next(iter(result.partition_tags))
+        )
+        self.assertEqual(state.meta.get("delegation_tag"), add.meta["delegation_tag"])
 
     def test_does_not_retag_already_lowered_delegate(self) -> None:
         """

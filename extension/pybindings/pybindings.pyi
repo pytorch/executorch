@@ -8,7 +8,20 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar, Union
+from typing import (
+    Any,
+    Callable,
+    ClassVar,
+    Dict,
+    List,
+    Optional,
+    overload,
+    Tuple,
+    TypeVar,
+    Union,
+)
+
+import torch
 
 _T = TypeVar("_T")
 
@@ -42,10 +55,8 @@ class ExecuTorchResult:
     @property
     def strides(self) -> Tuple[int, ...]: ...
     @property
-    def dtype(self) -> Any: ...
-    @property
-    def dtype_name(self) -> str:
-        """The dtype's name, such as ``"bfloat16"``, including dtypes NumPy lacks."""
+    def dtype(self) -> str:
+        """Name of the dtype, such as ``"float32"`` or ``"bfloat16"``, as torch spells it."""
         ...
 
     @property
@@ -70,15 +81,51 @@ class ExecuTorchResult:
         ...
 
     @staticmethod
-    def from_host(source: Any, device_index: int = 0) -> ExecuTorchResult:
+    def from_host(
+        source: Any, device_index: int = 0, *, dtype: Optional[str] = None
+    ) -> ExecuTorchResult:
         """Copy a dense CPU buffer, or a CPU ExecuTorchResult, to a CUDA device,
         for use as a method input.
+
+        ``dtype``, such as ``"bfloat16"``, is the dtype of the copy, for data
+        that comes the way results of that dtype export it: for dtypes the
+        buffer protocol cannot describe, as unsigned integers of the same width.
 
         Requires bindings built with CUDA support.
         """
         ...
 
     def __repr__(self) -> str: ...
+
+@experimental("This API is experimental and subject to change without notice.")
+class KernelLibrary:
+    """Kernels for ``ExecuTorchProgram.load_method``, from the shared library
+    at ``path``, which exports them, built against this ExecuTorch runtime, as
+    ``symbol``. The library stays loaded while this object, or a method or
+    module it is passed to, exists::
+
+        // C++
+        extern "C" const executorch::runtime::Kernel* my_kernels(size_t* n) {
+          static const executorch::runtime::Kernel kernels[] = {
+              executorch::runtime::Kernel("aten::add.out", my_add_out),
+          };
+          *n = std::size(kernels);
+          return kernels;
+        }
+
+        # Python
+        kernels = KernelLibrary("libmy_kernels.so", "my_kernels")
+        method = program.load_method("forward", kernels)
+
+    Raises ``OSError`` if the library can't be loaded, and ``AttributeError``
+    if it exports no ``symbol``.
+
+    .. warning::
+
+        This API is experimental and subject to change without notice.
+    """
+
+    def __init__(self, path: str, symbol: str) -> None: ...
 
 @experimental("This API is experimental and subject to change without notice.")
 class ExecuTorchModule:
@@ -114,6 +161,18 @@ class ExecuTorchModule:
     ) -> None: ...
     def method_meta(self, method_name: str) -> MethodMeta: ...
     def method_names(self) -> List[str]: ...
+    @overload
+    def load_method(self, method_name: str, kernels: KernelLibrary) -> None:
+        """Loads ``method_name`` now instead of when it first runs, with
+        ``kernels`` as in ``ExecuTorchProgram.load_method``. The module keeps
+        a ``KernelLibrary`` loaded. Raises if kernels are given for a method
+        that is already loaded."""
+        ...
+
+    @overload
+    def load_method(
+        self, method_name: str, kernels: int = 0, num_kernels: int = 0
+    ) -> None: ...
 
 @experimental("This API is experimental and subject to change without notice.")
 class ExecuTorchProgram:
@@ -126,7 +185,20 @@ class ExecuTorchProgram:
 
     def num_methods(self) -> int: ...
     def get_method_name(self, method_index: int) -> str: ...
-    def load_method(self, method_name: str) -> ExecuTorchMethod: ...
+    @overload
+    def load_method(self, method_name: str, kernels: KernelLibrary) -> ExecuTorchMethod:
+        """Loads ``method_name``. Each of its ops uses a kernel from
+        ``kernels`` that implements it, if there is one, before the registered
+        ones. ``kernels`` is a ``KernelLibrary``, which the method keeps
+        loaded, or the address of an array of ``num_kernels``
+        ``executorch::runtime::Kernel`` built against this ExecuTorch runtime,
+        which must outlive the method."""
+        ...
+
+    @overload
+    def load_method(
+        self, method_name: str, kernels: int = 0, num_kernels: int = 0
+    ) -> ExecuTorchMethod: ...
     def method_meta(self, method_name: str) -> MethodMeta: ...
     def has_etdump(self) -> bool: ...
     def write_etdump_result_to_file(
@@ -137,6 +209,19 @@ class ExecuTorchProgram:
 class ExecuTorchMethod:
     """ExecuTorchMethod is a Python wrapper around a loaded C++ method.
 
+    Outputs are cloned when ``clone_outputs`` is True, except for an output
+    bound with ``set_output``, which is returned as the bound tensor and
+    overwritten by later calls.
+
+    An input that is not memory planned (e.g. exported with
+    ``alloc_graph_input=False``) is used in place, so a mutation of it is
+    written into the tensor passed in for it. When such an input is also an
+    output (e.g. the write-back of a mutated input, or an input returned
+    unchanged), that output is a clone like any other by default, and shares
+    the storage of the tensor passed in with ``clone_outputs=False``. A memory
+    planned input is copied into the method, so the tensor passed in for it is
+    not updated.
+
     .. warning::
 
         This API is experimental and subject to change without notice.
@@ -145,6 +230,7 @@ class ExecuTorchMethod:
     # pyre-ignore[2]: "Any" in parameter type annotations.
     def set_inputs(self, inputs: Any) -> None: ...
     def execute(self) -> None: ...
+    def set_output(self, tensor: torch.Tensor, index: int) -> None: ...
     # pyre-ignore[3]: "Any" in return type annotations.
     def get_outputs(self, clone_outputs: bool = True) -> List[Any]: ...
     # pyre-ignore[2, 3]: "Any" in parameter and return type annotations.
@@ -171,6 +257,15 @@ class BundledModule:
         This API is experimental and subject to change without notice.
     """
 
+    @overload
+    def load_method(self, method_name: str, kernels: KernelLibrary) -> None:
+        """As ``ExecuTorchModule.load_method``."""
+        ...
+
+    @overload
+    def load_method(
+        self, method_name: str, kernels: int = 0, num_kernels: int = 0
+    ) -> None: ...
     # pyre-ignore[3]: "Any" in return type annotations.
     def verify_result_with_bundled_expected_output(
         self,
@@ -197,6 +292,11 @@ class TensorInfo:
         """The data type of the elements inside the tensor.
         See documentation for ScalarType in executorch/runtime/core/portable_type/scalar_type.h
         for the values these integers can take."""
+        ...
+
+    def dtype_name(self) -> str:
+        """Name of the data type, such as ``"float32"`` or ``"bfloat16"``, the
+        same name ``ExecuTorchResult.dtype`` gives."""
         ...
 
     def is_memory_planned(self) -> bool:
@@ -443,7 +543,16 @@ def _reset_profile_results() -> None:
 
 @experimental("This API is experimental and subject to change without notice.")
 def _unsafe_reset_threadpool(num_threads: int) -> None:
-    """
+    """Sets the number of threads in the CPU thread pool.
+
+    Call it before loading methods. A method loaded earlier keeps its XNNPACK
+    parts on the old thread pool until the method is destroyed, while its other
+    kernels use the new count and its ``CpuBackend`` parts fail to run. A
+    ``Program`` from ``executorch.runtime`` and an ``ExecuTorchModule`` keep the
+    methods they loaded, so load the method from a new one to use the new count.
+    Calling it while a ``CpuBackend`` part is loading or running is not safe.
+    A count of 0, or the current count, changes nothing.
+
     .. warning::
 
         This API is experimental and subject to change without notice.
@@ -458,3 +567,26 @@ def _threadpool_get_thread_count() -> int:
         This API is experimental and subject to change without notice.
     """
     ...
+
+class _CudaStream:
+    """A non-blocking CUDA stream on ``device`` (-1: current device). Only with
+    CUDA; use executorch.runtime.cuda.Stream.
+    """
+
+    def __init__(self, device: int) -> None: ...
+    @property
+    def handle(self) -> int: ...
+    @property
+    def device(self) -> int: ...
+    def close(self) -> None: ...
+
+class _CallerStreamScope:
+    """Selects a CUDA stream for this thread's delegates. Only with CUDA.
+
+    Use executorch.runtime.cuda.stream.
+    """
+
+    def __init__(self, stream: Union[_CudaStream, int]) -> None: ...
+    can_check_device: ClassVar[bool]
+    def __enter__(self) -> None: ...
+    def __exit__(self, *args: Any) -> None: ...

@@ -24,11 +24,12 @@ import copy
 import csv
 import importlib
 import json
+import logging
 import math
 import re
 import sys
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast, Iterable, Sequence
 
@@ -41,23 +42,42 @@ from torchao.quantization.pt2e import (
     move_exported_model_to_eval,
     move_exported_model_to_train,
 )
+from torchao.quantization.pt2e.fake_quantize import (
+    disable_fake_quant,
+    disable_observer,
+    enable_fake_quant,
+    FakeQuantize,
+)
+from torchao.quantization.pt2e.learnable_fake_quantize import LearnableFakeQuantize
+from torchao.quantization.pt2e.observer import HistogramObserver
 from torchao.quantization.pt2e.quantize_pt2e import (
     convert_pt2e,
     prepare_pt2e,
     prepare_qat_pt2e,
 )
 
+from torchao.quantization.pt2e.quantizer import QuantizationSpec
+
 EXECUTORCH_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(EXECUTORCH_ROOT))
 
+from examples.arm.QAT_example.pruning import TwoOfFourPruner  # noqa: E402
 from examples.arm.QAT_example.rife_vgf import (  # noqa: E402
     configure_rife_vgf,
     configure_rife_vgf_quantizer,
+)
+from examples.arm.QAT_example.rife_vgf.precision import (  # noqa: E402
+    floating_tail,
+    FullRangeImageQuantizer,
+    RifePrecisionModel,
 )
 from executorch.backends.arm.quantizer import (  # noqa: E402
     get_uint8_io_quantization_config,
     get_vgf_snorm_quantization_config,
     VgfQuantizer,
+)
+from executorch.backends.arm.quantizer.quantization_config import (  # noqa: E402
+    QuantizationConfig,
 )
 from executorch.backends.arm.vgf import VgfCompileSpec, VgfPartitioner  # noqa: E402
 from executorch.exir import EdgeCompileConfig, to_edge_transform_and_lower  # noqa: E402
@@ -670,23 +690,56 @@ def quantization_coverage(graph_module: torch.nn.Module) -> dict[str, Any]:
     }
 
 
+def histogram_qat_config(
+    config: QuantizationConfig, *, learn_scales: bool = False
+) -> QuantizationConfig:
+    """Use cumulative activation ranges for tensors sharing QAT observers.
+
+    Args:
+        config (QuantizationConfig): QAT configuration to customize.
+        learn_scales (bool): Prepare learnable INT8 activation scales.
+
+    Returns:
+        QuantizationConfig: Configuration retaining weight and bias policies.
+
+    """
+    spec = cast(QuantizationSpec, config.input_activation)
+    fake_quant = LearnableFakeQuantize if learn_scales else FakeQuantize
+    activation = replace(
+        spec,
+        observer_or_fake_quant_ctr=fake_quant.with_args(
+            observer=HistogramObserver.with_args(eps=2**-16),
+        ),
+    )
+    return replace(config, input_activation=activation, output_activation=activation)
+
+
 def make_quantizer(
     *,
     is_qat: bool,
     io_quantization: str,
+    accuracy: bool = False,
 ) -> VgfQuantizer:
     compile_spec = cast(
         VgfCompileSpec, VgfCompileSpec()._set_preserve_io_quantization(True)
     )
-    quantizer = VgfQuantizer(compile_spec, use_composable_quantizer=True)
-    global_config = get_vgf_snorm_quantization_config(is_qat=is_qat)
+    if accuracy and io_quantization not in ("int8", "uint8"):
+        raise ValueError("The accuracy recipe requires INT8 or UINT8 IO.")
+    quantizer_class = FullRangeImageQuantizer if accuracy else VgfQuantizer
+    quantizer = quantizer_class(compile_spec, use_composable_quantizer=True)
+    global_config: QuantizationConfig = get_vgf_snorm_quantization_config(is_qat=is_qat)
+    if is_qat:
+        global_config = histogram_qat_config(global_config, learn_scales=accuracy)
     quantizer.set_global(global_config)
     configure_rife_vgf_quantizer(quantizer)
 
     if io_quantization == "int8":
         quantizer.set_io(global_config)
     elif io_quantization == "uint8":
-        quantizer.set_io(get_uint8_io_quantization_config(is_qat=is_qat))
+        io_config: QuantizationConfig = get_uint8_io_quantization_config(is_qat=is_qat)
+        if is_qat:
+            io_config = histogram_qat_config(io_config)
+        quantizer.set_io(io_config)
     elif io_quantization == "none":
         quantizer.set_io(None)
     else:
@@ -718,8 +771,11 @@ def build_ptq_model(
     calibration_inputs: list[tuple[torch.Tensor, torch.Tensor]],
     *,
     io_quantization: str,
+    prune_layers: Sequence[str] = (),
+    accuracy: bool = False,
 ) -> QuantizedModel:
     model = clone_model(model, channels_last=True)
+    pruner = TwoOfFourPruner(model, prune_layers)
     calibration_inputs = [
         (
             inputs[0].contiguous(memory_format=torch.channels_last),
@@ -731,10 +787,13 @@ def build_ptq_model(
         check_guards=False
     )
     cast(Any, exported_model).to(memory_format=torch.channels_last)
-    quantizer = make_quantizer(is_qat=False, io_quantization=io_quantization)
+    quantizer = make_quantizer(
+        is_qat=False, io_quantization=io_quantization, accuracy=accuracy
+    )
     prepared_model = prepare_pt2e(exported_model, quantizer)
     cast(Any, prepared_model).to(memory_format=torch.channels_last)
     prepared_model = move_exported_model_to_eval(prepared_model)
+    pruner.apply_(prepared_model)
 
     with torch.no_grad():
         for inputs in calibration_inputs:
@@ -743,9 +802,51 @@ def build_ptq_model(
     converted_model = convert_pt2e(prepared_model)
     cast(Any, converted_model).to(memory_format=torch.channels_last)
     return QuantizedModel(
-        model=converted_model,
+        model=RifePrecisionModel(converted_model) if accuracy else converted_model,
         coverage=quantization_coverage(converted_model),
     )
+
+
+def qat_optimizers(model, lr):
+    """Keep learned scales in Adam and model weights in momentum SGD."""
+    scales = []
+    for module in model.modules():
+        if isinstance(module, LearnableFakeQuantize):
+            module.enable_range_learning()
+            module.zero_point.requires_grad_(False)
+            scales.append(module.scale)
+    scale_ids = {id(scale) for scale in scales}
+    weights = [
+        p for p in model.parameters() if p.requires_grad and id(p) not in scale_ids
+    ]
+    optimizers = [torch.optim.SGD(weights, lr=lr, momentum=0.9)]
+    if scales:
+        optimizers.append(
+            torch.optim.Adam(
+                [
+                    {"params": [scale], "lr": float(scale.detach()) * 1e-3}
+                    for scale in scales
+                ]
+            )
+        )
+    for optimizer in optimizers:
+        for group in optimizer.param_groups:
+            group["initial_lr"] = group["lr"]
+    return optimizers, scales
+
+
+def qat_lr_multiplier(update, samples, epochs):
+    """Use the measured 32-update warmup and two-stage cosine schedule."""
+    step, total = update + 1, samples * epochs
+    end = min(2 * samples, total)
+    warmup = min(32, end - 1)
+    floor = 0.1 if end < total else 0.01
+    if step <= end:
+        progress = max(0, step - warmup) / max(end - warmup, 1)
+        return (floor + (1 - floor) * (1 + math.cos(math.pi * progress)) / 2) * min(
+            1, step / max(warmup, 1)
+        )
+    return 0.01 + 0.045 * (1 + math.cos(math.pi * (step - end) / (total - end)))
 
 
 def build_qat_model(
@@ -755,8 +856,13 @@ def build_qat_model(
     steps: int,
     lr: float,
     io_quantization: str,
+    prune_layers: Sequence[str] = (),
+    accuracy: bool = False,
+    seed: int = 2029,
+    calibration_samples: int | None = None,
 ) -> QuantizedModel:
     model = clone_model(model, channels_last=True)
+    pruner = TwoOfFourPruner(model, prune_layers)
     training_samples = [
         (
             (
@@ -771,36 +877,62 @@ def build_qat_model(
         check_guards=False
     )
     cast(Any, exported_model).to(memory_format=torch.channels_last)
-    quantizer = make_quantizer(is_qat=True, io_quantization=io_quantization)
+    quantizer = make_quantizer(
+        is_qat=True, io_quantization=io_quantization, accuracy=accuracy
+    )
     prepared_model = prepare_qat_pt2e(exported_model, quantizer)
     cast(Any, prepared_model).to(memory_format=torch.channels_last)
     prepared_model = move_exported_model_to_train(prepared_model)
-    optimizer = torch.optim.SGD(prepared_model.parameters(), lr=lr, momentum=0.9)
-
+    pruner.apply_(prepared_model)
+    # Shared observers must collect a common range before weight updates.
+    prepared_model.apply(disable_fake_quant)
+    with torch.no_grad():
+        for inputs, _ in training_samples[:calibration_samples]:
+            prepared_model(*inputs)
+    prepared_model.apply(disable_observer)
+    prepared_model.apply(enable_fake_quant)
+    training_model = (
+        floating_tail(prepared_model, prepared=True) if accuracy else prepared_model
+    )
+    optimizers, scales = qat_optimizers(prepared_model, lr)
     for step in range(steps):
+        order: Sequence[int] = range(len(training_samples))
+        if accuracy:
+            generator = torch.Generator().manual_seed(seed + step + 1)
+            order = torch.randperm(len(training_samples), generator=generator).tolist()
         total_loss = 0.0
-        for inputs, target in training_samples:
-            prediction = prepared_model(*inputs).contiguous(
-                memory_format=torch.channels_last
+        for offset, index in enumerate(order):
+            inputs, target = training_samples[index]
+            multiplier = (
+                qat_lr_multiplier(step * len(order) + offset, len(order), steps)
+                if accuracy
+                else 1.0
             )
-            loss = F.mse_loss(
-                prediction,
-                target.contiguous(memory_format=torch.channels_last),
-            )
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
-            total_loss += float(loss.detach().item())
-        print(
-            f"qat_step={step + 1}/{steps} "
-            f"loss={total_loss / len(training_samples):.6f}"
-        )
+            for optimizer in optimizers:
+                for group in optimizer.param_groups:
+                    group["lr"] = group["initial_lr"] * multiplier
+                optimizer.zero_grad(set_to_none=True)
+            loss = F.mse_loss(training_model(*inputs), target)
+            objective = torch.log(loss + 1e-8) if accuracy else loss
+            if not torch.isfinite(objective):
+                raise RuntimeError("Non-finite QAT loss.")
+            objective.backward()
+            for optimizer in optimizers:
+                optimizer.step()
+            with torch.no_grad():
+                for scale in scales:
+                    if not torch.isfinite(scale).all():
+                        raise RuntimeError("Non-finite learned activation scale.")
+                    scale.clamp_(min=torch.finfo(scale.dtype).eps)
+            pruner.apply_(prepared_model)
+            total_loss += float(loss.detach())
+        print(f"qat_step={step + 1}/{steps} loss={total_loss / len(order):.6f}")
 
     prepared_model = move_exported_model_to_eval(prepared_model)
     converted_model = convert_pt2e(prepared_model)
     cast(Any, converted_model).to(memory_format=torch.channels_last)
     return QuantizedModel(
-        model=converted_model,
+        model=RifePrecisionModel(converted_model) if accuracy else converted_model,
         coverage=quantization_coverage(converted_model),
     )
 
@@ -818,7 +950,10 @@ def export_vgf_artifact(
     artifact_dir.mkdir(parents=True, exist_ok=True)
     compile_spec = make_vgf_compile_spec(artifact_dir)
     partitioner = VgfPartitioner(compile_spec)
-    configure_rife_vgf(partitioner)
+    precision = model.policy if isinstance(model, RifePrecisionModel) else None
+    final_pass = configure_rife_vgf(partitioner, precision=precision)
+    if isinstance(model, RifePrecisionModel):
+        model = model.export_model
     cast(Any, model).to(memory_format=torch.channels_last)
     inputs = (
         inputs[0].contiguous(memory_format=torch.channels_last),
@@ -832,12 +967,17 @@ def export_vgf_artifact(
     )
 
     print(f"[vgf] exporting {name} model to {artifact_dir} ...")
-    aten_dialect = export(model, args=inputs, strict=True)
-    edge_program_manager = to_edge_transform_and_lower(
-        aten_dialect,
-        partitioner=[partitioner],
-        compile_config=EdgeCompileConfig(_check_ir_validity=False),
-    )
+    try:
+        aten_dialect = export(model, args=inputs, strict=True)
+        edge_program_manager = to_edge_transform_and_lower(
+            aten_dialect,
+            partitioner=[partitioner],
+            compile_config=EdgeCompileConfig(_check_ir_validity=False),
+        )
+        if precision is not None and not final_pass.applied:
+            raise RuntimeError("Requested RIFE precision was not fused.")
+    finally:
+        configure_rife_vgf()
     io_qparams_payload: dict[str, Any] | None = None
     if io_quantization != "none":
         edge_program = edge_program_manager.exported_program()
@@ -905,7 +1045,9 @@ def write_markdown_report(
         f"- Triples: {aggregate['triple_count']}",
         f"- Input shape: `1x3x{aggregate['height']}x{aggregate['width']}`",
         f"- Mode: `{aggregate['mode']}`",
+        f"- 2:4 pruning patterns: `{aggregate['prune_2_4']}`",
         f"- IO quantization: `{aggregate['io_quantization']}`",
+        f"- Accuracy recipe: `{aggregate['accuracy_recipe']}`",
         f"- Data source: `{aggregate['data_source']}`",
         f"- Random seed: `{aggregate['random_seed']}`",
         "",
@@ -921,14 +1063,22 @@ def write_markdown_report(
         ("eager_channels_last_ssim", "Eager Channels-Last SSIM"),
         ("eager_channels_last_vs_eager_mae", "Eager Channels-Last vs eager MAE"),
         ("eager_channels_last_vs_eager_sqnr", "Eager Channels-Last vs eager SQNR"),
+        ("eager_pruned_psnr", "Pruned eager FP32 PSNR"),
+        ("eager_pruned_ssim", "Pruned eager FP32 SSIM"),
+        ("eager_pruned_vs_eager_mae", "Pruned eager vs dense eager MAE"),
+        ("eager_pruned_vs_eager_sqnr", "Pruned eager vs dense eager SQNR"),
         ("ptq_psnr", "PTQ PSNR"),
         ("ptq_ssim", "PTQ SSIM"),
         ("ptq_vs_eager_mae", "PTQ vs eager MAE"),
         ("ptq_vs_eager_sqnr", "PTQ vs eager SQNR"),
+        ("ptq_vs_eager_pruned_mae", "PTQ vs pruned eager MAE"),
+        ("ptq_vs_eager_pruned_sqnr", "PTQ vs pruned eager SQNR"),
         ("qat_psnr", "QAT PSNR"),
         ("qat_ssim", "QAT SSIM"),
         ("qat_vs_eager_mae", "QAT vs eager MAE"),
         ("qat_vs_eager_sqnr", "QAT vs eager SQNR"),
+        ("qat_vs_eager_pruned_mae", "QAT vs pruned eager MAE"),
+        ("qat_vs_eager_pruned_sqnr", "QAT vs pruned eager SQNR"),
     ):
         if f"{key}_mean" not in aggregate:
             continue
@@ -1008,6 +1158,13 @@ def write_quantization_coverage(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--log-level",
+        type=str.upper,
+        choices=("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"),
+        default="WARNING",
+        help="Python logging level. Use DEBUG to inspect VGF shader fusion.",
+    )
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument(
         "--triples-root",
@@ -1090,6 +1247,16 @@ def parse_args() -> argparse.Namespace:
         help="Class in practical-rife train_log.IFNet_HDv3 (for example IFNetTwoBlock).",
     )
     parser.add_argument(
+        "--prune-2-4",
+        action="append",
+        default=[],
+        metavar="LAYER_PATTERN",
+        help=(
+            "Prune matching Conv2d layers for eager evaluation, PTQ or QAT "
+            "with fixed 2:4 input-channel masks. Repeat for multiple patterns."
+        ),
+    )
+    parser.add_argument(
         "--io-quantization",
         choices=("uint8", "int8", "none"),
         default="uint8",
@@ -1121,6 +1288,11 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=1.0e-5,
         help="Learning rate for the QAT optimizer.",
+    )
+    parser.add_argument(
+        "--accuracy-recipe",
+        action="store_true",
+        help="Use full-range INT8 images, learned activation scales, log-MSE QAT and floating shader intermediates.",
     )
     parser.add_argument(
         "--export-vgf",
@@ -1220,6 +1392,8 @@ def build_requested_quantized_models(
             model,
             calibration_inputs,
             io_quantization=args.io_quantization,
+            prune_layers=args.prune_2_4,
+            accuracy=args.accuracy_recipe,
         )
         ptq_model = ptq.model
         quantization_reports["ptq"] = ptq.coverage
@@ -1246,6 +1420,12 @@ def build_requested_quantized_models(
             steps=args.qat_steps,
             lr=args.qat_lr,
             io_quantization=args.io_quantization,
+            prune_layers=args.prune_2_4,
+            accuracy=args.accuracy_recipe,
+            seed=args.random_seed,
+            calibration_samples=(
+                args.calibration_samples if args.accuracy_recipe else None
+            ),
         )
         qat_model = qat.model
         quantization_reports["qat"] = qat.coverage
@@ -1574,6 +1754,8 @@ def print_progress(index: int, total: int, row: dict[str, Any]) -> None:
         progress += f" eager_psnr={row['eager_psnr']:.3f}"
     if "eager_channels_last_psnr" in row:
         progress += f" eager_cl_psnr={row['eager_channels_last_psnr']:.3f}"
+    if "eager_pruned_psnr" in row:
+        progress += f" eager_pruned_psnr={row['eager_pruned_psnr']:.3f}"
     if "ptq_psnr" in row:
         progress += f" ptq_psnr={row['ptq_psnr']:.3f}"
     if "qat_psnr" in row:
@@ -1592,8 +1774,12 @@ def evaluate_triples(
     eager_channels_last_model: torch.nn.Module | None,
     ptq_model: torch.nn.Module | None,
     qat_model: torch.nn.Module | None,
+    *,
+    eager_pruned_model: torch.nn.Module | None = None,
 ) -> list[dict[str, Any]]:
-    run_eager = args.mode in ("eager", "both", "qat", "all")
+    run_eager = (
+        args.mode in ("eager", "both", "qat", "all") or eager_pruned_model is not None
+    )
     rows: list[dict[str, Any]] = []
     for index, triple in enumerate(triples):
         inputs, target = load_triple_tensors(
@@ -1637,6 +1823,23 @@ def evaluate_triples(
                     reference=eager_output,
                 )
 
+        eager_pruned_output = None
+        if eager_pruned_model is not None:
+            assert eager_output is not None
+            eager_pruned_output = run_model(eager_pruned_model, inputs)
+            update_row_with_prediction_metrics(
+                row,
+                prefix="eager_pruned",
+                prediction=eager_pruned_output,
+                target=target,
+            )
+            update_row_with_delta_metrics(
+                row,
+                prefix="eager_pruned_vs_eager",
+                prediction=eager_pruned_output,
+                reference=eager_output,
+            )
+
         if ptq_model is not None:
             ptq_output = run_model(ptq_model, inputs)
             update_row_with_prediction_metrics(
@@ -1653,6 +1856,13 @@ def evaluate_triples(
                 prediction=ptq_output,
                 reference=eager_output,
             )
+            if eager_pruned_output is not None:
+                update_row_with_delta_metrics(
+                    row,
+                    prefix="ptq_vs_eager_pruned",
+                    prediction=ptq_output,
+                    reference=eager_pruned_output,
+                )
 
         if qat_model is not None:
             qat_output = run_model(qat_model, inputs)
@@ -1670,6 +1880,13 @@ def evaluate_triples(
                 prediction=qat_output,
                 reference=eager_output,
             )
+            if eager_pruned_output is not None:
+                update_row_with_delta_metrics(
+                    row,
+                    prefix="qat_vs_eager_pruned",
+                    prediction=qat_output,
+                    reference=eager_pruned_output,
+                )
 
         rows.append(row)
         print_progress(index, len(triples), row)
@@ -1688,7 +1905,9 @@ def build_aggregate(
         "width": args.width,
         "preprocess": args.preprocess,
         "mode": args.mode,
+        "prune_2_4": args.prune_2_4,
         "io_quantization": args.io_quantization,
+        "accuracy_recipe": args.accuracy_recipe,
         "data_source": "random" if rows and rows[0].get("synthetic") else "frames",
         "random_seed": args.random_seed,
         "runtime_warnings": runtime_warnings,
@@ -1697,10 +1916,14 @@ def build_aggregate(
         "eager",
         "eager_channels_last",
         "eager_channels_last_vs_eager",
+        "eager_pruned",
+        "eager_pruned_vs_eager",
         "ptq",
         "ptq_vs_eager",
+        "ptq_vs_eager_pruned",
         "qat",
         "qat_vs_eager",
+        "qat_vs_eager_pruned",
         "ptq_runtime",
         "ptq_runtime_vs_ptq",
         "qat_runtime",
@@ -1748,6 +1971,7 @@ def print_summary(aggregate: dict[str, Any]) -> None:
     for prefix, label in (
         ("eager", "eager"),
         ("eager_channels_last", "eager_channels_last"),
+        ("eager_pruned", "eager_pruned"),
         ("ptq", "ptq"),
         ("ptq_runtime", "ptq_runtime"),
         ("qat", "qat"),
@@ -1797,6 +2021,8 @@ def print_summary(aggregate: dict[str, Any]) -> None:
 
 def main() -> int:
     args = parse_args()
+    logging.basicConfig(level=args.log_level, force=True)
+    logging.getLogger("executorch.backends.arm").setLevel(args.log_level)
     validate_args(args)
 
     triples = load_requested_triples(args)
@@ -1813,6 +2039,10 @@ def main() -> int:
     model = load_rife_model(args.model_root, args.checkpoint, args.model_class)
     configure_rife_vgf()
     eager_channels_last_model = clone_model(model, channels_last=True)
+    eager_pruned_model = None
+    if args.prune_2_4:
+        eager_pruned_model = clone_model(model)
+        TwoOfFourPruner(eager_pruned_model, args.prune_2_4)
     ptq_model, qat_model, quantization_reports = build_requested_quantized_models(
         args,
         model,
@@ -1825,6 +2055,7 @@ def main() -> int:
         eager_channels_last_model,
         ptq_model,
         qat_model,
+        eager_pruned_model=eager_pruned_model,
     )
     artifacts = export_requested_vgf_artifacts(args, triples, ptq_model, qat_model)
     reference_models = {

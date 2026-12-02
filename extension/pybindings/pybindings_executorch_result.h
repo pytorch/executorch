@@ -30,7 +30,6 @@ namespace py = pybind11;
 struct PyTensorDType final {
   executorch::aten::ScalarType scalar_type;
   const char* torch_name;
-  const char* numpy_name;
   const char* buffer_format;
 };
 
@@ -38,54 +37,67 @@ inline const PyTensorDType& python_dtype(
     executorch::aten::ScalarType scalar_type) {
   using executorch::aten::ScalarType;
   static constexpr PyTensorDType kDTypes[] = {
-      {ScalarType::Byte, "uint8", "uint8", "B"},
-      {ScalarType::Char, "int8", "int8", "b"},
-      {ScalarType::Short, "int16", "int16", "h"},
-      {ScalarType::Int, "int32", "int32", "i"},
-      {ScalarType::Long, "int64", "int64", "q"},
-      {ScalarType::Half, "float16", "float16", "e"},
-      {ScalarType::Float, "float32", "float32", "f"},
-      {ScalarType::Double, "float64", "float64", "d"},
-      {ScalarType::ComplexHalf, "complex32", nullptr, nullptr},
-      {ScalarType::ComplexFloat, "complex64", "complex64", "Zf"},
-      {ScalarType::ComplexDouble, "complex128", "complex128", "Zd"},
-      {ScalarType::Bool, "bool", "bool", "?"},
-      {ScalarType::QInt8, "qint8", nullptr, nullptr},
-      {ScalarType::QUInt8, "quint8", nullptr, nullptr},
-      {ScalarType::QInt32, "qint32", nullptr, nullptr},
-      {ScalarType::BFloat16, "bfloat16", nullptr, nullptr},
-      {ScalarType::QUInt4x2, "quint4x2", nullptr, nullptr},
-      {ScalarType::QUInt2x4, "quint2x4", nullptr, nullptr},
-      {ScalarType::Bits1x8, "bits1x8", nullptr, nullptr},
-      {ScalarType::Bits2x4, "bits2x4", nullptr, nullptr},
-      {ScalarType::Bits4x2, "bits4x2", nullptr, nullptr},
-      {ScalarType::Bits8, "bits8", nullptr, nullptr},
-      {ScalarType::Bits16, "bits16", nullptr, nullptr},
-      {ScalarType::Float8_e5m2, "float8_e5m2", nullptr, nullptr},
-      {ScalarType::Float8_e4m3fn, "float8_e4m3fn", nullptr, nullptr},
-      {ScalarType::Float8_e5m2fnuz, "float8_e5m2fnuz", nullptr, nullptr},
-      {ScalarType::Float8_e4m3fnuz, "float8_e4m3fnuz", nullptr, nullptr},
-      {ScalarType::UInt16, "uint16", "uint16", "H"},
-      {ScalarType::UInt32, "uint32", "uint32", "I"},
-      {ScalarType::UInt64, "uint64", "uint64", "Q"},
+      {ScalarType::Byte, "uint8", "B"},
+      {ScalarType::Char, "int8", "b"},
+      {ScalarType::Short, "int16", "h"},
+      {ScalarType::Int, "int32", "i"},
+      {ScalarType::Long, "int64", "q"},
+      {ScalarType::Half, "float16", "e"},
+      {ScalarType::Float, "float32", "f"},
+      {ScalarType::Double, "float64", "d"},
+      {ScalarType::ComplexHalf, "complex32", nullptr},
+      {ScalarType::ComplexFloat, "complex64", "Zf"},
+      {ScalarType::ComplexDouble, "complex128", "Zd"},
+      {ScalarType::Bool, "bool", "?"},
+      {ScalarType::QInt8, "qint8", "b"},
+      {ScalarType::QUInt8, "quint8", nullptr},
+      {ScalarType::QInt32, "qint32", "i"},
+      {ScalarType::BFloat16, "bfloat16", nullptr},
+      {ScalarType::QUInt4x2, "quint4x2", nullptr},
+      {ScalarType::QUInt2x4, "quint2x4", nullptr},
+      {ScalarType::Bits1x8, "bits1x8", nullptr},
+      {ScalarType::Bits2x4, "bits2x4", nullptr},
+      {ScalarType::Bits4x2, "bits4x2", nullptr},
+      {ScalarType::Bits8, "bits8", nullptr},
+      {ScalarType::Bits16, "bits16", nullptr},
+      {ScalarType::Float8_e5m2, "float8_e5m2", nullptr},
+      {ScalarType::Float8_e4m3fn, "float8_e4m3fn", nullptr},
+      {ScalarType::Float8_e5m2fnuz, "float8_e5m2fnuz", nullptr},
+      {ScalarType::Float8_e4m3fnuz, "float8_e4m3fnuz", nullptr},
+      {ScalarType::UInt16, "uint16", "H"},
+      {ScalarType::UInt32, "uint32", "I"},
+      {ScalarType::UInt64, "uint64", "Q"},
   };
   const auto index = static_cast<size_t>(scalar_type);
   if (index >= sizeof(kDTypes) / sizeof(kDTypes[0]) ||
       kDTypes[index].scalar_type != scalar_type) {
-    throw std::runtime_error("Unsupported ExecuTorch result dtype");
+    throw std::runtime_error("Unsupported ExecuTorch dtype");
   }
   return kDTypes[index];
 }
 
-inline executorch::aten::ScalarType scalar_type_from_torch_dtype(
-    const std::string& torch_dtype) {
+// The dtype that ExecuTorchResult.dtype calls `name`, such as "bfloat16".
+inline std::optional<executorch::aten::ScalarType> scalar_type_from_name(
+    const std::string& name) {
   using executorch::aten::ScalarType;
-  for (int8_t value = 0; value < static_cast<int8_t>(ScalarType::NumOptions);
+  // The dtype table ends at UInt64, while ATen's ScalarType goes on past it.
+  for (int8_t value = 0; value <= static_cast<int8_t>(ScalarType::UInt64);
        ++value) {
     const auto scalar_type = static_cast<ScalarType>(value);
-    const auto& dtype = python_dtype(scalar_type);
-    if (torch_dtype == std::string("torch.") + dtype.torch_name) {
+    if (name == python_dtype(scalar_type).torch_name) {
       return scalar_type;
+    }
+  }
+  return std::nullopt;
+}
+
+inline executorch::aten::ScalarType scalar_type_from_torch_dtype(
+    const std::string& torch_dtype) {
+  const std::string prefix = "torch.";
+  if (torch_dtype.compare(0, prefix.size(), prefix) == 0) {
+    if (const auto scalar_type =
+            scalar_type_from_name(torch_dtype.substr(prefix.size()))) {
+      return *scalar_type;
     }
   }
   throw py::value_error("Unsupported torch dtype: " + torch_dtype);
@@ -98,10 +110,19 @@ inline PyObject* loaded_torch_module() {
   static PyObject* torch_module = nullptr;
   if (torch_module == nullptr) {
     PyObject* loaded = PyDict_GetItemString(PyImport_GetModuleDict(), "torch");
-    if (loaded != nullptr) {
-      Py_INCREF(loaded);
-      torch_module = loaded;
+    if (loaded == nullptr || loaded == Py_None) {
+      return nullptr;
     }
+    // Owned first: the lookups below run Python code, which can remove it
+    // from sys.modules.
+    auto module = py::reinterpret_borrow<py::object>(loaded);
+    // A torch that another thread is still importing is not usable yet.
+    const auto spec = py::getattr(module, "__spec__", py::none());
+    if (!spec.is_none() &&
+        py::getattr(spec, "_initializing", py::bool_(false)).cast<bool>()) {
+      return nullptr;
+    }
+    torch_module = module.release().ptr();
   }
   return torch_module;
 }
@@ -113,16 +134,19 @@ inline void synchronize_torch_cuda_device(int index) {
 }
 
 // Waits for every queued operation on a device. Bindings built without CUDA
-// support have no CUDA runtime of their own, so they wait through torch's,
-// which is loaded whenever such bindings see CUDA memory.
+// support have no CUDA runtime of their own, so they wait through torch's
+// once torch is imported.
 inline void synchronize_device(int index) {
 #ifndef EXECUTORCH_PYBINDINGS_CUDA
-  if (loaded_torch_module() != nullptr) {
-    synchronize_torch_cuda_device(index);
-    return;
+  if (loaded_torch_module() == nullptr) {
+    throw std::runtime_error(
+        "CUDA tensor interchange requires bindings built with CUDA support, "
+        "or torch imported to wait for CUDA work");
   }
-#endif
+  synchronize_torch_cuda_device(index);
+#else
   synchronize_cuda_device(index);
+#endif
 }
 
 /** Tensor result returned by portable Python bindings. */
@@ -176,11 +200,6 @@ class PyExecuTorchResult final
 
   py::buffer_info buffer() {
     require_cpu_buffer();
-    // PEP 3118 has no bfloat16 format. Expose its physical bytes without
-    // advertising a different numeric dtype; DLPack preserves the real dtype.
-    if (scalar_type_ == executorch::aten::ScalarType::BFloat16) {
-      return flat_buffer();
-    }
     std::vector<py::ssize_t> shape(sizes_.begin(), sizes_.end());
     std::vector<py::ssize_t> byte_strides;
     const auto itemsize = executorch::runtime::elementSize(scalar_type_);
@@ -192,7 +211,7 @@ class PyExecuTorchResult final
     return py::buffer_info(
         data_,
         itemsize,
-        require_buffer_format(),
+        buffer_format(),
         ndim,
         std::move(shape),
         std::move(byte_strides),
@@ -238,21 +257,8 @@ class PyExecuTorchResult final
     return result;
   }
 
-  py::dtype dtype() const {
-    const auto* name = python_dtype(scalar_type_).numpy_name;
-    if (name == nullptr) {
-      throw std::runtime_error(
-          std::string("ExecuTorch result dtype ") +
-          executorch::runtime::toString(scalar_type_) +
-          " cannot be represented by NumPy; dtype_name names it");
-    }
-    return py::dtype(name);
-  }
-
   py::array numpy_array(const py::object& base) {
-    const auto array_dtype = dtype();
-    auto info = buffer();
-    py::array array(array_dtype, info.shape, info.strides, info.ptr, base);
+    py::array array(buffer(), base);
     if (read_only_) {
       array.attr("setflags")(py::arg("write") = false);
     }
@@ -353,7 +359,8 @@ class PyExecuTorchResult final
       throw py::buffer_error(
           move ? "Moving an ExecuTorchResult to another device needs a copy"
                : "A read-only ExecuTorchResult is shared without a copy only "
-                 "through a DLPack 1.0 capsule, which marks it read-only");
+                 "through a versioned DLPack capsule, which marks it "
+                 "read-only");
     }
     // Wait for the device before handing CUDA memory to another library: the
     // result may share memory a call still has work queued on, or an upload
@@ -402,7 +409,7 @@ class PyExecuTorchResult final
     return capsule;
   }
 
-  const char* torch_dtype_name() const {
+  const char* dtype() const {
     return python_dtype(scalar_type_).torch_name;
   }
 
@@ -502,8 +509,8 @@ class PyExecuTorchResult final
     if (sizes_.size() == 1) {
       shape += ",";
     }
-    return "ExecuTorchResult(shape=(" + shape +
-        "), dtype=" + torch_dtype_name() + ", device=" + device_name() + ")";
+    return "ExecuTorchResult(shape=(" + shape + "), dtype=" + dtype() +
+        ", device=" + device_name() + ")";
   }
 
   std::string device_name() const {
@@ -543,7 +550,7 @@ class PyExecuTorchResult final
           0};
       managed.manager_ctx = this;
       managed.deleter = release_dlpack_holder;
-      versioned.version = {1, 0};
+      versioned.version = dlpack::kVersion;
       versioned.manager_ctx = this;
       versioned.deleter = release_versioned_dlpack_holder;
       versioned.dl_tensor = managed.dl_tensor;
@@ -648,6 +655,14 @@ class PyExecuTorchResult final
         return {dlpack::DataTypeCode::UInt, 32, 1};
       case ScalarType::UInt64:
         return {dlpack::DataTypeCode::UInt, 64, 1};
+      case ScalarType::Float8_e4m3fn:
+        return {dlpack::DataTypeCode::Float8_e4m3fn, 8, 1};
+      case ScalarType::Float8_e4m3fnuz:
+        return {dlpack::DataTypeCode::Float8_e4m3fnuz, 8, 1};
+      case ScalarType::Float8_e5m2:
+        return {dlpack::DataTypeCode::Float8_e5m2, 8, 1};
+      case ScalarType::Float8_e5m2fnuz:
+        return {dlpack::DataTypeCode::Float8_e5m2fnuz, 8, 1};
       default:
         throw py::value_error(
             "ExecuTorch result dtype cannot be represented by DLPack");
@@ -661,15 +676,27 @@ class PyExecuTorchResult final
     }
   }
 
-  const char* require_buffer_format() const {
+  // PEP 3118 has no format for dtypes such as bfloat16. An unsigned integer of
+  // the same width keeps the real shape and layout; dtype says how to read each
+  // element.
+  const char* buffer_format() const {
     const auto* format = python_dtype(scalar_type_).buffer_format;
-    if (format == nullptr) {
-      throw py::buffer_error(
-          std::string("ExecuTorch result dtype ") +
-          executorch::runtime::toString(scalar_type_) +
-          " cannot use the Python buffer protocol");
+    if (format != nullptr) {
+      return format;
     }
-    return format;
+    switch (executorch::runtime::elementSize(scalar_type_)) {
+      case 1:
+        return "B";
+      case 2:
+        return "H";
+      case 4:
+        return "I";
+      default:
+        throw py::buffer_error(
+            std::string("ExecuTorch result dtype ") +
+            executorch::runtime::toString(scalar_type_) +
+            " cannot use the Python buffer protocol");
+    }
   }
 
   void* data_ = nullptr;

@@ -94,6 +94,14 @@ test_modules = {
         AvgPool2d(3, 3, 1, True, True),
         (torch.rand(1, 1, 5, 5),),
     ),
+    "ceil_mode_last_window_dropped": lambda: (
+        AvgPool2d(1, 2, 0, True, False),
+        (torch.rand(1, 16, 56, 57),),
+    ),
+    "ceil_mode_last_window_dropped_count_include_pad": lambda: (
+        AvgPool2d(2, 3, 1, True, True),
+        (torch.rand(1, 16, 56, 56),),
+    ),
     "divisor_override": lambda: (
         AvgPool2d(3, 2, 1, False, False, divisor_override=2),
         (torch.rand(1, 1, 14, 14),),
@@ -108,6 +116,14 @@ test_modules = {
     ),
     "divisor_override_ceil_mode_count_include_pad": lambda: (
         AvgPool2d(3, 2, 1, True, True, divisor_override=2),
+        (torch.rand(1, 1, 14, 14),),
+    ),
+    "divisor_override_ceil_mode_no_padding": lambda: (
+        AvgPool2d(3, 2, 0, True, False, divisor_override=2),
+        (torch.rand(1, 1, 15, 14),),
+    ),
+    "divisor_override_ceil_mode_no_padding_count_include_pad": lambda: (
+        AvgPool2d(3, 2, 0, True, True, divisor_override=4),
         (torch.rand(1, 1, 14, 14),),
     ),
     "non_divisible_no_padding": lambda: (
@@ -289,7 +305,17 @@ def test_avg_pool2d_16a8w_u85_INT(test_module):
     pipeline.run()
 
 
-@common.parametrize("test_module", test_modules_fp8_no_comparing)
+@common.parametrize(
+    "test_module",
+    test_modules_fp8_no_comparing,
+    xfails={
+        "kernel_3x3_stride_1_pad_1_fp8e5m2": common.xfail_if_emulation_layer_version(
+            "<0.11.0",
+            reason="Unsupported FP8E5M2 PAD constant encoding in emulation layer.",
+            raises=RuntimeError,
+        ),
+    },
+)
 @common.SkipIfNoModelConverter
 def test_avg_pool2d_vgf_no_quant_fp8(test_module):
     model, input_tensor, _ = test_module()

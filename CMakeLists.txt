@@ -787,7 +787,7 @@ endif()
 if(EXECUTORCH_BUILD_NATIVE)
   string(APPEND _executorch_backend_dependencies
          "find_dependency(libzip CONFIG)\n"
-         "find_dependency(nlohmann_json CONFIG)\n" "find_dependency(Threads)\n"
+         "find_dependency(nlohmann_json CONFIG)\n"
   )
 endif()
 if(EXECUTORCH_BUILD_NATIVE_GGML)
@@ -797,8 +797,20 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
     "  add_library(executorch_ggml ALIAS ggml::ggml)\n" "endif()\n"
   )
 endif()
-if(EXECUTORCH_BUILD_VULKAN)
+if(EXECUTORCH_BUILD_NATIVE
+   OR EXECUTORCH_BUILD_CPU
+   OR EXECUTORCH_BUILD_VULKAN
+)
   string(APPEND _executorch_backend_dependencies "find_dependency(Threads)\n")
+endif()
+if(EXECUTORCH_BUILD_COREAI)
+  string(APPEND _executorch_backend_dependencies
+         "include(\"\${CMAKE_CURRENT_LIST_DIR}/coreai-dependencies.cmake\")\n"
+         "executorch_coreai_dependencies()\n"
+  )
+  install(FILES backends/apple/coreai/coreai-dependencies.cmake
+          DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ExecuTorch
+  )
 endif()
 configure_file(
   tools/cmake/executorch-backend-dependencies.cmake.in
@@ -807,9 +819,21 @@ configure_file(
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/executorch-backend-dependencies.cmake
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ExecuTorch
 )
+set(EXECUTORCH_VULKAN_SHARED_RUNTIME_REQUIRED
+    OFF
+    CACHE INTERNAL "Vulkan or VGF requires the shared registry DSO" FORCE
+)
+if(EXECUTORCH_BUILD_VULKAN OR EXECUTORCH_BUILD_VGF)
+  set(EXECUTORCH_VULKAN_SHARED_RUNTIME_REQUIRED
+      ON
+      CACHE INTERNAL "Vulkan or VGF requires the shared registry DSO" FORCE
+  )
+endif()
+
 if(EXECUTORCH_BUILD_VULKAN
    OR EXECUTORCH_BUILD_VGF
    OR EXECUTORCH_BUILD_NATIVE_VULKAN
+   OR EXECUTORCH_BUILD_WEBGPU
 )
   add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/backends/vulkan_shared)
 endif()
@@ -841,6 +865,11 @@ endif()
 if(EXECUTORCH_BUILD_COREML)
   add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/backends/apple/coreml)
   list(APPEND _executorch_backends coremldelegate)
+endif()
+
+if(EXECUTORCH_BUILD_COREAI)
+  add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/backends/apple/coreai)
+  list(APPEND _executorch_backends coreaidelegate)
 endif()
 
 if(EXECUTORCH_BUILD_MLX)
@@ -875,6 +904,10 @@ endif()
 
 if(EXECUTORCH_BUILD_CORTEX_M OR EXECUTORCH_BUILD_CMSIS_NN_PYBINDS)
   add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/backends/cortex_m)
+endif()
+
+if(EXECUTORCH_BUILD_ESP_NN_PYBINDS)
+  add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/backends/espressif/scratch)
 endif()
 
 # Find Torch at root scope when any enabled component needs it so imported
@@ -980,7 +1013,10 @@ if(EXECUTORCH_BUILD_EXTENSION_NAMED_DATA_MAP)
 endif()
 
 if(EXECUTORCH_BUILD_EXTENSION_LLM)
-  if(EXECUTORCH_BUILD_EXTENSION_LLM_RUNNER)
+  if(EXECUTORCH_BUILD_EXTENSION_LLM_RUNNER
+     OR EXECUTORCH_BUILD_NATIVE_LLM_RUNNER
+  )
+    # Both LLM runners need tokenizers with regex lookahead support.
     set(SUPPORT_REGEX_LOOKAHEAD ON)
     # llama/runner/CMakeLists.txt builds a shared library libllama_runner.so
     # that transitively depends on tokenizers. Need to build tokenizers with
@@ -991,7 +1027,9 @@ if(EXECUTORCH_BUILD_EXTENSION_LLM)
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
   endif()
   add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/extension/llm/tokenizers)
-  if(EXECUTORCH_BUILD_EXTENSION_LLM_RUNNER)
+  if(EXECUTORCH_BUILD_EXTENSION_LLM_RUNNER
+     OR EXECUTORCH_BUILD_NATIVE_LLM_RUNNER
+  )
     set(CMAKE_POSITION_INDEPENDENT_CODE
         ${ORIGINAL_CMAKE_POSITION_INDEPENDENT_CODE_FLAG}
     )
@@ -1021,6 +1059,15 @@ if(EXECUTORCH_BUILD_EXTENSION_RUNNER_UTIL)
     PATTERN "*.h"
   )
   list(APPEND _executorch_extensions extension_runner_util)
+endif()
+
+# The native ggml engine and LLM runners share an off-graph KV cache through the
+# cache registry.
+if((EXECUTORCH_BUILD_NATIVE_GGML OR EXECUTORCH_BUILD_NATIVE_LLM_RUNNER)
+   AND NOT TARGET extension_llm_cache
+)
+  add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/extension/llm/cache)
+  list(APPEND _executorch_extensions extension_llm_cache)
 endif()
 
 if(EXECUTORCH_BUILD_EXTENSION_TENSOR)
@@ -1372,6 +1419,10 @@ if(EXECUTORCH_BUILD_PYBIND)
     list(APPEND _dep_libs coremldelegate)
   endif()
 
+  if(EXECUTORCH_BUILD_COREAI)
+    list(APPEND _dep_libs coreaidelegate)
+  endif()
+
   if(EXECUTORCH_BUILD_VGF)
     list(APPEND _dep_libs vgf_backend)
   endif()
@@ -1410,6 +1461,10 @@ if(EXECUTORCH_BUILD_PYBIND)
       # otherwise uses XNNPACK and microkernel-prod symbols from libtorch_cpu
       list(APPEND _dep_libs xnnpack_backend XNNPACK xnnpack-microkernels-prod)
     endif()
+  endif()
+
+  if(EXECUTORCH_BUILD_CPU)
+    list(APPEND _dep_libs cpu_backend)
   endif()
 
   if(EXECUTORCH_BUILD_VULKAN)
@@ -1619,8 +1674,13 @@ if(EXECUTORCH_BUILD_VULKAN)
   list(APPEND _executorch_backends vulkan_backend vulkan_schema)
 endif()
 
-if(EXECUTORCH_BUILD_NATIVE)
+if(EXECUTORCH_BUILD_NATIVE OR EXECUTORCH_BUILD_CPU)
   add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/backends/native)
+endif()
+
+if(EXECUTORCH_BUILD_CPU)
+  add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/backends/cpu)
+  list(APPEND _executorch_backends cpu_backend)
 endif()
 
 if(EXECUTORCH_BUILD_WEBGPU)
@@ -1630,6 +1690,12 @@ endif()
 
 if(EXECUTORCH_BUILD_VGF)
   list(APPEND _executorch_backends vgf_backend)
+endif()
+
+# The example links the Vulkan backend and extension/module targets; these
+# targets are all available here, unlike inside backends/arm.
+if(EXECUTORCH_BUILD_VGF_SHARED_EXAMPLE)
+  add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/examples/arm/vgf_vulkan_shared)
 endif()
 
 # Added after the backends so EXECUTORCH_BUILD_WASM_WEBGPU can link
