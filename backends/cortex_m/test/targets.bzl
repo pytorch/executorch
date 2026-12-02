@@ -16,11 +16,12 @@ OPERATORS = [
     "dequantize_per_tensor",
 ]
 
-def define_operator_test_target(op):
+def define_operator_test_target(op, is_fbcode):
+    executorch_root = "//executorch" if is_fbcode else "//xplat/executorch"
     runtime.cxx_test(
         name = "op_{}_test".format(op),
         srcs = [
-            "op_{}_test.cpp".format(op),
+            "{}/backends/cortex_m/tests/kernels:op_{}_test.cpp".format(executorch_root, op),
         ],
         platforms = CXX,
         deps = [
@@ -36,7 +37,7 @@ def define_operator_test_target(op):
 def define_common_targets(is_fbcode = False):
     """Defines targets that should be shared between fbcode and xplat."""
     for op in OPERATORS:
-        define_operator_test_target(op)
+        define_operator_test_target(op, is_fbcode)
 
     if is_fbcode:
         python_library(
@@ -135,14 +136,13 @@ def define_common_targets(is_fbcode = False):
                 "//executorch/backends/cortex_m/passes:cortex_passes",
                 "//executorch/backends/cortex_m/quantizer:quantizer",
                 "//executorch/exir:lib",
+                "//executorch/exir:memory",
                 "//executorch/exir:pass_base",
                 "//executorch/exir/_serialize:lib",
                 "//executorch/exir/dialects:lib",
                 "fbsource//third-party/pypi/pytest:pytest",
             ],
         )
-
-    
 
         python_pytest(
             name = "test_fuse_conv_padding",
