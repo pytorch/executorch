@@ -4410,6 +4410,18 @@ TEST(GgmlEngineTest, RejectsSumOverARepeatedDim) {
   expect_compile_error(program.finish("y"), "sum repeats a dimension");
 }
 
+TEST(GgmlEngineTest, RejectsUnsupportedArgmaxBeforeExecution) {
+  constexpr auto kFloat = fbs::ScalarType::FLOAT;
+  constexpr auto kLong = fbs::ScalarType::LONG;
+  expect_dim_op_rejections(
+      "torch.ops.aten.argmax.default",
+      kLong,
+      {{{0, 3}, kFloat, 1, "empty"},
+       {{2, 4}, kLong, std::nullopt, "floating-point"},
+       {{2, 4}, kFloat, 2, "out of range"},
+       {{}, kFloat, 1, "out of range"}});
+}
+
 TEST(GgmlEngineTest, AmaxOverTrailingDims) {
   const std::vector<int64_t> shape = {2, 3, 4, 5};
   struct Case {
