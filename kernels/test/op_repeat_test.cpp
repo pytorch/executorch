@@ -281,10 +281,12 @@ TEST_F(OpRepeatOutTest, TooManyDimensionsDies) {
 }
 
 #if !defined(USE_ATEN_LIB)
-TEST_F(OpRepeatOutTest, RejectsOverflowingRepeatedSize) {
+TEST_F(OpRepeatOutTest, OverflowingRepeatDie) {
   TensorFactory<ScalarType::Int> tf;
   Tensor x = tf.ones({4});
   Tensor out = tf.zeros({4});
+  // With +1 the repeat narrows to 1 in calculate_output_size, so resize
+  // succeeds and repeat_tensor checks the overflowing product.
   const int64_t repeats[] = {(int64_t{1} << 62) + 1};
   ET_EXPECT_KERNEL_FAILURE(context_, op_repeat_out(x, repeats, out));
 }

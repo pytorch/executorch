@@ -41,11 +41,6 @@ bool check_repeat_args(
       out.dim(),
       repeats.size());
 
-  ET_CHECK_OR_RETURN_FALSE(
-      static_cast<size_t>(out.dim()) <= kTensorDimensionLimit,
-      "The dimension of input and output should not be larger than %zu",
-      kTensorDimensionLimit);
-
   ET_LOG_AND_RETURN_IF_FALSE(tensors_have_same_dtype(out, self));
 
   const size_t leading_dims = repeats.size() - self.dim();
@@ -90,11 +85,14 @@ Error repeat_tensor(
   char* dest = static_cast<char*>(out.mutable_data_ptr());
   size_t data_bytes = self.nbytes();
   size_t block_bytes = self.element_size();
+  const size_t leading_dims = repeats.size() - self.dim();
 
-  // Tile from the inside out so each block includes the full inner dimensions.
+  // Each block spans the already-tiled inner dimensions.
   for (size_t dim = repeats.size(); dim-- > 0;) {
     const size_t copies = repeats[dim];
-    block_bytes *= out.size(dim) / copies;
+    if (dim >= leading_dims) {
+      block_bytes *= self.size(dim - leading_dims);
+    }
     if (copies == 1) {
       continue;
     }
