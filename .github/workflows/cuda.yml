@@ -213,7 +213,9 @@ jobs:
       id-token: write
       contents: read
     with:
-      timeout: 90
+      # Measured conv routing times every convolution of resnet18, mv2 and mv3 at
+      # export on a cold cache, which takes the job to about 100 minutes.
+      timeout: 120
       runner: mt-l-x86aavx2-11-41-a10g
       gpu-arch-type: cuda
       gpu-arch-version: "13.2"
@@ -547,6 +549,7 @@ jobs:
           backends/cuda/tests/test_fused_deltanet_decode.py
           backends/cuda/tests/test_chunk_gated_delta_rule.py
           backends/cuda/tests/test_topk.py
+          backends/cuda/tests/test_topk_order.py
           backends/cuda/tests/test_autotune_inputs.py
           backends/cuda/tests/test_autotune_launch_params.py
           backends/cuda/tests/test_triton_mutation_cache.py
@@ -627,8 +630,10 @@ jobs:
           popd
         fi
 
-        # Install flash-linear-attention for chunk_gated_delta_rule triton kernel tests
-        pip install "flash-linear-attention==0.4.2"
+        # Install FLA's kernels for the chunk_gated_delta_rule triton kernel tests and the
+        # Qwen3.5 tests below, which import that kernel. Releases before 0.6.0 fail to
+        # import under the triton 3.9 that torch 2.15 requires.
+        pip install -r examples/models/qwen3_5_moe/requirements.txt
 
         # Build executor_runner (needed by CUDA backend e2e tests in both shards)
         cmake --build cmake-out --target executor_runner
@@ -708,15 +713,25 @@ jobs:
         pip install gguf
         python -m pytest -v -o "addopts=" \
           examples/models/muse-glimmer/tests/test_cuda_batching_pipeline.py \
+          examples/models/muse-glimmer/tests/test_cuda_dflash2_selection.py \
           examples/models/muse-glimmer/tests/test_cuda_dflash_packed.py \
+          examples/models/muse-glimmer/tests/test_dflash2.py::DFlash2CheckpointTest::test_unsupported_export_rejects_before_loading_weights \
           examples/models/muse-glimmer/tests/test_dflash_token_sampler.py \
           examples/models/muse-glimmer/tests/test_checkpoint_context.py
+
+        # The on-device sampler: eager, under torch.compile, and exported and
+        # compiled with AOTInductor under the CUDA backend's compile options.
+        python -m pytest -v -o "addopts=" \
+          examples/models/muse-glimmer/tests/test_sampler.py
 
         # CUDA DFlash executor on a tiny exported target + draft. The native
         # tests skip without the artifact, so fail if any skipped.
         export ET_MUSE_DFLASH_TINY_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_dflash_tiny"
         python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
           --output-dir "${ET_MUSE_DFLASH_TINY_DIR}"
+        export ET_MUSE_DFLASH2_TINY_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_dflash2_tiny"
+        python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
+          --dflash2 --output-dir "${ET_MUSE_DFLASH2_TINY_DIR}"
         ctest --test-dir "${BATCHING_BIN_DIR}" -R '^muse_glimmer_cuda_dflash$' \
           --output-on-failure --no-tests=error -V > /tmp/muse_glimmer_cuda_dflash.log 2>&1 \
           || { cat /tmp/muse_glimmer_cuda_dflash.log; exit 1; }
