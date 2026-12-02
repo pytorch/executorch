@@ -107,6 +107,7 @@ def define_arm_tests():
         "misc/test_tosa_mx_tensor.py",
         "misc/test_tosa_operator_support.py",
         "misc/tosa_dialect/test_tosa_dialect_cast_to_block_scaled.py",
+        "misc/tosa_dialect/test_tosa_dialect_constants.py",
         "misc/tosa_dialect/test_tosa_dialect_conversion_ops.py",
         "misc/tosa_dialect/test_tosa_dialect_mxfp_conv2d.py",
         "misc/tosa_dialect/test_tosa_dialect_mxfp_linear.py",
