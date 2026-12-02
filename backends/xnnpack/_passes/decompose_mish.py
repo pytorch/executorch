@@ -5,12 +5,14 @@
 # LICENSE file in the root directory of this source tree.
 
 import torch
-
+from executorch.backends.transforms.utils import create_constant_placeholder
+from executorch.backends.xnnpack._passes.xnnpack_pass import XNNPACKPass
 from executorch.exir.dialects._ops import ops as exir_ops
-from executorch.exir.pass_base import ExportPass, PassResult
+from executorch.exir.pass_base import PassResult
+from torch.export.graph_signature import InputKind
 
 
-class DecomposeMishPass(ExportPass):
+class DecomposeMishPass(XNNPACKPass):
     """Lower float32 Mish to pointwise operations supported by XNNPACK."""
 
     def call(self, graph_module: torch.fx.GraphModule) -> PassResult:
@@ -20,9 +22,22 @@ class DecomposeMishPass(ExportPass):
         if not nodes:
             return PassResult(graph_module, False)
 
-        with graph.inserting_before(nodes[0]):
-            two = graph.call_function(
-                aten.full.default, ([], 2.0), {"dtype": torch.float32}
+        ep = self.exported_program
+        taken = (
+            {node.name for node in graph.nodes}
+            | ep.constants.keys()
+            | ep.state_dict.keys()
+        )
+        name = "mish_two"
+        while name in taken:
+            name += "_"
+        with graph.inserting_before(next(iter(graph.nodes))):
+            two = create_constant_placeholder(
+                exp_program=ep,
+                graph=graph,
+                name=name,
+                kind=InputKind.CONSTANT_TENSOR,
+                data=torch.tensor(2.0, dtype=nodes[0].meta["val"].dtype),
             )
         for node in nodes:
             (x,) = node.args

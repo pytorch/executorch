@@ -473,7 +473,6 @@ class SiluConfig(GenericNodePartitionerConfig):
 
 class MishConfig(GenericNodePartitionerConfig):
     target_name = "mish.default"
-    supports_bf16 = False
 
     def supported_precision_types(self) -> List[ConfigPrecisionType]:
         return [ConfigPrecisionType.FP32]
@@ -482,7 +481,9 @@ class MishConfig(GenericNodePartitionerConfig):
         return torch.ops.aten.mish.default
 
     def check_constraints(self, node: torch.fx.Node, ep: ExportedProgram) -> bool:
-        if not self.check_common_constraints(node, ep):
+        # The partitioner only tags the top-level graph. Leave Mish in control
+        # flow subgraphs to the default decomposition.
+        if node.graph is not ep.graph or not self.check_common_constraints(node, ep):
             return False
         x = get_input_node(node, 0).meta.get("val")
         # XNNPACK represents a scalar constant as [1], so broadcasting it with
