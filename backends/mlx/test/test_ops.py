@@ -518,18 +518,28 @@ class LeakyReLUTest(OpTestCase):
 
 
 @register_test
-class SiluBFloat16Test(OpTestCase):
-    name = "silu_bfloat16_rounding"
+class SiluRoundingTest(OpTestCase):
+    name = "silu_rounding"
     expected_node_counts = {"SiluNode": 1}
     rtol = 0.0
     atol = 0.0
+
+    def __init__(self, dtype: torch.dtype):
+        self.dtype = dtype
+        self.name = f"silu_{str(dtype).removeprefix('torch.')}_rounding"
+
+    @classmethod
+    def get_test_configs(cls) -> List["SiluRoundingTest"]:
+        return [cls(torch.float16), cls(torch.bfloat16)]
 
     def create_model(self) -> nn.Module:
         return nn.SiLU()
 
     def create_inputs(self) -> Tuple[torch.Tensor, ...]:
-        # The tail also catches a flushed sigmoid intermediate in FP32.
-        return (torch.tensor([-88.0, -4.0, -2.0, 0.5, 6.0], dtype=torch.bfloat16),)
+        # At -20 (FP16) and -88 (BF16), SiLU survives a sigmoid underflow.
+        return (
+            torch.tensor([-88.0, -20.0, -6.0, -4.0, -2.0, 0.5, 6.0], dtype=self.dtype),
+        )
 
 
 class GELUModel(nn.Module):
