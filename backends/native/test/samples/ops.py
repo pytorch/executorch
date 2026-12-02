@@ -22,6 +22,7 @@ from executorch.backends.native.test.samples import (
     moe,
     pad_pool,
     reflection_pad,
+    silu,
 )
 from executorch.backends.native.test.samples.cases import Case
 from executorch.backends.native.test.samples.record import DTYPES
@@ -67,4 +68,5 @@ def ops() -> dict[str, Op]:
         "reflection_pad3d": Op(reflection_pad.cases_3d),
         "log10": Op(log10.cases, dtypes=("f32",)),
         "global_max": Op(global_max.cases),
+        "silu": Op(silu.cases),
     }
