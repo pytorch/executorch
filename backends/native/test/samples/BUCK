@@ -21,6 +21,7 @@ fbcode_target(
         "reflection_pad.py",
         "log10.py",
         "global_max.py",
+        "silu.py",
         "record.py",
         "schemes.py",
     ],
