@@ -140,8 +140,18 @@ Tensor& permute_copy_out(
       const CTYPE* const in_data = in.const_data_ptr<CTYPE>();
       CTYPE* const out_data = out.mutable_data_ptr<CTYPE>();
 
+      const bool out_is_default = executorch::runtime::is_contiguous_dim_order(
+          out.dim_order().data(), out.dim_order().size());
+
       for (size_t i = 0; i < out.numel(); ++i) {
-        out_data[i] =
+        size_t out_ix = i;
+        if (!out_is_default) {
+          size_t out_coord[executorch::runtime::kTensorDimensionLimit];
+          executorch::runtime::indexToCoordinate(out, i, out_coord);
+          out_ix = executorch::runtime::coordinateToIndex(out, out_coord);
+        }
+
+        out_data[out_ix] =
             in_data[executorch::runtime::coordinateToIndexWithTrailingDimsMemo(
                 in, in_coord, trailing_dims_memo)];
         increment_coordinate_permuted(in, in_coord, dims);

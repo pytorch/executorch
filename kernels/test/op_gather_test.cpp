@@ -384,12 +384,16 @@ TEST_F(OpGatherOutTest, ChannelsLastMatchesContiguous) {
 
   Tensor contiguous_self =
       tf_data.make({1, 3, 2, 2}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
-  Tensor expected = tf_data.make({1, 1, 2, 2}, {5, 6, 7, 8});
+  // A non-uniform, multi-channel index, so channels-last reorders its storage.
+  Tensor contiguous_index =
+      tf_index.make({1, 3, 2, 2}, {1, 0, 0, 1, 0, 0, 1, 1, 1, 1, 0, 0});
+  Tensor expected =
+      tf_data.make({1, 3, 2, 2}, {2, 1, 3, 4, 5, 5, 8, 8, 10, 10, 11, 11});
 
   Tensor self = tf_data.channels_last_like(contiguous_self);
-  Tensor index = tf_index.channels_last_like(tf_index.full({1, 1, 2, 2}, 1));
-  Tensor out = tf_data.zeros_channels_last({1, 1, 2, 2});
-  op_gather_out(self, 1, index, false, out);
+  Tensor index = tf_index.channels_last_like(contiguous_index);
+  Tensor out = tf_data.zeros_channels_last({1, 3, 2, 2});
+  op_gather_out(self, 3, index, false, out);
 
   EXPECT_TENSOR_CLOSE(out, tf_data.channels_last_like(expected));
 }

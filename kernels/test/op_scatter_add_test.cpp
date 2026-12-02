@@ -409,14 +409,17 @@ TEST_F(OpScatterAddOutTest, ChannelsLastMatchesContiguous) {
 
   Tensor contiguous_in =
       tf_data.make({1, 3, 2, 2}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
+  // A non-uniform, multi-channel index, so channels-last reorders its storage.
+  Tensor contiguous_index = tf_index.make({1, 3, 2, 1}, {1, 0, 0, 0, 1, 1});
+  Tensor contiguous_src = tf_data.make({1, 3, 2, 1}, {10, 20, 30, 40, 50, 60});
   Tensor expected =
-      tf_data.make({1, 3, 2, 2}, {1, 2, 3, 4, 15, 16, 17, 18, 9, 10, 11, 12});
+      tf_data.make({1, 3, 2, 2}, {1, 12, 23, 4, 35, 6, 47, 8, 9, 60, 11, 72});
 
   Tensor self = tf_data.channels_last_like(contiguous_in);
-  Tensor index = tf_index.channels_last_like(tf_index.full({1, 1, 2, 2}, 1));
-  Tensor src = tf_data.channels_last_like(tf_data.full({1, 1, 2, 2}, 10));
+  Tensor index = tf_index.channels_last_like(contiguous_index);
+  Tensor src = tf_data.channels_last_like(contiguous_src);
   Tensor out = tf_data.zeros_channels_last({1, 3, 2, 2});
-  op_scatter_add_out(self, 1, index, src, out);
+  op_scatter_add_out(self, 3, index, src, out);
 
   EXPECT_TENSOR_CLOSE(out, tf_data.channels_last_like(expected));
 }
