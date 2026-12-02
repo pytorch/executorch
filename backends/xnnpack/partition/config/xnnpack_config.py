@@ -56,6 +56,7 @@ class XNNPartitionerConfig(PartitionerConfig):
     # tensors. Their configs set this to False, so their bf16 nodes stay on the
     # portable kernels instead of failing when the program loads.
     supports_bf16 = True
+    supports_fp32_params_for_bf16_input = False
 
     def __init__(self, **kwargs):
         super().__init__()
@@ -243,7 +244,11 @@ class XNNPartitionerConfig(PartitionerConfig):
             reference_dtype = reference_dtype or arg_val.dtype
 
             # Check for mixed dtypes
-            if arg_val.dtype != reference_dtype:
+            if arg_val.dtype != reference_dtype and not (
+                self.supports_fp32_params_for_bf16_input
+                and reference_dtype == torch.bfloat16
+                and arg_val.dtype == torch.float32
+            ):
                 # Get op name if the attribute exists, otherwise use the full node target for logging
                 op_name = (
                     node.target.__name__

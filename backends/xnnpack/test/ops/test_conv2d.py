@@ -221,23 +221,84 @@ class TestConv2d(unittest.TestCase):
     def setUp(self):
         torch._dynamo.reset()
 
-    def test_bf16_conv2d_fallback(self):
-        (
-            Tester(
-                torch.nn.Conv2d(2, 2, 3).eval().to(torch.bfloat16),
-                (torch.randn(2, 2, 7, 7, dtype=torch.bfloat16),),
-            )
-            .export()
-            .to_edge_transform_and_lower(
-                ToEdgeTransformAndLower(
-                    partitioners=[XnnpackPartitioner(enable_bf16=True)]
+    def test_bf16_conv2d(self):
+        for groups, out_channels, bias in (
+            (1, 4, True),
+            (2, 4, False),
+            (4, 4, True),
+            (4, 8, False),
+        ):
+            with self.subTest(groups=groups, out_channels=out_channels, bias=bias):
+                model = Conv2d(
+                    in_channels=4,
+                    out_channels=out_channels,
+                    groups=groups,
+                    bias=bias,
+                    dtype=torch.bfloat16,
                 )
-            )
-            .check_count({"torch.ops.higher_order.executorch_call_delegate": 0})
-            .to_executorch()
-            .serialize()
-            .run_method_and_compare_outputs(atol=0.01, rtol=0.01)
-        )
+                (
+                    Tester(model.eval(), model.get_inputs())
+                    .export()
+                    .to_edge_transform_and_lower(
+                        ToEdgeTransformAndLower([XnnpackPartitioner(enable_bf16=True)])
+                    )
+                    .check_xnnpack_node_count(
+                        {
+                            "XNNDepthwiseConv2d" if groups == 4 else "XNNConv2d": 1,
+                            "XNNConvert": 1,
+                        }
+                    )
+                    .to_executorch()
+                    .serialize()
+                    .run_method_and_compare_outputs(atol=0.01, rtol=0.01)
+                )
+
+    def test_bf16_conv2d_bias_with_non_static_linear_weights(self):
+        class ConvSharedBias(torch.nn.Conv2d):
+            def forward(self, x):
+                return super().forward(x) + self.bias
+
+        for conv in (torch.nn.Conv2d, ConvSharedBias):
+            with self.subTest(conv=conv):
+                model = conv(4, 4, 3, padding=1).eval().bfloat16()
+                (
+                    Tester(model, (torch.randn(2, 4, 4, 4).bfloat16(),))
+                    .export()
+                    .to_edge_transform_and_lower(
+                        ToEdgeTransformAndLower(
+                            [
+                                XnnpackPartitioner(
+                                    enable_bf16=True,
+                                    force_non_static_weights_for_f32_linear=True,
+                                )
+                            ]
+                        )
+                    )
+                    .check_xnnpack_node_count(
+                        {"XNNConv2d": 1, "XNNAdd": int(conv is ConvSharedBias)}
+                    )
+                    .to_executorch()
+                    .serialize()
+                    .run_method_and_compare_outputs(atol=0.01, rtol=0.01)
+                )
+
+    def test_bf16_conv2d_fallback(self):
+        for transpose, enable_bf16 in ((False, False), (True, True)):
+            with self.subTest(transpose=transpose, enable_bf16=enable_bf16):
+                model = Conv2d(transpose=transpose, dtype=torch.bfloat16)
+                (
+                    Tester(model.eval(), model.get_inputs())
+                    .export()
+                    .to_edge_transform_and_lower(
+                        ToEdgeTransformAndLower(
+                            [XnnpackPartitioner(enable_bf16=enable_bf16)]
+                        )
+                    )
+                    .check_count({"torch.ops.higher_order.executorch_call_delegate": 0})
+                    .to_executorch()
+                    .serialize()
+                    .run_method_and_compare_outputs(atol=0.01, rtol=0.01)
+                )
 
     def _test(
         self,

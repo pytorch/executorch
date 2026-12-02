@@ -392,9 +392,9 @@ class GEMMConfig(XNNPartitionerConfig):
         if (
             precision == ConfigPrecisionType.FP32
             and self.force_non_static_weights_for_f32_linear
+            and node.target != exir_ops.edge.aten.convolution.default
         ):
-            # if force_non_static_weights_for_f32_linear is enabled, then we
-            # do not partition the weight node
+            # Convolution always requires a static bias.
             return (True, gemm_deps)
 
         if len(node.all_input_nodes) > 2 and self.bias_idx is not None:
@@ -497,7 +497,6 @@ class LinearConfig(GEMMConfig):
 
 class ConvolutionConfig(GEMMConfig):
     target_name = "convolution.default"
-    supports_bf16 = False
 
     def __init__(self, **kwargs):
         super().__init__(
@@ -542,6 +541,10 @@ class ConvolutionConfig(GEMMConfig):
         weight_quant_params = QuantParams.from_weights(kernel_node, ep)
         groups = cast(int, node.args[8])
         is_transpose = node.args[6]
+
+        if is_transpose and kernel_node.meta["val"].dtype == torch.bfloat16:
+            why(node, "XNNPACK does not support bf16 transposed convolution")
+            return False
 
         # XNNPACK does not support dynamic quantization convs that are not 2D or are depthwise
         if self._detect_precision(node) == ConfigPrecisionType.DYNAMIC_QUANT and (

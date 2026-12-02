@@ -26,7 +26,7 @@ logger.setLevel(logging.WARNING)
 
 class DecomposeBatchNorm(XNNPACKPass):
     """
-    Decompose batchnorm operators into 1x1 depthwise convolution.
+    Lower inference BatchNorm to depthwise convolution or fp32 arithmetic.
     """
 
     BATCH_NORM_OPS = {
@@ -221,15 +221,48 @@ class DecomposeBatchNorm(XNNPACKPass):
                 ),
             )
 
-            # Find the getitem user nodes and replace them with the conv node.
-            # The decomp checks above enforce that the node is only used by getitem[0].
-            users = list(bn_node.users)
-            for user in users:
-                user.replace_all_uses_with(conv_node)
-                graph_module.graph.erase_node(user)
+        return conv_node
 
-            graph_module.graph.erase_node(bn_node)
-            return conv_node
+    def decompose_bf16(
+        self, node: torch.fx.Node, graph: torch.fx.Graph
+    ) -> torch.fx.Node:
+        x = node.args[0]
+        gamma, beta, running_mean, running_var = (
+            get_param_tensor(self.exported_program, arg) for arg in node.args[1:5]
+        )
+        assert running_mean is not None and running_var is not None
+        scale = torch.rsqrt(running_var.float() + node.args[-1])
+        if gamma is not None:
+            scale = scale * gamma.float()
+        constants = {"mean": running_mean.float(), "scale": scale}
+        if beta is not None:
+            constants["bias"] = beta.float()
+
+        shape = [1, -1] + [1] * (x.meta["val"].dim() - 2)
+        with graph.inserting_before(node.args[3]):
+            params = {
+                name: create_constant_placeholder(
+                    self.exported_program,
+                    graph,
+                    f"{node.name}_{name}",
+                    InputKind.CONSTANT_TENSOR,
+                    value.reshape(shape),
+                )
+                for name, value in constants.items()
+            }
+
+        aten = exir_ops.edge.aten
+        with graph.inserting_before(node):
+            value = graph.call_function(
+                aten._to_copy.default, (x,), {"dtype": torch.float32}
+            )
+            value = graph.call_function(aten.sub.Tensor, (value, params["mean"]))
+            value = graph.call_function(aten.mul.Tensor, (value, params["scale"]))
+            if beta is not None:
+                value = graph.call_function(aten.add.Tensor, (value, params["bias"]))
+            return graph.call_function(
+                aten._to_copy.default, (value,), {"dtype": torch.bfloat16}
+            )
 
     def decompose_node(
         self, node: torch.fx.Node, graph_module: torch.fx.GraphModule
@@ -255,28 +288,27 @@ class DecomposeBatchNorm(XNNPACKPass):
             f"Channel dimension must be statically known, but was {channel_count}.",
         )
 
-        # Create the convolution node.
-        conv_node = self.replace_bn_node_with_conv(node, graph_module)
+        graph = graph_module.graph
+        if input_meta.dtype == torch.bfloat16:
+            result = self.decompose_bf16(node, graph)
+        else:
+            result = self.replace_bn_node_with_conv(node, graph_module)
+            # Conv1d needs a spatial dimension for NC input.
+            if input_meta.dim() == 2:
+                with graph.inserting_before(result):
+                    x = graph.call_function(
+                        exir_ops.edge.aten.unsqueeze_copy.default, (result.args[0], 2)
+                    )
+                    result.args = (x, *result.args[1:])
+                with graph.inserting_after(result):
+                    result = graph.call_function(
+                        exir_ops.edge.aten.squeeze_copy.dim, (result, 2)
+                    )
 
-        # BatchNorm1d can be NC or NCL. Conv1d requies the L dim, so unsqueeze NC -> NCL.
-        if input_meta.dim() == 2:
-            with graph_module.graph.inserting_before(conv_node):
-                # Insert unsqueeze node before.
-                unsqueeze_node = graph_module.graph.call_function(
-                    exir_ops.edge.aten.unsqueeze_copy.default,
-                    args=(conv_node.args[0], 2),
-                )
-                conv_node.args = (unsqueeze_node, *conv_node.args[1:])
-
-            with graph_module.graph.inserting_after(conv_node):
-                # Insert squeeze node after.
-                squeeze_node = graph_module.graph.call_function(
-                    exir_ops.edge.aten.squeeze_copy.dim, args=(conv_node, 2)
-                )
-                conv_node.replace_all_uses_with(squeeze_node)
-                # This gets overwritten by replace_all_uses_with. Maybe there's
-                # a better solution?
-                squeeze_node.args = (conv_node, *squeeze_node.args[1:])
+        for getitem in list(node.users):
+            getitem.replace_all_uses_with(result)
+            graph.erase_node(getitem)
+        graph.erase_node(node)
 
     # override
     def call(self, graph_module: torch.fx.GraphModule):
