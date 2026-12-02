@@ -6,9 +6,16 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <array>
 #include <cmath>
+#include <cstring>
 #include <ostream>
+#include <vector>
 
+#ifdef ET_USE_THREADPOOL
+#include <executorch/extension/threadpool/threadpool.h>
+#include <executorch/runtime/kernel/thread_parallel_interface.h>
+#endif
 #include <executorch/kernels/test/FunctionHeaderWrapper.h> // Declares the operator
 #include <executorch/kernels/test/TestUtil.h>
 #include <executorch/kernels/test/supported_features.h>
@@ -45,6 +52,68 @@ class OpNativeLayerNormTest : public OperatorTest {
     return torch::executor::aten::native_layer_norm_outf(
         context_, input, normalized_shape, weight, bias, eps, out0, out1, out2);
   }
+
+#ifdef ET_USE_THREADPOOL
+  template <ScalarType DTYPE>
+  void test_thread_count_parity(
+      int32_t rows,
+      int32_t width,
+      bool use_weight,
+      bool use_bias) {
+    SCOPED_TRACE(
+        ::testing::Message()
+        << "rows=" << rows << " width=" << width << " weight=" << use_weight
+        << " bias=" << use_bias);
+    TensorFactory<DTYPE> tf;
+    using T = typename TensorFactory<DTYPE>::ctype;
+    std::vector<T> values(rows * width), weights(width), biases(width);
+    for (int32_t col = 0; col < width; ++col) {
+      weights[col] = (col % 11 + 1) * 0.125f;
+      biases[col] = (col % 7 - 3) * 0.25f;
+    }
+    for (int32_t row = 0; row < rows; ++row) {
+      for (int32_t col = 0; col < width; ++col) {
+        values[row * width + col] = ((row * 13 + col * 17) % 97 - 48) * 0.125f;
+      }
+    }
+    auto input = tf.make({rows, width}, values);
+    optional<Tensor> weight, bias;
+    if (use_weight) {
+      weight = tf.make({width}, weights);
+    }
+    if (use_bias) {
+      bias = tf.make({width}, biases);
+    }
+    auto run = [&](int fill) {
+      std::array<Tensor, 3> result = {
+          tf.full({rows, width}, fill),
+          tf.full({rows, 1}, fill),
+          tf.full({rows, 1}, fill)};
+      op_native_layer_norm_out(
+          input, {width}, weight, bias, 1e-5, result[0], result[1], result[2]);
+      return result;
+    };
+    auto* pool = ::executorch::extension::threadpool::get_threadpool();
+    ASSERT_TRUE(pool->_unsafe_reset_threadpool(1));
+    ASSERT_EQ(pool->get_thread_count(), 1);
+    const auto serial = run(1);
+    ASSERT_TRUE(pool->_unsafe_reset_threadpool(4));
+    ASSERT_EQ(pool->get_thread_count(), 4);
+    const auto parallel = run(2);
+    for (size_t i = 0; i < serial.size(); ++i) {
+      ASSERT_EQ(serial[i].nbytes(), parallel[i].nbytes());
+      if (serial[i].nbytes() > 0) {
+        EXPECT_EQ(
+            0,
+            std::memcmp(
+                serial[i].const_data_ptr(),
+                parallel[i].const_data_ptr(),
+                serial[i].nbytes()))
+            << "output " << i;
+      }
+    }
+  }
+#endif
 
   template <ScalarType DTYPE>
   void test_reduced_precision_large_rows() {
@@ -695,6 +764,34 @@ TEST_F(OpNativeLayerNormTest, BFloat16ManyRows) {
   EXPECT_TENSOR_EQ(out, tf.make({rows, width}, expected));
   EXPECT_TENSOR_EQ(mean, tf.make({rows, 1}, means));
   EXPECT_TENSOR_EQ(rstd, tf.make({rows, 1}, rstds));
+}
+
+TEST_F(OpNativeLayerNormTest, ThreadCountParity) {
+#ifdef ET_USE_THREADPOOL
+  ET_SKIP_IF(
+      torch::executor::testing::SupportedFeatures::get()->is_aten,
+      "ATen uses its own thread pool");
+  auto* pool = ::executorch::extension::threadpool::get_threadpool();
+  ASSERT_NE(pool, nullptr);
+  const auto previous = pool->get_thread_count();
+  test_thread_count_parity<ScalarType::Float>(0, 256, false, false);
+  test_thread_count_parity<ScalarType::Float>(4, 0, false, false);
+  test_thread_count_parity<ScalarType::Half>(257, 768, false, false);
+  test_thread_count_parity<ScalarType::BFloat16>(257, 514, true, true);
+  test_thread_count_parity<ScalarType::Float>(513, 255, true, false);
+  test_thread_count_parity<ScalarType::Double>(513, 255, false, true);
+  // One grain, then the first workload that splits at this SIMD width.
+  constexpr int32_t rows_per_grain =
+      ::executorch::extension::internal::GRAIN_SIZE / 256;
+  test_thread_count_parity<ScalarType::Float>(rows_per_grain, 256, true, true);
+  test_thread_count_parity<ScalarType::Float>(
+      rows_per_grain + 1, 256, true, true);
+  test_thread_count_parity<ScalarType::Double>(513, 769, false, true);
+  test_thread_count_parity<ScalarType::Float>(1, 65536, true, true);
+  EXPECT_TRUE(pool->_unsafe_reset_threadpool(previous));
+#else
+  ET_SKIP_IF(true, "ExecuTorch thread pool is disabled");
+#endif
 }
 
 TEST_F(OpNativeLayerNormTest, FloatLargeMeanRows) {
