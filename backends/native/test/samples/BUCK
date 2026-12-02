@@ -78,6 +78,14 @@ fbcode_target(
     visibility = ["//executorch/backends/native/test/..."],
 )
 
+fbcode_target(
+    _kind = runtime.genrule,
+    name = "scalar_tensor_op_samples",
+    out = "scalar_tensor_op_samples",
+    cmd = "MKL_CBWR=COMPATIBLE ONEDNN_MAX_CPU_ISA=AVX2 ATEN_CPU_CAPABILITY=avx2 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 $(exe :generate) --ops scalar_tensor --schemes float --memory-budget-gb 4 --out $OUT",
+    visibility = ["//executorch/backends/native/test/..."],
+)
+
 # Judges an engine's outputs against a package's golden and precise samples.
 fbcode_target(
     _kind = runtime.cxx_library,
