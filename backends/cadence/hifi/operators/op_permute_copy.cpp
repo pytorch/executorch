@@ -140,13 +140,23 @@ Tensor& permute_copy_out(
   char* const out_data = static_cast<char*>(out.mutable_data_ptr());
   const size_t element_size = out.element_size();
 
+  const bool out_is_default = executorch::runtime::is_contiguous_dim_order(
+      out.dim_order().data(), out.dim_order().size());
+
   for (size_t i = 0; i < out.numel(); ++i) {
     const size_t in_index =
         executorch::runtime::coordinateToIndexWithTrailingDimsMemo(
             in, in_coord, trailing_dims_memo);
 
+    size_t out_index = i;
+    if (!out_is_default) {
+      size_t out_coord[kTensorDimensionLimit];
+      executorch::runtime::indexToCoordinate(out, i, out_coord);
+      out_index = executorch::runtime::coordinateToIndex(out, out_coord);
+    }
+
     std::memcpy(
-        out_data + i * element_size,
+        out_data + out_index * element_size,
         in_data + in_index * element_size,
         element_size);
 

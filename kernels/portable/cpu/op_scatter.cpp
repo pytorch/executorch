@@ -54,7 +54,7 @@ void scatter_src_helper(
     size_t out_coord[kTensorDimensionLimit];
     for (const auto i : c10::irange(out.dim())) {
       if (i == dim) {
-        out_coord[i] = index_data[ix];
+        out_coord[i] = index_data[coordinateToIndex(index, ix_coord)];
       } else {
         out_coord[i] = ix_coord[i];
       }
@@ -91,7 +91,7 @@ void scatter_value_helper(
     size_t out_coord[kTensorDimensionLimit];
     for (const auto i : c10::irange(out.dim())) {
       if (i == dim) {
-        out_coord[i] = index_data[ix];
+        out_coord[i] = index_data[coordinateToIndex(index, ix_coord)];
       } else {
         out_coord[i] = ix_coord[i];
       }

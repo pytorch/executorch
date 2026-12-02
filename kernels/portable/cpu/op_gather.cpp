@@ -45,7 +45,7 @@ void gather_helper(
     size_t in_coord[kTensorDimensionLimit];
     for (const auto i : c10::irange(out.dim())) {
       if (i == dim) {
-        in_coord[i] = index_data[ix];
+        in_coord[i] = index_data[coordinateToIndex(index, ix_coord)];
       } else {
         in_coord[i] = ix_coord[i];
       }
