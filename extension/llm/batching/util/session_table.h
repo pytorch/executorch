@@ -113,6 +113,8 @@ class ET_EXPERIMENTAL SessionTable {
   std::optional<DeviceSamplingRow> device_sampling(SessionId session);
   // Whether the session samples greedily (temperature 0).
   bool greedy(SessionId session) const;
+  // The session's cache sequence, for executors that also rewind it.
+  std::optional<std::int32_t> seq_id(SessionId session) const;
 
   std::size_t size() const {
     return sessions_.size();

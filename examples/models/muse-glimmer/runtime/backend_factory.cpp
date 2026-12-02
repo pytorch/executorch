@@ -33,11 +33,11 @@ runtime::Result<MuseGlimmerBackend> create_muse_glimmer_backend(
   if (config.backend == "native") {
     // Needs a package from export/export_native.py, or a text-only one from
     // export_hf_llm.py --offgraph_cache --logits_to_keep selected. Images read
-    // the vision.ptn exported beside it.
+    // the vision.ptn exported beside it, and DFlash the draft.ptn.
     ET_CHECK_OR_RETURN_ERROR(
-        !config.use_dflash && config.dflash_n_draft == 0,
-        NotSupported,
-        "Muse Glimmer native: DFlash is unsupported");
+        config.use_dflash || config.dflash_n_draft == 0,
+        InvalidArgument,
+        "Muse Glimmer native: dflash_n_draft requires DFlash");
     ET_CHECK_OR_RETURN_ERROR(
         (config.native_device == "cpu" || config.native_device == "gpu") &&
             (config.native_kv_dtype == "fp32" ||
@@ -56,6 +56,7 @@ runtime::Result<MuseGlimmerBackend> create_muse_glimmer_backend(
         .fp16_kv = config.native_kv_dtype == "fp16",
         .max_sessions = config.max_sessions,
         .max_session_tokens = config.max_session_tokens,
+        .dflash_n_draft = config.dflash_n_draft,
         .max_vision_patches = config.max_vision_patches,
         .image_limits = config.image_limits,
         .bos_id = config.bos_id};
@@ -63,6 +64,9 @@ runtime::Result<MuseGlimmerBackend> create_muse_glimmer_backend(
     const std::string directory = slash == std::string::npos
         ? std::string(".")
         : config.model_path.substr(0, slash);
+    if (config.use_dflash) {
+      native.draft_path = directory + "/draft.ptn";
+    }
     if (std::ifstream(directory + "/vision.ptn").good()) {
       native.vision_path = directory + "/vision.ptn";
     }

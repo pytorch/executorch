@@ -173,6 +173,12 @@ bool SessionTable::greedy(SessionId session) const {
   return it != sessions_.end() && !(it->second.params.temperature > 0.0f);
 }
 
+std::optional<std::int32_t> SessionTable::seq_id(SessionId session) const {
+  const auto it = sessions_.find(session);
+  return it == sessions_.end() ? std::nullopt
+                               : std::optional<std::int32_t>(it->second.seq_id);
+}
+
 Result<PackedStep> SessionTable::pack(const BatchInput& batch) {
   PackedStep step;
   const std::size_t total = batch.size();
