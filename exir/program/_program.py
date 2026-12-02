@@ -656,7 +656,9 @@ def _get_aten_to_edge_passes(config: EdgeCompileConfig):
 def _to_edge(ep, config: EdgeCompileConfig) -> "ExirExportedProgram":
     if config._check_ir_validity:
         try:
-            EXIRATenDialectVerifier()(ep.exported_program.graph_module)
+            EXIRATenDialectVerifier(edge_compile_config=config)(
+                ep.exported_program.graph_module
+            )
         except ExportError:
             logging.info(
                 "If a particular operator failed core ATen IR check, please consider adding it to the exception list. "

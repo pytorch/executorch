@@ -44,7 +44,10 @@ class EdgeCompileConfig:
     # Note: only use this for core ATen ops that are missing decompositions. This is temporary,
     # enabling verification on the rest of the program until decomposition coverage is improved.
     _core_aten_ops_exception_list: List[torch._ops.OpOverload] = field(
-        default_factory=list
+        default_factory=lambda: [
+            torch.ops.aten.cummax.default,
+            torch.ops.aten.cummin.default,
+        ]
     )
     # Allow ops to be preserved in the graph, i.e., prevent them from being decomposed.
     # These may be core or non-core ATen ops; custom ops should not be here.
