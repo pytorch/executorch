@@ -7,6 +7,7 @@ fbcode_target(
     _kind = runtime.cxx_library,
     name = "cuda_dflash_executor",
     srcs = [
+        "backend_factory.cpp",
         "cuda_dflash_executor.cpp",
         "model_embeddings.cpp",
     ],
@@ -16,6 +17,7 @@ fbcode_target(
         "cuda_dflash_executor.h",
         "model_embeddings.h",
     ],
+    preprocessor_flags = ["-DEXECUTORCH_BUILD_CUDA"],
     visibility = ["PUBLIC"],
     deps = [
         "//executorch/extension/cuda:caller_stream",

@@ -64,7 +64,7 @@ struct GgmlLoadPlan {
   std::optional<std::vector<float>> row_scales;
   bool narrow = false;
   // Weight-only quantized weights dequantized to F32, with activation
-  // quantization off (allow_activation_quant_for_weight_only).
+  // quantization off (dequantize_weight_only_for_testing).
   bool dequant = false;
   const std::vector<float>* scales = nullptr;
   std::string transforms;
@@ -104,32 +104,79 @@ void scale_slices(void* data, size_t count, const std::vector<float>& scales) {
   }
 }
 
-// An attention mask written as a comparison between a per-key index and
-// per-query positions, both small integer functions of the graph inputs (the
-// causal mask of a static KV cache, for instance), attends only keys below a
-// host-computable extent: past it every query is masked. Attention, and the
-// mask, can then cover just that key prefix exactly. Extents round up to a
-// bucket so replays keep reusing one graph while the prefix grows.
+// An attention mask written as comparisons between a per-key index and
+// per-query positions, both small integer functions of the graph inputs, and
+// anded together as a product of bools (the causal or sliding-window mask of a
+// static KV cache, for instance), attends only a host-computable range of
+// keys: outside it every query is masked. The mask can then be computed over
+// just the key prefix that ends the range, and attention can cover just the
+// range. Ranges round out to a bucket so replays keep reusing one graph while
+// the range moves.
 constexpr int64_t kKeyExtentBucket = 256;
 
-struct MaskExtent {
+struct KeyCompare {
   std::string compare; // le or lt
   bool key_lhs = true;
   ValueId key_operand = kInvalid;
   ValueId query_operand = kInvalid;
+};
+
+// Masks that share values, which are computed over one key prefix: the
+// largest that any of the masks attends.
+struct MaskExtent {
   int64_t keys = 0;
-  // The SDPA mask, then each value up to and including the compare output.
+  // Each SDPA mask, and the comparisons it ands together.
+  std::vector<std::pair<ValueId, std::vector<KeyCompare>>> masks;
+  // The masks and every value they are computed from over the key axis.
   std::vector<ValueId> chain;
 };
 
-// The bucketed prefix of keys that some query attends.
-int64_t attended_key_extent(
-    const MaskExtent& mask,
+// Per mask group, the key prefix its values are computed over, then the rows
+// an off-graph KV cache step reads if the method has one; per SDPA mask, the
+// bucketed start of the keys some query attends, where past the first bucket.
+struct KeyRanges {
+  std::vector<int64_t> extents;
+  std::unordered_map<ValueId, int64_t> starts;
+
+  bool operator==(const KeyRanges&) const = default;
+};
+
+// A one-element product operand cast from compare(x, c), with x an integer
+// the host computes from the call's inputs, such as a position flag: the
+// graph for a call where it is 1 skips the product.
+struct HostFlag {
+  ValueId operand = kInvalid;
+  ValueId compared = kInvalid;
+  std::string compare; // eq, ne, lt, le, gt or ge
+  int64_t other = 0;
+};
+
+// What a call's graph depends on besides input shapes: the attention key
+// ranges and, per host flag, 1 where the host computed it to be 1, else -1.
+struct HostKey {
+  KeyRanges key_ranges;
+  std::vector<int64_t> flags;
+
+  bool operator==(const HostKey&) const = default;
+};
+
+struct KeyRange {
+  int64_t start = 0;
+  int64_t end = 0;
+};
+
+// The bucketed range of keys that some query attends. A key index in
+// ascending order is searched in log time; any other is scanned.
+KeyRange attended_keys(
+    const KeyCompare& mask,
+    int64_t keys,
     const HostInts& key_index,
-    const HostInts& query) {
-  if (key_index.data.size() != static_cast<size_t>(mask.keys) ||
+    const HostInts& query,
+    bool ascending) {
+  if (key_index.data.empty() ||
+      key_index.data.size() != static_cast<size_t>(keys) ||
       query.data.empty()) {
-    return mask.keys;
+    return {0, keys};
   }
   // Key j is attended by some query iff compare(key[j], query) holds for
   // the extreme query value; compare(query, key) is the mirrored
@@ -142,16 +189,40 @@ int64_t attended_key_extent(
     }
     return mask.key_lhs ? key < hi : key > lo;
   };
+  int64_t first = 0;
   int64_t last = -1;
-  for (int64_t j = mask.keys - 1; j >= 0 && last < 0; --j) {
-    if (attended(key_index.data[static_cast<size_t>(j)])) {
-      last = j;
+  if (ascending) {
+    // Attended keys are a prefix of the index when it is the compare's left
+    // operand, and a suffix otherwise.
+    const std::vector<int64_t>& index = key_index.data;
+    if (mask.key_lhs) {
+      last = std::ranges::partition_point(index, attended) - index.begin() - 1;
+    } else if (attended(index.back())) {
+      last = keys - 1;
+      first = std::ranges::partition_point(
+                  index, [&](int64_t key) { return !attended(key); }) -
+          index.begin();
+    }
+  } else {
+    for (int64_t j = keys - 1; j >= 0 && last < 0; --j) {
+      if (attended(key_index.data[static_cast<size_t>(j)])) {
+        last = j;
+      }
+    }
+    while (first < last &&
+           !attended(key_index.data[static_cast<size_t>(first)])) {
+      ++first;
     }
   }
   const int64_t needed = std::max<int64_t>(last + 1, 1);
-  return std::min(
-      mask.keys,
-      (needed + kKeyExtentBucket - 1) / kKeyExtentBucket * kKeyExtentBucket);
+  // Starts round down from the key before the first attended one, so a
+  // sliding window of whole buckets moves its start on the step its end moves.
+  return {
+      std::max<int64_t>(first - 1, 0) / kKeyExtentBucket * kKeyExtentBucket,
+      std::min(
+          keys,
+          (needed + kKeyExtentBucket - 1) / kKeyExtentBucket *
+              kKeyExtentBucket)};
 }
 
 // Storage of the mutable buffers or constants one compile introduced to its
@@ -185,6 +256,7 @@ class GgmlExecutable final : public EngineExecutable {
     index_rope_frequencies();
     index_mask_extents();
     index_offgraph_attention();
+    index_host_flags();
     fold_constants(materialized_constant_bytes);
     if (heap_copied_constant_bytes != nullptr) {
       *heap_copied_constant_bytes += heap_copied_constant_bytes_;
@@ -192,7 +264,7 @@ class GgmlExecutable final : public EngineExecutable {
     // Rejects unsupported ops and shapes at compile time, and sizes the
     // context's compute buffers for the largest inputs and key extents.
     worst_case_ =
-        std::make_shared<const GraphInstance>(build_graph(full_key_extents()));
+        std::make_shared<const GraphInstance>(build_graph(full_host_key()));
     state_.reserved.push_back(worst_case_);
     check_host_integers_boundable(*worst_case_);
     reserve(*worst_case_);
@@ -292,7 +364,7 @@ class GgmlExecutable final : public EngineExecutable {
         bind_offgraph(offgraph_step_->rows);
       }
       if (options_.max_cached_graphs == 0) {
-        GraphInstance instance = build_graph(evaluate_key_extents());
+        GraphInstance instance = build_graph(evaluate_host_key());
         check_host_integers(instance);
         grow_scheduler(scheduler_size(instance));
         step = prepare_offgraph(instance);
@@ -350,19 +422,19 @@ class GgmlExecutable final : public EngineExecutable {
  private:
   struct CachedGraph {
     std::vector<std::vector<int64_t>> input_sizes;
-    // Attention key extents follow input values (positions), so they are
-    // part of the key along with the input shapes.
-    std::vector<int64_t> key_extents;
+    // Attention key ranges and host flags follow input values (positions), so
+    // they are part of the key along with the input shapes.
+    HostKey host_key;
     GraphInstance instance;
   };
 
-  // Lowering depends on input shapes, constants and the attention key extents
-  // computed from input values, so a graph built for the same key replays
-  // with fresh input bytes. The most recently used graph is last.
+  // Lowering depends on input shapes, constants and the attention key ranges
+  // and host flags computed from input values, so a graph built for the same
+  // key replays with fresh input bytes. The most recently used graph is last.
   CachedGraph& cached_graph() {
-    std::vector<int64_t> key_extents = evaluate_key_extents();
-    const auto same_key = [this, &key_extents](const CachedGraph& cached) {
-      if (cached.key_extents != key_extents) {
+    HostKey host_key = evaluate_host_key();
+    const auto same_key = [this, &host_key](const CachedGraph& cached) {
+      if (cached.host_key != host_key) {
         return false;
       }
       for (size_t i = 0; i < inputs_.size(); ++i) {
@@ -385,11 +457,10 @@ class GgmlExecutable final : public EngineExecutable {
       }
       cached_graphs_.erase(cached_graphs_.begin());
     }
-    GraphInstance instance = build_graph(key_extents);
+    GraphInstance instance = build_graph(host_key);
     check_host_integers(instance);
     grow_scheduler(scheduler_size(instance));
-    CachedGraph cached{
-        .key_extents = key_extents, .instance = std::move(instance)};
+    CachedGraph cached{.host_key = host_key, .instance = std::move(instance)};
     for (const InputSlot& input : inputs_) {
       cached.input_sizes.push_back(input.sizes);
     }
@@ -409,10 +480,7 @@ class GgmlExecutable final : public EngineExecutable {
     }
     for (Upload& upload : instance.uploads) {
       if (upload.input) {
-        const InputSlot& input = inputs_.at(*upload.input);
-        upload.bytes = input.meta.dtype == ScalarType::Long
-            ? narrow_to_int32(input.bytes)
-            : input.bytes;
+        upload.bytes = inputs_.at(*upload.input).upload_bytes();
       }
     }
   }
@@ -461,10 +529,12 @@ class GgmlExecutable final : public EngineExecutable {
   }
 
   // Returns a graph to its state as built, for a scheduler that may have
-  // split and allocated others since: sources as built, and no tensor
+  // split and allocated others since: nodes in their order and sources as
+  // built, and no tensor
   // pointing into compute buffers that may since have been freed, whose
   // earlier layout ggml's allocator would otherwise keep for it.
   static void restore_built_state(const GraphInstance& instance) {
+    std::ranges::copy(instance.nodes, ggml_graph_nodes(instance.graph));
     for (int i = 0; i < ggml_graph_n_nodes(instance.graph); ++i) {
       std::ranges::copy(
           instance.sources.at(static_cast<size_t>(i)),
@@ -912,12 +982,26 @@ class GgmlExecutable final : public EngineExecutable {
     if (custom && !explicit_mask) {
       key_counts.push_back(1);
     }
+    // Up to 2 query counts x 2 key counts x 2 mask types x 9 tensors.
     const ggml_init_params params{
-        .mem_size = 24 * ggml_tensor_overhead(),
+        .mem_size = 72 * ggml_tensor_overhead(),
         .mem_buffer = nullptr,
         .no_alloc = true,
     };
     const ggml_context_ptr ctx(ggml_init(params));
+    if (options_.flash_attention == GgmlFlashAttention::Off) {
+      return gpu_runs_f16_attention_without_flash(
+          ctx.get(),
+          q,
+          k,
+          v,
+          heads,
+          tokens,
+          key_counts,
+          masked,
+          mask_heads,
+          mask_batch);
+    }
     for (const int64_t rows : {int64_t{1}, q[tokens]}) {
       for (const int64_t keys : key_counts) {
         ggml_tensor* attention = ggml_flash_attn_ext(
@@ -942,6 +1026,56 @@ class GgmlExecutable final : public EngineExecutable {
         ggml_prec_set_acc(attention, GGML_PREC_F32);
         if (!ggml_backend_dev_supports_op(gpu_device_, attention)) {
           return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  // The reference GGUF runtime's attention without flash attention over F16
+  // keys and values: K^T Q, the masked soft_max (an F32 mask, or F16 for a
+  // bool one), then the transposed V copy times the probabilities.
+  bool gpu_runs_f16_attention_without_flash(
+      ggml_context* ctx,
+      const std::vector<int64_t>& q,
+      const std::vector<int64_t>& k,
+      const std::vector<int64_t>& v,
+      size_t heads,
+      size_t tokens,
+      const std::vector<int64_t>& key_counts,
+      bool masked,
+      int64_t mask_heads,
+      int64_t mask_batch) const {
+    for (const int64_t rows : {int64_t{1}, q[tokens]}) {
+      for (const int64_t keys : key_counts) {
+        for (const ggml_type mask_type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+          ggml_tensor* kq = ggml_mul_mat(
+              ctx,
+              ggml_new_tensor_4d(
+                  ctx, GGML_TYPE_F16, k[3], keys, k[heads], k[0]),
+              ggml_new_tensor_4d(
+                  ctx, GGML_TYPE_F32, q[3], rows, q[heads], q[0]));
+          ggml_prec_set_acc(kq, GGML_PREC_BF16);
+          ggml_tensor* probabilities = ggml_soft_max_ext(
+              ctx,
+              kq,
+              masked ? ggml_new_tensor_4d(
+                           ctx, mask_type, keys, rows, mask_heads, mask_batch)
+                     : nullptr,
+              1.0f,
+              0.0f);
+          ggml_tensor* values = ggml_cont(
+              ctx,
+              ggml_transpose(
+                  ctx,
+                  ggml_new_tensor_4d(
+                      ctx, GGML_TYPE_F16, v[3], keys, v[heads], v[0])));
+          ggml_tensor* attention = ggml_mul_mat(ctx, values, probabilities);
+          for (ggml_tensor* t : {kq, probabilities, values, attention}) {
+            if (!ggml_backend_dev_supports_op(gpu_device_, t)) {
+              return false;
+            }
+          }
         }
       }
     }
@@ -983,12 +1117,13 @@ class GgmlExecutable final : public EngineExecutable {
             "'");
       }
       if (op == "aten.linear.default" &&
-          !options_.allow_activation_quant_for_weight_only &&
+          options_.dequantize_weight_only_for_testing &&
           !dequantizes_to_f32(id) && !has_dequantized_input(node)) {
         throw std::runtime_error(
             "ggml: weight-only quantized linear '" + node.name +
             "' shares its weight with a linear that quantizes its own "
-            "activations, so it needs allow_activation_quant_for_weight_only");
+            "activations, so it cannot run with "
+            "dequantize_weight_only_for_testing");
       }
     }
   }
@@ -998,7 +1133,7 @@ class GgmlExecutable final : public EngineExecutable {
   // own activations. Embeddings gather rows exactly from either form.
   bool dequantizes_to_f32(ValueId id) const {
     const TensorMeta& meta = method_.graph.value(id).tensor_meta();
-    if (options_.allow_activation_quant_for_weight_only ||
+    if (!options_.dequantize_weight_only_for_testing ||
         (packed_quant(meta) == nullptr && affine_quant(meta) == nullptr)) {
       return false;
     }
@@ -2023,7 +2158,13 @@ class GgmlExecutable final : public EngineExecutable {
     }
   }
 
+  // Rope frequency factors are uploaded once, one tensor per distinct table:
+  // layers often hold equal inv_freq constants. ggml-cpu reads a factor for
+  // every pair of a rotated row, rotated or not, so a table for a partial
+  // rope is padded with unit factors to half its rows' length.
   void index_rope_frequencies() {
+    std::map<std::vector<uint8_t>, std::vector<ValueId>> tables;
+    std::unordered_map<ValueId, int64_t> row_pairs;
     for (const NodeId id : method_.graph.schedule) {
       const Node& node = method_.graph.node(id);
       if (!node.is_call() || op_key(node.target) != "native.rope.default") {
@@ -2034,7 +2175,14 @@ class GgmlExecutable final : public EngineExecutable {
         throw std::runtime_error("ggml: rope inv_freq must be a tensor");
       }
       const ValueId inv_freq = arg.as_tensor().id;
-      if (rope_freq_factors_.contains(inv_freq)) {
+      const std::vector<int64_t>& rows =
+          method_.graph.value(require_arg(node, "input", 0).arg.as_tensor().id)
+              .tensor_meta()
+              .sizes;
+      const int64_t pairs = rows.empty() ? 0 : rows.back() / 2;
+      const auto [entry, inserted] = row_pairs.emplace(inv_freq, pairs);
+      if (!inserted) {
+        entry->second = std::max(entry->second, pairs);
         continue;
       }
       const auto binding = std::ranges::find_if(
@@ -2060,8 +2208,52 @@ class GgmlExecutable final : public EngineExecutable {
       });
       std::vector<uint8_t> raw(factors.size() * sizeof(float));
       std::memcpy(raw.data(), factors.data(), raw.size());
-      rope_freq_factors_.emplace(inv_freq, std::move(raw));
+      tables[std::move(raw)].push_back(inv_freq);
     }
+    if (tables.empty()) {
+      return;
+    }
+    ggml_init_params params{
+        .mem_size = ggml_tensor_overhead() * tables.size(),
+        .mem_buffer = nullptr,
+        .no_alloc = true,
+    };
+    rope_context_.reset(ggml_init(params));
+    if (!rope_context_) {
+      throw std::runtime_error("ggml: failed to create rope factor context");
+    }
+    std::vector<std::vector<float>> padded;
+    for (const auto& [raw, users] : tables) {
+      int64_t length = static_cast<int64_t>(raw.size() / sizeof(float));
+      for (const ValueId inv_freq : users) {
+        // cppcheck-suppress useStlAlgorithm
+        length = std::max(length, row_pairs.at(inv_freq));
+      }
+      std::vector<float> values(length, 1.0f);
+      std::memcpy(values.data(), raw.data(), raw.size());
+      padded.push_back(std::move(values));
+      ggml_tensor* tensor =
+          ggml_new_tensor_1d(rope_context_.get(), GGML_TYPE_F32, length);
+      for (const ValueId inv_freq : users) {
+        rope_factors_.emplace(inv_freq, tensor);
+      }
+    }
+    rope_buffer_.reset(
+        ggml_backend_alloc_ctx_tensors(rope_context_.get(), primary_backend_));
+    if (!rope_buffer_) {
+      throw std::runtime_error("ggml: failed to allocate rope factors");
+    }
+    size_t table = 0;
+    for (const auto& [raw, users] : tables) {
+      const std::vector<float>& values = padded[table++];
+      ggml_backend_tensor_set(
+          rope_factors_.at(users.front()),
+          values.data(),
+          0,
+          values.size() * sizeof(float));
+    }
+    ggml_backend_buffer_set_usage(
+        rope_buffer_.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
   }
 
   static void
@@ -2108,8 +2300,10 @@ class GgmlExecutable final : public EngineExecutable {
 
   GraphBuilder graph_builder(
       std::unordered_map<ValueId, int64_t> truncated,
+      std::unordered_map<ValueId, int64_t> key_starts = {},
+      std::unordered_map<ValueId, int64_t> flags = {},
       const OffGraphCacheBinding* offgraph_cache = nullptr);
-  GraphInstance build_graph(const std::vector<int64_t>& key_extents);
+  GraphInstance build_graph(const HostKey& host_key);
 
   static std::optional<int64_t> static_dim(const TensorMeta& meta, size_t i) {
     if (i >= meta.sizes.size() ||
@@ -2120,116 +2314,137 @@ class GgmlExecutable final : public EngineExecutable {
     return meta.sizes[i];
   }
 
-  // Matches mask = wrappers(compare(key_index, query)) with key_index varying
-  // only along the last (key) axis and query constant along it. Every value
-  // in the chain must feed nothing but the next wrapper, or SDPA masks.
-  std::optional<MaskExtent> match_mask_extent(ValueId mask_id, int64_t keys)
-      const {
+  // Matches mask = wrappers(compare(key_index, query)), or a product of such
+  // boolean masks, with key_index varying only along the last (key) axis and
+  // query constant along it. Appends the comparisons the mask ands together
+  // to `compares`, and the values computed over the key axis to out.chain.
+  bool match_mask_extent(
+      ValueId id,
+      MaskExtent& out,
+      std::vector<KeyCompare>& compares,
+      size_t depth = 0) const {
     const Graph& graph = method_.graph;
+    const Value& value = graph.value(id);
     // A boolean mask, where true means attend; additive masks never match.
-    if (!graph.value(mask_id).is_tensor() ||
-        graph.value(mask_id).tensor_meta().dtype != ScalarType::Bool) {
-      return std::nullopt;
+    if (depth >= 16 || !value.is_tensor() ||
+        value.tensor_meta().dtype != ScalarType::Bool ||
+        static_dim(value.tensor_meta(), value.tensor_meta().ndim() - 1) !=
+            out.keys ||
+        std::ranges::find(graph.output_ids, id) != graph.output_ids.end()) {
+      return false;
     }
-    MaskExtent out;
-    out.keys = keys;
-    ValueId id = mask_id;
-    for (size_t depth = 0; depth < 16; ++depth) {
-      const Value& value = graph.value(id);
-      if (!value.is_tensor() ||
-          static_dim(value.tensor_meta(), value.tensor_meta().ndim() - 1) !=
-              keys ||
-          std::ranges::find(graph.output_ids, id) != graph.output_ids.end()) {
-        return std::nullopt;
-      }
+    if (std::ranges::find(out.chain, id) == out.chain.end()) {
       out.chain.push_back(id);
-      const NodeId producer = value.producer_id;
-      if (!valid(producer) || !graph.node(producer).is_call()) {
-        return std::nullopt;
+    }
+    const NodeId producer = value.producer_id;
+    if (!valid(producer) || !graph.node(producer).is_call()) {
+      return false;
+    }
+    const Node& node = graph.node(producer);
+    const std::string op = op_key(node.target);
+    const NamedArgument* self = find_arg(node, "self", 0);
+    if (self == nullptr || self->arg.kind() != ArgKind::Tensor) {
+      return false;
+    }
+    const NamedArgument* other = find_arg(node, "other", 1);
+    const bool other_tensor =
+        other != nullptr && other->arg.kind() == ArgKind::Tensor;
+    if (op == "aten.le.Tensor" || op == "aten.lt.Tensor") {
+      if (!other_tensor) {
+        return false;
       }
-      const Node& node = graph.node(producer);
-      const std::string op = op_key(node.target);
-      const NamedArgument* self = find_arg(node, "self", 0);
-      if (self == nullptr || self->arg.kind() != ArgKind::Tensor) {
-        return std::nullopt;
-      }
-      if (op == "aten.le.Tensor" || op == "aten.lt.Tensor") {
-        const NamedArgument* other = find_arg(node, "other", 1);
-        if (other == nullptr || other->arg.kind() != ArgKind::Tensor) {
-          return std::nullopt;
-        }
-        const auto is_key = [&](ValueId operand) {
-          const TensorMeta& meta = graph.value(operand).tensor_meta();
-          for (size_t i = 0; i + 1 < meta.ndim(); ++i) {
-            if (static_dim(meta, i) != 1) {
-              return false;
-            }
+      const auto is_key = [&](ValueId operand) {
+        const TensorMeta& meta = graph.value(operand).tensor_meta();
+        for (size_t i = 0; i + 1 < meta.ndim(); ++i) {
+          if (static_dim(meta, i) != 1) {
+            return false;
           }
-          return meta.ndim() > 0 && static_dim(meta, meta.ndim() - 1) == keys;
-        };
-        const auto is_query = [&](ValueId operand) {
-          const TensorMeta& meta = graph.value(operand).tensor_meta();
-          return meta.ndim() > 0 && static_dim(meta, meta.ndim() - 1) == 1;
-        };
-        const ValueId a = self->arg.as_tensor().id;
-        const ValueId b = other->arg.as_tensor().id;
-        out.compare = op.substr(5, 2);
-        if (is_key(a) && is_query(b)) {
-          out.key_operand = a;
-          out.query_operand = b;
-        } else if (is_key(b) && is_query(a)) {
-          out.key_lhs = false;
-          out.key_operand = b;
-          out.query_operand = a;
-        } else {
-          return std::nullopt;
         }
-        break;
+        return meta.ndim() > 0 && static_dim(meta, meta.ndim() - 1) == out.keys;
+      };
+      const auto is_query = [&](ValueId operand) {
+        const TensorMeta& meta = graph.value(operand).tensor_meta();
+        return meta.ndim() > 0 && static_dim(meta, meta.ndim() - 1) == 1;
+      };
+      const ValueId a = self->arg.as_tensor().id;
+      const ValueId b = other->arg.as_tensor().id;
+      KeyCompare compare{.compare = op.substr(5, 2)};
+      if (is_key(a) && is_query(b)) {
+        compare.key_operand = a;
+        compare.query_operand = b;
+      } else if (is_key(b) && is_query(a)) {
+        compare.key_lhs = false;
+        compare.key_operand = b;
+        compare.query_operand = a;
+      } else {
+        return false;
       }
-      if (op == "aten.expand.default" || op == "aten.expand_copy.default") {
-        // The target size of the key axis is rewritten with the extent.
-        const NamedArgument* size = find_arg(node, "size", 1);
-        if (size == nullptr || size->arg.kind() != ArgKind::IntList) {
-          return std::nullopt;
-        }
-        const IntListArg& list = size->arg.as_int_list();
-        if (list.values.empty() ||
-            (!list.ids.empty() && valid(list.ids.back())) ||
-            (list.values.back() != -1 && list.values.back() != keys)) {
-          return std::nullopt;
-        }
-      } else if (
-          op != "aten.unsqueeze.default" &&
-          op != "aten.unsqueeze_copy.default" && op != "aten.alias.default" &&
-          op != "aten.clone.default") {
-        return std::nullopt;
+      compares.push_back(std::move(compare));
+      return true;
+    }
+    if (op == "aten.mul.Tensor") {
+      // A product of bools is their logical and.
+      return other_tensor &&
+          match_mask_extent(
+                 self->arg.as_tensor().id, out, compares, depth + 1) &&
+          match_mask_extent(
+                 other->arg.as_tensor().id, out, compares, depth + 1);
+    }
+    if (op == "aten.expand.default" || op == "aten.expand_copy.default") {
+      // The target size of the key axis is rewritten with the extent.
+      const NamedArgument* size = find_arg(node, "size", 1);
+      if (size == nullptr || size->arg.kind() != ArgKind::IntList) {
+        return false;
       }
-      id = self->arg.as_tensor().id;
+      const IntListArg& list = size->arg.as_int_list();
+      if (list.values.empty() ||
+          (!list.ids.empty() && valid(list.ids.back())) ||
+          (list.values.back() != -1 && list.values.back() != out.keys)) {
+        return false;
+      }
+    } else if (
+        op != "aten.unsqueeze.default" && op != "aten.unsqueeze_copy.default" &&
+        op != "aten.alias.default" && op != "aten.clone.default") {
+      return false;
     }
-    if (out.compare.empty()) {
-      return std::nullopt;
-    }
-    for (size_t i = 0; i < out.chain.size(); ++i) {
-      for (const NodeId consumer : graph.value(out.chain[i]).consumer_ids) {
+    return match_mask_extent(
+        self->arg.as_tensor().id, out, compares, depth + 1);
+  }
+
+  // Every value in the chain feeds nothing but the producer of another one,
+  // or SDPA masks over the same keys.
+  bool feeds_only_masks(const MaskExtent& extent) const {
+    const Graph& graph = method_.graph;
+    for (const ValueId id : extent.chain) {
+      for (const NodeId consumer : graph.value(id).consumer_ids) {
         const Node& node = graph.node(consumer);
-        const bool next_wrapper =
-            i > 0 && graph.value(out.chain[i - 1]).producer_id == consumer;
+        const bool in_chain =
+            std::ranges::any_of(output_ids(node), [&](ValueId output) {
+              return std::ranges::find(extent.chain, output) !=
+                  extent.chain.end();
+            });
         const NamedArgument* mask = find_arg(node, "attn_mask", 3);
-        const bool sdpa_mask = i == 0 && node.is_call() &&
+        const NamedArgument* key = find_arg(node, "key", 1);
+        const bool sdpa_mask = node.is_call() &&
             op_key(node.target) ==
                 "aten.scaled_dot_product_attention.default" &&
             mask != nullptr && mask->arg.kind() == ArgKind::Tensor &&
-            mask->arg.as_tensor().id == out.chain[i];
-        if (!next_wrapper && !sdpa_mask) {
-          return std::nullopt;
+            mask->arg.as_tensor().id == id && key != nullptr &&
+            key->arg.kind() == ArgKind::Tensor &&
+            static_dim(graph.value(key->arg.as_tensor().id).tensor_meta(), 2) ==
+                extent.keys;
+        if (!in_chain && !sdpa_mask) {
+          return false;
         }
       }
     }
-    return out;
+    return true;
   }
 
   void index_mask_extents() {
-    std::unordered_map<ValueId, std::optional<MaskExtent>> by_mask;
+    // Masks in schedule order, with the keys every attention reading them
+    // covers.
+    std::vector<std::pair<ValueId, std::optional<int64_t>>> masks;
     for (const NodeId id : method_.graph.schedule) {
       const Node& node = method_.graph.node(id);
       if (!node.is_call() ||
@@ -2245,65 +2460,259 @@ class GgmlExecutable final : public EngineExecutable {
       }
       const TensorMeta& key_meta =
           method_.graph.value(key->arg.as_tensor().id).tensor_meta();
-      const std::optional<int64_t> keys = static_dim(key_meta, 2);
+      const std::optional<int64_t> keys =
+          key_meta.ndim() == 4 ? static_dim(key_meta, 2) : std::nullopt;
       const ValueId mask_id = mask->arg.as_tensor().id;
-      auto [it, inserted] = by_mask.try_emplace(mask_id);
-      if (inserted) {
-        if (key_meta.ndim() == 4 && keys) {
-          it->second = match_mask_extent(mask_id, *keys);
-        }
-      } else if (it->second && it->second->keys != keys) {
-        // Every attention reading this mask must cover the same keys.
-        it->second.reset();
+      const auto found = std::ranges::find(
+          masks, mask_id, &std::pair<ValueId, std::optional<int64_t>>::first);
+      if (found == masks.end()) {
+        masks.emplace_back(mask_id, keys);
+      } else if (found->second != keys) {
+        found->second.reset();
       }
     }
-    for (auto& [mask_id, extent] : by_mask) {
-      if (extent) {
-        mask_extents_.push_back(std::move(*extent));
+    // Masks that share a value are computed over one prefix.
+    std::vector<std::optional<MaskExtent>> groups;
+    for (const auto& [mask_id, keys] : masks) {
+      if (!keys) {
+        continue;
+      }
+      MaskExtent extent;
+      extent.keys = *keys;
+      std::vector<KeyCompare> compares;
+      if (!match_mask_extent(mask_id, extent, compares)) {
+        continue;
+      }
+      extent.masks.emplace_back(mask_id, std::move(compares));
+      // Every chain value ends in its group's keys, so groups that share a
+      // value agree on them.
+      for (std::optional<MaskExtent>& group : groups) {
+        if (!group || std::ranges::none_of(group->chain, [&](ValueId id) {
+              return std::ranges::find(extent.chain, id) != extent.chain.end();
+            })) {
+          continue;
+        }
+        for (auto& mask : group->masks) {
+          extent.masks.push_back(std::move(mask));
+        }
+        for (const ValueId id : group->chain) {
+          if (std::ranges::find(extent.chain, id) == extent.chain.end()) {
+            extent.chain.push_back(id);
+          }
+        }
+        group.reset();
+      }
+      groups.emplace_back(std::move(extent));
+    }
+    for (std::optional<MaskExtent>& group : groups) {
+      if (group && feeds_only_masks(*group)) {
+        mask_extents_.push_back(std::move(*group));
       }
     }
   }
 
-  std::vector<int64_t> full_key_extents() const {
-    std::vector<int64_t> out(mask_extents_.size());
-    std::ranges::transform(mask_extents_, out.begin(), &MaskExtent::keys);
+  KeyRanges full_key_ranges() const {
+    KeyRanges out;
+    out.extents.resize(mask_extents_.size());
+    std::ranges::transform(
+        mask_extents_, out.extents.begin(), &MaskExtent::keys);
     if (valid(offgraph_position_)) {
-      out.push_back(offgraph_storage_->rows);
+      out.extents.push_back(offgraph_storage_->rows);
     }
     return out;
   }
 
+  // The full key ranges, and every host flag unknown.
+  HostKey full_host_key() const {
+    return {
+        .key_ranges = full_key_ranges(),
+        .flags = std::vector<int64_t>(host_flags_.size(), -1)};
+  }
+
+  HostKey evaluate_host_key() {
+    HostKey out{.key_ranges = evaluate_key_ranges()};
+    if (host_flags_.empty()) {
+      return out;
+    }
+    HostIntEvaluator host = host_evaluator();
+    for (const HostFlag& flag : host_flags_) {
+      const HostInts* x = host.tensor(flag.compared);
+      if (x == nullptr || x->data.size() != 1) {
+        out.flags.push_back(-1);
+        continue;
+      }
+      const int64_t a = x->data.front();
+      const int64_t b = flag.other;
+      const std::string& op = flag.compare;
+      const bool truth = op == "eq" ? a == b
+          : op == "ne"              ? a != b
+          : op == "lt"              ? a < b
+          : op == "le"              ? a <= b
+          : op == "gt"              ? a > b
+                                    : a >= b;
+      // Only a flag of 1 specializes the product, so 0 shares the graph of a
+      // flag the host cannot compute.
+      out.flags.push_back(truth ? 1 : -1);
+    }
+    return out;
+  }
+
+  // Products with a one-element operand whose value follows from comparing
+  // an integer the host computes, such as a recurrent state's reset flag.
+  void index_host_flags() {
+    const Graph& graph = method_.graph;
+    std::unordered_set<ValueId> seen;
+    for (const NodeId id : graph.schedule) {
+      const Node& node = graph.node(id);
+      if (!node.is_call() || op_key(node.target) != "aten.mul.Tensor") {
+        continue;
+      }
+      for (const auto& [name, index] :
+           {std::pair<const char*, size_t>{"self", 0}, {"other", 1}}) {
+        const NamedArgument* arg = find_arg(node, name, index);
+        if (arg == nullptr || arg->arg.kind() != ArgKind::Tensor ||
+            !seen.insert(arg->arg.as_tensor().id).second) {
+          continue;
+        }
+        if (std::optional<HostFlag> flag =
+                match_host_flag(arg->arg.as_tensor().id)) {
+          host_flags_.push_back(*flag);
+        }
+      }
+    }
+  }
+
+  std::optional<HostFlag> match_host_flag(ValueId operand) const {
+    const Graph& graph = method_.graph;
+    const auto one_element = [&](ValueId id) {
+      const Value& value = graph.value(id);
+      if (!value.is_tensor()) {
+        return false;
+      }
+      const TensorMeta& meta = value.tensor_meta();
+      for (size_t i = 0; i < meta.ndim(); ++i) {
+        if (static_dim(meta, i) != 1) {
+          return false;
+        }
+      }
+      return true;
+    };
+    ValueId id = operand;
+    for (size_t depth = 0; depth < 8 && one_element(id); ++depth) {
+      const NodeId producer = graph.value(id).producer_id;
+      if (!valid(producer) || !graph.node(producer).is_call()) {
+        return std::nullopt;
+      }
+      const Node& node = graph.node(producer);
+      const std::string op = op_key(node.target);
+      const NamedArgument* self = find_arg(node, "self", 0);
+      if (self == nullptr || self->arg.kind() != ArgKind::Tensor) {
+        return std::nullopt;
+      }
+      static const std::unordered_set<std::string> kCompares = {
+          "aten.eq.Scalar",
+          "aten.ne.Scalar",
+          "aten.lt.Scalar",
+          "aten.le.Scalar",
+          "aten.gt.Scalar",
+          "aten.ge.Scalar"};
+      if (kCompares.contains(op)) {
+        const NamedArgument* other = find_arg(node, "other", 1);
+        const ValueId x = self->arg.as_tensor().id;
+        if (other == nullptr || other->arg.kind() != ArgKind::Int ||
+            valid(other->arg.as_int().id) || !one_element(x) ||
+            !is_integer(graph.value(x).tensor_meta().dtype)) {
+          return std::nullopt;
+        }
+        return HostFlag{
+            .operand = operand,
+            .compared = x,
+            .compare = op.substr(5, 2),
+            .other = other->arg.as_int().value};
+      }
+      if (op != "aten._to_copy.default" && op != "aten.clone.default" &&
+          op != "aten.alias.default") {
+        return std::nullopt;
+      }
+      id = self->arg.as_tensor().id;
+    }
+    return std::nullopt;
+  }
+
+  // Key positions of a mask span the cache's keys, so the budget of
+  // host-evaluated integers is at least the longest cache an attention
+  // reads.
   HostIntEvaluator host_evaluator() {
+    size_t max_elements = kHostEvalMaxElements;
+    // cppcheck-suppress-begin useStlAlgorithm ; the explicit loop reads clearer
+    // here
+    for (const MaskExtent& extent : mask_extents_) {
+      max_elements = std::max(max_elements, static_cast<size_t>(extent.keys));
+    }
+    // cppcheck-suppress-end useStlAlgorithm
     return HostIntEvaluator(
         method_,
         inputs_,
         [this](ValueId id) { return host_constant(id); },
-        host_static_values_);
+        host_static_values_,
+        max_elements);
   }
 
-  std::vector<int64_t> evaluate_key_extents() {
+  KeyRanges evaluate_key_ranges() {
     if (mask_extents_.empty() && !valid(offgraph_position_)) {
-      return full_key_extents();
+      return full_key_ranges();
     }
     HostIntEvaluator host = host_evaluator();
-    std::vector<int64_t> out;
-    for (const MaskExtent& mask : mask_extents_) {
-      const HostInts* key_index = host.tensor(mask.key_operand);
-      const HostInts* query = host.tensor(mask.query_operand);
-      out.push_back(
-          key_index != nullptr && query != nullptr
-              ? attended_key_extent(mask, *key_index, *query)
-              : mask.keys);
+    KeyRanges out;
+    for (const MaskExtent& extent : mask_extents_) {
+      // A mask attends the keys its every comparison attends.
+      int64_t widest = 0;
+      for (const auto& [mask_id, compares] : extent.masks) {
+        KeyRange attended{.start = 0, .end = extent.keys};
+        for (const KeyCompare& compare : compares) {
+          const HostInts* key_index = host.tensor(compare.key_operand);
+          const HostInts* query = host.tensor(compare.query_operand);
+          if (key_index != nullptr && query != nullptr) {
+            const KeyRange range = attended_keys(
+                compare,
+                extent.keys,
+                *key_index,
+                *query,
+                ascending(compare, *key_index));
+            attended.start = std::max(attended.start, range.start);
+            attended.end = std::min(attended.end, range.end);
+          }
+        }
+        widest = std::max(widest, attended.end);
+        if (attended.start > 0 && attended.start < attended.end) {
+          out.starts.emplace(mask_id, attended.start);
+        }
+      }
+      out.extents.push_back(widest);
     }
     if (valid(offgraph_position_)) {
       // The cache rows the step reads, bucketed like masks.
       const int64_t needed = offgraph_step_->rows;
-      out.push_back(std::min<int64_t>(
+      out.extents.push_back(std::min<int64_t>(
           offgraph_storage_->rows,
           (needed + kKeyExtentBucket - 1) / kKeyExtentBucket *
               kKeyExtentBucket));
     }
     return out;
+  }
+
+  // Whether a comparison's key index is in ascending order; once per
+  // executable for one that reads no input, which the evaluator keeps.
+  bool ascending(const KeyCompare& compare, const HostInts& key_index) {
+    if (const auto known = key_index_ascending_.find(compare.key_operand);
+        known != key_index_ascending_.end()) {
+      return known->second;
+    }
+    const bool sorted = std::ranges::is_sorted(key_index.data);
+    if (host_static_values_.contains(compare.key_operand)) {
+      key_index_ascending_.emplace(compare.key_operand, sorted);
+    }
+    return sorted;
   }
 
   // Binds the off-graph cache to a method that calls update_and_attend.
@@ -2362,8 +2771,8 @@ class GgmlExecutable final : public EngineExecutable {
            .ring = layer.ring});
     }
     if (worst_case_) {
-      worst_case_ = std::make_shared<const GraphInstance>(
-          build_graph(full_key_extents()));
+      worst_case_ =
+          std::make_shared<const GraphInstance>(build_graph(full_host_key()));
       state_.reserved.push_back(worst_case_);
       reserve(*worst_case_);
     }
@@ -2568,11 +2977,7 @@ class GgmlExecutable final : public EngineExecutable {
     if (instance.host_integer_checks.empty()) {
       return;
     }
-    HostIntEvaluator host(
-        method_,
-        inputs_,
-        [this](ValueId id) { return host_constant(id); },
-        host_static_values_);
+    HostIntEvaluator host = host_evaluator();
     for (const HostIntegerCheck& check : instance.host_integer_checks) {
       const std::optional<int64_t> peak = host.peak_bound(check.id);
       if (!peak) {
@@ -2616,7 +3021,8 @@ class GgmlExecutable final : public EngineExecutable {
         "holds exactly");
   }
 
-  // Small integer constants, e.g. a key offset, read once from the package.
+  // Small integer constants, e.g. a key offset or the key positions of a
+  // static KV cache, read once from the package.
   std::optional<HostInts> host_constant(ValueId id) {
     if (const auto found = host_constants_.find(id);
         found != host_constants_.end()) {
@@ -2632,7 +3038,7 @@ class GgmlExecutable final : public EngineExecutable {
         ? &method_.graph.value(id).tensor_meta()
         : nullptr;
     if (binding != method_.data_bindings.end() && meta != nullptr &&
-        !meta->quant && checked_numel(meta->sizes) <= 64 &&
+        !meta->quant && checked_numel(meta->sizes) <= kHostEvalMaxElements &&
         (meta->dtype == ScalarType::Long || meta->dtype == ScalarType::Int)) {
       if (const std::optional<OwnedBytes> bytes = read_constant(binding->key)) {
         out = HostInts{meta->sizes, {}};
@@ -2711,8 +3117,10 @@ class GgmlExecutable final : public EngineExecutable {
   // context's compute buffers.
   std::shared_ptr<const GraphInstance> worst_case_;
   std::vector<MaskExtent> mask_extents_;
+  std::vector<HostFlag> host_flags_;
   std::unordered_map<ValueId, std::optional<HostInts>> host_constants_;
   HostIntEvaluator::StaticCache host_static_values_;
+  std::unordered_map<ValueId, bool> key_index_ascending_;
   ggml_backend_buffer_ptr output_staging_;
   std::vector<uint8_t> output_host_;
   std::unordered_map<ValueId, ggml_tensor*> persistent_;
@@ -2721,7 +3129,9 @@ class GgmlExecutable final : public EngineExecutable {
   // Float scales of the Q4_0 weights with unit block scales, by weight.
   std::unordered_map<ValueId, ggml_tensor*> row_scales_;
   bool executed_ = false;
-  std::unordered_map<ValueId, std::vector<uint8_t>> rope_freq_factors_;
+  std::unordered_map<ValueId, ggml_tensor*> rope_factors_;
+  ggml_context_ptr rope_context_;
+  ggml_backend_buffer_ptr rope_buffer_;
   // Per-output-channel factors applied to convolution weights at load.
   std::unordered_map<ValueId, std::vector<float>> weight_scales_;
   FoldedBatchNorms batch_norms_;
@@ -2731,6 +3141,8 @@ class GgmlExecutable final : public EngineExecutable {
 
 GraphBuilder GgmlExecutable::graph_builder(
     std::unordered_map<ValueId, int64_t> truncated,
+    std::unordered_map<ValueId, int64_t> key_starts,
+    std::unordered_map<ValueId, int64_t> flags,
     const OffGraphCacheBinding* offgraph_cache) {
   return GraphBuilder(
       method_,
@@ -2738,34 +3150,101 @@ GraphBuilder GgmlExecutable::graph_builder(
       outputs_,
       persistent_,
       row_scales_,
-      rope_freq_factors_,
+      rope_factors_,
       batch_norms_,
       std::move(truncated),
+      std::move(key_starts),
+      std::move(flags),
       options_.graph_size,
       options_.device == GgmlDevice::Gpu,
       options_.exact_topk_for_testing,
       options_.exact_gelu_for_testing,
       f32_accumulation_,
+      options_.flash_attention != GgmlFlashAttention::Off,
+      options_.f32_attention_kv_for_testing,
       offgraph_cache);
 }
 
-GraphInstance GgmlExecutable::build_graph(
+// Prints a graph's op counts, the experts and tokens of each expert matmul,
+// the key extents it was built for, the longest dim of a tensor the call
+// computes from its inputs (not a view or write of a persistent tensor such as
+// a KV cache), and its matmuls of quantized weights.
+void print_graph(
+    const GraphInstance& instance,
     const std::vector<int64_t>& key_extents) {
+  std::map<std::string, int> counts;
+  std::unordered_set<const ggml_tensor*> from_inputs;
+  for (const Upload& upload : instance.uploads) {
+    if (upload.input) {
+      from_inputs.insert(upload.tensor);
+    }
+  }
+  int64_t widest = 0;
+  std::string expert_matmuls;
+  int quantized_matmuls = 0;
+  for (int i = 0; i < ggml_graph_n_nodes(instance.graph); ++i) {
+    const ggml_tensor* node = ggml_graph_node(instance.graph, i);
+    ++counts[ggml_op_desc(node)];
+    if (node->op == GGML_OP_MUL_MAT_ID) {
+      expert_matmuls += " " + std::to_string(node->src[2]->ne[0]) + "x" +
+          std::to_string(node->src[2]->ne[1]);
+    }
+    if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) &&
+        ggml_is_quantized(node->src[0]->type)) {
+      ++quantized_matmuls;
+    }
+    if (from_inputs.contains(node->view_src) ||
+        std::ranges::any_of(node->src, [&](const ggml_tensor* src) {
+          return from_inputs.contains(src);
+        })) {
+      from_inputs.insert(node);
+      if (storage_root(node)->buffer == nullptr) {
+        widest = std::max(widest, *std::ranges::max_element(node->ne));
+      }
+    }
+  }
+  std::string line = "ggml graph ops:";
+  for (const auto& [op, count] : counts) {
+    line += " " + op + "=" + std::to_string(count);
+  }
+  if (!expert_matmuls.empty()) {
+    line += "\nggml mul_mat_id experts x tokens:" + expert_matmuls;
+  }
+  line += "\nggml graph key extents:";
+  for (const int64_t extent : key_extents) {
+    line += " " + std::to_string(extent);
+  }
+  line += "\nggml graph widest input-dependent dim: " + std::to_string(widest);
+  line +=
+      "\nggml graph quantized matmuls: " + std::to_string(quantized_matmuls);
+  std::fprintf(stderr, "%s\n", line.c_str());
+}
+
+GraphInstance GgmlExecutable::build_graph(const HostKey& host_key) {
+  const KeyRanges& key_ranges = host_key.key_ranges;
   std::unordered_map<ValueId, int64_t> truncated;
   for (size_t i = 0; i < mask_extents_.size(); ++i) {
-    if (key_extents.at(i) < mask_extents_[i].keys) {
+    if (key_ranges.extents.at(i) < mask_extents_[i].keys) {
       for (const ValueId id : mask_extents_[i].chain) {
-        truncated.emplace(id, key_extents[i]);
+        truncated.emplace(id, key_ranges.extents.at(i));
       }
+    }
+  }
+  std::unordered_map<ValueId, int64_t> flags;
+  for (size_t i = 0; i < host_flags_.size(); ++i) {
+    if (const int64_t value = host_key.flags.at(i); value >= 0) {
+      flags.emplace(host_flags_[i].operand, value);
     }
   }
   OffGraphCacheBinding offgraph_cache = offgraph_cache_;
   if (valid(offgraph_position_)) {
-    offgraph_cache.keys = key_extents.back();
+    offgraph_cache.keys = key_ranges.extents.back();
   }
   GraphInstance instance =
       graph_builder(
           std::move(truncated),
+          key_ranges.starts,
+          std::move(flags),
           valid(offgraph_position_) ? &offgraph_cache : nullptr)
           .build();
   // Boundability without a per-run check: shapes are part of a graph's key,
@@ -2795,6 +3274,7 @@ GraphInstance GgmlExecutable::build_graph(
         });
   }
   for (int i = 0; i < ggml_graph_n_nodes(instance.graph); ++i) {
+    instance.nodes.push_back(ggml_graph_node(instance.graph, i));
     std::array<ggml_tensor*, GGML_MAX_SRC> sources{};
     std::ranges::copy(ggml_graph_node(instance.graph, i)->src, sources.begin());
     instance.sources.push_back(sources);
@@ -2807,15 +3287,7 @@ GraphInstance GgmlExecutable::build_graph(
     }
   }
   if (options_.print_graph_ops) {
-    std::map<std::string, int> counts;
-    for (int i = 0; i < ggml_graph_n_nodes(instance.graph); ++i) {
-      ++counts[ggml_op_desc(ggml_graph_node(instance.graph, i))];
-    }
-    std::string line = "ggml graph ops:";
-    for (const auto& [op, count] : counts) {
-      line += " " + op + "=" + std::to_string(count);
-    }
-    std::fprintf(stderr, "%s\n", line.c_str());
+    print_graph(instance, key_ranges.extents);
     if (!instance.host_integer_checks.empty()) {
       std::fprintf(
           stderr,

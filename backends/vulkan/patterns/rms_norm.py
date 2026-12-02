@@ -155,6 +155,25 @@ class RmsNormMatch(PatternMatch):
             if isinstance(x_for_norm, torch.fx.Node)
             else x_for_norm
         )
+        # The fused op scales every row by one weight vector [D]; a per-row
+        # weight (e.g. [rows, D]) must stay unfused.
+        w_val = (
+            self.weight_node.meta.get("val")
+            if isinstance(self.weight_node, torch.fx.Node)
+            else None
+        )
+        x_val = (
+            self.input_node.meta.get("val")
+            if isinstance(self.input_node, torch.fx.Node)
+            else None
+        )
+        if (
+            not isinstance(w_val, torch.Tensor)
+            or not isinstance(x_val, torch.Tensor)
+            or w_val.dim() != 1
+            or w_val.shape[0] != x_val.shape[-1]
+        ):
+            return
         # Also collect the intermediate cast nodes so they can be cleaned up
         cast_node = x_for_norm
         while (
