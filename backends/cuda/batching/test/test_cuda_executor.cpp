@@ -13,6 +13,10 @@
 // five-row selector minimum, where steps pad across a gap. mg_widths carries
 // Muse Glimmer's forward_{1,...,64} + forward_others and drives steps of every
 // width up to 65.
+//
+// export_toy_decoder.py --layout picks the KV layout the artifacts are lowered
+// in (cell by default, batched-sequence or paged); the test reads it from the
+// program, and checks each layout's own budget and storage rules.
 
 #include <executorch/backends/cuda/batching/cuda_executor.h>
 #include <executorch/extension/llm/batching/decode_first_scheduler.h>
@@ -29,6 +33,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <string>
@@ -47,6 +52,35 @@ constexpr int kMaxCells = 256;
 constexpr int kMaxContext = 64;
 constexpr int kNewTokens = 6;
 constexpr int kBFloat16 = 15; // ScalarType::BFloat16
+// Must match export_toy_decoder.py's MAX_SEQS (sequence layouts).
+constexpr int kMaxSeqs = 8;
+
+enum class Layout { Cell, BatchedSequence, Paged };
+
+const char* layout_name(Layout layout) {
+  switch (layout) {
+    case Layout::Cell:
+      return "cell";
+    case Layout::BatchedSequence:
+      return "batched-sequence";
+    case Layout::Paged:
+      return "paged";
+  }
+  return "?";
+}
+
+// A constant method's int, or nullopt when the program does not export it.
+std::optional<int64_t> int_method(Module& module, const char* name) {
+  const auto names = module.method_names();
+  if (!names.ok() || names->count(name) == 0) {
+    return std::nullopt;
+  }
+  const auto out = module.execute(name);
+  if (!out.ok() || out->empty() || !(*out)[0].isInt()) {
+    return std::nullopt;
+  }
+  return (*out)[0].toInt();
+}
 
 struct Case {
   std::vector<batching::Token> prompt;
@@ -87,6 +121,74 @@ class CudaExecutorTest : public ::testing::TestWithParam<const char*> {
            parse_tokens(line.substr(split + 1))});
     }
     ASSERT_FALSE(cases_.empty());
+    // The layout the program was lowered in, as CudaExecutor decides it.
+    auto program = module();
+    if (int_method(*program, cb::kPageSizeMethod)) {
+      layout_ = Layout::Paged;
+      // Every group's declared extent, scratch pages included.
+      for (const char* name :
+           {"get_offgraph_kv_max_pages_global",
+            "get_offgraph_kv_max_pages_ring"}) {
+        declared_pages_ += int_method(*program, name).value_or(0);
+      }
+      ASSERT_GT(declared_pages_, 0);
+    } else if (int_method(*program, cb::kMaxSeqsMethod)) {
+      layout_ = Layout::BatchedSequence;
+    } else {
+      layout_ = Layout::Cell;
+    }
+    if (sequence_layout()) {
+      ASSERT_EQ(int_method(*program, cb::kMaxSeqsMethod), kMaxSeqs);
+    }
+    RecordProperty("layout", layout_name(layout_));
+  }
+
+  // A private history per sequence (batched-sequence or paged) rather than
+  // one shared pool of kMaxCells cells.
+  bool sequence_layout() const {
+    return layout_ != Layout::Cell;
+  }
+
+  // What the auto budget gives each of `sessions` sessions: a share of the
+  // cell pool, its padding cell excluded, or a sequence's whole context.
+  int auto_budget(int sessions) const {
+    return sequence_layout()
+        ? kMaxContext
+        : std::min(kMaxContext, (kMaxCells - 1) / sessions);
+  }
+
+  // Storage holds every sequence's tokens. Cell and batched-sequence pools
+  // grew from initial_capacity = 16 rows by reallocation, counted by
+  // growth_count. The toy's paged pools are a few hundred KiB, so they are
+  // allocated whole and never grow (VMM growth, admission mapping and idle
+  // release are covered by CudaPagedCacheTest in test_cuda_kv_cache): they
+  // hold every live page, and no step rebinds them.
+  void expect_storage_held(
+      const ::executorch::backends::cuda::OffGraphKVMetrics& kv) const {
+    EXPECT_GT(kv.allocated_bytes, 0);
+    if (layout_ == Layout::Paged) {
+      EXPECT_GT(kv.mapped_pages, 0);
+      EXPECT_GE(kv.mapped_pages, kv.live_pages);
+      // A pool never counts more pages than the program declared.
+      EXPECT_LE(kv.mapped_pages, declared_pages_);
+      EXPECT_GT(kv.upload_bytes_total, 0);
+      EXPECT_EQ(kv.growth_count, 0);
+    } else {
+      EXPECT_GE(kv.growth_count, 1);
+    }
+  }
+
+  // A paged program's storage never moves, so no static method's CUDA graph
+  // is captured more than once, however the steps grow the cache.
+  void expect_no_recapture(const cb::CudaExecutor& exec) const {
+    if (layout_ != Layout::Paged) {
+      return;
+    }
+    for (const auto& method : exec.method_calls()) {
+      const auto graphs = exec.graph_metrics(method.name);
+      EXPECT_LE(graphs.captures, 1u) << method.name;
+      EXPECT_EQ(graphs.capture_failures, 0u) << method.name;
+    }
   }
 
   std::unique_ptr<Module> module() const {
@@ -280,6 +382,8 @@ class CudaExecutorTest : public ::testing::TestWithParam<const char*> {
 
   std::string dir_;
   std::vector<Case> cases_;
+  Layout layout_ = Layout::Cell;
+  int64_t declared_pages_ = 0;
 };
 
 } // namespace
@@ -299,6 +403,7 @@ TEST_P(CudaExecutorTest, ConcurrentGenerationsMatchEagerGreedy) {
   const auto generations = generate(runner, prompts());
   const auto kv = exec->kv_metrics();
   runner.shutdown();
+  expect_no_recapture(*exec);
 
   for (size_t i = 0; i < cases_.size(); ++i) {
     EXPECT_EQ(generations[i].reason, batching::FinishReason::NewTokenLimit)
@@ -311,8 +416,7 @@ TEST_P(CudaExecutorTest, ConcurrentGenerationsMatchEagerGreedy) {
     tokens += c.prompt.size() + kNewTokens;
   }
   EXPECT_GE(kv.flat_capacity, kv.logical_length);
-  EXPECT_GE(kv.growth_count, 1);
-  EXPECT_GT(kv.allocated_bytes, 0);
+  expect_storage_held(kv);
   EXPECT_LE(kv.logical_length, static_cast<int64_t>(tokens));
 
   // Batched: fewer forwards than running the generations one after another.
@@ -395,7 +499,10 @@ TEST_P(
     for (const auto& method : exec->method_calls()) {
       EXPECT_GT(method.calls, 0u) << method.name;
     }
-    EXPECT_GE(exec->kv_metrics().growth_count, 1);
+    expect_storage_held(exec->kv_metrics());
+    if (graphs) {
+      expect_no_recapture(*exec);
+    }
   }
 }
 
@@ -491,12 +598,22 @@ TEST_P(CudaExecutorTest, PrefixCacheResumesFromACapturedPrompt) {
 }
 
 TEST_P(CudaExecutorTest, RefusesLimitsThePoolCannotHold) {
-  // 8 sessions of the full 64-token context need 512 cells; the program has
-  // 256.
-  EXPECT_EQ(
-      cb::CudaExecutor::create(module(), 8, kMaxContext, kBFloat16, 16, {})
-          .error(),
-      Error::InvalidArgument);
+  if (sequence_layout()) {
+    // The layout holds kMaxSeqs sequences of the full context each; one more
+    // resident session is refused.
+    EXPECT_EQ(
+        cb::CudaExecutor::create(
+            module(), kMaxSeqs + 1, kMaxContext, kBFloat16, 16, {})
+            .error(),
+        Error::InvalidArgument);
+  } else {
+    // 8 sessions of the full 64-token context need 512 cells; the program has
+    // 256.
+    EXPECT_EQ(
+        cb::CudaExecutor::create(module(), 8, kMaxContext, kBFloat16, 16, {})
+            .error(),
+        Error::InvalidArgument);
+  }
   // Longer than the model's context.
   EXPECT_EQ(
       cb::CudaExecutor::create(module(), 1, kMaxContext + 1, kBFloat16, 16, {})
@@ -520,8 +637,13 @@ TEST(CudaExecutorConfigTest, InvalidConfigIsRejectedBeforeLoading) {
 }
 
 TEST_P(CudaExecutorTest, ConfigAutoBudgetRespectsContextAndPaddingCell) {
-  const std::vector<std::pair<int, int>> limits = {
-      {1, kMaxContext}, {4, 63}, {8, 31}};
+  // Cell: a share of the pool less its padding cell, capped by the context.
+  // Sequence layouts: every session gets a whole context.
+  const std::vector<std::pair<int, int>> limits = sequence_layout()
+      ? std::vector<std::pair<
+            int,
+            int>>{{1, kMaxContext}, {4, kMaxContext}, {kMaxSeqs, kMaxContext}}
+      : std::vector<std::pair<int, int>>{{1, kMaxContext}, {4, 63}, {8, 31}};
   for (const auto& [sessions, expected_budget] : limits) {
     SCOPED_TRACE(sessions);
     cb::CudaExecutorConfig config;
@@ -536,7 +658,12 @@ TEST_P(CudaExecutorTest, ConfigAutoBudgetRespectsContextAndPaddingCell) {
     auto exec = std::move(created.get());
     ASSERT_NE(exec, nullptr);
     EXPECT_EQ(exec->max_session_tokens(), expected_budget);
-    EXPECT_LT(exec->max_session_tokens() * sessions, kMaxCells);
+    EXPECT_EQ(exec->max_session_tokens(), auto_budget(sessions));
+    if (sequence_layout()) {
+      EXPECT_LE(sessions, kMaxSeqs);
+    } else {
+      EXPECT_LT(exec->max_session_tokens() * sessions, kMaxCells);
+    }
     // The toy export publishes a 32-entry vocabulary.
     EXPECT_EQ(exec->vocab_size(), 32);
   }
@@ -559,7 +686,9 @@ TEST_P(CudaExecutorTest, ConfiguredBudgetsMatchEagerGreedy) {
     ASSERT_EQ(created.error(), Error::Ok);
     auto exec = std::move(created.get());
     ASSERT_NE(exec, nullptr);
-    EXPECT_EQ(exec->max_session_tokens(), token_budget == 0 ? 63 : 32);
+    EXPECT_EQ(
+        exec->max_session_tokens(),
+        token_budget == 0 ? auto_budget(4) : token_budget);
     batching::Runner runner(*exec, scheduler());
     const auto generations = generate(runner, prompts());
     runner.shutdown();
@@ -582,6 +711,23 @@ TEST_P(CudaExecutorTest, ConfigRefusesOvercommitAndLegacyZeroBudget) {
   config.max_session_tokens = kMaxContext;
   config.initial_capacity = 16;
   config.options.cuda_graph_for_static_methods = false;
+  if (sequence_layout()) {
+    // kMaxSeqs full-context sessions fit; one more, or a session longer than
+    // a sequence's capacity, does not.
+    EXPECT_EQ(cb::CudaExecutor::create(config).error(), Error::Ok);
+    config.max_sessions = kMaxSeqs + 1;
+    EXPECT_EQ(cb::CudaExecutor::create(config).error(), Error::InvalidArgument);
+    config.max_sessions = 1;
+    config.max_session_tokens = kMaxContext + 1;
+    EXPECT_EQ(cb::CudaExecutor::create(config).error(), Error::InvalidArgument);
+    // A rollback margin is a paged program's alone.
+    config.max_session_tokens = kMaxContext;
+    config.kv_rollback_margin = 0;
+    EXPECT_EQ(
+        cb::CudaExecutor::create(config).error(),
+        layout_ == Layout::Paged ? Error::Ok : Error::InvalidArgument);
+    return;
+  }
   EXPECT_EQ(cb::CudaExecutor::create(config).error(), Error::InvalidArgument);
 
   // Reserving the padding row leaves no token per session at 256 sessions.
@@ -629,7 +775,11 @@ class CudaExecutorWidthsTest : public CudaExecutorTest {};
 // neither reaches a real row nor disturbs a later step through the cache.
 TEST_P(CudaExecutorWidthsTest, EveryStepWidthUpTo65MatchesEagerGreedy) {
   const int sessions = static_cast<int>(cases_.size());
-  ASSERT_LT(sessions * kMaxContext, kWidthsMaxCells);
+  if (sequence_layout()) {
+    ASSERT_LE(sessions, kMaxSeqs);
+  } else {
+    ASSERT_LT(sessions * kMaxContext, kWidthsMaxCells);
+  }
   for (const bool graphs : {true, false}) {
     SCOPED_TRACE(graphs ? "cuda graphs" : "eager");
     cb::CudaExecutorOptions options;

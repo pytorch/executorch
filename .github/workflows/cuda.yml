@@ -848,15 +848,19 @@ jobs:
         fi
         ctest --test-dir cmake-out -R test_step_plan --output-on-failure -V
         # CudaExecutor end to end on a toy decoder, against its eager greedy
-        # output. The test skips without the model, so fail if it skipped.
-        export ET_CUDA_BATCHING_TOY_DIR="${RUNNER_TEMP:-/tmp}/cuda_batching_toy"
-        python -m executorch.backends.cuda.batching.test.export_toy_decoder --output-dir "${ET_CUDA_BATCHING_TOY_DIR}"
-        ctest --test-dir cmake-out -R test_cuda_executor --output-on-failure -V > /tmp/test_cuda_executor.log 2>&1 || { cat /tmp/test_cuda_executor.log; exit 1; }
-        cat /tmp/test_cuda_executor.log
-        if grep -q "SKIPPED" /tmp/test_cuda_executor.log; then
-          echo "::error::test_cuda_executor skipped"
-          exit 1
-        fi
+        # output, in every KV layout. The test skips without the model, so
+        # fail if it skipped.
+        for layout in cell batched-sequence paged; do
+          export ET_CUDA_BATCHING_TOY_DIR="${RUNNER_TEMP:-/tmp}/cuda_batching_toy_${layout}"
+          python -m executorch.backends.cuda.batching.test.export_toy_decoder \
+            --output-dir "${ET_CUDA_BATCHING_TOY_DIR}" --layout "${layout}"
+          ctest --test-dir cmake-out -R test_cuda_executor --output-on-failure -V > /tmp/test_cuda_executor.log 2>&1 || { cat /tmp/test_cuda_executor.log; exit 1; }
+          cat /tmp/test_cuda_executor.log
+          if grep -q "SKIPPED" /tmp/test_cuda_executor.log; then
+            echo "::error::test_cuda_executor skipped (${layout})"
+            exit 1
+          fi
+        done
         ctest --test-dir cmake-out -R test_cuda_guard --output-on-failure -V
         ctest --test-dir cmake-out -R test_cuda_stream_guard --output-on-failure -V
 

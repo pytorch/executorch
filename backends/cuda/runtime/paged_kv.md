@@ -1,12 +1,12 @@
-# Paged off-graph KV: graph contract
+# Paged off-graph KV: runtime and graph contract
 
 The `paged` off-graph KV layout keeps the batched-sequence step (`seq_cols`,
 `seq_info`, one fused `sdpa_varlen` per layer) and replaces "one column per
 sequence" with pages of a shared pool per window group. This file is the
 contract between the lowering (`backends/cuda/passes/lower_offgraph_kv.py`,
-`backends/cuda/triton/kernels/sdpa_varlen.py`) and the runtime cache that
-serves the program, whose page bookkeeping is the neutral `PagedCache`
-(`extension/llm/cache/paged_cache.{h,cpp}`). Both sides implement every
+`backends/cuda/triton/kernels/sdpa_varlen.py`) and the CUDA runtime cache
+(`extension/llm/cache/paged_cache.{h,cpp}`,
+`backends/cuda/runtime/cuda_paged_kv_cache.cpp`). Both sides implement every
 formula below; keep them in step.
 
 ## Export
@@ -21,7 +21,7 @@ The lowering manifest (compile spec `offgraph_kv_manifest`, JSON) carries:
 | `causal` | as batched-sequence; `context_window` and `symmetric_window` (DFlash draft attention) are refused |
 | `page_size` | 64 (tokens per page; fixed) |
 | `page_table_cols_global` | `Pg = ceil(maximum_capacity / 64)`; present iff a flat layer exists |
-| `max_pages_global` | declared global pool extent in pages, scratch page included; default `max_seqs * Pg + 1`; any value >= 2 (a smaller pool is overcommitted and refuses steps at its extent) |
+| `max_pages_global` | declared global pool extent in pages, scratch page included; default `max_seqs * Pg + 1`; the lowering accepts any value >= 2 (a smaller pool is overcommitted and refuses steps at its extent), but the CUDA executors refuse to start unless it holds `max_sessions * ceil(max_session_tokens / 64) + 1` pages (see Runtime) |
 | `ring_window` | the one sliding window `W` of every ring layer; present iff a ring layer exists |
 | `page_table_cols_ring` | `Pr = ceil((W + max_write - 1) / 64) + 1` |
 | `rollback_margin` | `R`, ring positions kept below the window for rewinds and clones; default 64 (one page); present iff a ring layer exists |
@@ -54,6 +54,7 @@ layer's K and V pool is viewed as `[max_pages * 64, H_kv, D]`: pool row
 pages and grow the backing in place (VMM). Page `p` of a group indexes the
 same rows in every layer of that group. Page 0 of each pool is the scratch
 page: padding and out-of-step writes land there, and attention never reads it.
+The runtime binds layer storage declared `[max_pages * 64, H_kv, D]` as well.
 
 The program only reads `seq_cols`, `seq_info` and the page tables. Neither
 attention kernel writes `seq_info` or a page table (checked with the mutation
@@ -61,8 +62,7 @@ analysis AOTI uses to decide which kernel arguments to clone), so AOTI passes
 them to the kernels in place rather than cloning them per launch. The runtime
 writes them before each forward. Each constant's address stays fixed for the
 program's life and is at least 16-byte aligned (the compiled kernels assume
-it). They may share one allocation, so the runtime can refresh them with one
-host-to-device copy.
+it); the CUDA runtime puts them in one device block, each 256-byte aligned.
 
 ## Per step
 
@@ -118,6 +118,61 @@ prefill needs none, and `R = max_write` would keep every ring sequence about
 `W + max_write` positions resident, giving back most of the memory paging the
 ring saves.
 
-`R` is chosen at export (stated as `rollback_margin`). A runtime may keep a
-smaller margin, but must not serve a program whose `max_pages_ring` cannot
-hold the margin it keeps for every sequence.
+`R` is chosen at export (stated as `rollback_margin`)
+and may be lowered at run time (`CudaExecutorConfig::kv_rollback_margin`;
+`CacheConfig::rollback_margin` in the neutral cache). The runtime uses the config's margin, else the program's,
+else 64, and refuses to start when the program's `max_pages_ring` cannot hold
+it for every sequence.
+
+## Runtime (cache kind `batched-paged`)
+
+`PagedCache` is the neutral, tensor-free half (pages, refcounts, page tables,
+the `BatchControl` verbs); `CudaPagedCache` is the CUDA byte layer.
+`CudaExecutor` selects it when the program exports `get_offgraph_kv_page_size`
+(must be 64) next to `get_offgraph_kv_max_seqs`, takes `max_pages_global`,
+`max_pages_ring` and `rollback_margin` from the program (defaults as above
+when absent), and refuses a program whose stated `page_table_cols_*` or
+`ring_window` disagree with its geometry. It also refuses limits the global
+pool cannot hold: `max_sessions * ceil(max_session_tokens / 64) + 1` pages
+must fit `max_pages_global`, as a cell pool must hold its sessions' cells, so
+a resident session never finds the pool full mid-generation. `ModuleExecutor`
+does the same for `cache_kind = "batched-paged"`, through the same function
+(`configure_paged_cache` in `extension/llm/batching/executor_utils.h`).
+
+What the runtime guarantees, beyond the per-step rules above:
+
+* **Sequence slots.** `seq_new` hands out the lowest free slot in
+  `[0, max_seqs)`; the slot is the sequence id and its page-table row.
+* **One H2D per step.** `seq_info`, `seq_cols` and the page tables share one
+  device block (in that order, ring table before global). Before each forward
+  the runtime copies one prefix of a pinned mirror of that block: `seq_info`,
+  the step's `seq_cols`, and the tables up to the last entry changed since the
+  previous step. A step that changes no entry copies only `seq_info` +
+  `seq_cols[:T]`. A step that changes a late entry also re-sends the unchanged
+  entries before it, which is a single copy instead of one per changed range
+  (about 530 KB per decode step at B=64 and 128K context, roughly 20 µs of
+  PCIe). `OffGraphKVMetrics::upload_bytes_total` counts the bytes sent,
+  cumulatively.
+* **Copy-on-write.** `seq_clone` copies page ids and bumps refcounts; no bytes
+  move. A shared page is copied, on the step stream before the forward, only
+  when a second writer writes inside its filled rows, and only rows
+  `[0, p % 64)` of it.
+* **Memory.** Each group's storage is reserved at its declared extent and
+  mapped in 2 MiB-granule chunks as pages are handed out (lowest free page
+  first), ahead of need by an eighth of what is held; nothing moves, so no
+  binding changes and no CUDA graph is recaptured. Admission
+  (`declare_step`) maps the step's pages and refuses a step whose memory
+  cannot be had, or whose group is at its declared extent. Where VMM is
+  unavailable growth reallocates, copies and recaptures. A group whose widest
+  buffer is at most 4 MiB is allocated whole up front: within one 2 MiB
+  granule it is held whole and never grows; between 2 and 4 MiB it is mapped
+  in place, so an idle trim may unmap its tail and a later step maps it back
+  in place (no move, no rebind). Each group's
+  pool decides on its own: a small or copying ring pool does not keep the
+  global pool from mapping at admission, trimming or releasing idle pages.
+  After the executor's compaction delay with no activity, idle pages past the
+  last one in use are unmapped (`CudaKVCache::release_idle_memory`, called
+  from `on_idle`).
+* **Failure.** A forward that fails after `prepare_step` is fenced and its
+  sequences return to where they stood (`abort_step`); a step whose copies or
+  upload were only partly issued poisons the cache until `clear()`.

@@ -53,6 +53,12 @@ inline constexpr char kMaxCellsMethod[] = "get_offgraph_kv_max_cells";
 // Published instead of the cell count by a program whose KV cache keeps a
 // private history per sequence.
 inline constexpr char kMaxSeqsMethod[] = "get_offgraph_kv_max_seqs";
+// Published beside kMaxSeqsMethod by a program lowered in the paged layout:
+// its tokens per page, which must be llm::cache::kPageTokens. The paged
+// layout's other constant methods (pool extents, table widths, ring window,
+// rollback margin) are read by llm_batching::configure_paged_cache
+// (extension/llm/batching/executor_utils.h), as ModuleExecutor reads them.
+inline constexpr char kPageSizeMethod[] = "get_offgraph_kv_page_size";
 // Optional: the fewest selected rows forward_others was exported for. Its
 // selector is padded up to it. Defaults to 1.
 inline constexpr char kMinSelectedRowsMethod[] = "get_min_prefill_chunk";
@@ -96,6 +102,17 @@ struct CudaExecutorConfig {
   // A later burst can regrow columns and recapture CUDA graphs.
   std::optional<std::chrono::milliseconds> kv_column_compaction_delay{
       std::chrono::milliseconds{500}};
+  // Paged programs: ring positions a sliding-window sequence keeps below its
+  // window when a step ends, so a rewind or clone up to that far behind the
+  // length the step ended at succeeds unless an earlier step already
+  // released them; one below the retained boundary
+  // (cache::PagedCache::retained_from) is refused. A rewind does not pull
+  // the boundary back (a rewind to 0 resets it), and a clone inherits its
+  // source's. nullopt = the margin the program states
+  // (get_offgraph_kv_rollback_margin), else one page. The program's ring pool
+  // must hold it for every sequence at once; create() refuses a margin it does
+  // not.
+  std::optional<int> kv_rollback_margin;
   CudaExecutorOptions options;
 };
 
@@ -245,6 +262,9 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   // Call on the engine thread between executes, never concurrently with the
   // Runner. Explicit compaction preserves inactive but still-open owners.
   ::executorch::runtime::Error compact_kv_columns(int spare_columns = 1);
+  // Idle maintenance, after the compaction delay: a paged cache unmaps the
+  // pages past its last one in use; a batched-sequence cache compacts its
+  // columns below 25% occupancy.
   bool on_idle() override;
   // The quiet interval idle maintenance waits for; nullopt disables it.
   std::optional<std::chrono::milliseconds> kv_column_compaction_delay() const {

@@ -366,7 +366,7 @@ set(_aoti_cuda_backend_sources
 # The off-graph KV cache builds on the LLM extension's neutral cache.
 if(EXECUTORCH_BUILD_EXTENSION_LLM)
   list(APPEND _aoti_cuda_backend_sources runtime/cuda_kv_cache.cpp
-       runtime/cuda_kv_pool.cpp
+       runtime/cuda_kv_pool.cpp runtime/cuda_paged_kv_cache.cpp
   )
 endif()
 

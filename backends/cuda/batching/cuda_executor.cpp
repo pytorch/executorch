@@ -8,6 +8,8 @@
 
 #include <executorch/backends/cuda/batching/cuda_executor.h>
 
+#include <executorch/extension/llm/cache/paged_cache.h>
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -48,6 +50,11 @@ using llm_batching::SessionId;
 using llm_batching::Token;
 
 namespace metadata = ::executorch::extension::llm;
+
+static_assert(
+    std::string_view(kPageSizeMethod) ==
+        std::string_view(llm_batching::kPagedPageSizeMethod),
+    "CudaExecutor and executor_utils.h name the paged page size alike");
 
 namespace {
 
@@ -377,6 +384,24 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
   ET_ASSIGN_OR_RETURN(
       declared_seqs,
       metadata::detail::read_int_method(*module, kMaxSeqsMethod));
+  // A paged program also publishes its page size; it holds a history per
+  // sequence as the sequence layout does, so the two share their limits.
+  ET_ASSIGN_OR_RETURN(
+      declared_page_size,
+      metadata::detail::read_int_method(*module, kPageSizeMethod));
+  const bool paged_layout = declared_page_size.has_value();
+  ET_CHECK_OR_RETURN_ERROR(
+      !paged_layout ||
+          (declared_seqs.has_value() &&
+           *declared_page_size == llm_cache::kPageTokens),
+      InvalidProgram,
+      "CudaExecutor: a paged program needs %s and %d-token pages",
+      kMaxSeqsMethod,
+      llm_cache::kPageTokens);
+  ET_CHECK_OR_RETURN_ERROR(
+      paged_layout || !config.kv_rollback_margin,
+      InvalidArgument,
+      "CudaExecutor: a rollback margin applies to paged programs only");
   const bool sequence_layout = declared_seqs.has_value();
   std::int64_t max_cells = 0;
   if (sequence_layout) {
@@ -538,6 +563,28 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
   cfg.max_write = max_step_tokens;
   if (sequence_layout) {
     cfg.max_seqs = static_cast<int>(*declared_seqs);
+    // Before the paged pool checks, so too many sessions are reported as
+    // such rather than as a global pool too small for them.
+    ET_CHECK_OR_RETURN_ERROR(
+        max_sessions <= *cfg.max_seqs,
+        InvalidArgument,
+        "CudaExecutor: %d resident sessions requested, but the layout holds %d",
+        max_sessions,
+        *cfg.max_seqs);
+  }
+  if (paged_layout) {
+    // Pool extents and rollback margin from the program (the margin may be
+    // lowered by the config), checked as every executor checks them.
+    ET_CHECK_OK_OR_RETURN_ERROR(llm_batching::configure_paged_cache(
+        [&](const char* name) {
+          return metadata::detail::read_int_method(*module, name);
+        },
+        "CudaExecutor",
+        geometry,
+        config.kv_rollback_margin,
+        max_sessions,
+        max_session_tokens,
+        cfg));
   }
   // The default initial rows can exceed a short sequence export's capacity.
   cfg.initial_capacity = std::min(
@@ -549,8 +596,9 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
       "CudaExecutor: the program's layout is unusable");
   auto built = llm_cache::CacheFactory::global().build(
       backend_id,
-      sequence_layout ? llm_cache::kind::kBatchedSequence
-                      : llm_cache::kind::kBatchedCell,
+      paged_layout          ? llm_cache::kind::kBatchedPaged
+          : sequence_layout ? llm_cache::kind::kBatchedSequence
+                            : llm_cache::kind::kBatchedCell,
       geometry,
       cfg);
   ET_CHECK_OK_OR_RETURN_ERROR(built.error());
@@ -1113,6 +1161,16 @@ Error CudaExecutor::compact_kv_columns(int spare_columns) {
 bool CudaExecutor::on_idle() {
   if (!column_compaction_delay_ || raw_executing_) {
     return true;
+  }
+  const Error released = kv_->release_idle_memory(*column_compaction_delay_);
+  if (released != Error::NotSupported) {
+    if (released != Error::Ok) {
+      ET_LOG(
+          Error,
+          "CudaExecutor: idle KV release failed (%d)",
+          static_cast<int>(released));
+    }
+    return released == Error::Ok;
   }
   return compact_idle_columns(*kv_, *column_compaction_delay_);
 }

@@ -319,3 +319,139 @@ TEST(SampleFromRowTest, RejectsInvalidRowsScalarAndEmptyLogits) {
 }
 
 } // namespace
+
+namespace {
+
+// A paged program's int constant methods, as configure_paged_cache reads
+// them. One flat layer and one sliding-window layer (window 128): Pg = 16 at
+// capacity 1024, Pr = ceil((128 + 64 - 1) / 64) + 1 = 4 at max_write 64.
+struct PagedProgram {
+  std::map<std::string, int64_t> methods{
+      {kPagedPageSizeMethod, 64},
+      {kPagedMaxPagesGlobalMethod, 4 * 16 + 1},
+      {kPagedMaxPagesRingMethod, 4 * (4 + 1) + 1},
+      {kPagedTableColsGlobalMethod, 16},
+      {kPagedTableColsRingMethod, 4},
+      {kPagedRingWindowMethod, 128},
+      {kPagedRollbackMarginMethod, 64},
+  };
+
+  IntMethodReader reader() const {
+    return [this](const char* name)
+               -> executorch::runtime::Result<std::optional<int64_t>> {
+      const auto it = methods.find(name);
+      return it == methods.end() ? std::optional<int64_t>{}
+                                 : std::optional<int64_t>{it->second};
+    };
+  }
+
+  static cache::CacheGeometry geometry() {
+    cache::CacheGeometry geometry;
+    geometry.layers = {
+        {{cache::LayerPolicy::Kind::Flat, 0}, 2, 8},
+        {{cache::LayerPolicy::Kind::Ring, 128}, 2, 8}};
+    return geometry;
+  }
+
+  static cache::CacheConfig config() {
+    cache::CacheConfig cfg{};
+    cfg.capacity = 1024;
+    cfg.kv_dtype = 15;
+    cfg.max_seqs = 4;
+    cfg.max_write = 64;
+    return cfg;
+  }
+
+  Error configure(
+      cache::CacheConfig& cfg,
+      std::optional<int> margin = std::nullopt,
+      int sessions = 4,
+      int session_tokens = 1024) const {
+    return configure_paged_cache(
+        reader(), "test", geometry(), margin, sessions, session_tokens, cfg);
+  }
+};
+
+} // namespace
+
+TEST(ConfigurePagedCacheTest, TakesTheProgramsExtentsAndMargin) {
+  PagedProgram program;
+  auto cfg = PagedProgram::config();
+  ASSERT_EQ(program.configure(cfg), Error::Ok);
+  EXPECT_EQ(cfg.max_pages_global, 65);
+  EXPECT_EQ(cfg.max_pages_ring, 21);
+  EXPECT_EQ(cfg.rollback_margin, 64);
+  // A smaller margin from the caller wins; the program's pool holds it.
+  cfg = PagedProgram::config();
+  ASSERT_EQ(program.configure(cfg, 0), Error::Ok);
+  EXPECT_EQ(cfg.rollback_margin, 0);
+  // Optional methods absent: the defaults.
+  program.methods.erase(kPagedMaxPagesGlobalMethod);
+  program.methods.erase(kPagedRollbackMarginMethod);
+  cfg = PagedProgram::config();
+  ASSERT_EQ(program.configure(cfg), Error::Ok);
+  EXPECT_FALSE(cfg.max_pages_global.has_value());
+  EXPECT_EQ(cfg.rollback_margin, cache::kDefaultRollbackMargin);
+}
+
+TEST(ConfigurePagedCacheTest, RefusesWhatTheProgramCannotServe) {
+  const PagedProgram valid;
+  auto refused = [&](auto edit,
+                     Error expected,
+                     std::optional<int> margin = {},
+                     int sessions = 4,
+                     int tokens = 1024) {
+    PagedProgram program = valid;
+    edit(program);
+    auto cfg = PagedProgram::config();
+    EXPECT_EQ(program.configure(cfg, margin, sessions, tokens), expected);
+  };
+  // Not 64-token pages, or no page size at all.
+  refused(
+      [](auto& p) { p.methods[kPagedPageSizeMethod] = 32; },
+      Error::InvalidProgram);
+  refused(
+      [](auto& p) { p.methods.erase(kPagedPageSizeMethod); },
+      Error::InvalidProgram);
+  // A wider margin than the ring pool holds for every sequence.
+  refused([](auto&) {}, Error::InvalidArgument, 128);
+  refused([](auto&) {}, Error::InvalidArgument, -1);
+  // Stated widths or window that disagree with the geometry.
+  refused(
+      [](auto& p) { p.methods[kPagedTableColsGlobalMethod] = 17; },
+      Error::InvalidProgram);
+  refused(
+      [](auto& p) { p.methods[kPagedTableColsRingMethod] = 3; },
+      Error::InvalidProgram);
+  refused(
+      [](auto& p) { p.methods[kPagedRingWindowMethod] = 64; },
+      Error::InvalidProgram);
+  refused(
+      [](auto& p) { p.methods[kPagedMaxPagesGlobalMethod] = 1; },
+      Error::InvalidProgram);
+  refused(
+      [](auto& p) { p.methods[kPagedRollbackMarginMethod] = -64; },
+      Error::InvalidProgram);
+  // An overcommitted global pool: 4 sessions of 1024 tokens need 65 pages.
+  refused(
+      [](auto& p) { p.methods[kPagedMaxPagesGlobalMethod] = 64; },
+      Error::InvalidArgument);
+  // ... which fewer or shorter sessions fit.
+  refused(
+      [](auto& p) { p.methods[kPagedMaxPagesGlobalMethod] = 64; },
+      Error::Ok,
+      std::nullopt,
+      3);
+  refused(
+      [](auto& p) { p.methods[kPagedMaxPagesGlobalMethod] = 33; },
+      Error::Ok,
+      std::nullopt,
+      4,
+      512);
+  refused(
+      [](auto& p) { p.methods[kPagedMaxPagesGlobalMethod] = 33; },
+      Error::InvalidArgument,
+      std::nullopt,
+      4,
+      513);
+}
