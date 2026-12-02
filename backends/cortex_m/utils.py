@@ -477,19 +477,57 @@ def to_physical_order(logical_pad: list[int], tensor: torch.Tensor) -> list[int]
 
 
 def is_channel_broadcast(tensor1: torch.Tensor, tensor2: torch.Tensor) -> bool:
-    """
-    Check if tensor1 is broadcasted to tensor2 along channel dimension.
-    Assumes tensor2 has shape [N, C, ...] and tensor1 has shape [N, 1, ...] or [1, C, ...].
-    """
-    if tensor1.dim() != tensor2.dim():
-        return False
-    if not is_channels_last(tensor1):
-        return False
-    if not is_channels_last(tensor2):
+    """Check for a [1, C, 1, 1] operand and matching channel counts."""
+    if not is_channels_last(tensor1) or not is_channels_last(tensor2):
         return False
 
-    channel_match = tensor1.size(1) == tensor2.size(1)
-    tensor1_channels_only = tensor1.numel() == tensor1.size(1)
-    tensor2_channels_only = tensor2.numel() == tensor2.size(1)
+    channels = tensor1.size(1)
+    vector_shape = (1, channels, 1, 1)
+    return tensor2.size(1) == channels and (
+        tensor1.shape == vector_shape or tensor2.shape == vector_shape
+    )
 
-    return channel_match and (tensor1_channels_only or tensor2_channels_only)
+
+def arithmetic_meta_kernel(
+    lhs: torch.Tensor, rhs: torch.Tensor, *, allow_channel_broadcast: bool
+) -> torch.Tensor | None:
+    """Infer output shape and layout for Cortex-M quantized arithmetic.
+
+    This covers quantized_add (including subtraction), quantized_mul, and
+    quantized_div.
+
+    Args:
+        lhs (torch.Tensor): Left arithmetic operand.
+        rhs (torch.Tensor): Right arithmetic operand.
+        allow_channel_broadcast (bool): Allow per-channel broadcasting for
+            add, sub, and mul. Division requires equal shapes.
+
+    Returns:
+        torch.Tensor | None: Output metadata for equal shapes with matching
+            dimension orders (ignoring singleton axes) or for supported
+            per-channel broadcasts. Empty outputs skip the dimension-order
+            check. Returns None for unsupported shapes or storage orders.
+
+    """
+    if lhs.shape == rhs.shape:
+        if lhs.numel() != 0 and [
+            axis for axis in lhs.dim_order() if lhs.size(axis) != 1
+        ] != [axis for axis in rhs.dim_order() if rhs.size(axis) != 1]:
+            return None
+        return torch.empty_like(rhs if allow_channel_broadcast else lhs)
+
+    if not allow_channel_broadcast or not is_channel_broadcast(lhs, rhs):
+        return None
+
+    # The flat kernel repeats the smaller operand once per contiguous channel
+    # block of the larger operand.
+    full = rhs if lhs.shape == (1, lhs.size(1), 1, 1) else lhs
+    if (
+        full.numel() != 0
+        and full.size(1) != 1
+        and next(axis for axis in reversed(full.dim_order()) if full.size(axis) != 1)
+        != 1
+    ):
+        return None
+
+    return torch.empty_like(full)
