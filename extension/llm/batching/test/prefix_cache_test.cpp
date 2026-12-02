@@ -45,6 +45,13 @@ class HistoryExecutor final : public Executor {
     SessionId source;
     Position position;
     std::optional<SessionId> created;
+    std::size_t forwards_before = 0;
+  };
+  struct Retain {
+    SessionId session;
+    bool retain;
+    std::size_t forwards_before;
+    std::size_t clones_before;
   };
 
   std::optional<SessionId> open_session() override {
@@ -66,23 +73,30 @@ class HistoryExecutor final : public Executor {
 
   std::optional<SessionId> clone(SessionId source, Position upto) override {
     std::lock_guard<std::mutex> lock(mutex_);
-    clones_.push_back(Clone{source, upto, std::nullopt});
+    clones_.push_back(Clone{source, upto, std::nullopt, seen_.size()});
 #if ET_HAS_EXCEPTIONS
     if (throw_next_clone.exchange(false)) {
       throw std::bad_alloc();
     }
 #endif
     const auto it = states_.find(source);
+    // A snapshot of a retaining source keeps its source's wider reach.
+    const Position tail = it == states_.end()
+        ? 0
+        : it->second.lookback.value_or(retained_tail.load());
     if (it == states_.end() || upto <= 0 ||
         static_cast<std::size_t>(upto) > it->second.tokens.size() ||
-        upto <
-            std::max(Position{0}, it->second.written - retained_tail.load()) ||
+        upto < std::max(Position{0}, it->second.written - tail) ||
         states_.size() >= max_sessions.load() || reject_clones.load()) {
       return std::nullopt;
     }
     State copy = it->second;
     copy.tokens.resize(static_cast<std::size_t>(upto));
     copy.seed.reset();
+    copy.retain = false;
+    copy.lookback = it->second.retain
+        ? std::optional<Position>(retaining_tail.load())
+        : std::nullopt;
     const auto id = next_id_++;
     states_.emplace(id, std::move(copy));
     clones_.back().created = id;
@@ -104,8 +118,12 @@ class HistoryExecutor final : public Executor {
       const auto& input = batch.inputs[i];
       auto& state = states_.at(input.sid);
       const auto start = input.position + static_cast<Position>(input.offset);
+      // Appending at the session's end always works; a rewind must stay
+      // within what the session retains.
       if (start < 0 || static_cast<std::size_t>(start) > state.tokens.size() ||
-          start < std::max(Position{0}, state.written - retained_tail.load())) {
+          (static_cast<std::size_t>(start) < state.tokens.size() &&
+           start <
+               std::max(Position{0}, state.written - retained_tail.load()))) {
         return false;
       }
       state.tokens.resize(static_cast<std::size_t>(start));
@@ -128,9 +146,22 @@ class HistoryExecutor final : public Executor {
     return true;
   }
 
+  void retain_history(SessionId session, bool retain) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    retains_.push_back(Retain{session, retain, seen_.size(), clones_.size()});
+    const auto it = states_.find(session);
+    if (it != states_.end()) {
+      it->second.retain = retain;
+    }
+  }
+
   std::vector<Seen> seen() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return seen_;
+  }
+  std::vector<Retain> retains() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return retains_;
   }
   void clear_seen() {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -152,6 +183,8 @@ class HistoryExecutor final : public Executor {
 
   std::atomic<std::size_t> max_sessions{64};
   std::atomic<Position> retained_tail{std::numeric_limits<Position>::max()};
+  // How far back a snapshot of a retaining session can be cloned.
+  std::atomic<Position> retaining_tail{std::numeric_limits<Position>::max()};
   std::atomic<bool> reject_clones{false};
   std::atomic<bool> throw_next_clone{false};
 
@@ -160,6 +193,8 @@ class HistoryExecutor final : public Executor {
     Tokens tokens;
     Position written = 0;
     std::optional<std::uint64_t> seed;
+    bool retain = false;
+    std::optional<Position> lookback;
   };
   mutable std::mutex mutex_;
   std::condition_variable cv_;
@@ -167,6 +202,7 @@ class HistoryExecutor final : public Executor {
   std::map<SessionId, State> states_;
   std::vector<Seen> seen_;
   std::vector<Clone> clones_;
+  std::vector<Retain> retains_;
   std::vector<SessionId> closed_;
 };
 
@@ -1266,6 +1302,87 @@ TEST_F(PrefixCacheTest, PromptCapturePrecedesDecodeRetentionLoss) {
   ASSERT_TRUE(match);
   EXPECT_EQ(match->matched_tokens, prompt.size() - 1);
   expect_cold_match(*match, prompt);
+}
+
+// A wrapped capture keeps the source's history from before its first forward
+// until right after its prompt is cloned, so the snapshot serves a request
+// that shares only part of the prompt, further back than the source's own
+// margin reaches; the source decodes on with that margin only.
+TEST_F(PrefixCacheTest, PromptCaptureRetainsHistoryForShorterMatches) {
+  executor.retained_tail = 2;
+  executor.retaining_tail = 64;
+  PrefixCache cache(1);
+  const Tokens prompt{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  auto source = open();
+  auto capture = cache.capture_prompt(source, prompt);
+  auto generation = run_callback(source, prompt, capture.wrap(), 6);
+  EXPECT_EQ(generation.finish_reason(), FinishReason::NewTokenLimit);
+  ASSERT_TRUE(capture.collect());
+  const auto clones = executor.clones();
+  ASSERT_EQ(clones.size(), 1u);
+  const auto retains = executor.retains();
+  ASSERT_EQ(retains.size(), 2u);
+  EXPECT_TRUE(retains[0].retain);
+  EXPECT_EQ(retains[0].forwards_before, 0u);
+  EXPECT_FALSE(retains[1].retain);
+  EXPECT_EQ(retains[1].clones_before, 1u);
+  EXPECT_EQ(retains[1].forwards_before, clones[0].forwards_before);
+  // The source itself only rewinds within its margin.
+  EXPECT_FALSE(source.clone_async(6).get());
+  Tokens shared(prompt.begin(), prompt.begin() + 6);
+  shared.insert(shared.end(), {99, 98, 97});
+  auto match = cache.lookup(shared);
+  ASSERT_TRUE(match);
+  EXPECT_EQ(match->matched_tokens, 6u);
+  expect_cold_match(*match, shared);
+}
+
+// A checkpoint capture (capture_at, as the prefill observer queues) does not
+// retain: its snapshots serve exact boundaries, and a shorter match further
+// back than the margin misses, as before.
+TEST_F(PrefixCacheTest, CheckpointCaptureKeepsOnlyTheMargin) {
+  executor.retained_tail = 2;
+  executor.retaining_tail = 64;
+  PrefixCache cache(1);
+  const Tokens prompt{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  auto source = open();
+  auto capture = cache.capture_prompt(source, prompt);
+  bool queued = false;
+  auto generation = run_callback(
+      source,
+      prompt,
+      [&](const auto& update) {
+        if (!queued && !update.tokens.empty()) {
+          queued = capture.capture_at(static_cast<Position>(prompt.size()));
+        }
+      },
+      6);
+  EXPECT_EQ(generation.finish_reason(), FinishReason::NewTokenLimit);
+  ASSERT_TRUE(queued);
+  ASSERT_TRUE(capture.collect());
+  EXPECT_TRUE(executor.retains().empty());
+  Tokens shared(prompt.begin(), prompt.begin() + 6);
+  shared.insert(shared.end(), {99, 98, 97});
+  EXPECT_FALSE(cache.lookup(shared));
+  EXPECT_TRUE(cache.lookup(prompt));
+}
+
+// A capture that never reaches an output (its generation fails, or it is
+// dropped) still clears the retention it set.
+TEST_F(PrefixCacheTest, AbandonedCaptureClearsRetention) {
+  PrefixCache cache(1);
+  const Tokens prompt{1, 2, 3, 4};
+  auto source = open();
+  {
+    auto capture = cache.capture_prompt(source, prompt);
+    auto callback = capture.wrap();
+  }
+  // Retention commands run on the engine thread; a clone settles behind them.
+  ASSERT_TRUE(source.clone_async(0).get() || true);
+  const auto retains = executor.retains();
+  ASSERT_EQ(retains.size(), 2u);
+  EXPECT_TRUE(retains[0].retain);
+  EXPECT_FALSE(retains[1].retain);
 }
 
 TEST_F(PrefixCacheTest, WrappedCaptureNotifiesOnceAfterCloneSettles) {

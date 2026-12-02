@@ -122,6 +122,14 @@ class ET_EXPERIMENTAL Executor {
     return std::nullopt;
   }
 
+  // Advisory, called between forwards: while set, the session keeps the
+  // history a clone at an earlier boundary needs, as far back as its cache
+  // can serve one, rather than only what its own rewinds need. A prefix
+  // capture sets it before the prompt runs and clears it once the prompt is
+  // cloned. Unknown ids are ignored. The default does nothing; decorators
+  // should forward it.
+  virtual void retain_history(SessionId /*session*/, bool /*retain*/) {}
+
   // Installs the session's sampling policy, immediately before the generation's
   // tasks are submitted, and holds until the next generation replaces it, so it
   // does not ride on each input.

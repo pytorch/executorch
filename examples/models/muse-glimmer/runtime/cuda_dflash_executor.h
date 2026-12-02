@@ -208,6 +208,8 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
   std::optional<batching::SessionId> clone(
       batching::SessionId source,
       batching::Position upto) override;
+  // Both the target's and the draft's sequences.
+  void retain_history(batching::SessionId session, bool retain) override;
   void set_sampling(
       batching::SessionId session,
       const batching::SamplingParams& params,

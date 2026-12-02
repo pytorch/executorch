@@ -337,6 +337,10 @@ std::optional<SessionId> ModuleExecutor::clone(
   return sessions_.clone(source, upto);
 }
 
+void ModuleExecutor::retain_history(SessionId session, bool retain) {
+  sessions_.retain_history(session, retain);
+}
+
 void ModuleExecutor::set_sampling(
     SessionId session,
     const SamplingParams& params,

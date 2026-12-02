@@ -25,6 +25,7 @@
 #include <map>
 #include <mutex>
 #include <numeric>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <tuple>
@@ -174,6 +175,10 @@ class Executor : public batching::testing::FakeExecutor {
   std::atomic<int> peak_rows{0};
   bool reject_after_decode = false;
   Position retained_tail = std::numeric_limits<Position>::max();
+  // How far back a snapshot of a session that retained its history (a
+  // captured prompt) can be cloned.
+  Position retaining_tail = std::numeric_limits<Position>::max();
+  std::vector<std::pair<SessionId, bool>> retains;
   bool accept_prepared = false;
   bool reject_views = false;
   std::optional<std::size_t> rejected_view_start;
@@ -219,6 +224,15 @@ class Executor : public batching::testing::FakeExecutor {
     produced_.erase(session);
     advanced_.erase(session);
   }
+  void retain_history(SessionId session, bool retain) override {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    retains.emplace_back(session, retain);
+    if (retain) {
+      retaining_.insert(session);
+    } else {
+      retaining_.erase(session);
+    }
+  }
   std::optional<SessionId> clone(SessionId source, Position upto) override {
     ++clone_calls;
     {
@@ -233,12 +247,14 @@ class Executor : public batching::testing::FakeExecutor {
     {
       std::lock_guard<std::mutex> lock(data_mutex_);
       auto it = histories_.find(source);
+      const auto reach = lookback_.find(source);
+      const Position tail =
+          reach != lookback_.end() ? reach->second : retained_tail;
       if (it == histories_.end() || upto < 0 ||
           static_cast<std::size_t>(upto) > it->second.size() ||
-          upto <
-              std::max(
-                  Position{0},
-                  static_cast<Position>(it->second.size()) - retained_tail) ||
+          upto < std::max(
+                     Position{0},
+                     static_cast<Position>(it->second.size()) - tail) ||
           (reject_after_decode && advanced_[source])) {
         return std::nullopt;
       }
@@ -247,6 +263,9 @@ class Executor : public batching::testing::FakeExecutor {
     auto session = FakeExecutor::open_session();
     if (session) {
       std::lock_guard<std::mutex> lock(data_mutex_);
+      if (retaining_.count(source)) {
+        lookback_[*session] = retaining_tail;
+      }
       histories_[*session] = prefix;
       clones_.push_back(Clone{source, *session, std::move(prefix)});
       peak_rows.store(std::max(peak_rows.load(), open_count()));
@@ -332,6 +351,8 @@ class Executor : public batching::testing::FakeExecutor {
   std::vector<SessionId> clone_sources_;
   mutable std::mutex data_mutex_;
   std::map<SessionId, std::vector<Token>> histories_;
+  std::set<SessionId> retaining_;
+  std::map<SessionId, Position> lookback_;
   std::map<SessionId, std::size_t> produced_;
   std::map<SessionId, bool> advanced_;
   std::vector<Clone> clones_;
@@ -2304,6 +2325,65 @@ TEST_F(PrefixReuseTest, CancellationDuringReplacementClonePreservesSource) {
   EXPECT_EQ(continued->terminal->stats.session_reset_reason, "exact_prefix");
   EXPECT_EQ(continued->terminal->stats.reused_prompt_tokens, 3u);
   EXPECT_EQ(runtime->info().active_sessions, 1u);
+}
+
+// The captured prompt retains its history until its clone, so a request in
+// another conversation that shares only part of it reuses that part, further
+// back than the backend's margin reaches.
+TEST_F(PrefixReuseTest, CapturedPromptServesAShorterSharedPrefix) {
+  executor.retained_tail = 2;
+  executor.retaining_tail = 64;
+  config.max_sessions = 2;
+  config.prefix_cache_capacity = 4;
+  start();
+  std::vector<Token> prompt(24);
+  for (std::size_t i = 0; i < prompt.size(); ++i) {
+    prompt[i] = static_cast<Token>(10 + i);
+  }
+  auto first = output();
+  submit(first, prompt, "a", 3).wait();
+  ASSERT_FALSE(first->terminal->error);
+  std::vector<Token> shared(prompt.begin(), prompt.begin() + 12);
+  shared.insert(shared.end(), {91, 92, 93});
+  auto second = output();
+  submit(second, shared, "b", 3).wait();
+  ASSERT_FALSE(second->terminal->error);
+  // The source asked for retention before its prompt and dropped it after
+  // the capture.
+  ASSERT_GE(executor.retains.size(), 2u);
+  EXPECT_TRUE(executor.retains[0].second);
+  EXPECT_FALSE(executor.retains[1].second);
+  EXPECT_EQ(executor.retains[0].first, executor.retains[1].first);
+  EXPECT_EQ(second->terminal->stats.reused_prompt_tokens, 12u);
+}
+
+// A backend whose captured prompts keep only the margin (no retention)
+// misses the same shorter match and prefills it cold, as before.
+TEST_F(PrefixReuseTest, MarginOnlyBackendMissesAShorterSharedPrefix) {
+  executor.retained_tail = 2;
+  executor.retaining_tail = 2;
+  config.max_sessions = 2;
+  config.prefix_cache_capacity = 4;
+  start();
+  std::vector<Token> prompt(24);
+  for (std::size_t i = 0; i < prompt.size(); ++i) {
+    prompt[i] = static_cast<Token>(10 + i);
+  }
+  auto first = output();
+  submit(first, prompt, "a", 3).wait();
+  ASSERT_FALSE(first->terminal->error);
+  std::vector<Token> shared(prompt.begin(), prompt.begin() + 12);
+  shared.insert(shared.end(), {91, 92, 93});
+  auto second = output();
+  submit(second, shared, "b", 3).wait();
+  ASSERT_FALSE(second->terminal->error);
+  // The source asked for retention before its prompt and dropped it after
+  // the capture.
+  ASSERT_GE(executor.retains.size(), 2u);
+  EXPECT_TRUE(executor.retains[0].second);
+  EXPECT_FALSE(executor.retains[1].second);
+  EXPECT_EQ(executor.retains[0].first, executor.retains[1].first);
+  EXPECT_EQ(second->terminal->stats.reused_prompt_tokens, 0u);
 }
 
 TEST_F(

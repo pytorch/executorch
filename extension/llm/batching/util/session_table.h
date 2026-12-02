@@ -90,6 +90,8 @@ class ET_EXPERIMENTAL SessionTable {
   void close(SessionId session);
   // A new session holding the source's [0, upto).
   std::optional<SessionId> clone(SessionId source, Position upto);
+  // Forwards Executor::retain_history to the cache's sequence.
+  void retain_history(SessionId session, bool retain);
   void set_sampling(
       SessionId session,
       const SamplingParams& params,

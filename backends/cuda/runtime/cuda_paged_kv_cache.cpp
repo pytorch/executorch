@@ -207,15 +207,23 @@ class CudaPagedCache final : public cache::PagedCache, public CudaKVCache {
     if (poisoned_ || inflight_) {
       return false;
     }
-    const auto need = cache::PagedCache::need(seq_ids);
+    auto need = cache::PagedCache::need(seq_ids);
     if (!need || !draft_runs_valid(seq_ids)) {
       return false;
     }
     // Pools that grow in place map the step's pages now; a static pool needs
-    // nothing, and a copying pool still grows in prepare_step.
+    // nothing, and a copying pool still grows in prepare_step. Retained
+    // history gives way before a step is refused for memory.
     if (side_pool().allocated() && any_in_place()) {
-      if (map_for(*need, side_pool().stream(), /*in_place_only=*/true) !=
-          Error::Ok) {
+      Error mapped =
+          map_for(*need, side_pool().stream(), /*in_place_only=*/true);
+      if (mapped != Error::Ok && drop_retention()) {
+        need = cache::PagedCache::need(seq_ids);
+        mapped = need
+            ? map_for(*need, side_pool().stream(), /*in_place_only=*/true)
+            : Error::InvalidState;
+      }
+      if (mapped != Error::Ok) {
         return false;
       }
     }
@@ -244,6 +252,17 @@ class CudaPagedCache final : public cache::PagedCache, public CudaKVCache {
     }
     touch();
     return cache::PagedCache::seq_clone(src, upto);
+  }
+
+  // Releasing pages needs no device work: a page only the retained history
+  // held is unread by any forward until it is handed out again.
+  void retain_history(int32_t seq_id, bool retain) override {
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    if (poisoned_) {
+      return;
+    }
+    touch();
+    cache::PagedCache::retain_history(seq_id, retain);
   }
 
   // Pages the sequence held go back to the pool at once: anything that reads
@@ -342,7 +361,7 @@ class CudaPagedCache final : public cache::PagedCache, public CudaKVCache {
       }
       validated_ = true;
     }
-    const auto need = declared_need();
+    auto need = declared_need();
     ET_CHECK_OR_RETURN_ERROR(
         need.has_value(),
         InvalidState,
@@ -362,8 +381,14 @@ class CudaPagedCache final : public cache::PagedCache, public CudaKVCache {
         static_cast<long long>(write_length),
         static_cast<long long>(declared_length_));
     // Grows (or, without VMM, reallocates) before placing: a failure here
-    // leaves the declaration and every page as they were.
-    ET_CHECK_OK_OR_RETURN_ERROR(map_for(*need, stream));
+    // leaves the declaration and every page as they were. Retained history
+    // gives way first.
+    Error mapped = map_for(*need, stream);
+    if (mapped != Error::Ok && drop_retention()) {
+      need = declared_need();
+      mapped = need ? map_for(*need, stream) : Error::InvalidState;
+    }
+    ET_CHECK_OK_OR_RETURN_ERROR(mapped);
     const cache::PagedStep* step = place_step();
     ET_CHECK_OR_RETURN_ERROR(
         step != nullptr, InvalidState, "offgraph_kv: the step lost its pages");

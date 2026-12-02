@@ -1018,6 +1018,17 @@ std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::clone(
 #endif
 }
 
+void MuseGlimmerCudaDFlashExecutor::retain_history(
+    SessionId session,
+    bool retain) {
+  const auto it = sessions_.find(session);
+  if (failed_ || it == sessions_.end()) {
+    return;
+  }
+  target_->cache_control().retain_history(it->second.target_id, retain);
+  draft_ctl_->retain_history(it->second.draft_id, retain);
+}
+
 void MuseGlimmerCudaDFlashExecutor::set_sampling(
     SessionId session,
     const batching::SamplingParams& params,
