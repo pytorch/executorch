@@ -432,7 +432,7 @@ class GraphBuilder {
       ggml_tensor* mask,
       float scale);
   void lower_custom_sdpa(const Node& node);
-  enum class Comparison { Le, Lt, Ne };
+  enum class Comparison { Le, Lt, Ge, Ne };
   void lower_compare(const Node& node, Comparison comparison);
   void lower_arange(const Node& node);
   DynamicQuant dynamic_quant_arg(
