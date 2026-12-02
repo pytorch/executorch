@@ -48,11 +48,13 @@ Files added to the directories already covered — the root package,
 `annotations/`, `training/`, and `extension/llm/` — are picked up
 automatically by both consumers: Gradle via `java.srcDirs` in
 `extension/android/executorch_android/build.gradle`, and Buck via the
-filegroups in `extension/java/BUCK` (`core_sources`, `training_sources`,
-`llm_sources`). The Buck globs are **not** recursive: a source added to any
-*new* subpackage must also be added to a glob (or a new filegroup) in
-`extension/java/BUCK`, otherwise it ships in the AAR but is silently left
-out of the internal Buck build.
+per-file `export_file` targets in `extension/java/BUCK` (one target per
+file, named by its path, referenced directly in the Android targets'
+`srcs`). The Buck globs are **not** recursive: a source added to any
+*new* subpackage must also be added to a glob in `extension/java/BUCK`
+and to the consuming target's `srcs` in `extension/android/BUCK`,
+otherwise it ships in the AAR but is silently left out of the internal
+Buck build.
 
 Keep every file ktfmt-formatted. The Android module's Spotless cannot
 target this directory (Spotless requires all target files to live under

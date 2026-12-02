@@ -5,10 +5,10 @@ oncall("executorch")
 
 # NOTE: the platform-neutral sources live in the shared source directory
 # extension/java/src/main/java (see extension/java/README.md for the
-# contract) and are consumed here as filegroup labels exported from
-# extension/java/BUCK, so the Android targets keep their historical names,
-# ownership, and attributes (required_for_source_only_abi, pure_kotlin,
-# deps). Log.kt is the Android-backed implementation of the
+# contract) and are consumed here as per-file export_file labels exported
+# from extension/java/BUCK, so the Android targets keep their historical
+# names, ownership, and attributes (required_for_source_only_abi,
+# pure_kotlin, deps). Log.kt is the Android-backed implementation of the
 # org.pytorch.executorch.Log facade that the shared sources reference, so
 # :executorch compiles one class more than before the move.
 
@@ -18,7 +18,15 @@ non_fbcode_target(_kind = fb_android_library,
     required_for_source_only_abi = True,
     srcs = [
         "executorch_android/src/main/java/org/pytorch/executorch/Log.kt",
-        "//xplat/executorch/extension/java:core_sources",
+        "//xplat/executorch/extension/java:src/main/java/org/pytorch/executorch/BackendOptionsMap.kt",
+        "//xplat/executorch/extension/java:src/main/java/org/pytorch/executorch/DType.kt",
+        "//xplat/executorch/extension/java:src/main/java/org/pytorch/executorch/EValue.kt",
+        "//xplat/executorch/extension/java:src/main/java/org/pytorch/executorch/ExecuTorchRuntime.kt",
+        "//xplat/executorch/extension/java:src/main/java/org/pytorch/executorch/ExecutorchRuntimeException.kt",
+        "//xplat/executorch/extension/java:src/main/java/org/pytorch/executorch/MethodMetadata.kt",
+        "//xplat/executorch/extension/java:src/main/java/org/pytorch/executorch/Module.kt",
+        "//xplat/executorch/extension/java:src/main/java/org/pytorch/executorch/Tensor.kt",
+        "//xplat/executorch/extension/java:src/main/java/org/pytorch/executorch/annotations/Experimental.kt",
     ],
     autoglob = False,
     language = "KOTLIN",
@@ -36,7 +44,8 @@ non_fbcode_target(_kind = fb_android_library,
     name = "executorch_training",
     warnings_as_errors = False,
     srcs = [
-        "//xplat/executorch/extension/java:training_sources",
+        "//xplat/executorch/extension/java:src/main/java/org/pytorch/executorch/training/SGD.kt",
+        "//xplat/executorch/extension/java:src/main/java/org/pytorch/executorch/training/TrainingModule.kt",
     ],
     autoglob = False,
     language = "KOTLIN",
@@ -51,7 +60,10 @@ non_fbcode_target(_kind = fb_android_library,
     name = "executorch_llama",
     warnings_as_errors = False,
     srcs = [
-        "//xplat/executorch/extension/java:llm_sources",
+        "//xplat/executorch/extension/java:src/main/java/org/pytorch/executorch/extension/llm/LlmCallback.kt",
+        "//xplat/executorch/extension/java:src/main/java/org/pytorch/executorch/extension/llm/LlmGenerationConfig.kt",
+        "//xplat/executorch/extension/java:src/main/java/org/pytorch/executorch/extension/llm/LlmModule.kt",
+        "//xplat/executorch/extension/java:src/main/java/org/pytorch/executorch/extension/llm/LlmModuleConfig.kt",
     ],
     autoglob = False,
     language = "KOTLIN",

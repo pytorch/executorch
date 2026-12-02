@@ -1,36 +1,31 @@
 load("@fbcode_macros//build_defs:build_file_migration.bzl", "non_fbcode_target")
-load("@fbcode_macros//build_defs:native_rules.bzl", "buck_filegroup")
+load("@fbsource//tools/build_defs:fb_native_wrapper.bzl", "fb_native")
 
 oncall("executorch")
 
 # Shared platform-neutral Java/Kotlin sources, compiled in place by each
-# platform artifact (see README.md in this directory). Exported as filegroup
-# labels so consuming targets never need parent-relative ("../") source paths.
+# platform artifact (see README.md in this directory). Each file is exported
+# individually via export_file, named by its path relative to this package, so
+# consuming targets reference the file target directly in srcs, e.g.
+# "//xplat/executorch/extension/java:src/main/java/org/pytorch/executorch/Module.kt".
+# Per-file export_file targets (instead of filegroups over globs) are the
+# pattern the internal xplat build validates for shared sources.
 #
-# These filegroups exist only in xplat (non_fbcode_target), matching the
+# These targets exist only in xplat (non_fbcode_target), matching the
 # consuming Android targets in extension/android/BUCK, which are also
 # xplat-only. The globs are intentionally not recursive: they cover exactly
 # the root package, annotations/, training/ and extension/llm/. A source
 # added to any NEW subpackage must be added to a glob here explicitly.
 # ASR sources are Gradle-only for now; see README.md.
 
-non_fbcode_target(_kind = buck_filegroup,
-    name = "core_sources",
-    srcs = glob([
-        "src/main/java/org/pytorch/executorch/*.kt",
-        "src/main/java/org/pytorch/executorch/annotations/*.kt",
-    ]),
-    visibility = ["PUBLIC"],
-)
-
-non_fbcode_target(_kind = buck_filegroup,
-    name = "training_sources",
-    srcs = glob(["src/main/java/org/pytorch/executorch/training/*.kt"]),
-    visibility = ["PUBLIC"],
-)
-
-non_fbcode_target(_kind = buck_filegroup,
-    name = "llm_sources",
-    srcs = glob(["src/main/java/org/pytorch/executorch/extension/llm/*.kt"]),
-    visibility = ["PUBLIC"],
-)
+for src in glob([
+    "src/main/java/org/pytorch/executorch/*.kt",
+    "src/main/java/org/pytorch/executorch/annotations/*.kt",
+    "src/main/java/org/pytorch/executorch/training/*.kt",
+    "src/main/java/org/pytorch/executorch/extension/llm/*.kt",
+]):
+    non_fbcode_target(_kind = fb_native.export_file,
+        name = src,
+        src = src,
+        visibility = ["PUBLIC"],
+    )
