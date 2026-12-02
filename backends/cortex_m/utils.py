@@ -476,20 +476,45 @@ def to_physical_order(logical_pad: list[int], tensor: torch.Tensor) -> list[int]
     return [logical_pad[_NHWC_DIM_ORDER[i]] for i in range(4)]
 
 
-def is_channel_broadcast(tensor1: torch.Tensor, tensor2: torch.Tensor) -> bool:
-    """
-    Check if tensor1 is broadcasted to tensor2 along channel dimension.
-    Assumes tensor2 has shape [N, C, ...] and tensor1 has shape [N, 1, ...] or [1, C, ...].
-    """
-    if tensor1.dim() != tensor2.dim():
-        return False
-    if not is_channels_last(tensor1):
-        return False
-    if not is_channels_last(tensor2):
-        return False
+def channel_broadcast_operand(
+    lhs: torch.Tensor, rhs: torch.Tensor
+) -> torch.Tensor | None:
+    """Return the full operand for a [1, C, 1, 1] broadcast by shape."""
+    if lhs.dim() != 4 or rhs.dim() != 4:
+        return None
+    if lhs.shape == (1, rhs.size(1), 1, 1):
+        return rhs
+    if rhs.shape == (1, lhs.size(1), 1, 1):
+        return lhs
+    return None
 
-    channel_match = tensor1.size(1) == tensor2.size(1)
-    tensor1_channels_only = tensor1.numel() == tensor1.size(1)
-    tensor2_channels_only = tensor2.numel() == tensor2.size(1)
 
-    return channel_match and (tensor1_channels_only or tensor2_channels_only)
+def arithmetic_output_template(
+    lhs: torch.Tensor, rhs: torch.Tensor, *, allow_channel_broadcast: bool
+) -> torch.Tensor | None:
+    """Select the operand defining the Cortex-M arithmetic output shape and layout.
+
+    quantized_add (including subtraction) and quantized_mul allow channel
+    broadcasting. quantized_div requires equal shapes. Singleton axes do
+    not affect physical order and empty outputs require no reads.
+
+    For equal shapes, add and multiply use the right operand as the output
+    template and division uses the left. Return None if the kernel cannot
+    consume the operands in their current layouts or shapes.
+    """
+    if lhs.shape == rhs.shape:
+        if lhs.numel() != 0 and [
+            axis for axis in lhs.dim_order() if lhs.size(axis) != 1
+        ] != [axis for axis in rhs.dim_order() if rhs.size(axis) != 1]:
+            return None
+        return rhs if allow_channel_broadcast else lhs
+
+    if not allow_channel_broadcast:
+        return None
+    full = channel_broadcast_operand(lhs, rhs)
+    if full is None or full.numel() == 0 or full.size(1) == 1:
+        return full
+    innermost = next(
+        axis for axis in reversed(full.dim_order()) if full.size(axis) != 1
+    )
+    return full if innermost == 1 else None

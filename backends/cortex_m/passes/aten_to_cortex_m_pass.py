@@ -22,6 +22,8 @@ from executorch.backends.cortex_m.quantizer.quantization_configs import (
 from executorch.backends.cortex_m.target_config import CortexMTargetConfig
 
 from executorch.backends.cortex_m.utils import (
+    arithmetic_output_template,
+    channel_broadcast_operand,
     has_qparams,
     is_foldable_alpha,
     minimum_maximum_meta_kernel,
@@ -996,6 +998,99 @@ def _get_dequantize_per_tensor_replacement(
     )
 
 
+def _make_arithmetic_fill(node: Node, factory: Node, reference: Node) -> Node:
+    with node.graph.inserting_before(node):
+        filled = node.graph.create_node(
+            "call_function",
+            target=exir_ops.edge.aten.fill.Scalar,
+            args=(reference, factory.args[1]),
+        )
+        filled.meta["val"] = compute_meta_val(filled)
+        return filled
+
+
+def _reuse_or_copy_layout(node: Node, arg: Node, order: list[int]) -> Node:
+    copy_op = exir_ops.edge.dim_order_ops._to_dim_order_copy.default
+    for user in arg.users:
+        if (
+            user.target == copy_op
+            and user.kwargs == {"dim_order": order}
+            and user < node
+        ):
+            return user
+    with node.graph.inserting_before(node):
+        aligned = node.graph.create_node(
+            "call_function",
+            target=copy_op,
+            args=(arg,),
+            kwargs={"dim_order": order},
+        )
+        aligned.meta["val"] = compute_meta_val(aligned)
+        return aligned
+
+
+def _align_operand(
+    node: Node, arg: Node, value: torch.Tensor, order: list[int]
+) -> Node:
+    if list(value.dim_order()) == order:
+        return arg
+    if arg.target == exir_ops.edge.aten.full.default:
+        # The broadcast vector cannot supply the fill's shape.
+        with node.graph.inserting_before(node):
+            reference = node.graph.create_node(
+                "call_function",
+                target=exir_ops.edge.dim_order_ops._empty_dim_order.default,
+                args=(arg.args[0],),
+                kwargs={"dtype": value.dtype, "dim_order": order},
+            )
+            reference.meta["val"] = compute_meta_val(reference)
+        return _make_arithmetic_fill(node, arg, reference)
+
+    return _reuse_or_copy_layout(node, arg, order)
+
+
+def _align_arithmetic_inputs(
+    node: Node, *, allow_channel_broadcast: bool
+) -> tuple[Node, Node]:
+    """Align mixed layouts and contiguous fills introduced by ConvertFullLikeToFullPass."""
+    lhs, rhs = cast(Node, node.args[0]), cast(Node, node.args[1])
+    left = get_first_fake_tensor(lhs)
+    right = get_first_fake_tensor(rhs)
+    template = arithmetic_output_template(
+        left, right, allow_channel_broadcast=allow_channel_broadcast
+    )
+    if template is not None:
+        return lhs, rhs
+
+    if left.shape == right.shape:
+        if left.dtype == right.dtype and rhs.target == exir_ops.edge.aten.full.default:
+            return lhs, _make_arithmetic_fill(node, rhs, lhs)
+        order = list(get_first_fake_tensor(node).dim_order())
+        if order not in (list(range(left.dim())), [0, 2, 3, 1]):
+            raise RuntimeError(
+                f"{node.target} cannot preserve output dim order {order}"
+            )
+        return _align_operand(node, lhs, left, order), _align_operand(
+            node, rhs, right, order
+        )
+
+    activation = (
+        channel_broadcast_operand(left, right) if allow_channel_broadcast else None
+    )
+    if activation is None:
+        raise RuntimeError(
+            f"{node.target} cannot broadcast {left.shape} and {right.shape}"
+        )
+    operand = lhs if activation is left else rhs
+    if operand.target != exir_ops.edge.aten.full.default:
+        raise RuntimeError(
+            f"{node.target} cannot preserve broadcast activation layout {activation.dim_order()}"
+        )
+    if activation is left:
+        return _align_operand(node, lhs, left, [0, 2, 3, 1]), rhs
+    return lhs, _align_operand(node, rhs, right, [0, 2, 3, 1])
+
+
 @AtenToCortexMPass.register_dialect_substitution(exir_ops.edge.aten.add.Tensor)
 @AtenToCortexMPass.register_dialect_substitution(exir_ops.edge.aten.sub.Tensor)
 def _get_add_replacement(
@@ -1068,12 +1163,13 @@ def _get_add_replacement(
     activation_min = node.meta["output_qparams"][0].qmin
     activation_max = node.meta["output_qparams"][0].qmax
 
+    lhs, rhs = _align_arithmetic_inputs(node, allow_channel_broadcast=True)
     args = (
-        node.args[0],
+        lhs,
         zero_point1,
         input1_mult,
         input1_shift,
-        node.args[1],
+        rhs,
         zero_point2,
         input2_mult,
         input2_shift,
@@ -1104,10 +1200,11 @@ def _get_mul_replacement(
     output_mult, output_shift = quantize_multiplier_aot(
         (scale1 * scale2) / output_scale
     )
+    lhs, rhs = _align_arithmetic_inputs(node, allow_channel_broadcast=True)
     args = (
-        node.args[0],
+        lhs,
         zero_point1,
-        node.args[1],
+        rhs,
         zero_point2,
         output_zero_point,
         output_mult,
@@ -1135,10 +1232,11 @@ def _get_div_replacement(
     # carry the effective scale directly rather than encoding it as a
     # multiplier/shift pair (as quantized_mul/add do).
     effective_scale = float(scale1 / (scale2 * output_scale))
+    lhs, rhs = _align_arithmetic_inputs(node, allow_channel_broadcast=False)
     args = (
-        node.args[0],
+        lhs,
         zero_point1,
-        node.args[1],
+        rhs,
         zero_point2,
         output_zero_point,
         effective_scale,
