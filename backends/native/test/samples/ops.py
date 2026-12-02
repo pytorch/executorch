@@ -16,9 +16,12 @@ from executorch.backends.native.test.samples import (
     embedding,
     gdn,
     gelu,
+    global_max,
     linear,
+    log10,
     moe,
     pad_pool,
+    reflection_pad,
 )
 from executorch.backends.native.test.samples.cases import Case
 from executorch.backends.native.test.samples.record import DTYPES
@@ -39,6 +42,9 @@ def ops() -> dict[str, Op]:
         "max_pool2d": Op(pad_pool.max_pool2d_cases),
         "gelu": Op(gelu.cases),
         "ne": Op(core_ops.ne_cases),
+        "where": Op(core_ops.where_cases),
+        "scalar_tensor": Op(core_ops.scalar_tensor_cases),
+        "full": Op(core_ops.full_cases),
         "split": Op(core_ops.split_cases),
         "softplus": Op(core_ops.softplus_cases),
         "topk": Op(core_ops.topk_cases),
@@ -56,4 +62,9 @@ def ops() -> dict[str, Op]:
         "sdpa": Op(attention.sdpa_cases, dtypes=("f32",)),
         "sdpa_grouped": Op(attention.sdpa_grouped_cases, dtypes=("f32", "f16")),
         "rms_norm": Op(core_ops.rms_norm_cases, dtypes=("f32",)),
+        "reflection_pad1d": Op(reflection_pad.cases_1d),
+        "reflection_pad2d": Op(reflection_pad.cases_2d),
+        "reflection_pad3d": Op(reflection_pad.cases_3d),
+        "log10": Op(log10.cases, dtypes=("f32",)),
+        "global_max": Op(global_max.cases),
     }
