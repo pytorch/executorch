@@ -52,9 +52,17 @@ def test_conv2d_tosa_INT():
                 *tuple(
                     [
                         mode.from_tensor(i) if isinstance(i, torch.Tensor) else i
-                        for i in sample_input
+                        for i in (
+                            *sample_input[:3],
+                            sample_input[4],
+                            sample_input[3],
+                            *sample_input[5:],
+                        )
                     ]
-                )
+                ),
+                input_zp=0,
+                weight_zp=0,
+                acc_type="FP32" if sample_input[0].dtype.is_floating_point else "INT32",
             )
             assert (
                 output.dtype == expected_output_type
@@ -112,9 +120,19 @@ def test_conv2d_invalid_tosa_INT():
                     *tuple(
                         [
                             mode.from_tensor(i) if isinstance(i, torch.Tensor) else i
-                            for i in sample_input
+                            for i in (
+                                *sample_input[:3],
+                                sample_input[4],
+                                sample_input[3],
+                                *sample_input[5:],
+                            )
                         ]
-                    )
+                    ),
+                    input_zp=0,
+                    weight_zp=0,
+                    acc_type=(
+                        "FP32" if sample_input[0].dtype.is_floating_point else "INT32"
+                    ),
                 )
 
 
@@ -154,9 +172,17 @@ def test_conv2d_tosa_FP():
                 *tuple(
                     [
                         mode.from_tensor(i) if isinstance(i, torch.Tensor) else i
-                        for i in sample_input
+                        for i in (
+                            *sample_input[:3],
+                            sample_input[4],
+                            sample_input[3],
+                            *sample_input[5:],
+                        )
                     ]
-                )
+                ),
+                input_zp=0,
+                weight_zp=0,
+                acc_type="FP32" if sample_input[0].dtype.is_floating_point else "INT32",
             )
             assert (
                 output.dtype == expected_output_type
@@ -214,7 +240,17 @@ def test_conv2d_invalid_tosa_FP():
                     *tuple(
                         [
                             mode.from_tensor(i) if isinstance(i, torch.Tensor) else i
-                            for i in sample_input
+                            for i in (
+                                *sample_input[:3],
+                                sample_input[4],
+                                sample_input[3],
+                                *sample_input[5:],
+                            )
                         ]
-                    )
+                    ),
+                    input_zp=0,
+                    weight_zp=0,
+                    acc_type=(
+                        "FP32" if sample_input[0].dtype.is_floating_point else "INT32"
+                    ),
                 )

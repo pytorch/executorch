@@ -27,6 +27,7 @@ supported_program_type_table: Dict[type, type] = {
     core_schema.Int: int,
     core_schema.Double: float,
     core_schema.Bool: bool,
+    core_schema.Null: type(None),
 }
 
 
@@ -194,6 +195,8 @@ class BundledProgram:
             bundled_values.append(bp_schema.Value(val=bp_schema.Bool(bool_val=val)))
         elif type(val) is float:
             bundled_values.append(bp_schema.Value(val=bp_schema.Double(double_val=val)))
+        elif val is None:
+            bundled_values.append(bp_schema.Value(val=None))
         else:
             assert 0, "Unsupported primitive type received."
 
@@ -210,6 +213,54 @@ class BundledProgram:
             }
 
         return deserialize_program_method_io(program)
+
+    def _get_program_input(
+        self, program: core_schema.Program, plan_idx: int, input_idx: int
+    ) -> core_schema.KernelTypes:
+        return (
+            program.execution_plan[plan_idx]
+            .values[program.execution_plan[plan_idx].inputs[input_idx]]
+            .val
+        )
+
+    def _get_program_output(
+        self, program: core_schema.Program, plan_idx: int, output_idx: int
+    ) -> core_schema.KernelTypes:
+        return (
+            program.execution_plan[plan_idx]
+            .values[program.execution_plan[plan_idx].outputs[output_idx]]
+            .val
+        )
+
+    def _get_input_dtype(
+        self, program: core_schema.Program, plan_idx: int, input_idx: int
+    ) -> torch.dtype:
+        return get_scalar_type(
+            # pyre-fixme[16]: now assert all input and outputs is in tenor type. Support multuple datatypes in the future.
+            self._get_program_input(program, plan_idx, input_idx).scalar_type
+        )
+
+    def _get_input_type(
+        self, program: core_schema.Program, plan_idx: int, input_idx: int
+    ) -> type:
+        type_lookup = {
+            core_schema.Int: int,
+            core_schema.Bool: bool,
+            core_schema.Double: float,
+            core_schema.Null: type(None),
+        }
+        # pyre-fixme[6]: Incompatible parameter type [6]: In call `dict.__getitem__`, for 1st positional only parameter
+        # expected `Type[Union[core_schema.Bool, core_schema.Double, core_schema.Int]]` but got `Type[Union[core_schema.Bool, core_schema.Double, core_schema.Int, core_schema.Tensor, BoolList, DoubleList,
+        # IntList, Null, OptionalTensorList, String, TensorList]]`.
+        return type_lookup[type(self._get_program_input(program, plan_idx, input_idx))]
+
+    def _get_output_dtype(
+        self, program: core_schema.Program, plan_idx: int, output_idx: int
+    ) -> torch.dtype:
+        return get_scalar_type(
+            # pyre-ignore[16]: now assert all outputs is in tensor type.
+            self._get_program_output(program, plan_idx, output_idx).scalar_type
+        )
 
     def _assert_valid_bundle(
         self,
