@@ -4484,6 +4484,68 @@ TEST(GgmlEngineTest, WhereKeepsItsGatherInsideTheCandidates) {
   EXPECT_EQ(y, (std::vector<float>{20.0f, 11.0f, 22.0f, 23.0f}));
 }
 
+// full(size) declared as a [2, 3] F32 output.
+std::vector<uint8_t> make_full_program(const std::vector<int64_t>& size) {
+  TestProgram program;
+  program.input("x", fbs::ScalarType::FLOAT, {2, 3});
+  program.call(
+      "filled",
+      "torch.ops.aten.full.default",
+      {{"size", size}, {"fill_value", 0.5}},
+      fbs::ScalarType::FLOAT,
+      {2, 3});
+  program.call(
+      "y",
+      "torch.ops.aten.add.Tensor",
+      {{"self", std::string("x")}, {"other", std::string("filled")}},
+      fbs::ScalarType::FLOAT,
+      {2, 3});
+  return program.finish("y");
+}
+
+TEST(GgmlEngineTest, FullRefusesASizeItsOutputDoesNotDeclare) {
+  for (const std::vector<int64_t>& size :
+       {std::vector<int64_t>{65536, 65536, 16},
+        std::vector<int64_t>{
+            int64_t{1} << 20, int64_t{1} << 20, 1 << 20, 1 << 20},
+        std::vector<int64_t>{3, 2}}) {
+    SCOPED_TRACE(size.size());
+    expect_compile_error(make_full_program(size), "does not fit its output");
+  }
+  auto host = GgmlEngineHost::create();
+  auto context = make_context(*host, make_full_program({2, 3}));
+  auto executable = context->compile("forward");
+  const std::vector<float> x{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+  executable->set_input(0, x.data(), x.size(), ScalarType::Float);
+  executable->execute();
+  std::vector<float> y(6);
+  executable->get_output(0, y.data(), y.size(), ScalarType::Float);
+  EXPECT_EQ(y, (std::vector<float>{1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f}));
+}
+
+TEST(GgmlEngineTest, FullFillsF16OutputsDirectly) {
+  // An F16 full is one F16 fill; it holds 0.3 rounded to F16.
+  TestProgram program;
+  program.call(
+      "filled",
+      "torch.ops.aten.full.default",
+      {{"size", std::vector<int64_t>{2, 3}}, {"fill_value", 0.3}},
+      fbs::ScalarType::HALF,
+      {2, 3});
+  auto host =
+      GgmlEngineHost::create(GgmlEngineOptions{.print_graph_ops = true});
+  auto context = make_context(*host, program.finish("filled"));
+  auto executable = context->compile("forward");
+  ::testing::internal::CaptureStderr();
+  executable->execute();
+  const std::string ops = ::testing::internal::GetCapturedStderr();
+  EXPECT_NE(ops.find(" FILL=1"), std::string::npos) << ops;
+  EXPECT_EQ(ops.find(" CPY="), std::string::npos) << ops;
+  std::vector<float> y(6);
+  executable->get_output(0, y.data(), y.size(), ScalarType::Float);
+  EXPECT_EQ(y, std::vector<float>(6, 1229.0f / 4096));
+}
+
 // A split of an [extent] F32 input into `pieces` declared [1] outputs, with
 // `args` after self and dim 0; returns the first piece.
 std::vector<uint8_t> make_split_program(
