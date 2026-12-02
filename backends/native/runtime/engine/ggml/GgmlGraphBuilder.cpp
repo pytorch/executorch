@@ -962,6 +962,8 @@ void GraphBuilder::lower(const Node& node) {
     lower_compare(node, Comparison::Le);
   } else if (key == "aten.lt.Tensor" || key == "aten.lt.Scalar") {
     lower_compare(node, Comparison::Lt);
+  } else if (key == "aten.ge.Tensor" || key == "aten.ge.Scalar") {
+    lower_compare(node, Comparison::Ge);
   } else if (key == "aten.ne.Tensor" || key == "aten.ne.Scalar") {
     lower_compare(node, Comparison::Ne);
   } else if (key == "aten.where.self") {
