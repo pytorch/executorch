@@ -548,3 +548,47 @@ class AffineQDQFusionTest(unittest.TestCase):
         )
         self.assertEqual(fused.args[0].meta["val"].dtype, torch.int8)
         torch.testing.assert_close(program.module()(inp), expected)
+
+
+class UnobservedClaimTest(unittest.TestCase):
+    def test_node_reading_dequantize_is_claimed_and_fused(self) -> None:
+        program = _affine_dq_relu((2, 1), bounds=True, zero_point=True)
+        quantizer = OpQuantizer(
+            torch.ops.aten.relu.default,
+            torch.ops.fused_quant.relu.default,
+            QuantizationConfig(None, None, None, None),
+            activation_names=(),
+            other_names=("input",),
+        )
+        (relu,) = program.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.relu.default
+        )
+
+        quantizer.annotate(program.graph_module)
+        FusedQuantQuantizer([quantizer]).fuse(program)
+
+        self.assertTrue(relu.meta["custom"][QUANTIZED_KEY])
+        (fused,) = program.graph.find_nodes(
+            op="call_function", target=torch.ops.fused_quant.relu.default
+        )
+        self.assertEqual(fused.args[0].meta["val"].dtype, torch.int8)
+
+    def test_float_node_is_not_claimed(self) -> None:
+        builder = ProgramBuilder(mode=IrMode.ATEN)
+        x = builder.placeholder("x", torch.randn(2, 4))
+        builder.output([builder.call_operator(torch.ops.aten.relu.default, (x,))])
+        program = builder.get_program()
+        quantizer = OpQuantizer(
+            torch.ops.aten.relu.default,
+            torch.ops.fused_quant.relu.default,
+            QuantizationConfig(None, None, None, None),
+            activation_names=(),
+            other_names=("input",),
+        )
+
+        quantizer.annotate(program.graph_module)
+
+        (relu,) = program.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.relu.default
+        )
+        self.assertNotIn(QUANTIZED_KEY, relu.meta.get("custom", {}))
