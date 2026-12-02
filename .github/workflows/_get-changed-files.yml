@@ -47,6 +47,13 @@ jobs:
           EVENT_NAME="${{ github.event_name }}"
           REPO="${{ github.repository }}"
 
+          get_changed_paths() {
+            local response filtered
+            response=$(gh api "$@") || return 1
+            filtered=$(printf '%s' "$response" | jq -r "$FILTER") || return 1
+            printf '%s' "$filtered" | tr '\n' ' ' | sed 's/ $//'
+          }
+
           # PR context: list files modified by the PR.
           if [ "$EVENT_NAME" = "pull_request" ] || [ "$EVENT_NAME" = "pull_request_target" ]; then
             echo "Running in PR context"
@@ -55,8 +62,9 @@ jobs:
             if [ "$INCLUDE_REMOVED_PATHS" = "true" ]; then
               FILTER='add as $files | (if ($files | length) >= 3000 then "*" else empty end), ($files[] | .filename, (.previous_filename // empty))'
             fi
-            CHANGED_FILES=$(gh api "repos/$REPO/pulls/$PR_NUMBER/files" --paginate --slurp \
-              | jq -r "$FILTER" | tr '\n' ' ' | sed 's/ $//')
+            if ! CHANGED_FILES=$(get_changed_paths "repos/$REPO/pulls/$PR_NUMBER/files" --paginate --slurp); then
+              CHANGED_FILES="*"
+            fi
 
             if [ -z "$CHANGED_FILES" ]; then
               echo "No changed files found, setting to '*'"
@@ -92,9 +100,9 @@ jobs:
               # treat a result at that limit as complete.
               FILTER='(.files // []) as $files | (if ($files | length) >= 300 then "*" else empty end), ($files[] | .filename, (.previous_filename // empty))'
             fi
-            CHANGED_FILES=$(gh api "repos/$REPO/compare/$BEFORE...$AFTER" \
-              --jq "$FILTER" 2>/dev/null \
-              | tr '\n' ' ' | sed 's/ $//' || echo "")
+            if ! CHANGED_FILES=$(get_changed_paths "repos/$REPO/compare/$BEFORE...$AFTER"); then
+              CHANGED_FILES="*"
+            fi
 
             if [ -z "$CHANGED_FILES" ]; then
               echo "Compare returned empty; setting changed files to '*'"

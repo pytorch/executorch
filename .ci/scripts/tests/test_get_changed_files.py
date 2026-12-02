@@ -54,6 +54,7 @@ class ChangedFilesTest(unittest.TestCase):
                 '    query = sys.argv[sys.argv.index("--jq") + 1]\n'
                 '    sys.exit(subprocess.run(["jq", "-r", query], input=json.dumps(data), text=True).returncode)\n'
                 "print(json.dumps(data))\n"
+                "if os.environ.get('FAIL_API') == 'after': sys.exit(1)\n"
             )
             output = root / "output"
             # Invoke the fixture with this interpreter rather than relying on
@@ -123,6 +124,15 @@ class ChangedFilesTest(unittest.TestCase):
         self.assertEqual(self.run_workflow({"files": []}), "*")
         self.assertEqual(self.run_workflow({}, fail=True), "*")
         self.assertEqual(self.run_workflow({}, before="0" * 40), "*")
+
+    def test_partial_api_results_and_invalid_file_data_force_full_coverage(self):
+        files = [{"filename": "docs/a.md", "status": "modified"}]
+        for event, response in [("push", {"files": files}), ("pull_request", files)]:
+            with self.subTest(event=event):
+                self.assertEqual(self.run_workflow(response, event, fail="after"), "*")
+        self.assertEqual(
+            self.run_workflow([*files, "invalid file record"], "pull_request"), "*"
+        )
 
     def test_default_explicit_file_consumers_only_receive_current_paths(self):
         files = [

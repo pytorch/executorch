@@ -302,6 +302,8 @@ jobs:
     name: unittest-cuda-runtime-windows-${{ matrix.cuda-version }}
     needs: [changed-files, run-decision]
     if: |
+      ((github.event_name == 'pull_request' || github.event_name == 'push') &&
+        contains(needs.changed-files.outputs.changed-files, '*')) ||
       contains(needs.changed-files.outputs.changed-files, 'backends/cuda') ||
       contains(needs.changed-files.outputs.changed-files, 'backends/aoti') ||
       contains(needs.changed-files.outputs.changed-files, 'extension/cuda') ||

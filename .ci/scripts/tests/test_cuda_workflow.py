@@ -116,6 +116,20 @@ def _model_quant(entry):
 
 
 class CudaWorkflowTest(unittest.TestCase):
+    def test_windows_runtime_unknown_changes_run_without_expanding_schedule(self):
+        workflow = yaml.safe_load(
+            (ROOT / ".github/workflows/cuda-windows.yml").read_text()
+        )
+        condition = workflow["jobs"]["unittest-cuda-runtime-windows"]["if"]
+        for event, ref, paths in [
+            ("pull_request", "refs/pull/1/merge", "*"),
+            ("push", "refs/heads/main", "* docs/a.md"),
+        ]:
+            self.assertTrue(evaluate_condition(condition, event, ref, paths))
+        self.assertFalse(
+            evaluate_condition(condition, "schedule", "refs/heads/main", "*")
+        )
+
     def test_build_matrix_covers_supported_cuda_versions(self):
         job = WORKFLOW["jobs"]["test-cuda-builds"]
         self.assertEqual(
