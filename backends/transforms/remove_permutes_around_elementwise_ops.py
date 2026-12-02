@@ -112,6 +112,7 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
             self._permutable_ops |= extra_permutable_ops
         # Ops with constant_pad_nd's ``pad`` argument, which a permutation remaps.
         self._pad_ops = {*self._PAD_OPS, *(extra_pad_ops or ())}
+        self._permutable_ops |= self._pad_ops
         # Per-op predicates gating permutability. The pass only reasons about
         # per-tensor quantization: a numel-1 qparam broadcasts identically under
         # any permutation, while a per-channel one is tied to an axis this pass
