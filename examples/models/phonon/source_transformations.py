@@ -26,9 +26,9 @@ per backend:
                           kernel = 2 * stride) incorrectly; this runs it as a
                           multiply and an overlap-add. MLX and CUDA use it for
                           the upsampler too, which conv_transpose1d_as_conv1d
-                          skips. XNNPACK uses it too: its lowering leaves
-                          depthwise 1-D transposed convolutions on its
-                          slower deconvolution.
+                          skips. On XNNPACK the multiply avoids dispatching
+                          16 depthwise phase convolutions for each
+                          single-step decoder frame.
   use_webgpu_compat_ops   WebGPU runtimes built before these runtime fixes
                           (off by default; --webgpu-compat-ops):
                             * native_layer_norm resize hook (the flow LM's
