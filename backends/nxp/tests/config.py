@@ -25,14 +25,19 @@ assert os.path.exists(
 
 OUTPUTS_DIR = pathlib.Path(os.getcwd()) / ".outputs"
 
+NEUTRON_TARGET = os.environ.get("NEUTRON_TARGET", "imxrt700")
+
 NSYS_PATH = pathlib.Path(shutil.which("nsys"))
-NSYS_CONFIG_PATH = os.path.join(
-    PROJECT_DIR, "backends", "nxp", "tests", "neutron-imxrt700.ini"
+# Only imxrt700 has an NSYS config. It is empty for the other targets.
+NSYS_CONFIG_PATH = (
+    os.path.join(PROJECT_DIR, "backends", "nxp", "tests", "neutron-imxrt700.ini")
+    if NEUTRON_TARGET == "imxrt700"
+    else ""
 )
 NSYS_FIRMWARE_PATH = os.path.join(
     os.path.dirname(eiq_neutron_sdk.__file__),
     "target",
-    "imxrt700",
+    NEUTRON_TARGET,
     "cmodel",
     "NeutronFirmware.elf",
 )
@@ -49,7 +54,7 @@ if not NEUTRON_TEST_PATH:
         / "nxp"
         / "executor_runner"
         / "build"
-        / "nxp_executor_runner"
+        / f"nxp_executor_runner-{NEUTRON_TARGET}"
     )
 assert os.path.exists(
     NEUTRON_TEST_PATH
