@@ -10,6 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from executorch.backends.native.test.samples import (
+    argmax,
     attention,
     core_ops,
     elu,
@@ -17,11 +18,14 @@ from executorch.backends.native.test.samples import (
     gdn,
     gelu,
     global_max,
+    glu,
     linear,
     log10,
+    matmul,
     moe,
     pad_pool,
     reflection_pad,
+    silu,
 )
 from executorch.backends.native.test.samples.cases import Case
 from executorch.backends.native.test.samples.record import DTYPES
@@ -38,6 +42,7 @@ def ops() -> dict[str, Op]:
         "elu": Op(elu.cases),
         "embedding": Op(embedding.cases),
         "linear": Op(linear.cases),
+        "matmul": Op(matmul.cases),
         "pad": Op(pad_pool.pad_cases),
         "max_pool2d": Op(pad_pool.max_pool2d_cases),
         "gelu": Op(gelu.cases),
@@ -60,6 +65,7 @@ def ops() -> dict[str, Op]:
         "ge": Op(attention.ge_cases),
         "index_put": Op(attention.index_put_cases, dtypes=("f32",)),
         "sdpa": Op(attention.sdpa_cases, dtypes=("f32",)),
+        "sdpa_bias": Op(attention.sdpa_bias_cases),
         "sdpa_grouped": Op(attention.sdpa_grouped_cases, dtypes=("f32", "f16")),
         "rms_norm": Op(core_ops.rms_norm_cases, dtypes=("f32",)),
         "reflection_pad1d": Op(reflection_pad.cases_1d),
@@ -67,4 +73,7 @@ def ops() -> dict[str, Op]:
         "reflection_pad3d": Op(reflection_pad.cases_3d),
         "log10": Op(log10.cases, dtypes=("f32",)),
         "global_max": Op(global_max.cases),
+        "glu": Op(glu.cases, dtypes=("f32",)),
+        "argmax": Op(argmax.cases),
+        "silu": Op(silu.cases),
     }

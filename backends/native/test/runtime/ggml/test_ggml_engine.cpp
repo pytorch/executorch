@@ -1002,6 +1002,31 @@ void expect_compile_error(
   expect_compile_error(*make_context(*host, program), message);
 }
 
+struct InvalidDimOpInput {
+  std::vector<int64_t> sizes;
+  fbs::ScalarType dtype;
+  std::optional<int64_t> dim;
+  const char* error;
+};
+
+void expect_dim_op_rejections(
+    const char* target,
+    fbs::ScalarType output_dtype,
+    const std::vector<InvalidDimOpInput>& cases) {
+  for (const auto& input : cases) {
+    SCOPED_TRACE(input.error);
+    TestProgram program;
+    program.input("x", input.dtype, input.sizes);
+    std::vector<std::pair<std::string, TestArg>> args{
+        {"self", std::string("x")}};
+    if (input.dim) {
+      args.emplace_back("dim", *input.dim);
+    }
+    program.call("y", target, args, output_dtype, {1});
+    expect_compile_error(program.finish("y"), input.error);
+  }
+}
+
 // Without activation quantization, a weight-only quantized linear runs on its
 // weights dequantized to F32: its result is the exact product, where ggml's
 // 8-bit activations put the GGUF one off by about 3e-2. Both GGUF and int4
@@ -1324,6 +1349,18 @@ TEST(GgmlEngineTest, RejectsIntegerGelu) {
       fbs::ScalarType::LONG,
       {2, 3});
   expect_compile_error(program.finish("y"), "floating-point");
+}
+
+TEST(GgmlEngineTest, RejectsUnsupportedGluBeforeExecution) {
+  constexpr auto kFloat = fbs::ScalarType::FLOAT;
+  expect_dim_op_rejections(
+      "torch.ops.aten.glu.default",
+      kFloat,
+      {{{3, 5}, kFloat, std::nullopt, "even size"},
+       {{}, kFloat, std::nullopt, "scalars"},
+       {{2, 4}, fbs::ScalarType::HALF, std::nullopt, "float32"},
+       {{0, 4}, kFloat, std::nullopt, "empty"},
+       {{2, 4}, kFloat, 2, "out of range"}});
 }
 
 // exp of x [4, 3], or of its transpose.
@@ -4371,6 +4408,18 @@ TEST(GgmlEngineTest, RejectsSumOverARepeatedDim) {
       fbs::ScalarType::FLOAT,
       {2, 4});
   expect_compile_error(program.finish("y"), "sum repeats a dimension");
+}
+
+TEST(GgmlEngineTest, RejectsUnsupportedArgmaxBeforeExecution) {
+  constexpr auto kFloat = fbs::ScalarType::FLOAT;
+  constexpr auto kLong = fbs::ScalarType::LONG;
+  expect_dim_op_rejections(
+      "torch.ops.aten.argmax.default",
+      kLong,
+      {{{0, 3}, kFloat, 1, "empty"},
+       {{2, 4}, kLong, std::nullopt, "floating-point"},
+       {{2, 4}, kFloat, 2, "out of range"},
+       {{}, kFloat, 1, "out of range"}});
 }
 
 TEST(GgmlEngineTest, AmaxOverTrailingDims) {

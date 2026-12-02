@@ -13,7 +13,7 @@ from collections.abc import Callable
 
 import torch
 import torch.nn.functional as F
-from executorch.backends.native.test.samples.cases import Case, Inputs
+from executorch.backends.native.test.samples.cases import Case, draws, Inputs
 from executorch.backends.native.test.samples.core_ops import (
     _NAN,
     _special_pairs,
@@ -205,6 +205,81 @@ def _decode(
 ) -> Case:
     calls = [(p, 1) for p in at]
     return Case(name, model, _attention_inputs(heads, kv_heads, dim, calls, keys))
+
+
+class _BiasedAttention(torch.nn.Module):
+    def __init__(self, gain: float = 1.0, gqa: bool = False) -> None:
+        super().__init__()
+        self.gain = gain
+        self.gqa = gqa
+
+    def forward(self, q, k, v, bias):
+        return F.scaled_dot_product_attention(
+            q, k, v, attn_mask=bias * self.gain, enable_gqa=self.gqa
+        )
+
+
+class _RelativePositionAttention(torch.nn.Module):
+    """Transformer-XL's position scores of q against relative keys r, shifted
+    to [T, T] as Conformer encoders do, as the bias of the content scores."""
+
+    def __init__(self, gain: float) -> None:
+        super().__init__()
+        self.gain = gain
+
+    def forward(self, q, k, v, r):
+        batch, heads, tokens, dim = q.shape
+        scores = F.pad(q @ r.transpose(-1, -2), pad=(1, 0))
+        scores = scores.view(batch, heads, -1, tokens)[:, :, 1:]
+        scores = scores.view(batch, heads, tokens, 2 * tokens - 1)[..., :tokens]
+        scale = dim**-0.5
+        return F.scaled_dot_product_attention(
+            q, k, v, attn_mask=scores * (scale * self.gain), scale=scale
+        )
+
+
+def _unattended_inputs() -> list[Inputs]:
+    """A mask hiding every key from two queries, which SDPA gives zeros, all
+    but one key from another, and giving one every key the lowest finite
+    value, which SDPA averages uniformly."""
+    generator = torch.Generator().manual_seed(0)
+    q = torch.randn(1, 2, 5, 16, generator=generator)
+    k = torch.randn(1, 2, 7, 16, generator=generator)
+    v = torch.randn(1, 2, 7, 16, generator=generator)
+    mask = torch.randn(1, 2, 5, 7, generator=generator) * 8.0
+    mask[0, 0, 1] = -torch.inf
+    mask[0, 1, 4] = -torch.inf
+    mask[0, 1, 2, 1:] = -torch.inf
+    mask[0, 0, 3] = torch.finfo(torch.float32).min
+    return [(q, k, v, mask)]
+
+
+def sdpa_bias_cases() -> list[Case]:
+    # Biases in the tens, as learned position scores reach, lose up to 2^-6
+    # in F16; a bias over keys only stays unsaturated at a smaller gain.
+    return [
+        Case(
+            "f32_bias",
+            _BiasedAttention(gain=32.0),
+            draws(2, (1, 4, 6, 32), (1, 4, 10, 32), (1, 4, 10, 32), (1, 4, 6, 10)),
+        ),
+        Case(
+            "f32_bias_broadcast",
+            _BiasedAttention(gain=4.0),
+            draws(2, (1, 4, 6, 32), (1, 4, 10, 32), (1, 4, 10, 32), (1, 1, 1, 10)),
+        ),
+        Case(
+            "f32_bias_gqa",
+            _BiasedAttention(gain=32.0, gqa=True),
+            draws(2, (1, 8, 6, 32), (1, 2, 10, 32), (1, 2, 10, 32), (1, 8, 6, 10)),
+        ),
+        Case(
+            "relative_position_bias",
+            _RelativePositionAttention(gain=8.0),
+            draws(2, (1, 8, 9, 64), (1, 8, 9, 64), (1, 8, 9, 64), (1, 8, 17, 64)),
+        ),
+        Case("f32_mask_unattended_rows", _BiasedAttention(), _unattended_inputs()),
+    ]
 
 
 def sdpa_cases() -> list[Case]:
@@ -420,4 +495,9 @@ def lt_cases() -> list[Case]:
 
 
 def ge_cases() -> list[Case]:
-    return _comparison(torch.ge)()
+    values = torch.tensor(
+        [[-float("inf"), -1.0, -0.0, 0.0, 0.25, 1.0, float("inf"), float("nan")]]
+    )
+    return _comparison(torch.ge)() + [
+        Case("scalar", _Fn(lambda x: (x >= 0.25).to(x.dtype)), [(values,)]),
+    ]

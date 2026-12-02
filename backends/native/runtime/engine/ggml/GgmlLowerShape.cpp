@@ -618,6 +618,83 @@ ggml_tensor* GraphBuilder::softmax_rows(ValueId id) const {
   return rows->op == GGML_OP_SOFT_MAX ? rows : nullptr;
 }
 
+void GraphBuilder::lower_argmax(const Node& node) {
+  if (gpu_) {
+    throw std::runtime_error("ggml: argmax is only supported on CPU");
+  }
+  const ValueId id = tensor_arg_id(node, "self", 0);
+  const ScalarType dtype = method_.graph.value(id).tensor_meta().dtype;
+  if (dtype != ScalarType::Float && dtype != ScalarType::Half &&
+      dtype != ScalarType::BFloat16) {
+    throw std::runtime_error("ggml: argmax requires a floating-point input");
+  }
+  TensorRef input = tensor(id);
+  const size_t rank = input.sizes.size();
+  const auto numel = static_cast<int64_t>(checked_numel(input.sizes));
+  if (numel == 0) {
+    throw std::runtime_error("ggml: argmax does not support empty tensors");
+  }
+  const NamedArgument* dim_arg = find_arg(node, "dim", 1);
+  const bool keepdim = bool_arg(node, "keepdim", 2, false);
+  std::vector<int64_t> sizes;
+  int64_t width = numel;
+  if (dim_arg == nullptr || dim_arg->arg.kind() == ArgKind::None) {
+    if (keepdim) {
+      sizes.assign(rank, 1);
+    }
+  } else if (rank == 0) {
+    // A zero-dim tensor reduces to itself over dim 0 or -1.
+    normalize_dim(int_value(dim_arg->arg), 1);
+  } else {
+    const auto dim =
+        static_cast<size_t>(normalize_dim(int_value(dim_arg->arg), rank));
+    width = input.sizes[dim];
+    std::vector<int64_t> order;
+    for (size_t i = 0; i < rank; ++i) {
+      if (i != dim) {
+        order.push_back(static_cast<int64_t>(i));
+        sizes.push_back(input.sizes[i]);
+      } else if (keepdim) {
+        sizes.push_back(1);
+      }
+    }
+    if (dim + 1 != rank) {
+      order.push_back(static_cast<int64_t>(dim));
+      input = permuted(input, order);
+    }
+  }
+  if (width > kExactF32Integer) {
+    throw std::runtime_error("ggml: argmax supports rows of up to 2^24 values");
+  }
+  ggml_context* ctx = instance_.context.get();
+  const int64_t count = numel / width;
+  ggml_tensor* rows =
+      ggml_reshape_2d(ctx, contiguous(half_as_f32(input.tensor)), width, count);
+  require_f32(node, rows);
+  // ggml's argmax keeps the last of equal values; eager keeps the first.
+  // Reflecting a row by width - 1 on the left puts it, reversed, in front of
+  // itself, where the last of the equal values is eager's first.
+  const auto reversed_argmax = [&](ggml_tensor* t) {
+    ggml_tensor* padded =
+        ggml_pad_reflect_1d(ctx, t, static_cast<int>(width - 1), 0);
+    ggml_tensor* reversed =
+        ggml_view_2d(ctx, padded, width, count, padded->nb[1], 0);
+    return ggml_cast(ctx, ggml_argmax(ctx, reversed), GGML_TYPE_F32);
+  };
+  ggml_tensor* nan = nan_mask(rows);
+  ggml_tensor* has_nan =
+      ggml_reshape_1d(ctx, ggml_step(ctx, ggml_sum_rows(ctx, nan)), count);
+  ggml_tensor* at_max = reversed_argmax(rows);
+  ggml_tensor* at_nan = reversed_argmax(nan);
+  // Eager ranks NaN above every value, so a row holding NaN returns its
+  // first NaN. Every index stays within 2^24, which F32 holds exactly.
+  ggml_tensor* reversed_index = ggml_add(
+      ctx, at_max, ggml_mul(ctx, has_nan, ggml_sub(ctx, at_nan, at_max)));
+  ggml_tensor* index = as_i32(ggml_scale_bias(
+      ctx, reversed_index, -1.0f, static_cast<float>(width - 1)));
+  set_single_output(node, TensorRef{reshape(ctx, index, sizes), sizes});
+}
+
 // Always sorted. Ties may come out in another order than PyTorch's.
 void GraphBuilder::lower_topk(const Node& node) {
   const TensorRef input = tensor_arg(node, "self", 0);

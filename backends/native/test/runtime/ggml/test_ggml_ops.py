@@ -583,6 +583,7 @@ def _run_ggml(  # noqa: C901
         elif line.startswith("ggml graph quantized matmuls:"):
             graph_ops["quantized_matmuls"] += int(line.split()[-1])
         elif line.startswith("ggml graph ops:"):
+            graph_ops["graph builds"] += 1
             graph_ops.update(
                 {op: int(n) for op, n in (item.split("=") for item in line.split()[3:])}
             )
@@ -2364,6 +2365,91 @@ class GgmlOpsTest(unittest.TestCase):
                 results = _run_ggml(
                     package, steps, outdir, 1, resize=True, max_cached_graphs=cache
                 )
+                for [(raw, shape)], inputs in zip(results, steps, strict=True):
+                    actual = torch.frombuffer(
+                        bytearray(raw), dtype=torch.float32
+                    ).reshape(shape)
+                    torch.testing.assert_close(actual, model(*inputs), atol=0, rtol=0)
+
+    def test_ge_tensor_scalar_and_bool(self):
+        nan, inf = float("nan"), float("inf")
+        x = torch.tensor([[-inf, -1.0, -0.0, 0.0, 0.25, 1.0, inf, nan]])
+        y = torch.tensor([[0.0, nan, 0.0, -0.0, 0.25, 0.5, inf, nan]])
+        self._check(Lambda(lambda x, y: (x >= y).float()), (x, y), atol=0, rtol=0)
+        for scalar in (nan, -inf, inf, 0.25):
+            with self.subTest(scalar=scalar):
+                self._check(
+                    Lambda(lambda x, scalar=scalar: (x >= scalar).float()),
+                    (x,),
+                    atol=0,
+                    rtol=0,
+                )
+        self._check(
+            Lambda(lambda x, y: ((x < 0) >= (y < 0)).float()),
+            (torch.tensor([[-1.0, 1.0]]), torch.tensor([[-1.0], [1.0]])),
+            atol=0,
+            rtol=0,
+        )
+
+    def test_ge_follows_eager_promotion(self):
+        x = torch.tensor([[0.5, 0.25, 0.75]])
+        for dtype in (torch.float16, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                self._check(
+                    Lambda(lambda x: (x >= 0.50001).float()),
+                    (x.to(dtype),),
+                    atol=0,
+                    rtol=0,
+                )
+        self._check(
+            Lambda(lambda x, y: (x >= y).float()),
+            (x.half(), torch.tensor(0.50001)),
+            atol=0,
+            rtol=0,
+        )
+        self._check(
+            Lambda(lambda i, h: (i >= h).float()),
+            (torch.tensor([[2051, 1, -3]]), torch.tensor([[2052.0, 0.0, -3.0]]).half()),
+            atol=0,
+            rtol=0,
+        )
+
+    def test_ge_checks_traced_integers(self):
+        self._check_traced_integer_compare(torch.ge)
+
+    def test_ge_checks_host_computed_integers(self):
+        self._check_host_computed_integer_compare(torch.ge)
+
+    def test_ge_dynamic_scalar_replay(self):
+        class ScalarGe(torch.nn.Module):
+            def forward(self, positions, tokens):
+                return (positions >= tokens.shape[0] - 4).float()
+
+        positions = torch.tensor([[-3, 0, 1, 5]])
+        steps = [(positions + i, torch.zeros(n)) for i, n in enumerate((5, 2, 5, 8))]
+        model = ScalarGe()
+        ep = torch.export.export(
+            model,
+            steps[0],
+            dynamic_shapes={"positions": None, "tokens": {0: Dim("n", min=2, max=8)}},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            outdir = Path(tmp)
+            package = outdir / "ge.ptn"
+            to_native(ep).save(str(package))
+            # Compilation builds one graph before the four executions.
+            for cache, builds in ((0, 5), (2, 4)):
+                ops = collections.Counter()
+                results = _run_ggml(
+                    package,
+                    steps,
+                    outdir,
+                    1,
+                    resize=True,
+                    max_cached_graphs=cache,
+                    graph_ops=ops,
+                )
+                self.assertEqual(ops["graph builds"], builds)
                 for [(raw, shape)], inputs in zip(results, steps, strict=True):
                     actual = torch.frombuffer(
                         bytearray(raw), dtype=torch.float32

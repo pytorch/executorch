@@ -486,6 +486,92 @@ void GraphBuilder::lower_index_put(const Node& node) {
   set_single_output(node, TensorRef{result, self.sizes});
 }
 
+namespace {
+
+void check_attention_mask(
+    const std::vector<int64_t>& sizes,
+    int64_t tokens,
+    int64_t keys) {
+  const size_t rank = sizes.size();
+  if (rank < 2 || rank > 4 ||
+      (sizes[rank - 2] != tokens && sizes[rank - 2] != 1) ||
+      sizes.back() != keys) {
+    throw std::runtime_error("ggml: attention mask must end in [T|1, S]");
+  }
+}
+
+// An F32 additive mask as soft_max_ext's bias: contiguous, a row per query,
+// broadcasting over the query's `heads` and `batch` as soft_max_ext requires.
+ggml_tensor* attention_bias(
+    ggml_context* ctx,
+    const TensorRef& mask,
+    int64_t tokens,
+    int64_t keys,
+    int64_t heads,
+    int64_t batch) {
+  check_attention_mask(mask.sizes, tokens, keys);
+  ggml_tensor* bias = mask.tensor;
+  if (heads % bias->ne[2] != 0 || batch % bias->ne[3] != 0) {
+    throw std::runtime_error(
+        "ggml: attention mask must broadcast over the query's batch and heads");
+  }
+  if (bias->ne[1] != tokens) {
+    return ggml_repeat_4d(ctx, bias, keys, tokens, bias->ne[2], bias->ne[3]);
+  }
+  return ggml_is_contiguous(bias) ? bias : ggml_cont(ctx, bias);
+}
+
+// Each row of `rows` where `keep` is 1, else zeros. As in lower_where, a row
+// select, so that no infinity of a dropped row reaches the result.
+ggml_tensor*
+rows_or_zeros(ggml_context* ctx, ggml_tensor* rows, ggml_tensor* keep) {
+  const int64_t width = rows->ne[0];
+  const int64_t count = ggml_nrows(rows);
+  ggml_tensor* flat = ggml_reshape_3d(ctx, rows, width, 1, count);
+  ggml_tensor* candidates =
+      ggml_concat(ctx, ggml_fill(ctx, flat, 0.0f), flat, /*dim=*/1);
+  ggml_tensor* picks =
+      ggml_cast(ctx, ggml_reshape_2d(ctx, keep, 1, count), GGML_TYPE_I32);
+  return ggml_reshape_4d(
+      ctx,
+      ggml_get_rows(ctx, candidates, picks),
+      width,
+      rows->ne[1],
+      rows->ne[2],
+      rows->ne[3]);
+}
+
+// softmax(scale * q k^T + bias) v unfused in F32, as llama.cpp attends with a
+// KQ bias. q [D, T, H, B], k [D, S, Hkv, B] and v [Dv, S, Hkv, B] (ggml
+// order) under bias [S, T, H|1, B|1] give [Dv, T, H, B], torch's [B, H, T, Dv].
+// A query whose bias row is all -inf attends no key, and torch's SDPA gives it
+// zeros; softmax would divide 0 by 0, so it attends under a zero bias instead
+// and its result is zeroed.
+ggml_tensor* biased_attention(
+    ggml_context* ctx,
+    ggml_tensor* q,
+    ggml_tensor* k,
+    ggml_tensor* v,
+    ggml_tensor* bias,
+    float scale) {
+  // x / 2 + FLT_MAX > 0 for every x but -inf and NaN.
+  constexpr float kMax = std::numeric_limits<float>::max();
+  ggml_tensor* attends = ggml_step(
+      ctx,
+      ggml_sum_rows(
+          ctx, ggml_step(ctx, ggml_scale_bias(ctx, bias, 0.5f, kMax))));
+  ggml_tensor* scores = ggml_mul_mat(ctx, k, q);
+  ggml_prec_set_acc(scores, GGML_PREC_F32);
+  ggml_tensor* weights = ggml_soft_max_ext(
+      ctx, scores, rows_or_zeros(ctx, bias, attends), scale, 0.0f);
+  ggml_tensor* result =
+      ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, v)), weights);
+  ggml_prec_set_acc(result, GGML_PREC_F32);
+  return ggml_mul(ctx, result, attends);
+}
+
+} // namespace
+
 ggml_tensor* GraphBuilder::attention_mask(
     ValueId id,
     int64_t tokens,
@@ -493,11 +579,7 @@ ggml_tensor* GraphBuilder::attention_mask(
     int64_t keys) {
   const TensorRef mask = tensor(id);
   const size_t rank = mask.sizes.size();
-  if (rank < 2 || rank > 4 ||
-      (mask.sizes[rank - 2] != tokens && mask.sizes[rank - 2] != 1) ||
-      mask.sizes.back() != keys) {
-    throw std::runtime_error("ggml: attention mask must end in [T|1, S]");
-  }
+  check_attention_mask(mask.sizes, tokens, keys);
   // Out-of-place repeat/scale/mul results, and views of them, are stable
   // until an explicit graph write to their storage (which invalidates this
   // cache). Reuse their additive F16 mask across attention ops; never cache
@@ -587,6 +669,8 @@ void GraphBuilder::lower_sdpa(const Node& node) {
   ggml_tensor* k = key.tensor;
   ggml_tensor* v = val.tensor;
   ggml_tensor* mask = nullptr;
+  ggml_tensor* bias = nullptr;
+  ggml_context* ctx = instance_.context.get();
   const NamedArgument* mask_arg = find_arg(node, "attn_mask", 3);
   if (mask_arg != nullptr && mask_arg->arg.kind() == ArgKind::Tensor &&
       valid(mask_arg->arg.as_tensor().id)) {
@@ -605,7 +689,7 @@ void GraphBuilder::lower_sdpa(const Node& node) {
       }
       const auto attended = [&](ggml_tensor* t) {
         return ggml_view_4d(
-            instance_.context.get(),
+            ctx,
             t,
             t->ne[0],
             keys - start,
@@ -619,7 +703,14 @@ void GraphBuilder::lower_sdpa(const Node& node) {
       k = attended(k);
       v = attended(v);
     }
-    mask = attention_mask(mask_id, tokens, start, keys);
+    // flash_attn_ext reads its mask in F16, which rounds an F32 additive
+    // bias, such as a relative position score, by up to 2^-11 of its value.
+    if (method_.graph.value(mask_id).tensor_meta().dtype == ScalarType::Float) {
+      bias = attention_bias(
+          ctx, tensor(mask_id), tokens, keys, query.sizes[1], query.sizes[0]);
+    } else {
+      mask = attention_mask(mask_id, tokens, start, keys);
+    }
   } else if (is_causal) {
     mask = causal_mask(tokens, keys, 0).tensor;
   }
@@ -627,7 +718,14 @@ void GraphBuilder::lower_sdpa(const Node& node) {
       1.0 / std::sqrt(static_cast<double>(query.sizes.back()));
   const float scale =
       static_cast<float>(float_arg(node, "scale", 6, default_scale, true));
-  ggml_context* ctx = instance_.context.get();
+  if (bias != nullptr) {
+    set_single_output(
+        node,
+        TensorRef{
+            biased_attention(ctx, as_f32(query.tensor), k, v, bias, scale),
+            {query.sizes[0], query.sizes[1], tokens, val.sizes[3]}});
+    return;
+  }
   // The kernels read the query as F32 and round it to the F16 key's dot
   // product type themselves (CPU vec_dot, Metal and CUDA shared memory), so
   // an F32 -> F16 cast that only makes the query match an F16 cache for
