@@ -77,6 +77,8 @@ NSYS_CONFIG_PATH = test_config.NSYS_CONFIG_PATH
 NSYS_FIRMWARE_PATH = test_config.NSYS_FIRMWARE_PATH
 NEUTRON_TEST_PATH = test_config.NEUTRON_TEST_PATH
 PROJECT_DIR = test_config.PROJECT_DIR
+# The NSYS config is passed only if the target has one.
+NSYS_CONFIG_ARG = f"--nsys_config {NSYS_CONFIG_PATH}" if NSYS_CONFIG_PATH else ""
 
 
 class ReferenceRunner(Enum):
@@ -204,7 +206,7 @@ def _run_delegated_executorch_program(
     )
 
     delegated_cmd = f"{NEUTRON_TEST_PATH} --model {delegated_model_path} {dataset_cli} {dataset_or_inputs} \
-        --output {npu_results_dir} --firmware {NSYS_FIRMWARE_PATH} --nsys {NSYS_PATH} --nsys_config {NSYS_CONFIG_PATH}"
+        --output {npu_results_dir} --firmware {NSYS_FIRMWARE_PATH} --nsys {NSYS_PATH} {NSYS_CONFIG_ARG}"
     execute_cmd(delegated_cmd)
 
     return exported_program, testing_dataset_dir, input_quant_spec
@@ -249,7 +251,7 @@ def _run_non_delegated_executorch_program(
     )
 
     non_delegated_cmd = f"{NEUTRON_TEST_PATH} --model {non_delegated_model_path} {dataset_cli} {dataset_or_inputs} \
-        --output {cpu_results_dir} --firmware {NSYS_FIRMWARE_PATH} --nsys {NSYS_PATH} --nsys_config {NSYS_CONFIG_PATH}"
+        --output {cpu_results_dir} --firmware {NSYS_FIRMWARE_PATH} --nsys {NSYS_PATH} {NSYS_CONFIG_ARG}"
     execute_cmd(non_delegated_cmd)
 
     return non_delegated_program.exported_program()
@@ -392,7 +394,7 @@ def assert_cortex_m():
 
 def assert_NSYS():
     assert os.path.exists(NSYS_PATH)
-    assert os.path.exists(NSYS_CONFIG_PATH)
+    assert not NSYS_CONFIG_PATH or os.path.exists(NSYS_CONFIG_PATH)
     assert os.path.exists(NSYS_FIRMWARE_PATH)
 
 

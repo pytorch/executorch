@@ -1052,5 +1052,5 @@ jobs:
         PYTHON_EXECUTABLE=python bash examples/nxp/run.sh cifar10
 
         # Run unit tests:
-        PYTHON_EXECUTABLE=python NXP_RUNNER_PATH="./examples/nxp/executor_runner/build/nxp_executor_runner" \
+        PYTHON_EXECUTABLE=python NXP_RUNNER_PATH="./examples/nxp/executor_runner/build/nxp_executor_runner-imxrt700" \
         bash backends/nxp/run_unittests.sh
