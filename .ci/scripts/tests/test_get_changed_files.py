@@ -6,6 +6,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,17 +20,28 @@ ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = yaml.safe_load(
     (ROOT / ".github/workflows/_get-changed-files.yml").read_text()
 )["jobs"]["get-changed-files"]["steps"][0]["run"]
+BASH = shutil.which("bash")
+if sys.platform == "win32":
+    git_bash = (
+        Path(os.environ.get("ProgramFiles", "C:/Program Files"))
+        / "Git/usr/bin/bash.exe"
+    )
+    if git_bash.is_file():
+        BASH = str(git_bash)
 
 
+@unittest.skipUnless(
+    BASH and shutil.which("jq"), "Workflow-script checks require bash and jq"
+)
 class ChangedFilesTest(unittest.TestCase):
     def run_workflow(
         self, response, event="push", fail=False, before="a" * 40, complete=True
     ):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(prefix="CI fixture ") as directory:
             root = Path(directory)
             fixture = root / "response.json"
             fixture.write_text(json.dumps(response))
-            gh = root / "gh"
+            gh = root / "gh.py"
             gh.write_text(
                 "#!/usr/bin/env python3\n"
                 "import json, os, subprocess, sys\n"
@@ -43,9 +55,10 @@ class ChangedFilesTest(unittest.TestCase):
                 '    sys.exit(subprocess.run(["jq", "-r", query], input=json.dumps(data), text=True).returncode)\n'
                 "print(json.dumps(data))\n"
             )
-            gh.chmod(0o755)
             output = root / "output"
-            script = SCRIPT
+            # Invoke the fixture with this interpreter rather than relying on
+            # Unix executable bits, shebangs, or PATH syntax on Windows.
+            script = 'gh() { "$TEST_PYTHON" "$TEST_GH" "$@"; }\n' + SCRIPT
             for expression, value in {
                 "${{ github.event_name }}": event,
                 "${{ github.repository }}": "pytorch/executorch",
@@ -55,15 +68,16 @@ class ChangedFilesTest(unittest.TestCase):
             }.items():
                 script = script.replace(expression, value)
             subprocess.run(
-                ["bash", "-c", script],
+                [BASH, "-c", script],
                 env={
                     **os.environ,
-                    "PATH": f'{root}:{Path(sys.executable).parent}:{os.environ["PATH"]}',
-                    "API_RESPONSE": str(fixture),
+                    "TEST_PYTHON": Path(sys.executable).as_posix(),
+                    "TEST_GH": gh.as_posix(),
+                    "API_RESPONSE": fixture.as_posix(),
                     "FAIL_API": str(fail).lower(),
                     "INCLUDE_PUSH_DIFF": "true",
                     "INCLUDE_REMOVED_PATHS": str(complete).lower(),
-                    "GITHUB_OUTPUT": str(output),
+                    "GITHUB_OUTPUT": output.as_posix(),
                 },
                 check=True,
                 capture_output=True,

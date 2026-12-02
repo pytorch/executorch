@@ -20,11 +20,14 @@ cross-compile step expect.
 
 import argparse
 import hashlib
+import http.client
 import json
 import shutil
 import sys
 import tarfile
 import tempfile
+import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -55,10 +58,39 @@ _BUILD_COMPONENTS = [
 
 
 def _fetch(url: str, destination: Path) -> None:
-    with urllib.request.urlopen(url, timeout=300) as response, open(
-        destination, "wb"
-    ) as handle:
-        shutil.copyfileobj(response, handle)
+    partial = destination.with_name(destination.name + ".part")
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(url, timeout=300) as response, open(
+                partial, "wb"
+            ) as handle:
+                shutil.copyfileobj(response, handle)
+                expected = response.headers.get("Content-Length")
+            if expected is not None and partial.stat().st_size != int(expected):
+                raise urllib.error.URLError(
+                    f"Incomplete download of {destination.name}"
+                )
+            partial.replace(destination)
+            return
+        except urllib.error.HTTPError as error:
+            if attempt == 2 or (
+                error.code not in (408, 429) and not 500 <= error.code < 600
+            ):
+                raise
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            ConnectionError,
+            http.client.IncompleteRead,
+        ):
+            if attempt == 2:
+                raise
+        finally:
+            partial.unlink(missing_ok=True)
+        print(
+            f"Retrying {destination.name} download ({attempt + 2}/3)", file=sys.stderr
+        )
+        time.sleep(2**attempt)
 
 
 def _extract(archive: Path, into: Path) -> Path:
@@ -87,13 +119,12 @@ def main() -> None:
     arguments = parser.parse_args()
 
     release = _RELEASES[arguments.train]
-    with urllib.request.urlopen(
-        f"{_REDIST}/redistrib_{release}.json", timeout=120
-    ) as response:
-        index = json.load(response)
-    arguments.dest.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as work:
         work = Path(work)
+        manifest = work / f"redistrib_{release}.json"
+        _fetch(f"{_REDIST}/{manifest.name}", manifest)
+        index = json.loads(manifest.read_text(encoding="utf-8"))
+        arguments.dest.mkdir(parents=True, exist_ok=True)
         for choice in arguments.components:
             names = [
                 name
