@@ -61,6 +61,16 @@ require_arg(const Node& node, std::string_view name, size_t positional) {
   return *arg;
 }
 
+std::optional<FillParameter> fill_parameter(std::string_view op) {
+  if (op == "aten.scalar_tensor.default") {
+    return FillParameter{"s", 0};
+  }
+  if (op == "aten.full.default" || op == "aten.full_like.default") {
+    return FillParameter{"fill_value", 1};
+  }
+  return std::nullopt;
+}
+
 std::vector<ValueId> output_ids(const Node& node) {
   std::vector<ValueId> ids;
   for (const Output& output : node.outputs) {
@@ -956,6 +966,10 @@ void GraphBuilder::lower(const Node& node) {
     lower_compare(node, Comparison::Ne);
   } else if (key == "aten.where.self") {
     lower_where(node);
+  } else if (key == "aten.scalar_tensor.default") {
+    lower_full(node, {});
+  } else if (key == "aten.full.default") {
+    lower_full(node, int_list(require_arg(node, "size", 0).arg));
   } else if (key == "aten.arange.start_step") {
     lower_arange(node);
   } else if (key == "torchao.choose_qparams_affine.default") {

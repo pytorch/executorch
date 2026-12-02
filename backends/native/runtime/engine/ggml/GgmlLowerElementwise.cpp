@@ -1231,4 +1231,55 @@ void GraphBuilder::lower_where(const Node& node) {
   set_as_output_type(output, TensorRef{reshape(ctx, result, sizes), sizes});
 }
 
+// ggml_fill only writes, so the tensor it takes the shape from is never read.
+// The size must fit the declared output, whose bounds the package's limits
+// hold, before a tensor of that size is made.
+void GraphBuilder::lower_full(
+    const Node& node,
+    const std::vector<int64_t>& sizes) {
+  const std::vector<ValueId> ids = output_ids(node);
+  if (ids.size() != 1) {
+    throw std::runtime_error(
+        "ggml: " + node.target + " must produce one tensor");
+  }
+  const TensorMeta& meta = method_.graph.value(ids.front()).tensor_meta();
+  if (!meta.accepts_sizes(sizes)) {
+    throw std::runtime_error(
+        "ggml: " + node.target + "'s size does not fit its output");
+  }
+  const auto [fill_name, fill_position] =
+      fill_parameter(op_key(node.target)).value();
+  const NamedArgument& fill = require_arg(node, fill_name, fill_position);
+  double value = fill.arg.kind() == ArgKind::Bool
+      ? (bool_arg(node, fill_name, fill_position, false) ? 1.0 : 0.0)
+      : float_arg(node, fill_name, fill_position, 0.0);
+  const ScalarType dtype = meta.dtype;
+  if (dtype == ScalarType::Bool) {
+    value = value != 0.0 ? 1.0 : 0.0;
+  }
+  if (is_integer(dtype)) {
+    if (!std::isfinite(value)) {
+      throw std::runtime_error(
+          "ggml: " + node.target + " needs a finite integer fill value");
+    }
+    value = std::trunc(value);
+    if (std::abs(value) > static_cast<double>(kExactF32Integer)) {
+      throw std::out_of_range(
+          "ggml: " + node.target +
+          "'s integer fill value is outside +-2^24, which F32 holds exactly");
+    }
+  }
+  ggml_context* ctx = instance_.context.get();
+  // ggml fills F32 and F16 tensors; other dtypes fill in F32 and convert.
+  if (dtype == ScalarType::Half) {
+    ggml_tensor* result = ggml_fill(
+        ctx, new_tensor(ctx, GGML_TYPE_F16, sizes), static_cast<float>(value));
+    set(ids.front(), TensorRef{result, sizes});
+    return;
+  }
+  ggml_tensor* result = ggml_fill(
+      ctx, new_tensor(ctx, GGML_TYPE_F32, sizes), static_cast<float>(value));
+  set_as_output_type(ids.front(), TensorRef{result, sizes});
+}
+
 } // namespace ptn::ggml_detail
