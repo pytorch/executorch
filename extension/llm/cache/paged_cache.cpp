@@ -400,7 +400,9 @@ void PagedCache::release_ring(int32_t seq_id) {
     return;
   }
   Seq& seq = seqs_[seq_id];
-  const int floor = seq.len - shape_.window + 1 - shape_.rollback;
+  const int keep = seq.retain ? std::max(shape_.rollback, shape_.max_write - 1)
+                              : shape_.rollback;
+  const int floor = seq.len - shape_.window + 1 - keep;
   if (floor <= 0) {
     return;
   }
@@ -471,9 +473,24 @@ std::optional<int32_t> PagedCache::seq_clone(
     set_entry(
         PageGroup::Global, *id, l, clone.pages[index(PageGroup::Global)][l]);
   }
-  release_ring(*id);
+  // A clone of a retaining source (a prefix snapshot) keeps what it shares
+  // until its first step ends, when end_step() releases with its own margin.
+  if (!source.retain) {
+    release_ring(*id);
+  }
   sync_ring_window(*id);
   return id;
+}
+
+void PagedCache::retain_history(int32_t seq_id, bool retain) {
+  if (!live(seq_id) || seqs_[seq_id].retain == retain) {
+    return;
+  }
+  seqs_[seq_id].retain = retain;
+  // A placed step releases when it ends.
+  if (!retain && !placed_) {
+    release_ring(seq_id);
+  }
 }
 
 bool PagedCache::seq_rm(int32_t seq_id) {
@@ -653,12 +670,31 @@ std::optional<PagedNeed> PagedCache::declared_need() const {
   return need(step_seq_ids_);
 }
 
+bool PagedCache::drop_retention() {
+  bool dropped = false;
+  for (int32_t id = 0; id < static_cast<int32_t>(seqs_.size()); ++id) {
+    if (seqs_[id].live && seqs_[id].retain) {
+      seqs_[id].retain = false;
+      release_ring(id);
+      dropped = true;
+    }
+  }
+  return dropped;
+}
+
 bool PagedCache::declare_step(const std::vector<int32_t>& seq_ids) {
   if (placed_) {
     return false;
   }
   PagedNeed need;
-  if (!plan(seq_ids, nullptr, &need) || !fits(need)) {
+  if (!plan(seq_ids, nullptr, &need)) {
+    return false;
+  }
+  // Retained history gives way before a step is refused for pages.
+  if (!fits(need) && drop_retention() && !plan(seq_ids, nullptr, &need)) {
+    return false;
+  }
+  if (!fits(need)) {
     return false;
   }
   step_seq_ids_ = seq_ids;

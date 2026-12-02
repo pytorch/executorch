@@ -80,6 +80,7 @@ class ET_EXPERIMENTAL ModuleExecutor : public Executor {
   std::optional<SessionId> open_session() override;
   void close_session(SessionId session) override;
   std::optional<SessionId> clone(SessionId source, Position upto) override;
+  void retain_history(SessionId session, bool retain) override;
   void set_sampling(
       SessionId session,
       const SamplingParams& params,

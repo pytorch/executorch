@@ -1265,3 +1265,152 @@ TEST(PagedCacheTest, FuzzSingleGroup) {
     }
   }
 }
+
+// Prefix capture: a retaining prompt keeps max_write - 1 positions below its
+// window, so its snapshot can be cloned at a match that far back (as the
+// column layout's ring reaches); without it the same clone is refused.
+TEST(PagedCacheTest, RetainedPromptSnapshotServesShorterMatches) {
+  constexpr int kWindow = 128;
+  constexpr int kWrite = 256;
+  constexpr int kMargin = 64;
+  PagedCache cache(
+      geometry_of(1, 1, kWindow), config_of(4096, 4, kWrite, kMargin));
+  const auto retained = cache.seq_new();
+  const auto plain = cache.seq_new();
+  cache.retain_history(*retained, true);
+  for (int i = 0; i < 16; ++i) {
+    for (const auto seq : {*retained, *plain}) {
+      ASSERT_TRUE(cache.declare_step(std::vector<int32_t>(64, seq)));
+      ASSERT_NE(cache.place_step(), nullptr);
+      cache.end_step();
+    }
+  }
+  const int len = 16 * 64;
+  const int keep = kWrite - 1;
+  EXPECT_EQ(
+      cache.retained_from(*retained),
+      (len - kWindow + 1 - keep) / P * P + kWindow - 1);
+  EXPECT_EQ(
+      cache.retained_from(*plain),
+      (len - kWindow + 1 - kMargin) / P * P + kWindow - 1);
+  const auto snapshot = cache.seq_clone(*retained, std::nullopt);
+  ASSERT_TRUE(snapshot);
+  EXPECT_EQ(cache.retained_from(*snapshot), cache.retained_from(*retained));
+  // A match max_write - 1 back is served from the snapshot; the same match
+  // on the source that never retained is refused, as is one further back.
+  const int match = len - keep;
+  auto hit = cache.seq_clone(*snapshot, match);
+  ASSERT_TRUE(hit);
+  EXPECT_EQ(cache.pos(*hit), match);
+  EXPECT_FALSE(cache.seq_clone(*plain, match).has_value());
+  EXPECT_FALSE(cache.seq_clone(*snapshot, match - 2 * P).has_value());
+  EXPECT_TRUE(cache.seq_rm(*hit));
+  EXPECT_TRUE(cache.seq_rm(*snapshot));
+}
+
+// Clearing retention gives back at once the ring pages only it kept; a
+// snapshot taken while it was set still holds them.
+TEST(PagedCacheTest, ClearingRetentionReleasesWhatOnlyItKept) {
+  constexpr int kWindow = 128;
+  PagedCache cache(geometry_of(0, 1, kWindow), config_of(4096, 2, 256, 64));
+  const auto a = cache.seq_new();
+  cache.retain_history(*a, true);
+  for (int i = 0; i < 16; ++i) {
+    ASSERT_TRUE(cache.declare_step(std::vector<int32_t>(64, *a)));
+    ASSERT_NE(cache.place_step(), nullptr);
+    cache.end_step();
+  }
+  const int len = 16 * 64;
+  const int retained_lo = (len - kWindow + 1 - 255) / P;
+  const int normal_lo = (len - kWindow + 1 - 64) / P;
+  ASSERT_LT(retained_lo, normal_lo);
+  const int live = cache.live_pages(PageGroup::Ring);
+  const auto snapshot = cache.seq_clone(*a, std::nullopt);
+  ASSERT_TRUE(snapshot);
+  const int32_t kept = cache.pages_of(*a, PageGroup::Ring)[retained_lo];
+  cache.retain_history(*a, false);
+  for (int l = 0; l < normal_lo; ++l) {
+    EXPECT_EQ(cache.pages_of(*a, PageGroup::Ring)[l], 0) << l;
+  }
+  EXPECT_EQ(cache.refcount(PageGroup::Ring, kept), 1);
+  EXPECT_EQ(cache.live_pages(PageGroup::Ring), live);
+  // Without the snapshot the source's own pages drop to the margin.
+  EXPECT_TRUE(cache.seq_rm(*snapshot));
+  EXPECT_EQ(cache.refcount(PageGroup::Ring, kept), 0);
+  EXPECT_EQ(
+      cache.live_pages(PageGroup::Ring), live - (normal_lo - retained_lo));
+  // Cleared during a placed step, it releases when the step ends.
+  cache.retain_history(*a, true);
+  ASSERT_TRUE(cache.declare_step({*a}));
+  ASSERT_NE(cache.place_step(), nullptr);
+  cache.retain_history(*a, false);
+  cache.end_step();
+  EXPECT_EQ(
+      cache.retained_from(*a),
+      (len + 1 - kWindow + 1 - 64) / P * P + kWindow - 1);
+}
+
+// A hit cloned from a retained snapshot does not keep the extra history: its
+// first step releases down to the margin, copies the shared partial page it
+// writes into, and leaves the snapshot's pages as they were; removing every
+// sequence returns every page.
+TEST(PagedCacheTest, HitFromRetainedSnapshotDecodesWithTheMargin) {
+  constexpr int kWindow = 128;
+  PagedCache cache(geometry_of(1, 1, kWindow), config_of(4096, 3, 256, 64));
+  const auto a = cache.seq_new();
+  cache.retain_history(*a, true);
+  for (int i = 0; i < 16; ++i) {
+    ASSERT_TRUE(cache.declare_step(std::vector<int32_t>(64, *a)));
+    ASSERT_NE(cache.place_step(), nullptr);
+    cache.end_step();
+  }
+  const auto snapshot = cache.seq_clone(*a, std::nullopt);
+  ASSERT_TRUE(snapshot);
+  cache.retain_history(*a, false);
+  ASSERT_TRUE(cache.seq_rm(*a));
+  const int match = 16 * 64 - 255; // inside page 12, which the snapshot filled
+  const int page = match / P;
+  const int32_t shared = cache.pages_of(*snapshot, PageGroup::Ring)[page];
+  const auto snapshot_lo = cache.retained_from(*snapshot);
+  auto hit = cache.seq_clone(*snapshot, match);
+  ASSERT_TRUE(hit);
+  const auto copies = cache.cow_copies();
+  ASSERT_TRUE(cache.declare_step(std::vector<int32_t>(64, *hit)));
+  ASSERT_NE(cache.place_step(), nullptr);
+  cache.end_step();
+  EXPECT_GT(cache.cow_copies(), copies);
+  EXPECT_NE(cache.pages_of(*hit, PageGroup::Ring)[page], shared);
+  EXPECT_EQ(cache.pages_of(*snapshot, PageGroup::Ring)[page], shared);
+  EXPECT_EQ(
+      cache.retained_from(*hit),
+      (match + 64 - kWindow + 1 - 64) / P * P + kWindow - 1);
+  EXPECT_EQ(cache.retained_from(*snapshot), snapshot_lo);
+  EXPECT_TRUE(cache.seq_rm(*hit));
+  EXPECT_TRUE(cache.seq_rm(*snapshot));
+  EXPECT_EQ(cache.live_pages(PageGroup::Ring), 0);
+  EXPECT_EQ(cache.live_pages(PageGroup::Global), 0);
+}
+
+// Retention gives way to admission: with one sequence the ring pool holds
+// just the per-sequence bound, so a full-width step on top of the retained
+// history does not fit; it is admitted after retention is dropped, and the
+// boundary then follows the margin.
+TEST(PagedCacheTest, RetentionGivesWayBeforeAStepIsRefused) {
+  constexpr int kWindow = 128;
+  PagedCache cache(geometry_of(0, 1, kWindow), config_of(4096, 1, 256, 64));
+  const auto a = cache.seq_new();
+  cache.retain_history(*a, true);
+  for (int i = 0; i < 16; ++i) {
+    ASSERT_TRUE(cache.declare_step(std::vector<int32_t>(64, *a)));
+    ASSERT_NE(cache.place_step(), nullptr);
+    cache.end_step();
+  }
+  const int pool = cache.shape().max_pages(PageGroup::Ring) - 1;
+  ASSERT_GT(cache.live_pages(PageGroup::Ring) + 256 / P, pool);
+  ASSERT_TRUE(cache.declare_step(std::vector<int32_t>(256, *a)));
+  ASSERT_NE(cache.place_step(), nullptr);
+  cache.end_step();
+  EXPECT_EQ(
+      cache.retained_from(*a),
+      (16 * 64 + 256 - kWindow + 1 - 64) / P * P + kWindow - 1);
+}

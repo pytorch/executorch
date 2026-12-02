@@ -315,11 +315,30 @@ class ET_EXPERIMENTAL PagedCache : public Cache,
   // before it rises again), a rewind to 0 resets it, and a clone starts from
   // its source's, raised as if a step had ended at the clone's length.
   int retained_from(int32_t seq_id) const override;
+  // While set, the ring group keeps max(rollback, max_write - 1) positions
+  // below the sequence's window when a step ends, instead of `rollback`: a
+  // clone may then target up to max_write - 1 positions behind the length,
+  // as far back as the column layout's ring of window + max_write - 1 rows
+  // reaches. A clone taken while it is set keeps every page it shares until
+  // the clone's own first step ends, so a prefix snapshot can be cloned at
+  // any shorter match within that reach; the clone itself does not inherit
+  // the setting. Clearing it releases, at once (or when a placed step ends),
+  // the ring pages only it kept. Retention is best effort: a step the pool
+  // could not otherwise admit (or, in a byte layer, whose memory cannot be
+  // mapped) first drops every sequence's retention, so a
+  // retaining sequence never needs more than the per-sequence bound the ring
+  // pool is sized for, and a later clone that needed it is refused (a safe
+  // cache miss).
+  void retain_history(int32_t seq_id, bool retain) override;
 
  protected:
   void* face(FaceId id) override {
     return expose<BatchControl, PagedStepper>(this, id);
   }
+  // Clears every sequence's retention and releases what only it kept, so a
+  // byte layer that cannot map a step's memory can retry with less; whether
+  // any was set. Not while a step is placed.
+  bool drop_retention();
 
  private:
   struct Group {
@@ -341,6 +360,8 @@ class ET_EXPERIMENTAL PagedCache : public Cache,
     int len = 0;
     // First logical ring page still held; every one below is released.
     int ring_lo = 0;
+    // retain_history(): keep max(rollback, max_write - 1) below the window.
+    bool retain = false;
     std::array<std::vector<int32_t>, kPageGroups> pages;
   };
 

@@ -6786,6 +6786,214 @@ TEST_F(CudaPagedCacheTest, StepWiderThanTheProgramIsRefusedBeforePlacing) {
 // owner ends at its context, keeps its history and window, and holds no page
 // past it. A step without a whole block per owner is refused before anything
 // is placed, and the cache stays usable.
+// Prefix capture on device: a prompt that retains its history leaves a
+// snapshot that a request sharing only part of it clones max_write - 1
+// positions back, reading the right rows through the device tables; the hit
+// writing into the shared partial page copies it on device and leaves the
+// snapshot's rows as they were. The same match on a prompt that did not
+// retain is refused, and removing the sequences gives every page back.
+TEST_F(CudaPagedCacheTest, RetainedPromptSnapshotServesShorterMatches) {
+  constexpr int kWindow = 96;
+  constexpr int kWrite = 80;
+  constexpr int kMargin = 16;
+  const auto geometry = paged_geometry(kWindow, true, true);
+  const auto cfg = paged_config(2048, 5, kWrite, kMargin);
+  compiled() = Compiled{geometry, cfg};
+  auto program = make_program(geometry, cfg);
+  ASSERT_NE(program, nullptr);
+  auto& kv = *program->kv;
+  auto& ctl = *program->cache->as<cache::BatchControl>();
+  ASSERT_TRUE(kv.note_handle(&program->handle).get());
+  std::map<int32_t, std::vector<int64_t>> reference;
+  int64_t next_value = 1;
+  auto step = [&](const std::vector<int32_t>& ids) {
+    ASSERT_TRUE(ctl.declare_step(ids));
+    std::map<int32_t, int> next;
+    std::vector<int32_t> positions;
+    std::vector<int64_t> values;
+    for (const int32_t id : ids) {
+      if (next.count(id) == 0) {
+        next[id] = ctl.pos(id);
+      }
+      positions.push_back(next[id]++);
+      values.push_back(next_value++);
+    }
+    const int width = static_cast<int>(ids.size());
+    ASSERT_EQ(kv.prepare_step(width, cudaStreamPerThread), Error::Ok);
+    ASSERT_EQ(kv.rebind_for_execute(&program->handle), Error::Ok);
+    emulate_writes(*program, ids, positions, values, width);
+    ASSERT_EQ(kv.commit_step(width), Error::Ok);
+    for (size_t i = 0; i < ids.size(); ++i) {
+      reference[ids[i]].push_back(values[i]);
+    }
+  };
+  const auto retained = ctl.seq_new();
+  const auto plain = ctl.seq_new();
+  ASSERT_TRUE(retained && plain);
+  ctl.retain_history(*retained, true);
+  for (int i = 0; i < 10; ++i) {
+    step(std::vector<int32_t>(64, *retained));
+    step(std::vector<int32_t>(64, *plain));
+  }
+  const int len = 640;
+  const auto snapshot = ctl.seq_clone(*retained, std::nullopt);
+  ASSERT_TRUE(snapshot);
+  reference[*snapshot] = reference[*retained];
+  ctl.retain_history(*retained, false);
+  const int match = len - (kWrite - 1);
+  EXPECT_FALSE(ctl.seq_clone(*plain, match).has_value());
+  const auto hit = ctl.seq_clone(*snapshot, match);
+  ASSERT_TRUE(hit);
+  reference[*hit].assign(
+      reference[*snapshot].begin(), reference[*snapshot].begin() + match);
+  // Tables reach the device with the next step's upload.
+  const auto copies = kv.metrics().cow_copies;
+  step({*hit, *hit});
+  EXPECT_GT(kv.metrics().cow_copies, copies);
+  expect_history(*program, reference);
+  // The source decodes on with its own margin only.
+  step({*retained});
+  EXPECT_EQ(
+      ctl.retained_from(*retained),
+      (len + 1 - kWindow + 1 - kMargin) / cache::kPageTokens *
+              cache::kPageTokens +
+          kWindow - 1);
+  for (const auto id : {*hit, *snapshot, *retained, *plain}) {
+    ASSERT_TRUE(ctl.seq_rm(id));
+  }
+  EXPECT_EQ(kv.metrics().live_pages, 0);
+  kv.forget_handle(&program->handle);
+}
+
+// The same for a DFlash draft cache: a retaining owner's context, drafted
+// block by block, is snapshotted and cloned at a shorter match, and the clone
+// reads its history back through the draft's tables.
+TEST_F(CudaPagedCacheTest, RetainedDraftSnapshotServesShorterMatches) {
+  constexpr int kBlock = 16;
+  constexpr int kWindow = 96;
+  auto geometry = paged_geometry(kWindow, true, true);
+  geometry.dflash_block_size = kBlock;
+  const auto cfg = paged_config(2048, 3, 96, kBlock);
+  compiled() = Compiled{geometry, cfg};
+  auto program = make_program(geometry, cfg);
+  ASSERT_NE(program, nullptr);
+  auto& kv = *program->kv;
+  auto& ctl = *program->cache->as<cache::BatchControl>();
+  ASSERT_TRUE(kv.note_handle(&program->handle).get());
+  const auto a = ctl.seq_new();
+  ASSERT_TRUE(a);
+  ctl.retain_history(*a, true);
+  std::map<int32_t, std::vector<int64_t>> reference{{*a, {}}};
+  int64_t next_value = 0;
+  for (int round = 0; round < 12; ++round) {
+    constexpr int kContext = 48;
+    std::vector<int32_t> ids, positions;
+    std::vector<int64_t> values;
+    const int len = static_cast<int>(reference[*a].size());
+    for (int j = 0; j < kContext + kBlock; ++j) {
+      ids.push_back(*a);
+      positions.push_back(len + j);
+      values.push_back(j < kContext ? next_value++ : -2 - j);
+    }
+    const int width = static_cast<int>(ids.size());
+    ASSERT_TRUE(ctl.declare_step(ids));
+    ASSERT_EQ(kv.prepare_step(width, cudaStreamPerThread), Error::Ok);
+    ASSERT_EQ(kv.rebind_for_execute(&program->handle), Error::Ok);
+    emulate_writes(*program, ids, positions, values, width);
+    ASSERT_EQ(kv.commit_step(width), Error::Ok);
+    reference[*a].insert(
+        reference[*a].end(), values.begin(), values.begin() + kContext);
+  }
+  const int len = static_cast<int>(reference[*a].size());
+  const auto snapshot = ctl.seq_clone(*a, std::nullopt);
+  ASSERT_TRUE(snapshot);
+  ctl.retain_history(*a, false);
+  // Beyond the draft's block margin, within max_write - 1.
+  const int match = len - 80;
+  const auto hit = ctl.seq_clone(*snapshot, match);
+  ASSERT_TRUE(hit);
+  EXPECT_FALSE(ctl.seq_clone(*a, match).has_value());
+  reference[*snapshot] = reference[*a];
+  reference[*hit].assign(reference[*a].begin(), reference[*a].begin() + match);
+  // The hit drafts once (its tables reach the device with that step).
+  {
+    constexpr int kContext = 8;
+    std::vector<int32_t> ids, positions;
+    std::vector<int64_t> values;
+    for (int j = 0; j < kContext + kBlock; ++j) {
+      ids.push_back(*hit);
+      positions.push_back(match + j);
+      values.push_back(j < kContext ? next_value++ : -2 - j);
+    }
+    const int width = static_cast<int>(ids.size());
+    ASSERT_TRUE(ctl.declare_step(ids));
+    ASSERT_EQ(kv.prepare_step(width, cudaStreamPerThread), Error::Ok);
+    ASSERT_EQ(kv.rebind_for_execute(&program->handle), Error::Ok);
+    emulate_writes(*program, ids, positions, values, width);
+    ASSERT_EQ(kv.commit_step(width), Error::Ok);
+    reference[*hit].insert(
+        reference[*hit].end(), values.begin(), values.begin() + kContext);
+  }
+  expect_history(*program, reference);
+  for (const auto id : {*hit, *snapshot, *a}) {
+    ASSERT_TRUE(ctl.seq_rm(id));
+  }
+  EXPECT_EQ(kv.metrics().live_pages, 0);
+  kv.forget_handle(&program->handle);
+}
+
+// Device-memory pressure drops retention too: with physical chunk creation
+// failing, a step whose pages lie past what is mapped is admitted once the
+// retained pages it can reuse are given back, instead of refused while they
+// are held. One ring layer of 128 KiB rows makes a page 8 MiB per buffer, so
+// the step's three pages cannot come from mapping slack.
+TEST_F(CudaPagedCacheTest, MapFailureDropsRetentionBeforeRefusing) {
+  if (cu::CudaVirtualBuffer::granularity(0) == 0) {
+    GTEST_SKIP() << "no CUDA virtual memory management";
+  }
+  constexpr int kWindow = 128;
+  cache::CacheGeometry geometry;
+  geometry.layers = {{{cache::LayerPolicy::Kind::Ring, kWindow}, 1, 1 << 16}};
+  const auto cfg = paged_config(4096, 2, 256, 64);
+  compiled() = Compiled{geometry, cfg};
+  auto program = make_program(geometry, cfg);
+  ASSERT_NE(program, nullptr);
+  auto& kv = *program->kv;
+  auto& ctl = *program->cache->as<cache::BatchControl>();
+  ASSERT_TRUE(kv.note_handle(&program->handle).get());
+  const auto a = ctl.seq_new();
+  ASSERT_TRUE(a);
+  ctl.retain_history(*a, true);
+  for (int i = 0; i < 16; ++i) {
+    ASSERT_TRUE(ctl.declare_step(std::vector<int32_t>(64, *a)));
+    ASSERT_EQ(kv.prepare_step(64, cudaStreamPerThread), Error::Ok);
+    ASSERT_EQ(kv.commit_step(64), Error::Ok);
+  }
+  const int held = program->paged->live_pages(cache::PageGroup::Ring);
+  cu::CudaVirtualBuffer::release_arena(0);
+  cu::CudaVirtualBuffer::FaultInjection faults;
+  faults.fail_create_from = 1;
+  cu::CudaVirtualBuffer::set_fault_injection(faults);
+  const bool admitted = ctl.declare_step(std::vector<int32_t>(192, *a));
+  Error prepared = Error::Internal;
+  if (admitted) {
+    prepared = kv.prepare_step(192, cudaStreamPerThread);
+  }
+  cu::CudaVirtualBuffer::set_fault_injection({});
+  EXPECT_TRUE(admitted);
+  ASSERT_EQ(prepared, Error::Ok);
+  ASSERT_EQ(kv.commit_step(192), Error::Ok);
+  EXPECT_EQ(ctl.pos(*a), 16 * 64 + 192);
+  EXPECT_EQ(
+      ctl.retained_from(*a),
+      (16 * 64 + 192 - kWindow + 1 - 64) / cache::kPageTokens *
+              cache::kPageTokens +
+          kWindow - 1);
+  EXPECT_LT(program->paged->live_pages(cache::PageGroup::Ring), held + 3);
+  kv.forget_handle(&program->handle);
+  cu::CudaVirtualBuffer::release_arena(0);
+}
+
 TEST_F(CudaPagedCacheTest, DFlashDraftStepsQueryOnlyBlocksAndDropThem) {
   constexpr int kBlock = 16;
   auto geometry = paged_geometry(128, true, true);

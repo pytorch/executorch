@@ -710,6 +710,10 @@ std::optional<SessionId> CudaExecutor::clone(SessionId source, Position upto) {
   return sessions_.clone(source, upto);
 }
 
+void CudaExecutor::retain_history(SessionId session, bool retain) {
+  sessions_.retain_history(session, retain);
+}
+
 void CudaExecutor::set_sampling(
     SessionId session,
     const SamplingParams& params,

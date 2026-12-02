@@ -123,6 +123,30 @@ prefill needs none, and `R = max_write` would keep every ring sequence about
 `W + max_write` positions resident, giving back most of the memory paging the
 ring saves.
 
+## Prefix capture
+
+A prefix snapshot taken at a prompt's end can serve a later request that
+shares the whole prompt at zero copy, but a request that shares only part of
+it needs a clone at a shorter length, whose window starts up to `len - upto`
+positions further back. With only the margin, such a clone is refused once
+the prompt has grown past about `W + R` positions. While
+`retain_history(seq, true)` is set (`BatchControl`, reached through
+`Executor::retain_history`), a sequence keeps `max(R, max_write - 1)`
+positions below its window instead, the reach of the column layout's ring of
+`W + max_write - 1` rows, so its snapshot serves matches up to `max_write - 1`
+positions behind its length, as the column layout does; further back still
+misses on both layouts. `PrefixCache::PromptCapture::wrap` sets it on the
+source before the prompt runs and clears it right after queueing the prompt's
+clone, so only captured prompts, while they prefill, and their snapshots hold
+the extra pages; the source decodes on with the margin, and a hit cloned from
+a snapshot keeps the snapshot's pages only until its own first step. A
+snapshot holds at most `Pr` ring pages, within the per-sequence bound; a
+retaining source can need more during a full-width step, so a step the pool
+could not otherwise admit, or whose memory cannot be mapped, first drops all
+retention (later clones that needed it miss safely). Checkpoint captures
+that the serving runtime queues from the prefill observer (`capture_at`)
+keep the margin. Evicting a snapshot releases its pages by refcount.
+
 `R` is chosen at export (`--kv-rollback-margin`, stated as `rollback_margin`)
 and may be lowered at run time (`CudaExecutorConfig::kv_rollback_margin`,
 Muse Glimmer `--kv_rollback_margin`; `CacheConfig::rollback_margin` in the

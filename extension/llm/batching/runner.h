@@ -260,6 +260,9 @@ class ET_EXPERIMENTAL Session {
 
   std::function<std::future<std::optional<Session>>(Position)>
   make_clone_request() const;
+  // Queues Executor::retain_history for this session on the engine thread,
+  // in order with clones; nothing once the session is closed.
+  std::function<void(bool)> make_retain_request() const;
 
   std::unique_ptr<SessionState> state_;
 };

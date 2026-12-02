@@ -149,6 +149,12 @@ class ET_EXPERIMENTAL BatchControl : public CacheControl {
   virtual int retained_from(int32_t /*seq_id*/) const {
     return 0;
   }
+  // While set, the sequence keeps the history a clone at an earlier boundary
+  // needs, as far back as the layout can serve one, rather than only what its
+  // own rewinds need; a prefix capture sets it for the prompt it will clone.
+  // A layout that never releases history ignores it. Clearing it releases
+  // what only it kept.
+  virtual void retain_history(int32_t /*seq_id*/, bool /*retain*/) {}
 };
 
 // Per-layer cache kind and its parameters.

@@ -93,12 +93,18 @@ class ET_EXPERIMENTAL PrefixCache {
     // queued. If generation ends first, collect after it ends. on_ready must
     // not block or throw. User callback exceptions fail generation. An inactive
     // capture returns on_update unchanged.
+    //
+    // Until that clone is queued the source keeps the history a clone at a
+    // shorter match needs (Executor::retain_history), so the snapshot serves
+    // partial matches as far back as the cache can; the source drops it right
+    // after the clone, before it decodes on.
     GenerationCallback wrap(
         GenerationCallback on_update = {},
         std::function<void()> on_ready = {}) {
       if (!state_) {
         return on_update;
       }
+      state_->set_retention(true);
       return [state = state_,
               on_update = std::move(on_update),
               on_ready = std::move(on_ready)](const GenerationUpdate& update) {
@@ -114,6 +120,12 @@ class ET_EXPERIMENTAL PrefixCache {
             // Optional capture failure leaves generation usable.
           }
 #endif
+          // Queued after the clone, so the clone still sees the history.
+          state->set_retention(false);
+        }
+        // A generation that ends without output never clones.
+        if (update.finish_reason && !state->attempted) {
+          state->set_retention(false);
         }
         // After notification the collector owns the future.
         if (on_ready && state->attempted && !state->notified &&
@@ -228,6 +240,27 @@ class ET_EXPERIMENTAL PrefixCache {
       bool attempted = false;
       CheckpointMetadata metadata;
       bool notified = false;
+      std::function<void(bool)> retain;
+      bool retaining = false;
+
+      void set_retention(bool on) {
+        if (retain && retaining != on) {
+          retaining = on;
+#if ET_HAS_EXCEPTIONS
+          try {
+#endif
+            retain(on);
+#if ET_HAS_EXCEPTIONS
+          } catch (...) {
+            // Advisory: retention only widens later partial matches.
+          }
+#endif
+        }
+      }
+      // A generation that ends before its first output still drops it.
+      ~State() {
+        set_retention(false);
+      }
     };
 
     static bool queue_capture(
@@ -283,14 +316,12 @@ class ET_EXPERIMENTAL PrefixCache {
 #if ET_HAS_EXCEPTIONS
     try {
 #endif
-      capture.state_ =
-          std::make_shared<PromptCapture::State>(PromptCapture::State{
-              source.make_clone_request(),
-              tokens,
-              {},
-              tokens.size(),
-              false,
-              std::move(metadata)});
+      capture.state_ = std::make_shared<PromptCapture::State>();
+      capture.state_->request_clone = source.make_clone_request();
+      capture.state_->tokens = tokens;
+      capture.state_->captured_tokens = tokens.size();
+      capture.state_->metadata = std::move(metadata);
+      capture.state_->retain = source.make_retain_request();
       capture.cache_ = this;
 #if ET_HAS_EXCEPTIONS
     } catch (const std::bad_alloc&) {

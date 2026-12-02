@@ -301,6 +301,7 @@ class RunnerImpl : public std::enable_shared_from_this<RunnerImpl> {
   std::future<std::optional<Session>> clone_async(
       SessionId source,
       Position upto);
+  void retain_history_async(SessionId session, bool retain);
   void request_close(SessionId session) noexcept;
   GenerationHandle generate_async(
       SessionId session,
@@ -441,6 +442,11 @@ class RunnerImpl : public std::enable_shared_from_this<RunnerImpl> {
     GenerationRequest request;
   };
 
+  struct RetainCommand {
+    SessionId session;
+    bool retain;
+  };
+
   struct AcceptsCommand {
     PreparedInputPtr input;
     std::shared_ptr<std::promise<AcceptanceResult>> ack;
@@ -455,13 +461,15 @@ class RunnerImpl : public std::enable_shared_from_this<RunnerImpl> {
       CloseCommand,
       CloneCommand,
       StartCommand,
-      AcceptsCommand>;
+      AcceptsCommand,
+      RetainCommand>;
 
   void run_();
   bool process_pending_commands_();
   bool process_command_(OpenCommand command);
   bool process_command_(CloseCommand command);
   bool process_command_(CloneCommand command);
+  void process_command_(RetainCommand command);
   void process_command_(StartCommand command);
   void process_command_(AcceptsCommand command);
   std::optional<RetiredSession> retire_session_(SessionId session);
@@ -637,6 +645,19 @@ Session::make_clone_request() const {
       return future;
     }
     return impl->clone_async(session, upto);
+  };
+}
+
+std::function<void(bool)> Session::make_retain_request() const {
+  if (!state_) {
+    return {};
+  }
+  return [impl = state_->impl,
+          session = state_->session,
+          status = state_->status](bool retain) {
+    if (status->open.load(std::memory_order_acquire)) {
+      impl->retain_history_async(session, retain);
+    }
   };
 }
 
@@ -905,6 +926,10 @@ bool RunnerImpl::process_pending_commands_() {
             [this](AcceptsCommand& accepts) {
               process_command_(std::move(accepts));
               return false;
+            },
+            [this](RetainCommand& retain) {
+              process_command_(retain);
+              return false;
             }},
         command);
   }
@@ -961,6 +986,23 @@ bool RunnerImpl::process_command_(CloseCommand command) {
   }
   executor_.close_session(command.session);
   return true;
+}
+
+void RunnerImpl::process_command_(RetainCommand command) {
+  const auto session = sessions_.find(command.session);
+  if (!is_running_() || session == sessions_.end() ||
+      session->second.poisoned) {
+    return;
+  }
+#if ET_HAS_EXCEPTIONS
+  try {
+#endif
+    executor_.retain_history(command.session, command.retain);
+#if ET_HAS_EXCEPTIONS
+  } catch (...) {
+    // Advisory: a backend that cannot retain loses only later clones.
+  }
+#endif
 }
 
 bool RunnerImpl::process_command_(CloneCommand command) {
@@ -1403,6 +1445,17 @@ std::future<AcceptanceResult> RunnerImpl::accepts_async(
   command.input.reset();
   command.ack->set_value(AcceptanceError::Unavailable);
   return future;
+}
+
+void RunnerImpl::retain_history_async(SessionId session, bool retain) {
+  {
+    std::lock_guard<std::mutex> lock(control_mutex_);
+    if (lifecycle_.load(std::memory_order_relaxed) != Lifecycle::Running) {
+      return;
+    }
+    inbox_.emplace_back(RetainCommand{session, retain});
+  }
+  notify_engine_();
 }
 
 std::future<std::optional<Session>> RunnerImpl::clone_async(

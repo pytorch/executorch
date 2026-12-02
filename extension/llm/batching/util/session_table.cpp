@@ -133,6 +133,13 @@ std::optional<SessionId> SessionTable::clone(SessionId source, Position upto) {
 #endif
 }
 
+void SessionTable::retain_history(SessionId session, bool retain) {
+  const auto it = sessions_.find(session);
+  if (it != sessions_.end()) {
+    ctl_.retain_history(it->second.seq_id, retain);
+  }
+}
+
 void SessionTable::set_sampling(
     SessionId session,
     const SamplingParams& params,

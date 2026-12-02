@@ -9,7 +9,10 @@
 #include <executorch/examples/models/muse-glimmer/runtime/backend_factory.h>
 #include <executorch/examples/models/muse-glimmer/runtime/cuda_dflash_executor.h>
 #include <executorch/extension/cuda/caller_stream.h>
+#include <executorch/extension/llm/batching/decode_first_scheduler.h>
 #include <executorch/extension/llm/batching/executor_utils.h>
+#include <executorch/extension/llm/batching/prefix_cache.h>
+#include <executorch/extension/llm/batching/runner.h>
 #include <executorch/extension/llm/runner/model_metadata.h>
 #include <executorch/extension/tensor/tensor_ptr_maker.h>
 #include <executorch/runtime/platform/runtime.h>
@@ -23,6 +26,7 @@
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <mutex>
 #include <numeric>
 #include <utility>
 
@@ -67,9 +71,50 @@ struct CudaDFlashTestPeer {
     if (!target.ok()) {
       return nullptr;
     }
-    EXPECT_EQ(target.get()->vocab_size(), 256);
-    EXPECT_EQ(target.get()->preferred_batch_tokens(), 32);
-    auto& program = target.get()->module();
+    return assemble(
+        std::move(target.get()), proposals, max_sessions, max_session_tokens);
+  }
+  // The same over the fixture's files, with a chosen rollback margin for a
+  // paged target and draft (nullopt for other layouts).
+  static std::unique_ptr<DFlash> create_from_files(
+      const std::string& dir,
+      int proposals,
+      int max_sessions,
+      int max_session_tokens,
+      std::optional<int> rollback_margin) {
+    cb::CudaExecutorConfig config;
+    config.model_path = dir + "/model.pte";
+    config.data_files = {dir + "/aoti_cuda_blob.ptd"};
+    config.max_sessions = max_sessions;
+    config.max_session_tokens = max_session_tokens;
+    config.initial_capacity = 512;
+    config.kv_column_compaction_delay = std::nullopt;
+    config.kv_rollback_margin = rollback_margin;
+    for (int n = 1; n <= cuda_dflash_detail::kOwnerLimit; ++n) {
+      config.options.additional_cuda_graph_methods.push_back(
+          cuda_dflash_detail::kStaticForwardPrefix + std::to_string(n));
+    }
+    auto target = cb::CudaExecutor::create(config);
+    EXPECT_EQ(target.error(), rt::Error::Ok);
+    if (!target.ok()) {
+      return nullptr;
+    }
+    return assemble(
+        std::move(target.get()),
+        proposals,
+        max_sessions,
+        max_session_tokens,
+        rollback_margin);
+  }
+  static std::unique_ptr<DFlash> assemble(
+      std::unique_ptr<cb::CudaExecutor> target,
+      int proposals,
+      int max_sessions,
+      int max_session_tokens,
+      std::optional<int> rollback_margin = std::nullopt) {
+    EXPECT_EQ(target->vocab_size(), 256);
+    EXPECT_EQ(target->preferred_batch_tokens(), 32);
+    auto& program = target->module();
     auto mask = detail::read_int_method(program, "get_mask_token_id");
     auto layers = detail::read_int_method(program, "get_draft_n_caches");
     auto heads = detail::read_int_tensor_method(program, "get_draft_kv_heads");
@@ -125,7 +170,7 @@ struct CudaDFlashTestPeer {
           },
           "test draft",
           geometry,
-          std::nullopt,
+          rollback_margin,
           4,
           0,
           config);
@@ -146,7 +191,7 @@ struct CudaDFlashTestPeer {
       return nullptr;
     }
     return std::unique_ptr<DFlash>(new DFlash(
-        std::move(target.get()),
+        std::move(target),
         std::move(draft.get()),
         16,
         proposals,
@@ -2087,9 +2132,16 @@ TEST(CudaDFlashPaged, IdleReleaseUnmapsBothCaches) {
 // as a draft cache that cannot map its pages does.
 class RefusingDraftControl final : public c::BatchControl {
  public:
+  struct Retain {
+    int32_t seq;
+    bool retain;
+    int clones_before;
+  };
   c::BatchControl* inner = nullptr;
   int refuse = 0;
   int refused = 0;
+  int clones = 0;
+  std::vector<Retain> retains;
   int capacity() const override {
     return inner->capacity();
   }
@@ -2112,10 +2164,15 @@ class RefusingDraftControl final : public c::BatchControl {
   }
   std::optional<int32_t> seq_clone(int32_t src, std::optional<int> upto)
       override {
+    ++clones;
     return inner->seq_clone(src, upto);
   }
   bool seq_rm(int32_t seq_id) override {
     return inner->seq_rm(seq_id);
+  }
+  void retain_history(int32_t seq_id, bool retain) override {
+    retains.push_back({seq_id, retain, clones});
+    inner->retain_history(seq_id, retain);
   }
   bool rewind(int32_t seq_id, int position) override {
     return inner->rewind(seq_id, position);
@@ -2267,5 +2324,261 @@ TEST(CudaDFlash2Native, PagedMarginBelowTheDraftBlockIsAnInvalidArgument) {
   config.kv_rollback_margin = 4;
   auto accepted = llm::create_muse_glimmer_backend(config);
   EXPECT_EQ(accepted.error(), rt::Error::Ok);
+}
+// Prefix capture through the batching Runner and PrefixCache, on the tiny
+// 128-position fixtures (window 16, 32-token steps). Prompt A is a 75-token
+// head and a 25-token tail; request B shares only the head. With a 16-position
+// rollback margin the paged layout releases A's first ring page once A passes
+// 79 positions, so B's match (25 back from A's end) is served only because the
+// captured prompt kept max_write - 1 = 31 positions; the column layout's ring
+// of window + max_write - 1 rows serves it as it always has.
+struct PrefixRun {
+  Tokens a, b_cached, b_cold, follow, again;
+  std::size_t b_matched = 0, follow_matched = 0, again_matched = 0;
+  std::int64_t live_source = 0, live_plain = 0, live_end = 0;
+};
+
+const Tokens& prefix_prompt() {
+  static const Tokens prompt = [] {
+    Tokens head = prompt_tokens(0, 75);
+    const Tokens tail = prompt_tokens(1, 25);
+    head.insert(head.end(), tail.begin(), tail.end());
+    return head;
+  }();
+  return prompt;
+}
+
+Tokens prefix_request(int request, std::size_t shared, std::size_t own) {
+  Tokens tokens(prefix_prompt().begin(), prefix_prompt().begin() + shared);
+  const Tokens tail = prompt_tokens(request, own);
+  tokens.insert(tokens.end(), tail.begin(), tail.end());
+  return tokens;
+}
+
+Tokens generate_on(
+    const b::Session& session,
+    Tokens delta,
+    int count,
+    b::PrefixCache::PromptCapture* capture = nullptr) {
+  Tokens tokens;
+  std::mutex mutex;
+  b::GenConfig config;
+  config.max_new_tokens = count;
+  config.seed = 0;
+  b::GenerationCallback on_update = [&](const b::GenerationUpdate& update) {
+    std::lock_guard<std::mutex> guard(mutex);
+    tokens.insert(tokens.end(), update.tokens.begin(), update.tokens.end());
+  };
+  if (capture) {
+    on_update = capture->wrap(std::move(on_update));
+  }
+  auto handle = session.generate_async(std::move(delta), config, on_update);
+  handle.wait();
+  EXPECT_EQ(handle.finish_reason(), b::FinishReason::NewTokenLimit)
+      << handle.error_message();
+  return tokens;
+}
+
+// Every command queued before it has run on the engine thread when it
+// returns (session closes included).
+void drain(b::Runner& runner, std::vector<b::Session>& barriers) {
+  auto session = runner.open_session_async().get();
+  ASSERT_TRUE(session);
+  barriers.push_back(std::move(*session));
+}
+
+void run_prefix(
+    b::Executor& executor,
+    const std::function<std::int64_t()>& live_pages,
+    PrefixRun& run) {
+  std::vector<b::Session> barriers;
+  b::Runner runner(executor, b::DecodeFirstScheduler::create(32, 4, 16));
+  b::PrefixCache prefixes(4);
+  const Tokens& prompt = prefix_prompt();
+  {
+    auto source = runner.open_session_async().get();
+    ASSERT_TRUE(source);
+    auto capture = prefixes.capture_prompt(*source, prompt);
+    run.a = generate_on(*source, prompt, 4, &capture);
+    ASSERT_TRUE(capture.collect());
+    // B shares the head only: a clone 25 positions behind the snapshot.
+    const Tokens b = prefix_request(2, 75, 10);
+    {
+      auto hit = prefixes.lookup(b);
+      ASSERT_TRUE(hit) << "B missed the snapshot";
+      run.b_matched = hit->matched_tokens;
+      run.b_cached = generate_on(
+          hit->session, Tokens(b.begin() + hit->matched_tokens, b.end()), 6);
+    }
+    // A follow-up turn extends A (an exact snapshot boundary), and
+    // regenerating A replays its last token.
+    Tokens follow = prompt;
+    follow.insert(follow.end(), run.a.begin(), run.a.begin() + 2);
+    const Tokens next = prompt_tokens(3, 3);
+    follow.insert(follow.end(), next.begin(), next.end());
+    {
+      auto hit = prefixes.lookup(follow);
+      ASSERT_TRUE(hit);
+      run.follow_matched = hit->matched_tokens;
+      run.follow = generate_on(
+          hit->session,
+          Tokens(follow.begin() + hit->matched_tokens, follow.end()),
+          4);
+    }
+    {
+      auto hit = prefixes.lookup(prompt);
+      ASSERT_TRUE(hit);
+      run.again_matched = hit->matched_tokens;
+      run.again = generate_on(
+          hit->session,
+          Tokens(prompt.begin() + hit->matched_tokens, prompt.end()),
+          4);
+    }
+    // With the snapshot evicted, the source holds what an uncaptured
+    // session of the same length holds: it kept the extra history only
+    // until its prompt was cloned.
+    prefixes.clear();
+    ASSERT_NO_FATAL_FAILURE(drain(runner, barriers));
+    run.live_source = live_pages();
+  }
+  ASSERT_NO_FATAL_FAILURE(drain(runner, barriers));
+  {
+    auto plain = runner.open_session_async().get();
+    ASSERT_TRUE(plain);
+    EXPECT_EQ(generate_on(*plain, prompt, 4), run.a);
+    run.live_plain = live_pages();
+  }
+  ASSERT_NO_FATAL_FAILURE(drain(runner, barriers));
+  {
+    auto cold = runner.open_session_async().get();
+    ASSERT_TRUE(cold);
+    run.b_cold = generate_on(*cold, prefix_request(2, 75, 10), 6);
+  }
+  barriers.clear();
+  runner.shutdown();
+  run.live_end = live_pages();
+  EXPECT_EQ(runner.metrics().steps_failed, 0u);
+}
+
+void expect_prefix_run(const PrefixRun& run) {
+  EXPECT_EQ(run.b_matched, 75u);
+  EXPECT_EQ(run.b_cached, run.b_cold);
+  EXPECT_EQ(run.follow_matched, prefix_prompt().size());
+  EXPECT_EQ(run.again_matched, prefix_prompt().size() - 1);
+  EXPECT_EQ(run.again, run.a);
+  EXPECT_EQ(run.live_end, 0);
+}
+
+std::unique_ptr<cb::CudaExecutor> target_from_files(
+    const std::string& dir,
+    std::optional<int> rollback_margin) {
+  cb::CudaExecutorConfig config;
+  config.model_path = dir + "/model.pte";
+  config.data_files = {dir + "/aoti_cuda_blob.ptd"};
+  config.max_sessions = 6;
+  config.max_session_tokens = 112;
+  config.initial_capacity = 512;
+  config.kv_column_compaction_delay = std::nullopt;
+  config.kv_rollback_margin = rollback_margin;
+  auto target = cb::CudaExecutor::create(config);
+  EXPECT_EQ(target.error(), rt::Error::Ok);
+  if (!target.ok()) {
+    return nullptr;
+  }
+  // The Runner initializes it on its engine thread.
+  return std::move(target.get());
+}
+
+TEST(CudaPagedPrefix, TargetSnapshotServesShorterMatchesAsColumnDoes) {
+  SKIP_WITHOUT_PAGED_DFLASH(paged);
+  const char* sequence = fixture_dir("ET_MUSE_DFLASH_SEQUENCE_TINY_DIR");
+  if (!sequence) {
+    GTEST_SKIP() << "Set ET_MUSE_DFLASH_SEQUENCE_TINY_DIR to a tiny export "
+                    "with --kv-layout sequence";
+  }
+  rt::runtime_init();
+  PrefixRun column, paged_run;
+  {
+    auto target = target_from_files(sequence, std::nullopt);
+    ASSERT_TRUE(target);
+    ASSERT_NO_FATAL_FAILURE(run_prefix(
+        *target, [&] { return target->kv_metrics().live_pages; }, column));
+  }
+  auto target = target_from_files(paged, 16);
+  ASSERT_TRUE(target);
+  ASSERT_NO_FATAL_FAILURE(run_prefix(
+      *target, [&] { return target->kv_metrics().live_pages; }, paged_run));
+  expect_prefix_run(paged_run);
+  EXPECT_EQ(paged_run.live_source, paged_run.live_plain);
+  // Same weights: the paged run emits what the column run emits.
+  EXPECT_EQ(column.b_matched, 75u);
+  EXPECT_EQ(paged_run.a, column.a);
+  EXPECT_EQ(paged_run.b_cached, column.b_cached);
+  EXPECT_EQ(paged_run.follow, column.follow);
+}
+
+TEST(CudaPagedPrefix, DFlashSnapshotServesShorterMatchesAsColumnDoes) {
+  SKIP_WITHOUT_PAGED_DFLASH(paged);
+  const char* sequence = fixture_dir("ET_MUSE_DFLASH_SEQUENCE_TINY_DIR");
+  if (!sequence) {
+    GTEST_SKIP() << "Set ET_MUSE_DFLASH_SEQUENCE_TINY_DIR to a tiny export "
+                    "with --kv-layout sequence";
+  }
+  rt::runtime_init();
+  PrefixRun column, paged_run;
+  {
+    auto executor = Peer::create_from_files(sequence, 7, 6, 112, std::nullopt);
+    ASSERT_TRUE(executor);
+    ASSERT_NO_FATAL_FAILURE(run_prefix(
+        *executor,
+        [&] { return Peer::target_metrics(*executor).live_pages; },
+        column));
+  }
+  auto executor = Peer::create_from_files(paged, 7, 6, 112, 16);
+  ASSERT_TRUE(executor);
+  ASSERT_TRUE(Peer::draft_is_paged(*executor));
+  ASSERT_NO_FATAL_FAILURE(run_prefix(
+      *executor,
+      [&] {
+        return Peer::target_metrics(*executor).live_pages +
+            Peer::draft_metrics(*executor).live_pages;
+      },
+      paged_run));
+  expect_prefix_run(paged_run);
+  EXPECT_EQ(paged_run.live_source, paged_run.live_plain);
+  EXPECT_EQ(paged_run.a, column.a);
+  EXPECT_EQ(paged_run.b_cached, column.b_cached);
+  EXPECT_EQ(paged_run.follow, column.follow);
+  EXPECT_EQ(executor->stats().failed_batches, 0u);
+}
+// A prefix capture through the DFlash executor reaches the draft cache too:
+// the source's draft sequence retains from before its prompt runs until
+// right after the snapshot's draft clone.
+TEST(CudaPagedPrefix, DFlashCaptureRetainsTheDraftUntilItsClone) {
+  SKIP_WITHOUT_PAGED_DFLASH(paged);
+  rt::runtime_init();
+  RefusingDraftControl control;
+  auto executor = Peer::create_from_files(paged, 7, 4, 112, 16);
+  ASSERT_TRUE(executor);
+  control.inner = Peer::draft_control(*executor);
+  Peer::set_draft_control(*executor, &control);
+  {
+    b::Runner runner(*executor, b::DecodeFirstScheduler::create(32, 4, 16));
+    b::PrefixCache prefixes(2);
+    auto source = runner.open_session_async().get();
+    ASSERT_TRUE(source);
+    auto capture = prefixes.capture_prompt(*source, prefix_prompt());
+    generate_on(*source, prefix_prompt(), 4, &capture);
+    ASSERT_TRUE(capture.collect());
+    prefixes.clear();
+    runner.shutdown();
+  }
+  ASSERT_EQ(control.retains.size(), 2u);
+  EXPECT_TRUE(control.retains[0].retain);
+  EXPECT_EQ(control.retains[0].clones_before, 0);
+  EXPECT_FALSE(control.retains[1].retain);
+  EXPECT_EQ(control.retains[1].seq, control.retains[0].seq);
+  EXPECT_GE(control.retains[1].clones_before, 1);
+  Peer::set_draft_control(*executor, control.inner);
 }
 } // namespace
