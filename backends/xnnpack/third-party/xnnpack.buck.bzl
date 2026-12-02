@@ -10,7 +10,7 @@ load(
 )
 
 def define_xnnpack():
-    bf16_flags = select({
+    BF16_DISPATCH_FLAGS = select({
         "DEFAULT": ["-DXNN_ENABLE_ARM_BF16=0", "-DXNN_ENABLE_AVX512BF16=0"],
         "ovr_config//cpu:arm64": ["-DXNN_ENABLE_ARM_BF16=1", "-DXNN_ENABLE_AVX512BF16=0"],
         "ovr_config//cpu:x86_64": ["-DXNN_ENABLE_ARM_BF16=0", "-DXNN_ENABLE_AVX512BF16=1"],
@@ -91,7 +91,7 @@ def define_xnnpack():
             "-DXNN_ENABLE_SPARSE=0",
             "-DXNN_ENABLE_GEMM_M_SPECIALIZATION=0",
             "-DXNN_ENABLE_MEMOPT",
-        ] + bf16_flags,
+        ] + BF16_DISPATCH_FLAGS,
         exported_deps = [
             ":FP16",
             ":FXdiv",
@@ -184,6 +184,7 @@ def define_xnnpack():
         ],
     )
 
+    NEON64_FP16ARITH_COMPILER_FLAGS = ["-march=armv8.2-a+fp16"]
     FP16ARITH_COMPILER_FLAGS = [
         "-marm",
         "-march=armv8.2-a+fp16",
@@ -212,7 +213,7 @@ def define_xnnpack():
         ] + select({
             "DEFAULT": [],
             "ovr_config//cpu:arm32": FP16ARITH_COMPILER_FLAGS,
-            "ovr_config//cpu:arm64": ["-march=armv8.2-a+fp16"],
+            "ovr_config//cpu:arm64": NEON64_FP16ARITH_COMPILER_FLAGS,
             "ovr_config//cpu:x86_32": [],
             "ovr_config//cpu:x86_64": [],
         }),
@@ -815,7 +816,6 @@ def define_xnnpack():
         ],
     )
 
-    NEON64_FP16ARITH_COMPILER_FLAGS = ["-march=armv8.2-a+fp16"]
     NEON32_FP16ARITH_COMPILER_FLAGS = [
         "-marm",
         "-march=armv8.2-a+fp16",
@@ -1112,29 +1112,72 @@ def define_xnnpack():
         ],
     )
 
-    for arch, cpu, flags in [
-        ("neonbf16", "arm64", ["-march=armv8.2-a+bf16"]),
-        ("neoni8mmbf16", "arm64", ["-march=armv8.2-a+i8mm+fp16+bf16"]),
-        ("avx512bf16", "x86_64", AMD64_COMPILER_FLAGS + ["-mavx512bf16"]),
-    ]:
-        platform = "ovr_config//cpu:" + cpu
-        # @lint-ignore BUCKLINT: native and fb_native are explicitly forbidden in fbcode.
-        native.cxx_library(
-            name = "ukernels_" + arch,
-            srcs = select({
-                "DEFAULT": DEFAULT_DUMMY_SRC,
-                platform: prod_srcs_for_arch_wrapper(arch),
-            }),
-            headers = get_xnnpack_headers(),
-            header_namespace = "",
-            compiler_flags = ["-O2", "-ffp-contract=off"] + select({
-                "DEFAULT": [],
-                platform: flags,
-            }),
-            preferred_linkage = "static",
-            preprocessor_flags = ["-DXNN_LOG_LEVEL=0"],
-            exported_deps = [":FP16", ":interface"],
-        )
+    # Match XNNPACK's CMake build: only contract explicitly fused operations.
+    BF16_UKERNEL_COMPILER_FLAGS = [
+        "-O2",
+        "-ffp-contract=off",
+        "-Wno-error=missing-braces",  # required since the SGX toolchain does not have this by default
+    ]
+
+    NEONBF16_COMPILER_FLAGS = ["-march=armv8.2-a+bf16"]
+
+    # @lint-ignore BUCKLINT: native and fb_native are explicitly forbidden in fbcode.
+    native.cxx_library(
+        name = "ukernels_neonbf16",
+        srcs = select({
+            "DEFAULT": DEFAULT_DUMMY_SRC,
+            "ovr_config//cpu:arm64": prod_srcs_for_arch_wrapper("neonbf16"),
+        }),
+        headers = get_xnnpack_headers(),
+        header_namespace = "",
+        compiler_flags = BF16_UKERNEL_COMPILER_FLAGS + select({
+            "DEFAULT": [],
+            "ovr_config//cpu:arm64": NEONBF16_COMPILER_FLAGS,
+        }),
+        preferred_linkage = "static",
+        preprocessor_flags = ["-DXNN_LOG_LEVEL=0"],
+        exported_deps = [":FP16", ":interface"],
+    )
+
+    NEONI8MMBF16_COMPILER_FLAGS = ["-march=armv8.2-a+i8mm+fp16+bf16"]
+
+    # @lint-ignore BUCKLINT: native and fb_native are explicitly forbidden in fbcode.
+    native.cxx_library(
+        name = "ukernels_neoni8mmbf16",
+        srcs = select({
+            "DEFAULT": DEFAULT_DUMMY_SRC,
+            "ovr_config//cpu:arm64": prod_srcs_for_arch_wrapper("neoni8mmbf16"),
+        }),
+        headers = get_xnnpack_headers(),
+        header_namespace = "",
+        compiler_flags = BF16_UKERNEL_COMPILER_FLAGS + select({
+            "DEFAULT": [],
+            "ovr_config//cpu:arm64": NEONI8MMBF16_COMPILER_FLAGS,
+        }),
+        preferred_linkage = "static",
+        preprocessor_flags = ["-DXNN_LOG_LEVEL=0"],
+        exported_deps = [":FP16", ":interface"],
+    )
+
+    AVX512BF16_COMPILER_FLAGS = AVX512SKX_COMPILER_FLAGS + ["-mavx512bf16"]
+
+    # @lint-ignore BUCKLINT: native and fb_native are explicitly forbidden in fbcode.
+    native.cxx_library(
+        name = "ukernels_avx512bf16",
+        srcs = select({
+            "DEFAULT": DEFAULT_DUMMY_SRC,
+            "ovr_config//cpu:x86_64": prod_srcs_for_arch_wrapper("avx512bf16"),
+        }),
+        headers = get_xnnpack_headers(),
+        header_namespace = "",
+        compiler_flags = BF16_UKERNEL_COMPILER_FLAGS + select({
+            "DEFAULT": [],
+            "ovr_config//cpu:x86_64": AVX512BF16_COMPILER_FLAGS,
+        }),
+        preferred_linkage = "static",
+        preprocessor_flags = ["-DXNN_LOG_LEVEL=0"],
+        exported_deps = [":FP16", ":interface"],
+    )
 
     COMMON_XNNPACK_DEPS = [
         ":operators",
@@ -1235,7 +1278,7 @@ def define_xnnpack():
             "-DXNN_ENABLE_AVX512AMXFP16=0",
             "-DXNN_ENABLE_AVX256SKX=0",
             "-DXNN_ENABLE_AVX256VNNI=0",
-        ] + bf16_flags,
+        ] + BF16_DISPATCH_FLAGS,
         visibility = ["PUBLIC"],
         exported_deps = COMMON_XNNPACK_DEPS + [
             ":FP16",
