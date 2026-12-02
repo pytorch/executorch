@@ -7,6 +7,7 @@
 /backends/arm @digantdesai @rascani
 /backends/cadence @mcremon-meta @rascani
 /backends/cortex_m @rascani
+/backends/espressif @rascani @JakeStevens
 /backends/example @JacobSzwejbka @larryliu0820
 /backends/mediatek @neuropilot-captain @psiddh
 /backends/qualcomm @haowhsu-quic @shewu-quic @winskuo-quic @psiddh @harshs-qti @qti-horodnic @qti-mmadhava
@@ -25,6 +26,7 @@
 /examples/cadence @mcremon-meta @rascani
 /examples/demo-apps @shoumikhin @kirklandsign @psiddh
 /examples/devtools @Gasoonjia
+/examples/espressif @rascani @JakeStevens
 /examples/llm_manual @larryliu0820
 /examples/llm_pte_finetuning @JacobSzwejbka
 /examples/mediatek
