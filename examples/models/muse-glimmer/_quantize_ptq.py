@@ -43,6 +43,7 @@ from pathlib import Path
 
 import torch
 from safetensors import safe_open
+from torchao.prototype.mx_formats.kernels import pack_uint4, unpack_uint4
 from torchao.utils import TorchAOBaseTensor
 
 GROUP_SIZES = (32, 64, 128, 256)
@@ -90,9 +91,8 @@ class Int4WeightInt8ActTensor(TorchAOBaseTensor):
         self.group_size = group_size
 
     def _rows(self, rows):
-        p = self.codes[rows]
-        q = torch.stack((p & 15, p >> 4), -1).reshape(
-            *p.shape[:-1], self.scale.shape[1], self.group_size
+        q = unpack_uint4(self.codes[rows].contiguous()).unflatten(
+            -1, (self.scale.shape[1], self.group_size)
         )
         return (
             (
@@ -245,7 +245,7 @@ def _pack(weight, group_size):
             .byte()
             .flatten(1)
         )
-        codes[rows] = q[:, ::2] | (q[:, 1::2] << 4)
+        codes[rows] = pack_uint4(q)
         scales[rows], offsets[rows] = scale, offset
     return {"codes": codes, "scale": scales, "offset": offsets}
 
