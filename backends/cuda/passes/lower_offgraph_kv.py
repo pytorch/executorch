@@ -15,6 +15,7 @@ import torch
 # torch.ops.triton.sdpa, which only exists once this module has been loaded.
 from executorch.backends.cuda.triton.kernels.sdpa import sdpa  # noqa: F401
 from executorch.backends.cuda.triton.kernels.sdpa_varlen import (  # noqa: F401
+    PAGE_SIZE,
     sdpa_varlen,
 )
 from executorch.backends.transforms.utils import create_constant_placeholder
@@ -45,8 +46,90 @@ OFFGRAPH_KV_READ_LEN_FQN = OFFGRAPH_KV_FQN_PREFIX + "read_len"
 OFFGRAPH_KV_SEQ_COLS_FQN = OFFGRAPH_KV_FQN_PREFIX + "seq_cols"
 OFFGRAPH_KV_SEQ_INFO_FQN = OFFGRAPH_KV_FQN_PREFIX + "seq_info"
 
+# Paged layout: batched-sequence's step (seq_cols, seq_info) over pools of
+# PAGE_SIZE-token pages. Each window group (full-history "global" layers and
+# sliding-window "ring" layers) has its own pool and its own page table,
+# Int32[max_seqs + 1, P]: row ``seq_info`` col of a sequence, entry ``l`` the
+# pool page of its logical page ``l`` (``l % P`` for the ring group). The last
+# row is the padding sequence; it and every unmapped entry name page 0, a
+# scratch page nothing reads. See backends/cuda/runtime/paged_kv.md.
+OFFGRAPH_KV_PAGE_TABLE_GLOBAL_FQN = OFFGRAPH_KV_FQN_PREFIX + "page_table_global"
+OFFGRAPH_KV_PAGE_TABLE_RING_FQN = OFFGRAPH_KV_FQN_PREFIX + "page_table_ring"
+
 # Layouts whose step packs tokens of several sequences on one axis.
-PACKED_LAYOUTS = ("cell", "batched-sequence")
+PACKED_LAYOUTS = ("cell", "batched-sequence", "paged")
+# Packed layouts that describe a step with seq_cols and seq_info.
+SEQUENCE_STEP_LAYOUTS = ("batched-sequence", "paged")
+
+
+def paged_global_table_cols(maximum_capacity: int) -> int:
+    """Entries of a global page-table row: one per page of a full sequence."""
+    return -(-maximum_capacity // PAGE_SIZE)
+
+
+def paged_ring_table_cols(window: int, max_write: int) -> int:
+    """Entries of a ring page-table row.
+
+    A step's earliest query reads back to ``position - window + 1`` and its
+    writes reach ``window + max_write - 1`` positions past that; those
+    positions may straddle one more page boundary than their length needs, so
+    a step maps at most this many consecutive logical pages, and no two of
+    them share an entry.
+    """
+    return -(-ring_physical_capacity(window, max_write) // PAGE_SIZE) + 1
+
+
+# Ring positions a paged sequence keeps below its window by default when a
+# step ends, so a rewind or clone up to one page behind the length the step
+# ended at still finds its window unless an earlier step already released
+# it (PagedCache::retained_from); mirrors kDefaultRollbackMargin in
+# extension/llm/cache/paged_cache.h.
+DEFAULT_ROLLBACK_MARGIN = PAGE_SIZE
+
+
+def paged_ring_pool_pages(max_seqs: int, ring_cols: int, rollback_margin: int) -> int:
+    """The smallest ring pool (scratch page included) every sequence fits.
+
+    A sequence taking a full-width step spans at most ``ring_cols`` pages and
+    keeps ``ceil(rollback_margin / PAGE_SIZE)`` more below its window. Same as
+    paged_ring_pool_pages() in extension/llm/cache/paged_cache.h, which the
+    runtime checks its margin against.
+    """
+    return max_seqs * (ring_cols + -(-rollback_margin // PAGE_SIZE)) + 1
+
+
+def paged_geometry(manifest: dict[str, Any]) -> dict[str, int]:
+    """The derived sizes of a paged manifest, each group's pool and table.
+
+    The global pool's default extent backs every sequence's whole table plus
+    the scratch page. The ring pool backs every sequence's step span plus its
+    rollback margin (``rollback_margin``, default one page) plus the scratch
+    page. The runtime may back less of either and grow it.
+    """
+    max_seqs = manifest["max_seqs"]
+    windows = {
+        layer.get("window", 0)
+        for layer in manifest["layers"]
+        if layer.get("policy") == "ring"
+    }
+    if len(windows) > 1:
+        raise ValueError(
+            f"off-graph paged layout needs one ring window, got {sorted(windows)}"
+        )
+    geometry = {"page_size": PAGE_SIZE}
+    if any(layer.get("policy") == "flat" for layer in manifest["layers"]):
+        cols = paged_global_table_cols(manifest["maximum_capacity"])
+        geometry["page_table_cols_global"] = cols
+        geometry["max_pages_global"] = max_seqs * cols + 1
+    if windows:
+        (window,) = windows
+        cols = paged_ring_table_cols(window, manifest["max_write"])
+        rollback = manifest.get("rollback_margin", DEFAULT_ROLLBACK_MARGIN)
+        geometry["ring_window"] = window
+        geometry["page_table_cols_ring"] = cols
+        geometry["rollback_margin"] = rollback
+        geometry["max_pages_ring"] = paged_ring_pool_pages(max_seqs, cols, rollback)
+    return geometry
 
 
 def batched_sequence_max_segments(max_seqs: int) -> int:
@@ -94,15 +177,15 @@ def parse_offgraph_kv_manifest(value: bytes) -> dict[str, Any]:  # noqa: C901
     layout = manifest.setdefault("layout", "sequence")
     if layout not in ("sequence", *PACKED_LAYOUTS):
         raise ValueError(f"invalid off-graph KV layout {layout!r}")
-    if layout == "batched-sequence":
+    if layout in SEQUENCE_STEP_LAYOUTS:
         for key in ("max_seqs", "max_segments"):
             if not isinstance(manifest.get(key), int) or manifest[key] <= 0:
-                raise ValueError(f"off-graph batched-sequence layout needs {key} > 0")
+                raise ValueError(f"off-graph {layout} layout needs {key} > 0")
         if manifest["max_segments"] != batched_sequence_max_segments(
             manifest["max_seqs"]
         ):
             raise ValueError(
-                "off-graph batched-sequence max_segments must equal "
+                f"off-graph {layout} max_segments must equal "
                 "batched_sequence_max_segments(max_seqs)"
             )
         if not isinstance(manifest.setdefault("causal", True), bool):
@@ -130,6 +213,8 @@ def parse_offgraph_kv_manifest(value: bytes) -> dict[str, Any]:  # noqa: C901
     layers = manifest.get("layers")
     if not isinstance(layers, list) or not layers:
         raise ValueError("off-graph manifest must contain layers")
+    if layout == "paged":
+        _check_paged_manifest(manifest)
     by_id = {}
     for layer in layers:
         layer_id = layer.get("layer_id")
@@ -144,6 +229,101 @@ def parse_offgraph_kv_manifest(value: bytes) -> dict[str, Any]:  # noqa: C901
         by_id[layer_id] = layer
     manifest["layers_by_id"] = by_id
     return manifest
+
+
+# The largest pool row and page-table index the runtime addresses in int32;
+# PagedCache refuses a larger extent (paged_shape in paged_cache.cpp).
+_INT32_MAX = 2**31 - 1
+
+
+def _check_paged_manifest(manifest: dict[str, Any]) -> None:
+    """Fill a paged manifest's derived sizes, or check the ones it states.
+
+    The export writes them all, so the runtime reads the same numbers from the
+    manifest that this lowering declares.
+    """
+    if manifest.get("context_window") or manifest.get("symmetric_window"):
+        # DFlash draft attention. context_window reads the window below the
+        # draft block, which the paged contract does not require the runtime to
+        # map, and the paged runtime serves no DFlash geometry.
+        raise ValueError(
+            "off-graph paged layout does not support context_window or "
+            "symmetric_window"
+        )
+    if not _paged_layers_valid(manifest["layers"]):
+        return  # The per-layer checks report it.
+    rollback = manifest.get("rollback_margin", DEFAULT_ROLLBACK_MARGIN)
+    if type(rollback) is not int or rollback < 0:
+        raise ValueError("off-graph paged rollback_margin must be a nonnegative int")
+    derived = paged_geometry(manifest)
+    _check_paged_derived(manifest, derived)
+    _check_paged_groups(manifest, derived)
+
+
+def _paged_layers_valid(layers: list) -> bool:
+    """Whether every layer is a flat or windowed ring layer, which the paged
+    sizes need; the per-layer checks report any other."""
+    if any(
+        not isinstance(layer, dict) or layer.get("policy") not in ("flat", "ring")
+        for layer in layers
+    ):
+        return False
+    for layer in layers:
+        window = layer.get("window", 0)
+        if layer["policy"] == "ring" and (not isinstance(window, int) or window <= 0):
+            return False
+    return True
+
+
+def _check_paged_derived(manifest: dict[str, Any], derived: dict[str, int]) -> None:
+    """Fills each derived size the manifest leaves out, and checks each it
+    states."""
+    for key, value in derived.items():
+        stated = manifest.setdefault(key, value)
+        if key == "max_pages_global":
+            # May be overcommitted: the runtime refuses steps at the extent.
+            if type(stated) is not int or stated < 2:
+                raise ValueError(f"off-graph paged {key} must be at least 2")
+        elif key == "max_pages_ring":
+            # Every sequence's step span and rollback margin at once; the
+            # runtime refuses a smaller ring pool for this margin.
+            if type(stated) is not int or stated < value:
+                raise ValueError(
+                    f"off-graph paged {key} must be at least {value} "
+                    f"(max_seqs * (page_table_cols_ring + "
+                    f"ceil(rollback_margin / {PAGE_SIZE})) + 1), got {stated!r}"
+                )
+        elif stated != value:
+            raise ValueError(
+                f"off-graph paged {key} must be {value} for this manifest, got "
+                f"{stated!r}"
+            )
+
+
+def _check_paged_groups(manifest: dict[str, Any], derived: dict[str, int]) -> None:
+    """Refuses sizes of a page group no layer uses, and pool extents or page
+    tables past int32."""
+    for key in (
+        "page_table_cols_global",
+        "max_pages_global",
+        "page_table_cols_ring",
+        "max_pages_ring",
+        "ring_window",
+        "rollback_margin",
+    ):
+        if key in manifest and key not in derived:
+            raise ValueError(f"off-graph paged {key} names a group no layer uses")
+    for group in ("global", "ring"):
+        if f"max_pages_{group}" not in derived:
+            continue
+        pages = manifest[f"max_pages_{group}"]
+        entries = (manifest["max_seqs"] + 1) * manifest[f"page_table_cols_{group}"]
+        if pages * PAGE_SIZE > _INT32_MAX or entries > _INT32_MAX:
+            raise ValueError(
+                f"off-graph paged max_pages_{group} * {PAGE_SIZE} and the page "
+                f"table's entries must fit int32, got {pages} pages and "
+                f"{entries} entries"
+            )
 
 
 def ring_attention_mask(
@@ -345,6 +525,112 @@ def batched_sequence_step(
     if out_dtype is not None and out.dtype != out_dtype:
         out = out.to(out_dtype)
     return out
+
+
+def paged_slots(
+    position: torch.Tensor,
+    seq_cols: torch.Tensor,
+    page_table: torch.Tensor,
+    page_wrap: bool,
+) -> torch.Tensor:
+    """Each token's pool row: ``page_table[seq, page] * PAGE_SIZE + offset``.
+
+    ``seq_cols`` names each token's page-table row (the padding row for a
+    static method's padding tokens, whose entries are the scratch page). A
+    ring group's table is a ring of entries. A global group's position past
+    its row (or before it) writes the scratch page 0 instead, so a stray
+    padding position neither reads past the row nor lands on a real page.
+    """
+    shift = PAGE_SIZE.bit_length() - 1
+    page = torch.bitwise_right_shift(position, shift)
+    cols = page_table.shape[1]
+    if page_wrap:
+        pool_page = page_table[seq_cols, page % cols].to(torch.int64)
+    else:
+        inside = (page >= 0) & (page < cols)
+        pool_page = torch.where(
+            inside,
+            page_table[seq_cols, page.clamp(0, cols - 1)].to(torch.int64),
+            0,
+        )
+    return pool_page * PAGE_SIZE + torch.bitwise_and(position, PAGE_SIZE - 1)
+
+
+def paged_step(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    position: torch.Tensor,
+    k_pool: torch.Tensor,
+    v_pool: torch.Tensor,
+    seq_cols: torch.Tensor,
+    seq_info: torch.Tensor,
+    page_table: torch.Tensor,
+    scale: float,
+    window: int,
+    page_wrap: bool,
+    causal: bool,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Write this step's K/V into each sequence's pages, then attend.
+
+    The pool is declared ``[1, pages * PAGE_SIZE, H, D]``, one token per row.
+    Token ``i`` of sequence row ``seq_cols[i]`` at ``position`` lands in row
+    ``paged_slots(...)[i]``; ``seq_info`` names each segment's query rows,
+    page-table row and length, and attention reads each sequence's pages in
+    logical order. A ring group (``page_wrap``) keeps the pages its window
+    overlaps in a ring of table entries; the runtime maps every page a step
+    touches before the forward. ``seq_cols`` is declared at the widest step;
+    writes use the first K/V-width entries. ``k``/``v`` are BHSD.
+    """
+    position = position.reshape(-1)
+    slots = paged_slots(position, seq_cols[: k.shape[2]], page_table, page_wrap)
+    _write(k_pool, slots, k)
+    _write(v_pool, slots, v)
+    rows, heads, dim = k_pool.shape[1], k_pool.shape[2], k_pool.shape[3]
+    out = torch.ops.triton.sdpa_varlen(
+        q,
+        k_pool.view(rows, heads, dim),
+        v_pool.view(rows, heads, dim),
+        seq_info,
+        scale,
+        causal,
+        window,
+        0,
+        page_table=page_table,
+        page_wrap=page_wrap,
+    )
+    if out_dtype is not None and out.dtype != out_dtype:
+        out = out.to(out_dtype)
+    return out
+
+
+def _paged_step_fn(
+    scale: float,
+    window: int,
+    page_wrap: bool,
+    causal: bool,
+    out_dtype,
+):
+    def fn(q, k, v, position, k_pool, v_pool, seq_cols, seq_info, page_table):
+        return paged_step(
+            q,
+            k,
+            v,
+            position,
+            k_pool,
+            v_pool,
+            seq_cols,
+            seq_info,
+            page_table,
+            scale,
+            window,
+            page_wrap,
+            causal,
+            out_dtype,
+        )
+
+    return fn
 
 
 def _batched_sequence_step_fn(
@@ -596,6 +882,10 @@ class LowerOffGraphKVPass:
         return self._manifest.get("layout", "sequence") == "batched-sequence"
 
     @property
+    def _paged_layout(self) -> bool:
+        return self._manifest.get("layout", "sequence") == "paged"
+
+    @property
     def _columns(self) -> int:
         # One per sequence, and a scratch column static-width padding writes.
         return self._manifest["max_seqs"] + 1
@@ -657,7 +947,13 @@ class LowerOffGraphKVPass:
             raise ValueError(
                 f"off-graph KV cache currently requires bfloat16, got {kv.dtype}"
             )
-        capacity = self._layer_capacity(layer)
+        if self._paged_layout:
+            # The group's whole pool, pages outermost; the runtime backs the
+            # pages in use and may grow the backing in place.
+            group = "ring" if layer["policy"] == "ring" else "global"
+            capacity = self._manifest[f"max_pages_{group}"] * PAGE_SIZE
+        else:
+            capacity = self._layer_capacity(layer)
         # Declared at the maximum capacity, sequence-major (BSHD). Every access
         # is bounded by kv_len along the sequence dim, and with the sequence
         # outermost no other stride depends on capacity, so the runtime may
@@ -776,6 +1072,59 @@ class LowerOffGraphKVPass:
         )
         return fn, call_args, example_args
 
+    def _lower_paged(
+        self, exported_program, node, layer, k_storage, v_storage, out_dtype
+    ):
+        device = node.args[1].meta["val"].device
+        seq_cols = self._cell_buffer(
+            exported_program,
+            OFFGRAPH_KV_SEQ_COLS_FQN,
+            (self._manifest["max_write"],),
+            torch.int64,
+            device,
+        )
+        seq_info = self._cell_buffer(
+            exported_program,
+            OFFGRAPH_KV_SEQ_INFO_FQN,
+            (self._manifest["max_segments"], 5),
+            torch.int32,
+            device,
+        )
+        ring = layer["policy"] == "ring"
+        group = "ring" if ring else "global"
+        page_table = self._cell_buffer(
+            exported_program,
+            (
+                OFFGRAPH_KV_PAGE_TABLE_RING_FQN
+                if ring
+                else OFFGRAPH_KV_PAGE_TABLE_GLOBAL_FQN
+            ),
+            (
+                self._manifest["max_seqs"] + 1,
+                self._manifest[f"page_table_cols_{group}"],
+            ),
+            torch.int32,
+            device,
+        )
+        call_args = (
+            *node.args[0:4],
+            k_storage,
+            v_storage,
+            seq_cols,
+            seq_info,
+            page_table,
+        )
+        example_args = tuple(n.meta["val"] for n in call_args)
+        # The manifest check refused context_window and symmetric_window.
+        fn = _paged_step_fn(
+            node.args[5],
+            layer["window"] if ring else 0,
+            ring,
+            self._manifest["causal"],
+            out_dtype,
+        )
+        return fn, call_args, example_args
+
     def _ring_mask(self, graph, position, buf_size: int, window: int, before):
         """Emit the ring mask once and share it across layers that match.
 
@@ -869,6 +1218,10 @@ class LowerOffGraphKVPass:
                 )
             elif self._batched_sequence_layout:
                 fn, call_args, example_args = self._lower_batched_sequence(
+                    exported_program, node, layer, k_storage, v_storage, out_dtype
+                )
+            elif self._paged_layout:
+                fn, call_args, example_args = self._lower_paged(
                     exported_program, node, layer, k_storage, v_storage, out_dtype
                 )
             else:

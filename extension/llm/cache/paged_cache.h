@@ -73,7 +73,7 @@ inline int64_t paged_ring_pages_per_seq(int ring_table_width, int rollback) {
 // max_seqs * (Pr + ceil(rollback / 64)) + 1. It is also the default extent.
 // A ring pool at least this large never refuses a step for lack of pages
 // unless PagedCache::set_page_limit() lowers its limit.
-// A lowering of this layout must size its ring pool the same way.
+// The lowering mirrors it (paged_geometry in lower_offgraph_kv.py).
 inline int64_t
 paged_ring_pool_pages(int max_seqs, int ring_table_width, int rollback) {
   return int64_t{max_seqs} *
@@ -81,8 +81,8 @@ paged_ring_pool_pages(int max_seqs, int ring_table_width, int rollback) {
       1;
 }
 
-// The shape facts the runtime and the lowering must agree on. A lowering of
-// this layout must use every formula here.
+// The shape facts the runtime and the lowering must agree on. Every formula
+// here is mirrored by the lowering (backends/cuda/runtime/paged_kv.md).
 struct ET_EXPERIMENTAL PagedShape {
   int max_seqs = 0;
   int max_write = 0;
