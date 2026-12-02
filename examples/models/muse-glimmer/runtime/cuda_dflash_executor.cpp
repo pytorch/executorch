@@ -447,6 +447,7 @@ MuseGlimmerCudaDFlashExecutor::MuseGlimmerCudaDFlashExecutor(
       draft_install_(draft_cache_),
       target_(std::move(target)),
       draft_ctl_(draft_cache_->as<cache::BatchControl>()),
+      draft_kv_(draft_cache_->as<::executorch::backends::cuda::CudaKVCache>()),
       block_(block),
       proposals_(proposals),
       max_owners_(max_owners),
@@ -554,6 +555,7 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
   }
   target_config.max_sessions = config.max_sessions;
   target_config.max_session_tokens = config.max_session_tokens;
+  target_config.kv_column_compaction_delay = config.kv_column_compaction_delay;
   for (int n = 1; n <= df::kOwnerLimit; ++n) {
     target_config.options.additional_cuda_graph_methods.push_back(
         df::kStaticForwardPrefix + std::to_string(n));
@@ -713,6 +715,8 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
   cache_config.capacity = max_cells;
   cache_config.kv_dtype = static_cast<int>(aten::ScalarType::BFloat16);
   cache_config.max_write = max_write;
+  cache_config.initial_capacity =
+      std::min(cache_config.initial_capacity, cache_config.capacity);
   if (sequence_layout) {
     ET_CHECK_OR_RETURN_ERROR(
         *draft_seqs > 0 && *draft_seqs <= std::numeric_limits<int>::max(),
@@ -825,6 +829,19 @@ bool MuseGlimmerCudaDFlashExecutor::initialize() {
   }
   initialized_ = true;
   return true;
+}
+
+bool MuseGlimmerCudaDFlashExecutor::on_idle() {
+  if (failed_) {
+    return true;
+  }
+  // The target and draft caches compact independently, under the target's
+  // policy; each moves only its own owners' columns.
+  const bool target = target_->on_idle();
+  const auto delay = target_->kv_column_compaction_delay();
+  const bool draft_compacted = !delay ||
+      ::executorch::backends::cuda::compact_idle_columns(*draft_kv_, *delay);
+  return target && draft_compacted;
 }
 
 std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::open_session() {

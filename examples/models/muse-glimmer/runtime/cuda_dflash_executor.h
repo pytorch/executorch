@@ -195,6 +195,7 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
   ~MuseGlimmerCudaDFlashExecutor() override;
   std::size_t preferred_batch_tokens() const override;
   bool initialize() override;
+  bool on_idle() override;
   std::optional<batching::SessionId> open_session() override;
   void close_session(batching::SessionId session) override;
   std::optional<batching::SessionId> clone(
@@ -279,6 +280,7 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
   cache::InstallGuard draft_install_;
   std::unique_ptr<Target> target_;
   cache::BatchControl* const draft_ctl_;
+  ::executorch::backends::cuda::CudaKVCache* const draft_kv_;
   int block_, proposals_, max_owners_, fresh_context_, max_sessions_,
       max_context_, hidden_width_, selector_top_k_;
   batching::Token mask_;
