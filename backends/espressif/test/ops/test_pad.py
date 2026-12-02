@@ -210,6 +210,43 @@ def test_pad_preserves_intermediate_rounding():
     torch.testing.assert_close(lowered.module()(inputs), expected, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("quant_min", [-128, -127], ids=["int8_pad", "fallback"])
+def test_pad_with_float_input(quant_min):
+    inputs = torch.linspace(-1, 2, 24).reshape(1, 2, 3, 4)
+    builder = ProgramBuilder()
+    inp = builder.placeholder("inp", inputs)
+    output_qparams = create_per_tensor_qparams(builder, 0.25, 7)
+    padded = builder.call_operator(
+        _FQ_PAD,
+        (
+            inp,
+            None,
+            None,
+            torch.uint8,
+            0,
+            0,
+            *output_qparams[:3],
+            quant_min,
+            127,
+            [0, 1, 0, 1],
+        ),
+    )
+    builder.output([padded])
+    program = builder.get_program()
+    expected = program.module()(inputs)
+    lowered = EspPassManager()(program).exported_program
+    torch.testing.assert_close(lowered.module()(inputs), expected, atol=0, rtol=0)
+    (pad,) = lowered.graph.find_nodes(op="call_function", target=_PAD)
+    assert not lowered.graph.find_nodes(op="call_function", target=_FQ_PAD)
+    if quant_min == -128:
+        assert pad.meta["val"].dtype == torch.int8
+        assert pad.args[0].target == _QUANTIZE
+        assert get_arg(pad, "value") == 7
+    else:
+        assert pad.meta["val"].dtype == torch.float32
+        assert get_arg(pad, "value") == 0
+
+
 def test_pad_remaps_spatial_axes():
     inputs = torch.arange(-128, 128, dtype=torch.int8).reshape(2, 4, 8, 4)
     builder = ProgramBuilder()

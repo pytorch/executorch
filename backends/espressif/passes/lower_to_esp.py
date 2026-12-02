@@ -300,7 +300,6 @@ def _lower_pad(program, node) -> bool:
                 (inp, output_params.scale, output_params.zp, -128, 127, torch.int8),
             )
     if converted is not inp:
-        converted.meta = inp.meta.copy()
         converted.meta["val"] = values[0].to(torch.int8)
     with graph.inserting_before(node):
         replacement = graph.call_function(

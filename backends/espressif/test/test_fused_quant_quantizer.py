@@ -68,6 +68,13 @@ def test_pad_preserves_existing_annotations(owner):
     assert node.meta[Q_ANNOTATION_KEY] is annotation
     assert annotation.input_qspec_map == {node.args[0]: qspec}
     assert annotation.output_qspec is qspec
+    other_target = (
+        torch.ops.aten.relu.default
+        if owner == torch.ops.aten.constant_pad_nd.default
+        else torch.ops.aten.constant_pad_nd.default
+    )
+    (other,) = module.graph.find_nodes(op="call_function", target=other_target)
+    assert other.meta[Q_ANNOTATION_KEY].output_qspec is not None
 
 
 @pytest.mark.parametrize(
