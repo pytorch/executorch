@@ -7,6 +7,22 @@ load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 
 oncall("executorch")
 
+[
+    fbcode_target(
+        _kind = runtime.cxx_test,
+        name = "ggml_scalar_tensor_sample_test_cache" + str(cache),
+        args = [
+            "--packages=$(location //executorch/backends/native/test/samples:scalar_tensor_op_samples)",
+            "--device=cpu",
+            "--max_cached_graphs=" + str(cache),
+        ],
+        test_main = "//executorch/backends/native/test/samples:sample_test_main",
+        deps = [":ggml_engine_host"],
+        **TORCH_COMPAT
+    )
+    for cache in (0, 2)
+]
+
 fbcode_target(
     _kind = runtime.cxx_test,
     name = "ggml_engine_test",
@@ -411,6 +427,7 @@ _F16_ATTENTION_KV_ON_GPUS = [
             "//caffe2:torch",
             "//executorch/backends/native:lib",
             "//executorch/backends/native/examples/hf_llm:export_hf_llm_lib",
+            "//executorch/backends/native/test/samples:record",
             "//executorch/exir/native:native",
             "//executorch/extension/llm/export:gguf",
             "//pytorch/ao:torchao",

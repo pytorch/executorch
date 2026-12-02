@@ -27,6 +27,7 @@ from executorch.backends.native.examples.hf_llm.export_hf_llm import (
     LastTokenLM,
     native_gdn_rules,
 )
+from executorch.backends.native.test.samples.core_ops import _ScalarTensor
 from executorch.exir.native import to_native
 from executorch.extension.llm.export.gguf import ExportableGGUFTensor
 from gguf import GGML_QUANT_SIZES, GGMLQuantizationType
@@ -2272,6 +2273,103 @@ class GgmlOpsTest(unittest.TestCase):
             (torch.tensor([[-1.0, 0.0, 0.25, 0.5]]),),
         )
 
+    def test_scalar_tensor_float_values(self):
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            for value in (
+                0.0,
+                0.50001,
+                -3.4028234663852886e38,
+                float("inf"),
+                -float("inf"),
+                float("nan"),
+            ):
+                with self.subTest(dtype=dtype, value=value):
+                    self._check(
+                        _ScalarTensor(value, dtype),
+                        (torch.ones(1),),
+                        atol=0,
+                        rtol=0,
+                    )
+
+    def test_scalar_tensor_integer_and_bool_values(self):
+        for dtype in (torch.int32, torch.int64):
+            for value in (-16777216, 16777216, -3.75):
+                with self.subTest(dtype=dtype, value=value):
+                    self._check(
+                        _ScalarTensor(value, dtype),
+                        (torch.ones(1),),
+                        atol=0,
+                        rtol=0,
+                    )
+        for value in (False, True, 0.0, -2.0, float("nan")):
+            with self.subTest(value=value):
+                self._check(
+                    _ScalarTensor(value, torch.bool),
+                    (torch.ones(1),),
+                    atol=0,
+                    rtol=0,
+                )
+
+    def test_integer_scalar_tensor_comparison(self):
+        limit = 1 << 24
+        self._check(
+            Lambda(lambda x: (x < torch.scalar_tensor(limit, dtype=x.dtype)).float()),
+            (torch.tensor([limit - 1, limit], dtype=torch.int64),),
+            atol=0,
+            rtol=0,
+        )
+
+    def test_scalar_tensor_rejects_inexact_integers(self):
+        for value in (-16777217, 16777217):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(AssertionError, r"2\^24"):
+                    self._check(
+                        _ScalarTensor(value, torch.int64),
+                        (torch.ones(1),),
+                    )
+
+    def test_scalar_tensor_scalar_output_shape(self):
+        model = _ScalarTensor(0.75).eval()
+        inputs = (torch.ones(1),)
+        with tempfile.TemporaryDirectory() as tmp:
+            outdir = Path(tmp)
+            package = outdir / "scalar.ptn"
+            to_native(torch.export.export(model, inputs)).save(str(package))
+            for cache in (0, 2):
+                results = _run_ggml(
+                    package, [inputs, inputs], outdir, 2, max_cached_graphs=cache
+                )
+                for [(raw, shape), _] in results:
+                    self.assertEqual(shape, ())
+                    self.assertEqual(
+                        torch.frombuffer(bytearray(raw), dtype=torch.float32).item(),
+                        0.75,
+                    )
+
+    def test_scalar_tensor_dynamic_size_replay(self):
+        class SizeScalar(torch.nn.Module):
+            def forward(self, x):
+                return x + torch.scalar_tensor(x.shape[0], dtype=x.dtype)
+
+        steps = [(torch.ones(n),) for n in (3, 7, 3, 2, 3)]
+        model = SizeScalar()
+        ep = torch.export.export(
+            model, steps[0], dynamic_shapes={"x": {0: Dim("n", min=2, max=8)}}
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            outdir = Path(tmp)
+            package = outdir / "size_scalar.ptn"
+            to_native(ep).save(str(package))
+            for cache in (0, 2):
+                results = _run_ggml(
+                    package, steps, outdir, 1, resize=True, max_cached_graphs=cache
+                )
+                for [(raw, shape)], inputs in zip(results, steps, strict=True):
+                    actual = torch.frombuffer(
+                        bytearray(raw), dtype=torch.float32
+                    ).reshape(shape)
+                    torch.testing.assert_close(actual, model(*inputs), atol=0, rtol=0)
+
     # Known ggml GPU numerics, listed in the README. Each test compares with eager
     # at the tolerance the CPU passes and fails on the backend that skips it.
     @unittest.skipIf(_BACKEND == "cuda", "ggml-cuda runs F32 cuBLAS GEMMs in TF32")
@@ -2690,6 +2788,44 @@ class GgmlOpsTest(unittest.TestCase):
                 Lambda(lambda c, i: torch.where(c <= 0, i * 2, i)),
                 (c, torch.tensor([[5, 6]])),
             )
+
+    def test_full(self):
+        x = torch.randn(2, 3)
+        cases = {
+            "float": (lambda x: x + torch.full((2, 3), 1.5), (x,)),
+            "bool": (
+                lambda x: x + torch.full((2, 3), True).to(x.dtype),
+                (x,),
+            ),
+            "int64": (
+                lambda i: i + torch.full((2, 3), 7, dtype=torch.long),
+                (torch.arange(6).reshape(2, 3),),
+            ),
+        }
+        for name, (fn, inputs) in cases.items():
+            with self.subTest(case=name):
+                ops = collections.Counter()
+                self._check(Lambda(fn), inputs, graph_ops=ops)
+                self.assertGreater(ops["FILL"], 0)
+
+    def test_full_bool_of_a_nonzero_value(self):
+        # full(..., 2, dtype=bool) is true, i.e. 1 when cast and a valid pick.
+        def forward(x):
+            mask = torch.full((2, 3), 2, dtype=torch.bool)
+            return mask.to(x.dtype) + torch.where(mask, x, -x)
+
+        self._check(Lambda(forward), (torch.randn(2, 3),))
+
+    def test_full_of_an_integer_truncates(self):
+        # Eager truncates the fill value; 1.99999999 also rounds to 2 in F32.
+        def forward(i):
+            fills = [
+                torch.full((2, 3), value, dtype=torch.long)
+                for value in (1.99999999, -1.99999999, 2.7, -2.7)
+            ]
+            return torch.cat([i + fill for fill in fills])
+
+        self._check(Lambda(forward), (torch.arange(6).reshape(2, 3),))
 
     def test_empty_tensors_are_refused(self):
         # Eager splits an empty dim into one empty piece.
