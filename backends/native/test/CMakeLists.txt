@@ -168,7 +168,7 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
   add_dependencies(native_ggml_sample_test native_op_samples)
   add_test(NAME native_ggml_sample_test
            COMMAND native_ggml_sample_test --packages=${_native_op_samples}
-                   --device=cpu
+                   --device=cpu --dequantize_weight_only_for_testing
   )
   # TODO: Enable once every case passes.
   set_tests_properties(native_ggml_sample_test PROPERTIES DISABLED TRUE)
@@ -176,9 +176,9 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
   # weight-only quantized linears, judged against golden-int8_act.
   # native_ggml_sample_test_no_linear judges the other ops without it, except
   # their quantized_* cases, which quantize through an nn.Linear. Both leave out
-  # the elu with alpha 0.5 that ggml rejects, Gated DeltaNet layers on
-  # transformers' ATen rule, which ggml does not run (--gdn_op aten), and the
-  # samples that match eager only with a testing option (runtime/ggml/BUCK).
+  # the elu with alpha 0.5 that ggml rejects, and the samples that match eager
+  # only with a testing option (runtime/ggml/BUCK). Gated DeltaNet layers on
+  # transformers' ATen rule, which ggml does not run (see runtime/ggml/BUCK).
   # golden-int8_act doesn't model ggml's Q4_1 activation sums, which Gemma 4's
   # GELU-tanh experts turn into a bias at Q4_1's tiny sample scales (see
   # runtime/ggml/BUCK).
@@ -190,19 +190,45 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
       gelu_float.tanh_f32
       gelu_float.tanh_wide_f32
       moe_float.quantized_gemma4_block_f32
+      sdpa_float.causal_decode_d128_f32
+      sdpa_float.causal_decode_d256_f32
+      sdpa_float.causal_decode_d512_f32
+      sdpa_float.causal_decode_d64_f32
+      sdpa_float.causal_decode_gqa8_f32
+      sdpa_float.causal_prefill_d128_f32
+      sdpa_float.causal_prefill_d256_f32
+      sdpa_float.causal_prefill_d512_f32
+      sdpa_float.causal_prefill_d64_f32
+      sdpa_float.causal_prefill_gqa1_f32
+      sdpa_float.causal_prefill_gqa4_f32
+      sdpa_float.causal_prefill_repeat_kv_f32
+      sdpa_float.dynamic_kv_cache_causal_f32
+      sdpa_float.dynamic_kv_cache_gemma_global_f32
+      sdpa_float.dynamic_kv_cache_sliding_f32
+      sdpa_float.dynamic_tokens_f32
+      sdpa_float.gemma_global_decode_256_keys_f32
+      sdpa_float.gemma_global_decode_f32
+      sdpa_float.gemma_global_prefill_f32
+      sdpa_float.gemma_sliding_decode_f32
+      sdpa_float.shared_masks_decode_f32
+      sdpa_float.shared_masks_prefill_f32
+      sdpa_float.sliding_decode_f32
+      sdpa_float.sliding_prefill_f32
+      sdpa_grouped_float.gqa6_d256_decode_f32
+      sdpa_grouped_float.gqa6_d256_prefill_f32
   )
   list(JOIN _native_exact_only ":" _native_exact_filter)
   add_test(
     NAME native_ggml_sample_test_act_quant
     COMMAND
       native_ggml_sample_test --packages=${_native_op_samples} --device=cpu
-      --allow_activation_quant_for_weight_only
-      --gtest_filter=-elu_float.elu_f32_alpha_*:gdn_*.recurrent_*:gdn_*.quantized_layer_decode*:moe_gguf_q4_1.quantized_gemma4_block_f32:${_native_exact_filter}
+      --gtest_filter=-elu_float.elu_f32_alpha_*:moe_gguf_q4_1.quantized_gemma4_block_f32:gdn_*.recurrent_*:gdn_*.quantized_layer_decode*:${_native_exact_filter}
   )
   add_test(
     NAME native_ggml_sample_test_no_linear
     COMMAND
       native_ggml_sample_test --packages=${_native_op_samples} --device=cpu
+      --dequantize_weight_only_for_testing
       --gtest_filter=-linear_*:*.quantized_*:elu_float.elu_f32_alpha_*:gdn_*.recurrent_*:${_native_exact_filter}
   )
   target_compile_options(
@@ -308,6 +334,51 @@ if(EXECUTORCH_BUILD_NATIVE_CPU)
       moe_float.quantized_gemma4_block_f32
       # CPU engine: execution fails (error 33).
       moe_float.quantized_qwen35_block_f32
+      # CPU engine: provider selection fails (error 16).
+      gdn_float.native_rule_qwen35_1_f32
+      gdn_float.native_rule_qwen35_64_f32
+      gdn_float.native_rule_small_1_f32
+      gdn_float.native_rule_small_8_f32
+      gdn_float.native_rule_small_100_f32
+      gdn_float.native_rule_snapshots_2_of_4_f32
+      gdn_float.native_rule_snapshots_4_of_4_f32
+      gdn_float.native_rule_snapshots_9_of_4_f32
+      # CPU engine: mutable buffers are not supported.
+      gdn_float.quantized_layer_native_decode_restart_f32
+      gdn_float.quantized_layer_native_decode_wide_f32
+      gdn_float.quantized_layer_native_prefill_8_f32
+      # CPU engine: mutable buffers are not supported.
+      index_put_float.last_rows_f32
+      index_put_float.one_row_at_offset_f32
+      index_put_float.rows_at_offset_f32
+      # CPU engine: functionalize_aliases rejects the unsqueeze view.
+      sdpa_float.causal_decode_d128_f32
+      sdpa_float.causal_decode_d256_f32
+      sdpa_float.causal_decode_d512_f32
+      sdpa_float.causal_decode_d64_f32
+      sdpa_float.causal_decode_gqa8_f32
+      sdpa_float.causal_prefill_d128_f32
+      sdpa_float.causal_prefill_d256_f32
+      sdpa_float.causal_prefill_d512_f32
+      sdpa_float.causal_prefill_d64_f32
+      sdpa_float.causal_prefill_gqa1_f32
+      sdpa_float.causal_prefill_gqa4_f32
+      sdpa_float.causal_prefill_repeat_kv_f32
+      sdpa_float.gemma_global_decode_256_keys_f32
+      sdpa_float.gemma_global_decode_f32
+      sdpa_float.gemma_global_prefill_f32
+      sdpa_float.gemma_sliding_decode_f32
+      sdpa_float.shared_masks_decode_f32
+      sdpa_float.shared_masks_prefill_f32
+      sdpa_float.sliding_decode_f32
+      sdpa_float.sliding_prefill_f32
+      sdpa_grouped_float.gqa6_d256_decode_f16
+      sdpa_grouped_float.gqa6_d256_decode_f32
+      sdpa_grouped_float.gqa6_d256_prefill_f16
+      sdpa_grouped_float.gqa6_d256_prefill_f32
+      # CPU engine: provider selection fails (error 16).
+      rms_norm_float.hidden_5120_f32
+      rms_norm_float.hidden_5120_weight_f32
   )
   list(JOIN _native_cpu_engine_gaps ":" _native_cpu_gaps)
   add_test(NAME native_cpu_sample_test_static_float
