@@ -2037,6 +2037,7 @@ document.write(`
 <section id="operator-support">
 <h1>Operator Support<a class="headerlink" href="#operator-support" title="Link to this heading">#</a></h1>
 <p>This section lists the operators supported by the XNNPACK backend. Operators are the building blocks of the ML model. See <a class="reference external" href="https://docs.pytorch.org/docs/stable/torch.compiler_ir.html">IRs</a> for more information on the PyTorch operator set.</p>
+<p>Pass <code class="docutils literal notranslate"><span class="pre">XnnpackPartitioner(enable_bf16=True)</span></code> to delegate operators that list BF16 tensor support. XNNPACK may compute in FP32 internally depending on the operator and CPU.</p>
 <p>All operators support dynamic input shapes unless otherwise noted.</p>
 <div class="pst-scrollable-table-container"><table class="table table-center" id="id1">
 <caption><span class="caption-text">Operator Support</span><a class="headerlink" href="#id1" title="Link to this table">#</a></caption>
@@ -2048,7 +2049,7 @@ document.write(`
 </colgroup>
 <thead>
 <tr class="row-odd"><th class="head"><p>Operator</p></th>
-<th class="head"><p>Compute DType</p></th>
+<th class="head"><p>Floating-point tensor dtypes</p></th>
 <th class="head"><p>Quantization</p></th>
 <th class="head"><p>Constraints</p></th>
 </tr>
@@ -2070,9 +2071,9 @@ document.write(`
 <td></td>
 </tr>
 <tr class="row-odd"><td><p>add</p></td>
-<td><p>fp16, fp32</p></td>
+<td><p>bf16, fp16, fp32</p></td>
 <td><p>PT2E: static int8</p></td>
-<td><p>alpha=1</p></td>
+<td><p>alpha=1, bf16 requires enable_bf16</p></td>
 </tr>
 <tr class="row-even"><td><p>avg_pool2d</p></td>
 <td><p>fp16, fp32</p></td>
@@ -2080,9 +2081,9 @@ document.write(`
 <td><p>ceil_mode=False, count_include_pad=False, divisor_override=pooling_region</p></td>
 </tr>
 <tr class="row-odd"><td><p>bmm</p></td>
-<td><p>fp16, fp32</p></td>
+<td><p>bf16, fp16, fp32</p></td>
 <td></td>
-<td></td>
+<td><p>bf16 requires enable_bf16</p></td>
 </tr>
 <tr class="row-even"><td><p>cat</p></td>
 <td><p>fp16, fp32</p></td>
@@ -2122,9 +2123,9 @@ document.write(`
 <td></td>
 </tr>
 <tr class="row-odd"><td><p>div</p></td>
-<td><p>fp16, fp32</p></td>
+<td><p>bf16, fp16, fp32</p></td>
 <td></td>
-<td></td>
+<td><p>bf16 requires enable_bf16</p></td>
 </tr>
 <tr class="row-even"><td><p>elu</p></td>
 <td><p>fp16, fp32</p></td>
@@ -2162,13 +2163,13 @@ document.write(`
 <td></td>
 </tr>
 <tr class="row-odd"><td><p>linear</p></td>
-<td><p>fp16, fp32</p></td>
+<td><p>bf16, fp16, fp32</p></td>
 <td><p>PT2E: static or dynamic int8 activations
 8-bit weights, symmetric per-tensor or per-channel</p>
 <p>quantize_: 8-bit dynamic activations
 4-bit groupwise weights</p>
 </td>
-<td><p>constant weights</p></td>
+<td><p>constant weights, bf16 requires enable_bf16</p></td>
 </tr>
 <tr class="row-even"><td><p>log</p></td>
 <td><p>fp16, fp32</p></td>
@@ -2181,24 +2182,24 @@ document.write(`
 <td><p>stride ≤ kernel_size, ceil_mode only for static shapes</p></td>
 </tr>
 <tr class="row-even"><td><p>maximum</p></td>
-<td><p>fp16, fp32</p></td>
+<td><p>bf16, fp16, fp32</p></td>
 <td></td>
-<td></td>
+<td><p>bf16 requires enable_bf16</p></td>
 </tr>
 <tr class="row-odd"><td><p>mean</p></td>
-<td><p>fp16, fp32</p></td>
+<td><p>bf16, fp16, fp32</p></td>
 <td><p>PT2E: static int8</p></td>
 <td><p>no dtype argument; with enable_bf16, a bf16 mean is computed in fp32</p></td>
 </tr>
 <tr class="row-even"><td><p>minimum</p></td>
-<td><p>fp16, fp32</p></td>
+<td><p>bf16, fp16, fp32</p></td>
 <td></td>
-<td></td>
+<td><p>bf16 requires enable_bf16</p></td>
 </tr>
 <tr class="row-odd"><td><p>mul</p></td>
-<td><p>fp16, fp32</p></td>
+<td><p>bf16, fp16, fp32</p></td>
 <td><p>PT2E: static int8</p></td>
-<td></td>
+<td><p>bf16 requires enable_bf16</p></td>
 </tr>
 <tr class="row-even"><td><p>neg</p></td>
 <td><p>fp16, fp32</p></td>
@@ -2215,52 +2216,57 @@ document.write(`
 <td></td>
 <td><p>power=2 only</p></td>
 </tr>
-<tr class="row-odd"><td><p>quantize_per_tensor</p></td>
+<tr class="row-odd"><td><p>prelu</p></td>
+<td><p>bf16, fp16, fp32</p></td>
+<td></td>
+<td><p>constant weights, bf16 requires enable_bf16</p></td>
+</tr>
+<tr class="row-even"><td><p>quantize_per_tensor</p></td>
 <td><p>fp16, fp32</p></td>
 <td></td>
 <td></td>
 </tr>
-<tr class="row-even"><td><p>relu</p></td>
+<tr class="row-odd"><td><p>relu</p></td>
 <td><p>fp16, fp32</p></td>
 <td></td>
 <td></td>
 </tr>
-<tr class="row-odd"><td><p>rsqrt</p></td>
+<tr class="row-even"><td><p>rsqrt</p></td>
 <td><p>fp16, fp32</p></td>
 <td></td>
 <td></td>
 </tr>
-<tr class="row-even"><td><p>sigmoid</p></td>
+<tr class="row-odd"><td><p>sigmoid</p></td>
 <td><p>fp16, fp32</p></td>
 <td></td>
 <td></td>
 </tr>
-<tr class="row-odd"><td><p>slice_copy</p></td>
+<tr class="row-even"><td><p>slice_copy</p></td>
 <td><p>fp16, fp32</p></td>
 <td></td>
 <td><p>no zero-dim tensors, no dynamic shapes</p></td>
 </tr>
-<tr class="row-even"><td><p>softmax</p></td>
-<td><p>fp16, fp32</p></td>
+<tr class="row-odd"><td><p>softmax</p></td>
+<td><p>bf16, fp16, fp32</p></td>
 <td></td>
-<td><p>dim must be last dimension</p></td>
+<td><p>dim must be last dimension, bf16 requires enable_bf16 and is computed in fp32</p></td>
 </tr>
-<tr class="row-odd"><td><p>sqrt</p></td>
-<td><p>fp16, fp32</p></td>
-<td></td>
-<td></td>
-</tr>
-<tr class="row-even"><td><p>sub</p></td>
-<td><p>fp16, fp32</p></td>
-<td></td>
-<td><p>alpha=1</p></td>
-</tr>
-<tr class="row-odd"><td><p>tanh</p></td>
+<tr class="row-even"><td><p>sqrt</p></td>
 <td><p>fp16, fp32</p></td>
 <td></td>
 <td></td>
 </tr>
-<tr class="row-even"><td><p>upsample_bilinear2d</p></td>
+<tr class="row-odd"><td><p>sub</p></td>
+<td><p>bf16, fp16, fp32</p></td>
+<td></td>
+<td><p>alpha=1, bf16 requires enable_bf16</p></td>
+</tr>
+<tr class="row-even"><td><p>tanh</p></td>
+<td><p>fp16, fp32</p></td>
+<td></td>
+<td></td>
+</tr>
+<tr class="row-odd"><td><p>upsample_bilinear2d</p></td>
 <td><p>fp16, fp32</p></td>
 <td></td>
 <td><p>no dynamic output sizes</p></td>
@@ -2615,7 +2621,7 @@ document.write(`
        "headline": "Partitioner API",
        "description": "PyTorch Documentation. Explore PyTorch, an open-source machine learning library that accelerates the path from research prototyping to production deployment.",
        "url": "/backends/xnnpack/xnnpack-partitioner.html",
-       "articleBody": "Partitioner API# The XNNPACK partitioner API allows for configuration of the model delegation to XNNPACK. Passing an XnnpackPartitioner instance with no additional parameters will run as much of the model as possible on the XNNPACK backend. This is the most common use-case. For advanced use cases, the partitioner exposes the following options via the constructor: configs: Control which operators are delegated to XNNPACK. By default, all available operators are delegated. See ../config/__init__.py for an exhaustive list of available operator configs. config_precisions: Filter operators by data type. By default, delegate all precisions. One or more of ConfigPrecisionType.FP32, ConfigPrecisionType.STATIC_QUANT, or ConfigPrecisionType.DYNAMIC_QUANT. See ConfigPrecisionType. per_op_mode: If true, emit individual delegate calls for every operator. This is an advanced option intended to reduce memory overhead in some contexts at the cost of a small amount of runtime overhead. Defaults to false. verbose: If true, print additional information during lowering. Operator Support# This section lists the operators supported by the XNNPACK backend. Operators are the building blocks of the ML model. See IRs for more information on the PyTorch operator set. All operators support dynamic input shapes unless otherwise noted. Operator Support# Operator Compute DType Quantization Constraints _to_copy bf16, fp16, fp32 dtype conversion only: fp32 \u003c-\u003e fp16, or fp32 \u003c-\u003e bf16 with enable_bf16; no dim order change _to_dim_order_copy bf16, fp16, fp32 dim order conversion, or fp32 \u003c-\u003e fp16 / fp32 \u003c-\u003e bf16 (with enable_bf16) without a dim order change abs fp16, fp32 add fp16, fp32 PT2E: static int8 alpha=1 avg_pool2d fp16, fp32 PT2E: static int8 ceil_mode=False, count_include_pad=False, divisor_override=pooling_region bmm fp16, fp32 cat fp16, fp32 PT2E: static int8 ceil fp16, fp32 clamp fp16, fp32 constant_pad_nd fp16, fp32 no negative padding values conv1d fp16, fp32 PT2E: static or dynamic int8 activations 8-bit weights, symmetric per-tensor or per-channel constant weights conv2d fp16, fp32 PT2E: static or dynamic int8 activations 8-bit weights, symmetric per-tensor or per-channel constant weights dequantize_per_tensor fp16, fp32 div fp16, fp32 elu fp16, fp32 alpha positive and normal in the compute dtype, scale = 1, input_scale = 1 exp fp16, fp32 floor fp16, fp32 gelu fp16, fp32 with enable_bf16, exact and tanh-approximate bf16 GELU are computed in fp32 hardswish fp16, fp32 hardtanh fp16, fp32 leaky_relu fp16, fp32 linear fp16, fp32 PT2E: static or dynamic int8 activations 8-bit weights, symmetric per-tensor or per-channel quantize_: 8-bit dynamic activations 4-bit groupwise weights constant weights log fp16, fp32 max_pool2d fp16, fp32 stride \u2264 kernel_size, ceil_mode only for static shapes maximum fp16, fp32 mean fp16, fp32 PT2E: static int8 no dtype argument; with enable_bf16, a bf16 mean is computed in fp32 minimum fp16, fp32 mul fp16, fp32 PT2E: static int8 neg fp16, fp32 permute_copy fp16, fp32 pow fp16, fp32 power=2 only quantize_per_tensor fp16, fp32 relu fp16, fp32 rsqrt fp16, fp32 sigmoid fp16, fp32 slice_copy fp16, fp32 no zero-dim tensors, no dynamic shapes softmax fp16, fp32 dim must be last dimension sqrt fp16, fp32 sub fp16, fp32 alpha=1 tanh fp16, fp32 upsample_bilinear2d fp16, fp32 no dynamic output sizes",
+       "articleBody": "Partitioner API# The XNNPACK partitioner API allows for configuration of the model delegation to XNNPACK. Passing an XnnpackPartitioner instance with no additional parameters will run as much of the model as possible on the XNNPACK backend. This is the most common use-case. For advanced use cases, the partitioner exposes the following options via the constructor: configs: Control which operators are delegated to XNNPACK. By default, all available operators are delegated. See ../config/__init__.py for an exhaustive list of available operator configs. config_precisions: Filter operators by data type. By default, delegate all precisions. One or more of ConfigPrecisionType.FP32, ConfigPrecisionType.STATIC_QUANT, or ConfigPrecisionType.DYNAMIC_QUANT. See ConfigPrecisionType. per_op_mode: If true, emit individual delegate calls for every operator. This is an advanced option intended to reduce memory overhead in some contexts at the cost of a small amount of runtime overhead. Defaults to false. verbose: If true, print additional information during lowering. Operator Support# This section lists the operators supported by the XNNPACK backend. Operators are the building blocks of the ML model. See IRs for more information on the PyTorch operator set. Pass XnnpackPartitioner(enable_bf16=True) to delegate operators that list BF16 tensor support. XNNPACK may compute in FP32 internally depending on the operator and CPU. All operators support dynamic input shapes unless otherwise noted. Operator Support# Operator Floating-point tensor dtypes Quantization Constraints _to_copy bf16, fp16, fp32 dtype conversion only: fp32 \u003c-\u003e fp16, or fp32 \u003c-\u003e bf16 with enable_bf16; no dim order change _to_dim_order_copy bf16, fp16, fp32 dim order conversion, or fp32 \u003c-\u003e fp16 / fp32 \u003c-\u003e bf16 (with enable_bf16) without a dim order change abs fp16, fp32 add bf16, fp16, fp32 PT2E: static int8 alpha=1, bf16 requires enable_bf16 avg_pool2d fp16, fp32 PT2E: static int8 ceil_mode=False, count_include_pad=False, divisor_override=pooling_region bmm bf16, fp16, fp32 bf16 requires enable_bf16 cat fp16, fp32 PT2E: static int8 ceil fp16, fp32 clamp fp16, fp32 constant_pad_nd fp16, fp32 no negative padding values conv1d fp16, fp32 PT2E: static or dynamic int8 activations 8-bit weights, symmetric per-tensor or per-channel constant weights conv2d fp16, fp32 PT2E: static or dynamic int8 activations 8-bit weights, symmetric per-tensor or per-channel constant weights dequantize_per_tensor fp16, fp32 div bf16, fp16, fp32 bf16 requires enable_bf16 elu fp16, fp32 alpha positive and normal in the compute dtype, scale = 1, input_scale = 1 exp fp16, fp32 floor fp16, fp32 gelu fp16, fp32 with enable_bf16, exact and tanh-approximate bf16 GELU are computed in fp32 hardswish fp16, fp32 hardtanh fp16, fp32 leaky_relu fp16, fp32 linear bf16, fp16, fp32 PT2E: static or dynamic int8 activations 8-bit weights, symmetric per-tensor or per-channel quantize_: 8-bit dynamic activations 4-bit groupwise weights constant weights, bf16 requires enable_bf16 log fp16, fp32 max_pool2d fp16, fp32 stride \u2264 kernel_size, ceil_mode only for static shapes maximum bf16, fp16, fp32 bf16 requires enable_bf16 mean bf16, fp16, fp32 PT2E: static int8 no dtype argument; with enable_bf16, a bf16 mean is computed in fp32 minimum bf16, fp16, fp32 bf16 requires enable_bf16 mul bf16, fp16, fp32 PT2E: static int8 bf16 requires enable_bf16 neg fp16, fp32 permute_copy fp16, fp32 pow fp16, fp32 power=2 only prelu bf16, fp16, fp32 constant weights, bf16 requires enable_bf16 quantize_per_tensor fp16, fp32 relu fp16, fp32 rsqrt fp16, fp32 sigmoid fp16, fp32 slice_copy fp16, fp32 no zero-dim tensors, no dynamic shapes softmax bf16, fp16, fp32 dim must be last dimension, bf16 requires enable_bf16 and is computed in fp32 sqrt fp16, fp32 sub bf16, fp16, fp32 alpha=1, bf16 requires enable_bf16 tanh fp16, fp32 upsample_bilinear2d fp16, fp32 no dynamic output sizes",
        "author": {
          "@type": "Organization",
          "name": "PyTorch Contributors",
