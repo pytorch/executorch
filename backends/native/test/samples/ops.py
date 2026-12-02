@@ -22,6 +22,7 @@ from executorch.backends.native.test.samples import (
     moe,
     pad_pool,
     reflection_pad,
+    silu,
 )
 from executorch.backends.native.test.samples.cases import Case
 from executorch.backends.native.test.samples.record import DTYPES
@@ -43,6 +44,8 @@ def ops() -> dict[str, Op]:
         "gelu": Op(gelu.cases),
         "ne": Op(core_ops.ne_cases),
         "where": Op(core_ops.where_cases),
+        "scalar_tensor": Op(core_ops.scalar_tensor_cases),
+        "full": Op(core_ops.full_cases),
         "split": Op(core_ops.split_cases),
         "softplus": Op(core_ops.softplus_cases),
         "topk": Op(core_ops.topk_cases),
@@ -65,4 +68,5 @@ def ops() -> dict[str, Op]:
         "reflection_pad3d": Op(reflection_pad.cases_3d),
         "log10": Op(log10.cases, dtypes=("f32",)),
         "global_max": Op(global_max.cases),
+        "silu": Op(silu.cases),
     }

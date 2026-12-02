@@ -66,6 +66,7 @@ from omegaconf import DictConfig, OmegaConf
 from torch.export import ExportedProgram
 
 from ..model_factory import EagerModelFactory
+from .attention import AttentionGatedDeltaNet, KVCache
 from .source_transformation.apply_spin_quant_r1_r2 import (
     fuse_layer_norms,
     get_model_with_r1_r2,
@@ -78,6 +79,7 @@ from .source_transformation.custom_kv_cache import (
     replace_kv_cache_with_quantized_kv_cache,
     replace_kv_cache_with_ring_kv_cache,
     replace_kv_cache_with_static_quantized_kv_cache,
+    StaticQuantizedKVCache,
 )
 from .source_transformation.quantize import (
     get_quant_embedding_transform,
@@ -1349,20 +1351,42 @@ def _to_edge_and_lower_llama_openvino(
     return builder.to_executorch(passes=additional_passes)
 
 
-def _reset_vgf_static_kv_buffers(builder: LLMEdgeManager) -> None:
+def _vgf_mutable_buffer_names(model: torch.nn.Module) -> set[str]:
+    names = set()
+    for name, module in model.named_modules():
+        if isinstance(module, (KVCache, StaticQuantizedKVCache)):
+            buffers = ("k_cache", "v_cache")
+        elif isinstance(module, AttentionGatedDeltaNet):
+            buffers = ("conv_state", "recurrent_state")
+        else:
+            continue
+        names.update(
+            f"{name}.{buffer_name}" if name else buffer_name for buffer_name in buffers
+        )
+    return names
+
+
+def _reset_vgf_mutable_buffers(
+    builder: LLMEdgeManager, buffer_names: Optional[set[str]] = None
+) -> None:
     assert builder.pre_autograd_graph_module is not None
     exported_program = builder._export(builder.pre_autograd_graph_module)
     signature = exported_program.graph_signature
     mutated_buffers = set(signature.buffers_to_mutate.values())
+    if buffer_names is not None:
+        missing = buffer_names - mutated_buffers
+        if missing:
+            raise ValueError(f"VGF mutable buffers are absent: {sorted(missing)}")
+        mutated_buffers &= buffer_names
     for name in mutated_buffers:
         buffer = (
             exported_program.constants[name]
             if name in signature.non_persistent_buffers
             else exported_program.state_dict[name]
         )
-        if buffer.dtype != torch.int8:
+        if buffer.dtype not in (torch.int8, torch.float32):
             raise ValueError(
-                f"VGF mutable buffer {name!r} must use torch.int8, "
+                f"VGF mutable buffer {name!r} must use torch.int8 or torch.float32, "
                 f"got {buffer.dtype}."
             )
         buffer.zero_()
@@ -1425,6 +1449,7 @@ def _to_edge_and_lower_llama_arm(
                 llm_config.backend.vgf.compile_spec,
                 llm_config.backend.vgf.compiler_flags,
                 llm_config.backend.vgf.alias_buffer_mutations,
+                mutable_buffer_names=_vgf_mutable_buffer_names(builder_exported.model),
             )
         )
         modelname = f"vgf_{modelname}"
@@ -1434,12 +1459,8 @@ def _to_edge_and_lower_llama_arm(
 
     builder_exported.generate_etrecord = llm_config.debug.generate_etrecord
     builder = builder_exported.pt2e_quantize(quantizers)
-    if (
-        llm_config.backend.vgf.enabled
-        and llm_config.backend.vgf.alias_buffer_mutations
-        and llm_config.model.static_quantize_kv_cache
-    ):
-        _reset_vgf_static_kv_buffers(builder)
+    if llm_config.backend.vgf.enabled and llm_config.backend.vgf.alias_buffer_mutations:
+        _reset_vgf_mutable_buffers(builder, _vgf_mutable_buffer_names(builder.model))
     builder = builder.to_edge_transform_and_lower(partitioners)
 
     if verbose:
