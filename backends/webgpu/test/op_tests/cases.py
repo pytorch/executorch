@@ -213,6 +213,8 @@ from executorch.backends.webgpu.test.ops.test_unsqueeze import (
     UnsqueezeModule,
 )
 from executorch.backends.webgpu.test.ops.test_view_copy import (
+    BOOL_CONFIGS as _VIEW_BOOL_CONFIGS,
+    bool_input as _view_bool_input,
     CONFIGS as _VIEW_CONFIGS,
     ViewModule,
 )
@@ -1128,6 +1130,23 @@ def _grid_priors_suite() -> WebGPUTestSuite:
 @register_op_test("view_copy")
 def _view_copy_suite() -> WebGPUTestSuite:
     return _fn_config_suite(ViewModule, _VIEW_CONFIGS)
+
+
+@register_op_test("view_bool")
+def _view_bool_suite() -> WebGPUTestSuite:
+    # view / unsqueeze / squeeze / clone flat copies of byte-packed bool tensors.
+    return WebGPUTestSuite(
+        module_factory=lambda fn: ViewModule(fn),
+        cases=[
+            Case(
+                name=n,
+                construct={"fn": fn},
+                inputs=(InputSpec(shape=shape, gen=_view_bool_input),),
+            )
+            for n, (shape, fn) in _VIEW_BOOL_CONFIGS.items()
+        ],
+        golden_dtype="float32",
+    )
 
 
 def _to_copy_factory(variant: str) -> torch.nn.Module:
