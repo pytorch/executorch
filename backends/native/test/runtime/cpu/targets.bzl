@@ -45,6 +45,23 @@ def define_common_targets():
         "matmul_float.matmul_leading_singletons_bf16",
         "matmul_float.matmul_leading_singletons_f16",
         "matmul_float.matmul_leading_singletons_f32",
+        # No linked CPU provider accepts aten.scaled_dot_product_attention.default for these inputs.
+        "sdpa_bias_float.f32_bias_bf16",
+        "sdpa_bias_float.f32_bias_f16",
+        "sdpa_bias_float.f32_bias_f32",
+        "sdpa_bias_float.f32_bias_broadcast_bf16",
+        "sdpa_bias_float.f32_bias_broadcast_f16",
+        "sdpa_bias_float.f32_bias_broadcast_f32",
+        "sdpa_bias_float.f32_bias_gqa_bf16",
+        "sdpa_bias_float.f32_bias_gqa_f16",
+        "sdpa_bias_float.f32_bias_gqa_f32",
+        "sdpa_bias_float.f32_mask_unattended_rows_bf16",
+        "sdpa_bias_float.f32_mask_unattended_rows_f16",
+        "sdpa_bias_float.f32_mask_unattended_rows_f32",
+        # No linked CPU provider accepts aten.matmul.default for these inputs.
+        "sdpa_bias_float.relative_position_bias_bf16",
+        "sdpa_bias_float.relative_position_bias_f16",
+        "sdpa_bias_float.relative_position_bias_f32",
         # CPU engine: topk runtime error 33.
         "topk_float.all_bf16",
         "topk_float.all_f16",

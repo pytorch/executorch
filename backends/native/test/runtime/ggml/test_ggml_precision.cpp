@@ -159,6 +159,117 @@ std::vector<float> pattern(size_t count, int64_t step, int64_t period) {
   return values;
 }
 
+constexpr int64_t kHeads = 2;
+constexpr int64_t kTokens = 4;
+constexpr int64_t kKeys = 6;
+constexpr int64_t kDim = 16;
+constexpr const char* kSdpa =
+    "torch.ops.aten.scaled_dot_product_attention.default";
+
+std::vector<uint8_t> make_sdpa_program(int64_t mask_heads) {
+  return make_program(
+      {{"q", {1, kHeads, kTokens, kDim}},
+       {"k", {1, kHeads, kKeys, kDim}},
+       {"v", {1, kHeads, kKeys, kDim}},
+       {"mask", {1, mask_heads, kTokens, kKeys}}},
+      kSdpa,
+      {{"query", "q"}, {"key", "k"}, {"value", "v"}, {"attn_mask", "mask"}},
+      {1, kHeads, kTokens, kDim});
+}
+
+// softmax(q k^T / sqrt(D) + mask) v in F64 over [1, H, T, D] q, [1, H, S, D] k
+// and v and a [1, H, T, S] mask; zeros where a query's mask hides every key,
+// as torch's SDPA returns.
+std::vector<double> reference_sdpa(
+    const std::vector<float>& q,
+    const std::vector<float>& k,
+    const std::vector<float>& v,
+    const std::vector<float>& mask) {
+  std::vector<double> out(q.size(), 0.0);
+  const double scale = 1.0 / std::sqrt(static_cast<double>(kDim));
+  for (int64_t row = 0; row < kHeads * kTokens; ++row) {
+    const int64_t head = row / kTokens;
+    std::vector<double> logits(kKeys);
+    for (int64_t s = 0; s < kKeys; ++s) {
+      const float* key = &k[(head * kKeys + s) * kDim];
+      logits[s] =
+          std::inner_product(key, key + kDim, &q[row * kDim], 0.0) * scale +
+          mask[row * kKeys + s];
+    }
+    const double max = *std::max_element(logits.begin(), logits.end());
+    if (max == -std::numeric_limits<double>::infinity()) {
+      continue;
+    }
+    double total = 0.0;
+    for (double& logit : logits) {
+      logit = std::exp(logit - max);
+      total += logit;
+    }
+    for (int64_t d = 0; d < kDim; ++d) {
+      double sum = 0.0;
+      for (int64_t s = 0; s < kKeys; ++s) {
+        sum += logits[s] * v[(head * kKeys + s) * kDim + d];
+      }
+      out[row * kDim + d] = sum / total;
+    }
+  }
+  return out;
+}
+
+// Scores in the tens with fractions F16 cannot hold, as learned relative
+// position biases have: rounded to F16, they move by up to 2^-6.
+TEST(GgmlPrecisionTest, SdpaAddsAnF32BiasInF32) {
+  const std::vector<float> q = pattern(kHeads * kTokens * kDim, 5, 7);
+  const std::vector<float> k = pattern(kHeads * kKeys * kDim, 3, 11);
+  const std::vector<float> v = pattern(kHeads * kKeys * kDim, 7, 13);
+  std::vector<float> bias(kHeads * kTokens * kKeys);
+  for (size_t i = 0; i < bias.size(); ++i) {
+    bias[i] = 40.0f + 0.73f * static_cast<float>(i * 7 % 11);
+  }
+  const Result result = run(make_sdpa_program(kHeads), {q, k, v, bias});
+  EXPECT_EQ(result.sizes, (std::vector<int64_t>{1, kHeads, kTokens, kDim}));
+  const std::vector<double> expected = reference_sdpa(q, k, v, bias);
+  for (size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_NEAR(result.values[i], expected[i], 1e-5) << i;
+  }
+}
+
+// An F32 mask that hides every key from a query gives it zeros, as torch's
+// SDPA does, not softmax's 0 / 0; a query that sees one key, or every key at
+// the lowest finite value, attends as softmax does.
+TEST(GgmlPrecisionTest, SdpaZerosQueriesAnF32MaskHidesEveryKeyFrom) {
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  const std::vector<float> q = pattern(kHeads * kTokens * kDim, 5, 7);
+  const std::vector<float> k = pattern(kHeads * kKeys * kDim, 3, 11);
+  const std::vector<float> v = pattern(kHeads * kKeys * kDim, 7, 13);
+  std::vector<float> mask = pattern(kHeads * kTokens * kKeys, 3, 5);
+  const auto fill_row = [&](int64_t row, int64_t from, float value) {
+    std::fill(
+        mask.begin() + row * kKeys + from,
+        mask.begin() + (row + 1) * kKeys,
+        value);
+  };
+  fill_row(1, 0, -kInf);
+  fill_row(kTokens + 3, 0, -kInf);
+  fill_row(kTokens + 2, 1, -kInf);
+  fill_row(2, 0, std::numeric_limits<float>::lowest());
+  const Result result = run(make_sdpa_program(kHeads), {q, k, v, mask});
+  const std::vector<double> expected = reference_sdpa(q, k, v, mask);
+  for (size_t i = 0; i < expected.size(); ++i) {
+    ASSERT_TRUE(std::isfinite(result.values[i])) << i;
+    EXPECT_NEAR(result.values[i], expected[i], 1e-5) << i;
+  }
+  for (const int64_t row : {int64_t{1}, kTokens + 3}) {
+    for (int64_t d = 0; d < kDim; ++d) {
+      EXPECT_EQ(result.values[row * kDim + d], 0.0f) << row;
+    }
+  }
+}
+
+TEST(GgmlPrecisionTest, SdpaRejectsAnF32MaskThatCannotBroadcastOverHeads) {
+  expect_compile_error(make_sdpa_program(kHeads + 1), "batch and heads");
+}
+
 constexpr const char* kMatmul = "torch.ops.aten.matmul.default";
 
 // [M, K] @ [1, K, N] is [1, M, N], as a mel filterbank applied to a batch of
