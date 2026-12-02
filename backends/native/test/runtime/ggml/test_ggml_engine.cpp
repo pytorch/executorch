@@ -5510,11 +5510,10 @@ TEST(GgmlEngineGpuTest, RefusedAttentionShapesFailToLoad) {
   }
 }
 
-// ggml-cuda's flash attention takes one mask plane: the caches of an attention
-// with a per-head mask, which ggml runs on the CPU, keep F32, while a mask
-// shared by the heads leaves them F16.
-TEST(GgmlEngineGpuTest, KvCachesOfPerHeadMaskedAttentionKeepF32) {
+// CUDA and HIP flash attention support both shared and per-head masks.
+TEST(GgmlEngineGpuTest, KvCachesOfMaskedAttentionAreF16) {
   for (const int64_t mask_heads : {1, 2}) {
+    SCOPED_TRACE(mask_heads);
     auto host =
         GgmlEngineHost::create(GgmlEngineOptions{.device = GgmlDevice::Gpu});
     auto context = make_context(
@@ -5522,9 +5521,7 @@ TEST(GgmlEngineGpuTest, KvCachesOfPerHeadMaskedAttentionKeepF32) {
         make_cache_attention_program(
             false, {1, 2, 1, 64}, {1, 2, 8, 64}, {1, mask_heads, 1, 8}));
     run_with_zero_inputs(*context);
-    EXPECT_EQ(
-        context->f16_kv_cache_bytes(),
-        mask_heads == 1 ? 2 * 8 * 2 * 64 * 2 : 0);
+    EXPECT_EQ(context->f16_kv_cache_bytes(), 2 * 8 * 2 * 64 * 2);
   }
 }
 #endif
