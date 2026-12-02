@@ -166,6 +166,22 @@ fbcode_target(_kind = python_unittest,
 )
 
 fbcode_target(_kind = python_unittest,
+    name = "test_vgf_qwen_state",
+    srcs = [
+        "test_vgf_qwen_state.py",
+    ],
+    preload_deps = [
+        "//executorch/extension/llm/custom_ops:custom_ops_aot_lib",
+    ],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/examples/models/llama:export_library",
+        "//executorch/examples/models/llama:transformer_modules",
+        "//executorch/extension/llm/export:export_lib",
+    ],
+)
+
+fbcode_target(_kind = python_unittest,
     name = "test_yoco_attention",
     srcs = [
         "test_yoco_attention.py",
