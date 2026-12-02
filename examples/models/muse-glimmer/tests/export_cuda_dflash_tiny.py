@@ -27,7 +27,11 @@ The original fixture has vocabulary 256, 128 tapped hidden columns, a 16-token
 block, 32-token steps, and four owners. With `--dflash2`, export a quantized
 GGUF with the full vocabulary and a controlled model under `controlled/`
 for testing per-owner acceptance. Use `--dflash2 controlled` to export just
-the latter fixture. `--kv-layout` applies to every fixture.
+the latter fixture. `--kv-layout` applies to every fixture; `paged` is the
+sequence layout with `--paged-kv`, for the target and the draft. A paged export
+of the original fixture also writes `wide/`: the same architecture with wider
+KV heads and 1024 positions, so that its page pools span several mapping
+granules and grow (and release idle pages) in place.
 """
 
 import argparse
@@ -81,7 +85,57 @@ def export(output_dir: Path, kv_layout: str = "cell") -> None:
         forward_sizes=(1, 2, 4, 8, 16),
         dflash_draft=draft.to(torch.bfloat16).eval(),
         max_draft_owners=4,
-        kv_layout=kv_layout,
+        kv_layout=_layout(kv_layout),
+        paged_kv=kv_layout == "paged",
+        max_kv_seqs=SEQUENCE_MAX_KV_SEQS,
+    )
+    print(f"Wrote {output_dir}/model.pte and aoti_cuda_blob.ptd")
+    if kv_layout == "paged":
+        export_wide(output_dir / "wide")
+
+
+def export_wide(output_dir: Path) -> None:
+    """The original fixture, paged, with 2 KiB KV rows (8 heads of 128) and
+    1024 positions: each layer's declared pool is many 2 MiB mapping granules,
+    so the pools grow in place and idle release can unmap them."""
+    torch.manual_seed(123)
+    config = replace(
+        TINY_CONFIG,
+        dim=64,
+        n_layers=2,
+        n_heads=8,
+        n_kv_heads=8,
+        head_dim=128,
+        max_seq_len=1024,
+    )
+    target = MuseGlimmerModel(config).to(torch.bfloat16).eval()
+    target.activation_dtype = torch.bfloat16
+    draft_config = DFlashConfig(
+        dim=64,
+        n_layers=2,
+        n_heads=8,
+        n_kv_heads=8,
+        head_dim=128,
+        ffn_dim=128,
+        vocab_size=config.vocab_size,
+        target_layers=[0, 1],
+        block_size=16,
+        mask_token_id=255,
+        max_seq_len=1024,
+    )
+    draft = DFlashDraftModel(draft_config, max_context_length=32)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    export_cuda_batching(
+        target,
+        target.config,
+        str(output_dir),
+        max_step_tokens=32,
+        max_cells=512,
+        forward_sizes=(1, 2, 4, 8, 16),
+        dflash_draft=draft.to(torch.bfloat16).eval(),
+        max_draft_owners=4,
+        kv_layout="sequence",
+        paged_kv=True,
         max_kv_seqs=SEQUENCE_MAX_KV_SEQS,
     )
     print(f"Wrote {output_dir}/model.pte and aoti_cuda_blob.ptd")
@@ -93,11 +147,16 @@ DFLASH2_MAX_DRAFT_OWNERS = 2
 DFLASH2_TARGET_CONTEXT = 48
 
 
+def _layout(kv_layout: str) -> str:
+    """The export's kv_layout: ``paged`` is the sequence layout with paged_kv."""
+    return "sequence" if kv_layout == "paged" else kv_layout
+
+
 def dflash2_draft_context(kv_layout: str, block: int, cell_context: int) -> int:
     """The draft context: on the sequence layout each draft history column
     holds a whole session plus its drafted block, and must exceed the widest
     packed draft step."""
-    if kv_layout == "cell":
+    if _layout(kv_layout) == "cell":
         return cell_context
     widest_step = DFLASH2_MAX_STEP_TOKENS + DFLASH2_MAX_DRAFT_OWNERS * block
     return max(DFLASH2_TARGET_CONTEXT + block, widest_step + 1)
@@ -140,7 +199,8 @@ def export_dflash2(output_dir: Path, kv_layout: str = "cell") -> None:
         forward_sizes=(1, 4),
         dflash_draft=draft,
         max_draft_owners=DFLASH2_MAX_DRAFT_OWNERS,
-        kv_layout=kv_layout,
+        kv_layout=_layout(kv_layout),
+        paged_kv=kv_layout == "paged",
         max_kv_seqs=SEQUENCE_MAX_KV_SEQS,
     )
 
@@ -206,7 +266,8 @@ def export_controlled_dflash2(output_dir: Path, kv_layout: str = "cell") -> None
         forward_sizes=(1, 4),
         dflash_draft=draft.to(torch.bfloat16),
         max_draft_owners=DFLASH2_MAX_DRAFT_OWNERS,
-        kv_layout=kv_layout,
+        kv_layout=_layout(kv_layout),
+        paged_kv=kv_layout == "paged",
         max_kv_seqs=SEQUENCE_MAX_KV_SEQS,
     )
 
@@ -221,7 +282,9 @@ def main() -> None:
         choices=("all", "controlled"),
         help="Export both DFlash2 fixtures (default for this flag), or only controlled/",
     )
-    parser.add_argument("--kv-layout", choices=("cell", "sequence"), default="cell")
+    parser.add_argument(
+        "--kv-layout", choices=("cell", "sequence", "paged"), default="cell"
+    )
     args = parser.parse_args()
     if args.dflash2:
         if args.dflash2 == "all":

@@ -18,6 +18,7 @@ import json
 import os
 import re
 import tempfile
+import types
 import unittest
 
 import executorch.backends.cuda.quantize_op_dispatch as _quantize_op_dispatch  # noqa: F401
@@ -280,23 +281,45 @@ class BatchingStepForwardTest(unittest.TestCase):
                 any(warning in str(w.message) for w in caught),
                 [str(w.message) for w in caught],
             )
-        # A DFlash export does not take the paged flags (nor list them).
-        for flag in (["--paged-kv"], ["--kv-rollback-margin", "64"]):
-            with self.subTest(flag=flag), self.assertRaises(SystemExit):
+        # A DFlash export takes the paged flags with the CUDA sequence layout,
+        # and passes them on; the parser refuses them otherwise.
+        dflash = [
+            "--target-gguf",
+            "t.gguf",
+            "--draft-gguf",
+            "d.gguf",
+            "--output-dir",
+            "out",
+        ]
+        cuda = ["--backend", "cuda", "--use-offgraph-kv-cache"]
+        for argv in (
+            [*dflash, "--paged-kv"],
+            [*dflash, *cuda, "--paged-kv"],
+            [*dflash, *cuda, "--kv-layout", "sequence", "--kv-rollback-margin", "64"],
+            [*dflash, *cuda, "--kv-layout", "sequence", "--paged-kv", "--mmproj", "m"],
+        ):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit):
+                run(export_dflash.main, argv)
+        if torch.cuda.is_available():
+            with patch.object(
+                export_dflash, "export_dflash", side_effect=Loaded
+            ) as exported, self.assertRaises(Loaded):
                 run(
                     export_dflash.main,
                     [
-                        "--target-gguf",
-                        "t.gguf",
-                        "--draft-gguf",
-                        "d.gguf",
-                        "--output-dir",
-                        "out",
-                        *flag,
+                        *dflash,
+                        *cuda,
+                        "--kv-layout",
+                        "sequence",
+                        "--paged-kv",
+                        "--kv-rollback-margin",
+                        "128",
                     ],
                 )
+            self.assertTrue(exported.call_args.kwargs["paged_kv"])
+            self.assertEqual(exported.call_args.kwargs["kv_rollback_margin"], 128)
 
-    def test_paged_kv_refuses_a_dflash_draft_vision_and_bad_margins(self) -> None:
+    def test_paged_kv_refuses_vision_and_bad_margins(self) -> None:
         model = build_random_tiny_model()
         common = {
             "max_step_tokens": 16,
@@ -305,9 +328,16 @@ class BatchingStepForwardTest(unittest.TestCase):
             "kv_layout": "sequence",
             "paged_kv": True,
         }
-        with self.assertRaisesRegex(ValueError, "DFlash draft"):
+        # A draft is served, with a margin of at least one draft block.
+        draft = types.SimpleNamespace(config=types.SimpleNamespace(block_size=16))
+        with self.assertRaisesRegex(ValueError, "at least the DFlash block size"):
             export_cuda_batching(
-                model, TINY_CONFIG, ".", dflash_draft=object(), **common
+                model,
+                TINY_CONFIG,
+                ".",
+                dflash_draft=draft,
+                kv_rollback_margin=15,
+                **common,
             )
         with self.assertRaisesRegex(ValueError, "vision"):
             export_cuda_batching(

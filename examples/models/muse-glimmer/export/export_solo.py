@@ -427,20 +427,27 @@ def paged_manifest(
     max_seqs: int,
     causal: bool = True,
     rollback_margin: Optional[int] = None,
+    symmetric_window: bool = False,
 ) -> str:
     """The paged lowering manifest: batched-sequence's step over page pools.
 
     States every derived size (page size, table widths, rollback margin, pool
     extents) so the runtime reads the numbers the lowering declares rather
     than recomputing them. ``rollback_margin`` is stated only when the model
-    has a sliding-window layer.
+    has a sliding-window layer. ``symmetric_window`` is the DFlash draft's
+    attention (with ``causal=False``).
     """
     from executorch.backends.cuda.passes.lower_offgraph_kv import (
         parse_offgraph_kv_manifest,
     )
 
     manifest = json.loads(
-        batched_sequence_manifest(sequence_manifest, max_seqs, causal=causal)
+        batched_sequence_manifest(
+            sequence_manifest,
+            max_seqs,
+            causal=causal,
+            symmetric_window=symmetric_window,
+        )
     )
     manifest["layout"] = "paged"
     if any(layer.get("policy") == "ring" for layer in manifest["layers"]):
@@ -584,7 +591,15 @@ def export_cuda_batching(  # noqa: C901
     if kv_rollback_margin is not None and not paged_kv:
         raise ValueError("kv_rollback_margin requires paged_kv=True")
     if paged_kv and dflash_draft is not None:
-        raise ValueError("paged_kv does not support a DFlash draft yet")
+        # A verification rewinds the target by up to block - 1 positions, and
+        # the paged draft drops each block it queried: both stay within the
+        # rollback margin only if it holds a whole block.
+        block = dflash_draft.config.block_size
+        if _paged_rollback_margin(kv_rollback_margin) < block:
+            raise ValueError(
+                f"kv_rollback_margin must be at least the DFlash block size "
+                f"({block}) with a draft, got {kv_rollback_margin}"
+            )
     if paged_kv and vision_model is not None:
         raise ValueError("paged_kv with vision methods is not validated yet")
     if kv_rollback_margin is not None and not (
@@ -611,6 +626,8 @@ def export_cuda_batching(  # noqa: C901
             max_owners=max_draft_owners,
             kv_layout=kv_layout,
             max_kv_seqs=max_kv_seqs,
+            paged_kv=paged_kv,
+            kv_rollback_margin=kv_rollback_margin,
         )
 
     forward_sizes = tuple(sorted({int(n) for n in forward_sizes}))

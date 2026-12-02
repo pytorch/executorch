@@ -20,13 +20,11 @@
 namespace executorch::extension::llm {
 runtime::Result<MuseGlimmerBackend> create_muse_glimmer_backend(
     const MuseGlimmerBackendConfig& config) {
-  // Only CudaExecutor serves a paged program; anything else would ignore it.
+  // Only the CUDA executors serve a paged program; MLX would ignore it.
   ET_CHECK_OR_RETURN_ERROR(
-      !config.kv_rollback_margin ||
-          (config.backend == "cuda" && !config.use_dflash),
+      !config.kv_rollback_margin || config.backend == "cuda",
       InvalidArgument,
-      "Muse Glimmer: kv_rollback_margin applies to CUDA paged programs without "
-      "DFlash only");
+      "Muse Glimmer: kv_rollback_margin applies to CUDA paged programs only");
 #if defined(EXECUTORCH_BUILD_MLX)
   if (config.backend == "mlx") {
     return MuseGlimmerMLXExecutor::create(config);

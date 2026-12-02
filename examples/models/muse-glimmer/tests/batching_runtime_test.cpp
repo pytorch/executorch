@@ -735,12 +735,13 @@ void startup_error_text() {
   llm::MuseGlimmerBackendConfig config;
   config.backend = "cuda";
   config.use_dflash = true;
-  for (const Error error : {Error::NotSupported, Error::InvalidProgram}) {
+  {
+    const Error error = Error::InvalidProgram;
     const std::string text = llm::backend_creation_error(config, error);
     require(
         contains(
             text, "--dflash needs a program exported by export_dflash.py") &&
-            contains(text, "--paged-kv has no draft") &&
+            contains(text, "DFlash or DFlash2 draft") &&
             contains(text, executorch::runtime::to_string(error)) &&
             contains(
                 text,
@@ -769,8 +770,14 @@ void startup_error_text() {
   require(
       contains(
           llm::backend_creation_error(config, Error::InvalidArgument),
-          "applies only to CUDA paged programs without DFlash"),
-      "a margin with --dflash must say that it does not apply");
+          "below the draft block size"),
+      "a refused margin with --dflash must name the draft block");
+  config.backend = "mlx";
+  require(
+      contains(
+          llm::backend_creation_error(config, Error::InvalidArgument),
+          "not to MLX"),
+      "a margin for MLX must say that it does not apply");
 }
 } // namespace
 

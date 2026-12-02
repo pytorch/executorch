@@ -43,7 +43,10 @@ page ``l`` sits at entry ``l % P``. Rows are still logical positions, so keys
 are visited in the same order as the column layout, and a windowed query sweeps
 only the pages its window overlaps. Each key tile reads its page id once, and
 the next tile's id is loaded while the current tile computes. The physical
-column count (field 4) is unused.
+column count (field 4) is unused. The DFlash draft modes read pages the same
+way: a ``symmetric_window`` query sweeps from ``position - window + 1`` to the
+segment's end, and a ``context_window`` segment from ``kv_end - q_len -
+window``; rows outside those bounds are masked off the loads.
 """
 
 import functools
@@ -850,12 +853,6 @@ def sdpa_varlen(  # noqa: C901
             raise ValueError("paged KV wraps page-table entries (page_wrap), not rows")
         if page_wrap and window <= 0:
             raise ValueError("page_wrap needs a sliding window")
-        if context_window or symmetric_window:
-            raise ValueError(
-                "paged KV serves causal or full attention with an optional "
-                "sliding window; context_window and symmetric_window need "
-                "column storage"
-            )
     else:
         if page_wrap:
             raise ValueError("page_wrap needs a page_table")

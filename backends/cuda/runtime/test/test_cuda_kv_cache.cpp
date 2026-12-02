@@ -6468,10 +6468,14 @@ TEST_F(CudaPagedCacheTest, BuilderValidatesAndIsRegistered) {
       cu::make_cuda_paged_kv_cache(
           paged_geometry(128, true, true), config(1024, 64, 64)),
       nullptr); // no max_seqs
-  auto dflash = paged_geometry(128, true, false);
-  dflash.dflash_block_size = 4;
-  EXPECT_EQ(
+  // A DFlash draft is served when the rollback margin holds its block.
+  auto dflash = paged_geometry(128, true, true);
+  dflash.dflash_block_size = 16;
+  EXPECT_NE(
       cu::make_cuda_paged_kv_cache(dflash, paged_config(1024, 2, 64)), nullptr);
+  EXPECT_EQ(
+      cu::make_cuda_paged_kv_cache(dflash, paged_config(1024, 2, 64, 15)),
+      nullptr);
   auto built = cache::CacheFactory::global().build(
       cu::kCudaBackendId,
       cache::kind::kBatchedPaged,
@@ -6774,6 +6778,97 @@ TEST_F(CudaPagedCacheTest, StepWiderThanTheProgramIsRefusedBeforePlacing) {
   ASSERT_EQ(kv.prepare_step(4, cudaStreamPerThread), Error::Ok);
   ASSERT_EQ(kv.commit_step(4), Error::Ok);
   EXPECT_EQ(ctl.pos(*a), 4);
+  kv.forget_handle(&program->handle);
+}
+
+// A DFlash draft step declares each owner's new context then its block. Only
+// the blocks are queried, packed owner by owner, and commit drops them: each
+// owner ends at its context, keeps its history and window, and holds no page
+// past it. A step without a whole block per owner is refused before anything
+// is placed, and the cache stays usable.
+TEST_F(CudaPagedCacheTest, DFlashDraftStepsQueryOnlyBlocksAndDropThem) {
+  constexpr int kBlock = 16;
+  auto geometry = paged_geometry(128, true, true);
+  geometry.dflash_block_size = kBlock;
+  const auto cfg = paged_config(1024, 3, 96);
+  compiled() = Compiled{geometry, cfg};
+  auto program = make_program(geometry, cfg);
+  ASSERT_NE(program, nullptr);
+  auto& kv = *program->kv;
+  auto& ctl = *program->cache->as<cache::BatchControl>();
+  ASSERT_TRUE(kv.note_handle(&program->handle).get());
+  const auto a = ctl.seq_new();
+  const auto b = ctl.seq_new();
+  std::map<int32_t, std::vector<int64_t>> reference{{*a, {}}, {*b, {}}};
+  std::mt19937 rng(7);
+  int64_t next_value = 0;
+  for (int round = 0; round < 24; ++round) {
+    const std::vector<std::pair<int32_t, int>> owners{
+        {*a, static_cast<int>(rng() % 41)}, {*b, static_cast<int>(rng() % 25)}};
+    std::vector<int32_t> ids, rows, positions;
+    std::vector<int64_t> values;
+    for (const auto& [id, context] : owners) {
+      const int len = static_cast<int>(reference[id].size());
+      for (int j = 0; j < context + kBlock; ++j) {
+        ids.push_back(id);
+        rows.push_back(id);
+        positions.push_back(len + j);
+        // Block rows hold values no history keeps.
+        values.push_back(j < context ? next_value++ : -2 - j);
+      }
+    }
+    const int width = static_cast<int>(ids.size());
+    ASSERT_TRUE(ctl.declare_step(ids));
+    ASSERT_EQ(kv.prepare_step(width, cudaStreamPerThread), Error::Ok);
+    ASSERT_EQ(kv.rebind_for_execute(&program->handle), Error::Ok);
+    ASSERT_EQ(cudaStreamSynchronize(cudaStreamPerThread), cudaSuccess);
+    const auto info = read_ints(
+        program->container.bound["__et_offgraph_kv_seq_info"].data, 2 * 5);
+    for (size_t i = 0; i < owners.size(); ++i) {
+      const auto& [id, context] = owners[i];
+      EXPECT_EQ(info[5 * i + 0], static_cast<int32_t>(i) * kBlock);
+      EXPECT_EQ(info[5 * i + 1], kBlock);
+      EXPECT_EQ(info[5 * i + 2], id);
+      EXPECT_EQ(
+          info[5 * i + 3],
+          static_cast<int32_t>(reference[id].size()) + context + kBlock);
+    }
+    emulate_writes(*program, rows, positions, values, width);
+    ASSERT_EQ(kv.commit_step(width), Error::Ok);
+    size_t at = 0;
+    for (const auto& [id, context] : owners) {
+      reference[id].insert(
+          reference[id].end(),
+          values.begin() + at,
+          values.begin() + at + context);
+      at += context + kBlock;
+    }
+    expect_history(*program, reference);
+    for (const auto& [id, history] : reference) {
+      EXPECT_EQ(
+          program->paged->pages_of(id, cache::PageGroup::Global).size(),
+          (history.size() + cache::kPageTokens - 1) / cache::kPageTokens);
+    }
+  }
+  // Short of a block, or two runs of one owner: refused at admission, before
+  // any page is mapped or placed.
+  for (const std::vector<int32_t>& bad :
+       {std::vector<int32_t>(kBlock - 1, *a), [&] {
+          std::vector<int32_t> ids(kBlock, *a);
+          ids.insert(ids.end(), kBlock, *b);
+          ids.insert(ids.end(), kBlock, *a);
+          return ids;
+        }()}) {
+    const auto mapped = kv.metrics().mapped_pages;
+    EXPECT_FALSE(ctl.declare_step(bad));
+    EXPECT_EQ(kv.metrics().mapped_pages, mapped);
+    expect_history(*program, reference);
+  }
+  std::vector<int32_t> ids(kBlock, *a);
+  ASSERT_TRUE(ctl.declare_step(ids));
+  ASSERT_EQ(kv.prepare_step(kBlock, cudaStreamPerThread), Error::Ok);
+  ASSERT_EQ(kv.commit_step(kBlock), Error::Ok);
+  expect_history(*program, reference);
   kv.forget_handle(&program->handle);
 }
 

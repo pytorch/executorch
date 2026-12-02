@@ -237,16 +237,42 @@ class LowerPagedPassTest(unittest.TestCase):
             {"layers": [{"layer_id": 0, "policy": "flat"}], "ring_window": 4},
             {"layers": [{"layer_id": 0, "policy": "flat"}], "rollback_margin": 64},
             {"max_pages_global": True},
-            # DFlash draft attention: context_window reads below the block,
-            # which nothing maps.
+            # The DFlash draft modes are non-causal.
+            {"causal": True, "context_window": True},
+            {"causal": True, "symmetric_window": True},
+            {"causal": False, "context_window": True, "symmetric_window": True},
+            # A context window reads below what a paged sequence retains.
             {"causal": False, "context_window": True},
-            {"causal": False, "symmetric_window": True},
             # Pool rows and table entries are int32 at run time.
             {"max_pages_global": 1 << 25},
             {"max_pages_ring": 1 << 25},
         ):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 parse_offgraph_kv_manifest(self.manifest(**bad))
+
+    def test_dflash_draft_modes_lower_over_pages(self) -> None:
+        # A DFlash draft's manifest (non-causal, symmetric window) states the
+        # same derived sizes, and every attention reads its pages in that mode.
+        plain = parse_offgraph_kv_manifest(self.manifest(causal=False))
+        for mode in ("symmetric_window",):
+            with self.subTest(mode=mode):
+                manifest = self.manifest(causal=False, **{mode: True})
+                parsed = parse_offgraph_kv_manifest(manifest)
+                for key in ("max_pages_global", "max_pages_ring", "rollback_margin"):
+                    self.assertEqual(parsed[key], plain[key])
+                graph = self._lowered(manifest).graph_module.graph
+                calls = [
+                    n
+                    for n in graph.nodes
+                    if n.op == "call_function" and "sdpa_varlen" in str(n.target)
+                ]
+                self.assertEqual(len(calls), 2)
+                for node in calls:
+                    names = [a.name for a in node.target._schema.arguments]
+                    args = {**dict(zip(names, node.args)), **node.kwargs}
+                    self.assertIs(args[mode], True)
+                    self.assertIsNotNone(args["page_table"])
+                    self.assertIs(args["is_causal"], False)
 
     def test_declares_pools_and_step_buffers(self) -> None:
         lowered = self._lowered()

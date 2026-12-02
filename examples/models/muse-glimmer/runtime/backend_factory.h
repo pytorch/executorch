@@ -36,7 +36,7 @@ struct MuseGlimmerBackendConfig {
   // idle pages.
   std::optional<std::chrono::milliseconds> kv_column_compaction_delay{
       std::chrono::milliseconds{500}};
-  // CUDA paged programs (not DFlash, not MLX): ring positions a
+  // CUDA paged programs (not MLX): ring positions a
   // sliding-window sequence keeps below its window when a step ends, so a
   // rewind or prefix clone up to that far behind the length the step ended
   // at succeeds unless an earlier step already released them (see
@@ -67,21 +67,19 @@ inline std::string backend_creation_error(
       std::to_string(static_cast<int>(error)) +
       "); with ExecuTorch logging enabled, the executor log names the reason";
   if (error == runtime::Error::InvalidArgument && config.kv_rollback_margin) {
-    message += config.backend != "cuda" || config.use_dflash
-        ? ". --kv_rollback_margin applies only to CUDA paged programs "
-          "without DFlash, not to MLX or DFlash"
+    message += config.backend != "cuda"
+        ? ". --kv_rollback_margin applies only to CUDA paged programs, not to "
+          "MLX"
         : ". If --kv_rollback_margin is the cause: it is refused for a "
-          "non-paged program, and when the program's ring pool cannot hold "
-          "it for every sequence (export with a wider --kv-rollback-margin)";
+          "non-paged program, when the program's ring pool cannot hold it for "
+          "every sequence (export with a wider --kv-rollback-margin), and "
+          "with --dflash when it is below the draft block size";
   } else if (
       config.use_dflash && config.backend == "cuda" &&
-      (error == runtime::Error::InvalidProgram ||
-       error == runtime::Error::NotSupported)) {
+      error == runtime::Error::InvalidProgram) {
     message +=
         ". --dflash needs a program exported by export_dflash.py "
-        "--use-offgraph-kv-cache (the target with its DFlash or DFlash2 "
-        "draft); a program exported with --paged-kv has no draft and is "
-        "refused with NotSupported";
+        "--use-offgraph-kv-cache: the target with its DFlash or DFlash2 draft";
   }
   return message;
 }

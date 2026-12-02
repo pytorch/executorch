@@ -556,21 +556,10 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
   target_config.max_sessions = config.max_sessions;
   target_config.max_session_tokens = config.max_session_tokens;
   target_config.kv_column_compaction_delay = config.kv_column_compaction_delay;
+  target_config.kv_rollback_margin = config.kv_rollback_margin;
   for (int n = 1; n <= df::kOwnerLimit; ++n) {
     target_config.options.additional_cuda_graph_methods.push_back(
         df::kStaticForwardPrefix + std::to_string(n));
-  }
-  {
-    // The paged KV layout serves no DFlash draft, so a paged export has none:
-    // refuse it from the program's method names (which load no method)
-    // before the target loads.
-    Module program(target_config.model_path, target_config.load_mode);
-    ET_ASSIGN_OR_RETURN(program_names, program.method_names());
-    ET_CHECK_OR_RETURN_ERROR(
-        !program_names.count(batching::kPagedPageSizeMethod),
-        NotSupported,
-        "CUDA DFlash does not serve a paged KV program (exported with "
-        "--paged-kv)");
   }
   ET_ASSIGN_OR_RETURN(target, Target::create(target_config));
   auto& module = target->module();
@@ -622,6 +611,27 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
       proposals >= 2 && proposals < block,
       InvalidArgument,
       "DFlash n_draft must be in [2, trained block size - 1]");
+  // A verification rewinds the target by up to `proposals` positions; a
+  // paged target's sliding-window sequences keep only the rollback margin
+  // below their window, so it must cover them.
+  ET_ASSIGN_OR_RETURN(
+      target_ring,
+      detail::read_int_method(module, batching::kPagedRingWindowMethod));
+  if (target_ring) {
+    ET_ASSIGN_OR_RETURN(
+        declared_margin,
+        detail::read_int_method(module, batching::kPagedRollbackMarginMethod));
+    const std::int64_t margin = config.kv_rollback_margin
+        ? *config.kv_rollback_margin
+        : declared_margin.value_or(cache::kDefaultRollbackMargin);
+    ET_CHECK_OR_RETURN_ERROR(
+        margin >= proposals,
+        InvalidArgument,
+        "CUDA DFlash: a %" PRId64
+        "-position rollback margin cannot rewind %d rejected proposals",
+        margin,
+        proposals);
+  }
   int hidden_width = 0;
   for (const auto& method : target->method_calls()) {
     ET_ASSIGN_OR_RETURN(meta, module.method_meta(method.name));
@@ -736,12 +746,60 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
         "Invalid DFlash draft sequence count");
     cache_config.max_seqs = static_cast<int>(*draft_seqs);
   }
+  // A paged draft publishes its paged geometry as the target does, under the
+  // draft's prefix (get_draft_offgraph_kv_*), and takes the same rollback
+  // margin, which its ring group needs to hold a block (paged_shape).
+  ET_ASSIGN_OR_RETURN(
+      draft_page_size, detail::read_int_method(module, df::kPageSize));
+  const bool paged_draft = draft_page_size.has_value();
+  if (paged_draft) {
+    ET_CHECK_OR_RETURN_ERROR(
+        sequence_layout,
+        InvalidProgram,
+        "CUDA DFlash: a paged draft needs %s",
+        df::kMaxSeqs);
+    // The draft rewinds its block after every step, which a ring group's
+    // rollback margin must cover (paged_shape); name that rather than an
+    // unusable program.
+    if (std::any_of(
+            geometry.layers.begin(),
+            geometry.layers.end(),
+            [](const cache::LayerGeometry& layer) {
+              return layer.policy.kind == cache::LayerPolicy::Kind::Ring;
+            })) {
+      ET_ASSIGN_OR_RETURN(
+          draft_margin, detail::read_int_method(module, df::kRollbackMargin));
+      const std::int64_t margin = config.kv_rollback_margin
+          ? *config.kv_rollback_margin
+          : draft_margin.value_or(cache::kDefaultRollbackMargin);
+      ET_CHECK_OR_RETURN_ERROR(
+          margin >= block,
+          InvalidArgument,
+          "CUDA DFlash: a %" PRId64
+          "-position rollback margin is below the draft block size %d",
+          margin,
+          block);
+    }
+    ET_CHECK_OK_OR_RETURN_ERROR(batching::configure_paged_cache(
+        [&module](const char* name) {
+          // get_offgraph_kv_* -> get_draft_offgraph_kv_*
+          const std::string draft = std::string("get_draft_") + (name + 4);
+          return detail::read_int_method(module, draft.c_str());
+        },
+        "CUDA DFlash draft",
+        geometry,
+        config.kv_rollback_margin,
+        config.max_sessions,
+        max_context + block,
+        cache_config));
+  }
   ET_ASSIGN_OR_RETURN(
       draft_cache,
       cache::CacheFactory::global().build(
           ::executorch::backends::cuda::kCudaBackendId,
-          sequence_layout ? cache::kind::kBatchedSequence
-                          : cache::kind::kBatchedCell,
+          paged_draft           ? cache::kind::kBatchedPaged
+              : sequence_layout ? cache::kind::kBatchedSequence
+                                : cache::kind::kBatchedCell,
           geometry,
           cache_config));
   const auto* control = draft_cache->as<cache::BatchControl>();
@@ -847,13 +905,26 @@ bool MuseGlimmerCudaDFlashExecutor::on_idle() {
   if (failed_) {
     return true;
   }
-  // The target and draft caches compact independently, under the target's
-  // policy; each moves only its own owners' columns.
+  // The target and draft caches release idle memory independently, under the
+  // target's policy: a paged cache unmaps its idle pages and a column cache
+  // compacts only its own owners' columns.
   const bool target = target_->on_idle();
   const auto delay = target_->kv_column_compaction_delay();
-  const bool draft_compacted = !delay ||
-      ::executorch::backends::cuda::compact_idle_columns(*draft_kv_, *delay);
-  return target && draft_compacted;
+  bool draft_ok = true;
+  if (delay) {
+    const Error released = draft_kv_->release_idle_memory(*delay);
+    if (released == Error::NotSupported) {
+      draft_ok = ::executorch::backends::cuda::compact_idle_columns(
+          *draft_kv_, *delay);
+    } else if (released != Error::Ok) {
+      ET_LOG(
+          Error,
+          "CUDA DFlash: releasing the draft's idle memory failed (%d)",
+          static_cast<int>(released));
+      draft_ok = false;
+    }
+  }
+  return target && draft_ok;
 }
 
 std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::open_session() {
@@ -994,6 +1065,16 @@ bool MuseGlimmerCudaDFlashExecutor::rewind(State& state, int position) {
   return true;
 }
 
+bool MuseGlimmerCudaDFlashExecutor::rewind_retained(
+    const State& state,
+    int position) const {
+  // A rewind to 0 always succeeds; the draft rewinds only below its position.
+  return position == 0 ||
+      (position >= target_->cache_control().retained_from(state.target_id) &&
+       (position >= draft_ctl_->pos(state.draft_id) ||
+        position >= draft_ctl_->retained_from(state.draft_id)));
+}
+
 bool MuseGlimmerCudaDFlashExecutor::run_target(
     const RawStep& step,
     const std::vector<SessionId>& token_owners,
@@ -1062,7 +1143,10 @@ bool MuseGlimmerCudaDFlashExecutor::run_target(
           touched.insert(owner);
         }
         for (const auto owner : touched) {
-          if (!drain(owner)) {
+          // A refused draft leaves the rows to warm later; the target step
+          // stands.
+          const auto drained = drain(owner);
+          if (drained != DraftStatus::Ok && drained != DraftStatus::Refused) {
             return false;
           }
         }
@@ -1191,7 +1275,8 @@ bool MuseGlimmerCudaDFlashExecutor::verify(
   });
 }
 
-bool MuseGlimmerCudaDFlashExecutor::drain(SessionId owner) {
+MuseGlimmerCudaDFlashExecutor::DraftStatus MuseGlimmerCudaDFlashExecutor::drain(
+    SessionId owner) {
   auto& state = sessions_.at(owner);
   while (state.hidden.size() / row_bytes_ >
          static_cast<std::size_t>(fresh_context_)) {
@@ -1201,11 +1286,12 @@ bool MuseGlimmerCudaDFlashExecutor::drain(SessionId owner) {
     if (count <= 0) {
       break; // Near the context limit: ordinary target decode, no draft round.
     }
-    if (draft({owner}, {mask_}, count, nullptr) != DraftStatus::Ok) {
-      return false;
+    const auto status = draft({owner}, {mask_}, count, nullptr);
+    if (status != DraftStatus::Ok) {
+      return status;
     }
   }
-  return true;
+  return DraftStatus::Ok;
 }
 
 MuseGlimmerCudaDFlashExecutor::DraftStatus MuseGlimmerCudaDFlashExecutor::draft(
@@ -1240,8 +1326,14 @@ MuseGlimmerCudaDFlashExecutor::DraftStatus MuseGlimmerCudaDFlashExecutor::draft(
   }
   auto plan = df::pack_draft(
       contexts, block_, mask_, context_limit, max_context_, row_bytes_);
-  if (!plan || !draft_ctl_->declare_step(plan->ids)) {
+  if (!plan) {
     return DraftStatus::Failed;
+  }
+  if (!draft_ctl_->declare_step(plan->ids)) {
+    // Nothing was placed (a paged draft could not map its pages, say): the
+    // owners decode target-only for this step.
+    ++stats_.draft_refusals;
+    return DraftStatus::Refused;
   }
   const int q = static_cast<int>(owners.size()) * block_;
   const int c = static_cast<int>(plan->hidden.size() / row_bytes_);
@@ -1387,6 +1479,8 @@ MuseGlimmerCudaDFlashExecutor::speculate(
     const batching::BatchInput& batch,
     batching::BatchOutput& out,
     bool pending_decode) {
+  // Inputs whose draft the draft cache refused this step.
+  std::vector<std::size_t> refused;
   std::size_t cursor = 0;
   while (cursor < batch.inputs.size()) {
     std::vector<SessionId> owners;
@@ -1404,8 +1498,13 @@ MuseGlimmerCudaDFlashExecutor::speculate(
         ++cursor;
         continue;
       }
-      if (!drain(input.sid)) {
-        return DraftStatus::Failed;
+      const auto drained = drain(input.sid);
+      if (drained == DraftStatus::Refused) {
+        refused.push_back(cursor++);
+        continue;
+      }
+      if (drained != DraftStatus::Ok) {
+        return drained;
       }
       const auto rows = state.hidden.size() / row_bytes_;
       if (rows > static_cast<std::size_t>(fresh_context_)) {
@@ -1428,6 +1527,10 @@ MuseGlimmerCudaDFlashExecutor::speculate(
     }
     std::vector<std::vector<Token>> proposals;
     const auto status = draft(owners, anchors, fresh_context_, &proposals);
+    if (status == DraftStatus::Refused) {
+      refused.insert(refused.end(), indices.begin(), indices.end());
+      continue;
+    }
     if (status != DraftStatus::Ok) {
       return status;
     }
@@ -1497,6 +1600,30 @@ MuseGlimmerCudaDFlashExecutor::speculate(
       stats_.accepted += burst.accepted;
       stats_.bonuses += burst.bonus;
       stats_.rejected += !burst.bonus;
+    }
+  }
+  if (pending_decode && !refused.empty()) {
+    // Pending decode has not run the target yet: decode each refused owner's
+    // pending token target-only. A preamble step already produced its token.
+    RawStep step;
+    std::vector<SessionId> token_owners;
+    for (const auto index : refused) {
+      const auto& input = batch.inputs[index];
+      const auto& state = sessions_.at(input.sid);
+      step.tokens.push_back(
+          (*std::get<batching::TokenInputPtr>(input.payload))[input.offset]);
+      step.positions.push_back(state.frontier);
+      step.seq_ids.push_back(state.target_id);
+      step.logit_indices.push_back(
+          static_cast<std::int64_t>(step.tokens.size()) - 1);
+      token_owners.push_back(input.sid);
+    }
+    std::vector<Token> predictions;
+    if (!run_target(step, token_owners, predictions)) {
+      return DraftStatus::Failed;
+    }
+    for (std::size_t i = 0; i < refused.size(); ++i) {
+      out.outputs[refused[i]]->tokens.push_back(predictions[i]);
     }
   }
   return DraftStatus::Ok;
@@ -1641,6 +1768,18 @@ bool MuseGlimmerCudaDFlashExecutor::execute(
         return reject_batch();
       }
       step.embeddings = std::move(*embeddings);
+    }
+    // A paged cache keeps only its rollback margin below a sliding window: a
+    // rewind further back is refused here, before either cache is truncated,
+    // rather than failing the executor.
+    for (const auto& item : rewinds) {
+      if (!rewind_retained(sessions_.at(item.first), item.second)) {
+        ET_LOG(
+            Error,
+            "CUDA DFlash: a rewind to %d is below the retained KV history",
+            item.second);
+        return reject_batch();
+      }
     }
     // All inputs are validated before either cache is truncated.
     for (const auto& item : rewinds) {

@@ -41,12 +41,20 @@ def _logical(slots, positions, hkv, d, gen):
     }
 
 
-def _needed_pages(q_len, kv_end, window):
-    first = max(kv_end - q_len - window + 1, 0) if window else 0
+def _needed_pages(q_len, kv_end, window, context_window=False):
+    if not window:
+        first = 0
+    elif context_window:
+        # Every query of the segment reads the window below its first row.
+        first = max(kv_end - q_len - window, 0)
+    else:
+        first = max(kv_end - q_len - window + 1, 0)
     return first, range(first // PAGE, (kv_end - 1) // PAGE + 1)
 
 
-def _paged(hist, segments, max_seqs, table_cols, window, page_wrap, gen):
+def _paged(
+    hist, segments, max_seqs, table_cols, window, page_wrap, gen, context_window=False
+):
     """Pool, page table and seq_info for ``segments`` of (slot, q_len, kv_end).
 
     Each live logical page gets a distinct pool page in random order; page 0 is
@@ -57,7 +65,7 @@ def _paged(hist, segments, max_seqs, table_cols, window, page_wrap, gen):
     _, hkv, d = next(iter(hist.values()))[0].shape
     spans = {}
     for slot, q_len, kv_end in segments:
-        first, _ = _needed_pages(q_len, kv_end, window)
+        first, _ = _needed_pages(q_len, kv_end, window, context_window)
         lo, hi = spans.get(slot, (first, kv_end))
         spans[slot] = (min(lo, first), max(hi, kv_end))
     wanted = [
@@ -111,7 +119,16 @@ def _info(segments, max_segments, last_field, padding_slot):
     return torch.tensor(rows, dtype=torch.int32, device="cuda")
 
 
-def _reference(q, hist, segments, scale, causal, window):
+def _reference(
+    q,
+    hist,
+    segments,
+    scale,
+    causal,
+    window,
+    context_window=False,
+    symmetric_window=False,
+):
     out = torch.zeros_like(q, dtype=torch.float32)
     hq = q.shape[1]
     start = 0
@@ -127,8 +144,12 @@ def _reference(q, hist, segments, scale, causal, window):
         visible = torch.ones(q_len, kv_end, dtype=torch.bool, device="cuda")
         if causal:
             visible &= kpos[None, :] <= qpos[:, None]
-        if window:
+        if window and context_window:
+            visible &= kpos[None, :] >= kv_end - q_len - window
+        elif window:
             visible &= kpos[None, :] > qpos[:, None] - window
+            if symmetric_window:
+                visible &= kpos[None, :] < qpos[:, None] + window
         scores = scores.masked_fill(~visible, float("-inf"))
         out[0, :, start : start + q_len] = torch.softmax(scores, -1) @ v
         start += q_len
@@ -152,8 +173,14 @@ class PagedSdpaVarlenTest(unittest.TestCase):
         capacity=2048,
         t=None,
         seed=0,
+        context_window=False,
+        symmetric_window=False,
     ):
         """Paged vs reference vs column; returns (paged, column, reference)."""
+        modes = {
+            "context_window": context_window,
+            "symmetric_window": symmetric_window,
+        }
         gen = torch.Generator(device="cuda").manual_seed(seed)
         max_segments = 2 * self.MAX_SEQS
         page_wrap = window > 0
@@ -169,7 +196,14 @@ class PagedSdpaVarlenTest(unittest.TestCase):
         q = torch.randn(1, hq, t, d, generator=gen, device="cuda").bfloat16()
         scale = d**-0.5
         k_pool, v_pool, table = _paged(
-            hist, segments, self.MAX_SEQS, table_cols, window, page_wrap, gen
+            hist,
+            segments,
+            self.MAX_SEQS,
+            table_cols,
+            window,
+            page_wrap,
+            gen,
+            context_window,
         )
         info_p = _info(segments, max_segments, 0, self.MAX_SEQS)
         got = sdpa_varlen(
@@ -182,6 +216,7 @@ class PagedSdpaVarlenTest(unittest.TestCase):
             window,
             page_table=table,
             page_wrap=page_wrap,
+            **modes,
         )
         cols = self.MAX_SEQS + 1
         if page_wrap:
@@ -191,8 +226,10 @@ class PagedSdpaVarlenTest(unittest.TestCase):
             rows, ring = table_cols * PAGE, 0
         k_col, v_col = _column(hist, segments, rows, cols, ring)
         info_c = _info(segments, max_segments, cols, self.MAX_SEQS)
-        column = sdpa_varlen(q, k_col, v_col, info_c, scale, causal, window, ring)
-        want = _reference(q, hist, segments, scale, causal, window)
+        column = sdpa_varlen(
+            q, k_col, v_col, info_c, scale, causal, window, ring, **modes
+        )
+        want = _reference(q, hist, segments, scale, causal, window, **modes)
         self.assertTrue(torch.isfinite(got).all())
         covered = torch.zeros(t, dtype=torch.bool)
         start = 0
@@ -294,6 +331,40 @@ class PagedSdpaVarlenTest(unittest.TestCase):
     def test_non_causal(self):
         self._case([(0, 3, 130), (1, 1, 4000)], causal=False, capacity=4096)
         self._case([(0, 9, 130), (1, 1, 1000)], causal=False)
+
+    def test_dflash_symmetric_window(self):
+        # Draft block queries (q_len = block) over each owner's history: one
+        # page-aligned block, one mid-page, and one past the table's wrap.
+        draft = {"causal": False, "symmetric_window": True, "max_write": 96}
+        for window in (128, 200):
+            self._case(
+                [(0, 16, 300), (2, 16, 1000), (3, 16, 70)], window=window, **draft
+            )
+        self._case([(1, 16, 5000), (4, 16, 129)], window=128, **draft)
+        # Flat draft layers: full non-causal attention over the history.
+        self._case([(0, 16, 300), (2, 16, 1000)], window=0, **draft)
+
+    def test_dflash_context_window(self):
+        draft = {"causal": False, "context_window": True, "max_write": 96}
+        for window in (128, 200):
+            self._case(
+                [(0, 16, 300), (2, 16, 1000), (3, 16, 70)], window=window, **draft
+            )
+        self._case([(1, 16, 5000), (4, 16, 128)], window=128, **draft)
+
+    def test_dflash_draft_muse_geometry(self):
+        # The Muse Glimmer DFlash2 draft's heads over a 2048-token window.
+        for mode in ("symmetric_window", "context_window"):
+            self._case(
+                [(0, 16, 2100), (1, 16, 9000), (2, 16, 40), (3, 16, 4096)],
+                hq=32,
+                hkv=2,
+                d=128,
+                window=2048,
+                causal=False,
+                max_write=192,
+                **{mode: True},
+            )
 
     def test_one_owner_split_across_segments(self):
         # Two runs of one sequence's rows in one step.
@@ -460,11 +531,11 @@ class PagedSdpaVarlenTest(unittest.TestCase):
             sdpa_varlen(q, pool, pool, info, 0.125, page_table=table, page_wrap=True)
         with self.assertRaisesRegex(ValueError, "multiple of"):
             sdpa_varlen(q, pool[:65], pool[:65], info, 0.125, page_table=table)
-        # DFlash draft attention needs column storage.
+        # The DFlash draft modes need non-causal attention, paged or not.
         for draft in ({"context_window": True}, {"symmetric_window": True}):
-            with self.assertRaisesRegex(ValueError, "need column storage"):
+            with self.assertRaisesRegex(ValueError, "requires non-causal"):
                 sdpa_varlen(
-                    q, pool, pool, info, 0.125, False, 64, page_table=table, **draft
+                    q, pool, pool, info, 0.125, True, 64, page_table=table, **draft
                 )
         column = torch.zeros(64, 2, 2, 64, device="cuda", dtype=torch.bfloat16)
         with self.assertRaisesRegex(ValueError, "page_wrap needs a page_table"):
