@@ -14,9 +14,6 @@ namespace torch::executor::native {
 
 namespace {
 
-// On x86-64, sorting 256 int64 expert IDs took 3.4 us with this path and
-// 8.3 us with heapsort. Including it in the portable kernel grew that object's
-// text from 17 to 44 KiB with Clang -Os and all dtypes enabled.
 template <typename T>
 void optimized_sort_slice(
     const T* input,

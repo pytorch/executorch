@@ -13,6 +13,8 @@
 #include <executorch/runtime/core/exec_aten/testing_util/tensor_factory.h>
 #include <executorch/runtime/core/exec_aten/testing_util/tensor_util.h>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <vector>
@@ -74,6 +76,36 @@ TEST_F(OpSortTest, DefaultNaNOrder) {
   check_default_nan_order<ScalarType::Float>();
   check_default_nan_order<ScalarType::Half>();
   check_default_nan_order<ScalarType::BFloat16>();
+}
+
+TEST_F(OpSortTest, DefaultSortWithDuplicateValues) {
+  constexpr int32_t size = 24;
+  std::vector<int64_t> data;
+  for (int32_t i = 0; i < size; ++i) {
+    data.push_back(i % 5 - 2);
+  }
+  auto x = longs.make({size}, data);
+  auto values = longs.zeros({size});
+  auto indices = longs.zeros({size});
+  for (bool descending : {false, true}) {
+    SCOPED_TRACE(descending);
+    sort_outf(context_, x, 0, descending, values, indices);
+    const auto* sorted = values.const_data_ptr<int64_t>();
+    EXPECT_TRUE(
+        std::is_sorted(
+            sorted, sorted + size, [descending](int64_t a, int64_t b) {
+              return descending ? a > b : a < b;
+            }));
+    std::array<bool, size> seen{};
+    for (int32_t i = 0; i < size; ++i) {
+      const int64_t index = indices.const_data_ptr<int64_t>()[i];
+      ASSERT_GE(index, 0);
+      ASSERT_LT(index, size);
+      EXPECT_FALSE(seen[index]);
+      seen[index] = true;
+      EXPECT_EQ(sorted[i], data[index]);
+    }
+  }
 }
 
 TEST_F(OpSortTest, StableTiesOnStridedDim) {
@@ -157,6 +189,14 @@ TEST_F(OpSortTest, ChannelsLast) {
   EXPECT_TENSOR_EQ(
       indices,
       longs.channels_last_like(longs.make({1, 2, 1, 3}, {1, 0, 2, 2, 0, 1})));
+
+  sort_outf(context_, x, 1, false, values, indices);
+  EXPECT_TENSOR_EQ(
+      values,
+      longs.channels_last_like(longs.make({1, 2, 1, 3}, {1, 1, 0, 2, 4, 3})));
+  EXPECT_TENSOR_EQ(
+      indices,
+      longs.channels_last_like(longs.make({1, 2, 1, 3}, {1, 0, 1, 0, 1, 0})));
 }
 
 TEST_F(OpSortTest, ValuesAliasInput) {
@@ -226,6 +266,28 @@ TEST_F(OpSortTest, InvalidValuesDtype) {
   TensorFactory<ScalarType::Float> tf;
   auto x = tf.ones({2});
   auto values = longs.zeros({2});
+  auto indices = longs.zeros({2});
+  ET_EXPECT_KERNEL_FAILURE(
+      context_, sort_outf(context_, x, 0, false, values, indices));
+}
+
+TEST_F(OpSortTest, MismatchedStaticValuesSize) {
+  ET_SKIP_IF(
+      torch::executor::testing::SupportedFeatures::get()->is_aten,
+      "ATen resizes output tensors");
+  auto x = longs.ones({3});
+  auto values = longs.zeros({2});
+  auto indices = longs.zeros({3});
+  ET_EXPECT_KERNEL_FAILURE(
+      context_, sort_outf(context_, x, 0, false, values, indices));
+}
+
+TEST_F(OpSortTest, MismatchedStaticIndicesSize) {
+  ET_SKIP_IF(
+      torch::executor::testing::SupportedFeatures::get()->is_aten,
+      "ATen resizes output tensors");
+  auto x = longs.ones({3});
+  auto values = longs.zeros({3});
   auto indices = longs.zeros({2});
   ET_EXPECT_KERNEL_FAILURE(
       context_, sort_outf(context_, x, 0, false, values, indices));

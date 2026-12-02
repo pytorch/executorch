@@ -28,6 +28,7 @@ struct SortOrder {
     if (a_nan != b_nan) {
       return descending ? a_nan : b_nan;
     }
+    // Equivalent elements have unspecified tie order when stable is false.
     if (stable && (a_nan || a == b)) {
       return i < j;
     }
