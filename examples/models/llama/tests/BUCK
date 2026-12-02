@@ -1,4 +1,4 @@
-load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target", "non_fbcode_target")
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
 load("@fbcode_macros//build_defs:python_unittest.bzl", "python_unittest")
 
 oncall("executorch")
@@ -162,6 +162,22 @@ fbcode_target(_kind = python_unittest,
         "//executorch/examples/models/llama:export_library",
         "//executorch/examples/models/llama:llama_transformer",
         "//executorch/extension/pybindings:portable_lib",
+    ],
+)
+
+fbcode_target(_kind = python_unittest,
+    name = "test_vgf_qwen_state",
+    srcs = [
+        "test_vgf_qwen_state.py",
+    ],
+    preload_deps = [
+        "//executorch/extension/llm/custom_ops:custom_ops_aot_lib",
+    ],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/examples/models/llama:export_library",
+        "//executorch/examples/models/llama:transformer_modules",
+        "//executorch/extension/llm/export:export_lib",
     ],
 )
 

@@ -16,6 +16,7 @@ from executorch.backends.qualcomm._passes import (
     AnnotateStack,
     AnnotateUnbind,
     CanonicalizeConv,
+    ConstantFolding,
     ConvertBmmToMatmul,
     ConvertComplexStft,
     ConvertLinearToConv2d,
@@ -35,7 +36,6 @@ from executorch.backends.qualcomm._passes import (
     DecomposeEmpty,
     DecomposeExpM1,
     DecomposeFill,
-    DecomposeFloorDivide,
     DecomposeGlu,
     DecomposeHyperbolicVariants,
     DecomposeLinalgVectorNorm,
@@ -87,6 +87,7 @@ from executorch.backends.qualcomm.utils.constants import (
 from executorch.backends.transforms.decompose_sdpa import (
     DecomposeScaledDotProductAttention,
 )
+from executorch.backends.transforms.utils import reserve_node_names
 from executorch.exir import ExportedProgram
 from executorch.exir.pass_manager import PassManager
 from executorch.exir.program._program import (
@@ -100,6 +101,7 @@ from torch.fx.passes.infra.pass_manager import this_before_that_pass_constraint
 class QnnPassManager(PassManager):
 
     def _transform(self, graph_module: GraphModule):
+        reserve_node_names(graph_module)
         return self(graph_module).graph_module
 
     def _reset(self):
@@ -132,6 +134,7 @@ class QnnPassManager(PassManager):
             (AnnotateStack, True),
             (AnnotateUnbind, True),
             (CanonicalizeConv, True),
+            (ConstantFolding, True),
             (ConvertBmmToMatmul, False),
             (ConvertLinearToConv2d, False),
             (DecomposeAcos, True),
@@ -236,11 +239,6 @@ class QnnPassManager(PassManager):
             DecomposeExpM1,
             DecomposeFill,
             DecomposeVar,
-            # DecomposeFloorDivide does not apply to the annotation pipeline,
-            # since the CPU QDQ model would reduce accuracy.
-            # We keep div and floor operations in floating-point to maintain precision.
-            # This pass is needed before to_edge pipeline to avoid mixed type for div operator with RemoveMixedTypeOperators pass.
-            DecomposeFloorDivide,
             ConvertSquareToPow,
             LiftConstantScalarOperands,
             InsertReshapeForReduceOps,
@@ -303,6 +301,7 @@ class QnnPassManager(PassManager):
             AnnotateStack: [RemoveRedundancy],
             AnnotateUnbind: [RemoveRedundancy],
             CanonicalizeConv: [FoldQDQ, FuseBatchNormWithConv],
+            ConstantFolding: [LayoutTransform],
             ConvertBmmToMatmul: [RecomposePixelUnshuffle],
             ConvertLinearToConv2d: [FoldQDQ],
             DecomposeAcos: [RemoveRedundancy],
@@ -345,6 +344,17 @@ class QnnPassManager(PassManager):
             TagQuantIO: [LayoutTransform],
             ResolveDebugHandle: [TagQuantIO],
         }
+
+    @classmethod
+    def _get_terminal_passes(cls):
+        return [ResolveDebugHandle]
+
+    @classmethod
+    def _move_terminal_passes_to_end(cls, passes):
+        for p in cls._get_terminal_passes():
+            passes.remove(p)
+            passes.append(p)
+        return passes
 
     @classmethod
     def get_capture_program_passes(cls):
@@ -409,7 +419,7 @@ class QnnPassManager(PassManager):
             self.add_pass(p)
         self.solve_constraints()
 
-        sorted_passes = self.passes
+        sorted_passes = self._move_terminal_passes_to_end(self.passes)
         self._reset()
         for p in sorted_passes:
             if not passes_job[p][QCOM_PASS_ACTIVATE_KEY]:

@@ -534,7 +534,7 @@ def quantized_linear_common(
             if isinstance(out_shift, torch.Tensor)
             else out_shift
         )
-        out_scale = 1.0 / (-_multiplier * (1 / (1 << 31)) * (2**_shift))
+        out_scale = 1.0 / (_multiplier * (1 / (1 << 31)) * (2**_shift))
         return quantize_per_tensor(
             out,
             out_scale,
@@ -554,7 +554,7 @@ def quantized_linear_common(
             f"{out_multiplier.numel()}/{out_shift.numel()}"
         )
     requant_scale = (
-        -out_multiplier.to(torch.float64).flatten()
+        out_multiplier.to(torch.float64).flatten()
         * (1 / (1 << 31))
         * torch.pow(2.0, out_shift.to(torch.float64).flatten())
     )
@@ -756,7 +756,7 @@ def quantized_matmul(
     if transposed:
         Y = Y.transpose(-1, -2)
 
-    out_scale = 1.0 / (-out_multiplier * (1 / (1 << 31)) * (2**out_shift))
+    out_scale = 1.0 / (out_multiplier * (1 / (1 << 31)) * (2**out_shift))
 
     out = torch.matmul(
         X.float() - X_zero_point,
@@ -2149,7 +2149,7 @@ def quantized_relu_common(
     if X.dtype not in supported_dtypes:
         raise ValueError(f"X dtype must be one of {supported_dtypes}. Got {X.dtype}")
 
-    out_scale = 1.0 / (-out_multiplier * (1 / (1 << 31)) * (2**out_shift))
+    out_scale = 1.0 / (out_multiplier * (1 / (1 << 31)) * (2**out_shift))
     dequantized_X = torch.where(
         X > X_zero_point, X.float() - X_zero_point, torch.zeros_like(X)
     )
@@ -2823,26 +2823,6 @@ def quantized_embedding_byte(
     )
 
     return weight[indices]
-
-
-@impl_tracked(m, "idma_copy")
-def idma_copy(src: torch.Tensor, task_num: int = 0, channel: int = 0) -> torch.Tensor:
-    return src.clone()
-
-
-@impl_tracked(m, "idma_store")
-def idma_store(src: torch.Tensor, task_num: int = 0, channel: int = 0) -> torch.Tensor:
-    return src.clone()
-
-
-@impl_tracked(m, "idma_load")
-def idma_load(src: torch.Tensor, task_num: int = 0, channel: int = 0) -> torch.Tensor:
-    return src.clone()
-
-
-@impl_tracked(m, "idma_wait")
-def idma_wait(src: torch.Tensor, task_num: int = 0, channel: int = 0) -> torch.Tensor:
-    return src.clone()
 
 
 @impl_tracked(m, "linalg_svd")
