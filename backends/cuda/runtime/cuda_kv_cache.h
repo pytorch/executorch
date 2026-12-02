@@ -110,12 +110,16 @@ class CudaKVCache {
   }
 
   // Reclaim only columns without live owners, between forwards. Live owners
-  // retain their histories even if they have not run recently. A contraction
-  // returns all of the KV storage pool's unused memory to the driver. Other
-  // users of the shared allocator keep their cached memory unless a K/V
-  // allocation runs out of memory: then, during growth or contraction alike,
-  // the shared pool's unused memory goes back to the driver first and the
-  // allocation is retried once.
+  // retain their histories even if they have not run recently. When the
+  // cache owns a KV storage memory pool, a contraction returns all of that
+  // pool's unused memory to the driver, and other users of the shared
+  // allocator keep their cached memory unless a K/V allocation runs out of
+  // memory: then, during growth or contraction alike, the shared pool's unused
+  // memory goes back to the driver first and the allocation is retried once.
+  // Without its own pool (on ROCm, on devices without memory pools, or when
+  // creating the pool fails), K/V storage comes from the shared allocator: a
+  // K/V out-of-memory is not retried, and storage a contraction frees may stay
+  // cached in the shared pool.
   // quiet_for is measured from mutations of the cache itself, including raw
   // owner operations. Zero explicitly bypasses the quiet interval.
   virtual runtime::Error compact_columns(

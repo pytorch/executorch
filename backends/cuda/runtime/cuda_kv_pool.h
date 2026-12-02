@@ -169,8 +169,9 @@ class CudaKVPool final {
   // idle memory to an allocation that runs out; regardless, a K/V allocation
   // that runs out of memory trims the shared allocator pool to zero, dropping
   // every user's unused cached memory there but nothing in use, and retries
-  // once. Without memory pools (ROCm, or a device lacking them) storage comes
-  // from the shared allocator, these report 0 and trim_storage() does nothing.
+  // once. Without its own memory pool (ROCm, a device lacking memory pools, or
+  // when creating the pool fails) storage comes from the shared allocator,
+  // these report 0 and trim_storage() does nothing.
   //
   // Device memory the storage pool holds, live storage included, and the most
   // it has held since the latest column resize began.
