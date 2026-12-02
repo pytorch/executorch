@@ -560,6 +560,18 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
     target_config.options.additional_cuda_graph_methods.push_back(
         df::kStaticForwardPrefix + std::to_string(n));
   }
+  {
+    // The paged KV layout serves no DFlash draft, so a paged export has none:
+    // refuse it from the program's method names (which load no method)
+    // before the target loads.
+    Module program(target_config.model_path, target_config.load_mode);
+    ET_ASSIGN_OR_RETURN(program_names, program.method_names());
+    ET_CHECK_OR_RETURN_ERROR(
+        !program_names.count(batching::kPagedPageSizeMethod),
+        NotSupported,
+        "CUDA DFlash does not serve a paged KV program (exported with "
+        "--paged-kv)");
+  }
   ET_ASSIGN_OR_RETURN(target, Target::create(target_config));
   auto& module = target->module();
   ET_ASSIGN_OR_RETURN(names, module.method_names());

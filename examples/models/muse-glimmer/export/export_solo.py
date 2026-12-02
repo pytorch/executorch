@@ -33,6 +33,7 @@ import gc
 import json
 import types
 import warnings
+from typing import Optional
 
 import torch
 import torch.nn as nn
@@ -107,6 +108,20 @@ _SUPPORTED_BACKENDS = ("cuda", "mlx")
 # Export + lower
 
 
+def _paged_rollback_margin(margin: Optional[int]) -> int:
+    """``margin``, or the lowering's default (DEFAULT_ROLLBACK_MARGIN, one
+    page): enough for a prompt snapshot or a short rewind, without keeping
+    max_write more positions of every ring sequence resident. Imported here so
+    MLX-only hosts never load the CUDA lowering."""
+    if margin is not None:
+        return margin
+    from executorch.backends.cuda.passes.lower_offgraph_kv import (
+        DEFAULT_ROLLBACK_MARGIN,
+    )
+
+    return DEFAULT_ROLLBACK_MARGIN
+
+
 def export_and_lower(
     model: MuseGlimmerModel,
     config: MuseGlimmerConfig,
@@ -126,9 +141,17 @@ def export_and_lower(
     max_cells: int = 65536,
     kv_layout: str = "cell",
     max_kv_seqs: int = 4,
+    paged_kv: bool = False,
+    kv_rollback_margin: Optional[int] = None,
 ) -> None:
     if use_offgraph_kv_cache and use_turboquant:
         raise ValueError("off-graph KV cache and TurboQuant are mutually exclusive")
+    if (paged_kv or kv_rollback_margin is not None) and not (
+        backend == "cuda" and use_offgraph_kv_cache
+    ):
+        raise ValueError(
+            "paged_kv and kv_rollback_margin need the CUDA off-graph KV cache"
+        )
     if backend == "mlx" and use_offgraph_kv_cache:
         if activation_dtype not in (torch.float16, torch.bfloat16):
             raise ValueError(
@@ -149,6 +172,8 @@ def export_and_lower(
             device_sampling=sample,
             kv_layout=kv_layout,
             max_kv_seqs=max_kv_seqs,
+            paged_kv=paged_kv,
+            kv_rollback_margin=kv_rollback_margin,
             vision_model=vision_model,
             pos_embed_table=pos_embed_table,
             max_vision_patches=max_vision_patches,
@@ -243,12 +268,26 @@ def _solo_constant_methods(
     return constant_methods
 
 
-# CUDA batching export (--use-offgraph-kv-cache), over a cell-layout KV cache.
+# CUDA batching export (--use-offgraph-kv-cache), over the KV layout
+# --kv-layout picks (cell, sequence, or sequence with --paged-kv).
 
 # Read by CudaExecutor: the cell pool's size, which fixes its step buffers.
 MAX_CELLS_METHOD = "get_offgraph_kv_max_cells"
 # Read by CudaExecutor for the declared sequence owner limit.
 MAX_KV_SEQS_METHOD = "get_offgraph_kv_max_seqs"
+# Read by the CUDA runtime with --paged-kv: the paged layout's geometry, also
+# stated in the lowering manifest (see backends/cuda/runtime/paged_kv.md).
+# Present only in a paged export.
+PAGED_KV_METHOD_PREFIX = "get_offgraph_kv_"
+PAGED_KV_FIELDS = (
+    "page_size",
+    "page_table_cols_global",
+    "page_table_cols_ring",
+    "max_pages_global",
+    "max_pages_ring",
+    "ring_window",
+    "rollback_margin",
+)
 # Read by MuseGlimmerCudaDFlashExecutor for the draft's own sequence columns,
 # mirroring kMaxSeqs in runtime/cuda_dflash_executor.h.
 DRAFT_MAX_KV_SEQS_METHOD = "get_draft_offgraph_kv_max_seqs"
@@ -315,7 +354,9 @@ def embeddings_step_forward(
     return logits if taps is None else (logits, taps)
 
 
-def add_kv_layout_arguments(parser) -> None:
+def add_kv_layout_arguments(parser, paged: bool = True) -> None:
+    """The KV layout flags; ``paged`` adds the paged layout's (an export whose
+    program cannot be paged, such as a DFlash draft, leaves them out)."""
     parser.add_argument(
         "--kv-layout",
         choices=KV_LAYOUTS,
@@ -329,6 +370,31 @@ def add_kv_layout_arguments(parser) -> None:
         type=int,
         default=4,
         help="CUDA with --kv-layout sequence: sequences resident at once.",
+    )
+    if not paged:
+        return
+    parser.add_argument(
+        "--paged-kv",
+        action="store_true",
+        help="CUDA with --kv-layout sequence: keep each sequence's KV in "
+        "64-token pages of a shared pool per window group (the paged layout) "
+        "rather than a column per sequence; sliding-window layers keep only "
+        "the pages their window overlaps. Requires bfloat16 KV.",
+    )
+    parser.add_argument(
+        "--kv-rollback-margin",
+        type=int,
+        default=None,
+        help="With --paged-kv: ring positions each sliding-window sequence "
+        "keeps below its window when a step ends, in whole 64-token pages (so "
+        "it is rounded up to a multiple of 64): a rewind or prefix clone up to "
+        "this far behind the length the step ended at succeeds unless an "
+        "earlier step already released them (a rewind does not pull that "
+        "boundary back, except one to 0; a clone inherits it); further back is "
+        "a safe cache miss. The ring pool is sized for it; the runtime may use "
+        "a smaller margin. At most --max-seq-len; one of max_step_tokens or "
+        "more keeps about as many ring positions as the column layout. Default "
+        "64 (one page).",
     )
 
 
@@ -354,6 +420,44 @@ def batched_sequence_manifest(
     if symmetric_window:
         manifest["symmetric_window"] = True
     return json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+
+
+def paged_manifest(
+    sequence_manifest: str,
+    max_seqs: int,
+    causal: bool = True,
+    rollback_margin: Optional[int] = None,
+) -> str:
+    """The paged lowering manifest: batched-sequence's step over page pools.
+
+    States every derived size (page size, table widths, rollback margin, pool
+    extents) so the runtime reads the numbers the lowering declares rather
+    than recomputing them. ``rollback_margin`` is stated only when the model
+    has a sliding-window layer.
+    """
+    from executorch.backends.cuda.passes.lower_offgraph_kv import (
+        parse_offgraph_kv_manifest,
+    )
+
+    manifest = json.loads(
+        batched_sequence_manifest(sequence_manifest, max_seqs, causal=causal)
+    )
+    manifest["layout"] = "paged"
+    if any(layer.get("policy") == "ring" for layer in manifest["layers"]):
+        manifest["rollback_margin"] = _paged_rollback_margin(rollback_margin)
+    parsed = parse_offgraph_kv_manifest(json.dumps(manifest).encode())
+    manifest.update({key: parsed[key] for key in PAGED_KV_FIELDS if key in parsed})
+    return json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+
+
+def paged_kv_constant_methods(manifest: str) -> dict[str, int]:
+    """The paged geometry as constant methods, for the executor."""
+    parsed = json.loads(manifest)
+    return {
+        PAGED_KV_METHOD_PREFIX + key: parsed[key]
+        for key in PAGED_KV_FIELDS
+        if key in parsed
+    }
 
 
 def cell_manifest(sequence_manifest: str, max_cells: int) -> str:
@@ -425,12 +529,19 @@ def export_cuda_batching(  # noqa: C901
     max_vision_patches: int = 16384,
     kv_layout: str = "cell",
     max_kv_seqs: int = 4,
+    paged_kv: bool = False,
+    kv_rollback_margin: Optional[int] = None,
 ):
     """Exports the forward methods and writes the artifact.
 
     ``kv_layout`` picks the KV cache the program addresses: ``cell`` shares
     one pool of ``max_cells`` cells among every sequence, ``sequence`` keeps
     ``max_kv_seqs`` private histories of up to ``config.max_seq_len`` each.
+    With ``paged_kv``, the ``sequence`` layout keeps those histories in pages
+    of a shared pool per window group (the ``paged`` lowering) rather than
+    one column each; each sliding-window sequence keeps ``kv_rollback_margin``
+    positions below its window for rewinds and prefix clones, and the ring
+    pool is sized for that margin.
 
     With ``vision_model`` the token forwards are unchanged, and image prompts run
     through three more methods: ``vision_encoder``, ``embed_text`` and a dynamic
@@ -468,6 +579,21 @@ def export_cuda_batching(  # noqa: C901
     sequence_layout = kv_layout == "sequence"
     if sequence_layout and max_kv_seqs <= 0:
         raise ValueError("the sequence layout needs max_kv_seqs > 0")
+    if paged_kv and not sequence_layout:
+        raise ValueError("paged_kv requires kv_layout='sequence'")
+    if kv_rollback_margin is not None and not paged_kv:
+        raise ValueError("kv_rollback_margin requires paged_kv=True")
+    if paged_kv and dflash_draft is not None:
+        raise ValueError("paged_kv does not support a DFlash draft yet")
+    if paged_kv and vision_model is not None:
+        raise ValueError("paged_kv with vision methods is not validated yet")
+    if kv_rollback_margin is not None and not (
+        0 <= kv_rollback_margin <= config.max_seq_len
+    ):
+        raise ValueError(
+            f"kv_rollback_margin must be in [0, max_seq_len={config.max_seq_len}], "
+            f"got {kv_rollback_margin}"
+        )
     has_vision = vision_model is not None and pos_embed_table is not None
     if (vision_model is None) != (pos_embed_table is None):
         raise ValueError("vision_model and pos_embed_table must be given together")
@@ -519,11 +645,14 @@ def export_cuda_batching(  # noqa: C901
         inductor_config.cpp_cache_precompile_headers = False
 
     single_manifest = enable_offgraph_kv_cache(model, max_step_tokens)
-    manifest = (
-        batched_sequence_manifest(single_manifest, max_kv_seqs)
-        if sequence_layout
-        else cell_manifest(single_manifest, max_cells)
-    )
+    if paged_kv:
+        manifest = paged_manifest(
+            single_manifest, max_kv_seqs, rollback_margin=kv_rollback_margin
+        )
+    elif sequence_layout:
+        manifest = batched_sequence_manifest(single_manifest, max_kv_seqs)
+    else:
+        manifest = cell_manifest(single_manifest, max_cells)
     if dflash_draft is not None:
         # Deferred checkpoints still need scalar/RoPE buffers, after KV removal.
         materialize_runtime_buffers(model, dtype=torch.bfloat16)
@@ -681,6 +810,8 @@ def export_cuda_batching(  # noqa: C901
     constant_methods["use_sampling"] = False
     if sequence_layout:
         constant_methods[MAX_KV_SEQS_METHOD] = max_kv_seqs
+        if paged_kv:
+            constant_methods.update(paged_kv_constant_methods(manifest))
     else:
         constant_methods[MAX_CELLS_METHOD] = max_cells
     if "draft_forward" in programs:
@@ -1126,6 +1257,48 @@ def _validate_offgraph_prefill(
         )
 
 
+def check_paged_kv_arguments(parser, args) -> None:
+    """Refuses the paged flags outside a CUDA off-graph sequence export, and
+    warns about a rollback margin that wastes ring memory."""
+    if args.paged_kv and not (
+        args.backend == "cuda"
+        and args.use_offgraph_kv_cache
+        and args.kv_layout == "sequence"
+    ):
+        parser.error(
+            "--paged-kv requires --backend cuda --use-offgraph-kv-cache "
+            "--kv-layout sequence."
+        )
+    if args.kv_rollback_margin is not None and (
+        not args.paged_kv or args.kv_rollback_margin < 0
+    ):
+        parser.error("--kv-rollback-margin needs --paged-kv and a value >= 0.")
+    if args.paged_kv and args.mmproj:
+        parser.error("--paged-kv with --mmproj is not validated yet.")
+    if args.kv_rollback_margin is not None:
+        margin = args.kv_rollback_margin
+        if margin > args.max_seq_len:
+            parser.error(
+                f"--kv-rollback-margin {margin} exceeds --max-seq-len "
+                f"{args.max_seq_len}."
+            )
+        if margin % 64:
+            warnings.warn(
+                f"--kv-rollback-margin {margin} is kept in whole 64-token pages: "
+                f"the ring pool keeps {-(-margin // 64) * 64} margin positions "
+                "per sequence.",
+                stacklevel=3,
+            )
+        if margin >= args.max_step_tokens:
+            warnings.warn(
+                f"--kv-rollback-margin {margin} is at least --max-step-tokens "
+                f"({args.max_step_tokens}): each ring sequence then keeps about "
+                "as many positions as the column layout, so paging the ring "
+                "saves little memory.",
+                stacklevel=3,
+            )
+
+
 def main() -> None:
     from executorch.examples.models.muse_glimmer.loaders.quantize_and_save import (
         RECIPE_NAMES,
@@ -1196,9 +1369,10 @@ def main() -> None:
         action="store_true",
         help="Allocate the KV cache at runtime and export the batching runtime's "
         "contract: MLX's selected-logits decoder, or CUDA's "
-        "forward_{N} + forward_others over a cell-layout cache (plus the vision "
-        "methods with --mmproj). Without it CUDA "
-        "exports its in-graph prefill and decode methods.",
+        "forward_{N} + forward_others over the KV layout --kv-layout picks "
+        "(cell, sequence, or paged with --paged-kv; plus the vision methods "
+        "with --mmproj). Without it CUDA exports its in-graph prefill and "
+        "decode methods.",
     )
     parser.add_argument(
         "--forward-sizes",
@@ -1279,6 +1453,7 @@ def main() -> None:
         parser.error("--max-prefill-chunk is only supported with --backend mlx.")
     if args.use_offgraph_kv_cache and args.turboquant:
         parser.error("--use-offgraph-kv-cache cannot be combined with --turboquant.")
+    check_paged_kv_arguments(parser, args)
     use_native_context = args.backend == "mlx" and args.use_offgraph_kv_cache
     if use_native_context and args.max_seq_len != parser.get_default("max_seq_len"):
         warnings.warn(
@@ -1362,6 +1537,8 @@ def main() -> None:
         max_cells=args.max_cells,
         kv_layout=args.kv_layout,
         max_kv_seqs=args.max_kv_seqs,
+        paged_kv=args.paged_kv,
+        kv_rollback_margin=args.kv_rollback_margin,
     )
 
 

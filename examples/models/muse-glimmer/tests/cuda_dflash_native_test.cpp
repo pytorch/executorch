@@ -523,6 +523,31 @@ void check_packed_greedy_matches_target_only(const std::string& dir) {
   }
 }
 
+// A paged program (here the CUDA batching toy decoder exported with --layout
+// paged) has no draft: --dflash refuses it with NotSupported before loading
+// the target, and the startup error says why without the executor log.
+TEST(CudaDFlashPagedProgram, DFlashRefusesAPagedProgramBeforeLoading) {
+  const char* dir = std::getenv("ET_MUSE_PAGED_TOY_DIR");
+  if (!dir || !*dir) {
+    GTEST_SKIP() << "Set ET_MUSE_PAGED_TOY_DIR to the output of "
+                    "export_toy_decoder.py --layout paged";
+  }
+  rt::runtime_init();
+  llm::MuseGlimmerBackendConfig config;
+  config.backend = "cuda";
+  config.use_dflash = true;
+  config.model_path = std::string(dir) + "/dense/model.pte";
+  config.data_path = std::string(dir) + "/dense/aoti_cuda_blob.ptd";
+  // More sessions than the program holds would fail the target's own checks;
+  // the refusal comes first.
+  config.max_sessions = 64;
+  auto backend = llm::create_muse_glimmer_backend(config);
+  ASSERT_FALSE(backend.ok());
+  EXPECT_EQ(backend.error(), rt::Error::NotSupported);
+  const std::string text = llm::backend_creation_error(config, backend.error());
+  EXPECT_NE(text.find("--paged-kv has no draft"), std::string::npos) << text;
+}
+
 TEST(CudaDFlash2Native, PackedGreedyMatchesTargetOnly) {
   SKIP_WITHOUT_DFLASH2_FIXTURE(dir, kDFlash2Fixture);
   check_packed_greedy_matches_target_only(dir);

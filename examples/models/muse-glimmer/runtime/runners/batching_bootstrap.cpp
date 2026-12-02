@@ -29,7 +29,20 @@ DEFINE_int32(max_sessions, 4, "Maximum logical sessions");
 DEFINE_int64(
     kv_column_compaction_delay_ms,
     500,
-    "CUDA column compaction quiet interval; -1 disables, 0 allows the next idle check");
+    "CUDA quiet interval before idle KV maintenance: batched-sequence column "
+    "compaction, or unmapping a paged cache's idle pages; -1 disables, 0 "
+    "allows the next idle check");
+DEFINE_int32(
+    kv_rollback_margin,
+    -1,
+    "CUDA paged programs without DFlash (not MLX): ring positions a "
+    "sliding-window sequence keeps below its window when a step ends, so a "
+    "rewind or prefix clone up to this far behind the length the step ended "
+    "at succeeds unless an earlier step already released them (a rewind does "
+    "not pull that boundary back, except one to 0; a clone inherits it); "
+    "further back is a safe cache miss. -1 uses the margin the program was "
+    "exported with (--kv-rollback-margin, default 64). The program's ring "
+    "pool must hold it");
 DEFINE_int32(
     max_session_tokens,
     0,
@@ -75,6 +88,8 @@ create_muse_glimmer_batching_runtime() {
     throw std::invalid_argument(
         "--kv_column_compaction_delay_ms must be -1 or nonnegative");
   }
+  const std::optional<int> kv_rollback_margin =
+      kv_rollback_margin_from_flag(FLAGS_kv_rollback_margin);
   const bool every_prompt_end = FLAGS_prefix_checkpoint_prompt_end == "every";
   if (!every_prompt_end && FLAGS_prefix_checkpoint_prompt_end != "initial") {
     throw std::invalid_argument(
@@ -145,11 +160,11 @@ create_muse_glimmer_batching_runtime() {
       ? std::nullopt
       : std::make_optional(
             std::chrono::milliseconds{FLAGS_kv_column_compaction_delay_ms});
+  backend.kv_rollback_margin = kv_rollback_margin;
   auto created = create_muse_glimmer_backend(backend);
-  if (!created.ok())
-    throw std::runtime_error(
-        "could not create batching Muse Glimmer executor: error " +
-        std::to_string(static_cast<int>(created.error())));
+  if (!created.ok()) {
+    throw std::runtime_error(backend_creation_error(backend, created.error()));
+  }
   result->backend = std::move(*created);
   const size_t width = result->backend.executor->preferred_batch_tokens();
   // A width-one artifact still works: the core physically splits the batch.

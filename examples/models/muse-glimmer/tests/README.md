@@ -76,6 +76,9 @@ one close and idle compaction moves the survivor's columns in both caches. At
 3, 7 and 15 proposals, each session must still match target-only greedy
 decoding, and proposal counts and accepted prefixes must match a run whose
 caches never resize; for the original DFlash every target and draft logit
-must match that run bit for bit. A CUDA numerical test compares the
+must match that run bit for bit. With `ET_MUSE_PAGED_TOY_DIR` set to the CUDA
+batching toy decoder exported with `--layout paged`, the suite also checks that
+`--dflash` refuses a paged program before loading it. A CUDA numerical test
+compares the
 lowered draft's tiled top-k IDs and all conditional scores with eager execution
 across one to four sessions.

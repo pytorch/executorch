@@ -30,6 +30,8 @@ from executorch.examples.models.muse_glimmer.export.export_solo import (
     export_cuda_batching,
     load_prequantized_model,
     MAX_CELLS_METHOD,
+    paged_kv_constant_methods,
+    paged_manifest,
     step_forward,
 )
 from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
@@ -174,6 +176,281 @@ class BatchingStepForwardTest(unittest.TestCase):
         self.assertEqual(manifest["max_write"], 8)
         self.assertEqual(len(manifest["layers"]), TINY_CONFIG.n_layers)
 
+    def test_paged_manifest_states_the_contract_geometry(self) -> None:
+        from executorch.backends.cuda.passes.lower_offgraph_kv import (
+            parse_offgraph_kv_manifest,
+        )
+
+        model = build_random_tiny_model()
+        single = enable_offgraph_kv_cache(model, 8)
+        text = paged_manifest(single, 4)
+        manifest = json.loads(text)
+        windows = {
+            layer.self_attn.window_size
+            for layer in model.layers
+            if layer.self_attn.is_sliding
+        }
+        (window,) = windows
+        pg = -(-TINY_CONFIG.max_seq_len // 64)
+        pr = -(-(window + 8 - 1) // 64) + 1
+        self.assertEqual(manifest["layout"], "paged")
+        self.assertEqual(manifest["max_seqs"], 4)
+        self.assertEqual(manifest["max_segments"], 8)
+        self.assertEqual(manifest["page_size"], 64)
+        self.assertEqual(manifest["page_table_cols_global"], pg)
+        self.assertEqual(manifest["page_table_cols_ring"], pr)
+        self.assertEqual(manifest["max_pages_global"], 4 * pg + 1)
+        # The default rollback margin is one page: Pr + 1 ring pages each.
+        self.assertEqual(manifest["rollback_margin"], 64)
+        self.assertEqual(manifest["max_pages_ring"], 4 * (pr + 1) + 1)
+        self.assertEqual(manifest["ring_window"], window)
+        # The lowering accepts exactly what the export states.
+        parsed = parse_offgraph_kv_manifest(text.encode())
+        for key in ("page_table_cols_global", "max_pages_ring"):
+            self.assertEqual(parsed[key], manifest[key])
+        self.assertEqual(
+            paged_kv_constant_methods(text),
+            {
+                "get_offgraph_kv_page_size": 64,
+                "get_offgraph_kv_page_table_cols_global": pg,
+                "get_offgraph_kv_page_table_cols_ring": pr,
+                "get_offgraph_kv_max_pages_global": 4 * pg + 1,
+                "get_offgraph_kv_max_pages_ring": 4 * (pr + 1) + 1,
+                "get_offgraph_kv_ring_window": window,
+                "get_offgraph_kv_rollback_margin": 64,
+            },
+        )
+        # A wider margin is stated and sizes the ring pool for it.
+        wide = json.loads(paged_manifest(single, 4, rollback_margin=130))
+        self.assertEqual(wide["rollback_margin"], 130)
+        self.assertEqual(wide["max_pages_ring"], 4 * (pr + 3) + 1)
+        parse_offgraph_kv_manifest(json.dumps(wide).encode())
+
+    def test_paged_flags_are_validated_before_loading(self) -> None:
+        import sys
+        import warnings
+        from unittest.mock import patch
+
+        from executorch.examples.models.muse_glimmer.export import (
+            export_dflash,
+            export_solo,
+        )
+
+        class Loaded(Exception):
+            pass
+
+        def run(main, argv):
+            with patch.object(sys, "argv", ["export", *argv]), patch.object(
+                export_solo, "load_prequantized_model", side_effect=Loaded
+            ), patch.object(export_solo, "load_and_quantize", side_effect=Loaded):
+                main()
+
+        paged = [
+            "--prequantized",
+            "ckpt",
+            "--output-dir",
+            "out",
+            "--use-offgraph-kv-cache",
+            "--kv-layout",
+            "sequence",
+            "--paged-kv",
+        ]
+        # Refused by the parser, before any checkpoint is read.
+        for argv in (
+            ["--prequantized", "ckpt", "--output-dir", "out", "--paged-kv"],
+            [*paged[:4], "--kv-rollback-margin", "64"],
+            [*paged, "--kv-rollback-margin", "-1"],
+            [*paged, "--kv-rollback-margin", "131073"],
+            [*paged, "--mmproj", "mmproj.gguf"],
+        ):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit):
+                run(export_solo.main, argv)
+        # Accepted: the checkpoint loads next. A margin off the page grid or
+        # past the widest step only warns.
+        with self.assertRaises(Loaded):
+            run(export_solo.main, [*paged, "--kv-rollback-margin", "128"])
+        for margin, warning in (("100", "whole 64-token pages"), ("4096", "column")):
+            with self.subTest(margin=margin), warnings.catch_warnings(
+                record=True
+            ) as caught:
+                warnings.simplefilter("always")
+                with self.assertRaises(Loaded):
+                    run(export_solo.main, [*paged, "--kv-rollback-margin", margin])
+            self.assertTrue(
+                any(warning in str(w.message) for w in caught),
+                [str(w.message) for w in caught],
+            )
+        # A DFlash export does not take the paged flags (nor list them).
+        for flag in (["--paged-kv"], ["--kv-rollback-margin", "64"]):
+            with self.subTest(flag=flag), self.assertRaises(SystemExit):
+                run(
+                    export_dflash.main,
+                    [
+                        "--target-gguf",
+                        "t.gguf",
+                        "--draft-gguf",
+                        "d.gguf",
+                        "--output-dir",
+                        "out",
+                        *flag,
+                    ],
+                )
+
+    def test_paged_kv_refuses_a_dflash_draft_vision_and_bad_margins(self) -> None:
+        model = build_random_tiny_model()
+        common = {
+            "max_step_tokens": 16,
+            "max_cells": 128,
+            "forward_sizes": (1, 2, 4, 8),
+            "kv_layout": "sequence",
+            "paged_kv": True,
+        }
+        with self.assertRaisesRegex(ValueError, "DFlash draft"):
+            export_cuda_batching(
+                model, TINY_CONFIG, ".", dflash_draft=object(), **common
+            )
+        with self.assertRaisesRegex(ValueError, "vision"):
+            export_cuda_batching(
+                model,
+                TINY_CONFIG,
+                ".",
+                vision_model=object(),
+                pos_embed_table=object(),
+                **common,
+            )
+        for margin in (-1, TINY_CONFIG.max_seq_len + 1):
+            with self.subTest(margin=margin), self.assertRaisesRegex(
+                ValueError, "kv_rollback_margin"
+            ):
+                export_cuda_batching(
+                    model, TINY_CONFIG, ".", kv_rollback_margin=margin, **common
+                )
+
+    def test_rollback_margin_requires_paged_kv(self) -> None:
+        # As main() refuses --kv-rollback-margin without --paged-kv.
+        model = build_random_tiny_model()
+        with self.assertRaisesRegex(ValueError, "requires paged_kv"):
+            export_cuda_batching(
+                model,
+                TINY_CONFIG,
+                ".",
+                max_step_tokens=16,
+                max_cells=128,
+                forward_sizes=(1, 2, 4, 8),
+                kv_layout="sequence",
+                kv_rollback_margin=64,
+            )
+        from executorch.examples.models.muse_glimmer.export.export_solo import (
+            export_and_lower,
+        )
+
+        with self.assertRaisesRegex(ValueError, "CUDA off-graph KV cache"):
+            export_and_lower(
+                model, TINY_CONFIG, ".", backend="cuda", kv_rollback_margin=64
+            )
+
+    def test_paged_kv_requires_the_sequence_layout(self) -> None:
+        model = build_random_tiny_model()
+        with self.assertRaisesRegex(ValueError, "paged_kv requires"):
+            export_cuda_batching(
+                model,
+                TINY_CONFIG,
+                ".",
+                max_step_tokens=16,
+                max_cells=128,
+                forward_sizes=(1, 2, 4, 8),
+                kv_layout="cell",
+                paged_kv=True,
+            )
+
+    def test_paged_export_declares_the_paged_lowering(self) -> None:
+        from unittest.mock import patch
+
+        from executorch.backends.cuda.passes.lower_offgraph_kv import (
+            OFFGRAPH_KV_COMPILE_SPEC,
+        )
+
+        class Captured(Exception):
+            pass
+
+        captured = {}
+
+        def capture(programs, **kwargs):
+            captured.update(kwargs)
+            raise Captured
+
+        model = build_random_tiny_model()
+        with (
+            tempfile.TemporaryDirectory() as out,
+            patch("executorch.exir.to_edge_transform_and_lower", side_effect=capture),
+            self.assertRaises(Captured),
+        ):
+            export_cuda_batching(
+                model,
+                TINY_CONFIG,
+                out,
+                max_step_tokens=16,
+                max_cells=128,
+                forward_sizes=(1, 2, 4, 8),
+                device_sampling=False,
+                kv_layout="sequence",
+                max_kv_seqs=4,
+                paged_kv=True,
+            )
+        specs = {
+            spec.key: spec.value
+            for spec in captured["partitioner"]["forward_1"][
+                0
+            ].delegation_spec.compile_specs
+        }
+        manifest = json.loads(specs[OFFGRAPH_KV_COMPILE_SPEC])
+        self.assertEqual(manifest["layout"], "paged")
+        constants = captured["constant_methods"]
+        self.assertEqual(constants["get_offgraph_kv_max_seqs"], 4)
+        self.assertEqual(constants["get_offgraph_kv_page_size"], 64)
+        self.assertEqual(
+            constants["get_offgraph_kv_max_pages_global"], manifest["max_pages_global"]
+        )
+
+    def test_sequence_export_publishes_only_its_layout_constants(self) -> None:
+        from unittest.mock import patch
+
+        class Captured(Exception):
+            pass
+
+        captured = {}
+
+        def capture(programs, **kwargs):
+            captured.update(kwargs)
+            raise Captured
+
+        for paged_kv in (False, True):
+            captured.clear()
+            with (
+                tempfile.TemporaryDirectory() as out,
+                patch(
+                    "executorch.exir.to_edge_transform_and_lower",
+                    side_effect=capture,
+                ),
+                self.assertRaises(Captured),
+            ):
+                export_cuda_batching(
+                    build_random_tiny_model(),
+                    TINY_CONFIG,
+                    out,
+                    max_step_tokens=16,
+                    max_cells=128,
+                    forward_sizes=(1, 2, 4, 8),
+                    device_sampling=False,
+                    kv_layout="sequence",
+                    max_kv_seqs=4,
+                    paged_kv=paged_kv,
+                )
+            constants = captured["constant_methods"]
+            self.assertEqual(constants["get_offgraph_kv_max_seqs"], 4, paged_kv)
+            self.assertNotIn(MAX_CELLS_METHOD, constants, paged_kv)
+            self.assertEqual("get_offgraph_kv_page_size" in constants, paged_kv)
+
     def test_cuda_batching_rejects_vision_fp32_mm(self) -> None:
         from executorch.examples.models.muse_glimmer.export.export_solo import (
             export_and_lower,
@@ -289,6 +566,45 @@ class BatchingExportTest(unittest.TestCase):
                 loaded.load_method("get_vision_hidden_size").execute([])[0],
                 TINY_CONFIG.dim,
             )
+
+    def test_exports_forward_methods_over_a_paged_cache(self) -> None:
+        from executorch.backends.cuda.passes.lower_offgraph_kv import (
+            OFFGRAPH_KV_COMPILE_SPEC,
+        )
+        from executorch.exir.lowered_backend_module import get_lowered_submodules
+
+        with (
+            tempfile.TemporaryDirectory() as ckpt_dir,
+            tempfile.TemporaryDirectory() as out_dir,
+        ):
+            save_checkpoint(ckpt_dir)
+            model, config = load_prequantized_model(
+                ckpt_dir, max_seq_len=TINY_CONFIG.max_seq_len
+            )
+            program = export_cuda_batching(
+                model,
+                config,
+                out_dir,
+                max_step_tokens=self.MAX_STEP,
+                forward_sizes=self.FORWARD_SIZES,
+                max_cells=self.MAX_CELLS,
+                kv_layout="sequence",
+                max_kv_seqs=4,
+                paged_kv=True,
+            )
+            self.assertTrue(os.path.exists(os.path.join(out_dir, "model.pte")))
+            forwards = {f"forward_{n}" for n in self.FORWARD_SIZES} | {"forward_others"}
+            self.assertLessEqual(forwards, set(program.methods))
+            for name in sorted(forwards):
+                lowered = get_lowered_submodules(
+                    program.exported_program(name).graph_module
+                )
+                self.assertEqual(len(lowered), 1, name)
+                specs = {spec.key: spec.value for spec in lowered[0][1].compile_specs}
+                manifest = json.loads(specs[OFFGRAPH_KV_COMPILE_SPEC])
+                self.assertEqual(manifest["layout"], "paged", name)
+                self.assertEqual(manifest["max_seqs"], 4, name)
+                self.assertEqual(manifest["page_size"], 64, name)
 
     def test_exports_forward_methods_over_a_cell_cache(self) -> None:
         from executorch.backends.cuda.passes.lower_offgraph_kv import (

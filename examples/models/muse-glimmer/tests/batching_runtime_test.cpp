@@ -5,6 +5,7 @@
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
  */
+#include <executorch/examples/models/muse-glimmer/runtime/backend_factory.h>
 #include <executorch/examples/models/muse-glimmer/runtime/embedding_materializer.h>
 #include <executorch/examples/models/muse-glimmer/vision/preprocess.h>
 #include <executorch/extension/llm/batching/decode_first_scheduler.h>
@@ -21,6 +22,7 @@
 #include <filesystem>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 namespace llm = executorch::extension::llm;
@@ -702,10 +704,80 @@ void unsafe_inputs() {
         "invalid decoded dimensions reached preprocessing");
   }
 }
+
+// --kv_rollback_margin as the backend config takes it.
+void rollback_margin_flag() {
+  require(
+      llm::kv_rollback_margin_from_flag(-1) == std::nullopt,
+      "-1 must use the program's margin");
+  require(
+      llm::kv_rollback_margin_from_flag(0) == std::optional<int>(0),
+      "0 must keep no margin");
+  require(
+      llm::kv_rollback_margin_from_flag(4096) == std::optional<int>(4096),
+      "a margin must pass through");
+  for (const int64_t flag :
+       {int64_t{-2}, int64_t{std::numeric_limits<int>::max()} + 1}) {
+    bool refused = false;
+    try {
+      (void)llm::kv_rollback_margin_from_flag(flag);
+    } catch (const std::invalid_argument&) {
+      refused = true;
+    }
+    require(refused, "an invalid --kv_rollback_margin was accepted");
+  }
+}
+// The startup error carries its hints in the text (no executor log needed).
+void startup_error_text() {
+  const auto contains = [](const std::string& text, const char* part) {
+    return text.find(part) != std::string::npos;
+  };
+  llm::MuseGlimmerBackendConfig config;
+  config.backend = "cuda";
+  config.use_dflash = true;
+  for (const Error error : {Error::NotSupported, Error::InvalidProgram}) {
+    const std::string text = llm::backend_creation_error(config, error);
+    require(
+        contains(
+            text, "--dflash needs a program exported by export_dflash.py") &&
+            contains(text, "--paged-kv has no draft") &&
+            contains(text, executorch::runtime::to_string(error)) &&
+            contains(
+                text,
+                ("(error " + std::to_string(static_cast<int>(error)) + ")")
+                    .c_str()),
+        "a failed --dflash startup must say which programs --dflash serves");
+  }
+  require(
+      !contains(
+          llm::backend_creation_error(config, Error::MemoryAllocationFailed),
+          "--dflash"),
+      "an unrelated --dflash failure must not blame the program");
+  config.use_dflash = false;
+  require(
+      !contains(
+          llm::backend_creation_error(config, Error::InvalidProgram),
+          "--dflash"),
+      "a failure without --dflash must not mention it");
+  config.kv_rollback_margin = 64;
+  require(
+      contains(
+          llm::backend_creation_error(config, Error::InvalidArgument),
+          "If --kv_rollback_margin is the cause"),
+      "a refused margin must say what a margin is refused for");
+  config.use_dflash = true;
+  require(
+      contains(
+          llm::backend_creation_error(config, Error::InvalidArgument),
+          "applies only to CUDA paged programs without DFlash"),
+      "a margin with --dflash must say that it does not apply");
+}
 } // namespace
 
 int main() {
   try {
+    rollback_margin_flag();
+    startup_error_text();
     materialization();
     preparation();
     mixed_identity();
