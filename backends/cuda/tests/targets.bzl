@@ -18,6 +18,45 @@ def define_common_targets(is_fbcode = False):
     )
 
     python_unittest_remote_gpu(
+        name = "test_topk_order",
+        srcs = ["test_topk_order.py"],
+        keep_gpu_sections = True,
+        package_style = "inplace",
+        remote_execution = re_test_utils.remote_execution(
+            platform = "gpu-remote-execution",
+            subplatform = "A100",
+        ),
+        deps = [
+            "//caffe2:torch",
+            "//executorch/backends/cuda:triton_kernels",
+        ],
+    )
+
+    python_unittest_remote_gpu(
+        name = "test_topk",
+        srcs = ["test_topk.py"],
+        labels = ["extended"],
+        env = {
+            "EXECUTORCH_EXECUTOR_RUNNER": "$(location //executorch/examples/portable/executor_runner:cuda_executor_runner)",
+        },
+        keep_gpu_sections = True,
+        package_style = "inplace",
+        remote_execution = re_test_utils.remote_execution(
+            platform = "gpu-remote-execution",
+            subplatform = "A100",
+        ),
+        deps = [
+            "//caffe2:torch",
+            "//executorch/backends/cuda:cuda_backend",
+            "//executorch/backends/cuda:cuda_partitioner",
+            "//executorch/backends/cuda:triton_kernels",
+            "//executorch/exir:lib",
+            "//executorch/exir/passes:lib",
+            "fbsource//third-party/pypi/numpy:numpy",
+        ],
+    )
+
+    python_unittest_remote_gpu(
         name = "test_cuda_export",
         srcs = [
             "test_cuda_export.py",
@@ -36,7 +75,12 @@ def define_common_targets(is_fbcode = False):
             "//executorch/exir/backend:compile_spec_schema",
             "//executorch/examples/models/toy_model:toy_model",
             "//executorch/export:export_utils",
+            "//executorch/runtime:runtime",
+            "fbsource//third-party/pypi/numpy:numpy",
         ],
+        env = {
+            "RUN_CUDA_PROGRAM": "$(location //executorch/extension/pybindings/test:run_cuda_program)",
+        },
         keep_gpu_sections = True,
         remote_execution = re_test_utils.remote_execution(
             platform = "gpu-remote-execution",
@@ -550,6 +594,7 @@ def define_common_targets(is_fbcode = False):
             "//executorch/exir:lib",
             "//executorch/exir/backend:compile_spec_schema",
             "//executorch/exir/dialects:lib",
+            "//executorch/examples/models/muse-glimmer/model:dflash_model",
             # The oracle is the neutral op itself, not a reference rebuilt here.
             "//executorch/extension/llm/cache:cache",
         ],

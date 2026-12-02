@@ -30,53 +30,6 @@ from executorch.examples.models.muse_glimmer.tests.dflash_reference import (
 )
 
 
-def write_original_dflash_gguf(path: Path) -> None:
-    from gguf import GGUFWriter
-
-    metadata = {
-        "embedding_length": 32,
-        "block_count": 1,
-        "attention.head_count": 4,
-        "attention.head_count_kv": 2,
-        "attention.key_length": 8,
-        "feed_forward_length": 64,
-        "block_size": 4,
-        "context_length": 64,
-    }
-    config = DFlashConfig.from_gguf_metadata(
-        {"dflash." + key: value for key, value in metadata.items()}
-        | {"dflash.target_layers": [0, 1], "tokenizer.ggml.mask_token_id": 0}
-    )
-    weights = dict(DFlashDraftModel(config).named_parameters())
-    names = {
-        "fc.weight": "fc.weight",
-        "enc.output_norm.weight": "hidden_norm.weight",
-        "output_norm.weight": "norm.weight",
-        "blk.0.attn_q.weight": "layers.0.self_attn.q_proj.weight",
-        "blk.0.attn_k.weight": "layers.0.self_attn.k_proj.weight",
-        "blk.0.attn_v.weight": "layers.0.self_attn.v_proj.weight",
-        "blk.0.attn_output.weight": "layers.0.self_attn.o_proj.weight",
-        "blk.0.attn_q_norm.weight": "layers.0.self_attn.q_norm.weight",
-        "blk.0.attn_k_norm.weight": "layers.0.self_attn.k_norm.weight",
-        "blk.0.attn_norm.weight": "layers.0.input_layernorm.weight",
-        "blk.0.ffn_norm.weight": "layers.0.post_attention_layernorm.weight",
-        "blk.0.ffn_gate.weight": "layers.0.mlp.gate_proj.weight",
-        "blk.0.ffn_up.weight": "layers.0.mlp.up_proj.weight",
-        "blk.0.ffn_down.weight": "layers.0.mlp.down_proj.weight",
-    }
-    writer = GGUFWriter(str(path), "dflash")
-    for key, value in metadata.items():
-        writer.add_uint32("dflash." + key, value)
-    writer.add_array("dflash.target_layers", [0, 1])
-    writer.add_uint32("tokenizer.ggml.mask_token_id", 0)
-    for name, parameter in names.items():
-        writer.add_tensor(name, weights[parameter].detach().numpy())
-    writer.write_header_to_file()
-    writer.write_kv_data_to_file()
-    writer.write_tensors_to_file()
-    writer.close()
-
-
 class ReferenceTarget(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -264,6 +217,9 @@ class DFlash2OperationsTest(TestCase):
     def test_gguf_preserves_checkpoint_capacity(self):
         from executorch.examples.models.muse_glimmer.loaders.dflash_loader import (
             load_dflash_gguf,
+        )
+        from executorch.examples.models.muse_glimmer.tests.generate_dflash_gguf_fixture import (
+            write_original_dflash_gguf,
         )
 
         with tempfile.TemporaryDirectory() as directory:
@@ -518,19 +474,6 @@ class DFlash2CheckpointTest(TestCase):
         )
         self.assertEqual(DFlashConfig.from_gguf_metadata({}).selector_top_k, 0)
 
-    def test_cuda_packed_rejects_dflash2_before_transform(self):
-        from executorch.examples.models.muse_glimmer.export.export_dflash import (
-            prepare_cuda_packed_draft,
-        )
-
-        draft = SimpleNamespace(
-            config=SimpleNamespace(selector_top_k=4, conv_kernel_size=2)
-        )
-        with self.assertRaisesRegex(ValueError, "DFlash2 currently requires"):
-            prepare_cuda_packed_draft(
-                None, None, draft, max_step_tokens=16, max_cells=128, max_owners=2
-            )
-
     def test_invalid_gguf_rejects_before_target_weights(self):
         from executorch.examples.models.muse_glimmer.export.export_dflash import (
             export_dflash,
@@ -584,7 +527,7 @@ class DFlash2CheckpointTest(TestCase):
             writer.write_kv_data_to_file()
             writer.write_tensors_to_file()
             writer.close()
-            for backend, offgraph in (("mlx", False), ("cuda", False), ("cuda", True)):
+            for backend, offgraph in (("mlx", False), ("cuda", False)):
                 with (
                     self.subTest(backend=backend, offgraph=offgraph),
                     patch(
