@@ -101,6 +101,92 @@ that shortlist. Re-export earlier CUDA DFlash2 artifacts to use this ordering.
 If the selected DFlash2 score row contains a NaN or infinity, both backends
 fail the requests in that execution batch. Other sessions can continue.
 
+### PairTree DFlash2 on CUDA
+
+Serial DFlash2 verifies one chain of N proposals per session. PairTree DFlash2
+verifies a bounded tree per greedy session instead: from the same DFlash2
+draft call, it keeps the B most likely proposal prefixes, at most N deep, and
+the target checks every node in one forward with each node attending only its
+own ancestors. The session commits the longest prefix the target's own greedy
+tokens follow, plus the target's next token, so the output is the target's
+greedy continuation, as with Serial DFlash2. The tree follows the PairTree
+reference builder (`dflash2_pairwise_k16`): prefixes are ranked by the retained
+unary candidate mass plus the selector's pairwise log-softmax.
+
+Export with `--dflash2-pairtree` to use it. The program then has a second
+draft method, `draft_forward_pairtree`, which returns what `draft_forward`
+returns plus what PairTree reads: the candidates' unary logits and the
+full-vocabulary logsumexp. `draft_forward` itself is the same program as
+without the flag, and both methods share the draft's weights, which the
+`.ptd` stores once. A round's trees must fit one static target forward,
+capped at 256 rows: for every session of a full round to get B nodes, add a
+forward size of at least `--max-draft-owners` x (B + 1) tokens. A static
+forward returns FP32 logits for every row (256 x the 202,048-token vocabulary
+x 4 bytes is about 200 MB) and each added size captures its own CUDA graph, so
+add only the sizes you need:
+
+```sh
+python -m executorch.examples.models.muse_glimmer.export.export_dflash \
+  --backend cuda --use-offgraph-kv-cache --activation-dtype bfloat16 \
+  --target-gguf /path/to/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf \
+  --draft-gguf /path/to/Muse-Glimmer-30B-DFlash2-Q4_K_M.gguf \
+  --forward-sizes 1,2,4,8,16,32,64 --dflash2-pairtree \
+  --output-dir /path/to/muse-dflash2-pairtree
+```
+
+A worker started with `--dflash` on such a program runs PairTree DFlash2 with
+a default budget per session and round: B = 31 when it decodes one sequence
+at a time (`--max_decode_sequences 1` or `--max_sessions 1`) and B = 15
+otherwise. A CUDA round holds at most four sessions (`--max-draft-owners`),
+and four trees of 15 nodes verify the 64 rows Serial DFlash2 with 15
+proposals does; wider verifies, such as 128 rows at B = 31, cost much more per
+row on the 30B export. The default never exceeds the widest static forward.
+`--dflash_tree_budget B` (the Python launcher: `--dflash-tree-budget B`) sets
+the budget instead, and 0 runs Serial DFlash2; startup fails when B + 1
+exceeds the widest static target forward, the program lacks
+`draft_forward_pairtree`, or the target uses the sequence KV layout. Rounds
+with several sessions share that forward: each session's tree gets at most
+`widest / sessions - 1` nodes. `--dflash-n-draft` still sets the depth. The
+worker prints the mode, the budget and why to stderr once at startup, and a
+refusal's reason with its error; `CudaDFlashStats::tree_budget` reports the
+budget too (0 for Serial DFlash2).
+
+To keep Serial DFlash2 on a `--dflash2-pairtree` program, pass
+`--dflash_serial_only` (launcher: `--dflash-serial-only`) or a zero tree
+budget; the launcher leaves the budget unset unless given. Either way the
+worker never loads `draft_forward_pairtree` and runs the same methods, rounds
+and KV-cache steps as on the program exported without the flag. Its tokens
+are bit-identical to that program's when both were exported with the same
+kernel picks, since the export times kernel variants on the device (see
+`tests/README.md`). `--dflash_serial_only` refuses a nonzero tree budget. A
+program without `draft_forward_pairtree` always runs Serial DFlash2, and only
+an explicit nonzero budget makes it fail.
+
+Sampled sessions (temperature > 0) share the round: a round with a greedy
+session drafts every session with one `draft_forward_pairtree` call and
+verifies them in one target forward. A sampled session's tree is the chain
+Serial DFlash2 would verify, with its full `proposals + 1` rows, picked from
+the same candidate ids and scores, accepted by Serial DFlash2's rule with the
+same positional draws, and committed as that chain. Its tokens are therefore
+Serial DFlash2's whenever its logits are, and its output distribution is
+Serial DFlash2's either way. Owners keep Serial DFlash2's row order, so with
+full trees every owner's rows and the forward's width are Serial DFlash2's:
+that needs B equal to the proposals N (the default B = 15 with N = 15, the
+export's default or `--dflash-n-draft 15`) and a widest static forward of at
+least the round's owners x (N + 1). The logits stay bit-identical while the
+caches' layouts do too; a shorter tree changes the rows, and a greedy session
+that commits a different path places later steps in other cells, either of
+which can change them by rounding. Greedy sessions share the rows the chains
+leave, each getting a root and at least one node, or the round closes. A round
+of sampled sessions only runs Serial DFlash2 with `draft_forward`. If the tree
+builder refuses one greedy session's candidate table (a non-finite value, for
+example), that whole round runs Serial DFlash2, which reports a non-finite
+selected row as it always does. `CudaDFlashStats` counts greedy tree cycles
+(`tree_cycles`) and greedy cycles that fell back (`tree_fallback_cycles`,
+every greedy session of such a round); sampled sessions count in neither; for
+a tree, `proposed` counts its nodes and a bonus is an accepted path that ends
+at a leaf.
+
 ## Build
 
 On Apple Silicon, run the Make target from the ExecuTorch checkout:
@@ -422,6 +508,9 @@ and `--max-draft-owners`), then add `--dflash` to the serve command above. The
 CUDA verifier accepts 2 to D - 1 proposals for a trained block of size D.
 Original DFlash can run static decode drafts in CUDA graphs. DFlash2 uses the
 dynamic draft method so the output projection can select the requested prefix.
+A program exported with `--dflash2-pairtree` and wide enough `--forward-sizes`
+runs PairTree DFlash2 unless `--dflash-serial-only` is given; see
+[PairTree DFlash2 on CUDA](#pairtree-dflash2-on-cuda).
 
 ATEM tool intent must start a line outside Markdown code or immediately follow a
 tool recipient header. User-directed examples and quoted markers remain content.

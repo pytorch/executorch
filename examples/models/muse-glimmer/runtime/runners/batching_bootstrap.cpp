@@ -9,6 +9,7 @@
 #include <executorch/extension/llm/batching/decode_first_scheduler.h>
 #include <pytorch/tokenizers/hf_tokenizer.h>
 #include <algorithm>
+#include <cstdio>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -17,6 +18,18 @@
 DEFINE_string(pte, "", "Muse Glimmer off-graph program");
 DEFINE_bool(dflash, false, "Enable DFlash with an off-graph DFlash program");
 DEFINE_int32(dflash_n_draft, 0, "DFlash proposals; zero uses exported maximum");
+DEFINE_int32(
+    dflash_tree_budget,
+    -1,
+    "PairTree DFlash2 (CUDA, greedy sessions) nodes per session and round; "
+    "zero runs Serial DFlash2. Negative (default): PairTree DFlash2 at the "
+    "backend's default budget on a --dflash2-pairtree program, otherwise "
+    "Serial DFlash2");
+DEFINE_bool(
+    dflash_serial_only,
+    false,
+    "Run Serial DFlash2 even on a --dflash2-pairtree program; refuses a "
+    "nonzero --dflash_tree_budget");
 DEFINE_string(tokenizer, "", "Matching Hugging Face tokenizer JSON");
 DEFINE_string(data_path, "", "Optional external weights file");
 DEFINE_string(pos_embed_path, "", "Optional vision positional table path");
@@ -133,11 +146,22 @@ create_muse_glimmer_batching_runtime() {
   backend.bos_id = FLAGS_bos_id;
   backend.use_dflash = FLAGS_dflash;
   backend.dflash_n_draft = FLAGS_dflash_n_draft;
-  auto created = create_muse_glimmer_backend(backend);
+  if (FLAGS_dflash_tree_budget >= 0) {
+    backend.dflash_tree_budget = FLAGS_dflash_tree_budget;
+  }
+  backend.dflash_serial_only = FLAGS_dflash_serial_only;
+  // Prefix-cache sessions never decode: count the logical sessions only.
+  backend.max_decode_sequences =
+      std::min(FLAGS_max_decode_sequences, FLAGS_max_sessions);
+  std::string note;
+  auto created = create_muse_glimmer_backend(backend, &note);
   if (!created.ok())
     throw std::runtime_error(
         "could not create batching Muse Glimmer executor: error " +
-        std::to_string(static_cast<int>(created.error())));
+        std::to_string(static_cast<int>(created.error())) +
+        (note.empty() ? "" : ": " + note));
+  if (!note.empty())
+    std::fprintf(stderr, "%s\n", note.c_str());
   result->backend = std::move(*created);
   const size_t width = result->backend.executor->preferred_batch_tokens();
   // A width-one artifact still works: the core physically splits the batch.

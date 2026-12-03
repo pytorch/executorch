@@ -383,6 +383,16 @@ if(MUSE_GLIMMER_BUILD_BATCHING OR MUSE_GLIMMER_BUILD_BATCHING_TESTS)
         ENVIRONMENT
         "MUSE_GLIMMER_PAIRTREE_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/tests/data/pairtree_reference.bin"
     )
+    add_executable(muse_glimmer_dflash_mode_test tests/dflash_mode_test.cpp)
+    target_include_directories(
+      muse_glimmer_dflash_mode_test PRIVATE ${_common_include_directories}
+    )
+    target_link_libraries(
+      muse_glimmer_dflash_mode_test PRIVATE GTest::gtest_main
+    )
+    add_test(NAME muse_glimmer_dflash_mode
+             COMMAND muse_glimmer_dflash_mode_test
+    )
     if(MUSE_GLIMMER_BUILD_BATCHING AND _batching_backend STREQUAL "mlx")
       add_executable(
         muse_glimmer_mlx_dflash_test tests/mlx_dflash_native_test.cpp

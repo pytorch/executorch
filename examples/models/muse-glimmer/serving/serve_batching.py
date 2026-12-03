@@ -44,6 +44,9 @@ _MAX_REQUEST_BYTES = 32 * 1024 * 1024
 _MAX_MESSAGE_BYTES = 1024 * 1024
 _INT32_MAX = (1 << 31) - 1
 _UINT64_MAX = (1 << 64) - 1
+# One PairTree DFlash2 round sends at most this many verify rows to the target
+# (pairtree::kMaxRows in runtime/dflash2_pairtree.h).
+_MAX_TREE_ROWS = 256
 
 
 def _parse_args(argv=None):
@@ -61,6 +64,19 @@ def _parse_args(argv=None):
         type=int,
         default=0,
         help="Draft proposals per round; 0 uses the exported maximum minus one.",
+    )
+    parser.add_argument(
+        "--dflash-tree-budget",
+        type=int,
+        help="PairTree DFlash2 nodes per greedy session and round (CUDA, needs a "
+        "--dflash2-pairtree export); 0 runs Serial DFlash2. Unset: PairTree "
+        "DFlash2 at the backend's default budget on a --dflash2-pairtree export, "
+        "otherwise Serial DFlash2.",
+    )
+    parser.add_argument(
+        "--dflash-serial-only",
+        action="store_true",
+        help="Run Serial DFlash2 even on a --dflash2-pairtree export.",
     )
     parser.add_argument("--model-id", default="muse_glimmer")
     parser.add_argument("--max-context", type=int, required=True)
@@ -137,6 +153,16 @@ def _parse_args(argv=None):
         parser.error("--dflash-n-draft must be nonnegative and below INT32_MAX")
     if args.dflash_n_draft and not args.dflash:
         parser.error("--dflash-n-draft requires --dflash")
+    # The worker checks these too; checking here fails before it starts.
+    budget = args.dflash_tree_budget
+    if budget is not None and not 0 <= budget < _MAX_TREE_ROWS:
+        parser.error(f"--dflash-tree-budget must be in [0, {_MAX_TREE_ROWS - 1}]")
+    if budget and not (args.dflash and args.backend == "cuda"):
+        parser.error("--dflash-tree-budget requires --dflash and --backend cuda")
+    if args.dflash_serial_only and (budget or not args.dflash):
+        parser.error(
+            "--dflash-serial-only requires --dflash and no nonzero --dflash-tree-budget"
+        )
     if not 4 <= args.max_vision_patches <= _INT32_MAX:
         parser.error(f"--max-vision-patches must be between 4 and {_INT32_MAX}")
     if args.max_context <= 1:
@@ -196,6 +222,8 @@ def _worker_command(args):
         ("backend", args.backend),
         ("dflash", str(args.dflash).lower()),
         ("dflash_n_draft", args.dflash_n_draft),
+        ("dflash_tree_budget", args.dflash_tree_budget),
+        ("dflash_serial_only", "true" if args.dflash_serial_only else None),
         ("max_sessions", args.max_sessions),
         ("max_session_tokens", args.max_context),
         ("max_decode_sequences", args.max_decode_sequences),

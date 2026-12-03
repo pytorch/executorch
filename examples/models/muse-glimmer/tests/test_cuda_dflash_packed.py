@@ -20,6 +20,8 @@ import torch
 from executorch.examples.models.muse_glimmer.export import common
 from executorch.examples.models.muse_glimmer.export.export_dflash import (
     cuda_owner_verifier_programs,
+    DFLASH2_PAIRTREE_METHOD,
+    export_dflash,
     prepare_cuda_packed_draft,
 )
 from executorch.examples.models.muse_glimmer.export.export_solo import step_forward
@@ -295,6 +297,136 @@ class PackedDraftMathTest(unittest.TestCase):
                 self.assertEqual(scores.shape, (owners, steps, 4, 4))
             finally:
                 REGISTRY.uninstall(key)
+
+    def test_dflash2_pairtree_export_adds_a_method_with_candidate_logits(self):
+        """--dflash2-pairtree keeps draft_forward and adds draft_forward_pairtree,
+        which also returns [owners, steps, K + 1] unary logits and logsumexp."""
+        target, original = models()
+        config = replace(
+            original.config,
+            conv_kernel_size=2,
+            conv_group_size=8,
+            selector_rank=8,
+            selector_top_k=4,
+        )
+        draft = (
+            DFlashDraftModel(config, max_context_length=64).to(torch.bfloat16).eval()
+        )
+        serial_target, _ = models()
+        programs, _, _ = prepare_cuda_packed_draft(
+            target,
+            target.config,
+            copy.deepcopy(draft),
+            max_step_tokens=16,
+            max_cells=64,
+            max_owners=2,
+            pairtree=True,
+        )
+        serial, _, _ = prepare_cuda_packed_draft(
+            serial_target,
+            serial_target.config,
+            draft,
+            max_step_tokens=16,
+            max_cells=64,
+            max_owners=2,
+        )
+        key = "packed-dflash2-pairtree"
+        inputs = (
+            torch.zeros(2, 4, dtype=torch.long),
+            torch.empty(1, 0, 64, dtype=torch.bfloat16),
+            torch.arange(4).repeat(2),
+            torch.arange(8),
+            torch.arange(3),
+        )
+        self.assertEqual(set(programs), {"draft_forward", DFLASH2_PAIRTREE_METHOD})
+        self.assertEqual(set(serial), {"draft_forward"})
+        self.assertEqual(
+            programs["draft_forward"].graph_module.code,
+            serial["draft_forward"].graph_module.code,
+        )
+        outputs = []
+        for program in (
+            programs[DFLASH2_PAIRTREE_METHOD],
+            programs["draft_forward"],
+            serial["draft_forward"],
+        ):
+            REGISTRY.install(key, PackedOracleCache([0, 0], 4))
+            try:
+                with torch.no_grad(), REGISTRY.active(key):
+                    outputs.append(program.module()(*inputs))
+            finally:
+                REGISTRY.uninstall(key)
+        (ids, scores, extras), regular, (serial_ids, serial_scores) = outputs
+        self.assertEqual(len(regular), 2)
+        torch.testing.assert_close(regular[0], serial_ids, rtol=0, atol=0)
+        torch.testing.assert_close(regular[1], serial_scores, rtol=0, atol=0)
+        torch.testing.assert_close(ids, serial_ids)
+        torch.testing.assert_close(scores, serial_scores)
+        self.assertEqual(extras.shape, (2, 3, 5))
+        self.assertEqual(extras.dtype, torch.float32)
+        # The candidates hold part of the full-vocabulary mass.
+        retained = extras[..., :4].logsumexp(-1) - extras[..., 4]
+        self.assertTrue(bool((retained <= 1e-5).all()))
+        self.assertTrue(bool((retained > -20).all()))
+
+    def test_dflash2_pairtree_export_needs_a_dflash2_draft(self):
+        target, draft = models()
+        # Refused from the draft's config, before any model is loaded.
+        with unittest.mock.patch(
+            "executorch.examples.models.muse_glimmer.loaders.dflash_loader."
+            "read_dflash_gguf_config",
+            return_value=draft.config,
+        ), self.assertRaisesRegex(ValueError, "candidate selector"):
+            export_dflash(
+                "unused",
+                target_gguf="unused.gguf",
+                draft_gguf="unused.gguf",
+                backend="cuda",
+                use_offgraph_kv_cache=True,
+                pairtree=True,
+            )
+        with self.assertRaisesRegex(ValueError, "selector"):
+            MuseGlimmerWithDFlash(
+                target, draft, target.config, draft.config
+            ).draft_forward_pairtree(
+                torch.zeros(1, draft.config.block_size, dtype=torch.long),
+                torch.zeros(1, 0, draft.config.n_target_layers * draft.config.dim).to(
+                    torch.bfloat16
+                ),
+                torch.arange(draft.config.block_size),
+            )
+        with self.assertRaisesRegex(ValueError, "selector"):
+            prepare_cuda_packed_draft(
+                target,
+                target.config,
+                draft,
+                max_step_tokens=16,
+                max_cells=64,
+                max_owners=2,
+                pairtree=True,
+            )
+        with self.assertRaisesRegex(ValueError, "--dflash2-pairtree"):
+            export_dflash("unused", backend="mlx", pairtree=True)
+
+    def test_cuda_dflash2_pairtree_export_needs_the_cell_layout(self):
+        with self.assertRaisesRegex(ValueError, "--kv-layout cell"):
+            export_dflash(
+                "unused",
+                backend="cuda",
+                use_offgraph_kv_cache=True,
+                pairtree=True,
+                kv_layout="sequence",
+            )
+        # The layout is CUDA's: another backend is not refused for it.
+        with self.assertRaises(Exception) as refused:
+            export_dflash(
+                "unused",
+                backend="mlx",
+                use_offgraph_kv_cache=True,
+                pairtree=True,
+                kv_layout="sequence",
+            )
+        self.assertNotIn("--kv-layout", str(refused.exception))
 
     def test_taps_keep_every_row_and_selected_logits_match(self):
         target, _ = models()

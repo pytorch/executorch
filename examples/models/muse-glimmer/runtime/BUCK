@@ -48,6 +48,15 @@ fbcode_target(
 
 fbcode_target(
     _kind = runtime.cxx_library,
+    name = "dflash_mode",
+    header_namespace = "executorch/examples/models/muse-glimmer/runtime",
+    exported_headers = ["dflash_mode.h"],
+    visibility = ["PUBLIC"],
+    exported_deps = ["//executorch/runtime/core:core"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_library,
     name = "muse_glimmer_batching_preparation",
     srcs = [
         "embedding_materializer.cpp",
