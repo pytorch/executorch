@@ -11,6 +11,7 @@
 #include <executorch/runtime/core/device_allocator.h>
 #include <executorch/runtime/core/evalue.h>
 #include <executorch/runtime/core/exec_aten/exec_aten.h>
+#include <executorch/runtime/core/exec_aten/util/scalar_type_util.h>
 #include <executorch/runtime/executor/memory_manager.h>
 #include <executorch/runtime/executor/program.h>
 #include <executorch/runtime/platform/profiler.h>
@@ -245,15 +246,50 @@ ET_NODISCARD Error copyToDevice(
   return device_allocator->synchronize(device.index());
 }
 
-} // namespace
+size_t scalarTypeAlignment(ScalarType scalar_type) {
+  C10_DIAGNOSTIC_PUSH_AND_IGNORED_IF_DEFINED("-Wswitch-enum")
+#define CASE_SCALAR_TYPE_ALIGNMENT(ctype, name) \
+  case ScalarType::name:                        \
+    return alignof(ctype);
 
-ET_NODISCARD Result<void*> getTensorDataPtr(
+  switch (scalar_type) {
+    ET_FORALL_SCALAR_TYPES(CASE_SCALAR_TYPE_ALIGNMENT)
+    default:
+      return 0;
+  }
+#undef CASE_SCALAR_TYPE_ALIGNMENT
+  C10_DIAGNOSTIC_POP()
+}
+
+ET_NODISCARD Error validateTensorDataAlignment(
+    const void* ptr,
+    size_t nbytes,
+    ScalarType scalar_type,
+    size_t alignment) {
+  (void)scalar_type;
+  if (nbytes == 0 || ptr == nullptr) {
+    return Error::Ok;
+  }
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+  ET_CHECK_OR_RETURN_ERROR(
+      (addr & (alignment - 1)) == 0,
+      InvalidProgram,
+      "Tensor data pointer %p is not aligned to %zu bytes for ScalarType %" PRId8,
+      ptr,
+      alignment,
+      static_cast<int8_t>(scalar_type));
+  return Error::Ok;
+}
+
+ET_NODISCARD Result<void*> getTensorDataPtrImpl(
     const executorch_flatbuffer::Tensor* s_tensor,
     const Program* program,
     size_t nbytes,
     HierarchicalAllocator* allocator,
     const NamedDataMap* named_data_map,
-    Span<NamedData> external_constants) {
+    Span<NamedData> external_constants,
+    ScalarType scalar_type,
+    size_t alignment) {
   auto data_buffer_idx = s_tensor->data_buffer_idx();
   const executorch_flatbuffer::AllocationDetails* allocation_info =
       s_tensor->allocation_info();
@@ -263,6 +299,15 @@ ET_NODISCARD Result<void*> getTensorDataPtr(
         allocator != nullptr,
         InvalidState,
         "HierarchicalAllocator is null but tensor has allocation_info requiring memory-planned buffers");
+    // Reject misaligned planned addresses before any initial-state or
+    // external-data copy writes into the planned buffer.
+    if (nbytes > 0) {
+      auto planned_ptr = getMemPlannedPtr(allocation_info, nbytes, allocator);
+      if (planned_ptr.ok()) {
+        ET_CHECK_OK_OR_RETURN_ERROR(validateTensorDataAlignment(
+            planned_ptr.get(), nbytes, scalar_type, alignment));
+      }
+    }
   }
 
   // External tensors.
@@ -371,6 +416,42 @@ ET_NODISCARD Result<void*> getTensorDataPtr(
   } else { // data_buffer_idx == 0 && allocation_info == nullptr,
     return nullptr;
   }
+}
+
+} // namespace
+
+ET_NODISCARD Result<void*> getTensorDataPtr(
+    const executorch_flatbuffer::Tensor* s_tensor,
+    const Program* program,
+    size_t nbytes,
+    HierarchicalAllocator* allocator,
+    const NamedDataMap* named_data_map,
+    Span<NamedData> external_constants) {
+  ET_CHECK_OR_RETURN_ERROR(
+      s_tensor != nullptr, InvalidProgram, "Serialized tensor is null");
+  const ScalarType scalar_type =
+      static_cast<ScalarType>(s_tensor->scalar_type());
+  const size_t alignment = scalarTypeAlignment(scalar_type);
+  ET_CHECK_OR_RETURN_ERROR(
+      alignment > 0,
+      InvalidProgram,
+      "Invalid or unsupported ScalarType %" PRId8,
+      static_cast<int8_t>(scalar_type));
+  Result<void*> data_ptr = getTensorDataPtrImpl(
+      s_tensor,
+      program,
+      nbytes,
+      allocator,
+      named_data_map,
+      external_constants,
+      scalar_type,
+      alignment);
+  if (!data_ptr.ok()) {
+    return data_ptr.error();
+  }
+  ET_CHECK_OK_OR_RETURN_ERROR(validateTensorDataAlignment(
+      data_ptr.get(), nbytes, scalar_type, alignment));
+  return data_ptr;
 }
 
 #if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 11
