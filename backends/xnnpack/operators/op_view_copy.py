@@ -25,9 +25,12 @@ from executorch.backends.xnnpack.utils.utils import (
 )
 
 
-class _StaticReshapeVisitor(NodeVisitor):
-    def reshape_dims(self, node: torch.fx.Node):
-        return node.args[1]
+@register_node_visitor
+class ViewCopyVisitor(NodeVisitor):
+    target = "aten.view_copy.default"
+
+    def __init__(self, *args) -> None:
+        super().__init__(*args)
 
     def define_node(
         self,
@@ -58,7 +61,7 @@ class _StaticReshapeVisitor(NodeVisitor):
             "Missing val in tensor metadata for input when serializing XNNStaticReshape",
         )
 
-        new_shape = self.reshape_dims(node)
+        new_shape = node.args[1]
         check_or_raise(
             all(isinstance(d, int) for d in new_shape),
             "Symbolic reshape parameter is not supported in XNNStaticReshape",
@@ -91,17 +94,3 @@ class _StaticReshapeVisitor(NodeVisitor):
             debug_handle=debug_handle,
         )
         xnn_graph.xnodes.append(ser_node)
-
-
-@register_node_visitor
-class ViewCopyVisitor(_StaticReshapeVisitor):
-    target = "aten.view_copy.default"
-
-
-@register_node_visitor
-class SqueezeDimsVisitor(_StaticReshapeVisitor):
-    target = "aten.squeeze_copy.dims"
-
-    def reshape_dims(self, node: torch.fx.Node):
-        # ATen retains selected axes whose extent is greater than one.
-        return node.meta["val"].shape

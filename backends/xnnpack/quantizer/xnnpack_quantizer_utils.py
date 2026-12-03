@@ -1159,8 +1159,12 @@ def _is_share_obs_or_fq_op(op: Callable) -> bool:
         torch.ops.aten.t_copy.default,
         torch.ops.aten.swapaxes.default,
         torch.ops.aten.swapdims.default,
+        torch.ops.aten.squeeze.default,
         torch.ops.aten.squeeze.dim,
+        torch.ops.aten.squeeze.dims,
+        torch.ops.aten.squeeze_copy.default,
         torch.ops.aten.squeeze_copy.dim,
+        torch.ops.aten.squeeze_copy.dims,
         # TODO: remove?
         torch.ops.aten.adaptive_avg_pool2d.default,
         torch.ops.aten.view_copy.default,
