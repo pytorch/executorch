@@ -105,6 +105,14 @@ struct RawTargetStep {
   // Global token-row indices; -1 discards a result. Repeats and reordering are
   // allowed. Callback selected_indices maps rows back into this vector.
   std::vector<std::int64_t> logit_indices;
+  // When set, the step is a token tree: parents[i] is the step index of token
+  // i's parent, or -1 for its sequence's root
+  // (BatchControl::declare_tree_step). positions must agree: a root continues
+  // its sequence, a child sits one past its parent. A tree must fit one forward
+  // and cannot take embeddings. If the forward or its callback fails, the
+  // caller must drop the step before any other verb on the cache, which
+  // through BatchControl means clear().
+  std::vector<std::int32_t> parents;
   // Host [1, tokens, hidden] decoder inputs. When set, the step runs through
   // kEmbeddingsMethod and `tokens` is not read.
   ::executorch::extension::TensorPtr embeddings;
@@ -169,6 +177,10 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   std::size_t preferred_batch_tokens() const override {
     return static_cast<std::size_t>(methods_.back().max_tokens);
   }
+  // The widest static method's step: the most tokens one forward runs with a
+  // logit row selected for each of them. A wider dynamic forward_others is not
+  // counted: its selector is bounded separately.
+  int widest_static_tokens() const;
 
   // Loads every method here, so the delegate that resolves the cache binds on
   // the thread that runs it.
@@ -201,7 +213,8 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   // borrowed until the callback returns: copy/consume every needed output
   // before running another method. The callback must not recursively call
   // execute_raw(). A failed step/callback may have written KV; its owners must
-  // not continue.
+  // not continue. After a failed tree step, the caller must clear() the cache
+  // before any other verb on it.
   bool execute_raw(
       const RawTargetStep& step,
       const std::function<bool(const RawTargetOutput&)>& consume);

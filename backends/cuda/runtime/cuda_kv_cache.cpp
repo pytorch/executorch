@@ -347,6 +347,7 @@ class CudaCellCache final : public cache::CellCache, public CudaKVCache {
     }
     cache::CellCache::clear();
     step_seq_ids_.clear();
+    step_parents_.clear();
     active_owners_.clear();
     pending_width_ = 0;
     poisoned_ = false;
@@ -364,7 +365,25 @@ class CudaCellCache final : public cache::CellCache, public CudaKVCache {
       return false;
     }
     step_seq_ids_ = seq_ids;
+    step_parents_.clear();
     return true;
+  }
+
+  bool declare_tree_step(
+      const std::vector<int32_t>& seq_ids,
+      const std::vector<int32_t>& parents) override {
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    if (poisoned_ || !cache::CellCache::declare_tree_step(seq_ids, parents)) {
+      return false;
+    }
+    step_seq_ids_ = seq_ids;
+    step_parents_ = parents;
+    return true;
+  }
+
+  bool retain_tree(const std::vector<int32_t>& keep) override {
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    return cache::CellCache::retain_tree(keep);
   }
 
   std::optional<int32_t> seq_new() override {
@@ -468,12 +487,18 @@ class CudaCellCache final : public cache::CellCache, public CudaKVCache {
         width,
         tokens);
 
-    // Every declared token continues its sequence, so the positions follow
-    // from the declaration; nothing is read back from the device.
+    // Every declared token continues its sequence, or in a tree step sits one
+    // past its parent, so the positions follow from the declaration; nothing
+    // is read back from the device.
     positions_.resize(tokens);
     std::vector<int32_t> next(kMaxSeqs, -1);
     for (int i = 0; i < tokens; ++i) {
       const int32_t seq_id = step_seq_ids_[i];
+      if (!step_parents_.empty()) {
+        positions_[i] = step_parents_[i] < 0 ? cache::CellCache::pos(seq_id)
+                                             : positions_[step_parents_[i]] + 1;
+        continue;
+      }
       if (next[seq_id] < 0) {
         next[seq_id] = cache::CellCache::pos(seq_id);
       }
@@ -521,6 +546,7 @@ class CudaCellCache final : public cache::CellCache, public CudaKVCache {
       return uploaded;
     }
     step_seq_ids_.clear();
+    step_parents_.clear();
     return Error::Ok;
   }
 
@@ -786,6 +812,7 @@ class CudaCellCache final : public cache::CellCache, public CudaKVCache {
   std::vector<int> window_layers_;
   CudaKVPool pool_;
   std::vector<int32_t> step_seq_ids_;
+  std::vector<int32_t> step_parents_;
   std::vector<int32_t> positions_;
   std::vector<int32_t> active_owners_;
   int pending_width_{0};
