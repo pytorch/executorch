@@ -171,6 +171,7 @@ class RmsNormMatch(PatternMatch):
             not isinstance(w_val, torch.Tensor)
             or not isinstance(x_val, torch.Tensor)
             or w_val.dim() != 1
+            or x_val.dim() == 0
             or w_val.shape[0] != x_val.shape[-1]
         ):
             return

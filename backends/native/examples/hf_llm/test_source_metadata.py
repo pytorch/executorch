@@ -28,7 +28,7 @@ class HFSourceMetadataTest(unittest.TestCase):
         self.assertEqual(
             metadata,
             {
-                "general.source.repo_url": "https://huggingface.co/org/model",
+                "general.source.repo_url": "https://huggingface.co/org/model",  # @lint-ignore
                 "general.source.revision": commit,
             },
         )
@@ -66,7 +66,10 @@ class HFSourceMetadataTest(unittest.TestCase):
             revision, metadata = source_metadata.resolve_hf_source("org/model")
         self.assertIsNone(revision)
         self.assertEqual(
-            metadata, {"general.source.repo_url": "https://huggingface.co/org/model"}
+            metadata,
+            {
+                "general.source.repo_url": "https://huggingface.co/org/model",  # @lint-ignore
+            },
         )
 
     def test_provenance_download_failure_does_not_block_normal_loading(self) -> None:
@@ -75,7 +78,11 @@ class HFSourceMetadataTest(unittest.TestCase):
             source_metadata.HfHubHTTPError(
                 "unavailable",
                 response=Response(
-                    503, request=Request("GET", "https://huggingface.co/org/model")
+                    503,
+                    request=Request(
+                        "GET",
+                        "https://huggingface.co/org/model",  # @lint-ignore
+                    ),
                 ),
             ),
             ProxyError("proxy unavailable"),
@@ -96,7 +103,10 @@ class HFSourceMetadataTest(unittest.TestCase):
     def test_other_hub_endpoints_do_not_claim_public_hf_provenance(self) -> None:
         commit = "3" * 40
         revision = ResolvedRevision(commit, repo_id="org/model")
-        for endpoint in ("https://hub.example.com", "https://hub-ci.huggingface.co"):
+        for endpoint in (
+            "https://hub.example.com",  # @lint-ignore
+            "https://hub-ci.huggingface.co",  # @lint-ignore
+        ):
             with (
                 self.subTest(endpoint=endpoint),
                 mock.patch.object(
@@ -124,7 +134,7 @@ class HFSourceMetadataTest(unittest.TestCase):
         for value in (
             "/missing/path",
             "../config",
-            "https://example.com/model",
+            "https://example.com/model",  # @lint-ignore
             "org/model/extra",
         ):
             with (

@@ -1670,7 +1670,7 @@ class ExportHfLlmTest(unittest.TestCase):
     def test_main_pins_source_for_loading_and_metadata(self) -> None:
         revision = "1" * 40
         provenance = {
-            "general.source.repo_url": "https://huggingface.co/org/model",
+            "general.source.repo_url": "https://huggingface.co/org/model",  # @lint-ignore
             "general.source.revision": revision,
         }
         argv = ["export_hf_llm", "--model", "org/model", "--output", "out.ptn"]
@@ -1770,7 +1770,9 @@ class ExportHfLlmTest(unittest.TestCase):
         self.assertIsNone(samples.call_args.kwargs["revision"])
         self.assertEqual(
             package.call_args.kwargs["metadata"],
-            {"general.source.repo_url": "https://huggingface.co/org/model"},
+            {
+                "general.source.repo_url": "https://huggingface.co/org/model",  # @lint-ignore
+            },
         )
 
     def test_load_and_tokenizer_receive_the_resolved_source_revision(self) -> None:

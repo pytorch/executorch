@@ -1250,10 +1250,14 @@ class TestVulkanPasses(unittest.TestCase):
                 rstd = torch.rsqrt(torch.mean(x * x, dim=-1, keepdim=True) + 1e-6)
                 return x * rstd * self.weight
 
-        for weight_shape, expected in (((16,), 1), ((4, 16), 0)):
-            with self.subTest(weight_shape=weight_shape):
+        for weight_shape, input_shape, expected in (
+            ((16,), (4, 16), 1),
+            ((4, 16), (4, 16), 0),
+            ((1,), (), 0),
+        ):
+            with self.subTest(weight_shape=weight_shape, input_shape=input_shape):
                 model = RmsNorm(weight_shape).eval()
-                sample_inputs = (torch.randn(4, 16),)
+                sample_inputs = (torch.randn(input_shape),)
                 eager_ref = model(*sample_inputs)
                 ep = export_to_edge(model, sample_inputs)
                 fuse_pass = FusePatternsPass()
