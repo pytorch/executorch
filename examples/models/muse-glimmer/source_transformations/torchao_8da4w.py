@@ -13,7 +13,9 @@ embedding gather until dedicated 8da4w kernels are available.
 
 Linear uses FP32 reconstructed weights and rounds the result to BF16. The eager
 checkpoint rounds each reconstructed weight to BF16 before the dot product.
-The per-token activation scale must remain finite when converted to FP16.
+An overflowing FP16 activation scale raises in eager and produces NaNs in the
+exported linear. MLX stores FP32 scales and biases and uses FP32 matmul inputs.
+For group size 256 it repeats each metadata pair for two 128-weight groups.
 """
 
 import torch

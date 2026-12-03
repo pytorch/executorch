@@ -26,14 +26,17 @@ from executorch.exir.passes.cse_pass import CSEPass
 from torch.fx import GraphModule, Node
 
 
-def get_default_passes(*, fold_rms_norm_casts: bool = True) -> List[PassType]:
-    """
-    Returns a list of passes that are enabled by default for the MLX backend.
+def get_default_passes(
+    *, allow_lossy_rms_norm_weight_casts: bool = True
+) -> List[PassType]:
+    """Build the MLX pass pipeline.
+
+    Disable lossy RMSNorm weight casts to retain FP32 gains during cast folding.
     """
     return [
         FuseRMSNormPass(
-            fold_dtype_casts=fold_rms_norm_casts,
-            allow_lossy_weight_casts=fold_rms_norm_casts,
+            fold_dtype_casts=True,
+            allow_lossy_weight_casts=allow_lossy_rms_norm_weight_casts,
         ),
         FuseGQAWithSDPAPass(),
         CanonicalizePermutePass(),

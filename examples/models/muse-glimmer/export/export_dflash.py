@@ -258,8 +258,9 @@ def export_dflash(
     validate_dflash_export_options(backend, use_offgraph_kv_cache)
     if (draft_gguf is None) == (draft_mlx is None):
         raise ValueError("Choose exactly one draft checkpoint")
-    if target_torchao is None and max_seq_len is None:
-        max_seq_len = 131072
+    max_seq_len = common.graph_owned_max_seq_len(
+        max_seq_len, torchao_checkpoint=target_torchao is not None
+    )
 
     import executorch.extension.llm.export.gguf  # noqa: F401
     import executorch.extension.llm.export.int4  # noqa: F401
@@ -634,7 +635,6 @@ def _export_dflash_mlx(
     import executorch.extension.llm.export.mx  # noqa: F401
     import executorch.extension.llm.export.nvfp4  # noqa: F401
     from executorch.backends.mlx import MLXPartitioner
-    from executorch.backends.mlx.passes import get_default_passes
     from executorch.examples.models.muse_glimmer.model.dflash_model import (
         MuseGlimmerWithDFlash,
     )
@@ -654,17 +654,15 @@ def _export_dflash_mlx(
     from executorch.exir.passes.propagate_device_pass import PropagateDeviceConfig
     from torch.export import Dim, export
 
-    max_prefill = min(512, target_config.max_seq_len) if use_offgraph_kv_cache else 512
-
-    if torchao_target and not use_offgraph_kv_cache:
-        # Ring caches constrain the maximum write size in graph-owned mode.
-        windows = [
-            target_config.layer_window_size(i) for i in range(target_config.n_layers)
-        ]
-        if draft_config.sliding_window:
-            windows.append(draft_config.sliding_window)
-        max_prefill = min(
-            512, target_config.max_seq_len, *(w for w in windows if w > 0)
+    max_prefill = min(512, target_config.max_seq_len)
+    if not use_offgraph_kv_cache:
+        draft_window = (
+            draft_config.sliding_window
+            if any(draft_config.sliding_window_pattern or ())
+            else 0
+        )
+        max_prefill = common.graph_owned_prefill_chunk(
+            max_prefill, target_config, draft_window=draft_window
         )
 
     print("Applying target MLX source transforms (with hidden tapping)...")
@@ -705,8 +703,12 @@ def _export_dflash_mlx(
         combined.to(activation_dtype)
 
     # -- Export the target contract --
-    target_seq_dim = Dim("target_seq_len", min=1, max=max_prefill)
-    target_tokens = torch.tensor([[0, 1]], dtype=torch.long)
+    def prefill_dim(name):
+        return Dim.STATIC if max_prefill == 1 else Dim(name, min=1, max=max_prefill)
+
+    sample_ctx = min(2, max_prefill)
+    target_seq_dim = prefill_dim("target_seq_len")
+    target_tokens = torch.arange(sample_ctx, dtype=torch.long).unsqueeze(0)
     target_input_pos = torch.arange(target_tokens.size(1), dtype=torch.long)
 
     print("=" * 60)
@@ -727,15 +729,11 @@ def _export_dflash_mlx(
             )
             + ((target_input_pos.clone(),) if use_offgraph_kv_cache else ()),
             dynamic_shapes=({1: target_seq_dim}, {0: target_seq_dim})
-            + (
-                ({0: Dim("selected_rows", min=1, max=max_prefill)},)
-                if use_offgraph_kv_cache
-                else ()
-            ),
+            + (({0: prefill_dim("selected_rows")},) if use_offgraph_kv_cache else ()),
             strict=True,
         )
 
-    embed_seq_dim = Dim("embed_seq_len", min=1, max=max_prefill)
+    embed_seq_dim = prefill_dim("embed_seq_len")
     print("=" * 60)
     print("Exporting embed_text...")
     print("=" * 60)
@@ -770,7 +768,7 @@ def _export_dflash_mlx(
         if draft_config.selector_top_k
         else Dim("block_len", min=2, max=exported_block_size)
     )
-    new_ctx_dim = Dim("new_ctx_len", min=1, max=max_prefill)
+    new_ctx_dim = prefill_dim("new_ctx_len")
 
     # input_pos for draft: [ctx_start_pos] — cache write offset
     draft_input_pos = torch.tensor([0], dtype=torch.long)
@@ -804,7 +802,7 @@ def _export_dflash_mlx(
             combined,
             (
                 torch.zeros((sample_owners, exported_block_size), dtype=torch.long),
-                torch.randn(1, 2, n_target * dim, dtype=activation_dtype),
+                torch.randn(1, sample_ctx, n_target * dim, dtype=activation_dtype),
                 draft_input_pos,
             )
             + draft_extra
@@ -829,12 +827,13 @@ def _export_dflash_mlx(
     print("=" * 60)
     print("Lowering to ExecuTorch with MLX backend...")
     print("=" * 60)
+    target_forward = (
+        "forward_from_embeddings"
+        if use_offgraph_kv_cache
+        else "target_forward_from_embeddings"
+    )
     methods = {
-        (
-            "forward_from_embeddings"
-            if use_offgraph_kv_cache
-            else "target_forward_from_embeddings"
-        ): target_from_embeddings_ep,
+        target_forward: target_from_embeddings_ep,
         "embed_text": embed_text_ep,
         "draft_forward": draft_ep,
     }
@@ -891,7 +890,9 @@ def _export_dflash_mlx(
 
     et_prog = to_edge_transform_and_lower(
         methods,
-        transform_passes=get_default_passes(fold_rms_norm_casts=not torchao_target),
+        transform_passes=common.mlx_transform_passes(
+            methods, torchao_forward=target_forward if torchao_target else None
+        ),
         partitioner=partitioner,
         compile_config=EdgeCompileConfig(
             _check_ir_validity=False,

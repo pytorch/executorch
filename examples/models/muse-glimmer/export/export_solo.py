@@ -978,7 +978,6 @@ def _export_mlx(
     import executorch.extension.llm.export.mx  # noqa: F401
     import executorch.extension.llm.export.nvfp4  # noqa: F401
     from executorch.backends.mlx import MLXPartitioner
-    from executorch.backends.mlx.passes import get_default_passes
     from executorch.examples.models.muse_glimmer.source_transformations.mlx import (
         mlx_source_transformations,
     )
@@ -992,6 +991,8 @@ def _export_mlx(
 
     has_vision = vision_model is not None
     max_prefill = max_prefill_chunk
+    if not use_offgraph_kv_cache:
+        max_prefill = common.graph_owned_prefill_chunk(max_prefill_chunk, config)
     # Trace dynamic axes with an example >= 2 to avoid specializing them to 1.
     # min=1 still admits decode; a width-one artifact is deliberately static.
     seq_dim = Dim.STATIC if max_prefill == 1 else Dim("seq_len", min=1, max=max_prefill)
@@ -1097,7 +1098,10 @@ def _export_mlx(
     )
     et_prog = to_edge_transform_and_lower(
         programs,
-        transform_passes=get_default_passes(fold_rms_norm_casts=not torchao_checkpoint),
+        transform_passes=common.mlx_transform_passes(
+            programs,
+            torchao_forward="forward_from_embeddings" if torchao_checkpoint else None,
+        ),
         partitioner={name: [MLXPartitioner()] for name in programs},
         compile_config=EdgeCompileConfig(
             _check_ir_validity=False,
@@ -1140,6 +1144,20 @@ def _validate_offgraph_prefill(
             "--max-prefill-chunk must not exceed the checkpoint's native "
             f"context limit ({native_context})."
         )
+
+
+def _resolve_max_seq_len(args, use_native_context: bool) -> int | None:
+    if use_native_context:
+        if args.max_seq_len not in (None, common.DEFAULT_MAX_SEQ_LEN):
+            warnings.warn(
+                f"--max-seq-len={args.max_seq_len} is ignored for MLX off-graph export; "
+                "using the checkpoint's native context limit.",
+                stacklevel=2,
+            )
+        return None
+    return common.graph_owned_max_seq_len(
+        args.max_seq_len, torchao_checkpoint=bool(args.torchao)
+    )
 
 
 def main() -> None:
@@ -1185,9 +1203,9 @@ def main() -> None:
     parser.add_argument(
         "--max-seq-len",
         type=int,
-        default=131072,
-        help="Context/KV cache size for CUDA and legacy MLX export. Ignored for MLX off-graph "
-        "export, which uses the checkpoint's native context limit.",
+        default=None,
+        help="Maximum context length. Defaults to the checkpoint's "
+        "context for TorchAO, otherwise 131072. MLX off-graph export uses native context.",
     )
     parser.add_argument(
         "--quant-recipe",
@@ -1302,13 +1320,7 @@ def main() -> None:
     if args.use_offgraph_kv_cache and args.turboquant:
         parser.error("--use-offgraph-kv-cache cannot be combined with --turboquant.")
     use_native_context = args.backend == "mlx" and args.use_offgraph_kv_cache
-    if use_native_context and args.max_seq_len != parser.get_default("max_seq_len"):
-        warnings.warn(
-            f"--max-seq-len={args.max_seq_len} is ignored for MLX off-graph export; "
-            "using the checkpoint's native context limit.",
-            stacklevel=2,
-        )
-    max_seq_len = None if use_native_context else args.max_seq_len
+    max_seq_len = _resolve_max_seq_len(args, use_native_context)
     loader_kwargs = {"defer_runtime_buffers": True} if use_native_context else {}
     if args.gguf:
         from executorch.examples.models.muse_glimmer.loaders.checkpoint_loader import (

@@ -22,6 +22,40 @@ ACTIVATION_DTYPES: dict[str, torch.dtype] = {
 }
 
 
+DEFAULT_MAX_SEQ_LEN = 131072
+
+
+def graph_owned_max_seq_len(
+    requested: int | None, *, torchao_checkpoint: bool
+) -> int | None:
+    """Use the native TorchAO context when no graph-owned cache size is requested."""
+    if requested is None and not torchao_checkpoint:
+        return DEFAULT_MAX_SEQ_LEN
+    return requested
+
+
+def graph_owned_prefill_chunk(
+    requested: int, config, *, draft_window: int | None = None
+) -> int:
+    """Bound a write by the target context and every graph-owned sliding ring."""
+    windows = [config.layer_window_size(i) for i in range(config.n_layers)]
+    if draft_window:
+        windows.append(draft_window)
+    return min(requested, config.max_seq_len, *(w for w in windows if w > 0))
+
+
+def mlx_transform_passes(programs, *, torchao_forward: str | None):
+    from executorch.backends.mlx.passes import get_default_passes
+
+    # Preserve the trained FP32 gains only on the TorchAO decoder method.
+    return {
+        name: get_default_passes(
+            allow_lossy_rms_norm_weight_casts=name != torchao_forward
+        )
+        for name in programs
+    }
+
+
 def require_torchao_export_backend(backend: str) -> None:
     """Check that the backend can lower the packed 8da4w export graph."""
     if backend != "mlx":
