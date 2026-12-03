@@ -872,11 +872,11 @@ Error convertIfDistinct(
 }
 
 /*
-XNNPACK accumulates bf16 matrix multiplications and convolutions in fp32.
-For a serialized bf16 output, define an fp32 value for the op to write and
-let the caller convert it to the output.
+XNNPACK writes the result of bf16 fully connected, batch matrix multiplication
+and convolution into an fp32 value. If the serialized output is bf16, the caller
+converts this intermediate result to the declared output.
 */
-Error defineBf16MatMulResult(
+Error defineFp32ResultForBf16Inputs(
     xnn_subgraph_t subgraph_ptr,
     const fb_xnnpack::XNNGraph* graph,
     uint32_t input1_id,
@@ -916,7 +916,7 @@ Error defineFullyConnectedNode(
   REMAP_ID(remapped_ids, graph_node->output_id(), fc_output);
 
   uint32_t fc_result = XNN_INVALID_VALUE_ID;
-  ET_CHECK_OK_OR_RETURN_ERROR(defineBf16MatMulResult(
+  ET_CHECK_OK_OR_RETURN_ERROR(defineFp32ResultForBf16Inputs(
       subgraph_ptr,
       graph,
       graph_node->input1_id(),
@@ -1095,7 +1095,7 @@ Error defineConv2dNode(
   REMAP_ID(remapped_ids, graph_node->output_id(), conv_output);
 
   uint32_t conv_result = XNN_INVALID_VALUE_ID;
-  ET_CHECK_OK_OR_RETURN_ERROR(defineBf16MatMulResult(
+  ET_CHECK_OK_OR_RETURN_ERROR(defineFp32ResultForBf16Inputs(
       subgraph_ptr,
       graph,
       graph_node->input1_id(),
@@ -1374,7 +1374,7 @@ Error defineDepthwiseConv2dNode(
   REMAP_ID(remapped_ids, graph_node->output_id(), dw_output);
 
   uint32_t dw_result = XNN_INVALID_VALUE_ID;
-  ET_CHECK_OK_OR_RETURN_ERROR(defineBf16MatMulResult(
+  ET_CHECK_OK_OR_RETURN_ERROR(defineFp32ResultForBf16Inputs(
       subgraph_ptr,
       graph,
       graph_node->input1_id(),
@@ -1837,7 +1837,7 @@ Error defineBatchMatrixMultiplyNode(
   REMAP_ID(remapped_ids, graph_node->output_id(), bmm_out);
 
   uint32_t bmm_result = XNN_INVALID_VALUE_ID;
-  ET_CHECK_OK_OR_RETURN_ERROR(defineBf16MatMulResult(
+  ET_CHECK_OK_OR_RETURN_ERROR(defineFp32ResultForBf16Inputs(
       subgraph_ptr,
       graph,
       graph_node->input1_id(),

@@ -105,6 +105,8 @@ class Conv2d(NodeVisitor):
             swap_in_out_for_weights=is_depthwise_conv or is_transpose,
             quant_params=weight_quant_params,
             groups=groups if is_transpose else 1,
+            # The runtime selects the bf16-input, fp32-output convolution from
+            # the serialized filter dtype. Other float filters use fp32 weights.
             force_fp32=kernel_node.meta["val"].dtype != torch.bfloat16,
         )
         kwargs["filter_id"] = vals_to_ids[get_input_node(node, 1)]

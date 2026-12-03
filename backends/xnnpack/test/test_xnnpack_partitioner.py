@@ -189,7 +189,7 @@ class TestXnnpackPartitioner(unittest.TestCase):
                 )
                 torch.testing.assert_close(runtime.forward((x,))[0], module(x))
 
-    def test_enable_bf16_leaves_ops_xnnpack_cannot_define_in_bf16(self):
+    def test_enable_bf16_leaves_unsupported_ops_on_portable_kernels(self):
         """
         These ops run on the portable kernels in bf16 and delegate in fp32.
         """
@@ -225,11 +225,21 @@ class TestXnnpackPartitioner(unittest.TestCase):
 
     def test_bf16_conv_delegates_before_portable_batch_norm(self):
         model = (
-            torch.nn.Sequential(torch.nn.Conv2d(3, 4, 3), torch.nn.BatchNorm2d(4))
+            torch.nn.Sequential(
+                torch.nn.Conv2d(3, 4, 3), torch.nn.BatchNorm2d(4, eps=0)
+            )
             .eval()
             .bfloat16()
         )
-        x = torch.randn(2, 3, 5, 7, dtype=torch.bfloat16)
+        conv, bn = model
+        with torch.no_grad():
+            conv.weight.fill_(0.25)
+            conv.bias.zero_()
+            bn.running_mean.copy_(torch.tensor([-1, 2, 1, 0]))
+            bn.running_var.copy_(torch.tensor([1, 4, 0.25, 1]))
+            bn.weight.copy_(torch.tensor([0.5, -2, 1, 3]))
+            bn.bias.copy_(torch.tensor([1, 0.5, -0.5, 2]))
+        x = (torch.arange(210) % 5 - 2).reshape(2, 3, 5, 7).bfloat16()
         program = to_edge_transform_and_lower(
             export(model, (x,)), partitioner=[XnnpackPartitioner(enable_bf16=True)]
         )
@@ -238,7 +248,7 @@ class TestXnnpackPartitioner(unittest.TestCase):
         self.assertNotIn("aten.convolution.default", ops)
         self.assertIn("aten._native_batch_norm_legit_no_training.default", ops)
         runtime = _load_for_executorch_from_buffer(program.to_executorch().buffer)
-        torch.testing.assert_close(runtime.forward((x,))[0], model(x))
+        torch.testing.assert_close(runtime.forward((x,))[0], model(x), atol=0, rtol=0)
 
     @unittest.skipIf(
         is_fbcode(),

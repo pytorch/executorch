@@ -31,7 +31,11 @@ from executorch.backends.xnnpack.quantizer.xnnpack_quantizer_utils import (
 )
 from executorch.backends.xnnpack.test.test_xnnpack_utils import randomize_bn
 from executorch.backends.xnnpack.test.tester import Quantize, Tester
-from executorch.backends.xnnpack.test.tester.tester import ToEdgeTransformAndLower
+from executorch.backends.xnnpack.test.tester.tester import (
+    ToEdgeTransformAndLower,
+    xnnpack_graphs,
+    xnnpack_node_types,
+)
 from executorch.exir.dialects._ops import ops as exir_ops
 
 
@@ -263,8 +267,9 @@ class TestConv2d(unittest.TestCase):
                 with torch.no_grad():
                     model.weight.zero_()
                     model.weight[:, 0, 0, :] = torch.tensor([1.0, 2.0**-9])
-                # The positive windows accumulate to 1 + 2^-9, which rounds
-                # to 1 in bf16. Negative windows must be clamped to zero.
+                # Both positive windows round to 1. The middle window, 1 - 2^-9,
+                # is a tie that distinguishes nearest-even from truncation.
+                # The negative window must be clamped to zero.
                 x = torch.tensor([1, 1, -1, -1], dtype=torch.bfloat16).repeat(
                     1, 2, 2, 1
                 )
@@ -279,6 +284,7 @@ class TestConv2d(unittest.TestCase):
                         {
                             "XNNDepthwiseConv2d" if groups == 2 else "XNNConv2d": 1,
                             "XNNClamp": 0,
+                            "XNNConvert": 1,
                         }
                     )
                     .to_executorch()
@@ -317,21 +323,64 @@ class TestConv2d(unittest.TestCase):
     def test_conv2d_shared_bias(self):
         class ConvSharedBias(torch.nn.Conv2d):
             def forward(self, x):
-                return super().forward(x) + self.bias.view(-1, 1, 1)
+                y = super().forward(x) + self.bias.view(1, -1, 1, 1)
+                return super().forward(y)
 
         for dtype in (torch.float16, torch.bfloat16):
             with self.subTest(dtype=dtype):
-                model = ConvSharedBias(3, 4, 3).eval().to(dtype)
-                (
-                    Tester(model, (torch.randn(2, 3, 5, 7, dtype=dtype),))
+                model = ConvSharedBias(4, 4, 3).eval().to(dtype)
+                inputs = (torch.randn(2, 4, 7, 9, dtype=dtype),)
+                tester = (
+                    Tester(model, inputs)
                     .export()
                     .to_edge_transform_and_lower(
                         ToEdgeTransformAndLower([XnnpackPartitioner(enable_bf16=True)])
                     )
-                    .check_xnnpack_node_count({"XNNConv2d": 1, "XNNAdd": 1})
+                    .check_xnnpack_node_count(
+                        {"XNNConv2d": 2, "XNNAdd": 1, "XNNStaticReshape": 1}
+                    )
+                )
+                (graph,) = xnnpack_graphs(
+                    tester.get_artifact().exported_program().graph_module
+                )
+                left, right = [
+                    n["xnode_union"]["bias_id"]
+                    for n in graph["xnodes"]
+                    if n["xnode_union_type"] == "XNNConv2d"
+                ]
+                self.assertEqual(left, right)
+                (view,) = [
+                    n["xnode_union"]
+                    for n in graph["xnodes"]
+                    if n["xnode_union_type"] == "XNNStaticReshape"
+                ]
+                self.assertNotEqual(left, view["input_id"])
+                tester.to_executorch().serialize().run_method_and_compare_outputs(
+                    inputs=inputs, atol=0.015, rtol=0.01
+                )
+
+    def test_shared_conv2d_filter_layout(self):
+        class SharedFilter(torch.nn.Conv2d):
+            def forward(self, x):
+                return super().forward(x) + self.weight.view(1, 4, 3, 9)
+
+        for dtype in (torch.float32, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                # OIHW and OHWI have identical dimensions here but different bytes.
+                model = SharedFilter(3, 4, 3).eval().to(dtype)
+                inputs = (torch.randn(1, 3, 5, 11, dtype=dtype),)
+                (
+                    Tester(model, inputs)
+                    .export()
+                    .to_edge_transform_and_lower(
+                        ToEdgeTransformAndLower([XnnpackPartitioner(enable_bf16=True)])
+                    )
+                    .check_xnnpack_node_count(
+                        {"XNNConv2d": 1, "XNNAdd": 1, "XNNStaticReshape": 1}
+                    )
                     .to_executorch()
                     .serialize()
-                    .run_method_and_compare_outputs(atol=0.01, rtol=0.01)
+                    .run_method_and_compare_outputs(inputs=inputs, atol=0.01, rtol=0.01)
                 )
 
     def test_bf16_conv2d_fallback(self):
@@ -427,7 +476,10 @@ class TestConv2d(unittest.TestCase):
             def __init__(self, dtype):
                 super().__init__()
                 self.dtype = dtype
-                self.register_buffer("weight", torch.ones(4, 2, 3, 3, dtype=torch.int8))
+                self.register_buffer(
+                    "weight",
+                    (torch.arange(72) % 7 - 3).reshape(4, 2, 3, 3).to(torch.int8),
+                )
 
             def forward(self, x):
                 ops = torch.ops.quantized_decomposed
@@ -438,13 +490,18 @@ class TestConv2d(unittest.TestCase):
                     self.weight, 0.125, 0, -128, 127, torch.int8, out_dtype=self.dtype
                 )
                 return ops.quantize_per_tensor.default(
-                    torch.nn.functional.conv2d(x, weight), 0.5, 0, -128, 127, torch.int8
+                    torch.nn.functional.conv2d(x, weight),
+                    0.03125,
+                    0,
+                    -128,
+                    127,
+                    torch.int8,
                 )
 
-        inputs = (torch.ones(1, 2, 5, 5, dtype=torch.int8),)
+        inputs = ((torch.arange(50) % 11 - 5).reshape(1, 2, 5, 5).to(torch.int8),)
         for dtype, portable_convs in ((torch.float32, 0), (torch.bfloat16, 1)):
             with self.subTest(dtype=dtype):
-                (
+                tester = (
                     Tester(QuantizedConv(dtype), inputs)
                     .export()
                     .to_edge_transform_and_lower(
@@ -453,6 +510,15 @@ class TestConv2d(unittest.TestCase):
                     .check_node_count(
                         {exir_ops.edge.aten.convolution.default: portable_convs}
                     )
+                )
+                counts = xnnpack_node_types(
+                    tester.get_artifact().exported_program().graph_module
+                )
+                self.assertEqual(counts["XNNConv2d"], 1 - portable_convs)
+                if portable_convs:
+                    self.assertEqual(counts["XNNConvert"], 3)
+                tester.to_executorch().serialize().run_method_and_compare_outputs(
+                    inputs=inputs, atol=0, rtol=0
                 )
 
     def test_fp16_conv2d(self) -> None:

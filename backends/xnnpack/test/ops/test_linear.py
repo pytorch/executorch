@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 # pyre-unsafe
 
+import itertools
 import unittest
 from dataclasses import replace
 
@@ -30,6 +31,7 @@ from executorch.backends.xnnpack.test.tester import Quantize, Tester
 from executorch.backends.xnnpack.test.tester.tester import (
     Partition,
     ToEdgeTransformAndLower,
+    xnnpack_node_types,
 )
 
 from torch.export.graph_signature import ExportGraphSignature, InputKind
@@ -1253,6 +1255,32 @@ class TestLinear(unittest.TestCase):
                 .serialize()
                 .run_method_and_compare_outputs(atol=5e-2)
             )
+
+    def test_non_static_fp32_flag_keeps_lower_precision_linear_params_static(self):
+        for dtype, use_bias, legacy in itertools.product(
+            (torch.float16, torch.bfloat16), (False, True), (False, True)
+        ):
+            with self.subTest(dtype=dtype, bias=use_bias, legacy=legacy):
+                model = torch.nn.Linear(7, 4, bias=use_bias).eval().to(dtype)
+                inputs = (torch.randn(3, 7, dtype=dtype),)
+                partitioner = XnnpackPartitioner(
+                    enable_bf16=True, force_non_static_weights_for_f32_linear=True
+                )
+                tester = Tester(model, inputs).export()
+                if legacy:
+                    tester.to_edge().partition(Partition(partitioner=partitioner))
+                else:
+                    tester.to_edge_transform_and_lower(
+                        ToEdgeTransformAndLower([partitioner])
+                    )
+                ep = tester.get_artifact().exported_program()
+                self.assertFalse(ep.graph_signature.parameters)
+                self.assertEqual(
+                    xnnpack_node_types(ep.graph_module)["XNNFullyConnected"], 1
+                )
+                tester.to_executorch().serialize().run_method_and_compare_outputs(
+                    inputs=inputs, atol=0.01, rtol=0.01
+                )
 
     def test_linear_with_force_non_static_weights_for_f32_linear(self):
         def check_signature(

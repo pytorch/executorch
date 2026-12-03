@@ -252,6 +252,16 @@ class GEMMConfig(XNNPartitionerConfig):
 
         return ConfigPrecisionType.STATIC_QUANT
 
+    def _use_non_static_f32_linear_params(
+        self, node: torch.fx.Node, precision: ConfigPrecisionType
+    ) -> bool:
+        # The FP32 partition precision also includes unquantized fp16 and bf16.
+        return (
+            self.force_non_static_weights_for_f32_linear
+            and precision == ConfigPrecisionType.FP32
+            and node.meta["val"].dtype == torch.float32
+        )
+
     def _overwrite_precision(self, node: torch.fx.Node):
         precision = self._detect_precision(node)
         if precision not in self.enabled_precision_types:
@@ -462,22 +472,14 @@ class LinearConfig(GEMMConfig):
     def _get_bias_deps(
         self, node: torch.fx.Node, ep: ExportedProgram, precision: ConfigPrecisionType
     ) -> Tuple[bool, List[torch.fx.Node]]:
-        if (
-            precision == ConfigPrecisionType.FP32
-            and self.force_non_static_weights_for_f32_linear
-        ):
+        if self._use_non_static_f32_linear_params(node, precision):
             return True, []
         return super()._get_bias_deps(node, ep, precision)
 
     def _get_weight_deps(
         self, node: torch.fx.Node, ep: ExportedProgram, precision: ConfigPrecisionType
     ) -> Tuple[bool, List[torch.fx.Node]]:
-        if (
-            precision == ConfigPrecisionType.FP32
-            and self.force_non_static_weights_for_f32_linear
-        ):
-            # if force_non_static_weights_for_f32_linear is enabled, then we
-            # do not partition the weight node
+        if self._use_non_static_f32_linear_params(node, precision):
             return (True, [])
 
         # Since we are in Linear, we may assume that the weights are indeed static.
@@ -550,7 +552,10 @@ class ConvolutionConfig(GEMMConfig):
                 why(node, "XNNPACK does not support bf16 transposed convolution")
                 return None
             if precision != ConfigPrecisionType.FP32:
-                why(node, "XNNPACK does not delegate quantized convolution in bf16")
+                why(
+                    node,
+                    "The partitioner does not delegate quantized convolution with bf16 dequantization",
+                )
                 return None
 
         # XNNPACK does not support dynamic quantization convs that are not 2D or are depthwise
@@ -642,22 +647,14 @@ class AddmmConfig(GEMMConfig):
     def _get_bias_deps(
         self, node: torch.fx.Node, ep: ExportedProgram, precision: ConfigPrecisionType
     ) -> Tuple[bool, List[torch.fx.Node]]:
-        if (
-            precision == ConfigPrecisionType.FP32
-            and self.force_non_static_weights_for_f32_linear
-        ):
+        if self._use_non_static_f32_linear_params(node, precision):
             return True, []
         return super()._get_bias_deps(node, ep, precision)
 
     def _get_weight_deps(
         self, node: torch.fx.Node, ep: ExportedProgram, precision: ConfigPrecisionType
     ) -> Tuple[bool, List[torch.fx.Node]]:
-        if (
-            precision == ConfigPrecisionType.FP32
-            and self.force_non_static_weights_for_f32_linear
-        ):
-            # if force_non_static_weights_for_f32_linear is on and we detected this as fp32, then we
-            # do not partition the weight node
+        if self._use_non_static_f32_linear_params(node, precision):
             return (True, [])
 
         return super()._get_weight_deps(node, ep, precision)
@@ -771,8 +768,7 @@ class AddmmConfig(GEMMConfig):
         # views XNNPACK cannot hold.
         ret_deps = (
             list(set(deps) & set(src_partition.nodes))
-            if self.force_non_static_weights_for_f32_linear
-            and precision == ConfigPrecisionType.FP32
+            if self._use_non_static_f32_linear_params(node, precision)
             else list(
                 set(deps)
                 | {n for n in src_partition.nodes if self._check_tensor_ranks(n)}
@@ -797,19 +793,6 @@ class MMConfig(AddmmConfig):
         self.bias_idx = None
         self.weight_idx = 1
         self.act_idx = 0
-
-    def _get_weight_deps(
-        self, node: torch.fx.Node, ep: ExportedProgram, precision: ConfigPrecisionType
-    ) -> Tuple[bool, List[torch.fx.Node]]:
-        if (
-            precision == ConfigPrecisionType.FP32
-            and self.force_non_static_weights_for_f32_linear
-        ):
-            # if force_non_static_weights_for_f32_linear is on and we detected this as fp32, then we
-            # do not partition the weight node
-            return (True, [])
-
-        return super()._get_weight_deps(node, ep, precision)
 
     def supported_precision_types(self):
         return [

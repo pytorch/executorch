@@ -16,7 +16,7 @@ Operator Support
 
 This section lists the operators supported by the XNNPACK backend. Operators are the building blocks of the ML model. See `IRs <https://docs.pytorch.org/docs/stable/torch.compiler_ir.html>`_ for more information on the PyTorch operator set.
 
-Regular, grouped, and depthwise 1D and 2D convolutions support BF16 delegation. BF16 transposed convolutions run on the portable kernels.
+A BF16 BatchNorm following a delegated convolution runs on the portable kernels.
 
 All operators support dynamic input shapes unless otherwise noted.
 
