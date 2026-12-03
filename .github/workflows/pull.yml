@@ -1188,6 +1188,7 @@ jobs:
           - test_arm_backend: test_runtime_vgf
       fail-fast: false
     with:
+      upload-test-run-reports: ${{ matrix.test_arm_backend == 'test_pytest_ops_vkml' }}
       runner: mt-l-x86iavx512-8-64
       docker-image: ${{ needs.docker-image.outputs.docker-registry }}/ci-image:executorch-ubuntu-24.04-arm-sdk-${{ needs.docker-image.outputs.ci-docker-hash }}
       submodules: 'recursive'
