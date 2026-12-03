@@ -9,6 +9,7 @@
 import json
 import math
 import os
+from collections.abc import Callable
 
 import torch
 import torch.nn as nn
@@ -22,12 +23,27 @@ ACTIVATION_DTYPES: dict[str, torch.dtype] = {
 }
 
 
+def torchao_export_transform(backend: str) -> Callable[[nn.Module], None]:
+    """Select the backend's lowering for the native TorchAO checkpoint."""
+    if backend == "mlx":
+        from executorch.examples.models.muse_glimmer.source_transformations.mlx_8da4w import (
+            replace_8da4w_weights,
+        )
+
+        return replace_8da4w_weights
+    raise NotImplementedError(
+        f"TorchAO 8da4w PTE export for {backend} is not implemented"
+    )
+
+
 def activation_dtype_for_cli(parser, backend, requested, *, torchao_flag=None):
     if torchao_flag:
-        if backend != "mlx" or requested not in (None, "bfloat16"):
-            parser.error(
-                f"{torchao_flag} requires --backend mlx and bfloat16 activations"
-            )
+        if requested not in (None, "bfloat16"):
+            parser.error(f"{torchao_flag} requires bfloat16 activations")
+        try:
+            torchao_export_transform(backend)
+        except NotImplementedError as error:
+            parser.error(str(error))
         return torch.bfloat16
     if requested is None:
         return torch.float16 if backend == "mlx" else torch.bfloat16

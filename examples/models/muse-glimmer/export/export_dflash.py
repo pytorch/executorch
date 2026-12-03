@@ -6,9 +6,9 @@
 
 """Export Muse Glimmer target and DFlash draft models to one ExecuTorch file.
 
-Target and draft inputs may be GGUF or MLX-affine checkpoints. The MLX
-backend also accepts a BF16 TorchAO target directory. The export
-shares token embeddings and the output head; ``--mmproj`` adds vision.
+The target accepts GGUF, MLX-affine, or TorchAO 8da4w weights. The draft
+accepts GGUF or MLX-affine weights and shares the target embeddings and
+output head. ``--mmproj`` adds vision.
 """
 
 from __future__ import annotations
@@ -213,11 +213,10 @@ def _load_target(
     if use_offgraph_kv_cache:
         options.update(max_seq_len=None, defer_runtime_buffers=True)
     if target_torchao is not None:
-        if backend != "mlx" or activation_dtype != torch.bfloat16:
-            raise ValueError(
-                "--target-torchao requires --backend mlx and bfloat16 activations"
-            )
-        return load_torchao_model(target_torchao, **options)
+        transform = common.torchao_export_transform(backend)
+        model, config = load_torchao_model(target_torchao, **options)
+        transform(model)
+        return model, config
     if target_mlx is not None:
         return load_mlx_model(target_mlx, backend=backend, **options)
     return load_gguf_model(target_gguf, backend=backend, **options)
@@ -248,8 +247,8 @@ def export_dflash(
     """Export DFlash target + draft to one CUDA or MLX .pte.
 
     Choose a GGUF, MLX-affine, or TorchAO target, and a GGUF or MLX-affine
-    draft. The TorchAO target uses the checkpoint's context by default and
-    requires the MLX backend and BF16 activations. Supplying ``mmproj`` adds
+    draft. TorchAO targets use BF16 activations and default to the checkpoint's
+    context length. MLX provides the current lowering. Supplying ``mmproj`` adds
     the ordinary target vision encoder.
     """
     validate_dflash_export_options(backend, use_offgraph_kv_cache)
@@ -366,7 +365,11 @@ def export_dflash(
         activation_dtype,
         max_vision_patches,
         **({"use_offgraph_kv_cache": True} if use_offgraph_kv_cache else {}),
-        **({"torchao_target": True} if target_torchao is not None else {}),
+        **(
+            {"torchao_target": True}
+            if target_torchao is not None and backend == "mlx"
+            else {}
+        ),
     )
 
 
@@ -649,23 +652,16 @@ def _export_dflash_mlx(
 
     max_prefill = min(512, target_config.max_seq_len) if use_offgraph_kv_cache else 512
 
-    if torchao_target:
-        from executorch.examples.models.muse_glimmer.source_transformations.mlx_8da4w import (
-            replace_8da4w_weights,
+    if torchao_target and not use_offgraph_kv_cache:
+        # Ring caches constrain the maximum write size in graph-owned mode.
+        windows = [
+            target_config.layer_window_size(i) for i in range(target_config.n_layers)
+        ]
+        if draft_config.sliding_window:
+            windows.append(draft_config.sliding_window)
+        max_prefill = min(
+            512, target_config.max_seq_len, *(w for w in windows if w > 0)
         )
-
-        replace_8da4w_weights(target_model)
-        if not use_offgraph_kv_cache:
-            # Ring caches constrain the maximum write size in graph-owned mode.
-            windows = [
-                target_config.layer_window_size(i)
-                for i in range(target_config.n_layers)
-            ]
-            if draft_config.sliding_window:
-                windows.append(draft_config.sliding_window)
-            max_prefill = min(
-                512, target_config.max_seq_len, *(w for w in windows if w > 0)
-            )
 
     print("Applying target MLX source transforms (with hidden tapping)...")
     mlx_source_transformations_dflash_target(

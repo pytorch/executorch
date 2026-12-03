@@ -117,28 +117,6 @@ Prequantized and MLX-affine checkpoints are available through `--prequantized`
 and `--mlx`. Run the export modules with `--help` for the supported recipes and
 advanced inputs.
 
-### Export a TorchAO 8da4w checkpoint to MLX
-
-With the original `meta-models/Muse-Glimmer-30B` BF16 release in `$BF16_DIR`,
-quantize the text decoder and export it for the MLX batching runner:
-
-```bash
-python -m executorch.examples.models.muse_glimmer._quantize_ptq \
-  --checkpoint-dir "$BF16_DIR" --group-size 256 --output-dir assets/8da4w-g256
-python -m executorch.examples.models.muse_glimmer.export.export_solo \
-  --torchao assets/8da4w-g256 --backend mlx --use-offgraph-kv-cache \
-  --output-dir exports/solo-8da4w
-```
-
-The exporter loads `model.pt` and `params.json`, uses BF16 activations and
-preserves per-token activation quantization. MLX consumes the packed INT4
-weights with its affine quantized matmul. The order of rounding can produce
-different logits from the eager checkpoint.
-
-For DFlash, pass `--target-torchao assets/8da4w-g256` to `export_dflash`
-with `--draft-gguf "$DRAFT"` or `--draft-mlx "$DRAFT_DIR"` and the same MLX
-backend and cache flags.
-
 ### Exported methods
 
 | Export | Backend | Methods |

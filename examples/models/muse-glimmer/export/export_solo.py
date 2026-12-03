@@ -129,8 +129,6 @@ def export_and_lower(
     *,
     torchao_checkpoint: bool = False,
 ) -> None:
-    if torchao_checkpoint and (backend != "mlx" or activation_dtype != torch.bfloat16):
-        raise ValueError("TorchAO 8da4w export requires MLX and BF16 activations")
     if use_offgraph_kv_cache and use_turboquant:
         raise ValueError("off-graph KV cache and TurboQuant are mutually exclusive")
     if backend == "mlx" and use_offgraph_kv_cache:
@@ -140,6 +138,11 @@ def export_and_lower(
             )
         if not 1 <= max_prefill_chunk <= config.max_seq_len:
             raise ValueError("max_prefill_chunk must be within [1, max_seq_len]")
+    if torchao_checkpoint:
+        if activation_dtype != torch.bfloat16:
+            raise ValueError("TorchAO 8da4w export requires bfloat16 activations")
+        transform = common.torchao_export_transform(backend)
+        transform(model)
     if backend == "cuda" and use_offgraph_kv_cache:
         if vision_fp32_mm != "none":
             raise ValueError("CUDA batching does not support vision_fp32_mm")
@@ -984,13 +987,6 @@ def _export_mlx(
     from torch.export import Dim, export
 
     has_vision = vision_model is not None
-    if torchao_checkpoint:
-        from executorch.examples.models.muse_glimmer.source_transformations.mlx_8da4w import (
-            replace_8da4w_weights,
-        )
-
-        replace_8da4w_weights(model)
-
     max_prefill = max_prefill_chunk
     # Trace dynamic axes with an example >= 2 to avoid specializing them to 1.
     # min=1 still admits decode; a width-one artifact is deliberately static.

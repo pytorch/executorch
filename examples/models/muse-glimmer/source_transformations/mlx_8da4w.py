@@ -4,7 +4,12 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""MLX export modules for the packed TorchAO 8da4w decoder."""
+"""Temporary MLX workaround for exporting the packed TorchAO 8da4w decoder.
+
+Replace this adapter when MLX can lower the checkpoint directly with optimized
+8da4w kernels. It currently expresses per-token A8 rounding and delegates the
+packed weights to the existing affine INT4 matmul and embedding gather.
+"""
 
 import torch
 from executorch.extension.llm.export.int4 import dequantize_int4_tensor
@@ -54,8 +59,8 @@ class _Norm(nn.Module):
 
 class _Embedding(_PackedWeight):
     def forward(self, ids):
-        # The MLX embedding pattern gathers packed rows before dequantizing them.
-        return nn.functional.embedding(ids, self.dequantize(torch.bfloat16))
+        # Gather packed rows and round the dequantized FP32 values before draft attention.
+        return nn.functional.embedding(ids, self.dequantize(torch.float32)).bfloat16()
 
 
 def replace_8da4w_weights(model: nn.Module) -> None:
