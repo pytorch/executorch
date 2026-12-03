@@ -5,14 +5,22 @@
 
 from typing import ClassVar, Dict, Tuple
 
+import pytest
 import torch
 from executorch.backends.arm._passes.fold_qdq_with_annotated_qparams_pass import (
     FoldAndAnnotateQParamsPass,
 )
 from executorch.backends.arm._passes.insert_table_ops import InsertTableOpsPass
 from executorch.backends.arm._passes.quant_args import QuantArgs
+from executorch.backends.arm.quantizer import (
+    get_symmetric_a16w8_quantization_config,
+    TOSAQuantizer,
+)
 from executorch.backends.arm.test import common
+from executorch.backends.arm.test.tester.quantize import ArmQuantize
 from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
+from executorch.backends.test.harness.stages import StageType
+from executorch.exir.dialects._ops import ops as exir_ops
 
 input_t = Tuple[torch.Tensor]  # Input x
 
@@ -27,8 +35,28 @@ class Sigmoid(torch.nn.Module):
 
 
 @common.parametrize("test_data", Sigmoid.test_data)
-def test_insert_table_ops_tosa_INT(test_data: input_t) -> None:
+@pytest.mark.parametrize("activation_dtype", (torch.int8, torch.int16))
+def test_insert_table_ops_tosa_INT(test_data: input_t, activation_dtype) -> None:
     module = Sigmoid()
+    source_metadata = {
+        "nn_module_stack": {"sigmoid": ("sigmoid", torch.nn.Sigmoid)},
+        "source_fn_stack": [("sigmoid", torch.sigmoid)],
+        "debug_handle": 987654321,
+    }
+    source_trace = "originating sigmoid stack trace"
+
+    def set_source_metadata(
+        ep: torch.export.ExportedProgram,
+    ) -> torch.export.ExportedProgram:
+        (source,) = [
+            node
+            for node in ep.graph.nodes
+            if node.target == exir_ops.edge.aten.sigmoid.default
+        ]
+        source.meta.update(source_metadata)
+        source.meta["stack_trace"] = source_trace
+        return ep
+
     pipeline = PassPipeline[input_t](
         module,
         test_data,
@@ -41,11 +69,30 @@ def test_insert_table_ops_tosa_INT(test_data: input_t) -> None:
         },
         ops_not_after_pass=["executorch_exir_dialects_edge__ops_aten_sigmoid_default"],
         pass_list=[FoldAndAnnotateQParamsPass],
+        pass_functions=[set_source_metadata],
         passes_with_exported_program=[InsertTableOpsPass],
+        tosa_extensions=["int16"] if activation_dtype == torch.int16 else [],
     )
+    if activation_dtype == torch.int16:
+        quantizer = TOSAQuantizer(pipeline.tosa_spec)
+        config = get_symmetric_a16w8_quantization_config()
+        quantizer.set_global(config)
+        pipeline.change_args(
+            "quantize", ArmQuantize(quantizer, quantization_config=config)
+        )
     pipeline.pop_stage(-1)  # Do not compare output
 
     pipeline.run()
+
+    ep = pipeline.tester.get_artifact(StageType.RUN_PASSES).exported_program()
+    targets = [exir_ops.backend.tosa.TABLE.default]
+    if activation_dtype == torch.int16:
+        targets.append(exir_ops.backend.tosa.RESCALE.default)
+    for target in targets:
+        (generated,) = [node for node in ep.graph.nodes if node.target == target]
+        for key, value in source_metadata.items():
+            assert generated.meta.get(key) == value, (generated.name, key)
+        assert source_trace in generated.meta.get("stack_trace", "")
 
 
 def test_generate_8bit_table_domain_covers_full_int8_range() -> None:
