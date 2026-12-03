@@ -792,9 +792,7 @@ def load_torchao_model(
     """Load native 8da4w weights; packing for a backend happens at export."""
     if activation_dtype != torch.bfloat16:
         raise ValueError("The 8da4w checkpoint requires BF16 activations")
-    from executorch.examples.models.muse_glimmer._quantize_ptq import (
-        Int4WeightInt8ActTensor,
-    )
+    from executorch.examples.models.muse_glimmer.model import Int4WeightInt8ActTensor
     from executorch.examples.models.muse_glimmer.model.model import (
         materialize_runtime_buffers,
         MuseGlimmerModel,

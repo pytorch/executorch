@@ -79,9 +79,7 @@ class _Embedding(_PackedWeight):
 
 def replace_8da4w_weights(model: nn.Module, *, packed_linear=None) -> None:
     """Replace eager tensor subclasses with export modules that retain the packed weight codes."""
-    from executorch.examples.models.muse_glimmer._quantize_ptq import (
-        Int4WeightInt8ActTensor,
-    )
+    from executorch.examples.models.muse_glimmer.model import Int4WeightInt8ActTensor
     from executorch.examples.models.muse_glimmer.model.model import RMSNorm
 
     for name, child in list(model.named_modules()):
