@@ -17,7 +17,7 @@ import gguf
 import torch
 from executorch.backends.native import get_default_compile_config
 from executorch.backends.native.custom_ops import gated_delta_rule_op
-from executorch.backends.native.examples.hf_llm import export_hf_llm
+from executorch.backends.native.examples.hf_llm import export_hf_llm, source_metadata
 from executorch.backends.native.examples.hf_llm.export_hf_llm import (
     _check_attention_args,
     _DECODE_STEPS,
@@ -1667,12 +1667,146 @@ class ExportHfLlmTest(unittest.TestCase):
         load.assert_not_called()
         self.assertIn("--dequantize_gguf needs --gguf", stderr.getvalue())
 
+    def test_main_pins_source_for_loading_and_metadata(self) -> None:
+        revision = "1" * 40
+        provenance = {
+            "general.source.repo_url": "https://huggingface.co/org/model",  # @lint-ignore
+            "general.source.revision": revision,
+        }
+        argv = ["export_hf_llm", "--model", "org/model", "--output", "out.ptn"]
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(
+                export_hf_llm, "resolve_hf_source", return_value=(revision, provenance)
+            ) as source,
+            mock.patch.object(export_hf_llm, "_load") as load,
+            mock.patch.object(export_hf_llm, "LastTokenLM") as wrapper,
+            mock.patch.object(export_hf_llm, "export") as export,
+            mock.patch.object(export_hf_llm, "to_native") as package,
+            mock.patch.object(export_hf_llm, "report_lowering"),
+        ):
+            wrapper.return_value.eval.return_value.tokens_per_call = None
+            export_hf_llm.main()
+        source.assert_called_once_with("org/model")
+        load.assert_called_once_with(
+            "org/model",
+            0,
+            False,
+            empty_weights=False,
+            offgraph_cache=False,
+            revision=revision,
+        )
+        package.assert_called_once_with(export.return_value, metadata=provenance)
+        self.assertNotIn(
+            "get_logits_to_keep_mode", package.call_args.kwargs["metadata"]
+        )
+
+    def test_main_recovers_one_source_pin_before_loading_samples(self) -> None:
+        commit = "4" * 40
+        argv = [
+            "export_hf_llm",
+            "--model",
+            "org/model",
+            "--output",
+            "out.ptn",
+            "--samples",
+            "1",
+        ]
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(source_metadata, "resolve_revision", return_value=None),
+            mock.patch.object(
+                source_metadata,
+                "hf_hub_download",
+                return_value=f"/cache/models--org--model/snapshots/{commit}/config.json",
+            ) as config,
+            mock.patch.object(
+                export_hf_llm, "_sample_prompts", return_value=[]
+            ) as samples,
+            mock.patch.object(export_hf_llm, "_load") as load,
+            mock.patch.object(export_hf_llm, "LastTokenLM") as wrapper,
+            mock.patch.object(export_hf_llm, "export"),
+            mock.patch.object(export_hf_llm, "to_native") as package,
+            mock.patch.object(export_hf_llm, "report_lowering"),
+        ):
+            wrapper.return_value.eval.return_value.tokens_per_call = None
+            export_hf_llm.main()
+        config.assert_called_once_with("org/model", "config.json", revision=None)
+        revision = load.call_args.kwargs["revision"]
+        self.assertEqual(revision.resolved, commit)
+        self.assertIs(samples.call_args.kwargs["revision"], revision)
+        self.assertEqual(
+            package.call_args.kwargs["metadata"]["general.source.revision"], commit
+        )
+
+    def test_main_loads_normally_when_source_revision_is_unknown(self) -> None:
+        argv = [
+            "export_hf_llm",
+            "--model",
+            "org/model",
+            "--output",
+            "out.ptn",
+            "--samples",
+            "1",
+        ]
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(source_metadata, "resolve_revision", return_value=None),
+            mock.patch.object(
+                source_metadata, "hf_hub_download", side_effect=OSError("offline")
+            ),
+            mock.patch.object(
+                export_hf_llm, "_sample_prompts", return_value=[]
+            ) as samples,
+            mock.patch.object(export_hf_llm, "_load") as load,
+            mock.patch.object(export_hf_llm, "LastTokenLM") as wrapper,
+            mock.patch.object(export_hf_llm, "export"),
+            mock.patch.object(export_hf_llm, "to_native") as package,
+            mock.patch.object(export_hf_llm, "report_lowering"),
+        ):
+            wrapper.return_value.eval.return_value.tokens_per_call = None
+            export_hf_llm.main()
+        self.assertIsNone(load.call_args.kwargs["revision"])
+        self.assertIsNone(samples.call_args.kwargs["revision"])
+        self.assertEqual(
+            package.call_args.kwargs["metadata"],
+            {
+                "general.source.repo_url": "https://huggingface.co/org/model",  # @lint-ignore
+            },
+        )
+
+    def test_load_and_tokenizer_receive_the_resolved_source_revision(self) -> None:
+        revision = "1" * 40
+        model = _tiny()
+        with (
+            mock.patch.object(
+                export_hf_llm.AutoConfig, "from_pretrained", return_value=model.config
+            ) as config,
+            mock.patch.object(
+                export_hf_llm.AutoModelForCausalLM,
+                "from_pretrained",
+                return_value=model,
+            ) as weights,
+        ):
+            _load("org/model", 0, False, False, revision=revision)
+        config.assert_called_once_with("org/model", revision=revision)
+        self.assertEqual(weights.call_args.kwargs["revision"], revision)
+        with mock.patch.object(
+            export_hf_llm.AutoTokenizer, "from_pretrained"
+        ) as tokenizer:
+            tokenizer.return_value.encode.return_value = [3, 4]
+            _sample_prompts("org/model", 1, 8, 16, revision=revision)
+        tokenizer.assert_called_once_with("org/model", revision=revision)
+
     def test_main_takes_the_package_before_the_lowering_report(self) -> None:
         argv = ["export_hf_llm", "--model", "config", "--output", "out.ptn"]
         calls = mock.Mock()
         with (
             mock.patch.object(sys, "argv", argv),
             mock.patch.object(export_hf_llm, "_load"),
+            mock.patch.object(
+                export_hf_llm, "resolve_hf_source", return_value=(None, {})
+            ),
             mock.patch.object(export_hf_llm, "LastTokenLM") as wrapper,
             mock.patch.object(export_hf_llm, "export") as export,
             mock.patch.object(export_hf_llm, "to_native", calls.to_native),
@@ -1699,13 +1833,21 @@ class ExportHfLlmTest(unittest.TestCase):
                 mock.patch.object(sys, "argv", argv),
                 mock.patch.object(export_hf_llm, "_load") as load,
                 mock.patch.object(
+                    export_hf_llm, "resolve_hf_source", return_value=(None, {})
+                ),
+                mock.patch.object(
                     export_hf_llm, "load_gguf", side_effect=RuntimeError("loaded")
                 ) as load_gguf,
             ):
                 with self.assertRaisesRegex(RuntimeError, "loaded"):
                     export_hf_llm.main()
                 load.assert_called_once_with(
-                    "config", 0, False, empty_weights=True, offgraph_cache=False
+                    "config",
+                    0,
+                    False,
+                    empty_weights=True,
+                    offgraph_cache=False,
+                    revision=None,
                 )
                 load_gguf.assert_called_once_with(
                     load.return_value,
