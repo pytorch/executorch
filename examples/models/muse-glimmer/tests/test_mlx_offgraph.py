@@ -10,6 +10,7 @@ import copy
 import tempfile
 import unittest
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import patch
 
 import torch
@@ -379,6 +380,62 @@ class MLXOffgraphTest(unittest.TestCase):
             )
             self.assertEqual(logits.shape, (1, 1, CONFIG.vocab_size))
             self.assertEqual(hidden.shape, (1, 4, CONFIG.dim))
+
+    def test_dflash2_pairtree_export_keeps_draft_forward(self):
+        """--dflash2-pairtree adds draft_forward_pairtree and leaves the plain
+        program's methods and weights byte for byte as they were."""
+        from executorch.examples.models.muse_glimmer.export.export_dflash import (
+            DFLASH2_PAIRTREE_METHOD,
+        )
+        from executorch.examples.models.muse_glimmer.tests.export_mlx_dflash_fixture import (
+            export_fixture,
+        )
+        from executorch.exir._serialize._program import deserialize_pte_binary
+
+        programs = []
+        with tempfile.TemporaryDirectory() as directory:
+            for pairtree in (False, True):
+                path = Path(directory) / str(pairtree)
+                export_fixture(path, -1, controlled=False, pairtree=pairtree)
+                programs.append(
+                    deserialize_pte_binary((path / "model.pte").read_bytes())
+                )
+        plain, pairtree = programs
+        names = [{p.name for p in pte.program.execution_plan} for pte in programs]
+        self.assertEqual(names[1] - names[0], {DFLASH2_PAIRTREE_METHOD})
+
+        def method(pte, name):
+            # The plan with each delegate's payload in place of its index.
+            plan = next(p for p in pte.program.execution_plan if p.name == name)
+            delegates = [
+                (
+                    d.id,
+                    d.processed.location,
+                    d.compile_specs,
+                    pte.program.backend_delegate_data[d.processed.index].data,
+                )
+                for d in plan.delegates
+            ]
+            return replace(plan, delegates=[]), delegates
+
+        for name in names[0]:
+            self.assertEqual(method(plain, name), method(pairtree, name), name)
+
+        def named(pte):
+            data = pte.named_data
+            return {
+                key: bytes(data.buffers[entry.buffer_index])
+                for key, entry in data.pte_data.items()
+            }
+
+        plain_named = named(plain)
+        self.assertEqual(
+            {key: named(pairtree)[key] for key in plain_named}, plain_named
+        )
+        # The PairTree method shares the draft's weights.
+        self.assertEqual(
+            len(plain.named_data.buffers), len(pairtree.named_data.buffers)
+        )
 
     def test_legacy_forward_last_logits(self):
         original = _model()

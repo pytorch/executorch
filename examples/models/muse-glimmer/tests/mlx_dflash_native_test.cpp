@@ -7,6 +7,7 @@
  */
 
 #include <executorch/backends/mlx/runtime/backend_options.h>
+#include <executorch/examples/models/muse-glimmer/runtime/dflash_mode.h>
 #include <executorch/examples/models/muse-glimmer/runtime/mlx_executor.h>
 #include <executorch/extension/llm/batching/executor_utils.h>
 #include <executorch/extension/tensor/tensor_ptr_maker.h>
@@ -18,10 +19,13 @@
 #include <cmath>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace llm = executorch::extension::llm;
@@ -47,13 +51,19 @@ b::Input input(b::SessionId sid, int position, Tokens tokens) {
       position};
 }
 
-std::unique_ptr<b::Executor>
-create(const std::string& path, int proposals, bool speculative = true) {
+std::unique_ptr<b::Executor> create(
+    const std::string& path,
+    int proposals,
+    bool speculative = true,
+    std::optional<int> tree_budget = 0,
+    bool serial_only = false) {
   llm::MuseGlimmerBackendConfig config;
   config.model_path = path;
   config.max_sessions = 4;
   config.use_dflash = speculative;
   config.dflash_n_draft = speculative ? proposals : 0;
+  config.dflash_tree_budget = speculative ? tree_budget : std::nullopt;
+  config.dflash_serial_only = serial_only;
   auto backend = llm::MuseGlimmerMLXExecutor::create(config);
   require(backend.ok(), "production factory rejected fixture");
   auto executor = std::move(backend->executor);
@@ -196,8 +206,9 @@ void check_input_anchors(const std::string& path) {
 void check_temperature(
     const std::string& path,
     bool speculative,
-    bool input_anchor = false) {
-  auto executor = create(path, 3, speculative);
+    bool input_anchor = false,
+    int tree_budget = 0) {
+  auto executor = create(path, 3, speculative, tree_budget);
   const size_t maximum = speculative ? (input_anchor ? 4 : 5) : 1;
   const size_t minimum = speculative && !input_anchor ? 2 : 1;
   for (int variant = 0; variant < 4; ++variant) {
@@ -378,6 +389,36 @@ void check_sampling_schedules(const std::string& path) {
   }
 }
 
+} // namespace
+
+namespace executorch::extension::llm {
+struct MuseGlimmerMLXTestPeer {
+  // Each session's target sequence and position, draft sequence, and the
+  // target hidden rows the draft has not consumed yet, in session order.
+  static std::string state(const MuseGlimmerMLXExecutor& executor) {
+    std::map<b::SessionId, const MuseGlimmerMLXExecutor::SessionState*> order;
+    for (const auto& [sid, state] : executor.sessions_) {
+      order[sid] = &state;
+    }
+    std::string out;
+    for (const auto& [sid, state] : order) {
+      out += std::to_string(sid) + ":" + std::to_string(state->seq_id) + ":" +
+          std::to_string(executor.ctl_->pos(state->seq_id)) + ":" +
+          std::to_string(state->draft_id) + ":";
+      out.append(state->hidden.begin(), state->hidden.end());
+      out += ";";
+    }
+    return out;
+  }
+  static bool loaded(const MuseGlimmerMLXExecutor& executor, const char* name) {
+    return executor.module_->is_method_loaded(name);
+  }
+};
+} // namespace executorch::extension::llm
+
+namespace {
+using Peer = llm::MuseGlimmerMLXTestPeer;
+
 std::vector<Tokens> generate(
     b::Executor& executor,
     const std::vector<Tokens>& prompts,
@@ -444,9 +485,235 @@ std::vector<Tokens> generate(
   return completions;
 }
 
+struct Script {
+  std::vector<Tokens> tokens; // per session, every turn
+  std::vector<bool> sampled; // per entry of `tokens`
+  std::vector<std::vector<bool>> emitted; // per token: an executor output
+  std::vector<std::string> states; // Peer::state after every execution
+  bool draft_loaded = false, pairtree_loaded = false;
+  llm::MuseGlimmerMLXDFlashStats stats;
+};
+
+// `sessions` sessions, every third one sampled, decode at least 8 tokens.
+// Then the first is closed and a new session opened, every other session
+// takes a second turn, and the open sessions decode at least 6 more tokens.
+Script run_script(
+    const std::string& path,
+    int sessions,
+    std::optional<int> tree_budget,
+    bool serial_only,
+    bool all_sampled = false,
+    bool one_turn = false) {
+  llm::MuseGlimmerBackendConfig config;
+  config.model_path = path;
+  config.max_sessions = sessions + 1;
+  config.use_dflash = true;
+  config.dflash_tree_budget = tree_budget;
+  config.dflash_serial_only = serial_only;
+  auto backend = llm::MuseGlimmerMLXExecutor::create(config);
+  require(backend.ok(), "production factory rejected fixture");
+  auto& executor =
+      static_cast<llm::MuseGlimmerMLXExecutor&>(*backend->executor);
+  require(executor.initialize(), "executor initialization failed");
+  struct Slot {
+    b::SessionId sid;
+    Tokens history; // prompts and outputs
+    std::vector<bool> emitted; // per history token
+    size_t fed = 0; // history tokens in the session's context
+    size_t goal = 0; // history size to stop at
+    bool sampled = false;
+  };
+  constexpr size_t kRoom = 24; // below the fixture's 32-token context
+  std::vector<Slot> slots;
+  auto open = [&](int seed) {
+    const auto sid = executor.open_session();
+    require(sid.has_value(), "script session allocation failed");
+    executor.set_sampling(
+        *sid,
+        all_sampled || seed % 3 == 2 ? b::SamplingParams{0.8f, 0.9f, 7}
+                                     : b::SamplingParams{},
+        42 + seed);
+    Tokens prompt;
+    for (int k = 0; k < 2 + seed % 5; ++k) {
+      prompt.push_back(1 + (17 * seed + 5 * k) % 60);
+    }
+    slots.push_back(
+        {*sid,
+         prompt,
+         std::vector<bool>(prompt.size(), false),
+         0,
+         0,
+         all_sampled || seed % 3 == 2});
+  };
+  Script result;
+  auto decode = [&](size_t tokens) {
+    for (auto& slot : slots) {
+      slot.goal = std::min(kRoom, slot.history.size() + tokens);
+    }
+    while (true) {
+      b::BatchInput batch;
+      std::vector<Slot*> fed;
+      for (auto& slot : slots) {
+        if (slot.history.size() < slot.goal) {
+          batch.inputs.push_back(input(
+              slot.sid,
+              static_cast<int>(slot.fed),
+              Tokens(slot.history.begin() + slot.fed, slot.history.end())));
+          slot.fed = slot.history.size();
+          fed.push_back(&slot);
+        }
+      }
+      if (fed.empty()) {
+        return;
+      }
+      b::BatchOutput out;
+      require(executor.execute(batch, out), "script execution failed");
+      require(out.outputs.size() == fed.size(), "script output count");
+      for (size_t i = 0; i < fed.size(); ++i) {
+        require(
+            out.outputs[i] && !out.outputs[i]->tokens.empty(),
+            "script output missing");
+        const auto& tokens = out.outputs[i]->tokens;
+        fed[i]->history.insert(
+            fed[i]->history.end(), tokens.begin(), tokens.end());
+        fed[i]->emitted.resize(fed[i]->history.size(), true);
+        // The last output is fed with the next input.
+        fed[i]->fed = fed[i]->history.size() - 1;
+      }
+      result.states.push_back(Peer::state(executor));
+    }
+  };
+  for (int i = 0; i < sessions; ++i) {
+    open(i);
+  }
+  auto record = [&](const Slot& slot) {
+    result.tokens.push_back(slot.history);
+    result.sampled.push_back(slot.sampled);
+    result.emitted.push_back(slot.emitted);
+  };
+  if (one_turn) {
+    decode(16);
+    for (const auto& slot : slots) {
+      record(slot);
+    }
+    result.stats = executor.stats();
+    return result;
+  }
+  decode(8);
+  record(slots.front());
+  executor.close_session(slots.front().sid);
+  slots.erase(slots.begin());
+  open(sessions);
+  for (size_t i = 1; i < slots.size(); i += 2) {
+    auto& history = slots[i].history;
+    if (history.size() + 4 < kRoom) {
+      history.insert(history.end(), {3, 5, 8, 13});
+      slots[i].emitted.resize(history.size(), false);
+    }
+  }
+  decode(6);
+  for (const auto& slot : slots) {
+    record(slot);
+  }
+  result.stats = executor.stats();
+  result.draft_loaded = Peer::loaded(executor, "draft_forward");
+  result.pairtree_loaded = Peer::loaded(executor, llm::kDFlash2PairTreeMethod);
+  return result;
+}
+
+// The fixture exporter writes the plain and PairTree programs in one process
+// from the same weights. Serial-only on the PairTree program must then be
+// bit-identical to Serial DFlash2 on the plain one: tokens, and after every
+// execution each session's positions and pending target hidden rows; it
+// never loads draft_forward_pairtree. PairTree DFlash2 verifies sampled
+// sessions' Serial DFlash2 chains inside its tree rounds: with only sampled
+// sessions it must match Serial DFlash2 the same way, and beside greedy
+// sessions every session must emit Serial DFlash2's tokens. `accepts_trees`:
+// the fixture's trees accept differently from its chains, so PairTree must
+// differ in its positions, or the check proves nothing.
+void check_serial_only_identity(
+    const std::string& plain,
+    const std::string& pairtree,
+    int sessions,
+    bool accepts_trees) {
+  const auto expected =
+      run_script(plain + "/model.pte", sessions, std::nullopt, false);
+  for (const auto& [budget, serial_only] :
+       {std::pair{std::optional<int>{}, true},
+        std::pair{std::optional<int>{0}, false}}) {
+    const auto actual =
+        run_script(pairtree + "/model.pte", sessions, budget, serial_only);
+    require(
+        actual.tokens == expected.tokens && actual.states == expected.states &&
+            actual.draft_loaded && !actual.pairtree_loaded,
+        "serial-only differs from Serial DFlash2 on the plain program");
+  }
+  const auto sampled =
+      run_script(plain + "/model.pte", sessions, std::nullopt, false, true);
+  const auto tree_sampled =
+      run_script(pairtree + "/model.pte", sessions, std::nullopt, false, true);
+  require(
+      tree_sampled.tokens == sampled.tokens &&
+          tree_sampled.states == sampled.states && !tree_sampled.draft_loaded &&
+          tree_sampled.pairtree_loaded,
+      "PairTree mode changed sampled sessions' Serial DFlash2 rounds");
+  const auto tree =
+      run_script(pairtree + "/model.pte", sessions, std::nullopt, false);
+  require(
+      tree.pairtree_loaded && !tree.draft_loaded && tree.stats.tree_cycles > 0,
+      "PairTree DFlash2 did not draft with draft_forward_pairtree alone");
+  // Through the replaced session and the second turns, every token a greedy
+  // session emits is the target's greedy token after the ones before it.
+  size_t checked = 0;
+  {
+    auto target = create(pairtree + "/model.pte", 0, false);
+    for (size_t s = 0; s < tree.tokens.size(); ++s) {
+      const auto& history = tree.tokens[s];
+      for (size_t p = 0; p < history.size() && !tree.sampled[s]; ++p) {
+        if (!tree.emitted[s][p]) {
+          continue;
+        }
+        const Tokens context(history.begin(), history.begin() + p);
+        require(
+            generate(*target, {context}, 1)[0][0] == history[p],
+            "PairTree DFlash2 emitted a token target-only decoding would not");
+        ++checked;
+      }
+    }
+    require(checked > 0, "the script emitted no greedy token");
+  }
+  // One turn of the same sessions: rounds commit different lengths, so each
+  // session stops at a different length, but every token both runs emitted
+  // must agree.
+  const auto serial_turn = run_script(
+      plain + "/model.pte", sessions, std::nullopt, false, false, true);
+  const auto tree_turn = run_script(
+      pairtree + "/model.pte", sessions, std::nullopt, false, false, true);
+  int compared_sampled = 0;
+  for (size_t i = 0; i < tree_turn.tokens.size(); ++i) {
+    const auto& a = tree_turn.tokens[i];
+    const auto& b = serial_turn.tokens[i];
+    const size_t n = std::min(a.size(), b.size());
+    require(
+        std::equal(a.begin(), a.begin() + n, b.begin()) && n >= 12,
+        "PairTree DFlash2 changed a session's tokens in a mixed batch");
+    compared_sampled += tree_turn.sampled[i];
+  }
+  require(
+      sessions < 3 || compared_sampled > 0, "the script sampled no session");
+  require(tree_turn.stats.tree_cycles > 0, "the mixed turn verified no tree");
+  require(
+      !accepts_trees || tree.states != expected.states,
+      "the identity check cannot tell PairTree from Serial DFlash2");
+  std::cout << "serial-only identity: " << pairtree << ", " << sessions
+            << " sessions, " << expected.states.size() << " executions, "
+            << checked << " PairTree greedy tokens checked\n";
+}
+
 void check_random_continuations(
     const std::string& path,
-    const std::vector<int>& proposal_counts) {
+    const std::vector<int>& proposal_counts,
+    std::optional<int> tree_budget = 0) {
   const std::vector<Tokens> prompts{{1, 2, 3}, {9, 5, 11, 2}, {17, 42}};
   std::vector<Tokens> expected;
   {
@@ -469,14 +736,16 @@ void check_random_continuations(
         "packed target-only continuation differs");
   }
   for (int proposals : proposal_counts) {
-    auto executor = create(path, proposals);
+    auto executor = create(path, proposals, true, tree_budget);
     const auto actual = generate(*executor, prompts, 20);
     if (actual != expected) {
       for (size_t owner = 0; owner < actual.size(); ++owner) {
         for (size_t step = 0; step < actual[owner].size(); ++step) {
           if (actual[owner][step] != expected[owner][step]) {
-            std::cerr << "proposals=" << proposals << " owner=" << owner
-                      << " step=" << step << " actual=" << actual[owner][step]
+            std::cerr << "proposals=" << proposals
+                      << " tree_budget=" << tree_budget.value_or(-1)
+                      << " owner=" << owner << " step=" << step
+                      << " actual=" << actual[owner][step]
                       << " expected=" << expected[owner][step] << '\n';
             break;
           }
@@ -890,6 +1159,123 @@ int main(int argc, char** argv) {
       check_draft_numerics(root + "/quantized", proposals);
     }
     check_random_continuations(root + "/quantized/model.pte", {1, 7, 15});
+    // PairTree verification: packed, sliced, rewound and cloned sessions match
+    // target-only greedy decoding at every budget, as does linear
+    // verification of the same artifacts.
+    for (const char* fixture : {"/random_pairtree", "/quantized_pairtree"}) {
+      const auto path = root + fixture + "/model.pte";
+      const bool quantized = fixture == std::string("/quantized_pairtree");
+      check_random_continuations(path, {quantized ? 15 : 3});
+      for (int budget : {1, 3, 7, 15, 31}) {
+        check_random_continuations(path, {quantized ? 15 : 3}, budget);
+      }
+    }
+    {
+      // The production-geometry draft's candidate tables are never refused.
+      auto executor =
+          create(root + "/quantized_pairtree/model.pte", 15, true, 15);
+      generate(*executor, {{1, 2, 3}, {9, 5, 11, 2}, {17, 42}}, 20);
+      const auto stats =
+          static_cast<llm::MuseGlimmerMLXExecutor&>(*executor).stats();
+      require(
+          stats.tree_cycles > 0 && stats.tree_fallback_cycles == 0,
+          "the quantized PairTree fixture fell back to Serial DFlash2");
+    }
+    check_random_continuations(root + "/random_pairtree/model.pte", {1, 2}, 7);
+    // Without a budget, a PairTree program runs PairTree DFlash2 at the
+    // default budget.
+    check_random_continuations(
+        root + "/random_pairtree/model.pte", {3}, std::nullopt);
+    for (int sessions : {4, 16}) {
+      // When the builder refuses every candidate table, PairTree DFlash2 runs
+      // every round as Serial DFlash2 does; with the valid tables of the same
+      // weights it runs trees and differs.
+      const auto plain =
+          run_script(root + "/random/model.pte", sessions, std::nullopt, false);
+      const auto refused = run_script(
+          root + "/random_refused_pairtree/model.pte",
+          sessions,
+          std::nullopt,
+          false);
+      const auto valid = run_script(
+          root + "/random_pairtree/model.pte", sessions, std::nullopt, false);
+      require(
+          refused.tokens == plain.tokens && refused.states == plain.states &&
+              refused.pairtree_loaded && !refused.draft_loaded &&
+              refused.stats.tree_cycles == 0 &&
+              refused.stats.tree_fallback_cycles > 0 &&
+              valid.stats.tree_cycles > 0 && valid.states != plain.states,
+          "refused tree tables did not fall back to Serial DFlash2");
+    }
+    for (const auto& [plain, pairtree, accepts_trees] :
+         {std::tuple{"/random", "/random_pairtree", true},
+          std::tuple{"/reject_-1", "/reject_-1_pairtree", false},
+          std::tuple{"/quantized", "/quantized_pairtree", false}}) {
+      for (int sessions : {1, 4, 16}) {
+        check_serial_only_identity(
+            root + plain, root + pairtree, sessions, accepts_trees);
+      }
+    }
+    {
+      // A one-node tree accepts at most one proposal per round, whatever the
+      // linear proposal count.
+      auto executor =
+          create(root + "/reject_-1_pairtree/model.pte", 3, true, 1);
+      const auto sid = executor->open_session();
+      require(sid.has_value(), "tree session allocation failed");
+      require(
+          forward(*executor, *sid, 0, {1, 2}).size() == 3 &&
+              forward(*executor, *sid, 4, {7}).size() == 2,
+          "tree verification did not bound the accepted path");
+      executor->close_session(*sid);
+    }
+    {
+      // A wider tree accepts several nodes per round on the always-accepting
+      // fixture. A greedy owner keeps its tree beside a sampled owner, whose
+      // Serial DFlash2 chain shares the round's one target forward.
+      auto executor =
+          create(root + "/reject_-1_pairtree/model.pte", 3, true, 7);
+      const auto sid = executor->open_session();
+      require(sid.has_value(), "tree session allocation failed");
+      int position = 0;
+      Tokens tokens{1, 2};
+      size_t longest = 0;
+      while (position + static_cast<int>(tokens.size()) <= 24) {
+        const auto output = forward(*executor, *sid, position, tokens);
+        longest = std::max(longest, output.size());
+        position += static_cast<int>(tokens.size() + output.size()) - 1;
+        tokens = {output.back()};
+      }
+      require(longest >= 4, "tree verification never accepted two nodes");
+      executor->close_session(*sid);
+      auto bounded = create(root + "/reject_-1_pairtree/model.pte", 3, true, 1);
+      const auto greedy = bounded->open_session();
+      const auto sampled = bounded->open_session();
+      require(greedy && sampled, "mixed session allocation failed");
+      bounded->set_sampling(*greedy, {}, 42);
+      bounded->set_sampling(*sampled, {0.8f, 1.0f, 0}, 42);
+      b::BatchInput batch;
+      batch.inputs = {input(*greedy, 0, {1, 2}), input(*sampled, 0, {1, 2})};
+      b::BatchOutput output;
+      auto& mlx = static_cast<llm::MuseGlimmerMLXExecutor&>(*bounded);
+      const auto before = mlx.stats();
+      require(bounded->execute(batch, output), "mixed execution failed");
+      require(
+          output.outputs.size() == 2 && output.outputs[0] &&
+              output.outputs[0]->tokens == Tokens(3, 7) && output.outputs[1] &&
+              !output.outputs[1]->tokens.empty(),
+          "a sampled owner changed a greedy owner's tree round");
+      // The prefill, then one forward for the tree and the chain.
+      const auto after = mlx.stats();
+      require(
+          after.target_forwards - before.target_forwards == 2 &&
+              after.tree_cycles - before.tree_cycles == 1 &&
+              after.tree_fallback_cycles == before.tree_fallback_cycles,
+          "the mixed round did not verify in one target forward");
+    }
+    // Sampled sessions fall back to linear verification.
+    check_temperature(root + "/reject_-1_pairtree/model.pte", true, false, 15);
+    check_temperature(root + "/reject_-1_pairtree/model.pte", true, true, 15);
     check_cycles(root + "/legacy/model.pte", 3, -1);
     check_temperature(root + "/reject_-1/model.pte", false);
     check_temperature(root + "/reject_-1/model.pte", true);
@@ -911,6 +1297,92 @@ int main(int argc, char** argv) {
         llm::MuseGlimmerMLXExecutor::create(invalid).error() ==
             executorch::runtime::Error::InvalidArgument,
         "out-of-range proposal count was accepted");
+    invalid.dflash_n_draft = 0;
+    invalid.dflash_tree_budget = 7;
+    require(
+        llm::MuseGlimmerMLXExecutor::create(invalid).error() ==
+            executorch::runtime::Error::InvalidProgram,
+        "tree verification was accepted without PairTree draft outputs");
+    invalid.model_path = root + "/random_pairtree/model.pte";
+    invalid.dflash_tree_budget = 32;
+    std::string note;
+    require(
+        llm::MuseGlimmerMLXExecutor::create(invalid, &note).error() ==
+                executorch::runtime::Error::InvalidArgument &&
+            note.find("exceeds the widest tree verify") != std::string::npos &&
+            note.find("(a tree verify takes at most 32 rows") !=
+                std::string::npos,
+        "a tree budget wider than one forward was accepted");
+    {
+      // A draft_forward_pairtree without the documented outputs is no PairTree
+      // method: the default runs Serial DFlash2, an explicit budget fails.
+      auto config = invalid;
+      config.model_path = root + "/random_invalid_pairtree/model.pte";
+      config.dflash_tree_budget = std::nullopt;
+      require(
+          llm::MuseGlimmerMLXExecutor::create(config, &note).ok() &&
+              note ==
+                  "MLX DFlash: Serial DFlash2 (the program has no valid "
+                  "draft_forward_pairtree (--dflash2-pairtree))",
+          "an invalid PairTree method did not fall back to Serial DFlash2");
+      config.dflash_tree_budget = 7;
+      require(
+          llm::MuseGlimmerMLXExecutor::create(config, &note).error() ==
+                  executorch::runtime::Error::InvalidProgram &&
+              note.find("needs a valid draft_forward_pairtree") !=
+                  std::string::npos &&
+              note.find("rows") == std::string::npos,
+          "an explicit budget accepted an invalid PairTree method");
+      // Extras without the logsumexp column are invalid too.
+      config.model_path = root + "/random_short_pairtree/model.pte";
+      config.dflash_tree_budget = std::nullopt;
+      require(
+          llm::MuseGlimmerMLXExecutor::create(config, &note).ok() &&
+              note.find("Serial DFlash2 (the program has no valid") !=
+                  std::string::npos,
+          "PairTree extras of the wrong shape were accepted");
+    }
+    {
+      // The note names the chosen mode and why.
+      auto config = invalid;
+      config.dflash_tree_budget = std::nullopt;
+      require(
+          llm::MuseGlimmerMLXExecutor::create(config, &note).ok() &&
+              note ==
+                  "MLX DFlash: PairTree DFlash2, tree budget 15 (default budget)",
+          "the PairTree note is wrong");
+      config.dflash_serial_only = true;
+      require(
+          llm::MuseGlimmerMLXExecutor::create(config, &note).ok() &&
+              note == "MLX DFlash: Serial DFlash2 (serial-only requested)",
+          "the serial-only note is wrong");
+    }
+    invalid.dflash_tree_budget = 7;
+    invalid.dflash_serial_only = true;
+    require(
+        llm::MuseGlimmerMLXExecutor::create(invalid).error() ==
+            executorch::runtime::Error::InvalidArgument,
+        "serial-only was accepted with a nonzero tree budget");
+    invalid.dflash_serial_only = false;
+    invalid.use_dflash = false;
+    require(
+        llm::MuseGlimmerMLXExecutor::create(invalid).error() ==
+            executorch::runtime::Error::InvalidArgument,
+        "a tree budget without DFlash was accepted");
+    invalid.dflash_tree_budget = std::nullopt;
+    invalid.dflash_serial_only = true;
+    require(
+        llm::MuseGlimmerMLXExecutor::create(invalid).error() ==
+            executorch::runtime::Error::InvalidArgument,
+        "serial-only without DFlash was accepted");
+    invalid.use_dflash = true;
+    invalid.dflash_serial_only = false;
+    invalid.dflash_tree_budget = -1;
+    require(
+        llm::MuseGlimmerMLXExecutor::create(invalid, &note).error() ==
+                executorch::runtime::Error::InvalidArgument &&
+            note.find("the tree budget is negative") != std::string::npos,
+        "a negative tree budget was accepted");
     std::cout
         << "Native MLX DFlash verification, fallback, replay, and legacy checks passed\n";
     return 0;

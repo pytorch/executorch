@@ -225,10 +225,8 @@ def export_dflash(
     mmproj loader and vision export contract to add ``vision_encoder``.
     """
     validate_dflash_export_options(backend, use_offgraph_kv_cache)
-    if pairtree and not (backend == "cuda" and use_offgraph_kv_cache):
-        raise ValueError(
-            "--dflash2-pairtree requires --backend cuda --use-offgraph-kv-cache"
-        )
+    if pairtree and not use_offgraph_kv_cache:
+        raise ValueError("--dflash2-pairtree requires --use-offgraph-kv-cache")
     # On CUDA only the cell layout takes tree steps; --kv-layout is CUDA's.
     if pairtree and backend == "cuda" and kv_layout != "cell":
         raise ValueError("--dflash2-pairtree on CUDA requires --kv-layout cell")
@@ -358,6 +356,7 @@ def export_dflash(
         activation_dtype,
         max_vision_patches,
         **({"use_offgraph_kv_cache": True} if use_offgraph_kv_cache else {}),
+        **({"pairtree": True} if pairtree else {}),
     )
 
 
@@ -613,11 +612,13 @@ def _export_dflash_mlx(
     activation_dtype: torch.dtype,
     max_vision_patches: int,
     use_offgraph_kv_cache: bool = False,
+    pairtree: bool = False,
 ) -> None:
     """Export the MLX DFlash contract.
 
     Always ``embed_text`` + ``target_forward_from_embeddings`` + ``draft_forward``,
-    with ``vision_encoder`` appended when a vision tower is present.
+    with ``vision_encoder`` appended when a vision tower is present and
+    ``draft_forward_pairtree`` with ``pairtree``.
     """
     import executorch.backends.mlx.custom_kernel_ops.gguf.patterns  # noqa: F401
     import executorch.backends.mlx.patterns  # noqa: F401
@@ -776,25 +777,43 @@ def _export_dflash_mlx(
                 else None
             ),
         )
+    draft_inputs = (
+        (
+            torch.zeros((sample_owners, exported_block_size), dtype=torch.long),
+            torch.randn(1, 2, n_target * dim, dtype=activation_dtype),
+            draft_input_pos,
+        )
+        + draft_extra
+        + proposal_inputs
+    )
+    draft_dynamic_shapes = (
+        (
+            {0: owner_dim, 1: block_dim},
+            {1: new_ctx_dim},
+            draft_shapes,
+        )
+        + ((draft_shapes,) if use_offgraph_kv_cache else ())
+        + proposal_shapes
+    )
     with common.BoundMethodForward(combined, combined.draft_forward), torch.no_grad():
         draft_ep = export(
-            combined,
-            (
-                torch.zeros((sample_owners, exported_block_size), dtype=torch.long),
-                torch.randn(1, 2, n_target * dim, dtype=activation_dtype),
-                draft_input_pos,
-            )
-            + draft_extra
-            + proposal_inputs,
-            dynamic_shapes=(
-                {0: owner_dim, 1: block_dim},
-                {1: new_ctx_dim},
-                draft_shapes,
-            )
-            + ((draft_shapes,) if use_offgraph_kv_cache else ())
-            + proposal_shapes,
-            strict=True,
+            combined, draft_inputs, dynamic_shapes=draft_dynamic_shapes, strict=True
         )
+    pairtree_ep = None
+    if pairtree:
+        print("=" * 60)
+        print(f"Exporting {DFLASH2_PAIRTREE_METHOD}...")
+        print("=" * 60)
+        with (
+            common.BoundMethodForward(combined, combined.draft_forward_pairtree),
+            torch.no_grad(),
+        ):
+            pairtree_ep = export(
+                combined,
+                draft_inputs,
+                dynamic_shapes=draft_dynamic_shapes,
+                strict=True,
+            )
 
     mutable_buffer_metadata = common.mutable_buffer_metadata(combined)
     del combined, target_model, draft_model
@@ -815,6 +834,8 @@ def _export_dflash_mlx(
         "embed_text": embed_text_ep,
         "draft_forward": draft_ep,
     }
+    if pairtree_ep is not None:
+        methods[DFLASH2_PAIRTREE_METHOD] = pairtree_ep
     if vision_ep is not None:
         methods["vision_encoder"] = vision_ep
     partitioner = {name: [MLXPartitioner()] for name in methods}
@@ -877,7 +898,7 @@ def _export_dflash_mlx(
         constant_methods=constant_methods,
     )
 
-    del target_from_embeddings_ep, embed_text_ep, draft_ep, vision_ep
+    del target_from_embeddings_ep, embed_text_ep, draft_ep, pairtree_ep, vision_ep
     gc.collect()
 
     et_program = et_prog.to_executorch(
@@ -1285,7 +1306,7 @@ def main() -> None:
         action="store_true",
         help="Also export draft_forward_pairtree, which adds the DFlash2 "
         "candidates' unary logits and logsumexp for PairTree DFlash2; "
-        "draft_forward is unchanged. A tree of B nodes for each of "
+        "draft_forward is unchanged. On CUDA, a tree of B nodes for each of "
         "--max-draft-owners sessions needs a static forward of at least "
         "owners * (B + 1) tokens in --forward-sizes.",
     )
