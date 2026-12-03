@@ -15,6 +15,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch, sentinel
 
+import torch
+
 from executorch.examples.models.muse_glimmer.export import export_solo
 from executorch.examples.models.muse_glimmer.loaders import checkpoint_loader as loaders
 from executorch.examples.models.muse_glimmer.model import model as model_module
@@ -231,6 +233,31 @@ class BatchingExportContextTest(unittest.TestCase):
                 self.assertEqual(self.config.max_seq_len, 4096)
                 self.assertEqual(self.export.call_args.kwargs["max_prefill_chunk"], 128)
                 self.assertTrue(self.export.call_args.kwargs["use_offgraph_kv_cache"])
+
+    def test_torchao_source(self):
+        """TorchAO uses its own loader, BF16, and the checkpoint's native context."""
+        with patch.object(
+            loaders, "load_torchao_model", return_value=(sentinel.model, self.config)
+        ) as loader:
+            self.run_cli("--torchao", max_seq_len=None)
+            loader.assert_called_once_with(
+                "unused-checkpoint",
+                max_seq_len=None,
+                activation_dtype=torch.bfloat16,
+                defer_runtime_buffers=True,
+            )
+            self.assertEqual(
+                self.export.call_args.kwargs["activation_dtype"], torch.bfloat16
+            )
+            with self.assertRaises(SystemExit):
+                self.run_cli("--torchao", activation_dtype="float16", max_seq_len=None)
+            for other in ("--gguf", "--mlx", "--checkpoint-dir", "--prequantized"):
+                with patch.object(
+                    sys, "argv", ["export_solo", "--torchao", "pt", other, "other"]
+                ), self.assertRaises(SystemExit):
+                    export_solo.main()
+            loader.assert_called_once()
+        self.loaders["load_prequantized_model"].assert_not_called()
 
     def test_offgraph_default_context_is_silent(self):
         for limit in (None, 131072):

@@ -756,12 +756,12 @@ def parse_dequant_int4_node(
         return None
     group_size = mlx_group_size
 
-    output_dtype = None
-    if len(node.args) > 4:
-        output_dtype = node.args[4]
-    elif "output_dtype" in node.kwargs:
-        output_dtype = node.kwargs["output_dtype"]
-
+    # Export elides the custom op's default BF16 dtype. Scales can be FP32.
+    output_dtype = (
+        node.args[4]
+        if len(node.args) > 4
+        else node.kwargs.get("output_dtype", torch.bfloat16)
+    )
     return qdata, scale, zero_point, group_size, output_dtype
 
 

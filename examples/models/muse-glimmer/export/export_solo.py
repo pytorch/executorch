@@ -6,7 +6,7 @@
 
 """Export a Muse Glimmer target checkpoint to ExecuTorch.
 
-Supports GGUF, consolidated BF16, prequantized, and MLX-affine inputs. Vision
+Supports GGUF, consolidated BF16, atomic safetensors, TorchAO 8da4w, and MLX-affine inputs. Vision
 exports add ``vision_encoder`` and write ``pos_embed.bin``.
 
 ``--use-offgraph-kv-cache`` keeps the KV cache out of the program and exports
@@ -126,7 +126,11 @@ def export_and_lower(
     max_cells: int = 65536,
     kv_layout: str = "cell",
     max_kv_seqs: int = 4,
+    *,
+    torchao_checkpoint: bool = False,
 ) -> None:
+    if torchao_checkpoint and (backend != "mlx" or activation_dtype != torch.bfloat16):
+        raise ValueError("TorchAO 8da4w export requires MLX and BF16 activations")
     if use_offgraph_kv_cache and use_turboquant:
         raise ValueError("off-graph KV cache and TurboQuant are mutually exclusive")
     if backend == "mlx" and use_offgraph_kv_cache:
@@ -176,6 +180,7 @@ def export_and_lower(
             vision_model=vision_model,
             pos_embed_table=pos_embed_table,
             max_vision_patches=max_vision_patches,
+            torchao_checkpoint=torchao_checkpoint,
         )
     else:
         raise ValueError(
@@ -923,6 +928,8 @@ def _export_mlx(
     pos_embed_table: torch.Tensor | None = None,
     max_vision_patches: int = 4096,
     use_offgraph_kv_cache: bool = False,
+    *,
+    torchao_checkpoint: bool = False,
 ) -> None:
     """Export to .pte via torch.export + MLX backend.
 
@@ -977,6 +984,12 @@ def _export_mlx(
     from torch.export import Dim, export
 
     has_vision = vision_model is not None
+    if torchao_checkpoint:
+        from executorch.examples.models.muse_glimmer.source_transformations.mlx_8da4w import (
+            replace_8da4w_weights,
+        )
+
+        replace_8da4w_weights(model)
 
     max_prefill = max_prefill_chunk
     # Trace dynamic axes with an example >= 2 to avoid specializing them to 1.
@@ -1002,7 +1015,9 @@ def _export_mlx(
     # activation dtype avoids MLX promoting (e.g. float16 ⊕ bfloat16 → float32)
     # in quantized_matmul, which would otherwise feed float32 into the fused
     # q5_k/q6_k kernels that are templated on the activation dtype.
-    model.to(activation_dtype)
+    # The 8da4w adapter already chose dtypes for its affine metadata and norm gains.
+    if not torchao_checkpoint:
+        model.to(activation_dtype)
     mutable_buffer_metadata = (
         None if use_offgraph_kv_cache else common.mutable_buffer_metadata(model)
     )
@@ -1082,7 +1097,7 @@ def _export_mlx(
     )
     et_prog = to_edge_transform_and_lower(
         programs,
-        transform_passes=get_default_passes(),
+        transform_passes=get_default_passes(fold_rms_norm_casts=not torchao_checkpoint),
         partitioner={name: [MLXPartitioner()] for name in programs},
         compile_config=EdgeCompileConfig(
             _check_ir_validity=False,
@@ -1142,7 +1157,12 @@ def main() -> None:
     src.add_argument(
         "--prequantized",
         default=None,
-        help="Path to a quantized checkpoint directory. Skips quantization.",
+        help="Path to an atomic quantized safetensors checkpoint directory.",
+    )
+    src.add_argument(
+        "--torchao",
+        metavar="DIR",
+        help="TorchAO checkpoint directory with model.pt and params.json (8da4w).",
     )
     src.add_argument(
         "--gguf",
@@ -1227,9 +1247,8 @@ def main() -> None:
         "--activation-dtype",
         default=None,
         choices=list(common.ACTIVATION_DTYPES),
-        help="Activation compute dtype (MLX backend only). Defaults to 'float16' "
-        "for --backend mlx and 'bfloat16' otherwise. For 'float16' the KV cache "
-        "and all unquantized weights/buffers are converted to fp16 too.",
+        help="Activation compute dtype. TorchAO 8da4w requires bfloat16. Other MLX "
+        "inputs default to float16; CUDA uses bfloat16.",
     )
     parser.add_argument(
         "--max-prefill-chunk",
@@ -1268,12 +1287,14 @@ def main() -> None:
 
     _validate_offgraph_prefill(parser, args)
 
+    activation_dtype = common.activation_dtype_for_cli(
+        parser,
+        args.backend,
+        args.activation_dtype,
+        torchao_flag="--torchao" if args.torchao else None,
+    )
     if args.backend == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA is required for the cuda backend.")
-
-    if args.activation_dtype is None:
-        args.activation_dtype = "float16" if args.backend == "mlx" else "bfloat16"
-    activation_dtype = common.ACTIVATION_DTYPES[args.activation_dtype]
     if args.backend != "mlx" and activation_dtype != torch.bfloat16:
         parser.error("--activation-dtype is only supported with --backend mlx.")
     if args.backend != "mlx" and args.max_prefill_chunk != 512:
@@ -1309,6 +1330,17 @@ def main() -> None:
         model, config = load_mlx_model(
             args.mlx,
             backend=args.backend,
+            max_seq_len=max_seq_len,
+            activation_dtype=activation_dtype,
+            **loader_kwargs,
+        )
+    elif args.torchao:
+        from executorch.examples.models.muse_glimmer.loaders.checkpoint_loader import (
+            load_torchao_model,
+        )
+
+        model, config = load_torchao_model(
+            args.torchao,
             max_seq_len=max_seq_len,
             activation_dtype=activation_dtype,
             **loader_kwargs,
@@ -1363,6 +1395,7 @@ def main() -> None:
         max_cells=args.max_cells,
         kv_layout=args.kv_layout,
         max_kv_seqs=args.max_kv_seqs,
+        torchao_checkpoint=args.torchao is not None,
     )
 
 

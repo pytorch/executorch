@@ -22,6 +22,18 @@ ACTIVATION_DTYPES: dict[str, torch.dtype] = {
 }
 
 
+def activation_dtype_for_cli(parser, backend, requested, *, torchao_flag=None):
+    if torchao_flag:
+        if backend != "mlx" or requested not in (None, "bfloat16"):
+            parser.error(
+                f"{torchao_flag} requires --backend mlx and bfloat16 activations"
+            )
+        return torch.bfloat16
+    if requested is None:
+        return torch.float16 if backend == "mlx" else torch.bfloat16
+    return ACTIVATION_DTYPES[requested]
+
+
 class BoundMethodForward:
     """Context manager: temporarily set ``model.forward`` to a bound method.
 

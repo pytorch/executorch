@@ -138,6 +138,8 @@ jobs:
           backends/mlx/test/test_run_all_tests.py \
           examples/models/gemma4_31b/tests/test_mlx_pipeline.py \
           examples/models/muse-glimmer/tests/test_mlx_pipeline.py \
+          examples/models/muse-glimmer/tests/test_mlx_8da4w.py \
+          examples/models/muse-glimmer/tests/test_dflash_torchao.py \
           examples/models/muse-glimmer/tests/test_mlx_offgraph.py \
           examples/models/muse-glimmer/tests/test_dflash_attention.py \
           examples/models/muse-glimmer/tests/test_dflash2.py \

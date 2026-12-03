@@ -13,7 +13,7 @@ import numpy as np
 from gguf import GGMLQuantizationType, GGUFWriter
 
 
-def write_original_dflash_gguf(path: Path) -> None:
+def write_original_dflash_gguf(path: Path, *, dim: int = 32) -> None:
     """Write an original DFlash GGUF with a 64-token checkpoint context."""
     from executorch.examples.models.muse_glimmer.model.dflash_model import (
         DFlashConfig,
@@ -21,12 +21,12 @@ def write_original_dflash_gguf(path: Path) -> None:
     )
 
     metadata = {
-        "embedding_length": 32,
+        "embedding_length": dim,
         "block_count": 1,
         "attention.head_count": 4,
         "attention.head_count_kv": 2,
-        "attention.key_length": 8,
-        "feed_forward_length": 64,
+        "attention.key_length": dim // 4,
+        "feed_forward_length": 2 * dim,
         "block_size": 4,
         "context_length": 64,
     }

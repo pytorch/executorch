@@ -26,12 +26,15 @@ from executorch.exir.passes.cse_pass import CSEPass
 from torch.fx import GraphModule, Node
 
 
-def get_default_passes() -> List[PassType]:
+def get_default_passes(*, fold_rms_norm_casts: bool = True) -> List[PassType]:
     """
     Returns a list of passes that are enabled by default for the MLX backend.
     """
     return [
-        FuseRMSNormPass(fold_dtype_casts=True, allow_lossy_weight_casts=True),
+        FuseRMSNormPass(
+            fold_dtype_casts=fold_rms_norm_casts,
+            allow_lossy_weight_casts=fold_rms_norm_casts,
+        ),
         FuseGQAWithSDPAPass(),
         CanonicalizePermutePass(),
         CollapseViewCopyPass(),
