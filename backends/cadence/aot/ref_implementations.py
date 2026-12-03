@@ -3069,6 +3069,18 @@ def sdpa_bitwise_causal_mask_gen(
     ).to(torch.uint8)
 
 
+@impl_tracked(m, "sdpa_bitwise_causal_mask_gen_bounded")
+def sdpa_bitwise_causal_mask_gen_bounded(
+    positions: torch.Tensor, key_length: int, block: int
+) -> torch.Tensor:
+    """The full causal mask of sdpa_bitwise_causal_mask_gen. The runtime kernel
+    writes only the keys 0 through the largest position, rounded up to whole
+    blocks, and leaves the rest unwritten. The reference consumers read whole
+    rows, so the keys past the bound keep their masked bits here."""
+    assert block > 0 and block % 8 == 0, "Block must be a positive multiple of 8"
+    return sdpa_bitwise_causal_mask_gen(positions, key_length)
+
+
 @impl_tracked(m, "sdpa_bitwise_ring_mask_gen")
 def sdpa_bitwise_ring_mask_gen(
     positions: torch.Tensor, sliding_window: int, cache_length: int
