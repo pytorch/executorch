@@ -16,6 +16,7 @@ def define_common_targets():
             "cache_registry.h",
             "cell_cache.h",
             "sequence_cache.h",
+            "tree_step.h",
         ],
         visibility = ["PUBLIC"],
         exported_deps = [

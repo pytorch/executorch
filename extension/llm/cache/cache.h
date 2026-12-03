@@ -135,6 +135,45 @@ class ET_EXPERIMENTAL BatchControl : public CacheControl {
   // Where the sequence stands: one past its newest position, and so where it
   // continues. Positions are dense from 0, so this is also how many it holds.
   virtual int pos(int32_t seq_id) const = 0;
+
+  // Tree steps, for tree-shaped speculative verification. A layout without
+  // them keeps these defaults.
+  virtual bool supports_tree_steps() const {
+    return false;
+  }
+  // Declares a step whose tokens form one tree per sequence. parents[i] is the
+  // step index of token i's parent, earlier in the step and of the same
+  // sequence, or -1 for a root, which continues its sequence. A token sits one
+  // position past its parent and attends its sequence's history and its own
+  // ancestors in the step, never their siblings. Admission as declare_step.
+  virtual bool declare_tree_step(
+      const std::vector<int32_t>& /*seq_ids*/,
+      const std::vector<int32_t>& /*parents*/) {
+    return false;
+  }
+  // After the forward of the last placed tree step, keeps only the listed step
+  // indices, at most one root-to-node path per tree, and frees every other
+  // cell the step claimed; a tree whose root is not kept leaves its sequence
+  // as it was before the step. Until then the tree is pending, and
+  // declare_step, a well-formed declare_tree_step, seq_clone, seq_rm and
+  // rewind first resolve it instead: each tree keeps its root and the path
+  // below it up to the first node with several children, so siblings never
+  // become history. pos() already reports a pending tree's sequences as that
+  // resolution leaves them. False = no pending tree, or `keep` is not such a
+  // set (an index out of range or repeated, a node without its parent, or two
+  // kept siblings); nothing changes.
+  //
+  // A tree step whose forward stops before its last layer must be dropped
+  // before any other verb. Through BatchControl that means clear(), which
+  // drops every sequence. A cache that tracks the layers a step reached may
+  // instead drop just that step on its next resolving verb, each of its
+  // sequences continuing from its history. CellCache counts a tree as pending
+  // from its first placed layer, so it needs the explicit drop: clear(), or,
+  // for a caller holding the concrete type, CellCache::abandon_step(), which
+  // drops only that step.
+  virtual bool retain_tree(const std::vector<int32_t>& /*keep*/) {
+    return false;
+  }
 };
 
 // Per-layer cache kind and its parameters.
