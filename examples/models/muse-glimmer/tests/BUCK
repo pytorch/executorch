@@ -30,6 +30,13 @@ fbcode_target(
 )
 
 fbcode_target(
+    _kind = cpp_unittest,
+    name = "dflash_mode_test",
+    srcs = ["dflash_mode_test.cpp"],
+    deps = ["//executorch/examples/models/muse-glimmer/runtime:dflash_mode"],
+)
+
+fbcode_target(
     _kind = runtime.export_file,
     name = "pairtree_reference",
     src = "data/pairtree_reference.bin",

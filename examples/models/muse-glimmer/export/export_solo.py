@@ -426,6 +426,7 @@ def export_cuda_batching(  # noqa: C901
     max_vision_patches: int = 16384,
     kv_layout: str = "cell",
     max_kv_seqs: int = 4,
+    dflash_pairtree: bool = False,
 ):
     """Exports the forward methods and writes the artifact.
 
@@ -486,6 +487,7 @@ def export_cuda_batching(  # noqa: C901
             max_owners=max_draft_owners,
             kv_layout=kv_layout,
             max_kv_seqs=max_kv_seqs,
+            pairtree=dflash_pairtree,
         )
 
     forward_sizes = tuple(sorted({int(n) for n in forward_sizes}))

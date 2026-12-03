@@ -15,11 +15,31 @@
 #endif
 
 #include <memory>
+#include <string>
 #include <utility>
 
 namespace executorch::extension::llm {
 runtime::Result<MuseGlimmerBackend> create_muse_glimmer_backend(
-    const MuseGlimmerBackendConfig& config) {
+    const MuseGlimmerBackendConfig& config,
+    std::string* note) {
+  const char* refusal = nullptr;
+  if (config.dflash_tree_budget.value_or(0) &&
+      !(config.backend == "cuda" && config.use_dflash)) {
+    refusal =
+        "Muse Glimmer: PairTree DFlash2 (dflash_tree_budget) requires CUDA DFlash";
+  } else if (
+      config.dflash_serial_only &&
+      (!config.use_dflash || config.dflash_tree_budget.value_or(0))) {
+    refusal =
+        "Muse Glimmer: dflash_serial_only requires DFlash and no nonzero dflash_tree_budget";
+  }
+  if (refusal) {
+    ET_LOG(Error, "%s", refusal);
+    if (note) {
+      *note = refusal;
+    }
+    return runtime::Error::InvalidArgument;
+  }
 #if defined(EXECUTORCH_BUILD_MLX)
   if (config.backend == "mlx") {
     return MuseGlimmerMLXExecutor::create(config);
