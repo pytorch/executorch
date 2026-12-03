@@ -2,6 +2,11 @@
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
+
+choice ETHOS_U_NPU_CONFIG
+	default ETHOS_U55_256 if BOARD_ENSEMBLE_E8_DK_AE822FA0E5597LS0_RTSS_HP
+endchoice
+
 source "Kconfig.zephyr"
 
 menu "Bundled program sample"

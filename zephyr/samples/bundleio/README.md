@@ -36,9 +36,9 @@ For an external checkout, set `ET` to its absolute path instead and add
 
 | Target | Board name for helpers | Model target |
 |---|---|---|
-| Corstone-300 FVP | `mps3/corstone300/fvp` | `ethos-u55-128` |
+| Corstone-300 FVP | `mps3/corstone300/fvp` | `ethos-u55-128`, `cortex-m55` |
 | Corstone-320 FVP | `mps4/corstone320/fvp` | `ethos-u85-256` |
-| Ensemble E8 DevKit (DK-E8) | `ensemble_e8_dk` | `ethos-u55-256` or `ethos-u85-256` |
+| Ensemble E8 DevKit (DK-E8) | `ensemble_e8_dk` | `ethos-u55-256`, `ethos-u85-256`, `cortex-m55` |
 
 FVP runs without a board. For the Ensemble E8 DevKit, see the
 [Alif Ensemble E8 workspace instructions](../../README.md#alif-ensemble-e8-workspace).
@@ -218,8 +218,9 @@ python zephyr/samples/bundleio/run.py \
   --output "$ET/out/zephyr/captures/fvp-ds-cnn-$(date +%Y%m%d-%H%M%S)"
 ```
 
-For the Ensemble E8 DevKit, use `--board ensemble_e8_dk` with `--target ethos-u55-256` or
-`--target ethos-u85-256` and a matching bundle.
+For the Ensemble E8 DevKit, use `--board ensemble_e8_dk` and a matching bundle.
+For a bundle exported for the Cortex-M backend, use `--target cortex-m55`.
+With a direct `west build`, add `cortex-m55.conf` to `EXTRA_CONF_FILE`.
 
 Choose another board/target pair from the setup table. Builds are cached under
 `out/zephyr/builds/bundleio/BOARD/TARGET`, with `/` in board names replaced by `_`.

@@ -202,8 +202,11 @@ def _load_arm() -> list[TestFlow]:
 
 
 def _load_cortex_m() -> list[TestFlow]:
-    # Every case runs on the FVP, so without it the whole flow fails the same way.
-    if not shutil.which("FVP_Corstone_SSE-300_Ethos-U55"):
+    from executorch.backends.test import zephyr_bundleio
+
+    if zephyr_bundleio.runner is None and not shutil.which(
+        "FVP_Corstone_SSE-300_Ethos-U55"
+    ):
         logger.info("Skipping Cortex-M flow registration: Corstone-300 FVP not on PATH")
         return []
 

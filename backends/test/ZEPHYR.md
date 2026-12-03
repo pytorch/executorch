@@ -68,3 +68,49 @@ Use `--zephyr-build-root=DIR` to override the build cache and
 both paths. Build and flash logs are under the build root's `logs/`
 directory. Captures include the test name, BPTE, runtime log, and output
 tensors.
+
+## Cortex-M55
+
+Use Corstone-300 FVP for a simulator smoke test:
+
+```sh
+python -m pytest \
+  'backends/cortex_m/test/ops/test_add.py::test_implementation_add[cortex-m55-broadcast_1]' \
+  --zephyr-bundleio=mps3/corstone300/fvp -v
+```
+
+Run the implementation tests and shared operator and model flows on a
+connected Ensemble E8 DevKit:
+
+```sh
+python -m pytest backends/cortex_m/test -k implementation \
+  --zephyr-bundleio=ensemble_e8_dk -n 0 -v
+python -m pytest backends/test/suite/operators backends/test/suite/models \
+  -m flow_cortex_m --zephyr-bundleio=ensemble_e8_dk -n 0 -v
+```
+
+Add `--junitxml=out/zephyr/cortex-m-results.xml` to save a test report.
+
+Dialect tests still run in Python. Implementation tests and flows use the
+Cortex-M55 firmware with CMSIS-NN and portable kernels. Models must fit the
+board's model and activation memory.
+
+### CMSIS-NN version
+
+Use an ExecuTorch Python build with `EXECUTORCH_BUILD_CMSIS_NN_PYBINDS=ON`.
+To check the active binding before exporting a model with packed weights:
+
+```sh
+python -c 'from executorch.backends.cortex_m.library import cmsis_nn; print(cmsis_nn.is_aot_enabled())'
+```
+
+If the binding lacks `aot_enabled`, rebuild it from the matching checkout
+or prepend the directory containing a matching standalone extension to
+`PYTHONPATH`.
+
+The Cortex-M55 sample uses ExecuTorch's pinned CMSIS-NN revision, which CMake
+may download on the first build. To try the workspace's version with a direct
+`west build`, append a fragment setting `CONFIG_EXECUTORCH_USE_PINNED_CMSIS_NN=n`
+after `cortex-m55.conf` in `EXTRA_CONF_FILE` and use a fresh build directory.
+If that version lacks packed convolution support, build the host bindings
+with `-DARM_NN_ENABLE_AOT=OFF` to export unpacked weights.
