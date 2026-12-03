@@ -38,6 +38,7 @@ fbcode_target(
         "//executorch/extension/llm/export:model_metadata",
         "//executorch/extension/llm/export:quant",
         "fbsource//third-party/pypi/accelerate:accelerate",
+        "fbsource//third-party/pypi/huggingface-hub:huggingface-hub",
         "fbsource//third-party/pypi/safetensors:safetensors",
         "fbsource//third-party/pypi/transformers:transformers",
         "//pytorch/ao:torchao",
@@ -61,6 +62,7 @@ fbcode_target(
     srcs = ["test_source_metadata.py"],
     deps = [
         ":source_metadata",
+        "fbsource//third-party/pypi/gguf:gguf",
         "fbsource//third-party/pypi/httpx:httpx",
         "fbsource//third-party/pypi/huggingface-hub:huggingface-hub",
     ],
@@ -82,9 +84,11 @@ fbcode_target(
         "//caffe2:torch",
         "//executorch/backends/native:lib",
         "//executorch/exir:lib",
+        "//executorch/exir/_serialize:ptn",
         "//executorch/extension/llm/export:gguf",
         "//pytorch/ao:torchao",
         "fbsource//third-party/pypi/gguf:gguf",
+        "fbsource//third-party/pypi/huggingface-hub:huggingface-hub",
         "fbsource//third-party/pypi/transformers:transformers",
     ],
 )

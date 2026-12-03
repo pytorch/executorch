@@ -6,11 +6,15 @@
 
 import collections
 import copy
+import hashlib
 import io
+import json
 import re
 import sys
 import tempfile
 import unittest
+import zipfile
+from pathlib import Path
 from unittest import mock
 
 import gguf
@@ -39,11 +43,13 @@ from executorch.backends.native.examples.hf_llm.export_hf_llm import (
 from executorch.backends.native.passes import FuseRoPEPass
 from executorch.backends.native.passes._utils import _resolve_aten
 from executorch.exir import to_edge
+from executorch.exir._serialize._ptn import write_ptn
 from executorch.exir.native import to_native
 from executorch.extension.llm.cache.hf_attention import register_offgraph_attention
 from executorch.extension.llm.cache.reference_cache import LayerPolicy
 from executorch.extension.llm.cache.update_and_attend import REGISTRY
 from executorch.extension.llm.export.gguf import ExportableGGUFTensor
+from huggingface_hub import ModelInfo
 from torchao.utils import TorchAOBaseTensor
 from transformers import (
     AutoModelForCausalLM,
@@ -1824,6 +1830,262 @@ class ExportHfLlmTest(unittest.TestCase):
             ],
         )
 
+    def test_gguf_provenance_reaches_metadata_without_changing_cache_fields(
+        self,
+    ) -> None:
+        for offgraph in (False, True):
+            for dequantize in (False, True):
+                argv = [
+                    "export_hf_llm",
+                    "--model",
+                    "config",
+                    "--gguf",
+                    "local.gguf",
+                    "--output",
+                    "out.ptn",
+                ]
+                argv += (
+                    ["--offgraph_cache", "--logits_to_keep", "selected"]
+                    if offgraph
+                    else []
+                )
+                argv += ["--dequantize_gguf"] if dequantize else []
+                source = {
+                    "general.source.repo_url": "https://huggingface.co/org/base",  # @lint-ignore
+                }
+                gguf_source = {"general.source.gguf.sha256": "f" * 64}
+                cache = {"get_logits_to_keep_mode": 2, "get_n_caches": 2}
+                with (
+                    self.subTest(offgraph=offgraph, dequantize=dequantize),
+                    mock.patch.object(sys, "argv", argv),
+                    mock.patch.object(
+                        export_hf_llm, "resolve_hf_source", return_value=(None, source)
+                    ),
+                    mock.patch.object(
+                        export_hf_llm, "gguf_source_metadata", return_value=gguf_source
+                    ) as provenance,
+                    mock.patch.object(export_hf_llm, "_load"),
+                    mock.patch.object(export_hf_llm, "load_gguf"),
+                    mock.patch.object(
+                        export_hf_llm,
+                        "OffGraphLastTokenLM" if offgraph else "LastTokenLM",
+                    ) as wrapper,
+                    mock.patch.object(export_hf_llm, "export") as export,
+                    mock.patch.object(export_hf_llm, "to_native") as package,
+                    mock.patch.object(export_hf_llm, "report_lowering"),
+                ):
+                    prepared = wrapper.return_value.eval.return_value
+                    prepared.tokens_per_call = None
+                    prepared.metadata.return_value = cache
+                    export_hf_llm.main()
+                provenance.assert_called_once_with(
+                    "local.gguf", published=None, endpoint=None
+                )
+                package.assert_called_once_with(
+                    export.return_value,
+                    metadata=source | gguf_source | (cache if offgraph else {}),
+                )
+
+    def test_incomplete_split_error_precedes_provenance(self) -> None:
+        argv = [
+            "export_hf_llm",
+            "--model",
+            "config",
+            "--gguf",
+            "split.gguf",
+            "--output",
+            "out.ptn",
+        ]
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(
+                export_hf_llm, "resolve_hf_source", return_value=(None, {})
+            ),
+            mock.patch.object(export_hf_llm, "_load"),
+            mock.patch.object(
+                export_hf_llm,
+                "load_gguf",
+                side_effect=ValueError("GGUF is missing required weights"),
+            ),
+            mock.patch.object(
+                export_hf_llm, "gguf_source_metadata", side_effect=AssertionError
+            ) as source,
+        ):
+            with self.assertRaisesRegex(ValueError, "GGUF is missing"):
+                export_hf_llm.main()
+        source.assert_not_called()
+
+    def test_programmatic_gguf_evidence_reaches_exported_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "local.gguf")
+            writer = gguf.GGUFWriter(path, "test")
+            writer.write_header_to_file()
+            writer.write_kv_data_to_file()
+            writer.write_tensors_to_file()
+            writer.close()
+            data = Path(path).read_bytes()
+            digest = hashlib.sha256(data).hexdigest()
+            info = ModelInfo(
+                id="org/weights",
+                sha="a" * 40,
+                siblings=[
+                    {
+                        "rfilename": "weights.gguf",
+                        "size": len(data),
+                        "lfs": {
+                            "sha256": digest,
+                            "size": len(data),
+                            "pointerSize": 128,
+                        },
+                    }
+                ],
+            )
+            argv = [
+                "export_hf_llm",
+                "--model",
+                "config",
+                "--gguf",
+                path,
+                "--output",
+                "out.ptn",
+            ]
+            with (
+                mock.patch.object(sys, "argv", argv),
+                mock.patch.object(
+                    export_hf_llm, "resolve_hf_source", return_value=(None, {})
+                ),
+                mock.patch.object(export_hf_llm, "_load"),
+                mock.patch.object(export_hf_llm, "load_gguf"),
+                mock.patch.object(export_hf_llm, "LastTokenLM") as wrapper,
+                mock.patch.object(export_hf_llm, "export") as export,
+                mock.patch.object(export_hf_llm, "to_native") as package,
+                mock.patch.object(export_hf_llm, "report_lowering"),
+            ):
+                wrapper.return_value.eval.return_value.tokens_per_call = None
+                export_hf_llm.main(
+                    gguf_published=info, gguf_endpoint="https://huggingface.co"
+                )
+            package.assert_called_once_with(
+                export.return_value,
+                metadata={
+                    "general.source.gguf.sha256": digest,
+                    "general.source.gguf.repo_url": "https://huggingface.co/org/weights",  # @lint-ignore
+                    "general.source.gguf.revision": "a" * 40,
+                    "general.source.gguf.file": "weights.gguf",
+                },
+            )
+
+    def test_report_only_gguf_checks_splits_without_hashing(self) -> None:
+        argv = ["export_hf_llm", "--model", "config", "--gguf", "local.gguf"]
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(
+                export_hf_llm, "resolve_hf_source", return_value=(None, {})
+            ),
+            mock.patch.object(export_hf_llm, "_load"),
+            mock.patch.object(export_hf_llm, "load_gguf") as load,
+            mock.patch.object(
+                export_hf_llm, "gguf_source_metadata", side_effect=AssertionError
+            ) as metadata,
+            mock.patch.object(export_hf_llm, "LastTokenLM") as wrapper,
+            mock.patch.object(export_hf_llm, "export"),
+            mock.patch.object(export_hf_llm, "report_lowering"),
+        ):
+            wrapper.return_value.eval.return_value.tokens_per_call = None
+            export_hf_llm.main()
+        load.assert_called_once()
+        metadata.assert_not_called()
+
+    def test_gguf_source_metadata_changes_only_the_metadata_member(self) -> None:
+        metadata = {"get_logits_to_keep_mode": 2}
+        source = {"general.source.gguf.sha256": "f" * 64}
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [
+                str(Path(directory) / name) for name in ("before.ptn", "after.ptn")
+            ]
+            for path, values in zip(paths, (metadata, metadata | source)):
+                write_ptn(path, b"opaque graph", {"x": torch.ones(2)}, metadata=values)
+            with (
+                zipfile.ZipFile(paths[0]) as before,
+                zipfile.ZipFile(paths[1]) as after,
+            ):
+                self.assertEqual(before.namelist(), after.namelist())
+                self.assertEqual(
+                    json.loads(after.read("metadata.json")), metadata | source
+                )
+                for name in before.namelist():
+                    if name != "metadata.json":
+                        self.assertEqual(before.read(name), after.read(name), name)
+
+    def test_prior_loader_split_behavior_for_full_and_truncated_models(self) -> None:
+        reference = _tiny()
+        pairs = _as_gguf_tensors(reference, "llama")
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [str(Path(directory) / f"part-{index}.gguf") for index in range(2)]
+            for index, path in enumerate(paths):
+                writer = gguf.GGUFWriter(path, "llama")
+                writer.add_uint16("split.count", 2)
+                writer.add_uint16("split.no", index)
+                for name, value in pairs:
+                    if name.startswith("blk.1.") == bool(index):
+                        writer.add_tensor(name, value.detach().numpy())
+                writer.write_header_to_file()
+                writer.write_kv_data_to_file()
+                writer.write_tensors_to_file()
+                writer.close()
+            # load_gguf itself is unchanged by the provenance row. It reads only
+            # the first shard, not the adjacent second shard.
+            with self.assertRaisesRegex(ValueError, "GGUF is missing"):
+                load_gguf(_tiny(), paths[0])
+            truncated = _tiny()
+            truncated.model.layers = torch.nn.ModuleList(
+                list(truncated.model.layers)[:1]
+            )
+            truncated.config.num_hidden_layers = 1
+            load_gguf(truncated, paths[0], truncated=True)
+            for name, value in truncated.state_dict().items():
+                torch.testing.assert_close(
+                    value, reference.state_dict()[name], rtol=0, atol=0
+                )
+            for output in ("", "out.ptn"):
+                argv = [
+                    "export_hf_llm",
+                    "--model",
+                    "config",
+                    "--layers",
+                    "1",
+                    "--gguf",
+                    paths[0],
+                ]
+                argv += ["--output", output] if output else []
+                hf_source = {
+                    "general.source.repo_url": "https://huggingface.co/org/base",  # @lint-ignore
+                }
+                with (
+                    self.subTest(output=bool(output)),
+                    mock.patch.object(sys, "argv", argv),
+                    mock.patch.object(
+                        export_hf_llm,
+                        "resolve_hf_source",
+                        return_value=(None, hf_source.copy()),
+                    ),
+                    mock.patch.object(export_hf_llm, "_load", return_value=truncated),
+                    mock.patch.object(export_hf_llm, "LastTokenLM") as wrapper,
+                    mock.patch.object(export_hf_llm, "export"),
+                    mock.patch.object(export_hf_llm, "to_native") as package,
+                    mock.patch.object(export_hf_llm, "report_lowering"),
+                ):
+                    wrapper.return_value.eval.return_value.tokens_per_call = None
+                    export_hf_llm.main()
+                if output:
+                    actual = package.call_args.kwargs["metadata"]
+                    self.assertEqual(actual, hf_source)
+                    self.assertFalse(
+                        any(key.startswith("general.source.gguf.") for key in actual)
+                    )
+                else:
+                    package.assert_not_called()
+
     def test_gguf_flags_reach_load_gguf(self) -> None:
         for dequantize in (False, True):
             argv = ["export_hf_llm", "--model", "config", "--gguf", "model.gguf"]
@@ -1834,6 +2096,9 @@ class ExportHfLlmTest(unittest.TestCase):
                 mock.patch.object(export_hf_llm, "_load") as load,
                 mock.patch.object(
                     export_hf_llm, "resolve_hf_source", return_value=(None, {})
+                ),
+                mock.patch.object(
+                    export_hf_llm, "gguf_source_metadata", return_value={}
                 ),
                 mock.patch.object(
                     export_hf_llm, "load_gguf", side_effect=RuntimeError("loaded")

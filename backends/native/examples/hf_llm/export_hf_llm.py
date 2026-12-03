@@ -46,7 +46,10 @@ from executorch.backends.native.examples.hf_llm.hf_utils import (
     report_lowering,
 )
 from executorch.backends.native.examples.hf_llm.muse_glimmer import MuseGlimmerTextLM
-from executorch.backends.native.examples.hf_llm.source_metadata import resolve_hf_source
+from executorch.backends.native.examples.hf_llm.source_metadata import (
+    gguf_source_metadata,
+    resolve_hf_source,
+)
 from executorch.exir.native import Call, Sample, SampleSet, to_native, write_samples
 from executorch.extension.llm.cache.hf_attention import register_offgraph_attention
 from executorch.extension.llm.cache.reference_cache import (
@@ -63,6 +66,7 @@ from executorch.extension.llm.export.model_metadata import (
     write_max_context_len,
 )
 from executorch.extension.llm.export.quant.convert import Convert
+from huggingface_hub import ModelInfo
 from torch.export import Dim, export, ExportedProgram
 from torch.utils.hooks import RemovableHandle
 from torchao.quantization import (
@@ -1126,7 +1130,10 @@ def _parse_args() -> argparse.Namespace:
     return args
 
 
-def main() -> None:
+def main(
+    *, gguf_published: ModelInfo | None = None, gguf_endpoint: str | None = None
+) -> None:
+    """Export; programmatic callers may supply previously fetched HF file info."""
     args = _parse_args()
     revision, provenance = resolve_hf_source(args.model)
     cache_len = args.max_context_length or args.max_seq_length
@@ -1155,6 +1162,12 @@ def main() -> None:
             truncated=bool(args.layers),
             dequantize=args.dequantize_gguf,
         )
+        if args.output:
+            provenance.update(
+                gguf_source_metadata(
+                    args.gguf, published=gguf_published, endpoint=gguf_endpoint
+                )
+            )
     if args.quantize == "8da4w":
         _quantize_8da4w(model, args.group_size, args.embedding_group_size)
     rules = (
