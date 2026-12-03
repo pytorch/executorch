@@ -501,7 +501,10 @@ class ArmPassManager(ExportedProgramPassManager):
         """Apply Arm passes before default ATen decompositions."""
         self._log_pipeline_config("pre-decomposition")
         config = self.compile_spec._get_pass_pipeline_config()
-        passes: list[ExportPass] = []
+        # Resolve shape-only dependencies before delegate inputs are chosen.
+        # Late conversion can leave an unused input, breaking the agreement
+        # between ExecuTorch's argument list and the compiled NPU program.
+        passes: list[ExportPass] = [ConvertFullLikeToFullPass(tfa_pass=True)]
 
         if config.sdpa_safe_softmax_guard is SDPASafeSoftmaxGuardPolicy.AUTO:
             passes.append(DecomposeSDPAWithRegularSoftmaxPass())
@@ -664,6 +667,7 @@ class ArmPassManager(ExportedProgramPassManager):
                 DecomposeIndexSelectToGatherPass(exported_program),
                 DecomposeStridedSliceCopyPass(),
                 DecomposeSliceScatterPass(),
+                NormalizeIndexPutNoneIndicesPass(),
                 AccumulateIndexPutPass(),
                 DecomposeIndexTensorToGatherPass(
                     exported_program,
@@ -695,7 +699,6 @@ class ArmPassManager(ExportedProgramPassManager):
             [
                 DecomposeNotEqualPass(),
                 DecomposeBoolEqualityPass(),
-                NormalizeIndexPutNoneIndicesPass(),
                 NormalizeIndexPutBoolIndexTensorPass(),
                 RewriteIndexPutPass(),
                 RewriteBoolBitwiseToLogicalPass(),
@@ -910,6 +913,7 @@ class ArmPassManager(ExportedProgramPassManager):
                         tfa_pass=True,
                     ),
                     ConvertMinMaxPass(tfa_pass=True),
+                    NormalizeIndexPutNoneIndicesPass(tfa_pass=True),
                     AccumulateIndexPutPass(tfa_pass=True),
                     DecomposeMatmulPass(tfa_pass=True),
                     DecomposeMvDotPass(tfa_pass=True),

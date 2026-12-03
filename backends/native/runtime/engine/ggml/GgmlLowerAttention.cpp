@@ -96,6 +96,28 @@ bool custom_sdpa_shapes_compatible(
       query[2] % key[2] == 0;
 }
 
+ggml_tensor* GraphBuilder::attend(
+    ggml_tensor* q,
+    ggml_tensor* k,
+    ggml_tensor* v,
+    ggml_tensor* mask,
+    float scale) {
+  ggml_context* ctx = instance_.context.get();
+  if (flash_attention_) {
+    ggml_tensor* result = ggml_flash_attn_ext(
+        ctx, q, attention_kv(k), attention_kv(v), mask, scale, 0.0f, 0.0f);
+    ggml_prec_set_acc(result, GGML_PREC_F32);
+    return result;
+  }
+  // The reference GGUF runtime's attention without flash attention.
+  ggml_tensor* kq = ggml_mul_mat(ctx, k, q);
+  ggml_prec_set_acc(kq, GGML_PREC_BF16);
+  kq = ggml_soft_max_ext(ctx, kq, mask, scale, 0.0f);
+  ggml_tensor* kqv =
+      ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, v)), kq);
+  return ggml_cont(ctx, ggml_permute(ctx, kqv, 0, 2, 1, 3));
+}
+
 void GraphBuilder::lower_custom_sdpa(const Node& node) {
   const TensorRef query = tensor_arg(node, "query", 0);
   const TensorRef key_cache = tensor_arg(node, "key", 1);
@@ -158,9 +180,7 @@ void GraphBuilder::lower_custom_sdpa(const Node& node) {
       1.0 / std::sqrt(static_cast<double>(query.sizes.back()));
   const float scale =
       static_cast<float>(float_arg(node, "scale", 7, default_scale, true));
-  ggml_tensor* result = ggml_flash_attn_ext(
-      instance_.context.get(), q, k, v, mask, scale, 0.0f, 0.0f);
-  ggml_prec_set_acc(result, GGML_PREC_F32);
+  ggml_tensor* result = attend(q, k, v, mask, scale);
   set_single_output(node, TensorRef{result, query.sizes});
 }
 
@@ -169,15 +189,21 @@ void GraphBuilder::lower_rope(const Node& node) {
   // of a transposed projection then needs no copy.
   const TensorRef input = rows_arg(node, "input", 0);
   const TensorRef positions = tensor_arg(node, "position_ids", 1);
-  const auto found =
-      rope_factors_.find(require_arg(node, "inv_freq", 2).arg.as_tensor().id);
+  const ValueId inv_freq = require_arg(node, "inv_freq", 2).arg.as_tensor().id;
+  const auto found = rope_factors_.find(inv_freq);
   if (found == rope_factors_.end()) {
     throw std::runtime_error("ggml: rope inv_freq was not indexed at load");
   }
+  // The table may be padded past this rope's pairs: index_rope_frequencies.
+  const auto pairs = static_cast<int64_t>(
+      checked_numel(method_.graph.value(inv_freq).tensor_meta().sizes));
   ggml_tensor* factors = found->second;
+  if (ggml_nelements(factors) != pairs) {
+    factors = ggml_view_1d(instance_.context.get(), factors, pairs, 0);
+  }
   const bool interleaved = bool_arg(node, "interleaved", 3, false);
   const double scale = float_arg(node, "attention_scale", 4, 1.0, true);
-  const int n_dims = 2 * static_cast<int>(ggml_nelements(factors));
+  const int n_dims = 2 * static_cast<int>(pairs);
   if (input.sizes.size() != 4 || positions.sizes.size() != 2 ||
       positions.sizes[0] != 1 || positions.sizes[1] != input.sizes[2] ||
       n_dims > input.sizes[3]) {
@@ -488,7 +514,9 @@ ggml_tensor* GraphBuilder::attention_mask(
   }
   ggml_context* ctx = instance_.context.get();
   ggml_tensor* additive = mask.tensor;
-  if (method_.graph.value(id).tensor_meta().dtype == ScalarType::Bool) {
+  const bool boolean =
+      method_.graph.value(id).tensor_meta().dtype == ScalarType::Bool;
+  if (boolean) {
     // max - max is exactly 0; -max saturates to -inf in F16.
     constexpr float kMax = std::numeric_limits<float>::max();
     additive =
@@ -502,10 +530,13 @@ ggml_tensor* GraphBuilder::attention_mask(
     additive = ggml_repeat(
         ctx, as_f32(additive), new_tensor(ctx, GGML_TYPE_F32, rows));
   }
-  // flash_attn_ext needs a contiguous F16 mask.
-  ggml_tensor* result = additive->type == GGML_TYPE_F16
-      ? contiguous(additive)
-      : ggml_cast(ctx, additive, GGML_TYPE_F16);
+  // flash_attn_ext needs a contiguous F16 mask. soft_max_ext, without it,
+  // reads an F32 mask as the reference GGUF runtime's does; a bool mask stays
+  // F16, where -max saturates to that runtime's -inf.
+  const ggml_type type =
+      flash_attention_ || boolean ? GGML_TYPE_F16 : GGML_TYPE_F32;
+  ggml_tensor* result = additive->type == type ? contiguous(additive)
+                                               : ggml_cast(ctx, additive, type);
   if (start > 0) {
     // The columns from the start; one query's row needs no copy.
     result = contiguous(ggml_view_4d(
@@ -524,6 +555,14 @@ ggml_tensor* GraphBuilder::attention_mask(
     attention_masks_.emplace(cache_key, result);
   }
   return result;
+}
+
+// An F32 key or value is cast to F16 before flash attention, as the reference
+// GGUF runtime does, unless f32_attention_kv_for_testing is set.
+ggml_tensor* GraphBuilder::attention_kv(ggml_tensor* kv) const {
+  return !f32_attention_kv_ && kv->type == GGML_TYPE_F32
+      ? ggml_cast(instance_.context.get(), kv, GGML_TYPE_F16)
+      : kv;
 }
 
 void GraphBuilder::lower_sdpa(const Node& node) {
@@ -598,10 +637,8 @@ void GraphBuilder::lower_sdpa(const Node& node) {
   if (key.tensor->type == GGML_TYPE_F16) {
     q = skip_f16_cast(q);
   }
-  ggml_tensor* result =
-      ggml_flash_attn_ext(ctx, as_f32(q), k, v, mask, scale, 0.0f, 0.0f);
-  ggml_prec_set_acc(result, GGML_PREC_F32);
-  // flash_attn_ext returns [Dv, H, T, B]; torch order is [B, H, T, Dv].
+  ggml_tensor* result = attend(as_f32(q), k, v, mask, scale);
+  // attend returns [Dv, H, T, B]; torch order is [B, H, T, Dv].
   set_single_view(
       node,
       TensorRef{
@@ -711,10 +748,8 @@ void GraphBuilder::lower_update_and_attend(const Node& node) {
     q = skip_f16_cast(q);
   }
   const auto scale = static_cast<float>(float_arg(node, "scale", 5, 1.0));
-  ggml_tensor* result =
-      ggml_flash_attn_ext(ctx, as_f32(q), k, v, mask, scale, 0.0f, 0.0f);
-  ggml_prec_set_acc(result, GGML_PREC_F32);
-  // flash_attn_ext returns [Dv, H, T, B]; torch order is [B, H, T, Dv].
+  ggml_tensor* result = attend(as_f32(q), k, v, mask, scale);
+  // attend returns [Dv, H, T, B]; torch order is [B, H, T, Dv].
   TensorRef out{
       ggml_permute(ctx, result, 0, 2, 1, 3),
       {query.sizes[0], query.sizes[1], tokens, val.sizes[3]}};

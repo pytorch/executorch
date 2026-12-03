@@ -474,8 +474,9 @@ std::optional<int64_t> HostIntEvaluator::bound(
     // Every value lies between start and end.
     return std::max(magnitude(*start), magnitude(*end));
   }
-  if (op == "aten.full.default" || op == "aten.full_like.default") {
-    const std::optional<int64_t> fill = arg_int(node, "fill_value", 1);
+  if (const auto param = fill_parameter(op)) {
+    const std::optional<int64_t> fill =
+        arg_int(node, param->name, param->position);
     return fill ? std::optional(magnitude(*fill)) : std::nullopt;
   }
   const NamedArgument* self = find_arg(node, "self", 0);
@@ -551,9 +552,10 @@ std::optional<int64_t> HostIntEvaluator::static_peak_bound(ValueId id) {
          (is_int("step", 2) && literal("step", 2).value_or(1) > 0));
     return bounded ? std::optional<int64_t>(0) : std::nullopt;
   }
-  if (op == "aten.full.default" || op == "aten.full_like.default") {
-    return is_int("fill_value", 1)
-        ? std::optional(magnitude(literal("fill_value", 1).value_or(0)))
+  if (const auto param = fill_parameter(op)) {
+    return is_int(param->name, param->position)
+        ? std::optional(
+              magnitude(literal(param->name, param->position).value_or(0)))
         : std::nullopt;
   }
   const NamedArgument* self = find_arg(node, "self", 0);
