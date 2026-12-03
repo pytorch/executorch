@@ -815,6 +815,7 @@ def load_torchao_model(
             if not isinstance(state.get(key), Int4WeightInt8ActTensor):
                 raise ValueError(f"Expected an 8da4w tensor-subclass weight for {key}")
     model.load_state_dict(state, strict=True, assign=True)
+    model.uses_torchao_8da4w = True
     if not defer_runtime_buffers:
         materialize_runtime_buffers(model, dtype=activation_dtype)
     return model.eval(), config

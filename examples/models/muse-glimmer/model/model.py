@@ -503,6 +503,8 @@ class MuseGlimmerDecoderLayer(nn.Module):
 
 
 class MuseGlimmerModel(nn.Module):
+    uses_torchao_8da4w = False
+
     def __init__(self, config: MuseGlimmerConfig):
         super().__init__()
         self.config = config
