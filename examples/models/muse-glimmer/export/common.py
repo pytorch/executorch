@@ -22,6 +22,45 @@ ACTIVATION_DTYPES: dict[str, torch.dtype] = {
 }
 
 
+def has_torchao_8da4w_weights(model: nn.Module) -> bool:
+    if not isinstance(model, nn.Module):
+        return False
+    from executorch.examples.models.muse_glimmer._quantize_ptq import (
+        Int4WeightInt8ActTensor,
+    )
+
+    return any(
+        isinstance(weight, Int4WeightInt8ActTensor) for weight in model.parameters()
+    )
+
+
+def validate_torchao_export(
+    backend: str, activation_dtype: torch.dtype, *, use_offgraph_kv_cache: bool
+) -> None:
+    """Check the supported serving configuration for packed 8da4w export."""
+    if not use_offgraph_kv_cache:
+        raise ValueError("TorchAO 8da4w export requires --use-offgraph-kv-cache")
+    if activation_dtype != torch.bfloat16:
+        raise ValueError("TorchAO 8da4w export requires bfloat16 activations")
+    if backend != "mlx":
+        raise NotImplementedError(
+            f"TorchAO 8da4w PTE export for {backend} is not implemented"
+        )
+
+
+def activation_dtype_for_cli(parser, args, *, torchao_flag=None):
+    default = "bfloat16" if torchao_flag or args.backend != "mlx" else "float16"
+    dtype = ACTIVATION_DTYPES[args.activation_dtype or default]
+    if torchao_flag:
+        try:
+            validate_torchao_export(
+                args.backend, dtype, use_offgraph_kv_cache=args.use_offgraph_kv_cache
+            )
+        except (ValueError, NotImplementedError) as error:
+            parser.error(f"{torchao_flag}: {error}")
+    return dtype
+
+
 class BoundMethodForward:
     """Context manager: temporarily set ``model.forward`` to a bound method.
 

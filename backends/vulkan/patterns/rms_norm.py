@@ -241,10 +241,11 @@ class RmsNormMatch(PatternMatch):
                 self.all_nodes.append(cast_node)
 
         # The shader reads the weight as a dense [hidden] array of the output
-        # dtype.
+        # dtype. A 0-d input has no hidden dim and stays unfused.
         weight_val = _tensor_val(self.weight_node)
         if (
             weight_val is None
+            or x_val.dim() == 0
             or weight_val.dtype != out_val.dtype
             or list(weight_val.shape) != [x_val.shape[-1]]
         ):
