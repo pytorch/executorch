@@ -95,22 +95,23 @@ class RemoveCloneOpsTransform(ExportPass):
             if self._is_non_identity_clone(n):
                 continue
 
-            # If preserve_input_output_copies is set, don't remove clones that directly
-            # copy from input to output.
-            if self._is_input_output_copy(n) and self._preserve_input_output_copies:
-                continue
-
-            # If both the clone and its input produce an output, removing the clone
-            # would duplicate the input node in the graph's output tuple.
-            if self._produces_output(n) and self._produces_output(n.args[0]):
+            # Backends such as XNNPACK need a distinct node for each input and output.
+            input_node = n.args[0]
+            if (
+                self._preserve_input_output_copies
+                and self._produces_output(n)
+                and (
+                    input_node.op == "placeholder" or self._produces_output(input_node)
+                )
+            ):
                 continue
 
             modified = True
             to_be_removed = n
             for user_n in list(n.users.keys()):
-                user_n.replace_input_with(n, n.args[0])
-            if n.args[0].target in _DEQUANT_OPS:
-                dequant_nodes += [n.args[0]]
+                user_n.replace_input_with(n, input_node)
+            if input_node.target in _DEQUANT_OPS:
+                dequant_nodes += [input_node]
             graph_module.graph.erase_node(to_be_removed)
 
         if self._eliminate_quant_dequant_pairs:
@@ -171,16 +172,3 @@ class RemoveCloneOpsTransform(ExportPass):
 
     def _produces_output(self, node: torch.fx.Node) -> bool:
         return any(user.op == "output" for user in node.users)
-
-    def _is_input_output_copy(self, node: torch.fx.Node) -> bool:
-        """Return True if the node input is a graph input and output goes into an output node."""
-
-        input_node = node.args[0]
-        if input_node.op != "placeholder":
-            return False
-
-        for users in node.users:
-            if users.op == "output":
-                return True
-
-        return False
