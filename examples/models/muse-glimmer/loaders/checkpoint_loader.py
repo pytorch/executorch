@@ -738,6 +738,18 @@ def load_gguf_model(
     )
 
 
+def _prequantized_config(directory, max_seq_len):
+    from executorch.examples.models.muse_glimmer.model.model import MuseGlimmerConfig
+
+    config = MuseGlimmerConfig.from_json(
+        os.path.join(directory, "params.json"),
+        require_native_context=max_seq_len is None,
+    )
+    if max_seq_len is not None:
+        config.max_seq_len = max_seq_len
+    return config
+
+
 def load_prequantized_model(
     prequantized_dir: str,
     max_seq_len: int | None = 16384,
@@ -748,15 +760,14 @@ def load_prequantized_model(
 ) -> tuple:
     """Load an atomic quantized safetensors checkpoint, packed for ``backend``."""
     _validate_backend(backend)
-    from executorch.examples.models.muse_glimmer.model.model import MuseGlimmerConfig
-
-    config = MuseGlimmerConfig.from_json(
-        os.path.join(prequantized_dir, "params.json"),
-        require_native_context=max_seq_len is None,
-    )
-    if max_seq_len is not None:
-        config.max_seq_len = max_seq_len
+    config = _prequantized_config(prequantized_dir, max_seq_len)
     safetensors_path = os.path.join(prequantized_dir, "model.safetensors")
+    if not os.path.isfile(safetensors_path) and os.path.isfile(
+        os.path.join(prequantized_dir, "model.pt")
+    ):
+        raise FileNotFoundError(
+            "--prequantized expects model.safetensors; use --torchao for model.pt"
+        )
     print(f"Loading quantized checkpoint from {safetensors_path}...")
     atomic_sd = _atomic_sd_from_safetensors(safetensors_path, activation_dtype)
     return (
@@ -769,6 +780,44 @@ def load_prequantized_model(
         ),
         config,
     )
+
+
+def load_torchao_model(
+    checkpoint_dir: str,
+    max_seq_len: int | None = None,
+    activation_dtype: torch.dtype = torch.bfloat16,
+    *,
+    defer_runtime_buffers: bool = False,
+) -> tuple:
+    """Load model.pt and params.json produced by the Muse Glimmer 8da4w PTQ converter."""
+    if activation_dtype != torch.bfloat16:
+        raise ValueError("The 8da4w checkpoint requires BF16 activations")
+    from executorch.examples.models.muse_glimmer._quantize_ptq import (
+        Int4WeightInt8ActTensor,
+    )
+    from executorch.examples.models.muse_glimmer.model.model import (
+        materialize_runtime_buffers,
+        MuseGlimmerModel,
+    )
+
+    config = _prequantized_config(checkpoint_dir, max_seq_len)
+    pt_path = os.path.join(checkpoint_dir, "model.pt")
+    # Already fused in the decoder's native layout; never re-quantize these weights.
+    with torch.serialization.safe_globals([Int4WeightInt8ActTensor]):
+        state = torch.load(pt_path, map_location="cpu", weights_only=True, mmap=True)
+    if not isinstance(state, dict):
+        raise ValueError("Expected an 8da4w tensor-subclass state dict in model.pt")
+    with torch.device("meta"):
+        model = MuseGlimmerModel(config)
+    for name, module in model.named_modules():
+        if isinstance(module, (torch.nn.Linear, torch.nn.Embedding)):
+            key = f"{name}.weight"
+            if not isinstance(state.get(key), Int4WeightInt8ActTensor):
+                raise ValueError(f"Expected an 8da4w tensor-subclass weight for {key}")
+    model.load_state_dict(state, strict=True, assign=True)
+    if not defer_runtime_buffers:
+        materialize_runtime_buffers(model, dtype=activation_dtype)
+    return model.eval(), config
 
 
 def load_and_quantize(

@@ -42,7 +42,6 @@ from collections import defaultdict
 from pathlib import Path
 
 import torch
-from safetensors import safe_open
 from torchao.prototype.mx_formats.kernels import pack_uint4, unpack_uint4
 from torchao.utils import TorchAOBaseTensor
 
@@ -251,6 +250,8 @@ def _pack(weight, group_size):
 
 
 def _load_and_pack_weights(src, config, group_size):
+    from safetensors import safe_open
+
     names = _decoder_weights(config)
     index = json.loads((src / "model.safetensors.index.json").read_text())["weight_map"]
     shards = defaultdict(list)
