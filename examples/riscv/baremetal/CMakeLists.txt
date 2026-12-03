@@ -64,7 +64,7 @@ add_custom_command(
   OUTPUT "${_pte_header}"
   COMMAND
     "${Python3_EXECUTABLE}"
-    "${EXECUTORCH_ROOT}/examples/arm/executor_runner/pte_to_header.py" --pte
+    "${EXECUTORCH_ROOT}/examples/arm/common/pte_to_header.py" --pte
     "${RISCV_BAREMETAL_PTE}" --outdir "${CMAKE_CURRENT_BINARY_DIR}" --outfile
     "model_pte.h" --section ".rodata.model_pte"
   DEPENDS "${RISCV_BAREMETAL_PTE}"
@@ -74,10 +74,11 @@ add_custom_command(
 
 # pte_to_header.py emits the byte array but not its length; the glue TU
 # materialises the matching `model_pte_len` and is the only place the header is
-# included (avoids a double-definition at link time).
+# included (avoids a double-definition at link time). The prior extern "C"
+# declaration keeps the header's `const` array externally visible.
 file(
   WRITE "${CMAKE_CURRENT_BINARY_DIR}/model_pte_glue.cpp"
-  "#include <stddef.h>\n#include \"model_pte.h\"\nextern \"C\" const size_t model_pte_len = sizeof(model_pte);\n"
+  "#include <stddef.h>\nextern \"C\" const unsigned char model_pte[];\n#include \"model_pte.h\"\nextern \"C\" const size_t model_pte_len = sizeof(model_pte);\n"
 )
 
 add_executable(
