@@ -27,6 +27,7 @@ from executorch.backends.mlx.custom_kernel_ops import fractional_int4_shaders as
 from executorch.backends.mlx.serialization.mlx_graph_schema import (
     IntOrVid,
     MetalKernelNode,
+    ReshapeNode,
 )
 from torch import Tensor
 from torch.fx import Node
@@ -116,7 +117,21 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
         )
 
     def scalar():
-        emit("scalar", shaders.SCALAR, shaders.HEADER, 32 * n, rows, 32 * min(n, 4))
+        # A zero-row projection has the same empty storage as its input.
+        emit_if_else(
+            P,
+            rows,
+            lambda: emit(
+                "scalar", shaders.SCALAR, shaders.HEADER, 32 * n, rows, 32 * min(n, 4)
+            ),
+            lambda: P.emit(
+                ReshapeNode(
+                    x=P.slot_to_tid(slots[0]),
+                    out=P.slot_to_tid(out),
+                    shape=[*leading, lit(n)],
+                )
+            ),
+        )
 
     def wide():
         lanes = 32 if k >= 16384 else 8
