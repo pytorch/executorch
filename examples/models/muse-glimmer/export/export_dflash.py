@@ -213,14 +213,8 @@ def _load_target(
     if use_offgraph_kv_cache:
         options.update(max_seq_len=None, defer_runtime_buffers=True)
     if target_torchao is not None:
-        from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (
-            replace_8da4w_weights,
-        )
-
         common.require_torchao_export_backend(backend)
-        model, config = load_torchao_model(target_torchao, **options)
-        replace_8da4w_weights(model)
-        return model, config
+        return load_torchao_model(target_torchao, **options)
     if target_mlx is not None:
         return load_mlx_model(target_mlx, backend=backend, **options)
     return load_gguf_model(target_gguf, backend=backend, **options)
@@ -370,11 +364,6 @@ def export_dflash(
         activation_dtype,
         max_vision_patches,
         **({"use_offgraph_kv_cache": True} if use_offgraph_kv_cache else {}),
-        **(
-            {"torchao_target": True}
-            if target_torchao is not None and backend == "mlx"
-            else {}
-        ),
     )
 
 
@@ -620,8 +609,6 @@ def _export_dflash_mlx(
     activation_dtype: torch.dtype,
     max_vision_patches: int,
     use_offgraph_kv_cache: bool = False,
-    *,
-    torchao_target: bool = False,
 ) -> None:
     """Export the MLX DFlash contract.
 
@@ -665,6 +652,22 @@ def _export_dflash_mlx(
             max_prefill, target_config, draft_window=draft_window
         )
 
+    # Verification embeds and runs one complete draft block in a target call.
+    exported_block_size = draft_config.block_size
+    if not 2 <= exported_block_size <= max_prefill:
+        raise ValueError(
+            f"DFlash block must fit the target forward bound: block_size={exported_block_size}, "
+            f"expected 2 <= block_size <= {max_prefill}"
+        )
+
+    torchao_target = getattr(target_model, "uses_torchao_8da4w", False) is True
+    if torchao_target:
+        from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (
+            replace_8da4w_weights,
+        )
+
+        replace_8da4w_weights(target_model)
+
     print("Applying target MLX source transforms (with hidden tapping)...")
     mlx_source_transformations_dflash_target(
         target_model,
@@ -690,14 +693,10 @@ def _export_dflash_mlx(
         target_model, draft_model, target_config, draft_config
     )
 
-    # Normalize every floating param/buffer AND quantized-weight scale to the
-    # activation dtype (mirrors export_solo.py's terminal ``model.to``). Critical
-    # for fp16: the MLX draft stores scales as float16 and the target as
-    # bfloat16, so without this a float16/bfloat16 mix promotes to float32 in MLX
-    # quantized_matmul -- which surfaces as an SDPA dtype mismatch (query in the
-    # activation dtype, cached K/V in float32) when exporting draft_forward.
+    # The draft always needs matching activation and weight-scale dtypes.
+    # Retain checkpoint metadata, FP32 norm gains and FP32 runtime constants
+    # on a TorchAO target, as in the solo exporter.
     if torchao_target:
-        # Preserve the target's FP32 affine metadata and norm gains.
         draft_model.to(activation_dtype)
     else:
         combined.to(activation_dtype)
@@ -757,7 +756,6 @@ def _export_dflash_mlx(
     print("=" * 60)
     print("Exporting draft_forward...")
     print("=" * 60)
-    exported_block_size = draft_config.block_size
     n_target = draft_config.n_target_layers
     dim = draft_config.dim
 
@@ -765,7 +763,7 @@ def _export_dflash_mlx(
     # the trained block and varies the proposal prefix after the draft layers.
     block_dim = (
         Dim.STATIC
-        if draft_config.selector_top_k
+        if draft_config.selector_top_k or exported_block_size == 2
         else Dim("block_len", min=2, max=exported_block_size)
     )
     new_ctx_dim = prefill_dim("new_ctx_len")
@@ -776,8 +774,6 @@ def _export_dflash_mlx(
     sample_queries = exported_block_size
     sample_owners, owner_dim = 1, Dim.STATIC
     if use_offgraph_kv_cache:
-        if not 2 <= exported_block_size <= max_prefill:
-            raise ValueError("DFlash block must fit the target forward bound")
         max_owners = max_prefill // exported_block_size
         owner_dim = Dim("draft_owners", min=1, max=max_owners) if max_owners > 1 else 1
         sample_owners = min(2, max_owners)

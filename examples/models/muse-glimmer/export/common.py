@@ -9,6 +9,7 @@
 import json
 import math
 import os
+import warnings
 
 import torch
 import torch.nn as nn
@@ -28,7 +29,7 @@ DEFAULT_MAX_SEQ_LEN = 131072
 def graph_owned_max_seq_len(
     requested: int | None, *, torchao_checkpoint: bool
 ) -> int | None:
-    """Use the native TorchAO context when no graph-owned cache size is requested."""
+    """TorchAO requires a native context in params.json. Older formats retain the CLI default."""
     if requested is None and not torchao_checkpoint:
         return DEFAULT_MAX_SEQ_LEN
     return requested
@@ -39,15 +40,28 @@ def graph_owned_prefill_chunk(
 ) -> int:
     """Bound a write by the target context and every graph-owned sliding ring."""
     windows = [config.layer_window_size(i) for i in range(config.n_layers)]
+    bounds = {"target context": config.max_seq_len}
+    active_windows = [w for w in windows if w > 0]
+    if active_windows:
+        bounds["target sliding window"] = min(active_windows)
     if draft_window:
-        windows.append(draft_window)
-    return min(requested, config.max_seq_len, *(w for w in windows if w > 0))
+        bounds["draft sliding window"] = draft_window
+    limiting = min(bounds, key=bounds.get)
+    if requested > bounds[limiting]:
+        warnings.warn(
+            f"Reducing graph-owned prefill from {requested} to {bounds[limiting]} "
+            f"to fit the {limiting}.",
+            stacklevel=2,
+        )
+    return min(requested, bounds[limiting])
 
 
 def mlx_transform_passes(programs, *, torchao_forward: str | None):
     from executorch.backends.mlx.passes import get_default_passes
 
-    # Preserve the trained FP32 gains only on the TorchAO decoder method.
+    if torchao_forward is not None and torchao_forward not in programs:
+        raise ValueError(f"Missing TorchAO decoder method {torchao_forward}")
+    # Preserve the checkpoint's FP32 norm gains on the decoder method.
     return {
         name: get_default_passes(
             allow_lossy_rms_norm_weight_casts=name != torchao_forward

@@ -138,15 +138,13 @@ def export_and_lower(
             )
         if not 1 <= max_prefill_chunk <= config.max_seq_len:
             raise ValueError("max_prefill_chunk must be within [1, max_seq_len]")
+    torchao_checkpoint = (
+        torchao_checkpoint or getattr(model, "uses_torchao_8da4w", False) is True
+    )
     if torchao_checkpoint:
-        from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (
-            replace_8da4w_weights,
-        )
-
         if activation_dtype != torch.bfloat16:
             raise ValueError("TorchAO 8da4w export requires bfloat16 activations")
         common.require_torchao_export_backend(backend)
-        replace_8da4w_weights(model)
     if backend == "cuda" and use_offgraph_kv_cache:
         if vision_fp32_mm != "none":
             raise ValueError("CUDA batching does not support vision_fp32_mm")
@@ -989,6 +987,13 @@ def _export_mlx(
     from executorch.exir.passes import MemoryPlanningPass
     from torch.export import Dim, export
 
+    if torchao_checkpoint:
+        from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (
+            replace_8da4w_weights,
+        )
+
+        replace_8da4w_weights(model)
+
     has_vision = vision_model is not None
     max_prefill = max_prefill_chunk
     if not use_offgraph_kv_cache:
@@ -1008,15 +1013,9 @@ def _export_mlx(
     )
     materialize_runtime_buffers(model, dtype=activation_dtype)
 
-    # Convert everything to the activation dtype: unquantized floating params +
-    # buffers (norms, RoPE, softcap) AND the quantized-weight scales. GGUF
-    # weights are packed with float16 scales; ``model.to`` downcasts them (and
-    # everything else) to the target dtype. torchao intx tensors convert their
-    # scale/zero_point while preserving the integer qdata. Keeping scales in the
-    # activation dtype avoids MLX promoting (e.g. float16 ⊕ bfloat16 → float32)
-    # in quantized_matmul, which would otherwise feed float32 into the fused
-    # q5_k/q6_k kernels that are templated on the activation dtype.
-    # The 8da4w adapter already chose dtypes for its affine metadata and norm gains.
+    # The TorchAO target keeps its checkpoint metadata, FP32 norm gains and
+    # FP32 runtime constants (including RoPE and logit scaling). Other formats
+    # need matching activation and weight-scale dtypes for MLX matmul and SDPA.
     if not torchao_checkpoint:
         model.to(activation_dtype)
     mutable_buffer_metadata = (
@@ -1100,7 +1099,7 @@ def _export_mlx(
         programs,
         transform_passes=common.mlx_transform_passes(
             programs,
-            torchao_forward="forward_from_embeddings" if torchao_checkpoint else None,
+            torchao_forward=EMBEDDINGS_METHOD if torchao_checkpoint else None,
         ),
         partitioner={name: [MLXPartitioner()] for name in programs},
         compile_config=EdgeCompileConfig(
@@ -1407,7 +1406,6 @@ def main() -> None:
         max_cells=args.max_cells,
         kv_layout=args.kv_layout,
         max_kv_seqs=args.max_kv_seqs,
-        torchao_checkpoint=args.torchao is not None,
     )
 
 
