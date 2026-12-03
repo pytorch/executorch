@@ -654,11 +654,7 @@ def _export_dflash_mlx(
         common.validate_torchao_export(
             "mlx", activation_dtype, use_offgraph_kv_cache=use_offgraph_kv_cache
         )
-        from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (
-            replace_8da4w_weights,
-        )
-
-        replace_8da4w_weights(target_model)
+        common.transform_torchao_model_for_mlx(target_model)
 
     print("Applying target MLX source transforms (with hidden tapping)...")
     mlx_source_transformations_dflash_target(
