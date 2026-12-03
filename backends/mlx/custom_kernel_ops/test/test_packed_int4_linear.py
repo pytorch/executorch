@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Run with python -m executorch.backends.mlx.test.run_all_tests packed_int4_linear."""
+"""Run with python -m executorch.backends.mlx.custom_kernel_ops.test.test_packed_int4_linear run -v."""
 
 import torch
 from executorch.backends.mlx.custom_kernel_ops.packed_int4_linear import (
@@ -106,3 +106,28 @@ class DynamicPackedInt4LinearKernelTest(PackedInt4LinearKernelTest):
 
     def create_test_inputs(self):
         return self.inputs_for_shape(self.batch_shape)
+
+
+if __name__ == "__main__":
+    import argparse
+
+    from executorch.backends.mlx.test.run_all_tests import run_tests_sequential
+
+    configs = {
+        case.name: case for case in PackedInt4LinearKernelTest.get_test_configs()
+    }
+    parser = argparse.ArgumentParser(description="Test mlx::packed_int4_linear")
+    parser.add_argument("action", choices=["run", "list"])
+    parser.add_argument("-v", "--verbose", action="store_true")
+    parser.add_argument("--config", choices=configs)
+    args = parser.parse_args()
+
+    if args.action == "list":
+        print(*configs, sep="\n")
+    else:
+        selected = (
+            [(args.config, configs[args.config])] if args.config else configs.items()
+        )
+        passed, failed, _ = run_tests_sequential(list(selected), verbose=args.verbose)
+        print(f"Passed: {passed}, Failed: {failed}")
+        raise SystemExit(bool(failed))

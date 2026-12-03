@@ -36,9 +36,6 @@ from executorch.backends.mlx import (  # noqa: F401 - registers mlx ops  # noqa:
     ops,
 )
 from executorch.backends.mlx.builder.op_helpers import torch_dtype_to_scalar_type
-from executorch.backends.mlx.custom_kernel_ops.test.test_packed_int4_linear import (
-    PackedInt4LinearKernelTest,
-)
 from executorch.backends.mlx.llm.sampling import SamplingHead
 from torch.export import Dim
 
@@ -8819,9 +8816,6 @@ class Int4QuantizedLinearTest(OpTestCase):
             self.batch_size, self.seq_len, self.in_features, dtype=self.dtype
         )
         return (x,)
-
-
-register_test(PackedInt4LinearKernelTest)
 
 
 @register_test
