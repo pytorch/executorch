@@ -41,4 +41,31 @@ namespace executor {
 } // namespace executor
 } // namespace torch
 
+#include <executorch/runtime/core/exec_aten/util/dtype_dispatch.h>
 #include <executorch/runtime/core/exec_aten/util/scalar_type_util.h>
+
+namespace executorch {
+namespace kernels {
+namespace portable {
+
+/** EXPERIMENTAL: Tensor dtype policy derived from this library's selection. */
+ET_EXPERIMENTAL static constexpr uint64_t selected_tensor_dtypes(
+    const char* operator_name) {
+#ifdef EXECUTORCH_SELECTIVE_BUILD_DTYPE
+  uint64_t dtypes = 0;
+  for (int i = 0; i < static_cast<int>(aten::ScalarType::NumOptions); ++i) {
+    const auto dtype = static_cast<aten::ScalarType>(i);
+    if (should_include_kernel_dtype(operator_name, dtype)) {
+      dtypes |= runtime::internal::dtype_bit(dtype);
+    }
+  }
+  return dtypes;
+#else
+  (void)operator_name;
+  return runtime::internal::kAllDtypes;
+#endif
+}
+
+} // namespace portable
+} // namespace kernels
+} // namespace executorch

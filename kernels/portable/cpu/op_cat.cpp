@@ -8,6 +8,7 @@
 
 #include <cstring>
 
+#include <executorch/kernels/portable/cpu/selective_build.h>
 #include <executorch/kernels/portable/cpu/util/copy_ops_util.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 
@@ -69,7 +70,9 @@ Tensor& cat_out(
       executorch::runtime::isComplexType(out.scalar_type());
 
   // @lint-ignore CLANGTIDY facebook-hte-CArray
-  static constexpr const char op_name[] = "cat.out";
+  ET_DEFINE_OPERATOR_NAME(op_name, "cat.out");
+  constexpr auto dtypes =
+      executorch::kernels::portable::selected_tensor_dtypes(op_name);
 
   if (out_is_complex) {
     // TODO: The current support for complex dtype enforces that input and
@@ -78,7 +81,7 @@ Tensor& cat_out(
       const auto in_type = tensors[i].scalar_type();
       ET_KERNEL_CHECK(ctx, out_type == in_type, InvalidArgument, out);
     }
-    ET_SWITCH_COMPLEXH_TYPES(out_type, ctx, op_name, CTYPE, [&] {
+    ET_SWITCH(COMPLEXH, dtypes, out_type, ctx, op_name, CTYPE, [&] {
       CTYPE* out_ptr = out.mutable_data_ptr<CTYPE>();
       for (size_t i = 0; i < outer; ++i) {
         for (size_t j = 0; j < ninputs; ++j) {
@@ -94,12 +97,12 @@ Tensor& cat_out(
       }
     });
   } else {
-    ET_SWITCH_REALHBBF16_TYPES(out_type, ctx, op_name, CTYPE_OUT, [&] {
+    ET_SWITCH(REALHBBF16, dtypes, out_type, ctx, op_name, CTYPE_OUT, [&] {
       CTYPE_OUT* out_ptr = out.mutable_data_ptr<CTYPE_OUT>();
       for (size_t i = 0; i < outer; ++i) {
         for (size_t j = 0; j < ninputs; ++j) {
           const auto in_type = tensors[j].scalar_type();
-          ET_SWITCH_REALHBBF16_TYPES(in_type, ctx, op_name, CTYPE_IN, [&] {
+          ET_SWITCH(REALHBBF16, dtypes, in_type, ctx, op_name, CTYPE_IN, [&] {
             if (tensors[j].numel() == 0) {
               return;
             }

@@ -21,6 +21,7 @@ def define_common_targets():
             name = "scalar_type_util" + aten_suffix,
             srcs = [],
             exported_headers = [
+                "dtype_dispatch.h",
                 "scalar_type_util.h",
             ],
             visibility = ["PUBLIC"],
