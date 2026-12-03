@@ -18,6 +18,7 @@ from executorch.frontends.fused_quant.quantizer.quantizer import (
     FusedQuantQuantizer,
     get_core_aten_quantizers,
     OpQuantizer,
+    QuantizerBase,
 )
 from torchao.quantization.pt2e.quantizer import (
     DerivedQuantizationSpec,
@@ -159,68 +160,75 @@ def _use_fixed_softmax_qparams(node: torch.fx.Node) -> bool:
     )
 
 
-def _shared_softmax_source(qspec, sources, existing_annotations):
+def _moved_from(node: torch.fx.Node) -> torch.fx.Node:
+    while Q_ANNOTATION_KEY not in node.meta:
+        data = node.args[0] if node.args else None
+        if node.target is operator.getitem and isinstance(data, torch.fx.Node):
+            if data.target not in _SPLIT_OPS or Q_ANNOTATION_KEY in data.meta:
+                break
+            data = data.args[0]
+        elif node.target not in _DATA_MOVEMENT_OPS:
+            break
+        if not isinstance(data, torch.fx.Node):
+            break
+        node = data
+    return node
+
+
+def _output_qspec(node):
+    annotation = node.meta.get(Q_ANNOTATION_KEY)
+    qspec = None if annotation is None else annotation.output_qspec
     while isinstance(qspec, SharedQuantizationSpec):
         shared = qspec.edge_or_node
         if isinstance(shared, torch.fx.Node):
-            return sources.get(shared)
-        arg, user = shared
-        if user in existing_annotations:
-            return None
-        qspec = user.meta[Q_ANNOTATION_KEY].input_qspec_map.get(arg)
-    return None
-
-
-def _moved_from(node: torch.fx.Node) -> torch.fx.Node | None:
-    if node.target in _DATA_MOVEMENT_OPS:
-        return node.args[0]
-    if node.target is operator.getitem:
-        split = node.args[0]
-        if (
-            isinstance(split, torch.fx.Node)
-            and split.target in _SPLIT_OPS
-            and Q_ANNOTATION_KEY not in split.meta
-        ):
-            return split.args[0]
-    return None
-
-
-def _share_softmax_qparams(
-    model: torch.fx.GraphModule, existing_annotations: set[torch.fx.Node]
-) -> None:
-    sources = {}
-    for node in model.graph.nodes:
-        if node in existing_annotations:
-            continue
-        annotation = node.meta.get(Q_ANNOTATION_KEY)
-        if annotation is None:
-            source = sources.get(_moved_from(node))
-            if source is not None:
-                sources[node] = source
-            continue
-        for arg, qspec in annotation.input_qspec_map.items():
-            source = sources.get(arg)
-            if source is None or not isinstance(qspec, QuantizationSpec):
-                continue
-            output = source.meta[Q_ANNOTATION_KEY].output_qspec
-            if (
-                not qspec.is_dynamic
-                and qspec.dtype == output.dtype
-                and qspec.qscheme == output.qscheme
-                and qspec.quant_min == output.quant_min
-                and qspec.quant_max == output.quant_max
-            ):
-                annotation.input_qspec_map[arg] = SharedQuantizationSpec(source)
-        if node.target == torch.ops.aten._softmax.default and isinstance(
-            annotation.output_qspec, FixedQParamsQuantizationSpec
-        ):
-            sources[node] = node
+            annotation = shared.meta.get(Q_ANNOTATION_KEY)
+            qspec = None if annotation is None else annotation.output_qspec
         else:
-            source = _shared_softmax_source(
-                annotation.output_qspec, sources, existing_annotations
-            )
-            if source is not None:
-                sources[node] = source
+            arg, user = shared
+            qspec = user.meta[Q_ANNOTATION_KEY].input_qspec_map.get(arg)
+    return qspec
+
+
+class _SharedReadsQuantizer(QuantizerBase):
+    """Read compatible producer grids through unannotated data movement."""
+
+    def annotate(self, model: torch.fx.GraphModule) -> torch.fx.GraphModule:
+        for node in model.graph.nodes:
+            annotation = node.meta.get(Q_ANNOTATION_KEY)
+            if annotation is None:
+                continue
+            for arg, qspec in annotation.input_qspec_map.items():
+                if (
+                    not isinstance(qspec, QuantizationSpec)
+                    or qspec.is_dynamic
+                    or qspec.ch_axis is not None
+                ):
+                    continue
+                source = _moved_from(arg)
+                output = _output_qspec(source)
+                if not isinstance(
+                    output, (QuantizationSpec, FixedQParamsQuantizationSpec)
+                ):
+                    continue
+                if source is arg and not isinstance(
+                    output, FixedQParamsQuantizationSpec
+                ):
+                    continue
+                if (
+                    not output.is_dynamic
+                    and qspec.dtype == output.dtype
+                    and qspec.qscheme == output.qscheme
+                    and qspec.quant_min == output.quant_min
+                    and qspec.quant_max == output.quant_max
+                ):
+                    annotation.input_qspec_map[arg] = SharedQuantizationSpec(source)
+        return model
+
+    def fuse(self, exported_program: torch.export.ExportedProgram) -> bool:
+        return False
+
+    def preserved_ops(self):
+        return ()
 
 
 class _EspFusedQuantizer(FusedQuantQuantizer):
@@ -287,13 +295,11 @@ class _EspFusedQuantizer(FusedQuantQuantizer):
                     ),
                 ),
                 *get_core_aten_quantizers(config, weighted_config),
+                _SharedReadsQuantizer(),
             ]
         )
 
     def annotate(self, model: torch.fx.GraphModule) -> torch.fx.GraphModule:
-        existing_annotations = {
-            node for node in model.graph.nodes if Q_ANNOTATION_KEY in node.meta
-        }
         groups = []
         for activation in model.graph.nodes:
             if activation.target not in (
@@ -338,7 +344,6 @@ class _EspFusedQuantizer(FusedQuantQuantizer):
                 # Observe the pattern's output, without rounding its internal edge.
                 producer_annotation.output_qspec = None
                 activation_annotation.input_qspec_map[producer] = None
-        _share_softmax_qparams(model, existing_annotations)
         return model
 
 
