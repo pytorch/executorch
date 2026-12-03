@@ -17,6 +17,7 @@ from executorch.backends.native.test.samples import (
     gdn,
     gelu,
     global_max,
+    glu,
     linear,
     log10,
     matmul,
@@ -70,5 +71,6 @@ def ops() -> dict[str, Op]:
         "reflection_pad3d": Op(reflection_pad.cases_3d),
         "log10": Op(log10.cases, dtypes=("f32",)),
         "global_max": Op(global_max.cases),
+        "glu": Op(glu.cases, dtypes=("f32",)),
         "silu": Op(silu.cases),
     }

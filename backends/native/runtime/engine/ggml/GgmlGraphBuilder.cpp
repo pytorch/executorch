@@ -879,6 +879,8 @@ void GraphBuilder::lower(const Node& node) {
     lower_softplus(node);
   } else if (key == "aten.gelu.default" || key == "aten.gelu_.default") {
     lower_gelu(node);
+  } else if (key == "aten.glu.default") {
+    lower_glu(node);
   } else if (key == "aten.native_layer_norm.default") {
     lower_layer_norm(node);
   } else if (key == "aten.constant_pad_nd.default") {
