@@ -6,16 +6,17 @@
 
 import hashlib
 import unittest
-from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
 from executorch.backends.xnnpack import XnnpackPartitioner
 from executorch.backends.xnnpack.partition.config.gemm_configs import ConvolutionConfig
 from executorch.backends.xnnpack.test.tester import Tester
-from executorch.backends.xnnpack.test.tester.tester import xnnpack_node_types
+from executorch.backends.xnnpack.test.tester.tester import (
+    xnnpack_graphs,
+    xnnpack_node_types,
+)
 from executorch.backends.xnnpack.utils.configs import get_transform_passes
-from executorch.backends.xnnpack.xnnpack_preprocess import serialize_xnnpack_binary
 from executorch.exir import to_edge, to_edge_transform_and_lower
 from executorch.exir.dialects._ops import ops
 from executorch.extension.pybindings.portable_lib import (
@@ -55,31 +56,27 @@ class TestConv3d(unittest.TestCase):
                 model = TwoInputs(bias=bias, stride=1 if bias else (1, 2, 3)).to(dtype)
                 inputs = tuple(torch.randn(5, 48, dtype=dtype) for _ in range(2))
                 ep = torch.export.export(model, inputs)
-                with patch(
-                    "executorch.backends.xnnpack.xnnpack_preprocess.serialize_xnnpack_binary",
-                    wraps=serialize_xnnpack_binary,
-                ) as serialize:
-                    edge = self.lower(ep, enable_bf16=dtype == torch.bfloat16)
-                self.assertEqual(
-                    xnnpack_node_types(edge.exported_program().graph_module),
-                    {"XNNFullyConnected": 2, "XNNAdd": 1},
+                edge = self.lower(ep, enable_bf16=dtype == torch.bfloat16)
+                (graph,) = xnnpack_graphs(edge.exported_program().graph_module)
+                self.assertCountEqual(
+                    [node["xnode_union_type"] for node in graph["xnodes"]],
+                    ["XNNFullyConnected", "XNNFullyConnected", "XNNAdd"],
                 )
                 # Both FCs use the same static filter and its original O,C,D,H,W bytes.
-                serialize.assert_called_once()
-                graph = serialize.call_args.args[0]
                 left, right = [
-                    n.xnode_union.filter_id
-                    for n in graph.xnodes
-                    if hasattr(n.xnode_union, "filter_id")
+                    node["xnode_union"]["filter_id"]
+                    for node in graph["xnodes"]
+                    if node["xnode_union_type"] == "XNNFullyConnected"
                 ]
                 self.assertEqual(left, right)
-                weight = graph.xvalues[left].xvalue_union
-                self.assertEqual(weight.dims, [6, 48])
+                weight = graph["xvalues"][left]["xvalue_union"]
+                self.assertEqual(weight["dims"], [6, 48])
                 key = hashlib.sha256(
                     bytes(model.conv.weight.untyped_storage())
                 ).hexdigest()
                 self.assertEqual(
-                    graph.constant_data[weight.constant_buffer_idx].named_key, key
+                    graph["constant_data"][weight["constant_buffer_idx"]]["named_key"],
+                    key,
                 )
                 program = edge.to_executorch()
                 self.assertFalse(program.executorch_program.execution_plan[0].operators)
@@ -149,13 +146,11 @@ class TestConv3d(unittest.TestCase):
             op="call_function", target=ops.edge.aten.convolution.default
         )
         conv.meta["debug_handle"] = 73557
-        with patch(
-            "executorch.backends.xnnpack.xnnpack_preprocess.serialize_xnnpack_binary",
-            wraps=serialize_xnnpack_binary,
-        ) as serialize:
-            edge.to_backend(XnnpackPartitioner())
-        (xnode,) = serialize.call_args.args[0].xnodes
-        self.assertEqual(xnode.debug_handle, 73557)
+        lowered = edge.to_backend(XnnpackPartitioner())
+        (graph,) = xnnpack_graphs(lowered.exported_program().graph_module)
+        (xnode,) = graph["xnodes"]
+        self.assertEqual(xnode["xnode_union_type"], "XNNFullyConnected")
+        self.assertEqual(xnode["debug_handle"], 73557)
 
     def test_unsupported_projections(self):
         x = torch.randn(3, 2, 2, 3, 4)
