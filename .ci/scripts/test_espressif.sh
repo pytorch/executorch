@@ -184,6 +184,9 @@ for entry in json.load(open(sys.argv[1])):
 ' "${build_dir}/espnn-tests/manifest.json")
 
 if [[ "${espnn_kernels}" == optimized ]]; then
+    # Cap pytest-xdist's -n auto to the container's CPU quota below: xdist
+    # counts the whole node. Sourced once for every pytest call in this block.
+    source .ci/scripts/pytest-parallelism.sh
     esp_python_dir=$(python -c 'import executorch.backends.espressif as esp; print(next(iter(esp.__path__)))')
     logged "scratch-configure.log" cmake -S . \
         -B "${build_dir}/scratch-sizing" -DCMAKE_BUILD_TYPE=Release \
@@ -194,7 +197,10 @@ if [[ "${espnn_kernels}" == optimized ]]; then
         --target _esp_nn_scratch
     logged "scratch-tests.log" env EXECUTORCH_REQUIRE_ESP_NN_SCRATCH=1 \
         python -m pytest -q backends/espressif/test/test_scratch.py
-    logged "operator-library-host-tests.log" python -m pytest -q \
+    # Pure host exports with no firmware directory, emulator, or other
+    # shared writable state, so run them in parallel like the cases below.
+    logged "operator-library-host-tests.log" env OMP_NUM_THREADS=1 \
+        python -m pytest -n auto -q --durations=10 \
         backends/espressif/test/test_pass_manager.py \
         backends/espressif/test/ops -k 'not implementation'
     logged "model-coverage-tests.log" python -m pytest -q -s \
@@ -202,11 +208,9 @@ if [[ "${espnn_kernels}" == optimized ]]; then
     # Stop on failure so later cases cannot overwrite its firmware and logs.
     # Each case builds firmware and runs the emulator in its own per-worker
     # directory (see EspTester.test_implementation), so run the cases in
-    # parallel. Cap -n auto to the container's CPU quota: xdist counts the
-    # whole node. One torch thread per worker: a thread per core in every
-    # worker oversubscribes the machine, as in test_backend.sh's Cadence
-    # suite.
-    source .ci/scripts/pytest-parallelism.sh
+    # parallel. Workers are capped to the container's CPU quota above. One
+    # torch thread per worker: a thread per core in every worker
+    # oversubscribes the machine, as in test_backend.sh's Cadence suite.
     ESPRESSIF_BUILD_DIR="${build_dir}" OMP_NUM_THREADS=1 python -m pytest \
         -n auto -x -v --tb=short --durations=10 backends/espressif/test/ops \
         backends/espressif/test/models -k implementation \
