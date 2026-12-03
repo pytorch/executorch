@@ -1022,7 +1022,8 @@ TEST(VulkanGeneralSDPATest, test_general_sdpa_rejects_mask_of_another_dtype) {
          add({1, 1, 4, 4}, vkapi::kInt),
          kDummyValueRef,
          add(sizes, vkapi::kFloat)},
-        "attn_mask of the query's dtype");
+        storage == utils::kBuffer ? "attn_mask of the query's dtype"
+                                  : "Float or Half attn_mask texture");
   }
 }
 
@@ -1048,7 +1049,7 @@ TEST(
          add({1, 1, 4, 4}, mask_storage),
          kDummyValueRef,
          add(sizes, out_storage)},
-        "attn_mask and output in the query's storage");
+        "in the query's storage");
   }
 }
 

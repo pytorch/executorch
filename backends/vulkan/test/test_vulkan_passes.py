@@ -2326,34 +2326,19 @@ class TestLLMSDPAPartitionerCheck(unittest.TestCase):
     def test_mask_with_trimmed_default_args_is_supported(self):
         self.assertTrue(self._build(mask_shape=(self.S, self.C), trim_defaults=True))
 
-    def test_mask_with_is_causal_is_rejected(self):
-        self.assertFalse(self._build(mask_shape=(self.S, self.C), is_causal=True))
-
     def test_fp32_mask_with_fp16_query_needs_texture(self):
         # The CPU op requires an fp32 mask, also for an fp16 query.
         self.assertTrue(self._build(mask_shape=(self.S, self.C), q_dtype=torch.float16))
-
-    def test_non_float_mask_is_rejected(self):
-        self.assertFalse(
-            self._build(mask_shape=(self.S, self.C), mask_dtype=torch.bool)
-        )
-
-    def test_mask_shape_mismatch_is_rejected(self):
-        self.assertFalse(self._build(mask_shape=(1, self.S, self.C)))
-        self.assertFalse(self._build(mask_shape=(self.S, self.C - 1)))
 
     def test_auto_functionalized_sdpa_with_kv_cache(self):
         from executorch.backends.vulkan.patterns.sdpa import check_llm_sdpa_node
         from torch._subclasses.fake_tensor import FakeTensorMode
 
         # The partitioner passes the wrapper node, whose op args are kwargs. v2
-        # passes the caches as bases, so their length is checked at runtime.
-        for wrapper, mask_len in product(
-            (
-                torch.ops.higher_order.auto_functionalized,
-                torch.ops.higher_order.auto_functionalized_v2,
-            ),
-            (self.C, self.C - 1),
+        # passes the caches as bases instead.
+        for wrapper in (
+            torch.ops.higher_order.auto_functionalized,
+            torch.ops.higher_order.auto_functionalized_v2,
         ):
             fake_mode = FakeTensorMode()
             graph = torch.fx.Graph()
@@ -2367,7 +2352,7 @@ class TestLLMSDPAPartitionerCheck(unittest.TestCase):
                 graph, fake_mode, "v_cache", cache_shape, torch.float32
             )
             mask = self._placeholder(
-                graph, fake_mode, "mask", (self.S, mask_len), torch.float32
+                graph, fake_mode, "mask", (self.S, self.C), torch.float32
             )
             kwargs = {
                 "query": q,
@@ -2391,11 +2376,7 @@ class TestLLMSDPAPartitionerCheck(unittest.TestCase):
             node = graph.call_function(
                 wrapper, (torch.ops.llama.sdpa_with_kv_cache.default,), kwargs
             )
-            self.assertEqual(
-                check_llm_sdpa_node(node),
-                mask_len == self.C
-                or wrapper == torch.ops.higher_order.auto_functionalized_v2,
-            )
+            self.assertTrue(check_llm_sdpa_node(node))
 
 
 class _LLMSDPAModule(torch.nn.Module):

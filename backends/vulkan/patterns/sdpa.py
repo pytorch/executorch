@@ -50,11 +50,7 @@ _AUTO_FUNCTIONALIZED = (
     torch.ops.higher_order.auto_functionalized_v2,
 )
 
-# The key cache argument of each LLM SDPA op, whose dim 1 is the cache length.
-_LLM_SDPA_KEY_CACHE_ARG = {
-    "llama::custom_sdpa": "key",
-    "llama::sdpa_with_kv_cache": "key_cache",
-}
+_LLM_SDPA_OPS = ("llama::custom_sdpa", "llama::sdpa_with_kv_cache")
 
 
 def get_llama_op_args(node: torch.fx.Node) -> Tuple[Optional[str], Dict[str, Any]]:
@@ -126,35 +122,18 @@ def llm_sdpa_has_attn_mask(node: torch.fx.Node) -> bool:
 
 def check_llm_sdpa_node(node: torch.fx.Node) -> bool:
     """
-    The Vulkan LLM SDPA is either causal without an attn_mask, or takes a 2D
-    [S, C] fp32 or fp16 additive attn_mask with is_causal unset. Other
-    configurations stay on CPU instead of failing at load time. An
-    update_cache stays on CPU with the custom_sdpa that reads its cache, so
-    that both see the same cache.
+    The Vulkan LLM SDPA is either causal without an attn_mask, or takes an
+    additive attn_mask. The ops' Meta kernels already require the mask to be
+    2D [S, C] fp32 with is_causal unset, so only the non-causal unmasked case
+    stays on CPU. An update_cache stays on CPU with the custom_sdpa that reads
+    its cache, so that both see the same cache.
     """
     name, args = get_llama_op_args(node)
     if name == "llama::update_cache":
         return all(check_llm_sdpa_node(r) for r in get_update_cache_readers(node))
-    if name not in _LLM_SDPA_KEY_CACHE_ARG:
+    if name not in _LLM_SDPA_OPS:
         return True
-
-    attn_mask = args.get("attn_mask")
-    if attn_mask is None:
-        return bool(args.get("is_causal"))
-    mask_val = _node_val(attn_mask)
-    q_val = _node_val(args.get("query"))
-    if args.get("is_causal") or mask_val is None or q_val is None:
-        return False
-    if mask_val.dim() != 2 or not {mask_val.dtype, q_val.dtype} <= utils.FP_T:
-        return False
-    # The mask must be [S, C]. Sizes that are symbolic, or a cache that
-    # auto_functionalized_v2 passes as a base, are checked at runtime.
-    cache_val = _node_val(args.get(_LLM_SDPA_KEY_CACHE_ARG[name]))
-    expected = [q_val.shape[1], None if cache_val is None else cache_val.shape[1]]
-    return all(
-        not isinstance(size, int) or not isinstance(exp, int) or size == exp
-        for size, exp in zip(mask_val.shape, expected)
-    )
+    return args.get("attn_mask") is not None or bool(args.get("is_causal"))
 
 
 class CausalSDPAMatch(PatternMatch):
