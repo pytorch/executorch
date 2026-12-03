@@ -55,7 +55,9 @@ from torch.utils import _pytree as pytree
 from torch.utils._pytree import treespec_dumps, treespec_loads
 from torch.utils._sympy import functions as sympy_functions
 from torch.utils._sympy.numbers import int_oo
+from torch.utils._sympy.symbol import prefix_str, SymT
 from torch.utils._sympy.value_ranges import ValueRanges
+from torch.utils._traceback import CapturedTraceback
 
 import executorch.exir as exir
 
@@ -460,6 +462,14 @@ def _int_to_sympy_int(val) -> sympy.Expr:
     if val == -math.inf:
         return -int_oo
     return sympy.Integer(val)
+
+
+def _normalize_range_for_symbol(
+    sym: sympy.Symbol, vr: symbolic_shapes.ValueRanges
+) -> symbolic_shapes.ValueRanges:
+    if sym.is_integer is not True and vr == ValueRanges.unknown_int():
+        return ValueRanges.unknown()
+    return vr
 
 
 def serialize_range_constraints(
@@ -1605,6 +1615,22 @@ class GraphModuleDeserializer:
                 target = getattr(target, name)
         return target
 
+    def _advance_unbacked_counter_for_name(self, name: str) -> None:
+        unbacked_float_prefix = prefix_str[SymT.UNBACKED_FLOAT]
+        unbacked_int_prefix = prefix_str[SymT.UNBACKED_INT]
+        if name.startswith(unbacked_float_prefix):
+            suffix = name[len(unbacked_float_prefix) :]
+            if suffix.isdigit():
+                self.shape_env.unbacked_symfloat_counter = max(
+                    self.shape_env.unbacked_symfloat_counter, int(suffix) + 1
+                )
+        elif name.startswith(unbacked_int_prefix):
+            suffix = name[len(unbacked_int_prefix) :]
+            if suffix.isdigit():
+                self.shape_env.unbacked_symint_counter = max(
+                    self.shape_env.unbacked_symint_counter, int(suffix) + 1
+                )
+
     def _parse_sym_expr(
         self,
         expr_str: str,
@@ -1625,8 +1651,8 @@ class GraphModuleDeserializer:
         for sym in expr.free_symbols:
             if not isinstance(sym, sympy.Symbol):
                 continue
-            if sym.name in self.symbol_name_to_symbol:
-                cached = self.symbol_name_to_symbol[sym.name]
+            cached = self.symbol_name_to_symbol.get(sym.name)
+            if isinstance(cached, sympy.Symbol):
                 if sym != cached:
                     replacements[sym] = cached
             else:
@@ -1639,7 +1665,12 @@ class GraphModuleDeserializer:
                     canonical = sympy.Symbol(sym.name, **default_symbol_assumptions)  # type: ignore[arg-type]
                     replacements[sym] = canonical
                 self.symbol_name_to_symbol[canonical.name] = canonical
+                self._advance_unbacked_counter_for_name(canonical.name)
+                self.shape_env.var_to_stack[canonical] = CapturedTraceback.extract(
+                    skip=1
+                )
                 if vr := self.symbol_name_to_range.get(canonical.name):
+                    vr = _normalize_range_for_symbol(canonical, vr)
                     self.shape_env.constrain_symbol_range(
                         canonical,
                         compiler_min=vr.lower,  # type: ignore[arg-type]
@@ -1647,6 +1678,16 @@ class GraphModuleDeserializer:
                     )
         if replacements:
             expr = expr.xreplace(replacements)
+        if not isinstance(expr, sympy.Symbol):
+            for sub in sympy.preorder_traversal(expr):
+                if (
+                    isinstance(sub, sympy.Expr)
+                    and not isinstance(sub, sympy.Symbol)
+                    and sub.free_symbols
+                ):
+                    sub_str = str(sub)
+                    if not sub_str.isidentifier():
+                        self.symbol_name_to_symbol.setdefault(sub_str, sub)  # type: ignore[arg-type]
         return expr
 
     def deserialize_sym_int(self, s: SymInt) -> Union[int, torch.SymInt]:
@@ -1704,6 +1745,15 @@ class GraphModuleDeserializer:
                 default_symbol_assumptions=default_assumptions,
                 bare_only=True,
             )
+            if (
+                isinstance(sym, sympy.Symbol)
+                and sym.name not in self.symbol_name_to_range
+            ):
+                self.shape_env.constrain_symbol_range(
+                    sym,
+                    compiler_min=-sympy.oo,  # type: ignore[arg-type]
+                    compiler_max=sympy.oo,  # type: ignore[arg-type]
+                )
             # ShapeEnv.add_var_to_val coerces to sympy.Integer (truncating
             # floats and failing on inf/nan); create_symfloatnode preserves
             # the float hint directly on the SymNode.
@@ -2046,28 +2096,18 @@ class GraphModuleDeserializer:
                 shape_env=self.shape_env,
             )
             self.symbol_name_to_symbol: Dict[str, sympy.Symbol] = {}
+            self.symbol_name_to_range = (
+                dict(symbol_name_to_range) if symbol_name_to_range else {}
+            )
+            for k in self.symbol_name_to_range:
+                self._advance_unbacked_counter_for_name(k)
+
+            # Fake tensor constants may reconstruct symbolic sizes, which need
+            # the symbol range map initialized above.
             self.constants = deserialize_torch_artifact(constants)
             self.signature = self.deserialize_signature(
                 serialized_graph_module.signature
             )
-
-            # deserialization does analysis with checks on 0/1, so we create fake range constraints and
-            # restore the original range constraints afterwards
-            self.symbol_name_to_range = {}
-            if symbol_name_to_range:
-                for k, vr in symbol_name_to_range.items():
-                    if math.isinf(vr.lower) and vr.lower < 0:
-                        lower = -math.inf
-                    elif math.isinf(vr.lower):
-                        lower = math.inf
-                    else:
-                        lower = int(vr.lower)
-
-                    if vr.upper >= 2:  # max is >= 2, not sym bool range
-                        lower = max(2, lower)
-                    self.symbol_name_to_range[k] = symbolic_shapes.ValueRanges(
-                        _int_to_sympy_int(lower), vr.upper
-                    )
 
             if example_inputs is not None and len(example_inputs) > 0:
                 self.example_inputs = deserialize_torch_artifact(example_inputs)
@@ -2458,9 +2498,44 @@ class ExportedProgramDeserializer:
         symbol_name_to_range: Dict[str, symbolic_shapes.ValueRanges],
         symbol_name_to_symbol: Dict[str, sympy.Symbol],
     ) -> Dict[sympy.Symbol, ValueRanges]:
+        bare_symbols = {
+            name: sym
+            for name, sym in symbol_name_to_symbol.items()
+            if isinstance(sym, sympy.Symbol)
+        }
         range_constraints = {}
         for k, v in symbol_name_to_range.items():
-            if symbol := symbol_name_to_symbol.get(k):
+            symbol = symbol_name_to_symbol.get(k)
+            if symbol is None and not k.isidentifier():
+                try:
+                    parsed = sympy.sympify(
+                        k, locals={**bare_symbols, **_SYMPY_FUNCTIONS}
+                    )
+                except (
+                    sympy.SympifyError,
+                    SyntaxError,
+                    TypeError,
+                    ValueError,
+                    AttributeError,
+                ):
+                    parsed = None
+                if (
+                    isinstance(parsed, sympy.Expr)
+                    and parsed.free_symbols
+                    and all(
+                        isinstance(s, sympy.Symbol) and s.name in bare_symbols
+                        for s in parsed.free_symbols
+                    )
+                ):
+                    repl = {
+                        s: bare_symbols[s.name]
+                        for s in parsed.free_symbols
+                        if isinstance(s, sympy.Symbol) and s != bare_symbols[s.name]
+                    }
+                    symbol = parsed.xreplace(repl) if repl else parsed  # type: ignore[assignment]
+            if symbol is not None:
+                if isinstance(symbol, sympy.Symbol):
+                    v = _normalize_range_for_symbol(symbol, v)
                 range_constraints[symbol] = v  # type: ignore[arg-type]
             else:
                 log.warning(f"Symbol {k} did not appear in the graph that was deserialized")  # noqa: G004
@@ -2535,6 +2610,11 @@ def _dataclass_to_dict(obj):
             f.name: _dataclass_to_dict(getattr(obj, f.name))
             for f in dataclasses.fields(obj)
             if not (f.default is None and getattr(obj, f.name) is None)
+            and not (
+                isinstance(obj, Graph)
+                and f.name == "sym_float_values"
+                and not getattr(obj, f.name)
+            )
         }
     elif isinstance(obj, list):
         return [_dataclass_to_dict(x) for x in obj]
@@ -2700,10 +2780,24 @@ def _canonicalize_graph(
                 return None
             if isinstance(a, TensorArgument):
                 return a.name
-            elif isinstance(a, (SymIntArgument, SymFloatArgument, SymBoolArgument)):
+            elif isinstance(a, SymIntArgument):
                 if a.type == "as_name":
                     return a.as_name
-                elif a.type in ("as_int", "as_float", "as_bool"):
+                elif a.type == "as_int":
+                    return None
+                else:
+                    raise AssertionError(f"Unknown argument type: {a}")
+            elif isinstance(a, SymFloatArgument):
+                if a.type == "as_name":
+                    return a.as_name
+                elif a.type == "as_float":
+                    return None
+                else:
+                    raise AssertionError(f"Unknown argument type: {a}")
+            elif isinstance(a, SymBoolArgument):
+                if a.type == "as_name":
+                    return a.as_name
+                elif a.type == "as_bool":
                     return None
                 else:
                     raise AssertionError(f"Unknown argument type: {a}")

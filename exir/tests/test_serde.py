@@ -14,7 +14,7 @@ import os
 import tempfile
 import unittest
 from contextlib import contextmanager
-from typing import Dict, Iterator, Tuple
+from typing import Dict, Iterator, Tuple, Type, TypeVar
 
 import executorch.exir as exir
 
@@ -54,6 +54,7 @@ from executorch.exir.serde.schema import (
     NamedArgument,
     Node,
     SymBool,
+    SymBoolArgument,
     SymExpr,
     SymExprHint,
     SymFloat,
@@ -76,6 +77,9 @@ from torch.export.graph_signature import InputKind
 from torch.fx.experimental import symbolic_shapes
 from torch.utils import _pytree as pytree
 from torch.utils._sympy.value_ranges import ValueRanges
+
+
+_T = TypeVar("_T")
 
 
 # Tests for serializing to json and back
@@ -947,33 +951,247 @@ class TestSerde(unittest.TestCase):
         for n in (6, 9, 15, 25, 30):
             self.check_ep(orig_ep, loaded_ep, (torch.randn(n, 4),))
 
-    def test_sym_float_unbacked_and_legacy_str_deserialization(self) -> None:
-        # Real torch.export bare unbacked SymFloat (s.item() -> zuf*) round-trips
-        # without being overwritten to integer=True.
-        class UnbackedFloat(nn.Module):
+    def _find_sym_val(self, ep: TorchExportedProgram, sym_type: Type[_T]) -> _T:
+        for node in ep.graph.nodes:
+            val = node.meta.get("val")
+            if isinstance(val, sym_type):
+                return val
+        self.fail(f"No {sym_type.__name__} value found in graph")
+
+    def _get_loaded_fake_mode(self, ep: TorchExportedProgram) -> FakeTensorMode:
+        for node in ep.graph.nodes:
+            if node.op == "placeholder":
+                val = node.meta.get("val")
+                if isinstance(val, FakeTensor):
+                    return val.fake_mode
+        self.fail("No FakeTensor placeholder found in graph")
+
+    def test_derived_dim_range_constraints_round_trip(self) -> None:
+        class AddSelf(nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x + x
+
+        b = Dim("b", min=3, max=8)
+        for derived_dim, valid_rows, invalid_rows, expected_vr in (
+            (2 * b, (6, 16), (4, 18), ValueRanges(6, 16)),
+            (b + 1, (4, 9), (3, 10), ValueRanges(4, 9)),
+        ):
+            aten_ep = export(
+                AddSelf(),
+                (torch.randn(valid_rows[0], 4),),
+                dynamic_shapes={"x": {0: derived_dim}},
+            )
+            edge_ep = to_edge(aten_ep).exported_program()
+            for orig_ep in (aten_ep, edge_ep):
+                loaded_ep = deserialize(serialize(orig_ep))
+                self.assertEqual(loaded_ep.range_constraints, orig_ep.range_constraints)
+                self.assertIn(expected_vr, loaded_ep.range_constraints.values())
+                for n in valid_rows:
+                    self.check_ep(orig_ep, loaded_ep, (torch.randn(n, 4),))
+                for n in invalid_rows:
+                    bad = (torch.randn(n, 4),)
+                    with self.assertRaises((AssertionError, RuntimeError)):
+                        orig_ep.module()(*bad)
+                    with self.assertRaises((AssertionError, RuntimeError)):
+                        loaded_ep.module()(*bad)
+
+        # Sum-of-dims derived placeholder shape (s_a + s_b) also preserves its
+        # compound range constraint across serde.
+        class CatAdd(nn.Module):
+            def forward(
+                self, x: torch.Tensor, y: torch.Tensor, z: torch.Tensor
+            ) -> torch.Tensor:
+                return torch.cat([x, y], dim=0) + z
+
+        cat_ep = export(
+            CatAdd(),
+            (torch.randn(3, 2), torch.randn(4, 2), torch.randn(7, 2)),
+            dynamic_shapes={
+                "x": {0: Dim.AUTO},
+                "y": {0: Dim.AUTO},
+                "z": {0: Dim.AUTO},
+            },
+        )
+        cat_loaded = deserialize(serialize(cat_ep))
+        self.assertEqual(cat_loaded.range_constraints, cat_ep.range_constraints)
+        self.check_ep(
+            cat_ep,
+            cat_loaded,
+            (torch.randn(5, 2), torch.randn(6, 2), torch.randn(11, 2)),
+        )
+
+    def test_unbacked_sym_float_bounds_and_counter_round_trip(self) -> None:
+        class UnbackedFloatAdd(nn.Module):
+            def forward(self, x: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+                return x + s.item()
+
+        class UnbackedFloatFloor(nn.Module):
             def forward(self, x: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
                 f = s.item()
                 return x + f + math.floor(f)
 
-        unbacked_ep = to_edge(
-            export(UnbackedFloat(), (torch.randn(4), torch.tensor(2.75)))
+        aten_ep = export(UnbackedFloatAdd(), (torch.randn(4), torch.tensor(2.75)))
+        edge_ep = to_edge(
+            export(UnbackedFloatFloor(), (torch.randn(4), torch.tensor(2.75)))
         ).exported_program()
-        unbacked_loaded = deserialize(serialize(unbacked_ep))
-        for orig_node, loaded_node in zip(
-            unbacked_ep.graph.nodes, unbacked_loaded.graph.nodes, strict=True
-        ):
-            orig_val = orig_node.meta.get("val")
-            loaded_val = loaded_node.meta.get("val")
-            if isinstance(orig_val, (torch.SymInt, torch.SymFloat)):
-                self.assertIsInstance(loaded_val, type(orig_val))
-                self.assertEqual(loaded_val.node.expr, orig_val.node.expr)
-        for scalar in (2.75, -1.25):
-            self.check_ep(
-                unbacked_ep,
-                unbacked_loaded,
-                (torch.randn(4), torch.tensor(scalar)),
+
+        for orig_ep in (aten_ep, edge_ep):
+            loaded_ep = deserialize(serialize(orig_ep))
+            for orig_node, loaded_node in zip(
+                orig_ep.graph.nodes, loaded_ep.graph.nodes, strict=True
+            ):
+                orig_val = orig_node.meta.get("val")
+                loaded_val = loaded_node.meta.get("val")
+                if isinstance(orig_val, (torch.SymInt, torch.SymFloat)):
+                    self.assertIsInstance(loaded_val, type(orig_val))
+                    self.assertEqual(loaded_val.node.expr, orig_val.node.expr)
+            orig_f = self._find_sym_val(orig_ep, torch.SymFloat)
+            loaded_f = self._find_sym_val(loaded_ep, torch.SymFloat)
+            assert isinstance(orig_f, torch.SymFloat)
+            assert isinstance(loaded_f, torch.SymFloat)
+            self.assertEqual(loaded_f.node.expr, orig_f.node.expr)
+
+            loaded_se = loaded_f.node.shape_env
+            assert loaded_se is not None
+            self.assertEqual(
+                loaded_se.bound_sympy(loaded_f.node.expr), ValueRanges.unknown()
+            )
+            self.assertEqual(
+                loaded_se.bound_sympy(loaded_f.node.expr < 0),
+                ValueRanges(False, True),
+            )
+            self.assertEqual(
+                loaded_ep.range_constraints[loaded_f.node.expr],
+                ValueRanges.unknown(),
             )
 
+            # A fresh .item() under the loaded fake_mode must get a distinct
+            # symbol and must not fold equal to the restored unbacked float.
+            fake_mode = self._get_loaded_fake_mode(loaded_ep)
+            with fake_mode:
+                fresh_f = torch.empty(()).item()
+            assert isinstance(fresh_f, torch.SymFloat)
+            self.assertNotEqual(fresh_f.node.expr, loaded_f.node.expr)
+            with self.assertRaises(symbolic_shapes.GuardOnDataDependentSymNode):
+                bool(loaded_f == fresh_f)
+
+            for scalar in (2.75, -1.25):
+                self.check_ep(
+                    orig_ep,
+                    loaded_ep,
+                    (torch.randn(4), torch.tensor(scalar)),
+                )
+
+    def test_unbacked_sym_int_bounds_and_counter_round_trip(self) -> None:
+        class UnbackedIntAdd(nn.Module):
+            def forward(self, x: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+                return x + s.item()
+
+        int_ep = export(
+            UnbackedIntAdd(), (torch.randn(4), torch.tensor(3, dtype=torch.int64))
+        )
+        int_loaded = deserialize(serialize(int_ep))
+        loaded_u = self._find_sym_val(int_loaded, torch.SymInt)
+        assert isinstance(loaded_u, torch.SymInt)
+        loaded_se = loaded_u.node.shape_env
+        assert loaded_se is not None
+        self.assertEqual(
+            loaded_se.bound_sympy(loaded_u.node.expr < 0),
+            ValueRanges(False, True),
+        )
+        fake_mode = self._get_loaded_fake_mode(int_loaded)
+        with fake_mode:
+            fresh_u = torch.empty((), dtype=torch.int64).item()
+        assert isinstance(fresh_u, torch.SymInt)
+        self.assertNotEqual(fresh_u.node.expr, loaded_u.node.expr)
+        with self.assertRaises(symbolic_shapes.GuardOnDataDependentSymNode):
+            bool(loaded_u == fresh_u)
+
+        class NonzeroShape(nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x.nonzero()
+
+        nz_ep = export(NonzeroShape(), (torch.tensor([1, 0, 2, 0]),))
+        nz_loaded = deserialize(serialize(nz_ep))
+        (nz_out,) = self._get_output_fake_tensors(nz_loaded)
+        nz_dim0 = nz_out.shape[0]
+        assert isinstance(nz_dim0, torch.SymInt)
+        nz_se = nz_dim0.node.shape_env
+        assert nz_se is not None
+        self.assertEqual(nz_se.bound_sympy(nz_dim0.node.expr), ValueRanges(0, 4))
+
+    def test_static_model_omits_empty_sym_float_values_and_canonicalize_args(
+        self,
+    ) -> None:
+        def contains_key(obj: object, target_key: str) -> bool:
+            if isinstance(obj, dict):
+                return target_key in obj or any(
+                    contains_key(v, target_key) for v in obj.values()
+                )
+            if isinstance(obj, list):
+                return any(contains_key(x, target_key) for x in obj)
+            return False
+
+        class StaticRelu(nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x.relu()
+
+        class StaticCond(nn.Module):
+            def forward(self, pred: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+                return torch.cond(pred, lambda t: t + 1, lambda t: t - 1, (x,))
+
+        relu_ep = to_edge(export(StaticRelu(), (torch.randn(4),))).exported_program()
+        relu_artifact = serialize(relu_ep)
+        relu_json = json.loads(relu_artifact.exported_program.decode("utf-8"))
+        self.assertFalse(contains_key(relu_json, "sym_float_values"))
+        self.check_ep(relu_ep, deserialize(relu_artifact), (torch.randn(4),))
+
+        buf = io.BytesIO()
+        exir.save(relu_ep, buf)
+        buf.seek(0)
+        self.check_ep(relu_ep, exir.load(buf), (torch.randn(4),))
+
+        cond_ep = export(StaticCond(), (torch.tensor(True), torch.randn(4)))
+        cond_json = json.loads(serialize(cond_ep).exported_program.decode("utf-8"))
+        self.assertFalse(contains_key(cond_json, "sym_float_values"))
+
+        class SymFloatSlice(nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x[: math.floor(x.shape[0] / 3)]
+
+        sf_ep = export(
+            SymFloatSlice(),
+            (torch.randn(8, 4),),
+            dynamic_shapes={"x": {0: Dim("b", min=6, max=20)}},
+        )
+        sf_json = json.loads(serialize(sf_ep).exported_program.decode("utf-8"))
+        self.assertTrue(contains_key(sf_json, "sym_float_values"))
+
+        # Concrete SymFloatArgument / SymBoolArgument values must not crash
+        # canonicalize() under _UnionTag.__eq__.
+        serialized_relu = (
+            ExportedProgramSerializer().serialize(relu_ep).exported_program
+        )
+        serialized_relu.graph_module.graph.nodes[0].inputs.extend(
+            [
+                NamedArgument(
+                    name="concrete_sym_float",
+                    arg=Argument.create(
+                        as_sym_float=SymFloatArgument.create(as_float=2.5)
+                    ),
+                ),
+                NamedArgument(
+                    name="concrete_sym_bool",
+                    arg=Argument.create(
+                        as_sym_bool=SymBoolArgument.create(as_bool=True)
+                    ),
+                ),
+            ]
+        )
+        canonicalized = canonicalize(serialized_relu)
+        self.assertEqual(len(canonicalized.graph_module.graph.sym_float_values), 0)
+
+    def test_sym_float_unbacked_and_legacy_str_deserialization(self) -> None:
         # Legacy 5.6 str()-formatted SymExprs and mixed srepr assumptions still
         # deserialize cleanly with canonicalized symbols and range constraints.
         graph = Graph(
