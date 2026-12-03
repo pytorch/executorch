@@ -462,16 +462,16 @@ cmake --preset esp-baremetal -G Ninja -B cmake-out-esp-ops \
     -DCMAKE_BUILD_TYPE=Release \
     -DEXECUTORCH_BUILD_DEVTOOLS=ON \
     -DEXECUTORCH_BUILD_KERNELS_QUANTIZED=ON \
+    -DMAX_KERNEL_NUM=256 \
     -DEXECUTORCH_BUILD_PTHREADPOOL=OFF -DEXECUTORCH_BUILD_CPUINFO=OFF
 cmake --build cmake-out-esp-ops --target install
 ```
 
-This runtime uses the default registry capacity and can be reused for multiple
-models. To size the registry for a model instead, add
-`-DEXECUTORCH_SELECT_OPS_MODEL="$PWD/model_esp_ops.pte"` to the runtime
-configuration and pass the same selection when building the firmware. Multiple
-PTE paths can be separated by semicolons inside the quoted value. A runtime
-built for a selection must cover all operators registered by the firmware.
+To size the registry for a model, replace `-DMAX_KERNEL_NUM=256` with
+`-DEXECUTORCH_SELECT_OPS_MODEL="$PWD/model_esp_ops.pte"` and pass the same
+selection when building the firmware. Multiple PTE paths can be separated by
+semicolons inside the quoted value. A runtime built for a selection must cover
+all operators registered by the firmware.
 
 ### 2. Build the runner
 
