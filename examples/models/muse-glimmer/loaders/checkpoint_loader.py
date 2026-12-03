@@ -784,12 +784,12 @@ def load_prequantized_model(
 
 def load_torchao_model(
     checkpoint_dir: str,
-    max_seq_len: int | None = 16384,
+    max_seq_len: int | None = None,
     activation_dtype: torch.dtype = torch.bfloat16,
     *,
     defer_runtime_buffers: bool = False,
 ) -> tuple:
-    """Load native 8da4w weights; packing for a backend happens at export."""
+    """Load model.pt and params.json produced by the Muse Glimmer 8da4w PTQ converter."""
     if activation_dtype != torch.bfloat16:
         raise ValueError("The 8da4w checkpoint requires BF16 activations")
     from executorch.examples.models.muse_glimmer.model import Int4WeightInt8ActTensor
@@ -813,7 +813,6 @@ def load_torchao_model(
             if not isinstance(state.get(key), Int4WeightInt8ActTensor):
                 raise ValueError(f"Expected an 8da4w tensor-subclass weight for {key}")
     model.load_state_dict(state, strict=True, assign=True)
-    model.uses_torchao_8da4w = True
     if not defer_runtime_buffers:
         materialize_runtime_buffers(model, dtype=activation_dtype)
     return model.eval(), config

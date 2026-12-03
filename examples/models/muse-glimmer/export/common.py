@@ -29,7 +29,7 @@ DEFAULT_MAX_SEQ_LEN = 131072
 def graph_owned_max_seq_len(
     requested: int | None, *, torchao_checkpoint: bool
 ) -> int | None:
-    """TorchAO requires a native context in params.json. Older formats retain the CLI default."""
+    """Use the checkpoint's native context for TorchAO and 131072 for other formats."""
     if requested is None and not torchao_checkpoint:
         return DEFAULT_MAX_SEQ_LEN
     return requested
@@ -56,22 +56,20 @@ def graph_owned_prefill_chunk(
     return min(requested, bounds[limiting])
 
 
-def mlx_transform_passes(programs, *, torchao_forward: str | None):
-    from executorch.backends.mlx.passes import get_default_passes
+def has_torchao_8da4w_weights(model: nn.Module) -> bool:
+    if not isinstance(model, nn.Module):
+        return False
+    from executorch.examples.models.muse_glimmer.model import Int4WeightInt8ActTensor
 
-    if torchao_forward is not None and torchao_forward not in programs:
-        raise ValueError(f"Missing TorchAO decoder method {torchao_forward}")
-    # Preserve the checkpoint's FP32 norm gains on the decoder method.
-    return {
-        name: get_default_passes(
-            allow_lossy_rms_norm_weight_casts=name != torchao_forward
-        )
-        for name in programs
-    }
+    return any(
+        isinstance(weight, Int4WeightInt8ActTensor) for weight in model.parameters()
+    )
 
 
-def require_torchao_export_backend(backend: str) -> None:
-    """Check that the backend can lower the packed 8da4w export graph."""
+def validate_torchao_export(backend: str, activation_dtype: torch.dtype) -> None:
+    """Check the compute dtype and backend for the packed 8da4w export graph."""
+    if activation_dtype != torch.bfloat16:
+        raise ValueError("TorchAO 8da4w export requires bfloat16 activations")
     if backend != "mlx":
         raise NotImplementedError(
             f"TorchAO 8da4w PTE export for {backend} is not implemented"
@@ -83,7 +81,7 @@ def activation_dtype_for_cli(parser, backend, requested, *, torchao_flag=None):
         if requested not in (None, "bfloat16"):
             parser.error(f"{torchao_flag} requires bfloat16 activations")
         try:
-            require_torchao_export_backend(backend)
+            validate_torchao_export(backend, torch.bfloat16)
         except NotImplementedError as error:
             parser.error(str(error))
         return torch.bfloat16
