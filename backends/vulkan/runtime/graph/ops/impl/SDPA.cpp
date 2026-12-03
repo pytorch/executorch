@@ -87,6 +87,12 @@ bool is_single_token(ComputeGraph* graph, const ValueRef& q_projected) {
 // 220 tokens); kShaderOverrideForceSeparateQkSoftmax A/Bs the two paths on one
 // shape.
 //
+// Each fused worker also loops serially over the whole head dim, while the
+// separate pair splits it across the work group, so the fused path loses as
+// head_dim grows: on Adreno 840 it was slower for D128 and D256 at every
+// context length. It is used only up to kFusedSoftmaxMaxHeadDim until a
+// multi-device sweep shows otherwise.
+//
 // The fused shader also sizes its shared attn_weights row to this cutoff: its
 // MAX_CONTEXT_TEXEL_LEN parameter in sdpa_compute_attn_weights_coop.yaml must
 // equal kFusedSoftmaxMaxContextTexels, and the shader writes nothing for a
@@ -94,6 +100,7 @@ bool is_single_token(ComputeGraph* graph, const ValueRef& q_projected) {
 constexpr int64_t kFusedSoftmaxMaxContextTexels = 64;
 constexpr int64_t kFusedSoftmaxMaxContextLen =
     kFusedSoftmaxMaxContextTexels * 4;
+constexpr int64_t kFusedSoftmaxMaxHeadDim = 64;
 
 // The fused shader's shared memory: four row arrays (one per texel component)
 // plus the softmax helper's two 64-entry reductions, all fp32 in the worst
@@ -675,10 +682,11 @@ void add_sdpa_attn_weights_softmax_node(
 //
 // Fused decode QK+softmax
 //
-// An LLM attention without an attn_mask also gets a decode-only node that
-// computes Q @ K^T and the softmax in one dispatch. All three nodes are built,
-// because the sequence length is only known once sizes are current: a
-// dynamic-shape export reports the max bound at graph build time, never 1.
+// An LLM attention with head_dim <= kFusedSoftmaxMaxHeadDim also gets a
+// decode-only node that computes Q @ K^T and the softmax in one dispatch. All
+// three nodes are built, because the sequence length is only known once sizes
+// are current: a dynamic-shape export reports the max bound at graph build
+// time, never 1.
 // Their global work group pickers are re-run from
 // DynamicDispatchNode::trigger_resize, so the choice below is re-made every
 // token, and the nodes not serving the current step get a zero grid, which
@@ -696,7 +704,8 @@ bool use_fused_qk_softmax(
   const ValueRef k = resize_args.at(1);
   const ValueRef input_pos_symint = resize_args.at(2);
   const ValueRef shader_override = resize_args.at(4);
-  if (!is_single_token(graph, q)) {
+  if (!is_single_token(graph, q) ||
+      graph->size_at<int64_t>(-1, q) > kFusedSoftmaxMaxHeadDim) {
     return false;
   }
   if (shader_override != kDummyValueRef &&
@@ -742,18 +751,23 @@ GlobalWorkGrid pick_sdpa_qk_softmax_gwg(
   return GlobalWorkGrid({1u, seq_len, num_q_heads}, kTiledWorkGrid, lwg);
 }
 
+// A grid that DispatchNode::encode skips, keeping the picker's intent and
+// required local work group.
+GlobalWorkGrid zero_grid_of(const GlobalWorkGrid& gwg) {
+  return GlobalWorkGrid({0u, 0u, 0u}, gwg.intent(), gwg.required_lwg_size());
+}
+
 // The separate pair stands down whenever the fused node serves the step.
 GlobalWorkGrid pick_sdpa_qk_gwg_beside_fused_decode(
     ComputeGraph* graph,
     const vkapi::ShaderInfo& shader,
     const std::vector<ArgGroup>& args,
     const std::vector<ValueRef>& resize_args) {
+  GlobalWorkGrid gwg = pick_sdpa_qk_gwg(graph, shader, args, resize_args);
   if (use_fused_qk_softmax(graph, resize_args)) {
-    // The coop shader's local work group
-    return GlobalWorkGrid(
-        {0u, 0u, 0u}, kTiledWorkGrid, LocalWorkGroup(1u, 64u, 1u));
+    return zero_grid_of(gwg);
   }
-  return pick_sdpa_qk_gwg(graph, shader, args, resize_args);
+  return gwg;
 }
 
 GlobalWorkGrid pick_sdpa_softmax_gwg_beside_fused_decode(
@@ -761,34 +775,32 @@ GlobalWorkGrid pick_sdpa_softmax_gwg_beside_fused_decode(
     const vkapi::ShaderInfo& shader,
     const std::vector<ArgGroup>& args,
     const std::vector<ValueRef>& resize_args) {
+  GlobalWorkGrid gwg = pick_sdpa_softmax_gwg(graph, shader, args, resize_args);
   if (use_fused_qk_softmax(graph, resize_args)) {
-    return GlobalWorkGrid(
-        {0u, 0u, 0u}, kTiledWorkGrid, LocalWorkGroup(64u, 1u, 1u));
+    return zero_grid_of(gwg);
   }
-  return pick_sdpa_softmax_gwg(graph, shader, args, resize_args);
+  return gwg;
 }
 
 // Adds the attn-weights and softmax nodes of an LLM attention, and the fused
-// decode node unless there is an attn_mask, which the fused shader does not
-// apply.
+// decode node when head_dim allows it. The fused shader applies no attn_mask,
+// so a masked attention must not come through here.
 void add_sdpa_llm_attn_weights_softmax_nodes(
     ComputeGraph& graph,
     const ValueRef q,
     const ValueRef k,
     const ValueRef input_pos_symint,
-    const ValueRef attn_mask,
     const float scale_val,
     const ValueRef attn_weights,
     const ValueRef attn_weights_softmax,
     const ValueRef shader_override) {
-  const bool has_fused_decode_node = !is_valid(attn_mask);
-  if (!has_fused_decode_node) {
+  if (graph.size_at<int64_t>(-1, q) > kFusedSoftmaxMaxHeadDim) {
     add_sdpa_compute_attn_weights_node_impl(
         graph,
         q,
         k,
         input_pos_symint,
-        attn_mask,
+        /*attn_mask=*/kDummyValueRef,
         scale_val,
         attn_weights,
         SDPAMode::LLM,
@@ -1049,7 +1061,6 @@ void sdpa_impl_with_shader_override(
       q_projected,
       k_cache,
       input_pos_symint,
-      /*attn_mask=*/kDummyValueRef,
       scale_val,
       attn_weights,
       attn_weights_softmax,

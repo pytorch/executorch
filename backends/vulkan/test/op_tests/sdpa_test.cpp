@@ -1142,6 +1142,26 @@ TEST(VulkanSDPATest, test_sdpa_op_decode_crosses_fused_cutoff_unaligned_dim) {
   test_vulkan_sdpa(250, kDecodeAcrossFusedCutoff, 6, 4, 2, 1);
 }
 
+// Above a head_dim of 64 the fused node is not built, so the separate pair
+// serves every decode step, including a short context.
+const std::vector<int> kShortDecode = {1, 1, 1, 1};
+
+TEST(VulkanSDPATest, test_sdpa_op_short_decode_head_dim_128) {
+  test_vulkan_sdpa(10, kShortDecode, 128, 8, 2, 1);
+}
+
+TEST(VulkanSDPATest, test_sdpa_op_short_decode_head_dim_128_fp16) {
+  test_vulkan_sdpa(10, kShortDecode, 128, 8, 2, 1, at::kHalf);
+}
+
+TEST(VulkanSDPATest, test_sdpa_op_short_decode_head_dim_256) {
+  test_vulkan_sdpa(10, kShortDecode, 256, 8, 1, 1);
+}
+
+TEST(VulkanSDPATest, test_sdpa_op_short_decode_head_dim_256_fp16) {
+  test_vulkan_sdpa(10, kShortDecode, 256, 8, 1, 1, at::kHalf);
+}
+
 // q, k and v arrive with NaN in their head_dim padding, as when the ops that
 // produce them leave padding unwritten. Only the logical head_dim may be read.
 void test_vulkan_sdpa_ignores_head_dim_padding(const int seq_len) {
