@@ -213,9 +213,13 @@ def _load_target(
     if use_offgraph_kv_cache:
         options.update(max_seq_len=None, defer_runtime_buffers=True)
     if target_torchao is not None:
-        transform = common.torchao_export_transform(backend)
+        from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (
+            replace_8da4w_weights,
+        )
+
+        common.require_torchao_export_backend(backend)
         model, config = load_torchao_model(target_torchao, **options)
-        transform(model)
+        replace_8da4w_weights(model)
         return model, config
     if target_mlx is not None:
         return load_mlx_model(target_mlx, backend=backend, **options)

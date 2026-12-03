@@ -4,11 +4,16 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Temporary MLX workaround for exporting the packed TorchAO 8da4w decoder.
+"""Temporary export transform for the packed TorchAO 8da4w decoder.
 
-Replace this adapter when MLX can lower the checkpoint directly with optimized
-8da4w kernels. It currently expresses per-token A8 rounding and delegates the
-packed weights to the existing affine INT4 matmul and embedding gather.
+Express activation quantization with PyTorch ops and keep weight codes packed
+behind torchao::dequantize_int4_tensor. A backend can lower dequantize + linear
+or embedding to its own kernels. MLX uses its existing affine INT4 matmul and
+embedding gather until dedicated 8da4w kernels are available.
+
+Linear uses FP32 reconstructed weights and rounds the result to BF16. The eager
+checkpoint rounds each reconstructed weight to BF16 before the dot product.
+The per-token activation scale must remain finite when converted to FP16.
 """
 
 import torch
@@ -37,7 +42,6 @@ class _Linear(_PackedWeight):
         xf = x.bfloat16().float()
         scale = (xf.abs().amax(-1, keepdim=True) / 127).clamp_min(2**-24).half().float()
         xq = ((xf / scale).round().clamp(-127, 127) * scale).bfloat16()
-        # MLX fuses dequantize + linear into its native affine quantized matmul.
         return nn.functional.linear(
             xq.float(), self.dequantize(torch.float32)
         ).bfloat16()
@@ -50,8 +54,7 @@ class _Norm(nn.Module):
         self.eps = norm.eps
 
     def forward(self, x):
-        # Match PyTorch RMSNorm: accumulate and apply the FP32 gain, then round
-        # to the input dtype. Native MLX otherwise promotes the output dtype.
+        # Accumulate and apply the gain in FP32, then round to the input dtype.
         return torch.nn.functional.rms_norm(
             x.float(), (self.weight.shape[0],), self.weight.float(), self.eps
         ).to(x.dtype)
