@@ -16,6 +16,7 @@
 #include <executorch/devtools/etdump/etdump_schema_flatcc_builder.h>
 #include <executorch/devtools/etdump/etdump_schema_flatcc_reader.h>
 #include <executorch/runtime/core/device_allocator.h>
+#include <executorch/runtime/core/portable_type/half.h>
 #include <executorch/runtime/core/portable_type/tensor_impl.h>
 #include <executorch/runtime/core/test/mock_cuda_allocator.h>
 #include <executorch/runtime/platform/runtime.h>
@@ -60,12 +61,12 @@ class ETDumpDeviceTest : public ::testing::Test {
   int32_t strides_[1] = {1};
 };
 
-TEST_F(ETDumpDeviceTest, LogTensorOnDeviceCopiesItBackToHost) {
+TEST_F(ETDumpDeviceTest, LogHalfProgramOutputOnDeviceCopiesItBackToHost) {
   ASSERT_EQ(get_device_allocator(DeviceType::CUDA), &g_mock_cuda);
 
-  float device_data[] = {1.5f, 2.5f, 3.5f, 4.5f};
+  Half device_data[] = {1.5f, 2.5f, 3.5f, 4.5f};
   TensorImpl impl(
-      ScalarType::Float,
+      ScalarType::Half,
       1,
       sizes_,
       device_data,
@@ -81,7 +82,9 @@ TEST_F(ETDumpDeviceTest, LogTensorOnDeviceCopiesItBackToHost) {
 
   etdump_gen_->create_event_block("test_block");
   etdump_gen_->set_data_sink(&buffer_data_sink.get());
-  etdump_gen_->log_evalue(EValue(tensor));
+  auto log_result =
+      etdump_gen_->log_evalue(EValue(tensor), LoggedEValueType::kProgramOutput);
+  ASSERT_TRUE(log_result.ok());
 
   EXPECT_EQ(g_mock_cuda.d2h_count_, 1);
   EXPECT_EQ(g_mock_cuda.last_d2h_size_, sizeof(device_data));
@@ -104,6 +107,9 @@ TEST_F(ETDumpDeviceTest, LogTensorOnDeviceCopiesItBackToHost) {
   etdump_Tensor_table_t logged =
       etdump_Value_tensor(etdump_DebugEvent_debug_entry(
           etdump_Event_debug_event(etdump_Event_vec_at(events, 0))));
+  ASSERT_NE(logged, nullptr);
+  EXPECT_EQ(
+      etdump_Tensor_scalar_type(logged), executorch_flatbuffer_ScalarType_HALF);
 
   // The sink aligns each blob, so the bytes start at the recorded offset rather
   // than at the front of the buffer.

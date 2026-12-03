@@ -25,7 +25,7 @@ ACTIVATION_DTYPES: dict[str, torch.dtype] = {
 def has_torchao_8da4w_weights(model: nn.Module) -> bool:
     if not isinstance(model, nn.Module):
         return False
-    from executorch.examples.models.muse_glimmer._quantize_ptq import (
+    from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import (
         Int4WeightInt8ActTensor,
     )
 
