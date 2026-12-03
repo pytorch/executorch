@@ -699,6 +699,26 @@ bool CudaExecutor::execute_raw(
       return false;
     }
   }
+  const auto slices = plan_slices(total, methods_);
+  if (!step.parents.empty()) {
+    if (step.embeddings || step.parents.size() != step.tokens.size() ||
+        slices.size() != 1) {
+      ET_LOG(Error, "CudaExecutor: a tree step must fit one token forward");
+      return false;
+    }
+    // RoPE reads step.positions, while the cache derives them from parents.
+    for (int i = 0; i < total; ++i) {
+      const auto parent = step.parents[i];
+      const bool placed = parent < 0
+          ? parent == -1 && step.positions[i] == ctl_->pos(step.seq_ids[i])
+          : parent < i && step.seq_ids[parent] == step.seq_ids[i] &&
+              step.positions[i] == step.positions[parent] + 1;
+      if (!placed) {
+        ET_LOG(Error, "CudaExecutor: tree positions disagree with its parents");
+        return false;
+      }
+    }
+  }
   struct Reset {
     explicit Reset(bool& target) : flag(target) {
       flag = true;
@@ -715,7 +735,7 @@ bool CudaExecutor::execute_raw(
   if (step.embeddings) {
     return execute_embeddings(step, consume);
   }
-  for (const auto& slice : plan_slices(total, methods_)) {
+  for (const auto& slice : slices) {
     const int off = slice.offset;
     const int n = slice.length;
     const auto& method = methods_[slice.method];
@@ -743,8 +763,11 @@ bool CudaExecutor::execute_raw(
         ? slice.width
         : std::max<std::size_t>(selected.size(), min_selected_rows_);
     selected.resize(rows, selected.empty() ? 0 : selected.back());
-    if (!ctl_->declare_step(std::vector<std::int32_t>(
-            step.seq_ids.begin() + off, step.seq_ids.begin() + off + n))) {
+    const std::vector<std::int32_t> seq_ids(
+        step.seq_ids.begin() + off, step.seq_ids.begin() + off + n);
+    if (!(step.parents.empty()
+              ? ctl_->declare_step(seq_ids)
+              : ctl_->declare_tree_step(seq_ids, step.parents))) {
       return false;
     }
     std::vector<std::int64_t> token_values(
@@ -798,6 +821,15 @@ bool CudaExecutor::execute_raw(
     }
   }
   return true;
+}
+
+int CudaExecutor::widest_static_tokens() const {
+  for (auto it = methods_.rbegin(); it != methods_.rend(); ++it) {
+    if (it->is_static) {
+      return it->max_tokens;
+    }
+  }
+  return 0;
 }
 
 std::optional<std::vector<Token>> CudaExecutor::argmax_rows(
