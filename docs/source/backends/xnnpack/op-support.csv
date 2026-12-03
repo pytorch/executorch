@@ -44,6 +44,7 @@ rsqrt,"fp16, fp32",,
 sigmoid,"fp16, fp32",,
 slice_copy,"fp16, fp32",,"no zero-dim tensors, no dynamic shapes"
 softmax,"bf16, fp16, fp32",,"dim must be last dimension, bf16 requires enable_bf16 and is computed in fp32"
+split_with_sizes_copy,"fp16, fp32",,"static shapes, no zero-size pieces, users must be getitem"
 sqrt,"fp16, fp32",,
 sub,"bf16, fp16, fp32",,"alpha=1, bf16 requires enable_bf16"
 tanh,"fp16, fp32",,

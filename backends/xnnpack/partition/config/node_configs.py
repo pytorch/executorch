@@ -15,6 +15,7 @@ from executorch.backends.xnnpack.partition.config.xnnpack_config import (
     ConfigPrecisionType,
     XNNPartitionerConfig,
 )
+from executorch.backends.xnnpack.utils.quant_utils import is_dequant
 from executorch.backends.xnnpack.utils.utils import is_param_node
 from executorch.exir.backend.utils import WhyNoPartition
 from executorch.exir.dialects._ops import ops as exir_ops
@@ -115,6 +116,48 @@ class MaxDimConfig(XNNPartitionerConfig):
         getitems = list(node.users)
 
         return [node] + getitems
+
+    def get_original_aten(self) -> Optional[torch._ops.OpOverload]:
+        return None
+
+    def supported_precision_types(self) -> List[ConfigPrecisionType]:
+        return [ConfigPrecisionType.FP32]
+
+
+class SplitWithSizesCopyConfig(XNNPartitionerConfig):
+    target_name = "split_with_sizes_copy.default"
+    supports_bf16 = False
+
+    def check_constraints(self, node: torch.fx.Node, ep: ExportedProgram) -> bool:
+        if not self.check_common_constraints(node, ep):
+            return False
+
+        input_node = node.all_input_nodes[0]
+        if is_dequant(input_node):
+            why(node, "Quantized split_with_sizes_copy is not supported")
+            return False
+
+        for dim in input_node.meta["val"].shape:
+            if not isinstance(dim, int) or dim == 0:
+                why(node, "split_with_sizes_copy needs a static, non-empty input")
+                return False
+
+        split_sizes = node.args[1]
+        if any(not isinstance(size, int) or size == 0 for size in split_sizes):
+            why(node, "split_with_sizes_copy needs static, non-zero split sizes")
+            return False
+
+        for user in node.users:
+            if user.target != operator.getitem:
+                why(node, f"Unsupported user of split_with_sizes_copy: {user.target}")
+                return False
+
+        return True
+
+    def get_node_and_deps(
+        self, node: torch.fx.Node, ep: ExportedProgram
+    ) -> List[torch.fx.Node]:
+        return [node] + list(node.users)
 
     def get_original_aten(self) -> Optional[torch._ops.OpOverload]:
         return None
