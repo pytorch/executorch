@@ -36,6 +36,9 @@ from executorch.backends.mlx import (  # noqa: F401 - registers mlx ops  # noqa:
     ops,
 )
 from executorch.backends.mlx.builder.op_helpers import torch_dtype_to_scalar_type
+from executorch.backends.mlx.custom_kernel_ops.test.test_fractional_int4_linear import (
+    FractionalInt4KernelTest,
+)
 from executorch.backends.mlx.llm.sampling import SamplingHead
 from torch.export import Dim
 
@@ -8816,6 +8819,9 @@ class Int4QuantizedLinearTest(OpTestCase):
             self.batch_size, self.seq_len, self.in_features, dtype=self.dtype
         )
         return (x,)
+
+
+register_test(FractionalInt4KernelTest)
 
 
 @register_test
