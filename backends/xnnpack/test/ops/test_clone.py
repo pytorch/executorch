@@ -64,6 +64,30 @@ class TestClone(unittest.TestCase):
         inputs = (torch.randn(2, 3, 4, 5),)
         self._test_clone_partitioned(inputs)
 
+    def test_clone_and_its_input_as_outputs(self):
+        """Verify XNNPACK returns both a permuted value and its contiguous clone."""
+
+        class ValueAndClone(torch.nn.Module):
+            def forward(self, x):
+                y = (x * 2).permute(0, 2, 1)
+                return y, y.contiguous()
+
+        inputs = (torch.randn(1, 4, 8),)
+        (
+            Tester(ValueAndClone(), inputs)
+            .export()
+            .to_edge_transform_and_lower()
+            .check_count({"torch.ops.higher_order.executorch_call_delegate": 1})
+            .check_not(
+                [
+                    "executorch_exir_dialects_edge__ops_dim_order_ops__clone_dim_order_default"
+                ]
+            )
+            .to_executorch()
+            .serialize()
+            .run_method_and_compare_outputs(inputs=inputs, atol=0, rtol=0)
+        )
+
     def test_fp32_clone_default_partitions_with_skip_dim_order(self):
         """Test plain aten.clone.default partitioning without dim-order rewrite."""
         inputs = (torch.randn(2, 3, 4, 5),)

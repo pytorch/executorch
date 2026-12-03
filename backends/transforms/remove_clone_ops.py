@@ -33,6 +33,11 @@ class RemoveCloneOpsTransform(ExportPass):
     A non-contiguous layout copy that produces a graph output is not deleted.
     If its input does not already have that layout, it is an error: deleting it
     would change the layout callers expect for that output.
+
+    With preserve_input_output_copies=True, an output clone is kept when its
+    input is a graph input or another graph output. This lets XNNPACK assign
+    distinct nodes to those external values. Quantize/dequantize pair removal
+    is controlled separately by eliminate_quant_dequant_pairs.
     """
 
     clone_ops: Set[torch._ops.OpOverload] = {
@@ -95,8 +100,8 @@ class RemoveCloneOpsTransform(ExportPass):
             if self._is_non_identity_clone(n):
                 continue
 
-            # Backends such as XNNPACK need a distinct node for each input and output.
             input_node = n.args[0]
+            # Keep an output clone if folding it would reuse an input or another output.
             if (
                 self._preserve_input_output_copies
                 and self._produces_output(n)

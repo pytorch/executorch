@@ -354,26 +354,46 @@ class TestRemoveCloneOpsTransform(TestCase):
             assert torch.allclose(actual, expected)
             assert is_channel_last_dim_order(actual)
 
-    def test_clone_when_input_is_also_an_output(self):
-        class MultipleOutputsModule(torch.nn.Module):
+    def test_output_clone_folding(self):
+        """Verify output clones fold by default and stay distinct when requested."""
+
+        class ValueAndClone(torch.nn.Module):
             def forward(self, x: torch.Tensor):
                 y = (x * 2).permute(0, 2, 1)
                 return y, y.contiguous()
 
+        class SiblingClones(torch.nn.Module):
+            def forward(self, x: torch.Tensor):
+                y = x * 2
+                return y.clone(), y.clone()
+
         x = torch.randn(1, 4, 8)
 
-        def output_nodes(transform):
-            edge = self._to_edge(MultipleOutputsModule(), x, skip_dim_order=False)
+        def output_nodes(model, skip_dim_order, transform):
+            edge = self._to_edge(model, x, skip_dim_order)
+            expected = edge.exported_program().module()(x)
             program = edge.transform([transform]).exported_program()
+            torch.testing.assert_close(program.module()(x), expected, rtol=0, atol=0)
             return program.graph.output_node().args[0]
 
-        y, clone = output_nodes(RemoveCloneOpsTransform())
-        self.assertIs(y, clone)
+        for model in (ValueAndClone(), SiblingClones()):
+            for skip_dim_order, _ in self.CLONE_OP_CASES:
+                with self.subTest(
+                    model=type(model).__name__, skip_dim_order=skip_dim_order
+                ):
+                    first, second = output_nodes(
+                        model, skip_dim_order, RemoveCloneOpsTransform()
+                    )
+                    self.assertIs(first, second)
 
-        y, clone = output_nodes(
-            RemoveCloneOpsTransform(preserve_input_output_copies=True)
-        )
-        self.assertIsNot(y, clone)
+                    first, second = output_nodes(
+                        model,
+                        skip_dim_order,
+                        RemoveCloneOpsTransform(preserve_input_output_copies=True),
+                    )
+                    self.assertIsNot(first, second)
+                    self.assertIn(second.target, RemoveCloneOpsTransform.clone_ops)
+                    self.assertIs(second.args[0], first)
 
 
 if __name__ == "__main__":
