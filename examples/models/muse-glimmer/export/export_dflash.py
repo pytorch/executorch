@@ -213,7 +213,7 @@ def _load_target(
     if use_offgraph_kv_cache:
         options.update(max_seq_len=None, defer_runtime_buffers=True)
     if target_torchao is not None:
-        common.require_torchao_export_backend(backend)
+        common.validate_torchao_export(backend, activation_dtype)
         return load_torchao_model(target_torchao, **options)
     if target_mlx is not None:
         return load_mlx_model(target_mlx, backend=backend, **options)
@@ -246,7 +246,7 @@ def export_dflash(
 
     Choose a GGUF, MLX-affine, or TorchAO target, and a GGUF or MLX-affine
     draft. TorchAO targets use BF16 activations and default to the checkpoint's
-    context length. MLX provides the current lowering. Supplying ``mmproj`` adds
+    context length. They currently require ``backend="mlx"``. Supplying ``mmproj`` adds
     the ordinary target vision encoder.
     """
     validate_dflash_export_options(backend, use_offgraph_kv_cache)
@@ -622,6 +622,7 @@ def _export_dflash_mlx(
     import executorch.extension.llm.export.mx  # noqa: F401
     import executorch.extension.llm.export.nvfp4  # noqa: F401
     from executorch.backends.mlx import MLXPartitioner
+    from executorch.backends.mlx.passes import get_default_passes
     from executorch.examples.models.muse_glimmer.model.dflash_model import (
         MuseGlimmerWithDFlash,
     )
@@ -660,8 +661,9 @@ def _export_dflash_mlx(
             f"expected 2 <= block_size <= {max_prefill}"
         )
 
-    torchao_target = getattr(target_model, "uses_torchao_8da4w", False) is True
+    torchao_target = common.has_torchao_8da4w_weights(target_model)
     if torchao_target:
+        common.validate_torchao_export("mlx", activation_dtype)
         from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (
             replace_8da4w_weights,
         )
@@ -703,11 +705,10 @@ def _export_dflash_mlx(
 
     # -- Export the target contract --
     def prefill_dim(name):
-        return Dim.STATIC if max_prefill == 1 else Dim(name, min=1, max=max_prefill)
+        return Dim(name, min=1, max=max_prefill)
 
-    sample_ctx = min(2, max_prefill)
     target_seq_dim = prefill_dim("target_seq_len")
-    target_tokens = torch.arange(sample_ctx, dtype=torch.long).unsqueeze(0)
+    target_tokens = torch.arange(2, dtype=torch.long).unsqueeze(0)
     target_input_pos = torch.arange(target_tokens.size(1), dtype=torch.long)
 
     print("=" * 60)
@@ -798,7 +799,7 @@ def _export_dflash_mlx(
             combined,
             (
                 torch.zeros((sample_owners, exported_block_size), dtype=torch.long),
-                torch.randn(1, sample_ctx, n_target * dim, dtype=activation_dtype),
+                torch.randn(1, 2, n_target * dim, dtype=activation_dtype),
                 draft_input_pos,
             )
             + draft_extra
@@ -886,8 +887,8 @@ def _export_dflash_mlx(
 
     et_prog = to_edge_transform_and_lower(
         methods,
-        transform_passes=common.mlx_transform_passes(
-            methods, torchao_forward=target_forward if torchao_target else None
+        transform_passes=get_default_passes(
+            allow_lossy_rms_norm_weight_casts=not torchao_target
         ),
         partitioner=partitioner,
         compile_config=EdgeCompileConfig(
@@ -1245,7 +1246,7 @@ def main() -> None:
     target_src.add_argument(
         "--target-torchao",
         metavar="DIR",
-        help="TorchAO target checkpoint directory with model.pt and params.json (8da4w).",
+        help="Target directory containing the 8da4w model.pt and params.json written by _quantize_ptq.py.",
     )
     draft_src = parser.add_mutually_exclusive_group(required=True)
     draft_src.add_argument(
