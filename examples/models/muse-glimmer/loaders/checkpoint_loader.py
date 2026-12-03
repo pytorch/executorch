@@ -792,10 +792,12 @@ def load_torchao_model(
     """Load model.pt and params.json produced by the Muse Glimmer 8da4w PTQ converter."""
     if activation_dtype != torch.bfloat16:
         raise ValueError("The 8da4w checkpoint requires BF16 activations")
-    from executorch.examples.models.muse_glimmer.model import Int4WeightInt8ActTensor
     from executorch.examples.models.muse_glimmer.model.model import (
         materialize_runtime_buffers,
         MuseGlimmerModel,
+    )
+    from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import (
+        Int4WeightInt8ActTensor,
     )
 
     config = _prequantized_config(checkpoint_dir, max_seq_len)

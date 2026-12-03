@@ -17,7 +17,7 @@ Output: assets/8da4w-g256/model.pt and params.json (native decoder configuration
 Requires torchao and safetensors. To run a trusted checkpoint on CPU:
 
     import torch
-    from executorch.examples.models.muse_glimmer.model import Int4WeightInt8ActTensor
+    from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import Int4WeightInt8ActTensor
     from executorch.examples.models.muse_glimmer.model.model import (
         MuseGlimmerConfig, MuseGlimmerModel, materialize_runtime_buffers,
     )
@@ -42,7 +42,9 @@ from collections import defaultdict
 from pathlib import Path
 
 import torch
-from executorch.examples.models.muse_glimmer.model import Int4WeightInt8ActTensor
+from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import (
+    Int4WeightInt8ActTensor,
+)
 from torchao.prototype.mx_formats.kernels import pack_uint4
 
 GROUP_SIZES = (32, 64, 128, 256)

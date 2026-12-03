@@ -18,9 +18,6 @@ class Int4WeightInt8ActTensor(TorchAOBaseTensor):
     quantization, and returns BF16. Embedding only reconstructs the selected rows.
     """
 
-    # Retain the pickle global used by existing weights-only checkpoints and readers.
-    __module__ = "executorch.examples.models.muse_glimmer._quantize_ptq"
-
     tensor_data_names = ["codes", "scale", "offset"]
     tensor_attribute_names = ["group_size"]
 
