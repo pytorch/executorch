@@ -53,6 +53,7 @@ fbcode_target(
     deps = [
         "//executorch/examples/models/muse-glimmer/runtime:cuda_dflash_executor",
         "//executorch/extension/cuda:caller_stream",
+        "//executorch/extension/llm/cache/test:cell_cache_test_peer",
         "//executorch/extension/llm/runner:stats",
         "//executorch/extension/tensor:tensor",
         "//executorch/kernels/portable:generated_lib",

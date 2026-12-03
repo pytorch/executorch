@@ -67,6 +67,97 @@ emitted tokens and cache positions, then reverses the packed order for the next
 round. A CUDA numerical test compares the lowered draft's tiled top-k IDs and
 all conditional scores with eager execution across one to four sessions.
 
+The third fixture, `pairtree/`, is the quantized DFlash2 export again with
+`draft_forward_pairtree` (`--dflash2-pairtree`) in a shape for trees: static
+target forwards of 1, 4 and 32 tokens, 40-token steps and 1024 cells, enough
+for 16 sessions. `pairtree/plain/` is the same wide export without the
+method; `pairtree/controlled/` is the controlled fixture exported like
+`pairtree/` (without its NaN row), and `pairtree/controlled_plain/` is that
+export without the method. `pairtree/controlled_refused/` is the controlled
+fixture with the method in its own shape plus an 8-token forward, NaN row
+included, and candidate logits raised above the full vocabulary's logsumexp,
+so the tree builder refuses every table. Two packed greedy sessions must decode exactly as
+Serial DFlash2 and target-only execution do at tree budgets 1, 4 and 15, and
+on the controlled fixture trees must accept the target's tokens that the draft
+ranks below its first choice, which Serial DFlash2 rejects. Hand-built trees of
+the target's own continuation, with a decoy sibling and nephew at every depth,
+must commit each session's whole path, the target's hidden rows of that path
+(compared with a linear forward) and its cells, with the argmax split over
+several calls; decoding then continues exactly. Further cases cover one
+session per round near the context limit, two sessions sharing an 8-row
+forward, and mixed batches of 2, 4 and 16 sessions, every other one sampled,
+and on `pairtree/four/` and `pairtree/four_controlled/` (four draft owners, a
+64-token forward) rounds of one greedy and several sampled sessions in
+several orders, at the default budget and at 3 (where the random fixture's
+sampled sessions after a short tree may follow rounding):
+each round takes one draft call and one target forward, greedy sessions
+decode the target's greedy tokens, and sampled sessions emit serial-only's
+tokens. One target tree step must give
+every node the logits of its own path run alone, up to BF16 rounding, and the
+retained path must continue like the linear sequence. As a negative control,
+the cell cache's test hook lets tree nodes attend their siblings, and that
+comparison must then fail. Batches of sampled sessions only must run Serial
+DFlash2 exactly, and
+artifacts without `draft_forward_pairtree`, or budgets wider than the widest
+static forward, must be refused at startup. Without a budget, the PairTree
+exports must run PairTree DFlash2 at 15 nodes, or 31 for one decode sequence,
+and the plain ones Serial DFlash2. On the same inputs and draft cache, the
+compiled `draft_forward_pairtree` must return `draft_forward`'s candidate ids
+and scores bit for bit. On `pairtree/controlled_refused/`, every round must
+fall back from PairTree DFlash2 to Serial DFlash2: healthy sessions emit
+Serial DFlash2's tokens with no failed batch, also in a round a greedy and a
+sampled session share, and a round with the NaN row, from a greedy or a
+sampled session, fails only its batch, as Serial DFlash2 does.
+
+`--dflash-serial-only` and a zero tree budget must run a PairTree export bit
+for bit like the plain export. For the random pair and the controlled pair,
+1, 4 and 16 sessions, every third one sampled, decode; then one session is
+closed and replaced, every other one takes a second turn, and then one is
+resubmitted from at least three tokens back (a rewind). Both runs on the PairTree
+export and Serial DFlash2 on the plain one must emit the same tokens and,
+after every execution, leave the same cells in both caches (positions and
+owners), the same frontier, pending token and committed hidden rows (BF16
+bits) in each session. They must also report identical `CudaDFlashStats` and
+target forward calls, and must never load `draft_forward_pairtree`.
+PairTree DFlash2 on the same script must verify trees, and every token a
+greedy session emits, through the reused cells, second turns and rewind, must
+be the target's (teacher-forced, up to the random pair's near-ties). The
+random target reads its context but accepts no proposal there, so its trees
+commit only their roots; the controlled target accepts most proposals but
+ignores context, and its states must also differ from Serial DFlash2's, so
+the comparison tells the modes apart. On the random fixture, hand-built trees
+of the target's own continuation then commit multi-node paths, and through
+decoding, a second turn, a rewind into a kept path and a new session in the
+closed one's cells every emitted token must still be the target's. A tree
+verify made to fail after its forward must leave the failed executor with an
+empty target cache: every session poisoned and at position 0, new sessions
+and clones refused, closing safe.
+
+This needs both exports of a pair to run the same kernels. Their common
+methods trace to identical graphs, but the export picks kernel variants by
+timing: Triton autotune configs of the quantized GEMM and attention kernels
+and the split-K launch parameters of `backends/cuda/autotune/launch_params.py`
+are timed on the device, and both caches live only in the Python process.
+Inductor's own autotune results are kept in its on-disk cache. The exporter
+therefore writes each pair in one process, where the second export reuses the
+first one's picks, and fails with "pair not pinned" unless every common method
+is the same compiled library (`check_pinned`); two separate export processes
+can pick differently and produce different, equally valid, rounding. Exports
+that cannot share a process (the 30B ones) keep Inductor's and Triton's picks
+when they share `TORCHINDUCTOR_CACHE_DIR` and `TRITON_CACHE_DIR` with
+`TRITON_CACHE_AUTOTUNING=1`, but the split-K picks are not saved across
+processes. The `.ptd` of a pair is byte for byte the same, since the backend
+stores every weight once.
+
+These tests compare the branch with itself. Before the change landed, its
+Serial DFlash2 path was also compared with the executor it replaced, as a
+local check: the same script ran through the batching executor built from
+the parent commit and through this one (serial-only and with a zero budget)
+on the same tiny `.pte` files, which both load, and their tokens, per-session
+frontiers, pending tokens, cache positions and committed hidden rows after
+every execution, both caches' free cells and extents, stats and target
+forward calls matched.
+
 ## PairTree DFlash2 builder
 
 `dflash2_pairtree_test` checks the tree builder and greedy walk on the CPU

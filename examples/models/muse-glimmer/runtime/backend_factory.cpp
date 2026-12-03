@@ -54,7 +54,7 @@ runtime::Result<MuseGlimmerBackend> create_muse_glimmer_backend(
         InvalidArgument,
         "Muse Glimmer CUDA: dflash_n_draft requires DFlash");
     if (config.use_dflash) {
-      return MuseGlimmerCudaDFlashExecutor::create(config);
+      return MuseGlimmerCudaDFlashExecutor::create(config, note);
     }
     cb::CudaExecutorConfig executor_config;
     executor_config.model_path = config.model_path;

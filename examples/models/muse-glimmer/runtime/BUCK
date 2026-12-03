@@ -25,6 +25,8 @@ fbcode_target(
         "//executorch/runtime/backend:interface",
     ],
     exported_deps = [
+        ":dflash2_pairtree",
+        ":dflash_mode",
         ":muse_glimmer_batching_preparation",
         "fbsource//third-party/nlohmann-json:nlohmann-json",
         "//executorch/backends/cuda/batching:cuda_executor",
