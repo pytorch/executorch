@@ -139,6 +139,11 @@ int32_t pick_linear_weight_tile_n4(
     const ValueRef input,
     const ValueRef weight_data,
     const ValueRef out) {
+  // A panel-packed node can resize to the 256-invocation GEMV.
+  if (graph.context()->adapter_ptr()->max_compute_workgroup_invocations() <
+      kGemvLanes * kGemvSplits) {
+    return 0;
+  }
   const int64_t rows = rows_of(graph, input);
   // Outputs of one row per batch use the GEMV, also for batched inputs.
   const bool gemv = graph.size_at<int64_t>(-2, input) == 1;
