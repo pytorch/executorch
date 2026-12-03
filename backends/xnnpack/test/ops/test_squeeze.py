@@ -90,38 +90,41 @@ class TestSqueezeDims(unittest.TestCase):
 
     def test_quantized_cat_after_conv_squeeze(self):
         class ConvSqueezeCat(torch.nn.Module):
-            def __init__(self):
+            def __init__(self, dims):
                 super().__init__()
                 self.conv = torch.nn.Conv2d(2, 3, 1, bias=False)
+                self.squeeze = Squeeze(dims)
                 with torch.no_grad():
                     self.conv.weight.copy_(
                         torch.tensor([[1, 0], [0, 1], [-1, 1]]).view(3, 2, 1, 1)
                     )
 
             def forward(self, x, other):
-                return torch.cat((other, self.conv(x).squeeze((0, 2))), dim=0)
+                return torch.cat((other, self.squeeze(self.conv(x))), dim=0)
 
         inputs = (
             torch.linspace(-1, 1, 14).reshape(1, 2, 1, 7),
             torch.full((1, 7), 4.0),
         )
-        (
-            Tester(ConvSqueezeCat().eval(), inputs)
-            .quantize()
-            .export()
-            .to_edge_transform_and_lower()
-            .check_count({"torch.ops.higher_order.executorch_call_delegate": 1})
-            .check_not(
-                [
-                    "executorch_exir_dialects_edge__ops_aten_squeeze_copy_dims",
-                    "executorch_exir_dialects_edge__ops_aten_cat",
-                    "torch.ops.quantized_decomposed",
-                ]
-            )
-            .to_executorch()
-            .serialize()
-            .run_method_and_compare_outputs(inputs=inputs)
-        )
+        for dims in (None, (0, 2)):
+            with self.subTest(dims=dims):
+                (
+                    Tester(ConvSqueezeCat(dims).eval(), inputs)
+                    .quantize()
+                    .export()
+                    .to_edge_transform_and_lower()
+                    .check_count({"torch.ops.higher_order.executorch_call_delegate": 1})
+                    .check_not(
+                        [
+                            "executorch_exir_dialects_edge__ops_aten_squeeze_copy_dims",
+                            "executorch_exir_dialects_edge__ops_aten_cat",
+                            "executorch_exir_dialects_edge__ops_quantized_decomposed_",
+                        ]
+                    )
+                    .to_executorch()
+                    .serialize()
+                    .run_method_and_compare_outputs(inputs=inputs)
+                )
 
     def test_dynamic_squeeze_dims_falls_back(self):
         dim = torch.export.Dim("batch", min=2, max=5)
@@ -178,6 +181,10 @@ class TestSqueezeDims(unittest.TestCase):
                     .to_edge_transform_and_lower()
                 )
                 tester.check_count({squeeze: portable_squeezes})
+                if portable_squeezes == 0:
+                    tester.check_xnnpack_node_count(
+                        {"XNNStaticReshape": 1, "XNNConvert": 0}
+                    )
                 tester.to_executorch().serialize().run_method_and_compare_outputs(
                     inputs=inputs, atol=0, rtol=0
                 )

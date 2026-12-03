@@ -96,7 +96,7 @@ def _q_dq_quantization_param_values_match(
     return dequant_value == quant_value
 
 
-def _can_fold_qdq(
+def _folded_qdq_params_match(
     node: torch.fx.Node, ep: ExportedProgram, *, require_static_per_tensor: bool = False
 ) -> bool:
     # Only a single-user dq -> op -> q is folded into a quantized op.
@@ -680,7 +680,7 @@ class SqueezeDimsConfig(GenericNodePartitionerConfig):
             why(node, reason="Squeeze to a fixed reshape requires a static input shape")
             return False
         # Squeeze can move a per-channel axis. A folded reshape can only copy bytes.
-        if not _can_fold_qdq(node, ep, require_static_per_tensor=True):
+        if not _folded_qdq_params_match(node, ep, require_static_per_tensor=True):
             why(
                 node,
                 reason="Quantized squeeze requires matching static per-tensor qparams",
@@ -902,7 +902,7 @@ class SliceCopyConfig(GenericNodePartitionerConfig):
         input_node = get_input_node(node, 0)
         output_node = node
 
-        if not _can_fold_qdq(node, ep):
+        if not _folded_qdq_params_match(node, ep):
             why(
                 node,
                 reason="XNNPACK static slice requires matching input and output quantization parameters",

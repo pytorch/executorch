@@ -29,13 +29,12 @@ class _SqueezeReshapeVisitor(NodeVisitor):
         vals_to_ids: Dict[torch.fx.Node, int],
         debug_handle: int,
     ) -> None:
+        check_or_raise(
+            "val" in node.meta,
+            "Missing output tensor metadata for XNNStaticReshape",
+        )
         self.define_nodes_tensor_inputs_outputs(node, xnn_graph, vals_to_ids)
         input_node = get_input_node(node, 0)
-
-        check_or_raise(
-            "val" in input_node.meta,
-            "Missing input tensor metadata for XNNStaticReshape",
-        )
         dynamic_shape = node.meta["val"].shape
         new_shape = []
 
@@ -68,21 +67,6 @@ class _SqueezeReshapeVisitor(NodeVisitor):
 @register_node_visitor
 class SqueezeVisitor(_SqueezeReshapeVisitor):
     target = "aten.squeeze_copy.dim"
-
-    def define_node(
-        self,
-        node: torch.fx.Node,
-        xnn_graph: XNNGraph,
-        vals_to_ids: Dict[torch.fx.Node, int],
-        debug_handle: int,
-    ) -> None:
-
-        dim = cast(int, node.args[1])
-        check_or_raise(
-            dim == -1 or dim == len(node.args[0].meta["val"].shape) - 1,
-            "XNNPACK currently only supports squeezing in last dimension",
-        )
-        super().define_node(node, xnn_graph, vals_to_ids, debug_handle)
 
 
 @register_node_visitor
