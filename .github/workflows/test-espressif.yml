@@ -9,6 +9,13 @@ on:
     paths:
       - backends/espressif/**
       - examples/espressif/**
+      # Shared export, quantization, and test infrastructure.
+      - backends/test/**
+      - backends/transforms/**
+      - backends/xnnpack/quantizer/**
+      - exir/**
+      - export/**
+      - frontends/fused_quant/**
       # Vendored into the ESP-IDF component, or setting its version.
       - runtime/**
       - kernels/portable/**
