@@ -40,6 +40,14 @@ fbcode_target(
 
 fbcode_target(
     _kind = runtime.cxx_library,
+    name = "dflash2_pairtree",
+    header_namespace = "executorch/examples/models/muse-glimmer/runtime",
+    exported_headers = ["dflash2_pairtree.h"],
+    visibility = ["PUBLIC"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_library,
     name = "muse_glimmer_batching_preparation",
     srcs = [
         "embedding_materializer.cpp",
