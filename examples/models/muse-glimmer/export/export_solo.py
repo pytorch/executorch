@@ -126,8 +126,6 @@ def export_and_lower(
     max_cells: int = 65536,
     kv_layout: str = "cell",
     max_kv_seqs: int = 4,
-    *,
-    torchao_checkpoint: bool = False,
 ) -> None:
     if use_offgraph_kv_cache and use_turboquant:
         raise ValueError("off-graph KV cache and TurboQuant are mutually exclusive")
@@ -138,13 +136,9 @@ def export_and_lower(
             )
         if not 1 <= max_prefill_chunk <= config.max_seq_len:
             raise ValueError("max_prefill_chunk must be within [1, max_seq_len]")
-    torchao_checkpoint = (
-        torchao_checkpoint or getattr(model, "uses_torchao_8da4w", False) is True
-    )
+    torchao_checkpoint = common.has_torchao_8da4w_weights(model)
     if torchao_checkpoint:
-        if activation_dtype != torch.bfloat16:
-            raise ValueError("TorchAO 8da4w export requires bfloat16 activations")
-        common.require_torchao_export_backend(backend)
+        common.validate_torchao_export(backend, activation_dtype)
     if backend == "cuda" and use_offgraph_kv_cache:
         if vision_fp32_mm != "none":
             raise ValueError("CUDA batching does not support vision_fp32_mm")
@@ -976,6 +970,7 @@ def _export_mlx(
     import executorch.extension.llm.export.mx  # noqa: F401
     import executorch.extension.llm.export.nvfp4  # noqa: F401
     from executorch.backends.mlx import MLXPartitioner
+    from executorch.backends.mlx.passes import get_default_passes
     from executorch.examples.models.muse_glimmer.source_transformations.mlx import (
         mlx_source_transformations,
     )
@@ -1093,9 +1088,8 @@ def _export_mlx(
     )
     et_prog = to_edge_transform_and_lower(
         programs,
-        transform_passes=common.mlx_transform_passes(
-            programs,
-            torchao_forward=EMBEDDINGS_METHOD if torchao_checkpoint else None,
+        transform_passes=get_default_passes(
+            allow_lossy_rms_norm_weight_casts=not torchao_checkpoint
         ),
         partitioner={name: [MLXPartitioner()] for name in programs},
         compile_config=EdgeCompileConfig(
@@ -1175,7 +1169,7 @@ def main() -> None:
     src.add_argument(
         "--torchao",
         metavar="DIR",
-        help="TorchAO checkpoint directory with model.pt and params.json (8da4w).",
+        help="Directory containing the 8da4w model.pt and params.json written by _quantize_ptq.py.",
     )
     src.add_argument(
         "--gguf",

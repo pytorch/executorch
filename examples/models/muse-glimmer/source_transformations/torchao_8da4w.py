@@ -73,12 +73,11 @@ class _Norm(nn.Module):
 
 class _Embedding(_PackedWeight):
     def forward(self, ids):
-        # Gather packed rows and round the dequantized FP32 values before draft attention.
         return nn.functional.embedding(ids, self.dequantize(torch.float32)).bfloat16()
 
 
 def replace_8da4w_weights(model: nn.Module, *, packed_linear=None) -> None:
-    """Replace eager tensor subclasses with export modules that retain the packed weight codes."""
+    """Replace packed linears and embeddings for export and preserve FP32 RMSNorm gains."""
     from executorch.examples.models.muse_glimmer.model import Int4WeightInt8ActTensor
     from executorch.examples.models.muse_glimmer.model.model import RMSNorm
 
