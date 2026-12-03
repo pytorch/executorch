@@ -15,6 +15,7 @@ fbcode_target(
         "gdn.py",
         "gelu.py",
         "linear.py",
+        "matmul.py",
         "moe.py",
         "ops.py",
         "pad_pool.py",
