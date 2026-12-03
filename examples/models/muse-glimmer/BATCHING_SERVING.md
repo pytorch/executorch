@@ -2,10 +2,11 @@
 
 The batching runner and multiplexed worker support MLX and CUDA autoregressive
 generation with text only or text plus one image across the submitted
-conversation. They are opt-in entry points; the
+conversation, and text-only generation on the native ggml engine. They are
+opt-in entry points; the
 legacy runners and export defaults remain unchanged. DFlash batching runs on MLX
 (text only) and CUDA, which also serves images when exported with `--mmproj`.
-CUDA specifics are in [CUDA](#cuda) below.
+CUDA specifics are in [CUDA](#cuda) below, native ones in [Native](#native).
 
 ## Export
 
@@ -42,12 +43,64 @@ an error. The three relevant limits are independent:
 The DFlash exporter accepts `--backend mlx --use-offgraph-kv-cache`.
 Serve that artifact with `--dflash`. Draft proposals are always greedy;
 temperature, top-p, and top-k apply only to the target distribution.
-Set `--dflash-n-draft N` at startup to propose N tokens using block size N+1.
+Set `--dflash-n-draft N` at startup to propose N tokens. On MLX, original DFlash uses
+block size N+1; DFlash2 keeps its trained block size as described below.
 Omitted or zero uses the exported maximum minus one; larger values are rejected.
 Re-export older fixed-block artifacts before using this option. One updated
 artifact supports different draft counts without another export. Draft tokens
-have separate `[owners, block_size]` axes; each block ranges from 2 to the
-exported maximum. Torch infers the concatenated context-plus-block K/V length.
+have separate `[owners, block_size]` axes. Original DFlash blocks range from 2
+to the exported maximum.
+
+Both draft formats use a per-query sliding window with the official PyTorch
+DFlash rule `abs(query - key) < window`, including within the draft block.
+
+### DFlash2 on MLX and CUDA
+
+DFlash2 GGUF drafts use the same exporter and serving flags. For example:
+
+```sh
+python -m executorch.examples.models.muse_glimmer.export.export_dflash \
+  --backend mlx --use-offgraph-kv-cache \
+  --target-gguf /path/to/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf \
+  --draft-gguf /path/to/Muse-Glimmer-30B-DFlash2-Q4_K_M.gguf \
+  --activation-dtype bfloat16 \
+  --output-dir /path/to/muse-dflash2
+```
+
+Serve the resulting artifact with the batching worker and `--dflash`. DFlash2
+requires off-graph export on both backends. For CUDA, use `--backend cuda` and
+`--activation-dtype bfloat16` and pass the exported `aoti_cuda_blob.ptd` to the
+worker. The GGUF must explicitly set `dflash.attention.causal` to false.
+Existing DFlash artifacts keep their logits ABI.
+
+DFlash2 runs its full trained block (16 positions for this checkpoint), even
+with `--dflash-n-draft 3`; this option limits the output projection and
+verification to three proposals. Keeping the full block preserves its draft
+conditioning; this is an execution policy, not a correctness requirement.
+Unlike reference paths that shorten the draft block, this path falls back to
+the target near the context limit when a full block does not fit.
+Each session's convolution stays within its own block.
+
+The artifact identifies the draft through `get_dflash_selector_top_k`: absent
+or zero selects the existing DFlash logits ABI; a positive value selects
+DFlash2. The exporter reads this value from the GGUF's `dflash.selector_top_k`
+metadata. Renaming a model file does not change its behavior.
+
+The shared PyTorch model computes convolution, top-k candidates, and conditional
+candidate scores. DFlash2's `draft_forward` has a fifth, length-N selector input;
+only its length is used to select the first N proposals. Its values are ignored.
+It returns token IDs `[owners, N, K]` and float scores `[owners, N, K, K]`.
+Each proposal is conditioned on the previously selected candidate. MLX walks
+these rows on the host. CUDA keeps both outputs on device and passes them to
+the exported `dflash2_sample_argmax` method. Only the selected token IDs return
+to the host to construct the target verification step. Both backends use greedy
+draft proposals and apply the request's sampling policy during verification.
+CUDA follows the pinned PyTorch CUDA reference's unsorted top-k order. Candidates
+above the unary cutoff appear in token-ID order, followed by candidates at the
+cutoff in token-ID order. A conditional-score tie selects the first maximum in
+that shortlist. Re-export earlier CUDA DFlash2 artifacts to use this ordering.
+If the selected DFlash2 score row contains a NaN or infinity, both backends
+fail the requests in that execution batch. Other sessions can continue.
 
 ## Build
 
@@ -224,6 +277,40 @@ apply. Text/image prefix snapshots are opt-in via `--prefix-cache-entries`
 
 ## Session Behavior
 
+With prefix caching enabled, `--prefix-checkpoint-prompt-end initial` (the default)
+captures the prompt end of each request that creates a session, including every
+anonymous request. `--prefix-checkpoint-prompt-end every` captures the prompt end of
+every request, including tool-result continuations and replacements. It requires
+`--prefix-cache-entries > 0` and cannot be combined with a nonzero
+`--prefix-checkpoint-interval`, whose serialized capture lane would drop prompt ends
+while another checkpoint is pending. Capture is best effort. Without periodic
+checkpoints, a prompt end already in the cache is refreshed instead of cloned again,
+and a snapshot becomes reusable and frees its capture slot at the source request's
+first output after the clone completes, or when the request finishes.
+
+A snapshot only helps a request whose prompt starts with the same tokens. The server
+splices each named session's generated tokens, including reasoning, into its earlier
+assistant turns, so `every` mainly helps that session after a turn that was
+cancelled, cut short by a stop string, or failed. The retry or next turn then reuses
+that turn's prompt if the interruption came after its first output token, and
+otherwise the previous turn's prompt, instead of only the opening prompt that
+`initial` keeps. Other sessions, anonymous requests, and sessions whose transcript
+cache was cleared render those turns as text, and earlier reasoning is rendered only
+when the client echoes `reasoning_content`. Such requests usually match that
+session's snapshots only up to the first assistant turn, which `initial` already
+keeps.
+
+All snapshots share the bounded cache and global LRU, and with `every` each captured
+turn takes an entry, so new turns can evict earlier prompts. On MLX, snapshots share
+no KV storage: each keeps the source's whole KV buffers, including growth slack and
+full sliding-window buffers, and the source's next decode step copies them, so
+memory grows with the number and length of retained snapshots. Use fewer entries with `every` at long contexts, and measure
+memory, capture overhead, and reuse before enabling it. An explicit
+`--prefix-capture-slots` below request concurrency can leave replacements and
+retries without a row under `every`, so they prefill cold. Retained snapshots are
+shared by all clients, and `cached_tokens` reports matches, so enable prefix caching
+only when clients trust each other.
+
 - Named sessions persist by default. `--evict-idle-sessions` allows the server to
   close the least recently used idle session when logical session slots are exhausted, clearing
   its transcript cache as well. Active requests and queued users of a session are
@@ -320,21 +407,22 @@ python -m executorch.examples.models.muse_glimmer.serving.serve_batching \
 `model.pte`, or `--pos-embed-path`. Every resident session reserves `--max-context` cells of the
 pool: requests, `--prefix-cache-entries` snapshots, and the resolved number of
 capture slots when snapshots are enabled. `--prefix-capture-slots 0` (the default)
-matches request concurrency, capped at two when checkpoints are enabled; a
-positive value sets an explicit limit. Their total reservation must leave one
+matches request concurrency, including with `--prefix-checkpoint-prompt-end every`;
+periodic checkpoints cap the automatic count at two; a positive value sets an
+explicit limit. Their total reservation must leave one
 cell for padded writes within the exported `--max-cells`. More capture slots
 reduce the context available per session in the native worker's automatic
 context mode. This Python launcher requires an explicit `--max-context`;
 reduce the context or slot counts if they do not fit.
-The cell pool tracks at most 64 resident sessions. Prefix snapshots clone a
-session's cells by reference, sharing the prompt's KV rather than copying it.
+The cell pool tracks at most 64 resident sessions. Unlike on MLX, prefix snapshots
+clone a session's cells by reference, sharing the prompt's KV rather than copying it.
 
-For DFlash, export the tapped target and packed draft with
+For DFlash or DFlash2, export the tapped target and packed draft with
 `export_dflash --backend cuda --use-offgraph-kv-cache` (add `--draft-max-cells`
 and `--max-draft-owners`), then add `--dflash` to the serve command above. The
-draft ABI and `--dflash-n-draft` behave as on MLX. Drafts are greedy; the target
-accepts or resamples them on the device under each request's sampling. Decode
-drafts of up to four owners run in CUDA graphs.
+CUDA verifier accepts 2 to D - 1 proposals for a trained block of size D.
+Original DFlash can run static decode drafts in CUDA graphs. DFlash2 uses the
+dynamic draft method so the output projection can select the requested prefix.
 
 ATEM tool intent must start a line outside Markdown code or immediately follow a
 tool recipient header. User-directed examples and quoted markers remain content.
@@ -391,3 +479,48 @@ ATEM opening tag are emitted as ordinary text.
 With `ignore_eos`, reasoning-token details are omitted
 because the generated IDs can contain hidden post-EOS text; total completion
 usage still includes all generated tokens.
+
+## Native
+
+The native worker serves a `.ptn` on the native backend's ggml engine, on the
+CPU or a GPU backend ggml was built with, under the same serving
+runtime, prefix cache, scheduler and launcher. Export the Hugging Face model
+from its GGUF with the off-graph cache and selected logits; the package
+carries the sliding windows and context length:
+
+```sh
+python -m executorch.backends.native.examples.hf_llm.export_hf_llm \
+  --model /path/to/models/mg-hf \
+  --gguf /path/to/models/mg/model.gguf \
+  --offgraph_cache --logits_to_keep selected \
+  --output /path/to/models/mg-native/model.ptn
+```
+
+`--model` names the Hugging Face `meta-models/Muse-Glimmer-30B` directory for
+its config and tokenizer, which needs a transformers release with Muse Glimmer.
+The native engine needs the `backends/native/third-party/llama.cpp` submodule,
+and libzip and nlohmann_json installed (`brew install libzip nlohmann-json` on
+macOS). Build with `make muse-glimmer-batching-native`, which builds ggml's CPU
+backend and, on Apple, Metal. Then serve, adding `--native-device gpu` for
+Metal:
+
+```sh
+python -m executorch.examples.models.muse_glimmer.serving.serve_batching \
+  --backend native \
+  --worker-bin /path/to/executorch/cmake-out/examples/models/muse-glimmer-batching/muse_glimmer_batching_worker \
+  --model-path /path/to/models/mg-native/model.ptn \
+  --tokenizer-path /path/to/models/mg-hf/tokenizer.json \
+  --hf-tokenizer /path/to/models/mg-hf \
+  --max-context 8192
+```
+
+Sessions are sequences of the engine's cell cache: a batch puts several in one
+forward, and prefix snapshots clone a session's cells rather than copy them.
+The pool holds `--max-context` cells for every resident session
+(`--max-sessions`, `--prefix-cache-entries` snapshots and capture slots), and
+its storage grows with the cells in use. `--max-context` must fit the context
+length the package was exported with. The native worker serves text only and
+reads its weights from the `.ptn`: `--dflash`, `--pos-embed-path` and
+`--data-path` are rejected. `--native-device` picks `cpu` (default) or
+`gpu`, and `--native-kv-dtype` stores the cache as `fp32` (default) or
+`fp16`.

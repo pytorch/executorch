@@ -557,6 +557,8 @@ _one_to_one: set[OpOverload] = {
     torch.ops.aten.pow.Tensor_Scalar,
     torch.ops.aten.gelu.default,
     torch.ops.aten.silu.default,
+    torch.ops.aten.mish.default,
+    torch.ops.aten.mish_.default,
     torch.ops.aten.softplus.default,
     torch.ops.aten.silu_.default,
     torch.ops.aten.sinh.default,
@@ -606,6 +608,7 @@ _one_to_one_shared_input_qspec: set[OpOverload] = {
     torch.ops.aten.split_with_sizes.default,
     torch.ops.aten.split_copy.Tensor,
     torch.ops.aten.transpose.int,
+    torch.ops.aten.swapaxes.default,
     torch.ops.aten.transpose_copy.int,
     torch.ops.aten.moveaxis.int,
     torch.ops.aten.moveaxis.intlist,
@@ -686,7 +689,12 @@ def get_quant_properties(  # noqa: C901
 
     input_act_qspec = quantization_config.get_input_act_qspec()
     weight_qspec = quantization_config.get_weight_qspec()
-    output_act_qspec = quantization_config.get_output_act_qspec()
+    if not isinstance(quantization_config, QuantizationConfig) or not callable(
+        quantization_config.output_activation
+    ):
+        output_act_qspec = quantization_config.get_output_act_qspec()
+    else:
+        output_act_qspec = quantization_config.get_output_act_qspec(node)
     bias_qspec = quantization_config.get_bias_qspec(node)
     if output_act_qspec is not None:
         # Check if output activation qspec is symmetric. In that case

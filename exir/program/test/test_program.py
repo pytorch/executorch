@@ -345,6 +345,23 @@ class TestProgramManagers(unittest.TestCase):
 
         to_edge(export(M(), (torch.randn(4),))).to_executorch()
 
+    def test_sort(self):
+        class Sort(torch.nn.Module):
+            def forward(self, x):
+                values, indices = torch.sort(x, descending=True, stable=True)
+                return torch.sort(x).values, values, indices
+
+        model = Sort()
+        x = torch.tensor([[2.0, 1.0], [0.0, -1.0]]).repeat(1, 16)
+        program = to_edge(export(model, (x,))).to_executorch()
+        stable_sorts = program.exported_program().graph.find_nodes(
+            op="call_function", target=torch.ops.aten.sort.values_stable
+        )
+        self.assertEqual(len(stable_sorts), 1)
+        self.assertIs(stable_sorts[0].kwargs["stable"], True)
+        module = _load_for_executorch_from_buffer(program.buffer)
+        torch.testing.assert_close(tuple(module.forward((x,))), model(x))
+
     def test_embedding_bag_frozen_weight(self):
         model = torch.nn.EmbeddingBag(10, 3, mode="sum").requires_grad_(False)
         inputs = (torch.tensor([1, 2, 4, 5, 4, 3]), torch.tensor([0, 2, 4]))
@@ -1060,6 +1077,36 @@ class TestProgramManagers(unittest.TestCase):
         self._test_to_edge_with_preserved_ops(
             program, ops_not_to_decompose, expected_non_decomposed_edge_ops
         )
+
+    def test_to_edge_leaves_the_preserve_ops_list_unchanged(self):
+        model = TestLinear()
+        program = torch.export.export(model, model._get_random_inputs(), strict=True)
+        preserve_ops = [torch.ops.aten.linear.default]
+
+        for _ in range(2):
+            to_edge(
+                program, compile_config=EdgeCompileConfig(preserve_ops=preserve_ops)
+            )
+
+        self.assertEqual(preserve_ops, [torch.ops.aten.linear.default])
+
+    def test_edge_program_manager_leaves_the_exception_list_unchanged(self):
+        model = TestLinear()
+        program = torch.export.export(model, model._get_random_inputs(), strict=True)
+        edge_program = to_edge(program).exported_program()
+        exception_list = [torch.ops.aten._linalg_svd.default]
+
+        EdgeProgramManager(
+            edge_program,
+            compile_config=EdgeCompileConfig(
+                _core_aten_ops_exception_list=[
+                    torch.ops.aten.linalg_vector_norm.default
+                ]
+            ),
+            core_aten_ops_exception_list=exception_list,
+        )
+
+        self.assertEqual(exception_list, [torch.ops.aten._linalg_svd.default])
 
     def test_to_edge_with_partial_ops_preserved(self):
         model = TestLinearSDPACombined()

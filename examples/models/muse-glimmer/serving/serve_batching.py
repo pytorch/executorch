@@ -8,7 +8,9 @@
 
 Requires an off-graph batching export: export_solo.py --use-offgraph-kv-cache
 for MLX; add --backend cuda for CUDA. Both serve text and images when exported
-with --mmproj. DFlash is opt-in and requires a matching export; the legacy
+with --mmproj. --backend native serves a .ptn from backends/native's
+export_hf_llm.py --offgraph_cache --logits_to_keep selected on the ggml engine
+(text only). DFlash is opt-in and requires a matching export; the legacy
 launcher and runners remain separate.
 """
 
@@ -54,7 +56,18 @@ def _parse_args(argv=None):
     parser.add_argument("--tokenizer-path", required=True)
     parser.add_argument("--hf-tokenizer", required=True)
     parser.add_argument("--pos-embed-path")
-    parser.add_argument("--backend", choices=("mlx", "cuda"), default="mlx")
+    parser.add_argument("--backend", choices=("mlx", "cuda", "native"), default="mlx")
+    parser.add_argument(
+        "--native-device",
+        choices=("cpu", "gpu"),
+        help="--backend native: the ggml device, cpu by default; gpu needs a "
+        "ggml GPU backend (Metal on Apple, or one enabled in the build).",
+    )
+    parser.add_argument(
+        "--native-kv-dtype",
+        choices=("fp32", "fp16"),
+        help="--backend native: the KV cache storage, fp32 by default.",
+    )
     parser.add_argument("--dflash", action="store_true")
     parser.add_argument(
         "--dflash-n-draft",
@@ -88,10 +101,16 @@ def _parse_args(argv=None):
     )
     parser.add_argument("--max-vision-patches", type=int, default=4096)
     parser.add_argument(
+        "--prefix-checkpoint-prompt-end",
+        choices=("initial", "every"),
+        default="initial",
+        help="Prompt ends to capture, best effort: initial (requests that create a session) or every (every request)",
+    )
+    parser.add_argument(
         "--prefix-checkpoint-interval",
         type=int,
         default=0,
-        help="Checkpoint interval in tokens; 0: initial prompt only. Uses global LRU.",
+        help="Periodic checkpoint interval in tokens; 0 disables periodic capture.",
     )
     parser.add_argument("--max-image-bytes", type=int, default=_MAX_IMAGE_BYTES)
     parser.add_argument(
@@ -121,7 +140,12 @@ def _parse_args(argv=None):
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args(argv)
-    _validate_limits(parser, args, prefix_capture_slots=args.prefix_capture_slots)
+    _validate_limits(
+        parser,
+        args,
+        prefix_capture_slots=args.prefix_capture_slots,
+        prefix_checkpoint_prompt_end=args.prefix_checkpoint_prompt_end,
+    )
     if not 0 <= args.dflash_n_draft < _INT32_MAX:
         parser.error("--dflash-n-draft must be nonnegative and below INT32_MAX")
     if args.dflash_n_draft and not args.dflash:
@@ -146,6 +170,18 @@ def _parse_args(argv=None):
 
 
 def _validate_backend(parser, args):
+    if args.backend != "native" and (args.native_device or args.native_kv_dtype):
+        parser.error("--native-device and --native-kv-dtype need --backend native")
+    if args.backend == "native":
+        if args.dflash:
+            parser.error("--backend native does not support --dflash")
+        if args.pos_embed_path is not None:
+            parser.error("--backend native serves text only; omit --pos-embed-path")
+        if args.data_path is not None:
+            parser.error(
+                "--backend native reads its weights from the .ptn; omit --data-path"
+            )
+        return
     if args.backend != "cuda":
         return
     if args.data_path is None:
@@ -195,6 +231,10 @@ def _worker_command(args):
             args.prefix_capture_slots if args.prefix_cache_entries else None,
         ),
         ("prefix_checkpoint_interval", args.prefix_checkpoint_interval or None),
+        (
+            "prefix_checkpoint_prompt_end",
+            "every" if args.prefix_checkpoint_prompt_end == "every" else None,
+        ),
         ("max_vision_patches", args.max_vision_patches),
         ("max_image_bytes", args.max_image_bytes),
         ("max_input_frame_bytes", args.max_request_bytes),
@@ -202,6 +242,8 @@ def _worker_command(args):
         ("eos_id", args.eos_id),
         ("data_path", args.data_path),
         ("pos_embed_path", args.pos_embed_path),
+        ("native_device", args.native_device),
+        ("native_kv_dtype", args.native_kv_dtype),
     ):
         if value is not None:
             # gflags requires '=' to pass false for boolean flags.

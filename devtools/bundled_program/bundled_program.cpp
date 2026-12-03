@@ -106,13 +106,25 @@ void update_error_stats(
 at::Tensor tensor_like(bundled_program_flatbuffer::Tensor* bundled_tensor) {
   ET_CHECK(bundled_tensor->sizes()->size() <= kMaxDim);
   int64_t ret_t_sizes[kMaxDim];
+  int64_t ret_t_strides[kMaxDim];
+  const size_t dim = bundled_tensor->sizes()->size();
 
-  for (size_t i = 0; i < bundled_tensor->sizes()->size(); i++) {
+  ET_CHECK(bundled_tensor->dim_order() != nullptr);
+  ET_CHECK(bundled_tensor->dim_order()->size() == dim);
+
+  for (size_t i = 0; i < dim; i++) {
     ret_t_sizes[i] = static_cast<int64_t>(bundled_tensor->sizes()->data()[i]);
   }
+  ET_CHECK(
+      executorch::runtime::dim_order_to_stride(
+          ret_t_sizes,
+          bundled_tensor->dim_order()->data(),
+          dim,
+          ret_t_strides) == Error::Ok);
 
-  at::Tensor ret_tensor = at::zeros(
-      {ret_t_sizes, bundled_tensor->sizes()->size()},
+  at::Tensor ret_tensor = at::empty_strided(
+      {ret_t_sizes, dim},
+      {ret_t_strides, dim},
       at::dtype(static_cast<ScalarType>(bundled_tensor->scalar_type())));
 
   // Validate data buffer exists and has sufficient size
@@ -352,6 +364,9 @@ ET_NODISCARD Error load_bundled_input(
 
     // Set e_input with bundled_input based on different types.
     switch (bundled_input->val_type()) {
+      case bundled_program_flatbuffer::ValueUnion::NONE:
+        status = method.set_input(EValue(), input_idx);
+        break;
       case bundled_program_flatbuffer::ValueUnion::Tensor: {
         auto bundled_input_tensor =
             static_cast<bundled_program_flatbuffer::Tensor*>(

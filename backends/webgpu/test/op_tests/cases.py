@@ -49,15 +49,24 @@ from executorch.backends.webgpu.test.ops.test_cat import (
     CONFIGS as _CAT_CONFIGS,
 )
 from executorch.backends.webgpu.test.ops.test_compare import (
+    _det_input as _compare_scalar_input,
     compare_gen_a,
     compare_gen_b,
     CompareModule,
+    int_ramp as _compare_int_ramp,
+    SCALAR_OPS as _COMPARE_SCALAR_OPS,
+    ScalarCompareModule,
 )
 from executorch.backends.webgpu.test.ops.test_conv1d_dw import Conv1dDWModule
 from executorch.backends.webgpu.test.ops.test_conv1d_pw import (
     Conv1dModule,
     Conv1dPwModule,
     GENERAL_CONFIGS as _CONV1D_CONFIGS,
+)
+from executorch.backends.webgpu.test.ops.test_conv_transpose1d import (
+    CLAMP_CONFIGS as CONV_TRANSPOSE1D_CLAMP_CONFIGS,
+    CONFIGS as CONV_TRANSPOSE1D_CONFIGS,
+    ConvTranspose1dModule,
 )
 from executorch.backends.webgpu.test.ops.test_conv_with_clamp import ConvWithClampModule
 from executorch.backends.webgpu.test.ops.test_elu_silu import (
@@ -66,6 +75,12 @@ from executorch.backends.webgpu.test.ops.test_elu_silu import (
     extreme_values,
     signed_ramp,
     SiluModule,
+)
+from executorch.backends.webgpu.test.ops.test_erf import (
+    ErfGeluModule,
+    ErfModule,
+    signed_small,
+    wide_ramp,
 )
 from executorch.backends.webgpu.test.ops.test_expand_copy import (
     CONFIGS as _EXPAND_COPY_CONFIGS,
@@ -100,6 +115,8 @@ from executorch.backends.webgpu.test.ops.test_minimum import MinimumModule
 from executorch.backends.webgpu.test.ops.test_mul import (
     CONFIGS as _MUL_CONFIGS,
     MulModule,
+    MulScalarModule,
+    SCALAR_CONFIGS as _MUL_SCALAR_CONFIGS,
 )
 from executorch.backends.webgpu.test.ops.test_permute import (
     CONFIGS as _PERMUTE_CONFIGS,
@@ -196,6 +213,8 @@ from executorch.backends.webgpu.test.ops.test_unsqueeze import (
     UnsqueezeModule,
 )
 from executorch.backends.webgpu.test.ops.test_view_copy import (
+    BOOL_CONFIGS as _VIEW_BOOL_CONFIGS,
+    bool_input as _view_bool_input,
     CONFIGS as _VIEW_CONFIGS,
     ViewModule,
 )
@@ -319,6 +338,27 @@ def _mul_suite() -> WebGPUTestSuite:
     )
 
 
+@register_op_test("mul_scalar")
+def _mul_scalar_suite() -> WebGPUTestSuite:
+    return WebGPUTestSuite(
+        module_factory=MulScalarModule,
+        cases=[
+            Case(name=name, construct={"scalar": scalar}, inputs=((4, 257),))
+            for name, scalar in _MUL_SCALAR_CONFIGS.items()
+        ]
+        + [
+            Case(name="rank4", construct={"scalar": 0.125}, inputs=((S1, S2, S2, M2),)),
+            Case(
+                name="param_input",
+                construct={"scalar": -1.5, "param_shape": (4, 257)},
+                inputs=((4, 257),),
+            ),
+        ],
+        atol=1e-6,
+        rtol=1e-6,
+    )
+
+
 def _fn_config_suite(module_cls, configs) -> WebGPUTestSuite:
     """Builder for ops whose per-case spec is a (shape, fn) pair (view/select/slice).
     The fn is a `construct` kwarg baked into the .pte module, never a serialized input.
@@ -349,6 +389,32 @@ def _minimum_suite() -> WebGPUTestSuite:
                 ),
             ),
         ],
+    )
+
+
+@register_op_test("compare_scalar")
+def _compare_scalar_suite() -> WebGPUTestSuite:
+    # aten.<op>.Scalar on fp32 and int32 inputs (int64 inputs, e.g. token ids,
+    # are downcast to int32 on device) -> byte-packed bool.
+    cases = []
+    for op in _COMPARE_SCALAR_OPS:
+        cases.append(
+            Case(
+                name=f"{op}_fp32",
+                construct={"op": op, "scalar": 0.0},
+                inputs=(InputSpec(shape=(3, 5), gen=_compare_scalar_input),),
+            )
+        )
+        for label, scalar in (("int", 3), ("token", 32), ("float", 2.5)):
+            cases.append(
+                Case(
+                    name=f"{op}_int32_{label}_scalar",
+                    construct={"op": op, "scalar": scalar},
+                    inputs=(InputSpec(shape=(2, 37), gen=_compare_int_ramp),),
+                )
+            )
+    return WebGPUTestSuite(
+        module_factory=ScalarCompareModule, cases=cases, golden_dtype="float32"
     )
 
 
@@ -1064,6 +1130,23 @@ def _grid_priors_suite() -> WebGPUTestSuite:
 @register_op_test("view_copy")
 def _view_copy_suite() -> WebGPUTestSuite:
     return _fn_config_suite(ViewModule, _VIEW_CONFIGS)
+
+
+@register_op_test("view_bool")
+def _view_bool_suite() -> WebGPUTestSuite:
+    # view / unsqueeze / squeeze / clone flat copies of byte-packed bool tensors.
+    return WebGPUTestSuite(
+        module_factory=lambda fn: ViewModule(fn),
+        cases=[
+            Case(
+                name=n,
+                construct={"fn": fn},
+                inputs=(InputSpec(shape=shape, gen=_view_bool_input),),
+            )
+            for n, (shape, fn) in _VIEW_BOOL_CONFIGS.items()
+        ],
+        golden_dtype="float32",
+    )
 
 
 def _to_copy_factory(variant: str) -> torch.nn.Module:
@@ -2624,4 +2707,63 @@ def _silu_suite() -> WebGPUTestSuite:
         ],
         atol=1e-5,
         rtol=1e-4,
+    )
+
+
+@register_op_test("erf")
+def _erf_suite() -> WebGPUTestSuite:
+    return WebGPUTestSuite(
+        module_factory=ErfModule,
+        cases=[
+            Case(name="wide", inputs=(InputSpec(shape=(4, 257), gen=wide_ramp),)),
+            # atol=0: near 0 only a relative-accurate kernel passes.
+            Case(
+                name="small_relative",
+                inputs=(InputSpec(shape=(2, 300), gen=signed_small),),
+                atol=0.0,
+            ),
+            Case(name="rank4_randn", inputs=((S1, S2, S2, M2),)),
+            Case(
+                name="param_input",
+                construct={"param_shape": (4, 257)},
+                inputs=((4, 257),),
+            ),
+            Case(
+                name="extreme_values",
+                inputs=(InputSpec(shape=(4, 10), gen=extreme_values),),
+                equal_nan=True,
+            ),
+        ],
+        atol=1e-6,
+        rtol=1e-5,
+    )
+
+
+@register_op_test("erf_gelu")
+def _erf_gelu_suite() -> WebGPUTestSuite:
+    # The hand-written exact GELU of HF ESM-2 / BERT: div, erf, add, mul, mul.
+    return WebGPUTestSuite(
+        module_factory=ErfGeluModule,
+        cases=[
+            Case(name="range", inputs=(InputSpec(shape=(3, 480), gen=wide_ramp),)),
+            Case(name="randn", inputs=((1, 37, 480),)),
+        ],
+        atol=1e-5,
+        rtol=1e-4,
+    )
+
+
+@register_op_test("conv_transpose1d")
+def _conv_transpose1d_suite() -> WebGPUTestSuite:
+    # 3-D transposed aten.convolution, run on the transposed 2-D kernels (H = 1).
+    # The clamp cases keep the convolution on CPU and check the model still runs.
+    configs = {**CONV_TRANSPOSE1D_CONFIGS, **CONV_TRANSPOSE1D_CLAMP_CONFIGS}
+    return WebGPUTestSuite(
+        module_factory=ConvTranspose1dModule,
+        cases=[
+            Case(name=name, construct=kwargs, inputs=(shape,))
+            for name, (kwargs, shape) in configs.items()
+        ],
+        atol=1e-4,
+        rtol=1e-3,
     )
