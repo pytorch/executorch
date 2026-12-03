@@ -383,9 +383,11 @@ jobs:
         ${CONDA_RUN} python -m examples.models.muse_glimmer.tests.export_mlx_dflash_fixture \
           /tmp/muse-glimmer-mlx-fixtures
         ${CONDA_RUN} cmake --build "${BATCHING_BIN_DIR}" \
-          --target muse_glimmer_batching_test muse_glimmer_mlx_dflash_test sampling_test
+          --target muse_glimmer_batching_test muse_glimmer_mlx_dflash_test sampling_test \
+            muse_glimmer_dflash2_pairtree_test muse_glimmer_dflash_mode_test
         ${CONDA_RUN} ctest --test-dir "${BATCHING_BIN_DIR}" \
-          -R '^muse_glimmer_(batching|sampling)$' --output-on-failure --no-tests=error
+          -R '^muse_glimmer_(batching|sampling|dflash2_pairtree|dflash_mode)$' \
+          --output-on-failure --no-tests=error
         ${CONDA_RUN} ctest --test-dir "${BATCHING_BIN_DIR}" \
           -R '^muse_glimmer_mlx_dflash$' --output-on-failure --no-tests=error
         test -x "${BATCHING_BIN_DIR}/muse_glimmer_batching_runner"
