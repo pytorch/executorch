@@ -41,9 +41,19 @@ find_arg(const Node& node, std::string_view name, size_t positional);
 const NamedArgument&
 require_arg(const Node& node, std::string_view name, size_t positional);
 
+struct FillParameter {
+  std::string_view name;
+  size_t position;
+};
+
+std::optional<FillParameter> fill_parameter(std::string_view op);
+
 std::vector<ValueId> output_ids(const Node& node);
 
 int64_t normalize_dim(int64_t dim, size_t rank);
+std::vector<int64_t> broadcast_shape(
+    const std::vector<int64_t>& a,
+    const std::vector<int64_t>& b);
 
 struct TensorRef {
   ggml_tensor* tensor = nullptr;
@@ -64,6 +74,8 @@ struct InputSlot {
   TensorMeta meta;
   std::vector<int64_t> sizes;
   std::vector<uint8_t> bytes;
+
+  std::vector<uint8_t> upload_bytes() const;
 };
 
 struct OutputSlot {
@@ -140,6 +152,10 @@ struct GraphInstance {
   // Integer inputs some op computes on in F32, rechecked on every replay.
   std::vector<ValueId> exact_integer_checks;
   std::vector<HostIntegerCheck> host_integer_checks;
+  // The nodes in the order built. A backend may reorder a split's nodes in
+  // place, as ggml-cuda moves an MoE layer's shared expert next to its routed
+  // experts to fuse them, so a graph allocated again starts from these.
+  std::vector<ggml_tensor*> nodes;
   // Each node's sources as built. A scheduler's split points sources that
   // cross backends at copies it owns, so a graph allocated again, by a
   // scheduler that may have split others since, starts from these.
@@ -230,11 +246,14 @@ class GraphBuilder {
       const FoldedBatchNorms& batch_norms,
       std::unordered_map<ValueId, int64_t> key_extents,
       std::unordered_map<ValueId, int64_t> key_starts,
+      std::unordered_map<ValueId, int64_t> host_flags,
       size_t graph_size,
       bool gpu,
       bool exact_topk,
       bool exact_gelu,
       bool f32_accumulation,
+      bool flash_attention,
+      bool f32_attention_kv,
       const OffGraphCacheBinding* offgraph_cache = nullptr);
 
   GraphInstance build();
@@ -299,6 +318,7 @@ class GraphBuilder {
   void lower_expert_matmul(const Node& bmm, const Node& index);
   std::optional<std::pair<ValueId, int64_t>> repeated_tokens(
       ValueId mat2) const;
+  int64_t experts_per_row(ValueId ids, int64_t count) const;
   void check_row_indices(ValueId id, int64_t rows);
   void require_exact_integers(
       ValueId id,
@@ -307,6 +327,7 @@ class GraphBuilder {
   void lower_rms_norm(const Node& node);
   void lower_layer_norm(const Node& node);
   void lower_gelu(const Node& node);
+  void lower_glu(const Node& node);
   void lower_constant_pad(const Node& node);
   void lower_reshape(const Node& node);
   void lower_permute(const Node& node);
@@ -336,6 +357,8 @@ class GraphBuilder {
       const TensorRef& right,
       bool force_f32);
   void lower_binary(const Node& node, const std::string& key);
+  ggml_tensor*
+  glu_of_row_blocks(ggml_glu_op op, ggml_tensor* gate, ggml_tensor* up);
   static void require_float(const Node& node, const ggml_tensor* tensor);
 
   using Unary = ggml_tensor* (*)(ggml_context*, ggml_tensor*);
@@ -360,10 +383,16 @@ class GraphBuilder {
   void lower_batch_norm(const Node& node);
   void lower_max_pool2d(const Node& node);
   void lower_mean(const Node& node);
+  void lower_reflection_pad(const Node& node, size_t spatial_dims);
+  void lower_log10(const Node& node);
   void lower_sum(const Node& node);
+  bool lower_sum_of_slices(const Node& node);
   void lower_amax(const Node& node);
   void lower_softmax(const Node& node);
   void lower_softplus(const Node& node);
+  bool lower_mul_by_host_flag(const Node& node);
+  bool lower_normalized_topk(const Node& node);
+  ggml_tensor* single_use_sum(ValueId id) const;
   ggml_tensor* nan_mask(ggml_tensor* x);
   TensorRef permuted(const TensorRef& input, const std::vector<int64_t>& dims);
   // The `self` of a reduction as ggml rows of the reduced elements, and the
@@ -376,7 +405,13 @@ class GraphBuilder {
   ggml_tensor* nan_where_rows_hold_nan(ggml_tensor* rows, ggml_tensor* values);
   void lower_split(const Node& node, const std::string& key);
   void lower_topk(const Node& node);
+  ggml_tensor* softmax_rows(ValueId id) const;
   void set_as_output_type(ValueId id, TensorRef result);
+  void lower_where(const Node& node);
+  ggml_tensor* broadcast_f32(
+      const TensorRef& ref,
+      const std::vector<int64_t>& sizes);
+  void lower_full(const Node& node, const std::vector<int64_t>& sizes);
   ggml_tensor* last_dim_gather(ggml_tensor* table, ggml_tensor* indices);
   void lower_slice(const Node& node, bool copy);
   void lower_select(const Node& node, bool copy);
@@ -389,8 +424,16 @@ class GraphBuilder {
   void lower_update_cache(const Node& node);
   TensorRef active_cache(const TensorRef& cache, int64_t length);
   TensorRef causal_mask(int64_t tokens, int64_t keys, int64_t start);
+  // Attention of q [D, T, H, B] over k, v [D, keys, Hkv, B] under an
+  // additive mask, as [Dv, H, T, B].
+  ggml_tensor* attend(
+      ggml_tensor* q,
+      ggml_tensor* k,
+      ggml_tensor* v,
+      ggml_tensor* mask,
+      float scale);
   void lower_custom_sdpa(const Node& node);
-  enum class Comparison { Le, Lt, Ne };
+  enum class Comparison { Le, Lt, Ge, Ne };
   void lower_compare(const Node& node, Comparison comparison);
   void lower_arange(const Node& node);
   DynamicQuant dynamic_quant_arg(
@@ -408,6 +451,7 @@ class GraphBuilder {
   ggml_tensor*
   attention_mask(ValueId id, int64_t tokens, int64_t start, int64_t keys);
   void lower_sdpa(const Node& node);
+  ggml_tensor* attention_kv(ggml_tensor* kv) const;
   void lower_update_and_attend(const Node& node);
   void lower_sym_size(const Node& node);
   int64_t symbolic_operand(const Argument& arg) const;
@@ -424,6 +468,8 @@ class GraphBuilder {
   std::unordered_map<ValueId, int64_t> key_extents_;
   // SDPA masks under which every query masks the keys before a start.
   std::unordered_map<ValueId, int64_t> key_starts_;
+  // One-element product operands the host computed to be 1 for this call.
+  std::unordered_map<ValueId, int64_t> host_flags_;
   size_t graph_size_;
   // The primary backend is a GPU.
   bool gpu_;
@@ -433,6 +479,9 @@ class GraphBuilder {
   bool exact_gelu_;
   // Matrix multiplies with an F16 operand request F32 accumulation.
   bool f32_accumulation_;
+  bool flash_attention_;
+  // GgmlEngineOptions::f32_attention_kv_for_testing.
+  bool f32_attention_kv_;
   const OffGraphCacheBinding* offgraph_cache_;
   std::vector<RuntimeValue> values_;
   std::map<std::pair<ValueId, int64_t>, ggml_tensor*> attention_masks_;

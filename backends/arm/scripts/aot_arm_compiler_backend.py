@@ -56,6 +56,7 @@ from executorch.exir import (
     ExecutorchBackendConfig,
     to_edge_transform_and_lower,
 )
+from executorch.exir.passes import MemoryPlanningPass
 
 from executorch.extension.export_util.utils import save_pte_program
 from tabulate import tabulate  # type: ignore[import-untyped]
@@ -966,7 +967,14 @@ def export(args: argparse.Namespace) -> None:  # noqa: C901
     logger.info("Lowering Model to ExecuTorch...")
     try:
         exec_prog = edge.to_executorch(
-            config=ExecutorchBackendConfig(extract_delegate_segments=False)
+            config=ExecutorchBackendConfig(
+                extract_delegate_segments=False,
+                # BundleIO already holds the inputs; sharing them saves a duplicate
+                # method-arena allocation and input copy.
+                memory_planning_pass=MemoryPlanningPass(
+                    alloc_graph_input=not args.bundleio
+                ),
+            )
         )
     except RuntimeError as e:
         if "Missing out variants" in str(e.args[0]):
