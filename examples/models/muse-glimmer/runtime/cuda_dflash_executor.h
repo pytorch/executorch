@@ -9,6 +9,8 @@
 
 #include <executorch/backends/cuda/batching/cuda_executor.h>
 #include <executorch/examples/models/muse-glimmer/runtime/backend_factory.h>
+#include <executorch/examples/models/muse-glimmer/runtime/dflash2_pairtree.h>
+#include <executorch/examples/models/muse-glimmer/runtime/dflash_mode.h>
 
 #include <array>
 #include <unordered_map>
@@ -175,6 +177,15 @@ struct CudaDFlashStats {
   std::uint64_t rejected = 0; // cycles ended by a rejection, not tokens
   std::uint64_t bonuses = 0;
   std::uint64_t failed_batches = 0;
+  // PairTree DFlash2: per-owner cycles verified as a tree, and cycles that ran
+  // Serial DFlash2 instead: sampled sessions, and every session of a round in
+  // which the tree builder refused one session's candidate table. For a tree,
+  // `proposed` counts its nodes and a bonus is an accepted path that ends at
+  // a leaf.
+  std::uint64_t tree_cycles = 0;
+  std::uint64_t tree_fallback_cycles = 0;
+  // The PairTree DFlash2 budget chosen at startup; 0 = Serial DFlash2.
+  std::uint64_t tree_budget = 0;
 };
 
 // Image and text prompts feed target hidden states into the same draft cache.
@@ -182,10 +193,16 @@ struct CudaDFlashStats {
 // DFlash2 uses one dynamic draft method for every proposal count, including
 // the full block minus its anchor. The worker samples that prefix on device.
 // Both use greedy proposals and the session's target sampling policy.
+// PairTree DFlash2 (resolve_dflash_mode) verifies greedy sessions' DFlash2
+// candidates as one bounded tree per session instead of a single chain, in
+// one target forward, drafting them with kDFlash2PairTreeMethod; sampled
+// sessions keep Serial DFlash2. Serial DFlash2 never loads that method.
 class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
  public:
+  // `note` as in create_muse_glimmer_backend.
   static runtime::Result<MuseGlimmerBackend> create(
-      const MuseGlimmerBackendConfig& config);
+      const MuseGlimmerBackendConfig& config,
+      std::string* note = nullptr);
   MuseGlimmerCudaDFlashExecutor(const MuseGlimmerCudaDFlashExecutor&) = delete;
   MuseGlimmerCudaDFlashExecutor& operator=(
       const MuseGlimmerCudaDFlashExecutor&) = delete;
@@ -259,15 +276,38 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
       const;
   bool drain(batching::SessionId owner);
   enum class DraftStatus { Ok, NonFiniteScore, Failed };
+  // A PairTree DFlash2 round: the node budget per owner in, a tree per owner
+  // out. No trees means the round fell back to Serial DFlash2 proposals.
+  struct TreeRound {
+    std::vector<int> budgets;
+    std::vector<std::vector<pairtree::Node>> trees;
+  };
   DraftStatus draft(
       const std::vector<batching::SessionId>& owners,
       const std::vector<batching::Token>& anchors,
       int context_limit,
-      std::vector<std::vector<batching::Token>>* proposals);
+      std::vector<std::vector<batching::Token>>* proposals,
+      TreeRound* tree = nullptr);
   DraftStatus speculate(
       const batching::BatchInput& batch,
       batching::BatchOutput& out,
       bool pending_decode);
+  // Drafts and verifies the batch's greedy sessions as PairTree rounds when
+  // `trees` is set; otherwise its other sessions, or every session without a
+  // tree budget, as Serial DFlash2 rounds.
+  DraftStatus speculate_rounds(
+      const batching::BatchInput& batch,
+      batching::BatchOutput& out,
+      bool pending_decode,
+      bool trees);
+  // Verifies one tree per owner in a single target forward and commits each
+  // owner's longest accepted path plus the target's next token.
+  DraftStatus verify_tree(
+      const std::vector<batching::SessionId>& owners,
+      const std::vector<batching::Token>& anchors,
+      const std::vector<std::size_t>& indices,
+      const std::vector<std::vector<pairtree::Node>>& trees,
+      batching::BatchOutput& out);
   bool fail_batch(
       const batching::BatchInput& batch,
       batching::BatchOutput& out,
@@ -283,6 +323,14 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
       max_context_, hidden_width_, selector_top_k_;
   batching::Token mask_;
   std::size_t row_bytes_;
+  // PairTree DFlash2: the per-owner node budget (0 = Serial DFlash2), the
+  // verify rows one forward takes, the owners one round may hold and the rows
+  // one sample_argmax call takes.
+  int tree_budget_ = 0;
+  int tree_rows_ = 0;
+  int tree_owners_ = 0;
+  std::size_t argmax_rows_ = 0;
+  bool logged_sampled_fallback_ = false;
   batching::SessionId next_session_ = 1;
   std::unordered_map<batching::SessionId, State> sessions_;
   // Null for a text-only program.
