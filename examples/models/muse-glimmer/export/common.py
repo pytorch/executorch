@@ -9,7 +9,6 @@
 import json
 import math
 import os
-import warnings
 
 import torch
 import torch.nn as nn
@@ -23,39 +22,6 @@ ACTIVATION_DTYPES: dict[str, torch.dtype] = {
 }
 
 
-DEFAULT_MAX_SEQ_LEN = 131072
-
-
-def graph_owned_max_seq_len(
-    requested: int | None, *, torchao_checkpoint: bool
-) -> int | None:
-    """Use the checkpoint's native context for TorchAO and 131072 for other formats."""
-    if requested is None and not torchao_checkpoint:
-        return DEFAULT_MAX_SEQ_LEN
-    return requested
-
-
-def graph_owned_prefill_chunk(
-    requested: int, config, *, draft_window: int | None = None
-) -> int:
-    """Bound a write by the target context and every graph-owned sliding ring."""
-    windows = [config.layer_window_size(i) for i in range(config.n_layers)]
-    bounds = {"target context": config.max_seq_len}
-    active_windows = [w for w in windows if w > 0]
-    if active_windows:
-        bounds["target sliding window"] = min(active_windows)
-    if draft_window:
-        bounds["draft sliding window"] = draft_window
-    limiting = min(bounds, key=bounds.get)
-    if requested > bounds[limiting]:
-        warnings.warn(
-            f"Reducing graph-owned prefill from {requested} to {bounds[limiting]} "
-            f"to fit the {limiting}.",
-            stacklevel=2,
-        )
-    return min(requested, bounds[limiting])
-
-
 def has_torchao_8da4w_weights(model: nn.Module) -> bool:
     if not isinstance(model, nn.Module):
         return False
@@ -66,8 +32,12 @@ def has_torchao_8da4w_weights(model: nn.Module) -> bool:
     )
 
 
-def validate_torchao_export(backend: str, activation_dtype: torch.dtype) -> None:
-    """Check the compute dtype and backend for the packed 8da4w export graph."""
+def validate_torchao_export(
+    backend: str, activation_dtype: torch.dtype, *, use_offgraph_kv_cache: bool
+) -> None:
+    """Check the supported serving configuration for packed 8da4w export."""
+    if not use_offgraph_kv_cache:
+        raise ValueError("TorchAO 8da4w export requires --use-offgraph-kv-cache")
     if activation_dtype != torch.bfloat16:
         raise ValueError("TorchAO 8da4w export requires bfloat16 activations")
     if backend != "mlx":
@@ -87,18 +57,17 @@ def transform_torchao_model_for_mlx(model) -> None:
     replace_8da4w_weights(model, packed_linear=fractional_int4_linear)
 
 
-def activation_dtype_for_cli(parser, backend, requested, *, torchao_flag=None):
+def activation_dtype_for_cli(parser, args, *, torchao_flag=None):
+    default = "bfloat16" if torchao_flag or args.backend != "mlx" else "float16"
+    dtype = ACTIVATION_DTYPES[args.activation_dtype or default]
     if torchao_flag:
-        if requested not in (None, "bfloat16"):
-            parser.error(f"{torchao_flag} requires bfloat16 activations")
         try:
-            validate_torchao_export(backend, torch.bfloat16)
-        except NotImplementedError as error:
-            parser.error(str(error))
-        return torch.bfloat16
-    if requested is None:
-        return torch.float16 if backend == "mlx" else torch.bfloat16
-    return ACTIVATION_DTYPES[requested]
+            validate_torchao_export(
+                args.backend, dtype, use_offgraph_kv_cache=args.use_offgraph_kv_cache
+            )
+        except (ValueError, NotImplementedError) as error:
+            parser.error(f"{torchao_flag}: {error}")
+    return dtype
 
 
 class BoundMethodForward:

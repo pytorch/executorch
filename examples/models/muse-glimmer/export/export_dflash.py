@@ -213,7 +213,6 @@ def _load_target(
     if use_offgraph_kv_cache:
         options.update(max_seq_len=None, defer_runtime_buffers=True)
     if target_torchao is not None:
-        common.validate_torchao_export(backend, activation_dtype)
         return load_torchao_model(target_torchao, **options)
     if target_mlx is not None:
         return load_mlx_model(target_mlx, backend=backend, **options)
@@ -226,7 +225,7 @@ def export_dflash(
     target_mlx: str | None = None,
     draft_gguf: str | None = None,
     draft_mlx: str | None = None,
-    max_seq_len: int | None = None,
+    max_seq_len: int = 131072,
     activation_dtype: torch.dtype = torch.bfloat16,
     backend: str = "mlx",
     mmproj: str | None = None,
@@ -245,16 +244,16 @@ def export_dflash(
     """Export DFlash target + draft to one CUDA or MLX .pte.
 
     Choose a GGUF, MLX-affine, or TorchAO target, and a GGUF or MLX-affine
-    draft. TorchAO targets use BF16 activations and default to the checkpoint's
-    context length. They currently require ``backend="mlx"``. Supplying ``mmproj`` adds
-    the ordinary target vision encoder.
+    draft. TorchAO targets require MLX, BF16 activations and an off-graph KV cache.
+    Supplying ``mmproj`` adds the ordinary target vision encoder.
     """
     validate_dflash_export_options(backend, use_offgraph_kv_cache)
     if (draft_gguf is None) == (draft_mlx is None):
         raise ValueError("Choose exactly one draft checkpoint")
-    max_seq_len = common.graph_owned_max_seq_len(
-        max_seq_len, torchao_checkpoint=target_torchao is not None
-    )
+    if target_torchao is not None:
+        common.validate_torchao_export(
+            backend, activation_dtype, use_offgraph_kv_cache=use_offgraph_kv_cache
+        )
 
     import executorch.extension.llm.export.gguf  # noqa: F401
     import executorch.extension.llm.export.int4  # noqa: F401
@@ -287,7 +286,7 @@ def export_dflash(
 
     # All transformed target entry points cast through this shared contract.
     target_model.activation_dtype = activation_dtype
-    if use_offgraph_kv_cache or target_torchao is not None:
+    if use_offgraph_kv_cache:
         max_seq_len = target_config.max_seq_len
 
     # -- Load draft model --
@@ -642,20 +641,9 @@ def _export_dflash_mlx(
     from executorch.exir.passes.propagate_device_pass import PropagateDeviceConfig
     from torch.export import Dim, export
 
-    max_prefill = min(512, target_config.max_seq_len)
-    if not use_offgraph_kv_cache:
-        draft_window = (
-            draft_config.sliding_window
-            if any(draft_config.sliding_window_pattern or ())
-            else 0
-        )
-        max_prefill = common.graph_owned_prefill_chunk(
-            max_prefill, target_config, draft_window=draft_window
-        )
-
-    # Verification embeds and runs one complete draft block in a target call.
+    max_prefill = min(512, target_config.max_seq_len) if use_offgraph_kv_cache else 512
     exported_block_size = draft_config.block_size
-    if not 2 <= exported_block_size <= max_prefill:
+    if use_offgraph_kv_cache and not 2 <= exported_block_size <= max_prefill:
         raise ValueError(
             f"DFlash block must fit the target forward bound: block_size={exported_block_size}, "
             f"expected 2 <= block_size <= {max_prefill}"
@@ -663,7 +651,9 @@ def _export_dflash_mlx(
 
     torchao_target = common.has_torchao_8da4w_weights(target_model)
     if torchao_target:
-        common.validate_torchao_export("mlx", activation_dtype)
+        common.validate_torchao_export(
+            "mlx", activation_dtype, use_offgraph_kv_cache=use_offgraph_kv_cache
+        )
         common.transform_torchao_model_for_mlx(target_model)
 
     print("Applying target MLX source transforms (with hidden tapping)...")
@@ -700,11 +690,8 @@ def _export_dflash_mlx(
         combined.to(activation_dtype)
 
     # -- Export the target contract --
-    def prefill_dim(name):
-        return Dim(name, min=1, max=max_prefill)
-
-    target_seq_dim = prefill_dim("target_seq_len")
-    target_tokens = torch.arange(2, dtype=torch.long).unsqueeze(0)
+    target_seq_dim = Dim("target_seq_len", min=1, max=max_prefill)
+    target_tokens = torch.tensor([[0, 1]], dtype=torch.long)
     target_input_pos = torch.arange(target_tokens.size(1), dtype=torch.long)
 
     print("=" * 60)
@@ -725,11 +712,15 @@ def _export_dflash_mlx(
             )
             + ((target_input_pos.clone(),) if use_offgraph_kv_cache else ()),
             dynamic_shapes=({1: target_seq_dim}, {0: target_seq_dim})
-            + (({0: prefill_dim("selected_rows")},) if use_offgraph_kv_cache else ()),
+            + (
+                ({0: Dim("selected_rows", min=1, max=max_prefill)},)
+                if use_offgraph_kv_cache
+                else ()
+            ),
             strict=True,
         )
 
-    embed_seq_dim = prefill_dim("embed_seq_len")
+    embed_seq_dim = Dim("embed_seq_len", min=1, max=max_prefill)
     print("=" * 60)
     print("Exporting embed_text...")
     print("=" * 60)
@@ -760,10 +751,11 @@ def _export_dflash_mlx(
     # the trained block and varies the proposal prefix after the draft layers.
     block_dim = (
         Dim.STATIC
-        if draft_config.selector_top_k or exported_block_size == 2
+        if draft_config.selector_top_k
+        or (use_offgraph_kv_cache and exported_block_size == 2)
         else Dim("block_len", min=2, max=exported_block_size)
     )
-    new_ctx_dim = prefill_dim("new_ctx_len")
+    new_ctx_dim = Dim("new_ctx_len", min=1, max=max_prefill)
 
     # input_pos for draft: [ctx_start_pos] — cache write offset
     draft_input_pos = torch.tensor([0], dtype=torch.long)
@@ -820,13 +812,12 @@ def _export_dflash_mlx(
     print("=" * 60)
     print("Lowering to ExecuTorch with MLX backend...")
     print("=" * 60)
-    target_forward = (
-        "forward_from_embeddings"
-        if use_offgraph_kv_cache
-        else "target_forward_from_embeddings"
-    )
     methods = {
-        target_forward: target_from_embeddings_ep,
+        (
+            "forward_from_embeddings"
+            if use_offgraph_kv_cache
+            else "target_forward_from_embeddings"
+        ): target_from_embeddings_ep,
         "embed_text": embed_text_ep,
         "draft_forward": draft_ep,
     }
@@ -1242,7 +1233,8 @@ def main() -> None:
     target_src.add_argument(
         "--target-torchao",
         metavar="DIR",
-        help="Target directory containing the 8da4w model.pt and params.json written by _quantize_ptq.py.",
+        help="8da4w target directory written by _quantize_ptq.py (model.pt and params.json). "
+        "Requires --backend mlx and --use-offgraph-kv-cache.",
     )
     draft_src = parser.add_mutually_exclusive_group(required=True)
     draft_src.add_argument(
@@ -1270,8 +1262,8 @@ def main() -> None:
     parser.add_argument(
         "--max-seq-len",
         type=int,
-        default=None,
-        help="Target KV cache size (TorchAO: checkpoint context; otherwise 131072).",
+        default=131072,
+        help="KV cache size for target model.",
     )
     parser.add_argument(
         "--mmproj",
@@ -1312,8 +1304,7 @@ def main() -> None:
         parser.error(str(error))
     activation_dtype = common.activation_dtype_for_cli(
         parser,
-        args.backend,
-        args.activation_dtype,
+        args,
         torchao_flag="--target-torchao" if args.target_torchao else None,
     )
     if args.backend == "cuda" and not torch.cuda.is_available():
