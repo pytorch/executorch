@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import torch
+from executorch.backends.transforms.utils import would_reuse_output_node
 from executorch.backends.xnnpack._passes.channels_last_tagged_reshape_pass import (
     ChannelsLastTaggedReshapePass,
 )
@@ -13,6 +14,11 @@ from executorch.backends.xnnpack.utils.quant_utils import is_dequant, is_quant
 from executorch.backends.xnnpack.utils.utils import is_dtype_cast
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import PassResult
+
+
+def _same_layout(left: torch.fx.Node, right: torch.fx.Node) -> bool:
+    is_nhwc = ChannelsLastTaggedReshapePass.is_nhwc_node
+    return is_nhwc(left) == is_nhwc(right)
 
 
 class RemoveRedundantCopyPass(XNNPACKPass):
@@ -31,41 +37,28 @@ class RemoveRedundantCopyPass(XNNPACKPass):
         if is_dtype_cast(node):
             return False
 
-        # Check if input is a to_copy with opposite memory format
-        if (
+        if _same_layout(input_node, node):
+            replacement = input_node
+        elif (
             input_node.target == exir_ops.edge.aten._to_copy.default
             and not is_dtype_cast(input_node)
-            and ChannelsLastTaggedReshapePass.is_nchw_node(input_node)
-            != ChannelsLastTaggedReshapePass.is_nchw_node(node)
             and len(input_node.users) == 1
-        ):  # Ensure the first copy has no other users
-
-            # Get the original input (before the first to_copy)
-            original_input = input_node.args[0]
-
-            # Replace all users of the second to_copy with the original input
-            for user in node.users.copy():
-                user.replace_input_with(node, original_input)
-
-            # Remove both to_copy nodes
-            self._safe_remove_node(node, graph)
-            self._safe_remove_node(input_node, graph)
-
-            return True
-        elif (
-            ChannelsLastTaggedReshapePass.is_nhwc_node(input_node)
-            and ChannelsLastTaggedReshapePass.is_nhwc_node(node)
-        ) or (
-            ChannelsLastTaggedReshapePass.is_nchw_node(input_node)
-            and ChannelsLastTaggedReshapePass.is_nchw_node(node)
         ):
-            # Replace all users of the second to_copy with the original input
-            for user in node.users.copy():
-                user.replace_input_with(node, input_node)
-            self._safe_remove_node(node, graph)
-            return True
+            replacement = input_node.args[0]
+        else:
+            return False
 
-        return False
+        if would_reuse_output_node(node, replacement):
+            # The layout already matches, but the delegate needs a distinct output.
+            node.target = exir_ops.edge.aten.clone.default
+            node.args = (replacement,)
+            node.kwargs = {}
+        else:
+            node.replace_all_uses_with(replacement)
+            graph.erase_node(node)
+        if replacement is not input_node:
+            self._safe_remove_node(input_node, graph)
+        return True
 
     def _try_remove_quantized_redundant_to_copy(self, node, graph):
         """
@@ -83,11 +76,7 @@ class RemoveRedundantCopyPass(XNNPACKPass):
 
         # Check if this to_copy is preceded by a dequantize node
         dq_node = node.args[0]
-        if not is_dequant(dq_node):
-            return False
-
-        # Get the input to the dequantize node
-        if len(dq_node.all_input_nodes) != 1:
+        if not is_dequant(dq_node) or len(dq_node.all_input_nodes) != 1:
             return False
 
         prev_q_node = dq_node.args[0]
@@ -101,8 +90,7 @@ class RemoveRedundantCopyPass(XNNPACKPass):
         if (
             prev_to_copy.target == exir_ops.edge.aten._to_copy.default
             and not is_dtype_cast(prev_to_copy)
-            and ChannelsLastTaggedReshapePass.is_nchw_node(prev_to_copy)
-            != ChannelsLastTaggedReshapePass.is_nchw_node(node)
+            and not _same_layout(prev_to_copy, node)
             and len(prev_to_copy.users) == 1
         ):  # Ensure the first copy has no other users
             prev_dq_node = prev_to_copy.args[0]
@@ -111,10 +99,11 @@ class RemoveRedundantCopyPass(XNNPACKPass):
 
             # Get the original input (before the first to_copy)
             original_input = prev_dq_node.args[0]
+            if would_reuse_output_node(q_node, original_input):
+                return False
 
             # Replace all users of the second to_copy with the original input
-            for user in q_node.users.copy():
-                user.replace_input_with(q_node, original_input)
+            q_node.replace_all_uses_with(original_input)
 
             # Remove nodes safely (only if they have no other users)
             self._safe_remove_node(q_node, graph)
@@ -123,20 +112,18 @@ class RemoveRedundantCopyPass(XNNPACKPass):
             self._safe_remove_node(prev_q_node, graph)
             self._safe_remove_node(prev_to_copy, graph)
             self._safe_remove_node(prev_dq_node, graph)
-        elif (
-            ChannelsLastTaggedReshapePass.is_nhwc_node(prev_to_copy)
-            and ChannelsLastTaggedReshapePass.is_nhwc_node(node)
-        ) or (
-            ChannelsLastTaggedReshapePass.is_nchw_node(prev_to_copy)
-            and ChannelsLastTaggedReshapePass.is_nchw_node(node)
-        ):
+        elif _same_layout(prev_to_copy, node):
             # Remove node and the q/dq around it only
             # Get the original quantized tensor (input to dq_node)
             original_q_tensor = dq_node.args[0]
+            if would_reuse_output_node(q_node, original_q_tensor):
+                # Keep the q/dq parameters on the copy that writes the output.
+                node.target = exir_ops.edge.aten.clone.default
+                node.kwargs = {}
+                return True
 
             # Replace all users of q_node with the original quantized tensor
-            for user in q_node.users.copy():
-                user.replace_input_with(q_node, original_q_tensor)
+            q_node.replace_all_uses_with(original_q_tensor)
 
             self._safe_remove_node(q_node, graph)
             self._safe_remove_node(node, graph)

@@ -80,12 +80,14 @@ class TestClone(unittest.TestCase):
             .check_count({"torch.ops.higher_order.executorch_call_delegate": 1})
             .check_not(
                 [
-                    "executorch_exir_dialects_edge__ops_dim_order_ops__clone_dim_order_default"
+                    "executorch_exir_dialects_edge__ops_aten_mul_Tensor",
+                    "executorch_exir_dialects_edge__ops_aten_permute_copy_default",
+                    "executorch_exir_dialects_edge__ops_dim_order_ops__clone_dim_order_default",
                 ]
             )
             .to_executorch()
             .serialize()
-            .run_method_and_compare_outputs(inputs=inputs, atol=0, rtol=0)
+            .run_method_and_compare_outputs(atol=0, rtol=0)
         )
 
     def test_fp32_clone_default_partitions_with_skip_dim_order(self):

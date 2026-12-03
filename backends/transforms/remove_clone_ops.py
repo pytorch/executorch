@@ -10,6 +10,7 @@ from typing import Set
 
 import torch
 from executorch.backends.transforms.permute_pass_utils import get_arg
+from executorch.backends.transforms.utils import would_reuse_output_node
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 from executorch.exir.passes import dead_code_elimination_pass
@@ -34,10 +35,11 @@ class RemoveCloneOpsTransform(ExportPass):
     If its input does not already have that layout, it is an error: deleting it
     would change the layout callers expect for that output.
 
-    With preserve_input_output_copies=True, an output clone is kept when its
-    input is a graph input or another graph output. This lets XNNPACK assign
-    distinct nodes to those external values. Quantize/dequantize pair removal
-    is controlled separately by eliminate_quant_dequant_pairs.
+    With preserve_input_output_copies=True, keep an output clone if folding it
+    would make that output reuse a graph input or another output node. This
+    check sees the outputs created by earlier folds. With
+    eliminate_quant_dequant_pairs=True, removing a dequantize/quantize pair
+    can still make an output reuse one of those nodes.
     """
 
     clone_ops: Set[torch._ops.OpOverload] = {
@@ -101,13 +103,8 @@ class RemoveCloneOpsTransform(ExportPass):
                 continue
 
             input_node = n.args[0]
-            # Keep an output clone if folding it would reuse an input or another output.
-            if (
-                self._preserve_input_output_copies
-                and self._produces_output(n)
-                and (
-                    input_node.op == "placeholder" or self._produces_output(input_node)
-                )
+            if self._preserve_input_output_copies and would_reuse_output_node(
+                n, input_node
             ):
                 continue
 
