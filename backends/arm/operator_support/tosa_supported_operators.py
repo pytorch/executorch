@@ -1207,12 +1207,14 @@ class CheckProperQuantization(OperatorSupportBase):
         elif FuseQuantizedActivationPass._is_fuseable_input(node):
             users = node.users
             output_quantized = all(
-                FuseQuantizedActivationPass._is_fuseable_quantized_activation(user)
+                FuseQuantizedActivationPass._is_quantized_activation(user)
                 for user in users
             )
-        elif FuseQuantizedActivationPass._is_fuseable_quantized_activation(node):
+        elif FuseQuantizedActivationPass._is_quantized_activation(node):
             input_node = node.all_input_nodes[0]
-            input_quantized = FuseQuantizedActivationPass._is_fuseable_input(input_node)
+            input_quantized = FuseQuantizedActivationPass._is_fuseable_input(
+                input_node
+            ) and FuseQuantizedActivationPass._has_quantized_producer(input_node)
 
         if any(
             isinstance(input_node.meta["val"], torch.SymInt)

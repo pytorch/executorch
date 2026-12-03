@@ -6,16 +6,22 @@
 
 import copy
 from collections import Counter
-from typing import Tuple
+from typing import Callable, Tuple
 
+import pytest
 import torch
 from executorch.backends.arm._passes.fuse_quantized_activation_pass import (
     FuseQuantizedActivationPass,
 )
-from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
+from executorch.backends.arm.test import common
+from executorch.backends.arm.test.tester.test_pipeline import (
+    PassPipeline,
+    TosaPipelineINT,
+)
 from executorch.exir.dialects._ops import ops as exir_ops
 
 input_t = Tuple[torch.Tensor]
+input_t2 = Tuple[torch.Tensor, torch.Tensor]
 
 
 class ConvRelu(torch.nn.Module):
@@ -31,6 +37,51 @@ class ConvRelu(torch.nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.relu(self.conv(x))
+
+
+class ConvReluCat(torch.nn.Module):
+    """The ReLU output shares its qparams with negative values in the
+    concatenation, so its zero point is above qmin.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.conv = torch.nn.Conv2d(4, 4, 1)
+
+    def get_inputs(self) -> input_t2:
+        return (torch.randn(1, 4, 8, 13), torch.randn(1, 4, 8, 13))
+
+    def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        return torch.cat([y, torch.relu(self.conv(x))])
+
+
+class LinearReluCat(torch.nn.Module):
+    """Linear + ReLU sharing qparams with negative concat inputs."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.linear = torch.nn.Linear(8, 8)
+
+    def get_inputs(self) -> input_t2:
+        return (torch.randn(2, 8), torch.randn(2, 8))
+
+    def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        return torch.cat([y, torch.relu(self.linear(x))])
+
+
+class ConvHardtanhCat(torch.nn.Module):
+    """Conv2d + non-saturating Hardtanh sharing qparams with concat inputs."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.conv = torch.nn.Conv2d(4, 4, 1)
+        self.hardtanh = torch.nn.Hardtanh(0.0, 0.25)
+
+    def get_inputs(self) -> input_t2:
+        return (torch.randn(1, 4, 8, 13), torch.randn(1, 4, 8, 13))
+
+    def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        return torch.cat([y, self.hardtanh(self.conv(x))])
 
 
 def _activation_and_quant(
@@ -139,24 +190,95 @@ def test_fuse_relu_after_conv_quantized() -> None:
     pipeline.run()
 
 
-def test_relu_fusion_rewrites_qmin_to_zero_point() -> None:
-    activation, quant = _activation_and_quant(
+def test_relu_with_zero_point_at_qmin_is_fuseable() -> None:
+    activation, _ = _activation_and_quant(
+        exir_ops.edge.aten.relu.default,
+        (),
+        zp=-128,
+    )
+
+    assert FuseQuantizedActivationPass._is_fuseable_quantized_activation(activation)
+
+
+def test_relu_with_zero_point_above_qmin_is_not_fuseable() -> None:
+    activation, _ = _activation_and_quant(
         exir_ops.edge.aten.relu.default,
         (),
     )
 
-    assert FuseQuantizedActivationPass._is_fuseable_quantized_activation(activation)
-    FuseQuantizedActivationPass._set_quant_qmin_to_zp(quant)
+    assert FuseQuantizedActivationPass._is_quantized_activation(activation)
+    assert not FuseQuantizedActivationPass._is_fuseable_quantized_activation(activation)
 
-    assert quant.args[3] == 0
-    assert quant.args[4] == 127
+
+@pytest.mark.parametrize(
+    ("zp", "qmin", "qmax", "dtype"),
+    (
+        (-3, -128, 127, torch.int8),
+        (0, -32768, 32767, torch.int16),
+    ),
+)
+def test_unfused_quantized_activation_inserts_producer_qdq(
+    zp: int, qmin: int, qmax: int, dtype: torch.dtype
+) -> None:
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["val"] = torch.empty((2, 4), dtype=dtype)
+    weight = graph.placeholder("weight")
+    weight.meta["val"] = torch.empty((4, 4), dtype=torch.int8)
+    x_dq = graph.call_function(
+        exir_ops.edge.quantized_decomposed.dequantize_per_tensor.default,
+        (x, 0.1, 0, qmin, qmax, dtype),
+    )
+    x_dq.meta["val"] = torch.empty((2, 4))
+    w_dq = graph.call_function(
+        exir_ops.edge.quantized_decomposed.dequantize_per_tensor.default,
+        (weight, 0.1, 0, -128, 127, torch.int8),
+    )
+    w_dq.meta["val"] = torch.empty((4, 4))
+    linear = graph.call_function(exir_ops.edge.aten.linear.default, (x_dq, w_dq))
+    linear.meta["val"] = torch.empty((2, 4))
+    relu = graph.call_function(exir_ops.edge.aten.relu.default, (linear,))
+    relu.meta["val"] = torch.empty((2, 4))
+    quant = graph.call_function(
+        exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
+        (relu, 0.1, zp, qmin, qmax, dtype),
+    )
+    quant.meta["val"] = torch.empty((2, 4), dtype=dtype)
+    graph.output(quant)
+    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+    original = copy.deepcopy(gm)
+    result = FuseQuantizedActivationPass().call(gm)
+    assert result.modified
+
+    call_nodes = [
+        node for node in result.graph_module.graph.nodes if node.op == "call_function"
+    ]
+    counts = Counter(node.target for node in call_nodes)
+    assert counts[exir_ops.edge.aten.relu.default] == 1
+    assert counts[exir_ops.edge.quantized_decomposed.quantize_per_tensor.default] == 2
+    assert counts[exir_ops.edge.quantized_decomposed.dequantize_per_tensor.default] == 3
+    linear_after = next(
+        node for node in call_nodes if node.target == exir_ops.edge.aten.linear.default
+    )
+    for node in call_nodes:
+        if node is not linear_after:
+            assert node.meta is not linear_after.meta
+
+    inputs = (
+        torch.tensor([[-50, -1, 0, 1], [12, 120, -128, 127]], dtype=dtype),
+        torch.eye(4, dtype=torch.int8) * 10,
+    )
+    with torch.no_grad():
+        torch.testing.assert_close(result.graph_module(*inputs), original(*inputs))
+    assert not FuseQuantizedActivationPass().call(result.graph_module).modified
 
 
 def test_relu_fusion_preserves_quantized_values() -> None:
     graph_module = _activation_quant_graph(
         exir_ops.edge.aten.relu.default,
         (),
-        zp=-3,
+        zp=-128,
     )
 
     _assert_fusion_preserves_output(graph_module)
@@ -166,45 +288,107 @@ def test_relu_fusion_preserves_quantized_values() -> None:
     assert counts[exir_ops.edge.aten.relu.default] == 0
 
 
+def test_conv_relu_fused_tosa_INT() -> None:
+    module = ConvRelu()
+    pipeline = TosaPipelineINT[input_t](
+        module,
+        module.get_inputs(),
+        [],
+        [
+            "executorch_exir_dialects_edge__ops_aten_convolution_default",
+            "executorch_exir_dialects_edge__ops_aten_relu_default",
+            "executorch_exir_dialects_edge__ops_aten_clamp_default",
+        ],
+        use_to_edge_transform_and_lower=True,
+    )
+    pipeline.count_tosa_ops({"CONV2D": 1, "CLAMP": 0})
+    pipeline.run()
+
+
+def test_conv_relu_a16w8_tosa_INT() -> None:
+    module = ConvRelu()
+    pipeline = TosaPipelineINT[input_t](
+        module,
+        module.get_inputs(),
+        [],
+        [
+            "executorch_exir_dialects_edge__ops_aten_convolution_default",
+            "executorch_exir_dialects_edge__ops_aten_relu_default",
+            "executorch_exir_dialects_edge__ops_aten_clamp_default",
+        ],
+        tosa_extensions=["int16"],
+        use_to_edge_transform_and_lower=True,
+    )
+    pipeline.count_tosa_ops({"CONV2D": 1, "CLAMP": 1})
+    pipeline.run()
+
+
+unfused_model_test_data: dict[str, Callable[[], Tuple[torch.nn.Module, input_t2]]] = {
+    "conv_relu_cat": lambda: (ConvReluCat(), ConvReluCat().get_inputs()),
+    "linear_relu_cat": lambda: (LinearReluCat(), LinearReluCat().get_inputs()),
+    "conv_hardtanh_cat": lambda: (ConvHardtanhCat(), ConvHardtanhCat().get_inputs()),
+}
+
+
+@common.parametrize("case_fn", unfused_model_test_data)
+def test_relu_with_zero_point_above_qmin_tosa_INT(
+    case_fn: Callable[[], Tuple[torch.nn.Module, input_t2]],
+) -> None:
+    module, inputs = case_fn()
+    pipeline = TosaPipelineINT[input_t2](
+        module,
+        inputs,
+        [],
+        [
+            "executorch_exir_dialects_edge__ops_aten_convolution_default",
+            "executorch_exir_dialects_edge__ops_aten_linear_default",
+            "executorch_exir_dialects_edge__ops_aten_relu_default",
+            "executorch_exir_dialects_edge__ops_aten_hardtanh_default",
+            "executorch_exir_dialects_edge__ops_aten_clamp_default",
+            "executorch_exir_dialects_edge__ops_aten_cat_default",
+        ],
+        use_to_edge_transform_and_lower=True,
+    )
+    pipeline.count_tosa_ops({"CONV2D": 1, "CLAMP": 1, "CONCAT": 1})
+    pipeline.run()
+
+
 def test_relu_with_tensor_qparams_is_not_fuseable() -> None:
-    activation, quant = _activation_and_tensor_qparam_quant(
+    activation, _ = _activation_and_tensor_qparam_quant(
         exir_ops.edge.aten.relu.default,
         (),
     )
 
+    assert not FuseQuantizedActivationPass._is_quantized_activation(activation)
     assert not FuseQuantizedActivationPass._is_fuseable_quantized_activation(activation)
-    assert quant.args[3] == -128
-    assert quant.args[4] == 127
 
 
 def test_hardtanh_with_non_saturating_max_is_not_fuseable() -> None:
-    activation, quant = _activation_and_quant(
+    activation, _ = _activation_and_quant(
         exir_ops.edge.aten.hardtanh.default,
         (0.0, 6.0),
+        zp=-128,
     )
 
+    assert FuseQuantizedActivationPass._is_quantized_activation(activation)
     assert not FuseQuantizedActivationPass._is_fuseable_quantized_activation(activation)
-    assert quant.args[3] == -128
-    assert quant.args[4] == 127
 
 
-def test_hardtanh_with_saturating_max_rewrites_qmin_to_zero_point() -> None:
-    activation, quant = _activation_and_quant(
+def test_hardtanh_with_saturating_max_is_fuseable() -> None:
+    activation, _ = _activation_and_quant(
         exir_ops.edge.aten.hardtanh.default,
-        (0.0, 13.0),
+        (0.0, 26.0),
+        zp=-128,
     )
 
     assert FuseQuantizedActivationPass._is_fuseable_quantized_activation(activation)
-    FuseQuantizedActivationPass._set_quant_qmin_to_zp(quant)
-
-    assert quant.args[3] == 0
-    assert quant.args[4] == 127
 
 
 def test_saturating_hardtanh_fusion_preserves_quantized_values() -> None:
     graph_module = _activation_quant_graph(
         exir_ops.edge.aten.hardtanh.default,
-        (0.0, 13.0),
+        (0.0, 26.0),
+        zp=-128,
     )
 
     _assert_fusion_preserves_output(graph_module)

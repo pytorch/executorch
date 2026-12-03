@@ -16,6 +16,7 @@ from executorch.backends.arm.operator_support.tosa_supported_operators import (
     _can_handle_int64_operands,
     CheckFPComparisonInputs,
     CheckKnownUnsupportedTOSASemantics,
+    CheckProperQuantization,
 )
 from executorch.backends.arm.operator_support.where_support import WhereSupported
 from executorch.backends.arm.tosa import TosaSpecification
@@ -411,3 +412,142 @@ def test_tosa_symbolic_scalar_boundaries(boundary, caplog) -> None:
     assert bool(result.partition_tags) is (boundary == "internal")
     if boundary != "internal":
         assert "Partition has unsupported scalar" in caplog.text
+
+
+@pytest.mark.parametrize(
+    (
+        "producer_target",
+        "producer_quantized",
+        "zp",
+        "activation_target",
+        "activation_args",
+        "quantize_output",
+        "extra_activation_user",
+        "expected_producer",
+        "expected_activation",
+    ),
+    (
+        (
+            exir_ops.edge.aten.convolution.default,
+            True,
+            -128,
+            exir_ops.edge.aten.relu.default,
+            (),
+            True,
+            False,
+            True,
+            True,
+        ),
+        (
+            exir_ops.edge.aten.convolution.default,
+            True,
+            -3,
+            exir_ops.edge.aten.relu.default,
+            (),
+            True,
+            False,
+            True,
+            True,
+        ),
+        (
+            exir_ops.edge.aten.linear.default,
+            True,
+            -3,
+            exir_ops.edge.aten.hardtanh.default,
+            (0.0, 6.0),
+            True,
+            False,
+            True,
+            True,
+        ),
+        (
+            exir_ops.edge.aten.convolution.default,
+            False,
+            -3,
+            exir_ops.edge.aten.relu.default,
+            (),
+            True,
+            False,
+            False,
+            False,
+        ),
+        (
+            exir_ops.edge.aten.linear.default,
+            True,
+            -3,
+            exir_ops.edge.aten.relu.default,
+            (),
+            False,
+            False,
+            False,
+            False,
+        ),
+        (
+            exir_ops.edge.aten.convolution.default,
+            True,
+            -3,
+            exir_ops.edge.aten.relu.default,
+            (),
+            True,
+            True,
+            False,
+            False,
+        ),
+    ),
+)
+def test_check_proper_quantization_conv_activation_pair(
+    producer_target,
+    producer_quantized: bool,
+    zp: int,
+    activation_target,
+    activation_args: tuple,
+    quantize_output: bool,
+    extra_activation_user: bool,
+    expected_producer: bool,
+    expected_activation: bool,
+) -> None:
+    shape = (
+        (2, 4) if producer_target == exir_ops.edge.aten.linear.default else (1, 4, 8, 8)
+    )
+    w_shape = (
+        (4, 4) if producer_target == exir_ops.edge.aten.linear.default else (4, 4, 1, 1)
+    )
+    graph = torch.fx.Graph()
+    if producer_quantized:
+        x_int = _placeholder(graph, "x_int", shape, torch.int8)
+        w_int = _placeholder(graph, "w_int", w_shape, torch.int8)
+        x = graph.call_function(
+            exir_ops.edge.quantized_decomposed.dequantize_per_tensor.default,
+            (x_int, 0.1, 0, -128, 127, torch.int8),
+        )
+        x.meta["val"] = _fake_tensor(shape)
+        w = graph.call_function(
+            exir_ops.edge.quantized_decomposed.dequantize_per_tensor.default,
+            (w_int, 0.1, 0, -128, 127, torch.int8),
+        )
+        w.meta["val"] = _fake_tensor(w_shape)
+    else:
+        x = _placeholder(graph, "x", shape)
+        w = _placeholder(graph, "w", w_shape)
+
+    producer = graph.call_function(producer_target, (x, w))
+    producer.meta["val"] = _fake_tensor(shape)
+    activation = graph.call_function(activation_target, (producer, *activation_args))
+    activation.meta["val"] = _fake_tensor(shape)
+    if quantize_output:
+        quant = graph.call_function(
+            exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
+            (activation, 0.1, zp, -128, 127, torch.int8),
+        )
+        quant.meta["val"] = _fake_tensor(shape, torch.int8)
+    else:
+        neg = graph.call_function(exir_ops.edge.aten.neg.default, (activation,))
+        neg.meta["val"] = _fake_tensor(shape)
+
+    if extra_activation_user:
+        extra = graph.call_function(exir_ops.edge.aten.neg.default, (activation,))
+        extra.meta["val"] = _fake_tensor(shape)
+
+    checker = CheckProperQuantization(WhyNoPartitionReporter())
+    assert checker.is_node_supported({}, producer) is expected_producer
+    assert checker.is_node_supported({}, activation) is expected_activation
