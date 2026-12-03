@@ -236,6 +236,7 @@ class TestVulkanDynamic(unittest.TestCase):
     def test_dynamic_squeeze(self):
         # Every resize must recompute the squeezed output from the traced dims,
         # including negative ones, without changing them for the next resize.
+        # A listed dim that is not 1 when traced (static or dynamic) is kept.
         class Squeeze(torch.nn.Module):
             def __init__(self, dims):
                 super().__init__()
@@ -248,6 +249,8 @@ class TestVulkanDynamic(unittest.TestCase):
             ((-1,), (3, 16, 1), 1),
             ((1, 3), (3, 1, 16, 1), 2),
             ((-3, -1), (3, 1, 16, 1), 2),
+            ((0, 2), (1, 4, 16), 2),
+            ((0, 1), (3, 1, 16), 2),
         )
         for dims, shape, dynamic_dim in cases:
             for storage in (VkStorageType.TEXTURE_3D, VkStorageType.BUFFER):

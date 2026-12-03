@@ -18,19 +18,37 @@
 
 namespace vkcompute {
 
+// The dims squeeze_copy.dims removes, normalized and in descending order.
+// They are fixed when the graph is built, as in export: a listed dim is
+// squeezed only if its built size is 1. A dynamic dim's built size is its upper
+// bound (at least 2), so it is never squeezed, even when it is 1 at runtime.
+std::vector<int64_t> get_squeezed_dims(
+    ComputeGraph& graph,
+    const ValueRef in,
+    const ValueRef dims_ref) {
+  const int64_t in_dim = graph.dim_of(in);
+  const std::vector<int64_t> in_sizes = graph.sizes_of(in);
+  std::vector<int64_t> squeezed_dims;
+  for (int64_t dim : graph.extract_int_or_symint_list(dims_ref)) {
+    if (dim < 0) {
+      dim += in_dim;
+    }
+    if (in_sizes.at(dim) == 1) {
+      squeezed_dims.push_back(dim);
+    }
+  }
+  std::sort(squeezed_dims.rbegin(), squeezed_dims.rend());
+  return squeezed_dims;
+}
+
 void add_squeeze_copy_dims_node(
     ComputeGraph& graph,
     const ValueRef in,
     const ValueRef dims_ref,
     const ValueRef out) {
   const int64_t in_dim = graph.dim_of(in);
-  const std::vector<int64_t> in_sizes = graph.sizes_of(in);
-
-  const std::vector<int64_t> dims = graph.extract_int_or_symint_list(dims_ref);
-  std::vector<int64_t> squeeze_dims;
-  // Filter out the edge case that we don't need to squeeze: the size of the
-  // squeeze dim is larger than 1. For that case, just pass input to output via
-  // clone.
+  // If no listed dim has size 1 there is nothing to squeeze: just pass input to
+  // output via clone.
   //
   // Note that the outermost dim must NOT be excluded here. Routing it to
   // add_clone_node() leaves the output unresized at runtime, because
@@ -39,16 +57,8 @@ void add_squeeze_copy_dims_node(
   // the output then keeps its upper-bound extents while consumers read it at
   // the real size, silently producing wrong values. add_permute_node()'s
   // resize function handles the rank-reducing case explicitly.
-  for (int i = 0; i < dims.size(); ++i) {
-    // adjust negative dims
-    int64_t dim_val = dims.at(i);
-    if (dim_val < 0) {
-      dim_val += in_dim;
-    }
-    if (in_sizes.at(dim_val) == 1) {
-      squeeze_dims.push_back(dim_val);
-    }
-  }
+  const std::vector<int64_t> squeeze_dims =
+      get_squeezed_dims(graph, in, dims_ref);
   if (squeeze_dims.size() == 0) {
     add_clone_node(graph, in, out);
   } else {
@@ -75,37 +85,13 @@ void resize_squeeze_node(
     const std::vector<ValueRef>& extra_args) {
   const ValueRef out = args.at(0).refs.at(0);
   const ValueRef in = args.at(1).refs.at(0);
-  const ValueRef dims_ref = extra_args.at(0);
-
-  const IntListPtr dims = graph->get_int_list(dims_ref);
+  // From get_squeezed_dims(): normalized, descending, chosen at build time.
+  const IntListPtr squeezed_dims = graph->get_int_list(extra_args.at(0));
 
   std::vector<int64_t> out_sizes = graph->sizes_of(in);
-  const int64_t in_dim = static_cast<int64_t>(out_sizes.size());
-
-  // Normalize negative dims on a copy: the graph's dims list must stay as
-  // traced, since every resize reads it again.
-  std::vector<int64_t> squeeze_dims;
-  for (int64_t dim : *dims) {
-    if (dim < 0) {
-      dim += in_dim;
-    }
-    if (dim >= 0 && dim < in_dim && out_sizes[dim] == 1) {
-      squeeze_dims.push_back(dim);
-    }
-  }
-  // Erase from the back so earlier erasures do not shift later dims, and only
-  // as many dims as the output dropped when it was built.
-  std::sort(squeeze_dims.rbegin(), squeeze_dims.rend());
-  squeeze_dims.erase(
-      std::unique(squeeze_dims.begin(), squeeze_dims.end()),
-      squeeze_dims.end());
-  for (int64_t dim : squeeze_dims) {
-    if (static_cast<int64_t>(out_sizes.size()) <= graph->dim_of(out)) {
-      break;
-    }
+  for (const int64_t dim : *squeezed_dims) {
     out_sizes.erase(out_sizes.begin() + dim);
   }
-
   graph->virtual_resize(out, out_sizes);
 }
 
@@ -115,9 +101,9 @@ void squeeze_copy_dims(ComputeGraph& graph, const std::vector<ValueRef>& args) {
   const ValueRef dims = args.at(idx++);
   const ValueRef out = args.at(idx++);
 
-  std::vector<ValueRef> resize_args = {dims};
-
   if (graph.is_buffer_storage(in)) {
+    std::vector<ValueRef> resize_args = {
+        graph.add_scalar_list<int64_t>(get_squeezed_dims(graph, in, dims))};
     return add_view_copy_node(graph, in, out, resize_args, resize_squeeze_node);
   }
   return add_squeeze_copy_dims_node(graph, in, dims, out);
