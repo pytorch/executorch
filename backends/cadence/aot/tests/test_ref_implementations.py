@@ -61,6 +61,32 @@ class TestRefImplementations(unittest.TestCase):
             actual, torch.tensor([[255, 15]], dtype=torch.uint8), rtol=0, atol=0
         )
 
+    def test_sdpa_bitwise_causal_mask_bounded_returns_full_mask(self) -> None:
+        # The kernel writes only the first 32 keys; the keys past them stay
+        # masked in the reference.
+        actual = torch.ops.cadence.sdpa_bitwise_causal_mask_gen_bounded.default(
+            torch.tensor([0, 16], dtype=torch.int32), 48, 16
+        )
+        torch.testing.assert_close(
+            actual,
+            torch.tensor(
+                [[254, 255, 255, 255, 255, 255], [0, 0, 254, 255, 255, 255]],
+                dtype=torch.uint8,
+            ),
+            rtol=0,
+            atol=0,
+        )
+        large = torch.ops.cadence.sdpa_bitwise_causal_mask_gen_bounded.default(
+            torch.tensor([torch.iinfo(torch.int64).max]), 16, 64
+        )
+        torch.testing.assert_close(
+            large, torch.tensor([[0, 0]], dtype=torch.uint8), rtol=0, atol=0
+        )
+        empty = torch.ops.cadence.sdpa_bitwise_causal_mask_gen_bounded.default(
+            torch.empty(0, dtype=torch.int64), 48, 16
+        )
+        self.assertEqual(tuple(empty.shape), (0, 6))
+
     def test_sdpa_bitwise_ring_mask_rejects_invalid_inputs(self) -> None:
         for device in ("cpu", "meta"):
             cases = [
