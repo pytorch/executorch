@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <utility>
 
 namespace executorch {
 namespace extension {
@@ -45,13 +46,16 @@ void CellCache::clear() {
   reserved_ = 0;
   declared_ = false;
   step_seq_ids_.clear();
+  step_parents_.clear();
   step_pos_.clear();
+  tree_.reset();
   invalidate_steps();
 }
 
 // -- BatchControl ------------------------------------------------------------
 
 bool CellCache::declare_step(const std::vector<int32_t>& seq_ids) {
+  resolve_tree();
   if (seq_ids.empty() || !has_room(static_cast<int>(seq_ids.size()))) {
     return false;
   }
@@ -77,9 +81,119 @@ bool CellCache::declare_step(const std::vector<int32_t>& seq_ids) {
     }
   }
   step_seq_ids_ = seq_ids;
+  step_parents_.clear();
   declared_ = true;
   invalidate_steps();
   return true;
+}
+
+bool CellCache::supports_tree_steps() const {
+  return !dflash_block_size_;
+}
+
+bool CellCache::declare_tree_step(
+    const std::vector<int32_t>& seq_ids,
+    const std::vector<int32_t>& parents) {
+  if (dflash_block_size_ || parents.size() != seq_ids.size()) {
+    return false;
+  }
+  uint64_t rooted = 0;
+  for (size_t i = 0; i < parents.size(); ++i) {
+    const int32_t parent = parents[i];
+    if (parent < -1 || parent >= static_cast<int32_t>(i) ||
+        (parent >= 0 && seq_ids[parent] != seq_ids[i])) {
+      return false;
+    }
+    if (parent < 0) {
+      // One root per sequence, so each sequence's tokens form one tree.
+      if (!valid_seq(seq_ids[i]) || (rooted & bit(seq_ids[i]))) {
+        return false;
+      }
+      rooted |= bit(seq_ids[i]);
+    }
+  }
+  if (!CellCache::declare_step(seq_ids)) {
+    return false;
+  }
+  step_parents_ = parents;
+  return true;
+}
+
+bool CellCache::retain_tree(const std::vector<int32_t>& keep) {
+  if (!tree_) {
+    return false;
+  }
+  const PlacedTree& tree = *tree_;
+  const int length = static_cast<int>(tree.cells.size());
+  std::vector<uint8_t> kept(length, 0);
+  for (const int32_t index : keep) {
+    if (index < 0 || index >= length || kept[index]) {
+      return false;
+    }
+    kept[index] = 1;
+  }
+  // Root-to-node paths: a kept node's parent is kept, and keeps no other
+  // child.
+  std::vector<uint8_t> kept_child(length, 0);
+  for (int i = 0; i < length; ++i) {
+    const int32_t parent = tree.parents[i];
+    if (kept[i] && parent >= 0 &&
+        (!kept[parent] || std::exchange(kept_child[parent], 1))) {
+      return false;
+    }
+  }
+  uint64_t touched = 0;
+  for (int i = 0; i < length; ++i) {
+    if (kept[i]) {
+      continue;
+    }
+    const int cell = tree.cells[i];
+    const uint64_t b = bit(tree.seq_ids[i]);
+    touched |= b;
+    owners_[cell] &= ~b;
+    if (owners_[cell] == 0) {
+      pos_[cell] = -1;
+      --used_count_;
+    }
+  }
+  while (used_end_ > 0 && pos_[used_end_ - 1] < 0) {
+    --used_end_;
+  }
+  for (int32_t seq_id = 0; seq_id < kMaxSeqs; ++seq_id) {
+    if (touched & bit(seq_id)) {
+      rescan(seq_id);
+    }
+  }
+  tree_.reset();
+  invalidate_steps();
+  return true;
+}
+
+void CellCache::resolve_tree() {
+  if (!tree_) {
+    return;
+  }
+  // Each tree keeps its root and the chain below it, up to the first node
+  // with several children: the longest part that is one path.
+  const std::vector<int32_t>& parents = tree_->parents;
+  const int length = static_cast<int>(parents.size());
+  std::vector<int> children(length, 0), child(length, -1);
+  for (int i = 0; i < length; ++i) {
+    if (parents[i] >= 0) {
+      ++children[parents[i]];
+      child[parents[i]] = i;
+    }
+  }
+  std::vector<int32_t> keep;
+  for (int i = 0; i < length; ++i) {
+    for (int node = parents[i] < 0 ? i : -1; node >= 0;
+         node = children[node] == 1 ? child[node] : -1) {
+      keep.push_back(node);
+    }
+  }
+  const bool retained = CellCache::retain_tree(keep);
+  assert(retained);
+  (void)retained;
 }
 
 bool CellCache::live(int32_t seq_id) const {
@@ -103,6 +217,7 @@ std::optional<int32_t> CellCache::seq_new() {
 std::optional<int32_t> CellCache::seq_clone(
     int32_t src,
     std::optional<int> upto) {
+  resolve_tree();
   if (!valid_seq(src) || info_[src].count == 0) {
     return std::nullopt;
   }
@@ -122,6 +237,7 @@ std::optional<int32_t> CellCache::seq_clone(
 }
 
 bool CellCache::seq_rm(int32_t seq_id) {
+  resolve_tree();
   if (!valid_seq(seq_id) || !live(seq_id)) {
     return false;
   }
@@ -132,6 +248,7 @@ bool CellCache::seq_rm(int32_t seq_id) {
 }
 
 bool CellCache::rewind(int32_t seq_id, int position) {
+  resolve_tree();
   if (!valid_seq(seq_id) || !live(seq_id) || position < 0 ||
       position > pos(seq_id)) {
     return false;
@@ -196,12 +313,16 @@ CellCache::place_step(int layer, const int32_t* positions, int length) {
   if (!declared_ || length != static_cast<int>(step_seq_ids_.size())) {
     return nullptr; // no declaration, or a token count disagreeing with it
   }
-  if (!continues(positions, length)) {
+  if (step_parents_.empty() ? !continues(positions, length)
+                            : !tree_continues(positions, length)) {
     return nullptr; // a position a sequence already holds
   }
   step_pos_.assign(positions, positions + length);
   if (!place()) {
     return nullptr; // out of cells
+  }
+  if (!step_parents_.empty()) {
+    tree_ = PlacedTree{cells_, step_seq_ids_, step_parents_};
   }
   declared_ = false; // one declaration, one placement
   placed_ = true;
@@ -214,8 +335,11 @@ void CellCache::end_step() {
 
 void CellCache::abandon_step() {
   if (!placed_) {
+    resolve_tree();
     return;
   }
+  // The failed step's cells all go, a tree's included.
+  tree_.reset();
   // Each sequence's first position in the step.
   std::map<int32_t, int32_t> starts;
   for (size_t i = 0; i < step_seq_ids_.size(); ++i) {
@@ -250,6 +374,18 @@ bool CellCache::continues(const int32_t* positions, int length) const {
       return false;
     }
     ++next[seq_id];
+  }
+  return true;
+}
+
+bool CellCache::tree_continues(const int32_t* positions, int length) const {
+  for (int i = 0; i < length; ++i) {
+    const int32_t parent = step_parents_[i];
+    const int32_t expected = parent < 0 ? info_[step_seq_ids_[i]].max_pos + 1
+                                        : positions[parent] + 1;
+    if (positions[i] != expected) {
+      return false;
+    }
   }
   return true;
 }
@@ -340,12 +476,38 @@ std::vector<uint8_t> CellCache::build_mask(int window) const {
   const int length = static_cast<int>(cells_.size());
   std::vector<uint8_t> bits(
       static_cast<size_t>(length) * static_cast<size_t>(used_end_), 0);
+  const bool tree = !step_parents_.empty();
+  // Step index per cell of this step, -1 for history.
+  std::vector<int32_t> step_of_cell;
+  std::vector<uint8_t> ancestor;
+  if (tree) {
+    step_of_cell.assign(used_end_, -1);
+    for (int k = 0; k < length; ++k) {
+      step_of_cell[cells_[k]] = k;
+    }
+    ancestor.resize(length);
+  }
   for (int i = 0; i < length; ++i) {
     const uint64_t tok_bit = bit(step_seq_ids_[i]);
     const int32_t tok_pos = step_pos_[i];
     const int32_t oldest = window > 0 ? tok_pos - window + 1 : 0;
     uint8_t* row = bits.data() + static_cast<size_t>(i) * used_end_;
+    if (tree) {
+      std::fill(ancestor.begin(), ancestor.end(), 0);
+      for (int32_t a = i; a >= 0; a = step_parents_[a]) {
+        ancestor[a] = 1;
+      }
+    }
     for (int j = 0; j < used_end_; ++j) {
+      if (tree && step_of_cell[j] >= 0) {
+        const int32_t k = step_of_cell[j];
+        const bool visible = tree_siblings_visible_
+            ? step_seq_ids_[k] == step_seq_ids_[i] && pos_[j] <= tok_pos &&
+                k <= i
+            : ancestor[k] != 0;
+        row[j] = static_cast<uint8_t>(visible && pos_[j] >= oldest);
+        continue;
+      }
       row[j] = static_cast<uint8_t>(
           pos_[j] >= 0 && // occupied: a freed cell holds nothing
           (owners_[j] & tok_bit) && // one of this query's sequences

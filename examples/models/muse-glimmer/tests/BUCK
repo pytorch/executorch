@@ -22,6 +22,27 @@ fbcode_target(
 )
 
 fbcode_target(
+    _kind = cpp_unittest,
+    name = "dflash2_pairtree_test",
+    srcs = ["dflash2_pairtree_test.cpp"],
+    env = {"MUSE_GLIMMER_PAIRTREE_FIXTURE": "$(location :pairtree_reference)"},
+    deps = ["//executorch/examples/models/muse-glimmer/runtime:dflash2_pairtree"],
+)
+
+fbcode_target(
+    _kind = cpp_unittest,
+    name = "dflash_mode_test",
+    srcs = ["dflash_mode_test.cpp"],
+    deps = ["//executorch/examples/models/muse-glimmer/runtime:dflash_mode"],
+)
+
+fbcode_target(
+    _kind = runtime.export_file,
+    name = "pairtree_reference",
+    src = "data/pairtree_reference.bin",
+)
+
+fbcode_target(
     _kind = runtime.cxx_binary,
     name = "cuda_dflash_native_runner",
     srcs = ["cuda_dflash_native_test.cpp"],

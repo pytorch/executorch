@@ -106,6 +106,9 @@ def _export_cuda_sampler_methods(
 
 
 STATIC_DRAFT_PREFIX = "draft_forward_"
+# draft_forward plus the PairTree DFlash2 extras (kDFlash2PairTreeMethod in
+# runtime/dflash_mode.h); present only in --dflash2-pairtree programs.
+DFLASH2_PAIRTREE_METHOD = "draft_forward_pairtree"
 VERIFY_METHOD = "dflash_verify"
 VERIFY_ARGMAX_METHOD = "dflash_verify_argmax"
 SELECTOR_TOP_K_METHOD = "get_dflash_selector_top_k"
@@ -210,6 +213,7 @@ def export_dflash(
     forward_sizes=None,
     kv_layout: str = "cell",
     max_kv_seqs: int = 4,
+    pairtree: bool = False,
 ) -> None:
     """Export DFlash target + draft to one CUDA or MLX .pte.
 
@@ -221,6 +225,10 @@ def export_dflash(
     mmproj loader and vision export contract to add ``vision_encoder``.
     """
     validate_dflash_export_options(backend, use_offgraph_kv_cache)
+    if pairtree and not (backend == "cuda" and use_offgraph_kv_cache):
+        raise ValueError(
+            "--dflash2-pairtree requires --backend cuda --use-offgraph-kv-cache"
+        )
 
     import executorch.extension.llm.export.gguf  # noqa: F401
     import executorch.extension.llm.export.int4  # noqa: F401
@@ -235,11 +243,16 @@ def export_dflash(
         read_dflash_mlx_config,
     )
 
+    draft_config = None
     if draft_gguf is not None:
         draft_config = read_dflash_gguf_config(draft_gguf)
         validate_dflash_export_options(backend, use_offgraph_kv_cache, draft_config)
     if draft_mlx is not None:
-        read_dflash_mlx_config(draft_mlx, max_seq_len)
+        draft_config = read_dflash_mlx_config(draft_mlx, max_seq_len)
+    if pairtree and draft_config is not None and not draft_config.selector_top_k:
+        raise ValueError(
+            "--dflash2-pairtree requires a DFlash2 draft (one with a candidate selector)"
+        )
 
     # -- Load target model --
     print("=" * 60)
@@ -325,6 +338,7 @@ def export_dflash(
             max_vision_patches=max_vision_patches,
             kv_layout=kv_layout,
             max_kv_seqs=max_kv_seqs,
+            dflash_pairtree=pairtree,
         )
         return
 
@@ -381,12 +395,16 @@ def prepare_cuda_packed_draft(
     max_owners: int,
     kv_layout: str = "cell",
     max_kv_seqs: int = 4,
+    pairtree: bool = False,
 ):
     """Trace the packed draft and publish its independent cache geometry.
 
     On the sequence layout the draft keeps one private history per resident
     session. Sliding layers use a symmetric per-query window; flat layers see
-    all of the context and draft block.
+    all of the context and draft block. ``pairtree`` also exports
+    ``draft_forward_pairtree``: ``draft_forward`` with the DFlash2 candidates'
+    unary logits and logsumexp, which PairTree DFlash2 reads, as a third
+    output. ``draft_forward`` itself is the same program either way.
     """
     from executorch.examples.models.muse_glimmer.export.export_solo import (
         batched_sequence_manifest,
@@ -464,28 +482,34 @@ def prepare_cuda_packed_draft(
         proposal_shapes = (
             {0: Dim("draft_proposals", min=1, max=block - 1)} if block > 2 else None,
         )
+    inputs = (
+        torch.zeros((sample_owners, block), dtype=torch.long),
+        torch.zeros((1, 2, config.n_target_layers * config.dim), dtype=torch.bfloat16),
+        torch.arange(2 + sample_queries, dtype=torch.long),
+        torch.arange(2 + sample_queries, dtype=torch.long),
+    ) + proposal_inputs
+    dynamic_shapes = (
+        {0: owners} if max_owners > 1 else None,
+        {1: context},
+        {0: kv_width},
+        {0: kv_width},
+    ) + proposal_shapes
+    # The PairTree method shares the draft's weights and cache; the CUDA
+    # backend stores each weight once for the whole program.
+    methods = {"draft_forward": combined} | (
+        {
+            DFLASH2_PAIRTREE_METHOD: DFlashPackedExportModel(
+                target_model, draft_model, dflash2_top_candidates, pairtree=True
+            )
+        }
+        if pairtree
+        else {}
+    )
     with torch.no_grad():
-        program = export(
-            combined,
-            (
-                torch.zeros((sample_owners, block), dtype=torch.long),
-                torch.zeros(
-                    (1, 2, config.n_target_layers * config.dim), dtype=torch.bfloat16
-                ),
-                torch.arange(2 + sample_queries, dtype=torch.long),
-                torch.arange(2 + sample_queries, dtype=torch.long),
-            )
-            + proposal_inputs,
-            dynamic_shapes=(
-                {0: owners} if max_owners > 1 else None,
-                {1: context},
-                {0: kv_width},
-                {0: kv_width},
-            )
-            + proposal_shapes,
-            strict=True,
-        )
-    programs = {"draft_forward": program}
+        programs = {
+            name: export(module, inputs, dynamic_shapes=dynamic_shapes, strict=True)
+            for name, module in methods.items()
+        }
     geometry = offgraph_kv_cache_geometry(draft_model)
     metadata = {
         key.replace("get_", "get_draft_", 1): value for key, value in geometry.items()
@@ -1253,6 +1277,15 @@ def main() -> None:
 
     add_kv_layout_arguments(parser)
     parser.add_argument("--forward-sizes", default="1,2,4,8,16,32,64")
+    parser.add_argument(
+        "--dflash2-pairtree",
+        action="store_true",
+        help="Also export draft_forward_pairtree, which adds the DFlash2 "
+        "candidates' unary logits and logsumexp for PairTree DFlash2; "
+        "draft_forward is unchanged. A tree of B nodes for each of "
+        "--max-draft-owners sessions needs a static forward of at least "
+        "owners * (B + 1) tokens in --forward-sizes.",
+    )
     args = parser.parse_args()
     logging.basicConfig()
     logging.getLogger("executorch.backends.cuda.cuda_backend").setLevel(logging.INFO)
@@ -1291,6 +1324,7 @@ def main() -> None:
         forward_sizes=[int(n) for n in args.forward_sizes.split(",") if n],
         kv_layout=args.kv_layout,
         max_kv_seqs=args.max_kv_seqs,
+        pairtree=args.dflash2_pairtree,
     )
 
 

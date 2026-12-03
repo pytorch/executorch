@@ -10,6 +10,9 @@
 #include <executorch/examples/models/muse-glimmer/runtime/prompt_preparation.h>
 #include <executorch/extension/llm/batching/executor.h>
 
+#include <optional>
+#include <string>
+
 namespace executorch::extension::llm {
 
 struct MuseGlimmerBackendConfig {
@@ -24,6 +27,13 @@ struct MuseGlimmerBackendConfig {
   batching::Token bos_id = 200000;
   bool use_dflash = false;
   int dflash_n_draft = 0; // zero uses the exported maximum minus one
+  // PairTree DFlash2 node budget per session and round (CUDA); zero runs
+  // Serial DFlash2, and nullopt picks the mode (resolve_dflash_mode).
+  std::optional<int> dflash_tree_budget;
+  // Serial DFlash2 even on a --dflash2-pairtree program.
+  bool dflash_serial_only = false;
+  // Decode sequences a batch can hold; selects the default tree budget.
+  int max_decode_sequences = 4;
 };
 
 struct MuseGlimmerBackend {
@@ -31,7 +41,10 @@ struct MuseGlimmerBackend {
   std::shared_ptr<const MuseGlimmerPreparationSpec> preparation;
 };
 
+// `note`, if given, receives the DFlash mode the backend chose and why, or
+// why it refused the requested one.
 runtime::Result<MuseGlimmerBackend> create_muse_glimmer_backend(
-    const MuseGlimmerBackendConfig& config);
+    const MuseGlimmerBackendConfig& config,
+    std::string* note = nullptr);
 
 } // namespace executorch::extension::llm

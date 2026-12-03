@@ -135,6 +135,36 @@ class ET_EXPERIMENTAL BatchControl : public CacheControl {
   // Where the sequence stands: one past its newest position, and so where it
   // continues. Positions are dense from 0, so this is also how many it holds.
   virtual int pos(int32_t seq_id) const = 0;
+
+  // Tree steps, for tree-shaped speculative verification. A layout without
+  // them keeps these defaults.
+  virtual bool supports_tree_steps() const {
+    return false;
+  }
+  // Declares a step whose tokens form one tree per sequence. parents[i] is the
+  // step index of token i's parent, earlier in the step and of the same
+  // sequence, or -1 for a root, which continues its sequence. A token sits one
+  // position past its parent and attends its sequence's history and its own
+  // ancestors in the step, never their siblings. Admission as declare_step.
+  virtual bool declare_tree_step(
+      const std::vector<int32_t>& /*seq_ids*/,
+      const std::vector<int32_t>& /*parents*/) {
+    return false;
+  }
+  // After the forward of the last placed tree step, keeps only the listed step
+  // indices, at most one root-to-node path per tree, and frees every other
+  // cell the step claimed; a tree whose root is not kept leaves its sequence
+  // as it was before the step. declare_step, declare_tree_step, seq_clone,
+  // seq_rm, rewind and abandon_step first resolve an unretained tree instead:
+  // each tree keeps its root and the path below it up to the first node with
+  // several children, so siblings never become history. False = no unresolved
+  // tree step, or `keep` is not such a set (an index out of range or repeated,
+  // a node without its parent, or two kept siblings); nothing changes. While a
+  // tree is pending, pos() counts its deepest node; positions for a later step
+  // are meaningful only once the tree is retained or resolved.
+  virtual bool retain_tree(const std::vector<int32_t>& /*keep*/) {
+    return false;
+  }
 };
 
 // Per-layer cache kind and its parameters.

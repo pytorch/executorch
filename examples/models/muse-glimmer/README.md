@@ -326,6 +326,15 @@ The CUDA batching verifier accepts 2 to D - 1 proposals. Draft proposals are
 greedy on both batching backends. Per-request temperature, top-p, and top-k
 apply to target sampling.
 
+On CUDA, a DFlash2 export with `--dflash2-pairtree` runs greedy sessions with
+PairTree DFlash2, which verifies a tree of up to B proposals per session in one
+target forward: B = 31 for one decode sequence and 15 otherwise, or
+`--dflash-tree-budget B`. Full rounds need a static forward size of at least
+`--max-draft-owners` x (B + 1). Sampled sessions keep Serial DFlash2;
+`--dflash-serial-only` or `--dflash-tree-budget 0` runs the export with Serial
+DFlash2's methods and steps. See
+[PairTree DFlash2](BATCHING_SERVING.md#pairtree-dflash2-on-cuda).
+
 Choose concurrency and prefix-cache limits to fit available memory. Prefix
 snapshots are disabled by default; omit `--prefix-cache-entries` to disable them.
 If the export stores weights separately, also pass `--data-path` with its data

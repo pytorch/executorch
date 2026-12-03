@@ -25,6 +25,8 @@ fbcode_target(
         "//executorch/runtime/backend:interface",
     ],
     exported_deps = [
+        ":dflash2_pairtree",
+        ":dflash_mode",
         ":muse_glimmer_batching_preparation",
         "fbsource//third-party/nlohmann-json:nlohmann-json",
         "//executorch/backends/cuda/batching:cuda_executor",
@@ -36,6 +38,23 @@ fbcode_target(
         "//executorch/extension/tensor:tensor",
     ],
     external_deps = [("cuda", None, "cuda-lazy"), "nlohmann_json"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_library,
+    name = "dflash2_pairtree",
+    header_namespace = "executorch/examples/models/muse-glimmer/runtime",
+    exported_headers = ["dflash2_pairtree.h"],
+    visibility = ["PUBLIC"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_library,
+    name = "dflash_mode",
+    header_namespace = "executorch/examples/models/muse-glimmer/runtime",
+    exported_headers = ["dflash_mode.h"],
+    visibility = ["PUBLIC"],
+    exported_deps = ["//executorch/runtime/core:core"],
 )
 
 fbcode_target(
