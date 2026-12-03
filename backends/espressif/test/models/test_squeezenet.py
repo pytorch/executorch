@@ -27,13 +27,14 @@ ops_before_transforms = {
 
 ops_after_transforms = {
     _ESP.quantized_conv2d_int8.default: 26,
+    _ESP.quantized_max_pool2d_int8.default: 3,
     _ESP.quantized_mean_int8.default: 1,
-    _ATEN.max_pool2d_with_indices.default: 3,
+    _ATEN.max_pool2d_with_indices.default: 0,
     _ATEN.cat.default: 8,
-    _ATEN.permute_copy.default: 7,
+    _ATEN.permute_copy.default: 1,
     _ATEN.view_copy.default: 2,
-    _QD.quantize_per_tensor.default: 4,
-    _QD.dequantize_per_tensor.default: 4,
+    _QD.quantize_per_tensor.default: 1,
+    _QD.dequantize_per_tensor.default: 1,
 }
 
 

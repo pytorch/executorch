@@ -65,7 +65,7 @@ class EspPoolDefaultStride(EspMaxPool2d):
 class EspPoolWithFallback(EspMaxPool2d):
     def __init__(self):
         super().__init__(kernel_size=2)
-        self.portable_pool = torch.nn.MaxPool2d(3, stride=1, padding=1, ceil_mode=True)
+        self.portable_pool = torch.nn.MaxPool2d(2, stride=2, ceil_mode=True)
         self.ops_before_transforms[_FQ_POOL] = 2
         self.ops_after_transforms[_POOL] = 1
 
@@ -141,8 +141,32 @@ test_cases = {
     "channel_tail_fallback": EspTestCase(
         EspMaxPool2d(supported=False), (_input((1, 5, 7, 9)),)
     ),
+    "ceil_equivalent": EspTestCase(
+        EspMaxPool2d(kernel_size=3, stride=2, ceil_mode=True),
+        (_input((1, 4, 7, 9)),),
+    ),
+    "ceil_equivalent_padding": EspTestCase(
+        EspMaxPool2d(kernel_size=3, stride=2, padding=1, ceil_mode=True),
+        (_input((2, 4, 7, 9), negative=True),),
+    ),
+    "ceil_equivalent_rectangular": EspTestCase(
+        EspMaxPool2d(kernel_size=(3, 2), stride=(2, 3), padding=(1, 1), ceil_mode=True),
+        (_input((1, 8, 7, 9)),),
+    ),
+    "ceil_equivalent_right_padding": EspTestCase(
+        EspMaxPool2d(kernel_size=2, stride=2, padding=1, ceil_mode=True),
+        (_input((1, 4, 3, 5), negative=True),),
+    ),
     "ceil_fallback": EspTestCase(
         EspMaxPool2d(supported=False, ceil_mode=True), (_input((1, 4, 7, 9)),)
+    ),
+    "ceil_height_fallback": EspTestCase(
+        EspMaxPool2d(supported=False, kernel_size=3, stride=2, ceil_mode=True),
+        (_input((1, 4, 8, 9)),),
+    ),
+    "ceil_width_fallback": EspTestCase(
+        EspMaxPool2d(supported=False, kernel_size=3, stride=2, ceil_mode=True),
+        (_input((1, 4, 7, 10)),),
     ),
     "dilation_fallback": EspTestCase(
         EspMaxPool2d(supported=False, dilation=2), (_input((1, 4, 7, 9)),)
