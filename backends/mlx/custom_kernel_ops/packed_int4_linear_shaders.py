@@ -11,14 +11,14 @@ HEADER = """
 using namespace metal;
 
 // Even columns occupy the low nibble. The BF16 cast belongs before the dot.
-inline bfloat4 fractional_int4_unpack(ushort p, float scale, float offset) {
+inline bfloat4 packed_int4_unpack(ushort p, float scale, float offset) {
     float4 q(p & 15, (p >> 4) & 15, (p >> 8) & 15, p >> 12);
     return bfloat4((q + offset) * scale);
 }
 
 // MLX binds single-element metadata in the constant address space.
 template <int K, int GS, typename ScalePtr, typename OffsetPtr>
-inline float fractional_int4_dot(
+inline float packed_int4_dot(
         device const bfloat* x, device const uchar* codes,
         ScalePtr scales, OffsetPtr offsets,
         uint m, uint n, uint lane) {
@@ -28,7 +28,7 @@ inline float fractional_int4_dot(
         ushort2 packed = *((device const ushort2*)(codes + i / 2));
         float scale = float(scales[i / GS]), offset = float(offsets[i / GS]);
         for (uint j = 0; j < 2; ++j) {
-            float4 w = float4(fractional_int4_unpack(packed[j], scale, offset));
+            float4 w = float4(packed_int4_unpack(packed[j], scale, offset));
             float4 a = float4(*((device const bfloat4*)(x + size_t(m) * K + k + 4*j)));
             for (uint t = 0; t < 4; ++t) acc = fma(a[t], w[t], acc);
         }
@@ -40,7 +40,7 @@ inline float fractional_int4_dot(
 SCALAR = """
     uint n = thread_position_in_grid.x / 32, m = thread_position_in_grid.y;
     uint lane = thread_index_in_simdgroup;
-    float sum = fractional_int4_dot<K, GS>(x, codes, scales, offsets, m, n, lane);
+    float sum = packed_int4_dot<K, GS>(x, codes, scales, offsets, m, n, lane);
     if (lane == 0) out[size_t(m) * N + n] = bfloat(sum);
 """
 
@@ -61,7 +61,7 @@ WIDE = """
         float4 w[4];
         #pragma clang loop unroll(full)
         for (int j = 0; j < 4; ++j)
-            w[j] = float4(fractional_int4_unpack(packed[j], scale, offset));
+            w[j] = float4(packed_int4_unpack(packed[j], scale, offset));
         #pragma clang loop unroll(full)
         for (int v = 0; v < NV; ++v) {
             device const bfloat4* a = (device const bfloat4*)
@@ -88,7 +88,7 @@ TILE_HEADER = (
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
-#define FRACTIONAL_INT4_MPP 1
+#define PACKED_INT4_MPP 1
 #endif
 """
 )
@@ -101,7 +101,7 @@ TILED = """
     for (int d = 0; d + 1 < x_ndim; ++d) M *= x_shape[d];
     uint m0 = threadgroup_position_in_grid.y * BM;
     uint n0 = threadgroup_position_in_grid.x * BN;
-#if defined(FRACTIONAL_INT4_MPP)
+#if defined(PACKED_INT4_MPP)
     uint tid = thread_index_in_threadgroup;
     threadgroup bfloat a[BM * BK], b[BN * BK];
     tensor<threadgroup bfloat, extents<int, BK, BM>, tensor_inline> A(a, extents<int, BK, BM>{});
@@ -122,8 +122,8 @@ TILED = """
             size_t i = size_t(min(n0 + row, uint(N - 1))) * K + k;
             ushort2 p = *((device const ushort2*)(codes + i / 2));
             float scale = float(scales[i / GS]), offset = float(offsets[i / GS]);
-            ((threadgroup bfloat4*)b)[2*j] = fractional_int4_unpack(p[0], scale, offset);
-            ((threadgroup bfloat4*)b)[2*j+1] = fractional_int4_unpack(p[1], scale, offset);
+            ((threadgroup bfloat4*)b)[2*j] = packed_int4_unpack(p[0], scale, offset);
+            ((threadgroup bfloat4*)b)[2*j+1] = packed_int4_unpack(p[1], scale, offset);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         mm.run(A, B, acc);
@@ -140,7 +140,7 @@ TILED = """
     for (uint j = simdgroup_index_in_threadgroup; j < BM * BN; j += 4) {
         uint m = m0 + j / BN, n = n0 + j % BN;
         if (m >= M || n >= N) continue;
-        float sum = fractional_int4_dot<K, GS>(x, codes, scales, offsets, m, n, lane);
+        float sum = packed_int4_dot<K, GS>(x, codes, scales, offsets, m, n, lane);
         if (lane == 0) out[size_t(m) * N + n] = bfloat(sum);
     }
 #endif

@@ -36,8 +36,8 @@ from executorch.backends.mlx import (  # noqa: F401 - registers mlx ops  # noqa:
     ops,
 )
 from executorch.backends.mlx.builder.op_helpers import torch_dtype_to_scalar_type
-from executorch.backends.mlx.custom_kernel_ops.test.test_fractional_int4_linear import (
-    FractionalInt4KernelTest,
+from executorch.backends.mlx.custom_kernel_ops.test.test_packed_int4_linear import (
+    PackedInt4LinearKernelTest,
 )
 from executorch.backends.mlx.llm.sampling import SamplingHead
 from torch.export import Dim
@@ -8821,23 +8821,23 @@ class Int4QuantizedLinearTest(OpTestCase):
         return (x,)
 
 
-register_test(FractionalInt4KernelTest)
+register_test(PackedInt4LinearKernelTest)
 
 
 @register_test
-class FractionalInt4LinearTest(OpTestCase):
+class TorchAO8da4wLinearTest(OpTestCase):
     """Compare the delegated packed linear with the eager TorchAO tensor subclass."""
 
-    name = "fractional_int4_linear"
+    name = "torchao_8da4w_linear"
     rtol = atol = 0
     expected_node_counts = {"MetalKernelNode": 1}
 
     def __init__(self, rows: int = 2):
         self.rows = rows
-        self.name = f"fractional_int4_linear_m{rows}"
+        self.name = f"torchao_8da4w_linear_m{rows}"
 
     @classmethod
-    def get_test_configs(cls) -> List["FractionalInt4LinearTest"]:
+    def get_test_configs(cls) -> List["TorchAO8da4wLinearTest"]:
         # Exercise the scalar, four-row SIMD and tiled kernels.
         return [cls(rows) for rows in (2, 8, 16)]
 

@@ -4,11 +4,11 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Run with python -m executorch.backends.mlx.test.run_all_tests fractional_int4_kernel."""
+"""Run with python -m executorch.backends.mlx.test.run_all_tests packed_int4_linear."""
 
 import torch
-from executorch.backends.mlx.custom_kernel_ops.fractional_int4_linear import (
-    fractional_int4_linear,
+from executorch.backends.mlx.custom_kernel_ops.packed_int4_linear import (
+    packed_int4_linear,
 )
 from executorch.backends.mlx.test.test_utils import OpTestCase
 from torch import nn
@@ -16,11 +16,11 @@ from torch import nn
 
 class PackedLinear(nn.Module):
     def forward(self, x, codes, scale, offset):
-        return fractional_int4_linear(x, codes, scale, offset)
+        return packed_int4_linear(x, codes, scale, offset)
 
 
-class FractionalInt4KernelTest(OpTestCase):
-    name = "fractional_int4_kernel"
+class PackedInt4LinearKernelTest(OpTestCase):
+    name = "packed_int4_linear"
     expected_node_counts = {"MetalKernelNode": 1}
     rtol = atol = 0
 
@@ -28,7 +28,7 @@ class FractionalInt4KernelTest(OpTestCase):
         self.batch_shape, self.n, self.k = batch_shape, n, k
         self.group_size = group_size
         shape = "x".join(map(str, batch_shape)) or "vector"
-        self.name = f"fractional_int4_kernel_m{shape}_n{n}_k{k}_g{group_size}"
+        self.name = f"packed_int4_linear_m{shape}_n{n}_k{k}_g{group_size}"
 
     @classmethod
     def get_test_configs(cls):
@@ -41,7 +41,7 @@ class FractionalInt4KernelTest(OpTestCase):
             cls((5,), n=3, k=16384, group_size=256),  # long-K SIMD
             cls((2, 1, 2, 1), n=9, k=64, group_size=32),  # rank-five input
             *(
-                DynamicFractionalInt4KernelTest(shape)
+                DynamicPackedInt4LinearKernelTest(shape)
                 for shape in ((0, 2), (2, 0), (1, 3), (2, 2), (3, 5), (2, 8), (5, 13))
             ),
         ]
@@ -81,7 +81,7 @@ class FractionalInt4KernelTest(OpTestCase):
         return nn.functional.linear(x, weight)
 
 
-class DynamicFractionalInt4KernelTest(FractionalInt4KernelTest):
+class DynamicPackedInt4LinearKernelTest(PackedInt4LinearKernelTest):
     """Vary batch and sequence across the 4-row and 16-row dispatch thresholds."""
 
     expected_node_counts = {"MetalKernelNode": 3, "IfNode": 3}

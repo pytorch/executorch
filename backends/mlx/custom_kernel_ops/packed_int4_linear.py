@@ -23,7 +23,9 @@ from executorch.backends.mlx.builder.op_helpers import (
 from executorch.backends.mlx.builder.op_registry import REGISTRY
 from executorch.backends.mlx.builder.program_builder import MLXProgramBuilder
 from executorch.backends.mlx.builder.slot_manager import Slot
-from executorch.backends.mlx.custom_kernel_ops import fractional_int4_shaders as shaders
+from executorch.backends.mlx.custom_kernel_ops import (
+    packed_int4_linear_shaders as shaders,
+)
 from executorch.backends.mlx.serialization.mlx_graph_schema import (
     IntOrVid,
     MetalKernelNode,
@@ -35,9 +37,9 @@ from torch.fx import Node
 
 def _validate(x: Tensor, codes: Tensor, scale: Tensor, offset: Tensor) -> None:
     if x.dtype != torch.bfloat16 or codes.dtype != torch.uint8:
-        raise ValueError("fractional_int4_linear requires BF16 x and uint8 codes")
+        raise ValueError("packed_int4_linear requires BF16 x and uint8 codes")
     if scale.dtype != torch.float16 or offset.dtype != torch.float16:
-        raise ValueError("fractional_int4_linear requires FP16 scale and offset")
+        raise ValueError("packed_int4_linear requires FP16 scale and offset")
     if x.ndim < 1 or codes.ndim != 2:
         raise ValueError("expected x[..., K] and codes[N, K/2]")
     n, packed_k = codes.shape
@@ -55,8 +57,8 @@ def _validate(x: Tensor, codes: Tensor, scale: Tensor, offset: Tensor) -> None:
         raise ValueError("expected group size 32, 64, 128 or 256")
 
 
-@torch.library.custom_op("mlx::fractional_int4_linear", mutates_args=())
-def fractional_int4_linear(
+@torch.library.custom_op("mlx::packed_int4_linear", mutates_args=())
+def packed_int4_linear(
     x: Tensor, codes: Tensor, scale: Tensor, offset: Tensor
 ) -> Tensor:
     """CPU/eager reference. Only reconstruct bounded row tiles, including for lm_head."""
@@ -73,13 +75,13 @@ def fractional_int4_linear(
     return torch.cat(tiles, dim=-1)
 
 
-@fractional_int4_linear.register_fake
+@packed_int4_linear.register_fake
 def _fake(x: Tensor, codes: Tensor, scale: Tensor, offset: Tensor) -> Tensor:
     _validate(x, codes, scale, offset)
     return x.new_empty((*x.shape[:-1], codes.shape[0]))
 
 
-@REGISTRY.register(target=[torch.ops.mlx.fractional_int4_linear.default])
+@REGISTRY.register(target=[torch.ops.mlx.packed_int4_linear.default])
 def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
     x, codes, scale, offset = (arg.meta["val"] for arg in node.args)
     _validate(x, codes, scale, offset)
@@ -87,7 +89,7 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
     k = 2 * packed_k
     group = k // scale.shape[1]
     if not all(isinstance(dim, int) for dim in (n, k, group)):
-        raise ValueError("fractional_int4_linear requires static weight dimensions")
+        raise ValueError("packed_int4_linear requires static weight dimensions")
     slots = P.args(node)
     out = P.make_or_get_slot(node)
     lit = IntOrVid.from_literal
@@ -98,7 +100,7 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
         args = {"K": k, "N": n, "GS": group, **extra}
         P.emit(
             MetalKernelNode(
-                name="fractional_int4_" + name,
+                name="packed_int4_linear_" + name,
                 source=source,
                 header=header,
                 template_arg_names=list(args),
