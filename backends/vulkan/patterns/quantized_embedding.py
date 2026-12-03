@@ -30,6 +30,8 @@ def _replace_anchor_with_embedding(
     et_vk.embedding_q4gsw outputs the dtype of its scales. When the replaced
     op produced another dtype (e.g. fp32 scales feeding an fp16 model), cast
     back to it explicitly, so that the graph's dtypes survive a retrace.
+    The cast is a known cost: one extra dispatch and an intermediate in the
+    scales' dtype.
     """
     out_val = match.anchor_node.meta["val"]
     scales_val = match.scales_node.meta.get("val")

@@ -890,6 +890,49 @@ class TestVulkanPasses(unittest.TestCase):
         self.assertEqual(op_node_count(ep.graph_module, "embedding_q4gsw.default"), 1)
         self.assertEqual(ep.module()(*sample_inputs).dtype, torch.float16)
 
+    def test_quantized_linear_ops_keep_fp16_activation_dtype(self):
+        import executorch.backends.vulkan.custom_ops_lib  # noqa: F401
+
+        torch.manual_seed(0)
+        out_channels, in_channels, group_size = 8, 64, 32
+        packed = torch.randint(
+            0, 256, (out_channels, in_channels // 2), dtype=torch.uint8
+        )
+        q4_scales = torch.rand(in_channels // group_size, out_channels) * 0.1 + 0.01
+        q8_weights = torch.randint(
+            -127, 128, (out_channels, in_channels), dtype=torch.int8
+        )
+        q8_scales = torch.rand(out_channels) * 0.01 + 0.001
+        bias = torch.randn(out_channels)
+        x = torch.randn(3, in_channels)
+        zero = torch.zeros(1)
+
+        def calls(x, scales_dtype):
+            q4 = q4_scales.to(scales_dtype)
+            q8 = q8_scales.to(scales_dtype)
+            b = bias.to(scales_dtype)
+            return {
+                "linear_q4gsw": lambda: torch.ops.et_vk.linear_q4gsw(
+                    x, packed, q4, group_size, b
+                ),
+                "linear_dq8ca_q4gsw": lambda: torch.ops.et_vk.linear_dq8ca_q4gsw(
+                    x, zero, zero, packed, zero, q4, group_size, b
+                ),
+                "linear_q8ta_q8csw": lambda: torch.ops.et_vk.linear_q8ta_q8csw(
+                    x, 1.0, 0, q8_weights, zero, q8, b
+                ),
+            }
+
+        refs = {name: call() for name, call in calls(x, torch.float32).items()}
+        for scales_dtype in (torch.float16, torch.float32):
+            for name, call in calls(x.half(), scales_dtype).items():
+                with self.subTest(op=name, scales_dtype=scales_dtype):
+                    out = call()
+                    self.assertEqual(out.dtype, torch.float16)
+                    self.assertTrue(
+                        torch.allclose(out.float(), refs[name], atol=1e-2, rtol=1e-2)
+                    )
+
     def test_conv1d_as_conv2d_rewrites_eligible_conv(self):
         # Output equality cannot show this: an unrewritten conv1d computes the
         # same numbers. What distinguishes the two is the rank the convolution
