@@ -662,7 +662,11 @@ def _export_dflash_mlx(
 
     torchao_target = getattr(target_model, "uses_torchao_8da4w", False) is True
     if torchao_target:
-        common.transform_torchao_model_for_mlx(target_model)
+        from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (
+            replace_8da4w_weights,
+        )
+
+        replace_8da4w_weights(target_model)
 
     print("Applying target MLX source transforms (with hidden tapping)...")
     mlx_source_transformations_dflash_target(
