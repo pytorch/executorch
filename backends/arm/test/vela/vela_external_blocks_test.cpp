@@ -37,6 +37,13 @@ using executorch::runtime::TensorLayout;
 
 namespace {
 
+class VelaExternalBlocksTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    executorch::runtime::runtime_init();
+  }
+};
+
 constexpr std::string_view kExternalKey =
     "g123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 constexpr std::string_view kSecondExternalKey =
@@ -155,13 +162,6 @@ void poison_and_count_release(void* context, void* data, size_t size) {
   ++*static_cast<int*>(context);
   std::memset(data, 0, size);
 }
-
-class VelaExternalBlocksTest : public ::testing::Test {
- protected:
-  void SetUp() override {
-    executorch::runtime::runtime_init();
-  }
-};
 
 } // namespace
 
@@ -594,3 +594,12 @@ TEST_F(VelaExternalBlocksTest, RejectsIoCountExceedingPayload) {
           &handles),
       Error::InvalidProgram);
 }
+
+#ifdef EXECUTORCH_ARM_VELA_TEST_NO_GLOBAL_INIT
+// Only the OSS isolation target overrides the test main. Leave runtime
+// initialization to the fixture so each case proves it initializes the PAL.
+int main(int argc, char** argv) {
+  ::testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
+}
+#endif
