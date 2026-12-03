@@ -24,6 +24,7 @@ ${define_active_storage_type("buffer")}
 
 layout(std430) buffer;
 
+#include "dispatch.glslh"
 #include "indexing.glslh"
 #include "convert.glslh"
 #include "reduce_op_defs.glslh"
@@ -59,9 +60,8 @@ $if OUTPUT_IS_INDICES:
   #define OUTPUT_IS_INDICES
 
 void main() {
-  // Rows beyond the device's y workgroup limit are spilled into z.
-  const uint out_idx =
-      gl_GlobalInvocationID.z * gl_NumWorkGroups.y + gl_GlobalInvocationID.y;
+  // The linear dispatch may launch idle workgroups past the last row.
+  const uint out_idx = linear_idx_from_gid();
   if (out_idx >= numel(outp)) {
     return;
   }
@@ -69,8 +69,8 @@ void main() {
   const uint out_bufi = tensor_idx_to_linear_idx(outp, out_tidx);
 
   // Local indices
-  const uint worker_id = gl_LocalInvocationID.x;
-  const uint output_id = gl_LocalInvocationID.y;
+  const uint worker_id = gl_LocalInvocationID.z;
+  const uint output_id = 0;
 
   const uint in_bufi_base = out_idx * stride_at(inp, 1);
 
