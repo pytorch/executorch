@@ -95,14 +95,12 @@ class EvalBase(ABC):
         pte_paths: Dict,
         runtime_tokenizer_path: str,
         is_multimodal: bool,
-        dataset_builder: Optional[DatasetBuilder] = None,
     ):
         self.args = args
         self.pte_paths = pte_paths
         self.runtime_tokenizer_path = runtime_tokenizer_path
         self.qnn_sdk = os.getenv("QNN_SDK_ROOT")
         self.is_multimodal = is_multimodal
-        self.dataset_builder = dataset_builder
 
         self.device_workspace = (
             f"/data/local/tmp/{getpass.getuser()}/executorch/static_llm"
@@ -270,11 +268,8 @@ class DefaultEval(EvalBase):
         pte_paths,
         runtime_tokenizer_path,
         is_multimodal,
-        dataset_builder,
     ):
-        super().__init__(
-            args, pte_paths, runtime_tokenizer_path, is_multimodal, dataset_builder
-        )
+        super().__init__(args, pte_paths, runtime_tokenizer_path, is_multimodal)
         self.target_device = self._get_device()
         self.inference_speed = 0
         self.decoder_model_config = decoder_model_config
@@ -401,14 +396,13 @@ class SqnrEval(EvalBase):
         decoder_model_config: LLMModelConfig,
         runtime_tokenizer_path,
         is_multimodal,
-        dataset_builder,
+        dataset_builder: DatasetBuilder,
         encoders: dict[str, torch.nn.Module] | None = None,
         tok_embedding: Optional[Union[torch.nn.Module, torch.fx.GraphModule]] = None,
         modality_token_ids: dict[str, int] | None = None,
     ):
-        super().__init__(
-            args, pte_paths, runtime_tokenizer_path, is_multimodal, dataset_builder
-        )
+        super().__init__(args, pte_paths, runtime_tokenizer_path, is_multimodal)
+        self.dataset_builder = dataset_builder
         self.inference_speed = 0
         self.source_model = source_model
         self.get_example_inputs = get_example_inputs
