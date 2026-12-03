@@ -23,14 +23,10 @@ from torch import nn
 
 
 class _PackedWeight(nn.Module):
-    def __init__(self, weight, *, checkpoint_layout=False):
+    def __init__(self, weight):
         super().__init__()
         self.register_buffer("codes", weight.codes.detach())
         self.group_size = weight.group_size
-        if checkpoint_layout:
-            self.register_buffer("scale", weight.scale.detach())
-            self.register_buffer("offset", weight.offset.detach())
-            return
         # dequantize_int4_tensor expects [K/group_size, N] and (q - zero_point).
         self.register_buffer("scale", weight.scale.t().float().contiguous())
         self.register_buffer("zero_point", -weight.offset.t().float().contiguous())
@@ -41,21 +37,31 @@ class _PackedWeight(nn.Module):
         )
 
 
+def _quantize_activation(x):
+    xf = x.bfloat16().float()
+    scale = (xf.abs().amax(-1, keepdim=True) / 127).clamp_min(2**-24).half().float()
+    return ((xf / scale).round().clamp(-127, 127) * scale).bfloat16()
+
+
 class _Linear(_PackedWeight):
-    def __init__(self, weight, packed_linear=None):
-        super().__init__(weight, checkpoint_layout=packed_linear is not None)
+    def forward(self, x):
+        return nn.functional.linear(
+            _quantize_activation(x).float(), self.dequantize(torch.float32)
+        ).bfloat16()
+
+
+class _PackedLinear(nn.Module):
+    def __init__(self, weight, packed_linear):
+        super().__init__()
+        self.register_buffer("codes", weight.codes.detach())
+        self.register_buffer("scale", weight.scale.detach())
+        self.register_buffer("offset", weight.offset.detach())
         self.packed_linear = packed_linear
 
     def forward(self, x):
-        # Reproduce the checkpoint's symmetric per-token A8 quantize/dequantize.
-        xf = x.bfloat16().float()
-        scale = (xf.abs().amax(-1, keepdim=True) / 127).clamp_min(2**-24).half().float()
-        xq = ((xf / scale).round().clamp(-127, 127) * scale).bfloat16()
-        if self.packed_linear is not None:
-            return self.packed_linear(xq, self.codes, self.scale, self.offset)
-        return nn.functional.linear(
-            xq.float(), self.dequantize(torch.float32)
-        ).bfloat16()
+        return self.packed_linear(
+            _quantize_activation(x), self.codes, self.scale, self.offset
+        )
 
 
 class _Norm(nn.Module):
@@ -77,9 +83,19 @@ class _Embedding(_PackedWeight):
 
 
 def replace_8da4w_weights(model: nn.Module, *, packed_linear=None) -> None:
-    """Replace packed linears and embeddings for export and preserve FP32 RMSNorm gains."""
-    from executorch.examples.models.muse_glimmer.model import Int4WeightInt8ActTensor
+    """Replace decoder weights for export, preserving FP32 RMSNorm gains.
+
+    An optional packed_linear(xq, codes, scale, offset) receives BF16 [..., K]
+    activations after per-token A8 quantization and dequantization. The uint8
+    codes have shape [N, K/2], with the even weight in the low nibble. The FP16
+    scale and offset both have shape [N, K/group_size]. Reconstruct each weight
+    as (q + offset) * scale. The eager reference rounds that weight to BF16
+    before the dot. The operator returns a BF16 tensor of shape [..., N].
+    """
     from executorch.examples.models.muse_glimmer.model.model import RMSNorm
+    from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import (
+        Int4WeightInt8ActTensor,
+    )
 
     for name, child in list(model.named_modules()):
         if isinstance(child, (nn.Linear, nn.Embedding)):
@@ -89,11 +105,12 @@ def replace_8da4w_weights(model: nn.Module, *, packed_linear=None) -> None:
                 )
             if isinstance(child, nn.Linear) and child.bias is not None:
                 raise ValueError(f"Expected a bias-free decoder projection for {name}")
-            replacement = (
-                _Linear(child.weight, packed_linear)
-                if isinstance(child, nn.Linear)
-                else _Embedding(child.weight)
-            )
+            if isinstance(child, nn.Embedding):
+                replacement = _Embedding(child.weight)
+            elif packed_linear is None:
+                replacement = _Linear(child.weight)
+            else:
+                replacement = _PackedLinear(child.weight, packed_linear)
             model.set_submodule(name, replacement)
         elif isinstance(child, RMSNorm):
             model.set_submodule(name, _Norm(child))
