@@ -4,18 +4,16 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Temporary export transform for the packed TorchAO 8da4w decoder.
+"""Export transform for the packed TorchAO 8da4w decoder.
 
-Express activation quantization with PyTorch ops and keep weight codes packed
-behind torchao::dequantize_int4_tensor. A backend can lower dequantize + linear
-or embedding to its own kernels. MLX uses its existing affine INT4 matmul and
-embedding gather until dedicated 8da4w kernels are available.
+The activation graph applies per-token A8 quantization once. Backends can
+supply a linear operator that consumes the original packed codes, FP16 scales
+and fractional offsets. MLX reconstructs and rounds each weight to BF16
+before accumulation. The generic dequantize-plus-linear path uses FP32
+reconstructed weights. Embeddings only dequantize the selected weight rows.
 
-Linear uses FP32 reconstructed weights and rounds the result to BF16. The eager
-checkpoint rounds each reconstructed weight to BF16 before the dot product.
-An overflowing FP16 activation scale raises in eager and produces NaNs in the
-exported linear. MLX stores FP32 scales and biases and uses FP32 matmul inputs.
-For group size 256 it repeats each metadata pair for two 128-weight groups.
+The activation graph assumes each per-token scale fits in FP16. Overflow
+produces NaNs in the exported linear and raises in the eager checkpoint.
 """
 
 import torch
@@ -38,12 +36,30 @@ class _PackedWeight(nn.Module):
         )
 
 
+def _activation_qdq(x):
+    # Reproduce the checkpoint's symmetric per-token A8 quantize/dequantize.
+    xf = x.bfloat16().float()
+    scale = (xf.abs().amax(-1, keepdim=True) / 127).clamp_min(2**-24).half().float()
+    return ((xf / scale).round().clamp(-127, 127) * scale).bfloat16()
+
+
+class _BackendLinear(nn.Module):
+    def __init__(self, weight, packed_linear):
+        super().__init__()
+        self.register_buffer("codes", weight.codes.detach())
+        self.register_buffer("scale", weight.scale.detach())
+        self.register_buffer("offset", weight.offset.detach())
+        self.packed_linear = packed_linear
+
+    def forward(self, x):
+        return self.packed_linear(
+            _activation_qdq(x), self.codes, self.scale, self.offset
+        )
+
+
 class _Linear(_PackedWeight):
     def forward(self, x):
-        # Reproduce the checkpoint's symmetric per-token A8 quantize/dequantize.
-        xf = x.bfloat16().float()
-        scale = (xf.abs().amax(-1, keepdim=True) / 127).clamp_min(2**-24).half().float()
-        xq = ((xf / scale).round().clamp(-127, 127) * scale).bfloat16()
+        xq = _activation_qdq(x)
         return nn.functional.linear(
             xq.float(), self.dequantize(torch.float32)
         ).bfloat16()
@@ -68,7 +84,7 @@ class _Embedding(_PackedWeight):
         return nn.functional.embedding(ids, self.dequantize(torch.float32)).bfloat16()
 
 
-def replace_8da4w_weights(model: nn.Module) -> None:
+def replace_8da4w_weights(model: nn.Module, *, packed_linear=None) -> None:
     """Replace eager tensor subclasses with export modules that retain the packed weight codes."""
     from executorch.examples.models.muse_glimmer._quantize_ptq import (
         Int4WeightInt8ActTensor,
@@ -83,11 +99,12 @@ def replace_8da4w_weights(model: nn.Module) -> None:
                 )
             if isinstance(child, nn.Linear) and child.bias is not None:
                 raise ValueError(f"Expected a bias-free decoder projection for {name}")
-            replacement = (
-                _Linear(child.weight)
-                if isinstance(child, nn.Linear)
-                else _Embedding(child.weight)
-            )
+            if isinstance(child, nn.Embedding):
+                replacement = _Embedding(child.weight)
+            elif packed_linear is None:
+                replacement = _Linear(child.weight)
+            else:
+                replacement = _BackendLinear(child.weight, packed_linear)
             model.set_submodule(name, replacement)
         elif isinstance(child, RMSNorm):
             model.set_submodule(name, _Norm(child))

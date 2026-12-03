@@ -139,14 +139,9 @@ def export_and_lower(
         if not 1 <= max_prefill_chunk <= config.max_seq_len:
             raise ValueError("max_prefill_chunk must be within [1, max_seq_len]")
     if torchao_checkpoint:
-        from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (
-            replace_8da4w_weights,
-        )
-
         if activation_dtype != torch.bfloat16:
             raise ValueError("TorchAO 8da4w export requires bfloat16 activations")
-        common.require_torchao_export_backend(backend)
-        replace_8da4w_weights(model)
+        common.transform_torchao_model(model, backend)
     if backend == "cuda" and use_offgraph_kv_cache:
         if vision_fp32_mm != "none":
             raise ValueError("CUDA batching does not support vision_fp32_mm")

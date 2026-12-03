@@ -64,6 +64,18 @@ def require_torchao_export_backend(backend: str) -> None:
         )
 
 
+def transform_torchao_model(model, backend: str) -> None:
+    require_torchao_export_backend(backend)
+    from executorch.backends.mlx.custom_kernel_ops.fractional_int4_linear import (
+        fractional_int4_linear,
+    )
+    from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (
+        replace_8da4w_weights,
+    )
+
+    replace_8da4w_weights(model, packed_linear=fractional_int4_linear)
+
+
 def activation_dtype_for_cli(parser, backend, requested, *, torchao_flag=None):
     if torchao_flag:
         if requested not in (None, "bfloat16"):
