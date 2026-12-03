@@ -41,6 +41,13 @@ find_arg(const Node& node, std::string_view name, size_t positional);
 const NamedArgument&
 require_arg(const Node& node, std::string_view name, size_t positional);
 
+struct FillParameter {
+  std::string_view name;
+  size_t position;
+};
+
+std::optional<FillParameter> fill_parameter(std::string_view op);
+
 std::vector<ValueId> output_ids(const Node& node);
 
 int64_t normalize_dim(int64_t dim, size_t rank);
@@ -67,6 +74,8 @@ struct InputSlot {
   TensorMeta meta;
   std::vector<int64_t> sizes;
   std::vector<uint8_t> bytes;
+
+  std::vector<uint8_t> upload_bytes() const;
 };
 
 struct OutputSlot {
@@ -243,6 +252,8 @@ class GraphBuilder {
       bool exact_topk,
       bool exact_gelu,
       bool f32_accumulation,
+      bool flash_attention,
+      bool f32_attention_kv,
       const OffGraphCacheBinding* offgraph_cache = nullptr);
 
   GraphInstance build();
@@ -371,6 +382,8 @@ class GraphBuilder {
   void lower_batch_norm(const Node& node);
   void lower_max_pool2d(const Node& node);
   void lower_mean(const Node& node);
+  void lower_reflection_pad(const Node& node, size_t spatial_dims);
+  void lower_log10(const Node& node);
   void lower_sum(const Node& node);
   bool lower_sum_of_slices(const Node& node);
   void lower_amax(const Node& node);
@@ -393,6 +406,11 @@ class GraphBuilder {
   void lower_topk(const Node& node);
   ggml_tensor* softmax_rows(ValueId id) const;
   void set_as_output_type(ValueId id, TensorRef result);
+  void lower_where(const Node& node);
+  ggml_tensor* broadcast_f32(
+      const TensorRef& ref,
+      const std::vector<int64_t>& sizes);
+  void lower_full(const Node& node, const std::vector<int64_t>& sizes);
   ggml_tensor* last_dim_gather(ggml_tensor* table, ggml_tensor* indices);
   void lower_slice(const Node& node, bool copy);
   void lower_select(const Node& node, bool copy);
@@ -405,8 +423,16 @@ class GraphBuilder {
   void lower_update_cache(const Node& node);
   TensorRef active_cache(const TensorRef& cache, int64_t length);
   TensorRef causal_mask(int64_t tokens, int64_t keys, int64_t start);
+  // Attention of q [D, T, H, B] over k, v [D, keys, Hkv, B] under an
+  // additive mask, as [Dv, H, T, B].
+  ggml_tensor* attend(
+      ggml_tensor* q,
+      ggml_tensor* k,
+      ggml_tensor* v,
+      ggml_tensor* mask,
+      float scale);
   void lower_custom_sdpa(const Node& node);
-  enum class Comparison { Le, Lt, Ne };
+  enum class Comparison { Le, Lt, Ge, Ne };
   void lower_compare(const Node& node, Comparison comparison);
   void lower_arange(const Node& node);
   DynamicQuant dynamic_quant_arg(
@@ -424,6 +450,7 @@ class GraphBuilder {
   ggml_tensor*
   attention_mask(ValueId id, int64_t tokens, int64_t start, int64_t keys);
   void lower_sdpa(const Node& node);
+  ggml_tensor* attention_kv(ggml_tensor* kv) const;
   void lower_update_and_attend(const Node& node);
   void lower_sym_size(const Node& node);
   int64_t symbolic_operand(const Argument& arg) const;
@@ -451,6 +478,9 @@ class GraphBuilder {
   bool exact_gelu_;
   // Matrix multiplies with an F16 operand request F32 accumulation.
   bool f32_accumulation_;
+  bool flash_attention_;
+  // GgmlEngineOptions::f32_attention_kv_for_testing.
+  bool f32_attention_kv_;
   const OffGraphCacheBinding* offgraph_cache_;
   std::vector<RuntimeValue> values_;
   std::map<std::pair<ValueId, int64_t>, ggml_tensor*> attention_masks_;

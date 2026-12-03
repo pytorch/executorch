@@ -935,16 +935,16 @@ ScalarType compare_dtype(
 
 } // namespace
 
-// Comparisons produce 0/1 floats, with a and b in F32: a < b is step(b - a),
-// a != b is step(step(a - b) + step(b - a) + n) and a <= b is
-// 1 - step(step(a - b) + n), where n is positive where an operand is NaN
-// (step(NaN) is 0, and equal infinities also differ by NaN); integer and bool
-// operands hold no NaN, so le leaves n out for them. Each operand is first
-// rounded to its own dtype (a lowering may have left an F16 result in F32),
-// then to the dtype eager compares in when that is F16 or BF16; a scalar takes
-// a tensor's dtype within its category. Two integers compare exactly, which F32
-// matches within +-2^24, so integer operands must be ones F32 holds exactly
-// (see require_exact_integers). Every comparison also defers integers computed
+// Comparisons produce 0/1 floats, with d = a - b and positive n where an
+// operand is NaN. a <= b is 1 - step(step(d) + n), a >= b is
+// 1 - step(step(-d) + n), a < b is step(-d), and a != b is
+// step(step(d) + step(-d) + n). Non-strict comparisons omit n for integer
+// and bool operands. Each operand is first rounded to its own dtype (a lowering
+// may have left an F16 result in F32), then to the dtype eager compares in
+// when that is F16 or BF16; a scalar takes a tensor's dtype within its
+// category. Two integers compare exactly, which F32 matches within +-2^24, so
+// integer operands must be ones F32 holds exactly (see
+// require_exact_integers). Every comparison also defers integers computed
 // from those by adds and subtracts, such as the positions an attention mask
 // compares, to the host, which bounds each integer of that computation within
 // +-2^24 from constants and shapes, or else on every run. F32 then keeps the
@@ -956,6 +956,7 @@ void GraphBuilder::lower_compare(const Node& node, Comparison comparison) {
   ggml_context* ctx = instance_.context.get();
   const std::string op = comparison == Comparison::Le ? "le"
       : comparison == Comparison::Lt                  ? "lt"
+      : comparison == Comparison::Ge                  ? "ge"
                                                       : "ne";
   const ScalarType left_dtype =
       method_.graph.value(left_id).tensor_meta().dtype;
@@ -970,13 +971,14 @@ void GraphBuilder::lower_compare(const Node& node, Comparison comparison) {
   };
   ggml_tensor* difference = nullptr;
   const bool equality = comparison == Comparison::Ne;
-  // Positive where an operand is NaN, for ne, and for le of floating operands.
+  // Positive where an operand is NaN, for equality and non-strict comparisons.
   ggml_tensor* nan_operand = nullptr;
   std::vector<int64_t> sizes = left.sizes;
+  // Non-strict comparisons also read nan_operand for floating operands.
   const auto needs_nan = [&](ScalarType dtype) {
     return equality ||
-        (comparison == Comparison::Le && !is_integer(dtype) &&
-         dtype != ScalarType::Bool);
+        ((comparison == Comparison::Le || comparison == Comparison::Ge) &&
+         !is_integer(dtype) && dtype != ScalarType::Bool);
   };
   if (other.arg.kind() == ArgKind::Tensor) {
     const ValueId right_id = other.arg.as_tensor().id;
@@ -1029,9 +1031,12 @@ void GraphBuilder::lower_compare(const Node& node, Comparison comparison) {
   }
   ggml_tensor* result = nullptr;
   switch (comparison) {
-    case Comparison::Le: {
-      // A NaN operand makes a <= b false, as in eager.
-      ggml_tensor* above = ggml_step(ctx, difference);
+    case Comparison::Le:
+    case Comparison::Ge: {
+      // A NaN operand makes either non-strict comparison false.
+      ggml_tensor* ordered_difference =
+          comparison == Comparison::Ge ? ggml_neg(ctx, difference) : difference;
+      ggml_tensor* above = ggml_step(ctx, ordered_difference);
       if (nan_operand != nullptr) {
         above = ggml_step(ctx, ggml_add(ctx, above, nan_operand));
       }
@@ -1066,6 +1071,20 @@ void GraphBuilder::set_as_output_type(ValueId id, TensorRef result) {
     }
   }
   set(id, std::move(result));
+}
+
+void GraphBuilder::lower_log10(const Node& node) {
+  const ValueId id = tensor_arg_id(node, "self", 0);
+  if (method_.graph.value(id).tensor_meta().dtype != ScalarType::Float) {
+    throw std::runtime_error("ggml: log10 requires float32 input");
+  }
+  const TensorRef input = tensor(id);
+  require_f32(node, input.tensor);
+  ggml_context* ctx = instance_.context.get();
+  constexpr float kInvLn10 = 0.4342944819032518f;
+  ggml_tensor* result =
+      ggml_scale(ctx, ggml_log(ctx, contiguous(input.tensor)), kInvLn10);
+  set_single_output(node, TensorRef{result, input.sizes});
 }
 
 // 1 where x is NaN, else 0, in F32: |x| + 1 is NaN only for a NaN x.
@@ -1137,6 +1156,135 @@ void GraphBuilder::lower_softplus(const Node& node) {
       TensorRef{
           reshape(ctx, ggml_get_rows(ctx, candidates, picks), input.sizes),
           input.sizes});
+}
+
+// `ref` in F32, repeated to `sizes` if it broadcasts, contiguous.
+ggml_tensor* GraphBuilder::broadcast_f32(
+    const TensorRef& ref,
+    const std::vector<int64_t>& sizes) {
+  ggml_context* ctx = instance_.context.get();
+  ggml_tensor* t = as_f32(ref.tensor);
+  if (reversed_extents(ref.sizes) != reversed_extents(sizes)) {
+    t = ggml_repeat(ctx, t, new_tensor(ctx, GGML_TYPE_F32, sizes));
+  }
+  return contiguous(t);
+}
+
+void GraphBuilder::lower_where(const Node& node) {
+  const ValueId condition_id = tensor_arg_id(node, "condition", 0);
+  if (method_.graph.value(condition_id).tensor_meta().dtype !=
+      ScalarType::Bool) {
+    throw std::runtime_error("ggml: where's condition must be a bool tensor");
+  }
+  const TensorRef condition = tensor(condition_id);
+  const ValueId output = output_ids(node).at(0);
+  const bool integer_output =
+      is_integer(method_.graph.value(output).tensor_meta().dtype);
+  ggml_context* ctx = instance_.context.get();
+  const auto candidate = [&](const char* name, size_t index) {
+    const ValueId id = tensor_arg_id(node, name, index);
+    TensorRef ref = tensor(id);
+    const ScalarType dtype = method_.graph.value(id).tensor_meta().dtype;
+    if (dtype == ScalarType::Bool) {
+      ref.tensor =
+          ggml_step(ctx, ggml_abs(ctx, contiguous(as_f32(ref.tensor))));
+    } else if (integer_output) {
+      if (!is_integer(dtype)) {
+        throw std::runtime_error(
+            "ggml: floating where candidate for integer output");
+      }
+      require_exact_integers(
+          id, std::string("where's ") + name, /*defer_to_host=*/true);
+    }
+    return ref;
+  };
+  const TensorRef self = candidate("self", 1);
+  const TensorRef other = candidate("other", 2);
+  const std::vector<int64_t> sizes = broadcast_shape(
+      broadcast_shape(condition.sizes, self.sizes), other.sizes);
+  const auto count = static_cast<int64_t>(checked_numel(sizes));
+  if (count == 0) {
+    throw std::runtime_error(
+        "ggml: tensors without elements are not supported");
+  }
+  ggml_tensor* self_values = broadcast_f32(self, sizes);
+  ggml_tensor* other_rows =
+      ggml_reshape_3d(ctx, broadcast_f32(other, sizes), 1, 1, count);
+  ggml_tensor* truth =
+      ggml_step(ctx, ggml_abs(ctx, broadcast_f32(condition, sizes)));
+  ggml_tensor* picks =
+      ggml_cast(ctx, ggml_reshape_2d(ctx, truth, 1, count), GGML_TYPE_I32);
+  ggml_tensor* result;
+  if (gpu_ && count <= std::numeric_limits<int>::max() / 2) {
+    // CUDA and HIP scatter one element per thread. False entries overwrite
+    // self in the first plane and true entries write to the scratch plane.
+    // The pad kernel indexes both planes in signed 32-bit arithmetic.
+    ggml_tensor* planes =
+        ggml_pad(ctx, ggml_reshape_1d(ctx, self_values, count), 0, 1, 0, 0);
+    ggml_tensor* rows =
+        ggml_view_3d(ctx, planes, 1, 2, count, planes->nb[1], planes->nb[0], 0);
+    result = ggml_view_1d(
+        ctx, ggml_set_rows(ctx, rows, other_rows, picks), count, 0);
+  } else {
+    ggml_tensor* candidates = ggml_concat(
+        ctx,
+        other_rows,
+        ggml_reshape_3d(ctx, self_values, 1, 1, count),
+        /*dim=*/1);
+    result = ggml_get_rows(ctx, candidates, picks);
+  }
+  set_as_output_type(output, TensorRef{reshape(ctx, result, sizes), sizes});
+}
+
+// ggml_fill only writes, so the tensor it takes the shape from is never read.
+// The size must fit the declared output, whose bounds the package's limits
+// hold, before a tensor of that size is made.
+void GraphBuilder::lower_full(
+    const Node& node,
+    const std::vector<int64_t>& sizes) {
+  const std::vector<ValueId> ids = output_ids(node);
+  if (ids.size() != 1) {
+    throw std::runtime_error(
+        "ggml: " + node.target + " must produce one tensor");
+  }
+  const TensorMeta& meta = method_.graph.value(ids.front()).tensor_meta();
+  if (!meta.accepts_sizes(sizes)) {
+    throw std::runtime_error(
+        "ggml: " + node.target + "'s size does not fit its output");
+  }
+  const auto [fill_name, fill_position] =
+      fill_parameter(op_key(node.target)).value();
+  const NamedArgument& fill = require_arg(node, fill_name, fill_position);
+  double value = fill.arg.kind() == ArgKind::Bool
+      ? (bool_arg(node, fill_name, fill_position, false) ? 1.0 : 0.0)
+      : float_arg(node, fill_name, fill_position, 0.0);
+  const ScalarType dtype = meta.dtype;
+  if (dtype == ScalarType::Bool) {
+    value = value != 0.0 ? 1.0 : 0.0;
+  }
+  if (is_integer(dtype)) {
+    if (!std::isfinite(value)) {
+      throw std::runtime_error(
+          "ggml: " + node.target + " needs a finite integer fill value");
+    }
+    value = std::trunc(value);
+    if (std::abs(value) > static_cast<double>(kExactF32Integer)) {
+      throw std::out_of_range(
+          "ggml: " + node.target +
+          "'s integer fill value is outside +-2^24, which F32 holds exactly");
+    }
+  }
+  ggml_context* ctx = instance_.context.get();
+  // ggml fills F32 and F16 tensors; other dtypes fill in F32 and convert.
+  if (dtype == ScalarType::Half) {
+    ggml_tensor* result = ggml_fill(
+        ctx, new_tensor(ctx, GGML_TYPE_F16, sizes), static_cast<float>(value));
+    set(ids.front(), TensorRef{result, sizes});
+    return;
+  }
+  ggml_tensor* result = ggml_fill(
+      ctx, new_tensor(ctx, GGML_TYPE_F32, sizes), static_cast<float>(value));
+  set_as_output_type(ids.front(), TensorRef{result, sizes});
 }
 
 } // namespace ptn::ggml_detail

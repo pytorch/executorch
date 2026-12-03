@@ -345,6 +345,23 @@ class TestProgramManagers(unittest.TestCase):
 
         to_edge(export(M(), (torch.randn(4),))).to_executorch()
 
+    def test_sort(self):
+        class Sort(torch.nn.Module):
+            def forward(self, x):
+                values, indices = torch.sort(x, descending=True, stable=True)
+                return torch.sort(x).values, values, indices
+
+        model = Sort()
+        x = torch.tensor([[2.0, 1.0], [0.0, -1.0]]).repeat(1, 16)
+        program = to_edge(export(model, (x,))).to_executorch()
+        stable_sorts = program.exported_program().graph.find_nodes(
+            op="call_function", target=torch.ops.aten.sort.values_stable
+        )
+        self.assertEqual(len(stable_sorts), 1)
+        self.assertIs(stable_sorts[0].kwargs["stable"], True)
+        module = _load_for_executorch_from_buffer(program.buffer)
+        torch.testing.assert_close(tuple(module.forward((x,))), model(x))
+
     def test_embedding_bag_frozen_weight(self):
         model = torch.nn.EmbeddingBag(10, 3, mode="sum").requires_grad_(False)
         inputs = (torch.tensor([1, 2, 4, 5, 4, 3]), torch.tensor([0, 2, 4]))

@@ -1184,6 +1184,91 @@ class TestVulkanPasses(unittest.TestCase):
         self.assertEqual(tuple(fused_out.shape), (6, 32))
         self.assertTrue(torch.allclose(fused_out, eager_ref, atol=1e-3, rtol=1e-3))
 
+    def test_fuse_q4gsw_linear_with_shared_weight(self):
+        """A weight-only quantized linear called twice (one weight, two linears)
+        must fuse both calls with the same group size: the weight is packed on
+        the first match, so the second one cannot derive the group size from the
+        packed tensor's shape.
+        """
+        import executorch.backends.vulkan.custom_ops_lib  # noqa: registers et_vk ops
+        from torchao.quantization.granularity import PerGroup
+        from torchao.quantization.quant_api import IntxWeightOnlyConfig, quantize_
+        from torchao.utils import unwrap_tensor_subclass
+
+        class TwiceLinear(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(64, 64, bias=False)
+
+            def forward(self, x):
+                return self.linear(torch.relu(self.linear(x)))
+
+        model = TwiceLinear().eval()
+        quantize_(
+            model,
+            IntxWeightOnlyConfig(weight_dtype=torch.int4, granularity=PerGroup(32)),
+        )
+        unwrap_tensor_subclass(model)
+
+        sample_inputs = (torch.randn(3, 64),)
+        eager_ref = model(*sample_inputs)
+
+        program = torch.export.export(model, sample_inputs, strict=True)
+        edge_program = to_edge(
+            program,
+            compile_config=EdgeCompileConfig(_check_ir_validity=False),
+        )
+        ep = edge_program._edge_programs["forward"]
+        fuse_pass = FusePatternsPass()
+        fuse_pass._exported_program = ep
+        result = fuse_pass.call(ep.graph_module)
+
+        self.assertTrue(result.modified)
+        gm = ep.graph_module
+        fused = [
+            n
+            for n in gm.graph.nodes
+            if get_target_canonical_name(n) == "linear_q4gsw.default"
+        ]
+        self.assertEqual(len(fused), 2)
+        self.assertEqual(fused[0].args[1], fused[1].args[1])
+        self.assertEqual([n.args[3] for n in fused], [32, 32])
+
+        fused_out = ep.module()(*sample_inputs)
+        self.assertTrue(torch.allclose(fused_out, eager_ref, atol=1e-3, rtol=1e-3))
+
+    def test_rms_norm_fuses_only_a_shared_weight_vector(self):
+        """The fused et_vk.rms_norm scales every row by one [D] weight, so a
+        per-row weight ([rows, D]) must stay unfused."""
+
+        class RmsNorm(torch.nn.Module):
+            def __init__(self, weight_shape):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.randn(weight_shape))
+
+            def forward(self, x):
+                rstd = torch.rsqrt(torch.mean(x * x, dim=-1, keepdim=True) + 1e-6)
+                return x * rstd * self.weight
+
+        for weight_shape, input_shape, expected in (
+            ((16,), (4, 16), 1),
+            ((4, 16), (4, 16), 0),
+            ((1,), (), 0),
+        ):
+            with self.subTest(weight_shape=weight_shape, input_shape=input_shape):
+                model = RmsNorm(weight_shape).eval()
+                sample_inputs = (torch.randn(input_shape),)
+                eager_ref = model(*sample_inputs)
+                ep = export_to_edge(model, sample_inputs)
+                fuse_pass = FusePatternsPass()
+                fuse_pass._exported_program = ep
+                fuse_pass.call(ep.graph_module)
+                self.assertEqual(
+                    op_node_count(ep.graph_module, "rms_norm.default"), expected
+                )
+                if expected == 0:
+                    torch.testing.assert_close(ep.module()(*sample_inputs), eager_ref)
+
     def test_torchao_quantized_embedding_rejects_bad_embed_dim(self):
         """A torchao 4-bit quantized embedding whose embed_dim is not a multiple
         of 32 must NOT fuse: the runtime shader asserts embed_dim % 32 == 0
