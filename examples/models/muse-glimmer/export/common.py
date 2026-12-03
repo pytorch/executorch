@@ -78,6 +78,14 @@ def require_torchao_export_backend(backend: str) -> None:
         )
 
 
+def transform_torchao_model_for_mlx(model) -> None:
+    from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (
+        replace_8da4w_weights,
+    )
+
+    replace_8da4w_weights(model)
+
+
 def activation_dtype_for_cli(parser, backend, requested, *, torchao_flag=None):
     if torchao_flag:
         if requested not in (None, "bfloat16"):
