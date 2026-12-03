@@ -30,6 +30,7 @@ from executorch.backends.xnnpack.utils.utils import (
     COMPUTED_PARAM_TAG,
     get_input_node,
     is_depthwise_conv,
+    is_full_volume_conv3d,
     is_getitem,
     is_node,
     is_param_node,
@@ -511,9 +512,6 @@ class ConvolutionConfig(GEMMConfig):
     def _check_gemm(
         self, node: torch.fx.Node, ep: ExportedProgram
     ) -> Optional[List[torch.fx.Node]]:
-        """
-        Currently we have no support for convolution 3d
-        """
         deps = super()._check_gemm(node, ep)
         if deps is None:
             return None
@@ -524,9 +522,9 @@ class ConvolutionConfig(GEMMConfig):
         # stride, padding and dilation may each be a single value that ATen
         # broadcasts over every spatial dim.
         conv_dim = len(kernel_shape) - 2
-        if conv_dim > 2:
-            why(node, "Only support 1D + 2D Conv")
-            return None  # Only support 1D + 2D Conv
+        if conv_dim > 3:
+            why(node, "Only 1D, 2D and full-volume 3D convolutions are supported")
+            return None
 
         # Conv1d lowering inserts reshapes with at most one inferred dimension.
         if (
@@ -566,6 +564,28 @@ class ConvolutionConfig(GEMMConfig):
             )
             return None
         return deps
+
+    def _supports_bf16(self, node: torch.fx.Node) -> bool:
+        # A full-volume Conv3d uses fully connected's bf16 support.
+        return self.supports_bf16 or get_input_node(node, 1).meta["val"].dim() == 5
+
+    def get_deps(
+        self, node: torch.fx.Node, ep: ExportedProgram
+    ) -> Tuple[bool, List[torch.fx.Node]]:
+        weight, bias = node.args[1:3]
+        if weight.meta["val"].dim() != 5:
+            return super().get_deps(node, ep)
+
+        if (
+            ConfigPrecisionType.FP32 not in self.enabled_precision_types
+            or not is_full_volume_conv3d(node, ep)
+        ):
+            why(
+                node,
+                "Conv3d requires an unquantized full-volume projection with constant weights and bias",
+            )
+            return False, []
+        return True, [weight] if bias is None else [weight, bias]
 
     def _get_act_deps(
         self, node: torch.fx.Node, ep: ExportedProgram, precision: ConfigPrecisionType

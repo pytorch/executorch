@@ -9,6 +9,7 @@ from typing import Any, cast, List, Optional, Sequence, Tuple
 
 import torch
 
+from executorch.backends.xnnpack.utils.quant_utils import is_dequant
 from executorch.exir import ExportedProgram
 from executorch.exir.dialects._ops import ops as exir_ops
 
@@ -293,6 +294,41 @@ def get_groups_from_conv(conv_node: torch.fx.Node) -> int:
         return out_channels // out_groups
 
     raise RuntimeError(f"expected {conv_node} to be a conv or conv_transpose node")
+
+
+def is_full_volume_conv3d(node: torch.fx.Node, ep: ExportedProgram) -> bool:
+    """With one receptive field per example, any stride gives the same projection."""
+    x, weight, bias, _, padding, dilation, transposed, out_padding, groups = node.args
+    features = x.meta["val"].shape[1:]
+    kernel = weight.meta["val"].shape
+    dtype = x.meta["val"].dtype
+    if (
+        dtype not in (torch.float32, torch.float16, torch.bfloat16)
+        or len(kernel) != 5
+        or groups != 1
+        or transposed
+        or any(padding)
+        or any(out_padding)
+        or any(d != 1 for d in dilation)
+        or not all(isinstance(d, int) for d in (*features, *kernel))
+        or features != kernel[1:]
+    ):
+        return False
+
+    signature = ep.graph_signature
+    params = [weight] if bias is None else [weight, bias]
+    if any(
+        not is_param_node(ep, p)
+        or p.meta["val"].dtype != dtype
+        or signature.inputs_to_buffers.get(p.name)
+        in signature.buffers_to_mutate.values()
+        for p in params
+    ):
+        return False
+
+    while x.target == exir_ops.edge.aten.view_copy.default:
+        x = x.args[0]
+    return not is_dequant(x)
 
 
 def is_depthwise_conv(

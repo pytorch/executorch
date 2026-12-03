@@ -16,6 +16,7 @@ from executorch.backends.xnnpack.operators.node_visitor import (
 from executorch.backends.xnnpack.serialization.xnnpack_graph_schema import (
     XNNGraph,
     XNNStaticReshape,
+    XNNTensorValue,
     XNode,
 )
 from executorch.backends.xnnpack.utils.utils import (
@@ -23,6 +24,7 @@ from executorch.backends.xnnpack.utils.utils import (
     get_input_node,
     PERM_NCHW_TO_NHWC,
 )
+from executorch.exir.dialects._ops import ops
 
 
 @register_node_visitor
@@ -48,6 +50,26 @@ class ViewCopyVisitor(NodeVisitor):
 
         # output
         output_id = vals_to_ids[node]
+
+        # A linear filter reshaped from an ordinary constant is still static.
+        # Describe the new shape using the original bytes and external-weight key.
+        source = xnn_graph.xvalues[input_id].xvalue_union
+        result = xnn_graph.xvalues[output_id].xvalue_union
+        if (
+            isinstance(source, XNNTensorValue)
+            and source.constant_buffer_idx
+            and isinstance(result, XNNTensorValue)
+            and source.datatype == result.datatype
+            and not input_node.meta.get("XNN_NHWC_NODE", False)
+            and not node.meta.get("XNN_NHWC_NODE", False)
+            and not result.flags
+            and all(
+                u.target == ops.edge.aten.linear.default and u.args[1] is node
+                for u in node.users
+            )
+        ):
+            result.constant_buffer_idx = source.constant_buffer_idx
+            return
 
         # input shape
         check_or_raise(
