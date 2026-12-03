@@ -156,6 +156,22 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
             $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
   )
 
+  if(TARGET native_batching)
+    # Skips unless ET_NATIVE_BATCHING_PTN names the output of
+    # llm/batching/export_toy_llm.py.
+    add_executable(native_batching_test llm/batching/test_native_executor.cpp)
+    target_link_libraries(
+      native_batching_test PRIVATE native_batching native_ggml_engine
+                                   GTest::gtest_main
+    )
+    add_test(NAME native_batching_test COMMAND native_batching_test)
+    target_compile_options(
+      native_batching_test
+      PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
+              $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
+    )
+  endif()
+
   add_executable(
     native_ggml_sample_test
     runtime/ggml/ggml_ptn_runner.cpp
@@ -328,6 +344,12 @@ if(EXECUTORCH_BUILD_NATIVE_CPU)
       # CPU engine: functionalize_aliases rejects the select.int view.
       gdn_float.recurrent_qwen35_f32
       gdn_float.recurrent_small_f32
+      # CPU engine has no provider for aten.silu.default.
+      silu_float.activation_bf16
+      silu_float.activation_f16
+      silu_float.activation_f32
+      moe_float.quantized_experts_top2_f32
+      moe_float.quantized_experts_top8_f32
       # CPU engine: functionalize_aliases rejects the expand view.
       moe_float.quantized_experts_top1_f32
       # CPU engine: provider selection fails (error 16).
