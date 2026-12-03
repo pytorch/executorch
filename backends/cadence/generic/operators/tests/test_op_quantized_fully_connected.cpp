@@ -116,8 +116,9 @@ TEST_F(
   EXPECT_TENSOR_EQ(out_pc, out_pt);
 }
 
-// The uint8 typed entry, on the first row of the linear test's input, with
-// the scale test_op_quantized_linear.cpp works out.
+// The uint8 typed entry, on the first row of the linear test's input.
+// Expected values are aot/ref_implementations.py's with the multiplier negated,
+// for the reason test_op_quantized_linear.cpp gives.
 TEST_F(GenericQuantizedFullyConnectedPerChannelTest, Asym8uPerTensor) {
   TensorFactory<ScalarType::Byte> tf_uint8;
   TensorFactory<ScalarType::Int> tf_int32;
