@@ -15,6 +15,9 @@
 #include <ATen/cpu/vec/vec.h>
 #endif // ET_USE_PYTORCH_HEADERS
 
+#include <array>
+#include <cstddef>
+#include <cstdint>
 #include <type_traits>
 
 #if defined(ET_USE_PYTORCH_HEADERS) && ET_USE_PYTORCH_HEADERS
@@ -146,3 +149,136 @@ T rsqrt(T x) {
 ET_INTERNAL_VECTORIZED_STD_FLOAT_BINARY_FUNC(atan2)
 ET_INTERNAL_VECTORIZED_STD_FLOAT_BINARY_FUNC(fmod)
 ET_INTERNAL_VECTORIZED_STD_FLOAT_BINARY_FUNC(pow)
+
+namespace executorch {
+inline namespace math {
+namespace internal {
+
+template <typename T>
+inline T wrapping_add(const T& val_a, const T& val_b) {
+  if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+    // Perform integer addition in an unsigned type at least as wide as
+    // unsigned int so narrow integer types do not promote to signed int,
+    // preserving ATen two's-complement wrap-around without signed overflow UB.
+    using UnsignedT = std::make_unsigned_t<T>;
+    using AddT = std::conditional_t<
+        sizeof(UnsignedT) < sizeof(unsigned int),
+        unsigned int,
+        UnsignedT>;
+    return static_cast<T>(static_cast<UnsignedT>(
+        static_cast<AddT>(static_cast<UnsignedT>(val_a)) +
+        static_cast<AddT>(static_cast<UnsignedT>(val_b))));
+  } else if constexpr (std::is_same_v<T, bool>) {
+    return val_a || val_b;
+  } else {
+    return val_a + val_b;
+  }
+}
+
+template <typename T>
+inline T wrapping_mul(const T& val_a, const T& val_b) {
+  if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+    // Perform integer multiplication in an unsigned type at least as wide as
+    // unsigned int so narrow integer types never promote to signed int before
+    // multiplying, preserving ATen two's-complement wrap-around without UB.
+    using UnsignedT = std::make_unsigned_t<T>;
+    using MulT = std::conditional_t<
+        sizeof(UnsignedT) < sizeof(unsigned int),
+        unsigned int,
+        UnsignedT>;
+    return static_cast<T>(static_cast<UnsignedT>(
+        static_cast<MulT>(static_cast<UnsignedT>(val_a)) *
+        static_cast<MulT>(static_cast<UnsignedT>(val_b))));
+  } else if constexpr (std::is_same_v<T, bool>) {
+    return val_a && val_b;
+  } else {
+    return val_a * val_b;
+  }
+}
+
+#if defined(ET_USE_PYTORCH_HEADERS) && ET_USE_PYTORCH_HEADERS
+template <typename T>
+inline at::vec::Vectorized<T> wrapping_add(
+    const at::vec::Vectorized<T>& val_a,
+    const at::vec::Vectorized<T>& val_b) {
+  if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+#if defined(CPU_CAPABILITY_AVX512) || defined(CPU_CAPABILITY_AVX2) || \
+    (defined(__aarch64__) && !defined(CPU_CAPABILITY_SVE256))
+    constexpr bool kHasWrappingVecAdd =
+        (std::is_signed_v<T> && sizeof(T) <= 8) || std::is_same_v<T, uint8_t>;
+#else
+    constexpr bool kHasWrappingVecAdd = false;
+#endif
+    if constexpr (kHasWrappingVecAdd) {
+      return val_a + val_b;
+    } else {
+      constexpr size_t kVecSize =
+          static_cast<size_t>(at::vec::Vectorized<T>::size());
+      alignas(at::vec::Vectorized<T>) std::array<T, kVecSize> a_vals{};
+      alignas(at::vec::Vectorized<T>) std::array<T, kVecSize> b_vals{};
+      alignas(at::vec::Vectorized<T>) std::array<T, kVecSize> out_vals{};
+      val_a.store(a_vals.data());
+      val_b.store(b_vals.data());
+      for (size_t i = 0; i < kVecSize; ++i) {
+        out_vals[i] = wrapping_add(a_vals[i], b_vals[i]);
+      }
+      return at::vec::Vectorized<T>::loadu(out_vals.data());
+    }
+  } else {
+    return val_a + val_b;
+  }
+}
+
+template <typename T>
+inline at::vec::Vectorized<T> wrapping_add(
+    const at::vec::Vectorized<T>& val_a,
+    const T& val_b) {
+  return wrapping_add(val_a, at::vec::Vectorized<T>(val_b));
+}
+
+template <typename T>
+inline at::vec::Vectorized<T> wrapping_mul(
+    const at::vec::Vectorized<T>& val_a,
+    const at::vec::Vectorized<T>& val_b) {
+  if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+#if defined(CPU_CAPABILITY_AVX512)
+    constexpr bool kHasWrappingVecMul =
+        (std::is_signed_v<T> && sizeof(T) <= 8) || std::is_same_v<T, uint8_t>;
+#elif defined(CPU_CAPABILITY_AVX2) || \
+    (defined(__aarch64__) && !defined(CPU_CAPABILITY_SVE256))
+    constexpr bool kHasWrappingVecMul =
+        (std::is_signed_v<T> && sizeof(T) <= 4) || std::is_same_v<T, uint8_t>;
+#else
+    constexpr bool kHasWrappingVecMul = false;
+#endif
+    if constexpr (kHasWrappingVecMul) {
+      return val_a * val_b;
+    } else {
+      constexpr size_t kVecSize =
+          static_cast<size_t>(at::vec::Vectorized<T>::size());
+      alignas(at::vec::Vectorized<T>) std::array<T, kVecSize> a_vals{};
+      alignas(at::vec::Vectorized<T>) std::array<T, kVecSize> b_vals{};
+      alignas(at::vec::Vectorized<T>) std::array<T, kVecSize> out_vals{};
+      val_a.store(a_vals.data());
+      val_b.store(b_vals.data());
+      for (size_t i = 0; i < kVecSize; ++i) {
+        out_vals[i] = wrapping_mul(a_vals[i], b_vals[i]);
+      }
+      return at::vec::Vectorized<T>::loadu(out_vals.data());
+    }
+  } else {
+    return val_a * val_b;
+  }
+}
+
+template <typename T>
+inline at::vec::Vectorized<T> wrapping_mul(
+    const T& val_a,
+    const at::vec::Vectorized<T>& val_b) {
+  return wrapping_mul(at::vec::Vectorized<T>(val_a), val_b);
+}
+#endif // ET_USE_PYTORCH_HEADERS
+
+} // namespace internal
+} // namespace math
+} // namespace executorch
