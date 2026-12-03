@@ -142,12 +142,14 @@ printf '%s=y\n' "${espnn_config}" > "${espnn_defaults}"
 # Runs a command with its output in a log, and shows the log's tail on failure.
 logged() {
     local log="${build_dir}/$1"
+    local start="${SECONDS}"
     shift
     if ! "$@" > "${log}" 2>&1; then
         tail -n 60 "${log}"
         echo "FAIL: see ${log}" >&2
         return 1
     fi
+    echo "${log##*/}: $((SECONDS - start))s"
 }
 while read -r -u 3 name atol rtol; do
     espnn_log_prefix="espnn-${espnn_kernels}-${name}"
@@ -198,8 +200,15 @@ if [[ "${espnn_kernels}" == optimized ]]; then
     logged "model-coverage-tests.log" python -m pytest -q -s \
         backends/espressif/test/models -k 'not implementation'
     # Stop on failure so later cases cannot overwrite its firmware and logs.
-    ESPRESSIF_BUILD_DIR="${build_dir}" python -m pytest \
-        -x -v --tb=short backends/espressif/test/ops \
+    # Each case builds firmware and runs the emulator in its own per-worker
+    # directory (see EspTester.test_implementation), so run the cases in
+    # parallel. Cap -n auto to the container's CPU quota: xdist counts the
+    # whole node. One torch thread per worker: a thread per core in every
+    # worker oversubscribes the machine, as in test_backend.sh's Cadence
+    # suite.
+    source .ci/scripts/pytest-parallelism.sh
+    ESPRESSIF_BUILD_DIR="${build_dir}" OMP_NUM_THREADS=1 python -m pytest \
+        -n auto -x -v --tb=short --durations=10 backends/espressif/test/ops \
         backends/espressif/test/models -k implementation \
         2>&1 | tee "${build_dir}/operator-library-tests.log"
     for sdkconfig in "${build_dir}"/operator-library-*/sdkconfig; do
