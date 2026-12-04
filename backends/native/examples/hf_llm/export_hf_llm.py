@@ -38,7 +38,10 @@ from collections.abc import Iterator
 import torch
 import torch.nn as nn
 from executorch.backends.native.custom_ops import gated_delta_rule_op
-from executorch.backends.native.examples.hf_llm.annotations import llm_annotations
+from executorch.backends.native.examples.hf_llm.annotations import (
+    checked_annotations,
+    llm_annotations,
+)
 from executorch.backends.native.examples.hf_llm.gguf_hf import (
     check_config_tensors,
     gguf_architecture,
@@ -1092,7 +1095,9 @@ def _parse_args() -> argparse.Namespace:
         default=0,
         help=f"Append eager logits for the first N of {len(_PROMPTS)} built-in "
         f"prompts, each a prefill and {_DECODE_STEPS} decode calls, as forward's "
-        "'golden' sample set; needs --output and a tokenizer in --model.",
+        "'golden' sample set, and check the llm names against transformers on "
+        "them, leaving out, with an error, any the check does not confirm; "
+        "needs --output and a tokenizer in --model.",
     )
     args = parser.parse_args()
     if not 0 <= args.samples <= len(_PROMPTS) or (args.samples and not args.output):
@@ -1139,18 +1144,33 @@ def _parse_args() -> argparse.Namespace:
 
 
 def _annotations(
-    wrapper: nn.Module, model: nn.Module, package: NativeProgramManager
+    wrapper: nn.Module,
+    model: nn.Module,
+    package: NativeProgramManager,
+    samples: SampleSet | None,
+    quantized_activations: bool,
 ) -> dict[str, dict[str, object]] | None:
-    """The llm names to save with `package`, or None if finding them fails: the
-    names are optional, so the package is then saved without them."""
+    """The llm names to save with `package`, checked against transformers on
+    `samples` when there are any, or None if finding or checking them fails:
+    the names are optional, so the package is then saved without them."""
     try:
-        return llm_annotations(wrapper, model, package)
+        annotations = llm_annotations(wrapper, model, package)
+        if samples is not None:
+            annotations = checked_annotations(
+                wrapper,
+                model,
+                package,
+                annotations,
+                samples.samples,
+                quantized_activations=quantized_activations,
+            )
+        return annotations
     except Exception:
         logger.exception("llm: saving without annotations.json")
         return None
 
 
-def main(
+def main(  # noqa: C901
     *, gguf_published: ModelInfo | None = None, gguf_endpoint: str | None = None
 ) -> None:
     """Export; programmatic callers may supply previously fetched HF file info."""
@@ -1247,11 +1267,18 @@ def main(
         for name, program in programs.items():
             report_lowering(program, name)
 
+        samples = (
+            golden_samples(wrapper, prompts, _DECODE_STEPS, prefill_tokens)
+            if prompts
+            else None
+        )
         if package is not None:
-            package.save(args.output, annotations=_annotations(wrapper, model, package))
+            annotations = _annotations(
+                wrapper, model, package, samples, args.quantize == "8da4w"
+            )
+            package.save(args.output, annotations=annotations)
             print(f"saved {args.output}")
-        if prompts:
-            samples = golden_samples(wrapper, prompts, _DECODE_STEPS, prefill_tokens)
+        if samples is not None:
             write_samples(args.output, "golden", samples)
             print(f"wrote {len(prompts)} golden samples")
 
