@@ -655,6 +655,9 @@ def _default_decomposition_table(
 
     decomps = default_decompositions()
     decomps[torch.ops.aten.normal.float_float] = _decompose_normal_float_float
+    # aten.bernoulli.default is in core ATen decompositions, but aten.bernoulli.p
+    # (from torch.bernoulli(x, p=...)) is not in core ATen or its decomposition table.
+    decomps[torch.ops.aten.bernoulli.p] = _decompose_bernoulli_p
     # Add edge specific decompositions
     additional_decomp_ops = [
         # TODO: Eventually this op should be added to the core decompo table, and will not
@@ -717,6 +720,25 @@ def _decompose_normal_float_float(
     )
     result = result * std + (complex(mean, mean) if output_dtype.is_complex else mean)
     return result.to(output_dtype) if compute_dtype != output_dtype else result
+
+
+def _decompose_bernoulli_p(
+    self: torch.Tensor,
+    p: float,
+    *,
+    generator: Optional[torch.Generator] = None,
+) -> torch.Tensor:
+    if generator is not None:
+        return NotImplemented  # pyre-ignore[7]: keeps the op undecomposed.
+    if not 0.0 <= p <= 1.0:
+        raise RuntimeError(f"bernoulli_ expects p to be in [0, 1], but got p={p}")
+
+    compute_dtype = (
+        self.dtype if self.dtype in (torch.float32, torch.float64) else torch.float32
+    )
+    return (torch.rand(self.shape, dtype=compute_dtype, device=self.device) < p).to(
+        self.dtype
+    )
 
 
 def dynamo_trace(
