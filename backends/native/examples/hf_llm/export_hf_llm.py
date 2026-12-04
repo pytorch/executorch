@@ -23,6 +23,8 @@ A linear-attention model's Gated DeltaNet rules export as
 ``native::gated_delta_rule``, or with ``--gdn_op aten`` as transformers' ATen
 ops. With the native op it also exports ``prefill``, taking 2 to
 ``--prefill_tokens`` prompt tokens per call and sharing ``forward``'s states.
+The package's ``annotations.json`` gives the ``llm`` names a runtime feature
+resolves, such as each decoder layer's input, as transformers defines them.
 """
 
 import argparse
@@ -36,6 +38,7 @@ from collections.abc import Iterator
 import torch
 import torch.nn as nn
 from executorch.backends.native.custom_ops import gated_delta_rule_op
+from executorch.backends.native.examples.hf_llm.annotations import llm_annotations
 from executorch.backends.native.examples.hf_llm.gguf_hf import (
     check_config_tensors,
     gguf_architecture,
@@ -49,7 +52,14 @@ from executorch.backends.native.examples.hf_llm.source_metadata import (
     gguf_source_metadata,
     resolve_hf_source,
 )
-from executorch.exir.native import Call, Sample, SampleSet, to_native, write_samples
+from executorch.exir.native import (
+    Call,
+    NativeProgramManager,
+    Sample,
+    SampleSet,
+    to_native,
+    write_samples,
+)
 from executorch.extension.llm.cache.hf_attention import register_offgraph_attention
 from executorch.extension.llm.cache.reference_cache import (
     CacheConfig,
@@ -101,6 +111,8 @@ from transformers.masking_utils import (
     sliding_window_overlay,
 )
 
+
+logger: logging.Logger = logging.getLogger(__name__)
 
 _OFFGRAPH_ATTENTION = "offgraph"
 
@@ -1126,6 +1138,18 @@ def _parse_args() -> argparse.Namespace:
     return args
 
 
+def _annotations(
+    wrapper: nn.Module, model: nn.Module, package: NativeProgramManager
+) -> dict[str, dict[str, object]] | None:
+    """The llm names to save with `package`, or None if finding them fails: the
+    names are optional, so the package is then saved without them."""
+    try:
+        return llm_annotations(wrapper, model, package)
+    except Exception:
+        logger.exception("llm: saving without annotations.json")
+        return None
+
+
 def main(
     *, gguf_published: ModelInfo | None = None, gguf_endpoint: str | None = None
 ) -> None:
@@ -1224,7 +1248,7 @@ def main(
             report_lowering(program, name)
 
         if package is not None:
-            package.save(args.output)
+            package.save(args.output, annotations=_annotations(wrapper, model, package))
             print(f"saved {args.output}")
         if prompts:
             samples = golden_samples(wrapper, prompts, _DECODE_STEPS, prefill_tokens)
