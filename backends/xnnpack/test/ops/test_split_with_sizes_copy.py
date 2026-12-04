@@ -7,84 +7,186 @@
 import unittest
 
 import torch
+from executorch.backends.xnnpack.partition.xnnpack_partitioner import XnnpackPartitioner
 from executorch.backends.xnnpack.test.tester import Tester
+from executorch.backends.xnnpack.test.tester.tester import ToEdgeTransformAndLower
 
 SPLIT = "executorch_exir_dialects_edge__ops_aten_split_with_sizes_copy_default"
 DELEGATE = "torch.ops.higher_order.executorch_call_delegate"
+DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+
+
+class Split(torch.nn.Module):
+    def __init__(self, sizes, dim):
+        super().__init__()
+        self.sizes = sizes
+        self.dim = dim
+
+    def forward(self, x):
+        return torch.split(x, self.sizes, self.dim)
+
+
+class SplitMul(Split):
+    def forward(self, x):
+        return [part * 2 for part in super().forward(x)]
+
+
+class ConvSplit(torch.nn.Module):
+    def __init__(self, sizes, dim):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(2, 6, 3, padding=1)
+        self.split = Split(sizes, dim)
+
+    def forward(self, x):
+        return self.split(self.conv(x))
+
+
+class QuantizedSplit(torch.nn.Module):
+    def __init__(self, output_scale, output_zero_point):
+        super().__init__()
+        self.output_scale = output_scale
+        self.output_zero_point = output_zero_point
+
+    def forward(self, x):
+        ops = torch.ops.quantized_decomposed
+        x = ops.dequantize_per_tensor.default(x, 0.25, 0, -128, 127, torch.int8)
+        return tuple(
+            ops.quantize_per_tensor.default(
+                part, self.output_scale, self.output_zero_point, -128, 127, torch.int8
+            )
+            for part in torch.split(x, [3, 5], 2)
+        )
+
+
+def lower(module, inputs, **kwargs):
+    return (
+        Tester(module, inputs, **kwargs)
+        .export()
+        .to_edge_transform_and_lower(
+            ToEdgeTransformAndLower(partitioners=[XnnpackPartitioner(enable_bf16=True)])
+        )
+    )
 
 
 class TestSplitWithSizesCopy(unittest.TestCase):
     def setUp(self):
         torch._dynamo.reset()
 
-    class Split(torch.nn.Module):
-        def __init__(self, sizes, dim):
-            super().__init__()
-            self.sizes = sizes
-            self.dim = dim
+    def _test_split(self, module, shape):
+        for dtype in DTYPES:
+            with self.subTest(dtype=dtype):
+                inputs = (torch.randn(shape).to(dtype),)
+                (
+                    lower(module, inputs)
+                    .check_count({DELEGATE: 1})
+                    .check_not([SPLIT])
+                    .to_executorch()
+                    .serialize()
+                    .run_method_and_compare_outputs(inputs=inputs, atol=0, rtol=0)
+                )
 
-        def forward(self, x):
-            return [part * 2 for part in torch.split(x, self.sizes, self.dim)]
+    def test_split_first_dim(self):
+        self._test_split(Split([1, 2], 0), (3, 4, 8))
 
-    def _test_split(self, module, inputs):
-        (
-            Tester(module, inputs)
-            .export()
-            .to_edge()
-            .check_count({SPLIT: 1})
-            .partition()
-            .check_count({DELEGATE: 1})
-            .check_not([SPLIT])
-            .to_executorch()
-            .serialize()
-            .run_method_and_compare_outputs()
-        )
+    def test_split_middle_dim(self):
+        self._test_split(Split([3, 1], 1), (2, 4, 5))
 
-    def test_fp32_split_last_dim(self):
-        self._test_split(self.Split([2, 5, 1], -1), (torch.randn(3, 4, 8),))
+    def test_split_last_dim(self):
+        self._test_split(Split([2, 5, 1], -1), (3, 4, 8))
 
-    def test_fp32_split_first_dim(self):
-        self._test_split(self.Split([1, 2], 0), (torch.randn(3, 4, 8),))
+    def test_split_4d(self):
+        self._test_split(Split([1, 3, 2], 2), (2, 3, 6, 4))
 
-    def test_fp32_split_middle_dim(self):
-        self._test_split(self.Split([3, 1], 1), (torch.randn(2, 4, 5),))
+    def test_split_outputs_used_by_ops(self):
+        self._test_split(SplitMul([4, 4], 1), (2, 8, 3))
 
-    def test_fp32_split_4d(self):
-        self._test_split(self.Split([1, 3, 2], 2), (torch.randn(2, 3, 6, 4),))
-
-    def test_fp16_split(self):
-        self._test_split(
-            self.Split([4, 4], 1), (torch.randn(2, 8, 3).to(torch.float16),)
-        )
-
-    def test_fp32_split_some_outputs_used(self):
+    def test_split_some_outputs_used(self):
         class SplitMiddle(torch.nn.Module):
             def forward(self, x):
-                return torch.split(x, [2, 3, 3], 1)[1] + 1
+                return torch.split(x, [2, 3, 3], 1)[1]
 
-        self._test_split(SplitMiddle(), (torch.randn(2, 8, 3),))
+        self._test_split(SplitMiddle(), (2, 8, 3))
+
+    def test_bf16_split_not_partitioned_without_enable_bf16(self):
+        (
+            Tester(Split([2, 2], 1), (torch.randn(2, 4, 3).to(torch.bfloat16),))
+            .export()
+            .to_edge_transform_and_lower()
+            .check_count({SPLIT: 1})
+        )
 
     def test_fp32_split_after_conv(self):
-        class ConvSplit(torch.nn.Module):
+        for sizes, dim in (([4, 2], 1), ([2, 3], 2), ([1, 1, 3], 3), ([3, 2], -1)):
+            with self.subTest(dim=dim):
+                inputs = (torch.randn(1, 2, 5, 5),)
+                (
+                    lower(ConvSplit(sizes, dim).eval(), inputs)
+                    .check_count({DELEGATE: 1})
+                    .check_not([SPLIT])
+                    .to_executorch()
+                    .serialize()
+                    .run_method_and_compare_outputs(inputs=inputs)
+                )
+
+    def test_fp32_conv_split_conv(self):
+        class ConvSplitConv(torch.nn.Module):
             def __init__(self):
                 super().__init__()
                 self.conv = torch.nn.Conv2d(2, 6, 3, padding=1)
+                self.conv_a = torch.nn.Conv2d(4, 3, 1)
+                self.conv_b = torch.nn.Conv2d(2, 3, 1)
 
             def forward(self, x):
                 a, b = torch.split(self.conv(x), [4, 2], 1)
-                return a.sum(dim=1, keepdim=True) + b.mean(dim=1, keepdim=True)
+                return self.conv_a(a) + self.conv_b(b)
 
+        inputs = (torch.randn(1, 2, 5, 5),)
         (
-            Tester(ConvSplit(), (torch.randn(1, 2, 5, 5),))
-            .export()
-            .to_edge_transform_and_lower()
+            lower(ConvSplitConv().eval(), inputs)
+            .check_count({DELEGATE: 1})
             .check_not([SPLIT])
+            .check_xnnpack_node_count({"XNNStaticSlice": 2, "XNNStaticTranspose": 2})
             .to_executorch()
             .serialize()
-            .run_method_and_compare_outputs()
+            .run_method_and_compare_outputs(inputs=inputs)
         )
 
-    def test_fp32_split_zero_size_not_partitioned(self):
+    def test_quantized_split(self):
+        inputs = (torch.arange(-32, 32, dtype=torch.int8).reshape(2, 4, 8),)
+        for scale, zero_point, portable_splits in (
+            (0.25, 0, 0),
+            (0.5, 0, 1),
+            (0.25, 1, 1),
+        ):
+            with self.subTest(scale=scale, zero_point=zero_point):
+                tester = (
+                    Tester(QuantizedSplit(scale, zero_point), inputs)
+                    .export()
+                    .to_edge_transform_and_lower()
+                )
+                tester.check_count({SPLIT: portable_splits})
+                if portable_splits == 0:
+                    tester.check_xnnpack_node_count(
+                        {"XNNStaticSlice": 2, "XNNConvert": 0}
+                    )
+                tester.to_executorch().serialize().run_method_and_compare_outputs(
+                    inputs=inputs, atol=0, rtol=0
+                )
+
+    def test_dynamic_shape_stays_portable(self):
+        batch = torch.export.Dim("batch", min=2, max=5)
+        tester = (
+            Tester(Split([2, 2], 1), (torch.randn(3, 4),), dynamic_shapes=({0: batch},))
+            .export()
+            .to_edge_transform_and_lower()
+            .check_count({SPLIT: 1, DELEGATE: 0})
+            .to_executorch()
+            .serialize()
+        )
+        for size in (2, 5):
+            tester.run_method_and_compare_outputs(inputs=(torch.randn(size, 4),))
+
+    def test_zero_size_piece_stays_portable(self):
         class SplitEmpty(torch.nn.Module):
             def forward(self, x):
                 a, b, c = torch.split(x, [3, 0, 2], 1)
@@ -100,7 +202,7 @@ class TestSplitWithSizesCopy(unittest.TestCase):
             .run_method_and_compare_outputs()
         )
 
-    def test_fp32_lstm_gates_in_one_partition_per_step(self):
+    def test_fp32_lstm_has_no_portable_split(self):
         class LSTM(torch.nn.Module):
             def __init__(self):
                 super().__init__()

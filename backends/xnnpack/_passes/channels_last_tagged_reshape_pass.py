@@ -87,8 +87,6 @@ class ChannelsLastTaggedReshapePass(XNNPACKPass):
     memory_sensitive_ops_nchw = {
         exir_ops.edge.aten.squeeze_copy.dim,
         exir_ops.edge.aten.unsqueeze_copy.default,
-        # The split offsets and sizes index the NCHW layout.
-        exir_ops.edge.aten.split_with_sizes_copy.default,
         exir_ops.edge.aten.linear.default,
         # XNNPACK softmax normalizes over the innermost dim, which is C in NHWC.
         exir_ops.edge.aten._softmax.default,

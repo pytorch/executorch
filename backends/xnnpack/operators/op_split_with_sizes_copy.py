@@ -4,22 +4,29 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-import operator
 from itertools import accumulate
 from typing import cast, Dict, List
 
 import torch
 from executorch.backends.transforms import get_shape
+from executorch.backends.xnnpack._passes.channels_last_tagged_reshape_pass import (
+    ChannelsLastTaggedReshapePass,
+)
 from executorch.backends.xnnpack.operators.node_visitor import (
     NodeVisitor,
     register_node_visitor,
 )
+from executorch.backends.xnnpack.operators.quant_params import QuantParams
 from executorch.backends.xnnpack.serialization.xnnpack_graph_schema import (
     XNNGraph,
     XNNStaticSlice,
     XNode,
 )
-from executorch.backends.xnnpack.utils.utils import check_or_raise, get_input_node
+from executorch.backends.xnnpack.utils.utils import (
+    check_or_raise,
+    get_input_node,
+    PERM_NCHW_TO_NHWC,
+)
 
 
 @register_node_visitor
@@ -37,7 +44,12 @@ class SplitWithSizesCopyVisitor(NodeVisitor):
         debug_handle: int,
     ) -> None:
         input_node = get_input_node(node, 0)
-        self.define_tensor(input_node, xnn_graph, vals_to_ids)
+        self.define_tensor(
+            input_node,
+            xnn_graph,
+            vals_to_ids,
+            quant_params=QuantParams.from_inputs(input_node, self._exported_program),
+        )
         input_id = vals_to_ids[input_node]
 
         check_or_raise(
@@ -52,19 +64,24 @@ class SplitWithSizesCopyVisitor(NodeVisitor):
         if dim < 0:
             dim += num_dims
         starts = [0] + list(accumulate(split_sizes))[:-1]
+        is_nhwc = node.meta.get(ChannelsLastTaggedReshapePass.XNN_NHWC_NODE, False)
 
         for user in node.users:
-            check_or_raise(
-                user.target == operator.getitem,
-                f"Expected split_with_sizes_copy users to be getitem, got {user.target}",
-            )
             index = cast(int, user.args[1])
-            self.define_tensor(user, xnn_graph, vals_to_ids)
+            self.define_tensor(
+                user,
+                xnn_graph,
+                vals_to_ids,
+                quant_params=QuantParams.from_outputs(user),
+            )
 
             offsets = [0] * num_dims
             offsets[dim] = starts[index]
             sizes = list(input_shape)
             sizes[dim] = split_sizes[index]
+            if is_nhwc:
+                offsets = [offsets[i] for i in PERM_NCHW_TO_NHWC]
+                sizes = [sizes[i] for i in PERM_NCHW_TO_NHWC]
 
             xnn_graph.xnodes.append(
                 XNode(
