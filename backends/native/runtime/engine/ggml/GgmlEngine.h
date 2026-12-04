@@ -116,7 +116,8 @@ struct GgmlEngineOptions {
   // RMS from eager; CUDA and HIP flash attention reads F16 keys and values
   // either way. Set: the CPU's flash attention reads F32 keys and values as
   // they are. Ops: scaled_dot_product_attention, the custom SDPA and
-  // update_and_attend; all backends.
+  // update_and_attend; all backends. Quantized off-graph K/V are converted to
+  // F32 before attention.
   bool f32_attention_kv_for_testing = false;
   // Testing only. Default (false): on CUDA and HIP, a mutable F32 buffer that
   // starts zeroed, that only row writes update and that only attention reads
@@ -125,7 +126,8 @@ struct GgmlEngineOptions {
   // F16 rows written once round them, so results match while decoding moves
   // half the cache bytes; a cache an attention without a GPU kernel reads
   // stays F32. Set: KV caches stay F32. In-graph caches only: an off-graph
-  // cache takes its storage from CacheConfig::kv_dtype. Ops: KV-cache buffers
+  // cache takes its storage from CacheConfig::kv_dtype and
+  // CacheConfig::layer_storage. Ops: KV-cache buffers
   // read by scaled_dot_product_attention and the custom SDPA; CUDA and HIP
   // only.
   bool f32_gpu_kv_cache_for_testing = false;
@@ -134,7 +136,8 @@ struct GgmlEngineOptions {
   // results. False (testing only): they are computed on every call.
   bool fold_constants = true;
   // Ops: scaled_dot_product_attention, the custom SDPA and
-  // kvcache.update_and_attend.
+  // kvcache.update_and_attend. Off: quantized off-graph K/V are converted to
+  // F32 before attention.
   GgmlFlashAttention flash_attention = GgmlFlashAttention::Auto;
 };
 
