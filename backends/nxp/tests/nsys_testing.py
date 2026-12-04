@@ -61,6 +61,8 @@ from executorch.backends.nxp.tests.utils import (
 from executorch.devtools.visualization.visualization_utils import (
     visualize_with_clusters,
 )
+
+from executorch.exir import ExecutorchProgramManager
 from filelock import FileLock
 from pytest import FixtureRequest
 from pytest_mock import MockerFixture
@@ -86,6 +88,7 @@ class ReferenceRunner(Enum):
     # FLOAT_ATEN_PYTHON = 3  # Not implemented.
     FLOAT_PYTORCH_PYTHON = 4
     QUANTIZED_CORTEX_M = 5
+    FLOAT_EXECUTORCH_CPP = 6
 
 
 def _get_dataset_cli_args(input_spec: list[ModelInputSpec], testing_dataset_dir):
@@ -255,20 +258,74 @@ def _run_non_delegated_executorch_program(
     return non_delegated_program.exported_program()
 
 
-def _save_non_quantized_fp32_executorch_program(
-    model,
+def _run_non_quantized_fp32_executorch_program(
+    non_quantized_model: torch.nn.Module | GraphModule,
     test_dir,
-    input_spec,
-) -> ExportedProgram:
-    non_quantized_program = to_edge_program(model, input_spec).to_executorch()
+    testing_dataset_dir,
+    input_spec: list[ModelInputSpec],
+    cpu_results_dir,
+):
+    """
+    Run non quantized FP32 CPP model on NSYS.
+
+    :param non_quantized_model: Non quantized FP32 model.
+    :param test_dir: Directory for saving test artifacts.
+    :param testing_dataset_dir: Directory containing testing data. The samples can be channels last (NHWC) or channels
+                                 first (NCHW). The format must match the input_spec.dim_order.
+    :param input_spec: List of ModelInputSpec defining the shape, type, and dimension order of each input.
+    :param cpu_results_dir: Directory where CPU results will be stored. The structure will match the existing structure
+                             of `npu_results_dir`.
+    :return: Exported ExecuTorch program.
+    """
+    non_quantized_program_manager, non_quantized_model_path = (
+        _save_non_quantized_fp32_executorch_program(
+            non_quantized_model,
+            test_dir,
+            input_spec,
+        )
+    )
+
+    dataset_cli, dataset_or_inputs = _get_dataset_cli_args(
+        input_spec, testing_dataset_dir
+    )
+    if any(spec.dim_order == torch.channels_last for spec in input_spec):
+        logger.warning(
+            "Some portable ops don't support channels last dim order format, e.g. "
+            "`aten::_native_batch_norm_legit_no_training.out`. The run may fail."
+        )
+
+    # Run program via nxp_executor_runner on NSYS
+    non_quantized_cmd = f"{NEUTRON_TEST_PATH} --model {non_quantized_model_path} {dataset_cli} {dataset_or_inputs} \
+        --output {cpu_results_dir} --firmware {NSYS_FIRMWARE_PATH} --nsys {NSYS_PATH} --nsys_config {NSYS_CONFIG_PATH}"
+    execute_cmd(non_quantized_cmd)
+
+    return non_quantized_program_manager
+
+
+def _save_non_quantized_fp32_executorch_program(
+    model: torch.nn.Module | GraphModule,
+    test_dir,
+    input_spec: list[ModelInputSpec],
+) -> tuple[ExecutorchProgramManager, str]:
+    """
+    Save non quantized FP32 model.
+
+    :param model: Any PyTorch/ExecuTorch model runnable directly in Python.
+    :param test_dir: Directory for saving test artifacts.
+    :param input_spec: List of ModelInputSpec defining the shape, type, and dimension order of each input.
+    :return: Tuple of exported ExecuTorch program and path to non quantized FP32 model.
+    """
+    non_quantized_program_manager = to_edge_program(model, input_spec).to_executorch()
 
     assert not graph_contains_any_of_ops(
-        non_quantized_program.exported_program().graph, [ExecutorchDelegateCall]
+        non_quantized_program_manager.exported_program().graph, [ExecutorchDelegateCall]
     ), "Delegated parts found in non-quantized FP32 program!"
 
-    save_pte_program(non_quantized_program, "model_non_quantized", test_dir)
+    non_quantized_model_path = save_pte_program(
+        non_quantized_program_manager, "model_non_quantized", test_dir
+    )
 
-    return non_quantized_program.exported_program()
+    return non_quantized_program_manager, non_quantized_model_path
 
 
 def _run_python_program(
@@ -281,7 +338,7 @@ def _run_python_program(
 ):
     """Run a model in Python with channels first (contiguous) inputs.
 
-    :param model: Any PyTorch/ExecuTorch model runnable directly in python with channels first (contiguous) inputs.
+    :param model: Any PyTorch/ExecuTorch model runnable directly in Python with channels first (contiguous) inputs.
     :param testing_dataset_dir: Directory containing testing data. The samples can be channels last (NHWC) or channels
                                  first (NCHW). The format must match the input_spec.dim_order. The data will be
                                  converted to channels first if needed.
@@ -320,7 +377,6 @@ def _run_cortex_m_program(
 
     :param model: Any PyTorch/ExecuTorch model runnable with Cortex-M with channels last inputs.
     :param test_dir: Directory for saving test artifacts.
-    :param test_name: Name of the test.
     :param calibration_dataset_dir: Directory containing calibration data.
     :param testing_dataset_dir: Directory containing testing data. The samples have to be channels last (NHWC) for 4D tensors.
                                 The format must match the input_spec.dim_order.
@@ -464,7 +520,6 @@ def lower_run_compare(
 
     model_to_delegate = model
     reference_model = deepcopy(model)
-    model_to_export_fp32 = deepcopy(model)
 
     test_dir = make_test_dir(request)
 
@@ -502,10 +557,12 @@ def lower_run_compare(
     cpu_results_dir = os.path.join(test_dir, "results_cpu")
     npu_results_dir = os.path.join(test_dir, "results_npu")
 
+    # Non quantized FP32 model needs to be the reference model to reflect possibly changed memory format
+    model_to_export_fp32 = deepcopy(reference_model)
     _save_non_quantized_fp32_executorch_program(
         model_to_export_fp32,
         test_dir,
-        model_input_spec,
+        reference_input_spec,
     )
 
     delegated_program, model_testing_dataset_dir, model_input_quant_spec = (
@@ -597,7 +654,6 @@ def _run_reference_model(
     :param reference_runner: Runner which will be used to obtain reference output data.
     :param reference_model: Copy of the model used for the reference runs.
     :param test_dir: Directory for saving test artifacts.
-    :param test_name: Name of the test.
     :param calibration_dataset_dir: Directory containing calibration data.
     :param testing_dataset_dir: Directory containing testing data.
     :param reference_input_spec: Input specification used for the reference model.
@@ -612,7 +668,7 @@ def _run_reference_model(
     """
     match reference_runner:
         case ReferenceRunner.QUANTIZED_EXECUTORCH_CPP:
-            # Lower to quantized executorch program, export to `.pte` file and run in c++ using
+            # Lower to quantized executorch program, export to `.pte` file and run in C++ using
             #  examples/nxp/executor_runner/nxp_executor_runner.cpp
             non_delegated_program = _run_non_delegated_executorch_program(
                 reference_model,
@@ -721,6 +777,31 @@ def _run_reference_model(
                 output_spec,
                 cpu_results_dir,
                 npu_results_dir,
+            )
+
+        case ReferenceRunner.FLOAT_EXECUTORCH_CPP:
+            if remove_quant_io_ops:
+                raise ValueError(
+                    "Flag remove_quant_io_ops is not applicable to FLOAT_EXECUTORCH_CPP reference model "
+                    "as it works with float data only. Run with remove_quant_io_ops=False."
+                )
+
+            # Use exported `.pte` file with non quantized model and run in C++ using
+            #  examples/nxp/executor_runner/nxp_executor_runner.cpp
+            non_quantized_program = _run_non_quantized_fp32_executorch_program(
+                reference_model,
+                test_dir,
+                testing_dataset_dir,
+                reference_input_spec,
+                cpu_results_dir,
+            ).exported_program()
+
+            # The C++ runner dumps raw output memory in the reference program's dim order, so reorder it to the NPU
+            #  layout. The Python and Cortex-M runners already do this via `process_output_sample()`.
+            reorder_results_to_match_spec(
+                cpu_results_dir,
+                _get_program_output_spec(non_quantized_program),
+                output_spec,
             )
 
         case _:
