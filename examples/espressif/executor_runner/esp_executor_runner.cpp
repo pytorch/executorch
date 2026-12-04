@@ -906,10 +906,9 @@ void write_etdump(RunnerContext& ctx) {
 #endif
 }
 
-// cppcheck-suppress constParameterReference
-// ET_BUNDLE_IO verification passes ctx.method into devtools/bundled_program
-// helpers, which currently require a non-const Method&.
 bool verify_result(
+    // BundleIO helpers require a mutable Method.
+    // cppcheck-suppress constParameterReference
     RunnerContext& ctx,
     const void* model_pte,
     [[maybe_unused]] size_t testset_idx = 0) {
@@ -1002,10 +1001,12 @@ bool run_model(RunnerContext& ctx, const void* model_pte) {
       break;
     }
     successful_inferences++;
+#if defined(ET_BUNDLE_IO)
     if (bundle_sequence && !verify_result(ctx, model_pte, testset_idx)) {
       model_ok = false;
       break;
     }
+#endif
   }
   if (successful_inferences > 0 && !bundle_sequence) {
     StopMeasurements(successful_inferences);
