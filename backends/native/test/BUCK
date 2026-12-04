@@ -5,6 +5,17 @@ oncall("executorch")
 
 fbcode_target(
     _kind = runtime.python_test,
+    name = "test_glu",
+    srcs = ["test_glu.py"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/backends/native:lib",
+        "//executorch/exir/native:native",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_test,
     name = "test_silu",
     srcs = ["test_silu.py"],
     deps = [

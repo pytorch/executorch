@@ -38,6 +38,13 @@ def define_common_targets():
     # CPU-engine gap; remove it once the engine runs it. test/CMakeLists.txt
     # keeps the same list.
     cpu_engine_gaps = [
+        # No linked CPU provider accepts aten.matmul.default with these batch shapes.
+        "matmul_float.filterbank_singleton_batch_bf16",
+        "matmul_float.filterbank_singleton_batch_f16",
+        "matmul_float.filterbank_singleton_batch_f32",
+        "matmul_float.matmul_leading_singletons_bf16",
+        "matmul_float.matmul_leading_singletons_f16",
+        "matmul_float.matmul_leading_singletons_f32",
         # CPU engine: topk runtime error 33.
         "topk_float.all_bf16",
         "topk_float.all_f16",
