@@ -82,12 +82,17 @@ class ConvertConv3dToLinearPass(XNNPACKPass):
                 )
                 matrix.meta = {**user.meta, "val": user.meta["val"].flatten(1)}
                 tail = user
+            output = graph.output_node()
             for user in list(tail.users):
                 if user.target == view and statically_known_true(
                     sym_eq(list(user.meta["val"].shape[1:]), [channels])
                 ):
-                    user.replace_all_uses_with(matrix)
-                    graph.erase_node(user)
+                    # Each delegate output needs a distinct XNNPACK value ID.
+                    if output in user.users and output in matrix.users:
+                        user.replace_input_with(tail, matrix)
+                    else:
+                        user.replace_all_uses_with(matrix)
+                        graph.erase_node(user)
             if tail.users:
                 result = graph.call_function(view, (matrix, [-1, channels, 1, 1, 1]))
                 result.meta = tail.meta.copy()

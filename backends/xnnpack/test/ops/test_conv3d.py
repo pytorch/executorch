@@ -159,6 +159,25 @@ class TestConv3d(unittest.TestCase):
                     tuple(runtime.forward(inputs)), model(*inputs)
                 )
 
+    def test_two_flattened_outputs(self):
+        class TwoViews(PatchProjection):
+            def forward(self, x):
+                y = self.conv(x)
+                return y.flatten(1), y.view(-1, 6)
+
+        model = TwoViews()
+        inputs = (torch.randn(5, 2, 2, 3, 4),)
+        edge = self.lower(torch.export.export(model, inputs))
+        (graph,) = xnnpack_graphs(edge.exported_program().graph_module)
+        self.assertEqual(
+            [node["xnode_union_type"] for node in graph["xnodes"]],
+            ["XNNStaticReshape", "XNNFullyConnected", "XNNStaticReshape"],
+        )
+        first, second = graph["output_ids"]
+        self.assertNotEqual(first, second)
+        actual = Tester.execute_from_file(edge.to_executorch().buffer, inputs)
+        torch.testing.assert_close(tuple(actual), model(*inputs))
+
     def test_chained_projections(self):
         class Chain(torch.nn.Module):
             def __init__(self, reshape):
