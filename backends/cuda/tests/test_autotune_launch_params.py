@@ -149,6 +149,34 @@ class AutotuneLaunchParamTest(unittest.TestCase):
         self.assertEqual(timing.call_count, 2)
         self.assertEqual((stats.offloads, stats.out_of_memory), (0, 1))
 
+    def test_custom_timing_survives_oom_retries(self) -> None:
+        timer = mock.Mock(return_value=3.0)
+        launch = autotune_launch_param("split_k", (1, 2), do_bench=timer)(
+            _toy_tie.__wrapped__
+        )
+        real = launch_params._time_candidates
+        attempts = []
+
+        def timing(*args, **kwargs):
+            attempts.append(kwargs["do_bench"])
+            if len(attempts) == 1:
+                raise torch.OutOfMemoryError("simulated")
+            return real(*args, **kwargs)
+
+        with (
+            mock.patch.object(launch_params, "_time_candidates", side_effect=timing),
+            mock.patch.object(
+                launch_params,
+                "time_with_cuda_graph_us",
+                side_effect=AssertionError("default timing used"),
+            ),
+            autotune_launch_params() as stats,
+        ):
+            launch(self.x)
+        self.assertEqual(attempts, [timer, timer])
+        self.assertEqual(timer.call_count, 2 * launch_params._ROUNDS)
+        self.assertEqual(stats.picks[0].choice, 1)
+
     def test_offload_restores_real_weights_during_fake_functional_export(self) -> None:
         weight = torch.arange(1024, dtype=torch.float32, device="cuda")
         alias = weight[17:65]

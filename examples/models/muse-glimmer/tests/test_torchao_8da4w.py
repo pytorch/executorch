@@ -189,6 +189,116 @@ class Replace8da4wWeightsTest(unittest.TestCase):
             atol=2**-7 * expected.abs().max().item(),
         )
 
+    def test_backend_hooks(self):
+        """pack_codes rewrites linear codes once; the embedding gets its own
+        hook with the canonical buffers."""
+        from executorch.examples.models.muse_glimmer.model.model import (
+            MuseGlimmerConfig,
+            MuseGlimmerMLP,
+        )
+
+        config = MuseGlimmerConfig(dim=K, ffn_dim_multiplier=1.0)
+        mlp = MuseGlimmerMLP(config)
+        weights = {}
+        for name, n in (("gate_up_proj", 2 * config.ffn_dim), ("down_proj", K)):
+            g = torch.Generator().manual_seed(n)
+            codes = torch.randint(0, 256, (n, K // 2), dtype=torch.uint8, generator=g)
+            scale = (torch.rand(n, K // GROUP_SIZE, generator=g) * 0.02).half()
+            offset = (torch.rand(n, K // GROUP_SIZE, generator=g) * -15).half()
+            weights[name] = Int4WeightInt8ActTensor(codes, scale, offset, GROUP_SIZE)
+            getattr(mlp, name).weight = nn.Parameter(weights[name], requires_grad=False)
+        embedding = nn.Embedding(N, K)
+        embedding.weight = nn.Parameter(_weight(), requires_grad=False)
+        model = nn.ModuleDict({"mlp": mlp, "embed": embedding})
+        packed, calls = [], []
+
+        def pack_codes(codes):
+            packed.append(codes)
+            return codes ^ 0xFF
+
+        def packed_linear(x, codes, scale, offset):
+            calls.append(("linear", x, codes))
+            return x.new_zeros(*x.shape[:-1], codes.shape[0])
+
+        def packed_embedding(ids, codes, scale, offset):
+            calls.append(("embedding", ids, codes, scale, offset))
+            return torch.zeros(*ids.shape, K, dtype=torch.bfloat16)
+
+        replace_8da4w_weights(
+            model,
+            packed_linear=packed_linear,
+            quantize_activations=False,
+            pack_codes=pack_codes,
+            packed_embedding=packed_embedding,
+        )
+        self.assertEqual(len(packed), 2)
+        x = _activations()
+        model["mlp"](x)
+        ids = torch.tensor([[1, 7]])
+        model["embed"](ids)
+        gate_up, down, embed = calls
+        self.assertEqual(gate_up[0], "linear")
+        self.assertTrue(torch.equal(gate_up[1], model["mlp"].norm(x)))
+        self.assertTrue(torch.equal(gate_up[2], weights["gate_up_proj"].codes ^ 0xFF))
+        self.assertEqual(down[0], "linear")
+        self.assertTrue(torch.equal(down[2], weights["down_proj"].codes ^ 0xFF))
+        self.assertEqual(embed[0], "embedding")
+        self.assertIs(embed[1], ids)
+        weight = embedding.weight
+        for got, want in zip(embed[2:], (weight.codes, weight.scale, weight.offset)):
+            self.assertTrue(torch.equal(got, want))
+
+    def _checkpoint_model(self):
+        from executorch.examples.models.muse_glimmer.model.model import RMSNorm
+
+        embedding = nn.Embedding(N, K)
+        embedding.weight = nn.Parameter(_weight(), requires_grad=False)
+        model = nn.Sequential(embedding, RMSNorm(K), _model(_weight())[0])
+        storages = {model[1].weight.untyped_storage().data_ptr()}
+        for weight in (model[0].weight, model[2].weight):
+            for t in (weight.codes, weight.scale, weight.offset):
+                storages.add(t.untyped_storage().data_ptr())
+        return model, storages
+
+    def test_packed_weights_are_parameter_copies(self):
+        """With pack_codes the weights are parameters, which AOTInductor does
+        not clone, and no tensor is a view of a checkpoint tensor, so a
+        memory-mapped checkpoint is released once the caller drops it."""
+        model, checkpoint = self._checkpoint_model()
+        replace_8da4w_weights(
+            model,
+            packed_linear=lambda x, codes, scale, offset: x,
+            quantize_activations=False,
+            pack_codes=lambda codes: codes ^ 0xFF,
+            packed_embedding=lambda ids, codes, scale, offset: ids,
+        )
+        self.assertEqual([name for name, _ in model.named_buffers()], ["1.weight"])
+        tensors = [*model.parameters(), *model.buffers()]
+        self.assertEqual(len(tensors), 7)
+        for tensor in tensors:
+            self.assertNotIn(tensor.untyped_storage().data_ptr(), checkpoint)
+
+    def test_weights_without_pack_codes_are_checkpoint_buffers(self):
+        """Without pack_codes the weights stay buffers viewing the checkpoint's
+        codes and norm gains."""
+        for hooks in ({}, {"packed_linear": lambda xq, codes, scale, offset: xq}):
+            model, checkpoint = self._checkpoint_model()
+            replace_8da4w_weights(model, **hooks)
+            self.assertEqual(list(model.parameters()), [])
+            shared = {
+                name
+                for name, buffer in model.named_buffers()
+                if buffer.untyped_storage().data_ptr() in checkpoint
+            }
+            expected = {"0.codes", "1.weight", "2.codes"}
+            if hooks:
+                expected |= {"2.scale", "2.offset"}
+            self.assertEqual(shared, expected)
+
+    def test_hook_misuse_raises(self):
+        with self.assertRaisesRegex(ValueError, "pack_codes requires packed_linear"):
+            replace_8da4w_weights(_model(_weight()), pack_codes=lambda c: c)
+
     def test_quantize_activations_requires_packed_linear(self):
         with self.assertRaisesRegex(ValueError, "requires packed_linear"):
             replace_8da4w_weights(_model(_weight()), quantize_activations=False)
