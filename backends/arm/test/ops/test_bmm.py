@@ -204,6 +204,19 @@ a16w8_bmm_test_parameters = {
 
 
 @common.parametrize("test_data", a16w8_bmm_test_parameters)
+def test_bmm_tosa_INT_a16w8(test_data: input_t1):
+    pipeline = TosaPipelineINT[input_t1](
+        BMM(),
+        test_data(),
+        aten_op_bmm,
+        exir_op_bmm,
+        tosa_extensions=["int16"],
+    )
+    pipeline.quantizer.set_global(get_symmetric_a16w8_quantization_config())
+    pipeline.run()
+
+
+@common.parametrize("test_data", a16w8_bmm_test_parameters)
 @common.XfailIfNoCorstone300
 def test_bmm_a16w8_u55_INT(test_data: input_t1):
     """U55 does not support bmm with INT16 inputs.

@@ -1002,6 +1002,31 @@ void expect_compile_error(
   expect_compile_error(*make_context(*host, program), message);
 }
 
+struct InvalidDimOpInput {
+  std::vector<int64_t> sizes;
+  fbs::ScalarType dtype;
+  std::optional<int64_t> dim;
+  const char* error;
+};
+
+void expect_dim_op_rejections(
+    const char* target,
+    fbs::ScalarType output_dtype,
+    const std::vector<InvalidDimOpInput>& cases) {
+  for (const auto& input : cases) {
+    SCOPED_TRACE(input.error);
+    TestProgram program;
+    program.input("x", input.dtype, input.sizes);
+    std::vector<std::pair<std::string, TestArg>> args{
+        {"self", std::string("x")}};
+    if (input.dim) {
+      args.emplace_back("dim", *input.dim);
+    }
+    program.call("y", target, args, output_dtype, {1});
+    expect_compile_error(program.finish("y"), input.error);
+  }
+}
+
 // Without activation quantization, a weight-only quantized linear runs on its
 // weights dequantized to F32: its result is the exact product, where ggml's
 // 8-bit activations put the GGUF one off by about 3e-2. Both GGUF and int4
@@ -1324,6 +1349,18 @@ TEST(GgmlEngineTest, RejectsIntegerGelu) {
       fbs::ScalarType::LONG,
       {2, 3});
   expect_compile_error(program.finish("y"), "floating-point");
+}
+
+TEST(GgmlEngineTest, RejectsUnsupportedGluBeforeExecution) {
+  constexpr auto kFloat = fbs::ScalarType::FLOAT;
+  expect_dim_op_rejections(
+      "torch.ops.aten.glu.default",
+      kFloat,
+      {{{3, 5}, kFloat, std::nullopt, "even size"},
+       {{}, kFloat, std::nullopt, "scalars"},
+       {{2, 4}, fbs::ScalarType::HALF, std::nullopt, "float32"},
+       {{0, 4}, kFloat, std::nullopt, "empty"},
+       {{2, 4}, kFloat, 2, "out of range"}});
 }
 
 // exp of x [4, 3], or of its transpose.
@@ -4373,6 +4410,18 @@ TEST(GgmlEngineTest, RejectsSumOverARepeatedDim) {
   expect_compile_error(program.finish("y"), "sum repeats a dimension");
 }
 
+TEST(GgmlEngineTest, RejectsUnsupportedArgmaxBeforeExecution) {
+  constexpr auto kFloat = fbs::ScalarType::FLOAT;
+  constexpr auto kLong = fbs::ScalarType::LONG;
+  expect_dim_op_rejections(
+      "torch.ops.aten.argmax.default",
+      kLong,
+      {{{0, 3}, kFloat, 1, "empty"},
+       {{2, 4}, kLong, std::nullopt, "floating-point"},
+       {{2, 4}, kFloat, 2, "out of range"},
+       {{}, kFloat, 1, "out of range"}});
+}
+
 TEST(GgmlEngineTest, AmaxOverTrailingDims) {
   const std::vector<int64_t> shape = {2, 3, 4, 5};
   struct Case {
@@ -4482,6 +4531,68 @@ TEST(GgmlEngineTest, WhereKeepsItsGatherInsideTheCandidates) {
   std::vector<float> y(4);
   executable->get_output(0, y.data(), y.size(), ScalarType::Float);
   EXPECT_EQ(y, (std::vector<float>{20.0f, 11.0f, 22.0f, 23.0f}));
+}
+
+// full(size) declared as a [2, 3] F32 output.
+std::vector<uint8_t> make_full_program(const std::vector<int64_t>& size) {
+  TestProgram program;
+  program.input("x", fbs::ScalarType::FLOAT, {2, 3});
+  program.call(
+      "filled",
+      "torch.ops.aten.full.default",
+      {{"size", size}, {"fill_value", 0.5}},
+      fbs::ScalarType::FLOAT,
+      {2, 3});
+  program.call(
+      "y",
+      "torch.ops.aten.add.Tensor",
+      {{"self", std::string("x")}, {"other", std::string("filled")}},
+      fbs::ScalarType::FLOAT,
+      {2, 3});
+  return program.finish("y");
+}
+
+TEST(GgmlEngineTest, FullRefusesASizeItsOutputDoesNotDeclare) {
+  for (const std::vector<int64_t>& size :
+       {std::vector<int64_t>{65536, 65536, 16},
+        std::vector<int64_t>{
+            int64_t{1} << 20, int64_t{1} << 20, 1 << 20, 1 << 20},
+        std::vector<int64_t>{3, 2}}) {
+    SCOPED_TRACE(size.size());
+    expect_compile_error(make_full_program(size), "does not fit its output");
+  }
+  auto host = GgmlEngineHost::create();
+  auto context = make_context(*host, make_full_program({2, 3}));
+  auto executable = context->compile("forward");
+  const std::vector<float> x{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+  executable->set_input(0, x.data(), x.size(), ScalarType::Float);
+  executable->execute();
+  std::vector<float> y(6);
+  executable->get_output(0, y.data(), y.size(), ScalarType::Float);
+  EXPECT_EQ(y, (std::vector<float>{1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f}));
+}
+
+TEST(GgmlEngineTest, FullFillsF16OutputsDirectly) {
+  // An F16 full is one F16 fill; it holds 0.3 rounded to F16.
+  TestProgram program;
+  program.call(
+      "filled",
+      "torch.ops.aten.full.default",
+      {{"size", std::vector<int64_t>{2, 3}}, {"fill_value", 0.3}},
+      fbs::ScalarType::HALF,
+      {2, 3});
+  auto host =
+      GgmlEngineHost::create(GgmlEngineOptions{.print_graph_ops = true});
+  auto context = make_context(*host, program.finish("filled"));
+  auto executable = context->compile("forward");
+  ::testing::internal::CaptureStderr();
+  executable->execute();
+  const std::string ops = ::testing::internal::GetCapturedStderr();
+  EXPECT_NE(ops.find(" FILL=1"), std::string::npos) << ops;
+  EXPECT_EQ(ops.find(" CPY="), std::string::npos) << ops;
+  std::vector<float> y(6);
+  executable->get_output(0, y.data(), y.size(), ScalarType::Float);
+  EXPECT_EQ(y, std::vector<float>(6, 1229.0f / 4096));
 }
 
 // A split of an [extent] F32 input into `pieces` declared [1] outputs, with
@@ -5427,6 +5538,47 @@ TEST(GgmlEngineTest, KvCachesOfRefusedAttentionShapesKeepF32) {
 }
 
 #ifdef PTN_GGML_TEST_DEVICE_GPU
+TEST(GgmlEngineGpuTest, ArgmaxReturnsFirstMaximumOrNaNInWideRows) {
+  constexpr int64_t kWidth = 1025;
+  constexpr int64_t kRows = 9;
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
+  TestProgram program;
+  program.input("x", fbs::ScalarType::FLOAT, {kRows, kWidth});
+  program.call(
+      "y",
+      "torch.ops.aten.argmax.default",
+      {{"self", std::string("x")}, {"dim", int64_t{-1}}},
+      fbs::ScalarType::LONG,
+      {kRows});
+  auto host =
+      GgmlEngineHost::create(GgmlEngineOptions{.device = GgmlDevice::Gpu});
+  auto context = make_context(*host, program.finish("y"));
+  auto executable = context->compile("forward");
+
+  std::vector<float> x(kRows * kWidth, -kInf);
+  x[65] = x[1024] = kInf;
+  x[kWidth] = kInf;
+  x[kWidth + 63] = x[kWidth + 1024] = kNaN;
+  x[2 * kWidth + 67] = std::numeric_limits<float>::lowest();
+  x[3 * kWidth + 17] = -0.0f;
+  x[3 * kWidth + 32] = 0.0f;
+  x[5 * kWidth] = std::numeric_limits<float>::min();
+  x[5 * kWidth + 1] = std::nextafter(x[5 * kWidth], kInf);
+  constexpr float kTiny = std::numeric_limits<float>::denorm_min();
+  x[6 * kWidth] = -2 * kTiny;
+  x[6 * kWidth + 1] = -kTiny;
+  x[7 * kWidth] = 0.0f;
+  x[7 * kWidth + 1] = kTiny;
+  x[8 * kWidth] = -kTiny;
+  x[8 * kWidth + 1] = -0.0f;
+  executable->set_input(0, x.data(), x.size(), ScalarType::Float);
+  executable->execute();
+  std::vector<int64_t> indices(kRows);
+  executable->get_output(0, indices.data(), indices.size(), ScalarType::Long);
+  EXPECT_EQ(indices, (std::vector<int64_t>{65, 63, 67, 17, 0, 1, 1, 1, 1}));
+}
+
 // CUDA and HIP store caches that only attention reads in F16 by default.
 TEST(GgmlEngineGpuTest, AttentionOnlyKvCachesAreF16) {
   auto host =
@@ -5448,11 +5600,10 @@ TEST(GgmlEngineGpuTest, RefusedAttentionShapesFailToLoad) {
   }
 }
 
-// ggml-cuda's flash attention takes one mask plane: the caches of an attention
-// with a per-head mask, which ggml runs on the CPU, keep F32, while a mask
-// shared by the heads leaves them F16.
-TEST(GgmlEngineGpuTest, KvCachesOfPerHeadMaskedAttentionKeepF32) {
+// CUDA and HIP flash attention support both shared and per-head masks.
+TEST(GgmlEngineGpuTest, KvCachesOfMaskedAttentionAreF16) {
   for (const int64_t mask_heads : {1, 2}) {
+    SCOPED_TRACE(mask_heads);
     auto host =
         GgmlEngineHost::create(GgmlEngineOptions{.device = GgmlDevice::Gpu});
     auto context = make_context(
@@ -5460,9 +5611,7 @@ TEST(GgmlEngineGpuTest, KvCachesOfPerHeadMaskedAttentionKeepF32) {
         make_cache_attention_program(
             false, {1, 2, 1, 64}, {1, 2, 8, 64}, {1, mask_heads, 1, 8}));
     run_with_zero_inputs(*context);
-    EXPECT_EQ(
-        context->f16_kv_cache_bytes(),
-        mask_heads == 1 ? 2 * 8 * 2 * 64 * 2 : 0);
+    EXPECT_EQ(context->f16_kv_cache_bytes(), 2 * 8 * 2 * 64 * 2);
   }
 }
 #endif
