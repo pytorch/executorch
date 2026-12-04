@@ -67,3 +67,55 @@ def random_q4_zpf16_weight(n, k, device="cuda", seed=0, group_size=GROUP_SIZE):
     w = torch.randn(n, k, device=device, generator=generator) * 0.02
     w[: max(1, n // 64), :group_size] = 0.01
     return q4_zpf16_quantize(w, group_size)
+
+
+def int8_act_qdq(x):
+    codes, scale = int8_act_quant(x)
+    return (codes.float() * scale.float()[..., None]).to(x.dtype)
+
+
+def q4_zpf16_a8_exact(codes, a_scale, qdata, scale, offset):
+    """FP32 [M, N]: a_scale[m] * sum_g scale[n, g] * (dot(q, a) + offset[n, g] * sum_g(a)),
+    each group's integer dot exact."""
+    m, k = codes.shape
+    n, groups = scale.shape
+    gs = k // groups
+    a = codes.double().reshape(m, groups, gs)
+    q = q4_zpf16_codes(qdata).double().reshape(n, groups, gs)
+    dot = torch.einsum("mgk,ngk->mng", a, q)
+    asum = a.sum(-1)[:, None, :]
+    y = ((dot + offset.double()[None] * asum) * scale.double()[None]).sum(-1)
+    return (y * a_scale.double()[:, None]).float()
+
+
+def q4_zpf16_a8_term_sum(codes, a_scale, qdata, scale, offset):
+    """FP32 [M, N]: a_scale[m] * sum_g |scale[n, g] * (dot(q, a) + offset[n, g] * sum_g(a))|,
+    the scale of an FP32 accumulation of the group terms."""
+    m, k = codes.shape
+    n, groups = scale.shape
+    a = codes.double().reshape(m, groups, -1)
+    q = q4_zpf16_codes(qdata).double().reshape(n, groups, -1)
+    dot = torch.einsum("mgk,ngk->mng", a, q)
+    terms = (dot + offset.double()[None] * a.sum(-1)[:, None, :]) * scale.double()[None]
+    return (terms.abs().sum(-1) * a_scale.double()[:, None]).float()
+
+
+def q4_zpf16_a8_fake_quant_linear(x, qdata, scale, offset):
+    """The fake-quant reference: BF16 W_deq, BF16 A_qdq, BF16 matmul."""
+    w = q4_zpf16_dequantize(qdata, scale, offset).to(torch.bfloat16)
+    return torch.nn.functional.linear(int8_act_qdq(x.to(torch.bfloat16)), w)
+
+
+def shifted_activations(m, k, seed=0):
+    """Activations whose mean is large next to their spread, so every group's
+    offset term is large and cancels against its code dot: a positive mean
+    plus small noise, a one-sided distribution, and a post-RMSNorm-like input
+    with a few channels 40x larger than the rest."""
+    generator = torch.Generator("cuda").manual_seed(seed)
+    gain = torch.ones(k, device="cuda")
+    gain[torch.randperm(k, device="cuda", generator=generator)[:8]] = 40.0
+    return {
+        "mean_1": torch.randn(m, k, device="cuda", generator=generator) * 0.1 + 1,
+        "abs": torch.randn(m, k, device="cuda", generator=generator).abs(),
+        "rms_norm": torch.randn(m, k, device="cuda", generator=generator) * gain + 0.2,
+    }
