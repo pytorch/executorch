@@ -240,11 +240,21 @@ def define_common_targets():
     )
 
     runtime.python_library(
+        name = "replace_inplace_ops",
+        srcs = ["replace_inplace_ops.py"],
+        visibility = ["PUBLIC"],
+        deps = [
+            "//caffe2:torch",
+        ],
+    )
+
+    runtime.python_library(
         name = "remove_clone_ops",
         srcs = ["remove_clone_ops.py"],
         visibility = ["PUBLIC"],
         deps = [
             ":permute_pass_utils",
+            ":utils",
             "//caffe2:torch",
             "//executorch/exir:pass_base",
             "//executorch/exir/dialects:lib",
@@ -689,6 +699,18 @@ def define_common_targets():
             "//caffe2:torch",
             "//executorch/exir:lib",
             ":rank_0_to_rank_1",
+        ],
+    )
+
+    runtime.python_test(
+        name = "test_replace_inplace_ops",
+        srcs = [
+            "test/test_replace_inplace_ops.py",
+        ],
+        deps = [
+            "fbsource//third-party/pypi/parameterized:parameterized",
+            "//caffe2:torch",
+            ":replace_inplace_ops",
         ],
     )
 

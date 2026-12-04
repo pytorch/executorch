@@ -29,6 +29,15 @@ struct SliceParams {
   uint32_t _pad;
 };
 
+struct SplitOutput {
+  int out_id;
+  int64_t size;
+  uint32_t wg_size;
+  WGPUBuffer out_meta_buf;
+  WGPUBuffer in_meta_buf;
+  size_t dispatch_idx;
+};
+
 // aten.split_with_sizes_copy: N contiguous chunks via per-output slice gather.
 void split_with_sizes_impl(WebGPUGraph& graph, const std::vector<int>& args) {
   if (args.size() < 4) {
@@ -75,6 +84,8 @@ void split_with_sizes_impl(WebGPUGraph& graph, const std::vector<int>& args) {
   }
 
   uint32_t start = 0;
+  std::vector<SplitOutput> recorded;
+  recorded.reserve(outs.size());
   for (size_t i = 0; i < outs.size(); i++) {
     const auto& out_tensor = graph.get_tensor(outs[i]);
     TensorMeta out_meta;
@@ -92,7 +103,7 @@ void split_with_sizes_impl(WebGPUGraph& graph, const std::vector<int>& args) {
 
     uint32_t wg_size =
         utils::clamp_workgroup_size(device, kSliceWorkgroupSizeX);
-    uint32_t workgroup_count = utils::compute_1d_workgroup_count(
+    const utils::WgCount workgroup_count = utils::compute_2d_workgroup_count(
         device, out_meta.numel, wg_size, "split_with_sizes");
 
     WGPUConstantEntry wg_size_constant = {};
@@ -130,12 +141,54 @@ void split_with_sizes_impl(WebGPUGraph& graph, const std::vector<int>& args) {
         &wg_size_constant,
         1);
 
-    graph.add_dispatch({bundle.pipeline, bundle.bind_group, workgroup_count});
+    graph.add_dispatch(
+        {bundle.pipeline,
+         bundle.bind_group,
+         workgroup_count.x,
+         "split_with_sizes",
+         workgroup_count.y});
+    recorded.push_back(
+        {outs[i],
+         sizes[i],
+         wg_size,
+         out_meta_buf,
+         in_meta_buf,
+         graph.num_dispatches() - 1});
 
     graph.own_uniform_buffer(out_meta_buf);
     graph.own_uniform_buffer(in_meta_buf);
     graph.own_uniform_buffer(params_buf);
   }
+
+  // Dynamic shapes: every output takes the live input dims except on `dim`,
+  // whose static split sizes must still cover the live extent.
+  auto recompute = [in_id, dim, sizes_sum, recorded](WebGPUGraph& g) {
+    const std::vector<int64_t> in_dims = g.cur_dims(in_id);
+    if (in_dims[dim] != sizes_sum) {
+      throw std::runtime_error(
+          "split_with_sizes(resize): live split dim no longer matches sizes");
+    }
+    WebGPUTensor t_in;
+    t_in.dims = in_dims;
+    TensorMeta im;
+    fill_tensor_meta(t_in, &im);
+    for (const SplitOutput& o : recorded) {
+      std::vector<int64_t> od = in_dims;
+      od[dim] = o.size;
+      g.set_cur_dims(o.out_id, od);
+      WebGPUTensor t_out;
+      t_out.dims = od;
+      TensorMeta om;
+      fill_tensor_meta(t_out, &om);
+      g.write_params(o.out_meta_buf, 0, &om, sizeof(om));
+      g.write_params(o.in_meta_buf, 0, &im, sizeof(im));
+      const utils::WgCount wg = utils::compute_2d_workgroup_count(
+          g.device(), om.numel, o.wg_size, "split_with_sizes(resize)");
+      g.dispatch_at(o.dispatch_idx).workgroup_count_x = wg.x;
+      g.dispatch_at(o.dispatch_idx).workgroup_count_y = wg.y;
+    }
+  };
+  graph.add_tensor_resize_hook(in_id, recompute);
 }
 
 } // namespace

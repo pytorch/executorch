@@ -26,6 +26,7 @@ name unlike the header files above.
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 using torch::executor::function::et_copy_index;
 
@@ -84,7 +85,19 @@ namespace {
   }                                                  \
   __ET_PRIM_OP_ERROR_IMPL(a, b, context)
 
-void floor_div_int(int64_t a, int64_t b, EValue& out) {
+// For int/int operands, division by zero is an error. INT64_MIN // -1 has no
+// int64 result; like the portable floor_divide kernel, it wraps to INT64_MIN.
+void floor_div_int(
+    KernelRuntimeContext& context,
+    int64_t a,
+    int64_t b,
+    EValue& out) {
+  ET_KERNEL_CHECK_MSG(
+      context, b != 0, InvalidArgument, /* void */, "Integer division by zero");
+  if (a == std::numeric_limits<int64_t>::min() && b == -1) {
+    out = EValue(a);
+    return;
+  }
   const int64_t quot = a / b;
   if ((a < 0) == (b < 0)) {
     out = EValue(quot);
@@ -109,9 +122,20 @@ void floor_div_double(double a, double b, EValue& out) {
 }
 
 // Python's % takes the sign of the divisor, C++'s % the sign of the dividend.
-int64_t python_mod(int64_t a, int64_t b) {
+void python_mod(
+    KernelRuntimeContext& context,
+    int64_t a,
+    int64_t b,
+    EValue& out) {
+  ET_KERNEL_CHECK_MSG(
+      context, b != 0, InvalidArgument, /* void */, "Integer modulo by zero");
+  // Any value mod -1 is 0, and INT64_MIN % -1 overflows in C++.
+  if (b == -1) {
+    out = EValue(int64_t{0});
+    return;
+  }
   const int64_t rem = a % b;
-  return (rem != 0 && (rem < 0) != (b < 0)) ? rem + b : rem;
+  out = EValue((rem != 0 && (rem < 0) != (b < 0)) ? rem + b : rem);
 }
 
 static Kernel prim_ops[] = {
@@ -315,7 +339,7 @@ static Kernel prim_ops[] = {
           EValue& b = *stack[1];
           EValue& out = *stack[2];
           if (a.isInt() && b.isInt()) {
-            floor_div_int(a.toInt(), b.toInt(), out);
+            floor_div_int(context, a.toInt(), b.toInt(), out);
           } else if (a.isDouble() && b.isDouble()) {
             floor_div_double(a.toDouble(), b.toDouble(), out);
           } else if (a.isInt() && b.isDouble()) {
@@ -609,7 +633,7 @@ static Kernel prim_ops[] = {
           EValue& a = *stack[0];
           EValue& b = *stack[1];
           EValue& out = *stack[2];
-          floor_div_int(a.toInt(), b.toInt(), out);
+          floor_div_int(context, a.toInt(), b.toInt(), out);
         }),
 #endif
 
@@ -630,7 +654,7 @@ static Kernel prim_ops[] = {
           EValue& a = *stack[0];
           EValue& b = *stack[1];
           EValue& out = *stack[2];
-          out = EValue(python_mod(a.toInt(), b.toInt()));
+          python_mod(context, a.toInt(), b.toInt(), out);
         }),
 #endif
 
@@ -652,7 +676,7 @@ static Kernel prim_ops[] = {
           EValue& b = *stack[1];
           EValue& out = *stack[2];
           if (a.isInt() && b.isInt()) {
-            out = EValue(python_mod(a.toInt(), b.toInt()));
+            python_mod(context, a.toInt(), b.toInt(), out);
           } else {
             ET_KERNEL_CHECK_MSG(
                 context,
@@ -684,6 +708,53 @@ static Kernel prim_ops[] = {
           EValue& out = *stack[1];
           if (a.isDouble()) {
             out = EValue(static_cast<int64_t>(ceil(a.toDouble())));
+          } else {
+            ET_KERNEL_CHECK_MSG(
+                context,
+                false,
+                InvalidType,
+                /* void */,
+                "Unsupported DType %zu",
+                (size_t)a.tag);
+          }
+        }),
+#endif
+
+#if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
+    defined(INCLUDE_EXECUTORCH_PRIM_FLOOR_SCALAR)
+    // floor.Scalar(Scalar a) -> Scalar
+    Kernel(
+        "executorch_prim::floor.Scalar",
+        [](KernelRuntimeContext& context, Span<EValue*> stack) {
+          ET_KERNEL_CHECK_MSG(
+              context,
+              stack.size() == 2,
+              InvalidProgram,
+              /* void */,
+              "Expected %zu args, got %zu",
+              (size_t)2,
+              stack.size());
+          EValue& a = *stack[0];
+          EValue& out = *stack[1];
+          if (a.isDouble()) {
+            const double val = std::floor(a.toDouble());
+            // Both -2^63 (INT64_MIN) and +2^63 are exact in IEEE 754 double;
+            // the range check also rejects NaN and +/-inf.
+            constexpr double kMinInt64 =
+                static_cast<double>(std::numeric_limits<int64_t>::min());
+            constexpr double kMaxInt64Exclusive = -kMinInt64;
+            ET_KERNEL_CHECK_MSG(
+                context,
+                val >= kMinInt64 && val < kMaxInt64Exclusive,
+                InvalidArgument,
+                /* void */,
+                "floor input %g is out of int64_t range",
+                a.toDouble());
+            out = EValue(static_cast<int64_t>(val));
+          } else if (a.isInt()) {
+            out = EValue(a.toInt());
+          } else if (a.isBool()) {
+            out = EValue(static_cast<int64_t>(a.toBool()));
           } else {
             ET_KERNEL_CHECK_MSG(
                 context,

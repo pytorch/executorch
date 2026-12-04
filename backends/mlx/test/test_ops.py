@@ -517,6 +517,31 @@ class LeakyReLUTest(OpTestCase):
         return (x,)
 
 
+@register_test
+class SiluRoundingTest(OpTestCase):
+    name = "silu_rounding"
+    expected_node_counts = {"SiluNode": 1}
+    rtol = 0.0
+    atol = 0.0
+
+    def __init__(self, dtype: torch.dtype):
+        self.dtype = dtype
+        self.name = f"silu_{str(dtype).removeprefix('torch.')}_rounding"
+
+    @classmethod
+    def get_test_configs(cls) -> List["SiluRoundingTest"]:
+        return [cls(torch.float16), cls(torch.bfloat16)]
+
+    def create_model(self) -> nn.Module:
+        return nn.SiLU()
+
+    def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        # At -20 (FP16) and -88 (BF16), SiLU survives a sigmoid underflow.
+        return (
+            torch.tensor([-88.0, -20.0, -6.0, -4.0, -2.0, 0.5, 6.0], dtype=self.dtype),
+        )
+
+
 class GELUModel(nn.Module):
     """Simple model using GELU activation."""
 
@@ -8832,6 +8857,59 @@ class Int4QuantizedLinearTest(OpTestCase):
             self.batch_size, self.seq_len, self.in_features, dtype=self.dtype
         )
         return (x,)
+
+
+@register_test
+class TorchAO8da4wLinearTest(OpTestCase):
+    """Compare the delegated packed linear with the eager TorchAO tensor subclass."""
+
+    name = "torchao_8da4w_linear"
+    rtol = atol = 0
+    expected_node_counts = {"MetalKernelNode": 1}
+
+    def __init__(self, rows: int = 2):
+        self.rows = rows
+        self.name = f"torchao_8da4w_linear_m{rows}"
+
+    @classmethod
+    def get_test_configs(cls) -> List["TorchAO8da4wLinearTest"]:
+        # Exercise the scalar, four-row SIMD and tiled kernels.
+        return [cls(rows) for rows in (2, 8, 16)]
+
+    def create_model(self) -> nn.Module:
+        from executorch.examples.models.muse_glimmer.export.common import (
+            transform_torchao_model_for_mlx,
+        )
+        from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import (
+            Int4WeightInt8ActTensor,
+        )
+
+        codes = torch.zeros(3, 32, dtype=torch.uint8)
+        # The low nibble comes first, giving [1, 2, 3] and [2, 2, 0].
+        codes[0, :2] = torch.tensor([0x21, 0x03])
+        codes[1].fill_(0x11)
+        codes[1, :2] = torch.tensor([0x22, 0x10])
+        # The third output uses different fractional offsets for the two groups.
+        codes[2, 16:] = 0x43
+        scale = torch.tensor([[0.1, 1], [1, 1], [0.5, 0.25]], dtype=torch.float16)
+        offset = torch.tensor([[0, 0], [-1, -1], [0.5, -1.5]], dtype=torch.float16)
+        self.reference_weight = Int4WeightInt8ActTensor(codes, scale, offset, 32)
+        model = nn.Sequential(nn.Linear(64, 3, bias=False))
+        model[0].weight = nn.Parameter(self.reference_weight, requires_grad=False)
+        transform_torchao_model_for_mlx(model)
+        return model
+
+    def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        x = torch.zeros(self.rows, 64, dtype=torch.bfloat16)
+        # Rounding the weights to BF16 before the dot leaves 2**-11 in output 0.
+        x[::2, :4] = torch.tensor([1, -2, 1, 127], dtype=x.dtype)
+        # Rounding the INT8-dequantized activations leaves 3 * 2**-11 in output 1.
+        x[1::2, :4] = torch.tensor([0.1, 0.2, 0.3, 12.7], dtype=x.dtype)
+        x[:, 32:34] = torch.tensor([1, -2], dtype=x.dtype)
+        return (x,)
+
+    def compute_expected_outputs(self, model, test_inputs):
+        return nn.functional.linear(test_inputs[0], self.reference_weight)
 
 
 @register_test
