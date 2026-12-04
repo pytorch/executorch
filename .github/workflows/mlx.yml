@@ -131,7 +131,7 @@ jobs:
         ${CONDA_RUN} python -m pytest \
           backends/mlx/test/test_passes.py \
           backends/mlx/test/test_pattern_utils.py \
-          backends/mlx/test/test_packed_int4_linear.py \
+          backends/mlx/custom_kernel_ops/test/test_packed_int4_linear.py \
           backends/mlx/test/test_partitioner.py \
           backends/mlx/test/test_serialization_dedup.py \
           backends/mlx/test/test_slot_recycling.py \
