@@ -207,6 +207,34 @@ TEST_P(MLXBatchedCacheTest, SpansMatchSeparateRuns) {
       1e-2f));
 }
 
+// Quantized storage reaches every sequence of a batched cache: each span
+// matches a lone sequence cache with the same storage.
+TEST_P(MLXBatchedCacheTest, QuantizedStorageMatchesSeparateRuns) {
+  using namespace ::mlx::core;
+  const int kFloat = static_cast<int>(ScalarType::Float);
+  auto args = flat_config(32, 1, H, 32, kFloat);
+  args.config.layer_storage = {cache::KVStorage::Q4_1};
+  ASSERT_NO_FATAL_FAILURE(create_cache(args));
+  const int32_t a = *batch_->seq_new();
+  const int32_t b = *batch_->seq_new();
+  const auto rand = [&](int T) {
+    return random::normal(Shape{1, H, T, 32}, float32);
+  };
+  array q = rand(5), k = rand(5), v = rand(5);
+  EXPECT_TRUE(batch_->declare_step({a, a, a, b, b}));
+  array out = attention_->attend(0, {0, 1, 2, 0, 1}, q, k, v, kScale, s);
+  auto solo_a = make_cache<MLXSequenceCache>(args);
+  auto solo_b = make_cache<MLXSequenceCache>(args);
+  EXPECT_TRUE(allclose(
+      span(out, 0, 3),
+      alone(solo_a, {0, 1, 2}, span(q, 0, 3), span(k, 0, 3), span(v, 0, 3)),
+      1e-4f));
+  EXPECT_TRUE(allclose(
+      span(out, 3, 2),
+      alone(solo_b, {0, 1}, span(q, 3, 2), span(k, 3, 2), span(v, 3, 2)),
+      1e-4f));
+}
+
 // Decode: each span continues its own history, not the step before it.
 TEST_P(MLXBatchedCacheTest, DecodeContinuesEachPrivateHistory) {
   ASSERT_NO_FATAL_FAILURE(create_cache(flat_config(32, 1, H, D, kHalf)));
