@@ -9,11 +9,16 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from math import isclose
 from typing import TYPE_CHECKING
 
 import gguf
 import torch
+from executorch.backends.native.examples.hf_vlm.gguf_metadata import (
+    check_config_fields,
+    check_field,
+    metadata_value,
+    MetadataValue,
+)
 from executorch.extension.llm.export.gguf import (
     _VALIDATED_QUANT_TYPES,
     ExportableGGUFTensor,
@@ -28,8 +33,6 @@ if TYPE_CHECKING:
         Qwen2VLImageProcessorPil,
     )
 
-
-_MetadataValue = bool | int | float | list[int] | list[float] | frozenset[int] | None
 
 _TEXT_PREFIX: str = "model.language_model."
 _VISION_PREFIX: str = "model.visual."
@@ -141,58 +144,13 @@ def _check_sources(
     return {name: fqn for name, (fqn, _) in targets.items()}
 
 
-def _check_field(reader: gguf.GGUFReader, path: str, name: str, expected: str) -> None:
-    field = reader.get_field(name)
-    actual = None if field is None else field.contents()
-    if actual != expected:
-        raise ValueError(f"{path}: {name} must be {expected!r}, got {actual!r}")
-
-
-def _metadata_value(reader: gguf.GGUFReader, name: str) -> object | None:
-    field = reader.get_field(name)
-    return None if field is None else field.contents()
-
-
-def _metadata_matches(actual: object, expected: _MetadataValue) -> bool:
-    if isinstance(expected, list):
-        return (
-            isinstance(actual, list)
-            and len(actual) == len(expected)
-            and all(_metadata_matches(a, b) for a, b in zip(actual, expected))
-        )
-    if isinstance(expected, frozenset):
-        return type(actual) is int and actual in expected
-    if isinstance(expected, float):
-        return (
-            isinstance(actual, (int, float))
-            and not isinstance(actual, bool)
-            and isclose(actual, expected, rel_tol=1e-7)
-        )
-    return type(actual) is type(expected) and actual == expected
-
-
-def _check_config_fields(
-    reader: gguf.GGUFReader, path: str, expected: dict[str, _MetadataValue]
-) -> None:
-    for name, value in expected.items():
-        actual = _metadata_value(reader, name)
-        if (
-            value is not None
-            and actual is not None
-            and not _metadata_matches(actual, value)
-        ):
-            raise ValueError(
-                f"{path}: {name} is {actual!r}, expected {value!r} from Hugging Face"
-            )
-
-
 def _check_decoder_metadata(
     model: Qwen2VLForConditionalGeneration, reader: gguf.GGUFReader, path: str
 ) -> None:
     config = model.config.text_config
     head_dim = config.hidden_size // config.num_attention_heads
     sections = list(model.model.language_model.rotary_emb.mrope_section)
-    gguf_sections = _metadata_value(reader, "qwen2vl.rope.dimension_sections")
+    gguf_sections = metadata_value(reader, "qwen2vl.rope.dimension_sections")
     # Older writers pad the three M-RoPE sections to four slots.
     if (
         isinstance(gguf_sections, list)
@@ -201,7 +159,7 @@ def _check_decoder_metadata(
     ):
         sections.append(0)
     eos = config.eos_token_id
-    _check_config_fields(
+    check_config_fields(
         reader,
         path,
         {
@@ -234,7 +192,7 @@ def _check_vision_metadata(
     image_processor: Qwen2VLImageProcessor | Qwen2VLImageProcessorPil | None,
 ) -> None:
     config = model.config.vision_config
-    expected: dict[str, _MetadataValue] = {
+    expected: dict[str, MetadataValue] = {
         "clip.has_text_encoder": False,
         "clip.has_vision_encoder": True,
         "clip.has_qwen2vl_merger": True,
@@ -247,7 +205,7 @@ def _check_vision_metadata(
     }
     ffn = "clip.vision.feed_forward_length"
     # The legacy Qwen2-VL writer stored zero when the width was left implicit.
-    if _metadata_value(reader, ffn) != 0:
+    if metadata_value(reader, ffn) != 0:
         expected[ffn] = config.embed_dim * config.mlp_ratio
     if config.hidden_act == "quick_gelu":
         # The legacy CLIP graph selects quick GELU when both flags are off.
@@ -259,7 +217,7 @@ def _check_vision_metadata(
                 "clip.vision.image_std": list(image_processor.image_std),
             }
         )
-    _check_config_fields(reader, path, expected)
+    check_config_fields(reader, path, expected)
 
 
 def _load_vision(
@@ -305,9 +263,9 @@ def load_qwen2vl_gguf(
     """
     decoder = gguf.GGUFReader(decoder_path)
     mmproj = gguf.GGUFReader(mmproj_path)
-    _check_field(decoder, decoder_path, "general.architecture", "qwen2vl")
-    _check_field(mmproj, mmproj_path, "general.architecture", "clip")
-    _check_field(mmproj, mmproj_path, "clip.projector_type", "qwen2vl_merger")
+    check_field(decoder, decoder_path, "general.architecture", "qwen2vl")
+    check_field(mmproj, mmproj_path, "general.architecture", "clip")
+    check_field(mmproj, mmproj_path, "clip.projector_type", "qwen2vl_merger")
     _check_decoder_metadata(model, decoder, decoder_path)
     _check_vision_metadata(model, mmproj, mmproj_path, image_processor)
 

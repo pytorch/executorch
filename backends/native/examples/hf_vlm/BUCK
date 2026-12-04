@@ -5,10 +5,34 @@ oncall("executorch")
 
 fbcode_target(
     _kind = runtime.python_library,
+    name = "gguf_metadata",
+    srcs = ["gguf_metadata.py"],
+    visibility = ["//executorch/backends/native/examples/hf_vlm/..."],
+    deps = ["fbsource//third-party/pypi/gguf:gguf"],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
     name = "gguf_qwen2vl",
     srcs = ["gguf_qwen2vl.py"],
     visibility = ["//executorch/backends/native/examples/hf_vlm/..."],
     deps = [
+        ":gguf_metadata",
+        "//caffe2:torch",
+        "//executorch/extension/llm/export:gguf",
+        "//executorch/extension/llm/export:load",
+        "fbsource//third-party/pypi/gguf:gguf",
+        "fbsource//third-party/pypi/transformers:transformers",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "gguf_lfm",
+    srcs = ["gguf_lfm.py"],
+    visibility = ["//executorch/backends/native/examples/hf_vlm/..."],
+    deps = [
+        ":gguf_metadata",
         "//caffe2:torch",
         "//executorch/extension/llm/export:gguf",
         "//executorch/extension/llm/export:load",
