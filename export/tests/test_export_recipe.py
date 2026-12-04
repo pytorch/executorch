@@ -642,6 +642,54 @@ class TestCombineRecipesQuantization(unittest.TestCase):
         result = ExportRecipe.combine([r1, r2])
         self.assertTrue(result.quantization_recipe.is_qat)
 
+    def test_convert_kwargs_merged(self) -> None:
+        kwargs = [
+            {},
+            {"fold_quantize": False},
+            {"fold_quantize": False, "use_reference_representation": True},
+        ]
+        recipes = [
+            ExportRecipe(
+                quantization_recipe=QuantizationRecipe(
+                    quantizers=[Mock()], convert_kwargs=options
+                )
+            )
+            for options in kwargs
+        ]
+        combined = ExportRecipe.combine(recipes)
+        self.assertEqual(
+            combined.quantization_recipe.convert_kwargs,
+            {"fold_quantize": False, "use_reference_representation": True},
+        )
+        combined.quantization_recipe.convert_kwargs["fold_quantize"] = True
+        self.assertEqual(kwargs[0], {})
+        self.assertFalse(kwargs[1]["fold_quantize"])
+        self.assertFalse(kwargs[2]["fold_quantize"])
+
+    def test_conflicting_convert_kwargs_raises(self) -> None:
+        recipes = [
+            ExportRecipe(
+                name=name,
+                quantization_recipe=QuantizationRecipe(
+                    quantizers=[Mock()], convert_kwargs={"fold_quantize": enabled}
+                ),
+            )
+            for name, enabled in (("a", False), ("b", True))
+        ]
+        with self.assertRaisesRegex(ValueError, "convert_kwargs.*fold_quantize"):
+            ExportRecipe.combine(recipes)
+
+    def test_convert_kwargs_only_recipe_preserved(self) -> None:
+        recipe = ExportRecipe(
+            quantization_recipe=QuantizationRecipe(
+                convert_kwargs={"fold_quantize": False}
+            )
+        )
+        combined = ExportRecipe.combine([recipe, ExportRecipe()])
+        self.assertEqual(
+            combined.quantization_recipe.convert_kwargs, {"fold_quantize": False}
+        )
+
     def test_two_train_fns_raises(self) -> None:
         fn1 = Mock()
         fn2 = Mock()
