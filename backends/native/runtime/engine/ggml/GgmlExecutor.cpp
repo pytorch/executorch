@@ -480,10 +480,7 @@ class GgmlExecutable final : public EngineExecutable {
     }
     for (Upload& upload : instance.uploads) {
       if (upload.input) {
-        const InputSlot& input = inputs_.at(*upload.input);
-        upload.bytes = input.meta.dtype == ScalarType::Long
-            ? narrow_to_int32(input.bytes)
-            : input.bytes;
+        upload.bytes = inputs_.at(*upload.input).upload_bytes();
       }
     }
   }
@@ -932,10 +929,9 @@ class GgmlExecutable final : public EngineExecutable {
 
   // Whether the GPU runs this attention's flash attention, for one query and
   // for all of them, over F16 keys and values, with the mask the lowering
-  // passes: some kernels need one (ggml-cuda's head size 512, say), and some
-  // take only one mask plane (ggml-cuda's, again). ggml leaves an attention
-  // the GPU lacks a kernel for to the CPU, whose kernel reads F32 keys and
-  // values without rounding them; its caches stay F32.
+  // passes: some kernels need one (ggml-cuda's head size 512, say). ggml leaves
+  // an attention the GPU lacks a kernel for to the CPU, whose kernel reads
+  // F32 keys and values without rounding them; its caches stay F32.
   bool gpu_runs_f16_attention(
       const Method& method,
       const Node& node,
@@ -985,12 +981,26 @@ class GgmlExecutable final : public EngineExecutable {
     if (custom && !explicit_mask) {
       key_counts.push_back(1);
     }
+    // Up to 2 query counts x 2 key counts x 2 mask types x 9 tensors.
     const ggml_init_params params{
-        .mem_size = 24 * ggml_tensor_overhead(),
+        .mem_size = 72 * ggml_tensor_overhead(),
         .mem_buffer = nullptr,
         .no_alloc = true,
     };
     const ggml_context_ptr ctx(ggml_init(params));
+    if (options_.flash_attention == GgmlFlashAttention::Off) {
+      return gpu_runs_f16_attention_without_flash(
+          ctx.get(),
+          q,
+          k,
+          v,
+          heads,
+          tokens,
+          key_counts,
+          masked,
+          mask_heads,
+          mask_batch);
+    }
     for (const int64_t rows : {int64_t{1}, q[tokens]}) {
       for (const int64_t keys : key_counts) {
         ggml_tensor* attention = ggml_flash_attn_ext(
@@ -1015,6 +1025,56 @@ class GgmlExecutable final : public EngineExecutable {
         ggml_prec_set_acc(attention, GGML_PREC_F32);
         if (!ggml_backend_dev_supports_op(gpu_device_, attention)) {
           return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  // The reference GGUF runtime's attention without flash attention over F16
+  // keys and values: K^T Q, the masked soft_max (an F32 mask, or F16 for a
+  // bool one), then the transposed V copy times the probabilities.
+  bool gpu_runs_f16_attention_without_flash(
+      ggml_context* ctx,
+      const std::vector<int64_t>& q,
+      const std::vector<int64_t>& k,
+      const std::vector<int64_t>& v,
+      size_t heads,
+      size_t tokens,
+      const std::vector<int64_t>& key_counts,
+      bool masked,
+      int64_t mask_heads,
+      int64_t mask_batch) const {
+    for (const int64_t rows : {int64_t{1}, q[tokens]}) {
+      for (const int64_t keys : key_counts) {
+        for (const ggml_type mask_type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+          ggml_tensor* kq = ggml_mul_mat(
+              ctx,
+              ggml_new_tensor_4d(
+                  ctx, GGML_TYPE_F16, k[3], keys, k[heads], k[0]),
+              ggml_new_tensor_4d(
+                  ctx, GGML_TYPE_F32, q[3], rows, q[heads], q[0]));
+          ggml_prec_set_acc(kq, GGML_PREC_BF16);
+          ggml_tensor* probabilities = ggml_soft_max_ext(
+              ctx,
+              kq,
+              masked ? ggml_new_tensor_4d(
+                           ctx, mask_type, keys, rows, mask_heads, mask_batch)
+                     : nullptr,
+              1.0f,
+              0.0f);
+          ggml_tensor* values = ggml_cont(
+              ctx,
+              ggml_transpose(
+                  ctx,
+                  ggml_new_tensor_4d(
+                      ctx, GGML_TYPE_F16, v[3], keys, v[heads], v[0])));
+          ggml_tensor* attention = ggml_mul_mat(ctx, values, probabilities);
+          for (ggml_tensor* t : {kq, probabilities, values, attention}) {
+            if (!ggml_backend_dev_supports_op(gpu_device_, t)) {
+              return false;
+            }
+          }
         }
       }
     }
@@ -2098,10 +2158,12 @@ class GgmlExecutable final : public EngineExecutable {
   }
 
   // Rope frequency factors are uploaded once, one tensor per distinct table:
-  // layers often hold equal inv_freq constants.
+  // layers often hold equal inv_freq constants. ggml-cpu reads a factor for
+  // every pair of a rotated row, rotated or not, so a table for a partial
+  // rope is padded with unit factors to half its rows' length.
   void index_rope_frequencies() {
     std::map<std::vector<uint8_t>, std::vector<ValueId>> tables;
-    std::unordered_set<ValueId> seen;
+    std::unordered_map<ValueId, int64_t> row_pairs;
     for (const NodeId id : method_.graph.schedule) {
       const Node& node = method_.graph.node(id);
       if (!node.is_call() || op_key(node.target) != "native.rope.default") {
@@ -2112,7 +2174,14 @@ class GgmlExecutable final : public EngineExecutable {
         throw std::runtime_error("ggml: rope inv_freq must be a tensor");
       }
       const ValueId inv_freq = arg.as_tensor().id;
-      if (!seen.insert(inv_freq).second) {
+      const std::vector<int64_t>& rows =
+          method_.graph.value(require_arg(node, "input", 0).arg.as_tensor().id)
+              .tensor_meta()
+              .sizes;
+      const int64_t pairs = rows.empty() ? 0 : rows.back() / 2;
+      const auto [entry, inserted] = row_pairs.emplace(inv_freq, pairs);
+      if (!inserted) {
+        entry->second = std::max(entry->second, pairs);
         continue;
       }
       const auto binding = std::ranges::find_if(
@@ -2152,11 +2221,18 @@ class GgmlExecutable final : public EngineExecutable {
     if (!rope_context_) {
       throw std::runtime_error("ggml: failed to create rope factor context");
     }
+    std::vector<std::vector<float>> padded;
     for (const auto& [raw, users] : tables) {
-      ggml_tensor* tensor = ggml_new_tensor_1d(
-          rope_context_.get(),
-          GGML_TYPE_F32,
-          static_cast<int64_t>(raw.size() / sizeof(float)));
+      int64_t length = static_cast<int64_t>(raw.size() / sizeof(float));
+      for (const ValueId inv_freq : users) {
+        // cppcheck-suppress useStlAlgorithm
+        length = std::max(length, row_pairs.at(inv_freq));
+      }
+      std::vector<float> values(length, 1.0f);
+      std::memcpy(values.data(), raw.data(), raw.size());
+      padded.push_back(std::move(values));
+      ggml_tensor* tensor =
+          ggml_new_tensor_1d(rope_context_.get(), GGML_TYPE_F32, length);
       for (const ValueId inv_freq : users) {
         rope_factors_.emplace(inv_freq, tensor);
       }
@@ -2166,9 +2242,14 @@ class GgmlExecutable final : public EngineExecutable {
     if (!rope_buffer_) {
       throw std::runtime_error("ggml: failed to allocate rope factors");
     }
+    size_t table = 0;
     for (const auto& [raw, users] : tables) {
+      const std::vector<float>& values = padded[table++];
       ggml_backend_tensor_set(
-          rope_factors_.at(users.front()), raw.data(), 0, raw.size());
+          rope_factors_.at(users.front()),
+          values.data(),
+          0,
+          values.size() * sizeof(float));
     }
     ggml_backend_buffer_set_usage(
         rope_buffer_.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -3078,6 +3159,8 @@ GraphBuilder GgmlExecutable::graph_builder(
       options_.exact_topk_for_testing,
       options_.exact_gelu_for_testing,
       f32_accumulation_,
+      options_.flash_attention != GgmlFlashAttention::Off,
+      options_.f32_attention_kv_for_testing,
       offgraph_cache);
 }
 

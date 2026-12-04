@@ -46,6 +46,10 @@ from executorch.backends.native.examples.hf_llm.hf_utils import (
     report_lowering,
 )
 from executorch.backends.native.examples.hf_llm.muse_glimmer import MuseGlimmerTextLM
+from executorch.backends.native.examples.hf_llm.source_metadata import (
+    gguf_source_metadata,
+    resolve_hf_source,
+)
 from executorch.exir.native import Call, Sample, SampleSet, to_native, write_samples
 from executorch.extension.llm.cache.hf_attention import register_offgraph_attention
 from executorch.extension.llm.cache.reference_cache import (
@@ -62,6 +66,7 @@ from executorch.extension.llm.export.model_metadata import (
     write_max_context_len,
 )
 from executorch.extension.llm.export.quant.convert import Convert
+from huggingface_hub import ModelInfo
 from torch.export import Dim, export, ExportedProgram
 from torch.utils.hooks import RemovableHandle
 from torchao.quantization import (
@@ -136,8 +141,9 @@ def _load(
     random_weights: bool,
     empty_weights: bool,
     offgraph_cache: bool = False,
+    revision: str | None = None,
 ) -> nn.Module:
-    config = AutoConfig.from_pretrained(path)
+    config = AutoConfig.from_pretrained(path, revision=revision)
     text_config = config.get_text_config()
     if layers:
         text_config.num_hidden_layers = layers
@@ -168,7 +174,9 @@ def _load(
     elif random_weights:
         model = auto_class.from_config(build_config, **kwargs)
     else:
-        model = auto_class.from_pretrained(path, config=config, **kwargs)
+        model = auto_class.from_pretrained(
+            path, config=config, revision=revision, **kwargs
+        )
     if text_only:
         model = text_only(model)
     model.generation_config.use_cache = True
@@ -915,9 +923,13 @@ _QUANTIZED_TOL = (2.0, 5e-2)
 
 
 def _sample_prompts(
-    model: str, count: int, max_seq_length: int, cache_len: int
+    model: str,
+    count: int,
+    max_seq_length: int,
+    cache_len: int,
+    revision: str | None = None,
 ) -> list[list[int]]:
-    tokenizer = AutoTokenizer.from_pretrained(model)
+    tokenizer = AutoTokenizer.from_pretrained(model, revision=revision)
     prompts = [tokenizer.encode(p) for p in _PROMPTS[:count]]
     longest = max(map(len, prompts))
     if longest > max_seq_length - 1 or longest + _DECODE_STEPS > cache_len:
@@ -1118,11 +1130,17 @@ def _parse_args() -> argparse.Namespace:
     return args
 
 
-def main() -> None:
+def main(
+    *, gguf_published: ModelInfo | None = None, gguf_endpoint: str | None = None
+) -> None:
+    """Export; programmatic callers may supply previously fetched HF file info."""
     args = _parse_args()
+    revision, provenance = resolve_hf_source(args.model)
     cache_len = args.max_context_length or args.max_seq_length
     prompts = (
-        _sample_prompts(args.model, args.samples, args.max_seq_length, cache_len)
+        _sample_prompts(
+            args.model, args.samples, args.max_seq_length, cache_len, revision=revision
+        )
         if args.samples
         else []
     )
@@ -1135,6 +1153,7 @@ def main() -> None:
         args.random_weights,
         empty_weights=bool(args.gguf),
         offgraph_cache=args.offgraph_cache,
+        revision=revision,
     )
     if args.gguf:
         load_gguf(
@@ -1143,6 +1162,12 @@ def main() -> None:
             truncated=bool(args.layers),
             dequantize=args.dequantize_gguf,
         )
+        if args.output:
+            provenance.update(
+                gguf_source_metadata(
+                    args.gguf, published=gguf_published, endpoint=gguf_endpoint
+                )
+            )
     if args.quantize == "8da4w":
         _quantize_8da4w(model, args.group_size, args.embedding_group_size)
     rules = (
@@ -1192,9 +1217,11 @@ def main() -> None:
             )
         # Before the report: its re-trace shares export's ShapeEnv, so a dim it made
         # static would look static to to_native, which then would not report it.
-        metadata = wrapper.metadata() if args.offgraph_cache else None
+        metadata = (wrapper.metadata() if args.offgraph_cache else {}) | provenance
         if args.output:
-            package = to_native(programs if prefill_tokens else ep, metadata=metadata)
+            package = to_native(
+                programs if prefill_tokens else ep, metadata=metadata or None
+            )
         else:
             package = None
         for name, program in programs.items():

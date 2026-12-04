@@ -63,6 +63,64 @@ void GraphBuilder::lower_constant_pad(const Node& node) {
   set_single_output(node, TensorRef{result, std::move(sizes)});
 }
 
+void GraphBuilder::lower_reflection_pad(const Node& node, size_t spatial_dims) {
+  const ValueId id = tensor_arg_id(node, "self", 0);
+  const auto dtype = method_.graph.value(id).tensor_meta().dtype;
+  if (dtype != ScalarType::Float && dtype != ScalarType::Half &&
+      dtype != ScalarType::BFloat16) {
+    throw std::runtime_error(
+        "ggml: reflection padding requires floating-point input");
+  }
+  TensorRef input = view(id);
+  auto& sizes = input.sizes;
+  const size_t rank = sizes.size();
+  if ((rank != spatial_dims + 1 && rank != spatial_dims + 2) ||
+      sizes[rank - spatial_dims - 1] <= 0) {
+    throw std::runtime_error(
+        "ggml: reflection padding requires channel and spatial dimensions, with an optional batch");
+  }
+  const auto pad = int_list(require_arg(node, "padding", 1).arg);
+  if (pad.size() != 2 * spatial_dims) {
+    throw std::runtime_error(
+        "ggml: reflection padding requires two amounts per spatial dimension");
+  }
+
+  ggml_context* ctx = instance_.context.get();
+  ggml_tensor* result = half_as_f32(input.tensor);
+  require_f32(node, result);
+  for (size_t axis = 0; axis < spatial_dims; ++axis) {
+    auto& extent = sizes[rank - 1 - axis];
+    const int64_t left = pad[2 * axis];
+    const int64_t right = pad[2 * axis + 1];
+    // GGML's CPU kernel copies each input row with an int-sized count.
+    if (extent > std::numeric_limits<int>::max() || left < 0 ||
+        left >= extent || right < 0 || right >= extent) {
+      throw std::runtime_error(
+          "ggml: reflection padding requires an int-sized dimension and "
+          "nonnegative amounts smaller than that dimension");
+    }
+    if (left == 0 && right == 0) {
+      continue;
+    }
+    std::array<int, 4> axes{0, 1, 2, 3};
+    std::swap(axes[0], axes[axis]);
+    const auto swap_with_width = [&](ggml_tensor* t) {
+      return axis == 0
+          ? t
+          : ggml_permute(ctx, t, axes[0], axes[1], axes[2], axes[3]);
+    };
+    result = ggml_pad_reflect_1d(
+        ctx,
+        contiguous(swap_with_width(result)),
+        static_cast<int>(left),
+        static_cast<int>(right));
+    result = swap_with_width(result);
+    extent += left + right;
+  }
+  result = result == input.tensor ? materialize(result) : contiguous(result);
+  set_single_output(node, TensorRef{result, std::move(sizes)});
+}
+
 void GraphBuilder::lower_reshape(const Node& node) {
   TensorRef input = tensor_arg(node, "self", 0);
   if (op_key(node.target) == "aten.view_copy.default") {

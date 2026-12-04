@@ -21,10 +21,12 @@ from executorch.exir.dialects._ops import ops as exir_ops
 
 
 @register_tosa_op(
-    "MATMUL(Tensor input1, Tensor input2) -> Tensor",  # schema
+    "MATMUL(Tensor input1, Tensor input2, Scalar input1_zp, Scalar input2_zp) -> Tensor",
     TosaSpecification.all_versions_and_profiles(),
 )
-def MATMUL(x1: torch.Tensor, x2: torch.Tensor) -> torch.Tensor:
+def MATMUL(
+    x1: torch.Tensor, x2: torch.Tensor, input1_zp: int | float, input2_zp: int | float
+) -> torch.Tensor:
     tosa_spec = get_context_spec()
     """Performs matrix multiplication on two input tensors.
 
