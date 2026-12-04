@@ -131,7 +131,7 @@ TILED = """
 #else
     const ActivationRows<K,bfloat> rows{x, nullptr};
 #endif
-    constexpr uint BM = 64, BN = 64, BK = 64;
+    constexpr uint BM = 64, BN = 64, BK = 32;
     uint M = 1;
     for (int d = 0; d + 1 < x_ndim; ++d) M *= x_shape[d];
     uint m0 = threadgroup_position_in_grid.y * BM;
@@ -144,8 +144,10 @@ TILED = """
     constexpr auto desc = matmul2d_descriptor(
         BM, BN, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<4>> mm;
-    auto acc = mm.template get_destination_cooperative_tensor<decltype(A), decltype(B), float>();
-    for (ushort j = 0; j < acc.get_capacity(); ++j) acc[j] = 0;
+    threadgroup float tile[BM * BN];
+    tensor<threadgroup float, extents<int, BN, BM>, tensor_inline>
+        acc(tile, extents<int, BN, BM>{});
+    for (uint j = tid; j < BM * BN; j += 128) tile[j] = 0.f;
     for (uint k0 = 0; k0 < K; k0 += BK) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint j = tid; j < BM * BK / 8; j += 128) {
@@ -163,12 +165,10 @@ TILED = """
         threadgroup_barrier(mem_flags::mem_threadgroup);
         mm.run(A, B, acc);
     }
-    for (ushort j = 0; j < acc.get_capacity(); ++j) {
-        if (acc.is_valid_element(j)) {
-            auto c = acc.get_multidimensional_index(j);
-            uint n = n0 + c[0], m = m0 + c[1];
-            if (n < N && m < M) out[size_t(m) * N + n] = bfloat(acc[j]);
-        }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = tid; j < BM * BN; j += 128) {
+        uint m = m0 + j / BN, n = n0 + j % BN;
+        if (m < M && n < N) out[size_t(m) * N + n] = bfloat(tile[j]);
     }
 #else
     uint lane = thread_index_in_simdgroup;

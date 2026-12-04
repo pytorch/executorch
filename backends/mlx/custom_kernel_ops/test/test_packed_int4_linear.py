@@ -18,6 +18,7 @@ from executorch.backends.mlx.test.test_utils import (
     compare_outputs,
     find_op_test_runner,
     get_tolerance_for_dtypes,
+    inspect_pte_file,
     load_tensors_from_bin,
     OpTestCase,
     save_tensors_to_bin,
@@ -259,6 +260,15 @@ class SharedMetadataTest(OpTestCase):
 
         return Shared()
 
+    def generate_test_files(self, verbose=False):
+        files = super().generate_test_files(verbose=verbose)
+        # Only the integer GEMM reads the biases. Inspect the actual export
+        # so a shared bias also fails this test on GPUs without NAX.
+        slots = inspect_pte_file(files[0])["graph"]["named_slots"]
+        bias_ids = {s["slot_idx"] for s in slots if s["name"].endswith("_affine_bias")}
+        assert len(bias_ids) == 3, "Expected a distinct packed bias for each pair"
+        return files
+
     def create_inputs(self):
         return (torch.ones(17, 256, dtype=torch.bfloat16),)
 
@@ -288,6 +298,8 @@ class PrefillMatrixTest(OpTestCase):
             cls(16),
             cls(33),
             cls(32, 9),
+            cls(1, 128, 64),  # Long-K scalar dot with prepacked weights.
+            cls(8, 128, 64),  # Long-K wide dot with 32 reduction lanes.
             cls(1, 192, 10),
             cls(8, 192, 10),
             cls(65, 192, 10),

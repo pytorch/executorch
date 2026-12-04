@@ -144,8 +144,16 @@ cmake --workflow --preset mlx-debug
 ## Runtime Options
 
 The MLX backend reads optional per-model runtime specs, set through a
-`LoadBackendOptionsMap` keyed by the backend id `MLXBackend`. All are optional
-and off by default.
+`LoadBackendOptionsMap` keyed by the backend id `MLXBackend`. Each option is optional.
+
+### `enable_nax` (bool)
+
+Defaults to `true`. On GPUs with NAX, eligible packed 8da4w linear layers use
+an integer GEMM for prefill at 16 or more rows. Its rounding can change logits
+across devices and prefill chunk sizes. Pass Boolean `false` to use BF16
+packed-linear arithmetic at every row count. This option applies to the
+ExecuTorch packed-linear kernels. Other MLX operations retain their own
+device dispatch.
 
 ### `eval_threshold_bytes` (int)
 

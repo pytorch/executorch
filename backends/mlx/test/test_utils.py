@@ -691,6 +691,7 @@ GENERATED_TEST_FILES = [
     "model.pte",
     "input.bin",
     "expected_output.bin",
+    "affine_expected.bin",
     "actual_output.bin",
 ]
 
@@ -881,7 +882,7 @@ class OpTestCase:
     # Off-graph KV cache spec "capacity,n_layers,n_kv_heads,head_dim[,kv_dtype]"
     # installed for the run; required by models using update_and_attend.
     kv_cache: Optional[str] = None
-    disable_nax: bool = False
+    disable_nax: bool = False  # Force packed linears to use the BF16 arithmetic path.
 
     def _set_seed(self) -> None:
         """Set random seed for reproducibility."""

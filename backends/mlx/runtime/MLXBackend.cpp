@@ -38,6 +38,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <vector>
 
 #include <TargetConditionals.h>
@@ -386,6 +387,9 @@ class MLXBackend final : public ::executorch::runtime::BackendInterface {
       }
 
       const auto enable_nax = context.get_runtime_spec<bool>(kEnableNaxKey);
+      if (!enable_nax.ok() && enable_nax.error() != Error::NotFound) {
+        throw std::invalid_argument("enable_nax requires a boolean");
+      }
       bind_nax_capability(
           handle->program, !enable_nax.ok() || enable_nax.get());
 
