@@ -18,6 +18,9 @@ from executorch.backends.cuda.tests.q4_zpf16_test_utils import (
     random_q4_zpf16_weight,
     shifted_activations,
 )
+from executorch.backends.cuda.tests.triton_test_utils import (
+    shared_memory_capped_at_99_kb,
+)
 from executorch.backends.cuda.triton.kernels import q4_zpf16_a8_prefill_gemm as prefill
 from executorch.backends.cuda.triton.kernels.int8_act_quant import (
     int8_act_quant as int8_act_quant_op,
@@ -33,7 +36,6 @@ from executorch.backends.cuda.triton.kernels.q4_zpf16_a8_small_m_gemm import (
 from executorch.export.utils import is_fbcode
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
-from triton.compiler import compiler as triton_compiler
 from triton.runtime.errors import OutOfResources
 
 pytestmark = pytest.mark.skipif(
@@ -130,14 +132,9 @@ def test_tiles_beyond_the_shared_memory_are_skipped():
     at group size 32: their launches raise OutOfResources, which the
     autotuner times as failed, and it picks among the other tiles. Its picks
     are cleared first, so the timings are this call's whatever ran before."""
-    max_shared_mem = triton_compiler.max_shared_mem
     triple, weight = operands(300, 328, 4096, seed=7, group_size=32)
     prefill._q4_zpf16_a8_gemm_prefill.cache.clear()
-    with mock.patch.object(
-        triton_compiler,
-        "max_shared_mem",
-        lambda device: min(max_shared_mem(device), 101376),
-    ):
+    with shared_memory_capped_at_99_kb():
         y = run(triple, weight)
     failed = {
         (c.kwargs["BLOCK_M"], c.kwargs["BLOCK_N"], c.num_warps, c.num_stages)
