@@ -49,17 +49,19 @@ SdpaFdDecodeState make_sdpa_fd_decode_state(
     float scale);
 
 // Records split + reduce with retained UBOs. Route selection is owned by the
-// caller so this helper never mutates recorded dispatch counts.
+// caller so this helper never mutates recorded dispatch counts. `attn_mask`,
+// when set, is an fp32 [S, L] additive mask whose row 0 is added to the scores.
 SdpaFdDecodeResources record_sdpa_fd_decode_dispatches(
     WebGPUGraph& graph,
     const WebGPUTensor& q,
     const WebGPUTensor& k_cache,
     const WebGPUTensor& v_cache,
     const WebGPUTensor& out,
-    const SdpaFdDecodeState& state);
+    const SdpaFdDecodeState& state,
+    const WebGPUTensor* attn_mask = nullptr);
 
 void write_sdpa_fd_decode_uniforms(
-    WGPUQueue queue,
+    WebGPUGraph& graph,
     const SdpaFdDecodeResources& resources,
     const SdpaFdDecodeState& state);
 
