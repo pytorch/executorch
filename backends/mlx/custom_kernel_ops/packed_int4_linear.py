@@ -218,7 +218,7 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
     group = k // groups
     lit = IntOrVid.from_literal
 
-    # The NAX instruction accepts signed INT4 with signed INT8. Store a
+    # The NAX instruction accepts signed INT4 with signed INT8. Store
     # recentered codes, group-major scales and an FP32 affine bias for prefill.
     # BF16 dots reverse the sign-bit flip when unpacking.
     weight_nodes = node.args[1:]

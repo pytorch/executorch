@@ -292,22 +292,22 @@ INT8_INT4_AFFINE_GEMM = """
     const int n0 = (int(threadgroup_position_in_grid.x)*2 + int(simdgroup_index_in_threadgroup%2))*S;
     using ATensor = tensor<device int8_t, dextents<int, 2>, tensor_inline>;
     using WTensor = tensor<device int4b_format, dextents<int, 2>, tensor_inline>;
-    ATensor A((device int8_t*)activations, dextents<int,2>(K,activations_shape[0]), array<int,2>{1,K});
+    ATensor A((device int8_t*)activations + size_t(m0)*K, dextents<int,2>(K,S), array<int,2>{1,K});
     WTensor W((device uchar*)codes, dextents<int,2>(K,N), array<int,2>{1,K});
     constexpr auto desc = matmul2d_descriptor(S,S,256,false,true,false,matmul2d_descriptor::mode::multiply);
     matmul2d<desc, execution_simdgroup> mm;
-    auto a0 = A.template slice<256,S>(0,m0);
+    auto a0 = A.template slice<256,S>(0,0);
     auto w0 = W.template slice<256,S>(0,n0);
     auto group_dot = mm.template get_destination_cooperative_tensor<decltype(a0),decltype(w0),int>();
     auto sum = mm.template get_destination_cooperative_tensor<decltype(a0),decltype(w0),float>();
     // The affine intercept term is a second, much smaller matrix product
     // [M,G] @ [G,N]. Move its FP32 accumulation outside the integer group loop.
     using FTensor = tensor<device float, dextents<int,2>, tensor_inline>;
-    FTensor activation_sum((device float*)sums, dextents<int,2>(G,activations_shape[0]), array<int,2>{1,G});
+    FTensor activation_sum((device float*)sums + size_t(m0)*G, dextents<int,2>(G,S), array<int,2>{1,G});
     FTensor weight_bias((device float*)biases, dextents<int,2>(N,G), array<int,2>{1,N});
     constexpr auto bd = matmul2d_descriptor(S,S,static_cast<int>(dynamic_extent),false,false,false,matmul2d_descriptor::mode::multiply);
     matmul2d<bd, execution_simdgroup> bias_mm;
-    auto lhs = activation_sum.slice(0,m0);
+    auto lhs = activation_sum.slice(0,0);
     auto rhs = weight_bias.slice(n0,0);
     auto bias = bias_mm.template get_destination_cooperative_tensor<decltype(lhs),decltype(rhs),float>();
     bias_mm.run(lhs,rhs,bias);
@@ -335,7 +335,7 @@ INT8_INT4_AFFINE_GEMM = """
     }
     if (simd_all(grouped_layout)) {
         for (int g = 0; g < G; ++g) {
-            auto ag = A.template slice<256,S>(g*256,m0);
+            auto ag = A.template slice<256,S>(g*256,0);
             auto wg = W.template slice<256,S>(g*256,n0);
             mm.run(ag,wg,group_dot);
             float4 sc[2];
@@ -349,7 +349,7 @@ INT8_INT4_AFFINE_GEMM = """
         }
     } else {
         for (int g = 0; g < G; ++g) {
-            auto ag = A.template slice<256,S>(g*256,m0);
+            auto ag = A.template slice<256,S>(g*256,0);
             auto wg = W.template slice<256,S>(g*256,n0);
             mm.run(ag,wg,group_dot);
             #pragma clang loop unroll(full)

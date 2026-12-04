@@ -71,8 +71,8 @@ namespace {
 
 constexpr char kDeviceHasNaxArg[] = "ET_MLX_DEVICE_HAS_NAX";
 
-// Runtimes without this binding use the serialized false and take the BF16
-// path.
+// Bind reserved Boolean arguments to the runtime option and the device
+// capability. Older runtimes use the serialized false value.
 void bind_nax_capability(MLXProgram& program, bool enable_nax) {
   for (auto& chain : program.instruction_chains) {
     for (auto& instruction : chain) {
