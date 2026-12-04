@@ -1230,6 +1230,41 @@ class TestLinear(unittest.TestCase):
                 },
             )
 
+    def test_linear_fp32_precision_with_dequantized_weight(self):
+        class Linear(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer(
+                    "weight", torch.arange(12, dtype=torch.int8).reshape(4, 3)
+                )
+
+            def forward(self, x):
+                weight = torch.ops.quantized_decomposed.dequantize_per_tensor.default(
+                    self.weight, 0.25, 0, -128, 127, torch.int8, out_dtype=x.dtype
+                )
+                return torch.nn.functional.linear(x, weight)
+
+        for dtype in (torch.float16, torch.float32, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                inputs = (torch.arange(6, dtype=dtype).reshape(2, 3),)
+                partitioner = XnnpackPartitioner(
+                    config_precisions=ConfigPrecisionType.FP32, enable_bf16=True
+                )
+                tester = (
+                    Tester(Linear(), inputs)
+                    .export()
+                    .to_edge_transform_and_lower(ToEdgeTransformAndLower([partitioner]))
+                )
+                counts = xnnpack_node_types(
+                    tester.get_artifact().exported_program().graph_module
+                )
+                self.assertEqual(
+                    counts["XNNFullyConnected"], int(dtype != torch.bfloat16)
+                )
+                tester.to_executorch().serialize().run_method_and_compare_outputs(
+                    inputs=inputs, atol=0, rtol=0
+                )
+
     def test_quantized_linear_with_force_non_static_weights_for_f32_linear(self):
         # The flag is for float linears. A quantized linear that is decomposed into
         # a matmul keeps its quantize and dequantize nodes and is delegated whole.
@@ -1267,11 +1302,23 @@ class TestLinear(unittest.TestCase):
                     enable_bf16=True, force_non_static_weights_for_f32_linear=True
                 )
                 tester = Tester(model, inputs).export()
-                if legacy:
-                    tester.to_edge().partition(Partition(partitioner=partitioner))
-                else:
-                    tester.to_edge_transform_and_lower(
-                        ToEdgeTransformAndLower([partitioner])
+                logger = "executorch.backends.xnnpack.partition.config.gemm_configs"
+                capture = (
+                    self.assertLogs(logger, level="WARNING")
+                    if dtype == torch.bfloat16
+                    else self.assertNoLogs(logger, level="WARNING")
+                )
+                with capture as logs:
+                    if legacy:
+                        tester.to_edge().partition(Partition(partitioner=partitioner))
+                    else:
+                        tester.to_edge_transform_and_lower(
+                            ToEdgeTransformAndLower([partitioner])
+                        )
+                if dtype == torch.bfloat16:
+                    self.assertEqual(len(logs.output), 1)
+                    self.assertIn(
+                        "force_non_static_weights_for_f32_linear", logs.output[0]
                     )
                 ep = tester.get_artifact().exported_program()
                 expected_params = (

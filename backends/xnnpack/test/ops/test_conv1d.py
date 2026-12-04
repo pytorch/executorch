@@ -71,7 +71,13 @@ class TestConv1d(unittest.TestCase):
                 )
                 inputs = (torch.randn(2, 4, 11, dtype=torch.bfloat16),)
                 (
-                    Tester(model, inputs)
+                    Tester(
+                        model,
+                        inputs,
+                        dynamic_shapes=(
+                            {2: torch.export.Dim("length", min=5, max=16)},
+                        ),
+                    )
                     .export()
                     .to_edge_transform_and_lower(
                         ToEdgeTransformAndLower([XnnpackPartitioner(enable_bf16=True)])
@@ -84,7 +90,11 @@ class TestConv1d(unittest.TestCase):
                     )
                     .to_executorch()
                     .serialize()
-                    .run_method_and_compare_outputs(inputs=inputs, atol=0.01, rtol=0.01)
+                    .run_method_and_compare_outputs(
+                        inputs=(torch.randn(2, 4, 16, dtype=torch.bfloat16),),
+                        atol=0.01,
+                        rtol=0.01,
+                    )
                 )
 
     class Conv1d(torch.nn.Module):

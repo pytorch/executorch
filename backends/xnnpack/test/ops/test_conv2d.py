@@ -37,6 +37,7 @@ from executorch.backends.xnnpack.test.tester.tester import (
     xnnpack_node_types,
 )
 from executorch.exir.dialects._ops import ops as exir_ops
+from executorch.runtime import Runtime
 
 
 class Conv2d(torch.nn.Module):
@@ -240,8 +241,14 @@ class TestConv2d(unittest.TestCase):
                     bias=bias,
                     dtype=torch.bfloat16,
                 )
-                (
-                    Tester(model.eval(), model.get_inputs())
+                tester = (
+                    Tester(
+                        model.eval(),
+                        model.get_inputs(),
+                        dynamic_shapes=(
+                            {2: torch.export.Dim("height", min=5, max=12)},
+                        ),
+                    )
                     .export()
                     .to_edge_transform_and_lower(
                         ToEdgeTransformAndLower([XnnpackPartitioner(enable_bf16=True)])
@@ -251,8 +258,13 @@ class TestConv2d(unittest.TestCase):
                     )
                     .to_executorch()
                     .serialize()
-                    .run_method_and_compare_outputs(atol=0.01, rtol=0.01)
                 )
+                program = Runtime.get().load_program(tester.get_artifact())
+                method = program.load_method("forward")
+                for height in (5, 12, 8):
+                    x = torch.randn(1, 4, height, 8, dtype=torch.bfloat16)
+                    (result,) = method.execute((x,))
+                    torch.testing.assert_close(result, model(x), atol=0.01, rtol=0.01)
 
     def test_bf16_conv2d_fused_relu_then_fp32(self):
         class ConvReluFloat(torch.nn.Conv2d):
@@ -322,13 +334,19 @@ class TestConv2d(unittest.TestCase):
 
     def test_conv2d_shared_bias(self):
         class ConvSharedBias(torch.nn.Conv2d):
+            def __init__(self):
+                super().__init__(4, 4, 3)
+                self.proj = torch.nn.Linear(5, 4, bias=False)
+
             def forward(self, x):
                 y = super().forward(x) + self.bias.view(1, -1, 1, 1)
-                return super().forward(y)
+                return torch.nn.functional.linear(
+                    super().forward(y), self.proj.weight, self.bias
+                )
 
         for dtype in (torch.float16, torch.bfloat16):
             with self.subTest(dtype=dtype):
-                model = ConvSharedBias(4, 4, 3).eval().to(dtype)
+                model = ConvSharedBias().eval().to(dtype)
                 inputs = (torch.randn(2, 4, 7, 9, dtype=dtype),)
                 tester = (
                     Tester(model, inputs)
@@ -337,7 +355,7 @@ class TestConv2d(unittest.TestCase):
                         ToEdgeTransformAndLower([XnnpackPartitioner(enable_bf16=True)])
                     )
                     .check_xnnpack_node_count(
-                        {"XNNConv2d": 2, "XNNAdd": 1, "XNNStaticReshape": 1}
+                        {"XNNConv2d": 2, "XNNAdd": 1, "XNNFullyConnected": 1}
                     )
                 )
                 (graph,) = xnnpack_graphs(
@@ -355,6 +373,14 @@ class TestConv2d(unittest.TestCase):
                     if n["xnode_union_type"] == "XNNStaticReshape"
                 ]
                 self.assertNotEqual(left, view["input_id"])
+                (fc_bias,) = [
+                    n["xnode_union"]["bias_id"]
+                    for n in graph["xnodes"]
+                    if n["xnode_union_type"] == "XNNFullyConnected"
+                ]
+                self.assertEqual(
+                    fc_bias, left if dtype == torch.bfloat16 else view["input_id"]
+                )
                 tester.to_executorch().serialize().run_method_and_compare_outputs(
                     inputs=inputs, atol=0.015, rtol=0.01
                 )

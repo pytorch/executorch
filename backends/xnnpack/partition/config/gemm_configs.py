@@ -237,6 +237,24 @@ class GEMMConfig(XNNPartitionerConfig):
 
         return partition
 
+    def get_partition(
+        self, node: torch.fx.Node, ep: ExportedProgram
+    ) -> List[torch.fx.Node]:
+        partition = super().get_partition(node, ep)
+        if (
+            partition
+            and self.force_non_static_weights_for_f32_linear
+            and self.target_name in ("linear.default", "addmm.default", "mm.default")
+            and node.meta["val"].dtype == torch.bfloat16
+            and self._detect_precision(node) == ConfigPrecisionType.FP32
+        ):
+            logger.warning(
+                "%s keeps its parameters constant despite force_non_static_weights_for_f32_linear "
+                "because XNNPACK requires static BF16 fully connected weights and bias.",
+                node,
+            )
+        return partition
+
     def get_original_aten(self) -> Optional[torch._ops.OpOverload]:
         return None
 
@@ -482,12 +500,16 @@ class LinearConfig(GEMMConfig):
         if self._use_non_static_linear_params(node, precision):
             return (True, [])
 
-        # Since we are in Linear, we may assume that the weights are indeed static.
-        overwritten_linear_precision, new_precision = self._overwrite_precision(node)
-        if new_precision == ConfigPrecisionType.FP32 and overwritten_linear_precision:
-            # if overwriting quantized precision to fp32, then we
-            # do not partition the weight node
-            return (True, [])
+        overwritten, _ = self._overwrite_precision(node)
+        if overwritten:
+            # Dequantization stays outside this floating-point partition.
+            if (
+                get_input_node(node, self.weight_idx).meta["val"].dtype
+                == torch.bfloat16
+            ):
+                why(node, "XNNPACK requires a static bf16 fully connected weight")
+                return False, []
+            return True, []
 
         return super()._get_weight_deps(node, ep, precision)
 

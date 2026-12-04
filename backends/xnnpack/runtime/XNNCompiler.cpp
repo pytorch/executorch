@@ -793,27 +793,33 @@ Error defineConvertNode(
 
   return Error::Ok;
 };
-/*
-Look up a serialized tensor value (plain or quantized wrapper) by its
-output id. Returns nullptr if not found.
-*/
+
+const fb_xnnpack::XNNTensorValue* getTensorValue(ValuePtr value) noexcept {
+  if (const auto* quantized =
+          value->xvalue_union_as_XNNQuantizedTensorValue()) {
+    return quantized->tensor_value();
+  }
+  return value->xvalue_union_as_XNNTensorValue();
+}
+
 const fb_xnnpack::XNNTensorValue* getSerializedTensorValue(
     const fb_xnnpack::XNNGraph* graph,
     uint32_t id) noexcept {
   if (graph == nullptr || graph->xvalues() == nullptr) {
     return nullptr;
   }
-  for (auto value : *graph->xvalues()) {
-    const fb_xnnpack::XNNTensorValue* tv = nullptr;
-    if (value->xvalue_union_type() == fb_xnnpack::XValueUnion::XNNTensorValue) {
-      tv = value->xvalue_union_as_XNNTensorValue();
-    } else if (
-        value->xvalue_union_type() ==
-        fb_xnnpack::XValueUnion::XNNQuantizedTensorValue) {
-      tv = value->xvalue_union_as_XNNQuantizedTensorValue()->tensor_value();
+  const auto* values = graph->xvalues();
+  // The serializer normally assigns each value its index in xvalues.
+  if (id < values->size()) {
+    const auto* tensor = getTensorValue(values->Get(id));
+    if (tensor != nullptr && tensor->id_out() == id) {
+      return tensor;
     }
-    if (tv != nullptr && tv->id_out() == id) {
-      return tv;
+  }
+  for (auto value : *values) {
+    const auto* tensor = getTensorValue(value);
+    if (tensor != nullptr && tensor->id_out() == id) {
+      return tensor;
     }
   }
   return nullptr;
@@ -886,13 +892,14 @@ Error defineFp32ResultForBf16Inputs(
     const NodePtr node,
     uint32_t* result_id) noexcept {
   *result_id = remapped_output_id;
-  const auto* input1 = getSerializedTensorValue(graph, input1_id);
-  const auto* input2 = getSerializedTensorValue(graph, input2_id);
+  for (uint32_t id : {input1_id, input2_id}) {
+    const auto* input = getSerializedTensorValue(graph, id);
+    if (input == nullptr || input->datatype() != DataType::xnn_datatype_bf16) {
+      return Error::Ok;
+    }
+  }
   const auto* output = getSerializedTensorValue(graph, output_id);
-  if (input1 == nullptr || input2 == nullptr || output == nullptr ||
-      input1->datatype() != DataType::xnn_datatype_bf16 ||
-      input2->datatype() != DataType::xnn_datatype_bf16 ||
-      output->datatype() != DataType::xnn_datatype_bf16) {
+  if (output == nullptr || output->datatype() != DataType::xnn_datatype_bf16) {
     return Error::Ok;
   }
   return defineFp32ValueLike(subgraph_ptr, output, node, result_id);
@@ -2288,15 +2295,7 @@ DefineNodeFunc getDefineNodeFunc(fb_xnnpack::XNodeUnion nodeType) {
 Serialized id of an xvalue, or XNN_INVALID_VALUE_ID if it is not a tensor.
 */
 uint32_t getSerializedValueId(ValuePtr value) noexcept {
-  const fb_xnnpack::XNNTensorValue* tensor_value = nullptr;
-  if (value->xvalue_union_type() == fb_xnnpack::XValueUnion::XNNTensorValue) {
-    tensor_value = value->xvalue_union_as_XNNTensorValue();
-  } else if (
-      value->xvalue_union_type() ==
-      fb_xnnpack::XValueUnion::XNNQuantizedTensorValue) {
-    tensor_value =
-        value->xvalue_union_as_XNNQuantizedTensorValue()->tensor_value();
-  }
+  const auto* tensor_value = getTensorValue(value);
   return tensor_value != nullptr ? tensor_value->id_out()
                                  : XNN_INVALID_VALUE_ID;
 }
