@@ -539,11 +539,36 @@ TEST_F(OpVarOutTest, EmptyInput) {
 TEST_F(OpVarCorrectionOutTest, CorrectionAtLeastNumDividesByZero) {
   TensorFactory<ScalarType::Float> tf;
   Tensor x = tf.make({2, 2}, {1, 2, 3, 3});
-  Tensor out = tf.zeros({2});
   for (const double c : {2.0, 2.5, 3.0}) {
     optional<Scalar> correction(c);
+    Tensor out = tf.zeros({2});
     op_var_correction_out(
         x, ArrayRef<int64_t>{1}, correction, /*keepdim=*/false, out);
     EXPECT_TENSOR_CLOSE(out, tf.make({2}, {INFINITY, NAN}));
   }
+}
+
+TEST_F(OpVarCorrectionOutTest, ZeroDivisorIgnoresRoundingAndUnderflow) {
+  TensorFactory<ScalarType::Float> tf;
+  // Equal values whose float sum does not divide back to exactly 0.1.
+  optional<Scalar> correction(7);
+  Tensor out = tf.zeros({2});
+  op_var_correction_out(
+      tf.full({2, 7}, 0.1),
+      ArrayRef<int64_t>{1},
+      correction,
+      /*keepdim=*/false,
+      out);
+  EXPECT_TENSOR_CLOSE(out, tf.make({2}, {NAN, NAN}));
+
+  // Distinct values whose squared deviations underflow in float.
+  correction = 2;
+  out = tf.zeros({2});
+  op_var_correction_out(
+      tf.make({2, 2}, {0, 1e-25, 0, 1e-25}),
+      ArrayRef<int64_t>{1},
+      correction,
+      /*keepdim=*/false,
+      out);
+  EXPECT_TENSOR_CLOSE(out, tf.make({2}, {INFINITY, INFINITY}));
 }

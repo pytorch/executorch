@@ -52,6 +52,20 @@ class OpVarMeanCorrectionOutTest : public OperatorTest {
         context_, self, dim, correction, keepdim, out0, out1);
   }
 
+  // Reduces a 2-D Float tensor over `dim` into fresh zero-filled outputs, so
+  // a skipped write cannot leave a value from an earlier call in place.
+  std::pair<Tensor, Tensor>
+  var_mean_2d(const Tensor& x, int64_t dim, optional<Scalar> correction) {
+    const auto out_size = static_cast<int32_t>(x.size(1 - dim));
+    Tensor var = tf_float_.zeros({out_size});
+    Tensor mean = tf_float_.zeros({out_size});
+    op_var_mean_correction_out(
+        x, ArrayRef<int64_t>{dim}, correction, /*keepdim=*/false, var, mean);
+    return {var, mean};
+  }
+
+  TensorFactory<ScalarType::Float> tf_float_;
+
   template <ScalarType DTYPE>
   void test_dtype() {
     TensorFactory<DTYPE> tf;
@@ -766,28 +780,13 @@ TEST_F(OpVarMeanCorrectionOutTest, InfinityAndNANTest) {
 
 TEST_F(OpVarMeanCorrectionOutTest, CorrectionAtLeastNumKeepsMean) {
   TensorFactory<ScalarType::Float> tf;
-  Tensor var = tf.zeros({2});
-  Tensor mean = tf.zeros({2});
   for (const double c : {2.0, 2.5, 3.0}) {
-    optional<Scalar> correction(c);
-    // Innermost dim of a contiguous tensor.
-    op_var_mean_correction_out(
-        tf.make({2, 2}, {1, 2, 3, 3}),
-        ArrayRef<int64_t>{1},
-        correction,
-        /*keepdim=*/false,
-        var,
-        mean);
+    // Innermost dim of a contiguous tensor, then a strided dim.
+    auto [var, mean] = var_mean_2d(tf.make({2, 2}, {1, 2, 3, 3}), 1, c);
     EXPECT_TENSOR_CLOSE(var, tf.make({2}, {INFINITY, NAN}));
     EXPECT_TENSOR_CLOSE(mean, tf.make({2}, {1.5, 3}));
 
-    op_var_mean_correction_out(
-        tf.make({2, 2}, {1, 3, 2, 3}),
-        ArrayRef<int64_t>{0},
-        correction,
-        /*keepdim=*/false,
-        var,
-        mean);
+    std::tie(var, mean) = var_mean_2d(tf.make({2, 2}, {1, 3, 2, 3}), 0, c);
     EXPECT_TENSOR_CLOSE(var, tf.make({2}, {INFINITY, NAN}));
     EXPECT_TENSOR_CLOSE(mean, tf.make({2}, {1.5, 3}));
   }
@@ -795,27 +794,34 @@ TEST_F(OpVarMeanCorrectionOutTest, CorrectionAtLeastNumKeepsMean) {
 
 TEST_F(OpVarMeanCorrectionOutTest, DefaultCorrectionOverSizeOneDim) {
   TensorFactory<ScalarType::Float> tf;
-  optional<Scalar> correction;
-  Tensor var = tf.zeros({3});
-  Tensor mean = tf.zeros({3});
-
-  op_var_mean_correction_out(
-      tf.make({3, 1}, {4, 5, 6}),
-      ArrayRef<int64_t>{1},
-      correction,
-      /*keepdim=*/false,
-      var,
-      mean);
+  auto [var, mean] = var_mean_2d(tf.make({3, 1}, {4, 5, 6}), 1, {});
   EXPECT_TENSOR_CLOSE(var, tf.make({3}, {NAN, NAN, NAN}));
   EXPECT_TENSOR_CLOSE(mean, tf.make({3}, {4, 5, 6}));
 
-  op_var_mean_correction_out(
-      tf.make({1, 3}, {4, 5, 6}),
-      ArrayRef<int64_t>{0},
-      correction,
-      /*keepdim=*/false,
-      var,
-      mean);
+  std::tie(var, mean) = var_mean_2d(tf.make({1, 3}, {4, 5, 6}), 0, {});
   EXPECT_TENSOR_CLOSE(var, tf.make({3}, {NAN, NAN, NAN}));
   EXPECT_TENSOR_CLOSE(mean, tf.make({3}, {4, 5, 6}));
+}
+
+TEST_F(OpVarMeanCorrectionOutTest, ZeroDivisorIgnoresRoundingAndUnderflow) {
+  TensorFactory<ScalarType::Float> tf;
+  // Equal values whose float sum does not divide back to exactly 0.1.
+  auto [var, mean] = var_mean_2d(tf.full({2, 7}, 0.1), 1, 7);
+  EXPECT_TENSOR_CLOSE(var, tf.make({2}, {NAN, NAN}));
+  EXPECT_TENSOR_CLOSE(mean, tf.full({2}, 0.1));
+
+  std::tie(var, mean) = var_mean_2d(tf.full({7, 2}, 0.1), 0, 7);
+  EXPECT_TENSOR_CLOSE(var, tf.make({2}, {NAN, NAN}));
+  EXPECT_TENSOR_CLOSE(mean, tf.full({2}, 0.1));
+
+  // Distinct values whose squared deviations underflow in float.
+  std::tie(var, mean) =
+      var_mean_2d(tf.make({2, 2}, {0, 1e-25, 0, 1e-25}), 1, 2);
+  EXPECT_TENSOR_CLOSE(var, tf.make({2}, {INFINITY, INFINITY}));
+  EXPECT_TENSOR_CLOSE(mean, tf.full({2}, 5e-26));
+
+  std::tie(var, mean) =
+      var_mean_2d(tf.make({2, 2}, {0, 0, 1e-25, 1e-25}), 0, 2);
+  EXPECT_TENSOR_CLOSE(var, tf.make({2}, {INFINITY, INFINITY}));
+  EXPECT_TENSOR_CLOSE(mean, tf.full({2}, 5e-26));
 }

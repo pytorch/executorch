@@ -41,6 +41,21 @@ void compute_var_mean(
       var_data[out_ix] = NAN;
       mean_data[out_ix] = NAN;
     }
+  } else if (in.numel() > 0 && denominator == 0) {
+    const ApplyOverDimListPlan plan(in, dim_list);
+    const auto to_double = [](CTYPE_IN v) {
+      return static_cast<double>(static_cast<CTYPE_OUT>(v));
+    };
+    const bool success = parallel_for_each_reduce_over_dim_list_output_index(
+        in, dim_list, var_out, [&](const auto begin, const auto end) {
+          for (const auto out_ix : c10::irange(begin, end)) {
+            const auto [mean, m2] =
+                welford_mean_and_m2<CTYPE_IN>(plan, to_double, out_ix);
+            mean_data[out_ix] = static_cast<CTYPE_OUT>(mean);
+            var_data[out_ix] = static_cast<CTYPE_OUT>(m2 / denominator);
+          }
+        });
+    ET_KERNEL_CHECK_MSG(ctx, success, Internal, , "parallel_for failed");
   } else if (in.numel() > 0) {
     // Fast path: contiguous tensor, single innermost dim reduction, same dtype.
     bool used_fast_path = false;
