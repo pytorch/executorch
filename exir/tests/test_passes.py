@@ -1342,11 +1342,22 @@ class TestPasses(unittest.TestCase):
             def forward(self, x: torch.Tensor) -> torch.Tensor:
                 return x.new_zeros(x.shape[0] ** 2)
 
+        dim = torch.export.Dim("d", min=1, max=8)
         ep = torch.export.export(
-            M(), (torch.randn(4),), dynamic_shapes=({0: torch.export.Dim.AUTO},)
+            M(), (torch.randn(4),), dynamic_shapes=({0: dim},)
         )
         new_prog = to_edge(ep).to_executorch()
         self.assertIsNotNone(new_prog)
+        try:
+            from executorch.runtime import Runtime
+
+            runtime = Runtime.get()
+            program = runtime.load_program(new_prog.buffer)
+            method = program.load_method("forward")
+            outputs = method.execute([torch.randn(3)])
+            self.assertEqual(outputs[0].shape, (9,))
+        except ImportError:
+            pass
 
     def test_to_edge_with_edge_ops(self) -> None:
         x = torch.randn([2, 3, 4, 5])

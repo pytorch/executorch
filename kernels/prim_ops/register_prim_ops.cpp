@@ -295,21 +295,64 @@ static Kernel prim_ops[] = {
     Kernel(
         "executorch_prim::pow.Scalar",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
-          ET_UNUSED(context);
+          __ET_PRIM_OP_NUM_ARGS_CHECK_IMPL(stack, context);
           EValue& a = *stack[0];
           EValue& b = *stack[1];
           EValue& out = *stack[2];
-          if (a.isInt() && b.isInt()) {
-            int64_t base = a.toInt();
-            int64_t exp = b.toInt();
+
+          auto is_int_or_bool = [](const EValue& v) {
+            return v.isInt() || v.isBool();
+          };
+          auto to_int64 = [](const EValue& v) -> int64_t {
+            return v.isBool() ? static_cast<int64_t>(v.toBool()) : v.toInt();
+          };
+
+          ET_KERNEL_CHECK_MSG(
+              context,
+              (is_int_or_bool(a) || a.isDouble()) &&
+                  (is_int_or_bool(b) || b.isDouble()),
+              InvalidType,
+              ,
+              "pow.Scalar expects Int, Bool, or Double operands");
+
+          if (is_int_or_bool(a) && is_int_or_bool(b)) {
+            int64_t base = to_int64(a);
+            int64_t exp = to_int64(b);
             if (exp >= 0) {
-              out = EValue(static_cast<int64_t>(std::pow(base, exp)));
+              int64_t result = 1;
+              int64_t cur = base;
+              uint64_t e = static_cast<uint64_t>(exp);
+              while (e > 0) {
+                if (e & 1) {
+                  result *= cur;
+                }
+                e >>= 1;
+                if (e > 0) {
+                  cur *= cur;
+                }
+              }
+              out = EValue(result);
             } else {
-              out = EValue(std::pow(static_cast<double>(base), static_cast<double>(exp)));
+              ET_KERNEL_CHECK_MSG(
+                  context,
+                  base != 0,
+                  InvalidArgument,
+                  ,
+                  "Zero cannot be raised to a negative power");
+              out = EValue(
+                  std::pow(static_cast<double>(base), static_cast<double>(exp)));
             }
           } else {
-            double base = a.isInt() ? static_cast<double>(a.toInt()) : a.toDouble();
-            double exp = b.isInt() ? static_cast<double>(b.toInt()) : b.toDouble();
+            double base = is_int_or_bool(a) ? static_cast<double>(to_int64(a))
+                                            : a.toDouble();
+            double exp = is_int_or_bool(b) ? static_cast<double>(to_int64(b))
+                                           : b.toDouble();
+            ET_KERNEL_CHECK_MSG(
+                context,
+                !(base == 0.0 && exp < 0.0),
+                InvalidArgument,
+                ,
+                "Zero cannot be raised to a negative power");
             out = EValue(std::pow(base, exp));
           }
         }),

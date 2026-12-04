@@ -155,6 +155,7 @@ _PYTHON_SYM_OPS_TO_EXECUTORCH_SYM_OPS: Dict[Any, OpOverload] = {
     operator.add: ops.backend.executorch_prim.add.Scalar,
     operator.floordiv: ops.backend.executorch_prim.floordiv.Scalar,
     operator.truediv: ops.backend.executorch_prim.truediv.Scalar,
+    operator.pow: ops.backend.executorch_prim.pow.Scalar,
     operator.eq: ops.backend.executorch_prim.eq.Scalar,
     operator.gt: ops.backend.executorch_prim.gt.Scalar,
     operator.lt: ops.backend.executorch_prim.lt.Scalar,
