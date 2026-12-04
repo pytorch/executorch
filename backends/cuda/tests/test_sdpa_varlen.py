@@ -6,18 +6,33 @@
 
 import itertools
 import unittest
+from unittest import mock
+
+import executorch.backends.cuda.triton.kernels.sdpa_varlen as sdpa_varlen_module
 
 import torch
 import torch.nn.functional as F
-
-from executorch.backends.cuda.triton.kernels.sdpa_varlen import sdpa_varlen
+from executorch.backends.cuda.triton.kernels.sdpa_varlen import (
+    _DECODE_MAX_QUERY,
+    sdpa_varlen,
+)
 from executorch.examples.models.muse_glimmer.model.dflash_model import (
     build_dflash_swa_mask,
 )
 
 
 def _reference(
-    q, k_store, v_store, segments, scale, causal, window, ring, symmetric=False
+    q,
+    k_store,
+    v_store,
+    segments,
+    scale,
+    causal,
+    window,
+    ring,
+    context_window=False,
+    rows_available=-1,
+    symmetric=False,
 ):
     """Per-segment attention over logical positions, in float32."""
     _, hq, t_total, d = q.shape
@@ -29,6 +44,8 @@ def _reference(
         positions = torch.arange(kv_end, device=q.device)
         rows = positions % ring if ring else positions
         keep = positions > kv_end - 1 - ring if ring else positions >= 0
+        if rows_available >= 0:
+            keep &= rows < rows_available
         k = k_store[rows, col].float()  # [kv, H, D]
         v = v_store[rows, col].float()
         k = k.repeat_interleave(hq // hkv, dim=1).transpose(0, 1)
@@ -39,7 +56,9 @@ def _reference(
         visible = keep[None, :].expand(q_len, -1).clone()
         if causal:
             visible &= positions[None, :] <= query_pos[:, None]
-        if window:
+        if context_window:
+            visible &= positions[None, :] >= kv_end - q_len - window
+        elif window:
             visible &= positions[None, :] > query_pos[:, None] - window
             if symmetric:
                 visible &= positions[None, :] < query_pos[:, None] + window
@@ -115,6 +134,39 @@ def _dflash_inputs(
     return q, k, v, info, segments
 
 
+# Past _DECODE_MAX_QUERY, so a static step takes the generic kernel.
+_GENERIC_T = _DECODE_MAX_QUERY + 16
+
+
+def _poisoned_storage(segments, rows, cols, ring, rows_available, head_dim=128):
+    """BF16 [rows, cols, 2, head_dim] storage holding random keys where the
+    step's segments read them and NaN everywhere else, as unwritten pages
+    (not zeroed) may: right after each segment's last key."""
+    store = torch.full(
+        (rows, cols, 2, head_dim), float("nan"), device="cuda", dtype=torch.bfloat16
+    )
+    for _, q_len, col, kv_end in segments:
+        if q_len == 0:
+            continue
+        positions = torch.arange(max(kv_end - ring, 0) if ring else 0, kv_end)
+        written = positions % ring if ring else positions
+        if rows_available >= 0:
+            written = written[written < rows_available]
+        store[written, col] = torch.randn_like(store[written, col])
+    return store
+
+
+_SHORT_DECODES = [(i, 1, i % 4, 40 + 13 * i) for i in range(20)]
+# (segments, T, rows, columns, window, ring, causal, rows_available) of steps
+# over poisoned storage, run by the decode kernel: a decode with a long split
+# row, a verify block, and partially backed storage.
+_UNWRITTEN_ROW_STEPS = (
+    (_SHORT_DECODES + [(20, 1, 1, 9001)], None, 9100, 4, 0, 0, True, -1),
+    ([(0, 16, 0, 333), (16, 1, 1, 77)], None, 512, 2, 0, 0, True, -1),
+    ([(0, 1, 0, 300), (1, 1, 1, 100)], None, 512, 2, 0, 0, True, 128),
+)
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
 class SdpaVarlenTest(unittest.TestCase):
     def _nonzero_dflash_reference(self, q, k, v, segments, scale, window, ring):
@@ -175,15 +227,61 @@ class SdpaVarlenTest(unittest.TestCase):
         for kv in (1, 63, 64, 200, 511):
             self._run([(0, 1, 3, kv), (1, 1, 0, 37), (2, 1, 1, 512), (3, 1, 4, 5)])
 
+    def test_long_context_decode_splits(self):
+        # A batch-1 decode splits its live history over two waves of programs.
+        for kv in (1, 700, 9000, 16384):
+            self._run([(0, 1, 1, kv), (1, 0, 0, 0)], t=1, rows=16384, cols=2)
+        self._run(
+            [(0, 1, 1, 16000), (1, 0, 0, 0)],
+            t=1,
+            rows=600,
+            cols=2,
+            window=512,
+            ring=600,
+        )
+
+    def test_rows_past_their_base_splits(self):
+        # A row longer than its base splits take is split on the device by
+        # its length: a long verify block beside short decodes, with several
+        # base splits; then, with one base split as on a GPU of few SMs, two
+        # long rows of which only one splits.
+        short = [(i, 1, i % 2, 40 + i) for i in range(60)]
+        self._run(short + [(60, 4, 2, 9000)], rows=9000, cols=3)
+        with mock.patch.object(sdpa_varlen_module, "_sm_count", return_value=4):
+            self._run(
+                short[:11] + [(11, 1, 2, 2100), (12, 1, 1, 9000)], rows=9000, cols=3
+            )
+
+    def test_row_offsets_past_int32(self):
+        # Element offsets past 2^31: a 264-column store read at 32k rows,
+        # against the same rows in a two-column copy.
+        torch.manual_seed(13)
+        big = torch.empty(32768, 264, 2, 128, device="cuda", dtype=torch.bfloat16)
+        big[:, 262:] = torch.randn_like(big[:, 262:])
+        small = big[:, 262:].contiguous()
+        q = torch.randn(1, 4, 80, 128, device="cuda", dtype=torch.bfloat16)
+
+        def attend(store, first_col):
+            info = torch.tensor(
+                [(0, 70, first_col, 32768), (70, 1, first_col + 1, 32000)],
+                device="cuda",
+                dtype=torch.int32,
+            )
+            return sdpa_varlen(q, store, store, info, 128**-0.5)
+
+        torch.testing.assert_close(attend(big, 262), attend(small, 0), atol=0, rtol=0)
+
     def test_prefill_and_decode_mix(self):
         self._run([(0, 100, 2, 150), (100, 1, 0, 300), (101, 30, 4, 30)])
 
     def test_padding_segments_and_rows(self):
-        self._run([(0, 3, 1, 90), (0, 0, 0, 0), (3, 2, 2, 7)], t=16)
+        for t in (16, _GENERIC_T):
+            self._run([(0, 3, 1, 90), (0, 0, 0, 0), (3, 2, 2, 7)], t=t)
 
     def test_one_owner_split_across_segments(self):
         # The second segment's rows see the first's, written in the same step.
-        self._run([(0, 4, 2, 44), (4, 3, 1, 10), (7, 5, 2, 49)])
+        for t in (None, _GENERIC_T):
+            self._run([(0, 4, 2, 44), (4, 3, 1, 10), (7, 5, 2, 49)], t=t)
 
     def test_sliding_window(self):
         for window in (1, 16, 100):
@@ -191,16 +289,18 @@ class SdpaVarlenTest(unittest.TestCase):
 
     def test_ring(self):
         ring = 96
-        for kv_end in (40, 96, 97, 300):
+        for kv_end, t in itertools.product((40, 96, 97, 300), (None, _GENERIC_T)):
             self._run(
                 [(0, 8, 1, kv_end), (8, 1, 2, max(kv_end - 3, 1))],
+                t=t,
                 window=64,
                 ring=ring,
                 rows=ring,
             )
 
     def test_non_causal_draft_block(self):
-        self._run([(0, 16, 0, 80), (16, 16, 3, 16)], causal=False)
+        for t in (None, _GENERIC_T):
+            self._run([(0, 16, 0, 80), (16, 16, 3, 16)], t=t, causal=False)
 
     def test_dflash_context_window_matches_original_mask(self):
         window = 2048
@@ -386,10 +486,10 @@ class SdpaVarlenTest(unittest.TestCase):
             self.assertTrue((out[:, :, length:] == 0).all())
 
     def test_head_layouts(self):
-        for hq, hkv, d in itertools.product((4, 16), (1, 4), (64, 128)):
-            if hq % hkv:
-                continue
-            self._run([(0, 2, 0, 130), (2, 9, 1, 9)], hq=hq, hkv=hkv, d=d)
+        for hq, hkv, d, t in itertools.product(
+            (4, 16), (1, 4), (64, 128), (None, _GENERIC_T)
+        ):
+            self._run([(0, 2, 0, 130), (2, 9, 1, 9)], hq=hq, hkv=hkv, d=d, t=t)
 
     def test_graph_replay_reads_new_lengths(self):
         torch.manual_seed(1)
@@ -443,6 +543,56 @@ class SdpaVarlenTest(unittest.TestCase):
             rows=4096,
             t=4,
         )
+
+    def test_batched_decode_of_64_sequences(self):
+        # A batch-64 decode step against the 128-row seq_info of max_kv_seqs 64,
+        # its sequences out of column order and the table's tail unused.
+        torch.manual_seed(7)
+        segments = [
+            (i, 1, (i * 37) % 64, int(n))
+            for i, n in enumerate(torch.randint(1, 700, (64,)))
+        ]
+        segments += [(0, 0, 0, 0)] * 64
+        for window, ring in ((0, 0), (256, 704)):
+            self._run(
+                segments,
+                hq=32,
+                hkv=2,
+                d=128,
+                rows=704,
+                cols=65,
+                window=window,
+                ring=ring,
+            )
+
+    def test_decode_and_generic_paths_agree(self):
+        # Static steps of up to 64 tokens take the per-token kernel; padding the
+        # same step past 64 rows sends it through the generic kernel instead.
+        torch.manual_seed(8)
+        cases = (
+            ([(0, 3, 1, 90), (3, 1, 0, 700), (4, 16, 2, 400)], True, 0, 0, False),
+            ([(4, 2, 2, 260), (0, 4, 0, 33), (6, 1, 3, 1)], True, 100, 0, False),
+            ([(0, 5, 1, 1000), (5, 2, 3, 70), (7, 9, 0, 610)], True, 64, 96, False),
+            ([(0, 16, 0, 80), (16, 16, 3, 16)], False, 0, 0, False),
+            ([(0, 16, 0, 700), (16, 16, 2, 300)], False, 128, 144, True),
+        )
+        k = torch.randn(1024, 4, 2, 128, device="cuda", dtype=torch.bfloat16)
+        v = torch.randn_like(k)
+        for segments, causal, window, ring, context_window in cases:
+            t = max(s + n for s, n, _, _ in segments)
+            q = torch.randn(1, 32, 80, 128, device="cuda", dtype=torch.bfloat16)
+            info = torch.tensor(
+                segments + [(0, 0, 0, 0)] * 3, device="cuda", dtype=torch.int32
+            )
+            args = (k, v, info, 128**-0.5, causal, window, ring)
+            small = sdpa_varlen(q[:, :, :t], *args, context_window=context_window)
+            wide = sdpa_varlen(q, *args, context_window=context_window)
+            torch.testing.assert_close(small, wide[:, :, :t], atol=1e-2, rtol=1e-2)
+            self.assertTrue((wide[:, :, t:] == 0).all())
+            want = _reference(
+                q, k, v, segments, 128**-0.5, causal, window, ring, context_window
+            )
+            torch.testing.assert_close(wide.float(), want, atol=2e-2, rtol=2e-2)
 
     def test_small_t_ring_and_uncovered_rows(self):
         self._run(
@@ -501,6 +651,41 @@ class SdpaVarlenTest(unittest.TestCase):
             got[0, :, 0].float(), want[:, 0], atol=2e-2, rtol=2e-2
         )
 
+    def test_unwritten_rows_stay_out_of_the_output(self):
+        # V is masked per key, so no zero probability meets a NaN row.
+        torch.manual_seed(14)
+        for (
+            segments,
+            t,
+            rows,
+            cols,
+            window,
+            ring,
+            causal,
+            available,
+        ) in _UNWRITTEN_ROW_STEPS:
+            t = t or max(s + n for s, n, _, _ in segments)
+            q = torch.randn(1, 32, t, 128, device="cuda", dtype=torch.bfloat16)
+            k, v = (
+                _poisoned_storage(segments, rows, cols, ring, available)
+                for _ in range(2)
+            )
+            info = torch.tensor(segments, device="cuda", dtype=torch.int32)
+            step = (info, 128**-0.5, causal, window, ring, available)
+            got = sdpa_varlen(q, k, v, *step)
+            want = _reference(
+                q,
+                k.nan_to_num(),
+                v.nan_to_num(),
+                segments,
+                128**-0.5,
+                causal,
+                window,
+                ring,
+                rows_available=available,
+            )
+            torch.testing.assert_close(got.float(), want, atol=2e-2, rtol=2e-2)
+
     def test_torch_compile(self):
         torch.manual_seed(4)
         dev = "cuda"
@@ -520,10 +705,10 @@ class SdpaVarlenTest(unittest.TestCase):
     def test_torch_compile_generic(self):
         torch.manual_seed(5)
         dev = "cuda"
-        q = torch.randn(1, 8, 16, 64, device=dev, dtype=torch.bfloat16)
+        q = torch.randn(1, 8, _GENERIC_T, 64, device=dev, dtype=torch.bfloat16)
         k = torch.randn(512, 2, 2, 64, device=dev, dtype=torch.bfloat16)
         v = torch.randn_like(k)
-        segments = [(0, 16, 0, 500), (0, 0, 1, 0)]
+        segments = [(0, 72, 0, 500), (0, 0, 1, 0)]
         info = torch.tensor(segments, dtype=torch.int32, device=dev)
 
         def fn(q, k, v, info):
