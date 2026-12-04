@@ -22,7 +22,8 @@ bool check_flip_args(const Tensor& in, IntArrayRef dims, const Tensor& out) {
   return check_dim_list_is_valid(in, dims);
 }
 
-size_t unflip_flat_ix(size_t ix, const Tensor& in, ArrayRef<bool> flip_dim) {
+[[maybe_unused]] size_t
+unflip_flat_ix(size_t ix, const Tensor& in, ArrayRef<bool> flip_dim) {
   size_t ix_coord[kTensorDimensionLimit];
   indexToCoordinate(in, ix, ix_coord);
 

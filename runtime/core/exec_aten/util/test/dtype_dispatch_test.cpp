@@ -18,6 +18,7 @@ namespace executorch::runtime::aten {}
 #include <executorch/runtime/core/exec_aten/util/dtype_dispatch.h>
 
 #include <executorch/runtime/kernel/kernel_runtime_context.h>
+#include <executorch/runtime/platform/runtime.h>
 #include <executorch/test/utils/DeathTest.h>
 #include <gtest/gtest.h>
 
@@ -27,7 +28,14 @@ using executorch::runtime::Error;
 using executorch::runtime::kAllDtypes;
 using executorch::runtime::KernelRuntimeContext;
 
-TEST(DtypeDispatchTest, ExcludedBodiesAreNotInstantiated) {
+class DtypeDispatchTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    executorch::runtime::runtime_init();
+  }
+};
+
+TEST_F(DtypeDispatchTest, ExcludedBodiesAreNotInstantiated) {
   KernelRuntimeContext ctx;
   constexpr auto dtypes = dtype_bit(ScalarType::Char);
   int bytes = 0;
@@ -40,7 +48,7 @@ TEST(DtypeDispatchTest, ExcludedBodiesAreNotInstantiated) {
   EXPECT_EQ(ctx.failure_state(), Error::Ok);
 }
 
-TEST(DtypeDispatchTest, ExcludedDtypeDies) {
+TEST_F(DtypeDispatchTest, ExcludedDtypeDies) {
   KernelRuntimeContext ctx;
   constexpr auto dtypes = dtype_bit(ScalarType::Char);
   ET_EXPECT_DEATH(
@@ -55,7 +63,7 @@ TEST(DtypeDispatchTest, ExcludedDtypeDies) {
       "not selected");
 }
 
-TEST(DtypeDispatchTest, UnsupportedDtypeFailsContext) {
+TEST_F(DtypeDispatchTest, UnsupportedDtypeFailsContext) {
   KernelRuntimeContext ctx;
   bool called = false;
   ET_SELECTIVE_SWITCH(
@@ -70,7 +78,7 @@ TEST(DtypeDispatchTest, UnsupportedDtypeFailsContext) {
   EXPECT_EQ(ctx.failure_state(), Error::InvalidArgument);
 }
 
-TEST(DtypeDispatchTest, PoliciesBypassLegacyHookAndPermitWiderComputation) {
+TEST_F(DtypeDispatchTest, PoliciesBypassLegacyHookAndPermitWiderComputation) {
   KernelRuntimeContext ctx;
   constexpr auto storage = dtype_bit(ScalarType::Half);
   using Half = executorch::runtime::ScalarTypeToCppType<ScalarType::Half>::type;
@@ -97,7 +105,7 @@ TEST(DtypeDispatchTest, PoliciesBypassLegacyHookAndPermitWiderComputation) {
   EXPECT_EQ(ctx.failure_state(), Error::Ok);
 }
 
-TEST(DtypeDispatchTest, NestedPoliciesRetainCasts) {
+TEST_F(DtypeDispatchTest, NestedPoliciesRetainCasts) {
   KernelRuntimeContext ctx;
   constexpr auto input_types = dtype_bit(ScalarType::Char);
   constexpr auto output_types = dtype_bit(ScalarType::Float);
@@ -121,7 +129,7 @@ TEST(DtypeDispatchTest, NestedPoliciesRetainCasts) {
   EXPECT_EQ(ctx.failure_state(), Error::Ok);
 }
 
-TEST(DtypeDispatchTest, EvaluatesSelectorAndDiagnosticOnce) {
+TEST_F(DtypeDispatchTest, EvaluatesSelectorAndDiagnosticOnce) {
   KernelRuntimeContext ctx;
   int type_evaluations = 0;
   int name_evaluations = 0;
@@ -146,7 +154,7 @@ struct LegacyBox {
   }
 };
 
-TEST(DtypeDispatchTest, LegacyBodiesAndValueReturnsRemainValid) {
+TEST_F(DtypeDispatchTest, LegacyBodiesAndValueReturnsRemainValid) {
   struct Context {
     [[noreturn]] void fail(Error) {
       std::abort();
