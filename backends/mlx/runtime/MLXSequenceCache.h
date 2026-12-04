@@ -861,10 +861,18 @@ class MLXSequenceCache final : public cache::Cache,
         !cfg.uses_quantized_storage() || !geometry.dflash_block_size,
         "sequence: a DFlash cache stores floating K/V only");
     require(!geometry.layers.empty(), "sequence: no layers");
+    note_emulated_kv_storage(cfg);
     require(
         factories.size() == geometry.layers.size(), "sequence: factory count");
     layers_.reserve(geometry.layers.size());
     for (size_t l = 0; l < geometry.layers.size(); ++l) {
+      // A DFlash layer attends temporary block K/V that are never stored, so
+      // its K/V stay floating whatever geometry its factory came from.
+      require(
+          cfg.storage_for(l) == cache::KVStorage::FP32 ||
+              dynamic_cast<const sequence::detail::DFlash*>(
+                  factories[l].get()) == nullptr,
+          "sequence: a DFlash cache stores floating K/V only");
       auto attention = sequence::AttentionLayerFactory::create(
           std::move(factories[l]), geometry.layers[l], cfg);
       layers_.push_back({std::move(attention), cfg.storage_for(l)});

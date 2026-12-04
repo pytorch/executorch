@@ -44,6 +44,7 @@ class MLXCellCache : public cache::CellCache, public MLXCache {
     kpool_.reserve(geometry.layers.size());
     vpool_.reserve(geometry.layers.size());
     storage_.reserve(geometry.layers.size());
+    note_emulated_kv_storage(cfg);
     for (size_t l = 0; l < geometry.layers.size(); ++l) {
       const cache::LayerGeometry& lc = geometry.layers[l];
       storage_.push_back(cfg.storage_for(l));
@@ -71,17 +72,19 @@ class MLXCellCache : public cache::CellCache, public MLXCache {
       throw std::runtime_error(
           "update_and_fetch: one position per key/value token expected");
     }
+    // Shape errors in the storage rounding also surface before the step is
+    // placed.
+    const size_t l = static_cast<size_t>(layer);
+    const Tensor stored_k = emulate_kv_storage(k, storage_[l], s);
+    const Tensor stored_v = emulate_kv_storage(v, storage_[l], s);
     const cache::CellStep* step = this->place_step(
         layer, positions.data(), static_cast<int>(positions.size()));
     if (!step) {
       throw std::runtime_error(
           "update_and_fetch: step undeclared, out of cells, or already served");
     }
-    const size_t l = static_cast<size_t>(layer);
-    kpool_[l].write_cells(
-        step->cells, emulate_kv_storage(k, storage_[l], s), s);
-    vpool_[l].write_cells(
-        step->cells, emulate_kv_storage(v, storage_[l], s), s);
+    kpool_[l].write_cells(step->cells, stored_k, s);
+    vpool_[l].write_cells(step->cells, stored_v, s);
     return AttendSpec{
         kpool_[l].read(0, step->read_len, s),
         vpool_[l].read(0, step->read_len, s),
