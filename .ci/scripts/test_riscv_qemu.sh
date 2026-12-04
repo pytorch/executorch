@@ -77,5 +77,5 @@ fi
 bash "${et_root_dir}/examples/riscv/setup-${os}.sh"
 bash "${et_root_dir}/examples/riscv/run.sh" \
     --model="${model}" --backend="${backend}" --os="${os}" --arch="${arch}" \
-    --build-dir="${build_dir}" \
+    --build-dir="${build_dir}" --timeout=300 \
     "${run_extra_args[@]}"
