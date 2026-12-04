@@ -107,11 +107,14 @@ def test_activation_group_preserves_existing_annotations(owner):
     [
         (torch.ops.aten._softmax.default, torch.ops.aten._softmax.default),
         (torch.ops.aten.view.default, torch.ops.aten.view.default),
-        (torch.ops.aten.mul.Tensor, torch.ops.aten._softmax.default),
+        (torch.ops.aten.mul.Tensor, None),
     ],
     ids=["softmax", "data_movement", "consumer"],
 )
-def test_shared_reads_follow_existing_annotations(owner, source):
+@pytest.mark.parametrize("allow_implicit_sharing", [True, False])
+def test_shared_reads_preserve_existing_annotations(
+    owner, source, allow_implicit_sharing
+):
     class Model(torch.nn.Module):
         def forward(self, x, y):
             return torch.softmax(x, dim=-1).reshape(-1) * y
@@ -132,19 +135,27 @@ def test_shared_reads_follow_existing_annotations(owner, source):
         qscheme=torch.per_tensor_affine,
     )
     annotation = QuantizationAnnotation(
-        input_qspec_map={node.args[0]: qspec}, output_qspec=output_qspec
+        input_qspec_map={node.args[0]: qspec},
+        output_qspec=output_qspec,
+        allow_implicit_sharing=allow_implicit_sharing,
+        _annotated=True,
     )
     node.meta[Q_ANNOTATION_KEY] = annotation
     get_esp_fused_quant_quantizer().annotate(module)
     assert node.meta[Q_ANNOTATION_KEY] is annotation
+    assert annotation.input_qspec_map == {node.args[0]: qspec}
     assert annotation.output_qspec is output_qspec
+    assert annotation.allow_implicit_sharing == allow_implicit_sharing
     (mul,) = module.graph.find_nodes(
         op="call_function", target=torch.ops.aten.mul.Tensor
     )
-    (source_node,) = module.graph.find_nodes(op="call_function", target=source)
     shared = mul.meta[Q_ANNOTATION_KEY].input_qspec_map[mul.args[0]]
-    assert isinstance(shared, SharedQuantizationSpec)
-    assert shared.edge_or_node is source_node
+    if source is None:
+        assert shared is qspec
+    else:
+        (source_node,) = module.graph.find_nodes(op="call_function", target=source)
+        assert isinstance(shared, SharedQuantizationSpec)
+        assert shared.edge_or_node is source_node
 
 
 @pytest.mark.parametrize(
@@ -152,10 +163,11 @@ def test_shared_reads_follow_existing_annotations(owner, source):
     [
         torch.ops.aten.split_with_sizes.default,
         operator.getitem,
+        torch.ops.aten.avg_pool2d.default,
     ],
-    ids=["split", "getitem"],
+    ids=["split", "getitem", "pool"],
 )
-def test_shared_reads_respect_annotated_splits(owner):
+def test_shared_reads_preserve_annotated_splits_and_pools(owner):
     class Model(torch.nn.Module):
         def forward(self, x, y):
             result = torch.softmax(x, dim=-1).split(4, dim=-1)[0]
@@ -175,6 +187,7 @@ def test_shared_reads_respect_annotated_splits(owner):
     node.meta[Q_ANNOTATION_KEY] = annotation
     get_esp_fused_quant_quantizer().annotate(module)
     assert node.meta[Q_ANNOTATION_KEY] is annotation
+    assert annotation.input_qspec_map == {node.args[0]: qspec}
     assert annotation.output_qspec is output_qspec
     (mul,) = module.graph.find_nodes(
         op="call_function", target=torch.ops.aten.mul.Tensor
