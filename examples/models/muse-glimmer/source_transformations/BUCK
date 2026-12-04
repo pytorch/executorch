@@ -24,7 +24,9 @@ fbcode_target(
     visibility = ["//executorch/examples/models/muse-glimmer/..."],
     deps = [
         ":sampler",
+        ":torchao_8da4w",
         "//caffe2:torch",
+        "//executorch/backends/cuda:q4_zpf16_a8_linear",
         "//executorch/backends/cuda:triton_kernels",
         "//executorch/examples/models/muse-glimmer/model:dflash_model",
         "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
