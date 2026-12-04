@@ -628,9 +628,10 @@ class TestPasses(unittest.TestCase):
                     "reserve_node_names"
                 ) as reserve:
                     try:
-                        get_qnn_pass_manager_cls()().transform_for_export_pipeline(
+                        ep = get_qnn_pass_manager_cls()().transform_for_export_pipeline(
                             ep
-                        ).graph.lint()
+                        )
+                        ep.graph.lint()
                     except Exception as e:
                         # The pass manager wraps the lint error in its own.
                         if "Node redefined name" not in str(e.__cause__ or e):
@@ -698,9 +699,9 @@ class TestPasses(unittest.TestCase):
                 strict=True,
             )
         ).exported_program()
-        graph_module = LayoutTransform(edge_program, insert_permute=True)(
-            edge_program.graph_module
-        ).graph_module
+        graph_module = LayoutTransform(insert_permute=True)(
+            edge_program
+        ).exported_program.graph_module
 
         conv_backwards = [
             node
@@ -790,9 +791,9 @@ class TestPasses(unittest.TestCase):
             for index, getitem in enumerate(getitems):
                 getitem.meta[QCOM_QUANT_ATTRS] = {"index": index}
 
-            graph_module = LayoutTransform(edge_program, insert_permute=True)(
-                edge_program.graph_module
-            ).graph_module
+            graph_module = LayoutTransform(insert_permute=True)(
+                edge_program
+            ).exported_program.graph_module
             self.assertEqual(2, len(getitems))
             permutes_by_input = {
                 node.args[0]: node
@@ -816,7 +817,7 @@ class TestPasses(unittest.TestCase):
             graph.call_function(operator.getitem, (conv_backward, 2))
             graph.call_function(operator.getitem, (conv_backward, 0))
 
-            layout_transform = LayoutTransform(MagicMock())
+            layout_transform = LayoutTransform()
             layout_transform.mark_as_transformed(conv_backward)
 
             self.assertEqual(
@@ -835,7 +836,7 @@ class TestPasses(unittest.TestCase):
             graph.call_function(torch.ops.aten.alias.default, (tuple_node,))
             graph.output(getitem_node)
             graph_module = torch.fx.GraphModule(torch.nn.Module(), graph)
-            layout_transform = LayoutTransform(MagicMock(), insert_permute=True)
+            layout_transform = LayoutTransform(insert_permute=True)
             original_nodes = list(graph_module.graph.nodes)
 
             with self.assertRaisesRegex(AssertionError, "Expected tuple-output node"):
@@ -868,9 +869,9 @@ class TestPasses(unittest.TestCase):
         ep = edge_program.exported_program()
         gm = ep.graph_module
 
-        gm = AnnotateQuantAttrs(ep)(gm).graph_module
-        gm = FoldQDQ(ep)(gm).graph_module
-        return gm, ep
+        AnnotateQuantAttrs(ep)(gm)
+        ep = FoldQDQ()(ep).exported_program
+        return ep.graph_module, ep
 
     def test_insert_io_qdq_handles_dequant_encoding(self):
         """InsertIOQDQ should not KeyError when a node with a dequantize
@@ -896,8 +897,7 @@ class TestPasses(unittest.TestCase):
         gm.graph.lint()
         gm.recompile()
 
-        pass_instance = InsertIOQDQ(ep)
-        pass_instance._insert(gm)
+        InsertIOQDQ()._insert(ep)
 
         dq_nodes = [
             n
@@ -914,8 +914,7 @@ class TestPasses(unittest.TestCase):
         gm, ep = self._build_quantized_graph()
 
         node_count_before = len(list(gm.graph.nodes))
-        pass_instance = InsertIOQDQ(ep)
-        pass_instance._insert(gm)
+        InsertIOQDQ()._insert(ep)
         node_count_after = len(list(gm.graph.nodes))
 
         # AddModule with one input and one output should insert exactly
@@ -984,7 +983,7 @@ class TestPasses(unittest.TestCase):
         graph_module.graph.lint()
         graph_module.recompile()
 
-        InsertIOQDQ(exported_program)._insert(graph_module)
+        InsertIOQDQ()._insert(exported_program)
 
         dequantize_target = (
             exir_ops.edge.quantized_decomposed.dequantize_per_channel_group.default
@@ -1272,7 +1271,7 @@ class TestPasses(unittest.TestCase):
             new_ep.graph_module
         ).graph_module
         graph_module = ConvertBmmToMatmul()(graph_module).graph_module
-        graph_module = ConvertMhaToSha(new_ep)(graph_module).graph_module
+        ConvertMhaToSha()(new_ep)
 
         conv_nodes = [
             n
@@ -1508,7 +1507,7 @@ class TestPasses(unittest.TestCase):
                     if pipeline == "annotation":
                         pm.transform_for_annotation_pipeline(ep.graph_module)
                     else:
-                        pm.transform_for_export_pipeline(ep)
+                        ep = pm.transform_for_export_pipeline(ep)
                     has_target = any(
                         n.target == target for n in ep.graph_module.graph.nodes
                     )
@@ -1545,7 +1544,7 @@ class TestPasses(unittest.TestCase):
                     if pipeline == "annotation":
                         pm.transform_for_annotation_pipeline(ep.graph_module)
                     else:
-                        pm.transform_for_export_pipeline(ep)
+                        ep = pm.transform_for_export_pipeline(ep)
                     has_target = any(
                         n.target == target for n in ep.graph_module.graph.nodes
                     )

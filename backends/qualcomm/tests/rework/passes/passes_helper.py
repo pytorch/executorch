@@ -20,6 +20,7 @@ from executorch.backends.qualcomm.utils.qnn_manager_lifecycle import QnnManagerC
 from executorch.backends.qualcomm.utils.utils import qnn_edge_config
 from executorch.exir.backend.backend_details import CompileSpec
 from executorch.exir.pass_base import ExportPass
+from executorch.exir.pass_manager import ExportedProgramPassManager
 from executorch.exir.program._program import (
     _gen_edge_manager_for_partitioners,
     lift_constant_tensor_pass,
@@ -299,7 +300,6 @@ class PassPipeline:
             compile_spec=compile_spec,
             quantizer=quantizer,
         )
-        gm = edge_ep.graph_module
         pm_cls = get_qnn_pass_manager_cls(backend_type)
         pass_classes = PassPipeline._slice_to_target(
             pm_cls.get_preprocess_passes(use_mha2sha=use_mha2sha),
@@ -312,6 +312,6 @@ class PassPipeline:
             force_fold=True,
             insert_permute=True,
         )
-        for p in instances:
-            gm = p(gm).graph_module
-        return gm
+        return ExportedProgramPassManager(instances)(
+            edge_ep
+        ).exported_program.graph_module

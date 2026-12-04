@@ -1643,6 +1643,7 @@ def _to_edge_and_lower_llama(  # noqa: C901
         # pyre-ignore: Undefined import [21]: Could not find a module corresponding to import `executorch.backends.qualcomm._passes.qnn_pass_manager`
         from executorch.backends.qualcomm._passes.qnn_pass_manager import (
             get_qnn_pass_manager_cls,
+            LiftConstantTensors,
         )
 
         # pyre-ignore
@@ -1689,11 +1690,14 @@ def _to_edge_and_lower_llama(  # noqa: C901
             passes_job[SplitGraph] = setting
             dep_table[SplitGraph] = [FoldQDQ]
             dep_table[TagQuantIO] = [SplitGraph]
-        pass_manager_cls().transform_for_to_edge_pipeline(
-            builder_exported_to_edge.edge_manager.exported_program(),
+        edge_manager = builder_exported_to_edge.edge_manager
+        edge_passes = pass_manager_cls().get_to_edge_transform_passes(
+            edge_manager.exported_program(),
             dep_table=dep_table,
             passes_job=passes_job,
         )
+        edge_passes.append(LiftConstantTensors())
+        builder_exported_to_edge.edge_manager = edge_manager.transform(edge_passes)
 
     logging.info("Lowering model using following partitioner(s): ")
     for partitioner in partitioners:
