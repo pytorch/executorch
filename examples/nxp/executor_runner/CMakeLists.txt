@@ -11,9 +11,11 @@ option(EVENT_TRACER "Build with event tracing support" ON)
 set(NXP_RUNNER_DEFINES NEUTRON_CMODEL)
 set(NXP_RUNNER_LIBS)
 
-set(EIQ_NEUTRON_TARGET
+# One nxp_executor_runner_<target> is built for each target of the list, e.g.
+# -DEIQ_NEUTRON_TARGETS="imxrt700;imx95"
+set(EIQ_NEUTRON_TARGETS
     "imxrt700"
-    CACHE STRING "Neutron Target to build the executor_runner"
+    CACHE STRING "Neutron Targets to build the executor_runner for"
 )
 set(EXECUTORCH_PATH ${CMAKE_CURRENT_LIST_DIR}/../../../)
 
@@ -22,16 +24,6 @@ set(NXP_RUNNER_NC_TARGETS imxrt700)
 # Targets whose nsys is selected by SoC name, built into the driver (no config
 # file)
 set(NXP_RUNNER_SOC_TARGETS imx95 imx943 s32k5)
-if($CACHE{EIQ_NEUTRON_TARGET} IN_LIST NXP_RUNNER_NC_TARGETS)
-  list(APPEND NXP_RUNNER_DEFINES NXP_RUNNER_NSYS_NC)
-elseif($CACHE{EIQ_NEUTRON_TARGET} IN_LIST NXP_RUNNER_SOC_TARGETS)
-  list(APPEND NXP_RUNNER_DEFINES NXP_RUNNER_NSYS_SOC)
-else()
-  message(
-    FATAL_ERROR
-      "Neutron target $CACHE{EIQ_NEUTRON_TARGET} is not in NXP_RUNNER_NC_TARGETS nor NXP_RUNNER_SOC_TARGETS"
-  )
-endif()
 
 find_package(
   Python
@@ -39,61 +31,56 @@ find_package(
   REQUIRED
 )
 
-message(STATUS "Looking for Neutron Driver")
-if(NOT TARGET nd)
-  message(STATUS "Looking for Neutron Driver -- not found")
-
-  message(STATUS "Looking for eIQ Neutron SDK")
-  execute_process(
-    COMMAND
-      ${Python_EXECUTABLE} -c
-      "import eiq_neutron_sdk, os; print(os.path.dirname(eiq_neutron_sdk.__file__))"
-    OUTPUT_VARIABLE EIQ_NEUTRON_SDK_PATH
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-  )
-  message(
-    STATUS "Looking for eIQ Neutron SDK -- found: ${EIQ_NEUTRON_SDK_PATH}"
-  )
-  message(STATUS "Looking for Neutron target $CACHE{EIQ_NEUTRON_TARGET}")
-  set(EIQ_NEUTRON_TARGET_DIR
-      "${EIQ_NEUTRON_SDK_PATH}/target/$CACHE{EIQ_NEUTRON_TARGET}"
-  )
-  if(NOT EXISTS ${EIQ_NEUTRON_TARGET_DIR})
+# The Neutron Driver of each target is the target neutron-driver-<target>. If
+# not defined by the parent project, it is imported from the installed eIQ
+# Neutron SDK package.
+foreach(target IN LISTS EIQ_NEUTRON_TARGETS)
+  message(STATUS "Looking for Neutron Driver neutron-driver-${target}")
+  if(NOT TARGET neutron-driver-${target})
     message(
-      FATAL_ERROR
-        "Looking for Neutron target $CACHE{EIQ_NEUTRON_TARGET} -- not found"
+      STATUS "Looking for Neutron Driver neutron-driver-${target} -- not found"
+    )
+
+    message(STATUS "Looking for eIQ Neutron SDK")
+    execute_process(
+      COMMAND
+        ${Python_EXECUTABLE} -c
+        "import eiq_neutron_sdk, os; print(os.path.dirname(eiq_neutron_sdk.__file__))"
+      OUTPUT_VARIABLE EIQ_NEUTRON_SDK_PATH
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+    )
+    message(
+      STATUS "Looking for eIQ Neutron SDK -- found: ${EIQ_NEUTRON_SDK_PATH}"
+    )
+    set(EIQ_NEUTRON_TARGET_DIR "${EIQ_NEUTRON_SDK_PATH}/target/${target}")
+    if(NOT EXISTS ${EIQ_NEUTRON_TARGET_DIR})
+      message(FATAL_ERROR "Looking for Neutron target ${target} -- not found")
+    endif()
+    message(
+      STATUS
+        "Looking for Neutron target ${target} -- found: ${EIQ_NEUTRON_TARGET_DIR}"
+    )
+
+    add_library(neutron-driver-${target} STATIC IMPORTED GLOBAL)
+    set_target_properties(
+      neutron-driver-${target}
+      PROPERTIES
+        IMPORTED_LOCATION "${EIQ_NEUTRON_TARGET_DIR}/cmodel/libNeutronDriver.a"
+        INTERFACE_INCLUDE_DIRECTORIES
+        "${EIQ_NEUTRON_TARGET_DIR}/common/include;${EIQ_NEUTRON_TARGET_DIR}/driver/include"
+    )
+
+    # Add a virtual target to dump the path to corresponding neutron_firmware
+    add_custom_target(
+      locate_neutron_firmware-${target}
+      echo ${EIQ_NEUTRON_TARGET_DIR}/cmodel/NeutronFirmware.elf
     )
   else()
     message(
-      STATUS
-        "Looking for Neutron target $CACHE{EIQ_NEUTRON_TARGET} -- found: ${EIQ_NEUTRON_TARGET_DIR}"
+      STATUS "Looking for Neutron Driver neutron-driver-${target} -- found"
     )
   endif()
-
-  set(EIQ_NEUTRON_TARGET_INCLUDE_DIR "${EIQ_NEUTRON_TARGET_DIR}/common/include"
-                                     "${EIQ_NEUTRON_TARGET_DIR}/driver/include"
-  )
-  set(EIQ_NEUTRON_TARGET_DRIVER
-      "${EIQ_NEUTRON_TARGET_DIR}/cmodel/libNeutronDriver.a"
-  )
-  set(EIQ_NEUTRON_TARGET_FIRMWARE
-      "${EIQ_NEUTRON_TARGET_DIR}/cmodel/NeutronFirmware.elf"
-  )
-
-  add_library(nd STATIC IMPORTED GLOBAL)
-  set_target_properties(
-    nd PROPERTIES IMPORTED_LOCATION ${EIQ_NEUTRON_TARGET_DRIVER}
-  )
-  set_target_properties(
-    nd PROPERTIES INTERFACE_INCLUDE_DIRECTORIES
-                  "${EIQ_NEUTRON_TARGET_INCLUDE_DIR}"
-  )
-
-  # Add a virtual target to dump the path to corresponding neutron_firmware
-  add_custom_target(locate_neutron_firmware echo ${EIQ_NEUTRON_TARGET_FIRMWARE})
-else()
-  message(STATUS "Neutron Driver -- found")
-endif()
+endforeach()
 
 # Check if the ExecuTorch Target is already defined, what indicate this
 # CMakeLists.txt is involved as subproject:
@@ -129,6 +116,9 @@ if(EVENT_TRACER)
   else()
     message(STATUS "Looking for flatcc -- found")
   endif()
+  # flatcc adds the "_d" postfix in Debug, which ExecuTorch sets by default,
+  # while this project may link with the plain name.
+  set_target_properties(flatccrt PROPERTIES DEBUG_POSTFIX "")
 endif()
 
 message(STATUS "Looking for gflags")
@@ -143,22 +133,39 @@ else()
 endif()
 
 set(CMAKE_CXX_STANDARD 17)
-add_executable(
-  nxp_executor_runner
-  nxp_executor_runner.cpp
-  ${EXECUTORCH_PATH}/extension/data_loader/file_data_loader.cpp
-)
+foreach(target IN LISTS EIQ_NEUTRON_TARGETS)
+  set(NXP_RUNNER_NAME nxp_executor_runner_${target})
 
-target_compile_definitions(nxp_executor_runner PRIVATE ${NXP_RUNNER_DEFINES})
+  if(${target} IN_LIST NXP_RUNNER_NC_TARGETS)
+    set(NXP_RUNNER_NSYS_DEFINE NXP_RUNNER_NSYS_NC)
+  elseif(${target} IN_LIST NXP_RUNNER_SOC_TARGETS)
+    set(NXP_RUNNER_NSYS_DEFINE NXP_RUNNER_NSYS_SOC)
+  else()
+    message(
+      FATAL_ERROR
+        "Neutron target ${target} is not in NXP_RUNNER_NC_TARGETS nor NXP_RUNNER_SOC_TARGETS"
+    )
+  endif()
 
-target_link_libraries(
-  nxp_executor_runner
-  PRIVATE executorch
-          executorch_kernels
-          nd
-          gflags::gflags
-          "-Wl,--whole-archive"
-          executorch_delegate_neutron
-          "-Wl,--no-whole-archive"
-          ${NXP_RUNNER_LIBS}
-)
+  add_executable(
+    ${NXP_RUNNER_NAME}
+    nxp_executor_runner.cpp
+    ${EXECUTORCH_PATH}/extension/data_loader/file_data_loader.cpp
+  )
+
+  target_compile_definitions(
+    ${NXP_RUNNER_NAME} PRIVATE ${NXP_RUNNER_DEFINES} ${NXP_RUNNER_NSYS_DEFINE}
+  )
+
+  target_link_libraries(
+    ${NXP_RUNNER_NAME}
+    PRIVATE executorch
+            executorch_kernels
+            neutron-driver-${target}
+            gflags::gflags
+            "-Wl,--whole-archive"
+            executorch_delegate_neutron
+            "-Wl,--no-whole-archive"
+            ${NXP_RUNNER_LIBS}
+  )
+endforeach()

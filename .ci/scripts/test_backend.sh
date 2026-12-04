@@ -150,10 +150,10 @@ if [[ "$FLOW" == *nxp* ]]; then
     mkdir -p examples/nxp/executor_runner/build
     pushd examples/nxp/executor_runner/build
     cmake -DCMAKE_BUILD_TYPE=Release ..
-    make -j"$(nproc)" nxp_executor_runner
+    make -j"$(nproc)" nxp_executor_runner_imxrt700
     popd
 
-    export NXP_RUNNER_PATH="$(pwd)/examples/nxp/executor_runner/build/nxp_executor_runner"
+    export NXP_RUNNER_PATH="$(pwd)/examples/nxp/executor_runner/build/nxp_executor_runner_imxrt700"
 fi
 
 if [[ "$FLOW" == *cadence* ]]; then
