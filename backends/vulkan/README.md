@@ -24,6 +24,24 @@ language, naming a skill if needed:
 | Optimize an operator | "Optimize `<operator>` for these shapes on `<device>`. Validate correctness first, then compare the parent and candidate builds with A-B-B-A runs, and report GPU clocks and thermal state." |
 | Enable a new model | "Export `<model>` to Vulkan, report CPU fallbacks, validate the output, and benchmark it on `<device>`." |
 
+### Tips for optimization work
+
+- **Test on a diverse range of GPUs.** Performance differs across GPU brands
+  (Adreno, Mali, Xclipse, PowerVR) and across generations within a brand.
+- **Watch for gating that is too narrow.** Agents tend to restrict an
+  optimization to the devices they validated on, e.g. gating a new code path on
+  Adreno because they only tested Adreno GPUs.
+  - Many optimizations, such as tiling or reducing the work in a shader, don't
+    depend on the GPU architecture at all.
+  - Make gating as broad as possible: a GPU family or generation rather than
+    specific GPU names, and categories of shapes (e.g. reduction dim above or
+    below a threshold) rather than specific input shapes.
+- **Optimize on one device first, then generalize.** Device access is the main
+  bottleneck. Have the agent focus on one device (or a small group) until the
+  result is acceptable, then test on other devices and generalize.
+- **Keep devices cool.** Phones heat up during experiments, which throttles
+  clocks and slows iteration. A fan or a cold drink against the phone helps.
+
 ### Review before submitting a PR
 
 Before opening a PR, check out your top commit and ask your agent for an
@@ -60,12 +78,9 @@ Once the automated review completes, skim the changes yourself. Common things
 to look out for:
 
 - C++ dispatch code
-  - Agents usually develop on one device or a few, and may restrict an
-    optimization to that GPU family (e.g. Adreno, Mali) when it should apply
-    across the board.
-  - Agents optimize over a fixed set of inputs, and may restrict an
-    optimization to the shapes they validated. Generalize it to categories of
-    shapes (e.g. reduction dim above/below a threshold) instead.
+  - Check that gating logic isn't too narrow, such as an optimization limited
+    to one GPU family or to specific input shapes (see
+    [Tips for optimization work](#tips-for-optimization-work)).
   - Reuse existing abstractions (classes, functions) wherever possible.
 - GLSL / YAML shader code
   - Extend an existing shader template with extra YAML entries rather than
