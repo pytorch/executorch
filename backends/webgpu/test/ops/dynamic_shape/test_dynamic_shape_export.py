@@ -235,6 +235,24 @@ class DynamicExpandCopyInferredModule(torch.nn.Module):
         return x.expand((4, -1)).clone()
 
 
+class ViewFamilyModule(torch.nn.Module):
+    """view / unsqueeze / squeeze / clone on a dynamic S, including views with
+    two dynamic dims ([S, S]) and a SymInt product (S * S), and flat copies of
+    a bool tensor. The live output shapes come from each op's own shape rule."""
+
+    def forward(self, x: torch.Tensor):
+        s = x.shape[2]
+        a = x.view(s, HIDDEN)
+        col = a[:, :1]
+        outer = col * col.view(1, s)
+        mask = (outer > 0.25).unsqueeze(0)
+        return (
+            outer.view(1, 1, s, s),
+            mask.view(1, s * s).float(),
+            outer.view(-1).view(s, s).unsqueeze(0).squeeze(0).clone(),
+        )
+
+
 def _ramp(shape) -> torch.Tensor:
     n = 1
     for d in shape:
@@ -354,7 +372,14 @@ def _wave(shape, s: int) -> torch.Tensor:
 
 
 def _export_multi_output_case(
-    model, prefix: str, out_dir: str, shape_of_s, dim: int, s_dim, s_values
+    model,
+    prefix: str,
+    out_dir: str,
+    shape_of_s,
+    dim: int,
+    s_dim,
+    s_values,
+    partitioner_cls=None,
 ) -> None:
     """Export `model` with input dim `dim` dynamic, then write
     <prefix>.S<s>.input.bin and one <prefix>.S<s>.golden<i>.bin per output."""
@@ -363,6 +388,7 @@ def _export_multi_output_case(
         (_wave(shape_of_s(s_dim.max), s_dim.max),),
         {"x": {dim: s_dim}},
         os.path.join(out_dir, f"{prefix}.pte"),
+        partitioner_cls=partitioner_cls,
     )
     for s in s_values:
         x = _wave(shape_of_s(s), s)
@@ -464,6 +490,19 @@ def export_dynamic_mul_scalar_cases(out_dir: str, s_dim) -> None:
         partitioner_cls=WebGPUPartitioner,
     )
     _write_goldens(mul_scalar, "dyn_mul_scalar", out_dir, [MAXS, 125, 7, 1])
+
+
+def export_dynamic_view_family_cases(out_dir: str, s_dim) -> None:
+    _export_multi_output_case(
+        ViewFamilyModule(),
+        "dyn_view_family",
+        out_dir,
+        lambda s: (1, 1, s, HIDDEN),
+        2,
+        s_dim,
+        (MAXS, 125, 7, 1),
+        partitioner_cls=WebGPUPartitioner,
+    )
 
 
 def export_dynamic_shape_cases(out_dir: str) -> None:
@@ -586,6 +625,9 @@ def export_dynamic_shape_cases(out_dir: str) -> None:
 
     # 2h.5) aten.mul.Scalar (from SDPA's math decomposition) with a DYNAMIC S.
     export_dynamic_mul_scalar_cases(out_dir, s_dim)
+
+    # 2h.6) view / unsqueeze / squeeze / clone (incl. bool) with a DYNAMIC S.
+    export_dynamic_view_family_cases(out_dir, s_dim)
 
     # 2i) Dynamic SwiGLU graph patterns. The Llama-width fixture forces a 2D
     # fused dispatch at M=512; compact variants isolate commutative matching and
@@ -1364,7 +1406,7 @@ def _export_dynamic_k16_sdpa_cases(out_dir: str) -> None:
         K16_HQ,
         K16_HKV,
         (),
-        cache_hkv=K16_HKV - 1,
+        cache_hkv=K16_HKV // 2,
         expect_runtime_reject=True,
     )
 
@@ -1807,6 +1849,9 @@ class TestDynamicShapeExport(unittest.TestCase):
                 "dyn_mul_scalar.pte",
                 "dyn_mul_scalar.S125.input.bin",
                 "dyn_mul_scalar.S7.golden.bin",
+                "dyn_view_family.pte",
+                "dyn_view_family.S125.input.bin",
+                "dyn_view_family.S7.golden2.bin",
                 "dyn_linear_bk64.pte",
                 "dyn_linear_bk64.S512.input.bin",
                 "dyn_linear_bk64.S512.golden.bin",
