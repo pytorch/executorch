@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "MLXCache.h"
+#include "MLXKVCodec.h"
 
 #include <executorch/extension/llm/cache/cache.h>
 
@@ -795,6 +796,8 @@ class KVAttentionLayer final : public AttentionLayer {
 
 struct LayerEntry {
   std::unique_ptr<AttentionLayer> attention;
+  // Quantized storage is emulated: incoming K/V are rounded before writing.
+  cache::KVStorage storage = cache::KVStorage::FP32;
   bool visited = false;
 };
 
@@ -852,8 +855,11 @@ class MLXSequenceCache final : public cache::Cache,
     using sequence::detail::require;
     require(cache::valid(cfg), "sequence: invalid config");
     require(
-        !cfg.uses_quantized_storage(),
-        "sequence: quantized KV storage is unsupported");
+        cfg.layer_storage.empty() || cache::valid(geometry, cfg),
+        "sequence: invalid KV storage");
+    require(
+        !cfg.uses_quantized_storage() || !geometry.dflash_block_size,
+        "sequence: a DFlash cache stores floating K/V only");
     require(!geometry.layers.empty(), "sequence: no layers");
     require(
         factories.size() == geometry.layers.size(), "sequence: factory count");
@@ -861,7 +867,7 @@ class MLXSequenceCache final : public cache::Cache,
     for (size_t l = 0; l < geometry.layers.size(); ++l) {
       auto attention = sequence::AttentionLayerFactory::create(
           std::move(factories[l]), geometry.layers[l], cfg);
-      layers_.push_back({std::move(attention)});
+      layers_.push_back({std::move(attention), cfg.storage_for(l)});
     }
   }
 
@@ -877,7 +883,7 @@ class MLXSequenceCache final : public cache::Cache,
       require(
           attention != nullptr && attention->length() == keep,
           "sequence: invalid cloned layer");
-      layers_.push_back({std::move(attention)});
+      layers_.push_back({std::move(attention), layer.storage});
     }
     reset_forward(keep);
   }
@@ -1073,8 +1079,13 @@ class MLXSequenceCache final : public cache::Cache,
           !pending_end_ || *pending_end_ == update.end,
           "sequence: unequal persistent ends");
     }
+    const sequence::KV stored = layer.storage == cache::KVStorage::FP32
+        ? incoming
+        : sequence::KV{
+              emulate_kv_storage(incoming.k, layer.storage, s),
+              emulate_kv_storage(incoming.v, layer.storage, s)};
     Tensor output = layer.attention->update_and_attend(
-        position, q, incoming, scale, update, s, cached_mask_);
+        position, q, stored, scale, update, s, cached_mask_);
     if (!update.overwrite) {
       pending_end_ = update.end;
       layer.visited = true;

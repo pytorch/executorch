@@ -13,6 +13,7 @@
 
 #include "MLXCache.h" // AttendSpec, MLXCache
 #include "MLXExecutor.h" // resolve_dtype
+#include "MLXKVCodec.h" // emulate_kv_storage
 #include "MLXPool.h" // Pool
 
 #include <executorch/extension/llm/cache/cache.h>
@@ -42,7 +43,10 @@ class MLXCellCache : public cache::CellCache, public MLXCache {
         resolve_dtype(static_cast<int8_t>(cfg.kv_dtype));
     kpool_.reserve(geometry.layers.size());
     vpool_.reserve(geometry.layers.size());
-    for (const cache::LayerGeometry& lc : geometry.layers) {
+    storage_.reserve(geometry.layers.size());
+    for (size_t l = 0; l < geometry.layers.size(); ++l) {
+      const cache::LayerGeometry& lc = geometry.layers[l];
+      storage_.push_back(cfg.storage_for(l));
       // A window bounds what a query attends, not where its token lives, so
       // every layer spans the whole cell table whatever its policy.
       kpool_.emplace_back(
@@ -74,8 +78,10 @@ class MLXCellCache : public cache::CellCache, public MLXCache {
           "update_and_fetch: step undeclared, out of cells, or already served");
     }
     const size_t l = static_cast<size_t>(layer);
-    kpool_[l].write_cells(step->cells, k, s);
-    vpool_[l].write_cells(step->cells, v, s);
+    kpool_[l].write_cells(
+        step->cells, emulate_kv_storage(k, storage_[l], s), s);
+    vpool_[l].write_cells(
+        step->cells, emulate_kv_storage(v, storage_[l], s), s);
     return AttendSpec{
         kpool_[l].read(0, step->read_len, s),
         vpool_[l].read(0, step->read_len, s),
@@ -125,10 +131,6 @@ class MLXCellCache : public cache::CellCache, public MLXCache {
     if (!cache::valid(geometry, cfg)) {
       throw std::runtime_error("MLXCellCache: invalid geometry or config");
     }
-    if (cfg.uses_quantized_storage()) {
-      throw std::runtime_error(
-          "MLXCellCache: quantized KV storage is unsupported");
-    }
     if (geometry.dflash_block_size.has_value()) {
       throw std::runtime_error("MLXCellCache: DFlash is unsupported");
     }
@@ -137,6 +139,7 @@ class MLXCellCache : public cache::CellCache, public MLXCache {
 
   std::vector<Pool> kpool_;
   std::vector<Pool> vpool_;
+  std::vector<cache::KVStorage> storage_;
 };
 
 } // namespace mlx

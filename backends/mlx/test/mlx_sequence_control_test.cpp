@@ -13,6 +13,7 @@
 #include "utils.h"
 
 #include <executorch/extension/llm/cache/cache_registry.h>
+#include <executorch/extension/llm/cache/kv_codec.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -20,6 +21,7 @@
 #include <cstdint>
 #include <memory>
 #include <numeric>
+#include <random>
 #include <stdexcept>
 #include <vector>
 
@@ -28,6 +30,30 @@ namespace cache = ::executorch::extension::llm::cache;
 using ::mlx::core::array;
 
 namespace {
+
+std::vector<float> random_rows(size_t n, uint32_t seed) {
+  std::mt19937 gen(seed);
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  std::vector<float> rows(n);
+  for (float& x : rows) {
+    x = dist(gen);
+  }
+  return rows;
+}
+
+// Rows of `dim` values rounded through kv_codec.h's reference for `storage`.
+std::vector<float> codec_reference(
+    cache::KVStorage storage,
+    const std::vector<float>& rows,
+    int dim) {
+  std::vector<float> out(rows.size());
+  std::vector<uint8_t> bytes(cache::encoded_row_bytes(storage, dim));
+  for (size_t r = 0; r < rows.size() / dim; ++r) {
+    cache::encode_row(storage, rows.data() + r * dim, bytes.data(), dim);
+    cache::decode_row(storage, bytes.data(), out.data() + r * dim, dim);
+  }
+  return out;
+}
 
 // Explicitly test-only: cell caches expose BatchControl in production. Owning
 // the whole cache and exactly one live id makes free cells its extension
@@ -347,6 +373,56 @@ TEST_P(MLXSequenceControlTest, HalfAndBFloat16StorageCastsBeforeAttention) {
     ASSERT_NO_FATAL_FAILURE(forward(0, {1.003f}, {{first}}));
     ASSERT_NO_FATAL_FAILURE(forward(1, {2.01f}, {{(first + second) / 2}}));
     EXPECT_EQ(length(), 2);
+  }
+}
+
+// A quantized layer stores each K/V row rounded through its codec (MLX has no
+// packed path, so Auto and Emulated agree). With zero Q/K each query averages
+// the values it sees, which must be the codec's values.
+TEST_P(MLXSequenceControlTest, EmulatedQuantizedStorageHoldsTheCodecValues) {
+  using namespace ::mlx::core;
+  constexpr int kDimQ = 32;
+  constexpr int kTokens = 3;
+  const std::vector<float> rows = random_rows(kHeads * kTokens * kDimQ, 11);
+  for (const auto storage :
+       {cache::KVStorage::Q4_1, cache::KVStorage::Q4_GS32_ZPF16}) {
+    SCOPED_TRACE(static_cast<int>(storage));
+    const std::vector<float> want = codec_reference(storage, rows, kDimQ);
+    std::vector<float> means(want.size());
+    for (int h = 0; h < kHeads; ++h) {
+      for (int t = 0; t < kTokens; ++t) {
+        for (int d = 0; d < kDimQ; ++d) {
+          float sum = 0.0f;
+          for (int u = 0; u <= t; ++u) {
+            sum += want[(h * kTokens + u) * kDimQ + d];
+          }
+          means[(h * kTokens + t) * kDimQ + d] = sum / (t + 1);
+        }
+      }
+    }
+    for (const auto impl :
+         {cache::KVQuantImpl::Auto, cache::KVQuantImpl::Emulated}) {
+      SCOPED_TRACE(static_cast<int>(impl));
+      auto args = flat_config(16, 1, kHeads, kDimQ, kFloat, 2);
+      args.config.max_write = kTokens;
+      args.config.layer_storage = {storage};
+      args.config.kv_quant_impl = impl;
+      create(args);
+      if (cell_) {
+        ASSERT_TRUE(
+            cell_->cell.declare_step(std::vector<int32_t>(kTokens, cell_->id)));
+      }
+      const Shape shape{1, kHeads, kTokens, kDimQ};
+      const auto out = attention_->attend(
+          0,
+          {0, 1, 2},
+          zeros(shape, float32),
+          zeros(shape, float32),
+          array(rows.data(), shape),
+          1.0f,
+          {});
+      EXPECT_TRUE(allclose(out, array(means.data(), shape), 1e-5f));
+    }
   }
 }
 
@@ -808,6 +884,64 @@ TEST_F(
   ASSERT_TRUE(untouched);
   EXPECT_TRUE(allclose(untouched->k, all, 1e-5f));
   EXPECT_TRUE(allclose(untouched->v, negative(all), 1e-5f));
+}
+
+// The MLX emulation against kv_codec.h's reference, value for value, on random
+// rows and on rows whose Q4_GS32_ZPF16 codes fall on exact ties. The delegate
+// builds MLX without its CPU backend, so this runs on the GPU.
+TEST(MLXKVCodecTest, EmulatedStorageMatchesTheCodecReference) {
+  using namespace ::mlx::core;
+  constexpr int kDim = 64;
+  const Device gpu(Device::gpu);
+  std::vector<float> rows = random_rows(2 * 5 * kDim, 7);
+  for (size_t i = 0; i < rows.size(); ++i) {
+    // BF16 inputs, as the caches receive them.
+    rows[i] =
+        static_cast<float>(executorch::runtime::etensor::BFloat16(rows[i]));
+  }
+  for (int j = 0; j < kDim; ++j) {
+    // Row 0: 0..15 then halves, so x / scale - offset hits .5 ties.
+    rows[j] = j < 32 ? static_cast<float>(j % 16) : 0.5f * (j % 31);
+  }
+  for (const auto storage :
+       {cache::KVStorage::Q4_1, cache::KVStorage::Q4_GS32_ZPF16}) {
+    SCOPED_TRACE(static_cast<int>(storage));
+    const std::vector<float> want = codec_reference(storage, rows, kDim);
+    const array x(rows.data(), Shape{1, 2, 5, kDim});
+    array y = contiguous(emulate_kv_storage(x, storage, gpu), false, gpu);
+    eval(y);
+    ASSERT_EQ(y.dtype(), float32);
+    const float* got = y.data<float>();
+    size_t mismatches = 0;
+    for (size_t i = 0; i < want.size(); ++i) {
+      mismatches += got[i] != want[i];
+    }
+    EXPECT_EQ(mismatches, 0u);
+  }
+  const array x(rows.data(), Shape{1, 2, 5, kDim});
+  EXPECT_EQ(emulate_kv_storage(x, cache::KVStorage::FP32, gpu).id(), x.id());
+  EXPECT_THROW(
+      emulate_kv_storage(x, static_cast<cache::KVStorage>(99), gpu),
+      std::runtime_error);
+}
+
+TEST(MLXSequenceControlFactoryTest, QuantizedStorageRefusesWhatItCannotStore) {
+  // Quantized storage needs whole 32-value groups along head_dim.
+  auto args = flat_config(8, 1, 2, 48, static_cast<int>(ScalarType::Float));
+  for (const auto storage :
+       {cache::KVStorage::Q4_1, cache::KVStorage::Q4_GS32_ZPF16}) {
+    args.config.layer_storage = {storage};
+    EXPECT_ANY_THROW(MLXSequenceCache(args.geometry, args.config));
+    EXPECT_ANY_THROW(MLXCellCache(args.geometry, args.config));
+  }
+  args = flat_config(8, 1, 2, 32, static_cast<int>(ScalarType::Float));
+  // A DFlash cache stays floating.
+  args.geometry.dflash_block_size = 2;
+  args.config.max_write = 4;
+  args.config.layer_storage = {};
+  EXPECT_NO_THROW(MLXSequenceCache(args.geometry, args.config));
+  args.config.layer_storage = {cache::KVStorage::Q4_1};
+  EXPECT_ANY_THROW(MLXSequenceCache(args.geometry, args.config));
 }
 
 INSTANTIATE_TEST_SUITE_P(
