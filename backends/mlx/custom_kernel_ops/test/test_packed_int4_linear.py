@@ -54,7 +54,7 @@ class PackedInt4LinearKernelTest(OpTestCase):
             ((5,), 9, 128, 64),  # four-row SIMD with a row tail
             ((17,), 9, 96, 32),  # partial 64-column tile
             ((17,), 65, 256, 128),  # matrix tiles with M and N tails
-            ((5,), 3, 16384, 256),  # long-K SIMD
+            ((9,), 3, 16384, 256),  # long-K SIMD with all eight groups and a row tail
             ((2, 1, 2, 1), 9, 64, 32),  # rank-five input
         )
         dynamic_shapes = ((0, 2), (2, 0), (1, 3), (2, 2), (3, 5), (2, 8), (5, 13))
@@ -78,19 +78,23 @@ class PackedInt4LinearKernelTest(OpTestCase):
     def inputs_for_shape(self, batch_shape):
         # Post-QDQ inputs must survive the eager reference re-quantizing them.
         x = torch.randint(-2, 3, (*batch_shape, self.k)).bfloat16()
-        x[..., 3 if self.raw else -1] = 127
+        if self.raw:
+            # Each SIMD group reads 32 float4s. Move the maximum across all
+            # eight groups in the first pass of the long-K reduction.
+            rows = torch.arange(x.numel() // self.k)
+            max_col = ((rows % 8 + 1) * 128).clamp_max(self.k) - 4
+            x.reshape(-1, self.k)[rows, max_col] = 127
+        else:
+            x[..., -1] = 127
         codes = torch.randint(256, (self.n, self.k // 2), dtype=torch.uint8)
         shape = (self.n, self.k // self.group_size)
         scale = torch.randint(1, 9, shape).half() / 8
         offset = torch.randint(-16, 1, shape).half() / 2
 
-        # In channel zero, 0.1 - 2 * 0.2 + 0.3 leaves 2**-11 when the
-        # reconstructed weights are rounded to BF16 before the dot product.
-        # On the raw path, the off-grid value must round to preserve cancellation.
+        # BF16 weight rounding leaves 2**-11 in channel zero, or 2**-12
+        # with the raw fixture's 0.5 activation scale.
         x[..., :3] = torch.tensor([1.375 if self.raw else 1, -2, 1])
         if self.raw:
-            # A non-unit scale, with the maximum in the first reduction pass
-            # even when K=16384 takes multiple passes per thread.
             x *= 0.5
         codes[0].zero_()
         codes[0, :2] = torch.tensor([0x21, 0x03], dtype=torch.uint8)
@@ -114,16 +118,22 @@ class RawActivationPackedInt4LinearKernelTest(PackedInt4LinearKernelTest):
     """Identity weights expose ties, subnormal scales, saturation, and zero rows."""
 
     def __init__(self):
-        super().__init__((5,), n=32, k=32, group_size=32, raw=True)
+        super().__init__((7,), n=32, k=32, group_size=32, raw=True)
         self.name += "_activation"
 
     def create_inputs(self):
-        x = torch.zeros(5, 32, dtype=torch.bfloat16)
+        x = torch.zeros(*self.batch_shape, self.k, dtype=torch.bfloat16)
         x[0, :6] = torch.tensor([127, 0.5, 1.5, 2.5, -1.5, -2.5])
         x[1] = torch.linspace(-0.011, 0.023, 32)
         x[2, :3] = torch.tensor([2**-24, 2**-25, 3 * 2**-25])
         # FP16 rounds the scale to 2**-23, so the unclamped codes are ±128.
         x[3, :2] = torch.tensor([2**-16, -(2**-16)])
+        # Scale 63 * 2**-10: the code ties are ±0.5 and ±1.5. Code 7
+        # reconstructs to 441 * 2**-10, halfway between two BF16 values.
+        x[4, :7] = torch.tensor([8000, 31.5, -31.5, 94.5, -94.5, 440, -440]) * 2**-10
+        # Scale 7 * 2**-24: exact division gives ±6.5 (codes ±6);
+        # multiplying by the FP32 reciprocal rounds the codes to ±7.
+        x[5, :3] = torch.tensor([896, 45.5, -45.5]) * 2**-24
         w = torch.eye(32, dtype=torch.uint8)
         codes = w[:, ::2] | (w[:, 1::2] << 4)
         return x, codes, torch.ones(32, 1).half(), torch.zeros(32, 1).half()
