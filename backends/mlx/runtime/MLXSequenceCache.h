@@ -851,6 +851,9 @@ class MLXSequenceCache final : public cache::Cache,
       : capacity_(cfg.capacity) {
     using sequence::detail::require;
     require(cache::valid(cfg), "sequence: invalid config");
+    require(
+        !cfg.uses_quantized_storage(),
+        "sequence: quantized KV storage is unsupported");
     require(!geometry.layers.empty(), "sequence: no layers");
     require(
         factories.size() == geometry.layers.size(), "sequence: factory count");
