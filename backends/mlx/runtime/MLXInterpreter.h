@@ -17,6 +17,7 @@
 #include <vector>
 
 #include <mlx/array.h>
+#include <mlx/backend/metal/metal.h>
 #include <mlx/fast.h>
 #include <mlx/mlx.h>
 #include <mlx/ops.h>
@@ -1202,6 +1203,10 @@ inline void exec_metal_kernel(
     auto key = metal_kernel_key(n);
     auto it = st.metal_kernels.find(key);
     if (it == st.metal_kernels.end()) {
+      std::string header = n.header ? *n.header : std::string{};
+      if (::mlx::core::metal::is_nax_available()) {
+        header.insert(0, "#define ET_MLX_HAS_NAX 1\n");
+      }
       it = st.metal_kernels
                .emplace(
                    std::move(key),
@@ -1210,7 +1215,7 @@ inline void exec_metal_kernel(
                        n.input_names,
                        n.output_names,
                        n.source ? *n.source : std::string{},
-                       n.header ? *n.header : std::string{},
+                       header,
                        n.ensure_row_contiguous,
                        n.atomic_outputs))
                .first;

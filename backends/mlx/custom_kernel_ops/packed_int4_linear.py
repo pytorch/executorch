@@ -6,9 +6,10 @@
 
 """MLX packed INT4 linear.
 
-The default overload takes post-QDQ activations. The raw overload computes the
-per-token INT8 scale and codes in Metal, rounds the reconstructed activations
-to BF16, and uses the same packed weight kernel.
+The default overload takes post-QDQ activations. The raw overload quantizes the
+activations once. For wide prefill the shader uses the compact integer kernel
+on NAX-capable GPUs and the BF16 dot on other devices.
+Both paths consume the original packed weights and FP16 checkpoint metadata.
 """
 
 import torch
@@ -22,7 +23,7 @@ from executorch.backends.mlx.builder.op_helpers import (
 )
 from executorch.backends.mlx.builder.op_registry import REGISTRY
 from executorch.backends.mlx.builder.program_builder import MLXProgramBuilder
-from executorch.backends.mlx.builder.slot_manager import Slot
+from executorch.backends.mlx.builder.slot_manager import IdSpace, Slot
 from executorch.backends.mlx.custom_kernel_ops import (
     packed_int4_linear_shaders as shaders,
 )
@@ -126,7 +127,7 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
     return out
 
 
-def _emit_exact(P, slots, out, leading, rows, n, k, group):
+def _emit_exact(P, slots, out, leading, rows, n, k, group, *, signed=False):
     lit = IntOrVid.from_literal
 
     def emit(name, source, header, grid_x, grid_y, threads, **extra):
@@ -134,7 +135,7 @@ def _emit_exact(P, slots, out, leading, rows, n, k, group):
             P,
             name,
             source,
-            header,
+            "#define SIGNED_NIBBLES 1\n" + header if signed else header,
             dict(zip(("x", "codes", "scales", "offsets"), slots)),
             {"out": (out, torch.bfloat16, [*leading, lit(n)])},
             [lit(grid_x), grid_y],
@@ -224,7 +225,29 @@ def _lower_raw(P: MLXProgramBuilder, node: Node) -> Slot:
     group = k // scale.shape[1]
     lit = IntOrVid.from_literal
 
-    def nonempty():
+    # The NAX instruction accepts signed INT4 with signed INT8. Store a
+    # single recentered copy and flip the sign bit in registers for BF16 dots.
+    weight_nodes = node.args[1:]
+    signed = (
+        group == 256
+        and n % 64 == 0
+        and all(
+            w.op == "placeholder" and slot.id_space == IdSpace.Constant
+            for w, slot in zip(weight_nodes, slots[1:])
+        )
+    )
+    if signed:
+        (code_key, original), (scale_key, ws), (offset_key, wo) = (
+            P.get_placeholder_target_and_tensor(w) for w in weight_nodes
+        )
+        slots = list(slots)
+        slots[1] = P.make_or_get_constant(code_key + "_signed_int4", original ^ 0x88)
+        slots[2] = P.make_or_get_constant(scale_key + "_group_major", ws.T.contiguous())
+        for w in weight_nodes[:2]:
+            if len(w.users) == 1:
+                P.release_placeholder_tensor(w)
+
+    def exact():
         _, xq = P.make_tmp_slot()
         _emit_kernel(
             P,
@@ -237,7 +260,65 @@ def _lower_raw(P: MLXProgramBuilder, node: Node) -> Slot:
             256,
             {"K": k},
         )
-        _emit_exact(P, [xq, *slots[1:]], out, leading, rows, n, k, group)
+        _emit_exact(P, [xq, *slots[1:]], out, leading, rows, n, k, group, signed=signed)
+
+    def prefill():
+        # Compute the offset contribution with a small [M,G] @ [G,N]
+        # product. The integer dot's inner loop only applies the weight scale.
+        bias = P.make_or_get_constant(
+            f"{scale_key}_{offset_key}_compact_bias",
+            ((wo.float() + 8) * ws.float()).T.contiguous(),
+        )
+        groups = k // group
+        blocks = emit_ceil_div(P, rows, 64)
+        padded = emit_product(P, [blocks, lit(64)])
+        _, a = P.make_tmp_slot()
+        _, token_scale = P.make_tmp_slot()
+        _, sums = P.make_tmp_slot()
+        _, gain = P.make_tmp_slot()
+        _emit_kernel(
+            P,
+            "compact_quantize",
+            shaders.COMPACT_QUANTIZE,
+            shaders.ACTIVATION_HEADER,
+            {"x": slots[0]},
+            {
+                "token_scale": (token_scale, torch.float32, [padded]),
+                "a": (a, torch.int8, [padded, lit(k)]),
+                "sums": (sums, torch.float32, [padded, lit(groups)]),
+                "gain": (gain, torch.float32, [padded]),
+            },
+            [lit(256), padded],
+            256,
+            {"K": k, "G": groups},
+        )
+        _emit_kernel(
+            P,
+            "compact_matrix",
+            shaders.PREFILL_MATRIX,
+            shaders.PREFILL_HEADER,
+            {
+                "activations": a,
+                "token_scale": token_scale,
+                "offsets": slots[3],
+                "sums": sums,
+                "gain": gain,
+                "codes": slots[1],
+                "scales": slots[2],
+                "biases": bias,
+                "x": slots[0],
+            },
+            {"out": (out, torch.bfloat16, [*leading, lit(n)])},
+            [lit(128 * (n // 64)), blocks],
+            128,
+            {"N": n, "K": k, "G": groups, "GS": group},
+        )
+
+    def nonempty():
+        if signed:
+            emit_if_else(P, emit_floordiv(P, rows, lit(16)), prefill, exact)
+        else:
+            exact()
 
     emit_if_else(
         P,
