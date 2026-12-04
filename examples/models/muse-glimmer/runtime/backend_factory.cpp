@@ -10,14 +10,14 @@
 #include <executorch/examples/models/muse-glimmer/runtime/mlx_executor.h>
 #endif
 #if defined(EXECUTORCH_BUILD_NATIVE)
-#include <executorch/backends/native/llm/batching/native_executor.h>
-#include <executorch/backends/native/runtime/engine/ggml/GgmlEngine.h>
+#include <executorch/examples/models/muse-glimmer/runtime/native_executor.h>
 #endif
 #if defined(EXECUTORCH_BUILD_CUDA)
 #include <executorch/backends/cuda/batching/cuda_executor.h>
 #include <executorch/examples/models/muse-glimmer/runtime/cuda_dflash_executor.h>
 #endif
 
+#include <fstream>
 #include <memory>
 #include <utility>
 
@@ -31,8 +31,9 @@ runtime::Result<MuseGlimmerBackend> create_muse_glimmer_backend(
 #endif
 #if defined(EXECUTORCH_BUILD_NATIVE)
   if (config.backend == "native") {
-    // Needs a package exported with export_hf_llm.py --offgraph_cache
-    // --logits_to_keep selected; text only.
+    // Needs a package from export/export_native.py, or a text-only one from
+    // export_hf_llm.py --offgraph_cache --logits_to_keep selected. Images read
+    // the vision.ptn exported beside it.
     ET_CHECK_OR_RETURN_ERROR(
         !config.use_dflash && config.dflash_n_draft == 0,
         NotSupported,
@@ -45,28 +46,27 @@ runtime::Result<MuseGlimmerBackend> create_muse_glimmer_backend(
         "Muse Glimmer native: --native_device must be cpu or gpu and "
         "--native_kv_dtype fp32 or fp16");
     ET_CHECK_OR_RETURN_ERROR(
-        config.data_path.empty() && config.pos_embed_path.empty(),
+        config.data_path.empty(),
         InvalidArgument,
-        "Muse Glimmer native: the .ptn holds the weights and serves text "
-        "only; omit --data_path and --pos_embed_path");
-    ptn::register_ggml_cache_builders();
-    const ptn::GgmlDevice device = config.native_device == "cpu"
-        ? ptn::GgmlDevice::Cpu
-        : ptn::GgmlDevice::Gpu;
-    ET_ASSIGN_OR_RETURN(
-        executor,
-        ptn::NativeExecutor::create(
-            {.model_path = config.model_path,
-             .make_host =
-                 [device] {
-                   return ptn::GgmlEngineHost::create({.device = device});
-                 },
-             .cache_backend_id = ptn::kGgmlCacheBackendId,
-             .max_sessions = config.max_sessions,
-             .max_session_tokens = config.max_session_tokens,
-             .kv_dtype = config.native_kv_dtype == "fp16"
-                 ? ptn::ScalarType::Half
-                 : ptn::ScalarType::Float}));
+        "Muse Glimmer native: the .ptn holds the weights; omit --data_path");
+    MuseGlimmerNativeConfig native{
+        .model_path = config.model_path,
+        .pos_embed_path = config.pos_embed_path,
+        .gpu = config.native_device == "gpu",
+        .fp16_kv = config.native_kv_dtype == "fp16",
+        .max_sessions = config.max_sessions,
+        .max_session_tokens = config.max_session_tokens,
+        .max_vision_patches = config.max_vision_patches,
+        .image_limits = config.image_limits,
+        .bos_id = config.bos_id};
+    const auto slash = config.model_path.find_last_of('/');
+    const std::string directory = slash == std::string::npos
+        ? std::string(".")
+        : config.model_path.substr(0, slash);
+    if (std::ifstream(directory + "/vision.ptn").good()) {
+      native.vision_path = directory + "/vision.ptn";
+    }
+    ET_ASSIGN_OR_RETURN(executor, MuseGlimmerNativeExecutor::create(native));
     const int32_t vocab = executor->vocab_size();
     ET_CHECK_OR_RETURN_ERROR(
         vocab > 200092 && config.bos_id < static_cast<uint64_t>(vocab),
@@ -77,17 +77,7 @@ runtime::Result<MuseGlimmerBackend> create_muse_glimmer_backend(
         executor->max_session_tokens() > 1,
         InvalidArgument,
         "Muse Glimmer native: sessions need room for a prompt and prediction");
-    auto spec = std::make_shared<const MuseGlimmerPreparationSpec>(
-        MuseGlimmerPreparationSpec{
-            aten::ScalarType::Float,
-            /*hidden_dim=*/0,
-            executor->max_session_tokens(),
-            static_cast<int32_t>(executor->preferred_batch_tokens()),
-            vocab,
-            /*has_vision=*/false,
-            /*max_soft_tokens=*/0,
-            config.image_limits,
-            config.bos_id});
+    auto spec = executor->preparation();
     return MuseGlimmerBackend{std::move(executor), std::move(spec)};
   }
 #endif

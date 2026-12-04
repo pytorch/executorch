@@ -8,12 +8,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include <executorch/extension/module/module.h>
+#include <executorch/extension/tensor/tensor_ptr.h>
 #include <executorch/runtime/core/result.h>
 #include <executorch/runtime/core/span.h>
 
@@ -54,6 +56,11 @@ struct PreparedMuseGlimmerImage {
 
 struct MuseGlimmerVisionRuntimeConfig {
   Module* module = nullptr;
+  // Runs vision_encoder on its nine inputs in place of `module`, for engines
+  // without an ExecuTorch Module, and returns its output.
+  std::function<::executorch::runtime::Result<TensorPtr>(
+      const std::vector<::executorch::runtime::EValue>&)>
+      encoder;
   std::mutex* execution_mutex = nullptr;
   std::string pos_embed_path;
   executorch::aten::ScalarType activation_dtype =
