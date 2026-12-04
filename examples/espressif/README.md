@@ -316,8 +316,10 @@ from the filesystem, use the example's `storage` SPIFFS partition:
 
 ## Troubleshooting
 
-- **Model too large for flash**: load it from the filesystem
-  (`FILESYSTEM_LOAD=ON`), quantize it, or use a smaller model.
+- **Model too large for flash**: on 8 MiB test boards, select
+  [partitions_large_models.csv](project/partitions_large_models.csv) for a 5 MiB
+  app without OTA slots. Filesystem loading (`FILESYSTEM_LOAD=ON`) also requires
+  the model to fit the storage partition.
 - **Out of memory during inference**: enable PSRAM (`CONFIG_SPIRAM=y`), raise
   the pool sizes, or use a smaller model; `log_mem_status()` reports usage.
 - **Build errors with the ExecuTorch libraries**: cross-compile them with the

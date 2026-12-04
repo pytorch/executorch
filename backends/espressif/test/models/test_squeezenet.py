@@ -6,6 +6,7 @@
 
 import pytest
 import torch
+from executorch.backends.espressif.test.models.utils import check_model_coverage
 from executorch.backends.espressif.test.tester import EspTester
 from executorch.exir.dialects._ops import ops as exir_ops
 from torchvision import models
@@ -48,9 +49,8 @@ def tester():
 
 @torch.no_grad()
 def test_dialect_squeezenet1_1(tester):
-    tester.test_dialect(
-        ops_before_transforms, ops_after_transforms, qtol=1
-    ).to_executorch().serialize()
+    tester.test_dialect(ops_before_transforms, ops_after_transforms, qtol=1)
+    check_model_coverage(tester, "squeezenet1_1", ops_after_transforms)
 
 
 @torch.no_grad()
