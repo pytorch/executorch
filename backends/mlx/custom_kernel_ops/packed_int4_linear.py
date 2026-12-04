@@ -92,8 +92,10 @@ def _emit_kernel(
             source=source,
             header=header,
             template_arg_names=list(template_args),
-            template_arg_kinds=[0] * len(template_args),
-            template_arg_values=list(template_args.values()),
+            template_arg_kinds=[
+                1 if isinstance(v, bool) else 0 for v in template_args.values()
+            ],
+            template_arg_values=[int(v) for v in template_args.values()],
             grid=[*grid, lit(1)],
             threadgroup=[lit(threads), lit(1), lit(1)],
             inputs=[P.slot_to_tid(s) for s in inputs.values()],
@@ -290,7 +292,7 @@ def _lower_raw(P: MLXProgramBuilder, node: Node) -> Slot:
             },
             [lit(256), padded],
             256,
-            {"K": k, "G": groups},
+            {"K": k, "G": groups, "ET_MLX_DEVICE_HAS_NAX": False},
         )
         _emit_kernel(
             P,
@@ -311,7 +313,7 @@ def _lower_raw(P: MLXProgramBuilder, node: Node) -> Slot:
             {"out": (out, torch.bfloat16, [*leading, lit(n)])},
             [lit(128 * (n // 64)), blocks],
             128,
-            {"N": n, "K": k, "G": groups, "GS": group},
+            {"N": n, "K": k, "G": groups, "GS": group, "ET_MLX_DEVICE_HAS_NAX": False},
         )
 
     def nonempty():

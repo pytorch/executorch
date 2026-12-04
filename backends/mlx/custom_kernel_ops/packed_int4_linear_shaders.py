@@ -240,15 +240,16 @@ COMPACT_QUANTIZE = """
         if (tid == 0) gain[m] = m < M ? as_type<float>(0x7fc00000u) : 0.f;
         return;
     }
-#ifndef ET_MLX_HAS_NAX
-    // The BF16 fallback only needs codes and the original scale.
-    for (uint i = tid; i < K/4; i += 256) {
-        size_t j = size_t(m)*(K/4)+i;
-        dest[i] = char4(activation_codes(((device const bfloat4*)x)[j], s));
+    if constexpr (!ET_MLX_DEVICE_HAS_NAX) {
+        // The BF16 fallback only needs codes and the original scale.
+        for (uint i = tid; i < K/4; i += 256) {
+            size_t j = size_t(m)*(K/4)+i;
+            dest[i] = char4(activation_codes(((device const bfloat4*)x)[j], s));
+        }
+        for (uint g = tid; g < G; g += 256) sums[size_t(m)*G+g] = 0.f;
+        if (tid == 0) gain[m] = s;
+        return;
     }
-    for (uint g = tid; g < G; g += 256) sums[size_t(m)*G+g] = 0.f;
-    if (tid == 0) gain[m] = s;
-#else
     threadgroup float nums[8], dens[8];
     device const bfloat4* src = (device const bfloat4*)(x + size_t(m)*K);
     float num = 0.f, den = 0.f;
@@ -273,7 +274,6 @@ COMPACT_QUANTIZE = """
         for (uint i = 0; i < 8; ++i) { num += nums[i]; den += dens[i]; }
         gain[m] = s + precise::divide(num, max(den, 1.f));
     }
-#endif
 """
 
 PREFILL_HEADER = (
@@ -281,7 +281,6 @@ PREFILL_HEADER = (
 )
 
 COMPACT_MATRIX = """
-    constexpr int S = 32;
     uint M = 1;
     for (int i = 0; i+1 < x_ndim; ++i) M *= x_shape[i];
     const int m0 = int(threadgroup_position_in_grid.y*2 + simdgroup_index_in_threadgroup/2)*S;
@@ -309,7 +308,6 @@ COMPACT_MATRIX = """
     bias_mm.run(lhs,rhs,bias);
     // Cooperative tensors from different matmul descriptors may have different
     // lane layouts. Store and reload through this SIMD group's own tile.
-    threadgroup float buffer[4*S*S];
     tensor<threadgroup float, extents<int,S,S>, tensor_inline> tile(
         buffer+simdgroup_index_in_threadgroup*S*S, extents<int,S,S>{});
     bias.store(tile);
@@ -369,12 +367,20 @@ COMPACT_MATRIX = """
 """
 
 
-# Both implementations cover the same 64 x 64 output tile. The runtime supplies
-# the execution device's capability when it compiles the Metal source.
+# Both implementations cover the same 64 x 64 output tile. The delegate binds
+# the template argument at load time. Older delegates use its serialized false.
 PREFILL_MATRIX = (
-    "#if defined(ET_MLX_HAS_NAX) && defined(PACKED_INT4_MPP)\n"
+    """
+#if defined(PACKED_INT4_MPP) && defined(__HAVE_INT4B_FORMAT_TYPE__)
+    constexpr int S = 32;
+    threadgroup float buffer[ET_MLX_DEVICE_HAS_NAX ? 4*S*S : 1];
+    if constexpr (ET_MLX_DEVICE_HAS_NAX) {
+"""
     + COMPACT_MATRIX
-    + "\n#else\n"
+    + """
+        return;
+    }
+#endif
+"""
     + TILED
-    + "\n#endif\n"
 )
