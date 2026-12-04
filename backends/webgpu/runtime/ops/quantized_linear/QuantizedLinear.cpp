@@ -333,12 +333,8 @@ void resize_q4gsw(WebGPUGraph& graph, const Q4gswResizeContext& context) {
       context.bk64_eligible,
       context.prefill_use_steel,
       context.prefill_use_shmem_gemm);
-  wgpuQueueWriteBuffer(
-      graph.queue(),
-      context.params_buffer,
-      0,
-      &state.params,
-      sizeof(state.params));
+  graph.write_params(
+      context.params_buffer, 0, &state.params, sizeof(state.params));
   if (context.use_dual_route) {
     graph.select_dispatch_route(
         context.route_group, state.active_route, {state.active_grid});

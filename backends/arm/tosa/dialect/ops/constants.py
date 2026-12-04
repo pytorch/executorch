@@ -6,6 +6,7 @@
 
 import torch
 
+from executorch.backends.arm.tosa.dialect.lib import tosa_lib
 from executorch.backends.arm.tosa.dialect.ops_registration import register_tosa_op
 from executorch.backends.arm.tosa.specification import TosaSpecification
 
@@ -20,4 +21,7 @@ def CONST(
 ) -> torch.Tensor:
     if len(values) != torch.Size(shape).numel():
         raise ValueError("CONST values must match its shape")
-    return torch.empty(shape, dtype=dtype)
+    return torch.tensor(values, dtype=dtype).reshape(shape)
+
+
+tosa_lib.impl("CONST", CONST, "CompositeExplicitAutograd")

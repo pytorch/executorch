@@ -34,7 +34,7 @@ from executorch.backends.cadence.aot.reorder_ops import (
 )
 from executorch.backends.test.graph_builder import GraphBuilder
 from executorch.exir.dialects._ops import ops as exir_ops
-from executorch.exir.pass_base import PassBase, PassResult
+from executorch.exir.pass_base import PassBase, PassResult, ProxyValue
 from torch.utils import _pytree as pytree
 
 
@@ -326,6 +326,93 @@ class TestReorderPasses(unittest.TestCase):
         ).graph_module
         graph_module.graph.eliminate_dead_code()
         return graph_module
+
+    def _replicate_pad(
+        self, builder: GraphBuilder, src: ProxyValue, dim: int
+    ) -> ProxyValue:
+        size = src.to_tensor().shape[dim]
+        first = builder.call_operator(
+            op=exir_ops.edge.aten.slice_copy.Tensor, args=(src, dim, 0, 1)
+        )
+        last = builder.call_operator(
+            op=exir_ops.edge.aten.slice_copy.Tensor, args=(src, dim, size - 1, size)
+        )
+        return builder.call_operator(
+            op=exir_ops.edge.aten.cat.default, args=([first, src, last], dim)
+        )
+
+    def test_advance_quantize_above_slice_cat_region(self) -> None:
+        inp = torch.randn(1, 2, 4, 4)
+        builder = GraphBuilder()
+        x = builder.placeholder("x", inp)
+        padded = self._replicate_pad(builder, self._replicate_pad(builder, x, 2), 3)
+        quantized = builder.call_operator(
+            op=exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
+            args=(padded, 0.05, 0, -128, 127, torch.int8),
+        )
+        builder.output([quantized])
+
+        result = transform_and_check_numerics(
+            builder.get_graph_module(), (inp,), AdvanceQuantizeOpAboveDefInBranchPass()
+        )
+
+        self.assertTrue(result.modified)
+        graph_module = result.graph_module
+        quantize = exir_ops.edge.quantized_decomposed.quantize_per_tensor.default
+        [hoisted] = graph_module.graph.find_nodes(op="call_function", target=quantize)
+        self.assertEqual(hoisted.args[0].op, "placeholder")
+        for cat in graph_module.graph.find_nodes(
+            op="call_function", target=exir_ops.edge.aten.cat.default
+        ):
+            self.assertEqual(cat.meta["val"].dtype, torch.int8)
+
+    def test_does_not_advance_quantize_above_cat_with_outside_input(self) -> None:
+        inputs = (torch.randn(1, 2, 4, 4), torch.randn(1, 2, 4, 4))
+        builder = GraphBuilder()
+        x = builder.placeholder("x", inputs[0])
+        y = builder.placeholder("y", inputs[1])
+        first = builder.call_operator(
+            op=exir_ops.edge.aten.slice_copy.Tensor, args=(x, 2, 0, 1)
+        )
+        cat = builder.call_operator(
+            op=exir_ops.edge.aten.cat.default, args=([first, x, y], 2)
+        )
+        quantized = builder.call_operator(
+            op=exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
+            args=(cat, 0.05, 0, -128, 127, torch.int8),
+        )
+        builder.output([quantized])
+
+        result = transform_and_check_numerics(
+            builder.get_graph_module(), inputs, AdvanceQuantizeOpAboveDefInBranchPass()
+        )
+
+        self.assertFalse(result.modified)
+
+    def test_does_not_advance_quantize_above_cat_of_small_slices(self) -> None:
+        inp = torch.randn(1, 2, 100, 4)
+        builder = GraphBuilder()
+        x = builder.placeholder("x", inp)
+        first = builder.call_operator(
+            op=exir_ops.edge.aten.slice_copy.Tensor, args=(x, 2, 0, 1)
+        )
+        last = builder.call_operator(
+            op=exir_ops.edge.aten.slice_copy.Tensor, args=(x, 2, 99, 100)
+        )
+        cat = builder.call_operator(
+            op=exir_ops.edge.aten.cat.default, args=([first, last], 2)
+        )
+        quantized = builder.call_operator(
+            op=exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
+            args=(cat, 0.05, 0, -128, 127, torch.int8),
+        )
+        builder.output([quantized])
+
+        result = transform_and_check_numerics(
+            builder.get_graph_module(), (inp,), AdvanceQuantizeOpAboveDefInBranchPass()
+        )
+
+        self.assertFalse(result.modified)
 
     def test_reports_whether_it_advanced_a_quantize(self) -> None:
         for second_qparams, advanced in (((0.1, 10), True), ((2.0, 4), False)):
