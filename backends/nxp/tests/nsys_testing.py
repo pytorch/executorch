@@ -58,7 +58,6 @@ from executorch.backends.nxp.tests.utils import (
 )
 from filelock import FileLock
 from pytest import FixtureRequest
-from pytest_mock import MockerFixture
 from torch.export import ExportedProgram
 from torch.fx import GraphModule
 
@@ -110,7 +109,6 @@ def _run_delegated_executorch_program(
     input_spec,
     dlg_model_verifier,
     npu_results_dir,
-    mocker,
     use_qat: bool = False,
     train_fn: Callable[[torch.fx.GraphModule], None] | None = None,
     use_profiling: bool = False,
@@ -392,7 +390,6 @@ def lower_run_compare(
     request: FixtureRequest,
     dataset_creator=None,
     output_comparator=None,
-    mocker: MockerFixture = None,
     reference_runner: ReferenceRunner = ReferenceRunner.QUANTIZED_EXECUTORCH_CPP,
     reference_input_spec: Iterable[ModelInputSpec] | None = None,
     use_qat: bool = False,
@@ -417,7 +414,6 @@ def lower_run_compare(
     :param request: PyTest request needed for correct test name extraction.
     :param dataset_creator: Creator that should fill provided `dataset_dir` with model input samples.
     :param output_comparator: Comparator of results produced by NPU and CPU runs of the program.
-    :param mocker: Mocker instance used by visualizer.
     :param reference_runner: Runner which will be used to obtain reference output data.
     :param reference_input_spec: Reference model input specification, in the same format as `input_spec`.
     :param use_qat: If True, applies quantization-aware training before conversion (without the QAT training).
@@ -497,7 +493,6 @@ def lower_run_compare(
             model_input_spec,
             dlg_model_verifier,
             npu_results_dir,
-            mocker,
             use_qat=use_qat,
             train_fn=train_fn,
             use_profiling=use_profiling,
@@ -715,7 +710,6 @@ def lower_run_compare_ptq_qat(
     train_fn: Callable[[torch.fx.GraphModule], None],
     dataset_creator=None,
     output_comparator=None,
-    mocker: MockerFixture = None,
     operators_not_to_delegate: list[str] = None,
     use_recipe_export: bool = _USE_RECIPE_EXPORT,
     target: str = "imxrt700",
@@ -732,7 +726,6 @@ def lower_run_compare_ptq_qat(
     :param train_fn: Train/finetune function for QAT training.
     :param dataset_creator: Creator that should fill provided `dataset_dir` with model input samples.
     :param output_comparator: Comparator of results produced by NPU and CPU runs of the program.
-    :param mocker: Mocker instance used by visualizer.
     :param operators_not_to_delegate: list of operators not to delegate.
     :param use_recipe_export: If True, the models will be exported and lowered using the Neutron recipes.
     :param target: Neutron target platform used for the delegated programs (e.g. "imxrt700", "imx95", "imx943").
@@ -770,7 +763,6 @@ def lower_run_compare_ptq_qat(
         input_spec,
         dlg_model_verifier,
         ptq_results_dir,
-        mocker,
         use_qat=False,
         operators_not_to_delegate=operators_not_to_delegate,
         use_recipe_export=use_recipe_export,
@@ -785,7 +777,6 @@ def lower_run_compare_ptq_qat(
         input_spec,
         dlg_model_verifier,
         qat_results_dir,
-        mocker,
         use_qat=True,
         train_fn=train_fn,
         operators_not_to_delegate=operators_not_to_delegate,
