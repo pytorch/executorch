@@ -288,12 +288,18 @@ class TestConv3d(unittest.TestCase):
             def __init__(self, source):
                 super().__init__()
                 self.source = source
+                with torch.no_grad():
+                    weight = self.conv.weight
+                    weight.copy_(
+                        torch.arange(weight.numel()).reshape_as(weight) % 5 - 2
+                    )
+                    self.conv.bias.copy_(torch.arange(self.conv.out_channels) - 2)
 
             def forward(self, x):
                 qops = torch.ops.quantized_decomposed
-                q = qops.quantize_per_tensor.default(x, 0.1, 0, -128, 127, torch.int8)
+                q = qops.quantize_per_tensor.default(x, 0.5, 0, -128, 127, torch.int8)
                 dq = qops.dequantize_per_tensor.default(
-                    q, 0.1, 0, -128, 127, torch.int8
+                    q, 0.5, 0, -128, 127, torch.int8
                 )
                 if self.source == "clone":
                     return super().forward(dq.clone()), dq
@@ -303,35 +309,33 @@ class TestConv3d(unittest.TestCase):
                     return super().forward(dq.half()), dq
                 return super().forward(dq if self.source == "dequant" else x), dq
 
+        # Quantization removes the offset. With these half-integers and small
+        # integer weights, every partial dot product is exactly representable in FP16.
+        x = (torch.arange(3 * 48).reshape(3, 2, 3, 8) % 9 - 4) * 0.5 + 0.125
         for source in ("dequant", "clone", "layout_copy", "cast", "unrelated"):
-            model = QuantizedBranch(source)
-            if source == "cast":
-                model.half()
-            delegates = source in ("cast", "unrelated")
-            x = torch.randn(3, 2, 3, 8)
-            edge = self.lower(torch.export.export(model, (x,)))
-            self.assertEqual(
-                xnnpack_node_types(edge.exported_program().graph_module)[
-                    "XNNFullyConnected"
-                ],
-                int(delegates),
-            )
-            program = edge.to_executorch()
-            self.assertEqual(
-                "aten::convolution"
-                in [
-                    op.name
-                    for op in program.executorch_program.execution_plan[0].operators
-                ],
-                not delegates,
-            )
-
-            actual = Tester.execute_from_file(program.buffer, (x,))
-            expected = model(x)
-            # The projection may be FP16 after an explicit dtype conversion.
-            tol = 1e-3 if source == "cast" else 1e-5
-            torch.testing.assert_close(actual[0], expected[0], atol=tol, rtol=tol)
-            torch.testing.assert_close(actual[1], expected[1])
+            with self.subTest(source=source):
+                model = QuantizedBranch(source)
+                if source == "cast":
+                    model.half()
+                delegates = source in ("cast", "unrelated")
+                edge = self.lower(torch.export.export(model, (x,)))
+                self.assertEqual(
+                    xnnpack_node_types(edge.exported_program().graph_module)[
+                        "XNNFullyConnected"
+                    ],
+                    int(delegates),
+                )
+                program = edge.to_executorch()
+                self.assertEqual(
+                    "aten::convolution"
+                    in [
+                        op.name
+                        for op in program.executorch_program.execution_plan[0].operators
+                    ],
+                    not delegates,
+                )
+                actual = Tester.execute_from_file(program.buffer, (x,))
+                torch.testing.assert_close(tuple(actual), model(x), atol=0, rtol=0)
 
     def test_folded_weights_and_fused_activation(self):
         class Computed(PatchProjection):
