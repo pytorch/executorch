@@ -211,6 +211,7 @@ void write_tensors_to_bin(
 void print_usage(const char* prog_name) {
   std::cerr
       << "Usage: " << prog_name << " [options]\n"
+      << "       " << prog_name << " --has-nax (print hardware capability)\n"
       << "Options:\n"
       << "  --pte <path>     Path to .pte model file (required)\n"
       << "  --input <path>   Path to input .bin file (required)\n"
@@ -218,7 +219,7 @@ void print_usage(const char* prog_name) {
       << "  --kv-cache <capacity,n_layers,n_kv_heads,head_dim[,dtype]>\n"
       << "                   Install an off-graph KV cache for the run;\n"
       << "                   dtype is an ET ScalarType (default 6/Float)\n"
-      << "  --has-nax        Print whether this runtime supports GPU neural accelerators\n"
+      << "  --disable-nax    Use the portable specialization on this load\n"
       << "  --verbose        Print verbose output\n"
       << std::endl;
 }
@@ -277,6 +278,7 @@ int main(int argc, char* argv[]) {
   std::string output_path;
   std::string kv_cache_spec;
   bool verbose = false;
+  bool disable_nax = false;
 
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
@@ -288,6 +290,8 @@ int main(int argc, char* argv[]) {
       output_path = argv[++i];
     } else if (arg == "--kv-cache" && i + 1 < argc) {
       kv_cache_spec = argv[++i];
+    } else if (arg == "--disable-nax") {
+      disable_nax = true;
     } else if (arg == "--verbose") {
       verbose = true;
     } else if (arg == "--help" || arg == "-h") {
@@ -338,14 +342,19 @@ int main(int argc, char* argv[]) {
 
     Module module(pte_path);
     Error load_error = Error::Ok;
-    if (cache_install_guard) {
-      ::executorch::runtime::BackendOptions<1> mlx_opts;
+    if (cache_install_guard || disable_nax) {
+      ::executorch::runtime::BackendOptions<2> mlx_opts;
       ::executorch::runtime::LoadBackendOptionsMap options_map;
-      if (cache_install_guard->set_option(mlx_opts) != Error::Ok ||
+      if ((cache_install_guard &&
+           cache_install_guard->set_option(mlx_opts) != Error::Ok) ||
+          (disable_nax &&
+           mlx_opts.set_option(
+               ::executorch::backends::mlx::kEnableNaxKey, false) !=
+               Error::Ok) ||
           options_map.set_options(
               ::executorch::backends::mlx::kMLXBackendId, mlx_opts.view()) !=
               Error::Ok) {
-        std::cerr << "Failed to set cache_key backend option" << std::endl;
+        std::cerr << "Failed to set MLX backend options" << std::endl;
         return 1;
       }
       load_error = module.load(options_map);

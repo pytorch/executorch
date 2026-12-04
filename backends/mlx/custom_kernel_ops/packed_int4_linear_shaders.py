@@ -12,20 +12,19 @@ using namespace metal;
 
 // Even columns occupy the low nibble. The BF16 cast belongs before the dot.
 inline bfloat4 packed_int4_unpack(ushort p, float scale, float offset) {
-#if defined(SIGNED_NIBBLES)
+#if defined(PREPACKED_INT4)
     p ^= 0x8888;
 #endif
     float4 q(p & 15, (p >> 4) & 15, (p >> 8) & 15, p >> 12);
     return bfloat4((q + offset) * scale);
 }
 
-// MLX binds single-element metadata in the constant address space.
 template <int K, int GS, int N>
-inline size_t scale_index(size_t i) {
-#if defined(SIGNED_NIBBLES)
-    return ((i % K) / GS) * N + i / K;
+inline size_t scale_index(uint n, uint k) {
+#if defined(PREPACKED_INT4)
+    return size_t(k / GS) * N + n;
 #else
-    return i / GS;
+    return size_t(n) * (K / GS) + k / GS;
 #endif
 }
 
@@ -42,12 +41,13 @@ inline bfloat4 activation4(device const int8_t* p, float scale) {
 template <int K, typename T>
 struct ActivationRows {
     device const T* data;
-    device const float* scales;
+    device const float* token_scales;
     inline bfloat4 load(uint m, uint k) const {
-        return activation4(data + size_t(m)*K + k, scales ? scales[m] : 1.f);
+        return activation4(data + size_t(m)*K + k, token_scales ? token_scales[m] : 1.f);
     }
 };
 
+// MLX binds single-element metadata in the constant address space.
 template <int K, int GS, int N, typename T, typename ScalePtr, typename OffsetPtr>
 inline float packed_int4_dot(
         ActivationRows<K,T> rows, device const uchar* codes, ScalePtr scales,
@@ -56,7 +56,7 @@ inline float packed_int4_dot(
     for (uint k = lane * 8; k < K; k += 32 * 8) {
         size_t i = size_t(n) * K + k;
         ushort2 packed = *((device const ushort2*)(codes + i / 2));
-        float scale = float(scales[scale_index<K, GS, N>(i)]), offset = float(offsets[i / GS]);
+        float scale = float(scales[scale_index<K, GS, N>(n, k)]), offset = float(offsets[i / GS]);
         for (uint j = 0; j < 2; ++j) {
             float4 w = float4(packed_int4_unpack(packed[j], scale, offset));
             float4 a = float4(rows.load(m, k + 4*j));
@@ -85,9 +85,10 @@ WIDE = """
     uint m0 = threadgroup_position_in_grid.y * NV;
     float acc[NV] = {};
     for (uint k = kl * VPL; k < K; k += KL * VPL) {
-        size_t i = size_t(min(n, uint(N - 1))) * K + k;
+        uint channel = min(n, uint(N - 1));
+        size_t i = size_t(channel) * K + k;
         ushort4 packed = *((device const ushort4*)(codes + i / 2));
-        float scale = float(scales[scale_index<K, GS, N>(i)]), offset = float(offsets[i / GS]);
+        float scale = float(scales[scale_index<K, GS, N>(channel, k)]), offset = float(offsets[i / GS]);
         float4 w[4];
         #pragma clang loop unroll(full)
         for (int j = 0; j < 4; ++j)
@@ -152,9 +153,10 @@ TILED = """
             uint m = min(m0 + row, M - 1);
             ((threadgroup bfloat4*)a)[2*j] = rows.load(m,k);
             ((threadgroup bfloat4*)a)[2*j+1] = rows.load(m,k+4);
-            size_t i = size_t(min(n0 + row, uint(N - 1))) * K + k;
+            uint n = min(n0 + row, uint(N - 1));
+            size_t i = size_t(n) * K + k;
             ushort2 p = *((device const ushort2*)(codes + i / 2));
-            float scale = float(scales[scale_index<K, GS, N>(i)]), offset = float(offsets[i / GS]);
+            float scale = float(scales[scale_index<K, GS, N>(n, k)]), offset = float(offsets[i / GS]);
             ((threadgroup bfloat4*)b)[2*j] = packed_int4_unpack(p[0], scale, offset);
             ((threadgroup bfloat4*)b)[2*j+1] = packed_int4_unpack(p[1], scale, offset);
         }
@@ -225,6 +227,7 @@ ACTIVATION_QDQ = """
 """
 
 QUANTIZE_PER_TOKEN_INT8 = """
+    static_assert(K == 256 * G, "expected 256 weights per group");
     uint m = threadgroup_position_in_grid.y, tid = thread_index_in_threadgroup;
     uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
     uint M = 1;
@@ -241,7 +244,8 @@ QUANTIZE_PER_TOKEN_INT8 = """
         return;
     }
     if constexpr (!ET_MLX_DEVICE_HAS_NAX) {
-        // The BF16 fallback only needs codes and the original scale.
+        // The BF16 fallback consumes only codes and the original scale.
+        // Initialize the other declared kernel outputs without fitting a gain.
         for (uint i = tid; i < K/4; i += 256) {
             size_t j = size_t(m)*(K/4)+i;
             dest[i] = char4(activation_codes(((device const bfloat4*)x)[j], s));
@@ -277,10 +281,11 @@ QUANTIZE_PER_TOKEN_INT8 = """
 """
 
 PREFILL_HEADER = (
-    "#define SIGNED_NIBBLES 1\n#define PACKED_INT4_QUANTIZED_ROWS 1\n" + TILE_HEADER
+    "#define PREPACKED_INT4 1\n#define PACKED_INT4_QUANTIZED_ROWS 1\n" + TILE_HEADER
 )
 
 INT8_INT4_AFFINE_GEMM = """
+    static_assert(K == 256 * G, "expected 256 weights per group");
     uint M = 1;
     for (int i = 0; i+1 < x_ndim; ++i) M *= x_shape[i];
     const int m0 = int(threadgroup_position_in_grid.y*2 + simdgroup_index_in_threadgroup/2)*S;
@@ -293,7 +298,7 @@ INT8_INT4_AFFINE_GEMM = """
     matmul2d<desc, execution_simdgroup> mm;
     auto a0 = A.template slice<256,S>(0,m0);
     auto w0 = W.template slice<256,S>(0,n0);
-    auto dot = mm.template get_destination_cooperative_tensor<decltype(a0),decltype(w0),int>();
+    auto group_dot = mm.template get_destination_cooperative_tensor<decltype(a0),decltype(w0),int>();
     auto sum = mm.template get_destination_cooperative_tensor<decltype(a0),decltype(w0),float>();
     // The affine intercept term is a second, much smaller matrix product
     // [M,G] @ [G,N]. Move its FP32 accumulation outside the integer group loop.
@@ -332,26 +337,26 @@ INT8_INT4_AFFINE_GEMM = """
         for (int g = 0; g < G; ++g) {
             auto ag = A.template slice<256,S>(g*256,m0);
             auto wg = W.template slice<256,S>(g*256,n0);
-            mm.run(ag,wg,dot);
+            mm.run(ag,wg,group_dot);
             float4 sc[2];
             for (ushort r = 0; r < 2; ++r)
                 sc[r] = float4(*(device const half4*)(scales+size_t(g)*N+cols[r]));
             #pragma clang loop unroll(full)
             for (ushort i = 0; i < 32; ++i) {
                 float coeff = sc[(i/8)%2][i%4];
-                sum[i] = fma(float(dot[i]), coeff, sum[i]);
+                sum[i] = fma(float(group_dot[i]), coeff, sum[i]);
             }
         }
     } else {
         for (int g = 0; g < G; ++g) {
             auto ag = A.template slice<256,S>(g*256,m0);
             auto wg = W.template slice<256,S>(g*256,n0);
-            mm.run(ag,wg,dot);
+            mm.run(ag,wg,group_dot);
             #pragma clang loop unroll(full)
             for (ushort i = 0; i < sum.get_capacity(); ++i) {
                 if (sum.is_valid_element(i)) {
                     const auto c = sum.get_multidimensional_index(i);
-                    sum[i] = fma(float(dot[i]), float(scales[size_t(g)*N+n0+c[0]]), sum[i]);
+                    sum[i] = fma(float(group_dot[i]), float(scales[size_t(g)*N+n0+c[0]]), sum[i]);
                 }
             }
         }
@@ -378,9 +383,10 @@ PREFILL_MATRIX = (
 """
     + INT8_INT4_AFFINE_GEMM
     + """
-        return;
-    }
+    } else
 #endif
+    {
 """
     + TILED
+    + "\n    }\n"
 )

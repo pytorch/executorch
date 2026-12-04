@@ -68,9 +68,11 @@ using ::mlx::core::eval;
 
 namespace {
 
-// Only shaders declaring this bool opt into device specialization. The PTE
-// stores false so runtimes without this binding execute the portable path.
-void bind_metal_device_capabilities(MLXProgram& program) {
+constexpr char kDeviceHasNaxArg[] = "ET_MLX_DEVICE_HAS_NAX";
+
+// Runtimes without this binding use the serialized false and take the BF16
+// path.
+void bind_nax_capability(MLXProgram& program, bool enable_nax) {
   for (auto& chain : program.instruction_chains) {
     for (auto& instruction : chain) {
       auto* kernel = std::get_if<MetalKernelNode>(&instruction.node);
@@ -78,10 +80,13 @@ void bind_metal_device_capabilities(MLXProgram& program) {
         continue;
       }
       for (size_t i = 0; i < kernel->template_arg_names.size(); ++i) {
-        if (kernel->template_arg_names[i] == "ET_MLX_DEVICE_HAS_NAX" &&
-            kernel->template_arg_kinds.at(i) == 1) {
+        if (kernel->template_arg_names[i] == kDeviceHasNaxArg) {
+          if (kernel->template_arg_kinds.at(i) != 1) {
+            throw std::runtime_error(
+                std::string(kDeviceHasNaxArg) + " must be a bool");
+          }
           static const bool has_nax = ::mlx::core::metal::is_nax_available();
-          kernel->template_arg_values.at(i) = has_nax;
+          kernel->template_arg_values.at(i) = enable_nax && has_nax;
         }
       }
     }
@@ -380,7 +385,9 @@ class MLXBackend final : public ::executorch::runtime::BackendInterface {
             ". Upgrade ExecuTorch to a newer version.");
       }
 
-      bind_metal_device_capabilities(handle->program);
+      const auto enable_nax = context.get_runtime_spec<bool>(kEnableNaxKey);
+      bind_nax_capability(
+          handle->program, !enable_nax.ok() || enable_nax.get());
 
       // Load constants from named_data_map
       // Constants are stored by name in the .pte file and provided by ET at

@@ -6,6 +6,7 @@
 
 """Run with python -m executorch.backends.mlx.custom_kernel_ops.test.test_packed_int4_linear run -v."""
 
+import math
 import subprocess
 
 import torch
@@ -14,9 +15,12 @@ from executorch.backends.mlx.custom_kernel_ops.packed_int4_linear import (
     packed_int4_linear,
 )
 from executorch.backends.mlx.test.test_utils import (
+    compare_outputs,
     find_op_test_runner,
+    get_tolerance_for_dtypes,
     load_tensors_from_bin,
     OpTestCase,
+    save_tensors_to_bin,
 )
 from torch import nn
 
@@ -66,6 +70,7 @@ class PackedInt4LinearKernelTest(OpTestCase):
         dynamic_shapes = ((0, 2), (2, 0), (1, 3), (2, 2), (3, 5), (2, 8), (5, 13))
         return [
             *PrefillMatrixTest.get_test_configs(),
+            SharedMetadataTest(),
             RuntimeWeightTest(),
             RawActivationPackedInt4LinearKernelTest(),
             NonfinitePackedInt4LinearKernelTest(),
@@ -201,14 +206,68 @@ class DynamicPackedInt4LinearKernelTest(PackedInt4LinearKernelTest):
         return self.inputs_for_shape(self.batch_shape)
 
 
+class ConstantPackedLinear(nn.Module):
+    def __init__(self, codes, scale, offset):
+        super().__init__()
+        self.register_buffer("codes", codes)
+        self.register_buffer("scale", scale)
+        self.register_buffer("offset", offset)
+
+    def forward(self, x):
+        return packed_8da4w_linear(x, self.codes, self.scale, self.offset)
+
+
+class SharedMetadataTest(OpTestCase):
+    name = "packed_int4_linear_shared_metadata"
+    rtol = atol = 0
+
+    def create_model(self):
+        class Shared(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer(
+                    "codes", torch.full((64, 128), 0x88, dtype=torch.uint8)
+                )
+                for key, value in (
+                    ("a", 1),
+                    ("b_c", -8),
+                    ("a_b", 2),
+                    ("c", -7),
+                    ("shared", 1),
+                ):
+                    self.register_buffer(
+                        key, torch.full((64, 1), value, dtype=torch.float16)
+                    )
+
+            def forward(self, x):
+                # The first two pairs collide if their keys are joined with "_".
+                return (
+                    packed_8da4w_linear(x, self.codes, self.a, self.b_c),
+                    packed_8da4w_linear(x, self.codes, self.a_b, self.c),
+                    packed_8da4w_linear(x, self.codes, self.shared, self.shared),
+                )
+
+        return Shared()
+
+    def create_inputs(self):
+        return (torch.ones(17, 256, dtype=torch.bfloat16),)
+
+
 class PrefillMatrixTest(OpTestCase):
     rtol = 0.008  # One BF16 ULP for accumulation order.
     atol = 2e-5
 
-    def __init__(self, rows, channels=64):
-        self.rows = rows
+    def __init__(self, rows, channels=64, groups=3, *, disable_nax=False):
+        self.batch_shape = (rows,) if isinstance(rows, int) else rows
+        self.rows = math.prod(self.batch_shape)
+        self.disable_nax = disable_nax
+        self.groups = groups
+        self.k = 256 * groups
         self.channels = channels
-        self.name = f"packed_int4_linear_prefill_matrix_m{rows}_n{channels}"
+        shape = "x".join(map(str, self.batch_shape))
+        self.name = f"packed_int4_linear_prefill_matrix_m{shape}_n{channels}"
+        if disable_nax:
+            self.name += "_no_nax"
         self.expected_node_counts = {"MetalKernelNode": 2}
 
     @classmethod
@@ -219,23 +278,26 @@ class PrefillMatrixTest(OpTestCase):
             cls(16),
             cls(33),
             cls(32, 9),
-            *(DynamicPrefillMatrixTest(m) for m in (0, 1, 3, 4, 15, 16, 33)),
+            cls(1, 192, 10),
+            cls(8, 192, 10),
+            cls(65, 192, 10),
+            cls(65, 192, 10, disable_nax=True),
+            cls((2, 65), 192, 10),
+            NonfinitePrefillTest(65, 192, 10),
+            *(DynamicPrefillMatrixTest(m) for m in (0, 1, 3, 4, 15, 16, 33, 65)),
         ]
 
     def create_model(self):
-        from executorch.examples.models.muse_glimmer.export.common import (
-            transform_torchao_model_for_mlx,
-        )
         from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import (
             Int4WeightInt8ActTensor,
         )
 
         gen = torch.Generator().manual_seed(105)
         codes = torch.randint(
-            256, (self.channels, 384), dtype=torch.uint8, generator=gen
+            256, (self.channels, self.k // 2), dtype=torch.uint8, generator=gen
         )
-        scale = torch.rand(self.channels, 3, generator=gen).half()
-        offset = (torch.rand(self.channels, 3, generator=gen) * 6 - 8).half()
+        scale = torch.rand(self.channels, self.groups, generator=gen).half()
+        offset = (torch.rand(self.channels, self.groups, generator=gen) * 6 - 8).half()
         # Exact BF16 operand rounding leaves 2**-11 in the witness channel;
         # the integer dot with the same nibble codes cancels exactly.
         codes[0].zero_()
@@ -249,14 +311,11 @@ class PrefillMatrixTest(OpTestCase):
         scale[1].fill_(1)
         offset[1].zero_()
         self.weight = Int4WeightInt8ActTensor(codes, scale, offset, 256)
-        model = nn.Sequential(nn.Linear(768, self.channels, bias=False))
-        model[0].weight = nn.Parameter(self.weight, requires_grad=False)
-        transform_torchao_model_for_mlx(model)
-        return model
+        return ConstantPackedLinear(codes, scale, offset)
 
     def create_inputs(self):
         x = torch.randn(
-            self.rows, 768, generator=torch.Generator().manual_seed(53)
+            self.rows, self.k, generator=torch.Generator().manual_seed(53)
         ).bfloat16()
         if self.rows:
             x[0].zero_()
@@ -270,19 +329,34 @@ class PrefillMatrixTest(OpTestCase):
         if self.rows > 3:
             x[3].fill_(0.30078125)
             x[3, 0] = 0.158203125
-        return (x,)
+        return (x.reshape(*self.batch_shape, self.k),)
 
     def compare_with_actual(self, actual_output_path, use_dtype_tolerances=False):
-        passed, message = super().compare_with_actual(
-            actual_output_path, use_dtype_tolerances
+        # Select the golden on the device running the PTE, including when
+        # generation and comparison run in different processes or on different Macs.
+        use_affine = (
+            not self.disable_nax
+            and self.rows >= 16
+            and self.channels % 64 == 0
+            and subprocess.check_output(
+                [find_op_test_runner(), "--has-nax"], text=True
+            ).strip()
+            == "1"
         )
+        name = "affine_expected.bin" if use_affine else "expected_output.bin"
+        expected = load_tensors_from_bin(self.get_test_dir() / name)
+        actual = load_tensors_from_bin(actual_output_path)
+        rtol, atol = (
+            get_tolerance_for_dtypes([expected[0].dtype])
+            if use_dtype_tolerances
+            else (self.rtol, self.atol)
+        )
+        passed, message = compare_outputs(expected, actual, rtol=rtol, atol=atol)
         if passed and self.rows > 3:
-            actual = load_tensors_from_bin(actual_output_path)[0][3, 1].item()
-            if actual != self.gain_witness:
-                return (
-                    False,
-                    f"Token gain witness: expected {self.gain_witness}, got {actual}",
-                )
+            witness = expected[0].reshape(-1, self.channels)[3, 1].item()
+            observed = actual[0].reshape(-1, self.channels)[3, 1].item()
+            if observed != witness:
+                return False, f"Token gain witness: expected {witness}, got {observed}"
         return passed, message
 
     def compute_expected_outputs(self, model, test_inputs):
@@ -292,17 +366,12 @@ class PrefillMatrixTest(OpTestCase):
 
         (x,) = test_inputs
         eager = nn.functional.linear(x, self.weight)
+        x = x.reshape(self.rows, self.k)
         if self.rows:
-            assert eager[0, 0] == 2**-11
-        self.gain_witness = 0.1591796875
-        if (
-            self.rows < 16
-            or self.channels % 64
-            or subprocess.check_output(
-                [find_op_test_runner(), "--has-nax"], text=True
-            ).strip()
-            == "0"
-        ):
+            assert eager.reshape(self.rows, self.channels)[0, 0] == 2**-11
+        if self.rows > 3:
+            assert eager.reshape(self.rows, self.channels)[3, 1] == 0.1591796875
+        if self.rows < 16 or self.channels % 64:
             return eager
 
         # Compute the affine GEMM reference in FP64 from the checkpoint's unsigned codes.
@@ -313,22 +382,55 @@ class PrefillMatrixTest(OpTestCase):
             -1, keepdim=True
         ).clamp_min(1)
         p = self.weight.codes
-        c = torch.stack((p & 15, p >> 4), -1).reshape(self.channels, 3, 256).double()
+        c = (
+            torch.stack((p & 15, p >> 4), -1)
+            .reshape(self.channels, self.groups, 256)
+            .double()
+        )
         w = (
             c + self.weight.offset.double().unsqueeze(-1)
         ) * self.weight.scale.double().unsqueeze(-1)
         expected = (gain * (q @ w.flatten(1).T)).bfloat16()
         assert expected[0, 0] == 0
-        self.gain_witness = 0.158203125
-        assert expected[3, 1] == self.gain_witness
+        assert expected[3, 1] == 0.158203125
+        expected = expected.reshape_as(eager)
         assert (expected.float() - eager.float()).norm() <= 0.01 * eager.float().norm()
-        return expected
+        save_tensors_to_bin([expected], self.get_test_dir() / "affine_expected.bin")
+        return eager
+
+
+class NonfinitePrefillTest(PrefillMatrixTest):
+    def __init__(self, rows, channels, groups):
+        super().__init__(rows, channels, groups)
+        self.name += "_nonfinite"
+
+    def create_model(self):
+        class NaNMask(nn.Module):
+            def __init__(self, linear):
+                super().__init__()
+                self.linear = linear
+
+            def forward(self, x):
+                return self.linear(x).isnan()
+
+        return NaNMask(super().create_model())
+
+    def create_inputs(self):
+        (x,) = super().create_inputs()
+        x[63, 0] = float("nan")
+        return (x,)
+
+    def compute_expected_outputs(self, model, test_inputs):
+        (x,) = test_inputs
+        return x.isnan().any(-1, keepdim=True).expand(-1, self.channels)
+
+    compare_with_actual = OpTestCase.compare_with_actual
 
 
 class DynamicPrefillMatrixTest(PrefillMatrixTest):
     def __init__(self, rows):
         super().__init__(rows)
-        self.expected_node_counts = {"MetalKernelNode": 6}
+        self.expected_node_counts = {"MetalKernelNode": 5}
         self.name += "_dynamic"
 
     def get_dynamic_shapes(self):

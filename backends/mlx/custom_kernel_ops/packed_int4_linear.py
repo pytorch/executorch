@@ -12,9 +12,13 @@ reconstruct the weight as (code + offset) * scale. The BF16 dot rounds each
 reconstructed weight before multiplication.
 
 packed_int4_linear consumes post-QDQ activations. packed_8da4w_linear takes
-raw BF16 activations, quantizes each token to signed INT8 using an FP16-rounded
-scale, and rounds the reconstructed activations to BF16 for the dot.
-Eligible NAX prefill uses an INT8 × INT4 affine GEMM with a fitted token gain.
+raw BF16 activations and quantizes each token to signed INT8 with an FP16-rounded
+scale. The BF16 path rounds the reconstructed activations and weights before the
+dot. On NAX GPUs, at least 16 rows and constant group-256 weights with N divisible
+by 64 and N*K < 2**31 select an INT8 × INT4 affine GEMM. It fits one gain per
+token and applies weight scales and offsets after the integer dots. Consequently
+changing the device or the number of rows in a batch can change logits. Set the
+MLX load option enable_nax to false to use the BF16 path for every row count.
 """
 
 import torch
@@ -131,7 +135,7 @@ def _emit_kernel(
     )
 
 
-def _dispatch_bf16_linear(P, rows, n, k, emit):
+def _dispatch_bf16_linear(P, rows, n, k, emit, *, small_only):
     """Select the BF16 dot kernel for the runtime row count and static K."""
     lit = IntOrVid.from_literal
 
@@ -166,54 +170,78 @@ def _dispatch_bf16_linear(P, rows, n, k, emit):
 
     # The matrix tile consumes full 64-column blocks. Shorter group-aligned
     # tails use the SIMD kernels, which handle every multiple of 32.
-    if k % 64:
+    if small_only or k % 64:
         small()
     else:
         emit_if_else(P, emit_floordiv(P, rows, lit(16)), tiled, small)
 
 
-@REGISTRY.register(
-    target=[
-        torch.ops.mlx.packed_int4_linear.default,
-        torch.ops.mlx.packed_8da4w_linear.default,
-    ]
+_PACKED_OPS = (
+    torch.ops.mlx.packed_int4_linear.default,
+    torch.ops.mlx.packed_8da4w_linear.default,
 )
-def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
+_NAX_ARG = "ET_MLX_DEVICE_HAS_NAX"
+
+
+def _validated_weight_shapes(node: Node) -> tuple[torch.Size, torch.Size]:
+    if len(node.args) != 4 or not all(
+        isinstance(arg, Node) and isinstance(arg.meta.get("val"), Tensor)
+        for arg in node.args
+    ):
+        raise ValueError("packed INT4 linear requires four tensor arguments")
     x, codes, scale, offset = (arg.meta["val"] for arg in node.args)
     if not all(isinstance(d, int) for d in (*codes.shape, *scale.shape, *offset.shape)):
         raise ValueError("packed INT4 linear requires static weight dimensions")
     _validate(x, codes, scale, offset)
+    return codes.shape, scale.shape
+
+
+@REGISTRY.register_support_check(target=_PACKED_OPS)
+def _supported(P: MLXProgramBuilder, node: Node) -> bool:
+    # Partitioning must never repack or retain the checkpoint's weights.
+    try:
+        _validated_weight_shapes(node)
+    except ValueError:
+        return False
+    return True
+
+
+@REGISTRY.register(target=_PACKED_OPS)
+def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
+    (n, packed_k), (_, groups) = _validated_weight_shapes(node)
     raw = node.target.name() == "mlx::packed_8da4w_linear"
     slots = P.args(node)
     out = P.make_or_get_slot(node)
     leading = emit_shape(P, node.args[0], slots[0], end_dim=-1)
     rows = emit_product(P, leading)
-    n, packed_k = codes.shape
     k = 2 * packed_k
-    group = k // scale.shape[1]
+    group = k // groups
     lit = IntOrVid.from_literal
 
     # The NAX instruction accepts signed INT4 with signed INT8. Store a
-    # single recentered copy and flip the sign bit in registers for BF16 dots.
+    # recentered codes, group-major scales and an FP32 affine bias for prefill.
+    # BF16 dots reverse the sign-bit flip when unpacking.
     weight_nodes = node.args[1:]
-    signed = (
+    prepacked = (
         raw
         and group == 256
         and n % 64 == 0
+        and n * k < 2**31
         and all(
             w.op == "placeholder" and slot.id_space == IdSpace.Constant
             for w, slot in zip(weight_nodes, slots[1:])
         )
     )
-    if signed:
+    if prepacked:
         (code_key, original), (scale_key, ws), (offset_key, wo) = (
             P.get_placeholder_target_and_tensor(w) for w in weight_nodes
         )
         slots = list(slots)
         slots[1] = P.make_or_get_constant(code_key + "_signed_int4", original ^ 0x88)
         slots[2] = P.make_or_get_constant(scale_key + "_group_major", ws.T.contiguous())
-        for w in weight_nodes[:2]:
-            if len(w.users) == 1:
+        for w, key in zip(weight_nodes[:2], (code_key, scale_key)):
+            # A single FX consumer can use the same buffer for scale and offset.
+            if key != offset_key and len(w.users) == 1:
                 P.release_placeholder_tensor(w)
 
     def packed_linear():
@@ -235,9 +263,9 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
         def emit(name, source, header, grid_x, grid_y, threads, **extra):
             _emit_kernel(
                 P,
-                name,
+                name + "_prepacked" if prepacked else name,
                 source,
-                "#define SIGNED_NIBBLES 1\n" + header if signed else header,
+                "#define PREPACKED_INT4 1\n" + header if prepacked else header,
                 {
                     "x": x_slot,
                     "codes": slots[1],
@@ -250,16 +278,14 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
                 {"K": k, "N": n, "GS": group, **extra},
             )
 
-        _dispatch_bf16_linear(P, rows, n, k, emit)
+        _dispatch_bf16_linear(P, rows, n, k, emit, small_only=prepacked)
 
     def prefill():
-        # Compute the offset contribution with a small [M,G] @ [G,N]
-        # product. The integer dot's inner loop only applies the weight scale.
+        # Length-prefix the scale key so distinct pairs of buffer names never alias.
         bias = P.make_or_get_constant(
-            f"{scale_key}_{offset_key}_affine_bias",
+            f"{len(scale_key)}:{scale_key}{offset_key}_affine_bias",
             ((wo.float() + 8) * ws.float()).T.contiguous(),
         )
-        groups = k // group
         blocks = emit_ceil_div(P, rows, 64)
         padded = emit_product(P, [blocks, lit(64)])
         _, a = P.make_tmp_slot()
@@ -280,7 +306,7 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
             },
             [lit(256), padded],
             256,
-            {"K": k, "G": groups, "ET_MLX_DEVICE_HAS_NAX": False},
+            {"K": k, "G": groups, _NAX_ARG: False},
         )
         _emit_kernel(
             P,
@@ -301,11 +327,11 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
             {"out": (out, torch.bfloat16, [*leading, lit(n)])},
             [lit(128 * (n // 64)), blocks],
             128,
-            {"N": n, "K": k, "G": groups, "GS": group, "ET_MLX_DEVICE_HAS_NAX": False},
+            {"N": n, "K": k, "G": groups, "GS": group, _NAX_ARG: False},
         )
 
     def nonempty():
-        if signed:
+        if prepacked:
             emit_if_else(P, emit_floordiv(P, rows, lit(16)), prefill, packed_linear)
         else:
             packed_linear()

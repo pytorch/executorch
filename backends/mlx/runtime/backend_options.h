@@ -19,6 +19,10 @@ namespace mlx {
 // Backend id under which the MLX backend registers (see MLXBackend.cpp).
 inline constexpr char kMLXBackendId[] = "MLXBackend";
 
+// Per-model bool, enabled by default. Set false for BF16 packed-linear
+// arithmetic on every device and at every batch size.
+inline constexpr char kEnableNaxKey[] = "enable_nax";
+
 // Per-model runtime-spec key. Value N means: call mlx::core::clear_cache()
 // every N execute() calls to release MLX's cached buffer pool; 0/unset
 // disables.
