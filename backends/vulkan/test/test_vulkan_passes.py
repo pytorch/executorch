@@ -846,6 +846,177 @@ class TestVulkanPasses(unittest.TestCase):
         self.assertEqual(fused_node.args[2], embed_dim)
         self.assertEqual(tuple(fused_node.args[1].meta["val"].shape), (vocab_size,))
 
+    def test_fuse_quantized_embedding_keeps_output_dtype(self):
+        import executorch.backends.vulkan.custom_ops_lib  # noqa: F401
+
+        vocab_size = 64
+        embed_dim = 128
+
+        class QuantizedEmbedding(torch.nn.Module):
+            def __init__(self, model_dtype, scales_dtype):
+                super().__init__()
+                self.model_dtype = model_dtype
+                self.register_buffer(
+                    "weight",
+                    torch.randint(
+                        0, 256, (vocab_size, embed_dim // 2), dtype=torch.uint8
+                    ),
+                )
+                self.register_buffer(
+                    "scales", (torch.rand(vocab_size) * 0.1 + 0.01).to(scales_dtype)
+                )
+
+            def forward(self, indices):
+                return torch.ops.quantized_decomposed.embedding_4bit.dtype(
+                    self.weight,
+                    self.scales,
+                    None,
+                    -8,
+                    7,
+                    indices,
+                    dtype=self.model_dtype,
+                )
+
+        sample_inputs = (torch.tensor([[0, 1, 2]], dtype=torch.long),)
+        dtypes = (torch.float16, torch.float32)
+        for model_dtype, scales_dtype in product(dtypes, dtypes):
+            with self.subTest(model_dtype=model_dtype, scales_dtype=scales_dtype):
+                torch.manual_seed(0)
+                program = torch.export.export(
+                    QuantizedEmbedding(model_dtype, scales_dtype),
+                    sample_inputs,
+                    strict=True,
+                )
+                edge_program = to_edge(
+                    program,
+                    compile_config=EdgeCompileConfig(_check_ir_validity=False),
+                )
+                ep = edge_program._edge_programs["forward"]
+                ref = ep.module()(*sample_inputs)
+                fuse_pass = FusePatternsPass()
+                fuse_pass._exported_program = ep
+
+                fuse_pass.call(ep.graph_module)
+
+                gm = ep.graph_module
+                self.assertEqual(op_node_count(gm, "embedding_q4gsw.default"), 1)
+                # The fused op outputs the scales' dtype; only a mismatch with
+                # the model dtype needs a cast back.
+                self.assertEqual(
+                    op_node_count(gm, "_to_dim_order_copy.default"),
+                    int(model_dtype != scales_dtype),
+                )
+                out = ep.module()(*sample_inputs)
+                self.assertEqual(out.dtype, model_dtype)
+                self.assertTrue(
+                    torch.allclose(out.float(), ref.float(), atol=1e-3, rtol=1e-3)
+                )
+
+    def test_fuse_q4gsw_linear_stores_bias_in_output_dtype(self):
+        """The shaders read the bias in the output dtype, and the runtime
+        prepacks it as stored. An fp32 bias that an fp16 model casts in forward
+        is traced back to its fp32 placeholder, so the pass must store it as
+        fp16.
+        """
+        import executorch.backends.vulkan.custom_ops_lib  # noqa: F401
+        from executorch.backends.vulkan.patterns.quantized_linear import (
+            get_param_tensor,
+        )
+        from torchao.quantization.granularity import PerGroup
+        from torchao.quantization.quant_api import IntxWeightOnlyConfig, quantize_
+        from torchao.utils import unwrap_tensor_subclass
+
+        class Fp32BiasLinear(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(64, 32)
+
+            def forward(self, x):
+                return torch.nn.functional.linear(
+                    x, self.linear.weight, self.linear.bias.to(x.dtype)
+                )
+
+        torch.manual_seed(0)
+        model = Fp32BiasLinear().eval().half()
+        quantize_(
+            model,
+            IntxWeightOnlyConfig(weight_dtype=torch.int4, granularity=PerGroup(32)),
+        )
+        model.linear.bias = torch.nn.Parameter(model.linear.bias.float())
+        unwrap_tensor_subclass(model)
+
+        sample_inputs = (torch.randn(6, 64, dtype=torch.float16),)
+        eager_ref = model(*sample_inputs)
+
+        program = torch.export.export(model, sample_inputs, strict=True)
+        edge_program = to_edge(
+            program,
+            compile_config=EdgeCompileConfig(_check_ir_validity=False),
+        )
+        ep = edge_program._edge_programs["forward"]
+        fuse_pass = FusePatternsPass()
+        fuse_pass._exported_program = ep
+        fuse_pass.call(ep.graph_module)
+
+        linear_nodes = [
+            n
+            for n in ep.graph_module.graph.nodes
+            if get_target_canonical_name(n) == "linear_q4gsw.default"
+        ]
+        self.assertEqual(len(linear_nodes), 1)
+        bias_node = linear_nodes[0].args[4]
+        self.assertEqual(get_param_tensor(ep, bias_node).dtype, torch.float16)
+        self.assertEqual(bias_node.meta["val"].dtype, torch.float16)
+
+        fused_out = ep.module()(*sample_inputs)
+        self.assertEqual(fused_out.dtype, torch.float16)
+        self.assertTrue(
+            torch.allclose(fused_out.float(), eager_ref.float(), atol=1e-2, rtol=1e-2)
+        )
+
+    def test_quantized_linear_ops_keep_fp16_activation_dtype(self):
+        import executorch.backends.vulkan.custom_ops_lib  # noqa: F401
+
+        torch.manual_seed(0)
+        out_channels, in_channels, group_size = 8, 64, 32
+        packed = torch.randint(
+            0, 256, (out_channels, in_channels // 2), dtype=torch.uint8
+        )
+        q4_scales = torch.rand(in_channels // group_size, out_channels) * 0.1 + 0.01
+        q8_weights = torch.randint(
+            -127, 128, (out_channels, in_channels), dtype=torch.int8
+        )
+        q8_scales = torch.rand(out_channels) * 0.01 + 0.001
+        bias = torch.randn(out_channels)
+        x = torch.randn(3, in_channels)
+        zero = torch.zeros(1)
+
+        def calls(x, scales_dtype):
+            q4 = q4_scales.to(scales_dtype)
+            q8 = q8_scales.to(scales_dtype)
+            b = bias.to(scales_dtype)
+            return {
+                "linear_q4gsw": lambda: torch.ops.et_vk.linear_q4gsw(
+                    x, packed, q4, group_size, b
+                ),
+                "linear_dq8ca_q4gsw": lambda: torch.ops.et_vk.linear_dq8ca_q4gsw(
+                    x, zero, zero, packed, zero, q4, group_size, b
+                ),
+                "linear_q8ta_q8csw": lambda: torch.ops.et_vk.linear_q8ta_q8csw(
+                    x, 1.0, 0, q8_weights, zero, q8, b
+                ),
+            }
+
+        refs = {name: call() for name, call in calls(x, torch.float32).items()}
+        for scales_dtype in (torch.float16, torch.float32):
+            for name, call in calls(x.half(), scales_dtype).items():
+                with self.subTest(op=name, scales_dtype=scales_dtype):
+                    out = call()
+                    self.assertEqual(out.dtype, torch.float16)
+                    self.assertTrue(
+                        torch.allclose(out.float(), refs[name], atol=1e-2, rtol=1e-2)
+                    )
+
     def test_conv1d_as_conv2d_rewrites_eligible_conv(self):
         # Output equality cannot show this: an unrewritten conv1d computes the
         # same numbers. What distinguishes the two is the rank the convolution
