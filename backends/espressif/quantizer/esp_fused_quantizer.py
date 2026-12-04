@@ -18,7 +18,6 @@ from executorch.frontends.fused_quant.quantizer.quantizer import (
     FusedQuantQuantizer,
     get_core_aten_quantizers,
     OpQuantizer,
-    QuantizerBase,
 )
 from torchao.quantization.pt2e.quantizer import (
     DerivedQuantizationSpec,
@@ -189,46 +188,35 @@ def _output_qspec(node):
     return qspec
 
 
-class _SharedReadsQuantizer(QuantizerBase):
+def _share_read_qparams(
+    model: torch.fx.GraphModule, existing_annotations: set[torch.fx.Node]
+) -> None:
     """Read compatible producer grids through unannotated data movement."""
-
-    def annotate(self, model: torch.fx.GraphModule) -> torch.fx.GraphModule:
-        for node in model.graph.nodes:
-            annotation = node.meta.get(Q_ANNOTATION_KEY)
-            if annotation is None:
+    for node in model.graph.nodes:
+        annotation = node.meta.get(Q_ANNOTATION_KEY)
+        if annotation is None or node in existing_annotations:
+            continue
+        for arg, qspec in annotation.input_qspec_map.items():
+            if (
+                not isinstance(qspec, QuantizationSpec)
+                or qspec.is_dynamic
+                or qspec.ch_axis is not None
+            ):
                 continue
-            for arg, qspec in annotation.input_qspec_map.items():
-                if (
-                    not isinstance(qspec, QuantizationSpec)
-                    or qspec.is_dynamic
-                    or qspec.ch_axis is not None
-                ):
-                    continue
-                source = _moved_from(arg)
-                output = _output_qspec(source)
-                if not isinstance(
-                    output, (QuantizationSpec, FixedQParamsQuantizationSpec)
-                ):
-                    continue
-                if source is arg and not isinstance(
-                    output, FixedQParamsQuantizationSpec
-                ):
-                    continue
-                if (
-                    not output.is_dynamic
-                    and qspec.dtype == output.dtype
-                    and qspec.qscheme == output.qscheme
-                    and qspec.quant_min == output.quant_min
-                    and qspec.quant_max == output.quant_max
-                ):
-                    annotation.input_qspec_map[arg] = SharedQuantizationSpec(source)
-        return model
-
-    def fuse(self, exported_program: torch.export.ExportedProgram) -> bool:
-        return False
-
-    def preserved_ops(self):
-        return ()
+            source = _moved_from(arg)
+            output = _output_qspec(source)
+            if not isinstance(output, (QuantizationSpec, FixedQParamsQuantizationSpec)):
+                continue
+            if source is arg and not isinstance(output, FixedQParamsQuantizationSpec):
+                continue
+            if (
+                not output.is_dynamic
+                and qspec.dtype == output.dtype
+                and qspec.qscheme == output.qscheme
+                and qspec.quant_min == output.quant_min
+                and qspec.quant_max == output.quant_max
+            ):
+                annotation.input_qspec_map[arg] = SharedQuantizationSpec(source)
 
 
 class _EspFusedQuantizer(FusedQuantQuantizer):
@@ -295,11 +283,13 @@ class _EspFusedQuantizer(FusedQuantQuantizer):
                     ),
                 ),
                 *get_core_aten_quantizers(config, weighted_config),
-                _SharedReadsQuantizer(),
             ]
         )
 
     def annotate(self, model: torch.fx.GraphModule) -> torch.fx.GraphModule:
+        existing_annotations = {
+            node for node in model.graph.nodes if Q_ANNOTATION_KEY in node.meta
+        }
         groups = []
         for activation in model.graph.nodes:
             if activation.target not in (
@@ -344,6 +334,7 @@ class _EspFusedQuantizer(FusedQuantQuantizer):
                 # Observe the pattern's output, without rounding its internal edge.
                 producer_annotation.output_qspec = None
                 activation_annotation.input_qspec_map[producer] = None
+        _share_read_qparams(model, existing_annotations)
         return model
 
 
