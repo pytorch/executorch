@@ -226,8 +226,8 @@ knowing the model's source code. Program loaders do not parse it.
 | `blk.N.inp` | `hidden_states[N]`: the input of decoder layer N | `[batch, seq, hidden]`, every row |
 | `result_output` | `logits` | `[batch, rows, vocab]`, rows per `metadata.json` `get_logits_to_keep_mode` |
 
-`write_ptn` stores the member last, and `exir.native.read_annotations` reads it
-back. In C++,
+`NativeProgramManager.save(path, annotations=...)` writes the member with a new
+package, and `exir.native.read_annotations` reads it back. In C++,
 `Annotations` in `runtime/Annotations.h` reads one namespace at the version a
 feature supports and resolves a name in a method to the data key a weight is
 bound to or a value id, throwing when it cannot. `Package::annotations_size()`
@@ -247,6 +247,12 @@ drafter for Muse Glimmer taps `blk.2.inp`, `blk.14.inp`, `blk.26.inp`,
 - `llm` 0.x is pre-release: readers accept only the exact versions they
   implement, and any 0.x revision may change names. From 1.0, minor versions
   only add names.
+- `export_hf_llm` finds names in the program each method was lowered from,
+  matching nodes to modules by the `nn_module_stack` each node keeps, and leaves
+  out a name that a node without one could change. It writes a name only when
+  the program determines it uniquely and logs those it leaves out. Its tests
+  check each activation name against transformers' values on every row and each
+  weight name against the tensor transformers' module holds.
 - There is no staleness check: a tool that rewrites `program.ptg` or
   `aliases.json` must regenerate or drop `annotations.json`.
 
