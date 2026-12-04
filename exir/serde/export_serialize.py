@@ -53,11 +53,8 @@ from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 from torch.fx.experimental import symbolic_shapes
 from torch.utils import _pytree as pytree
 from torch.utils._pytree import treespec_dumps, treespec_loads
-from torch.utils._sympy import functions as sympy_functions
 from torch.utils._sympy.numbers import int_oo
-from torch.utils._sympy.symbol import prefix_str, SymT
 from torch.utils._sympy.value_ranges import ValueRanges
-from torch.utils._traceback import CapturedTraceback
 
 import executorch.exir as exir
 
@@ -100,8 +97,6 @@ from .schema import (  # type: ignore[attr-defined]
     SymBoolArgument,
     SymExpr,
     SymExprHint,
-    SymFloat,
-    SymFloatArgument,
     SymInt,
     SymIntArgument,
     TensorArgument,
@@ -136,14 +131,7 @@ def _reverse_map(d: Dict[Any, Enum]):
 
 
 MetaType = Union[
-    FakeTensor,
-    int,
-    torch.SymInt,
-    float,
-    torch.SymFloat,
-    bool,
-    torch.SymBool,
-    ep.CustomObjArgument,
+    FakeTensor, int, torch.SymInt, bool, torch.SymBool, ep.CustomObjArgument
 ]
 
 
@@ -197,43 +185,30 @@ _TORCH_TO_SERIALIZE_MEMORY_FORMAT = {
 _SERIALIZE_TO_TORCH_MEMORY_FORMAT = _reverse_map(_TORCH_TO_SERIALIZE_MEMORY_FORMAT)  # type: ignore[arg-type]
 
 
-_SYM_OPS = {
-    math.floor,
-    operator.eq,
-    operator.ne,
-    operator.le,
-    operator.ge,
-    operator.lt,
-    operator.gt,
-    operator.neg,
+_SYM_INT_OPS = {
     operator.mul,
     operator.add,
     operator.sub,
     operator.floordiv,
-    operator.truediv,
     operator.mod,
     torch.sym_int,
     torch.sym_float,
     torch.sym_ite,
     torch.sym_max,
     torch.sym_min,
-    torch.sym_not,
     torch.sym_sqrt,
 }
 
 
-_SYMPY_FUNCTIONS: Dict[str, Any] = {
-    name: obj
-    for name, obj in vars(sympy_functions).items()
-    if isinstance(obj, type)
-    and issubclass(obj, sympy.Function)
-    and obj is not sympy.Function
-    and not name.startswith("_")
+_SYM_BOOL_OPS = {
+    operator.eq,
+    operator.ne,
+    operator.le,
+    operator.ge,
+    operator.lt,
+    operator.gt,
+    torch.sym_not,
 }
-for _sympy_op_name in ("Max", "Min"):
-    if hasattr(sympy_functions, _sympy_op_name):
-        _SYMPY_FUNCTIONS[_sympy_op_name] = getattr(sympy_functions, _sympy_op_name)
-_SYMPY_FUNCTIONS["int_oo"] = int_oo
 
 
 _KNOWN_FUNCTIONS = {
@@ -263,21 +238,6 @@ def deserialize_device(d: Device) -> torch.device:
     return torch.device(type=d.type, index=d.index)
 
 
-def _print_sympy(
-    s: Union[torch.SymInt, torch.SymBool, torch.SymFloat, sympy.Expr],
-) -> str:
-    if isinstance(s, (torch.SymInt, torch.SymBool, torch.SymFloat)):
-        s = s.node.expr
-    return sympy.srepr(s)
-
-
-def _is_bare_symbol_expr(expr_str: str) -> bool:
-    return isinstance(
-        sympy.sympify(expr_str, locals=_SYMPY_FUNCTIONS),
-        sympy.Symbol,
-    )
-
-
 def serialize_sym_int(s: Union[int, torch.SymInt]) -> SymInt:
     if isinstance(s, (torch.SymInt, int)):
         if symbolic_shapes.is_concrete_int(s):
@@ -285,38 +245,14 @@ def serialize_sym_int(s: Union[int, torch.SymInt]) -> SymInt:
         else:
             assert isinstance(s, torch.SymInt)
             if s.node.hint is None:
-                return SymInt.create(as_expr=SymExpr(_print_sympy(s)))
+                return SymInt.create(as_expr=SymExpr(str(s)))
             else:
                 return SymInt.create(
-                    as_expr=SymExpr(
-                        _print_sympy(s),
-                        hint=SymExprHint.create(as_int=s.node.hint),
-                    )
+                    as_expr=SymExpr(str(s), hint=SymExprHint.create(as_int=s.node.hint))
                 )
     else:
         raise SerializeError(
             f"SymInt should be either symbol or int, got `{s}` of type `{type(s)}`"
-        )
-
-
-def serialize_sym_float(s: Union[float, torch.SymFloat]) -> SymFloat:
-    if isinstance(s, (torch.SymFloat, float)):
-        if symbolic_shapes.is_concrete_float(s):
-            return SymFloat.create(as_float=float(s))
-        else:
-            assert isinstance(s, torch.SymFloat)
-            if s.node.hint is None:
-                return SymFloat.create(as_expr=SymExpr(_print_sympy(s)))
-            else:
-                return SymFloat.create(
-                    as_expr=SymExpr(
-                        _print_sympy(s),
-                        hint=SymExprHint.create(as_float=float(s.node.hint)),
-                    )
-                )
-    else:
-        raise SerializeError(
-            f"SymFloat should be either symbol or float, got `{s}` of type `{type(s)}`"
         )
 
 
@@ -325,8 +261,7 @@ def serialize_sym_bool(s: Union[bool, torch.SymBool]) -> SymBool:
         if symbolic_shapes.is_concrete_bool(s):
             return SymBool.create(as_bool=bool(s))
         else:
-            assert isinstance(s, torch.SymBool)
-            return SymBool.create(as_expr=SymExpr(expr_str=_print_sympy(s)))
+            return SymBool.create(as_expr=SymExpr(expr_str=str(s)))
     else:
         raise SerializeError(
             f"SymBool should be either symbol or bool, got `{s}` of type `{type(s)}`"
@@ -464,14 +399,6 @@ def _int_to_sympy_int(val) -> sympy.Expr:
     return sympy.Integer(val)
 
 
-def _normalize_range_for_symbol(
-    sym: sympy.Symbol, vr: symbolic_shapes.ValueRanges
-) -> symbolic_shapes.ValueRanges:
-    if sym.is_integer is not True and vr == ValueRanges.unknown_int():
-        return ValueRanges.unknown()
-    return vr
-
-
 def serialize_range_constraints(
     range_constraints: Dict[sympy.Symbol, ValueRanges]
 ) -> Dict[str, RangeConstraint]:
@@ -514,7 +441,6 @@ class GraphState:
     nodes: List[Node] = field(default_factory=list)
     tensor_values: Dict[str, TensorMeta] = field(default_factory=dict)
     sym_int_values: Dict[str, SymInt] = field(default_factory=dict)
-    sym_float_values: Dict[str, SymFloat] = field(default_factory=dict)
     sym_bool_values: Dict[str, SymBool] = field(default_factory=dict)
     is_single_tensor_return: bool = False
     custom_obj_values: Dict[str, CustomObjArgument] = field(default_factory=dict)
@@ -562,13 +488,6 @@ class GraphModuleSerializer:
             self.graph_state.sym_int_values[node.name] = serialize_sym_int(
                 node.meta["val"]
             )
-        elif isinstance(node.meta["val"], torch.SymFloat):
-            graph_input = Argument.create(
-                as_sym_float=SymFloatArgument.create(as_name=node.name)
-            )
-            self.graph_state.sym_float_values[node.name] = serialize_sym_float(
-                node.meta["val"]
-            )
         elif isinstance(node.meta["val"], (int, bool, str, float, type(None))):
             graph_input = self.serialize_input(node.meta["val"])
         elif isinstance(node.meta["val"], ep.CustomObjArgument):
@@ -613,14 +532,32 @@ class GraphModuleSerializer:
         if node.target is operator.getitem:
             return
 
-        if node.target in _SYM_OPS:
+        if node.target in _SYM_INT_OPS:
             assert len(node.kwargs) == 0
             meta_val = node.meta["val"]
             ex_node = Node(
                 name=node.name,
                 target=self.serialize_operator(node.target),
                 inputs=self.serialize_sym_op_inputs(node.target, node.args),
-                outputs=[self.serialize_output(node.name, meta_val)],
+                outputs=[
+                    Argument.create(
+                        as_sym_int=self.serialize_sym_int_output(node.name, meta_val)
+                    )
+                ],
+                metadata=self.serialize_metadata(node),
+            )
+        elif node.target in _SYM_BOOL_OPS:
+            assert len(node.kwargs) == 0
+            meta_val = node.meta["val"]
+            ex_node = Node(
+                name=node.name,
+                target=self.serialize_operator(node.target),
+                inputs=self.serialize_sym_op_inputs(node.target, node.args),
+                outputs=[
+                    Argument.create(
+                        as_sym_bool=self.serialize_sym_bool_output(node.name, meta_val)
+                    )
+                ],
                 metadata=self.serialize_metadata(node),
             )
         elif isinstance(node.target, torch._ops.OpOverload):
@@ -774,12 +711,6 @@ class GraphModuleSerializer:
             and arg.name in self.graph_state.sym_int_values
         )
 
-    def is_sym_float_arg(self, arg) -> bool:
-        return isinstance(arg, float) or (
-            isinstance(arg, torch.fx.Node)
-            and arg.name in self.graph_state.sym_float_values
-        )
-
     def is_sym_bool_arg(self, arg) -> bool:
         return isinstance(arg, bool) or (
             isinstance(arg, torch.fx.Node)
@@ -819,10 +750,6 @@ class GraphModuleSerializer:
                 return Argument.create(
                     as_sym_int=SymIntArgument.create(as_name=arg.name)
                 )
-            elif self.is_sym_float_arg(arg):
-                return Argument.create(
-                    as_sym_float=SymFloatArgument.create(as_name=arg.name)
-                )
             elif self.is_sym_bool_arg(arg):
                 return Argument.create(
                     as_sym_bool=SymBoolArgument.create(as_name=arg.name)
@@ -849,10 +776,6 @@ class GraphModuleSerializer:
             # For regular FX graph, SymInt arg should be a fx.Node with
             # self.is_sym_int_arg(arg) being true
             return Argument.create(as_sym_int=SymIntArgument.create(as_name=str(arg)))
-        elif isinstance(arg, torch.SymFloat):
-            return Argument.create(
-                as_sym_float=SymFloatArgument.create(as_name=str(arg))
-            )
         elif isinstance(arg, bool):
             return Argument.create(as_bool=arg)
         elif isinstance(arg, str):
@@ -914,10 +837,6 @@ class GraphModuleSerializer:
                 return Argument.create(
                     as_sym_ints=[SymIntArgument.create(as_name=str(a)) for a in arg]
                 )
-            elif all(isinstance(a, torch.SymFloat) for a in arg):
-                return Argument.create(
-                    as_sym_floats=[SymFloatArgument.create(as_name=str(a)) for a in arg]
-                )
             elif all(self.is_sym_int_arg(a) for a in arg):
                 # list of sym_ints
                 values = []
@@ -927,15 +846,6 @@ class GraphModuleSerializer:
                     elif isinstance(a, int):
                         values.append(SymIntArgument.create(as_int=a))
                 return Argument.create(as_sym_ints=values)
-            elif all(self.is_sym_float_arg(a) for a in arg):
-                # list of sym_floats
-                values = []
-                for a in arg:
-                    if isinstance(a, torch.fx.Node):
-                        values.append(SymFloatArgument.create(as_name=a.name))
-                    elif isinstance(a, float):
-                        values.append(SymFloatArgument.create(as_float=a))
-                return Argument.create(as_sym_floats=values)
             elif all(self.is_sym_bool_arg(a) for a in arg):
                 # list of sym_bools
                 values = []
@@ -1040,12 +950,7 @@ class GraphModuleSerializer:
         self.graph_state.sym_int_values[name] = serialize_sym_int(meta_val)
         return SymIntArgument.create(as_name=name)
 
-    def serialize_sym_float_output(self, name, meta_val) -> SymFloatArgument:
-        assert name not in self.graph_state.sym_float_values
-        self.graph_state.sym_float_values[name] = serialize_sym_float(meta_val)
-        return SymFloatArgument.create(as_name=name)
-
-    def serialize_sym_bool_output(self, name, meta_val) -> SymBoolArgument:
+    def serialize_sym_bool_output(self, name, meta_val) -> SymIntArgument:
         assert name not in self.graph_state.sym_bool_values
         self.graph_state.sym_bool_values[name] = serialize_sym_bool(meta_val)
         return SymBoolArgument.create(as_name=name)
@@ -1193,8 +1098,6 @@ class GraphModuleSerializer:
             return Argument.create(as_tensor=TensorArgument(name=x.name))
         elif isinstance(x, ep.SymIntArgument):
             return Argument.create(as_sym_int=SymIntArgument.create(as_name=x.name))
-        elif isinstance(x, ep.SymFloatArgument):
-            return Argument.create(as_sym_float=SymFloatArgument.create(as_name=x.name))
         elif isinstance(x, ep.ConstantArgument):
             return self.serialize_input(x.value)
         elif isinstance(x, ep.CustomObjArgument):
@@ -1327,9 +1230,7 @@ class GraphModuleSerializer:
 
                     args.append(self.serialize_tensor_output(sub_user_node.name, m))
                 output_arguments.append(Argument.create(as_tensors=args))
-            elif isinstance(
-                meta, (int, torch.SymInt, float, torch.SymFloat, bool, torch.SymBool)
-            ):
+            elif isinstance(meta, (int, SymInt)):
                 user_node = _output_node_at_index(node, idx)
                 name = (
                     user_node.name
@@ -1415,20 +1316,15 @@ class GraphModuleSerializer:
             return Argument.create(
                 as_tensor=self.serialize_tensor_output(name, meta_val)
             )
-        elif isinstance(meta_val, (bool, torch.SymBool)):
-            # e.g "-> SymBool"
-            return Argument.create(
-                as_sym_bool=self.serialize_sym_bool_output(name, meta_val)
-            )
         elif isinstance(meta_val, (int, torch.SymInt)):
             # e.g "-> SymInt"
             return Argument.create(
                 as_sym_int=self.serialize_sym_int_output(name, meta_val)
             )
-        elif isinstance(meta_val, (float, torch.SymFloat)):
-            # e.g "-> SymFloat"
+        elif isinstance(meta_val, torch.SymBool):
+            # e.g "-> SymBool"
             return Argument.create(
-                as_sym_float=self.serialize_sym_float_output(name, meta_val)
+                as_sym_bool=self.serialize_sym_bool_output(name, meta_val)
             )
 
         # list outputs should've been handled earlier
@@ -1476,7 +1372,6 @@ class GraphModuleSerializer:
             sym_int_values=self.graph_state.sym_int_values,
             sym_bool_values=self.graph_state.sym_bool_values,
             custom_obj_values=self.graph_state.custom_obj_values,
-            sym_float_values=self.graph_state.sym_float_values,
             outputs=self.graph_state.outputs,
             is_single_tensor_return=self.graph_state.is_single_tensor_return,
         )
@@ -1601,9 +1496,6 @@ class GraphModuleDeserializer:
         elif serialized_target.startswith("torch"):
             module = torch  # type: ignore[misc]
             serialized_target_names = serialized_target.split(".")[1:]
-        elif serialized_target.startswith("math."):
-            module = math  # type: ignore[misc]
-            serialized_target_names = serialized_target.split(".")[1:]
         else:  # TODO(zhxchen17) Don't catch all here.
             return serialized_target
 
@@ -1615,81 +1507,6 @@ class GraphModuleDeserializer:
                 target = getattr(target, name)
         return target
 
-    def _advance_unbacked_counter_for_name(self, name: str) -> None:
-        unbacked_float_prefix = prefix_str[SymT.UNBACKED_FLOAT]
-        unbacked_int_prefix = prefix_str[SymT.UNBACKED_INT]
-        if name.startswith(unbacked_float_prefix):
-            suffix = name[len(unbacked_float_prefix) :]
-            if suffix.isdigit():
-                self.shape_env.unbacked_symfloat_counter = max(
-                    self.shape_env.unbacked_symfloat_counter, int(suffix) + 1
-                )
-        elif name.startswith(unbacked_int_prefix):
-            suffix = name[len(unbacked_int_prefix) :]
-            if suffix.isdigit():
-                self.shape_env.unbacked_symint_counter = max(
-                    self.shape_env.unbacked_symint_counter, int(suffix) + 1
-                )
-
-    def _parse_sym_expr(
-        self,
-        expr_str: str,
-        *,
-        default_symbol_assumptions: Optional[Dict[str, bool]] = None,
-        bare_only: bool = False,
-    ) -> sympy.Expr:
-        expr = sympy.sympify(
-            expr_str,
-            locals={**self.symbol_name_to_symbol, **_SYMPY_FUNCTIONS},
-        )
-        if isinstance(expr, bool):
-            expr = sympy.S(expr)
-        apply_defaults = bool(default_symbol_assumptions) and (
-            not bare_only or isinstance(expr, sympy.Symbol)
-        )
-        replacements: Dict[sympy.Symbol, sympy.Symbol] = {}
-        for sym in expr.free_symbols:
-            if not isinstance(sym, sympy.Symbol):
-                continue
-            cached = self.symbol_name_to_symbol.get(sym.name)
-            if isinstance(cached, sympy.Symbol):
-                if sym != cached:
-                    replacements[sym] = cached
-            else:
-                canonical = sym
-                if (
-                    apply_defaults
-                    and default_symbol_assumptions is not None
-                    and set(sym.assumptions0.keys()) <= {"commutative"}
-                ):
-                    canonical = sympy.Symbol(sym.name, **default_symbol_assumptions)  # type: ignore[arg-type]
-                    replacements[sym] = canonical
-                self.symbol_name_to_symbol[canonical.name] = canonical
-                self._advance_unbacked_counter_for_name(canonical.name)
-                self.shape_env.var_to_stack[canonical] = CapturedTraceback.extract(
-                    skip=1
-                )
-                if vr := self.symbol_name_to_range.get(canonical.name):
-                    vr = _normalize_range_for_symbol(canonical, vr)
-                    self.shape_env.constrain_symbol_range(
-                        canonical,
-                        compiler_min=vr.lower,  # type: ignore[arg-type]
-                        compiler_max=vr.upper,  # type: ignore[arg-type]
-                    )
-        if replacements:
-            expr = expr.xreplace(replacements)
-        if not isinstance(expr, sympy.Symbol):
-            for sub in sympy.preorder_traversal(expr):
-                if (
-                    isinstance(sub, sympy.Expr)
-                    and not isinstance(sub, sympy.Symbol)
-                    and sub.free_symbols
-                ):
-                    sub_str = str(sub)
-                    if not sub_str.isidentifier():
-                        self.symbol_name_to_symbol.setdefault(sub_str, sub)  # type: ignore[arg-type]
-        return expr
-
     def deserialize_sym_int(self, s: SymInt) -> Union[int, torch.SymInt]:
         val = s.value
         if s.type == "as_expr":
@@ -1699,22 +1516,52 @@ class GraphModuleDeserializer:
                 assert val.hint.type == "as_int"
                 hint = val.hint.value
 
-            # Legacy str()-formatted SymInt expressions do not serialize
-            # assumptions, so default assumptionless symbols to integer=True;
-            # srepr strings preserve their original assumptions.
-            default_assumptions = (
-                {"integer": True} if "Symbol(" not in val.expr_str else None
-            )
-            sym = self._parse_sym_expr(
-                val.expr_str,
-                default_symbol_assumptions=default_assumptions,
-            )
-            if (
-                isinstance(sym, sympy.Symbol)
-                and hint is not None
-                and sym not in self.shape_env.var_to_val
-            ):
-                self.shape_env.add_var_to_val(sym, hint)
+            if val.expr_str in self.symbol_name_to_symbol:
+                sym = self.symbol_name_to_symbol[val.expr_str]
+                if (
+                    isinstance(sym, sympy.Symbol)
+                    and sym not in self.shape_env.var_to_val
+                ):
+                    if hint is not None:
+                        self.shape_env.add_var_to_val(sym, hint)
+            else:
+                sym = sympy.sympify(val.expr_str, locals=self.symbol_name_to_symbol)
+                # NOTE(avik): Assumptions on symbols are not explicitly serialized.
+                # This seems dangerous: it might cause unknown differences in shape env behavior
+                # on deserialization? Probably deserves a follow-up.
+
+                # Here we force symbols corresponding to SymInts to be at least integers.
+                # Otherwise some expressions that the shape env would otherwise evaluate to False,
+                # e.g., 2*s = 9, can have rational solutions, e.g., 9/2.
+                sym = sym.subs(
+                    {s: sympy.Symbol(s.name, integer=True) for s in sym.free_symbols}
+                )
+                if isinstance(sym, sympy.Symbol):
+                    self.symbol_name_to_symbol[val.expr_str] = sym
+                    if hint is not None:
+                        self.shape_env.add_var_to_val(sym, hint)
+
+                    if vr := self.symbol_name_to_range.get(val.expr_str):
+                        self.shape_env.constrain_symbol_range(
+                            sym,
+                            compiler_min=vr.lower,  # type: ignore[arg-type]
+                            compiler_max=vr.upper,  # type: ignore[arg-type]
+                        )
+                else:
+                    # Placeholders, in particular, can have shapes as symbolic expressions.
+                    # We need to populate the shape env with the range constraints of their
+                    # free symbols, otherwise evaluating such expressions will error.
+                    self.symbol_name_to_symbol[val.expr_str] = sym
+                    free_symbols = sym.free_symbols
+                    for s in free_symbols:
+                        if s.name not in self.symbol_name_to_symbol:
+                            self.symbol_name_to_symbol[s.name] = s
+                        if vr := self.symbol_name_to_range.get(s.name):
+                            self.shape_env.constrain_symbol_range(
+                                s,
+                                compiler_min=vr.lower,  # type: ignore[arg-type]
+                                compiler_max=vr.upper,  # type: ignore[arg-type]
+                            )
 
             return self.shape_env.create_symintnode(sym, hint=hint)
         elif s.type == "as_int":
@@ -1725,51 +1572,10 @@ class GraphModuleDeserializer:
                 f"SymInt has invalid field type {s.type} with value {s.value}"
             )
 
-    def deserialize_sym_float(self, s: SymFloat) -> Union[float, torch.SymFloat]:
-        val = s.value
-        if s.type == "as_expr":
-            if val.hint is None:
-                hint = None
-            else:
-                assert val.hint.type == "as_float"
-                hint = float(val.hint.value)
-
-            # Legacy str()-formatted bare float symbols (e.g. "f0") lack
-            # assumptions; srepr strings already carry exact assumptions
-            # (e.g. "Symbol('zf0', real=True)" or unbacked "Symbol('zuf0')").
-            default_assumptions = (
-                {"real": True} if val.expr_str.isidentifier() else None
-            )
-            sym = self._parse_sym_expr(
-                val.expr_str,
-                default_symbol_assumptions=default_assumptions,
-                bare_only=True,
-            )
-            if (
-                isinstance(sym, sympy.Symbol)
-                and sym.name not in self.symbol_name_to_range
-            ):
-                self.shape_env.constrain_symbol_range(
-                    sym,
-                    compiler_min=-sympy.oo,  # type: ignore[arg-type]
-                    compiler_max=sympy.oo,  # type: ignore[arg-type]
-                )
-            # ShapeEnv.add_var_to_val coerces to sympy.Integer (truncating
-            # floats and failing on inf/nan); create_symfloatnode preserves
-            # the float hint directly on the SymNode.
-            return self.shape_env.create_symfloatnode(sym, hint=hint)
-        elif s.type == "as_float":
-            assert isinstance(val, (float, int)) and not isinstance(val, bool)
-            return float(val)
-        else:
-            raise SerializeError(
-                f"SymFloat has invalid field type {s.type} with value {s.value}"
-            )
-
     def deserialize_sym_bool(self, s: SymBool) -> Union[bool, torch.SymBool]:
         val = s.value
         if s.type == "as_expr":
-            expr = self._parse_sym_expr(val.expr_str)
+            expr = sympy.sympify(val.expr_str, locals=self.symbol_name_to_symbol)
             return self.shape_env.create_symboolnode(expr)
         elif s.type == "as_bool":
             assert isinstance(val, bool)
@@ -1802,40 +1608,21 @@ class GraphModuleDeserializer:
             class_fqn=script_obj_meta.class_fqn,
         )
 
-    def deserialize_graph_output(
-        self, output
-    ) -> Optional[Union[torch.fx.Node, int, float]]:
+    def deserialize_graph_output(self, output) -> Optional[Union[torch.fx.Node, int]]:
         if output.type == "as_tensor":
             return self.serialized_name_to_node[output.as_tensor.name]
         elif output.type == "as_sym_int":
             return self.serialized_name_to_node[output.as_sym_int.as_name]
-        elif output.type == "as_sym_float":
-            return self.serialized_name_to_node[output.as_sym_float.as_name]
         elif output.type == "as_sym_bool":
             return self.serialized_name_to_node[output.as_sym_bool.as_name]
         elif output.type == "as_int":
             return output.as_int
-        elif output.type == "as_float":
-            return output.as_float
         elif output.type == "as_none":
             return None
         else:
             raise SerializeError(f"Unable to deserialize output node {output}")
 
     def deserialize_graph(self, serialized_graph: Graph) -> torch.fx.Graph:
-        # Register bare SymFloat symbols before tensor metas and SymInt
-        # expressions so default integer assumptions do not clobber float symbols.
-        deferred_sym_float_values = []
-        for name, sym_float_value in serialized_graph.sym_float_values.items():
-            if sym_float_value.type == "as_expr" and _is_bare_symbol_expr(
-                sym_float_value.value.expr_str
-            ):
-                self.serialized_name_to_meta[name] = self.deserialize_sym_float(
-                    sym_float_value
-                )
-            else:
-                deferred_sym_float_values.append((name, sym_float_value))
-
         # Handle the tensor metas.
         for name, tensor_value in serialized_graph.tensor_values.items():
             meta_val = self.deserialize_tensor_meta(tensor_value)
@@ -1843,11 +1630,6 @@ class GraphModuleDeserializer:
 
         for name, sym_int_value in serialized_graph.sym_int_values.items():
             self.serialized_name_to_meta[name] = self.deserialize_sym_int(sym_int_value)
-
-        for name, sym_float_value in deferred_sym_float_values:
-            self.serialized_name_to_meta[name] = self.deserialize_sym_float(
-                sym_float_value
-            )
 
         for name, sym_bool_value in serialized_graph.sym_bool_values.items():
             self.serialized_name_to_meta[name] = self.deserialize_sym_bool(
@@ -1861,13 +1643,8 @@ class GraphModuleDeserializer:
 
         # Inputs: convert to placeholder nodes in FX.
         for i, input_ in enumerate(serialized_graph.inputs):
-            if input_.type in (
-                "as_tensor",
-                "as_sym_int",
-                "as_sym_float",
-                "as_custom_obj",
-            ):
-                if input_.type in ("as_sym_int", "as_sym_float"):
+            if input_.type in ("as_tensor", "as_sym_int", "as_custom_obj"):
+                if input_.type == "as_sym_int":
                     node_name = input_.value.as_name
                 else:
                     node_name = input_.value.name
@@ -1924,7 +1701,7 @@ class GraphModuleDeserializer:
         return self.graph
 
     def deserialize_node(self, serialized_node: Node, target: Callable) -> None:
-        if target in _SYM_OPS:
+        if target in _SYM_BOOL_OPS or target in _SYM_INT_OPS:
             name = serialized_node.name
             args = self.deserialize_sym_op_inputs(serialized_node.inputs)
 
@@ -2096,18 +1873,28 @@ class GraphModuleDeserializer:
                 shape_env=self.shape_env,
             )
             self.symbol_name_to_symbol: Dict[str, sympy.Symbol] = {}
-            self.symbol_name_to_range = (
-                dict(symbol_name_to_range) if symbol_name_to_range else {}
-            )
-            for k in self.symbol_name_to_range:
-                self._advance_unbacked_counter_for_name(k)
-
-            # Fake tensor constants may reconstruct symbolic sizes, which need
-            # the symbol range map initialized above.
             self.constants = deserialize_torch_artifact(constants)
             self.signature = self.deserialize_signature(
                 serialized_graph_module.signature
             )
+
+            # deserialization does analysis with checks on 0/1, so we create fake range constraints and
+            # restore the original range constraints afterwards
+            self.symbol_name_to_range = {}
+            if symbol_name_to_range:
+                for k, vr in symbol_name_to_range.items():
+                    if math.isinf(vr.lower) and vr.lower < 0:
+                        lower = -math.inf
+                    elif math.isinf(vr.lower):
+                        lower = math.inf
+                    else:
+                        lower = int(vr.lower)
+
+                    if vr.upper >= 2:  # max is >= 2, not sym bool range
+                        lower = max(2, lower)
+                    self.symbol_name_to_range[k] = symbolic_shapes.ValueRanges(
+                        _int_to_sympy_int(lower), vr.upper
+                    )
 
             if example_inputs is not None and len(example_inputs) > 0:
                 self.example_inputs = deserialize_torch_artifact(example_inputs)
@@ -2213,8 +2000,6 @@ class GraphModuleDeserializer:
             return inp.as_string
         elif typ_ == "as_sym_int":
             return self.deserialize_sym_argument(inp.as_sym_int)
-        elif typ_ == "as_sym_float":
-            return self.deserialize_sym_argument(inp.as_sym_float)
         elif typ_ == "as_sym_bool":
             return self.deserialize_sym_argument(inp.as_sym_bool)
         elif isinstance(value, list):
@@ -2228,7 +2013,7 @@ class GraphModuleDeserializer:
             elif typ_ in ("as_ints", "as_floats", "as_bools", "as_strings"):
                 # convert from serialized.python.types.List to python list
                 return list(value)
-            elif typ_ in ("as_sym_ints", "as_sym_floats", "as_sym_bools"):
+            elif typ_ in ("as_sym_ints", "as_sym_bools"):
                 return [self.deserialize_sym_argument(arg) for arg in value]
             elif typ_ == "as_optional_tensors":
 
@@ -2273,11 +2058,6 @@ class GraphModuleDeserializer:
                 return sym_arg.as_int
             elif sym_arg.type == "as_name":
                 return self.serialized_name_to_node[sym_arg.as_name]
-        elif isinstance(sym_arg, SymFloatArgument):
-            if sym_arg.type == "as_float":
-                return sym_arg.as_float
-            elif sym_arg.type == "as_name":
-                return self.serialized_name_to_node[sym_arg.as_name]
         elif isinstance(sym_arg, SymBoolArgument):
             if sym_arg.type == "as_bool":
                 return sym_arg.as_bool
@@ -2299,8 +2079,7 @@ class GraphModuleDeserializer:
             self.sync_fx_node(serialized_node.outputs[0].as_tensor.name, fx_node)
             return
         elif len(serialized_node.outputs) == 1 and isinstance(
-            serialized_node.outputs[0].value,
-            (SymIntArgument, SymFloatArgument, SymBoolArgument),
+            serialized_node.outputs[0].value, (SymIntArgument, SymBoolArgument)
         ):
             self.sync_fx_node(serialized_node.outputs[0].value.as_name, fx_node)
             return
@@ -2315,14 +2094,12 @@ class GraphModuleDeserializer:
         def generate_getitem(
             meta_val,
             fx_node: torch.fx.Node,
-            arg: Union[
-                TensorArgument, SymIntArgument, SymFloatArgument, SymBoolArgument
-            ],
+            arg: Union[TensorArgument, SymIntArgument],
             idx: int,
         ):
             if isinstance(arg, TensorArgument):
                 name = arg.name
-            elif isinstance(arg, (SymIntArgument, SymFloatArgument, SymBoolArgument)):
+            elif isinstance(arg, SymIntArgument):
                 name = arg.as_name
             else:
                 raise AssertionError(
@@ -2344,10 +2121,7 @@ class GraphModuleDeserializer:
             for idx, arg in enumerate(args):
                 if isinstance(arg, Argument):
                     arg = arg.value
-                if isinstance(
-                    arg,
-                    (TensorArgument, SymIntArgument, SymFloatArgument, SymBoolArgument),
-                ):
+                if isinstance(arg, (TensorArgument, SymIntArgument)):
                     generate_getitem(meta_val, fx_node, arg, idx)
                 elif isinstance(arg, (list, tuple)):
                     list_output = self.graph.create_node(
@@ -2450,8 +2224,6 @@ class GraphModuleDeserializer:
             return ep.TensorArgument(name=x.as_tensor.name)
         elif x.type == "as_sym_int":
             return ep.SymIntArgument(name=x.as_sym_int.as_name)
-        elif x.type == "as_sym_float":
-            return ep.SymFloatArgument(name=x.as_sym_float.as_name)
         elif x.type == "as_custom_obj":
             return ep.ConstantArgument(
                 name=x.as_custom_obj.name, value=self.deserialize_input(x)
@@ -2498,44 +2270,9 @@ class ExportedProgramDeserializer:
         symbol_name_to_range: Dict[str, symbolic_shapes.ValueRanges],
         symbol_name_to_symbol: Dict[str, sympy.Symbol],
     ) -> Dict[sympy.Symbol, ValueRanges]:
-        bare_symbols = {
-            name: sym
-            for name, sym in symbol_name_to_symbol.items()
-            if isinstance(sym, sympy.Symbol)
-        }
         range_constraints = {}
         for k, v in symbol_name_to_range.items():
-            symbol = symbol_name_to_symbol.get(k)
-            if symbol is None and not k.isidentifier():
-                try:
-                    parsed = sympy.sympify(
-                        k, locals={**bare_symbols, **_SYMPY_FUNCTIONS}
-                    )
-                except (
-                    sympy.SympifyError,
-                    SyntaxError,
-                    TypeError,
-                    ValueError,
-                    AttributeError,
-                ):
-                    parsed = None
-                if (
-                    isinstance(parsed, sympy.Expr)
-                    and parsed.free_symbols
-                    and all(
-                        isinstance(s, sympy.Symbol) and s.name in bare_symbols
-                        for s in parsed.free_symbols
-                    )
-                ):
-                    repl = {
-                        s: bare_symbols[s.name]
-                        for s in parsed.free_symbols
-                        if isinstance(s, sympy.Symbol) and s != bare_symbols[s.name]
-                    }
-                    symbol = parsed.xreplace(repl) if repl else parsed  # type: ignore[assignment]
-            if symbol is not None:
-                if isinstance(symbol, sympy.Symbol):
-                    v = _normalize_range_for_symbol(symbol, v)
+            if symbol := symbol_name_to_symbol.get(k):
                 range_constraints[symbol] = v  # type: ignore[arg-type]
             else:
                 log.warning(f"Symbol {k} did not appear in the graph that was deserialized")  # noqa: G004
@@ -2610,11 +2347,6 @@ def _dataclass_to_dict(obj):
             f.name: _dataclass_to_dict(getattr(obj, f.name))
             for f in dataclasses.fields(obj)
             if not (f.default is None and getattr(obj, f.name) is None)
-            and not (
-                isinstance(obj, Graph)
-                and f.name == "sym_float_values"
-                and not getattr(obj, f.name)
-            )
         }
     elif isinstance(obj, list):
         return [_dataclass_to_dict(x) for x in obj]
@@ -2726,10 +2458,6 @@ def _canonicalize_graph(
             return a.as_sym_int
         elif a.type == "as_sym_ints":
             return a.as_sym_ints
-        elif a.type == "as_sym_float":
-            return a.as_sym_float
-        elif a.type == "as_sym_floats":
-            return a.as_sym_floats
         elif a.type == "as_scalar_type":
             return None
         elif a.type == "as_memory_format":
@@ -2780,24 +2508,10 @@ def _canonicalize_graph(
                 return None
             if isinstance(a, TensorArgument):
                 return a.name
-            elif isinstance(a, SymIntArgument):
+            elif isinstance(a, (SymIntArgument, SymBoolArgument)):
                 if a.type == "as_name":
                     return a.as_name
-                elif a.type == "as_int":
-                    return None
-                else:
-                    raise AssertionError(f"Unknown argument type: {a}")
-            elif isinstance(a, SymFloatArgument):
-                if a.type == "as_name":
-                    return a.as_name
-                elif a.type == "as_float":
-                    return None
-                else:
-                    raise AssertionError(f"Unknown argument type: {a}")
-            elif isinstance(a, SymBoolArgument):
-                if a.type == "as_name":
-                    return a.as_name
-                elif a.type == "as_bool":
+                elif a.type in ("as_int", "as_bool"):
                     return None
                 else:
                     raise AssertionError(f"Unknown argument type: {a}")
@@ -2912,9 +2626,6 @@ def _canonicalize_graph(
         elif isinstance(a, SymIntArgument):
             if a.type == "as_name":
                 a.as_name = _rename(a.as_name, graph.sym_int_values)
-        elif isinstance(a, SymFloatArgument):
-            if a.type == "as_name":
-                a.as_name = _rename(a.as_name, graph.sym_float_values)
         elif isinstance(a, SymBoolArgument):
             if a.type == "as_name":
                 a.as_name = _rename(a.as_name, graph.sym_bool_values)
@@ -2927,9 +2638,6 @@ def _canonicalize_graph(
         if isinstance(a, TensorArgument):
             a.name = name_table.get(a.name, a.name)
         elif isinstance(a, SymIntArgument):
-            if a.type == "as_name":
-                a.as_name = name_table.get(a.as_name, a.as_name)
-        elif isinstance(a, SymFloatArgument):
             if a.type == "as_name":
                 a.as_name = name_table.get(a.as_name, a.as_name)
         elif isinstance(a, SymBoolArgument):
@@ -2966,9 +2674,6 @@ def _canonicalize_graph(
     sorted_sym_int_values = dict(
         sorted(graph.sym_int_values.items(), key=operator.itemgetter(0))
     )
-    sorted_sym_float_values = dict(
-        sorted(graph.sym_float_values.items(), key=operator.itemgetter(0))
-    )
     sorted_sym_bool_values = dict(
         sorted(graph.sym_bool_values.items(), key=operator.itemgetter(0))
     )
@@ -2993,7 +2698,6 @@ def _canonicalize_graph(
         sym_int_values=sorted_sym_int_values,
         sym_bool_values=sorted_sym_bool_values,
         is_single_tensor_return=graph.is_single_tensor_return,
-        sym_float_values=sorted_sym_float_values,
     )
     return graph, name_table
 
@@ -3099,14 +2803,6 @@ def canonicalize(ep: ExportedProgram) -> ExportedProgram:
                     pass
                 else:
                     raise AssertionError(f"Unknown sym_int type: {s}")
-            elif arg.type == "as_sym_float":
-                s = arg.as_sym_float
-                if s.type == "as_name":
-                    s.as_name = replace_table[s.as_name]
-                elif s.type == "as_float":
-                    pass
-                else:
-                    raise AssertionError(f"Unknown sym_float type: {s}")
             elif arg.type in (
                 "as_none",
                 "as_bool",
@@ -3152,14 +2848,6 @@ def canonicalize(ep: ExportedProgram) -> ExportedProgram:
                     pass
                 else:
                     raise AssertionError(f"Unknown sym_int type: {s}")
-            elif arg.type == "as_sym_float":
-                s = arg.as_sym_float
-                if s.type == "as_name":
-                    s.as_name = replace_table[s.as_name]
-                elif s.type == "as_float":
-                    pass
-                else:
-                    raise AssertionError(f"Unknown sym_float type: {s}")
             elif arg.type in ("as_none", "as_int", "as_float", "as_string"):
                 return
             else:

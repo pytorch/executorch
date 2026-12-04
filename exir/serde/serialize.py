@@ -583,7 +583,7 @@ class GraphModuleDeserializer(export_serialize.GraphModuleDeserializer):
             return self.sync_fx_node(serialized_node.outputs[0].as_tensor.name, fx_node)
         elif len(serialized_node.outputs) == 1 and isinstance(
             serialized_node.outputs[0].value,
-            (schema.SymIntArgument, schema.SymFloatArgument, schema.SymBoolArgument),
+            (schema.SymIntArgument, schema.SymBoolArgument),
         ):
             self.sync_fx_node(serialized_node.outputs[0].value.as_name, fx_node)
             return
