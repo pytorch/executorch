@@ -9,7 +9,7 @@ import unittest
 import torch
 from executorch.backends.test.harness.stages import StageType
 from executorch.backends.xnnpack.partition.xnnpack_partitioner import XnnpackPartitioner
-from executorch.backends.xnnpack.test.tester import Tester
+from executorch.backends.xnnpack.test.tester import Tester, ToEdgeTransformAndLower
 from executorch.exir import to_edge_transform_and_lower
 from executorch.exir.capture._config import ExecutorchBackendConfig
 
@@ -50,11 +50,34 @@ class TestPrelu(unittest.TestCase):
             .run_method_and_compare_outputs()
         )
 
-    @unittest.skip("XNNPACK Expects FP16 inputs but FP32 weights")
-    def _test_fp16_prelu(self):
+    def test_fp16_prelu(self):
         module = self.PReLU().to(torch.float16)
         inputs = (torch.randn(1, 5, 3, 2).to(torch.float16),)
         self._test_prelu(module, inputs)
+
+    def test_bf16_prelu(self):
+        module = torch.nn.PReLU(3).to(torch.bfloat16)
+        with torch.no_grad():
+            module.weight.copy_(torch.tensor([0.125, 0.5, 0.75]))
+        x = torch.tensor([[-4, 1, 0], [2, -4, 0], [-4, 0, 2]], dtype=torch.bfloat16)
+        inputs = (x.reshape(1, 3, 1, 3),)
+        (
+            Tester(module, inputs)
+            .export()
+            .to_edge_transform_and_lower(
+                ToEdgeTransformAndLower([XnnpackPartitioner(enable_bf16=True)])
+            )
+            .check_count({"torch.ops.higher_order.executorch_call_delegate": 1})
+            .to_executorch()
+            .serialize()
+            .run_method_and_compare_outputs(inputs=inputs, atol=0, rtol=0)
+        )
+        (
+            Tester(module, inputs)
+            .export()
+            .to_edge_transform_and_lower()
+            .check_not(["torch.ops.higher_order.executorch_call_delegate"])
+        )
 
     def test_fp32_prelu(self):
         module = self.PReLU()

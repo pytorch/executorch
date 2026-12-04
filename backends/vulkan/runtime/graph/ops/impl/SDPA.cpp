@@ -1264,6 +1264,45 @@ void fused_sdpa_impl(ComputeGraph& graph, const std::vector<ValueRef>& args) {
   const int64_t S = graph.size_at<int64_t>(-2, q);
   const int64_t L = graph.size_at<int64_t>(-2, k);
 
+  bool use_d8 = !graph.graphconfig().expect_dynamic_shapes &&
+      graph.val_is_none(attn_mask) && L > 0 && L <= 256;
+  for (const ValueRef t : {q, k, v, out}) {
+    use_d8 = use_d8 && graph.storage_type_of(t) == utils::kTexture3D &&
+        graph.dtype_of(t) == vkapi::kHalf &&
+        graph.packed_dim_of(t) == WHCN::kWidthDim &&
+        graph.size_at<int64_t>(-4, t) == B &&
+        graph.size_at<int64_t>(-3, t) == H &&
+        graph.size_at<int64_t>(-1, t) == 8;
+  }
+  if (use_d8) {
+    graph.execute_nodes().emplace_back(new DynamicDispatchNode(
+        graph,
+        VK_KERNEL_FROM_STR("fused_sdpa_d8"),
+        [](ComputeGraph* g,
+           const vkapi::ShaderInfo&,
+           const std::vector<ArgGroup>&,
+           const std::vector<ValueRef>& refs) {
+          VK_CHECK_COND(
+              g->size_at<int64_t>(-2, refs.at(1)) > 0 &&
+              g->size_at<int64_t>(-2, refs.at(1)) <= 256);
+          return GlobalWorkGrid(
+              {g->size_at<uint32_t>(-2, refs.at(0)),
+               1u,
+               g->size_at<uint32_t>(-4, refs.at(0)) *
+                   g->size_at<uint32_t>(-3, refs.at(0))},
+              kExplicitWorkGrid,
+              LocalWorkGroup(64u, 1u, 1u));
+        },
+        pick_required_lwg,
+        {{out, vkapi::kWrite}, {{q, k, v}, vkapi::kRead}},
+        {graph.sizes_ubo(q), graph.sizes_ubo(k)},
+        {},
+        {scale_val},
+        {q, k},
+        resize_sdpa_out_node));
+    return;
+  }
+
   std::vector<int64_t> attn_weight_sizes = {B, H, S, L};
 
   // attn_weights and attn_weights_softmax follow the output's storage so the
