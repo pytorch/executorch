@@ -9,6 +9,8 @@
 #include <executorch/extension/llm/custom_ops/op_sdpa.h>
 #include <executorch/extension/llm/custom_ops/op_sdpa_impl.h>
 
+#include <c10/util/safe_numerics.h>
+
 #include <ATen/cpu/vec/functional.h>
 #include <ATen/cpu/vec/vec.h>
 #include <executorch/kernels/optimized/blas/CPUBlas.h>
@@ -150,6 +152,38 @@ bool validate_cache_quant_params_args(
   return true;
 }
 
+// Computes (a * b + c * d) * element_size in int64_t, reporting overflow
+// instead of wrapping. Tensor offsets and strides are narrower types in
+// portable builds, so computing in int64_t alone is not enough: an
+// unchecked product can still wrap before the bounds check below.
+bool checked_offset_bytes(
+    int64_t a,
+    int64_t b,
+    int64_t c,
+    int64_t d,
+    int64_t element_size,
+    int64_t* out_bytes) {
+  int64_t elements = 0;
+  int64_t term = 0;
+  if (c10::mul_overflows(a, b, &term) ||
+      c10::add_overflows(elements, term, &elements) ||
+      c10::mul_overflows(c, d, &term) ||
+      c10::add_overflows(elements, term, &elements) ||
+      c10::mul_overflows(elements, element_size, out_bytes)) {
+    return false;
+  }
+  return true;
+}
+
+// True when [offset, offset + count) lies entirely inside a buffer of
+// total_bytes, without letting offset + count wrap.
+bool copy_in_bounds(int64_t offset, int64_t count, uint64_t total_bytes) {
+  return offset >= 0 && count >= 0 &&
+      static_cast<uint64_t>(offset) <= total_bytes &&
+      static_cast<uint64_t>(count) <=
+      total_bytes - static_cast<uint64_t>(offset);
+}
+
 bool validate_cache_params(
     const Tensor& k_cache,
     const Tensor& v_cache,
@@ -158,6 +192,13 @@ bool validate_cache_params(
   ET_CHECK_OR_RETURN_FALSE(k_cache.dim() == 4, "kcache must be a 4D tensor");
 
   ET_CHECK_OR_RETURN_FALSE(v_cache.dim() == 4, "v_cache must be a 4D tensor");
+
+  // A negative start would place the copy before the cache, and adding
+  // two unchecked values could wrap. Compare by subtraction instead:
+  // seq_length must fit in the room left after start_pos.
+  ET_CHECK_OR_RETURN_FALSE(start_pos >= 0, "start_pos must be non-negative");
+
+  ET_CHECK_OR_RETURN_FALSE(seq_length >= 0, "seq_length must be non-negative");
 
   ET_CHECK_OR_RETURN_FALSE(
       start_pos < k_cache.size(1),
@@ -168,8 +209,8 @@ bool validate_cache_params(
       "start_pos must be less than value cache at dim 1");
 
   ET_CHECK_OR_RETURN_FALSE(
-      (start_pos + seq_length) <= k_cache.size(1),
-      "start_post + seq_length must be less than max seq length supported by key cache."
+      seq_length <= k_cache.size(1) - start_pos,
+      "start_pos + seq_length must be less than max seq length supported by key cache."
       "start pos: %" PRId64 ", seq_length: %" PRId64
       "."
       "key cache size: %zd",
@@ -178,8 +219,8 @@ bool validate_cache_params(
       k_cache.size(1));
 
   ET_CHECK_OR_RETURN_FALSE(
-      (start_pos + seq_length) <= v_cache.size(1),
-      "start_post + seq_length must be less than max seq length supported by key cache."
+      seq_length <= v_cache.size(1) - start_pos,
+      "start_pos + seq_length must be less than max seq length supported by key cache."
       "start pos: %" PRId64 ", seq_length: %" PRId64
       "."
       "value cache size: %zd",
@@ -278,15 +319,27 @@ bool tensor_memory_ranges_overlap(const Tensor& a, const Tensor& b) {
   return a_begin < b_end && b_begin < a_end;
 }
 
-// TODO: seq_length is not yet used for copy
 void update_cache(
     const Tensor& projected_value,
     const Tensor& cache,
     int64_t start_pos,
-    int64_t seq_length) { // NOLINT: unused parameter 'seq_length'
+    int64_t seq_length) {
   // 1) Cache shape should be [bs, max_seq_len, num heads, head dim]
   // 2) projected_value shape should be [bs, seq_len, num heads, head dim]
   // 3) We're updating the cache with projected_value, at position start_pos
+
+  // The copy below writes every row of projected_value. It may only run
+  // for exactly seq_length rows: writing more would run past the span
+  // the caller validated, and writing fewer would leave stale rows in
+  // the cache that attention then reads.
+  ET_CHECK_MSG(
+      projected_value.dim() == 4, "projected_value must be a 4D tensor");
+  ET_CHECK_MSG(
+      projected_value.size(1) == seq_length,
+      "projected_value sequence length (%zd) must equal seq_length (%" PRId64
+      ").",
+      projected_value.size(1),
+      seq_length);
 
   ET_CHECK_MSG(
       projected_value.size(0) == cache.size(0),
@@ -312,29 +365,61 @@ void update_cache(
   ET_CHECK_MSG(cache_data, "cache data is null");
 
   auto cache_strides = cache.strides();
-  ::executorch::aten::StridesType cache_batch_dim_stride = cache_strides[0];
-  ::executorch::aten::StridesType cache_seq_dim_stride = cache_strides[1];
+  const int64_t cache_batch_dim_stride = cache_strides[0];
+  const int64_t cache_seq_dim_stride = cache_strides[1];
 
   auto value_strides = projected_value.strides();
-  ::executorch::aten::StridesType value_batch_dim_stride = value_strides[0];
+  const int64_t value_batch_dim_stride = value_strides[0];
 
-  ::executorch::aten::SizesType num_bytes_to_copy =
-      (projected_value.numel() / projected_value.size(0)) *
-      projected_value.element_size();
+  // Bytes copied for one batch: every sequence position in the value.
+  // An empty batch dimension copies nothing and must not divide by zero.
+  int64_t num_bytes_to_copy = 0;
+  if (projected_value.size(0) > 0) {
+    ET_CHECK_MSG(
+        !c10::mul_overflows(
+            static_cast<int64_t>(projected_value.numel()) /
+                projected_value.size(0),
+            static_cast<int64_t>(projected_value.element_size()),
+            &num_bytes_to_copy),
+        "Copy size overflow");
+  }
+  const uint64_t cache_nbytes = static_cast<uint64_t>(cache.nbytes());
+  const uint64_t value_nbytes = static_cast<uint64_t>(projected_value.nbytes());
 
   for (int64_t batch_line = 0; batch_line < projected_value.size(0);
        ++batch_line) {
-    ::executorch::aten::SizesType cache_pos_offset =
-        (batch_line * cache_batch_dim_stride +
-         start_pos * cache_seq_dim_stride) *
-        cache.element_size();
-    ::executorch::aten::SizesType value_pos_offset =
-        (batch_line * value_batch_dim_stride) * cache.element_size();
+    int64_t cache_pos_offset = 0;
+    ET_CHECK_MSG(
+        checked_offset_bytes(
+            batch_line,
+            cache_batch_dim_stride,
+            start_pos,
+            cache_seq_dim_stride,
+            static_cast<int64_t>(cache.element_size()),
+            &cache_pos_offset),
+        "Cache offset overflow");
+    ET_CHECK_MSG(
+        copy_in_bounds(cache_pos_offset, num_bytes_to_copy, cache_nbytes),
+        "Cache copy out of bounds");
+
+    int64_t value_pos_offset = 0;
+    ET_CHECK_MSG(
+        checked_offset_bytes(
+            batch_line,
+            value_batch_dim_stride,
+            0,
+            0,
+            static_cast<int64_t>(projected_value.element_size()),
+            &value_pos_offset),
+        "Value offset overflow");
+    ET_CHECK_MSG(
+        copy_in_bounds(value_pos_offset, num_bytes_to_copy, value_nbytes),
+        "Value copy out of bounds");
 
     std::memcpy(
-        (uint8_t*)cache_data + cache_pos_offset,
-        (uint8_t*)projected_value_data + value_pos_offset,
-        num_bytes_to_copy);
+        (uint8_t*)cache_data + static_cast<size_t>(cache_pos_offset),
+        (uint8_t*)projected_value_data + static_cast<size_t>(value_pos_offset),
+        static_cast<size_t>(num_bytes_to_copy));
   }
 }
 
@@ -692,6 +777,16 @@ Tensor& sdpa_with_kv_cache_out(
       output);
 
   ET_CHECK_MSG(q_projected.dim() == 4, "query must be a 4D tensor");
+
+  // The cache copy writes exactly seq_len rows from each projected
+  // tensor. A projected tensor with a different length would copy more
+  // or fewer rows than the caller validated.
+  ET_KERNEL_CHECK(
+      ctx,
+      k_projected.dim() == 4 && k_projected.size(1) == seq_len &&
+          v_projected.dim() == 4 && v_projected.size(1) == seq_len,
+      InvalidArgument,
+      output);
 
   update_cache(k_projected, key_cache, start_pos, seq_len);
   update_cache(v_projected, value_cache, start_pos, seq_len);
