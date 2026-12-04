@@ -238,6 +238,16 @@ class TensorImpl {
     data_ = ptr;
   }
 
+  /// Sets the underlying data blob to the passed in pointer, and updates
+  /// the maximum number of elements the tensor may grow to so that it
+  /// matches the new backing storage. Use this whenever a tensor is
+  /// rebound to a different buffer: keeping the old bound would let a
+  /// later resize grow the tensor past the end of the new buffer.
+  void set_data_and_numel_bound(void* ptr, size_t numel_bound) {
+    data_ = ptr;
+    numel_bound_ = numel_bound;
+  }
+
   /*
    * DEPRECATED: Use torch::executor::resize_tensor() or
    * torch::executor::resize_tensor_impl().
