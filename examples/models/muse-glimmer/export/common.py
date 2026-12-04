@@ -49,10 +49,8 @@ def validate_torchao_export(
 
 
 def transform_torchao_model_for_mlx(model) -> None:
-    from executorch.backends.mlx.custom_kernel_ops.group_scale_linear import (
-        GroupScaleLinear,
-    )
     from executorch.backends.mlx.custom_kernel_ops.packed_int4_linear import (
+        GroupScaleLinear,
         packed_int4_linear,
     )
     from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (

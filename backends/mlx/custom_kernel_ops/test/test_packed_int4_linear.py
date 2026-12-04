@@ -127,7 +127,7 @@ class GroupScaleKernelTest(OpTestCase):
             cls(16),
             cls(33),
             cls(32, 9),
-            *(DynamicGroupScaleTest(m) for m in (0, 1, 15, 16, 33)),
+            *(DynamicGroupScaleTest(m) for m in (0, 1, 3, 4, 15, 16, 33)),
         ]
 
     def create_model(self):
