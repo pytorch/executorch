@@ -45,6 +45,10 @@ on:
       - examples/models/llama/tokenizer/**
       - extension/llm/tokenizers
       - extension/llm/export/**
+      - extension/llm/batching/**
+      - extension/llm/cache/**
+      - extension/llm/sampler/**
+      - extension/tensor/**
       - devtools/etdump/**
       - exir/**
       - configurations/**
