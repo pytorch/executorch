@@ -65,7 +65,7 @@ class PackedInt4LinearKernelTest(OpTestCase):
         )
         dynamic_shapes = ((0, 2), (2, 0), (1, 3), (2, 2), (3, 5), (2, 8), (5, 13))
         return [
-            *CompactKernelTest.get_test_configs(),
+            *PrefillMatrixTest.get_test_configs(),
             RuntimeWeightTest(),
             RawActivationTest(),
             *(cls(*shape, raw=raw) for shape in static_shapes for raw in (False, True)),
@@ -164,14 +164,14 @@ class DynamicPackedInt4LinearKernelTest(PackedInt4LinearKernelTest):
         return self.inputs_for_shape(self.batch_shape)
 
 
-class CompactKernelTest(OpTestCase):
+class PrefillMatrixTest(OpTestCase):
     rtol = 0.008  # One BF16 ULP for accumulation order.
     atol = 2e-5
 
     def __init__(self, rows, channels=64):
         self.rows = rows
         self.channels = channels
-        self.name = f"packed_int4_linear_compact_m{rows}_n{channels}"
+        self.name = f"packed_int4_linear_prefill_matrix_m{rows}_n{channels}"
         self.expected_node_counts = {"MetalKernelNode": 2}
 
     @classmethod
@@ -182,7 +182,7 @@ class CompactKernelTest(OpTestCase):
             cls(16),
             cls(33),
             cls(32, 9),
-            *(DynamicCompactTest(m) for m in (0, 1, 3, 4, 15, 16, 33)),
+            *(DynamicPrefillMatrixTest(m) for m in (0, 1, 3, 4, 15, 16, 33)),
         ]
 
     def create_model(self):
@@ -268,7 +268,7 @@ class CompactKernelTest(OpTestCase):
         ):
             return eager
 
-        # Independent FP64 compact oracle from the checkpoint's unsigned codes.
+        # Compute the affine GEMM reference in FP64 from the checkpoint's unsigned codes.
         q, s = quantize_per_token_int8(x)
         q = q.double()
         target = (q * s).bfloat16().double()
@@ -288,7 +288,7 @@ class CompactKernelTest(OpTestCase):
         return expected
 
 
-class DynamicCompactTest(CompactKernelTest):
+class DynamicPrefillMatrixTest(PrefillMatrixTest):
     def __init__(self, rows):
         super().__init__(rows)
         self.expected_node_counts = {"MetalKernelNode": 6}

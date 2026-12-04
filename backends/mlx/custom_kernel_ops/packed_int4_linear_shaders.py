@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Metal kernels for BF16 and compact integer packed INT4 linear."""
+"""Metal kernels for BF16 linear and INT8 × INT4 affine GEMM with packed weights."""
 
 HEADER = """
 #include <metal_stdlib>
@@ -224,7 +224,7 @@ ACTIVATION_QDQ = """
     }
 """
 
-COMPACT_QUANTIZE = """
+QUANTIZE_PER_TOKEN_INT8 = """
     uint m = threadgroup_position_in_grid.y, tid = thread_index_in_threadgroup;
     uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
     uint M = 1;
@@ -280,7 +280,7 @@ PREFILL_HEADER = (
     "#define SIGNED_NIBBLES 1\n#define PACKED_INT4_QUANTIZED_ROWS 1\n" + TILE_HEADER
 )
 
-COMPACT_MATRIX = """
+INT8_INT4_AFFINE_GEMM = """
     uint M = 1;
     for (int i = 0; i+1 < x_ndim; ++i) M *= x_shape[i];
     const int m0 = int(threadgroup_position_in_grid.y*2 + simdgroup_index_in_threadgroup/2)*S;
@@ -376,7 +376,7 @@ PREFILL_MATRIX = (
     threadgroup float buffer[ET_MLX_DEVICE_HAS_NAX ? 4*S*S : 1];
     if constexpr (ET_MLX_DEVICE_HAS_NAX) {
 """
-    + COMPACT_MATRIX
+    + INT8_INT4_AFFINE_GEMM
     + """
         return;
     }

@@ -7,8 +7,8 @@
 """MLX packed INT4 linear.
 
 The default overload takes post-QDQ activations. The raw overload quantizes the
-activations once. For wide prefill the shader uses the compact integer kernel
-on NAX-capable GPUs and the BF16 dot on other devices.
+activations once. For eligible prefill shapes, the shader uses an INT8 × INT4
+affine GEMM on NAX-capable GPUs and the BF16 dot on other devices.
 Both paths consume the original packed weights and FP16 checkpoint metadata.
 """
 
@@ -268,7 +268,7 @@ def _lower_raw(P: MLXProgramBuilder, node: Node) -> Slot:
         # Compute the offset contribution with a small [M,G] @ [G,N]
         # product. The integer dot's inner loop only applies the weight scale.
         bias = P.make_or_get_constant(
-            f"{scale_key}_{offset_key}_compact_bias",
+            f"{scale_key}_{offset_key}_affine_bias",
             ((wo.float() + 8) * ws.float()).T.contiguous(),
         )
         groups = k // group
@@ -280,8 +280,8 @@ def _lower_raw(P: MLXProgramBuilder, node: Node) -> Slot:
         _, gain = P.make_tmp_slot()
         _emit_kernel(
             P,
-            "compact_quantize",
-            shaders.COMPACT_QUANTIZE,
+            "quantize_per_token_int8",
+            shaders.QUANTIZE_PER_TOKEN_INT8,
             shaders.ACTIVATION_HEADER,
             {"x": slots[0]},
             {
@@ -296,7 +296,7 @@ def _lower_raw(P: MLXProgramBuilder, node: Node) -> Slot:
         )
         _emit_kernel(
             P,
-            "compact_matrix",
+            "prefill_matrix",
             shaders.PREFILL_MATRIX,
             shaders.PREFILL_HEADER,
             {
