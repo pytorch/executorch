@@ -81,7 +81,7 @@ def reserve_node_names(graph_module: torch.fx.GraphModule) -> None:
         namespace._used_names.add(node.name)
 
 
-def would_reuse_output_node(node: torch.fx.Node, replacement: torch.fx.Node) -> bool:
+def would_alias_graph_io(node: torch.fx.Node, replacement: torch.fx.Node) -> bool:
     """Whether folding node would make its output reuse a graph input or another output."""
     output = node.graph.output_node()
     return output in node.users and (

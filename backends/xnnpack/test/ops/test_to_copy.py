@@ -81,13 +81,25 @@ class TestChannelsLastTaggedReshapePass(unittest.TestCase):
                     y.to(memory_format=torch.channels_last, copy=True)
                 )
 
-        for model in (QuantizedLayoutRoundTrip(), QuantizedChannelsLastOutputs()):
+        for model, transposes in (
+            (QuantizedLayoutRoundTrip(), 0),
+            (QuantizedChannelsLastOutputs(), 1),
+        ):
             with self.subTest(model=type(model).__name__):
                 (
                     Tester(model.eval(), (torch.randn(2, 3, 4, 5),))
                     .export()
                     .to_edge_transform_and_lower()
-                    .check_count({"torch.ops.higher_order.executorch_call_delegate": 1})
+                    .check_not(
+                        [
+                            "executorch_exir_dialects_edge__ops_dim_order_ops__to_dim_order_copy_default",
+                            "executorch_exir_dialects_edge__ops_quantized_decomposed_quantize_per_tensor_default",
+                            "executorch_exir_dialects_edge__ops_quantized_decomposed_dequantize_per_tensor_default",
+                        ]
+                    )
+                    .check_xnnpack_node_count(
+                        {"XNNCopy": 1, "XNNStaticTranspose": transposes}
+                    )
                     .to_executorch()
                     .serialize()
                     .run_method_and_compare_outputs(atol=0, rtol=0)

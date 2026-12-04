@@ -90,6 +90,32 @@ class TestClone(unittest.TestCase):
             .run_method_and_compare_outputs(atol=0, rtol=0)
         )
 
+    def test_quantized_clone_and_its_input_as_outputs(self):
+        class QuantizedValueAndClone(torch.nn.Module):
+            def forward(self, x):
+                qd = torch.ops.quantized_decomposed
+                qparams = (0.125, 0, -128, 127, torch.int8)
+                first = qd.quantize_per_tensor.default(x, *qparams)
+                value = qd.dequantize_per_tensor.default(first, *qparams)
+                return first, qd.quantize_per_tensor.default(value.clone(), *qparams)
+
+        (
+            Tester(QuantizedValueAndClone(), (torch.randn(2, 3),))
+            .export()
+            .to_edge_transform_and_lower()
+            .check_count({"torch.ops.higher_order.executorch_call_delegate": 1})
+            .check_not(
+                [
+                    "executorch_exir_dialects_edge__ops_dim_order_ops__clone_dim_order_default",
+                    "executorch_exir_dialects_edge__ops_quantized_decomposed_quantize_per_tensor_default",
+                    "executorch_exir_dialects_edge__ops_quantized_decomposed_dequantize_per_tensor_default",
+                ]
+            )
+            .to_executorch()
+            .serialize()
+            .run_method_and_compare_outputs(atol=0, rtol=0)
+        )
+
     def test_fp32_clone_default_partitions_with_skip_dim_order(self):
         """Test plain aten.clone.default partitioning without dim-order rewrite."""
         inputs = (torch.randn(2, 3, 4, 5),)

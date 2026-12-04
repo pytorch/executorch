@@ -10,7 +10,7 @@ from typing import Set
 
 import torch
 from executorch.backends.transforms.permute_pass_utils import get_arg
-from executorch.backends.transforms.utils import would_reuse_output_node
+from executorch.backends.transforms.utils import would_alias_graph_io
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 from executorch.exir.passes import dead_code_elimination_pass
@@ -35,11 +35,9 @@ class RemoveCloneOpsTransform(ExportPass):
     If its input does not already have that layout, it is an error: deleting it
     would change the layout callers expect for that output.
 
-    With preserve_input_output_copies=True, keep an output clone if folding it
-    would make that output reuse a graph input or another output node. This
-    check sees the outputs created by earlier folds. With
-    eliminate_quant_dequant_pairs=True, removing a dequantize/quantize pair
-    can still make an output reuse one of those nodes.
+    With preserve_input_output_copies=True, keep an output clone or a matching
+    dequantize/quantize pair if folding it would make the output reuse a graph
+    input or another output node.
     """
 
     clone_ops: Set[torch._ops.OpOverload] = {
@@ -94,6 +92,9 @@ class RemoveCloneOpsTransform(ExportPass):
     def _remove(self, graph_module: torch.fx.GraphModule) -> bool:
         dequant_nodes = []
         modified = False
+        skip_replacement = (
+            would_alias_graph_io if self._preserve_input_output_copies else None
+        )
 
         for n in graph_module.graph.nodes:
             if n.target not in self.clone_ops:
@@ -103,9 +104,7 @@ class RemoveCloneOpsTransform(ExportPass):
                 continue
 
             input_node = n.args[0]
-            if self._preserve_input_output_copies and would_reuse_output_node(
-                n, input_node
-            ):
+            if skip_replacement is not None and skip_replacement(n, input_node):
                 continue
 
             modified = True
@@ -117,7 +116,9 @@ class RemoveCloneOpsTransform(ExportPass):
             graph_module.graph.erase_node(to_be_removed)
 
         if self._eliminate_quant_dequant_pairs:
-            eliminate_dq_q(graph_module, dequant_nodes)
+            eliminate_dq_q(
+                graph_module, dequant_nodes, skip_replacement=skip_replacement
+            )
 
         return modified
 

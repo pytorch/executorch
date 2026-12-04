@@ -5,7 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import torch
-from executorch.backends.transforms.utils import would_reuse_output_node
+from executorch.backends.transforms.utils import would_alias_graph_io
 from executorch.backends.xnnpack._passes.channels_last_tagged_reshape_pass import (
     ChannelsLastTaggedReshapePass,
 )
@@ -21,14 +21,19 @@ def _same_layout(left: torch.fx.Node, right: torch.fx.Node) -> bool:
     return is_nhwc(left) == is_nhwc(right)
 
 
+def _same_qparams(left: torch.fx.Node, right: torch.fx.Node) -> bool:
+    return left.args[1:] == right.args[1:] and left.kwargs == right.kwargs
+
+
 class RemoveRedundantCopyPass(XNNPACKPass):
     def _safe_remove_node(self, node, graph):
         if len(node.users) == 0:
             graph.erase_node(node)
 
     def _try_remove_regular_redundant_to_copy(self, node, graph):
-        """
-        Try to remove redundant regular to_copy operations with pattern to_copy1 -> to_copy2 with opposite memory formats
+        """Fold a same-layout copy or layout round trip.
+
+        Keep a clone if the output must stay distinct.
         """
         input_node = node.args[0]
 
@@ -48,7 +53,7 @@ class RemoveRedundantCopyPass(XNNPACKPass):
         else:
             return False
 
-        if would_reuse_output_node(node, replacement):
+        if would_alias_graph_io(node, replacement):
             # The layout already matches, but the delegate needs a distinct output.
             node.target = exir_ops.edge.aten.clone.default
             node.args = (replacement,)
@@ -61,8 +66,10 @@ class RemoveRedundantCopyPass(XNNPACKPass):
         return True
 
     def _try_remove_quantized_redundant_to_copy(self, node, graph):
-        """
-        Try to remove redundant to_copy operations in quantized graphs with pattern dq1 -> to_copy1 -> q1 -> dq2 -> to_copy2 -> q2
+        """Fold same-layout copies and layout round trips with matching qparams.
+
+        Keep the outer dequantize/quantize pair around a clone if the output
+        must stay distinct.
         """
         if is_dtype_cast(node):
             return False
@@ -85,50 +92,44 @@ class RemoveRedundantCopyPass(XNNPACKPass):
         if not is_quant(prev_q_node) or len(prev_q_node.all_input_nodes) != 1:
             return False
 
-        # Check if there's a to_copy before the previous quantize
         prev_to_copy = prev_q_node.args[0]
+        replacement_dq = dq_node
+        redundant_nodes = (dq_node,)
         if (
             prev_to_copy.target == exir_ops.edge.aten._to_copy.default
             and not is_dtype_cast(prev_to_copy)
             and not _same_layout(prev_to_copy, node)
             and len(prev_to_copy.users) == 1
-        ):  # Ensure the first copy has no other users
+        ):
             prev_dq_node = prev_to_copy.args[0]
-            if not is_dequant(prev_dq_node) or len(prev_dq_node.all_input_nodes) != 1:
+            if (
+                not is_dequant(prev_dq_node)
+                or len(prev_dq_node.all_input_nodes) != 1
+                or not _same_layout(prev_dq_node, node)
+                or not _same_qparams(prev_dq_node, prev_q_node)
+                or not _same_qparams(prev_q_node, dq_node)
+            ):
                 return False
 
-            # Get the original input (before the first to_copy)
-            original_input = prev_dq_node.args[0]
-            if would_reuse_output_node(q_node, original_input):
-                return False
+            replacement_dq = prev_dq_node
+            redundant_nodes = (dq_node, prev_q_node, prev_to_copy, prev_dq_node)
+        elif not _same_layout(prev_to_copy, node):
+            return False
 
-            # Replace all users of the second to_copy with the original input
-            q_node.replace_all_uses_with(original_input)
-
-            # Remove nodes safely (only if they have no other users)
+        replacement = replacement_dq.args[0]
+        if not _same_qparams(replacement_dq, q_node):
+            return False
+        if would_alias_graph_io(q_node, replacement):
+            node.target = exir_ops.edge.aten.clone.default
+            node.args = (replacement_dq,)
+            node.kwargs = {}
+        else:
+            q_node.replace_all_uses_with(replacement)
             self._safe_remove_node(q_node, graph)
             self._safe_remove_node(node, graph)
-            self._safe_remove_node(dq_node, graph)
-            self._safe_remove_node(prev_q_node, graph)
-            self._safe_remove_node(prev_to_copy, graph)
-            self._safe_remove_node(prev_dq_node, graph)
-        elif _same_layout(prev_to_copy, node):
-            # Remove node and the q/dq around it only
-            # Get the original quantized tensor (input to dq_node)
-            original_q_tensor = dq_node.args[0]
-            if would_reuse_output_node(q_node, original_q_tensor):
-                # Keep the q/dq parameters on the copy that writes the output.
-                node.target = exir_ops.edge.aten.clone.default
-                node.kwargs = {}
-                return True
-
-            # Replace all users of q_node with the original quantized tensor
-            q_node.replace_all_uses_with(original_q_tensor)
-
-            self._safe_remove_node(q_node, graph)
-            self._safe_remove_node(node, graph)
-            self._safe_remove_node(dq_node, graph)
-            return True
+        for redundant_node in redundant_nodes:
+            self._safe_remove_node(redundant_node, graph)
+        return True
 
     def call(self, graph_module: torch.fx.GraphModule):
         graph = graph_module.graph

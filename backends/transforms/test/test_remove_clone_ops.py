@@ -395,6 +395,33 @@ class TestRemoveCloneOpsTransform(TestCase):
                     self.assertIn(second.target, RemoveCloneOpsTransform.clone_ops)
                     self.assertIs(second.args[0], first)
 
+    def test_sibling_quantized_output_clones(self):
+        class SiblingClones(torch.nn.Module):
+            def forward(self, x):
+                qd = torch.ops.quantized_decomposed
+                qparams = (0.125, 0, -128, 127, torch.int8)
+                first = qd.quantize_per_tensor.default(x, *qparams)
+                y = qd.dequantize_per_tensor.default(first, *qparams)
+                return (
+                    qd.quantize_per_tensor.default(y.clone(), *qparams),
+                    qd.quantize_per_tensor.default(y.clone(), *qparams),
+                )
+
+        x = torch.randn(2, 3)
+        model = SiblingClones()
+        for preserve in (False, True):
+            with self.subTest(preserve=preserve):
+                edge = self._to_edge(model, x, skip_dim_order=False)
+                program = edge.transform(
+                    [RemoveCloneOpsTransform(preserve_input_output_copies=preserve)]
+                ).exported_program()
+                first, second = program.graph.output_node().args[0]
+                self.assertEqual(first.args[0].op, "placeholder")
+                self.assertEqual(first is not second, preserve)
+                torch.testing.assert_close(
+                    program.module()(x), model(x), rtol=0, atol=0
+                )
+
     def test_returned_input_clone_and_internal_clone(self):
         """Verify the pass keeps the input's output clone and folds the internal clone."""
 
