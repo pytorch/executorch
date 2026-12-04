@@ -121,21 +121,21 @@ def conv_output_dim(
 
 
 @register_tosa_op(
-    "CONV2D(Tensor input, "
-    "Tensor weight, "
-    "Tensor? bias, "
-    "int[2] stride, "
-    "SymInt[4] pad, "
-    "int[2] dilation) -> Tensor",  # schema
-    TosaSpecification.all_versions_and_profiles(),  # target TOSA specifications
+    "CONV2D(Tensor input, Tensor weight, Tensor? bias, SymInt[4] pad, int[2] stride, int[2] dilation, Scalar input_zp, Scalar weight_zp, *, bool local_bound=False, str acc_type) -> Tensor",
+    TosaSpecification.all_versions_and_profiles(),
 )
 def CONV2D(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: Optional[torch.Tensor],
-    stride: list[int],
     pad: list[int | torch.SymInt],
+    stride: list[int],
     dilation: list[int],
+    input_zp: int | float,
+    weight_zp: int | float,
+    *,
+    local_bound: bool = False,
+    acc_type: str,
 ) -> torch.Tensor:
     tosa_spec = get_context_spec()
 

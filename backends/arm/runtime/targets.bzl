@@ -178,6 +178,7 @@ def define_common_targets():
             "VGFExecutionStats.cpp",
             "VGFNeuralStatistics.cpp",
             "VGFSetup.cpp",
+            "VGFValidation.cpp",
             "VGFZeroCopy.cpp",
             # Volk must be compiled directly into this target so its global
             # function-pointer variables live in the same linkage unit.
@@ -188,11 +189,13 @@ def define_common_targets():
         ],
         exported_headers = [
             "VGFBoundaryIO.h",
+            "VGFCommandStream.h",
             "VGFExecutionStats.h",
             "VGFMutableAlias.h",
             "VGFNeuralStatistics.h",
             "VGFSetup.h",
             "VGFShapeUtils.h",
+            "VGFValidation.h",
             "VGFVulkanFeatures.h",
             "VGFZeroCopy.h",
             "VGFSharedDevice.h",
@@ -221,10 +224,10 @@ def define_common_targets():
         exported_deps = [
             "fbsource//third-party/vulkan-headers-1.4.343/v1.4.343/src:volk_arm",
             "//executorch/backends/vulkan_shared:runtime",
+            "//executorch/runtime/core:core",
         ],
         deps = [
             "//executorch/runtime/backend:interface",
-            "//executorch/runtime/core:core",
             "fbsource//third-party/pypi/ai-ml-sdk-vgf-library/0.11.0:vgf",
             "fbsource//third-party/vulkan-headers-1.4.343/v1.4.343/src:vulkan-headers",
         ],
