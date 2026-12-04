@@ -20,7 +20,7 @@
 
 #include <executorch/backends/vulkan/runtime/graph/ops/utils/ShaderNameUtils.h>
 
-#include <optional>
+#include <memory>
 
 namespace vkcompute {
 
@@ -362,10 +362,10 @@ void add_linear_tiled_node(
   // The weight panel variants always bind a bias, so that one variant serves
   // both cases; without a bias, a dummy tensor fills the binding.
   const bool bind_bias = has_bias || weight_tile_n4 > 0;
-  std::optional<TmpTensor> dummy_bias;
+  std::unique_ptr<TmpTensor> dummy_bias;
   ValueRef bias = packed_bias;
   if (bind_bias && !has_bias) {
-    dummy_bias.emplace(
+    dummy_bias = std::make_unique<TmpTensor>(
         &graph,
         std::vector<int64_t>{1},
         graph.dtype_of(out),
