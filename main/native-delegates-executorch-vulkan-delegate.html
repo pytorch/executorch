@@ -1895,6 +1895,128 @@ document.write(`
 <h1>The ExecuTorch Vulkan Backend<a class="headerlink" href="#the-executorch-vulkan-backend" title="Link to this heading">#</a></h1>
 <p>Please see the <a class="reference internal" href="backends/vulkan/vulkan-overview.html"><span class="std std-doc">Vulkan Backend Overview</span></a>
 to learn more about the ExecuTorch Vulkan Backend.</p>
+<section id="developing-with-ai-coding-agents">
+<h2>Developing with AI Coding Agents<a class="headerlink" href="#developing-with-ai-coding-agents" title="Link to this heading">#</a></h2>
+<p>The repo ships skills for developing ET-VK with Claude Code (or any agent that
+reads <code class="docutils literal notranslate"><span class="pre">.claude/skills/</span></code>):</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>Skill</p></th>
+<th class="head"><p>Covers</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><span class="xref myst"><code class="docutils literal notranslate"><span class="pre">etvk-oss-dev-load</span></code></span></p></td>
+<td><p>Core reference: source map, data flow, CI, and rules for benchmarking on Android GPUs. Load once before ET-VK work.</p></td>
+</tr>
+<tr class="row-odd"><td><p><span class="xref myst"><code class="docutils literal notranslate"><span class="pre">etvk-oss-implement-optimize-operator-kb</span></code></span></p></td>
+<td><p>Implementing, testing, and optimizing operators: GLSL shaders, YAML codegen, C++ dispatch, storage and layouts, <code class="docutils literal notranslate"><span class="pre">etvk_ops_bench</span></code>, and GPU profiling.</p></td>
+</tr>
+<tr class="row-even"><td><p><span class="xref myst"><code class="docutils literal notranslate"><span class="pre">etvk-oss-model-validate-debug-benchmark-profile</span></code></span></p></td>
+<td><p>Exporting models, validating outputs, benchmarking latency, profiling per-op timing, and debugging wrong outputs.</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>Start each session with <code class="docutils literal notranslate"><span class="pre">/etvk-oss-dev-load</span></code>. Then describe the goal in plain
+language, naming a skill if needed:</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>Task</p></th>
+<th class="head"><p>Example prompt</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>Fix wrong output</p></td>
+<td><p>“Validate <code class="docutils literal notranslate"><span class="pre">&lt;model&gt;.pte</span></code> against the eager reference on <code class="docutils literal notranslate"><span class="pre">&lt;device&gt;</span></code>, find the operator that produces wrong output, and fix it with a regression test.”</p></td>
+</tr>
+<tr class="row-odd"><td><p>Add an operator</p></td>
+<td><p>“Use <code class="docutils literal notranslate"><span class="pre">etvk-oss-implement-optimize-operator-kb</span></code> to implement <code class="docutils literal notranslate"><span class="pre">&lt;operator&gt;</span></code> in ET-VK, register it in the op registry, and add correctness coverage that runs in CI.”</p></td>
+</tr>
+<tr class="row-even"><td><p>Optimize an operator</p></td>
+<td><p>“Optimize <code class="docutils literal notranslate"><span class="pre">&lt;operator&gt;</span></code> for these shapes on <code class="docutils literal notranslate"><span class="pre">&lt;device&gt;</span></code>. Validate correctness first, then compare the parent and candidate builds with A-B-B-A runs, and report GPU clocks and thermal state.”</p></td>
+</tr>
+<tr class="row-odd"><td><p>Enable a new model</p></td>
+<td><p>“Export <code class="docutils literal notranslate"><span class="pre">&lt;model&gt;</span></code> to Vulkan, report CPU fallbacks, validate the output, and benchmark it on <code class="docutils literal notranslate"><span class="pre">&lt;device&gt;</span></code>.”</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<section id="tips-for-optimization-work">
+<h3>Tips for optimization work<a class="headerlink" href="#tips-for-optimization-work" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p><strong>Test on a diverse range of GPUs.</strong> Performance differs across GPU brands
+(Adreno, Mali, Xclipse, PowerVR) and across generations within a brand.</p></li>
+<li><p><strong>Watch for gating that is too narrow.</strong> Agents tend to restrict an
+optimization to the devices they validated on, e.g. gating a new code path on
+Adreno because they only tested Adreno GPUs.</p>
+<ul>
+<li><p>Many optimizations, such as tiling or reducing the work in a shader, don’t
+depend on the GPU architecture at all.</p></li>
+<li><p>Make gating as broad as possible: a GPU family or generation rather than
+specific GPU names, and categories of shapes (e.g. reduction dim above or
+below a threshold) rather than specific input shapes.</p></li>
+</ul>
+</li>
+<li><p><strong>Optimize on one device first, then generalize.</strong> Device access is the main
+bottleneck. Have the agent focus on one device (or a small group) until the
+result is acceptable, then test on other devices and generalize.</p></li>
+<li><p><strong>Keep devices cool.</strong> Phones heat up during experiments, which throttles
+clocks and slows iteration. A fan or a cold drink against the phone helps.</p></li>
+</ul>
+</section>
+<section id="review-before-submitting-a-pr">
+<h3>Review before submitting a PR<a class="headerlink" href="#review-before-submitting-a-pr" title="Link to this heading">#</a></h3>
+<p>Before opening a PR, check out your top commit and ask your agent for an
+independent review:</p>
+<div class="highlight-default notranslate"><div class="highlight"><pre><span></span>For the commits on this branch (double check which commit is checked out):
+
+Spawn an independent reviewer subagent to perform an adversarial review of the
+changes. In addition to general code review guidance, instruct the reviewer to
+consider:
+
+- How could the changes break, or be broken?
+- Could other parts of the codebase break because of the changes?
+- How can the code be structured to be easier to maintain? Can existing code be
+  shared or reused? Can new code be written more compactly?
+- Is there sufficient test coverage for the changes? Can the changes be proven
+  to be correct?
+- Are ET-VK best practices (such as those in the
+  etvk-oss-implement-optimize-operator-kb skill) followed?
+
+For each commit, the reviewer should report a recommendation ("Land as-is" or
+"Requires Changes"), headline results, and findings, each tagged with a
+severity and a short identifier (e.g. A1) and a proposed fix.
+
+The reviewer may write and run ad-hoc tests or code changes to stress test the
+code, and try potential fixes, but must not commit or amend any code.
+
+When the findings are in, evaluate each one and fix those with merit, keeping
+any performance or functionality improvements intact.
+</pre></div>
+</div>
+<p>Once the automated review completes, skim the changes yourself. Common things
+to look out for:</p>
+<ul class="simple">
+<li><p>C++ dispatch code</p>
+<ul>
+<li><p>Check that gating logic isn’t too narrow, such as an optimization limited
+to one GPU family or to specific input shapes (see
+<a class="reference internal" href="#tips-for-optimization-work">Tips for optimization work</a>).</p></li>
+<li><p>Reuse existing abstractions (classes, functions) wherever possible.</p></li>
+</ul>
+</li>
+<li><p>GLSL / YAML shader code</p>
+<ul>
+<li><p>Extend an existing shader template with extra YAML entries rather than
+adding a new, slightly different template.</p></li>
+<li><p>Prefer a specialization constant over a new shader variant to control a
+branch. Extra variants increase binary size.</p></li>
+</ul>
+</li>
+</ul>
+</section>
+</section>
 </section>
 
 
@@ -1969,6 +2091,22 @@ to learn more about the ExecuTorch Vulkan Backend.</p>
               
                 <div class="bd-sidebar-secondary bd-toc">
 <div class="sidebar-secondary-items sidebar-secondary__inner">
+    
+       <div class="sidebar-secondary-item">
+<div
+    id="pst-page-navigation-heading-2"
+    class="page-toc tocsection onthispage">
+    <i class="fa-solid fa-list"></i> On this page
+  </div>
+  <nav class="bd-toc-nav page-toc" aria-labelledby="pst-page-navigation-heading-2">
+    <ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#developing-with-ai-coding-agents">Developing with AI Coding Agents</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tips-for-optimization-work">Tips for optimization work</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#review-before-submitting-a-pr">Review before submitting a PR</a></li>
+</ul>
+</li>
+</ul>
+  </nav></div>
     
        <div class="sidebar-secondary-item">
 
@@ -2192,7 +2330,7 @@ to learn more about the ExecuTorch Vulkan Backend.</p>
        "headline": "The ExecuTorch Vulkan Backend",
        "description": "PyTorch Documentation. Explore PyTorch, an open-source machine learning library that accelerates the path from research prototyping to production deployment.",
        "url": "/native-delegates-executorch-vulkan-delegate.html",
-       "articleBody": "The ExecuTorch Vulkan Backend# Please see the Vulkan Backend Overview to learn more about the ExecuTorch Vulkan Backend.",
+       "articleBody": "The ExecuTorch Vulkan Backend# Please see the Vulkan Backend Overview to learn more about the ExecuTorch Vulkan Backend. Developing with AI Coding Agents# The repo ships skills for developing ET-VK with Claude Code (or any agent that reads .claude/skills/): Skill Covers etvk-oss-dev-load Core reference: source map, data flow, CI, and rules for benchmarking on Android GPUs. Load once before ET-VK work. etvk-oss-implement-optimize-operator-kb Implementing, testing, and optimizing operators: GLSL shaders, YAML codegen, C++ dispatch, storage and layouts, etvk_ops_bench, and GPU profiling. etvk-oss-model-validate-debug-benchmark-profile Exporting models, validating outputs, benchmarking latency, profiling per-op timing, and debugging wrong outputs. Start each session with /etvk-oss-dev-load. Then describe the goal in plain language, naming a skill if needed: Task Example prompt Fix wrong output \u201cValidate \u003cmodel\u003e.pte against the eager reference on \u003cdevice\u003e, find the operator that produces wrong output, and fix it with a regression test.\u201d Add an operator \u201cUse etvk-oss-implement-optimize-operator-kb to implement \u003coperator\u003e in ET-VK, register it in the op registry, and add correctness coverage that runs in CI.\u201d Optimize an operator \u201cOptimize \u003coperator\u003e for these shapes on \u003cdevice\u003e. Validate correctness first, then compare the parent and candidate builds with A-B-B-A runs, and report GPU clocks and thermal state.\u201d Enable a new model \u201cExport \u003cmodel\u003e to Vulkan, report CPU fallbacks, validate the output, and benchmark it on \u003cdevice\u003e.\u201d Tips for optimization work# Test on a diverse range of GPUs. Performance differs across GPU brands (Adreno, Mali, Xclipse, PowerVR) and across generations within a brand. Watch for gating that is too narrow. Agents tend to restrict an optimization to the devices they validated on, e.g. gating a new code path on Adreno because they only tested Adreno GPUs. Many optimizations, such as tiling or reducing the work in a shader, don\u2019t depend on the GPU architecture at all. Make gating as broad as possible: a GPU family or generation rather than specific GPU names, and categories of shapes (e.g. reduction dim above or below a threshold) rather than specific input shapes. Optimize on one device first, then generalize. Device access is the main bottleneck. Have the agent focus on one device (or a small group) until the result is acceptable, then test on other devices and generalize. Keep devices cool. Phones heat up during experiments, which throttles clocks and slows iteration. A fan or a cold drink against the phone helps. Review before submitting a PR# Before opening a PR, check out your top commit and ask your agent for an independent review: For the commits on this branch (double check which commit is checked out): Spawn an independent reviewer subagent to perform an adversarial review of the changes. In addition to general code review guidance, instruct the reviewer to consider: - How could the changes break, or be broken? - Could other parts of the codebase break because of the changes? - How can the code be structured to be easier to maintain? Can existing code be shared or reused? Can new code be written more compactly? - Is there sufficient test coverage for the changes? Can the changes be proven to be correct? - Are ET-VK best practices (such as those in the etvk-oss-implement-optimize-operator-kb skill) followed? For each commit, the reviewer should report a recommendation (\"Land as-is\" or \"Requires Changes\"), headline results, and findings, each tagged with a severity and a short identifier (e.g. A1) and a proposed fix. The reviewer may write and run ad-hoc tests or code changes to stress test the code, and try potential fixes, but must not commit or amend any code. When the findings are in, evaluate each one and fix those with merit, keeping any performance or functionality improvements intact. Once the automated review completes, skim the changes yourself. Common things to look out for: C++ dispatch code Check that gating logic isn\u2019t too narrow, such as an optimization limited to one GPU family or to specific input shapes (see Tips for optimization work). Reuse existing abstractions (classes, functions) wherever possible. GLSL / YAML shader code Extend an existing shader template with extra YAML entries rather than adding a new, slightly different template. Prefer a specialization constant over a new shader variant to control a branch. Extra variants increase binary size.",
        "author": {
          "@type": "Organization",
          "name": "PyTorch Contributors",
