@@ -8,7 +8,6 @@ linear_vec_gemv:
   parameter_names_with_default_values:
     DTYPE: float
     STORAGE: texture3d
-    HAS_BIAS: false
   generate_variant_forall:
     STORAGE:
       - VALUE: texture3d
@@ -18,5 +17,3 @@ linear_vec_gemv:
       - VALUE: half
   shader_variants:
     - NAME: linear_vec_gemv
-    - NAME: linear_vec_gemv_bias
-      HAS_BIAS: true

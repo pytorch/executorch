@@ -18,9 +18,10 @@ $if STORAGE == "buffer":
   #define OUTPUT_BUFFER
   #define INPUT_BUFFER
 #define WEIGHT_BUFFER
-$if HAS_BIAS:
-  #define HAS_BIAS
-$if STORAGE == "buffer" and HAS_BIAS:
+// The bias is always bound; the apply_bias specialization constant says
+// whether to add it.
+#define HAS_BIAS
+$if STORAGE == "buffer":
   #define BIAS_BUFFER
 
 // One output block per invocation; the K reduction is split across the local
@@ -42,27 +43,23 @@ layout(std430) buffer;
 ${layout_declare_tensor(B, "w", "t_output", DTYPE, STORAGE, is_scalar_array=False)}
 ${layout_declare_tensor(B, "r", "t_mat1", DTYPE, STORAGE, is_scalar_array=False)}
 ${layout_declare_tensor(B, "r", "t_weight_packed", DTYPE, "buffer", is_scalar_array=False)}
-$if HAS_BIAS:
-  ${layout_declare_tensor(B, "r", "t_bias", DTYPE, STORAGE, is_scalar_array=False)}
+${layout_declare_tensor(B, "r", "t_bias", DTYPE, STORAGE, is_scalar_array=False)}
 
 ${layout_declare_ubo(B, "ivec4", "mat1_sizes")}
 ${layout_declare_ubo(B, "ivec4", "out_sizes")}
-$if HAS_BIAS:
-  ${layout_declare_ubo(B, "ivec4", "bias_sizes")}
+${layout_declare_ubo(B, "ivec4", "bias_sizes")}
 
-$if HAS_BIAS:
-  layout(push_constant) uniform restrict Block {
-    int weight_B;
-    float alpha;
-    float beta;
-  };
-$else:
-  layout(push_constant) uniform restrict Block {
-    int weight_B;
-  };
+layout(push_constant) uniform restrict Block {
+  int weight_B;
+  float alpha;
+  float beta;
+};
 
 layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;
 
+${layout_declare_spec_const(C, "bool", "apply_bias", "false")}
+// Unused; declared so that the constant IDs match linear_vec.
+${layout_declare_spec_const(C, "bool", "single_batch", "false")}
 // Output blocks per weight panel; see pack_fp_linear_weight.
 ${layout_declare_spec_const(C, "int", "weight_tile_n4", "2")}
 
@@ -134,9 +131,9 @@ void main() {
 
   if (ly == 0) {
     out_tile.data[0][0] = partials[lx];
-#ifdef HAS_BIAS
-    apply_bias_vec(out_tile, n4, 0, N4, N);
-#endif
+    if (apply_bias) {
+      apply_bias_vec(out_tile, n4, 0, N4, N);
+    }
     store_matmul_out_tile_with_checks(out_tile, n4, 0, b, N4, M);
   }
 }

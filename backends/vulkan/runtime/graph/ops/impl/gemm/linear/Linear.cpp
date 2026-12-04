@@ -20,6 +20,8 @@
 
 #include <executorch/backends/vulkan/runtime/graph/ops/utils/ShaderNameUtils.h>
 
+#include <optional>
+
 namespace vkcompute {
 
 struct LinearIntParams final {
@@ -219,16 +221,12 @@ vkapi::ShaderInfo pick_linear_shader(
     const bool interleaved_rows = graph->get_bool(resize_args.at(3));
     std::string kernel_name = gemv ? "linear_vec_gemv" : "linear_vec";
     kernel_name.reserve(kShaderNameReserve);
-    kernel_name += has_bias ? "_bias" : "";
     if (!gemv && interleaved_rows) {
       kernel_name += "_panel_r4n16";
       kernel_name += use_fp32_accumulation(*graph, input, out) ? "_acc32" : "";
     } else if (!gemv) {
       kernel_name += weight_tile_n4 == 4 ? "_panel_n16" : "_panel_n8";
       kernel_name += use_fp32_accumulation(*graph, input, out) ? "_acc32" : "";
-      if (graph->dim_of(out) >= 3 && graph->size_at<uint32_t>(-3, out) > 1u) {
-        kernel_name += "_batched";
-      }
     }
     add_storage_type_suffix(kernel_name, graph->storage_type_of(out));
     if (!gemv) {
@@ -361,23 +359,46 @@ void add_linear_tiled_node(
   ValueRef interleaved_rows_ref =
       graph.add_scalar(weight_tile_n4 == 4 && use_interleaved_rows(graph, out));
 
+  // The weight panel variants always bind a bias, so that one variant serves
+  // both cases; without a bias, a dummy tensor fills the binding.
+  const bool bind_bias = has_bias || weight_tile_n4 > 0;
+  std::optional<TmpTensor> dummy_bias;
+  ValueRef bias = packed_bias;
+  if (bind_bias && !has_bias) {
+    dummy_bias.emplace(
+        &graph,
+        std::vector<int64_t>{1},
+        graph.dtype_of(out),
+        graph.storage_type_of(out),
+        utils::kWidthPacked);
+    bias = dummy_bias->vref;
+  }
+
   std::vector<ValueRef> read_inputs = {input, packed_weight};
-  if (has_bias) {
-    read_inputs.push_back(packed_bias);
+  if (bind_bias) {
+    read_inputs.push_back(bias);
   }
 
   std::vector<PushConstantDataInfo> push_constants = {
       PushConstantDataInfo(&int_params, sizeof(LinearIntParams)),
   };
-  if (has_bias) {
+  if (bind_bias) {
     push_constants.push_back(
         PushConstantDataInfo(&bias_params, sizeof(LinearBiasParams)));
   }
 
   vkapi::ParamsBindList shader_params = {
       graph.sizes_ubo(input), graph.sizes_ubo(out)};
-  if (has_bias) {
-    shader_params.append(graph.sizes_ubo(packed_bias));
+  if (bind_bias) {
+    shader_params.append(graph.sizes_ubo(bias));
+  }
+
+  // Resizing never adds batches.
+  const bool single_batch =
+      graph.dim_of(out) < 3 || graph.size_at<int64_t>(-3, out) == 1;
+  vkapi::SpecVarList spec_vars;
+  if (weight_tile_n4 > 0) {
+    spec_vars = {has_bias, single_batch, weight_tile_n4};
   }
 
   graph.execute_nodes().emplace_back(new DynamicDispatchNode(
@@ -392,8 +413,7 @@ void add_linear_tiled_node(
       // Push Constants
       push_constants,
       // Specialization Constants
-      weight_tile_n4 > 0 ? vkapi::SpecVarList{weight_tile_n4}
-                         : vkapi::SpecVarList{},
+      spec_vars,
       // Resize Args
       {orig_N_ref, has_bias_ref, weight_tile_n4_ref, interleaved_rows_ref},
       // Resizing Logic

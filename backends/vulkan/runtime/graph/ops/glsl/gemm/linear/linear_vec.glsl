@@ -30,13 +30,13 @@ $if WEIGHT_STORAGE == "buffer":
 $if WEIGHT_PANEL:
   #define WEIGHT_PANEL
   #define WEIGHT_TILE_N4 TILE_N4
-$if SINGLE_BATCH:
-  #define SINGLE_BATCH
 $if INTERLEAVED_ROWS:
   #define INTERLEAVED_ROWS
-$if HAS_BIAS:
+// Weight panel variants always bind a bias; the apply_bias specialization
+// constant says whether to add it.
+$if HAS_BIAS or WEIGHT_PANEL:
   #define HAS_BIAS
-$if STORAGE == "buffer" and HAS_BIAS:
+$if STORAGE == "buffer" and (HAS_BIAS or WEIGHT_PANEL):
   #define BIAS_BUFFER
 
 #define TILE_M4 ${TILE_M4}
@@ -58,15 +58,15 @@ layout(std430) buffer;
 ${layout_declare_tensor(B, "w", "t_output", DTYPE, STORAGE, is_scalar_array=False)}
 ${layout_declare_tensor(B, "r", "t_mat1", DTYPE, STORAGE, is_scalar_array=False)}
 ${layout_declare_tensor(B, "r", "t_weight_packed", DTYPE, WEIGHT_STORAGE, is_scalar_array=False)}
-$if HAS_BIAS:
+$if HAS_BIAS or WEIGHT_PANEL:
   ${layout_declare_tensor(B, "r", "t_bias", DTYPE, STORAGE, is_scalar_array=False)}
 
 ${layout_declare_ubo(B, "ivec4", "mat1_sizes")}
 ${layout_declare_ubo(B, "ivec4", "out_sizes")}
-$if HAS_BIAS:
+$if HAS_BIAS or WEIGHT_PANEL:
   ${layout_declare_ubo(B, "ivec4", "bias_sizes")}
 
-$if HAS_BIAS:
+$if HAS_BIAS or WEIGHT_PANEL:
   layout(push_constant) uniform restrict Block {
     int weight_B;
     float alpha;
@@ -78,6 +78,11 @@ $else:
   };
 
 layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;
+
+$if WEIGHT_PANEL:
+  ${layout_declare_spec_const(C, "bool", "apply_bias", "false")}
+  // Whether the output has one batch, so the batch index is a constant.
+  ${layout_declare_spec_const(C, "bool", "single_batch", "false")}
 
 #include "tile_utils/matmul_fp_mat1_tile_load.glslh"
 #include "tile_utils/linear_fp_packed_weight_tile_load.glslh"
@@ -125,9 +130,9 @@ void main() {
   FPInputTile in_tile;
   FPWeightTile w_tile;
 
-#ifdef SINGLE_BATCH
+#ifdef WEIGHT_PANEL
   // A constant batch index makes texel addressing in the K loop cheaper.
-  const int b = 0;
+  const int b = single_batch ? 0 : int(gl_GlobalInvocationID.z);
 #else
   const int b = int(gl_GlobalInvocationID.z);
 #endif
@@ -173,11 +178,13 @@ void main() {
 #endif
 
 #ifdef WEIGHT_PANEL
-#if defined(HAS_BIAS) && defined(INTERLEAVED_ROWS)
+#ifdef INTERLEAVED_ROWS
   // On Adreno 750, loading the bias before the store loop made this variant up
   // to 1.35x faster for long K.
   FPPerOutChannelParams bias_tile;
-  load_bias_params(bias_tile, n4_start, N4);
+  if (apply_bias) {
+    load_bias_params(bias_tile, n4_start, N4);
+  }
 #endif
   // On Mali-G715, this loop, which stops at the first block past N4, made the
   // weight panel variants up to 9% faster than the generic tile store.
@@ -189,15 +196,16 @@ void main() {
     // halves the FP16 accumulation error for long K. Loading it here, rather
     // than before this loop, made long-K Float shapes up to 1.45x faster on
     // Mali-G715.
-#if defined(HAS_BIAS) && defined(INTERLEAVED_ROWS)
-    const VEC4_T bias = bias_tile.data[n4];
-#elif defined(HAS_BIAS) && defined(BIAS_BUFFER)
-    const VEC4_T bias = t_bias[n4_start + n4];
-#elif defined(HAS_BIAS)
-    const VEC4_T bias = VEC4_T(texelFetch(t_bias, ivec3(n4_start + n4, 0, 0), 0));
+    VEC4_T bias = VEC4_T(0);
+    if (apply_bias) {
+#if defined(INTERLEAVED_ROWS)
+      bias = bias_tile.data[n4];
+#elif defined(BIAS_BUFFER)
+      bias = t_bias[n4_start + n4];
 #else
-    const VEC4_T bias = VEC4_T(0);
+      bias = VEC4_T(texelFetch(t_bias, ivec3(n4_start + n4, 0, 0), 0));
 #endif
+    }
     [[unroll]] for (int m = 0; m < TILE_M; ++m) {
       const int row = m_start + m * m_step;
       if (row < M) {
