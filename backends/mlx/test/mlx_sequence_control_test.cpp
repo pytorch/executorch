@@ -47,10 +47,51 @@ std::vector<float> codec_reference(
     const std::vector<float>& rows,
     int dim) {
   std::vector<float> out(rows.size());
-  std::vector<uint8_t> bytes(cache::encoded_row_bytes(storage, dim));
+  std::vector<uint8_t> bytes(cache::encoded_row_bytes(storage, dim).value());
   for (size_t r = 0; r < rows.size() / dim; ++r) {
     cache::encode_row(storage, rows.data() + r * dim, bytes.data(), dim);
     cache::decode_row(storage, bytes.data(), out.data() + r * dim, dim);
+  }
+  return out;
+}
+
+// Causal attention of [H, T, D] rows starting at position 0, computed in
+// double: what a cache holding exactly `k` and `v` must return.
+std::vector<float> reference_attention(
+    const std::vector<float>& q,
+    const std::vector<float>& k,
+    const std::vector<float>& v,
+    int heads,
+    int tokens,
+    int dim,
+    float scale) {
+  std::vector<float> out(q.size());
+  for (int h = 0; h < heads; ++h) {
+    for (int t = 0; t < tokens; ++t) {
+      std::vector<double> scores(t + 1);
+      double top = -INFINITY;
+      for (int u = 0; u <= t; ++u) {
+        double dot = 0.0;
+        for (int d = 0; d < dim; ++d) {
+          dot += double{q[(h * tokens + t) * dim + d]} *
+              k[(h * tokens + u) * dim + d];
+        }
+        scores[u] = dot * scale;
+        top = std::max(top, scores[u]);
+      }
+      double total = 0.0;
+      for (double& x : scores) {
+        x = std::exp(x - top);
+        total += x;
+      }
+      for (int d = 0; d < dim; ++d) {
+        double acc = 0.0;
+        for (int u = 0; u <= t; ++u) {
+          acc += scores[u] * v[(h * tokens + u) * dim + d];
+        }
+        out[(h * tokens + t) * dim + d] = static_cast<float>(acc / total);
+      }
+    }
   }
   return out;
 }
@@ -377,29 +418,28 @@ TEST_P(MLXSequenceControlTest, HalfAndBFloat16StorageCastsBeforeAttention) {
 }
 
 // A quantized layer stores each K/V row rounded through its codec (MLX has no
-// packed path, so Auto and Emulated agree). With zero Q/K each query averages
-// the values it sees, which must be the codec's values.
+// packed path, so Auto and Emulated agree): attention matches the reference
+// over the codec's K and V.
 TEST_P(MLXSequenceControlTest, EmulatedQuantizedStorageHoldsTheCodecValues) {
   using namespace ::mlx::core;
   constexpr int kDimQ = 32;
   constexpr int kTokens = 3;
-  const std::vector<float> rows = random_rows(kHeads * kTokens * kDimQ, 11);
+  constexpr float kScale = 0.25f;
+  const size_t n = kHeads * kTokens * kDimQ;
+  const std::vector<float> q = random_rows(n, 5);
+  const std::vector<float> k = random_rows(n, 7);
+  const std::vector<float> v = random_rows(n, 11);
   for (const auto storage :
        {cache::KVStorage::Q4_1, cache::KVStorage::Q4_GS32_ZPF16}) {
     SCOPED_TRACE(static_cast<int>(storage));
-    const std::vector<float> want = codec_reference(storage, rows, kDimQ);
-    std::vector<float> means(want.size());
-    for (int h = 0; h < kHeads; ++h) {
-      for (int t = 0; t < kTokens; ++t) {
-        for (int d = 0; d < kDimQ; ++d) {
-          float sum = 0.0f;
-          for (int u = 0; u <= t; ++u) {
-            sum += want[(h * kTokens + u) * kDimQ + d];
-          }
-          means[(h * kTokens + t) * kDimQ + d] = sum / (t + 1);
-        }
-      }
-    }
+    const std::vector<float> want = reference_attention(
+        q,
+        codec_reference(storage, k, kDimQ),
+        codec_reference(storage, v, kDimQ),
+        kHeads,
+        kTokens,
+        kDimQ,
+        kScale);
     for (const auto impl :
          {cache::KVQuantImpl::Auto, cache::KVQuantImpl::Emulated}) {
       SCOPED_TRACE(static_cast<int>(impl));
@@ -413,17 +453,75 @@ TEST_P(MLXSequenceControlTest, EmulatedQuantizedStorageHoldsTheCodecValues) {
             cell_->cell.declare_step(std::vector<int32_t>(kTokens, cell_->id)));
       }
       const Shape shape{1, kHeads, kTokens, kDimQ};
-      const auto out = attention_->attend(
+      // A malformed V is refused before the step takes any cell, so the same
+      // step still runs afterwards.
+      EXPECT_ANY_THROW(attention_->attend(
           0,
           {0, 1, 2},
           zeros(shape, float32),
           zeros(shape, float32),
-          array(rows.data(), shape),
-          1.0f,
+          zeros({kHeads, kTokens, kDimQ}, float32),
+          kScale,
+          {}));
+      const auto out = attention_->attend(
+          0,
+          {0, 1, 2},
+          array(q.data(), shape),
+          array(k.data(), shape),
+          array(v.data(), shape),
+          kScale,
           {});
-      EXPECT_TRUE(allclose(out, array(means.data(), shape), 1e-5f));
+      EXPECT_TRUE(allclose(out, array(want.data(), shape), 1e-4f));
     }
   }
+}
+
+// A fork keeps its parent's storage: a token appended to the fork is rounded
+// like the parent's.
+TEST(MLXSequenceCacheStorageTest, ForkKeepsQuantizedStorage) {
+  using namespace ::mlx::core;
+  constexpr int kHeads = 2;
+  constexpr int kDimQ = 32;
+  constexpr int kTokens = 4;
+  constexpr float kScale = 0.25f;
+  const size_t n = kHeads * kTokens * kDimQ;
+  const std::vector<float> q = random_rows(n, 13);
+  const std::vector<float> k = random_rows(n, 17);
+  const std::vector<float> v = random_rows(n, 19);
+  const cache::KVStorage storage = cache::KVStorage::Q4_1;
+  const std::vector<float> want = reference_attention(
+      q,
+      codec_reference(storage, k, kDimQ),
+      codec_reference(storage, v, kDimQ),
+      kHeads,
+      kTokens,
+      kDimQ,
+      kScale);
+  auto args =
+      flat_config(16, 1, kHeads, kDimQ, static_cast<int>(ScalarType::Float), 2);
+  args.config.max_write = kTokens;
+  args.config.layer_storage = {storage};
+  MLXSequenceCache parent(args.geometry, args.config);
+  const auto rows = [&](const std::vector<float>& x, int t0, int len) {
+    std::vector<float> out;
+    for (int h = 0; h < kHeads; ++h) {
+      const auto at = x.begin() + (h * kTokens + t0) * kDimQ;
+      out.insert(out.end(), at, at + len * kDimQ);
+    }
+    return array(out.data(), Shape{1, kHeads, len, kDimQ});
+  };
+  (void)parent.attend(
+      0, {0, 1, 2}, rows(q, 0, 3), rows(k, 0, 3), rows(v, 0, 3), kScale, {});
+  MLXSequenceCache fork(parent, 3);
+  const auto out = fork.attend(
+      0, {3}, rows(q, 3, 1), rows(k, 3, 1), rows(v, 3, 1), kScale, {});
+  std::vector<float> last;
+  for (int h = 0; h < kHeads; ++h) {
+    const auto at = want.begin() + (h * kTokens + 3) * kDimQ;
+    last.insert(last.end(), at, at + kDimQ);
+  }
+  EXPECT_TRUE(
+      allclose(out, array(last.data(), Shape{1, kHeads, 1, kDimQ}), 1e-4f));
 }
 
 TEST_P(MLXSequenceControlTest, RewindAppendAndClearReuse) {
@@ -900,8 +998,13 @@ TEST(MLXKVCodecTest, EmulatedStorageMatchesTheCodecReference) {
         static_cast<float>(executorch::runtime::etensor::BFloat16(rows[i]));
   }
   for (int j = 0; j < kDim; ++j) {
-    // Row 0: 0..15 then halves, so x / scale - offset hits .5 ties.
+    // Row 0: 0..15 then halves, so x / scale - zp hits .5 ties.
     rows[j] = j < 32 ? static_cast<float>(j % 16) : 0.5f * (j % 31);
+  }
+  for (int j = 0; j < 32; ++j) {
+    // Row 1 opens with an F32 group far from 0 with a tiny span, whose zero
+    // point needs the larger scale to fit FP16.
+    rows[kDim + j] = 1.0f + 3e-6f * static_cast<float>(j);
   }
   for (const auto storage :
        {cache::KVStorage::Q4_1, cache::KVStorage::Q4_GS32_ZPF16}) {
@@ -913,10 +1016,13 @@ TEST(MLXKVCodecTest, EmulatedStorageMatchesTheCodecReference) {
     ASSERT_EQ(y.dtype(), float32);
     const float* got = y.data<float>();
     size_t mismatches = 0;
+    size_t non_finite = 0;
     for (size_t i = 0; i < want.size(); ++i) {
       mismatches += got[i] != want[i];
+      non_finite += !std::isfinite(got[i]);
     }
     EXPECT_EQ(mismatches, 0u);
+    EXPECT_EQ(non_finite, 0u);
   }
   const array x(rows.data(), Shape{1, 2, 5, kDim});
   EXPECT_EQ(emulate_kv_storage(x, cache::KVStorage::FP32, gpu).id(), x.id());

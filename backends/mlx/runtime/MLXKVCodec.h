@@ -8,15 +8,30 @@
 
 #pragma once
 
+#include <atomic>
 #include <stdexcept>
 
 #include <mlx/mlx.h>
 
 #include <executorch/extension/llm/cache/cache.h>
+#include <executorch/runtime/platform/log.h>
 
 namespace executorch {
 namespace backends {
 namespace mlx {
+
+// MLX has no compressed K/V storage, so kv_quant_impl = auto falls back to
+// emulated storage; says so once per process.
+inline void note_emulated_kv_storage(
+    const ::executorch::extension::llm::cache::CacheConfig& cfg) {
+  static std::atomic<bool> noted{false};
+  if (cfg.uses_quantized_storage() && !noted.exchange(true)) {
+    ET_LOG(
+        Info,
+        "mlx cache: quantized K/V layers are emulated, rounded through their "
+        "format and stored as kv_dtype, with no memory saving");
+  }
+}
 
 // Emulated quantized KV storage: K/V rows along the last axis rounded through
 // the storage type's quantize and dequantize, as kv_codec.h defines them, and
@@ -58,10 +73,32 @@ inline ::mlx::core::array emulate_kv_storage(
     mx::array span = mx::subtract(hi, lo, s);
     span = mx::where(
         mx::greater(span, mx::array(0.0f), s), span, mx::abs(hi, s), s);
-    const mx::array scale = through_half(mx::maximum(
+    mx::array scale = through_half(mx::maximum(
         mx::multiply(span, mx::array(0x1.111112p-4f), s),
         mx::array(0x1p-24f),
         s));
+    // A zero point beyond FP16's range takes the smallest FP16 scale that
+    // keeps |lo / scale| <= 65504, as kv_codec.h does.
+    const mx::array alo = mx::abs(lo, s);
+    mx::array fit =
+        mx::astype(mx::divide(alo, mx::array(65504.0f), s), mx::float16, s);
+    fit = mx::where(
+        mx::less(
+            mx::multiply(
+                mx::astype(fit, mx::float32, s), mx::array(65504.0f), s),
+            alo,
+            s),
+        mx::view(
+            mx::add(mx::view(fit, mx::uint16, s), mx::array(1, mx::uint16), s),
+            mx::float16,
+            s),
+        fit,
+        s);
+    scale = mx::where(
+        mx::isinf(mx::astype(mx::divide(lo, scale, s), mx::float16, s), s),
+        mx::astype(fit, mx::float32, s),
+        scale,
+        s);
     const mx::array zp = through_half(mx::divide(lo, scale, s));
     const mx::array q = mx::clip(
         mx::round(mx::subtract(mx::divide(g, scale, s), zp, s), 0, s),
@@ -74,7 +111,8 @@ inline ::mlx::core::array emulate_kv_storage(
   }
   // ggml's quantize_row_q4_1_ref: FP32 min and range pick the codes (rounded
   // half up; codes are never negative, so floor(x + 0.5)), FP16 d and min
-  // decode them as q * d + min.
+  // decode them as q * d + min. A NaN code (a range whose reciprocal
+  // overflows) is 0, as in kv_codec.h.
   const mx::array lo = mx::min(g, -1, /*keepdims=*/true, s);
   const mx::array hi = mx::max(g, -1, /*keepdims=*/true, s);
   const mx::array d = mx::divide(mx::subtract(hi, lo, s), mx::array(15.0f), s);
@@ -83,7 +121,7 @@ inline ::mlx::core::array emulate_kv_storage(
       mx::divide(mx::array(1.0f), d, s),
       mx::array(0.0f),
       s);
-  const mx::array q = mx::clip(
+  mx::array q = mx::clip(
       mx::floor(
           mx::add(
               mx::multiply(mx::subtract(g, lo, s), id, s), mx::array(0.5f), s),
@@ -91,6 +129,7 @@ inline ::mlx::core::array emulate_kv_storage(
       mx::array(0.0f),
       mx::array(15.0f),
       s);
+  q = mx::where(mx::isnan(q, s), mx::array(0.0f), q, s);
   const mx::array d16 = through_half(d);
   const mx::array m16 = through_half(lo);
   return mx::reshape(mx::add(mx::multiply(q, d16, s), m16, s), x.shape(), s);

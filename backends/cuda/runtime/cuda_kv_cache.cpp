@@ -64,6 +64,16 @@ bool storage_dtype_of(int kv_dtype, slimc10::ScalarType& out) {
   }
 }
 
+// The CUDA caches store every layer in kv_dtype; quantized storage is refused
+// by name rather than as an invalid config.
+bool refuses_quantized_storage(const cache::CacheConfig& cfg) {
+  if (!cfg.uses_quantized_storage()) {
+    return false;
+  }
+  ET_LOG(Error, "offgraph_kv: quantized KV storage is unsupported on CUDA");
+  return true;
+}
+
 // Slots a ring layer needs to serve one step of up to max_write tokens: the
 // step writes all of them before attending, and its earliest query still
 // reads back window - 1 positions. Same formula as cache::RingPolicy and as
@@ -1359,12 +1369,14 @@ std::shared_ptr<cache::Cache> make_cuda_sequence_kv_cache(
     ET_LOG(Error, "offgraph_kv: DFlash is unsupported on CUDA");
     return nullptr;
   }
+  if (refuses_quantized_storage(cfg)) {
+    return nullptr;
+  }
   slimc10::ScalarType storage_dtype = slimc10::ScalarType::BFloat16;
   // Checked before constructing: SequenceCache asserts on an invalid geometry,
   // and returning null lets CacheFactory report the failure instead.
-  if (!cache::valid(geometry, cfg) || cfg.uses_quantized_storage() ||
-      geometry.dflash_block_size || cfg.initial_capacity <= 0 ||
-      cfg.initial_capacity > cfg.capacity ||
+  if (!cache::valid(geometry, cfg) || geometry.dflash_block_size ||
+      cfg.initial_capacity <= 0 || cfg.initial_capacity > cfg.capacity ||
       !storage_dtype_of(cfg.kv_dtype, storage_dtype)) {
     ET_LOG(Error, "offgraph_kv: invalid cache geometry or config");
     return nullptr;
@@ -1387,8 +1399,11 @@ std::shared_ptr<cache::Cache> make_cuda_cell_kv_cache(
     const cache::CacheGeometry& geometry,
     const cache::CacheConfig& cfg) {
   slimc10::ScalarType storage_dtype = slimc10::ScalarType::BFloat16;
-  if (!cache::valid(geometry, cfg) || cfg.uses_quantized_storage() ||
-      cfg.initial_capacity <= 0 || cfg.initial_capacity > cfg.capacity ||
+  if (refuses_quantized_storage(cfg)) {
+    return nullptr;
+  }
+  if (!cache::valid(geometry, cfg) || cfg.initial_capacity <= 0 ||
+      cfg.initial_capacity > cfg.capacity ||
       !storage_dtype_of(cfg.kv_dtype, storage_dtype)) {
     ET_LOG(Error, "offgraph_kv: invalid cache geometry or config");
     return nullptr;
@@ -1422,8 +1437,11 @@ std::shared_ptr<cache::Cache> make_cuda_batched_sequence_kv_cache(
     const cache::CacheGeometry& geometry,
     const cache::CacheConfig& cfg) {
   slimc10::ScalarType storage_dtype = slimc10::ScalarType::BFloat16;
-  if (!cache::valid(geometry, cfg) || cfg.uses_quantized_storage() ||
-      cfg.initial_capacity <= 0 || cfg.initial_capacity > cfg.capacity ||
+  if (refuses_quantized_storage(cfg)) {
+    return nullptr;
+  }
+  if (!cache::valid(geometry, cfg) || cfg.initial_capacity <= 0 ||
+      cfg.initial_capacity > cfg.capacity ||
       !storage_dtype_of(cfg.kv_dtype, storage_dtype)) {
     ET_LOG(Error, "offgraph_kv: invalid cache geometry or config");
     return nullptr;

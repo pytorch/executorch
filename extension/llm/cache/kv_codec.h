@@ -9,16 +9,15 @@
 // Reference codecs for quantized KV storage: what a cache stores per row of
 // head_dim values, and the exact quantize-on-write / dequantize-on-read each
 // storage type defines. Backends may use faster kernels, but they are checked
-// against these. FP32 storage has no codec: the cache stores values as
-// they are, in CacheConfig::kv_dtype.
+// against these. FP32 storage has no codec: the cache stores values as they
+// are, in CacheConfig::kv_dtype.
 
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
-#include <stdexcept>
+#include <optional>
 
 #include <executorch/extension/llm/cache/cache.h>
 #include <executorch/runtime/core/portable_type/bfloat16.h>
@@ -26,37 +25,33 @@
 
 namespace executorch::extension::llm::cache {
 
-// Bytes one encoded row of head_dim values takes. Throws for FP32 or a
-// head_dim that does not fill whole groups. Both encodings add 20 bytes per
-// 32 values.
-inline size_t encoded_row_bytes(KVStorage storage, int head_dim) {
-  const int group = storage_group_size(storage);
-  if (storage == KVStorage::FP32 ||
-      (storage != KVStorage::Q4_GS32_ZPF16 && storage != KVStorage::Q4_1) ||
-      head_dim <= 0 || head_dim % group != 0) {
-    throw std::invalid_argument("kv codec: no encoded layout for this row");
+// Bytes one encoded row of head_dim values takes; nullopt for FP32, an
+// unknown type or a head_dim that does not fill whole groups.
+ET_EXPERIMENTAL inline std::optional<size_t> encoded_row_bytes(
+    KVStorage storage,
+    int head_dim) {
+  const std::optional<KVStorageTraits> traits = kv_storage_traits(storage);
+  if (!traits || traits->group_bytes == 0 ||
+      !fills_storage_groups(storage, head_dim)) {
+    return std::nullopt;
   }
-  return static_cast<size_t>(head_dim / group) * 20;
+  return static_cast<size_t>(head_dim / traits->group_size) *
+      static_cast<size_t>(traits->group_bytes);
 }
 
 namespace detail {
 
-inline uint16_t half_bits(float x) {
-  const runtime::etensor::Half h(x);
-  uint16_t bits;
-  std::memcpy(&bits, &h, sizeof(bits));
-  return bits;
+using runtime::etensor::Half;
+
+// FP16 values are stored little-endian, whatever the host.
+inline void put_half(uint8_t* out, Half h) {
+  out[0] = static_cast<uint8_t>(h.x & 0xFF);
+  out[1] = static_cast<uint8_t>(h.x >> 8);
 }
 
-inline float half_value(const uint8_t* bytes) {
-  runtime::etensor::Half h;
-  std::memcpy(&h, bytes, sizeof(h));
-  return static_cast<float>(h);
-}
-
-inline void put_u16(uint8_t* out, uint16_t v) {
-  out[0] = static_cast<uint8_t>(v & 0xFF);
-  out[1] = static_cast<uint8_t>(v >> 8);
+inline Half get_half(const uint8_t* in) {
+  return Half(
+      static_cast<unsigned short>(in[0] | (in[1] << 8)), Half::from_bits());
 }
 
 // Q4_GS32_ZPF16 row: head_dim / 2 bytes of 4-bit codes (value 2m in the low
@@ -64,34 +59,47 @@ inline void put_u16(uint8_t* out, uint16_t v) {
 // point zp, little-endian. Per group, in FP32: low = min + 0 (so a -0 minimum
 // stores +0), span = max - low (|max| when 0), scale = fp16(max(span *
 // fl32(1/15), 2^-24)), zp = fp16(low / scale), code = clamp(rint(x / scale -
-// zp), 0, 15), with IEEE division and ties to even. Decoding rounds
-// (code + zp) * scale to BF16.
+// zp), 0, 15), with IEEE division and ties to even. A group whose zp would
+// overflow FP16 (low far from 0 next to a tiny span) takes instead the
+// smallest FP16 scale that keeps |low / scale| <= 65504. A NaN anywhere in a
+// group makes its scale and zero point NaN, so the whole group decodes to NaN.
+// Decoding rounds (code + zp) * scale to BF16.
 inline void
 encode_q4_gs32_zpf16_row(const float* x, uint8_t* out, int head_dim) {
   constexpr float kRcp15 = 0x1.111112p-4f; // fl32(1 / 15)
   constexpr float kMinScale = 0x1p-24f;
+  constexpr float kMaxHalf = 65504.0f;
   uint8_t* pairs = out + head_dim / 2;
   for (int g = 0; g < head_dim / 32; ++g) {
     const float* v = x + g * 32;
     float lo = v[0];
     float hi = v[0];
+    bool nan = std::isnan(v[0]);
     for (int j = 1; j < 32; ++j) {
       lo = std::min(lo, v[j]);
       hi = std::max(hi, v[j]);
+      nan = nan || std::isnan(v[j]);
+    }
+    if (nan) {
+      lo = hi = NAN;
     }
     lo += 0.0f;
     float span = hi - lo;
     if (!(span > 0.0f)) {
       span = std::fabs(hi);
     }
-    const uint16_t scale_bits = half_bits(std::max(span * kRcp15, kMinScale));
-    uint8_t scale_bytes[2];
-    put_u16(scale_bytes, scale_bits);
-    const float scale = half_value(scale_bytes);
-    const uint16_t zp_bits = half_bits(lo / scale);
-    uint8_t zp_bytes[2];
-    put_u16(zp_bytes, zp_bits);
-    const float zp = half_value(zp_bytes);
+    Half scale16(std::max(span * kRcp15, kMinScale));
+    Half zp16(lo / static_cast<float>(scale16));
+    if (std::isinf(static_cast<float>(zp16))) {
+      scale16 = Half(std::fabs(lo) / kMaxHalf);
+      if (static_cast<float>(scale16) * kMaxHalf < std::fabs(lo)) {
+        scale16 =
+            Half(static_cast<unsigned short>(scale16.x + 1), Half::from_bits());
+      }
+      zp16 = Half(lo / static_cast<float>(scale16));
+    }
+    const float scale = static_cast<float>(scale16);
+    const float zp = static_cast<float>(zp16);
     for (int j = 0; j < 32; j += 2) {
       uint8_t codes[2];
       for (int k = 0; k < 2; ++k) {
@@ -101,8 +109,8 @@ encode_q4_gs32_zpf16_row(const float* x, uint8_t* out, int head_dim) {
       }
       out[(g * 32 + j) / 2] = static_cast<uint8_t>(codes[0] | (codes[1] << 4));
     }
-    put_u16(pairs + 4 * g, scale_bits);
-    put_u16(pairs + 4 * g + 2, zp_bits);
+    put_half(pairs + 4 * g, scale16);
+    put_half(pairs + 4 * g + 2, zp16);
   }
 }
 
@@ -111,8 +119,8 @@ decode_q4_gs32_zpf16_row(const uint8_t* in, float* y, int head_dim) {
   const uint8_t* pairs = in + head_dim / 2;
   for (int d = 0; d < head_dim; ++d) {
     const int g = d / 32;
-    const float scale = half_value(pairs + 4 * g);
-    const float zp = half_value(pairs + 4 * g + 2);
+    const float scale = static_cast<float>(get_half(pairs + 4 * g));
+    const float zp = static_cast<float>(get_half(pairs + 4 * g + 2));
     const uint8_t byte = in[d / 2];
     const float code = static_cast<float>(d % 2 == 0 ? byte & 0xF : byte >> 4);
     y[d] = static_cast<float>(runtime::etensor::BFloat16((code + zp) * scale));
@@ -122,7 +130,10 @@ decode_q4_gs32_zpf16_row(const uint8_t* in, float* y, int head_dim) {
 // ggml's block_q4_1, byte for byte: FP16 d, FP16 m, then 16 bytes whose low
 // nibbles hold values 0-15 and high nibbles values 16-31. Quantization is
 // ggml's quantize_row_q4_1_ref: FP32 min and range pick the codes, rounded
-// half up; d and m are stored as FP16. Dequantization is q * d + m in FP32.
+// half up; d and m are stored as FP16. A code that comes out NaN (a range
+// whose reciprocal overflows, or a non-finite input) is stored as 0, where
+// ggml's int8 cast is undefined. Dequantization is q * d + m in FP32, as a
+// separate multiply and add (no fused multiply-add).
 inline void encode_q4_1_block(const float* x, uint8_t* out) {
   float lo = FLT_MAX;
   float hi = -FLT_MAX;
@@ -132,53 +143,68 @@ inline void encode_q4_1_block(const float* x, uint8_t* out) {
   }
   const float d = (hi - lo) / 15.0f;
   const float id = d != 0.0f ? 1.0f / d : 0.0f;
-  put_u16(out, half_bits(d));
-  put_u16(out + 2, half_bits(lo));
+  put_half(out, Half(d));
+  put_half(out + 2, Half(lo));
+  // Truncation, as ggml's cast does for codes in [0, 16).
+  const auto code = [](float q) -> uint8_t {
+    return q >= 0.0f ? static_cast<uint8_t>(std::min(q, 15.0f)) : 0;
+  };
   for (int j = 0; j < 16; ++j) {
-    const float x0 = (x[j] - lo) * id;
-    const float x1 = (x[j + 16] - lo) * id;
-    const uint8_t q0 = std::min<int>(15, static_cast<int8_t>(x0 + 0.5f));
-    const uint8_t q1 = std::min<int>(15, static_cast<int8_t>(x1 + 0.5f));
-    out[4 + j] = q0 | (q1 << 4);
+    const uint8_t q0 = code((x[j] - lo) * id + 0.5f);
+    const uint8_t q1 = code((x[j + 16] - lo) * id + 0.5f);
+    out[4 + j] = static_cast<uint8_t>(q0 | (q1 << 4));
   }
 }
 
 inline void decode_q4_1_block(const uint8_t* in, float* y) {
-  const float d = half_value(in);
-  const float m = half_value(in + 2);
+  const float d = static_cast<float>(get_half(in));
+  const float m = static_cast<float>(get_half(in + 2));
   for (int j = 0; j < 16; ++j) {
-    y[j] = static_cast<float>(in[4 + j] & 0xF) * d + m;
-    y[j + 16] = static_cast<float>(in[4 + j] >> 4) * d + m;
+    const float lo = static_cast<float>(in[4 + j] & 0xF) * d;
+    const float hi = static_cast<float>(in[4 + j] >> 4) * d;
+    y[j] = lo + m;
+    y[j + 16] = hi + m;
   }
 }
 
 } // namespace detail
 
-// Quantize one row of head_dim values into encoded_row_bytes(storage,
-// head_dim) bytes.
-inline void
+// Quantizes one row of head_dim values into encoded_row_bytes(storage,
+// head_dim) bytes; false, writing nothing, when the row has no encoded layout.
+ET_EXPERIMENTAL inline bool
 encode_row(KVStorage storage, const float* values, uint8_t* out, int head_dim) {
-  (void)encoded_row_bytes(storage, head_dim);
+  if (!encoded_row_bytes(storage, head_dim)) {
+    return false;
+  }
   if (storage == KVStorage::Q4_GS32_ZPF16) {
     detail::encode_q4_gs32_zpf16_row(values, out, head_dim);
-    return;
+    return true;
   }
-  for (int b = 0; b < head_dim / 32; ++b) {
-    detail::encode_q4_1_block(values + b * 32, out + b * 20);
+  const KVStorageTraits traits = *kv_storage_traits(storage);
+  for (int b = 0; b < head_dim / traits.group_size; ++b) {
+    detail::encode_q4_1_block(
+        values + b * traits.group_size, out + b * traits.group_bytes);
   }
+  return true;
 }
 
-// Dequantize one encoded row into head_dim FP32 values.
-inline void
+// Dequantizes one encoded row into head_dim FP32 values; false, writing
+// nothing, when the row has no encoded layout.
+ET_EXPERIMENTAL inline bool
 decode_row(KVStorage storage, const uint8_t* in, float* values, int head_dim) {
-  (void)encoded_row_bytes(storage, head_dim);
+  if (!encoded_row_bytes(storage, head_dim)) {
+    return false;
+  }
   if (storage == KVStorage::Q4_GS32_ZPF16) {
     detail::decode_q4_gs32_zpf16_row(in, values, head_dim);
-    return;
+    return true;
   }
-  for (int b = 0; b < head_dim / 32; ++b) {
-    detail::decode_q4_1_block(in + b * 20, values + b * 32);
+  const KVStorageTraits traits = *kv_storage_traits(storage);
+  for (int b = 0; b < head_dim / traits.group_size; ++b) {
+    detail::decode_q4_1_block(
+        in + b * traits.group_bytes, values + b * traits.group_size);
   }
+  return true;
 }
 
 } // namespace executorch::extension::llm::cache
