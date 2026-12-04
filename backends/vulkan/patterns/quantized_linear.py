@@ -391,6 +391,28 @@ def compute_per_group_sums(weight_tensor: torch.Tensor, group_size: int):
 ##
 
 
+def pad_bias_in_output_dtype(
+    ep: ExportedProgram, match: QuantizedLinearMatch
+) -> None:
+    """
+    Pad the bias to a multiple of 4 and store it in the output dtype. The
+    shaders read the bias as the output dtype, but the runtime prepacks it in
+    its stored dtype, e.g. an fp32 bias that the model casts to fp16 itself.
+    """
+    if match.bias_node is None:
+        return
+    bias_tensor = get_param_tensor(ep, match.bias_node)
+    if bias_tensor is None:
+        return
+    out_dtype = match.output_node.meta["val"].dtype
+    utils.align_width_and_update_state_dict(
+        ep,
+        match.bias_node,
+        bias_tensor.to(out_dtype),
+        force_update=bias_tensor.dtype != out_dtype,
+    )
+
+
 def make_linear_q4gsw_op(
     ep: ExportedProgram,
     graph_module: torch.fx.GraphModule,
@@ -422,11 +444,7 @@ def make_linear_q4gsw_op(
             force_update=True,
         )
 
-    # Pad bias to multiple of 4 if present
-    if match.bias_node is not None:
-        bias_tensor = get_param_tensor(ep, match.bias_node)
-        if bias_tensor is not None:
-            utils.align_width_and_update_state_dict(ep, match.bias_node, bias_tensor)
+    pad_bias_in_output_dtype(ep, match)
 
     with graph_module.graph.inserting_before(match.output_node):
         linear_q4gsw_node = graph_module.graph.create_node(
@@ -479,11 +497,7 @@ def make_linear_dq8ca_q4gsw_op(
             force_update=True,
         )
 
-    # Pad bias to multiple of 4 if present
-    if match.bias_node is not None:
-        bias_tensor = get_param_tensor(ep, match.bias_node)
-        if bias_tensor is not None:
-            utils.align_width_and_update_state_dict(ep, match.bias_node, bias_tensor)
+    pad_bias_in_output_dtype(ep, match)
 
     first_graph_node = list(graph_module.graph.nodes)[0]
     with graph_module.graph.inserting_before(first_graph_node):
@@ -535,11 +549,7 @@ def make_linear_q8ta_q8csw_custom_op(
         ep, match.weight_scales_node, weight_scales_tensor
     )
 
-    # Pad bias to multiple of 4 if present
-    if match.bias_node is not None:
-        bias_tensor = get_param_tensor(ep, match.bias_node)
-        if bias_tensor is not None:
-            utils.align_width_and_update_state_dict(ep, match.bias_node, bias_tensor)
+    pad_bias_in_output_dtype(ep, match)
 
     first_graph_node = list(graph_module.graph.nodes)[0]
     with graph_module.graph.inserting_before(first_graph_node):
