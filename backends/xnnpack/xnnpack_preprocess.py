@@ -85,6 +85,14 @@ def generate_node_to_external_map(
             for output_nodes in node.args:
                 for output_node in output_nodes:
                     if output_node in node_to_external_map:
+                        if (
+                            node_to_external_map[output_node].io_type
+                            == XNN_VALUE_FLAG_EXTERNAL_OUTPUT
+                        ):
+                            raise RuntimeError(
+                                f"Output node '{output_node}' appears in multiple XNNPACK output slots. "
+                                "Check whether a delegate pass folded a copy that kept the outputs distinct."
+                            )
                         raise RuntimeError(
                             f"Output node '{output_node}' is already in the inputs. "
                             "This is likely due to pass through arguments, which are not supported in XNNPACK Delegate."

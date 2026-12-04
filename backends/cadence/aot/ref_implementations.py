@@ -534,7 +534,7 @@ def quantized_linear_common(
             if isinstance(out_shift, torch.Tensor)
             else out_shift
         )
-        out_scale = 1.0 / (-_multiplier * (1 / (1 << 31)) * (2**_shift))
+        out_scale = 1.0 / (_multiplier * (1 / (1 << 31)) * (2**_shift))
         return quantize_per_tensor(
             out,
             out_scale,
@@ -554,7 +554,7 @@ def quantized_linear_common(
             f"{out_multiplier.numel()}/{out_shift.numel()}"
         )
     requant_scale = (
-        -out_multiplier.to(torch.float64).flatten()
+        out_multiplier.to(torch.float64).flatten()
         * (1 / (1 << 31))
         * torch.pow(2.0, out_shift.to(torch.float64).flatten())
     )
@@ -756,7 +756,7 @@ def quantized_matmul(
     if transposed:
         Y = Y.transpose(-1, -2)
 
-    out_scale = 1.0 / (-out_multiplier * (1 / (1 << 31)) * (2**out_shift))
+    out_scale = 1.0 / (out_multiplier * (1 / (1 << 31)) * (2**out_shift))
 
     out = torch.matmul(
         X.float() - X_zero_point,
@@ -2149,7 +2149,7 @@ def quantized_relu_common(
     if X.dtype not in supported_dtypes:
         raise ValueError(f"X dtype must be one of {supported_dtypes}. Got {X.dtype}")
 
-    out_scale = 1.0 / (-out_multiplier * (1 / (1 << 31)) * (2**out_shift))
+    out_scale = 1.0 / (out_multiplier * (1 / (1 << 31)) * (2**out_shift))
     dequantized_X = torch.where(
         X > X_zero_point, X.float() - X_zero_point, torch.zeros_like(X)
     )
@@ -3067,6 +3067,18 @@ def sdpa_bitwise_causal_mask_gen(
         torch.bitwise_left_shift(torch.full_like(visible_bits, 0xFF), visible_bits),
         0xFF,
     ).to(torch.uint8)
+
+
+@impl_tracked(m, "sdpa_bitwise_causal_mask_gen_bounded")
+def sdpa_bitwise_causal_mask_gen_bounded(
+    positions: torch.Tensor, key_length: int, block: int
+) -> torch.Tensor:
+    """The full causal mask of sdpa_bitwise_causal_mask_gen. The runtime kernel
+    writes only the keys 0 through the largest position, rounded up to whole
+    blocks, and leaves the rest unwritten. The reference consumers read whole
+    rows, so the keys past the bound keep their masked bits here."""
+    assert block > 0 and block % 8 == 0, "Block must be a positive multiple of 8"
+    return sdpa_bitwise_causal_mask_gen(positions, key_length)
 
 
 @impl_tracked(m, "sdpa_bitwise_ring_mask_gen")

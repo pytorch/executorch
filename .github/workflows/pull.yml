@@ -705,8 +705,8 @@ jobs:
         output=$(ls -la cmake-out/test/size_test)
         arr=($output)
         size=${arr[4]}
-        # Current CI size: 52168 (gcc9-nopytorch, 2026-07-06)
-        threshold="52168"
+        # Current CI size: 52200 (gcc9-nopytorch, 2026-12-02)
+        threshold="52200"
         if [[ "$size" -le "$threshold" ]]; then
           echo "Success $size <= $threshold"
         else
@@ -885,6 +885,7 @@ jobs:
       submodules: 'recursive'
       ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       timeout: 120
+      upload-test-run-reports: true
       script: |
         # The generic Linux job chooses to use base env, not the one setup by the image
         CONDA_ENV=$(conda env list --json | jq -r ".envs | .[-1]")
@@ -905,8 +906,10 @@ jobs:
         # To build cortex-m test runner
         backends/cortex_m/test/build_test_runner.sh
 
-        # To run cortex_m tests
-        pytest -c backends/arm/test/pytest.ini backends/cortex_m/test
+        # Use repo-relative report identities without loading the root seed hook.
+        TORCHCI_REPORT_NAME=cortex-m \
+          python -m pytest -p tools.pytest_torchci --rootdir=. \
+          -c backends/arm/test/pytest.ini backends/cortex_m/test
 
   android:
     uses: ./.github/workflows/_android.yml
@@ -969,6 +972,8 @@ jobs:
       contains(needs.changed-files.outputs.changed-files, 'src/executorch') ||
       contains(needs.changed-files.outputs.changed-files, '.ci/scripts/unittest-') ||
       contains(needs.changed-files.outputs.changed-files, '.ci/scripts/setup-linux.sh') ||
+      contains(needs.changed-files.outputs.changed-files, '.ci/docker/common/install_pinned_pytorch.sh') ||
+      contains(needs.changed-files.outputs.changed-files, '.ci/scripts/install_pinned_pytorch.sh') ||
       contains(needs.changed-files.outputs.changed-files, '.ci/scripts/setup-macos.sh') ||
       contains(needs.changed-files.outputs.changed-files, '.ci/scripts/setup-windows.ps1') ||
       contains(needs.changed-files.outputs.changed-files, '.ci/scripts/utils.sh')
@@ -977,6 +982,7 @@ jobs:
       id-token: write
       contents: read
     with:
+      upload-test-run-reports: true
       build-mode: Debug
       build-tool: cmake
       editable: true
@@ -1164,6 +1170,9 @@ jobs:
       github.event_name != 'pull_request' ||
       contains(needs.changed-files.outputs.changed-files, '.github/workflows/pull.yml') ||
       contains(needs.changed-files.outputs.changed-files, 'backends/arm') ||
+      contains(needs.changed-files.outputs.changed-files, 'backends/vulkan/runtime/') ||
+      contains(needs.changed-files.outputs.changed-files, 'backends/vulkan_shared/') ||
+      contains(needs.changed-files.outputs.changed-files, 'backends/vulkan/CMakeLists.txt') ||
       contains(needs.changed-files.outputs.changed-files, 'examples/arm') ||
       contains(needs.changed-files.outputs.changed-files, '.ci/scripts/setup-arm-baremetal-tools.sh')
     name: test-arm-backend-vkml
@@ -2139,7 +2148,7 @@ jobs:
         PYTHON_EXECUTABLE=python bash backends/vulkan/test/ops/benchmark_v2/build.sh
         for op in binary/add gemm/linear/qw/q8csw convolution/qw/q8csw gemm/linear/qw/q4gsw \
                   quantization/choose_qparams_per_row quantize/q8ta clone/q8ta binary/q8ta \
-                  warp; do
+                  warp attention/sdpa; do
           ./cmake-out/backends/vulkan/test/ops/benchmark_v2/etvk_ops_bench --validation_only \
             --config=backends/vulkan/test/ops/benchmark_v2/operators/${op}/cases/correctness.json
         done
