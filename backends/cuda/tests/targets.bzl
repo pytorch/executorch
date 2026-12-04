@@ -566,6 +566,19 @@ def define_common_targets(is_fbcode = False):
         ],
     )
 
+    runtime.python_library(
+        name = "triton_test_utils",
+        srcs = [
+            "triton_test_utils.py",
+        ],
+        visibility = [
+            "//executorch/...",
+        ],
+        deps = [
+            "//caffe2:torch",
+        ],
+    )
+
     python_unittest_remote_gpu(
         name = "test_int8_act_quant",
         srcs = [
@@ -622,6 +635,7 @@ def define_common_targets(is_fbcode = False):
         ],
         deps = [
             ":q4_zpf16_test_utils",
+            ":triton_test_utils",
             "//caffe2:torch",
             "//executorch/backends/cuda:triton_kernels",
             "//executorch/export:export_utils",
