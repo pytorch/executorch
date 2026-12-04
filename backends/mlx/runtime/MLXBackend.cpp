@@ -70,11 +70,18 @@ namespace {
 
 constexpr char kDeviceHasNaxArg[] = "ET_MLX_DEVICE_HAS_NAX";
 
-// Runtimes without this binding use the serialized false and take the BF16
-// path.
 void bind_nax_capability(MLXProgram& program, bool enable_nax) {
+  const auto nax_enabled = [enable_nax]() {
+    static const bool has_nax = ::mlx::core::metal::is_nax_available();
+    return enable_nax && has_nax;
+  };
   for (auto& chain : program.instruction_chains) {
     for (auto& instruction : chain) {
+      if (auto* branch = std::get_if<IfNode>(&instruction.node);
+          branch && branch->use_device_nax) {
+        branch->cond = int64_t{nax_enabled()};
+        continue;
+      }
       auto* kernel = std::get_if<MetalKernelNode>(&instruction.node);
       if (!kernel) {
         continue;
@@ -85,8 +92,7 @@ void bind_nax_capability(MLXProgram& program, bool enable_nax) {
             throw std::runtime_error(
                 std::string(kDeviceHasNaxArg) + " must be a bool");
           }
-          static const bool has_nax = ::mlx::core::metal::is_nax_available();
-          kernel->template_arg_values.at(i) = enable_nax && has_nax;
+          kernel->template_arg_values.at(i) = nax_enabled();
         }
       }
     }
