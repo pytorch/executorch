@@ -148,18 +148,32 @@ logged() {
     fi
     echo "${log##*/}: $((SECONDS - start))s"
 }
+# The cases share one firmware directory, but only the tolerances need a
+# reconfigure: they are compile definitions, while the model is a build-time
+# dependency of the generated header. Group the cases by tolerance, stage
+# each case's program at one fixed path, and reconfigure only when the
+# tolerance group changes; the manifest is sorted by tolerance below,
+# stably, so cases in a group stay in export order.
+espnn_staged="${build_dir}/espnn-staged.bpte"
+group_atol=""
+group_rtol=""
 while read -r -u 3 name atol rtol; do
     espnn_log_prefix="espnn-${espnn_kernels}-${name}"
-    logged "${espnn_log_prefix}-configure.log" \
-        idf.py -C examples/espressif/project -B "${espnn_firmware_dir}" \
-        -DIDF_TARGET="${target}" \
-        -DSDKCONFIG="${espnn_sdkconfig}" \
-        "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;${espnn_defaults}" \
-        -DET_ESPNN_BACKEND=ON \
-        -DET_BUILD_DIR_PATH="${build_dir}/runtime" \
-        -DET_PTE_FILE_PATH="${build_dir}/espnn-tests/${name}.bpte" \
-        -DET_BUNDLE_IO=ON -DET_NUM_INFERENCES=1 \
-        -DET_ATOL="${atol}" -DET_RTOL="${rtol}" reconfigure
+    cp "${build_dir}/espnn-tests/${name}.bpte" "${espnn_staged}"
+    if [[ "${atol} ${rtol}" != "${group_atol} ${group_rtol}" ]]; then
+        group_atol="${atol}"
+        group_rtol="${rtol}"
+        logged "${espnn_log_prefix}-configure.log" \
+            idf.py -C examples/espressif/project -B "${espnn_firmware_dir}" \
+            -DIDF_TARGET="${target}" \
+            -DSDKCONFIG="${espnn_sdkconfig}" \
+            "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;${espnn_defaults}" \
+            -DET_ESPNN_BACKEND=ON \
+            -DET_BUILD_DIR_PATH="${build_dir}/runtime" \
+            -DET_PTE_FILE_PATH="${espnn_staged}" \
+            -DET_BUNDLE_IO=ON -DET_NUM_INFERENCES=1 \
+            -DET_ATOL="${atol}" -DET_RTOL="${rtol}" reconfigure
+    fi
     if ! grep -qx "${espnn_config}=y" "${espnn_sdkconfig}"; then
         echo "Expected ${espnn_config}=y in ${espnn_sdkconfig}" >&2
         exit 1
@@ -176,7 +190,10 @@ while read -r -u 3 name atol rtol; do
     python examples/espressif/test_emulator.py --chip "${target}" "${build_dir}/${espnn_log_prefix}-emulator.log"
 done 3< <(python -c '
 import json, sys
-for entry in json.load(open(sys.argv[1])):
+entries = sorted(
+    json.load(open(sys.argv[1])), key=lambda e: (e["atol"], e["rtol"])
+)
+for entry in entries:
     print(entry["name"], entry["atol"], entry["rtol"])
 ' "${build_dir}/espnn-tests/manifest.json")
 
