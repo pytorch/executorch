@@ -233,6 +233,7 @@ fbcode_target(
         "triton/kernels/int8_act_quant.py",
         "triton/kernels/int8_quantized_gemm.py",
         "triton/kernels/int4_matmul.py",
+        "triton/kernels/q4_zpf16_a8_prefill_gemm.py",
         "triton/kernels/q4_zpf16_a8_quantized_gemm.py",
         "triton/kernels/q4_zpf16_embedding.py",
         "triton/kernels/q4_zpf16_a8_small_m_gemm.py",
