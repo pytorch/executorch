@@ -34,7 +34,13 @@ from executorch.export.stages import (
 )
 from torch.export import ExportedProgram
 from torchao.core.config import AOBaseConfig
-from torchao.quantization.pt2e.quantizer import Quantizer as TorchAOPT2EQuantizer
+from torchao.quantization.pt2e import MinMaxObserver
+from torchao.quantization.pt2e.quantizer import (
+    QuantizationAnnotation,
+    QuantizationSpec,
+    Quantizer as TorchAOPT2EQuantizer,
+    SharedQuantizationSpec,
+)
 
 
 class SimpleTestModel(torch.nn.Module):
@@ -675,6 +681,65 @@ class TestQuantizeStage(unittest.TestCase):
         result_artifact = stage.get_artifacts()
         self.assertEqual(result_artifact, artifact)
 
+    @torch.no_grad()
+    def test_mutable_buffer_storage_folding(self) -> None:
+        class State(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("state", torch.tensor([-0.5, 0.25, 0.5]))
+
+            def forward(self, x):
+                updated = self.state + x
+                self.state.copy_(updated)
+                return updated
+
+        class StateQuantizer(TorchAOPT2EQuantizer):
+            def annotate(self, model):
+                qspec = QuantizationSpec(
+                    dtype=torch.int8,
+                    observer_or_fake_quant_ctr=MinMaxObserver,
+                    quant_min=-128,
+                    quant_max=127,
+                    qscheme=torch.per_tensor_affine,
+                )
+                for node in model.graph.find_nodes(
+                    op="call_function", target=torch.ops.aten.add.Tensor
+                ):
+                    shared = SharedQuantizationSpec((node.args[0], node))
+                    node.meta["quantization_annotation"] = QuantizationAnnotation(
+                        input_qspec_map={node.args[0]: qspec, node.args[1]: shared},
+                        output_qspec=shared,
+                        _annotated=True,
+                    )
+                return model
+
+            def validate(self, model):
+                pass
+
+        inputs = (torch.tensor([0.25, -0.25, 0.125]),)
+        models = []
+        for enabled in (False, True):
+            recipe = QuantizationRecipe(quantizers=[StateQuantizer()])
+            self.assertEqual(recipe.convert_kwargs, {})
+            if enabled:
+                recipe.convert_kwargs["fold_quantize_into_mutable_buffers"] = True
+            stage = QuantizeStage(recipe)
+            stage.run(
+                PipelineArtifact(
+                    data={"forward": State()},
+                    context={"example_inputs": {"forward": [inputs]}},
+                )
+            )
+            models.append(stage.get_artifacts().data["forward"])
+
+        reference, quantized = models
+        self.assertEqual(reference.state.dtype, torch.float32)
+        self.assertEqual(quantized.state.dtype, torch.int8)
+        for sample in (inputs, (-inputs[0],), inputs):
+            torch.testing.assert_close(
+                quantized(*sample), reference(*sample), atol=0, rtol=0
+            )
+
     @patch("executorch.export.stages.move_exported_model_to_eval")
     @patch("executorch.export.stages.convert_pt2e")
     @patch("executorch.export.stages.prepare_pt2e")
@@ -693,6 +758,10 @@ class TestQuantizeStage(unittest.TestCase):
         mock_recipe = Mock(spec=QuantizationRecipe)
         mock_recipe.quantizers = [mock_quantizer]
         mock_recipe.is_qat = False
+        mock_recipe.convert_kwargs = {
+            "fold_quantize": False,
+            "use_reference_representation": True,
+        }
         mock_recipe.dynamic_batch_size = False
         mock_recipe.preserve_ops = None
         mock_recipe.calibration_inputs_fn = None
@@ -736,7 +805,11 @@ class TestQuantizeStage(unittest.TestCase):
         mock_prepared_model.assert_called_once_with(*self.example_inputs[0])
 
         # Verify convert_pt2e was called
-        mock_convert_pt2e.assert_called_once_with(mock_prepared_model)
+        mock_convert_pt2e.assert_called_once_with(
+            mock_prepared_model,
+            fold_quantize=False,
+            use_reference_representation=True,
+        )
 
         # Verify artifacts are returned correctly
         result_artifact = stage.get_artifacts()
@@ -762,6 +835,7 @@ class TestQuantizeStage(unittest.TestCase):
         mock_recipe = Mock(spec=QuantizationRecipe)
         mock_recipe.quantizers = [self.create_dummy_quantizer()]
         mock_recipe.is_qat = False
+        mock_recipe.convert_kwargs = {}
         mock_recipe.dynamic_batch_size = False
         mock_recipe.preserve_ops = [torch.ops.aten.linear.default]
         mock_recipe.calibration_inputs_fn = None
@@ -851,6 +925,7 @@ class TestQuantizeStage(unittest.TestCase):
         mock_recipe = Mock(spec=QuantizationRecipe)
         mock_recipe.quantizers = [mock_quantizer]
         mock_recipe.is_qat = True
+        mock_recipe.convert_kwargs = {"fold_quantize": False}
         mock_recipe.dynamic_batch_size = False
         mock_recipe.preserve_ops = None
         mock_recipe.train_fn = train_fn
@@ -889,7 +964,9 @@ class TestQuantizeStage(unittest.TestCase):
         # train_fn must be called with the prepared model
         train_fn.assert_called_once_with(mock_prepared_model)
         # convert_pt2e must still be called after training
-        mock_convert_pt2e.assert_called_once_with(mock_prepared_model)
+        mock_convert_pt2e.assert_called_once_with(
+            mock_prepared_model, fold_quantize=False
+        )
 
         result_artifact = stage.get_artifacts()
         self.assertEqual(result_artifact.data["forward"], mock_quantized_model)
@@ -901,6 +978,7 @@ class TestQuantizeStage(unittest.TestCase):
         mock_recipe = Mock(spec=QuantizationRecipe)
         mock_recipe.quantizers = [mock_quantizer]
         mock_recipe.is_qat = True
+        mock_recipe.convert_kwargs = {}
         mock_recipe.dynamic_batch_size = False
         mock_recipe.preserve_ops = None
         mock_recipe.train_fn = None
@@ -944,6 +1022,7 @@ class TestQuantizeStage(unittest.TestCase):
         mock_recipe = Mock(spec=QuantizationRecipe)
         mock_recipe.quantizers = [mock_quantizer]
         mock_recipe.is_qat = True
+        mock_recipe.convert_kwargs = {}
         mock_recipe.qat_export_in_eval_mode = False
         mock_recipe.dynamic_batch_size = False
         mock_recipe.preserve_ops = None
@@ -1000,6 +1079,7 @@ class TestQuantizeStage(unittest.TestCase):
         mock_recipe = Mock(spec=QuantizationRecipe)
         mock_recipe.quantizers = [mock_quantizer]
         mock_recipe.is_qat = True
+        mock_recipe.convert_kwargs = {}
         mock_recipe.qat_export_in_eval_mode = True
         mock_recipe.dynamic_batch_size = False
         mock_recipe.preserve_ops = None
@@ -1052,6 +1132,7 @@ class TestQuantizeStage(unittest.TestCase):
         mock_recipe = Mock(spec=QuantizationRecipe)
         mock_recipe.quantizers = [mock_quantizer]
         mock_recipe.is_qat = False
+        mock_recipe.convert_kwargs = {}
         mock_recipe.dynamic_batch_size = False
         mock_recipe.preserve_ops = None
         mock_recipe.calibration_inputs_fn = None
@@ -1090,6 +1171,7 @@ class TestQuantizeStage(unittest.TestCase):
         mock_recipe = Mock(spec=QuantizationRecipe)
         mock_recipe.quantizers = [self.create_dummy_quantizer()]
         mock_recipe.is_qat = False
+        mock_recipe.convert_kwargs = {}
         mock_recipe.dynamic_batch_size = False
         mock_recipe.preserve_ops = None
         mock_recipe.calibration_inputs_fn = None
@@ -1140,6 +1222,7 @@ class TestQuantizeStage(unittest.TestCase):
         mock_recipe = Mock(spec=QuantizationRecipe)
         mock_recipe.quantizers = [mock_quantizer]
         mock_recipe.is_qat = False
+        mock_recipe.convert_kwargs = {}
         mock_recipe.dynamic_batch_size = False
         mock_recipe.preserve_ops = None
         mock_recipe.calibration_inputs_fn = None
@@ -1196,6 +1279,7 @@ class TestQuantizeStage(unittest.TestCase):
         mock_recipe = Mock(spec=QuantizationRecipe)
         mock_recipe.quantizers = [mock_quantizer]
         mock_recipe.is_qat = True
+        mock_recipe.convert_kwargs = {}
         mock_recipe.dynamic_batch_size = False
         mock_recipe.preserve_ops = None
         mock_recipe.train_fn = Mock()
@@ -1241,6 +1325,7 @@ class TestQuantizeStage(unittest.TestCase):
         mock_recipe = Mock(spec=QuantizationRecipe)
         mock_recipe.quantizers = [mock_quantizer]
         mock_recipe.is_qat = False
+        mock_recipe.convert_kwargs = {}
         mock_recipe.dynamic_batch_size = False
         mock_recipe.preserve_ops = None
         mock_recipe.calibration_inputs_fn = calibration_inputs_fn
@@ -1284,6 +1369,7 @@ class TestQuantizeStage(unittest.TestCase):
         mock_recipe = Mock(spec=QuantizationRecipe)
         mock_recipe.quantizers = [mock_quantizer]
         mock_recipe.is_qat = False
+        mock_recipe.convert_kwargs = {}
         mock_recipe.dynamic_batch_size = False
         mock_recipe.preserve_ops = None
         mock_recipe.calibration_inputs_fn = None
@@ -1313,6 +1399,7 @@ class TestQuantizeStage(unittest.TestCase):
         mock_recipe = Mock(spec=QuantizationRecipe)
         mock_recipe.quantizers = [mock_quantizer]
         mock_recipe.is_qat = False
+        mock_recipe.convert_kwargs = {}
         mock_recipe.calibration_inputs_fn = None
         mock_recipe.pre_prepare_passes = None
         mock_recipe.post_prepare_passes = None
@@ -1507,6 +1594,7 @@ class TestQuantizeStageExportDynamicShapes(unittest.TestCase):
         mock_recipe = Mock(spec=QuantizationRecipe)
         mock_recipe.quantizers = [Mock(spec=TorchAOPT2EQuantizer)]
         mock_recipe.is_qat = is_qat
+        mock_recipe.convert_kwargs = {}
         mock_recipe.dynamic_batch_size = dynamic_batch_size
         mock_recipe.preserve_ops = None
         mock_recipe.calibration_inputs_fn = None
