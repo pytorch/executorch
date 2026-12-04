@@ -15,6 +15,7 @@ tensors, transformed for CUDA and exported off the graph.
 
 import contextlib
 import copy
+import importlib.util
 import io
 import json
 import os
@@ -27,8 +28,6 @@ from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
-from executorch.backends.cuda import q4_zpf16_a8_linear as q4_zpf16_a8_linear_module
-from executorch.backends.cuda.triton.kernels.int8_act_quant import int8_act_quant
 from executorch.examples.models.muse_glimmer._quantize_ptq import _pack
 from executorch.examples.models.muse_glimmer.export import common
 from executorch.examples.models.muse_glimmer.export.export_solo import (
@@ -46,10 +45,6 @@ from executorch.examples.models.muse_glimmer.model.model import (
 from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import (
     Int4WeightInt8ActTensor,
     quantize_per_token_int8,
-)
-from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
-    enable_offgraph_kv_cache,
-    replace_8da4w_weights_for_cuda,
 )
 from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (
     replace_8da4w_weights,
@@ -162,7 +157,15 @@ def relative_error(actual, expected):
     return float((actual.float() - expected.float()).norm() / expected.float().norm())
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+# The CUDA tests import the Triton kernels inside them, so hosts without Triton
+# (macOS) collect this file and run its validation tests.
+HAS_TRITON = importlib.util.find_spec("triton") is not None
+requires_cuda_and_triton = unittest.skipUnless(
+    torch.cuda.is_available() and HAS_TRITON, "requires CUDA and Triton"
+)
+
+
+@requires_cuda_and_triton
 class Cuda8da4wTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -225,6 +228,10 @@ class Cuda8da4wTest(unittest.TestCase):
             self.assertLessEqual(relative_error(actual, want), 1e-6)
 
     def cuda_model(self):
+        from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
+            replace_8da4w_weights_for_cuda,
+        )
+
         model, _ = load_torchao_model(self.ckpt, max_seq_len=CONFIG.max_seq_len)
         replace_8da4w_weights_for_cuda(model)
         return model.cuda()
@@ -236,6 +243,13 @@ class Cuda8da4wTest(unittest.TestCase):
         and scales are bitwise the shared formula's, and the output is the
         exact integer W4A8 result within BF16 output rounding plus the
         kernels' FP32 residual and accumulation slack."""
+        from executorch.backends.cuda import (
+            q4_zpf16_a8_linear as q4_zpf16_a8_linear_module,
+        )
+        from executorch.backends.cuda.triton.kernels.int8_act_quant import (
+            int8_act_quant,
+        )
+
         inputs = {"linear": [], "gated": []}
 
         def recording(kind, op):
@@ -345,6 +359,10 @@ class Cuda8da4wTest(unittest.TestCase):
         """The exported off-graph step programs, run over the reference
         cache, match the exact integer W4A8 model run off the graph eagerly
         (the off-graph attention rounds differently from the in-graph one)."""
+        from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
+            enable_offgraph_kv_cache,
+        )
+
         exact = copy.deepcopy(self.exact)
         enable_offgraph_kv_cache(exact, MAX_STEP)
         step = types.MethodType(step_forward, exact)
@@ -379,7 +397,7 @@ class Cuda8da4wTest(unittest.TestCase):
         self.check_logits(self.run_offgraph(model, others, decode), expected)
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+@requires_cuda_and_triton
 class Cuda8da4wExportTest(unittest.TestCase):
     def test_single_sequence_export(self):
         """Every linear quantizes its input once and runs the kernel of its
@@ -456,6 +474,7 @@ class Cuda8da4wValidationTest(unittest.TestCase):
                     "cuda", torch.bfloat16, use_offgraph_kv_cache=True, **{option: True}
                 )
 
+    @unittest.skipUnless(HAS_TRITON, "export_cuda_batching imports Triton kernels")
     def test_export_rejects_vision_and_dflash(self):
         with tempfile.TemporaryDirectory() as ckpt:
             write_checkpoint(ckpt)
