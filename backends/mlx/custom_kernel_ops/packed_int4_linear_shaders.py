@@ -57,11 +57,9 @@ inline float packed_int4_dot(
         size_t i = size_t(n) * K + k;
         ushort2 packed = *((device const ushort2*)(codes + i / 2));
         float scale = float(scales[scale_index<K, GS, N>(n, k)]), offset = float(offsets[i / GS]);
-        for (uint j = 0; j < 2; ++j) {
-            float4 w = float4(packed_int4_unpack(packed[j], scale, offset));
-            float4 a = float4(rows.load(m, k + 4*j));
-            for (uint t = 0; t < 4; ++t) acc = fma(a[t], w[t], acc);
-        }
+        float4 lo = float4(packed_int4_unpack(packed.x, scale, offset));
+        float4 hi = float4(packed_int4_unpack(packed.y, scale, offset));
+        acc += dot(float4(rows.load(m, k)), lo) + dot(float4(rows.load(m, k+4)), hi);
     }
     return simd_sum(acc);
 }
@@ -463,4 +461,74 @@ SCALED_FP16_GEMM = """
         if (lane == 0) out[size_t(m)*N+n] = bfloat(value*(gain[m]*exp2(-float(SHIFT))));
     }
 #endif
+"""
+
+
+# Pre-divide each group of four activations by nibble position to consume the
+# corresponding masked weight fields directly. Each SIMD group reduces 256
+# reconstructed BF16 activations for the affine intercept.
+DECODE_ACTIVATIONS = """
+    uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    uint sg = simdgroup_index_in_threadgroup;
+    threadgroup uint scratch[8];
+    float scale = activation_scale<K>(x, 0, tid, lane, sg, scratch);
+    if (!isfinite(scale)) {
+        for (uint i = tid; i < K+K/256; i += 256) a[i] = as_type<float>(0x7fc00000u);
+        return;
+    }
+    for (uint g = sg; g < K/256; g += 8) {
+        float total = 0;
+        for (uint j = 0; j < 2; ++j) {
+            uint i = g*64 + j*32 + lane;
+            float4 q = activation_codes(((device const bfloat4*)x)[i], scale);
+            float4 v = float4(bfloat4(q*scale));
+            ((device float4*)a)[i] = v*float4(1.f,0x1p-4f,0x1p-8f,0x1p-12f);
+            total += dot(v, float4(1.f));
+        }
+        total = simd_sum(total);
+        if (!lane) a[K+g] = total;
+    }
+"""
+
+DECODE_GEMV = """
+    constexpr uint KL = 8, R = 2, V = 32;
+    uint lane = thread_index_in_simdgroup, kl = lane%KL;
+    uint n0 = (thread_position_in_grid.x/32)*R*(32/KL) + lane/KL;
+    float acc[R] = {};
+    for (uint g = 0; g < K/256; ++g) {
+        uint k = g*256+kl*V;
+        float4 x[V/4];
+        for (uint i = 0; i < V/4; ++i) x[i] = ((device const float4*)(a+k))[i];
+        for (uint r = 0; r < R; ++r) {
+            uint n = n0+r*(32/KL);
+            size_t idx = size_t(n)*(K/256)+g;
+            auto w = (device const ushort*)(codes+(size_t(n)*K+k)/2);
+            if constexpr (ET_MLX_ALLOW_AFFINE_DECODE) {
+                float code_dot = 0, bit_dot = 0;
+                for (uint i = 0; i < V/4; ++i) {
+                    uint code = w[i]^0x8888;
+                    code_dot += dot(x[i],float4(uint4(code)&uint4(15,240,3840,61440)));
+                    bit_dot += dot(x[i],float4(uint4(code)&uint4(4,64,1024,16384)));
+                }
+                half2 slope = ((device const half2*)gains)[idx];
+                acc[r] += fma(code_dot,float(slope.x),bit_dot*float(slope.y));
+            } else {
+                float scale = scales[size_t(g)*N+n], offset = offsets[idx];
+                for (uint i = 0; i < V/4; ++i) {
+                    float4 v = x[i]*float4(1,16,256,4096);
+                    acc[r] += dot(v,float4(packed_int4_unpack(w[i],scale,offset)));
+                }
+            }
+        }
+    }
+    for (uint r = 0; r < R; ++r) {
+        uint n = n0+r*(32/KL);
+        if constexpr (ET_MLX_ALLOW_AFFINE_DECODE) {
+            for (uint g = kl; g < K/256; g += KL)
+                acc[r] = fma(a[K+g],biases[size_t(n)*(K/256)+g],acc[r]);
+        }
+        for (uint step = KL/2; step; step /= 2)
+            acc[r] += simd_shuffle_down(acc[r],ushort(step));
+        if (!kl) out[n] = bfloat(acc[r]);
+    }
 """
