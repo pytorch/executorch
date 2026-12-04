@@ -8,8 +8,12 @@
 
 import math
 import subprocess
+from unittest.mock import patch
 
 import torch
+from executorch.backends.mlx.custom_kernel_ops import (
+    packed_int4_linear_shaders as shaders,
+)
 from executorch.backends.mlx.custom_kernel_ops.packed_int4_linear import (
     packed_8da4w_linear,
     packed_int4_linear,
@@ -18,6 +22,7 @@ from executorch.backends.mlx.test.test_utils import (
     compare_outputs,
     find_op_test_runner,
     get_tolerance_for_dtypes,
+    inspect_pte_file,
     load_tensors_from_bin,
     OpTestCase,
     save_tensors_to_bin,
@@ -259,6 +264,15 @@ class SharedMetadataTest(OpTestCase):
 
         return Shared()
 
+    def generate_test_files(self, verbose=False):
+        files = super().generate_test_files(verbose=verbose)
+        # Only the integer GEMM reads the biases. Inspect the actual export
+        # so a shared bias also fails this test on GPUs without NAX.
+        slots = inspect_pte_file(files[0])["graph"]["named_slots"]
+        bias_ids = {s["slot_idx"] for s in slots if s["name"].endswith("_affine_bias")}
+        assert len(bias_ids) == 3, "Expected a distinct packed bias for each pair"
+        return files
+
     def create_inputs(self):
         return (torch.ones(17, 256, dtype=torch.bfloat16),)
 
@@ -279,7 +293,8 @@ class PrefillMatrixTest(OpTestCase):
         if disable_nax:
             self.name += "_no_nax"
         self.expected_node_counts = {
-            "MetalKernelNode": 6 if self.rows >= 16 and channels % 64 == 0 else 2
+            "MetalKernelNode": 4 if self.rows >= 16 and channels % 64 == 0 else 2,
+            "IfNode": 0,
         }
 
     @classmethod
@@ -290,13 +305,21 @@ class PrefillMatrixTest(OpTestCase):
             cls(16),
             cls(33),
             cls(32, 9),
+            cls(1, 128, 64),  # Long-K scalar dot with prepacked weights.
+            cls(8, 128, 64),  # Long-K wide dot with 32 reduction lanes.
             cls(1, 192, 10),
             cls(8, 192, 10),
             cls(65, 192, 10),
             cls(65, 192, 10, disable_nax=True),
             cls((2, 65), 192, 10),
             NonfinitePrefillTest(65, 192, 10),
+            cls(16, disable_nax=True),
+            cls((2, 65), 192, 10, disable_nax=True),
+            NonfinitePrefillTest(65, 192, 10, disable_nax=True),
+            DynamicPrefillMatrixTest(16, disable_nax=True),
+            ScaledDispatchTest(),
             ScaledWeightRangeTest(),
+            ScaledWeightRangeTest(large_weights=True),
             UnrepresentableWeightRangeTest(),
             *(DynamicPrefillMatrixTest(m) for m in (0, 1, 3, 4, 15, 16, 33, 65)),
         ]
@@ -413,18 +436,77 @@ class PrefillMatrixTest(OpTestCase):
         return eager
 
 
-class ScaledWeightRangeTest(PrefillMatrixTest):
-    """A subnormal weight and a large activation require opposite exponent shifts."""
+class ScaledDispatchTest(PrefillMatrixTest):
+    """Make the scaled GEMM observable even when the BF16 fallback agrees exactly."""
 
     def __init__(self):
+        super().__init__(16, 64, 1, disable_nax=True)
+        self.name += "_scaled_dispatch"
+        self.expected_node_counts = None  # Verify the dispatch through its output.
+
+    def generate_test_files(self, verbose=False):
+        # Both exact paths return 256 for this input. Tag the scaled path in
+        # the exported shader. Devices without MPP tag their scalar fallback.
+        marker = """
+            uint n = thread_index_in_threadgroup;
+            if (n < N) for (uint m = 0; m < x_shape[0]; ++m)
+                out[m*N+n] = bfloat(512.f);
+        """
+        source = shaders.PREFILL_MATRIX.replace(shaders.SCALED_FP16_GEMM, marker)
+        source = source.replace(
+            shaders.TILED,
+            "\n#if defined(PACKED_INT4_SCALED) && !defined(PACKED_INT4_MPP)\n"
+            + marker
+            + "\n#else\n"
+            + shaders.TILED
+            + "\n#endif\n",
+        )
+        with patch.object(shaders, "PREFILL_MATRIX", source):
+            return super().generate_test_files(verbose=verbose)
+
+    def create_inputs(self):
+        return (torch.ones(self.rows, self.k, dtype=torch.bfloat16),)
+
+    def create_model(self):
+        scale = torch.ones(64, 1, dtype=torch.float16)
+        return ConstantPackedLinear(
+            torch.full((64, 128), 0x11, dtype=torch.uint8),
+            scale,
+            torch.zeros_like(scale),
+        )
+
+    def compute_expected_outputs(self, model, test_inputs):
+        return torch.full((self.rows, self.channels), 512, dtype=torch.bfloat16)
+
+    compare_with_actual = OpTestCase.compare_with_actual
+
+
+class ScaledWeightRangeTest(PrefillMatrixTest):
+    """Shift tiny or large BF16 weights into the normal FP16 range."""
+
+    def __init__(self, *, large_weights=False):
         super().__init__(65, disable_nax=True)
-        self.name += "_scaled_weight_range"
+        self.large_weights = large_weights
+        self.name += "_large_weights" if large_weights else "_tiny_weights"
 
     def create_model(self):
         model = super().create_model()
-        model.scale[2:].fill_(2**-24)
+        model.scale[2:].fill_(2**14 if self.large_weights else 2**-24)
         model.offset[2:].fill_(0.5)
         return model
+
+    def compare_with_actual(self, actual_output_path, use_dtype_tolerances=False):
+        passed, message = super().compare_with_actual(
+            actual_output_path, use_dtype_tolerances
+        )
+        if not passed:
+            return passed, message
+        # A zeroed tiny activation row passes the absolute tolerance above.
+        expected = load_tensors_from_bin(self.get_test_dir() / "expected_output.bin")[
+            0
+        ][5]
+        actual = load_tensors_from_bin(actual_output_path)[0][5]
+        return compare_outputs([expected], [actual], rtol=self.rtol, atol=0)
 
     def create_inputs(self):
         (x,) = super().create_inputs()
@@ -450,8 +532,8 @@ class UnrepresentableWeightRangeTest(PrefillMatrixTest):
 
 
 class NonfinitePrefillTest(PrefillMatrixTest):
-    def __init__(self, rows, channels, groups):
-        super().__init__(rows, channels, groups)
+    def __init__(self, rows, channels, groups, *, disable_nax=False):
+        super().__init__(rows, channels, groups, disable_nax=disable_nax)
         self.name += "_nonfinite"
 
     def create_model(self):
@@ -478,9 +560,9 @@ class NonfinitePrefillTest(PrefillMatrixTest):
 
 
 class DynamicPrefillMatrixTest(PrefillMatrixTest):
-    def __init__(self, rows):
-        super().__init__(rows)
-        self.expected_node_counts = {"MetalKernelNode": 9}
+    def __init__(self, rows, *, disable_nax=False):
+        super().__init__(rows, disable_nax=disable_nax)
+        self.expected_node_counts = {"MetalKernelNode": 7}
         self.name += "_dynamic"
 
     def get_dynamic_shapes(self):

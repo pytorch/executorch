@@ -112,14 +112,32 @@ WIDE = """
     }
 """
 
-MPP_INCLUDES = """
+PREFILL_FEATURES = """
 #if __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__) && __has_include(<MetalPerformancePrimitives/MetalPerformancePrimitives.h>)
+#define PACKED_INT4_MPP 1
+#endif
+#if defined(PACKED_INT4_MPP) && defined(__HAVE_INT4B_FORMAT_TYPE__)
+#define PACKED_INT4_USE_NAX ET_MLX_DEVICE_HAS_NAX
+#else
+#define PACKED_INT4_USE_NAX false
+#endif
+#if defined(PACKED_INT4_MPP)
+#define PACKED_INT4_USE_SCALED (!PACKED_INT4_USE_NAX)
+#else
+#define PACKED_INT4_USE_SCALED false
+#endif
+"""
+
+MPP_INCLUDES = (
+    PREFILL_FEATURES
+    + """
+#if defined(PACKED_INT4_MPP)
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
-#define PACKED_INT4_MPP 1
 #endif
 """
+)
 
 TILE_HEADER = HEADER + MPP_INCLUDES
 
@@ -237,13 +255,29 @@ QUANTIZE_PER_TOKEN_INT8 = """
     float s = m < M ? activation_scale<K>(x, m, tid, lane, sg, maxima) : 0.f;
     bool invalid = as_type<uint>(s) == 0x7f800000u;
     if (tid == 0) token_scale[m] = invalid ? as_type<float>(0x7fc00000u) : s;
+#ifdef PACKED_INT4_SCALED
+    if constexpr (PACKED_INT4_USE_SCALED) {
+        bool valid = m < M && !invalid;
+        float power = as_type<float>(as_type<uint>(s) & 0x7f800000u);
+        float mantissa = as_type<float>((as_type<uint>(s) & 0x007fffffu) | 0x3f800000u);
+        if (tid == 0)
+            gain[m] = invalid ? as_type<float>(0x7fc00000u) : ldexp(power, -SHIFT);
+        for (uint g = tid; g < G; g += 256) sums[size_t(m)*G+g] = 0.f;
+        for (uint i = tid; i < K/4; i += 256) {
+            size_t j = size_t(m)*(K/4)+i;
+            float4 q = valid ? activation_codes(((device const bfloat4*)x)[j], s) : float4(0);
+            ((device half4*)a)[j] = half4(float4(bfloat4(q * mantissa)));
+        }
+        return;
+    }
+#endif
     if (m >= M || invalid) {
         for (uint i = tid; i < K/4; i += 256) dest[i] = char4(0);
         for (uint g = tid; g < G; g += 256) sums[size_t(m)*G+g] = 0.f;
         if (tid == 0) gain[m] = m < M ? as_type<float>(0x7fc00000u) : 0.f;
         return;
     }
-    if constexpr (!ET_MLX_DEVICE_HAS_NAX) {
+    if constexpr (!PACKED_INT4_USE_NAX) {
         // The BF16 fallback consumes only codes and the original scale.
         // Initialize the other declared kernel outputs without fitting a gain.
         for (uint i = tid; i < K/4; i += 256) {
@@ -292,22 +326,22 @@ INT8_INT4_AFFINE_GEMM = """
     const int n0 = (int(threadgroup_position_in_grid.x)*2 + int(simdgroup_index_in_threadgroup%2))*S;
     using ATensor = tensor<device int8_t, dextents<int, 2>, tensor_inline>;
     using WTensor = tensor<device int4b_format, dextents<int, 2>, tensor_inline>;
-    ATensor A((device int8_t*)activations, dextents<int,2>(K,activations_shape[0]), array<int,2>{1,K});
+    ATensor A((device int8_t*)activations + size_t(m0)*K, dextents<int,2>(K,S), array<int,2>{1,K});
     WTensor W((device uchar*)codes, dextents<int,2>(K,N), array<int,2>{1,K});
     constexpr auto desc = matmul2d_descriptor(S,S,256,false,true,false,matmul2d_descriptor::mode::multiply);
     matmul2d<desc, execution_simdgroup> mm;
-    auto a0 = A.template slice<256,S>(0,m0);
+    auto a0 = A.template slice<256,S>(0,0);
     auto w0 = W.template slice<256,S>(0,n0);
     auto group_dot = mm.template get_destination_cooperative_tensor<decltype(a0),decltype(w0),int>();
     auto sum = mm.template get_destination_cooperative_tensor<decltype(a0),decltype(w0),float>();
     // The affine intercept term is a second, much smaller matrix product
     // [M,G] @ [G,N]. Move its FP32 accumulation outside the integer group loop.
     using FTensor = tensor<device float, dextents<int,2>, tensor_inline>;
-    FTensor activation_sum((device float*)sums, dextents<int,2>(G,activations_shape[0]), array<int,2>{1,G});
+    FTensor activation_sum((device float*)sums + size_t(m0)*G, dextents<int,2>(G,S), array<int,2>{1,G});
     FTensor weight_bias((device float*)biases, dextents<int,2>(N,G), array<int,2>{1,N});
     constexpr auto bd = matmul2d_descriptor(S,S,static_cast<int>(dynamic_extent),false,false,false,matmul2d_descriptor::mode::multiply);
     matmul2d<bd, execution_simdgroup> bias_mm;
-    auto lhs = activation_sum.slice(0,m0);
+    auto lhs = activation_sum.slice(0,0);
     auto rhs = weight_bias.slice(n0,0);
     auto bias = bias_mm.template get_destination_cooperative_tensor<decltype(lhs),decltype(rhs),float>();
     bias_mm.run(lhs,rhs,bias);
@@ -335,7 +369,7 @@ INT8_INT4_AFFINE_GEMM = """
     }
     if (simd_all(grouped_layout)) {
         for (int g = 0; g < G; ++g) {
-            auto ag = A.template slice<256,S>(g*256,m0);
+            auto ag = A.template slice<256,S>(g*256,0);
             auto wg = W.template slice<256,S>(g*256,n0);
             mm.run(ag,wg,group_dot);
             float4 sc[2];
@@ -349,7 +383,7 @@ INT8_INT4_AFFINE_GEMM = """
         }
     } else {
         for (int g = 0; g < G; ++g) {
-            auto ag = A.template slice<256,S>(g*256,m0);
+            auto ag = A.template slice<256,S>(g*256,0);
             auto wg = W.template slice<256,S>(g*256,n0);
             mm.run(ag,wg,group_dot);
             #pragma clang loop unroll(full)
@@ -372,8 +406,49 @@ INT8_INT4_AFFINE_GEMM = """
 """
 
 
-# Both implementations cover the same 64 x 64 output tile. The delegate binds
-# the template argument at load time. Older delegates use its serialized false.
+UNPACK_SCALED_WEIGHTS = """
+    if constexpr (PACKED_INT4_USE_SCALED) {
+        uint n = threadgroup_position_in_grid.x;
+        for (uint k = 8*thread_index_in_threadgroup; k < K; k += 8*128) {
+            size_t i = size_t(n)*(K/8) + k/8;
+            ushort2 packed = ((device const ushort2*)codes)[i];
+            float scale = ldexp(float(scales[scale_index<K, GS, N>(n, k)]), SHIFT);
+            float offset = offsets[size_t(n)*(K/GS) + k/GS];
+            // Scaling by a power of two commutes with BF16 rounding. Normalize before
+            // converting to FP16 so a tiny BF16 weight stays representable.
+            ((device half4*)w)[2*i] = half4(float4(packed_int4_unpack(packed.x, scale, offset)));
+            ((device half4*)w)[2*i+1] = half4(float4(packed_int4_unpack(packed.y, scale, offset)));
+        }
+    }
+"""
+
+SCALED_FP16_GEMM = """
+    constexpr int BM = 64, BN = 64;
+    uint M = 1;
+    for (uint d = 0; d + 1 < x_ndim; ++d) M *= x_shape[d];
+    uint m0 = threadgroup_position_in_grid.y*BM;
+    uint n0 = threadgroup_position_in_grid.x*BN;
+
+    using Matrix = tensor<device half, dextents<int, 2>, tensor_inline>;
+    Matrix lhs((device half*)activations + size_t(m0)*K, dextents<int, 2>(K, BM), array<int, 2>{1,K});
+    Matrix rhs((device half*)weights, dextents<int, 2>(K, N), array<int, 2>{1,K});
+    constexpr auto desc = matmul2d_descriptor(
+        BM, BN, static_cast<int>(dynamic_extent), false, true, false,
+        matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> mm;
+    auto l = lhs.slice(0, 0), r = rhs.slice(0, n0);
+    threadgroup float tile[BM * BN];
+    tensor<threadgroup float, extents<int, BN, BM>, tensor_inline> acc(tile, extents<int, BN, BM>{});
+    mm.run(l, r, acc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = thread_index_in_threadgroup; j < BM * BN; j += 128) {
+        uint m = m0 + j / BN, n = n0 + j % BN;
+        if (m < M && n < N) out[size_t(m)*N+n] = bfloat(tile[j]*gain[m]);
+    }
+"""
+
+# The delegate specializes each 64 x 64 tile at load time. Older delegates
+# use the serialized false value for ET_MLX_DEVICE_HAS_NAX.
 PREFILL_MATRIX = (
     """
 #if defined(PACKED_INT4_MPP) && defined(__HAVE_INT4B_FORMAT_TYPE__)
@@ -387,79 +462,9 @@ PREFILL_MATRIX = (
 #endif
     {
 """
+    + "\n#if defined(PACKED_INT4_SCALED) && defined(PACKED_INT4_MPP)\n"
+    + SCALED_FP16_GEMM
+    + "\n#else\n"
     + TILED
-    + "\n    }\n"
+    + "\n#endif\n    }\n"
 )
-
-# Power-of-two normalization makes every finite, nonzero BF16 activation a
-# normal FP16 value. A row has at most a factor of 127 between magnitudes.
-NORMALIZE_ACTIVATIONS = """
-    uint m = threadgroup_position_in_grid.y, tid = thread_index_in_threadgroup;
-    uint rows = 1;
-    for (uint d = 0; d + 1 < x_ndim; ++d) rows *= x_shape[d];
-    if (m >= rows) {
-        for (uint i = tid; i < K/4; i += 256) ((device half4*)a)[size_t(m)*(K/4)+i] = half4(0);
-        return;
-    }
-    threadgroup uint scratch[8];
-    float s = activation_scale<K>(x, m, tid, thread_index_in_simdgroup,
-                                   simdgroup_index_in_threadgroup, scratch);
-    float power = as_type<float>(as_type<uint>(s) & 0x7f800000u);
-    if (tid == 0) gain[m] = isfinite(s) ? power : as_type<float>(0x7fc00000u);
-    for (uint i = tid; i < K/4; i += 256) {
-        size_t j = size_t(m)*(K/4) + i;
-        float4 codes = activation_codes(((device const bfloat4*)x)[j], s);
-        ((device half4*)a)[j] = half4(float4(bfloat4(codes * (s / power))));
-    }
-"""
-
-UNPACK_SCALED_WEIGHTS = """
-    uint i = thread_position_in_grid.x, n = i/(K/8), k = i%(K/8)*8;
-    ushort2 packed = ((device const ushort2*)codes)[i];
-    float scale = ldexp(float(scales[scale_index<K, GS, N>(n, k)]), SHIFT);
-    float offset = offsets[size_t(n)*(K/GS) + k/GS];
-    // Scaling by a power of two commutes with BF16 rounding. Normalize before
-    // converting to FP16 so a subnormal source weight never rounds in FP16.
-    ((device half4*)w)[2*i] = half4(float4(packed_int4_unpack(packed.x, scale, offset)));
-    ((device half4*)w)[2*i+1] = half4(float4(packed_int4_unpack(packed.y, scale, offset)));
-"""
-
-SCALED_FP16_GEMM = """
-    constexpr int BM = 64, BN = 64;
-    uint M = 1;
-    for (uint d = 0; d + 1 < x_ndim; ++d) M *= x_shape[d];
-    uint m0 = threadgroup_position_in_grid.y*BM;
-    uint n0 = threadgroup_position_in_grid.x*BN;
-#if defined(PACKED_INT4_MPP)
-    using Matrix = tensor<device half, dextents<int, 2>, tensor_inline>;
-    Matrix lhs((device half*)a, dextents<int, 2>(K, a_shape[0]), array<int, 2>{1,K});
-    Matrix rhs((device half*)w, dextents<int, 2>(K, N), array<int, 2>{1,K});
-    constexpr auto desc = matmul2d_descriptor(
-        BM, BN, static_cast<int>(dynamic_extent), false, true, false,
-        matmul2d_descriptor::mode::multiply);
-    matmul2d<desc, execution_simdgroups<4>> mm;
-    auto l = lhs.slice(0, m0), r = rhs.slice(0, n0);
-    threadgroup float tile[BM * BN];
-    tensor<threadgroup float, extents<int, BN, BM>, tensor_inline> acc(tile, extents<int, BN, BM>{});
-    mm.run(l, r, acc);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint j = thread_index_in_threadgroup; j < BM * BN; j += 128) {
-        uint m = m0 + j / BN, n = n0 + j % BN;
-        if (m < M && n < N) out[size_t(m)*N+n] = bfloat(tile[j]*(gain[m]*exp2(-float(SHIFT))));
-    }
-#else
-    uint lane = thread_index_in_simdgroup;
-    for (uint j = simdgroup_index_in_threadgroup; j < BM*BN; j += 4) {
-        uint m = m0+j/BN, n = n0+j%BN;
-        if (m>=M || n>=N) continue;
-        float part = 0;
-        for (uint i = lane; i < K/4; i += 32) {
-            float4 x = float4(((device const half4*)a)[size_t(m)*(K/4)+i]);
-            float4 y = float4(((device const half4*)w)[size_t(n)*(K/4)+i]);
-            part += dot(x, y);
-        }
-        float value = simd_sum(part);
-        if (lane == 0) out[size_t(m)*N+n] = bfloat(value*(gain[m]*exp2(-float(SHIFT))));
-    }
-#endif
-"""

@@ -10,6 +10,7 @@ import pytest
 import torch
 from executorch.backends.mlx.builder.program_builder import MLXProgramBuilder
 from executorch.backends.mlx.custom_kernel_ops.packed_int4_linear import (
+    _normal_fp16_shift,
     packed_8da4w_linear,
     packed_int4_linear,
 )
@@ -77,3 +78,27 @@ def test_weight_dimensions_for_delegation(op, dynamic_weights):
         )
     )
     assert builder.node_info[node].supported == (not dynamic_weights)
+
+
+@pytest.mark.parametrize(
+    "scales, offsets, exponent",
+    [
+        ([0, 0], [0, 2], 0),
+        ([0, 2**-24, 4], [-0.5, -2, 0], 10),  # Exactly one exponent fits.
+        ([2**-24, 8], [-2, 0], None),
+        ([2**14], [0.5], -2),
+    ],
+)
+def test_scaled_weight_exponent(scales, offsets, exponent):
+    scale = torch.tensor(scales, dtype=torch.float16)
+    offset = torch.tensor(offsets, dtype=torch.float16)
+    assert _normal_fp16_shift(scale, offset, 256) == exponent
+
+
+def test_scaled_weight_scratch_limit():
+    # The limit applies to unpacked FP16 weights; only group metadata is needed.
+    groups = (512 << 20) // (2 * 256)
+    scale = torch.ones(groups + 1, dtype=torch.float16)
+    offset = torch.zeros_like(scale)
+    assert _normal_fp16_shift(scale[:-1], offset[:-1], 256) == 0
+    assert _normal_fp16_shift(scale, offset, 256) is None

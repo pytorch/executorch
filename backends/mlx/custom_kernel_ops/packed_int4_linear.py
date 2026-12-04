@@ -14,19 +14,21 @@ reconstructed weight before multiplication.
 packed_int4_linear consumes post-QDQ activations. packed_8da4w_linear takes
 raw BF16 activations and quantizes each token to signed INT8 with an FP16-rounded
 scale. The BF16 path rounds the reconstructed activations and weights before the
-dot. For wide prefill without NAX, representable BF16 operands are normalized
-to FP16 with exact powers of two for an FP32-accumulating matrix multiply.
+dot. GPUs with Metal tensor operations and no enabled NAX use scaled FP16
+operands for eligible prefill, with up to 512 MiB of temporary weight storage.
 On NAX GPUs, at least 16 rows and constant group-256 weights with N divisible
 by 64 and N*K < 2**31 select an INT8 × INT4 affine GEMM. It fits one gain per
 token and applies weight scales and offsets after the integer dots. Consequently
 changing the device or the number of rows in a batch can change logits. Set the
-MLX load option enable_nax to false to use the BF16 path for every row count.
+MLX load option enable_nax to false to preserve BF16 operand rounding at every
+row count.
 """
 
 import math
 
 import torch
 from executorch.backends.mlx.builder.op_helpers import (
+    emit_add_int,
     emit_ceil_div,
     emit_floordiv,
     emit_if_else,
@@ -192,8 +194,10 @@ def _dispatch_bf16_linear(P, rows, n, k, emit, *, small_only):
         emit_if_else(P, emit_floordiv(P, rows, lit(16)), tiled, small)
 
 
-def _normal_fp16_shift(scale: Tensor, offset: Tensor) -> int | None:
-    """Find a power of two that maps all nonzero BF16 weights to normal FP16."""
+def _normal_fp16_shift(scale: Tensor, offset: Tensor, group_size: int) -> int | None:
+    """Choose an exponent that fits every nonzero weight in normal FP16 and bounds scratch."""
+    if scale.numel() * group_size * torch.float16.itemsize > 512 << 20:
+        return None
     scale = scale.float().abs()
     offset = offset.float()
     # The furthest endpoint and the closest nonzero integer code bound all 16
@@ -212,87 +216,29 @@ def _normal_fp16_shift(scale: Tensor, offset: Tensor) -> int | None:
     return min(max(0, lo), hi) if lo <= hi else None
 
 
-def _emit_scaled_prefill(P, slots, out, leading, rows, n, k, shift):
-    lit = IntOrVid.from_literal
-    blocks = emit_ceil_div(P, rows, 64)
-    padded = emit_product(P, [blocks, lit(64)])
-    _, a = P.make_tmp_slot()
-    _, gain = P.make_tmp_slot()
-    _, w = P.make_tmp_slot()
-    _emit_kernel(
-        P,
-        "normalize_fp16_activations",
-        shaders.NORMALIZE_ACTIVATIONS,
-        shaders.ACTIVATION_HEADER,
-        {"x": slots[0]},
-        {
-            "a": (a, torch.float16, [padded, lit(k)]),
-            "gain": (gain, torch.float32, [padded]),
-        },
-        [lit(256), padded],
-        256,
-        {"K": k},
-    )
-    _emit_kernel(
-        P,
-        "unpack_fp16_weights",
-        shaders.UNPACK_SCALED_WEIGHTS,
-        "#define PREPACKED_INT4 1\n" + shaders.HEADER,
-        {"codes": slots[1], "scales": slots[2], "offsets": slots[3]},
-        {"w": (w, torch.float16, [lit(n), lit(k)])},
-        [lit(n * (k // 8)), lit(1)],
-        128,
-        {"N": n, "K": k, "GS": 256, "SHIFT": shift},
-    )
-    _emit_kernel(
-        P,
-        "scaled_fp16_gemm",
-        shaders.SCALED_FP16_GEMM,
-        shaders.TILE_HEADER,
-        {"a": a, "w": w, "gain": gain, "x": slots[0]},
-        {"out": (out, torch.bfloat16, [*leading, lit(n)])},
-        [lit(128 * (n // 64)), blocks],
-        128,
-        {"N": n, "K": k, "SHIFT": shift},
-    )
-
-
-def _select_prefill(P, slots, out, leading, rows, n, k, ws, wo, emit_existing):
-    # Expanding weights pays off for long prompts. Bound the transient
-    # matrix to 512 MiB, including for larger user-provided projections.
-    if n * k > (512 << 20) // 2:
-        return emit_existing()
-    shift = _normal_fp16_shift(ws, wo)
-    if shift is None:
-        return emit_existing()
-    # The delegate binds this template argument at load time. Store it
-    # once, so the existing IfNode skips FP16 weight allocation on NAX.
-    key = "packed_int4_linear_device_has_nax"
+def _scaled_prefill_enabled(P):
+    # Materialize one capability value per delegate at init. It sizes the
+    # scratch for each shader without introducing a control-flow node.
+    key = "packed_int4_linear_use_scaled_fp16"
     first_use = key not in P.extra_constants
-    capability = P.make_or_get_constant(key, torch.tensor(0, dtype=torch.int32))
+    flag = P.make_or_get_constant(key, torch.tensor(0, dtype=torch.int32))
     if first_use:
         one = IntOrVid.from_literal(1)
         _emit_kernel(
             P,
-            "device_has_nax",
-            "result[0] = ET_MLX_DEVICE_HAS_NAX;",
-            "",
-            {"initial": capability},
-            {"result": (capability, torch.int32, [one])},
+            "use_scaled_fp16",
+            "out[0] = PACKED_INT4_USE_SCALED;",
+            shaders.PREFILL_FEATURES,
+            {"initial": flag},
+            {"out": (flag, torch.int32, [one])},
             [one, one],
             1,
             {_NAX_ARG: False},
             init=True,
         )
-    # Init has already evaluated the scalar before the first forward.
-    _, enabled = P.make_tmp_value_slot()
-    P.emit(ItemIntNode(x=P.slot_to_tid(capability), out=P.slot_to_vid(enabled)))
-    emit_if_else(
-        P,
-        P.to_int_or_vid(enabled),
-        emit_existing,
-        lambda: _emit_scaled_prefill(P, slots, out, leading, rows, n, k, shift),
-    )
+    _, value = P.make_tmp_value_slot()
+    P.emit(ItemIntNode(x=P.slot_to_tid(flag), out=P.slot_to_vid(value)))
+    return P.to_int_or_vid(value)
 
 
 _PACKED_OPS = (
@@ -411,38 +357,74 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
         _, token_scale = P.make_tmp_slot()
         _, sums = P.make_tmp_slot()
         _, gain = P.make_tmp_slot()
+        shift = _normal_fp16_shift(ws, wo, group)
+        feature_header = ""
+        activation_width = lit(k)
+        if shift is not None:
+            feature_header = "#define PACKED_INT4_SCALED 1\n"
+            scaled = _scaled_prefill_enabled(P)
+            # The same allocation holds INT8 codes or twice as many bytes for FP16.
+            activation_width = emit_product(
+                P, [lit(k), emit_add_int(P, lit(1), scaled)]
+            )
         _emit_kernel(
             P,
-            "quantize_per_token_int8",
+            (
+                "quantize_per_token_int8_scaled"
+                if shift is not None
+                else "quantize_per_token_int8"
+            ),
             shaders.QUANTIZE_PER_TOKEN_INT8,
-            shaders.ACTIVATION_HEADER,
+            feature_header + shaders.PREFILL_FEATURES + shaders.ACTIVATION_HEADER,
             {"x": slots[0]},
             {
                 "token_scale": (token_scale, torch.float32, [padded]),
-                "a": (a, torch.int8, [padded, lit(k)]),
+                "a": (a, torch.int8, [padded, activation_width]),
                 "sums": (sums, torch.float32, [padded, lit(groups)]),
                 "gain": (gain, torch.float32, [padded]),
             },
             [lit(256), padded],
             256,
-            {"K": k, "G": groups, _NAX_ARG: False},
+            {
+                "K": k,
+                "G": groups,
+                _NAX_ARG: False,
+                **({"SHIFT": shift} if shift is not None else {}),
+            },
         )
+        inputs = {
+            "activations": a,
+            "token_scale": token_scale,
+            "offsets": slots[3],
+            "sums": sums,
+            "gain": gain,
+            "codes": slots[1],
+            "scales": slots[2],
+            "biases": bias,
+            "x": slots[0],
+        }
+        if shift is not None:
+            _, weights = P.make_tmp_slot()
+            # On NAX and devices without MPP this output has one unused row.
+            weight_rows = emit_add_int(P, lit(1), emit_product(P, [lit(n - 1), scaled]))
+            _emit_kernel(
+                P,
+                "unpack_fp16_weights",
+                shaders.UNPACK_SCALED_WEIGHTS,
+                shaders.PREFILL_HEADER,
+                {key: inputs[key] for key in ("codes", "scales", "offsets")},
+                {"w": (weights, torch.float16, [weight_rows, lit(k)])},
+                [emit_product(P, [lit(128), weight_rows]), lit(1)],
+                128,
+                {"K": k, "GS": group, "N": n, "SHIFT": shift, _NAX_ARG: False},
+            )
+            inputs["weights"] = weights
         _emit_kernel(
             P,
-            "prefill_matrix",
+            "prefill_matrix_scaled" if shift is not None else "prefill_matrix",
             shaders.PREFILL_MATRIX,
-            shaders.PREFILL_HEADER,
-            {
-                "activations": a,
-                "token_scale": token_scale,
-                "offsets": slots[3],
-                "sums": sums,
-                "gain": gain,
-                "codes": slots[1],
-                "scales": slots[2],
-                "biases": bias,
-                "x": slots[0],
-            },
+            feature_header + shaders.PREFILL_HEADER,
+            inputs,
             {"out": (out, torch.bfloat16, [*leading, lit(n)])},
             [lit(128 * (n // 64)), blocks],
             128,
@@ -451,14 +433,7 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
 
     def nonempty():
         if prepacked:
-            emit_if_else(
-                P,
-                emit_floordiv(P, rows, lit(16)),
-                lambda: _select_prefill(
-                    P, slots, out, leading, rows, n, k, ws, wo, prefill
-                ),
-                packed_linear,
-            )
+            emit_if_else(P, emit_floordiv(P, rows, lit(16)), prefill, packed_linear)
         else:
             packed_linear()
 
