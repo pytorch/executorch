@@ -362,7 +362,7 @@ class Tester:
     def run_method_and_compare_outputs(
         self,
         stage: Optional[StageType] = None,
-        inputs: Optional[Tuple[torch.Tensor]] = None,
+        inputs: Optional[Tuple[torch.Tensor, ...]] = None,
         num_runs=1,
         atol=1e-03,
         rtol=1e-03,
@@ -421,7 +421,7 @@ class Tester:
     def _dump_golden_artifacts(
         artifact_dir: str,
         artifact_name: str,
-        inputs: Tuple[torch.Tensor],
+        inputs: Tuple[torch.Tensor, ...],
         reference_output,
     ):
         logger = logging.getLogger(__name__)
