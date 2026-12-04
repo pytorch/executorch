@@ -2951,6 +2951,36 @@ TEST(VulkanComputeGraphTest, squeeze_keeps_listed_dynamic_dim_of_size_one) {
   }
 }
 
+TEST(VulkanComputeGraphTest, squeeze_of_zero_dim_buffer_is_a_copy) {
+  // torch accepts squeeze(0) and squeeze(-1) on a 0-dim tensor.
+  for (const int64_t dim : {int64_t(0), int64_t(-1)}) {
+    SCOPED_TRACE(dim);
+    GraphConfig config;
+    ComputeGraph graph(config);
+
+    const IOValueRef input =
+        graph.add_input_tensor({}, vkapi::kFloat, utils::kBuffer);
+    const ValueRef dims = graph.add_scalar_list<int64_t>({dim});
+    const ValueRef out = graph.add_tensor({}, vkapi::kFloat, utils::kBuffer);
+    VK_GET_OP_FN("aten.squeeze_copy.dims")(graph, {input.value, dims, out});
+    const ValueRef out_staging = graph.set_output_tensor(out);
+
+    graph.prepare();
+    graph.prepack();
+
+    float data = 3.5f;
+    graph.maybe_cast_and_copy_into_staging(
+        input.staging, &data, 1, vkapi::kFloat);
+    graph.execute();
+
+    float out_data = 0.0f;
+    graph.maybe_cast_and_copy_from_staging(
+        out_staging, &out_data, 1, vkapi::kFloat);
+    EXPECT_EQ(graph.sizes_of(out), std::vector<int64_t>());
+    EXPECT_EQ(out_data, data);
+  }
+}
+
 TEST(VulkanComputeGraphTest, choose_qparams_handles_dynamic_row_counts) {
   constexpr int64_t kMaxM = 8;
   constexpr int64_t kK = 128;

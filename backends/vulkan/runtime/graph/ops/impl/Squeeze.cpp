@@ -29,6 +29,10 @@ std::vector<int64_t> get_squeezed_dims(
   const int64_t in_dim = graph.dim_of(in);
   const std::vector<int64_t> in_sizes = graph.sizes_of(in);
   std::vector<int64_t> squeezed_dims;
+  // A 0-dim tensor has nothing to squeeze; torch accepts dim 0 / -1 for it.
+  if (in_dim == 0) {
+    return squeezed_dims;
+  }
   for (int64_t dim : graph.extract_int_or_symint_list(dims_ref)) {
     if (dim < 0) {
       dim += in_dim;
