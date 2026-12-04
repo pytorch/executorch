@@ -239,32 +239,27 @@ def test_other_backends_reject_native_options(arguments, capsys, extra, message)
     assert message in capsys.readouterr().err
 
 
-@pytest.mark.parametrize(
-    ("extra", "message"),
-    [
-        (["--dflash"], "does not support --dflash"),
-        (["--data-path", "FILE"], "omit --data-path"),
-    ],
-)
-def test_native_launcher_rejects_dflash_and_data(
-    arguments, capsys, tmp_path, extra, message
-):
+def test_native_launcher_rejects_data(arguments, capsys, tmp_path):
     path = tmp_path / "file.bin"
     path.touch()
-    extra = [str(path) if value == "FILE" else value for value in extra]
     with pytest.raises(SystemExit) as error:
-        serve_batching._parse_args(arguments + ["--backend", "native"] + extra)
+        serve_batching._parse_args(
+            arguments + ["--backend", "native", "--data-path", str(path)]
+        )
     assert error.value.code == 2
-    assert message in capsys.readouterr().err
+    assert "omit --data-path" in capsys.readouterr().err
 
 
-def test_native_launcher_forwards_vision(arguments, tmp_path):
+def test_native_launcher_forwards_dflash_and_vision(arguments, tmp_path):
     table = tmp_path / "pos_embed.bin"
     table.touch()
     args = serve_batching._parse_args(
-        arguments + ["--backend", "native", "--pos-embed-path", str(table)]
+        arguments
+        + ["--backend", "native", "--dflash", "--dflash-n-draft", "3"]
+        + ["--pos-embed-path", str(table)]
     )
     flags = dict(arg.split("=", 1) for arg in serve_batching._worker_command(args)[1:])
+    assert (flags["--dflash"], flags["--dflash_n_draft"]) == ("true", "3")
     assert flags["--pos_embed_path"] == str(table)
 
 

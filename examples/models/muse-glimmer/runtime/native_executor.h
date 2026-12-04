@@ -7,12 +7,16 @@
  */
 #pragma once
 
-// Muse Glimmer on ExecuTorch's native ggml engine, with images. The packages
-// come from export/export_native.py; a text-only package from backends/native's
-// export_hf_llm.py also serves, without images.
+// Muse Glimmer on ExecuTorch's native ggml engine, with images and DFlash.
+// The packages come from export/export_native.py; a text-only package from
+// backends/native's export_hf_llm.py also serves, without either.
 //
-// Images: vision.ptn's vision_encoder rows and the model's embed_text rows make
-// embeddings, which the model's forward_from_embeddings decodes.
+// - Images: vision.ptn's vision_encoder rows and the model's embed_text rows
+//   make embeddings, which the model's forward_from_embeddings decodes.
+// - DFlash: draft.ptn proposes a block from the target's tapped hidden states;
+//   the target verifies it in one forward, and rejected cells are rewound.
+//   Draft proposals are greedy; each verified row draws from the session's
+//   sampler, and the first draw that differs from the proposal ends the block.
 
 #include <cstdint>
 #include <memory>
@@ -27,6 +31,8 @@ namespace executorch::extension::llm {
 
 struct MuseGlimmerNativeConfig {
   std::string model_path;
+  // DFlash's draft package; empty without DFlash.
+  std::string draft_path;
   // The vision encoder's package; empty serves text only.
   std::string vision_path;
   // Defaults to pos_embed.bin beside the vision package.
@@ -36,6 +42,8 @@ struct MuseGlimmerNativeConfig {
   int max_sessions = 1;
   // Zero uses the package's context length.
   int max_session_tokens = 0;
+  // Draft proposals per step; zero uses the draft's block size minus one.
+  int dflash_n_draft = 0;
   int max_vision_patches = 4096;
   MuseGlimmerImageLimits image_limits;
   batching::Token bos_id = 200000;
