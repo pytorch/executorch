@@ -327,7 +327,9 @@ void test_vulkan_sdpa(
   // Get reference output
   at::Tensor out = at::empty_like(q);
   if (mode == SDPAMode::ATTN_WEIGHT_ONLY) {
-    out = at::empty({batch_size, num_heads, init_seq_len, init_seq_len});
+    out = at::empty(
+        {batch_size, num_heads, init_seq_len, init_seq_len},
+        at::device(at::kCPU).dtype(dtype));
   }
 
   // Build Vulkan SDPA graph
@@ -522,7 +524,9 @@ void test_vulkan_sdpa(
            at::indexing::Slice(0, context_len)});
     }
 
-    const bool output_correct = at::allclose(reference_out, vk_out);
+    const double rtol = dtype == at::kHalf ? 1e-2 : 1e-5;
+    const double atol = dtype == at::kHalf ? 1e-2 : 1e-8;
+    const bool output_correct = at::allclose(reference_out, vk_out, rtol, atol);
     if (!output_correct) {
       // Print only differing tensor elements side by side for easier comparison
       auto ref_flat = reference_out.flatten();
@@ -1608,6 +1612,46 @@ TEST(VulkanSDPATest, test_sdpa_op_unaligned_head_dim) {
   const int num_kv_heads = 2;
 
   test_vulkan_sdpa(0, {3, 1, 1, 2}, head_dim, num_heads, num_kv_heads, 1);
+}
+
+// Decode within 256 tokens of context is served by the fused QK+softmax node,
+// and beyond it by the separate attn-weights and softmax pair. A 250-token
+// prefill is followed by decode steps that cross that cutoff, so one graph
+// switches paths on resize. The steps start at position 0 because the
+// update_cache path leaves earlier cache rows unwritten.
+const std::vector<int> kDecodeAcrossFusedCutoff =
+    {250, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+
+TEST(VulkanSDPATest, test_sdpa_op_decode_crosses_fused_cutoff) {
+  test_vulkan_sdpa(0, kDecodeAcrossFusedCutoff, 64, 8, 2, 1);
+}
+
+TEST(VulkanSDPATest, test_sdpa_op_decode_crosses_fused_cutoff_fp16) {
+  test_vulkan_sdpa(0, kDecodeAcrossFusedCutoff, 64, 8, 2, 1, at::kHalf);
+}
+
+TEST(VulkanSDPATest, test_sdpa_op_decode_crosses_fused_cutoff_unaligned_dim) {
+  test_vulkan_sdpa(0, kDecodeAcrossFusedCutoff, 6, 4, 2, 1);
+}
+
+// Above a head_dim of 64 the fused node is not built, so the separate pair
+// serves every decode step, including a short context.
+const std::vector<int> kShortDecode = {10, 1, 1, 1, 1};
+
+TEST(VulkanSDPATest, test_sdpa_op_short_decode_head_dim_128) {
+  test_vulkan_sdpa(0, kShortDecode, 128, 8, 2, 1);
+}
+
+TEST(VulkanSDPATest, test_sdpa_op_short_decode_head_dim_128_fp16) {
+  test_vulkan_sdpa(0, kShortDecode, 128, 8, 2, 1, at::kHalf);
+}
+
+TEST(VulkanSDPATest, test_sdpa_op_short_decode_head_dim_256) {
+  test_vulkan_sdpa(0, kShortDecode, 256, 8, 1, 1);
+}
+
+TEST(VulkanSDPATest, test_sdpa_op_short_decode_head_dim_256_fp16) {
+  test_vulkan_sdpa(0, kShortDecode, 256, 8, 1, 1, at::kHalf);
 }
 
 // q, k and v arrive with NaN in their head_dim padding, as when the ops that

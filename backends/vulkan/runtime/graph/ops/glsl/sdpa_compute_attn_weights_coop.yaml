@@ -12,6 +12,10 @@ sdpa_compute_attn_weights_coop:
     TILE_K4: 1
     TILE_N4: 1
     HAS_MASK: false
+    FUSE_SOFTMAX: false
+    # Shared attn_weights row of the FUSE_SOFTMAX variant, in texels. Must equal
+    # kFusedSoftmaxMaxContextTexels in SDPA.cpp.
+    MAX_CONTEXT_TEXEL_LEN: 64
   generate_variant_forall:
     combination:
       parameter_names: [IO_STORAGE, K_CACHE_STORAGE]
@@ -26,3 +30,5 @@ sdpa_compute_attn_weights_coop:
     - NAME: sdpa_compute_attn_weights_coop
     - NAME: sdpa_compute_attn_weights_coop_mask
       HAS_MASK: true
+    - NAME: sdpa_compute_attn_weights_coop_softmax
+      FUSE_SOFTMAX: true
