@@ -303,6 +303,7 @@ class PrefillMatrixTest(OpTestCase):
             NonfinitePrefillTest(65, 192, 10),
             ScaledWeightRangeTest(),
             UnrepresentableDecodeSlopeTest(),
+            RareCodeDecodeTest(),
             NonfiniteDecodeTest(),
             UnrepresentableWeightRangeTest(),
             *(DynamicPrefillMatrixTest(m) for m in (0, 1, 3, 4, 15, 16, 33, 65)),
@@ -522,6 +523,34 @@ class NonfinitePrefillTest(PrefillMatrixTest):
     def compute_expected_outputs(self, model, test_inputs):
         (x,) = test_inputs
         return x.isnan().any(-1, keepdim=True).expand(-1, self.channels)
+
+    compare_with_actual = OpTestCase.compare_with_actual
+
+
+class RareCodeDecodeTest(PrefillMatrixTest):
+    """A lone adjacent code has a centered sum of squares strictly below one."""
+
+    rtol = atol = 0
+
+    def __init__(self):
+        super().__init__(1, groups=1)
+        self.name += "_rare_code"
+
+    def create_model(self):
+        model = super().create_model()
+        model.codes.zero_()
+        model.codes[:, 0] = 1
+        model.scale.fill_(0.1)
+        model.offset.fill_(0.7)
+        return model
+
+    def create_inputs(self):
+        x = torch.zeros(1, self.k, dtype=torch.bfloat16)
+        x[0, :2] = torch.tensor([127, -127])
+        return (x,)
+
+    def compute_expected_outputs(self, model, test_inputs):
+        return nn.functional.linear(test_inputs[0], self.weight)
 
     compare_with_actual = OpTestCase.compare_with_actual
 

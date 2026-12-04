@@ -313,7 +313,7 @@ def _fit_decode_weights(codes, scale, offset):
         w -= mw[:, None]
         # Orthogonalize the bit feature against the ordinary affine fit. A
         # redundant feature gets zero slope even for a constant code group.
-        var = q.square().sum(-1).clamp_min(1)
+        var = q.square().sum(-1).clamp_min(1e-6)
         slope = (q * w).sum(-1) / var
         projection = (q * bit).sum(-1) / var
         residual_bit = bit - projection[:, None] * q
