@@ -1362,8 +1362,9 @@ std::shared_ptr<cache::Cache> make_cuda_sequence_kv_cache(
   slimc10::ScalarType storage_dtype = slimc10::ScalarType::BFloat16;
   // Checked before constructing: SequenceCache asserts on an invalid geometry,
   // and returning null lets CacheFactory report the failure instead.
-  if (!cache::valid(geometry, cfg) || geometry.dflash_block_size ||
-      cfg.initial_capacity <= 0 || cfg.initial_capacity > cfg.capacity ||
+  if (!cache::valid(geometry, cfg) || cfg.uses_quantized_storage() ||
+      geometry.dflash_block_size || cfg.initial_capacity <= 0 ||
+      cfg.initial_capacity > cfg.capacity ||
       !storage_dtype_of(cfg.kv_dtype, storage_dtype)) {
     ET_LOG(Error, "offgraph_kv: invalid cache geometry or config");
     return nullptr;
@@ -1386,8 +1387,8 @@ std::shared_ptr<cache::Cache> make_cuda_cell_kv_cache(
     const cache::CacheGeometry& geometry,
     const cache::CacheConfig& cfg) {
   slimc10::ScalarType storage_dtype = slimc10::ScalarType::BFloat16;
-  if (!cache::valid(geometry, cfg) || cfg.initial_capacity <= 0 ||
-      cfg.initial_capacity > cfg.capacity ||
+  if (!cache::valid(geometry, cfg) || cfg.uses_quantized_storage() ||
+      cfg.initial_capacity <= 0 || cfg.initial_capacity > cfg.capacity ||
       !storage_dtype_of(cfg.kv_dtype, storage_dtype)) {
     ET_LOG(Error, "offgraph_kv: invalid cache geometry or config");
     return nullptr;
@@ -1421,8 +1422,8 @@ std::shared_ptr<cache::Cache> make_cuda_batched_sequence_kv_cache(
     const cache::CacheGeometry& geometry,
     const cache::CacheConfig& cfg) {
   slimc10::ScalarType storage_dtype = slimc10::ScalarType::BFloat16;
-  if (!cache::valid(geometry, cfg) || cfg.initial_capacity <= 0 ||
-      cfg.initial_capacity > cfg.capacity ||
+  if (!cache::valid(geometry, cfg) || cfg.uses_quantized_storage() ||
+      cfg.initial_capacity <= 0 || cfg.initial_capacity > cfg.capacity ||
       !storage_dtype_of(cfg.kv_dtype, storage_dtype)) {
     ET_LOG(Error, "offgraph_kv: invalid cache geometry or config");
     return nullptr;

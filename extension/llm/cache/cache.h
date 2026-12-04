@@ -18,6 +18,7 @@
 // fills in, all usable without picking a layout. Each backend-facing planner
 // face lives with its layout, in sequence_cache.h or cell_cache.h.
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <optional>
@@ -163,10 +164,41 @@ struct ET_EXPERIMENTAL CacheGeometry {
   std::optional<int> dflash_block_size = std::nullopt;
 };
 
+// Runtime storage encoding, independent of the floating attention dtype.
+// These values describe cache bytes, not ET ScalarType values; append-only.
+// kv_codec.h defines each quantized encoding exactly.
+enum class KVStorage : int {
+  // Not quantized: rows are stored as kv_dtype values.
+  FP32 = 0,
+  // 4-bit codes with an FP16 scale and an FP16 zero point (in units of the
+  // scale, not necessarily an integer) per group of 32 values along head_dim.
+  Q4_GS32_ZPF16 = 1,
+  // ggml's block_q4_1: 4-bit codes with an FP16 scale and an FP16 minimum per
+  // 32 values along head_dim.
+  Q4_1 = 2,
+};
+
+// Values per quantization group along head_dim, which head_dim must be a
+// multiple of; 1 for FP32.
+ET_EXPERIMENTAL inline int storage_group_size(KVStorage storage) {
+  return storage == KVStorage::FP32 ? 1 : 32;
+}
+
+// How a byte layer stores a layer whose KVStorage is quantized. Every byte
+// layer implements Emulated for each storage type it accepts; a packed path
+// (blocks in storage, read by the backend's own attention kernel) is optional.
+enum class KVQuantImpl : int {
+  // Packed when the byte layer has a packed path for the type, else Emulated.
+  Auto = 0,
+  // Each row is quantized and dequantized as it is written (kv_codec.h), and
+  // the result stored in kv_dtype: the type's values, no memory saving.
+  Emulated = 1,
+};
+
 // Runtime-selected cache sizing and storage settings.
 struct ET_EXPERIMENTAL CacheConfig {
   int capacity; // logical cap in cells
-  int kv_dtype; // ET ScalarType the byte layer stores K/V in
+  int kv_dtype; // ET ScalarType the byte layer stores floating K/V in
   // Starting slots for a layer that keeps its history; it doubles from here
   // toward capacity. A windowed layer takes its whole window at once instead.
   // A layout holding a private history per sequence pays this per sequence.
@@ -178,6 +210,33 @@ struct ET_EXPERIMENTAL CacheConfig {
   // storage width is fixed when the program is compiled. Unset = no fixed
   // bound; the capacity they share is the only limit.
   std::optional<int> max_seqs;
+  // Empty preserves floating storage everywhere; otherwise one per layer.
+  // A byte layer that cannot store a requested encoding refuses the config.
+  // K and V of a layer share one storage.
+  std::vector<KVStorage> layer_storage;
+  KVQuantImpl kv_quant_impl = KVQuantImpl::Auto;
+
+  KVStorage storage_for(size_t layer) const {
+    return layer_storage.empty() ? KVStorage::FP32 : layer_storage.at(layer);
+  }
+
+  bool uses(KVStorage storage) const {
+    for (const KVStorage layer : layer_storage) {
+      if (layer == storage) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool uses_quantized_storage() const {
+    for (const KVStorage layer : layer_storage) {
+      if (layer != KVStorage::FP32) {
+        return true;
+      }
+    }
+    return false;
+  }
 };
 
 ET_EXPERIMENTAL inline bool valid(const CacheGeometry& geometry) {
@@ -202,6 +261,16 @@ ET_EXPERIMENTAL inline bool valid(const CacheGeometry& geometry) {
 }
 
 ET_EXPERIMENTAL inline bool valid(const CacheConfig& cfg) {
+  if (cfg.kv_quant_impl != KVQuantImpl::Auto &&
+      cfg.kv_quant_impl != KVQuantImpl::Emulated) {
+    return false;
+  }
+  for (const KVStorage storage : cfg.layer_storage) {
+    if (storage != KVStorage::FP32 && storage != KVStorage::Q4_GS32_ZPF16 &&
+        storage != KVStorage::Q4_1) {
+      return false;
+    }
+  }
   // initial_capacity may be 0 but not negative, and may exceed capacity -- the
   // byte layer clamps it.
   return cfg.capacity > 0 && cfg.initial_capacity >= 0 &&
@@ -212,7 +281,32 @@ ET_EXPERIMENTAL inline bool valid(const CacheConfig& cfg) {
 ET_EXPERIMENTAL inline bool valid(
     const CacheGeometry& geometry,
     const CacheConfig& cfg) {
-  return valid(geometry) && valid(cfg);
+  if (!valid(geometry) || !valid(cfg) ||
+      (!cfg.layer_storage.empty() &&
+       cfg.layer_storage.size() != geometry.layers.size())) {
+    return false;
+  }
+  for (size_t i = 0; i < geometry.layers.size(); ++i) {
+    if (geometry.layers[i].head_dim % storage_group_size(cfg.storage_for(i)) !=
+        0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// One storage per layer: `storage` for every full-attention layer (window 0),
+// floating for every windowed one. The windows come from the model's own
+// metadata, so callers need no hand-written layer list.
+ET_EXPERIMENTAL inline std::vector<KVStorage> full_attention_storage(
+    const CacheGeometry& geometry,
+    KVStorage storage) {
+  std::vector<KVStorage> out;
+  out.reserve(geometry.layers.size());
+  for (const LayerGeometry& layer : geometry.layers) {
+    out.push_back(layer.policy.window == 0 ? storage : KVStorage::FP32);
+  }
+  return out;
 }
 
 } // namespace cache
