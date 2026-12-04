@@ -82,9 +82,13 @@ class _Embedding(_PackedWeight):
         return nn.functional.embedding(ids, self.dequantize(torch.float32)).bfloat16()
 
 
-def replace_8da4w_weights(model: nn.Module, *, packed_linear=None) -> None:
+def replace_8da4w_weights(
+    model: nn.Module, *, packed_linear=None, prepare_linear=None
+) -> None:
     """Replace decoder weights for export, preserving FP32 RMSNorm gains.
 
+    A backend may prepare a module from the checkpoint weight to consume raw
+    activations, or return None to use the existing packed-linear hook.
     An optional packed_linear(xq, codes, scale, offset) receives BF16 [..., K]
     activations after per-token A8 quantization and dequantization. The uint8
     codes have shape [N, K/2], with the even weight in the low nibble. The FP16
@@ -107,10 +111,14 @@ def replace_8da4w_weights(model: nn.Module, *, packed_linear=None) -> None:
                 raise ValueError(f"Expected a bias-free decoder projection for {name}")
             if isinstance(child, nn.Embedding):
                 replacement = _Embedding(child.weight)
-            elif packed_linear is None:
-                replacement = _Linear(child.weight)
             else:
-                replacement = _PackedLinear(child.weight, packed_linear)
+                replacement = prepare_linear(child.weight) if prepare_linear else None
+                if replacement is None:
+                    replacement = (
+                        _PackedLinear(child.weight, packed_linear)
+                        if packed_linear is not None
+                        else _Linear(child.weight)
+                    )
             model.set_submodule(name, replacement)
         elif isinstance(child, RMSNorm):
             model.set_submodule(name, _Norm(child))

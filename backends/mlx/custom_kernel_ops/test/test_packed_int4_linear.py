@@ -33,6 +33,7 @@ class PackedInt4LinearKernelTest(OpTestCase):
     @classmethod
     def get_test_configs(cls):
         return [
+            *GroupScaleKernelTest.get_test_configs(),
             cls((), n=7, k=64, group_size=32),  # unbatched vector
             cls((1,), n=1, k=32, group_size=32),  # scalar, single metadata element
             cls((5,), n=9, k=128, group_size=64),  # four-row SIMD with a row tail
@@ -106,6 +107,106 @@ class DynamicPackedInt4LinearKernelTest(PackedInt4LinearKernelTest):
 
     def create_test_inputs(self):
         return self.inputs_for_shape(self.batch_shape)
+
+
+class GroupScaleKernelTest(OpTestCase):
+    expected_node_counts = {"MetalKernelNode": 2}
+    rtol = 0.008  # At most one BF16 ULP away from the FP64 group-dot oracle.
+    atol = 2e-5
+
+    def __init__(self, rows, channels=64):
+        self.rows = rows
+        self.channels = channels
+        self.name = f"packed_int4_linear_group_scale_m{rows}_n{channels}"
+
+    @classmethod
+    def get_test_configs(cls):
+        return [
+            cls(1),
+            cls(15),
+            cls(16),
+            cls(33),
+            cls(32, 9),
+            *(DynamicGroupScaleTest(m) for m in (0, 1, 3, 4, 15, 16, 33)),
+        ]
+
+    def create_model(self):
+        from executorch.examples.models.muse_glimmer.export.common import (
+            transform_torchao_model_for_mlx,
+        )
+        from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import (
+            Int4WeightInt8ActTensor,
+        )
+
+        gen = torch.Generator().manual_seed(105)
+        codes = torch.randint(
+            256, (self.channels, 384), dtype=torch.uint8, generator=gen
+        )
+        # Constant-code and zero-weight groups exercise the singular weight fit.
+        codes[0, :128] = 0x55
+        scale = torch.rand(self.channels, 3, generator=gen).half()
+        scale[:, -1] = 0
+        offset = (torch.rand(self.channels, 3, generator=gen) * 6 - 8).half()
+        self.weight = Int4WeightInt8ActTensor(codes, scale, offset, 256)
+        model = nn.Sequential(nn.Linear(768, self.channels, bias=False))
+        model[0].weight = nn.Parameter(self.weight, requires_grad=False)
+        transform_torchao_model_for_mlx(model)
+        return model
+
+    def create_inputs(self):
+        x = torch.randn(
+            self.rows, 768, generator=torch.Generator().manual_seed(53)
+        ).bfloat16()
+        x[::3, 256:512] = 0
+        if self.rows > 1:
+            x[1] = 0
+        return (x,)
+
+    def compute_expected_outputs(self, model, test_inputs):
+        (x,) = test_inputs
+        torchao = nn.functional.linear(x, self.weight)
+        # Independent least-squares projections of the actual rounded operands.
+        w = self.weight._rows(torch.arange(self.channels)).double().reshape(-1, 3, 256)
+        p = self.weight.codes
+        c = torch.stack((p & 15, p >> 4), -1).reshape_as(w).double()
+        centered = c - c.mean(-1, keepdim=True)
+        slope = (centered * w).sum(-1, keepdim=True) / centered.square().sum(
+            -1, keepdim=True
+        ).clamp_min(1)
+        fitted_w = (slope * centered + w.mean(-1, keepdim=True)).flatten(1)
+        s = (
+            (x.float().abs().amax(-1, keepdim=True) / 127)
+            .clamp_min(2**-24)
+            .half()
+            .double()
+        )
+        a = (x.double() / s).round().clamp(-127, 127).reshape(-1, 3, 256)
+        target = (a * s.unsqueeze(-1)).bfloat16().double()
+        gain = (a * target).sum(-1, keepdim=True) / a.square().sum(
+            -1, keepdim=True
+        ).clamp_min(1)
+        expected = ((a * gain).flatten(1) @ fitted_w.T).bfloat16()
+        assert (
+            expected.float() - torchao.float()
+        ).norm() <= 0.01 * torchao.float().norm()
+        return expected
+
+
+class DynamicGroupScaleTest(GroupScaleKernelTest):
+    expected_node_counts = {"MetalKernelNode": 4, "IfNode": 2}
+
+    def __init__(self, rows):
+        super().__init__(rows)
+        self.name += "_dynamic"
+
+    def get_dynamic_shapes(self):
+        return ({0: torch.export.Dim("rows", min=0, max=65)},)
+
+    def create_inputs(self):
+        return (torch.zeros(5, 768, dtype=torch.bfloat16),)
+
+    def create_test_inputs(self):
+        return super().create_inputs()
 
 
 if __name__ == "__main__":
