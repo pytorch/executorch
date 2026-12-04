@@ -3035,6 +3035,76 @@ TEST(VulkanComputeGraphTest, execute_advances_value_update_generation) {
   EXPECT_FALSE(graph.was_value_updated(values));
 }
 
+TEST(VulkanComputeGraphTest, squeeze_keeps_listed_dynamic_dim_of_size_one) {
+  // x.squeeze((0, 2)) on (1, 4, s): dim 2 is dynamic, so it is built at its
+  // upper bound and never squeezed, even when s is 1 at runtime.
+  constexpr int64_t kMaxS = 16;
+  for (const utils::StorageType storage : {utils::kTexture3D, utils::kBuffer}) {
+    SCOPED_TRACE(storage == utils::kBuffer ? "buffer" : "texture");
+    GraphConfig config;
+    config.expect_dynamic_shapes = true;
+    ComputeGraph graph(config);
+
+    const IOValueRef input =
+        graph.add_input_tensor({1, 4, kMaxS}, vkapi::kFloat, storage);
+    const ValueRef dims = graph.add_scalar_list<int64_t>({0, 2});
+    const ValueRef out = graph.add_tensor({4, kMaxS}, vkapi::kFloat, storage);
+    VK_GET_OP_FN("aten.squeeze_copy.dims")(graph, {input.value, dims, out});
+    const ValueRef out_staging = graph.set_output_tensor(out);
+
+    graph.prepare();
+    graph.prepack();
+
+    for (const int64_t s : {kMaxS, int64_t(1), int64_t(5), int64_t(1)}) {
+      SCOPED_TRACE(s);
+      graph.resize_input(0, {1, 4, s});
+      graph.propagate_resize();
+      EXPECT_EQ(graph.sizes_of(out), std::vector<int64_t>({4, s}));
+
+      std::vector<float> data(4 * s);
+      std::iota(data.begin(), data.end(), 1.0f);
+      graph.maybe_cast_and_copy_into_staging(
+          input.staging, data.data(), data.size(), vkapi::kFloat);
+      graph.execute();
+
+      std::vector<float> out_data(4 * s);
+      graph.maybe_cast_and_copy_from_staging(
+          out_staging, out_data.data(), out_data.size(), vkapi::kFloat);
+      EXPECT_EQ(out_data, data);
+    }
+  }
+}
+
+TEST(VulkanComputeGraphTest, squeeze_of_zero_dim_buffer_is_a_copy) {
+  // torch accepts squeeze(0) and squeeze(-1) on a 0-dim tensor.
+  for (const int64_t dim : {int64_t(0), int64_t(-1)}) {
+    SCOPED_TRACE(dim);
+    GraphConfig config;
+    ComputeGraph graph(config);
+
+    const IOValueRef input =
+        graph.add_input_tensor({}, vkapi::kFloat, utils::kBuffer);
+    const ValueRef dims = graph.add_scalar_list<int64_t>({dim});
+    const ValueRef out = graph.add_tensor({}, vkapi::kFloat, utils::kBuffer);
+    VK_GET_OP_FN("aten.squeeze_copy.dims")(graph, {input.value, dims, out});
+    const ValueRef out_staging = graph.set_output_tensor(out);
+
+    graph.prepare();
+    graph.prepack();
+
+    float data = 3.5f;
+    graph.maybe_cast_and_copy_into_staging(
+        input.staging, &data, 1, vkapi::kFloat);
+    graph.execute();
+
+    float out_data = 0.0f;
+    graph.maybe_cast_and_copy_from_staging(
+        out_staging, &out_data, 1, vkapi::kFloat);
+    EXPECT_EQ(graph.sizes_of(out), std::vector<int64_t>());
+    EXPECT_EQ(out_data, data);
+  }
+}
+
 TEST(VulkanComputeGraphTest, choose_qparams_handles_dynamic_row_counts) {
   constexpr int64_t kMaxM = 8;
   constexpr int64_t kK = 128;
