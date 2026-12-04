@@ -49,20 +49,55 @@ _DECODE_BLOCK_N = 64
 _DECODE_BASE_KEYS = 512
 # Splits of a device-planned decode row the reduce merges at a time.
 _REDUCE_BLOCK = 16
+# A dynamic step splits its query tiles along the keys when that shortens it:
+# the cost of a split count is the waves of programs it takes times each
+# program's keys, a split partial costing as much as this many more keys.
+_GENERIC_MAX_SPLITS = 8
+_GENERIC_SPLIT_OVERHEAD = 128
+# Partials held, in waves of programs.
+_GENERIC_SPLIT_WAVES = 3
 
 
 @triton.jit
-def _generic_plan(seg_q_len, BLOCK_M, NUM_GROUPS):
-    """The step's query tiles per segment and their total. Tiles cover the
-    segments of more than one row (the decode kernel takes the others).
+def _generic_plan(
+    seg_q_len,
+    span,
+    BLOCK_M,
+    BLOCK_N,
+    NUM_GROUPS,
+    WINDOW,
+    WAVE_CTAS,
+    NUM_SPLITS,
+    SPLIT_TILES,
+    SPLIT_OVERHEAD,
+):
+    """The step's query tiles per segment, their total, and its key splits.
 
-    Takes q_len already loaded: PyTorch's write analysis counts every
-    argument of a call whose result feeds a store address as written, so
-    passing seq_info would mark it mutated."""
+    Tiles cover the segments of more than one row (the decode kernel takes
+    the others). A split count s puts tiles * H_kv * s programs in waves of
+    WAVE_CTAS, each sweeping 1/s of the longest span in whole BLOCK_N tiles
+    plus SPLIT_OVERHEAD keys if s > 1; the cheapest s with
+    tiles * s <= SPLIT_TILES wins.
+
+    Takes q_len and kv_end already loaded: PyTorch's write analysis counts
+    every argument of a call whose result feeds a store address as written,
+    so passing seq_info would mark it mutated."""
     tiles = tl.where(
         seg_q_len > 1, (seg_q_len * NUM_GROUPS + BLOCK_M - 1) // BLOCK_M, 0
     )
-    return tiles, tl.sum(tiles, 0)
+    total = tl.sum(tiles, 0)
+    if WINDOW > 0:
+        span = tl.minimum(span, WINDOW + seg_q_len)
+    longest = tl.max(tl.where(tiles > 0, span, 0), 0)
+    s = tl.arange(0, NUM_SPLITS) + 1
+    waves = tl.cdiv(total * tl.num_programs(1) * s, WAVE_CTAS)
+    cost = waves * (
+        tl.cdiv(longest, s * BLOCK_N) * BLOCK_N + tl.where(s > 1, SPLIT_OVERHEAD, 0)
+    )
+    cost = tl.where((s == 1) | (total * s <= SPLIT_TILES), cost, 1 << 30)
+    splits = tl.min(tl.where(cost == tl.min(cost, 0), s, NUM_SPLITS), 0)
+    splits = tl.where(total * splits <= SPLIT_TILES, splits, 1)
+    return tiles, total, splits
 
 
 @triton.jit
@@ -71,6 +106,9 @@ def _generic_tile(  # noqa: C901
     K_ptr,
     V_ptr,
     O_ptr,
+    O_part_ptr,
+    M_part_ptr,
+    L_part_ptr,
     Info_ptr,
     stride_qh,
     stride_qt,
@@ -85,7 +123,11 @@ def _generic_tile(  # noqa: C901
     sm_scale,
     rows_available,
     tiles,
+    total,
     tile,
+    split,
+    splits,
+    MODE: tl.constexpr,
     BLOCK_S: tl.constexpr,
     IS_CAUSAL: tl.constexpr,
     CONTEXT_WINDOW: tl.constexpr,
@@ -97,7 +139,9 @@ def _generic_tile(  # noqa: C901
     HEAD_DIM: tl.constexpr,
     NUM_GROUPS: tl.constexpr,
 ):
-    """Query tile `tile` of the step, for this program's KV head."""
+    """Query tile `tile` of the step, for this program's KV head. MODE 0
+    attends all of its keys, MODE 1 its split-th chunk into a partial, and
+    MODE 2 merges its partials."""
     stride_kr = stride_kr.to(tl.int64)
     stride_vr = stride_vr.to(tl.int64)
     h_kv = tl.program_id(1)
@@ -119,89 +163,126 @@ def _generic_tile(  # noqa: C901
     t = q_start + r
     pos = kv_end - q_len + r
     offs_d = tl.arange(0, HEAD_DIM)
+    offs_m = tl.arange(0, BLOCK_M)
+    # Partial slots of a tile are H_kv * tiles apart.
+    first = tile * tl.num_programs(1) + h_kv
+    step = total * tl.num_programs(1)
 
-    q_ptrs = Q_ptr + h_q[:, None] * stride_qh + t[:, None] * stride_qt
-    q = tl.load(q_ptrs + offs_d[None, :], mask=row_valid[:, None], other=0.0)
-
-    # The rows this tile may see.
-    r_last = tl.minimum(q_len - 1, (qb * BLOCK_M + BLOCK_M - 1) // NUM_GROUPS)
-    r_first = (qb * BLOCK_M) // NUM_GROUPS
-    start = 0
-    stop = kv_end - q_len + r_last + 1 if IS_CAUSAL else kv_end
-    if SYMMETRIC_WINDOW and WINDOW > 0:
-        stop = tl.minimum(stop, kv_end - q_len + r_last + WINDOW)
-    if WINDOW > 0:
-        if CONTEXT_WINDOW:
-            start = tl.maximum(kv_end - q_len - WINDOW, 0)
-        else:
-            start = tl.maximum(kv_end - q_len + r_first - WINDOW + 1, 0)
-    # Keys are swept by logical position; a ring still holds the last RING.
-    if RING > 0:
-        start = tl.maximum(start, kv_end - RING)
+    if MODE == 2:
+        m_i = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+        acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
+        for i in range(0, splits):
+            part = (first + i * step) * BLOCK_M + offs_m
+            m_s = tl.load(M_part_ptr + part)
+            m_ij = tl.maximum(m_i, m_s)
+            alpha = tl.where(m_ij > -float("inf"), tl.exp(m_i - m_ij), 0.0)
+            beta = tl.where(m_s > -float("inf"), tl.exp(m_s - m_ij), 0.0)
+            o = tl.load(
+                O_part_ptr + part[:, None] * HEAD_DIM + offs_d[None, :],
+                mask=(m_s > -float("inf"))[:, None],
+                other=0.0,
+            )
+            acc = acc * alpha[:, None] + o * beta[:, None]
+            l_i = l_i * alpha + tl.load(L_part_ptr + part) * beta
+            m_i = m_ij
     else:
-        stop = tl.minimum(stop, rows_available)
-    # Every row of the tile sees the keys in [inner_lo, inner_hi), so the
-    # tiles inside it skip the masks: most of a long span's tiles.
-    inner_lo = start
-    inner_hi = kv_end - q_len + r_first + 1 if IS_CAUSAL else stop
-    inner_hi = tl.minimum(inner_hi, stop)
-    if WINDOW > 0 and not CONTEXT_WINDOW:
-        inner_lo = tl.maximum(inner_lo, kv_end - q_len + r_last - WINDOW + 1)
-    if SYMMETRIC_WINDOW and WINDOW > 0:
-        inner_hi = tl.minimum(inner_hi, kv_end - q_len + r_first + WINDOW)
-    if RING > 0:
-        inner_hi = tl.where(rows_available >= RING, inner_hi, inner_lo)
+        q_ptrs = Q_ptr + h_q[:, None] * stride_qh + t[:, None] * stride_qt
+        q = tl.load(q_ptrs + offs_d[None, :], mask=row_valid[:, None], other=0.0)
 
-    m_i = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
-    l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
-    acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
-    k_base = K_ptr + col * stride_kc + h_kv * stride_kh
-    v_base = V_ptr + col * stride_vc + h_kv * stride_vh
-
-    for n0 in tl.range(start, stop, BLOCK_N):
-        offs_n = n0 + tl.arange(0, BLOCK_N)
-        n_valid = offs_n < stop
+        # The rows this tile may see.
+        r_last = tl.minimum(q_len - 1, (qb * BLOCK_M + BLOCK_M - 1) // NUM_GROUPS)
+        r_first = (qb * BLOCK_M) // NUM_GROUPS
+        start = 0
+        stop = kv_end - q_len + r_last + 1 if IS_CAUSAL else kv_end
+        if SYMMETRIC_WINDOW and WINDOW > 0:
+            stop = tl.minimum(stop, kv_end - q_len + r_last + WINDOW)
+        if WINDOW > 0:
+            if CONTEXT_WINDOW:
+                start = tl.maximum(kv_end - q_len - WINDOW, 0)
+            else:
+                start = tl.maximum(kv_end - q_len + r_first - WINDOW + 1, 0)
+        # Keys are swept by logical position; a ring still holds the last RING.
         if RING > 0:
-            rows = offs_n % RING
-            n_valid &= rows < rows_available
+            start = tl.maximum(start, kv_end - RING)
         else:
-            rows = offs_n
-        k = tl.load(
-            k_base + rows[:, None] * stride_kr + offs_d[None, :],
-            mask=n_valid[:, None],
-            other=0.0,
-        )
-        qk = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale
-        # Rows past the segment stay unmasked: their output is never stored.
-        if (n0 < inner_lo) | (n0 + BLOCK_N > inner_hi):
-            visible = n_valid[None, :]
-            if IS_CAUSAL:
-                visible = visible & (offs_n[None, :] <= pos[:, None])
-            if WINDOW > 0 and not CONTEXT_WINDOW:
-                visible = visible & (offs_n[None, :] > pos[:, None] - WINDOW)
-            if SYMMETRIC_WINDOW and WINDOW > 0:
-                visible = visible & (offs_n[None, :] < pos[:, None] + WINDOW)
-            qk = tl.where(visible, qk, -float("inf"))
+            stop = tl.minimum(stop, rows_available)
+        if MODE == 1:
+            chunk = tl.cdiv(tl.cdiv(tl.maximum(stop - start, 0), splits), BLOCK_N)
+            start += split * chunk * BLOCK_N
+            stop = tl.minimum(start + chunk * BLOCK_N, stop)
+        # Every row of the tile sees the keys in [inner_lo, inner_hi), so the
+        # tiles inside it skip the masks: most of a long span's tiles.
+        inner_lo = start
+        inner_hi = kv_end - q_len + r_first + 1 if IS_CAUSAL else stop
+        inner_hi = tl.minimum(inner_hi, stop)
+        if WINDOW > 0 and not CONTEXT_WINDOW:
+            inner_lo = tl.maximum(inner_lo, kv_end - q_len + r_last - WINDOW + 1)
+        if SYMMETRIC_WINDOW and WINDOW > 0:
+            inner_hi = tl.minimum(inner_hi, kv_end - q_len + r_first + WINDOW)
+        if RING > 0:
+            inner_hi = tl.where(rows_available >= RING, inner_hi, inner_lo)
 
-        m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
-        safe_m = tl.where(m_ij > -float("inf"), m_ij, 0.0)
-        p = tl.exp(qk - safe_m[:, None])
-        alpha = tl.exp(m_i - safe_m)
-        v = tl.load(
-            v_base + rows[:, None] * stride_vr + offs_d[None, :],
-            mask=n_valid[:, None],
-            other=0.0,
-        )
-        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
-        l_i = l_i * alpha + tl.sum(p, axis=1)
-        m_i = m_ij
+        m_i = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+        acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
+        k_base = K_ptr + col * stride_kc + h_kv * stride_kh
+        v_base = V_ptr + col * stride_vc + h_kv * stride_vh
 
-    out = acc * tl.where(l_i > 0, 1.0 / l_i, 0.0)[:, None]
-    tl.store(
-        O_ptr + h_q[:, None] * stride_oh + t[:, None] * stride_ot + offs_d[None, :],
-        out.to(O_ptr.dtype.element_ty),
-        mask=row_valid[:, None],
-    )
+        for n0 in tl.range(start, stop, BLOCK_N):
+            offs_n = n0 + tl.arange(0, BLOCK_N)
+            n_valid = offs_n < stop
+            if RING > 0:
+                rows = offs_n % RING
+                n_valid &= rows < rows_available
+            else:
+                rows = offs_n
+            k = tl.load(
+                k_base + rows[:, None] * stride_kr + offs_d[None, :],
+                mask=n_valid[:, None],
+                other=0.0,
+            )
+            qk = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale
+            # Rows past the segment stay unmasked: their output is never stored.
+            if (n0 < inner_lo) | (n0 + BLOCK_N > inner_hi):
+                visible = n_valid[None, :]
+                if IS_CAUSAL:
+                    visible = visible & (offs_n[None, :] <= pos[:, None])
+                if WINDOW > 0 and not CONTEXT_WINDOW:
+                    visible = visible & (offs_n[None, :] > pos[:, None] - WINDOW)
+                if SYMMETRIC_WINDOW and WINDOW > 0:
+                    visible = visible & (offs_n[None, :] < pos[:, None] + WINDOW)
+                qk = tl.where(visible, qk, -float("inf"))
+
+            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+            safe_m = tl.where(m_ij > -float("inf"), m_ij, 0.0)
+            p = tl.exp(qk - safe_m[:, None])
+            alpha = tl.exp(m_i - safe_m)
+            v = tl.load(
+                v_base + rows[:, None] * stride_vr + offs_d[None, :],
+                mask=n_valid[:, None],
+                other=0.0,
+            )
+            acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            m_i = m_ij
+    if MODE == 1:
+        part = (first + split * step) * BLOCK_M + offs_m
+        # A split that saw no key leaves its partial unread (see the merge).
+        tl.store(
+            O_part_ptr + part[:, None] * HEAD_DIM + offs_d[None, :],
+            acc,
+            mask=(m_i > -float("inf"))[:, None],
+        )
+        tl.store(M_part_ptr + part, m_i)
+        tl.store(L_part_ptr + part, l_i)
+    else:
+        out = acc * tl.where(l_i > 0, 1.0 / l_i, 0.0)[:, None]
+        tl.store(
+            O_ptr + h_q[:, None] * stride_oh + t[:, None] * stride_ot + offs_d[None, :],
+            out.to(O_ptr.dtype.element_ty),
+            mask=row_valid[:, None],
+        )
 
 
 @triton.jit
@@ -210,6 +291,9 @@ def _sdpa_varlen_kernel(
     K_ptr,
     V_ptr,
     O_ptr,
+    O_part_ptr,
+    M_part_ptr,
+    L_part_ptr,
     Info_ptr,
     stride_qh,
     stride_qt,
@@ -225,6 +309,11 @@ def _sdpa_varlen_kernel(
     rows_available,
     NUM_SEGMENTS: tl.constexpr,
     BLOCK_S: tl.constexpr,
+    SPLIT: tl.constexpr,
+    WAVE_CTAS: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+    SPLIT_TILES: tl.constexpr,
+    SPLIT_OVERHEAD: tl.constexpr,
     IS_CAUSAL: tl.constexpr,
     CONTEXT_WINDOW: tl.constexpr,
     SYMMETRIC_WINDOW: tl.constexpr,
@@ -236,48 +325,144 @@ def _sdpa_varlen_kernel(
     NUM_GROUPS: tl.constexpr,
 ):
     # The grid spans the step's tiles rather than every segment times the
-    # widest.
+    # widest. A split step runs twice: the SPLIT launch's programs loop over
+    # its (tile, split) partials, then the other merges each tile's.
     sm_scale = sm_scale.to(tl.float32)
     pid0 = tl.program_id(0)
     offs_s = tl.arange(0, BLOCK_S)
     s_valid = offs_s < NUM_SEGMENTS
-    tiles, total = _generic_plan(
+    tiles, total, splits = _generic_plan(
         tl.load(Info_ptr + offs_s * 4 + 1, mask=s_valid, other=0),
+        tl.load(Info_ptr + offs_s * 4 + 3, mask=s_valid, other=0),
         BLOCK_M,
+        BLOCK_N,
         NUM_GROUPS,
+        WINDOW,
+        WAVE_CTAS,
+        NUM_SPLITS,
+        SPLIT_TILES,
+        SPLIT_OVERHEAD,
     )
-    if pid0 < total:
-        _generic_tile(
-            Q_ptr,
-            K_ptr,
-            V_ptr,
-            O_ptr,
-            Info_ptr,
-            stride_qh,
-            stride_qt,
-            stride_kr,
-            stride_kc,
-            stride_kh,
-            stride_vr,
-            stride_vc,
-            stride_vh,
-            stride_oh,
-            stride_ot,
-            sm_scale,
-            rows_available,
-            tiles,
-            pid0,
-            BLOCK_S,
-            IS_CAUSAL,
-            CONTEXT_WINDOW,
-            SYMMETRIC_WINDOW,
-            WINDOW,
-            RING,
-            BLOCK_M,
-            BLOCK_N,
-            HEAD_DIM,
-            NUM_GROUPS,
-        )
+    if SPLIT:
+        n_parts = tl.where(splits > 1, splits * total, 0)
+        for item in tl.range(pid0, n_parts, tl.num_programs(0)):
+            _generic_tile(
+                Q_ptr,
+                K_ptr,
+                V_ptr,
+                O_ptr,
+                O_part_ptr,
+                M_part_ptr,
+                L_part_ptr,
+                Info_ptr,
+                stride_qh,
+                stride_qt,
+                stride_kr,
+                stride_kc,
+                stride_kh,
+                stride_vr,
+                stride_vc,
+                stride_vh,
+                stride_oh,
+                stride_ot,
+                sm_scale,
+                rows_available,
+                tiles,
+                total,
+                item % total,
+                item // total,
+                splits,
+                1,
+                BLOCK_S,
+                IS_CAUSAL,
+                CONTEXT_WINDOW,
+                SYMMETRIC_WINDOW,
+                WINDOW,
+                RING,
+                BLOCK_M,
+                BLOCK_N,
+                HEAD_DIM,
+                NUM_GROUPS,
+            )
+    elif pid0 < total:
+        if splits > 1:
+            _generic_tile(
+                Q_ptr,
+                K_ptr,
+                V_ptr,
+                O_ptr,
+                O_part_ptr,
+                M_part_ptr,
+                L_part_ptr,
+                Info_ptr,
+                stride_qh,
+                stride_qt,
+                stride_kr,
+                stride_kc,
+                stride_kh,
+                stride_vr,
+                stride_vc,
+                stride_vh,
+                stride_oh,
+                stride_ot,
+                sm_scale,
+                rows_available,
+                tiles,
+                total,
+                pid0,
+                0,
+                splits,
+                2,
+                BLOCK_S,
+                IS_CAUSAL,
+                CONTEXT_WINDOW,
+                SYMMETRIC_WINDOW,
+                WINDOW,
+                RING,
+                BLOCK_M,
+                BLOCK_N,
+                HEAD_DIM,
+                NUM_GROUPS,
+            )
+        else:
+            _generic_tile(
+                Q_ptr,
+                K_ptr,
+                V_ptr,
+                O_ptr,
+                O_part_ptr,
+                M_part_ptr,
+                L_part_ptr,
+                Info_ptr,
+                stride_qh,
+                stride_qt,
+                stride_kr,
+                stride_kc,
+                stride_kh,
+                stride_vr,
+                stride_vc,
+                stride_vh,
+                stride_oh,
+                stride_ot,
+                sm_scale,
+                rows_available,
+                tiles,
+                total,
+                pid0,
+                0,
+                1,
+                0,
+                BLOCK_S,
+                IS_CAUSAL,
+                CONTEXT_WINDOW,
+                SYMMETRIC_WINDOW,
+                WINDOW,
+                RING,
+                BLOCK_M,
+                BLOCK_N,
+                HEAD_DIM,
+                NUM_GROUPS,
+            )
 
 
 @triton.jit
@@ -876,51 +1061,72 @@ def sdpa_varlen(  # noqa: C901
     # range, so a dynamic step takes the generic path, valid for any T.
     by_segment = not (isinstance(T, int) and T <= _DECODE_MAX_QUERY)
     if by_segment:
-        # Two launches read the query. Inductor copies an input it has not
-        # materialized once per launch, so pin it to one buffer.
+        # Up to three launches read the query. Inductor copies an input it
+        # has not materialized once per launch, so pin it to one buffer.
         query = query.as_strided(query.shape, query.stride(), query.storage_offset())
         # Uncovered rows stay zero.
         out = torch.zeros_like(query)
-        # 64-row tiles and 4 warps, from sweeps at H_q 32, H_kv 2, D 128. Each
-        # active segment of two or more rows adds at most one partial tile.
-        block_m = 64
-        wrap_triton(_sdpa_varlen_kernel)[
+        # 64-row tiles, 4 warps and 2 programs resident per SM, from sweeps at
+        # H_q 32, H_kv 2, D 128.
+        block_m, num_warps, per_sm = 64, 4, 2
+        wave_ctas = per_sm * _sm_count(query.device)
+        split_tiles = triton.cdiv(_GENERIC_SPLIT_WAVES * wave_ctas, Hkv)
+        slots = (split_tiles * Hkv, block_m)
+        o_part = torch.empty(slots + (D,), device=query.device, dtype=torch.float32)
+        m_part = torch.empty(slots, device=query.device, dtype=torch.float32)
+        l_part = torch.empty(slots, device=query.device, dtype=torch.float32)
+        # Each active segment of two or more rows adds at most one partial
+        # tile to the unsplit launch; the SPLIT launch is one wave. It writes
+        # only partials: given out, Inductor would zero-fill a copy of it for
+        # that launch alone.
+        for split, n, o in (
+            (True, triton.cdiv(wave_ctas, Hkv), query.new_empty(0)),
             (
+                False,
                 triton.cdiv(T * groups, block_m) + torch.sym_min(num_segments, T // 2),
-                Hkv,
+                out,
+            ),
+        ):
+            wrap_triton(_sdpa_varlen_kernel)[(n, Hkv)](
+                query,
+                key,
+                value,
+                o,
+                o_part,
+                m_part,
+                l_part,
+                seq_info,
+                query.stride(1),
+                query.stride(2),
+                key.stride(0),
+                key.stride(1),
+                key.stride(2),
+                value.stride(0),
+                value.stride(1),
+                value.stride(2),
+                out.stride(1),
+                out.stride(2),
+                scale,
+                available,
+                NUM_SEGMENTS=num_segments,
+                BLOCK_S=block_s,
+                SPLIT=split,
+                WAVE_CTAS=wave_ctas,
+                NUM_SPLITS=_GENERIC_MAX_SPLITS,
+                SPLIT_TILES=split_tiles,
+                SPLIT_OVERHEAD=_GENERIC_SPLIT_OVERHEAD,
+                IS_CAUSAL=is_causal,
+                CONTEXT_WINDOW=context_window,
+                SYMMETRIC_WINDOW=symmetric_window,
+                WINDOW=window,
+                RING=ring,
+                BLOCK_M=block_m,
+                BLOCK_N=64,
+                HEAD_DIM=D,
+                NUM_GROUPS=groups,
+                num_warps=num_warps,
+                num_stages=2,
             )
-        ](
-            query,
-            key,
-            value,
-            out,
-            seq_info,
-            query.stride(1),
-            query.stride(2),
-            key.stride(0),
-            key.stride(1),
-            key.stride(2),
-            value.stride(0),
-            value.stride(1),
-            value.stride(2),
-            out.stride(1),
-            out.stride(2),
-            scale,
-            available,
-            NUM_SEGMENTS=num_segments,
-            BLOCK_S=block_s,
-            IS_CAUSAL=is_causal,
-            CONTEXT_WINDOW=context_window,
-            SYMMETRIC_WINDOW=symmetric_window,
-            WINDOW=window,
-            RING=ring,
-            BLOCK_M=block_m,
-            BLOCK_N=64,
-            HEAD_DIM=D,
-            NUM_GROUPS=groups,
-            num_warps=4,
-            num_stages=2,
-        )
         # The decode kernel then takes the single-row segments (decodes
         # batched with a prompt).
     else:
