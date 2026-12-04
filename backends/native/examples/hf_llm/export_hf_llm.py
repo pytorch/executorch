@@ -45,7 +45,6 @@ from executorch.backends.native.examples.hf_llm.hf_utils import (
     PositionedStaticLayer,
     report_lowering,
 )
-from executorch.backends.native.examples.hf_llm.muse_glimmer import MuseGlimmerTextLM
 from executorch.backends.native.examples.hf_llm.source_metadata import (
     gguf_source_metadata,
     resolve_hf_source,
@@ -66,6 +65,7 @@ from executorch.extension.llm.export.model_metadata import (
     write_max_context_len,
 )
 from executorch.extension.llm.export.quant.convert import Convert
+from executorch.extension.llm.export.text_lm import TEXT_ONLY
 from huggingface_hub import ModelInfo
 from torch.export import Dim, export, ExportedProgram
 from torch.utils.hooks import RemovableHandle
@@ -80,7 +80,6 @@ from transformers import (
     AttentionInterface,
     AutoConfig,
     AutoModelForCausalLM,
-    AutoModelForImageTextToText,
     AutoTokenizer,
     PreTrainedModel,
 )
@@ -128,9 +127,6 @@ def _parameters_on_meta() -> Iterator[None]:
         nn.Module.register_parameter = register
 
 
-# Models Transformers builds only with their vision tower: the class that
-# builds one, and the text-only module to export instead.
-_TEXT_ONLY = {"muse_glimmer": (AutoModelForImageTextToText, MuseGlimmerTextLM)}
 # Per-layer config lists, kept for the layers --layers keeps.
 _PER_LAYER = ("layer_types", "layer_rope_theta")
 
@@ -150,7 +146,7 @@ def _load(
         for name in _PER_LAYER:
             if getattr(text_config, name, None):
                 setattr(text_config, name, getattr(text_config, name)[:layers])
-    auto_class, text_only = _TEXT_ONLY.get(
+    auto_class, text_only = TEXT_ONLY.get(
         config.model_type, (AutoModelForCausalLM, None)
     )
     if text_only and not offgraph_cache:
