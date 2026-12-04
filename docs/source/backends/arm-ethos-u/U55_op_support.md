@@ -86,7 +86,7 @@ Total supported PyTorch APIs: **108**.
 | `torch.pow` / `**` | INT | `INT8` | 8x8 |
 | `torch.prelu` | INT | `INT8` | 8x8 |
 | `torch.reciprocal` | INT | `INT8`, `INT16` | 8x8, 16x8 |
-| `torch.relu` / `torch.nn.ReLU` | INT | `INT8` | 8x8 |
+| `torch.relu` / `torch.nn.ReLU` | INT | `INT8`, `INT16` | 8x8, 16x8 |
 | `torch.remainder` | INT | `INT8` | 8x8 |
 | `torch.repeat_interleave` | INT | `INT8`, `INT16` | 8x8, 16x8 |
 | `torch.roll` | INT | `INT8` | 8x8 |

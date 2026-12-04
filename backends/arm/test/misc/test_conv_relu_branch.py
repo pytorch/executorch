@@ -1,4 +1,5 @@
-# Copyright 2025 Arm Limited and/or its affiliates.
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# Copyright 2025-2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -43,8 +44,30 @@ class AddDifferentRanges(torch.nn.Module):
 
 
 input_t = Tuple[torch.Tensor]
+input_t2 = Tuple[torch.Tensor, torch.Tensor]
 model = AddDifferentRanges(in_channels=3, out_channels=16, kernel_size=3, input_dim=10)
 model_inputs = (torch.randn(1, 10, 3),)
+
+
+class ConvReluCat(torch.nn.Module):
+    """Conv2d -> ReLU concatenated with negative values (zp > qmin)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.conv = nn.Conv2d(4, 4, 1)
+
+    def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        return torch.cat([y, torch.relu(self.conv(x))])
+
+
+conv_relu_cat_model = ConvReluCat()
+conv_relu_cat_inputs = (torch.randn(1, 4, 8, 13), torch.randn(1, 4, 8, 13))
+conv_relu_cat_exir_ops = [
+    "executorch_exir_dialects_edge__ops_aten_convolution_default",
+    "executorch_exir_dialects_edge__ops_aten_relu_default",
+    "executorch_exir_dialects_edge__ops_aten_clamp_default",
+    "executorch_exir_dialects_edge__ops_aten_cat_default",
+]
 quant_test_data = {
     "per_channel_quantization=true": True,
     "per_channel_quantization=false": False,
@@ -104,5 +127,76 @@ def test_conv_relu_residual_add_u85_INT(per_channel_quantization):
         use_to_edge_transform_and_lower=True,
         per_channel_quantization=per_channel_quantization,
         qtol=0,
+    )
+    pipeline.run()
+
+
+def test_conv_relu_cat_tosa_FP():
+    pipeline = TosaPipelineFP[input_t2](
+        conv_relu_cat_model,
+        conv_relu_cat_inputs,
+        aten_op=[],
+        exir_op=conv_relu_cat_exir_ops,
+        use_to_edge_transform_and_lower=True,
+    )
+    pipeline.run()
+
+
+@common.parametrize("per_channel_quantization", quant_test_data)
+def test_conv_relu_cat_tosa_INT(per_channel_quantization):
+    pipeline = TosaPipelineINT[input_t2](
+        conv_relu_cat_model,
+        conv_relu_cat_inputs,
+        aten_op=[],
+        exir_op=conv_relu_cat_exir_ops,
+        use_to_edge_transform_and_lower=True,
+        per_channel_quantization=per_channel_quantization,
+    )
+    pipeline.count_tosa_ops({"CONV2D": 1, "CLAMP": 1, "CONCAT": 1})
+    pipeline.run()
+
+
+@pytest.mark.slow
+@common.XfailIfNoCorstone300
+@common.parametrize("per_channel_quantization", quant_test_data)
+def test_conv_relu_cat_u55_INT(per_channel_quantization):
+    pipeline = EthosU55PipelineINT[input_t2](
+        conv_relu_cat_model,
+        conv_relu_cat_inputs,
+        [],
+        conv_relu_cat_exir_ops,
+        use_to_edge_transform_and_lower=True,
+        per_channel_quantization=per_channel_quantization,
+    )
+    pipeline.run()
+
+
+@common.parametrize("per_channel_quantization", quant_test_data)
+def test_conv_relu_cat_tosa_INT_a16w8(per_channel_quantization):
+    pipeline = TosaPipelineINT[input_t2](
+        conv_relu_cat_model,
+        conv_relu_cat_inputs,
+        aten_op=[],
+        exir_op=conv_relu_cat_exir_ops,
+        use_to_edge_transform_and_lower=True,
+        per_channel_quantization=per_channel_quantization,
+        tosa_extensions=["int16"],
+    )
+    pipeline.count_tosa_ops({"CONV2D": 1, "CLAMP": 1, "CONCAT": 1})
+    pipeline.run()
+
+
+@pytest.mark.slow
+@common.XfailIfNoCorstone300
+@common.parametrize("per_channel_quantization", quant_test_data)
+def test_conv_relu_cat_u55_INT_a16w8(per_channel_quantization):
+    pipeline = EthosU55PipelineINT[input_t2](
+        conv_relu_cat_model,
+        conv_relu_cat_inputs,
+        [],
+        conv_relu_cat_exir_ops,
+        a16w8_quantization=True,
+        use_to_edge_transform_and_lower=True,
+        per_channel_quantization=per_channel_quantization,
     )
     pipeline.run()
