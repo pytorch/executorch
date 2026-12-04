@@ -17,7 +17,11 @@
 
 namespace executorch::backends::webgpu {
 
-void add_flat_copy(WebGPUGraph& graph, int in_id, int out_id) {
+void add_flat_copy(
+    WebGPUGraph& graph,
+    int in_id,
+    int out_id,
+    FlatCopyDimsFn out_dims) {
   // get_tensor doesn't type-check; assert both args are tensors (fail loud).
   if (graph.get_value_type(in_id) != WebGPUGraph::ValueType::Tensor ||
       graph.get_value_type(out_id) != WebGPUGraph::ValueType::Tensor) {
@@ -28,69 +32,96 @@ void add_flat_copy(WebGPUGraph& graph, int in_id, int out_id) {
   const auto& out_tensor = graph.get_tensor(out_id);
   // Contiguous reshape = flat byte copy; mirrors Vulkan view_buffer (no-remap).
 
-  // 4-byte alignment guard (fp32 element size); does not verify dtype.
-  if (in_tensor.nbytes % sizeof(float) != 0 ||
-      out_tensor.nbytes % sizeof(float) != 0) {
-    throw std::runtime_error("flat_copy: operand not 4-byte aligned");
-  }
-
-  // view preserves numel; this guard also prevents an OOB copy.
-  if (in_tensor.nbytes != out_tensor.nbytes) {
+  // view preserves numel and dtype; this guard also prevents an OOB copy.
+  if (in_tensor.nbytes != out_tensor.nbytes ||
+      in_tensor.elem_size != out_tensor.elem_size || in_tensor.elem_size == 0) {
     throw std::runtime_error("flat_copy: input/output size mismatch");
   }
+  if (!out_dims && in_tensor.dims.size() != out_tensor.dims.size()) {
+    throw std::runtime_error("flat_copy: rank change needs an output shape");
+  }
+
+  // Storage buffers are padded to 4 bytes, and CopyBufferToBuffer needs a
+  // multiple of 4, so 1- and 2-byte tensors copy their padded byte count.
+  auto padded = [](size_t nbytes) { return (nbytes + 3) & ~size_t(3); };
 
   // Aliased in/out already in place; CopyBufferToBuffer rejects src == dst.
   const bool aliased = in_tensor.buffer == out_tensor.buffer;
   const size_t dispatch_idx = aliased
       ? 0
       : graph.add_buffer_copy(
-            in_tensor.buffer, out_tensor.buffer, out_tensor.nbytes);
+            in_tensor.buffer, out_tensor.buffer, padded(out_tensor.nbytes));
 
-  // Dynamic shapes: view preserves numel; copy_nbytes + out dims track live in.
-  std::vector<int64_t> out_max = out_tensor.dims;
+  const size_t elem_size = in_tensor.elem_size;
   graph.add_tensor_resize_hook(
-      in_id, [in_id, out_id, out_max, dispatch_idx, aliased](WebGPUGraph& g) {
-        const uint64_t target = utils::numel_of(g.cur_dims(in_id));
-        std::vector<int64_t> od = out_max;
-        const uint64_t maxnumel = utils::numel_of(out_max);
-        if (maxnumel != target) {
-          bool resolved = false;
-          // Assumes one dynamic dim; picks the leftmost numel-divisible.
-          for (size_t d = 0; d < od.size(); d++) {
-            if (out_max[d] <= 0) {
-              continue;
-            }
-            const uint64_t rest = maxnumel / static_cast<uint64_t>(out_max[d]);
-            if (rest != 0 && target % rest == 0) {
-              const uint64_t nd = target / rest;
-              if (nd <= static_cast<uint64_t>(out_max[d])) {
-                od[d] = static_cast<int64_t>(nd);
-                resolved = true;
-                break;
-              }
-            }
-          }
-          // Fail loud: a silent miss would leave od at max while copy_nbytes
-          // shrinks to the live size, desyncing consumers from the real copy.
-          if (!resolved) {
-            throw std::runtime_error(
-                "view_copy(resize): could not resolve live output shape");
-          }
+      in_id,
+      [in_id, out_id, out_dims, dispatch_idx, aliased, elem_size, padded](
+          WebGPUGraph& g) {
+        const std::vector<int64_t> od =
+            out_dims ? out_dims(g) : g.cur_dims(in_id);
+        if (utils::numel_of(od) != utils::numel_of(g.cur_dims(in_id))) {
+          throw std::runtime_error(
+              "flat_copy(resize): live output shape changes numel");
         }
         g.set_cur_dims(out_id, od);
         if (!aliased) {
           g.dispatch_at(dispatch_idx).copy_nbytes =
-              static_cast<size_t>(target) * sizeof(float);
+              padded(static_cast<size_t>(utils::numel_of(od)) * elem_size);
         }
       });
 }
 
 namespace {
 
+// Live view_copy sizes: the serialized size list with SymInts read live and
+// one -1 inferred from the input's live numel.
+std::vector<int64_t>
+view_out_dims(const WebGPUGraph& g, int in_id, int size_id) {
+  std::vector<int64_t> sizes;
+  if (g.get_value_type(size_id) == WebGPUGraph::ValueType::IntList) {
+    sizes = g.get_int_list(size_id);
+  } else {
+    for (int id : g.get_value_list(size_id)) {
+      sizes.push_back(
+          g.get_value_type(id) == WebGPUGraph::ValueType::SymInt
+              ? static_cast<int64_t>(g.read_symint(id))
+              : g.get_int(id));
+    }
+  }
+  const uint64_t numel = utils::numel_of(g.cur_dims(in_id));
+  int64_t known = 1;
+  int inferred = -1;
+  for (size_t d = 0; d < sizes.size(); d++) {
+    if (sizes[d] == -1 && inferred < 0) {
+      inferred = static_cast<int>(d);
+    } else {
+      known *= sizes[d];
+    }
+  }
+  if (inferred >= 0 && known > 0) {
+    sizes[inferred] = static_cast<int64_t>(numel) / known;
+  }
+  return sizes;
+}
+
 // view_copy = contiguous reshape = flat copy (mirrors Vulkan view_buffer).
 void view_copy_impl(WebGPUGraph& graph, const std::vector<int>& args) {
-  // args: [self, size, out]; out = last value-id (shape from out_tensor.dims).
-  add_flat_copy(graph, args.at(0), args.at(args.size() - 1));
+  // args: [self, size, out]; size is an IntList, or a ValueList when it holds
+  // SymInts.
+  const int in_id = args.at(0);
+  const int size_id = args.at(1);
+  const auto size_type = graph.get_value_type(size_id);
+  if (size_type != WebGPUGraph::ValueType::IntList &&
+      size_type != WebGPUGraph::ValueType::ValueList) {
+    throw std::runtime_error("view_copy: size is not an int list");
+  }
+  add_flat_copy(
+      graph,
+      in_id,
+      args.at(args.size() - 1),
+      [in_id, size_id](const WebGPUGraph& g) {
+        return view_out_dims(g, in_id, size_id);
+      });
 }
 
 // clone = flat copy; survives Vulkan RemoveRedundantOpsTransform in Llama 1B.

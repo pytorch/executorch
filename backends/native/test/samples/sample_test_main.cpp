@@ -235,6 +235,22 @@ class SampleTest : public ::testing::Test {
             scalar_type_name(executable->output_dtype(o)),
             scalar_type_name(want[o].dtype))
             << "output " << o;
+        if (want[o].dtype != kFloat && want[o].dtype != kDouble &&
+            want[o].dtype != kHalf && want[o].dtype != kBFloat16) {
+          ASSERT_EQ(ref[o].dtype, want[o].dtype)
+              << "precise integer output " << o;
+          std::vector<uint8_t> got(want[o].bytes.size());
+          executable->get_output(
+              o,
+              got.data(),
+              got.size() / element_size(want[o].dtype),
+              want[o].dtype);
+          EXPECT_EQ(got, want[o].bytes)
+              << "integer output " << o << " differs from golden";
+          EXPECT_EQ(got, ref[o].bytes)
+              << "integer output " << o << " differs from precise";
+          continue;
+        }
         std::vector<float> got(
             want[o].bytes.size() / element_size(want[o].dtype));
         executable->get_output(o, got.data(), got.size(), kFloat);
