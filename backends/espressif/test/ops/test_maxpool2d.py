@@ -168,6 +168,12 @@ test_cases = {
         EspMaxPool2d(supported=False, kernel_size=3, stride=2, ceil_mode=True),
         (_input((1, 4, 7, 10)),),
     ),
+    "ceil_padding_fallback": EspTestCase(
+        EspMaxPool2d(
+            supported=False, kernel_size=3, stride=2, padding=1, ceil_mode=True
+        ),
+        (_input((1, 4, 4, 4), negative=True),),
+    ),
     "dilation_fallback": EspTestCase(
         EspMaxPool2d(supported=False, dilation=2), (_input((1, 4, 7, 9)),)
     ),
