@@ -17,6 +17,7 @@
 #include <executorch/test/utils/DeathTest.h>
 #include <gtest/gtest.h>
 #include <cmath>
+#include <vector>
 
 using namespace ::testing;
 using executorch::aten::ArrayRef;
@@ -571,4 +572,73 @@ TEST_F(OpVarCorrectionOutTest, ZeroDivisorIgnoresRoundingAndUnderflow) {
       /*keepdim=*/false,
       out);
   EXPECT_TENSOR_CLOSE(out, tf.make({2}, {INFINITY, INFINITY}));
+}
+
+TEST_F(OpVarCorrectionOutTest, SingleResultSumsDeviationsFromMeanInDouble) {
+  // A single result takes the mean first, as ATen's std_var_all_cpu does, so
+  // equal values whose float mean is not exactly 0.1 have nonzero deviations.
+  TensorFactory<ScalarType::Float> tf;
+  optional<Scalar> correction(7);
+  Tensor out = tf.zeros({1});
+  op_var_correction_out(
+      tf.full({1, 7}, 0.1),
+      ArrayRef<int64_t>{1},
+      correction,
+      /*keepdim=*/false,
+      out);
+  EXPECT_TENSOR_CLOSE(out, tf.make({1}, {INFINITY}));
+
+  // The mean of opposite extremes is 0 rather than an overflowed update.
+  TensorFactory<ScalarType::Double> tf_double;
+  correction = 2;
+  Tensor out_double = tf_double.zeros({});
+  op_var_correction_out(
+      tf_double.make({2}, {1e308, -1e308}),
+      ArrayRef<int64_t>{0},
+      correction,
+      /*keepdim=*/false,
+      out_double);
+  EXPECT_TENSOR_CLOSE(out_double, tf_double.make({}, {INFINITY}));
+}
+
+TEST_F(OpVarCorrectionOutTest, ChannelsLastOutputs) {
+  TensorFactory<ScalarType::Float> tf;
+  // Channel 0 is constant, so a zero divisor gives NaN there and +inf in the
+  // other channels, whose values vary, so a misplaced output shows.
+  std::vector<float> data(120);
+  for (size_t i = 0; i < data.size(); ++i) {
+    data[i] = (i / 20) % 3 == 0 ? 5.0f : static_cast<float>((i * 7) % 11);
+  }
+  Tensor contiguous = tf.make({2, 3, 4, 5}, data);
+  Tensor channels_last = tf.channels_last_like(contiguous);
+
+  // The default correction, then one that leaves a zero divisor.
+  for (const double c : {1.0, 1000.0}) {
+    SCOPED_TRACE(c);
+    optional<Scalar> correction(c);
+    for (int mask = 1; mask < 16; ++mask) {
+      SCOPED_TRACE(mask);
+      std::vector<int64_t> dims;
+      std::vector<int32_t> sizes;
+      for (int d = 0; d < 4; ++d) {
+        if (mask & (1 << d)) {
+          dims.push_back(d);
+          sizes.push_back(1);
+        } else {
+          sizes.push_back(contiguous.size(d));
+        }
+      }
+      const ArrayRef<int64_t> dim_list(dims.data(), dims.size());
+      Tensor expected = tf.zeros(sizes);
+      op_var_correction_out(
+          contiguous, dim_list, correction, /*keepdim=*/true, expected);
+      Tensor expected_channels_last = tf.channels_last_like(expected);
+      for (const Tensor& input : {contiguous, channels_last}) {
+        Tensor out = tf.zeros_channels_last(sizes);
+        op_var_correction_out(
+            input, dim_list, correction, /*keepdim=*/true, out);
+        EXPECT_TENSOR_CLOSE(out, expected_channels_last);
+      }
+    }
+  }
 }

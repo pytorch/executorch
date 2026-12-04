@@ -639,6 +639,21 @@ std::pair<double, double> welford_mean_and_m2(
 }
 
 /**
+ * Returns where in `out`'s data the output element at logical row-major index
+ * `out_ix`, the order in which reduction plans number outputs, is stored.
+ */
+inline size_t reduction_out_offset(
+    const executorch::aten::Tensor& out,
+    size_t out_ix) {
+  size_t offset = 0;
+  for (int64_t d = out.dim() - 1; d >= 0; --d) {
+    offset += (out_ix % out.size(d)) * out.strides()[d];
+    out_ix /= out.size(d);
+  }
+  return offset;
+}
+
+/**
  * Useful to reduce a tensor `in` over a dimension `dim` for the output element
  * at index `out_ix` using the reduce function `reduce_fun`, which should have
  * the following signature:
