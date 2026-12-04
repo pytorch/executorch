@@ -58,6 +58,8 @@ from typing import Any, Callable, Iterable, Iterator
 
 import torch
 from torch._inductor.runtime import benchmarking
+from torch._subclasses.fake_tensor import unset_fake_temporarily
+from torch.utils._python_dispatch import _disable_current_modes
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -219,26 +221,30 @@ def _parked_on_cpu(tensors: Iterable[torch.Tensor]) -> Iterator[int]:
     parked: list[tuple[torch.UntypedStorage, torch.UntypedStorage]] = []
     seen: set[int] = set()
     try:
-        for tensor in tensors:
-            if not _parkable(tensor):
-                continue
-            storage = tensor.untyped_storage()
-            if storage.data_ptr() in seen:
-                continue
-            seen.add(storage.data_ptr())
-            host = storage.cpu()
-            storage.resize_(0)
-            parked.append((storage, host))
-        torch.cuda.empty_cache()
+        # AOT can enter here with fake and functional modes active. Storage
+        # copies must use real tensors; the body retains the caller's modes.
+        with unset_fake_temporarily(), _disable_current_modes():
+            for tensor in tensors:
+                if not _parkable(tensor):
+                    continue
+                storage = tensor.untyped_storage()
+                if storage.data_ptr() in seen:
+                    continue
+                seen.add(storage.data_ptr())
+                host = storage.cpu()
+                storage.resize_(0)
+                parked.append((storage, host))
+            torch.cuda.empty_cache()
         yield sum(host.nbytes() for _, host in parked)
     finally:
         failed = 0
-        for storage, host in parked:
-            try:
-                _restore_storage(storage, host)
-            except Exception:  # noqa: BLE001 - try every storage, then raise
-                failed += 1
-        torch.cuda.synchronize()
+        with unset_fake_temporarily(), _disable_current_modes():
+            for storage, host in parked:
+                try:
+                    _restore_storage(storage, host)
+                except Exception:  # noqa: BLE001 - try every storage, then raise
+                    failed += 1
+            torch.cuda.synchronize()
         if failed:
             raise ParkedTensorsNotRestored(
                 f"{failed} of {len(parked)} model tensors parked on the CPU for "
