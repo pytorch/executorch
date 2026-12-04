@@ -24,7 +24,6 @@ ${define_active_storage_type("buffer")}
 
 layout(std430) buffer;
 
-#include "dispatch.glslh"
 #include "indexing.glslh"
 #include "convert.glslh"
 #include "reduce_op_defs.glslh"
@@ -40,6 +39,8 @@ ${layout_declare_ubo(B, "BufferMetadata", "outp")}
 ${layout_declare_ubo(B, "BufferMetadata", "inp")}
 
 layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;
+
+#include "dispatch.glslh"
 
 // Shared memory for cooperative reduction
 shared Accum shared_values[NUM_OUTPUTS_PER_WG][NUM_WORKERS_PER_OUTPUT];
