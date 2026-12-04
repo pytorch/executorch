@@ -53,6 +53,11 @@ if(ESP_PLATFORM)
       ""
       CACHE PATH "Path to ExecuTorch model .pte file"
   )
+  set(ET_TOLERANCE_FILE
+      ""
+      CACHE PATH
+        "File with BundleIO atol and rtol for the model header (empty = defaults)"
+  )
   set(PYTHON_EXECUTABLE
       "python3"
       CACHE PATH "Python executable"
@@ -116,8 +121,18 @@ if(ESP_PLATFORM)
     executorch REQUIRED HINTS "${ET_BUILD_DIR_PATH}/lib/cmake/ExecuTorch"
   )
 
-  # Convert pte to header if not using filesystem loading
+  # Convert pte to header if not using filesystem loading. When a tolerance
+  # file is given, the header also carries the BundleIO tolerances and the
+  # header regenerates whenever the model or the tolerances change, so no
+  # reconfigure is needed to run a different model with different
+  # tolerances.
   if(NOT FILESYSTEM_LOAD AND ET_PTE_FILE_PATH)
+    set(model_tolerance_args "")
+    set(model_tolerance_deps "${ET_PTE_FILE_PATH}")
+    if(ET_TOLERANCE_FILE)
+      set(model_tolerance_args "--tolerance-file" "${ET_TOLERANCE_FILE}")
+      list(APPEND model_tolerance_deps "${ET_TOLERANCE_FILE}")
+    endif()
     add_custom_target(
       gen_model_header DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/model_pte.h
     )
@@ -125,7 +140,8 @@ if(ESP_PLATFORM)
       OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/model_pte.h
       COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/pte_to_header.py
               --pte ${ET_PTE_FILE_PATH} --outdir ${CMAKE_CURRENT_BINARY_DIR}
-      DEPENDS ${ET_PTE_FILE_PATH}
+              ${model_tolerance_args}
+      DEPENDS ${model_tolerance_deps}
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     )
     add_dependencies(${COMPONENT_LIB} gen_model_header)
@@ -187,9 +203,14 @@ if(ESP_PLATFORM)
     target_compile_definitions(${COMPONENT_LIB} PUBLIC ET_BUNDLE_IO)
   endif()
 
-  target_compile_definitions(
-    ${COMPONENT_LIB} PUBLIC ET_ATOL=${ET_ATOL} ET_RTOL=${ET_RTOL}
-  )
+  # With a tolerance file, the tolerances come from the generated model
+  # header instead of compile definitions, so changing them needs no
+  # reconfigure. Without one, they stay compile definitions as before.
+  if(NOT ET_TOLERANCE_FILE)
+    target_compile_definitions(
+      ${COMPONENT_LIB} PUBLIC ET_ATOL=${ET_ATOL} ET_RTOL=${ET_RTOL}
+    )
+  endif()
 
   if(ET_DUMP_OUTPUTS)
     target_compile_definitions(${COMPONENT_LIB} PUBLIC ET_DUMP_OUTPUTS)

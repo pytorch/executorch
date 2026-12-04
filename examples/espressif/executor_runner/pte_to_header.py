@@ -11,9 +11,17 @@ into the firmware binary for ESP32/ESP32-S3 targets.
 
 Usage:
     python pte_to_header.py --pte model.pte [--outdir .] [--outfile model_pte.h]
+           [--tolerance-file tolerances.txt]
+
+The tolerance file, when given, holds the BundleIO atol and rtol as two
+whitespace-separated floats. They are emitted as model_atol and model_rtol
+constants in the header, so the firmware can verify against per-model
+tolerances without them being compile definitions. Without it, both
+default to 0.01.
 """
 
 import binascii
+import math
 import os
 from argparse import ArgumentParser, ArgumentTypeError
 
@@ -26,6 +34,22 @@ def input_file_path(path):
         return path
     else:
         raise ArgumentTypeError(f"input filepath: {path} does not exist")
+
+
+def read_tolerances(path):
+    if path is None:
+        return 0.01, 0.01
+    with open(path) as f:
+        fields = f.read().split()
+    try:
+        atol, rtol = map(float, fields)
+    except ValueError:
+        raise SystemExit(
+            f"tolerance file {path} must hold exactly two floats (atol rtol)"
+        ) from None
+    if not (math.isfinite(atol) and math.isfinite(rtol)):
+        raise SystemExit(f"tolerances in {path} must be finite")
+    return atol, rtol
 
 
 parser = ArgumentParser(description="Convert .pte model to C header for ESP32")
@@ -60,9 +84,18 @@ parser.add_argument(
     required=False,
     default="none",
 )
+parser.add_argument(
+    "-t",
+    "--tolerance-file",
+    help="File with BundleIO atol and rtol as two floats (default 0.01 each)",
+    type=input_file_path,
+    required=False,
+    default=None,
+)
 
 if __name__ == "__main__":
     args = parser.parse_args()
+    atol, rtol = read_tolerances(args.tolerance_file)
     outfile = os.path.join(args.outdir, args.outfile)
 
     if args.section == "none":
@@ -81,6 +114,11 @@ if __name__ == "__main__":
         fw.write("/* Auto-generated model header for ESP32 ExecuTorch runner. */\n")
         fw.write(f"/* Source: {os.path.basename(args.pte)} ({len(data)} bytes) */\n\n")
         fw.write("#pragma once\n\n")
+        fw.write("// BundleIO tolerances for this model.\n")
+        fw.write(
+            f"[[maybe_unused]] static const float model_atol = {atol!r};\n"
+            f"[[maybe_unused]] static const float model_rtol = {rtol!r};\n\n"
+        )
         fw.write(attr + "model_pte[] = {")
 
         for i in range(0, len(hexstream), 2):

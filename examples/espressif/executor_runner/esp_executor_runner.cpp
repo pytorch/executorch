@@ -215,14 +215,22 @@ static const size_t testset_idx = 0;
 
 #if defined(ET_ATOL)
 static const float et_atol = ET_ATOL;
-#else
+#elif defined(FILESYSTEM_LOAD)
+// The model header is not included when loading from the filesystem, so
+// tolerances generated into it are unavailable here; keep the default.
 static const float et_atol = 0.01;
+#else
+// Tolerances from the generated model header (model_atol), used when no
+// ET_ATOL compile definition is given, e.g. with ET_TOLERANCE_FILE.
+static const float et_atol = model_atol;
 #endif
 
 #if defined(ET_RTOL)
 static const float et_rtol = ET_RTOL;
-#else
+#elif defined(FILESYSTEM_LOAD)
 static const float et_rtol = 0.01;
+#else
+static const float et_rtol = model_rtol;
 #endif
 #endif // ET_BUNDLE_IO
 

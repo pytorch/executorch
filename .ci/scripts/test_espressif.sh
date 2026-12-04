@@ -148,18 +148,31 @@ logged() {
     fi
     echo "${log##*/}: $((SECONDS - start))s"
 }
+# Tolerances are not build parameters here: each case's program and
+# tolerances are staged at fixed paths, and the generated model header
+# carries the tolerances, so the firmware is configured once and each case
+# only rebuilds. The tolerance file must exist before the first configure
+# because the header generation depends on it.
+espnn_staged="${build_dir}/espnn-staged.bpte"
+espnn_tolerance="${build_dir}/espnn-tolerance.txt"
+espnn_configured=false
 while read -r -u 3 name atol rtol; do
     espnn_log_prefix="espnn-${espnn_kernels}-${name}"
-    logged "${espnn_log_prefix}-configure.log" \
-        idf.py -C examples/espressif/project -B "${espnn_firmware_dir}" \
-        -DIDF_TARGET="${target}" \
-        -DSDKCONFIG="${espnn_sdkconfig}" \
-        "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;${espnn_defaults}" \
-        -DET_ESPNN_BACKEND=ON \
-        -DET_BUILD_DIR_PATH="${build_dir}/runtime" \
-        -DET_PTE_FILE_PATH="${build_dir}/espnn-tests/${name}.bpte" \
-        -DET_BUNDLE_IO=ON -DET_NUM_INFERENCES=1 \
-        -DET_ATOL="${atol}" -DET_RTOL="${rtol}" reconfigure
+    cp "${build_dir}/espnn-tests/${name}.bpte" "${espnn_staged}"
+    printf '%s %s\n' "${atol}" "${rtol}" > "${espnn_tolerance}"
+    if ! "${espnn_configured}"; then
+        espnn_configured=true
+        logged "${espnn_log_prefix}-configure.log" \
+            idf.py -C examples/espressif/project -B "${espnn_firmware_dir}" \
+            -DIDF_TARGET="${target}" \
+            -DSDKCONFIG="${espnn_sdkconfig}" \
+            "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;${espnn_defaults}" \
+            -DET_ESPNN_BACKEND=ON \
+            -DET_BUILD_DIR_PATH="${build_dir}/runtime" \
+            -DET_PTE_FILE_PATH="${espnn_staged}" \
+            -DET_TOLERANCE_FILE="${espnn_tolerance}" \
+            -DET_BUNDLE_IO=ON -DET_NUM_INFERENCES=1 reconfigure
+    fi
     if ! grep -qx "${espnn_config}=y" "${espnn_sdkconfig}"; then
         echo "Expected ${espnn_config}=y in ${espnn_sdkconfig}" >&2
         exit 1
