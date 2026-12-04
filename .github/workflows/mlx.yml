@@ -158,6 +158,28 @@ jobs:
         done
         echo "::endgroup::"
 
+  test-mlx-packed-int4-metal4:
+    needs: run-decision
+    if: |
+      github.event_name == 'pull_request' ||
+      needs.run-decision.outputs.is-full-run == 'true'
+    uses: pytorch/test-infra/.github/workflows/macos_job.yml@main
+    with:
+      default-packages: ""
+      job-name: test-mlx-packed-int4-metal4
+      runner: macos-26-xlarge
+      python-version: "3.12"
+      submodules: recursive
+      ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      timeout: 90
+      script: |
+        set -eux
+        ${CONDA_RUN} python install_executorch.py > /dev/null
+        ${CONDA_RUN} cmake --preset mlx-release -DEXECUTORCH_BUILD_TESTS=ON -DEXECUTORCH_BUILD_EXTENSION_RUNNER_UTIL=ON -DEXECUTORCH_MLX_ENABLE_SANITIZERS=OFF
+        ${CONDA_RUN} cmake --build cmake-out --target op_test_runner -j$(( $(sysctl -n hw.ncpu) - 1 ))
+        cmake-out/backends/mlx/test/op_test_runner --has-nax
+        ${CONDA_RUN} python -m executorch.backends.mlx.custom_kernel_ops.test.test_packed_int4_linear run -v
+
   test-mlx-supertonic:
     needs: run-decision
     if: |
