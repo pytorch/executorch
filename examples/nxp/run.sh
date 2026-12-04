@@ -19,7 +19,7 @@ rm -rf ${SCRIPT_DIR}/executor_runner/build/*
 
 pushd ${SCRIPT_DIR}/executor_runner/build
 cmake -DCMAKE_BUILD_TYPE=Release ..
-make -j$(( $(nproc 2>/dev/null || sysctl -n hw.ncpu) + 1 )) nxp_executor_runner-imxrt700
+make -j$(( $(nproc 2>/dev/null || sysctl -n hw.ncpu) + 1 )) nxp_executor_runner_imxrt700
 popd
 
 echo "** Export cifar10 model to executorch"
@@ -31,7 +31,7 @@ echo "** Generate test dataset"
 python -m examples.nxp.experimental.cifar_net.cifar_net --store-test-data
 
 echo "** Run nxp_executor_runner"
-${SCRIPT_DIR}/executor_runner/build/nxp_executor_runner-imxrt700 \
+${SCRIPT_DIR}/executor_runner/build/nxp_executor_runner_imxrt700 \
     --firmware `make -C ${SCRIPT_DIR}/executor_runner/build locate_neutron_firmware-imxrt700 | grep "NeutronFirmware.elf" ` \
     --nsys `which nsys` \
     --nsys_config ${SCRIPT_DIR}/executor_runner/neutron-imxrt700.ini \

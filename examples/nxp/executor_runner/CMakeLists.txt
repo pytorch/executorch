@@ -11,7 +11,7 @@ option(EVENT_TRACER "Build with event tracing support" ON)
 set(NXP_RUNNER_DEFINES NEUTRON_CMODEL)
 set(NXP_RUNNER_LIBS)
 
-# One nxp_executor_runner-<target> is built for each target of the list, e.g.
+# One nxp_executor_runner_<target> is built for each target of the list, e.g.
 # -DEIQ_NEUTRON_TARGETS="imxrt700;imx95"
 set(EIQ_NEUTRON_TARGETS
     "imxrt700"
@@ -31,12 +31,12 @@ find_package(
   REQUIRED
 )
 
-# The Neutron Driver of each target is the target nd-<target>. If not defined by
+# The Neutron Driver of each target is the target neutron-driver-<target>. If not defined by
 # the parent project, it is imported from the installed eIQ Neutron SDK package.
 foreach(target IN LISTS EIQ_NEUTRON_TARGETS)
-  message(STATUS "Looking for Neutron Driver nd-${target}")
-  if(NOT TARGET nd-${target})
-    message(STATUS "Looking for Neutron Driver nd-${target} -- not found")
+  message(STATUS "Looking for Neutron Driver neutron-driver-${target}")
+  if(NOT TARGET neutron-driver-${target})
+    message(STATUS "Looking for Neutron Driver neutron-driver-${target} -- not found")
 
     message(STATUS "Looking for eIQ Neutron SDK")
     execute_process(
@@ -58,9 +58,9 @@ foreach(target IN LISTS EIQ_NEUTRON_TARGETS)
         "Looking for Neutron target ${target} -- found: ${EIQ_NEUTRON_TARGET_DIR}"
     )
 
-    add_library(nd-${target} STATIC IMPORTED GLOBAL)
+    add_library(neutron-driver-${target} STATIC IMPORTED GLOBAL)
     set_target_properties(
-      nd-${target}
+      neutron-driver-${target}
       PROPERTIES
         IMPORTED_LOCATION "${EIQ_NEUTRON_TARGET_DIR}/cmodel/libNeutronDriver.a"
         INTERFACE_INCLUDE_DIRECTORIES
@@ -73,7 +73,7 @@ foreach(target IN LISTS EIQ_NEUTRON_TARGETS)
       echo ${EIQ_NEUTRON_TARGET_DIR}/cmodel/NeutronFirmware.elf
     )
   else()
-    message(STATUS "Looking for Neutron Driver nd-${target} -- found")
+    message(STATUS "Looking for Neutron Driver neutron-driver-${target} -- found")
   endif()
 endforeach()
 
@@ -129,7 +129,7 @@ endif()
 
 set(CMAKE_CXX_STANDARD 17)
 foreach(target IN LISTS EIQ_NEUTRON_TARGETS)
-  set(NXP_RUNNER_NAME nxp_executor_runner-${target})
+  set(NXP_RUNNER_NAME nxp_executor_runner_${target})
 
   if(${target} IN_LIST NXP_RUNNER_NC_TARGETS)
     set(NXP_RUNNER_NSYS_DEFINE NXP_RUNNER_NSYS_NC)
@@ -156,7 +156,7 @@ foreach(target IN LISTS EIQ_NEUTRON_TARGETS)
     ${NXP_RUNNER_NAME}
     PRIVATE executorch
             executorch_kernels
-            nd-${target}
+            neutron-driver-${target}
             gflags::gflags
             "-Wl,--whole-archive"
             executorch_delegate_neutron

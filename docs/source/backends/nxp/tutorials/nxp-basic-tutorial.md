@@ -100,12 +100,12 @@ What corresponds to nxp_executor_runner CLI options, `--firmware`, `--nsys`, `--
 For further details about `eiq_nsys` refer for the provided user guide in the python package. 
 
 ### Build the nxp_executor_runner
-Use the provided `examples/nxp/executor_runner/CMakeLists.txt`. One `nxp_executor_runner-<target>` is built for each target of `EIQ_NEUTRON_TARGETS` (default `imxrt700`). It can be build separately:
+Use the provided `examples/nxp/executor_runner/CMakeLists.txt`. One `nxp_executor_runner_<target>` is built for each target of `EIQ_NEUTRON_TARGETS` (default `imxrt700`). It can be build separately:
 ```bash
 mkdir ./examples/nxp/executor_runner/build
 pushd ./examples/nxp/executor_runner/build
 cmake .. -DEIQ_NEUTRON_TARGETS="imxrt700;imx95"
-make nxp_executor_runner-imxrt700 nxp_executor_runner-imx95
+make nxp_executor_runner_imxrt700 nxp_executor_runner_imx95
 popd
 ```
 or as part of the ExecuTorch build:
@@ -118,13 +118,13 @@ cmake .. \
   -DEXECUTORCH_BUILD_NXP_NEUTRON_RUNNER=ON \
   -DEXECUTORCH_BUILD_KERNELS_QUANTIZED=ON \
   -DEXECUTORCH_BUILD_KERNELS_QUANTIZED_AOT=ON
-make nxp_executor_runner-imxrt700
+make nxp_executor_runner_imxrt700
 ```
 
 ### Run the nxp_executor_runner
 
 ```bash
-./examples/nxp/executor_runner/build/nxp_executor_runner-imxrt700 \
+./examples/nxp/executor_runner/build/nxp_executor_runner_imxrt700 \
     --firmware `make -C ./examples/nxp/executor_runner/build locate_neutron_firmware-imxrt700 | grep "NeutronFirmware.elf" ` \
     --nsys `which nsys` \
     --nsys_config ./examples/nxp/executor_runner/neutron-imxrt700.ini \
