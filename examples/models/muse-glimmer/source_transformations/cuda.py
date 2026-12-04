@@ -38,6 +38,7 @@ from executorch.examples.models.muse_glimmer.model.model import (
 )
 from executorch.examples.models.muse_glimmer.source_transformations.sampler import (
     sample,
+    sample_token,
 )
 from executorch.extension.llm.export.model_metadata import write_cache_geometry
 from torch.library import triton_op, wrap_triton
@@ -964,11 +965,14 @@ def _decode_from_embedding_sampling(
     input_pos: torch.Tensor,
     temperature: torch.Tensor,
 ) -> torch.Tensor:
-    """Single-embedding decode entry that samples one token on-device."""
+    """Single-embedding decode entry that samples one int64 token on-device.
+
+    The int64 token can feed the next step's ``embed_text`` on the device.
+    """
     x = self._run_blocks(input_embedding, input_pos)
     x = self.output_norm(x)
     last = self._soft_cap(self.lm_head(x[:, -1, :]))
-    return sample(last, temperature)
+    return sample_token(last, temperature)
 
 
 def add_on_device_sampler(model: nn.Module) -> None:
@@ -978,8 +982,11 @@ def add_on_device_sampler(model: nn.Module) -> None:
     ``forward``-swap:
 
     * ``embed_text_forward(tokens) -> (B, T, dim)`` bf16 embeddings (no sampling)
-    * ``forward_from_embeddings(inputs_embeds, input_pos, temperature)``
-    * ``decode_from_embedding(input_embedding, input_pos, temperature)``
+    * ``forward_from_embeddings(inputs_embeds, input_pos, temperature) -> (B, 1)``
+      float32 token id
+    * ``decode_from_embedding(input_embedding, input_pos, temperature) -> (B, 1)``
+      int64 token id, which the runtime can feed to the next ``embed_text``
+      without leaving the device
 
     Splitting ``embed_text`` from both decoder entry points gives CUDA and MLX
     the same method contract and lets the runner splice vision features before

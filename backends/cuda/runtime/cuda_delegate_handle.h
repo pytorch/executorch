@@ -330,6 +330,14 @@ struct CudaDelegateHandle : public aoti::AOTIDelegateHandle {
   // CUDA graph state (warmup, capture, replay, static buffers)
   CudaGraphState cuda_graph_state;
 
+  // Whether a replay of the captured graph returns once it is enqueued on the
+  // per-thread stream rather than after it finishes. Set at init from the
+  // async_replay_for_method runtime spec of the load.
+  bool async_replay = false;
+  // Recorded after each async replay; the next replay waits for it before it
+  // writes the static input buffers, whichever thread makes it.
+  cudaEvent_t async_replay_done = nullptr;
+
   // Per-FQN weight artifacts keep the allocations and their
   // SlimTensor handles alive for as long as AOTI may reference their views.
   std::vector<std::shared_ptr<CudaWeightStorage>> fqn_weight_storages;

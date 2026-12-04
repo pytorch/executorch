@@ -17,4 +17,13 @@ namespace executorch::backends::cuda {
 // Backend id under which the CUDA backend registers (see cuda_backend.cpp).
 inline constexpr char kCudaBackendId[] = "CudaBackend";
 
+// Per-load runtime spec: a comma-separated list of the methods whose CUDA
+// graph replays return once they are enqueued on the calling thread's
+// per-thread stream, instead of after they finish. The backend orders each
+// replay after the previous replay of the same method, on any thread; the
+// caller orders every host read of the outputs, and sees a replay's errors
+// at its own synchronization. Ignored for methods without a CUDA graph, with
+// an off-graph KV cache, or loaded for per-session mutable state.
+inline constexpr char kAsyncReplayForMethod[] = "async_replay_for_method";
+
 } // namespace executorch::backends::cuda

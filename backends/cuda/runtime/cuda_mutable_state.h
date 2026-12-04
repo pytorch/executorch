@@ -170,7 +170,9 @@ class ET_EXPERIMENTAL MutableStateContextOwner final {
 
 // --- CudaBackend hooks -------------------------------------------------------
 
-void mutable_state_note_handle(CudaDelegateHandle* handle);
+// Returns whether the handle joined a mutable-state context, so that its
+// executions rebind per-session buffers.
+bool mutable_state_note_handle(CudaDelegateHandle* handle);
 
 void mutable_state_forget_handle(CudaDelegateHandle* handle);
 
