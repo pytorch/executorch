@@ -7,7 +7,7 @@
 
 import operator
 import unittest
-from typing import Any
+from typing import Any, Callable
 
 import executorch.exir.dialects.fused_quant.ops  # noqa
 import torch
@@ -25,6 +25,7 @@ from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.frontends.fused_quant.colorer import CLAIM_KEY
 from parameterized import parameterized
 from torch.export import ExportedProgram
+from torch.utils._pytree import tree_leaves
 
 # These follow aten.convolution's argument order.
 _CONVOLUTION1D_ARGS: tuple[Any, ...] = ([1], [0], [1], False, [0], 1)
@@ -398,6 +399,10 @@ class ToChannelsLastTest(unittest.TestCase):
             1,
             "Expected 1 convolution_channels_last node",
         )
+        inp = example_inputs[0]
+        copied = torch.ops.aten.permute_copy.default(inp, (0, *range(2, inp.ndim), 1))
+        conv_input = get_arg(conv_channels_last_nodes[0], "inp", torch.fx.Node)
+        self.assertEqual(conv_input.meta["val"].stride(), copied.stride())
 
         # Verify no original convolution nodes remain
         conv_nodes = graph.find_nodes(
@@ -469,6 +474,10 @@ class ToChannelsLastTest(unittest.TestCase):
         program, inp = _build_fused_quant_max_pool2d_with_indices_graph(
             (1, 4, 8, 8), pool_args
         )
+        for user in program.graph.find_nodes(
+            op="call_function", target=operator.getitem
+        ):
+            user.meta[CLAIM_KEY] = "test_backend"
         before = program.module()(inp)
 
         result = ToChannelsLast().call(program.graph_module)
@@ -480,6 +489,8 @@ class ToChannelsLastTest(unittest.TestCase):
             op="call_function", target=exir_ops.edge.aten.permute_copy.default
         )
         self.assertEqual(len(permute_nodes), 3)
+        for permute in permute_nodes:
+            self.assertNotIn(CLAIM_KEY, permute.meta)
         self.assertEqual(permute_nodes[0].args[1], [0, 2, 3, 1])
         self.assertEqual(permute_nodes[1].args[1], [0, 3, 1, 2])
         self.assertEqual(permute_nodes[2].args[1], [0, 3, 1, 2])
@@ -650,16 +661,74 @@ class ToChannelsLastTest(unittest.TestCase):
             (1, 1, 1, 4),
         )
 
+    @parameterized.expand(
+        [
+            (
+                "convolution",
+                lambda: _build_fused_quant_conv_graph(
+                    (1, 4, 8, 8),
+                    (6, 4, 3, 3),
+                    None,
+                    _CONVOLUTION2D_ARGS,
+                    per_channel_activations=True,
+                )[0],
+            ),
+            (
+                "max_pool2d_with_indices",
+                lambda: _build_fused_quant_max_pool2d_with_indices_graph(
+                    (1, 4, 8, 8),
+                    ([3, 3], [2, 2], [1, 1], [1, 1], True),
+                    per_channel_qparams=True,
+                )[0],
+            ),
+            (
+                "avg_pool2d",
+                lambda: _build_fused_quant_avg_pool2d_graph(
+                    (1, 4, 8, 8),
+                    ([3, 3], [2, 2], [1, 1], False, True, None),
+                    per_channel_qparams=True,
+                )[0],
+            ),
+        ]
+    )
+    def test_inserted_nodes_have_contiguous_values_and_source_metadata(
+        self, op: str, build: Callable[[], ExportedProgram]
+    ) -> None:
+        program = build()
+        target = getattr(exir_ops.edge.fused_quant, op).default
+        [source] = program.graph.find_nodes(op="call_function", target=target)
+        source.meta["stack_trace"] = "source"
+        existing = set(program.graph.nodes)
+
+        ToChannelsLast().call(program.graph_module)
+
+        inserted = [node for node in program.graph.nodes if node not in existing]
+        for node in inserted:
+            with self.subTest(node=node.name):
+                self.assertTrue(
+                    all(
+                        value.is_contiguous() for value in tree_leaves(node.meta["val"])
+                    )
+                )
+        channels_last_target = getattr(
+            exir_ops.edge.fused_quant, f"{op}_channels_last"
+        ).default
+        [channels_last] = program.graph.find_nodes(
+            op="call_function", target=channels_last_target
+        )
+        self.assertEqual(channels_last.meta.get("stack_trace"), "source")
+
     def test_leaves_claimed_node_alone(self) -> None:
-        """Of two identical pools, only the unclaimed one is relaid out."""
+        """An unclaimed pool can be relaid out downstream of a claimed pool."""
         inp = torch.randn(1, 4, 8, 8).to(torch.int8)
         builder = ProgramBuilder()
-        inp_node = builder.placeholder("inp", inp)
-        pools = [
-            builder.call_operator(
+        value = builder.placeholder("inp", inp)
+        pools = []
+        for _ in range(2):
+            value = builder.call_operator(
                 op=exir_ops.edge.fused_quant.avg_pool2d.default,
                 args=(
-                    inp_node,
+                    value,
                     *create_per_tensor_qparams(builder, dtype=torch.float32),
                     *create_per_tensor_qparams(builder),
                     [3, 3],
@@ -670,8 +739,7 @@ class ToChannelsLastTest(unittest.TestCase):
                     None,
                 ),
             )
-            for _ in range(2)
-        ]
+            pools.append(value)
         builder.output(pools)
         program = builder.get_program()
         claimed, _ = program.graph.find_nodes(
@@ -694,6 +762,10 @@ class ToChannelsLastTest(unittest.TestCase):
         )
         self.assertEqual(get_arg(claimed, "inp", torch.fx.Node).op, "placeholder")
         self.assertEqual(tuple(claimed.meta["val"].shape), (1, 4, 4, 4))
+        self.assertEqual(
+            {n: n.meta[CLAIM_KEY] for n in graph.nodes if CLAIM_KEY in n.meta},
+            {claimed: "test_backend"},
+        )
         self.assertEqual(
             len(
                 graph.find_nodes(

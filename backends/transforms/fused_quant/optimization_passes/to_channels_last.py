@@ -15,10 +15,11 @@ from executorch.backends.transforms.fused_quant.graph_utils import (
     get_qparams_from_node,
 )
 from executorch.backends.transforms.permute_pass_utils import get_arg
+from executorch.backends.transforms.utils import compute_meta_val
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.dialects.fused_quant.ops_utils import compute_conv_out_shape_nhwc
 from executorch.exir.pass_base import ExportPass, PassResult
-from executorch.frontends.fused_quant.colorer import is_colored
+from executorch.frontends.fused_quant.colorer import CLAIM_KEY, is_colored
 from torch import fx
 from torch._export.utils import _detect_fake_mode_from_gm
 
@@ -42,6 +43,19 @@ def _remove_batch_dim(graph: fx.Graph, tensor: fx.Node, source: fx.Node) -> fx.N
     return view
 
 
+def _permute(
+    graph: fx.Graph, tensor: fx.Node, dims: list[int], source: fx.Node
+) -> fx.Node:
+    permute = graph.call_function(
+        exir_ops.edge.aten.permute_copy.default,
+        args=(tensor, dims),
+    )
+    permute.meta = source.meta.copy()
+    permute.meta.pop(CLAIM_KEY, None)
+    permute.meta["val"] = compute_meta_val(permute)
+    return permute
+
+
 def _permute_qparams(
     node: fx.Node,
     prefix: str,
@@ -53,19 +67,13 @@ def _permute_qparams(
         return get_qparams_flat(node, prefix)
 
     graph = node.graph
-    permuted: list[fx.Node] = []
-    for value in (qparams.scale, qparams.zero_point):
-        if add_batch_dim:
-            value = _add_batch_dim(graph, value)
-        value_permuted = graph.call_function(
-            exir_ops.edge.aten.permute_copy.default,
-            args=(value, dims),
-        )
-        value_permuted.meta["val"] = value.meta["val"].permute(*dims)
-        permuted.append(value_permuted)
-
+    scale, zero_point = qparams.scale, qparams.zero_point
+    if add_batch_dim:
+        scale = _add_batch_dim(graph, scale)
+        zero_point = _add_batch_dim(graph, zero_point)
     return [
-        *permuted,
+        _permute(graph, scale, dims, qparams.scale),
+        _permute(graph, zero_point, dims, qparams.zero_point),
         qparams.dtype,
         qparams.quant_min,
         qparams.quant_max,
@@ -97,19 +105,8 @@ def _convert_convolution_to_channels_last(node: fx.Node) -> None:
     oihw_to_ohwi = [0] + list(range(2, num_spatial_dims + 2)) + [1]
 
     with graph.inserting_before(node):
-        # Transpose input from NCHW to NHWC
-        inp_nhwc = graph.call_function(
-            exir_ops.edge.aten.permute_copy.default,
-            args=(inp, nchw_to_nhwc),
-        )
-        inp_nhwc.meta["val"] = inp.meta["val"].permute(*nchw_to_nhwc)
-
-        # Transpose weight from OIHW to OHWI
-        weight_ohwi = graph.call_function(
-            exir_ops.edge.aten.permute_copy.default,
-            args=(weight, oihw_to_ohwi),
-        )
-        weight_ohwi.meta["val"] = weight.meta["val"].permute(*oihw_to_ohwi)
+        inp_nhwc = _permute(graph, inp, nchw_to_nhwc, inp)
+        weight_ohwi = _permute(graph, weight, oihw_to_ohwi, weight)
 
         bias = get_arg(node, "bias", Optional[fx.Node])
         stride = get_arg(node, "stride", list[int])
@@ -152,17 +149,13 @@ def _convert_convolution_to_channels_last(node: fx.Node) -> None:
         assert graph.owning_module is not None
         fake_mode = _detect_fake_mode_from_gm(graph.owning_module)
         assert fake_mode
+        conv_channels_last.meta = node.meta.copy()
         with fake_mode:
             conv_channels_last.meta["val"] = torch.empty(
                 out_shape_nhwc, dtype=node.meta["val"].dtype
             )
 
-        # Transpose output from NHWC back to NCHW
-        out_nchw = graph.call_function(
-            exir_ops.edge.aten.permute_copy.default,
-            args=(conv_channels_last, nhwc_to_nchw),
-        )
-        out_nchw.meta["val"] = conv_channels_last.meta["val"].permute(*nhwc_to_nchw)
+        out_nchw = _permute(graph, conv_channels_last, nhwc_to_nchw, node)
 
     node.replace_all_uses_with(out_nchw)
     graph.erase_node(node)
@@ -187,11 +180,7 @@ def _convert_max_pool2d_with_indices_to_channels_last(node: fx.Node) -> None:
     with graph.inserting_before(node):
         if unbatched:
             inp = _add_batch_dim(graph, inp)
-        inp_nhwc = graph.call_function(
-            exir_ops.edge.aten.permute_copy.default,
-            args=(inp, nchw_to_nhwc),
-        )
-        inp_nhwc.meta["val"] = inp.meta["val"].permute(*nchw_to_nhwc)
+        inp_nhwc = _permute(graph, inp, nchw_to_nhwc, inp)
 
         new_args: tuple[fx.node.Argument, ...] = (
             inp_nhwc,
@@ -210,8 +199,9 @@ def _convert_max_pool2d_with_indices_to_channels_last(node: fx.Node) -> None:
         node_values = cast(tuple[torch.Tensor, torch.Tensor], node.meta["val"])
         if unbatched:
             node_values = (node_values[0].unsqueeze(0), node_values[1].unsqueeze(0))
+        pool_channels_last.meta = node.meta.copy()
         pool_channels_last.meta["val"] = tuple(
-            value.permute(*nchw_to_nhwc) for value in node_values
+            value.permute(*nchw_to_nhwc).contiguous() for value in node_values
         )
 
         for user in users:
@@ -228,6 +218,7 @@ def _convert_max_pool2d_with_indices_to_channels_last(node: fx.Node) -> None:
                 args=(output_nhwc, nhwc_to_nchw),
             )
             output_nchw.meta = user.meta.copy()
+            output_nchw.meta.pop(CLAIM_KEY, None)
             output_nchw.meta["val"] = node_values[output_index]
             if unbatched:
                 output_nchw = _remove_batch_dim(graph, output_nchw, user)
@@ -247,11 +238,7 @@ def _convert_avg_pool2d_to_channels_last(node: fx.Node) -> None:
     with graph.inserting_before(node):
         if unbatched:
             inp = _add_batch_dim(graph, inp)
-        inp_nhwc = graph.call_function(
-            exir_ops.edge.aten.permute_copy.default,
-            args=(inp, nchw_to_nhwc),
-        )
-        inp_nhwc.meta["val"] = inp.meta["val"].permute(*nchw_to_nhwc)
+        inp_nhwc = _permute(graph, inp, nchw_to_nhwc, inp)
 
         new_args: tuple[fx.node.Argument, ...] = (
             inp_nhwc,
@@ -271,14 +258,9 @@ def _convert_avg_pool2d_to_channels_last(node: fx.Node) -> None:
         node_val = node.meta["val"]
         if unbatched:
             node_val = node_val.unsqueeze(0)
-        pool_channels_last.meta["val"] = node_val.permute(*nchw_to_nhwc)
-
-        output_nchw = graph.call_function(
-            exir_ops.edge.aten.permute_copy.default,
-            args=(pool_channels_last, nhwc_to_nchw),
-        )
-        output_nchw.meta = node.meta.copy()
-        output_nchw.meta["val"] = node_val
+        pool_channels_last.meta = node.meta.copy()
+        pool_channels_last.meta["val"] = node_val.permute(*nchw_to_nhwc).contiguous()
+        output_nchw = _permute(graph, pool_channels_last, nhwc_to_nchw, node)
         if unbatched:
             output_nchw = _remove_batch_dim(graph, output_nchw, node)
 

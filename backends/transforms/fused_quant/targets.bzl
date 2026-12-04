@@ -165,6 +165,7 @@ def define_common_targets():
             "//executorch/exir/dialects/fused_quant:ops_utils",
             "//caffe2:torch",
             "//executorch/backends/transforms:permute_pass_utils",
+            "//executorch/backends/transforms:utils",
             "//executorch/exir:pass_base",
             "//executorch/exir/dialects:lib",
         ],
