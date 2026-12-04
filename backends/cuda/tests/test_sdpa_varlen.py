@@ -175,6 +175,25 @@ class SdpaVarlenTest(unittest.TestCase):
         for kv in (1, 63, 64, 200, 511):
             self._run([(0, 1, 3, kv), (1, 1, 0, 37), (2, 1, 1, 512), (3, 1, 4, 5)])
 
+    def test_row_offsets_past_int32(self):
+        # Element offsets past 2^31: a 264-column store read at 32k rows,
+        # against the same rows in a two-column copy.
+        torch.manual_seed(13)
+        big = torch.empty(32768, 264, 2, 128, device="cuda", dtype=torch.bfloat16)
+        big[:, 262:] = torch.randn_like(big[:, 262:])
+        small = big[:, 262:].contiguous()
+        q = torch.randn(1, 4, 80, 128, device="cuda", dtype=torch.bfloat16)
+
+        def attend(store, first_col):
+            info = torch.tensor(
+                [(0, 70, first_col, 32768), (70, 1, first_col + 1, 32000)],
+                device="cuda",
+                dtype=torch.int32,
+            )
+            return sdpa_varlen(q, store, store, info, 128**-0.5)
+
+        torch.testing.assert_close(attend(big, 262), attend(small, 0), atol=0, rtol=0)
+
     def test_prefill_and_decode_mix(self):
         self._run([(0, 100, 2, 150), (100, 1, 0, 300), (101, 30, 4, 30)])
 

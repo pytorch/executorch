@@ -77,6 +77,8 @@ def _sdpa_varlen_kernel(  # noqa: C901
     NUM_GROUPS: tl.constexpr,
 ):
     sm_scale = sm_scale.to(tl.float32)
+    stride_kr = stride_kr.to(tl.int64)
+    stride_vr = stride_vr.to(tl.int64)
     pid0 = tl.program_id(0)
     h_kv = tl.program_id(1)
     split = tl.program_id(2)
@@ -229,6 +231,8 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
     BLOCK_G: tl.constexpr,
 ):
     sm_scale = sm_scale.to(tl.float32)
+    stride_kr = stride_kr.to(tl.int64)
+    stride_vr = stride_vr.to(tl.int64)
     t = tl.program_id(0)
     h_kv = tl.program_id(1)
     split = tl.program_id(2)
