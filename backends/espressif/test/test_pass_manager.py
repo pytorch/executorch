@@ -27,6 +27,7 @@ from executorch.backends.transforms.fused_quant.graph_utils import (
 from executorch.exir import to_edge, to_edge_transform_and_lower
 from executorch.exir._serialize._program import deserialize_pte_binary
 from executorch.exir.dialects._ops import ops as exir_ops
+from executorch.exir.schema import ScalarType, Tensor
 from executorch.export import export
 
 
@@ -171,6 +172,41 @@ def test_public_recipe_preserves_numerics(model):
         rtol=0,
     )
     assert session.get_executorch_program_manager().buffer
+
+
+def test_public_recipe_initializes_quantized_history():
+    class History(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("state", torch.zeros(2))
+
+        def forward(self, frame):
+            window = torch.cat((self.state, frame))
+            self.state.copy_(window[1:])
+            return window
+
+    session = export(
+        History(),
+        example_inputs=[(torch.ones(1),)],
+        export_recipe=get_esp_fused_quant_recipe(),
+    )
+    history = session.get_exported_program().state_dict["state"]
+    assert history.dtype == torch.int8
+    assert torch.count_nonzero(history) == history.numel()
+    serialized = deserialize_pte_binary(session.get_executorch_program_manager().buffer)
+    initialized = [
+        value.val
+        for value in serialized.program.execution_plan[0].values
+        if isinstance(value.val, Tensor)
+        and value.val.allocation_info is not None
+        and value.val.data_buffer_idx > 0
+    ]
+    assert len(initialized) == 1
+    assert initialized[0].scalar_type == ScalarType.CHAR
+    assert initialized[0].sizes == list(history.shape)
+    assert serialized.mutable_data is not None
+    storage = serialized.mutable_data[initialized[0].data_buffer_idx].storage
+    assert storage[: history.nbytes] == history.numpy().tobytes()
 
 
 def test_public_report_classifies_memory_views_as_layout():

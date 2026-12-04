@@ -27,6 +27,7 @@ from executorch.exir.backend.canonical_partitioners.duplicate_dequant_node_pass 
 )
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
 from executorch.exir.memory import alloc, view
+from executorch.exir.passes.init_mutable_pass import InitializedMutableBufferPass
 from executorch.export import ExportRecipe, LoweringRecipe, StageType
 from executorch.frontends.fused_quant.quantizer.quantizer import FusedQuantQuantizer
 from executorch.frontends.fused_quant.recipe import (
@@ -143,6 +144,7 @@ def get_esp_fused_quant_recipe(
     quantizer = quantizer if quantizer is not None else get_esp_fused_quant_quantizer()
     quantization_recipe = get_fused_quant_quantization_recipe(quantizer)
     quantization_recipe.calibration_inputs_fn = calibration_inputs_fn
+    quantization_recipe.convert_kwargs["fold_quantize_into_mutable_buffers"] = True
 
     transforms = [lambda _: EspPassManager(target=target, kernel_mode=kernel_mode)]
     if not allow_cpu_fallback:
@@ -153,6 +155,13 @@ def get_esp_fused_quant_recipe(
         aten_transform_passes=get_fused_quant_aten_transform_passes(quantizer),
         lowering_recipe=LoweringRecipe(
             edge_compile_config=get_fused_quant_edge_compile_config(()),
+            edge_transform_passes=[
+                lambda _, program: [
+                    InitializedMutableBufferPass(
+                        list(program.graph_signature.inputs_to_buffers)
+                    )
+                ]
+            ],
             edge_manager_transform_passes=transforms,
         ),
         pipeline_stages=[
