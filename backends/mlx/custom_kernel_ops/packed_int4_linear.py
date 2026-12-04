@@ -4,11 +4,16 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""MLX packed INT4 linear.
+"""Groupwise packed INT4 linear with BF16 activations.
 
-The default overload takes post-QDQ activations. The raw overload computes the
-per-token INT8 scale and codes in Metal, rounds the reconstructed activations
-to BF16, and uses the same packed weight kernel.
+Two unsigned weight codes share each byte, with the even column in the low
+nibble. For each output row and group, the FP16 scale and fractional offset
+reconstruct the weight as (code + offset) * scale. The BF16 dot rounds each
+reconstructed weight before multiplication.
+
+packed_int4_linear consumes post-QDQ activations. packed_8da4w_linear takes
+raw BF16 activations, quantizes each token to signed INT8 using an FP16-rounded
+scale, and rounds the reconstructed activations to BF16 for the dot.
 """
 
 import torch
@@ -52,8 +57,9 @@ def _validate(x: Tensor, codes: Tensor, scale: Tensor, offset: Tensor) -> None:
         or offset.shape != scale.shape
     ):
         raise ValueError("expected scale and offset with shape [N, K/G]")
-    group, remainder = divmod(2 * packed_k, scale.shape[1])
-    if remainder or group not in (32, 64, 128, 256):
+    k = 2 * packed_k
+    groups = scale.shape[1]
+    if k % groups or k // groups not in (32, 64, 128, 256):
         raise ValueError("expected group size 32, 64, 128 or 256")
 
 
@@ -75,6 +81,20 @@ def packed_int4_linear(
     return torch.cat(tiles, dim=-1)
 
 
+@torch.library.custom_op("mlx::packed_8da4w_linear", mutates_args=())
+def packed_8da4w_linear(
+    x: Tensor, codes: Tensor, scale: Tensor, offset: Tensor
+) -> Tensor:
+    """Quantize each BF16 activation row to INT8 before the packed linear."""
+    _validate(x, codes, scale, offset)
+    xf = x.float()
+    token_scale = (xf.abs().amax(-1, keepdim=True) * (1 / 127)).clamp_min(2**-24)
+    token_scale = token_scale.half().float()
+    a = (xf / token_scale).round().clamp(-127, 127)
+    return packed_int4_linear((a * token_scale).bfloat16(), codes, scale, offset)
+
+
+@packed_8da4w_linear.register_fake
 @packed_int4_linear.register_fake
 def _fake(x: Tensor, codes: Tensor, scale: Tensor, offset: Tensor) -> Tensor:
     _validate(x, codes, scale, offset)
@@ -82,9 +102,10 @@ def _fake(x: Tensor, codes: Tensor, scale: Tensor, offset: Tensor) -> Tensor:
 
 
 def _emit_kernel(
-    P, name, source, header, inputs, outputs, grid, threads, template_args
+    P, name, source, header, inputs, output, shape, grid, threads, template_args
 ):
     lit = IntOrVid.from_literal
+    output_name, output_slot = output
     P.emit(
         MetalKernelNode(
             name="packed_int4_linear_" + name,
@@ -97,124 +118,27 @@ def _emit_kernel(
             threadgroup=[lit(threads), lit(1), lit(1)],
             inputs=[P.slot_to_tid(s) for s in inputs.values()],
             input_names=list(inputs),
-            outputs=[P.slot_to_tid(s) for s, _, _ in outputs.values()],
-            output_names=list(outputs),
-            output_shapes_flat=[dim for _, _, dims in outputs.values() for dim in dims],
-            output_shape_lengths=[len(dims) for _, _, dims in outputs.values()],
-            output_dtypes=[
-                torch_dtype_to_scalar_type(dtype) for _, dtype, _ in outputs.values()
-            ],
+            outputs=[P.slot_to_tid(output_slot)],
+            output_names=[output_name],
+            output_shapes_flat=shape,
+            output_shape_lengths=[len(shape)],
+            output_dtypes=[torch_dtype_to_scalar_type(torch.bfloat16)],
         )
     )
 
 
-@REGISTRY.register(target=[torch.ops.mlx.packed_int4_linear.default])
+@REGISTRY.register(
+    target=[
+        torch.ops.mlx.packed_int4_linear.default,
+        torch.ops.mlx.packed_8da4w_linear.default,
+    ]
+)
 def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
     x, codes, scale, offset = (arg.meta["val"] for arg in node.args)
+    if not all(isinstance(d, int) for d in (*codes.shape, *scale.shape, *offset.shape)):
+        raise ValueError("packed INT4 linear requires static weight dimensions")
     _validate(x, codes, scale, offset)
-    n, packed_k = codes.shape
-    k = 2 * packed_k
-    group = k // scale.shape[1]
-    if not all(isinstance(dim, int) for dim in (n, k, group)):
-        raise ValueError("packed_int4_linear requires static weight dimensions")
-    slots = P.args(node)
-    out = P.make_or_get_slot(node)
-    leading = emit_shape(P, node.args[0], slots[0], end_dim=-1)
-    rows = emit_product(P, leading)
-
-    _emit_exact(P, slots, out, leading, rows, n, k, group)
-    return out
-
-
-def _emit_exact(P, slots, out, leading, rows, n, k, group):
-    lit = IntOrVid.from_literal
-
-    def emit(name, source, header, grid_x, grid_y, threads, **extra):
-        _emit_kernel(
-            P,
-            name,
-            source,
-            header,
-            dict(zip(("x", "codes", "scales", "offsets"), slots)),
-            {"out": (out, torch.bfloat16, [*leading, lit(n)])},
-            [lit(grid_x), grid_y],
-            threads,
-            {"K": k, "N": n, "GS": group, **extra},
-        )
-
-    def scalar():
-        # A zero-row projection has the same empty storage as its input.
-        emit_if_else(
-            P,
-            rows,
-            lambda: emit(
-                "scalar", shaders.SCALAR, shaders.HEADER, 32 * n, rows, 32 * min(n, 4)
-            ),
-            lambda: P.emit(
-                ReshapeNode(
-                    x=P.slot_to_tid(slots[0]),
-                    out=P.slot_to_tid(out),
-                    shape=[*leading, lit(n)],
-                )
-            ),
-        )
-
-    def wide():
-        lanes = 32 if k >= 16384 else 8
-        channels = 64 // lanes
-        emit(
-            "wide",
-            shaders.WIDE,
-            shaders.HEADER,
-            64 * ((n + channels - 1) // channels),
-            emit_ceil_div(P, rows, 4),
-            64,
-            KL=lanes,
-        )
-
-    def tiled():
-        emit(
-            "tiled",
-            shaders.TILED,
-            shaders.TILE_HEADER,
-            128 * ((n + 63) // 64),
-            emit_ceil_div(P, rows, 64),
-            128,
-        )
-
-    def small():
-        emit_if_else(P, emit_floordiv(P, rows, lit(4)), wide, scalar)
-
-    # The matrix tile consumes full 64-column blocks. Shorter group-aligned
-    # tails use the SIMD kernels, which handle every multiple of 32.
-    if k % 64:
-        small()
-    else:
-        emit_if_else(P, emit_floordiv(P, rows, lit(16)), tiled, small)
-
-
-def packed_int4_linear_raw(x, codes, scale, offset):
-    return torch.ops.mlx.packed_int4_linear.raw(x.bfloat16(), codes, scale, offset)
-
-
-@torch.library.custom_op("mlx::packed_int4_linear.raw", mutates_args=())
-def _raw(x: Tensor, codes: Tensor, scale: Tensor, offset: Tensor) -> Tensor:
-    """Quantize the raw activation once using the checkpoint reference."""
-    from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import (
-        quantize_per_token_int8,
-    )
-
-    q, s = quantize_per_token_int8(x)
-    return packed_int4_linear((q * s).bfloat16(), codes, scale, offset)
-
-
-_raw.register_fake(_fake)
-
-
-@REGISTRY.register(target=[torch.ops.mlx.packed_int4_linear.raw])
-def _lower_raw(P: MLXProgramBuilder, node: Node) -> Slot:
-    x, codes, scale, offset = (arg.meta["val"] for arg in node.args)
-    _validate(x, codes, scale, offset)
+    raw = node.target.name() == "mlx::packed_8da4w_linear"
     slots = P.args(node)
     out = P.make_or_get_slot(node)
     leading = emit_shape(P, node.args[0], slots[0], end_dim=-1)
@@ -224,25 +148,82 @@ def _lower_raw(P: MLXProgramBuilder, node: Node) -> Slot:
     group = k // scale.shape[1]
     lit = IntOrVid.from_literal
 
-    def nonempty():
-        _, xq = P.make_tmp_slot()
-        _emit_kernel(
-            P,
-            "activation_qdq",
-            shaders.ACTIVATION_QDQ,
-            shaders.ACTIVATION_HEADER,
-            {"x": slots[0]},
-            {"xq": (xq, torch.bfloat16, [*leading, lit(k)])},
-            [lit(256), rows],
-            256,
-            {"K": k},
-        )
-        _emit_exact(P, [xq, *slots[1:]], out, leading, rows, n, k, group)
+    def packed_linear():
+        x_slot = slots[0]
+        if raw:
+            _, x_slot = P.make_tmp_slot()
+            _emit_kernel(
+                P,
+                "activation_qdq",
+                shaders.ACTIVATION_QDQ,
+                shaders.ACTIVATION_HEADER,
+                {"x": slots[0]},
+                ("xq", x_slot),
+                [*leading, lit(k)],
+                [lit(256), rows],
+                256,
+                {"K": k},
+            )
+
+        def emit(name, source, header, grid_x, grid_y, threads, **extra):
+            _emit_kernel(
+                P,
+                name,
+                source,
+                header,
+                {
+                    "x": x_slot,
+                    "codes": slots[1],
+                    "scales": slots[2],
+                    "offsets": slots[3],
+                },
+                ("out", out),
+                [*leading, lit(n)],
+                [lit(grid_x), grid_y],
+                threads,
+                {"K": k, "N": n, "GS": group, **extra},
+            )
+
+        def scalar():
+            emit("scalar", shaders.SCALAR, shaders.HEADER, 32 * n, rows, 32 * min(n, 4))
+
+        def wide():
+            lanes = 32 if k >= 16384 else 8
+            channels = 64 // lanes
+            emit(
+                "wide",
+                shaders.WIDE,
+                shaders.HEADER,
+                64 * ((n + channels - 1) // channels),
+                emit_ceil_div(P, rows, 4),
+                64,
+                KL=lanes,
+            )
+
+        def tiled():
+            emit(
+                "tiled",
+                shaders.TILED,
+                shaders.TILE_HEADER,
+                128 * ((n + 63) // 64),
+                emit_ceil_div(P, rows, 64),
+                128,
+            )
+
+        def small():
+            emit_if_else(P, emit_floordiv(P, rows, lit(4)), wide, scalar)
+
+        # The matrix tile consumes full 64-column blocks. Shorter group-aligned
+        # tails use the SIMD kernels, which handle every multiple of 32.
+        if k % 64:
+            small()
+        else:
+            emit_if_else(P, emit_floordiv(P, rows, lit(16)), tiled, small)
 
     emit_if_else(
         P,
         rows,
-        nonempty,
+        packed_linear,
         lambda: P.emit(
             ReshapeNode(
                 x=P.slot_to_tid(slots[0]),

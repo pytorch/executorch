@@ -150,13 +150,13 @@ ACTIVATION_HEADER = """
 #include <metal_stdlib>
 using namespace metal;
 
-// Match quantize_per_token_int8: BF16 input, FP16-rounded scale and true
+// Per-token symmetric INT8 QDQ uses an FP16-rounded scale and true
 // division with ties to even. A threadgroup owns one complete token.
 template<int K>
 inline float activation_scale(device const bfloat* x, uint m, uint tid, uint lane,
                               uint sg, threadgroup uint* scratch) {
-    // BF16 magnitudes have unsigned ordering. This propagates nonfinite
-    // lanes through the reduction even with Metal fast math.
+    // Unsigned BF16 magnitudes sort NaN above infinity. Float max can drop
+    // a NaN lane when another lane is finite.
     uint maximum = 0;
     for (uint i = tid; i < K/4; i += 256) {
         ushort4 v = ((device const ushort4*)(x + size_t(m)*K))[i] & 0x7fff;
