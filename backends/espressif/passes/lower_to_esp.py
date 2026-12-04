@@ -19,7 +19,10 @@ from executorch.backends.espressif.utils.quantization import (
     quantize_multiplier,
     SOFTMAX_MAX_WIDTH,
 )
-from executorch.backends.transforms.fused_quant.graph_utils import get_qparams_from_node
+from executorch.backends.transforms.fused_quant.graph_utils import (
+    get_qparams_flat,
+    get_qparams_from_node,
+)
 from executorch.backends.transforms.permute_pass_utils import get_arg
 from executorch.backends.transforms.utils import add_constant, get_constant
 from executorch.exir.dialects._ops import ops as exir_ops
@@ -238,6 +241,74 @@ def _lower_lut(program, node) -> bool:
     replacement.meta = node.meta.copy()
     node.replace_all_uses_with(replacement)
     node.graph.erase_node(node)
+    return True
+
+
+def _lower_pad(program, node) -> bool:
+    inp = get_arg(node, "inp", torch.fx.Node)
+    values = (inp.meta.get("val"), node.meta.get("val"))
+    if not all(
+        isinstance(value, torch.Tensor)
+        and value.dim() == 4
+        and value.is_contiguous()
+        and all(type(dim) is int and dim > 0 for dim in value.shape)
+        and value.numel() <= torch.iinfo(torch.int32).max
+        for value in values
+    ):
+        return False
+    pad = get_arg(node, "pad")
+    if (
+        get_arg(node, "value") != 0
+        or any(type(size) is not int or size < 0 for size in pad)
+        or values[1].dtype != torch.int8
+    ):
+        return False
+    output_params = _qparams(program, node, "out")
+    if output_params is None or not math.isfinite(
+        c_float(1.0 / output_params.scale).value
+    ):
+        return False
+
+    graph = node.graph
+    converted = inp
+    if get_qparams_from_node(node, "inp") is not None:
+        if _qparams(program, node, "inp") is None:
+            return False
+        args = (
+            inp,
+            *get_qparams_flat(node, "inp"),
+            *get_qparams_flat(node, "out"),
+        )
+        codes = torch.arange(-128, 128, dtype=torch.int8)
+        probe_args = torch.fx.map_arg(
+            args, lambda arg: codes if arg is inp else get_constant(program, arg)
+        )
+        # Different scales can still produce an identity mapping for every code.
+        if not torch.equal(
+            torch.ops.fused_quant.requantize.default(*probe_args), codes
+        ):
+            with graph.inserting_before(node):
+                converted = graph.call_function(
+                    exir_ops.edge.fused_quant.requantize.default, args
+                )
+    else:
+        if values[0].dtype != torch.float32:
+            return False
+        with graph.inserting_before(node):
+            converted = graph.call_function(
+                exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
+                (inp, output_params.scale, output_params.zp, -128, 127, torch.int8),
+            )
+    if converted is not inp:
+        converted.meta["val"] = values[0].to(torch.int8)
+    with graph.inserting_before(node):
+        replacement = graph.call_function(
+            exir_ops.edge.aten.constant_pad_nd.default,
+            (converted, pad, output_params.zp),
+        )
+    replacement.meta = node.meta.copy()
+    node.replace_all_uses_with(replacement)
+    graph.erase_node(node)
     return True
 
 
@@ -837,6 +908,7 @@ def _lower_conv2d(program, node, constants, target, kernel_mode):
 
 
 _UNARY_LOWERINGS = {
+    exir_ops.edge.fused_quant.constant_pad_nd.default: _lower_pad,
     exir_ops.edge.fused_quant.avg_pool2d_channels_last.default: _lower_avg_pool2d,
     exir_ops.edge.fused_quant.max_pool2d_with_indices_channels_last.default: _lower_max_pool2d,
     **dict.fromkeys(_LUT_OPS, _lower_lut),
@@ -844,7 +916,7 @@ _UNARY_LOWERINGS = {
 
 
 class LowerToEsp(ExportedProgramPassBase):
-    """Lower supported fused-quant operators to ESP-NN."""
+    """Lower supported fused-quant operators for Espressif."""
 
     def __init__(
         self,
