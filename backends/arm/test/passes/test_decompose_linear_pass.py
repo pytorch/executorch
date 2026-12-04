@@ -9,6 +9,7 @@ from typing import Tuple
 import pytest
 import torch
 from executorch.backends.arm._passes import DecomposeLinearPass
+from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
 from executorch.exir import to_edge
 from executorch.exir.capture._config import EdgeCompileConfig
 from executorch.exir.dialects._ops import ops as exir_ops
@@ -91,3 +92,22 @@ def test_decompose_linear_spatial_rows(shape, bias):
     assert tuple(conv.args[1].meta["val"].shape) == (11, shape[-1], 1, 1)
     assert tuple(conv.meta["val"].shape) == (1, 11, 1, rows)
     torch.testing.assert_close(ep.module()(x), module(x), atol=1e-6, rtol=1e-5)
+
+
+def test_decompose_linear_pipeline() -> None:
+    linear = "executorch_exir_dialects_edge__ops_aten_linear_default"
+    pipeline = PassPipeline(
+        torch.nn.Linear(2, 2),
+        (torch.randn(1, 2),),
+        ops_before_pass={linear: 1},
+        ops_not_after_pass=[linear],
+        pass_list=[DecomposeLinearPass],
+    )
+    pipeline.change_args(
+        "to_edge",
+        config=EdgeCompileConfig(
+            _check_ir_validity=False,
+            preserve_ops=[torch.ops.aten.linear.default],
+        ),
+    )
+    pipeline.run()

@@ -5,10 +5,11 @@
 
 from typing import Sequence, Set, Type
 
-import torch
 from executorch.backends.arm._passes import ArmPass
-from executorch.backends.arm._passes.arm_pass_utils import create_node
-from executorch.backends.arm.tosa.mapping import TosaSpecialDtype
+from executorch.backends.arm._passes.arm_pass_utils import (
+    create_node,
+    create_shape_node,
+)
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 from torch.fx import GraphModule, Node
@@ -66,16 +67,14 @@ class FuseConsecutiveSlicesPass(ArmPass):
         return list(shape_arg)
 
     @staticmethod
-    def _create_const_shape(graph: torch.fx.Graph, shape: list[int]) -> Node:
-        node = graph.create_node(
-            "call_function",
+    def _create_const_shape(from_node: Node, shape: list[int]) -> Node:
+        node = create_shape_node(
+            from_node.graph,
             exir_ops.backend.tosa.CONST_SHAPE.default,
             args=(shape,),
+            from_node=from_node,
         )
-        node.meta = {
-            "val": shape,
-            TosaSpecialDtype.meta_key(): TosaSpecialDtype.SHAPE,
-        }
+        node.meta["val"] = shape
         return node
 
     def _try_fuse_slice(self, node: Node) -> bool:
@@ -98,8 +97,8 @@ class FuseConsecutiveSlicesPass(ArmPass):
         graph = node.graph
 
         with graph.inserting_before(node):
-            fused_start_node = self._create_const_shape(graph, fused_start)
-            fused_size_node = self._create_const_shape(graph, second_size)
+            fused_start_node = self._create_const_shape(node, fused_start)
+            fused_size_node = self._create_const_shape(node, second_size)
             fused_slice = create_node(
                 graph,
                 exir_ops.backend.tosa.SLICE.default,

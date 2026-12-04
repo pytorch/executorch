@@ -224,8 +224,9 @@ class FuseElementwiseToLUTPass(ExportPass):
         return table
 
     def _insert_table_constant(self, region: FusionRegion, table: torch.Tensor) -> Node:
-        graph = region.input_node.graph
-        base_name = f"b_{region.nodes[-1].name}_table_constant"
+        sink = region.nodes[-1]
+        graph = sink.graph
+        base_name = f"b_{sink.name}_table_constant"
         name = base_name
         suffix = 1
         while name in self._table_constant_names:
@@ -240,17 +241,22 @@ class FuseElementwiseToLUTPass(ExportPass):
             )
         )
         with insertion_point:
-            table_node = create_constant_placeholder(
-                self.exported_program,
-                graph,
-                name,
-                InputKind.BUFFER,
-                table,
-                persistent_buffer=True,
-            )
+            table_node = self._create_table_constant(sink, name, table)
         self._table_constant_names.add(table_node.name)
         self._last_table_constant = table_node
         return table_node
+
+    def _create_table_constant(
+        self, sink: Node, name: str, table: torch.Tensor
+    ) -> Node:
+        return create_constant_placeholder(
+            self.exported_program,
+            sink.graph,
+            name,
+            InputKind.BUFFER,
+            table,
+            persistent_buffer=True,
+        )
 
     def _fuse_region(self, region: FusionRegion) -> None:
         table_node = self._insert_table_constant(

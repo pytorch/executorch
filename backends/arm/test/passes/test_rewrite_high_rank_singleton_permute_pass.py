@@ -6,6 +6,7 @@
 import torch
 
 from executorch.backends.arm._passes import RewriteHighRankSingletonPermutePass
+from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
 from executorch.exir import to_edge
 from executorch.exir.dialects._ops import ops as exir_ops
 from torch.export import Dim, export
@@ -50,3 +51,14 @@ def test_rewrite_high_rank_permute_materializes_dynamic_view_shapes() -> None:
     for batch in (2, 4):
         inputs = torch.randn(batch, 1, 2, 1, 3)
         torch.testing.assert_close(rewritten(inputs)[0], model(inputs))
+
+
+def test_rewrite_high_rank_singleton_permute_pipeline() -> None:
+    permute = "executorch_exir_dialects_edge__ops_aten_permute_copy_default"
+    PassPipeline(
+        _HighRankPermute(),
+        (torch.randn(1, 1, 2, 1, 1),),
+        ops_before_pass={permute: 1},
+        ops_not_after_pass=[permute],
+        pass_list=[RewriteHighRankSingletonPermutePass],
+    ).run()

@@ -1139,6 +1139,9 @@ class PassPipeline(TOSAPipeline, Generic[T]):
     Passes are run in order pass_list -> pass_functions -> passes_with_exported_program.
     See arm_tester.RunPasses() for more information.
 
+    The pipeline tags nodes before running the passes and checks that every node
+    in the resulting graph carries a tag.
+
     """
 
     def __init__(
@@ -1200,7 +1203,9 @@ class PassPipeline(TOSAPipeline, Generic[T]):
             pass_list, pass_functions, passes_with_exported_program  # type: ignore[arg-type]
         )  # Legacy pass APIs expose callable classes rather than ExportPass subclasses
 
+        self.add_stage(self.tester._verify_metadata_propagation_pre)
         self.add_stage(self.tester.run_passes, test_pass_stage)
+        self.add_stage(self.tester._verify_metadata_propagation_post)
 
         if ops_after_pass:
             self.add_stage(self.tester.check_count, ops_after_pass, suffix="after")

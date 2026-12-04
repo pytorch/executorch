@@ -57,11 +57,12 @@ class InsertInt32CastsAfterInt64PlaceholdersPass(ArmPass):
                 for pos in arg_positions:  # type: ignore[union-attr]
                     input_arg = args_list[pos]
                     to_copy_op = self._get_decomposition(graph)
-                    cast_node = graph_module.graph.create_node(
-                        "call_function",
+                    cast_node = create_node(
+                        graph,
                         to_copy_op,
-                        (input_arg,),
-                        {"dtype": torch.int64},
+                        args=(input_arg,),
+                        kwargs={"dtype": torch.int64},
+                        from_node=node,
                     )
                     cast_node.meta["val"] = node.meta["val"].to(torch.int64)
                     args_list[pos] = cast_node
@@ -106,6 +107,7 @@ class InsertInt32CastsAfterInt64PlaceholdersPass(ArmPass):
                     kwargs={
                         "dtype": torch.int32,
                     },
+                    from_node=node,
                 )
                 users = [user for user in node.users if user != cast_after]
                 for user in users:

@@ -11,6 +11,7 @@ import torch._export.utils
 import torch.fx
 from executorch.backends.arm._passes.arm_pass import ArmPass
 from executorch.backends.arm._passes.arm_pass_utils import (
+    create_constant_placeholder_from_node,
     get_constant_placeholder_kind,
     get_first_fake_tensor,
     get_param_tensor,
@@ -23,10 +24,7 @@ from executorch.backends.arm._passes.fuse_equal_placeholders_pass import (
 from executorch.backends.arm._passes.match_arg_dtype_pass import MatchArgDtypePass
 from executorch.backends.arm.tosa.dialect.shape import meta_has_shape_mark
 from executorch.backends.arm.tosa.mapping import TosaSpecialDtype
-from executorch.backends.transforms.utils import (
-    create_constant_placeholder,
-    delete_constant_placeholder,
-)
+from executorch.backends.transforms.utils import delete_constant_placeholder
 from executorch.exir import ExportedProgram
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
@@ -198,13 +196,14 @@ class FuseConstantArgsPass(ArmPass):
 
         # Create new node
         with node.graph.inserting_before(insert_pos):
-            const_node = create_constant_placeholder(
+            const_node = create_constant_placeholder_from_node(
                 exp_program=self.exported_program,
                 graph=node.graph,
                 kind=input_kind,
                 name=node.name + "_fused_const",
                 data=data,
                 persistent_buffer=persistent_buffer,
+                from_node=node,
             )
 
         self._propagate_special_dtype(input_nodes, const_node, data)
@@ -343,13 +342,14 @@ class ComputeConstantOpsAOTPass(ArmPass):
         persistent_buffer = True
 
         with node.graph.inserting_before(insert_pos):
-            const_node = create_constant_placeholder(
+            const_node = create_constant_placeholder_from_node(
                 exp_program=self.exported_program,
                 graph=node.graph,
                 kind=input_kind,
                 name=node.name + "_pre_computed",
                 data=data,
                 persistent_buffer=persistent_buffer,
+                from_node=node,
             )
         node.replace_all_uses_with(const_node)
 

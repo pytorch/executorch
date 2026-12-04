@@ -10,6 +10,7 @@ from typing import Any, cast, Set, Type
 import torch
 from executorch.backends.arm._passes import ArmPass
 from executorch.backends.arm._passes.arm_pass_utils import (
+    create_constant_placeholder_from_node,
     create_node,
     expand_around_channel,
     get_constant_placeholder_kind,
@@ -53,7 +54,6 @@ from executorch.backends.transforms.fuse_duplicate_users_pass import (
     DO_NOT_FUSE_DUPLICATE_META_KEY,
 )
 from executorch.backends.transforms.symbolic_shape_utils import materialize_symints
-from executorch.backends.transforms.utils import create_constant_placeholder
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
 from executorch.exir.pass_base import ExportPass, PassResult
@@ -190,13 +190,14 @@ class RewriteConvPass(ArmPass):
             n for n in graph_module.graph.nodes if n.op == "placeholder"
         )
         with graph_module.graph.inserting_before(first_placeholder):
-            bias_node = create_constant_placeholder(
+            bias_node = create_constant_placeholder_from_node(
                 self.exported_program,
                 graph=graph_module.graph,
                 kind=InputKind.PARAMETER,
                 data=bias_data,
                 persistent_buffer=True,
                 name=f"{node.name}_bias",
+                from_node=node,
             )
             self._mark_bias_as_int48_if_needed(node, bias_node)
         node.update_arg(2, bias_node)
@@ -219,13 +220,14 @@ class RewriteConvPass(ArmPass):
         kind = get_constant_placeholder_kind(self.exported_program, bias_node)
         persistent_buffer = is_persistent_buffer(self.exported_program, bias_node)
         with graph_module.graph.inserting_after(bias_node):
-            return create_constant_placeholder(
+            return create_constant_placeholder_from_node(
                 self.exported_program,
                 graph=graph_module.graph,
                 name=f"{node.name}_bias_fp16",
                 kind=kind,
                 data=bias_tensor.to(torch.float16),
                 persistent_buffer=persistent_buffer,
+                from_node=bias_node,
             )
 
     def _resolve_control_flow_constant(
@@ -320,13 +322,14 @@ class RewriteConvPass(ArmPass):
         kind = get_constant_placeholder_kind(self.exported_program, constant_source)
         persistent_buffer = is_persistent_buffer(self.exported_program, constant_source)
         with graph_module.graph.inserting_after(bias_node):
-            rewritten_bias_node = create_constant_placeholder(
+            rewritten_bias_node = create_constant_placeholder_from_node(
                 self.exported_program,
                 graph=graph_module.graph,
                 name=f"{conv_node.name}_bias_int32",
                 kind=kind,
                 data=rewritten_bias,
                 persistent_buffer=persistent_buffer,
+                from_node=bias_node,
             )
         # A16W8 stores the bias in an INT32 tensor but TOSA interprets it as
         # the INT48 accumulator type.
@@ -374,13 +377,14 @@ class RewriteConvPass(ArmPass):
         persistent_buffer = is_persistent_buffer(self.exported_program, constant_source)
 
         with graph_module.graph.inserting_after(weight_node):
-            rewritten_weight_node = create_constant_placeholder(
+            rewritten_weight_node = create_constant_placeholder_from_node(
                 self.exported_program,
                 graph=graph_module.graph,
                 name=f"{conv_node.name}_weight_{name_suffix}",
                 kind=kind,
                 data=rewritten_weight_value,
                 persistent_buffer=persistent_buffer,
+                from_node=weight_node,
             )
         if special_dtype := source_node.meta.get(TosaSpecialDtype.meta_key()):
             rewritten_weight_node.meta[TosaSpecialDtype.meta_key()] = special_dtype
