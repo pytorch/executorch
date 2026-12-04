@@ -39,15 +39,41 @@ ggml_type kv_type(int kv_dtype) {
   }
 }
 
+// Each layer's storage: kv_dtype unless the config asks for an encoding. Q4_1
+// is packed (ggml's flash attention reads its blocks) unless the config asks
+// for emulation. A layer whose encoding the engine cannot store refuses the
+// whole cache rather than silently storing floats.
+std::vector<GgmlKvPool::LayerType> layer_types(
+    const cache::CacheGeometry& geometry,
+    const cache::CacheConfig& cfg) {
+  const ggml_type floating = kv_type(cfg.kv_dtype);
+  const bool emulated = cfg.kv_quant_impl == cache::KVQuantImpl::Emulated;
+  std::vector<GgmlKvPool::LayerType> out;
+  out.reserve(geometry.layers.size());
+  for (size_t i = 0; i < geometry.layers.size(); ++i) {
+    switch (cfg.storage_for(i)) {
+      case cache::KVStorage::FP32:
+        out.push_back({.storage = floating});
+        break;
+      case cache::KVStorage::Q4_1:
+        out.push_back(
+            emulated ? GgmlKvPool::LayerType{floating, GGML_TYPE_Q4_1}
+                     : GgmlKvPool::LayerType{GGML_TYPE_Q4_1});
+        break;
+      default:
+        throw std::invalid_argument(
+            "ggml cache: layer " + std::to_string(i) +
+            " asks for a KV storage the ggml engine cannot store");
+    }
+  }
+  return out;
+}
+
 const cache::CacheGeometry& checked(
     const cache::CacheGeometry& geometry,
     const cache::CacheConfig& cfg) {
   if (!cache::valid(geometry, cfg)) {
     throw std::invalid_argument("ggml cache: invalid geometry or config");
-  }
-  if (cfg.uses_quantized_storage()) {
-    throw std::invalid_argument(
-        "ggml cache: quantized KV storage is unsupported");
   }
   if (geometry.dflash_block_size) {
     throw std::invalid_argument("ggml cache: DFlash geometry is unsupported");
@@ -77,15 +103,29 @@ std::vector<int> ring_rows(
 
 GgmlKvPool::GgmlKvPool(
     const cache::CacheGeometry& geometry,
-    int kv_dtype,
+    std::vector<LayerType> types,
     int initial_rows,
     int capacity,
     std::vector<int> ring_rows)
     : geometry_(geometry),
       ring_rows_(std::move(ring_rows)),
-      type_(kv_type(kv_dtype)),
+      types_(std::move(types)),
       initial_rows_(std::clamp(initial_rows, 1, capacity)),
-      capacity_(capacity) {}
+      capacity_(capacity) {
+  if (types_.size() != geometry_.layers.size()) {
+    throw std::invalid_argument("ggml cache: one storage type per layer");
+  }
+  for (size_t i = 0; i < types_.size(); ++i) {
+    const int64_t dim = geometry_.layers[i].head_dim;
+    if (dim % ggml_blck_size(types_[i].storage) != 0 ||
+        (types_[i].emulate != GGML_TYPE_COUNT &&
+         dim % ggml_blck_size(types_[i].emulate) != 0)) {
+      throw std::invalid_argument(
+          "ggml cache: layer " + std::to_string(i) +
+          "'s head_dim does not fill whole storage blocks");
+    }
+  }
+}
 
 GgmlSequenceCache::GgmlSequenceCache(
     const cache::CacheGeometry& geometry,
@@ -93,7 +133,7 @@ GgmlSequenceCache::GgmlSequenceCache(
     : SequenceCache(checked(geometry, cfg), cfg),
       pool_(
           geometry,
-          cfg.kv_dtype,
+          layer_types(geometry, cfg),
           cfg.initial_capacity,
           cfg.capacity,
           ring_rows(geometry, cfg)) {}
@@ -133,11 +173,14 @@ void GgmlKvPool::reserve(ggml_backend_t backend, int rows) {
   }
   for (size_t i = 0; i < geometry_.layers.size(); ++i) {
     const cache::LayerGeometry& layer = geometry_.layers[i];
-    Layer out{.window = layer.policy.window, .ring = ring_rows_[i] > 0};
+    Layer out{
+        .window = layer.policy.window,
+        .ring = ring_rows_[i] > 0,
+        .emulate = types_[i].emulate};
     for (ggml_tensor** t : {&out.k, &out.v}) {
       *t = ggml_new_tensor_3d(
           next->context.get(),
-          type_,
+          types_[i].storage,
           layer.head_dim,
           ring_rows_[i] > 0 ? ring_rows_[i] : next->rows,
           layer.n_kv_heads);
@@ -188,7 +231,7 @@ GgmlCellCache::GgmlCellCache(
     : CellCache(checked(geometry, cfg), cfg),
       pool_(
           geometry,
-          cfg.kv_dtype,
+          layer_types(geometry, cfg),
           cfg.initial_capacity,
           cfg.capacity,
           std::vector<int>(geometry.layers.size(), 0)) {}

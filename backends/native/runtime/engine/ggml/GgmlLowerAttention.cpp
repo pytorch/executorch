@@ -665,7 +665,7 @@ void GraphBuilder::lower_update_and_attend(const Node& node) {
         "ggml: update_and_attend layer_id " + std::to_string(layer) +
         " is outside the cache's " + std::to_string(num_layers) + " layers");
   }
-  const auto [k_cache, v_cache, window, ring] =
+  const auto [k_cache, v_cache, window, ring, emulate] =
       offgraph_cache_->layers[static_cast<size_t>(layer)];
   if (query.sizes.size() != 4 || key.sizes.size() != 4 ||
       val.sizes.size() != 4 || query.sizes[0] != 1 || key.sizes[0] != 1 ||
@@ -684,6 +684,20 @@ void GraphBuilder::lower_update_and_attend(const Node& node) {
     throw std::runtime_error(
         "ggml: update_and_attend layer " + std::to_string(layer) +
         " K/V shape disagrees with the cache geometry");
+  }
+  // Rows are quantized once as set_rows writes them; attention then reads the
+  // blocks directly. Only flash attention takes quantized K/V (the matmul path
+  // would transpose V's blocks), so refuse rather than dequantize the cache.
+  if (ggml_is_quantized(k_cache->type) || ggml_is_quantized(v_cache->type)) {
+    if (!flash_attention_) {
+      throw std::runtime_error(
+          "ggml: quantized off-graph KV storage needs flash attention");
+    }
+    if (f32_attention_kv_) {
+      throw std::runtime_error(
+          "ggml: f32_attention_kv_for_testing does not support quantized "
+          "off-graph KV storage");
+    }
   }
   const int64_t keys = ring ? k_cache->ne[1] : offgraph_cache_->keys;
   ggml_context* ctx = instance_.context.get();
@@ -727,6 +741,19 @@ void GraphBuilder::lower_update_and_attend(const Node& node) {
         cache->type == GGML_TYPE_F16 && step->type == GGML_TYPE_F16
         ? skip_f16_cast(step)
         : as_f32(step);
+    if (emulate != GGML_TYPE_COUNT) {
+      // Emulated quantized storage: round each row through the block type,
+      // then store the dequantized F32 values in the floating cache.
+      source = ggml_cont(ctx, as_f32(step));
+      ggml_tensor* blocks = ggml_cpy(
+          ctx,
+          source,
+          ggml_new_tensor(ctx, emulate, GGML_MAX_DIMS, source->ne));
+      source = ggml_cpy(
+          ctx,
+          blocks,
+          ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, source->ne));
+    }
     ggml_tensor* written = ggml_set_rows(ctx, cache, source, rows);
     ggml_build_forward_expand(instance_.graph, written);
     // Viewing the write orders the read after it.
