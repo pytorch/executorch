@@ -279,13 +279,18 @@ class PrefillMatrixTest(OpTestCase):
         if disable_nax:
             self.name += "_no_nax"
         self.expected_node_counts = {
-            "MetalKernelNode": 5 if self.rows >= 16 and channels % 64 == 0 else 2
+            "MetalKernelNode": (
+                5
+                if self.rows >= 16 and channels % 64 == 0
+                else 4 if self.rows == 1 and channels % 64 == 0 else 2
+            )
         }
 
     @classmethod
     def get_test_configs(cls):
         return [
             cls(1),
+            cls(1, disable_nax=True),
             cls(15),
             cls(16),
             cls(33),
@@ -297,6 +302,8 @@ class PrefillMatrixTest(OpTestCase):
             cls((2, 65), 192, 10),
             NonfinitePrefillTest(65, 192, 10),
             ScaledWeightRangeTest(),
+            UnrepresentableDecodeSlopeTest(),
+            NonfiniteDecodeTest(),
             UnrepresentableWeightRangeTest(),
             *(DynamicPrefillMatrixTest(m) for m in (0, 1, 3, 4, 15, 16, 33, 65)),
         ]
@@ -348,16 +355,18 @@ class PrefillMatrixTest(OpTestCase):
     def compare_with_actual(self, actual_output_path, use_dtype_tolerances=False):
         # Select the golden on the device running the PTE, including when
         # generation and comparison run in different processes or on different Macs.
-        use_affine = (
-            not self.disable_nax
-            and self.rows >= 16
-            and self.channels % 64 == 0
-            and subprocess.check_output(
+        has_nax = (
+            subprocess.check_output(
                 [find_op_test_runner(), "--has-nax"], text=True
             ).strip()
             == "1"
         )
-        name = "affine_expected.bin" if use_affine else "expected_output.bin"
+        name = "expected_output.bin"
+        if not self.disable_nax and self.channels % 64 == 0:
+            if self.rows >= 16 and has_nax:
+                name = "affine_expected.bin"
+            elif self.rows == 1 and not has_nax:
+                name = "decode_expected.bin"
         expected = load_tensors_from_bin(self.get_test_dir() / name)
         actual = load_tensors_from_bin(actual_output_path)
         rtol, atol = (
@@ -385,6 +394,8 @@ class PrefillMatrixTest(OpTestCase):
             assert eager.reshape(self.rows, self.channels)[0, 0] == 2**-11
         if self.rows > 3:
             assert eager.reshape(self.rows, self.channels)[3, 1] == 0.1591796875
+        if self.rows == 1 and self.channels % 64 == 0:
+            self.save_decode_expected(x, eager)
         if self.rows < 16 or self.channels % 64:
             return eager
 
@@ -411,6 +422,44 @@ class PrefillMatrixTest(OpTestCase):
         assert (expected.float() - eager.float()).norm() <= 0.01 * eager.float().norm()
         save_tensors_to_bin([expected], self.get_test_dir() / "affine_expected.bin")
         return eager
+
+    def save_decode_expected(self, x, eager):
+        from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import (
+            quantize_per_token_int8,
+        )
+
+        q, scale = quantize_per_token_int8(x)
+        act = (q * scale).bfloat16().double()
+        packed = self.weight.codes
+        codes = torch.stack((packed & 15, packed >> 4), -1).reshape(
+            self.channels, -1, 256
+        )
+        w = self.weight._rows(slice(None)).reshape_as(codes).double()
+        expected_weight = torch.empty_like(w)
+        for row in range(self.channels):
+            for group in range(self.groups):
+                c = codes[row, group]
+                v = c.double()
+                bit = (c & 4).double()
+                target = w[row, group]
+                design = torch.stack((torch.ones_like(v), v, bit), -1)
+                # For a redundant bit feature the implementation uses the ordinary affine fit.
+                if torch.linalg.matrix_rank(design) < 3:
+                    design = design[:, :2] if torch.any(v != v[0]) else design[:, :1]
+                slope = torch.linalg.lstsq(design, target).solution[1:].half().double()
+                fitted = design[:, 1:] @ slope
+                affine = v * self.weight.scale[row, group].double()
+
+                def centered_error(candidate, reference):
+                    residual = reference - candidate
+                    return (residual - residual.mean()).square().sum()
+
+                if centered_error(affine, target) <= centered_error(fitted, target):
+                    fitted = affine
+                expected_weight[row, group] = fitted + (target - fitted).mean().float()
+        expected = (act @ expected_weight.flatten(1).T).bfloat16().reshape_as(eager)
+        assert (expected.float() - eager.float()).norm() <= 0.015 * eager.float().norm()
+        save_tensors_to_bin([expected], self.get_test_dir() / "decode_expected.bin")
 
 
 class ScaledWeightRangeTest(PrefillMatrixTest):
@@ -477,10 +526,43 @@ class NonfinitePrefillTest(PrefillMatrixTest):
     compare_with_actual = OpTestCase.compare_with_actual
 
 
+class UnrepresentableDecodeSlopeTest(PrefillMatrixTest):
+    """Rounding a maximal finite FP16 scale to BF16 can overflow a fitted FP16 slope."""
+
+    def __init__(self):
+        super().__init__(1)
+        self.name += "_slope_overflow"
+        self.expected_node_counts = {"MetalKernelNode": 2}
+
+    def create_model(self):
+        model = super().create_model()
+        model.scale[2:].fill_(65504)
+        model.offset[2:].zero_()
+        return model
+
+    def compute_expected_outputs(self, model, test_inputs):
+        return nn.functional.linear(test_inputs[0], self.weight)
+
+    compare_with_actual = OpTestCase.compare_with_actual
+
+
+class NonfiniteDecodeTest(NonfinitePrefillTest):
+    def __init__(self):
+        super().__init__(1, 64, 3)
+
+    def create_inputs(self):
+        (x,) = PrefillMatrixTest.create_inputs(self)
+        x[0, 2] = 2**24
+        return (x,)
+
+    def compute_expected_outputs(self, model, test_inputs):
+        return torch.ones(1, self.channels, dtype=torch.bool)
+
+
 class DynamicPrefillMatrixTest(PrefillMatrixTest):
     def __init__(self, rows):
         super().__init__(rows)
-        self.expected_node_counts = {"MetalKernelNode": 8}
+        self.expected_node_counts = {"MetalKernelNode": 10}
         self.name += "_dynamic"
 
     def get_dynamic_shapes(self):

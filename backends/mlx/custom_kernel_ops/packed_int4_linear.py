@@ -21,6 +21,8 @@ by 64 and N*K < 2**31 select an INT8 × INT4 affine GEMM. It fits one gain per
 token and applies weight scales and offsets after the integer dots. Consequently
 changing the device or the number of rows in a batch can change logits. Set the
 MLX load option enable_nax to false to use the BF16 path for every row count.
+On GPUs without NAX, a single token can use two fitted weight slopes and a
+bias per group. Its reconstructed activations still round to BF16 before the dot.
 """
 
 import math
@@ -254,19 +256,142 @@ def _select_prefill(P, slots, out, leading, rows, n, k, ws, wo, emit_existing):
     shift = _normal_fp16_shift(ws, wo)
     if shift is None:
         return emit_existing()
-    with P.new_chain() as existing:
-        emit_existing()
-    with P.new_chain() as portable:
-        _emit_scaled_prefill(P, slots, out, leading, rows, n, k, shift)
-    # A runtime predating the optional capability binding executes the
-    # existing device-independent program from this same PTE.
+    _dispatch_device(
+        P,
+        emit_existing,
+        lambda: _emit_scaled_prefill(P, slots, out, leading, rows, n, k, shift),
+    )
+
+
+def _dispatch_device(P, existing, portable, *, skip_portable=None):
+    with P.new_chain() as native:
+        existing()
+    with P.new_chain() as fallback:
+        portable()
+    if skip_portable is not None and skip_portable.is_vid:
+        with P.new_chain() as by_size:
+            P.emit(
+                IfNode(
+                    cond=skip_portable, then_chain_idx=native, else_chain_idx=fallback
+                )
+            )
+        fallback = by_size
+    # Readers without a load-time binding take the original portable program.
     P.emit(
         IfNode(
             cond=IntOrVid.from_literal(1),
-            then_chain_idx=existing,
-            else_chain_idx=portable,
+            then_chain_idx=native,
+            else_chain_idx=fallback,
             use_device_nax=True,
         )
+    )
+
+
+def _fit_decode_weights(codes, scale, offset):
+    """Fit a + b*q + c*(q&4) to each group's reconstructed BF16 weights."""
+    metadata_shape = scale.shape
+    codes = codes.reshape(-1, 128)
+    scale = scale.reshape(-1)
+    offset = offset.reshape(-1)
+    gains = scale.new_empty((len(scale), 2))
+    biases = scale.new_empty((len(scale),), dtype=torch.float32)
+    # Bound temporary storage independently of the projection shape.
+    for start in range(0, len(scale), 2048):
+        groups = slice(start, start + 2048)
+        packed = codes[groups]
+        q = torch.stack((packed & 15, packed >> 4), -1).flatten(1)
+        w = (
+            ((q.float() + offset[groups, None].float()) * scale[groups, None].float())
+            .bfloat16()
+            .float()
+        )
+        bit = (q & 4).float()
+        q = q.float()
+        mq, mb, mw = (v.mean(-1) for v in (q, bit, w))
+        q -= mq[:, None]
+        bit -= mb[:, None]
+        w -= mw[:, None]
+        # Orthogonalize the bit feature against the ordinary affine fit. A
+        # redundant feature gets zero slope even for a constant code group.
+        var = q.square().sum(-1).clamp_min(1)
+        slope = (q * w).sum(-1) / var
+        projection = (q * bit).sum(-1) / var
+        residual_bit = bit - projection[:, None] * q
+        energy = residual_bit.square().sum(-1)
+        correction = torch.where(
+            energy > 1e-6, (residual_bit * w).sum(-1) / energy.clamp_min(1e-6), 0.0
+        )
+        gain = torch.stack((slope - projection * correction, correction), -1).half()
+        if not torch.isfinite(gain).all():
+            return None
+        # Compare the stored slopes. A group can always keep its original
+        # scale. For either choice the minimum-error intercept is the mean residual.
+        a, d = gain.float().unbind(-1)
+        fitted_error = (w - a[:, None] * q - d[:, None] * bit).square().sum(-1)
+        affine_error = (w - scale[groups, None].float() * q).square().sum(-1)
+        use_affine = affine_error <= fitted_error
+        gain[:, 0] = torch.where(use_affine, scale[groups], gain[:, 0])
+        gain[:, 1].masked_fill_(use_affine, 0.0)
+        bias = mw - gain[:, 0].float() * mq - gain[:, 1].float() * mb
+        if not torch.isfinite(bias).all():
+            return None
+        gains[groups], biases[groups] = gain, bias
+    return gains.reshape(*metadata_shape, 2), biases.reshape(metadata_shape)
+
+
+def _emit_decode(P, slots, out, leading, n, k, gains, biases):
+    lit = IntOrVid.from_literal
+    _, a = P.make_tmp_slot()
+    _emit_kernel(
+        P,
+        "decode_activations",
+        shaders.DECODE_ACTIVATIONS,
+        shaders.ACTIVATION_HEADER,
+        {"x": slots[0]},
+        {"a": (a, torch.float32, [lit(k + k // 256)])},
+        [lit(256), lit(1)],
+        256,
+        {"K": k},
+    )
+    _emit_kernel(
+        P,
+        "decode_bitwise_gemv",
+        shaders.DECODE_GEMV,
+        "#define PREPACKED_INT4 1\n" + shaders.HEADER,
+        {
+            "a": a,
+            "codes": slots[1],
+            "scales": slots[2],
+            "offsets": slots[3],
+            "gains": gains,
+            "biases": biases,
+        },
+        {"out": (out, torch.bfloat16, [*leading, lit(n)])},
+        [lit(4 * n), lit(1)],
+        64,
+        {"N": n, "K": k, "ET_MLX_ALLOW_AFFINE_DECODE": False},
+    )
+
+
+def _select_decode(P, slots, out, leading, rows, n, k, tensors, existing):
+    lit = IntOrVid.from_literal
+    multiple = emit_floordiv(P, rows, lit(2))
+    if not multiple.is_vid and multiple.literal:
+        return existing()
+    (ck, codes), (sk, scale), (ok, offset) = tensors
+    fit = _fit_decode_weights(codes, scale, offset)
+    if fit is None:
+        return existing()
+    # Codes and both metadata tensors determine the fitted coefficients.
+    key = f"{len(ck)}:{ck}{len(sk)}:{sk}{len(ok)}:{ok}_decode"
+    gains = P.make_or_get_constant(key + "_gains", fit[0])
+    biases = P.make_or_get_constant(key + "_biases", fit[1])
+
+    _dispatch_device(
+        P,
+        existing,
+        lambda: _emit_decode(P, slots, out, leading, n, k, gains, biases),
+        skip_portable=multiple,
     )
 
 
@@ -327,9 +452,8 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
         )
     )
     if prepacked:
-        (code_key, original), (scale_key, ws), (offset_key, wo) = (
-            P.get_placeholder_target_and_tensor(w) for w in weight_nodes
-        )
+        tensors = tuple(P.get_placeholder_target_and_tensor(w) for w in weight_nodes)
+        (code_key, original), (scale_key, ws), (offset_key, wo) = tensors
         slots = list(slots)
         slots[1] = P.make_or_get_constant(code_key + "_signed_int4", original ^ 0x88)
         slots[2] = P.make_or_get_constant(scale_key + "_group_major", ws.T.contiguous())
@@ -432,7 +556,9 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
                 lambda: _select_prefill(
                     P, slots, out, leading, rows, n, k, ws, wo, prefill
                 ),
-                packed_linear,
+                lambda: _select_decode(
+                    P, slots, out, leading, rows, n, k, tensors, packed_linear
+                ),
             )
         else:
             packed_linear()

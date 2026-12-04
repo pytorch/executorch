@@ -69,6 +69,7 @@ using ::mlx::core::eval;
 namespace {
 
 constexpr char kDeviceHasNaxArg[] = "ET_MLX_DEVICE_HAS_NAX";
+constexpr char kAllowAffineDecodeArg[] = "ET_MLX_ALLOW_AFFINE_DECODE";
 
 void bind_nax_capability(MLXProgram& program, bool enable_nax) {
   const auto nax_enabled = [enable_nax]() {
@@ -87,12 +88,13 @@ void bind_nax_capability(MLXProgram& program, bool enable_nax) {
         continue;
       }
       for (size_t i = 0; i < kernel->template_arg_names.size(); ++i) {
-        if (kernel->template_arg_names[i] == kDeviceHasNaxArg) {
+        const auto& name = kernel->template_arg_names[i];
+        if (name == kDeviceHasNaxArg || name == kAllowAffineDecodeArg) {
           if (kernel->template_arg_kinds.at(i) != 1) {
-            throw std::runtime_error(
-                std::string(kDeviceHasNaxArg) + " must be a bool");
+            throw std::runtime_error(name + " must be a bool");
           }
-          kernel->template_arg_values.at(i) = nax_enabled();
+          kernel->template_arg_values.at(i) =
+              name == kDeviceHasNaxArg ? nax_enabled() : enable_nax;
         }
       }
     }
