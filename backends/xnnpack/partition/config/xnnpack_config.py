@@ -60,7 +60,7 @@ class XNNPartitionerConfig(PartitionerConfig):
     def __init__(self, **kwargs):
         super().__init__()
         self.enabled_precision_types = self.supported_precision_types()
-        # Keep the parameters of unquantized fp32 linear ops outside the delegate.
+        # Keep the parameters of unquantized fp16 and fp32 linear ops outside the delegate.
         self.force_non_static_weights_for_f32_linear = kwargs.get(
             "force_non_static_weights_for_f32_linear", False
         )

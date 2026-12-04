@@ -252,14 +252,14 @@ class GEMMConfig(XNNPartitionerConfig):
 
         return ConfigPrecisionType.STATIC_QUANT
 
-    def _use_non_static_f32_linear_params(
+    def _use_non_static_linear_params(
         self, node: torch.fx.Node, precision: ConfigPrecisionType
     ) -> bool:
-        # The FP32 partition precision also includes unquantized fp16 and bf16.
+        # XNNPACK accepts non-static fully connected weights in fp16 and fp32.
         return (
             self.force_non_static_weights_for_f32_linear
             and precision == ConfigPrecisionType.FP32
-            and node.meta["val"].dtype == torch.float32
+            and node.meta["val"].dtype in (torch.float16, torch.float32)
         )
 
     def _overwrite_precision(self, node: torch.fx.Node):
@@ -472,14 +472,14 @@ class LinearConfig(GEMMConfig):
     def _get_bias_deps(
         self, node: torch.fx.Node, ep: ExportedProgram, precision: ConfigPrecisionType
     ) -> Tuple[bool, List[torch.fx.Node]]:
-        if self._use_non_static_f32_linear_params(node, precision):
+        if self._use_non_static_linear_params(node, precision):
             return True, []
         return super()._get_bias_deps(node, ep, precision)
 
     def _get_weight_deps(
         self, node: torch.fx.Node, ep: ExportedProgram, precision: ConfigPrecisionType
     ) -> Tuple[bool, List[torch.fx.Node]]:
-        if self._use_non_static_f32_linear_params(node, precision):
+        if self._use_non_static_linear_params(node, precision):
             return (True, [])
 
         # Since we are in Linear, we may assume that the weights are indeed static.
@@ -647,14 +647,14 @@ class AddmmConfig(GEMMConfig):
     def _get_bias_deps(
         self, node: torch.fx.Node, ep: ExportedProgram, precision: ConfigPrecisionType
     ) -> Tuple[bool, List[torch.fx.Node]]:
-        if self._use_non_static_f32_linear_params(node, precision):
+        if self._use_non_static_linear_params(node, precision):
             return True, []
         return super()._get_bias_deps(node, ep, precision)
 
     def _get_weight_deps(
         self, node: torch.fx.Node, ep: ExportedProgram, precision: ConfigPrecisionType
     ) -> Tuple[bool, List[torch.fx.Node]]:
-        if self._use_non_static_f32_linear_params(node, precision):
+        if self._use_non_static_linear_params(node, precision):
             return (True, [])
 
         return super()._get_weight_deps(node, ep, precision)
@@ -763,12 +763,11 @@ class AddmmConfig(GEMMConfig):
         node.args = old_args
         node.users = old_users
 
-        # A float linear with force_non_static_weights_for_f32_linear takes only the
-        # deps inside the source partition. Else we want to be greedy, but leave out
-        # views XNNPACK cannot hold.
+        # With non-static parameters, keep dependencies outside the source partition
+        # as delegate inputs. Otherwise include all views that fit in XNNPACK.
         ret_deps = (
             list(set(deps) & set(src_partition.nodes))
-            if self._use_non_static_f32_linear_params(node, precision)
+            if self._use_non_static_linear_params(node, precision)
             else list(
                 set(deps)
                 | {n for n in src_partition.nodes if self._check_tensor_ranks(n)}

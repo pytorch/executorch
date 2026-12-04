@@ -5,7 +5,6 @@
 # LICENSE file in the root directory of this source tree.
 # pyre-unsafe
 
-import itertools
 import unittest
 from dataclasses import replace
 
@@ -34,6 +33,7 @@ from executorch.backends.xnnpack.test.tester.tester import (
     xnnpack_node_types,
 )
 
+from executorch.runtime import Runtime
 from torch.export.graph_signature import ExportGraphSignature, InputKind
 
 # Buck preloads the quantized kernels instead of shipping this module.
@@ -1256,8 +1256,8 @@ class TestLinear(unittest.TestCase):
                 .run_method_and_compare_outputs(atol=5e-2)
             )
 
-    def test_non_static_fp32_flag_keeps_lower_precision_linear_params_static(self):
-        for dtype, use_bias, legacy in itertools.product(
+    def test_non_static_linear_params_fp16_and_bf16(self):
+        for dtype, use_bias, legacy in product(
             (torch.float16, torch.bfloat16), (False, True), (False, True)
         ):
             with self.subTest(dtype=dtype, bias=use_bias, legacy=legacy):
@@ -1274,13 +1274,49 @@ class TestLinear(unittest.TestCase):
                         ToEdgeTransformAndLower([partitioner])
                     )
                 ep = tester.get_artifact().exported_program()
-                self.assertFalse(ep.graph_signature.parameters)
+                expected_params = (
+                    dict(model.named_parameters()) if dtype == torch.float16 else ()
+                )
+                self.assertCountEqual(ep.graph_signature.parameters, expected_params)
                 self.assertEqual(
                     xnnpack_node_types(ep.graph_module)["XNNFullyConnected"], 1
                 )
                 tester.to_executorch().serialize().run_method_and_compare_outputs(
                     inputs=inputs, atol=0.01, rtol=0.01
                 )
+
+    def test_linear_with_runtime_weight_and_bias(self):
+        class Linear(torch.nn.Module):
+            def forward(self, x, weight, bias):
+                return torch.nn.functional.linear(x, weight, bias)
+
+        model = Linear().eval()
+        for dtype in (torch.float16, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                x = torch.arange(6, dtype=dtype).reshape(2, 3)
+                weight = torch.eye(2, 3, dtype=dtype)
+                bias = torch.tensor([1, -1], dtype=dtype)
+                partitioner = XnnpackPartitioner(
+                    enable_bf16=True, force_non_static_weights_for_f32_linear=True
+                )
+                tester = (
+                    Tester(model, (x, weight, bias))
+                    .export()
+                    .to_edge_transform_and_lower(ToEdgeTransformAndLower([partitioner]))
+                )
+                if dtype == torch.float16:
+                    tester.check_xnnpack_node_count({"XNNFullyConnected": 1})
+                else:
+                    tester.check_count(
+                        {"executorch_exir_dialects_edge__ops_aten_addmm_default": 1}
+                    )
+                program = Runtime.get().load_program(
+                    tester.to_executorch().serialize().get_artifact()
+                )
+                method = program.load_method("forward")
+                for w, b in ((weight, bias), (-weight, bias), (-weight, -bias)):
+                    actual = method.execute((x, w, b))[0]
+                    torch.testing.assert_close(actual, model(x, w, b), atol=0, rtol=0)
 
     def test_linear_with_force_non_static_weights_for_f32_linear(self):
         def check_signature(

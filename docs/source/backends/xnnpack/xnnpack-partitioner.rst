@@ -9,6 +9,7 @@ The XNNPACK partitioner API allows for configuration of the model delegation to 
 - ``per_op_mode``: If true, emit individual delegate calls for every operator. This is an advanced option intended to reduce memory overhead in some contexts at the cost of a small amount of runtime overhead. Defaults to false.
 - ``verbose``: If true, print additional information during lowering.
 - ``enable_bf16``: Delegate supported BF16 operators. Defaults to false. XNNPACK may compute in FP32 internally depending on the operator and CPU.
+- ``force_non_static_weights_for_f32_linear`` keeps the weight and optional bias of unquantized FP16 and FP32 linear, addmm and mm operators outside the delegate. This also allows caller-supplied parameters. Defaults to false. BF16 fully connected requires a weight and optional bias that can be made constant at export.
 
 ================
 Operator Support
