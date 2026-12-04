@@ -52,7 +52,21 @@ _REDUCE_BLOCK = 16
 
 
 @triton.jit
-def _sdpa_varlen_kernel(  # noqa: C901
+def _generic_plan(seg_q_len, BLOCK_M, NUM_GROUPS):
+    """The step's query tiles per segment and their total. Tiles cover the
+    segments of more than one row (the decode kernel takes the others).
+
+    Takes q_len already loaded: PyTorch's write analysis counts every
+    argument of a call whose result feeds a store address as written, so
+    passing seq_info would mark it mutated."""
+    tiles = tl.where(
+        seg_q_len > 1, (seg_q_len * NUM_GROUPS + BLOCK_M - 1) // BLOCK_M, 0
+    )
+    return tiles, tl.sum(tiles, 0)
+
+
+@triton.jit
+def _generic_tile(  # noqa: C901
     Q_ptr,
     K_ptr,
     V_ptr,
@@ -70,7 +84,9 @@ def _sdpa_varlen_kernel(  # noqa: C901
     stride_ot,
     sm_scale,
     rows_available,
-    num_qb,
+    tiles,
+    tile,
+    BLOCK_S: tl.constexpr,
     IS_CAUSAL: tl.constexpr,
     CONTEXT_WINDOW: tl.constexpr,
     SYMMETRIC_WINDOW: tl.constexpr,
@@ -81,20 +97,20 @@ def _sdpa_varlen_kernel(  # noqa: C901
     HEAD_DIM: tl.constexpr,
     NUM_GROUPS: tl.constexpr,
 ):
-    sm_scale = sm_scale.to(tl.float32)
+    """Query tile `tile` of the step, for this program's KV head."""
     stride_kr = stride_kr.to(tl.int64)
     stride_vr = stride_vr.to(tl.int64)
-    pid0 = tl.program_id(0)
     h_kv = tl.program_id(1)
-    seg = pid0 // num_qb
-    qb = pid0 % num_qb
+    # A segment's last tiles see the most keys, so start first.
+    offs_s = tl.arange(0, BLOCK_S)
+    seg = tl.sum((tl.cumsum(tiles, 0) <= tile).to(tl.int32), 0)
+    local = tile - tl.sum(tl.where(offs_s < seg, tiles, 0), 0)
+    qb = tl.sum(tl.where(offs_s == seg, tiles, 0), 0) - 1 - local
 
     q_start = tl.load(Info_ptr + seg * 4 + 0)
     q_len = tl.load(Info_ptr + seg * 4 + 1)
     col = tl.load(Info_ptr + seg * 4 + 2)
     kv_end = tl.load(Info_ptr + seg * 4 + 3)
-    if qb * BLOCK_M >= q_len * NUM_GROUPS:
-        return
 
     offs_p = qb * BLOCK_M + tl.arange(0, BLOCK_M)
     r = offs_p // NUM_GROUPS
@@ -104,32 +120,37 @@ def _sdpa_varlen_kernel(  # noqa: C901
     pos = kv_end - q_len + r
     offs_d = tl.arange(0, HEAD_DIM)
 
-    q = tl.load(
-        Q_ptr + h_q[:, None] * stride_qh + t[:, None] * stride_qt + offs_d[None, :],
-        mask=row_valid[:, None],
-        other=0.0,
-    )
+    q_ptrs = Q_ptr + h_q[:, None] * stride_qh + t[:, None] * stride_qt
+    q = tl.load(q_ptrs + offs_d[None, :], mask=row_valid[:, None], other=0.0)
 
     # The rows this tile may see.
     r_last = tl.minimum(q_len - 1, (qb * BLOCK_M + BLOCK_M - 1) // NUM_GROUPS)
     r_first = (qb * BLOCK_M) // NUM_GROUPS
+    start = 0
+    stop = kv_end - q_len + r_last + 1 if IS_CAUSAL else kv_end
+    if SYMMETRIC_WINDOW and WINDOW > 0:
+        stop = tl.minimum(stop, kv_end - q_len + r_last + WINDOW)
+    if WINDOW > 0:
+        if CONTEXT_WINDOW:
+            start = tl.maximum(kv_end - q_len - WINDOW, 0)
+        else:
+            start = tl.maximum(kv_end - q_len + r_first - WINDOW + 1, 0)
+    # Keys are swept by logical position; a ring still holds the last RING.
     if RING > 0:
-        lo = 0
-        hi = tl.minimum(kv_end, RING)
+        start = tl.maximum(start, kv_end - RING)
     else:
-        hi = kv_end
-        if IS_CAUSAL:
-            hi = kv_end - q_len + r_last + 1
-        elif SYMMETRIC_WINDOW and WINDOW > 0:
-            hi = tl.minimum(hi, kv_end - q_len + r_last + WINDOW)
-        lo = 0
-        if WINDOW > 0:
-            if CONTEXT_WINDOW:
-                lo = tl.maximum(kv_end - q_len - WINDOW, 0)
-            else:
-                lo = tl.maximum(kv_end - q_len + r_first - WINDOW + 1, 0)
-    start = lo
-    stop = tl.minimum(hi, rows_available)
+        stop = tl.minimum(stop, rows_available)
+    # Every row of the tile sees the keys in [inner_lo, inner_hi), so the
+    # tiles inside it skip the masks: most of a long span's tiles.
+    inner_lo = start
+    inner_hi = kv_end - q_len + r_first + 1 if IS_CAUSAL else stop
+    inner_hi = tl.minimum(inner_hi, stop)
+    if WINDOW > 0 and not CONTEXT_WINDOW:
+        inner_lo = tl.maximum(inner_lo, kv_end - q_len + r_last - WINDOW + 1)
+    if SYMMETRIC_WINDOW and WINDOW > 0:
+        inner_hi = tl.minimum(inner_hi, kv_end - q_len + r_first + WINDOW)
+    if RING > 0:
+        inner_hi = tl.where(rows_available >= RING, inner_hi, inner_lo)
 
     m_i = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
     l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
@@ -140,36 +161,34 @@ def _sdpa_varlen_kernel(  # noqa: C901
     for n0 in tl.range(start, stop, BLOCK_N):
         offs_n = n0 + tl.arange(0, BLOCK_N)
         n_valid = offs_n < stop
+        if RING > 0:
+            rows = offs_n % RING
+            n_valid &= rows < rows_available
+        else:
+            rows = offs_n
         k = tl.load(
-            k_base + offs_n[:, None] * stride_kr + offs_d[None, :],
+            k_base + rows[:, None] * stride_kr + offs_d[None, :],
             mask=n_valid[:, None],
             other=0.0,
         )
         qk = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale
-        if RING > 0:
-            # The newest logical position that landed in each ring row.
-            kv_pos = offs_n + RING * ((kv_end - 1 - offs_n) // RING)
-        else:
-            kv_pos = offs_n
-        visible = n_valid[None, :] & row_valid[:, None] & (kv_pos[None, :] >= 0)
-        if IS_CAUSAL:
-            visible = visible & (kv_pos[None, :] <= pos[:, None])
-        else:
-            visible = visible & (kv_pos[None, :] < kv_end)
-        if WINDOW > 0:
-            if CONTEXT_WINDOW:
-                visible = visible & (kv_pos[None, :] >= kv_end - q_len - WINDOW)
-            else:
-                visible = visible & (kv_pos[None, :] > pos[:, None] - WINDOW)
-            if SYMMETRIC_WINDOW:
-                visible = visible & (kv_pos[None, :] < pos[:, None] + WINDOW)
-        qk = tl.where(visible, qk, -float("inf"))
+        # Rows past the segment stay unmasked: their output is never stored.
+        if (n0 < inner_lo) | (n0 + BLOCK_N > inner_hi):
+            visible = n_valid[None, :]
+            if IS_CAUSAL:
+                visible = visible & (offs_n[None, :] <= pos[:, None])
+            if WINDOW > 0 and not CONTEXT_WINDOW:
+                visible = visible & (offs_n[None, :] > pos[:, None] - WINDOW)
+            if SYMMETRIC_WINDOW and WINDOW > 0:
+                visible = visible & (offs_n[None, :] < pos[:, None] + WINDOW)
+            qk = tl.where(visible, qk, -float("inf"))
 
         m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
-        p = tl.where(m_ij[:, None] > -float("inf"), tl.exp(qk - m_ij[:, None]), 0.0)
-        alpha = tl.where(m_ij > -float("inf"), tl.exp(m_i - m_ij), 0.0)
+        safe_m = tl.where(m_ij > -float("inf"), m_ij, 0.0)
+        p = tl.exp(qk - safe_m[:, None])
+        alpha = tl.exp(m_i - safe_m)
         v = tl.load(
-            v_base + offs_n[:, None] * stride_vr + offs_d[None, :],
+            v_base + rows[:, None] * stride_vr + offs_d[None, :],
             mask=n_valid[:, None],
             other=0.0,
         )
@@ -183,6 +202,82 @@ def _sdpa_varlen_kernel(  # noqa: C901
         out.to(O_ptr.dtype.element_ty),
         mask=row_valid[:, None],
     )
+
+
+@triton.jit
+def _sdpa_varlen_kernel(
+    Q_ptr,
+    K_ptr,
+    V_ptr,
+    O_ptr,
+    Info_ptr,
+    stride_qh,
+    stride_qt,
+    stride_kr,
+    stride_kc,
+    stride_kh,
+    stride_vr,
+    stride_vc,
+    stride_vh,
+    stride_oh,
+    stride_ot,
+    sm_scale,
+    rows_available,
+    NUM_SEGMENTS: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    IS_CAUSAL: tl.constexpr,
+    CONTEXT_WINDOW: tl.constexpr,
+    SYMMETRIC_WINDOW: tl.constexpr,
+    WINDOW: tl.constexpr,
+    RING: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    NUM_GROUPS: tl.constexpr,
+):
+    # The grid spans the step's tiles rather than every segment times the
+    # widest.
+    sm_scale = sm_scale.to(tl.float32)
+    pid0 = tl.program_id(0)
+    offs_s = tl.arange(0, BLOCK_S)
+    s_valid = offs_s < NUM_SEGMENTS
+    tiles, total = _generic_plan(
+        tl.load(Info_ptr + offs_s * 4 + 1, mask=s_valid, other=0),
+        BLOCK_M,
+        NUM_GROUPS,
+    )
+    if pid0 < total:
+        _generic_tile(
+            Q_ptr,
+            K_ptr,
+            V_ptr,
+            O_ptr,
+            Info_ptr,
+            stride_qh,
+            stride_qt,
+            stride_kr,
+            stride_kc,
+            stride_kh,
+            stride_vr,
+            stride_vc,
+            stride_vh,
+            stride_oh,
+            stride_ot,
+            sm_scale,
+            rows_available,
+            tiles,
+            pid0,
+            BLOCK_S,
+            IS_CAUSAL,
+            CONTEXT_WINDOW,
+            SYMMETRIC_WINDOW,
+            WINDOW,
+            RING,
+            BLOCK_M,
+            BLOCK_N,
+            HEAD_DIM,
+            NUM_GROUPS,
+        )
 
 
 @triton.jit
@@ -351,6 +446,7 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
     rows_available,
     NUM_SEGMENTS: tl.constexpr,
     BLOCK_S: tl.constexpr,
+    BY_SEGMENT: tl.constexpr,
     NUM_ROWS: tl.constexpr,
     BASE_SPLITS: tl.constexpr,
     BASE_KEYS: tl.constexpr,
@@ -366,13 +462,15 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
     NUM_GROUPS: tl.constexpr,
     BLOCK_G: tl.constexpr,
 ):
-    # Program (r, h_kv, split) takes that base split of token r (zero if no
-    # segment covers it). A row longer than its base splits take is left
-    # whole to the device-planned (row, split) items every program then loops
-    # over; most steps have none. Rows that split list (token, first slot,
-    # splits) in Rows_ptr for the reduce: at their row with BASE_SPLITS > 1
-    # (whose base partials, empty for a long row, sit at fixed slots), else
-    # after the count of such rows.
+    # Program (r, h_kv, split) takes that base split of row r: a token in the
+    # per-token mode (zero if no segment covers it), a segment in the
+    # by-segment one if it is a single row (the generic kernel writes the
+    # others). A row longer than its base splits take is left whole to the
+    # device-planned (row, split) items every program then loops over; most
+    # steps have none. Rows that split list (token, first slot, splits) in
+    # Rows_ptr for the reduce: at their row with BASE_SPLITS > 1 (whose base
+    # partials, empty for a long row, sit at fixed slots), else after the
+    # count of such rows.
     sm_scale = sm_scale.to(tl.float32)
     stride_kr = stride_kr.to(tl.int64)
     stride_vr = stride_vr.to(tl.int64)
@@ -385,28 +483,44 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
     base_slots = NUM_ROWS * BASE_SPLITS if BASE_SPLITS > 1 else 0
     seg_q_len = tl.load(Info_ptr + offs_s * 4 + 1, mask=s_valid, other=0)
     seg_kv_end = tl.load(Info_ptr + offs_s * 4 + 3, mask=s_valid, other=0)
-    rows = seg_q_len
-    base_keys = BASE_KEYS
-    seg_q_start = tl.load(Info_ptr + offs_s * 4, mask=s_valid, other=0)
-    take = (r >= seg_q_start) & (r < seg_q_start + seg_q_len)
-    seg = tl.max(tl.where(take, offs_s, -1), 0)
-    owned = seg >= 0
-    seg = tl.maximum(seg, 0)
+    if BY_SEGMENT:
+        rows = (seg_q_len == 1).to(tl.int32)
+        # More decode rows than programs fill the GPU by themselves, so each
+        # row's one base split takes proportionally more keys.
+        base_keys = BASE_KEYS * tl.maximum(tl.sum(rows, 0) // PROGRAMS, 1)
+    else:
+        rows = seg_q_len
+        base_keys = BASE_KEYS
+    if BY_SEGMENT:
+        seg = r
+        owned = tl.load(Info_ptr + seg * 4 + 1) == 1
+    else:
+        seg_q_start = tl.load(Info_ptr + offs_s * 4, mask=s_valid, other=0)
+        take = (r >= seg_q_start) & (r < seg_q_start + seg_q_len)
+        seg = tl.max(tl.where(take, offs_s, -1), 0)
+        owned = seg >= 0
+        seg = tl.maximum(seg, 0)
     q_start = tl.load(Info_ptr + seg * 4)
     q_len = tl.load(Info_ptr + seg * 4 + 1)
     col = tl.load(Info_ptr + seg * 4 + 2)
     kv_end = tl.load(Info_ptr + seg * 4 + 3)
-    row = r - q_start
+    if BY_SEGMENT:
+        row = 0
+    else:
+        row = r - q_start
     over = owned & (
         _span_blocks(q_len, kv_end, WINDOW, RING, BLOCK_N) * BLOCK_N > base_keys
     )
     if (BASE_SPLITS > 1) & (split == 0) & (h_kv == 0) & (over == 0):
         entry = Rows_ptr + 1 + 3 * r
-        tl.store(entry, r)
+        if BY_SEGMENT:
+            tl.store(entry, tl.where(owned, q_start, -1))
+        else:
+            tl.store(entry, r)
         tl.store(entry + 2, 0)
-    # A long row's base splits, if several, leave empty partials for the
-    # reduce.
-    if (over == 0) | (BASE_SPLITS > 1):
+    # A segment of several rows is the generic kernel's. A long row's base
+    # splits, if several, leave empty partials for the reduce.
+    if (owned | (not BY_SEGMENT)) & ((over == 0) | (BASE_SPLITS > 1)):
         _decode_row(
             Q_ptr,
             K_ptr,
@@ -516,6 +630,8 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
             if (split == 0) & (h_kv == 0) & ((BASE_SPLITS > 1) | (n_splits > 1)):
                 if BASE_SPLITS == 1:
                     entry = Rows_ptr + 1 + 3 * (first_row + row)
+                elif BY_SEGMENT:
+                    entry = Rows_ptr + 1 + 3 * seg
                 else:
                     entry = Rows_ptr + 1 + 3 * (q_start + row)
                 tl.store(entry, q_start + row)
@@ -751,16 +867,29 @@ def sdpa_varlen(  # noqa: C901
     if symmetric_window and (is_causal or context_window):
         raise ValueError("symmetric_window requires non-causal per-query attention")
     num_segments = seq_info.shape[0]
+    if num_segments == 0 or (isinstance(T, int) and T == 0):
+        return torch.zeros_like(query)
     groups = Hq // Hkv
     available = rows if rows_available < 0 else min(rows_available, rows)
     block_s = triton.next_power_of_2(num_segments)
     # Branching on a symbolic T would guard (and AOTI then pin) the exported
     # range, so a dynamic step takes the generic path, valid for any T.
-    if not (isinstance(T, int) and T <= _DECODE_MAX_QUERY):
+    by_segment = not (isinstance(T, int) and T <= _DECODE_MAX_QUERY)
+    if by_segment:
+        # Two launches read the query. Inductor copies an input it has not
+        # materialized once per launch, so pin it to one buffer.
+        query = query.as_strided(query.shape, query.stride(), query.storage_offset())
         # Uncovered rows stay zero.
         out = torch.zeros_like(query)
-        num_qb = (T * groups + 63) // 64
-        wrap_triton(_sdpa_varlen_kernel)[(num_segments * num_qb, Hkv)](
+        # 64-row tiles and 4 warps, from sweeps at H_q 32, H_kv 2, D 128. Each
+        # active segment of two or more rows adds at most one partial tile.
+        block_m = 64
+        wrap_triton(_sdpa_varlen_kernel)[
+            (
+                triton.cdiv(T * groups, block_m) + torch.sym_min(num_segments, T // 2),
+                Hkv,
+            )
+        ](
             query,
             key,
             value,
@@ -778,29 +907,32 @@ def sdpa_varlen(  # noqa: C901
             out.stride(2),
             scale,
             available,
-            num_qb,
+            NUM_SEGMENTS=num_segments,
+            BLOCK_S=block_s,
             IS_CAUSAL=is_causal,
             CONTEXT_WINDOW=context_window,
             SYMMETRIC_WINDOW=symmetric_window,
             WINDOW=window,
             RING=ring,
-            BLOCK_M=64,
+            BLOCK_M=block_m,
             BLOCK_N=64,
             HEAD_DIM=D,
             NUM_GROUPS=groups,
             num_warps=4,
             num_stages=2,
         )
-        return out
-    # Every token is a decode row; the decode kernel zeroes uncovered ones.
-    out = torch.empty_like(query)
+        # The decode kernel then takes the single-row segments (decodes
+        # batched with a prompt).
+    else:
+        # Every token is a decode row; the decode kernel zeroes uncovered ones.
+        out = torch.empty_like(query)
     # Each decode row takes the base share of the splits that fill two waves
     # of `programs` per KV head, each over at most _DECODE_BASE_KEYS keys: all
     # a uniform step needs. A longer row is split on the device by its length
     # (a long context beside short ones), into at most about `programs` items
     # whose partials fill at most two waves.
     programs = triton.cdiv(_DECODE_WAVES * _sm_count(query.device), Hkv)
-    num_rows = T
+    num_rows = num_segments if by_segment else T
     # A windowed row sees its window plus, at most, a draft block.
     keys = min(rows, window + _DECODE_MAX_QUERY) if window else rows
     base = max(
@@ -843,6 +975,7 @@ def sdpa_varlen(  # noqa: C901
         available,
         NUM_SEGMENTS=num_segments,
         BLOCK_S=block_s,
+        BY_SEGMENT=by_segment,
         NUM_ROWS=num_rows,
         BASE_SPLITS=base,
         BASE_KEYS=base * _DECODE_BASE_KEYS,
