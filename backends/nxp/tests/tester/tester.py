@@ -449,7 +449,7 @@ class NeutronSerialize(Serialize):
             raise RuntimeError(
                 "nxp_executor_runner not found. "
                 "Either set NXP_RUNNER_PATH to the compiled binary path, "
-                "or build it at examples/nxp/executor_runner/build/nxp_executor_runner-<target>."
+                "or build it at examples/nxp/executor_runner/build/nxp_executor_runner_<target>."
             )
 
         with tempfile.TemporaryDirectory() as tmp_dir:

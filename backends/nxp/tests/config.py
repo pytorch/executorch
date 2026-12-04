@@ -54,7 +54,7 @@ if not NEUTRON_TEST_PATH:
         / "nxp"
         / "executor_runner"
         / "build"
-        / f"nxp_executor_runner-{NEUTRON_TARGET}"
+        / f"nxp_executor_runner_{NEUTRON_TARGET}"
     )
 assert os.path.exists(
     NEUTRON_TEST_PATH
