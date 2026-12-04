@@ -24,6 +24,7 @@ from executorch.backends.mlx.custom_kernel_ops.packed_int4_linear import (
     packed_8da4w_linear,
     packed_int4_linear,
 )
+from executorch.backends.mlx.serialization.mlx_graph_schema import MetalKernelNode
 from executorch.backends.mlx.test.test_utils import (
     compare_outputs,
     find_op_test_runner,
@@ -288,21 +289,43 @@ class PrefillMatrixTest(OpTestCase):
     rtol = 0.008  # One BF16 ULP for accumulation order.
     atol = 2e-5
 
-    def __init__(self, rows, channels=64, groups=3, *, disable_nax=False):
+    def __init__(self, rows, channels=64, groups=3, *, force_fallback=False):
         self.batch_shape = (rows,) if isinstance(rows, int) else rows
         self.rows = math.prod(self.batch_shape)
-        self.disable_nax = disable_nax
+        self.force_fallback = force_fallback
         self.groups = groups
         self.k = 256 * groups
         self.channels = channels
         shape = "x".join(map(str, self.batch_shape))
         self.name = f"packed_int4_linear_prefill_matrix_m{shape}_n{channels}"
-        if disable_nax:
+        if force_fallback:
             self.name += "_no_nax"
         self.expected_node_counts = {
             "MetalKernelNode": 4 if self.rows >= 16 and channels % 64 == 0 else 2,
             "IfNode": 0,
         }
+
+    def generate_test_files(self, verbose=False):
+        if not self.force_fallback:
+            return super().generate_test_files(verbose=verbose)
+
+        def fallback_kernel(**kwargs):
+            node = MetalKernelNode(**kwargs)
+            # Only the reserved name is rebound at load. Give the fixture its
+            # own Boolean argument to preserve the serialized false on M5.
+            arg = "ET_MLX_DEVICE_HAS_NAX"
+            if arg in node.template_arg_names:
+                node.template_arg_names[node.template_arg_names.index(arg)] = (
+                    "TEST_HAS_NAX"
+                )
+                node.header = f"#define {arg} TEST_HAS_NAX\n" + node.header
+            return node
+
+        with patch(
+            "executorch.backends.mlx.custom_kernel_ops.packed_int4_linear.MetalKernelNode",
+            fallback_kernel,
+        ):
+            return super().generate_test_files(verbose=verbose)
 
     @classmethod
     def get_test_configs(cls):
@@ -317,13 +340,13 @@ class PrefillMatrixTest(OpTestCase):
             cls(1, 192, 10),
             cls(8, 192, 10),
             cls(65, 192, 10),
-            cls(65, 192, 10, disable_nax=True),
+            cls(65, 192, 10, force_fallback=True),
             cls((2, 65), 192, 10),
             NonfinitePrefillTest(65, 192, 10),
-            cls(16, disable_nax=True),
-            cls((2, 65), 192, 10, disable_nax=True),
-            NonfinitePrefillTest(65, 192, 10, disable_nax=True),
-            DynamicPrefillMatrixTest(16, disable_nax=True),
+            cls(16, force_fallback=True),
+            cls((2, 65), 192, 10, force_fallback=True),
+            NonfinitePrefillTest(65, 192, 10, force_fallback=True),
+            DynamicPrefillMatrixTest(16, force_fallback=True),
             ScaledDispatchTest(),
             ScaledWeightRangeTest(),
             ScaledWeightRangeTest(large_weights=True),
@@ -379,7 +402,7 @@ class PrefillMatrixTest(OpTestCase):
         # Select the golden on the device running the PTE, including when
         # generation and comparison run in different processes or on different Macs.
         use_affine = (
-            not self.disable_nax
+            not self.force_fallback
             and self.rows >= 16
             and self.channels % 64 == 0
             and subprocess.check_output(
@@ -447,7 +470,7 @@ class ScaledDispatchTest(PrefillMatrixTest):
     """Make the scaled GEMM observable even when the BF16 fallback agrees exactly."""
 
     def __init__(self):
-        super().__init__(16, 64, 1, disable_nax=True)
+        super().__init__(16, 64, 1, force_fallback=True)
         self.name += "_scaled_dispatch"
         self.expected_node_counts = None  # Verify the dispatch through its output.
 
@@ -492,7 +515,7 @@ class ScaledWeightRangeTest(PrefillMatrixTest):
     """Shift tiny or large BF16 weights into the normal FP16 range."""
 
     def __init__(self, *, large_weights=False):
-        super().__init__(65, disable_nax=True)
+        super().__init__(65, force_fallback=True)
         self.large_weights = large_weights
         self.name += "_large_weights" if large_weights else "_tiny_weights"
 
@@ -526,7 +549,7 @@ class UnrepresentableWeightRangeTest(PrefillMatrixTest):
     """A wide exponent range keeps the packed BF16 dot."""
 
     def __init__(self):
-        super().__init__(65, disable_nax=True)
+        super().__init__(65, force_fallback=True)
         self.name += "_wide_weight_range"
         self.expected_node_counts = {"MetalKernelNode": 2}
 
@@ -539,8 +562,8 @@ class UnrepresentableWeightRangeTest(PrefillMatrixTest):
 
 
 class NonfinitePrefillTest(PrefillMatrixTest):
-    def __init__(self, rows, channels, groups, *, disable_nax=False):
-        super().__init__(rows, channels, groups, disable_nax=disable_nax)
+    def __init__(self, rows, channels, groups, *, force_fallback=False):
+        super().__init__(rows, channels, groups, force_fallback=force_fallback)
         self.name += "_nonfinite"
 
     def create_model(self):
@@ -567,8 +590,8 @@ class NonfinitePrefillTest(PrefillMatrixTest):
 
 
 class DynamicPrefillMatrixTest(PrefillMatrixTest):
-    def __init__(self, rows, *, disable_nax=False):
-        super().__init__(rows, disable_nax=disable_nax)
+    def __init__(self, rows, *, force_fallback=False):
+        super().__init__(rows, force_fallback=force_fallback)
         self.expected_node_counts = {"MetalKernelNode": 7}
         self.name += "_dynamic"
 

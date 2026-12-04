@@ -14,14 +14,12 @@ reconstructed weight before multiplication.
 packed_int4_linear consumes post-QDQ activations. packed_8da4w_linear takes
 raw BF16 activations and quantizes each token to signed INT8 with an FP16-rounded
 scale. The BF16 path rounds the reconstructed activations and weights before the
-dot. GPUs with Metal tensor operations and no enabled NAX use scaled FP16
-operands for eligible prefill, with up to 512 MiB of temporary weight storage.
+dot. On GPUs without NAX, Metal tensor operations enable scaled FP16 prefill
+with up to 512 MiB of temporary weight storage.
 On NAX GPUs, at least 16 rows and constant group-256 weights with N divisible
 by 64 and N*K < 2**31 select an INT8 × INT4 affine GEMM. It fits one gain per
 token and applies weight scales and offsets after the integer dots. Consequently
-changing the device or the number of rows in a batch can change logits. Set the
-MLX load option enable_nax to false to preserve BF16 operand rounding at every
-row count.
+changing the device or the number of rows in a batch can change logits.
 """
 
 import math

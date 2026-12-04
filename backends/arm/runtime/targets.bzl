@@ -178,6 +178,7 @@ def define_common_targets():
             "VGFExecutionStats.cpp",
             "VGFNeuralStatistics.cpp",
             "VGFSetup.cpp",
+            "VGFValidation.cpp",
             "VGFZeroCopy.cpp",
             # Volk must be compiled directly into this target so its global
             # function-pointer variables live in the same linkage unit.
@@ -194,6 +195,7 @@ def define_common_targets():
             "VGFNeuralStatistics.h",
             "VGFSetup.h",
             "VGFShapeUtils.h",
+            "VGFValidation.h",
             "VGFVulkanFeatures.h",
             "VGFZeroCopy.h",
             "VGFSharedDevice.h",
