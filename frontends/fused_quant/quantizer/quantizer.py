@@ -14,8 +14,12 @@ from executorch.backends.transforms.fused_quant.fuse_aten import (
     arg_names,
     fuse_aten,
     output_node,
+    verify_canonical_affine_qdq,
 )
-from executorch.backends.transforms.fused_quant.graph_utils import is_dequantize_node
+from executorch.backends.transforms.fused_quant.graph_utils import (
+    is_dequantize_node,
+    is_quantize_node,
+)
 from executorch.backends.transforms.permute_pass_utils import get_arg
 from torch import fx
 from torch._ops import OpOverload
@@ -130,7 +134,8 @@ class OpQuantizer(QuantizerBase):
     def matches(self, node: fx.Node) -> bool:
         """Whether this quantizer handles node, the shared gate for annotate and fuse.
 
-        Requires node to pass node_filter and every quantized edge to be a float tensor.
+        Requires node to pass node_filter, every quantized edge to be a float tensor,
+        and every other tensor input to be absent or a float tensor.
         """
         if self.node_filter is not None and not self.node_filter(node):
             return False
@@ -150,6 +155,12 @@ class OpQuantizer(QuantizerBase):
             arg = get_arg(node, name)
             if not isinstance(arg, fx.Node) or not is_float_tensor(arg):
                 return False
+        for name in self.other_names_for(node):
+            arg = get_arg(node, name)
+            if arg is not None and (
+                not isinstance(arg, fx.Node) or not is_float_tensor(arg)
+            ):
+                return False
         if self.config_for(node).output_activation is not None:
             for output_index in self.output_indices:
                 out = output_node(node, output_index)
@@ -165,7 +176,12 @@ class OpQuantizer(QuantizerBase):
         return model
 
     def annotate_node(self, node: fx.Node) -> None:
-        """Annotate node. Subclasses may override this for custom annotation."""
+        """Annotate node. Subclasses may override this for custom annotation.
+
+        A node that already reads a dequantize or feeds a quantize, e.g. one
+        exported from quantization-aware training, is claimed for fusion even when
+        none of its edges is observed, so fusion absorbs the model's own q/dq.
+        """
         config = self.config_for(node)
         for name in self.activation_names_for(node):
             annotate_input_qspec_map(
@@ -181,6 +197,24 @@ class OpQuantizer(QuantizerBase):
                 out = output_node(node, output_index)
                 if out is not None:
                     annotate_output_qspec(out, config.output_activation)
+        outputs = (output_node(node, index) for index in self.output_indices)
+        if any(
+            isinstance(arg := get_arg(node, name), fx.Node) and is_dequantize_node(arg)
+            for name in (
+                *self.activation_names_for(node),
+                *self.weight_names,
+                *self.other_names_for(node),
+            )
+        ) or any(
+            is_quantize_node(user)
+            for out in outputs
+            if out is not None
+            for user in out.users
+        ):
+            node.meta.setdefault(
+                Q_ANNOTATION_KEY, QuantizationAnnotation(_annotated=True)
+            )
+            node.meta.setdefault("custom", {})[QUANTIZED_KEY] = True
 
     def fuse(self, exported_program: ExportedProgram) -> bool:
         """Fold each owned node annotated with a live qspec into fused_op.
@@ -207,7 +241,7 @@ class OpQuantizer(QuantizerBase):
             self.fused_op_for(node),
             self.activation_names_for(node),
             self.weight_names,
-            self.other_names,
+            self.other_names_for(node),
             self.output_indices,
         )
 
@@ -218,6 +252,10 @@ class OpQuantizer(QuantizerBase):
     def activation_names_for(self, node: fx.Node) -> tuple[str, ...]:
         """The activation inputs of node. Subclasses may vary them per node."""
         return self.activation_names
+
+    def other_names_for(self, node: fx.Node) -> tuple[str, ...]:
+        """The unquantized tensor inputs of node."""
+        return self.other_names
 
     def fused_op_for(self, node: fx.Node) -> OpOverload:
         """The fused op node lowers into. Subclasses may vary it per node."""
@@ -267,7 +305,7 @@ class MaxPoolQuantizer(OpQuantizer):
         """Annotate as usual, then re-point output 0 to share input 0's observer."""
         super().annotate_node(node)
         out = output_node(node)
-        if out is not None:
+        if out is not None and self.config_for(node).output_activation is not None:
             annotate_output_qspec(
                 out,
                 SharedQuantizationSpec((cast(fx.Node, node.args[0]), node)),
@@ -299,9 +337,13 @@ class FusedQuantQuantizer(ComposableQuantizer, QuantizerBase):
         """Fuse via every child quantizer; return whether anything fused.
 
         ``exported_program`` is the program exported from the output of
-        ``convert_pt2e``.
+        ``convert_pt2e``. Its affine q/dq must be canonical (see
+        ``verify_canonical_affine_qdq``); that is checked before anything fuses.
+        Each claimed node then gets a private copy of every shared dequantize it
+        reads, since fusion only absorbs a dequantize with a single user.
         """
-        modified = False
+        verify_canonical_affine_qdq(exported_program)
+        modified = _duplicate_shared_dequantize(exported_program.graph)
         for q in self.child_quantizers:
             modified |= q.fuse(exported_program)
         if modified:
@@ -339,7 +381,14 @@ class BinaryQuantizer(OpQuantizer):
         self.scalar_fused_op = scalar_fused_op
 
     def activation_names_for(self, node: fx.Node) -> tuple[str, ...]:
-        return ("input",) if arg1_is_scalar(node) else self.activation_names
+        if arg1_is_scalar(node):
+            return tuple(name for name in self.activation_names if name != "other")
+        return self.activation_names
+
+    def other_names_for(self, node: fx.Node) -> tuple[str, ...]:
+        if arg1_is_scalar(node):
+            return tuple(name for name in self.other_names if name != "other")
+        return self.other_names
 
     def fused_op_for(self, node: fx.Node) -> OpOverload:
         return self.scalar_fused_op if arg1_is_scalar(node) else self.fused_op
@@ -511,3 +560,25 @@ def arg1_is_scalar(node: fx.Node) -> bool:
     """A node_filter for the .Scalar binary variants: True when the second
     operand is a Python scalar (e.g. x + eps) rather than a tensor."""
     return not isinstance(node.args[1], fx.Node)
+
+
+def _duplicate_shared_dequantize(graph: fx.Graph) -> bool:
+    """Give every claimed node a private copy of each shared dequantize it reads.
+
+    ``DuplicateDQPass`` in ``convert_pt2e`` skips affine dequantize and users whose
+    annotation observes nothing.
+    """
+    modified = False
+    for node in list(graph.nodes):
+        if node.op != "call_function" or not node.meta.get("custom", {}).get(
+            QUANTIZED_KEY
+        ):
+            continue
+        for dq in node.all_input_nodes:
+            if not is_dequantize_node(dq) or len(dq.users) <= 1:
+                continue
+            with graph.inserting_after(dq):
+                dq_copy = graph.node_copy(dq)
+            node.replace_input_with(dq, dq_copy)
+            modified = True
+    return modified

@@ -18,7 +18,7 @@ from executorch.backends.transforms.fused_quant.graph_utils import (
     is_quantize_node,
 )
 from executorch.backends.transforms.permute_pass_utils import get_arg
-from executorch.backends.transforms.utils import add_constant
+from executorch.backends.transforms.utils import add_constant, is_param_node
 from torch import fx
 from torch._ops import OpOverload
 from torch.export import ExportedProgram
@@ -50,11 +50,9 @@ def _create_qparams_from_node(
     quant_max = get_arg(node, "quant_max")
 
     if is_affine_quant_node(node):
-        # Affine nodes already carry a full-rank scale/zero_point whose shape
-        # encodes the block layout (block_size[i] = tensor.shape[i] //
-        # scale.shape[i]) -- exactly QuantParamsStruct's convention -- so the
-        # existing scale/zero_point nodes pass straight through, with no axis and
-        # no reshape (this covers per-tensor/channel/group/blockwise uniformly).
+        # verify_canonical_affine_qdq guarantees a full-rank scale/zero_point
+        # whose shape encodes the block layout -- exactly QuantParamsStruct's
+        # convention -- and explicit bounds, so they pass straight through.
         scale_node = get_arg(node, "scale", fx.Node)
         zp_node = get_arg(node, "zero_point", fx.Node)
         # pyrefly: ignore [bad-return]
@@ -288,6 +286,63 @@ def _fused_meta(
     return meta
 
 
+def verify_canonical_affine_qdq(exported_program: ExportedProgram) -> None:
+    """Raise unless every torchao affine quantize/dequantize is in the form fusion
+    reads: explicit quant_min/quant_max, a zero point, and full-rank scale/zero
+    point whose shape encodes the block layout
+    (block_size[i] = input.shape[i] // scale.shape[i]).
+
+    torchao also accepts omitted bounds, an absent zero point and flat qparams;
+    such a model must be canonicalized before fusion.
+    """
+    bad = []
+    for node in exported_program.graph.nodes:
+        if not is_affine_quant_node(node):
+            continue
+        input_shape = get_arg(node, "input", fx.Node).meta["val"].shape
+        block_size = get_arg(node, "block_size", list)
+        layout = [dim // block for dim, block in zip(input_shape, block_size)]
+        zero_point = get_arg(node, "zero_point")
+        if (
+            get_arg(node, "quant_min") is None
+            or get_arg(node, "quant_max") is None
+            or not isinstance(zero_point, fx.Node)
+            or any(
+                list(qparam.meta["val"].shape) != layout
+                for qparam in (get_arg(node, "scale", fx.Node), zero_point)
+            )
+        ):
+            bad.append(f"{node.name} (expected scale/zero_point shape {layout})")
+    if bad:
+        raise ValueError(
+            "affine q/dq is not canonical; it needs explicit quant_min/quant_max "
+            "and a zero_point and scale in the block layout: " + ", ".join(bad)
+        )
+
+
+def absorbable_dequantize(arg: fx.Node) -> Optional[fx.Node]:
+    """arg, an op input, if fusion can fold it into the op as a dequantize."""
+    if is_dequantize_node(arg) and len(arg.users) == 1:
+        return arg
+    return None
+
+
+def absorbable_quantize(
+    exported_program: ExportedProgram, accessor: fx.Node
+) -> Optional[fx.Node]:
+    """The quantize that fusion can fold into the op output read by accessor, if
+    any: the accessor's only user, with constant qparams."""
+    if len(accessor.users) != 1:
+        return None
+    quant = next(iter(accessor.users))
+    if is_quantize_node(quant) and all(
+        n is accessor or is_param_node(exported_program, n)
+        for n in quant.all_input_nodes
+    ):
+        return quant
+    return None
+
+
 def fuse_aten(
     exported_program: ExportedProgram,
     node: fx.Node,
@@ -317,17 +372,19 @@ def fuse_aten(
     dequant_inputs: dict[str, fx.Node] = {}
     for name in ordered_input_names:
         arg = get_arg(node, name)
-        if isinstance(arg, fx.Node) and is_dequantize_node(arg) and len(arg.users) == 1:
+        if isinstance(arg, fx.Node) and absorbable_dequantize(arg):
             dequant_inputs[name] = arg
 
     quant_outputs: dict[int, fx.Node] = {}
     for output_index in output_indices:
         accessor = output_node(node, output_index)
-        if accessor is None or len(accessor.users) != 1:
-            continue
-        candidate = next(iter(accessor.users.keys()))
-        if is_quantize_node(candidate) and len(candidate.all_input_nodes) == 1:
-            quant_outputs[output_index] = candidate
+        quant = (
+            absorbable_quantize(exported_program, accessor)
+            if accessor is not None
+            else None
+        )
+        if quant is not None:
+            quant_outputs[output_index] = quant
 
     if not dequant_inputs and not quant_outputs:
         raise ValueError(
