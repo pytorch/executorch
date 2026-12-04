@@ -374,7 +374,7 @@ def write_ptn(
                 )
         if metadata:
             pkg.writestr(
-                METADATA_ENTRY,
+                _zip_entry(METADATA_ENTRY),
                 json.dumps(metadata, indent=2, sort_keys=True, allow_nan=False),
             )
 

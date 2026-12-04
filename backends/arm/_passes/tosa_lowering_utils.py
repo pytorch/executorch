@@ -164,3 +164,28 @@ def rescale_tensor(
         input_unsigned=input_unsigned,
         output_unsigned=output_unsigned,
     )
+
+
+def get_zero_points(
+    node: Node, inputs: tuple[Node, Node]
+) -> tuple[int | float, int | float]:
+    from executorch.backends.arm._passes.fold_qdq_with_annotated_qparams_pass import (
+        get_input_qparams,
+    )
+    from executorch.backends.arm.constants import ARM_DYNAMIC_W8A8_LINEAR_META_KEY
+
+    dynamic = node.meta.get(ARM_DYNAMIC_W8A8_LINEAR_META_KEY, {})
+    result = []
+    for index, input_node in enumerate(inputs):
+        dtype = input_node.meta["val"].dtype
+        zero_point: int | list[int] = 0
+        if dtype in (torch.int8, torch.int16) and not dynamic.get(
+            "symmetric_zero_points", False
+        ):
+            zero_point = get_input_qparams(node)[index].zp
+        if isinstance(zero_point, list):
+            if not zero_point or any(value != zero_point[0] for value in zero_point):
+                raise TosaValueError("TOSA requires a uniform scalar zero point")
+            zero_point = zero_point[0]
+        result.append(zero_point)
+    return result[0], result[1]

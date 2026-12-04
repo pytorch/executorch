@@ -63,6 +63,64 @@ void GraphBuilder::lower_constant_pad(const Node& node) {
   set_single_output(node, TensorRef{result, std::move(sizes)});
 }
 
+void GraphBuilder::lower_reflection_pad(const Node& node, size_t spatial_dims) {
+  const ValueId id = tensor_arg_id(node, "self", 0);
+  const auto dtype = method_.graph.value(id).tensor_meta().dtype;
+  if (dtype != ScalarType::Float && dtype != ScalarType::Half &&
+      dtype != ScalarType::BFloat16) {
+    throw std::runtime_error(
+        "ggml: reflection padding requires floating-point input");
+  }
+  TensorRef input = view(id);
+  auto& sizes = input.sizes;
+  const size_t rank = sizes.size();
+  if ((rank != spatial_dims + 1 && rank != spatial_dims + 2) ||
+      sizes[rank - spatial_dims - 1] <= 0) {
+    throw std::runtime_error(
+        "ggml: reflection padding requires channel and spatial dimensions, with an optional batch");
+  }
+  const auto pad = int_list(require_arg(node, "padding", 1).arg);
+  if (pad.size() != 2 * spatial_dims) {
+    throw std::runtime_error(
+        "ggml: reflection padding requires two amounts per spatial dimension");
+  }
+
+  ggml_context* ctx = instance_.context.get();
+  ggml_tensor* result = half_as_f32(input.tensor);
+  require_f32(node, result);
+  for (size_t axis = 0; axis < spatial_dims; ++axis) {
+    auto& extent = sizes[rank - 1 - axis];
+    const int64_t left = pad[2 * axis];
+    const int64_t right = pad[2 * axis + 1];
+    // GGML's CPU kernel copies each input row with an int-sized count.
+    if (extent > std::numeric_limits<int>::max() || left < 0 ||
+        left >= extent || right < 0 || right >= extent) {
+      throw std::runtime_error(
+          "ggml: reflection padding requires an int-sized dimension and "
+          "nonnegative amounts smaller than that dimension");
+    }
+    if (left == 0 && right == 0) {
+      continue;
+    }
+    std::array<int, 4> axes{0, 1, 2, 3};
+    std::swap(axes[0], axes[axis]);
+    const auto swap_with_width = [&](ggml_tensor* t) {
+      return axis == 0
+          ? t
+          : ggml_permute(ctx, t, axes[0], axes[1], axes[2], axes[3]);
+    };
+    result = ggml_pad_reflect_1d(
+        ctx,
+        contiguous(swap_with_width(result)),
+        static_cast<int>(left),
+        static_cast<int>(right));
+    result = swap_with_width(result);
+    extent += left + right;
+  }
+  result = result == input.tensor ? materialize(result) : contiguous(result);
+  set_single_output(node, TensorRef{result, std::move(sizes)});
+}
+
 void GraphBuilder::lower_reshape(const Node& node) {
   TensorRef input = tensor_arg(node, "self", 0);
   if (op_key(node.target) == "aten.view_copy.default") {
@@ -208,6 +266,47 @@ std::optional<size_t> ggml_axis(const std::vector<int64_t>& sizes, size_t dim) {
   return sizes.size() - 1 - dim;
 }
 
+// A contiguous tensor seen as [inner, mid, outer] around ggml dim `gdim`.
+struct Split {
+  int64_t inner = 1;
+  int64_t mid = 1;
+  int64_t outer = 1;
+};
+
+Split split_at(const ggml_tensor* tensor, size_t gdim) {
+  Split split;
+  for (size_t i = 0; i < gdim; ++i) {
+    split.inner *= tensor->ne[i];
+  }
+  split.mid = tensor->ne[gdim];
+  for (size_t i = gdim + 1; i < GGML_MAX_DIMS; ++i) {
+    split.outer *= tensor->ne[i];
+  }
+  return split;
+}
+
+// ggml_concat of `a` and `b` along ggml dim `gdim`. ggml-cuda concatenates
+// contiguous operands with one kernel per ne[3] slice, so contiguous operands
+// with several are concatenated as [inner, mid, outer] around `gdim` instead.
+ggml_tensor*
+concat(ggml_context* ctx, ggml_tensor* a, ggml_tensor* b, size_t gdim) {
+  if (gdim == 3 || a->ne[3] == 1 || !ggml_is_contiguous(a) ||
+      !ggml_is_contiguous(b)) {
+    return ggml_concat(ctx, a, b, static_cast<int>(gdim));
+  }
+  const Split left = split_at(a, gdim);
+  const Split right = split_at(b, gdim);
+  ggml_tensor* out = ggml_concat(
+      ctx,
+      ggml_reshape_3d(ctx, a, left.inner, left.mid, left.outer),
+      ggml_reshape_3d(ctx, b, right.inner, right.mid, right.outer),
+      1);
+  std::array<int64_t, GGML_MAX_DIMS> ne{};
+  std::copy(std::begin(a->ne), std::end(a->ne), ne.begin());
+  ne[gdim] += b->ne[gdim];
+  return ggml_reshape_4d(ctx, out, ne[0], ne[1], ne[2], ne[3]);
+}
+
 } // namespace
 
 void GraphBuilder::lower_slice(const Node& node, bool copy) {
@@ -234,7 +333,8 @@ void GraphBuilder::lower_slice(const Node& node, bool copy) {
       sizes,
       gdim ? static_cast<size_t>(start) * input.tensor->nb[*gdim] : 0);
   if (copy) {
-    result = materialize(result);
+    set_single_view(node, TensorRef{result, std::move(sizes)});
+    return;
   }
   set_single_output(node, TensorRef{result, std::move(sizes)});
 }
@@ -371,7 +471,8 @@ void GraphBuilder::lower_cat(const Node& node) {
   if (ids.empty()) {
     throw std::runtime_error("ggml: cat tensor list is empty");
   }
-  TensorRef result = tensor(ids.front());
+  // ggml_concat reads its operands at any strides.
+  TensorRef result = ids.size() > 1 ? view(ids.front()) : tensor(ids.front());
   const int64_t dim =
       normalize_dim(int_arg(node, "dim", 1, 0, true), result.sizes.size());
   const std::optional<size_t> gdim =
@@ -394,7 +495,7 @@ void GraphBuilder::lower_cat(const Node& node) {
     return t->type == type ? t : ggml_cast(ctx, t, type);
   };
   for (size_t i = 1; i < ids.size(); ++i) {
-    TensorRef next = tensor(ids[i]);
+    TensorRef next = view(ids[i]);
     bool compatible = next.sizes.size() == result.sizes.size();
     for (size_t d = 0; compatible && d < next.sizes.size(); ++d) {
       compatible =
@@ -408,11 +509,8 @@ void GraphBuilder::lower_cat(const Node& node) {
       result.tensor = to_output_type(result.tensor);
       next.tensor = to_output_type(next.tensor);
     }
-    result.tensor = ggml_concat(
-        instance_.context.get(),
-        result.tensor,
-        next.tensor,
-        static_cast<int>(*gdim));
+    result.tensor =
+        concat(instance_.context.get(), result.tensor, next.tensor, *gdim);
     result.sizes[static_cast<size_t>(dim)] +=
         next.sizes.at(static_cast<size_t>(dim));
   }
@@ -499,6 +597,27 @@ ggml_tensor* GraphBuilder::last_dim_gather(
       ggml_reshape_2d(ctx, indices, indices->ne[0], rows));
 }
 
+// The ggml_soft_max rows [n, rows] of `id` when it is a softmax over its last
+// dim, else nullptr.
+ggml_tensor* GraphBuilder::softmax_rows(ValueId id) const {
+  const NodeId producer = method_.graph.value(id).producer_id;
+  if (!valid(producer)) {
+    return nullptr;
+  }
+  const Node& softmax = method_.graph.node(producer);
+  const size_t rank = method_.graph.value(id).tensor_meta().sizes.size();
+  if (op_key(softmax.target) != "aten._softmax.default" || rank == 0 ||
+      normalize_dim(int_arg(softmax, "dim", 1, -1), rank) !=
+          static_cast<int64_t>(rank) - 1) {
+    return nullptr;
+  }
+  ggml_tensor* rows = view(id).tensor;
+  while (rows->op == GGML_OP_RESHAPE) {
+    rows = rows->src[0];
+  }
+  return rows->op == GGML_OP_SOFT_MAX ? rows : nullptr;
+}
+
 // Always sorted. Ties may come out in another order than PyTorch's.
 void GraphBuilder::lower_topk(const Node& node) {
   const TensorRef input = tensor_arg(node, "self", 0);
@@ -519,10 +638,37 @@ void GraphBuilder::lower_topk(const Node& node) {
   require_exact_integers(tensor_arg_id(node, "self", 0), "topk's self");
   ggml_context* ctx = instance_.context.get();
   const bool largest = bool_arg(node, "largest", 3, true);
-  ggml_tensor* values = contiguous(as_f32(input.tensor));
-  const int64_t n = values->ne[0];
   std::vector<int64_t> sizes = input.sizes;
   sizes.back() = k;
+  // A softmax row holds no NaN or only NaN, so its largest k need no NaN
+  // order: llama.cpp's routing graph, argsort, view and get_rows of the
+  // probabilities, entered at once so ggml-cuda runs it and the softmax as
+  // one kernel. That kernel ranks NaN as -FLT_MAX and returns it as such;
+  // exact_topk_for_testing takes the exact order instead.
+  // The values are a view, not a reshape: ggml-cuda reads past the graph's
+  // last node looking for the routing graph's reshape and sum after it.
+  if (ggml_tensor* probs = largest && !exact_topk_
+          ? softmax_rows(tensor_arg_id(node, "self", 0))
+          : nullptr) {
+    ggml_tensor* ids = ggml_argsort_top_k(ctx, probs, static_cast<int>(k));
+    ggml_tensor* picked = ggml_get_rows(
+        ctx, ggml_reshape_3d(ctx, probs, 1, probs->ne[0], probs->ne[1]), ids);
+    ggml_build_forward_expand(instance_.graph, picked);
+    ggml_tensor* values =
+        ggml_view_2d(ctx, picked, k, picked->ne[2], picked->nb[2], 0);
+    if (const ValueId id = node.outputs[0].value_id; valid(id)) {
+      set_as_output_type(
+          id,
+          TensorRef{
+              sizes.size() > 2 ? reshape(ctx, values, sizes) : values, sizes});
+    }
+    if (const ValueId id = node.outputs[1].value_id; valid(id)) {
+      set(id, TensorRef{reshape(ctx, ids, sizes), sizes});
+    }
+    return;
+  }
+  ggml_tensor* values = contiguous(as_f32(input.tensor));
+  const int64_t n = values->ne[0];
   if (!exact_topk_) {
     // llama.cpp's ggml_argsort_top_k: one argsort, its first k and their
     // values. ggml's argsort compares values as they are, so a row holding

@@ -49,9 +49,13 @@ from executorch.backends.webgpu.test.ops.test_cat import (
     CONFIGS as _CAT_CONFIGS,
 )
 from executorch.backends.webgpu.test.ops.test_compare import (
+    _det_input as _compare_scalar_input,
     compare_gen_a,
     compare_gen_b,
     CompareModule,
+    int_ramp as _compare_int_ramp,
+    SCALAR_OPS as _COMPARE_SCALAR_OPS,
+    ScalarCompareModule,
 )
 from executorch.backends.webgpu.test.ops.test_conv1d_dw import Conv1dDWModule
 from executorch.backends.webgpu.test.ops.test_conv1d_pw import (
@@ -209,6 +213,8 @@ from executorch.backends.webgpu.test.ops.test_unsqueeze import (
     UnsqueezeModule,
 )
 from executorch.backends.webgpu.test.ops.test_view_copy import (
+    BOOL_CONFIGS as _VIEW_BOOL_CONFIGS,
+    bool_input as _view_bool_input,
     CONFIGS as _VIEW_CONFIGS,
     ViewModule,
 )
@@ -383,6 +389,32 @@ def _minimum_suite() -> WebGPUTestSuite:
                 ),
             ),
         ],
+    )
+
+
+@register_op_test("compare_scalar")
+def _compare_scalar_suite() -> WebGPUTestSuite:
+    # aten.<op>.Scalar on fp32 and int32 inputs (int64 inputs, e.g. token ids,
+    # are downcast to int32 on device) -> byte-packed bool.
+    cases = []
+    for op in _COMPARE_SCALAR_OPS:
+        cases.append(
+            Case(
+                name=f"{op}_fp32",
+                construct={"op": op, "scalar": 0.0},
+                inputs=(InputSpec(shape=(3, 5), gen=_compare_scalar_input),),
+            )
+        )
+        for label, scalar in (("int", 3), ("token", 32), ("float", 2.5)):
+            cases.append(
+                Case(
+                    name=f"{op}_int32_{label}_scalar",
+                    construct={"op": op, "scalar": scalar},
+                    inputs=(InputSpec(shape=(2, 37), gen=_compare_int_ramp),),
+                )
+            )
+    return WebGPUTestSuite(
+        module_factory=ScalarCompareModule, cases=cases, golden_dtype="float32"
     )
 
 
@@ -1098,6 +1130,23 @@ def _grid_priors_suite() -> WebGPUTestSuite:
 @register_op_test("view_copy")
 def _view_copy_suite() -> WebGPUTestSuite:
     return _fn_config_suite(ViewModule, _VIEW_CONFIGS)
+
+
+@register_op_test("view_bool")
+def _view_bool_suite() -> WebGPUTestSuite:
+    # view / unsqueeze / squeeze / clone flat copies of byte-packed bool tensors.
+    return WebGPUTestSuite(
+        module_factory=lambda fn: ViewModule(fn),
+        cases=[
+            Case(
+                name=n,
+                construct={"fn": fn},
+                inputs=(InputSpec(shape=shape, gen=_view_bool_input),),
+            )
+            for n, (shape, fn) in _VIEW_BOOL_CONFIGS.items()
+        ],
+        golden_dtype="float32",
+    )
 
 
 def _to_copy_factory(variant: str) -> torch.nn.Module:

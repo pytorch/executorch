@@ -22,6 +22,7 @@
 //   P  ONE dyn_gelu graph reused above -> at -> above the old 1D dispatch cap
 //   Q  dyn_layer_norm(_rows)   R dyn_mean_keepdim   S dyn_elu_silu (reused)
 //   S2 dyn_erf_gelu (reused)   S3 dyn_mul_scalar (reused)
+//   S4 dyn_view_family (reused)
 // .pte + goldens from test/ops/dynamic_shape/test_dynamic_shape_export.py.
 //
 // Artifacts dir: $WEBGPU_DYNAMIC_SHAPE_DIR, else argv[1], else
@@ -1977,6 +1978,23 @@ TEST(DynamicShape, MulScalarReusedGraph) {
   ASSERT_EQ(m.load_forward(), Error::Ok) << "load dyn_mul_scalar.pte";
   for (int s : {128, 7, 1, 125, 7}) {
     check_s(m, "dyn_mul_scalar", s);
+  }
+}
+
+// S4: views with one and two dynamic dims, unsqueeze / squeeze / clone and a
+// bool view on ONE loaded graph. Each output's live shape must follow its op's
+// shape rule; a numel-only guess cannot split S * S.
+TEST(DynamicShape, ViewFamilyReusedGraph) {
+  Module m(g_dir + "/dyn_view_family.pte");
+  ASSERT_EQ(m.load_forward(), Error::Ok) << "load dyn_view_family.pte";
+  for (int s : {128, 7, 1, 125, 7}) {
+    check_outputs(
+        m,
+        "dyn_view_family",
+        s,
+        {1, 1, s, kHidden},
+        {{1, 1, s, s}, {1, s * s}, {s, s}},
+        1e-6f);
   }
 }
 
