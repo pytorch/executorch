@@ -128,10 +128,8 @@ from executorch.exir.dialects.edge._ops import EdgeOpOverload
 from executorch.exir.pass_manager import PassType
 from torch.fx.passes.dialect.common.cse_pass import CSEPass, get_CSE_banned_ops
 
-# fused_quant elementwise ops (add / mul in both their Tensor and Scalar
-# overloads, the unary activations, and constant padding, whose pad the pass
-# remaps) that RemovePermutesAroundElementwiseOps should treat as permutable,
-# so a permutation from ToChannelsLast propagates
+# fused_quant elementwise ops that RemovePermutesAroundElementwiseOps should treat
+# as permutable, so a permutation from ToChannelsLast propagates
 # through them and cancels at the boundary permutes -- running the whole region
 # in NHWC. See the pass for how the lifted scale / zero_point operands are
 # handled per qparam flavor.
