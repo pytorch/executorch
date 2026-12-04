@@ -8,6 +8,8 @@
 
 #include <executorch/backends/xnnpack/runtime/XNNExecutor.h>
 
+#include <c10/util/safe_numerics.h>
+
 namespace executorch {
 namespace backends {
 namespace xnnpack {
@@ -42,6 +44,135 @@ class InUseGuard {
   std::atomic<bool>& flag_;
   bool dismissed_ = false;
 };
+
+// Bytes XNNPACK reads or writes for one element of the given datatype,
+// as counted in the runtime's own datatype table (internal to XNNPACK
+// and not available from its public headers). Returns 0 for datatypes
+// with no whole-byte element size or no meaning as an external value.
+size_t xnn_datatype_element_size(xnn_datatype datatype) {
+  switch (datatype) {
+    case xnn_datatype_fp32:
+    case xnn_datatype_qint32:
+    case xnn_datatype_qcint32:
+    case xnn_datatype_int32:
+      return 4;
+    case xnn_datatype_fp16:
+    case xnn_datatype_bf16:
+      return 2;
+    case xnn_datatype_qint8:
+    case xnn_datatype_quint8:
+    case xnn_datatype_qcint8:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+// The ExecuTorch scalar type that stores one element of the given XNNPACK
+// datatype, or false when no such type exists (sub-byte, dynamically
+// quantized, and packed datatypes have no core tensor representation
+// and cannot be supplied as external values).
+bool xnn_datatype_to_scalar_type(
+    xnn_datatype datatype,
+    ScalarType* scalar_type) {
+  switch (datatype) {
+    case xnn_datatype_fp32:
+      *scalar_type = ScalarType::Float;
+      return true;
+    case xnn_datatype_fp16:
+      *scalar_type = ScalarType::Half;
+      return true;
+    case xnn_datatype_bf16:
+      *scalar_type = ScalarType::BFloat16;
+      return true;
+    case xnn_datatype_qint8:
+    case xnn_datatype_qcint8:
+      *scalar_type = ScalarType::QInt8;
+      return true;
+    case xnn_datatype_quint8:
+      *scalar_type = ScalarType::QUInt8;
+      return true;
+    case xnn_datatype_qint32:
+    case xnn_datatype_qcint32:
+      *scalar_type = ScalarType::QInt32;
+      return true;
+    case xnn_datatype_int32:
+      *scalar_type = ScalarType::Int;
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Checks that a live tensor agrees with the datatype the compiled graph
+// expects for an external value, and -- when check_bytes is true -- that
+// XNNPACK's byte count for the tensor's elements fits the tensor's
+// storage. The byte check is skipped for outputs before resize_outputs()
+// grows them to the shape XNNPACK computed, and run after the resize
+// instead. Returns Error::Ok when no datatype record exists (executors
+// built directly, without compileModel, have none to check against).
+Error check_external_tensor(
+    const std::vector<std::pair<uint32_t, xnn_datatype>>& datatypes,
+    bool datatypes_known,
+    const Tensor& tensor,
+    uint32_t ext_id,
+    bool is_output,
+    bool check_bytes) {
+  if (!datatypes_known) {
+    return Error::Ok;
+  }
+  const xnn_datatype* expected_datatype = nullptr;
+  for (const auto& entry : datatypes) {
+    if (entry.first == ext_id) {
+      expected_datatype = &entry.second;
+      break;
+    }
+  }
+  ET_CHECK_OR_RETURN_ERROR(
+      expected_datatype != nullptr,
+      InvalidArgument,
+      "No recorded datatype for XNNPACK external value %u",
+      ext_id);
+
+  ScalarType expected_scalar_type;
+  ET_CHECK_OR_RETURN_ERROR(
+      xnn_datatype_to_scalar_type(*expected_datatype, &expected_scalar_type),
+      InvalidArgument,
+      "XNNPACK external value %u has datatype %d with no core tensor type",
+      ext_id,
+      static_cast<int>(*expected_datatype));
+
+  // The one permitted mismatch: argmax-style outputs are produced by
+  // XNNPACK as int32 and widened to int64 by convert_outputs().
+  const bool int32_to_long_output = is_output &&
+      *expected_datatype == xnn_datatype_int32 &&
+      tensor.scalar_type() == ScalarType::Long;
+  ET_CHECK_OR_RETURN_ERROR(
+      int32_to_long_output || tensor.scalar_type() == expected_scalar_type,
+      InvalidArgument,
+      "XNNPACK external value %u expects %d but the tensor is %d",
+      ext_id,
+      static_cast<int>(expected_scalar_type),
+      static_cast<int>(tensor.scalar_type()));
+
+  if (check_bytes) {
+    const size_t element_size = xnn_datatype_element_size(*expected_datatype);
+    uint64_t expected_bytes = 0;
+    ET_CHECK_OR_RETURN_ERROR(
+        element_size > 0 &&
+            !c10::mul_overflows(
+                static_cast<uint64_t>(tensor.numel()),
+                static_cast<uint64_t>(element_size),
+                &expected_bytes) &&
+            expected_bytes <= tensor.nbytes(),
+        InvalidArgument,
+        "XNNPACK external value %u needs %llu bytes but the tensor holds %zu",
+        ext_id,
+        static_cast<unsigned long long>(expected_bytes),
+        tensor.nbytes());
+  }
+  return Error::Ok;
+}
 } // namespace
 
 /**
@@ -53,7 +184,8 @@ ET_NODISCARD Error XNNExecutor::initialize(
     xnn_runtime_t runtime,
     std::vector<uint32_t>&& input_ids,
     std::vector<uint32_t>&& output_ids,
-    std::vector<std::string>&& packed_data_names) {
+    std::vector<std::string>&& packed_data_names,
+    std::vector<std::pair<uint32_t, xnn_datatype>>&& external_datatypes) {
   runtime_ = std::unique_ptr<xnn_runtime, decltype(&xnn_delete_runtime)>(
       runtime, xnn_delete_runtime);
 
@@ -75,6 +207,8 @@ ET_NODISCARD Error XNNExecutor::initialize(
 
   externals_.resize(input_ids_.size() + output_ids_.size());
   packed_data_names_ = std::move(packed_data_names);
+  external_datatypes_known_ = !external_datatypes.empty();
+  external_datatypes_ = std::move(external_datatypes);
 
   return Error::Ok;
 }
@@ -132,7 +266,26 @@ ET_NODISCARD Error XNNExecutor::prepare_args(Span<EValue*> args) {
         static_cast<uint32_t>(args[ext_id]->tag));
 
     Tensor* tensor = &args[ext_id]->toTensor();
-    externals_[i].data = tensor->mutable_data_ptr<float>();
+    // The graph was compiled for one datatype per external value, but
+    // the live tensor's type is chosen by the program. Handing XNNPACK
+    // a pointer whose elements are smaller than the graph's type
+    // would let it read or write past the tensor's storage, so check
+    // before the pointer is published. Outputs are resized below to
+    // the shape XNNPACK computes, so their byte size is checked after
+    // the resize instead of here.
+    const bool is_output = i >= input_ids_.size();
+    ET_CHECK_OR_RETURN_ERROR(
+        check_external_tensor(
+            external_datatypes_,
+            external_datatypes_known_,
+            *tensor,
+            ext_id,
+            is_output,
+            /*check_bytes=*/!is_output) == Error::Ok,
+        InvalidArgument,
+        "Tensor for XNNPACK external value %u does not match the compiled graph",
+        ext_id);
+    externals_[i].data = tensor->mutable_data_ptr();
 
     executorch::aten::DimOrderType dim_order[kTensorDimensionLimit];
 
@@ -297,6 +450,22 @@ ET_NODISCARD Error XNNExecutor::resize_outputs(Span<EValue*> args) const {
       ET_LOG(Error, "Failed to resize output tensor for XNNExecutor");
       return err;
     }
+
+    // The resize is counted in the tensor's own elements, so it cannot
+    // tell whether XNNPACK's elements for this value are larger. Check
+    // the resized tensor's byte size against the compiled datatype
+    // before forward() hands its storage to XNNPACK.
+    ET_CHECK_OR_RETURN_ERROR(
+        check_external_tensor(
+            external_datatypes_,
+            external_datatypes_known_,
+            *out_tensor,
+            ext_id,
+            /*is_output=*/true,
+            /*check_bytes=*/true) == Error::Ok,
+        InvalidArgument,
+        "Resized tensor for XNNPACK external value %u does not match the compiled graph",
+        ext_id);
   }
 
   return Error::Ok;
