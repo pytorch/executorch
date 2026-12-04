@@ -91,6 +91,7 @@ def define_arm_tests():
 
     # Misc tests
     test_files += [
+        "misc/test_arm_runner_server.py",
         "misc/test_version_xfail.py",
         "misc/test_compile_spec.py",
         "misc/test_conv1d_activation_partitioning.py",
