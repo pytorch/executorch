@@ -2871,6 +2871,10 @@ class GgmlExecutable final : public EngineExecutable {
       prepare_cell_step(instance);
       return std::nullopt;
     }
+    if (slots.queries != slots.tokens) {
+      throw std::runtime_error(
+          "ggml: only a DFlash cell cache attends fewer queries than tokens");
+    }
     const int64_t start = offgraph_step_->positions.front();
     const auto plan_layer = [&](int layer) {
       const std::optional<SeqStepPlan> plan = kv_cache_.sequence->plan(
@@ -2956,12 +2960,22 @@ class GgmlExecutable final : public EngineExecutable {
       std::vector<uint8_t>& rows = instance.uploads[group.rows].bytes;
       rows.resize(step->cells.size() * sizeof(int32_t));
       std::memcpy(rows.data(), step->cells.data(), rows.size());
+      // A step attending fewer queries than it writes takes the mask rows of
+      // the queries its cache names.
+      const bool all_rows = slots.queries == slots.tokens;
+      if (!all_rows &&
+          static_cast<int64_t>(step->query_rows.size()) != slots.queries) {
+        throw std::logic_error(
+            "ggml: the cell step's queries do not fit the graph");
+      }
       std::vector<uint8_t>& mask = instance.uploads[group.mask].bytes;
       mask.resize(
-          static_cast<size_t>(slots.tokens * group.keys) * sizeof(ggml_fp16_t));
+          static_cast<size_t>(slots.queries * group.keys) *
+          sizeof(ggml_fp16_t));
       auto* bias = reinterpret_cast<ggml_fp16_t*>(mask.data());
-      for (int64_t i = 0; i < slots.tokens; ++i) {
-        const uint8_t* bits = step->mask_bits.data() + i * step->read_len;
+      for (int64_t i = 0; i < slots.queries; ++i) {
+        const int64_t row = all_rows ? i : step->query_rows[i];
+        const uint8_t* bits = step->mask_bits.data() + row * step->read_len;
         for (int64_t j = 0; j < group.keys; ++j) {
           bias[i * group.keys + j] =
               j < step->read_len && bits[j] != 0 ? attend : masked;
