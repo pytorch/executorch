@@ -1,4 +1,5 @@
 load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
+load("@fbcode_macros//build_defs:python_pytest.bzl", "python_pytest")
 load("@fbcode_macros//build_defs:python_unittest.bzl", "python_unittest")
 load("@fbcode_macros//build_defs:python_unittest_remote_gpu.bzl", "python_unittest_remote_gpu")
 load("@fbcode_macros//build_defs/lib:re_test_utils.bzl", "re_test_utils")
@@ -550,6 +551,135 @@ def define_common_targets(is_fbcode = False):
             platform = "gpu-remote-execution",
             subplatform = "A100",
         ),
+    )
+
+    runtime.python_library(
+        name = "q4_zpf16_test_utils",
+        srcs = [
+            "q4_zpf16_test_utils.py",
+        ],
+        visibility = [
+            "//executorch/...",
+        ],
+        deps = [
+            "//caffe2:torch",
+        ],
+    )
+
+    python_unittest_remote_gpu(
+        name = "test_int8_act_quant",
+        srcs = [
+            "test_int8_act_quant.py",
+        ],
+        visibility = [
+            "//executorch/...",
+        ],
+        deps = [
+            ":q4_zpf16_test_utils",
+            "//caffe2:torch",
+            "//executorch/backends/cuda:triton_kernels",
+            "//executorch/export:export_utils",
+            "fbsource//third-party/pypi/pytest:pytest",
+        ],
+        keep_gpu_sections = True,
+        remote_execution = re_test_utils.remote_execution(
+            platform = "gpu-remote-execution",
+            subplatform = "A100",
+        ),
+        test_rule = python_pytest,
+    )
+
+    python_unittest_remote_gpu(
+        name = "test_q4_zpf16_embedding",
+        srcs = [
+            "test_q4_zpf16_embedding.py",
+        ],
+        visibility = [
+            "//executorch/...",
+        ],
+        deps = [
+            ":q4_zpf16_test_utils",
+            "//caffe2:torch",
+            "//executorch/backends/cuda:triton_kernels",
+            "//executorch/extension/llm/export:int4",
+            "fbsource//third-party/pypi/pytest:pytest",
+        ],
+        keep_gpu_sections = True,
+        remote_execution = re_test_utils.remote_execution(
+            platform = "gpu-remote-execution",
+            subplatform = "A100",
+        ),
+        test_rule = python_pytest,
+    )
+
+    python_unittest_remote_gpu(
+        name = "test_q4_zpf16_a8_prefill_gemm",
+        srcs = [
+            "test_q4_zpf16_a8_prefill_gemm.py",
+        ],
+        visibility = [
+            "//executorch/...",
+        ],
+        deps = [
+            ":q4_zpf16_test_utils",
+            "//caffe2:torch",
+            "//executorch/backends/cuda:triton_kernels",
+            "//executorch/export:export_utils",
+            "fbsource//third-party/pypi/pytest:pytest",
+        ],
+        keep_gpu_sections = True,
+        remote_execution = re_test_utils.remote_execution(
+            platform = "gpu-remote-execution",
+            subplatform = "A100",
+        ),
+        test_rule = python_pytest,
+    )
+
+    python_unittest_remote_gpu(
+        name = "test_q4_zpf16_a8_small_m_gemm",
+        srcs = [
+            "test_q4_zpf16_a8_small_m_gemm.py",
+        ],
+        visibility = [
+            "//executorch/...",
+        ],
+        deps = [
+            ":q4_zpf16_test_utils",
+            "//caffe2:torch",
+            "//executorch/backends/cuda:autotune",
+            "//executorch/backends/cuda:quantize_op_dispatch",
+            "//executorch/backends/cuda:triton_kernels",
+            "fbsource//third-party/pypi/pytest:pytest",
+        ],
+        keep_gpu_sections = True,
+        remote_execution = re_test_utils.remote_execution(
+            platform = "gpu-remote-execution",
+            subplatform = "A100",
+        ),
+        test_rule = python_pytest,
+    )
+
+    python_unittest_remote_gpu(
+        name = "test_q4_zpf16_a8_gemv",
+        srcs = [
+            "test_q4_zpf16_a8_gemv.py",
+        ],
+        visibility = [
+            "//executorch/...",
+        ],
+        deps = [
+            ":q4_zpf16_test_utils",
+            "//caffe2:torch",
+            "//executorch/backends/cuda:autotune",
+            "//executorch/backends/cuda:triton_kernels",
+            "fbsource//third-party/pypi/pytest:pytest",
+        ],
+        keep_gpu_sections = True,
+        remote_execution = re_test_utils.remote_execution(
+            platform = "gpu-remote-execution",
+            subplatform = "A100",
+        ),
+        test_rule = python_pytest,
     )
 
     python_unittest_remote_gpu(
