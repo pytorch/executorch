@@ -25,7 +25,7 @@ from executorch.backends.transforms.utils import add_constant, get_constant
 from executorch.exir import EdgeCompileConfig
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.verification.verifier import EXIREdgeDialectVerifier
-from executorch.frontends.fused_quant.colorer import CLAIM_KEY
+from executorch.frontends.fused_quant.colorer import CLAIM_KEY, claim
 from torch import fx
 from torch.export import ExportedProgram
 from torch.export.graph_signature import InputKind
@@ -363,7 +363,7 @@ class DecomposeFusedQuantTest(unittest.TestCase):
             op="call_function",
             target=exir_ops.edge.fused_quant.requantize.default,
         )
-        requantize_node.meta[CLAIM_KEY] = "test_backend"
+        claim(requantize_node, "test_backend")
 
         result = DecomposeFusedQuant()(program)
 

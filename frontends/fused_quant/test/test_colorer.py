@@ -26,6 +26,7 @@ from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.frontends.fused_quant.colorer import (
     CLAIM_KEY,
     ColorerBase,
+    claim,
     ReleaseClaims,
 )
 from torch.export import ExportedProgram
@@ -216,6 +217,19 @@ class ColoredNodesAreLeftAloneTest(unittest.TestCase):
 
         with self.assertRaisesRegex(AssertionError, "Expecting input to have dtype"):
             DecomposeFusedQuant()(program)
+
+
+class ClaimTest(unittest.TestCase):
+    def test_claim_does_not_leak_through_shared_meta(self) -> None:
+        program = _build_two_relu_program()
+        first, second = program.graph_module.graph.find_nodes(
+            op="call_function", target=exir_ops.edge.fused_quant.relu.default
+        )
+        second.meta = first.meta
+
+        claim(first, "toy")
+
+        self.assertEqual(_tagged(program), {first.name: "toy"})
 
 
 def _build_requantize_edge_program() -> EdgeProgramManager:
