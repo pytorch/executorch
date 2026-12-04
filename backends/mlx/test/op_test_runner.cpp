@@ -46,8 +46,6 @@
 #include <executorch/runtime/backend/backend_options_map.h>
 #include <executorch/runtime/backend/options.h>
 
-#include <mlx/backend/metal/metal.h>
-
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -218,7 +216,6 @@ void print_usage(const char* prog_name) {
       << "  --kv-cache <capacity,n_layers,n_kv_heads,head_dim[,dtype]>\n"
       << "                   Install an off-graph KV cache for the run;\n"
       << "                   dtype is an ET ScalarType (default 6/Float)\n"
-      << "  --has-nax        Print whether this runtime supports GPU neural accelerators\n"
       << "  --verbose        Print verbose output\n"
       << std::endl;
 }
@@ -268,10 +265,6 @@ bool parse_kv_cache_spec(
 }
 
 int main(int argc, char* argv[]) {
-  if (argc == 2 && std::string(argv[1]) == "--has-nax") {
-    std::cout << ::mlx::core::metal::is_nax_available() << '\n';
-    return 0;
-  }
   std::string pte_path;
   std::string input_path;
   std::string output_path;

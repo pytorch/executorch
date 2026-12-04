@@ -1035,11 +1035,6 @@ table IfNode {
     else_chain_idx: uint32;            // index into MLXGraph.instruction_chains
 }
 
-// Runtime GPU capability, including OS and MLX build support.
-table NaxAvailableNode {
-    out: Vid (required);
-}
-
 table RandomBitsNode {
     out: Tid (required);
     shape: [IntOrVid] (required);
@@ -1236,8 +1231,7 @@ union OpNode {
     TruncNode,
     FlipNode,
     CummaxNode,
-    ScatterNode,
-    NaxAvailableNode
+    ScatterNode
     // BC: Add new op nodes here (append only)
 }
 

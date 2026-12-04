@@ -6,9 +6,9 @@
 
 """MLX packed INT4 linear.
 
-The default overload takes post-QDQ activations. The raw overload selects the
-compact integer matrix kernel at runtime for wide prefill on NAX-capable GPUs.
-Both paths consume the original packed weights and FP16 checkpoint metadata.
+The default overload takes post-QDQ activations. The raw overload computes the
+per-token INT8 scale and codes in Metal, rounds the reconstructed activations
+to BF16, and uses the same packed weight kernel.
 """
 
 import torch
@@ -22,14 +22,13 @@ from executorch.backends.mlx.builder.op_helpers import (
 )
 from executorch.backends.mlx.builder.op_registry import REGISTRY
 from executorch.backends.mlx.builder.program_builder import MLXProgramBuilder
-from executorch.backends.mlx.builder.slot_manager import IdSpace, Slot
+from executorch.backends.mlx.builder.slot_manager import Slot
 from executorch.backends.mlx.custom_kernel_ops import (
     packed_int4_linear_shaders as shaders,
 )
 from executorch.backends.mlx.serialization.mlx_graph_schema import (
     IntOrVid,
     MetalKernelNode,
-    NaxAvailableNode,
     ReshapeNode,
 )
 from torch import Tensor
@@ -127,7 +126,7 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
     return out
 
 
-def _emit_exact(P, slots, out, leading, rows, n, k, group, *, signed=False):
+def _emit_exact(P, slots, out, leading, rows, n, k, group):
     lit = IntOrVid.from_literal
 
     def emit(name, source, header, grid_x, grid_y, threads, **extra):
@@ -135,7 +134,7 @@ def _emit_exact(P, slots, out, leading, rows, n, k, group, *, signed=False):
             P,
             name,
             source,
-            "#define SIGNED_NIBBLES 1\n" + header if signed else header,
+            header,
             dict(zip(("x", "codes", "scales", "offsets"), slots)),
             {"out": (out, torch.bfloat16, [*leading, lit(n)])},
             [lit(grid_x), grid_y],
@@ -200,7 +199,7 @@ def packed_int4_linear_raw(x, codes, scale, offset):
 
 @torch.library.custom_op("mlx::packed_int4_linear.raw", mutates_args=())
 def _raw(x: Tensor, codes: Tensor, scale: Tensor, offset: Tensor) -> Tensor:
-    """Eager BF16 reference for the backend approximation."""
+    """Quantize the raw activation once using the checkpoint reference."""
     from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import (
         quantize_per_token_int8,
     )
@@ -225,29 +224,7 @@ def _lower_raw(P: MLXProgramBuilder, node: Node) -> Slot:
     group = k // scale.shape[1]
     lit = IntOrVid.from_literal
 
-    # The NAX instruction accepts signed INT4 with signed INT8. Store a
-    # single recentered copy and flip the sign bit in registers for BF16 dots.
-    weight_nodes = node.args[1:]
-    signed = (
-        group == 256
-        and n % 64 == 0
-        and all(
-            w.op == "placeholder" and slot.id_space == IdSpace.Constant
-            for w, slot in zip(weight_nodes, slots[1:])
-        )
-    )
-    if signed:
-        (code_key, original), (scale_key, ws), (offset_key, wo) = (
-            P.get_placeholder_target_and_tensor(w) for w in weight_nodes
-        )
-        slots = list(slots)
-        slots[1] = P.make_or_get_constant(code_key + "_signed_int4", original ^ 0x88)
-        slots[2] = P.make_or_get_constant(scale_key + "_group_major", ws.T.contiguous())
-        for w in weight_nodes[:2]:
-            if len(w.users) == 1:
-                P.release_placeholder_tensor(w)
-
-    def exact():
+    def nonempty():
         _, xq = P.make_tmp_slot()
         _emit_kernel(
             P,
@@ -260,65 +237,7 @@ def _lower_raw(P: MLXProgramBuilder, node: Node) -> Slot:
             256,
             {"K": k},
         )
-        _emit_exact(P, [xq, *slots[1:]], out, leading, rows, n, k, group, signed=signed)
-
-    def compact():
-        # Compute the offset contribution with a small [M,G] @ [G,N]
-        # product. The integer dot's inner loop only applies the weight scale.
-        bias = P.make_or_get_constant(
-            f"{scale_key}_{offset_key}_compact_bias",
-            ((wo.float() + 8) * ws.float()).T.contiguous(),
-        )
-        groups = k // group
-        blocks = emit_ceil_div(P, rows, 32)
-        padded = emit_product(P, [blocks, lit(32)])
-        _, a = P.make_tmp_slot()
-        _, sums = P.make_tmp_slot()
-        _, gain = P.make_tmp_slot()
-        _emit_kernel(
-            P,
-            "compact_quantize",
-            shaders.COMPACT_QUANTIZE,
-            shaders.ACTIVATION_HEADER,
-            {"x": slots[0]},
-            {
-                "a": (a, torch.int8, [padded, lit(k)]),
-                "sums": (sums, torch.float32, [padded, lit(groups)]),
-                "gain": (gain, torch.float32, [padded]),
-            },
-            [lit(256), padded],
-            256,
-            {"K": k, "G": groups},
-        )
-        _emit_kernel(
-            P,
-            "compact_matrix",
-            shaders.COMPACT_MATRIX,
-            shaders.COMPACT_HEADER,
-            {
-                "a": a,
-                "sums": sums,
-                "gain": gain,
-                "codes": slots[1],
-                "scales": slots[2],
-                "biases": bias,
-                "x": slots[0],
-            },
-            {"out": (out, torch.bfloat16, [*leading, lit(n)])},
-            [lit(64 * (n // 64)), blocks],
-            64,
-            {"N": n, "K": k, "G": groups},
-        )
-
-    def nonempty():
-        wide = emit_floordiv(P, rows, lit(16))
-        if not signed or (not wide.is_vid and not wide.literal):
-            exact()
-            return
-        _, has_nax = P.make_tmp_value_slot()
-        P.emit(NaxAvailableNode(out=P.slot_to_vid(has_nax)))
-        eligible = emit_product(P, [wide, P.to_int_or_vid(has_nax)])
-        emit_if_else(P, eligible, compact, exact)
+        _emit_exact(P, [xq, *slots[1:]], out, leading, rows, n, k, group)
 
     emit_if_else(
         P,
