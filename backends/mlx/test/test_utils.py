@@ -624,7 +624,6 @@ def run_cpp_test_runner(
     verbose: bool = False,
     timeout: Optional[int] = None,
     kv_cache: Optional[str] = None,
-    disable_nax: bool = False,
 ) -> bool:
     """
     Run the C++ op_test_runner binary.
@@ -639,7 +638,6 @@ def run_cpp_test_runner(
             "capacity,n_layers,n_kv_heads,head_dim[,kv_dtype]". Required by
             models containing kvcache::update_and_attend, which fail at
             execute() with no cache installed.
-        disable_nax: Run the portable shader specialization even on a NAX GPU.
 
     Returns:
         True if execution succeeded, False otherwise.
@@ -660,8 +658,6 @@ def run_cpp_test_runner(
     ]
     if kv_cache:
         cmd += ["--kv-cache", kv_cache]
-    if disable_nax:
-        cmd.append("--disable-nax")
     if verbose:
         cmd.append("--verbose")
 
@@ -882,7 +878,6 @@ class OpTestCase:
     # Off-graph KV cache spec "capacity,n_layers,n_kv_heads,head_dim[,kv_dtype]"
     # installed for the run; required by models using update_and_attend.
     kv_cache: Optional[str] = None
-    disable_nax: bool = False  # Force packed linears to use the BF16 arithmetic path.
 
     def _set_seed(self) -> None:
         """Set random seed for reproducibility."""
@@ -1093,7 +1088,6 @@ class OpTestCase:
             verbose=verbose,
             timeout=timeout,
             kv_cache=self.kv_cache,
-            disable_nax=self.disable_nax,
         ):
             return False
 

@@ -122,6 +122,17 @@ void view_copy_impl(WebGPUGraph& graph, const std::vector<int>& args) {
       [in_id, size_id](const WebGPUGraph& g) {
         return view_out_dims(g, in_id, size_id);
       });
+  // A size SymInt can change while the input keeps its shape (e.g. [3, 4] then
+  // [4, 3] from a flattened [12]); re-run the input's hooks so the view
+  // recomputes its output shape after its producer has resized.
+  if (size_type == WebGPUGraph::ValueType::ValueList) {
+    for (int id : graph.get_value_list(size_id)) {
+      if (graph.get_value_type(id) == WebGPUGraph::ValueType::SymInt) {
+        graph.add_resize_hook(
+            id, [in_id](WebGPUGraph& g) { g.mark_tensor_dirty(in_id); });
+      }
+    }
+  }
 }
 
 // clone = flat copy; survives Vulkan RemoveRedundantOpsTransform in Llama 1B.

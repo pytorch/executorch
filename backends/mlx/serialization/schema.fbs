@@ -1058,8 +1058,8 @@ table RandomBitsNode {
 // template_arg_kinds[i] (0=int, 1=bool, 2=dtype/ScalarType) and
 // template_arg_values[i] (int value, bool as 0/1, or ScalarType enum).
 // Reserved bool ET_MLX_DEVICE_HAS_NAX is serialized as false. At load time
-// supporting runtimes bind it to device NAX availability and the per-model
-// enable_nax option. Shaders must implement the portable false specialization.
+// supporting runtimes bind it to device NAX availability. Shaders must
+// implement the portable false specialization.
 table MetalKernelNode {
     // Required fields (no defaults) — must come first for Python dataclass ordering
     name: string (required);

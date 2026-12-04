@@ -17,8 +17,7 @@ scale. The BF16 path rounds the reconstructed activations and weights before the
 dot. On NAX GPUs, at least 16 rows and constant group-256 weights with N divisible
 by 64 and N*K < 2**31 select an INT8 × INT4 affine GEMM. It fits one gain per
 token and applies weight scales and offsets after the integer dots. Consequently
-changing the device or the number of rows in a batch can change logits. Set the
-MLX load option enable_nax to false to use the BF16 path for every row count.
+changing the device or the number of rows in a batch can change logits.
 """
 
 import torch
