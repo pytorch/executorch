@@ -49,6 +49,9 @@ def validate_torchao_export(
 
 
 def transform_torchao_model_for_mlx(model) -> None:
+    from executorch.backends.mlx.custom_kernel_ops.group_scale_linear import (
+        GroupScaleLinear,
+    )
     from executorch.backends.mlx.custom_kernel_ops.packed_int4_linear import (
         packed_int4_linear,
     )
@@ -56,7 +59,11 @@ def transform_torchao_model_for_mlx(model) -> None:
         replace_8da4w_weights,
     )
 
-    replace_8da4w_weights(model, packed_linear=packed_int4_linear)
+    replace_8da4w_weights(
+        model,
+        packed_linear=packed_int4_linear,
+        prepare_linear=GroupScaleLinear.from_weight,
+    )
 
 
 def activation_dtype_for_cli(parser, args, *, torchao_flag=None):
