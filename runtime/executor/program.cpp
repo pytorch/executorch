@@ -57,6 +57,10 @@ Result<executorch_flatbuffer::ExecutionPlan*> get_execution_plan(
     const executorch_flatbuffer::Program* program,
     const char* method_name) {
   auto execution_plans = program->execution_plan();
+  ET_CHECK_OR_RETURN_ERROR(
+      execution_plans != nullptr,
+      InvalidProgram,
+      "Program has no execution plans");
   for (size_t i = 0; i < execution_plans->size(); i++) {
     auto plan = execution_plans->GetMutableObject(i);
     if (plan != nullptr && plan->name() != nullptr &&
@@ -299,11 +303,57 @@ Result<executorch_flatbuffer::ExecutionPlan*> get_execution_plan(
         static_cast<size_t>(constant_segment->segment_index()),
         static_cast<size_t>(segments->size()));
 
+    // flatbuffers::Vector<Offset<DataSegment>>::Get() computes
+    // offset_location + ReadScalar<uoffset_t>(offset_location), so the element
+    // pointer is non-null once `segments` is non-null and `segment_index` is in
+    // bounds (matching Program::LoadSegment()).
     const executorch_flatbuffer::DataSegment* data_segment =
         segments->Get(constant_segment->segment_index());
+    // Resolve the constant segment range with checked arithmetic (matching
+    // LoadSegment()). A non-empty constant segment must live in a declared
+    // segment region after the program flatbuffer rather than aliasing
+    // program_data: loaders such as BufferDataLoader and MmapDataLoader hand
+    // out views of the backing buffer/file.
+    uint64_t constant_segment_offset = 0;
+    ET_CHECK_OR_RETURN_ERROR(
+        !c10::add_overflows<uint64_t>(
+            segment_base_offset,
+            data_segment->offset(),
+            &constant_segment_offset) &&
+            constant_segment_offset <= SIZE_MAX,
+        InvalidProgram,
+        "segment_base_offset %zu + segment offset %" PRIu64 " overflows",
+        segment_base_offset,
+        data_segment->offset());
+    uint64_t constant_segment_end = 0;
+    ET_CHECK_OR_RETURN_ERROR(
+        !c10::add_overflows<uint64_t>(
+            constant_segment_offset,
+            data_segment->size(),
+            &constant_segment_end) &&
+            constant_segment_end <= SIZE_MAX,
+        InvalidProgram,
+        "Constant segment offset %" PRIu64 " + size %" PRIu64 " overflows",
+        constant_segment_offset,
+        data_segment->size());
+    if (data_segment->size() > 0) {
+      ET_CHECK_OR_RETURN_ERROR(
+          segment_base_offset > 0,
+          InvalidProgram,
+          "Program has non-empty constant segment of size %" PRIu64
+          " without a segment base offset",
+          data_segment->size());
+      ET_CHECK_OR_RETURN_ERROR(
+          constant_segment_offset >= program_size,
+          InvalidProgram,
+          "Constant segment offset %" PRIu64
+          " overlaps program data of size %zu",
+          constant_segment_offset,
+          program_size);
+    }
     Result<FreeableBuffer> constant_segment_data = loader->load(
-        segment_base_offset + data_segment->offset(),
-        data_segment->size(),
+        static_cast<size_t>(constant_segment_offset),
+        static_cast<size_t>(data_segment->size()),
         DataLoader::SegmentInfo(
             DataLoader::SegmentInfo::Type::Constant,
             constant_segment->segment_index()));
