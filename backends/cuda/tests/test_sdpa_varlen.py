@@ -161,8 +161,8 @@ def _poisoned_storage(segments, rows, cols, ring, rows_available, head_dim=128):
 _SHORT_DECODES = [(i, 1, i % 4, 40 + 13 * i) for i in range(20)]
 # (segments, T, rows, columns, window, ring, causal, rows_available) of steps
 # over poisoned storage: per-token decode with a long split row, a verify
-# block, generic causal and non-causal steps, a windowed ring, and partially
-# backed storage on both kernels.
+# block, generic causal, split and non-causal steps, a windowed ring, and
+# partially backed storage on both kernels.
 _UNWRITTEN_ROW_STEPS = (
     (_SHORT_DECODES + [(20, 1, 1, 9001)], None, 9100, 4, 0, 0, True, -1),
     ([(0, 16, 0, 333), (16, 1, 1, 77)], None, 512, 2, 0, 0, True, -1),
@@ -680,6 +680,32 @@ class SdpaVarlenTest(unittest.TestCase):
             )
             torch.testing.assert_close(wide.float(), want, atol=2e-2, rtol=2e-2)
 
+    def test_generic_split_and_unsplit_steps(self):
+        # A step of few query tiles splits them along the keys; one of more
+        # tiles than two waves of any GPU's SMs fill does not.
+        torch.manual_seed(10)
+        for segments, rows in (
+            ([(0, 70, 1, 1100), (70, 1, 0, 40), (71, 5, 2, 5)], 1152),
+            ([(0, 1000, 1, 1100), (1000, 24, 0, 30)], 1152),
+        ):
+            for causal, window, ring in (
+                (True, 0, 0),
+                (True, 256, 1024),
+                (False, 256, 1024),
+            ):
+                self._run(
+                    segments,
+                    hq=32,
+                    hkv=2,
+                    d=128,
+                    rows=rows,
+                    cols=3,
+                    causal=causal,
+                    window=window,
+                    ring=ring,
+                    symmetric=not causal,
+                )
+
     def test_generic_long_spans(self):
         # Long spans sweep mostly unmasked interior key tiles between the
         # masked ones at a window's start and at the causal diagonal.
@@ -832,8 +858,8 @@ class SdpaVarlenTest(unittest.TestCase):
             )
 
     def test_graph_replay_of_wide_static_step(self):
-        # Steps wider than _DECODE_MAX_QUERY plan their tiles on the device, so
-        # each replay plans them from the new seq_info.
+        # Steps wider than _DECODE_MAX_QUERY plan their tiles and key splits
+        # on the device, so each replay plans them from the new seq_info.
         torch.manual_seed(12)
         dev = "cuda"
         q = torch.randn(1, 8, _GENERIC_T, 64, device=dev, dtype=torch.bfloat16)
