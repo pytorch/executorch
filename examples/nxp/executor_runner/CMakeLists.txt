@@ -31,12 +31,15 @@ find_package(
   REQUIRED
 )
 
-# The Neutron Driver of each target is the target neutron-driver-<target>. If not defined by
-# the parent project, it is imported from the installed eIQ Neutron SDK package.
+# The Neutron Driver of each target is the target neutron-driver-<target>. If
+# not defined by the parent project, it is imported from the installed eIQ
+# Neutron SDK package.
 foreach(target IN LISTS EIQ_NEUTRON_TARGETS)
   message(STATUS "Looking for Neutron Driver neutron-driver-${target}")
   if(NOT TARGET neutron-driver-${target})
-    message(STATUS "Looking for Neutron Driver neutron-driver-${target} -- not found")
+    message(
+      STATUS "Looking for Neutron Driver neutron-driver-${target} -- not found"
+    )
 
     message(STATUS "Looking for eIQ Neutron SDK")
     execute_process(
@@ -73,7 +76,9 @@ foreach(target IN LISTS EIQ_NEUTRON_TARGETS)
       echo ${EIQ_NEUTRON_TARGET_DIR}/cmodel/NeutronFirmware.elf
     )
   else()
-    message(STATUS "Looking for Neutron Driver neutron-driver-${target} -- found")
+    message(
+      STATUS "Looking for Neutron Driver neutron-driver-${target} -- found"
+    )
   endif()
 endforeach()
 
