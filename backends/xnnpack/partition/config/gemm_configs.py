@@ -28,9 +28,9 @@ from executorch.backends.xnnpack.utils.quant_utils import (
 )
 from executorch.backends.xnnpack.utils.utils import (
     COMPUTED_PARAM_TAG,
+    conv3d_to_linear_rejection_reason,
     get_input_node,
     is_depthwise_conv,
-    is_full_volume_conv3d,
     is_getitem,
     is_node,
     is_param_node,
@@ -498,7 +498,6 @@ class LinearConfig(GEMMConfig):
 
 class ConvolutionConfig(GEMMConfig):
     target_name = "convolution.default"
-    supports_bf16 = False
 
     def __init__(self, **kwargs):
         super().__init__(
@@ -541,8 +540,13 @@ class ConvolutionConfig(GEMMConfig):
         groups = cast(int, node.args[8])
         is_transpose = node.args[6]
 
+        precision = self._detect_precision(node)
+        if kernel_node.meta["val"].dtype == torch.bfloat16 and conv_dim != 3:
+            why(node, "Only full-volume Conv3d can use fully connected's bf16 support")
+            return None
+
         # XNNPACK does not support dynamic quantization convs that are not 2D or are depthwise
-        if self._detect_precision(node) == ConfigPrecisionType.DYNAMIC_QUANT and (
+        if precision == ConfigPrecisionType.DYNAMIC_QUANT and (
             conv_dim != 2 or is_depthwise_conv(kernel_shape, groups, is_transpose)
         ):
             why(
@@ -565,10 +569,6 @@ class ConvolutionConfig(GEMMConfig):
             return None
         return deps
 
-    def _supports_bf16(self, node: torch.fx.Node) -> bool:
-        # A full-volume Conv3d uses fully connected's bf16 support.
-        return self.supports_bf16 or get_input_node(node, 1).meta["val"].dim() == 5
-
     def get_deps(
         self, node: torch.fx.Node, ep: ExportedProgram
     ) -> Tuple[bool, List[torch.fx.Node]]:
@@ -576,16 +576,21 @@ class ConvolutionConfig(GEMMConfig):
         if weight.meta["val"].dim() != 5:
             return super().get_deps(node, ep)
 
-        if (
-            ConfigPrecisionType.FP32 not in self.enabled_precision_types
-            or not is_full_volume_conv3d(node, ep)
-        ):
-            why(
-                node,
-                "Conv3d requires an unquantized full-volume projection with constant weights and bias",
-            )
+        if ConfigPrecisionType.FP32 not in self.enabled_precision_types:
+            why(node, "Conv3d requires the unquantized partition precision")
             return False, []
-        return True, [weight] if bias is None else [weight, bias]
+        reason = conv3d_to_linear_rejection_reason(node, ep)
+        if reason is not None:
+            why(node, reason)
+            return False, []
+        _, deps = self._get_output_deps(node, ep, ConfigPrecisionType.FP32)
+        for param in (weight, bias):
+            if param is not None:
+                static_deps = get_static_param_deps(ep, param, node)
+                if static_deps is None:
+                    return False, []
+                deps.extend(static_deps)
+        return True, deps
 
     def _get_act_deps(
         self, node: torch.fx.Node, ep: ExportedProgram, precision: ConfigPrecisionType

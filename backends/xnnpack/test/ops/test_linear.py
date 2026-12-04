@@ -747,6 +747,24 @@ class TestLinear(unittest.TestCase):
                         enable_bf16=dtype == torch.bfloat16,
                     )
 
+    def test_bf16_linear_shared_bias(self):
+        class LinearSharedBias(torch.nn.Linear):
+            def forward(self, x):
+                return super().forward(x + self.bias)
+
+        model = LinearSharedBias(4, 4).eval().bfloat16()
+        (
+            Tester(model, (torch.randn(2, 4, dtype=torch.bfloat16),))
+            .export()
+            .to_edge_transform_and_lower(
+                ToEdgeTransformAndLower([XnnpackPartitioner(enable_bf16=True)])
+            )
+            .check_xnnpack_node_count({"XNNFullyConnected": 1, "XNNAdd": 1})
+            .to_executorch()
+            .serialize()
+            .run_method_and_compare_outputs(atol=0.01, rtol=0.01)
+        )
+
     def test_fp16_linear(self):
         for use_bias in (True, False):
             for num_batch_dims in range(1, 3):

@@ -180,7 +180,7 @@ class XNNPartitionerConfig(PartitionerConfig):
             why(node, reason="not enabled precision types")
             return False
 
-        if not self._supports_bf16(node) and any(
+        if not self.supports_bf16 and any(
             isinstance(val, torch.Tensor) and val.dtype == torch.bfloat16
             for val in _input_and_output_values(node)
         ):
@@ -193,9 +193,6 @@ class XNNPartitionerConfig(PartitionerConfig):
             return False
 
         return self._check_tensor_ranks(node)
-
-    def _supports_bf16(self, node: torch.fx.Node) -> bool:
-        return self.supports_bf16
 
     def _check_tensor_ranks(self, node: torch.fx.Node) -> bool:
         for val in _input_and_output_values(node):

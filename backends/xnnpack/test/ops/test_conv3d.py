@@ -17,8 +17,10 @@ from executorch.backends.xnnpack.test.tester.tester import (
     xnnpack_node_types,
 )
 from executorch.backends.xnnpack.utils.configs import get_transform_passes
+from executorch.backends.xnnpack.utils.utils import conv3d_to_linear_rejection_reason
 from executorch.exir import to_edge, to_edge_transform_and_lower
 from executorch.exir.dialects._ops import ops
+from executorch.exir.passes.init_mutable_pass import InitializedMutableBufferPass
 from executorch.extension.pybindings.portable_lib import (
     _load_for_executorch_from_buffer,
 )
@@ -41,6 +43,18 @@ class TestConv3d(unittest.TestCase):
             partitioner=[XnnpackPartitioner(**kwargs)],
         )
 
+    def assert_no_unused_constants(self, graph):
+        referenced = {
+            value
+            for node in graph["xnodes"]
+            for key, value in node["xnode_union"].items()
+            if key.endswith("_id")
+        }
+        for value in graph["xvalues"]:
+            tensor = value["xvalue_union"]
+            if tensor["constant_buffer_idx"]:
+                self.assertIn(tensor["id_out"], referenced)
+
     def test_shared_patch_projection(self):
         class TwoInputs(PatchProjection):
             def forward(self, x, y):
@@ -49,6 +63,7 @@ class TestConv3d(unittest.TestCase):
         for dtype, bias in (
             (torch.float32, True),
             (torch.float16, False),
+            (torch.float16, True),
             (torch.bfloat16, True),
         ):
             with self.subTest(dtype=dtype, bias=bias):
@@ -62,6 +77,7 @@ class TestConv3d(unittest.TestCase):
                     [node["xnode_union_type"] for node in graph["xnodes"]],
                     ["XNNFullyConnected", "XNNFullyConnected", "XNNAdd"],
                 )
+                self.assert_no_unused_constants(graph)
                 # Both FCs use the same static filter and its original O,C,D,H,W bytes.
                 left, right = [
                     node["xnode_union"]["filter_id"]
@@ -78,7 +94,13 @@ class TestConv3d(unittest.TestCase):
                     graph["constant_data"][weight["constant_buffer_idx"]]["named_key"],
                     key,
                 )
+                self.assertEqual(
+                    ep.state_dict["conv.weight"].shape, model.conv.weight.shape
+                )
                 program = edge.to_executorch()
+                self.assertEqual(
+                    program.buffer.count(bytes(model.conv.weight.untyped_storage())), 1
+                )
                 self.assertFalse(program.executorch_program.execution_plan[0].operators)
                 (actual,) = Tester.execute_from_file(program.buffer, inputs)
                 tol = 1e-5 if dtype == torch.float32 else 0.01
@@ -86,40 +108,97 @@ class TestConv3d(unittest.TestCase):
 
     def test_external_filter_buffer_and_lifted_bias(self):
         class Shared(torch.nn.Module):
-            def __init__(self):
+            def __init__(self, use_5d):
                 super().__init__()
+                self.use_5d = use_5d
                 self.register_buffer("w", torch.randn(6, 2, 2, 3, 4))
                 self.b = torch.randn(6)
 
             def forward(self, x):
                 patches = x.reshape(-1, 2, 2, 3, 4)
-                result = F.conv3d(patches, self.w, self.b)
-                return result.flatten(1), patches + self.w
+                result = F.conv3d(patches, self.w, self.b).flatten(1)
+                return (result, patches + self.w) if self.use_5d else (result,)
 
-        model = Shared()
-        inputs = (torch.randn(6, 48),)
-        ep = torch.export.export(model, inputs)
-        (w,) = (
-            n for n in ep.graph.nodes if n.name in ep.graph_signature.inputs_to_buffers
-        )
-        w.meta["custom"] = {"delegate_constant_tag": "vision"}
-        edge = self.lower(ep)
-        self.assertEqual(
-            xnnpack_node_types(edge.exported_program().graph_module)[
-                "XNNFullyConnected"
-            ],
-            1,
-        )
-        et = edge.to_executorch()
-        key = hashlib.sha256(bytes(model.w.untyped_storage())).hexdigest()
-        self.assertEqual(set(edge._named_data_store.external_data["vision"]), {key})
-        self.assertNotIn(key, edge._named_data_store.pte_data)
-        self.assertEqual(set(ep.state_dict), {"w"})
-        self.assertEqual(ep.state_dict["w"].shape, (6, 2, 2, 3, 4))
-        runtime = _load_for_executorch_from_buffer(
-            et.buffer, bytes(et._tensor_data["vision"])
-        )
-        torch.testing.assert_close(tuple(runtime.forward(inputs)), model(*inputs))
+        for use_5d in (False, True):
+            with self.subTest(use_5d=use_5d):
+                model = Shared(use_5d)
+                inputs = (torch.randn(6, 48),)
+                ep = torch.export.export(model, inputs)
+                (w,) = (
+                    n
+                    for n in ep.graph.nodes
+                    if n.name in ep.graph_signature.inputs_to_buffers
+                )
+                w.meta["custom"] = {"delegate_constant_tag": "vision"}
+                edge = self.lower(ep)
+                (graph,) = xnnpack_graphs(edge.exported_program().graph_module)
+                self.assert_no_unused_constants(graph)
+                key = hashlib.sha256(bytes(model.w.untyped_storage())).hexdigest()
+                weights = [
+                    v["xvalue_union"]["dims"]
+                    for v in graph["xvalues"]
+                    if graph["constant_data"][
+                        v["xvalue_union"]["constant_buffer_idx"]
+                    ].get("named_key")
+                    == key
+                ]
+                self.assertCountEqual(
+                    weights, [[6, 48], [6, 2, 2, 3, 4]] if use_5d else [[6, 48]]
+                )
+                et = edge.to_executorch()
+                self.assertEqual(
+                    set(edge._named_data_store.external_data["vision"]), {key}
+                )
+                self.assertNotIn(key, edge._named_data_store.pte_data)
+                self.assertEqual(set(ep.state_dict), {"w"})
+                self.assertEqual(ep.state_dict["w"].shape, (6, 2, 2, 3, 4))
+                runtime = _load_for_executorch_from_buffer(
+                    et.buffer, bytes(et._tensor_data["vision"])
+                )
+                torch.testing.assert_close(
+                    tuple(runtime.forward(inputs)), model(*inputs)
+                )
+
+    def test_chained_projections(self):
+        class Chain(torch.nn.Module):
+            def __init__(self, reshape):
+                super().__init__()
+                self.first = torch.nn.Conv3d(2, 8, (2, 3, 4))
+                self.reshape = reshape
+                self.second = (
+                    torch.nn.Conv3d(2, 6, (2, 2, 1))
+                    if reshape
+                    else torch.nn.Conv3d(8, 6, 1)
+                )
+
+            def forward(self, x):
+                y = self.first(x)
+                return self.second(y.reshape(-1, 2, 2, 2, 1) if self.reshape else y), y
+
+        for reshape in (False, True):
+            with self.subTest(reshape=reshape):
+                model = Chain(reshape)
+                inputs = (torch.randn(5, 2, 2, 3, 4),)
+                edge = self.lower(torch.export.export(model, inputs))
+                (graph,) = xnnpack_graphs(edge.exported_program().graph_module)
+                first, second = [
+                    n["xnode_union"]
+                    for n in graph["xnodes"]
+                    if n["xnode_union_type"] == "XNNFullyConnected"
+                ]
+                self.assertEqual(first["output_id"], second["input1_id"])
+                self.assertEqual(
+                    graph["xvalues"][first["output_id"]]["xvalue_union"]["dims"], [5, 8]
+                )
+                self.assertCountEqual(
+                    [
+                        graph["xvalues"][i]["xvalue_union"]["dims"]
+                        for i in graph["output_ids"]
+                    ],
+                    [[5, 8, 1, 1, 1], [5, 6, 1, 1, 1]],
+                )
+                actual = Tester.execute_from_file(edge.to_executorch().buffer, inputs)
+                torch.testing.assert_close(tuple(actual), model(*inputs))
 
     def test_symbolic_number_of_volumes_and_full_rank_result(self):
         model = torch.nn.Conv3d(2, 6, (2, 3, 4))
@@ -154,16 +233,21 @@ class TestConv3d(unittest.TestCase):
 
     def test_unsupported_projections(self):
         x = torch.randn(3, 2, 2, 3, 4)
-        for model in (
-            torch.nn.Conv3d(2, 6, (1, 3, 4)),  # Partial volume.
-            torch.nn.Conv3d(2, 6, (2, 3, 4), groups=2),
-            torch.nn.Conv3d(2, 6, (2, 3, 4), padding=1),
-            torch.nn.Conv3d(2, 6, (1, 3, 4), dilation=(2, 1, 1)),
-            torch.nn.ConvTranspose3d(2, 6, (2, 3, 4)),
-            torch.nn.Conv3d(2, 6, (2, 3, 4)).bfloat16(),  # No bf16 opt-in.
+        for model, sample in (
+            (torch.nn.Conv3d(2, 6, (1, 3, 4)), x),  # Partial volume.
+            (torch.nn.Conv3d(2, 6, (2, 3, 4), groups=2), x),
+            (torch.nn.Conv3d(2, 6, (2, 3, 4), padding=1), x),
+            (
+                torch.nn.Conv3d(2, 6, (1, 3, 4), dilation=(2, 1, 1)),
+                x[:, :, :1].contiguous(),
+            ),
+            (torch.nn.ConvTranspose3d(2, 2, (2, 3, 4)), x),
+            (
+                torch.nn.Conv3d(2, 6, (2, 3, 4)).bfloat16(),
+                x.bfloat16(),
+            ),  # No bf16 opt-in.
         ):
             with self.subTest(model=model):
-                sample = x.to(model.weight.dtype)
                 edge = self.lower(torch.export.export(model, (sample,)))
                 self.assertFalse(
                     xnnpack_node_types(edge.exported_program().graph_module)
@@ -187,22 +271,23 @@ class TestConv3d(unittest.TestCase):
         self.assertFalse(xnnpack_node_types(edge.exported_program().graph_module))
 
         model = PatchProjection()
-        edge = to_edge(
+        program = to_edge(
             torch.export.export(model, (torch.randn(3, 48),))
         ).exported_program()
-        (conv,) = edge.graph.find_nodes(
+        (conv,) = program.graph.find_nodes(
             op="call_function", target=ops.edge.aten.convolution.default
         )
         conv.args[2].meta["val"] = conv.args[2].meta["val"].bfloat16()
+        self.assertIn("input dtype", conv3d_to_linear_rejection_reason(conv, program))
         self.assertFalse(
-            ConvolutionConfig(enable_bf16=True).check_constraints(conv, edge)
+            ConvolutionConfig(enable_bf16=True).check_constraints(conv, program)
         )
 
     def test_quantization_is_local_to_projection(self):
         class QuantizedBranch(PatchProjection):
-            def __init__(self, feed_projection):
+            def __init__(self, source):
                 super().__init__()
-                self.feed_projection = feed_projection
+                self.source = source
 
             def forward(self, x):
                 qops = torch.ops.quantized_decomposed
@@ -210,17 +295,26 @@ class TestConv3d(unittest.TestCase):
                 dq = qops.dequantize_per_tensor.default(
                     q, 0.1, 0, -128, 127, torch.int8
                 )
-                return super().forward(dq if self.feed_projection else x), dq
+                if self.source == "clone":
+                    return super().forward(dq.clone()), dq
+                if self.source == "layout_copy":
+                    return super().forward(dq.to(memory_format=torch.channels_last)), dq
+                if self.source == "cast":
+                    return super().forward(dq.half()), dq
+                return super().forward(dq if self.source == "dequant" else x), dq
 
-        for feed_projection in (True, False):
-            model = QuantizedBranch(feed_projection)
-            x = torch.randn(3, 48)
+        for source in ("dequant", "clone", "layout_copy", "cast", "unrelated"):
+            model = QuantizedBranch(source)
+            if source == "cast":
+                model.half()
+            delegates = source in ("cast", "unrelated")
+            x = torch.randn(3, 2, 3, 8)
             edge = self.lower(torch.export.export(model, (x,)))
             self.assertEqual(
                 xnnpack_node_types(edge.exported_program().graph_module)[
                     "XNNFullyConnected"
                 ],
-                int(not feed_projection),
+                int(delegates),
             )
             program = edge.to_executorch()
             self.assertEqual(
@@ -229,25 +323,104 @@ class TestConv3d(unittest.TestCase):
                     op.name
                     for op in program.executorch_program.execution_plan[0].operators
                 ],
-                feed_projection,
+                not delegates,
             )
 
-    def test_bf16_bias_shared_with_add(self):
-        class SharedBias(PatchProjection):
-            def forward(self, x, y):
-                return super().forward(x) + y, y + self.conv.bias
+            actual = Tester.execute_from_file(program.buffer, (x,))
+            expected = model(x)
+            # The projection may be FP16 after an explicit dtype conversion.
+            tol = 1e-3 if source == "cast" else 1e-5
+            torch.testing.assert_close(actual[0], expected[0], atol=tol, rtol=tol)
+            torch.testing.assert_close(actual[1], expected[1])
 
-        model = SharedBias().bfloat16()
-        inputs = (torch.randn(5, 48).bfloat16(), torch.randn(5, 6).bfloat16())
-        edge = self.lower(torch.export.export(model, inputs), enable_bf16=True)
+    def test_folded_weights_and_fused_activation(self):
+        class Computed(PatchProjection):
+            def forward(self, x):
+                y = F.conv3d(x, -self.conv.weight, -self.conv.bias)
+                return F.hardtanh(y, -0.125, 0.375).flatten(1)
+
+        inputs = (torch.randn(5, 2, 2, 3, 4),)
+        model = Computed()
+        edge = self.lower(torch.export.export(model, inputs))
+        (graph,) = xnnpack_graphs(edge.exported_program().graph_module)
+        (fc,) = [
+            node
+            for node in graph["xnodes"]
+            if node["xnode_union_type"] == "XNNFullyConnected"
+        ]
+        self.assertEqual(
+            [node["xnode_union_type"] for node in graph["xnodes"]],
+            ["XNNStaticReshape", "XNNFullyConnected"],
+        )
+        self.assertEqual(
+            fc["output_min_max"], {"output_min": -0.125, "output_max": 0.375}
+        )
+        (actual,) = Tester.execute_from_file(edge.to_executorch().buffer, inputs)
+        torch.testing.assert_close(actual, model(*inputs))
+
+    def test_mutated_filter_stays_portable(self):
+        class Mutable(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("weight", torch.randn(6, 2, 2, 3, 4))
+
+            def forward(self, x):
+                y = F.conv3d(x, self.weight)
+                self.weight.add_(1)
+                return y
+
+        inputs = (torch.randn(3, 2, 2, 3, 4),)
+        model = Mutable()
+        program = to_edge(torch.export.export(model, inputs)).exported_program()
+        (conv,) = program.graph.find_nodes(
+            op="call_function", target=ops.edge.aten.convolution.default
+        )
+        self.assertIn(
+            "mutated buffer", conv3d_to_linear_rejection_reason(conv, program)
+        )
+        edge = self.lower(torch.export.export(model, inputs))
         self.assertEqual(
             xnnpack_node_types(edge.exported_program().graph_module)[
                 "XNNFullyConnected"
             ],
-            1,
+            0,
         )
+        et = edge.transform([InitializedMutableBufferPass(["weight"])]).to_executorch()
+        self.assertIn(
+            "aten::convolution",
+            [op.name for op in et.executorch_program.execution_plan[0].operators],
+        )
+
+        runtime = _load_for_executorch_from_buffer(et.buffer)
+        for _ in range(2):
+            (actual,) = runtime.forward(inputs)
+            torch.testing.assert_close(actual, model(*inputs), atol=2e-5, rtol=1e-5)
+
+    def test_bf16_bias_shared_with_add(self):
+        class SharedBias(PatchProjection):
+            def __init__(self):
+                super().__init__()
+                self.final = torch.nn.Linear(6, 6, bias=False)
+
+            def forward(self, x, y):
+                z = super().forward(x) + y
+                return F.linear(z + self.conv.bias, self.final.weight, self.conv.bias)
+
+        model = SharedBias().bfloat16()
+        inputs = (torch.randn(5, 48).bfloat16(), torch.randn(5, 6).bfloat16())
+        edge = self.lower(torch.export.export(model, inputs), enable_bf16=True)
+        (graph,) = xnnpack_graphs(edge.exported_program().graph_module)
+        self.assertCountEqual(
+            [n["xnode_union_type"] for n in graph["xnodes"]],
+            ["XNNFullyConnected", "XNNAdd", "XNNAdd", "XNNFullyConnected"],
+        )
+        first, second = [
+            n["xnode_union"]["bias_id"]
+            for n in graph["xnodes"]
+            if n["xnode_union_type"] == "XNNFullyConnected"
+        ]
+        self.assertEqual(first, second)
+        self.assert_no_unused_constants(graph)
         program = edge.to_executorch()
         actual = Tester.execute_from_file(program.buffer, inputs)
-        torch.testing.assert_close(
-            tuple(actual), model(*inputs), atol=0.016, rtol=0.016
-        )
+        torch.testing.assert_close(actual[0], model(*inputs), atol=0.016, rtol=0.016)

@@ -8,6 +8,7 @@
 from typing import Any, cast, List, Optional, Sequence, Tuple
 
 import torch
+from executorch.backends.transforms.remove_clone_ops import RemoveCloneOpsTransform
 
 from executorch.backends.xnnpack.utils.quant_utils import is_dequant
 from executorch.exir import ExportedProgram
@@ -296,39 +297,64 @@ def get_groups_from_conv(conv_node: torch.fx.Node) -> int:
     raise RuntimeError(f"expected {conv_node} to be a conv or conv_transpose node")
 
 
-def is_full_volume_conv3d(node: torch.fx.Node, ep: ExportedProgram) -> bool:
-    """With one receptive field per example, any stride gives the same projection."""
+def conv3d_to_linear_rejection_reason(
+    node: torch.fx.Node, ep: ExportedProgram
+) -> Optional[str]:
+    """Check the unquantized projection geometry, dtypes and buffer immutability.
+
+    The partitioner additionally resolves static weight and bias dependencies.
+    With one receptive field per example, any stride gives the same projection.
+    """
     x, weight, bias, _, padding, dilation, transposed, out_padding, groups = node.args
     features = x.meta["val"].shape[1:]
     kernel = weight.meta["val"].shape
-    dtype = x.meta["val"].dtype
+    if transposed:
+        return "Transposed Conv3d cannot be lowered to a full-volume projection"
+    if groups != 1:
+        return f"Conv3d requires groups=1 (got {groups})"
+    if any(padding) or any(out_padding):
+        return f"Conv3d requires zero padding (got {padding}, output padding {out_padding})"
+    if any(d != 1 for d in dilation):
+        return f"Conv3d requires unit dilation (got {dilation})"
     if (
-        dtype not in (torch.float32, torch.float16, torch.bfloat16)
-        or len(kernel) != 5
-        or groups != 1
-        or transposed
-        or any(padding)
-        or any(out_padding)
-        or any(d != 1 for d in dilation)
+        len(kernel) != 5
         or not all(isinstance(d, int) for d in (*features, *kernel))
         or features != kernel[1:]
     ):
-        return False
+        return "Conv3d requires a kernel covering the full static input volume"
 
+    dtype = x.meta["val"].dtype
+    if dtype not in (torch.float32, torch.float16, torch.bfloat16):
+        return "Conv3d requires an unquantized floating-point input"
     signature = ep.graph_signature
-    params = [weight] if bias is None else [weight, bias]
-    if any(
-        not is_param_node(ep, p)
-        or p.meta["val"].dtype != dtype
-        or signature.inputs_to_buffers.get(p.name)
-        in signature.buffers_to_mutate.values()
-        for p in params
-    ):
-        return False
+    params = (weight,) if bias is None else (weight, bias)
+    for param in params:
+        if param.meta["val"].dtype != dtype:
+            return f"Conv3d parameter {param} must have the input dtype {dtype}"
+        if (
+            signature.inputs_to_buffers.get(param.name)
+            in signature.buffers_to_mutate.values()
+        ):
+            return f"Conv3d parameter {param} is a mutated buffer"
 
-    while x.target == exir_ops.edge.aten.view_copy.default:
+    # Clone removal runs before this pass in the delegate. Account for copies
+    # at partition time as well, since they preserve the dequantized values.
+    while (
+        x.target == exir_ops.edge.aten.view_copy.default
+        or x.target in RemoveCloneOpsTransform.clone_ops
+        or (
+            x.target
+            in (
+                exir_ops.edge.aten._to_copy.default,
+                exir_ops.edge.dim_order_ops._to_dim_order_copy.default,
+            )
+            and not is_dtype_cast(x)
+        )
+    ):
         x = x.args[0]
-    return not is_dequant(x)
+    if is_dequant(x):
+        return "Conv3d does not support a dequantized activation"
+    return None
 
 
 def is_depthwise_conv(
