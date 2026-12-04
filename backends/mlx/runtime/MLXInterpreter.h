@@ -1202,17 +1202,6 @@ inline void exec_metal_kernel(
     auto key = metal_kernel_key(n);
     auto it = st.metal_kernels.find(key);
     if (it == st.metal_kernels.end()) {
-      // The paravirtual GPU accepts Metal 4 source but cannot load kernels
-      // using cooperative tensors. Let custom shaders select their fallback.
-      static const bool paravirtual =
-          std::get<std::string>(
-              ::mlx::core::device_info(::mlx::core::Device::gpu)
-                  .at("device_name")) == "Apple Paravirtual device";
-      std::string header =
-          paravirtual ? "#define ET_MLX_PARAVIRTUAL_GPU 1\n" : "";
-      if (n.header) {
-        header += *n.header;
-      }
       it = st.metal_kernels
                .emplace(
                    std::move(key),
@@ -1221,7 +1210,7 @@ inline void exec_metal_kernel(
                        n.input_names,
                        n.output_names,
                        n.source ? *n.source : std::string{},
-                       header,
+                       n.header ? *n.header : std::string{},
                        n.ensure_row_contiguous,
                        n.atomic_outputs))
                .first;

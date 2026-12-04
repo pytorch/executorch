@@ -41,8 +41,8 @@ from executorch.backends.mlx.custom_kernel_ops import (
     packed_int4_linear_shaders as shaders,
 )
 from executorch.backends.mlx.serialization.mlx_graph_schema import (
-    IfNode,
     IntOrVid,
+    ItemIntNode,
     MetalKernelNode,
     ReshapeNode,
 )
@@ -112,10 +112,21 @@ def _fake(x: Tensor, codes: Tensor, scale: Tensor, offset: Tensor) -> Tensor:
 
 
 def _emit_kernel(
-    P, name, source, header, inputs, outputs, grid, threads, template_args
+    P,
+    name,
+    source,
+    header,
+    inputs,
+    outputs,
+    grid,
+    threads,
+    template_args,
+    *,
+    init=False,
 ):
     lit = IntOrVid.from_literal
-    P.emit(
+    emit = P.emit_init if init else P.emit
+    emit(
         MetalKernelNode(
             name="packed_int4_linear_" + name,
             source=source,
@@ -254,19 +265,33 @@ def _select_prefill(P, slots, out, leading, rows, n, k, ws, wo, emit_existing):
     shift = _normal_fp16_shift(ws, wo)
     if shift is None:
         return emit_existing()
-    with P.new_chain() as existing:
-        emit_existing()
-    with P.new_chain() as portable:
-        _emit_scaled_prefill(P, slots, out, leading, rows, n, k, shift)
-    # A runtime predating the optional capability binding executes the
-    # existing device-independent program from this same PTE.
-    P.emit(
-        IfNode(
-            cond=IntOrVid.from_literal(1),
-            then_chain_idx=existing,
-            else_chain_idx=portable,
-            use_device_nax=True,
+    # The delegate binds this template argument at load time. Store it
+    # once, so the existing IfNode skips FP16 weight allocation on NAX.
+    key = "packed_int4_linear_device_has_nax"
+    first_use = key not in P.extra_constants
+    capability = P.make_or_get_constant(key, torch.tensor(0, dtype=torch.int32))
+    if first_use:
+        one = IntOrVid.from_literal(1)
+        _emit_kernel(
+            P,
+            "device_has_nax",
+            "result[0] = ET_MLX_DEVICE_HAS_NAX;",
+            "",
+            {"initial": capability},
+            {"result": (capability, torch.int32, [one])},
+            [one, one],
+            1,
+            {_NAX_ARG: False},
+            init=True,
         )
+    # Init has already evaluated the scalar before the first forward.
+    _, enabled = P.make_tmp_value_slot()
+    P.emit(ItemIntNode(x=P.slot_to_tid(capability), out=P.slot_to_vid(enabled)))
+    emit_if_else(
+        P,
+        P.to_int_or_vid(enabled),
+        emit_existing,
+        lambda: _emit_scaled_prefill(P, slots, out, leading, rows, n, k, shift),
     )
 
 

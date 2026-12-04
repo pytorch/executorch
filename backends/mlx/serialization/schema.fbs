@@ -1033,9 +1033,6 @@ table IfNode {
     cond: IntOrVid (required);         // nonzero -> then_chain, zero -> else_chain
     then_chain_idx: uint32;            // index into MLXGraph.instruction_chains
     else_chain_idx: uint32;            // index into MLXGraph.instruction_chains
-    // Replace the serialized condition with the per-model NAX setting at load.
-    // Older runtimes use cond, so the exporter supplies a portable default.
-    use_device_nax: bool = false;
 }
 
 table RandomBitsNode {

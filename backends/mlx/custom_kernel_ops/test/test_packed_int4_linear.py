@@ -279,7 +279,7 @@ class PrefillMatrixTest(OpTestCase):
         if disable_nax:
             self.name += "_no_nax"
         self.expected_node_counts = {
-            "MetalKernelNode": 5 if self.rows >= 16 and channels % 64 == 0 else 2
+            "MetalKernelNode": 6 if self.rows >= 16 and channels % 64 == 0 else 2
         }
 
     @classmethod
@@ -480,7 +480,7 @@ class NonfinitePrefillTest(PrefillMatrixTest):
 class DynamicPrefillMatrixTest(PrefillMatrixTest):
     def __init__(self, rows):
         super().__init__(rows)
-        self.expected_node_counts = {"MetalKernelNode": 8}
+        self.expected_node_counts = {"MetalKernelNode": 9}
         self.name += "_dynamic"
 
     def get_dynamic_shapes(self):
