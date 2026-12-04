@@ -322,6 +322,76 @@ def where_cases() -> list[Case]:
     ]
 
 
+class _ScalarTensor(torch.nn.Module):
+    def __init__(self, value: float | int | bool, dtype: torch.dtype | None = None):
+        super().__init__()
+        self.value = value
+        self.dtype = dtype
+
+    def forward(self, x):
+        scalar = torch.scalar_tensor(
+            self.value, dtype=self.dtype or x.dtype, device=x.device
+        ).to(x.dtype)
+        return scalar, x + scalar
+
+
+def scalar_tensor_cases() -> list[Case]:
+    return [
+        Case("broadcast", _ScalarTensor(0.75), draws(2, (4, 64))),
+        Case("scalar_output", _ScalarTensor(0.75), draws(1, (1,))),
+        Case(
+            "mask_score",
+            _Fn(
+                lambda x: torch.where(
+                    x < 0, torch.scalar_tensor(-32768.0, dtype=x.dtype), x
+                )
+            ),
+            draws(2, (4, 64)),
+        ),
+        Case("nan", _ScalarTensor(float("nan")), draws(1, (1,))),
+        Case("infinity", _ScalarTensor(float("inf")), draws(1, (1,))),
+        Case("negative_infinity", _ScalarTensor(-float("inf")), draws(1, (1,))),
+    ]
+
+
+def full_cases() -> list[Case]:
+    return [
+        Case("add", _Fn(lambda x: x + torch.full((4, 256), 0.75)), draws(2, (4, 256))),
+        Case(
+            "bool_mask",
+            _Fn(lambda x: x + torch.full((4, 256), True).to(x.dtype)),
+            draws(2, (4, 256)),
+        ),
+        # full(..., 2, dtype=bool) is true.
+        Case(
+            "bool_of_two",
+            _Fn(
+                lambda x: torch.full((4, 256), 2, dtype=torch.bool).to(x.dtype)
+                + torch.where(torch.full((4, 256), 2, dtype=torch.bool), x, -x)
+            ),
+            draws(2, (4, 256)),
+        ),
+        # An integer full truncates its fill value.
+        Case(
+            "integer_truncation",
+            _Fn(
+                lambda x: torch.cat(
+                    [
+                        x + torch.full((4, 256), v, dtype=torch.long)
+                        for v in (1.99999999, -1.99999999, 2.7, -2.7)
+                    ]
+                )
+            ),
+            draws(2, (4, 256)),
+        ),
+        chain(
+            "dynamic_tokens",
+            _Fn(lambda x: x + torch.full((x.shape[0], 64), 0.75)),
+            (_tokens(), 64),
+        ),
+    ]
+
+
 def repeat_interleave_cases() -> list[Case]:
     # repeat_interleave decomposes to unsqueeze, expand and reshape through a
     # rank-5 tensor with a leading 1.

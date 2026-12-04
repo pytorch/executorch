@@ -61,6 +61,17 @@ require_arg(const Node& node, std::string_view name, size_t positional) {
   return *arg;
 }
 
+// cppcheck-suppress unusedFunction
+std::optional<FillParameter> fill_parameter(std::string_view op) {
+  if (op == "aten.scalar_tensor.default") {
+    return FillParameter{"s", 0};
+  }
+  if (op == "aten.full.default" || op == "aten.full_like.default") {
+    return FillParameter{"fill_value", 1};
+  }
+  return std::nullopt;
+}
+
 std::vector<ValueId> output_ids(const Node& node) {
   std::vector<ValueId> ids;
   for (const Output& output : node.outputs) {
@@ -247,6 +258,8 @@ GraphBuilder::GraphBuilder(
     bool exact_topk,
     bool exact_gelu,
     bool f32_accumulation,
+    bool flash_attention,
+    bool f32_attention_kv,
     const OffGraphCacheBinding* offgraph_cache)
     : method_(method),
       inputs_(inputs),
@@ -263,6 +276,8 @@ GraphBuilder::GraphBuilder(
       exact_topk_(exact_topk),
       exact_gelu_(exact_gelu),
       f32_accumulation_(f32_accumulation),
+      flash_attention_(flash_attention),
+      f32_attention_kv_(f32_attention_kv),
       offgraph_cache_(offgraph_cache),
       values_(method.graph.values.size()) {
   for (const auto& [id, tensor] : persistent) {
@@ -865,6 +880,8 @@ void GraphBuilder::lower(const Node& node) {
     lower_softplus(node);
   } else if (key == "aten.gelu.default" || key == "aten.gelu_.default") {
     lower_gelu(node);
+  } else if (key == "aten.glu.default") {
+    lower_glu(node);
   } else if (key == "aten.native_layer_norm.default") {
     lower_layer_norm(node);
   } else if (key == "aten.constant_pad_nd.default") {
@@ -915,6 +932,8 @@ void GraphBuilder::lower(const Node& node) {
     lower_split(node, key);
   } else if (key == "aten.topk.default") {
     lower_topk(node);
+  } else if (key == "aten.argmax.default") {
+    lower_argmax(node);
   } else if (key == "aten.slice_copy.Tensor" || key == "aten.slice.Tensor") {
     lower_slice(node, key == "aten.slice_copy.Tensor");
   } else if (key == "aten.select_copy.int" || key == "aten.select.int") {
@@ -948,10 +967,16 @@ void GraphBuilder::lower(const Node& node) {
     lower_compare(node, Comparison::Le);
   } else if (key == "aten.lt.Tensor" || key == "aten.lt.Scalar") {
     lower_compare(node, Comparison::Lt);
+  } else if (key == "aten.ge.Tensor" || key == "aten.ge.Scalar") {
+    lower_compare(node, Comparison::Ge);
   } else if (key == "aten.ne.Tensor" || key == "aten.ne.Scalar") {
     lower_compare(node, Comparison::Ne);
   } else if (key == "aten.where.self") {
     lower_where(node);
+  } else if (key == "aten.scalar_tensor.default") {
+    lower_full(node, {});
+  } else if (key == "aten.full.default") {
+    lower_full(node, int_list(require_arg(node, "size", 0).arg));
   } else if (key == "aten.arange.start_step") {
     lower_arange(node);
   } else if (key == "torchao.choose_qparams_affine.default") {

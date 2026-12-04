@@ -3631,11 +3631,8 @@ class TestPerChannelConvLowering(unittest.TestCase):
             )
 
     def test_im2row_lowers_per_channel_conv_to_per_channel_linear(self) -> None:
-        # No numerical validation across this rewrite: the conv reference scales
-        # by bias_scale/out_scale while the linear reference (like the kernel)
-        # scales by -out_multiplier/2^31 * 2^out_shift, so the two sides disagree
-        # by a sign at any granularity.
-        _, gm = self._per_channel_conv2d()
+        placeholders, gm = self._per_channel_conv2d()
+        original = copy.deepcopy(gm)
         result = cast(PassResult, ReplaceConvWithIm2RowAndLinear()(gm))
         self.assertTrue(
             result.modified, "per-channel conv2d should take the im2row exit"
@@ -3654,6 +3651,15 @@ class TestPerChannelConvLowering(unittest.TestCase):
         )
         self.assertEqual(
             count_node(gm_after, exir_ops.edge.cadence.quantized_linear.per_tensor), 0
+        )
+        # The conv reference scales by bias_scale/out_scale in float, the linear
+        # by its Q31 approximation, so a value can round one step apart.
+        validate(
+            original,
+            gm_after,
+            list(placeholders),
+            "ReplaceConvWithIm2RowAndLinear (per-channel)",
+            atol=1,
         )
 
     def test_im2row_reuses_the_per_channel_multiplier(self) -> None:
