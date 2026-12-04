@@ -6,6 +6,7 @@
 
 import pytest
 import torch
+from executorch.backends.espressif.test.models.utils import check_model_coverage
 from executorch.backends.espressif.test.tester import EspTester
 from executorch.exir.dialects._ops import ops as exir_ops
 from torchvision import models
@@ -54,9 +55,8 @@ def tester():
 
 @torch.no_grad()
 def test_dialect_mobilenet_v3_small(tester):
-    tester.test_dialect(
-        ops_before_transforms, ops_after_transforms
-    ).to_executorch().serialize()
+    tester.test_dialect(ops_before_transforms, ops_after_transforms)
+    check_model_coverage(tester, "mobilenet_v3_small", ops_after_transforms)
 
 
 @torch.no_grad()
