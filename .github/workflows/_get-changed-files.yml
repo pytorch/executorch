@@ -12,9 +12,17 @@ on:
         type: boolean
         required: false
         default: false
+      include-removed-paths:
+        description: |
+          Include deleted paths and both sides of renames for coverage gates.
+          Mark potentially truncated results with '*'. The default returns
+          current paths only, preserving explicit-file consumers such as lint.
+        type: boolean
+        required: false
+        default: false
     outputs:
       changed-files:
-        description: "Space-separated list of changed files for PR events (and push events when include-push-diff=true); '*' otherwise."
+        description: "Space-separated changed files; '*' marks unavailable or potentially truncated changes."
         value: ${{ jobs.get-changed-files.outputs.changed-files }}
 
 permissions:
@@ -32,18 +40,31 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           INCLUDE_PUSH_DIFF: ${{ inputs.include-push-diff }}
+          INCLUDE_REMOVED_PATHS: ${{ inputs.include-removed-paths }}
         run: |
           set -eu
 
           EVENT_NAME="${{ github.event_name }}"
           REPO="${{ github.repository }}"
 
+          get_changed_paths() {
+            local response filtered
+            response=$(gh api "$@") || return 1
+            filtered=$(printf '%s' "$response" | jq -r "$FILTER") || return 1
+            printf '%s' "$filtered" | tr '\n' ' ' | sed 's/ $//'
+          }
+
           # PR context: list files modified by the PR.
           if [ "$EVENT_NAME" = "pull_request" ] || [ "$EVENT_NAME" = "pull_request_target" ]; then
             echo "Running in PR context"
             PR_NUMBER="${{ github.event.number }}"
-            CHANGED_FILES=$(gh api "repos/$REPO/pulls/$PR_NUMBER/files" --paginate \
-              --jq '.[] | select(.status != "removed") | .filename' | tr '\n' ' ' | sed 's/ $//')
+            FILTER='add[] | select(.status != "removed") | .filename'
+            if [ "$INCLUDE_REMOVED_PATHS" = "true" ]; then
+              FILTER='add as $files | (if ($files | length) >= 3000 then "*" else empty end), ($files[] | .filename, (.previous_filename // empty))'
+            fi
+            if ! CHANGED_FILES=$(get_changed_paths "repos/$REPO/pulls/$PR_NUMBER/files" --paginate --slurp); then
+              CHANGED_FILES="*"
+            fi
 
             if [ -z "$CHANGED_FILES" ]; then
               echo "No changed files found, setting to '*'"
@@ -73,9 +94,15 @@ jobs:
             fi
 
             echo "Running in push context: comparing $BEFORE..$AFTER"
-            CHANGED_FILES=$(gh api "repos/$REPO/compare/$BEFORE...$AFTER" --paginate \
-              --jq '.files[]? | select(.status != "removed") | .filename' 2>/dev/null \
-              | tr '\n' ' ' | sed 's/ $//' || echo "")
+            FILTER='.files[]? | select(.status != "removed") | .filename'
+            if [ "$INCLUDE_REMOVED_PATHS" = "true" ]; then
+              # Compare exposes at most 300 files. Coverage gates must not
+              # treat a result at that limit as complete.
+              FILTER='(.files // []) as $files | (if ($files | length) >= 300 then "*" else empty end), ($files[] | .filename, (.previous_filename // empty))'
+            fi
+            if ! CHANGED_FILES=$(get_changed_paths "repos/$REPO/compare/$BEFORE...$AFTER"); then
+              CHANGED_FILES="*"
+            fi
 
             if [ -z "$CHANGED_FILES" ]; then
               echo "Compare returned empty; setting changed files to '*'"
