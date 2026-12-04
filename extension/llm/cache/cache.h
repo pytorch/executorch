@@ -164,11 +164,16 @@ struct ET_EXPERIMENTAL CacheGeometry {
   std::optional<int> dflash_block_size = std::nullopt;
 };
 
-// Runtime storage encoding, independent of the floating attention dtype.
-// These values describe cache bytes, not ET ScalarType values; append-only.
-// kv_codec.h defines each quantized encoding exactly.
-enum class KVStorage : int {
-  // Not quantized: rows are stored as kv_dtype values.
+// Runtime K/V format of a layer, chosen per layer by the user of an exported
+// program; the program itself is unchanged. A quantized format fixes the
+// values attention sees, the ones kv_codec.h's encode and decode produce,
+// rounded once when a row is written. It does not fix the bytes: each backend
+// stores them in its own layout. A backend that cannot provide a requested
+// format refuses the cache when it is built, naming the layer; it never
+// stores another format instead. Values are append-only.
+enum class ET_EXPERIMENTAL KVStorage : int {
+  // Not quantized: rows are stored as kv_dtype values, as without this
+  // option.
   FP32 = 0,
   // 4-bit codes with an FP16 scale and an FP16 zero point (in units of the
   // scale, not necessarily an integer) per group of 32 values along head_dim.
@@ -178,20 +183,57 @@ enum class KVStorage : int {
   Q4_1 = 2,
 };
 
-// Values per quantization group along head_dim, which head_dim must be a
-// multiple of; 1 for FP32.
-ET_EXPERIMENTAL inline int storage_group_size(KVStorage storage) {
-  return storage == KVStorage::FP32 ? 1 : 32;
+// What a storage type puts in a cache row, whatever the backend.
+struct ET_EXPERIMENTAL KVStorageTraits {
+  // The type's name in runtime options.
+  const char* name;
+  // Values per group along head_dim; head_dim must fill whole groups.
+  int group_size;
+  // Bytes a group takes in an encoded row; 0 when rows hold kv_dtype values.
+  int group_bytes;
+};
+
+// nullopt for a value that names no storage type.
+ET_EXPERIMENTAL constexpr std::optional<KVStorageTraits> kv_storage_traits(
+    KVStorage storage) {
+  switch (storage) {
+    case KVStorage::FP32:
+      return KVStorageTraits{"fp32", 1, 0};
+    case KVStorage::Q4_GS32_ZPF16:
+      return KVStorageTraits{"q4_gs32_zpf16", 32, 20};
+    case KVStorage::Q4_1:
+      return KVStorageTraits{"q4_1", 32, 20};
+  }
+  return std::nullopt;
 }
 
-// How a byte layer stores a layer whose KVStorage is quantized. Every byte
-// layer implements Emulated for each storage type it accepts; a packed path
-// (blocks in storage, read by the backend's own attention kernel) is optional.
-enum class KVQuantImpl : int {
-  // Packed when the byte layer has a packed path for the type, else Emulated.
+// Whether a head of `head_dim` values fills whole groups of `storage`.
+ET_EXPERIMENTAL inline bool fills_storage_groups(
+    KVStorage storage,
+    int head_dim) {
+  const std::optional<KVStorageTraits> traits = kv_storage_traits(storage);
+  return traits && head_dim > 0 && head_dim % traits->group_size == 0;
+}
+
+// How a cache provides its quantized layers; one choice for the whole cache.
+// Either way attention sees the format's values; the two differ in memory and
+// speed. FP32 layers ignore it.
+enum class ET_EXPERIMENTAL KVQuantImpl : int {
+  // Compressed storage when the backend has it for the format: the memory
+  // saving is the point. The backend reads the blocks however is fastest for
+  // each attention, with a kernel that reads them or by converting the
+  // attended K/V to floats first, so results match Emulated within the
+  // backend's attention tolerance, not bit for bit. Expect less memory, not
+  // more speed: without a fast kernel for the format, attention over
+  // compressed K/V can be several times slower than FP32 storage. A backend
+  // without compressed storage for the format falls back to Emulated and
+  // reports that it saves no memory.
   Auto = 0,
-  // Each row is quantized and dequantized as it is written (kv_codec.h), and
-  // the result stored in kv_dtype: the type's values, no memory saving.
+  // The accuracy reference: each row is quantized and dequantized as it is
+  // written and stored as kv_dtype values, read by the backend's usual
+  // floating attention. Every backend implements it for every format it
+  // accepts. No memory saving; near-FP32 speed with a Half kv_dtype; with a
+  // Float kv_dtype it holds exactly the format's values.
   Emulated = 1,
 };
 
@@ -210,23 +252,15 @@ struct ET_EXPERIMENTAL CacheConfig {
   // storage width is fixed when the program is compiled. Unset = no fixed
   // bound; the capacity they share is the only limit.
   std::optional<int> max_seqs;
-  // Empty preserves floating storage everywhere; otherwise one per layer.
-  // A byte layer that cannot store a requested encoding refuses the config.
-  // K and V of a layer share one storage.
+  // Each layer's K/V format; empty keeps every layer FP32. Otherwise one entry
+  // per layer, whose head_dim must fill whole groups of its format. K and V of
+  // a layer share one format. full_attention_storage() fills it for window-0
+  // layers.
   std::vector<KVStorage> layer_storage;
   KVQuantImpl kv_quant_impl = KVQuantImpl::Auto;
 
   KVStorage storage_for(size_t layer) const {
     return layer_storage.empty() ? KVStorage::FP32 : layer_storage.at(layer);
-  }
-
-  bool uses(KVStorage storage) const {
-    for (const KVStorage layer : layer_storage) {
-      if (layer == storage) {
-        return true;
-      }
-    }
-    return false;
   }
 
   bool uses_quantized_storage() const {
@@ -266,8 +300,7 @@ ET_EXPERIMENTAL inline bool valid(const CacheConfig& cfg) {
     return false;
   }
   for (const KVStorage storage : cfg.layer_storage) {
-    if (storage != KVStorage::FP32 && storage != KVStorage::Q4_GS32_ZPF16 &&
-        storage != KVStorage::Q4_1) {
+    if (!kv_storage_traits(storage)) {
       return false;
     }
   }
@@ -287,8 +320,8 @@ ET_EXPERIMENTAL inline bool valid(
     return false;
   }
   for (size_t i = 0; i < geometry.layers.size(); ++i) {
-    if (geometry.layers[i].head_dim % storage_group_size(cfg.storage_for(i)) !=
-        0) {
+    if (!fills_storage_groups(
+            cfg.storage_for(i), geometry.layers[i].head_dim)) {
       return false;
     }
   }
