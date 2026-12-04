@@ -12,6 +12,8 @@
 #include <executorch/backends/webgpu/runtime/WebGPUUtils.h>
 #include <executorch/backends/webgpu/runtime/ops/sdpa_fd_decode/SdpaFdDecode.h>
 #include <executorch/backends/webgpu/runtime/ops/sdpa_fd_decode/sdpa_fd_reduce_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/sdpa_fd_decode/sdpa_fd_split_bias_half_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/sdpa_fd_decode/sdpa_fd_split_bias_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/sdpa_fd_decode/sdpa_fd_split_half_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/sdpa_fd_decode/sdpa_fd_split_wgsl.h>
 
@@ -207,7 +209,8 @@ SdpaFdDecodeResources record_sdpa_fd_decode_dispatches(
     const WebGPUTensor& k_cache,
     const WebGPUTensor& v_cache,
     const WebGPUTensor& out,
-    const SdpaFdDecodeState& state) {
+    const SdpaFdDecodeState& state,
+    const WebGPUTensor* attn_mask) {
   const size_t dispatch_begin = graph.num_dispatches();
 
   // Scratch: per-(head,split) partials at kSdpaFdMaxSplits stride.
@@ -223,21 +226,29 @@ SdpaFdDecodeResources record_sdpa_fd_decode_dispatches(
   // Pass 1: split (Hq*num_splits WGs) -> writes part_o, part_ml.
   FdSplitParams sp = make_split_params(state);
   WGPUBuffer ub_split = graph.make_uniform_buffer(&sp, sizeof(sp));
-  BufferBinding split_bindings[5] = {
+  BufferBinding split_bindings[6] = {
       {part_o, po_floats * sizeof(float)},
       {part_ml, pml_floats * sizeof(float)},
       {q.buffer, q.nbytes},
       {k_cache.buffer, k_cache.nbytes},
-      {v_cache.buffer, v_cache.nbytes}};
+      {v_cache.buffer, v_cache.nbytes},
+      {nullptr, 0}};
   const char* split_shader = kSdpaFdSplitWGSL;
-  if (graph.kv_f16()) {
+  uint32_t n_split_bindings = 5;
+  if (attn_mask != nullptr) {
+    // Decode reads row 0 of the [S, L] additive mask.
+    split_bindings[5] = {attn_mask->buffer, attn_mask->nbytes};
+    n_split_bindings = 6;
+    split_shader =
+        graph.kv_f16() ? kSdpaFdSplitBiasHalfWGSL : kSdpaFdSplitBiasWGSL;
+  } else if (graph.kv_f16()) {
     split_shader = kSdpaFdSplitHalfWGSL;
   }
   build_dispatch(
       graph,
       split_shader,
       split_bindings,
-      5,
+      n_split_bindings,
       2,
       ub_split,
       sizeof(sp),
@@ -268,19 +279,15 @@ SdpaFdDecodeResources record_sdpa_fd_decode_dispatches(
 }
 
 void write_sdpa_fd_decode_uniforms(
-    WGPUQueue queue,
+    WebGPUGraph& graph,
     const SdpaFdDecodeResources& resources,
     const SdpaFdDecodeState& state) {
   FdSplitParams split_params = make_split_params(state);
   FdReduceParams reduce_params = make_reduce_params(state);
-  wgpuQueueWriteBuffer(
-      queue, resources.split_uniform, 0, &split_params, sizeof(split_params));
-  wgpuQueueWriteBuffer(
-      queue,
-      resources.reduce_uniform,
-      0,
-      &reduce_params,
-      sizeof(reduce_params));
+  graph.write_params(
+      resources.split_uniform, 0, &split_params, sizeof(split_params));
+  graph.write_params(
+      resources.reduce_uniform, 0, &reduce_params, sizeof(reduce_params));
 }
 
 } // namespace executorch::backends::webgpu
