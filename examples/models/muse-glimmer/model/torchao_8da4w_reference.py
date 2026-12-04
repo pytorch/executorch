@@ -77,14 +77,28 @@ def _packed_to_copy(func, types, args, kwargs):
     return w._apply_fn_to_data(lambda t: func(t, **opts))
 
 
+def quantize_per_token_int8(x):
+    """Quantize x rounded to BF16 to symmetric per-token INT8 along the last dim.
+
+    Returns integer-valued FP32 codes in [-127, 127] and the FP16-rounded scale
+    as FP32 [..., 1]; codes.to(torch.int8) and scale.half() are exact. The scale
+    multiplies the row amax by FP32(1/127), as PyTorch's CUDA division by a
+    constant does, so CPU and CUDA agree. Codes use true division by the scale
+    and round half to even.
+    """
+    x = x.bfloat16().float()
+    scale = (x.abs().amax(-1, keepdim=True) * (1 / 127)).clamp_min(2**-24)
+    scale = scale.half().float()
+    return (x / scale).round().clamp(-127, 127), scale
+
+
 def _packed_linear(input, weight, bias=None):
     if input.dtype not in (torch.bfloat16, torch.float32):
         raise ValueError("packed linear expects BF16 or FP32 input")
-    x = input.bfloat16().float()
-    scale = (x.abs().amax(-1, keepdim=True) / 127).clamp_min(2**-24).half().float()
+    codes, scale = quantize_per_token_int8(input)
     if not torch.isfinite(scale).all():
         raise ValueError("Per-token FP16 activation scale is not finite")
-    x = ((x / scale).round().clamp(-127, 127) * scale).bfloat16()
+    x = (codes * scale).bfloat16()
     tiles = []
     for i in range(0, weight.shape[0], 128):
         rows = slice(i, i + 128)

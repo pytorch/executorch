@@ -6,11 +6,18 @@
 
 """Run with python -m executorch.backends.mlx.custom_kernel_ops.test.test_packed_int4_linear run -v."""
 
+import subprocess
+
 import torch
 from executorch.backends.mlx.custom_kernel_ops.packed_int4_linear import (
     packed_int4_linear,
+    packed_int4_linear_raw,
 )
-from executorch.backends.mlx.test.test_utils import OpTestCase
+from executorch.backends.mlx.test.test_utils import (
+    find_op_test_runner,
+    load_tensors_from_bin,
+    OpTestCase,
+)
 from torch import nn
 
 
@@ -33,7 +40,8 @@ class PackedInt4LinearKernelTest(OpTestCase):
     @classmethod
     def get_test_configs(cls):
         return [
-            *GroupScaleKernelTest.get_test_configs(),
+            *CompactKernelTest.get_test_configs(),
+            RuntimeWeightTest(),
             cls((), n=7, k=64, group_size=32),  # unbatched vector
             cls((1,), n=1, k=32, group_size=32),  # scalar, single metadata element
             cls((5,), n=9, k=128, group_size=64),  # four-row SIMD with a row tail
@@ -82,6 +90,23 @@ class PackedInt4LinearKernelTest(OpTestCase):
         return nn.functional.linear(x, weight)
 
 
+class RuntimeWeightTest(PackedInt4LinearKernelTest):
+    """An eligible matrix shape can still have runtime weights that cannot be prepacked."""
+
+    expected_node_counts = {"MetalKernelNode": 2, "NaxAvailableNode": 0}
+
+    def __init__(self):
+        super().__init__((17,), n=64, k=512, group_size=256)
+        self.name += "_raw_runtime_weights"
+
+    def create_model(self):
+        class RawLinear(nn.Module):
+            def forward(self, x, codes, scale, offset):
+                return packed_int4_linear_raw(x, codes, scale, offset)
+
+        return RawLinear()
+
+
 class DynamicPackedInt4LinearKernelTest(PackedInt4LinearKernelTest):
     """Vary batch and sequence across the 4-row and 16-row dispatch thresholds."""
 
@@ -109,15 +134,17 @@ class DynamicPackedInt4LinearKernelTest(PackedInt4LinearKernelTest):
         return self.inputs_for_shape(self.batch_shape)
 
 
-class GroupScaleKernelTest(OpTestCase):
-    expected_node_counts = {"MetalKernelNode": 2}
-    rtol = 0.008  # At most one BF16 ULP away from the FP64 group-dot oracle.
+class CompactKernelTest(OpTestCase):
+    rtol = 0.008  # One BF16 ULP for accumulation order.
     atol = 2e-5
 
     def __init__(self, rows, channels=64):
         self.rows = rows
         self.channels = channels
-        self.name = f"packed_int4_linear_group_scale_m{rows}_n{channels}"
+        self.name = f"packed_int4_linear_compact_m{rows}_n{channels}"
+        self.expected_node_counts = {
+            "MetalKernelNode": 4 if rows >= 16 and channels % 64 == 0 else 2
+        }
 
     @classmethod
     def get_test_configs(cls):
@@ -127,7 +154,7 @@ class GroupScaleKernelTest(OpTestCase):
             cls(16),
             cls(33),
             cls(32, 9),
-            *(DynamicGroupScaleTest(m) for m in (0, 1, 3, 4, 15, 16, 33)),
+            *(DynamicCompactTest(m) for m in (0, 1, 3, 4, 15, 16, 33)),
         ]
 
     def create_model(self):
@@ -142,11 +169,20 @@ class GroupScaleKernelTest(OpTestCase):
         codes = torch.randint(
             256, (self.channels, 384), dtype=torch.uint8, generator=gen
         )
-        # Constant-code and zero-weight groups exercise the singular weight fit.
-        codes[0, :128] = 0x55
         scale = torch.rand(self.channels, 3, generator=gen).half()
-        scale[:, -1] = 0
         offset = (torch.rand(self.channels, 3, generator=gen) * 6 - 8).half()
+        # Exact BF16 operand rounding leaves 2**-11 in the witness channel;
+        # the integer dot with the same nibble codes cancels exactly.
+        codes[0].zero_()
+        codes[0, :2] = torch.tensor([0x21, 0x03])
+        scale[0, 0] = 0.1
+        offset[0].zero_()
+        # Channel one selects a single activation whose fitted gain changes
+        # the rounded output by one BF16 ULP.
+        codes[1].zero_()
+        codes[1, 0] = 1
+        scale[1].fill_(1)
+        offset[1].zero_()
         self.weight = Int4WeightInt8ActTensor(codes, scale, offset, 256)
         model = nn.Sequential(nn.Linear(768, self.channels, bias=False))
         model[0].weight = nn.Parameter(self.weight, requires_grad=False)
@@ -157,46 +193,77 @@ class GroupScaleKernelTest(OpTestCase):
         x = torch.randn(
             self.rows, 768, generator=torch.Generator().manual_seed(53)
         ).bfloat16()
-        x[::3, 256:512] = 0
+        if self.rows:
+            x[0].zero_()
+            x[0, :3] = torch.tensor([1, -2, 1])
+            x[0, -1] = 127
         if self.rows > 1:
-            x[1] = 0
+            x[1].zero_()
+        if self.rows > 2:
+            x[2].zero_()
+            x[2, :6] = torch.tensor([127, 0.5, 1.5, -1.5, 2.5, -3.5])
+        if self.rows > 3:
+            x[3].fill_(0.30078125)
+            x[3, 0] = 0.158203125
         return (x,)
 
-    def compute_expected_outputs(self, model, test_inputs):
-        (x,) = test_inputs
-        torchao = nn.functional.linear(x, self.weight)
-        # Independent least-squares projections of the actual rounded operands.
-        w = self.weight._rows(torch.arange(self.channels)).double().reshape(-1, 3, 256)
-        p = self.weight.codes
-        c = torch.stack((p & 15, p >> 4), -1).reshape_as(w).double()
-        centered = c - c.mean(-1, keepdim=True)
-        slope = (centered * w).sum(-1, keepdim=True) / centered.square().sum(
-            -1, keepdim=True
-        ).clamp_min(1)
-        fitted_w = (slope * centered + w.mean(-1, keepdim=True)).flatten(1)
-        s = (
-            (x.float().abs().amax(-1, keepdim=True) / 127)
-            .clamp_min(2**-24)
-            .half()
-            .double()
+    def compare_with_actual(self, actual_output_path, use_dtype_tolerances=False):
+        passed, message = super().compare_with_actual(
+            actual_output_path, use_dtype_tolerances
         )
-        a = (x.double() / s).round().clamp(-127, 127).reshape(-1, 3, 256)
-        target = (a * s.unsqueeze(-1)).bfloat16().double()
-        gain = (a * target).sum(-1, keepdim=True) / a.square().sum(
+        if passed and self.rows > 3:
+            actual = load_tensors_from_bin(actual_output_path)[0][3, 1].item()
+            if actual != self.gain_witness:
+                return (
+                    False,
+                    f"Token gain witness: expected {self.gain_witness}, got {actual}",
+                )
+        return passed, message
+
+    def compute_expected_outputs(self, model, test_inputs):
+        from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import (
+            quantize_per_token_int8,
+        )
+
+        (x,) = test_inputs
+        eager = nn.functional.linear(x, self.weight)
+        if self.rows:
+            assert eager[0, 0] == 2**-11
+        self.gain_witness = 0.1591796875
+        if (
+            self.rows < 16
+            or self.channels % 64
+            or subprocess.check_output(
+                [find_op_test_runner(), "--has-nax"], text=True
+            ).strip()
+            == "0"
+        ):
+            return eager
+
+        # Independent FP64 compact oracle from the checkpoint's unsigned codes.
+        q, s = quantize_per_token_int8(x)
+        q = q.double()
+        target = (q * s).bfloat16().double()
+        gain = (q * target).sum(-1, keepdim=True) / q.square().sum(
             -1, keepdim=True
         ).clamp_min(1)
-        expected = ((a * gain).flatten(1) @ fitted_w.T).bfloat16()
-        assert (
-            expected.float() - torchao.float()
-        ).norm() <= 0.01 * torchao.float().norm()
+        p = self.weight.codes
+        c = torch.stack((p & 15, p >> 4), -1).reshape(self.channels, 3, 256).double()
+        w = (
+            c + self.weight.offset.double().unsqueeze(-1)
+        ) * self.weight.scale.double().unsqueeze(-1)
+        expected = (gain * (q @ w.flatten(1).T)).bfloat16()
+        assert expected[0, 0] == 0
+        self.gain_witness = 0.158203125
+        assert expected[3, 1] == self.gain_witness
+        assert (expected.float() - eager.float()).norm() <= 0.01 * eager.float().norm()
         return expected
 
 
-class DynamicGroupScaleTest(GroupScaleKernelTest):
-    expected_node_counts = {"MetalKernelNode": 4, "IfNode": 2}
-
+class DynamicCompactTest(CompactKernelTest):
     def __init__(self, rows):
         super().__init__(rows)
+        self.expected_node_counts = {"MetalKernelNode": 6, "NaxAvailableNode": 1}
         self.name += "_dynamic"
 
     def get_dynamic_shapes(self):

@@ -6,9 +6,9 @@
 
 """MLX packed INT4 linear.
 
-The default overload receives BF16 activations after per-token A8 QDQ, unsigned
-packed codes and the original FP16 scale/offset. The group_scale overload takes
-the activation before QDQ, signed packed codes and fitted FP32 slope/intercept.
+The default overload takes post-QDQ activations. The raw overload selects the
+compact integer matrix kernel at runtime for wide prefill on NAX-capable GPUs.
+Both paths consume the original packed weights and FP16 checkpoint metadata.
 """
 
 import torch
@@ -22,16 +22,17 @@ from executorch.backends.mlx.builder.op_helpers import (
 )
 from executorch.backends.mlx.builder.op_registry import REGISTRY
 from executorch.backends.mlx.builder.program_builder import MLXProgramBuilder
-from executorch.backends.mlx.builder.slot_manager import Slot
+from executorch.backends.mlx.builder.slot_manager import IdSpace, Slot
 from executorch.backends.mlx.custom_kernel_ops import (
     packed_int4_linear_shaders as shaders,
 )
 from executorch.backends.mlx.serialization.mlx_graph_schema import (
     IntOrVid,
     MetalKernelNode,
+    NaxAvailableNode,
     ReshapeNode,
 )
-from torch import nn, Tensor
+from torch import Tensor
 from torch.fx import Node
 
 
@@ -119,18 +120,24 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
         raise ValueError("packed_int4_linear requires static weight dimensions")
     slots = P.args(node)
     out = P.make_or_get_slot(node)
-    lit = IntOrVid.from_literal
     leading = emit_shape(P, node.args[0], slots[0], end_dim=-1)
     rows = emit_product(P, leading)
+
+    _emit_exact(P, slots, out, leading, rows, n, k, group)
+    return out
+
+
+def _emit_exact(P, slots, out, leading, rows, n, k, group, *, signed=False):
+    lit = IntOrVid.from_literal
 
     def emit(name, source, header, grid_x, grid_y, threads, **extra):
         _emit_kernel(
             P,
             name,
             source,
-            header,
+            "#define SIGNED_NIBBLES 1\n" + header if signed else header,
             dict(zip(("x", "codes", "scales", "offsets"), slots)),
-            {"out": (out, x.dtype, [*leading, lit(n)])},
+            {"out": (out, torch.bfloat16, [*leading, lit(n)])},
             [lit(grid_x), grid_y],
             threads,
             {"K": k, "N": n, "GS": group, **extra},
@@ -185,209 +192,144 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
         small()
     else:
         emit_if_else(P, emit_floordiv(P, rows, lit(16)), tiled, small)
-    return out
 
 
-GROUP_SIZE = 256
+def packed_int4_linear_raw(x, codes, scale, offset):
+    return torch.ops.mlx.packed_int4_linear.raw(x.bfloat16(), codes, scale, offset)
 
 
-def _fit_weights(codes, scale, offset):
-    """Fit BF16((q + offset) * scale) to slope * (q - 8) + intercept.
+@torch.library.custom_op("mlx::packed_int4_linear.raw", mutates_args=())
+def _raw(x: Tensor, codes: Tensor, scale: Tensor, offset: Tensor) -> Tensor:
+    """Eager BF16 reference for the backend approximation."""
+    from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import (
+        quantize_per_token_int8,
+    )
 
-    Only 16 reconstructed weights exist per group. Weight their moments by
-    the observed nibble counts. Bound temporary storage independently of N.
-    """
-    n, groups = scale.shape
-    slope = scale.new_empty((groups, n), dtype=torch.float32)
-    intercept = torch.empty_like(slope)
-    if codes.is_meta:
-        return slope, intercept
-    levels = torch.arange(16, dtype=torch.float32, device=codes.device)
-    signed = levels.double() - 8
-    for start in range(0, n, 128):
-        rows = slice(start, start + 128)
-        packed = codes[rows].reshape(-1, groups, GROUP_SIZE // 2)
-        counts = codes.new_zeros((*packed.shape[:2], 16), dtype=torch.int32)
-        ones = torch.ones_like(packed, dtype=torch.int32)
-        counts.scatter_add_(-1, (packed & 15).long(), ones)
-        counts.scatter_add_(-1, (packed >> 4).long(), ones)
-        target = (
-            ((levels + offset[rows, :, None].float()) * scale[rows, :, None].float())
-            .bfloat16()
-            .double()
-        )
-        freq = counts.double() / GROUP_SIZE
-        mean_c = (freq * signed).sum(-1, keepdim=True)
-        mean_w = (freq * target).sum(-1, keepdim=True)
-        centered = signed - mean_c
-        var = (freq * centered.square()).sum(-1)
-        cov = (freq * centered * (target - mean_w)).sum(-1)
-        # A constant group is represented exactly by its intercept.
-        b = torch.where(var > 0, cov / var.clamp_min(1e-20), 0.0)
-        slope[:, rows] = b.T
-        intercept[:, rows] = (mean_w.squeeze(-1) - b * mean_c.squeeze(-1)).T
-    return slope, intercept
+    q, s = quantize_per_token_int8(x)
+    return packed_int4_linear((q * s).bfloat16(), codes, scale, offset)
 
 
-class GroupScaleLinear(nn.Module):
-    @classmethod
-    def from_weight(cls, weight):
-        if (
-            weight.group_size != GROUP_SIZE
-            or weight.shape[1] <= GROUP_SIZE
-            or weight.shape[0] < 8
-        ):
-            return None
-        return cls(weight)
-
-    def __init__(self, weight):
-        super().__init__()
-        codes = weight.codes.detach()
-        slope, intercept = _fit_weights(
-            codes, weight.scale.detach(), weight.offset.detach()
-        )
-        # Flipping each nibble's sign bit converts unsigned q to signed q-8.
-        self.register_buffer("codes", codes ^ 0x88)
-        self.register_buffer("slope", slope)
-        self.register_buffer("intercept", intercept)
-
-    def forward(self, x):
-        return group_scale_linear(x.bfloat16(), self.codes, self.slope, self.intercept)
+_raw.register_fake(_fake)
 
 
-def _validate_group_scale(x, codes, slope, intercept):
-    if (
-        x.dtype != torch.bfloat16
-        or codes.dtype != torch.uint8
-        or x.ndim < 1
-        or codes.ndim != 2
-    ):
-        raise ValueError("expected BF16 x[..., K] and uint8 packed codes[N, K/2]")
-    n, packed_k = codes.shape
-    k = x.shape[-1]
-    if k != 2 * packed_k or k % GROUP_SIZE or k <= GROUP_SIZE or n < 8:
-        raise ValueError(
-            "expected multiple 256-element groups, matching K, and at least 8 channels"
-        )
-    if (
-        slope.dtype != torch.float32
-        or intercept.dtype != slope.dtype
-        or slope.shape != (k // GROUP_SIZE, n)
-        or intercept.shape != slope.shape
-    ):
-        raise ValueError("expected FP32 slope and intercept with shape [K/256, N]")
-
-
-@torch.library.custom_op("mlx::packed_int4_linear.group_scale", mutates_args=())
-def group_scale_linear(
-    x: Tensor, codes: Tensor, slope: Tensor, intercept: Tensor
-) -> Tensor:
-    _validate_group_scale(x, codes, slope, intercept)
-    k = x.shape[-1]
-    groups = k // GROUP_SIZE
-    xf = x.float()
-    scale = (xf.abs().amax(-1, keepdim=True) / 127).clamp_min(2**-24).half().float()
-    a = (xf / scale).round().clamp(-127, 127)
-    r = a * scale
-    a = a.reshape(-1, groups, GROUP_SIZE)
-    error = (r.bfloat16().float() - r).reshape_as(a)
-    gain = scale.reshape(-1, 1) + (a * error).sum(-1) / a.square().sum(-1).clamp_min(1)
-    outputs = []
-    for start in range(0, codes.shape[0], 128):
-        rows = slice(start, start + 128)
-        p = codes[rows] ^ 0x88
-        c = (
-            torch.stack((p & 15, p >> 4), dim=-1)
-            .reshape(-1, groups, GROUP_SIZE)
-            .float()
-            - 8
-        )
-        dot = torch.einsum("mgk,ngk->mgn", a, c)
-        y = gain.unsqueeze(-1) * (
-            dot * slope[:, rows] + a.sum(-1, keepdim=True) * intercept[:, rows]
-        )
-        outputs.append(y.sum(1).bfloat16())
-    return torch.cat(outputs, dim=-1).reshape(*x.shape[:-1], codes.shape[0])
-
-
-@group_scale_linear.register_fake
-def _fake_group_scale(x, codes, slope, intercept):
-    _validate_group_scale(x, codes, slope, intercept)
-    return x.new_empty((*x.shape[:-1], codes.shape[0]))
-
-
-@REGISTRY.register(target=[torch.ops.mlx.packed_int4_linear.group_scale])
-def _lower_group_scale(P: MLXProgramBuilder, node: Node) -> Slot:
-    x, codes, slope, intercept = (arg.meta["val"] for arg in node.args)
-    _validate_group_scale(x, codes, slope, intercept)
-    x_slot, code_slot, slope_slot, intercept_slot = P.args(node)
+@REGISTRY.register(target=[torch.ops.mlx.packed_int4_linear.raw])
+def _lower_raw(P: MLXProgramBuilder, node: Node) -> Slot:
+    x, codes, scale, offset = (arg.meta["val"] for arg in node.args)
+    _validate(x, codes, scale, offset)
+    slots = P.args(node)
     out = P.make_or_get_slot(node)
-    lit = IntOrVid.from_literal
-    leading = emit_shape(P, node.args[0], x_slot, end_dim=-1)
+    leading = emit_shape(P, node.args[0], slots[0], end_dim=-1)
     rows = emit_product(P, leading)
-    n, k = codes.shape[0], x.shape[-1]
-    groups = k // GROUP_SIZE
-    shape = [*leading, lit(n)]
-    _, a_slot = P.make_tmp_slot()
-    _, gains_slot = P.make_tmp_slot()
+    n, packed_k = codes.shape
+    k = 2 * packed_k
+    group = k // scale.shape[1]
+    lit = IntOrVid.from_literal
 
-    template_args = {"K": k, "N": n, "G": groups}
+    # The NAX instruction accepts signed INT4 with signed INT8. Store a
+    # single recentered copy and flip the sign bit in registers for BF16 dots.
+    weight_nodes = node.args[1:]
+    signed = (
+        group == 256
+        and n % 64 == 0
+        and all(
+            w.op == "placeholder" and slot.id_space == IdSpace.Constant
+            for w, slot in zip(weight_nodes, slots[1:])
+        )
+    )
+    if signed:
+        (code_key, original), (scale_key, ws), (offset_key, wo) = (
+            P.get_placeholder_target_and_tensor(w) for w in weight_nodes
+        )
+        slots = list(slots)
+        slots[1] = P.make_or_get_constant(code_key + "_signed_int4", original ^ 0x88)
+        slots[2] = P.make_or_get_constant(scale_key + "_group_major", ws.T.contiguous())
+        for w in weight_nodes[:2]:
+            if len(w.users) == 1:
+                P.release_placeholder_tensor(w)
 
-    def emit_group_dot(tiled):
-        # MPP consumes full activation tiles. Padding also makes its last
-        # group-scale load valid when dynamic M ends partway through a tile.
-        blocks = emit_ceil_div(P, rows, 32) if tiled else rows
-        padded = emit_product(P, [blocks, lit(32)]) if tiled else rows
+    def exact():
+        _, xq = P.make_tmp_slot()
         _emit_kernel(
             P,
-            "group_quantize",
-            shaders.GROUP_QUANTIZE,
-            shaders.GROUP_HEADER,
-            {"x": x_slot},
+            "activation_qdq",
+            shaders.ACTIVATION_QDQ,
+            shaders.ACTIVATION_HEADER,
+            {"x": slots[0]},
+            {"xq": (xq, torch.bfloat16, [*leading, lit(k)])},
+            [lit(256), rows],
+            256,
+            {"K": k},
+        )
+        _emit_exact(P, [xq, *slots[1:]], out, leading, rows, n, k, group, signed=signed)
+
+    def compact():
+        # Compute the offset contribution with a small [M,G] @ [G,N]
+        # product. The integer dot's inner loop only applies the weight scale.
+        bias = P.make_or_get_constant(
+            f"{scale_key}_{offset_key}_compact_bias",
+            ((wo.float() + 8) * ws.float()).T.contiguous(),
+        )
+        groups = k // group
+        blocks = emit_ceil_div(P, rows, 32)
+        padded = emit_product(P, [blocks, lit(32)])
+        _, a = P.make_tmp_slot()
+        _, sums = P.make_tmp_slot()
+        _, gain = P.make_tmp_slot()
+        _emit_kernel(
+            P,
+            "compact_quantize",
+            shaders.COMPACT_QUANTIZE,
+            shaders.ACTIVATION_HEADER,
+            {"x": slots[0]},
             {
-                "a": (a_slot, torch.int8, [padded, lit(k)]),
-                "params": (gains_slot, torch.float32, [padded, lit(2), lit(groups)]),
+                "a": (a, torch.int8, [padded, lit(k)]),
+                "sums": (sums, torch.float32, [padded, lit(groups)]),
+                "gain": (gain, torch.float32, [padded]),
             },
             [lit(256), padded],
             256,
-            template_args,
+            {"K": k, "G": groups},
         )
         _emit_kernel(
             P,
-            "group_matrix" if tiled else "group_vector",
-            shaders.GROUP_MATRIX if tiled else shaders.GROUP_VECTOR,
-            shaders.GROUP_TILE_HEADER if tiled else shaders.GROUP_HEADER,
+            "compact_matrix",
+            shaders.COMPACT_MATRIX,
+            shaders.COMPACT_HEADER,
             {
-                "a": a_slot,
-                "params": gains_slot,
-                "codes": code_slot,
-                "slope": slope_slot,
-                "intercept": intercept_slot,
-                "x": x_slot,
+                "a": a,
+                "sums": sums,
+                "gain": gain,
+                "codes": slots[1],
+                "scales": slots[2],
+                "biases": bias,
+                "x": slots[0],
             },
-            {"out": (out, torch.bfloat16, shape)},
-            [lit(64 * ((n + 63) // 64) if tiled else 32 * n), blocks],
-            64 if tiled else 128,
-            template_args,
+            {"out": (out, torch.bfloat16, [*leading, lit(n)])},
+            [lit(64 * (n // 64)), blocks],
+            64,
+            {"N": n, "K": k, "G": groups},
         )
 
     def nonempty():
-        if n % 64:
-            emit_group_dot(False)
-        else:
-            emit_if_else(
-                P,
-                emit_floordiv(P, rows, lit(4)),
-                lambda: emit_group_dot(True),
-                lambda: emit_group_dot(False),
-            )
+        wide = emit_floordiv(P, rows, lit(16))
+        if not signed or (not wide.is_vid and not wide.literal):
+            exact()
+            return
+        _, has_nax = P.make_tmp_value_slot()
+        P.emit(NaxAvailableNode(out=P.slot_to_vid(has_nax)))
+        eligible = emit_product(P, [wide, P.to_int_or_vid(has_nax)])
+        emit_if_else(P, eligible, compact, exact)
 
     emit_if_else(
         P,
         rows,
         nonempty,
         lambda: P.emit(
-            ReshapeNode(x=P.slot_to_tid(x_slot), out=P.slot_to_tid(out), shape=shape)
+            ReshapeNode(
+                x=P.slot_to_tid(slots[0]),
+                out=P.slot_to_tid(out),
+                shape=[*leading, lit(n)],
+            )
         ),
     )
     return out

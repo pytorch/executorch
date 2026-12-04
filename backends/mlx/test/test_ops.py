@@ -8824,7 +8824,7 @@ class TorchAO8da4wLinearTest(OpTestCase):
 
     name = "torchao_8da4w_linear"
     rtol = atol = 0
-    expected_node_counts = {"MetalKernelNode": 1}
+    expected_node_counts = {"MetalKernelNode": 2}
 
     def __init__(self, rows: int = 2):
         self.rows = rows

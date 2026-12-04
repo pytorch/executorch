@@ -17,6 +17,7 @@
 #include <vector>
 
 #include <mlx/array.h>
+#include <mlx/backend/metal/metal.h>
 #include <mlx/fast.h>
 #include <mlx/mlx.h>
 #include <mlx/ops.h>
@@ -2641,6 +2642,11 @@ class Interpreter {
         break;
       case OpCode::LOG_ADD_EXP:
         ops::exec_logaddexp(std::get<LogAddExpNode>(instr.node), st, s);
+        break;
+      case OpCode::NAX_AVAILABLE:
+        st.set_value(
+            std::get<NaxAvailableNode>(instr.node).out,
+            static_cast<int32_t>(::mlx::core::metal::is_nax_available()));
         break;
       case OpCode::FLOOR_DIVIDE:
         ops::exec_floor_divide(std::get<FloorDivideNode>(instr.node), st, s);

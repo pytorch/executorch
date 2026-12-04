@@ -50,17 +50,14 @@ def validate_torchao_export(
 
 def transform_torchao_model_for_mlx(model) -> None:
     from executorch.backends.mlx.custom_kernel_ops.packed_int4_linear import (
-        GroupScaleLinear,
-        packed_int4_linear,
+        packed_int4_linear_raw,
     )
     from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (
         replace_8da4w_weights,
     )
 
     replace_8da4w_weights(
-        model,
-        packed_linear=packed_int4_linear,
-        prepare_linear=GroupScaleLinear.from_weight,
+        model, packed_linear=packed_int4_linear_raw, quantize_activations=False
     )
 
 
