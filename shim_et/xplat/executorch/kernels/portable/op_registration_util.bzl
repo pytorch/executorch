@@ -439,7 +439,6 @@ ATEN_OPS = (
         name = "op_cat",
         deps = [
             "//executorch/kernels/portable/cpu/util:copy_ops_util",
-            ":scalar_utils",
         ],
     ),
     op_target(

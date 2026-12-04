@@ -11,6 +11,10 @@
 // Exercise policy dispatch while the legacy selection hook is active.
 static int legacy_dispatch_checks = 0;
 #define ET_INTERNAL_CHECK_SELECTIVE_BUILD(dtype) (++legacy_dispatch_checks)
+#include <executorch/runtime/core/exec_aten/util/scalar_type_util.h>
+
+// ATen headers can introduce this namespace before dtype dispatch is included.
+namespace executorch::runtime::aten {}
 #include <executorch/runtime/core/exec_aten/util/dtype_dispatch.h>
 
 #include <executorch/runtime/kernel/kernel_runtime_context.h>
@@ -27,10 +31,11 @@ TEST(DtypeDispatchTest, ExcludedBodiesAreNotInstantiated) {
   KernelRuntimeContext ctx;
   constexpr auto dtypes = dtype_bit(ScalarType::Char);
   int bytes = 0;
-  ET_SWITCH(REALHBBF16, dtypes, ScalarType::Char, ctx, "diagnostic", T, [&] {
-    static_assert(std::is_same_v<T, int8_t>);
-    bytes = sizeof(T);
-  });
+  ET_SELECTIVE_SWITCH(
+      REALHBBF16, dtypes, ScalarType::Char, ctx, "diagnostic", T, [&] {
+        static_assert(std::is_same_v<T, int8_t>);
+        bytes = sizeof(T);
+      });
   EXPECT_EQ(bytes, 1);
   EXPECT_EQ(ctx.failure_state(), Error::Ok);
 }
@@ -39,7 +44,7 @@ TEST(DtypeDispatchTest, ExcludedDtypeDies) {
   KernelRuntimeContext ctx;
   constexpr auto dtypes = dtype_bit(ScalarType::Char);
   ET_EXPECT_DEATH(
-      ET_SWITCH(
+      ET_SELECTIVE_SWITCH(
           REALHBBF16,
           dtypes,
           ScalarType::Float,
@@ -53,7 +58,7 @@ TEST(DtypeDispatchTest, ExcludedDtypeDies) {
 TEST(DtypeDispatchTest, UnsupportedDtypeFailsContext) {
   KernelRuntimeContext ctx;
   bool called = false;
-  ET_SWITCH(
+  ET_SELECTIVE_SWITCH(
       REALHBBF16,
       kAllDtypes,
       ScalarType::ComplexFloat,
@@ -72,9 +77,9 @@ TEST(DtypeDispatchTest, PoliciesBypassLegacyHookAndPermitWiderComputation) {
   Half input(2.0f);
   float output = 0;
   legacy_dispatch_checks = 0;
-  ET_SWITCH(
+  ET_SELECTIVE_SWITCH(
       REALB, kAllDtypes, ScalarType::Float, ctx, "diagnostic", Compute, [&] {
-        ET_SWITCH(
+        ET_SELECTIVE_SWITCH(
             REALHBBF16,
             storage,
             ScalarType::Half,
@@ -97,9 +102,9 @@ TEST(DtypeDispatchTest, NestedPoliciesRetainCasts) {
   constexpr auto input_types = dtype_bit(ScalarType::Char);
   constexpr auto output_types = dtype_bit(ScalarType::Float);
   float output = 0;
-  ET_SWITCH(
+  ET_SELECTIVE_SWITCH(
       REALHBBF16, output_types, ScalarType::Float, ctx, "diagnostic", Out, [&] {
-        ET_SWITCH(
+        ET_SELECTIVE_SWITCH(
             REALHBBF16,
             input_types,
             ScalarType::Char,
@@ -128,7 +133,7 @@ TEST(DtypeDispatchTest, EvaluatesSelectorAndDiagnosticOnce) {
     ++name_evaluations;
     return "runtime diagnostic";
   };
-  ET_SWITCH(FLOAT, kAllDtypes, type(), ctx, name(), T, [&] {});
+  ET_SELECTIVE_SWITCH(FLOAT, kAllDtypes, type(), ctx, name(), T, [&] {});
   EXPECT_EQ(type_evaluations, 1);
   EXPECT_EQ(name_evaluations, 1);
 }

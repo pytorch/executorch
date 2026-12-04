@@ -8,6 +8,7 @@
 #include <c10/util/irange.h>
 
 #include <executorch/kernels/portable/cpu/util/reduce_util.h>
+#include <executorch/runtime/core/exec_aten/util/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 #include <executorch/runtime/platform/assert.h>
 
@@ -66,16 +67,18 @@ Tensor& flip_out(
   ArrayRef<bool> flip_dim(flip_dim_data, flip_dim_length);
 
   // @lint-ignore CLANGTIDY facebook-hte-CArray
-  static constexpr const char op_name[] = "flip_out";
+  static constexpr const char op_name[] = "flip.out";
+  constexpr auto dtypes = executorch::kernels::selected_tensor_dtypes(op_name);
 
-  ET_SWITCH_REALHBBF16_TYPES(in.scalar_type(), ctx, op_name, CTYPE, [&] {
-    const CTYPE* in_data = in.const_data_ptr<CTYPE>();
-    CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
+  ET_SELECTIVE_SWITCH(
+      REALHBBF16, dtypes, in.scalar_type(), ctx, op_name, CTYPE, [&] {
+        const CTYPE* in_data = in.const_data_ptr<CTYPE>();
+        CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
 
-    for (const auto ix : c10::irange(in.numel())) {
-      out_data[ix] = in_data[unflip_flat_ix(ix, in, flip_dim)];
-    }
-  });
+        for (const auto ix : c10::irange(in.numel())) {
+          out_data[ix] = in_data[unflip_flat_ix(ix, in, flip_dim)];
+        }
+      });
 
   return out;
 }

@@ -22,6 +22,7 @@ def define_common_targets():
             srcs = [],
             exported_headers = [
                 "dtype_dispatch.h",
+                "dtype_selection.h",
                 "scalar_type_util.h",
             ],
             visibility = ["PUBLIC"],
