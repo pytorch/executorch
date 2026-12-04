@@ -8,13 +8,17 @@ import math
 import operator
 from ctypes import c_float
 from dataclasses import dataclass
+from functools import partial
 
 import executorch.backends.espressif.ops.operators  # noqa: F401
 
 import torch
 from executorch.backends.espressif.scratch import get_scratch_queries
 from executorch.backends.espressif.target import EspKernelMode, EspTarget
-from executorch.backends.espressif.utils.quantization import quantize_multiplier
+from executorch.backends.espressif.utils.quantization import (
+    quantize_multiplier,
+    SOFTMAX_MAX_WIDTH,
+)
 from executorch.backends.transforms.fused_quant.graph_utils import get_qparams_from_node
 from executorch.backends.transforms.permute_pass_utils import get_arg
 from executorch.backends.transforms.utils import add_constant, get_constant
@@ -62,7 +66,11 @@ def _mul_multiplier(
 
 
 def _add_multipliers(
-    input1: _QParams, input2: _QParams, output: _QParams
+    input1: _QParams,
+    input2: _QParams,
+    output: _QParams,
+    *,
+    subtract: bool = False,
 ) -> tuple[int, ...] | None:
     left_shift = 20
     twice_max_scale = 2 * max(input1.scale, input2.scale)
@@ -85,7 +93,14 @@ def _add_multipliers(
     ).value
     if max_float1 + max_float2 > torch.finfo(torch.float32).max:
         return None
-    return *multipliers[0], *multipliers[1], left_shift, *multipliers[2]
+    input2_multiplier, input2_shift = multipliers[1]
+    return (
+        *multipliers[0],
+        -input2_multiplier if subtract else input2_multiplier,
+        input2_shift,
+        left_shift,
+        *multipliers[2],
+    )
 
 
 def _prepare_binary(node, params, target, rescale_fn) -> tuple | None:
@@ -136,7 +151,7 @@ def _prepare_binary(node, params, target, rescale_fn) -> tuple | None:
     )
 
 
-def _qparams(program, node, prefix):
+def _qparams(program, node, prefix, *, allow_output_clamp=False):
     params = get_qparams_from_node(node, prefix)
     dtype = torch.int8 if prefix == "out" else torch.float32
     if params is None or not params.is_per_tensor() or params.dtype != dtype:
@@ -156,7 +171,10 @@ def _qparams(program, node, prefix):
         raise ValueError(f"{node.name}: {prefix} scale must be finite and positive")
     if not -128 <= zero_point <= 127:
         raise ValueError(f"{node.name}: {prefix} has an invalid int8 zero point")
-    if (params.quant_min, params.quant_max) != (-128, 127):
+    if not (prefix == "out" and allow_output_clamp) and (
+        params.quant_min,
+        params.quant_max,
+    ) != (-128, 127):
         return None
     return _QParams(scale, zero_point)
 
@@ -169,6 +187,10 @@ _BINARY_LOWERINGS = {
     exir_ops.edge.fused_quant.add.default: (
         exir_ops.edge.esp_nn.quantized_add_int8.default,
         _add_multipliers,
+    ),
+    exir_ops.edge.fused_quant.sub.default: (
+        exir_ops.edge.esp_nn.quantized_add_int8.default,
+        partial(_add_multipliers, subtract=True),
     ),
 }
 
@@ -323,6 +345,157 @@ def _lower_avg_pool2d(program, node) -> bool:
     return True
 
 
+def _mean_multiplier(input_params, output_params, count):
+    try:
+        multiplier, shift = quantize_multiplier(
+            input_params.scale / output_params.scale / count
+        )
+    except ValueError:
+        return None
+    max_input = max(abs(-128 - input_params.zp), abs(127 - input_params.zp))
+    if shift < -30 or (count * max_input) << max(shift, 0) > torch.iinfo(
+        torch.int32
+    ).max - abs(output_params.zp):
+        return None
+    max_float_input = c_float(max_input * c_float(input_params.scale).value).value
+    rounding_bound = 1 - count * torch.finfo(torch.float32).eps
+    if (
+        rounding_bound <= 0
+        or max_float_input * count / rounding_bound > torch.finfo(torch.float32).max
+        or not math.isfinite(c_float(1.0 / output_params.scale).value)
+    ):
+        return None
+    return multiplier, shift
+
+
+def _lower_mean(program, node, target, kernel_mode) -> bool:
+    inp = get_arg(node, "inp", torch.fx.Node)
+    value = inp.meta.get("val")
+    if (
+        not isinstance(value, torch.Tensor)
+        or value.dim() != 4
+        or value.dtype != torch.int8
+        or any(type(dim) is not int or dim <= 0 for dim in value.shape)
+        or value.numel() > torch.iinfo(torch.int32).max
+        or not value.is_contiguous()
+        or get_arg(node, "dtype") not in (None, torch.float32)
+    ):
+        return False
+    dims = get_arg(node, "dim")
+    if (
+        not isinstance(dims, (tuple, list))
+        or len(dims) != 2
+        or any(type(dim) is not int or not -4 <= dim < 4 for dim in dims)
+        or sorted(dim % 4 for dim in dims) != [2, 3]
+    ):
+        return False
+    input_params, output_params = (
+        _qparams(program, node, prefix) for prefix in ("inp", "out")
+    )
+    if input_params is None or output_params is None:
+        return False
+    batch, channels, height, width = value.shape
+    multiplier = _mean_multiplier(input_params, output_params, height * width)
+    if multiplier is None:
+        return False
+    queries = get_scratch_queries(target, kernel_mode)
+    if (
+        queries is None
+        or queries.mean_scratch_size(height=height, width=width, channels=channels) != 0
+    ):
+        return False
+    graph = node.graph
+    with graph.inserting_before(node):
+        nhwc = graph.call_function(
+            exir_ops.edge.aten.permute_copy.default, (inp, [0, 2, 3, 1])
+        )
+        nhwc.meta["val"] = value.permute(0, 2, 3, 1).contiguous()
+        replacement = graph.call_function(
+            exir_ops.edge.esp_nn.quantized_mean_int8.default,
+            (nhwc, input_params.zp, output_params.zp, *multiplier),
+        )
+        replacement.meta = node.meta.copy()
+        replacement.meta["val"] = value.new_empty((batch, channels))
+        if get_arg(node, "keepdim"):
+            replacement = graph.call_function(
+                exir_ops.edge.aten.view_copy.default,
+                (replacement, [batch, channels, 1, 1]),
+            )
+            replacement.meta = node.meta.copy()
+    node.replace_all_uses_with(replacement)
+    graph.erase_node(node)
+    return True
+
+
+def _softmax_parameters(input_scale):
+    try:
+        multiplier, shift = quantize_multiplier(input_scale * (1 << 26))
+    except ValueError:
+        return None
+    if shift < 0:
+        return None
+    diff_min = -(((1 << 5) - 1) * (1 << 26) >> shift)
+    return multiplier, shift, diff_min
+
+
+def _lower_softmax(program, node, target, kernel_mode) -> bool:
+    inp = get_arg(node, "inp", torch.fx.Node)
+    value = inp.meta.get("val")
+    if (
+        not isinstance(value, torch.Tensor)
+        or value.dim() == 0
+        or value.dtype != torch.int8
+        or any(type(dim) is not int or dim <= 0 for dim in value.shape)
+        or value.numel() > torch.iinfo(torch.int32).max
+        or not value.is_contiguous()
+        or get_arg(node, "dim") not in (-1, value.dim() - 1)
+        or get_arg(node, "half_to_float")
+    ):
+        return False
+    width = value.shape[-1]
+    # Each exp(0) adds 2**19. Keep the vendor's final division exponent,
+    # 35 - clz(sum), below 31 for its signed int32 (1 << exponent) mask.
+    if width > SOFTMAX_MAX_WIDTH:
+        return False
+    input_params, output_params = (
+        _qparams(program, node, prefix) for prefix in ("inp", "out")
+    )
+    if (
+        input_params is None
+        or output_params is None
+        or output_params != _QParams(1 / 256, -128)
+    ):
+        return False
+    parameters = _softmax_parameters(input_params.scale)
+    if parameters is None:
+        return False
+    queries = get_scratch_queries(target, kernel_mode)
+    if queries is None:
+        return False
+    try:
+        size_query = queries.softmax_scratch_size
+    except AttributeError:
+        return False
+    num_rows = value.numel() // width
+    scratch_bytes = size_query(width=width, height=num_rows)
+    if not 0 <= scratch_bytes <= torch.iinfo(torch.int32).max:
+        raise RuntimeError("ESP-NN returned an invalid softmax scratch size")
+    with node.graph.inserting_before(node):
+        scratch = make_alloc_node(
+            program.graph_module,
+            value.new_empty((scratch_bytes,), dtype=torch.uint8),
+            None,
+        )
+        replacement = node.graph.call_function(
+            exir_ops.edge.esp_nn.quantized_softmax_int8.default,
+            (inp, num_rows, *parameters, scratch),
+        )
+    replacement.meta = node.meta.copy()
+    node.replace_all_uses_with(replacement)
+    node.graph.erase_node(node)
+    return True
+
+
 def _weighted_multipliers(input_params, output_params, weight, scales, bias):
     rescales = [
         quantize_multiplier(input_params.scale * scale / output_params.scale)
@@ -385,7 +558,8 @@ def _linear_kernel_args(program, node, constants):
             "input and output must be nonempty, static, contiguous int8 tensors"
         )
     input_params, output_params = (
-        _qparams(program, node, name) for name in ("inp", "out")
+        _qparams(program, node, name, allow_output_clamp=True)
+        for name in ("inp", "out")
     )
     if input_params is None or output_params is None:
         raise ValueError("input and output require constant per-tensor int8 qparams")
@@ -417,6 +591,8 @@ def _linear_kernel_args(program, node, constants):
         shift_node,
         -input_params.zp,
         output_params.zp,
+        get_arg(node, "out_quant_min"),
+        get_arg(node, "out_quant_max"),
     )
 
 
@@ -563,7 +739,8 @@ def _conv2d_kernel_args(program, node, constants, size_query, *, depthwise=False
     ):
         return None
     input_params, output_params = (
-        _qparams(program, node, name) for name in ("inp", "out")
+        _qparams(program, node, name, allow_output_clamp=True)
+        for name in ("inp", "out")
     )
     if input_params is None or output_params is None:
         return None
@@ -605,6 +782,8 @@ def _conv2d_kernel_args(program, node, constants, size_query, *, depthwise=False
         shift_node,
         -input_params.zp,
         output_params.zp,
+        get_arg(node, "out_quant_min"),
+        get_arg(node, "out_quant_max"),
         scratch,
     )
 
@@ -657,6 +836,13 @@ def _lower_conv2d(program, node, constants, target, kernel_mode):
     return True
 
 
+_UNARY_LOWERINGS = {
+    exir_ops.edge.fused_quant.avg_pool2d_channels_last.default: _lower_avg_pool2d,
+    exir_ops.edge.fused_quant.max_pool2d_with_indices_channels_last.default: _lower_max_pool2d,
+    **dict.fromkeys(_LUT_OPS, _lower_lut),
+}
+
+
 class LowerToEsp(ExportedProgramPassBase):
     """Lower supported fused-quant operators to ESP-NN."""
 
@@ -690,11 +876,22 @@ class LowerToEsp(ExportedProgramPassBase):
 
         modified = False
         for node in list(graph.nodes):
-            if node.target in _LUT_OPS:
-                modified |= _lower_lut(exported_program, node)
+            unary_lowering = _UNARY_LOWERINGS.get(node.target)
+            if unary_lowering is not None:
+                modified |= unary_lowering(exported_program, node)
+                continue
+            if node.target == exir_ops.edge.fused_quant._softmax.default:
+                modified |= _lower_softmax(
+                    exported_program, node, self.target, self.kernel_mode
+                )
                 continue
             if node.target == exir_ops.edge.fused_quant.linear.default:
                 modified |= _lower_linear(exported_program, node, constants)
+                continue
+            if node.target == exir_ops.edge.fused_quant.mean.dim:
+                modified |= _lower_mean(
+                    exported_program, node, self.target, self.kernel_mode
+                )
                 continue
             if (
                 node.target
@@ -704,29 +901,21 @@ class LowerToEsp(ExportedProgramPassBase):
                     exported_program, node, constants, self.target, self.kernel_mode
                 )
                 continue
-            if (
-                node.target
-                == exir_ops.edge.fused_quant.avg_pool2d_channels_last.default
-            ):
-                modified |= _lower_avg_pool2d(exported_program, node)
-                continue
-            if (
-                node.target
-                == exir_ops.edge.fused_quant.max_pool2d_with_indices_channels_last.default
-            ):
-                modified |= _lower_max_pool2d(exported_program, node)
-                continue
             lowering = _BINARY_LOWERINGS.get(node.target)
             if lowering is None:
                 continue
             if (
-                node.target == exir_ops.edge.fused_quant.add.default
+                node.target
+                in (
+                    exir_ops.edge.fused_quant.add.default,
+                    exir_ops.edge.fused_quant.sub.default,
+                )
                 and get_arg(node, "alpha") != 1
             ):
                 continue
             target, rescale_fn = lowering
             params = [
-                _qparams(exported_program, node, prefix)
+                _qparams(exported_program, node, prefix, allow_output_clamp=True)
                 for prefix in ("inp", "other", "out")
             ]
             if any(param is None for param in params):
@@ -736,7 +925,14 @@ class LowerToEsp(ExportedProgramPassBase):
                 continue
             target, args = prepared
             with graph.inserting_before(node):
-                replacement = graph.call_function(target, args)
+                replacement = graph.call_function(
+                    target,
+                    (
+                        *args,
+                        get_arg(node, "out_quant_min"),
+                        get_arg(node, "out_quant_max"),
+                    ),
+                )
             replacement.meta = node.meta.copy()
             node.replace_all_uses_with(replacement)
             graph.erase_node(node)

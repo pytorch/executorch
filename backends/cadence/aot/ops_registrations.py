@@ -539,6 +539,12 @@ lib.define(
 lib.define(
     "sdpa_bitwise_causal_mask_gen.out(Tensor positions, int key_length, *, Tensor(a!) out) -> Tensor(a!)"
 )
+lib.define(
+    "sdpa_bitwise_causal_mask_gen_bounded(Tensor positions, int key_length, int block) -> (Tensor out)"
+)
+lib.define(
+    "sdpa_bitwise_causal_mask_gen_bounded.out(Tensor positions, int key_length, int block, *, Tensor(a!) out) -> Tensor(a!)"
+)
 
 lib.define(
     "sdpa_bitwise_ring_mask_gen(Tensor positions, int sliding_window, int cache_length) -> Tensor"
@@ -3351,6 +3357,17 @@ def sdpa_bitwise_causal_mask_gen_meta(
     torch._check(key_length > 0, lambda: "key_length must be positive")
     torch._check(key_length % 8 == 0, lambda: "key_length must be a multiple of 8")
     return positions.new_empty((positions.numel(), key_length // 8), dtype=torch.uint8)
+
+
+@register_fake("cadence::sdpa_bitwise_causal_mask_gen_bounded")
+def sdpa_bitwise_causal_mask_gen_bounded_meta(
+    positions: torch.Tensor,
+    key_length: int,
+    block: int,
+) -> torch.Tensor:
+    torch._check(block > 0, lambda: "block must be positive")
+    torch._check(block % 8 == 0, lambda: "block must be a multiple of 8")
+    return sdpa_bitwise_causal_mask_gen_meta(positions, key_length)
 
 
 @register_fake("cadence::sdpa_bitwise_ring_mask_gen")

@@ -255,7 +255,7 @@ std::vector<uint8_t> make_linear_program(
 
 // For tests of quantized linears whose activation numerics aren't under test.
 constexpr GgmlEngineOptions kAllowActivationQuant{
-    .allow_activation_quant_for_weight_only = true};
+    .dequantize_weight_only_for_testing = false};
 
 // `weight_key` names the packaged block; `aliases` maps other keys to it.
 std::unique_ptr<GgmlEngineContext> make_context(
@@ -731,7 +731,7 @@ TEST(GgmlEngineTest, RepeatedExecutionsReadFreshInputs) {
     SCOPED_TRACE(max_cached_graphs);
     auto host = GgmlEngineHost::create(GgmlEngineOptions{
         .max_cached_graphs = max_cached_graphs,
-        .allow_activation_quant_for_weight_only = true});
+        .dequantize_weight_only_for_testing = false});
     auto context = make_context(*host, make_linear_program());
     auto executable = context->compile("forward");
     for (const float value : {1.0f, 2.0f, -1.0f}) {
@@ -1002,6 +1002,31 @@ void expect_compile_error(
   expect_compile_error(*make_context(*host, program), message);
 }
 
+struct InvalidDimOpInput {
+  std::vector<int64_t> sizes;
+  fbs::ScalarType dtype;
+  std::optional<int64_t> dim;
+  const char* error;
+};
+
+void expect_dim_op_rejections(
+    const char* target,
+    fbs::ScalarType output_dtype,
+    const std::vector<InvalidDimOpInput>& cases) {
+  for (const auto& input : cases) {
+    SCOPED_TRACE(input.error);
+    TestProgram program;
+    program.input("x", input.dtype, input.sizes);
+    std::vector<std::pair<std::string, TestArg>> args{
+        {"self", std::string("x")}};
+    if (input.dim) {
+      args.emplace_back("dim", *input.dim);
+    }
+    program.call("y", target, args, output_dtype, {1});
+    expect_compile_error(program.finish("y"), input.error);
+  }
+}
+
 // Without activation quantization, a weight-only quantized linear runs on its
 // weights dequantized to F32: its result is the exact product, where ggml's
 // 8-bit activations put the GGUF one off by about 3e-2. Both GGUF and int4
@@ -1047,7 +1072,7 @@ TEST(GgmlEngineTest, WeightOnlyQuantizedLinearsRunInF32WithoutActivationQuant) {
     std::vector<float> outputs;
     for (const bool allow : {true, false}) {
       auto host = GgmlEngineHost::create(
-          GgmlEngineOptions{.allow_activation_quant_for_weight_only = allow});
+          GgmlEngineOptions{.dequantize_weight_only_for_testing = !allow});
       auto context = gguf ? make_context(*host, make_linear_program())
                           : int4_context(*host);
       auto executable = context->compile("forward");
@@ -1326,6 +1351,18 @@ TEST(GgmlEngineTest, RejectsIntegerGelu) {
   expect_compile_error(program.finish("y"), "floating-point");
 }
 
+TEST(GgmlEngineTest, RejectsUnsupportedGluBeforeExecution) {
+  constexpr auto kFloat = fbs::ScalarType::FLOAT;
+  expect_dim_op_rejections(
+      "torch.ops.aten.glu.default",
+      kFloat,
+      {{{3, 5}, kFloat, std::nullopt, "even size"},
+       {{}, kFloat, std::nullopt, "scalars"},
+       {{2, 4}, fbs::ScalarType::HALF, std::nullopt, "float32"},
+       {{0, 4}, kFloat, std::nullopt, "empty"},
+       {{2, 4}, kFloat, 2, "out of range"}});
+}
+
 // exp of x [4, 3], or of its transpose.
 std::vector<uint8_t> make_exp_program(
     bool transposed,
@@ -1602,19 +1639,24 @@ TEST(GgmlEngineTest, RejectsMalformedConvolutionAndBatchNorm) {
   expect_compile_error(norm.finish("y"), "one value per channel");
 }
 
-// m = 2 * x is a reusable attention mask; an in-place write to head 1 of m
-// between two attention ops must reach the second one.
-TEST(GgmlEngineTest, WriteToCachedMaskReachesLaterAttention) {
+// m = 2 * x, or x times a tensor of twos, is a reusable attention mask; an
+// in-place write to head 1 of m between two attention ops must reach the
+// second one.
+void expect_write_to_cached_mask_reaches_later_attention(bool tensor_factor) {
   TestProgram program;
   program.input("q", fbs::ScalarType::FLOAT, {1, 2, 3, 8});
   program.input("k", fbs::ScalarType::FLOAT, {1, 2, 8, 8});
   program.input("v", fbs::ScalarType::FLOAT, {1, 2, 8, 8});
   program.input("x", fbs::ScalarType::FLOAT, {1, 2, 3, 8});
   program.input("row", fbs::ScalarType::FLOAT, {1, 1, 3, 8});
+  if (tensor_factor) {
+    program.input("twos", fbs::ScalarType::FLOAT, {1, 2, 3, 8});
+  }
   program.call(
       "m",
       "torch.ops.aten.mul.Tensor",
-      {{"self", std::string("x")}, {"other", 2.0}},
+      {{"self", std::string("x")},
+       {"other", tensor_factor ? TestArg(std::string("twos")) : TestArg(2.0)}},
       fbs::ScalarType::FLOAT,
       {1, 2, 3, 8});
   const std::vector<std::pair<std::string, TestArg>> attention = {
@@ -1666,6 +1708,10 @@ TEST(GgmlEngineTest, WriteToCachedMaskReachesLaterAttention) {
   executable->set_input(2, kv.data(), kv.size(), ScalarType::Float);
   executable->set_input(3, x.data(), x.size(), ScalarType::Float);
   executable->set_input(4, row.data(), row.size(), ScalarType::Float);
+  const std::vector<float> twos(48, 2.0f);
+  if (tensor_factor) {
+    executable->set_input(5, twos.data(), twos.size(), ScalarType::Float);
+  }
   executable->execute();
   std::vector<float> difference(48);
   executable->get_output(
@@ -1679,6 +1725,14 @@ TEST(GgmlEngineTest, WriteToCachedMaskReachesLaterAttention) {
   };
   EXPECT_EQ(max_abs(0), 0.0f);
   EXPECT_GT(max_abs(1), 1e-2f);
+}
+
+TEST(GgmlEngineTest, WriteToCachedMaskReachesLaterAttention) {
+  expect_write_to_cached_mask_reaches_later_attention(/*tensor_factor=*/false);
+}
+
+TEST(GgmlEngineTest, WriteToCachedProductMaskReachesLaterAttention) {
+  expect_write_to_cached_mask_reaches_later_attention(/*tensor_factor=*/true);
 }
 
 TEST(GgmlEngineTest, ReleasesMutableBufferWithItsExecutable) {
@@ -1862,6 +1916,65 @@ TEST(GgmlEngineTest, Fp16CacheUpdateSkipsCastOfFreshSource) {
     EXPECT_EQ(cache[i], i / 8 == 3 ? 1365.0f / 2048 : 0.0f);
   }
   EXPECT_EQ(run("state", cache), fresh_copies + 1);
+}
+
+// --flash_attention: auto and on lower attention to one flash_attn_ext; off to
+// the attention without it (two mul_mats around a masked soft_max).
+TEST(GgmlEngineTest, FlashAttentionOptionSelectsTheAttentionLowering) {
+  const auto run = [](GgmlFlashAttention mode, std::vector<float>& out) {
+    TestProgram program;
+    program.input("q", fbs::ScalarType::FLOAT, {1, 2, 3, 8});
+    program.input("k", fbs::ScalarType::FLOAT, {1, 2, 5, 8});
+    program.input("v", fbs::ScalarType::FLOAT, {1, 2, 5, 8});
+    program.call(
+        "attended",
+        "torch.ops.aten.scaled_dot_product_attention.default",
+        {{"query", std::string("q")},
+         {"key", std::string("k")},
+         {"value", std::string("v")},
+         {"is_causal", BoolValue{true}}},
+        fbs::ScalarType::FLOAT,
+        {1, 2, 3, 8});
+    // F32 keys and values reach flash attention, so both lowerings attend in
+    // F32.
+    auto host = GgmlEngineHost::create(GgmlEngineOptions{
+        .print_graph_ops = true,
+        .f32_attention_kv_for_testing = true,
+        .flash_attention = mode});
+    auto context = make_context(*host, program.finish("attended"));
+    auto executable = context->compile("forward");
+    for (size_t input = 0; input < 3; ++input) {
+      const size_t n = input == 0 ? 48 : 80;
+      std::vector<float> x(n);
+      for (size_t i = 0; i < n; ++i) {
+        x[i] = static_cast<float>((i * 7 + input * 3) % 11) / 8.0f - 0.6f;
+      }
+      executable->set_input(input, x.data(), x.size(), ScalarType::Float);
+    }
+    ::testing::internal::CaptureStderr();
+    executable->execute();
+    const std::string ops = ::testing::internal::GetCapturedStderr();
+    out.resize(48);
+    executable->get_output(0, out.data(), out.size(), ScalarType::Float);
+    const auto count = [&](const std::string& op) {
+      const size_t at = ops.find(" " + op + "=");
+      return at == std::string::npos
+          ? 0
+          : std::stoi(ops.substr(at + op.size() + 2));
+    };
+    return std::array<int, 3>{
+        count("FLASH_ATTN_EXT"), count("SOFT_MAX"), count("MUL_MAT")};
+  };
+  std::vector<float> automatic, on, off;
+  const auto automatic_ops = run(GgmlFlashAttention::Auto, automatic);
+  EXPECT_EQ(automatic_ops, (std::array<int, 3>{1, 0, 0}));
+  EXPECT_EQ(run(GgmlFlashAttention::On, on), automatic_ops);
+  EXPECT_EQ(on, automatic);
+  EXPECT_EQ(run(GgmlFlashAttention::Off, off), (std::array<int, 3>{0, 1, 2}));
+  for (size_t i = 0; i < off.size(); ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_NEAR(off[i], on[i], 1e-5f);
+  }
 }
 
 TEST(GgmlEngineTest, RejectsDtypesGgmlCannotConvert) {
@@ -2396,6 +2509,15 @@ InstalledCache install_cache(
   return out;
 }
 
+// A host whose flash attention reads F32 keys and values as they are, so that
+// KV-cache tests match their F32 references at 1e-4.
+std::unique_ptr<GgmlEngineHost> f32_attention_host(
+    size_t max_cached_graphs = 1) {
+  return GgmlEngineHost::create(
+      {.max_cached_graphs = max_cached_graphs,
+       .f32_attention_kv_for_testing = true});
+}
+
 // What the cache should hold: K and V [Hkv, D] per position, written by each
 // step, attended causally by naive softmax attention once per entry of
 // `windows`, over the last `window` positions when it is nonzero, and summed.
@@ -2512,7 +2634,7 @@ TEST(GgmlEngineTest, OffGraphAttentionMatchesReferenceAsTheCacheGrows) {
           "graphs " + std::to_string(graphs) + ", " +
           std::string(scalar_type_name(dtype)));
       InstalledCache cache = install_cache(64, 1, dtype);
-      auto host = GgmlEngineHost::create({.max_cached_graphs = graphs});
+      auto host = f32_attention_host(graphs);
       auto prefill_context =
           make_context(*host, make_update_and_attend_program(3), cache.options);
       auto decode_context =
@@ -2529,11 +2651,40 @@ TEST(GgmlEngineTest, OffGraphAttentionMatchesReferenceAsTheCacheGrows) {
   }
 }
 
+// By default an F32 cache's keys and values reach flash attention cast to F16,
+// as the reference GGUF runtime does, a few 1e-4 from F32 attention;
+// f32_attention_kv_for_testing feeds them as they are.
+TEST(GgmlEngineTest, OffGraphAttentionCastsF32KeysAndValuesToF16ByDefault) {
+  for (const bool f32 : {false, true}) {
+    SCOPED_TRACE(f32 ? "f32_attention_kv_for_testing" : "default");
+    InstalledCache cache = install_cache(64, 4);
+    auto host = GgmlEngineHost::create({.f32_attention_kv_for_testing = f32});
+    auto prefill_context =
+        make_context(*host, make_update_and_attend_program(3), cache.options);
+    auto decode_context =
+        make_context(*host, make_update_and_attend_program(1), cache.options);
+    auto prefill = prefill_context->compile("forward");
+    auto decode = decode_context->compile("forward");
+    OffGraphReference reference;
+    std::vector<float> errors{reference.step(*prefill, 0, 3)};
+    for (int64_t pos = 3; pos < 8; ++pos) {
+      errors.push_back(reference.step(*decode, pos, 1));
+    }
+    const float worst = *std::max_element(errors.begin(), errors.end());
+    if (f32) {
+      EXPECT_LT(worst, 1e-4f);
+    } else {
+      EXPECT_GT(worst, 1e-4f);
+      EXPECT_LT(worst, 2e-3f);
+    }
+  }
+}
+
 // After a clear, the old rows are masked out, including in an executable
 // whose storage binding went stale when another regrew the cache.
 TEST(GgmlEngineTest, OffGraphAttentionReplaysFromEmptyAfterClear) {
   InstalledCache cache = install_cache(64, 2);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_update_and_attend_program(3), cache.options);
   auto decode_context =
@@ -2557,7 +2708,7 @@ TEST(GgmlEngineTest, OffGraphAttentionReplaysFromEmptyAfterClear) {
 // nothing past them.
 TEST(GgmlEngineTest, OffGraphAttentionContinuesFromARewind) {
   InstalledCache cache = install_cache(64, 4);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_update_and_attend_program(3), cache.options);
   auto decode_context =
@@ -2578,7 +2729,7 @@ TEST(GgmlEngineTest, OffGraphAttentionContinuesFromARewind) {
 // nothing wrote, and running earlier positions again takes an explicit rewind.
 TEST(GgmlEngineTest, OffGraphStepsStartAtTheLength) {
   InstalledCache cache = install_cache(64, 4);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_update_and_attend_program(3), cache.options);
   auto decode_context =
@@ -2601,7 +2752,7 @@ TEST(GgmlEngineTest, OffGraphStepsStartAtTheLength) {
 // length where it was.
 TEST(GgmlEngineTest, FailedOffGraphStepLeavesTheSequence) {
   InstalledCache cache = install_cache(64, 4);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_update_and_attend_program(3), cache.options);
   auto decode_context =
@@ -2631,7 +2782,7 @@ TEST(GgmlEngineTest, FailedOffGraphStepLeavesTheSequence) {
 
 TEST(GgmlEngineTest, RejectsOffGraphStepsPastCapacityOrNotConsecutive) {
   InstalledCache cache = install_cache(4, 4);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_update_and_attend_program(3), cache.options);
   auto decode_context =
@@ -2669,7 +2820,7 @@ TEST(GgmlEngineTest, OffGraphRingAttentionMatchesReference) {
             std::string(scalar_type_name(dtype)));
         InstalledCache cache = install_cache(
             64, 1, dtype, static_cast<int>(kOffGraphDim), {window}, 3);
-        auto host = GgmlEngineHost::create({.max_cached_graphs = graphs});
+        auto host = f32_attention_host(graphs);
         auto prefill_context = make_context(
             *host, make_update_and_attend_program(3), cache.options);
         auto decode_context = make_context(
@@ -2692,7 +2843,7 @@ TEST(GgmlEngineTest, OffGraphRingAttentionMatchesReference) {
 TEST(GgmlEngineTest, OffGraphFlatAndRingLayersShareASequence) {
   InstalledCache cache = install_cache(
       64, 1, ScalarType::Float, static_cast<int>(kOffGraphDim), {0, 3}, 3);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_layered_attention_program(3, 2), cache.options);
   auto decode_context =
@@ -2711,7 +2862,7 @@ TEST(GgmlEngineTest, OffGraphFlatAndRingLayersShareASequence) {
 TEST(GgmlEngineTest, OffGraphRingRewindsWithinTheRowsItHolds) {
   InstalledCache cache = install_cache(
       64, 1, ScalarType::Float, static_cast<int>(kOffGraphDim), {4}, 3);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_update_and_attend_program(3), cache.options);
   auto decode_context =
@@ -2879,7 +3030,7 @@ TEST(GgmlEngineTest, CellCacheServesInterleavedSequences) {
           "graphs " + std::to_string(graphs) + ", " +
           std::string(scalar_type_name(dtype)));
       InstalledCache cache = install_cell_cache(64, 1, dtype);
-      auto host = GgmlEngineHost::create({.max_cached_graphs = graphs});
+      auto host = f32_attention_host(graphs);
       auto prefill_context =
           make_context(*host, make_update_and_attend_program(3), cache.options);
       auto decode_context =
@@ -2910,7 +3061,7 @@ TEST(GgmlEngineTest, CellCacheServesInterleavedSequences) {
 // own; a rewind drops the positions it passes.
 TEST(GgmlEngineTest, CellCacheClonesAndRewindsSequences) {
   InstalledCache cache = install_cell_cache(64, 4);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_update_and_attend_program(3), cache.options);
   auto decode_context =
@@ -2957,7 +3108,7 @@ TEST(GgmlEngineTest, CellCacheMasksSlidingWindows) {
     SCOPED_TRACE(window);
     InstalledCache cache =
         install_cell_cache(64, 2, ScalarType::Float, {window});
-    auto host = GgmlEngineHost::create();
+    auto host = f32_attention_host();
     auto prefill_context =
         make_context(*host, make_update_and_attend_program(3), cache.options);
     auto decode_context =
@@ -2985,7 +3136,7 @@ TEST(GgmlEngineTest, CellCacheMasksSlidingWindows) {
 // sequence.
 TEST(GgmlEngineTest, CellCacheRefusesUndeclaredSteps) {
   InstalledCache cache = install_cell_cache(64, 4);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto context =
       make_context(*host, make_update_and_attend_program(1), cache.options);
   auto executable = context->compile("forward");
@@ -3009,7 +3160,7 @@ TEST(GgmlEngineTest, CellCacheRefusesUndeclaredSteps) {
 // One forward serves a sliding and a full layer from the same cells.
 TEST(GgmlEngineTest, CellCacheServesSlidingAndFullLayersInOneForward) {
   InstalledCache cache = install_cell_cache(64, 2, ScalarType::Float, {3, 0});
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_layered_attention_program(3, 2), cache.options);
   auto decode_context =
@@ -3033,7 +3184,7 @@ TEST(GgmlEngineTest, CellCacheServesSlidingAndFullLayersInOneForward) {
 // A full pool refuses a step until a rewind frees cells.
 TEST(GgmlEngineTest, CellCacheRefusesStepsPastAFullPool) {
   InstalledCache cache = install_cell_cache(4, 1);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_update_and_attend_program(3), cache.options);
   auto decode_context =
@@ -3066,7 +3217,7 @@ TEST(GgmlEngineTest, CellCacheRefusesStepsPastAFullPool) {
 // output, gives its cells back, so the sequences continue where they were.
 TEST(GgmlEngineTest, FailedCellStepGivesBackItsCells) {
   InstalledCache cache = install_cell_cache(64, 4);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_update_and_attend_program(3), cache.options);
   auto gather_context = make_context(
@@ -3568,7 +3719,7 @@ TEST(GgmlEngineTest, MethodsShareOneComputeBuffer) {
     SCOPED_TRACE(max_cached_graphs);
     auto host = GgmlEngineHost::create(GgmlEngineOptions{
         .max_cached_graphs = max_cached_graphs,
-        .allow_activation_quant_for_weight_only = true});
+        .dequantize_weight_only_for_testing = false});
     size_t largest = 0;
     std::vector<std::vector<float>> expected;
     for (const std::string& method : methods) {
@@ -4310,6 +4461,128 @@ TEST(GgmlEngineTest, AmaxOverTrailingDims) {
   }
 }
 
+// where(condition, self, other) over [4] F32 inputs self and other.
+TestProgram where_program(fbs::ScalarType condition_dtype) {
+  TestProgram program;
+  program.input("condition", condition_dtype, {4});
+  program.input("self", fbs::ScalarType::FLOAT, {4});
+  program.input("other", fbs::ScalarType::FLOAT, {4});
+  return program;
+}
+
+TEST(GgmlEngineTest, WhereRejectsAConditionThatIsNotBool) {
+  TestProgram program = where_program(fbs::ScalarType::FLOAT);
+  program.call(
+      "y",
+      "torch.ops.aten.where.self",
+      {{"condition", std::string("condition")},
+       {"self", std::string("self")},
+       {"other", std::string("other")}},
+      fbs::ScalarType::FLOAT,
+      {4});
+  expect_compile_error(program.finish("y"), "condition must be a bool");
+}
+
+// A package can declare a bool that holds other values: 2 * (x < 0) here.
+TEST(GgmlEngineTest, WhereKeepsItsGatherInsideTheCandidates) {
+  TestProgram program = where_program(fbs::ScalarType::FLOAT);
+  program.call(
+      "negative",
+      "torch.ops.aten.lt.Scalar",
+      {{"self", std::string("condition")}, {"other", 0.0}},
+      fbs::ScalarType::BOOL,
+      {4});
+  program.call(
+      "two",
+      "torch.ops.aten.mul.Tensor",
+      {{"self", std::string("negative")}, {"other", 2.0}},
+      fbs::ScalarType::BOOL,
+      {4});
+  program.call(
+      "y",
+      "torch.ops.aten.where.self",
+      {{"condition", std::string("two")},
+       {"self", std::string("self")},
+       {"other", std::string("other")}},
+      fbs::ScalarType::FLOAT,
+      {4});
+  auto host = GgmlEngineHost::create();
+  auto context = make_context(*host, program.finish("y"));
+  auto executable = context->compile("forward");
+  const std::vector<float> condition{1.0f, -1.0f, 3.0f, 0.0f};
+  const std::vector<float> self{10.0f, 11.0f, 12.0f, 13.0f};
+  const std::vector<float> other{20.0f, 21.0f, 22.0f, 23.0f};
+  executable->set_input(0, condition.data(), 4, ScalarType::Float);
+  executable->set_input(1, self.data(), 4, ScalarType::Float);
+  executable->set_input(2, other.data(), 4, ScalarType::Float);
+  executable->execute();
+  std::vector<float> y(4);
+  executable->get_output(0, y.data(), y.size(), ScalarType::Float);
+  EXPECT_EQ(y, (std::vector<float>{20.0f, 11.0f, 22.0f, 23.0f}));
+}
+
+// full(size) declared as a [2, 3] F32 output.
+std::vector<uint8_t> make_full_program(const std::vector<int64_t>& size) {
+  TestProgram program;
+  program.input("x", fbs::ScalarType::FLOAT, {2, 3});
+  program.call(
+      "filled",
+      "torch.ops.aten.full.default",
+      {{"size", size}, {"fill_value", 0.5}},
+      fbs::ScalarType::FLOAT,
+      {2, 3});
+  program.call(
+      "y",
+      "torch.ops.aten.add.Tensor",
+      {{"self", std::string("x")}, {"other", std::string("filled")}},
+      fbs::ScalarType::FLOAT,
+      {2, 3});
+  return program.finish("y");
+}
+
+TEST(GgmlEngineTest, FullRefusesASizeItsOutputDoesNotDeclare) {
+  for (const std::vector<int64_t>& size :
+       {std::vector<int64_t>{65536, 65536, 16},
+        std::vector<int64_t>{
+            int64_t{1} << 20, int64_t{1} << 20, 1 << 20, 1 << 20},
+        std::vector<int64_t>{3, 2}}) {
+    SCOPED_TRACE(size.size());
+    expect_compile_error(make_full_program(size), "does not fit its output");
+  }
+  auto host = GgmlEngineHost::create();
+  auto context = make_context(*host, make_full_program({2, 3}));
+  auto executable = context->compile("forward");
+  const std::vector<float> x{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+  executable->set_input(0, x.data(), x.size(), ScalarType::Float);
+  executable->execute();
+  std::vector<float> y(6);
+  executable->get_output(0, y.data(), y.size(), ScalarType::Float);
+  EXPECT_EQ(y, (std::vector<float>{1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f}));
+}
+
+TEST(GgmlEngineTest, FullFillsF16OutputsDirectly) {
+  // An F16 full is one F16 fill; it holds 0.3 rounded to F16.
+  TestProgram program;
+  program.call(
+      "filled",
+      "torch.ops.aten.full.default",
+      {{"size", std::vector<int64_t>{2, 3}}, {"fill_value", 0.3}},
+      fbs::ScalarType::HALF,
+      {2, 3});
+  auto host =
+      GgmlEngineHost::create(GgmlEngineOptions{.print_graph_ops = true});
+  auto context = make_context(*host, program.finish("filled"));
+  auto executable = context->compile("forward");
+  ::testing::internal::CaptureStderr();
+  executable->execute();
+  const std::string ops = ::testing::internal::GetCapturedStderr();
+  EXPECT_NE(ops.find(" FILL=1"), std::string::npos) << ops;
+  EXPECT_EQ(ops.find(" CPY="), std::string::npos) << ops;
+  std::vector<float> y(6);
+  executable->get_output(0, y.data(), y.size(), ScalarType::Float);
+  EXPECT_EQ(y, std::vector<float>(6, 1229.0f / 4096));
+}
+
 // A split of an [extent] F32 input into `pieces` declared [1] outputs, with
 // `args` after self and dim 0; returns the first piece.
 std::vector<uint8_t> make_split_program(
@@ -4850,7 +5123,7 @@ TEST(GgmlEngineTest, PackedExpertsRunInF32WithoutActivationQuant) {
   std::vector<double> errors;
   for (const bool allow : {true, false}) {
     auto host = GgmlEngineHost::create(
-        GgmlEngineOptions{.allow_activation_quant_for_weight_only = allow});
+        GgmlEngineOptions{.dequantize_weight_only_for_testing = !allow});
     auto context = make_constants_context(
         *host,
         make_expert_matmul_program(
@@ -5274,11 +5547,10 @@ TEST(GgmlEngineGpuTest, RefusedAttentionShapesFailToLoad) {
   }
 }
 
-// ggml-cuda's flash attention takes one mask plane: the caches of an attention
-// with a per-head mask, which ggml runs on the CPU, keep F32, while a mask
-// shared by the heads leaves them F16.
-TEST(GgmlEngineGpuTest, KvCachesOfPerHeadMaskedAttentionKeepF32) {
+// CUDA and HIP flash attention support both shared and per-head masks.
+TEST(GgmlEngineGpuTest, KvCachesOfMaskedAttentionAreF16) {
   for (const int64_t mask_heads : {1, 2}) {
+    SCOPED_TRACE(mask_heads);
     auto host =
         GgmlEngineHost::create(GgmlEngineOptions{.device = GgmlDevice::Gpu});
     auto context = make_context(
@@ -5286,9 +5558,7 @@ TEST(GgmlEngineGpuTest, KvCachesOfPerHeadMaskedAttentionKeepF32) {
         make_cache_attention_program(
             false, {1, 2, 1, 64}, {1, 2, 8, 64}, {1, mask_heads, 1, 8}));
     run_with_zero_inputs(*context);
-    EXPECT_EQ(
-        context->f16_kv_cache_bytes(),
-        mask_heads == 1 ? 2 * 8 * 2 * 64 * 2 : 0);
+    EXPECT_EQ(context->f16_kv_cache_bytes(), 2 * 8 * 2 * 64 * 2);
   }
 }
 #endif

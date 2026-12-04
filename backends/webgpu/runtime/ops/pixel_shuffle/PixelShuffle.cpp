@@ -159,7 +159,7 @@ void pixel_shuffle_impl(WebGPUGraph& graph, const std::vector<int>& args) {
           n *= static_cast<uint64_t>(v);
         }
         p.numel = static_cast<uint32_t>(n);
-        wgpuQueueWriteBuffer(g.queue(), p_buf, 0, &p, sizeof(p));
+        g.write_params(p_buf, 0, &p, sizeof(p));
         const utils::WgCount wgc = utils::compute_2d_workgroup_count(
             g.device(), p.numel, wg_size, "pixel_shuffle(resize)");
         g.dispatch_at(dispatch_idx).workgroup_count_x = wgc.x;
