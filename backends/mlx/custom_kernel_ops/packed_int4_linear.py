@@ -4,12 +4,17 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""MLX packed INT4 linear.
+"""Groupwise packed INT4 linear with BF16 activations.
 
-The default overload takes post-QDQ activations. The raw overload quantizes the
-activations once. For eligible prefill shapes, the shader uses an INT8 × INT4
-affine GEMM on NAX-capable GPUs and the BF16 dot on other devices.
-Both paths consume the original packed weights and FP16 checkpoint metadata.
+Two unsigned weight codes share each byte, with the even column in the low
+nibble. For each output row and group, the FP16 scale and fractional offset
+reconstruct the weight as (code + offset) * scale. The BF16 dot rounds each
+reconstructed weight before multiplication.
+
+packed_int4_linear consumes post-QDQ activations. packed_8da4w_linear takes
+raw BF16 activations, quantizes each token to signed INT8 using an FP16-rounded
+scale, and rounds the reconstructed activations to BF16 for the dot.
+Eligible NAX prefill uses an INT8 × INT4 affine GEMM with a fitted token gain.
 """
 
 import torch
@@ -53,8 +58,9 @@ def _validate(x: Tensor, codes: Tensor, scale: Tensor, offset: Tensor) -> None:
         or offset.shape != scale.shape
     ):
         raise ValueError("expected scale and offset with shape [N, K/G]")
-    group, remainder = divmod(2 * packed_k, scale.shape[1])
-    if remainder or group not in (32, 64, 128, 256):
+    k = 2 * packed_k
+    groups = scale.shape[1]
+    if k % groups or k // groups not in (32, 64, 128, 256):
         raise ValueError("expected group size 32, 64, 128 or 256")
 
 
@@ -76,6 +82,20 @@ def packed_int4_linear(
     return torch.cat(tiles, dim=-1)
 
 
+@torch.library.custom_op("mlx::packed_8da4w_linear", mutates_args=())
+def packed_8da4w_linear(
+    x: Tensor, codes: Tensor, scale: Tensor, offset: Tensor
+) -> Tensor:
+    """Quantize each BF16 activation row to INT8 before the packed linear."""
+    _validate(x, codes, scale, offset)
+    xf = x.float()
+    token_scale = (xf.abs().amax(-1, keepdim=True) * (1 / 127)).clamp_min(2**-24)
+    token_scale = token_scale.half().float()
+    a = (xf / token_scale).round().clamp(-127, 127)
+    return packed_int4_linear((a * token_scale).bfloat16(), codes, scale, offset)
+
+
+@packed_8da4w_linear.register_fake
 @packed_int4_linear.register_fake
 def _fake(x: Tensor, codes: Tensor, scale: Tensor, offset: Tensor) -> Tensor:
     _validate(x, codes, scale, offset)
@@ -111,56 +131,12 @@ def _emit_kernel(
     )
 
 
-@REGISTRY.register(target=[torch.ops.mlx.packed_int4_linear.default])
-def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
-    x, codes, scale, offset = (arg.meta["val"] for arg in node.args)
-    _validate(x, codes, scale, offset)
-    n, packed_k = codes.shape
-    k = 2 * packed_k
-    group = k // scale.shape[1]
-    if not all(isinstance(dim, int) for dim in (n, k, group)):
-        raise ValueError("packed_int4_linear requires static weight dimensions")
-    slots = P.args(node)
-    out = P.make_or_get_slot(node)
-    leading = emit_shape(P, node.args[0], slots[0], end_dim=-1)
-    rows = emit_product(P, leading)
-
-    _emit_exact(P, slots, out, leading, rows, n, k, group)
-    return out
-
-
-def _emit_exact(P, slots, out, leading, rows, n, k, group, *, signed=False):
+def _dispatch_bf16_linear(P, rows, n, k, emit):
+    """Select the BF16 dot kernel for the runtime row count and static K."""
     lit = IntOrVid.from_literal
 
-    def emit(name, source, header, grid_x, grid_y, threads, **extra):
-        _emit_kernel(
-            P,
-            name,
-            source,
-            "#define SIGNED_NIBBLES 1\n" + header if signed else header,
-            dict(zip(("x", "codes", "scales", "offsets"), slots)),
-            {"out": (out, torch.bfloat16, [*leading, lit(n)])},
-            [lit(grid_x), grid_y],
-            threads,
-            {"K": k, "N": n, "GS": group, **extra},
-        )
-
     def scalar():
-        # A zero-row projection has the same empty storage as its input.
-        emit_if_else(
-            P,
-            rows,
-            lambda: emit(
-                "scalar", shaders.SCALAR, shaders.HEADER, 32 * n, rows, 32 * min(n, 4)
-            ),
-            lambda: P.emit(
-                ReshapeNode(
-                    x=P.slot_to_tid(slots[0]),
-                    out=P.slot_to_tid(out),
-                    shape=[*leading, lit(n)],
-                )
-            ),
-        )
+        emit("scalar", shaders.SCALAR, shaders.HEADER, 32 * n, rows, 32 * min(n, 4))
 
     def wide():
         lanes = 32 if k >= 16384 else 8
@@ -196,28 +172,18 @@ def _emit_exact(P, slots, out, leading, rows, n, k, group, *, signed=False):
         emit_if_else(P, emit_floordiv(P, rows, lit(16)), tiled, small)
 
 
-def packed_int4_linear_raw(x, codes, scale, offset):
-    return torch.ops.mlx.packed_int4_linear.raw(x.bfloat16(), codes, scale, offset)
-
-
-@torch.library.custom_op("mlx::packed_int4_linear.raw", mutates_args=())
-def _raw(x: Tensor, codes: Tensor, scale: Tensor, offset: Tensor) -> Tensor:
-    """Quantize the raw activation once using the checkpoint reference."""
-    from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import (
-        quantize_per_token_int8,
-    )
-
-    q, s = quantize_per_token_int8(x)
-    return packed_int4_linear((q * s).bfloat16(), codes, scale, offset)
-
-
-_raw.register_fake(_fake)
-
-
-@REGISTRY.register(target=[torch.ops.mlx.packed_int4_linear.raw])
-def _lower_raw(P: MLXProgramBuilder, node: Node) -> Slot:
+@REGISTRY.register(
+    target=[
+        torch.ops.mlx.packed_int4_linear.default,
+        torch.ops.mlx.packed_8da4w_linear.default,
+    ]
+)
+def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
     x, codes, scale, offset = (arg.meta["val"] for arg in node.args)
+    if not all(isinstance(d, int) for d in (*codes.shape, *scale.shape, *offset.shape)):
+        raise ValueError("packed INT4 linear requires static weight dimensions")
     _validate(x, codes, scale, offset)
+    raw = node.target.name() == "mlx::packed_8da4w_linear"
     slots = P.args(node)
     out = P.make_or_get_slot(node)
     leading = emit_shape(P, node.args[0], slots[0], end_dim=-1)
@@ -231,7 +197,8 @@ def _lower_raw(P: MLXProgramBuilder, node: Node) -> Slot:
     # single recentered copy and flip the sign bit in registers for BF16 dots.
     weight_nodes = node.args[1:]
     signed = (
-        group == 256
+        raw
+        and group == 256
         and n % 64 == 0
         and all(
             w.op == "placeholder" and slot.id_space == IdSpace.Constant
@@ -249,20 +216,41 @@ def _lower_raw(P: MLXProgramBuilder, node: Node) -> Slot:
             if len(w.users) == 1:
                 P.release_placeholder_tensor(w)
 
-    def exact():
-        _, xq = P.make_tmp_slot()
-        _emit_kernel(
-            P,
-            "activation_qdq",
-            shaders.ACTIVATION_QDQ,
-            shaders.ACTIVATION_HEADER,
-            {"x": slots[0]},
-            {"xq": (xq, torch.bfloat16, [*leading, lit(k)])},
-            [lit(256), rows],
-            256,
-            {"K": k},
-        )
-        _emit_exact(P, [xq, *slots[1:]], out, leading, rows, n, k, group, signed=signed)
+    def packed_linear():
+        x_slot = slots[0]
+        if raw:
+            _, x_slot = P.make_tmp_slot()
+            _emit_kernel(
+                P,
+                "activation_qdq",
+                shaders.ACTIVATION_QDQ,
+                shaders.ACTIVATION_HEADER,
+                {"x": slots[0]},
+                {"xq": (x_slot, torch.bfloat16, [*leading, lit(k)])},
+                [lit(256), rows],
+                256,
+                {"K": k},
+            )
+
+        def emit(name, source, header, grid_x, grid_y, threads, **extra):
+            _emit_kernel(
+                P,
+                name,
+                source,
+                "#define SIGNED_NIBBLES 1\n" + header if signed else header,
+                {
+                    "x": x_slot,
+                    "codes": slots[1],
+                    "scales": slots[2],
+                    "offsets": slots[3],
+                },
+                {"out": (out, torch.bfloat16, [*leading, lit(n)])},
+                [lit(grid_x), grid_y],
+                threads,
+                {"K": k, "N": n, "GS": group, **extra},
+            )
+
+        _dispatch_bf16_linear(P, rows, n, k, emit)
 
     def prefill():
         # Compute the offset contribution with a small [M,G] @ [G,N]
@@ -318,9 +306,9 @@ def _lower_raw(P: MLXProgramBuilder, node: Node) -> Slot:
 
     def nonempty():
         if signed:
-            emit_if_else(P, emit_floordiv(P, rows, lit(16)), prefill, exact)
+            emit_if_else(P, emit_floordiv(P, rows, lit(16)), prefill, packed_linear)
         else:
-            exact()
+            packed_linear()
 
     emit_if_else(
         P,

@@ -10,8 +10,8 @@ import subprocess
 
 import torch
 from executorch.backends.mlx.custom_kernel_ops.packed_int4_linear import (
+    packed_8da4w_linear,
     packed_int4_linear,
-    packed_int4_linear_raw,
 )
 from executorch.backends.mlx.test.test_utils import (
     find_op_test_runner,
@@ -24,7 +24,7 @@ from torch import nn
 class PackedLinear(nn.Module):
     def __init__(self, raw: bool):
         super().__init__()
-        self.linear = packed_int4_linear_raw if raw else packed_int4_linear
+        self.linear = packed_8da4w_linear if raw else packed_int4_linear
 
     def forward(self, x, codes, scale, offset):
         return self.linear(x, codes, scale, offset)
@@ -67,7 +67,8 @@ class PackedInt4LinearKernelTest(OpTestCase):
         return [
             *PrefillMatrixTest.get_test_configs(),
             RuntimeWeightTest(),
-            RawActivationTest(),
+            RawActivationPackedInt4LinearKernelTest(),
+            NonfinitePackedInt4LinearKernelTest(),
             *(cls(*shape, raw=raw) for shape in static_shapes for raw in (False, True)),
             *(
                 DynamicPackedInt4LinearKernelTest(shape, raw=raw)
@@ -83,9 +84,9 @@ class PackedInt4LinearKernelTest(OpTestCase):
         return self.inputs_for_shape(self.batch_shape)
 
     def inputs_for_shape(self, batch_shape):
-        # A per-row maximum of 127 gives a unit activation scale.
+        # Post-QDQ inputs must survive the eager reference re-quantizing them.
         x = torch.randint(-2, 3, (*batch_shape, self.k)).bfloat16()
-        x[..., -1] = 127
+        x[..., 3 if self.raw else -1] = 127
         codes = torch.randint(256, (self.n, self.k // 2), dtype=torch.uint8)
         shape = (self.n, self.k // self.group_size)
         scale = torch.randint(1, 9, shape).half() / 8
@@ -93,8 +94,12 @@ class PackedInt4LinearKernelTest(OpTestCase):
 
         # In channel zero, 0.1 - 2 * 0.2 + 0.3 leaves 2**-11 when the
         # reconstructed weights are rounded to BF16 before the dot product.
-        # On the raw path, skipping A8 rounding would leave 1.375 in the dot.
+        # On the raw path, the off-grid value must round to preserve cancellation.
         x[..., :3] = torch.tensor([1.375 if self.raw else 1, -2, 1])
+        if self.raw:
+            # A non-unit scale, with the maximum in the first reduction pass
+            # even when K=16384 takes multiple passes per thread.
+            x *= 0.5
         codes[0].zero_()
         codes[0, :2] = torch.tensor([0x21, 0x03], dtype=torch.uint8)
         scale[0, 0] = 0.1
@@ -108,7 +113,9 @@ class PackedInt4LinearKernelTest(OpTestCase):
 
         x, codes, scale, offset = test_inputs
         weight = Int4WeightInt8ActTensor(codes, scale, offset, self.group_size)
-        return nn.functional.linear(x, weight)
+        expected = nn.functional.linear(x, weight)
+        torch.testing.assert_close(model(*test_inputs), expected, rtol=0, atol=0)
+        return expected
 
 
 class RuntimeWeightTest(PackedInt4LinearKernelTest):
@@ -119,21 +126,52 @@ class RuntimeWeightTest(PackedInt4LinearKernelTest):
         self.name += "_runtime_weights"
 
 
-class RawActivationTest(PackedInt4LinearKernelTest):
-    """Use off-grid activations and identity weights to expose every A8 decision."""
+class RawActivationPackedInt4LinearKernelTest(PackedInt4LinearKernelTest):
+    """Identity weights expose ties, subnormal scales, saturation, and zero rows."""
 
     def __init__(self):
-        super().__init__((4,), n=32, k=32, group_size=32, raw=True)
+        super().__init__((5,), n=32, k=32, group_size=32, raw=True)
         self.name += "_activation"
 
     def create_inputs(self):
-        x = torch.zeros(4, 32, dtype=torch.bfloat16)
+        x = torch.zeros(5, 32, dtype=torch.bfloat16)
         x[0, :6] = torch.tensor([127, 0.5, 1.5, 2.5, -1.5, -2.5])
         x[1] = torch.linspace(-0.011, 0.023, 32)
         x[2, :3] = torch.tensor([2**-24, 2**-25, 3 * 2**-25])
+        # FP16 rounds the scale to 2**-23, so the unclamped codes are ±128.
+        x[3, :2] = torch.tensor([2**-16, -(2**-16)])
         w = torch.eye(32, dtype=torch.uint8)
         codes = w[:, ::2] | (w[:, 1::2] << 4)
         return x, codes, torch.ones(32, 1).half(), torch.zeros(32, 1).half()
+
+
+class NonfinitePackedInt4LinearKernelTest(PackedInt4LinearKernelTest):
+    """A nonfinite activation scale makes only that row of the output NaN."""
+
+    def __init__(self):
+        super().__init__((5,), n=3, k=64, group_size=32, raw=True)
+        self.name += "_nonfinite"
+
+    def create_model(self):
+        class NaNMask(PackedLinear):
+            def forward(self, x, codes, scale, offset):
+                return super().forward(x, codes, scale, offset).isnan()
+
+        return NaNMask(raw=True)
+
+    def create_inputs(self):
+        x, codes, scale, offset = super().create_inputs()
+        x[:4, 9] = torch.tensor(
+            [float("inf"), -float("inf"), float("nan"), 2**24], dtype=x.dtype
+        )
+        return x, codes, scale, offset
+
+    def compute_expected_outputs(self, model, test_inputs):
+        expected = torch.tensor([True, True, True, True, False])[:, None].expand(
+            -1, self.n
+        )
+        torch.testing.assert_close(model(*test_inputs), expected)
+        return expected
 
 
 class DynamicPackedInt4LinearKernelTest(PackedInt4LinearKernelTest):
@@ -141,9 +179,8 @@ class DynamicPackedInt4LinearKernelTest(PackedInt4LinearKernelTest):
 
     def __init__(self, runtime_shape, *, raw: bool):
         super().__init__(runtime_shape, n=65, k=128, group_size=32, raw=raw)
-        # Raw activations add a QDQ kernel guarded by a nonempty-row check.
-        count = 4 if raw else 3
-        self.expected_node_counts = {"MetalKernelNode": count, "IfNode": count}
+        # Both operators use one empty-row guard and two row-count thresholds.
+        self.expected_node_counts = {"MetalKernelNode": 4 if raw else 3, "IfNode": 3}
         self.name += "_dynamic"
 
     def get_dynamic_shapes(self):

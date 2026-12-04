@@ -8826,14 +8826,25 @@ class TorchAO8da4wLinearTest(OpTestCase):
     rtol = atol = 0
     expected_node_counts = {"MetalKernelNode": 2}
 
-    def __init__(self, rows: int = 2):
+    def __init__(self, rows: int = 2, *, post_qdq: bool = False, dtype=torch.bfloat16):
         self.rows = rows
+        self.post_qdq = post_qdq
+        self.dtype = dtype
         self.name = f"torchao_8da4w_linear_m{rows}"
+        if post_qdq:
+            self.name += "_post_qdq"
+            self.expected_node_counts = {"MetalKernelNode": 1}
+        if dtype == torch.float32:
+            self.name += "_fp32"
 
     @classmethod
     def get_test_configs(cls) -> List["TorchAO8da4wLinearTest"]:
         # Exercise the scalar, four-row SIMD and tiled kernels.
-        return [cls(rows) for rows in (2, 8, 16)]
+        return [
+            *(cls(rows) for rows in (2, 8, 16)),
+            cls(8, post_qdq=True),
+            cls(2, dtype=torch.float32),
+        ]
 
     def create_model(self) -> nn.Module:
         from executorch.examples.models.muse_glimmer.export.common import (
@@ -8855,11 +8866,21 @@ class TorchAO8da4wLinearTest(OpTestCase):
         self.reference_weight = Int4WeightInt8ActTensor(codes, scale, offset, 32)
         model = nn.Sequential(nn.Linear(64, 3, bias=False))
         model[0].weight = nn.Parameter(self.reference_weight, requires_grad=False)
-        transform_torchao_model_for_mlx(model)
+        if self.post_qdq:
+            from executorch.backends.mlx.custom_kernel_ops.packed_int4_linear import (
+                packed_int4_linear,
+            )
+            from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (
+                replace_8da4w_weights,
+            )
+
+            replace_8da4w_weights(model, packed_linear=packed_int4_linear)
+        else:
+            transform_torchao_model_for_mlx(model)
         return model
 
     def create_inputs(self) -> Tuple[torch.Tensor, ...]:
-        x = torch.zeros(self.rows, 64, dtype=torch.bfloat16)
+        x = torch.zeros(self.rows, 64, dtype=self.dtype)
         # Rounding the weights to BF16 before the dot leaves 2**-11 in output 0.
         x[::2, :4] = torch.tensor([1, -2, 1, 127], dtype=x.dtype)
         # Rounding the INT8-dequantized activations leaves 3 * 2**-11 in output 1.
