@@ -390,3 +390,77 @@ PREFILL_MATRIX = (
     + TILED
     + "\n    }\n"
 )
+
+# Power-of-two normalization makes every finite, nonzero BF16 activation a
+# normal FP16 value. A row has at most a factor of 127 between magnitudes.
+NORMALIZE_ACTIVATIONS = """
+    uint m = threadgroup_position_in_grid.y, tid = thread_index_in_threadgroup;
+    uint rows = 1;
+    for (uint d = 0; d + 1 < x_ndim; ++d) rows *= x_shape[d];
+    if (m >= rows) {
+        for (uint i = tid; i < K/4; i += 256) ((device half4*)a)[size_t(m)*(K/4)+i] = half4(0);
+        return;
+    }
+    threadgroup uint scratch[8];
+    float s = activation_scale<K>(x, m, tid, thread_index_in_simdgroup,
+                                   simdgroup_index_in_threadgroup, scratch);
+    float power = as_type<float>(as_type<uint>(s) & 0x7f800000u);
+    if (tid == 0) gain[m] = isfinite(s) ? power : as_type<float>(0x7fc00000u);
+    for (uint i = tid; i < K/4; i += 256) {
+        size_t j = size_t(m)*(K/4) + i;
+        float4 codes = activation_codes(((device const bfloat4*)x)[j], s);
+        ((device half4*)a)[j] = half4(float4(bfloat4(codes * (s / power))));
+    }
+"""
+
+UNPACK_SCALED_WEIGHTS = """
+    uint i = thread_position_in_grid.x, n = i/(K/8), k = i%(K/8)*8;
+    ushort2 packed = ((device const ushort2*)codes)[i];
+    float scale = ldexp(float(scales[scale_index<K, GS, N>(n, k)]), SHIFT);
+    float offset = offsets[size_t(n)*(K/GS) + k/GS];
+    // Scaling by a power of two commutes with BF16 rounding. Normalize before
+    // converting to FP16 so a subnormal source weight never rounds in FP16.
+    ((device half4*)w)[2*i] = half4(float4(packed_int4_unpack(packed.x, scale, offset)));
+    ((device half4*)w)[2*i+1] = half4(float4(packed_int4_unpack(packed.y, scale, offset)));
+"""
+
+SCALED_FP16_GEMM = """
+    constexpr int BM = 64, BN = 64;
+    uint M = 1;
+    for (uint d = 0; d + 1 < x_ndim; ++d) M *= x_shape[d];
+    uint m0 = threadgroup_position_in_grid.y*BM;
+    uint n0 = threadgroup_position_in_grid.x*BN;
+#if defined(PACKED_INT4_MPP)
+    using Matrix = tensor<device half, dextents<int, 2>, tensor_inline>;
+    Matrix lhs((device half*)a, dextents<int, 2>(K, a_shape[0]), array<int, 2>{1,K});
+    Matrix rhs((device half*)w, dextents<int, 2>(K, N), array<int, 2>{1,K});
+    constexpr auto desc = matmul2d_descriptor(
+        BM, BN, static_cast<int>(dynamic_extent), false, true, false,
+        matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> mm;
+    auto l = lhs.slice(0, m0), r = rhs.slice(0, n0);
+    auto acc = mm.template get_destination_cooperative_tensor<decltype(l),decltype(r),float>();
+    mm.run(l, r, acc);
+    for (ushort j = 0; j < acc.get_capacity(); ++j) {
+        if (acc.is_valid_element(j)) {
+            auto c = acc.get_multidimensional_index(j);
+            uint m = m0+c[1], n = n0+c[0];
+            if (m<M && n<N) out[size_t(m)*N+n] = bfloat(acc[j]*(gain[m]*exp2(-float(SHIFT))));
+        }
+    }
+#else
+    uint lane = thread_index_in_simdgroup;
+    for (uint j = simdgroup_index_in_threadgroup; j < BM*BN; j += 4) {
+        uint m = m0+j/BN, n = n0+j%BN;
+        if (m>=M || n>=N) continue;
+        float part = 0;
+        for (uint i = lane; i < K/4; i += 32) {
+            float4 x = float4(((device const half4*)a)[size_t(m)*(K/4)+i]);
+            float4 y = float4(((device const half4*)w)[size_t(n)*(K/4)+i]);
+            part += dot(x, y);
+        }
+        float value = simd_sum(part);
+        if (lane == 0) out[size_t(m)*N+n] = bfloat(value*(gain[m]*exp2(-float(SHIFT))));
+    }
+#endif
+"""

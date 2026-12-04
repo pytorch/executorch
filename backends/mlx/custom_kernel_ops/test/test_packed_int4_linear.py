@@ -278,7 +278,9 @@ class PrefillMatrixTest(OpTestCase):
         self.name = f"packed_int4_linear_prefill_matrix_m{shape}_n{channels}"
         if disable_nax:
             self.name += "_no_nax"
-        self.expected_node_counts = {"MetalKernelNode": 2}
+        self.expected_node_counts = {
+            "MetalKernelNode": 5 if self.rows >= 16 and channels % 64 == 0 else 2
+        }
 
     @classmethod
     def get_test_configs(cls):
@@ -294,6 +296,8 @@ class PrefillMatrixTest(OpTestCase):
             cls(65, 192, 10, disable_nax=True),
             cls((2, 65), 192, 10),
             NonfinitePrefillTest(65, 192, 10),
+            ScaledWeightRangeTest(),
+            UnrepresentableWeightRangeTest(),
             *(DynamicPrefillMatrixTest(m) for m in (0, 1, 3, 4, 15, 16, 33, 65)),
         ]
 
@@ -409,6 +413,42 @@ class PrefillMatrixTest(OpTestCase):
         return eager
 
 
+class ScaledWeightRangeTest(PrefillMatrixTest):
+    """A subnormal weight and a large activation require opposite exponent shifts."""
+
+    def __init__(self):
+        super().__init__(65, disable_nax=True)
+        self.name += "_scaled_weight_range"
+
+    def create_model(self):
+        model = super().create_model()
+        model.scale[2:].fill_(2**-24)
+        model.offset[2:].fill_(0.5)
+        return model
+
+    def create_inputs(self):
+        (x,) = super().create_inputs()
+        x[4] *= 2**16
+        x[5] *= 2**-20
+        return (x,)
+
+
+class UnrepresentableWeightRangeTest(PrefillMatrixTest):
+    """A wide exponent range keeps the packed BF16 dot."""
+
+    def __init__(self):
+        super().__init__(65, disable_nax=True)
+        self.name += "_wide_weight_range"
+        self.expected_node_counts = {"MetalKernelNode": 2}
+
+    def create_model(self):
+        model = super().create_model()
+        model.scale[2].fill_(2**-24)
+        model.offset[2].fill_(2**-12)
+        model.scale[3].fill_(2**14)
+        return model
+
+
 class NonfinitePrefillTest(PrefillMatrixTest):
     def __init__(self, rows, channels, groups):
         super().__init__(rows, channels, groups)
@@ -440,7 +480,7 @@ class NonfinitePrefillTest(PrefillMatrixTest):
 class DynamicPrefillMatrixTest(PrefillMatrixTest):
     def __init__(self, rows):
         super().__init__(rows)
-        self.expected_node_counts = {"MetalKernelNode": 5}
+        self.expected_node_counts = {"MetalKernelNode": 8}
         self.name += "_dynamic"
 
     def get_dynamic_shapes(self):
