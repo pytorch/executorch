@@ -41,6 +41,7 @@
 #include <executorch/backends/native/runtime/engine/Engine.h>
 #include <executorch/backends/native/runtime/native_graph_generated.h>
 #include <executorch/extension/llm/cache/cache_registry.h>
+#include <executorch/extension/llm/cache/kv_codec.h>
 #include <executorch/runtime/backend/options.h>
 #include <flatbuffers/flatbuffers.h>
 #include <ggml.h>
@@ -2366,14 +2367,14 @@ const double kOffGraphScale =
 std::vector<uint8_t> make_update_and_attend_program(
     int64_t tokens,
     int64_t layer = 0,
-    bool gather_row = false) {
+    bool gather_row = false,
+    int64_t dim = kOffGraphDim) {
   TestProgram program;
+  program.input("q", fbs::ScalarType::FLOAT, {1, kOffGraphHeads, tokens, dim});
   program.input(
-      "q", fbs::ScalarType::FLOAT, {1, kOffGraphHeads, tokens, kOffGraphDim});
+      "k", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, dim});
   program.input(
-      "k", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, kOffGraphDim});
-  program.input(
-      "v", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, kOffGraphDim});
+      "v", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, dim});
   program.input("position", fbs::ScalarType::LONG, {tokens, 1});
   if (gather_row) {
     program.input("row", fbs::ScalarType::LONG, {1});
@@ -2388,7 +2389,7 @@ std::vector<uint8_t> make_update_and_attend_program(
        {"layer_id", layer},
        {"scale", kOffGraphScale}},
       fbs::ScalarType::FLOAT,
-      {1, kOffGraphHeads, tokens, kOffGraphDim});
+      {1, kOffGraphHeads, tokens, dim});
   if (!gather_row) {
     return program.finish("attention");
   }
@@ -2474,7 +2475,9 @@ InstalledCache install_cache(
     int head_dim = static_cast<int>(kOffGraphDim),
     const std::vector<int>& windows = {0},
     std::optional<int> max_write = std::nullopt,
-    const char* kind = kv::kind::kSingle) {
+    const char* kind = kv::kind::kSingle,
+    std::vector<kv::KVStorage> layer_storage = {},
+    kv::KVQuantImpl kv_quant_impl = kv::KVQuantImpl::Auto) {
   register_ggml_cache_builders();
   kv::CacheGeometry geometry;
   for (const int window : windows) {
@@ -2489,7 +2492,9 @@ InstalledCache install_cache(
       .capacity = capacity,
       .kv_dtype = static_cast<int>(kv_dtype),
       .initial_capacity = initial_capacity,
-      .max_write = max_write};
+      .max_write = max_write,
+      .layer_storage = std::move(layer_storage),
+      .kv_quant_impl = kv_quant_impl};
   auto built = kv::CacheFactory::global().build(
       kGgmlCacheBackendId, kind, geometry, cfg);
   if (!built.ok()) {
@@ -2523,8 +2528,13 @@ std::unique_ptr<GgmlEngineHost> f32_attention_host(
 // `windows`, over the last `window` positions when it is nonzero, and summed.
 class OffGraphReference {
  public:
-  explicit OffGraphReference(std::vector<int> windows = {0})
-      : windows_(std::move(windows)) {}
+  // With `codec`, the cache holds each K/V row rounded through that storage's
+  // quantize and dequantize, as emulated quantized storage writes it.
+  explicit OffGraphReference(
+      std::vector<int> windows = {0},
+      int64_t dim = kOffGraphDim,
+      std::optional<kv::KVStorage> codec = std::nullopt)
+      : windows_(std::move(windows)), dim_(dim), codec_(codec) {}
 
   // Runs `tokens` tokens from `start` through `executable`, with inputs that
   // depend on the position and `seed`, and returns the largest difference
@@ -2534,9 +2544,9 @@ class OffGraphReference {
       int64_t start,
       int64_t tokens,
       int seed = 0) {
-    const int64_t kv_row = kOffGraphKvHeads * kOffGraphDim;
-    std::vector<float> q(kOffGraphHeads * tokens * kOffGraphDim);
-    std::vector<float> k(kOffGraphKvHeads * tokens * kOffGraphDim);
+    const int64_t kv_row = kOffGraphKvHeads * dim_;
+    std::vector<float> q(kOffGraphHeads * tokens * dim_);
+    std::vector<float> k(kOffGraphKvHeads * tokens * dim_);
     std::vector<float> v(k.size());
     std::vector<int64_t> positions(tokens);
     for (int64_t t = 0; t < tokens; ++t) {
@@ -2547,21 +2557,29 @@ class OffGraphReference {
         v_.resize(pos + 1, std::vector<float>(kv_row));
       }
       for (int64_t h = 0; h < kOffGraphHeads; ++h) {
-        for (int64_t d = 0; d < kOffGraphDim; ++d) {
-          q[(h * tokens + t) * kOffGraphDim + d] = static_cast<float>(
+        for (int64_t d = 0; d < dim_; ++d) {
+          q[(h * tokens + t) * dim_ + d] = static_cast<float>(
               std::sin(0.17 * pos + 0.9 * h - 0.21 * d + seed));
         }
       }
       for (int64_t h = 0; h < kOffGraphKvHeads; ++h) {
-        for (int64_t d = 0; d < kOffGraphDim; ++d) {
+        for (int64_t d = 0; d < dim_; ++d) {
           const auto key = static_cast<float>(
               std::sin(0.3 * pos + 0.7 * h + 0.13 * d + 2 * seed));
           const auto value = static_cast<float>(
               std::cos(0.2 * pos - 0.5 * h + 0.31 * d + seed) * (1 + pos % 3));
-          k[(h * tokens + t) * kOffGraphDim + d] = key;
-          v[(h * tokens + t) * kOffGraphDim + d] = value;
-          k_[pos][h * kOffGraphDim + d] = key;
-          v_[pos][h * kOffGraphDim + d] = value;
+          k[(h * tokens + t) * dim_ + d] = key;
+          v[(h * tokens + t) * dim_ + d] = value;
+          k_[pos][h * dim_ + d] = key;
+          v_[pos][h * dim_ + d] = value;
+        }
+      }
+      for (int64_t h = 0; codec_ && h < kOffGraphKvHeads; ++h) {
+        std::vector<uint8_t> bytes(kv::encoded_row_bytes(*codec_, dim_));
+        for (std::vector<float>* row : {&k_[pos], &v_[pos]}) {
+          float* head = row->data() + h * dim_;
+          kv::encode_row(*codec_, head, bytes.data(), static_cast<int>(dim_));
+          kv::decode_row(*codec_, bytes.data(), head, static_cast<int>(dim_));
         }
       }
     }
@@ -2578,9 +2596,9 @@ class OffGraphReference {
     for (int64_t h = 0; h < kOffGraphHeads; ++h) {
       const int64_t kv_head = h / (kOffGraphHeads / kOffGraphKvHeads);
       for (int64_t t = 0; t < tokens; ++t) {
-        const float* query = &q[(h * tokens + t) * kOffGraphDim];
+        const float* query = &q[(h * tokens + t) * dim_];
         const int64_t keys = start + t + 1;
-        std::vector<double> want(kOffGraphDim, 0.0);
+        std::vector<double> want(dim_, 0.0);
         for (const int window : windows_) {
           const int64_t first =
               window > 0 ? std::max<int64_t>(0, keys - window) : 0;
@@ -2588,27 +2606,24 @@ class OffGraphReference {
           for (int64_t s = first; s < keys; ++s) {
             weights[s] = std::exp(
                 std::inner_product(
-                    query,
-                    query + kOffGraphDim,
-                    &k_[s][kv_head * kOffGraphDim],
-                    0.0) *
+                    query, query + dim_, &k_[s][kv_head * dim_], 0.0) *
                 kOffGraphScale);
           }
           const double total =
               std::accumulate(weights.begin() + first, weights.end(), 0.0);
-          for (int64_t d = 0; d < kOffGraphDim; ++d) {
+          for (int64_t d = 0; d < dim_; ++d) {
             double sum = 0.0;
             for (int64_t s = first; s < keys; ++s) {
-              sum += weights[s] * v_[s][kv_head * kOffGraphDim + d];
+              sum += weights[s] * v_[s][kv_head * dim_ + d];
             }
             want[d] += sum / total;
           }
         }
-        for (int64_t d = 0; d < kOffGraphDim; ++d) {
+        for (int64_t d = 0; d < dim_; ++d) {
           worst = std::max(
               worst,
               std::abs(
-                  out[(h * tokens + t) * kOffGraphDim + d] -
+                  out[(h * tokens + t) * dim_ + d] -
                   static_cast<float>(want[d])));
         }
       }
@@ -2618,6 +2633,8 @@ class OffGraphReference {
 
  private:
   std::vector<int> windows_;
+  int64_t dim_;
+  std::optional<kv::KVStorage> codec_;
   std::vector<std::vector<float>> k_;
   std::vector<std::vector<float>> v_;
 };
@@ -3303,6 +3320,97 @@ TEST(GgmlEngineTest, OffGraphAttentionNeedsAMatchingCache) {
       make_context(*host, make_update_and_attend_program(1), narrow.options)
           ->compile("forward"),
       std::runtime_error);
+}
+
+// Q4_1 storage, emulated and packed, matches attention over K/V rounded
+// through the Q4_1 codec. Emulated rows are dequantized into an F32 cache, so
+// F32 attention matches at 1e-4. Packed blocks reach flash attention, which
+// also rounds Q to 8 bits on the CPU, hence the loose bound.
+TEST(GgmlEngineTest, OffGraphQ4_1StorageMatchesTheCodecReference) {
+  constexpr int64_t kDim = 32;
+  for (const auto& [impl, f32_attention, tol] :
+       {std::tuple{kv::KVQuantImpl::Emulated, true, 1e-4f},
+        std::tuple{kv::KVQuantImpl::Auto, false, 1e-1f}}) {
+    SCOPED_TRACE(impl == kv::KVQuantImpl::Emulated ? "emulated" : "packed");
+    InstalledCache cache = install_cache(
+        64,
+        1,
+        ScalarType::Float,
+        kDim,
+        {0},
+        std::nullopt,
+        kv::kind::kSingle,
+        {kv::KVStorage::Q4_1},
+        impl);
+    auto host =
+        GgmlEngineHost::create({.f32_attention_kv_for_testing = f32_attention});
+    auto prefill_context = make_context(
+        *host,
+        make_update_and_attend_program(3, 0, false, kDim),
+        cache.options);
+    auto decode_context = make_context(
+        *host,
+        make_update_and_attend_program(1, 0, false, kDim),
+        cache.options);
+    auto prefill = prefill_context->compile("forward");
+    auto decode = decode_context->compile("forward");
+    OffGraphReference reference({0}, kDim, kv::KVStorage::Q4_1);
+    EXPECT_LT(reference.step(*prefill, 0, 3), tol);
+    for (int64_t pos = 3; pos < 12; ++pos) {
+      SCOPED_TRACE(pos);
+      EXPECT_LT(reference.step(*decode, pos, 1), tol);
+    }
+  }
+}
+
+// Packed Q4_1 needs flash attention without the F32 test knob.
+TEST(GgmlEngineTest, OffGraphPackedQ4_1RefusesUnsupportedAttention) {
+  constexpr int64_t kDim = 32;
+  InstalledCache packed = install_cache(
+      8,
+      8,
+      ScalarType::Float,
+      kDim,
+      {0},
+      std::nullopt,
+      kv::kind::kSingle,
+      {kv::KVStorage::Q4_1});
+  for (const GgmlEngineOptions& options :
+       {GgmlEngineOptions{.f32_attention_kv_for_testing = true},
+        GgmlEngineOptions{.flash_attention = GgmlFlashAttention::Off}}) {
+    auto host = GgmlEngineHost::create(options);
+    EXPECT_THROW(
+        make_context(
+            *host,
+            make_update_and_attend_program(1, 0, false, kDim),
+            packed.options)
+            ->compile("forward"),
+        std::runtime_error);
+  }
+}
+
+// The ggml engine stores no Q4_GS32_ZPF16 layer, packed or emulated: the cache
+// refuses it at creation rather than storing floats.
+TEST(GgmlEngineTest, OffGraphCacheRefusesQ4Gs32Zpf16Storage) {
+  register_ggml_cache_builders();
+  kv::CacheGeometry geometry;
+  geometry.layers.push_back(kv::LayerGeometry{
+      .n_kv_heads = static_cast<int>(kOffGraphKvHeads), .head_dim = 32});
+  for (const kv::KVQuantImpl impl :
+       {kv::KVQuantImpl::Auto, kv::KVQuantImpl::Emulated}) {
+    for (const char* kind :
+         {kv::kind::kSingle, kv::kind::kBatched, kv::kind::kBatchedCell}) {
+      const kv::CacheConfig cfg{
+          .capacity = 8,
+          .kv_dtype = static_cast<int>(ScalarType::Float),
+          .layer_storage = {kv::KVStorage::Q4_GS32_ZPF16},
+          .kv_quant_impl = impl};
+      EXPECT_FALSE(kv::CacheFactory::global()
+                       .build(kGgmlCacheBackendId, kind, geometry, cfg)
+                       .ok())
+          << kind;
+    }
+  }
 }
 
 // x[:, rows] of a [1, T, D] x, as Hugging Face selects logits_to_keep rows.

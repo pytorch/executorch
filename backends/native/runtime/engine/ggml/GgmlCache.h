@@ -34,6 +34,16 @@ class GgmlKvPool {
     int window = 0;
     // A ring layer attends all its fixed rows; a growing one, a prefix.
     bool ring = false;
+    // Block type floating rows are quantized and dequantized through as they
+    // are written (emulated quantized storage); GGML_TYPE_COUNT for none.
+    ggml_type emulate = GGML_TYPE_COUNT;
+  };
+
+  // A layer's storage type (F32, F16 or a block-quantized type such as Q4_1)
+  // and the block type an emulated layer rounds its rows through.
+  struct LayerType {
+    ggml_type storage;
+    ggml_type emulate = GGML_TYPE_COUNT;
   };
 
   // One allocation of K/V storage. A regrow moves the rows into a new one;
@@ -46,11 +56,12 @@ class GgmlKvPool {
     int rows = 0;
   };
 
-  // `ring_rows` holds each layer's fixed rows, or 0 for a growing layer.
-  // Throws for a kv_dtype other than Float or Half.
+  // `types` holds each layer's storage and emulated type; `ring_rows` each
+  // layer's fixed rows, or 0 for a growing layer. Throws when a head_dim does
+  // not fill whole blocks of either type.
   GgmlKvPool(
       const executorch::extension::llm::cache::CacheGeometry& geometry,
-      int kv_dtype,
+      std::vector<LayerType> types,
       int initial_rows,
       int capacity,
       std::vector<int> ring_rows);
@@ -70,7 +81,7 @@ class GgmlKvPool {
  private:
   executorch::extension::llm::cache::CacheGeometry geometry_;
   std::vector<int> ring_rows_;
-  ggml_type type_;
+  std::vector<LayerType> types_;
   int initial_rows_;
   int capacity_;
   ggml_backend_buffer_type_t buffer_type_ = nullptr;
