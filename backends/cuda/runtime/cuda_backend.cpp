@@ -703,6 +703,32 @@ class ET_EXPERIMENTAL CudaBackend final
         NotSupported,
         "CUDA graph is not supported together with a caller-provided CUDA stream.");
 
+    // A run inside a capture that already failed fails too, and its first
+    // allocation would abort the process. Without the single-threaded entry
+    // point every call uses run(), whose completion event a capture would take
+    // into the graph, which breaks every later call of this method, so a call
+    // inside a capture that this backend did not start is refused then.
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(
+            caller_stream.value_or(handle->get_cuda_stream()), &capture) !=
+        cudaSuccess) {
+      (void)cudaGetLastError();
+      capture = cudaStreamCaptureStatusNone;
+    }
+    ET_CHECK_OR_RETURN_ERROR(
+        capture != cudaStreamCaptureStatusInvalidated,
+        Internal,
+        "Method '%s' cannot run: the CUDA graph capture on its stream has "
+        "already failed",
+        handle->method_name.c_str());
+    ET_CHECK_OR_RETURN_ERROR(
+        capture == cudaStreamCaptureStatusNone ||
+            handle->run_single_threaded != nullptr,
+        NotSupported,
+        "Method '%s' cannot run inside a CUDA graph capture: its AOTI library "
+        "has no single-threaded entry point. Re-export it with a newer torch",
+        handle->method_name.c_str());
+
     // Snapshot the prior selection with peek, not get, so the restore is exact.
     std::optional<cudaStream_t> prev_stream;
     if (caller_stream) {
@@ -1189,9 +1215,7 @@ class ET_EXPERIMENTAL CudaBackend final
       end_capture_guard.arm(cuda_stream);
     }
 
-    const auto run =
-        handle->cuda_graph_state.phase != CudaGraphPhase::Disabled &&
-            handle->run_single_threaded != nullptr
+    const auto run = handle->run_single_threaded != nullptr
         ? handle->run_single_threaded
         : handle->run;
     AOTIRuntimeError error =

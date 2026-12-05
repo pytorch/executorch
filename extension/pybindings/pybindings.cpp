@@ -46,9 +46,6 @@
 #include <executorch/extension/module/bundled_module.h>
 #include <executorch/extension/module/module.h>
 #include <executorch/extension/pybindings/pybindings_cuda.h>
-#ifdef EXECUTORCH_PYBINDINGS_CUDA
-#include <executorch/extension/cuda/caller_stream.h>
-#endif
 #include <executorch/extension/pybindings/pybindings_data_loader.h>
 #include <executorch/extension/pybindings/pybindings_dlpack.h>
 #include <executorch/extension/pybindings/pybindings_executorch_result.h>
@@ -1607,9 +1604,15 @@ class TorchTensorView final {
     THROW_IF_ERROR(status, "Invalid dimension order for torch tensor input");
     if (nbytes_ != 0 && !has_layout(sizes_, strides_, dim_order)) {
       // torch copies on its current stream, which may run before a write the
-      // producer queued on another stream, so wait for the device first.
+      // producer queued on another stream, so wait for the device first. The
+      // bindings' wait also frees dropped results, which the copy may need.
       if (device_.type() == executorch::aten::DeviceType::CUDA) {
-        synchronize_torch_cuda_device(device_.index());
+#ifdef EXECUTORCH_PYBINDINGS_CUDA
+        // As torch.cuda.synchronize() did here, so a queued host callback
+        // that needs Python can run during the wait.
+        py::gil_scoped_release release;
+#endif
+        synchronize_device(device_.index());
       }
       owner_ = py::reinterpret_borrow<py::object>(loaded_torch_module())
                    .attr("empty_strided")(
@@ -1740,8 +1743,19 @@ py::object dlpack_capsule(
 // and torch reads that from its own state, so a torch that can use CUDA is
 // asked to switch.
 py::object cuda_dlpack_capsule(const py::object& producer, int index) {
-  const auto request = [&producer] {
-    return dlpack_capsule(producer, py::int_(1));
+  refuse_other_device_during_capture(index);
+  py::object stream = py::int_(1);
+#ifdef EXECUTORCH_PYBINDINGS_CUDA
+  // The producer makes the requested stream wait for its work. During a
+  // capture the call runs on the selected stream, and a wait on the legacy
+  // default stream would end the capture.
+  if (caller_stream_is_capturing()) {
+    stream = py::int_(reinterpret_cast<uintptr_t>(
+        *executorch::extension::cuda::getCallerStream()));
+  }
+#endif
+  const auto request = [&producer, &stream] {
+    return dlpack_capsule(producer, stream);
   };
   PyObject* torch = loaded_torch_module();
   const auto torch_cuda = torch == nullptr
@@ -1789,10 +1803,13 @@ class DLPackTensorView final {
       const auto result = owner_.cast<std::shared_ptr<PyExecuTorchResult>>();
       // A method may write its inputs, so read-only memory is read from a
       // copy.
-      capsule_ = result->read_only()
-          ? result->to_dlpack(
-                py::none(), py::none(), py::none(), py::bool_(true))
-          : result->capsule();
+      capsule_ = result->read_only() ? result->make_dlpack_capsule(
+                                           py::none(),
+                                           py::none(),
+                                           py::none(),
+                                           py::bool_(true),
+                                           /*shared=*/false)
+                                     : result->capsule();
     } else {
       capsule_ = advertised_device_.first == dlpack::CUDA
           ? cuda_dlpack_capsule(owner_, advertised_device_.second)
@@ -2372,15 +2389,142 @@ py::sequence normalize_inputs(const py::object& inputs) {
   return py::reinterpret_borrow<py::sequence>(inputs);
 }
 
+// Copying a GPU output waits for the GPU, and a method that ran before hands
+// over the buffer that every replay writes, so neither gives the independent
+// result that clone_outputs=True promises. Refused before the call records
+// anything. Copies of CPU outputs need no GPU, so they stay allowed, and so do
+// outputs that live in a caller's tensor (`caller_backed`), which are never
+// copied.
+void refuse_clone_outputs_during_capture(
+    bool clone_outputs,
+    const MethodMeta& method_meta,
+    const std::vector<py::object>& caller_backed = {}) {
+  if (!clone_outputs || !caller_stream_is_capturing()) {
+    return;
+  }
+  for (size_t i = 0; i < method_meta.num_outputs(); ++i) {
+    if (i < caller_backed.size() && caller_backed[i]) {
+      continue;
+    }
+    const auto tag = method_meta.output_tag(i);
+    if (!tag.ok() || tag.get() != Tag::Tensor) {
+      continue;
+    }
+    const auto output = method_meta.output_tensor_meta(i);
+    if (output.ok() && !output->device().is_cpu()) {
+      throw std::runtime_error(
+          "clone_outputs=True is not supported for a method with GPU outputs "
+          "while the selected stream captures a CUDA graph. Call the method "
+          "with clone_outputs=False");
+    }
+  }
+}
+
+// Dropped results that another library got keep their memory until the next
+// wait for their device. Loading a method makes no such wait, and a call makes
+// it only after it allocates its outputs. So, as torch's allocator gives back
+// its own cache when it runs out, a failed allocation waits, which frees that
+// memory, and tries once more.
+Result<DeviceMemoryBuffer> create_device_buffer(
+    size_t nbytes,
+    runtime::etensor::DeviceType type,
+    runtime::etensor::DeviceIndex index) {
+  auto buffer = DeviceMemoryBuffer::create(nbytes, type, index);
+#if defined(EXECUTORCH_PYBINDINGS_CUDA) && !defined(EXECUTORCH_USE_HIP)
+  if (!buffer.ok() && type == runtime::etensor::DeviceType::CUDA &&
+      has_dropped_cuda_results(index)) {
+    synchronize_cuda_device(index);
+    return DeviceMemoryBuffer::create(nbytes, type, index);
+  }
+#endif
+  return buffer;
+}
+
+// Loading can allocate GPU memory, which ends a capture in the global and
+// thread_local modes. Loads are refused in every mode, so the rule does not
+// depend on the mode.
+void refuse_method_load_during_capture(const std::string& method_name) {
+  if (caller_stream_is_capturing()) {
+    throw std::runtime_error(
+        "Method '" + method_name +
+        "' cannot be loaded during a CUDA graph capture on the selected "
+        "stream, since loading can allocate GPU memory, which ends a capture "
+        "in the default global mode. Call the method, or load it with "
+        "load_method(), before the capture");
+  }
+}
+
+// Checked before a call installs its inputs or touches its outputs, so a
+// refused call leaves the method as it was. Each input has to be on the device
+// the program places it on, so the program's devices cover every input.
+void refuse_tensors_on_other_devices_during_capture(
+    const MethodMeta& method_meta) {
+  if (!caller_stream_is_capturing()) {
+    return;
+  }
+  const auto refuse = [](const auto& tensor) {
+    if (tensor.ok() && !tensor->device().is_cpu()) {
+      refuse_other_device_during_capture(tensor->device().index());
+    }
+  };
+  for (size_t i = 0; i < method_meta.num_inputs(); ++i) {
+    const auto tag = method_meta.input_tag(i);
+    if (tag.ok() && tag.get() == Tag::Tensor) {
+      refuse(method_meta.input_tensor_meta(i));
+    }
+  }
+  for (size_t i = 0; i < method_meta.num_outputs(); ++i) {
+    const auto tag = method_meta.output_tag(i);
+    if (tag.ok() && tag.get() == Tag::Tensor) {
+      refuse(method_meta.output_tensor_meta(i));
+    }
+  }
+}
+
 #ifndef USE_ATEN_LIB
+// A relaxed capture lets cudaMalloc through, and the graph would keep writing
+// the block after the output's owner frees it.
+void refuse_device_output_during_capture(size_t index) {
+  if (caller_stream_is_capturing()) {
+    throw std::runtime_error(
+        "Output " + std::to_string(index) +
+        " needs new GPU memory during a CUDA graph capture on the selected "
+        "stream, and the graph would keep writing that memory after the "
+        "output is freed. Export the method with memory-planned outputs, or "
+        "capture a method from load_method(): run it once before the capture "
+        "and let go of the results it returned, so this call reuses that "
+        "memory, or bind the output with set_output()");
+  }
+}
+
 std::shared_ptr<DeviceMemoryBuffer> allocate_device_output(
     size_t index,
     size_t nbytes,
     executorch::aten::Device device) {
-  auto buffer =
-      DeviceMemoryBuffer::create(nbytes, device.type(), device.index());
+  refuse_device_output_during_capture(index);
+  auto buffer = create_device_buffer(nbytes, device.type(), device.index());
   THROW_IF_ERROR(buffer.error(), "Failed to allocate device output %zu", index);
-  return std::make_shared<DeviceMemoryBuffer>(std::move(buffer.get()));
+  return std::shared_ptr<DeviceMemoryBuffer>(
+      new DeviceMemoryBuffer(std::move(buffer.get())),
+      [index = static_cast<int>(device.index())](DeviceMemoryBuffer* kept) {
+        // As in release_cuda_result, the graph may still use the memory, and
+        // cudaFree can end the capture.
+        if (caller_stream_is_capturing()) {
+#if defined(EXECUTORCH_PYBINDINGS_CUDA) && !defined(EXECUTORCH_USE_HIP)
+          keep_cuda_memory_during_capture(kept, index, [](void* buffer, int) {
+            delete static_cast<DeviceMemoryBuffer*>(buffer);
+          });
+#else
+          (void)index;
+          ET_LOG(
+              Error,
+              "A method output was dropped during a CUDA graph capture; its "
+              "memory is not freed");
+#endif
+          return;
+        }
+        delete kept;
+      });
 }
 
 // Bindings built without CUDA support wait for CUDA work through torch, which
@@ -2403,6 +2547,10 @@ void synchronize_device_for_call(int index) {
 // output from an earlier run, such as a dropped result's buffer or a
 // memory-planned output, which this run writes again. After the run, its
 // outputs, and any input it updated in place, are ready on every stream.
+// While the selected stream captures a CUDA graph, the capture orders the run
+// instead; see caller_stream_is_capturing(). The call has already refused
+// tensors on other devices then, in
+// refuse_tensors_on_other_devices_during_capture().
 void synchronize_tensor_devices(const Method& method) {
   std::vector<int> devices;
   const auto add = [&devices](const EValue& value) {
@@ -2421,6 +2569,9 @@ void synchronize_tensor_devices(const Method& method) {
   }
   for (size_t i = 0; i < method.outputs_size(); ++i) {
     add(method.get_output(i));
+  }
+  if (devices.empty() || caller_stream_is_capturing()) {
+    return;
   }
   for (const auto index : devices) {
     synchronize_device_for_call(index);
@@ -2688,11 +2839,27 @@ class PyCallerStreamScope final {
 };
 #endif
 
+void mark_owned_results_shared(const py::handle& owner) {
+  if (py::isinstance<PyExecuTorchResult>(owner)) {
+    owner.cast<PyExecuTorchResult&>().mark_shared();
+  } else if (PyList_CheckExact(owner.ptr())) {
+    for (const auto item : py::reinterpret_borrow<py::list>(owner)) {
+      mark_owned_results_shared(item);
+    }
+  }
+}
+
 py::object portable_tensor_result(
     const executorch::aten::Tensor& tensor,
     PortableTensorOutput output,
     bool clone = true,
     py::object owner = py::none()) {
+  if (!clone) {
+    // An output returned without a copy can be the memory of a result, such as
+    // an input the method returns, and the caller may hand it to another
+    // library, as with __dlpack__.
+    mark_owned_results_shared(owner);
+  }
   if (output == PortableTensorOutput::ExecuTorch) {
     return py::cast(std::make_shared<PyExecuTorchResult>(
         tensor, clone, clone ? py::none() : std::move(owner)));
@@ -3030,6 +3197,9 @@ void load_method_with_kernels(
     Module& module,
     const std::string& method_name,
     Span<const Kernel> kernels) {
+  if (!module.is_method_loaded(method_name)) {
+    refuse_method_load_during_capture(method_name);
+  }
   // Module::load_method would ignore them for a method it has loaded.
   if (!kernels.empty() && module.is_method_loaded(method_name)) {
     throw std::runtime_error(
@@ -3092,6 +3262,13 @@ struct PyBundledModule : public BundledModule {
       size_t testset_idx,
       double rtol = 1e-5,
       double atol = 1e-8) {
+    if (caller_stream_is_capturing()) {
+      throw std::runtime_error(
+          "verify_result_with_bundled_expected_output() can load the method, "
+          "installs the bundled inputs and compares the outputs on the host, "
+          "which the CUDA graph capture on the selected stream does not "
+          "allow. Verify outside the capture");
+    }
     auto tensor_output = PortableTensorOutput::Torch;
 #ifndef USE_ATEN_LIB
     {
@@ -3568,6 +3745,11 @@ struct PyModule final {
         "Failed to get metadata for method %s",
         method_name.c_str());
     const auto method_meta = method_meta_result.get();
+    refuse_clone_outputs_during_capture(clone_outputs, method_meta);
+    if (!module_->is_method_loaded(method_name)) {
+      refuse_method_load_during_capture(method_name);
+    }
+    refuse_tensors_on_other_devices_during_capture(method_meta);
     // Checked before anything is installed: an extra input would otherwise
     // install every real one and then fail, blocking later partial calls.
     if (inputs_size > method_meta.num_inputs()) {
@@ -3877,14 +4059,16 @@ struct PyModule final {
     synchronize_tensor_devices(method);
 #endif
     auto outputs = module_->execute(method_name);
+#ifndef USE_ATEN_LIB
+    // Before the error check too: a failed run can leave work queued on its
+    // inputs, and a drop can free their memory at once.
+    synchronize_tensor_devices(method);
+#endif
     THROW_IF_ERROR(
         outputs.error(),
         "Failed to execute method %s, error: 0x%" PRIx32,
         method_name.c_str(),
         static_cast<uint32_t>(outputs.error()));
-#ifndef USE_ATEN_LIB
-    synchronize_tensor_devices(method);
-#endif
     // DLPack producers may supply storage returned directly by the graph.
     // Keep each output's allocation alive after local adapters go out of scope.
     py::object output_owner = native_output_owner();
@@ -4072,18 +4256,24 @@ struct PyModule final {
 
     auto method_meta = method_meta_result.get();
     const auto num_outputs = method_meta.num_outputs();
-
     // Create a buffer for each output tensor. Memory planned outputs and non
     // tensor outputs get an empty buffer in this list which is ignored later.
-    output_tensors_.clear();
-    output_tensors_.reserve(num_outputs);
+    // Outside a CUDA graph capture the previous outputs go first, so their
+    // memory can serve the new ones. During a capture they stay until every
+    // output has its buffer, so a refused allocation leaves them in place:
+    // dropped during a capture, they would keep their memory.
+    if (!caller_stream_is_capturing()) {
+      output_tensors_.clear();
+    }
+    std::vector<std::optional<TensorPtr>> new_output_tensors;
+    new_output_tensors.reserve(num_outputs);
     for (size_t i = 0; i < num_outputs; ++i) {
       auto output_type = method_meta.output_tag(i);
       THROW_IF_ERROR(
           output_type.error(), "Failed to get output type for output %zu", i);
       if (output_type.get() != Tag::Tensor) {
         // Skip allocating storage for non-tensor outputs.
-        output_tensors_.emplace_back(std::nullopt);
+        new_output_tensors.emplace_back(std::nullopt);
         continue;
       }
       const auto& output_tensor_meta = method_meta.output_tensor_meta(i);
@@ -4093,7 +4283,7 @@ struct PyModule final {
           i);
       if (output_tensor_meta.get().is_memory_planned()) {
         // Skip allocating storage for planned memory outputs.
-        output_tensors_.emplace_back(std::nullopt);
+        new_output_tensors.emplace_back(std::nullopt);
         continue;
       }
       const auto method = module_->method(method_name);
@@ -4109,7 +4299,7 @@ struct PyModule final {
       }
       if (is_input) {
         // The shared value receives its storage from set_inputs().
-        output_tensors_.emplace_back(std::nullopt);
+        new_output_tensors.emplace_back(std::nullopt);
         continue;
       }
 #ifndef USE_ATEN_LIB
@@ -4134,7 +4324,7 @@ struct PyModule final {
                           .device(device)
                           .deleter([allocation](void*) {})
                           .make_tensor_ptr();
-        output_tensors_.emplace_back(std::move(tensor));
+        new_output_tensors.emplace_back(std::move(tensor));
         continue;
       }
 #endif
@@ -4144,8 +4334,10 @@ struct PyModule final {
               output_tensor_meta->sizes().end()),
           std::vector<uint8_t>(output_tensor_meta->nbytes()),
           output_tensor_meta->scalar_type());
-      output_tensors_.emplace_back(std::move(tensor_ptr));
+      new_output_tensors.emplace_back(std::move(tensor_ptr));
     }
+
+    output_tensors_ = std::move(new_output_tensors);
 
     for (size_t i = 0; i < output_tensors_.size(); ++i) {
       if (output_tensors_[i].has_value()) {
@@ -4399,7 +4591,7 @@ class ProgramMemory {
         result.emplace_back();
         continue;
       }
-      auto buffer = DeviceMemoryBuffer::create(
+      auto buffer = create_device_buffer(
           planned_sizes_[i],
           planned_devices_[i].type(),
           planned_devices_[i].index());
@@ -4851,6 +5043,9 @@ struct PyMethod final {
           "old inputs. Call set_inputs() again with every input before "
           "executing.");
     }
+    refuse_tensors_on_other_devices_during_capture(
+        storage_->method->method_meta());
+    refuse_new_device_outputs_during_capture();
     outputs_valid_ = false;
     handed_outputs_.clear();
     for (const auto& input : borrowed_inputs_) {
@@ -4919,18 +5114,24 @@ struct PyMethod final {
     synchronize_tensor_devices(*storage_->method);
 #endif
     Error execute_status = storage_->method->execute();
+    // Even a run that failed partway may have recorded work into the graph.
+    recorded_in_graph_ |= caller_stream_capture_is_active();
+#ifndef USE_ATEN_LIB
+    // Before the error check too: a failed run can leave work queued on its
+    // inputs, and a drop can free their memory at once.
+    synchronize_tensor_devices(*storage_->method);
+#endif
     THROW_IF_ERROR(
         execute_status,
         "method->execute() failed with error 0x%" PRIx32,
         static_cast<uint32_t>(execute_status));
-#ifndef USE_ATEN_LIB
-    synchronize_tensor_devices(*storage_->method);
-#endif
     outputs_valid_ = true;
   }
 
   py::list get_outputs(bool clone_outputs = true) {
     ObjectLock lock(mutex_);
+    refuse_clone_outputs_during_capture(
+        clone_outputs, storage_->method->method_meta(), caller_outputs_);
     if (!outputs_valid_) {
       throw std::runtime_error(
           "Method '" + std::string(storage_->method->method_meta().name()) +
@@ -4942,6 +5143,11 @@ struct PyMethod final {
 
   py::list call(const py::object& inputs, bool clone_outputs = true) {
     ObjectLock lock(mutex_);
+    refuse_clone_outputs_during_capture(
+        clone_outputs, storage_->method->method_meta(), bound_outputs_);
+    refuse_tensors_on_other_devices_during_capture(
+        storage_->method->method_meta());
+    refuse_new_device_outputs_during_capture();
     set_inputs(inputs);
     const auto output = tensor_output(bound_outputs_);
     execute_installed(/*inputs_just_installed=*/true);
@@ -5053,6 +5259,9 @@ struct PyMethod final {
   // True if any input is memory planned, so its planned memory holds a copy
   // that each run installs again from inputs_.
   bool has_planned_inputs_ = false;
+  // True once a run was recorded into a CUDA graph, whose replays keep writing
+  // the output buffers of that run.
+  bool recorded_in_graph_ = false;
   // What the last successful set_inputs() installed. The tensors point at
   // memory the members below keep alive.
   std::vector<EValue> inputs_;
@@ -5236,13 +5445,14 @@ struct PyMethod final {
   // copying it, and the next execution writes into a new buffer while the
   // result is alive. A buffer that another result already uses, a borrowed
   // one or an earlier output of the same read, is copied instead, so every
-  // result stays independent.
+  // result stays independent. So is every buffer once a run was recorded into
+  // a CUDA graph, since a replay can write it.
   std::optional<py::object> hand_over_device_output(
       size_t index,
       const executorch::aten::Tensor& tensor,
       PortableTensorOutput output) {
     const auto slot = device_buffer_slot(tensor);
-    if (!slot) {
+    if (!slot || recorded_in_graph_) {
       return std::nullopt;
     }
     auto& buffer = storage_->device_output_storages[*slot];
@@ -5348,6 +5558,48 @@ struct PyMethod final {
   }
 #endif
 
+  // replace_held_device_outputs() refuses new GPU memory during a capture only
+  // after the call has installed its inputs and dropped its outputs, so a call
+  // that would need it is refused here first. A refused call changes nothing
+  // but the results kept for get_outputs(), which it lets go of. A method's
+  // first call has no outputs yet, and its inputs decide which outputs need
+  // memory, so allocate_output_storages() refuses that one itself, after the
+  // call has installed its inputs.
+  void refuse_new_device_outputs_during_capture() {
+#ifndef USE_ATEN_LIB
+    if (!caller_stream_is_capturing() ||
+        storage_->output_storages.size() != storage_->method->outputs_size()) {
+      return;
+    }
+    // A result kept only for get_outputs() must not count as held, so even a
+    // refused call lets go of them, and get_outputs() then returns new
+    // results. That frees nothing, since each slot keeps its buffer. A buffer
+    // that a result still holds after that needs a new one, unless its spare
+    // is free.
+    handed_outputs_.clear();
+    for (size_t i = 0; i < storage_->device_output_storages.size(); ++i) {
+      if (device_output_is_held(i) && !spare_device_output_is_free(i)) {
+        refuse_device_output_during_capture(i);
+      }
+    }
+#endif
+  }
+
+#ifndef USE_ATEN_LIB
+  // Whether a handed-over result still uses the buffer of output `index`, so
+  // the next run writes into its spare, or into a new buffer. A bound output
+  // is written into the caller's tensor, not this buffer.
+  bool device_output_is_held(size_t index) const {
+    return storage_->device_output_storages[index] && !is_bound_output(index) &&
+        !handed_buffers_[index].expired();
+  }
+
+  bool spare_device_output_is_free(size_t index) const {
+    const auto& spare = spare_device_outputs_[index];
+    return spare.buffer && spare.handed.expired();
+  }
+#endif
+
   void allocate_output_storages() {
     const auto num_outputs = storage_->method->outputs_size();
     if (storage_->output_storages.size() == num_outputs) {
@@ -5418,13 +5670,13 @@ struct PyMethod final {
   void replace_held_device_outputs() {
 #ifndef USE_ATEN_LIB
     for (size_t i = 0; i < storage_->device_output_storages.size(); ++i) {
-      auto& buffer = storage_->device_output_storages[i];
-      if (!buffer || handed_buffers_[i].expired()) {
+      if (!device_output_is_held(i)) {
         continue;
       }
+      auto& buffer = storage_->device_output_storages[i];
       const auto device = storage_->method->get_output(i).toTensor().device();
       auto& spare = spare_device_outputs_[i];
-      if (spare.buffer && spare.handed.expired()) {
+      if (spare_device_output_is_free(i)) {
         std::swap(buffer, spare.buffer);
         std::swap(handed_buffers_[i], spare.handed);
       } else {
@@ -5628,6 +5880,7 @@ struct PyProgram final {
   std::unique_ptr<PyMethod> load_method(
       const std::string& method_name,
       Span<const Kernel> kernels) {
+    refuse_method_load_during_capture(method_name);
     Result<MethodMeta> meta =
         state_->program_->method_meta(method_name.c_str());
     THROW_IF_ERROR(
@@ -5831,6 +6084,7 @@ PYBIND11_MODULE(EXECUTORCH_PYTHON_MODULE_NAME, m) {
              const py::object&,
              const py::object&,
              const py::object&) { scope.exit(); });
+  m.def("_empty_cache", &empty_cuda_cache, call_guard);
 #endif
 
 #ifdef USE_ATEN_LIB
