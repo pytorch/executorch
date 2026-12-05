@@ -9,6 +9,7 @@ import copy
 import hashlib
 import io
 import json
+import os
 import re
 import sys
 import tempfile
@@ -19,9 +20,18 @@ from unittest import mock
 
 import gguf
 import torch
+import torch.nn as nn
 from executorch.backends.native import get_default_compile_config
 from executorch.backends.native.custom_ops import gated_delta_rule_op
 from executorch.backends.native.examples.hf_llm import export_hf_llm, source_metadata
+from executorch.backends.native.examples.hf_llm.annotations import (
+    _decoder_layers,
+    _layer_inputs,
+    _module_output,
+    llm_annotations,
+    module_stacks,
+    unattributed_calls,
+)
 from executorch.backends.native.examples.hf_llm.export_hf_llm import (
     _check_attention_args,
     _DECODE_STEPS,
@@ -42,9 +52,18 @@ from executorch.backends.native.examples.hf_llm.export_hf_llm import (
 )
 from executorch.backends.native.passes import FuseRoPEPass
 from executorch.backends.native.passes._utils import _resolve_aten
+from executorch.backends.native.serialization.schema import (
+    Argument,
+    Graph,
+    NamedArgument,
+    Node,
+    OpKind,
+    Output,
+    TensorArg,
+)
 from executorch.exir import to_edge
-from executorch.exir._serialize._ptn import write_ptn
-from executorch.exir.native import to_native
+from executorch.exir._serialize._ptn import read_ptn, write_ptn
+from executorch.exir.native import read_annotations, to_native
 from executorch.extension.llm.cache.hf_attention import register_offgraph_attention
 from executorch.extension.llm.cache.reference_cache import LayerPolicy
 from executorch.extension.llm.cache.update_and_attend import REGISTRY
@@ -62,9 +81,11 @@ from transformers import (
     GemmaConfig,
     GptOssConfig,
     GraniteConfig,
+    JambaConfig,
     Llama4TextConfig,
     LlamaConfig,
     MistralConfig,
+    OlmoHybridConfig,
     PreTrainedModel,
     Qwen2Config,
     Qwen3_5MoeTextConfig,
@@ -86,6 +107,7 @@ from transformers.masking_utils import (
 )
 from transformers.models.qwen3_5 import modeling_qwen3_5 as qwen35
 from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe as qwen35moe
+from transformers.utils.output_capturing import OutputRecorder
 
 # Architectures gguf_hf maps; the GGUF test covers each.
 _CONFIGS = {
@@ -1804,6 +1826,28 @@ class ExportHfLlmTest(unittest.TestCase):
             _sample_prompts("org/model", 1, 8, 16, revision=revision)
         tokenizer.assert_called_once_with("org/model", revision=revision)
 
+    def test_main_saves_the_package_when_naming_fails(self) -> None:
+        argv = ["export_hf_llm", "--model", "config", "--output", "out.ptn"]
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(export_hf_llm, "_load"),
+            mock.patch.object(
+                export_hf_llm, "resolve_hf_source", return_value=(None, {})
+            ),
+            mock.patch.object(export_hf_llm, "LastTokenLM") as wrapper,
+            mock.patch.object(export_hf_llm, "export"),
+            mock.patch.object(export_hf_llm, "to_native") as to_native,
+            mock.patch.object(export_hf_llm, "report_lowering"),
+            mock.patch.object(
+                export_hf_llm, "llm_annotations", side_effect=TypeError("no names")
+            ),
+            self.assertLogs(export_hf_llm.logger, "ERROR") as logs,
+        ):
+            wrapper.return_value.eval.return_value.tokens_per_call = None
+            export_hf_llm.main()
+        to_native.return_value.save.assert_called_once_with("out.ptn", annotations=None)
+        self.assertIn("no names", "\n".join(logs.output))
+
     def test_main_takes_the_package_before_the_lowering_report(self) -> None:
         argv = ["export_hf_llm", "--model", "config", "--output", "out.ptn"]
         calls = mock.Mock()
@@ -1817,6 +1861,7 @@ class ExportHfLlmTest(unittest.TestCase):
             mock.patch.object(export_hf_llm, "export") as export,
             mock.patch.object(export_hf_llm, "to_native", calls.to_native),
             mock.patch.object(export_hf_llm, "report_lowering", calls.report_lowering),
+            mock.patch.object(export_hf_llm, "llm_annotations") as names,
         ):
             wrapper.return_value.eval.return_value.tokens_per_call = None
             export_hf_llm.main()
@@ -1826,7 +1871,7 @@ class ExportHfLlmTest(unittest.TestCase):
             [
                 mock.call.to_native(ep, metadata=None),
                 mock.call.report_lowering(ep, "forward"),
-                mock.call.to_native().save("out.ptn"),
+                mock.call.to_native().save("out.ptn", annotations=names.return_value),
             ],
         )
 
@@ -2074,6 +2119,7 @@ class ExportHfLlmTest(unittest.TestCase):
                     mock.patch.object(export_hf_llm, "export"),
                     mock.patch.object(export_hf_llm, "to_native") as package,
                     mock.patch.object(export_hf_llm, "report_lowering"),
+                    mock.patch.object(export_hf_llm, "llm_annotations"),
                 ):
                     wrapper.return_value.eval.return_value.tokens_per_call = None
                     export_hf_llm.main()
@@ -2120,3 +2166,285 @@ class ExportHfLlmTest(unittest.TestCase):
                     truncated=False,
                     dequantize=dequantize,
                 )
+
+
+def _transformers_values(
+    wrapper: torch.nn.Module, model: PreTrainedModel, ids: torch.Tensor
+) -> dict[str, torch.Tensor]:
+    """What transformers defines each llm name as on one call over every row:
+    each decoder layer's input, the embedding module's output and the logits."""
+    values: dict[str, torch.Tensor] = {}
+
+    def record(name: str):
+        return lambda module, args, kwargs: values.__setitem__(
+            name, (args[0] if args else kwargs["hidden_states"]).clone()
+        )
+
+    embed = model.get_input_embeddings().register_forward_hook(
+        lambda module, args, out: values.__setitem__("decoder.in", out.clone())
+    )
+    layers = [
+        layer.register_forward_pre_hook(record(f"blk.{n}.inp"), with_kwargs=True)
+        for n, layer in enumerate(_decoder_layers(model))
+    ]
+    rows = torch.arange(ids.shape[1])
+    with torch.no_grad(), wrapper.cache_scope():
+        wrapper.reset_cache()
+        values["result_output"] = wrapper(ids, rows, rows)
+    for handle in [embed, *layers]:
+        handle.remove()
+    return values
+
+
+def _graph_values(
+    wrapper: torch.nn.Module,
+    program: torch.export.ExportedProgram,
+    names: set[str],
+    ids: torch.Tensor,
+) -> dict[str, torch.Tensor]:
+    """The named values of a lowered program on the same call."""
+    values: dict[str, torch.Tensor] = {}
+
+    class Recorder(torch.fx.Interpreter):
+        def run_node(self, node: torch.fx.Node) -> object:
+            out = super().run_node(node)
+            if node.name in names:
+                values[node.name] = out
+            return out
+
+    rows = torch.arange(ids.shape[1])
+    with torch.no_grad(), wrapper.cache_scope():
+        wrapper.reset_cache()
+        Recorder(program.module()).run(ids, rows, rows)
+    return values
+
+
+class AnnotationsTest(unittest.TestCase):
+    def test_decoder_layers_reads_each_recorder_transformers_accepts(self) -> None:
+        class Attention(nn.Module):
+            pass
+
+        class Recurrent(nn.Module):
+            pass
+
+        class Model(nn.Module):
+            def __init__(self, spec: object) -> None:
+                super().__init__()
+                self._can_record_outputs = {"hidden_states": spec}
+                self.layers = nn.ModuleList([Attention(), Recurrent(), Attention()])
+
+        for spec, want in (
+            (Attention, [0, 2]),
+            (OutputRecorder(Attention), [0, 2]),
+            ([Attention, Recurrent], [0, 1, 2]),
+            ((Attention, OutputRecorder(Recurrent)), [0, 1, 2]),
+            ("Attention", []),
+        ):
+            with self.subTest(spec=spec):
+                model = Model(spec)
+                self.assertEqual(
+                    _decoder_layers(model), [model.layers[n] for n in want]
+                )
+
+    def test_decoder_layers_of_models_with_two_layer_classes(self) -> None:
+        configs = (
+            JambaConfig(
+                vocab_size=64,
+                pad_token_id=0,
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=4,
+                num_attention_heads=2,
+                num_key_value_heads=1,
+                num_experts=2,
+                num_experts_per_tok=1,
+                attn_layer_period=2,
+                attn_layer_offset=1,
+                use_mamba_kernels=False,
+                mamba_d_state=4,
+                mamba_d_conv=2,
+            ),
+            OlmoHybridConfig(
+                vocab_size=64,
+                pad_token_id=0,
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=4,
+                num_attention_heads=2,
+                num_key_value_heads=2,
+                linear_num_key_heads=2,
+                linear_num_value_heads=2,
+                linear_key_head_dim=8,
+                linear_value_head_dim=8,
+            ),
+        )
+        for config in configs:
+            with self.subTest(model=config.model_type):
+                model = AutoModelForCausalLM.from_config(config)
+                layers = list(model.model.layers)
+                self.assertGreater(len({type(layer) for layer in layers}), 1)
+                self.assertEqual(_decoder_layers(model), layers)
+
+    def test_llm_annotations_logs_a_model_without_recorded_layers(self) -> None:
+        model = _tiny()
+        package = mock.Mock(program=mock.Mock(methods=[]))
+        with (
+            mock.patch(
+                f"{llm_annotations.__module__}._decoder_layers", return_value=[]
+            ),
+            self.assertLogs(llm_annotations.__module__, "WARNING") as logs,
+        ):
+            llm_annotations(model, model, package)
+        self.assertIn("no decoder layers", "\n".join(logs.output))
+
+    def _annotate(self, model: PreTrainedModel, layers: int) -> dict[str, object]:
+        """Exports `model`, writes its llm names and checks each against what
+        transformers computes, on every row."""
+        wrapper = OffGraphLastTokenLM(model, 32, selected=True).eval()
+        seq = torch.export.Dim("seq", min=1, max=31)
+        rows = torch.export.Dim("rows", min=1, max=31)
+        with torch.no_grad():
+            ep = torch.export.export(
+                wrapper,
+                (torch.tensor([[3, 4, 5]]), torch.arange(3), torch.tensor([0, 2])),
+                dynamic_shapes={
+                    "input_ids": {1: seq},
+                    "cache_position": {0: seq},
+                    "logits_to_keep": {0: rows},
+                },
+                strict=False,
+            )
+        package = to_native(ep)
+        program = package.program.methods[0]
+        stacks = module_stacks(package.lowered_program("forward"))
+        self.assertEqual(unattributed_calls(program.graph, stacks), [])
+        annotations = llm_annotations(wrapper, model, package)
+        with tempfile.TemporaryDirectory() as path:
+            output = os.path.join(path, "model.ptn")
+            package.save(output, annotations=annotations)
+            self.assertEqual(read_annotations(output), annotations)
+            _, constants = read_ptn(output)
+
+        names = annotations["llm"]["methods"]["forward"]
+        self.assertEqual(
+            set(names),
+            {"token_embd.weight", "output.weight", "decoder.in", "result_output"}
+            | {f"blk.{n}.inp" for n in range(layers)},
+        )
+        weights = {
+            "token_embd.weight": model.get_input_embeddings().weight,
+            "output.weight": model.get_output_embeddings().weight,
+        }
+        for name, weight in weights.items():
+            with self.subTest(name=name):
+                self.assertTrue(torch.equal(constants[names[name]], weight))
+        ids = torch.tensor([[3, 4, 5, 6, 7]])
+        want = _transformers_values(wrapper, model, ids)
+        program = package.lowered_program("forward")
+        got = _graph_values(wrapper, program, set(names.values()), ids)
+        for name, reference in names.items():
+            if name in want:
+                with self.subTest(name=name):
+                    torch.testing.assert_close(
+                        got[reference], want[name], atol=1e-5, rtol=1e-5
+                    )
+        return annotations
+
+    def test_decoder_in_is_left_out_when_the_embedding_norm_loses_its_stack(
+        self,
+    ) -> None:
+        def call(name: str, *reads: str) -> Node:
+            args = [NamedArgument(Argument(TensorArg(read))) for read in reads]
+            return Node(name, OpKind.CALL_FUNCTION, "op", args, [Output(name)])
+
+        graph = Graph(
+            [call("lookup", "ids"), call("norm", "lookup"), call("add", "norm")]
+        )
+        stacks = {"lookup": ["embed"], "norm": ["embed"], "add": ["layers.0"]}
+        self.assertEqual(_module_output(graph, stacks, "embed"), "norm")
+
+        del stacks["norm"]
+
+        # Not the raw lookup, which would get the norm applied twice.
+        self.assertIsNone(_module_output(graph, stacks, "embed"))
+
+    def test_layer_inputs_leave_out_a_hidden_state_a_stackless_node_touches(
+        self,
+    ) -> None:
+        def call(name: str, *reads: str) -> Node:
+            args = [NamedArgument(Argument(TensorArg(read))) for read in reads]
+            return Node(name, OpKind.CALL_FUNCTION, "op", args, [Output(name)])
+
+        # Layer 1 normalizes h1 for its attention and adds the result back.
+        graph = Graph(
+            [
+                call("l0", "e"),
+                call("norm1", "l0"),
+                call("attn1", "norm1"),
+                call("add1", "l0", "attn1"),
+            ]
+        )
+        hidden = {"e", "l0", "norm1", "add1"}
+        layers = ["layers.0", "layers.1"]
+        stacks = {
+            name: [layers[name != "l0"]] for name in ["l0", "norm1", "attn1", "add1"]
+        }
+        self.assertEqual(
+            _layer_inputs(graph, stacks, layers, hidden), {0: "e", 1: "l0"}
+        )
+
+        del stacks["norm1"], stacks["add1"]
+
+        # Not the normalized state the attention reads.
+        self.assertEqual(_layer_inputs(graph, stacks, layers, hidden), {0: "e"})
+
+    def test_names_match_transformers_with_a_tied_head(self) -> None:
+        torch.manual_seed(7)
+        register_offgraph_attention("offgraph")
+        model = _tiny()
+        model.config._attn_implementation = "offgraph"
+
+        annotations = self._annotate(model, layers=2)
+
+        self.assertEqual(
+            annotations["llm"]["ties"], {"output.weight": "token_embd.weight"}
+        )
+
+    def test_names_match_transformers_with_an_untied_head(self) -> None:
+        torch.manual_seed(7)
+        register_offgraph_attention("offgraph")
+        model = _tiny(tie_word_embeddings=False)
+        model.config._attn_implementation = "offgraph"
+
+        annotations = self._annotate(model, layers=2)
+
+        self.assertNotIn("ties", annotations["llm"])
+        names = annotations["llm"]["methods"]["forward"]
+        self.assertNotEqual(names["token_embd.weight"], names["output.weight"])
+
+    def test_names_follow_a_head_trimmed_below_the_vocabulary(self) -> None:
+        torch.manual_seed(7)
+        register_offgraph_attention("offgraph")
+        model = _tiny(tie_word_embeddings=False)
+        model.config._attn_implementation = "offgraph"
+        # As load_gguf leaves a GGUF vocabulary trimmed to its tokenizer.
+        model.lm_head = torch.nn.Linear(64, 120, bias=False)
+
+        annotations = self._annotate(model, layers=2)
+
+        self.assertIn("result_output", annotations["llm"]["methods"]["forward"])
+
+    def test_muse_glimmer_names_its_normalized_embeddings(self) -> None:
+        with tempfile.TemporaryDirectory() as path:
+            torch.manual_seed(7)
+            reference = _tiny_muse_glimmer_dir(path)
+            if reference is None:
+                self.skipTest("transformers has no Muse Glimmer")
+            model = _load(path, 0, True, False, offgraph_cache=True)
+        model.load_state_dict(reference.state_dict(), strict=False)
+
+        annotations = self._annotate(model, layers=4)
+
+        names = annotations["llm"]["methods"]["forward"]
+        self.assertEqual(names["decoder.in"], names["blk.0.inp"])
+        self.assertNotIn("ties", annotations["llm"])

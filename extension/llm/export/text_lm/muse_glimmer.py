@@ -24,6 +24,12 @@ class MuseGlimmerTextLM(nn.Module):
         self.model = nn.ModuleDict({"language_model": model.model.language_model})
         self.lm_head = model.lm_head
 
+    def get_input_embeddings(self) -> nn.Module:
+        return self.model["language_model"].get_input_embeddings()
+
+    def get_output_embeddings(self) -> nn.Module:
+        return self.lm_head
+
     def forward(
         self,
         input_ids: torch.Tensor,
