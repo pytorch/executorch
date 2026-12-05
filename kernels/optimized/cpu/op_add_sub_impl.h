@@ -81,7 +81,10 @@ Tensor& opt_add_sub_out_impl(
       }
       using Vec = at::vec::Vectorized<CTYPE>;
       at::vec::map2<CTYPE>(
-          [alpha_val](Vec x, Vec y) { return x + Vec(alpha_val) * y; },
+          [alpha_val](Vec x, Vec y) {
+            return executorch::math::internal::wrapping_add(
+                x, executorch::math::internal::wrapping_mul(Vec(alpha_val), y));
+          },
           out.mutable_data_ptr<CTYPE>(),
           a.const_data_ptr<CTYPE>(),
           b.const_data_ptr<CTYPE>(),
@@ -108,7 +111,8 @@ Tensor& opt_add_sub_out_impl(
             ctx, add_lambda, a, b, out, selected_optimized_path, alpha);
       } else {
         auto add_lambda = [&alpha_val_vec](auto x, auto y) {
-          return x + alpha_val_vec * y;
+          return executorch::math::internal::wrapping_add(
+              x, executorch::math::internal::wrapping_mul(alpha_val_vec, y));
         };
         torch::executor::handle_broadcast_elementwise<CTYPE>(
             ctx, add_lambda, a, b, out, selected_optimized_path, alpha);
@@ -133,7 +137,9 @@ Tensor& opt_add_sub_out_impl(
           op_name,
           native::utils::SupportedTensorDtypes::REALHBBF16>(
           [val_alpha](const auto val_a, const auto val_b) {
-            return val_a + val_alpha * val_b;
+            return executorch::math::internal::wrapping_add(
+                val_a,
+                executorch::math::internal::wrapping_mul(val_alpha, val_b));
           },
           ctx,
           a,
