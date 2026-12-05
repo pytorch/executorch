@@ -7,6 +7,7 @@
 import copy
 import math
 import operator
+from dataclasses import replace
 
 import pytest
 import torch
@@ -103,15 +104,18 @@ def test_activation_group_preserves_existing_annotations(owner):
 
 
 @pytest.mark.parametrize(
-    "owner",
+    "owner, source",
     [
-        torch.ops.aten._softmax.default,
-        torch.ops.aten.view.default,
-        torch.ops.aten.mul.Tensor,
+        (torch.ops.aten._softmax.default, torch.ops.aten._softmax.default),
+        (torch.ops.aten.view.default, torch.ops.aten.view.default),
+        (torch.ops.aten.mul.Tensor, None),
     ],
     ids=["softmax", "data_movement", "consumer"],
 )
-def test_softmax_sharing_preserves_existing_annotations(owner):
+@pytest.mark.parametrize("allow_implicit_sharing", [True, False])
+def test_shared_reads_preserve_existing_annotations(
+    owner, source, allow_implicit_sharing
+):
     class Model(torch.nn.Module):
         def forward(self, x, y):
             return torch.softmax(x, dim=-1).reshape(-1) * y
@@ -132,19 +136,74 @@ def test_softmax_sharing_preserves_existing_annotations(owner):
         qscheme=torch.per_tensor_affine,
     )
     annotation = QuantizationAnnotation(
-        input_qspec_map={node.args[0]: qspec}, output_qspec=output_qspec
+        input_qspec_map={node.args[0]: qspec},
+        output_qspec=output_qspec,
+        allow_implicit_sharing=allow_implicit_sharing,
+        _annotated=True,
     )
     node.meta[Q_ANNOTATION_KEY] = annotation
     get_esp_fused_quant_quantizer().annotate(module)
     assert node.meta[Q_ANNOTATION_KEY] is annotation
     assert annotation.input_qspec_map == {node.args[0]: qspec}
     assert annotation.output_qspec is output_qspec
+    assert annotation.allow_implicit_sharing == allow_implicit_sharing
     (mul,) = module.graph.find_nodes(
         op="call_function", target=torch.ops.aten.mul.Tensor
     )
-    assert isinstance(
-        mul.meta[Q_ANNOTATION_KEY].input_qspec_map[mul.args[0]], QuantizationSpec
+    shared = mul.meta[Q_ANNOTATION_KEY].input_qspec_map[mul.args[0]]
+    if source is None:
+        assert shared is qspec
+    else:
+        (source_node,) = module.graph.find_nodes(op="call_function", target=source)
+        assert isinstance(shared, SharedQuantizationSpec)
+        assert shared.edge_or_node is source_node
+
+
+@pytest.mark.parametrize(
+    "dtype, quant_min, quant_max, shared",
+    [
+        (torch.int8, -128, 127, True),
+        (torch.int8, -127, 127, False),
+        (torch.int16, -32768, 32767, False),
+    ],
+    ids=["compatible", "different_range", "different_dtype"],
+)
+def test_shared_reads_from_caller_observed_output(dtype, quant_min, quant_max, shared):
+    class Model(torch.nn.Module):
+        def forward(self, x, y):
+            return torch.relu(x).reshape(-1) * y
+
+    module = (
+        torch.export.export(Model(), (torch.ones(2, 3), torch.ones(6)))
+        .run_decompositions()
+        .module()
     )
+    (source,) = module.graph.find_nodes(
+        op="call_function", target=torch.ops.aten.relu.default
+    )
+    output_qspec = replace(
+        get_symmetric_quantization_config().input_activation,
+        dtype=dtype,
+        quant_min=quant_min,
+        quant_max=quant_max,
+    )
+    annotation = QuantizationAnnotation(output_qspec=output_qspec, _annotated=True)
+    source.meta[Q_ANNOTATION_KEY] = annotation
+    get_esp_fused_quant_quantizer().annotate(module)
+    assert source.meta[Q_ANNOTATION_KEY] is annotation
+    assert annotation.output_qspec is output_qspec
+
+    (mul,) = module.graph.find_nodes(
+        op="call_function", target=torch.ops.aten.mul.Tensor
+    )
+    qspec = mul.meta[Q_ANNOTATION_KEY].input_qspec_map[mul.args[0]]
+    if shared:
+        assert isinstance(qspec, SharedQuantizationSpec)
+        assert qspec.edge_or_node is source
+    else:
+        assert isinstance(qspec, QuantizationSpec)
+        assert qspec.dtype == torch.int8
+        assert (qspec.quant_min, qspec.quant_max) == (-128, 127)
 
 
 @pytest.mark.parametrize(
@@ -156,7 +215,7 @@ def test_softmax_sharing_preserves_existing_annotations(owner):
     ],
     ids=["split", "getitem", "pool"],
 )
-def test_softmax_sharing_stops_at_annotated_split_or_pool(owner):
+def test_shared_reads_preserve_annotated_splits_and_pools(owner):
     class Model(torch.nn.Module):
         def forward(self, x, y):
             result = torch.softmax(x, dim=-1).split(4, dim=-1)[0]
@@ -255,6 +314,56 @@ def test_linear_bias_uses_softmax_output_scale(linear):
     assert interpreter.env[params.scale].item() == 1 / 256
     assert interpreter.env[params.zero_point].item() == -128
     _check_bias(interpreter, node, linear.bias)
+
+
+@pytest.mark.parametrize(
+    "producer, target",
+    [
+        ("average", torch.ops.fused_quant.avg_pool2d.default),
+        ("maximum", torch.ops.fused_quant.max_pool2d_with_indices.default),
+        ("multiply", torch.ops.fused_quant.mul.default),
+    ],
+)
+def test_shared_reads_through_slice_permute_and_flatten(producer, target):
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = torch.nn.Linear(8, 3)
+
+        def forward(self, x):
+            if producer == "average":
+                values = torch.nn.functional.avg_pool2d(x, 2)
+            elif producer == "maximum":
+                values = torch.nn.functional.max_pool2d(x, 2)
+            else:
+                values = x * x
+            return self.linear(values[:, :2].transpose(2, 3).flatten(1))
+
+    if producer == "multiply":
+        x = torch.tensor([1.0, 2.0, 4.0, 8.0]).reshape(1, 4, 1, 1)
+        x = x.expand(1, 4, 2, 2).contiguous()
+    else:
+        x = torch.tensor([-20.0, 20.0]).repeat(32).reshape(1, 4, 4, 4)
+        x += torch.tensor([-3.0, -1.0, 1.0, 3.0]).reshape(1, 4, 1, 1)
+    model = Model().eval()
+    interpreter = _quantize(model, (x,))
+    (source,) = interpreter.module.graph.find_nodes(op="call_function", target=target)
+    (reader,) = interpreter.module.graph.find_nodes(
+        op="call_function", target=torch.ops.fused_quant.linear.default
+    )
+    source_params = get_qparams_from_node(source, "out")
+    reader_params = get_qparams_from_node(reader, "inp")
+    for source_value, reader_value in (
+        (source_params.scale, reader_params.scale),
+        (source_params.zero_point, reader_params.zero_point),
+    ):
+        torch.testing.assert_close(
+            interpreter.env[source_value].flatten(),
+            interpreter.env[reader_value].flatten(),
+            atol=0,
+            rtol=0,
+        )
+    _check_bias(interpreter, reader, model.linear.bias)
 
 
 @pytest.mark.parametrize("shape", [(2,), (3, 2), (2, 3, 2)])
