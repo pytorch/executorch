@@ -717,12 +717,21 @@ class TestQuantizeStage(unittest.TestCase):
                 pass
 
         inputs = (torch.tensor([0.25, -0.25, 0.125]),)
+        initial_state = State().state.clone()
+
+        def restore_state(model):
+            model.state.copy_(initial_state)
+            return model
+
         models = []
         for enabled in (False, True):
-            recipe = QuantizationRecipe(quantizers=[StateQuantizer()])
-            self.assertEqual(recipe.convert_kwargs, {})
-            if enabled:
-                recipe.convert_kwargs["fold_quantize_into_mutable_buffers"] = True
+            recipe = QuantizationRecipe(
+                quantizers=[StateQuantizer()],
+                pre_convert_passes=[restore_state],
+                convert_kwargs=(
+                    {"fold_quantize_into_mutable_buffers": True} if enabled else {}
+                ),
+            )
             stage = QuantizeStage(recipe)
             stage.run(
                 PipelineArtifact(
@@ -732,12 +741,24 @@ class TestQuantizeStage(unittest.TestCase):
             )
             models.append(stage.get_artifacts().data["forward"])
 
-        reference, quantized = models
-        self.assertEqual(reference.state.dtype, torch.float32)
-        self.assertEqual(quantized.state.dtype, torch.int8)
+        float_state_model, int8_state_model = models
+        torch.testing.assert_close(float_state_model.state, initial_state)
+        self.assertEqual(int8_state_model.state.dtype, torch.int8)
+        quantize = torch.ops.quantized_decomposed.quantize_per_tensor.default
+        (state_quantize,) = [
+            node
+            for node in float_state_model.graph.find_nodes(
+                op="call_function", target=quantize
+            )
+            if node.args[0].op == "get_attr" and node.args[0].target == "state"
+        ]
+        torch.testing.assert_close(
+            int8_state_model.state,
+            quantize(initial_state, *state_quantize.args[1:]),
+        )
         for sample in (inputs, (-inputs[0],), inputs):
             torch.testing.assert_close(
-                quantized(*sample), reference(*sample), atol=0, rtol=0
+                int8_state_model(*sample), float_state_model(*sample), atol=0, rtol=0
             )
 
     @patch("executorch.export.stages.move_exported_model_to_eval")
