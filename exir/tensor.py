@@ -91,12 +91,15 @@ def dim_order_from_stride(
             #   u0 < u1 (no info) -> DDE
             #   u0 < 2 * u0       -> True   (divisibility)
             #   1  < u0           -> True   (1 divides anything)
+            #   u0 < 1            -> False
             if guard_or_false(self.stride < other.stride):
                 return True  # statically known inequality
             if guard_or_false(other.stride % self.stride == 0) and guard_or_true(
                 self.stride != other.stride
             ):
                 return True  # symbolic inequality (e.g. u0 < 2048 * u0)
+            if guard_or_false(self.stride % other.stride == 0):
+                return False
             return self.stride < other.stride
 
     sorted_dims = [
