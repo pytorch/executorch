@@ -125,11 +125,15 @@ struct OffGraphUploads {
     int layer = 0;
     // I32 [tokens]: the cache row each token writes.
     size_t rows = 0;
-    // F16 [tokens, keys]: additive mask of the rows each token attends.
+    // F16 [queries, keys]: additive mask of the rows each query attends.
     size_t mask = 0;
     int64_t keys = 0;
   };
+  // Tokens whose K/V the step writes.
   int64_t tokens = 0;
+  // Tokens that attend: all of them, or for a DFlash cache the last rows of
+  // each sequence's run, as the cell step's query_rows name them.
+  int64_t queries = 0;
   std::vector<Group> groups;
 };
 

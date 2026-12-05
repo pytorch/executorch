@@ -2359,17 +2359,20 @@ constexpr int64_t kOffGraphDim = 8;
 const double kOffGraphScale =
     1.0 / std::sqrt(static_cast<double>(kOffGraphDim));
 
-// One kvcache::update_and_attend over q [1, 4, T, 8] and k, v [1, 2, T, 8] at
-// positions [T, 1], addressing cache layer `layer`. With `gather_row`, the
-// program returns the row of the output, viewed as [4 * T, 8], that a fifth
-// input [1] names; the engine checks it on the host while building the graph.
+// One kvcache::update_and_attend over q [1, 4, Q, 8] and k, v [1, 2, T, 8] at
+// positions [T, 1], addressing cache layer `layer`; Q is `queries`, or T when
+// it is zero. With `gather_row`, the program returns the row of the output,
+// viewed as [4 * Q, 8], that a fifth input [1] names; the engine checks it on
+// the host while building the graph.
 std::vector<uint8_t> make_update_and_attend_program(
     int64_t tokens,
     int64_t layer = 0,
-    bool gather_row = false) {
+    bool gather_row = false,
+    int64_t queries = 0) {
+  queries = queries ? queries : tokens;
   TestProgram program;
   program.input(
-      "q", fbs::ScalarType::FLOAT, {1, kOffGraphHeads, tokens, kOffGraphDim});
+      "q", fbs::ScalarType::FLOAT, {1, kOffGraphHeads, queries, kOffGraphDim});
   program.input(
       "k", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, kOffGraphDim});
   program.input(
@@ -2388,7 +2391,7 @@ std::vector<uint8_t> make_update_and_attend_program(
        {"layer_id", layer},
        {"scale", kOffGraphScale}},
       fbs::ScalarType::FLOAT,
-      {1, kOffGraphHeads, tokens, kOffGraphDim});
+      {1, kOffGraphHeads, queries, kOffGraphDim});
   if (!gather_row) {
     return program.finish("attention");
   }
@@ -2396,9 +2399,9 @@ std::vector<uint8_t> make_update_and_attend_program(
       "rows",
       "torch.ops.aten.view_copy.default",
       {{"self", std::string("attention")},
-       {"size", std::vector<int64_t>{kOffGraphHeads * tokens, kOffGraphDim}}},
+       {"size", std::vector<int64_t>{kOffGraphHeads * queries, kOffGraphDim}}},
       fbs::ScalarType::FLOAT,
-      {kOffGraphHeads * tokens, kOffGraphDim});
+      {kOffGraphHeads * queries, kOffGraphDim});
   program.call(
       "selected",
       "torch.ops.aten.embedding.default",
@@ -2474,9 +2477,11 @@ InstalledCache install_cache(
     int head_dim = static_cast<int>(kOffGraphDim),
     const std::vector<int>& windows = {0},
     std::optional<int> max_write = std::nullopt,
-    const char* kind = kv::kind::kSingle) {
+    const char* kind = kv::kind::kSingle,
+    std::optional<int> dflash_block_size = std::nullopt) {
   register_ggml_cache_builders();
   kv::CacheGeometry geometry;
+  geometry.dflash_block_size = dflash_block_size;
   for (const int window : windows) {
     geometry.layers.push_back(kv::LayerGeometry{
         .policy = window > 0
@@ -3155,6 +3160,196 @@ TEST(GgmlEngineTest, CellCacheRefusesUndeclaredSteps) {
   ASSERT_TRUE(cache.batch().declare_step({a}));
   EXPECT_THROW(run_at(1), std::invalid_argument);
   EXPECT_LT(reference.step(*executable, cache.batch(), {{a, 0}}), 1e-4f);
+}
+
+// A DFlash step writes every row of each sequence's run, and only the run's
+// last `block` rows attend: every row of their sequence, the block's later
+// rows included. Returns the largest difference from naive attention over
+// `history`, which the step extends.
+float dflash_step(
+    EngineExecutable& executable,
+    kv::BatchControl& batch,
+    std::map<int32_t, std::vector<std::vector<float>>>& history,
+    const std::vector<std::pair<int32_t, int>>& runs,
+    int block) {
+  const int64_t kv_row = kOffGraphKvHeads * kOffGraphDim;
+  int64_t n = 0;
+  for (const auto& run : runs) {
+    n += run.second;
+  }
+  const auto queries = static_cast<int64_t>(runs.size()) * block;
+  std::vector<float> q(kOffGraphHeads * queries * kOffGraphDim);
+  std::vector<float> k(kOffGraphKvHeads * n * kOffGraphDim);
+  std::vector<float> v(k.size());
+  std::vector<int64_t> positions;
+  std::vector<int32_t> seq_ids;
+  // Each query's sequence and its row in q.
+  std::vector<int32_t> query_seqs;
+  for (const auto& [seq, rows] : runs) {
+    const double salt = 1.3 * seq;
+    for (int r = 0; r < rows; ++r) {
+      const auto t = static_cast<int64_t>(positions.size());
+      const auto pos = static_cast<int64_t>(history[seq].size());
+      positions.push_back(pos);
+      seq_ids.push_back(seq);
+      history[seq].emplace_back(2 * kv_row);
+      for (int64_t h = 0; h < kOffGraphKvHeads; ++h) {
+        for (int64_t d = 0; d < kOffGraphDim; ++d) {
+          const auto key = static_cast<float>(
+              std::sin(0.3 * pos + 0.7 * h + 0.13 * d + 2 * salt));
+          const auto value = static_cast<float>(
+              std::cos(0.2 * pos - 0.5 * h + 0.31 * d + salt) * (1 + pos % 3));
+          k[(h * n + t) * kOffGraphDim + d] = key;
+          v[(h * n + t) * kOffGraphDim + d] = value;
+          history[seq].back()[h * kOffGraphDim + d] = key;
+          history[seq].back()[kv_row + h * kOffGraphDim + d] = value;
+        }
+      }
+      if (r < rows - block) {
+        continue;
+      }
+      const auto i = static_cast<int64_t>(query_seqs.size());
+      query_seqs.push_back(seq);
+      for (int64_t h = 0; h < kOffGraphHeads; ++h) {
+        for (int64_t d = 0; d < kOffGraphDim; ++d) {
+          q[(h * queries + i) * kOffGraphDim + d] = static_cast<float>(
+              std::sin(0.17 * pos + 0.9 * h - 0.21 * d + salt));
+        }
+      }
+    }
+  }
+  if (!batch.declare_step(seq_ids)) {
+    throw std::runtime_error("reference: the cache refused the step");
+  }
+  executable.set_input(0, q.data(), q.size(), ScalarType::Float);
+  executable.set_input(1, k.data(), k.size(), ScalarType::Float);
+  executable.set_input(2, v.data(), v.size(), ScalarType::Float);
+  executable.set_input(3, positions.data(), positions.size(), ScalarType::Long);
+  executable.execute();
+  std::vector<float> out(q.size());
+  executable.get_output(0, out.data(), out.size(), ScalarType::Float);
+
+  float worst = 0.0f;
+  for (int64_t i = 0; i < queries; ++i) {
+    const std::vector<std::vector<float>>& keys = history[query_seqs[i]];
+    for (int64_t h = 0; h < kOffGraphHeads; ++h) {
+      const int64_t kv_head = h / (kOffGraphHeads / kOffGraphKvHeads);
+      const float* query = &q[(h * queries + i) * kOffGraphDim];
+      std::vector<double> weights;
+      double total = 0.0;
+      for (const auto& entry : keys) {
+        weights.push_back(std::exp(
+            std::inner_product(
+                query,
+                query + kOffGraphDim,
+                &entry[kv_head * kOffGraphDim],
+                0.0) *
+            kOffGraphScale));
+        total += weights.back();
+      }
+      for (int64_t d = 0; d < kOffGraphDim; ++d) {
+        double want = 0.0;
+        for (size_t s = 0; s < keys.size(); ++s) {
+          want += weights[s] * keys[s][kv_row + kv_head * kOffGraphDim + d];
+        }
+        worst = std::max(
+            worst,
+            std::abs(
+                out[(h * queries + i) * kOffGraphDim + d] -
+                static_cast<float>(want / total)));
+      }
+    }
+  }
+  return worst;
+}
+
+// Two sequences' context rows and blocks in one forward, in either owner
+// order, with the blocks rewound between steps as a DFlash draft's are.
+TEST(GgmlEngineTest, CellCacheAttendsDFlashBlocksBidirectionally) {
+  constexpr int kBlock = 2;
+  InstalledCache cache = install_cache(
+      64,
+      4,
+      ScalarType::Float,
+      static_cast<int>(kOffGraphDim),
+      {0},
+      std::nullopt,
+      kv::kind::kBatchedCell,
+      kBlock);
+  auto host = f32_attention_host();
+  auto context = make_context(
+      *host,
+      make_update_and_attend_program(8, 0, false, 2 * kBlock),
+      cache.options);
+  auto executable = context->compile("forward");
+  const int32_t a = *cache.batch().seq_new();
+  const int32_t b = *cache.batch().seq_new();
+  std::map<int32_t, std::vector<std::vector<float>>> history;
+  EXPECT_LT(
+      dflash_step(
+          *executable, cache.batch(), history, {{b, 5}, {a, 3}}, kBlock),
+      1e-4f);
+  for (const int32_t seq : {a, b}) {
+    const int kept = cache.batch().pos(seq) - kBlock;
+    ASSERT_TRUE(cache.batch().rewind(seq, kept));
+    history[seq].resize(static_cast<size_t>(kept));
+  }
+  EXPECT_LT(
+      dflash_step(
+          *executable, cache.batch(), history, {{a, 4}, {b, 4}}, kBlock),
+      1e-4f);
+  EXPECT_EQ(cache.batch().pos(a), 5);
+  EXPECT_EQ(cache.batch().pos(b), 7);
+}
+
+// Only a cell cache serves a DFlash geometry, and only it attends fewer
+// queries than the rows a step writes.
+TEST(GgmlEngineTest, OnlyADFlashCellCacheAttendsFewerQueries) {
+  register_ggml_cache_builders();
+  kv::CacheGeometry geometry;
+  geometry.layers.push_back(kv::LayerGeometry{
+      .n_kv_heads = static_cast<int>(kOffGraphKvHeads),
+      .head_dim = static_cast<int>(kOffGraphDim)});
+  geometry.dflash_block_size = 2;
+  EXPECT_FALSE(kv::CacheFactory::global()
+                   .build(
+                       kGgmlCacheBackendId,
+                       kv::kind::kSingle,
+                       geometry,
+                       {.capacity = 16})
+                   .ok());
+
+  const std::vector<float> q(kOffGraphHeads * 2 * kOffGraphDim);
+  const std::vector<float> kv_rows(kOffGraphKvHeads * 4 * kOffGraphDim);
+  const std::vector<int64_t> positions = {0, 1, 2, 3};
+  const auto expect_refused = [&](EngineExecutable& executable,
+                                  const std::string& message) {
+    executable.set_input(0, q.data(), q.size(), ScalarType::Float);
+    executable.set_input(1, kv_rows.data(), kv_rows.size(), ScalarType::Float);
+    executable.set_input(2, kv_rows.data(), kv_rows.size(), ScalarType::Float);
+    executable.set_input(3, positions.data(), 4, ScalarType::Long);
+    try {
+      executable.execute();
+      FAIL() << "the step attended fewer queries";
+    } catch (const std::exception& error) {
+      EXPECT_NE(std::string(error.what()).find(message), std::string::npos)
+          << error.what();
+    }
+  };
+  auto host = f32_attention_host();
+  InstalledCache sequence = install_cache(16, 4);
+  auto sequence_context = make_context(
+      *host, make_update_and_attend_program(4, 0, false, 2), sequence.options);
+  expect_refused(
+      *sequence_context->compile("forward"),
+      "only a DFlash cell cache attends fewer queries");
+  InstalledCache cells = install_cell_cache(16, 4);
+  auto cell_context = make_context(
+      *host, make_update_and_attend_program(4, 0, false, 2), cells.options);
+  auto cell_step = cell_context->compile("forward");
+  const int32_t a = *cells.batch().seq_new();
+  ASSERT_TRUE(cells.batch().declare_step({a, a, a, a}));
+  expect_refused(*cell_step, "queries do not fit the graph");
 }
 
 // One forward serves a sliding and a full layer from the same cells.

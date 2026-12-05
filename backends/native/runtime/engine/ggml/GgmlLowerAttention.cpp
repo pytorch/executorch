@@ -673,8 +673,9 @@ void GraphBuilder::lower_update_and_attend(const Node& node) {
     throw std::runtime_error(
         "ggml: update_and_attend expects batch-1 [B,H,T,D] q/k/v");
   }
-  const int64_t tokens = query.sizes[2];
-  if (key.sizes != val.sizes || key.sizes[2] != tokens ||
+  const int64_t tokens = key.sizes[2];
+  const int64_t queries = query.sizes[2];
+  if (key.sizes != val.sizes || queries > tokens ||
       key.sizes[3] != query.sizes[3] || key.sizes[1] <= 0 ||
       query.sizes[1] % key.sizes[1] != 0) {
     throw std::runtime_error(
@@ -688,8 +689,10 @@ void GraphBuilder::lower_update_and_attend(const Node& node) {
   const int64_t keys = ring ? k_cache->ne[1] : offgraph_cache_->keys;
   ggml_context* ctx = instance_.context.get();
   if (!instance_.offgraph) {
-    instance_.offgraph = OffGraphUploads{.tokens = tokens};
-  } else if (instance_.offgraph->tokens != tokens) {
+    instance_.offgraph = OffGraphUploads{.tokens = tokens, .queries = queries};
+  } else if (
+      instance_.offgraph->tokens != tokens ||
+      instance_.offgraph->queries != queries) {
     throw std::runtime_error(
         "ggml: every update_and_attend in a method must see the same tokens");
   }
@@ -700,7 +703,7 @@ void GraphBuilder::lower_update_and_attend(const Node& node) {
     ggml_tensor* rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, tokens);
     ggml_format_name(rows, "kv_cache.rows.w%d", window);
     ggml_set_input(rows);
-    ggml_tensor* mask = new_tensor(ctx, GGML_TYPE_F16, {1, 1, tokens, keys});
+    ggml_tensor* mask = new_tensor(ctx, GGML_TYPE_F16, {1, 1, queries, keys});
     ggml_format_name(mask, "kv_cache.mask.w%d", window);
     ggml_set_input(mask);
     groups.push_back(OffGraphUploads::Group{
@@ -752,7 +755,7 @@ void GraphBuilder::lower_update_and_attend(const Node& node) {
   // attend returns [Dv, H, T, B]; torch order is [B, H, T, Dv].
   TensorRef out{
       ggml_permute(ctx, result, 0, 2, 1, 3),
-      {query.sizes[0], query.sizes[1], tokens, val.sizes[3]}};
+      {query.sizes[0], query.sizes[1], queries, val.sizes[3]}};
   const std::vector<ValueId> ids = output_ids(node);
   const ggml_type out_type = ids.empty()
       ? GGML_TYPE_F32
