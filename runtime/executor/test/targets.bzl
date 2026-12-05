@@ -353,6 +353,20 @@ def define_common_targets(is_fbcode = False):
         )
 
         runtime.cxx_test(
+            name = "tensor_parser_alignment_test",
+            srcs = [
+                "tensor_parser_alignment_test.cpp",
+            ],
+            deps = [
+                ":managed_memory_manager",
+                "//executorch/runtime/executor:program",
+                "//executorch/extension/data_loader:buffer_data_loader",
+                "//executorch/kernels/portable:generated_lib",
+                "//executorch/schema:program",
+            ],
+        )
+
+        runtime.cxx_test(
             name = "tensor_parser_aten_test",
             srcs = [
                 "tensor_parser_aten_test.cpp",
