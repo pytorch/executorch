@@ -99,10 +99,27 @@ cmake_install_executorch_lib() {
   cmake --build cmake-out -j9 --target install --config ${build_type}
 }
 
+download_url() (
+  set +x
+  local url="$1" destination="$2" retries="${3:-3}"
+  local temporary
+  temporary=$(mktemp "${destination}.XXXXXX") || return
+  trap 'rm -f -- "${temporary}"' EXIT
+
+  if ! curl --fail --silent --show-error --location --retry "${retries}" \
+    --retry-all-errors --retry-delay "${DOWNLOAD_RETRY_DELAY:-0}" \
+    --connect-timeout 30 --speed-limit 1024 --speed-time 60 \
+    --output "${temporary}" "${url}"; then
+    printf 'Download failed for %s (up to %s retries).\n' "${destination}" "${retries}" >&2
+    return 1
+  fi
+  mv -f -- "${temporary}" "${destination}"
+)
+
 download_stories_model_artifacts() {
   # Download stories110M.pt and tokenizer from Github
-  curl -Ls --retry 3 --retry-all-errors "https://huggingface.co/karpathy/tinyllamas/resolve/main/stories110M.pt" --output stories110M.pt
-  curl -Ls --retry 3 --retry-all-errors "https://raw.githubusercontent.com/karpathy/llama2.c/master/tokenizer.model" --output tokenizer.model
+  download_url "https://huggingface.co/karpathy/tinyllamas/resolve/main/stories110M.pt" stories110M.pt || return
+  download_url "https://raw.githubusercontent.com/karpathy/llama2.c/master/tokenizer.model" tokenizer.model || return
   # Create params.json file
   touch params.json
   echo '{"dim": 768, "multiple_of": 32, "n_heads": 12, "n_layers": 12, "norm_eps": 1e-05, "vocab_size": 32000}' > params.json

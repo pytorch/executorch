@@ -720,8 +720,8 @@ jobs:
         echo "::endgroup::"
 
         echo "::group::Run Parakeet MLX runner"
-        curl -fL --retry 3 --retry-all-errors --retry-delay 3 \
-          https://dldata-public.s3.us-east-2.amazonaws.com/2086-149220-0033.wav -o /tmp/test_audio.wav
+        source .ci/scripts/utils.sh
+        DOWNLOAD_RETRY_DELAY=3 download_url https://dldata-public.s3.us-east-2.amazonaws.com/2086-149220-0033.wav /tmp/test_audio.wav
         OUTPUT=$(./cmake-out/examples/models/parakeet/parakeet_runner \
           --model_path /tmp/parakeet_mlx/model.pte \
           --audio_path /tmp/test_audio.wav \
@@ -784,8 +784,9 @@ jobs:
         echo "::endgroup::"
 
         echo "::group::Run Voxtral MLX runner"
-        curl -L https://huggingface.co/mistralai/Voxtral-Mini-3B-2507/resolve/main/tekken.json -o /tmp/tekken.json
-        curl -L https://github.com/voxserv/audio_quality_testing_samples/raw/refs/heads/master/testaudio/16000/test01_20s.wav -o /tmp/test_audio.wav
+        source .ci/scripts/utils.sh
+        download_url https://huggingface.co/mistralai/Voxtral-Mini-3B-2507/resolve/main/tekken.json /tmp/tekken.json
+        download_url https://github.com/voxserv/audio_quality_testing_samples/raw/refs/heads/master/testaudio/16000/test01_20s.wav /tmp/test_audio.wav
         OUTPUT=$(./cmake-out/examples/models/voxtral/voxtral_runner \
           --model_path /tmp/voxtral_mlx/model.pte \
           --tokenizer_path /tmp/tekken.json \
@@ -869,8 +870,8 @@ jobs:
         echo "::endgroup::"
 
         echo "::group::Run Voxtral Realtime MLX runner"
-        curl -fL --retry 3 --retry-all-errors --retry-delay 3 \
-          https://dldata-public.s3.us-east-2.amazonaws.com/2086-149220-0033.wav -o /tmp/test_audio.wav
+        source .ci/scripts/utils.sh
+        DOWNLOAD_RETRY_DELAY=3 download_url https://dldata-public.s3.us-east-2.amazonaws.com/2086-149220-0033.wav /tmp/test_audio.wav
         OUTPUT=$(./cmake-out/examples/models/voxtral_realtime/voxtral_realtime_runner \
           --model_path /tmp/voxtral_rt_mlx/model.pte \
           --tokenizer_path "${MODEL_PATH}/tekken.json" \
@@ -984,9 +985,8 @@ jobs:
         echo "::endgroup::"
 
         echo "::group::Download stories110M artifacts"
-        curl -Ls "https://huggingface.co/karpathy/tinyllamas/resolve/main/stories110M.pt" --output stories110M.pt
-        curl -Ls "https://raw.githubusercontent.com/karpathy/llama2.c/master/tokenizer.model" --output tokenizer.model
-        echo '{"dim": 768, "multiple_of": 32, "n_heads": 12, "n_layers": 12, "norm_eps": 1e-05, "vocab_size": 32000}' > params.json
+        source .ci/scripts/utils.sh
+        download_stories_model_artifacts
         echo "::endgroup::"
 
         echo "::group::Create tokenizer.bin"

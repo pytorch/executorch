@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -98,6 +99,7 @@ MODE="${5:-}"
 
 # Locate EXECUTORCH_ROOT from the directory of this script.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/utils.sh"
 EXECUTORCH_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 RUN_EXPORT="${RUN_EXPORT:-0}"
 PREBUILT_RUNNER="${EXECUTORCH_E2E_RUNNER:-}"
@@ -364,17 +366,20 @@ echo "::group::Prepare $MODEL_NAME Artifacts"
 # Download tokenizer files (skip for models that bundle tokenizer in export or do not use one)
 if [ "$MODEL_NAME" != "vulkan_llm" ] && [ "$MODEL_NAME" != "parakeet" ] && [ "$MODEL_NAME" != "voxtral_realtime" ] && [ "$MODEL_NAME" != "sortformer" ] && [ "$MODEL_NAME" != "dinov2" ] && [ "$MODEL_NAME" != "qwen3_5_moe" ] && [ "$MODEL_NAME" != "gemma4_31b" ]; then
   if [ "$TOKENIZER_FILE" != "" ]; then
-    curl -L --retry 3 --retry-all-errors $TOKENIZER_URL/$TOKENIZER_FILE -o $MODEL_DIR/$TOKENIZER_FILE
+    download_url "$TOKENIZER_URL/$TOKENIZER_FILE" "$MODEL_DIR/$TOKENIZER_FILE"
   else
-    curl -L --retry 3 --retry-all-errors $TOKENIZER_URL/tokenizer.json -o $MODEL_DIR/tokenizer.json
-    curl -L --retry 3 --retry-all-errors $TOKENIZER_URL/tokenizer_config.json -o $MODEL_DIR/tokenizer_config.json
-    curl -L --retry 3 --retry-all-errors $TOKENIZER_URL/special_tokens_map.json -o $MODEL_DIR/special_tokens_map.json
+    download_url "$TOKENIZER_URL/tokenizer.json" "$MODEL_DIR/tokenizer.json"
+    download_url "$TOKENIZER_URL/tokenizer_config.json" "$MODEL_DIR/tokenizer_config.json"
+    # Qwen3-0.6B does not ship a separate special tokens map.
+    if [ "$HF_MODEL" != "Qwen/Qwen3-0.6B" ]; then
+      download_url "$TOKENIZER_URL/special_tokens_map.json" "$MODEL_DIR/special_tokens_map.json"
+    fi
   fi
 fi
 
 # Download test files
 if [ "$AUDIO_URL" != "" ]; then
-  curl -L --retry 3 --retry-all-errors $AUDIO_URL -o ${MODEL_DIR}/$AUDIO_FILE
+  download_url "$AUDIO_URL" "${MODEL_DIR}/$AUDIO_FILE"
 elif [[ "$MODEL_NAME" == *whisper* ]] || [ "$MODEL_NAME" = "voxtral_realtime" ]; then
   if ! command -v ffmpeg >/dev/null; then
     if [ "$(uname -s)" = "Linux" ] && command -v apt-get >/dev/null; then
@@ -396,7 +401,7 @@ fi
 
 # Download test image for vision models
 if [ -n "${IMAGE_URL:-}" ]; then
-  curl -L --retry 3 --retry-all-errors "$IMAGE_URL" -o "${MODEL_DIR}/test_image.jpg"
+  download_url "$IMAGE_URL" "${MODEL_DIR}/test_image.jpg"
 fi
 
 ls -al
@@ -620,7 +625,7 @@ if [ "$DEVICE" = "cuda" ] && [ "$MODEL_NAME" = "muse_glimmer" ] && [ "$MODE" = "
 
   pip install -r examples/llm_server/python/requirements.txt
   for f in tokenizer_config.json chat_template.jinja; do
-    curl -fL --retry 3 --retry-all-errors "$TOKENIZER_URL/$f" -o "$MODEL_DIR/$f"
+    download_url "$TOKENIZER_URL/$f" "$MODEL_DIR/$f"
   done
   PORT=$(python - <<'PY'
 import socket
