@@ -167,9 +167,11 @@ Result<std::vector<uint8_t>> read_file_signature_with_limit(
 MuseGlimmerVisionRuntime::MuseGlimmerVisionRuntime(
     MuseGlimmerVisionRuntimeConfig config)
     : config_(std::move(config)) {
-  if (config_.module == nullptr || config_.execution_mutex == nullptr) {
+  if ((config_.module == nullptr && !config_.encoder) ||
+      config_.execution_mutex == nullptr) {
     throw std::invalid_argument(
-        "MuseGlimmerVisionRuntime requires a module and execution mutex");
+        "MuseGlimmerVisionRuntime requires a module or encoder, and an "
+        "execution mutex");
   }
   if (config_.pos_embed_path.empty()) {
     throw std::invalid_argument(
@@ -380,21 +382,35 @@ MuseGlimmerVisionRuntime::prepare_decoded_image(
 
   std::lock_guard<std::mutex> guard(*config_.execution_mutex);
   const auto encoder_start = std::chrono::steady_clock::now();
-  auto outputs = config_.module->execute("vision_encoder", encoder_inputs);
-  if (!outputs.ok()) {
-    ET_LOG(Error, "Muse Glimmer vision_encoder execution failed");
-    return outputs.error();
+  TensorPtr encoded;
+  if (config_.encoder) {
+    auto output = config_.encoder(encoder_inputs);
+    if (!output.ok()) {
+      ET_LOG(Error, "Muse Glimmer vision_encoder execution failed");
+      return output.error();
+    }
+    encoded = std::move(*output);
+  } else {
+    auto outputs = config_.module->execute("vision_encoder", encoder_inputs);
+    if (!outputs.ok()) {
+      ET_LOG(Error, "Muse Glimmer vision_encoder execution failed");
+      return outputs.error();
+    }
+    if (outputs->size() != 1 || !(*outputs)[0].isTensor()) {
+      ET_LOG(
+          Error, "Muse Glimmer vision_encoder must return exactly one tensor");
+      return Error::InvalidProgram;
+    }
+    // Aliases the module's output, which is copied below before any other
+    // method runs.
+    encoded = make_tensor_ptr((*outputs)[0].toTensor());
   }
   const double vision_encoder_ms =
       std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - encoder_start)
           .count();
-  if (outputs->size() != 1 || !(*outputs)[0].isTensor()) {
-    ET_LOG(Error, "Muse Glimmer vision_encoder must return exactly one tensor");
-    return Error::InvalidProgram;
-  }
 
-  const auto& embeddings = (*outputs)[0].toTensor();
+  const auto& embeddings = *encoded;
   if (embeddings.dim() != 3 || embeddings.size(0) != 1 ||
       embeddings.size(1) != inputs.num_soft_tokens ||
       embeddings.size(2) != config_.expected_hidden_dim) {
