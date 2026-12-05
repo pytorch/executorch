@@ -46,6 +46,38 @@ def _quantize(model, inputs):
 
 
 @pytest.mark.parametrize(
+    "owner", [torch.ops.aten.constant_pad_nd.default, torch.ops.aten.relu.default]
+)
+def test_pad_preserves_existing_annotations(owner):
+    class Model(torch.nn.Module):
+        def forward(self, x):
+            return torch.relu(torch.nn.functional.pad(x, (0, 1, 0, 1)))
+
+    module = (
+        torch.export.export(Model(), (torch.ones(1, 3, 4, 5),))
+        .run_decompositions()
+        .module()
+    )
+    (node,) = module.graph.find_nodes(op="call_function", target=owner)
+    qspec = get_symmetric_quantization_config().input_activation
+    annotation = QuantizationAnnotation(
+        input_qspec_map={node.args[0]: qspec}, output_qspec=qspec
+    )
+    node.meta[Q_ANNOTATION_KEY] = annotation
+    get_esp_fused_quant_quantizer().annotate(module)
+    assert node.meta[Q_ANNOTATION_KEY] is annotation
+    assert annotation.input_qspec_map == {node.args[0]: qspec}
+    assert annotation.output_qspec is qspec
+    other_target = (
+        torch.ops.aten.relu.default
+        if owner == torch.ops.aten.constant_pad_nd.default
+        else torch.ops.aten.constant_pad_nd.default
+    )
+    (other,) = module.graph.find_nodes(op="call_function", target=other_target)
+    assert other.meta[Q_ANNOTATION_KEY].output_qspec is not None
+
+
+@pytest.mark.parametrize(
     "owner", [torch.ops.aten.add.Tensor, torch.ops.aten.relu.default]
 )
 def test_activation_group_preserves_existing_annotations(owner):

@@ -51,6 +51,7 @@ collect_artifacts() {
             artifact_dir="${RUNNER_ARTIFACT_DIR}/${target}/${operator_dir##*/}"
             mkdir -p "${artifact_dir}"
             for file in "${operator_dir}"/*.log "${operator_dir}"/*.bpte \
+                "${operator_dir}"/*.pte \
                 "${operator_dir}/sdkconfig" "${operator_dir}"/*.elf \
                 "${operator_dir}/merged-binary.bin"; do
                 if [[ -f "${file}" ]]; then
@@ -72,16 +73,12 @@ python examples/espressif/export_smoke_model.py \
 python examples/espressif/export_espnn_test_programs.py \
     --output-dir "${build_dir}/espnn-tests" 2>&1 | tee "${build_dir}/espnn-export.log"
 
-# One runtime serves the smoke test and the ESP-NN programs. quantized_ops_lib
-# registers kernels outside the selected list, so the registry is sized
+# One runtime serves the smoke, delegate and operator-library tests.
+# quantized_ops_lib registers kernels outside the selected list, so the registry is sized
 # explicitly instead of from the list. The quantized kernels' parallel_for
 # runs inline without pthreadpool, which needs POSIX calls ESP-IDF lacks.
 espnn_ops=$(tr -d '\n' < "${build_dir}/espnn-tests/operators.txt" \
     | tr ',' '\n' | grep -v '^quantized_decomposed::' | paste -sd, -)
-if [[ "${espnn_kernels}" == optimized ]]; then
-    espnn_ops="${espnn_ops},aten::sub.out,aten::sin.out,aten::relu.out,aten::max_pool2d_with_indices.out,aten::avg_pool2d.out,aten::permute_copy.out,aten::convolution.out,aten::addmm.out,aten::mm.out,aten::mul.Scalar_out"
-    espnn_ops="${espnn_ops},aten::constant_pad_nd.out,aten::_softmax.out,aten::mean.out,aten::clone.out"
-fi
 
 toolchain_file="${IDF_PATH}/tools/cmake/toolchain-${target}.cmake"
 if [[ "${target}" != esp32s3 ]]; then
