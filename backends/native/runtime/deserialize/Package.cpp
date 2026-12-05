@@ -172,6 +172,8 @@ Package& Package::operator=(Package&& other) noexcept {
     tensor_data_offset_ = other.tensor_data_offset_;
     aliases_ = std::move(other.aliases_);
     metadata_ = std::move(other.metadata_);
+    annotations_ = std::move(other.annotations_);
+    annotations_size_ = other.annotations_size_;
   }
   return *this;
 }
@@ -236,6 +238,12 @@ void Package::load_metadata() {
     const std::vector<uint8_t> metadata = zip_->read(kMetadataEntry);
     metadata_.assign(metadata.begin(), metadata.end());
     parse_metadata(metadata_);
+  }
+
+  annotations_size_ = zip_->member_size(kAnnotationsEntry);
+  if (annotations_size_ && *annotations_size_ <= detail::kMaxJsonBytes) {
+    const std::vector<uint8_t> annotations = zip_->read(kAnnotationsEntry);
+    annotations_.assign(annotations.begin(), annotations.end());
   }
 }
 
@@ -346,7 +354,8 @@ void Package::verify() const {
   if (tensors_) {
     zip_->verify(kSafeTensorsEntry);
   }
-  for (const char* member : {kAliasesEntry, kMetadataEntry}) {
+  for (const char* member :
+       {kAliasesEntry, kMetadataEntry, kAnnotationsEntry}) {
     if (zip_->member_size(member)) {
       zip_->verify(member);
     }
