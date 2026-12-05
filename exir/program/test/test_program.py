@@ -1384,7 +1384,7 @@ class TestProgramManagers(unittest.TestCase):
                             edge.exported_program().graph_module,
                             [exir_ops.edge.aten.rand.default],
                         ),
-                        1,
+                        0 if p == 1.0 else 1,
                     )
                     et = edge.to_executorch()
                     executorch_module = _load_for_executorch_from_buffer(et.buffer)

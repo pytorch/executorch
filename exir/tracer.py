@@ -655,8 +655,6 @@ def _default_decomposition_table(
 
     decomps = default_decompositions()
     decomps[torch.ops.aten.normal.float_float] = _decompose_normal_float_float
-    # aten.bernoulli.default is in core ATen decompositions, but aten.bernoulli.p
-    # (from torch.bernoulli(x, p=...)) is not in core ATen or its decomposition table.
     decomps[torch.ops.aten.bernoulli.p] = _decompose_bernoulli_p
     # Add edge specific decompositions
     additional_decomp_ops = [
@@ -732,6 +730,8 @@ def _decompose_bernoulli_p(
         return NotImplemented  # pyre-ignore[7]: keeps the op undecomposed.
     if not 0.0 <= p <= 1.0:
         raise RuntimeError(f"bernoulli_ expects p to be in [0, 1], but got p={p}")
+    if p == 1.0:
+        return torch.ones_like(self)
 
     compute_dtype = (
         self.dtype if self.dtype in (torch.float32, torch.float64) else torch.float32
