@@ -208,11 +208,7 @@ if [[ "${espnn_kernels}" == optimized ]]; then
     # parallel. Workers are capped to the container's CPU quota above. One
     # torch thread per worker: a thread per core in every worker
     # oversubscribes the machine, as in test_backend.sh's Cadence suite.
-    # Cap each worker's idf.py build to 2 Ninja jobs for the same reason:
-    # eight concurrent firmware builds otherwise oversubscribe the
-    # container (ESP-IDF IDF_PY_BUILD_JOBS).
-    ESPRESSIF_BUILD_DIR="${build_dir}" OMP_NUM_THREADS=1 \
-        IDF_PY_BUILD_JOBS=2 python -m pytest \
+    ESPRESSIF_BUILD_DIR="${build_dir}" OMP_NUM_THREADS=1 python -m pytest \
         -n auto -x -v --tb=short --durations=10 backends/espressif/test/ops \
         backends/espressif/test/models -k implementation \
         2>&1 | tee "${build_dir}/operator-library-tests.log"
