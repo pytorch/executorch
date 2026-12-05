@@ -34,7 +34,9 @@ int64_t cus_lower_bound(
     const int64_t mid = start + ((end - start) >> 1);
     CTYPE mid_bd = bd_load_fn(&bd[mid * bd_elem_size]);
 
-    if (mid_bd < val) {
+    // Negated, here and in cus_upper_bound, so that any comparison with NaN
+    // moves the search right, as eager does.
+    if (!(mid_bd >= val)) {
       start = mid + 1;
     } else {
       end = mid;
@@ -56,7 +58,7 @@ int64_t cus_upper_bound(
     const int64_t mid = start + ((end - start) >> 1);
     CTYPE mid_bd = bd_load_fn(&bd[mid * bd_elem_size]);
 
-    if (mid_bd <= val) {
+    if (!(mid_bd > val)) {
       start = mid + 1;
     } else {
       end = mid;
