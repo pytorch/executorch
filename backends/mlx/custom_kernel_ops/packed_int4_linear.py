@@ -15,7 +15,7 @@ packed_int4_linear consumes post-QDQ activations. packed_8da4w_linear takes
 raw BF16 activations and quantizes each token to signed INT8 with an FP16-rounded
 scale. The BF16 path rounds the reconstructed activations and weights before the
 dot. On GPUs without NAX, Metal tensor operations enable scaled FP16 prefill
-with up to 512 MiB of temporary weight storage.
+using a reusable panel of unpacked weights.
 On NAX GPUs, at least 16 rows and constant group-256 weights with N divisible
 by 64 and N*K < 2**31 select an INT8 × INT4 affine GEMM. It fits one gain per
 token and applies weight scales and offsets after the integer dots. Consequently
@@ -45,6 +45,7 @@ from executorch.backends.mlx.serialization.mlx_graph_schema import (
     ItemIntNode,
     MetalKernelNode,
     ReshapeNode,
+    ScaledInt4MatmulNode,
 )
 from torch import Tensor
 from torch.fx import Node
@@ -192,10 +193,8 @@ def _dispatch_bf16_linear(P, rows, n, k, emit, *, small_only):
         emit_if_else(P, emit_floordiv(P, rows, lit(16)), tiled, small)
 
 
-def _normal_fp16_shift(scale: Tensor, offset: Tensor, group_size: int) -> int | None:
-    """Choose an exponent that fits every nonzero weight in normal FP16 and bounds scratch."""
-    if scale.numel() * group_size * torch.float16.itemsize > 512 << 20:
-        return None
+def _normal_fp16_shift(scale: Tensor, offset: Tensor) -> int | None:
+    """Choose an exponent that fits every nonzero weight in normal FP16."""
     scale = scale.float().abs()
     offset = offset.float()
     # The furthest endpoint and the closest nonzero integer code bound all 16
@@ -355,7 +354,7 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
         _, token_scale = P.make_tmp_slot()
         _, sums = P.make_tmp_slot()
         _, gain = P.make_tmp_slot()
-        shift = _normal_fp16_shift(ws, wo, group)
+        shift = _normal_fp16_shift(ws, wo)
         feature_header = ""
         activation_width = lit(k)
         if shift is not None:
@@ -401,33 +400,39 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
             "biases": bias,
             "x": slots[0],
         }
-        if shift is not None:
-            _, weights = P.make_tmp_slot()
-            # On NAX and devices without MPP this output has one unused row.
-            weight_rows = emit_add_int(P, lit(1), emit_product(P, [lit(n - 1), scaled]))
+
+        def packed_matrix():
             _emit_kernel(
                 P,
-                "unpack_fp16_weights",
-                shaders.UNPACK_SCALED_WEIGHTS,
+                "prefill_matrix",
+                shaders.PREFILL_MATRIX,
                 shaders.PREFILL_HEADER,
-                {key: inputs[key] for key in ("codes", "scales", "offsets")},
-                {"w": (weights, torch.float16, [weight_rows, lit(k)])},
-                [emit_product(P, [lit(128), weight_rows]), lit(1)],
+                inputs,
+                {"out": (out, torch.bfloat16, [*leading, lit(n)])},
+                [lit(128 * (n // 64)), blocks],
                 128,
-                {"K": k, "GS": group, "N": n, "SHIFT": shift, _NAX_ARG: False},
+                {"N": n, "K": k, "G": groups, "GS": group, _NAX_ARG: False},
             )
-            inputs["weights"] = weights
-        _emit_kernel(
-            P,
-            "prefill_matrix_scaled" if shift is not None else "prefill_matrix",
-            shaders.PREFILL_MATRIX,
-            feature_header + shaders.PREFILL_HEADER,
-            inputs,
-            {"out": (out, torch.bfloat16, [*leading, lit(n)])},
-            [lit(128 * (n // 64)), blocks],
-            128,
-            {"N": n, "K": k, "G": groups, "GS": group, _NAX_ARG: False},
-        )
+
+        if shift is None:
+            packed_matrix()
+            return
+
+        def scaled_matrix():
+            P.emit(
+                ScaledInt4MatmulNode(
+                    activations=P.slot_to_tid(a),
+                    gain=P.slot_to_tid(gain),
+                    codes=P.slot_to_tid(slots[1]),
+                    scales=P.slot_to_tid(slots[2]),
+                    offsets=P.slot_to_tid(slots[3]),
+                    out=P.slot_to_tid(out),
+                    shape=[*leading, lit(n)],
+                    weight_shift=shift,
+                )
+            )
+
+        emit_if_else(P, scaled, scaled_matrix, packed_matrix)
 
     def nonempty():
         if prepacked:

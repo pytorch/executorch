@@ -300,9 +300,11 @@ class PrefillMatrixTest(OpTestCase):
         self.name = f"packed_int4_linear_prefill_matrix_m{shape}_n{channels}"
         if force_fallback:
             self.name += "_no_nax"
+        prefill = self.rows >= 16 and channels % 64 == 0
         self.expected_node_counts = {
-            "MetalKernelNode": 4 if self.rows >= 16 and channels % 64 == 0 else 2,
-            "IfNode": 0,
+            "MetalKernelNode": 3 if prefill else 2,
+            "ScaledInt4MatmulNode": int(prefill),
+            "IfNode": int(prefill),
         }
 
     def generate_test_files(self, verbose=False):
@@ -347,6 +349,9 @@ class PrefillMatrixTest(OpTestCase):
             cls((2, 65), 192, 10, force_fallback=True),
             NonfinitePrefillTest(65, 192, 10, force_fallback=True),
             DynamicPrefillMatrixTest(16, force_fallback=True),
+            cls(
+                65, 4160, 1, force_fallback=True
+            ),  # Multiple panels and a 64-channel tail.
             ScaledDispatchTest(),
             ScaledWeightRangeTest(),
             ScaledWeightRangeTest(large_weights=True),
@@ -482,16 +487,21 @@ class ScaledDispatchTest(PrefillMatrixTest):
             if (n < N) for (uint m = 0; m < x_shape[0]; ++m)
                 out[m*N+n] = bfloat(512.f);
         """
-        source = shaders.PREFILL_MATRIX.replace(shaders.SCALED_FP16_GEMM, marker)
-        source = source.replace(
+        quantize = shaders.QUANTIZE_PER_TOKEN_INT8.replace(
+            "ldexp(power, -SHIFT)", "ldexp(power, 1 - SHIFT)"
+        )
+        source = shaders.PREFILL_MATRIX.replace(
             shaders.TILED,
-            "\n#if defined(PACKED_INT4_SCALED) && !defined(PACKED_INT4_MPP)\n"
+            "\n#ifndef PACKED_INT4_MPP\n"
             + marker
             + "\n#else\n"
             + shaders.TILED
             + "\n#endif\n",
         )
-        with patch.object(shaders, "PREFILL_MATRIX", source):
+        with (
+            patch.object(shaders, "PREFILL_MATRIX", source),
+            patch.object(shaders, "QUANTIZE_PER_TOKEN_INT8", quantize),
+        ):
             return super().generate_test_files(verbose=verbose)
 
     def create_inputs(self):
@@ -592,7 +602,7 @@ class NonfinitePrefillTest(PrefillMatrixTest):
 class DynamicPrefillMatrixTest(PrefillMatrixTest):
     def __init__(self, rows, *, force_fallback=False):
         super().__init__(rows, force_fallback=force_fallback)
-        self.expected_node_counts = {"MetalKernelNode": 7}
+        self.expected_node_counts = {"MetalKernelNode": 6, "ScaledInt4MatmulNode": 1}
         self.name += "_dynamic"
 
     def get_dynamic_shapes(self):
@@ -680,16 +690,13 @@ def test_weight_dimensions_for_delegation(op, dynamic_weights):
 def test_scaled_weight_exponent(scales, offsets, exponent):
     scale = torch.tensor(scales, dtype=torch.float16)
     offset = torch.tensor(offsets, dtype=torch.float16)
-    assert _normal_fp16_shift(scale, offset, 256) == exponent
+    assert _normal_fp16_shift(scale, offset) == exponent
 
 
-def test_scaled_weight_scratch_limit():
-    # The limit applies to unpacked FP16 weights; only group metadata is needed.
-    groups = (512 << 20) // (2 * 256)
-    scale = torch.ones(groups + 1, dtype=torch.float16)
-    offset = torch.zeros_like(scale)
-    assert _normal_fp16_shift(scale[:-1], offset[:-1], 256) == 0
-    assert _normal_fp16_shift(scale, offset, 256) is None
+def test_scaled_weight_exponent_for_large_projection():
+    # Gate/up-sized weights fit in a panel regardless of total projection size.
+    scale = torch.ones(41600, 26, dtype=torch.float16)
+    assert _normal_fp16_shift(scale, torch.zeros_like(scale)) == 0
 
 
 if __name__ == "__main__":

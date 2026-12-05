@@ -1084,6 +1084,19 @@ table MetalKernelNode {
     init_value: float = null;
 }
 
+// FP32-accumulating Metal matmul with normalized FP16 activations and
+// group-256 signed packed weights. The backing storage of activations is INT8.
+table ScaledInt4MatmulNode {
+    activations: Tid (required);
+    gain: Tid (required);
+    codes: Tid (required);
+    scales: Tid (required);
+    offsets: Tid (required);
+    out: Tid (required);
+    shape: [IntOrVid] (required);
+    weight_shift: int32;
+}
+
 table FlipNode {
     x: Tid (required);
     out: Tid (required);
@@ -1234,7 +1247,8 @@ union OpNode {
     TruncNode,
     FlipNode,
     CummaxNode,
-    ScatterNode
+    ScatterNode,
+    ScaledInt4MatmulNode
     // BC: Add new op nodes here (append only)
 }
 

@@ -341,6 +341,7 @@ option(ET_MLX_ALLOW_CUSTOM_KERNEL_EXECUTION
 set(_mlx_backend__srcs
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/MLXLoader.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/MLXBackend.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/ScaledInt4Matmul.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/mlx_mutable_state.cpp
 )
 if(EXECUTORCH_MLX_SWIFTPM_RESOURCES)
@@ -374,6 +375,11 @@ add_dependencies(mlxdelegate mlx_schema)
 # mlx is an imported target, so a dependency on it would not order the build.
 # Depend on mlx_external directly so libmlx.a exists before mlxdelegate links.
 add_dependencies(mlxdelegate mlx_external)
+# The native MLX command encoder takes metal-cpp types. MLX fetches these
+# headers as part of its external build.
+target_include_directories(
+  mlxdelegate SYSTEM PRIVATE ${_mlx_binary_dir}/_deps/metal_cpp-src
+)
 
 # The Apple framework build reads each static library straight from the target
 # output directory (it merges them without an install step), but libmlx.a is

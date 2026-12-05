@@ -406,47 +406,6 @@ INT8_INT4_AFFINE_GEMM = """
 """
 
 
-UNPACK_SCALED_WEIGHTS = """
-    if constexpr (PACKED_INT4_USE_SCALED) {
-        uint n = threadgroup_position_in_grid.x;
-        for (uint k = 8*thread_index_in_threadgroup; k < K; k += 8*128) {
-            size_t i = size_t(n)*(K/8) + k/8;
-            ushort2 packed = ((device const ushort2*)codes)[i];
-            float scale = ldexp(float(scales[scale_index<K, GS, N>(n, k)]), SHIFT);
-            float offset = offsets[size_t(n)*(K/GS) + k/GS];
-            // Scaling by a power of two commutes with BF16 rounding. Normalize before
-            // converting to FP16 so a tiny BF16 weight stays representable.
-            ((device half4*)w)[2*i] = half4(float4(packed_int4_unpack(packed.x, scale, offset)));
-            ((device half4*)w)[2*i+1] = half4(float4(packed_int4_unpack(packed.y, scale, offset)));
-        }
-    }
-"""
-
-SCALED_FP16_GEMM = """
-    constexpr int BM = 64, BN = 64;
-    uint M = 1;
-    for (uint d = 0; d + 1 < x_ndim; ++d) M *= x_shape[d];
-    uint m0 = threadgroup_position_in_grid.y*BM;
-    uint n0 = threadgroup_position_in_grid.x*BN;
-
-    using Matrix = tensor<device half, dextents<int, 2>, tensor_inline>;
-    Matrix lhs((device half*)activations + size_t(m0)*K, dextents<int, 2>(K, BM), array<int, 2>{1,K});
-    Matrix rhs((device half*)weights, dextents<int, 2>(K, N), array<int, 2>{1,K});
-    constexpr auto desc = matmul2d_descriptor(
-        BM, BN, static_cast<int>(dynamic_extent), false, true, false,
-        matmul2d_descriptor::mode::multiply);
-    matmul2d<desc, execution_simdgroups<4>> mm;
-    auto l = lhs.slice(0, 0), r = rhs.slice(0, n0);
-    threadgroup float tile[BM * BN];
-    tensor<threadgroup float, extents<int, BN, BM>, tensor_inline> acc(tile, extents<int, BN, BM>{});
-    mm.run(l, r, acc);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint j = thread_index_in_threadgroup; j < BM * BN; j += 128) {
-        uint m = m0 + j / BN, n = n0 + j % BN;
-        if (m < M && n < N) out[size_t(m)*N+n] = bfloat(tile[j]*gain[m]);
-    }
-"""
-
 # The delegate specializes each 64 x 64 tile at load time. Older delegates
 # use the serialized false value for ET_MLX_DEVICE_HAS_NAX.
 PREFILL_MATRIX = (
@@ -462,9 +421,6 @@ PREFILL_MATRIX = (
 #endif
     {
 """
-    + "\n#if defined(PACKED_INT4_SCALED) && defined(PACKED_INT4_MPP)\n"
-    + SCALED_FP16_GEMM
-    + "\n#else\n"
     + TILED
-    + "\n#endif\n    }\n"
+    + "\n    }\n"
 )
