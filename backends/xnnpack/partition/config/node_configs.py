@@ -123,6 +123,76 @@ class MaxDimConfig(XNNPartitionerConfig):
         return [ConfigPrecisionType.FP32]
 
 
+def _get_split_quant_nodes(node: torch.fx.Node) -> Optional[List[torch.fx.Node]]:
+    if (
+        node.all_input_nodes[0].target
+        != exir_ops.edge.quantized_decomposed.dequantize_per_tensor.default
+    ):
+        return None
+
+    quant_nodes = []
+    for getitem in node.users:
+        users = list(getitem.users)
+        if (
+            len(users) != 1
+            or users[0].target
+            != exir_ops.edge.quantized_decomposed.quantize_per_tensor.default
+        ):
+            return None
+        quant_nodes.append(users[0])
+    return quant_nodes
+
+
+class SplitWithSizesCopyConfig(XNNPartitionerConfig):
+    target_name = "split_with_sizes_copy.default"
+
+    def check_constraints(self, node: torch.fx.Node, ep: ExportedProgram) -> bool:
+        if not self.check_common_constraints(node, ep):
+            return False
+
+        input_node = node.all_input_nodes[0]
+        if any(not isinstance(dim, int) for dim in input_node.meta["val"].shape):
+            why(node, "split_with_sizes_copy needs a static input shape")
+            return False
+
+        split_sizes = node.args[1]
+        if any(not isinstance(size, int) or size == 0 for size in split_sizes):
+            why(node, "split_with_sizes_copy needs static, non-zero split sizes")
+            return False
+
+        quant_nodes = self._get_quant_nodes(node)
+        if quant_nodes is not None and any(
+            quant_node.args[1:6] != input_node.args[1:6] for quant_node in quant_nodes
+        ):
+            why(
+                node,
+                "XNNPACK static slice requires matching input and output quantization parameters",
+            )
+            return False
+
+        return True
+
+    def _get_quant_nodes(self, node: torch.fx.Node) -> Optional[List[torch.fx.Node]]:
+        if ConfigPrecisionType.STATIC_QUANT not in self.enabled_precision_types:
+            return None
+        return _get_split_quant_nodes(node)
+
+    def get_node_and_deps(
+        self, node: torch.fx.Node, ep: ExportedProgram
+    ) -> List[torch.fx.Node]:
+        deps = [node] + list(node.users)
+        quant_nodes = self._get_quant_nodes(node)
+        if quant_nodes is not None:
+            deps += [node.all_input_nodes[0]] + quant_nodes
+        return deps
+
+    def get_original_aten(self) -> Optional[torch._ops.OpOverload]:
+        return None
+
+    def supported_precision_types(self) -> List[ConfigPrecisionType]:
+        return [ConfigPrecisionType.FP32, ConfigPrecisionType.STATIC_QUANT]
+
+
 class PreluConfig(XNNPartitionerConfig):
     target_name = "prelu.default"
 
