@@ -1,3 +1,8 @@
+/* Copyright 2026 Arm Limited and/or its affiliates.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
 #include <executorch/runtime/platform/compiler.h>
 #include <executorch/runtime/platform/platform.h>
 #include <zephyr/kernel.h>
@@ -12,12 +17,16 @@ ET_NORETURN void et_pal_abort(void) {
 }
 
 et_timestamp_t et_pal_current_ticks(void) {
-  return k_uptime_ticks();
+  // Report nanoseconds using the cycle counter when Zephyr has a 64-bit one.
+  // Otherwise use uptime ticks at the kernel timer's resolution.
+#if defined(CONFIG_TIMER_HAS_64BIT_CYCLE_COUNTER)
+  return k_cyc_to_ns_floor64(k_cycle_get_64());
+#else
+  return k_ticks_to_ns_floor64(k_uptime_ticks());
+#endif
 }
 
 et_tick_ratio_t et_pal_ticks_to_ns_multiplier(void) {
-  // Since we don't know the CPU freq for your target and just cycles in the
-  // FVP for et_pal_current_ticks() we return a conversion ratio of 1
   return {1, 1};
 }
 

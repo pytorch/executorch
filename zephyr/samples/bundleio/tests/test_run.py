@@ -12,6 +12,7 @@ import importlib.util
 import struct
 import sys
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -21,6 +22,54 @@ spec = importlib.util.spec_from_file_location(
 runner = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = runner
 spec.loader.exec_module(runner)
+
+
+@pytest.mark.parametrize(
+    "ethos_u55,extra,expect_error",
+    [
+        (True, "", False),
+        (False, "", True),
+        (True, "ERROR: simulator failure\n", True),
+        (True, "I: Assertion failed\n", True),
+    ],
+)
+def test_fvp_checks_diagnostics_after_capture(
+    tmp_path, monkeypatch, ethos_u55, extra, expect_error
+):
+    bundle = tmp_path / "model.bpte"
+    bundle.write_bytes(bytes(4) + b"BP08")
+    output = tmp_path / "capture"
+    tsu = "[critical][u_dut.u_npu.u_npu_cc.u_npu_cc_tsu.proc]"
+    dtype = "Op=4: Invalid data type, ifm=5 ofm=3"
+    activation = "If LUT is not used, activation and OFM type must match"
+    messages = (
+        f"{tsu}[10 ns] {dtype}\n{tsu}[11 ns] {activation}\n{tsu}[12 ns] {dtype}\n"
+    )
+    monkeypatch.setattr(
+        runner, "_read_firmware", lambda _: ({}, (0x4000, 100), (0, 0, 0))
+    )
+    (tmp_path / "CMakeCache.txt").write_text("CMAKE_MAKE_PROGRAM=ninja\nARMFVP=FVP\n")
+    monkeypatch.setattr(
+        runner.subprocess, "run", lambda *a, **kw: MagicMock(stdout="FVP")
+    )
+    monkeypatch.setattr(runner, "read_capture", lambda *args: {"success": True})
+
+    def launch(args, cwd, stdout, stderr):
+        stdout.write(messages + extra)
+        (cwd / "bundle_control.bin").write_bytes(bytes(32))
+        process = MagicMock()
+        process.__enter__.return_value.poll.return_value = 0
+        return process
+
+    monkeypatch.setattr(runner.subprocess, "Popen", launch)
+    if expect_error:
+        with pytest.raises(RuntimeError, match="FVP reported.*see .*fvp.log"):
+            runner.run_fvp(tmp_path, bundle, output, ethos_u55=ethos_u55)
+    else:
+        assert runner.run_fvp(tmp_path, bundle, output, ethos_u55=ethos_u55) == {
+            "success": True,
+        }
+    assert (output / "fvp.log").read_text() == messages + extra
 
 
 def test_decode_multiple_outputs():
@@ -103,7 +152,10 @@ def test_wait_status_stops_at_deadline(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("used", [0, 4, 9])
-def test_capture_reads_only_used_bytes_within_buffer(tmp_path, monkeypatch, used):
+@pytest.mark.parametrize("profile", [False, True])
+def test_capture_reads_only_used_bytes_within_buffer(
+    tmp_path, monkeypatch, used, profile
+):
     bundle = tmp_path / "model.bpte"
     bundle.write_bytes(bytes(4) + b"BP08")
     output = tmp_path / "capture"
@@ -113,6 +165,8 @@ def test_capture_reads_only_used_bytes_within_buffer(tmp_path, monkeypatch, used
         "bundle_outputs": (0x2000, 1280),
         "bundle_output_data": (0x3000, 8),
     }
+    if profile:
+        locations["bundle_etdump"] = (0x6000, 8)
     monkeypatch.setattr(
         runner, "_read_firmware", lambda _: (locations, (0x4000, 100), (0x5000, 0, 0))
     )
@@ -122,8 +176,13 @@ def test_capture_reads_only_used_bytes_within_buffer(tmp_path, monkeypatch, used
     monkeypatch.setattr(runner, "read_capture", lambda *args: {})
 
     def command(args, **kwargs):
-        commands.append(Path(args[-1]).read_text())
+        script = Path(args[-1]).read_text()
+        commands.append(script)
         (output / "staged.bin").write_bytes(bundle.read_bytes())
+        if f'"{output / "bundle_etdump.bin"}"' in script:
+            (output / "bundle_etdump.bin").write_bytes(struct.pack("<II", 0x7000, 3))
+        if f'"{output / "etdump.bin"}"' in script:
+            (output / "etdump.bin").write_bytes(b"abc")
 
     monkeypatch.setattr(runner.subprocess, "run", command)
     if used > 8:
@@ -132,7 +191,37 @@ def test_capture_reads_only_used_bytes_within_buffer(tmp_path, monkeypatch, used
         assert not any("0x3000" in command for command in commands)
     else:
         runner.run_bundle(tmp_path, bundle, output, "device")
-        assert f'" 0x3000 0x{max(1, used):x}\n' in commands[-1]
+        assert any(f'" 0x3000 0x{max(1, used):x}\n' in script for script in commands)
+        if profile:
+            assert '" 0x7000 0x3\n' in commands[-1]
+            assert (output / "etdump.bin").read_bytes() == b"abc"
+
+
+@pytest.mark.parametrize("etdump", [False, True])
+def test_capture_publishes_model_explorer_trace(tmp_path, etdump):
+    firmware = tmp_path / "zephyr" / "zephyr.elf"
+    firmware.parent.mkdir()
+    firmware.write_bytes(b"ELF")
+    bundle = tmp_path / "model.bpte"
+    bundle.write_bytes(bytes(4) + b"BP08")
+    (tmp_path / "bundle_control.bin").write_bytes(
+        struct.pack("<8I", 1, 4, 0, 8, 0, 0, 0, 1)
+    )
+    (tmp_path / "bundle_outputs.bin").touch()
+    (tmp_path / "bundle_output_data.bin").touch()
+    legacy_trace = tmp_path / "etdump.bin"
+    if etdump:
+        legacy_trace.write_bytes(b"trace")
+
+    result = runner.read_capture(tmp_path, bundle, tmp_path, verify=True)
+
+    assert result["verified"]
+    if etdump:
+        assert result["etdump"] == "run.etdump"
+        assert (tmp_path / result["etdump"]).read_bytes() == legacy_trace.read_bytes()
+    else:
+        assert "etdump" not in result
+        assert not (tmp_path / "run.etdump").exists()
 
 
 @pytest.mark.parametrize("changed", ["mtime", "size"])

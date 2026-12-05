@@ -54,6 +54,8 @@ target_include_directories(
 )
 target_link_libraries(app PRIVATE libexecutorch extension_runner_util)
 
+target_link_libraries_ifdef(CONFIG_SAMPLE_BUNDLE_ETDUMP app PRIVATE etdump)
+
 if(CONFIG_SAMPLE_BUNDLE_EMBEDDED)
   dt_nodelabel(bundle_node NODELABEL "bundle_memory")
   if(bundle_node AND NOT CONFIG_SAMPLE_BUNDLE_COPY_TO_RAM)

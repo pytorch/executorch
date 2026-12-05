@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import runpy
 import shlex
 import shutil
 import struct
@@ -105,6 +106,9 @@ def _read_firmware_cached(firmware, _mtime_ns, _size):
             name: (symbols[name]["st_value"], symbols[name]["st_size"])
             for name in required
         }
+        if "bundle_etdump" in symbols:
+            trace = symbols["bundle_etdump"]
+            locations["bundle_etdump"] = (trace["st_value"], trace["st_size"])
         vector = elf.get_section_by_name("rom_start")
         if vector is None:
             raise ValueError(
@@ -136,6 +140,18 @@ def _wait_status(command, capture_command, control_path, expected, timeout):
     raise TimeoutError(
         f"Board did not reach status {expected}; see {control_path.parent}"
     )
+
+
+def _read_jlink_etdump(command, output):
+    trace_start, trace_size = struct.unpack(
+        "<II", (output / "bundle_etdump.bin").read_bytes()
+    )
+    if not trace_size:
+        return
+    trace_path = output / "etdump.bin"
+    command(["halt", f'SaveBin "{trace_path}" 0x{trace_start:x} 0x{trace_size:x}', "g"])
+    if trace_path.stat().st_size != trace_size:
+        raise ValueError("Incomplete ETDump capture")
 
 
 def run_bundle(
@@ -256,9 +272,12 @@ def run_bundle(
     control = _wait_status(
         command, save("bundle_control"), output / "bundle_control.bin", {4, 5}, timeout
     )
-    command(
-        ["halt", save("bundle_outputs"), save("bundle_output_data", control[6]), "g"]
-    )
+    reads = [save("bundle_outputs"), save("bundle_output_data", control[6])]
+    if "bundle_etdump" in locations:
+        reads.append(save("bundle_etdump"))
+    command(["halt", *reads, "g"])
+    if "bundle_etdump" in locations:
+        _read_jlink_etdump(command, output)
     return read_capture(build_dir, bundle, output, verify)
 
 
@@ -288,6 +307,12 @@ def read_capture(build_dir, bundle, output, verify):
         "bundle_sha256": hashlib.sha256(bundle.read_bytes()).hexdigest(),
         "bundle": str(bundle),
     }
+    trace = output / "etdump.bin"
+    if trace.is_file():
+        # Keep the transport file for callers that read it by name.
+        explorer_trace = output / "run.etdump"
+        shutil.copyfile(trace, explorer_trace)
+        result["etdump"] = explorer_trace.name
     (output / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     return result
 
@@ -323,7 +348,17 @@ def jlink_options(build_dir):
     }
 
 
-def run_fvp(build_dir, bundle, output, timeout=30, testset=0, verify=True, fvp_args=()):
+def run_fvp(
+    build_dir,
+    bundle,
+    output,
+    timeout=30,
+    testset=0,
+    verify=True,
+    fvp_args=(),
+    *,
+    ethos_u55=False,
+):
     """Load a bundle separately and read semihosted output files from FVP."""
     if timeout <= 0 or testset < 0:
         raise ValueError("Timeout must be positive and testset nonnegative")
@@ -350,7 +385,8 @@ def run_fvp(build_dir, bundle, output, timeout=30, testset=0, verify=True, fvp_a
     (output / "options.bin").write_bytes(struct.pack("<II", testset, int(verify)))
     launch += ["--data", f"{bundle}@0x{address:x}", *fvp_args]
     deadline = time.monotonic() + timeout
-    with (output / "fvp.log").open("w") as log:
+    log_path = output / "fvp.log"
+    with log_path.open("w") as log:
         with subprocess.Popen(
             launch, cwd=output, stdout=log, stderr=subprocess.STDOUT
         ) as process:
@@ -372,6 +408,8 @@ def run_fvp(build_dir, bundle, output, timeout=30, testset=0, verify=True, fvp_a
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait(timeout=5)
+    diagnostics = runpy.run_path(str(SAMPLE_DIR / "fvp_diagnostics.py"))
+    diagnostics["check_log"](log_path, ethos_u55=ethos_u55)
     return read_capture(build_dir, bundle, output, verify)
 
 
@@ -381,6 +419,7 @@ class Session:
 
     board: str
     build_root: Path | None = None
+    etdump: bool = False
     prepared: dict = field(default_factory=dict, init=False)
     active_target: str | None = field(default=None, init=False)
     failure: Exception | None = field(default=None, init=False)
@@ -402,6 +441,8 @@ class Session:
         self.build_root = Path(
             self.build_root or REPO_ROOT / "out/zephyr/builds/bundleio"
         ).resolve()
+        if self.etdump:
+            self.build_root /= "etdump"
 
     def default_target(self, prefix):
         """Resolve a backend family to the board's supported runtime variant."""
@@ -452,6 +493,8 @@ class Session:
             "EXTRA_DTC_OVERLAY_FILE": variant.get("overlay", ""),
             "USER_CACHE_DIR": str(self.build_root / "cache"),
         }
+        if self.etdump:
+            desired["CONFIG_SAMPLE_BUNDLE_ETDUMP"] = "y"
         cache = (
             cmake_cache(build_dir) if (build_dir / "CMakeCache.txt").is_file() else {}
         )
@@ -521,6 +564,7 @@ class Session:
                 testset,
                 verify,
                 self.profile["fvp_args"],
+                ethos_u55=target.startswith("ethos-u55-"),
             )
         return run_bundle(
             build_dir,
@@ -594,6 +638,9 @@ zephyr/samples/bundleio/README.md.
         help="Capture outputs without bundled reference verification",
     )
     parser.add_argument(
+        "--etdump", action="store_true", help="Build and capture an ETDump trace"
+    )
+    parser.add_argument(
         "--dry-run", action="store_true", help="Check files without accessing hardware"
     )
     args = parser.parse_args()
@@ -602,7 +649,7 @@ zephyr/samples/bundleio/README.md.
             parser.error("--board requires --target")
         if args.dry_run:
             parser.error("Use --build-dir for a J-Link file preflight")
-        result = Session(args.board, args.build_root).run(
+        result = Session(args.board, args.build_root, etdump=args.etdump).run(
             args.bundle,
             args.target,
             args.output,
@@ -614,6 +661,10 @@ zephyr/samples/bundleio/README.md.
         return 0 if result["success"] else 1
     if not args.build_dir or not args.device:
         parser.error("Select --board and --target, or --build-dir and --device")
+    if args.etdump:
+        parser.error(
+            "--etdump requires --board. For --build-dir, configure ETDump in west."
+        )
     result = run_bundle(
         args.build_dir,
         args.bundle,

@@ -27,6 +27,19 @@ config SAMPLE_BUNDLE_SEMIHOST
 	  The host helper supplies options.bin and preloads the model. Write the
 	  output descriptors, tensor data and completion status to host files.
 
+config SAMPLE_BUNDLE_ETDUMP
+	bool "Capture an ExecuTorch profiling trace"
+	select EXECUTORCH_ENABLE_EVENT_TRACER
+	help
+	  Save timing events to run.etdump when using the host helper.
+	  Profiling reserves a trace buffer and adds tracing overhead.
+
+config SAMPLE_BUNDLE_ETDUMP_SIZE
+	int "ETDump buffer size in bytes"
+	depends on SAMPLE_BUNDLE_ETDUMP
+	range 262144 16777216
+	default 262144
+
 config SAMPLE_BUNDLE_COPY_TO_RAM
 	bool "Copy an embedded bundle to bundle_memory before execution"
 	default n

@@ -19,9 +19,13 @@
 #include <zephyr/linker/section_tags.h>
 #include <zephyr/sys/printk.h>
 #include <zephyr/sys/util.h>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#if defined(CONFIG_SAMPLE_BUNDLE_ETDUMP)
+#include <executorch/devtools/etdump/etdump_flatcc.h>
+#endif
 #if defined(CONFIG_SAMPLE_BUNDLE_SEMIHOST)
 extern "C" {
 #include <zephyr/arch/common/semihost.h>
@@ -51,6 +55,15 @@ struct Output {
   uint32_t sizes[8];
   uint32_t dim_order[8];
 };
+#if defined(CONFIG_SAMPLE_BUNDLE_ETDUMP)
+struct TraceCapture {
+  uint32_t address;
+  uint32_t size;
+};
+static_assert(sizeof(TraceCapture) == 8);
+static_assert(sizeof(uintptr_t) <= sizeof(uint32_t));
+static_assert(sizeof(size_t) <= sizeof(uint32_t));
+#endif
 extern "C" {
 volatile Control bundle_control =
     {1, 0, 0, 0, 0, 0, 0, IS_ENABLED(CONFIG_SAMPLE_BUNDLE_VERIFY)};
@@ -68,10 +81,17 @@ __attribute__((
 __dtcm_noinit_section
 #endif
 alignas(16) uint8_t bundle_output_data[CONFIG_SAMPLE_BUNDLE_OUTPUT_SIZE];
+#if defined(CONFIG_SAMPLE_BUNDLE_ETDUMP)
+// J-Link reads this descriptor after the firmware publishes completion.
+volatile TraceCapture bundle_etdump = {};
+#endif
 }
 static_assert(sizeof(Control) == 32 && sizeof(Output) == 80);
 #if !defined(CONFIG_SAMPLE_BUNDLE_REUSE_MEMORY)
 alignas(16) static uint8_t arena[CONFIG_SAMPLE_BUNDLE_ARENA_SIZE];
+#if defined(CONFIG_SAMPLE_BUNDLE_ETDUMP)
+alignas(64) static uint8_t trace_buffer[CONFIG_SAMPLE_BUNDLE_ETDUMP_SIZE];
+#endif
 #else
 static_assert(
     CONFIG_SAMPLE_BUNDLE_OUTPUT_SIZE <=
@@ -109,6 +129,15 @@ static bool save_buffer(const char* name, const void* data, size_t size) {
 
 static bool capture_results() {
   // Status is the completion marker; publish it after the output files close.
+#if defined(CONFIG_SAMPLE_BUNDLE_ETDUMP)
+  if (bundle_etdump.size != 0 &&
+      !save_buffer(
+          "etdump.bin",
+          reinterpret_cast<const void*>(bundle_etdump.address),
+          bundle_etdump.size)) {
+    return false;
+  }
+#endif
   return save_buffer(
              "bundle_outputs.bin", bundle_outputs, sizeof(bundle_outputs)) &&
       save_buffer(
@@ -170,7 +199,21 @@ static Error execute(void* data, size_t size) {
   }
   HierarchicalAllocator planned({buffers.data(), buffers.size()});
   MemoryManager memory(&allocator, &planned, &temporary);
-  auto method = program->load_method(CONFIG_SAMPLE_BUNDLE_METHOD, &memory);
+  EventTracer* event_tracer = nullptr;
+#if defined(CONFIG_SAMPLE_BUNDLE_ETDUMP)
+  constexpr size_t trace_capacity = CONFIG_SAMPLE_BUNDLE_ETDUMP_SIZE;
+#if defined(CONFIG_SAMPLE_BUNDLE_REUSE_MEMORY)
+  auto* trace_buffer =
+      static_cast<uint8_t*>(allocator.allocate(trace_capacity, 64));
+  if (trace_buffer == nullptr) {
+    return Error::MemoryAllocationFailed;
+  }
+#endif
+  executorch::etdump::ETDumpGen etdump({trace_buffer, trace_capacity});
+  event_tracer = &etdump;
+#endif
+  auto method =
+      program->load_method(CONFIG_SAMPLE_BUNDLE_METHOD, &memory, event_tracer);
   if (!method.ok()) {
     return method.error();
   }
@@ -219,6 +262,13 @@ static Error execute(void* data, size_t size) {
   if (error != Error::Ok) {
     return error;
   }
+#if defined(CONFIG_SAMPLE_BUNDLE_ETDUMP)
+  // The sample runs once per reset, so the trace stays intact for capture.
+  const auto trace = etdump.get_etdump_data();
+  bundle_etdump.address =
+      static_cast<uint32_t>(reinterpret_cast<uintptr_t>(trace.buf));
+  bundle_etdump.size = static_cast<uint32_t>(trace.size);
+#endif
   if (method->outputs_size() > 16) {
     return Error::NotSupported;
   }
