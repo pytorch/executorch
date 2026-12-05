@@ -70,9 +70,10 @@ using ::mlx::core::eval;
 namespace {
 
 constexpr char kDeviceHasNaxArg[] = "ET_MLX_DEVICE_HAS_NAX";
+constexpr char kQuantizedHeaderArg[] = "ET_MLX_HAS_QUANTIZED_HEADER";
 
 // Older runtimes use the serialized false value and select the portable kernel.
-void bind_nax_capability(MLXProgram& program) {
+void bind_metal_capabilities(MLXProgram& program) {
   for (auto& chain : program.instruction_chains) {
     for (auto& instruction : chain) {
       auto* kernel = std::get_if<MetalKernelNode>(&instruction.node);
@@ -80,13 +81,14 @@ void bind_nax_capability(MLXProgram& program) {
         continue;
       }
       for (size_t i = 0; i < kernel->template_arg_names.size(); ++i) {
-        if (kernel->template_arg_names[i] == kDeviceHasNaxArg) {
+        const auto& name = kernel->template_arg_names[i];
+        if (name == kDeviceHasNaxArg || name == kQuantizedHeaderArg) {
           if (kernel->template_arg_kinds.at(i) != 1) {
-            throw std::runtime_error(
-                std::string(kDeviceHasNaxArg) + " must be a bool");
+            throw std::runtime_error(name + " must be a bool");
           }
           static const bool has_nax = ::mlx::core::metal::is_nax_available();
-          kernel->template_arg_values.at(i) = has_nax;
+          kernel->template_arg_values.at(i) =
+              name == kQuantizedHeaderArg || has_nax;
         }
       }
     }
@@ -248,6 +250,10 @@ struct MLXHandle {
   // even if the runner drops its InstallGuard first.
   std::shared_ptr<::executorch::extension::llm::cache::Cache> cache_shared;
 
+  // Keep the constant buffers alive for zero-copy constants
+  // Each FreeableBuffer must outlive the MLX arrays that reference it
+  std::vector<FreeableBuffer> constant_buffers;
+
   // Delegate handles may be loaded on one host thread and executed on another.
   // Module forbids concurrent use of a handle, and mlx_global_mutex()
   // serializes graph construction and command submission across handles.
@@ -381,14 +387,18 @@ class MLXBackend final : public ::executorch::runtime::BackendInterface {
             ". Upgrade ExecuTorch to a newer version.");
       }
 
-      bind_nax_capability(handle->program);
+      bind_metal_capabilities(handle->program);
 
       // Load constants from named_data_map
       // Constants are stored by name in the .pte file and provided by ET at
       // runtime
       const runtime::NamedDataMap* named_data_map =
           context.get_named_data_map();
-      load_constants(handle->program, named_data_map, handle->constants);
+      load_constants(
+          handle->program,
+          named_data_map,
+          handle->constants,
+          handle->constant_buffers);
 
       // Delegate payload no longer needed after constants are loaded
       processed->Free();

@@ -241,7 +241,6 @@ class ConstantPackedLinear(nn.Module):
 
 class SharedMetadataTest(OpTestCase):
     name = "packed_int4_linear_shared_metadata"
-    expected_node_counts = {"BitwiseXorNode": 1, "QuantizedMatmulNode": 3}
     rtol = atol = 0
 
     def create_model(self):
@@ -302,10 +301,8 @@ class PrefillMatrixTest(OpTestCase):
             self.name += "_no_nax"
         prefill = self.rows >= 16 and channels % 64 == 0
         self.expected_node_counts = {
-            "MetalKernelNode": 4 if prefill else (3 if channels % 64 == 0 else 2),
-            "QuantizedMatmulNode": int(prefill),
-            "IfNode": int(prefill) + int(channels % 64 == 0),
-            "BitwiseXorNode": int(channels % 64 == 0),
+            "MetalKernelNode": 5 if prefill else 2,
+            "IfNode": int(prefill),
         }
 
     def generate_test_files(self, verbose=False):
@@ -371,12 +368,7 @@ class PrefillMatrixTest(OpTestCase):
         codes = torch.randint(
             256, (self.channels, self.k // 2), dtype=torch.uint8, generator=gen
         )
-        # Exercise QMM here. The range fixtures below cover subnormal codebooks.
-        scale = (
-            torch.rand(self.channels, self.groups, generator=gen)
-            .clamp_min(torch.finfo(torch.float16).tiny)
-            .half()
-        )
+        scale = torch.rand(self.channels, self.groups, generator=gen).half()
         offset = (torch.rand(self.channels, self.groups, generator=gen) * 6 - 8).half()
         # Exact BF16 operand rounding leaves 2**-11 in the witness channel;
         # the integer dot with the same nibble codes cancels exactly.
@@ -396,9 +388,6 @@ class PrefillMatrixTest(OpTestCase):
         codes[2, 0] = 3
         scale[2].fill_(1.00390625)
         offset[2].zero_()
-        # These two witnesses use only the first code. Give their empty groups
-        # zero scale so the codebook range also reflects that sparsity.
-        scale[1:3, 1:] = 0
         self.weight = Int4WeightInt8ActTensor(codes, scale, offset, 256)
         return ConstantPackedLinear(codes, scale, offset)
 
@@ -440,22 +429,18 @@ class PrefillMatrixTest(OpTestCase):
             if use_dtype_tolerances
             else (self.rtol, self.atol)
         )
-        if (
-            not use_affine
-            and self.rows >= 16
-            and self.expected_node_counts.get("QuantizedMatmulNode", 0)
-        ):
+        if not use_affine and self.rows >= 16 and self.channels % 64 == 0:
             if (
                 actual[0].shape != expected[0].shape
                 or actual[0].dtype != expected[0].dtype
             ):
-                return False, "Stock FP16 output shape or dtype differs from TorchAO"
+                return False, "BF16 QMM output shape or dtype differs from TorchAO"
             # Bound the error of the actual device result on identical operands.
             (m5,) = load_tensors_from_bin(self.get_test_dir() / "affine_expected.bin")
             error = (actual[0].float() - expected[0].float()).norm()
             limit = (m5.float() - expected[0].float()).norm()
             passed = bool(error <= limit)
-            message = f"FP16 error {error.item()} vs M5 error {limit.item()}"
+            message = f"BF16 error {error.item()} vs M5 error {limit.item()}"
         else:
             passed, message = compare_outputs(expected, actual, rtol=rtol, atol=atol)
         if passed:
@@ -520,26 +505,9 @@ class QmmDispatchTest(PrefillMatrixTest):
         self.expected_node_counts = None  # Verify the dispatch through its output.
 
     def generate_test_files(self, verbose=False):
-        # Both exact paths return 256 for this input. Tag the QMM input in
-        # the exported shader. Devices without MPP tag their scalar fallback.
-        marker = """
-            uint n = thread_index_in_threadgroup;
-            if (n < N) for (uint m = 0; m < x_shape[0]; ++m)
-                out[m*N+n] = bfloat(512.f);
-        """
+        # Only the QMM branch feeds this QDQ kernel into the matrix multiply.
         qdq = shaders.ACTIVATION_QDQ.replace(" * s);", " * (2 * s));")
-        source = shaders.PREFILL_MATRIX.replace(
-            shaders.TILED,
-            "\n#ifndef PACKED_INT4_MPP\n"
-            + marker
-            + "\n#else\n"
-            + shaders.TILED
-            + "\n#endif\n",
-        )
-        with (
-            patch.object(shaders, "PREFILL_MATRIX", source),
-            patch.object(shaders, "ACTIVATION_QDQ", qdq),
-        ):
+        with patch.object(shaders, "ACTIVATION_QDQ", qdq):
             return super().generate_test_files(verbose=verbose)
 
     def create_inputs(self):
@@ -560,7 +528,7 @@ class QmmDispatchTest(PrefillMatrixTest):
 
 
 class ActivationRangeTest(PrefillMatrixTest):
-    """Keep large and tiny BF16 activation rows on the stock FP16 path."""
+    """Keep large and tiny BF16 activation rows on the BF16 QMM path."""
 
     def __init__(self):
         super().__init__(16, 64, 1, force_fallback=True)
@@ -590,11 +558,6 @@ class WeightRangeTest(PrefillMatrixTest):
 
     def __init__(self, *, large_weights=False):
         super().__init__(65, force_fallback=True)
-        self.expected_node_counts = {
-            "MetalKernelNode": 3,
-            "QuantizedMatmulNode": 0,
-            "BitwiseXorNode": 1,
-        }
         self.large_weights = large_weights
         self.name += "_large_weights" if large_weights else "_tiny_weights"
 
@@ -629,11 +592,6 @@ class WideWeightRangeTest(PrefillMatrixTest):
 
     def __init__(self):
         super().__init__(65, force_fallback=True)
-        self.expected_node_counts = {
-            "MetalKernelNode": 3,
-            "QuantizedMatmulNode": 0,
-            "BitwiseXorNode": 1,
-        }
         self.name += "_wide_weight_range"
 
     def create_model(self):
@@ -641,7 +599,22 @@ class WideWeightRangeTest(PrefillMatrixTest):
         model.scale[4].fill_(2**-24)
         model.offset[4].fill_(2**-12)
         model.scale[3].fill_(2**14)
+        # This nonzero level is smaller than FP16's minimum subnormal, but the
+        # rest of its codebook lies comfortably in range.
+        model.codes[5].zero_()
+        model.scale[5].fill_(2**-10)
+        model.offset[5].fill_(2**-18)
         return model
+
+    def compare_with_actual(self, actual_output_path, use_dtype_tolerances=False):
+        passed, message = super().compare_with_actual(
+            actual_output_path, use_dtype_tolerances
+        )
+        if passed:
+            (actual,) = load_tensors_from_bin(actual_output_path)
+            if actual[0, 5].item() != 127 * 2**-28:
+                return False, "A nonzero weight below FP16 range was lost"
+        return passed, message
 
 
 class NonfinitePrefillTest(PrefillMatrixTest):
@@ -675,11 +648,7 @@ class NonfinitePrefillTest(PrefillMatrixTest):
 class DynamicPrefillMatrixTest(PrefillMatrixTest):
     def __init__(self, rows, *, force_fallback=False):
         super().__init__(rows, force_fallback=force_fallback)
-        self.expected_node_counts = {
-            "MetalKernelNode": 7,
-            "QuantizedMatmulNode": 1,
-            "BitwiseXorNode": 1,
-        }
+        self.expected_node_counts = {"MetalKernelNode": 8}
         self.name += "_dynamic"
 
     def get_dynamic_shapes(self):

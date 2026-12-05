@@ -6,20 +6,22 @@
 
 """Metal kernels for BF16 linear and INT8 × INT4 affine GEMM with packed weights."""
 
-HEADER = """
+UNPACK_CODES = """
 #include <metal_stdlib>
 using namespace metal;
 
-// Even columns occupy the low nibble. The BF16 cast belongs before the dot.
+// Even columns occupy the low nibble.
+inline float4 packed_int4_codes(ushort p) {
 #if defined(PREPACKED_INT4)
-#define PACKED_INT4_CODE_MASK (PACKED_INT4_USE_QMM ? 0u : 0x8888u)
-#else
-#define PACKED_INT4_CODE_MASK 0u
+    p ^= 0x8888;
 #endif
-inline bfloat4 packed_int4_unpack(ushort p, ushort mask, float scale, float offset) {
-    p ^= mask;
-    float4 q(p & 15, (p >> 4) & 15, (p >> 8) & 15, p >> 12);
-    return bfloat4((q + offset) * scale);
+    return float4(p & 15, (p >> 4) & 15, (p >> 8) & 15, p >> 12);
+}
+"""
+
+HEADER = UNPACK_CODES + """
+inline bfloat4 packed_int4_unpack(ushort p, float scale, float offset) {
+    return bfloat4((packed_int4_codes(p) + offset) * scale);
 }
 
 template <int K, int GS, int N>
@@ -54,14 +56,14 @@ struct ActivationRows {
 template <int K, int GS, int N, typename T, typename ScalePtr, typename OffsetPtr>
 inline float packed_int4_dot(
         ActivationRows<K,T> rows, device const uchar* codes, ScalePtr scales,
-        OffsetPtr offsets, uint m, uint n, uint lane, ushort mask) {
+        OffsetPtr offsets, uint m, uint n, uint lane) {
     float acc = 0;
     for (uint k = lane * 8; k < K; k += 32 * 8) {
         size_t i = size_t(n) * K + k;
         ushort2 packed = *((device const ushort2*)(codes + i / 2));
         float scale = float(scales[scale_index<K, GS, N>(n, k)]), offset = float(offsets[i / GS]);
         for (uint j = 0; j < 2; ++j) {
-            float4 w = float4(packed_int4_unpack(packed[j], mask, scale, offset));
+            float4 w = float4(packed_int4_unpack(packed[j], scale, offset));
             float4 a = float4(rows.load(m, k + 4*j));
             for (uint t = 0; t < 4; ++t) acc = fma(a[t], w[t], acc);
         }
@@ -73,7 +75,7 @@ inline float packed_int4_dot(
 SCALAR = """
     uint n = thread_position_in_grid.x / 32, m = thread_position_in_grid.y;
     uint lane = thread_index_in_simdgroup;
-    float sum = packed_int4_dot<K, GS, N>(ActivationRows<K,bfloat>{x, nullptr}, (device const uchar*)codes, scales, offsets, m, n, lane, PACKED_INT4_CODE_MASK);
+    float sum = packed_int4_dot<K, GS, N>(ActivationRows<K,bfloat>{x, nullptr}, codes, scales, offsets, m, n, lane);
     if (lane == 0) out[size_t(m) * N + n] = bfloat(sum);
 """
 
@@ -90,12 +92,12 @@ WIDE = """
     for (uint k = kl * VPL; k < K; k += KL * VPL) {
         uint channel = min(n, uint(N - 1));
         size_t i = size_t(channel) * K + k;
-        ushort4 packed = *((device const ushort4*)((device const uchar*)codes + i / 2));
+        ushort4 packed = *((device const ushort4*)(codes + i / 2));
         float scale = float(scales[scale_index<K, GS, N>(channel, k)]), offset = float(offsets[i / GS]);
         float4 w[4];
         #pragma clang loop unroll(full)
         for (int j = 0; j < 4; ++j)
-            w[j] = float4(packed_int4_unpack(packed[j], PACKED_INT4_CODE_MASK, scale, offset));
+            w[j] = float4(packed_int4_unpack(packed[j], scale, offset));
         #pragma clang loop unroll(full)
         for (int v = 0; v < NV; ++v) {
             device const bfloat4* a = (device const bfloat4*)
@@ -115,27 +117,12 @@ WIDE = """
     }
 """
 
-PREFILL_FEATURES = """
+MPP_INCLUDES = """
 #if __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__) && __has_include(<MetalPerformancePrimitives/MetalPerformancePrimitives.h>)
-#define PACKED_INT4_MPP 1
-#endif
-#if defined(PACKED_INT4_MPP) && defined(__HAVE_INT4B_FORMAT_TYPE__)
-#define PACKED_INT4_USE_NAX ET_MLX_DEVICE_HAS_NAX
-#else
-#define PACKED_INT4_USE_NAX false
-#endif
-#if defined(PACKED_INT4_MPP)
-#define PACKED_INT4_USE_QMM (!PACKED_INT4_USE_NAX)
-#else
-#define PACKED_INT4_USE_QMM false
-#endif
-"""
-
-MPP_INCLUDES = PREFILL_FEATURES + """
-#if defined(PACKED_INT4_MPP)
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
+#define PACKED_INT4_MPP 1
 #endif
 """
 
@@ -175,10 +162,10 @@ TILED = """
             ((threadgroup bfloat4*)a)[2*j+1] = rows.load(m,k+4);
             uint n = min(n0 + row, uint(N - 1));
             size_t i = size_t(n) * K + k;
-            ushort2 p = *((device const ushort2*)((device const uchar*)codes + i / 2));
+            ushort2 p = *((device const ushort2*)(codes + i / 2));
             float scale = float(scales[scale_index<K, GS, N>(n, k)]), offset = float(offsets[i / GS]);
-            ((threadgroup bfloat4*)b)[2*j] = packed_int4_unpack(p[0], PACKED_INT4_CODE_MASK, scale, offset);
-            ((threadgroup bfloat4*)b)[2*j+1] = packed_int4_unpack(p[1], PACKED_INT4_CODE_MASK, scale, offset);
+            ((threadgroup bfloat4*)b)[2*j] = packed_int4_unpack(p[0], scale, offset);
+            ((threadgroup bfloat4*)b)[2*j+1] = packed_int4_unpack(p[1], scale, offset);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         mm.run(A, B, acc);
@@ -193,7 +180,7 @@ TILED = """
     for (uint j = simdgroup_index_in_threadgroup; j < BM * BN; j += 4) {
         uint m = m0 + j / BN, n = n0 + j % BN;
         if (m >= M || n >= N) continue;
-        float sum = packed_int4_dot<K, GS, N>(rows, (device const uchar*)codes, scales, offsets, m, n, lane, PACKED_INT4_CODE_MASK);
+        float sum = packed_int4_dot<K, GS, N>(rows, codes, scales, offsets, m, n, lane);
         if (lane == 0) out[size_t(m) * N + n] = bfloat(sum);
     }
 #endif
@@ -261,7 +248,7 @@ QUANTIZE_PER_TOKEN_INT8 = """
         if (tid == 0) gain[m] = m < M ? as_type<float>(0x7fc00000u) : 0.f;
         return;
     }
-    if constexpr (!PACKED_INT4_USE_NAX) {
+    if constexpr (!ET_MLX_DEVICE_HAS_NAX) {
         // The BF16 fallback consumes only codes and the original scale.
         // Initialize the other declared kernel outputs without fitting a gain.
         for (uint i = tid; i < K/4; i += 256) {
@@ -390,8 +377,8 @@ INT8_INT4_AFFINE_GEMM = """
 """
 
 
-# The delegate specializes each 64 x 64 tile at load time. Older delegates
-# use the serialized false value for ET_MLX_DEVICE_HAS_NAX.
+# Both implementations cover the same 64 x 64 output tile. The delegate binds
+# the template argument at load time. Older delegates use its serialized false.
 PREFILL_MATRIX = (
     """
 #if defined(PACKED_INT4_MPP) && defined(__HAVE_INT4B_FORMAT_TYPE__)
@@ -408,3 +395,38 @@ PREFILL_MATRIX = (
     + TILED
     + "\n    }\n"
 )
+
+# The delegate expands this include from its pinned MLX JIT library.
+QMM_HEADER = (
+    "#include <mlx/quantized.h>\n#define PREPACKED_INT4 1\n" + UNPACK_CODES + """
+// qmm_t uses its activation type for metadata. Read the checkpoint's FP16 bits.
+// N is tile-aligned, so the weight loader always takes its full-tile path.
+template <>
+inline void QuantizedBlockLoader<bfloat, 64, 32, 40, 1, 128, 256, 4>::load_unsafe() const thread {
+    float s = float(*(const device half*)scales), z = float(*(const device half*)biases);
+    // Use BF16 directly when the whole codebook is tiny or can overflow FP16.
+    float peak = abs(s) * max(abs(z), abs(z + 15.f));
+    bool fp16 = peak >= 0x1p-14f && peak <= 65504.f;
+    for (short j = 0; j < n_reads / 2; ++j) {
+        float4 q = packed_int4_codes(((const device ushort*)src)[j]);
+        float4 w = (q + z) * s;
+        if (fp16) {
+            w = select(w, float4(half4(w)), abs(w) >= 0x1p-24f);
+        }
+        ((threadgroup bfloat4*)dst)[j] = bfloat4(w);
+    }
+}
+"""
+)
+
+QMM_T = """
+    constexpr int BM = 64, BN = 64, BK = 32;
+    constexpr int ld = BK + 16 / sizeof(bfloat);
+    threadgroup bfloat a[BM * ld], w[BN * ld];
+    qmm_t_impl<bfloat, 256, 4, true, bfloat, BM, BK, BN>(
+        (const device uint*)codes, (const device bfloat*)scales,
+        (const device bfloat*)offsets, x, out, a, w,
+        x_shape[1], codes_shape[0], x_shape[0], x_shape[1],
+        threadgroup_position_in_grid, thread_index_in_threadgroup,
+        simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+"""
