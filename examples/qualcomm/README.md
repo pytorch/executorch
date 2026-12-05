@@ -43,7 +43,8 @@ commands in the `Device` class inside [export_utils.py](../../backends/qualcomm/
 
 ## Please use python xxx.py --help for information of each examples.
 
-Some CLI examples here. Please adjust according to your environment. If you want to export the model without running it, please add `--compile_only` to the command.:
+Some CLI examples here. Please adjust according to your environment.
+For the MobileNetV2 and DeepLabV3 examples, add `--compile_only` to export without running on the device.
 
 #### First switch to following folder
 ```bash
