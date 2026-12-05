@@ -71,7 +71,7 @@ namespace {
 
 constexpr char kDeviceHasNaxArg[] = "ET_MLX_DEVICE_HAS_NAX";
 
-// Older runtimes use the serialized false value and select the portable kernel.
+// Bind the capability on the GPU that executes the program.
 void bind_nax_capability(MLXProgram& program) {
   for (auto& chain : program.instruction_chains) {
     for (auto& instruction : chain) {

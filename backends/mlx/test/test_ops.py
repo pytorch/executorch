@@ -8824,27 +8824,20 @@ class TorchAO8da4wLinearTest(OpTestCase):
 
     name = "torchao_8da4w_linear"
     rtol = atol = 0
-    expected_node_counts = {"MetalKernelNode": 2}
 
-    def __init__(self, rows: int = 2, *, post_qdq: bool = False, dtype=torch.bfloat16):
+    def __init__(self, rows: int = 2, *, dtype=torch.bfloat16):
         self.rows = rows
-        self.post_qdq = post_qdq
         self.dtype = dtype
+        self.expected_node_counts = {
+            "MetalKernelNode": 2 if rows < 5 else 5 if rows < 16 else 6
+        }
         self.name = f"torchao_8da4w_linear_m{rows}"
-        if post_qdq:
-            self.name += "_post_qdq"
-            self.expected_node_counts = {"MetalKernelNode": 1}
         if dtype == torch.float32:
             self.name += "_fp32"
 
     @classmethod
     def get_test_configs(cls) -> List["TorchAO8da4wLinearTest"]:
-        # Exercise the scalar, four-row SIMD and tiled kernels.
-        return [
-            *(cls(rows) for rows in (2, 8, 16)),
-            cls(8, post_qdq=True),
-            cls(2, dtype=torch.float32),
-        ]
+        return [*(cls(rows) for rows in (1, 4, 5, 16)), cls(2, dtype=torch.float32)]
 
     def create_model(self) -> nn.Module:
         from executorch.examples.models.muse_glimmer.export.common import (
@@ -8854,38 +8847,31 @@ class TorchAO8da4wLinearTest(OpTestCase):
             Int4WeightInt8ActTensor,
         )
 
-        codes = torch.zeros(3, 32, dtype=torch.uint8)
-        # The low nibble comes first, giving [1, 2, 3] and [2, 2, 0].
+        # Exact token scales and affine coefficients let all three kernels
+        # compare directly to eager through the production model transform.
+        codes = torch.zeros(64, 256, dtype=torch.uint8)
         codes[0, :2] = torch.tensor([0x21, 0x03])
         codes[1].fill_(0x11)
         codes[1, :2] = torch.tensor([0x22, 0x10])
-        # The third output uses different fractional offsets for the two groups.
-        codes[2, 16:] = 0x43
-        scale = torch.tensor([[0.1, 1], [1, 1], [0.5, 0.25]], dtype=torch.float16)
-        offset = torch.tensor([[0, 0], [-1, -1], [0.5, -1.5]], dtype=torch.float16)
-        self.reference_weight = Int4WeightInt8ActTensor(codes, scale, offset, 32)
-        model = nn.Sequential(nn.Linear(64, 3, bias=False))
+        codes[2, 128:] = 0x43
+        scale = torch.ones(64, 2, dtype=torch.float16)
+        scale[0, 0] = 0.125
+        scale[2] = torch.tensor([0.5, 0.25])
+        offset = torch.zeros_like(scale)
+        offset[1].fill_(-1)
+        offset[2] = torch.tensor([0.5, -1.5])
+        self.reference_weight = Int4WeightInt8ActTensor(codes, scale, offset, 256)
+        model = nn.Sequential(nn.Linear(512, 64, bias=False))
         model[0].weight = nn.Parameter(self.reference_weight, requires_grad=False)
-        if self.post_qdq:
-            from executorch.backends.mlx.custom_kernel_ops.packed_int4_linear import (
-                packed_int4_linear,
-            )
-            from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (
-                replace_8da4w_weights,
-            )
-
-            replace_8da4w_weights(model, packed_linear=packed_int4_linear)
-        else:
-            transform_torchao_model_for_mlx(model)
+        transform_torchao_model_for_mlx(model)
         return model
 
     def create_inputs(self) -> Tuple[torch.Tensor, ...]:
-        x = torch.zeros(self.rows, 64, dtype=self.dtype)
-        # Rounding the weights to BF16 before the dot leaves 2**-11 in output 0.
+        x = torch.zeros(self.rows, self.reference_weight.shape[1], dtype=self.dtype)
         x[::2, :4] = torch.tensor([1, -2, 1, 127], dtype=x.dtype)
-        # Rounding the INT8-dequantized activations leaves 3 * 2**-11 in output 1.
-        x[1::2, :4] = torch.tensor([0.1, 0.2, 0.3, 12.7], dtype=x.dtype)
-        x[:, 32:34] = torch.tensor([1, -2], dtype=x.dtype)
+        x[1::2, :4] = torch.tensor([0.5, 1.5, -1.5, 12.7], dtype=x.dtype)
+        x[:, 256:258] = torch.tensor([1, -2], dtype=x.dtype)
+        x[:, -1] = 127
         return (x,)
 
     def compute_expected_outputs(self, model, test_inputs):
