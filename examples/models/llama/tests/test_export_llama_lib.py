@@ -5,6 +5,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import copy
+import json
 import os
 import tempfile
 import unittest
@@ -33,6 +35,7 @@ except ImportError:
     VgfQuantizer = None
 
 from executorch.examples.models.llama import export_llama_lib
+from executorch.examples.models.llama.attention import RingKVCache
 from executorch.examples.models.llama.export_llama_lib import (
     _export_llama,
     build_args_parser,
@@ -40,7 +43,16 @@ from executorch.examples.models.llama.export_llama_lib import (
     get_quantizer_and_quant_params,
     TORCHTUNE_DEFINED_MODELS,
 )
+from executorch.examples.models.llama.llama_transformer import construct_transformer
+from executorch.examples.models.llama.model_args import ModelArgs
+from executorch.examples.models.llama.source_transformation.attention_sink import (
+    KVCacheWithAttentionSink,
+    RopeWithAttentionSink,
+)
 from executorch.examples.models.llama.source_transformation.custom_kv_cache import (
+    CustomKVCacheWithAttentionSink,
+    CustomRingKVCache,
+    QuantizedRingKVCache,
     StaticQuantizedKVCache,
 )
 from executorch.extension.llm.export.builder import LLMEdgeManager
@@ -897,3 +909,123 @@ class ExportLlamaLibTest(unittest.TestCase):
 
         self.assertEqual(len(quantizers), 1)
         self.assertIsInstance(quantizers[0], VgfQuantizer)
+
+
+class KVCacheTokenDimTest(unittest.TestCase):
+    def _builder(self, max_seq_len, max_context_len=32, **kwargs):
+        args = ModelArgs(
+            dim=32,
+            n_heads=2,
+            hidden_dim=64,
+            n_layers=2,
+            vocab_size=32,
+            max_batch_size=1,
+            max_seq_len=max_seq_len,
+            max_context_len=max_context_len,
+            use_kv_cache=True,
+            enable_dynamic_shape=True,
+            **kwargs,
+        )
+        torch.manual_seed(0)
+        return LLMEdgeManager(
+            model=construct_transformer(args).eval(),
+            modelname="tiny",
+            max_seq_len=max_seq_len,
+            use_kv_cache=True,
+            enable_dynamic_shape=True,
+            example_inputs=(
+                torch.tensor([[2, 3, 4]]),
+                {"input_pos": torch.tensor([0])},
+            ),
+        )
+
+    def _assert_chunks_match_one_token_calls(self, builder, chunks):
+        eager = copy.deepcopy(builder.model)
+        exported = builder.export().pre_autograd_graph_module
+        tokens = torch.randint(0, 32, (1, sum(chunks)))
+        with torch.no_grad():
+            outputs, pos = [], 0
+            for size in chunks:
+                outputs.append(
+                    exported(
+                        tokens[:, pos : pos + size], {"input_pos": torch.tensor([pos])}
+                    )
+                )
+                pos += size
+            one_at_a_time = torch.cat(
+                [
+                    eager(tokens[:, p : p + 1], {"input_pos": torch.tensor([p])})
+                    for p in range(pos)
+                ],
+                dim=1,
+            )
+        torch.testing.assert_close(torch.cat(outputs, dim=1), one_at_a_time)
+
+    def test_export_takes_get_max_seq_len_tokens(self):
+        builder = self._builder(max_seq_len=8)
+        eager = copy.deepcopy(builder.model)
+        exported = builder.export().pre_autograd_graph_module
+        tokens = torch.randint(0, 32, (1, builder.metadata["get_max_seq_len"]))
+        input_pos = {"input_pos": torch.tensor([0])}
+        with torch.no_grad():
+            torch.testing.assert_close(
+                exported(tokens, input_pos), eager(tokens, input_pos)
+            )
+
+    def test_sliding_window_limits_tokens_per_call(self):
+        sliding = {
+            "sliding_window": 4,
+            "layer_types": ["sliding_attention"] * 2,
+            # An overwrite only hurts the first tokens of a chunk, so compare all.
+            "generate_full_logits": True,
+        }
+        check = export_llama_lib._check_ring_kv_cache_tokens_per_call
+        with self.assertRaisesRegex(ValueError, "sliding window"):
+            check(self._builder(max_seq_len=6, **sliding).model, 6, 32)
+        # A 2 * window ring gives each of max_context_length positions its own slot.
+        with self.assertRaisesRegex(ValueError, "sliding window"):
+            check(self._builder(9, max_context_len=9, **sliding).model, 9, 9)
+
+        builder = self._builder(max_seq_len=5, **sliding)
+        check(builder.model, 5, 32)
+        self._assert_chunks_match_one_token_calls(builder, [5, 5])
+
+        builder = self._builder(max_seq_len=8, max_context_len=8, **sliding)
+        check(builder.model, 8, 8)
+        self._assert_chunks_match_one_token_calls(builder, [8])
+
+    def test_every_ring_cache_limits_tokens_per_call(self):
+        args = ModelArgs(dim=32, n_heads=2, max_context_len=8, use_kv_cache=True)
+        caches = [
+            RingKVCache(1, 4, 2, 16, True),
+            QuantizedRingKVCache(1, 4, 2, 16),
+            CustomRingKVCache(1, 4, 2, 16),
+            KVCacheWithAttentionSink(
+                2, 16, True, RopeWithAttentionSink(args, 4, 4), 4, 4
+            ),
+            CustomKVCacheWithAttentionSink(1, 2, 16, window_size=4, sink_size=4),
+        ]
+        check = export_llama_lib._check_ring_kv_cache_tokens_per_call
+        for cache in caches:
+            with self.subTest(type(cache).__name__):
+                model = torch.nn.Sequential(cache)
+                check(model, 5, 32)
+                check(model, 8, 8)
+                for max_seq_len, max_context_len in ((6, 32), (9, 9)):
+                    with self.assertRaisesRegex(ValueError, "sliding window"):
+                        check(model, max_seq_len, max_context_len)
+
+    def test_prepare_for_export_runs_the_ring_cache_check(self):
+        with tempfile.TemporaryDirectory() as directory:
+            params = os.path.join(directory, "params.json")
+            with open(params, "w") as f:
+                json.dump({"dim": 32, "n_layers": 1, "n_heads": 2, "vocab_size": 32}, f)
+            llm_config = LlmConfig()
+            llm_config.base.params = params
+            llm_config.model.use_kv_cache = True
+            llm_config.model.local_global_attention = [4]
+            llm_config.export.max_seq_length = 6
+            llm_config.export.max_context_length = 32
+            llm_config.export.output_dir = directory
+            with self.assertRaisesRegex(ValueError, "sliding window"):
+                export_llama_lib._prepare_for_llama_export(llm_config)
