@@ -1398,30 +1398,41 @@ class TestProgramManagers(unittest.TestCase):
 
         # Verify dynamic shapes and to_edge_transform_and_lower.
         x = torch.rand(2, 4)
-        ep = export(
-            BernoulliP(1.0),
-            (x,),
-            dynamic_shapes=({0: Dim("batch", min=1, max=4)},),
-            strict=True,
-        )
-        edge_lowered = to_edge_transform_and_lower(ep)
-        self.assertEqual(
-            self._count_nodes(
-                edge_lowered.exported_program().graph_module,
-                [torch.ops.aten.bernoulli.p, exir_ops.edge.aten.bernoulli.p],
-            ),
-            0,
-        )
-        et_lowered = edge_lowered.to_executorch()
-        lowered_module = _load_for_executorch_from_buffer(et_lowered.buffer)
-        for batch in (1, 4):
-            inp = torch.rand(batch, 4) + 0.5
-            (output,) = lowered_module.run_method("forward", (inp,))
-            torch.testing.assert_close(output, inp)
+        for p in (0.0, 1.0):
+            with self.subTest(dynamic_p=p):
+                ep = export(
+                    BernoulliP(p),
+                    (x,),
+                    dynamic_shapes=({0: Dim("batch", min=1, max=4)},),
+                    strict=True,
+                )
+                edge_lowered = to_edge_transform_and_lower(ep)
+                self.assertEqual(
+                    self._count_nodes(
+                        edge_lowered.exported_program().graph_module,
+                        [torch.ops.aten.bernoulli.p, exir_ops.edge.aten.bernoulli.p],
+                    ),
+                    0,
+                )
+                self.assertEqual(
+                    self._count_nodes(
+                        edge_lowered.exported_program().graph_module,
+                        [exir_ops.edge.aten.rand.default],
+                    ),
+                    0 if p == 1.0 else 1,
+                )
+                et_lowered = edge_lowered.to_executorch()
+                lowered_module = _load_for_executorch_from_buffer(et_lowered.buffer)
+                for batch in (1, 4):
+                    inp = torch.rand(batch, 4) + 0.5
+                    (output,) = lowered_module.run_method("forward", (inp,))
+                    expected = torch.zeros_like(inp) if p == 0.0 else inp
+                    torch.testing.assert_close(output, expected)
 
         # Preserve op when a generator is supplied.
         decomp = _default_decomposition_table()[torch.ops.aten.bernoulli.p]
         self.assertIs(decomp(x, 0.5, generator=torch.Generator()), NotImplemented)
+        self.assertIs(decomp(x, 1.0, generator=torch.Generator()), NotImplemented)
 
         # Out-of-range or NaN p should raise RuntimeError.
         for bad_p in (-0.1, 1.5, float("nan")):
