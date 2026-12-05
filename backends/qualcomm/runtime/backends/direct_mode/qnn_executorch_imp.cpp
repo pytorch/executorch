@@ -29,20 +29,28 @@ AEEResult qnn_executorch_close(remote_handle64 h) {
   return 0;
 }
 
-AEEResult qnn_executorch_load(
+AEEResult qnn_executorch_load_with_options(
     remote_handle64 _h,
     const char* pte_path,
-    const int method_index) {
-  FARF(RUNTIME_HIGH, __func__);
+    const int method_index,
+    const int load_flags) {
+  FARF(RUNTIME_HIGH, "%s load_flags=0x%x", __func__, load_flags);
   std::string key(pte_path);
   if (loaded_models.count(key)) {
     FARF(RUNTIME_HIGH, "%s is already loaded.", pte_path);
   } else {
     loaded_models[key] =
         std::make_unique<executorch::backends::qnn::QnnExecuTorchIdlWrapper>(
-            pte_path, method_index);
+            pte_path, method_index, load_flags);
   }
   return 0;
+}
+
+AEEResult qnn_executorch_load(
+    remote_handle64 _h,
+    const char* pte_path,
+    const int method_index) {
+  return qnn_executorch_load_with_options(_h, pte_path, method_index, 0);
 }
 
 AEEResult qnn_executorch_execute_all(

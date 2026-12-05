@@ -21,7 +21,8 @@ std::unique_ptr<BackendConfigParameters> QnnBackendFactory::Create(
     const QnnExecuTorchContextBinary& qnn_context_blob,
     const QnnExecuTorchOptions* options,
     QnnDlcManager* qnn_dlc_manager,
-    Qnn_ContextHandle_t spill_fill_handle) {
+    Qnn_ContextHandle_t spill_fill_handle,
+    const QnnRuntimeSpecs& runtime_specs) {
   auto backend_params = std::make_unique<BackendConfigParameters>();
 
   switch (options->backend_options()->backend_type()) {
@@ -160,6 +161,9 @@ std::unique_ptr<BackendConfigParameters> QnnBackendFactory::Create(
                 QNN_RUNTIME_LPAI_CORE_SELECTION));
         QNN_EXECUTORCH_LOG_INFO(
             "target_env in lpai_options: %d", lpai_options->target_env());
+        QNN_EXECUTORCH_LOG_INFO(
+            "enable_island in runtime_specs: %d",
+            runtime_specs.lpai_enable_island);
       }
       backend_params->qnn_backend_cache_ptr_ =
           std::make_unique<QnnBackendCache>(
@@ -171,7 +175,8 @@ std::unique_ptr<BackendConfigParameters> QnnBackendFactory::Create(
           qnn_backend_ptr,
           qnn_device_ptr,
           backend_params->qnn_backend_cache_ptr_.get(),
-          qnn_dlc_manager);
+          qnn_dlc_manager,
+          runtime_specs.lpai_enable_island);
 
       backend_params->qnn_graph_ptr_ = std::make_unique<LpaiGraph>(
           implementation_ptr,

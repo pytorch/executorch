@@ -55,6 +55,11 @@ DEFINE_int32(
     3, // CDSP=3
     "The domain fastrpc communicates with.");
 
+DEFINE_bool(
+    lpai_enable_island,
+    false,
+    "Request LPAI island mode for this session through load-time backend options.");
+
 int main(int argc, char** argv) {
   gflags::ParseCommandLineFlags(&argc, &argv, true);
 
@@ -93,10 +98,13 @@ int main(int argc, char** argv) {
 
   // load model
   const char* model_path = FLAGS_model_path.c_str();
-  remote_status = qnn_executorch_load(handle, model_path, FLAGS_method_index);
+  const int load_flags =
+      FLAGS_lpai_enable_island ? LOAD_FLAG_LPAI_ENABLE_ISLAND : 0;
+  remote_status = qnn_executorch_load_with_options(
+      handle, model_path, FLAGS_method_index, load_flags);
   ET_CHECK_MSG(
       remote_status == AEE_SUCCESS,
-      "qnn_executorch_load failed: 0x%x",
+      "qnn_executorch_load_with_options failed: 0x%x",
       remote_status);
 
   if (FLAGS_dump_intermediate_outputs) {

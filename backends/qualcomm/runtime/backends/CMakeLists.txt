@@ -156,6 +156,7 @@ target_sources(
 target_sources(
   qnn_factory
   PUBLIC ${CMAKE_CURRENT_LIST_DIR}/QnnBackendFactory.h
+         ${CMAKE_CURRENT_LIST_DIR}/QnnRuntimeSpecs.h
   PRIVATE ${CMAKE_CURRENT_LIST_DIR}/QnnBackendFactory.cpp
 )
 
