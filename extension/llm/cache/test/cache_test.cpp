@@ -308,6 +308,20 @@ TEST_F(CacheTest, CodecsHandleDegenerateGroups) {
     EXPECT_EQ(x, 0.0f);
   }
 
+  // Q4_1's extrema skip NaN, as ggml's do: the NaN codes to the minimum.
+  for (const int at : {0, 5, 31}) {
+    SCOPED_TRACE(at);
+    std::array<float, kDim> ones;
+    ones.fill(1.0f);
+    ones[at] = NAN;
+    ASSERT_TRUE(encode_row(KVStorage::Q4_1, ones.data(), bytes.data(), kDim));
+    ASSERT_TRUE(decode_row(KVStorage::Q4_1, bytes.data(), out.data(), kDim));
+    for (const float x : out) {
+      EXPECT_EQ(x, 1.0f);
+    }
+  }
+
+  // Q4_GS32_ZPF16 turns a group holding a NaN into NaNs.
   for (const int at : {0, 5, 31}) {
     SCOPED_TRACE(at);
     std::array<float, kDim> row{};
@@ -329,6 +343,49 @@ TEST_F(CacheTest, CodecsHandleDegenerateGroups) {
 
 // ---- Flat policy -----------------------------------------------------------
 
+// A row of several groups encodes each group as it encodes alone: Q4_1 puts
+// the blocks back to back; Q4_GS32_ZPF16 puts every group's codes first, then
+// every group's scale and zero point.
+TEST_F(CacheTest, RowsOfSeveralGroupsEncodeEachGroupInPlace) {
+  using executorch::extension::llm::cache::decode_row;
+  using executorch::extension::llm::cache::encode_row;
+  using executorch::extension::llm::cache::encoded_row_bytes;
+  using executorch::extension::llm::cache::KVStorage;
+  constexpr int kGroups = 4;
+  constexpr int kDim = 32 * kGroups;
+  std::vector<float> row(kDim);
+  for (int j = 0; j < kDim; ++j) {
+    // Each group has its own range and offset.
+    const int g = j / 32;
+    row[j] = 0.37f * (g + 1) * static_cast<float>((j * 7) % 32) - 3.0f * g;
+  }
+  for (const auto storage : {KVStorage::Q4_1, KVStorage::Q4_GS32_ZPF16}) {
+    SCOPED_TRACE(static_cast<int>(storage));
+    std::vector<uint8_t> blocks, codes, pairs;
+    std::vector<float> want_values;
+    for (int g = 0; g < kGroups; ++g) {
+      std::vector<uint8_t> one(encoded_row_bytes(storage, 32).value());
+      ASSERT_TRUE(encode_row(storage, row.data() + 32 * g, one.data(), 32));
+      blocks.insert(blocks.end(), one.begin(), one.end());
+      codes.insert(codes.end(), one.begin(), one.begin() + 16);
+      pairs.insert(pairs.end(), one.begin() + 16, one.end());
+      std::vector<float> back(32);
+      ASSERT_TRUE(decode_row(storage, one.data(), back.data(), 32));
+      want_values.insert(want_values.end(), back.begin(), back.end());
+    }
+    std::vector<uint8_t> want = blocks;
+    if (storage == KVStorage::Q4_GS32_ZPF16) {
+      want = codes;
+      want.insert(want.end(), pairs.begin(), pairs.end());
+    }
+    std::vector<uint8_t> bytes(encoded_row_bytes(storage, kDim).value());
+    ASSERT_TRUE(encode_row(storage, row.data(), bytes.data(), kDim));
+    EXPECT_EQ(bytes, want);
+    std::vector<float> values(kDim);
+    ASSERT_TRUE(decode_row(storage, bytes.data(), values.data(), kDim));
+    EXPECT_EQ(values, want_values);
+  }
+}
 TEST_F(CacheTest, FlatPlanAppendsAndReadsAllHistory) {
   SequenceCache cache(CacheGeometry{{flat_layer()}}, config(8));
 
