@@ -45,6 +45,10 @@ const cache::CacheGeometry& checked(
   if (!cache::valid(geometry, cfg)) {
     throw std::invalid_argument("ggml cache: invalid geometry or config");
   }
+  if (cfg.uses_quantized_storage()) {
+    throw std::invalid_argument(
+        "ggml cache: quantized KV storage is unsupported");
+  }
   if (geometry.dflash_block_size) {
     throw std::invalid_argument("ggml cache: DFlash geometry is unsupported");
   }
