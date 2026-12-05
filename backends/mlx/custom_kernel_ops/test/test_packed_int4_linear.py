@@ -26,6 +26,7 @@ from executorch.backends.mlx.custom_kernel_ops.packed_int4_linear import (
 from executorch.backends.mlx.serialization.mlx_graph_schema import MetalKernelNode
 from executorch.backends.mlx.test.test_utils import (
     compare_outputs,
+    export_model_to_pte,
     find_op_test_runner,
     get_tolerance_for_dtypes,
     inspect_pte_file,
@@ -83,15 +84,11 @@ class PackedInt4LinearKernelTest(OpTestCase):
         return [
             *PrefillMatrixTest.get_test_configs(),
             SharedMetadataTest(),
-            RuntimeWeightTest(),
-            RawActivationPackedInt4LinearKernelTest(),
-            NonfinitePackedInt4LinearKernelTest(),
-            *(cls(*shape, raw=raw) for shape in static_shapes for raw in (False, True)),
-            *(
-                DynamicPackedInt4LinearKernelTest(shape, raw=raw)
-                for shape in dynamic_shapes
-                for raw in (False, True)
-            ),
+            *(RawActivationPackedInt4LinearKernelTest(i) for i in range(7)),
+            *(NonfinitePackedInt4LinearKernelTest(i) for i in range(5)),
+            *(cls(*shape, raw=False) for shape in static_shapes),
+            *(cls(*shape, raw=True) for shape in static_shapes[:2]),
+            *(DynamicPackedInt4LinearKernelTest(shape) for shape in dynamic_shapes),
         ]
 
     def create_model(self):
@@ -139,23 +136,16 @@ class PackedInt4LinearKernelTest(OpTestCase):
         return expected
 
 
-class RuntimeWeightTest(PackedInt4LinearKernelTest):
-    """An eligible matrix shape can still have runtime weights that cannot be prepacked."""
-
-    def __init__(self):
-        super().__init__((17,), n=64, k=512, group_size=256, raw=True)
-        self.name += "_runtime_weights"
-
-
 class RawActivationPackedInt4LinearKernelTest(PackedInt4LinearKernelTest):
     """Identity weights expose ties, subnormal scales, saturation, and zero rows."""
 
-    def __init__(self):
-        super().__init__((7,), n=32, k=32, group_size=32, raw=True)
-        self.name += "_activation"
+    def __init__(self, row):
+        self.row = row
+        super().__init__((1,), n=32, k=32, group_size=32, raw=True)
+        self.name += f"_activation_{row}"
 
     def create_inputs(self):
-        x = torch.zeros(*self.batch_shape, self.k, dtype=torch.bfloat16)
+        x = torch.zeros(7, self.k, dtype=torch.bfloat16)
         x[0, :6] = torch.tensor([127, 0.5, 1.5, 2.5, -1.5, -2.5])
         x[1] = torch.linspace(-0.011, 0.023, 32)
         x[2, :3] = torch.tensor([2**-24, 2**-25, 3 * 2**-25])
@@ -169,15 +159,21 @@ class RawActivationPackedInt4LinearKernelTest(PackedInt4LinearKernelTest):
         x[5, :3] = torch.tensor([896, 45.5, -45.5]) * 2**-24
         w = torch.eye(32, dtype=torch.uint8)
         codes = w[:, ::2] | (w[:, 1::2] << 4)
-        return x, codes, torch.ones(32, 1).half(), torch.zeros(32, 1).half()
+        return (
+            x[self.row : self.row + 1],
+            codes,
+            torch.ones(32, 1).half(),
+            torch.zeros(32, 1).half(),
+        )
 
 
 class NonfinitePackedInt4LinearKernelTest(PackedInt4LinearKernelTest):
     """A nonfinite activation scale makes only that row of the output NaN."""
 
-    def __init__(self):
-        super().__init__((5,), n=3, k=64, group_size=32, raw=True)
-        self.name += "_nonfinite"
+    def __init__(self, row):
+        self.row = row
+        super().__init__((1,), n=3, k=64, group_size=32, raw=True)
+        self.name += f"_nonfinite_{row}"
 
     def create_model(self):
         class NaNMask(PackedLinear):
@@ -188,15 +184,11 @@ class NonfinitePackedInt4LinearKernelTest(PackedInt4LinearKernelTest):
 
     def create_inputs(self):
         x, codes, scale, offset = super().create_inputs()
-        x[:4, 9] = torch.tensor(
-            [float("inf"), -float("inf"), float("nan"), 2**24], dtype=x.dtype
-        )
+        x[0, 9] = (float("inf"), -float("inf"), float("nan"), 2**24, 1)[self.row]
         return x, codes, scale, offset
 
     def compute_expected_outputs(self, model, test_inputs):
-        expected = torch.tensor([True, True, True, True, False])[:, None].expand(
-            -1, self.n
-        )
+        expected = torch.full((1, self.n), self.row < 4)
         torch.testing.assert_close(model(*test_inputs), expected)
         return expected
 
@@ -204,10 +196,9 @@ class NonfinitePackedInt4LinearKernelTest(PackedInt4LinearKernelTest):
 class DynamicPackedInt4LinearKernelTest(PackedInt4LinearKernelTest):
     """Vary batch and sequence across the 4-row and 16-row dispatch thresholds."""
 
-    def __init__(self, runtime_shape, *, raw: bool):
-        super().__init__(runtime_shape, n=65, k=128, group_size=32, raw=raw)
-        # Both operators use one empty-row guard and two row-count thresholds.
-        self.expected_node_counts = {"MetalKernelNode": 4 if raw else 3, "IfNode": 3}
+    def __init__(self, runtime_shape):
+        super().__init__(runtime_shape, n=65, k=128, group_size=32, raw=False)
+        self.expected_node_counts = {"MetalKernelNode": 3, "IfNode": 3}
         self.name += "_dynamic"
 
     def get_dynamic_shapes(self):
@@ -284,33 +275,31 @@ class SharedMetadataTest(OpTestCase):
 
 
 class PrefillMatrixTest(OpTestCase):
-    fp16_weights = True
     rtol = 0.008  # One BF16 ULP for accumulation order.
     atol = 2e-5
 
-    def __init__(self, rows, channels=64, groups=3, *, force_fallback=False):
+    def __init__(self, rows, channels=64, groups=3, *, force_qmm=False):
         self.batch_shape = (rows,) if isinstance(rows, int) else rows
         self.rows = math.prod(self.batch_shape)
-        self.force_fallback = force_fallback
+        self.force_qmm = force_qmm
         self.groups = groups
         self.k = 256 * groups
         self.channels = channels
         shape = "x".join(map(str, self.batch_shape))
         self.name = f"packed_int4_linear_prefill_matrix_m{shape}_n{channels}"
-        if force_fallback:
+        if force_qmm:
             self.name += "_no_nax"
-        prefill = self.rows >= 16 and channels % 64 == 0
-        qmm = prefill and self.fp16_weights
+        prefill = self.rows > 1
         self.expected_node_counts = {
-            "MetalKernelNode": 6 if qmm else 2,
-            "IfNode": 2 * int(qmm),
+            "MetalKernelNode": 6 if prefill else 2,
+            "IfNode": 2 * int(prefill),
         }
 
     def generate_test_files(self, verbose=False):
-        if not self.force_fallback:
+        if not self.force_qmm:
             return super().generate_test_files(verbose=verbose)
 
-        def fallback_kernel(**kwargs):
+        def force_qmm_kernel(**kwargs):
             node = MetalKernelNode(**kwargs)
             # Only the reserved name is rebound at load. Give the fixture its
             # own Boolean argument to preserve the serialized false on M5.
@@ -324,7 +313,7 @@ class PrefillMatrixTest(OpTestCase):
 
         with patch(
             "executorch.backends.mlx.custom_kernel_ops.packed_int4_linear.MetalKernelNode",
-            fallback_kernel,
+            force_qmm_kernel,
         ):
             return super().generate_test_files(verbose=verbose)
 
@@ -332,32 +321,30 @@ class PrefillMatrixTest(OpTestCase):
     def get_test_configs(cls):
         return [
             cls(1),
+            cls(2),
+            cls(2, force_qmm=True),
             cls(15),
             cls(16),
             cls(33),
             *(cls(m) for m in (127, 128, 129)),
-            cls(32, 9),
             cls(1, 128, 64),  # Long-K scalar dot with prepacked weights.
-            cls(8, 128, 64),  # Long-K wide dot with 32 reduction lanes.
+            cls(8, 128, 64),  # Short prefill with long K.
             cls(1, 192, 10),
             cls(8, 192, 10),
             cls(65, 192, 10),
-            cls(65, 192, 10, force_fallback=True),
+            cls(65, 192, 10, force_qmm=True),
             cls((2, 65), 192, 10),
             NonfinitePrefillTest(65, 192, 10),
-            cls(16, force_fallback=True),
-            cls((2, 65), 192, 10, force_fallback=True),
-            NonfinitePrefillTest(65, 192, 10, force_fallback=True),
-            DynamicPrefillMatrixTest(16, force_fallback=True),
+            cls(16, force_qmm=True),
+            cls((2, 65), 192, 10, force_qmm=True),
+            NonfinitePrefillTest(65, 192, 10, force_qmm=True),
+            DynamicPrefillMatrixTest(16, force_qmm=True),
             cls(
-                65, 4160, 1, force_fallback=True
+                65, 4160, 1, force_qmm=True
             ),  # Wide projection with a partial row tile.
             QmmDispatchTest(),
             ActivationRangeTest(),
-            WeightRangeTest(),
-            WeightRangeTest(large_weights=True),
-            WideWeightRangeTest(),
-            *(DynamicPrefillMatrixTest(m) for m in (0, 1, 3, 4, 15, 16, 33, 65)),
+            *(DynamicPrefillMatrixTest(m) for m in (0, 1, 2, 3, 4, 15, 16, 33, 65)),
         ]
 
     def create_model(self):
@@ -369,7 +356,6 @@ class PrefillMatrixTest(OpTestCase):
         codes = torch.randint(
             256, (self.channels, self.k // 2), dtype=torch.uint8, generator=gen
         )
-        # The range fixtures below exercise the portable weight fallback.
         scale = (
             torch.rand(self.channels, self.groups, generator=gen)
             .clamp_min(torch.finfo(torch.float16).tiny)
@@ -423,9 +409,8 @@ class PrefillMatrixTest(OpTestCase):
         # Select the golden on the device running the PTE, including when
         # generation and comparison run in different processes or on different Macs.
         use_affine = (
-            not self.force_fallback
-            and self.rows >= 16
-            and self.channels % 64 == 0
+            not self.force_qmm
+            and self.rows > 1
             and subprocess.check_output(
                 [find_op_test_runner(), "--has-nax"], text=True
             ).strip()
@@ -434,7 +419,7 @@ class PrefillMatrixTest(OpTestCase):
         name = "expected_output.bin"
         if use_affine:
             name = "affine_expected.bin"
-        elif self.fp16_weights and self.rows >= 16 and self.channels % 64 == 0:
+        elif self.rows > 1:
             name = "fp16_expected.bin"
         expected = load_tensors_from_bin(self.get_test_dir() / name)
         actual = load_tensors_from_bin(actual_output_path)
@@ -469,7 +454,7 @@ class PrefillMatrixTest(OpTestCase):
             assert eager.reshape(self.rows, self.channels)[0, 2] == 3.015625
         if self.rows > 3:
             assert eager.reshape(self.rows, self.channels)[3, 1] == 0.1591796875
-        if not self.fp16_weights or self.channels % 64 or not self.rows:
+        if not self.rows:
             return eager
 
         # Independently reconstruct the weights from the exported FP16 bias.
@@ -489,15 +474,24 @@ class PrefillMatrixTest(OpTestCase):
         beta = ((self.weight.offset.double().unsqueeze(-1) + 8) * scale).half()
         w = (c - 8) * scale + beta.double()
         portable = nn.functional.linear(target.bfloat16(), w.flatten(1).bfloat16())
-        if self.rows < 16:
+        if self.rows == 1:
             return portable.reshape_as(eager)
         fp16 = (s.double() * (q @ w.half().double().flatten(1).T)).bfloat16()
         save_tensors_to_bin(
             [fp16.reshape_as(eager)], self.get_test_dir() / "fp16_expected.bin"
         )
-        expected = (gain * (q @ w.flatten(1).T)).bfloat16()
+        # The integer path accumulates the bias product first, then one
+        # scaled INT32 dot per group in FP32. The order matters when the
+        # bias cancels large group dots on long-K inputs.
+        a = q.float().reshape(self.rows, self.groups, 256)
+        dots = torch.einsum("mgk,ngk->mng", a, (c - 8).float())
+        acc = a.sum(-1) @ beta.squeeze(-1).float().T
+        for g in range(self.groups):
+            acc.addcmul_(dots[:, :, g], self.weight.scale[:, g].float())
+        expected = (gain * acc).bfloat16()
         assert expected[0, 0] == 0
-        assert expected[3, 1] == 0.158203125
+        if self.rows > 3:
+            assert expected[3, 1] == 0.158203125
         expected = expected.reshape_as(eager)
         assert (expected.float() - eager.float()).norm() <= 0.01 * eager.float().norm()
         save_tensors_to_bin([expected], self.get_test_dir() / "affine_expected.bin")
@@ -508,7 +502,7 @@ class QmmDispatchTest(PrefillMatrixTest):
     """Make QMM dispatch observable on a fixture where all paths agree exactly."""
 
     def __init__(self):
-        super().__init__(16, 64, 1, force_fallback=True)
+        super().__init__(16, 64, 1, force_qmm=True)
         self.name += "_qmm_dispatch"
         self.expected_node_counts = None  # Verify the dispatch through its output.
 
@@ -539,7 +533,7 @@ class ActivationRangeTest(PrefillMatrixTest):
     """Scale large, tiny and zero rows after FP32 accumulation."""
 
     def __init__(self):
-        super().__init__(16, 64, 1, force_fallback=True)
+        super().__init__(16, 64, 1, force_qmm=True)
         self.name += "_activation_range"
 
     def create_model(self):
@@ -561,74 +555,9 @@ class ActivationRangeTest(PrefillMatrixTest):
     rtol = atol = 0
 
 
-class WeightRangeTest(PrefillMatrixTest):
-    """Reconstruct tiny and large group weights on the portable path."""
-
-    fp16_weights = False
-
-    def __init__(self, *, large_weights=False):
-        super().__init__(65, force_fallback=True)
-        self.large_weights = large_weights
-        self.name += "_large_weights" if large_weights else "_tiny_weights"
-
-    def create_model(self):
-        model = super().create_model()
-        model.scale[3:].fill_(2**14 if self.large_weights else 2**-24)
-        model.offset[3:].fill_(0.5)
-        return model
-
-    def compare_with_actual(self, actual_output_path, use_dtype_tolerances=False):
-        passed, message = super().compare_with_actual(
-            actual_output_path, use_dtype_tolerances
-        )
-        if not passed:
-            return passed, message
-        # A zeroed tiny activation row passes the absolute tolerance above.
-        expected = load_tensors_from_bin(self.get_test_dir() / "expected_output.bin")[
-            0
-        ][5]
-        actual = load_tensors_from_bin(actual_output_path)[0][5]
-        return compare_outputs([expected], [actual], rtol=self.rtol, atol=0)
-
-    def create_inputs(self):
-        (x,) = super().create_inputs()
-        x[4] *= 2**16
-        x[5] *= 2**-20
-        return (x,)
-
-
-class WideWeightRangeTest(PrefillMatrixTest):
-    """Exercise one projection spanning a wide range of BF16 exponents."""
-
-    fp16_weights = False
-
-    def __init__(self):
-        super().__init__(65, force_fallback=True)
-        self.name += "_wide_weight_range"
-
-    def create_model(self):
-        model = super().create_model()
-        # This nonzero level is smaller than FP16's minimum subnormal, but the
-        # rest of its codebook lies comfortably in range.
-        model.codes[5].zero_()
-        model.scale[5].fill_(2**-10)
-        model.offset[5].fill_(2**-18)
-        return model
-
-    def compare_with_actual(self, actual_output_path, use_dtype_tolerances=False):
-        passed, message = super().compare_with_actual(
-            actual_output_path, use_dtype_tolerances
-        )
-        if passed:
-            (actual,) = load_tensors_from_bin(actual_output_path)
-            if actual[0, 5].item() != 127 * 2**-28:
-                return False, "A nonzero weight below FP16 range was lost"
-        return passed, message
-
-
 class NonfinitePrefillTest(PrefillMatrixTest):
-    def __init__(self, rows, channels, groups, *, force_fallback=False):
-        super().__init__(rows, channels, groups, force_fallback=force_fallback)
+    def __init__(self, rows, channels, groups, *, force_qmm=False):
+        super().__init__(rows, channels, groups, force_qmm=force_qmm)
         self.name += "_nonfinite"
 
     def create_model(self):
@@ -644,20 +573,26 @@ class NonfinitePrefillTest(PrefillMatrixTest):
 
     def create_inputs(self):
         (x,) = super().create_inputs()
-        x[63, 0] = float("nan")
+        x[60:64, 0] = torch.tensor(
+            [float("inf"), -float("inf"), float("nan"), 2**24], dtype=x.dtype
+        )
         return (x,)
 
     def compute_expected_outputs(self, model, test_inputs):
         (x,) = test_inputs
-        return x.isnan().any(-1, keepdim=True).expand(-1, self.channels)
+        return (
+            ((~x.isfinite()) | (x.abs() >= 2**24))
+            .any(-1, keepdim=True)
+            .expand(-1, self.channels)
+        )
 
     compare_with_actual = OpTestCase.compare_with_actual
 
 
 class DynamicPrefillMatrixTest(PrefillMatrixTest):
-    def __init__(self, rows, *, force_fallback=False):
-        super().__init__(rows, force_fallback=force_fallback)
-        self.expected_node_counts = {"MetalKernelNode": 9}
+    def __init__(self, rows, *, force_qmm=False):
+        super().__init__(rows, force_qmm=force_qmm)
+        self.expected_node_counts = {"MetalKernelNode": 8}
         self.name += "_dynamic"
 
     def get_dynamic_shapes(self):
@@ -720,6 +655,10 @@ def test_weight_dimensions_for_delegation(op, dynamic_weights):
     shapes = (None, rows, rows, rows) if dynamic_weights else None
     program = torch.export.export(Linear(), inputs(), dynamic_shapes=shapes)
     builder = MLXProgramBuilder(program)
+    if dynamic_weights and op is packed_8da4w_linear:
+        with pytest.raises(ValueError, match="static weight dimensions"):
+            builder.check_support_only()
+        return
     builder.check_support_only()
     (node,) = (
         node
@@ -731,6 +670,50 @@ def test_weight_dimensions_for_delegation(op, dynamic_weights):
         )
     )
     assert builder.node_info[node].supported == (not dynamic_weights)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "runtime_weights",
+        "group_size",
+        "output_channels",
+        "overflow",
+        "subnormal",
+        "underflow",
+        "nonfinite",
+    ],
+)
+@pytest.mark.parametrize("dynamic_rows", [False, True], ids=["static", "dynamic"])
+def test_prefill_export_rejects_unsupported_weights(tmp_path, case, dynamic_rows):
+    n = 63 if case == "output_channels" else 64
+    groups = 2 if case == "group_size" else 1
+    codes = torch.zeros(n, 128, dtype=torch.uint8)
+    scale = torch.ones(n, groups, dtype=torch.float16)
+    offset = torch.zeros_like(scale)
+    x = torch.ones(2, 256, dtype=torch.bfloat16)
+    model = ConstantPackedLinear(codes, scale, offset)
+    args = (x,)
+    message = "requires constant group-256 weights"
+    if case == "runtime_weights":
+        model = PackedLinear(raw=True)
+        args = (x, codes, scale, offset)
+    elif case in ("overflow", "subnormal", "underflow", "nonfinite"):
+        alpha, z = {
+            "overflow": (2**14, 0.5),
+            "subnormal": (2**-24, 0.5),
+            "underflow": (2**-10, 2**-18),
+            "nonfinite": (float("nan"), 0),
+        }[case]
+        scale[0, 0], offset[0, 0] = alpha, z
+        message = "supported FP16 range"
+    shapes = None
+    if dynamic_rows:
+        shapes = ({0: torch.export.Dim("rows", min=0, max=65)},) + (None,) * (
+            len(args) - 1
+        )
+    with pytest.raises((ValueError, RuntimeError), match=message):
+        export_model_to_pte(model, args, tmp_path / "model.pte", dynamic_shapes=shapes)
 
 
 if __name__ == "__main__":

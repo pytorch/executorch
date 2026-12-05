@@ -34,29 +34,15 @@ inline size_t metadata_index(uint n, uint k) {
 #endif
 }
 
-inline bfloat4 activation4(device const bfloat* p, float) {
-    return *((device const bfloat4*)p);
+template <int K>
+inline bfloat4 activation4(device const bfloat* x, uint m, uint k) {
+    return *((device const bfloat4*)(x + size_t(m)*K + k));
 }
-
-inline bfloat4 activation4(device const int8_t* p, float scale) {
-    return bfloat4(float4(*((device const char4*)p)) * scale);
-}
-
-// The shared BF16 dot reads either post-QDQ BF16 or an INT8 row and its
-// original token scale. Both forms present the same BF16 operands.
-template <int K, typename T>
-struct ActivationRows {
-    device const T* data;
-    device const float* token_scales;
-    inline bfloat4 load(uint m, uint k) const {
-        return activation4(data + size_t(m)*K + k, token_scales ? token_scales[m] : 1.f);
-    }
-};
 
 // MLX binds single-element metadata in the constant address space.
-template <int K, int GS, int N, typename T, typename ScalePtr, typename CoefficientPtr>
+template <int K, int GS, int N, typename ScalePtr, typename CoefficientPtr>
 inline float packed_int4_dot(
-        ActivationRows<K,T> rows, device const uchar* codes, ScalePtr scales,
+        device const bfloat* x, device const uchar* codes, ScalePtr scales,
         CoefficientPtr coefficients, uint m, uint n, uint lane) {
     float acc = 0;
     for (uint k = lane * 8; k < K; k += 32 * 8) {
@@ -66,7 +52,7 @@ inline float packed_int4_dot(
         float scale = float(scales[gi]), coeff = float(coefficients[gi]);
         for (uint j = 0; j < 2; ++j) {
             float4 w = float4(bfloat4(packed_int4_weights(packed[j], scale, coeff)));
-            float4 a = float4(rows.load(m, k + 4*j));
+            float4 a = float4(activation4<K>(x, m, k + 4*j));
             for (uint t = 0; t < 4; ++t) acc = fma(a[t], w[t], acc);
         }
     }
@@ -78,7 +64,7 @@ inline float packed_int4_dot(
 SCALAR = """
     uint n = thread_position_in_grid.x / 32, m = thread_position_in_grid.y;
     uint lane = thread_index_in_simdgroup;
-    float sum = packed_int4_dot<K, GS, N>(ActivationRows<K,bfloat>{x, nullptr}, codes, scales, coefficients, m, n, lane);
+    float sum = packed_int4_dot<K, GS, N>(x, codes, scales, coefficients, m, n, lane);
     if (lane == 0) out[size_t(m) * N + n] = bfloat(sum);
 """
 
@@ -135,11 +121,6 @@ TILE_HEADER = HEADER + MPP_INCLUDES
 # Four SIMD groups cooperate on a 64 x 64 output tile. The same dispatch
 # geometry can run a row-wise dot on devices without Metal tensor operations.
 TILED = """
-#ifdef PACKED_INT4_QUANTIZED_ROWS
-    const ActivationRows<K,int8_t> rows{activations, row_scale};
-#else
-    const ActivationRows<K,bfloat> rows{x, nullptr};
-#endif
     constexpr uint BM = 64, BN = 64, BK = 32;
     uint M = 1;
     for (int d = 0; d + 1 < x_ndim; ++d) M *= x_shape[d];
@@ -162,8 +143,8 @@ TILED = """
         for (uint j = tid; j < BM * BK / 8; j += 128) {
             uint row = j / (BK / 8), k = k0 + j % (BK / 8) * 8;
             uint m = min(m0 + row, M - 1);
-            ((threadgroup bfloat4*)a)[2*j] = rows.load(m,k);
-            ((threadgroup bfloat4*)a)[2*j+1] = rows.load(m,k+4);
+            ((threadgroup bfloat4*)a)[2*j] = activation4<K>(x,m,k);
+            ((threadgroup bfloat4*)a)[2*j+1] = activation4<K>(x,m,k+4);
             uint n = min(n0 + row, uint(N - 1));
             size_t i = size_t(n) * K + k;
             ushort2 p = *((device const ushort2*)(codes + i / 2));
@@ -185,7 +166,7 @@ TILED = """
     for (uint j = simdgroup_index_in_threadgroup; j < BM * BN; j += 4) {
         uint m = m0 + j / BN, n = n0 + j % BN;
         if (m >= M || n >= N) continue;
-        float sum = packed_int4_dot<K, GS, N>(rows, codes, scales, coefficients, m, n, lane);
+        float sum = packed_int4_dot<K, GS, N>(x, codes, scales, coefficients, m, n, lane);
         if (lane == 0) out[size_t(m) * N + n] = bfloat(sum);
     }
 #endif
@@ -272,17 +253,6 @@ QUANTIZE_PER_TOKEN_INT8 = """
         if (tid == 0) row_scale[m] = m < M ? as_type<float>(0x7fc00000u) : 0.f;
         return;
     }
-    if constexpr (!ET_MLX_DEVICE_HAS_NAX) {
-        // The BF16 fallback consumes only codes and the original scale.
-        // Initialize the other declared kernel outputs without fitting a gain.
-        for (uint i = tid; i < K/4; i += 256) {
-            size_t j = size_t(m)*(K/4)+i;
-            dest[i] = char4(activation_codes(((device const bfloat4*)x)[j], s));
-        }
-        for (uint g = tid; g < G; g += 256) sums[size_t(m)*G+g] = 0.f;
-        if (tid == 0) row_scale[m] = s;
-        return;
-    }
     threadgroup float nums[8], dens[8];
     device const bfloat4* src = (device const bfloat4*)(x + size_t(m)*K);
     float num = 0.f, den = 0.f;
@@ -309,11 +279,17 @@ QUANTIZE_PER_TOKEN_INT8 = """
     }
 """
 
-PREFILL_HEADER = (
-    "#define PREPACKED_INT4 1\n#define PACKED_INT4_QUANTIZED_ROWS 1\n" + TILE_HEADER
-)
+INT8_INT4_HEADER = """
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+"""
 
 INT8_INT4_AFFINE_GEMM = """
+    constexpr int S = 32;
+    threadgroup float buffer[4*S*S];
     static_assert(K == 256 * G, "expected 256 weights per group");
     uint M = 1;
     for (int i = 0; i+1 < x_ndim; ++i) M *= x_shape[i];
@@ -401,25 +377,6 @@ INT8_INT4_AFFINE_GEMM = """
     }
 """
 
-
-# Both implementations cover the same 64 x 64 output tile. The delegate binds
-# the template argument at load time. Older delegates use its serialized false.
-PREFILL_MATRIX = (
-    """
-#if defined(PACKED_INT4_MPP) && defined(__HAVE_INT4B_FORMAT_TYPE__)
-    constexpr int S = 32;
-    threadgroup float buffer[ET_MLX_DEVICE_HAS_NAX ? 4*S*S : 1];
-    if constexpr (ET_MLX_DEVICE_HAS_NAX) {
-"""
-    + INT8_INT4_AFFINE_GEMM
-    + """
-    } else
-#endif
-    {
-"""
-    + TILED
-    + "\n    }\n"
-)
 
 # The delegate expands this include from its pinned MLX JIT library.
 QMM_HEADER = (

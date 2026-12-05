@@ -15,8 +15,9 @@ signed_code * scale + bias. Other linears retain the checkpoint operands.
 
 packed_int4_linear consumes post-QDQ activations. packed_8da4w_linear
 quantizes each raw BF16 token row to signed INT8 with an FP16-rounded scale.
-For at least 16 rows, constant group-256 weights with N divisible by 64
-and N*K < 2**31 can use accelerated prefill. NAX GPUs fit one gain per token
+Single-row decode uses the portable BF16 dot. Multirow prefill requires
+constant group-256 weights with N divisible by 64, N*K < 2**31 and a
+representable FP16 weight range. NAX GPUs fit one gain per token
 and apply it after the scaled integer group dots and bias correction.
 On GPUs without NAX, MLX qmm_t multiplies FP16 activation codes by FP16
 weight tiles. The original token scale multiplies the FP32 result before BF16
@@ -152,7 +153,7 @@ def _emit_kernel(
     )
 
 
-def _dispatch_bf16_linear(P, rows, n, k, emit, *, small_only):
+def _dispatch_bf16_linear(P, rows, n, k, emit):
     """Select the BF16 dot kernel for the runtime row count and static K."""
     lit = IntOrVid.from_literal
 
@@ -187,7 +188,7 @@ def _dispatch_bf16_linear(P, rows, n, k, emit, *, small_only):
 
     # The matrix tile consumes full 64-column blocks. Shorter group-aligned
     # tails use the SIMD kernels, which handle every multiple of 32.
-    if small_only or k % 64:
+    if k % 64:
         small()
     else:
         emit_if_else(P, emit_floordiv(P, rows, lit(16)), tiled, small)
@@ -239,13 +240,13 @@ def _qmm_device_flag(P):
         _emit_kernel(
             P,
             "use_postscale_qmm",
-            "out[0] = ET_MLX_HAS_QUANTIZED_HEADER && !ET_MLX_DEVICE_HAS_NAX;",
+            "out[0] = !ET_MLX_DEVICE_HAS_NAX;",
             "",
             {"initial": flag},
             {"out": (flag, torch.int32, [one])},
             [one, one],
             1,
-            {_NAX_ARG: False, "ET_MLX_HAS_QUANTIZED_HEADER": False},
+            {"ET_MLX_DEVICE_HAS_NAX": False},
             init=True,
         )
     return flag
@@ -288,7 +289,6 @@ _PACKED_OPS = (
     torch.ops.mlx.packed_int4_linear.default,
     torch.ops.mlx.packed_8da4w_linear.default,
 )
-_NAX_ARG = "ET_MLX_DEVICE_HAS_NAX"
 
 
 def _validated_weight_shapes(node: Node) -> tuple[torch.Size, torch.Size]:
@@ -310,8 +310,54 @@ def _supported(P: MLXProgramBuilder, node: Node) -> bool:
     try:
         _validated_weight_shapes(node)
     except ValueError:
+        if node.target.name() == "mlx::packed_8da4w_linear":
+            raise
         return False
     return True
+
+
+def _prepare_raw_weights(P, weight_nodes, slots, n, k, group, may_prefill):
+    """Pack shared constants for both GPUs, or retain the operands for decode."""
+    if not (
+        group == 256
+        and n % 64 == 0
+        and n * k < 2**31
+        and all(
+            w.op == "placeholder" and slot.id_space == IdSpace.Constant
+            for w, slot in zip(weight_nodes, slots[1:])
+        )
+    ):
+        if may_prefill:
+            raise ValueError(
+                "packed_8da4w_linear prefill requires constant group-256 weights, "
+                "N divisible by 64 and N*K < 2**31"
+            )
+        return slots, None
+
+    (code_key, original), (scale_key, ws), (offset_key, wo) = (
+        P.get_placeholder_target_and_tensor(w) for w in weight_nodes
+    )
+    bias = ((wo.float() + 8) * ws.float()).half()
+    if not _weights_fit_fp16(ws, wo, bias):
+        if may_prefill:
+            raise ValueError(
+                "packed_8da4w_linear prefill weights exceed the supported FP16 range"
+            )
+        return slots, None
+
+    # Length-prefix the scale key to distinguish pairs of buffer names.
+    bias_key = f"{len(scale_key)}:{scale_key}{offset_key}_affine_bias"
+    scale_key += "_group_major"
+    slots = [
+        slots[0],
+        P.make_or_get_constant(code_key + "_signed_int4", original ^ 0x88),
+        P.make_or_get_constant(scale_key, ws.T.contiguous()),
+        P.make_or_get_constant(bias_key, bias.T.contiguous()),
+    ]
+    for w in dict.fromkeys(weight_nodes):
+        if len(w.users) == 1:
+            P.release_placeholder_tensor(w)
+    return slots, (scale_key, bias_key)
 
 
 @REGISTRY.register(target=_PACKED_OPS)
@@ -326,34 +372,12 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
     group = k // groups
     lit = IntOrVid.from_literal
 
-    # Represent each group as weight = signed_code * scale + bias.
-    weight_nodes = node.args[1:]
-    prepacked = (
-        raw
-        and group == 256
-        and n % 64 == 0
-        and n * k < 2**31
-        and all(
-            w.op == "placeholder" and slot.id_space == IdSpace.Constant
-            for w, slot in zip(weight_nodes, slots[1:])
+    may_prefill = raw and (rows.is_vid or rows.literal > 1)
+    coefficient_keys = None
+    if raw:
+        slots, coefficient_keys = _prepare_raw_weights(
+            P, node.args[1:], slots, n, k, group, may_prefill
         )
-    )
-    if prepacked:
-        (code_key, original), (scale_key, ws), (offset_key, wo) = (
-            P.get_placeholder_target_and_tensor(w) for w in weight_nodes
-        )
-        bias = ((wo.float() + 8) * ws.float()).half()
-        prepacked = _weights_fit_fp16(ws, wo, bias)
-    if prepacked:
-        slots = list(slots)
-        slots[1] = P.make_or_get_constant(code_key + "_signed_int4", original ^ 0x88)
-        slots[2] = P.make_or_get_constant(scale_key + "_group_major", ws.T.contiguous())
-        # Length-prefix the scale key to distinguish pairs of buffer names.
-        bias_key = f"{len(scale_key)}:{scale_key}{offset_key}_affine_bias"
-        slots[3] = P.make_or_get_constant(bias_key, bias.T.contiguous())
-        for w in dict.fromkeys(weight_nodes):
-            if len(w.users) == 1:
-                P.release_placeholder_tensor(w)
 
     def packed_linear():
         x_slot = (
@@ -363,9 +387,9 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
         def emit(name, source, header, grid_x, grid_y, threads, **extra):
             _emit_kernel(
                 P,
-                name + "_prepacked" if prepacked else name,
+                name + "_prepacked" if coefficient_keys else name,
                 source,
-                "#define PREPACKED_INT4 1\n" + header if prepacked else header,
+                "#define PREPACKED_INT4 1\n" + header if coefficient_keys else header,
                 {
                     "x": x_slot,
                     "codes": slots[1],
@@ -378,9 +402,12 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
                 {"K": k, "N": n, "GS": group, **extra},
             )
 
-        _dispatch_bf16_linear(P, rows, n, k, emit, small_only=prepacked)
+        if raw:  # Only one-row decode reaches this branch.
+            emit("scalar", shaders.SCALAR, shaders.HEADER, 32 * n, rows, 32 * min(n, 4))
+        else:
+            _dispatch_bf16_linear(P, rows, n, k, emit)
 
-    def packed_prefill():
+    def int8_prefill():
         blocks = emit_ceil_div(P, rows, 64)
         padded = emit_product(P, [blocks, lit(64)])
         _, a = P.make_tmp_slot()
@@ -399,13 +426,13 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
             },
             [lit(256), padded],
             256,
-            {"K": k, "G": groups, _NAX_ARG: False},
+            {"K": k, "G": groups},
         )
         _emit_kernel(
             P,
             "prefill_matrix",
-            shaders.PREFILL_MATRIX,
-            shaders.PREFILL_HEADER,
+            shaders.INT8_INT4_AFFINE_GEMM,
+            shaders.INT8_INT4_HEADER,
             {
                 "activations": a,
                 "row_scale": row_scale,
@@ -418,7 +445,7 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
             {"out": (out, torch.bfloat16, [*leading, lit(n)])},
             [lit(128 * (n // 64)), blocks],
             128,
-            {"N": n, "K": k, "G": groups, "GS": group, _NAX_ARG: False},
+            {"N": n, "K": k, "G": groups},
         )
 
     def qmm_prefill(flag):
@@ -439,11 +466,12 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
             256,
             {"K": k},
         )
+        scale_key, bias_key = coefficient_keys
         coefficients = _qmm_coefficients(
             P,
             flag,
             (
-                ("scales", slots[2], scale_key + "_group_major"),
+                ("scales", slots[2], scale_key),
                 ("biases", slots[3], bias_key),
             ),
         )
@@ -476,12 +504,12 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
         _, use_qmm = P.make_tmp_value_slot()
         P.emit(ItemIntNode(x=P.slot_to_tid(flag), out=P.slot_to_vid(use_qmm)))
         emit_if_else(
-            P, P.to_int_or_vid(use_qmm), lambda: qmm_prefill(flag), packed_prefill
+            P, P.to_int_or_vid(use_qmm), lambda: qmm_prefill(flag), int8_prefill
         )
 
     def nonempty():
-        if prepacked:
-            emit_if_else(P, emit_floordiv(P, rows, lit(16)), prefill, packed_linear)
+        if may_prefill:
+            emit_if_else(P, emit_floordiv(P, rows, lit(2)), prefill, packed_linear)
         else:
             packed_linear()
 
