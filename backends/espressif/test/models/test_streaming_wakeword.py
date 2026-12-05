@@ -125,9 +125,11 @@ def test_streaming_wakeword_replay_and_independent_instances(streaming_case):
     first_outputs.extend(run(first, frames[warmup:]))
     torch.testing.assert_close(first_outputs, independent_outputs, atol=0, rtol=0)
 
-    reloaded = copy.deepcopy(program).module()
-    torch.testing.assert_close(first_outputs, run(reloaded, frames), atol=0, rtol=0)
-    assert torch.count_nonzero(first_outputs[-1][1]) > 0
+    for name in StreamingWakeWord.HISTORY_NAMES:
+        buffer_name = f"model.{name}"
+        assert not torch.equal(
+            first.get_buffer(buffer_name), program.state_dict[buffer_name]
+        )
 
 
 @torch.no_grad()
