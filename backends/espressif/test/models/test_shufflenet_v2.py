@@ -6,6 +6,7 @@
 
 import pytest
 import torch
+from executorch.backends.espressif.scratch import get_scratch_queries
 from executorch.backends.espressif.test.models.utils import check_model_coverage
 from executorch.backends.espressif.test.tester import EspTester
 from executorch.exir.dialects._ops import ops as exir_ops
@@ -50,7 +51,11 @@ def tester():
         model = models.shufflenet_v2_x0_5(weights=None).eval()
         inputs = (torch.randn(1, 3, 96, 96),)
         calibration = [(torch.randn_like(inputs[0]),) for _ in range(4)]
-    return EspTester(model, inputs, calibration)
+    tester = EspTester(model, inputs, calibration)
+    assert (
+        get_scratch_queries(tester.target, tester.kernel_mode) is not None
+    ), "Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON"
+    return tester
 
 
 @torch.no_grad()
