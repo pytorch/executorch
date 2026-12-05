@@ -146,6 +146,19 @@ TEST_F(OpSoftmaxOutTest, MismatchedDimensionSizeDies) {
       op_softmax_out(x, /*dim=*/1, /*half_to_float*/ false, wrong_out));
 }
 
+TEST_F(OpSoftmaxOutTest, ChannelsLastInputAndOutputDies) {
+  ET_SKIP_IF(
+      torch::executor::testing::SupportedFeatures::get()->is_aten,
+      "ATen supports channels last inputs");
+  TensorFactory<ScalarType::Float> tf;
+
+  Tensor x = tf.make_channels_last({1, 2, 1, 3}, {0, 10, 1, 11, 2, 12});
+  Tensor out = tf.zeros_channels_last({1, 2, 1, 3});
+
+  ET_EXPECT_KERNEL_FAILURE(
+      context_, op_softmax_out(x, /*dim=*/1, /*half_to_float*/ false, out));
+}
+
 TEST_F(OpSoftmaxOutTest, NegativeDim) {
   ET_SKIP_IF(
       torch::executor::testing::SupportedFeatures::get()->is_aten,

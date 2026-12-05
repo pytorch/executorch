@@ -215,6 +215,45 @@ TEST_F(OpLogSoftmaxOutTest, MismatchedDimensionSizeDies) {
       op_log_softmax_out(x, /*dim=*/1, /*half_to_float*/ false, wrong_out));
 }
 
+TEST_F(OpLogSoftmaxOutTest, ChannelsLastInputDies) {
+  ET_SKIP_IF(
+      SupportedFeatures::get()->is_aten, "ATen supports channels last inputs");
+
+  TensorFactory<ScalarType::Float> tf;
+
+  Tensor x = tf.make_channels_last({1, 2, 1, 3}, {0, 10, 1, 11, 2, 12});
+  Tensor out = tf.zeros({1, 2, 1, 3});
+
+  ET_EXPECT_KERNEL_FAILURE(
+      context_, op_log_softmax_out(x, /*dim=*/1, /*half_to_float*/ false, out));
+}
+
+TEST_F(OpLogSoftmaxOutTest, ChannelsLastOutputDies) {
+  ET_SKIP_IF(
+      SupportedFeatures::get()->is_aten, "ATen supports channels last outputs");
+
+  TensorFactory<ScalarType::Float> tf;
+
+  Tensor x = tf.make({1, 2, 1, 3}, {0, 1, 2, 10, 11, 12});
+  Tensor out = tf.zeros_channels_last({1, 2, 1, 3});
+
+  ET_EXPECT_KERNEL_FAILURE(
+      context_, op_log_softmax_out(x, /*dim=*/1, /*half_to_float*/ false, out));
+}
+
+TEST_F(OpLogSoftmaxOutTest, ChannelsLastInputAndOutputDies) {
+  ET_SKIP_IF(
+      SupportedFeatures::get()->is_aten, "ATen supports channels last inputs");
+
+  TensorFactory<ScalarType::Float> tf;
+
+  Tensor x = tf.make_channels_last({1, 2, 1, 3}, {0, 10, 1, 11, 2, 12});
+  Tensor out = tf.zeros_channels_last({1, 2, 1, 3});
+
+  ET_EXPECT_KERNEL_FAILURE(
+      context_, op_log_softmax_out(x, /*dim=*/1, /*half_to_float*/ false, out));
+}
+
 TEST_F(OpLogSoftmaxOutTest, TestWithLargeNumber) {
   ET_SKIP_IF(
       !SupportedFeatures::get()->op_log_softmax_dtype_double,
