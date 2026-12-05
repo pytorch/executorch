@@ -13,14 +13,11 @@
 
 namespace executorch::backends::mlx {
 
-::mlx::core::array scaled_int4_matmul(
+::mlx::core::array packed_int4_qmm(
     const ::mlx::core::array& activations,
-    const ::mlx::core::array& gain,
     const ::mlx::core::array& codes,
     const ::mlx::core::array& scales,
     const ::mlx::core::array& offsets,
-    ::mlx::core::Shape shape,
-    int weight_shift,
     ::mlx::core::StreamOrDevice stream);
 
 } // namespace executorch::backends::mlx

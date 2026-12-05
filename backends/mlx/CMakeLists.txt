@@ -341,7 +341,7 @@ option(ET_MLX_ALLOW_CUSTOM_KERNEL_EXECUTION
 set(_mlx_backend__srcs
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/MLXLoader.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/MLXBackend.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/ScaledInt4Matmul.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/PackedInt4Qmm.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/mlx_mutable_state.cpp
 )
 if(EXECUTORCH_MLX_SWIFTPM_RESOURCES)

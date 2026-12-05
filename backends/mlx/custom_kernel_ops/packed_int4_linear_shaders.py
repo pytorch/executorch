@@ -122,9 +122,9 @@ PREFILL_FEATURES = """
 #define PACKED_INT4_USE_NAX false
 #endif
 #if defined(PACKED_INT4_MPP)
-#define PACKED_INT4_USE_SCALED (!PACKED_INT4_USE_NAX)
+#define PACKED_INT4_USE_QMM (!PACKED_INT4_USE_NAX)
 #else
-#define PACKED_INT4_USE_SCALED false
+#define PACKED_INT4_USE_QMM false
 #endif
 """
 
@@ -255,22 +255,6 @@ QUANTIZE_PER_TOKEN_INT8 = """
     float s = m < M ? activation_scale<K>(x, m, tid, lane, sg, maxima) : 0.f;
     bool invalid = as_type<uint>(s) == 0x7f800000u;
     if (tid == 0) token_scale[m] = invalid ? as_type<float>(0x7fc00000u) : s;
-#ifdef PACKED_INT4_SCALED
-    if constexpr (PACKED_INT4_USE_SCALED) {
-        bool valid = m < M && !invalid;
-        float power = as_type<float>(as_type<uint>(s) & 0x7f800000u);
-        float mantissa = as_type<float>((as_type<uint>(s) & 0x007fffffu) | 0x3f800000u);
-        if (tid == 0)
-            gain[m] = invalid ? as_type<float>(0x7fc00000u) : ldexp(power, -SHIFT);
-        for (uint g = tid; g < G; g += 256) sums[size_t(m)*G+g] = 0.f;
-        for (uint i = tid; i < K/4; i += 256) {
-            size_t j = size_t(m)*(K/4)+i;
-            float4 q = valid ? activation_codes(((device const bfloat4*)x)[j], s) : float4(0);
-            ((device half4*)a)[j] = half4(float4(bfloat4(q * mantissa)));
-        }
-        return;
-    }
-#endif
     if (m >= M || invalid) {
         for (uint i = tid; i < K/4; i += 256) dest[i] = char4(0);
         for (uint g = tid; g < G; g += 256) sums[size_t(m)*G+g] = 0.f;

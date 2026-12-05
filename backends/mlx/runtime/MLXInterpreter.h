@@ -10,7 +10,7 @@
 
 #include "MLXCache.h"
 #include "MLXExecutor.h"
-#include "ScaledInt4Matmul.h"
+#include "PackedInt4Qmm.h"
 
 #include <algorithm>
 #include <limits>
@@ -2750,19 +2750,15 @@ class Interpreter {
       case OpCode::GATHER_QMM:
         ops::exec_gather_qmm(std::get<GatherQmmNode>(instr.node), st, s);
         break;
-      case OpCode::SCALED_INT4_MATMUL: {
-        const auto& n = std::get<ScaledInt4MatmulNode>(instr.node);
-        auto dims = resolve_ints(n.shape, st);
+      case OpCode::PACKED_INT4_QMM: {
+        const auto& n = std::get<PackedInt4QmmNode>(instr.node);
         st.set_tensor(
             n.out,
-            scaled_int4_matmul(
-                st.const_tensor_ref(n.activations),
-                st.const_tensor_ref(n.gain),
+            packed_int4_qmm(
+                st.const_tensor_ref(n.x),
                 st.const_tensor_ref(n.codes),
                 st.const_tensor_ref(n.scales),
                 st.const_tensor_ref(n.offsets),
-                ::mlx::core::Shape(dims.begin(), dims.end()),
-                n.weight_shift,
                 s));
         break;
       }

@@ -20,7 +20,6 @@ from executorch.backends.mlx.custom_kernel_ops import (
     packed_int4_linear_shaders as shaders,
 )
 from executorch.backends.mlx.custom_kernel_ops.packed_int4_linear import (
-    _normal_fp16_shift,
     packed_8da4w_linear,
     packed_int4_linear,
 )
@@ -302,8 +301,8 @@ class PrefillMatrixTest(OpTestCase):
             self.name += "_no_nax"
         prefill = self.rows >= 16 and channels % 64 == 0
         self.expected_node_counts = {
-            "MetalKernelNode": 3 if prefill else 2,
-            "ScaledInt4MatmulNode": int(prefill),
+            "MetalKernelNode": 4 if prefill else 2,
+            "PackedInt4QmmNode": int(prefill),
             "IfNode": int(prefill),
         }
 
@@ -336,6 +335,7 @@ class PrefillMatrixTest(OpTestCase):
             cls(15),
             cls(16),
             cls(33),
+            *(cls(m) for m in (127, 128, 129)),
             cls(32, 9),
             cls(1, 128, 64),  # Long-K scalar dot with prepacked weights.
             cls(8, 128, 64),  # Long-K wide dot with 32 reduction lanes.
@@ -351,11 +351,11 @@ class PrefillMatrixTest(OpTestCase):
             DynamicPrefillMatrixTest(16, force_fallback=True),
             cls(
                 65, 4160, 1, force_fallback=True
-            ),  # Multiple panels and a 64-channel tail.
-            ScaledDispatchTest(),
-            ScaledWeightRangeTest(),
-            ScaledWeightRangeTest(large_weights=True),
-            UnrepresentableWeightRangeTest(),
+            ),  # Wide projection with a partial row tile.
+            QmmDispatchTest(),
+            WeightRangeTest(),
+            WeightRangeTest(large_weights=True),
+            WideWeightRangeTest(),
             *(DynamicPrefillMatrixTest(m) for m in (0, 1, 3, 4, 15, 16, 33, 65)),
         ]
 
@@ -382,6 +382,12 @@ class PrefillMatrixTest(OpTestCase):
         codes[1, 0] = 1
         scale[1].fill_(1)
         offset[1].zero_()
+        # With x[0, 0] = 1 the result is 3.015625. Rounding the scale to BF16
+        # before multiplying by the code would yield exactly 3.
+        codes[2].zero_()
+        codes[2, 0] = 3
+        scale[2].fill_(1.00390625)
+        offset[2].zero_()
         self.weight = Int4WeightInt8ActTensor(codes, scale, offset, 256)
         return ConstantPackedLinear(codes, scale, offset)
 
@@ -424,11 +430,16 @@ class PrefillMatrixTest(OpTestCase):
             else (self.rtol, self.atol)
         )
         passed, message = compare_outputs(expected, actual, rtol=rtol, atol=atol)
-        if passed and self.rows > 3:
-            witness = expected[0].reshape(-1, self.channels)[3, 1].item()
-            observed = actual[0].reshape(-1, self.channels)[3, 1].item()
-            if observed != witness:
-                return False, f"Token gain witness: expected {witness}, got {observed}"
+        if passed:
+            for row, col in ((0, 2), (3, 1)):
+                if row < self.rows:
+                    witness = expected[0].reshape(-1, self.channels)[row, col].item()
+                    observed = actual[0].reshape(-1, self.channels)[row, col].item()
+                    if observed != witness:
+                        return (
+                            False,
+                            f"Expected {witness} at [{row}, {col}], got {observed}",
+                        )
         return passed, message
 
     def compute_expected_outputs(self, model, test_inputs):
@@ -441,6 +452,7 @@ class PrefillMatrixTest(OpTestCase):
         x = x.reshape(self.rows, self.k)
         if self.rows:
             assert eager.reshape(self.rows, self.channels)[0, 0] == 2**-11
+            assert eager.reshape(self.rows, self.channels)[0, 2] == 3.015625
         if self.rows > 3:
             assert eager.reshape(self.rows, self.channels)[3, 1] == 0.1591796875
         if self.rows < 16 or self.channels % 64:
@@ -471,25 +483,23 @@ class PrefillMatrixTest(OpTestCase):
         return eager
 
 
-class ScaledDispatchTest(PrefillMatrixTest):
-    """Make the scaled GEMM observable even when the BF16 fallback agrees exactly."""
+class QmmDispatchTest(PrefillMatrixTest):
+    """Make the BF16 QMM observable even when the BF16 fallback agrees exactly."""
 
     def __init__(self):
         super().__init__(16, 64, 1, force_fallback=True)
-        self.name += "_scaled_dispatch"
+        self.name += "_qmm_dispatch"
         self.expected_node_counts = None  # Verify the dispatch through its output.
 
     def generate_test_files(self, verbose=False):
-        # Both exact paths return 256 for this input. Tag the scaled path in
+        # Both exact paths return 256 for this input. Tag the QMM input in
         # the exported shader. Devices without MPP tag their scalar fallback.
         marker = """
             uint n = thread_index_in_threadgroup;
             if (n < N) for (uint m = 0; m < x_shape[0]; ++m)
                 out[m*N+n] = bfloat(512.f);
         """
-        quantize = shaders.QUANTIZE_PER_TOKEN_INT8.replace(
-            "ldexp(power, -SHIFT)", "ldexp(power, 1 - SHIFT)"
-        )
+        qdq = shaders.ACTIVATION_QDQ.replace(" * s);", " * (2 * s));")
         source = shaders.PREFILL_MATRIX.replace(
             shaders.TILED,
             "\n#ifndef PACKED_INT4_MPP\n"
@@ -500,7 +510,7 @@ class ScaledDispatchTest(PrefillMatrixTest):
         )
         with (
             patch.object(shaders, "PREFILL_MATRIX", source),
-            patch.object(shaders, "QUANTIZE_PER_TOKEN_INT8", quantize),
+            patch.object(shaders, "ACTIVATION_QDQ", qdq),
         ):
             return super().generate_test_files(verbose=verbose)
 
@@ -521,8 +531,8 @@ class ScaledDispatchTest(PrefillMatrixTest):
     compare_with_actual = OpTestCase.compare_with_actual
 
 
-class ScaledWeightRangeTest(PrefillMatrixTest):
-    """Shift tiny or large BF16 weights into the normal FP16 range."""
+class WeightRangeTest(PrefillMatrixTest):
+    """Reconstruct tiny and large group weights directly into BF16."""
 
     def __init__(self, *, large_weights=False):
         super().__init__(65, force_fallback=True)
@@ -531,8 +541,8 @@ class ScaledWeightRangeTest(PrefillMatrixTest):
 
     def create_model(self):
         model = super().create_model()
-        model.scale[2:].fill_(2**14 if self.large_weights else 2**-24)
-        model.offset[2:].fill_(0.5)
+        model.scale[3:].fill_(2**14 if self.large_weights else 2**-24)
+        model.offset[3:].fill_(0.5)
         return model
 
     def compare_with_actual(self, actual_output_path, use_dtype_tolerances=False):
@@ -555,18 +565,17 @@ class ScaledWeightRangeTest(PrefillMatrixTest):
         return (x,)
 
 
-class UnrepresentableWeightRangeTest(PrefillMatrixTest):
-    """A wide exponent range keeps the packed BF16 dot."""
+class WideWeightRangeTest(PrefillMatrixTest):
+    """Exercise one projection spanning a wide range of BF16 exponents."""
 
     def __init__(self):
         super().__init__(65, force_fallback=True)
         self.name += "_wide_weight_range"
-        self.expected_node_counts = {"MetalKernelNode": 2}
 
     def create_model(self):
         model = super().create_model()
-        model.scale[2].fill_(2**-24)
-        model.offset[2].fill_(2**-12)
+        model.scale[4].fill_(2**-24)
+        model.offset[4].fill_(2**-12)
         model.scale[3].fill_(2**14)
         return model
 
@@ -602,7 +611,7 @@ class NonfinitePrefillTest(PrefillMatrixTest):
 class DynamicPrefillMatrixTest(PrefillMatrixTest):
     def __init__(self, rows, *, force_fallback=False):
         super().__init__(rows, force_fallback=force_fallback)
-        self.expected_node_counts = {"MetalKernelNode": 6, "ScaledInt4MatmulNode": 1}
+        self.expected_node_counts = {"MetalKernelNode": 7, "PackedInt4QmmNode": 1}
         self.name += "_dynamic"
 
     def get_dynamic_shapes(self):
@@ -676,27 +685,6 @@ def test_weight_dimensions_for_delegation(op, dynamic_weights):
         )
     )
     assert builder.node_info[node].supported == (not dynamic_weights)
-
-
-@pytest.mark.parametrize(
-    "scales, offsets, exponent",
-    [
-        ([0, 0], [0, 2], 0),
-        ([0, 2**-24, 4], [-0.5, -2, 0], 10),  # Exactly one exponent fits.
-        ([2**-24, 8], [-2, 0], None),
-        ([2**14], [0.5], -2),
-    ],
-)
-def test_scaled_weight_exponent(scales, offsets, exponent):
-    scale = torch.tensor(scales, dtype=torch.float16)
-    offset = torch.tensor(offsets, dtype=torch.float16)
-    assert _normal_fp16_shift(scale, offset) == exponent
-
-
-def test_scaled_weight_exponent_for_large_projection():
-    # Gate/up-sized weights fit in a panel regardless of total projection size.
-    scale = torch.ones(41600, 26, dtype=torch.float16)
-    assert _normal_fp16_shift(scale, torch.zeros_like(scale)) == 0
 
 
 if __name__ == "__main__":
