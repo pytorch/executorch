@@ -16,7 +16,7 @@ CPU export is not supported. For general environment setup, follow the
 [ExecuTorch README](../../../README.md) and
 [build-from-source guide](../../../docs/source/using-executorch-building-from-source.md).
 
-DFlash2 requires [MLX off-graph batching](#off-graph-kv-cache-and-batching).
+DFlash2 requires [off-graph batching](#off-graph-kv-cache-and-batching) on both MLX and CUDA.
 
 ## Model assets
 
@@ -256,7 +256,7 @@ python -m executorch.examples.models.muse_glimmer.export.export_dflash \
   --output-dir /path/to/exports/mg-offgraph-dflash
 ```
 
-For CUDA target and original DFlash exports, use `--backend cuda` and
+For CUDA off-graph exports, use `--backend cuda` and
 `--activation-dtype bfloat16` instead.
 
 To enable image input, add `--mmproj "$MMPROJ"` to either export command above.
@@ -318,13 +318,13 @@ runtime server option controlling the number of proposals per verification step
 N must be smaller than the exported drafter block size (D). Omitting the option,
 or setting it to zero, uses N = D - 1.
 
-CUDA DFlash and MLX DFlash2 evaluate the full exported block regardless of N:
-a D = 16 artifact still processes 16 draft positions when N = 3. The block size
-comes from the drafter checkpoint configuration; changing it requires a new
-export.
+CUDA DFlash and both DFlash2 backends run draft attention over the trained block.
+For example, a D = 16 artifact processes 16 positions when N = 3. DFlash2
+projects and scores only the first N proposals. Changing D requires a new export.
 
-MLX draft proposals are greedy. Per-request temperature, top-p, and top-k apply
-only to target sampling.
+The CUDA batching verifier accepts 2 to D - 1 proposals. Draft proposals are
+greedy on both batching backends. Per-request temperature, top-p, and top-k
+apply to target sampling.
 
 Choose concurrency and prefix-cache limits to fit available memory. Prefix
 snapshots are disabled by default; omit `--prefix-cache-entries` to disable them.

@@ -196,7 +196,9 @@ class VkGraphBuilder:
         return constant_id
 
     def create_node_value(self, node: Node) -> int:
-        if node.name in self.buffer_mutation_inputs:
+        # In-place mutations (e.g. llama.update_cache) leave the buffer
+        # placeholder itself as the mutation output; it needs its own value.
+        if node.op != "placeholder" and node.name in self.buffer_mutation_inputs:
             input_node = self.buffer_mutation_inputs[node.name]
             if input_node not in self.node_to_value_ids:
                 raise AssertionError(

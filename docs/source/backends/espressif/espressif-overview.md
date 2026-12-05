@@ -28,7 +28,7 @@ This backend is a prototype under active development. Its APIs, the delegate pay
 - **ESP32-S3.** This is the primary target, with ESP-NN's SIMD kernels. The backend has been verified on an ESP32-S3 with 16 MB flash and 8 MB octal PSRAM (ESP32-S3-DevKitC-1 N16R8). CI runs on an emulated ESP32-S3 with both ESP-NN's SIMD kernels and its portable C kernels.
 - **Other ESP32 chips.** These use ESP-NN's portable C kernels, which are roughly an order of magnitude slower than the S3's SIMD kernels.
 - **Memory.** PSRAM is recommended for image models, whose activations rarely fit in internal RAM. Without PSRAM, a model's activations must fit in about 280 KB of internal RAM on the original ESP32.
-- **Software.** ESP-IDF 6.0 or newer, and the `espressif/esp-nn` component, version 1.4.0 or newer. The component manager fetches ESP-NN from the Espressif component registry. The experimental operator library (`-DET_ESPRESSIF_OPS=ON`) pins `espressif/esp-nn` to exactly 1.4.1, so a project that requires another ESP-NN version gets a component manager conflict.
+- **Software.** ESP-IDF 6.0 or newer, and the `espressif/esp-nn` component. ESP-IDF resolves ESP-NN from the component registry using the dependency range in `idf_component.yml`. Projects can also provide their own ESP-NN checkout through ESP-IDF's component overrides.
 
 ## Development Requirements
 
@@ -151,7 +151,7 @@ The ESP-NN delegate is linked when the kernel bundle records `EspNNBackend`, whi
 
 #### Cross-compile the ExecuTorch runtime
 
-Build the runtime with the `esp-baremetal` CMake preset and the ESP-IDF toolchain file. Select the CPU operators the program needs, and enable the quantized kernels, which provide the quantize and dequantize operators at the delegate boundaries:
+Build the runtime with the `esp-baremetal` CMake preset and the ESP-IDF toolchain file. For the delegate flow, select the CPU operators the program needs, and enable the quantized kernels, which provide the quantize and dequantize operators at the delegate boundaries:
 
 ```bash
 cmake --preset esp-baremetal -G Ninja -B cmake-out-esp \
@@ -175,13 +175,28 @@ cmake --build cmake-out-esp --target install
   )))
   ```
 
-  The example runner links `executorch_selected_kernels`, which exists only when a selection is given. A fully delegated program therefore still needs at least one selected operator, such as `aten::add.out`.
-- **`MAX_KERNEL_NUM`.** With a selection, the build sizes the kernel registry from the selected operators only. `quantized_ops_lib` registers more kernels than that, so set the registry size explicitly.
+  The delegate runner links `executorch_selected_kernels`, which exists only when a selection is given. A fully delegated program therefore still needs at least one selected operator, such as `aten::add.out`.
+- **`MAX_KERNEL_NUM`.** With a selection, the build sizes the kernel registry from the selected operators only. The delegate runner links `quantized_ops_lib`, which registers more kernels than that, so set the registry size explicitly.
 - **pthreadpool and cpuinfo.** pthreadpool needs POSIX calls that ESP-IDF doesn't provide. With both off, the quantized kernels run single-threaded.
+
+Operator-library builds do not require an operator list:
+
+```bash
+cmake --preset esp-baremetal -G Ninja -B cmake-out-esp-ops \
+    -DCMAKE_TOOLCHAIN_FILE="${IDF_PATH}/tools/cmake/toolchain-esp32s3.cmake" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DEXECUTORCH_BUILD_DEVTOOLS=ON \
+    -DEXECUTORCH_BUILD_KERNELS_QUANTIZED=ON \
+    -DMAX_KERNEL_NUM=256 \
+    -DEXECUTORCH_BUILD_PTHREADPOOL=OFF -DEXECUTORCH_BUILD_CPUINFO=OFF
+cmake --build cmake-out-esp-ops --target install
+```
+
+To size the registry for specific models, replace `-DMAX_KERNEL_NUM=256` with `-DEXECUTORCH_SELECT_OPS_MODEL="$PWD/model_esp_ops.pte"` and use the same selection when building the firmware. Multiple PTE paths can be separated by semicolons inside the quoted value. The runtime's selection must cover all operators registered by the firmware.
 
 #### Run a program with the example runner
 
-The ESP-IDF runner in [`examples/espressif/project`](https://github.com/pytorch/executorch/tree/main/examples/espressif/project) includes the ESP-NN delegate when built with `-DET_ESPNN_BACKEND=ON`, and the operator library with `-DET_ESPRESSIF_OPS=ON`:
+The ESP-IDF runner in [`examples/espressif/project`](https://github.com/pytorch/executorch/tree/main/examples/espressif/project) includes the ESP-NN delegate when built with `-DET_ESPNN_BACKEND=ON`:
 
 ```bash
 idf.py -C examples/espressif/project -B build-espnn \
@@ -191,6 +206,19 @@ idf.py -C examples/espressif/project -B build-espnn \
     -DET_PTE_FILE_PATH=$PWD/mobilenet_v2_espnn.pte \
     build flash monitor
 ```
+
+For an operator-library program:
+
+```bash
+idf.py -C examples/espressif/project -B build-esp-ops \
+    -DIDF_TARGET=esp32s3 \
+    -DET_ESPRESSIF_OPS=ON -DET_ESPNN_BACKEND=OFF \
+    -DET_BUILD_DIR_PATH=$PWD/cmake-out-esp-ops \
+    -DET_PTE_FILE_PATH=$PWD/model_esp_ops.pte \
+    build flash monitor
+```
+
+The component registers all Espressif kernels and a default portable/Q/DQ subset for boundaries and fallback, listed in [`backends/espressif/CMakeLists.txt`](https://github.com/pytorch/executorch/blob/main/backends/espressif/CMakeLists.txt). Add `-DEXECUTORCH_SELECT_OPS_MODEL="$PWD/model_esp_ops.pte"` to replace the default selection with the program's operators, including portable operators outside the default set. Firmware selection works with either the reusable runtime above or one sized for the same selection. This flow does not link the separate `executorch_selected_kernels` or `quantized_ops_lib` registration libraries.
 
 For a BundleIO program (`.bpte`), add `-DET_BUNDLE_IO=ON` with tolerances such as `-DET_ATOL=1e-5 -DET_RTOL=1e-5`. The runner then compares the outputs with the bundled reference outputs and logs `Test_result: PASS` or `FAIL`.
 

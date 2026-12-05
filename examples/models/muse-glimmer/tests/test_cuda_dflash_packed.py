@@ -13,6 +13,7 @@ import tempfile
 import unittest
 import unittest.mock
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -25,6 +26,7 @@ from executorch.examples.models.muse_glimmer.export.export_solo import step_forw
 from executorch.examples.models.muse_glimmer.model.dflash_model import (
     DFlashConfig,
     DFlashDraftModel,
+    DFlashPackedExportModel,
     MuseGlimmerWithDFlash,
 )
 from executorch.examples.models.muse_glimmer.model.model import MuseGlimmerModel
@@ -38,9 +40,16 @@ from executorch.extension.llm.cache.reference_cache import AttendSpec, MaskKind
 from executorch.extension.llm.cache.update_and_attend import REGISTRY
 
 
-def models(block=4, head_dim=8):
+def models(block=4, head_dim=8, vocab_size=256, **draft_options):
     torch.manual_seed(123)
-    tc = replace(TINY_CONFIG, dim=32, n_layers=2, head_dim=head_dim, max_seq_len=128)
+    tc = replace(
+        TINY_CONFIG,
+        dim=32,
+        n_layers=2,
+        head_dim=head_dim,
+        max_seq_len=128,
+        vocab_size=vocab_size,
+    )
     target = MuseGlimmerModel(tc).to(torch.bfloat16).eval()
     target.activation_dtype = torch.bfloat16
     dc = DFlashConfig(
@@ -55,6 +64,7 @@ def models(block=4, head_dim=8):
         block_size=block,
         mask_token_id=255,
         max_seq_len=128,
+        **draft_options,
     )
     draft = DFlashDraftModel(dc, max_context_length=64).to(torch.bfloat16).eval()
     return target, draft
@@ -90,12 +100,27 @@ class PackedOracleCache:
         return specs
 
 
+def packed_draft_positions(starts, contexts, block):
+    """Build absolute positions and the owner-by-owner order of the packed K/V."""
+    ctx_positions, block_positions, order = [], [], []
+    ctx_offset, block_offset = 0, sum(contexts)
+    for start, count in zip(starts, contexts):
+        end = start + count
+        ctx_positions.extend(range(start, end))
+        block_positions.extend(range(end, end + block))
+        order.extend(range(ctx_offset, ctx_offset + count))
+        order.extend(range(block_offset, block_offset + block))
+        ctx_offset += count
+        block_offset += block
+    return torch.tensor(ctx_positions + block_positions), torch.tensor(order)
+
+
 class PackedDraftMathTest(unittest.TestCase):
     def test_gguf_context_capacity_survives_sequence_export(self):
         from executorch.examples.models.muse_glimmer.loaders.dflash_loader import (
             load_dflash_gguf,
         )
-        from executorch.examples.models.muse_glimmer.tests.test_dflash2 import (
+        from executorch.examples.models.muse_glimmer.tests.generate_dflash_gguf_fixture import (
             write_original_dflash_gguf,
         )
 
@@ -134,18 +159,10 @@ class PackedDraftMathTest(unittest.TestCase):
             cache.contexts = contexts
             tokens = torch.randint(0, 32, (2, 4))
             hidden = torch.randn(1, sum(contexts), 64, dtype=torch.bfloat16)
-            ctx_pos, block_pos, order = [], [], []
+            pos, order = packed_draft_positions(starts, contexts, 4)
             offset = 0
             expected = []
             for owner, count in enumerate(contexts):
-                ctx_pos.extend(range(starts[owner], starts[owner] + count))
-                block_pos.extend(
-                    range(starts[owner] + count, starts[owner] + count + 4)
-                )
-                order.extend(range(offset, offset + count))
-                order.extend(
-                    range(sum(contexts) + owner * 4, sum(contexts) + (owner + 1) * 4)
-                )
                 with torch.no_grad():
                     emb = target.embed_tokens(tokens[owner : owner + 1]).to(
                         torch.bfloat16
@@ -158,17 +175,126 @@ class PackedDraftMathTest(unittest.TestCase):
                     expected.append(target.lm_head(h).float())
                 offset += count
                 starts[owner] += count
-            pos = torch.tensor(ctx_pos + block_pos)
             with torch.no_grad(), REGISTRY.active(key):
-                actual = combined.draft_forward_packed(
-                    tokens, hidden, pos, torch.tensor(order)
-                )
+                actual = combined.draft_forward_packed(tokens, hidden, pos, order)
             torch.testing.assert_close(
                 actual, torch.cat(expected, dim=1), atol=0.025, rtol=0.025
             )
             self.assertEqual(cache.calls[-1][0], sum(contexts) + 8)
             torch.testing.assert_close(cache.calls[-1][1][:, 0], pos[order])
             self.assertEqual(tuple(actual.shape), (1, 8, target.config.vocab_size))
+
+    def test_dflash2_cached_rounds_match_independent_owners(self):
+        """Compare candidate IDs and every conditional score as each owner's history grows."""
+        target, original = models()
+        config = replace(
+            original.config,
+            conv_kernel_size=2,
+            conv_group_size=8,
+            selector_rank=8,
+            selector_top_k=4,
+            output_multiplier=0.5,
+            final_logit_softcapping=3.0,
+        )
+        target = target.float()
+        target.activation_dtype = torch.float32
+        draft = DFlashDraftModel(config, max_context_length=64).eval()
+        references = [
+            MuseGlimmerWithDFlash(target, copy.deepcopy(draft), target.config, config)
+            for _ in range(2)
+        ]
+        enable_dflash_offgraph_kv_cache(draft, 32)
+        packed = MuseGlimmerWithDFlash(target, draft, target.config, config)
+        key = "packed-dflash2-parity"
+        cache = PackedOracleCache([3, 1], config.block_size)
+        REGISTRY.install(key, cache)
+        self.addCleanup(REGISTRY.uninstall, key)
+        tokens = torch.tensor([[11, 0, 0, 0], [22, 0, 0, 0]])
+        selector = torch.tensor([1, 2])
+        starts = [0, 0]
+        for contexts in ([3, 1], [0, 0], [1, 2]):
+            with self.subTest(contexts=contexts), torch.no_grad(), REGISTRY.active(key):
+                cache.contexts = contexts
+                pos, order = packed_draft_positions(starts, contexts, config.block_size)
+                hidden = torch.randn(
+                    1, sum(contexts), config.n_target_layers * config.dim
+                )
+                ids, scores = packed.draft_forward_packed(
+                    tokens, hidden, pos, order, selector
+                )
+                for owner, ctx in enumerate(hidden.split(contexts, dim=1)):
+                    expected_ids, expected_scores = references[owner].draft_forward(
+                        tokens[owner : owner + 1],
+                        ctx,
+                        torch.tensor([starts[owner]]),
+                        proposal_rows=selector,
+                    )
+                    torch.testing.assert_close(ids[owner : owner + 1], expected_ids)
+                    torch.testing.assert_close(
+                        scores[owner : owner + 1], expected_scores, atol=2e-5, rtol=2e-5
+                    )
+                    starts[owner] += contexts[owner]
+
+    def test_dflash2_tiled_topk(self):
+        """Compare exact winners across tile boundaries and the full-sort fallback."""
+        from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
+            dflash2_top_candidates,
+        )
+
+        for vocab, k in ((64, 16), (4099, 16), (202048, 16), (202048, 128)):
+            # Unique scores identify the exact tokens, including a winner in the tail.
+            logits = torch.randperm(vocab).float()[None, None]
+            logits[..., -1] = vocab
+            values, ids = dflash2_top_candidates(logits, k)
+            order = values.argsort(dim=-1, descending=True)
+            expected = torch.topk(logits, k)
+            torch.testing.assert_close(values.gather(-1, order), expected.values)
+            torch.testing.assert_close(ids.gather(-1, order), expected.indices)
+        logits = torch.full((2, 4099), -float("inf"))
+        _, ids = dflash2_top_candidates(logits, 16)
+        for row in ids:
+            self.assertEqual(row.unique().numel(), 16)
+            self.assertTrue(((0 <= row) & (row < 4099)).all())
+
+    def test_dflash2_export_contract(self):
+        """Exercise dynamic owner and prefix sizes with the exported draft."""
+        target, original = models()
+        config = replace(
+            original.config,
+            conv_kernel_size=2,
+            conv_group_size=8,
+            selector_rank=8,
+            selector_top_k=4,
+        )
+        draft = (
+            DFlashDraftModel(config, max_context_length=64).to(torch.bfloat16).eval()
+        )
+        programs, _, metadata = prepare_cuda_packed_draft(
+            target,
+            target.config,
+            draft,
+            max_step_tokens=16,
+            max_cells=64,
+            max_owners=2,
+        )
+        self.assertEqual(metadata["get_dflash_selector_top_k"], 4)
+        call = programs["draft_forward"].module()
+        key = "packed-dflash2-contract"
+        for owners, steps in ((1, 1), (2, 2), (1, 3)):
+            REGISTRY.install(key, PackedOracleCache([0] * owners, 4))
+            try:
+                with torch.no_grad(), REGISTRY.active(key):
+                    ids, scores = call(
+                        torch.zeros(owners, 4, dtype=torch.long),
+                        torch.empty(1, 0, 64, dtype=torch.bfloat16),
+                        torch.arange(4).repeat(owners),
+                        torch.arange(4 * owners),
+                        torch.arange(steps),
+                    )
+                self.assertEqual(ids.shape, (owners, steps, 4))
+                self.assertEqual(scores.shape, (owners, steps, 4, 4))
+            finally:
+                REGISTRY.uninstall(key)
 
     def test_taps_keep_every_row_and_selected_logits_match(self):
         target, _ = models()
@@ -219,7 +345,8 @@ class PackedDraftMathTest(unittest.TestCase):
             self.assertFalse(hasattr(target, "_dflash_target_layer_ids"))
             self.assertTrue(hasattr(draft.layers[0].self_attn, "kv_cache"))
 
-    def test_dflash2_rejects_before_cuda_transform(self):
+    def test_dflash2_rejects_legacy_in_graph_transform(self):
+        """Keep in-graph CUDA exports from dropping DFlash2 layers."""
         _, original = models(block=4)
         config = replace(
             original.config,
@@ -228,19 +355,13 @@ class PackedDraftMathTest(unittest.TestCase):
             selector_rank=4,
             selector_top_k=3,
         )
-        for transform in (
-            dflash_cuda_source_transformations,
-            lambda model: enable_dflash_offgraph_kv_cache(model, 32),
-        ):
-            draft = DFlashDraftModel(config).eval()
-            layer_forward = draft.layers[0].forward.__func__
-            attention = draft.layers[0].self_attn
-            with self.subTest(transform=transform), self.assertRaisesRegex(
-                ValueError, "CUDA DFlash2 export is unsupported"
-            ):
-                transform(draft)
-            self.assertIs(draft.layers[0].forward.__func__, layer_forward)
-            self.assertIs(draft.layers[0].self_attn, attention)
+        draft = DFlashDraftModel(config).eval()
+        layer_forward = draft.layers[0].forward.__func__
+        attention = draft.layers[0].self_attn
+        with self.assertRaisesRegex(ValueError, "DFlash2 requires off-graph KV cache"):
+            dflash_cuda_source_transformations(draft)
+        self.assertIs(draft.layers[0].forward.__func__, layer_forward)
+        self.assertIs(draft.layers[0].self_attn, attention)
 
     def test_single_owner_export_and_malformed_width(self):
         target, draft = models(block=16)
@@ -320,7 +441,79 @@ class PackedDraftMathTest(unittest.TestCase):
 
 class PackedDraftCudaTest(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_dflash2_gpu_sampler_walks_the_chosen_predecessor(self):
+        """Check chained argmax, ties and invalid scores against a scalar walk."""
+        from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
+            dflash2_sample_argmax,
+        )
+
+        for owners, steps, k in ((1, 1, 3), (2, 7, 16), (4, 15, 16)):
+            generator = torch.Generator().manual_seed(123)
+            ids = torch.randint(200048, (owners, steps, k), generator=generator)
+            scores = torch.randn(owners, steps, k, k, generator=generator)
+            scores[:, 0, 0] = 0  # Ties choose the first candidate.
+            expected = torch.empty(owners, steps, dtype=torch.long)
+            for owner in range(owners):
+                previous = 0
+                for step in range(steps):
+                    previous = scores[owner, step, previous].argmax().item()
+                    expected[owner, step] = ids[owner, step, previous]
+            actual = dflash2_sample_argmax(ids.cuda(), scores.cuda())
+            torch.testing.assert_close(actual.cpu(), expected)
+        scores[0, 0, 0, 0] = float("nan")
+        self.assertEqual(
+            dflash2_sample_argmax(ids.cuda(), scores.cuda())[0, 0].item(), -1
+        )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_exported_lowered_model_numerics_all_owner_counts(self):
+        target, draft = models(block=16, head_dim=16)
+        for owners, _, actual, expected in self._lowered_draft_outputs(target, draft):
+            torch.testing.assert_close(actual, expected, atol=0.035, rtol=0.035)
+            self.assertEqual(actual.shape, (1, owners * 16, 256))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_lowered_dflash2_candidate_ids_and_conditional_scores(self):
+        """Compare the tiled top-k and every predecessor row to eager on CUDA."""
+        from executorch.backends.cuda.triton.kernels.topk import MAX_TOPK_WIDTH
+
+        vocab = 2 * MAX_TOPK_WIDTH + 3
+        target, draft = models(
+            block=16,
+            head_dim=16,
+            vocab_size=vocab,
+            conv_kernel_size=2,
+            conv_group_size=8,
+            selector_rank=8,
+            selector_top_k=4,
+        )
+        # Separate the unary winners at BF16 precision. Either sign of h[..., 0]
+        # puts winners in both full tiles and the short tail.
+        with torch.no_grad():
+            target.embed_tokens.weight[::2, 0] = 4
+            target.embed_tokens.weight[1::2, 0] = -4
+            target.lm_head.weight.zero_()
+            weights = torch.tensor([1, 2, 4, 8], dtype=torch.bfloat16)
+            target.lm_head.weight[[1, 2, MAX_TOPK_WIDTH + 3, vocab - 1], 0] = weights
+            target.lm_head.weight[[5, 6, MAX_TOPK_WIDTH + 7, vocab - 2], 0] = -weights
+        for owners, steps, actual, expected in self._lowered_draft_outputs(
+            target, draft
+        ):
+            ids, scores = actual
+            self.assertEqual(ids.shape, (owners, steps, 4))
+            self.assertEqual(scores.shape, (owners, steps, 4, 4))
+            torch.testing.assert_close(ids, expected[0], rtol=0, atol=0)
+            # Both terms of a conditional score originate in BF16 and can cancel.
+            # One BF16 ULP at 16 covers that cancellation near zero.
+            torch.testing.assert_close(scores, expected[1], rtol=0.025, atol=0.125)
+            self.assertTrue((ids >= 2 * MAX_TOPK_WIDTH).any(dim=-1).all())
+            self.assertTrue(
+                ((ids >= MAX_TOPK_WIDTH) & (ids < 2 * MAX_TOPK_WIDTH)).any(dim=-1).all()
+            )
+            if steps > 1:
+                self.assertFalse(torch.allclose(scores[:, 1:, 0], scores[:, 1:, 1]))
+
+    def _lowered_draft_outputs(self, target, draft):
         from executorch.backends.cuda.passes.lower_offgraph_kv import (
             CheckOffGraphKVStepWidthPass,
             LowerOffGraphKVPass,
@@ -329,9 +522,11 @@ class PackedDraftCudaTest(unittest.TestCase):
             OFFGRAPH_KV_READ_LEN_FQN,
             parse_offgraph_kv_manifest,
         )
+        from executorch.backends.cuda.triton.replacement_pass import (
+            ReplaceEdgeOpWithTritonOpPass,
+        )
         from executorch.exir import EdgeCompileConfig, to_edge
 
-        target, draft = models(block=16, head_dim=16)
         programs, manifest, _ = prepare_cuda_packed_draft(
             target,
             target.config,
@@ -350,6 +545,14 @@ class PackedDraftCudaTest(unittest.TestCase):
         )
         from executorch.backends.cuda.cuda_backend import _move_graph_nodes_to_device
 
+        if draft.candidate_selector is not None:
+            ReplaceEdgeOpWithTritonOpPass()(lowered.graph_module)
+            self.assertTrue(
+                any(
+                    node.target is torch.ops.triton.topk
+                    for node in lowered.graph_module.graph.nodes
+                )
+            )
         # Lowering deliberately frees runtime-owned cache storage for compilation.
         # The numerical harness supplies actual storage before the device move.
         for name, value in list(lowered.constants.items()):
@@ -361,19 +564,19 @@ class PackedDraftCudaTest(unittest.TestCase):
         # The lowered graph is intentionally mutable, so use CUDA's rewrite
         # rather than the upstream functional-ATen export verifier.
         _move_graph_nodes_to_device(lowered.graph_module, torch.device("cuda"))
-        oracle = MuseGlimmerWithDFlash(
-            target, draft, target.config, draft.config
+        oracle = DFlashPackedExportModel(
+            target, draft, top_candidates=partial(torch.topk, sorted=False)
         ).cuda()
         key = "tiny-lowered-model"
-        for counts in (
-            [0],
-            [3, 1],
-            [0, 2, 4],
-            [0, 0, 0, 0],
-            [1, 0, 3, 2],
-            [4, 4, 4, 4],
+        for counts, steps in (
+            ([0], 1),
+            ([3, 1], 3),
+            ([0, 2, 4], 7),
+            ([0, 0, 0, 0], 15),
+            ([1, 0, 3, 2], 3),
+            ([4, 4, 4, 4], 15),
         ):
-            context, queries = sum(counts), 16 * len(counts)
+            context = sum(counts)
             order, ctx_pos, block_pos = [], [], []
             offset = 0
             mask = torch.zeros(1, 1, 80, 128, dtype=torch.bool, device="cuda")
@@ -394,6 +597,8 @@ class PackedDraftCudaTest(unittest.TestCase):
                 torch.tensor(ctx_pos + block_pos, device="cuda"),
                 torch.tensor(order, device="cuda"),
             )
+            if draft.candidate_selector is not None:
+                args += (torch.arange(steps, device="cuda"),)
             lowered.constants[OFFGRAPH_KV_CELLS_FQN] = torch.arange(80, device="cuda")
             lowered.constants[OFFGRAPH_KV_READ_LEN_FQN] = torch.tensor(
                 [grouped], device="cuda"
@@ -410,12 +615,11 @@ class PackedDraftCudaTest(unittest.TestCase):
             REGISTRY.install(key, PackedOracleCache(counts, 16))
             try:
                 with torch.no_grad(), REGISTRY.active(key):
-                    expected = oracle.draft_forward_packed(*args)
+                    expected = oracle(*args)
                     actual = module(*args)
-                torch.testing.assert_close(actual, expected, atol=0.035, rtol=0.035)
-                self.assertEqual(tuple(actual.shape), (1, queries, 256))
             finally:
                 REGISTRY.uninstall(key)
+            yield len(counts), steps, actual, expected
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_cell_step_writes_k_width_and_reads_only_block_queries(self):
@@ -462,13 +666,16 @@ class PackedDraftCudaTest(unittest.TestCase):
         read_resource = importlib.resources.read_binary
 
         def owned_schema(package, name):
-            # Source-only launchers omit the wheel's copied schema resources.
-            if package == "executorch.exir._serialize" and name in (
-                "program.fbs",
-                "scalar_type.fbs",
-            ):
-                return (source / "schema" / name).read_bytes()
-            return read_resource(package, name)
+            try:
+                return read_resource(package, name)
+            except FileNotFoundError:
+                # Source-only launchers omit the wheel's copied schema resources.
+                if package == "executorch.exir._serialize" and name in (
+                    "program.fbs",
+                    "scalar_type.fbs",
+                ):
+                    return (source / "schema" / name).read_bytes()
+                raise
 
         with (
             tempfile.TemporaryDirectory() as out,
