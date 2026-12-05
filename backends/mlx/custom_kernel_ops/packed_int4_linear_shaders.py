@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Metal kernels for BF16 activations and unsigned groupwise INT4 weights."""
+"""Metal kernels for BF16 linear and INT8 × INT4 affine GEMM with packed weights."""
 
 HEADER = """
 #include <metal_stdlib>
@@ -12,24 +12,54 @@ using namespace metal;
 
 // Even columns occupy the low nibble. The BF16 cast belongs before the dot.
 inline bfloat4 packed_int4_unpack(ushort p, float scale, float offset) {
+#if defined(PREPACKED_INT4)
+    p ^= 0x8888;
+#endif
     float4 q(p & 15, (p >> 4) & 15, (p >> 8) & 15, p >> 12);
     return bfloat4((q + offset) * scale);
 }
 
+template <int K, int GS, int N>
+inline size_t scale_index(uint n, uint k) {
+#if defined(PREPACKED_INT4)
+    return size_t(k / GS) * N + n;
+#else
+    return size_t(n) * (K / GS) + k / GS;
+#endif
+}
+
+inline bfloat4 activation4(device const bfloat* p, float) {
+    return *((device const bfloat4*)p);
+}
+
+inline bfloat4 activation4(device const int8_t* p, float scale) {
+    return bfloat4(float4(*((device const char4*)p)) * scale);
+}
+
+// The shared BF16 dot reads either post-QDQ BF16 or an INT8 row and its
+// original token scale. Both forms present the same BF16 operands.
+template <int K, typename T>
+struct ActivationRows {
+    device const T* data;
+    device const float* token_scales;
+    inline bfloat4 load(uint m, uint k) const {
+        return activation4(data + size_t(m)*K + k, token_scales ? token_scales[m] : 1.f);
+    }
+};
+
 // MLX binds single-element metadata in the constant address space.
-template <int K, int GS, typename ScalePtr, typename OffsetPtr>
+template <int K, int GS, int N, typename T, typename ScalePtr, typename OffsetPtr>
 inline float packed_int4_dot(
-        device const bfloat* x, device const uchar* codes,
-        ScalePtr scales, OffsetPtr offsets,
-        uint m, uint n, uint lane) {
+        ActivationRows<K,T> rows, device const uchar* codes, ScalePtr scales,
+        OffsetPtr offsets, uint m, uint n, uint lane) {
     float acc = 0;
     for (uint k = lane * 8; k < K; k += 32 * 8) {
         size_t i = size_t(n) * K + k;
         ushort2 packed = *((device const ushort2*)(codes + i / 2));
-        float scale = float(scales[i / GS]), offset = float(offsets[i / GS]);
+        float scale = float(scales[scale_index<K, GS, N>(n, k)]), offset = float(offsets[i / GS]);
         for (uint j = 0; j < 2; ++j) {
             float4 w = float4(packed_int4_unpack(packed[j], scale, offset));
-            float4 a = float4(*((device const bfloat4*)(x + size_t(m) * K + k + 4*j)));
+            float4 a = float4(rows.load(m, k + 4*j));
             for (uint t = 0; t < 4; ++t) acc = fma(a[t], w[t], acc);
         }
     }
@@ -40,7 +70,7 @@ inline float packed_int4_dot(
 SCALAR = """
     uint n = thread_position_in_grid.x / 32, m = thread_position_in_grid.y;
     uint lane = thread_index_in_simdgroup;
-    float sum = packed_int4_dot<K, GS>(x, codes, scales, offsets, m, n, lane);
+    float sum = packed_int4_dot<K, GS, N>(ActivationRows<K,bfloat>{x, nullptr}, codes, scales, offsets, m, n, lane);
     if (lane == 0) out[size_t(m) * N + n] = bfloat(sum);
 """
 
@@ -55,9 +85,10 @@ WIDE = """
     uint m0 = threadgroup_position_in_grid.y * NV;
     float acc[NV] = {};
     for (uint k = kl * VPL; k < K; k += KL * VPL) {
-        size_t i = size_t(min(n, uint(N - 1))) * K + k;
+        uint channel = min(n, uint(N - 1));
+        size_t i = size_t(channel) * K + k;
         ushort4 packed = *((device const ushort4*)(codes + i / 2));
-        float scale = float(scales[i / GS]), offset = float(offsets[i / GS]);
+        float scale = float(scales[scale_index<K, GS, N>(channel, k)]), offset = float(offsets[i / GS]);
         float4 w[4];
         #pragma clang loop unroll(full)
         for (int j = 0; j < 4; ++j)
@@ -81,9 +112,7 @@ WIDE = """
     }
 """
 
-TILE_HEADER = (
-    HEADER
-    + """
+MPP_INCLUDES = """
 #if __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__) && __has_include(<MetalPerformancePrimitives/MetalPerformancePrimitives.h>)
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -91,12 +120,18 @@ using namespace mpp::tensor_ops;
 #define PACKED_INT4_MPP 1
 #endif
 """
-)
+
+TILE_HEADER = HEADER + MPP_INCLUDES
 
 # Four SIMD groups cooperate on a 64 x 64 output tile. The same dispatch
 # geometry can run a row-wise dot on devices without Metal tensor operations.
 TILED = """
-    constexpr uint BM = 64, BN = 64, BK = 64;
+#ifdef PACKED_INT4_QUANTIZED_ROWS
+    const ActivationRows<K,int8_t> rows{activations, token_scale};
+#else
+    const ActivationRows<K,bfloat> rows{x, nullptr};
+#endif
+    constexpr uint BM = 64, BN = 64, BK = 32;
     uint M = 1;
     for (int d = 0; d + 1 < x_ndim; ++d) M *= x_shape[d];
     uint m0 = threadgroup_position_in_grid.y * BM;
@@ -109,38 +144,38 @@ TILED = """
     constexpr auto desc = matmul2d_descriptor(
         BM, BN, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<4>> mm;
-    auto acc = mm.template get_destination_cooperative_tensor<decltype(A), decltype(B), float>();
-    for (ushort j = 0; j < acc.get_capacity(); ++j) acc[j] = 0;
+    threadgroup float tile[BM * BN];
+    tensor<threadgroup float, extents<int, BN, BM>, tensor_inline>
+        acc(tile, extents<int, BN, BM>{});
+    for (uint j = tid; j < BM * BN; j += 128) tile[j] = 0.f;
     for (uint k0 = 0; k0 < K; k0 += BK) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint j = tid; j < BM * BK / 8; j += 128) {
             uint row = j / (BK / 8), k = k0 + j % (BK / 8) * 8;
-            device const bfloat4* in = (device const bfloat4*)
-                (x + size_t(min(m0 + row, M - 1)) * K + k);
-            ((threadgroup bfloat4*)a)[2*j] = in[0];
-            ((threadgroup bfloat4*)a)[2*j+1] = in[1];
-            size_t i = size_t(min(n0 + row, uint(N - 1))) * K + k;
+            uint m = min(m0 + row, M - 1);
+            ((threadgroup bfloat4*)a)[2*j] = rows.load(m,k);
+            ((threadgroup bfloat4*)a)[2*j+1] = rows.load(m,k+4);
+            uint n = min(n0 + row, uint(N - 1));
+            size_t i = size_t(n) * K + k;
             ushort2 p = *((device const ushort2*)(codes + i / 2));
-            float scale = float(scales[i / GS]), offset = float(offsets[i / GS]);
+            float scale = float(scales[scale_index<K, GS, N>(n, k)]), offset = float(offsets[i / GS]);
             ((threadgroup bfloat4*)b)[2*j] = packed_int4_unpack(p[0], scale, offset);
             ((threadgroup bfloat4*)b)[2*j+1] = packed_int4_unpack(p[1], scale, offset);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         mm.run(A, B, acc);
     }
-    for (ushort j = 0; j < acc.get_capacity(); ++j) {
-        if (acc.is_valid_element(j)) {
-            auto c = acc.get_multidimensional_index(j);
-            uint n = n0 + c[0], m = m0 + c[1];
-            if (n < N && m < M) out[size_t(m) * N + n] = bfloat(acc[j]);
-        }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = tid; j < BM * BN; j += 128) {
+        uint m = m0 + j / BN, n = n0 + j % BN;
+        if (m < M && n < N) out[size_t(m) * N + n] = bfloat(tile[j]);
     }
 #else
     uint lane = thread_index_in_simdgroup;
     for (uint j = simdgroup_index_in_threadgroup; j < BM * BN; j += 4) {
         uint m = m0 + j / BN, n = n0 + j % BN;
         if (m >= M || n >= N) continue;
-        float sum = packed_int4_dot<K, GS>(x, codes, scales, offsets, m, n, lane);
+        float sum = packed_int4_dot<K, GS, N>(rows, codes, scales, offsets, m, n, lane);
         if (lane == 0) out[size_t(m) * N + n] = bfloat(sum);
     }
 #endif
@@ -190,3 +225,168 @@ ACTIVATION_QDQ = """
         ((device bfloat4*)xq)[j] = bfloat4(activation_codes(((device const bfloat4*)x)[j], s) * s);
     }
 """
+
+QUANTIZE_PER_TOKEN_INT8 = """
+    static_assert(K == 256 * G, "expected 256 weights per group");
+    uint m = threadgroup_position_in_grid.y, tid = thread_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    uint M = 1;
+    for (int d = 0; d+1 < x_ndim; ++d) M *= x_shape[d];
+    device char4* dest = (device char4*)(a + size_t(m)*K);
+    threadgroup uint maxima[8];
+    float s = m < M ? activation_scale<K>(x, m, tid, lane, sg, maxima) : 0.f;
+    bool invalid = as_type<uint>(s) == 0x7f800000u;
+    if (tid == 0) token_scale[m] = invalid ? as_type<float>(0x7fc00000u) : s;
+    if (m >= M || invalid) {
+        for (uint i = tid; i < K/4; i += 256) dest[i] = char4(0);
+        for (uint g = tid; g < G; g += 256) sums[size_t(m)*G+g] = 0.f;
+        if (tid == 0) gain[m] = m < M ? as_type<float>(0x7fc00000u) : 0.f;
+        return;
+    }
+    if constexpr (!ET_MLX_DEVICE_HAS_NAX) {
+        // The BF16 fallback consumes only codes and the original scale.
+        // Initialize the other declared kernel outputs without fitting a gain.
+        for (uint i = tid; i < K/4; i += 256) {
+            size_t j = size_t(m)*(K/4)+i;
+            dest[i] = char4(activation_codes(((device const bfloat4*)x)[j], s));
+        }
+        for (uint g = tid; g < G; g += 256) sums[size_t(m)*G+g] = 0.f;
+        if (tid == 0) gain[m] = s;
+        return;
+    }
+    threadgroup float nums[8], dens[8];
+    device const bfloat4* src = (device const bfloat4*)(x + size_t(m)*K);
+    float num = 0.f, den = 0.f;
+    for (uint g = sg; g < G; g += 8) {
+        float sum = 0.f;
+        for (uint i = g*64+lane; i < (g+1)*64; i += 32) {
+            float4 q = activation_codes(src[i], s);
+            dest[i] = char4(q);
+            float4 r = q*s;
+            num += dot(q, float4(bfloat4(r)) - r);
+            den += dot(q,q);
+            sum += (q.x+q.y)+(q.z+q.w);
+        }
+        sum = simd_sum(sum);
+        if (lane == 0) sums[size_t(m)*G+g] = sum;
+    }
+    num = simd_sum(num); den = simd_sum(den);
+    if (lane == 0) { nums[sg] = num; dens[sg] = den; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        num = 0.f; den = 0.f;
+        for (uint i = 0; i < 8; ++i) { num += nums[i]; den += dens[i]; }
+        gain[m] = s + precise::divide(num, max(den, 1.f));
+    }
+"""
+
+PREFILL_HEADER = (
+    "#define PREPACKED_INT4 1\n#define PACKED_INT4_QUANTIZED_ROWS 1\n" + TILE_HEADER
+)
+
+INT8_INT4_AFFINE_GEMM = """
+    static_assert(K == 256 * G, "expected 256 weights per group");
+    uint M = 1;
+    for (int i = 0; i+1 < x_ndim; ++i) M *= x_shape[i];
+    const int m0 = int(threadgroup_position_in_grid.y*2 + simdgroup_index_in_threadgroup/2)*S;
+    const int n0 = (int(threadgroup_position_in_grid.x)*2 + int(simdgroup_index_in_threadgroup%2))*S;
+    using ATensor = tensor<device int8_t, dextents<int, 2>, tensor_inline>;
+    using WTensor = tensor<device int4b_format, dextents<int, 2>, tensor_inline>;
+    ATensor A((device int8_t*)activations + size_t(m0)*K, dextents<int,2>(K,S), array<int,2>{1,K});
+    WTensor W((device uchar*)codes, dextents<int,2>(K,N), array<int,2>{1,K});
+    constexpr auto desc = matmul2d_descriptor(S,S,256,false,true,false,matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroup> mm;
+    auto a0 = A.template slice<256,S>(0,0);
+    auto w0 = W.template slice<256,S>(0,n0);
+    auto group_dot = mm.template get_destination_cooperative_tensor<decltype(a0),decltype(w0),int>();
+    auto sum = mm.template get_destination_cooperative_tensor<decltype(a0),decltype(w0),float>();
+    // The affine intercept term is a second, much smaller matrix product
+    // [M,G] @ [G,N]. Move its FP32 accumulation outside the integer group loop.
+    using FTensor = tensor<device float, dextents<int,2>, tensor_inline>;
+    FTensor activation_sum((device float*)sums + size_t(m0)*G, dextents<int,2>(G,S), array<int,2>{1,G});
+    FTensor weight_bias((device float*)biases, dextents<int,2>(N,G), array<int,2>{1,N});
+    constexpr auto bd = matmul2d_descriptor(S,S,static_cast<int>(dynamic_extent),false,false,false,matmul2d_descriptor::mode::multiply);
+    matmul2d<bd, execution_simdgroup> bias_mm;
+    auto lhs = activation_sum.slice(0,0);
+    auto rhs = weight_bias.slice(n0,0);
+    auto bias = bias_mm.template get_destination_cooperative_tensor<decltype(lhs),decltype(rhs),float>();
+    bias_mm.run(lhs,rhs,bias);
+    // Cooperative tensors from different matmul descriptors may have different
+    // lane layouts. Store and reload through this SIMD group's own tile.
+    tensor<threadgroup float, extents<int,S,S>, tensor_inline> tile(
+        buffer+simdgroup_index_in_threadgroup*S*S, extents<int,S,S>{});
+    bias.store(tile);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    sum.load(tile);
+    // The common 32x32 accumulator gives each lane two four-column
+    // vectors in each of four rows. Check the layout before vector loading.
+    int cols[2];
+    bool grouped_layout = sum.get_capacity() == 32;
+    if (grouped_layout) {
+        for (ushort r = 0; r < 2; ++r)
+            cols[r] = n0 + sum.get_multidimensional_index(8*r)[0];
+        #pragma clang loop unroll(full)
+        for (ushort i = 0; i < 32; ++i) {
+            auto ij = sum.get_multidimensional_index(i);
+            int col = cols[(i/8)%2];
+            grouped_layout = grouped_layout && sum.is_valid_element(i) && col%4 == 0
+                && col+i%4 == n0+int(ij[0]);
+        }
+    }
+    if (simd_all(grouped_layout)) {
+        for (int g = 0; g < G; ++g) {
+            auto ag = A.template slice<256,S>(g*256,0);
+            auto wg = W.template slice<256,S>(g*256,n0);
+            mm.run(ag,wg,group_dot);
+            float4 sc[2];
+            for (ushort r = 0; r < 2; ++r)
+                sc[r] = float4(*(device const half4*)(scales+size_t(g)*N+cols[r]));
+            #pragma clang loop unroll(full)
+            for (ushort i = 0; i < 32; ++i) {
+                float coeff = sc[(i/8)%2][i%4];
+                sum[i] = fma(float(group_dot[i]), coeff, sum[i]);
+            }
+        }
+    } else {
+        for (int g = 0; g < G; ++g) {
+            auto ag = A.template slice<256,S>(g*256,0);
+            auto wg = W.template slice<256,S>(g*256,n0);
+            mm.run(ag,wg,group_dot);
+            #pragma clang loop unroll(full)
+            for (ushort i = 0; i < sum.get_capacity(); ++i) {
+                if (sum.is_valid_element(i)) {
+                    const auto c = sum.get_multidimensional_index(i);
+                    sum[i] = fma(float(group_dot[i]), float(scales[size_t(g)*N+n0+c[0]]), sum[i]);
+                }
+            }
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < sum.get_capacity(); ++i) {
+        if (sum.is_valid_element(i)) {
+            auto c = sum.get_multidimensional_index(i);
+            uint m = m0+c[1];
+            if (m < M) out[size_t(m)*N+n0+c[0]] = bfloat(sum[i] * gain[m]);
+        }
+    }
+"""
+
+
+# Both implementations cover the same 64 x 64 output tile. The delegate binds
+# the template argument at load time. Older delegates use its serialized false.
+PREFILL_MATRIX = (
+    """
+#if defined(PACKED_INT4_MPP) && defined(__HAVE_INT4B_FORMAT_TYPE__)
+    constexpr int S = 32;
+    threadgroup float buffer[ET_MLX_DEVICE_HAS_NAX ? 4*S*S : 1];
+    if constexpr (ET_MLX_DEVICE_HAS_NAX) {
+"""
+    + INT8_INT4_AFFINE_GEMM
+    + """
+    } else
+#endif
+    {
+"""
+    + TILED
+    + "\n    }\n"
+)
