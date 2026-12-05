@@ -145,3 +145,48 @@ TILED = """
     }
 #endif
 """
+
+ACTIVATION_HEADER = """
+#include <metal_stdlib>
+using namespace metal;
+
+// Per-token symmetric INT8 QDQ uses an FP16-rounded scale and true
+// division with ties to even. A threadgroup owns one complete token.
+template<int K>
+inline float activation_scale(device const bfloat* x, uint m, uint tid, uint lane,
+                              uint sg, threadgroup uint* scratch) {
+    // Unsigned BF16 magnitudes sort NaN above infinity. Float max can drop
+    // a NaN lane when another lane is finite.
+    uint maximum = 0;
+    for (uint i = tid; i < K/4; i += 256) {
+        ushort4 v = ((device const ushort4*)(x + size_t(m)*K))[i] & 0x7fff;
+        maximum = max(maximum, uint(max(max(v.x,v.y), max(v.z,v.w))));
+    }
+    maximum = simd_max(maximum);
+    if (lane == 0) scratch[sg] = maximum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = 0; i < 8; ++i) maximum = max(maximum, scratch[i]);
+    float amax = as_type<float>(min(maximum, 0x7f80u) << 16);
+    return float(half(max(amax * (1.f/127.f), 0x1p-24f)));
+}
+
+inline float4 activation_codes(bfloat4 v, float scale) {
+    return clamp(rint(precise::divide(float4(v),float4(scale))), -127.f, 127.f);
+}
+"""
+
+ACTIVATION_QDQ = """
+    uint m = threadgroup_position_in_grid.y, tid = thread_index_in_threadgroup;
+    threadgroup uint scratch[8];
+    float s = activation_scale<K>(x, m, tid, thread_index_in_simdgroup,
+                                  simdgroup_index_in_threadgroup, scratch);
+    if (as_type<uint>(s) == 0x7f800000u) {
+        for (uint i = tid; i < K/4; i += 256)
+            ((device ushort4*)xq)[size_t(m)*(K/4)+i] = ushort4(0x7fc0);
+        return;
+    }
+    for (uint i = tid; i < K/4; i += 256) {
+        size_t j = size_t(m)*(K/4)+i;
+        ((device bfloat4*)xq)[j] = bfloat4(activation_codes(((device const bfloat4*)x)[j], s) * s);
+    }
+"""
