@@ -10,7 +10,6 @@
 
 #include "MLXCache.h"
 #include "MLXExecutor.h"
-#include "PackedInt4Qmm.h"
 
 #include <algorithm>
 #include <limits>
@@ -2750,18 +2749,6 @@ class Interpreter {
       case OpCode::GATHER_QMM:
         ops::exec_gather_qmm(std::get<GatherQmmNode>(instr.node), st, s);
         break;
-      case OpCode::PACKED_INT4_QMM: {
-        const auto& n = std::get<PackedInt4QmmNode>(instr.node);
-        st.set_tensor(
-            n.out,
-            packed_int4_qmm(
-                st.const_tensor_ref(n.x),
-                st.const_tensor_ref(n.codes),
-                st.const_tensor_ref(n.scales),
-                st.const_tensor_ref(n.offsets),
-                s));
-        break;
-      }
       case OpCode::METAL_KERNEL:
         ops::exec_metal_kernel(std::get<MetalKernelNode>(instr.node), st, s);
         break;

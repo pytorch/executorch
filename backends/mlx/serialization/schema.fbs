@@ -1084,15 +1084,6 @@ table MetalKernelNode {
     init_value: float = null;
 }
 
-// BF16 activation QDQ and packed group-256 TorchAO weights.
-table PackedInt4QmmNode {
-    x: Tid (required);
-    codes: Tid (required);
-    scales: Tid (required);
-    offsets: Tid (required);
-    out: Tid (required);
-}
-
 table FlipNode {
     x: Tid (required);
     out: Tid (required);
@@ -1243,8 +1234,7 @@ union OpNode {
     TruncNode,
     FlipNode,
     CummaxNode,
-    ScatterNode,
-    PackedInt4QmmNode
+    ScatterNode
     // BC: Add new op nodes here (append only)
 }
 

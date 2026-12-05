@@ -79,13 +79,6 @@ void bind_nax_capability(MLXProgram& program) {
       if (!kernel) {
         continue;
       }
-      // Older exports did not check the FP16 range. Use their embedded
-      // portable prefill branch, which reconstructs the weights in BF16.
-      if (kernel->name == "packed_int4_linear_use_qmm") {
-        static const auto portable =
-            std::make_shared<const std::string>("out[0] = 0;");
-        kernel->source = portable;
-      }
       for (size_t i = 0; i < kernel->template_arg_names.size(); ++i) {
         if (kernel->template_arg_names[i] == kDeviceHasNaxArg) {
           if (kernel->template_arg_kinds.at(i) != 1) {
@@ -255,10 +248,6 @@ struct MLXHandle {
   // even if the runner drops its InstallGuard first.
   std::shared_ptr<::executorch::extension::llm::cache::Cache> cache_shared;
 
-  // Keep the constant buffers alive for zero-copy constants
-  // Each FreeableBuffer must outlive the MLX arrays that reference it
-  std::vector<FreeableBuffer> constant_buffers;
-
   // Delegate handles may be loaded on one host thread and executed on another.
   // Module forbids concurrent use of a handle, and mlx_global_mutex()
   // serializes graph construction and command submission across handles.
@@ -399,11 +388,7 @@ class MLXBackend final : public ::executorch::runtime::BackendInterface {
       // runtime
       const runtime::NamedDataMap* named_data_map =
           context.get_named_data_map();
-      load_constants(
-          handle->program,
-          named_data_map,
-          handle->constants,
-          handle->constant_buffers);
+      load_constants(handle->program, named_data_map, handle->constants);
 
       // Delegate payload no longer needed after constants are loaded
       processed->Free();

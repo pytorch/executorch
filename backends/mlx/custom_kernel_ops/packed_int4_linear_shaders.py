@@ -11,10 +11,13 @@ HEADER = """
 using namespace metal;
 
 // Even columns occupy the low nibble. The BF16 cast belongs before the dot.
-inline bfloat4 packed_int4_unpack(ushort p, float scale, float offset) {
 #if defined(PREPACKED_INT4)
-    p ^= 0x8888;
+#define PACKED_INT4_CODE_MASK (PACKED_INT4_USE_QMM ? 0u : 0x8888u)
+#else
+#define PACKED_INT4_CODE_MASK 0u
 #endif
+inline bfloat4 packed_int4_unpack(ushort p, ushort mask, float scale, float offset) {
+    p ^= mask;
     float4 q(p & 15, (p >> 4) & 15, (p >> 8) & 15, p >> 12);
     return bfloat4((q + offset) * scale);
 }
@@ -51,14 +54,14 @@ struct ActivationRows {
 template <int K, int GS, int N, typename T, typename ScalePtr, typename OffsetPtr>
 inline float packed_int4_dot(
         ActivationRows<K,T> rows, device const uchar* codes, ScalePtr scales,
-        OffsetPtr offsets, uint m, uint n, uint lane) {
+        OffsetPtr offsets, uint m, uint n, uint lane, ushort mask) {
     float acc = 0;
     for (uint k = lane * 8; k < K; k += 32 * 8) {
         size_t i = size_t(n) * K + k;
         ushort2 packed = *((device const ushort2*)(codes + i / 2));
         float scale = float(scales[scale_index<K, GS, N>(n, k)]), offset = float(offsets[i / GS]);
         for (uint j = 0; j < 2; ++j) {
-            float4 w = float4(packed_int4_unpack(packed[j], scale, offset));
+            float4 w = float4(packed_int4_unpack(packed[j], mask, scale, offset));
             float4 a = float4(rows.load(m, k + 4*j));
             for (uint t = 0; t < 4; ++t) acc = fma(a[t], w[t], acc);
         }
@@ -70,7 +73,7 @@ inline float packed_int4_dot(
 SCALAR = """
     uint n = thread_position_in_grid.x / 32, m = thread_position_in_grid.y;
     uint lane = thread_index_in_simdgroup;
-    float sum = packed_int4_dot<K, GS, N>(ActivationRows<K,bfloat>{x, nullptr}, codes, scales, offsets, m, n, lane);
+    float sum = packed_int4_dot<K, GS, N>(ActivationRows<K,bfloat>{x, nullptr}, (device const uchar*)codes, scales, offsets, m, n, lane, PACKED_INT4_CODE_MASK);
     if (lane == 0) out[size_t(m) * N + n] = bfloat(sum);
 """
 
@@ -87,12 +90,12 @@ WIDE = """
     for (uint k = kl * VPL; k < K; k += KL * VPL) {
         uint channel = min(n, uint(N - 1));
         size_t i = size_t(channel) * K + k;
-        ushort4 packed = *((device const ushort4*)(codes + i / 2));
+        ushort4 packed = *((device const ushort4*)((device const uchar*)codes + i / 2));
         float scale = float(scales[scale_index<K, GS, N>(channel, k)]), offset = float(offsets[i / GS]);
         float4 w[4];
         #pragma clang loop unroll(full)
         for (int j = 0; j < 4; ++j)
-            w[j] = float4(packed_int4_unpack(packed[j], scale, offset));
+            w[j] = float4(packed_int4_unpack(packed[j], PACKED_INT4_CODE_MASK, scale, offset));
         #pragma clang loop unroll(full)
         for (int v = 0; v < NV; ++v) {
             device const bfloat4* a = (device const bfloat4*)
@@ -128,16 +131,13 @@ PREFILL_FEATURES = """
 #endif
 """
 
-MPP_INCLUDES = (
-    PREFILL_FEATURES
-    + """
+MPP_INCLUDES = PREFILL_FEATURES + """
 #if defined(PACKED_INT4_MPP)
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
 #endif
 """
-)
 
 TILE_HEADER = HEADER + MPP_INCLUDES
 
@@ -175,10 +175,10 @@ TILED = """
             ((threadgroup bfloat4*)a)[2*j+1] = rows.load(m,k+4);
             uint n = min(n0 + row, uint(N - 1));
             size_t i = size_t(n) * K + k;
-            ushort2 p = *((device const ushort2*)(codes + i / 2));
+            ushort2 p = *((device const ushort2*)((device const uchar*)codes + i / 2));
             float scale = float(scales[scale_index<K, GS, N>(n, k)]), offset = float(offsets[i / GS]);
-            ((threadgroup bfloat4*)b)[2*j] = packed_int4_unpack(p[0], scale, offset);
-            ((threadgroup bfloat4*)b)[2*j+1] = packed_int4_unpack(p[1], scale, offset);
+            ((threadgroup bfloat4*)b)[2*j] = packed_int4_unpack(p[0], PACKED_INT4_CODE_MASK, scale, offset);
+            ((threadgroup bfloat4*)b)[2*j+1] = packed_int4_unpack(p[1], PACKED_INT4_CODE_MASK, scale, offset);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         mm.run(A, B, acc);
@@ -193,7 +193,7 @@ TILED = """
     for (uint j = simdgroup_index_in_threadgroup; j < BM * BN; j += 4) {
         uint m = m0 + j / BN, n = n0 + j % BN;
         if (m >= M || n >= N) continue;
-        float sum = packed_int4_dot<K, GS, N>(rows, codes, scales, offsets, m, n, lane);
+        float sum = packed_int4_dot<K, GS, N>(rows, (device const uchar*)codes, scales, offsets, m, n, lane, PACKED_INT4_CODE_MASK);
         if (lane == 0) out[size_t(m) * N + n] = bfloat(sum);
     }
 #endif

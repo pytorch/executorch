@@ -241,6 +241,7 @@ class ConstantPackedLinear(nn.Module):
 
 class SharedMetadataTest(OpTestCase):
     name = "packed_int4_linear_shared_metadata"
+    expected_node_counts = {"BitwiseXorNode": 1, "QuantizedMatmulNode": 3}
     rtol = atol = 0
 
     def create_model(self):
@@ -301,9 +302,10 @@ class PrefillMatrixTest(OpTestCase):
             self.name += "_no_nax"
         prefill = self.rows >= 16 and channels % 64 == 0
         self.expected_node_counts = {
-            "MetalKernelNode": 4 if prefill else 2,
-            "PackedInt4QmmNode": int(prefill),
-            "IfNode": int(prefill),
+            "MetalKernelNode": 4 if prefill else (3 if channels % 64 == 0 else 2),
+            "QuantizedMatmulNode": int(prefill),
+            "IfNode": int(prefill) + int(channels % 64 == 0),
+            "BitwiseXorNode": int(channels % 64 == 0),
         }
 
     def generate_test_files(self, verbose=False):
@@ -441,7 +443,7 @@ class PrefillMatrixTest(OpTestCase):
         if (
             not use_affine
             and self.rows >= 16
-            and self.expected_node_counts.get("PackedInt4QmmNode", 0)
+            and self.expected_node_counts.get("QuantizedMatmulNode", 0)
         ):
             if (
                 actual[0].shape != expected[0].shape
@@ -588,7 +590,11 @@ class WeightRangeTest(PrefillMatrixTest):
 
     def __init__(self, *, large_weights=False):
         super().__init__(65, force_fallback=True)
-        self.expected_node_counts = {"MetalKernelNode": 2, "PackedInt4QmmNode": 0}
+        self.expected_node_counts = {
+            "MetalKernelNode": 3,
+            "QuantizedMatmulNode": 0,
+            "BitwiseXorNode": 1,
+        }
         self.large_weights = large_weights
         self.name += "_large_weights" if large_weights else "_tiny_weights"
 
@@ -623,7 +629,11 @@ class WideWeightRangeTest(PrefillMatrixTest):
 
     def __init__(self):
         super().__init__(65, force_fallback=True)
-        self.expected_node_counts = {"MetalKernelNode": 2, "PackedInt4QmmNode": 0}
+        self.expected_node_counts = {
+            "MetalKernelNode": 3,
+            "QuantizedMatmulNode": 0,
+            "BitwiseXorNode": 1,
+        }
         self.name += "_wide_weight_range"
 
     def create_model(self):
@@ -665,7 +675,11 @@ class NonfinitePrefillTest(PrefillMatrixTest):
 class DynamicPrefillMatrixTest(PrefillMatrixTest):
     def __init__(self, rows, *, force_fallback=False):
         super().__init__(rows, force_fallback=force_fallback)
-        self.expected_node_counts = {"MetalKernelNode": 7, "PackedInt4QmmNode": 1}
+        self.expected_node_counts = {
+            "MetalKernelNode": 7,
+            "QuantizedMatmulNode": 1,
+            "BitwiseXorNode": 1,
+        }
         self.name += "_dynamic"
 
     def get_dynamic_shapes(self):

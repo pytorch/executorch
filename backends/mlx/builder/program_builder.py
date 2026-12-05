@@ -181,10 +181,21 @@ class MLXProgramBuilder:
         self._chains[self._current_chain].append(Instruction(op=op))
 
     def emit_init(self, op: OpNodeUnion) -> None:
+        with self.init_chain():
+            self.emit(op)
+
+    @contextmanager
+    def init_chain(self):
+        """Direct emitted instructions, including control flow, to model init."""
         if self.init_chain_idx == -1:
             self.init_chain_idx = len(self._chains)
             self._chains.append([])
-        self._chains[self.init_chain_idx].append(Instruction(op=op))
+        previous = self._current_chain
+        self._current_chain = self.init_chain_idx
+        try:
+            yield
+        finally:
+            self._current_chain = previous
 
     @contextmanager
     def new_chain(self):

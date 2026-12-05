@@ -22,6 +22,7 @@
 
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <unordered_map>
@@ -807,24 +808,19 @@ inline ::mlx::core::Shape to_shape(const std::vector<ShapeDim>& dims) {
 //   program: The loaded MLXProgram containing tensor metadata and named_slots
 //   named_data_map: ExecuTorch's interface for accessing named data
 //   store: Output storage for loaded constant tensors
-//   constant_buffers: Vector to store FreeableBuffers (must outlive store for
-//   zero-copy)
 inline void load_constants(
     const MLXProgram& program,
     const runtime::NamedDataMap* named_data_map,
-    ConstantData& store,
-    std::vector<runtime::FreeableBuffer>& constant_buffers) {
+    ConstantData& store) {
   using namespace ::mlx::core;
 
   store.tensors.clear();
-  constant_buffers.clear();
 
   if (program.num_constant_tensors == 0) {
     return;
   }
 
   store.tensors.reserve(program.num_constant_tensors);
-  constant_buffers.reserve(program.num_constant_tensors);
 
   // Build tid -> name map for O(1) lookup
   std::unordered_map<uint32_t, const std::string*> tid_to_name;
@@ -866,32 +862,20 @@ inline void load_constants(
           "': error " + std::to_string(static_cast<int>(data_result.error())));
     }
 
-    // Move the buffer into our storage (keeps it alive for zero-copy)
-    constant_buffers.push_back(std::move(data_result.get()));
-    runtime::FreeableBuffer& buffer = constant_buffers.back();
-
     const auto& meta = *program.tensor_meta[tid];
     Shape shape = to_shape(meta.shape);
     Dtype dtype = resolve_dtype(meta.scalar_type);
 
-    // Create MLX array with zero-copy when enabled.
-    // SAFETY: Constants are read-only; the program builder ensures no in-place
-    // ops target constant tensors. The const_cast is required by MLX's array
-    // constructor but the data will not be mutated
-    void* data_ptr = const_cast<void*>(buffer.data());
-
     if constexpr (kEnableConstantZeroCopy) {
-      // Zero-copy: wrap pointer directly with no-op deleter
-      // The FreeableBuffer in constant_buffers keeps the data alive
-      auto deleter = [](void*) {
-        // Data lifetime managed by FreeableBuffer in
-        // MLXHandle::constant_buffers
-      };
-      array arr = array(data_ptr, shape, dtype, deleter);
-      store.add(std::move(arr));
+      // Init may replace a constant. Keep its source alive through every MLX
+      // view and pending GPU read, then let the loader release the segment.
+      auto buffer = std::make_shared<runtime::FreeableBuffer>(
+          std::move(data_result.get()));
+      void* data = const_cast<void*>(buffer->data());
+      store.add(array(data, shape, dtype, [buffer](void*) { buffer->Free(); }));
     } else {
-      // No deleter = MLX copies the data into its own memory
-      store.add(array(static_cast<const char*>(data_ptr), shape, dtype));
+      store.add(array(
+          static_cast<const char*>(data_result.get().data()), shape, dtype));
     }
   }
 
