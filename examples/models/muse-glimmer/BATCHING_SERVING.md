@@ -514,15 +514,17 @@ python -m executorch.examples.models.muse_glimmer.serving.serve_batching \
   --max-context 8192
 ```
 
-For images, export with `export/export_native.py` instead. Besides `model.ptn`,
-it writes the vision encoder to `vision.ptn` and its position embeddings to
-`pos_embed.bin`:
+For images or DFlash, export with `export/export_native.py` instead. Besides
+`model.ptn`, `--mmproj` writes the vision encoder to `vision.ptn` and its
+position embeddings to `pos_embed.bin`, and `--draft-gguf` writes an original
+DFlash draft to `draft.ptn`:
 
 ```sh
 python -m executorch.examples.models.muse_glimmer.export.export_native \
   --hf /path/to/models/mg-hf \
   --gguf /path/to/models/mg/model.gguf \
   --mmproj /path/to/models/mg/projector.gguf \
+  --draft-gguf /path/to/models/mg/dflash.gguf \
   --output-dir /path/to/models/mg-native
 ```
 
@@ -534,6 +536,11 @@ its storage grows with the cells in use. `--max-context` must fit the context
 length the package was exported with. The native worker serves images when
 `vision.ptn` is beside the model, reading the `pos_embed.bin` beside it unless
 `--pos-embed-path` names another; the encoder runs in its own engine context.
-It reads its weights from the `.ptn`: `--dflash` and `--data-path` are
-rejected. `--native-device` picks `cpu` (default) or `gpu`, and
-`--native-kv-dtype` stores the cache as `fp32` (default) or `fp16`.
+`--dflash` speculates with the `draft.ptn` beside the model, proposing
+`--dflash-n-draft` tokens per block (default: the trained block size minus
+one). A step verifies at most 8 rows across its sessions, so a session verifies
+at most 7 proposals, fewer when several speculate; with more than 4
+speculating, the step decodes without the draft. The worker reads its weights
+from the `.ptn`: `--data-path` is rejected. `--native-device` picks `cpu`
+(default) or `gpu`, and `--native-kv-dtype` stores the cache as `fp32`
+(default) or `fp16`.
