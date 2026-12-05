@@ -57,7 +57,8 @@ namespace internal {
  * Implements an op pattern for ops that take a single input tensor of any
  * realh dtye, no additional arguments, and outputs a tensor of the same size
  * and dtype. The function fn specifies the math operation which is applied to
- * the input tensor element-wise.
+ * the input tensor element-wise. Integer inputs are copied without calling fn,
+ * so fn must return them unchanged, as floor, ceil and trunc do.
  */
 Tensor& unary_ufunc_realhbf16(
     float (*fn_float)(float),
