@@ -14,7 +14,7 @@ from executorch.exir import ExecutorchBackendConfig
 from executorch.exir._serialize._program import deserialize_pte_binary
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.passes.init_mutable_pass import InitializedMutableBufferPass
-from executorch.exir.schema import Tensor
+from executorch.exir.schema import ScalarType, Tensor
 
 _FQ = exir_ops.edge.fused_quant
 _ESP = exir_ops.edge.esp_nn
@@ -35,11 +35,12 @@ ops_after_transforms = {
     _ESP.quantized_conv2d_int8.default: 4,
     _ESP.quantized_linear_int8.default: 1,
     _ESP.quantized_softmax_int8.default: 1,
-    _ATEN.cat.default: 7,
+    _ATEN.cat.default: 4,
     _ATEN.slice_copy.Tensor: 4,
     _ATEN.permute_copy.default: 4,
-    _QD.quantize_per_tensor.default: 4,
-    _QD.dequantize_per_tensor.default: 4,
+    _QD.quantize_per_tensor.default: 1,
+    # Scores and the four histories exposed for per-frame validation.
+    _QD.dequantize_per_tensor.default: 5,
 }
 
 
@@ -90,8 +91,15 @@ def test_dialect_streaming_wakeword(streaming_case):
     histories = [
         program.state_dict[f"model.{name}"] for name in StreamingWakeWord.HISTORY_NAMES
     ]
-    assert all(value.dtype == torch.float32 for value in histories)
-    assert all(value.count_nonzero() == 0 for value in histories)
+    assert all(value.dtype == torch.int8 for value in histories)
+    output = next(node for node in program.graph.nodes if node.op == "output")
+    for history, dequantize in zip(histories, output.args[0][-len(histories) :]):
+        assert dequantize.target == _QD.dequantize_per_tensor.default
+        assert torch.all(history == dequantize.args[2])
+    assert sum(value.nbytes for value in histories) == 3536
+    for node in program.graph.nodes:
+        if node.target in (_ATEN.cat.default, _ATEN.slice_copy.Tensor):
+            assert node.meta["val"].dtype == torch.int8
 
     tester.to_executorch().serialize()
     serialized = deserialize_pte_binary(tester.get_artifact()).program
@@ -103,9 +111,33 @@ def test_dialect_streaming_wakeword(streaming_case):
         and value.val.data_buffer_idx > 0
     ]
     assert len(initialized) == len(histories)
+    assert all(value.scalar_type == ScalarType.CHAR for value in initialized)
     assert sorted(tuple(value.sizes) for value in initialized) == sorted(
         tuple(value.shape) for value in histories
     )
+
+
+@torch.no_grad()
+def test_streaming_wakeword_only_converts_float_at_io(streaming_case):
+    tester, _ = streaming_case
+    production = EspTester(
+        copy.deepcopy(tester.original_module.model),
+        tester.example_inputs,
+        tester.calibration_samples,
+        executorch_backend_config=ExecutorchBackendConfig(
+            passes=[InitializedMutableBufferPass(["history"])],
+        ),
+    )
+    production.export_fused_quant().to_edge().run_passes().check_node_count(
+        {**ops_after_transforms, _QD.dequantize_per_tensor.default: 1}
+    )
+    program = production.get_artifact().exported_program()
+    for node in program.graph.nodes:
+        if node.target == _QD.quantize_per_tensor.default:
+            assert node.args[0].name in program.graph_signature.user_inputs
+        elif node.target == _QD.dequantize_per_tensor.default:
+            assert all(user.op == "output" for user in node.users)
+    production.to_executorch().serialize()
 
 
 @torch.no_grad()
