@@ -28,7 +28,6 @@
 #include <executorch/runtime/core/named_data_map.h>
 #include <executorch/runtime/platform/assert.h>
 
-#include <mlx/backend/metal/metal.h>
 #include <mlx/mlx.h>
 
 #include <executorch/backends/mlx/runtime/backend_options.h>
@@ -38,7 +37,6 @@
 #include <limits>
 #include <memory>
 #include <mutex>
-#include <stdexcept>
 #include <vector>
 
 #include <TargetConditionals.h>
@@ -68,30 +66,6 @@ using ::mlx::core::Dtype;
 using ::mlx::core::eval;
 
 namespace {
-
-constexpr char kDeviceHasNaxArg[] = "ET_MLX_DEVICE_HAS_NAX";
-
-// Older runtimes use the serialized false value and select the portable kernel.
-void bind_nax_capability(MLXProgram& program) {
-  for (auto& chain : program.instruction_chains) {
-    for (auto& instruction : chain) {
-      auto* kernel = std::get_if<MetalKernelNode>(&instruction.node);
-      if (!kernel) {
-        continue;
-      }
-      for (size_t i = 0; i < kernel->template_arg_names.size(); ++i) {
-        if (kernel->template_arg_names[i] == kDeviceHasNaxArg) {
-          if (kernel->template_arg_kinds.at(i) != 1) {
-            throw std::runtime_error(
-                std::string(kDeviceHasNaxArg) + " must be a bool");
-          }
-          static const bool has_nax = ::mlx::core::metal::is_nax_available();
-          kernel->template_arg_values.at(i) = has_nax;
-        }
-      }
-    }
-  }
-}
 
 array tensor_to_mlx(
     const ETTensor& t,
@@ -384,8 +358,6 @@ class MLXBackend final : public ::executorch::runtime::BackendInterface {
             std::to_string(kMaxSupportedVersion) +
             ". Upgrade ExecuTorch to a newer version.");
       }
-
-      bind_nax_capability(handle->program);
 
       // Load constants from named_data_map
       // Constants are stored by name in the .pte file and provided by ET at
