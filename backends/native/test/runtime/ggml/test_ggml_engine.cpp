@@ -3335,17 +3335,84 @@ TEST(GgmlEngineTest, OffGraphAttentionNeedsAMatchingCache) {
       std::runtime_error);
 }
 
+// The largest difference from the Q4_1 codec reference over steps that keep
+// regrowing a Q4_1 off-graph cache that already holds rows: a 3-token prefill
+// and decode to position 12 (from 1 row it grows at 4 and 8), a 72-token
+// chunk (to 128 rows), then decode.
+float q4_1_cache_error(
+    const GgmlEngineOptions& options,
+    ScalarType kv_dtype,
+    kv::KVQuantImpl impl,
+    const char* kind,
+    int64_t dim = 32) {
+  constexpr int64_t kChunk = 72;
+  InstalledCache cache = install_cache(
+      128,
+      1,
+      kv_dtype,
+      dim,
+      {0},
+      std::nullopt,
+      kind,
+      {kv::KVStorage::Q4_1},
+      impl);
+  auto host = GgmlEngineHost::create(options);
+  const int64_t sizes[] = {3, 1, kChunk};
+  std::vector<std::unique_ptr<GgmlEngineContext>> contexts;
+  std::vector<std::unique_ptr<EngineExecutable>> executables;
+  for (const int64_t tokens : sizes) {
+    contexts.push_back(make_context(
+        *host,
+        make_update_and_attend_program(tokens, 0, false, dim),
+        cache.options));
+    executables.push_back(contexts.back()->compile("forward"));
+  }
+  const auto executable = [&](int64_t tokens) -> EngineExecutable& {
+    return *executables
+        [std::find(std::begin(sizes), std::end(sizes), tokens) -
+         std::begin(sizes)];
+  };
+  std::vector<std::pair<int64_t, int64_t>> steps = {{0, 3}};
+  for (int64_t pos = 3; pos < 12; ++pos) {
+    steps.emplace_back(pos, 1);
+  }
+  steps.emplace_back(12, kChunk);
+  for (int64_t pos = 12 + kChunk; pos < 16 + kChunk; ++pos) {
+    steps.emplace_back(pos, 1);
+  }
+  float worst = 0.0f;
+  if (std::string_view(kind) == kv::kind::kSingle) {
+    OffGraphReference reference({0}, dim, kv::KVStorage::Q4_1);
+    for (const auto& [start, tokens] : steps) {
+      worst =
+          std::max(worst, reference.step(executable(tokens), start, tokens));
+    }
+    return worst;
+  }
+  const int32_t seq = *cache.batch().seq_new();
+  CellReference reference({0}, dim, kv::KVStorage::Q4_1);
+  for (const auto& [start, tokens] : steps) {
+    std::vector<std::pair<int32_t, int64_t>> cells;
+    for (int64_t t = 0; t < tokens; ++t) {
+      cells.emplace_back(seq, start + t);
+    }
+    worst = std::max(
+        worst, reference.step(executable(tokens), cache.batch(), cells));
+  }
+  return worst;
+}
+
 // Q4_1 storage matches attention over K/V rounded through the Q4_1 codec, in
-// a single-sequence and a cell cache. Emulated rows are dequantized into a
-// floating cache: F32 attention over an F32 cache matches at 1e-4, and an F16
-// cache adds F16 rounding of the stored values. Auto stores the blocks: a
-// 72-token prefill converts them to F32 for the tiled kernels, which then
-// round them to F16 by default, and decode reads them directly, which also
-// rounds Q to 8 bits (measured error about 1.3e-3; storing the unrounded
-// values would miss by 0.17). With flash attention off or the F32 attention
-// knob set, blocks are converted to F32 and match like emulated rows.
+// a single-sequence and a cell cache, while the cache regrows around stored
+// rows. Emulated rows are dequantized into a floating cache: F32 attention
+// over an F32 cache matches at 1e-4, and an F16 cache adds F16 rounding of the
+// stored values. Auto stores the blocks: the 72-token chunk converts them to
+// F32 for the tiled kernels, which then round them to F16 by default, and
+// decode reads them directly, which also rounds Q to 8 bits (measured error
+// about 1.3e-3; storing the unrounded values would miss by 0.17). With flash
+// attention off or the F32 attention knob set, blocks are converted to F32
+// and match like emulated rows.
 TEST(GgmlEngineTest, OffGraphQ4_1StorageMatchesTheCodecReference) {
-  constexpr int64_t kDim = 32;
   const GgmlEngineOptions f32_attention{.f32_attention_kv_for_testing = true};
   const GgmlEngineOptions no_flash{.flash_attention = GgmlFlashAttention::Off};
   struct Case {
@@ -3385,50 +3452,46 @@ TEST(GgmlEngineTest, OffGraphQ4_1StorageMatchesTheCodecReference) {
   for (const Case& c : cases) {
     for (const char* kind : {kv::kind::kSingle, kv::kind::kBatchedCell}) {
       SCOPED_TRACE(std::string(c.name) + ", " + kind);
-      InstalledCache cache = install_cache(
-          128,
-          1,
-          c.kv_dtype,
-          kDim,
-          {0},
-          std::nullopt,
-          kind,
-          {kv::KVStorage::Q4_1},
-          c.impl);
-      auto host = GgmlEngineHost::create(c.options);
-      constexpr int64_t kPrefill = 72;
-      auto prefill_context = make_context(
-          *host,
-          make_update_and_attend_program(kPrefill, 0, false, kDim),
-          cache.options);
-      auto decode_context = make_context(
-          *host,
-          make_update_and_attend_program(1, 0, false, kDim),
-          cache.options);
-      auto prefill = prefill_context->compile("forward");
-      auto decode = decode_context->compile("forward");
-      if (std::string_view(kind) == kv::kind::kSingle) {
-        OffGraphReference reference({0}, kDim, kv::KVStorage::Q4_1);
-        EXPECT_LT(reference.step(*prefill, 0, kPrefill), c.tol);
-        for (int64_t pos = kPrefill; pos < kPrefill + 8; ++pos) {
-          SCOPED_TRACE(pos);
-          EXPECT_LT(reference.step(*decode, pos, 1), c.tol);
-        }
-        continue;
-      }
-      const int32_t seq = *cache.batch().seq_new();
-      CellReference reference({0}, kDim, kv::KVStorage::Q4_1);
-      std::vector<std::pair<int32_t, int64_t>> tokens;
-      for (int64_t pos = 0; pos < kPrefill; ++pos) {
-        tokens.emplace_back(seq, pos);
-      }
-      EXPECT_LT(reference.step(*prefill, cache.batch(), tokens), c.tol);
-      for (int64_t pos = kPrefill; pos < kPrefill + 8; ++pos) {
-        SCOPED_TRACE(pos);
-        EXPECT_LT(reference.step(*decode, cache.batch(), {{seq, pos}}), c.tol);
-      }
+      EXPECT_LT(q4_1_cache_error(c.options, c.kv_dtype, c.impl, kind), c.tol);
     }
   }
+}
+
+// Auto stores Q4_1 blocks, 20 bytes per 32 values against F32's 128;
+// emulated stores the rounded rows as kv_dtype values, as floating storage
+// does.
+TEST(GgmlEngineTest, OffGraphQ4_1AutoStoresBlocks) {
+  constexpr int64_t kDim = 32;
+  const auto bytes = [&](std::vector<kv::KVStorage> storage,
+                         kv::KVQuantImpl impl) {
+    std::optional<kv::KVStorage> codec;
+    if (!storage.empty()) {
+      codec = storage.front();
+    }
+    InstalledCache cache = install_cache(
+        64,
+        64,
+        ScalarType::Float,
+        kDim,
+        {0},
+        std::nullopt,
+        kv::kind::kSingle,
+        std::move(storage),
+        impl);
+    auto host = GgmlEngineHost::create({});
+    auto context = make_context(
+        *host,
+        make_update_and_attend_program(3, 0, false, kDim),
+        cache.options);
+    OffGraphReference reference({0}, kDim, codec);
+    EXPECT_LT(reference.step(*context->compile("forward"), 0, 3), 5e-3f);
+    return context->offgraph_kv_cache_bytes();
+  };
+  const size_t floating = bytes({}, kv::KVQuantImpl::Auto);
+  ASSERT_GT(floating, 0u);
+  EXPECT_EQ(bytes({kv::KVStorage::Q4_1}, kv::KVQuantImpl::Emulated), floating);
+  EXPECT_EQ(
+      bytes({kv::KVStorage::Q4_1}, kv::KVQuantImpl::Auto) * 128, floating * 20);
 }
 
 // kv_codec.h's Q4_1 is ggml's block_q4_1 byte for byte, ties included, and
@@ -5809,6 +5872,25 @@ TEST(GgmlEngineGpuTest, AttentionOnlyKvCachesAreF16) {
       *host, make_cache_attention_program(true, {1, 1, 2, 64}, {1, 8, 2, 64}));
   run_with_zero_inputs(*context);
   EXPECT_EQ(context->f16_kv_cache_bytes(), 2 * 8 * 2 * 64 * 2);
+}
+
+// On a GPU, flash attention reads packed Q4_1 blocks (ggml converts them to
+// F16 itself unless a kernel for the pair is compiled in) and emulated rows
+// cast to F16; both match the codec reference within F16 attention's error
+// (measured about 2e-3) while the cache regrows around stored rows. Head 64:
+// ggml-cuda has no flash-attention kernels for head 32.
+TEST(GgmlEngineGpuTest, OffGraphQ4_1StorageMatchesTheCodecReference) {
+  const GgmlEngineOptions gpu{.device = GgmlDevice::Gpu};
+  for (const auto impl : {kv::KVQuantImpl::Auto, kv::KVQuantImpl::Emulated}) {
+    for (const ScalarType kv_dtype : {ScalarType::Float, ScalarType::Half}) {
+      for (const char* kind : {kv::kind::kSingle, kv::kind::kBatchedCell}) {
+        SCOPED_TRACE(
+            std::to_string(static_cast<int>(impl)) + ", " +
+            std::to_string(static_cast<int>(kv_dtype)) + ", " + kind);
+        EXPECT_LT(q4_1_cache_error(gpu, kv_dtype, impl, kind, 64), 5e-3f);
+      }
+    }
+  }
 }
 
 // Attention shapes the lowering refuses fail to load with its error, rather

@@ -187,6 +187,9 @@ class GgmlEngineContext final : public EngineContext {
   size_t heap_copied_constant_bytes() const;
   // Bytes of F32 KV caches stored in F16 (see f32_gpu_kv_cache_for_testing).
   size_t f16_kv_cache_bytes() const;
+  // Bytes of the off-graph KV cache storage the context binds, as allocated
+  // so far; 0 when it binds none.
+  size_t offgraph_kv_cache_bytes() const;
   // Bytes of the compute buffers every executable of the context shares, and
   // how often they grew: once per method whose worst case needs more room.
   size_t compute_buffer_bytes() const;

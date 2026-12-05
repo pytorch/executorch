@@ -9,6 +9,7 @@
 #pragma once
 
 #include <atomic>
+#include <cfloat>
 #include <stdexcept>
 
 #include <mlx/mlx.h>
@@ -111,10 +112,18 @@ inline ::mlx::core::array emulate_kv_storage(
   }
   // ggml's quantize_row_q4_1_ref: FP32 min and range pick the codes (rounded
   // half up; codes are never negative, so floor(x + 0.5)), FP16 d and min
-  // decode them as q * d + min. A NaN code (a range whose reciprocal
-  // overflows) is 0, as in kv_codec.h.
-  const mx::array lo = mx::min(g, -1, /*keepdims=*/true, s);
-  const mx::array hi = mx::max(g, -1, /*keepdims=*/true, s);
+  // decode them as q * d + min. The extrema start from -/+FLT_MAX and skip
+  // NaN, and a NaN code (a NaN input, or a range whose reciprocal overflows)
+  // is 0, as in kv_codec.h.
+  const mx::array nan = mx::isnan(g, s);
+  const mx::array lo = mx::minimum(
+      mx::min(mx::where(nan, mx::array(FLT_MAX), g, s), -1, true, s),
+      mx::array(FLT_MAX),
+      s);
+  const mx::array hi = mx::maximum(
+      mx::max(mx::where(nan, mx::array(-FLT_MAX), g, s), -1, true, s),
+      mx::array(-FLT_MAX),
+      s);
   const mx::array d = mx::divide(mx::subtract(hi, lo, s), mx::array(15.0f), s);
   const mx::array id = mx::where(
       mx::not_equal(d, mx::array(0.0f), s),
