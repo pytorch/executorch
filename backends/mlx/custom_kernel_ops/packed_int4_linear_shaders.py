@@ -4,172 +4,17 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Metal kernels for BF16 linear and INT8 × INT4 affine GEMM with packed weights."""
+"""Metal kernels for FP16 QMV, FP16 QMM, and INT8 × INT4 affine GEMM."""
 
-UNPACK_CODES = """
+SIGNED_INT4_HEADER = """
 #include <metal_stdlib>
 using namespace metal;
 
-// Even columns occupy the low nibble.
-inline float4 packed_int4_weights(ushort p, float scale, float coefficient) {
-#if defined(PREPACKED_INT4)
+// Even K occupies the low nibble. Round each affine weight once to FP16.
+inline half4 packed_int4_weights(ushort p, float scale, float bias) {
     int4 c = as_type<int4>(uint4(p) << uint4(28, 24, 20, 16)) >> 28;
-    return fma(float4(c), float4(scale), float4(coefficient));
-#else
-    float4 u = float4(p & 15, (p >> 4) & 15, (p >> 8) & 15, p >> 12);
-    return (u + coefficient) * scale;
-#endif
+    return half4(fma(float4(c), float4(scale), float4(bias)));
 }
-"""
-
-HEADER = (
-    UNPACK_CODES
-    + """
-template <int K, int GS, int N>
-inline size_t metadata_index(uint n, uint k) {
-#if defined(PREPACKED_INT4)
-    return size_t(k / GS) * N + n;
-#else
-    return size_t(n) * (K / GS) + k / GS;
-#endif
-}
-
-template <int K>
-inline bfloat4 activation4(device const bfloat* x, uint m, uint k) {
-    return *((device const bfloat4*)(x + size_t(m)*K + k));
-}
-
-// MLX binds single-element metadata in the constant address space.
-template <int K, int GS, int N, typename ScalePtr, typename CoefficientPtr>
-inline float packed_int4_dot(
-        device const bfloat* x, device const uchar* codes, ScalePtr scales,
-        CoefficientPtr coefficients, uint m, uint n, uint lane) {
-    float acc = 0;
-    for (uint k = lane * 8; k < K; k += 32 * 8) {
-        size_t i = size_t(n) * K + k;
-        ushort2 packed = *((device const ushort2*)(codes + i / 2));
-        size_t gi = metadata_index<K, GS, N>(n, k);
-        float scale = float(scales[gi]), coeff = float(coefficients[gi]);
-        for (uint j = 0; j < 2; ++j) {
-            float4 w = float4(bfloat4(packed_int4_weights(packed[j], scale, coeff)));
-            float4 a = float4(activation4<K>(x, m, k + 4*j));
-            for (uint t = 0; t < 4; ++t) acc = fma(a[t], w[t], acc);
-        }
-    }
-    return simd_sum(acc);
-}
-"""
-)
-
-SCALAR = """
-    uint n = thread_position_in_grid.x / 32, m = thread_position_in_grid.y;
-    uint lane = thread_index_in_simdgroup;
-    float sum = packed_int4_dot<K, GS, N>(x, codes, scales, coefficients, m, n, lane);
-    if (lane == 0) out[size_t(m) * N + n] = bfloat(sum);
-"""
-
-# Reuse 16 reconstructed weights per lane across four activation rows.
-WIDE = """
-    constexpr int NV = 4, VPL = 16, CPS = 32 / KL;
-    uint M = 1;
-    for (int d = 0; d + 1 < x_ndim; ++d) M *= x_shape[d];
-    uint lane = thread_index_in_simdgroup, kl = lane % KL;
-    uint n = (threadgroup_position_in_grid.x * 2 + simdgroup_index_in_threadgroup)
-             * CPS + lane / KL;
-    uint m0 = threadgroup_position_in_grid.y * NV;
-    float acc[NV] = {};
-    for (uint k = kl * VPL; k < K; k += KL * VPL) {
-        uint channel = min(n, uint(N - 1));
-        size_t i = size_t(channel) * K + k;
-        ushort4 packed = *((device const ushort4*)(codes + i / 2));
-        size_t gi = metadata_index<K, GS, N>(channel, k);
-        float scale = float(scales[gi]), coeff = float(coefficients[gi]);
-        float4 w[4];
-        #pragma clang loop unroll(full)
-        for (int j = 0; j < 4; ++j)
-            w[j] = float4(bfloat4(packed_int4_weights(packed[j], scale, coeff)));
-        #pragma clang loop unroll(full)
-        for (int v = 0; v < NV; ++v) {
-            device const bfloat4* a = (device const bfloat4*)
-                (x + size_t(min(m0 + v, M - 1)) * K + k);
-            #pragma clang loop unroll(full)
-            for (int j = 0; j < 4; ++j) {
-                float4 av = float4(a[j]);
-                for (int t = 0; t < 4; ++t) acc[v] = fma(av[t], w[j][t], acc[v]);
-            }
-        }
-    }
-    for (int v = 0; v < NV; ++v) {
-        for (int off = KL / 2; off > 0; off /= 2)
-            acc[v] += simd_shuffle_down(acc[v], ushort(off));
-        if (kl == 0 && n < N && m0 + v < M)
-            out[size_t(m0 + v) * N + n] = bfloat(acc[v]);
-    }
-"""
-
-MPP_INCLUDES = """
-#if __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__) && __has_include(<MetalPerformancePrimitives/MetalPerformancePrimitives.h>)
-#include <metal_tensor>
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-using namespace mpp::tensor_ops;
-#define PACKED_INT4_MPP 1
-#endif
-"""
-
-TILE_HEADER = HEADER + MPP_INCLUDES
-
-# Four SIMD groups cooperate on a 64 x 64 output tile. The same dispatch
-# geometry can run a row-wise dot on devices without Metal tensor operations.
-TILED = """
-    constexpr uint BM = 64, BN = 64, BK = 32;
-    uint M = 1;
-    for (int d = 0; d + 1 < x_ndim; ++d) M *= x_shape[d];
-    uint m0 = threadgroup_position_in_grid.y * BM;
-    uint n0 = threadgroup_position_in_grid.x * BN;
-#if defined(PACKED_INT4_MPP)
-    uint tid = thread_index_in_threadgroup;
-    threadgroup bfloat a[BM * BK], b[BN * BK];
-    tensor<threadgroup bfloat, extents<int, BK, BM>, tensor_inline> A(a, extents<int, BK, BM>{});
-    tensor<threadgroup bfloat, extents<int, BK, BN>, tensor_inline> B(b, extents<int, BK, BN>{});
-    constexpr auto desc = matmul2d_descriptor(
-        BM, BN, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<desc, execution_simdgroups<4>> mm;
-    threadgroup float tile[BM * BN];
-    tensor<threadgroup float, extents<int, BN, BM>, tensor_inline>
-        acc(tile, extents<int, BN, BM>{});
-    for (uint j = tid; j < BM * BN; j += 128) tile[j] = 0.f;
-    for (uint k0 = 0; k0 < K; k0 += BK) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint j = tid; j < BM * BK / 8; j += 128) {
-            uint row = j / (BK / 8), k = k0 + j % (BK / 8) * 8;
-            uint m = min(m0 + row, M - 1);
-            ((threadgroup bfloat4*)a)[2*j] = activation4<K>(x,m,k);
-            ((threadgroup bfloat4*)a)[2*j+1] = activation4<K>(x,m,k+4);
-            uint n = min(n0 + row, uint(N - 1));
-            size_t i = size_t(n) * K + k;
-            ushort2 p = *((device const ushort2*)(codes + i / 2));
-            size_t gi = metadata_index<K, GS, N>(n, k);
-            float scale = float(scales[gi]), coeff = float(coefficients[gi]);
-            ((threadgroup bfloat4*)b)[2*j] = bfloat4(packed_int4_weights(p[0], scale, coeff));
-            ((threadgroup bfloat4*)b)[2*j+1] = bfloat4(packed_int4_weights(p[1], scale, coeff));
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        mm.run(A, B, acc);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint j = tid; j < BM * BN; j += 128) {
-        uint m = m0 + j / BN, n = n0 + j % BN;
-        if (m < M && n < N) out[size_t(m) * N + n] = bfloat(tile[j]);
-    }
-#else
-    uint lane = thread_index_in_simdgroup;
-    for (uint j = simdgroup_index_in_threadgroup; j < BM * BN; j += 4) {
-        uint m = m0 + j / BN, n = n0 + j % BN;
-        if (m >= M || n >= N) continue;
-        float sum = packed_int4_dot<K, GS, N>(x, codes, scales, coefficients, m, n, lane);
-        if (lane == 0) out[size_t(m) * N + n] = bfloat(sum);
-    }
-#endif
 """
 
 ACTIVATION_HEADER = """
@@ -199,22 +44,6 @@ inline float activation_scale(device const bfloat* x, uint m, uint tid, uint lan
 inline float4 activation_codes(bfloat4 v, float scale) {
     return clamp(rint(precise::divide(float4(v),float4(scale))), -127.f, 127.f);
 }
-"""
-
-ACTIVATION_QDQ = """
-    uint m = threadgroup_position_in_grid.y, tid = thread_index_in_threadgroup;
-    threadgroup uint scratch[8];
-    float s = activation_scale<K>(x, m, tid, thread_index_in_simdgroup,
-                                  simdgroup_index_in_threadgroup, scratch);
-    if (as_type<uint>(s) == 0x7f800000u) {
-        for (uint i = tid; i < K/4; i += 256)
-            ((device ushort4*)xq)[size_t(m)*(K/4)+i] = ushort4(0x7fc0);
-        return;
-    }
-    for (uint i = tid; i < K/4; i += 256) {
-        size_t j = size_t(m)*(K/4)+i;
-        ((device bfloat4*)xq)[j] = bfloat4(activation_codes(((device const bfloat4*)x)[j], s) * s);
-    }
 """
 
 ACTIVATION_CODES_FP16 = """
@@ -380,8 +209,8 @@ INT8_INT4_AFFINE_GEMM = """
 
 # The delegate expands this include from its pinned MLX JIT library.
 QMM_HEADER = (
-    "#include <mlx/quantized.h>\n#define PREPACKED_INT4 1\n"
-    + UNPACK_CODES
+    "#include <mlx/quantized.h>\n"
+    + SIGNED_INT4_HEADER
     + """
 // Reconstruct the signed checkpoint's group-256 weights in FP16.
 template <>
@@ -389,7 +218,7 @@ inline void QuantizedBlockLoader<half, 64, 32, 40, 1, 128, 256, 4>::load_unsafe(
     float s = float(*scales), b = float(*biases);
     for (short j = 0; j < n_reads / 2; ++j) {
         ushort p = ((const device ushort*)src)[j];
-        ((threadgroup half4*)dst)[j] = half4(packed_int4_weights(p, s, b));
+        ((threadgroup half4*)dst)[j] = packed_int4_weights(p, s, b);
     }
 }
 """
@@ -405,4 +234,43 @@ QMM_T = """
         x_shape[1], codes_shape[0], x_shape[0], x_shape[1],
         threadgroup_position_in_grid, thread_index_in_threadgroup,
         simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+"""
+
+# A SIMD group streams packed weights across up to four token rows.
+QMV = """
+    constexpr int NV = 4, VPL = 16, CPS = 32 / KL;
+    const uint M = x_shape[0];
+    uint lane = thread_index_in_simdgroup, kl = lane % KL;
+    uint n = (threadgroup_position_in_grid.x * 2 + simdgroup_index_in_threadgroup)
+             * CPS + lane / KL;
+    uint m0 = threadgroup_position_in_grid.y * NV;
+    float acc[NV] = {};
+    for (uint k = kl * VPL; k < K; k += KL * VPL) {
+        size_t i = size_t(n) * K + k;
+        ushort4 packed = *((device const ushort4*)(codes + i / 2));
+        size_t gi = size_t(k / 256) * N + n;
+        float scale = float(scales[gi]), coeff = float(coefficients[gi]);
+        float4 w[4];
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < 4; ++j)
+            w[j] = float4(packed_int4_weights(packed[j], scale, coeff));
+        #pragma clang loop unroll(full)
+        for (int v = 0; v < NV; ++v) {
+            if (m0 + v >= M) break;
+            device const half4* a = (device const half4*)
+                (x + size_t(m0 + v) * K + k);
+            #pragma clang loop unroll(full)
+            for (int j = 0; j < 4; ++j) {
+                float4 av = float4(a[j]);
+                for (int t = 0; t < 4; ++t) acc[v] = fma(av[t], w[j][t], acc[v]);
+            }
+        }
+    }
+    for (int v = 0; v < NV; ++v) {
+        if (m0 + v >= M) break;
+        for (int off = KL / 2; off > 0; off /= 2)
+            acc[v] += simd_shuffle_down(acc[v], ushort(off));
+        if (kl == 0)
+            out[size_t(m0 + v) * N + n] = bfloat(acc[v] * s[m0+v]);
+    }
 """
