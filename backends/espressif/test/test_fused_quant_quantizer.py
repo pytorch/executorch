@@ -7,6 +7,7 @@
 import copy
 import math
 import operator
+from dataclasses import replace
 
 import pytest
 import torch
@@ -156,6 +157,53 @@ def test_shared_reads_preserve_existing_annotations(
         (source_node,) = module.graph.find_nodes(op="call_function", target=source)
         assert isinstance(shared, SharedQuantizationSpec)
         assert shared.edge_or_node is source_node
+
+
+@pytest.mark.parametrize(
+    "dtype, quant_min, quant_max, shared",
+    [
+        (torch.int8, -128, 127, True),
+        (torch.int8, -127, 127, False),
+        (torch.int16, -32768, 32767, False),
+    ],
+    ids=["compatible", "different_range", "different_dtype"],
+)
+def test_shared_reads_from_caller_observed_output(dtype, quant_min, quant_max, shared):
+    class Model(torch.nn.Module):
+        def forward(self, x, y):
+            return torch.relu(x).reshape(-1) * y
+
+    module = (
+        torch.export.export(Model(), (torch.ones(2, 3), torch.ones(6)))
+        .run_decompositions()
+        .module()
+    )
+    (source,) = module.graph.find_nodes(
+        op="call_function", target=torch.ops.aten.relu.default
+    )
+    output_qspec = replace(
+        get_symmetric_quantization_config().input_activation,
+        dtype=dtype,
+        quant_min=quant_min,
+        quant_max=quant_max,
+    )
+    annotation = QuantizationAnnotation(output_qspec=output_qspec, _annotated=True)
+    source.meta[Q_ANNOTATION_KEY] = annotation
+    get_esp_fused_quant_quantizer().annotate(module)
+    assert source.meta[Q_ANNOTATION_KEY] is annotation
+    assert annotation.output_qspec is output_qspec
+
+    (mul,) = module.graph.find_nodes(
+        op="call_function", target=torch.ops.aten.mul.Tensor
+    )
+    qspec = mul.meta[Q_ANNOTATION_KEY].input_qspec_map[mul.args[0]]
+    if shared:
+        assert isinstance(qspec, SharedQuantizationSpec)
+        assert qspec.edge_or_node is source
+    else:
+        assert isinstance(qspec, QuantizationSpec)
+        assert qspec.dtype == torch.int8
+        assert (qspec.quant_min, qspec.quant_max) == (-128, 127)
 
 
 @pytest.mark.parametrize(
