@@ -15,6 +15,8 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+
 using namespace ::testing;
 
 class OpMaxPool2DWithIndicesOutTest : public OperatorTest {
@@ -39,6 +41,66 @@ class OpMaxPool2DWithIndicesOutTest : public OperatorTest {
         ceil_mode,
         out,
         indices);
+  }
+
+  template <executorch::aten::ScalarType DTYPE>
+  void test_nan_propagates() {
+    torch::executor::testing::TensorFactory<DTYPE> tf;
+    torch::executor::testing::TensorFactory<executorch::aten::ScalarType::Long>
+        tfLong;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    int64_t kernel_size[] = {2, 2};
+    int64_t stride[] = {2, 2};
+    int64_t padding[] = {0, 0};
+    int64_t dilation[] = {1, 1};
+
+    // NaN in the second and in the last position of their windows.
+    executorch::aten::Tensor in = tf.make(
+        {1, 1, 4, 4},
+        {0, nan, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, nan});
+    executorch::aten::Tensor out = tf.zeros({1, 1, 2, 2});
+    executorch::aten::Tensor indices = tfLong.zeros({1, 1, 2, 2});
+    op_max_pool2d_with_indices_out(
+        in, kernel_size, stride, padding, dilation, false, out, indices);
+    EXPECT_TENSOR_EQ(out, tf.make({1, 1, 2, 2}, {nan, 7, 13, nan}));
+    EXPECT_TENSOR_EQ(indices, tfLong.make({1, 1, 2, 2}, {1, 7, 13, 15}));
+
+    // Two NaN in one window: as in eager, the index of the last one.
+    in = tf.make({1, 1, 2, 2}, {1, nan, nan, 0});
+    out = tf.zeros({1, 1, 1, 1});
+    indices = tfLong.zeros({1, 1, 1, 1});
+    op_max_pool2d_with_indices_out(
+        in, kernel_size, stride, padding, dilation, false, out, indices);
+    EXPECT_TENSOR_EQ(out, tf.make({1, 1, 1, 1}, {nan}));
+    EXPECT_TENSOR_EQ(indices, tfLong.make({1, 1, 1, 1}, {2}));
+
+    // Padding, dilation and ceil_mode, with NaN in the first, middle and last
+    // positions of the input.
+    executorch::aten::Tensor in5 = tf.make(
+        {1, 1, 5, 5}, {nan, 1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, nan,
+                       13,  14, 15, 16, 17, 18, 19, 20, 21, 22, 23, nan});
+    int64_t kernel_3[] = {3, 3};
+    int64_t stride_1[] = {1, 1};
+    int64_t padding_1[] = {1, 1};
+    int64_t dilation_2[] = {2, 2};
+    out = tf.zeros({1, 1, 3, 3});
+    indices = tfLong.zeros({1, 1, 3, 3});
+    op_max_pool2d_with_indices_out(
+        in5, kernel_3, stride_1, padding_1, dilation_2, false, out, indices);
+    EXPECT_TENSOR_EQ(
+        out, tf.make({1, 1, 3, 3}, {18, 19, 18, 23, nan, 23, 18, 19, 18}));
+    EXPECT_TENSOR_EQ(
+        indices,
+        tfLong.make({1, 1, 3, 3}, {18, 19, 18, 23, 24, 23, 18, 19, 18}));
+
+    out = tf.zeros({1, 1, 3, 3});
+    indices = tfLong.zeros({1, 1, 3, 3});
+    op_max_pool2d_with_indices_out(
+        in5, kernel_size, stride, padding_1, dilation, true, out, indices);
+    EXPECT_TENSOR_EQ(
+        out, tf.make({1, 1, 3, 3}, {nan, 2, 4, 10, nan, 14, 20, 22, nan}));
+    EXPECT_TENSOR_EQ(
+        indices, tfLong.make({1, 1, 3, 3}, {0, 2, 4, 10, 12, 14, 20, 22, 24}));
   }
 
   template <executorch::aten::ScalarType DTYPE>
@@ -406,4 +468,11 @@ TEST_F(
       context_,
       op_max_pool2d_with_indices_out(
           in, kernel_size, stride, padding, dilation, false, out, indices));
+}
+
+TEST_F(OpMaxPool2DWithIndicesOutTest, NanPropagates) {
+#define TEST_ENTRY(ctype, dtype) \
+  test_nan_propagates<executorch::aten::ScalarType::dtype>();
+  ET_FORALL_FLOATHBF16_TYPES(TEST_ENTRY);
+#undef TEST_ENTRY
 }
