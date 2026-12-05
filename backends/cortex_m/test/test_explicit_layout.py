@@ -19,6 +19,7 @@ _LEGACY_SPATIAL_OPS = {
     exir_ops.edge.cortex_m.quantized_depthwise_conv2d.default,
     exir_ops.edge.cortex_m.quantized_transpose_conv2d.default,
     exir_ops.edge.cortex_m.quantized_avg_pool2d.default,
+    exir_ops.edge.cortex_m.quantized_avg_pool2d_ceil.default,
     exir_ops.edge.cortex_m.quantized_max_pool2d.default,
 }
 

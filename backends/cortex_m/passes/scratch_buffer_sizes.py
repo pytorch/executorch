@@ -290,6 +290,14 @@ def cmsis_nn_avgpool_buffer_size(
 
 
 _target_to_buffer_sizes_registry: dict[Any, BufferSizeFunction] = {
+    exir_ops.edge.cortex_m.quantized_avg_pool2d.default: cmsis_nn_avgpool_buffer_size,
+    exir_ops.edge.cortex_m.quantized_avg_pool2d_ceil.default: cmsis_nn_avgpool_buffer_size,
+    exir_ops.edge.cortex_m.quantized_avg_pool2d_nhwc.default: partial(
+        cmsis_nn_avgpool_buffer_size, nhwc_logical=True
+    ),
+    exir_ops.edge.cortex_m.quantized_avg_pool2d_nhwc_ceil.default: partial(
+        cmsis_nn_avgpool_buffer_size, nhwc_logical=True
+    ),
     exir_ops.edge.cortex_m.quantized_conv2d.default: cmsis_nn_conv_buffer_size,
     exir_ops.edge.cortex_m.quantized_conv2d_nhwc.default: partial(
         cmsis_nn_conv_buffer_size, nhwc_logical=True
@@ -308,10 +316,6 @@ _target_to_buffer_sizes_registry: dict[Any, BufferSizeFunction] = {
     exir_ops.edge.cortex_m.quantized_transpose_conv2d.default: cmsis_nn_transpose_conv_buffer_size,
     exir_ops.edge.cortex_m.quantized_transpose_conv2d_nhwc.default: partial(
         cmsis_nn_transpose_conv_buffer_size, nhwc_logical=True
-    ),
-    exir_ops.edge.cortex_m.quantized_avg_pool2d.default: cmsis_nn_avgpool_buffer_size,
-    exir_ops.edge.cortex_m.quantized_avg_pool2d_nhwc.default: partial(
-        cmsis_nn_avgpool_buffer_size, nhwc_logical=True
     ),
 }
 

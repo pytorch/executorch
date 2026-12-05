@@ -7,7 +7,7 @@
 
 import math
 import operator
-from typing import cast, Optional
+from typing import Any, cast, Optional
 
 import executorch.backends.cortex_m.ops.operators  # noqa
 import executorch.backends.transforms.channels_last_ops  # noqa: F401
@@ -108,6 +108,22 @@ def _indices_tensor_meta(output_tensor_meta):
     return output_tensor_meta._replace(
         dtype=torch.int64, is_quantized=False, qparams={}
     )
+
+
+def _pooling_output_size(
+    input_size: int,
+    kernel_size: int,
+    stride: int,
+    padding: int,
+    ceil_mode: bool,
+) -> int:
+    numerator = input_size + 2 * padding - kernel_size
+    output_size = numerator // stride + 1
+    if ceil_mode and numerator % stride != 0:
+        output_size += 1
+    if ceil_mode and (output_size - 1) * stride >= input_size + padding:
+        output_size -= 1
+    return output_size
 
 
 def _restore_max_pool2d_with_indices_fallback(
@@ -940,6 +956,39 @@ def _get_avg_pool2d_replacement(
     avg_padding = padding
     if count_include_pad and any(padding):
         pad_h, pad_w = padding
+        if ceil_mode:
+            input_tensor = get_first_fake_tensor(input_node)
+            output_tensor = get_first_fake_tensor(node)
+            if explicit_nhwc:
+                input_h, input_w = int(input_tensor.shape[1]), int(
+                    input_tensor.shape[2]
+                )
+                output_h, output_w = int(output_tensor.shape[1]), int(
+                    output_tensor.shape[2]
+                )
+            else:
+                input_h, input_w = int(input_tensor.shape[2]), int(
+                    input_tensor.shape[3]
+                )
+                output_h, output_w = int(output_tensor.shape[2]), int(
+                    output_tensor.shape[3]
+                )
+            padded_h = _pooling_output_size(
+                input_h + 2 * pad_h,
+                kernel_size[0],
+                stride[0],
+                0,
+                True,
+            )
+            padded_w = _pooling_output_size(
+                input_w + 2 * pad_w,
+                kernel_size[1],
+                stride[1],
+                0,
+                True,
+            )
+            if (padded_h, padded_w) != (output_h, output_w):
+                return None
         if explicit_nhwc:
             pre_pad = post_pad = [0, pad_h, pad_w, 0]
         else:
@@ -955,25 +1004,41 @@ def _get_avg_pool2d_replacement(
 
     scratch = _create_uninitialized_alloc_node(node, exported_program)
 
-    new_args = (
-        input_node,
-        kernel_size,
-        stride,
-        avg_padding,
-        ceil_mode,
-        int(input_zp),
-        int(output_mult),
-        int(output_shift),
-        scratch,
-    )
-    return DialectNodeSpec(
-        (
+    new_args: tuple[Any, ...]
+    if ceil_mode:
+        new_args = (
+            input_node,
+            kernel_size,
+            stride,
+            avg_padding,
+            int(input_zp),
+            int(output_mult),
+            int(output_shift),
+            scratch,
+        )
+        pool = (
+            exir_ops.edge.cortex_m.quantized_avg_pool2d_nhwc_ceil.default
+            if explicit_nhwc
+            else exir_ops.edge.cortex_m.quantized_avg_pool2d_ceil.default
+        )
+    else:
+        new_args = (
+            input_node,
+            kernel_size,
+            stride,
+            avg_padding,
+            False,
+            int(input_zp),
+            int(output_mult),
+            int(output_shift),
+            scratch,
+        )
+        pool = (
             exir_ops.edge.cortex_m.quantized_avg_pool2d_nhwc.default
             if explicit_nhwc
             else exir_ops.edge.cortex_m.quantized_avg_pool2d.default
-        ),
-        new_args,
-    )
+        )
+    return DialectNodeSpec(pool, new_args)
 
 
 @AtenToCortexMPass.register_dialect_substitution(
