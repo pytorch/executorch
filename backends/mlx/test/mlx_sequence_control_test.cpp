@@ -7,6 +7,7 @@
  */
 
 // Direct, op-level SequenceControl tests; requires Apple Silicon / Metal.
+#include "MLXBatchedCache.h"
 #include "MLXCellCache.h"
 #include "MLXSequenceCache.h"
 #include "backend_options.h"
@@ -1031,6 +1032,39 @@ TEST(MLXKVCodecTest, EmulatedStorageMatchesTheCodecReference) {
       std::runtime_error);
 }
 
+// NaN inputs follow the reference too: Q4_1's extrema skip them, so a group
+// of ones holding a NaN stays ones, while Q4_GS32_ZPF16 turns the group into
+// NaNs; an all-NaN group decodes to NaNs in both.
+TEST(MLXKVCodecTest, EmulatedStorageTreatsNaNLikeTheCodecReference) {
+  using namespace ::mlx::core;
+  constexpr int kDim = 64;
+  const Device gpu(Device::gpu);
+  std::vector<float> rows(2 * kDim, 1.0f);
+  rows[7] = NAN;
+  for (int j = 32; j < 64; ++j) {
+    rows[j] = NAN;
+  }
+  for (int j = 0; j < kDim; ++j) {
+    rows[kDim + j] = 0.25f * static_cast<float>(j % 17) - 1.0f;
+  }
+  rows[kDim] = NAN;
+  for (const auto storage :
+       {cache::KVStorage::Q4_1, cache::KVStorage::Q4_GS32_ZPF16}) {
+    SCOPED_TRACE(static_cast<int>(storage));
+    const std::vector<float> want = codec_reference(storage, rows, kDim);
+    const array x(rows.data(), Shape{1, 1, 2, kDim});
+    array y = contiguous(emulate_kv_storage(x, storage, gpu), false, gpu);
+    eval(y);
+    const float* got = y.data<float>();
+    size_t mismatches = 0;
+    for (size_t i = 0; i < want.size(); ++i) {
+      const bool both_nan = std::isnan(got[i]) && std::isnan(want[i]);
+      mismatches += !both_nan && got[i] != want[i];
+    }
+    EXPECT_EQ(mismatches, 0u);
+  }
+}
+
 TEST(MLXSequenceControlFactoryTest, QuantizedStorageRefusesWhatItCannotStore) {
   // Quantized storage needs whole 32-value groups along head_dim.
   auto args = flat_config(8, 1, 2, 48, static_cast<int>(ScalarType::Float));
@@ -1048,6 +1082,21 @@ TEST(MLXSequenceControlFactoryTest, QuantizedStorageRefusesWhatItCannotStore) {
   EXPECT_NO_THROW(MLXSequenceCache(args.geometry, args.config));
   args.config.layer_storage = {cache::KVStorage::Q4_1};
   EXPECT_ANY_THROW(MLXSequenceCache(args.geometry, args.config));
+}
+
+TEST(MLXSequenceControlFactoryTest, StorageListNeedsOneEntryPerLayer) {
+  auto args = flat_config(8, 1, 2, 32, static_cast<int>(ScalarType::Float));
+  for (const auto& storage :
+       {std::vector<cache::KVStorage>(2, cache::KVStorage::FP32),
+        std::vector<cache::KVStorage>(2, cache::KVStorage::Q4_1)}) {
+    args.config.layer_storage = storage;
+    EXPECT_ANY_THROW(MLXSequenceCache(args.geometry, args.config));
+    EXPECT_ANY_THROW(MLXCellCache(args.geometry, args.config));
+    EXPECT_ANY_THROW(MLXBatchedCache(args.geometry, args.config));
+  }
+  args.config.layer_storage = {cache::KVStorage::FP32};
+  EXPECT_NO_THROW(MLXSequenceCache(args.geometry, args.config));
+  EXPECT_NO_THROW(MLXBatchedCache(args.geometry, args.config));
 }
 
 INSTANTIATE_TEST_SUITE_P(
