@@ -14,8 +14,9 @@ reconstructed weight before multiplication.
 packed_int4_linear consumes post-QDQ activations. packed_8da4w_linear takes
 raw BF16 activations and quantizes each token to signed INT8 with an FP16-rounded
 scale. The BF16 path rounds the reconstructed activations and weights before the
-dot. On GPUs without NAX, eligible prefill uses MLX's transposed quantized matrix multiply
-with BF16 activations and BF16-rounded weights.
+dot. On GPUs without NAX, eligible prefill uses MLX's stock FP16 affine matmul on
+BF16-rounded activations. Each half of a 256-weight group shares its original
+scale and an FP16 bias computed from the original scale and offset.
 On NAX GPUs, at least 16 rows and constant group-256 weights with N divisible
 by 64 and N*K < 2**31 select an INT8 × INT4 affine GEMM. It fits one gain per
 token and applies weight scales and offsets after the integer dots. Consequently
@@ -208,16 +209,29 @@ def _emit_activation_qdq(P, x, leading, k, rows):
     return xq
 
 
+def _fp16_weights_in_range(scale: Tensor, offset: Tensor) -> bool:
+    # The QMM normalizes each activation row to a peak below two. Bound
+    # every possible dot using the endpoints of each unsigned INT4 group.
+    limit = torch.finfo(torch.float16)
+    s = scale.float().abs()
+    z = offset.float()
+    peak = torch.maximum(z.abs(), (z + 15).abs()) * s
+    return bool(
+        ((peak == 0) | (peak >= limit.tiny)).all()
+        and (peak.sum(dim=1) * (2 * 256) < limit.max).all()
+    )
+
+
 def _qmm_prefill_enabled(P):
     # Resolve the branch on the executing GPU, including for cross-device exports.
-    key = "packed_int4_linear_use_qmm"
+    key = "packed_int4_linear_use_fp16_qmm"
     first_use = key not in P.extra_constants
     flag = P.make_or_get_constant(key, torch.tensor(0, dtype=torch.int32))
     if first_use:
         one = IntOrVid.from_literal(1)
         _emit_kernel(
             P,
-            "use_qmm",
+            "use_fp16_qmm",
             "out[0] = PACKED_INT4_USE_QMM;",
             shaders.PREFILL_FEATURES,
             {"initial": flag},
@@ -387,7 +401,10 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
         )
 
     def prefill():
-        emit_if_else(P, _qmm_prefill_enabled(P), qmm_prefill, packed_prefill)
+        if _fp16_weights_in_range(ws, wo):
+            emit_if_else(P, _qmm_prefill_enabled(P), qmm_prefill, packed_prefill)
+        else:
+            packed_prefill()
 
     def prepacked_linear():
         emit_if_else(P, emit_floordiv(P, rows, lit(16)), prefill, packed_linear)

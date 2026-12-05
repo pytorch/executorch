@@ -353,6 +353,7 @@ class PrefillMatrixTest(OpTestCase):
                 65, 4160, 1, force_fallback=True
             ),  # Wide projection with a partial row tile.
             QmmDispatchTest(),
+            ActivationRangeTest(),
             WeightRangeTest(),
             WeightRangeTest(large_weights=True),
             WideWeightRangeTest(),
@@ -368,7 +369,12 @@ class PrefillMatrixTest(OpTestCase):
         codes = torch.randint(
             256, (self.channels, self.k // 2), dtype=torch.uint8, generator=gen
         )
-        scale = torch.rand(self.channels, self.groups, generator=gen).half()
+        # Exercise QMM here. The range fixtures below cover subnormal codebooks.
+        scale = (
+            torch.rand(self.channels, self.groups, generator=gen)
+            .clamp_min(torch.finfo(torch.float16).tiny)
+            .half()
+        )
         offset = (torch.rand(self.channels, self.groups, generator=gen) * 6 - 8).half()
         # Exact BF16 operand rounding leaves 2**-11 in the witness channel;
         # the integer dot with the same nibble codes cancels exactly.
@@ -388,6 +394,9 @@ class PrefillMatrixTest(OpTestCase):
         codes[2, 0] = 3
         scale[2].fill_(1.00390625)
         offset[2].zero_()
+        # These two witnesses use only the first code. Give their empty groups
+        # zero scale so the codebook range also reflects that sparsity.
+        scale[1:3, 1:] = 0
         self.weight = Int4WeightInt8ActTensor(codes, scale, offset, 256)
         return ConstantPackedLinear(codes, scale, offset)
 
@@ -429,7 +438,24 @@ class PrefillMatrixTest(OpTestCase):
             if use_dtype_tolerances
             else (self.rtol, self.atol)
         )
-        passed, message = compare_outputs(expected, actual, rtol=rtol, atol=atol)
+        if (
+            not use_affine
+            and self.rows >= 16
+            and self.expected_node_counts.get("PackedInt4QmmNode", 0)
+        ):
+            if (
+                actual[0].shape != expected[0].shape
+                or actual[0].dtype != expected[0].dtype
+            ):
+                return False, "Stock FP16 output shape or dtype differs from TorchAO"
+            # Bound the error of the actual device result on identical operands.
+            (m5,) = load_tensors_from_bin(self.get_test_dir() / "affine_expected.bin")
+            error = (actual[0].float() - expected[0].float()).norm()
+            limit = (m5.float() - expected[0].float()).norm()
+            passed = bool(error <= limit)
+            message = f"FP16 error {error.item()} vs M5 error {limit.item()}"
+        else:
+            passed, message = compare_outputs(expected, actual, rtol=rtol, atol=atol)
         if passed:
             for row, col in ((0, 2), (3, 1)):
                 if row < self.rows:
@@ -484,7 +510,7 @@ class PrefillMatrixTest(OpTestCase):
 
 
 class QmmDispatchTest(PrefillMatrixTest):
-    """Make the BF16 QMM observable even when the BF16 fallback agrees exactly."""
+    """Make QMM dispatch observable on a fixture where all paths agree exactly."""
 
     def __init__(self):
         super().__init__(16, 64, 1, force_fallback=True)
@@ -531,11 +557,38 @@ class QmmDispatchTest(PrefillMatrixTest):
     compare_with_actual = OpTestCase.compare_with_actual
 
 
+class ActivationRangeTest(PrefillMatrixTest):
+    """Keep large and tiny BF16 activation rows on the stock FP16 path."""
+
+    def __init__(self):
+        super().__init__(16, 64, 1, force_fallback=True)
+        self.name += "_activation_range"
+
+    def create_model(self):
+        # Each output channel reads only its corresponding input.
+        weights = torch.eye(64, 256, dtype=torch.uint8)
+        codes = weights[:, ::2] | (weights[:, 1::2] << 4)
+        scale = torch.full((64, 1), 0.5, dtype=torch.float16)
+        return ConstantPackedLinear(codes, scale, torch.zeros_like(scale))
+
+    def create_inputs(self):
+        x = torch.ones(self.rows, self.k, dtype=torch.bfloat16)
+        x[0] *= 2**18
+        x[1] *= 2**-24
+        x[2].zero_()
+        return (x,)
+
+    compute_expected_outputs = OpTestCase.compute_expected_outputs
+    compare_with_actual = OpTestCase.compare_with_actual
+    rtol = atol = 0
+
+
 class WeightRangeTest(PrefillMatrixTest):
     """Reconstruct tiny and large group weights directly into BF16."""
 
     def __init__(self, *, large_weights=False):
         super().__init__(65, force_fallback=True)
+        self.expected_node_counts = {"MetalKernelNode": 2, "PackedInt4QmmNode": 0}
         self.large_weights = large_weights
         self.name += "_large_weights" if large_weights else "_tiny_weights"
 
@@ -570,6 +623,7 @@ class WideWeightRangeTest(PrefillMatrixTest):
 
     def __init__(self):
         super().__init__(65, force_fallback=True)
+        self.expected_node_counts = {"MetalKernelNode": 2, "PackedInt4QmmNode": 0}
         self.name += "_wide_weight_range"
 
     def create_model(self):

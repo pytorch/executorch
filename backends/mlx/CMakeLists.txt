@@ -375,11 +375,6 @@ add_dependencies(mlxdelegate mlx_schema)
 # mlx is an imported target, so a dependency on it would not order the build.
 # Depend on mlx_external directly so libmlx.a exists before mlxdelegate links.
 add_dependencies(mlxdelegate mlx_external)
-# The native MLX command encoder takes metal-cpp types. MLX fetches these
-# headers as part of its external build.
-target_include_directories(
-  mlxdelegate SYSTEM PRIVATE ${_mlx_binary_dir}/_deps/metal_cpp-src
-)
 
 # The Apple framework build reads each static library straight from the target
 # output directory (it merges them without an install step), but libmlx.a is

@@ -79,6 +79,13 @@ void bind_nax_capability(MLXProgram& program) {
       if (!kernel) {
         continue;
       }
+      // Older exports did not check the FP16 range. Use their embedded
+      // portable prefill branch, which reconstructs the weights in BF16.
+      if (kernel->name == "packed_int4_linear_use_qmm") {
+        static const auto portable =
+            std::make_shared<const std::string>("out[0] = 0;");
+        kernel->source = portable;
+      }
       for (size_t i = 0; i < kernel->template_arg_names.size(); ++i) {
         if (kernel->template_arg_names[i] == kDeviceHasNaxArg) {
           if (kernel->template_arg_kinds.at(i) != 1) {
