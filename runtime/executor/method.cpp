@@ -1653,6 +1653,15 @@ Method::set_output_data_ptr(void* buffer, size_t size, size_t output_idx) {
       size,
       tensor_meta->nbytes());
 
+  ET_CHECK_OR_RETURN_ERROR(
+      buffer != nullptr || tensor_meta->nbytes() == 0,
+      InvalidArgument,
+      "Output %" ET_PRIsize_t
+      " buffer must not be null for non-empty output of %" ET_PRIsize_t
+      " bytes.",
+      output_idx,
+      tensor_meta->nbytes());
+
   // Set data
   return internal::set_tensor_data(t, buffer, size);
 }
@@ -1876,6 +1885,57 @@ Error Method::experimental_reset_execution() {
   return reset_execution(); // @lint-ignore CLANGTIDY facebook-hte-Deprecated
 }
 
+Error Method::validate_outputs() const {
+  const size_t n_output = outputs_size();
+  for (size_t i = 0; i < n_output; ++i) {
+    const EValue& output = get_output(i);
+    if (!output.isTensor() || output.toTensor().const_data_ptr() != nullptr) {
+      continue;
+    }
+
+    const size_t output_value_idx = get_output_index(i);
+    // In ATen mode, DYNAMIC_UNBOUND outputs intentionally start with a null
+    // data pointer and are dynamically allocated by kernels during execution.
+    const auto* s_tensor =
+        serialization_plan_->values()->Get(output_value_idx)->val_as_Tensor();
+    if (s_tensor != nullptr &&
+        s_tensor->shape_dynamism() ==
+            executorch_flatbuffer::TensorShapeDynamism::DYNAMIC_UNBOUND) {
+      continue;
+    }
+
+    // An output aliasing an already-set input (e.g. a 0-element dynamic input
+    // whose shared data pointer is null) is managed through set_input().
+    bool aliases_set_input = false;
+    const size_t n_input = inputs_size();
+    for (size_t j = 0; j < n_input; ++j) {
+      if (get_input_index(j) == output_value_idx && input_set_[j]) {
+        aliases_set_input = true;
+        break;
+      }
+    }
+    if (aliases_set_input) {
+      continue;
+    }
+
+    auto tensor_meta = this->method_meta().output_tensor_meta(i);
+    ET_CHECK_OK_OR_RETURN_ERROR(
+        tensor_meta.error(),
+        "Error getting tensor metadata at output %" ET_PRIsize_t,
+        i);
+    if (!tensor_meta->is_memory_planned() && tensor_meta->nbytes() > 0) {
+      ET_LOG(
+          Error,
+          "Output %" ET_PRIsize_t
+          " is not memory planned and its data pointer has not been set. "
+          "Call set_output_data_ptr() before executing.",
+          i);
+      return Error::InvalidState;
+    }
+  }
+  return Error::Ok;
+}
+
 // Log all the outputs of this method to the event tracer.
 void Method::log_outputs() {
 #ifdef ET_EVENT_TRACER_ENABLED
@@ -1911,6 +1971,10 @@ Error Method::step() {
   // If chain_step_ is on n_chains_, then we have no instructions run.
   if (step_state_.chain_idx == n_chains_) {
     return Error::EndOfMethod;
+  }
+
+  if (step_state_.chain_idx == 0 && step_state_.instr_idx == 0) {
+    ET_CHECK_OK_OR_RETURN_ERROR(validate_outputs());
   }
 
   auto num_instructions =
@@ -1967,6 +2031,7 @@ Error Method::execute() {
         "Input %" ET_PRIsize_t " has not been set.",
         i);
   }
+  ET_CHECK_OK_OR_RETURN_ERROR(validate_outputs());
   ET_LOG(Debug, "Executing method: %s.", method_meta().name());
   if (temp_allocator_ != nullptr) {
     temp_allocator_->reset();

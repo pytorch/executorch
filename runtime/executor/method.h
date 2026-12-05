@@ -447,6 +447,12 @@ class Method final {
       InstructionArgs args,
       size_t n_args);
 
+  /**
+   * Verifies that all non-memory-planned output tensors with non-zero size
+   * have a valid data pointer before execution begins.
+   */
+  ET_NODISCARD Error validate_outputs() const;
+
   void log_outputs();
 };
 
