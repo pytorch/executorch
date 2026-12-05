@@ -42,7 +42,7 @@ from executorch.exir import ExecutorchProgramManager, ExportedProgram
 from executorch.exir.lowered_backend_module import LoweredBackendModule
 from torch.fx.node import Node
 from torch.overrides import TorchFunctionMode
-from tosa.TosaGraph import TosaGraph  # type: ignore[import-untyped]
+from tosa_tools import tosa_serializer as ts
 
 logger = logging.getLogger(__name__)
 
@@ -1062,11 +1062,13 @@ def dbg_tosa_fb_to_json(tosa_fb: bytes) -> Dict:
     tosa_input_file = os.path.join(tmp, "output.tosa")
     with open(tosa_input_file, "wb") as f:
         f.write(tosa_fb)
-    tosa_graph = TosaGraph.GetRootAsTosaGraph(tosa_fb)
-    version = tosa_graph.Version()
-    major = version._Major()
-    minor = version._Minor()
-    patch = version._Patch()
+    tosa_graph = ts.TosaSerializer()
+    if not tosa_graph.deserializeFlatbuffer(bytes(tosa_fb)):
+        raise ValueError("Invalid or unsupported TOSA FlatBuffer")
+    version = tosa_graph.getGraphTosaVersion()
+    major = version._major
+    minor = version._minor
+    patch = version._patch
     if not ((major == 1 and minor <= 1)):
         raise RuntimeError(
             f"Unsupported version in TOSA flatbuffer: version={major}.{minor}.{patch}"
