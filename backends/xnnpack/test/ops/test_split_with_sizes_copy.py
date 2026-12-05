@@ -13,6 +13,9 @@ from executorch.backends.xnnpack.test.tester.tester import ToEdgeTransformAndLow
 
 SPLIT = "executorch_exir_dialects_edge__ops_aten_split_with_sizes_copy_default"
 DELEGATE = "torch.ops.higher_order.executorch_call_delegate"
+DEQUANT_PER_CHANNEL = (
+    "executorch_exir_dialects_edge__ops_quantized_decomposed_dequantize_per_channel"
+)
 DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
 
@@ -53,6 +56,25 @@ class QuantizedSplit(torch.nn.Module):
         return tuple(
             ops.quantize_per_tensor.default(
                 part, self.output_scale, self.output_zero_point, -128, 127, torch.int8
+            )
+            for part in torch.split(x, [3, 5], 2)
+        )
+
+
+class PerChannelQuantizedSplit(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("scales", torch.tensor([0.25, 0.5, 0.75, 1.0]))
+        self.register_buffer("zero_points", torch.zeros(4, dtype=torch.int64))
+
+    def forward(self, x):
+        ops = torch.ops.quantized_decomposed
+        x = ops.dequantize_per_channel.default(
+            x, self.scales, self.zero_points, 1, -128, 127, torch.int8
+        )
+        return tuple(
+            ops.quantize_per_channel.default(
+                part, self.scales, self.zero_points, 1, -128, 127, torch.int8
             )
             for part in torch.split(x, [3, 5], 2)
         )
@@ -115,20 +137,28 @@ class TestSplitWithSizesCopy(unittest.TestCase):
             .check_count({SPLIT: 1})
         )
 
-    def test_fp32_split_after_conv(self):
-        for sizes, dim in (([4, 2], 1), ([2, 3], 2), ([1, 1, 3], 3), ([3, 2], -1)):
-            with self.subTest(dim=dim):
-                inputs = (torch.randn(1, 2, 5, 5),)
-                (
-                    lower(ConvSplit(sizes, dim).eval(), inputs)
+    def _test_conv_split(self, module, xnnpack_node_count=None):
+        for dtype in (torch.float32, torch.float16):
+            with self.subTest(dtype=dtype):
+                inputs = (torch.randn(1, 2, 5, 5).to(dtype),)
+                tolerance = 1e-3 if dtype == torch.float32 else 5e-2
+                tester = (
+                    lower(module.to(dtype).eval(), inputs)
                     .check_count({DELEGATE: 1})
                     .check_not([SPLIT])
-                    .to_executorch()
-                    .serialize()
-                    .run_method_and_compare_outputs(inputs=inputs)
+                )
+                if xnnpack_node_count is not None:
+                    tester.check_xnnpack_node_count(xnnpack_node_count)
+                tester.to_executorch().serialize().run_method_and_compare_outputs(
+                    inputs=inputs, atol=tolerance, rtol=tolerance
                 )
 
-    def test_fp32_conv_split_conv(self):
+    def test_split_after_conv(self):
+        for sizes, dim in (([4, 2], 1), ([2, 3], 2), ([1, 1, 3], 3), ([3, 2], -1)):
+            with self.subTest(dim=dim):
+                self._test_conv_split(ConvSplit(sizes, dim))
+
+    def test_conv_split_conv(self):
         class ConvSplitConv(torch.nn.Module):
             def __init__(self):
                 super().__init__()
@@ -140,15 +170,8 @@ class TestSplitWithSizesCopy(unittest.TestCase):
                 a, b = torch.split(self.conv(x), [4, 2], 1)
                 return self.conv_a(a) + self.conv_b(b)
 
-        inputs = (torch.randn(1, 2, 5, 5),)
-        (
-            lower(ConvSplitConv().eval(), inputs)
-            .check_count({DELEGATE: 1})
-            .check_not([SPLIT])
-            .check_xnnpack_node_count({"XNNStaticSlice": 2, "XNNStaticTranspose": 2})
-            .to_executorch()
-            .serialize()
-            .run_method_and_compare_outputs(inputs=inputs)
+        self._test_conv_split(
+            ConvSplitConv(), {"XNNStaticSlice": 2, "XNNStaticTranspose": 2}
         )
 
     def test_quantized_split(self):
@@ -172,6 +195,15 @@ class TestSplitWithSizesCopy(unittest.TestCase):
                 tester.to_executorch().serialize().run_method_and_compare_outputs(
                     inputs=inputs, atol=0, rtol=0
                 )
+
+    def test_per_channel_quantized_split_is_not_folded(self):
+        inputs = (torch.arange(-32, 32, dtype=torch.int8).reshape(2, 4, 8),)
+        (
+            Tester(PerChannelQuantizedSplit(), inputs)
+            .export()
+            .to_edge_transform_and_lower()
+            .check_count({SPLIT: 0, DEQUANT_PER_CHANNEL: 1, DELEGATE: 1})
+        )
 
     def test_dynamic_shape_stays_portable(self):
         batch = torch.export.Dim("batch", min=2, max=5)
