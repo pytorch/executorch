@@ -270,8 +270,7 @@ class SharedMetadataTest(OpTestCase):
 
     def generate_test_files(self, verbose=False):
         files = super().generate_test_files(verbose=verbose)
-        # Only the integer GEMM reads the biases. Inspect the actual export
-        # so a shared bias also fails this test on GPUs without NAX.
+        # Each scale/offset pair contributes one FP16 bias to the export.
         slots = inspect_pte_file(files[0])["graph"]["named_slots"]
         bias_ids = {s["slot_idx"] for s in slots if s["name"].endswith("_affine_bias")}
         assert len(bias_ids) == 3, "Expected a distinct packed bias for each pair"
@@ -348,7 +347,11 @@ class PrefillMatrixTest(OpTestCase):
         codes = torch.randint(
             256, (self.channels, self.k // 2), dtype=torch.uint8, generator=gen
         )
-        scale = torch.rand(self.channels, self.groups, generator=gen).half()
+        scale = (
+            torch.rand(self.channels, self.groups, generator=gen)
+            .clamp_min(torch.finfo(torch.float16).tiny)
+            .half()
+        )
         offset = (torch.rand(self.channels, self.groups, generator=gen) * 6 - 8).half()
         # Exact BF16 operand rounding leaves 2**-11 in the witness channel;
         # the integer dot with the same nibble codes cancels exactly.
@@ -362,6 +365,10 @@ class PrefillMatrixTest(OpTestCase):
         codes[1, 0] = 1
         scale[1].fill_(1)
         offset[1].zero_()
+        # The FP16 bias rounds 8 + 2**-10 to 8. Signed code -8 cancels it.
+        codes[3].zero_()
+        scale[3].fill_(1)
+        offset[3].fill_(2**-10)
         self.weight = Int4WeightInt8ActTensor(codes, scale, offset, 256)
         return ConstantPackedLinear(codes, scale, offset)
 
@@ -404,6 +411,10 @@ class PrefillMatrixTest(OpTestCase):
             else (self.rtol, self.atol)
         )
         passed, message = compare_outputs(expected, actual, rtol=rtol, atol=atol)
+        if passed and self.rows:
+            observed = actual[0].reshape(-1, self.channels)[0, 3].item()
+            if observed != expected[0].reshape(-1, self.channels)[0, 3].item():
+                return False, f"FP16 bias witness differs at [0, 3]: {observed}"
         if passed and self.rows > 3:
             witness = expected[0].reshape(-1, self.channels)[3, 1].item()
             observed = actual[0].reshape(-1, self.channels)[3, 1].item()
@@ -423,10 +434,10 @@ class PrefillMatrixTest(OpTestCase):
             assert eager.reshape(self.rows, self.channels)[0, 0] == 2**-11
         if self.rows > 3:
             assert eager.reshape(self.rows, self.channels)[3, 1] == 0.1591796875
-        if self.rows < 16 or self.channels % 64:
+        if not self.rows or self.channels % 64:
             return eager
 
-        # Compute the affine GEMM reference in FP64 from the checkpoint's unsigned codes.
+        # Reconstruct the exported FP16 affine groups independently.
         q, s = quantize_per_token_int8(x)
         q = q.double()
         target = (q * s).bfloat16().double()
@@ -439,16 +450,19 @@ class PrefillMatrixTest(OpTestCase):
             .reshape(self.channels, self.groups, 256)
             .double()
         )
-        w = (
-            c + self.weight.offset.double().unsqueeze(-1)
-        ) * self.weight.scale.double().unsqueeze(-1)
+        scale = self.weight.scale.double().unsqueeze(-1)
+        beta = ((self.weight.offset.double().unsqueeze(-1) + 8) * scale).half()
+        w = (c - 8) * scale + beta.double()
+        portable = nn.functional.linear(target.bfloat16(), w.flatten(1).bfloat16())
+        if self.rows < 16:
+            return portable.reshape_as(eager)
         expected = (gain * (q @ w.flatten(1).T)).bfloat16()
         assert expected[0, 0] == 0
         assert expected[3, 1] == 0.158203125
         expected = expected.reshape_as(eager)
         assert (expected.float() - eager.float()).norm() <= 0.01 * eager.float().norm()
         save_tensors_to_bin([expected], self.get_test_dir() / "affine_expected.bin")
-        return eager
+        return portable.reshape_as(eager)
 
 
 class NonfinitePrefillTest(PrefillMatrixTest):

@@ -6,18 +6,19 @@
 
 """Groupwise packed INT4 linear with BF16 activations.
 
-Two unsigned weight codes share each byte, with the even column in the low
-nibble. For each output row and group, the FP16 scale and fractional offset
-reconstruct the weight as (code + offset) * scale. The BF16 dot rounds each
-reconstructed weight before multiplication.
+The input checkpoint stores two unsigned codes per byte, even K in the low
+nibble, and reconstructs weights as (code + offset) * scale. For eligible
+constant linears, export converts each code to signed INT4 and stores FP16
+scale and bias in [group, output_channel] order. The bias is (offset + 8) *
+scale rounded once to FP16. All paths using those constants reconstruct
+signed_code * scale + bias. Other linears retain the checkpoint operands.
 
-packed_int4_linear consumes post-QDQ activations. packed_8da4w_linear takes
-raw BF16 activations and quantizes each token to signed INT8 with an FP16-rounded
-scale. The BF16 path rounds the reconstructed activations and weights before the
-dot. On NAX GPUs, at least 16 rows and constant group-256 weights with N divisible
-by 64 and N*K < 2**31 select an INT8 × INT4 affine GEMM. It fits one gain per
-token and applies weight scales and offsets after the integer dots. Consequently
-changing the device or the number of rows in a batch can change logits.
+packed_int4_linear consumes post-QDQ activations. packed_8da4w_linear
+quantizes each raw BF16 token row to signed INT8 with an FP16-rounded scale.
+For at least 16 rows, constant group-256 weights with N divisible by 64
+and N*K < 2**31 can use accelerated prefill. NAX GPUs fit one gain per token
+and apply it after the scaled integer group dots and bias correction.
+The portable dot rounds reconstructed activations and weights to BF16.
 """
 
 import torch
@@ -175,6 +176,25 @@ def _dispatch_bf16_linear(P, rows, n, k, emit, *, small_only):
         emit_if_else(P, emit_floordiv(P, rows, lit(16)), tiled, small)
 
 
+def _weights_fit_fp16(scale: Tensor, offset: Tensor, bias: Tensor) -> bool:
+    # Both extrema and the level closest to zero occur at known INT4 codes.
+    alpha = scale.float()
+    s = alpha.abs()
+    z = offset.float()
+    peak = torch.maximum(z.abs(), (z + 15).abs()) * s
+    beta = bias.float()
+    packed_peak = torch.maximum((beta - 8 * alpha).abs(), (beta + 7 * alpha).abs())
+    nearest = (z + (-z).round().clamp(0, 15)).abs() * s
+    return bool(
+        (
+            (peak <= torch.finfo(torch.float16).max)
+            & (packed_peak <= torch.finfo(torch.float16).max)
+            & ((peak == 0) | (peak >= torch.finfo(torch.float16).tiny))
+            & ((nearest == 0) | (nearest >= 2**-24))
+        ).all()
+    )
+
+
 _PACKED_OPS = (
     torch.ops.mlx.packed_int4_linear.default,
     torch.ops.mlx.packed_8da4w_linear.default,
@@ -217,9 +237,7 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
     group = k // groups
     lit = IntOrVid.from_literal
 
-    # The NAX instruction accepts signed INT4 with signed INT8. Store
-    # recentered codes, group-major scales and an FP32 affine bias for prefill.
-    # BF16 dots reverse the sign-bit flip when unpacking.
+    # Represent each group as weight = signed_code * scale + bias.
     weight_nodes = node.args[1:]
     prepacked = (
         raw
@@ -235,12 +253,18 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
         (code_key, original), (scale_key, ws), (offset_key, wo) = (
             P.get_placeholder_target_and_tensor(w) for w in weight_nodes
         )
+        bias = ((wo.float() + 8) * ws.float()).half()
+        prepacked = _weights_fit_fp16(ws, wo, bias)
+    if prepacked:
         slots = list(slots)
         slots[1] = P.make_or_get_constant(code_key + "_signed_int4", original ^ 0x88)
         slots[2] = P.make_or_get_constant(scale_key + "_group_major", ws.T.contiguous())
-        for w, key in zip(weight_nodes[:2], (code_key, scale_key)):
-            # A single FX consumer can use the same buffer for scale and offset.
-            if key != offset_key and len(w.users) == 1:
+        # Length-prefix the scale key to distinguish pairs of buffer names.
+        slots[3] = P.make_or_get_constant(
+            f"{len(scale_key)}:{scale_key}{offset_key}_affine_bias", bias.T.contiguous()
+        )
+        for w in dict.fromkeys(weight_nodes):
+            if len(w.users) == 1:
                 P.release_placeholder_tensor(w)
 
     def packed_linear():
@@ -269,7 +293,7 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
                     "x": x_slot,
                     "codes": slots[1],
                     "scales": slots[2],
-                    "offsets": slots[3],
+                    "coefficients": slots[3],
                 },
                 {"out": (out, torch.bfloat16, [*leading, lit(n)])},
                 [lit(grid_x), grid_y],
@@ -280,17 +304,11 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
         _dispatch_bf16_linear(P, rows, n, k, emit, small_only=prepacked)
 
     def prefill():
-        # Length-prefix the scale key so distinct pairs of buffer names never alias.
-        bias = P.make_or_get_constant(
-            f"{len(scale_key)}:{scale_key}{offset_key}_affine_bias",
-            ((wo.float() + 8) * ws.float()).T.contiguous(),
-        )
         blocks = emit_ceil_div(P, rows, 64)
         padded = emit_product(P, [blocks, lit(64)])
         _, a = P.make_tmp_slot()
-        _, token_scale = P.make_tmp_slot()
+        _, row_scale = P.make_tmp_slot()
         _, sums = P.make_tmp_slot()
-        _, gain = P.make_tmp_slot()
         _emit_kernel(
             P,
             "quantize_per_token_int8",
@@ -298,10 +316,9 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
             shaders.ACTIVATION_HEADER,
             {"x": slots[0]},
             {
-                "token_scale": (token_scale, torch.float32, [padded]),
+                "row_scale": (row_scale, torch.float32, [padded]),
                 "a": (a, torch.int8, [padded, lit(k)]),
                 "sums": (sums, torch.float32, [padded, lit(groups)]),
-                "gain": (gain, torch.float32, [padded]),
             },
             [lit(256), padded],
             256,
@@ -314,13 +331,11 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
             shaders.PREFILL_HEADER,
             {
                 "activations": a,
-                "token_scale": token_scale,
-                "offsets": slots[3],
+                "row_scale": row_scale,
                 "sums": sums,
-                "gain": gain,
                 "codes": slots[1],
                 "scales": slots[2],
-                "biases": bias,
+                "coefficients": slots[3],
                 "x": slots[0],
             },
             {"out": (out, torch.bfloat16, [*leading, lit(n)])},

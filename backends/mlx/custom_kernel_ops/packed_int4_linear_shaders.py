@@ -6,21 +6,27 @@
 
 """Metal kernels for BF16 linear and INT8 × INT4 affine GEMM with packed weights."""
 
-HEADER = """
+UNPACK_CODES = """
 #include <metal_stdlib>
 using namespace metal;
 
-// Even columns occupy the low nibble. The BF16 cast belongs before the dot.
-inline bfloat4 packed_int4_unpack(ushort p, float scale, float offset) {
+// Even columns occupy the low nibble.
+inline float4 packed_int4_weights(ushort p, float scale, float coefficient) {
 #if defined(PREPACKED_INT4)
-    p ^= 0x8888;
+    int4 c = as_type<int4>(uint4(p) << uint4(28, 24, 20, 16)) >> 28;
+    return fma(float4(c), float4(scale), float4(coefficient));
+#else
+    float4 u = float4(p & 15, (p >> 4) & 15, (p >> 8) & 15, p >> 12);
+    return (u + coefficient) * scale;
 #endif
-    float4 q(p & 15, (p >> 4) & 15, (p >> 8) & 15, p >> 12);
-    return bfloat4((q + offset) * scale);
 }
+"""
 
+HEADER = (
+    UNPACK_CODES
+    + """
 template <int K, int GS, int N>
-inline size_t scale_index(uint n, uint k) {
+inline size_t metadata_index(uint n, uint k) {
 #if defined(PREPACKED_INT4)
     return size_t(k / GS) * N + n;
 #else
@@ -48,17 +54,18 @@ struct ActivationRows {
 };
 
 // MLX binds single-element metadata in the constant address space.
-template <int K, int GS, int N, typename T, typename ScalePtr, typename OffsetPtr>
+template <int K, int GS, int N, typename T, typename ScalePtr, typename CoefficientPtr>
 inline float packed_int4_dot(
         ActivationRows<K,T> rows, device const uchar* codes, ScalePtr scales,
-        OffsetPtr offsets, uint m, uint n, uint lane) {
+        CoefficientPtr coefficients, uint m, uint n, uint lane) {
     float acc = 0;
     for (uint k = lane * 8; k < K; k += 32 * 8) {
         size_t i = size_t(n) * K + k;
         ushort2 packed = *((device const ushort2*)(codes + i / 2));
-        float scale = float(scales[scale_index<K, GS, N>(n, k)]), offset = float(offsets[i / GS]);
+        size_t gi = metadata_index<K, GS, N>(n, k);
+        float scale = float(scales[gi]), coeff = float(coefficients[gi]);
         for (uint j = 0; j < 2; ++j) {
-            float4 w = float4(packed_int4_unpack(packed[j], scale, offset));
+            float4 w = float4(bfloat4(packed_int4_weights(packed[j], scale, coeff)));
             float4 a = float4(rows.load(m, k + 4*j));
             for (uint t = 0; t < 4; ++t) acc = fma(a[t], w[t], acc);
         }
@@ -66,11 +73,12 @@ inline float packed_int4_dot(
     return simd_sum(acc);
 }
 """
+)
 
 SCALAR = """
     uint n = thread_position_in_grid.x / 32, m = thread_position_in_grid.y;
     uint lane = thread_index_in_simdgroup;
-    float sum = packed_int4_dot<K, GS, N>(ActivationRows<K,bfloat>{x, nullptr}, codes, scales, offsets, m, n, lane);
+    float sum = packed_int4_dot<K, GS, N>(ActivationRows<K,bfloat>{x, nullptr}, codes, scales, coefficients, m, n, lane);
     if (lane == 0) out[size_t(m) * N + n] = bfloat(sum);
 """
 
@@ -88,11 +96,12 @@ WIDE = """
         uint channel = min(n, uint(N - 1));
         size_t i = size_t(channel) * K + k;
         ushort4 packed = *((device const ushort4*)(codes + i / 2));
-        float scale = float(scales[scale_index<K, GS, N>(channel, k)]), offset = float(offsets[i / GS]);
+        size_t gi = metadata_index<K, GS, N>(channel, k);
+        float scale = float(scales[gi]), coeff = float(coefficients[gi]);
         float4 w[4];
         #pragma clang loop unroll(full)
         for (int j = 0; j < 4; ++j)
-            w[j] = float4(packed_int4_unpack(packed[j], scale, offset));
+            w[j] = float4(bfloat4(packed_int4_weights(packed[j], scale, coeff)));
         #pragma clang loop unroll(full)
         for (int v = 0; v < NV; ++v) {
             device const bfloat4* a = (device const bfloat4*)
@@ -127,7 +136,7 @@ TILE_HEADER = HEADER + MPP_INCLUDES
 # geometry can run a row-wise dot on devices without Metal tensor operations.
 TILED = """
 #ifdef PACKED_INT4_QUANTIZED_ROWS
-    const ActivationRows<K,int8_t> rows{activations, token_scale};
+    const ActivationRows<K,int8_t> rows{activations, row_scale};
 #else
     const ActivationRows<K,bfloat> rows{x, nullptr};
 #endif
@@ -158,9 +167,10 @@ TILED = """
             uint n = min(n0 + row, uint(N - 1));
             size_t i = size_t(n) * K + k;
             ushort2 p = *((device const ushort2*)(codes + i / 2));
-            float scale = float(scales[scale_index<K, GS, N>(n, k)]), offset = float(offsets[i / GS]);
-            ((threadgroup bfloat4*)b)[2*j] = packed_int4_unpack(p[0], scale, offset);
-            ((threadgroup bfloat4*)b)[2*j+1] = packed_int4_unpack(p[1], scale, offset);
+            size_t gi = metadata_index<K, GS, N>(n, k);
+            float scale = float(scales[gi]), coeff = float(coefficients[gi]);
+            ((threadgroup bfloat4*)b)[2*j] = bfloat4(packed_int4_weights(p[0], scale, coeff));
+            ((threadgroup bfloat4*)b)[2*j+1] = bfloat4(packed_int4_weights(p[1], scale, coeff));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         mm.run(A, B, acc);
@@ -175,7 +185,7 @@ TILED = """
     for (uint j = simdgroup_index_in_threadgroup; j < BM * BN; j += 4) {
         uint m = m0 + j / BN, n = n0 + j % BN;
         if (m >= M || n >= N) continue;
-        float sum = packed_int4_dot<K, GS, N>(rows, codes, scales, offsets, m, n, lane);
+        float sum = packed_int4_dot<K, GS, N>(rows, codes, scales, coefficients, m, n, lane);
         if (lane == 0) out[size_t(m) * N + n] = bfloat(sum);
     }
 #endif
@@ -236,11 +246,10 @@ QUANTIZE_PER_TOKEN_INT8 = """
     threadgroup uint maxima[8];
     float s = m < M ? activation_scale<K>(x, m, tid, lane, sg, maxima) : 0.f;
     bool invalid = as_type<uint>(s) == 0x7f800000u;
-    if (tid == 0) token_scale[m] = invalid ? as_type<float>(0x7fc00000u) : s;
     if (m >= M || invalid) {
         for (uint i = tid; i < K/4; i += 256) dest[i] = char4(0);
         for (uint g = tid; g < G; g += 256) sums[size_t(m)*G+g] = 0.f;
-        if (tid == 0) gain[m] = m < M ? as_type<float>(0x7fc00000u) : 0.f;
+        if (tid == 0) row_scale[m] = m < M ? as_type<float>(0x7fc00000u) : 0.f;
         return;
     }
     if constexpr (!ET_MLX_DEVICE_HAS_NAX) {
@@ -251,7 +260,7 @@ QUANTIZE_PER_TOKEN_INT8 = """
             dest[i] = char4(activation_codes(((device const bfloat4*)x)[j], s));
         }
         for (uint g = tid; g < G; g += 256) sums[size_t(m)*G+g] = 0.f;
-        if (tid == 0) gain[m] = s;
+        if (tid == 0) row_scale[m] = s;
         return;
     }
     threadgroup float nums[8], dens[8];
@@ -276,7 +285,7 @@ QUANTIZE_PER_TOKEN_INT8 = """
     if (tid == 0) {
         num = 0.f; den = 0.f;
         for (uint i = 0; i < 8; ++i) { num += nums[i]; den += dens[i]; }
-        gain[m] = s + precise::divide(num, max(den, 1.f));
+        row_scale[m] = s + precise::divide(num, max(den, 1.f));
     }
 """
 
@@ -304,7 +313,8 @@ INT8_INT4_AFFINE_GEMM = """
     // [M,G] @ [G,N]. Move its FP32 accumulation outside the integer group loop.
     using FTensor = tensor<device float, dextents<int,2>, tensor_inline>;
     FTensor activation_sum((device float*)sums + size_t(m0)*G, dextents<int,2>(G,S), array<int,2>{1,G});
-    FTensor weight_bias((device float*)biases, dextents<int,2>(N,G), array<int,2>{1,N});
+    using BiasTensor = tensor<device half, dextents<int,2>, tensor_inline>;
+    BiasTensor weight_bias((device half*)coefficients, dextents<int,2>(N,G), array<int,2>{1,N});
     constexpr auto bd = matmul2d_descriptor(S,S,static_cast<int>(dynamic_extent),false,false,false,matmul2d_descriptor::mode::multiply);
     matmul2d<bd, execution_simdgroup> bias_mm;
     auto lhs = activation_sum.slice(0,0);
@@ -366,7 +376,7 @@ INT8_INT4_AFFINE_GEMM = """
         if (sum.is_valid_element(i)) {
             auto c = sum.get_multidimensional_index(i);
             uint m = m0+c[1];
-            if (m < M) out[size_t(m)*N+n0+c[0]] = bfloat(sum[i] * gain[m]);
+            if (m < M) out[size_t(m)*N+n0+c[0]] = bfloat(sum[i] * row_scale[m]);
         }
     }
 """
