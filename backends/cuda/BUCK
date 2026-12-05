@@ -86,6 +86,21 @@ fbcode_target(
 
 fbcode_target(
     _kind = runtime.python_library,
+    name = "q4_zpf16_a8_linear",
+    srcs = [
+        "q4_zpf16_a8_linear.py",
+    ],
+    visibility = [
+        "//executorch/...",
+    ],
+    deps = [
+        ":triton_kernels",
+        "//caffe2:torch",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
     name = "cuda_passes",
     srcs = [
         "passes/__init__.py",
