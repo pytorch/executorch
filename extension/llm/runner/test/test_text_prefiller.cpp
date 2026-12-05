@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -13,6 +14,8 @@
 #include <executorch/runtime/platform/runtime.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <algorithm>
+#include <limits>
 
 using namespace ::testing;
 using executorch::extension::llm::TextDecoderRunner;
@@ -32,6 +35,11 @@ class MockTextDecoderRunner : public TextDecoderRunner {
       (executorch::extension::TensorPtr&, int64_t),
       ());
   MOCK_METHOD(bool, is_method_loaded, (), ());
+  MOCK_METHOD(
+      Result<executorch::aten::ScalarType>,
+      token_input_scalar_type,
+      (),
+      (const, override));
   MOCK_METHOD(Result<uint64_t>, prefill, (std::vector<uint64_t>&, int64_t), ());
   MOCK_METHOD(::executorch::runtime::Error, load, (), ());
 };
@@ -44,6 +52,11 @@ class TextPrefillerTest : public Test {
     // Set up default behavior for the text decoder runner
     ON_CALL(text_decoder_runner_, is_method_loaded())
         .WillByDefault(Return(true));
+    ON_CALL(text_decoder_runner_, token_input_scalar_type())
+        .WillByDefault([]() {
+          return Result<executorch::aten::ScalarType>(
+              executorch::aten::ScalarType::Long);
+        });
     ON_CALL(text_decoder_runner_, step)
         .WillByDefault([&](executorch::extension::TensorPtr&, int64_t) {
           return Result<executorch::aten::Tensor>(tensor);
@@ -105,6 +118,151 @@ class TextPrefillerTest : public Test {
   TensorFactory<executorch::aten::ScalarType::Float> tf;
   executorch::aten::Tensor tensor = tf.make({1, 4}, return_logits_);
 };
+
+TEST_F(TextPrefillerTest, TokenTypesPreserveValuesAndPositions) {
+  for (auto type :
+       {executorch::aten::ScalarType::Int,
+        executorch::aten::ScalarType::Long}) {
+    for (bool use_kv_cache : {false, true}) {
+      for (bool parallel : {false, true}) {
+        SCOPED_TRACE(static_cast<int>(type));
+        SCOPED_TRACE(use_kv_cache);
+        SCOPED_TRACE(parallel);
+        auto prefiller = createTextPrefiller(8, use_kv_cache, parallel);
+        std::vector<uint64_t> prompt{11, 12, 13};
+        int64_t position = 4;
+        int calls = 0;
+        const bool sequential = use_kv_cache && !parallel;
+        EXPECT_CALL(text_decoder_runner_, token_input_scalar_type())
+            .WillOnce([type]() {
+              return Result<executorch::aten::ScalarType>(type);
+            });
+        EXPECT_CALL(text_decoder_runner_, step(_, _))
+            .Times(sequential ? 3 : 1)
+            .WillRepeatedly([&](executorch::extension::TensorPtr& tokens,
+                                int64_t pos) {
+              EXPECT_EQ(tokens->scalar_type(), type);
+              EXPECT_EQ(pos, 4 + (sequential ? calls : 0));
+              EXPECT_EQ(tokens->size(1), sequential ? 1 : 3);
+              for (int i = 0; i < tokens->size(1); ++i) {
+                const int64_t value = type == executorch::aten::ScalarType::Int
+                    ? tokens->const_data_ptr<int32_t>()[i]
+                    : tokens->const_data_ptr<int64_t>()[i];
+                EXPECT_EQ(value, prompt[sequential ? calls : i]);
+              }
+              ++calls;
+              return Result<executorch::aten::Tensor>(tensor);
+            });
+        ASSERT_TRUE(prefiller->prefill(prompt, position).ok());
+        EXPECT_EQ(position, 7);
+        Mock::VerifyAndClearExpectations(&text_decoder_runner_);
+      }
+    }
+  }
+}
+
+TEST_F(TextPrefillerTest, TokenMetadataErrorsPreventExecution) {
+  for (bool metadata_failure : {false, true}) {
+    for (int chunk_size : {1, 8}) {
+      SCOPED_TRACE(metadata_failure);
+      SCOPED_TRACE(chunk_size);
+      auto prefiller = createTextPrefiller(chunk_size);
+      std::vector<uint64_t> prompt{11, 12, 13};
+      int64_t position = 4;
+      EXPECT_CALL(text_decoder_runner_, token_input_scalar_type())
+          .WillOnce([metadata_failure]() {
+            return metadata_failure
+                ? Result<executorch::aten::ScalarType>(Error::InvalidState)
+                : Result<executorch::aten::ScalarType>(
+                      executorch::aten::ScalarType::Float);
+          });
+      EXPECT_CALL(text_decoder_runner_, step(_, _)).Times(0);
+      EXPECT_EQ(
+          prefiller->prefill(prompt, position).error(),
+          metadata_failure ? Error::InvalidState : Error::InvalidArgument);
+      EXPECT_EQ(position, 4);
+      Mock::VerifyAndClearExpectations(&text_decoder_runner_);
+    }
+  }
+}
+
+TEST_F(TextPrefillerTest, ChunkedTokenTypesPreserveValuesAndPositions) {
+  for (auto type :
+       {executorch::aten::ScalarType::Int,
+        executorch::aten::ScalarType::Long}) {
+    for (bool parallel : {false, true}) {
+      SCOPED_TRACE(static_cast<int>(type));
+      SCOPED_TRACE(parallel);
+      auto prefiller = createTextPrefiller(2, true, parallel);
+      const auto max_token = type == executorch::aten::ScalarType::Int
+          ? static_cast<uint64_t>(std::numeric_limits<int32_t>::max())
+          : static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+      std::vector<uint64_t> prompt{11, 12, 13, 14, max_token};
+      int64_t position = 4;
+      int processed = 0;
+      EXPECT_CALL(text_decoder_runner_, token_input_scalar_type())
+          .WillRepeatedly(
+              [type]() { return Result<executorch::aten::ScalarType>(type); });
+      EXPECT_CALL(text_decoder_runner_, step(_, _))
+          .Times(parallel ? 3 : 5)
+          .WillRepeatedly([&](executorch::extension::TensorPtr& tokens,
+                              int64_t pos) {
+            const int length = parallel ? std::min(2, 5 - processed) : 1;
+            EXPECT_EQ(tokens->scalar_type(), type);
+            EXPECT_EQ(tokens->size(1), length);
+            EXPECT_EQ(pos, 4 + processed);
+            for (int i = 0; i < length; ++i) {
+              const int64_t value = type == executorch::aten::ScalarType::Int
+                  ? tokens->const_data_ptr<int32_t>()[i]
+                  : tokens->const_data_ptr<int64_t>()[i];
+              EXPECT_EQ(value, prompt[processed + i]);
+            }
+            processed += length;
+            return Result<executorch::aten::Tensor>(tensor);
+          });
+      ASSERT_TRUE(prefiller->prefill(prompt, position).ok());
+      EXPECT_EQ(processed, 5);
+      EXPECT_EQ(position, 9);
+      Mock::VerifyAndClearExpectations(&text_decoder_runner_);
+    }
+  }
+}
+
+TEST_F(TextPrefillerTest, TokenOverflowDoesNotPartiallyUpdateCache) {
+  for (auto type :
+       {executorch::aten::ScalarType::Int,
+        executorch::aten::ScalarType::Long}) {
+    for (int chunk_size : {1, 3, 8}) {
+      for (bool parallel : {false, true}) {
+        for (int invalid_index : {0, 3, 6}) {
+          SCOPED_TRACE(static_cast<int>(type));
+          SCOPED_TRACE(chunk_size);
+          SCOPED_TRACE(parallel);
+          SCOPED_TRACE(invalid_index);
+          auto prefiller = createTextPrefiller(chunk_size, true, parallel);
+          std::vector<uint64_t> prompt{11, 12, 13, 14, 15, 16, 17};
+          prompt[invalid_index] =
+              (type == executorch::aten::ScalarType::Int
+                   ? static_cast<uint64_t>(std::numeric_limits<int32_t>::max())
+                   : static_cast<uint64_t>(
+                         std::numeric_limits<int64_t>::max())) +
+              1;
+          int64_t position = 4;
+          EXPECT_CALL(text_decoder_runner_, token_input_scalar_type())
+              .WillRepeatedly([type]() {
+                return Result<executorch::aten::ScalarType>(type);
+              });
+          EXPECT_CALL(text_decoder_runner_, step(_, _)).Times(0);
+          EXPECT_EQ(
+              prefiller->prefill(prompt, position).error(),
+              Error::InvalidArgument);
+          EXPECT_EQ(position, 4);
+          Mock::VerifyAndClearExpectations(&text_decoder_runner_);
+        }
+      }
+    }
+  }
+}
 
 // Test that prefill() calls prefill_chunk() once when prompt tokens <=
 // max_seq_len

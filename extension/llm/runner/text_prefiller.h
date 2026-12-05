@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -87,6 +88,12 @@ class ET_EXPERIMENTAL TextPrefiller {
   }
 
  private:
+  template <typename Token>
+  ::executorch::runtime::Result<uint64_t> prefill_chunk_impl(
+      const std::vector<uint64_t>& prompt_tokens,
+      int64_t& start_pos,
+      float temperature);
+
   /**
    * Note: TextPrefiller does not own the TextDecoderRunner instance.
    * The responsibility of managing the lifecycle of TextDecoderRunner
