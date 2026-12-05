@@ -237,11 +237,6 @@ bool check_unsqueeze_copy_args(
     int64_t dim,
     const Tensor out);
 
-bool check_view_copy_args(
-    const Tensor& self,
-    executorch::aten::ArrayRef<int64_t> size_int64_t,
-    Tensor& out);
-
 bool get_view_copy_target_size(
     const Tensor input,
     executorch::aten::ArrayRef<int64_t> size_int64_t,
