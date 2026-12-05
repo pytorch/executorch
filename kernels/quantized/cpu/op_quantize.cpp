@@ -90,6 +90,22 @@ void check_quantize_per_tensor_args(
       quant_max);
 }
 
+bool is_float_or_double(const Tensor& scale) {
+  return scale.scalar_type() == ScalarType::Double ||
+      scale.scalar_type() == ScalarType::Float;
+}
+
+/**
+ * Reads one scale from a Float or Double tensor, checked by the caller with
+ * is_float_or_double.
+ */
+double get_scale(const Tensor& scale, size_t ix) {
+  if (scale.scalar_type() == ScalarType::Double) {
+    return scale.const_data_ptr<double>()[ix];
+  }
+  return scale.const_data_ptr<float>()[ix];
+}
+
 } // namespace
 
 template <typename T, typename K>
@@ -366,14 +382,10 @@ Tensor& quantize_per_tensor_tensor_args_out(
   // expected failure tests that are dying instead of failure. Will revisit
   // after ET_KERNEL_CHECK is fully implemented and properly allows non fatal
   // failures.
-  if (scale.scalar_type() != ScalarType::Double) {
+  if (!is_float_or_double(scale)) {
     context.fail(torch::executor::Error::InvalidArgument);
     return out;
   }
-  ET_CHECK_MSG(
-      scale.scalar_type() == ScalarType::Double,
-      "Expected scale to be Double tensor received: %" PRId8,
-      static_cast<int8_t>(scale.scalar_type()));
   ET_CHECK_MSG(
       zero_point.scalar_type() == ScalarType::Long,
       "Expected zero_point to be Long tensor received: %" PRId8,
@@ -389,7 +401,7 @@ Tensor& quantize_per_tensor_tensor_args_out(
 
   quantize_per_tensor_out(
       input,
-      scale.const_data_ptr<double>()[0],
+      get_scale(scale, 0),
       zero_point.const_data_ptr<int64_t>()[0],
       quant_min,
       quant_max,
@@ -450,8 +462,8 @@ Tensor& quantize_per_channel_out(
   }
 
   ET_CHECK_MSG(
-      scale.scalar_type() == ScalarType::Double,
-      "scale.scalar_type() %" PRId8 " is not double type",
+      is_float_or_double(scale),
+      "scale.scalar_type() %" PRId8 " is not double or float type",
       static_cast<int8_t>(scale.scalar_type()));
 
   ET_CHECK_MSG(
@@ -473,7 +485,6 @@ Tensor& quantize_per_channel_out(
 
   check_quantize_per_tensor_args(input, quant_min, quant_max, dtype, out);
 
-  const double* scale_data = scale.const_data_ptr<double>();
   const int64_t* zero_point_data = zero_point.const_data_ptr<int64_t>();
 
   // Calculate the block size for each channel
@@ -501,7 +512,7 @@ Tensor& quantize_per_channel_out(
               for (int64_t block = begin; block < end; ++block) {
                 int64_t channel_idx = block % axis_size;
                 float inv_scale =
-                    1.0f / static_cast<float>(scale_data[channel_idx]);
+                    1.0f / static_cast<float>(get_scale(scale, channel_idx));
                 int32_t zp = static_cast<int32_t>(zero_point_data[channel_idx]);
 
                 const float* in_ptr = input_data_ptr + block * axis_block_size;
@@ -522,7 +533,8 @@ Tensor& quantize_per_channel_out(
         // scale/zero_point)
         for (int64_t block = 0; block < num_blocks; ++block) {
           int64_t channel_idx = block % axis_size;
-          float inv_scale = 1.0f / static_cast<float>(scale_data[channel_idx]);
+          float inv_scale =
+              1.0f / static_cast<float>(get_scale(scale, channel_idx));
           int32_t zp = static_cast<int32_t>(zero_point_data[channel_idx]);
 
           const float* in_ptr = input_data_ptr + block * axis_block_size;
@@ -549,7 +561,7 @@ Tensor& quantize_per_channel_out(
               for (int64_t block = begin; block < end; ++block) {
                 int64_t channel_idx = block % axis_size;
                 float inv_scale =
-                    1.0f / static_cast<float>(scale_data[channel_idx]);
+                    1.0f / static_cast<float>(get_scale(scale, channel_idx));
                 int32_t zp = static_cast<int32_t>(zero_point_data[channel_idx]);
 
                 const float* in_ptr = input_data_ptr + block * axis_block_size;
@@ -570,7 +582,8 @@ Tensor& quantize_per_channel_out(
         // scale/zero_point)
         for (int64_t block = 0; block < num_blocks; ++block) {
           int64_t channel_idx = block % axis_size;
-          float inv_scale = 1.0f / static_cast<float>(scale_data[channel_idx]);
+          float inv_scale =
+              1.0f / static_cast<float>(get_scale(scale, channel_idx));
           int32_t zp = static_cast<int32_t>(zero_point_data[channel_idx]);
 
           const float* in_ptr = input_data_ptr + block * axis_block_size;
@@ -592,6 +605,11 @@ Tensor& quantize_per_channel_out(
 #endif
 
   // Fallback scalar implementation
+  const bool double_scale = scale.scalar_type() == ScalarType::Double;
+  const double* double_scale_data =
+      double_scale ? scale.const_data_ptr<double>() : nullptr;
+  const float* float_scale_data =
+      double_scale ? nullptr : scale.const_data_ptr<float>();
 #define QUANTIZE_IMPL(CTYPE_IN, CTYPE_OUT, out_dtype)                    \
   case ScalarType::out_dtype: {                                          \
     auto* out_data_ptr = out.mutable_data_ptr<CTYPE_OUT>();              \
@@ -602,7 +620,8 @@ Tensor& quantize_per_channel_out(
       /* Calculate which channel this element belongs to */              \
       int64_t channel_idx = (i / axis_block_size) % axis_size;           \
       /* Get quantization parameters for this channel */                 \
-      double _scale = scale_data[channel_idx];                           \
+      double _scale = double_scale ? double_scale_data[channel_idx]      \
+                                   : float_scale_data[channel_idx];      \
       int64_t _zero_point = zero_point_data[channel_idx];                \
       /* Apply quantization */                                           \
       out_data_ptr[i] = quantize_val<CTYPE_OUT, CTYPE_IN>(               \
