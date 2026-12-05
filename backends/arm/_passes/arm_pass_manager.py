@@ -667,6 +667,7 @@ class ArmPassManager(ExportedProgramPassManager):
                 DecomposeIndexSelectToGatherPass(exported_program),
                 DecomposeStridedSliceCopyPass(),
                 DecomposeSliceScatterPass(),
+                NormalizeIndexPutNoneIndicesPass(),
                 AccumulateIndexPutPass(),
                 DecomposeIndexTensorToGatherPass(
                     exported_program,
@@ -698,7 +699,6 @@ class ArmPassManager(ExportedProgramPassManager):
             [
                 DecomposeNotEqualPass(),
                 DecomposeBoolEqualityPass(),
-                NormalizeIndexPutNoneIndicesPass(),
                 NormalizeIndexPutBoolIndexTensorPass(),
                 RewriteIndexPutPass(),
                 RewriteBoolBitwiseToLogicalPass(),
@@ -913,6 +913,7 @@ class ArmPassManager(ExportedProgramPassManager):
                         tfa_pass=True,
                     ),
                     ConvertMinMaxPass(tfa_pass=True),
+                    NormalizeIndexPutNoneIndicesPass(tfa_pass=True),
                     AccumulateIndexPutPass(tfa_pass=True),
                     DecomposeMatmulPass(tfa_pass=True),
                     DecomposeMvDotPass(tfa_pass=True),

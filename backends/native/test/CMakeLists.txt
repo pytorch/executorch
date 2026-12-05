@@ -143,7 +143,10 @@ if(EXECUTORCH_BUILD_NATIVE_VULKAN)
 endif()
 
 if(EXECUTORCH_BUILD_NATIVE_GGML)
-  add_executable(native_ggml_engine_test runtime/ggml/test_ggml_engine.cpp)
+  add_executable(
+    native_ggml_engine_test runtime/ggml/test_ggml_engine.cpp
+                            runtime/ggml/test_ggml_precision.cpp
+  )
   target_link_libraries(
     native_ggml_engine_test PRIVATE native_ggml_engine native_graph_schema ggml
                                     extension_llm_cache GTest::gtest_main
@@ -317,6 +320,14 @@ if(EXECUTORCH_BUILD_NATIVE_CPU)
   # CPU-engine gap; remove it once the engine runs it. runtime/cpu/targets.bzl
   # keeps the same list.
   set(_native_cpu_engine_gaps
+      # No linked CPU provider accepts aten.matmul.default with these batch
+      # shapes.
+      matmul_float.filterbank_singleton_batch_bf16
+      matmul_float.filterbank_singleton_batch_f16
+      matmul_float.filterbank_singleton_batch_f32
+      matmul_float.matmul_leading_singletons_bf16
+      matmul_float.matmul_leading_singletons_f16
+      matmul_float.matmul_leading_singletons_f32
       # CPU engine: topk runtime error 33.
       topk_float.all_bf16
       topk_float.all_f16

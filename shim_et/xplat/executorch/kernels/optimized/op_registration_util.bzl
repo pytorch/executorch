@@ -320,6 +320,10 @@ OPTIMIZED_ATEN_OPS = (
         ],
     ),
     op_target(
+        name = "op_sort",
+        deps = ["//executorch/kernels/portable/cpu/util:sort_util"],
+    ),
+    op_target(
         name = "op_sub",
         deps = [
             ":binary_ops",

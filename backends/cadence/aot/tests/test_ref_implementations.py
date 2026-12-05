@@ -61,6 +61,32 @@ class TestRefImplementations(unittest.TestCase):
             actual, torch.tensor([[255, 15]], dtype=torch.uint8), rtol=0, atol=0
         )
 
+    def test_sdpa_bitwise_causal_mask_bounded_returns_full_mask(self) -> None:
+        # The kernel writes only the first 32 keys; the keys past them stay
+        # masked in the reference.
+        actual = torch.ops.cadence.sdpa_bitwise_causal_mask_gen_bounded.default(
+            torch.tensor([0, 16], dtype=torch.int32), 48, 16
+        )
+        torch.testing.assert_close(
+            actual,
+            torch.tensor(
+                [[254, 255, 255, 255, 255, 255], [0, 0, 254, 255, 255, 255]],
+                dtype=torch.uint8,
+            ),
+            rtol=0,
+            atol=0,
+        )
+        large = torch.ops.cadence.sdpa_bitwise_causal_mask_gen_bounded.default(
+            torch.tensor([torch.iinfo(torch.int64).max]), 16, 64
+        )
+        torch.testing.assert_close(
+            large, torch.tensor([[0, 0]], dtype=torch.uint8), rtol=0, atol=0
+        )
+        empty = torch.ops.cadence.sdpa_bitwise_causal_mask_gen_bounded.default(
+            torch.empty(0, dtype=torch.int64), 48, 16
+        )
+        self.assertEqual(tuple(empty.shape), (0, 6))
+
     def test_sdpa_bitwise_ring_mask_rejects_invalid_inputs(self) -> None:
         for device in ("cpu", "meta"):
             cases = [
@@ -1903,6 +1929,51 @@ class TestRefImplementations(unittest.TestCase):
             torch.allclose(output, expected_output, rtol=1e-4, atol=1e-4),
             f"Output values don't match expected in {name}. Got {output}, expected {expected_output}",
         )
+
+    @expand(
+        [
+            ("stride2", 1, 2, 4),
+            ("stride1", 1, 1, 4),
+            ("batch2", 2, 2, 4),
+            ("out_channels1", 1, 2, 1),
+        ]
+    )
+    def test_quantized_w8a32_transpose_conv2d_matches_float(
+        self, name: str, batch: int, stride_w: int, out_channels: int
+    ) -> None:
+        # NHWC input and OHWI weights against aten conv_transpose2d on the
+        # dequantized weights in NCHW.
+        torch.manual_seed(0)
+        in_channels, kernel_w = 8, 3
+        x = torch.randn(batch, 1, 5, in_channels)
+        weight = torch.randint(
+            -127, 128, (out_channels, 1, kernel_w, in_channels), dtype=torch.int8
+        )
+        bias = torch.randint(-127, 128, (out_channels,), dtype=torch.int8)
+        w_scale, b_scale = 0.01, 0.005
+
+        output = torch.ops.cadence.quantized_w8a32_transpose_conv2d(
+            x, weight, w_scale, bias, b_scale, stride_w
+        )
+
+        expected = torch.nn.functional.conv_transpose2d(
+            x.permute(0, 3, 1, 2),
+            weight.float().permute(3, 0, 1, 2) * w_scale,
+            bias.float() * b_scale,
+            stride=(1, stride_w),
+        ).permute(0, 2, 3, 1)
+        torch.testing.assert_close(output, expected, rtol=1e-5, atol=1e-5)
+
+    def test_quantized_w8a32_transpose_conv2d_invalid_in_channels(self) -> None:
+        input_tensor = torch.zeros((1, 1, 4, 3), dtype=torch.float32)
+        weight = torch.zeros((4, 1, 2, 3), dtype=torch.int8)
+        bias = torch.zeros(4, dtype=torch.int8)
+        with self.assertRaisesRegex(
+            AssertionError, "in_channels must be multiple of 4"
+        ):
+            torch.ops.cadence.quantized_w8a32_transpose_conv2d(
+                input_tensor, weight, 1.0, bias, 1.0, 2
+            )
 
     @expand(
         [

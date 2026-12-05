@@ -1,0 +1,26 @@
+{
+    "models": [
+        {
+            "label": "Llama3.2-1B Vulkan g32",
+            "short": "Llama1B-Vulkan",
+            "etdump": "/path/to/llama1b_vulkan.etdump",
+            "backend": "vulkan",
+            "prefill_toks": 873.72,
+            "decode_toks": 54.92,
+            "prompt_tokens": 256,
+            "generated_tokens": 256
+        },
+        {
+            "label": "Llama3.2-1B XNNPACK g32",
+            "short": "Llama1B-XNNPACK",
+            "etdump": "/path/to/llama1b_xnnpack.etdump",
+            "backend": "xnnpack",
+            "prefill_toks": 550.54,
+            "decode_toks": 66.53,
+            "prompt_tokens": 256,
+            "generated_tokens": 256
+        }
+    ],
+    "decode_steps": 256,
+    "has_warmup": false
+}
