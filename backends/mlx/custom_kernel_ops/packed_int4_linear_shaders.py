@@ -6,17 +6,22 @@
 
 """Metal kernels for BF16 linear and INT8 × INT4 affine GEMM with packed weights."""
 
-HEADER = """
+UNPACK_CODES = """
 #include <metal_stdlib>
 using namespace metal;
 
-// Even columns occupy the low nibble. The BF16 cast belongs before the dot.
-inline bfloat4 packed_int4_unpack(ushort p, float scale, float offset) {
+// Even columns occupy the low nibble.
+inline float4 packed_int4_codes(ushort p) {
 #if defined(PREPACKED_INT4)
     p ^= 0x8888;
 #endif
-    float4 q(p & 15, (p >> 4) & 15, (p >> 8) & 15, p >> 12);
-    return bfloat4((q + offset) * scale);
+    return float4(p & 15, (p >> 4) & 15, (p >> 8) & 15, p >> 12);
+}
+"""
+
+HEADER = UNPACK_CODES + """
+inline bfloat4 packed_int4_unpack(ushort p, float scale, float offset) {
+    return bfloat4((packed_int4_codes(p) + offset) * scale);
 }
 
 template <int K, int GS, int N>
@@ -226,6 +231,26 @@ ACTIVATION_QDQ = """
     }
 """
 
+ACTIVATION_CODES_FP16 = """
+    uint m = threadgroup_position_in_grid.y, tid = thread_index_in_threadgroup;
+    threadgroup uint scratch[8];
+    float scale = activation_scale<K>(x, m, tid, thread_index_in_simdgroup,
+                                      simdgroup_index_in_threadgroup, scratch);
+    bool invalid = as_type<uint>(scale) == 0x7f800000u;
+    if (tid == 0) s[m] = invalid ? as_type<float>(0x7fc00000u) : scale;
+    for (uint i = tid; i < K/4; i += 256) {
+        size_t j = size_t(m)*(K/4) + i;
+        ((device half4*)q)[j] = invalid ? half4(0) :
+            half4(activation_codes(((device const bfloat4*)x)[j], scale));
+    }
+"""
+
+RESTORE_TOKEN_SCALE = """
+    uint row = thread_position_in_grid.y;
+    size_t j = size_t(row) * (N/4) + thread_position_in_grid.x;
+    ((device bfloat4*)out)[j] = bfloat4(((device const float4*)acc)[j] * s[row]);
+"""
+
 QUANTIZE_PER_TOKEN_INT8 = """
     static_assert(K == 256 * G, "expected 256 weights per group");
     uint m = threadgroup_position_in_grid.y, tid = thread_index_in_threadgroup;
@@ -390,3 +415,30 @@ PREFILL_MATRIX = (
     + TILED
     + "\n    }\n"
 )
+
+# The delegate expands this include from its pinned MLX JIT library.
+QMM_HEADER = (
+    "#include <mlx/quantized.h>\n#define PREPACKED_INT4 1\n" + UNPACK_CODES + """
+// Reconstruct the signed checkpoint's group-256 weights in FP16.
+template <>
+inline void QuantizedBlockLoader<half, 64, 32, 40, 1, 128, 256, 4>::load_unsafe() const thread {
+    float s = float(*scales), z = float(*biases);
+    for (short j = 0; j < n_reads / 2; ++j) {
+        float4 q = packed_int4_codes(((const device ushort*)src)[j]);
+        ((threadgroup half4*)dst)[j] = half4((q + z) * s);
+    }
+}
+"""
+)
+
+QMM_T = """
+    constexpr int BM = 64, BN = 64, BK = 32;
+    constexpr int ld = BK + 16 / sizeof(half);
+    threadgroup half a[BM * ld], w[BN * ld];
+    qmm_t_impl<half, 256, 4, true, float, BM, BK, BN>(
+        (const device uint*)codes, scales,
+        offsets, x, out, a, w,
+        x_shape[1], codes_shape[0], x_shape[0], x_shape[1],
+        threadgroup_position_in_grid, thread_index_in_threadgroup,
+        simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+"""
