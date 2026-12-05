@@ -45,6 +45,18 @@ TEST_F(RegisterPrimOpsTest, OpRegistered) {
   EXPECT_TRUE(hasOpsFn("executorch_prim::sym_ite.Scalar"));
 }
 
+TEST_F(RegisterPrimOpsTest, PowRejectsIntegerOverflow) {
+  for (int64_t exponent : {63, 64}) {
+    KernelRuntimeContext context;
+    EValue base(int64_t{2});
+    EValue exp(exponent);
+    EValue out;
+    EValue* stack[] = {&base, &exp, &out};
+    getOpsFn("executorch_prim::pow.Scalar")(context, Span<EValue*>(stack));
+    EXPECT_EQ(context.failure_state(), Error::InvalidArgument) << exponent;
+  }
+}
+
 TEST_F(RegisterPrimOpsTest, SymSizeReturnsCorrectValue) {
   testing::TensorFactory<ScalarType::Int> tf;
 

@@ -6,6 +6,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <c10/util/safe_numerics.h>
 #include <executorch/kernels/prim_ops/et_copy_index.h>
 #include <executorch/kernels/prim_ops/et_view.h>
 #include <executorch/runtime/core/evalue.h>
@@ -324,11 +325,21 @@ static Kernel prim_ops[] = {
               uint64_t e = static_cast<uint64_t>(exp);
               while (e > 0) {
                 if (e & 1) {
-                  result *= cur;
+                  ET_KERNEL_CHECK_MSG(
+                      context,
+                      !c10::mul_overflows(result, cur, &result),
+                      InvalidArgument,
+                      ,
+                      "pow.Scalar result exceeds int64_t range");
                 }
                 e >>= 1;
                 if (e > 0) {
-                  cur *= cur;
+                  ET_KERNEL_CHECK_MSG(
+                      context,
+                      !c10::mul_overflows(cur, cur, &cur),
+                      InvalidArgument,
+                      ,
+                      "pow.Scalar result exceeds int64_t range");
                 }
               }
               out = EValue(result);
