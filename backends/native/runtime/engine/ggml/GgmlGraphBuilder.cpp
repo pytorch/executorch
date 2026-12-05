@@ -849,6 +849,8 @@ void GraphBuilder::lower(const Node& node) {
     if (expert_matmul(method_, node) == nullptr) {
       lower_row_gather(node);
     }
+  } else if (key == "aten.index_select.default") {
+    lower_index_select(node);
   } else if (key == "aten.rms_norm.default") {
     lower_rms_norm(node);
   } else if (
@@ -898,6 +900,10 @@ void GraphBuilder::lower(const Node& node) {
     lower_unary(node, ggml_log);
   } else if (key == "aten.exp.default") {
     lower_unary(node, ggml_exp);
+  } else if (key == "aten.cos.default") {
+    lower_unary(node, ggml_cos);
+  } else if (key == "aten.sin.default") {
+    lower_unary(node, ggml_sin);
   } else if (key == "aten.neg.default") {
     lower_unary(node, ggml_neg);
   } else if (key == "aten.relu.default" || key == "aten.relu_.default") {

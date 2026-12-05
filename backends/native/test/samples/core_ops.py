@@ -139,6 +139,70 @@ def _nan_rows() -> list[Inputs]:
     ]
 
 
+def _gathers(count: int, shape: tuple[int, ...], dim: int, picks: int) -> list[Inputs]:
+    """`count` samples of a tensor and `picks` indices along `dim`, repeating
+    some and reordering all."""
+    generator = torch.Generator().manual_seed(0)
+    return [
+        (
+            torch.randn(shape, generator=generator),
+            torch.randint(0, shape[dim], (picks,), generator=generator),
+        )
+        for _ in range(count)
+    ]
+
+
+def index_select_cases() -> list[Case]:
+    return [
+        # Rows of tokens, as a vision tower reorders its patches.
+        Case(
+            "middle",
+            _Fn(lambda x, i: x.index_select(1, i)),
+            _gathers(2, (1, 64, 48), 1, 64),
+        ),
+        Case(
+            "leading",
+            _Fn(lambda x, i: x.index_select(0, i)),
+            _gathers(2, (64, 48), 0, 16),
+        ),
+        Case(
+            "last",
+            _Fn(lambda x, i: x.index_select(-1, i)),
+            _gathers(2, (4, 8, 32), 2, 40),
+        ),
+    ]
+
+
+def strided_slice_cases() -> list[Case]:
+    return [
+        # Interleaved RoPE's even and odd lanes.
+        Case(
+            "interleaved_pairs",
+            _Fn(lambda x: (x[..., 0::2], x[..., 1::2])),
+            draws(2, (2, 16, 4, 64)),
+        ),
+        Case("middle_step_three", _Fn(lambda x: x[:, 1:14:3]), draws(2, (4, 16, 32))),
+    ]
+
+
+def trig_cases() -> list[Case]:
+    return [
+        Case("cos", _Fn(torch.cos), draws(2, (4, 256))),
+        Case("sin", _Fn(torch.sin), draws(2, (4, 256))),
+        # RoPE phases: positions times frequencies, both inputs.
+        Case(
+            "rope_phases",
+            _Fn(lambda p, f: (torch.outer(p, f).cos(), torch.outer(p, f).sin())),
+            [
+                (
+                    torch.arange(64.0) * 37,
+                    1.0 / 500000 ** (torch.arange(0, 128, 2) / 128),
+                )
+            ],
+        ),
+    ]
+
+
 def topk_cases() -> list[Case]:
     return [
         # MoE routing: 8 of 128 experts per token.

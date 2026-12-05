@@ -379,6 +379,47 @@ void GraphBuilder::lower_row_gather(const Node& node) {
   set_single_output(node, TensorRef{result, std::move(sizes)});
 }
 
+// Slices along any dim, gathered as rows of the [N, rest] view of the tensor
+// with that dim moved to the front, then moved back.
+void GraphBuilder::lower_index_select(const Node& node) {
+  const TensorRef input = view_arg(node, "self", 0);
+  const size_t rank = input.sizes.size();
+  const ValueId index_id = tensor_arg_id(node, "index", 2);
+  const TensorMeta& index_meta = method_.graph.value(index_id).tensor_meta();
+  if (rank == 0 || index_meta.sizes.size() != 1 ||
+      (index_meta.dtype != ScalarType::Int &&
+       index_meta.dtype != ScalarType::Long)) {
+    throw std::runtime_error(
+        "ggml: index_select needs a tensor and a 1-D integer index");
+  }
+  const auto dim =
+      static_cast<size_t>(normalize_dim(int_arg(node, "dim", 1, 0), rank));
+  check_row_indices(index_id, input.sizes[dim]);
+  std::vector<int64_t> to_front = {static_cast<int64_t>(dim)};
+  for (size_t i = 0; i < rank; ++i) {
+    if (i != dim) {
+      to_front.push_back(static_cast<int64_t>(i));
+    }
+  }
+  const TensorRef front = permuted(input, to_front);
+  ggml_context* ctx = instance_.context.get();
+  const int64_t rows = front.sizes[0];
+  const auto width = static_cast<int64_t>(checked_numel(front.sizes)) / rows;
+  const TensorRef index = tensor(index_id);
+  ggml_tensor* gathered = ggml_get_rows(
+      ctx,
+      reshape(ctx, front.tensor, {rows, width}),
+      reshape(ctx, as_i32(index.tensor), {index.sizes[0]}));
+  std::vector<int64_t> sizes = front.sizes;
+  sizes[0] = index.sizes[0];
+  std::vector<int64_t> back(rank);
+  for (size_t i = 0; i < rank; ++i) {
+    back[static_cast<size_t>(to_front[i])] = static_cast<int64_t>(i);
+  }
+  set_single_view(
+      node, permuted(TensorRef{reshape(ctx, gathered, sizes), sizes}, back));
+}
+
 void GraphBuilder::lower_matmul(const Node& node) {
   const TensorRef left = tensor_arg(node, "self", 0);
   const TensorRef right = view_arg(node, "other", 1);
