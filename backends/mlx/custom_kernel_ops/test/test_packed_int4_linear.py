@@ -273,8 +273,7 @@ class SharedMetadataTest(OpTestCase):
 
     def generate_test_files(self, verbose=False):
         files = super().generate_test_files(verbose=verbose)
-        # Only the integer GEMM reads the biases. Inspect the actual export
-        # so a shared bias also fails this test on GPUs without NAX.
+        # Each scale/offset pair contributes one FP16 bias to the export.
         slots = inspect_pte_file(files[0])["graph"]["named_slots"]
         bias_ids = {s["slot_idx"] for s in slots if s["name"].endswith("_affine_bias")}
         assert len(bias_ids) == 3, "Expected a distinct packed bias for each pair"
@@ -304,7 +303,7 @@ class PrefillMatrixTest(OpTestCase):
         qmm = prefill and self.fp16_weights
         self.expected_node_counts = {
             "MetalKernelNode": 6 if qmm else 2,
-            "IfNode": int(qmm),
+            "IfNode": 2 * int(qmm),
         }
 
     def generate_test_files(self, verbose=False):
@@ -395,6 +394,10 @@ class PrefillMatrixTest(OpTestCase):
         codes[2, 0] = 3
         scale[2].fill_(1.00390625)
         offset[2].zero_()
+        # The FP16 intercept rounds 8 + 2**-10 to 8. Signed code -8 cancels it.
+        codes[3].zero_()
+        scale[3].fill_(1)
+        offset[3].fill_(2**-10)
         self.weight = Int4WeightInt8ActTensor(codes, scale, offset, 256)
         return ConstantPackedLinear(codes, scale, offset)
 
@@ -442,7 +445,7 @@ class PrefillMatrixTest(OpTestCase):
         )
         passed, message = compare_outputs(expected, actual, rtol=rtol, atol=atol)
         if passed:
-            for row, col in ((0, 2), (3, 1)):
+            for row, col in ((0, 2), (3, 1), (0, 3)):
                 if row < self.rows:
                     witness = expected[0].reshape(-1, self.channels)[row, col].item()
                     observed = actual[0].reshape(-1, self.channels)[row, col].item()
@@ -466,10 +469,10 @@ class PrefillMatrixTest(OpTestCase):
             assert eager.reshape(self.rows, self.channels)[0, 2] == 3.015625
         if self.rows > 3:
             assert eager.reshape(self.rows, self.channels)[3, 1] == 0.1591796875
-        if self.rows < 16 or self.channels % 64:
+        if not self.fp16_weights or self.channels % 64 or not self.rows:
             return eager
 
-        # Compute the affine GEMM reference in FP64 from the checkpoint's unsigned codes.
+        # Independently reconstruct the weights from the exported FP16 bias.
         q, s = quantize_per_token_int8(x)
         q = q.double()
         target = (q * s).bfloat16().double()
@@ -482,22 +485,23 @@ class PrefillMatrixTest(OpTestCase):
             .reshape(self.channels, self.groups, 256)
             .double()
         )
-        w = (
-            c + self.weight.offset.double().unsqueeze(-1)
-        ) * self.weight.scale.double().unsqueeze(-1)
-        if self.fp16_weights:
-            # FP16 represents every INT8 code exactly. Scale only the completed dot.
-            fp16 = (s.double() * (q @ w.half().double().flatten(1).T)).bfloat16()
-            save_tensors_to_bin(
-                [fp16.reshape_as(eager)], self.get_test_dir() / "fp16_expected.bin"
-            )
+        scale = self.weight.scale.double().unsqueeze(-1)
+        beta = ((self.weight.offset.double().unsqueeze(-1) + 8) * scale).half()
+        w = (c - 8) * scale + beta.double()
+        portable = nn.functional.linear(target.bfloat16(), w.flatten(1).bfloat16())
+        if self.rows < 16:
+            return portable.reshape_as(eager)
+        fp16 = (s.double() * (q @ w.half().double().flatten(1).T)).bfloat16()
+        save_tensors_to_bin(
+            [fp16.reshape_as(eager)], self.get_test_dir() / "fp16_expected.bin"
+        )
         expected = (gain * (q @ w.flatten(1).T)).bfloat16()
         assert expected[0, 0] == 0
         assert expected[3, 1] == 0.158203125
         expected = expected.reshape_as(eager)
         assert (expected.float() - eager.float()).norm() <= 0.01 * eager.float().norm()
         save_tensors_to_bin([expected], self.get_test_dir() / "affine_expected.bin")
-        return eager
+        return portable.reshape_as(eager)
 
 
 class QmmDispatchTest(PrefillMatrixTest):
