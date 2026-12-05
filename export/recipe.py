@@ -167,9 +167,14 @@ class QuantizationRecipe:
                       prepare_pt2e / prepare_qat_pt2e see it. Use it when the quantizer
                       matches core ATen ops. When None (default), the capture is not
                       decomposed.
-        convert_kwargs: Keyword arguments forwarded to convert_pt2e. Empty by default,
-                        using TorchAO's conversion defaults. Combined recipes merge
-                        these arguments and must agree on any shared keys.
+        convert_kwargs: Keyword arguments forwarded to convert_pt2e on the quantizers
+                        (PT2E) path. Empty by default, using TorchAO's conversion
+                        defaults. Combined recipes merge these arguments and must
+                        agree on any shared keys. A supplied argument applies to
+                        all quantizers and methods in the combined recipe; an
+                        omitted key does not constrain its value. Recipes that
+                        need to restore mutable buffers after calibration can use
+                        pre_convert_passes before folding their storage.
         qat_export_in_eval_mode: When True and is_qat=True, the model is put into eval mode before
                              torch.export.export(). The train_fn is then responsible for calling
                              model.train() internally after prepare_qat_pt2e. This follows the
