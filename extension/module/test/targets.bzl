@@ -54,6 +54,7 @@ def define_common_targets(is_fbcode=False):
                     "bundled_module_test.cpp",
                 ],
                 deps = [
+                    "//executorch/devtools/bundled_program:runtime" + aten_suffix,
                     "//executorch/kernels/portable:generated_lib" + aten_suffix,
                     "//executorch/extension/module:bundled_module" + aten_suffix,
                     "//executorch/extension/tensor:tensor" + aten_suffix,
