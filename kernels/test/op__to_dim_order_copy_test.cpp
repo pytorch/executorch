@@ -750,3 +750,55 @@ TEST_F(OpToDimOrderCopyTest, ComplexDoubleToComplexDouble) {
 
   EXPECT_TENSOR_EQ(out, self);
 }
+
+TEST_F(OpToDimOrderCopyTest, ComplexFloatToComplexDouble) {
+  TensorFactory<ScalarType::ComplexFloat> tf_in;
+  TensorFactory<ScalarType::ComplexDouble> tf_out;
+
+  const std::vector<int32_t> sizes = {3};
+
+  Tensor self = tf_in.make(
+      sizes,
+      {executorch::aten::complex<float>(1.5f, 2.5f),
+       executorch::aten::complex<float>(-3.5f, 4.5f),
+       executorch::aten::complex<float>(0.0f, -1.0f)});
+
+  Tensor out = tf_out.zeros(sizes);
+
+  op__to_dim_order_copy_out(
+      self, /*non_blocking=*/false, executorch::aten::nullopt, out);
+
+  Tensor expected = tf_out.make(
+      sizes,
+      {executorch::aten::complex<double>(1.5, 2.5),
+       executorch::aten::complex<double>(-3.5, 4.5),
+       executorch::aten::complex<double>(0.0, -1.0)});
+
+  EXPECT_TENSOR_EQ(out, expected);
+}
+
+TEST_F(OpToDimOrderCopyTest, ComplexDoubleToComplexFloat) {
+  TensorFactory<ScalarType::ComplexDouble> tf_in;
+  TensorFactory<ScalarType::ComplexFloat> tf_out;
+
+  const std::vector<int32_t> sizes = {3};
+
+  Tensor self = tf_in.make(
+      sizes,
+      {executorch::aten::complex<double>(1.5, 2.5),
+       executorch::aten::complex<double>(-3.5, 4.5),
+       executorch::aten::complex<double>(0.1, -0.2)});
+
+  Tensor out = tf_out.zeros(sizes);
+
+  op__to_dim_order_copy_out(
+      self, /*non_blocking=*/false, executorch::aten::nullopt, out);
+
+  Tensor expected = tf_out.make(
+      sizes,
+      {executorch::aten::complex<float>(1.5f, 2.5f),
+       executorch::aten::complex<float>(-3.5f, 4.5f),
+       executorch::aten::complex<float>(0.1f, -0.2f)});
+
+  EXPECT_TENSOR_EQ(out, expected);
+}
