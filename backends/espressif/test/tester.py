@@ -187,12 +187,14 @@ class EspTester(Tester):
         *,
         atol=0,
         rtol=0,
-        num_inferences=1,
+        num_inferences: int | None = None,
         select_ops=True,
         partition_table: str | None = None,
         inputs: Sequence[tuple] | None = None,
     ):
         """Run ordered inputs, or repeat the example inputs num_inferences times."""
+        if inputs is not None and num_inferences is not None:
+            raise ValueError("Specify either inputs or num_inferences, not both")
         build_path = os.environ.get("ESPRESSIF_BUILD_DIR")
         if not build_path:
             pytest.skip("Set ESPRESSIF_BUILD_DIR to the ESP32 build directory")
@@ -215,6 +217,8 @@ class EspTester(Tester):
         assert inputs, "At least one inference input is required"
         if sequence:
             num_inferences = len(inputs)
+        elif num_inferences is None:
+            num_inferences = 1
         cases = []
         for sample in inputs:
             expected, _ = tree_flatten(reference(*sample))

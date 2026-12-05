@@ -974,6 +974,11 @@ Error execute_method(RunnerContext& ctx) {
 }
 
 bool run_model(RunnerContext& ctx, const void* model_pte) {
+#if defined(ET_BUNDLE_IO)
+  ET_CHECK_OR_RETURN_FALSE(
+      !bundle_sequence || ctx.bundle_io,
+      "ET_BUNDLE_SEQUENCE requires a bundled program with reference outputs");
+#endif
   Error status = Error::Ok;
   if (num_inferences <= 0) {
     ET_LOG(
