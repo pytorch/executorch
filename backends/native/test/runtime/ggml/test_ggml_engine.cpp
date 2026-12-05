@@ -4410,6 +4410,18 @@ TEST(GgmlEngineTest, RejectsSumOverARepeatedDim) {
   expect_compile_error(program.finish("y"), "sum repeats a dimension");
 }
 
+TEST(GgmlEngineTest, RejectsUnsupportedArgmaxBeforeExecution) {
+  constexpr auto kFloat = fbs::ScalarType::FLOAT;
+  constexpr auto kLong = fbs::ScalarType::LONG;
+  expect_dim_op_rejections(
+      "torch.ops.aten.argmax.default",
+      kLong,
+      {{{0, 3}, kFloat, 1, "empty"},
+       {{2, 4}, kLong, std::nullopt, "floating-point"},
+       {{2, 4}, kFloat, 2, "out of range"},
+       {{}, kFloat, 1, "out of range"}});
+}
+
 TEST(GgmlEngineTest, AmaxOverTrailingDims) {
   const std::vector<int64_t> shape = {2, 3, 4, 5};
   struct Case {
@@ -5526,6 +5538,47 @@ TEST(GgmlEngineTest, KvCachesOfRefusedAttentionShapesKeepF32) {
 }
 
 #ifdef PTN_GGML_TEST_DEVICE_GPU
+TEST(GgmlEngineGpuTest, ArgmaxReturnsFirstMaximumOrNaNInWideRows) {
+  constexpr int64_t kWidth = 1025;
+  constexpr int64_t kRows = 9;
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
+  TestProgram program;
+  program.input("x", fbs::ScalarType::FLOAT, {kRows, kWidth});
+  program.call(
+      "y",
+      "torch.ops.aten.argmax.default",
+      {{"self", std::string("x")}, {"dim", int64_t{-1}}},
+      fbs::ScalarType::LONG,
+      {kRows});
+  auto host =
+      GgmlEngineHost::create(GgmlEngineOptions{.device = GgmlDevice::Gpu});
+  auto context = make_context(*host, program.finish("y"));
+  auto executable = context->compile("forward");
+
+  std::vector<float> x(kRows * kWidth, -kInf);
+  x[65] = x[1024] = kInf;
+  x[kWidth] = kInf;
+  x[kWidth + 63] = x[kWidth + 1024] = kNaN;
+  x[2 * kWidth + 67] = std::numeric_limits<float>::lowest();
+  x[3 * kWidth + 17] = -0.0f;
+  x[3 * kWidth + 32] = 0.0f;
+  x[5 * kWidth] = std::numeric_limits<float>::min();
+  x[5 * kWidth + 1] = std::nextafter(x[5 * kWidth], kInf);
+  constexpr float kTiny = std::numeric_limits<float>::denorm_min();
+  x[6 * kWidth] = -2 * kTiny;
+  x[6 * kWidth + 1] = -kTiny;
+  x[7 * kWidth] = 0.0f;
+  x[7 * kWidth + 1] = kTiny;
+  x[8 * kWidth] = -kTiny;
+  x[8 * kWidth + 1] = -0.0f;
+  executable->set_input(0, x.data(), x.size(), ScalarType::Float);
+  executable->execute();
+  std::vector<int64_t> indices(kRows);
+  executable->get_output(0, indices.data(), indices.size(), ScalarType::Long);
+  EXPECT_EQ(indices, (std::vector<int64_t>{65, 63, 67, 17, 0, 1, 1, 1, 1}));
+}
+
 // CUDA and HIP store caches that only attention reads in F16 by default.
 TEST(GgmlEngineGpuTest, AttentionOnlyKvCachesAreF16) {
   auto host =

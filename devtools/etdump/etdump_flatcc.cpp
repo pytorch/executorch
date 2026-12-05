@@ -68,10 +68,16 @@ Result<executorch_flatbuffer_ScalarType_enum_t> get_flatbuffer_scalar_type(
       return executorch_flatbuffer_ScalarType_DOUBLE;
     case executorch::aten::ScalarType::Bool:
       return executorch_flatbuffer_ScalarType_BOOL;
+    case executorch::aten::ScalarType::BFloat16:
+      return executorch_flatbuffer_ScalarType_BFLOAT16;
     case executorch::aten::ScalarType::Bits16:
       return executorch_flatbuffer_ScalarType_BITS16;
     case executorch::aten::ScalarType::UInt16:
       return executorch_flatbuffer_ScalarType_UINT16;
+    case executorch::aten::ScalarType::UInt32:
+      return executorch_flatbuffer_ScalarType_UINT32;
+    case executorch::aten::ScalarType::UInt64:
+      return executorch_flatbuffer_ScalarType_UINT64;
     default:
       ET_CHECK_OR_RETURN_ERROR(
           0,

@@ -30,8 +30,10 @@ from executorch.backends.xnnpack.test.tester import Quantize, Tester
 from executorch.backends.xnnpack.test.tester.tester import (
     Partition,
     ToEdgeTransformAndLower,
+    xnnpack_node_types,
 )
 
+from executorch.runtime import Runtime
 from torch.export.graph_signature import ExportGraphSignature, InputKind
 
 # Buck preloads the quantized kernels instead of shipping this module.
@@ -1228,6 +1230,41 @@ class TestLinear(unittest.TestCase):
                 },
             )
 
+    def test_linear_fp32_precision_with_dequantized_weight(self):
+        class Linear(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer(
+                    "weight", torch.arange(12, dtype=torch.int8).reshape(4, 3)
+                )
+
+            def forward(self, x):
+                weight = torch.ops.quantized_decomposed.dequantize_per_tensor.default(
+                    self.weight, 0.25, 0, -128, 127, torch.int8, out_dtype=x.dtype
+                )
+                return torch.nn.functional.linear(x, weight)
+
+        for dtype in (torch.float16, torch.float32, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                inputs = (torch.arange(6, dtype=dtype).reshape(2, 3),)
+                partitioner = XnnpackPartitioner(
+                    config_precisions=ConfigPrecisionType.FP32, enable_bf16=True
+                )
+                tester = (
+                    Tester(Linear(), inputs)
+                    .export()
+                    .to_edge_transform_and_lower(ToEdgeTransformAndLower([partitioner]))
+                )
+                counts = xnnpack_node_types(
+                    tester.get_artifact().exported_program().graph_module
+                )
+                self.assertEqual(
+                    counts["XNNFullyConnected"], int(dtype != torch.bfloat16)
+                )
+                tester.to_executorch().serialize().run_method_and_compare_outputs(
+                    inputs=inputs, atol=0, rtol=0
+                )
+
     def test_quantized_linear_with_force_non_static_weights_for_f32_linear(self):
         # The flag is for float linears. A quantized linear that is decomposed into
         # a matmul keeps its quantize and dequantize nodes and is delegated whole.
@@ -1253,6 +1290,80 @@ class TestLinear(unittest.TestCase):
                 .serialize()
                 .run_method_and_compare_outputs(atol=5e-2)
             )
+
+    def test_non_static_linear_params_fp16_and_bf16(self):
+        for dtype, use_bias, legacy in product(
+            (torch.float16, torch.bfloat16), (False, True), (False, True)
+        ):
+            with self.subTest(dtype=dtype, bias=use_bias, legacy=legacy):
+                model = torch.nn.Linear(7, 4, bias=use_bias).eval().to(dtype)
+                inputs = (torch.randn(3, 7, dtype=dtype),)
+                partitioner = XnnpackPartitioner(
+                    enable_bf16=True, force_non_static_weights_for_f32_linear=True
+                )
+                tester = Tester(model, inputs).export()
+                logger = "executorch.backends.xnnpack.partition.config.gemm_configs"
+                capture = (
+                    self.assertLogs(logger, level="WARNING")
+                    if dtype == torch.bfloat16
+                    else self.assertNoLogs(logger, level="WARNING")
+                )
+                with capture as logs:
+                    if legacy:
+                        tester.to_edge().partition(Partition(partitioner=partitioner))
+                    else:
+                        tester.to_edge_transform_and_lower(
+                            ToEdgeTransformAndLower([partitioner])
+                        )
+                if dtype == torch.bfloat16:
+                    self.assertEqual(len(logs.output), 1)
+                    self.assertIn(
+                        "force_non_static_weights_for_f32_linear", logs.output[0]
+                    )
+                ep = tester.get_artifact().exported_program()
+                expected_params = (
+                    dict(model.named_parameters()) if dtype == torch.float16 else ()
+                )
+                self.assertCountEqual(ep.graph_signature.parameters, expected_params)
+                self.assertEqual(
+                    xnnpack_node_types(ep.graph_module)["XNNFullyConnected"], 1
+                )
+                tester.to_executorch().serialize().run_method_and_compare_outputs(
+                    inputs=inputs, atol=0.01, rtol=0.01
+                )
+
+    def test_linear_with_runtime_weight_and_bias(self):
+        class Linear(torch.nn.Module):
+            def forward(self, x, weight, bias):
+                return torch.nn.functional.linear(x, weight, bias)
+
+        model = Linear().eval()
+        for dtype in (torch.float16, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                x = torch.arange(6, dtype=dtype).reshape(2, 3)
+                weight = torch.eye(2, 3, dtype=dtype)
+                bias = torch.tensor([1, -1], dtype=dtype)
+                partitioner = XnnpackPartitioner(
+                    enable_bf16=True, force_non_static_weights_for_f32_linear=True
+                )
+                tester = (
+                    Tester(model, (x, weight, bias))
+                    .export()
+                    .to_edge_transform_and_lower(ToEdgeTransformAndLower([partitioner]))
+                )
+                if dtype == torch.float16:
+                    tester.check_xnnpack_node_count({"XNNFullyConnected": 1})
+                else:
+                    tester.check_count(
+                        {"executorch_exir_dialects_edge__ops_aten_addmm_default": 1}
+                    )
+                program = Runtime.get().load_program(
+                    tester.to_executorch().serialize().get_artifact()
+                )
+                method = program.load_method("forward")
+                for w, b in ((weight, bias), (-weight, bias), (-weight, -bias)):
+                    actual = method.execute((x, w, b))[0]
+                    torch.testing.assert_close(actual, model(x, w, b), atol=0, rtol=0)
 
     def test_linear_with_force_non_static_weights_for_f32_linear(self):
         def check_signature(

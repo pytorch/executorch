@@ -80,6 +80,9 @@ def get_tensor_value(xvalue: XValue) -> XNNTensorValue:
         return q_tensor.tensor_value
 
 
+ConstantIds = Dict[Tuple[torch.fx.Node, XNNDatatype, bool, bool, int], int]
+
+
 class NodeVisitor:
     """
     Node visitor pattern for visiting nodes in an edge IR graph and
@@ -91,14 +94,12 @@ class NodeVisitor:
         exported_program: ExportedProgram,
         external_ids: Dict,
         named_data_store: NamedDataStore,
-        constant_ids: Optional[
-            Dict[Tuple[torch.fx.Node, XNNDatatype, bool, bool, int], int]
-        ] = None,
+        constant_ids: ConstantIds,
     ) -> None:
         self._external_ids = external_ids or {}
         self._exported_program = exported_program or None
         self._named_data_store = named_data_store
-        self._constant_ids = {} if constant_ids is None else constant_ids
+        self._constant_ids = constant_ids
 
     @property
     def external_ids(self) -> Dict:
@@ -795,13 +796,20 @@ def register_node_visitor(visitor):
 
 
 # @lru_cache - TODO enable caching - ATM dict being non hashable is causing issues with LRU cache
-def get_node_visitors(*args) -> Dict[str, NodeVisitor]:
+def get_node_visitors(
+    exported_program: ExportedProgram,
+    external_ids: Dict,
+    named_data_store: NamedDataStore,
+    *,
+    constant_ids: ConstantIds,
+) -> Dict[str, NodeVisitor]:
     """Create the visitors for one graph, sharing its cache of constant encodings."""
     node_visitors = {}
-    constant_ids = {}
     for target, visitor in _node_visitor_dict.items():
         assert callable(
             visitor
         ), f"Expecting a callable class, but got {visitor} of type {type(visitor)}"
-        node_visitors[target] = visitor(*args, constant_ids)
+        node_visitors[target] = visitor(
+            exported_program, external_ids, named_data_store, constant_ids
+        )
     return node_visitors

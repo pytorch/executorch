@@ -254,6 +254,7 @@ def define_common_targets():
         visibility = ["PUBLIC"],
         deps = [
             ":permute_pass_utils",
+            ":utils",
             "//caffe2:torch",
             "//executorch/exir:pass_base",
             "//executorch/exir/dialects:lib",

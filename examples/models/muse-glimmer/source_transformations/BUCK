@@ -34,3 +34,18 @@ fbcode_target(
         "fbsource//third-party/pypi/triton:triton",
     ],
 )
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "torchao_8da4w",
+    srcs = ["torchao_8da4w.py"],
+    _is_external_target = True,
+    base_module = "executorch.examples.models.muse_glimmer.source_transformations",
+    visibility = ["//executorch/examples/models/muse-glimmer/..."],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
+        "//executorch/examples/models/muse-glimmer/model:torchao_8da4w_reference",
+        "//executorch/extension/llm/export:int4",
+    ],
+)

@@ -1,6 +1,7 @@
 sdpa_compute_attn_weights:
   parameter_names_with_default_values:
     DTYPE: float
+    HAS_BIAS: false
   generate_variant_forall:
     DTYPE:
       - VALUE: float
@@ -9,3 +10,5 @@ sdpa_compute_attn_weights:
         SUFFIX: half
   shader_variants:
     - NAME: sdpa_compute_attn_weights
+    - NAME: sdpa_compute_attn_weights_bias
+      HAS_BIAS: true

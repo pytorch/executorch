@@ -50,6 +50,27 @@ class FullLikeModule(torch.nn.Module):
         return torch.full_like(x, self.val)
 
 
+# name -> (shape, fill_value, dtype) for full_like with an int32 or bool output
+# (int32 is cast to fp32 for readback; bool fills byte-packed words).
+TYPED_CONFIGS = {
+    "fp32": ((16, 16), 7.25, torch.float32),
+    "int32": ((3, 37), -7, torch.int32),
+    "bool_true_odd_numel": ((37,), True, torch.bool),
+    "bool_false": ((4, 8), False, torch.bool),
+}
+
+
+class TypedFullLikeModule(torch.nn.Module):
+    def __init__(self, val, dtype: torch.dtype) -> None:
+        super().__init__()
+        self.val = val
+        self.dtype = dtype
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = torch.full_like(x, self.val, dtype=self.dtype)
+        return y.float() if self.dtype == torch.int32 else y
+
+
 def _module(kind: str, val: float) -> torch.nn.Module:
     return (FullModule(val) if kind == "full" else FullLikeModule(val)).eval()
 

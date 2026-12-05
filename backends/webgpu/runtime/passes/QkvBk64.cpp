@@ -87,8 +87,7 @@ void resize_qkv_bk64(WebGPUGraph& graph, const QkvBk64ResizeContext& context) {
       kQkvFusedWidth,
       0u,
       0u};
-  wgpuQueueWriteBuffer(
-      graph.queue(), context.params_buffer, 0, &params, sizeof(params));
+  graph.write_params(context.params_buffer, 0, &params, sizeof(params));
 
   const bool use_fused = is_qkv_bk64_live_m(m);
   auto& fused = graph.dispatch_at(context.fused_dispatch);
