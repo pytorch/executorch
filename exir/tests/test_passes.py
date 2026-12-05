@@ -1343,9 +1343,7 @@ class TestPasses(unittest.TestCase):
                 return x.new_zeros(x.shape[0] ** 2)
 
         dim = torch.export.Dim("d", min=1, max=8)
-        ep = torch.export.export(
-            M(), (torch.randn(4),), dynamic_shapes=({0: dim},)
-        )
+        ep = torch.export.export(M(), (torch.randn(4),), dynamic_shapes=({0: dim},))
         new_prog = to_edge(ep).to_executorch()
         self.assertIsNotNone(new_prog)
         try:

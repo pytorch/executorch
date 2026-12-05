@@ -350,8 +350,8 @@ static Kernel prim_ops[] = {
                   InvalidArgument,
                   ,
                   "Zero cannot be raised to a negative power");
-              out = EValue(
-                  std::pow(static_cast<double>(base), static_cast<double>(exp)));
+              out = EValue(std::pow(
+                  static_cast<double>(base), static_cast<double>(exp)));
             }
           } else {
             double base = is_int_or_bool(a) ? static_cast<double>(to_int64(a))
