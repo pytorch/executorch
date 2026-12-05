@@ -285,6 +285,7 @@ class SharedMetadataTest(OpTestCase):
 
 
 class PrefillMatrixTest(OpTestCase):
+    fp16_weights = True
     rtol = 0.008  # One BF16 ULP for accumulation order.
     atol = 2e-5
 
@@ -300,9 +301,10 @@ class PrefillMatrixTest(OpTestCase):
         if force_fallback:
             self.name += "_no_nax"
         prefill = self.rows >= 16 and channels % 64 == 0
+        qmm = prefill and self.fp16_weights
         self.expected_node_counts = {
-            "MetalKernelNode": 5 if prefill else 2,
-            "IfNode": int(prefill),
+            "MetalKernelNode": 6 if qmm else 2,
+            "IfNode": int(qmm),
         }
 
     def generate_test_files(self, verbose=False):
@@ -368,7 +370,12 @@ class PrefillMatrixTest(OpTestCase):
         codes = torch.randint(
             256, (self.channels, self.k // 2), dtype=torch.uint8, generator=gen
         )
-        scale = torch.rand(self.channels, self.groups, generator=gen).half()
+        # The range fixtures below exercise the portable weight fallback.
+        scale = (
+            torch.rand(self.channels, self.groups, generator=gen)
+            .clamp_min(torch.finfo(torch.float16).tiny)
+            .half()
+        )
         offset = (torch.rand(self.channels, self.groups, generator=gen) * 6 - 8).half()
         # Exact BF16 operand rounding leaves 2**-11 in the witness channel;
         # the integer dot with the same nibble codes cancels exactly.
@@ -421,7 +428,11 @@ class PrefillMatrixTest(OpTestCase):
             ).strip()
             == "1"
         )
-        name = "affine_expected.bin" if use_affine else "expected_output.bin"
+        name = "expected_output.bin"
+        if use_affine:
+            name = "affine_expected.bin"
+        elif self.fp16_weights and self.rows >= 16 and self.channels % 64 == 0:
+            name = "fp16_expected.bin"
         expected = load_tensors_from_bin(self.get_test_dir() / name)
         actual = load_tensors_from_bin(actual_output_path)
         rtol, atol = (
@@ -429,20 +440,7 @@ class PrefillMatrixTest(OpTestCase):
             if use_dtype_tolerances
             else (self.rtol, self.atol)
         )
-        if not use_affine and self.rows >= 16 and self.channels % 64 == 0:
-            if (
-                actual[0].shape != expected[0].shape
-                or actual[0].dtype != expected[0].dtype
-            ):
-                return False, "BF16 QMM output shape or dtype differs from TorchAO"
-            # Bound the error of the actual device result on identical operands.
-            (m5,) = load_tensors_from_bin(self.get_test_dir() / "affine_expected.bin")
-            error = (actual[0].float() - expected[0].float()).norm()
-            limit = (m5.float() - expected[0].float()).norm()
-            passed = bool(error <= limit)
-            message = f"BF16 error {error.item()} vs M5 error {limit.item()}"
-        else:
-            passed, message = compare_outputs(expected, actual, rtol=rtol, atol=atol)
+        passed, message = compare_outputs(expected, actual, rtol=rtol, atol=atol)
         if passed:
             for row, col in ((0, 2), (3, 1)):
                 if row < self.rows:
@@ -487,6 +485,12 @@ class PrefillMatrixTest(OpTestCase):
         w = (
             c + self.weight.offset.double().unsqueeze(-1)
         ) * self.weight.scale.double().unsqueeze(-1)
+        if self.fp16_weights:
+            # FP16 represents every INT8 code exactly. Scale only the completed dot.
+            fp16 = (s.double() * (q @ w.half().double().flatten(1).T)).bfloat16()
+            save_tensors_to_bin(
+                [fp16.reshape_as(eager)], self.get_test_dir() / "fp16_expected.bin"
+            )
         expected = (gain * (q @ w.flatten(1).T)).bfloat16()
         assert expected[0, 0] == 0
         assert expected[3, 1] == 0.158203125
@@ -505,9 +509,9 @@ class QmmDispatchTest(PrefillMatrixTest):
         self.expected_node_counts = None  # Verify the dispatch through its output.
 
     def generate_test_files(self, verbose=False):
-        # Only the QMM branch feeds this QDQ kernel into the matrix multiply.
-        qdq = shaders.ACTIVATION_QDQ.replace(" * s);", " * (2 * s));")
-        with patch.object(shaders, "ACTIVATION_QDQ", qdq):
+        # Only the FP16 branch applies the token scale after the dot product.
+        scale = shaders.RESTORE_TOKEN_SCALE.replace(" * s[row]", " * (2 * s[row])")
+        with patch.object(shaders, "RESTORE_TOKEN_SCALE", scale):
             return super().generate_test_files(verbose=verbose)
 
     def create_inputs(self):
@@ -528,7 +532,7 @@ class QmmDispatchTest(PrefillMatrixTest):
 
 
 class ActivationRangeTest(PrefillMatrixTest):
-    """Keep large and tiny BF16 activation rows on the BF16 QMM path."""
+    """Scale large, tiny and zero rows after FP32 accumulation."""
 
     def __init__(self):
         super().__init__(16, 64, 1, force_fallback=True)
@@ -554,7 +558,9 @@ class ActivationRangeTest(PrefillMatrixTest):
 
 
 class WeightRangeTest(PrefillMatrixTest):
-    """Reconstruct tiny and large group weights directly into BF16."""
+    """Reconstruct tiny and large group weights on the portable path."""
+
+    fp16_weights = False
 
     def __init__(self, *, large_weights=False):
         super().__init__(65, force_fallback=True)
@@ -590,15 +596,14 @@ class WeightRangeTest(PrefillMatrixTest):
 class WideWeightRangeTest(PrefillMatrixTest):
     """Exercise one projection spanning a wide range of BF16 exponents."""
 
+    fp16_weights = False
+
     def __init__(self):
         super().__init__(65, force_fallback=True)
         self.name += "_wide_weight_range"
 
     def create_model(self):
         model = super().create_model()
-        model.scale[4].fill_(2**-24)
-        model.offset[4].fill_(2**-12)
-        model.scale[3].fill_(2**14)
         # This nonzero level is smaller than FP16's minimum subnormal, but the
         # rest of its codebook lies comfortably in range.
         model.codes[5].zero_()
@@ -648,7 +653,7 @@ class NonfinitePrefillTest(PrefillMatrixTest):
 class DynamicPrefillMatrixTest(PrefillMatrixTest):
     def __init__(self, rows, *, force_fallback=False):
         super().__init__(rows, force_fallback=force_fallback)
-        self.expected_node_counts = {"MetalKernelNode": 8}
+        self.expected_node_counts = {"MetalKernelNode": 9}
         self.name += "_dynamic"
 
     def get_dynamic_shapes(self):

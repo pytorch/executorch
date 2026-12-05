@@ -13,9 +13,10 @@ reconstructed weight before multiplication.
 
 packed_int4_linear consumes post-QDQ activations. packed_8da4w_linear takes
 raw BF16 activations and quantizes each token to signed INT8 with an FP16-rounded
-scale. On GPUs without NAX, eligible prefill uses MLX qmm_t with BF16 operands
-and FP32 accumulation. It rounds weights through FP16 for groups within range
-and preserves values below the smallest FP16 subnormal. On NAX GPUs, at least 16 rows,
+scale. On GPUs without NAX, eligible prefill stores the INT8 codes in FP16,
+multiplies by FP16 weight tiles with MLX qmm_t, and applies each token's scale
+to the FP32 result before rounding to BF16. Weights outside the FP16 range use
+the portable BF16 path. On NAX GPUs, at least 16 rows,
 constant group-256 weights, N divisible by 64, and N*K < 2**31 select an
 INT8 × INT4 affine GEMM. It fits one gain per
 token and applies weight scales and offsets after the integer dots. Consequently
@@ -207,16 +208,31 @@ def _emit_activation_qdq(P, x, leading, k, rows):
     return xq
 
 
+def _weights_fit_fp16(scale: Tensor, offset: Tensor) -> bool:
+    # Both extrema and the level closest to zero occur at known INT4 codes.
+    s = scale.float().abs()
+    z = offset.float()
+    peak = torch.maximum(z.abs(), (z + 15).abs()) * s
+    nearest = (z + (-z).round().clamp(0, 15)).abs() * s
+    return bool(
+        (
+            (peak <= torch.finfo(torch.float16).max)
+            & ((peak == 0) | (peak >= torch.finfo(torch.float16).tiny))
+            & ((nearest == 0) | (nearest >= 2**-24))
+        ).all()
+    )
+
+
 def _qmm_device_flag(P):
     # Resolve the branch on the executing GPU, including for cross-device exports.
-    key = "packed_int4_linear_use_bf16_qmm"
+    key = "packed_int4_linear_use_postscale_qmm"
     first_use = key not in P.extra_constants
     flag = P.make_or_get_constant(key, torch.tensor(0, dtype=torch.int32))
     if first_use:
         one = IntOrVid.from_literal(1)
         _emit_kernel(
             P,
-            "use_bf16_qmm",
+            "use_postscale_qmm",
             "out[0] = ET_MLX_HAS_QUANTIZED_HEADER && !ET_MLX_DEVICE_HAS_NAX;",
             "",
             {"initial": flag},
@@ -322,7 +338,7 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
 
         _dispatch_bf16_linear(P, rows, n, k, emit, small_only=prepacked)
 
-    def nax_prefill():
+    def packed_prefill():
         # Length-prefix the scale key so distinct pairs of buffer names never alias.
         bias = P.make_or_get_constant(
             f"{len(scale_key)}:{scale_key}{offset_key}_affine_bias",
@@ -374,30 +390,60 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
 
     def qmm_prefill():
         # qmm_t takes a row-major [M, K] input and [N, K/G] coefficients.
-        x = _emit_activation_qdq(P, slots[0], [rows], k, rows)
+        _, x = P.make_tmp_slot()
+        _, token_scale = P.make_tmp_slot()
+        _emit_kernel(
+            P,
+            "activation_codes_fp16",
+            shaders.ACTIVATION_CODES_FP16,
+            shaders.ACTIVATION_HEADER,
+            {"x": slots[0]},
+            {
+                "q": (x, torch.float16, [rows, lit(k)]),
+                "s": (token_scale, torch.float32, [rows]),
+            },
+            [lit(256), rows],
+            256,
+            {"K": k},
+        )
         _, scales = P.make_tmp_slot()
         P.emit(
             TransposeNode(
                 x=P.slot_to_tid(slots[2]), perm=[1, 0], out=P.slot_to_tid(scales)
             )
         )
+        _, acc = P.make_tmp_slot()
         _emit_kernel(
             P,
             "qmm_t",
             shaders.QMM_T,
             shaders.QMM_HEADER,
             {"x": x, "codes": slots[1], "scales": scales, "offsets": slots[3]},
-            {"out": (out, torch.bfloat16, [*leading, lit(n)])},
+            {"out": (acc, torch.float32, [rows, lit(n)])},
             [lit(128 * (n // 64)), emit_ceil_div(P, rows, 64)],
             128,
             {},
         )
+        _emit_kernel(
+            P,
+            "restore_token_scale",
+            shaders.RESTORE_TOKEN_SCALE,
+            "",
+            {"acc": acc, "s": token_scale},
+            {"out": (out, torch.bfloat16, [*leading, lit(n)])},
+            [lit(n // 4), rows],
+            128,
+            {"N": n},
+        )
 
     def prefill():
+        if not _weights_fit_fp16(ws, wo):
+            packed_prefill()
+            return
         flag = _qmm_device_flag(P)
         _, use_qmm = P.make_tmp_value_slot()
         P.emit(ItemIntNode(x=P.slot_to_tid(flag), out=P.slot_to_vid(use_qmm)))
-        emit_if_else(P, P.to_int_or_vid(use_qmm), qmm_prefill, nax_prefill)
+        emit_if_else(P, P.to_int_or_vid(use_qmm), qmm_prefill, packed_prefill)
 
     def nonempty():
         if prepacked:

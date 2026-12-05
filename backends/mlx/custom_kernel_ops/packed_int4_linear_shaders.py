@@ -231,6 +231,26 @@ ACTIVATION_QDQ = """
     }
 """
 
+ACTIVATION_CODES_FP16 = """
+    uint m = threadgroup_position_in_grid.y, tid = thread_index_in_threadgroup;
+    threadgroup uint scratch[8];
+    float scale = activation_scale<K>(x, m, tid, thread_index_in_simdgroup,
+                                      simdgroup_index_in_threadgroup, scratch);
+    bool invalid = as_type<uint>(scale) == 0x7f800000u;
+    if (tid == 0) s[m] = invalid ? as_type<float>(0x7fc00000u) : scale;
+    for (uint i = tid; i < K/4; i += 256) {
+        size_t j = size_t(m)*(K/4) + i;
+        ((device half4*)q)[j] = invalid ? half4(0) :
+            half4(activation_codes(((device const bfloat4*)x)[j], scale));
+    }
+"""
+
+RESTORE_TOKEN_SCALE = """
+    uint row = thread_position_in_grid.y;
+    size_t j = size_t(row) * (N/4) + thread_position_in_grid.x;
+    ((device bfloat4*)out)[j] = bfloat4(((device const float4*)acc)[j] * s[row]);
+"""
+
 QUANTIZE_PER_TOKEN_INT8 = """
     static_assert(K == 256 * G, "expected 256 weights per group");
     uint m = threadgroup_position_in_grid.y, tid = thread_index_in_threadgroup;
@@ -399,21 +419,13 @@ PREFILL_MATRIX = (
 # The delegate expands this include from its pinned MLX JIT library.
 QMM_HEADER = (
     "#include <mlx/quantized.h>\n#define PREPACKED_INT4 1\n" + UNPACK_CODES + """
-// qmm_t uses its activation type for metadata. Read the checkpoint's FP16 bits.
-// N is tile-aligned, so the weight loader always takes its full-tile path.
+// Reconstruct the signed checkpoint's group-256 weights in FP16.
 template <>
-inline void QuantizedBlockLoader<bfloat, 64, 32, 40, 1, 128, 256, 4>::load_unsafe() const thread {
-    float s = float(*(const device half*)scales), z = float(*(const device half*)biases);
-    // Use BF16 directly when the whole codebook is tiny or can overflow FP16.
-    float peak = abs(s) * max(abs(z), abs(z + 15.f));
-    bool fp16 = peak >= 0x1p-14f && peak <= 65504.f;
+inline void QuantizedBlockLoader<half, 64, 32, 40, 1, 128, 256, 4>::load_unsafe() const thread {
+    float s = float(*scales), z = float(*biases);
     for (short j = 0; j < n_reads / 2; ++j) {
         float4 q = packed_int4_codes(((const device ushort*)src)[j]);
-        float4 w = (q + z) * s;
-        if (fp16) {
-            w = select(w, float4(half4(w)), abs(w) >= 0x1p-24f);
-        }
-        ((threadgroup bfloat4*)dst)[j] = bfloat4(w);
+        ((threadgroup half4*)dst)[j] = half4((q + z) * s);
     }
 }
 """
@@ -421,11 +433,11 @@ inline void QuantizedBlockLoader<bfloat, 64, 32, 40, 1, 128, 256, 4>::load_unsaf
 
 QMM_T = """
     constexpr int BM = 64, BN = 64, BK = 32;
-    constexpr int ld = BK + 16 / sizeof(bfloat);
-    threadgroup bfloat a[BM * ld], w[BN * ld];
-    qmm_t_impl<bfloat, 256, 4, true, bfloat, BM, BK, BN>(
-        (const device uint*)codes, (const device bfloat*)scales,
-        (const device bfloat*)offsets, x, out, a, w,
+    constexpr int ld = BK + 16 / sizeof(half);
+    threadgroup half a[BM * ld], w[BN * ld];
+    qmm_t_impl<half, 256, 4, true, float, BM, BK, BN>(
+        (const device uint*)codes, scales,
+        offsets, x, out, a, w,
         x_shape[1], codes_shape[0], x_shape[0], x_shape[1],
         threadgroup_position_in_grid, thread_index_in_threadgroup,
         simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
