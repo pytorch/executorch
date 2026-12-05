@@ -252,7 +252,10 @@ drafter for Muse Glimmer taps `blk.2.inp`, `blk.14.inp`, `blk.26.inp`,
   out a name that a node without one could change. It writes a name only when
   the program determines it uniquely and logs those it leaves out. Its tests
   check each activation name against transformers' values on every row and each
-  weight name against the tensor transformers' module holds.
+  weight name against the tensor transformers' module holds. With `--samples`,
+  the export checks the names at each method's first call in the samples,
+  comparing values only when it does not quantize activations, and leaves out,
+  with an error, any it does not confirm; the package is written either way.
 - There is no staleness check: a tool that rewrites `program.ptg` or
   `aliases.json` must regenerate or drop `annotations.json`.
 
