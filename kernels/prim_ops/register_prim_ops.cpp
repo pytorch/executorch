@@ -85,6 +85,24 @@ namespace {
   }                                                  \
   __ET_PRIM_OP_ERROR_IMPL(a, b, context)
 
+#define LOGICAL_ET_PRIM_OP(operator, name, stack, context) \
+  __ET_PRIM_OP_NUM_ARGS_CHECK_IMPL(stack, context)         \
+  EValue& a = *stack[0];                                   \
+  EValue& b = *stack[1];                                   \
+  EValue& out = *stack[2];                                 \
+  if (a.isBool() && b.isBool()) {                          \
+    out = EValue(a.toBool() operator b.toBool());          \
+  } else {                                                 \
+    ET_KERNEL_CHECK_MSG(                                   \
+        context,                                           \
+        false,                                             \
+        InvalidType,                                       \
+        /* void */,                                        \
+        name " only supports bool inputs, got %zu, %zu",   \
+        (size_t)a.tag,                                     \
+        (size_t)b.tag);                                    \
+  }
+
 // For int/int operands, division by zero is an error. INT64_MIN // -1 has no
 // int64 result; like the portable floor_divide kernel, it wraps to INT64_MIN.
 void floor_div_int(
@@ -478,6 +496,16 @@ static Kernel prim_ops[] = {
 #endif
 
 #if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
+    defined(INCLUDE_EXECUTORCH_PRIM_NE_SCALAR)
+    // executorch_prim::ne.Scalar(Scalar, Scalar) -> bool
+    Kernel(
+        "executorch_prim::ne.Scalar",
+        [](KernelRuntimeContext& context, Span<EValue*> stack) {
+          BOOLEAN_ET_PRIM_OP(!=, stack, context);
+        }),
+#endif
+
+#if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
     defined(INCLUDE_EXECUTORCH_PRIM_GT_SCALAR)
     // executorch_prim::gt.Scalar(Scalar, Scalar) -> bool
     Kernel(
@@ -571,6 +599,26 @@ static Kernel prim_ops[] = {
                 "sym_not only supports bool inputs, got %zu",
                 (size_t)a.tag);
           }
+        }),
+#endif
+
+#if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
+    defined(INCLUDE_EXECUTORCH_PRIM_SYM_AND_SCALAR)
+    // executorch_prim::sym_and.Scalar(bool a, bool b) -> bool
+    Kernel(
+        "executorch_prim::sym_and.Scalar",
+        [](KernelRuntimeContext& context, Span<EValue*> stack) {
+          LOGICAL_ET_PRIM_OP(&&, "sym_and", stack, context);
+        }),
+#endif
+
+#if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
+    defined(INCLUDE_EXECUTORCH_PRIM_SYM_OR_SCALAR)
+    // executorch_prim::sym_or.Scalar(bool a, bool b) -> bool
+    Kernel(
+        "executorch_prim::sym_or.Scalar",
+        [](KernelRuntimeContext& context, Span<EValue*> stack) {
+          LOGICAL_ET_PRIM_OP(||, "sym_or", stack, context);
         }),
 #endif
 

@@ -7,6 +7,7 @@
 # pyre-unsafe
 
 import math
+import operator
 import tempfile
 import typing
 import unittest
@@ -2966,6 +2967,34 @@ class TestEmit(unittest.TestCase):
             et_output = et_module.forward([inp])
             et_result = et_output[0]
             self.assertTrue(expected.shape == et_result.shape)
+            self.assertTrue(torch.allclose(expected, et_result))
+
+    def test_emit_sym_ne_and_or(self) -> None:
+        class SymBoolOpsModel(nn.Module):
+            def forward(self, x):
+                n = x.shape[0]
+                ne = torch.sym_float(n != 7)
+                both = torch.sym_float((n > 3) & (n < 10))
+                either = torch.sym_float((n < 4) | (n > 10))
+                return x + ne + 2 * both + 4 * either
+
+        model = SymBoolOpsModel()
+        test_inputs = [torch.randn(n, 4) for n in (3, 5, 7, 12)]
+        reference_outputs = [model(inp) for inp in test_inputs]
+
+        batch_dim = Dim("batch", min=2, max=20)
+        exported_program = torch.export.export(
+            model, (test_inputs[1],), dynamic_shapes={"x": {0: batch_dim}}
+        )
+        targets = {
+            n.target for n in exported_program.graph.nodes if n.op == "call_function"
+        }
+        self.assertLessEqual({operator.ne, operator.and_, operator.or_}, targets)
+
+        et_program = to_edge(exported_program).to_executorch()
+        et_module = _load_for_executorch_from_buffer(et_program.buffer)
+        for inp, expected in zip(test_inputs, reference_outputs):
+            et_result = et_module.forward([inp])[0]
             self.assertTrue(torch.allclose(expected, et_result))
 
     def test_emit_sym_int(self) -> None:
