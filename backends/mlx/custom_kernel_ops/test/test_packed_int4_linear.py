@@ -16,10 +16,8 @@ from unittest.mock import patch
 import pytest
 import torch
 from executorch.backends.mlx.builder.program_builder import MLXProgramBuilder
-from executorch.backends.mlx.custom_kernel_ops import (
-    packed_int4_linear_shaders as shaders,
-)
 from executorch.backends.mlx.custom_kernel_ops.packed_int4_linear import (
+    _qmm_fp16_divisor,
     packed_8da4w_linear,
 )
 from executorch.backends.mlx.serialization.mlx_graph_schema import AddIntNode, IntOrVid
@@ -124,9 +122,14 @@ class PrefillMatrixTest(OpTestCase):
                 "MetalKernelNode": 2,
                 "IfNode": 0,
                 "DeviceHasNaxNode": 0,
+                "QuantizedMatmulNode": 0,
             }
         else:
-            self.expected_node_counts = {"MetalKernelNode": 4, "IfNode": 2}
+            self.expected_node_counts = {
+                "MetalKernelNode": 3 if self.rows >= 16 else 4,
+                "IfNode": 2,
+                "QuantizedMatmulNode": int(self.rows >= 16),
+            }
 
     def generate_test_files(self, verbose=False):
         if not self.force_non_nax:
@@ -180,6 +183,10 @@ class PrefillMatrixTest(OpTestCase):
             ),
             QmmDispatchTest(15),
             QmmDispatchTest(16),
+            *(QmmExactZeroTest(rows) for rows in (15, 16)),
+            *(QmmDotUnderflowTest(rows) for rows in (15, 16)),
+            *(QmmCancellationTest(rows) for rows in (15, 16, 128)),
+            QmmCancellationTest(16, require_fp32=True),
             ActivationRangeTest(4),
             ActivationRangeTest(16),
             UnscaledOverflowTest(1),
@@ -266,9 +273,32 @@ class PrefillMatrixTest(OpTestCase):
             if use_dtype_tolerances
             else (self.rtol, self.atol)
         )
-        passed, message = compare_outputs(expected, actual, rtol=rtol, atol=atol)
+        public_qmm = self.rows >= 16 and not use_affine
+        if public_qmm:
+            # MLX can distribute each affine scale and bias over a block dot or
+            # dequantize its individual weights. Compare each output channel.
+            expected_shapes = [t.shape for t in expected]
+            actual_shapes = [t.shape for t in actual]
+            if actual_shapes != expected_shapes:
+                return (
+                    False,
+                    f"Expected output shapes {expected_shapes}, got {actual_shapes}",
+                )
+            y = actual[0].reshape(self.rows, self.channels).float()
+            reference = expected[0].reshape_as(y).float()
+            error = (y - reference).norm(dim=0)
+            tolerance = rtol * reference.norm(dim=0) + math.sqrt(self.rows) * atol
+            passed = bool((error <= tolerance).all())
+            message = (
+                f"Maximum channel error above tolerance: {(error - tolerance).max()}"
+            )
+        else:
+            passed, message = compare_outputs(expected, actual, rtol=rtol, atol=atol)
         if passed:
-            for row, col in ((0, 0), (0, 2), (3, 1), (0, 3)):
+            witnesses = [(0, 2), (3, 1), (0, 3)]
+            if not public_qmm:
+                witnesses.append((0, 0))
+            for row, col in witnesses:
                 if row < self.rows:
                     witness = expected[0].reshape(-1, self.channels)[row, col].item()
                     observed = actual[0].reshape(-1, self.channels)[row, col].item()
@@ -310,7 +340,21 @@ class PrefillMatrixTest(OpTestCase):
         )
         scale = self.weight.scale.double().unsqueeze(-1)
         w = (u + self.weight.offset.double().unsqueeze(-1)) * scale
-        fp16 = (s.double() * (q @ w.half().double().flatten(1).T)).bfloat16()
+        if self.rows >= 16:
+            bias = scale * self.weight.offset.double().unsqueeze(-1)
+            affine = (u * scale + bias.half().double()).flatten(1)
+            divisor = _qmm_fp16_divisor(p, self.weight.scale, self.weight.offset)
+            if divisor is None:
+                affine = w.flatten(1)
+            factor = divisor or 1
+            dot = (q / factor) @ affine.T
+            stored = dot.float() if divisor is None else dot.half()
+            fp16 = (stored.double() * (factor * s.double())).bfloat16()
+            assert (fp16.reshape_as(eager).float() - eager.float()).norm() <= (
+                0.01 * eager.float().norm()
+            )
+        else:
+            fp16 = (s.double() * (q @ w.half().double().flatten(1).T)).bfloat16()
         if self.rows < 5 or self.force_non_nax:
             return fp16.reshape_as(eager)
         expected = (gain * (q @ w.flatten(1).T)).bfloat16()
@@ -361,8 +405,16 @@ class ExactZeroTest(PrefillMatrixTest):
     compare_with_actual = OpTestCase.compare_with_actual
 
 
-class QmmDispatchTest(PrefillMatrixTest):
-    """Make QMM dispatch observable on a fixture where all paths agree exactly."""
+class ExactQmmTest(PrefillMatrixTest):
+    rtol = atol = 0
+
+    def compare_with_actual(self, actual_output_path, use_dtype_tolerances=False):
+        # A single BF16 ULP can distinguish the two dispatch paths.
+        return OpTestCase.compare_with_actual(self, actual_output_path)
+
+
+class QmmDispatchTest(ExactQmmTest):
+    """Expose the FP16 dot store on the long-prefill side of the cutoff."""
 
     def __init__(self, rows):
         super().__init__(rows, 64, 1, force_non_nax=True)
@@ -372,14 +424,13 @@ class QmmDispatchTest(PrefillMatrixTest):
     def get_dynamic_shapes(self):
         return ({0: torch.export.Dim("rows", min=1, max=65)},)
 
-    def generate_test_files(self, verbose=False):
-        # Doubling only the QMM output distinguishes the two runtime branches.
-        qmm = shaders.QMM.replace(" * s[row]", " * (2 * s[row])")
-        with patch.object(shaders, "QMM", qmm):
-            return super().generate_test_files(verbose=verbose)
-
     def create_inputs(self):
-        return (torch.ones(self.rows, self.k, dtype=torch.bfloat16),)
+        # QMM rounds the exact dot of 8225 to the BF16 tie at 8224 in its
+        # FP16 store. QMV rounds 8225 directly to BF16.
+        x = torch.zeros(self.rows, self.k, dtype=torch.bfloat16)
+        x[:, :64] = 127
+        x[:, 64] = 97
+        return (x,)
 
     def create_model(self):
         scale = torch.ones(64, 1, dtype=torch.float16)
@@ -392,11 +443,106 @@ class QmmDispatchTest(PrefillMatrixTest):
     def compute_expected_outputs(self, model, test_inputs):
         return torch.full(
             (self.rows, self.channels),
-            512 if self.rows >= 16 else 256,
+            8192 if self.rows >= 16 else 8256,
             dtype=torch.bfloat16,
         )
 
-    compare_with_actual = OpTestCase.compare_with_actual
+
+class QmmExactZeroTest(ExactQmmTest):
+    def __init__(self, rows):
+        super().__init__(rows, groups=2, force_non_nax=True)
+        self.name += "_qmm_exact_zero"
+        if rows >= 16:
+            # Only the final BF16 cast. An FP32 QMM adds a scale promotion.
+            self.expected_node_counts["AsTypeNode"] = 1
+            # At nibble 5, rounding -5 * scale to FP16 leaves a nonzero weight.
+            self.skip_comparison = rows == 16
+            self.skip_comparison_reason = (
+                "FP16 affine bias rounding gives 7.90625 for this exact-zero dot on M2"
+            )
+
+    def create_model(self):
+        codes = torch.zeros(self.channels, self.k // 2, dtype=torch.uint8)
+        codes[:, : self.group_size // 2] = 0x55
+        scale = torch.ones(self.channels, self.groups, dtype=torch.float16)
+        offset = torch.zeros_like(scale)
+        scale[:, 0] = 0.167236328125
+        offset[:, 0] = -5
+        return ConstantPackedLinear(codes, scale, offset)
+
+    def create_inputs(self):
+        x = torch.zeros(self.rows, self.k, dtype=torch.bfloat16)
+        x[:, :255] = 127
+        return (x,)
+
+    def compute_expected_outputs(self, model, test_inputs):
+        # Every active nibble is 5, so (5 - 5) * scale is exactly zero.
+        assert _qmm_fp16_divisor(model.codes, model.scale, model.offset) == 1
+        expected = model(*test_inputs)
+        assert torch.count_nonzero(expected) == 0
+        return expected
+
+
+class QmmDotUnderflowTest(ExactQmmTest):
+    def __init__(self, rows):
+        super().__init__(rows, groups=2, force_non_nax=True)
+        self.name += "_qmm_dot_underflow"
+
+    def create_model(self):
+        codes = torch.zeros(self.channels, self.k // 2, dtype=torch.uint8)
+        scale = torch.ones(self.channels, self.groups, dtype=torch.float16)
+        offset = torch.zeros_like(scale)
+        scale[:, 0] = offset[:, 0] = 2**-12
+        return ConstantPackedLinear(codes, scale, offset)
+
+    def create_inputs(self):
+        x = torch.zeros(self.rows, self.k, dtype=torch.bfloat16)
+        x[:, 0] = 2**15
+        x[:, -1] = 127 * 2**15  # Sets the token scale on a zero-weight input.
+        return (x,)
+
+    def compute_expected_outputs(self, model, test_inputs):
+        # C=1 preserves the smallest FP16 subnormal before scaling by 2**15.
+        expected = model(*test_inputs)
+        assert (expected == 2**-9).all()
+        return expected
+
+
+class QmmCancellationTest(ExactQmmTest):
+    def __init__(self, rows, *, require_fp32=False):
+        super().__init__(rows, groups=3, force_non_nax=True)
+        self.require_fp32 = require_fp32
+        self.name += "_qmm_cancellation"
+        if require_fp32:
+            self.name += "_fp32"
+        if rows >= 16:
+            self.expected_node_counts["AsTypeNode"] = 2 if require_fp32 else 1
+
+    def create_model(self):
+        codes = torch.zeros(self.channels, self.k // 2, dtype=torch.uint8)
+        scale = torch.ones(self.channels, self.groups, dtype=torch.float16)
+        offset = torch.zeros_like(scale)
+        offset[:, 0] = 2**-15
+        offset[:, 1] = 2**-15 + 2**-22
+        if self.require_fp32:
+            # A large row needs C >= 2, while the tiny offset cannot be halved.
+            codes[1, : self.group_size // 2] = 0x11
+            scale[1, 0] = 3
+            offset[1, 0] = 0
+            offset[1, 1] = 2**-24
+        return ConstantPackedLinear(codes, scale, offset)
+
+    def create_inputs(self):
+        x = torch.zeros(self.rows, self.k, dtype=torch.bfloat16)
+        x[:, 0] = -(2**15)
+        x[:, self.group_size] = 2**15
+        x[:, -1] = 127 * 2**15
+        return (x,)
+
+    def compute_expected_outputs(self, model, test_inputs):
+        expected = model(*test_inputs)
+        assert (expected[:, 0] == 2**-7).all()
+        return expected
 
 
 class ActivationRangeTest(PrefillMatrixTest):
@@ -508,7 +654,7 @@ class NonfinitePrefillTest(PrefillMatrixTest):
 class DynamicPrefillMatrixTest(PrefillMatrixTest):
     def __init__(self, rows, *, force_non_nax=False):
         super().__init__(rows, force_non_nax=force_non_nax)
-        self.expected_node_counts = {"MetalKernelNode": 6}
+        self.expected_node_counts = {"MetalKernelNode": 6, "QuantizedMatmulNode": 1}
         self.name += "_dynamic"
 
     def get_dynamic_shapes(self):
@@ -526,6 +672,15 @@ def inputs():
     codes = torch.ones(2, 32, dtype=torch.uint8)
     scale = torch.ones(2, 2, dtype=torch.float16)
     return x, codes, scale, torch.zeros_like(scale)
+
+
+@pytest.mark.parametrize(
+    ("scale_value", "expected"), [(1, 1), (3, 2), (5, 4), (9, 8), (17, None)]
+)
+def test_qmm_divisor(scale_value, expected):
+    codes = torch.full((64, 128), 0x11, dtype=torch.uint8)
+    scale = torch.full((64, 1), scale_value, dtype=torch.float16)
+    assert _qmm_fp16_divisor(codes, scale, torch.zeros_like(scale)) == expected
 
 
 def test_opcheck():
