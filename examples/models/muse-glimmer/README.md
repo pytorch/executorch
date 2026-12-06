@@ -270,6 +270,24 @@ For MLX, off-graph exports use the checkpoint's native context limit rather than
 `--max-seq-len`, and KV storage grows as needed instead of allocating the full
 context up front.
 
+### Helion attention kernels on Apple M5 Max
+
+`helion_kernels/m5_max_offgraph.py` pins Helion kernels for the off-graph
+cache's attention on an Apple M5 Max, and
+`helion_kernels/m5_max_offgraph_kernels.cpp` is the source generated from it.
+Building it into the MLX runtime runs those kernels in place of the cache's
+own attention for the calls they were pinned for, on that chip only; exports
+are unchanged:
+
+```bash
+cmake --preset mlx-release \
+  -DET_MLX_CACHE_KERNEL_SOURCES=examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_kernels.cpp
+cmake --build --preset mlx-release-install
+```
+
+After editing the target, regenerate the source with
+`backends/mlx/helion/tools/generate_cache_kernels.py` (see its docstring).
+
 ### Set up the batching runtime
 
 After the general [environment setup](#supported-backends), use the Make target
