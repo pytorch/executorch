@@ -5,6 +5,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import executorch.backends.cortex_m.ops.operators  # noqa
 import pytest
 import torch
 from executorch.backends.cortex_m.edge_compile_config import (
@@ -214,3 +215,85 @@ def test_flatten_preserves_patch_tokens(channels_last, use_explicit_layout):
             node.target == torch.ops.dim_order_ops._to_dim_order_copy.out
             for node in program.graph.nodes
         )
+
+
+@pytest.mark.parametrize("use_explicit_layout", [False, True])
+@pytest.mark.parametrize("ceil_mode,output_size", [(False, 2), (True, 3)])
+def test_avg_pool2d_uses_exported_output_shape(
+    use_explicit_layout, ceil_mode, output_size
+):
+    model = torch.nn.AvgPool2d(2, stride=2, ceil_mode=ceil_mode)
+    inputs = (torch.arange(50, dtype=torch.float32).reshape(1, 2, 5, 5),)
+    exported, expected, scale = _quantize(model, inputs, use_explicit_layout)
+    edge = to_edge_transform_and_lower(
+        exported,
+        compile_config=cortex_m_edge_compile_config(),
+        transform_passes=CortexMPassManager(use_explicit_layout=use_explicit_layout),
+    )
+    if ceil_mode:
+        target = (
+            exir_ops.edge.cortex_m.quantized_avg_pool2d_nhwc_ceil.default
+            if use_explicit_layout
+            else exir_ops.edge.cortex_m.quantized_avg_pool2d_ceil.default
+        )
+    else:
+        target = (
+            exir_ops.edge.cortex_m.quantized_avg_pool2d_nhwc.default
+            if use_explicit_layout
+            else exir_ops.edge.cortex_m.quantized_avg_pool2d.default
+        )
+    program = edge.exported_program()
+    [pool] = [node for node in program.graph.nodes if node.target == target]
+    assert len(pool.args) == (8 if ceil_mode else 9)
+    shape = (
+        (1, output_size, output_size, 2)
+        if use_explicit_layout
+        else (1, 2, output_size, output_size)
+    )
+    assert tuple(pool.meta["val"].shape) == shape
+    torch.testing.assert_close(
+        program.module()(*inputs), expected, rtol=0, atol=2 * scale
+    )
+
+    plan = deserialize_pte_binary(edge.to_executorch().buffer).program.execution_plan[0]
+    assert (target._schema.name, "out") in {
+        (operator.name, operator.overload) for operator in plan.operators
+    }
+    assert tuple(plan.values[plan.outputs[0]].val.sizes) == (
+        1,
+        2,
+        output_size,
+        output_size,
+    )
+
+
+@pytest.mark.parametrize(
+    "target,input_shape,expected_shape",
+    [
+        (
+            torch.ops.cortex_m.quantized_avg_pool2d.default,
+            (1, 1, 5, 5),
+            (1, 1, 3, 3),
+        ),
+        (
+            torch.ops.cortex_m.quantized_avg_pool2d_nhwc.default,
+            (1, 5, 5, 1),
+            (1, 3, 3, 1),
+        ),
+    ],
+)
+def test_legacy_avg_pool_runtime_ops_keep_ceil_mode_shape(
+    target, input_shape, expected_shape
+):
+    class LegacyPool(torch.nn.Module):
+        def forward(self, x, scratch):
+            return target(x, [2, 2], [2, 2], [0, 0], True, 0, 1 << 30, 1, scratch)
+
+    x = torch.randint(-8, 8, input_shape, dtype=torch.int8)
+    scratch = torch.empty(0, dtype=torch.uint8)
+    edge = to_edge(torch.export.export(LegacyPool(), (x, scratch)))
+    plan = deserialize_pte_binary(edge.to_executorch().buffer).program.execution_plan[0]
+    assert (target._schema.name, "out") in {
+        (op.name, op.overload) for op in plan.operators
+    }
+    assert tuple(plan.values[plan.outputs[0]].val.sizes) == expected_shape

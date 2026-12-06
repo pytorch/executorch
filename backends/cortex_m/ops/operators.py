@@ -2142,6 +2142,129 @@ def quantized_avg_pool2d_nhwc_impl(
     return nchw.permute(0, 2, 3, 1).contiguous()
 
 
+lib.define(
+    "quantized_avg_pool2d_ceil("
+    "Tensor input, int[] kernel_size, int[] stride, int[] padding, "
+    "int zero_point, int multiplier, int shift, Tensor scratch) -> Tensor"
+)
+lib.define(
+    "quantized_avg_pool2d_ceil.out("
+    "Tensor input, int[] kernel_size, int[] stride, int[] padding, "
+    "int zero_point, int multiplier, int shift, Tensor scratch, "
+    "*, Tensor(a!) out) -> Tensor(a!)"
+)
+
+
+@register_fake("cortex_m::quantized_avg_pool2d_ceil")  # type: ignore[misc]
+def quantized_avg_pool2d_ceil_meta(
+    input: torch.Tensor,
+    kernel_size: Sequence[int],
+    stride: Sequence[int],
+    padding: Sequence[int],
+    zero_point: int,
+    multiplier: int,
+    shift: int,
+    scratch: torch.Tensor,
+) -> torch.Tensor:
+    return quantized_avg_pool2d_meta(
+        input,
+        kernel_size,
+        stride,
+        padding,
+        True,
+        zero_point,
+        multiplier,
+        shift,
+        scratch,
+    )
+
+
+@impl(lib, "quantized_avg_pool2d_ceil", "CompositeExplicitAutograd")  # type: ignore[misc]
+def quantized_avg_pool2d_ceil_impl(
+    input: torch.Tensor,
+    kernel_size: Sequence[int],
+    stride: Sequence[int],
+    padding: Sequence[int],
+    zero_point: int,
+    multiplier: int,
+    shift: int,
+    scratch: torch.Tensor,
+) -> torch.Tensor:
+    return quantized_avg_pool2d_impl(
+        input,
+        kernel_size,
+        stride,
+        padding,
+        True,
+        zero_point,
+        multiplier,
+        shift,
+        scratch,
+    )
+
+
+lib.define(
+    "quantized_avg_pool2d_nhwc_ceil("
+    "Tensor input, int[] kernel_size, int[] stride, int[] padding, "
+    "int zero_point, int multiplier, int shift, Tensor scratch) -> Tensor"
+)
+lib.define(
+    "quantized_avg_pool2d_nhwc_ceil.out("
+    "Tensor input, int[] kernel_size, int[] stride, int[] padding, "
+    "int zero_point, int multiplier, int shift, Tensor scratch, "
+    "*, Tensor(a!) out) -> Tensor(a!)"
+)
+
+
+@register_fake("cortex_m::quantized_avg_pool2d_nhwc_ceil")  # type: ignore[misc]
+@experimental(_EXPLICIT_LAYOUT_EXPERIMENTAL)  # type: ignore[misc]
+def quantized_avg_pool2d_nhwc_ceil_meta(
+    input: torch.Tensor,
+    kernel_size: Sequence[int],
+    stride: Sequence[int],
+    padding: Sequence[int],
+    zero_point: int,
+    multiplier: int,
+    shift: int,
+    scratch: torch.Tensor,
+) -> torch.Tensor:
+    return quantized_avg_pool2d_nhwc_meta(
+        input,
+        kernel_size,
+        stride,
+        padding,
+        True,
+        zero_point,
+        multiplier,
+        shift,
+        scratch,
+    )
+
+
+@impl(lib, "quantized_avg_pool2d_nhwc_ceil", "CompositeExplicitAutograd")  # type: ignore[misc]
+def quantized_avg_pool2d_nhwc_ceil_impl(
+    input: torch.Tensor,
+    kernel_size: Sequence[int],
+    stride: Sequence[int],
+    padding: Sequence[int],
+    zero_point: int,
+    multiplier: int,
+    shift: int,
+    scratch: torch.Tensor,
+) -> torch.Tensor:
+    return quantized_avg_pool2d_nhwc_impl(
+        input,
+        kernel_size,
+        stride,
+        padding,
+        True,
+        zero_point,
+        multiplier,
+        shift,
+        scratch,
+    )
+
+
 # ===================================================================
 # QUANTIZED MAX POOL2D OPERATION DEFINITION
 # ===================================================================

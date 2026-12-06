@@ -101,7 +101,7 @@ static Tensor& quantized_avg_pool2d_out_impl(
           activation_max,
           pool_config,
           layout,
-          true)) {
+          ceil_mode)) {
     return out;
   }
 
@@ -185,6 +185,33 @@ Tensor& quantized_avg_pool2d_out(
 }
 
 // cppcheck-suppress unusedFunction
+Tensor& quantized_avg_pool2d_ceil_out(
+    KernelRuntimeContext& context,
+    const Tensor& input,
+    const Int64ArrayRef kernel_size,
+    const Int64ArrayRef stride,
+    const Int64ArrayRef padding,
+    const int64_t zero_point,
+    const int64_t multiplier,
+    const int64_t shift,
+    const Tensor& scratch,
+    Tensor& out) {
+  return quantized_avg_pool2d_out_impl(
+      context,
+      input,
+      kernel_size,
+      stride,
+      padding,
+      true,
+      zero_point,
+      multiplier,
+      shift,
+      scratch,
+      ActivationLayout::NCHWLogical,
+      out);
+}
+
+// cppcheck-suppress unusedFunction
 Tensor& quantized_avg_pool2d_nhwc_out(
     KernelRuntimeContext& context,
     const Tensor& input,
@@ -204,6 +231,33 @@ Tensor& quantized_avg_pool2d_nhwc_out(
       stride,
       padding,
       ceil_mode,
+      zero_point,
+      multiplier,
+      shift,
+      scratch,
+      ActivationLayout::NHWCLogical,
+      out);
+}
+
+// cppcheck-suppress unusedFunction
+Tensor& quantized_avg_pool2d_nhwc_ceil_out(
+    KernelRuntimeContext& context,
+    const Tensor& input,
+    const Int64ArrayRef kernel_size,
+    const Int64ArrayRef stride,
+    const Int64ArrayRef padding,
+    const int64_t zero_point,
+    const int64_t multiplier,
+    const int64_t shift,
+    const Tensor& scratch,
+    Tensor& out) {
+  return quantized_avg_pool2d_out_impl(
+      context,
+      input,
+      kernel_size,
+      stride,
+      padding,
+      true,
       zero_point,
       multiplier,
       shift,

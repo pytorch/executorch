@@ -21,12 +21,6 @@ class CortexMAvgPool2d(torch.nn.Module):
         "executorch_exir_dialects_edge__ops_quantized_decomposed_dequantize_per_tensor_default": 2,
     }
 
-    ops_after_transforms = {
-        "executorch_exir_dialects_edge__ops_cortex_m_quantized_avg_pool2d_default": 1,
-        "executorch_exir_dialects_edge__ops_cortex_m_quantize_per_tensor_default": 1,
-        "executorch_exir_dialects_edge__ops_cortex_m_dequantize_per_tensor_default": 1,
-    }
-
     def __init__(
         self,
         kernel_size,
@@ -45,6 +39,14 @@ class CortexMAvgPool2d(torch.nn.Module):
             count_include_pad=count_include_pad,
             divisor_override=divisor_override,
         )
+        target = "quantized_avg_pool2d_ceil_default"
+        if not ceil_mode:
+            target = "quantized_avg_pool2d_default"
+        self.ops_after_transforms = {
+            f"executorch_exir_dialects_edge__ops_cortex_m_{target}": 1,
+            "executorch_exir_dialects_edge__ops_cortex_m_quantize_per_tensor_default": 1,
+            "executorch_exir_dialects_edge__ops_cortex_m_dequantize_per_tensor_default": 1,
+        }
 
     def forward(self, x):  # noqa: D102
         return self.pool(x)
@@ -109,6 +111,16 @@ fallback_test_cases = {
     "avgpool_2x2_divisor_override": McuTestCase(
         CortexMAvgPool2d(kernel_size=2, stride=2, divisor_override=2),
         (ramp_tensor(0, 15, (1, 1, 4, 4)),),
+    ),
+    "avgpool_2x2_pad1_countinc_ceil_mode": McuTestCase(
+        CortexMAvgPool2d(
+            kernel_size=2,
+            stride=2,
+            padding=1,
+            ceil_mode=True,
+            count_include_pad=True,
+        ),
+        (ramp_tensor(0, 24, (1, 1, 5, 5)),),
     ),
 }
 
