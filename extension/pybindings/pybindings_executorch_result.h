@@ -128,6 +128,7 @@ inline PyObject* loaded_torch_module() {
 }
 
 inline void synchronize_torch_cuda_device(int index) {
+  refuse_device_wait_during_capture();
   py::reinterpret_borrow<py::object>(loaded_torch_module())
       .attr("cuda")
       .attr("synchronize")(index);
@@ -279,6 +280,12 @@ class PyExecuTorchResult final
     return nbytes_;
   }
 
+  // Another library can now get this result's memory, so its drop leaves the
+  // memory to the next wait for its device.
+  void mark_shared() const {
+    mark_cuda_result_shared(device_storage_);
+  }
+
   py::object backing_owner(const py::object& self) const {
     return owner_.is_none() ? self : owner_;
   }
@@ -327,6 +334,18 @@ class PyExecuTorchResult final
       const py::object& max_version,
       const py::object& requested_device,
       const py::object& copy) {
+    return make_dlpack_capsule(
+        stream, max_version, requested_device, copy, /*shared=*/true);
+  }
+
+  // As to_dlpack(). `shared` says another library gets the memory, so a drop
+  // of it leaves the memory to the next wait for its device.
+  py::capsule make_dlpack_capsule(
+      const py::object& stream,
+      const py::object& max_version,
+      const py::object& requested_device,
+      const py::object& copy,
+      bool shared) {
     if (!copy.is_none() && !py::isinstance<py::bool_>(copy)) {
       throw py::type_error("copy must be True, False, or None");
     }
@@ -374,6 +393,9 @@ class PyExecuTorchResult final
     if (must_copy || (!copy.is_none() && copy.cast<bool>())) {
       exported = copy_to(target);
       flags = dlpack::kFlagIsCopied;
+    }
+    if (shared) {
+      exported->mark_shared();
     }
     return versioned ? exported->versioned_capsule(flags) : exported->capsule();
   }

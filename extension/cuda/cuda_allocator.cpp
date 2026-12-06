@@ -139,6 +139,43 @@ cudaMemPool_t mem_pool_for(int device) {
     (void)cudaGetLastError();
   }
 
+  // A peer device can use cudaMalloc memory once peer access is enabled, but
+  // pool memory only after the pool grants it access. Libraries such as torch
+  // read and write memory handed to them from kernels and copies on any device.
+  int count = 0;
+  if (cudaGetDeviceCount(&count) != cudaSuccess) {
+    (void)cudaGetLastError();
+    count = 0;
+  }
+  for (int peer = 0; peer < count; ++peer) {
+    int can_access = 0;
+    if (peer == device) {
+      continue;
+    }
+    if (cudaDeviceCanAccessPeer(&can_access, peer, device) != cudaSuccess) {
+      (void)cudaGetLastError();
+      continue;
+    }
+    if (can_access == 0) {
+      continue;
+    }
+    cudaMemAccessDesc access{};
+    access.location.type = cudaMemLocationTypeDevice;
+    access.location.id = peer;
+    access.flags = cudaMemAccessFlagsProtReadWrite;
+    err = cudaMemPoolSetAccess(pool, &access, 1);
+    if (err != cudaSuccess) {
+      ET_LOG(
+          Error,
+          "cudaMemPoolSetAccess failed: %s (device %d cannot use memory from "
+          "the pool of device %d, so its copies into that memory fail)",
+          cudaGetErrorString(err),
+          peer,
+          device);
+      (void)cudaGetLastError();
+    }
+  }
+
   state.pools.emplace(device, pool);
   return pool;
 }
@@ -198,6 +235,70 @@ bool stream_is_capturing(cudaStream_t stream) {
     return false;
   }
   return status != cudaStreamCaptureStatusNone;
+}
+
+// Memory passed to deallocate_after_device_wait() for one device.
+struct MemoryAfterDeviceWait {
+  struct Block {
+    void* ptr;
+    void (*free)(void*);
+  };
+  std::mutex mutex;
+  std::vector<Block> blocks;
+  // Held for a whole free pass. A pass takes the blocks out of the list before
+  // it waits and frees them only after, so an allocation that runs out of
+  // memory meanwhile waits for the pass instead of failing.
+  std::mutex pass;
+  std::atomic<int> passes{0};
+};
+
+// One per device, like the pools, so a wait for one device never waits for a
+// pass on another.
+MemoryAfterDeviceWait& memory_after_device_wait(int device) {
+  // Memory can still be released while the process exits.
+  static auto* mutex = new std::mutex();
+  static auto* states = new std::unordered_map<int, MemoryAfterDeviceWait>();
+  const std::lock_guard<std::mutex> lock(*mutex);
+  // A reference stays valid while the map grows.
+  return (*states)[device];
+}
+
+bool has_blocks_after_device_wait(int device) {
+  auto& state = memory_after_device_wait(device);
+  const std::lock_guard<std::mutex> lock(state.mutex);
+  return !state.blocks.empty();
+}
+
+// Whether an allocation on `device` that ran out of memory can get memory back
+// by waiting for the device.
+bool device_wait_can_free_memory(int device) {
+  return memory_after_device_wait(device).passes.load(
+             std::memory_order_acquire) != 0 ||
+      has_blocks_after_device_wait(device);
+}
+
+// Allocates with `allocate`, the way torch's allocator frees its cache and
+// tries again when it runs out of memory: on the current device, if a wait for
+// it can free memory, waits for it and calls `allocate` once more. Not while
+// `stream` captures, since a capture cannot take the wait. A capture on
+// another stream of the device is not visible here, and the wait ends it and
+// fails, so the allocation fails as it would without the retry.
+template <typename Allocate>
+cudaError_t allocate_or_wait_and_retry(
+    cudaStream_t stream,
+    const Allocate& allocate) {
+  cudaError_t err = allocate();
+  int device = -1;
+  if (err == cudaErrorMemoryAllocation &&
+      cudaGetDevice(&device) == cudaSuccess &&
+      device_wait_can_free_memory(device) && !stream_is_capturing(stream)) {
+    (void)cudaGetLastError();
+    if (CudaAllocator::synchronize_device(static_cast<DeviceIndex>(device)) ==
+        cudaSuccess) {
+      err = allocate();
+    }
+  }
+  return err;
 }
 
 // The synchronous fallback for a device without memory pools. Refused while
@@ -439,7 +540,13 @@ CudaAllocator::allocate(size_t nbytes, DeviceIndex index, size_t alignment) {
   }
 
   void* block = nullptr;
-  const cudaError_t err = cudaMalloc(&block, nbytes + padding);
+#if defined(EXECUTORCH_USE_HIP)
+  cudaError_t err = cudaMalloc(&block, nbytes + padding);
+#else
+  cudaError_t err = allocate_or_wait_and_retry(
+      getCallerStream().value_or(nullptr),
+      [&] { return cudaMalloc(&block, nbytes + padding); });
+#endif
 
   if (switch_device) {
     (void)cudaSetDevice(prev_device);
@@ -645,12 +752,14 @@ Result<void*> CudaAllocator::allocate_async(
   if (device >= 0) {
     log_device = device;
   }
+  const auto allocate_on_stream = [&]() {
+    return pool != nullptr ? cudaMallocFromPoolAsync(&ptr, nbytes, pool, stream)
+                           : cudaMallocAsync(&ptr, nbytes, stream);
+  };
   if (pool != nullptr) {
     allocator_name = "cudaMallocFromPoolAsync";
-    err = cudaMallocFromPoolAsync(&ptr, nbytes, pool, stream);
-  } else {
-    err = cudaMallocAsync(&ptr, nbytes, stream);
   }
+  err = allocate_or_wait_and_retry(stream, allocate_on_stream);
 #endif
   if (err != cudaSuccess) {
     ET_LOG(
@@ -706,6 +815,72 @@ void CudaAllocator::deallocate_async(
   }
 }
 
+#if !defined(EXECUTORCH_USE_HIP)
+void CudaAllocator::deallocate_after_device_wait(
+    void* ptr,
+    DeviceIndex index,
+    void (*free)(void*)) {
+  if (ptr == nullptr) {
+    return;
+  }
+  auto& state = memory_after_device_wait(resolve_device(index));
+  const std::lock_guard<std::mutex> lock(state.mutex);
+  state.blocks.push_back({ptr, free});
+}
+
+cudaError_t CudaAllocator::synchronize_device(DeviceIndex index) {
+  const int device = resolve_device(index);
+  auto& state = memory_after_device_wait(device);
+  state.passes.fetch_add(1, std::memory_order_acq_rel);
+  struct PassEnd {
+    std::atomic<int>& passes;
+    ~PassEnd() {
+      passes.fetch_sub(1, std::memory_order_acq_rel);
+    }
+  } pass_end{state.passes};
+  const std::lock_guard<std::mutex> pass(state.pass);
+
+  auto guard = CUDAGuard::create(device);
+  if (!guard.ok()) {
+    (void)cudaGetLastError();
+    return cudaErrorInvalidDevice;
+  }
+  std::vector<MemoryAfterDeviceWait::Block> pending;
+  {
+    const std::lock_guard<std::mutex> lock(state.mutex);
+    pending.swap(state.blocks);
+  }
+  const cudaError_t status = cudaDeviceSynchronize();
+  if (status != cudaSuccess) {
+    (void)cudaGetLastError();
+    const std::lock_guard<std::mutex> lock(state.mutex);
+    state.blocks.insert(state.blocks.end(), pending.begin(), pending.end());
+    return status;
+  }
+  if (pending.empty()) {
+    return cudaSuccess;
+  }
+  for (const auto& block : pending) {
+    if (block.free != nullptr) {
+      block.free(block.ptr);
+    } else {
+      deallocate_async(block.ptr, static_cast<DeviceIndex>(device), nullptr);
+    }
+  }
+  // A cudaMalloc, such as one from torch, and a trim of the pool can use the
+  // memory only once these frees have run.
+  const cudaError_t freed = cudaStreamSynchronize(nullptr);
+  if (freed != cudaSuccess) {
+    (void)cudaGetLastError();
+  }
+  return freed;
+}
+
+bool CudaAllocator::has_memory_after_device_wait(DeviceIndex index) {
+  return has_blocks_after_device_wait(resolve_device(index));
+}
+#endif // !EXECUTORCH_USE_HIP
+
 bool CudaAllocator::memory_pools_supported(DeviceIndex index) {
 #if defined(EXECUTORCH_USE_HIP)
   (void)index;
@@ -727,7 +902,12 @@ Result<void*> CudaAllocator::allocate_stream_ordered(
   }
 #endif
   void* ptr = nullptr;
+#if defined(EXECUTORCH_USE_HIP)
   const cudaError_t err = cudaMallocAsync(&ptr, nbytes, stream);
+#else
+  const cudaError_t err = allocate_or_wait_and_retry(
+      stream, [&] { return cudaMallocAsync(&ptr, nbytes, stream); });
+#endif
   if (err != cudaSuccess) {
     ET_LOG(
         Error,
