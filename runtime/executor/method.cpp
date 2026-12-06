@@ -755,6 +755,147 @@ Error Method::parse_values(const NamedDataMap* external_data_map) {
 }
 
 namespace {
+
+/**
+ * True if the serialized tensor is backed by constant storage: its data lives
+ * in the program's constant segment/buffer or in an external constants file.
+ * These are the two branches in getTensorDataPtr() that cast away const under
+ * the invariant that the runtime never modifies the backing bytes.
+ */
+bool is_constant_tensor(const executorch_flatbuffer::Tensor* s_tensor) {
+  return s_tensor->allocation_info() == nullptr &&
+      (s_tensor->data_buffer_idx() != 0 ||
+       (s_tensor->extra_tensor_info() != nullptr &&
+        s_tensor->extra_tensor_info()->location() ==
+            executorch_flatbuffer::TensorDataLocation::EXTERNAL));
+}
+
+// Rejects an input tensor backed by constant storage. Callers bind inputs by
+// writing or sharing through the method's input tensor, which must never
+// modify program or external constant data.
+Error validate_mutable_input_tensor(
+    const executorch_flatbuffer::Tensor* s_tensor,
+    ET_UNUSED size_t input_idx) {
+  ET_CHECK_OR_RETURN_ERROR(
+      !is_constant_tensor(s_tensor),
+      InvalidProgram,
+      "Input %" ET_PRIsize_t " is a constant tensor (data_buffer_idx %" PRIu32
+      ", location %hhd). "
+      "Method inputs must be mutable: memory planned or supplied by the caller.",
+      input_idx,
+      s_tensor->data_buffer_idx(),
+      static_cast<int8_t>(
+          s_tensor->extra_tensor_info() == nullptr
+              ? executorch_flatbuffer::TensorDataLocation::SEGMENT
+              : s_tensor->extra_tensor_info()->location()));
+  return Error::Ok;
+}
+
+// Rejects value `value_index` of `values` if it is a constant tensor or a
+// tensor list / optional tensor list containing one.
+Error validate_mutable_input_value(
+    const flatbuffers::Vector<
+        flatbuffers::Offset<executorch_flatbuffer::EValue>>* values,
+    int32_t value_index,
+    ET_UNUSED size_t input_idx) {
+  ET_CHECK_OR_RETURN_ERROR(
+      value_index >= 0 && static_cast<size_t>(value_index) < values->size(),
+      InvalidProgram,
+      "Input %" ET_PRIsize_t " has invalid value index %" PRId32,
+      input_idx,
+      value_index);
+  // flatbuffers::Vector<Offset<EValue>>::Get() computes
+  // offset_location + ReadScalar<uoffset_t>(offset_location), so `value` is
+  // non-null once `values` is non-null and `value_index` is in bounds; only
+  // the optional union payload `val()` can be null.
+  const auto* value = values->Get(static_cast<size_t>(value_index));
+  ET_CHECK_OR_RETURN_ERROR(
+      value->val_type() == executorch_flatbuffer::KernelTypes::Null ||
+          value->val() != nullptr,
+      InvalidProgram,
+      "Input %" ET_PRIsize_t " has null value at index %" PRId32,
+      input_idx,
+      value_index);
+  switch (value->val_type()) {
+    case executorch_flatbuffer::KernelTypes::Tensor: {
+      return validate_mutable_input_tensor(
+          static_cast<const executorch_flatbuffer::Tensor*>(value->val()),
+          input_idx);
+    }
+    case executorch_flatbuffer::KernelTypes::TensorList:
+    case executorch_flatbuffer::KernelTypes::OptionalTensorList: {
+      const bool is_optional = value->val_type() ==
+          executorch_flatbuffer::KernelTypes::OptionalTensorList;
+      const auto* items = is_optional
+          ? value->val_as_OptionalTensorList()->items()
+          : value->val_as_TensorList()->items();
+      ET_CHECK_OR_RETURN_ERROR(
+          items != nullptr,
+          InvalidProgram,
+          "Input %" ET_PRIsize_t " has a tensor list without items",
+          input_idx);
+      for (size_t j = 0; j < items->size(); ++j) {
+        const int32_t item_index = items->Get(j);
+        // OptionalTensorList encodes std::nullopt either as -1 or as an index
+        // to a KernelTypes::Null EValue (see parseListOptionalType()).
+        if (is_optional && item_index == -1) {
+          continue;
+        }
+        ET_CHECK_OR_RETURN_ERROR(
+            item_index >= 0 && static_cast<size_t>(item_index) < values->size(),
+            InvalidProgram,
+            "Input %" ET_PRIsize_t " has invalid value index %" PRId32
+            " in its tensor list",
+            input_idx,
+            item_index);
+        const auto* item = values->Get(static_cast<size_t>(item_index));
+        ET_CHECK_OR_RETURN_ERROR(
+            item->val_type() == executorch_flatbuffer::KernelTypes::Null ||
+                item->val() != nullptr,
+            InvalidProgram,
+            "Input %" ET_PRIsize_t
+            " has null value at tensor list index %" PRId32,
+            input_idx,
+            item_index);
+        if (item->val_type() == executorch_flatbuffer::KernelTypes::Tensor) {
+          ET_CHECK_OK_OR_RETURN_ERROR(validate_mutable_input_tensor(
+              static_cast<const executorch_flatbuffer::Tensor*>(item->val()),
+              input_idx));
+        }
+      }
+    } break;
+    default:
+      break;
+  }
+  return Error::Ok;
+}
+
+/**
+ * Validates that no tensor reachable from `plan->inputs()` is backed by
+ * constant storage.
+ *
+ * Per schema/program.fbs, ExecutionPlan.inputs contains only non-constant
+ * values. A constant input resolves to a pointer into constant program or
+ * external data, and MethodMeta::input_tensor_meta() marks data_buffer_idx != 0
+ * as memory planned, causing Method::set_input() to copy caller bytes into
+ * read-only constant storage.
+ */
+Error validate_inputs_are_mutable(
+    const executorch_flatbuffer::ExecutionPlan* plan) {
+  const auto* inputs = plan->inputs();
+  if (inputs == nullptr) {
+    return Error::Ok;
+  }
+  const auto* values = plan->values();
+  ET_CHECK_OR_RETURN_ERROR(values != nullptr, InvalidProgram, "Missing values");
+
+  for (size_t i = 0; i < inputs->size(); ++i) {
+    ET_CHECK_OK_OR_RETURN_ERROR(
+        validate_mutable_input_value(values, inputs->Get(i), i));
+  }
+  return Error::Ok;
+}
+
 /**
  * Validates that t_src's physical layout matches t_dst's, which must already
  * be resized to t_src's sizes. set_input() copies or shares t_src's buffer
@@ -1067,6 +1208,15 @@ Error Method::init(
       InitializationState::InitializationFailed; // Until proven otherwise
   serialization_plan_ = s_plan;
   auto method_allocator = memory_manager_->method_allocator();
+
+  {
+    // Fail before allocating values_ or resolving constants if any input is
+    // backed by constant storage.
+    Error err = validate_inputs_are_mutable(serialization_plan_);
+    if (err != Error::Ok) {
+      return err;
+    }
+  }
 
   {
     // Parse the elements of the values_ array.
