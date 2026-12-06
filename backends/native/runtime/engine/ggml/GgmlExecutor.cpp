@@ -2767,7 +2767,8 @@ class GgmlExecutable final : public EngineExecutable {
           {.k = layer.k,
            .v = layer.v,
            .window = layer.window,
-           .ring = layer.ring});
+           .ring = layer.ring,
+           .emulate = layer.emulate});
     }
     if (worst_case_) {
       worst_case_ =
