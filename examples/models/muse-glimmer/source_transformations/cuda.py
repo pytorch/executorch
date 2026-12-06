@@ -870,11 +870,14 @@ def replace_8da4w_weights_for_cuda(model: nn.Module) -> None:
     The shared 8da4w transform hands every linear its unquantized BF16 input
     and its codes packed once into the kernels' layout: ``q4_zpf16_a8_linear``
     quantizes the input per token with ``triton::int8_act_quant`` (the
-    reference formula, bitwise) and routes by M. The token embedding runs
-    ``triton::q4_zpf16_embedding``.
-    Norm gains and runtime constants stay FP32.
+    reference formula, bitwise) and routes by M. Each fused gate/up MLP runs
+    ``q4_zpf16_a8_gated_linear`` and the token embedding
+    ``triton::q4_zpf16_embedding``. Norm gains and runtime constants stay FP32.
     """
-    from executorch.backends.cuda.q4_zpf16_a8_linear import q4_zpf16_a8_linear
+    from executorch.backends.cuda.q4_zpf16_a8_linear import (
+        q4_zpf16_a8_gated_linear,
+        q4_zpf16_a8_linear,
+    )
     from executorch.backends.cuda.triton.kernels.q4_zpf16_a8_quantized_gemm import (
         pack_q4_zpf16_linear,
     )
@@ -891,6 +894,7 @@ def replace_8da4w_weights_for_cuda(model: nn.Module) -> None:
         quantize_activations=False,
         pack_codes=pack_q4_zpf16_linear,
         packed_embedding=q4_zpf16_embedding,
+        packed_gated_linear=q4_zpf16_a8_gated_linear,
     )
 
 
