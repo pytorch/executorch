@@ -440,7 +440,11 @@ void expect_bk64_tensor(
     const std::vector<float>& golden,
     int m_rows,
     int width,
-    const std::string& label) {
+    const std::string& label,
+    float atol = kBk64Atol,
+    float rtol = kBk64Rtol,
+    float nrmse = kBk64Nrmse,
+    float tail_nrmse = kBk64TailNrmse) {
   const size_t numel = static_cast<size_t>(m_rows) * width;
   ASSERT_EQ(static_cast<size_t>(output.numel()), numel) << label;
   ASSERT_EQ(golden.size(), numel) << label;
@@ -457,7 +461,7 @@ void expect_bk64_tensor(
     const double error = static_cast<double>(data[i]) - golden[i];
     const float abs_error = std::fabs(static_cast<float>(error));
     const float rel_error = abs_error / std::fmax(std::fabs(golden[i]), 1e-6f);
-    within_tolerance &= abs_error <= kBk64Atol || rel_error <= kBk64Rtol;
+    within_tolerance &= abs_error <= atol || rel_error <= rtol;
     error_sq_sum += error * error;
     golden_sq_sum += static_cast<double>(golden[i]) * golden[i];
     if (i >= tail_begin) {
@@ -467,17 +471,17 @@ void expect_bk64_tensor(
   }
   EXPECT_TRUE(within_tolerance) << label << " hybrid tolerance";
   ASSERT_GT(golden_sq_sum, 0.0) << label << " zero golden norm";
-  EXPECT_LT(std::sqrt(error_sq_sum / golden_sq_sum), kBk64Nrmse)
+  EXPECT_LT(std::sqrt(error_sq_sum / golden_sq_sum), nrmse)
       << label << " full-output NRMSE";
   ASSERT_GT(tail_golden_sq_sum, 0.0) << label << " zero final-row golden norm";
-  EXPECT_LT(std::sqrt(tail_error_sq_sum / tail_golden_sq_sum), kBk64TailNrmse)
+  EXPECT_LT(std::sqrt(tail_error_sq_sum / tail_golden_sq_sum), tail_nrmse)
       << label << " final-row NRMSE";
 
   for (size_t i :
        {size_t{0}, static_cast<size_t>(width - 1), tail_begin, numel - 1}) {
     const float abs_error = std::fabs(data[i] - golden[i]);
     const float rel_error = abs_error / std::fmax(std::fabs(golden[i]), 1e-6f);
-    EXPECT_TRUE(abs_error <= kBk64Atol || rel_error <= kBk64Rtol)
+    EXPECT_TRUE(abs_error <= atol || rel_error <= rtol)
         << label << " boundary i=" << i;
   }
 }
@@ -615,11 +619,26 @@ void run_swiglu_qkv_overlap(Module& module, int m_rows) {
     const auto& output = result.get()[index].toTensor();
     const size_t numel = static_cast<size_t>(m_rows) * widths[index];
     ASSERT_EQ(static_cast<size_t>(output.numel()), numel);
-    std::vector<float> got(
-        output.const_data_ptr<float>(), output.const_data_ptr<float>() + numel);
+    // Q, gate and up feed the fused bk64 Q/K/V kernel, which accumulates in
+    // f16 over K=2048. The gated output multiplies two such projections, so it
+    // gets the same budget as the post-SwiGLU down projection.
     const auto golden =
         read_bin(base + "golden" + std::to_string(index) + ".bin");
-    EXPECT_LT(max_err(got, golden), 1e-2f) << "overlap output " << index;
+    const std::string label = "overlap output " + std::to_string(index);
+    if (index == 0) {
+      expect_bk64_tensor(output, golden, m_rows, widths[index], label);
+    } else {
+      expect_bk64_tensor(
+          output,
+          golden,
+          m_rows,
+          widths[index],
+          label,
+          kBk64DownAtol,
+          kBk64DownRtol,
+          kBk64DownNrmse,
+          kBk64DownTailNrmse);
+    }
   }
 }
 
