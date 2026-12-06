@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <limits>
 
 #if defined(__aarch64__) || defined(__ARM_NEON__)
 #include <arm_neon.h>
@@ -178,10 +179,20 @@ void quantize_arm(
     T* __restrict__ out,
     const int64_t N,
     const float inv_scale,
-    const int32_t zero_point,
+    const int64_t zero_point,
     const int32_t quant_min,
     const int32_t quant_max) {
   using Traits = NeonQuantizeTraits<T>;
+  constexpr int64_t kInt16Min = std::numeric_limits<int16_t>::min();
+  constexpr int64_t kInt16Max = std::numeric_limits<int16_t>::max();
+  if (zero_point < std::max(quant_max - kInt16Max, kInt16Min) ||
+      zero_point > std::min(quant_min - kInt16Min, kInt16Max)) {
+    for (int64_t i = 0; i < N; ++i) {
+      out[i] = quantize_val_with_inv_scale<T>(
+          inv_scale, zero_point, in[i], quant_min, quant_max);
+    }
+    return;
+  }
   const float32x4_t vinv_scale = vdupq_n_f32(inv_scale);
 
 #if defined(__aarch64__)
@@ -224,7 +235,8 @@ void quantize_arm(
 
 #else
   // ARMv7: Use magic float rounding
-  const int32x4_t voffset = vdupq_n_s32(zero_point - 0x4B400000);
+  const int32x4_t voffset =
+      vdupq_n_s32(static_cast<int32_t>(zero_point) - 0x4B400000);
   const float32x4_t vmagic_float = vdupq_n_f32(12582912.0f);
   const float32x4_t vmagic_float_maximum = vdupq_n_f32(4194304.0f);
 
@@ -296,7 +308,7 @@ Tensor& quantize_per_tensor_out(
           out.mutable_data_ptr<uint8_t>(),
           input.numel(),
           1.0f / static_cast<float>(scale),
-          static_cast<int32_t>(zero_point),
+          zero_point,
           static_cast<int32_t>(quant_min),
           static_cast<int32_t>(quant_max));
       return out;
@@ -306,7 +318,7 @@ Tensor& quantize_per_tensor_out(
           out.mutable_data_ptr<int8_t>(),
           input.numel(),
           1.0f / static_cast<float>(scale),
-          static_cast<int32_t>(zero_point),
+          zero_point,
           static_cast<int32_t>(quant_min),
           static_cast<int32_t>(quant_max));
       return out;
@@ -502,7 +514,7 @@ Tensor& quantize_per_channel_out(
                 int64_t channel_idx = block % axis_size;
                 float inv_scale =
                     1.0f / static_cast<float>(scale_data[channel_idx]);
-                int32_t zp = static_cast<int32_t>(zero_point_data[channel_idx]);
+                const int64_t zp = zero_point_data[channel_idx];
 
                 const float* in_ptr = input_data_ptr + block * axis_block_size;
                 uint8_t* out_ptr = out_data_ptr + block * axis_block_size;
@@ -523,7 +535,7 @@ Tensor& quantize_per_channel_out(
         for (int64_t block = 0; block < num_blocks; ++block) {
           int64_t channel_idx = block % axis_size;
           float inv_scale = 1.0f / static_cast<float>(scale_data[channel_idx]);
-          int32_t zp = static_cast<int32_t>(zero_point_data[channel_idx]);
+          const int64_t zp = zero_point_data[channel_idx];
 
           const float* in_ptr = input_data_ptr + block * axis_block_size;
           uint8_t* out_ptr = out_data_ptr + block * axis_block_size;
@@ -550,7 +562,7 @@ Tensor& quantize_per_channel_out(
                 int64_t channel_idx = block % axis_size;
                 float inv_scale =
                     1.0f / static_cast<float>(scale_data[channel_idx]);
-                int32_t zp = static_cast<int32_t>(zero_point_data[channel_idx]);
+                const int64_t zp = zero_point_data[channel_idx];
 
                 const float* in_ptr = input_data_ptr + block * axis_block_size;
                 int8_t* out_ptr = out_data_ptr + block * axis_block_size;
@@ -571,7 +583,7 @@ Tensor& quantize_per_channel_out(
         for (int64_t block = 0; block < num_blocks; ++block) {
           int64_t channel_idx = block % axis_size;
           float inv_scale = 1.0f / static_cast<float>(scale_data[channel_idx]);
-          int32_t zp = static_cast<int32_t>(zero_point_data[channel_idx]);
+          const int64_t zp = zero_point_data[channel_idx];
 
           const float* in_ptr = input_data_ptr + block * axis_block_size;
           int8_t* out_ptr = out_data_ptr + block * axis_block_size;
