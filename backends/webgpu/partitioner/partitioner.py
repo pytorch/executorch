@@ -23,16 +23,53 @@ from executorch.backends.vulkan.partitioner.vulkan_partitioner import (
 from executorch.exir.backend.partitioner import Partitioner, PartitionResult
 from executorch.exir.dialects._ops import ops as exir_ops
 from torch.export import ExportedProgram
+from torch.utils._pytree import tree_leaves
 
 
-def _arange_bounds_are_static(node: torch.fx.Node) -> bool:
-    # A SymInt start/end/step makes the length dynamic, which the WebGPU kernel
-    # does not resize for.
-    return not any(isinstance(arg, torch.fx.Node) for arg in node.args[:3])
+def _arange_start_step_are_static(node: torch.fx.Node) -> bool:
+    # The kernel resizes for a SymInt end (e.g. arange(x.shape[1])); a SymInt
+    # start or step stays on CPU.
+    return not any(
+        isinstance(arg, torch.fx.Node) for arg in (node.args[:1] + node.args[2:3])
+    )
+
+
+def _scalar_tensor_check(
+    node: torch.fx.Node, vulkan_check: Callable[[torch.fx.Node], bool]
+) -> bool:
+    # A SymInt value (e.g. scalar_tensor(x.shape[1])) is read live by the kernel.
+    value = node.args[0]
+    if isinstance(value, torch.fx.Node):
+        return isinstance(value.meta.get("val"), torch.SymInt)
+    return vulkan_check(node)
 
 
 def _has_static_shape(x: torch.fx.Node) -> bool:
     return all(isinstance(d, int) for d in x.meta["val"].shape)
+
+
+def _all_shapes_static(node: torch.fx.Node) -> bool:
+    values = [node.meta.get("val")] + [n.meta.get("val") for n in node.all_input_nodes]
+    return all(
+        all(isinstance(d, int) for d in value.shape)
+        for value in tree_leaves(values)
+        if isinstance(value, torch.Tensor)
+    )
+
+
+def _static_shape_check(
+    node: torch.fx.Node, vulkan_check: Callable[[torch.fx.Node], bool]
+) -> bool:
+    return _all_shapes_static(node) and vulkan_check(node)
+
+
+def _no_resize_features(target: OpKey) -> OpFeatures:
+    """The Vulkan features of `target` for a WebGPU kernel without a resize
+    hook: a dynamic-shaped node stays on CPU, and require_dynamic_shapes keeps
+    every node of it there."""
+    features = _webgpu_features(target, _static_shape_check)
+    features.supports_resize = False
+    return features
 
 
 def _webgpu_features(
@@ -89,6 +126,29 @@ def _convolution_check(
     return vulkan_check(node)
 
 
+def _sum_check(
+    node: torch.fx.Node, vulkan_check: Callable[[torch.fx.Node], bool]
+) -> bool:
+    # A bool input is counted (int64, downcast to int32, or fp32 output); a
+    # float input keeps its dtype.
+    x = node.args[0]
+    assert isinstance(x, torch.fx.Node)
+    in_dtype = x.meta["val"].dtype
+    out_dtype = node.meta["val"].dtype
+    if in_dtype == torch.bool:
+        allowed = out_dtype in (torch.int32, torch.int64, torch.float32)
+    else:
+        allowed = out_dtype == in_dtype
+    return allowed and vulkan_check(node)
+
+
+def _sum_features() -> OpFeatures:
+    features = _webgpu_features(exir_ops.edge.aten.sum.dim_IntList, _sum_check)
+    features.inputs_dtypes = vk_utils.DtypeSetList(vk_utils.FP_T | vk_utils.BOOL_T)
+    features.outputs_dtypes = vk_utils.DtypeSetList(vk_utils.FP_T | vk_utils.INT_T)
+    return features
+
+
 def _fp32_unary_features() -> OpFeatures:
     return OpFeatures(
         inputs_storage=vk_utils.ANY_STORAGE,
@@ -105,7 +165,15 @@ _WEBGPU_OP_FEATURES: Dict[OpKey, OpFeatures] = {
     exir_ops.edge.aten.arange.start_step: OpFeatures(
         inputs_storage=vk_utils.ANY_STORAGE,
         inputs_dtypes={torch.float32, torch.int32, torch.int64},
-        are_node_inputs_supported_fn=_arange_bounds_are_static,
+        are_node_inputs_supported_fn=_arange_start_step_are_static,
+        supports_resize=True,
+    ),
+    # EXIR keeps scalar_tensor in the ATen dialect; register both keys.
+    exir_ops.edge.aten.scalar_tensor.default: _webgpu_features(
+        exir_ops.edge.aten.scalar_tensor.default, _scalar_tensor_check
+    ),
+    torch.ops.aten.scalar_tensor.default: _webgpu_features(
+        torch.ops.aten.scalar_tensor.default, _scalar_tensor_check
     ),
     exir_ops.edge.aten.native_layer_norm.default: _webgpu_features(
         exir_ops.edge.aten.native_layer_norm.default, _layer_norm_check
@@ -115,11 +183,26 @@ _WEBGPU_OP_FEATURES: Dict[OpKey, OpFeatures] = {
         _convolution_check,
         dtypes={torch.float32},
     ),
+    exir_ops.edge.aten.sum.dim_IntList: _sum_features(),
     exir_ops.edge.aten.mul.Scalar: _webgpu_features(
         exir_ops.edge.aten.mul.Scalar,
         lambda node, vulkan_check: vulkan_check(node),
         dtypes={torch.float32},
     ),
+    # The Vulkan registry marks these resizable; their WebGPU kernels have no
+    # resize hook yet.
+    **{
+        target: _no_resize_features(target)
+        for target in (
+            exir_ops.edge.aten._native_batch_norm_legit_no_training.default,
+            exir_ops.edge.aten.constant_pad_nd.default,
+            exir_ops.edge.aten.gather.default,
+            exir_ops.edge.aten.index.Tensor,
+            exir_ops.edge.aten.index_select.default,
+            exir_ops.edge.aten.leaky_relu.default,
+            exir_ops.edge.aten.max_pool2d_with_indices.default,
+        )
+    },
     exir_ops.edge.aten.elu.default: _fp32_unary_features(),
     exir_ops.edge.aten.erf.default: _fp32_unary_features(),
     exir_ops.edge.aten.silu.default: _fp32_unary_features(),

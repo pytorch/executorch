@@ -20,6 +20,7 @@ pytest>=7.3.0,<9.0
 pytest-xdist
 pytest-rerunfailures==14.0
 pytest-json-report
+filelock # For file writes during parallelized PyTest runs.
 gguf  # For extension/llm/export/test/test_gguf.py (GGUF Q4_K/Q6_K dequant tests).
 # Needed only by tests and development tools, so the executorch package does not depend on them.
 expecttest

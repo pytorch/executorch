@@ -929,10 +929,9 @@ class GgmlExecutable final : public EngineExecutable {
 
   // Whether the GPU runs this attention's flash attention, for one query and
   // for all of them, over F16 keys and values, with the mask the lowering
-  // passes: some kernels need one (ggml-cuda's head size 512, say), and some
-  // take only one mask plane (ggml-cuda's, again). ggml leaves an attention
-  // the GPU lacks a kernel for to the CPU, whose kernel reads F32 keys and
-  // values without rounding them; its caches stay F32.
+  // passes: some kernels need one (ggml-cuda's head size 512, say). ggml leaves
+  // an attention the GPU lacks a kernel for to the CPU, whose kernel reads
+  // F32 keys and values without rounding them; its caches stay F32.
   bool gpu_runs_f16_attention(
       const Method& method,
       const Node& node,
