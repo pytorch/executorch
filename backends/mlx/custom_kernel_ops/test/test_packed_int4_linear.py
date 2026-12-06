@@ -125,10 +125,8 @@ class PrefillMatrixTest(OpTestCase):
                 "IfNode": 0,
                 "DeviceHasNaxNode": 0,
             }
-        elif self.rows < 16:
-            self.expected_node_counts = {"MetalKernelNode": 4, "IfNode": 2}
         else:
-            self.expected_node_counts = {"MetalKernelNode": 5, "IfNode": 2}
+            self.expected_node_counts = {"MetalKernelNode": 4, "IfNode": 2}
 
     def generate_test_files(self, verbose=False):
         if not self.force_non_nax:
@@ -184,7 +182,8 @@ class PrefillMatrixTest(OpTestCase):
             QmmDispatchTest(16),
             ActivationRangeTest(4),
             ActivationRangeTest(16),
-            QmvOverflowTest(),
+            UnscaledOverflowTest(1),
+            UnscaledOverflowTest(33),
             *(ActivationCodeTest(row) for row in range(7)),
             NonfinitePrefillTest(4, 64, 1),
             *(DynamicPrefillMatrixTest(m) for m in (*range(17), 33, 65)),
@@ -374,9 +373,9 @@ class QmmDispatchTest(PrefillMatrixTest):
         return ({0: torch.export.Dim("rows", min=1, max=65)},)
 
     def generate_test_files(self, verbose=False):
-        # Only QMM uses a separate postscale kernel. QMV scales in its epilogue.
-        scale = shaders.RESTORE_TOKEN_SCALE.replace(" * s[row]", " * (2 * s[row])")
-        with patch.object(shaders, "RESTORE_TOKEN_SCALE", scale):
+        # Doubling only the QMM output distinguishes the two runtime branches.
+        qmm = shaders.QMM.replace(" * s[row]", " * (2 * s[row])")
+        with patch.object(shaders, "QMM", qmm):
             return super().generate_test_files(verbose=verbose)
 
     def create_inputs(self):
@@ -426,11 +425,11 @@ class ActivationRangeTest(PrefillMatrixTest):
     rtol = atol = 0
 
 
-class QmvOverflowTest(PrefillMatrixTest):
+class UnscaledOverflowTest(PrefillMatrixTest):
     """The unscaled dot overflows half. The scaled result is exactly 4064."""
 
-    def __init__(self):
-        super().__init__(1, 64, 4)
+    def __init__(self, rows):
+        super().__init__(rows, 64, 4, force_non_nax=True)
         self.name += "_unscaled_overflow"
 
     def create_model(self):
@@ -439,10 +438,10 @@ class QmvOverflowTest(PrefillMatrixTest):
         return ConstantPackedLinear(codes, scale, torch.zeros_like(scale))
 
     def create_inputs(self):
-        return (torch.full((1, 1024), 127 * 2**-10, dtype=torch.bfloat16),)
+        return (torch.full((self.rows, self.k), 127 * 2**-10, dtype=torch.bfloat16),)
 
     def compute_expected_outputs(self, model, test_inputs):
-        return torch.full((1, 64), 4064, dtype=torch.bfloat16)
+        return torch.full((self.rows, self.channels), 4064, dtype=torch.bfloat16)
 
     compare_with_actual = OpTestCase.compare_with_actual
     rtol = atol = 0
@@ -509,7 +508,7 @@ class NonfinitePrefillTest(PrefillMatrixTest):
 class DynamicPrefillMatrixTest(PrefillMatrixTest):
     def __init__(self, rows, *, force_non_nax=False):
         super().__init__(rows, force_non_nax=force_non_nax)
-        self.expected_node_counts = {"MetalKernelNode": 7}
+        self.expected_node_counts = {"MetalKernelNode": 6}
         self.name += "_dynamic"
 
     def get_dynamic_shapes(self):

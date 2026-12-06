@@ -6,10 +6,6 @@
 
 """Metal kernels for FP16 QMV, FP16 QMM, and INT8 × INT4 affine GEMM."""
 
-from functools import cache
-from pathlib import Path
-
-
 SIGNED_INT4_HEADER = """
 #include <metal_stdlib>
 using namespace metal;
@@ -63,12 +59,6 @@ ACTIVATION_CODES_FP16 = """
         ((device half4*)q)[j] = invalid ? half4(0) :
             half4(activation_codes(((device const bfloat4*)x)[j], scale));
     }
-"""
-
-RESTORE_TOKEN_SCALE = """
-    uint row = thread_position_in_grid.y;
-    size_t j = size_t(row) * (N/4) + thread_position_in_grid.x;
-    ((device bfloat4*)out)[j] = bfloat4(((device const float4*)acc)[j] * s[row]);
 """
 
 QUANTIZE_PER_TOKEN_INT8 = """
@@ -168,56 +158,76 @@ INT8_INT4_AFFINE_GEMM = """
 """
 
 
-@cache
-def qmm_header(group_size: int) -> str:
-    # Bundle the pinned MLX templates in the exported shader. The Metal compiler
-    # on the target device resolves SDK includes such as <metal_stdlib>.
-    mlx = Path(__file__).resolve().parents[1] / "third-party" / "mlx"
-    kernels = "mlx/backend/metal/kernels"
-    included = set()
-
-    def expand(name: str) -> str:
-        if name in included:
-            return ""
-        included.add(name)
-        lines = []
-        for line in (mlx / name).read_text(encoding="utf-8").splitlines():
-            if line.startswith('#include "mlx/'):
-                lines.append(expand(line.split('"')[1]))
-            elif line != "#pragma once":
-                lines.append(line)
-        return "\n".join(lines) + "\n"
-
-    return (
-        expand(f"{kernels}/steel/gemm/gemm.h")
-        + expand(f"{kernels}/quantized_utils.h")
-        + expand(f"{kernels}/quantized.h")
-        + SIGNED_INT4_HEADER
-        + f"""
-// The upstream loader calls its offset pointer "biases".
-template <>
-inline void QuantizedBlockLoader<half, 64, 32, 40, 1, 128, {group_size}, 4>::load_unsafe() const thread {{
-    float s = float(*scales), o = float(*biases);
-    for (short j = 0; j < n_reads / 2; ++j) {{
-        ushort p = ((const device ushort*)src)[j];
-        ((threadgroup half4*)dst)[j] = packed_int4_weights(p, s, o);
-    }}
-}}
+# Adapted from the GGUF Q4_K prefill tile loop (llama.cpp kernel_mul_mm).
+# Four SIMD groups compute 32 token rows by 64 output channels in 8x8 tiles.
+QMM_HEADER = (
+    SIGNED_INT4_HEADER
+    + """
+#include <metal_simdgroup>
+#include <metal_simdgroup_matrix>
 """
-    )
+)
 
+QMM = """
+    constexpr uint BM = 32, BN = 64, BK = 32;
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint n0 = threadgroup_position_in_grid.x * BN;
+    const uint m0 = threadgroup_position_in_grid.y * BM;
+    const uint rows = min(BM, uint(x_shape[0]) - m0);
 
-QMM_T = """
-    constexpr int BM = 64, BN = 64, BK = 32;
-    constexpr int ld = BK + 16 / sizeof(half);
-    threadgroup half a[BM * ld], w[BN * ld];
-    qmm_t_impl<half, GS, 4, true, float, BM, BK, BN>(
-        (const device uint*)codes, scales,
-        offsets, x, out, a, w,
-        x_shape[1], codes_shape[0], x_shape[0], x_shape[1],
-        threadgroup_position_in_grid, thread_index_in_threadgroup,
-        simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+    // Each thread loads 16 weights from one channel and 8 codes from one row.
+    const uint wn = tid / 2, wk = (tid % 2) * 16;
+    const uint am = tid / 4, ak = (tid % 4) * 8;
+    const size_t weight_row = size_t(n0 + wn) * (K / 2);
+    const size_t group_row = size_t(n0 + wn) * (K / GS);
+    const size_t act_row = size_t(m0 + min(am, rows - 1)) * K;
+    threadgroup float tile[BM * BN]; // Reused for FP32 output after the K loop.
+    threadgroup half* wt = (threadgroup half*)tile;
+    threadgroup half at[BM * BK];
+    simdgroup_float8x8 accum[8];
+    for (ushort i = 0; i < 8; ++i)
+        accum[i] = make_filled_simdgroup_matrix<float, 8>(0.f);
+
+    for (uint k = 0; k < K; k += BK) {
+        const ushort4 packed = *(device const ushort4*)(codes + weight_row + (k + wk) / 2);
+        const float scale = float(scales[group_row + k / GS]);
+        const float offset = float(offsets[group_row + k / GS]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Stage W transposed and A row-major, each as contiguous 8x8 tiles.
+        for (ushort j = 0; j < 4; ++j) {
+            const half4 weights = packed_int4_weights(packed[j], scale, offset);
+            const uint kw = wk + 4 * j;
+            threadgroup half* dst = wt + 64 * ((kw / 8) * (BN / 8) + wn / 8)
+                                      + 8 * (kw % 8) + wn % 8;
+            for (ushort i = 0; i < 4; ++i) dst[i * 8] = weights[i];
+        }
+        const uint ai = 64 * ((ak / 8) * (BM / 8) + am / 8) + 8 * (am % 8);
+        *(threadgroup half2x4*)(at + ai) = *(device const half2x4*)(x + act_row + k + ak);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (ushort ik = 0; ik < BK / 8; ++ik) {
+            simdgroup_half8x8 a[2], w[4];
+            for (ushort i = 0; i < 2; ++i)
+                simdgroup_load(a[i], at + 64 * (ik * (BM / 8) + 2 * (sg / 2) + i), 8);
+            for (ushort j = 0; j < 4; ++j)
+                simdgroup_load(w[j], wt + 64 * (ik * (BN / 8) + 4 * (sg % 2) + j), 8);
+            for (ushort i = 0; i < 8; ++i)
+                simdgroup_multiply_accumulate(accum[i], a[i / 4], w[i % 4], accum[i]);
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float* dst = tile + 16 * (sg / 2) * BN + 32 * (sg % 2);
+    for (ushort i = 0; i < 8; ++i)
+        simdgroup_store(accum[i], dst + 8 * (i / 4) * BN + 8 * (i % 4), BN);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < rows * BN; i += 128) {
+        const uint row = m0 + i / BN;
+        out[size_t(row) * N + n0 + i % BN] = bfloat(tile[i] * s[row]);
+    }
 """
+
 
 # A SIMD group streams packed weights across up to four token rows.
 QMV = """

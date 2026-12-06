@@ -10,7 +10,7 @@ Export stores signed K-contiguous INT4 codes and the original FP16 scale and
 offset. Both GPUs run FP16 QMV for short rows, with FP32 accumulation and the
 original per-token scale applied before BF16 output. From 5 rows, NAX GPUs
 use INT8 x INT4 tensor operations with a fitted row gain. From 16 rows, other
-GPUs use FP16 MLX qmm_t with the same weight and activation math as QMV.
+GPUs use tiled FP16 QMM with the same weight and activation math as QMV.
 """
 
 import torch
@@ -353,28 +353,22 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
         )
 
     def qmm(x, token_scale):
-        _, acc = P.make_tmp_slot()
         _emit_kernel(
             P,
-            "qmm_t",
-            shaders.QMM_T,
-            shaders.qmm_header(group_size),
-            {"x": x, "codes": signed, "scales": slots[2], "offsets": slots[3]},
-            {"out": (acc, torch.float32, [rows, lit(n)])},
-            [lit(128 * (n // 64)), emit_ceil_div(P, rows, 64)],
-            128,
-            {"GS": group_size},
-        )
-        _emit_kernel(
-            P,
-            "restore_token_scale",
-            shaders.RESTORE_TOKEN_SCALE,
-            "",
-            {"acc": acc, "s": token_scale},
+            "qmm",
+            shaders.QMM,
+            shaders.QMM_HEADER,
+            {
+                "x": x,
+                "codes": signed,
+                "scales": slots[2],
+                "offsets": slots[3],
+                "s": token_scale,
+            },
             {"out": (out, torch.bfloat16, [*leading, lit(n)])},
-            [lit(n // 4), rows],
+            [lit(128 * (n // 64)), emit_ceil_div(P, rows, 32)],
             128,
-            {"N": n},
+            {"K": k, "N": n, "GS": group_size},
         )
 
     def nonempty():
