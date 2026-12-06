@@ -141,6 +141,7 @@ class MLXProgramBuilder:
         self._current_chain: int = 0
         self.init_chain_idx: int = -1
         self.extra_constants: Dict[str, torch.Tensor] = {}
+        self._derived_constant_names: dict[tuple[str, str], str] = {}
         self.slot_manager = SlotManager()
         self.node_info: DefaultDict[Node, NodeInfo] = defaultdict(NodeInfo)
         self._mlx_graph: Optional[MLXGraph] = None
@@ -261,6 +262,20 @@ class MLXProgramBuilder:
         See :meth:`SlotManager.tmp_scope`.
         """
         return self.slot_manager.tmp_scope()
+
+    def derived_constant_name(self, source: str, transform: str) -> str:
+        """Allocate a stable, unused constant name for a transformation of a source."""
+        key = (source, transform)
+        if key not in self._derived_constant_names:
+            name = f"{source}_{transform}"
+            while (
+                name in self.ep.state_dict
+                or name in self.ep.constants
+                or self.slot_manager.get_slot(name) is not None
+            ):
+                name += "_"
+            self._derived_constant_names[key] = name
+        return self._derived_constant_names[key]
 
     def make_or_get_constant(self, name: str, tensor: torch.Tensor) -> Slot:
         """

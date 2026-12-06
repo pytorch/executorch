@@ -11,9 +11,10 @@ SIGNED_INT4_HEADER = """
 using namespace metal;
 
 // Even K occupies the low nibble. Round each affine weight once to FP16.
-inline half4 packed_int4_weights(ushort p, float scale, float bias) {
-    int4 c = as_type<int4>(uint4(p) << uint4(28, 24, 20, 16)) >> 28;
-    return half4(fma(float4(c), float4(scale), float4(bias)));
+inline half4 packed_int4_weights(ushort packed, float scale, float offset) {
+    ushort p = packed ^ 0x8888;
+    float4 u(p & 15, (p >> 4) & 15, (p >> 8) & 15, p >> 12);
+    return half4((u + offset) * scale);
 }
 """
 
@@ -67,7 +68,7 @@ RESTORE_TOKEN_SCALE = """
 """
 
 QUANTIZE_PER_TOKEN_INT8 = """
-    static_assert(K == 256 * G, "expected 256 weights per group");
+    constexpr int GS = K / G;
     uint m = threadgroup_position_in_grid.y, tid = thread_index_in_threadgroup;
     uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
     uint M = 1;
@@ -87,7 +88,7 @@ QUANTIZE_PER_TOKEN_INT8 = """
     float num = 0.f, den = 0.f;
     for (uint g = sg; g < G; g += 8) {
         float sum = 0.f;
-        for (uint i = g*64+lane; i < (g+1)*64; i += 32) {
+        for (uint i = g*(GS/4)+lane; i < (g+1)*(GS/4); i += 32) {
             float4 q = activation_codes(src[i], s);
             dest[i] = char4(q);
             float4 r = q*s;
@@ -118,8 +119,7 @@ using namespace mpp::tensor_ops;
 
 INT8_INT4_AFFINE_GEMM = """
     constexpr int S = 32;
-    threadgroup float buffer[4*S*S];
-    static_assert(K == 256 * G, "expected 256 weights per group");
+    constexpr int GS = K / G;
     uint M = 1;
     for (int i = 0; i+1 < x_ndim; ++i) M *= x_shape[i];
     const int m0 = int(threadgroup_position_in_grid.y*2 + simdgroup_index_in_threadgroup/2)*S;
@@ -128,71 +128,28 @@ INT8_INT4_AFFINE_GEMM = """
     using WTensor = tensor<device int4b_format, dextents<int, 2>, tensor_inline>;
     ATensor A((device int8_t*)activations + size_t(m0)*K, dextents<int,2>(K,S), array<int,2>{1,K});
     WTensor W((device uchar*)codes, dextents<int,2>(K,N), array<int,2>{1,K});
-    constexpr auto desc = matmul2d_descriptor(S,S,256,false,true,false,matmul2d_descriptor::mode::multiply);
+    constexpr auto desc = matmul2d_descriptor(S,S,GS,false,true,false,matmul2d_descriptor::mode::multiply);
     matmul2d<desc, execution_simdgroup> mm;
-    auto a0 = A.template slice<256,S>(0,0);
-    auto w0 = W.template slice<256,S>(0,n0);
+    auto a0 = A.template slice<GS,S>(0,0);
+    auto w0 = W.template slice<GS,S>(0,n0);
     auto group_dot = mm.template get_destination_cooperative_tensor<decltype(a0),decltype(w0),int>();
     auto sum = mm.template get_destination_cooperative_tensor<decltype(a0),decltype(w0),float>();
-    // The affine intercept term is a second, much smaller matrix product
-    // [M,G] @ [G,N]. Move its FP32 accumulation outside the integer group loop.
-    using FTensor = tensor<device float, dextents<int,2>, tensor_inline>;
-    FTensor activation_sum((device float*)sums + size_t(m0)*G, dextents<int,2>(G,S), array<int,2>{1,G});
-    using BiasTensor = tensor<device half, dextents<int,2>, tensor_inline>;
-    BiasTensor weight_bias((device half*)coefficients, dextents<int,2>(N,G), array<int,2>{1,N});
-    constexpr auto bd = matmul2d_descriptor(S,S,static_cast<int>(dynamic_extent),false,false,false,matmul2d_descriptor::mode::multiply);
-    matmul2d<bd, execution_simdgroup> bias_mm;
-    auto lhs = activation_sum.slice(0,0);
-    auto rhs = weight_bias.slice(n0,0);
-    auto bias = bias_mm.template get_destination_cooperative_tensor<decltype(lhs),decltype(rhs),float>();
-    bias_mm.run(lhs,rhs,bias);
-    // Cooperative tensors from different matmul descriptors may have different
-    // lane layouts. Store and reload through this SIMD group's own tile.
-    tensor<threadgroup float, extents<int,S,S>, tensor_inline> tile(
-        buffer+simdgroup_index_in_threadgroup*S*S, extents<int,S,S>{});
-    bias.store(tile);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    sum.load(tile);
-    // The common 32x32 accumulator gives each lane two four-column
-    // vectors in each of four rows. Check the layout before vector loading.
-    int cols[2];
-    bool grouped_layout = sum.get_capacity() == 32;
-    if (grouped_layout) {
-        for (ushort r = 0; r < 2; ++r)
-            cols[r] = n0 + sum.get_multidimensional_index(8*r)[0];
+    for (ushort i = 0; i < sum.get_capacity(); ++i) sum[i] = 0.f;
+    for (int g = 0; g < G; ++g) {
+        auto ag = A.template slice<GS,S>(g*GS,0);
+        auto wg = W.template slice<GS,S>(g*GS,n0);
+        mm.run(ag,wg,group_dot);
         #pragma clang loop unroll(full)
-        for (ushort i = 0; i < 32; ++i) {
-            auto ij = sum.get_multidimensional_index(i);
-            int col = cols[(i/8)%2];
-            grouped_layout = grouped_layout && sum.is_valid_element(i) && col%4 == 0
-                && col+i%4 == n0+int(ij[0]);
-        }
-    }
-    if (simd_all(grouped_layout)) {
-        for (int g = 0; g < G; ++g) {
-            auto ag = A.template slice<256,S>(g*256,0);
-            auto wg = W.template slice<256,S>(g*256,n0);
-            mm.run(ag,wg,group_dot);
-            float4 sc[2];
-            for (ushort r = 0; r < 2; ++r)
-                sc[r] = float4(*(device const half4*)(scales+size_t(g)*N+cols[r]));
-            #pragma clang loop unroll(full)
-            for (ushort i = 0; i < 32; ++i) {
-                float coeff = sc[(i/8)%2][i%4];
-                sum[i] = fma(float(group_dot[i]), coeff, sum[i]);
-            }
-        }
-    } else {
-        for (int g = 0; g < G; ++g) {
-            auto ag = A.template slice<256,S>(g*256,0);
-            auto wg = W.template slice<256,S>(g*256,n0);
-            mm.run(ag,wg,group_dot);
-            #pragma clang loop unroll(full)
-            for (ushort i = 0; i < sum.get_capacity(); ++i) {
-                if (sum.is_valid_element(i)) {
-                    const auto c = sum.get_multidimensional_index(i);
-                    sum[i] = fma(float(group_dot[i]), float(scales[size_t(g)*N+n0+c[0]]), sum[i]);
-                }
+        for (ushort i = 0; i < sum.get_capacity(); ++i) {
+            if (sum.is_valid_element(i)) {
+                auto c = sum.get_multidimensional_index(i);
+                size_t weight = size_t(g)*N + n0 + c[0];
+                float qsum = sums[size_t(m0+c[1])*G+g];
+                // Recover the unsigned integer dot exactly before applying the
+                // original offset. Each group cancels before it enters the sum.
+                float udot = float(group_dot[i]) + 8.f*qsum;
+                float corrected = fma(float(offsets[weight]), qsum, udot);
+                sum[i] = fma(corrected, float(scales[weight]), sum[i]);
             }
         }
     }
@@ -208,29 +165,31 @@ INT8_INT4_AFFINE_GEMM = """
 
 
 # The delegate expands this include from its pinned MLX JIT library.
-QMM_HEADER = (
-    "#include <mlx/quantized.h>\n"
-    + SIGNED_INT4_HEADER
-    + """
-// Reconstruct the signed checkpoint's group-256 weights in FP16.
+def qmm_header(group_size: int) -> str:
+    return (
+        "#include <mlx/quantized.h>\n"
+        + SIGNED_INT4_HEADER
+        + f"""
+// The upstream loader calls its offset pointer "biases".
 template <>
-inline void QuantizedBlockLoader<half, 64, 32, 40, 1, 128, 256, 4>::load_unsafe() const thread {
-    float s = float(*scales), b = float(*biases);
-    for (short j = 0; j < n_reads / 2; ++j) {
+inline void QuantizedBlockLoader<half, 64, 32, 40, 1, 128, {group_size}, 4>::load_unsafe() const thread {{
+    float s = float(*scales), o = float(*biases);
+    for (short j = 0; j < n_reads / 2; ++j) {{
         ushort p = ((const device ushort*)src)[j];
-        ((threadgroup half4*)dst)[j] = packed_int4_weights(p, s, b);
-    }
-}
+        ((threadgroup half4*)dst)[j] = packed_int4_weights(p, s, o);
+    }}
+}}
 """
-)
+    )
+
 
 QMM_T = """
     constexpr int BM = 64, BN = 64, BK = 32;
     constexpr int ld = BK + 16 / sizeof(half);
     threadgroup half a[BM * ld], w[BN * ld];
-    qmm_t_impl<half, 256, 4, true, float, BM, BK, BN>(
+    qmm_t_impl<half, GS, 4, true, float, BM, BK, BN>(
         (const device uint*)codes, scales,
-        biases, x, out, a, w,
+        offsets, x, out, a, w,
         x_shape[1], codes_shape[0], x_shape[0], x_shape[1],
         threadgroup_position_in_grid, thread_index_in_threadgroup,
         simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
@@ -238,31 +197,29 @@ QMM_T = """
 
 # A SIMD group streams packed weights across up to four token rows.
 QMV = """
-    constexpr int NV = 4, VPL = 16, CPS = 32 / KL;
     const uint M = x_shape[0];
     uint lane = thread_index_in_simdgroup, kl = lane % KL;
-    uint n = (threadgroup_position_in_grid.x * 2 + simdgroup_index_in_threadgroup)
-             * CPS + lane / KL;
+    uint n = thread_position_in_grid.x / KL;
     uint m0 = threadgroup_position_in_grid.y * NV;
     float acc[NV] = {};
     for (uint k = kl * VPL; k < K; k += KL * VPL) {
         size_t i = size_t(n) * K + k;
-        ushort4 packed = *((device const ushort4*)(codes + i / 2));
-        size_t gi = size_t(k / 256) * N + n;
-        float scale = float(scales[gi]), coeff = float(coefficients[gi]);
-        float4 w[4];
+        device const ushort* packed = (device const ushort*)(codes + i / 2);
+        size_t gi = size_t(n) * (K / GS) + k / GS;
+        float scale = float(scales[gi]), offset = float(offsets[gi]);
+        float4 w[VPL/4];
         #pragma clang loop unroll(full)
-        for (int j = 0; j < 4; ++j)
-            w[j] = float4(packed_int4_weights(packed[j], scale, coeff));
+        for (int j = 0; j < VPL/4; ++j)
+            w[j] = float4(packed_int4_weights(packed[j], scale, offset));
         #pragma clang loop unroll(full)
         for (int v = 0; v < NV; ++v) {
             if (m0 + v >= M) break;
             device const half4* a = (device const half4*)
                 (x + size_t(m0 + v) * K + k);
             #pragma clang loop unroll(full)
-            for (int j = 0; j < 4; ++j) {
+            for (int j = 0; j < VPL/4; ++j) {
                 float4 av = float4(a[j]);
-                for (int t = 0; t < 4; ++t) acc[v] = fma(av[t], w[j][t], acc[v]);
+                acc[v] += dot(av, w[j]);
             }
         }
     }
