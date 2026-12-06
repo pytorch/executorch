@@ -38,7 +38,7 @@ void scatter_add_helper(
     size_t out_coord[kTensorDimensionLimit];
     for (const auto i : c10::irange(out.dim())) {
       if (i == dim) {
-        out_coord[i] = index_data[ix];
+        out_coord[i] = index_data[coordinateToIndex(index, ix_coord)];
       } else {
         out_coord[i] = ix_coord[i];
       }
@@ -66,9 +66,6 @@ Tensor& scatter_add_out(
 
   ET_KERNEL_CHECK(
       ctx, tensors_have_same_dim_order(self, src, out), InvalidArgument, out);
-
-  ET_KERNEL_CHECK(
-      ctx, tensor_is_default_dim_order(index), InvalidArgument, out);
 
   if (dim < 0) {
     dim += nonzero_dim(self);

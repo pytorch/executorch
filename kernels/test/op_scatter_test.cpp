@@ -669,3 +669,48 @@ TEST_F(OpScatterSrcOutTest, InvalidOneDimInputAndZeroDimIndex) {
 }
 
 GENERATE_SCALAR_OVERFLOW_TESTS(OpScatterValueOutTest)
+
+TEST_F(OpScatterSrcOutTest, ChannelsLastMatchesContiguous) {
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+
+  Tensor contiguous_in =
+      tf_data.make({1, 3, 2, 2}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
+  // A non-uniform, multi-channel index, so channels-last reorders its storage.
+  // Each row is a permutation, so every element is written once.
+  Tensor contiguous_index =
+      tf_index.make({1, 3, 2, 2}, {1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 1, 0});
+  Tensor contiguous_src = tf_data.make(
+      {1, 3, 2, 2},
+      {101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112});
+  Tensor expected = tf_data.make(
+      {1, 3, 2, 2},
+      {102, 101, 103, 104, 105, 106, 108, 107, 110, 109, 112, 111});
+
+  Tensor self = tf_data.channels_last_like(contiguous_in);
+  Tensor index = tf_index.channels_last_like(contiguous_index);
+  Tensor src = tf_data.channels_last_like(contiguous_src);
+  Tensor out = tf_data.zeros_channels_last({1, 3, 2, 2});
+  op_scatter_src_out(self, 3, index, src, out);
+
+  EXPECT_TENSOR_CLOSE(out, tf_data.channels_last_like(expected));
+}
+
+TEST_F(OpScatterValueOutTest, ChannelsLastMatchesContiguous) {
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+
+  Tensor contiguous_in =
+      tf_data.make({1, 3, 2, 2}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
+  // A non-uniform, multi-channel index, so channels-last reorders its storage.
+  Tensor contiguous_index = tf_index.make({1, 3, 2, 1}, {1, 0, 0, 0, 1, 1});
+  Tensor expected =
+      tf_data.make({1, 3, 2, 2}, {1, 99, 99, 4, 99, 6, 99, 8, 9, 99, 11, 99});
+
+  Tensor self = tf_data.channels_last_like(contiguous_in);
+  Tensor index = tf_index.channels_last_like(contiguous_index);
+  Tensor out = tf_data.zeros_channels_last({1, 3, 2, 2});
+  op_scatter_value_out(self, 3, index, 99.0, out);
+
+  EXPECT_TENSOR_CLOSE(out, tf_data.channels_last_like(expected));
+}
