@@ -56,9 +56,9 @@ class GgmlKvPool {
     int rows = 0;
   };
 
-  // `types` holds each layer's storage and emulated type; `ring_rows` each
-  // layer's fixed rows, or 0 for a growing layer. Throws when a head_dim does
-  // not fill whole blocks of either type.
+  // `types` holds each layer's storage types; `ring_rows` each layer's fixed
+  // rows, or 0 for a growing layer. The caches validate head_dims against
+  // their storage before building a pool.
   GgmlKvPool(
       const executorch::extension::llm::cache::CacheGeometry& geometry,
       std::vector<LayerType> types,

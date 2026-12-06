@@ -39,10 +39,10 @@ ggml_type kv_type(int kv_dtype) {
   }
 }
 
-// Each layer's storage: kv_dtype unless the config asks for an encoding. Q4_1
-// is packed (ggml's flash attention reads its blocks) unless the config asks
-// for emulation. A layer whose encoding the engine cannot store refuses the
-// whole cache rather than silently storing floats.
+// Each layer's storage: kv_dtype unless the config asks for a format. A Q4_1
+// layer stores its blocks with kv_quant_impl = auto and its rounded rows in
+// kv_dtype with emulated. A layer whose format the engine cannot provide
+// refuses the whole cache rather than silently storing floats.
 std::vector<GgmlKvPool::LayerType> layer_types(
     const cache::CacheGeometry& geometry,
     const cache::CacheConfig& cfg) {
@@ -65,6 +65,22 @@ std::vector<GgmlKvPool::LayerType> layer_types(
             "ggml cache: layer " + std::to_string(i) +
             " asks for a KV storage the ggml engine cannot store");
     }
+  }
+  const auto packed = std::count_if(out.begin(), out.end(), [](const auto& t) {
+    return ggml_is_quantized(t.storage);
+  });
+  const auto emulated_layers =
+      std::count_if(out.begin(), out.end(), [](const auto& t) {
+        return t.emulate != GGML_TYPE_COUNT;
+      });
+  if (packed + emulated_layers > 0) {
+    ET_LOG(
+        Info,
+        "ggml cache: %zd of %zu layers store packed quantized K/V, %zd store "
+        "emulated quantized K/V in kv_dtype (no memory saving)",
+        static_cast<ssize_t>(packed),
+        out.size(),
+        static_cast<ssize_t>(emulated_layers));
   }
   return out;
 }
@@ -114,16 +130,6 @@ GgmlKvPool::GgmlKvPool(
       capacity_(capacity) {
   if (types_.size() != geometry_.layers.size()) {
     throw std::invalid_argument("ggml cache: one storage type per layer");
-  }
-  for (size_t i = 0; i < types_.size(); ++i) {
-    const int64_t dim = geometry_.layers[i].head_dim;
-    if (dim % ggml_blck_size(types_[i].storage) != 0 ||
-        (types_[i].emulate != GGML_TYPE_COUNT &&
-         dim % ggml_blck_size(types_[i].emulate) != 0)) {
-      throw std::invalid_argument(
-          "ggml cache: layer " + std::to_string(i) +
-          "'s head_dim does not fill whole storage blocks");
-    }
   }
 }
 
