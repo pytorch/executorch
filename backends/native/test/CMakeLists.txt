@@ -9,6 +9,7 @@ add_executable(
   ../runtime/api/test/ApiTypesTest.cpp
   ../runtime/deserialize/test/ReaderBoundsTest.cpp
   ../runtime/deserialize/test/ValidationTest.cpp
+  ../runtime/test/AnnotationsTest.cpp
   ../runtime/test/MethodMetaTest.cpp
   ../runtime/test/ProgramVersionTest.cpp
   runtime/deserialize/test_samples.cpp
