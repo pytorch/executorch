@@ -39,7 +39,8 @@ namespace cache = ::executorch::extension::llm::cache;
 // layer-specific.
 class MLXBatchedCache : public cache::Cache,
                         public cache::BatchControl,
-                        public MLXCache {
+                        public MLXCache,
+                        public MLXCacheStaging {
  public:
   MLXBatchedCache(
       const cache::CacheGeometry& geometry,
@@ -186,11 +187,7 @@ class MLXBatchedCache : public cache::Cache,
     const auto query_spans = make_query_spans(layer, q.shape(2));
     const auto& queries = query_spans.empty() ? spans_ : query_spans;
 
-    if (!placed_) {
-      step_pos_ = positions;
-      declared_ = false;
-      placed_ = true;
-    }
+    place_step(positions);
 
     std::vector<Tensor> outs;
     outs.reserve(groups_.size());
@@ -232,9 +229,38 @@ class MLXBatchedCache : public cache::Cache,
                             : ::mlx::core::concatenate(outs, 2, s);
   }
 
+  // Staging (MLXCacheStaging): a step of one owner whose K/V and queries are
+  // one span stages its sequence's write; any other step is not staged.
+  std::optional<Tensor> attend_staged(
+      int layer,
+      const std::vector<int32_t>& positions,
+      const Tensor& q,
+      const Tensor& k,
+      const Tensor& v,
+      float scale,
+      StreamOrDevice s,
+      const StagedAttention& attention) override {
+    if (groups_.size() != 1 || spans_.size() != 1) {
+      return std::nullopt;
+    }
+    validate_step(positions, q, k, v);
+    const Span& span = spans_.front();
+    if (span.at != 0 || span.q_len != k.shape(2) || q.shape(2) != k.shape(2)) {
+      return std::nullopt;
+    }
+    auto output =
+        rows_.at(span.seq_id)
+            .attend_staged(layer, positions, q, k, v, scale, s, attention);
+    if (output) {
+      place_step(positions);
+    }
+    return output;
+  }
+
  protected:
   void* face(cache::FaceId id) override {
-    return cache::expose<cache::BatchControl, MLXCache>(this, id);
+    return cache::expose<cache::BatchControl, MLXCache, MLXCacheStaging>(
+        this, id);
   }
 
  private:
@@ -392,6 +418,15 @@ class MLXBatchedCache : public cache::Cache,
       ++id;
     }
     return id;
+  }
+
+  // The step's first call places it at its positions.
+  void place_step(const std::vector<int32_t>& positions) {
+    if (!placed_) {
+      step_pos_ = positions;
+      declared_ = false;
+      placed_ = true;
+    }
   }
 
   void invalidate_step() {
