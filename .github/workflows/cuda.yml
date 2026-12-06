@@ -558,6 +558,7 @@ jobs:
           backends/cuda/tests/test_conv_depthwise.py
           backends/cuda/tests/test_conv_implicit_gemm.py
           backends/cuda/tests/test_q4_zpf16_embedding.py
+          backends/cuda/tests/test_q4_gs32_zpf16_kv.py
         )
         # These run in unittest-cuda-quantized-gemm.
         QUANTIZED_GEMM_TESTS=(

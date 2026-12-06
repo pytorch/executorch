@@ -418,6 +418,7 @@ def define_common_targets(is_fbcode = False):
             "//executorch/...",
         ],
         deps = [
+            ":triton_test_utils",
             "//caffe2:torch",
             "//executorch/backends/cuda:triton_kernels",
             "//executorch/examples/models/muse-glimmer/model:dflash_model",
@@ -426,6 +427,25 @@ def define_common_targets(is_fbcode = False):
         remote_execution = re_test_utils.remote_execution(
             platform = "gpu-remote-execution",
             subplatform = "A100-exclusive",
+        ),
+    )
+
+    python_unittest_remote_gpu(
+        name = "test_q4_gs32_zpf16_kv",
+        srcs = [
+            "test_q4_gs32_zpf16_kv.py",
+        ],
+        visibility = [
+            "//executorch/...",
+        ],
+        deps = [
+            "//caffe2:torch",
+            "//executorch/backends/cuda:triton_kernels",
+        ],
+        keep_gpu_sections = True,
+        remote_execution = re_test_utils.remote_execution(
+            platform = "gpu-remote-execution",
+            subplatform = "A100",
         ),
     )
 
