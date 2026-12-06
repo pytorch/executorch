@@ -1,0 +1,56 @@
+# Helion kernels in the MLX backend
+
+[Helion](https://github.com/pytorch/helion) compiles kernels written in a
+PyTorch-like DSL to Metal. This directory holds the Helion kernels the MLX
+backend can run in place of its own ops, the **targets** that pin, offline and
+for one chip, which kernel launches serve which calls, and the generator that
+builds a target's launches into the runtime. Export and the .pte are
+untouched: a runtime built with a target's kernels runs them, on that chip, in
+place of the ops they replace.
+
+## Pieces
+
+| File | What it holds |
+|---|---|
+| `registry.py` | The target model: `HelionTarget(name, chip, ops)`, each `HelionOp(op, variants)`; a `Variant` pins the call it serves (`call`: exact tensor shapes, an int argument possibly an `IntRange`), its `PinnedLaunch`es (kernel, config, exact arguments, and input wiring: `Arg`, `View`, `Positions`, `Output`), and its `results`. Registration checks every variant's wiring, that its tensor sizes are exact, and that no two variants of an op can serve the same call. |
+| `interfaces.py` | The ops variants pin calls of, each with a reference implementation: `mlx_helion::cache_attention`, the off-graph KV cache's attention over a staged layer. |
+| `codegen/` | The capture of a pinned launch (`capture.py`) and the Helion kernels (`kernels.py`): the off-graph cache's split-K attention partials over its flat buffer or ring, and their combine. |
+| `tools/generate_cache_kernels.py` | A target's `cache_attention` variants as C++ the runtime builds in (`runtime/MLXCacheKernels.h`). |
+
+## Built-in cache kernels
+
+The off-graph KV cache attends inside one opaque `UpdateAndAttendNode`. A
+target's `cache_attention` variants are chains of launches over the cache's
+storage: a split-K partial over the flat buffer of a full-attention layer or
+the ring of a sliding-window layer, and a combine. To build them in:
+
+```
+python -m executorch.backends.mlx.helion.tools.generate_cache_kernels \
+    <target module> <generated>.cpp
+cmake ... -DET_MLX_CACHE_KERNEL_SOURCES=<generated>.cpp
+```
+
+The generator captures each launch with Helion (Helion and an MPS device are
+needed to generate, not to build or run) and checks that the cache can run
+each chain as wired; the source it writes registers the chains when the
+backend loads. At init, a program with an off-graph cache binds the chains
+pinned for the GPU's Metal device name. When a call runs, the cache stages its
+write, the chain whose rows, heads, dtype, scale, window, slots and start range
+match runs over the staged storage, or else the cache's own attention, and the
+cache publishes the write.
+
+`ET_MLX_DISABLE_HELION_CACHE_KERNELS=1` turns the chains off at init, without a
+rebuild. A backend built with `-DET_MLX_ENABLE_OP_LOGGING=ON` and run with
+`ET_MLX_ENABLE_OP_LOGGING=1` logs each staged call (q's and the staged
+storage's shapes and dtypes, the window and the start) and the chain that ran,
+if any: the calls a model makes, which a target's variants pin. The sources
+build in with CMake only, as the MLX runtime itself does.
+
+## Tests
+
+`test/test_helion.py` covers the registry with stub kernels and the reference
+attention, `test/test_generate.py` the generator with faked captures,
+`test/test_cache_kernels.py` the real kernels (a small target's chains, captured
+with Helion and run on Metal against the reference attention, where an MPS
+device and Helion are present), and `backends/mlx/test/mlx_cache_kernel_test.cpp`
+the runtime: registration, matching, and chains run over staged writes.
