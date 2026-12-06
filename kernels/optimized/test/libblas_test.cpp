@@ -185,6 +185,110 @@ TEST(BlasTest, MatmulOnes) {
   TEST_FORALL_SUPPORTED_CTYPES(test_matmul_ones, 25);
 }
 
+// Without ET_BUILD_WITH_BLAS, the double gemm runs the portable
+// implementation, which must accumulate in double.
+TEST(BlasTest, DoubleGemmKeepsDoublePrecision) {
+  using executorch::cpublas::TransposeType;
+  const TransposeType kTransposes[] = {
+      TransposeType::NoTranspose, TransposeType::Transpose};
+
+  // (1e8 + 1) * 1 + (-1e8) * 1 is 1 in double and 0 in float. The data layout
+  // is the same for every transposition; only the leading dimensions change.
+  const std::array<double, 2> a = {1e8 + 1, -1e8};
+  const std::array<double, 2> b = {1, 1};
+  for (const auto transa : kTransposes) {
+    for (const auto transb : kTransposes) {
+      SCOPED_TRACE(
+          "transa=" + std::to_string(static_cast<int>(transa)) +
+          " transb=" + std::to_string(static_cast<int>(transb)));
+      double c = 0;
+      const int64_t lda = transa == TransposeType::NoTranspose ? 1 : 2;
+      const int64_t ldb = transb == TransposeType::NoTranspose ? 2 : 1;
+      // clang-format off
+      executorch::cpublas::gemm(
+          transa, transb,
+          1, 1, 2,
+          1.0,
+          a.data(), lda,
+          b.data(), ldb,
+          0.0,
+          &c, 1);
+      // clang-format on
+      EXPECT_EQ(c, 1.0);
+    }
+  }
+
+  // alpha and beta must not be rounded to float either.
+  const double scale = 1 + std::ldexp(1.0, -40);
+  const double one = 1;
+  double c = 1;
+  // clang-format off
+  executorch::cpublas::gemm(
+      TransposeType::NoTranspose, TransposeType::NoTranspose,
+      1, 1, 1,
+      scale,
+      &one, 1,
+      &one, 1,
+      scale,
+      &c, 1);
+  // clang-format on
+  EXPECT_EQ(c - 2, std::ldexp(1.0, -39));
+}
+
+// Exact small-integer products, with padded leading dimensions and m, n large
+// enough to reach the unrolled loops of the double kernels.
+TEST(BlasTest, DoubleGemmMatchesReferenceForAllTranspositions) {
+  using executorch::cpublas::TransposeType;
+  const TransposeType kTransposes[] = {
+      TransposeType::NoTranspose, TransposeType::Transpose};
+  constexpr int64_t m = 5, n = 6, k = 3;
+
+  for (const auto transa : kTransposes) {
+    for (const auto transb : kTransposes) {
+      SCOPED_TRACE(
+          "transa=" + std::to_string(static_cast<int>(transa)) +
+          " transb=" + std::to_string(static_cast<int>(transb)));
+      const bool ta = transa == TransposeType::Transpose;
+      const bool tb = transb == TransposeType::Transpose;
+      const int64_t lda = (ta ? k : m) + 1;
+      const int64_t ldb = (tb ? n : k) + 1;
+      const int64_t ldc = m + 1;
+      std::vector<double> a(lda * (ta ? m : k));
+      std::vector<double> b(ldb * (tb ? k : n));
+      for (size_t i = 0; i < a.size(); ++i) {
+        a[i] = static_cast<double>(static_cast<int64_t>(i % 7) - 3);
+      }
+      for (size_t i = 0; i < b.size(); ++i) {
+        b[i] = static_cast<double>(static_cast<int64_t>(i % 5) - 2);
+      }
+      std::vector<double> c(ldc * n, 1);
+      std::vector<double> expected = c;
+      for (int64_t j = 0; j < n; ++j) {
+        for (int64_t i = 0; i < m; ++i) {
+          double sum = 0;
+          for (int64_t p = 0; p < k; ++p) {
+            const double av = ta ? a[p + i * lda] : a[i + p * lda];
+            const double bv = tb ? b[j + p * ldb] : b[p + j * ldb];
+            sum += av * bv;
+          }
+          expected[i + j * ldc] = 2 * sum + 3 * expected[i + j * ldc];
+        }
+      }
+      // clang-format off
+      executorch::cpublas::gemm(
+          transa, transb,
+          m, n, k,
+          2.0,
+          a.data(), lda,
+          b.data(), ldb,
+          3.0,
+          c.data(), ldc);
+      // clang-format on
+      EXPECT_EQ(c, expected);
+    }
+  }
+}
+
 // bf16_dot_with_fp32_arith has three implementations -- ARM bfdot, x86
 // AVX512-BF16 and the portable fp32 fallback -- selected by compile-time
 // support and runtime cpuinfo. Only the one this host dispatches to is covered
