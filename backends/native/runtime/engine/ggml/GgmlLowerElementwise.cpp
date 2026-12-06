@@ -24,6 +24,19 @@
 
 namespace ptn::ggml_detail {
 
+namespace {
+
+int64_t
+dimension_product(const std::vector<int64_t>& sizes, size_t begin, size_t end) {
+  return std::accumulate(
+      sizes.begin() + static_cast<std::ptrdiff_t>(begin),
+      sizes.begin() + static_cast<std::ptrdiff_t>(end),
+      int64_t{1},
+      std::multiplies<>());
+}
+
+} // namespace
+
 void GraphBuilder::lower_rms_norm(const Node& node) {
   const TensorRef input = tensor_arg(node, "input", 0);
   const std::vector<int64_t> normalized =
@@ -103,6 +116,44 @@ void GraphBuilder::lower_gelu(const Node& node) {
   set_as_output_type(
       output_ids(node).at(0),
       TensorRef{ggml_mul(ctx, x, half_one_plus_tanh), input.sizes});
+}
+
+void GraphBuilder::lower_glu(const Node& node) {
+  const ValueId id = tensor_arg_id(node, "self", 0);
+  if (method_.graph.value(id).tensor_meta().dtype != ScalarType::Float) {
+    throw std::runtime_error("ggml: glu requires float32 input");
+  }
+  const TensorRef input = tensor(id);
+  require_f32(node, input.tensor);
+  const size_t rank = input.sizes.size();
+  if (rank == 0) {
+    throw std::runtime_error("ggml: glu does not support scalars");
+  }
+  if (checked_numel(input.sizes) == 0) {
+    throw std::runtime_error("ggml: glu does not support empty tensors");
+  }
+  const auto dim = static_cast<size_t>(
+      normalize_dim(int_arg(node, "dim", 1, -1, true), rank));
+  const int64_t split = input.sizes[dim];
+  if (split % 2 != 0) {
+    throw std::runtime_error(
+        "ggml: glu needs an even size along its dimension");
+  }
+  // As [outer, 2, half] blocks, each half of a block is contiguous, so the
+  // value and the gate are row views at the block stride.
+  const int64_t half =
+      split / 2 * dimension_product(input.sizes, dim + 1, rank);
+  const int64_t outer = dimension_product(input.sizes, 0, dim);
+  const size_t half_bytes = static_cast<size_t>(half) * sizeof(float);
+  ggml_context* ctx = instance_.context.get();
+  ggml_tensor* x = contiguous(input.tensor);
+  ggml_tensor* value = ggml_view_2d(ctx, x, half, outer, 2 * half_bytes, 0);
+  ggml_tensor* gate =
+      ggml_view_2d(ctx, x, half, outer, 2 * half_bytes, half_bytes);
+  std::vector<int64_t> sizes = input.sizes;
+  sizes[dim] = split / 2;
+  ggml_tensor* result = ggml_mul(ctx, value, ggml_sigmoid(ctx, gate));
+  set_single_output(node, TensorRef{reshape(ctx, result, sizes), sizes});
 }
 
 void GraphBuilder::lower_cast(const Node& node) {
@@ -688,15 +739,8 @@ bool GraphBuilder::lower_sum_of_slices(const Node& node) {
   if (dim == rank - 1 || n < 2 || n > kMaxSummedSlices) {
     return false;
   }
-  const auto product = [&](size_t begin, size_t end) {
-    return std::accumulate(
-        input.sizes.begin() + static_cast<std::ptrdiff_t>(begin),
-        input.sizes.begin() + static_cast<std::ptrdiff_t>(end),
-        int64_t{1},
-        std::multiplies<>());
-  };
-  const int64_t outer = product(0, dim);
-  const int64_t inner = product(dim + 1, rank);
+  const int64_t outer = dimension_product(input.sizes, 0, dim);
+  const int64_t inner = dimension_product(input.sizes, dim + 1, rank);
   ggml_context* ctx = instance_.context.get();
   ggml_tensor* x = contiguous(as_f32(input.tensor));
   const ggml_tensor* source = x;

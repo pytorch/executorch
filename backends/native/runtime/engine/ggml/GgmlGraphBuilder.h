@@ -327,6 +327,7 @@ class GraphBuilder {
   void lower_rms_norm(const Node& node);
   void lower_layer_norm(const Node& node);
   void lower_gelu(const Node& node);
+  void lower_glu(const Node& node);
   void lower_constant_pad(const Node& node);
   void lower_reshape(const Node& node);
   void lower_permute(const Node& node);
@@ -404,6 +405,8 @@ class GraphBuilder {
   ggml_tensor* nan_where_rows_hold_nan(ggml_tensor* rows, ggml_tensor* values);
   void lower_split(const Node& node, const std::string& key);
   void lower_topk(const Node& node);
+  void lower_argmax(const Node& node);
+  ggml_tensor* gpu_argmax(ggml_tensor* rows);
   ggml_tensor* softmax_rows(ValueId id) const;
   void set_as_output_type(ValueId id, TensorRef result);
   void lower_where(const Node& node);

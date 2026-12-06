@@ -985,11 +985,7 @@ def _export_mlx(
     from torch.export import Dim, export
 
     if torchao_checkpoint:
-        from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (
-            replace_8da4w_weights,
-        )
-
-        replace_8da4w_weights(model)
+        common.transform_torchao_model_for_mlx(model)
 
     has_vision = vision_model is not None
     max_prefill = max_prefill_chunk

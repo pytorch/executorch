@@ -12,6 +12,7 @@ fbcode_target(
     deps = [
         "//caffe2:torch",
         "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
+        "//executorch/examples/models/muse-glimmer/model:torchao_8da4w_reference",
         "//pytorch/ao:torchao",
         "fbsource//third-party/pypi/safetensors:safetensors",
     ],
@@ -35,7 +36,6 @@ fbcode_target(
     base_module = "executorch.examples.models.muse_glimmer",
     visibility = ["//executorch/examples/models/muse-glimmer/..."],
     deps = [
-        ":torchao_8da4w",
         "//caffe2:torch",
         "//executorch/backends/cuda:cuda_backend",
         "//executorch/backends/cuda:cuda_partitioner",
@@ -45,6 +45,7 @@ fbcode_target(
         "//executorch/examples/models/muse-glimmer/model:dflash_model",
         "//executorch/examples/models/muse-glimmer/model:dflash_token_sampler",
         "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
+        "//executorch/examples/models/muse-glimmer/model:torchao_8da4w_reference",
         "//executorch/examples/models/muse-glimmer/model:vision_tower",
         "//executorch/examples/models/muse-glimmer/source_transformations:cuda",
         "//executorch/examples/models/muse-glimmer/vision:precompute",
