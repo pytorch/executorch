@@ -41,14 +41,14 @@ class BatchNormConfig(XNNPartitionerConfig):
             why(node, f"BatchNorm cannot be decomposed or fused with {input_node}")
             return False
 
-        # Unless it fuses into a linear, a BatchNorm becomes a depthwise convolution
-        # or folds into a convolution, and the pinned XNNPACK defines neither in bf16.
+        # Only linear fusion is enabled for bf16 BatchNorm. Conv folding and
+        # standalone decomposition into a depthwise conv are tracked in #25857.
         if input_node.meta["val"].dtype == torch.bfloat16 and not (
             can_fuse and input_node.target == exir_ops.edge.aten.linear.default
         ):
             why(
                 node,
-                "XNNPACK supports a bf16 BatchNorm only when it fuses into a linear",
+                "The partitioner only delegates bf16 BatchNorm fused into linear",
             )
             return False
 

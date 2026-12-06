@@ -77,6 +77,8 @@ struct WebGPUDispatch {
   WGPUBuffer copy_src = nullptr;
   WGPUBuffer copy_dst = nullptr;
   size_t copy_nbytes = 0;
+  // Replaced by a fused dispatch (passes/OpFusion): skipped whatever its grid.
+  bool suppressed = false;
 };
 
 struct WebGPUBufferBinding {
@@ -616,12 +618,30 @@ class WebGPUGraph {
     return config_;
   }
 
+  // Elementwise output gate for the next sdpa_with_kv_cache op that is built,
+  // set by a fusion pass: on the single-token FlashDecoding route that op
+  // writes out[h, d] = attn[h, d] * sigmoid(gate[h]) to `out_id` instead of
+  // attn to its own output. The op takes (and clears) it.
+  struct SdpaOutputGate {
+    int gate_id = -1;
+    int out_id = -1;
+  };
+  void set_sdpa_output_gate(const SdpaOutputGate& gate) {
+    sdpa_output_gate_ = gate;
+  }
+  SdpaOutputGate take_sdpa_output_gate() {
+    const SdpaOutputGate gate = sdpa_output_gate_;
+    sdpa_output_gate_ = {};
+    return gate;
+  }
+
  private:
 #ifdef WGPU_BACKEND_ENABLE_PROFILING
   void record_active_route(const std::string& kernel_name);
 #endif // WGPU_BACKEND_ENABLE_PROFILING
 
   bool kv_f16_ = false;
+  SdpaOutputGate sdpa_output_gate_;
   std::unordered_set<int> kv_cache_ids_;
   WebGPUGraphConfig config_;
 
