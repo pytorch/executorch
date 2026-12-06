@@ -39,10 +39,13 @@ class CudaKVPool final {
  public:
   struct Layer {
     int64_t n_kv_heads{0};
+    // Elements of `dtype` per token-head row.
     int64_t head_dim{0};
     // Rows the compiled program declares for this layer's storage.
     int64_t declared_rows{0};
     bool growable{false};
+    ::executorch::backends::aoti::slim::c10::ScalarType dtype{
+        ::executorch::backends::aoti::slim::c10::ScalarType::BFloat16};
   };
 
   // A constant the program declares by FQN with a fixed, contiguous shape.
@@ -56,7 +59,6 @@ class CudaKVPool final {
   CudaKVPool(
       std::vector<Layer> layers,
       std::vector<SideBuffer> side_buffers,
-      ::executorch::backends::aoti::slim::c10::ScalarType storage_dtype,
       int64_t initial_rows);
 
   CudaKVPool(const CudaKVPool&) = delete;
@@ -121,6 +123,10 @@ class CudaKVPool final {
   int64_t rows() const {
     return rows_;
   }
+  // Bytes of one storage row (every head) of layer `index`.
+  size_t layer_row_bytes(size_t index) const {
+    return row_bytes(layers_[index]);
+  }
   int64_t allocated_bytes() const {
     return allocated_bytes_;
   }
@@ -149,7 +155,7 @@ class CudaKVPool final {
         tensors;
   };
 
-  size_t row_bytes(const Layer& layer) const;
+  static size_t row_bytes(const Layer& layer);
   static std::vector<int64_t> layer_sizes(const Layer& layer);
   runtime::Error allocate_layer(
       const Layer& layer,
@@ -171,7 +177,6 @@ class CudaKVPool final {
 
   std::vector<Layer> layers_;
   std::vector<SideBuffer> side_specs_;
-  ::executorch::backends::aoti::slim::c10::ScalarType storage_dtype_;
   int64_t initial_rows_;
   int64_t max_rows_{0};
 
