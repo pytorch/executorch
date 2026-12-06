@@ -95,6 +95,7 @@ def define_arm_tests():
         "misc/test_version_xfail.py",
         "misc/test_compile_spec.py",
         "misc/test_conv1d_activation_partitioning.py",
+        "misc/test_conv_relu_branch.py",
         "misc/test_diff_pte.py",
         "misc/test_parse_ethosu_delegate_metadata.py",
         "misc/test_external_vela_blocks.py",
