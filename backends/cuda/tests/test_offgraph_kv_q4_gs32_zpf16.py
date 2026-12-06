@@ -704,11 +704,13 @@ class Q4Gs32Zpf16CompileTest(unittest.TestCase):
             launches[fused] = [name for name, _ in calls if name != "load_constants"]
             for name, args in calls:
                 # The q4_gs32_zpf16 storage is touched only by its store and its
-                # attention: no separate dequantization (or copy) of it.
+                # attention (with its scratch decode): no separate
+                # dequantization (or copy) of it.
                 if re.search(r"__et_offgraph_kv_layer_[13]_", args):
                     self.assertRegex(
                         name,
-                        r"^_(q4_gs32_zpf16_kv_store|sdpa_varlen|sdpa_varlen_decode)_kernel$",
+                        r"^_(q4_gs32_zpf16_kv_store|sdpa_varlen|sdpa_varlen_decode"
+                        r"|sdpa_varlen_scratch)_kernel$",
                         fused,
                     )
                 # The fused store reads K and V in place from the projection

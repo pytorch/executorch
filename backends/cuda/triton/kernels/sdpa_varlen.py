@@ -33,7 +33,11 @@ The storage may also hold q4_gs32_zpf16 rows (``kv_format``, see ``quant_kv.py``
 ``uint8 [rows, columns, H_kv, D/2 + D/8]`` packed rows, ``D`` at least 32.
 Their tiles decode to the BF16 values the rows hold and take the BF16 path's
 math, so the output is bit-identical to BF16 storage of those values at the
-same tiles.
+same tiles. Decoding a key tile once per query tile leaves a prompt bound by
+the decode, so a step over a full-history q4_gs32_zpf16 layer first decodes its
+longest multi-row segment's keys once into a BF16 scratch, if they fit in its
+``_SCRATCH_BYTES``, and runs that segment as BF16; the other segments, and a
+longest one past the scratch, decode in their tiles.
 """
 
 import torch
@@ -75,6 +79,10 @@ _GENERIC_SPLIT_OVERHEAD = 128
 _GENERIC_SPLIT_WAVES = 3
 # Keys of the prompt segment AOTI compile times the generic kernel's tiles on.
 _TIMING_KEYS = 32768
+# Bytes of the BF16 scratch's K and V, so the longest context it serves:
+# 128k rows at 2 KV heads of 128. Its offsets fit int32.
+_SCRATCH_BYTES = 1 << 27
+_SCRATCH_BLOCK_N = 64
 
 
 @triton.jit
@@ -120,6 +128,17 @@ def _generic_plan(
 
 
 @triton.jit
+def _scratch_segment(seg_q_len, seg_keys, offs_s, SCRATCH_ROWS):
+    """The segment the step's BF16 scratch holds, or -1: the first with the
+    most rows if it has several (the generic kernel's) and its keys (the
+    `seg_keys` it sees) fit. Takes them loaded (see _generic_plan)."""
+    longest = tl.max(seg_q_len, 0)
+    first = tl.min(tl.where(seg_q_len == longest, offs_s, offs_s.shape[0]), 0)
+    keys = tl.sum(tl.where(offs_s == first, seg_keys, 0), 0)
+    return tl.where((longest > 1) & (keys <= SCRATCH_ROWS), first, -1)
+
+
+@triton.jit
 def _generic_tile(  # noqa: C901
     Q_ptr,
     K_ptr,
@@ -159,12 +178,16 @@ def _generic_tile(  # noqa: C901
     NUM_GROUPS: tl.constexpr,
     KV_FORMAT: tl.constexpr,
     ROW_WIDTH: tl.constexpr,
+    SCRATCH: tl.constexpr,
 ):
     """Query tile `tile` of the step, for this program's KV head. MODE 0
     attends all of its keys, MODE 1 its split-th chunk into a partial, and
     MODE 2 merges its partials."""
-    stride_kr = stride_kr.to(tl.int64)
-    stride_vr = stride_vr.to(tl.int64)
+    # The scratch's offsets fit int32 (see _SCRATCH_BYTES), which keeps the
+    # key loop's index 32-bit.
+    if SCRATCH != 1:
+        stride_kr = stride_kr.to(tl.int64)
+        stride_vr = stride_vr.to(tl.int64)
     h_kv = tl.program_id(1)
     # A segment's last tiles see the most keys, so start first.
     offs_s = tl.arange(0, BLOCK_S)
@@ -347,17 +370,23 @@ def _sdpa_varlen_kernel(
     NUM_GROUPS: tl.constexpr,
     KV_FORMAT: tl.constexpr,
     ROW_WIDTH: tl.constexpr,
+    SCRATCH: tl.constexpr,
+    SCRATCH_ROWS: tl.constexpr,
 ):
     # The grid spans the step's tiles rather than every segment times the
     # widest. A split step runs twice: the SPLIT launch's programs loop over
-    # its (tile, split) partials, then the other merges each tile's.
+    # its (tile, split) partials, then the other merges each tile's. SCRATCH
+    # 1 takes only the segment whose keys the BF16 scratch (K_ptr / V_ptr)
+    # holds, 2 every other one, 0 all of them.
     sm_scale = sm_scale.to(tl.float32)
     pid0 = tl.program_id(0)
     offs_s = tl.arange(0, BLOCK_S)
     s_valid = offs_s < NUM_SEGMENTS
+    seg_q_len = tl.load(Info_ptr + offs_s * 4 + 1, mask=s_valid, other=0)
+    seg_kv_end = tl.load(Info_ptr + offs_s * 4 + 3, mask=s_valid, other=0)
     tiles, total, splits = _generic_plan(
-        tl.load(Info_ptr + offs_s * 4 + 1, mask=s_valid, other=0),
-        tl.load(Info_ptr + offs_s * 4 + 3, mask=s_valid, other=0),
+        seg_q_len,
+        seg_kv_end,
         BLOCK_M,
         BLOCK_N,
         NUM_GROUPS,
@@ -367,6 +396,30 @@ def _sdpa_varlen_kernel(
         SPLIT_TILES,
         SPLIT_OVERHEAD,
     )
+    if SCRATCH > 0:
+        # The split count stays the whole step's, as one pass would plan it.
+        scratch = offs_s == _scratch_segment(
+            seg_q_len,
+            tl.minimum(seg_kv_end, rows_available),
+            offs_s,
+            SCRATCH_ROWS,
+        )
+        if SCRATCH == 1:
+            seg_q_len = tl.where(scratch, seg_q_len, 0)
+        else:
+            seg_q_len = tl.where(scratch, 0, seg_q_len)
+        tiles, total, _ = _generic_plan(
+            seg_q_len,
+            seg_kv_end,
+            BLOCK_M,
+            BLOCK_N,
+            NUM_GROUPS,
+            WINDOW,
+            WAVE_CTAS,
+            NUM_SPLITS,
+            SPLIT_TILES,
+            SPLIT_OVERHEAD,
+        )
     if SPLIT:
         n_parts = tl.where(splits > 1, splits * total, 0)
         for item in tl.range(pid0, n_parts, tl.num_programs(0)):
@@ -409,6 +462,7 @@ def _sdpa_varlen_kernel(
                 NUM_GROUPS,
                 KV_FORMAT,
                 ROW_WIDTH,
+                SCRATCH,
             )
     elif pid0 < total:
         if splits > 1:
@@ -451,6 +505,7 @@ def _sdpa_varlen_kernel(
                 NUM_GROUPS,
                 KV_FORMAT,
                 ROW_WIDTH,
+                SCRATCH,
             )
         else:
             _generic_tile(
@@ -492,7 +547,67 @@ def _sdpa_varlen_kernel(
                 NUM_GROUPS,
                 KV_FORMAT,
                 ROW_WIDTH,
+                SCRATCH,
             )
+
+
+@triton.jit
+def _sdpa_varlen_scratch_kernel(
+    K_ptr,
+    V_ptr,
+    KS_ptr,
+    VS_ptr,
+    Info_ptr,
+    stride_kr,
+    stride_kc,
+    stride_vr,
+    stride_vc,
+    rows_available,
+    NUM_SEGMENTS: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    SCRATCH_ROWS: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    KV_FORMAT: tl.constexpr,
+    ROW_WIDTH: tl.constexpr,
+):
+    # Program (p, h_kv) decodes every p-th block of BLOCK_N keys of the
+    # scratch segment, head h_kv, into the [SCRATCH_ROWS, H_kv, D] scratch.
+    offs_s = tl.arange(0, BLOCK_S)
+    s_valid = offs_s < NUM_SEGMENTS
+    seg_keys = tl.minimum(
+        tl.load(Info_ptr + offs_s * 4 + 3, mask=s_valid, other=0), rows_available
+    )
+    seg = _scratch_segment(
+        tl.load(Info_ptr + offs_s * 4 + 1, mask=s_valid, other=0),
+        seg_keys,
+        offs_s,
+        SCRATCH_ROWS,
+    )
+    stride_kr = stride_kr.to(tl.int64)
+    stride_vr = stride_vr.to(tl.int64)
+    if seg >= 0:
+        col = tl.load(Info_ptr + seg * 4 + 2)
+        end = tl.sum(tl.where(offs_s == seg, seg_keys, 0), 0)
+        h_kv = tl.program_id(1)
+        k_base = K_ptr + col * stride_kc + h_kv * ROW_WIDTH
+        v_base = V_ptr + col * stride_vc + h_kv * ROW_WIDTH
+        offs_d = tl.arange(0, HEAD_DIM)
+        for n0 in tl.range(
+            tl.program_id(0) * BLOCK_N, end, tl.num_programs(0) * BLOCK_N
+        ):
+            offs_n = n0 + tl.arange(0, BLOCK_N)
+            n_valid = offs_n < end
+            out = (offs_n[:, None] * tl.num_programs(1) + h_kv) * HEAD_DIM
+            out += offs_d[None, :]
+            k = _load_kv_tile(
+                k_base, offs_n, n_valid, stride_kr, BLOCK_N, HEAD_DIM, KV_FORMAT
+            )
+            tl.store(KS_ptr + out, k, mask=n_valid[:, None])
+            v = _load_kv_tile(
+                v_base, offs_n, n_valid, stride_vr, BLOCK_N, HEAD_DIM, KV_FORMAT
+            )
+            tl.store(VS_ptr + out, v, mask=n_valid[:, None])
 
 
 @triton.jit
@@ -1013,7 +1128,7 @@ def _sm_count(device) -> int:
     )
 
 
-def _generic_tiles(kv_format, head_dim):
+def _generic_tiles(kv_format, head_dim, scratch=False):
     """The generic kernel's candidate tiles, (BLOCK_M, BLOCK_N, num_warps,
     programs resident per SM): one, or two that AOTI compile times on the
     device (the first runs everywhere else), from sweeps at H_q 32, H_kv 2,
@@ -1022,11 +1137,15 @@ def _generic_tiles(kv_format, head_dim):
     q4_gs32_zpf16's output is BF16's at the same tiles. q4_gs32_zpf16 decodes
     its tiles in software: 256-row query tiles spread each key tile's decode
     over more queries, 64 x 64 tiles keep more programs resident, and which is
-    faster depends on the GPU."""
+    faster depends on the GPU; so does whether 64- or 32-key tiles are faster
+    for a q4_gs32_zpf16 step's BF16 ``scratch`` (prompt chunks of thousands of
+    tokens)."""
     if head_dim > 128:
         return ((64, 32, 4, 2),)
     if kv_format == KV_FORMAT_Q4_GS32_ZPF16:
         return ((256, 32, 8, 1), (64, 64, 4, 2))
+    if scratch:
+        return ((64, 64, 4, 2), (64, 32, 4, 2))
     return ((64, 64, 4, 2),)
 
 
@@ -1048,7 +1167,8 @@ def _timing_step(args):
     one segment of the step's rows over the storage's first column, ending at
     ``_TIMING_KEYS`` keys (fewer if the storage holds fewer, at least the
     rows), over storage of only those rows (a declared capacity can be
-    millions)."""
+    millions). A pass over the segments other than the scratch's is timed on
+    a segment it covers itself."""
     query, key = args["query"], args["key"]
     t = _size_hint(query.shape[2])
     rows = _size_hint(key.shape[0])
@@ -1060,12 +1180,15 @@ def _timing_step(args):
     seq_info[0, 1] = t
     seq_info[0, 3] = kv_end
     shape = (held, *(_size_hint(s) for s in key.shape[1:]))
-    return {
+    step = {
         "key": _random_like(key, shape),
         "value": _random_like(args["value"], shape),
         "seq_info": seq_info,
         "available": held,
     }
+    if args.get("scratch") == 2:
+        step["scratch_rows"] = 0
+    return step
 
 
 @autotune_launch_param("choice", (0, 1), timing_inputs=_timing_step)
@@ -1083,14 +1206,17 @@ def _launch_generic(
     window,
     ring,
     kv_format,
+    scratch,
+    scratch_rows,
     tiles,
     *,
     choice,
 ):
     """Writes the rows of the step's segments of two or more rows into ``out``
-    with the generic kernel at ``tiles[choice]`` (see ``_generic_tiles``): of
-    two candidates, the faster on the device at AOTI compile, else the first.
-    With one candidate the caller passes ``choice=0``."""
+    (those of ``scratch`` mode, see ``_sdpa_varlen_kernel``) with the generic
+    kernel at ``tiles[choice]`` (see ``_generic_tiles``): of two candidates,
+    the faster on the device at AOTI compile, else the first. With one
+    candidate the caller passes ``choice=0``."""
     _, Hq, T, D = query.shape
     Hkv = key.shape[2]
     num_segments = seq_info.shape[0]
@@ -1152,6 +1278,8 @@ def _launch_generic(
             NUM_GROUPS=Hq // Hkv,
             KV_FORMAT=kv_format,
             ROW_WIDTH=key.shape[3],
+            SCRATCH=scratch,
+            SCRATCH_ROWS=scratch_rows,
             num_warps=num_warps,
             num_stages=2,
         )
@@ -1384,17 +1512,64 @@ def sdpa_varlen(  # noqa: C901
     # range, so a dynamic step takes the generic path, valid for any T.
     by_segment = not (isinstance(T, int) and T <= _DECODE_MAX_QUERY)
     if by_segment:
-        # Up to three launches read the query. Inductor copies an input it
-        # has not materialized once per launch, so pin it to one buffer.
+        # Several launches read the query. Inductor copies an input it has
+        # not materialized once per launch, so pin it to one buffer.
         query = query.as_strided(query.shape, query.stride(), query.storage_offset())
         # Uncovered rows stay zero.
         out = torch.zeros_like(query)
-        tiles = _generic_tiles(kv_format, D)
-        step = (query, key, value, out, seq_info, scale, available)
-        if len(tiles) > 1:
-            _launch_generic(*step, *mask, kv_format, tiles)
-        else:
-            _launch_generic(*step, *mask, kv_format, tiles, choice=0)
+        # A full-history q4_gs32_zpf16 layer runs its scratch segment (see the module
+        # docstring) as BF16 over the scratch, then the other segments.
+        passes = [(0, key, value, kv_format)]
+        scratch_rows = 0
+        if kv_format == KV_FORMAT_Q4_GS32_ZPF16 and not window and not ring:
+            scratch_rows = min(available, _SCRATCH_BYTES // (4 * Hkv * D))
+        if scratch_rows > 0:
+            k_scratch, v_scratch = (
+                torch.empty(
+                    scratch_rows, Hkv, D, device=query.device, dtype=torch.bfloat16
+                )
+                for _ in range(2)
+            )
+            # Two waves of programs, as the decode kernel's.
+            wrap_triton(_sdpa_varlen_scratch_kernel)[
+                (triton.cdiv(_DECODE_WAVES * _sm_count(query.device), Hkv), Hkv)
+            ](
+                key,
+                value,
+                k_scratch,
+                v_scratch,
+                seq_info,
+                key.stride(0),
+                key.stride(1),
+                value.stride(0),
+                value.stride(1),
+                available,
+                NUM_SEGMENTS=num_segments,
+                BLOCK_S=triton.next_power_of_2(num_segments),
+                SCRATCH_ROWS=scratch_rows,
+                BLOCK_N=_SCRATCH_BLOCK_N,
+                HEAD_DIM=D,
+                KV_FORMAT=kv_format,
+                ROW_WIDTH=row_width,
+                num_warps=4,
+            )
+            # Every column reads the one scratch.
+            k_scratch, v_scratch = (
+                x[:, None].expand(scratch_rows, key.shape[1], Hkv, D)
+                for x in (k_scratch, v_scratch)
+            )
+            passes = [
+                (1, k_scratch, v_scratch, KV_FORMAT_BF16),
+                (2, key, value, kv_format),
+            ]
+        for mode, k, v, tile_format in passes:
+            tiles = _generic_tiles(tile_format, D, mode == 1)
+            args = (query, k, v, out, seq_info, scale, available, *mask)
+            args += (tile_format, mode, scratch_rows, tiles)
+            if len(tiles) > 1:
+                _launch_generic(*args)
+            else:
+                _launch_generic(*args, choice=0)
         # The decode kernel then takes the single-row segments (decodes
         # batched with a prompt).
     else:

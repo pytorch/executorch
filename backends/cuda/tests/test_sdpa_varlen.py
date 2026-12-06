@@ -1051,6 +1051,30 @@ def _pinned_tiles(tiles):
     )
 
 
+def _bf16_like_q4_gs32_zpf16(q, held, step, segments, rows, tiles=None):
+    """sdpa_varlen over BF16 storage ``held`` as it runs q4_gs32_zpf16 storage of it
+    outside AOTI compile: at q4_gs32_zpf16's tiles (or ``tiles``), but the scratch's
+    BF16 tiles for the segment q4_gs32_zpf16 runs over its BF16 scratch (the first
+    with the most rows, if several and its keys fit in the scratch)."""
+    _, scale, causal, window, ring, rows_available = step
+    d = q.shape[-1]
+    generic, decode = tiles or _q4_gs32_zpf16_tiles(d)[0]
+    with _pinned_tiles((generic, decode)):
+        want = sdpa_varlen(q, *held, *step)
+    longest = max(n for _, n, _, _ in segments)
+    q_start, q_len, _, kv_end = next(s for s in segments if s[1] == longest)
+    available = rows if rows_available < 0 else min(rows, rows_available)
+    scratch_rows = sdpa_varlen_module._SCRATCH_BYTES // (4 * held[0].shape[2] * d)
+    if window or ring or q_len < 2 or min(kv_end, available) > scratch_rows:
+        return want
+    if not tiles:
+        generic = sdpa_varlen_module._generic_tiles(KV_FORMAT_BF16, d, True)[0]
+    with _pinned_tiles((generic, decode)):
+        rows_of = slice(q_start, q_start + q_len)
+        want[:, :, rows_of] = sdpa_varlen(q, *held, *step)[:, :, rows_of]
+    return want
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
 class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
     """q4_gs32_zpf16 storage decodes each tile to the BF16 values its rows hold and
@@ -1073,6 +1097,7 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
         rows_available=-1,
         tiles=None,
         seed=0,
+        reference=True,
     ):
         torch.manual_seed(seed)
         t = t or max(s + n for s, n, _, _ in segments)
@@ -1086,24 +1111,108 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
         held = [q4_gs32_zpf16_kv_dequantize_reference(p) for p in packed]
         info = torch.tensor(segments, device="cuda", dtype=torch.int32)
         step = (info, d**-0.5, causal, window, ring, rows_available)
-        # q4_gs32_zpf16 takes its own tiles unless the test pins others; BF16 takes
-        # the same.
         with _pinned_tiles(tiles) if tiles else contextlib.nullcontext():
             got = sdpa_varlen(q, *packed, *step, kv_format=KV_FORMAT_Q4_GS32_ZPF16)
-        with _pinned_tiles(tiles or _q4_gs32_zpf16_tiles(d)[0]):
-            want = sdpa_varlen(q, *held, *step)
+        want = _bf16_like_q4_gs32_zpf16(q, held, step, segments, rows, tiles)
         self.assertTrue(torch.equal(got, want), (segments[:4], d, window, ring))
-        reference = _reference(
-            q,
-            *held,
-            segments,
-            d**-0.5,
-            causal,
-            window,
-            ring,
-            rows_available=rows_available,
+        if reference:
+            reference = _reference(
+                q,
+                *held,
+                segments,
+                d**-0.5,
+                causal,
+                window,
+                ring,
+                rows_available=rows_available,
+            )
+            torch.testing.assert_close(got.float(), reference, atol=2e-2, rtol=2e-2)
+
+    def test_prompt_chunks_read_the_scratch(self):
+        # A one-sequence step (its second segment unused, as a solo export
+        # plans it): a prompt chunk at the start and deep into its context,
+        # short chunks padded past the decode kernel. The generic kernel reads
+        # the chunk's keys from the step's BF16 scratch.
+        for chunk, context in itertools.product(
+            (17, 100, 512, 2048, 4096), (0, 2048, 32768)
+        ):
+            end = context + chunk
+            self._check(
+                [(0, chunk, 0, end), (0, 0, 0, 0)],
+                rows=end,
+                cols=2,
+                t=max(chunk, _GENERIC_T),
+                reference=chunk * end <= 1 << 22,
+            )
+
+    def test_scratch_segment_beside_others(self):
+        # The scratch holds the longest prompt segment (the first of equal
+        # ones); other prompt segments decode their tiles, decode rows take
+        # the decode kernel.
+        self._check(
+            [(0, 30, 2, 1000), (30, 1, 0, 300), (31, 40, 4, 700)]
+            + [(71, 40, 1, 40), (111, 1, 3, 900), (0, 0, 0, 0)],
+            rows=1024,
+            cols=5,
+            t=128,
         )
-        torch.testing.assert_close(got.float(), reference, atol=2e-2, rtol=2e-2)
+        self._check([(0, 40, 0, 600), (40, 40, 1, 900)], rows=1024, cols=2, t=80)
+
+    def test_graph_replay_moves_the_scratch(self):
+        # A captured step replays with new seq_info: the scratch segment moves,
+        # outgrows the (256-row) scratch, or no segment takes it.
+        torch.manual_seed(35)
+        q = torch.randn(1, 32, 96, 128, device="cuda", dtype=torch.bfloat16)
+        packed = [
+            q4_gs32_zpf16_kv_quantize_reference(
+                torch.randn(1024, 3, 2, 128, device="cuda", dtype=torch.bfloat16)
+            )
+            for _ in range(2)
+        ]
+        held = [q4_gs32_zpf16_kv_dequantize_reference(p) for p in packed]
+        steps = (
+            [[0, 40, 1, 200], [40, 1, 0, 300], [41, 30, 2, 90]],
+            [[0, 20, 1, 700], [20, 50, 2, 250], [70, 1, 0, 30]],
+            [[0, 60, 0, 900], [60, 30, 2, 100], [0, 0, 0, 0]],
+            [[0, 1, 0, 900], [1, 1, 1, 30], [2, 1, 2, 1000]],
+        )
+        info = torch.tensor(steps[0], dtype=torch.int32, device="cuda")
+        step = (info, 128**-0.5, True, 0, 0, -1)
+        rows_256 = 256 * 4 * 2 * 128
+        with mock.patch.object(sdpa_varlen_module, "_SCRATCH_BYTES", rows_256):
+            sdpa_varlen(q, *packed, *step, kv_format=KV_FORMAT_Q4_GS32_ZPF16)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                out = sdpa_varlen(q, *packed, *step, kv_format=KV_FORMAT_Q4_GS32_ZPF16)
+            for segments in steps[1:] + steps[:1]:
+                info.copy_(torch.tensor(segments, dtype=torch.int32))
+                graph.replay()
+                want = _bf16_like_q4_gs32_zpf16(q, held, step, segments, 1024)
+                self.assertTrue(torch.equal(out, want), segments)
+
+    def test_keys_past_the_scratch(self):
+        # A 256-row scratch: the longest segment runs over it only if its
+        # keys (bounded by the rows backed) fit, at the edge and past it,
+        # whole or split along the keys; a shorter segment past it decodes in
+        # its tiles beside one that fits.
+        rows_256 = 256 * 4 * 2 * 128
+        with mock.patch.object(sdpa_varlen_module, "_SCRATCH_BYTES", rows_256):
+            for segments, rows_available in (
+                ([(0, 100, 0, 256)], -1),
+                ([(0, 100, 0, 257)], -1),
+                ([(0, 17, 0, 1000), (0, 0, 0, 0)], -1),
+                ([(0, 64, 1, 200), (64, 20, 2, 2000), (84, 1, 0, 500)], -1),
+                ([(0, 64, 1, 2000), (64, 1, 0, 500), (65, 20, 2, 240)], -1),
+                ([(0, 40, 1, 700), (40, 1, 2, 300)], 256),
+            ):
+                t = max(max(s + n for s, n, _, _ in segments), _GENERIC_T)
+                self._check(
+                    segments,
+                    rows=2048,
+                    cols=3,
+                    t=t,
+                    rows_available=rows_available,
+                )
 
     def test_batched_decode(self):
         # Per-token steps of 1, 7 and 64 sequences, out of column order, some
@@ -1130,10 +1239,10 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
         )
 
     def test_million_row_storage(self):
-        # Storage declared at 2**20 rows, live up to 128k positions: a decode
-        # and a 4096-token prompt chunk at the end of a 128k context.
+        # Storage declared at 2**20 rows, live up to 128k positions: a decode,
+        # and prompt chunks ending inside the 128k-row scratch and past it.
         torch.manual_seed(34)
-        rows, live, chunk, d = 1 << 20, 1 << 17, 1 << 14, 128
+        rows, live, block, d = 1 << 20, (1 << 17) + (1 << 14), 1 << 14, 128
         packed = [
             torch.zeros(rows, 2, 2, 80, device="cuda", dtype=torch.uint8)
             for _ in range(2)
@@ -1143,22 +1252,27 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
             for _ in range(2)
         ]
         for p, h in zip(packed, held):
-            for r in range(0, live, chunk):
-                p[r : r + chunk] = q4_gs32_zpf16_kv_quantize_reference(
-                    torch.randn(chunk, 2, 2, d, device="cuda", dtype=torch.bfloat16)
+            for r in range(0, live, block):
+                p[r : r + block] = q4_gs32_zpf16_kv_quantize_reference(
+                    torch.randn(block, 2, 2, d, device="cuda", dtype=torch.bfloat16)
                 )
-                h[r : r + chunk] = q4_gs32_zpf16_kv_dequantize_reference(
-                    p[r : r + chunk]
+                h[r : r + block] = q4_gs32_zpf16_kv_dequantize_reference(
+                    p[r : r + block]
                 )
-        for t in (1, 4096):
-            q = torch.randn(1, 32, t, d, device="cuda", dtype=torch.bfloat16)
-            info = torch.tensor([(0, t, 0, live)], device="cuda", dtype=torch.int32)
-            got = sdpa_varlen(
-                q, *packed, info, d**-0.5, kv_format=KV_FORMAT_Q4_GS32_ZPF16
+        context = 127 * 1024
+        steps = [(1, live), (4096, 1 << 17), (4096, live), (17, context + 17)]
+        steps += [(n, context + n) for n in (100, 512, 2048, 4096)]
+        for t, end in steps:
+            q = torch.randn(
+                1, 32, max(t, _GENERIC_T) if t > 1 else t, d, device="cuda"
+            ).bfloat16()
+            info = torch.tensor(
+                [(0, t, 0, end), (0, 0, 0, 0)], device="cuda", dtype=torch.int32
             )
-            with _pinned_tiles(_q4_gs32_zpf16_tiles(d)[0]):
-                want = sdpa_varlen(q, *held, info, d**-0.5)
-            self.assertTrue(torch.equal(got, want), t)
+            step = (info, d**-0.5, True, 0, 0, -1)
+            got = sdpa_varlen(q, *packed, *step, kv_format=KV_FORMAT_Q4_GS32_ZPF16)
+            want = _bf16_like_q4_gs32_zpf16(q, held, step, info.tolist(), rows)
+            self.assertTrue(torch.equal(got, want), (t, end))
             self.assertTrue(torch.isfinite(got).all())
 
     def test_mixed_prefill_and_decode(self):
@@ -1204,6 +1318,7 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
         # Storage backed by fewer rows than declared, on both kernels.
         for segments, t, window, ring in (
             ([(0, 1, 0, 300), (1, 1, 1, 100)], None, 0, 0),
+            ([(0, 20, 1, 300), (20, 1, 2, 250)], _GENERIC_T, 0, 0),
             ([(0, 20, 1, 300), (20, 1, 2, 250)], _GENERIC_T, 64, 96),
         ):
             self._check(
@@ -1217,18 +1332,23 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
             )
 
     def test_every_candidate_tile(self):
-        # Each generic and decode tile AOTI compile can pick, run on this GPU
-        # within 99 KB of shared memory per block: the BF16 path at the same
-        # tiles gives the same output.
+        # Each generic and decode tile AOTI compile can pick for q4_gs32_zpf16
+        # storage or its BF16 scratch, run on this GPU within 99 KB of shared
+        # memory per block: the BF16 path at the same tiles gives the same
+        # output.
         segments = [(0, 1, 0, 300), (1, 1, 1, 90), (2, 5, 2, 260)]
         with shared_memory_capped_at_99_kb():
             for d, t in itertools.product((64, 128, 256), (None, _GENERIC_T)):
-                for (generic, _), decode in itertools.product(
-                    _q4_gs32_zpf16_tiles(d),
+                generic = {
+                    *sdpa_varlen_module._generic_tiles(KV_FORMAT_Q4_GS32_ZPF16, d),
+                    *sdpa_varlen_module._generic_tiles(KV_FORMAT_BF16, d, True),
+                }
+                for tile, decode in itertools.product(
+                    sorted(generic),
                     sdpa_varlen_module._decode_tiles(KV_FORMAT_Q4_GS32_ZPF16, d),
                 ):
                     self._check(
-                        segments, rows=320, cols=3, t=t, d=d, tiles=(generic, decode)
+                        segments, rows=320, cols=3, t=t, d=d, tiles=(tile, decode)
                     )
 
     def test_head_dim_256_fits_99_kb(self):
@@ -1245,9 +1365,11 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
             )
 
     def test_compile_times_the_candidate_tiles(self):
-        # Inside AOTI compile's launch-parameter timing, a prompt step times
-        # both candidate tiles on one prompt segment over the storage's first
-        # _TIMING_KEYS rows (not its declared size), then runs the faster.
+        # Inside AOTI compile's launch-parameter timing, a prompt step times the
+        # candidate tiles of each pass, the BF16 scratch's and q4_gs32_zpf16's, on one
+        # prompt segment over the first _TIMING_KEYS rows of their storage (not
+        # its declared size), then runs the faster. The prompt is the scratch
+        # segment, so its rows are BF16's at the scratch's pick.
         torch.manual_seed(36)
         rows, d = 2 * sdpa_varlen_module._TIMING_KEYS, 128
         packed = [
@@ -1266,13 +1388,17 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
             wraps=sdpa_varlen_module._random_like,
         ) as timing_storage, autotune_launch_params() as stats:
             got = sdpa_varlen(q, *packed, *step, kv_format=KV_FORMAT_Q4_GS32_ZPF16)
-        (pick,) = stats.picks
-        self.assertEqual(set(pick.times_us), {0, 1})
+        scratch, storage = stats.picks
+        self.assertEqual(set(scratch.times_us), {0, 1})
+        self.assertEqual(set(storage.times_us), {0, 1})
+        keys = sdpa_varlen_module._TIMING_KEYS
         self.assertEqual(
             [tuple(c.args[1]) for c in timing_storage.call_args_list],
-            [(sdpa_varlen_module._TIMING_KEYS, 1, 2, 80)] * 2,
+            [(keys, 1, 2, d)] * 2 + [(keys, 1, 2, 80)] * 2,
         )
-        with _pinned_tiles(_q4_gs32_zpf16_tiles(d)[pick.choice]):
+        tiles = sdpa_varlen_module._generic_tiles(KV_FORMAT_BF16, d, True)
+        decode = sdpa_varlen_module._decode_tiles(KV_FORMAT_Q4_GS32_ZPF16, d)[0]
+        with _pinned_tiles((tiles[scratch.choice], decode)):
             want = sdpa_varlen(q, *held, *step)
         self.assertTrue(torch.equal(got, want))
 
@@ -1350,7 +1476,8 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
     def test_compiled_dynamic_step(self):
         # The generic kernel of a step whose length is symbolic, over storage
         # viewed as the lowered step does. sdpa_varlen only reads its inputs,
-        # so Inductor copies neither the storage nor the query.
+        # so Inductor copies neither the storage nor the query; q4_gs32_zpf16 adds
+        # only its BF16 scratch.
         torch.manual_seed(31)
         tiles = _q4_gs32_zpf16_tiles(128)[0]
         k, v = (
@@ -1382,7 +1509,7 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
             buffers.append(re.findall(r"empty_strided_cuda\((\([^)]*\))", codes[0]))
         self.assertTrue(torch.equal(*outs))
         # A copy of the storage or of the query would add buffers.
-        self.assertEqual(*buffers)
+        self.assertEqual(buffers[0], ["(512, 2, 128)"] * 2 + buffers[1])
 
     def test_rejects_storage_not_matching_the_format(self):
         q = torch.zeros(1, 8, 1, 128, device="cuda", dtype=torch.bfloat16)
