@@ -16,9 +16,6 @@ from unittest.mock import patch
 import pytest
 import torch
 from executorch.backends.mlx.builder.program_builder import MLXProgramBuilder
-from executorch.backends.mlx.custom_kernel_ops import (
-    packed_int4_linear_shaders as shaders,
-)
 from executorch.backends.mlx.custom_kernel_ops.packed_int4_linear import (
     packed_8da4w_linear,
 )
@@ -124,9 +121,14 @@ class PrefillMatrixTest(OpTestCase):
                 "MetalKernelNode": 2,
                 "IfNode": 0,
                 "DeviceHasNaxNode": 0,
+                "QuantizedMatmulNode": 0,
             }
         else:
-            self.expected_node_counts = {"MetalKernelNode": 4, "IfNode": 2}
+            self.expected_node_counts = {
+                "MetalKernelNode": 3 if self.rows >= 16 else 4,
+                "IfNode": 2,
+                "QuantizedMatmulNode": int(self.rows >= 16),
+            }
 
     def generate_test_files(self, verbose=False):
         if not self.force_non_nax:
@@ -266,9 +268,25 @@ class PrefillMatrixTest(OpTestCase):
             if use_dtype_tolerances
             else (self.rtol, self.atol)
         )
-        passed, message = compare_outputs(expected, actual, rtol=rtol, atol=atol)
+        public_qmm = self.rows >= 16 and not use_affine
+        if public_qmm:
+            # MLX can distribute each affine scale and bias over a block dot or
+            # dequantize its individual weights. Compare each output channel.
+            y = actual[0].reshape(self.rows, self.channels).float()
+            reference = expected[0].reshape_as(y).float()
+            error = (y - reference).norm(dim=0)
+            tolerance = rtol * reference.norm(dim=0) + math.sqrt(self.rows) * atol
+            passed = bool((error <= tolerance).all())
+            message = (
+                f"Maximum channel error above tolerance: {(error - tolerance).max()}"
+            )
+        else:
+            passed, message = compare_outputs(expected, actual, rtol=rtol, atol=atol)
         if passed:
-            for row, col in ((0, 0), (0, 2), (3, 1), (0, 3)):
+            witnesses = [(0, 2), (3, 1), (0, 3)]
+            if not public_qmm:
+                witnesses.append((0, 0))
+            for row, col in witnesses:
                 if row < self.rows:
                     witness = expected[0].reshape(-1, self.channels)[row, col].item()
                     observed = actual[0].reshape(-1, self.channels)[row, col].item()
@@ -310,7 +328,20 @@ class PrefillMatrixTest(OpTestCase):
         )
         scale = self.weight.scale.double().unsqueeze(-1)
         w = (u + self.weight.offset.double().unsqueeze(-1)) * scale
-        fp16 = (s.double() * (q @ w.half().double().flatten(1).T)).bfloat16()
+        if self.rows >= 16:
+            bias = scale * self.weight.offset.double().unsqueeze(-1)
+            affine = (u * scale + bias.half().double()).flatten(1)
+            fits = (affine.abs().sum(1).max() * (127 / 8)).item() < 65504
+            if not fits:
+                affine = w.flatten(1)
+            dot = (q / 8) @ affine.T
+            stored = dot.half() if fits else dot.float()
+            fp16 = (stored.double() * (8 * s.double())).bfloat16()
+            assert (fp16.reshape_as(eager).float() - eager.float()).norm() <= (
+                0.01 * eager.float().norm()
+            )
+        else:
+            fp16 = (s.double() * (q @ w.half().double().flatten(1).T)).bfloat16()
         if self.rows < 5 or self.force_non_nax:
             return fp16.reshape_as(eager)
         expected = (gain * (q @ w.flatten(1).T)).bfloat16()
@@ -362,7 +393,7 @@ class ExactZeroTest(PrefillMatrixTest):
 
 
 class QmmDispatchTest(PrefillMatrixTest):
-    """Make QMM dispatch observable on a fixture where all paths agree exactly."""
+    """Expose the FP16 dot store on the long-prefill side of the cutoff."""
 
     def __init__(self, rows):
         super().__init__(rows, 64, 1, force_non_nax=True)
@@ -372,14 +403,13 @@ class QmmDispatchTest(PrefillMatrixTest):
     def get_dynamic_shapes(self):
         return ({0: torch.export.Dim("rows", min=1, max=65)},)
 
-    def generate_test_files(self, verbose=False):
-        # Doubling only the QMM output distinguishes the two runtime branches.
-        qmm = shaders.QMM.replace(" * s[row]", " * (2 * s[row])")
-        with patch.object(shaders, "QMM", qmm):
-            return super().generate_test_files(verbose=verbose)
-
     def create_inputs(self):
-        return (torch.ones(self.rows, self.k, dtype=torch.bfloat16),)
+        # The exact dot is 8225. QMM stores 8225 / 8 as 1028 in FP16;
+        # restoring 8 leaves a BF16 tie at 8224. QMV rounds 8225 directly.
+        x = torch.zeros(self.rows, self.k, dtype=torch.bfloat16)
+        x[:, :64] = 127
+        x[:, 64] = 97
+        return (x,)
 
     def create_model(self):
         scale = torch.ones(64, 1, dtype=torch.float16)
@@ -392,7 +422,7 @@ class QmmDispatchTest(PrefillMatrixTest):
     def compute_expected_outputs(self, model, test_inputs):
         return torch.full(
             (self.rows, self.channels),
-            512 if self.rows >= 16 else 256,
+            8192 if self.rows >= 16 else 8256,
             dtype=torch.bfloat16,
         )
 
@@ -508,7 +538,7 @@ class NonfinitePrefillTest(PrefillMatrixTest):
 class DynamicPrefillMatrixTest(PrefillMatrixTest):
     def __init__(self, rows, *, force_non_nax=False):
         super().__init__(rows, force_non_nax=force_non_nax)
-        self.expected_node_counts = {"MetalKernelNode": 6}
+        self.expected_node_counts = {"MetalKernelNode": 6, "QuantizedMatmulNode": 1}
         self.name += "_dynamic"
 
     def get_dynamic_shapes(self):

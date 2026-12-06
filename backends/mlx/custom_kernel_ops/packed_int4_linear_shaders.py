@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Metal kernels for FP16 QMV, FP16 QMM, and INT8 × INT4 affine GEMM."""
+"""Metal kernels for FP16 QMV, activation quantization, and INT8 × INT4 affine GEMM."""
 
 SIGNED_INT4_HEADER = """
 #include <metal_stdlib>
@@ -53,11 +53,11 @@ ACTIVATION_CODES_FP16 = """
     float scale = activation_scale<K>(x, m, tid, thread_index_in_simdgroup,
                                       simdgroup_index_in_threadgroup, scratch);
     bool invalid = as_type<uint>(scale) == 0x7f800000u;
-    if (tid == 0) s[m] = invalid ? as_type<float>(0x7fc00000u) : scale;
+    if (tid == 0) s[m] = invalid ? as_type<float>(0x7fc00000u) : scale * DIVISOR;
     for (uint i = tid; i < K/4; i += 256) {
         size_t j = size_t(m)*(K/4) + i;
         ((device half4*)q)[j] = invalid ? half4(0) :
-            half4(activation_codes(((device const bfloat4*)x)[j], scale));
+            half4(activation_codes(((device const bfloat4*)x)[j], scale) / float(DIVISOR));
     }
 """
 
@@ -158,77 +158,6 @@ INT8_INT4_AFFINE_GEMM = """
 """
 
 
-# Adapted from the GGUF Q4_K prefill tile loop (llama.cpp kernel_mul_mm).
-# Four SIMD groups compute 32 token rows by 64 output channels in 8x8 tiles.
-QMM_HEADER = (
-    SIGNED_INT4_HEADER
-    + """
-#include <metal_simdgroup>
-#include <metal_simdgroup_matrix>
-"""
-)
-
-QMM = """
-    constexpr uint BM = 32, BN = 64, BK = 32;
-    const uint tid = thread_index_in_threadgroup;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint n0 = threadgroup_position_in_grid.x * BN;
-    const uint m0 = threadgroup_position_in_grid.y * BM;
-    const uint rows = min(BM, uint(x_shape[0]) - m0);
-
-    // Each thread loads 16 weights from one channel and 8 codes from one row.
-    const uint wn = tid / 2, wk = (tid % 2) * 16;
-    const uint am = tid / 4, ak = (tid % 4) * 8;
-    const size_t weight_row = size_t(n0 + wn) * (K / 2);
-    const size_t group_row = size_t(n0 + wn) * (K / GS);
-    const size_t act_row = size_t(m0 + min(am, rows - 1)) * K;
-    threadgroup float tile[BM * BN]; // Reused for FP32 output after the K loop.
-    threadgroup half* wt = (threadgroup half*)tile;
-    threadgroup half at[BM * BK];
-    simdgroup_float8x8 accum[8];
-    for (ushort i = 0; i < 8; ++i)
-        accum[i] = make_filled_simdgroup_matrix<float, 8>(0.f);
-
-    for (uint k = 0; k < K; k += BK) {
-        const ushort4 packed = *(device const ushort4*)(codes + weight_row + (k + wk) / 2);
-        const float scale = float(scales[group_row + k / GS]);
-        const float offset = float(offsets[group_row + k / GS]);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        // Stage W transposed and A row-major, each as contiguous 8x8 tiles.
-        for (ushort j = 0; j < 4; ++j) {
-            const half4 weights = packed_int4_weights(packed[j], scale, offset);
-            const uint kw = wk + 4 * j;
-            threadgroup half* dst = wt + 64 * ((kw / 8) * (BN / 8) + wn / 8)
-                                      + 8 * (kw % 8) + wn % 8;
-            for (ushort i = 0; i < 4; ++i) dst[i * 8] = weights[i];
-        }
-        const uint ai = 64 * ((ak / 8) * (BM / 8) + am / 8) + 8 * (am % 8);
-        *(threadgroup half2x4*)(at + ai) = *(device const half2x4*)(x + act_row + k + ak);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (ushort ik = 0; ik < BK / 8; ++ik) {
-            simdgroup_half8x8 a[2], w[4];
-            for (ushort i = 0; i < 2; ++i)
-                simdgroup_load(a[i], at + 64 * (ik * (BM / 8) + 2 * (sg / 2) + i), 8);
-            for (ushort j = 0; j < 4; ++j)
-                simdgroup_load(w[j], wt + 64 * (ik * (BN / 8) + 4 * (sg % 2) + j), 8);
-            for (ushort i = 0; i < 8; ++i)
-                simdgroup_multiply_accumulate(accum[i], a[i / 4], w[i % 4], accum[i]);
-        }
-    }
-
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    threadgroup float* dst = tile + 16 * (sg / 2) * BN + 32 * (sg % 2);
-    for (ushort i = 0; i < 8; ++i)
-        simdgroup_store(accum[i], dst + 8 * (i / 4) * BN + 8 * (i % 4), BN);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = tid; i < rows * BN; i += 128) {
-        const uint row = m0 + i / BN;
-        out[size_t(row) * N + n0 + i % BN] = bfloat(tile[i] * s[row]);
-    }
-"""
-
-
 # A SIMD group streams packed weights across up to four token rows.
 QMV = """
     const uint M = x_shape[0];
@@ -238,7 +167,7 @@ QMV = """
     float acc[NV] = {};
     for (uint k = kl * VPL; k < K; k += KL * VPL) {
         size_t i = size_t(n) * K + k;
-        device const ushort* packed = (device const ushort*)(codes + i / 2);
+        device const ushort* packed = (device const ushort*)((device const uchar*)codes + i / 2);
         size_t gi = size_t(n) * (K / GS) + k / GS;
         float scale = float(scales[gi]), offset = float(offsets[gi]);
         float4 w[VPL/4];

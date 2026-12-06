@@ -10,7 +10,8 @@ Export stores signed K-contiguous INT4 codes and the original FP16 scale and
 offset. Both GPUs run FP16 QMV for short rows, with FP32 accumulation and the
 original per-token scale applied before BF16 output. From 5 rows, NAX GPUs
 use INT8 x INT4 tensor operations with a fitted row gain. From 16 rows, other
-GPUs use tiled FP16 QMM with the same weight and activation math as QMV.
+GPUs use MLX affine quantized matmul on q/8 and restore 8 * token_scale in
+FP32. A projection whose dot can overflow FP16 selects FP32 at export.
 """
 
 import torch
@@ -29,16 +30,24 @@ from executorch.backends.mlx.custom_kernel_ops import (
     packed_int4_linear_shaders as shaders,
 )
 from executorch.backends.mlx.serialization.mlx_graph_schema import (
+    AsTypeNode,
+    BitwiseXorNode,
     ContiguousNode,
     DeviceHasNaxNode,
     IfNode,
     IntOrVid,
     MetalKernelNode,
+    MultiplyNode,
+    QuantizedMatmulNode,
+    RepeatNode,
     ReshapeNode,
     TransposeNode,
 )
 from torch import Tensor
 from torch.fx import Node
+
+
+_QMM_DIVISOR = 8
 
 
 def _validate(x: Tensor, codes: Tensor, scale: Tensor, offset: Tensor) -> None:
@@ -162,6 +171,32 @@ def _validate_weight_range(codes: Tensor, scale: Tensor, offset: Tensor) -> None
             )
 
 
+def _qmm_fits_fp16(codes: Tensor, scale: Tensor, offset: Tensor) -> bool:
+    # MLX stores the dot in half before restoring the per-token scale.
+    # For any INT8 token, abs(dot) <= (127 / 8) * sum(abs(weights)).
+    group_size = 2 * codes.shape[1] // scale.shape[1]
+    fp16 = torch.finfo(torch.float16)
+    # Leave one FP16 ULP of relative headroom for affine weight rounding.
+    limit = fp16.max * (1 - fp16.eps) * _QMM_DIVISOR / 127
+    alpha = scale.float()
+    bias = (scale * offset).float()
+    peak = torch.maximum(bias.abs(), (15 * alpha + bias).abs())
+    candidates = (peak.sum(1) * group_size >= limit).nonzero().flatten()
+    if not candidates.numel():
+        return True
+    # The endpoint bound includes unused INT4 levels. Check the stored codes
+    # only for channels it could not rule out.
+    for rows in candidates.split(64):
+        a = alpha[rows, :, None]
+        b = bias[rows, :, None]
+        packed = codes[rows].reshape(len(rows), scale.shape[1], group_size // 2)
+        lo = ((packed & 15) * a + b).abs()
+        hi = ((packed >> 4) * a + b).abs()
+        if ((lo + hi).sum((1, 2)) >= limit).any():
+            return False
+    return True
+
+
 def _device_has_nax(P: MLXProgramBuilder, *, init=False) -> IntOrVid:
     _, value = P.make_tmp_value_slot()
     emit = P.emit_init if init else P.emit
@@ -196,6 +231,57 @@ def _group_major_coefficients(P, slots, keys):
         )
     )
     return result
+
+
+def _mlx_affine_weights(P, signed, alpha, offset_slot, group_size, fits_fp16):
+    # MLX consumes eight unsigned nibbles per word. Keep the conversion
+    # local to this matmul so decode never materializes another weight copy.
+    _, packed = P.make_tmp_slot()
+    flip = P.make_or_get_constant(
+        "packed_int4.sign_bits", torch.tensor(0x88888888, dtype=torch.uint32)
+    )
+    P.emit(
+        BitwiseXorNode(
+            a=P.slot_to_tid(signed),
+            b=P.slot_to_tid(flip),
+            out=P.slot_to_tid(packed),
+        )
+    )
+
+    if not fits_fp16:
+        # A float scale promotes the public affine matmul and its output.
+        _, wide_scale = P.make_tmp_slot()
+        P.emit(
+            AsTypeNode(
+                x=P.slot_to_tid(alpha),
+                out=P.slot_to_tid(wide_scale),
+                scalar_type=torch_dtype_to_scalar_type(torch.float32),
+            )
+        )
+        alpha = wide_scale
+    _, bias = P.make_tmp_slot()
+    P.emit(
+        MultiplyNode(
+            a=P.slot_to_tid(alpha),
+            b=P.slot_to_tid(offset_slot),
+            out=P.slot_to_tid(bias),
+        )
+    )
+    mlx_group = min(group_size, 128)
+    if group_size > mlx_group:
+        # Adjacent MLX groups share the checkpoint's affine coefficients.
+        _, repeated_scale = P.make_tmp_slot()
+        for source, dest in ((alpha, repeated_scale), (bias, bias)):
+            P.emit(
+                RepeatNode(
+                    x=P.slot_to_tid(source),
+                    repeats=IntOrVid.from_literal(group_size // mlx_group),
+                    axis=-1,
+                    out=P.slot_to_tid(dest),
+                )
+            )
+        alpha = repeated_scale
+    return packed, alpha, bias, mlx_group
 
 
 def _validated_weight_shapes(
@@ -251,7 +337,9 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
     scale_key, scale = P.get_placeholder_target_and_tensor(scale_node)
     offset_key, offset = P.get_placeholder_target_and_tensor(offset_node)
     _validate_weight_range(codes, scale, offset)
-    signed = P.make_or_get_constant(f"{code_key}.signed_int4", codes ^ 0x88)
+    signed = P.make_or_get_constant(
+        f"{code_key}.signed_int4", (codes ^ 0x88).contiguous().view(torch.uint32)
+    )
     if len(code_node.users) == 1:
         P.release_placeholder_tensor(code_node)
 
@@ -299,7 +387,7 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
             {"N": n, "K": k, "G": groups},
         )
 
-    def activation_codes_fp16():
+    def activation_codes_fp16(batch_shape, divisor):
         _, x = P.make_tmp_slot()
         _, token_scale = P.make_tmp_slot()
         _emit_kernel(
@@ -309,16 +397,18 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
             shaders.ACTIVATION_HEADER,
             {"x": slots[0]},
             {
-                "q": (x, torch.float16, [rows, lit(k)]),
-                "s": (token_scale, torch.float32, [rows]),
+                "q": (x, torch.float16, [*batch_shape, lit(k)]),
+                "s": (token_scale, torch.float32, [*batch_shape, lit(1)]),
             },
             [lit(256), rows],
             256,
-            {"K": k},
+            {"K": k, "DIVISOR": divisor},
         )
         return x, token_scale
 
-    def qmv(x, token_scale):
+    def qmv():
+        x, token_scale = activation_codes_fp16([rows], 1)
+
         def launch(tile_rows, lanes, values, threads):
             _emit_kernel(
                 P,
@@ -352,39 +442,55 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
             lambda: launch(1, 32, 16 if k >= 16384 else 8, 128),
         )
 
-    def qmm(x, token_scale):
-        _emit_kernel(
+    def qmm():
+        x, restore = activation_codes_fp16(leading, _QMM_DIVISOR)
+        packed, alpha, bias, mlx_group = _mlx_affine_weights(
             P,
-            "qmm",
-            shaders.QMM,
-            shaders.QMM_HEADER,
-            {
-                "x": x,
-                "codes": signed,
-                "scales": slots[2],
-                "offsets": slots[3],
-                "s": token_scale,
-            },
-            {"out": (out, torch.bfloat16, [*leading, lit(n)])},
-            [lit(128 * (n // 64)), emit_ceil_div(P, rows, 32)],
-            128,
-            {"K": k, "N": n, "GS": group_size},
+            signed,
+            slots[2],
+            slots[3],
+            group_size,
+            _qmm_fits_fp16(codes, scale, offset),
+        )
+        P.emit(
+            QuantizedMatmulNode(
+                x=P.slot_to_tid(x),
+                w=P.slot_to_tid(packed),
+                scales=P.slot_to_tid(alpha),
+                biases=P.slot_to_tid(bias),
+                out=P.slot_to_tid(out),
+                transpose=True,
+                group_size=mlx_group,
+                bits=4,
+                mode="affine",
+            )
+        )
+        P.emit(
+            MultiplyNode(
+                a=P.slot_to_tid(out), b=P.slot_to_tid(restore), out=P.slot_to_tid(out)
+            )
+        )
+        P.emit(
+            AsTypeNode(
+                x=P.slot_to_tid(out),
+                out=P.slot_to_tid(out),
+                scalar_type=torch_dtype_to_scalar_type(torch.bfloat16),
+            )
         )
 
     def nonempty():
         # Below five rows both devices use the same vector kernel.
         nax_rows = emit_floordiv(P, rows, lit(5))
         if not nax_rows.is_vid and nax_rows.literal == 0:
-            qmv(*activation_codes_fp16())
+            qmv()
             return
 
         def fp16():
-            q, s = activation_codes_fp16()
             emit_if_else(
                 P,
                 emit_floordiv(P, rows, lit(16)),
-                lambda: qmm(q, s),
-                lambda: qmv(q, s),
+                qmm,
+                qmv,
             )
 
         use_int8 = emit_product(P, [nax_rows, _device_has_nax(P)])
