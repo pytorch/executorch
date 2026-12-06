@@ -418,6 +418,7 @@ def define_common_targets(is_fbcode = False):
             "//executorch/...",
         ],
         deps = [
+            ":triton_test_utils",
             "//caffe2:torch",
             "//executorch/backends/cuda:triton_kernels",
             "//executorch/examples/models/muse-glimmer/model:dflash_model",
@@ -426,6 +427,25 @@ def define_common_targets(is_fbcode = False):
         remote_execution = re_test_utils.remote_execution(
             platform = "gpu-remote-execution",
             subplatform = "A100-exclusive",
+        ),
+    )
+
+    python_unittest_remote_gpu(
+        name = "test_q4_gs32_zpf16_kv",
+        srcs = [
+            "test_q4_gs32_zpf16_kv.py",
+        ],
+        visibility = [
+            "//executorch/...",
+        ],
+        deps = [
+            "//caffe2:torch",
+            "//executorch/backends/cuda:triton_kernels",
+        ],
+        keep_gpu_sections = True,
+        remote_execution = re_test_utils.remote_execution(
+            platform = "gpu-remote-execution",
+            subplatform = "A100",
         ),
     )
 
@@ -757,6 +777,7 @@ def define_common_targets(is_fbcode = False):
             "//executorch/backends/cuda:cuda_backend",
             "//executorch/backends/cuda:cuda_partitioner",
             "//executorch/backends/cuda:cuda_passes",
+            "//executorch/backends/cuda:triton_kernels",
             "//executorch/exir:lib",
             "//executorch/exir/backend:compile_spec_schema",
             "//executorch/exir/dialects:lib",
@@ -779,6 +800,7 @@ def define_common_targets(is_fbcode = False):
             "//executorch/...",
         ],
         deps = [
+            ":offgraph_kv_test_utils",
             "//caffe2:torch",
             "//executorch/backends/cuda:cuda_backend",
             "//executorch/backends/cuda:cuda_partitioner",
@@ -794,6 +816,47 @@ def define_common_targets(is_fbcode = False):
         remote_execution = re_test_utils.remote_execution(
             platform = "gpu-remote-execution",
             subplatform = "A100-exclusive",
+        ),
+    )
+
+    runtime.python_library(
+        name = "offgraph_kv_test_utils",
+        srcs = [
+            "offgraph_kv_test_utils.py",
+        ],
+        visibility = [
+            "//executorch/...",
+        ],
+        deps = [
+            "//caffe2:torch",
+        ],
+    )
+
+    python_unittest_remote_gpu(
+        name = "test_offgraph_kv_q4_gs32_zpf16",
+        srcs = [
+            "test_offgraph_kv_q4_gs32_zpf16.py",
+        ],
+        visibility = [
+            "//executorch/...",
+        ],
+        deps = [
+            ":offgraph_kv_test_utils",
+            "//caffe2:torch",
+            "//executorch/backends/cuda:cuda_backend",
+            "//executorch/backends/cuda:cuda_partitioner",
+            "//executorch/backends/cuda:cuda_passes",
+            "//executorch/backends/cuda:triton_kernels",
+            "//executorch/exir:lib",
+            "//executorch/exir/backend:compile_spec_schema",
+            # The oracle is the neutral op itself, not a reference rebuilt here.
+            "//executorch/extension/llm/cache:cache",
+            "//executorch/extension/llm/export:model_metadata",
+        ],
+        keep_gpu_sections = True,
+        remote_execution = re_test_utils.remote_execution(
+            platform = "gpu-remote-execution",
+            subplatform = "A100",
         ),
     )
 
