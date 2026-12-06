@@ -25,7 +25,7 @@ ACTIVATION_DTYPES: dict[str, torch.dtype] = {
 def has_torchao_8da4w_weights(model: nn.Module) -> bool:
     if not isinstance(model, nn.Module):
         return False
-    from executorch.examples.models.muse_glimmer._quantize_ptq import (
+    from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import (
         Int4WeightInt8ActTensor,
     )
 
@@ -46,6 +46,23 @@ def validate_torchao_export(
         raise NotImplementedError(
             f"TorchAO 8da4w PTE export for {backend} is not implemented"
         )
+
+
+def transform_torchao_model_for_mlx(model) -> None:
+    from executorch.backends.mlx.custom_kernel_ops.packed_int4_linear import (
+        packed_8da4w_linear,
+    )
+    from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (
+        replace_8da4w_weights,
+    )
+
+    def mlx_linear(x, codes, scale, offset):
+        # The eager decoder also accepts FP32 and rounds it to BF16 before A8.
+        if x.dtype == torch.float32:
+            x = x.bfloat16()
+        return packed_8da4w_linear(x, codes, scale, offset)
+
+    replace_8da4w_weights(model, packed_linear=mlx_linear, quantize_activations=False)
 
 
 def activation_dtype_for_cli(parser, args, *, torchao_flag=None):

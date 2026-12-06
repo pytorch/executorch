@@ -309,7 +309,7 @@ installed by the `Test Native Engines` workflow, including
 
 Native GGML builds the GGML subtree of the llama.cpp submodule at
 `backends/native/third-party/llama.cpp`, pinned to
-`b1b770d90d94cad9e9ea5b993bdbc383a522fb28`. This matches the Buck dependency
+`171527522610996f5f0acf12334e185156ca8f44`. This matches the Buck dependency
 used to validate this CMake integration. The build requires `GGML_CPU=ON`
 and `GGML_BACKEND_DL=OFF`, which are the defaults.
 

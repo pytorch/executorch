@@ -308,6 +308,7 @@ if(EXECUTORCH_BUILD_VGF)
       backends/arm/runtime/VGFSharedDevice.cpp
       backends/arm/runtime/VGFZeroCopy.cpp
       backends/arm/runtime/VGFNeuralStatistics.cpp
+      backends/arm/runtime/VGFValidation.cpp
   )
   if(NOT EXECUTORCH_BUILD_VULKAN)
     list(APPEND _vgf_backend_sources backends/vulkan/third-party/volk/volk.c)
@@ -401,6 +402,49 @@ if(EXECUTORCH_BUILD_VGF)
   executorch_target_link_options_shared_lib(vgf_backend)
 
   if(EXECUTORCH_BUILD_TESTS)
+    add_executable(
+      vgf_validation_test
+      ${EXECUTORCH_ROOT}/backends/arm/test/vgf_validation_test.cpp
+      ${EXECUTORCH_ROOT}/backends/arm/runtime/VGFValidation.cpp
+    )
+    target_include_directories(
+      vgf_validation_test PRIVATE ${_common_include_directories}
+    )
+    target_link_libraries(vgf_validation_test PRIVATE executorch_core vgf)
+    if(TARGET GTest::gtest_main)
+      target_link_libraries(vgf_validation_test PRIVATE GTest::gtest_main)
+    else()
+      target_link_libraries(vgf_validation_test PRIVATE gtest gtest_main)
+    endif()
+    add_test(NAME vgf_validation_test COMMAND vgf_validation_test)
+
+    add_executable(
+      vgf_process_validation_test
+      ${EXECUTORCH_ROOT}/backends/arm/test/vgf_process_validation_test.cpp
+    )
+    target_include_directories(
+      vgf_process_validation_test
+      PRIVATE ${_common_include_directories} ${VULKAN_HEADERS_PATH}
+              ${VOLK_HEADERS_PATH}
+    )
+    target_compile_options(
+      vgf_process_validation_test PRIVATE -DUSE_VULKAN_WRAPPER
+                                          -DUSE_VULKAN_VOLK
+    )
+    target_link_libraries(vgf_process_validation_test PRIVATE vgf_backend vgf)
+    if(TARGET GTest::gtest_main)
+      target_link_libraries(
+        vgf_process_validation_test PRIVATE GTest::gtest_main
+      )
+    else()
+      target_link_libraries(
+        vgf_process_validation_test PRIVATE gtest gtest_main
+      )
+    endif()
+    add_test(NAME vgf_process_validation_test
+             COMMAND vgf_process_validation_test
+    )
+
     add_executable(
       vgf_neural_statistics_test
       ${EXECUTORCH_ROOT}/backends/arm/test/vgf_neural_statistics_test.cpp
