@@ -1205,6 +1205,18 @@ TEST(DynamicShape, QuantizedLinearShmemReusedGraph) {
   }
 }
 
+// I4b: one loaded graph across every 4-bit linear route band: the multi-token
+// subgroup GEMV (M <= 8), short-M split-K (M <= 64), split-K (M <= 256), the
+// tiled GEMM, and decode.
+TEST(DynamicShape, QuantizedLinearRouteBandsReusedGraph) {
+  Module m(g_dir + "/dyn_linear_routes.pte");
+  ASSERT_EQ(m.load_forward(), Error::Ok) << "load dyn_linear_routes.pte";
+  for (int m_rows :
+       {300, 256, 200, 65, 64, 25, 24, 20, 9, 8, 7, 2, 1, 300, 1, 20}) {
+    run_linear(m, m_rows, "dyn_linear_routes", 512, 1024);
+  }
+}
+
 // I5: K=72 disables Steel; N=128 keeps the tiled fallback for M>1.
 TEST(DynamicShape, QuantizedLinearTiled) {
   for (int m_rows : {128, 32, 1}) {
