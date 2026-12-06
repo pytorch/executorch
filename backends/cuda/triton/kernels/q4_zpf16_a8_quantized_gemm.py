@@ -12,13 +12,37 @@ zero point (``offset``, in units of the scale, not necessarily an integer), and
 tensors are qdata uint8 [N, K/2] (element 2m in the low nibble of byte m) and
 scale and offset fp16 [N, K/group_size]. K is a multiple of 256, and every op
 infers the group size from the shapes, K // scale.shape[1].
+
+Linear weights are stored in one kernel layout, which ``pack_q4_zpf16_linear``
+builds from that canonical one: within each 256-element block of K, whatever
+the group size, byte j holds code j in its low nibble and code j + 128 in its
+high nibble, so the nibbles of a run of bytes multiply two contiguous runs of
+activations, and a smaller group lies within one nibble half of its block.
+Every q4_zpf16_a8 linear kernel reads this layout; the embedding table keeps
+the canonical one.
 """
 
 import torch
 
 Q4_ZPF16_GROUP_SIZES = (32, 64, 128, 256)
-# K is a multiple of this block.
+# K is a multiple of this block, which pack_q4_zpf16_linear interleaves and the
+# linear kernels step and split K by.
 Q4_ZPF16_K_BLOCK = 256
+
+
+def pack_q4_zpf16_linear(qdata: torch.Tensor) -> torch.Tensor:
+    """Canonical q4_zpf16 codes (uint8 [N, K/2], element 2j in the low nibble of
+    byte j) -> the linear kernel layout: within each 256-element block, byte j
+    holds code j (low nibble) and code j + 128 (high nibble). The layout does
+    not depend on the group size."""
+    if qdata.dtype != torch.uint8 or qdata.dim() != 2:
+        raise ValueError("q4_zpf16 qdata must be a 2-D uint8 tensor")
+    n, half_k = qdata.shape
+    half = Q4_ZPF16_K_BLOCK // 2
+    if half_k % half:
+        raise ValueError(f"K = {half_k * 2} is not a multiple of {Q4_ZPF16_K_BLOCK}")
+    codes = torch.stack((qdata & 15, qdata >> 4), -1).reshape(n, -1, Q4_ZPF16_K_BLOCK)
+    return (codes[..., :half] | (codes[..., half:] << 4)).reshape(n, half_k)
 
 
 def q4_zpf16_group_size(k, groups):
