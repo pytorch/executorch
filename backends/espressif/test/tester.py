@@ -167,7 +167,14 @@ class EspTester(Tester):
         return self
 
     def test_implementation(
-        self, repo: Path, *, atol=0, rtol=0, num_inferences=1, select_ops=True
+        self,
+        repo: Path,
+        *,
+        atol=0,
+        rtol=0,
+        num_inferences=1,
+        select_ops=True,
+        partition_table: str | None = None,
     ):
         build_path = os.environ.get("ESPRESSIF_BUILD_DIR")
         if not build_path:
@@ -175,9 +182,10 @@ class EspTester(Tester):
 
         build_dir = Path(build_path).resolve()
         worker = os.environ.get("PYTEST_XDIST_WORKER", "main")
+        partition_config = f"-{Path(partition_table).stem}" if partition_table else ""
         firmware_dir = (
             build_dir
-            / f"operator-library-{worker}-{self.target.value}-{self.kernel_mode.value}"
+            / f"operator-library-{worker}{partition_config}-{self.target.value}-{self.kernel_mode.value}"
         )
         (firmware_dir / "emulator.log").unlink(missing_ok=True)
 
@@ -200,10 +208,13 @@ class EspTester(Tester):
 
         firmware_dir.mkdir(parents=True, exist_ok=True)
         defaults = firmware_dir / "kernel.defaults"
-        defaults.write_text(
+        config = (
             f"CONFIG_NN_OPTIMIZED={'y' if self.kernel_mode == EspKernelMode.OPTIMIZED else 'n'}\n"
             f"CONFIG_NN_ANSI_C={'y' if self.kernel_mode == EspKernelMode.ANSI else 'n'}\n"
         )
+        if partition_table is not None:
+            config += f'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="{partition_table}"\n'
+        defaults.write_text(config)
         model_path = firmware_dir / "test.bpte"
         model_path.write_bytes(serialize_from_bundled_program_to_flatbuffer(bundle))
         program_path = firmware_dir / "test.pte"
