@@ -190,8 +190,9 @@ class Replace8da4wWeightsTest(unittest.TestCase):
         )
 
     def test_backend_hooks(self):
-        """pack_codes rewrites linear codes once; the embedding gets its own
-        hook with the canonical buffers."""
+        """pack_codes rewrites linear codes once; the embedding and the fused
+        gate/up MLP get their own hooks with the canonical buffers and the
+        unquantized MLP input."""
         from executorch.examples.models.muse_glimmer.model.model import (
             MuseGlimmerConfig,
             MuseGlimmerMLP,
@@ -220,6 +221,10 @@ class Replace8da4wWeightsTest(unittest.TestCase):
             calls.append(("linear", x, codes))
             return x.new_zeros(*x.shape[:-1], codes.shape[0])
 
+        def packed_gated_linear(x, codes, scale, offset):
+            calls.append(("gated", x, codes, scale, offset))
+            return x.new_zeros(*x.shape[:-1], codes.shape[0] // 2)
+
         def packed_embedding(ids, codes, scale, offset):
             calls.append(("embedding", ids, codes, scale, offset))
             return torch.zeros(*ids.shape, K, dtype=torch.bfloat16)
@@ -230,16 +235,19 @@ class Replace8da4wWeightsTest(unittest.TestCase):
             quantize_activations=False,
             pack_codes=pack_codes,
             packed_embedding=packed_embedding,
+            packed_gated_linear=packed_gated_linear,
         )
         self.assertEqual(len(packed), 2)
         x = _activations()
         model["mlp"](x)
         ids = torch.tensor([[1, 7]])
         model["embed"](ids)
-        gate_up, down, embed = calls
-        self.assertEqual(gate_up[0], "linear")
-        self.assertTrue(torch.equal(gate_up[1], model["mlp"].norm(x)))
-        self.assertTrue(torch.equal(gate_up[2], weights["gate_up_proj"].codes ^ 0xFF))
+        gated, down, embed = calls
+        self.assertEqual(gated[0], "gated")
+        self.assertTrue(torch.equal(gated[1], model["mlp"].norm(x)))
+        self.assertTrue(torch.equal(gated[2], weights["gate_up_proj"].codes ^ 0xFF))
+        self.assertTrue(torch.equal(gated[3], weights["gate_up_proj"].scale))
+        self.assertTrue(torch.equal(gated[4], weights["gate_up_proj"].offset))
         self.assertEqual(down[0], "linear")
         self.assertTrue(torch.equal(down[2], weights["down_proj"].codes ^ 0xFF))
         self.assertEqual(embed[0], "embedding")
@@ -298,6 +306,29 @@ class Replace8da4wWeightsTest(unittest.TestCase):
     def test_hook_misuse_raises(self):
         with self.assertRaisesRegex(ValueError, "pack_codes requires packed_linear"):
             replace_8da4w_weights(_model(_weight()), pack_codes=lambda c: c)
+        with self.assertRaisesRegex(ValueError, "quantize_activations=False"):
+            replace_8da4w_weights(
+                _model(_weight()),
+                packed_linear=lambda *a: a[0],
+                packed_gated_linear=lambda *a: a[0],
+            )
+
+    def test_packed_gated_linear_needs_a_fused_mlp(self):
+        from executorch.examples.models.muse_glimmer.model.model import (
+            MuseGlimmerConfig,
+            MuseGlimmerMLP,
+        )
+
+        mlp = MuseGlimmerMLP(MuseGlimmerConfig(dim=K, fuse_gate_up=False))
+        for name in ("gate_proj", "up_proj", "down_proj"):
+            getattr(mlp, name).weight = nn.Parameter(_weight(), requires_grad=False)
+        with self.assertRaisesRegex(ValueError, "packed_gated_linear needs a fused"):
+            replace_8da4w_weights(
+                nn.ModuleDict({"mlp": mlp}),
+                packed_linear=lambda *a: a[0],
+                quantize_activations=False,
+                packed_gated_linear=lambda *a: a[0],
+            )
 
     def test_quantize_activations_requires_packed_linear(self):
         with self.assertRaisesRegex(ValueError, "requires packed_linear"):
