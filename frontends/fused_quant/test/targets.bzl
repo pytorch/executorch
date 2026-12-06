@@ -39,6 +39,7 @@ def define_common_targets():
         deps = [
             "fbsource//third-party/pypi/parameterized:parameterized",
             "//caffe2:torch",
+            "//executorch/backends/test:program_builder",
             "//executorch/backends/transforms:permute_pass_utils",
             "//executorch/backends/transforms/fused_quant:graph_utils",
             "//executorch/exir/dialects/fused_quant:ops",

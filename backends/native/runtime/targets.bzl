@@ -134,6 +134,36 @@ def define_common_targets():
         ],
     )
 
+    # The names a package's optional annotations.json gives, resolved per
+    # method. No engine dependency, so orchestration code can use it.
+    runtime.cxx_library(
+        name = "annotations",
+        srcs = ["Annotations.cpp"],
+        exported_headers = ["Annotations.h"],
+        exported_deps = [
+            ":method",
+            "//executorch/backends/native/runtime/deserialize:package",
+        ],
+        deps = [
+            "//executorch/backends/native/runtime/deserialize:deserialize_error",
+            "//executorch/backends/native/runtime/deserialize:json",
+            "//executorch/backends/native/runtime/deserialize:limits",
+        ],
+        visibility = ["PUBLIC"],
+    )
+
+    runtime.cxx_test(
+        name = "annotations_test",
+        srcs = ["test/AnnotationsTest.cpp"],
+        deps = [
+            ":annotations",
+            "//executorch/backends/native/runtime/deserialize:deserialize_error",
+            "//executorch/backends/native/runtime/deserialize:limits",
+            "//executorch/backends/native/runtime/deserialize:owned_bytes",
+            "//executorch/backends/native/runtime/deserialize:package_test_data",
+        ],
+    )
+
     # A named method: one top-level Graph plus its stateful signature bindings
     # (data bindings + output specs). Sits at the Program level (peer to the reader),
     # above the graph/ package.

@@ -17,6 +17,7 @@ import torch
 
 from executorch.exir._serialize._ptn import (
     ALIASES_ENTRY,
+    ANNOTATIONS_ENTRY,
     PTG_ENTRY,
     read_ptn,
     SAFETENSORS_ENTRY,
@@ -169,6 +170,40 @@ class WritePtnTest(unittest.TestCase):
 
         with open(self.path, "rb") as artifact:
             self.assertEqual(artifact.read(), before)
+
+    def test_annotations_are_the_last_member(self):
+        annotations = {
+            "llm": {"version": "0.1", "methods": {"forward": {"blk.0.inp": "add"}}}
+        }
+
+        write_ptn(self.path, _PTG, {"a": torch.ones(2)}, annotations=annotations)
+
+        with zipfile.ZipFile(self.path) as pkg:
+            last = pkg.infolist()[-1]
+            self.assertEqual(last.filename, ANNOTATIONS_ENTRY)
+            self.assertEqual(last.compress_type, zipfile.ZIP_STORED)
+            self.assertEqual(json.loads(pkg.read(last)), annotations)
+
+    def test_malformed_annotations_fail_before_replacing_existing_package(self):
+        write_ptn(self.path, _PTG, {"a": torch.ones(2)})
+        with open(self.path, "rb") as artifact:
+            before = artifact.read()
+        malformed = [{"llm": {"version": "1", "methods": {}}}, [], False, 0, ""]
+
+        for annotations in malformed:
+            with self.subTest(annotations=annotations):
+                with self.assertRaises((TypeError, ValueError)):
+                    write_ptn(
+                        self.path, _PTG, {"a": torch.ones(2)}, annotations=annotations
+                    )
+
+        with open(self.path, "rb") as artifact:
+            self.assertEqual(artifact.read(), before)
+
+    def test_empty_annotations_write_no_member(self):
+        write_ptn(self.path, _PTG, {"a": torch.ones(2)}, annotations={})
+
+        self.assertNotIn(ANNOTATIONS_ENTRY, _entries(self.path))
 
     def test_tied_weight_sharing_storage_round_trips(self):
         # The same tensor under two keys dedups to one owner.
