@@ -76,7 +76,6 @@ class SharedMetadataTest(OpTestCase):
                     )
 
             def forward(self, x):
-                # A checkpoint buffer occupies the preferred signed-code name.
                 return (
                     packed_8da4w_linear(
                         x, self.codes, self.codes_signed_int4, self.b_c
@@ -90,8 +89,10 @@ class SharedMetadataTest(OpTestCase):
     def generate_test_files(self, verbose=False):
         files = super().generate_test_files(verbose=verbose)
         slots = inspect_pte_file(files[0])["graph"]["named_slots"]
-        names = {slot["name"].rsplit("/", 1)[-1] for slot in slots}
-        assert {"codes_signed_int4", "codes_signed_int4_"} <= names
+        names = [slot["name"].rsplit("/", 1)[-1] for slot in slots]
+        assert "codes_signed_int4" in names
+        assert names.count("codes.signed_int4") == 1
+        assert names.count("shared.int4_group_major") == 1
         return files
 
     def create_inputs(self):

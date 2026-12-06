@@ -174,7 +174,7 @@ def _group_major_coefficients(P, slots, keys):
     result = []
     with P.new_chain() as prepare:
         for slot, source in zip(slots, keys):
-            name = P.derived_constant_name(source, "int4_group_major")
+            name = f"{source}.int4_group_major"
             first_use = name not in P.extra_constants
             dst = P.make_or_get_constant(name, torch.tensor(0, dtype=torch.float16))
             if first_use:
@@ -251,8 +251,7 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
     scale_key, scale = P.get_placeholder_target_and_tensor(scale_node)
     offset_key, offset = P.get_placeholder_target_and_tensor(offset_node)
     _validate_weight_range(codes, scale, offset)
-    name = P.derived_constant_name(code_key, "signed_int4")
-    signed = P.make_or_get_constant(name, codes ^ 0x88)
+    signed = P.make_or_get_constant(f"{code_key}.signed_int4", codes ^ 0x88)
     if len(code_node.users) == 1:
         P.release_placeholder_tensor(code_node)
 
