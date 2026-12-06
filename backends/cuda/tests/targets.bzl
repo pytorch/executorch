@@ -590,6 +590,29 @@ def define_common_targets(is_fbcode = False):
     )
 
     python_unittest_remote_gpu(
+        name = "test_q4_zpf16_embedding",
+        srcs = [
+            "test_q4_zpf16_embedding.py",
+        ],
+        visibility = [
+            "//executorch/...",
+        ],
+        deps = [
+            ":q4_zpf16_test_utils",
+            "//caffe2:torch",
+            "//executorch/backends/cuda:triton_kernels",
+            "//executorch/extension/llm/export:int4",
+            "fbsource//third-party/pypi/pytest:pytest",
+        ],
+        keep_gpu_sections = True,
+        remote_execution = re_test_utils.remote_execution(
+            platform = "gpu-remote-execution",
+            subplatform = "A100",
+        ),
+        test_rule = python_pytest,
+    )
+
+    python_unittest_remote_gpu(
         name = "test_offgraph_kv",
         srcs = [
             "test_offgraph_kv.py",
