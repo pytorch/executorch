@@ -96,6 +96,11 @@ bool custom_sdpa_shapes_compatible(
       query[2] % key[2] == 0;
 }
 
+// Query rows from which ggml's CPU flash attention runs its tiled kernel
+// (GGML_FA_TILE_Q), which takes only floating K/V. Below it the kernel reads
+// packed blocks faster than converting them.
+constexpr int64_t kCpuTiledAttentionRows = 64;
+
 ggml_tensor* GraphBuilder::attend(
     ggml_tensor* q,
     ggml_tensor* k,
@@ -665,7 +670,7 @@ void GraphBuilder::lower_update_and_attend(const Node& node) {
         "ggml: update_and_attend layer_id " + std::to_string(layer) +
         " is outside the cache's " + std::to_string(num_layers) + " layers");
   }
-  const auto [k_cache, v_cache, window, ring] =
+  const auto [k_cache, v_cache, window, ring, emulate] =
       offgraph_cache_->layers[static_cast<size_t>(layer)];
   if (query.sizes.size() != 4 || key.sizes.size() != 4 ||
       val.sizes.size() != 4 || query.sizes[0] != 1 || key.sizes[0] != 1 ||
@@ -723,10 +728,22 @@ void GraphBuilder::lower_update_and_attend(const Node& node) {
   const auto write = [&](ggml_tensor* cache, ggml_tensor* step) {
     // set_rows converts F32 to either cache type, but not F16 to F32 on
     // every backend.
-    ggml_tensor* source =
-        cache->type == GGML_TYPE_F16 && step->type == GGML_TYPE_F16
-        ? skip_f16_cast(step)
-        : as_f32(step);
+    ggml_tensor* source = nullptr;
+    if (emulate != GGML_TYPE_COUNT) {
+      // Emulated quantized storage: round each row through the block type,
+      // then store the dequantized F32 values in the floating cache. Casts,
+      // unlike copies into new tensors, leave the scratch to the allocator,
+      // which reuses it across layers.
+      source = as_f32(step);
+      if (!ggml_is_contiguous(source)) {
+        source = ggml_cont(ctx, source);
+      }
+      source = ggml_cast(ctx, ggml_cast(ctx, source, emulate), GGML_TYPE_F32);
+    } else if (cache->type == GGML_TYPE_F16 && step->type == GGML_TYPE_F16) {
+      source = skip_f16_cast(step);
+    } else {
+      source = as_f32(step);
+    }
     ggml_tensor* written = ggml_set_rows(ctx, cache, source, rows);
     ggml_build_forward_expand(instance_.graph, written);
     // Viewing the write orders the read after it.
@@ -742,6 +759,17 @@ void GraphBuilder::lower_update_and_attend(const Node& node) {
   };
   ggml_tensor* k = write(k_cache, key.tensor);
   ggml_tensor* v = write(v_cache, val.tensor);
+  // Packed rows are quantized once as set_rows writes them. Flash attention
+  // reads the blocks directly where that is fastest: on a GPU, which converts
+  // them to F16 itself unless a kernel for the type is compiled in, and on the
+  // CPU below its tiled kernel's rows. Otherwise, and for attention that
+  // cannot take blocks, they are converted to F32 first.
+  if (ggml_is_quantized(k_cache->type) &&
+      !(flash_attention_ && !f32_attention_kv_ &&
+        (gpu_ || tokens < kCpuTiledAttentionRows))) {
+    k = ggml_cast(ctx, k, GGML_TYPE_F32);
+    v = ggml_cast(ctx, v, GGML_TYPE_F32);
+  }
 
   ggml_tensor* q = query.tensor;
   if (k_cache->type == GGML_TYPE_F16) {
