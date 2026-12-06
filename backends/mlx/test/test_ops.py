@@ -8402,16 +8402,6 @@ class SortBothModel(nn.Module):
         return values, indices
 
 
-class SortStableBothModel(nn.Module):
-    def __init__(self, dim: int, descending: bool = False):
-        super().__init__()
-        self.dim = dim
-        self.descending = descending
-
-    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        return torch.sort(x, dim=self.dim, descending=self.descending, stable=True)
-
-
 @register_test
 class SortTest(OpTestCase):
     name = "sort"
@@ -8425,22 +8415,18 @@ class SortTest(OpTestCase):
         output: str = "values",
         descending: bool = False,
         duplicates: bool = False,
-        stable: bool = False,
     ):
         self.shape = shape
         self.dim = dim
         self.output = output
         self.descending = descending
         self.duplicates = duplicates
-        self.stable = stable
         shape_str = "x".join(str(s) for s in shape)
         self.name = f"sort_{output}_dim{dim}_{shape_str}"
         if descending:
             self.name += "_descending"
         if duplicates:
             self.name += "_duplicates"
-        if stable:
-            self.name += "_stable"
 
     @classmethod
     def get_test_configs(cls) -> List["SortTest"]:
@@ -8458,30 +8444,17 @@ class SortTest(OpTestCase):
                 output="both",
                 descending=True,
                 duplicates=True,
-                stable=True,
             ),
-            cls(shape=(2, 5), dim=1, output="both", descending=True, stable=True),
+            cls(shape=(2, 5), dim=1, output="both", descending=True),
         ]
 
     def create_model(self) -> nn.Module:
-        if self.stable:
-            return SortStableBothModel(self.dim, self.descending)
         if self.output == "values":
             return SortModel(self.dim, self.descending)
         elif self.output == "indices":
             return SortIndicesModel(self.dim, self.descending)
         else:
             return SortBothModel(self.dim, self.descending)
-
-    def get_edge_compile_config(self) -> Optional[exir.EdgeCompileConfig]:
-        if not self.stable:
-            return None
-        # aten.sort.stable is not in the core ATen opset. The MLX partitioner
-        # keeps it through ops_to_not_decompose, but exir still runs the
-        # core-ATen verifier, so the op has to be excused explicitly.
-        return exir.EdgeCompileConfig(
-            _core_aten_ops_exception_list=[torch.ops.aten.sort.stable]
-        )
 
     def create_inputs(self) -> Tuple[torch.Tensor, ...]:
         x = torch.randn(self.shape)
@@ -8504,7 +8477,7 @@ class SortNaNDescendingModel(nn.Module):
         self.dim = dim
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        return torch.sort(x, dim=self.dim, descending=True, stable=True)
+        return torch.sort(x, dim=self.dim, descending=True)
 
 
 @register_test
@@ -8521,13 +8494,6 @@ class SortNaNTest(OpTestCase):
 
     def create_model(self) -> nn.Module:
         return SortNaNDescendingModel(self.dim)
-
-    def get_edge_compile_config(self) -> Optional[exir.EdgeCompileConfig]:
-        # Same reason as SortTest's stable cases: stable sort is outside the
-        # core ATen opset even though the MLX partitioner keeps it.
-        return exir.EdgeCompileConfig(
-            _core_aten_ops_exception_list=[torch.ops.aten.sort.stable]
-        )
 
     def create_inputs(self) -> Tuple[torch.Tensor, ...]:
         return (

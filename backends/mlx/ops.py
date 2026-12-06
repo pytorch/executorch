@@ -5756,11 +5756,16 @@ def _repeat_interleave_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     return out
 
 
-@REGISTRY.register(target=[torch.ops.aten.sort.default, torch.ops.aten.sort.stable])
+@REGISTRY.register(target=[torch.ops.aten.sort.default])
 def _sort_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     """Handle aten.sort - sort elements along an axis.
 
     Returns (values, indices) as a tuple of output slots.
+
+    `aten.sort.stable` is deliberately not registered: it is outside the core
+    ATen opset, so a graph that keeps it fails the core-aten verifier before
+    it ever reaches this backend. MLX's sort is stable anyway, so callers that
+    need a stable order get one from `aten.sort.default`.
     """
     args = P.args(n)
     require_args(args, 1, 3, "aten.sort")

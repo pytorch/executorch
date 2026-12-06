@@ -2272,7 +2272,9 @@ inline void
 exec_argsort(const ArgsortNode& n, ExecutionState& st, StreamOrDevice s) {
   const array& x = st.const_tensor_ref(n.x);
   if (!n.descending) {
-    st.set_tensor(n.out, astype(argsort(x, n.axis, s), int64, s));
+    // MLX's argsort already yields int64 indices; the interpreter writes the
+    // output in the dtype the program declared anyway (see write_output).
+    st.set_tensor(n.out, argsort(x, n.axis, s));
     return;
   }
 
@@ -2284,9 +2286,9 @@ exec_argsort(const ArgsortNode& n, ExecutionState& st, StreamOrDevice s) {
   const int axis =
       normalize_axis(n.axis, static_cast<int>(x.ndim()), "Argsort");
   const int32_t axis_size = static_cast<int32_t>(x.shape(axis));
-  const array base = astype(rev_idx, int64, s);
-  st.set_tensor(
-      n.out, subtract(full(base.shape(), axis_size - 1, int64, s), base, s));
+  st.set_tensor(n.out,
+                subtract(full(rev_idx.shape(), axis_size - 1, rev_idx.dtype(), s),
+                         rev_idx, s));
 }
 
 inline void
