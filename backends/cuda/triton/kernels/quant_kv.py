@@ -59,6 +59,18 @@ KV_FORMATS = {
     ),
 }
 
+_BF16 = tl.constexpr(KV_FORMAT_BF16)
+_Q4_GS32_ZPF16 = tl.constexpr(KV_FORMAT_Q4_GS32_ZPF16)
+
+
+def kv_format_spec(kv_format: int) -> KVFormat:
+    if kv_format not in KV_FORMATS:
+        raise ValueError(
+            f"unknown KV format {kv_format!r}; known: "
+            + ", ".join(f"{i} ({f.name})" for i, f in KV_FORMATS.items())
+        )
+    return KV_FORMATS[kv_format]
+
 
 def q4_gs32_zpf16_kv_packed_dim(head_dim: int) -> int:
     """Bytes per token-head of packed q4_gs32_zpf16 storage."""
@@ -184,6 +196,30 @@ def _load_q4_gs32_zpf16_tile(
     lo = ((lo + offset) * scale).to(tl.bfloat16)
     hi = ((hi + offset * 16.0) * (scale * 0.0625)).to(tl.bfloat16)
     return tl.join(lo, hi).reshape((BLOCK_N, D))
+
+
+@triton.jit
+def _load_kv_tile(
+    Row_ptr,
+    offs_n,
+    n_valid,
+    stride_n,
+    BLOCK_N: tl.constexpr,
+    D: tl.constexpr,
+    KV_FORMAT: tl.constexpr,
+):
+    """A [BLOCK_N, D] BF16 tile of the rows at ``Row_ptr + n * stride_n`` in
+    ``KV_FORMAT``; rows outside ``n_valid`` are 0."""
+    if KV_FORMAT == _Q4_GS32_ZPF16:
+        tile = _load_q4_gs32_zpf16_tile(Row_ptr, offs_n, n_valid, stride_n, BLOCK_N, D)
+    else:
+        tl.static_assert(KV_FORMAT == _BF16, "unknown KV format")
+        tile = tl.load(
+            Row_ptr + offs_n[:, None] * stride_n + tl.arange(0, D)[None, :],
+            mask=n_valid[:, None],
+            other=0.0,
+        )
+    return tile
 
 
 @triton.jit
