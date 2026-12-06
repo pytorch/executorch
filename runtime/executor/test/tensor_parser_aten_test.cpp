@@ -23,6 +23,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <memory>
 #include <vector>
 
 using executorch::aten::Tensor;
@@ -183,4 +185,98 @@ TEST_F(TensorParserAtenTest, DynamicUnboundCpuIsAllowed) {
   ASSERT_EQ(tensor.error(), Error::Ok);
   EXPECT_TRUE(tensor->is_cpu());
   EXPECT_FALSE(tensor->device().has_index());
+}
+
+// Misaligned planned tensor pointers must be rejected in ATen mode as well,
+// while aligned, 1-byte, and empty tensors continue to parse cleanly.
+TEST_F(TensorParserAtenTest, PlannedTensorAlignmentValidation) {
+  auto build_planned = [](flatbuffers::FlatBufferBuilder& builder,
+                          executorch_flatbuffer::ScalarType scalar_type,
+                          const std::vector<int32_t>& sizes,
+                          uint32_t offset_low) {
+    std::vector<uint8_t> dim_order(sizes.size());
+    for (size_t i = 0; i < sizes.size(); ++i) {
+      dim_order[i] = static_cast<uint8_t>(i);
+    }
+    const auto sizes_offset = builder.CreateVector(sizes);
+    const auto dim_order_offset = builder.CreateVector(dim_order);
+    const auto alloc_offset = executorch_flatbuffer::CreateAllocationDetails(
+        builder, /*memory_id=*/1, offset_low, /*memory_offset_high=*/0);
+    executorch_flatbuffer::TensorBuilder tb(builder);
+    tb.add_scalar_type(scalar_type);
+    tb.add_storage_offset(0);
+    tb.add_sizes(sizes_offset);
+    tb.add_dim_order(dim_order_offset);
+    tb.add_data_buffer_idx(0);
+    tb.add_allocation_info(alloc_offset);
+    tb.add_shape_dynamism(executorch_flatbuffer::TensorShapeDynamism::STATIC);
+    builder.Finish(tb.Finish());
+    return flatbuffers::GetRoot<executorch_flatbuffer::Tensor>(
+        builder.GetBufferPointer());
+  };
+
+  ManagedMemoryManager mmm(kMemBytes, kMemBytes);
+
+  for (const uint32_t bad_offset : {1U, 4U, 7U}) {
+    flatbuffers::FlatBufferBuilder builder;
+    const auto* s_tensor = build_planned(
+        builder, executorch_flatbuffer::ScalarType::DOUBLE, {3}, bad_offset);
+    EXPECT_EQ(
+        parseTensor(nullptr, &mmm.get(), s_tensor).error(),
+        Error::InvalidProgram);
+  }
+
+  {
+    flatbuffers::FlatBufferBuilder builder;
+    const auto* s_tensor = build_planned(
+        builder, executorch_flatbuffer::ScalarType::FLOAT, {3}, 2U);
+    EXPECT_EQ(
+        parseTensor(nullptr, &mmm.get(), s_tensor).error(),
+        Error::InvalidProgram);
+  }
+
+  {
+    flatbuffers::FlatBufferBuilder builder;
+    const auto* s_tensor = build_planned(
+        builder, executorch_flatbuffer::ScalarType::DOUBLE, {3}, 8U);
+    Result<Tensor> tensor = parseTensor(nullptr, &mmm.get(), s_tensor);
+    ASSERT_EQ(tensor.error(), Error::Ok);
+    EXPECT_EQ(
+        reinterpret_cast<uintptr_t>(tensor->const_data_ptr()) % alignof(double),
+        0U);
+  }
+
+  {
+    flatbuffers::FlatBufferBuilder builder;
+    const auto* s_tensor = build_planned(
+        builder, executorch_flatbuffer::ScalarType::BYTE, {3}, 7U);
+    EXPECT_EQ(parseTensor(nullptr, &mmm.get(), s_tensor).error(), Error::Ok);
+  }
+
+  {
+    flatbuffers::FlatBufferBuilder builder;
+    const auto* s_tensor = build_planned(
+        builder, executorch_flatbuffer::ScalarType::DOUBLE, {0}, 7U);
+    EXPECT_EQ(parseTensor(nullptr, &mmm.get(), s_tensor).error(), Error::Ok);
+  }
+
+  // Misaligned planned buffer base address with offset 0 must also be rejected.
+  {
+    alignas(16) uint8_t raw_storage[64] = {};
+    executorch::runtime::Span<uint8_t> unaligned_span(
+        raw_storage + 1, sizeof(raw_storage) - 1);
+    executorch::runtime::HierarchicalAllocator planned_memory(
+        {&unaligned_span, 1});
+    auto method_pool = std::make_unique<uint8_t[]>(kMemBytes);
+    executorch::runtime::MemoryAllocator method_allocator(
+        kMemBytes, method_pool.get());
+    MemoryManager memory_manager(&method_allocator, &planned_memory);
+
+    flatbuffers::FlatBufferBuilder builder;
+    const auto* s_tensor = build_planned(
+        builder, executorch_flatbuffer::ScalarType::DOUBLE, {3}, 0U);
+    EXPECT_EQ(
+        parseTensor(nullptr, &memory_manager, s_tensor).error(),
+        Error::InvalidProgram);
+  }
 }
