@@ -17,6 +17,7 @@ import pytest
 import torch
 from executorch.backends.mlx.builder.program_builder import MLXProgramBuilder
 from executorch.backends.mlx.custom_kernel_ops.packed_int4_linear import (
+    _qmm_fits_fp16,
     packed_8da4w_linear,
 )
 from executorch.backends.mlx.serialization.mlx_graph_schema import AddIntNode, IntOrVid
@@ -182,6 +183,8 @@ class PrefillMatrixTest(OpTestCase):
             ),
             QmmDispatchTest(15),
             QmmDispatchTest(16),
+            *(QmmExactZeroTest(rows) for rows in (15, 16)),
+            *(QmmDotUnderflowTest(rows) for rows in (15, 16)),
             ActivationRangeTest(4),
             ActivationRangeTest(16),
             UnscaledOverflowTest(1),
@@ -272,6 +275,13 @@ class PrefillMatrixTest(OpTestCase):
         if public_qmm:
             # MLX can distribute each affine scale and bias over a block dot or
             # dequantize its individual weights. Compare each output channel.
+            expected_shapes = [t.shape for t in expected]
+            actual_shapes = [t.shape for t in actual]
+            if actual_shapes != expected_shapes:
+                return (
+                    False,
+                    f"Expected output shapes {expected_shapes}, got {actual_shapes}",
+                )
             y = actual[0].reshape(self.rows, self.channels).float()
             reference = expected[0].reshape_as(y).float()
             error = (y - reference).norm(dim=0)
@@ -392,7 +402,15 @@ class ExactZeroTest(PrefillMatrixTest):
     compare_with_actual = OpTestCase.compare_with_actual
 
 
-class QmmDispatchTest(PrefillMatrixTest):
+class ExactQmmTest(PrefillMatrixTest):
+    rtol = atol = 0
+
+    def compare_with_actual(self, actual_output_path, use_dtype_tolerances=False):
+        # A single BF16 ULP can distinguish the two dispatch paths.
+        return OpTestCase.compare_with_actual(self, actual_output_path)
+
+
+class QmmDispatchTest(ExactQmmTest):
     """Expose the FP16 dot store on the long-prefill side of the cutoff."""
 
     def __init__(self, rows):
@@ -426,7 +444,60 @@ class QmmDispatchTest(PrefillMatrixTest):
             dtype=torch.bfloat16,
         )
 
-    compare_with_actual = OpTestCase.compare_with_actual
+
+class QmmExactZeroTest(ExactQmmTest):
+    def __init__(self, rows):
+        super().__init__(rows, groups=2, force_non_nax=True)
+        self.name += "_qmm_exact_zero"
+        if rows >= 16:
+            # Only the final BF16 cast. An FP32 QMM adds a scale promotion.
+            self.expected_node_counts["AsTypeNode"] = 1
+
+    def create_model(self):
+        codes = torch.zeros(self.channels, self.k // 2, dtype=torch.uint8)
+        codes[:, : self.group_size // 2] = 0x55
+        scale = torch.ones(self.channels, self.groups, dtype=torch.float16)
+        offset = torch.zeros_like(scale)
+        scale[:, 0] = 0.167236328125
+        offset[:, 0] = -5
+        return ConstantPackedLinear(codes, scale, offset)
+
+    def create_inputs(self):
+        x = torch.zeros(self.rows, self.k, dtype=torch.bfloat16)
+        x[:, :255] = 127
+        return (x,)
+
+    def compute_expected_outputs(self, model, test_inputs):
+        # Every active nibble is 5, so (5 - 5) * scale is exactly zero.
+        assert _qmm_fits_fp16(model.codes, model.scale, model.offset)
+        expected = model(*test_inputs)
+        assert torch.count_nonzero(expected) == 0
+        return expected
+
+
+class QmmDotUnderflowTest(ExactQmmTest):
+    def __init__(self, rows):
+        super().__init__(rows, groups=2, force_non_nax=True)
+        self.name += "_qmm_dot_underflow"
+
+    def create_model(self):
+        codes = torch.zeros(self.channels, self.k // 2, dtype=torch.uint8)
+        scale = torch.ones(self.channels, self.groups, dtype=torch.float16)
+        offset = torch.zeros_like(scale)
+        scale[:, 0] = offset[:, 0] = 2**-12
+        return ConstantPackedLinear(codes, scale, offset)
+
+    def create_inputs(self):
+        x = torch.zeros(self.rows, self.k, dtype=torch.bfloat16)
+        x[:, 0] = 2**15
+        x[:, -1] = 127 * 2**15  # Sets the token scale on a zero-weight input.
+        return (x,)
+
+    def compute_expected_outputs(self, model, test_inputs):
+        # The q/8 dot is 2**-27, but the final output is 2**15 * 2**-24.
+        expected = model(*test_inputs)
+        assert (expected == 2**-9).all()
+        return expected
 
 
 class ActivationRangeTest(PrefillMatrixTest):
