@@ -810,6 +810,123 @@ TEST_F(
   EXPECT_TRUE(allclose(untouched->v, negative(all), 1e-5f));
 }
 
+namespace {
+
+// A StagedAttention that leaves the call to the cache's own attention.
+std::optional<array> own_attention(const StagedView&) {
+  return std::nullopt;
+}
+
+} // namespace
+
+// The staged path attends as attend() does and publishes the same write, for
+// one to three rows on full and ring layers (three rows wrap a five-slot ring
+// within a call), and its view keeps position p in slot p % slots of a ring,
+// slot p of a full layer.
+TEST(MLXSequenceStagingTest, StagedAttentionMatchesAttend) {
+  using namespace ::mlx::core;
+  const int kFloat = static_cast<int>(ScalarType::Float);
+  for (int window : {0, 3}) {
+    for (int rows : {1, 2, 3}) {
+      SCOPED_TRACE(window);
+      SCOPED_TRACE(rows);
+      auto args = window ? ring_config(32, window, 3, 1, 4, kFloat)
+                         : flat_config(32, 1, 1, 4, kFloat, 4);
+      MLXSequenceCache plain(args.geometry, args.config);
+      MLXSequenceCache staged(args.geometry, args.config);
+      for (int p = 0; p + rows <= 12; p += rows) {
+        SCOPED_TRACE(p);
+        std::vector<int32_t> positions(rows);
+        std::iota(positions.begin(), positions.end(), p);
+        const auto q = full({1, 1, rows, 4}, 0.1f * p, float32);
+        const auto k = broadcast_to(
+            reshape(arange(p, p + rows, float32), {1, 1, rows, 1}),
+            {1, 1, rows, 4});
+        const auto v = subtract(negative(k), array(1.0f));
+        const auto expected = plain.attend(0, positions, q, k, v, 0.5f, {});
+        std::optional<StagedView> seen;
+        const auto out = staged.attend_staged(
+            0, positions, q, k, v, 0.5f, {}, [&](const StagedView& view) {
+              seen = view;
+              return std::optional<array>();
+            });
+        ASSERT_TRUE(out && seen);
+        EXPECT_EQ(seen->start, p);
+        EXPECT_EQ(seen->window, window);
+        EXPECT_EQ(seen->v.shape(), seen->k.shape());
+        for (int r = 0; r < rows; ++r) {
+          const int slot = window ? (p + r) % seen->k.shape(2) : p + r;
+          EXPECT_TRUE(allclose(
+              slice(seen->k, {0, 0, slot, 0}, {1, 1, slot + 1, 4}),
+              full({1, 1, 1, 4}, static_cast<float>(p + r), float32),
+              0.0f));
+        }
+        EXPECT_TRUE(allclose(*out, expected, 1e-5f));
+        EXPECT_EQ(staged.length(), plain.length());
+      }
+    }
+  }
+}
+
+// What a staged attention returns is the call's result, and the write is
+// published as the cache's own attention would publish it.
+TEST(MLXSequenceStagingTest, StagedAttentionResultIsTheCalls) {
+  using namespace ::mlx::core;
+  auto args = flat_config(16, 1, 1, 8, static_cast<int>(ScalarType::Float), 4);
+  MLXSequenceCache plain(args.geometry, args.config);
+  MLXSequenceCache staged(args.geometry, args.config);
+  const auto x = ones({1, 1, 1, 8}, float32);
+  const auto y = full({1, 1, 1, 8}, 3.0f, float32);
+  const auto out =
+      staged.attend_staged(0, {0}, x, x, x, 1.0f, {}, [&](const StagedView&) {
+        return std::optional<array>(full({1, 1, 1, 8}, 42.0f, float32));
+      });
+  ASSERT_TRUE(out);
+  EXPECT_TRUE(allclose(*out, full({1, 1, 1, 8}, 42.0f, float32), 0.0f));
+  EXPECT_EQ(staged.length(), 1);
+  plain.attend(0, {0}, x, x, x, 1.0f, {});
+  EXPECT_TRUE(allclose(
+      staged.attend(0, {1}, y, y, y, 1.0f, {}),
+      plain.attend(0, {1}, y, y, y, 1.0f, {}),
+      1e-5f));
+}
+
+// A staged attention that throws publishes nothing, so the call can be made
+// again, and a layer that cannot stage declines without changing anything.
+TEST(MLXSequenceStagingTest, FailedOrDeclinedStagingChangesNothing) {
+  using namespace ::mlx::core;
+  const int kFloat = static_cast<int>(ScalarType::Float);
+  const auto x = ones({1, 1, 1, 8}, float32);
+  auto args = flat_config(16, 2, 1, 8, kFloat, 4);
+  MLXSequenceCache c(args.geometry, args.config);
+  EXPECT_EQ(static_cast<cache::Cache&>(c).as<MLXCacheStaging>(), &c);
+  EXPECT_THROW(
+      c.attend_staged(
+          0,
+          {0},
+          x,
+          x,
+          x,
+          1.0f,
+          {},
+          [](const StagedView&) -> std::optional<array> {
+            throw std::runtime_error("chain failed");
+          }),
+      std::runtime_error);
+  EXPECT_EQ(c.reserved_length(), 0);
+  for (int layer : {0, 1}) {
+    ASSERT_TRUE(c.attend_staged(layer, {0}, x, x, x, 1.0f, {}, own_attention));
+  }
+  EXPECT_EQ(c.length(), 1);
+
+  auto dflash_args = flat_config(16, 1, 1, 8, kFloat, 4);
+  dflash_args.geometry.dflash_block_size = 2;
+  dflash_args.config.max_write = 4;
+  MLXSequenceCache dflash(dflash_args.geometry, dflash_args.config);
+  EXPECT_FALSE(dflash.attend_staged(0, {0}, x, x, x, 1.0f, {}, own_attention));
+  EXPECT_EQ(dflash.reserved_length(), 0);
+}
+
 INSTANTIATE_TEST_SUITE_P(
     Implementations,
     MLXSequenceControlTest,

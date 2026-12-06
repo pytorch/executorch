@@ -159,6 +159,42 @@ jobs:
         done
         echo "::endgroup::"
 
+  test-mlx-helion:
+    needs: run-decision
+    if: |
+      github.event_name == 'pull_request' ||
+      needs.run-decision.outputs.is-full-run == 'true'
+    uses: pytorch/test-infra/.github/workflows/macos_job.yml@main
+    with:
+      default-packages: ""
+      job-name: test-mlx-helion
+      runner: macos-m2-stable
+      python-version: "3.12"
+      submodules: recursive
+      ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      timeout: 90
+      script: |
+        set -eux
+
+        echo "::group::Install ExecuTorch"
+        bash .ci/scripts/setup-conda.sh
+        ${CONDA_RUN} python install_executorch.py > /dev/null
+        echo "::endgroup::"
+
+        # The Helion kernel tests skip without Helion, MLX's Python package and
+        # an MPS device. Helion is pinned to a revision on its main branch, MLX
+        # to the version of the runtime's submodule.
+        echo "::group::Install Helion and MLX"
+        ${CONDA_RUN} pip install --no-deps "helion @ git+https://github.com/pytorch/helion.git@b36ebfa3d5b7e820f45daad682e0827cd96807a5"
+        ${CONDA_RUN} pip install filecheck psutil rich scikit-learn mlx==0.32.5
+        sw_vers
+        ${CONDA_RUN} python -c "import helion, mlx.core as mx, torch; from helion._compiler.metal.mpp_support import mpp_available; assert torch.backends.mps.is_available(), 'MPS is not available'; print('mlx', mx.__version__, 'MPP', mpp_available(torch.device('mps')))"
+        echo "::endgroup::"
+
+        echo "::group::Run the Helion kernel tests"
+        ${CONDA_RUN} python -m pytest backends/mlx/helion/test/test_cache_kernels.py -v -rs
+        echo "::endgroup::"
+
   test-mlx-supertonic:
     needs: run-decision
     if: |
