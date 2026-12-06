@@ -49,6 +49,8 @@ from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference impor
 from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (
     replace_8da4w_weights,
 )
+from executorch.exir import EdgeCompileConfig, to_edge
+from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.extension.llm.cache.reference_cache import (
     CacheConfig,
     LayerPolicy,
@@ -395,6 +397,56 @@ class Cuda8da4wTest(unittest.TestCase):
                 strict=True,
             ).module()
         self.check_logits(self.run_offgraph(model, others, decode), expected)
+
+    def test_q4_gs32_zpf16_store_takes_over_the_global_layers_k_norm(self):
+        """With 8da4w weights, each global (NoPE) layer still computes the K
+        norm, head transposes and projection columns the q4_gs32_zpf16 off-graph store
+        takes over, in the edge program the CUDA partitioner keeps whole."""
+        from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
+        from executorch.backends.cuda.passes.lower_offgraph_kv import _store_prologue
+        from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
+            enable_offgraph_kv_cache,
+        )
+
+        model = self.cuda_model()
+        enable_offgraph_kv_cache(model, MAX_STEP)
+        with (
+            common.BoundMethodForward(model, types.MethodType(step_forward, model)),
+            torch.no_grad(),
+        ):
+            program = torch.export.export(
+                model,
+                (
+                    torch.zeros((1, 4), dtype=torch.long, device="cuda"),
+                    torch.arange(4, device="cuda"),
+                    torch.zeros(4, dtype=torch.long, device="cuda"),
+                ),
+                strict=True,
+            )
+        preserved, _ = CudaPartitioner([]).ops_to_not_decompose(program)
+        edge = to_edge(
+            program,
+            compile_config=EdgeCompileConfig(
+                _check_ir_validity=False, preserve_ops=preserved
+            ),
+        ).exported_program()
+        target = exir_ops.edge.kvcache.update_and_attend.default
+        prologues = [_store_prologue(n) for n in edge.graph.nodes if n.target == target]
+        self.assertEqual(CONFIG.n_layers, len(prologues))
+        self.assertTrue(any(p is not None for p in prologues))
+        for layer, prologue in zip(model.layers, prologues):
+            attn = layer.self_attn
+            if attn.use_rope:
+                self.assertIsNone(prologue)
+                continue
+            self.assertEqual(CONFIG.norm_eps, prologue.k_norm_eps)
+            # K and V are read in place from the fused [q; k; v; og] projection.
+            self.assertTrue(attn.fuse_qkv and not attn.fuse_qko)
+            k_end = attn.q_dim + attn.kv_dim
+            self.assertEqual((attn.q_dim, k_end, attn.n_kv_heads), prologue.k_cols)
+            self.assertEqual(
+                (k_end, k_end + attn.kv_dim, attn.n_kv_heads), prologue.v_cols
+            )
 
 
 @requires_cuda_and_triton
