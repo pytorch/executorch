@@ -29,6 +29,7 @@ constexpr const char* kProgramEntry = "program.ptg";
 constexpr const char* kSafeTensorsEntry = "program.safetensors";
 constexpr const char* kAliasesEntry = "aliases.json";
 constexpr const char* kMetadataEntry = "metadata.json";
+constexpr const char* kAnnotationsEntry = "annotations.json";
 
 // A .ptn is little-endian throughout: the program FlatBuffer, the safetensors
 // header and payloads, and packed codec bytes. Throws unless `host`, the byte
@@ -68,6 +69,11 @@ class Package {
   std::unordered_map<std::string, std::string> aliases_;
   // The metadata.json object, validated at load; empty when absent.
   std::string metadata_;
+  // The annotations.json member as stored, never parsed at load; empty when
+  // absent or over the JSON size limit.
+  std::string annotations_;
+  // The annotations.json member's size; nullopt when absent.
+  std::optional<size_t> annotations_size_;
 
   Package();
 
@@ -117,6 +123,19 @@ class Package {
   std::optional<std::vector<int64_t>> metadata_ints(
       const std::string& name) const;
 
+  // The annotations.json member's size in bytes; nullopt when the package has
+  // none, so a feature can tell an older package from a broken one.
+  std::optional<size_t> annotations_size() const {
+    return annotations_size_;
+  }
+
+  // The annotations.json member, unparsed; empty when absent or over the JSON
+  // size limit. Loading never reads it as JSON, so a malformed one cannot fail
+  // the package: features that need names read them through Annotations.
+  const std::string& annotations_json() const {
+    return annotations_;
+  }
+
   // Load one constant into a new owning buffer. nullopt when absent.
   std::optional<OwnedBytes> acquire_constant(const std::string& key) const;
 
@@ -132,7 +151,9 @@ class Package {
   bool load_constant_into(const std::string& key, MutableByteSpan destination)
       const;
 
-  // Stream every recognized member once to verify its zip checksum.
+  // Stream every recognized member once to verify its zip checksum,
+  // annotations.json included: a bad checksum is a storage error, while
+  // malformed annotations only turn off the features that read them.
   void verify() const;
 
   // Every key the package resolves, owners and aliases alike, sorted.
