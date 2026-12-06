@@ -370,6 +370,31 @@ command = [
 ]
 
 [[linter]]
+code = 'ETJAVANEUTRAL'
+include_patterns = [
+    'extension/java/**/*.kt',
+    'extension/java/**/*.java',
+]
+command = [
+    'python',
+    '-m',
+    'lintrunner_adapters',
+    'run',
+    'grep_linter',
+    '--pattern=^\\s*import\\s+(android\\.|androidx\\.|java\\.awt\\.)',
+    '--linter-name=ExecuTorchJavaPlatformNeutral',
+    '--error-name=Platform-specific import in shared sources',
+    """--error-description=
+    extension/java sources must stay platform-neutral so they can compile for
+    both Android and desktop JVM. Do not import android.*, androidx.* or
+    java.awt.* here; put platform-specific code in the consuming platform
+    module instead (see extension/java/README.md).
+    """,
+    '--',
+    '@{{PATHSFILE}}',
+]
+
+[[linter]]
 code = 'NEWLINE'
 include_patterns = ['**']
 exclude_patterns = [
