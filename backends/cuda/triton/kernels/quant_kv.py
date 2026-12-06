@@ -72,6 +72,16 @@ def kv_format_spec(kv_format: int) -> KVFormat:
     return KV_FORMATS[kv_format]
 
 
+def kv_format_id(name: str) -> int:
+    for i, fmt in KV_FORMATS.items():
+        if fmt.name == name:
+            return i
+    raise ValueError(
+        f"unknown KV format {name!r}; known: "
+        + ", ".join(f.name for f in KV_FORMATS.values())
+    )
+
+
 def q4_gs32_zpf16_kv_packed_dim(head_dim: int) -> int:
     """Bytes per token-head of packed q4_gs32_zpf16 storage."""
     return KV_FORMATS[KV_FORMAT_Q4_GS32_ZPF16].row_width(head_dim)
