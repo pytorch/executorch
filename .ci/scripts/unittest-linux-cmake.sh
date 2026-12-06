@@ -33,6 +33,9 @@ bash .ci/scripts/tests/vulkan/test_vulkan_cmake_package.sh
 
 source .ci/scripts/setup-hf-cache.sh
 
+python -m executorch.frontends.fused_quant.quick_start \
+  --output "${RUNNER_TEMP:-/tmp}/fused_quant_portable.pte"
+
 # Run pytest with coverage
 pytest -n auto --cov=./ --cov-report=xml
 # Run gtest
