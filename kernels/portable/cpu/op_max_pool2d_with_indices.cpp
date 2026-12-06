@@ -10,6 +10,7 @@
 #include <tuple>
 
 #include <executorch/kernels/portable/cpu/util/kernel_ops_util.h>
+#include <executorch/kernels/portable/cpu/util/math_util.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 
 namespace torch {
@@ -77,7 +78,8 @@ std::tuple<Tensor&, Tensor&> max_pool2d_with_indices_out(
                const int64_t in_idx,
                const CTYPE accum,
                const int64_t accum_idx) {
-              if (in_val > accum) {
+              // As in eager, a NaN wins, and the last NaN gives the index.
+              if (utils::isnan_override(in_val) || in_val > accum) {
                 return std::tuple<CTYPE, int64_t>(in_val, in_idx);
               }
               return std::tuple<CTYPE, int64_t>(accum, accum_idx);
