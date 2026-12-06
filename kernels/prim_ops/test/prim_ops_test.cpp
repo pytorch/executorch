@@ -751,6 +751,49 @@ TEST_F(RegisterPrimOpsTest, TestETViewDynamic) {
   EXPECT_EQ(out.const_data_ptr(), self.const_data_ptr());
 }
 
+#ifndef USE_ATEN_LIB
+// A view rebinds its output to the source tensor's storage. The output's
+// size limit must follow the new storage: after viewing a 3-element
+// tensor through an output planned for 6 elements, growing the output
+// back to 6 elements would write past the source tensor's storage.
+TEST_F(RegisterPrimOpsTest, TestETViewDynamicBoundFollowsNewStorage) {
+  testing::TensorFactory<ScalarType::Int> tf;
+
+  auto self = tf.make({3, 1}, {1, 2, 3});
+  auto self_evalue = EValue(self);
+
+  int64_t size[3] = {1, 3, -1}; // inferred size should be {1, 3, 1}
+  EValue size_as_evals[3] = {EValue(size[0]), EValue(size[1]), EValue(size[2])};
+  EValue* size_wrapped_vals[3] = {
+      &size_as_evals[0], &size_as_evals[1], &size_as_evals[2]};
+  int64_t size_unwrapped_vals[3] = {0, 0, 0};
+  BoxedEvalueList<int64_t> size_boxed_list(
+      size_wrapped_vals, size_unwrapped_vals, 3);
+  EValue size_int_list_evalue = EValue(&size_boxed_list);
+
+  auto out = tf.make(
+      {3, 2, 1}, {0, 0, 0, 0, 0, 0}, {}, TensorShapeDynamism::DYNAMIC_BOUND);
+
+  internal::reset_data_ptr(out);
+  EValue out_evalue = EValue(out);
+
+  EValue* stack[3] = {&self_evalue, &size_int_list_evalue, &out_evalue};
+
+  getOpsFn("executorch_prim::et_view.default")(context_, Span<EValue*>(stack));
+
+  EXPECT_TENSOR_EQ(out, tf.make({1, 3, 1}, {1, 2, 3}));
+  EXPECT_EQ(out.const_data_ptr(), self.const_data_ptr());
+
+  // 6 elements is the output's original planned size, but its storage
+  // now holds only 3 elements.
+  SizesType too_large[3] = {3, 2, 1};
+  EXPECT_EQ(resize_tensor(out, {too_large, 3}), Error::NotSupported);
+  // Growing back to the size the new storage actually holds still works.
+  SizesType fits[3] = {3, 1, 1};
+  EXPECT_EQ(resize_tensor(out, {fits, 3}), Error::Ok);
+}
+#endif // !USE_ATEN_LIB
+
 TEST_F(RegisterPrimOpsTest, TestETViewEmpty) {
   testing::TensorFactory<ScalarType::Int> tf;
 
