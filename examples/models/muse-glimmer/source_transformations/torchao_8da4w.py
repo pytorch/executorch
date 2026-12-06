@@ -12,7 +12,7 @@ or embedding to its own kernels, or supply a packed linear operator that takes
 BF16 activations, unsigned codes, FP16 scales, and fractional FP16 offsets. An
 operator with integer kernels can take the activations before quantization and
 quantize them itself with quantize_per_token_int8, read the codes in its own
-layout, and serve the embedding too.
+layout, and serve the embedding and the fused SwiGLU gate/up projection too.
 
 The default linear uses FP32 reconstructed weights and rounds the result to
 BF16. The eager checkpoint rounds each weight to BF16 before the dot product.
@@ -113,6 +113,23 @@ class _PackedEmbedding(nn.Module):
         return self.packed_embedding(ids, self.codes, self.scale, self.offset)
 
 
+class _PackedGatedMLP(nn.Module):
+    def __init__(self, mlp, packed_gated_linear):
+        super().__init__()
+        self.norm = mlp.norm
+        self.gate_up_proj = mlp.gate_up_proj
+        self.down_proj = mlp.down_proj
+        self.packed_gated_linear = packed_gated_linear
+
+    def forward(self, x):
+        gate_up = self.gate_up_proj
+        return self.down_proj(
+            self.packed_gated_linear(
+                self.norm(x), gate_up.codes, gate_up.scale, gate_up.offset
+            )
+        )
+
+
 def replace_8da4w_weights(
     model: nn.Module,
     *,
@@ -120,6 +137,7 @@ def replace_8da4w_weights(
     quantize_activations: bool = True,
     pack_codes=None,
     packed_embedding=None,
+    packed_gated_linear=None,
 ) -> None:
     """Replace decoder weights for export, preserving FP32 RMSNorm gains.
 
@@ -135,7 +153,10 @@ def replace_8da4w_weights(
     Optional hooks for such an operator: pack_codes(codes) rewrites each
     linear's codes once, at replacement, into the layout packed_linear reads;
     packed_embedding(ids, codes, scale, offset) returns the BF16 embedding rows
-    from the canonical codes.
+    from the canonical codes; packed_gated_linear(x, codes, scale, offset)
+    takes a fused [gate; up] MLP projection's unquantized input and buffers
+    (codes as rewritten by pack_codes) and returns silu(gate) * up in BF16,
+    which replaces the MLP's gate/up linear and gating.
 
     With pack_codes, and for packed_embedding, the weights are copies held as
     frozen parameters, which AOTInductor does not clone for every compiled
@@ -149,6 +170,8 @@ def replace_8da4w_weights(
         raise ValueError("quantize_activations=False requires packed_linear")
     if packed_linear is None and pack_codes is not None:
         raise ValueError("pack_codes requires packed_linear")
+    if packed_gated_linear is not None and quantize_activations:
+        raise ValueError("packed_gated_linear requires quantize_activations=False")
 
     for name, child in list(model.named_modules()):
         if isinstance(child, (nn.Linear, nn.Embedding)):
@@ -173,4 +196,16 @@ def replace_8da4w_weights(
             model.set_submodule(name, replacement)
         elif isinstance(child, RMSNorm):
             model.set_submodule(name, _Norm(child, pack_codes is not None))
+    if packed_gated_linear is not None:
+        _replace_gated_mlps(model, packed_gated_linear)
     model.requires_grad_(False)
+
+
+def _replace_gated_mlps(model, packed_gated_linear):
+    from executorch.examples.models.muse_glimmer.model.model import MuseGlimmerMLP
+
+    for name, child in list(model.named_modules()):
+        if isinstance(child, MuseGlimmerMLP):
+            if not child.fuse_gate_up:
+                raise ValueError(f"packed_gated_linear needs a fused {name}")
+            model.set_submodule(name, _PackedGatedMLP(child, packed_gated_linear))
