@@ -10,8 +10,8 @@ Export stores signed K-contiguous INT4 codes and the original FP16 scale and
 offset. Both GPUs run FP16 QMV for short rows, with FP32 accumulation and the
 original per-token scale applied before BF16 output. From 5 rows, NAX GPUs
 use INT8 x INT4 tensor operations with a fitted row gain. From 16 rows, other
-GPUs use MLX affine quantized matmul on q/8 and restore 8 * token_scale in
-FP32. A projection whose dot can overflow FP16 selects FP32 at export.
+GPUs use MLX affine quantized matmul on q/C and restore C * token_scale in
+FP32. Export selects a power-of-two divisor per projection or promotes to FP32.
 """
 
 import torch
@@ -45,9 +45,6 @@ from executorch.backends.mlx.serialization.mlx_graph_schema import (
 )
 from torch import Tensor
 from torch.fx import Node
-
-
-_QMM_DIVISOR = 8
 
 
 def _validate(x: Tensor, codes: Tensor, scale: Tensor, offset: Tensor) -> None:
@@ -171,30 +168,53 @@ def _validate_weight_range(codes: Tensor, scale: Tensor, offset: Tensor) -> None
             )
 
 
-def _qmm_fits_fp16(codes: Tensor, scale: Tensor, offset: Tensor) -> bool:
-    # MLX stores the dot in half before restoring the per-token scale.
-    # For any INT8 token, abs(dot) <= (127 / 8) * sum(abs(weights)).
-    group_size = 2 * codes.shape[1] // scale.shape[1]
-    fp16 = torch.finfo(torch.float16)
-    # Leave one FP16 ULP of relative headroom for affine weight rounding.
-    limit = fp16.max * (1 - fp16.eps) * _QMM_DIVISOR / 127
+def _qmm_fp16_divisor(codes: Tensor, scale: Tensor, offset: Tensor) -> int | None:
+    """Choose the smallest safe divisor for public QMM, or use FP32."""
+    packed = codes.reshape(*scale.shape, -1)
+    group_size = 2 * packed.shape[-1]
     alpha = scale.float()
     bias = (scale * offset).float()
+    if not bias.isfinite().all():
+        return None
+
+    # For |q| <= 127 the unscaled dot is bounded by 127 * sum(abs(w)).
+    # Include FP16 tile rounding and leave one FP16 epsilon of headroom.
+    fp16 = torch.finfo(torch.float16)
+    limit = fp16.max * (1 - fp16.eps) / 127
     peak = torch.maximum(bias.abs(), (15 * alpha + bias).abs())
-    candidates = (peak.sum(1) * group_size >= limit).nonzero().flatten()
+    peak = torch.maximum(peak, peak.half().float())
+    candidates = (
+        (peak.sum(1, dtype=torch.float64) * group_size >= limit).nonzero().flatten()
+    )
     if not candidates.numel():
-        return True
-    # The endpoint bound includes unused INT4 levels. Check the stored codes
-    # only for channels it could not rule out.
+        return 1
+
+    # Inspect stored nibbles only for channels the endpoints could not rule out.
+    max_row_sum = 0.0
     for rows in candidates.split(64):
-        a = alpha[rows, :, None]
-        b = bias[rows, :, None]
-        packed = codes[rows].reshape(len(rows), scale.shape[1], group_size // 2)
-        lo = ((packed & 15) * a + b).abs()
-        hi = ((packed >> 4) * a + b).abs()
-        if ((lo + hi).sum((1, 2)) >= limit).any():
-            return False
-    return True
+        a, b, words = alpha[rows, :, None], bias[rows, :, None], packed[rows]
+        lo, hi = ((words & 15) * a + b).abs(), ((words >> 4) * a + b).abs()
+        levels = torch.maximum(lo, lo.half().float()) + torch.maximum(
+            hi, hi.half().float()
+        )
+        max_row_sum = max(
+            max_row_sum, levels.sum((1, 2), dtype=torch.float64).max().item()
+        )
+        if max_row_sum >= 8 * limit:
+            return None
+
+    for divisor in (1, 2, 4, 8):
+        if max_row_sum < divisor * limit:
+            # Integer q and u keep the ideal dot on the FP16 subnormal grid
+            # when both coefficients divided by C are exactly representable.
+            if divisor == 1 or all(
+                torch.equal((coef / divisor).half().float() * divisor, coef)
+                for coef in (alpha, bias)
+            ):
+                return divisor
+            # Increasing C can only make the grid requirement stricter.
+            break
+    return None
 
 
 def _device_has_nax(P: MLXProgramBuilder, *, init=False) -> IntOrVid:
@@ -443,14 +463,15 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
         )
 
     def qmm():
-        x, restore = activation_codes_fp16(leading, _QMM_DIVISOR)
+        divisor = _qmm_fp16_divisor(codes, scale, offset)
+        x, restore = activation_codes_fp16(leading, divisor or 1)
         packed, alpha, bias, mlx_group = _mlx_affine_weights(
             P,
             signed,
             slots[2],
             slots[3],
             group_size,
-            _qmm_fits_fp16(codes, scale, offset),
+            divisor is not None,
         )
         P.emit(
             QuantizedMatmulNode(

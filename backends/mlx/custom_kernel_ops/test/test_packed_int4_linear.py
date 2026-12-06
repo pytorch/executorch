@@ -17,7 +17,7 @@ import pytest
 import torch
 from executorch.backends.mlx.builder.program_builder import MLXProgramBuilder
 from executorch.backends.mlx.custom_kernel_ops.packed_int4_linear import (
-    _qmm_fits_fp16,
+    _qmm_fp16_divisor,
     packed_8da4w_linear,
 )
 from executorch.backends.mlx.serialization.mlx_graph_schema import AddIntNode, IntOrVid
@@ -185,6 +185,8 @@ class PrefillMatrixTest(OpTestCase):
             QmmDispatchTest(16),
             *(QmmExactZeroTest(rows) for rows in (15, 16)),
             *(QmmDotUnderflowTest(rows) for rows in (15, 16)),
+            *(QmmCancellationTest(rows) for rows in (15, 16, 128)),
+            QmmCancellationTest(16, require_fp32=True),
             ActivationRangeTest(4),
             ActivationRangeTest(16),
             UnscaledOverflowTest(1),
@@ -341,12 +343,13 @@ class PrefillMatrixTest(OpTestCase):
         if self.rows >= 16:
             bias = scale * self.weight.offset.double().unsqueeze(-1)
             affine = (u * scale + bias.half().double()).flatten(1)
-            fits = (affine.abs().sum(1).max() * (127 / 8)).item() < 65504
-            if not fits:
+            divisor = _qmm_fp16_divisor(p, self.weight.scale, self.weight.offset)
+            if divisor is None:
                 affine = w.flatten(1)
-            dot = (q / 8) @ affine.T
-            stored = dot.half() if fits else dot.float()
-            fp16 = (stored.double() * (8 * s.double())).bfloat16()
+            factor = divisor or 1
+            dot = (q / factor) @ affine.T
+            stored = dot.float() if divisor is None else dot.half()
+            fp16 = (stored.double() * (factor * s.double())).bfloat16()
             assert (fp16.reshape_as(eager).float() - eager.float()).norm() <= (
                 0.01 * eager.float().norm()
             )
@@ -422,8 +425,8 @@ class QmmDispatchTest(ExactQmmTest):
         return ({0: torch.export.Dim("rows", min=1, max=65)},)
 
     def create_inputs(self):
-        # The exact dot is 8225. QMM stores 8225 / 8 as 1028 in FP16;
-        # restoring 8 leaves a BF16 tie at 8224. QMV rounds 8225 directly.
+        # QMM rounds the exact dot of 8225 to the BF16 tie at 8224 in its
+        # FP16 store. QMV rounds 8225 directly to BF16.
         x = torch.zeros(self.rows, self.k, dtype=torch.bfloat16)
         x[:, :64] = 127
         x[:, 64] = 97
@@ -469,7 +472,7 @@ class QmmExactZeroTest(ExactQmmTest):
 
     def compute_expected_outputs(self, model, test_inputs):
         # Every active nibble is 5, so (5 - 5) * scale is exactly zero.
-        assert _qmm_fits_fp16(model.codes, model.scale, model.offset)
+        assert _qmm_fp16_divisor(model.codes, model.scale, model.offset) == 1
         expected = model(*test_inputs)
         assert torch.count_nonzero(expected) == 0
         return expected
@@ -494,9 +497,46 @@ class QmmDotUnderflowTest(ExactQmmTest):
         return (x,)
 
     def compute_expected_outputs(self, model, test_inputs):
-        # The q/8 dot is 2**-27, but the final output is 2**15 * 2**-24.
+        # C=1 preserves the smallest FP16 subnormal before scaling by 2**15.
         expected = model(*test_inputs)
         assert (expected == 2**-9).all()
+        return expected
+
+
+class QmmCancellationTest(ExactQmmTest):
+    def __init__(self, rows, *, require_fp32=False):
+        super().__init__(rows, groups=3, force_non_nax=True)
+        self.require_fp32 = require_fp32
+        self.name += "_qmm_cancellation"
+        if require_fp32:
+            self.name += "_fp32"
+        if rows >= 16:
+            self.expected_node_counts["AsTypeNode"] = 2 if require_fp32 else 1
+
+    def create_model(self):
+        codes = torch.zeros(self.channels, self.k // 2, dtype=torch.uint8)
+        scale = torch.ones(self.channels, self.groups, dtype=torch.float16)
+        offset = torch.zeros_like(scale)
+        offset[:, 0] = 2**-15
+        offset[:, 1] = 2**-15 + 2**-22
+        if self.require_fp32:
+            # A large row needs C >= 2, while the tiny offset cannot be halved.
+            codes[1, : self.group_size // 2] = 0x11
+            scale[1, 0] = 3
+            offset[1, 0] = 0
+            offset[1, 1] = 2**-24
+        return ConstantPackedLinear(codes, scale, offset)
+
+    def create_inputs(self):
+        x = torch.zeros(self.rows, self.k, dtype=torch.bfloat16)
+        x[:, 0] = -(2**15)
+        x[:, self.group_size] = 2**15
+        x[:, -1] = 127 * 2**15
+        return (x,)
+
+    def compute_expected_outputs(self, model, test_inputs):
+        expected = model(*test_inputs)
+        assert (expected[:, 0] == 2**-7).all()
         return expected
 
 
@@ -627,6 +667,15 @@ def inputs():
     codes = torch.ones(2, 32, dtype=torch.uint8)
     scale = torch.ones(2, 2, dtype=torch.float16)
     return x, codes, scale, torch.zeros_like(scale)
+
+
+@pytest.mark.parametrize(
+    ("scale_value", "expected"), [(1, 1), (3, 2), (5, 4), (9, 8), (17, None)]
+)
+def test_qmm_divisor(scale_value, expected):
+    codes = torch.full((64, 128), 0x11, dtype=torch.uint8)
+    scale = torch.full((64, 1), scale_value, dtype=torch.float16)
+    assert _qmm_fp16_divisor(codes, scale, torch.zeros_like(scale)) == expected
 
 
 def test_opcheck():
