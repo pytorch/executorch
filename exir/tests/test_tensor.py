@@ -298,6 +298,14 @@ class TestTensor(unittest.TestCase):
         dim_order = dim_order_from_stride((1, u0))
         self.assertEqual((1, 0), dim_order)
 
+        # u0 < 1 should be False via divisibility (u0 % 1 == 0)
+        dim_order = dim_order_from_stride((u0, 1))
+        self.assertEqual((0, 1), dim_order)
+
+        # 2 * u0 < u0 should be False via divisibility ((2*u0) % u0 == 0)
+        dim_order = dim_order_from_stride((2 * u0, u0))
+        self.assertEqual((0, 1), dim_order)
+
         # u0 < 2 * u0 should be True via divisibility ((2*u0) % u0 == 0) and
         # provable inequality (u0 != 0 after torch._check).
         dim_order = dim_order_from_stride((u0, 2 * u0))
