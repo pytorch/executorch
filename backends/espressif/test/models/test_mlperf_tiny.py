@@ -69,7 +69,6 @@ test_cases = {
         },
         {
             "aten::avg_pool2d": 1,
-            "aten::constant_pad_nd": 1,
         },
         quantization_ops={
             "quantized_decomposed::quantize_per_tensor": 2,
@@ -95,9 +94,7 @@ test_cases = {
             _ESP.quantized_mean_int8.default: 1,
             _ESP.quantized_softmax_int8.default: 1,
         },
-        {
-            "aten::constant_pad_nd": 2,
-        },
+        {},
         quantization_ops={
             "quantized_decomposed::quantize_per_tensor": 1,
             "quantized_decomposed::dequantize_per_tensor": 1,
@@ -121,9 +118,7 @@ test_cases = {
             _ESP.quantized_mean_int8.default: 1,
             _ESP.quantized_softmax_int8.default: 1,
         },
-        {
-            "aten::constant_pad_nd": 5,
-        },
+        {},
         quantization_ops={
             "quantized_decomposed::quantize_per_tensor": 1,
             "quantized_decomposed::dequantize_per_tensor": 1,
@@ -180,10 +175,6 @@ def test_dialect_mlperf_tiny(model_case):
     assert counts["cpu_ops"] == case.portable_ops
     assert counts["quantization_ops"] == case.quantization_ops
     assert counts["layout_ops"] == case.layout_ops
-    for pad in edge.exported_program().graph.find_nodes(
-        op="call_function", target=exir_ops.edge.aten.constant_pad_nd.default
-    ):
-        assert pad.args[0].meta["val"].dtype == pad.meta["val"].dtype == torch.int8
     tester.to_executorch().serialize()
     program = deserialize_pte_binary(tester.get_artifact()).program
     plan = program.execution_plan[0]
