@@ -6,6 +6,10 @@
 
 """Metal kernels for FP16 QMV, FP16 QMM, and INT8 × INT4 affine GEMM."""
 
+from functools import cache
+from pathlib import Path
+
+
 SIGNED_INT4_HEADER = """
 #include <metal_stdlib>
 using namespace metal;
@@ -164,10 +168,30 @@ INT8_INT4_AFFINE_GEMM = """
 """
 
 
-# The delegate expands this include from its pinned MLX JIT library.
+@cache
 def qmm_header(group_size: int) -> str:
+    # Bundle the pinned MLX templates in the exported shader. The Metal compiler
+    # on the target device resolves SDK includes such as <metal_stdlib>.
+    mlx = Path(__file__).resolve().parents[1] / "third-party" / "mlx"
+    kernels = "mlx/backend/metal/kernels"
+    included = set()
+
+    def expand(name: str) -> str:
+        if name in included:
+            return ""
+        included.add(name)
+        lines = []
+        for line in (mlx / name).read_text(encoding="utf-8").splitlines():
+            if line.startswith('#include "mlx/'):
+                lines.append(expand(line.split('"')[1]))
+            elif line != "#pragma once":
+                lines.append(line)
+        return "\n".join(lines) + "\n"
+
     return (
-        "#include <mlx/quantized.h>\n"
+        expand(f"{kernels}/steel/gemm/gemm.h")
+        + expand(f"{kernels}/quantized_utils.h")
+        + expand(f"{kernels}/quantized.h")
         + SIGNED_INT4_HEADER
         + f"""
 // The upstream loader calls its offset pointer "biases".

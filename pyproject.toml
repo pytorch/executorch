@@ -129,6 +129,20 @@ license-files = ["LICENSE"]
   # Some kernel libraries need their .yaml files.
   "*.yaml",
 ]
+# Pinned Metal sources embedded by the packed INT4 exporter.
+"executorch.backends.mlx" = [
+  "third-party/mlx/mlx/backend/metal/kernels/quantized.h",
+  "third-party/mlx/mlx/backend/metal/kernels/quantized_utils.h",
+  "third-party/mlx/mlx/backend/metal/kernels/steel/defines.h",
+  "third-party/mlx/mlx/backend/metal/kernels/steel/gemm/gemm.h",
+  "third-party/mlx/mlx/backend/metal/kernels/steel/gemm/loader.h",
+  "third-party/mlx/mlx/backend/metal/kernels/steel/gemm/mma.h",
+  "third-party/mlx/mlx/backend/metal/kernels/steel/gemm/params.h",
+  "third-party/mlx/mlx/backend/metal/kernels/steel/gemm/transforms.h",
+  "third-party/mlx/mlx/backend/metal/kernels/steel/utils.h",
+  "third-party/mlx/mlx/backend/metal/kernels/steel/utils/integral_constant.h",
+  "third-party/mlx/mlx/backend/metal/kernels/steel/utils/type_traits.h",
+]
 "executorch.backends.arm.vgf.shaders" = [
   "*.glsl",
   "*.spirv.b64",
