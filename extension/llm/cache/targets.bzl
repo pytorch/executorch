@@ -15,12 +15,14 @@ def define_common_targets():
             "cache.h",
             "cache_registry.h",
             "cell_cache.h",
+            "kv_codec.h",
             "sequence_cache.h",
         ],
         visibility = ["PUBLIC"],
         exported_deps = [
             "//executorch/runtime/backend:interface",
             "//executorch/runtime/core:core",
+            "//executorch/runtime/core/portable_type:scalar_type",
             "//executorch/runtime/platform:platform",
         ],
     )
