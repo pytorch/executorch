@@ -571,6 +571,7 @@ jobs:
           backends/cuda/tests/test_int8_act_quant.py
           backends/cuda/tests/test_q4_zpf16_a8_gemv.py
           backends/cuda/tests/test_q4_zpf16_a8_small_m_gemm.py
+          backends/cuda/tests/test_q4_zpf16_a8_prefill_gemm.py
         )
 
         # Install executorch in editable mode so custom op libs land in-tree
@@ -776,6 +777,7 @@ jobs:
               backends/cuda/tests/test_int8_act_quant.py
               backends/cuda/tests/test_q4_zpf16_a8_gemv.py
               backends/cuda/tests/test_q4_zpf16_a8_small_m_gemm.py
+              backends/cuda/tests/test_q4_zpf16_a8_prefill_gemm.py
     uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
     permissions:
       id-token: write
