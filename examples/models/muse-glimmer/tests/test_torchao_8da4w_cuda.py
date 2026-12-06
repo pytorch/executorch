@@ -27,6 +27,7 @@ from dataclasses import asdict
 from unittest.mock import patch
 
 import torch
+import torch.nn.functional as F
 from executorch.examples.models.muse_glimmer._quantize_ptq import _pack
 from executorch.examples.models.muse_glimmer.export import common
 from executorch.examples.models.muse_glimmer.export.export_solo import (
@@ -66,8 +67,8 @@ CONFIG = MuseGlimmerConfig(
     global_attn_cfg="[16,16,16,0]",
     max_seq_len=64,
 )
-# qkv_proj, o_proj, gate_up_proj and down_proj per layer, and the lm_head.
-LINEARS = 4 * CONFIG.n_layers + 1
+# qkv_proj, o_proj and down_proj per layer, and the lm_head.
+LINEARS = 3 * CONFIG.n_layers + 1
 MAX_STEP = 16
 TOKENS = torch.randint(
     0, CONFIG.vocab_size, (1, 13), generator=torch.Generator().manual_seed(3)
@@ -127,6 +128,15 @@ def exact_linear(x, codes, scale, offset):
     return exact_w4a8(x, unpack(codes), scale, offset)[0].bfloat16()
 
 
+def silu_mul(y):
+    half = y.shape[-1] // 2
+    return F.silu(y[..., :half]) * y[..., half:]
+
+
+def exact_gated_linear(x, codes, scale, offset):
+    return silu_mul(exact_linear(x, codes, scale, offset))
+
+
 def bf16_linear(x, codes, scale, offset):
     """The eager reference tensors' math: the quantize-dequantized activation
     and the reconstructed weight rounded to BF16, one rounding of their
@@ -137,6 +147,10 @@ def bf16_linear(x, codes, scale, offset):
     q = unpack(codes).float().unflatten(-1, groups)
     w = (q + offset.float()[..., None]) * scale.float()[..., None]
     return (a @ w.flatten(-2).bfloat16().double().T).bfloat16()
+
+
+def bf16_gated_linear(x, codes, scale, offset):
+    return silu_mul(bf16_linear(x, codes, scale, offset))
 
 
 def relative_error(actual, expected):
@@ -168,21 +182,24 @@ class Cuda8da4wTest(unittest.TestCase):
         same checkpoint through the shared transform with the exact integer
         W4A8 math, and with the reference tensors' BF16 math."""
         self.reference = self.load().cuda()
-        self.exact = self.load(exact_linear).cuda()
+        self.exact = self.load(exact_linear, exact_gated_linear).cuda()
         self.expected = {
             name: self.logits(model)
             for name, model in (
                 ("reference", self.reference),
                 ("exact", self.exact),
-                ("bf16", self.load(bf16_linear).cuda()),
+                ("bf16", self.load(bf16_linear, bf16_gated_linear).cuda()),
             )
         }
 
-    def load(self, linear=None):
+    def load(self, linear=None, gated_linear=None):
         model, _ = load_torchao_model(self.ckpt, max_seq_len=CONFIG.max_seq_len)
         if linear is not None:
             replace_8da4w_weights(
-                model, packed_linear=linear, quantize_activations=False
+                model,
+                packed_linear=linear,
+                quantize_activations=False,
+                packed_gated_linear=gated_linear,
             )
         return model
 
@@ -233,33 +250,55 @@ class Cuda8da4wTest(unittest.TestCase):
             int8_act_quant,
         )
 
-        records = []
-        linear = q4_zpf16_a8_linear_module.q4_zpf16_a8_linear
+        inputs = {"linear": [], "gated": []}
 
-        def record(x, qdata, scale, offset):
-            y = linear(x, qdata, scale, offset)
-            records.append((x, qdata, scale, offset, y))
-            return y
+        def recording(kind, op):
+            def record(x, qdata, scale, offset):
+                y = op(x, qdata, scale, offset)
+                inputs[kind].append((x, qdata, scale, offset, y))
+                return y
 
-        with patch.object(q4_zpf16_a8_linear_module, "q4_zpf16_a8_linear", record):
+            return record
+
+        with (
+            patch.object(
+                q4_zpf16_a8_linear_module,
+                "q4_zpf16_a8_linear",
+                recording("linear", q4_zpf16_a8_linear_module.q4_zpf16_a8_linear),
+            ),
+            patch.object(
+                q4_zpf16_a8_linear_module,
+                "q4_zpf16_a8_gated_linear",
+                recording("gated", q4_zpf16_a8_linear_module.q4_zpf16_a8_gated_linear),
+            ),
+        ):
             model = self.cuda_model()
         with torch.no_grad():
             model(TOKENS[:, :12].cuda(), torch.arange(12, device="cuda"))
-        self.assertEqual(len(records), LINEARS)
-        for x, qdata, scale, offset, y in records:
-            self.assertEqual(x.dtype, torch.bfloat16)
-            flat = x.reshape(-1, x.shape[-1])
-            codes, a_scale, _ = int8_act_quant(flat, x.shape[-1] // scale.shape[1])
-            expected_codes, expected_scale = quantize_per_token_int8(flat)
-            self.assertTrue(torch.equal(codes, expected_codes.to(torch.int8)))
-            self.assertTrue(torch.equal(a_scale, expected_scale.half().squeeze(-1)))
-            exact, residual = exact_w4a8(
-                flat, unpack_kernel_layout(qdata), scale, offset
-            )
-            bound = exact.abs() * 2**-8 + residual * 2**-21
-            bound += exact.abs().amax(0, keepdim=True) * 2**-16
-            error = (y.reshape(exact.shape).double() - exact).abs()
-            self.assertTrue(bool((error <= bound).all()))
+        self.assertEqual(len(inputs["linear"]), LINEARS)
+        self.assertEqual(len(inputs["gated"]), CONFIG.n_layers)
+        for kind, records in inputs.items():
+            for x, qdata, scale, offset, y in records:
+                self.assertEqual(x.dtype, torch.bfloat16)
+                flat = x.reshape(-1, x.shape[-1])
+                codes, a_scale, _ = int8_act_quant(flat, x.shape[-1] // scale.shape[1])
+                expected_codes, expected_scale = quantize_per_token_int8(flat)
+                self.assertTrue(torch.equal(codes, expected_codes.to(torch.int8)))
+                self.assertTrue(torch.equal(a_scale, expected_scale.half().squeeze(-1)))
+                exact, residual = exact_w4a8(
+                    flat, unpack_kernel_layout(qdata), scale, offset
+                )
+                if kind == "linear":
+                    bound = exact.abs() * 2**-8 + residual * 2**-21
+                    bound += exact.abs().amax(0, keepdim=True) * 2**-16
+                else:
+                    # Gate and up are rounded to BF16 before the gating, as
+                    # the unfused linear's output would be.
+                    exact = silu_mul(exact.bfloat16().double())
+                    bound = exact.abs() * 2**-6 + exact.abs().amax() * 2**-12
+                    bound += residual.amax() * 2**-21
+                error = (y.reshape(exact.shape).double() - exact).abs()
+                self.assertTrue(bool((error <= bound).all()), kind)
 
     def test_embedding_is_bitwise(self):
         model = self.cuda_model()
@@ -384,11 +423,11 @@ class Cuda8da4wExportTest(unittest.TestCase):
             )
             self.assertTrue(os.path.exists(os.path.join(out, "model.pte")))
         kernels = {
-            "forward_1": "q4_zpf16_a8_gemv",
-            "forward_4": "q4_zpf16_a8_gemm_m4",
-            "forward_others": "q4_zpf16_a8_gemm_m16",
+            "forward_1": ("q4_zpf16_a8_gemv", "q4_zpf16_a8_gate_up_gemv"),
+            "forward_4": ("q4_zpf16_a8_gemm_m4", "q4_zpf16_a8_gate_up_m4"),
+            "forward_others": ("q4_zpf16_a8_gemm_m16", "q4_zpf16_a8_gate_up_m16"),
         }
-        for name, linear in kernels.items():
+        for name, (linear, gated) in kernels.items():
             (lowered,) = get_lowered_submodules(
                 program.exported_program(name).graph_module
             )
@@ -402,8 +441,9 @@ class Cuda8da4wExportTest(unittest.TestCase):
                 ops,
                 {
                     "q4_zpf16_embedding": 1,
-                    "int8_act_quant": LINEARS,
+                    "int8_act_quant": LINEARS + CONFIG.n_layers,
                     linear: LINEARS,
+                    gated: CONFIG.n_layers,
                 },
                 name,
             )
