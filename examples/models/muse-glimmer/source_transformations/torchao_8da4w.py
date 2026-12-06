@@ -11,7 +11,8 @@ behind torchao::dequantize_int4_tensor. A backend can lower dequantize + linear
 or embedding to its own kernels, or supply a packed linear operator that takes
 BF16 activations, unsigned codes, FP16 scales, and fractional FP16 offsets. An
 operator with integer kernels can take the activations before quantization and
-quantize them itself with quantize_per_token_int8.
+quantize them itself with quantize_per_token_int8, read the codes in its own
+layout, and serve the embedding too.
 
 The default linear uses FP32 reconstructed weights and rounds the result to
 BF16. The eager checkpoint rounds each weight to BF16 before the dot product.
@@ -55,12 +56,23 @@ class _Linear(_PackedWeight):
         ).bfloat16()
 
 
+def _frozen(*tensors):
+    return (nn.Parameter(t, requires_grad=False) for t in tensors)
+
+
 class _PackedLinear(nn.Module):
-    def __init__(self, weight, packed_linear, quantize_activations):
+    def __init__(self, weight, packed_linear, quantize_activations, pack_codes):
         super().__init__()
-        self.register_buffer("codes", weight.codes.detach())
-        self.register_buffer("scale", weight.scale.detach())
-        self.register_buffer("offset", weight.offset.detach())
+        codes, scale = weight.codes.detach(), weight.scale.detach()
+        offset = weight.offset.detach()
+        if pack_codes is None:
+            self.register_buffer("codes", codes)
+            self.register_buffer("scale", scale)
+            self.register_buffer("offset", offset)
+        else:
+            self.codes, self.scale, self.offset = _frozen(
+                pack_codes(codes), scale.clone(), offset.clone()
+            )
         self.packed_linear = packed_linear
         self.quantize_activations = quantize_activations
 
@@ -71,9 +83,10 @@ class _PackedLinear(nn.Module):
 
 
 class _Norm(nn.Module):
-    def __init__(self, norm):
+    def __init__(self, norm, copy):
         super().__init__()
-        self.register_buffer("weight", norm.weight.detach())
+        weight = norm.weight.detach()
+        self.register_buffer("weight", weight.clone() if copy else weight)
         self.eps = norm.eps
 
     def forward(self, x):
@@ -88,8 +101,25 @@ class _Embedding(_PackedWeight):
         return nn.functional.embedding(ids, self.dequantize(torch.float32)).bfloat16()
 
 
+class _PackedEmbedding(nn.Module):
+    def __init__(self, weight, packed_embedding):
+        super().__init__()
+        self.codes, self.scale, self.offset = _frozen(
+            weight.codes.clone(), weight.scale.clone(), weight.offset.clone()
+        )
+        self.packed_embedding = packed_embedding
+
+    def forward(self, ids):
+        return self.packed_embedding(ids, self.codes, self.scale, self.offset)
+
+
 def replace_8da4w_weights(
-    model: nn.Module, *, packed_linear=None, quantize_activations: bool = True
+    model: nn.Module,
+    *,
+    packed_linear=None,
+    quantize_activations: bool = True,
+    pack_codes=None,
+    packed_embedding=None,
 ) -> None:
     """Replace decoder weights for export, preserving FP32 RMSNorm gains.
 
@@ -101,11 +131,24 @@ def replace_8da4w_weights(
     scale and offset both have shape [N, K/group_size]. Reconstruct each weight
     as (q + offset) * scale. The eager reference rounds that weight to BF16
     before the dot. The operator returns a BF16 tensor of shape [..., N].
+
+    Optional hooks for such an operator: pack_codes(codes) rewrites each
+    linear's codes once, at replacement, into the layout packed_linear reads;
+    packed_embedding(ids, codes, scale, offset) returns the BF16 embedding rows
+    from the canonical codes.
+
+    With pack_codes, and for packed_embedding, the weights are copies held as
+    frozen parameters, which AOTInductor does not clone for every compiled
+    method as it does buffers. The norm gains are copied too, so no view keeps
+    a memory-mapped checkpoint mapped, nor the canonical codes read to pack
+    resident beside the packed ones.
     """
     from executorch.examples.models.muse_glimmer.model.model import RMSNorm
 
     if packed_linear is None and not quantize_activations:
         raise ValueError("quantize_activations=False requires packed_linear")
+    if packed_linear is None and pack_codes is not None:
+        raise ValueError("pack_codes requires packed_linear")
 
     for name, child in list(model.named_modules()):
         if isinstance(child, (nn.Linear, nn.Embedding)):
@@ -116,14 +159,18 @@ def replace_8da4w_weights(
             if isinstance(child, nn.Linear) and child.bias is not None:
                 raise ValueError(f"Expected a bias-free decoder projection for {name}")
             if isinstance(child, nn.Embedding):
-                replacement = _Embedding(child.weight)
+                replacement = (
+                    _Embedding(child.weight)
+                    if packed_embedding is None
+                    else _PackedEmbedding(child.weight, packed_embedding)
+                )
             elif packed_linear is None:
                 replacement = _Linear(child.weight)
             else:
                 replacement = _PackedLinear(
-                    child.weight, packed_linear, quantize_activations
+                    child.weight, packed_linear, quantize_activations, pack_codes
                 )
             model.set_submodule(name, replacement)
         elif isinstance(child, RMSNorm):
-            model.set_submodule(name, _Norm(child))
+            model.set_submodule(name, _Norm(child, pack_codes is not None))
     model.requires_grad_(False)
