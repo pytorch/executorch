@@ -235,6 +235,7 @@ fbcode_target(
         "triton/kernels/int4_matmul.py",
         "triton/kernels/q4_zpf16_a8_quantized_gemm.py",
         "triton/kernels/q4_zpf16_embedding.py",
+        "triton/kernels/q4_zpf16_a8_small_m_gemm.py",
         "triton/kernels/q4_zpf16_a8_gemv.py",
         "triton/kernels/quantized_gemm_family.py",
         "triton/kernels/quantized_gemm_tuning.py",
