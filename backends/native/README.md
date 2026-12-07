@@ -55,6 +55,13 @@ A `.ptn` is an uncompressed zip with fixed entry names:
 | `metadata.json` | Producer-defined values by name; present only when given. |
 | `annotations.json` | Optional names for model boundaries; see [Annotations](#annotations-optional). |
 
+Each constant's data starts 64-byte aligned in the file, so a runtime that
+maps the package can use it in place. safetensors forbids holes, so
+zero-filled `U8` vectors named `__padding__.<n>` fill the gaps; readers skip
+them, and no data key starts with `__padding__`. Older packages align
+constants only to their element size, so a runtime checks an address before
+using it in place.
+
 `to_native(ep, metadata={...})` writes `metadata.json`, the counterpart to a
 PTE's constant methods: a JSON object whose values are each a bool, number,
 string, or a flat list of those. Names mean nothing to the format; a runner

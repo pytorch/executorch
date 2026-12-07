@@ -32,6 +32,7 @@ from executorch.backends.native.serialization.schema import (
 )
 from executorch.exir import to_edge_transform_and_lower
 from executorch.exir._serialize._ptn import (
+    _PADDING_PREFIX,
     ALIASES_ENTRY,
     METADATA_ENTRY,
     PTG_ENTRY,
@@ -67,7 +68,9 @@ def _canonical_graph(graph) -> str:
 def _safetensors_keys(blob: bytes) -> set[str]:
     header_len = int.from_bytes(blob[:8], "little")
     header = json.loads(blob[8 : 8 + header_len])
-    return {k for k in header if k != "__metadata__"}
+    return {
+        k for k in header if k != "__metadata__" and not k.startswith(_PADDING_PREFIX)
+    }
 
 
 def _to_native_retraced_as(program, retraced, **kwargs):

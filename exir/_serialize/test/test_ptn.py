@@ -39,6 +39,12 @@ def _read_entry(path: str, entry: str) -> bytes:
         return pkg.read(entry)
 
 
+def _owners(path: str) -> dict[str, torch.Tensor]:
+    """program.safetensors' tensors, without padding."""
+    stored = safetensors_load(_read_entry(path, SAFETENSORS_ENTRY))
+    return {k: v for k, v in stored.items() if not k.startswith("__padding__")}
+
+
 def _member_data_offset(path: str, entry: str) -> int:
     """File offset of a stored member's data, read from its local header."""
     with zipfile.ZipFile(path) as pkg:
@@ -105,7 +111,7 @@ class WritePtnTest(unittest.TestCase):
 
         # Keys are packed in sorted order, so "a" owns the entry and "b" aliases.
         self.assertEqual(json.loads(_read_entry(self.path, ALIASES_ENTRY)), {"b": "a"})
-        owners = safetensors_load(_read_entry(self.path, SAFETENSORS_ENTRY))
+        owners = _owners(self.path)
         self.assertEqual(set(owners), {"a", "c"})
 
         _, out = read_ptn(self.path)
@@ -122,7 +128,7 @@ class WritePtnTest(unittest.TestCase):
         )
 
         self.assertNotIn(ALIASES_ENTRY, _entries(self.path))
-        owners = safetensors_load(_read_entry(self.path, SAFETENSORS_ENTRY))
+        owners = _owners(self.path)
         self.assertEqual(set(owners), {"immutable", "mutable"})
 
     def test_shared_mutable_storage_is_rejected(self):
@@ -210,7 +216,7 @@ class WritePtnTest(unittest.TestCase):
         base = torch.arange(6, dtype=torch.float32)
         write_ptn(self.path, _PTG, {"w": base, "tied": base})
 
-        owners = safetensors_load(_read_entry(self.path, SAFETENSORS_ENTRY))
+        owners = _owners(self.path)
         self.assertEqual(set(owners), {"tied"})
         _, out = read_ptn(self.path)
         self.assertEqual(set(out), {"w", "tied"})
@@ -225,7 +231,7 @@ class WritePtnTest(unittest.TestCase):
         base = torch.arange(6, dtype=torch.float32)
         write_ptn(self.path, _PTG, {"flat": base, "matrix": base.view(2, 3)})
 
-        owners = safetensors_load(_read_entry(self.path, SAFETENSORS_ENTRY))
+        owners = _owners(self.path)
         self.assertEqual(set(owners), {"flat", "matrix"})
         _, out = read_ptn(self.path)
         self.assertEqual(out["flat"].shape, base.shape)
@@ -238,7 +244,7 @@ class WritePtnTest(unittest.TestCase):
         base = torch.arange(8, dtype=torch.float32)
         write_ptn(self.path, _PTG, {"lo": base[0:4], "hi": base[2:6]})
 
-        owners = safetensors_load(_read_entry(self.path, SAFETENSORS_ENTRY))
+        owners = _owners(self.path)
         self.assertEqual(set(owners), {"lo", "hi"})
         _, out = read_ptn(self.path)
         self.assertTrue(torch.equal(out["lo"], base[0:4]))
@@ -314,8 +320,8 @@ class WritePtnTest(unittest.TestCase):
             self.assertTrue(torch.equal(out[key], tensor), f"{key} mismatched")
 
     def test_tensor_data_is_aligned_in_the_file(self):
-        # Mixed element sizes with odd counts, so packing in key order would leave
-        # the wider tensors misaligned.
+        # Odd sizes of every width, so packing them back to back would leave
+        # most tensors off a 64-byte boundary.
         constants = {
             "a": torch.arange(3, dtype=torch.int8),
             "b": torch.arange(5, dtype=torch.float16),
@@ -334,12 +340,38 @@ class WritePtnTest(unittest.TestCase):
                 self.assertEqual(data % 64, 0)
 
                 header = json.loads(safetensors[8 : 8 + header_size])
-                for key, tensor in constants.items():
+                for key in constants:
                     begin = header[key]["data_offsets"][0]
-                    self.assertEqual((data + begin) % tensor.element_size(), 0, key)
+                    self.assertEqual((data + begin) % 64, 0, key)
                 _, out = read_ptn(self.path)
+                self.assertEqual(out.keys(), constants.keys())
                 for key, tensor in constants.items():
                     self.assertTrue(torch.equal(out[key], tensor), key)
+
+    def test_padding_is_zero_filled_u8_that_safetensors_reads(self):
+        constants = {
+            "a": torch.ones(3, dtype=torch.int8),
+            "b": torch.ones(5, dtype=torch.float32),
+        }
+        write_ptn(self.path, _PTG, constants)
+
+        stored = safetensors_load(_read_entry(self.path, SAFETENSORS_ENTRY))
+        padding = {k: v for k, v in stored.items() if k not in constants}
+        self.assertEqual(list(padding), ["__padding__.0"])
+        self.assertEqual(padding["__padding__.0"].dtype, torch.uint8)
+        self.assertEqual(padding["__padding__.0"].dim(), 1)
+        self.assertFalse(padding["__padding__.0"].any())
+
+    def test_tensors_ending_on_the_boundary_need_no_padding(self):
+        constants = {"a": torch.ones(16), "b": torch.ones(64, dtype=torch.int8)}
+        write_ptn(self.path, _PTG, constants)
+
+        stored = safetensors_load(_read_entry(self.path, SAFETENSORS_ENTRY))
+        self.assertEqual(stored.keys(), constants.keys())
+
+    def test_padding_prefix_is_reserved(self):
+        with self.assertRaisesRegex(ValueError, "names padding"):
+            write_ptn(self.path, _PTG, {"__padding__.0": torch.ones(2)})
 
     def test_member_names_are_fixed_so_renaming_is_safe(self):
         write_ptn(self.path, _PTG, {"a": torch.zeros(2)})
@@ -369,6 +401,15 @@ class WritePtnTest(unittest.TestCase):
         _rewrite(self.path, {ALIASES_ENTRY: b"[]"})
 
         with self.assertRaisesRegex(ValueError, "must contain a JSON object"):
+            read_ptn(self.path)
+
+    def test_alias_key_naming_padding_raises(self):
+        write_ptn(self.path, _PTG, {"a": torch.zeros(2)})
+        _rewrite(
+            self.path, {ALIASES_ENTRY: json.dumps({"__padding__.0": "a"}).encode()}
+        )
+
+        with self.assertRaisesRegex(ValueError, "names padding"):
             read_ptn(self.path)
 
     def test_alias_owner_must_be_a_string(self):
