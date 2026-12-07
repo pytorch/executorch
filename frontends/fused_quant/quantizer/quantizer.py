@@ -14,6 +14,7 @@ from executorch.backends.transforms.fused_quant.fuse_aten import (
     arg_names,
     fuse_aten,
     output_node,
+    verify_canonical_affine_qdq,
 )
 from executorch.backends.transforms.fused_quant.graph_utils import is_dequantize_node
 from executorch.backends.transforms.permute_pass_utils import get_arg
@@ -299,8 +300,10 @@ class FusedQuantQuantizer(ComposableQuantizer, QuantizerBase):
         """Fuse via every child quantizer; return whether anything fused.
 
         ``exported_program`` is the program exported from the output of
-        ``convert_pt2e``.
+        ``convert_pt2e``. Its affine q/dq must be canonical (see
+        ``verify_canonical_affine_qdq``); that is checked before anything fuses.
         """
+        verify_canonical_affine_qdq(exported_program.graph)
         modified = False
         for q in self.child_quantizers:
             modified |= q.fuse(exported_program)
