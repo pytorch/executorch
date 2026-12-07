@@ -14,12 +14,16 @@ K/V q4_gs32_zpf16 storage holds (each token's K and V quantized and
 dequantized), against the BF16 values for the BF16 layer.
 """
 
+import contextlib
 import json
 import re
 import unittest
+from unittest import mock
 
+import executorch.backends.cuda.passes.lower_offgraph_kv as lower_offgraph_kv
 import torch
 import torch._inductor.config as inductor_config
+import torch.nn.functional as F
 from executorch.backends.cuda.cuda_backend import CudaBackend
 from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
 from executorch.backends.cuda.passes.lower_offgraph_kv import (
@@ -38,17 +42,22 @@ from executorch.backends.cuda.passes.lower_offgraph_kv import (
 from executorch.backends.cuda.tests.offgraph_kv_test_utils import (
     batched_sequence_plan,
     BATCHED_SEQUENCE_STEPS,
+    fused_k_norm_is_exact,
+    fused_k_norm_row_budget,
+    inductor_rms_norms,
 )
 from executorch.backends.cuda.triton.kernels.quant_kv import (
     KV_FORMAT_BF16,
     KV_FORMAT_Q4_GS32_ZPF16,
     KV_FORMATS,
     q4_gs32_zpf16_kv_dequantize_reference,
+    Q4_GS32_ZPF16_KV_NORM_MAX_HEAD_DIM,
     q4_gs32_zpf16_kv_packed_dim,
     q4_gs32_zpf16_kv_quantize_reference,
 )
 from executorch.exir import EdgeCompileConfig, to_edge, to_edge_transform_and_lower
 from executorch.exir.backend.compile_spec_schema import CompileSpec
+from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.extension.llm.cache.reference_cache import (
     BatchedSequenceReferenceCache,
     CacheConfig,
@@ -377,6 +386,218 @@ class LowerQ4Gs32Zpf16Test(unittest.TestCase):
             self.assertTrue(torch.equal(runtime[name], value), name)
 
 
+_DIM = 128
+_HEAD_DIM = 128
+_EPS = 1e-6
+
+
+class _GlobalLocalStack(torch.nn.Module):
+    """A tiny attention stack on the residual stream: each layer runs a fused
+    Q/K/V projection, gainless QK-norm and head transposes, then an output
+    projection. Layers 1 and 3 are full-attention (q4_gs32_zpf16, flat), 0 and 2
+    sliding-window (BF16 rings)."""
+
+    GLOBAL = (1, 3)
+
+    def __init__(self, head_dim=_HEAD_DIM):
+        super().__init__()
+        self.head_dim = head_dim
+        width = (N_Q_HEADS + 2 * N_KV_HEADS) * head_dim
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(0)
+            self.qkv = torch.nn.ModuleList(
+                torch.nn.Linear(_DIM, width, bias=False) for _ in range(4)
+            )
+            self.o = torch.nn.ModuleList(
+                torch.nn.Linear(N_Q_HEADS * head_dim, _DIM, bias=False)
+                for _ in range(4)
+            )
+        self.to("cuda", torch.bfloat16)
+
+    def forward(self, x, position):
+        B, T, _ = x.shape
+        D = self.head_dim
+        q_end = N_Q_HEADS * D
+        k_end = q_end + N_KV_HEADS * D
+        for layer, (qkv, o) in enumerate(zip(self.qkv, self.o)):
+            h = qkv(x)
+            q = h[..., :q_end].view(B, T, N_Q_HEADS, D)
+            k = h[..., q_end:k_end].view(B, T, N_KV_HEADS, D)
+            v = h[..., k_end:].view(B, T, N_KV_HEADS, D)
+            q, k = (F.rms_norm(t, (D,), None, _EPS) for t in (q, k))
+            q, k, v = (t.transpose(1, 2) for t in (q, k, v))
+            y = torch.ops.kvcache.update_and_attend(
+                q, k, v, position.reshape(-1, 1), layer, SCALE, q.dtype
+            )
+            x = x + o(y.transpose(1, 2).reshape(B, T, -1))
+        return x
+
+
+def _stack_manifest(capacity=CAPACITY, max_write=MAX_WRITE) -> dict:
+    return _manifest(
+        maximum_capacity=capacity,
+        max_write=max_write,
+        layers=[
+            (
+                {"layer_id": i, "policy": "flat", "kv_dtype": "q4_gs32_zpf16"}
+                if i in _GlobalLocalStack.GLOBAL
+                else {"layer_id": i, "policy": "ring", "window": WINDOW}
+            )
+            for i in range(4)
+        ],
+    )
+
+
+def _unfused():
+    """The lowering without the q4_gs32_zpf16 store's K prologue."""
+    return mock.patch.object(lower_offgraph_kv, "_store_prologue", lambda _: None)
+
+
+class _InductorNorms(torch.fx.Interpreter):
+    """Runs a lowered program with its graph's RMS norms as Inductor compiles
+    them (``norm``) rather than as eager ATen does."""
+
+    def __init__(self, module, norm):
+        super().__init__(module)
+        self.norm = norm
+
+    def call_function(self, target, args, kwargs):
+        if target == exir_ops.edge.aten.rms_norm.default:
+            x, _, weight, eps = args
+            assert weight is None
+            return self.norm(x, eps)
+        return super().call_function(target, args, kwargs)
+
+
+def _projection_source(node):
+    """The node a store operand views, through view and copy ops."""
+    while node.op == "call_function" and not re.search(
+        r"\bmm\b|addmm", str(node.target)
+    ):
+        assert "rms_norm" not in str(node.target), node
+        node = node.args[0]
+    return node
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+class FusedKNormLoweringTest(unittest.TestCase):
+    """The q4_gs32_zpf16 store takes over each full-attention layer's K norm and head
+    transposes: the lowered program runs no kernels for them, reads K and V
+    from the projection output, and stores the bytes, and computes the
+    outputs, of the lowering that leaves them in the graph, bit for bit on
+    SM8x, with the graph's norms in Inductor's multi-row order (run eagerly,
+    the graph's norms would be ATen's, which round a few rows differently).
+    Elsewhere the store's order may round a few rows differently
+    (``fused_k_norm_row_budget``)."""
+
+    def _edge(self, head_dim=_HEAD_DIM):
+        args = (
+            torch.randn(1, MAX_WRITE, _DIM, device="cuda", dtype=torch.bfloat16),
+            torch.arange(MAX_WRITE, device="cuda"),
+        )
+        t = torch.export.Dim("t", min=1, max=MAX_WRITE)
+        program = torch.export.export(
+            _GlobalLocalStack(head_dim),
+            args,
+            dynamic_shapes=({1: t}, {0: t}),
+            strict=False,
+        )
+        preserved, _ = CudaPartitioner([]).ops_to_not_decompose(program)
+        return to_edge(
+            program,
+            compile_config=EdgeCompileConfig(
+                _check_ir_validity=False, preserve_ops=preserved
+            ),
+        ).exported_program()
+
+    def _lowered(self, fused=True):
+        edge = self._edge()
+        with contextlib.nullcontext() if fused else _unfused():
+            lowered = LowerOffGraphKVPass(_parse(_stack_manifest()))(edge)
+        runtime = {
+            name: torch.zeros(value.shape, device="cuda", dtype=value.dtype)
+            for name, value in lowered.constants.items()
+            if name.startswith(OFFGRAPH_KV_FQN_PREFIX)
+        }
+        return lowered, runtime
+
+    def test_store_takes_over_the_global_layers_k_norm(self) -> None:
+        lowered, _ = self._lowered()
+        graph = lowered.graph
+        targets = [n.target for n in graph.nodes if n.op == "call_function"]
+        # Every Q norm and the local layers' K norms stay.
+        self.assertEqual(targets.count(exir_ops.edge.aten.rms_norm.default), 6)
+        stores = [
+            n for n in graph.nodes if n.target is triton_kernel_wrapper_functional
+        ]
+        self.assertEqual(len(stores), 2)
+        for store in stores:
+            launch = store.kwargs["kwargs"]
+            self.assertTrue(launch["NORM_K"])
+            self.assertEqual(launch["eps"], _EPS)
+            k, v = (_projection_source(launch[a]) for a in ("K_ptr", "V_ptr"))
+            self.assertIs(k, v)
+
+    def test_k_norm_stays_in_the_graph_past_the_fused_norms_head_dim(self) -> None:
+        for head_dim, fused in (
+            (Q4_GS32_ZPF16_KV_NORM_MAX_HEAD_DIM, True),
+            (512, False),
+        ):
+            graph = self._edge(head_dim).graph
+            steps = [
+                n
+                for n in graph.nodes
+                if n.target == exir_ops.edge.kvcache.update_and_attend.default
+            ]
+            self.assertEqual(len(steps), 4)
+            for step in steps:
+                prologue = lower_offgraph_kv._store_prologue(step)
+                self.assertEqual(prologue.k_norm_eps, _EPS if fused else None)
+                # Unfused, the store reads the graph's normalized K.
+                self.assertEqual(
+                    prologue.k.target == exir_ops.edge.aten.rms_norm.default,
+                    not fused,
+                )
+
+    def test_lowered_program_matches_the_unfused_lowering(self) -> None:
+        programs = []
+        for fused in (True, False):
+            lowered, runtime = self._lowered(fused)
+            lowered.constants.update(runtime)
+            programs.append((lowered.module(), runtime))
+        g = torch.Generator(device="cuda").manual_seed(5)
+        exact = fused_k_norm_is_exact()
+        with inductor_rms_norms() as norm:
+            for step, groups in enumerate(BATCHED_SEQUENCE_STEPS):
+                seq_ids = [seq for seq, _, length in groups for _ in range(length)]
+                position = torch.cat(
+                    [torch.arange(s, s + n, device="cuda") for _, s, n in groups]
+                )
+                x = torch.randn(1, len(seq_ids), _DIM, generator=g, device="cuda")
+                seq_cols, seq_info = batched_sequence_plan(
+                    seq_ids, position, MAX_WRITE, MAX_SEGMENTS, MAX_SEQS
+                )
+                outs = []
+                for module, runtime in programs:
+                    runtime[OFFGRAPH_KV_SEQ_COLS_FQN].copy_(seq_cols)
+                    runtime[OFFGRAPH_KV_SEQ_INFO_FQN].copy_(seq_info)
+                    outs.append(
+                        _InductorNorms(module, norm).run(x.bfloat16(), position)
+                    )
+                (_, fused), (_, unfused) = programs
+                if exact:
+                    self.assertTrue(torch.equal(*outs), step)
+                else:
+                    torch.testing.assert_close(*outs, atol=2e-2, rtol=2e-2)
+                for name, value in fused.items():
+                    if exact or "layer_" not in name:
+                        self.assertTrue(torch.equal(value, unfused[name]), name)
+                        continue
+                    rows = (value != unfused[name]).flatten(2).any(-1)
+                    budget = max(1, fused_k_norm_row_budget(rows.numel()))
+                    self.assertLessEqual(int(rows.sum()), budget, (step, name))
+
+
 class Q4Gs32Zpf16CompileTest(unittest.TestCase):
     """AOTI compiles the q4_gs32_zpf16 store into the runtime-owned storage and the
     attention over it, for a static one-token method and a dynamic one: every
@@ -435,3 +656,67 @@ class Q4Gs32Zpf16CompileTest(unittest.TestCase):
         self.assertNotRegex(
             code, rf"aoti_torch_(copy_|clone)\w*\({OFFGRAPH_KV_FQN_PREFIX}"
         )
+
+    def _stack_code(self, fused):
+        """AOTI code of the stack's static one-token and dynamic methods."""
+        manifest = json.dumps(_stack_manifest(512, 32)).encode()
+        module = _GlobalLocalStack()
+
+        def args(n):
+            x = torch.randn(1, n, _DIM, device="cuda", dtype=torch.bfloat16)
+            return x, torch.arange(n, device="cuda")
+
+        t = torch.export.Dim("t", min=2, max=32)
+        programs = {
+            "decode": torch.export.export(module, args(1), strict=True),
+            "prefill": torch.export.export(
+                module, args(8), dynamic_shapes=({1: t}, {0: t}), strict=True
+            ),
+        }
+
+        def specs(name):
+            return [
+                CudaBackend.generate_method_name_compile_spec(name),
+                CompileSpec(OFFGRAPH_KV_COMPILE_SPEC, manifest),
+                CompileSpec(OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC, b"1:0"),
+                CompileSpec("low_memory_mode", b"ON"),
+            ]
+
+        with contextlib.nullcontext() if fused else _unfused(), inductor_config.patch(
+            {"aot_inductor.precompile_headers": False}
+        ):
+            _, code = run_and_get_cpp_code(
+                to_edge_transform_and_lower,
+                programs,
+                partitioner={name: [CudaPartitioner(specs(name))] for name in programs},
+                compile_config=EdgeCompileConfig(_check_ir_validity=False),
+            )
+        return code
+
+    def test_fused_store_reads_the_projection_in_place(self) -> None:
+        launches = {}
+        for fused in (True, False):
+            code = self._stack_code(fused)
+            calls = re.findall(r"^\s*call_(\w+?)(?:_\d+)?\((.*)\);$", code, re.M)
+            launches[fused] = [name for name, _ in calls if name != "load_constants"]
+            for name, args in calls:
+                # The q4_gs32_zpf16 storage is touched only by its store and its
+                # attention: no separate dequantization (or copy) of it.
+                if re.search(r"__et_offgraph_kv_layer_[13]_", args):
+                    self.assertRegex(
+                        name,
+                        r"^_(q4_gs32_zpf16_kv_store|sdpa_varlen|sdpa_varlen_decode)_kernel$",
+                        fused,
+                    )
+                # The fused store reads K and V in place from the projection
+                # output, in the static and the dynamic method alike.
+                if fused and name == "_q4_gs32_zpf16_kv_store_kernel":
+                    self.assertRegex(
+                        args,
+                        r"^wrap_with_raii_handle_if_needed\(reinterpret_tensor_wrapper"
+                        r"\((buf\d+), .*\bwrap_with_raii_handle_if_needed\("
+                        r"reinterpret_tensor_wrapper\(\1, ",
+                    )
+        fused, unfused = launches[True], launches[False]
+        self.assertEqual(fused.count("_q4_gs32_zpf16_kv_store_kernel"), 4)
+        self.assertLess(len(fused), len(unfused), (unfused, fused))
