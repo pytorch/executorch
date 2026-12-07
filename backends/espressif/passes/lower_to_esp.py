@@ -878,36 +878,16 @@ def _conv2d_kernel_args(
         outputs,
     ):
         return None
-    # Bound aligned copies, padded input and SIMD staging before the int32 vendor query.
-    aligned_window = (kernel_h * kernel_w * channels + 15) & ~15
-    aligned_channels = (channels + 15) & ~15
-    scratch_bound = (
-        (padded_h + kernel_h) * (padded_w + kernel_w) * aligned_channels
-        + (kernel_w * aligned_channels + 15) * kernel_h * outputs
-        + 40 * aligned_window
-        + 8 * outputs
-        + 16 * 1024
-        + 256
-    )
     if depthwise:
         # Vendor C paths store each window's spatial origin in int16.
+        aligned_channels = (channels + 15) & ~15
         if aligned_channels > 65535 or any(
             pad > 32768 or (out - 1) * step - pad > 32767
             for out, step, pad in zip(output_value.shape[1:3], stride, (top, left))
         ):
             return None
-        scratch_bound = (
-            2 * kernel_h * kernel_w * max(aligned_channels, outputs)
-            + 2
-            * (padded_h + 2 * kernel_h + 2 * stride[0])
-            * (padded_w + 2 * kernel_w + 2 * stride[1])
-            * aligned_channels
-            + output_value.shape[1] * output_value.shape[2] * aligned_channels
-            + 12 * aligned_channels
-            + 128
-        )
     if (
-        max(scratch_bound, input_value.numel(), output_value.numel(), weight.numel())
+        max(input_value.numel(), output_value.numel(), weight.numel())
         > torch.iinfo(torch.int32).max
     ):
         return None

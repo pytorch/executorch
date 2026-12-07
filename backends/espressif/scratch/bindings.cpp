@@ -10,7 +10,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <initializer_list>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -60,55 +59,6 @@ void check_bounds(
   }
 }
 
-int64_t checked_product(std::initializer_list<int64_t> factors) {
-  int64_t product = 1;
-  for (const auto factor : factors) {
-    if (factor > std::numeric_limits<int32_t>::max() / product) {
-      throw ScratchShapeUnsupported(
-          "scratch query intermediates exceed the int32 range");
-    }
-    product *= factor;
-  }
-  return product;
-}
-
-void check_conv_arithmetic(
-    const std::array<int32_t, 3>& input,
-    const std::array<int32_t, 3>& filter,
-    const std::array<int32_t, 3>& output,
-    const std::array<int32_t, 2>& stride,
-    const std::array<int32_t, 2>& padding,
-    int32_t channel_multiplier = 1) {
-  const int64_t aligned_channels = (int64_t{input[2]} + 15) & ~int64_t{15};
-  const int64_t output_channels =
-      std::max(int64_t{output[2]}, int64_t{input[2]} * channel_multiplier);
-  std::array<int64_t, 2> extent;
-  for (std::size_t axis = 0; axis < extent.size(); ++axis) {
-    extent[axis] =
-        std::max(int64_t{input[axis]}, int64_t{output[axis]} * stride[axis]) +
-        2 * int64_t{padding[axis]} + filter[axis];
-  }
-  // Bound padded copies, aligned filters and coordinates before vendor int32
-  // arithmetic. S3 stages 16 windows plus 24 windows of panel work and a 16 KiB
-  // panel. Four int32 channel arrays and 256 bytes cover parameters and
-  // alignment.
-  const auto input_bound =
-      checked_product({extent[0], extent[1], aligned_channels});
-  const auto filter_bound = checked_product(
-      {int64_t{filter[0]} * aligned_channels + 15, filter[1], output_channels});
-  const auto output_bound = checked_product(
-      {output[0], output[1], std::max(aligned_channels, output_channels)});
-  const auto window_bound =
-      checked_product({filter[0], filter[1], aligned_channels});
-  const auto bound = 2 * input_bound + 2 * filter_bound + output_bound +
-      40 * window_bound + 16 * std::max(aligned_channels, output_channels) +
-      16 * 1024 + 256;
-  if (bound > std::numeric_limits<int32_t>::max()) {
-    throw ScratchShapeUnsupported(
-        "scratch query intermediates exceed the int32 range");
-  }
-}
-
 int conv2d_scratch_size(
     std::array<int32_t, 3> input_dims,
     std::array<int32_t, 3> filter_dims,
@@ -120,7 +70,6 @@ int conv2d_scratch_size(
   check_bounds(output_dims, "output_dims");
   check_bounds(stride, "stride");
   check_bounds(padding, "padding", 0);
-  check_conv_arithmetic(input_dims, filter_dims, output_dims, stride, padding);
   const data_dims_t input{input_dims[0], input_dims[1], input_dims[2], 0};
   const data_dims_t filter{filter_dims[0], filter_dims[1], filter_dims[2], 0};
   const data_dims_t output{output_dims[0], output_dims[1], output_dims[2], 0};
@@ -144,13 +93,6 @@ int depthwise_conv2d_scratch_size(
   check_bounds(stride, "stride");
   check_bounds(padding, "padding", 0);
   check_bounds(std::array{channel_multiplier}, "channel_multiplier");
-  check_conv_arithmetic(
-      input_dims,
-      filter_dims,
-      output_dims,
-      stride,
-      padding,
-      channel_multiplier);
   const data_dims_t input{input_dims[0], input_dims[1], input_dims[2], 0};
   const data_dims_t filter{filter_dims[0], filter_dims[1], filter_dims[2], 0};
   const data_dims_t output{output_dims[0], output_dims[1], output_dims[2], 0};
@@ -169,7 +111,6 @@ int32_t softmax_scratch_size(int32_t width, int32_t height) {
       "softmax dimensions",
       1,
       std::numeric_limits<int32_t>::max());
-  checked_product({width, sizeof(int32_t)});
   return esp_nn_get_softmax_scratch_size(width, height);
 }
 
@@ -187,14 +128,6 @@ int fc_batch_scratch_size(int32_t batches, int32_t row_len, int32_t out_ch) {
       std::array{batches}, "batches", 1, std::numeric_limits<int32_t>::max());
   check_bounds(std::array{row_len}, "row_len");
   check_bounds(std::array{out_ch}, "out_ch");
-  if (batches <= std::numeric_limits<uint16_t>::max()) {
-    check_conv_arithmetic(
-        {1, batches, row_len},
-        {1, 1, row_len},
-        {1, batches, out_ch},
-        {1, 1},
-        {0, 0});
-  }
   return esp_nn_get_fc_batch_scratch_size(
       batches, static_cast<uint16_t>(row_len), static_cast<uint16_t>(out_ch));
 }

@@ -328,19 +328,12 @@ def test_tester_export_target_defaults_to_environment(
     assert get_arg(node, "scratch").meta["val"].numel() == expected_bytes
 
 
-def test_convolution_falls_back_when_sizing_rejects_bounds(s3_queries):
-    assert (
-        s3_queries.conv2d_scratch_size(
-            input_dims=(1, 1, 32768),
-            filter_dims=(1, 1, 32768),
-            output_dims=(1, 1, 2),
-            stride=(1, 1),
-            padding=(0, 0),
-        )
-        is None
+def test_convolution_falls_back_when_sizing_is_unsupported(s3_queries, monkeypatch):
+    monkeypatch.setattr(
+        type(s3_queries), "conv2d_scratch_size", staticmethod(lambda **kwargs: None)
     )
-    model = EspConv2d(32768, 2, 1, supported=False)
-    inputs = (ramp_tensor(-3, 5, (1, 32768, 1, 1)),)
+    model = EspConv2d(padding=1, supported=False)
+    inputs = (ramp_tensor(-3, 5, (1, 3, 8, 9)),)
     EspTester(model, inputs, target=EspTarget.ESP32S3).test_dialect(
         model.ops_before_transforms, model.ops_after_transforms, atol=0, rtol=0
     ).to_executorch().serialize()

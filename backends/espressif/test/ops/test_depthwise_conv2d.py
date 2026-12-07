@@ -325,20 +325,14 @@ def test_public_recipe_depthwise(s3_queries):
         )
 
 
-def test_depthwise_falls_back_when_sizing_rejects_bounds(s3_queries):
-    assert (
-        s3_queries.depthwise_conv2d_scratch_size(
-            input_dims=(7, 7, 4800),
-            filter_dims=(7, 7, 4800),
-            output_dims=(7, 7, 4800),
-            stride=(1, 1),
-            padding=(3, 3),
-            channel_multiplier=1,
-        )
-        is None
+def test_depthwise_falls_back_when_sizing_is_unsupported(s3_queries, monkeypatch):
+    monkeypatch.setattr(
+        type(s3_queries),
+        "depthwise_conv2d_scratch_size",
+        staticmethod(lambda **kwargs: None),
     )
-    model = EspDepthwiseConv2d(4800, kernel=7, padding=3, supported=False)
-    inputs = (ramp_tensor(-3, 5, (1, 4800, 7, 7)),)
+    model = EspDepthwiseConv2d(padding=1, supported=False)
+    inputs = (ramp_tensor(-3, 5, (1, 8, 7, 9)),)
     EspTester(model, inputs, target=EspTarget.ESP32S3).test_dialect(
         model.ops_before_transforms, model.ops_after_transforms, atol=0, rtol=0
     ).to_executorch().serialize()

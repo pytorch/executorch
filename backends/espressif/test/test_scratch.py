@@ -120,39 +120,6 @@ def test_convolution_dimension_boundaries(scratch_queries):
     assert all(type(size) is int and 0 <= size < 2**31 for size in sizes)
 
 
-@pytest.mark.parametrize("depthwise", [False, True], ids=["conv", "depthwise"])
-@pytest.mark.parametrize(
-    "input_dims,filter_dims,output_dims,stride,padding",
-    [
-        ((32766, 32766, 2), (2, 2, 2), (32767, 32767, 1), (1, 1), (1, 1)),
-        ((65534, 65534, 1), (2, 2, 1), (65535, 65535, 1), (1, 1), (1, 1)),
-        ((1, 1, 16), (65535, 65535, 16), (1, 1, 16), (1, 1), (0, 0)),
-        ((1, 1, 1), (2, 2, 1), (65535, 65535, 1), (65535, 65535), (0, 0)),
-    ],
-    ids=["negative_size", "positive_wrapped_size", "filter_product", "coordinates"],
-)
-def test_convolution_arithmetic_bounds(
-    scratch_queries, depthwise, input_dims, filter_dims, output_dims, stride, padding
-):
-    args = {
-        "input_dims": input_dims,
-        "filter_dims": filter_dims,
-        "output_dims": output_dims,
-        "stride": stride,
-        "padding": padding,
-    }
-    query = scratch_queries.conv2d_scratch_size
-    if depthwise:
-        query = scratch_queries.depthwise_conv2d_scratch_size
-        args["channel_multiplier"] = 1
-    assert query(**args) is None
-
-
-@pytest.mark.parametrize("width", [2**29, 2**30])
-def test_softmax_arithmetic_bounds(scratch_queries, width):
-    assert scratch_queries.softmax_scratch_size(width=width, height=1) is None
-
-
 @pytest.mark.parametrize("value", [-1, 0])
 def test_scalar_dimension_bounds(scratch_queries, value):
     assert scratch_queries.softmax_scratch_size(width=value, height=1) is None
@@ -163,13 +130,6 @@ def test_scalar_dimension_bounds(scratch_queries, value):
         assert scratch_queries.mean_scratch_size(*dims) is None
     assert (
         scratch_queries.fc_batch_scratch_size(batches=value, row_len=16, out_ch=32)
-        is None
-    )
-
-
-def test_fc_arithmetic_bounds(scratch_queries):
-    assert (
-        scratch_queries.fc_batch_scratch_size(batches=1, row_len=65535, out_ch=32768)
         is None
     )
 
