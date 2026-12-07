@@ -36,6 +36,7 @@ from executorch.backends.qualcomm.utils.check_qnn_version import (
 )
 from executorch.backends.qualcomm.utils.constants import (
     QCOM_AXIS_ORDER,
+    QCOM_FALLBACK_NODE,
     QCOM_PASS_ACTIVATE_KEY,
     QCOM_QUANT_ATTRS,
     QCOM_REQUANTIZE,
@@ -5773,10 +5774,29 @@ class RecomposeRmsNorm:
                     target_pass=_passes.RecomposeRmsNorm,
                     quantizer=quantizer,
                 ).graph_module
-                assertions.assert_target_count(
-                    gm, exir_ops.edge.aten.rms_norm.default, 0
+                normalization_only = (
+                    backend_type == QnnExecuTorchBackendType.kHtpBackend
+                    and quantizer is None
+                    and name
+                    in {
+                        "intermediate_add",
+                        "wrong_weight_shape_scalar_like",
+                        "runtime_weight",
+                    }
                 )
-                assertions.assert_target_count(gm, exir_ops.edge.aten.mean.dim, 1)
+                assertions.assert_target_count(
+                    gm, exir_ops.edge.aten.rms_norm.default, int(normalization_only)
+                )
+                assertions.assert_target_count(
+                    gm, exir_ops.edge.aten.mean.dim, int(not normalization_only)
+                )
+                if normalization_only:
+                    rms_norm = next(
+                        node
+                        for node in gm.graph.nodes
+                        if node.target == exir_ops.edge.aten.rms_norm.default
+                    )
+                    assert rms_norm.args[2] is None
                 if name == "gemma_negative_eps":
                     assertions.assert_target_count(
                         gm,
@@ -5960,7 +5980,8 @@ class ResolveDebugHandle:
     intermediate-tensor debugging can key on it. getitem nodes inherit the
     handle from their producing tuple-output node.
 
-    Runs as the last edge pass (required — validated by _validate_edge_passes).
+    The pass manager runs it last, before only LpaiPartitionFallbackSupport on
+    LPAI.
 
     Handle numbering is assigned by graph traversal order. The quantized flow
     prepends a dequantize node that takes handle 1, shifting every subsequent
@@ -6105,6 +6126,44 @@ class SeqMSE:
         )
         # convert_pt2e to ensure it doesn't break the module.
         convert_pt2e(prepared)
+
+
+class TagPositionalSinCos:
+    class _TimestepEmbedding(torch.nn.Module):
+        def forward(self, t):
+            angles = t[:, None] * torch.linspace(1, 1000, 8)
+            return torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1)
+
+    @staticmethod
+    @unpack_pass_fixtures
+    def test(
+        quantizer,
+        compile_spec,
+        backend_type: QnnExecuTorchBackendType,
+        pass_pipeline: PassPipeline,
+    ):
+        gm = pass_pipeline.lower_edge_ep(
+            module=TagPositionalSinCos._TimestepEmbedding(),
+            sample_input=(torch.tensor([1.0, 500.0]),),
+            backend_type=backend_type,
+            compile_spec=compile_spec,
+            target_pass=_passes.TagPositionalSinCos,
+            quantizer=quantizer,
+        ).graph_module
+        tagged = {
+            node.target for node in gm.graph.nodes if node.meta.get(QCOM_FALLBACK_NODE)
+        }
+        # Float16 HTP computes a float angle in float16, so it moves the sin,
+        # the cos and the ops of their angle to CPU. Quantized ops stay.
+        if quantizer is None:
+            assert {
+                exir_ops.edge.aten.sin.default,
+                exir_ops.edge.aten.cos.default,
+                exir_ops.edge.aten.mul.Tensor,
+            } <= tagged, tagged
+            assert exir_ops.edge.aten.cat.default not in tagged
+        else:
+            assert not tagged, tagged
 
 
 class TagQuantIO:

@@ -1845,7 +1845,10 @@ struct ServingRuntime::Impl {
                 batching::InitializationState::Ready,
         config_.max_context_length,
         config_.max_sessions,
-        sessions_.size()};
+        sessions_.size(),
+        !valid_config_ ||
+            runner_->initialization_state() ==
+                batching::InitializationState::Failed};
   }
 
   void shutdown() {

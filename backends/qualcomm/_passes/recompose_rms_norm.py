@@ -9,13 +9,22 @@ import numbers
 import operator
 
 import torch
-from executorch.backends.qualcomm._passes.utils import copy_meta, find_patterns
-from executorch.backends.qualcomm.builders.node_visitor import dq_ops
+from executorch.backends.qualcomm._passes.utils import (
+    copy_meta,
+    find_patterns,
+    get_runtime_inputs,
+)
+from executorch.backends.qualcomm.builders.node_visitor import (
+    dq_ops,
+    QNN_TENSOR_TYPE_MAP,
+)
 from executorch.backends.qualcomm.builders.utils import is_parameter
+from executorch.backends.qualcomm.partition.utils import get_backend_info
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
 from executorch.exir.pass_base import ExportPass, PassResult
 from executorch.exir.passes import dead_code_elimination_pass
+from executorch.exir.passes.constant_prop_pass import _nodes_written_in_place
 from torch._functorch._aot_autograd.descriptors import BufferAOTInput, ParamAOTInput
 from torch._subclasses.fake_tensor import FakeTensor
 
@@ -31,15 +40,6 @@ SCALAR_WRAPPER_TARGETS = {
     torch.ops.aten.detach.default,
     torch.ops.aten.detach_.default,
     torch.ops.aten.lift_fresh_copy.default,
-}
-
-TO_DTYPE_TARGETS = {
-    exir_ops.edge.aten.to.dtype,
-    torch.ops.aten.to.dtype,
-}
-
-DIM_ORDER_COPY_TARGETS = {
-    exir_ops.edge.dim_order_ops._to_dim_order_copy.default,
 }
 
 VIEW_TARGETS = {
@@ -110,25 +110,6 @@ def _tensor_dtype(node):
     return value.dtype if value is not None else None
 
 
-def _is_cast_wrapper(node):
-    if not _is_call(node) or node.target not in (
-        TO_DTYPE_TARGETS | DIM_ORDER_COPY_TARGETS
-    ):
-        return False
-    source = node.args[0]
-    source_value = source.meta.get("val") if _is_node(source) else None
-    result_value = node.meta.get("val")
-    if source_value is None or result_value is None:
-        return False
-    if source_value.shape != result_value.shape:
-        return False
-    if node.target in DIM_ORDER_COPY_TARGETS:
-        dim_order = node.kwargs.get("dim_order")
-        if dim_order is not None and list(dim_order) != list(range(source_value.dim())):
-            return False
-    return True
-
-
 def _get_scalar(value, lifted_tensor_constants=None):
     while _is_node(value) and value.target in SCALAR_WRAPPER_TARGETS:
         value = value.args[0]
@@ -152,8 +133,8 @@ def _get_scalar(value, lifted_tensor_constants=None):
     return None
 
 
-def _writes_only_fresh_activations(node):
-    """Recognize writes that cannot change a scalar's state or alias."""
+def _writes_only_fresh_activations(node, buffer_names):
+    """Recognize writes that cannot change a lifted scalar constant."""
     schema = node.target._schema
     for index, argument in enumerate(schema.arguments):
         if argument.alias_info is None or not argument.alias_info.is_write:
@@ -163,6 +144,8 @@ def _writes_only_fresh_activations(node):
             if index < len(node.args)
             else node.kwargs.get(argument.name)
         )
+        if _is_node(value) and value.op == "placeholder" and value.name in buffer_names:
+            continue
         if (
             not _is_call(value)
             or value.target in SCALAR_WRAPPER_TARGETS
@@ -187,13 +170,31 @@ class RecomposeRmsNorm(ExportPass):
     Merge decomposed operators back to one super node.
     """
 
-    def __init__(self, quantization_capture=False, edge_program=None):
+    def __init__(
+        self,
+        quantization_capture=False,
+        edge_program=None,
+        compiler_specs=None,
+        skip_node_id_set=None,
+        skip_node_op_set=None,
+    ):
         super(RecomposeRmsNorm, self).__init__()
+        self.skip_node_id_set = skip_node_id_set or set()
+        self.skip_node_op_set = skip_node_op_set or set()
+        self.may_be_htp, self.htp_fp16, _ = get_backend_info(compiler_specs)
+        self.skip_targets = [
+            exir_ops.edge.aten.to.dtype,
+            exir_ops.edge.aten._to_copy.default,
+            exir_ops.edge.dim_order_ops._to_dim_order_copy.default,
+        ]
         self.rms_norm_target = exir_ops.edge.aten.rms_norm.default
         self.quantization_capture = quantization_capture
         self.edge_program = edge_program
         self.lifted_tensor_constants = {}
+        self.allow_literal_scalars = False
         self.allow_buffer_scalars = False
+        self.written_values = set()
+        self.written_buffer_targets = set()
         if edge_program is not None:
             # FP export keeps lifted tensor literals in ExportedProgram.constants,
             # rather than attaching them to the placeholder's FakeTensor metadata.
@@ -206,6 +207,11 @@ class RecomposeRmsNorm(ExportPass):
                     self.lifted_tensor_constants[node_name] = constant
         if quantization_capture:
             self.rms_norm_target = torch.ops.aten.rms_norm.default
+            self.skip_targets = [
+                torch.ops.aten.to.dtype,
+                torch.ops.aten.to.device,
+                torch.ops.aten.type_as.default,
+            ]
 
     def _get_rms_scalar(self, operand, *, exponent=False):
         while _is_node(operand) and operand.target in SCALAR_WRAPPER_TARGETS:
@@ -213,7 +219,14 @@ class RecomposeRmsNorm(ExportPass):
         if not _is_node(operand):
             return _get_scalar(operand)
         descriptor = operand.meta.get("desc")
-        if not self.allow_buffer_scalars or isinstance(descriptor, ParamAOTInput):
+        if (
+            isinstance(descriptor, ParamAOTInput)
+            or operand in self.written_values
+            or (
+                isinstance(descriptor, BufferAOTInput)
+                and descriptor.target in self.written_buffer_targets
+            )
+        ):
             return None
         if operand.op == "placeholder" and self.edge_program is not None:
             signature = self.edge_program.graph_signature
@@ -222,9 +235,15 @@ class RecomposeRmsNorm(ExportPass):
                 or operand.name in signature.inputs_to_parameters
             ):
                 return None
-        scalar = _get_scalar(operand, self.lifted_tensor_constants)
-        if scalar is not None:
-            return scalar
+        if self.allow_literal_scalars:
+            scalar = _get_scalar(operand, self.lifted_tensor_constants)
+            if scalar is not None:
+                return scalar
+        if not self.allow_buffer_scalars:
+            return None
+        return self._get_buffer_scalar(operand, descriptor, exponent)
+
+    def _get_buffer_scalar(self, operand, descriptor, exponent):
         if operand.op == "placeholder" and self.edge_program is not None:
             target = self.edge_program.graph_signature.inputs_to_buffers.get(
                 operand.name,
@@ -248,43 +267,27 @@ class RecomposeRmsNorm(ExportPass):
             return _get_scalar(value)
         return None
 
-    def _is_fp32_upcast(self, node):
-        if not _is_cast_wrapper(node):
+    def _is_cast(self, node, dtype):
+        """
+        Whether the node is a cast that changes nothing but the dtype, to a
+        dtype at least as wide as `dtype` and at most float32. A narrower cast
+        rounds the values, which the rebuilt rms_norm in `dtype` would not do,
+        and rms_norm computes in float32 at most.
+        """
+        if not _is_call(node) or node.target not in self.skip_targets:
             return False
+        source, cast = node.args[0].meta["val"], node.meta["val"]
         return (
-            _tensor_dtype(node.args[0]) in {torch.float16, torch.bfloat16}
-            and _tensor_dtype(node) == torch.float32
+            torch.promote_types(cast.dtype, dtype) == cast.dtype
+            and torch.promote_types(cast.dtype, torch.float32) == torch.float32
+            and (cast.layout, cast.device, cast.dim_order())
+            == (source.layout, source.device, source.dim_order())
         )
 
-    def _get_wildcard_path(self, last_mul, outer_mul):
-        def find_path(node, remaining):
-            if node is outer_mul:
-                return []
-            if remaining == 0 or not _is_cast_wrapper(node):
-                return None
-            path = find_path(node.args[0], remaining - 1)
-            return None if path is None else [node, *path]
-
-        for arg in last_mul.args:
-            path = find_path(arg, 3)
-            if path is not None:
-                return path
-        return None
-
-    def _is_known_output_cast_path(self, path, square):
-        normalized_input = square.args[0]
-        if not self._is_fp32_upcast(normalized_input):
-            return all(
-                _tensor_dtype(node.args[0]) == _tensor_dtype(node) for node in path
-            )
-        input_dtype = _tensor_dtype(normalized_input.args[0])
-        if not path or _tensor_dtype(path[0]) != input_dtype:
-            return False
-        return all(
-            _tensor_dtype(node.args[0]) in {torch.float32, input_dtype}
-            and _tensor_dtype(node) in {torch.float32, input_dtype}
-            for node in path
-        )
+    def _strip_casts(self, node, dtype):
+        while self._is_cast(node, dtype):
+            node = node.args[0]
+        return node
 
     def _is_last_dim_reduction(self, mean, input_node):
         input_val = input_node.meta.get("val")
@@ -319,7 +322,10 @@ class RecomposeRmsNorm(ExportPass):
             return None
 
         if _is_mul(square):
-            if len(square.args) != 2 or square.args[0] is not square.args[1]:
+            dtype = _tensor_dtype(outer_mul)
+            if len(square.args) != 2 or self._strip_casts(
+                square.args[0], dtype
+            ) is not self._strip_casts(square.args[1], dtype):
                 return None
         elif not (
             _is_pow(square) and self._get_rms_scalar(square.args[1], exponent=True) == 2
@@ -327,13 +333,10 @@ class RecomposeRmsNorm(ExportPass):
             return None
 
         outer_inputs = [arg for arg in outer_mul.args if arg is not inverse_sqrt]
-        if len(outer_inputs) != 1 or outer_inputs[0] is not square.args[0]:
-            return None
-
-        wildcard_path = self._get_wildcard_path(last_mul, outer_mul)
-        if wildcard_path is None or not self._is_known_output_cast_path(
-            wildcard_path, square
-        ):
+        dtype = _tensor_dtype(outer_mul)
+        if len(outer_inputs) != 1 or self._strip_casts(
+            outer_inputs[0], dtype
+        ) is not self._strip_casts(square.args[0], dtype):
             return None
 
         if not self._is_last_dim_reduction(mean, square.args[0]):
@@ -374,6 +377,8 @@ class RecomposeRmsNorm(ExportPass):
 
     def _is_static_weight(self, node):
         source = node.args[0] if _is_dq(node) else node
+        if source in self.runtime_placeholders:
+            return False
         return (
             _is_get_attr(source)
             or isinstance(source.meta.get("desc"), (ParamAOTInput, BufferAOTInput))
@@ -416,33 +421,161 @@ class RecomposeRmsNorm(ExportPass):
                 and len(arg_val.shape) == 1
                 and list(arg_val.shape) == [input_val.shape[-1]]
             ):
-                return weight, list(arg_val.shape)
-        return None, None
+                return weight
+        return None
+
+    def _is_skipped(self, input_node, output_node, gamma_node):
+        """
+        Whether the partitioner would skip rms_norm, or a node that rebuilding
+        `output_node` on `input_node` removes: one that only feeds it.
+        """
+        if self.rms_norm_target.__name__ in self.skip_node_op_set:
+            return True
+        replaced, nodes = set(), [output_node]
+        while nodes:
+            node = nodes.pop()
+            if (
+                node in replaced
+                or node in (input_node, gamma_node)
+                or node.op != "call_function"
+                or not (node is output_node or node.users.keys() <= replaced)
+            ):
+                continue
+            if (
+                node.name in self.skip_node_id_set
+                or node.target.__name__ in self.skip_node_op_set
+            ):
+                return True
+            replaced.add(node)
+            nodes.extend(node.all_input_nodes)
+        return False
+
+    def _get_input(self, pattern, dtype, output_node, gamma_node=None):
+        """
+        The tensor to rebuild `output_node` on as an rms_norm in `dtype`, or
+        None if there is none. rms_norm returns its input's dtype, so the input
+        has to be in `dtype`. Unless the norm is about to be quantized, QNN also
+        needs a type for it, and for HTP the norm must not be in a partition
+        that reads only constants, which HTP drops. The pass cannot see the
+        partitions, so it rebuilds only a norm whose input reads a runtime
+        input: later passes that fold constants or move ops to CPU can then
+        change its partition, but not leave it without a runtime value. And
+        the partitioner must not skip a node the rebuild removes. These last
+        two hold because rms_norm has no CPU kernel to fall back on. A norm
+        left decomposed this way relies on ConstantFolding to compute it in
+        float32: with ConstantFolding off, HTP float16 runs it in float16,
+        which can overflow.
+        """
+        input_node = pattern[6].args[0]
+        while self._is_cast(input_node, dtype) and (
+            input_node.meta["val"].dtype != dtype
+            or input_node.args[0].meta["val"].dtype == dtype
+        ):
+            input_node = input_node.args[0]
+        if (
+            input_node.meta["val"].dtype != dtype
+            or input_node.meta["val"].shape != output_node.meta["val"].shape
+            or (
+                not self.quantization_capture
+                and (
+                    dtype not in QNN_TENSOR_TYPE_MAP
+                    or (self.may_be_htp and output_node not in self.reads_runtime_input)
+                )
+            )
+            or self._is_skipped(input_node, output_node, gamma_node)
+        ):
+            return None
+        return input_node
+
+    def _find_nodes_reading_runtime_inputs(self, graph):
+        # A captured graph may come without the program, and then every
+        # placeholder counts.
+        runtime_inputs = (
+            None if self.edge_program is None else get_runtime_inputs(self.edge_program)
+        )
+        self.runtime_placeholders = {
+            node
+            for node in graph.nodes
+            if node.op == "placeholder"
+            and (runtime_inputs is None or node.name in runtime_inputs)
+        }
+        self.reads_runtime_input = set()
+        for node in graph.nodes:
+            if (
+                node in self.runtime_placeholders
+                or not self.reads_runtime_input.isdisjoint(node.all_input_nodes)
+            ):
+                self.reads_runtime_input.add(node)
+
+    def _get_norm_input(self, pattern, gamma_node):
+        last_mul_node = pattern[0]
+        dtype = last_mul_node.meta["val"].dtype
+        # The "*" in the patterns can match any op, but only casts may sit
+        # between the normalization and the weight.
+        if not any(
+            self._strip_casts(arg, dtype) is pattern[2] for arg in last_mul_node.args
+        ):
+            return None
+        return self._get_input(pattern, dtype, last_mul_node, gamma_node)
 
     def call(self, graph_module: torch.fx.GraphModule):
+        assert (
+            self.quantization_capture or self.edge_program is not None
+        ), "RecomposeRmsNorm needs edge_program to tell a weight from an input."
         graph = graph_module.graph
+        graph.eliminate_dead_code()
+        self._find_nodes_reading_runtime_inputs(graph)
         graphs = (
             (graph,) if self.edge_program is None else (graph, self.edge_program.graph)
         )
         # A write can change a scalar through an alias. Keep checking the
         # original graph too, but allow writes to fresh activation results
         # (e.g. Gemma's final hidden_states *= layer_scalar).
-        self.allow_buffer_scalars = not (
-            self.edge_program is not None
-            and self.edge_program.graph_signature.buffers_to_mutate
-        ) and all(
+        buffer_names = (
+            self.edge_program.graph_signature.inputs_to_buffers
+            if self.edge_program is not None
+            else {}
+        )
+        self.written_values = set().union(
+            *(
+                _nodes_written_in_place(source_graph.owning_module)
+                for source_graph in graphs
+            )
+        )
+        self.written_buffer_targets = {
+            buffer_names[node.name]
+            for node in self.written_values
+            if node.name in buffer_names
+        }
+        self.allow_literal_scalars = all(
             node.target in SCALAR_WRAPPER_TARGETS
             or node.target is operator.getitem
             or (
                 isinstance(node.target, (torch._ops.OpOverload, EdgeOpOverload))
                 and (
                     not node.target._schema.is_mutable
-                    or _writes_only_fresh_activations(node)
+                    or _writes_only_fresh_activations(node, buffer_names)
                 )
             )
             for source_graph in graphs
             for node in source_graph.nodes
             if node.op not in {"placeholder", "get_attr", "output"}
+        )
+        self.allow_buffer_scalars = (
+            self.allow_literal_scalars
+            and not (
+                self.edge_program is not None
+                and self.edge_program.graph_signature.buffers_to_mutate
+            )
+            and all(
+                _writes_only_fresh_activations(node, {})
+                for source_graph in graphs
+                for node in source_graph.nodes
+                if node.op == "call_function"
+                and isinstance(node.target, (torch._ops.OpOverload, EdgeOpOverload))
+                and node.target._schema.is_mutable
+                and node.target not in SCALAR_WRAPPER_TARGETS
+            )
         )
 
         # Root Mean Square normalization math equivalent implementation
@@ -466,42 +599,39 @@ class RecomposeRmsNorm(ExportPass):
             rms_norm_pattern, eps = match
 
             last_mul_node = rms_norm_pattern[0]
-            outer_mul = rms_norm_pattern[2]
-            normalized_input = rms_norm_pattern[-1].args[0]
+            gamma_node = self._get_rms_norm_weight(
+                last_mul_node, rms_norm_pattern[2], rms_norm_pattern[6].args[0]
+            )
             input_node = (
-                normalized_input.args[0]
-                if self._is_fp32_upcast(normalized_input)
-                else normalized_input
+                self._get_norm_input(rms_norm_pattern, gamma_node)
+                if gamma_node is not None
+                else None
             )
-            if _tensor_dtype(last_mul_node) != _tensor_dtype(input_node):
+            dtype = _tensor_dtype(rms_norm_pattern[2])
+            if input_node is None and self.htp_fp16 and dtype == torch.float32:
+                # Preserve float32 accumulation when the weight or output cast
+                # prevents rebuilding the entire norm for HTP float16.
+                output_node, gamma_node = rms_norm_pattern[2], None
+                input_node = self._get_input(rms_norm_pattern, dtype, output_node)
+            else:
+                output_node = last_mul_node
+            if input_node is None:
                 continue
-            gamma_node, gamma_shape = self._get_rms_norm_weight(
-                last_mul_node, outer_mul, input_node
-            )
-            if gamma_node is None:
-                logger.debug(
-                    "Rejected RMS norm candidate %s: no non-scalar weight",
-                    last_mul_node.name,
-                )
+            input_shape = list(input_node.meta["val"].shape)
+            if not 0 < len(input_shape) <= 4 or not all(
+                isinstance(dim, int) for dim in input_shape
+            ):
                 continue
 
-            with graph.inserting_before(last_mul_node):
-                # args schema
-                # (Tensor input, int[] normalized_shape, Tensor? weight=None, float? eps=None) -> Tensor
+            with graph.inserting_before(output_node):
                 rms_node = graph.create_node(
                     "call_function",
                     self.rms_norm_target,
-                    (
-                        input_node,
-                        gamma_shape,
-                        gamma_node,
-                        eps,
-                    ),
+                    (input_node, input_shape[-1:], gamma_node, eps),
                 )
-                rms_node.meta = copy_meta(last_mul_node.meta)
-                users = last_mul_node.users.copy()
-                for user in users:
-                    user.replace_input_with(last_mul_node, rms_node)
+            output_node.replace_all_uses_with(rms_node)
+            rms_node.meta = copy_meta(output_node.meta)
+            graph.eliminate_dead_code()
 
         dead_code_elimination_pass(graph_module)
         return PassResult(graph_module, True)

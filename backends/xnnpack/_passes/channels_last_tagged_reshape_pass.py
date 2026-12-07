@@ -86,6 +86,7 @@ class ChannelsLastTaggedReshapePass(XNNPACKPass):
     # Set of ops that require memory format to be NCHW
     memory_sensitive_ops_nchw = {
         exir_ops.edge.aten.squeeze_copy.dim,
+        exir_ops.edge.aten.squeeze_copy.dims,
         exir_ops.edge.aten.unsqueeze_copy.default,
         exir_ops.edge.aten.linear.default,
         # XNNPACK softmax normalizes over the innermost dim, which is C in NHWC.
