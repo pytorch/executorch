@@ -74,14 +74,13 @@ void dispatch_dtype([[maybe_unused]] const char* name, Body& body) {
 } // namespace internal
 
 /** EXPERIMENTAL: Compile-time dtype policies for ET_SELECTIVE_SWITCH. */
-using DtypeMask ET_EXPERIMENTAL = uint64_t;
+using DtypeMask = uint64_t;
 
 /** EXPERIMENTAL: An unrestricted dtype policy. */
-ET_EXPERIMENTAL constexpr uint64_t kAllDtypes = internal::kAllDtypes;
+constexpr uint64_t kAllDtypes = internal::kAllDtypes;
 
 /** EXPERIMENTAL: Returns zero for Undefined and invalid scalar types. */
-ET_EXPERIMENTAL constexpr uint64_t dtype_bit(
-    ::executorch::aten::ScalarType dtype) {
+constexpr uint64_t dtype_bit(::executorch::aten::ScalarType dtype) {
   return internal::dtype_bit(dtype);
 }
 
@@ -258,6 +257,8 @@ ET_EXPERIMENTAL constexpr uint64_t dtype_bit(
 /**
  * EXPERIMENTAL: Dispatch a void body using a constexpr dtype policy.
  * GROUP names an ET_FORALL_<GROUP>_TYPES inventory. NAME is diagnostic only.
+ * A dtype in GROUP but excluded by DTYPES aborts. One outside GROUP fails
+ * CONTEXT with InvalidArgument. Tensor size does not affect selection.
  * Use static constexpr policy locals to avoid captures in nested dispatch.
  */
 #if defined(_MSVC_TRADITIONAL) && _MSVC_TRADITIONAL

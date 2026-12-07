@@ -19,6 +19,7 @@
 
 #include <executorch/kernels/portable/test/NativeFunctions.h>
 #include <executorch/runtime/core/exec_aten/testing_util/tensor_factory.h>
+#include <executorch/runtime/platform/runtime.h>
 #include <executorch/test/utils/DeathTest.h>
 #include <gtest/gtest.h>
 
@@ -95,4 +96,19 @@ TEST(DtypeSelectionTest, CatExcludedFloatDies) {
   auto out = tf.zeros({4});
   KernelRuntimeContext ctx;
   ET_EXPECT_DEATH(torch::executor::native::cat_out(ctx, {in}, 0, out), "");
+}
+
+TEST(DtypeSelectionTest, CatExcludedEmptyInputDies) {
+  executorch::runtime::runtime_init();
+  TensorFactory<ScalarType::Char> selected;
+  TensorFactory<ScalarType::Byte> excluded;
+  auto first = selected.make({2}, {1, 2});
+  auto empty = excluded.zeros({0});
+  const std::array<executorch::aten::Tensor, 2> inputs = {first, empty};
+  auto out = selected.zeros({2});
+  KernelRuntimeContext ctx;
+  ET_EXPECT_DEATH(
+      torch::executor::native::cat_out(
+          ctx, {inputs.data(), inputs.size()}, 0, out),
+      "not selected");
 }

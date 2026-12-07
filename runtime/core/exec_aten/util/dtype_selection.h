@@ -29,8 +29,7 @@ namespace executorch {
 namespace kernels {
 
 /** EXPERIMENTAL: Tensor dtype policy derived from this library's selection. */
-ET_EXPERIMENTAL static constexpr uint64_t selected_tensor_dtypes(
-    const char* operator_name) {
+static constexpr uint64_t selected_tensor_dtypes(const char* operator_name) {
 #ifdef EXECUTORCH_SELECTIVE_BUILD_DTYPE
   uint64_t dtypes = 0;
   for (int i = 0; i < static_cast<int>(aten::ScalarType::NumOptions); ++i) {
