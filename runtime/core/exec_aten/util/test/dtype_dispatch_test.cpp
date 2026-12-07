@@ -7,6 +7,8 @@
  */
 
 #include <cstdlib>
+#include <memory>
+#include <utility>
 
 // Exercise policy dispatch while the legacy selection hook is active.
 static int legacy_dispatch_checks = 0;
@@ -32,6 +34,7 @@ class DtypeDispatchTest : public ::testing::Test {
  protected:
   void SetUp() override {
     executorch::runtime::runtime_init();
+    legacy_dispatch_checks = 0;
   }
 };
 
@@ -168,3 +171,183 @@ TEST_F(DtypeDispatchTest, LegacyBodiesAndValueReturnsRemainValid) {
   EXPECT_EQ(result, sizeof(int));
   EXPECT_EQ(legacy_dispatch_checks, 1);
 }
+
+#define CHECK_DISPATCH_GROUP(GROUP)                                      \
+  for (int value = -1; value <= int(ScalarType::NumOptions); ++value) {  \
+    SCOPED_TRACE(::testing::Message() << #GROUP << ": " << value);       \
+    const auto dtype = static_cast<ScalarType>(value);                   \
+    KernelRuntimeContext old_ctx, new_ctx;                               \
+    auto old_type = ScalarType::Undefined;                               \
+    auto new_type = ScalarType::Undefined;                               \
+    ET_SWITCH_##GROUP##_TYPES(dtype, old_ctx, "legacy", T, [&] {         \
+      old_type = executorch::runtime::CppTypeToScalarType<T>::value;     \
+    });                                                                  \
+    ET_SELECTIVE_SWITCH(                                                 \
+        GROUP, kAllDtypes, dtype, new_ctx, "selective", T, [&] {         \
+          new_type = executorch::runtime::CppTypeToScalarType<T>::value; \
+        });                                                              \
+    EXPECT_EQ(old_type, new_type);                                       \
+    EXPECT_EQ(old_ctx.failure_state(), new_ctx.failure_state());         \
+  }
+
+TEST_F(DtypeDispatchTest, StandardGroupsMatchLegacy){
+    CHECK_DISPATCH_GROUP(INT) CHECK_DISPATCH_GROUP(FLOAT)
+        CHECK_DISPATCH_GROUP(FLOATH) CHECK_DISPATCH_GROUP(FLOATHBF16)
+            CHECK_DISPATCH_GROUP(REAL) CHECK_DISPATCH_GROUP(REALH)
+                CHECK_DISPATCH_GROUP(REALB) CHECK_DISPATCH_GROUP(REALHBF16)
+                    CHECK_DISPATCH_GROUP(REALHBBF16) CHECK_DISPATCH_GROUP(QINT)
+                        CHECK_DISPATCH_GROUP(COMPLEX)
+                            CHECK_DISPATCH_GROUP(COMPLEXH)}
+#undef CHECK_DISPATCH_GROUP
+
+#define ET_FORALL_DISPATCH_TEST_TYPES(M) M(float, Float) M(int32_t, Int)
+
+TEST_F(DtypeDispatchTest, NestedCustomAndStandardGroups) {
+  KernelRuntimeContext ctx;
+  static constexpr auto storage = dtype_bit(ScalarType::Half);
+  static constexpr auto compute = dtype_bit(ScalarType::Float);
+  static constexpr auto output = dtype_bit(ScalarType::Bool);
+  bool result = false;
+  ET_SELECTIVE_SWITCH(
+      REALHBBF16, storage, ScalarType::Half, ctx, "storage", Stored, [&] {
+        ET_SELECTIVE_SWITCH(
+            DISPATCH_TEST,
+            compute,
+            ScalarType::Float,
+            ctx,
+            "compute",
+            Compute,
+            [&] {
+              static_assert(std::is_same_v<Compute, float>);
+              ET_SELECTIVE_SWITCH(
+                  REALB, output, ScalarType::Bool, ctx, "output", Out, [&] {
+                    static_assert(std::is_same_v<Out, bool>);
+                    result = Out(Compute(Stored(1.25f)) > Compute(1.0f));
+                  });
+            });
+      });
+  EXPECT_TRUE(result);
+  EXPECT_EQ(ctx.failure_state(), Error::Ok);
+  EXPECT_EQ(legacy_dispatch_checks, 0);
+}
+
+TEST_F(DtypeDispatchTest, CustomGroupRejectsExcludedType) {
+  KernelRuntimeContext ctx;
+  ET_EXPECT_DEATH(
+      ET_SELECTIVE_SWITCH(
+          DISPATCH_TEST,
+          dtype_bit(ScalarType::Float),
+          ScalarType::Int,
+          ctx,
+          "custom",
+          T,
+          [&] { static_assert(std::is_same_v<T, float>); }),
+      "not selected.*custom");
+}
+
+#undef ET_FORALL_DISPATCH_TEST_TYPES
+
+#define ET_FORALL_DISPATCH_TEST_EMPTY_TYPES(M)
+
+TEST_F(DtypeDispatchTest, EmptyInventoryFailsContext) {
+  KernelRuntimeContext ctx;
+  ET_SELECTIVE_SWITCH(
+      DISPATCH_TEST_EMPTY, kAllDtypes, ScalarType::Float, ctx, "empty", T, [&] {
+        T{}.no_such_member();
+      });
+  EXPECT_EQ(ctx.failure_state(), Error::InvalidArgument);
+}
+
+#undef ET_FORALL_DISPATCH_TEST_EMPTY_TYPES
+
+TEST_F(DtypeDispatchTest, EmptyPolicyDoesNotInstantiateBody) {
+  KernelRuntimeContext ctx;
+  ET_EXPECT_DEATH(
+      ET_SELECTIVE_SWITCH(
+          REALHBBF16,
+          0,
+          ScalarType::Float,
+          ctx,
+          "empty",
+          T,
+          [&] { T{}.no_such_member(); }),
+      "not selected");
+}
+
+TEST_F(DtypeDispatchTest, VoidExpressionWithMoveOnlyBody) {
+  KernelRuntimeContext ctx;
+  int constructions = 0;
+  int calls = 0;
+  int result = 0;
+  const auto run = [&]() -> void {
+    return ET_SELECTIVE_SWITCH(
+        INT,
+        dtype_bit(ScalarType::Int),
+        ScalarType::Int,
+        ctx,
+        "move",
+        T,
+        [&, value = std::make_unique<T>(T(++constructions))] {
+          const std::pair<T, T> pair{*value, 2};
+          ++calls;
+          result = pair.first + pair.second;
+        });
+  };
+  run();
+  EXPECT_EQ(constructions, 1);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(result, 3);
+}
+
+TEST_F(DtypeDispatchTest, CallerCanShadowUnqualifiedMaskType) {
+  KernelRuntimeContext ctx;
+  int uint64_t = 0;
+  ET_SELECTIVE_SWITCH(
+      FLOAT, kAllDtypes, ScalarType::Float, ctx, "shadow", T, [&] {
+        uint64_t = sizeof(T);
+      });
+  EXPECT_EQ(uint64_t, sizeof(float));
+}
+
+#undef ET_FORALL_FLOAT_TYPES
+#define ET_FORALL_FLOAT_TYPES(M) M(int32_t, Int)
+
+TEST_F(DtypeDispatchTest, RedefinedStandardInventoryIsRespected) {
+  KernelRuntimeContext ctx;
+  int calls = 0;
+  const auto run = [&](ScalarType dtype) {
+    ET_SELECTIVE_SWITCH(FLOAT, kAllDtypes, dtype, ctx, "redefined", T, [&] {
+      static_assert(std::is_same_v<T, int32_t>);
+      ++calls;
+    });
+  };
+  run(ScalarType::Int);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(ctx.failure_state(), Error::Ok);
+  run(ScalarType::Float);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(ctx.failure_state(), Error::InvalidArgument);
+}
+
+#undef ET_FORALL_FLOAT_TYPES
+#define ET_FORALL_FLOAT_TYPES(M) \
+  M(float, Float)                \
+  M(double, Double)              \
+  M(void, Undefined)
+
+TEST_F(DtypeDispatchTest, ZeroBitInventoryEntryRetainsExclusion) {
+  KernelRuntimeContext ctx;
+  ET_EXPECT_DEATH(
+      ET_SELECTIVE_SWITCH(
+          FLOAT,
+          kAllDtypes,
+          ScalarType::Undefined,
+          ctx,
+          "undefined",
+          T,
+          [&] {}),
+      "not selected.*undefined");
+}
+
+#undef ET_FORALL_FLOAT_TYPES
+#define ET_FORALL_FLOAT_TYPES(M) M(float, Float) M(double, Double)

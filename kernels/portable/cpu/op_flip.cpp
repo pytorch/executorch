@@ -69,7 +69,8 @@ Tensor& flip_out(
 
   // @lint-ignore CLANGTIDY facebook-hte-CArray
   static constexpr const char op_name[] = "flip.out";
-  constexpr auto dtypes = executorch::kernels::selected_tensor_dtypes(op_name);
+  static constexpr auto dtypes =
+      executorch::kernels::selected_tensor_dtypes(op_name);
 
   ET_SELECTIVE_SWITCH(
       REALHBBF16, dtypes, in.scalar_type(), ctx, op_name, CTYPE, [&] {

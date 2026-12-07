@@ -71,7 +71,8 @@ Tensor& cat_out(
 
   // @lint-ignore CLANGTIDY facebook-hte-CArray
   ET_DEFINE_OPERATOR_NAME(op_name, "cat.out");
-  constexpr auto dtypes = executorch::kernels::selected_tensor_dtypes(op_name);
+  static constexpr auto dtypes =
+      executorch::kernels::selected_tensor_dtypes(op_name);
 
   if (out_is_complex) {
     // TODO: The current support for complex dtype enforces that input and
