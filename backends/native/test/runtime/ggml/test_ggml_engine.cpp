@@ -43,6 +43,7 @@
 #include <executorch/extension/llm/cache/cache_registry.h>
 #include <executorch/extension/llm/cache/kv_codec.h>
 #include <executorch/runtime/backend/options.h>
+#include <executorch/runtime/platform/runtime.h>
 #include <flatbuffers/flatbuffers.h>
 #include <ggml.h>
 #include <gtest/gtest.h>
@@ -51,6 +52,16 @@ namespace ptn {
 namespace {
 
 namespace fbs = ::native_backend;
+
+class RuntimeInitEnvironment : public ::testing::Environment {
+ public:
+  void SetUp() override {
+    executorch::runtime::runtime_init();
+  }
+};
+
+[[maybe_unused]] ::testing::Environment* const kRuntimeInitEnvironment =
+    ::testing::AddGlobalTestEnvironment(new RuntimeInitEnvironment());
 
 flatbuffers::Offset<
     flatbuffers::Vector<flatbuffers::Offset<flatbuffers::String>>>
