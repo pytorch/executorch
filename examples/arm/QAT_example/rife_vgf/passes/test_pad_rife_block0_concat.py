@@ -79,7 +79,7 @@ def _program(factor=2):
     concat.meta["val"] = inputs[0].meta["val"].new_empty((1, 4, 6, 15))
     conv = graph.call_function(
         TOSA.CONV2D.default,
-        (concat, *constants[:2], [1, 1], [0, 0, 0, 0], [1, 1]),
+        (concat, *constants[:2], [0, 0, 0, 0], [1, 1], [1, 1], -11, 0),
     )
     conv.meta["val"] = inputs[0].meta["val"].new_empty((1, 4, 6, 3), dtype=torch.int32)
     conv.meta["input_qparams"] = {0: SimpleNamespace(zp=-11), 1: SimpleNamespace(zp=0)}
