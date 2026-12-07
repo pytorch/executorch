@@ -1,5 +1,4 @@
-load("@fbcode_macros//build_defs:build_file_migration.bzl", "non_fbcode_target")
-load("@fbsource//tools/build_defs:fb_native_wrapper.bzl", "fb_native")
+load(":sources.bzl", "export_kotlin_sources")
 
 oncall("executorch")
 
@@ -18,14 +17,9 @@ oncall("executorch")
 # added to any NEW subpackage must be added to a glob here explicitly.
 # ASR sources are Gradle-only for now; see README.md.
 
-for src in glob([
+export_kotlin_sources(glob([
     "src/main/java/org/pytorch/executorch/*.kt",
     "src/main/java/org/pytorch/executorch/annotations/*.kt",
     "src/main/java/org/pytorch/executorch/training/*.kt",
     "src/main/java/org/pytorch/executorch/extension/llm/*.kt",
-]):
-    non_fbcode_target(_kind = fb_native.export_file,
-        name = src,
-        src = src,
-        visibility = ["PUBLIC"],
-    )
+]))
