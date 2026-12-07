@@ -400,7 +400,7 @@ class GraphBuilder {
       size_t positional) const;
   void require_only_first_output_used(const Node& node) const;
   static void require_f32(const Node& node, const ggml_tensor* tensor);
-  void lower_bicubic2d_aa(const Node& node);
+  void lower_resize2d_aa(const Node& node);
   void lower_patch_conv3d(const Node& node);
   void lower_convolution(const Node& node);
   void lower_batch_norm(const Node& node);

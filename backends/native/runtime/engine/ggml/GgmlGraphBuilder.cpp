@@ -320,15 +320,18 @@ bool is_input_extent(
       normalize_dim(dim.value, 4) == static_cast<int64_t>(axis);
 }
 
-size_t
-resize_axis_budget(int64_t input, int64_t output_min, int64_t output_max) {
+size_t resize_axis_budget(
+    int64_t input,
+    int64_t output_min,
+    int64_t output_max,
+    int radius) {
   if (input <= 0 || output_max <= 0) {
     return 0;
   }
   // Empty executions are rejected by lowering; bound every nonempty execution.
   output_min = std::max<int64_t>(output_min, 1);
   const double scale = std::max(static_cast<double>(input) / output_min, 1.0);
-  const double bound = 2 * (std::ceil(2 * scale) + 1) + 1;
+  const double bound = 2 * (std::ceil(radius * scale) + 1) + 1;
   const double tap_bound = std::min(static_cast<double>(input), bound);
   if (tap_bound > static_cast<double>(kResizeMaxTapSpan)) {
     throw std::runtime_error("ggml: resize tap span exceeds resource limit");
@@ -349,8 +352,10 @@ resize_axis_budget(int64_t input, int64_t output_min, int64_t output_max) {
 size_t resize_metadata_budget(const Method& method) {
   size_t total = 0;
   for (const Node& node : method.graph.nodes) {
+    const std::string key = op_key(node.target);
+    const bool bilinear = key == "aten._upsample_bilinear2d_aa.default";
     if (!node.is_call() ||
-        op_key(node.target) != "aten._upsample_bicubic2d_aa.default") {
+        (!bilinear && key != "aten._upsample_bicubic2d_aa.default")) {
       continue;
     }
     const auto* input = find_arg(node, "self", 0);
@@ -373,8 +378,8 @@ size_t resize_metadata_budget(const Method& method) {
       }
       const int64_t low =
           out.lower_bounds.empty() ? out.sizes[axis] : out.lower_bounds[axis];
-      const size_t extra =
-          resize_axis_budget(in.sizes[axis], low, out.sizes[axis]);
+      const size_t extra = resize_axis_budget(
+          in.sizes[axis], low, out.sizes[axis], bilinear ? 1 : 2);
       if (extra > kResizeMaxMetadataTensors - total) {
         throw std::runtime_error(
             "ggml: resize metadata exceeds resource limit");
@@ -1077,8 +1082,10 @@ void GraphBuilder::lower(const Node& node) {
     lower_elu(node);
   } else if (key == "aten.sqrt.default") {
     lower_sqrt(node);
-  } else if (key == "aten._upsample_bicubic2d_aa.default") {
-    lower_bicubic2d_aa(node);
+  } else if (
+      key == "aten._upsample_bicubic2d_aa.default" ||
+      key == "aten._upsample_bilinear2d_aa.default") {
+    lower_resize2d_aa(node);
   } else if (
       key == "aten.convolution.default" || key == "aten.conv3d.default") {
     lower_convolution(node);

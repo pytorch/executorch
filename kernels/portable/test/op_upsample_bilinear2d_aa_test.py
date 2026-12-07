@@ -91,6 +91,25 @@ class UpsampleBilinear2dAATest(unittest.TestCase):
             msg=f"ET: {et_result} \n ATen: {aten_result} \n Error: {et_result.to(torch.float) - aten_result.to(torch.float)}",
         )
 
+    def test_nonfinite_values_on_unchanged_axes_channels_last(self):
+        x = torch.arange(24, dtype=torch.float32).reshape(1, 2, 3, 4)
+        x = x.contiguous(memory_format=torch.channels_last)
+        x[0, 0, 1] = torch.tensor([-0.0, torch.nan, torch.inf, -torch.inf])
+        for size in ((3, 4), (3, 7), (5, 4)):
+            with self.subTest(size=size):
+                expected = torch.nn.functional.interpolate(
+                    x, size=size, mode="bilinear", align_corners=False, antialias=True
+                )
+                out = torch.empty_like(expected, memory_format=torch.channels_last)
+                torch.ops.et_test._upsample_bilinear2d_aa(
+                    x, size, False, None, None, out=out
+                )
+                torch.testing.assert_close(out, expected, equal_nan=True)
+                if size == x.shape[-2:]:
+                    self.assertTrue(
+                        torch.equal(out.view(torch.int32), x.view(torch.int32))
+                    )
+
     def test_upsample_bilinear2d_aa_basic_functionality(self):
         """Test basic functionality - function calls work and produce reasonable outputs."""
         # Simple 2x2 -> 4x4 upsampling test to verify function signature fix

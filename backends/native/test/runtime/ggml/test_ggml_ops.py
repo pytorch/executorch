@@ -27,6 +27,7 @@ from executorch.backends.native.examples.hf_llm.export_hf_llm import (
     LastTokenLM,
     native_gdn_rules,
 )
+from executorch.backends.native.test.samples import bilinear_aa
 from executorch.backends.native.test.samples.core_ops import _ScalarTensor
 from executorch.exir.native import to_native
 from executorch.extension.llm.export.gguf import ExportableGGUFTensor
@@ -515,12 +516,18 @@ def _run_ggml(  # noqa: C901
     memory: list[tuple[str, int, int]] | None = None,
     widest: list[int] | None = None,
     key_extents: list[list[int]] | None = None,
+    compile_graph_ops: collections.Counter | None = None,
+    replay_graph_ops: collections.Counter | None = None,
 ):
     """Runs each step's inputs in order on one executable and returns each
     step's outputs as (bytes, shape) pairs. `graph_ops`, if given, collects
     the built graphs' node counts per ggml op; `constant_bytes`, the context's
     constant bytes after each method's compile; `memory`, the context's compute
-    buffer bytes and allocations after each compile and at exit."""
+    buffer bytes and allocations after each compile and at exit. Optional
+    `compile_graph_ops` and `replay_graph_ops` split node counts at the
+    mandatory method-compilation memory boundary.
+    """
+    split_graph_counts = compile_graph_ops is not None or replay_graph_ops is not None
     input_steps, output_steps = [], []
     for step, inputs in enumerate(steps):
         input_paths = []
@@ -546,7 +553,7 @@ def _run_ggml(  # noqa: C901
         command.append(f"--input_sizes={';'.join(map(_shape_text, steps))}")
     if cuda_f32_accumulation_for_testing:
         command.append("--cuda_f32_accumulation_for_testing")
-    if graph_ops is not None or widest is not None or key_extents is not None:
+    if graph_ops is not None or widest is not None or key_extents is not None or split_graph_counts:
         command.append("--print_graph_ops")
     if dequantize_weight_only_for_testing:
         command.append("--dequantize_weight_only_for_testing")
@@ -560,7 +567,7 @@ def _run_ggml(  # noqa: C901
         command.append("--f32_attention_kv_for_testing")
     if not fold_constants:
         command.append("--nofold_constants")
-    if constant_bytes is not None or memory is not None:
+    if constant_bytes is not None or memory is not None or split_graph_counts:
         command.append("--print_memory")
     with as_file(files(__package__) / "ggml_ptn_runner") as runner:
         result = subprocess.run(
@@ -589,6 +596,21 @@ def _run_ggml(  # noqa: C901
             )
         elif line.startswith("ggml mul_mat_id experts x tokens:"):
             graph_ops.update(f"MUL_MAT_ID {shape}" for shape in line.split()[5:])
+    if split_graph_counts:
+        seen_compile = False
+        for line in result.stderr.splitlines():
+            if line.startswith(f"ggml memory after compiling {method}:"):
+                if seen_compile:
+                    raise AssertionError("ggml_ptn_runner repeated the compile boundary")
+                seen_compile = True
+            elif line.startswith("ggml graph ops:"):
+                phase_ops = replay_graph_ops if seen_compile else compile_graph_ops
+                if phase_ops is not None:
+                    phase_ops.update(
+                        {op: int(n) for op, n in (item.split("=") for item in line.split()[3:])}
+                    )
+        if not seen_compile:
+            raise AssertionError("ggml_ptn_runner did not report the compile boundary")
     for line in result.stderr.splitlines() if memory is not None else []:
         if match := re.match(
             r"ggml memory (.+): constants \d+ bytes, compute (\d+) bytes in (\d+)",
@@ -1519,6 +1541,140 @@ class GgmlOpsTest(unittest.TestCase):
                         antialias=True,
                     )
                 ),
+                (torch.rand(1, 3, 13, 17),),
+            )
+
+    def test_bilinear_aa_large_downsample_within_tap_limit(self):
+        self._check(bilinear_aa.Resize((1, 3)), (torch.rand(1, 1, 1, 6000),))
+
+    def test_bilinear_aa_preserved_and_without_custom_ops(self):
+        model = bilinear_aa.Resize((14, 14))
+        inputs = (torch.rand(1, 32, 16, 16),)
+        ep = torch.export.export(model, inputs)
+        self.assertIn(
+            torch.ops.aten._upsample_bilinear2d_aa.vec,
+            {n.target for n in ep.graph_module.graph.nodes},
+        )
+        ops = collections.Counter()
+        self._check(model, inputs, graph_ops=ops, atol=2e-6, rtol=1e-5)
+        self.assertGreater(ops["GET_ROWS"], 0)
+        self.assertGreater(ops["MUL"], 0)
+        self.assertEqual([op for op in ops if "CUSTOM" in op], [])
+
+    def _check_bilinear_aa_extreme_precise(self, case):
+        with tempfile.TemporaryDirectory() as tmp:
+            outdir = Path(tmp)
+            package = outdir / "bilinear_aa_extreme.ptn"
+            ep = torch.export.export(case.model, case.inputs[0])
+            to_native(ep).save(str(package))
+            got = _run_ggml(package, case.inputs, outdir, 1)
+        self.assertEqual(len(got), len(case.inputs))
+        for xs, [(raw, shape)] in zip(case.inputs, got, strict=True):
+            with torch.no_grad():
+                precise = case.model(*(x.double() for x in xs))
+            self.assertEqual(precise.dtype, torch.float64)
+            self.assertEqual(shape, tuple(precise.shape))
+            actual = torch.frombuffer(bytearray(raw), dtype=torch.float32).reshape(shape)
+            self.assertTrue(torch.isfinite(actual).all())
+            self.assertTrue(torch.isfinite(precise).all())
+            error = actual.double() - precise
+            # Use the sample judge's F64 reference scale at cancellation points.
+            self.assertLessEqual(
+                error.abs().max().item(), 1e-5 * precise.abs().max().item()
+            )
+            self.assertLessEqual(
+                error.square().mean().sqrt().item(),
+                1e-5 * precise.square().mean().sqrt().item(),
+            )
+
+    def test_bilinear_aa_static_samples_match_eager(self):
+        for case in bilinear_aa.cases():
+            if case.dynamic_shapes is not None:
+                continue
+            with self.subTest(case=case.name):
+                if case.name.startswith("extreme_"):
+                    self._check_bilinear_aa_extreme_precise(case)
+                else:
+                    self._check(case.model, case.inputs[0], atol=2e-6, rtol=1e-5)
+
+    def test_bilinear_aa_samples_keep_double_reference_precision(self):
+        for case in bilinear_aa.cases():
+            with self.subTest(case=case.name):
+                (x,) = case.inputs[0]
+                precise = torch.func.functional_call(case.model, {}, (x.double(),))
+                self.assertEqual(precise.dtype, torch.float64)
+                torch.testing.assert_close(
+                    precise,
+                    F.interpolate(
+                        x.double(), size=case.model.size, mode="bilinear",
+                        align_corners=False, antialias=True,
+                    ),
+                    atol=0, rtol=0, equal_nan=True,
+                )
+
+    def test_bilinear_aa_dynamic_cache_replay_uses_fresh_values(self):
+        case = next(c for c in bilinear_aa.cases() if c.name == "dynamic_images")
+        self.assertFalse(torch.equal(case.inputs[0][0], case.inputs[1][0]))
+        self.assertFalse(torch.equal(case.inputs[3][0], case.inputs[4][0]))
+        ep = torch.export.export(
+            case.model, case.inputs[0], dynamic_shapes=case.dynamic_shapes
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            outdir = Path(tmp)
+            package = outdir / "bilinear_aa.ptn"
+            to_native(ep).save(str(package))
+            counts, results, compiled = {}, {}, {}
+            for cache in (0, 2):
+                counts[cache] = collections.Counter()
+                compiled[cache] = collections.Counter()
+                results[cache] = _run_ggml(
+                    package, case.inputs, outdir, 1, resize=True,
+                    max_cached_graphs=cache,
+                    compile_graph_ops=compiled[cache], replay_graph_ops=counts[cache],
+                )
+            extra = collections.Counter()
+            for step in (0, 3):
+                _run_ggml(
+                    package, [case.inputs[step]], outdir, 1, resize=True,
+                    max_cached_graphs=0, replay_graph_ops=extra,
+                )
+            self.assertEqual(compiled[0], compiled[2])
+            self.assertEqual(counts[0], counts[2] + extra)
+            self.assertGreater(counts[2]["GET_ROWS"], 0)
+            self.assertEqual([op for op in counts[0] if "CUSTOM" in op], [])
+            self.assertEqual(results[0], results[2])
+            self.assertEqual(len(results[2]), len(case.inputs))
+            for xs, [(raw, shape)] in zip(case.inputs, results[2], strict=True):
+                expected = case.model(*xs)
+                self.assertEqual(shape, tuple(expected.shape))
+                torch.testing.assert_close(
+                    torch.frombuffer(bytearray(raw), dtype=torch.float32).reshape(shape),
+                    expected, atol=2e-6, rtol=1e-5,
+                )
+
+    def test_bilinear_aa_rejects_unacknowledged_modes(self):
+        with self.assertRaisesRegex(AssertionError, "align_corners=False"):
+            self._check(
+                Lambda(lambda x: F.interpolate(
+                    x, size=(7, 11), mode="bilinear", align_corners=True, antialias=True
+                )),
+                (torch.rand(1, 3, 13, 17),),
+            )
+        model = bilinear_aa.Resize((7, 11))
+        for dtype in (torch.float16, torch.bfloat16):
+            inputs = (torch.rand(1, 3, 13, 17).to(dtype),)
+            ep = torch.export.export(model, inputs)
+            with self.subTest(dtype=dtype), tempfile.TemporaryDirectory() as tmp:
+                package = Path(tmp) / "half_bilinear_aa.ptn"
+                to_native(ep).save(str(package))
+                with self.assertRaisesRegex(AssertionError, "F32 NCHW"):
+                    _run_ggml(package, [inputs], Path(tmp), 1)
+        with self.assertRaisesRegex(AssertionError, "without explicit scales"):
+            self._check(
+                Lambda(lambda x: F.interpolate(
+                    x, scale_factor=0.5, mode="bilinear",
+                    align_corners=False, antialias=True,
+                )),
                 (torch.rand(1, 3, 13, 17),),
             )
 

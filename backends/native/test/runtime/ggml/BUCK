@@ -387,6 +387,22 @@ _F16_ATTENTION_KV_ON_GPUS = [
 
 [
     fbcode_target(
+        _kind = runtime.cxx_test,
+        name = "ggml_image_sample_test_cache" + str(cache),
+        args = [
+            "--packages=$(location //executorch/backends/native/test/samples:image_op_samples)",
+            "--device=cpu",
+            "--max_cached_graphs=" + str(cache),
+        ],
+        test_main = "//executorch/backends/native/test/samples:sample_test_main",
+        deps = [":ggml_engine_host"],
+        **TORCH_COMPAT
+    )
+    for cache in [2, 0]
+]
+
+[
+    fbcode_target(
         _kind = runtime.python_test,
         name = "test_ggml_ops" + v["suffix"],
         srcs = ["test_ggml_ops.py"],

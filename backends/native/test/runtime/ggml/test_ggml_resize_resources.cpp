@@ -16,7 +16,11 @@
 namespace ptn::ggml_detail {
 namespace {
 
-Method resize_method(int64_t input, int64_t output, int count = 1) {
+Method resize_method(
+    int64_t input,
+    int64_t output,
+    int count = 1,
+    const char* target = "aten._upsample_bicubic2d_aa.default") {
   Method method;
   method.name = "resize";
   method.graph.values.emplace_back(
@@ -30,7 +34,7 @@ Method resize_method(int64_t input, int64_t output, int count = 1) {
         std::vector<int64_t>{1, 1, 1, output}));
     method.graph.nodes.push_back(Node{
         .name = "resize" + std::to_string(i),
-        .target = "aten._upsample_bicubic2d_aa.default",
+        .target = target,
         .inputs =
             {{"self", TensorArg{0}},
              {"output_size", IntListArg{{1, output}, {}}},
@@ -102,6 +106,39 @@ TEST(GgmlResizeResources, BoundsNonemptyExecutionsWhenOutputLowerBoundIsZero) {
 
 TEST(GgmlResizeResources, AllowsBoundedReservation) {
   const size_t capacity = graph_capacity(resize_method(640, 252), 16);
+  EXPECT_GT(capacity, size_t{16});
+  EXPECT_LT(capacity, kResizeMaxMetadataTensors);
+}
+
+TEST(GgmlResizeResources, BilinearRejectsOversizedTapSpanBeforeMetadataAllocation) {
+  expect_preallocation_rejection(
+      resize_method(100000, 1, 1, "aten._upsample_bilinear2d_aa.default"), "tap span");
+}
+
+TEST(GgmlResizeResources, BilinearRejectsGatherRowsOutsideI32BeforeMetadataAllocation) {
+  expect_preallocation_rejection(
+      resize_method(16, 500000000, 1, "aten._upsample_bilinear2d_aa.default"), "gather rows");
+}
+
+TEST(GgmlResizeResources, BilinearRejectsOversizedMetadataReservationBeforeAllocation) {
+  expect_preallocation_rejection(
+      resize_method(400000, 1000, 1, "aten._upsample_bilinear2d_aa.default"), "resize metadata");
+}
+
+TEST(GgmlResizeResources, BilinearCapsCombinedReservationAcrossResizeNodes) {
+  expect_preallocation_rejection(
+      resize_method(200000, 1000, 4, "aten._upsample_bilinear2d_aa.default"), "resize metadata");
+}
+
+TEST(GgmlResizeResources, BilinearBoundsNonemptyExecutionsWhenOutputLowerBoundIsZero) {
+  Method method = resize_method(100000, 1000, 1, "aten._upsample_bilinear2d_aa.default");
+  method.graph.values.back().tensor_meta().lower_bounds = {1, 1, 1, 0};
+  expect_preallocation_rejection(method, "tap span");
+}
+
+TEST(GgmlResizeResources, BilinearAllowsBoundedReservation) {
+  const size_t capacity = graph_capacity(
+      resize_method(640, 252, 1, "aten._upsample_bilinear2d_aa.default"), 16);
   EXPECT_GT(capacity, size_t{16});
   EXPECT_LT(capacity, kResizeMaxMetadataTensors);
 }
