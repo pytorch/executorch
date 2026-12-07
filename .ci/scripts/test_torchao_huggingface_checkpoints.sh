@@ -173,7 +173,7 @@ if [[ "$TEST_WITH_RUNNER" -eq 1 ]]; then
         -DEXECUTORCH_BUILD_KERNELS_LLM=ON \
         -DEXECUTORCH_BUILD_KERNELS_TORCHAO=${EXECUTORCH_BUILD_KERNELS_TORCHAO} \
         -Bcmake-out .
-    cmake --build cmake-out -j16 --config Release --target install
+    cmake --build cmake-out -j$(( $(nproc 2>/dev/null || sysctl -n hw.ncpu) + 1)) --config Release --target install
 
 
     # Install llama runner
@@ -181,7 +181,7 @@ if [[ "$TEST_WITH_RUNNER" -eq 1 ]]; then
         -DCMAKE_BUILD_TYPE=Release \
         -Bcmake-out/examples/models/llama \
         examples/models/llama
-    cmake --build cmake-out/examples/models/llama -j16 --config Release
+    cmake --build cmake-out/examples/models/llama -j$(( $(nproc 2>/dev/null || sysctl -n hw.ncpu) + 1)) --config Release
 
     # Run the model
     ./cmake-out/examples/models/llama/llama_main --model_path=$MODEL_OUT --tokenizer_path="${HF_MODEL_DIR}/tokenizer.json" --prompt="Once upon a time,"
