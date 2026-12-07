@@ -418,6 +418,7 @@ def define_common_targets(is_fbcode = False):
             "//executorch/...",
         ],
         deps = [
+            ":triton_test_utils",
             "//caffe2:torch",
             "//executorch/backends/cuda:triton_kernels",
             "//executorch/examples/models/muse-glimmer/model:dflash_model",
