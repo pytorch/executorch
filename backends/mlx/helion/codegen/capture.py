@@ -15,8 +15,8 @@ compiled or dispatched; contents do not matter), and arranged for MLX's
 ``mx.fast.metal_kernel`` by ``MetalLaunch.to_mlx``. The spec holds that
 record unchanged.
 
-Imported with Helion when a launch is captured; nothing here runs or times a
-kernel.
+Imported with Helion when a launch is captured (``tools/generate_cache_kernels.py``);
+nothing here runs or times a kernel.
 """
 
 from __future__ import annotations
