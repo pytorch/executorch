@@ -33,7 +33,3 @@ class TestOffGraphKVFormats(unittest.TestCase):
             write_offgraph_kv_formats([])
         with self.assertRaises(ValueError):
             write_offgraph_kv_formats(["bf16", "fp8"])
-
-
-if __name__ == "__main__":
-    unittest.main()
