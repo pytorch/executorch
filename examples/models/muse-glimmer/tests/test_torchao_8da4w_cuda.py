@@ -510,6 +510,64 @@ class Cuda8da4wExportTest(unittest.TestCase):
             self.assertEqual(len(norms), 4 * CONFIG.n_layers + 1, name)
             self.assertTrue(all(v.dtype == torch.float32 for v in norms.values()))
 
+    def test_single_sequence_q4_gs32_zpf16_kv_export(self):
+        """With 8da4w weights the full-attention layers store q4_gs32_zpf16 K/V: every
+        forward's manifest names them, and the program publishes them."""
+        from executorch.backends.cuda.passes.lower_offgraph_kv import (
+            OFFGRAPH_KV_COMPILE_SPEC,
+        )
+        from executorch.exir.lowered_backend_module import get_lowered_submodules
+        from executorch.extension.llm.export.model_metadata import (
+            OFFGRAPH_KV_FORMATS,
+            OFFGRAPH_KV_FORMATS_METHOD,
+        )
+        from executorch.runtime import Runtime, Verification
+
+        with (
+            tempfile.TemporaryDirectory() as ckpt,
+            tempfile.TemporaryDirectory() as out,
+        ):
+            write_checkpoint(ckpt)
+            model, config = load_torchao_model(ckpt, max_seq_len=CONFIG.max_seq_len)
+            kv_dtypes = [
+                "bf16" if CONFIG.layer_window_size(i) else "q4_gs32_zpf16"
+                for i in range(CONFIG.n_layers)
+            ]
+            self.assertEqual({"bf16", "q4_gs32_zpf16"}, set(kv_dtypes))
+            program = export_cuda_batching(
+                model,
+                config,
+                out,
+                max_step_tokens=MAX_STEP,
+                max_cells=MAX_STEP + 1,
+                forward_sizes=(1, 4),
+                device_sampling=False,
+                kv_layout="sequence",
+                max_kv_seqs=1,
+                kv_cache_dtype="q4_gs32_zpf16",
+            )
+            for name in ("forward_1", "forward_4", "forward_others"):
+                (lowered,) = get_lowered_submodules(
+                    program.exported_program(name).graph_module
+                )
+                specs = {spec.key: spec.value for spec in lowered[1].compile_specs}
+                manifest = json.loads(specs[OFFGRAPH_KV_COMPILE_SPEC])
+                self.assertEqual(
+                    kv_dtypes, [layer["kv_dtype"] for layer in manifest["layers"]]
+                )
+                # Exactly the layers whose cache keeps the whole history.
+                self.assertEqual(
+                    [dtype == "q4_gs32_zpf16" for dtype in kv_dtypes],
+                    [layer["policy"] == "flat" for layer in manifest["layers"]],
+                )
+            loaded = Runtime.get().load_program(
+                os.path.join(out, "model.pte"), verification=Verification.Minimal
+            )
+            formats = loaded.load_method(OFFGRAPH_KV_FORMATS_METHOD).execute([])[0]
+            self.assertEqual(
+                formats.tolist(), [OFFGRAPH_KV_FORMATS[d] for d in kv_dtypes]
+            )
+
 
 class Cuda8da4wValidationTest(unittest.TestCase):
     def test_validation(self):

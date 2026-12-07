@@ -144,6 +144,8 @@ fbcode_target(
         "//executorch/exir:lib",
         "//executorch/exir/dialects:lib",
         "//executorch/extension/llm/cache:cache",
+        "//executorch/extension/llm/export:model_metadata",
+        "//executorch/runtime:runtime",
     ],
 )
 
