@@ -83,7 +83,7 @@ class TestMLLMQuantizerAdapter(unittest.TestCase):
         self.assertIs(result, module)
         module.assert_called_once_with(*example_inputs)
 
-    def test_calibrate_prefers_audio_encoder_and_inputs(self):
+    def test_calibrate_routes_each_encoder_and_its_inputs(self):
         audio_encoder = MagicMock(name="audio_encoder")
         vision_encoder = MagicMock(name="vision_encoder")
         tok_embedding = MagicMock(name="tok_embedding")
@@ -122,8 +122,14 @@ class TestMLLMQuantizerAdapter(unittest.TestCase):
             input_ids=text_batch["input_ids"],
             attn_mask=text_batch["attention_mask"],
             tok_embedding=tok_embedding,
-            encoder_module=audio_encoder,
-            encoder_inputs=audio_inputs,
+            encoder_modules={
+                ARTIFACT_AUDIO_ENCODER: audio_encoder,
+                ARTIFACT_VISION_ENCODER: vision_encoder,
+            },
+            encoder_inputs={
+                ARTIFACT_AUDIO_ENCODER: audio_inputs,
+                ARTIFACT_VISION_ENCODER: vision_inputs,
+            },
         )
 
     def test_calibrate_uses_vision_when_audio_is_absent(self):
@@ -160,8 +166,8 @@ class TestMLLMQuantizerAdapter(unittest.TestCase):
             input_ids=text_batch["input_ids"],
             attn_mask=text_batch["attention_mask"],
             tok_embedding=None,
-            encoder_module=vision_encoder,
-            encoder_inputs=vision_inputs,
+            encoder_modules={ARTIFACT_VISION_ENCODER: vision_encoder},
+            encoder_inputs={ARTIFACT_VISION_ENCODER: vision_inputs},
         )
 
     def test_convert_pt2e_delegates_to_torchao(self):

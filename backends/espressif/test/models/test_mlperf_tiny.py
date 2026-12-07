@@ -54,6 +54,7 @@ test_cases = {
     "ds_cnn": ModelCase(
         DSCNNKWSModel,
         {
+            _FQ.constant_pad_nd.default: 1,
             _FQ.convolution.default: 9,
             _FQ.relu.default: 9,
             _FQ.avg_pool2d.default: 1,
@@ -63,22 +64,21 @@ test_cases = {
         {
             _ESP.quantized_conv2d_int8.default: 5,
             _ESP.quantized_depthwise_conv2d_int8.default: 4,
+            _ESP.quantized_avg_pool2d_int8.default: 1,
             _ESP.quantized_linear_int8.default: 1,
             _ESP.quantized_softmax_int8.default: 1,
         },
-        {
-            "aten::avg_pool2d": 1,
-            "aten::constant_pad_nd": 1,
-        },
+        {},
         quantization_ops={
-            "quantized_decomposed::quantize_per_tensor": 2,
-            "quantized_decomposed::dequantize_per_tensor": 2,
+            "quantized_decomposed::quantize_per_tensor": 1,
+            "quantized_decomposed::dequantize_per_tensor": 1,
         },
-        layout_ops={"aten::view_copy": 2, "aten::permute_copy": 2},
+        layout_ops={"aten::view_copy": 2},
     ),
     "resnet8": ModelCase(
         ResNet8Model,
         {
+            _FQ.constant_pad_nd.default: 2,
             _FQ.convolution.default: 9,
             _FQ.relu.default: 7,
             _FQ.add.default: 3,
@@ -93,18 +93,17 @@ test_cases = {
             _ESP.quantized_mean_int8.default: 1,
             _ESP.quantized_softmax_int8.default: 1,
         },
-        {
-            "aten::constant_pad_nd": 2,
-        },
+        {},
         quantization_ops={
-            "quantized_decomposed::quantize_per_tensor": 3,
-            "quantized_decomposed::dequantize_per_tensor": 3,
+            "quantized_decomposed::quantize_per_tensor": 1,
+            "quantized_decomposed::dequantize_per_tensor": 1,
         },
         layout_ops={"aten::view_copy": 2, "aten::permute_copy": 4},
     ),
     "mobilenet_v1_025": ModelCase(
         MobileNetV1025Model,
         {
+            _FQ.constant_pad_nd.default: 5,
             _FQ.convolution.default: 27,
             _FQ.relu.default: 27,
             _FQ.linear.default: 1,
@@ -118,12 +117,10 @@ test_cases = {
             _ESP.quantized_mean_int8.default: 1,
             _ESP.quantized_softmax_int8.default: 1,
         },
-        {
-            "aten::constant_pad_nd": 5,
-        },
+        {},
         quantization_ops={
-            "quantized_decomposed::quantize_per_tensor": 5,
-            "quantized_decomposed::dequantize_per_tensor": 5,
+            "quantized_decomposed::quantize_per_tensor": 1,
+            "quantized_decomposed::dequantize_per_tensor": 1,
         },
         layout_ops={"aten::view_copy": 2, "aten::permute_copy": 1},
     ),
@@ -189,9 +186,16 @@ def test_dialect_mlperf_tiny(model_case):
     not os.environ.get("ESPRESSIF_BUILD_DIR"),
     reason="Set ESPRESSIF_BUILD_DIR to the ESP32 build directory",
 )
+@pytest.mark.parametrize(
+    "select_ops", [True, False], ids=["selected", "default_library"]
+)
 @torch.no_grad()
-def test_implementation_mlperf_tiny(model_case, pytestconfig):
+def test_implementation_mlperf_tiny(model_case, pytestconfig, select_ops):
     _, _, tester = model_case
     tester.test_implementation(
-        pytestconfig.rootpath, atol=1e-6, rtol=1e-5, num_inferences=2
+        pytestconfig.rootpath,
+        atol=1e-6,
+        rtol=1e-5,
+        num_inferences=2,
+        select_ops=select_ops,
     )

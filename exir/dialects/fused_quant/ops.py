@@ -2807,6 +2807,12 @@ def _define_dq_op_q(
 _REDUCE_EXTRAS = "int[1]? dim, bool keepdim=False, ScalarType? dtype=None"
 
 for _name, _inputs, _extras, _aten_op in (
+    (
+        "constant_pad_nd",
+        ("inp",),
+        "SymInt[] pad, Scalar value=0",
+        torch.ops.aten.constant_pad_nd.default,
+    ),
     ("mean.dim", ("inp",), _REDUCE_EXTRAS, torch.ops.aten.mean.dim),
     ("sum.dim_IntList", ("inp",), _REDUCE_EXTRAS, torch.ops.aten.sum.dim_IntList),
     (
