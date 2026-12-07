@@ -481,8 +481,8 @@ The operator-library runner does not link the separate
 `executorch_selected_kernels` or `quantized_ops_lib` registration libraries.
 
 ESP-NN selects its implementation using ESP-IDF's `IDF_TARGET` and its
-kernel configuration. Use `CONFIG_NN_OPTIMIZED=y` for optimized kernels or
-`CONFIG_NN_ANSI_C=y` for reference C kernels.
+kernel configuration. `CONFIG_NN_OPTIMIZED=y` (the default) selects optimized
+kernels; `CONFIG_NN_ANSI_C=y` selects reference C kernels.
 
 For a BundleIO program (`.bpte`), add `-DET_BUNDLE_IO=ON` and the tolerances
 `-DET_ATOL=... -DET_RTOL=...`. The runner then checks the outputs against the

@@ -1,6 +1,6 @@
 # Espressif ESP-NN Backend
 
-The Espressif backend runs int8-quantized models on Espressif ESP32 microcontrollers with [ESP-NN](https://github.com/espressif/esp-nn), Espressif's neural-network kernel library. ESP-NN has SIMD kernels for the ESP32-S3 and portable C kernels for the other chips. Operators that ESP-NN cannot run stay in the program and execute on ExecuTorch's portable and quantized CPU kernels.
+The Espressif backend runs int8-quantized models on Espressif ESP32 microcontrollers with [ESP-NN](https://github.com/espressif/esp-nn), Espressif's neural-network kernel library. Operators that ESP-NN cannot run stay in the program and execute on ExecuTorch's portable and quantized CPU kernels.
 
 ```{note}
 This backend is a prototype under active development. Its APIs, the delegate payload format and the supported operator set may change.
@@ -26,7 +26,7 @@ This backend is a prototype under active development. Its APIs, the delegate pay
 ## Target Requirements
 
 - **ESP32-S3.** This is the primary target, with ESP-NN's SIMD kernels. The backend has been verified on an ESP32-S3 with 16 MB flash and 8 MB octal PSRAM (ESP32-S3-DevKitC-1 N16R8). CI runs on an emulated ESP32-S3 with both ESP-NN's SIMD kernels and its portable C kernels.
-- **Other ESP32 chips.** These use ESP-NN's portable C kernels, which are roughly an order of magnitude slower than the S3's SIMD kernels.
+- **Other ESP32 chips.** See [ESP-NN](https://github.com/espressif/esp-nn) for kernel support on each target.
 - **Memory.** PSRAM is recommended for image models, whose activations rarely fit in internal RAM. Without PSRAM, a model's activations must fit in about 280 KB of internal RAM on the original ESP32.
 - **Software.** ESP-IDF 6.0 or newer, and the `espressif/esp-nn` component. ESP-IDF resolves ESP-NN from the component registry using the dependency range in `idf_component.yml`. Projects can also provide their own ESP-NN checkout through ESP-IDF's component overrides.
 
@@ -263,7 +263,7 @@ The delegate has the following options in menuconfig, under *ExecuTorch ESP-NN b
 | `ESPNN_DELEGATE_DUAL_CORE` | n | Splits large convolutions across both cores. ESP-NN's worker is process-wide. Supported on the ESP32-S3 and ESP32-P4 with ESP-NN's optimized kernels and both cores enabled; elsewhere the runtime prints a warning and runs on one core. |
 | `ESPNN_DELEGATE_PROFILE` | n | Prints a per-operator time table after each delegate's first run. |
 
-ESP-NN selects its kernels from ESP-IDF's target. `CONFIG_NN_OPTIMIZED=y`, the default, uses the SIMD kernels on the ESP32-S3. `CONFIG_NN_ANSI_C=y` selects the portable C reference kernels, for verification and debugging.
+ESP-NN selects its implementation using ESP-IDF's `IDF_TARGET` and its kernel configuration. `CONFIG_NN_OPTIMIZED=y` (the default) selects optimized kernels; `CONFIG_NN_ANSI_C=y` selects reference C kernels.
 
 `executorch::backends::espressif::delegate_stats()`, declared in `espnn/espnn_backend.h`, returns:
 - the number of delegate calls;
