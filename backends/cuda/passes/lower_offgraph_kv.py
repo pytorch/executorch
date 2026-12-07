@@ -10,6 +10,13 @@ import json
 from typing import Any
 
 import torch
+from executorch.backends.cuda.triton.kernels import triton_mutation_cache
+from executorch.backends.cuda.triton.kernels.quant_kv import (
+    kv_format_id,
+    kv_format_spec,
+    KV_FORMATS,
+    q4_gs32_zpf16_kv_store,
+)
 
 # Imported for its registration side effect: the decomposition calls
 # torch.ops.triton.sdpa, which only exists once this module has been loaded.
@@ -48,6 +55,15 @@ OFFGRAPH_KV_SEQ_INFO_FQN = OFFGRAPH_KV_FQN_PREFIX + "seq_info"
 
 # Layouts whose step packs tokens of several sequences on one axis.
 PACKED_LAYOUTS = ("cell", "batched-sequence")
+
+# What a layer's storage holds: BF16 K/V, or q4_gs32_zpf16 packed rows (quant_kv.py),
+# which only the batched-sequence layout writes and reads. Each layer names its
+# own (the manifest's kv_dtype is the default). The pass only declares the
+# storage; the exporter publishes
+# write_offgraph_kv_formats(offgraph_kv_layer_dtypes(manifest))
+# (extension/llm/export/model_metadata.py) so the runtime allocates the same
+# rows.
+KV_DTYPES = tuple(fmt.name for fmt in KV_FORMATS.values())
 
 
 def batched_sequence_max_segments(max_seqs: int) -> int:
@@ -95,6 +111,9 @@ def parse_offgraph_kv_manifest(value: bytes) -> dict[str, Any]:  # noqa: C901
     layout = manifest.setdefault("layout", "sequence")
     if layout not in ("sequence", *PACKED_LAYOUTS):
         raise ValueError(f"invalid off-graph KV layout {layout!r}")
+    kv_dtype = manifest.setdefault("kv_dtype", "bf16")
+    if kv_dtype not in KV_DTYPES:
+        raise ValueError(f"invalid off-graph KV dtype {kv_dtype!r}")
     if layout == "batched-sequence":
         for key in ("max_seqs", "max_segments"):
             if not isinstance(manifest.get(key), int) or manifest[key] <= 0:
@@ -142,9 +161,33 @@ def parse_offgraph_kv_manifest(value: bytes) -> dict[str, Any]:  # noqa: C901
             raise ValueError(f"invalid off-graph cache policy {policy!r}")
         if policy == "ring" and (not isinstance(window, int) or window <= 0):
             raise ValueError("off-graph ring cache requires a positive window")
+        layer_dtype = layer.setdefault("kv_dtype", kv_dtype)
+        if layer_dtype not in KV_DTYPES:
+            raise ValueError(
+                f"invalid off-graph KV dtype {layer_dtype!r} for layer {layer_id}"
+            )
+        if layer_dtype != "bf16" and layout != "batched-sequence":
+            raise ValueError(
+                f"off-graph {layer_dtype} storage (layer {layer_id}) needs the "
+                f"batched-sequence layout, not {layout!r}"
+            )
         by_id[layer_id] = layer
     manifest["layers_by_id"] = by_id
     return manifest
+
+
+def offgraph_kv_layer_dtypes(manifest: dict[str, Any]) -> list[str]:
+    """Each layer's storage, indexed by layer_id as the runtime's layers are.
+
+    ``manifest`` is parsed (``parse_offgraph_kv_manifest``); its layer ids must
+    be dense from 0.
+    """
+    by_id = manifest["layers_by_id"]
+    if sorted(by_id) != list(range(len(by_id))):
+        raise ValueError(
+            "off-graph layer ids must be 0..n-1 to publish per-layer storage"
+        )
+    return [by_id[layer_id]["kv_dtype"] for layer_id in range(len(by_id))]
 
 
 def ring_attention_mask(
@@ -306,6 +349,7 @@ def batched_sequence_step(
     out_dtype: torch.dtype | None = None,
     context_window: bool = False,
     symmetric_window: bool = False,
+    kv_dtype: str = "bf16",
 ) -> torch.Tensor:
     """Write this step's K/V into each sequence's column, then attend.
 
@@ -321,16 +365,24 @@ def batched_sequence_step(
     ``context_window`` gives every draft block query the same retained context
     before the block; ``symmetric_window`` uses strict per-query distance as in
     DFlash. Ordinary attention uses each query's own past-window bound.
+    ``kv_dtype`` (``KV_DTYPES``) is what the storage holds: a q4_gs32_zpf16 storage row
+    is a token-head's packed bytes, which ``q4_gs32_zpf16_kv_store`` writes.
     """
     position = position.reshape(-1)
-    slots = (position % rows) * columns + seq_cols[: k.shape[2]]
-    _write(k_storage, slots, k)
-    _write(v_storage, slots, v)
-    heads, dim = k_storage.shape[2], k_storage.shape[3]
+    seq_cols = seq_cols[: k.shape[2]]
+    if kv_dtype == "q4_gs32_zpf16":
+        q4_gs32_zpf16_kv_store(
+            k, v, position, k_storage, v_storage, seq_cols, rows, columns
+        )
+    else:
+        slots = (position % rows) * columns + seq_cols
+        _write(k_storage, slots, k)
+        _write(v_storage, slots, v)
+    heads, width = k_storage.shape[2], k_storage.shape[3]
     out = torch.ops.triton.sdpa_varlen(
         q,
-        k_storage.view(rows, columns, heads, dim),
-        v_storage.view(rows, columns, heads, dim),
+        k_storage.view(rows, columns, heads, width),
+        v_storage.view(rows, columns, heads, width),
         seq_info,
         scale,
         causal,
@@ -338,6 +390,7 @@ def batched_sequence_step(
         rows if ring else 0,
         context_window=context_window,
         symmetric_window=symmetric_window,
+        kv_format=kv_format_id(kv_dtype),
     )
     if out_dtype is not None and out.dtype != out_dtype:
         out = out.to(out_dtype)
@@ -354,6 +407,7 @@ def _batched_sequence_step_fn(
     out_dtype,
     context_window: bool = False,
     symmetric_window: bool = False,
+    kv_dtype: str = "bf16",
 ):
     def fn(q, k, v, position, k_storage, v_storage, seq_cols, seq_info):
         return batched_sequence_step(
@@ -374,6 +428,7 @@ def _batched_sequence_step_fn(
             out_dtype,
             context_window,
             symmetric_window,
+            kv_dtype,
         )
 
     return fn
@@ -654,6 +709,16 @@ class LowerOffGraphKVPass:
             raise ValueError(
                 f"off-graph KV cache currently requires bfloat16, got {kv.dtype}"
             )
+        head_dim = kv.shape[3]
+        dtype, row = kv.dtype, head_dim
+        if layer["kv_dtype"] != "bf16":
+            fmt = kv_format_spec(kv_format_id(layer["kv_dtype"]))
+            if head_dim < fmt.min_head_dim or head_dim & (head_dim - 1):
+                raise ValueError(
+                    f"the {fmt.name} off-graph KV cache needs a power-of-two "
+                    f"head_dim >= {fmt.min_head_dim}, got {head_dim}"
+                )
+            dtype, row = fmt.storage_dtype, fmt.row_width(head_dim)
         capacity = self._layer_capacity(layer)
         # Declared at the maximum capacity, sequence-major (BSHD). Every access
         # is bounded by kv_len along the sequence dim, and with the sequence
@@ -664,12 +729,12 @@ class LowerOffGraphKVPass:
         if self._batched_sequence_layout:
             # Rows outermost, so the runtime grows every column at once.
             capacity *= self._columns
-        shape = (kv.shape[0], capacity, kv.shape[1], kv.shape[3])
+        shape = (kv.shape[0], capacity, kv.shape[1], row)
         prefix = f"{OFFGRAPH_KV_FQN_PREFIX}layer_{layer_id}"
         names = (f"{prefix}_k", f"{prefix}_v")
         values = (
-            self._compile_storage(shape, kv.dtype, kv.device),
-            self._compile_storage(shape, kv.dtype, kv.device),
+            self._compile_storage(shape, dtype, kv.device),
+            self._compile_storage(shape, dtype, kv.device),
         )
         return [
             self._runtime_buffer(exported_program, name, value)
@@ -767,6 +832,7 @@ class LowerOffGraphKVPass:
             out_dtype,
             self._manifest.get("context_window", False),
             self._manifest.get("symmetric_window", False),
+            layer["kv_dtype"],
         )
         return fn, call_args, example_args
 
@@ -842,41 +908,51 @@ class LowerOffGraphKVPass:
         self._cell_buffers = {}
         target = exir_ops.edge.kvcache.update_and_attend.default
         modified = False
-        for node in list(graph_module.graph.nodes):
-            if node.op != "call_function" or node.target != target:
-                continue
-            layer_id = node.args[4]
-            if not isinstance(layer_id, int):
-                raise ValueError("off-graph layer_id must be a graph constant")
-            layer = self._manifest["layers_by_id"].get(layer_id)
-            if layer is None:
-                raise ValueError(f"off-graph manifest has no layer {layer_id}")
+        # Every quantized layer traces the same store kernel.
+        with triton_mutation_cache.enabled():
+            for node in list(graph_module.graph.nodes):
+                if node.op != "call_function" or node.target != target:
+                    continue
+                layer_id = node.args[4]
+                if not isinstance(layer_id, int):
+                    raise ValueError("off-graph layer_id must be a graph constant")
+                layer = self._manifest["layers_by_id"].get(layer_id)
+                if layer is None:
+                    raise ValueError(f"off-graph manifest has no layer {layer_id}")
 
-            self._check_supported(node)
-            out_dtype = (
-                node.args[6] if len(node.args) > 6 else node.kwargs.get("out_dtype")
-            )
-            k_storage, v_storage = self._storage_nodes(exported_program, node, layer)
-            if self._cell_layout:
-                fn, call_args, example_args = self._lower_cell(
-                    exported_program, node, layer, k_storage, v_storage, out_dtype
+                self._check_supported(node)
+                out_dtype = (
+                    node.args[6] if len(node.args) > 6 else node.kwargs.get("out_dtype")
                 )
-            elif self._batched_sequence_layout:
-                fn, call_args, example_args = self._lower_batched_sequence(
-                    exported_program, node, layer, k_storage, v_storage, out_dtype
+                k_storage, v_storage = self._storage_nodes(
+                    exported_program, node, layer
                 )
-            else:
-                fn, call_args, example_args = self._lower_sequence(
-                    graph_module.graph, node, layer, k_storage, v_storage, out_dtype
-                )
+                if self._cell_layout:
+                    fn, call_args, example_args = self._lower_cell(
+                        exported_program, node, layer, k_storage, v_storage, out_dtype
+                    )
+                elif self._batched_sequence_layout:
+                    fn, call_args, example_args = self._lower_batched_sequence(
+                        exported_program, node, layer, k_storage, v_storage, out_dtype
+                    )
+                else:
+                    fn, call_args, example_args = self._lower_sequence(
+                        graph_module.graph, node, layer, k_storage, v_storage, out_dtype
+                    )
+                if layer["kv_dtype"] != "bf16":
+                    # FX counts no Triton kernel call as a side effect, and
+                    # unlifting the program eliminates dead code: trace the
+                    # quantized store functionally, its result copied back into
+                    # the storage, as an aten in-place op would be.
+                    fn = torch.func.functionalize(fn, remove="mutations")
 
-            new_node = self._inline(
-                graph_module.graph, fn, example_args, call_args, node
-            )
-            new_node.meta = node.meta.copy()
-            node.replace_all_uses_with(new_node)
-            graph_module.graph.erase_node(node)
-            modified = True
+                new_node = self._inline(
+                    graph_module.graph, fn, example_args, call_args, node
+                )
+                new_node.meta = node.meta.copy()
+                node.replace_all_uses_with(new_node)
+                graph_module.graph.erase_node(node)
+                modified = True
         if modified:
             graph_module.graph.eliminate_dead_code()
             graph_module.recompile()
