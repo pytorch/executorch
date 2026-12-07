@@ -265,6 +265,17 @@ class GgmlExecutable final : public EngineExecutable {
     // context's compute buffers for the largest inputs and key extents.
     worst_case_ =
         std::make_shared<const GraphInstance>(build_graph(full_host_key()));
+    for (const ValueId id : worst_case_->float_to_long_sources) {
+      const auto input = std::ranges::find(inputs_, id, &InputSlot::id);
+      if (input != inputs_.end()) {
+        input->check_long_copy = true;
+      } else if (auto values = constant_floats(id)) {
+        check_long_copy_range(*values);
+      } else {
+        throw std::runtime_error(
+            "ggml: floating copy to Long needs a graph input or an immutable constant");
+      }
+    }
     state_.reserved.push_back(worst_case_);
     check_host_integers_boundable(*worst_case_);
     reserve(*worst_case_);

@@ -392,6 +392,34 @@ def full_cases() -> list[Case]:
     ]
 
 
+def _copied(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    t = x * 2
+    t.copy_(y)
+    return t + x
+
+
+def _copied_to_int(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    t = (x * 4).to(torch.int32)
+    t.copy_(y * 4)
+    return t.to(x.dtype) + x
+
+
+def copy_cases() -> list[Case]:
+    return [
+        Case("same_shape", _Fn(_copied), draws(2, (4, 256), (4, 256))),
+        Case("broadcast", _Fn(_copied), draws(2, (4, 256), (1, 256))),
+        Case(
+            "from_int",
+            _Fn(lambda x, y: _copied(x, (y < 0).to(torch.int32))),
+            draws(2, (4, 64), (4, 64)),
+        ),
+        # A float src truncates into an integer self.
+        Case("to_int", _Fn(_copied_to_int), draws(2, (4, 64), (4, 64))),
+        chain("dynamic_tokens", _Fn(_copied), *_pair(64)),
+        _quantized("broadcast", lambda s: _copied(s, s[:1])),
+    ]
+
+
 def repeat_interleave_cases() -> list[Case]:
     # repeat_interleave decomposes to unsqueeze, expand and reshape through a
     # rank-5 tensor with a leading 1.
