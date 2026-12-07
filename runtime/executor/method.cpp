@@ -1886,51 +1886,21 @@ Error Method::experimental_reset_execution() {
 }
 
 Error Method::validate_outputs() const {
-  const size_t n_output = outputs_size();
+  const auto* outputs = serialization_plan_->outputs();
+  const size_t n_output = outputs->size();
   for (size_t i = 0; i < n_output; ++i) {
-    const EValue& output = get_output(i);
-    if (!output.isTensor() || output.toTensor().const_data_ptr() != nullptr) {
-      continue;
-    }
-
-    const size_t output_value_idx = get_output_index(i);
-    // In ATen mode, DYNAMIC_UNBOUND outputs intentionally start with a null
-    // data pointer and are dynamically allocated by kernels during execution.
-    const auto* s_tensor =
-        serialization_plan_->values()->Get(output_value_idx)->val_as_Tensor();
-    if (s_tensor != nullptr &&
-        s_tensor->shape_dynamism() ==
-            executorch_flatbuffer::TensorShapeDynamism::DYNAMIC_UNBOUND) {
-      continue;
-    }
-
-    // An output aliasing an already-set input (e.g. a 0-element dynamic input
-    // whose shared data pointer is null) is managed through set_input().
-    bool aliases_set_input = false;
-    const size_t n_input = inputs_size();
-    for (size_t j = 0; j < n_input; ++j) {
-      if (get_input_index(j) == output_value_idx && input_set_[j]) {
-        aliases_set_input = true;
-        break;
+    const EValue& output = values_[outputs->Get(i)];
+    if (output.isTensor()) {
+      const auto& tensor = output.toTensor();
+      if (tensor.const_data_ptr() == nullptr && tensor.nbytes() > 0) {
+        ET_LOG(
+            Error,
+            "Output %" ET_PRIsize_t
+            " is not memory planned and its data pointer has not been set. "
+            "Call set_output_data_ptr() before executing.",
+            i);
+        return Error::InvalidState;
       }
-    }
-    if (aliases_set_input) {
-      continue;
-    }
-
-    auto tensor_meta = this->method_meta().output_tensor_meta(i);
-    ET_CHECK_OK_OR_RETURN_ERROR(
-        tensor_meta.error(),
-        "Error getting tensor metadata at output %" ET_PRIsize_t,
-        i);
-    if (!tensor_meta->is_memory_planned() && tensor_meta->nbytes() > 0) {
-      ET_LOG(
-          Error,
-          "Output %" ET_PRIsize_t
-          " is not memory planned and its data pointer has not been set. "
-          "Call set_output_data_ptr() before executing.",
-          i);
-      return Error::InvalidState;
     }
   }
   return Error::Ok;
