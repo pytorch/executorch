@@ -48,6 +48,14 @@ ggml_type compute_type(const TensorMeta& meta);
 
 std::vector<int64_t> fold_leading_ones(const std::vector<int64_t>& sizes);
 
+bool needs_flat_storage(const std::vector<int64_t>& sizes);
+
+constexpr size_t kMaxFlatStorageRank = 9;
+
+// Canonical physical shape; high-rank logical shapes use contiguous flat
+// storage.
+std::vector<int64_t> storage_shape(const std::vector<int64_t>& sizes);
+
 std::array<int64_t, GGML_MAX_DIMS> reversed_extents(
     const std::vector<int64_t>& sizes);
 
