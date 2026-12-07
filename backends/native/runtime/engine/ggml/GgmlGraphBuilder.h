@@ -74,6 +74,8 @@ struct InputSlot {
   TensorMeta meta;
   std::vector<int64_t> sizes;
   std::vector<uint8_t> bytes;
+  // A floating-point input copied to Long must fit the engine's I32 storage.
+  bool check_long_copy = false;
 
   std::vector<uint8_t> upload_bytes() const;
 };
@@ -155,6 +157,7 @@ struct GraphInstance {
   std::optional<OffGraphUploads> offgraph;
   // Integer inputs some op computes on in F32, rechecked on every replay.
   std::vector<ValueId> exact_integer_checks;
+  std::unordered_set<ValueId> float_to_long_sources;
   std::vector<HostIntegerCheck> host_integer_checks;
   // The nodes in the order built. A backend may reorder a split's nodes in
   // place, as ggml-cuda moves an MoE layer's shared expert next to its routed
@@ -205,6 +208,7 @@ inline constexpr int64_t kExactF32Integer = int64_t{1} << 24;
 bool is_integer(ScalarType dtype);
 bool keeps_integer_values(const std::string& key);
 void check_exact_integer_bytes(const InputSlot& input);
+void check_long_copy_range(const std::vector<float>& values);
 
 // Whether the attention lowerings accept these query, key and value sizes:
 // [B, H, T, D] for aten SDPA, [B, T, H, D] for custom_sdpa. ggml asserts on
@@ -420,6 +424,8 @@ class GraphBuilder {
       const TensorRef& ref,
       const std::vector<int64_t>& sizes);
   void lower_full(const Node& node, const std::vector<int64_t>& sizes);
+  void lower_functional_copy(const Node& node);
+  ggml_tensor* in_output_type(ValueId id, ggml_tensor* result);
   ggml_tensor* last_dim_gather(ggml_tensor* table, ggml_tensor* indices);
   void lower_slice(const Node& node, bool copy);
   void lower_select(const Node& node, bool copy);

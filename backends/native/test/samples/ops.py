@@ -56,6 +56,7 @@ def ops() -> dict[str, Op]:
         "where": Op(core_ops.where_cases),
         "scalar_tensor": Op(core_ops.scalar_tensor_cases),
         "full": Op(core_ops.full_cases),
+        "copy": Op(core_ops.copy_cases),
         "split": Op(core_ops.split_cases),
         "softplus": Op(core_ops.softplus_cases),
         "topk": Op(core_ops.topk_cases),
