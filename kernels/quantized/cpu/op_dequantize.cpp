@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <type_traits>
 #if defined(__aarch64__) || defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
@@ -22,6 +23,7 @@ namespace torch {
 namespace executor {
 namespace native {
 
+using executorch::aten::BFloat16;
 using Tensor = executorch::aten::Tensor;
 using Scalar = executorch::aten::Scalar;
 using ScalarType = executorch::aten::ScalarType;
@@ -300,15 +302,23 @@ Tensor& dequantize_per_tensor_out(
     const auto* input_data_ptr = input.const_data_ptr<IN_CTYPE>();             \
     const auto input_numel = input.numel();                                    \
     for (size_t i = 0; i < input_numel; i++) {                                 \
-      out_data_ptr[i] = static_cast<OUT_CTYPE>(                                \
-          (input_data_ptr[i] - static_cast<int32_t>(zero_point)) *             \
-          static_cast<float>(scale));                                          \
+      if constexpr (std::is_same_v<OUT_CTYPE, BFloat16>) {                     \
+        /* PyTorch subtracts in BF16 and multiplies by the FP32 scale. */      \
+        out_data_ptr[i] =                                                      \
+            (BFloat16(input_data_ptr[i]) - BFloat16(zero_point)) *             \
+            static_cast<float>(scale);                                         \
+      } else {                                                                 \
+        out_data_ptr[i] = static_cast<OUT_CTYPE>(                              \
+            (input_data_ptr[i] - static_cast<int32_t>(zero_point)) *           \
+            static_cast<float>(scale));                                        \
+      }                                                                        \
     }                                                                          \
   } break;
 #define CALCULATE_INT_TYPE(IN_CTYPE, in_dtype)                \
   case ScalarType::in_dtype:                                  \
     switch (out.scalar_type()) {                              \
       ET_FORALL_FLOATH_TYPES_WITH(IN_CTYPE, DEQUANTIZE_IMPL); \
+      DEQUANTIZE_IMPL(IN_CTYPE, BFloat16, BFloat16);          \
       default:                                                \
         ET_CHECK_MSG(                                         \
             false,                                            \
@@ -471,11 +481,10 @@ Tensor& dequantize_per_channel_out(
               if (zero_point_tensor != nullptr) {                              \
                 zero_point = get_zero_point(*zero_point_tensor, current_ix);   \
               }                                                                \
-              out_data_ptr[current_ix] =                                       \
-                  static_cast<CTYPE_OUT>(                                      \
-                      input_data_ptr[current_ix] -                             \
-                      static_cast<int32_t>(zero_point)) *                      \
-                  _scale;                                                      \
+              out_data_ptr[current_ix] = static_cast<CTYPE_OUT>(               \
+                  (input_data_ptr[current_ix] -                                \
+                   static_cast<int32_t>(zero_point)) *                         \
+                  _scale);                                                     \
             }                                                                  \
           },                                                                   \
           input,                                                               \
@@ -505,6 +514,7 @@ Tensor& dequantize_per_channel_out(
   case ScalarType::in_dtype:                                  \
     switch (out.scalar_type()) {                              \
       ET_FORALL_FLOATH_TYPES_WITH(CTYPE_IN, DEQUANTIZE_IMPL); \
+      DEQUANTIZE_IMPL(CTYPE_IN, BFloat16, BFloat16);          \
       default:                                                \
         ET_CHECK_MSG(                                         \
             false,                                            \
