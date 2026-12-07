@@ -5,6 +5,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import importlib.util
+import itertools
 import json
 import os
 import tempfile
@@ -12,7 +14,7 @@ import unittest
 import warnings
 from argparse import Namespace
 from importlib.resources import files
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 from executorch.devtools.backend_debug import get_delegation_info
@@ -216,6 +218,204 @@ class ExportLlamaLibTest(unittest.TestCase):
                 llm_config.export.max_context_length = 32
                 prepared = export_llama_lib._prepare_for_llama_export(llm_config)
                 self.assertIs(prepared.metadata["get_is_ring_only"], expected)
+
+    def test_cuda_config_is_opt_in_and_routes_to_cuda(self):
+        from omegaconf import OmegaConf
+
+        config = OmegaConf.structured(LlmConfig)
+        self.assertFalse(config.backend.cuda.enabled)
+        for flag in (
+            "max_autotune",
+            "autotune_at_compile_time",
+            "cuda_graph_autotune_timing",
+        ):
+            self.assertIsNone(config.backend.cuda[flag])
+        config = OmegaConf.to_object(
+            OmegaConf.merge(
+                config,
+                {"backend": {"cuda": {"enabled": True, "max_autotune": False}}},
+            )
+        )
+        config.debug.generate_etrecord = True
+        with (
+            patch.object(export_llama_lib, "_prepare_for_llama_export"),
+            patch.object(export_llama_lib, "_to_edge_and_lower_llama_cuda") as lowering,
+        ):
+            _export_llama(config)
+        lowering.assert_called_once()
+        self.assertFalse(lowering.call_args.kwargs["max_autotune"])
+        self.assertTrue(lowering.call_args.kwargs["generate_etrecord"])
+        self.assertIsNone(lowering.call_args.kwargs["autotune_at_compile_time"])
+        self.assertIsNone(lowering.call_args.kwargs["cuda_graph_autotune_timing"])
+
+    def test_cuda_disabled_preserves_xnnpack_route(self):
+        config = LlmConfig()
+        config.backend.cuda.enabled = False
+        config.backend.xnnpack.enabled = True
+        with (
+            patch.object(export_llama_lib, "_prepare_for_llama_export"),
+            patch.object(
+                export_llama_lib, "_to_edge_and_lower_llama_xnnpack"
+            ) as lowering,
+        ):
+            _export_llama(config)
+        lowering.assert_called_once()
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("triton") is not None,
+        "needs triton for the CUDA backend",
+    )
+    def test_cuda_autotune_compile_specs(self):
+        from executorch.backends.cuda.cuda_backend import (
+            CUDA_GRAPH_AUTOTUNE_TIMING_COMPILE_SPEC,
+            CudaBackend,
+        )
+
+        for max_tune, compile_tune, graph_timing in itertools.product(
+            (None, False, True), repeat=3
+        ):
+            with (
+                self.subTest(options=(max_tune, compile_tune, graph_timing)),
+                patch.dict(os.environ),
+            ):
+                builder = Mock()
+                export_llama_lib._to_edge_and_lower_llama_cuda(
+                    builder,
+                    [],
+                    max_autotune=max_tune,
+                    autotune_at_compile_time=compile_tune,
+                    cuda_graph_autotune_timing=graph_timing,
+                    generate_etrecord=False,
+                )
+                partitioner = builder.to_edge_transform_and_lower.call_args.args[0][0]
+                compile_specs = partitioner.delegation_spec.compile_specs
+                specs = {s.key: s.value for s in compile_specs}
+                self.assertEqual(specs["method_name"], b"forward")
+                self.assertEqual(specs["target_device"], b"cuda:0")
+                for key, enabled in (
+                    ("max_autotune", max_tune),
+                    ("autotune_at_compile_time", compile_tune),
+                    (CUDA_GRAPH_AUTOTUNE_TIMING_COMPILE_SPEC, graph_timing),
+                ):
+                    if enabled is None:
+                        self.assertNotIn(key, specs)
+                    else:
+                        self.assertEqual(specs[key], b"ON" if enabled else b"OFF")
+                if (max_tune, compile_tune, graph_timing) == (None, None, None):
+                    self.assertEqual(set(specs), {"method_name", "target_device"})
+                options = CudaBackend.get_aoti_compile_options(compile_specs)
+                self.assertEqual(
+                    options["max_autotune"], True if max_tune is None else max_tune
+                )
+                self.assertEqual(
+                    options["triton.autotune_at_compile_time"],
+                    (
+                        torch._inductor.config.triton.autotune_at_compile_time
+                        is not False
+                        if compile_tune is None
+                        else compile_tune
+                    ),
+                )
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("triton") is not None,
+        "needs triton for the CUDA backend",
+    )
+    def test_cuda_forwards_etrecord_flag_to_edge_export(self):
+        builder = _tiny_llm_builder()
+        self.assertFalse(builder.generate_etrecord)
+        with (
+            patch(
+                "executorch.extension.llm.export.builder.to_edge_transform_and_lower"
+            ) as lowering,
+            patch("executorch.backends.cuda.cuda_partitioner.CudaPartitioner"),
+        ):
+            export_llama_lib._to_edge_and_lower_llama_cuda(
+                builder,
+                [],
+                max_autotune=None,
+                autotune_at_compile_time=None,
+                cuda_graph_autotune_timing=None,
+                generate_etrecord=True,
+            )
+        self.assertTrue(lowering.call_args.kwargs["generate_etrecord"])
+
+    def test_cuda_rejects_incompatible_export_options(self):
+        for backend in (
+            "xnnpack",
+            "coreml",
+            "vulkan",
+            "qnn",
+            "openvino",
+            "tosa",
+            "ethosu",
+            "vgf",
+            "mlx",
+            "samsung",
+        ):
+            with self.subTest(backend=backend):
+                config = LlmConfig()
+                config.backend.cuda.enabled = True
+                getattr(config.backend, backend).enabled = True
+                with self.assertRaisesRegex(ValueError, "another backend"):
+                    export_llama_lib._validate_args(config)
+        for option, expected_error in (
+            ("pt2e", "PT2E"),
+            ("multimethod", "single method"),
+            ("custom_sdpa", "ATen SDPA"),
+            ("foundation_weights_file", "foundation/LoRA"),
+            ("lora_weights_file", "foundation/LoRA"),
+        ):
+            with self.subTest(option=option):
+                config = LlmConfig()
+                config.backend.cuda.enabled = True
+                if option == "pt2e":
+                    config.quantization.pt2e_quantize = Pt2eQuantize.xnnpack_dynamic
+                elif option == "multimethod":
+                    config.multimethod.methods = [MethodConfig(method_name="forward")]
+                elif option == "custom_sdpa":
+                    config.model.use_sdpa_with_kv_cache = True
+                elif option == "foundation_weights_file":
+                    config.export.foundation_weights_file = "foundation.ptd"
+                else:
+                    config.export.lora_weights_file = "adapter.ptd"
+                with self.assertRaisesRegex(ValueError, expected_error):
+                    export_llama_lib._validate_args(config)
+
+    def test_cuda_rejects_cpu_quantization_before_model_preparation(self):
+        for setting, expected_error in (
+            ("quantize_kv_cache", "quantized KV caches"),
+            ("static_quantize_kv_cache", "quantized KV caches"),
+            ("torchao_linear", "backend.torchao CPU kernels"),
+            ("torchao_embedding", "backend.torchao CPU kernels"),
+            ("qmode", "qmode and embedding_quantize"),
+            ("embedding_quantize", "qmode and embedding_quantize"),
+        ):
+            with self.subTest(setting=setting):
+                config = LlmConfig()
+                config.backend.cuda.enabled = True
+                config.model.use_kv_cache = True
+                if setting == "quantize_kv_cache":
+                    config.model.quantize_kv_cache = True
+                elif setting == "static_quantize_kv_cache":
+                    config.model.static_quantize_kv_cache = True
+                    config.model.enable_dynamic_shape = False
+                elif setting == "torchao_linear":
+                    config.backend.torchao.use_torchao_kernels_linear = True
+                elif setting == "torchao_embedding":
+                    config.backend.torchao.use_torchao_kernels_tied_embedding = True
+                elif setting == "qmode":
+                    config.quantization.qmode = "4w"
+                else:
+                    config.quantization.embedding_quantize = "4,32"
+                with patch.object(
+                    export_llama_lib, "_prepare_for_llama_export"
+                ) as prepare:
+                    with self.assertRaisesRegex(ValueError, expected_error):
+                        _export_llama(config)
+                    prepare.assert_not_called()
+                config.backend.cuda.enabled = False
+                export_llama_lib._validate_args(config)
 
     def test_reset_vgf_static_kv_buffers_handles_buffer_persistence(self):
         class Model(torch.nn.Module):
