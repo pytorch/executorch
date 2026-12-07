@@ -237,6 +237,15 @@ SafeTensorsReader SafeTensorsReader::open_header(
           " bytes but its dtype and shape need " + std::to_string(expected));
     }
 
+    if (name.starts_with(kPaddingPrefix)) {
+      if (parsed.dtype != kByte || parsed.sizes.size() != 1) {
+        throw std::runtime_error(
+            "safetensors: padding entry '" + name + "' is not a U8 vector");
+      }
+      ranges.emplace_back(parsed.offset, static_cast<size_t>(end));
+      continue;
+    }
+
     const auto [it, inserted] = out.entries_.emplace(name, std::move(parsed));
     if (!inserted) {
       throw std::runtime_error("safetensors: duplicate entry: " + name);

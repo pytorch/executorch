@@ -6,8 +6,9 @@
 
 """Export Muse Glimmer target and DFlash draft models to one ExecuTorch file.
 
-Target and draft inputs may be GGUF or MLX-affine checkpoints. The export
-shares token embeddings and the output head; ``--mmproj`` adds vision.
+The target accepts GGUF, MLX-affine, or TorchAO 8da4w weights. The draft
+accepts GGUF or MLX-affine weights and shares the target embeddings and
+output head. ``--mmproj`` adds vision.
 """
 
 from __future__ import annotations
@@ -191,6 +192,33 @@ def _cuda_propagate_device_config() -> dict[str, PropagateDeviceConfig]:
     }
 
 
+def _load_target(
+    target_gguf,
+    target_mlx,
+    target_torchao,
+    backend,
+    activation_dtype,
+    max_seq_len,
+    use_offgraph_kv_cache,
+):
+    from executorch.examples.models.muse_glimmer.loaders.checkpoint_loader import (
+        load_gguf_model,
+        load_mlx_model,
+        load_torchao_model,
+    )
+
+    if sum(src is not None for src in (target_gguf, target_mlx, target_torchao)) != 1:
+        raise ValueError("Choose exactly one target checkpoint")
+    options = {"activation_dtype": activation_dtype, "max_seq_len": max_seq_len}
+    if use_offgraph_kv_cache:
+        options.update(max_seq_len=None, defer_runtime_buffers=True)
+    if target_torchao is not None:
+        return load_torchao_model(target_torchao, **options)
+    if target_mlx is not None:
+        return load_mlx_model(target_mlx, backend=backend, **options)
+    return load_gguf_model(target_gguf, backend=backend, **options)
+
+
 def export_dflash(
     output_dir: str,
     target_gguf: str | None = None,
@@ -210,24 +238,28 @@ def export_dflash(
     forward_sizes=None,
     kv_layout: str = "cell",
     max_kv_seqs: int = 4,
+    *,
+    target_torchao: str | None = None,
 ) -> None:
     """Export DFlash target + draft to one CUDA or MLX .pte.
 
-    The target comes from either a GGUF (``target_gguf``) or an MLX
-    affine-quantized safetensors dir (``target_mlx``); the draft likewise from a
-    DFlash GGUF (``draft_gguf``) or an MLX affine-quantized dir (``draft_mlx``,
-    an mlx_lm.convert output dir). Exactly one of each pair must be given, and
-    both must already be quantized. Supplying ``mmproj`` reuses the ordinary Muse Glimmer
-    mmproj loader and vision export contract to add ``vision_encoder``.
+    Choose a GGUF, MLX-affine, or TorchAO target, and a GGUF or MLX-affine
+    draft. TorchAO targets require MLX, BF16 activations and an off-graph KV cache.
+    Supplying ``mmproj`` adds the ordinary target vision encoder.
     """
     validate_dflash_export_options(backend, use_offgraph_kv_cache)
+    if (draft_gguf is None) == (draft_mlx is None):
+        raise ValueError("Choose exactly one draft checkpoint")
+    if target_torchao is not None:
+        common.validate_torchao_export(
+            backend,
+            activation_dtype,
+            use_offgraph_kv_cache=use_offgraph_kv_cache,
+            dflash=True,
+        )
 
     import executorch.extension.llm.export.gguf  # noqa: F401
     import executorch.extension.llm.export.int4  # noqa: F401
-    from executorch.examples.models.muse_glimmer.loaders.checkpoint_loader import (
-        load_gguf_model,
-        load_mlx_model,
-    )
     from executorch.examples.models.muse_glimmer.loaders.dflash_loader import (
         load_dflash_gguf,
         load_dflash_mlx,
@@ -245,22 +277,15 @@ def export_dflash(
     print("=" * 60)
     print("Loading target model...")
     print("=" * 60)
-    if target_mlx is not None:
-        target_model, target_config = load_mlx_model(
-            target_mlx,
-            backend=backend,
-            max_seq_len=None if use_offgraph_kv_cache else max_seq_len,
-            activation_dtype=activation_dtype,
-            **({"defer_runtime_buffers": True} if use_offgraph_kv_cache else {}),
-        )
-    else:
-        target_model, target_config = load_gguf_model(
-            target_gguf,
-            max_seq_len=None if use_offgraph_kv_cache else max_seq_len,
-            backend=backend,
-            activation_dtype=activation_dtype,
-            **({"defer_runtime_buffers": True} if use_offgraph_kv_cache else {}),
-        )
+    target_model, target_config = _load_target(
+        target_gguf,
+        target_mlx,
+        target_torchao,
+        backend,
+        activation_dtype,
+        max_seq_len,
+        use_offgraph_kv_cache,
+    )
 
     # All transformed target entry points cast through this shared contract.
     target_model.activation_dtype = activation_dtype
@@ -620,6 +645,19 @@ def _export_dflash_mlx(
     from torch.export import Dim, export
 
     max_prefill = min(512, target_config.max_seq_len) if use_offgraph_kv_cache else 512
+    exported_block_size = draft_config.block_size
+    if use_offgraph_kv_cache and not 2 <= exported_block_size <= max_prefill:
+        raise ValueError(
+            f"DFlash block must fit the target forward bound: block_size={exported_block_size}, "
+            f"expected 2 <= block_size <= {max_prefill}"
+        )
+
+    torchao_target = common.has_torchao_8da4w_weights(target_model)
+    if torchao_target:
+        common.validate_torchao_export(
+            "mlx", activation_dtype, use_offgraph_kv_cache=use_offgraph_kv_cache
+        )
+        common.transform_torchao_model_for_mlx(target_model)
 
     print("Applying target MLX source transforms (with hidden tapping)...")
     mlx_source_transformations_dflash_target(
@@ -646,13 +684,13 @@ def _export_dflash_mlx(
         target_model, draft_model, target_config, draft_config
     )
 
-    # Normalize every floating param/buffer AND quantized-weight scale to the
-    # activation dtype (mirrors export_solo.py's terminal ``model.to``). Critical
-    # for fp16: the MLX draft stores scales as float16 and the target as
-    # bfloat16, so without this a float16/bfloat16 mix promotes to float32 in MLX
-    # quantized_matmul -- which surfaces as an SDPA dtype mismatch (query in the
-    # activation dtype, cached K/V in float32) when exporting draft_forward.
-    combined.to(activation_dtype)
+    # The draft always needs matching activation and weight-scale dtypes.
+    # Retain checkpoint metadata, FP32 norm gains and FP32 runtime constants
+    # on a TorchAO target, as in the solo exporter.
+    if torchao_target:
+        draft_model.to(activation_dtype)
+    else:
+        combined.to(activation_dtype)
 
     # -- Export the target contract --
     target_seq_dim = Dim("target_seq_len", min=1, max=max_prefill)
@@ -709,7 +747,6 @@ def _export_dflash_mlx(
     print("=" * 60)
     print("Exporting draft_forward...")
     print("=" * 60)
-    exported_block_size = draft_config.block_size
     n_target = draft_config.n_target_layers
     dim = draft_config.dim
 
@@ -718,6 +755,7 @@ def _export_dflash_mlx(
     block_dim = (
         Dim.STATIC
         if draft_config.selector_top_k
+        or (use_offgraph_kv_cache and exported_block_size == 2)
         else Dim("block_len", min=2, max=exported_block_size)
     )
     new_ctx_dim = Dim("new_ctx_len", min=1, max=max_prefill)
@@ -728,8 +766,6 @@ def _export_dflash_mlx(
     sample_queries = exported_block_size
     sample_owners, owner_dim = 1, Dim.STATIC
     if use_offgraph_kv_cache:
-        if not 2 <= exported_block_size <= max_prefill:
-            raise ValueError("DFlash block must fit the target forward bound")
         max_owners = max_prefill // exported_block_size
         owner_dim = Dim("draft_owners", min=1, max=max_owners) if max_owners > 1 else 1
         sample_owners = min(2, max_owners)
@@ -841,7 +877,9 @@ def _export_dflash_mlx(
 
     et_prog = to_edge_transform_and_lower(
         methods,
-        transform_passes=get_default_passes(),
+        transform_passes=get_default_passes(
+            allow_lossy_rms_norm_weight_casts=not torchao_target
+        ),
         partitioner=partitioner,
         compile_config=EdgeCompileConfig(
             _check_ir_validity=False,
@@ -1195,6 +1233,12 @@ def main() -> None:
         help="Path to target MLX affine-quantized safetensors dir "
         "(e.g. an mlx_lm.convert output dir).",
     )
+    target_src.add_argument(
+        "--target-torchao",
+        metavar="DIR",
+        help="8da4w target directory written by _quantize_ptq.py (model.pt and params.json). "
+        "Requires --backend mlx and --use-offgraph-kv-cache.",
+    )
     draft_src = parser.add_mutually_exclusive_group(required=True)
     draft_src.add_argument(
         "--draft-gguf",
@@ -1240,7 +1284,7 @@ def main() -> None:
         default=None,
         choices=list(common.ACTIVATION_DTYPES),
         help="Activation / KV-cache / unquantized-weight dtype. Defaults to "
-        "float16 for MLX and bfloat16 for CUDA.",
+        "bfloat16 for TorchAO targets or CUDA, float16 for other MLX targets.",
     )
     parser.add_argument("--use-offgraph-kv-cache", action="store_true")
     parser.add_argument("--max-step-tokens", type=int, default=4096)
@@ -1261,20 +1305,23 @@ def main() -> None:
         validate_dflash_export_options(args.backend, args.use_offgraph_kv_cache)
     except ValueError as error:
         parser.error(str(error))
+    activation_dtype = common.activation_dtype_for_cli(
+        parser,
+        args,
+        torchao_flag="--target-torchao" if args.target_torchao else None,
+        dflash=True,
+    )
     if args.backend == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA is required for the cuda backend.")
     if args.backend == "cuda" and (args.target_mlx or args.draft_mlx):
         parser.error("MLX checkpoint directories are only supported by --backend mlx.")
-    if args.activation_dtype is None:
-        args.activation_dtype = "float16" if args.backend == "mlx" else "bfloat16"
-    if args.backend == "cuda" and args.activation_dtype != "bfloat16":
+    if args.backend == "cuda" and activation_dtype != torch.bfloat16:
         parser.error("The CUDA DFlash path currently requires bfloat16 activations.")
-
-    activation_dtype = common.ACTIVATION_DTYPES[args.activation_dtype]
 
     export_dflash(
         target_gguf=args.target_gguf,
         target_mlx=args.target_mlx,
+        target_torchao=args.target_torchao,
         draft_gguf=args.draft_gguf,
         draft_mlx=args.draft_mlx,
         output_dir=args.output_dir,

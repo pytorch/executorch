@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""The parts of Muse Glimmer's Hugging Face model the native export runs."""
+"""Muse Glimmer's text-only causal LM."""
 
 import torch
 import torch.nn as nn
@@ -23,6 +23,12 @@ class MuseGlimmerTextLM(nn.Module):
         self.generation_config = model.generation_config
         self.model = nn.ModuleDict({"language_model": model.model.language_model})
         self.lm_head = model.lm_head
+
+    def get_input_embeddings(self) -> nn.Module:
+        return self.model["language_model"].get_input_embeddings()
+
+    def get_output_embeddings(self) -> nn.Module:
+        return self.lm_head
 
     def forward(
         self,

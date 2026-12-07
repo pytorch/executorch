@@ -17,6 +17,7 @@
 #include <vector>
 
 #include <mlx/array.h>
+#include <mlx/backend/metal/metal.h>
 #include <mlx/fast.h>
 #include <mlx/mlx.h>
 #include <mlx/ops.h>
@@ -644,6 +645,13 @@ exec_arange(const ARangeNode& n, ExecutionState& st, StreamOrDevice s) {
 
 inline void exec_silu(const SiluNode& n, ExecutionState& st, StreamOrDevice s) {
   const auto& x = st.const_tensor_ref(n.x);
+  if (x.dtype() == float16 || x.dtype() == bfloat16) {
+    // Match eager SiLU: compute in FP32 and round once at the output.
+    const auto xf = astype(x, float32, s);
+    const auto denominator = add(array(1.0f), exp(negative(xf, s), s), s);
+    st.set_tensor(n.out, astype(divide(xf, denominator, s), x.dtype(), s));
+    return;
+  }
   st.set_tensor(n.out, multiply(x, sigmoid(x, s), s));
 }
 
@@ -2335,6 +2343,12 @@ class Interpreter {
       case OpCode::ADDMM:
         ops::exec_addmm(std::get<AddmmNode>(instr.node), st, s);
         break;
+      case OpCode::DEVICE_HAS_NAX: {
+        // Resolve against the executing GPU once. This is a host scalar.
+        static const int32_t has_nax = ::mlx::core::metal::is_nax_available();
+        st.set_value(std::get<DeviceHasNaxNode>(instr.node).out, has_nax);
+        break;
+      }
       case OpCode::ITEM_INT:
         ops::exec_item_int(std::get<ItemIntNode>(instr.node), st, s);
         break;
