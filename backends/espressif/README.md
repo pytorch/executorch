@@ -58,12 +58,8 @@ operator-library inference, delegate inference, and other ESP-NN calls.
 
 ## Scratch-size queries
 
-The `ScratchQuery` API exposes ESP-NN's scratch-size queries. Build its native
-bindings when installing ExecuTorch from source:
-
-```bash
-CMAKE_ARGS="-DEXECUTORCH_BUILD_ESP_NN_PYBINDS=ON" pip install -e . --no-build-isolation
-```
+The `ScratchQuery` API exposes ESP-NN's scratch-size queries. Its native bindings
+are included by default in Linux and macOS Python builds. Windows is not supported.
 
 CMake shares the delegate's ESP-NN source pin; `ESPNN_LOCAL_PATH` selects a
 checkout or ESP-IDF managed component. The bindings retain only sizing code
