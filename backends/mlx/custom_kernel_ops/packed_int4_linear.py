@@ -7,12 +7,11 @@
 """Lower TorchAO dynamic INT8 activation / groupwise INT4 weight linears.
 
 Export stores unsigned K-contiguous INT4 codes and the original FP16 scale and
-offset. Both GPUs run FP16 QMV for short rows, with FP32 accumulation and the
-original per-token scale applied before BF16 output. From 5 rows, NAX GPUs
-stage the INT4 weights as signed bytes for INT8 tensor operations with a
-fitted row gain. From 16 rows, other GPUs use MLX affine quantized matmul on
-q/C and restore C * token_scale in FP32. Export selects a power-of-two divisor
-per projection or promotes to FP32.
+offset. NAX GPUs use FP16 QMV below 5 rows and otherwise stage INT4 weights
+as signed bytes for INT8 tensor operations with a fitted row gain.
+GPUs without NAX use MLX affine quantized matmul on q/C for both prefill and
+decode, then restore C * token_scale in FP32. Export selects a power-of-two
+divisor per projection or promotes to FP32.
 """
 
 import torch
@@ -452,7 +451,7 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
             lambda: launch(1, 32, 16 if k >= 16384 else 8, 128),
         )
 
-    def qmm():
+    def affine_matmul():
         divisor = _qmm_fp16_divisor(codes, scale, offset)
         x, restore = activation_codes_fp16(leading, divisor or 1)
         alpha, bias, mlx_group = _mlx_affine_coefficients(
@@ -489,22 +488,10 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
         )
 
     def nonempty():
-        # Below five rows both devices use the same vector kernel.
-        nax_rows = emit_floordiv(P, rows, lit(5))
-        if not nax_rows.is_vid and nax_rows.literal == 0:
-            qmv()
-            return
+        def nax():
+            emit_if_else(P, emit_floordiv(P, rows, lit(5)), int8_prefill, qmv)
 
-        def fp16():
-            emit_if_else(
-                P,
-                emit_floordiv(P, rows, lit(16)),
-                qmm,
-                qmv,
-            )
-
-        use_int8 = emit_product(P, [nax_rows, _device_has_nax(P)])
-        emit_if_else(P, use_int8, int8_prefill, fp16)
+        emit_if_else(P, _device_has_nax(P), nax, affine_matmul)
 
     emit_if_else(
         P,
