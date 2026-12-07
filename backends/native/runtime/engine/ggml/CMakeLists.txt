@@ -46,6 +46,7 @@ add_library(
   GgmlLowerConv.cpp
   GgmlLowerElementwise.cpp
   GgmlLowerLinear.cpp
+  GgmlLowerResize.cpp
   GgmlLowerShape.cpp
   GgmlTypes.cpp
 )

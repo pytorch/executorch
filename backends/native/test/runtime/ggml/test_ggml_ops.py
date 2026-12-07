@@ -27,7 +27,6 @@ from executorch.backends.native.examples.hf_llm.export_hf_llm import (
     LastTokenLM,
     native_gdn_rules,
 )
-from executorch.backends.native.test.samples import conv3d
 from executorch.backends.native.test.samples.core_ops import _ScalarTensor
 from executorch.exir.native import to_native
 from executorch.extension.llm.export.gguf import ExportableGGUFTensor
@@ -1440,6 +1439,89 @@ class GgmlOpsTest(unittest.TestCase):
                 self.assertGreater(ops["SQRT"], 0)
                 self.assertEqual(ops["CPY"], 0)
 
+    def test_bicubic_aa_preserves_dynamic_height(self):
+        class WidthOnly(torch.nn.Module):
+            def forward(self, x):
+                return F.interpolate(
+                    x,
+                    size=(x.shape[2], 48),
+                    mode="bicubic",
+                    align_corners=False,
+                    antialias=True,
+                )
+
+        model = WidthOnly()
+        steps = [(torch.randn(1, 3, h, 96),) for h in (8, 32)]
+        ep = torch.export.export(
+            model, steps[0], dynamic_shapes=({2: Dim("height", min=2, max=1080)},)
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp) / "resize.ptn"
+            to_native(ep).save(str(package))
+            outputs = _run_ggml(package, steps, Path(tmp), 1, resize=True)
+        for xs, [(raw, shape)] in zip(steps, outputs, strict=True):
+            actual = torch.frombuffer(bytearray(raw), dtype=torch.float32).reshape(
+                shape
+            )
+            torch.testing.assert_close(actual, model(*xs))
+
+    def test_bicubic_aa_preserved_and_without_custom_ops(self):
+        model = Lambda(
+            lambda x: F.interpolate(
+                x, size=(7, 11), mode="bicubic", align_corners=False, antialias=True
+            )
+        )
+        inputs = (torch.rand(1, 3, 13, 17),)
+        ep = torch.export.export(model, inputs)
+        self.assertIn(
+            torch.ops.aten._upsample_bicubic2d_aa.vec,
+            {n.target for n in ep.graph_module.graph.nodes},
+        )
+        ops = collections.Counter()
+        self._check(model, inputs, graph_ops=ops, atol=2e-6, rtol=1e-5)
+        self.assertGreater(ops["GET_ROWS"], 0)
+        self.assertEqual([op for op in ops if "CUSTOM" in op], [])
+
+    def test_bicubic_aa_rejects_unacknowledged_modes(self):
+        with self.assertRaisesRegex(AssertionError, "align_corners=False"):
+            self._check(
+                Lambda(
+                    lambda x: F.interpolate(
+                        x,
+                        size=(7, 11),
+                        mode="bicubic",
+                        align_corners=True,
+                        antialias=True,
+                    )
+                ),
+                (torch.rand(1, 3, 13, 17),),
+            )
+        half_model = Lambda(
+            lambda x: F.interpolate(
+                x, size=(7, 11), mode="bicubic", align_corners=False, antialias=True
+            )
+        )
+        half_inputs = (torch.rand(1, 3, 13, 17).half(),)
+        half_ep = torch.export.export(half_model, half_inputs)
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp) / "half_resize.ptn"
+            to_native(half_ep).save(str(package))
+            with self.assertRaisesRegex(AssertionError, "F32 NCHW"):
+                _run_ggml(package, [half_inputs], Path(tmp), 1)
+        with self.assertRaisesRegex(AssertionError, "without explicit scales"):
+            self._check(
+                Lambda(
+                    lambda x: F.interpolate(
+                        x,
+                        scale_factor=0.5,
+                        mode="bicubic",
+                        align_corners=False,
+                        antialias=True,
+                    )
+                ),
+                (torch.rand(1, 3, 13, 17),),
+            )
+
     def test_conv3d_patch_projection(self):
         for batch, kernel, channels, out in (
             (1, (2, 14, 14), 3, 32),
@@ -1502,10 +1584,10 @@ class GgmlOpsTest(unittest.TestCase):
             "bias": ({"stride": kernel, "bias": True}, (2, 3, 2, 3, 5)),
         }
         for name, (kwargs, shape) in cases.items():
+            args = {"bias": False} | kwargs
             with self.subTest(case=name), self.assertRaisesRegex(
                 AssertionError, "Conv3d supports only kernel-sized"
             ):
-                args = {"bias": False} | kwargs
                 self._check(
                     torch.nn.Conv3d(3, 6, kernel, **args), (torch.randn(shape),)
                 )

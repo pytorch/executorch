@@ -20,6 +20,7 @@
 #include <variant>
 #include <vector>
 
+#include <ggml-backend.h>
 #include <ggml-cpp.h>
 #include <ggml.h>
 
@@ -33,6 +34,11 @@ namespace ptn {
 struct Method;
 
 namespace ggml_detail {
+
+// Bounds on the sparse resize graph, checked before allocating its metadata.
+inline constexpr int64_t kResizeMaxTapSpan = 4096;
+inline constexpr int64_t kResizeMaxGatherRows = (int64_t{1} << 31) - 1;
+inline constexpr size_t kResizeMaxMetadataTensors = size_t{1} << 20;
 
 std::string op_key(std::string_view target);
 
@@ -261,7 +267,7 @@ class GraphBuilder {
       std::unordered_map<ValueId, int64_t> key_starts,
       std::unordered_map<ValueId, int64_t> host_flags,
       size_t graph_size,
-      bool gpu,
+      ggml_backend_dev_t gpu,
       bool exact_topk,
       bool exact_gelu,
       ConstantInts constant_ints,
@@ -394,6 +400,7 @@ class GraphBuilder {
       size_t positional) const;
   void require_only_first_output_used(const Node& node) const;
   static void require_f32(const Node& node, const ggml_tensor* tensor);
+  void lower_bicubic2d_aa(const Node& node);
   void lower_patch_conv3d(const Node& node);
   void lower_convolution(const Node& node);
   void lower_batch_norm(const Node& node);
@@ -492,8 +499,8 @@ class GraphBuilder {
   // One-element product operands the host computed to be 1 for this call.
   std::unordered_map<ValueId, int64_t> host_flags_;
   size_t graph_size_;
-  // The primary backend is a GPU.
-  bool gpu_;
+  // Primary GPU device, or nullptr on CPU.
+  ggml_backend_dev_t gpu_;
   // GgmlEngineOptions::exact_topk_for_testing.
   bool exact_topk_;
   // GgmlEngineOptions::exact_gelu_for_testing.
