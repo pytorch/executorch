@@ -343,8 +343,12 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
     scale_key, scale = P.get_placeholder_target_and_tensor(scale_node)
     offset_key, offset = P.get_placeholder_target_and_tensor(offset_node)
     _validate_weight_range(codes, scale, offset)
+    codes = codes.contiguous()
+    # A contiguous byte slice can still start between uint32 words.
+    if codes.storage_offset() % 4:
+        codes = codes.clone()
     packed_words = P.make_or_get_constant(
-        f"{code_key}.unsigned_int4", codes.contiguous().view(torch.uint32)
+        f"{code_key}.unsigned_int4", codes.view(torch.uint32)
     )
     if len(code_node.users) == 1:
         P.release_placeholder_tensor(code_node)

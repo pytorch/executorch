@@ -31,6 +31,7 @@ from executorch.backends.mlx.test.test_utils import (
     OpTestCase,
     save_tensors_to_bin,
 )
+from executorch.exir._serialize._program import deserialize_pte_binary
 from torch import nn
 from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -741,6 +742,26 @@ def test_qmm_divisor(scale_value, expected):
 
 def test_opcheck():
     torch.library.opcheck(packed_8da4w_linear, inputs())
+
+
+@pytest.mark.parametrize("byte_offset", [0, 1, 2, 3, 4])
+def test_export_sliced_packed_weights(tmp_path, byte_offset):
+    storage = torch.arange(64 * 16 + byte_offset).to(torch.uint8)
+    codes = storage[byte_offset:].view(64, 16)
+    assert codes.is_contiguous() and codes.storage_offset() == byte_offset
+    scale = torch.ones(64, 1, dtype=torch.float16)
+    model = ConstantPackedLinear(codes, scale, torch.zeros_like(scale))
+    pte = tmp_path / "model.pte"
+    export_model_to_pte(model, (torch.ones(5, 32, dtype=torch.bfloat16),), pte)
+
+    data = deserialize_pte_binary(pte.read_bytes()).named_data
+    assert data is not None
+    (entry,) = (
+        entry
+        for name, entry in data.pte_data.items()
+        if name.rsplit("/", 1)[-1] == "codes.unsigned_int4"
+    )
+    assert data.buffers[entry.buffer_index] == codes.numpy().tobytes()
 
 
 @pytest.mark.parametrize("fake", [False, True], ids=["eager", "fake"])
