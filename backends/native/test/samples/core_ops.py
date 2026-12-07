@@ -79,6 +79,68 @@ def _ties(rows: int, cols: int) -> list[Inputs]:
     ]
 
 
+def _rotary_angles(positions: int, half_dim: int, theta: float) -> list[Inputs]:
+    """Angles position * theta^(-2i / dim), as RoPE feeds cos and sin."""
+    inv_freq = theta ** (-torch.arange(half_dim, dtype=torch.float32) / half_dim)
+    return [(torch.arange(positions, dtype=torch.float32)[:, None] * inv_freq,)]
+
+
+def _far_angles() -> list[Inputs]:
+    """Angles spread out to |x| = 2^24."""
+    return [(torch.linspace(-(2.0**24), 2.0**24, 1024).reshape(4, 256),)]
+
+
+def _far_rotary_angles() -> list[Inputs]:
+    """RoPE angles of positions out to 2^24."""
+    inv_freq = 1e6 ** (-torch.arange(32, dtype=torch.float32) / 32)
+    positions = torch.arange(0, 2**24, 2**16, dtype=torch.float32)[:, None]
+    return [(positions * inv_freq,)]
+
+
+def _trig(fn: Callable[[torch.Tensor], torch.Tensor]) -> Callable[[], list[Case]]:
+    def cases() -> list[Case]:
+        tokens = Dim("tokens", min=1, max=64)
+        return [
+            Case("unit", _Fn(fn), draws(4, (4, 256))),
+            Case("wide", _Fn(fn), _scaled(draws(2, (8, 256)), 30.0)),
+            Case("rotary_angles", _Fn(fn), _rotary_angles(512, 64, 1e6)),
+            chain("dynamic_tokens", _Fn(fn), (1, tokens, 64)),
+        ]
+
+    return cases
+
+
+def cos_cases() -> list[Case]:
+    return _trig(torch.cos)()
+
+
+def sin_cases() -> list[Case]:
+    # one / sin(x) is -inf at -0 and inf at +0.
+    signs = torch.tensor([-0.0, 0.0, 1.0, -1.0]).repeat(4, 16)
+    return _trig(torch.sin)() + [
+        Case(
+            "signed_zero",
+            _Fn(lambda x, one: one / torch.sin(x)),
+            [(signs, torch.ones(4, 64))],
+        )
+    ]
+
+
+def _far_trig(fn: Callable[[torch.Tensor], torch.Tensor]) -> list[Case]:
+    return [
+        Case("far_angles", _Fn(fn), _far_angles()),
+        Case("far_rotary_angles", _Fn(fn), _far_rotary_angles()),
+    ]
+
+
+def far_cos_cases() -> list[Case]:
+    return _far_trig(torch.cos)
+
+
+def far_sin_cases() -> list[Case]:
+    return _far_trig(torch.sin)
+
+
 def split_cases() -> list[Case]:
     return [
         # A fused projection split into its parts.
