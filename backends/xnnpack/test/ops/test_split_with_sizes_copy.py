@@ -6,6 +6,7 @@
 
 import unittest
 
+import executorch.kernels.quantized  # noqa: F401
 import torch
 from executorch.backends.xnnpack.partition.xnnpack_partitioner import XnnpackPartitioner
 from executorch.backends.xnnpack.test.tester import Tester
@@ -13,6 +14,8 @@ from executorch.backends.xnnpack.test.tester.tester import ToEdgeTransformAndLow
 
 SPLIT = "executorch_exir_dialects_edge__ops_aten_split_with_sizes_copy_default"
 DELEGATE = "torch.ops.higher_order.executorch_call_delegate"
+QUANT = "executorch_exir_dialects_edge__ops_quantized_decomposed_quantize_per_tensor_default"
+DEQUANT = "executorch_exir_dialects_edge__ops_quantized_decomposed_dequantize_per_tensor_default"
 DEQUANT_PER_CHANNEL = (
     "executorch_exir_dialects_edge__ops_quantized_decomposed_dequantize_per_channel"
 )
@@ -61,10 +64,32 @@ class QuantizedSplit(torch.nn.Module):
         )
 
 
+class PartiallyQuantizedSplit(torch.nn.Module):
+    def forward(self, x):
+        ops = torch.ops.quantized_decomposed
+        x = ops.dequantize_per_tensor.default(x, 0.25, 0, -128, 127, torch.int8)
+        a, b = torch.split(x, [3, 5], 2)
+        return ops.quantize_per_tensor.default(a, 0.25, 0, -128, 127, torch.int8), b
+
+
+class ConvSplitConv(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(2, 6, 3, padding=1)
+        self.conv_a = torch.nn.Conv2d(4, 3, 1)
+        self.conv_b = torch.nn.Conv2d(2, 3, 1)
+
+    def forward(self, x):
+        a, b = torch.split(self.conv(x), [4, 2], 1)
+        return self.conv_a(a) + self.conv_b(b)
+
+
 class PerChannelQuantizedSplit(torch.nn.Module):
     def __init__(self):
         super().__init__()
-        self.register_buffer("scales", torch.tensor([0.25, 0.5, 0.75, 1.0]))
+        self.register_buffer(
+            "scales", torch.tensor([0.25, 0.5, 0.75, 1.0], dtype=torch.float64)
+        )
         self.register_buffer("zero_points", torch.zeros(4, dtype=torch.int64))
 
     def forward(self, x):
@@ -156,45 +181,96 @@ class TestSplitWithSizesCopy(unittest.TestCase):
     def test_split_after_conv(self):
         for sizes, dim in (([4, 2], 1), ([2, 3], 2), ([1, 1, 3], 3), ([3, 2], -1)):
             with self.subTest(dim=dim):
-                self._test_conv_split(ConvSplit(sizes, dim))
+                self._test_conv_split(
+                    ConvSplit(sizes, dim),
+                    {
+                        "XNNStaticSlice": len(sizes),
+                        "XNNStaticTranspose": len(sizes) + 1,
+                    },
+                )
 
     def test_conv_split_conv(self):
-        class ConvSplitConv(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.conv = torch.nn.Conv2d(2, 6, 3, padding=1)
-                self.conv_a = torch.nn.Conv2d(4, 3, 1)
-                self.conv_b = torch.nn.Conv2d(2, 3, 1)
-
-            def forward(self, x):
-                a, b = torch.split(self.conv(x), [4, 2], 1)
-                return self.conv_a(a) + self.conv_b(b)
-
         self._test_conv_split(
             ConvSplitConv(), {"XNNStaticSlice": 2, "XNNStaticTranspose": 2}
         )
 
     def test_quantized_split(self):
         inputs = (torch.arange(-32, 32, dtype=torch.int8).reshape(2, 4, 8),)
-        for scale, zero_point, portable_splits in (
-            (0.25, 0, 0),
-            (0.5, 0, 1),
-            (0.25, 1, 1),
-        ):
+        (
+            Tester(QuantizedSplit(0.25, 0), inputs)
+            .export()
+            .to_edge_transform_and_lower()
+            .check_count({DELEGATE: 1})
+            .check_not([SPLIT, QUANT, DEQUANT])
+            .check_xnnpack_node_count({"XNNStaticSlice": 2, "XNNConvert": 0})
+            .to_executorch()
+            .serialize()
+            .run_method_and_compare_outputs(inputs=inputs, atol=0, rtol=0)
+        )
+
+    def test_mismatched_quantized_split_runs_in_fp32(self):
+        inputs = (torch.arange(-32, 32, dtype=torch.int8).reshape(2, 4, 8),)
+        for scale, zero_point in ((0.5, 0), (0.25, 1)):
             with self.subTest(scale=scale, zero_point=zero_point):
-                tester = (
+                (
                     Tester(QuantizedSplit(scale, zero_point), inputs)
                     .export()
                     .to_edge_transform_and_lower()
+                    .check_count({DELEGATE: 1})
+                    .check_not([SPLIT, QUANT, DEQUANT])
+                    .check_xnnpack_node_count({"XNNStaticSlice": 2, "XNNConvert": 3})
+                    .to_executorch()
+                    .serialize()
+                    .run_method_and_compare_outputs(inputs=inputs, atol=0, rtol=0)
                 )
-                tester.check_count({SPLIT: portable_splits})
-                if portable_splits == 0:
-                    tester.check_xnnpack_node_count(
-                        {"XNNStaticSlice": 2, "XNNConvert": 0}
-                    )
-                tester.to_executorch().serialize().run_method_and_compare_outputs(
-                    inputs=inputs, atol=0, rtol=0
-                )
+
+    def test_partially_quantized_split_runs_in_fp32(self):
+        inputs = (torch.arange(-32, 32, dtype=torch.int8).reshape(2, 4, 8),)
+        (
+            Tester(PartiallyQuantizedSplit(), inputs)
+            .export()
+            .to_edge_transform_and_lower()
+            .check_count({DELEGATE: 1})
+            .check_not([SPLIT, QUANT, DEQUANT])
+            .check_xnnpack_node_count({"XNNStaticSlice": 2, "XNNConvert": 2})
+            .to_executorch()
+            .serialize()
+            .run_method_and_compare_outputs(inputs=inputs, atol=0, rtol=0)
+        )
+
+    def test_qs8_split(self):
+        class AddSplit(torch.nn.Module):
+            def forward(self, x):
+                return torch.split(x + x, [2, 3, 3], 1)
+
+        (
+            Tester(AddSplit(), (torch.randn(2, 8, 4),))
+            .quantize()
+            .export()
+            .to_edge_transform_and_lower()
+            .check_count({DELEGATE: 1})
+            .check_not([SPLIT])
+            .check_xnnpack_node_count({"XNNStaticSlice": 3, "XNNConvert": 4})
+            .to_executorch()
+            .serialize()
+            .run_method_and_compare_outputs(qtol=1)
+        )
+
+    def test_qs8_conv_split_conv(self):
+        (
+            Tester(ConvSplitConv().eval(), (torch.randn(1, 2, 5, 5),))
+            .quantize()
+            .export()
+            .to_edge_transform_and_lower()
+            .check_count({DELEGATE: 1})
+            .check_not([SPLIT])
+            .check_xnnpack_node_count(
+                {"XNNStaticSlice": 2, "XNNStaticTranspose": 2, "XNNConvert": 2}
+            )
+            .to_executorch()
+            .serialize()
+            .run_method_and_compare_outputs(qtol=1)
+        )
 
     def test_per_channel_quantized_split_is_not_folded(self):
         inputs = (torch.arange(-32, 32, dtype=torch.int8).reshape(2, 4, 8),)
@@ -203,6 +279,9 @@ class TestSplitWithSizesCopy(unittest.TestCase):
             .export()
             .to_edge_transform_and_lower()
             .check_count({SPLIT: 0, DEQUANT_PER_CHANNEL: 1, DELEGATE: 1})
+            .to_executorch()
+            .serialize()
+            .run_method_and_compare_outputs(inputs=inputs, atol=0, rtol=0)
         )
 
     def test_dynamic_shape_stays_portable(self):
@@ -249,6 +328,7 @@ class TestSplitWithSizesCopy(unittest.TestCase):
             Tester(LSTM().eval(), (torch.randn(1, 4, 8), state, state.clone()))
             .export()
             .to_edge_transform_and_lower()
+            .check_count({DELEGATE: 2})
             .check_not([SPLIT])
             .to_executorch()
             .serialize()

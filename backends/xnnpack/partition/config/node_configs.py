@@ -11,11 +11,18 @@ from typing import List, Optional
 import torch
 from executorch.backends.xnnpack._passes.decompose_batch_norm import DecomposeBatchNorm
 from executorch.backends.xnnpack._passes.fuse_batch_norm import FuseBatchNormPass
+from executorch.backends.xnnpack.partition.config.generic_node_configs import (
+    _q_dq_params_match,
+)
 from executorch.backends.xnnpack.partition.config.xnnpack_config import (
     ConfigPrecisionType,
     XNNPartitionerConfig,
 )
+from executorch.backends.xnnpack.utils.quant_utils import is_dequant, is_quant
 from executorch.backends.xnnpack.utils.utils import is_param_node
+from executorch.exir.backend.canonical_partitioners.config_partitioner import (
+    format_target_name,
+)
 from executorch.exir.backend.utils import WhyNoPartition
 from executorch.exir.dialects._ops import ops as exir_ops
 from torch.export import ExportedProgram
@@ -123,24 +130,10 @@ class MaxDimConfig(XNNPartitionerConfig):
         return [ConfigPrecisionType.FP32]
 
 
-def _get_split_quant_nodes(node: torch.fx.Node) -> Optional[List[torch.fx.Node]]:
-    if (
-        node.all_input_nodes[0].target
-        != exir_ops.edge.quantized_decomposed.dequantize_per_tensor.default
-    ):
-        return None
-
-    quant_nodes = []
-    for getitem in node.users:
-        users = list(getitem.users)
-        if (
-            len(users) != 1
-            or users[0].target
-            != exir_ops.edge.quantized_decomposed.quantize_per_tensor.default
-        ):
-            return None
-        quant_nodes.append(users[0])
-    return quant_nodes
+def _is_per_tensor(node: torch.fx.Node, target_name: str) -> bool:
+    return (is_quant(node) or is_dequant(node)) and format_target_name(
+        node.target.__name__  # pyre-ignore
+    ) == target_name
 
 
 class SplitWithSizesCopyConfig(XNNPartitionerConfig):
@@ -160,28 +153,35 @@ class SplitWithSizesCopyConfig(XNNPartitionerConfig):
             why(node, "split_with_sizes_copy needs static, non-zero split sizes")
             return False
 
-        quant_nodes = self._get_quant_nodes(node)
-        if quant_nodes is not None and any(
-            quant_node.args[1:6] != input_node.args[1:6] for quant_node in quant_nodes
-        ):
-            why(
-                node,
-                "XNNPACK static slice requires matching input and output quantization parameters",
-            )
-            return False
-
         return True
 
-    def _get_quant_nodes(self, node: torch.fx.Node) -> Optional[List[torch.fx.Node]]:
+    def _get_quant_nodes(
+        self, node: torch.fx.Node, ep: ExportedProgram
+    ) -> Optional[List[torch.fx.Node]]:
         if ConfigPrecisionType.STATIC_QUANT not in self.enabled_precision_types:
             return None
-        return _get_split_quant_nodes(node)
+
+        dequant_node = node.all_input_nodes[0]
+        if not _is_per_tensor(dequant_node, "dequantize_per_tensor.default"):
+            return None
+
+        quant_nodes = []
+        for getitem in node.users:
+            users = list(getitem.users)
+            if (
+                len(users) != 1
+                or not _is_per_tensor(users[0], "quantize_per_tensor.default")
+                or not _q_dq_params_match(dequant_node, users[0], ep)
+            ):
+                return None
+            quant_nodes.append(users[0])
+        return quant_nodes
 
     def get_node_and_deps(
         self, node: torch.fx.Node, ep: ExportedProgram
     ) -> List[torch.fx.Node]:
         deps = [node] + list(node.users)
-        quant_nodes = self._get_quant_nodes(node)
+        quant_nodes = self._get_quant_nodes(node, ep)
         if quant_nodes is not None:
             deps += [node.all_input_nodes[0]] + quant_nodes
         return deps
