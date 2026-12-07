@@ -227,6 +227,7 @@ def _generic_tile(  # noqa: C901
         if RING > 0:
             start = tl.maximum(start, kv_end - RING)
         else:
+            # Keys at or past rows_available are never read, whatever kv_end.
             stop = tl.minimum(stop, rows_available)
         if MODE == 1:
             chunk = tl.cdiv(tl.cdiv(tl.maximum(stop - start, 0), splits), BLOCK_N)
@@ -578,6 +579,7 @@ def _decode_row(  # noqa: C901
     if RING > 0:
         lo = tl.maximum(lo, kv_end - RING)
     else:
+        # Keys at or past rows_available are never read, whatever kv_end.
         hi = tl.minimum(hi, rows_available)
     hi = tl.minimum(tl.where(owned, hi, lo), lo + max_keys)
     span = tl.maximum(hi - lo, 0)
@@ -1048,7 +1050,8 @@ def _timing_step(args):
     one segment of the step's rows over the storage's first column, ending at
     ``_TIMING_KEYS`` keys (fewer if the storage holds fewer, at least the
     rows), over storage of only those rows (a declared capacity can be
-    millions)."""
+    millions). A step of more tokens than the storage has rows ends past
+    them; the kernels read only the rows ``available`` names."""
     query, key = args["query"], args["key"]
     t = _size_hint(query.shape[2])
     rows = _size_hint(key.shape[0])
