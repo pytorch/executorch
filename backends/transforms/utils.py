@@ -81,6 +81,14 @@ def reserve_node_names(graph_module: torch.fx.GraphModule) -> None:
         namespace._used_names.add(node.name)
 
 
+def would_alias_graph_io(node: torch.fx.Node, replacement: torch.fx.Node) -> bool:
+    """Whether folding node would make its output reuse a graph input or another output."""
+    output = node.graph.output_node()
+    return output in node.users and (
+        replacement.op == "placeholder" or output in replacement.users
+    )
+
+
 def is_get_attr_node(node: torch.fx.Node) -> bool:
     """
     Returns true if the given node is a get attr node for a tensor of the model

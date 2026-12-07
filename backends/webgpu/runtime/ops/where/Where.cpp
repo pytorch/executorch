@@ -170,10 +170,10 @@ void where_impl(WebGPUGraph& graph, const std::vector<int>& args) {
     fill_tensor_meta_broadcast(tc, out_ndim, &cm);
     fill_tensor_meta_broadcast(ta, out_ndim, &am);
     fill_tensor_meta_broadcast(tb, out_ndim, &bm);
-    wgpuQueueWriteBuffer(g.queue(), o_buf, 0, &om, sizeof(om));
-    wgpuQueueWriteBuffer(g.queue(), c_buf, 0, &cm, sizeof(cm));
-    wgpuQueueWriteBuffer(g.queue(), a_buf, 0, &am, sizeof(am));
-    wgpuQueueWriteBuffer(g.queue(), bb_buf, 0, &bm, sizeof(bm));
+    g.write_params(o_buf, 0, &om, sizeof(om));
+    g.write_params(c_buf, 0, &cm, sizeof(cm));
+    g.write_params(a_buf, 0, &am, sizeof(am));
+    g.write_params(bb_buf, 0, &bm, sizeof(bm));
     const utils::WgCount wgc = utils::compute_2d_workgroup_count(
         g.device(), om.numel, wg_size, "where(resize)");
     g.dispatch_at(dispatch_idx).workgroup_count_x = wgc.x;

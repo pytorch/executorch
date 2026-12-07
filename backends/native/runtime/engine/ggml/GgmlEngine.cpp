@@ -229,4 +229,12 @@ size_t GgmlEngineContext::f16_kv_cache_bytes() const {
   return impl_->f16_kv_cache_bytes;
 }
 
+size_t GgmlEngineContext::offgraph_kv_cache_bytes() const {
+  if (!impl_->kv_cache) {
+    return 0;
+  }
+  const auto& storage = impl_->kv_cache.pool().storage();
+  return storage ? ggml_backend_buffer_get_size(storage->buffer.get()) : 0;
+}
+
 } // namespace ptn
