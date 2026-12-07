@@ -447,6 +447,7 @@ MuseGlimmerCudaDFlashExecutor::MuseGlimmerCudaDFlashExecutor(
       draft_install_(draft_cache_),
       target_(std::move(target)),
       draft_ctl_(draft_cache_->as<cache::BatchControl>()),
+      draft_kv_(draft_cache_->as<::executorch::backends::cuda::CudaKVCache>()),
       block_(block),
       proposals_(proposals),
       max_owners_(max_owners),
@@ -456,7 +457,26 @@ MuseGlimmerCudaDFlashExecutor::MuseGlimmerCudaDFlashExecutor(
       hidden_width_(hidden_width),
       selector_top_k_(selector_top_k),
       mask_(mask),
-      row_bytes_(static_cast<std::size_t>(hidden_width) * 2) {}
+      row_bytes_(static_cast<std::size_t>(hidden_width) * 2) {
+  // A session needs an owner in both caches. Until both hold storage, the
+  // target grows only to its required width (admit_target()).
+  target_->set_max_growth_kv_columns(0);
+}
+
+std::optional<int32_t> MuseGlimmerCudaDFlashExecutor::admit_target(
+    const std::function<std::optional<int32_t>()>& admit) {
+  return ::executorch::backends::cuda::admit_first_of_pair(
+      target_->kv_metrics(),
+      draft_kv_->metrics(),
+      [this](int limit) { target_->set_max_growth_kv_columns(limit); },
+      admit);
+}
+
+void MuseGlimmerCudaDFlashExecutor::limit_draft_growth() {
+  // The draft holds no columns the target lacks.
+  draft_kv_->set_max_growth_columns(
+      static_cast<int>(target_->kv_metrics().physical_columns));
+}
 
 MuseGlimmerCudaDFlashExecutor::~MuseGlimmerCudaDFlashExecutor() {
   for (const auto& item : sessions_) {
@@ -834,10 +854,12 @@ std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::open_session() {
       next_session_ == std::numeric_limits<SessionId>::max()) {
     return std::nullopt;
   }
-  auto target_id = target_->cache_control().seq_new();
+  auto target_id =
+      admit_target([this] { return target_->cache_control().seq_new(); });
   if (!target_id) {
     return std::nullopt;
   }
+  limit_draft_growth();
   auto draft_id = draft_ctl_->seq_new();
   if (!draft_id) {
     target_->cache_control().seq_rm(*target_id);
@@ -883,12 +905,15 @@ std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::clone(
   const auto& state = it->second;
   const int draft_position = draft_ctl_->pos(state.draft_id);
   const int draft_upto = std::min<int>(upto, draft_position);
-  auto target_id = upto == 0
-      ? target_->cache_control().seq_new()
-      : target_->cache_control().seq_clone(state.target_id, upto);
+  const int32_t source_target = state.target_id;
+  auto target_id = admit_target([this, upto, source_target] {
+    return upto == 0 ? target_->cache_control().seq_new()
+                     : target_->cache_control().seq_clone(source_target, upto);
+  });
   if (!target_id) {
     return std::nullopt;
   }
+  limit_draft_growth();
   auto draft_id = draft_upto == 0
       ? draft_ctl_->seq_new()
       : draft_ctl_->seq_clone(state.draft_id, draft_upto);

@@ -11,6 +11,7 @@
 #include <executorch/examples/models/muse-glimmer/runtime/backend_factory.h>
 
 #include <array>
+#include <functional>
 #include <unordered_map>
 
 namespace executorch::extension::llm {
@@ -244,6 +245,12 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
       int hidden_width,
       int selector_top_k);
   bool rewind(State& state, int position);
+  // Admits a session's target owner through `admit` so that the draft can
+  // match the target's width (admit_first_of_pair).
+  std::optional<int32_t> admit_target(
+      const std::function<std::optional<int32_t>()>& admit);
+  // Before the draft admission: caps the draft at the target's width.
+  void limit_draft_growth();
   bool run_target(
       const RawStep& step,
       const std::vector<batching::SessionId>& token_owners,
@@ -279,6 +286,7 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
   cache::InstallGuard draft_install_;
   std::unique_ptr<Target> target_;
   cache::BatchControl* const draft_ctl_;
+  ::executorch::backends::cuda::CudaKVCache* const draft_kv_;
   int block_, proposals_, max_owners_, fresh_context_, max_sessions_,
       max_context_, hidden_width_, selector_top_k_;
   batching::Token mask_;
