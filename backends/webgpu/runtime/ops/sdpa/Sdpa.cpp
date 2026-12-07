@@ -33,6 +33,9 @@ constexpr const char* kUpdateCacheShader = "update_cache";
 constexpr const char* kUpdateCacheHalfShader = "update_cache_half";
 constexpr const char* kAttnWeightsShader = "sdpa_compute_attn_weights";
 constexpr const char* kAttnWeightsHalfShader = "sdpa_compute_attn_weights_half";
+constexpr const char* kAttnWeightsBiasShader = "sdpa_compute_attn_weights_bias";
+constexpr const char* kAttnWeightsBiasHalfShader =
+    "sdpa_compute_attn_weights_bias_half";
 constexpr const char* kSoftmaxShader = "sdpa_softmax";
 constexpr const char* kComputeOutShader = "sdpa_compute_out";
 constexpr const char* kComputeOutHalfShader = "sdpa_compute_out_half";
@@ -63,6 +66,17 @@ struct AttnWeightsParams {
   float scale;
 };
 static_assert(sizeof(AttnWeightsParams) == 32, "AttnWeightsParams must be 32B");
+
+// AttnWeightsParams plus the row stride of the additive [S, L] attention mask,
+// for the *_bias attn-weights variants (std140: 48 bytes).
+struct AttnWeightsBiasParams {
+  AttnWeightsParams base;
+  uint32_t mask_stride;
+  uint32_t _pad[3];
+};
+static_assert(
+    sizeof(AttnWeightsBiasParams) == 48,
+    "AttnWeightsBiasParams must be 48B");
 
 struct SoftmaxParams {
   uint32_t num_rows;
@@ -365,6 +379,7 @@ void sdpa_with_kv_cache_impl(WebGPUGraph& graph, const std::vector<int>& args) {
   const int is_causal_id = args.at(9);
   const int scale_id = args.at(10);
   const int out_id = args.at(11);
+  const WebGPUGraph::SdpaOutputGate out_gate = graph.take_sdpa_output_gate();
 
   const auto& q = graph.get_tensor(q_id);
   const auto& k = graph.get_tensor(k_id);
@@ -500,8 +515,31 @@ void sdpa_with_kv_cache_impl(WebGPUGraph& graph, const std::vector<int>& args) {
   // Unsupported attention args must be absent/default; mirrors Vulkan
   // SDPA.cpp:587-593 (scale is handled above as an intentional extension).
   using VT = WebGPUGraph::ValueType;
-  if (graph.get_value_type(attn_mask_id) != VT::Null) {
-    throw std::runtime_error("WebGPU sdpa: attn_mask is not supported");
+  // Optional additive attn_mask (e.g. a sliding window): fp32 [S, L] with
+  // L >= the cache length, broadcast over heads and added on top of the
+  // built-in causal mask (so it can only hide positions, never reveal future
+  // ones). Mirrors the Vulkan sdpa_impl attn_mask support.
+  const auto mask_type = graph.get_value_type(attn_mask_id);
+  const bool has_mask = mask_type == VT::Tensor;
+  if (!has_mask && mask_type != VT::Null) {
+    throw std::runtime_error("WebGPU sdpa: attn_mask must be None or a tensor");
+  }
+  const WebGPUTensor* mask =
+      has_mask ? &graph.get_tensor(attn_mask_id) : nullptr;
+  uint32_t mask_stride = 0;
+  if (has_mask) {
+    if (mask->dims.size() != 2 || mask->is_int ||
+        mask->elem_size != sizeof(float) ||
+        mask->nbytes != numel(*mask) * sizeof(float)) {
+      throw std::runtime_error(
+          "WebGPU sdpa: attn_mask must be a 2-D fp32 tensor");
+    }
+    if (mask->dims[0] < S || mask->dims[1] < Cmax ||
+        mask->dims[1] > UINT32_MAX) {
+      throw std::runtime_error(
+          "WebGPU sdpa: attn_mask must be [S, L] with L >= cache length");
+    }
+    mask_stride = static_cast<uint32_t>(mask->dims[1]);
   }
   // dropout_p: serializer may dedup 0.0 onto input_pos's Int(0) when pos=0.
   const auto drop_type = graph.get_value_type(drop_p_id);
@@ -510,10 +548,14 @@ void sdpa_with_kv_cache_impl(WebGPUGraph& graph, const std::vector<int>& args) {
         (drop_type == VT::Int && graph.get_int(drop_p_id) == 0))) {
     throw std::runtime_error("WebGPU sdpa: only dropout_p=0 is supported");
   }
+  // The causal mask is always applied; with an attn_mask, is_causal may be
+  // false (llama.custom_sdpa requires that when a mask is passed).
   const auto causal_type = graph.get_value_type(is_causal_id);
-  if (!(causal_type == VT::Null ||
+  if (!has_mask &&
+      !(causal_type == VT::Null ||
         (causal_type == VT::Bool && graph.get_bool(is_causal_id)))) {
-    throw std::runtime_error("WebGPU sdpa: only is_causal=true is supported");
+    throw std::runtime_error(
+        "WebGPU sdpa: is_causal=false is only supported with an attn_mask");
   }
 
   const WGPUDevice device = graph.device();
@@ -559,8 +601,10 @@ void sdpa_with_kv_cache_impl(WebGPUGraph& graph, const std::vector<int>& args) {
       streaming_attention_k16_device_supported(device) &&
       streaming_attention_k16_workgroup_count_fits(
           S, Hkv, g, kLlamaK16QueryTile, device_max_workgroups);
-  const bool k16_eligible =
-      k16_buffers_distinct && (llama_k16_eligible || qwen3_k16_selected);
+  // The streaming K16 kernels have no mask input; masked calls take the
+  // materialized (prefill) and FlashDecoding (decode) routes, which do.
+  const bool k16_eligible = !has_mask && k16_buffers_distinct &&
+      (llama_k16_eligible || qwen3_k16_selected);
   const uint32_t k16_query_tile =
       qwen3_k16_selected ? qwen3_query_tile : kLlamaK16QueryTile;
   const char* k16_shader = qwen3_q32_selected ? kStreamingQwen3Q32K16Shader
@@ -751,17 +795,31 @@ void sdpa_with_kv_cache_impl(WebGPUGraph& graph, const std::vector<int>& args) {
         &graph, attn_weights_softmax);
 
     materialized_range.begin = graph.num_dispatches();
-    qk_buf = graph.create_params_buffer(initial_state.attn_weights);
-    const std::vector<WebGPUBufferBinding> qk_bindings = {
+    std::vector<WebGPUBufferBinding> qk_bindings = {
         {attn_weights, 0u, aw_bytes},
         {q.buffer, 0u, q.nbytes},
         {k_cache.buffer, 0u, k_cache.nbytes}};
+    const char* qk_shader =
+        graph.kv_f16() ? kAttnWeightsHalfShader : kAttnWeightsShader;
+    uint64_t qk_params_size = sizeof(AttnWeightsParams);
+    if (has_mask) {
+      AttnWeightsBiasParams bp = {};
+      bp.base = initial_state.attn_weights;
+      bp.mask_stride = mask_stride;
+      qk_buf = graph.create_params_buffer(bp);
+      qk_bindings.push_back({mask->buffer, 0u, mask->nbytes});
+      qk_shader =
+          graph.kv_f16() ? kAttnWeightsBiasHalfShader : kAttnWeightsBiasShader;
+      qk_params_size = sizeof(AttnWeightsBiasParams);
+    } else {
+      qk_buf = graph.create_params_buffer(initial_state.attn_weights);
+    }
     add_sdpa_compute_dispatch(
         graph,
-        graph.kv_f16() ? kAttnWeightsHalfShader : kAttnWeightsShader,
+        qk_shader,
         qk_bindings,
         qk_buf,
-        sizeof(AttnWeightsParams),
+        qk_params_size,
         initial_state.qk_grid,
         qk_wg,
         "sdpa_compute_attn_weights");
@@ -829,8 +887,21 @@ void sdpa_with_kv_cache_impl(WebGPUGraph& graph, const std::vector<int>& args) {
   SdpaFdDecodeResources fd_resources = {};
   size_t route_group = 0;
   if (record_fd) {
+    // Optional fused output gate (see WebGPUGraph::SdpaOutputGate); the
+    // decode route then writes the gated attention to out_gate.out_id.
+    const WebGPUTensor* gate = nullptr;
+    const WebGPUTensor* gated_out = &out;
+    if (out_gate.gate_id >= 0 && out_gate.out_id >= 0) {
+      const auto& g_t = graph.get_tensor(out_gate.gate_id);
+      const auto& o_t = graph.get_tensor(out_gate.out_id);
+      if (is_fp32(g_t) && is_fp32(o_t) && o_t.dims == out.dims &&
+          numel(g_t) * static_cast<uint64_t>(D) == numel(out)) {
+        gate = &g_t;
+        gated_out = &o_t;
+      }
+    }
     fd_resources = record_sdpa_fd_decode_dispatches(
-        graph, q, k_cache, v_cache, out, initial_state.fd);
+        graph, q, k_cache, v_cache, *gated_out, initial_state.fd, mask, gate);
   }
   if (dual_route) {
     const utils::DispatchRange prefill_range =
@@ -860,43 +931,34 @@ void sdpa_with_kv_cache_impl(WebGPUGraph& graph, const std::vector<int>& args) {
                         softmax_buf,
                         av_buf,
                         k16_buf,
-                        fd_resources](WebGPUGraph& gr) {
+                        fd_resources,
+                        has_mask,
+                        mask_stride](WebGPUGraph& gr) {
     const SdpaLiveState state = compute_live_state(gr);
 
-    wgpuQueueWriteBuffer(
-        gr.queue(),
-        uc_k_buf,
-        0,
-        &state.update_cache,
-        sizeof(state.update_cache));
-    wgpuQueueWriteBuffer(
-        gr.queue(),
-        uc_v_buf,
-        0,
-        &state.update_cache,
-        sizeof(state.update_cache));
+    gr.write_params(
+        uc_k_buf, 0, &state.update_cache, sizeof(state.update_cache));
+    gr.write_params(
+        uc_v_buf, 0, &state.update_cache, sizeof(state.update_cache));
     if (record_materialized) {
-      wgpuQueueWriteBuffer(
-          gr.queue(),
-          qk_buf,
-          0,
-          &state.attn_weights,
-          sizeof(state.attn_weights));
-      wgpuQueueWriteBuffer(
-          gr.queue(), softmax_buf, 0, &state.softmax, sizeof(state.softmax));
-      wgpuQueueWriteBuffer(
-          gr.queue(), av_buf, 0, &state.compute_out, sizeof(state.compute_out));
+      if (has_mask) {
+        AttnWeightsBiasParams bp = {};
+        bp.base = state.attn_weights;
+        bp.mask_stride = mask_stride;
+        gr.write_params(qk_buf, 0, &bp, sizeof(bp));
+      } else {
+        gr.write_params(
+            qk_buf, 0, &state.attn_weights, sizeof(state.attn_weights));
+      }
+      gr.write_params(softmax_buf, 0, &state.softmax, sizeof(state.softmax));
+      gr.write_params(av_buf, 0, &state.compute_out, sizeof(state.compute_out));
     }
     if (record_k16) {
-      wgpuQueueWriteBuffer(
-          gr.queue(),
-          k16_buf,
-          0,
-          &state.streaming_k16,
-          sizeof(state.streaming_k16));
+      gr.write_params(
+          k16_buf, 0, &state.streaming_k16, sizeof(state.streaming_k16));
     }
     if (record_fd) {
-      write_sdpa_fd_decode_uniforms(gr.queue(), fd_resources, state.fd);
+      write_sdpa_fd_decode_uniforms(gr, fd_resources, state.fd);
     }
 
     gr.dispatch_at(uc_k_idx).workgroup_count_x = state.update_cache_grid.x;
@@ -906,8 +968,7 @@ void sdpa_with_kv_cache_impl(WebGPUGraph& graph, const std::vector<int>& args) {
     if (dual_route) {
       const size_t active_route = state.use_fd ? 1 : 0;
       const std::vector<utils::WgCount> active_grids = state.use_fd
-          ? std::vector<
-                utils::WgCount>{state.fd.split_grid, state.fd.reduce_grid}
+          ? sdpa_fd_decode_grids(fd_resources, state.fd)
           : (record_k16
                  ? std::vector<utils::WgCount>{state.streaming_k16_grid}
                  : std::vector<utils::WgCount>{
@@ -917,14 +978,13 @@ void sdpa_with_kv_cache_impl(WebGPUGraph& graph, const std::vector<int>& args) {
       if (!fixed_use_fd) {
         throw std::runtime_error("WebGPU sdpa: static route changed");
       }
-      gr.dispatch_at(fd_resources.dispatch_range.begin).workgroup_count_x =
-          state.fd.split_grid.x;
-      gr.dispatch_at(fd_resources.dispatch_range.begin).workgroup_count_y =
-          state.fd.split_grid.y;
-      gr.dispatch_at(fd_resources.dispatch_range.begin + 1).workgroup_count_x =
-          state.fd.reduce_grid.x;
-      gr.dispatch_at(fd_resources.dispatch_range.begin + 1).workgroup_count_y =
-          state.fd.reduce_grid.y;
+      const std::vector<utils::WgCount> grids =
+          sdpa_fd_decode_grids(fd_resources, state.fd);
+      for (size_t i = 0; i < grids.size(); i++) {
+        auto& dispatch = gr.dispatch_at(fd_resources.dispatch_range.begin + i);
+        dispatch.workgroup_count_x = grids[i].x;
+        dispatch.workgroup_count_y = grids[i].y;
+      }
     } else if (record_k16) {
       if (fixed_use_fd) {
         throw std::runtime_error("WebGPU sdpa: static route changed");
@@ -948,7 +1008,11 @@ void sdpa_with_kv_cache_impl(WebGPUGraph& graph, const std::vector<int>& args) {
   refresh_state(graph);
   graph.add_tensor_resize_hook(q_id, refresh_state);
   if (dynamic_pos) {
-    graph.add_resize_hook(input_pos_id, refresh_state);
+    // SymInt hooks run before tensor hooks, so q's dims can still be the
+    // previous call's here (prefill S on the first decode step). Re-run
+    // through the tensor pass, after q's producers have resized it.
+    graph.add_resize_hook(
+        input_pos_id, [q_id](WebGPUGraph& gr) { gr.mark_tensor_dirty(q_id); });
   }
 }
 

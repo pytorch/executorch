@@ -32,8 +32,8 @@ def test_conv2d_block_scaled_tosa_fp_mxfp() -> None:
             mode.from_tensor(torch.randn(4, 3, 3, 32, dtype=torch.float8_e4m3fn)),
             mode.from_tensor(torch.randn(4, 3, 3, 1, dtype=torch.float8_e8m0fnu)),
             mode.from_tensor(torch.randn(4, dtype=torch.float32)),
-            [1, 1],
             [1, 1, 1, 1],
+            [1, 1],
             [1, 1],
             32,
         )
@@ -52,8 +52,8 @@ def test_conv2d_block_scaled_tosa_fp_mxfp4() -> None:
             mode.from_tensor(torch.zeros(4, 3, 3, 16, dtype=torch.uint8)),
             mode.from_tensor(torch.randn(4, 3, 3, 1, dtype=torch.float8_e8m0fnu)),
             mode.from_tensor(torch.randn(4, dtype=torch.float32)),
-            [1, 1],
             [1, 1, 1, 1],
+            [1, 1],
             [1, 1],
             32,
         )
@@ -73,8 +73,8 @@ def test_conv2d_block_scaled_invalid_scale_shape() -> None:
                 mode.from_tensor(torch.randn(4, 3, 3, 32, dtype=torch.float8_e4m3fn)),
                 mode.from_tensor(torch.randn(4, 3, 3, 2, dtype=torch.float8_e8m0fnu)),
                 mode.from_tensor(torch.randn(4, dtype=torch.float32)),
-                [1, 1],
                 [1, 1, 1, 1],
+                [1, 1],
                 [1, 1],
                 32,
             )
@@ -91,8 +91,8 @@ def test_conv2d_block_scaled_invalid_block_size() -> None:
                 mode.from_tensor(torch.randn(4, 3, 3, 32, dtype=torch.float8_e4m3fn)),
                 mode.from_tensor(torch.randn(4, 3, 3, 2, dtype=torch.float8_e8m0fnu)),
                 mode.from_tensor(torch.randn(4, dtype=torch.float32)),
-                [1, 1],
                 [1, 1, 1, 1],
+                [1, 1],
                 [1, 1],
                 16,
             )
@@ -118,9 +118,12 @@ def test_mx_conv2d_formats(input_type, weight_type, bias_channels):
             _mx_operand((1, 8, 8, 32), input_type),
             _mx_operand((4, 3, 3, 32), weight_type),
             torch.empty(bias_channels) if bias_channels is not None else None,
-            [1, 1],
             [1, 1, 1, 1],
             [1, 1],
+            [1, 1],
+            0,
+            0,
+            acc_type="FP32",
         )
     assert isinstance(output, FakeTensor)
     assert not isinstance(output, TosaMxTensor)
@@ -142,9 +145,12 @@ def test_mx_conv2d_spatial_parameters(stride, pad, dilation, expected):
             _mx_operand((1, 8, 8, 32)),
             _mx_operand((4, 3, 3, 32)),
             torch.empty(4),
-            stride,
             pad,
+            stride,
             dilation,
+            0,
+            0,
+            acc_type="FP32",
         )
     assert output.shape == expected
 
@@ -158,9 +164,12 @@ def test_mx_conv2d_symbolic_padding():
             _mx_operand((1, 8, 8, 32)),
             _mx_operand((4, 3, 3, 32)),
             torch.empty(4),
-            [1, 1],
             [pad, 0, 0, 0],
             [1, 1],
+            [1, 1],
+            0,
+            0,
+            acc_type="FP32",
         )
     assert output.shape[1].node.expr == pad.node.expr + 6
     assert output.shape[0] == 1
@@ -182,9 +191,12 @@ def test_mx_conv2d_rejects_shapes(input_shape, weight_shape):
                 _mx_operand(input_shape),
                 _mx_operand(weight_shape),
                 torch.empty(4),
-                [1, 1],
                 [0, 0, 0, 0],
                 [1, 1],
+                [1, 1],
+                0,
+                0,
+                acc_type="FP32",
             )
 
 
@@ -199,9 +211,12 @@ def test_mx_conv2d_rejects_bias(bias_shape, bias_dtype):
                 _mx_operand((1, 8, 8, 32)),
                 _mx_operand((4, 3, 3, 32)),
                 torch.empty(bias_shape, dtype=bias_dtype),
-                [1, 1],
                 [1, 1, 1, 1],
                 [1, 1],
+                [1, 1],
+                0,
+                0,
+                acc_type="FP32",
             )
 
 
@@ -217,7 +232,7 @@ def test_conv2d_rejects_composite_bias(composite_inputs):
         bias = _mx_operand((32,))
         with pytest.raises(TosaValueError, match="ordinary bias tensor"):
             exir_ops.backend.tosa.CONV2D.default(
-                x, weight, bias, [1, 1], [0, 0, 0, 0], [1, 1]
+                x, weight, bias, [0, 0, 0, 0], [1, 1], [1, 1], 0, 0, acc_type="FP32"
             )
 
 
@@ -236,9 +251,12 @@ def test_mx_conv2d_rejects_spatial_parameters(stride, pad, dilation, error):
                 _mx_operand((1, 8, 8, 32)),
                 _mx_operand((4, 3, 3, 32)),
                 torch.empty(4),
-                stride,
                 pad,
+                stride,
                 dilation,
+                0,
+                0,
+                acc_type="FP32",
             )
 
 
@@ -249,7 +267,15 @@ def test_mx_conv2d_requires_two_mx_operands(plain_input):
         w = _mx_operand((4, 3, 3, 32)) if plain_input else torch.empty(4, 3, 3, 32)
         with pytest.raises(TosaValueError, match="TosaMxTensor operand"):
             exir_ops.backend.tosa.CONV2D.default(
-                x, w, torch.empty(4), [1, 1], [1, 1, 1, 1], [1, 1]
+                x,
+                w,
+                torch.empty(4),
+                [1, 1, 1, 1],
+                [1, 1],
+                [1, 1],
+                0,
+                0,
+                acc_type="FP32",
             )
 
 
@@ -264,7 +290,15 @@ def test_mx_conv2d_requires_extensions(spec_string):
         with TosaLoweringContext(TosaSpecification.create_from_string(spec_string)):
             with pytest.raises(TosaValueError, match="does not support"):
                 exir_ops.backend.tosa.CONV2D.default(
-                    x, w, torch.empty(4), [1, 1], [1, 1, 1, 1], [1, 1]
+                    x,
+                    w,
+                    torch.empty(4),
+                    [1, 1, 1, 1],
+                    [1, 1],
+                    [1, 1],
+                    0,
+                    0,
+                    acc_type="FP32",
                 )
 
 

@@ -185,6 +185,9 @@ void write_output(
         "write_output: size mismatch - MLX has " + std::to_string(mlx_nbytes) +
         " bytes, output has " + std::to_string(out_nbytes) + " bytes");
   }
+  if (out_nbytes == 0) {
+    return;
+  }
 
   const void* src = snapshot.empty() ? arr.data<void>() : snapshot.data();
   if (!src) {

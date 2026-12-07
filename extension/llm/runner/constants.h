@@ -15,6 +15,7 @@ inline constexpr auto kBosId = "get_bos_id";
 inline constexpr auto kEosIds = "get_eos_ids";
 inline constexpr auto kMaxSeqLen = "get_max_seq_len";
 inline constexpr auto kMaxContextLen = "get_max_context_len";
+inline constexpr auto kIsRingOnly = "get_is_ring_only";
 inline constexpr auto kVocabSize = "get_vocab_size";
 inline constexpr auto kActivationDtype = "get_activation_dtype";
 inline constexpr auto kLogitsToKeepMode = "get_logits_to_keep_mode";

@@ -86,6 +86,21 @@ fbcode_target(
 
 fbcode_target(
     _kind = runtime.python_library,
+    name = "q4_zpf16_a8_linear",
+    srcs = [
+        "q4_zpf16_a8_linear.py",
+    ],
+    visibility = [
+        "//executorch/...",
+    ],
+    deps = [
+        ":triton_kernels",
+        "//caffe2:torch",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
     name = "cuda_passes",
     srcs = [
         "passes/__init__.py",
@@ -230,9 +245,17 @@ fbcode_target(
         "triton/kernels/int4_quantized_gemm.py",
         "triton/kernels/int5_quantized_gemm.py",
         "triton/kernels/int6_quantized_gemm.py",
+        "triton/kernels/int8_act_quant.py",
         "triton/kernels/int8_quantized_gemm.py",
         "triton/kernels/int4_matmul.py",
+        "triton/kernels/q4_zpf16_a8_gated_gemm.py",
+        "triton/kernels/q4_zpf16_a8_prefill_gemm.py",
+        "triton/kernels/q4_zpf16_a8_quantized_gemm.py",
+        "triton/kernels/q4_zpf16_embedding.py",
+        "triton/kernels/q4_zpf16_a8_small_m_gemm.py",
+        "triton/kernels/q4_zpf16_a8_gemv.py",
         "triton/kernels/quantized_gemm_family.py",
+        "triton/kernels/quantized_gemm_tuning.py",
         "triton/kernels/quantized_gemm_utils.py",
         "triton/kernels/sdpa.py",
         "triton/kernels/sdpa_varlen.py",

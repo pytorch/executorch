@@ -67,6 +67,7 @@ def executorch_pybindings(
         srcs = [
             "//executorch/extension/pybindings:pybindings.cpp",
         ] + srcs,
+        header_namespace = "executorch/extension/pybindings",
         headers = [
             "//executorch/extension/pybindings:pybindings_cuda.h",
             "//executorch/extension/pybindings:pybindings_dlpack.h",
