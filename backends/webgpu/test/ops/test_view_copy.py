@@ -26,6 +26,24 @@ CONFIGS = {
 }
 
 
+# name -> (bool input shape, view_fn): 1-byte elements, including numels that
+# are not a multiple of 4 (bool storage is byte-packed and padded to 4 bytes).
+BOOL_CONFIGS = {
+    "view_odd_numel": ((3, 5), lambda x: x.reshape(5, 3)),
+    "unsqueeze_odd_numel": ((3, 5), lambda x: x.unsqueeze(-1)),
+    "squeeze": ((1, 7, 1), lambda x: x.squeeze(0)),
+    "clone": ((2, 9), lambda x: x.clone()),
+}
+
+
+def bool_input(shape) -> torch.Tensor:
+    """Deterministic bool pattern (every third element True)."""
+    n = 1
+    for d in shape:
+        n *= d
+    return (torch.arange(n) % 3 == 0).reshape(shape)
+
+
 class ViewModule(torch.nn.Module):
     def __init__(self, fn):
         super().__init__()

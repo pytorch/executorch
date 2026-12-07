@@ -11,32 +11,36 @@ load("@fbcode_macros//build_defs:python_pytest.bzl", "python_pytest")
 load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 load("@fbsource//tools/build_defs:platform_defs.bzl", "CXX")
 
-OPERATORS = [
-    "quantize_per_tensor",
-    "dequantize_per_tensor",
-]
+OPERATOR_TESTS = {
+    "dequantize_per_tensor": ["dequantize_per_tensor", "quantize_per_tensor"],
+    "elementwise": ["maximum", "minimum", "quantized_activation", "quantized_div"],
+    "layout": ["pad", "transpose"],
+    "quantize_per_tensor": ["dequantize_per_tensor", "quantize_per_tensor"],
+    "quantized_batch_matmul": ["quantized_batch_matmul"],
+    "quantized_conv2d": ["quantized_conv2d", "quantized_depthwise_conv2d", "quantized_transpose_conv2d"],
+    "quantized_pool2d": ["quantized_avg_pool2d", "quantized_max_pool2d"],
+    "softmax": ["softmax"],
+}
 
-def define_operator_test_target(op):
+def define_operator_test_target(test, operators, is_fbcode):
+    executorch_root = "//executorch" if is_fbcode else "//xplat/executorch"
     runtime.cxx_test(
-        name = "op_{}_test".format(op),
+        name = "op_{}_test".format(test),
         srcs = [
-            "//executorch/backends/cortex_m/tests/kernels:op_{}_test.cpp".format(op),
+            "{}/backends/cortex_m/tests/kernels:op_{}_test.cpp".format(executorch_root, test),
         ],
         platforms = CXX,
         deps = [
             "//executorch/runtime/kernel:kernel_includes",
             "//executorch/kernels/test:test_util",
-            "//executorch/backends/cortex_m/ops:op_{}".format(op),
-            "//executorch/backends/cortex_m/ops:op_quantize_per_tensor",
-            "//executorch/backends/cortex_m/ops:op_dequantize_per_tensor",
             "//executorch/backends/cortex_m/ops:cortex_m_generated_lib_headers",
-        ]
+        ] + ["//executorch/backends/cortex_m/ops:op_{}".format(op) for op in operators],
     )
 
 def define_common_targets(is_fbcode = False):
     """Defines targets that should be shared between fbcode and xplat."""
-    for op in OPERATORS:
-        define_operator_test_target(op)
+    for test, operators in OPERATOR_TESTS.items():
+        define_operator_test_target(test, operators, is_fbcode)
 
     if is_fbcode:
         python_library(

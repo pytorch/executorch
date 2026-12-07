@@ -26,11 +26,13 @@ from executorch.backends.native.serialization.schema import (
     Graph,
     Method,
     MutableBufferSpec,
+    OpKind,
     OutputKind,
     Program,
 )
 from executorch.exir import to_edge_transform_and_lower
 from executorch.exir._serialize._ptn import (
+    _PADDING_PREFIX,
     ALIASES_ENTRY,
     METADATA_ENTRY,
     PTG_ENTRY,
@@ -66,7 +68,9 @@ def _canonical_graph(graph) -> str:
 def _safetensors_keys(blob: bytes) -> set[str]:
     header_len = int.from_bytes(blob[:8], "little")
     header = json.loads(blob[8 : 8 + header_len])
-    return {k for k in header if k != "__metadata__"}
+    return {
+        k for k in header if k != "__metadata__" and not k.startswith(_PADDING_PREFIX)
+    }
 
 
 def _to_native_retraced_as(program, retraced, **kwargs):
@@ -306,6 +310,43 @@ class ToNativeEquivalenceTest(unittest.TestCase):
         ep = torch.export.export(ConstAdd(), (torch.randn(2, 4),))
         _, st_keys, _ = self._test_equivalence(ep)
         self.assertEqual(st_keys, {"forward/_lifted_tensor_constant0"})
+
+    def test_lowered_program_keeps_each_saved_calls_module_stack(self):
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.body = nn.Sequential(nn.Linear(8, 8), nn.ReLU())
+
+            def forward(self, x):
+                return self.body(x) + 1.0
+
+        package = to_native(torch.export.export(Model(), (torch.randn(2, 8),)))
+
+        lowered = package.lowered_program("forward")
+
+        stacks = {
+            node.name: [path for path, _ in node.meta["nn_module_stack"].values()]
+            for node in lowered.graph.nodes
+            if node.op == "call_function" and "nn_module_stack" in node.meta
+        }
+        targets = {
+            node.name: node.target.removeprefix("torch.ops.aten.")
+            for node in package.program.methods[0].graph.nodes
+            if node.op_kind == OpKind.CALL_FUNCTION
+        }
+        self.assertLessEqual(set(targets), set(stacks))
+        self.assertEqual(
+            {
+                target: [p for p in stacks[name] if p]
+                for name, target in targets.items()
+            },
+            {
+                "linear.default": ["body", "body.0"],
+                # Reinplaced, it keeps the stack of the relu it replaced.
+                "relu_.default": ["body", "body.1"],
+                "add.Tensor": [],
+            },
+        )
 
 
 class ToNativeInputValidationTest(unittest.TestCase):

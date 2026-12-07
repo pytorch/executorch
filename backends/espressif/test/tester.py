@@ -166,7 +166,9 @@ class EspTester(Tester):
         torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
         return self
 
-    def test_implementation(self, repo: Path, *, atol=0, rtol=0, num_inferences=1):
+    def test_implementation(
+        self, repo: Path, *, atol=0, rtol=0, num_inferences=1, select_ops=True
+    ):
         build_path = os.environ.get("ESPRESSIF_BUILD_DIR")
         if not build_path:
             pytest.skip("Set ESPRESSIF_BUILD_DIR to the ESP32 build directory")
@@ -204,6 +206,8 @@ class EspTester(Tester):
         )
         model_path = firmware_dir / "test.bpte"
         model_path.write_bytes(serialize_from_bundled_program_to_flatbuffer(bundle))
+        program_path = firmware_dir / "test.pte"
+        program_path.write_bytes(self.get_artifact(StageType.SERIALIZE))
         commands = [
             (
                 "build.log",
@@ -218,6 +222,7 @@ class EspTester(Tester):
                     "-DET_ESPRESSIF_OPS=ON",
                     "-DET_ESPNN_BACKEND=OFF",
                     f"-DET_BUILD_DIR_PATH={build_dir / 'runtime'}",
+                    f"-DEXECUTORCH_SELECT_OPS_MODEL={program_path if select_ops else ''}",
                     f"-DET_PTE_FILE_PATH={model_path}",
                     "-DET_BUNDLE_IO=ON",
                     f"-DET_NUM_INFERENCES={num_inferences}",
