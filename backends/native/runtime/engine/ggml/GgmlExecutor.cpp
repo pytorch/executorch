@@ -1543,7 +1543,8 @@ class GgmlExecutable final : public EngineExecutable {
       const ggml_tensor* live,
       const LoadPlan& recorded,
       const LoadPlan& plan) {
-    const std::array<int64_t, GGML_MAX_DIMS> ne = reversed_extents(plan.sizes);
+    const std::array<int64_t, GGML_MAX_DIMS> ne =
+        reversed_extents(storage_shape(plan.sizes));
     const size_t nbytes = ggml_row_size(plan.type, ne[0]) *
         static_cast<size_t>(ne[1] * ne[2] * ne[3]);
     if (!(recorded == plan) || live->type != plan.type ||
@@ -2049,8 +2050,8 @@ class GgmlExecutable final : public EngineExecutable {
 
   // A folded result bound by key must have the shape it computes.
   void check_shared_fold(const ggml_tensor* live, ValueId result) const {
-    const std::array<int64_t, GGML_MAX_DIMS> ne =
-        reversed_extents(method_.graph.value(result).tensor_meta().sizes);
+    const std::array<int64_t, GGML_MAX_DIMS> ne = reversed_extents(
+        storage_shape(method_.graph.value(result).tensor_meta().sizes));
     if (!std::equal(ne.begin(), ne.end(), live->ne)) {
       throw std::logic_error(
           "ggml: shared constant result '" + method_.graph.value(result).name +
@@ -2692,10 +2693,11 @@ class GgmlExecutable final : public EngineExecutable {
     if (valid(offgraph_position_)) {
       // The cache rows the step reads, bucketed like masks.
       const int64_t needed = offgraph_step_->rows;
-      out.extents.push_back(std::min<int64_t>(
-          offgraph_storage_->rows,
-          (needed + kKeyExtentBucket - 1) / kKeyExtentBucket *
-              kKeyExtentBucket));
+      out.extents.push_back(
+          std::min<int64_t>(
+              offgraph_storage_->rows,
+              (needed + kKeyExtentBucket - 1) / kKeyExtentBucket *
+                  kKeyExtentBucket));
     }
     return out;
   }
