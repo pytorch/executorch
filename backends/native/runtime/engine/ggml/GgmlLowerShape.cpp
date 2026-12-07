@@ -200,9 +200,8 @@ TensorRef GraphBuilder::permuted(
     std::iota(order.begin(), order.end(), 0);
     std::vector<int64_t> current = input.sizes;
     const auto product = [&](size_t begin, size_t end) {
-      return static_cast<int64_t>(checked_numel(
-          std::vector<int64_t>(
-              current.begin() + begin, current.begin() + end)));
+      return static_cast<int64_t>(checked_numel(std::vector<int64_t>(
+          current.begin() + begin, current.begin() + end)));
     };
     // Move one logical axis across a block of adjacent axes at a time.
     for (size_t i = 0; i < rank; ++i) {
@@ -961,6 +960,60 @@ void GraphBuilder::lower_topk(const Node& node) {
   if (const ValueId id = node.outputs[1].value_id; valid(id)) {
     set(id, TensorRef{reshape(ctx, indices, sizes), sizes});
   }
+}
+
+// The selected dim is permuted to the front, where ggml_get_rows gathers rows
+// of everything after it, and back.
+void GraphBuilder::lower_index_select(const Node& node) {
+  const TensorRef input = tensor_arg(node, "self", 0);
+  const size_t rank = input.sizes.size();
+  if (rank == 0) {
+    throw std::runtime_error("ggml: index_select of a scalar is not supported");
+  }
+  const int64_t dim = normalize_dim(int_arg(node, "dim", 1, 0), rank);
+  const ValueId index_id = tensor_arg_id(node, "index", 2);
+  const TensorRef index = tensor(index_id);
+  if (index.sizes.size() > 1) {
+    throw std::runtime_error(
+        "ggml: index_select needs a one-dimensional index");
+  }
+  if (input.sizes[static_cast<size_t>(dim)] == 0 ||
+      checked_numel(index.sizes) == 0) {
+    throw std::runtime_error(
+        "ggml: index_select of an empty dimension or with an empty index is "
+        "not supported");
+  }
+  check_row_indices(index_id, input.sizes[static_cast<size_t>(dim)]);
+  std::vector<int64_t> order = {dim};
+  for (int64_t d = 0; d < static_cast<int64_t>(rank); ++d) {
+    if (d != dim) {
+      order.push_back(d);
+    }
+  }
+  const bool moved = dim != 0;
+  const TensorRef front = moved ? permuted(input, order) : input;
+  ggml_context* ctx = instance_.context.get();
+  const int64_t rows = front.sizes.front();
+  const int64_t row = static_cast<int64_t>(checked_numel(front.sizes)) / rows;
+  ggml_tensor* indices = as_i32(index.tensor);
+  const int64_t count = ggml_nelements(indices);
+  ggml_tensor* gathered = ggml_get_rows(
+      ctx,
+      ggml_reshape_2d(ctx, contiguous(front.tensor), row, rows),
+      ggml_reshape_1d(ctx, contiguous(indices), count));
+  std::vector<int64_t> sizes = front.sizes;
+  sizes.front() = count;
+  const ValueId id = output_ids(node).at(0);
+  ggml_tensor* result = in_output_type(id, reshape(ctx, gathered, sizes));
+  if (!moved) {
+    set(id, TensorRef{result, std::move(sizes)});
+    return;
+  }
+  std::vector<int64_t> inverse(rank);
+  for (size_t i = 0; i < rank; ++i) {
+    inverse[static_cast<size_t>(order[i])] = static_cast<int64_t>(i);
+  }
+  set_view(id, permuted(TensorRef{result, std::move(sizes)}, inverse));
 }
 
 } // namespace ptn::ggml_detail

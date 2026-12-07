@@ -219,6 +219,11 @@ def topk_cases() -> list[Case]:
     ]
 
 
+def _indices(rows: int, cols: int, k: int) -> torch.Tensor:
+    generator = torch.Generator().manual_seed(1)
+    return torch.randint(0, cols, (rows, k), generator=generator)
+
+
 def _reduce(fn: Callable[..., torch.Tensor]) -> Callable[[], list[Case]]:
     def cases() -> list[Case]:
         tokens = Dim("tokens", min=1, max=64)
@@ -479,6 +484,36 @@ def copy_cases() -> list[Case]:
         Case("to_int", _Fn(_copied_to_int), draws(2, (4, 64), (4, 64))),
         chain("dynamic_tokens", _Fn(_copied), *_pair(64)),
         _quantized("broadcast", lambda s: _copied(s, s[:1])),
+    ]
+
+
+def index_select_cases() -> list[Case]:
+    (x,) = draws(1, (16, 8, 32))[0]
+    rows = torch.tensor([3, 0, 15, 3, 7])
+    return [
+        Case(
+            "rows_input",
+            _Fn(lambda x, i: torch.index_select(x, 0, i)),
+            [(x, rows)],
+        ),
+        Case(
+            "inner_constant",
+            _Fn(lambda x: torch.index_select(x, 1, torch.tensor([7, 1, 1, 0]))),
+            [(x,)],
+        ),
+        Case(
+            "last_input",
+            _Fn(lambda x, i: torch.index_select(x, -1, i)),
+            [(x, _indices(1, 32, 9).reshape(-1))],
+        ),
+        chain(
+            "dynamic_tokens",
+            _Fn(lambda x: torch.index_select(x, 1, torch.tensor([0, 2, 5]))),
+            (_tokens(), 8),
+        ),
+        _quantized(
+            "columns", lambda y: torch.index_select(y, -1, torch.tensor([0, 3, 7, 3]))
+        ),
     ]
 
 
