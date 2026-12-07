@@ -45,9 +45,20 @@ inline constexpr char kSeqCapacity[] = "get_draft_offgraph_kv_seq_capacity";
 inline constexpr char kStaticForwardPrefix[] = "draft_forward_";
 // Verify target logits against each owner's proposed tokens.
 inline constexpr char kVerify[] = "dflash_verify";
+// The greedy verifier of artifacts exported before kVerifyGumbel.
 inline constexpr char kVerifyArgmax[] = "dflash_verify_argmax";
-// Walk the DFlash2 draft's conditional scores to select those proposals.
-inline constexpr char kDFlash2Sample[] = "dflash2_sample_argmax";
+// Coupled sampling: the verifier and the DFlash2 draft sampler add the same
+// per-position Gumbel noise. Each serves every temperature, and zero selects
+// the argmax.
+inline constexpr char kVerifyGumbel[] = "dflash_verify_gumbel";
+// Gumbel-max rows: coupled target samples outside verification. A zero
+// temperature selects each row's argmax.
+inline constexpr char kTargetSample[] = "dflash_target_sample";
+// Walk the DFlash2 draft's conditional scores to select those proposals; a
+// zero temperature selects each step's argmax.
+inline constexpr char kDFlash2Sample[] = "dflash2_sample";
+// The greedy-only DFlash2 sampler of earlier artifacts.
+inline constexpr char kDFlash2SampleArgmax[] = "dflash2_sample_argmax";
 inline constexpr int kOwnerLimit = 4;
 
 struct Burst {
@@ -181,7 +192,18 @@ struct CudaDFlashStats {
 // Original DFlash can capture fixed-size decode drafts in CUDA graphs.
 // DFlash2 uses one dynamic draft method for every proposal count, including
 // the full block minus its anchor. The worker samples that prefix on device.
-// Both use greedy proposals and the session's target sampling policy.
+// When the artifact has the Gumbel methods, a sampled session without
+// top-k/top-p filtering draws every target token from noise keyed by its seed
+// and position, and verification accepts proposals equal to the target's
+// samples. Its tokens then depend on batching or speculation only through
+// numerical differences in the target logits. DFlash2 proposals use the same
+// noise; original DFlash, which predicts each row without the previous
+// proposal, proposes greedily. Other sampled sessions verify greedy proposals
+// by rejection sampling.
+// Within one target callback, run_target() and verify() can run several
+// sampler methods over the forward's borrowed logits. That relies on the
+// target module keeping each method's memory separate, as CudaExecutor's
+// share_memory_arenas=false loading does.
 class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
  public:
   static runtime::Result<MuseGlimmerBackend> create(
@@ -257,6 +279,15 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
       std::vector<std::int64_t>& results);
   std::vector<float> verify_params(const State& state, batching::Position first)
       const;
+  // The temperature of a session's coupled Gumbel sampling; 0 when it is
+  // greedy, filters the target distribution, or the artifact cannot couple.
+  float coupled_temperature(const State& state) const;
+  // Runs kTargetSample over the leading rows of device logits; keys holds each
+  // row's (seed, sampled position).
+  std::optional<std::vector<batching::Token>> sample_gumbel(
+      const aten::Tensor& logits,
+      const std::vector<float>& temperatures,
+      const std::vector<std::int64_t>& keys);
   bool drain(batching::SessionId owner);
   enum class DraftStatus { Ok, NonFiniteScore, Failed };
   DraftStatus draft(
@@ -290,8 +321,12 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
   CudaDFlashStats stats_;
   cuda_dflash_detail::HiddenSnapshot verification_hidden_;
   cuda_dflash_detail::DeviceStaging verify_inputs_;
+  cuda_dflash_detail::DeviceStaging sampler_inputs_;
   // static_drafts_[n]: the program has draft_forward_{n}.
   std::array<bool, cuda_dflash_detail::kOwnerLimit + 1> static_drafts_{};
+  // The program has kVerifyGumbel, kTargetSample and, for DFlash2,
+  // kDFlash2Sample.
+  bool gumbel_ = false;
   bool initialized_ = false;
   // An execution or shared-cache error invalidates the executor.
   bool failed_ = false;

@@ -375,6 +375,22 @@ bool HiddenSnapshot::copy_rows(
 } // namespace cuda_dflash_detail
 
 namespace {
+// The Gumbel samplers serve every temperature; artifacts exported before them
+// carry greedy samplers instead.
+bool has_gumbel_samplers(
+    const std::unordered_set<std::string>& names,
+    bool dflash2) {
+  return names.count(df::kVerifyGumbel) && names.count(df::kTargetSample) &&
+      (!dflash2 || names.count(df::kDFlash2Sample));
+}
+
+bool has_greedy_samplers(
+    const std::unordered_set<std::string>& names,
+    bool dflash2) {
+  return names.count(df::kVerifyArgmax) &&
+      (!dflash2 || names.count(df::kDFlash2SampleArgmax));
+}
+
 Result<int> positive_int(Module& module, const char* name) {
   ET_ASSIGN_OR_RETURN(value, detail::read_required_positive_int(module, name));
   ET_CHECK_OR_RETURN_ERROR(
@@ -565,10 +581,9 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
   ET_ASSIGN_OR_RETURN(names, module.method_names());
   ET_CHECK_OR_RETURN_ERROR(
       names.count(df::kForward) && names.count(df::kVerify) &&
-          names.count(df::kVerifyArgmax) &&
           !names.count("get_mutable_buffer_metadata"),
       InvalidProgram,
-      "CUDA DFlash requires a tapped off-graph artifact with its verifiers");
+      "CUDA DFlash requires a tapped off-graph artifact with dflash_verify");
   ET_ASSIGN_OR_RETURN(block, positive_int(module, df::kBlock));
   ET_ASSIGN_OR_RETURN(
       declared_block, positive_int(module, "get_draft_dflash_block_size"));
@@ -634,10 +649,14 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
       selector, detail::read_int_method(module, df::kSelectorTopK));
   const auto top_k = selector.value_or(0);
   ET_CHECK_OR_RETURN_ERROR(
-      top_k >= 0 && top_k <= target->vocab_size() &&
-          (!top_k || names.count(df::kDFlash2Sample)),
+      top_k >= 0 && top_k <= target->vocab_size(),
       InvalidProgram,
-      "Invalid DFlash selector metadata or missing sampler");
+      "Invalid DFlash selector metadata");
+  ET_CHECK_OR_RETURN_ERROR(
+      has_gumbel_samplers(names, top_k > 0) ||
+          has_greedy_samplers(names, top_k > 0),
+      InvalidProgram,
+      "CUDA DFlash artifact lacks a complete set of samplers");
   ET_ASSIGN_OR_RETURN(draft_meta, module.method_meta(df::kForward));
   ET_CHECK_OR_RETURN_ERROR(
       draft_meta.num_inputs() == (top_k ? 5 : 4) &&
@@ -779,10 +798,7 @@ bool MuseGlimmerCudaDFlashExecutor::initialize() {
           df::kForward,
           ::executorch::backends::cuda::kCudaBackendId,
           draft_install_) != Error::Ok ||
-      (selector_top_k_ &&
-       module.load_method(df::kDFlash2Sample) != Error::Ok) ||
-      module.load_method(df::kVerify) != Error::Ok ||
-      module.load_method(df::kVerifyArgmax) != Error::Ok) {
+      module.load_method(df::kVerify) != Error::Ok) {
     ET_LOG(
         Error,
         "CUDA DFlash: could not initialize distinct target/draft caches");
@@ -791,6 +807,18 @@ bool MuseGlimmerCudaDFlashExecutor::initialize() {
   const auto names = module.method_names();
   if (!names.ok()) {
     ET_LOG(Error, "CUDA DFlash: could not list the program's methods");
+    return false;
+  }
+  gumbel_ = has_gumbel_samplers(*names, selector_top_k_ > 0);
+  if ((selector_top_k_ &&
+       module.load_method(
+           gumbel_ ? df::kDFlash2Sample : df::kDFlash2SampleArgmax) !=
+           Error::Ok) ||
+      (gumbel_ &&
+       (module.load_method(df::kVerifyGumbel) != Error::Ok ||
+        module.load_method(df::kTargetSample) != Error::Ok)) ||
+      (!gumbel_ && module.load_method(df::kVerifyArgmax) != Error::Ok)) {
+    ET_LOG(Error, "CUDA DFlash: could not load the samplers");
     return false;
   }
   for (int n = 1; n <= max_owners_; ++n) {
@@ -985,7 +1013,7 @@ bool MuseGlimmerCudaDFlashExecutor::run_target(
             output.taps->size(2) != hidden_width_) {
           return false;
         }
-        // The sampler or the next target slice may invalidate these taps.
+        // The next target slice may overwrite these taps.
         std::vector<std::uint8_t> copied(
             static_cast<std::size_t>(output.length) * row_bytes_);
         if (!copy_host(copied.data(), *output.taps, copied.size())) {
@@ -1013,10 +1041,39 @@ bool MuseGlimmerCudaDFlashExecutor::run_target(
                          0)
                    : 0.0f});
         }
-        auto tokens = target_->sample_rows(
-            output.logits, output.selected_indices.size(), params);
+        // Coupled sessions sample here with the noise verification uses.
+        std::vector<float> temperatures;
+        std::vector<std::int64_t> keys;
+        bool coupled = false, filtered = false;
+        for (const auto selected : output.selected_indices) {
+          const auto index = step.logit_indices[selected];
+          const auto& state = sessions_.at(token_owners[index]);
+          const float temperature = coupled_temperature(state);
+          temperatures.push_back(temperature);
+          keys.push_back(static_cast<std::int64_t>(state.seed.value_or(0)));
+          keys.push_back(step.positions[index] + 1);
+          coupled = coupled || temperature > 0.0f;
+          filtered = filtered ||
+              (temperature == 0.0f && state.sampling->temperature > 0.0f);
+        }
+        auto tokens = coupled
+            ? sample_gumbel(output.logits, temperatures, keys)
+            : target_->sample_rows(
+                  output.logits, output.selected_indices.size(), params);
         if (!tokens) {
           return false;
+        }
+        if (coupled && filtered) {
+          auto others = target_->sample_rows(
+              output.logits, output.selected_indices.size(), params);
+          if (!others) {
+            return false;
+          }
+          for (std::size_t row = 0; row < tokens->size(); ++row) {
+            if (temperatures[row] == 0.0f) {
+              (*tokens)[row] = (*others)[row];
+            }
+          }
         }
         for (std::size_t row = 0; row < tokens->size(); ++row) {
           predictions[output.selected_indices[row]] = (*tokens)[row];
@@ -1066,6 +1123,62 @@ std::vector<float> MuseGlimmerCudaDFlashExecutor::verify_params(
   return params;
 }
 
+float MuseGlimmerCudaDFlashExecutor::coupled_temperature(
+    const State& state) const {
+  if (!gumbel_ || !state.sampling || !state.seed) {
+    return 0.0f;
+  }
+  const auto& sampling = *state.sampling;
+  const bool top_k =
+      sampling.top_k > 0 && sampling.top_k < target_->vocab_size();
+  const bool top_p = sampling.top_p > 0.0f && sampling.top_p < 1.0f;
+  return top_k || top_p ? 0.0f : sampling.temperature;
+}
+
+std::optional<std::vector<Token>> MuseGlimmerCudaDFlashExecutor::sample_gumbel(
+    const aten::Tensor& logits,
+    const std::vector<float>& temperatures,
+    const std::vector<std::int64_t>& keys) {
+  const auto rows = static_cast<int>(temperatures.size());
+  if (logits.device_type() != aten::DeviceType::CUDA ||
+      logits.scalar_type() != aten::ScalarType::Float || !dense(logits) ||
+      keys.size() != temperatures.size() * 2 ||
+      logits.numel() <
+          static_cast<std::int64_t>(rows) * target_->vocab_size()) {
+    return std::nullopt;
+  }
+  const auto staged = sampler_inputs_.upload(
+      {{keys.data(), keys.size() * sizeof(std::int64_t)},
+       {temperatures.data(), temperatures.size() * sizeof(float)}},
+      ::executorch::extension::cuda::getCallerStream().value_or(
+          cudaStreamPerThread));
+  if (!staged) {
+    return std::nullopt;
+  }
+  const aten::Device cuda(aten::DeviceType::CUDA, logits.device_index());
+  auto result = target_->module().execute(
+      df::kTargetSample,
+      {make_tensor_ptr(
+           {rows, target_->vocab_size()},
+           logits.mutable_data_ptr(),
+           aten::ScalarType::Float,
+           cuda),
+       make_tensor_ptr({rows}, (*staged)[1], aten::ScalarType::Float, cuda),
+       make_tensor_ptr({rows, 2}, (*staged)[0], aten::ScalarType::Long, cuda)});
+  if (!result.ok() || result->size() != 1 || !result->at(0).isTensor()) {
+    return std::nullopt;
+  }
+  const auto& ids = result->at(0).toTensor();
+  if (ids.scalar_type() != aten::ScalarType::Long || ids.numel() != rows) {
+    return std::nullopt;
+  }
+  std::vector<Token> tokens(rows);
+  if (!copy_host(tokens.data(), ids, ids.nbytes())) {
+    return std::nullopt;
+  }
+  return tokens;
+}
+
 bool MuseGlimmerCudaDFlashExecutor::verify(
     const RawStep& step,
     const std::vector<SessionId>& owners,
@@ -1096,53 +1209,89 @@ bool MuseGlimmerCudaDFlashExecutor::verify(
         output.selected_indices.size() !=
             static_cast<std::size_t>(output.length) ||
         output.logits.device_type() != aten::DeviceType::CUDA ||
-        output.logits.scalar_type() != aten::ScalarType::Float) {
+        output.logits.scalar_type() != aten::ScalarType::Float ||
+        !dense(output.logits)) {
       return false;
     }
     const int first = output.offset / width;
-    const int count = output.length / width;
-    const bool greedy = std::all_of(
-        owners.begin() + first,
-        owners.begin() + first + count,
-        [this](SessionId owner) {
-          return sessions_.at(owner).sampling->temperature == 0.0f;
-        });
-    std::vector<float> params;
-    if (!greedy) {
-      params.reserve(count * (width + 3));
-      for (int i = first; i < first + count; ++i) {
-        const auto row = verify_params(
-            sessions_.at(owners[i]),
-            static_cast<batching::Position>(step.positions[i * width] + 1));
-        params.insert(params.end(), row.begin(), row.end());
-      }
-    }
+    const int last = first + output.length / width;
+    const auto vocab = target_->vocab_size();
     const auto stream =
         ::executorch::extension::cuda::getCallerStream().value_or(
             cudaStreamPerThread);
-    std::vector<std::pair<const void*, std::size_t>> parts{
-        {candidates.data() + first * width,
-         static_cast<std::size_t>(count * width) * sizeof(std::int64_t)}};
-    if (!greedy) {
-      parts.emplace_back(params.data(), params.size() * sizeof(float));
-    }
-    auto staged = verify_inputs_.upload(parts, stream);
-    if (!staged) {
-      return false;
-    }
     const aten::Device cuda(
         aten::DeviceType::CUDA, output.logits.device_index());
-    auto logits = make_tensor_ptr(
-        {count, width, target_->vocab_size()},
-        output.logits.mutable_data_ptr(),
-        aten::ScalarType::Float,
-        cuda);
-    auto tokens = make_tensor_ptr(
-        {count, width}, (*staged)[0], aten::ScalarType::Long, cuda);
-    auto result = greedy
-        ? target_->module().execute(
-              df::kVerifyArgmax, std::vector<runtime::EValue>{logits, tokens})
-        : target_->module().execute(
+    // Sampled owners that cannot couple use rejection sampling, and the rest
+    // the Gumbel verifier at their coupled temperature (zero when greedy), so
+    // greedy rows skip the vocabulary sort. Artifacts without the Gumbel
+    // verifier put greedy owners in a neighbour's run, and verify a run of
+    // greedy owners alone with the argmax verifier.
+    enum class Policy { Greedy, Rejection, Gumbel };
+    auto policy = [this](SessionId owner) {
+      const auto& state = sessions_.at(owner);
+      if (state.sampling->temperature == 0.0f) {
+        return gumbel_ ? Policy::Gumbel : Policy::Greedy;
+      }
+      return coupled_temperature(state) > 0.0f ? Policy::Gumbel
+                                               : Policy::Rejection;
+    };
+    for (int begin = first; begin < last;) {
+      Policy run = Policy::Greedy;
+      int end = begin;
+      for (; end < last; ++end) {
+        const auto next = policy(owners[end]);
+        if (next != Policy::Greedy && run != Policy::Greedy && next != run) {
+          break;
+        }
+        run = next == Policy::Greedy ? run : next;
+      }
+      const bool rejection = run == Policy::Rejection;
+      const int count = end - begin;
+      const bool argmax = run == Policy::Greedy && !gumbel_;
+      // Rejection params, or Gumbel temperatures with their keys.
+      std::vector<float> values;
+      std::vector<std::int64_t> keys;
+      for (int i = begin; i < end && !argmax; ++i) {
+        const auto& state = sessions_.at(owners[i]);
+        const auto position = static_cast<batching::Position>(
+            step.positions[static_cast<std::size_t>(i) * width] + 1);
+        if (rejection) {
+          const auto row = verify_params(state, position);
+          values.insert(values.end(), row.begin(), row.end());
+        } else {
+          values.push_back(coupled_temperature(state));
+          keys.push_back(static_cast<std::int64_t>(state.seed.value_or(0)));
+          keys.push_back(position);
+        }
+      }
+      std::vector<std::pair<const void*, std::size_t>> parts{
+          {candidates.data() + static_cast<std::size_t>(begin) * width,
+           static_cast<std::size_t>(count) * width * sizeof(std::int64_t)}};
+      if (!keys.empty()) {
+        parts.emplace_back(keys.data(), keys.size() * sizeof(std::int64_t));
+      }
+      if (!values.empty()) {
+        parts.emplace_back(values.data(), values.size() * sizeof(float));
+      }
+      auto staged = verify_inputs_.upload(parts, stream);
+      if (!staged) {
+        return false;
+      }
+      auto logits = make_tensor_ptr(
+          {count, width, vocab},
+          static_cast<float*>(output.logits.mutable_data_ptr()) +
+              static_cast<std::size_t>(begin - first) * width * vocab,
+          aten::ScalarType::Float,
+          cuda);
+      auto tokens = make_tensor_ptr(
+          {count, width}, (*staged)[0], aten::ScalarType::Long, cuda);
+      const auto result = [&]() {
+        if (argmax) {
+          return target_->module().execute(
+              df::kVerifyArgmax, std::vector<runtime::EValue>{logits, tokens});
+        }
+        if (rejection) {
+          return target_->module().execute(
               df::kVerify,
               {logits,
                tokens,
@@ -1151,16 +1300,31 @@ bool MuseGlimmerCudaDFlashExecutor::verify(
                    (*staged)[1],
                    aten::ScalarType::Float,
                    cuda)});
-    if (!result.ok() || result->size() != 1 || !result->at(0).isTensor()) {
-      return false;
+        }
+        return target_->module().execute(
+            df::kVerifyGumbel,
+            {logits,
+             tokens,
+             make_tensor_ptr(
+                 {count}, (*staged)[2], aten::ScalarType::Float, cuda),
+             make_tensor_ptr(
+                 {count, 2}, (*staged)[1], aten::ScalarType::Long, cuda)});
+      }();
+      if (!result.ok() || result->size() != 1 || !result->at(0).isTensor()) {
+        return false;
+      }
+      const auto& verdict = result->at(0).toTensor();
+      if (verdict.scalar_type() != aten::ScalarType::Long ||
+          verdict.numel() != 2 * count ||
+          !copy_host(
+              results.data() + 2 * static_cast<std::size_t>(begin),
+              verdict,
+              2 * static_cast<std::size_t>(count) * sizeof(std::int64_t))) {
+        return false;
+      }
+      begin = end;
     }
-    const auto& verdict = result->at(0).toTensor();
-    if (verdict.scalar_type() != aten::ScalarType::Long ||
-        verdict.numel() != 2 * count) {
-      return false;
-    }
-    return copy_host(
-        results.data() + 2 * first, verdict, 2 * count * sizeof(std::int64_t));
+    return true;
   });
 }
 
@@ -1232,7 +1396,7 @@ MuseGlimmerCudaDFlashExecutor::DraftStatus MuseGlimmerCudaDFlashExecutor::draft(
   const int padded = static_cast<int>(plan->hidden.size() / row_bytes_);
   const int kv_rows = padded + q;
   // Host-owned inputs are staged by the export's normal H2D boundary. Keep
-  // their backing alive through the forward and its stream-fenced argmax.
+  // their backing alive through the forward and its stream-fenced sampler.
   auto tokens = make_tensor_ptr(
       {static_cast<int>(owners.size()), block_}, std::move(plan->tokens));
   auto hidden = make_tensor_ptr(
@@ -1272,13 +1436,14 @@ MuseGlimmerCudaDFlashExecutor::DraftStatus MuseGlimmerCudaDFlashExecutor::draft(
   }
   const auto first = result->at(0).toTensor();
   std::vector<Token> picked;
+  const int owner_count = static_cast<int>(owners.size());
   if (selector_top_k_) {
     if (!result->at(1).isTensor()) {
       return DraftStatus::Failed;
     }
     const auto scores = result->at(1).toTensor();
     if (!dense(first) || first.scalar_type() != aten::ScalarType::Long ||
-        first.dim() != 3 || first.size(0) != static_cast<int>(owners.size()) ||
+        first.dim() != 3 || first.size(0) != owner_count ||
         first.size(1) != steps || first.size(2) != selector_top_k_ ||
         !dense(scores) || scores.scalar_type() != aten::ScalarType::Float ||
         scores.dim() != 4 || scores.size(0) != first.size(0) ||
@@ -1291,8 +1456,44 @@ MuseGlimmerCudaDFlashExecutor::DraftStatus MuseGlimmerCudaDFlashExecutor::draft(
           scores.device_type() != aten::DeviceType::CUDA) {
         return DraftStatus::Failed;
       }
-      auto sampled =
-          target_->module().execute(df::kDFlash2Sample, {first, scores});
+      // Each owner's coupled temperature, zero unless it couples; step n
+      // proposes position frontier+1+n. They stay alive through the sampler.
+      std::vector<float> temperatures;
+      std::vector<std::int64_t> keys;
+      std::optional<std::vector<void*>> staged;
+      if (gumbel_) {
+        for (const auto owner : owners) {
+          const auto& state = sessions_.at(owner);
+          temperatures.push_back(coupled_temperature(state));
+          keys.push_back(static_cast<std::int64_t>(state.seed.value_or(0)));
+          keys.push_back(state.frontier + 1);
+        }
+        staged = sampler_inputs_.upload(
+            {{keys.data(), keys.size() * sizeof(std::int64_t)},
+             {temperatures.data(), temperatures.size() * sizeof(float)}},
+            ::executorch::extension::cuda::getCallerStream().value_or(
+                cudaStreamPerThread));
+        if (!staged) {
+          return DraftStatus::Failed;
+        }
+      }
+      const aten::Device cuda(aten::DeviceType::CUDA, scores.device_index());
+      auto sampled = gumbel_ ? target_->module().execute(
+                                   df::kDFlash2Sample,
+                                   {first,
+                                    scores,
+                                    make_tensor_ptr(
+                                        {owner_count},
+                                        (*staged)[1],
+                                        aten::ScalarType::Float,
+                                        cuda),
+                                    make_tensor_ptr(
+                                        {owner_count, 2},
+                                        (*staged)[0],
+                                        aten::ScalarType::Long,
+                                        cuda)})
+                             : target_->module().execute(
+                                   df::kDFlash2SampleArgmax, {first, scores});
       if (!sampled.ok() || sampled->size() != 1 || !sampled->at(0).isTensor()) {
         return DraftStatus::Failed;
       }
@@ -1310,7 +1511,7 @@ MuseGlimmerCudaDFlashExecutor::DraftStatus MuseGlimmerCudaDFlashExecutor::draft(
       auto first_nonfinite = picked.size();
       for (std::size_t i = 0; i < picked.size(); ++i) {
         if (picked[i] >= vocab) {
-          // dflash2_sample_argmax returns signed -1 for a non-finite score row.
+          // The DFlash2 sampler returns signed -1 for a non-finite score row.
           if (picked[i] != static_cast<Token>(-1)) {
             return DraftStatus::Failed;
           }
@@ -1322,7 +1523,7 @@ MuseGlimmerCudaDFlashExecutor::DraftStatus MuseGlimmerCudaDFlashExecutor::draft(
             Error,
             "%s: non-finite draft score for session %" PRId64
             " at proposal %zu; failing the current batch",
-            df::kDFlash2Sample,
+            gumbel_ ? df::kDFlash2Sample : df::kDFlash2SampleArgmax,
             owners[first_nonfinite / steps],
             first_nonfinite % steps + 1);
         return DraftStatus::NonFiniteScore;

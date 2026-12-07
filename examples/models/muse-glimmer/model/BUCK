@@ -25,6 +25,7 @@ fbcode_target(
     visibility = ["PUBLIC"],
     deps = [
         "//caffe2:torch",
+        "//executorch/examples/models/muse-glimmer/source_transformations:sampler",
     ],
 )
 

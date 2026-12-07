@@ -448,6 +448,7 @@ def export_cuda_batching(  # noqa: C901
     kv_layout: str = "cell",
     max_kv_seqs: int = 4,
     kv_cache_dtype: str = "bf16",
+    extra_samplers: dict[str, torch.export.ExportedProgram] | None = None,
 ):
     """Exports the forward methods and writes the artifact.
 
@@ -462,8 +463,13 @@ def export_cuda_batching(  # noqa: C901
     through three more methods: ``vision_encoder``, ``embed_text`` and a dynamic
     ``forward_from_embeddings`` over the same cache and weights.
 
+    ``extra_samplers`` adds more device-resident sampler methods to a DFlash
+    export, under names no other method uses.
+
     Returns the ExecutorchProgramManager so callers can inspect it.
     """
+    if extra_samplers and (dflash_draft is None or not device_sampling):
+        raise ValueError("extra_samplers needs a DFlash draft and device sampling")
     import executorch.backends.cuda.quantize_op_dispatch  # noqa: F401
     import torch._inductor.config as inductor_config
     from executorch.backends.cuda.cuda_backend import CudaBackend
@@ -694,6 +700,11 @@ def export_cuda_batching(  # noqa: C901
                 draft_metadata["get_block_size"],
                 draft_metadata.get(SELECTOR_TOP_K_METHOD, 0),
             )
+            extra_samplers = extra_samplers or {}
+            taken = set(extra_samplers) & (set(programs) | set(speculative_methods))
+            if taken:
+                raise ValueError(f"extra_samplers reuse method names {sorted(taken)}")
+            speculative_methods.update(extra_samplers)
             print(f"Exporting {', '.join(speculative_methods)}...")
             programs.update(speculative_methods)
 
@@ -748,6 +759,9 @@ def export_cuda_batching(  # noqa: C901
         constant_methods[MAX_CELLS_METHOD] = max_cells
     if "draft_forward" in programs:
         constant_methods.update(draft_metadata)
+    taken = set(extra_samplers or {}) & set(constant_methods)
+    if taken:
+        raise ValueError(f"extra_samplers reuse method names {sorted(taken)}")
 
     print(f"Lowering {', '.join(programs)} to ExecuTorch (CUDA)...")
     edge = to_edge_transform_and_lower(
