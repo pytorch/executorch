@@ -2434,6 +2434,39 @@ class GgmlOpsTest(unittest.TestCase):
             (torch.tensor([[-1.0, 0.0, 0.25, 0.5]]),),
         )
 
+    def test_cos_and_sin(self):
+        x = torch.linspace(-20.0, 20.0, 64).reshape(2, 4, 8)
+        x[0, 0, :3] = torch.tensor([float("inf"), float("-inf"), float("nan")])
+        for fn, op in ((torch.cos, "COS"), (torch.sin, "SIN")):
+            with self.subTest(op=op):
+                ops = collections.Counter()
+                self._check(Lambda(fn), (x,), graph_ops=ops)
+                self.assertIn(op, ops)
+                self.assertEqual(ops[op], ops["graph builds"])
+                self.assertNotIn("ROUND", ops)
+                self._check(Lambda(fn), (x.half(),), atol=1e-3, rtol=1e-3)
+
+    def test_cos_and_sin_of_large_arguments(self):
+        positions = torch.arange(0.0, 2.0**24, 262147.0)
+        angles = positions[:, None] * 1e6 ** (-torch.arange(8.0) / 8)
+        large = torch.tensor([1e10, 1e30, torch.finfo(torch.float32).max])
+        x = torch.cat(
+            [angles.flatten(), torch.linspace(-(2.0**24), 2.0**24, 64), -large, large]
+        )
+        for fn in (torch.cos, torch.sin):
+            with self.subTest(op=fn.__name__):
+                if _BACKEND == "cuda":
+                    # ggml's fast-math trig can differ from eager at large angles.
+                    (got,) = self._run_exported(Lambda(fn), (x,), (x,))
+                    self.assertTrue(bool((got.abs() <= 1).all()), got)
+                else:
+                    self._check(Lambda(fn), (x,))
+
+    def test_sin_keeps_the_sign_of_zero(self):
+        # one / sin(x) is -inf at -0 and inf at +0 in eager.
+        x = torch.tensor([-0.0, 0.0, 1.0, -1.0])
+        self._check(Lambda(lambda x, one: one / torch.sin(x)), (x, torch.ones(4)))
+
     def test_scalar_tensor_float_values(self):
         for dtype in (torch.float32, torch.float16, torch.bfloat16):
             for value in (

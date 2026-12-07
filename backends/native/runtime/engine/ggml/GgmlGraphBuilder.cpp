@@ -939,6 +939,10 @@ void GraphBuilder::lower(const Node& node) {
     lower_unary(node, ggml_sigmoid);
   } else if (key == "aten.tanh.default") {
     lower_unary(node, ggml_tanh);
+  } else if (key == "aten.cos.default") {
+    lower_unary(node, ggml_cos);
+  } else if (key == "aten.sin.default") {
+    lower_unary(node, ggml_sin);
   } else if (key == "aten.softplus.default") {
     lower_softplus(node);
   } else if (key == "aten.gelu.default" || key == "aten.gelu_.default") {

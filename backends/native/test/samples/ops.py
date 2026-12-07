@@ -52,6 +52,11 @@ def ops() -> dict[str, Op]:
         "pad": Op(pad_pool.pad_cases),
         "max_pool2d": Op(pad_pool.max_pool2d_cases),
         "gelu": Op(gelu.cases),
+        "cos": Op(core_ops.cos_cases),
+        "sin": Op(core_ops.sin_cases),
+        # F16 overflows to inf at these angles.
+        "far_cos": Op(core_ops.far_cos_cases, dtypes=("f32", "bf16")),
+        "far_sin": Op(core_ops.far_sin_cases, dtypes=("f32", "bf16")),
         "ne": Op(core_ops.ne_cases),
         "where": Op(core_ops.where_cases),
         "scalar_tensor": Op(core_ops.scalar_tensor_cases),
