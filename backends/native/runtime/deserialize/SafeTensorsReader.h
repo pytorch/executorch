@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -34,9 +35,11 @@ struct TensorEntry {
 // data section. The reserved "__metadata__" member must be empty until the
 // reader exposes metadata semantics.
 //
-// Tensor payloads are packed with no per-tensor padding, so an entry's absolute
-// alignment within the file is arbitrary. Consumers must copy bytes into any
-// destination that requires stronger alignment.
+// safetensors forbids holes in the data section, so a writer that aligns
+// tensors fills each gap with a zero-filled U8 vector named with
+// kPaddingPrefix. The reader skips those entries. An entry's absolute
+// alignment within the file is whatever its writer chose, so consumers check
+// it and copy bytes into any destination that requires stronger alignment.
 class SafeTensorsReader {
  private:
   std::unordered_map<std::string, TensorEntry> entries_;
@@ -45,6 +48,7 @@ class SafeTensorsReader {
 
  public:
   static constexpr size_t kLengthPrefixSize = 8;
+  static constexpr std::string_view kPaddingPrefix = "__padding__";
 
   // Parse `blob`'s index. Throws std::runtime_error if the blob is truncated,
   // the header is not a JSON object, a dtype has no ScalarType, or a byte range
@@ -60,12 +64,12 @@ class SafeTensorsReader {
   // Entry for `name`, or nullptr when absent.
   const TensorEntry* find(const std::string& name) const;
 
-  // Tensor names, in header order, excluding "__metadata__".
+  // Tensor names, in header order, excluding "__metadata__" and padding.
   const std::vector<std::string>& names() const {
     return names_;
   }
 
-  // Total payload bytes across all entries.
+  // Total payload bytes across all entries but padding.
   size_t total_bytes() const;
 };
 

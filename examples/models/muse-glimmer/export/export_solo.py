@@ -139,7 +139,10 @@ def export_and_lower(
     torchao_checkpoint = common.has_torchao_8da4w_weights(model)
     if torchao_checkpoint:
         common.validate_torchao_export(
-            backend, activation_dtype, use_offgraph_kv_cache=use_offgraph_kv_cache
+            backend,
+            activation_dtype,
+            use_offgraph_kv_cache=use_offgraph_kv_cache,
+            vision=vision_model is not None,
         )
     if backend == "cuda" and use_offgraph_kv_cache:
         if vision_fp32_mm != "none":
@@ -456,6 +459,7 @@ def export_cuda_batching(  # noqa: C901
     from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
         enable_offgraph_kv_cache,
         offgraph_kv_cache_geometry,
+        replace_8da4w_weights_for_cuda,
     )
     from executorch.exir import (
         EdgeCompileConfig,
@@ -478,6 +482,15 @@ def export_cuda_batching(  # noqa: C901
     has_vision = vision_model is not None and pos_embed_table is not None
     if (vision_model is None) != (pos_embed_table is None):
         raise ValueError("vision_model and pos_embed_table must be given together")
+    torchao_checkpoint = common.has_torchao_8da4w_weights(model)
+    if torchao_checkpoint:
+        common.validate_torchao_export(
+            "cuda",
+            torch.bfloat16,
+            use_offgraph_kv_cache=True,
+            dflash=dflash_draft is not None,
+            vision=has_vision,
+        )
     if dflash_draft is not None:
         from executorch.examples.models.muse_glimmer.export.export_dflash import (
             prepare_cuda_packed_draft,
@@ -525,6 +538,8 @@ def export_cuda_batching(  # noqa: C901
     if hasattr(inductor_config, "cpp_cache_precompile_headers"):
         inductor_config.cpp_cache_precompile_headers = False
 
+    if torchao_checkpoint:
+        replace_8da4w_weights_for_cuda(model)
     single_manifest = enable_offgraph_kv_cache(model, max_step_tokens)
     manifest = (
         batched_sequence_manifest(single_manifest, max_kv_seqs)
@@ -985,11 +1000,7 @@ def _export_mlx(
     from torch.export import Dim, export
 
     if torchao_checkpoint:
-        from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (
-            replace_8da4w_weights,
-        )
-
-        replace_8da4w_weights(model)
+        common.transform_torchao_model_for_mlx(model)
 
     has_vision = vision_model is not None
     max_prefill = max_prefill_chunk
@@ -1159,8 +1170,9 @@ def main() -> None:
     src.add_argument(
         "--torchao",
         metavar="DIR",
-        help="8da4w directory written by _quantize_ptq.py (model.pt and params.json). "
-        "Requires --backend mlx and --use-offgraph-kv-cache.",
+        help="8da4w directory as written by _quantize_ptq.py (model.pt and "
+        "params.json). Requires --use-offgraph-kv-cache; with --backend cuda, "
+        "text only.",
     )
     src.add_argument(
         "--gguf",

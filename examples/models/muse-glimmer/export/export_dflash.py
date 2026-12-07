@@ -252,7 +252,10 @@ def export_dflash(
         raise ValueError("Choose exactly one draft checkpoint")
     if target_torchao is not None:
         common.validate_torchao_export(
-            backend, activation_dtype, use_offgraph_kv_cache=use_offgraph_kv_cache
+            backend,
+            activation_dtype,
+            use_offgraph_kv_cache=use_offgraph_kv_cache,
+            dflash=True,
         )
 
     import executorch.extension.llm.export.gguf  # noqa: F401
@@ -654,11 +657,7 @@ def _export_dflash_mlx(
         common.validate_torchao_export(
             "mlx", activation_dtype, use_offgraph_kv_cache=use_offgraph_kv_cache
         )
-        from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (
-            replace_8da4w_weights,
-        )
-
-        replace_8da4w_weights(target_model)
+        common.transform_torchao_model_for_mlx(target_model)
 
     print("Applying target MLX source transforms (with hidden tapping)...")
     mlx_source_transformations_dflash_target(
@@ -1310,6 +1309,7 @@ def main() -> None:
         parser,
         args,
         torchao_flag="--target-torchao" if args.target_torchao else None,
+        dflash=True,
     )
     if args.backend == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA is required for the cuda backend.")
