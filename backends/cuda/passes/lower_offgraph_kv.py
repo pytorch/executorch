@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 from executorch.backends.cuda.triton.kernels import triton_mutation_cache
@@ -15,6 +15,7 @@ from executorch.backends.cuda.triton.kernels.quant_kv import (
     kv_format_id,
     kv_format_spec,
     KV_FORMATS,
+    Q4_GS32_ZPF16_KV_NORM_MAX_HEAD_DIM,
     q4_gs32_zpf16_kv_store,
 )
 
@@ -350,6 +351,7 @@ def batched_sequence_step(
     context_window: bool = False,
     symmetric_window: bool = False,
     kv_dtype: str = "bf16",
+    k_norm_eps: float | None = None,
 ) -> torch.Tensor:
     """Write this step's K/V into each sequence's column, then attend.
 
@@ -366,15 +368,18 @@ def batched_sequence_step(
     before the block; ``symmetric_window`` uses strict per-query distance as in
     DFlash. Ordinary attention uses each query's own past-window bound.
     ``kv_dtype`` (``KV_DTYPES``) is what the storage holds: a q4_gs32_zpf16 storage row
-    is a token-head's packed bytes, which ``q4_gs32_zpf16_kv_store`` writes.
+    is a token-head's packed bytes, which ``q4_gs32_zpf16_kv_store`` writes, applying
+    K's gainless RMS norm itself when given ``k_norm_eps``.
     """
     position = position.reshape(-1)
     seq_cols = seq_cols[: k.shape[2]]
     if kv_dtype == "q4_gs32_zpf16":
         q4_gs32_zpf16_kv_store(
-            k, v, position, k_storage, v_storage, seq_cols, rows, columns
+            k, v, position, k_storage, v_storage, seq_cols, rows, columns, k_norm_eps
         )
     else:
+        if k_norm_eps is not None:
+            raise ValueError("BF16 storage does not apply K's RMS norm")
         slots = (position % rows) * columns + seq_cols
         _write(k_storage, slots, k)
         _write(v_storage, slots, v)
@@ -408,8 +413,10 @@ def _batched_sequence_step_fn(
     context_window: bool = False,
     symmetric_window: bool = False,
     kv_dtype: str = "bf16",
+    prologue=None,
 ):
     def fn(q, k, v, position, k_storage, v_storage, seq_cols, seq_info):
+        k, v, k_norm_eps = _store_operands(prologue, k, v)
         return batched_sequence_step(
             q,
             k,
@@ -429,6 +436,7 @@ def _batched_sequence_step_fn(
             context_window,
             symmetric_window,
             kv_dtype,
+            k_norm_eps,
         )
 
     return fn
@@ -559,6 +567,131 @@ def _cell_position_source(node):
         else:
             break
     return node
+
+
+class _StorePrologue(NamedTuple):
+    """K before its RMS norm, and V, both [B, T, H_kv, D] graph values.
+
+    The q4_gs32_zpf16 store reads them in place of the neutral op's BHSD K/V and
+    normalizes K itself, reproducing the BF16 norm the graph would compute, so
+    the step runs no separate kernels for them and its storage holds the bytes
+    it would hold without the fusion.
+    """
+
+    k: torch.fx.Node
+    v: torch.fx.Node
+    k_norm_eps: float | None
+    # (start, end, heads) when k / v is the [B, T, W] projection output whose
+    # columns [start, end) are the operand: the step views them itself.
+    k_cols: tuple[int, int, int] | None = None
+    v_cols: tuple[int, int, int] | None = None
+
+
+_SLICES = (exir_ops.edge.aten.slice.Tensor, exir_ops.edge.aten.slice_copy.Tensor)
+
+
+def _call(node, *targets) -> bool:
+    return (
+        isinstance(node, torch.fx.Node)
+        and node.op == "call_function"
+        and node.target in targets
+    )
+
+
+def _head_transpose_source(node):
+    """``x`` [B, T, H, D] when ``node`` is its BHSD transpose."""
+    edge = exir_ops.edge.aten
+    if _call(node, edge.transpose_copy.int):
+        dims = tuple(sorted(node.args[1:3]))
+    elif _call(node, edge.permute_copy.default):
+        dims = tuple(node.args[1])
+    else:
+        return None
+    if node.meta["val"].dim() != 4 or dims not in ((1, 2), (0, 2, 1, 3)):
+        return None
+    return node.args[0]
+
+
+def _gainless_rms_norm(node, head_dim: int):
+    """``(x, eps)`` when ``node`` is ``F.rms_norm(x, (head_dim,), None, eps)``."""
+    if not _call(node, exir_ops.edge.aten.rms_norm.default):
+        return None
+    x, shape, *rest = node.args
+    weight = rest[0] if rest else node.kwargs.get("weight")
+    eps = rest[1] if len(rest) > 1 else node.kwargs.get("eps")
+    if list(shape) != [head_dim] or weight is not None or not isinstance(eps, float):
+        return None
+    return x, eps
+
+
+def _projection_columns(node):
+    """``(x, (start, end, heads))`` when ``node`` is columns [start, end) of
+    a [B, T, W] ``x`` viewed as [B, T, heads, D], else ``(node, None)``.
+
+    The edge program's ``view_copy`` of a column slice is a copy, which
+    Inductor materializes for the store when the step width is dynamic; the
+    same view taken inside the step is a view of the projection output."""
+    if not _call(node, exir_ops.edge.aten.view_copy.default):
+        return node, None
+    sliced = node.args[0]
+    if not _call(sliced, *_SLICES):
+        return node, None
+    x, dim, start, end, step = (
+        *sliced.args,
+        *(0, None, None, 1)[len(sliced.args) - 1 :],
+    )
+    shape = tuple(node.meta["val"].shape)
+    base = x.meta["val"]
+    if (
+        base.dim() != 3
+        or len(shape) != 4
+        or shape[:2] != tuple(base.shape[:2])
+        or dim not in (-1, 2)
+        or step != 1
+        or not (isinstance(start, int) and isinstance(end, int))
+        or not 0 <= start < min(end, base.shape[2]) == start + shape[2] * shape[3]
+    ):
+        return node, None
+    return x, (start, start + shape[2] * shape[3], shape[2])
+
+
+def _store_prologue(node) -> _StorePrologue | None:
+    """What the q4_gs32_zpf16 store can take over from the graph around ``node``.
+
+    Matches K as an attention layer without rotary embedding computes it: an
+    optional gainless RMS norm over [B, T, H, D] and the head transpose; and
+    V's head transpose. Anything else, a rotated K included, keeps the neutral
+    op's K/V. K's norm stays in the graph past the head dim the store's fused
+    norm takes (``Q4_GS32_ZPF16_KV_NORM_MAX_HEAD_DIM``).
+    """
+    k, v = node.args[1:3]
+    head_dim = k.meta["val"].shape[-1]
+    k, v = _head_transpose_source(k), _head_transpose_source(v)
+    if k is None or v is None:
+        return None
+    eps = None
+    norm = (
+        _gainless_rms_norm(k, head_dim)
+        if head_dim <= Q4_GS32_ZPF16_KV_NORM_MAX_HEAD_DIM
+        else None
+    )
+    if norm is not None:
+        k, eps = norm
+    k, k_cols = _projection_columns(k)
+    v, v_cols = _projection_columns(v)
+    return _StorePrologue(k, v, eps, k_cols, v_cols)
+
+
+def _store_operands(prologue, k, v):
+    """The step's K/V and K's norm eps: the BHSD views of a fused store's
+    [B, T, H, D] operands, or the neutral op's own."""
+    if prologue is None:
+        return k, v, None
+    k, v = (
+        x if cols is None else x[..., cols[0] : cols[1]].unflatten(-1, (cols[2], -1))
+        for x, cols in ((k, prologue.k_cols), (v, prologue.v_cols))
+    )
+    return k.transpose(1, 2), v.transpose(1, 2), prologue.k_norm_eps
 
 
 class CheckOffGraphKVStepWidthPass:
@@ -819,7 +952,14 @@ class LowerOffGraphKVPass:
             torch.int32,
             device,
         )
-        call_args = (*node.args[0:4], k_storage, v_storage, seq_cols, seq_info)
+        # A q4_gs32_zpf16 store takes over K's norm and the head transposes.
+        prologue = (
+            _store_prologue(node) if layer["kv_dtype"] == "q4_gs32_zpf16" else None
+        )
+        q, k, v = node.args[0:3]
+        if prologue is not None:
+            k, v = prologue.k, prologue.v
+        call_args = (q, k, v, node.args[3], k_storage, v_storage, seq_cols, seq_info)
         example_args = tuple(n.meta["val"] for n in call_args)
         ring = layer["policy"] == "ring"
         fn = _batched_sequence_step_fn(
@@ -833,6 +973,7 @@ class LowerOffGraphKVPass:
             self._manifest.get("context_window", False),
             self._manifest.get("symmetric_window", False),
             layer["kv_dtype"],
+            prologue,
         )
         return fn, call_args, example_args
 

@@ -21,11 +21,17 @@ for bit.
 """
 
 import itertools
+import math
 import unittest
 
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
+from executorch.backends.cuda.tests.offgraph_kv_test_utils import (
+    fused_k_norm_row_budget,
+    inductor_rms_norms,
+)
 from executorch.backends.cuda.triton.kernels.quant_kv import (
     _load_q4_gs32_zpf16_tile,
     KV_FORMAT_BF16,
@@ -438,6 +444,172 @@ class StoreTest(unittest.TestCase):
                     k, v, position, storage, storage.clone(), cols, 8, columns
                 )
         self.assertFalse(storage.any())
+
+
+EPS = 1e-5
+
+
+def _inductor_rms_norm(x, eps, one_row=False):
+    with inductor_rms_norms(one_row) as norm:
+        return norm(x, eps)
+
+
+def _k_rows(kind, n, head_dim, generator):
+    """BF16 [n, head_dim] K rows of one family."""
+    shape = (n, head_dim)
+
+    def randn(*size):
+        return torch.randn(*size, generator=generator, device="cuda")
+
+    def exp2(lo, hi, size):
+        e = torch.randint(lo, hi, size, generator=generator, device="cuda")
+        return torch.exp2(e.float())
+
+    if kind == "normal":
+        x = randn(*shape)
+    elif kind == "row_scale":
+        x = randn(*shape) * exp2(-40, 40, (n, 1))
+    elif kind == "element_scale":
+        x = randn(*shape) * exp2(-12, 12, shape)
+    elif kind == "outliers":
+        x = randn(*shape)
+        idx = torch.randint(0, head_dim, (n, 4), generator=generator, device="cuda")
+        x.scatter_(1, idx, randn(n, 4) * 60)
+    elif kind == "subnormal":
+        x = randn(*shape) * exp2(-140, -100, (n, 1))
+    elif kind == "overflowing":
+        # Squares past fp32's range.
+        x = randn(*shape) * exp2(55, 70, (n, 1))
+    elif kind == "bits":
+        bits = torch.randint(-(2**15), 2**15, shape, generator=generator, device="cuda")
+        x = bits.to(torch.int16).view(torch.bfloat16).float()
+        x = torch.where(x.isfinite(), x, torch.zeros_like(x))
+    else:
+        x = torch.zeros(shape, device="cuda")
+        x[1:] = 1.0
+        x[2, 1:] = 0.0
+        x[3] = torch.finfo(torch.bfloat16).max
+        x[4, ::2] = -torch.finfo(torch.bfloat16).tiny
+    return x.to(torch.bfloat16)
+
+
+K_ROW_KINDS = (
+    "normal",
+    "row_scale",
+    "element_scale",
+    "outliers",
+    "subnormal",
+    "overflowing",
+    "bits",
+    "special",
+)
+
+
+def _stored(k, v, k_norm_eps=None, position=None, seq_cols=None, rows=0, columns=1):
+    """Packed K/V rows of BHSD ``k``/``v`` [1, 2, T, D] stored at the slot rule's
+    rows (default: token t at row t), the rest of the storage left at 0xA5."""
+    T, D = k.shape[2], k.shape[3]
+    if position is None:
+        position = torch.arange(T, device="cuda")
+        seq_cols = torch.zeros_like(position)
+        rows = T + 64
+    k_rows = torch.full(
+        (1, 64 + T, 2, q4_gs32_zpf16_kv_packed_dim(D)),
+        0xA5,
+        device="cuda",
+        dtype=torch.uint8,
+    )
+    v_rows = k_rows.clone()
+    q4_gs32_zpf16_kv_store(
+        k, v, position, k_rows, v_rows, seq_cols, rows, columns, k_norm_eps
+    )
+    return k_rows, v_rows
+
+
+class FusedKNormTest(unittest.TestCase):
+    """With ``k_norm_eps`` the q4_gs32_zpf16 store takes K before its gainless RMS
+    norm and stores the bytes it stores for the BF16 norm of Inductor's kernel
+    in the multi-row tiles its autotune usually picks for steps of more than 4
+    rows: bit for bit on SM8x (verified on SM80). Inductor's one-row tile (its
+    only choice for at most 4 rows) and eager ``F.rms_norm`` sum the squares
+    in other orders and round about 2e-4 of random rows' BF16 K differently,
+    which changes the stored bytes of about 2e-5 of rows, by at most one
+    quantization step. On SM120 Inductor's multi-row candidates (XBLOCK 8 and
+    32, 2 warps) sum the lanes in yet another order: about 2e-5 of rows differ
+    there at D = 128 and up to about 1e-4 at D = 256, so that architecture is
+    held to 1e-3 of the rows and the others, unverified, to 1e-4."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        _skip_if_no_cuda()
+
+    def _kv(self, kind, n, head_dim, seed=0):
+        g = torch.Generator(device="cuda").manual_seed(seed)
+        k = _k_rows(kind, n, head_dim, g)
+        v = torch.randn(n, head_dim, generator=g, device="cuda").bfloat16()
+        # The step's K and V as the projections give them: [B, T, H, D] views.
+        wide = torch.zeros(n // 2, 3 * 2 * head_dim, device="cuda", dtype=k.dtype)
+        wide[:, : 2 * head_dim] = k.view(n // 2, -1)
+        wide[:, 2 * head_dim : 4 * head_dim] = v.view(n // 2, -1)
+        k = wide[None, :, : 2 * head_dim].unflatten(-1, (2, head_dim))
+        v = wide[None, :, 2 * head_dim : 4 * head_dim].unflatten(-1, (2, head_dim))
+        return k, v
+
+    def test_store_matches_the_prefill_norm(self) -> None:
+        for head_dim, kind in itertools.product(HEAD_DIMS, K_ROW_KINDS):
+            n = 1 << 20 if head_dim == 128 else 1 << 14
+            k, v = self._kv(kind, n, head_dim)
+            normed = _inductor_rms_norm(k, EPS)
+            fused = _stored(k.transpose(1, 2), v.transpose(1, 2), EPS)
+            unfused = _stored(normed.transpose(1, 2), v.transpose(1, 2))
+            for got, want in zip(fused, unfused):
+                rows = int((got != want).flatten(2).any(-1).sum())
+                self.assertLessEqual(rows, fused_k_norm_row_budget(n), (head_dim, kind))
+
+    def test_decode_tile_and_eager_differ_in_few_rows(self) -> None:
+        n = 1 << 20
+        for kind in ("normal", "outliers"):
+            k, v = self._kv(kind, n, 128, seed=1)
+            fused = _stored(k.transpose(1, 2), v.transpose(1, 2), EPS)[0]
+            for name, normed in (
+                ("decode tile", _inductor_rms_norm(k, EPS, one_row=True)),
+                ("eager", F.rms_norm(k, (128,), None, EPS)),
+            ):
+                other = _stored(normed.transpose(1, 2), v.transpose(1, 2))[0]
+                rows = int((fused != other).flatten(2).any(-1).sum())
+                self.assertLess(rows, 1e-4 * n, (kind, name))
+                if name == "decode tile":
+                    # The pinned tile is the one compiled (about 20 rows).
+                    self.assertGreater(rows, 0, kind)
+
+    def test_fused_store_follows_the_slot_rule(self) -> None:
+        # Distinct rows of a 3-column storage over 112 rows: positions lapping
+        # a ring of 64 or 112 rows, negative ones included; rows past the
+        # storage are dropped.
+        T = 48
+        k, v = self._kv("normal", 2 * T, 64)
+        k, v = k.transpose(1, 2), v.transpose(1, 2)
+        normed = _inductor_rms_norm(k.transpose(1, 2), EPS).transpose(1, 2)
+        g = torch.Generator(device="cuda").manual_seed(3)
+        seq_cols = torch.randint(0, 3, (T,), generator=g, device="cuda")
+        for rows in (64, 112):
+            lap = torch.randint(-1, 3, (T,), generator=g, device="cuda")
+            position = torch.randperm(rows, generator=g, device="cuda")[:T] + rows * lap
+            step = (position, seq_cols, rows, 3)
+            fused = _stored(k, v, EPS, *step)
+            unfused = _stored(normed, v, None, *step)
+            for got, want in zip(fused, unfused):
+                self.assertTrue(torch.equal(got, want), rows)
+
+    def test_rejects_eps_it_cannot_apply(self) -> None:
+        k, v = self._kv("normal", 8, 64)
+        for eps in (-1.0, math.nan):
+            with self.assertRaisesRegex(ValueError, "q4_gs32_zpf16_kv_store"):
+                _stored(k.transpose(1, 2), v.transpose(1, 2), eps)
+        k, v = self._kv("normal", 8, 512)
+        _stored(k.transpose(1, 2), v.transpose(1, 2))
+        with self.assertRaisesRegex(ValueError, "at most 256 with k_norm_eps"):
+            _stored(k.transpose(1, 2), v.transpose(1, 2), EPS)
 
 
 @triton.jit
