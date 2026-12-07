@@ -502,7 +502,18 @@ ggml_tensor* GraphBuilder::snapshot(ggml_tensor* tensor) {
   return tensor;
 }
 
+void check_long_copy_range(const std::vector<float>& values) {
+  if (!std::ranges::all_of(values, [](float x) {
+        return x >= -0x1p31f && x < 0x1p31f;
+      })) {
+    throw std::out_of_range("ggml: floating copy to Long exceeds the I32 range");
+  }
+}
+
 std::vector<uint8_t> InputSlot::upload_bytes() const {
+  if (check_long_copy && !bytes.empty()) {
+    check_long_copy_range(to_float_vector(bytes, meta.dtype));
+  }
   if (meta.dtype == ScalarType::Long) {
     return narrow_to_int32(bytes);
   }
@@ -1030,6 +1041,8 @@ void GraphBuilder::lower(const Node& node) {
     lower_full(node, {});
   } else if (key == "aten.full.default") {
     lower_full(node, int_list(require_arg(node, "size", 0).arg));
+  } else if (key == "aten.copy.default") {
+    lower_functional_copy(node);
   } else if (key == "aten.arange.start_step") {
     lower_arange(node);
   } else if (key == "torchao.choose_qparams_affine.default") {

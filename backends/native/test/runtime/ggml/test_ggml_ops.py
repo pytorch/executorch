@@ -3073,6 +3073,85 @@ class GgmlOpsTest(unittest.TestCase):
 
         self._check(Lambda(forward), (torch.arange(6).reshape(2, 3),))
 
+    def test_copy_into_a_bool_needs_a_bool_src(self):
+        def forward(x, y):
+            mask = x < 0
+            mask.copy_(y)
+            return mask.to(x.dtype)
+
+        with self.assertRaisesRegex(AssertionError, "needs a bool src"):
+            self._check(Lambda(forward), (torch.randn(2, 3), torch.randn(2, 3)))
+
+    def test_copy_rejects_src_that_would_expand_self(self):
+        dest = torch.zeros(2, 3)
+        src = torch.ones(2, 3)
+        rows = Dim("rows", min=1, max=4)
+        ep = torch.export.export(
+            Lambda(torch.ops.aten.copy.default),
+            (dest, src),
+            dynamic_shapes={"args": ({0: rows}, {0: rows})},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            outdir = Path(tmp)
+            package = outdir / "copy.ptn"
+            to_native(ep).save(str(package))
+            with self.assertRaisesRegex(
+                AssertionError, "ggml: copy's src does not broadcast to self"
+            ):
+                _run_ggml(package, [(dest[:1], src)], outdir, 1, resize=True)
+
+    def test_copy_of_integers_checks_that_f32_holds_them(self):
+        def copy(x, i):
+            t = x + 1
+            t.copy_(i)
+            return t
+
+        def copy_computed(x, i):
+            t = x + 1
+            t.copy_(i + 2)
+            return t
+
+        x = torch.tensor([[1, 2]])
+        # copy_computed's src leaves +-2^24 at i = 2^24 - 1, which F32 holds.
+        for fn, i in ((copy, (1 << 24) + 1), (copy_computed, (1 << 24) - 1)):
+            with self.subTest(fn=fn.__name__):
+                self._check(Lambda(fn), (x, torch.tensor([[5, 6]])))
+                with self.assertRaisesRegex(AssertionError, r"2\^24"):
+                    self._check(Lambda(fn), (x, torch.tensor([[i, 6]])))
+
+    def test_float_to_long_copy_checks_replayed_inputs(self):
+        model = Lambda(torch.ops.aten.copy.default)
+        dest = torch.zeros(3, dtype=torch.long)
+        src = torch.tensor([-(2**31), -3.75, 2**31 - 128])
+        self._check(model, (dest, src), atol=0, rtol=0)
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp) / "copy.ptn"
+            to_native(torch.export.export(model, (dest, src))).save(str(package))
+            for value in (2**31, -(2**31) - 256, float("inf"), float("nan")):
+                with self.subTest(value=value), self.assertRaisesRegex(
+                    AssertionError, "floating copy to Long exceeds the I32 range"
+                ):
+                    _run_ggml(
+                        package,
+                        [(dest, src), (dest, torch.full_like(src, value))],
+                        Path(tmp),
+                        1,
+                    )
+
+    def test_float_to_long_copy_checks_constant_source(self):
+        class CopyConstant(torch.nn.Module):
+            def __init__(self, value):
+                super().__init__()
+                self.register_buffer("src", torch.tensor([value], dtype=torch.float32))
+
+            def forward(self, dest):
+                return torch.ops.aten.copy.default(dest, self.src)
+
+        dest = torch.zeros(1, dtype=torch.long)
+        self._check(CopyConstant(-1.75), (dest,), atol=0, rtol=0)
+        with self.assertRaisesRegex(AssertionError, "exceeds the I32 range"):
+            self._check(CopyConstant(2**31), (dest,))
+
     def test_empty_tensors_are_refused(self):
         # Eager splits an empty dim into one empty piece.
         cases = {
