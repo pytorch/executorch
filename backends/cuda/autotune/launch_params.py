@@ -122,7 +122,7 @@ class LaunchParamStats:
     # Timings that needed the offload tensors parked on the CPU.
     offloads: int = 0
     # Calls that could not be timed for lack of device memory; they used the
-    # first candidate.
+    # first candidate not rejected.
     out_of_memory: int = 0
     # Calls whose candidates could be timed neither in CUDA graphs nor with
     # CUDA events; they used the first candidate not rejected.
@@ -272,9 +272,7 @@ def _timing_arguments(
 
 
 class _CandidatesNotTimed(Exception):
-    def __init__(self, rejected: dict[Any, str]) -> None:
-        super().__init__()
-        self.rejected = rejected
+    pass
 
 
 def _first_legal(candidates: tuple[Any, ...], rejected: dict[Any, str]) -> Any:
@@ -314,9 +312,12 @@ def _time_candidates(
     args: tuple,
     kwargs: dict,
     candidate_prepass: Callable[[], ContextManager[Any]] | None,
+    rejected: dict[Any, str],
     do_bench: Callable[[Callable[[], Any]], float] | None = None,
     timing_inputs: TimingInputs | None = None,
-) -> tuple[dict[Any, float], dict[Any, str]]:
+) -> dict[Any, float]:
+    """Times the candidates that launch; records the others in ``rejected``,
+    which the caller keeps across its retries."""
     # Leave export's fake / functional / proxy modes, and launch the Triton
     # kernels directly, as triton_op's eager path does: through wrap_triton's
     # higher-order op every call builds a new Triton autotuner, so each call
@@ -329,7 +330,6 @@ def _time_candidates(
         # The inputs are made on the stream that times them.
         stream.wait_stream(torch.cuda.current_stream(device))
         runs: dict[Any, Callable[[], Any]] = {}
-        rejected: dict[Any, str] = {}
         with torch.cuda.device(device), torch.cuda.stream(stream):
             real_args, real_kwargs = _timing_arguments(fn, args, kwargs, timing_inputs)
             if candidate_prepass is not None:
@@ -352,8 +352,8 @@ def _time_candidates(
                 samples = _interleaved_samples(runs, _time_with_events_us)
         stream.synchronize()
     if samples is None:
-        raise _CandidatesNotTimed(rejected)
-    return {value: statistics.median(ts) for value, ts in samples.items()}, rejected
+        raise _CandidatesNotTimed
+    return {value: statistics.median(ts) for value, ts in samples.items()}
 
 
 def _free_device_memory() -> None:
@@ -377,17 +377,19 @@ def _time_candidates_within_memory(
     """``_time_candidates``, retried after freeing the device's cache and then
     with the offload tensors parked on the CPU. Returns no times when the device
     still runs out of memory or the candidates cannot be timed at all."""
-    timing_args = (fn, param, candidates, args, kwargs, candidate_prepass)
+    # Rejections found before running out of memory still bar a candidate
+    # from the fallback.
+    rejected: dict[Any, str] = {}
+    timing_args = (fn, param, candidates, args, kwargs, candidate_prepass, rejected)
     timing_kwargs = {"do_bench": do_bench, "timing_inputs": timing_inputs}
     failure = "out of device memory while timing"
-    rejected: dict[Any, str] = {}
     try:
         try:
-            return _time_candidates(*timing_args, **timing_kwargs)
+            return _time_candidates(*timing_args, **timing_kwargs), rejected
         except torch.OutOfMemoryError:
             _free_device_memory()
         try:
-            return _time_candidates(*timing_args, **timing_kwargs)
+            return _time_candidates(*timing_args, **timing_kwargs), rejected
         except torch.OutOfMemoryError:
             _free_device_memory()
         offload = [] if _STATE.offload is None else list(_STATE.offload())
@@ -395,13 +397,12 @@ def _time_candidates_within_memory(
             try:
                 with _parked_on_cpu(offload):
                     stats.offloads += 1
-                    return _time_candidates(*timing_args, **timing_kwargs)
+                    return _time_candidates(*timing_args, **timing_kwargs), rejected
             except torch.OutOfMemoryError:
                 _free_device_memory()
         stats.out_of_memory += 1
-    except _CandidatesNotTimed as untimed:
+    except _CandidatesNotTimed:
         failure = "could not time"
-        rejected = untimed.rejected
         stats.untimed += 1
     logger.warning(
         "%s: %s %s candidates; using %s=%s",
