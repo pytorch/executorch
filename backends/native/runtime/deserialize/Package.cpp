@@ -54,6 +54,9 @@ std::unordered_map<std::string, std::string> parse_aliases(
       throw std::runtime_error(
           "package: alias key is reserved by safetensors: " + key);
     }
+    if (key.starts_with(SafeTensorsReader::kPaddingPrefix)) {
+      throw std::runtime_error("package: alias key names padding: " + key);
+    }
     // An owner is always a real safetensors entry and an alias is never one, so
     // resolution stays a single lookup. Enforce both rather than trusting it.
     if (tensors.find(owner) == nullptr) {

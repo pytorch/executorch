@@ -26,8 +26,10 @@ is ``owner = aliases.get(key, key)``.
 
 Tensor data is laid out so a reader can map the package and use constants in
 place: the data section of program.safetensors starts 64-byte aligned in the
-file, padded through a zip extra field, and each tensor starts at a multiple of
-its element size.
+file, padded through a zip extra field, and so does each tensor. safetensors
+forbids holes in its byte buffer, so zero-filled U8 entries named
+``__padding__.<n>`` fill the gaps; readers skip them, and no data key may start
+with ``__padding__``.
 
 An alias means only "these keys had identical bytes at save time, so one copy was
 stored". It never asserts that two keys share runtime state, which is why mutable
@@ -69,9 +71,13 @@ METADATA_ENTRY = "metadata.json"
 ANNOTATIONS_ENTRY = "annotations.json"
 _SAFETENSORS_METADATA_KEY = "__metadata__"
 
-# Tensor data starts on this boundary in the file, and each tensor is naturally
-# aligned within it, so a reader that maps the package can use constants in place.
+# Tensor data starts on this boundary in the file, so a reader that maps the
+# package can use constants in place. Each constant starts on it too; sample
+# tensors start at a multiple of their element size.
 _DATA_ALIGNMENT = 64
+# Names of the zero-filled entries that pad constants to _DATA_ALIGNMENT, since
+# safetensors forbids holes. Readers skip them.
+_PADDING_PREFIX = "__padding__"
 # Zip extra-field id for padding, as used by Android's zipalign: a u16 alignment
 # followed by zeros.
 _ALIGNMENT_EXTRA_ID = 0xD935
@@ -193,6 +199,11 @@ def _dedup(
                 f"write_ptn: {_SAFETENSORS_METADATA_KEY!r} is reserved by "
                 "safetensors and cannot be a tensor data key."
             )
+        if key.startswith(_PADDING_PREFIX):
+            raise ValueError(
+                f"write_ptn: data key {key!r} starts with {_PADDING_PREFIX!r}, "
+                "which names padding."
+            )
         if not isinstance(tensor, torch.Tensor):
             raise TypeError(
                 f"write_ptn: value for {key!r} must be a Tensor, got "
@@ -235,25 +246,37 @@ def _zip_entry(name: str) -> zipfile.ZipInfo:
     return info
 
 
-def _safetensors_header(owners: dict[str, torch.Tensor]) -> tuple[bytes, list[str]]:
+def _safetensors_header(
+    owners: dict[str, torch.Tensor], alignment: int
+) -> tuple[bytes, list[tuple[str, torch.Tensor | None, int]]]:
     """Encode the safetensors length prefix and JSON header.
 
-    Returns the encoded bytes and the order to write tensor data in. Data is laid
-    out widest element first, so with the data section aligned every tensor starts
-    at a multiple of its element size without leaving holes, which safetensors
-    forbids. The header is space-padded so the data section begins
+    Returns the encoded bytes and the entries to write data for, in order: each
+    name, its tensor (None for padding) and its size. Data is laid out widest
+    element first, so with the data section aligned every tensor starts at a
+    multiple of its element size. A zero-filled padding entry moves any tensor
+    that would start off a multiple of `alignment` onto one, since safetensors
+    forbids holes. The header is space-padded so the data section begins
     _DATA_ALIGNMENT-aligned relative to the start of the member.
     """
-    order = sorted(owners, key=lambda key: -owners[key].element_size())
     offsets: dict[str, tuple[int, int]] = {}
+    padding: dict[str, list[int]] = {}
+    layout: list[tuple[str, torch.Tensor | None, int]] = []
     offset = 0
-    for key in order:
+    for key in sorted(owners, key=lambda key: -owners[key].element_size()):
+        gap = -offset % alignment
+        if gap:
+            name = f"{_PADDING_PREFIX}.{len(padding)}"
+            padding[name] = [offset, offset + gap]
+            layout.append((name, None, gap))
+            offset += gap
         tensor = owners[key]
         size = tensor.numel() * tensor.element_size()
         offsets[key] = (offset, offset + size)
+        layout.append((key, tensor, size))
         offset += size
 
-    header = {
+    header: dict[str, dict[str, object]] = {
         key: {
             "dtype": _DTYPE_CODES[tensor.dtype],
             "shape": list(tensor.shape),
@@ -261,19 +284,27 @@ def _safetensors_header(owners: dict[str, torch.Tensor]) -> tuple[bytes, list[st
         }
         for key, tensor in owners.items()
     }
+    for name, (begin, end) in padding.items():
+        header[name] = {
+            "dtype": "U8",
+            "shape": [end - begin],
+            "data_offsets": [begin, end],
+        }
     encoded = json.dumps(header, separators=(",", ":")).encode("utf-8")
     encoded += b" " * ((-8 - len(encoded)) % _DATA_ALIGNMENT)
-    return len(encoded).to_bytes(8, "little") + encoded, order
+    return len(encoded).to_bytes(8, "little") + encoded, layout
 
 
 def _write_safetensors(
     pkg: zipfile.ZipFile,
     owners: dict[str, torch.Tensor],
     entry: str = SAFETENSORS_ENTRY,
+    alignment: int = 1,
 ) -> None:
-    """Stream a safetensors member into `pkg` with its data section aligned."""
-    header, order = _safetensors_header(owners)
-    size = len(header) + sum(t.numel() * t.element_size() for t in owners.values())
+    """Stream a safetensors member into `pkg` with its data section aligned and
+    each tensor starting at a multiple of `alignment`."""
+    header, layout = _safetensors_header(owners, alignment)
+    size = len(header) + sum(nbytes for _, _, nbytes in layout)
     zip64 = size > zipfile.ZIP64_LIMIT
 
     zinfo = _zip_entry(entry)
@@ -295,8 +326,8 @@ def _write_safetensors(
 
     with pkg.open(zinfo, "w", force_zip64=zip64) as stream:
         stream.write(header)
-        for key in order:
-            stream.write(_raw(owners[key]))
+        for _, tensor, nbytes in layout:
+            stream.write(bytes(nbytes) if tensor is None else _raw(tensor))
 
 
 MetadataValue = bool | int | float | str | list[bool | int | float | str]
@@ -464,7 +495,7 @@ def write_ptn(
     with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED, allowZip64=True) as pkg:
         pkg.writestr(_zip_entry(PTG_ENTRY), ptg)
         if owners:
-            _write_safetensors(pkg, owners)
+            _write_safetensors(pkg, owners, alignment=_DATA_ALIGNMENT)
             if aliases:
                 pkg.writestr(
                     _zip_entry(ALIASES_ENTRY),
@@ -530,23 +561,29 @@ def read_annotations(path: str) -> dict[str, object]:
 def read_ptn(path: str) -> tuple[bytes, dict[str, torch.Tensor]]:
     """Inverse of write_ptn, with aliases resolved back to their owner's tensor.
 
-    Returns every data key the program references, owners and aliases alike. Used
-    by the tests to verify the round-trip; the lowering path only ever writes.
+    Returns every data key the program references, owners and aliases alike,
+    without padding entries. Used by the tests to verify the round-trip; the
+    lowering path only ever writes.
 
     Raises:
-        ValueError: If an alias names a key with no safetensors entry, or a key is
-            both an owner and an alias.
+        ValueError: If an alias names a key with no safetensors entry, a key is
+            both an owner and an alias, or an alias key is reserved.
     """
     from safetensors.torch import load as safetensors_load
 
     with zipfile.ZipFile(path) as pkg:
         entries = set(pkg.namelist())
         ptg = pkg.read(PTG_ENTRY)
-        owners: dict[str, torch.Tensor] = (
+        stored: dict[str, torch.Tensor] = (
             safetensors_load(pkg.read(SAFETENSORS_ENTRY))
             if SAFETENSORS_ENTRY in entries
             else {}
         )
+        owners = {
+            key: tensor
+            for key, tensor in stored.items()
+            if not key.startswith(_PADDING_PREFIX)
+        }
         aliases: dict[str, str] = {}
         if ALIASES_ENTRY in entries:
             raw_aliases = json.loads(pkg.read(ALIASES_ENTRY))
@@ -561,6 +598,11 @@ def read_ptn(path: str) -> tuple[bytes, dict[str, torch.Tensor]]:
                     raise ValueError(
                         f"read_ptn: alias key {_SAFETENSORS_METADATA_KEY!r} is "
                         "reserved by safetensors."
+                    )
+                if key.startswith(_PADDING_PREFIX):
+                    raise ValueError(
+                        f"read_ptn: alias key {key!r} starts with "
+                        f"{_PADDING_PREFIX!r}, which names padding."
                     )
                 aliases[key] = owner
 
