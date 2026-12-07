@@ -50,6 +50,7 @@ from executorch.backends.qualcomm.serialization.qc_schema_serialize import (
 )
 
 from executorch.backends.qualcomm.tests.utils import (
+    capture_native_output,
     convert_pt2e,
     generate_context_binary,
     ModuleQConfig,
@@ -105,7 +106,6 @@ from executorch.backends.qualcomm.tests.rework.src.fcb_utils import (
     make_fcb_weight_sharing_model,
     make_fcb_weight_sharing_specs,
 )
-from executorch.backends.qualcomm.tests.rework.src.feature import capture_native_output
 from executorch.examples.models.deeplab_v3 import DeepLabV3ResNet101Model
 from executorch.examples.models.edsr import EdsrModel
 from executorch.examples.models.inception_v3 import InceptionV3Model

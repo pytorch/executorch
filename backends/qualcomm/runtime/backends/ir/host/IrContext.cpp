@@ -19,7 +19,10 @@ using executorch::runtime::Error;
 Error IrContext::GetContextBinary(
     QnnExecuTorchContextBinary& qnn_executorch_context_binary) {
   // read Dlc and write to buffer
-  std::string dlc_name = GetGraphNames()[0] + ".dlc";
+  std::string first_graph_name = GetGraphNames()[0];
+  std::string dlc_path = GetDlcPath(first_graph_name);
+  std::string dlc_name =
+      dlc_path.empty() ? (first_graph_name + ".dlc") : dlc_path;
   std::ifstream dlc_file(dlc_name, std::ios::binary | std::ios::ate);
   if (dlc_file.is_open()) {
     std::streamsize size = dlc_file.tellg();

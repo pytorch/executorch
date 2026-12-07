@@ -4,10 +4,13 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 import collections
+import logging
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, OrderedDict, Tuple
 
@@ -156,6 +159,42 @@ def _qnn_subprocess_env(qnn_sdk: str, target: str) -> Dict[str, str]:
     existing = env.get("LD_LIBRARY_PATH", "")
     env["LD_LIBRARY_PATH"] = f"{qnn_lib_dir}:{existing}" if existing else qnn_lib_dir
     return env
+
+
+@contextmanager
+def capture_native_output():
+    """Capture fd 1/2 at the OS level, including writes from dlopen'd native
+    libraries that bypass Python's sys.stdout/sys.stderr (and pytest's own
+    capsys/capfd, which only sees output written after it takes over the fd).
+    """
+    sys.stdout.flush()
+    sys.stderr.flush()
+    with tempfile.TemporaryFile(mode="w+b") as tmp:
+        saved_fds = [os.dup(1), os.dup(2)]
+        try:
+            os.dup2(tmp.fileno(), 1)
+            os.dup2(tmp.fileno(), 2)
+            yield tmp
+        except BaseException:
+            # Otherwise an exception raised inside the captured block drops
+            # all native output for that test, with nothing to debug it from.
+            tmp.flush()
+            tmp.seek(0)
+            native_output = tmp.read().decode(errors="replace")
+            if native_output:
+                logging.error(
+                    "capture_native_output: an exception propagated out of "
+                    "the captured block; captured native stdout/stderr:\n%s",
+                    native_output,
+                )
+            raise
+        finally:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os.dup2(saved_fds[0], 1)
+            os.dup2(saved_fds[1], 2)
+            os.close(saved_fds[0])
+            os.close(saved_fds[1])
 
 
 def validate_context_binary(ctx_bin: bytes):

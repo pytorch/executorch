@@ -60,6 +60,10 @@ class ConvReluModel(torch.nn.Module):
 
 
 def write_custom_prepare_config_file(artifact_dir, nodes, h_branches, w_branches):
+    # Absolute, so the cut_plan reference inside custom_prepare_config.json
+    # (and the file's own location) don't depend on whatever cwd the caller
+    # happened to pass a relative --artifact against.
+    artifact_dir = os.path.abspath(artifact_dir)
     cut_plan_path = f"{artifact_dir}/cut_plan_nodes.json"
     with open(cut_plan_path, "w") as f:
         json.dump(
@@ -81,9 +85,10 @@ def main(args):
 
     os.makedirs(args.artifact, exist_ok=True)
 
-    qnn_config.lpai_custom_prepare_config_file = write_custom_prepare_config_file(
-        args.artifact, args.nodes, args.h_branches, args.w_branches
-    )
+    if not qnn_config.lpai_custom_prepare_config_file:
+        qnn_config.lpai_custom_prepare_config_file = write_custom_prepare_config_file(
+            args.artifact, args.nodes, args.h_branches, args.w_branches
+        )
 
     model = ConvReluModel().eval()
     inputs = [(torch.randn(1, 3, 8, 8),)]
@@ -114,7 +119,7 @@ def main(args):
         np.fromfile(f"{output_data_folder}/output_0_0.raw", dtype=np.float32)
     ).reshape(reference_output.shape)
 
-    is_close = torch.allclose(device_output, reference_output, atol=1e-1, rtol=1)
+    is_close = torch.allclose(device_output, reference_output, atol=5e-2, rtol=5e-2)
     max_abs_diff = (device_output - reference_output).abs().max().item()
 
     result = {"is_close": is_close, "max_abs_diff": max_abs_diff}

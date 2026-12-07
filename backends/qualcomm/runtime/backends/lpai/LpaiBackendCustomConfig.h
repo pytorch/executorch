@@ -12,6 +12,7 @@
 #include <executorch/backends/qualcomm/runtime/backends/QnnBackendCommon.h>
 
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "LPAI/QnnLpaiBackend.h"
@@ -26,7 +27,8 @@ class LpaiBackendCustomConfig {
  public:
   explicit LpaiBackendCustomConfig(
       const SocInfo* soc_info,
-      const QnnExecuTorchLpaiBackendOptions* lpai_options);
+      const QnnExecuTorchLpaiBackendOptions* lpai_options,
+      const std::string& custom_prepare_config_file);
 
   // custom_prepare_config_file only applies during offline graph preparation
   // (host side); it has no effect on the target/runtime path.
@@ -39,6 +41,7 @@ class LpaiBackendCustomConfig {
       lpai_backend_config_;
   const SocInfo* soc_info_;
   const QnnExecuTorchLpaiBackendOptions* lpai_options_;
+  const std::string& custom_prepare_config_file_;
 
   std::vector<std::unique_ptr<QnnLpaiBackend_CustomConfigHwInfo_t>>
       lpai_hw_info_;

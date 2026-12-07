@@ -25,7 +25,9 @@ GpuGraph::GpuGraph(
       std::make_unique<GpuGraphCustomConfig>(gpu_options);
 }
 
-Error GpuGraph::MakeConfig(std::vector<const QnnGraph_Config_t*>& config) {
+Error GpuGraph::MakeConfig(
+    const std::string& graph_name,
+    std::vector<const QnnGraph_Config_t*>& config) {
   const std::vector<QnnGraph_CustomConfig_t>& graph_custom_config =
       gpu_graph_custom_config_->CreateGraphCustomConfig();
 

@@ -17,7 +17,6 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <string>
 #include <unordered_map>
 
@@ -341,7 +340,7 @@ Error QnnManager::InitContext(
     const std::optional<std::vector<std::string>>& graph_names,
     Qnn_ContextHandle_t spill_fill_handle,
     std::optional<uint32_t> partition_index) {
-  partition_index_ = partition_index.value_or(0);
+  const uint32_t partition_index_value = partition_index.value_or(0);
   if (backend_params_ptr_->backend_init_state_ ==
       BackendInitializeState::UNINITIALIZED) {
     QNN_EXECUTORCH_LOG_INFO(
@@ -394,12 +393,20 @@ Error QnnManager::InitContext(
     backend_bundle_ptr_->implementation->GetQnnInterface()
         .qnn_backend_get_api_version(&qnn_version);
 
-    ET_CHECK_OR_RETURN_ERROR(
-        qnn_dlc_manager_->SetUpDlcEnvironment(
-            qnn_version.coreApiVersion,
-            graph_names.value_or(std::vector<std::string>{})) == Error::Ok,
-        Internal,
-        "Fail to setup Dlc environment");
+    Error dlc_env_err = qnn_dlc_manager_->SetUpDlcEnvironment(
+        qnn_version.coreApiVersion,
+        graph_names.value_or(std::vector<std::string>{}),
+        partition_index_value);
+    if (dlc_env_err != Error::Ok) {
+      // online_prepare's correctness depends on the Ir context;
+      // dump_qnn_graph_path is a debugging aid and must never fail the real
+      // compile.
+      ET_CHECK_OR_RETURN_ERROR(
+          !IsOnlinePrepare(), Internal, "Fail to setup Dlc environment");
+      QNN_EXECUTORCH_LOG_WARN(
+          "Fail to setup the Ir Dlc environment for dump_qnn_graph_path; "
+          "the graph dump will be skipped for this compile.");
+    }
   }
   return Error::Ok;
 }
@@ -628,6 +635,11 @@ bool QnnManager::IsNodeSupportedByBackend(
 Error QnnManager::GetContextBinary(
     QnnExecuTorchContextBinary& qnn_executorch_context_binary) {
   ET_CHECK_OR_RETURN_ERROR(
+      !IsOnlinePrepare(),
+      Internal,
+      "GetContextBinary() does not support online_prepare; use "
+      "GetIrContextBinary() instead.");
+  ET_CHECK_OR_RETURN_ERROR(
       backend_params_ptr_->qnn_context_ptr_->GetContextBinary(
           qnn_executorch_context_binary) == Error::Ok,
       Internal,
@@ -725,6 +737,11 @@ Error QnnManager::CompileDlc() {
 Error QnnManager::Compile(
     const std::string& graph_name,
     std::vector<std::shared_ptr<OpWrapper>>& op_wrappers) {
+  ET_CHECK_OR_RETURN_ERROR(
+      !IsOnlinePrepare(),
+      Internal,
+      "Compile() does not support online_prepare; use CompileIrGraph() "
+      "instead.");
   // TODO decouple QNN tensor ID from op_wrappers into graph-level
   // so that the compile function doesn't modify op_wrapper
   // the type can be changed to const std::vector<std::shared_ptr<const
@@ -744,52 +761,11 @@ Error QnnManager::CompileIrGraph(
       Internal,
       "Ir DLC environment isn't set up; InitContext must run with "
       "online_prepare or dump_qnn_graph enabled.");
-  Error err = BuildGraph(
+
+  return BuildGraph(
       qnn_dlc_manager_->backend_params_ptr_->qnn_graph_ptr_.get(),
       graph_name,
       op_wrappers);
-  if (err != Error::Ok) {
-    return err;
-  }
-
-  // Dump failures are logged but never fail CompileIrGraph.
-  if (IsDumpQnnGraph()) {
-    // GraphFinalize just wrote <graph_name>.dlc to cwd; copy it out to
-    // dump_qnn_graph_path under its own name so every graph in the context
-    // gets its own dump file.
-    std::string src_name = graph_name + ".dlc";
-    std::ifstream src_file(src_name, std::ios::binary | std::ios::ate);
-    if (!src_file.is_open()) {
-      QNN_EXECUTORCH_LOG_WARN(
-          "Expected the Ir backend to write '%s' for dump_qnn_graph_path, "
-          "but it wasn't found; skipping dump for this graph.",
-          src_name.c_str());
-      return Error::Ok;
-    }
-    std::streamsize size = src_file.tellg();
-    src_file.seekg(0, std::ios::beg);
-    std::vector<char> buffer(size);
-    src_file.read(buffer.data(), size);
-
-    std::string dest_name = options_->dump_qnn_graph_path()->str() + "/" +
-        graph_name + "_" + std::to_string(partition_index_) + ".dlc";
-    std::ofstream dest_file(dest_name, std::ios::binary);
-    if (!dest_file.is_open()) {
-      QNN_EXECUTORCH_LOG_WARN(
-          "Failed to open '%s' for the dump_qnn_graph_path copy of '%s'.",
-          dest_name.c_str(),
-          src_name.c_str());
-      return Error::Ok;
-    }
-    dest_file.write(buffer.data(), size);
-    if (!dest_file.good()) {
-      QNN_EXECUTORCH_LOG_WARN(
-          "Failed to write the dump_qnn_graph_path copy of '%s' to '%s'.",
-          src_name.c_str(),
-          dest_name.c_str());
-    }
-  }
-  return Error::Ok;
 }
 
 Error QnnManager::BuildGraph(
