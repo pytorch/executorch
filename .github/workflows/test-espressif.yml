@@ -9,6 +9,13 @@ on:
     paths:
       - backends/espressif/**
       - examples/espressif/**
+      # Shared export, quantization, and test infrastructure.
+      - backends/test/**
+      - backends/transforms/**
+      - backends/xnnpack/quantizer/**
+      - exir/**
+      - export/**
+      - frontends/fused_quant/**
       # Vendored into the ESP-IDF component, or setting its version.
       - runtime/**
       - kernels/portable/**
@@ -25,12 +32,19 @@ on:
       - version.txt
       # Read for the torch the component's VERSION and README name.
       - install_requirements.py
+      - torch_pin.py
       - install_utils.py
+      # Build and package the optional ESP-NN scratch bindings.
+      - setup.py
+      - CMakeLists.txt
+      - tools/cmake/preset/default.cmake
+      - third-party/pybind11
       # Exported by the consumer test.
       - examples/models/mlperf_tiny/**
       - devtools/bundled_program/**
       - tools/cmake/preset/esp_baremetal.cmake
       - CMakePresets.json
+      - pytest.ini
       - .ci/scripts/test_espressif.sh
       - .ci/scripts/test_espressif_host.sh
       - .ci/scripts/test_espressif_idf_component.sh
@@ -50,13 +64,18 @@ jobs:
     name: Resolve CI docker image
     uses: ./.github/workflows/_docker-image.yml
 
-  test-esp32s3:
-    name: ESP32-S3 (${{ matrix.kernels }})
+  test-emulator:
+    name: ${{ matrix.name }} (${{ matrix.kernels }})
     needs: docker-image
     strategy:
       fail-fast: false
       matrix:
-        kernels: [optimized, ansi]
+        # The ANSI C kernels are the same on every chip, so they run on one.
+        include:
+          - { target: esp32s3, name: ESP32-S3, kernels: optimized }
+          - { target: esp32s3, name: ESP32-S3, kernels: ansi }
+          - { target: esp32p4, name: ESP32-P4, kernels: optimized }
+          - { target: esp32s31, name: ESP32-S31, kernels: optimized }
     uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
     permissions:
       id-token: write
@@ -66,18 +85,20 @@ jobs:
       docker-image: ${{ needs.docker-image.outputs.docker-registry }}/ci-image:executorch-ubuntu-22.04-clang12-${{ needs.docker-image.outputs.ci-docker-hash }}
       submodules: recursive
       ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
-      timeout: 45
-      upload-artifact: test-report-esp32s3-${{ matrix.kernels }}
+      timeout: 90
+      hf-cache: false
+      upload-artifact: test-report-${{ matrix.target }}-${{ matrix.kernels }}
       script: |
         set -euo pipefail
         CONDA_ENV=$(conda env list --json | jq -r '.envs | .[-1]')
         conda activate "${CONDA_ENV}"
         source .ci/scripts/utils.sh
         install_executorch --use-pt-pinned-commit --minimal
-        ESPRESSIF_NN_KERNELS="${{ matrix.kernels }}" bash .ci/scripts/test_espressif.sh
+        ESPRESSIF_TARGET="${{ matrix.target }}" ESPRESSIF_NN_KERNELS="${{ matrix.kernels }}" \
+          bash .ci/scripts/test_espressif.sh
 
   test-host:
-    name: ESP-NN delegate on the host
+    name: Espressif host tests
     needs: docker-image
     uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
     permissions:
@@ -89,12 +110,14 @@ jobs:
       submodules: recursive
       ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       timeout: 45
+      hf-cache: false
       script: |
         set -euo pipefail
         CONDA_ENV=$(conda env list --json | jq -r '.envs | .[-1]')
         conda activate "${CONDA_ENV}"
         source .ci/scripts/utils.sh
-        install_executorch --use-pt-pinned-commit --minimal
+        CMAKE_ARGS="-DEXECUTORCH_BUILD_ESP_NN_PYBINDS=ON" \
+          install_executorch --use-pt-pinned-commit --minimal
         bash .ci/scripts/test_espressif_host.sh
 
   test-idf-component:
@@ -110,6 +133,7 @@ jobs:
       submodules: recursive
       ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       timeout: 45
+      hf-cache: false
       upload-artifact: test-report-esp-idf-component
       script: |
         set -euo pipefail
@@ -136,6 +160,7 @@ jobs:
       submodules: recursive
       ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       timeout: 45
+      hf-cache: false
       upload-artifact: test-report-esp-idf-consumer-${{ matrix.idf-version }}
       script: |
         set -euo pipefail

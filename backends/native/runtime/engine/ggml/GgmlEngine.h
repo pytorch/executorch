@@ -12,12 +12,17 @@
 
 #include <executorch/backends/native/runtime/engine/Engine.h>
 
+namespace executorch::extension::llm::cache {
+class Cache;
+} // namespace executorch::extension::llm::cache
+
 namespace ptn {
 
 // CacheFactory backend id of the ggml engine's off-graph KV caches. A method
 // that calls kvcache::update_and_attend compiles only in a context created
 // with the kCacheKeyOption ("llm_cache_registry_key") option naming a cache
-// built under this id with kind::kSingle.
+// built under this id: kind::kSingle for one sequence, or kind::kBatched /
+// kind::kBatchedCell for many sequences over shared cells.
 inline constexpr char kGgmlCacheBackendId[] = "NativeGgml";
 
 // Registers the ggml cache builders with CacheFactory::global(). Idempotent.
@@ -30,34 +35,114 @@ enum class GgmlDevice {
   Gpu,
 };
 
+// Attention lowering, as the reference GGUF runtime's flash attention
+// setting. One device runs a context, so Auto does not probe per layer as
+// that runtime's auto does: it is On.
+enum class GgmlFlashAttention {
+  Auto,
+  // Every attention is one ggml_flash_attn_ext with F32 accumulation.
+  On,
+  // The reference GGUF runtime's attention without flash attention: K^T Q in
+  // a mul_mat that must not accumulate in F16, a masked scaled soft_max, then
+  // V times the probabilities, V transposed into a copy per call.
+  Off,
+};
+
 struct GgmlEngineOptions {
   GgmlDevice device = GgmlDevice::Cpu;
   int device_index = 0;
   // Threads for the ggml CPU backend, which also runs ops the GPU backend
   // lacks. 0 keeps ggml's default of 4, not the host core count.
   int cpu_threads = 0;
-  // Node capacity of each ggml graph and of the backend scheduler; ggml
-  // aborts on a graph that outgrows it.
+  // Minimum node capacity of each ggml graph and of the backend scheduler;
+  // a method whose lowerings need more nodes gets the room they need.
   size_t graph_size = 4096;
-  // Graphs each executable keeps, keyed by the shapes of all inputs and, for
-  // each attention mask that leaves only a key prefix open, that prefix
-  // rounded up to 256 keys: a decode step crossing a 256-key boundary builds
-  // a new graph. A call matching a cached key replays the graph with fresh
-  // input bytes, skipping lowering and allocation; every entry holds its own
-  // scheduler allocation. 0 rebuilds the graph on every call; at most 16.
+  // Graphs each executable keeps, keyed by the shapes of all inputs, whether
+  // each host-computed flag a product is multiplied by is 1 and, for each
+  // host-evaluated attention mask, the range of keys some query attends,
+  // rounded out to 256 keys: a decode step whose range crosses a 256-key
+  // boundary builds a new graph. A call matching a cached key replays the
+  // graph with fresh input bytes, skipping lowering. Entries share the
+  // context's compute buffers, reserved at compile for each method's worst
+  // case, so a hit after another graph ran is laid out in them again. 0
+  // rebuilds the graph on every call; at most 16.
   size_t max_cached_graphs = 1;
-  // Prints each newly built graph's node count per ggml op to stderr, which
-  // shows whether a lowering rewrite fired.
+  // For testing: answers in place of the GPU whether it runs an attention
+  // that reads a KV cache over F16 keys and values, so that a test on any
+  // device can exercise the choice of F16 KV caches (see
+  // f32_gpu_kv_cache_for_testing). It is asked only about attentions whose
+  // shapes the lowering accepts.
+  bool (*gpu_runs_f16_attention_for_testing)() = nullptr;
+  // Prints, for each newly built graph, its node count per ggml op, the
+  // experts and tokens of each expert matmul, the key extents it was built
+  // for, its widest input-dependent dim and its count of matmuls of quantized
+  // weights to stderr, which shows whether a lowering rewrite fired.
   bool print_graph_ops = false;
-  // ggml backends quantize the activations of a quantized matmul themselves,
-  // so a linear with quantized weights, int4 or GGUF, whose input is not a
-  // dequantized activation is rejected unless the caller accepts that loss of
-  // precision.
-  bool allow_activation_quant_for_weight_only = false;
+  // Prints, after each compile and when the context is destroyed, the
+  // context's constant and compute buffer bytes and the device's free memory
+  // to stderr.
+  bool print_memory = false;
+  // Testing only. Default (false): matrix multiplies with an F16 operand
+  // accumulate in F16 on CUDA, as llama.cpp's cuBLAS GEMMs do. Set: they
+  // accumulate in F32, at 2-3x prefill and 4x decode GEMM time plus a
+  // transient F32 weight copy. Ops: F16 linear, matmul, mm, bmm and
+  // convolution; CUDA only.
+  bool cuda_f32_accumulation_for_testing = false;
+  // Testing only. Default (false): ggml backends quantize the activations of
+  // a matmul whose weights alone are quantized (int4 or GGUF) in the weights'
+  // block format, as llama.cpp does. Set: those weights load dequantized to
+  // F32, about 4-12x their packed size by type (q8_0 ~3.8x, q4_k ~7x, q2_k
+  // ~12x), and their matmuls run without activation quantization; weights of
+  // linears whose activations the model quantizes itself keep their blocks,
+  // as do weights only embeddings read. Ops: linear and expert gathers over
+  // weight-only quantized weights.
+  bool dequantize_weight_only_for_testing = false;
+  // Testing only. Default (false): topk is llama.cpp's ggml_argsort_top_k, one
+  // argsort that leaves a row holding NaN in an unspecified order.
+  // Set: NaN ranks above every value, +inf included (below, for the smallest),
+  // as eager does, at a NaN key map and a second argsort per topk.
+  // Ops: topk, including the largest topk of an F32 last-dim softmax, which
+  // otherwise runs as llama.cpp's MoE router.
+  bool exact_topk_for_testing = false;
+  // Testing only. Default (false): tanh GELU is ggml_gelu, as in llama.cpp;
+  // ggml-cpu reads it from an F16 table, a few 1e-4 off eager in F32.
+  // Set: the CPU builds tanh GELU from exact ops, x * (1 + tanh(c * (x +
+  // 0.044715 x^3))) / 2, as eager does, at five more kernels per GELU.
+  // Ops: gelu with approximate="tanh"; CPU only (GPU backends evaluate
+  // ggml_gelu in F32 either way).
+  bool exact_gelu_for_testing = false;
+  // Testing only. Default (false): F32 keys and values are cast to F16 right
+  // before flash attention, as the reference GGUF runtime does, a few 1e-4
+  // RMS from eager; CUDA and HIP flash attention reads F16 keys and values
+  // either way. Set: the CPU's flash attention reads F32 keys and values as
+  // they are. Ops: scaled_dot_product_attention, the custom SDPA and
+  // update_and_attend; all backends. Quantized off-graph K/V are converted to
+  // F32 before attention.
+  bool f32_attention_kv_for_testing = false;
+  // Testing only. Default (false): on CUDA and HIP, a mutable F32 buffer that
+  // starts zeroed, that only row writes update and that only attention reads
+  // is stored in F16, as llama.cpp stores KV caches. Those backends' flash
+  // attention rounds F32 keys and values to F16 on every call, exactly as the
+  // F16 rows written once round them, so results match while decoding moves
+  // half the cache bytes; a cache an attention without a GPU kernel reads
+  // stays F32. Set: KV caches stay F32. In-graph caches only: an off-graph
+  // cache takes its storage from CacheConfig::kv_dtype and
+  // CacheConfig::layer_storage. Ops: KV-cache buffers
+  // read by scaled_dot_product_attention and the custom SDPA; CUDA and HIP
+  // only.
+  bool f32_gpu_kv_cache_for_testing = false;
+  // Default (true): nodes that read only unquantized constants are computed
+  // once, when the executable is compiled, and every call reads their
+  // results. False (testing only): they are computed on every call.
+  bool fold_constants = true;
+  // Ops: scaled_dot_product_attention, the custom SDPA and
+  // kvcache.update_and_attend. Off: quantized off-graph K/V are converted to
+  // F32 before attention.
+  GgmlFlashAttention flash_attention = GgmlFlashAttention::Auto;
 };
 
 class GgmlEngineContext;
-class GgmlSequenceCache;
+struct GgmlKvCache;
 
 class GgmlEngineHost final : public EngineHost {
  public:
@@ -73,7 +158,7 @@ class GgmlEngineHost final : public EngineHost {
       std::shared_ptr<const Package> package) override;
 
   // Accepts kCacheKeyOption, resolved through CacheRegistry::global(). Contexts
-  // bound to one cache share its sequence: the caller must serialize them.
+  // bound to one cache share its sequences: the caller must serialize them.
   std::unique_ptr<EngineContext> create_context_with_options(
       std::shared_ptr<const Program> program,
       std::shared_ptr<const Package> package,
@@ -100,6 +185,15 @@ class GgmlEngineContext final : public EngineContext {
   // Constant bytes copied onto the heap on their way into ggml buffers, rather
   // than read in place from the package.
   size_t heap_copied_constant_bytes() const;
+  // Bytes of F32 KV caches stored in F16 (see f32_gpu_kv_cache_for_testing).
+  size_t f16_kv_cache_bytes() const;
+  // Bytes of the off-graph KV cache storage the context binds, as allocated
+  // so far; 0 when it binds none.
+  size_t offgraph_kv_cache_bytes() const;
+  // Bytes of the compute buffers every executable of the context shares, and
+  // how often they grew: once per method whose worst case needs more room.
+  size_t compute_buffer_bytes() const;
+  size_t compute_buffer_allocations() const;
 
  private:
   friend class GgmlEngineHost;
@@ -110,10 +204,13 @@ class GgmlEngineContext final : public EngineContext {
       std::shared_ptr<const Program> program,
       std::shared_ptr<const Package> package,
       GgmlEngineOptions options,
-      std::shared_ptr<GgmlSequenceCache> cache);
+      std::shared_ptr<executorch::extension::llm::cache::Cache> cache,
+      GgmlKvCache kv_cache);
 
   std::unique_ptr<EngineExecutable> compile_method(
       const Method& method) override;
+
+  void print_memory(const std::string& when) const;
 
   std::unique_ptr<Impl> impl_;
 };

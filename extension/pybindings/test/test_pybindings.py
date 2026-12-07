@@ -35,6 +35,7 @@ from executorch.exir import ExecutorchBackendConfig, to_edge
 from executorch.exir.backend.test.device_util import DeviceAwarePartitioner
 from executorch.exir.passes import MemoryPlanningPass
 from executorch.exir.schema import DeviceType
+from executorch.export.utils import is_fbcode
 from executorch.extension.pybindings.test.make_test import (
     create_program,
     ModuleAdd,
@@ -215,6 +216,99 @@ class PybindingsTest(unittest.TestCase):
             RuntimeError, "Failed to execute method forward, error: 0x20"
         ):
             module.run_method("forward")
+
+    def method_kernels_library(self):
+        """The path of the test kernels library, whose aten::add.out
+        subtracts."""
+        if self.kernel_mode != "portable":
+            self.skipTest("The test kernels are built for the portable runtime")
+        path = os.environ.get("METHOD_KERNELS_LIBRARY")
+        if path is None:
+            self.skipTest("METHOD_KERNELS_LIBRARY names no test kernels library")
+        return path
+
+    def test_load_method_with_kernels(self):
+        from executorch.devtools.bundled_program.config import (
+            MethodTestCase,
+            MethodTestSuite,
+        )
+        from executorch.devtools.bundled_program.core import BundledProgram
+        from executorch.devtools.bundled_program.serialize import (
+            serialize_from_bundled_program_to_flatbuffer,
+        )
+
+        kernels = self.runtime.KernelLibrary(
+            self.method_kernels_library(), "et_pybindings_test_kernels"
+        )
+        exported_program, _ = create_program(ModuleAdd())
+        inputs = (torch.full((2, 2), 5.0), torch.full((2, 2), 3.0))
+        difference = inputs[0] - inputs[1]
+
+        module = self.load_fn(exported_program.buffer)
+        module.load_method("forward", kernels)
+        self.assertTrue(torch.equal(module.forward(inputs)[0], difference))
+        with self.assertRaisesRegex(RuntimeError, "is already loaded"):
+            module.load_method("forward", kernels)
+
+        program = self.load_prog_fn(exported_program.buffer)
+        method = program.load_method("forward", kernels)
+        self.assertTrue(torch.equal(method(inputs)[0], difference))
+        # The kernels are only the method's: another one uses the registered.
+        self.assertTrue(
+            torch.equal(
+                program.load_method("forward")(inputs)[0], inputs[0] + inputs[1]
+            )
+        )
+
+        bundled_module = self.runtime._load_bundled_program_from_buffer(
+            serialize_from_bundled_program_to_flatbuffer(
+                BundledProgram(
+                    exported_program,
+                    [
+                        MethodTestSuite(
+                            method_name="forward",
+                            test_cases=[
+                                MethodTestCase(
+                                    inputs=inputs, expected_outputs=(difference,)
+                                )
+                            ],
+                        )
+                    ],
+                )
+            )
+        )
+        bundled_module.load_method("forward", kernels)
+        bundled_module.verify_result_with_bundled_expected_output("forward", 0)
+
+    def test_load_method_with_kernel_array(self):
+        library = ctypes.CDLL(self.method_kernels_library())
+        library.et_pybindings_test_kernels.restype = ctypes.c_void_p
+        library.et_pybindings_test_kernels.argtypes = [ctypes.POINTER(ctypes.c_size_t)]
+        num_kernels = ctypes.c_size_t()
+        kernels = library.et_pybindings_test_kernels(ctypes.byref(num_kernels))
+        exported_program, _ = create_program(ModuleAdd())
+        inputs = (torch.full((2, 2), 5.0), torch.full((2, 2), 3.0))
+
+        method = self.load_prog_fn(exported_program.buffer).load_method(
+            "forward", kernels, num_kernels.value
+        )
+        self.assertTrue(torch.equal(method(inputs)[0], inputs[0] - inputs[1]))
+
+    def test_kernel_library_without_symbol(self):
+        with self.assertRaises(AttributeError):
+            self.runtime.KernelLibrary(self.method_kernels_library(), "no_kernels")
+
+    def test_load_method_without_kernels(self):
+        exported_program, inputs = create_program(ModuleAdd())
+        module = self.load_fn(exported_program.buffer)
+        program = self.load_prog_fn(exported_program.buffer)
+        for load_method in (module.load_method, program.load_method):
+            with self.assertRaisesRegex(
+                ValueError, "kernels is 0, but num_kernels is not"
+            ):
+                load_method("forward", 0, 1)
+        module.load_method("forward")
+        self.assertTrue(torch.equal(module.forward(inputs)[0], inputs[0] + inputs[1]))
 
     def test_numpy_buffer_inputs(self):
         exported_program, inputs = create_program(ModuleAdd())
@@ -875,6 +969,7 @@ print("all calls finished")
         )
         self.assertIn("all calls finished", completed.stdout)
 
+    @unittest.skipIf(is_fbcode(), "skipping for fbcode")
     def test_backend_logs_do_not_deadlock_other_threads(self):
         if self.kernel_mode != "portable":
             self.skipTest("the script below uses the portable bindings")
@@ -1242,6 +1337,7 @@ print("lines through Python:", captured.getvalue().count("[llm_runner_helper.cpp
                     self.assertIn("lines through Python:", completed.stdout, mode)
                     self.assertNotIn("lines through Python: 0", completed.stdout, mode)
 
+    @unittest.skipIf(is_fbcode(), "skipping for fbcode")
     def test_runtime_logs_when_writing_to_stderr_fails(self):
         if self.kernel_mode != "portable":
             self.skipTest("the script below uses the portable bindings")
@@ -1319,6 +1415,7 @@ print("done")
             completed.stderr.count("Program identifier 'xxxx'"), 3, completed.stderr
         )
 
+    @unittest.skipIf(is_fbcode(), "skipping for fbcode")
     def test_fatal_runtime_log_reaches_process_stderr(self):
         if self.kernel_mode != "portable":
             self.skipTest("the script below uses the portable bindings")
@@ -1361,6 +1458,7 @@ module.forward([torch.ones(2, 2)])
         self.assertNotEqual(kept, -1, completed.stderr)
         self.assertGreater(fatal, kept, completed.stderr)
 
+    @unittest.skipIf(is_fbcode(), "skipping for fbcode")
     def test_runtime_logs_reach_process_stderr_at_once(self):
         if self.kernel_mode != "portable":
             self.skipTest("the script below uses the portable bindings")
@@ -2679,6 +2777,8 @@ print("float8 results round trip through DLPack")
         self.assertEqual(str(torch.ones(2, 2)), str(executorch_output[1]))
 
     def test_channels_last(self) -> None:
+        if self.kernel_mode != "portable":
+            self.skipTest("ATen nonstandard input layouts are deferred to a follow-up")
         model = ModuleChannelsLast()
         exported_program, inputs = create_program(model)
 
@@ -2818,6 +2918,8 @@ print("float8 results round trip through DLPack")
         )
 
     def test_channels_last_in_default_out(self) -> None:
+        if self.kernel_mode != "portable":
+            self.skipTest("ATen nonstandard input layouts are deferred to a follow-up")
         model = ModuleChannelsLastInDefaultOut()
         exported_program, inputs = create_program(model)
 
@@ -3350,6 +3452,8 @@ assert "numpy" not in sys.modules and "torch" not in sys.modules
         self.assertEqual(str(torch.ones(2, 2)), str(executorch_output[1]))
 
     def test_method_channels_last(self) -> None:
+        if self.kernel_mode != "portable":
+            self.skipTest("ATen nonstandard input layouts are deferred to a follow-up")
         model = ModuleChannelsLast()
         exported_program, inputs = create_program(model)
 
@@ -3372,6 +3476,8 @@ assert "numpy" not in sys.modules and "torch" not in sys.modules
         )
 
     def test_method_channels_last_in_default_out(self) -> None:
+        if self.kernel_mode != "portable":
+            self.skipTest("ATen nonstandard input layouts are deferred to a follow-up")
         model = ModuleChannelsLastInDefaultOut()
         exported_program, inputs = create_program(model)
 

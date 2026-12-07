@@ -8,6 +8,7 @@
 
 #include <executorch/backends/webgpu/runtime/WebGPUCompat.h>
 #include <executorch/backends/webgpu/runtime/WebGPUDevice.h>
+#include <executorch/runtime/platform/log.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -125,6 +126,17 @@ WebGPUContext create_webgpu_context() {
         "Ensure a GPU with Vulkan (Linux) or Metal (macOS) is available.");
   }
   ctx.adapter = adapter_result.adapter;
+  {
+    WGPUAdapterInfo info = {};
+    if (wgpuAdapterGetInfo(ctx.adapter, &info) == WGPUStatus_Success) {
+      if (info.vendor.data != nullptr) {
+        ctx.adapter_vendor = info.vendor.length == WGPU_STRLEN
+            ? std::string(info.vendor.data)
+            : std::string(info.vendor.data, info.vendor.length);
+      }
+      wgpuAdapterInfoFreeMembers(info);
+    }
+  }
 
   // Request device
   DeviceResult device_result;
@@ -139,6 +151,13 @@ WebGPUContext create_webgpu_context() {
   if (wgpuAdapterGetLimits(ctx.adapter, &supported_limits) ==
       WGPUStatus_Success) {
     device_desc.requiredLimits = &supported_limits;
+    ET_LOG(
+        Info,
+        "WebGPU device limits: storage buffers/stage %u, storage binding %llu MB, workgroup storage %u",
+        supported_limits.maxStorageBuffersPerShaderStage,
+        static_cast<unsigned long long>(
+            supported_limits.maxStorageBufferBindingSize >> 20),
+        supported_limits.maxComputeWorkgroupStorageSize);
   }
 
   // Request optional features when the adapter advertises them. A feature the
@@ -152,12 +171,27 @@ WebGPUContext create_webgpu_context() {
     required_features.push_back(WGPUFeatureName_ShaderF16);
     ctx.shader_f16_supported = true;
   }
+  if (wgpuAdapterHasFeature(ctx.adapter, WGPUFeatureName_Subgroups)) {
+    required_features.push_back(WGPUFeatureName_Subgroups);
+    ctx.subgroups_supported = true;
+    WGPUAdapterInfo info = {};
+    if (wgpuAdapterGetInfo(ctx.adapter, &info) == WGPUStatus_Success) {
+      if (info.subgroupMinSize == info.subgroupMaxSize) {
+        ctx.subgroup_size = info.subgroupMinSize;
+      }
+      wgpuAdapterInfoFreeMembers(info);
+    }
+  }
 #ifdef WGPU_BACKEND_ENABLE_PROFILING
   // Bench: enable TimestampQuery if available; fail-open (skip timing if not).
   if (wgpuAdapterHasFeature(ctx.adapter, WGPUFeatureName_TimestampQuery)) {
     required_features.push_back(WGPUFeatureName_TimestampQuery);
     ctx.timestamp_supported = true;
   }
+  fprintf(
+      stderr,
+      "WebGPU profiling build: timestamp-query %s\n",
+      ctx.timestamp_supported ? "enabled" : "not available on this adapter");
 #endif // WGPU_BACKEND_ENABLE_PROFILING
   if (!required_features.empty()) {
     device_desc.requiredFeatureCount = required_features.size();

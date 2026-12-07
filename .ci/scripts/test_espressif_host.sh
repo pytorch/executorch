@@ -5,16 +5,19 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-# Builds the ESP-NN delegate for the host, plain and with ASan/UBSan, and checks
-# fully delegated programs against the bit-exact Python reference on both. The
-# sanitized build also turns on the delegate's non-default options. Needs no
-# ESP-IDF toolchain or emulator.
+# Runs the Espressif Python suite, then builds the ESP-NN delegate for the host,
+# plain and with ASan/UBSan, and checks fully delegated programs against the
+# bit-exact Python reference on both. The sanitized build also turns on the
+# delegate's non-default options. Needs no ESP-IDF toolchain or emulator.
 
 set -euo pipefail
 
 et_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 build_dir="${ESPRESSIF_HOST_BUILD_DIR:-${et_root}/cmake-out-espnn-host}"
 cd "${et_root}"
+
+EXECUTORCH_REQUIRE_ESP_NN_SCRATCH=1 python -m pytest -q \
+    backends/espressif/test -k 'not implementation'
 
 for variant in plain sanitized; do
     sanitize=OFF

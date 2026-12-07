@@ -12,6 +12,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <executorch/backends/native/runtime/engine/ggml/GgmlEngine.h>
@@ -36,6 +37,52 @@ ggml_type kv_type(int kv_dtype) {
           "ggml cache: kv_dtype must be Float or Half, got " +
           std::to_string(kv_dtype));
   }
+}
+
+// Each layer's storage: kv_dtype unless the config asks for a format. A Q4_1
+// layer stores its blocks with kv_quant_impl = auto and its rounded rows in
+// kv_dtype with emulated. A layer whose format the engine cannot provide
+// refuses the whole cache rather than silently storing floats.
+std::vector<GgmlKvPool::LayerType> layer_types(
+    const cache::CacheGeometry& geometry,
+    const cache::CacheConfig& cfg) {
+  const ggml_type floating = kv_type(cfg.kv_dtype);
+  const bool emulated = cfg.kv_quant_impl == cache::KVQuantImpl::Emulated;
+  std::vector<GgmlKvPool::LayerType> out;
+  out.reserve(geometry.layers.size());
+  for (size_t i = 0; i < geometry.layers.size(); ++i) {
+    switch (cfg.storage_for(i)) {
+      case cache::KVStorage::FP32:
+        out.push_back({.storage = floating});
+        break;
+      case cache::KVStorage::Q4_1:
+        out.push_back(
+            emulated ? GgmlKvPool::LayerType{floating, GGML_TYPE_Q4_1}
+                     : GgmlKvPool::LayerType{GGML_TYPE_Q4_1});
+        break;
+      default:
+        throw std::invalid_argument(
+            "ggml cache: layer " + std::to_string(i) +
+            " asks for a KV storage the ggml engine cannot store");
+    }
+  }
+  const auto packed = std::count_if(out.begin(), out.end(), [](const auto& t) {
+    return ggml_is_quantized(t.storage);
+  });
+  const auto emulated_layers =
+      std::count_if(out.begin(), out.end(), [](const auto& t) {
+        return t.emulate != GGML_TYPE_COUNT;
+      });
+  if (packed + emulated_layers > 0) {
+    ET_LOG(
+        Info,
+        "ggml cache: %zd of %zu layers store packed quantized K/V, %zd store "
+        "emulated quantized K/V in kv_dtype (no memory saving)",
+        static_cast<ssize_t>(packed),
+        out.size(),
+        static_cast<ssize_t>(emulated_layers));
+  }
+  return out;
 }
 
 const cache::CacheGeometry& checked(
@@ -70,16 +117,34 @@ std::vector<int> ring_rows(
 
 } // namespace
 
+GgmlKvPool::GgmlKvPool(
+    const cache::CacheGeometry& geometry,
+    std::vector<LayerType> types,
+    int initial_rows,
+    int capacity,
+    std::vector<int> ring_rows)
+    : geometry_(geometry),
+      ring_rows_(std::move(ring_rows)),
+      types_(std::move(types)),
+      initial_rows_(std::clamp(initial_rows, 1, capacity)),
+      capacity_(capacity) {
+  if (types_.size() != geometry_.layers.size()) {
+    throw std::invalid_argument("ggml cache: one storage type per layer");
+  }
+}
+
 GgmlSequenceCache::GgmlSequenceCache(
     const cache::CacheGeometry& geometry,
     const cache::CacheConfig& cfg)
     : SequenceCache(checked(geometry, cfg), cfg),
-      geometry_(geometry),
-      ring_rows_(ring_rows(geometry, cfg)),
-      type_(kv_type(cfg.kv_dtype)),
-      initial_rows_(std::clamp(cfg.initial_capacity, 1, cfg.capacity)) {}
+      pool_(
+          geometry,
+          layer_types(geometry, cfg),
+          cfg.initial_capacity,
+          cfg.capacity,
+          ring_rows(geometry, cfg)) {}
 
-void GgmlSequenceCache::reserve(ggml_backend_t backend, int rows) {
+void GgmlKvPool::reserve(ggml_backend_t backend, int rows) {
   ggml_backend_buffer_type_t buffer_type =
       ggml_backend_get_default_buffer_type(backend);
   if (storage_ && buffer_type != buffer_type_) {
@@ -88,10 +153,10 @@ void GgmlSequenceCache::reserve(ggml_backend_t backend, int rows) {
         ggml_backend_buft_name(buffer_type_) + ", not " +
         ggml_backend_buft_name(buffer_type));
   }
-  if (rows > capacity()) {
+  if (rows > capacity_) {
     throw std::out_of_range(
         "ggml cache: " + std::to_string(rows) +
-        " rows exceed the capacity of " + std::to_string(capacity()));
+        " rows exceed the capacity of " + std::to_string(capacity_));
   }
   if (storage_ && rows <= storage_->rows) {
     return;
@@ -101,7 +166,7 @@ void GgmlSequenceCache::reserve(ggml_backend_t backend, int rows) {
     target *= 2;
   }
   auto next = std::make_shared<Storage>();
-  next->rows = static_cast<int>(std::min<int64_t>(target, capacity()));
+  next->rows = static_cast<int>(std::min<int64_t>(target, capacity_));
 
   ggml_init_params params{
       .mem_size = ggml_tensor_overhead() * (2 * geometry_.layers.size() + 1),
@@ -114,11 +179,14 @@ void GgmlSequenceCache::reserve(ggml_backend_t backend, int rows) {
   }
   for (size_t i = 0; i < geometry_.layers.size(); ++i) {
     const cache::LayerGeometry& layer = geometry_.layers[i];
-    Layer out{.window = layer.policy.window};
+    Layer out{
+        .window = layer.policy.window,
+        .ring = ring_rows_[i] > 0,
+        .emulate = types_[i].emulate};
     for (ggml_tensor** t : {&out.k, &out.v}) {
       *t = ggml_new_tensor_3d(
           next->context.get(),
-          type_,
+          types_[i].storage,
           layer.head_dim,
           ring_rows_[i] > 0 ? ring_rows_[i] : next->rows,
           layer.n_kv_heads);
@@ -163,6 +231,22 @@ void* GgmlSequenceCache::face(cache::FaceId id) {
           this, id);
 }
 
+GgmlCellCache::GgmlCellCache(
+    const cache::CacheGeometry& geometry,
+    const cache::CacheConfig& cfg)
+    : CellCache(checked(geometry, cfg), cfg),
+      pool_(
+          geometry,
+          layer_types(geometry, cfg),
+          cfg.initial_capacity,
+          cfg.capacity,
+          std::vector<int>(geometry.layers.size(), 0)) {}
+
+void* GgmlCellCache::face(cache::FaceId id) {
+  return cache::expose<cache::BatchControl, cache::CellStepper, GgmlCellCache>(
+      this, id);
+}
+
 namespace {
 
 // CacheFactory::build reports a null cache as an error, so a cache the engine
@@ -187,6 +271,10 @@ void register_ggml_cache_builders() {
   // Registering twice is harmless; the first builder stays.
   (void)cache::CacheFactory::global().register_builder(
       kGgmlCacheBackendId, cache::kind::kSingle, builder<GgmlSequenceCache>());
+  for (const char* kind : {cache::kind::kBatched, cache::kind::kBatchedCell}) {
+    (void)cache::CacheFactory::global().register_builder(
+        kGgmlCacheBackendId, kind, builder<GgmlCellCache>());
+  }
 }
 
 } // namespace ptn

@@ -29,6 +29,7 @@ class MatchArgDtypePass(ArmOpTargetedPass):
 
     target_ops = {
         exir_ops.edge.aten.maximum.default,
+        exir_ops.edge.aten.minimum.default,
         exir_ops.edge.aten.pow.Tensor_Tensor,
         exir_ops.edge.aten.sub.Tensor,
         exir_ops.edge.aten.add.Tensor,
