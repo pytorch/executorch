@@ -254,7 +254,7 @@ def test_dialect_depthwise_conv2d(case):
 
 
 @pytest.mark.parametrize("case", test_cases.values(), ids=test_cases.keys())
-def test_implementation_depthwise_conv2d(case, pytestconfig, s3_queries):
+def test_implementation_depthwise_conv2d(case, pytestconfig):
     EspTester(case.model, case.example_inputs, case.calibration_samples).test_dialect(
         case.model.ops_before_transforms,
         case.model.ops_after_transforms,
@@ -303,7 +303,7 @@ def test_depthwise_scratch_selection(target, kernel_mode):
     assert get_arg(node, "scratch").meta["val"].numel() == expected_bytes
 
 
-def test_public_recipe_depthwise(s3_queries):
+def test_public_recipe_depthwise():
     case = test_cases["multiplier_3"]
     session = export(
         case.model,
@@ -366,7 +366,7 @@ def test_depthwise_spatial_index_bounds(
     ).to_executorch().serialize()
 
 
-def test_implementation_depthwise_undersized_scratch(pytestconfig, s3_queries):
+def test_implementation_depthwise_undersized_scratch(pytestconfig):
     case = test_cases["s8_padded"]
     tester = (
         EspTester(case.model, case.example_inputs)

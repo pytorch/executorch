@@ -16,6 +16,7 @@ from executorch.backends.espressif.lowering import (
 )
 from executorch.backends.espressif.passes.fold_activations import FoldActivations
 from executorch.backends.espressif.quantizer import get_esp_fused_quant_quantizer
+from executorch.backends.espressif.scratch import get_scratch_queries
 from executorch.backends.espressif.test.ops.test_conv2d import EspConv2d, EspRuntimeBias
 from executorch.backends.espressif.test.ops.test_depthwise_conv2d import (
     EspDepthwiseConv2d,
@@ -407,3 +408,30 @@ def test_convolution_activation_recipe(kind):
     assert report["cpu_ops"] == []
     assert len(report["layout_ops"]) == 2
     assert session.get_executorch_program_manager().buffer
+
+
+@pytest.mark.parametrize("kind", _PRODUCERS)
+def test_convolution_activation_falls_back_when_sizing_is_unsupported(
+    kind, monkeypatch
+):
+    case = test_cases[f"{kind}_hardtanh"]
+    tester = EspTester(case.model, case.example_inputs)
+    queries = get_scratch_queries(tester.target, tester.kernel_mode)
+    getter = (
+        "conv2d_scratch_size" if kind == "conv2d" else "depthwise_conv2d_scratch_size"
+    )
+    monkeypatch.setattr(type(queries), getter, staticmethod(lambda **kwargs: None))
+    tester.test_dialect(
+        case.model.ops_before_transforms,
+        {
+            _ESP_CONV: 0,
+            _ESP_DW: 0,
+            _ESP_LUT: 0,
+            _FQ_NHWC: 0,
+            case.model.fused_activation: 0,
+            exir_ops.edge.aten.convolution.default: 1,
+        },
+        qtol=1,
+        atol=0,
+        rtol=torch.finfo(torch.float32).eps,
+    ).to_executorch().serialize()

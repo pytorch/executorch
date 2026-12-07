@@ -93,7 +93,9 @@ jobs:
         set -euo pipefail
         CONDA_ENV=$(conda env list --json | jq -r '.envs | .[-1]')
         conda activate "${CONDA_ENV}"
-        bash .ci/scripts/install_executorch_espressif.sh --use-pt-pinned-commit --minimal
+        source .ci/scripts/utils.sh
+        CMAKE_ARGS="${CMAKE_ARGS:-} -DEXECUTORCH_BUILD_ESP_NN_PYBINDS=OFF" \
+          install_executorch --use-pt-pinned-commit --minimal
         ESPRESSIF_TARGET="${{ matrix.target }}" ESPRESSIF_NN_KERNELS="${{ matrix.kernels }}" \
           bash .ci/scripts/test_espressif.sh
 

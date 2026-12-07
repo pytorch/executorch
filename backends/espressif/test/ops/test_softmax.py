@@ -518,26 +518,19 @@ def test_softmax_lowering_guards(shape, dim, float_input, scale, zero_point):
     tester.to_executorch().serialize()
 
 
-@pytest.mark.parametrize("error", [AttributeError, ValueError])
-def test_softmax_sizing_errors_propagate(monkeypatch, error):
-    queries = get_scratch_queries(EspTarget.ESP32S3, EspKernelMode.OPTIMIZED)
-
-    def failing_size_query(**kwargs):
-        raise error("scratch sizing failed")
-
-    monkeypatch.setattr(
-        type(queries), "softmax_scratch_size", staticmethod(failing_size_query)
-    )
+def test_softmax_falls_back_when_sizing_is_unsupported(monkeypatch):
     case = test_cases["rows"]
-    tester = (
-        EspTester(case.model, case.example_inputs, target=EspTarget.ESP32S3)
-        .export_fused_quant()
-        .to_edge()
+    tester = EspTester(case.model, case.example_inputs)
+    queries = get_scratch_queries(tester.target, tester.kernel_mode)
+    monkeypatch.setattr(
+        type(queries), "softmax_scratch_size", staticmethod(lambda **kwargs: None)
     )
-    with pytest.raises(Exception, match="LowerToEsp") as exc_info:
-        tester.run_passes()
-    assert isinstance(exc_info.value.__cause__, error)
-    assert str(exc_info.value.__cause__) == "scratch sizing failed"
+    tester.test_dialect(
+        case.model.ops_before_transforms,
+        {_FQ_SOFTMAX: 0, _ESP_SOFTMAX: 0, _SOFTMAX: 1},
+        atol=0,
+        rtol=0,
+    ).to_executorch().serialize()
 
 
 def test_implementation_softmax_ansi(pytestconfig):

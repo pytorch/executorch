@@ -238,7 +238,7 @@ def test_dialect_conv2d(case):
 
 
 @pytest.mark.parametrize("case", test_cases.values(), ids=test_cases.keys())
-def test_implementation_conv2d(case, pytestconfig, s3_queries):
+def test_implementation_conv2d(case, pytestconfig):
     EspTester(case.model, case.example_inputs, case.calibration_samples).test_dialect(
         case.model.ops_before_transforms,
         case.model.ops_after_transforms,
@@ -345,7 +345,24 @@ def test_convolution_falls_back_when_sizing_is_unsupported(s3_queries, monkeypat
         )
 
 
-def test_implementation_conv2d_undersized_scratch(pytestconfig, s3_queries):
+def test_implementation_conv2d_unsupported_sizing(pytestconfig, monkeypatch):
+    case = test_cases["rgb_im2col"]
+    tester = EspTester(case.model, case.example_inputs)
+    queries = get_scratch_queries(tester.target, tester.kernel_mode)
+    monkeypatch.setattr(
+        type(queries), "conv2d_scratch_size", staticmethod(lambda **kwargs: None)
+    )
+    tester.test_dialect(
+        case.model.ops_before_transforms,
+        {_FQ_CONV: 0, _ESP_CONV: 0, _CONV: 1},
+        atol=0,
+        rtol=0,
+    ).test_implementation(
+        pytestconfig.rootpath, rtol=torch.finfo(torch.float32).eps, num_inferences=2
+    )
+
+
+def test_implementation_conv2d_undersized_scratch(pytestconfig):
     case = test_cases["rgb_im2col"]
     tester = (
         EspTester(case.model, case.example_inputs)
