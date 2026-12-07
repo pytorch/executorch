@@ -173,6 +173,119 @@ TEST_F(TensorUtilTest, CopyEmptyTensorDataToNonEmptyDestinationIsNoOp) {
       executorch::runtime::Error::Ok);
 }
 
+#ifndef USE_ATEN_LIB
+// ATen's TensorImpl::data_impl always returns nullptr for empty tensors, so an
+// empty source tensor with a non-null data pointer only arises in portable mode
+// (for example, when prepare_input_tensors() allocates with malloc(0)).
+TEST_F(TensorUtilTest, CopyEmptyNonNullSourceToNullDestination) {
+  Tensor destination = tf_int_.zeros({3, 0});
+  int32_t backing = 0;
+  executorch::aten::SizesType sizes[2] = {3, 0};
+  executorch::aten::DimOrderType dim_order[2] = {0, 1};
+  executorch::aten::StridesType strides[2] = {1, 1};
+  executorch::runtime::etensor::TensorImpl source_impl(
+      ScalarType::Int, 2, sizes, &backing, dim_order, strides);
+  Tensor source(&source_impl);
+
+  EXPECT_EQ(destination.const_data_ptr(), nullptr);
+  EXPECT_NE(source.const_data_ptr(), nullptr);
+  EXPECT_EQ(destination.nbytes(), 0);
+  EXPECT_EQ(source.nbytes(), 0);
+  EXPECT_EQ(
+      executorch::ET_RUNTIME_NAMESPACE::internal::copy_tensor_data(
+          destination, source),
+      executorch::runtime::Error::Ok);
+
+  Tensor non_empty_destination = tf_int_.zeros({1});
+  EXPECT_EQ(
+      executorch::ET_RUNTIME_NAMESPACE::internal::copy_tensor_data(
+          non_empty_destination, source),
+      executorch::runtime::Error::InvalidArgument);
+}
+#endif // !USE_ATEN_LIB
+
+TEST_F(
+    TensorUtilTest,
+    CopyTensorDataRejectsNullNonEmptyPointersAndHandlesSelfCopy) {
+  Tensor destination = tf_int_.zeros({4});
+  Tensor source = tf_int_.make({4}, {1, 2, 3, 4});
+
+  EXPECT_EQ(
+      executorch::ET_RUNTIME_NAMESPACE::internal::copy_tensor_data(
+          destination, source),
+      executorch::runtime::Error::Ok);
+  const int32_t* copied = destination.const_data_ptr<int32_t>();
+  ASSERT_NE(copied, nullptr);
+  EXPECT_EQ(copied[0], 1);
+  EXPECT_EQ(copied[1], 2);
+  EXPECT_EQ(copied[2], 3);
+  EXPECT_EQ(copied[3], 4);
+
+  EXPECT_EQ(
+      executorch::ET_RUNTIME_NAMESPACE::internal::copy_tensor_data(
+          destination, destination),
+      executorch::runtime::Error::Ok);
+  EXPECT_EQ(copied[0], 1);
+  EXPECT_EQ(copied[3], 4);
+
+#ifdef USE_ATEN_LIB
+  Tensor null_tensor = at::from_blob(nullptr, {4}, at::dtype(ScalarType::Int));
+#else
+  executorch::aten::SizesType sizes[1] = {4};
+  executorch::aten::DimOrderType dim_order[1] = {0};
+  executorch::aten::StridesType strides[1] = {1};
+  executorch::runtime::etensor::TensorImpl null_impl(
+      ScalarType::Int, 1, sizes, nullptr, dim_order, strides);
+  Tensor null_tensor(&null_impl);
+#endif
+
+  EXPECT_EQ(
+      executorch::ET_RUNTIME_NAMESPACE::internal::copy_tensor_data(
+          destination, null_tensor),
+      executorch::runtime::Error::InvalidArgument);
+  EXPECT_EQ(
+      executorch::ET_RUNTIME_NAMESPACE::internal::copy_tensor_data(
+          null_tensor, source),
+      executorch::runtime::Error::InvalidArgument);
+
+  Tensor empty_destination = tf_int_.zeros({0});
+  EXPECT_EQ(
+      executorch::ET_RUNTIME_NAMESPACE::internal::copy_tensor_data(
+          empty_destination, source),
+      executorch::runtime::Error::InvalidArgument);
+  EXPECT_EQ(
+      executorch::ET_RUNTIME_NAMESPACE::internal::copy_tensor_data(
+          empty_destination, null_tensor),
+      executorch::runtime::Error::InvalidArgument);
+}
+
+TEST_F(TensorUtilTest, GetDimOrderZeroDimAndNullOutputChecks) {
+  Tensor scalar = tf_int_.ones({});
+  executorch::aten::DimOrderType dim_order[2] = {9, 9};
+  EXPECT_EQ(
+      executorch::ET_RUNTIME_NAMESPACE::get_dim_order(scalar, dim_order, 0),
+      executorch::runtime::Error::Ok);
+
+  Tensor tensor_2d = tf_int_.ones({2, 3});
+  EXPECT_EQ(
+      executorch::ET_RUNTIME_NAMESPACE::get_dim_order(tensor_2d, dim_order, 2),
+      executorch::runtime::Error::Ok);
+  EXPECT_EQ(dim_order[0], 0);
+  EXPECT_EQ(dim_order[1], 1);
+
+  EXPECT_EQ(
+      executorch::ET_RUNTIME_NAMESPACE::get_dim_order(tensor_2d, dim_order, 1),
+      executorch::runtime::Error::InvalidArgument);
+#ifndef USE_ATEN_LIB
+  EXPECT_EQ(
+      executorch::ET_RUNTIME_NAMESPACE::get_dim_order(scalar, nullptr, 0),
+      executorch::runtime::Error::Ok);
+  EXPECT_EQ(
+      executorch::ET_RUNTIME_NAMESPACE::get_dim_order(tensor_2d, nullptr, 2),
+      executorch::runtime::Error::InvalidArgument);
+#endif
+}
+
 TEST_F(TensorUtilTest, GetLeadingDimsSmokeTest) {
   // Create a tensor with some dimensions
   Tensor t = tf_int_.ones({2, 3, 4});
