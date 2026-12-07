@@ -154,7 +154,9 @@ def test_partial_delegation_tracks_pytorch(name, model, shapes, min_sqnr):
             if isinstance(m, LoweredBackendModule)
         ]
         assert delegates, f"{name}: nothing was delegated"
-        assert report["cpu_ops"], f"{name}: expected some operators to fall back to the CPU"
+        assert report[
+            "cpu_ops"
+        ], f"{name}: expected some operators to fall back to the CPU"
         emulator = ProgramEmulator(program)
         for trial in range(3):
             torch.manual_seed(500 + trial)
