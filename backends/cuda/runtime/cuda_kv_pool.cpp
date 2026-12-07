@@ -55,13 +55,17 @@ auto shape_string(const std::vector<int64_t>& sizes) {
 CudaKVPool::CudaKVPool(
     std::vector<Layer> layers,
     std::vector<SideBuffer> side_buffers,
-    int64_t initial_rows)
+    int64_t initial_rows,
+    int declared_columns,
+    int initial_columns)
     : layers_(std::move(layers)),
       side_specs_(std::move(side_buffers)),
-      initial_rows_(initial_rows) {
+      initial_rows_(initial_rows / declared_columns * initial_columns),
+      declared_columns_(declared_columns),
+      columns_(initial_columns) {
   for (const Layer& layer : layers_) {
     if (layer.growable) {
-      max_rows_ = std::max(max_rows_, layer.declared_rows);
+      max_rows_ = std::max(max_rows_, physical_limit(layer));
     }
   }
 }
@@ -143,13 +147,21 @@ Error CudaKVPool::validate() const {
 Error CudaKVPool::prepare(
     int64_t required_rows,
     int64_t live_rows,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    int min_columns) {
   const auto device = CUDAGuard::create(device_);
   ET_CHECK_OK_OR_RETURN_ERROR(device.error());
   ET_CHECK_OK_OR_RETURN_ERROR(follow_previous_step(stream));
   stream_ = stream;
   if (!allocated_) {
-    ET_CHECK_OK_OR_RETURN_ERROR(allocate_initial(required_rows, stream));
+    const int committed = columns_;
+    ET_CHECK_OK_OR_RETURN_ERROR(
+        allocate_initial(required_rows, min_columns, stream));
+    if (columns_ != committed) {
+      // Row counts are flattened over the physical columns.
+      required_rows = required_rows / committed * columns_;
+      live_rows = live_rows / committed * columns_;
+    }
   }
   if (required_rows > rows_ && rows_ < max_rows_) {
     const int64_t next = std::min<int64_t>(
@@ -159,7 +171,7 @@ Error CudaKVPool::prepare(
   return Error::Ok;
 }
 
-Error CudaKVPool::mark_step_done() {
+Error CudaKVPool::mark_step_done(cudaStream_t stream) {
   const auto device = CUDAGuard::create(device_);
   ET_CHECK_OK_OR_RETURN_ERROR(device.error());
   if (last_step_done_ == nullptr) {
@@ -171,12 +183,13 @@ Error CudaKVPool::mark_step_done() {
         "offgraph_kv: cannot create the step event: %s",
         cudaGetErrorString(error));
   }
-  const cudaError_t error = cudaEventRecord(last_step_done_, stream_);
+  const cudaError_t error = cudaEventRecord(last_step_done_, stream);
   ET_CHECK_OR_RETURN_ERROR(
       error == cudaSuccess,
       Internal,
       "offgraph_kv: cannot record the step event: %s",
       cudaGetErrorString(error));
+  stream_ = stream;
   return Error::Ok;
 }
 
@@ -215,6 +228,10 @@ size_t CudaKVPool::side_buffer_bytes(size_t index) const {
 size_t CudaKVPool::row_bytes(const Layer& layer) {
   return static_cast<size_t>(layer.n_kv_heads) *
       static_cast<size_t>(layer.head_dim) * slimc10::elementSize(layer.dtype);
+}
+
+int64_t CudaKVPool::physical_limit(const Layer& layer) const {
+  return layer.declared_rows / declared_columns_ * columns_;
 }
 
 // BSHD at the declared rows: no stride depends on the rows, so the storage
@@ -280,40 +297,93 @@ Error CudaKVPool::follow_previous_step(cudaStream_t stream) {
 
 // A first step wider than the initial rows is allocated at its own width
 // rather than allocated and immediately grown. All or nothing: a failure frees
-// what was allocated so far, and the next step may try again.
-Error CudaKVPool::allocate_initial(int64_t required_rows, cudaStream_t stream) {
+// what was allocated so far, and the next step may try again. When the
+// recorded physical width does not fit, the widest width down to min_columns
+// that does is allocated instead.
+Error CudaKVPool::allocate_initial(
+    int64_t required_rows,
+    int min_columns,
+    cudaStream_t stream) {
   const int64_t growable_rows = std::max<int64_t>(initial_rows_, required_rows);
+  int narrowest = columns_;
+  if (min_columns > 0 && min_columns < columns_) {
+    ET_CHECK_OR_RETURN_ERROR(
+        min_columns >= 2 && declared_columns_ > 1 &&
+            std::all_of(
+                layers_.begin(),
+                layers_.end(),
+                [&](const Layer& layer) {
+                  return layer.growable &&
+                      layer.declared_rows % declared_columns_ == 0;
+                }),
+        InvalidArgument,
+        "offgraph_kv: invalid fallback physical columns %d/%d",
+        min_columns,
+        columns_);
+    narrowest = min_columns;
+  }
+  // Growable rows at `width` physical columns; both counts are flattened.
+  auto rows_at = [&](int width) {
+    return width == columns_ ? growable_rows : growable_rows / columns_ * width;
+  };
   std::vector<Allocation> allocated;
   allocated.reserve(layers_.size());
+  // Waits for the frees, so the storage pool hands that memory back before the
+  // next probe.
   auto roll_back = [&]() {
     for (size_t index = 0; index < allocated.size(); ++index) {
       discard(layers_[index], allocated[index], stream);
     }
+    allocated.clear();
+    (void)cudaStreamSynchronize(stream);
   };
-  for (const Layer& layer : layers_) {
-    const int64_t rows = layer.growable
-        ? std::min(growable_rows, layer.declared_rows)
-        : layer.declared_rows;
-    Allocation allocation;
-    const Error error = allocate_layer(layer, rows, stream, allocation);
-    if (error != Error::Ok) {
-      roll_back();
-      return error;
+  auto allocate = [&](int width) -> Error {
+    for (const Layer& layer : layers_) {
+      const int64_t rows = layer.growable
+          ? std::min(
+                rows_at(width), layer.declared_rows / declared_columns_ * width)
+          : layer.declared_rows;
+      Allocation allocation;
+      const Error error = allocate_layer(layer, rows, stream, allocation);
+      if (error != Error::Ok) {
+        roll_back();
+        return error;
+      }
+      allocated.push_back(allocation);
     }
-    allocated.push_back(allocation);
-  }
-  const Error side_error = allocate_side_buffers(stream);
-  if (side_error != Error::Ok) {
-    roll_back();
-    return side_error;
+    return Error::Ok;
+  };
+  // The side buffers do not depend on the width, so the probes leave them be.
+  ET_CHECK_OK_OR_RETURN_ERROR(allocate_side_buffers(stream));
+  const auto width =
+      detail::allocate_widest(columns_, narrowest, allocate, roll_back);
+  if (!width.ok()) {
+    for (void* buffer : side_buffers_) {
+      release(buffer, stream);
+    }
+    side_buffers_.clear();
+    return width.error();
   }
   allocations_ = std::move(allocated);
-  rows_ = growable_rows;
+  rows_ = rows_at(width.get());
+  if (width.get() != columns_) {
+    ET_LOG(
+        Info,
+        "offgraph_kv: %d of %d requested columns fit; the failed probes' "
+        "out-of-memory errors were handled",
+        width.get(),
+        columns_);
+    initial_rows_ = initial_rows_ / columns_ * width.get();
+    max_rows_ = max_rows_ / columns_ * width.get();
+    columns_ = width.get();
+  }
   allocated_ = true;
   ET_LOG(
       Info,
-      "offgraph_kv: initialized flat_capacity=%lld allocated_bytes=%lld",
+      "offgraph_kv: initialized flat_capacity=%lld columns=%d "
+      "allocated_bytes=%lld",
       static_cast<long long>(rows_),
+      columns_,
       static_cast<long long>(allocated_bytes_));
   return Error::Ok;
 }
@@ -374,7 +444,7 @@ Error CudaKVPool::grow(
   };
   for (size_t index = 0; index < layers_.size(); ++index) {
     const Layer& layer = layers_[index];
-    const int64_t rows = std::min(new_rows, layer.declared_rows);
+    const int64_t rows = std::min(new_rows, physical_limit(layer));
     if (!layer.growable || rows <= allocations_.at(index).rows) {
       continue;
     }
@@ -415,6 +485,32 @@ Error CudaKVPool::grow(
   }
   rows_ = new_rows;
   growth_count_++;
+  invalidate_bindings();
+  ET_LOG(
+      Info,
+      "offgraph_kv: grew flat_capacity=%lld->%lld allocated_bytes=%lld "
+      "growth_count=%lld",
+      static_cast<long long>(old_rows),
+      static_cast<long long>(new_rows),
+      static_cast<long long>(allocated_bytes_),
+      static_cast<long long>(growth_count_));
+  return Error::Ok;
+}
+
+CudaGraphMetrics CudaKVPool::graph_metrics(std::string_view method) const {
+  CudaGraphMetrics result;
+  for (const auto& [handle, descriptors] : descriptors_) {
+    if (handle->method_name == method) {
+      const auto& metrics = handle->cuda_graph_state.metrics;
+      result.captures += metrics.captures;
+      result.replays += metrics.replays;
+      result.capture_failures += metrics.capture_failures;
+    }
+  }
+  return result;
+}
+
+void CudaKVPool::invalidate_bindings() {
   // Every program sharing this pool now points at freed storage: drop the
   // bindings so each rebinds before its next run, and any captured CUDA graph
   // so it is captured again against the new storage. Prefill usually grows
@@ -434,14 +530,154 @@ Error CudaKVPool::grow(
       graph.warmup_remaining = std::max(graph.warmup_remaining, 1);
     }
   }
+}
+
+Error CudaKVPool::resize_columns(
+    int columns,
+    int64_t live_rows,
+    cudaStream_t stream,
+    int min_columns) {
+  min_columns = min_columns > 0 ? min_columns : columns;
+  ET_CHECK_OR_RETURN_ERROR(
+      declared_columns_ > 1 && columns >= columns_ &&
+          columns <= declared_columns_ && min_columns >= 2 &&
+          min_columns <= columns && live_rows >= 0,
+      InvalidArgument,
+      "offgraph_kv: invalid physical columns %d (min %d) of %d, live rows %lld",
+      columns,
+      min_columns,
+      declared_columns_,
+      static_cast<long long>(live_rows));
+  for (const Layer& layer : layers_) {
+    ET_CHECK_OR_RETURN_ERROR(
+        layer.growable && layer.declared_rows % declared_columns_ == 0,
+        InvalidArgument,
+        "offgraph_kv: physical-column resizing needs growable whole-row layers");
+  }
+  if (!allocated_) {
+    initial_rows_ = initial_rows_ / columns_ * columns;
+    max_rows_ = max_rows_ / columns_ * columns;
+    columns_ = columns;
+    return Error::Ok;
+  }
+  if (columns == columns_) {
+    return Error::Ok;
+  }
+  const auto device = CUDAGuard::create(device_);
+  ET_CHECK_OK_OR_RETURN_ERROR(device.error());
+  // Fence the pool's previous work, including another thread's PTDS, without
+  // waiting for unrelated work on the device.
+  ET_CHECK_OK_OR_RETURN_ERROR(follow_previous_step(stream));
+  ET_CHECK_OR_RETURN_ERROR(
+      cudaStreamSynchronize(stream) == cudaSuccess,
+      Internal,
+      "offgraph_kv: cannot finish the previous column step");
+  stream_ = stream;
+  const int old_columns = columns_;
+  std::vector<Allocation> replacements;
+  replacements.reserve(layers_.size());
+  // Waits for the frees, so the storage pool hands that memory back before the
+  // next probe.
+  auto release_replacements = [&]() {
+    for (size_t index = 0; index < replacements.size(); ++index) {
+      discard(layers_[index], replacements[index], stream);
+    }
+    replacements.clear();
+    (void)cudaStreamSynchronize(stream);
+  };
+  auto allocate = [&](int width) -> Error {
+    for (size_t index = 0; index < layers_.size(); ++index) {
+      const int64_t logical_rows = allocations_[index].rows / old_columns;
+      Allocation replacement;
+      const Error error = allocate_layer(
+          layers_[index], logical_rows * width, stream, replacement);
+      if (error != Error::Ok) {
+        release_replacements();
+        return error;
+      }
+      replacements.push_back(replacement);
+    }
+    return Error::Ok;
+  };
+  // Only the replacement storage is probed: the copy and the commit below run
+  // once, at the widest width that fits. Growth never falls back to the
+  // current width.
+  const auto width = detail::allocate_widest(
+      columns,
+      std::max(min_columns, old_columns + 1),
+      allocate,
+      release_replacements);
+  // A failed probe has already released its replacements, and a fit found
+  // below it was released before the wider probe.
+  ET_CHECK_OK_OR_RETURN_ERROR(width.error());
+  if (width.get() != columns) {
+    ET_LOG(
+        Info,
+        "offgraph_kv: %d of %d requested columns fit; the failed probes' "
+        "out-of-memory errors were handled",
+        width.get(),
+        columns);
+  }
+  columns = width.get();
+  for (size_t index = 0; index < layers_.size(); ++index) {
+    const Allocation& current = allocations_[index];
+    const Allocation& replacement = replacements[index];
+    const size_t slot = row_bytes(layers_[index]);
+    const size_t logical_rows =
+        static_cast<size_t>(std::min(live_rows, current.rows / old_columns));
+    if (logical_rows == 0) {
+      continue;
+    }
+    for (const auto& [dst, src] :
+         {std::pair{replacement.k, current.k},
+          std::pair{replacement.v, current.v}}) {
+      const cudaError_t error = cudaMemcpy2DAsync(
+          dst,
+          slot * columns,
+          src,
+          slot * old_columns,
+          slot * (old_columns - 1),
+          logical_rows,
+          cudaMemcpyDeviceToDevice,
+          stream);
+      if (error != cudaSuccess) {
+        ET_LOG(
+            Error,
+            "offgraph_kv: column copy failed: %s",
+            cudaGetErrorString(error));
+        release_replacements();
+        return Error::Internal;
+      }
+    }
+  }
+
+  const cudaError_t synchronize_error = cudaStreamSynchronize(stream);
+  if (synchronize_error != cudaSuccess) {
+    ET_LOG(
+        Error,
+        "offgraph_kv: column copy fence failed: %s",
+        cudaGetErrorString(synchronize_error));
+    release_replacements();
+    return Error::Internal;
+  }
+  invalidate_bindings();
+  for (size_t index = 0; index < layers_.size(); ++index) {
+    discard(layers_[index], allocations_[index], stream);
+  }
+  allocations_ = std::move(replacements);
+  rows_ = rows_ / old_columns * columns;
+  initial_rows_ = initial_rows_ / old_columns * columns;
+  max_rows_ = max_rows_ / old_columns * columns;
+  columns_ = columns;
+  column_resize_count_++;
   ET_LOG(
       Info,
-      "offgraph_kv: grew flat_capacity=%lld->%lld allocated_bytes=%lld "
-      "growth_count=%lld",
-      static_cast<long long>(old_rows),
-      static_cast<long long>(new_rows),
+      "offgraph_kv: resized columns=%d->%d "
+      "allocated_bytes=%lld column_resize_count=%lld",
+      old_columns,
+      columns_,
       static_cast<long long>(allocated_bytes_),
-      static_cast<long long>(growth_count_));
+      static_cast<long long>(column_resize_count_));
   return Error::Ok;
 }
 
@@ -570,7 +806,7 @@ Error CudaKVPool::check_compiled(
       InvalidProgram,
       "offgraph_kv: %s is compiled with shape %s but the cache declares %s; "
       "the cache's capacity, max_write, window or head geometry does not "
-      "match the program",
+      "match the program, or the program needs re-export for this runtime",
       name.c_str(),
       shape_string(compiled_sizes->second).data(),
       shape_string(sizes).data());
