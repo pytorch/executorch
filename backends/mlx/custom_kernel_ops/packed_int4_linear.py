@@ -381,7 +381,7 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
             {
                 "row_scale": (row_scale, torch.float32, [padded]),
                 "a": (a, torch.int8, [padded, lit(k)]),
-                "sums": (sums, torch.float32, [padded, lit(groups)]),
+                "sums": (sums, torch.int16, [lit(groups), padded]),
             },
             [lit(256), padded],
             256,
