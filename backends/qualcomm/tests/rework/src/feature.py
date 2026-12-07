@@ -8,7 +8,7 @@ import inspect
 import json
 import os
 import tempfile
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from functools import partial, reduce
 from operator import mul
 from unittest.mock import Mock
@@ -56,7 +56,7 @@ from executorch.backends.qualcomm.tests.rework.src.fcb_utils import (
     make_fcb_weight_sharing_model,
 )
 
-from executorch.backends.qualcomm.tests.utils import validate_dlc
+from executorch.backends.qualcomm.tests.utils import capture_native_output, validate_dlc
 from executorch.backends.qualcomm.utils import qnn_manager_lifecycle
 from executorch.backends.qualcomm.utils.check_qnn_version import (
     is_qnn_sdk_version_less_than,
@@ -68,31 +68,6 @@ from executorch.backends.qualcomm.utils.utils import (
 )
 from executorch.devtools import Inspector
 from executorch.devtools.inspector._inspector_utils import TimeScale
-
-
-@contextmanager
-def capture_native_output():
-    """Capture fd 1/2 at the OS level, including writes from dlopen'd native
-    libraries that bypass Python's sys.stdout/sys.stderr (and pytest's own
-    capsys/capfd, which only sees output written after it takes over the fd).
-    """
-    import sys
-
-    sys.stdout.flush()
-    sys.stderr.flush()
-    with tempfile.TemporaryFile(mode="w+b") as tmp:
-        saved_fds = [os.dup(1), os.dup(2)]
-        try:
-            os.dup2(tmp.fileno(), 1)
-            os.dup2(tmp.fileno(), 2)
-            yield tmp
-        finally:
-            sys.stdout.flush()
-            sys.stderr.flush()
-            os.dup2(saved_fds[0], 1)
-            os.dup2(saved_fds[1], 2)
-            os.close(saved_fds[0])
-            os.close(saved_fds[1])
 
 
 def unpack_fixtures(func):

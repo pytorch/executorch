@@ -76,6 +76,10 @@ class QnnGraph {
   }
 
  protected:
+  QnnContext* GetContext() const {
+    return context_;
+  }
+
   virtual executorch::runtime::Error AfterRetrieveGraph(
       const std::string& graph_name) {
     return executorch::runtime::Error::Ok;
@@ -85,6 +89,7 @@ class QnnGraph {
     return executorch::runtime::Error::Ok;
   };
   virtual executorch::runtime::Error MakeConfig(
+      const std::string& graph_name,
       std::vector<const QnnGraph_Config_t*>& config) {
     return executorch::runtime::Error::Ok;
   };

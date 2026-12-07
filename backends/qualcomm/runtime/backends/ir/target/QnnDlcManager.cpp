@@ -32,7 +32,7 @@ Error QnnDlcManager::LoadQnnIrLibrary() {
   return Error::Ok;
 }
 
-Error QnnDlcManager::Create() {
+Error QnnDlcManager::Create(uint32_t partition_index) {
   return Error::Ok;
 }
 
@@ -42,7 +42,8 @@ Error QnnDlcManager::Configure(const std::vector<std::string>& graph_names) {
 
 Error QnnDlcManager::SetUpDlcEnvironment(
     const Qnn_Version_t& coreApiVersion,
-    const std::vector<std::string>& graph_names) {
+    const std::vector<std::string>& graph_names,
+    uint32_t partition_index) {
   return Error::Ok;
 }
 

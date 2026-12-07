@@ -6,6 +6,7 @@
 
 import logging
 import os
+import re
 from collections import defaultdict
 from typing import Dict, final, List
 
@@ -43,6 +44,23 @@ DEFAULT_GRAPH_NAME = "forward"
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
+
+_DELEGATION_TAG_RE = re.compile(r"qnn_(\d+)$")
+
+
+def _get_partition_index(edge_program: ExportedProgram) -> int:
+    """Recover this partition's ordinal from the qnn_<N> delegation_tag that
+    QnnPartitioner.tag_nodes left on its nodes (stripped only from the parent
+    graph, after all partitions have been lowered), so dump_qnn_graph_path
+    doesn't need a new parameter threaded through exir's to_backend().
+    """
+    for node in edge_program.graph_module.graph.nodes:
+        tag = node.meta.get("delegation_tag")
+        if tag:
+            match = _DELEGATION_TAG_RE.search(tag)
+            if match:
+                return int(match.group(1))
+    return 0
 
 
 def _check_io_binding(edge_program: ExportedProgram, nodes_to_wrappers) -> None:
@@ -166,7 +184,8 @@ class QnnBackend(BackendDetails):
                 {DEFAULT_GRAPH_NAME: [compile_specs]},
             )[DEFAULT_GRAPH_NAME][0]
         qnn_manager = get_current_qnn_manager(compile_specs)
-        init_result = qnn_manager.InitContext([DEFAULT_GRAPH_NAME])
+        partition_index = _get_partition_index(edge_program)
+        init_result = qnn_manager.InitContext([DEFAULT_GRAPH_NAME], partition_index)
         try:
             if init_result.value != 0:
                 raise RuntimeError(
@@ -190,17 +209,13 @@ class QnnBackend(BackendDetails):
                 # Windows branch in C++.
                 os.makedirs(obj_options.dump_qnn_graph_path, exist_ok=True)
             if obj_options.online_prepare:
-                qnn_model_binary = qnn_manager.CompileDlc(graph_names, op_wrappers)
+                qnn_model_binary = qnn_manager.CompileIrGraph(graph_names, op_wrappers)
             else:
                 qnn_model_binary = qnn_manager.Compile(graph_names, op_wrappers)
                 if obj_options.dump_qnn_graph_path:
-                    dlc_bytes = qnn_manager.CompileDlc(graph_names, op_wrappers)
-                    if not dlc_bytes:
-                        logging.warning(
-                            "CompileDlc produced no bytes; dump_qnn_graph_path "
-                            f"'{obj_options.dump_qnn_graph_path}' may be missing "
-                            "the dumped .dlc for this graph."
-                        )
+                    # Dump failures are logged natively (QNN_EXECUTORCH_LOG_WARN)
+                    # and never fail the real compile.
+                    qnn_manager.CompileIrGraph(graph_names, op_wrappers)
 
             if obj_options.saver:
                 exit(
@@ -244,19 +259,15 @@ class QnnBackend(BackendDetails):
                         f"Failed to initialize QNN context: {init_result.value}"
                     )
                 if option.online_prepare:
-                    qnn_model_binary = qnn_manager.CompileDlc(
+                    qnn_model_binary = qnn_manager.CompileIrGraph(
                         graph_names, op_wrapper_list
                     )
                 else:
                     qnn_model_binary = qnn_manager.Compile(graph_names, op_wrapper_list)
                     if option.dump_qnn_graph_path:
-                        dlc_bytes = qnn_manager.CompileDlc(graph_names, op_wrapper_list)
-                        if not dlc_bytes:
-                            logging.warning(
-                                "CompileDlc produced no bytes; dump_qnn_graph_path "
-                                f"'{option.dump_qnn_graph_path}' may be missing "
-                                "the dumped .dlc for this graph."
-                            )
+                        # Dump failures are logged natively and never fail the
+                        # real compile.
+                        qnn_manager.CompileIrGraph(graph_names, op_wrapper_list)
             finally:
                 qnn_manager.DestroyContext()
             return qnn_model_binary
@@ -281,16 +292,10 @@ class QnnBackend(BackendDetails):
                         if i == 0 and option.dump_qnn_graph_path:
                             # The graph is backend-agnostic across FCB
                             # targets, so one supplementary DLC compile from
-                            # the first target covers them all.
-                            dlc_bytes = qnn_manager.CompileDlc(
-                                graph_names, op_wrapper_list
-                            )
-                            if not dlc_bytes:
-                                logging.warning(
-                                    "CompileDlc produced no bytes; "
-                                    f"dump_qnn_graph_path '{option.dump_qnn_graph_path}' "
-                                    "may be missing the dumped .dlc for this graph."
-                                )
+                            # the first target covers them all. Dump failures
+                            # are logged natively and never fail the real
+                            # compile.
+                            qnn_manager.CompileIrGraph(graph_names, op_wrapper_list)
                     finally:
                         qnn_manager.DestroyContext()
                 dlc_binary = bytes(qnn_managers[0].GetDlcBinary(dlc_handle))

@@ -305,7 +305,7 @@ class PyQnnManager {
     return py::bytes(
         reinterpret_cast<const char*>(binary_info.buffer), binary_info.nbytes);
   }
-  py::bytes CompileDlc(
+  py::bytes CompileIrGraph(
       const std::vector<std::string>& graph_names,
       std::vector<std::vector<std::shared_ptr<OpWrapper>>>& op_wrappers) {
     QnnExecuTorchContextBinary binary_info;

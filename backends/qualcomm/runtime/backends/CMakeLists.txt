@@ -109,6 +109,7 @@ target_sources(
   PUBLIC ${CMAKE_CURRENT_LIST_DIR}/QnnGraphCommon.h
          ${CMAKE_CURRENT_LIST_DIR}/gpu/GpuGraph.h
          ${CMAKE_CURRENT_LIST_DIR}/htp/HtpGraph.h
+         ${CMAKE_CURRENT_LIST_DIR}/ir/IrGraph.h
          ${CMAKE_CURRENT_LIST_DIR}/lpai/LpaiGraph.h
   PRIVATE ${CMAKE_CURRENT_LIST_DIR}/QnnGraphCommon.cpp
           ${CMAKE_CURRENT_LIST_DIR}/gpu/GpuGraph.cpp
@@ -118,6 +119,7 @@ target_sources(
           ${CMAKE_CURRENT_LIST_DIR}/htp/HtpGraphCustomConfig.h
           ${CMAKE_CURRENT_LIST_DIR}/htp/HtpGraphCustomConfig.cpp
           ${HOST_ARCHITECTURE_HTP}/HtpGraphCustomConfig.cpp
+          ${HOST_ARCHITECTURE_IR}/IrGraph.cpp
           ${CMAKE_CURRENT_LIST_DIR}/lpai/LpaiGraph.cpp
 )
 

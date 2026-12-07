@@ -145,9 +145,6 @@ class QnnManager {
 
  private:
   QnnExecuTorchContextBinary qnn_context_blob_;
-  // Set by InitContext; used by CompileIrGraph to name the dump_qnn_graph_path
-  // file it moves each finalized Ir graph's DLC to.
-  uint32_t partition_index_ = 0;
   std::unique_ptr<BackendConfigParameters> backend_params_ptr_;
   std::shared_ptr<QnnBackendBundle>
       backend_bundle_ptr_; // New member to hold shared resources

@@ -257,7 +257,7 @@ PYBIND11_MODULE(PyQnnManagerAdaptor, m) {
               const std::vector<std::string>&,
               std::vector<std::vector<std::shared_ptr<OpWrapper>>>&>(
               &PyQnnManager::Compile))
-      .def("CompileDlc", &PyQnnManager::CompileDlc)
+      .def("CompileIrGraph", &PyQnnManager::CompileIrGraph)
       .def("CreateDlc", &PyQnnManager::CreateDlc)
       .def("CompileToDlc", &PyQnnManager::CompileToDlc)
       .def("GetDlcBinary", &PyQnnManager::GetDlcBinary)
