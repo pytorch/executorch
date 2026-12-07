@@ -91,6 +91,7 @@ def define_arm_tests():
 
     # Misc tests
     test_files += [
+        "misc/test_arm_runner_server.py",
         "misc/test_version_xfail.py",
         "misc/test_compile_spec.py",
         "misc/test_conv1d_activation_partitioning.py",
@@ -107,6 +108,7 @@ def define_arm_tests():
         "misc/test_tosa_mx_tensor.py",
         "misc/test_tosa_operator_support.py",
         "misc/tosa_dialect/test_tosa_dialect_cast_to_block_scaled.py",
+        "misc/tosa_dialect/test_tosa_dialect_constants.py",
         "misc/tosa_dialect/test_tosa_dialect_conversion_ops.py",
         "misc/tosa_dialect/test_tosa_dialect_mxfp_conv2d.py",
         "misc/tosa_dialect/test_tosa_dialect_mxfp_linear.py",
@@ -247,6 +249,34 @@ def define_arm_tests():
             "//executorch/runtime/platform:platform",
         ],
     )
+
+    if not runtime.is_oss and _ENABLE_VGF:
+        runtime.cxx_test(
+            name = "vgf_validation_test",
+            srcs = ["vgf_validation_test.cpp"],
+            deps = [
+                "//executorch/backends/arm/runtime:vgf_backend",
+                "//executorch/runtime/platform:platform",
+                "fbsource//third-party/pypi/ai-ml-sdk-vgf-library/0.11.0:vgf",
+            ],
+        )
+
+    if not runtime.is_oss and _ENABLE_VGF:
+        runtime.cxx_test(
+            name = "vgf_process_validation_test",
+            srcs = ["vgf_process_validation_test.cpp"],
+            compiler_flags = [
+                "-DUSE_VULKAN_WRAPPER",
+                "-DUSE_VULKAN_VOLK",
+            ],
+            deps = [
+                "//executorch/backends/arm/runtime:vgf_backend",
+                "//executorch/runtime/platform:platform",
+                "fbsource//third-party/pypi/ai-ml-sdk-vgf-library/0.11.0:vgf",
+                "fbsource//third-party/vulkan-headers-1.4.343/v1.4.343/src:volk_arm",
+                "fbsource//third-party/vulkan-headers-1.4.343/v1.4.343/src:vulkan-headers",
+            ],
+        )
 
     if not runtime.is_oss and _ENABLE_VGF:
         runtime.cxx_test(

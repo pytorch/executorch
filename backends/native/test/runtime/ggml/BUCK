@@ -7,10 +7,26 @@ load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 
 oncall("executorch")
 
+[
+    fbcode_target(
+        _kind = runtime.cxx_test,
+        name = "ggml_ge_sample_test_cache" + str(cache),
+        args = [
+            "--packages=$(location //executorch/backends/native/test/samples:op_samples)/ge_float.ptn",
+            "--device=cpu",
+            "--max_cached_graphs=" + str(cache),
+        ],
+        test_main = "//executorch/backends/native/test/samples:sample_test_main",
+        deps = [":ggml_engine_host"],
+        **TORCH_COMPAT
+    )
+    for cache in (0, 2)
+]
+
 fbcode_target(
     _kind = runtime.cxx_test,
     name = "ggml_engine_test",
-    srcs = ["test_ggml_engine.cpp"],
+    srcs = ["test_ggml_engine.cpp", "test_ggml_precision.cpp"],
     deps = [
         "//executorch/backends/native/runtime:native_graph_schema",
         "//executorch/backends/native/runtime:runtime",
@@ -20,6 +36,7 @@ fbcode_target(
         "//executorch/backends/native/runtime/engine:engine",
         "//executorch/backends/native/runtime/engine:ggml_engine_cpu",
         "//executorch/extension/llm/cache:kv_cache",
+        "//executorch/runtime/platform:platform",
         "fbsource//third-party/llama.cpp:ggml_cpu",
     ],
     **CPU_COMPAT
@@ -83,39 +100,6 @@ _GPU_TF32_INPUTS = [
     "moe_float.quantized_qwen35_block_f32",
     "moe_int4wo_g128.quantized_qwen35_block_f32",
     "moe_int4wo_g32.quantized_qwen35_block_f32",
-]
-
-# Samples of ops the engine does not lower yet, refused on every backend.
-# test/CMakeLists.txt keeps the same list.
-# ggml engine: no lowering for aten.ge.
-_ENGINE_GAPS = [
-    "ge_float.arange_positions_bf16",
-    "ge_float.arange_positions_f16",
-    "ge_float.arange_positions_f32",
-    "ge_float.dynamic_tokens_bf16",
-    "ge_float.dynamic_tokens_f16",
-    "ge_float.dynamic_tokens_f32",
-    "ge_float.far_positions_bf16",
-    "ge_float.far_positions_f16",
-    "ge_float.far_positions_f32",
-    "ge_float.floats_bf16",
-    "ge_float.floats_f16",
-    "ge_float.floats_f32",
-    "ge_float.inf_scalar_bf16",
-    "ge_float.inf_scalar_f16",
-    "ge_float.inf_scalar_f32",
-    "ge_float.nan_scalar_bf16",
-    "ge_float.nan_scalar_f16",
-    "ge_float.nan_scalar_f32",
-    "ge_float.offset_arange_bf16",
-    "ge_float.offset_arange_f16",
-    "ge_float.offset_arange_f32",
-    "ge_float.special_pairs_bf16",
-    "ge_float.special_pairs_f16",
-    "ge_float.special_pairs_f32",
-    "ge_float.window_bound_bf16",
-    "ge_float.window_bound_f16",
-    "ge_float.window_bound_f32",
 ]
 
 # The ggml engine does not run Gated DeltaNet on transformers' ATen rule
@@ -339,6 +323,7 @@ _F16_ATTENTION_KV_ON_GPUS = [
             "//executorch/backends/native/runtime/engine:engine",
             "//executorch/backends/native/runtime/engine:" + v["engine"],
             "//executorch/extension/llm/cache:kv_cache",
+            "//executorch/runtime/platform:platform",
             "fbsource//third-party/llama.cpp:ggml_" + v["suffix"].lstrip("_"),
         ] + v.get("deps", []),
         external_deps = v.get("external_deps", []),
@@ -361,7 +346,7 @@ _F16_ATTENTION_KV_ON_GPUS = [
             "--packages=$(location //executorch/backends/native/test/samples:op_samples)",
             "--device=" + v["device"],
             "--gtest_filter=" + positive + "-" + ":".join(
-                excluded + _ENGINE_GAPS + _ATEN_GDN_RULE +
+                excluded + _ATEN_GDN_RULE +
                 # _fa_off takes its own GPU exclusions, validated without flash
                 # attention.
                 (v.get("fa_off_excluded", []) if name == "_fa_off" else v.get("excluded", [])) +
@@ -411,6 +396,7 @@ _F16_ATTENTION_KV_ON_GPUS = [
             "//caffe2:torch",
             "//executorch/backends/native:lib",
             "//executorch/backends/native/examples/hf_llm:export_hf_llm_lib",
+            "//executorch/backends/native/test/samples:record",
             "//executorch/exir/native:native",
             "//executorch/extension/llm/export:gguf",
             "//pytorch/ao:torchao",

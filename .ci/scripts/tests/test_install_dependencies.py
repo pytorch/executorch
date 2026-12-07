@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -167,7 +168,7 @@ class TestInstallDependencies(unittest.TestCase):
                         ),
                     )
 
-    def test_cpu_source_build_keeps_nightly_torchao(self):
+    def test_cpu_source_build_uses_release_index_without_torchao_wheel(self):
         for flag in (
             "EXECUTORCH_BUILD_KERNELS_TORCHAO",
             "TORCHAO_BUILD_EXPERIMENTAL_MPS",
@@ -177,12 +178,12 @@ class TestInstallDependencies(unittest.TestCase):
                     None,
                     env={"EXECUTORCH_USE_RELEASE_CPU_DEPS": "1", flag: "1"},
                 )
-                self.assertIn(
-                    f"torchao=={self.installer.TORCHAO_NIGHTLY_VERSION}", core
-                )
-                self.assertIn("https://download.pytorch.org/whl/nightly/cpu", core)
+                self.assertFalse(any(arg.startswith("torchao==") for arg in core))
                 for command in (core, domains):
-                    self.assertIn("https://download.pytorch.org/whl/test/cpu", command)
+                    self.assertIn("https://download.pytorch.org/whl/cpu", command)
+                    self.assertFalse(
+                        any("/nightly/" in arg or "/test/" in arg for arg in command)
+                    )
                 self.assertIn("third-party/ao", local)
 
     def test_windows_uses_cpu_wheels(self):
@@ -385,18 +386,13 @@ class TestInstallDependencies(unittest.TestCase):
                 self.assertIn("third-party/ao", commands[1])
                 self.assertIn(".", commands[2])
                 self.assertIn(f"torch=={self.installer.TORCH_VERSION}", commands[0])
-                self.assertIn(
-                    f"torchao=={self.installer.TORCHAO_NIGHTLY_VERSION}", commands[0]
-                )
-                # Nothing after the third-party/ao build may pin torchao, or pip would
-                # replace the source build.
                 self.assertFalse(
                     any(
                         arg.startswith("torchao==")
-                        for command in commands[2:]
+                        for command in commands
                         for arg in command
                     ),
-                    commands[2:],
+                    commands,
                 )
                 source_version = self.installer.TORCHAO_NIGHTLY_VERSION.partition(
                     ".dev"

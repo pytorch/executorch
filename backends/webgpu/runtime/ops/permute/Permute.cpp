@@ -99,14 +99,9 @@ void permute_impl(WebGPUGraph& graph, const std::vector<int>& args) {
   wg_size_constant.key = {"wg_size", WGPU_STRLEN};
   wg_size_constant.value = static_cast<double>(wg_size);
 
-  WGPUBuffer out_meta_buf =
-      utils::make_uniform(device, &out_meta, sizeof(TensorMeta));
-  WGPUBuffer in_meta_buf =
-      utils::make_uniform(device, &in_meta, sizeof(TensorMeta));
-  WGPUBuffer params_buf =
-      utils::make_uniform(device, &params, sizeof(PermuteParams));
-  graph.add_uniform_buffer_bytes(
-      2 * sizeof(TensorMeta) + sizeof(PermuteParams));
+  WGPUBuffer out_meta_buf = graph.create_params_buffer(out_meta);
+  WGPUBuffer in_meta_buf = graph.create_params_buffer(in_meta);
+  WGPUBuffer params_buf = graph.create_params_buffer(params);
 
   // Bind group: in, out (rw), out_meta, in_meta, params (3 uniforms).
   utils::ComputePipelineBundle bundle = utils::make_compute_pipeline(
@@ -128,17 +123,38 @@ void permute_impl(WebGPUGraph& graph, const std::vector<int>& args) {
       &wg_size_constant,
       1);
 
-  graph.add_dispatch(
+  const size_t dispatch_idx = graph.add_dispatch(
       {bundle.pipeline,
        bundle.bind_group,
        workgroup_count.x,
        "permute",
        workgroup_count.y});
 
-  // Drop our refs; the bind group keeps the uniforms alive until release.
-  wgpuBufferRelease(out_meta_buf);
-  wgpuBufferRelease(in_meta_buf);
-  wgpuBufferRelease(params_buf);
+  // Dynamic shapes: out dim d is the live input dim perm[d]; both metadata
+  // blocks and the dispatch follow it.
+  std::vector<uint32_t> perm_v(perm, perm + ndim);
+  graph.add_tensor_resize_hook(
+      in_id,
+      [in_id, out_id, perm_v, wg_size, dispatch_idx, out_meta_buf, in_meta_buf](
+          WebGPUGraph& g) {
+        WebGPUTensor in_live;
+        in_live.dims = g.cur_dims(in_id);
+        WebGPUTensor out_live;
+        for (uint32_t p : perm_v) {
+          out_live.dims.push_back(in_live.dims[p]);
+        }
+        g.set_cur_dims(out_id, out_live.dims);
+        TensorMeta om;
+        TensorMeta im;
+        fill_tensor_meta(out_live, &om);
+        fill_tensor_meta(in_live, &im);
+        g.write_params(out_meta_buf, 0, &om, sizeof(om));
+        g.write_params(in_meta_buf, 0, &im, sizeof(im));
+        const utils::WgCount wgc = utils::compute_2d_workgroup_count(
+            g.device(), om.numel, wg_size, "permute(resize)");
+        g.dispatch_at(dispatch_idx).workgroup_count_x = wgc.x;
+        g.dispatch_at(dispatch_idx).workgroup_count_y = wgc.y;
+      });
 }
 
 } // namespace

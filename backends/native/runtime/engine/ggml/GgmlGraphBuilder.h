@@ -41,6 +41,13 @@ find_arg(const Node& node, std::string_view name, size_t positional);
 const NamedArgument&
 require_arg(const Node& node, std::string_view name, size_t positional);
 
+struct FillParameter {
+  std::string_view name;
+  size_t position;
+};
+
+std::optional<FillParameter> fill_parameter(std::string_view op);
+
 std::vector<ValueId> output_ids(const Node& node);
 
 int64_t normalize_dim(int64_t dim, size_t rank);
@@ -103,6 +110,10 @@ struct OffGraphCacheBinding {
     int window = 0;
     // A ring layer attends all its rows; any other, the first `keys`.
     bool ring = false;
+    // Block type rows are quantized and dequantized through before they are
+    // written to floating storage (emulated quantized storage);
+    // GGML_TYPE_COUNT for none.
+    ggml_type emulate = GGML_TYPE_COUNT;
   };
   std::vector<Layer> layers;
   // Rows a non-ring layer's attention reads, a prefix of its storage.
@@ -320,6 +331,7 @@ class GraphBuilder {
   void lower_rms_norm(const Node& node);
   void lower_layer_norm(const Node& node);
   void lower_gelu(const Node& node);
+  void lower_glu(const Node& node);
   void lower_constant_pad(const Node& node);
   void lower_reshape(const Node& node);
   void lower_permute(const Node& node);
@@ -397,12 +409,15 @@ class GraphBuilder {
   ggml_tensor* nan_where_rows_hold_nan(ggml_tensor* rows, ggml_tensor* values);
   void lower_split(const Node& node, const std::string& key);
   void lower_topk(const Node& node);
+  void lower_argmax(const Node& node);
+  ggml_tensor* gpu_argmax(ggml_tensor* rows);
   ggml_tensor* softmax_rows(ValueId id) const;
   void set_as_output_type(ValueId id, TensorRef result);
   void lower_where(const Node& node);
   ggml_tensor* broadcast_f32(
       const TensorRef& ref,
       const std::vector<int64_t>& sizes);
+  void lower_full(const Node& node, const std::vector<int64_t>& sizes);
   ggml_tensor* last_dim_gather(ggml_tensor* table, ggml_tensor* indices);
   void lower_slice(const Node& node, bool copy);
   void lower_select(const Node& node, bool copy);
@@ -424,7 +439,7 @@ class GraphBuilder {
       ggml_tensor* mask,
       float scale);
   void lower_custom_sdpa(const Node& node);
-  enum class Comparison { Le, Lt, Ne };
+  enum class Comparison { Le, Lt, Ge, Ne };
   void lower_compare(const Node& node, Comparison comparison);
   void lower_arange(const Node& node);
   DynamicQuant dynamic_quant_arg(
