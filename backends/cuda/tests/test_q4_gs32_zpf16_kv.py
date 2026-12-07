@@ -327,6 +327,24 @@ class StoreTest(unittest.TestCase):
         self.assertTrue(torch.equal(k_rows.transpose(1, 2), k_ref))
         self.assertTrue(torch.equal(v_rows.transpose(1, 2), v_ref))
 
+    def test_store_reads_sources_past_32_bit_offsets(self) -> None:
+        # Token 2 of a K/V view whose tokens are 2^30 elements apart starts
+        # 2^31 elements into its buffer, past what 32-bit offsets reach.
+        stride = 1 << 30
+        buffer = 2 * stride + 64
+        if torch.cuda.mem_get_info()[0] < 2 * buffer + (1 << 30):
+            raise unittest.SkipTest("needs 5 GiB of free device memory")
+        x = torch.empty(buffer, device="cuda", dtype=torch.bfloat16)
+        x = x.as_strided((1, 1, 3, 64), (0, 0, stride, 1))
+        values = torch.randn(1, 1, 3, 64, dtype=torch.bfloat16)
+        x.copy_(values)
+        k_rows = torch.zeros(1, 3, 1, 40, device="cuda", dtype=torch.uint8)
+        v_rows = torch.zeros_like(k_rows)
+        self._store_in_order(x, x, k_rows, v_rows)
+        expected = q4_gs32_zpf16_kv_quantize_reference(values[0, 0]).cuda()
+        self.assertTrue(torch.equal(k_rows[0, :, 0], expected))
+        self.assertTrue(torch.equal(v_rows[0, :, 0], expected))
+
     def test_store_rows_follow_the_slot_rule(self) -> None:
         # Row (position % rows) * columns + seq_cols, wrapping negative
         # positions as torch.remainder does; rows outside the storage dropped.
@@ -409,6 +427,23 @@ class StoreTest(unittest.TestCase):
         q4_gs32_zpf16_kv_store(k, v, position, storage, storage.clone(), scratch, 8, 2)
         self.assertTrue(storage[0, 1].any())
         self.assertFalse(storage[0, 0].any() or storage[0, 2:].any())
+
+    def test_store_rejects_columns_outside_the_layout(self) -> None:
+        # Row 3's column 2 of two would be row 4's column 0, and its column -1
+        # row 2's column 1: another token's slot inside the storage.
+        k, v, _, _ = self._kv(64)
+        k, v = k[:, :, :1], v[:, :, :1]
+        storage = torch.zeros(1, 30, 2, 40, device="cuda", dtype=torch.uint8)
+        position = torch.tensor([3], device="cuda")
+        for col, columns in ((2, 2), (-1, 2), (0, 0)):
+            cols = torch.tensor([col], device="cuda")
+            with self.subTest(col=col, columns=columns), self.assertRaisesRegex(
+                ValueError, r"seq_cols in \[0, columns\)"
+            ):
+                q4_gs32_zpf16_kv_store(
+                    k, v, position, storage, storage.clone(), cols, 8, columns
+                )
+        self.assertFalse(storage.any())
 
 
 EPS = 1e-5

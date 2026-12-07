@@ -14,6 +14,7 @@ import executorch.backends.cuda.triton.kernels.sdpa_varlen as sdpa_varlen_module
 
 import torch
 import torch.nn.functional as F
+from executorch.backends.cuda.autotune import launch_params
 from executorch.backends.cuda.autotune.launch_params import (
     autotune_launch_params,
     clear_launch_param_cache,
@@ -1401,6 +1402,78 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
         with _pinned_tiles((tiles[scratch.choice], decode)):
             want = sdpa_varlen(q, *held, *step)
         self.assertTrue(torch.equal(got, want))
+
+    def test_timing_reads_only_the_rows_it_holds(self):
+        # A step of more tokens than its storage has rows (several sequences'
+        # prompts or decodes) is timed on one segment ending past those rows,
+        # over storage of just those rows. Here that storage is a view into a
+        # larger buffer of NaN rows: a read past it would carry NaN into the
+        # output.
+        torch.manual_seed(38)
+        hq, hkv, d = 8, 2, 128
+        mask = (True, False, False, 0, 0)
+        for launch, t, rows in (
+            (sdpa_varlen_module._launch_generic, 4096, 1024),
+            (sdpa_varlen_module._launch_decode, _DECODE_MAX_QUERY, 16),
+        ):
+            for fmt in (KV_FORMAT_BF16, KV_FORMAT_Q4_GS32_ZPF16):
+                if launch is sdpa_varlen_module._launch_generic:
+                    scratch = 2 if fmt == KV_FORMAT_Q4_GS32_ZPF16 else 0
+                    mode = (scratch, 0, sdpa_varlen_module._generic_tiles(fmt, d))
+                else:
+                    mode = (False, sdpa_varlen_module._decode_tiles(fmt, d))
+                values = [
+                    torch.randn(rows, 4, hkv, d, device="cuda", dtype=torch.bfloat16)
+                    for _ in range(2)
+                ]
+                if fmt == KV_FORMAT_Q4_GS32_ZPF16:
+                    storage = [q4_gs32_zpf16_kv_quantize_reference(x) for x in values]
+                    values = [q4_gs32_zpf16_kv_dequantize_reference(x) for x in storage]
+                else:
+                    storage = values
+                q = torch.randn(1, hq, t, d, device="cuda", dtype=torch.bfloat16)
+                info = torch.zeros(4, 4, device="cuda", dtype=torch.int32)
+                args, _ = launch_params._timing_arguments(
+                    launch,
+                    (q, *storage, q.clone(), info, d**-0.5, rows, *mask, fmt, *mode),
+                    {},
+                    sdpa_varlen_module._timing_step,
+                )
+                q, key, _, out, info, scale, available = args[:7]
+                self.assertEqual(
+                    (key.shape[0], available, info[0, 3].item()), (rows,) * 2 + (t,)
+                )
+                sentinel = 255 if fmt == KV_FORMAT_Q4_GS32_ZPF16 else float("nan")
+                padded = []
+                for x in storage:
+                    buffer = torch.full(
+                        (2 * rows, *x.shape[1:]), sentinel, device="cuda", dtype=x.dtype
+                    )
+                    buffer[:rows] = x
+                    padded.append(buffer[:rows])
+                # The reference indexes every position up to the segment's end.
+                tail = (t - rows, 4, hkv, d)
+                want = _reference(
+                    q,
+                    *(torch.cat([x, x.new_zeros(tail)]) for x in values),
+                    info[:1].tolist(),
+                    scale,
+                    True,
+                    0,
+                    0,
+                    rows_available=rows,
+                )
+                for choice in range(len(mode[-1])):
+                    got = []
+                    for kv in (storage, padded):
+                        out.zero_()
+                        launch.__wrapped__(*args[:1], *kv, *args[3:], choice=choice)
+                        got.append(out.clone())
+                    self.assertTrue(torch.isfinite(got[1]).all(), (launch, fmt, choice))
+                    self.assertTrue(torch.equal(got[1], got[0]), (launch, fmt, choice))
+                    torch.testing.assert_close(
+                        got[1].float(), want, atol=2e-2, rtol=2e-2
+                    )
 
     def test_compile_times_the_decode_tiles(self):
         # A step of decode rows times the decode kernel's candidate tiles the
