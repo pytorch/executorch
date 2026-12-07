@@ -16,7 +16,11 @@
 
 #include <executorch/backends/webgpu/runtime/WebGPUCompat.h>
 #include <executorch/backends/webgpu/runtime/WebGPUDevice.h>
+#ifdef WGPU_BACKEND_ENABLE_PROFILING
+#include <executorch/backends/webgpu/runtime/WebGPUQueryPool.h>
+#endif // WGPU_BACKEND_ENABLE_PROFILING
 #include <executorch/backends/webgpu/runtime/WebGPUUtils.h>
+#include <executorch/backends/webgpu/runtime/passes/OpFusion.h>
 #include <executorch/backends/webgpu/runtime/passes/QkvBk64.h>
 
 #include <algorithm>
@@ -1225,6 +1229,7 @@ void WebGPUGraph::build(
       qkv_member_ops);
 
   // Phase 3: Build operator dispatch chain
+  passes::OpFusionState fusion_state;
   if (chain) {
     for (unsigned i = 0; i < chain->size(); i++) {
       const auto* op_call = chain->Get(i);
@@ -1239,6 +1244,15 @@ void WebGPUGraph::build(
       if (fb_args) {
         for (unsigned j = 0; j < fb_args->size(); j++) {
           args.push_back(static_cast<int>(fb_args->Get(j)));
+        }
+      }
+
+      if (qkv_first_ops.count(i) == 0 && qkv_member_ops.count(i) == 0 &&
+          qkv_last_ops.count(i) == 0) {
+        if (const unsigned fused =
+                passes::fuse_op_sequence(*this, graph, i, fusion_state)) {
+          i += fused - 1;
+          continue;
         }
       }
 
@@ -1776,6 +1790,39 @@ constexpr uint32_t kRouteQwen3Q32K16 = 1u << 14;
 bool should_timestamp_query() {
   return std::getenv("WEBGPU_TIMESTAMP_QUERY") != nullptr;
 }
+// Bench: one timestamp pair around the first compute pass (no per-dispatch
+// passes), so the single-pass GPU time is measured as it runs unprofiled.
+bool should_timestamp_pass() {
+  return std::getenv("WEBGPU_TIMESTAMP_PASS") != nullptr;
+}
+// Bench: skip dispatches whose kernel name contains one of the comma-separated
+// substrings in WEBGPU_SKIP_KERNELS (outputs become wrong; for cost ablation).
+bool should_skip_kernel(const std::string& name) {
+  static const std::vector<std::string> patterns = [] {
+    std::vector<std::string> out;
+    const char* v = std::getenv("WEBGPU_SKIP_KERNELS");
+    std::string s = v != nullptr ? v : "";
+    size_t start = 0;
+    while (start < s.size()) {
+      size_t end = s.find(',', start);
+      if (end == std::string::npos) {
+        end = s.size();
+      }
+      if (end > start) {
+        out.push_back(s.substr(start, end - start));
+      }
+      start = end + 1;
+    }
+    return out;
+  }();
+  for (const auto& p : patterns) {
+    // "-" matches dispatches recorded without a kernel name.
+    if (p == "-" ? name.empty() : name.find(p) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
 #endif // WGPU_BACKEND_ENABLE_PROFILING
 } // namespace
 
@@ -1839,7 +1886,7 @@ WebGPUExecutionPlan WebGPUGraph::make_execution_plan(
     if (zero_x != zero_y) {
       throw std::runtime_error("WebGPU: dispatch has a half-zero grid");
     }
-    enabled_dispatches[i] = !zero_x;
+    enabled_dispatches[i] = !zero_x && !dispatches_[i].suppressed;
   }
   return plan_webgpu_execution(
       n,
@@ -1883,17 +1930,28 @@ size_t WebGPUGraph::execute(const WebGPUExecutionPlan& plan) {
     }
     // Bench: timestamp-query pool, null unless env-gated + feature present.
     WebGPUQueryPool* qp = nullptr;
-    if (should_timestamp_query() && active_compute_count > 0) {
-      if (auto* ctx = get_default_webgpu_context()) {
-        if (ctx->timestamp_supported) {
-          if (!ctx->querypool ||
-              ctx->querypool->capacity() < active_compute_count) {
-            ctx->querypool = std::make_unique<WebGPUQueryPool>();
-            ctx->querypool->initialize(
-                device_, static_cast<uint32_t>(active_compute_count));
-          }
-          qp = ctx->querypool.get();
-          qp->reset(static_cast<uint32_t>(active_compute_count));
+    const bool ts_pass = should_timestamp_pass() && !should_timestamp_query();
+    if (ts_pass) {
+      active_compute_count = active_compute_count > 0 ? 1 : 0;
+    }
+    if ((should_timestamp_query() || ts_pass) && active_compute_count > 0) {
+      auto* ctx = get_default_webgpu_context();
+      if (ctx != nullptr && ctx->timestamp_supported) {
+        if (!ctx->querypool ||
+            ctx->querypool->capacity() < active_compute_count) {
+          ctx->querypool = std::make_shared<WebGPUQueryPool>();
+          ctx->querypool->initialize(
+              device_, static_cast<uint32_t>(active_compute_count));
+        }
+        qp = ctx->querypool.get();
+        qp->reset(static_cast<uint32_t>(active_compute_count));
+      } else {
+        static bool reported = false;
+        if (!reported) {
+          reported = true;
+          fprintf(
+              stderr,
+              "WebGPU timestamps requested but timestamp-query is unavailable\n");
         }
       }
     }
@@ -1921,7 +1979,8 @@ size_t WebGPUGraph::execute(const WebGPUExecutionPlan& plan) {
     bool pass_per_dispatch = pass_per_dispatch_;
 #ifdef WGPU_BACKEND_ENABLE_PROFILING
     uint32_t query_index = 0;
-    pass_per_dispatch = pass_per_dispatch || qp != nullptr;
+    pass_per_dispatch = pass_per_dispatch || (qp != nullptr && !ts_pass);
+    bool ts_started = false;
 #endif
     WGPUComputePassEncoder open_pass = nullptr;
     auto end_open_pass = [&]() {
@@ -1948,13 +2007,17 @@ size_t WebGPUGraph::execute(const WebGPUExecutionPlan& plan) {
         }
 #ifdef WGPU_BACKEND_ENABLE_PROFILING
         record_active_route(dispatch.kernel_name);
+        if (should_skip_kernel(dispatch.kernel_name)) {
+          continue;
+        }
 #endif // WGPU_BACKEND_ENABLE_PROFILING
         if (open_pass == nullptr) {
           WGPUComputePassDescriptor pass_desc = {};
 #ifdef WGPU_BACKEND_ENABLE_PROFILING
           // tw must outlive BeginComputePass (the descriptor points at it).
           WGPUPassTimestampWrites tw = {};
-          if (qp) {
+          if (qp && (!ts_pass || !ts_started)) {
+            ts_started = true;
             tw = qp->writes_for(query_index);
             pass_desc.timestampWrites = &tw;
           }
@@ -1974,7 +2037,7 @@ size_t WebGPUGraph::execute(const WebGPUExecutionPlan& plan) {
           end_open_pass();
         }
 #ifdef WGPU_BACKEND_ENABLE_PROFILING
-        if (qp) {
+        if (qp && !ts_pass) {
           qp->record(
               query_index,
               dispatch.kernel_name,
@@ -1986,6 +2049,12 @@ size_t WebGPUGraph::execute(const WebGPUExecutionPlan& plan) {
       }
     }
     end_open_pass();
+#ifdef WGPU_BACKEND_ENABLE_PROFILING
+    if (qp && ts_pass && query_index == 0) {
+      qp->record(0, "whole_pass", {1, 1, 1}, {1, 1, 1});
+      query_index = 1;
+    }
+#endif // WGPU_BACKEND_ENABLE_PROFILING
 
     if (token_ring_slot_ >= 0) {
       wgpuCommandEncoderCopyBufferToBuffer(
