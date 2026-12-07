@@ -21,7 +21,7 @@ cd "${et_root}"
 # like the emulator tests in test_espressif.sh.
 source .ci/scripts/pytest-parallelism.sh
 
-EXECUTORCH_REQUIRE_ESP_NN_SCRATCH=1 OMP_NUM_THREADS=1 python -m pytest \
+OMP_NUM_THREADS=1 python -m pytest \
     -n auto -q --durations=10 backends/espressif/test -k 'not implementation'
 
 for variant in plain sanitized; do

@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
+#include <optional>
+#include <stdexcept>
 #include <string>
 
 #include <esp_nn.h>
@@ -19,6 +21,29 @@
 #include <pybind11/stl.h>
 
 namespace {
+
+class ScratchShapeUnsupported : public std::invalid_argument {
+ public:
+  using std::invalid_argument::invalid_argument;
+};
+
+struct ScratchQuery {};
+
+template <typename... Args>
+auto checked_query(int32_t (*query)(Args...)) {
+  return [query](Args... args) -> std::optional<int32_t> {
+    int32_t size;
+    try {
+      size = query(args...);
+    } catch (const ScratchShapeUnsupported&) {
+      return std::nullopt;
+    }
+    if (size < 0) {
+      throw std::runtime_error("ESP-NN returned a negative scratch size");
+    }
+    return size;
+  };
+}
 
 template <std::size_t N>
 void check_bounds(
@@ -29,7 +54,7 @@ void check_bounds(
   if (std::any_of(values.begin(), values.end(), [=](int32_t value) {
         return value < minimum || value > maximum;
       })) {
-    throw pybind11::value_error(
+    throw ScratchShapeUnsupported(
         std::string(name) + " must be in [" + std::to_string(minimum) + ", " +
         std::to_string(maximum) + "]");
   }
@@ -39,7 +64,7 @@ int64_t checked_product(std::initializer_list<int64_t> factors) {
   int64_t product = 1;
   for (const auto factor : factors) {
     if (factor > std::numeric_limits<int32_t>::max() / product) {
-      throw pybind11::value_error(
+      throw ScratchShapeUnsupported(
           "scratch query intermediates exceed the int32 range");
     }
     product *= factor;
@@ -79,7 +104,7 @@ void check_conv_arithmetic(
       40 * window_bound + 16 * std::max(aligned_channels, output_channels) +
       16 * 1024 + 256;
   if (bound > std::numeric_limits<int32_t>::max()) {
-    throw pybind11::value_error(
+    throw ScratchShapeUnsupported(
         "scratch query intermediates exceed the int32 range");
   }
 }
@@ -174,6 +199,10 @@ int fc_batch_scratch_size(int32_t batches, int32_t row_len, int32_t out_ch) {
       batches, static_cast<uint16_t>(row_len), static_cast<uint16_t>(out_ch));
 }
 
+int32_t hard_swish_scratch_size() {
+  return esp_nn_get_hard_swish_scratch_size();
+}
+
 } // namespace
 
 namespace py = pybind11;
@@ -182,42 +211,46 @@ PYBIND11_MODULE(ESP_NN_SCRATCH_MODULE, m) {
   m.doc() =
       "ESP-NN scratch sizes in bytes. Dimensions use (width, height, "
       "channels); stride and padding use (width, height).";
-  m.def(
+  auto scratch_query =
+      py::class_<ScratchQuery>(m, "ScratchQuery", py::module_local());
+  scratch_query.def(py::init<>());
+  scratch_query.def_static(
       "conv2d_scratch_size",
-      &conv2d_scratch_size,
+      checked_query(&conv2d_scratch_size),
       py::arg("input_dims"),
       py::arg("filter_dims"),
       py::arg("output_dims"),
       py::arg("stride"),
       py::arg("padding"));
-  m.def(
+  scratch_query.def_static(
       "depthwise_conv2d_scratch_size",
-      &depthwise_conv2d_scratch_size,
+      checked_query(&depthwise_conv2d_scratch_size),
       py::arg("input_dims"),
       py::arg("filter_dims"),
       py::arg("output_dims"),
       py::arg("stride"),
       py::arg("padding"),
       py::arg("channel_multiplier"));
-  m.def(
+  scratch_query.def_static(
       "softmax_scratch_size",
-      &softmax_scratch_size,
+      checked_query(&softmax_scratch_size),
       py::arg("width"),
       py::arg("height"));
-  m.def(
+  scratch_query.def_static(
       "mean_scratch_size",
-      &mean_scratch_size,
+      checked_query(&mean_scratch_size),
       py::arg("height"),
       py::arg("width"),
       py::arg("channels"));
-  m.def("hard_swish_scratch_size", []() {
-    return esp_nn_get_hard_swish_scratch_size();
-  });
-  m.def(
+  scratch_query.def_static(
+      "hard_swish_scratch_size", checked_query(&hard_swish_scratch_size));
+  scratch_query.def_static(
       "fc_batch_scratch_size",
-      &fc_batch_scratch_size,
+      checked_query(&fc_batch_scratch_size),
       py::arg("batches"),
       py::arg("row_len"),
       py::arg("out_ch"));
-  m.def("logistic_scratch_size", &esp_nn_get_logistic_s8_scratch_size);
+  scratch_query.def_static(
+      "logistic_scratch_size",
+      checked_query(&esp_nn_get_logistic_s8_scratch_size));
 }

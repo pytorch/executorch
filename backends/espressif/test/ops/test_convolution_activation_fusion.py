@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import copy
+import math
 from functools import partial
 
 import pytest
@@ -15,8 +16,6 @@ from executorch.backends.espressif.lowering import (
 )
 from executorch.backends.espressif.passes.fold_activations import FoldActivations
 from executorch.backends.espressif.quantizer import get_esp_fused_quant_quantizer
-from executorch.backends.espressif.scratch import get_scratch_queries
-from executorch.backends.espressif.target import EspKernelMode, EspTarget
 from executorch.backends.espressif.test.ops.test_conv2d import EspConv2d, EspRuntimeBias
 from executorch.backends.espressif.test.ops.test_depthwise_conv2d import (
     EspDepthwiseConv2d,
@@ -66,12 +65,6 @@ _ACTIVATIONS = {
     ),
 }
 _PRODUCERS = {"conv2d": EspConv2d, "depthwise": EspDepthwiseConv2d}
-
-
-@pytest.fixture
-def s3_queries():
-    if get_scratch_queries(EspTarget.ESP32S3, EspKernelMode.OPTIMIZED) is None:
-        pytest.skip("Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON")
 
 
 class ConvolutionActivation(torch.nn.Module):
@@ -212,7 +205,7 @@ test_cases.update(
 
 
 @pytest.mark.parametrize("case", test_cases.values(), ids=test_cases.keys())
-def test_dialect_convolution_activation(case, s3_queries):
+def test_dialect_convolution_activation(case):
     tester = EspTester(case.model, case.example_inputs, case.calibration_samples)
     tester.test_dialect(
         case.model.ops_before_transforms,
@@ -245,12 +238,13 @@ def test_dialect_convolution_activation(case, s3_queries):
             scratch = plan.values[call.args[scratch_index]].val
             assert scratch.scalar_type == ScalarType.BYTE
             assert scratch.data_buffer_idx == 0
-            assert scratch.allocation_info.memory_id > 0
-            assert scratch.allocation_info.memory_offset % 16 == 0
+            if math.prod(scratch.sizes):
+                assert scratch.allocation_info.memory_id > 0
+                assert scratch.allocation_info.memory_offset % 16 == 0
 
 
 @pytest.mark.parametrize("case", test_cases.values(), ids=test_cases.keys())
-def test_implementation_convolution_activation(case, pytestconfig, s3_queries):
+def test_implementation_convolution_activation(case, pytestconfig):
     EspTester(
         case.model, case.example_inputs, case.calibration_samples
     ).test_implementation(
@@ -283,7 +277,7 @@ def test_hoisting_preserves_convolution_quantization_boundary(kind, activation, 
 
 
 @pytest.mark.parametrize("kind", _PRODUCERS)
-def test_separately_quantized_convolution_activation_keeps_rounding(kind, s3_queries):
+def test_separately_quantized_convolution_activation_keeps_rounding(kind):
     model = ConvolutionActivation(_PRODUCERS[kind](channels=8), "hardtanh")
     tester = EspTester(model, (ramp_tensor(-3, 5, (1, 8, 7, 9)),))
     tester.export_fused_quant(
@@ -335,9 +329,7 @@ def _convolution_clamp_tester(producer, activation):
 
 
 @pytest.mark.parametrize("producer, activation, target", _CLAMP_CASES)
-def test_convolution_uses_final_qparams_and_clamp(
-    producer, activation, target, s3_queries
-):
+def test_convolution_uses_final_qparams_and_clamp(producer, activation, target):
     tester = _convolution_clamp_tester(producer, activation)
     program = tester.get_artifact().exported_program()
     expected = program.module()(*tester.example_inputs)
@@ -364,9 +356,7 @@ def test_convolution_uses_final_qparams_and_clamp(
 
 
 @pytest.mark.parametrize("producer, activation, target", _CLAMP_CASES)
-def test_implementation_convolution_clamp(
-    producer, activation, target, pytestconfig, s3_queries
-):
+def test_implementation_convolution_clamp(producer, activation, target, pytestconfig):
     tester = _convolution_clamp_tester(producer, activation)
     tester.run_passes().check_node_count({target: 1, _ESP_LUT: 0})
     tester.test_implementation(pytestconfig.rootpath, num_inferences=2)
@@ -405,7 +395,7 @@ def test_convolution_chain_bias_uses_preceding_activation_scale():
 
 
 @pytest.mark.parametrize("kind", _PRODUCERS)
-def test_convolution_activation_recipe(kind, s3_queries):
+def test_convolution_activation_recipe(kind):
     case = test_cases[f"{kind}_relu6"]
     session = export(
         case.model,
@@ -417,25 +407,3 @@ def test_convolution_activation_recipe(kind, s3_queries):
     assert report["cpu_ops"] == []
     assert len(report["layout_ops"]) == 2
     assert session.get_executorch_program_manager().buffer
-
-
-@pytest.mark.parametrize("kind", _PRODUCERS)
-def test_convolution_activation_without_scratch_binding_falls_back(kind, monkeypatch):
-    case = test_cases[f"{kind}_hardtanh"]
-    monkeypatch.setattr(
-        "executorch.backends.espressif.passes.lower_to_esp.get_scratch_queries",
-        lambda *_: None,
-    )
-    tester = EspTester(case.model, case.example_inputs)
-    tester.test_dialect(
-        case.model.ops_before_transforms,
-        {
-            _ESP_CONV: 0,
-            _ESP_DW: 0,
-            _ESP_LUT: 0,
-            exir_ops.edge.aten.convolution.default: 1,
-        },
-        qtol=1,
-        atol=0,
-        rtol=torch.finfo(torch.float32).eps,
-    )

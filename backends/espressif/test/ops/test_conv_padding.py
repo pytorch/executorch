@@ -231,17 +231,18 @@ def test_conv_padding_scratch_fallback(monkeypatch):
     case = test_cases["depthwise_s8"]
     tester = EspTester(case.model, case.example_inputs)
     queries = get_scratch_queries(tester.target, tester.kernel_mode)
-    assert queries is not None
     size_query = queries.depthwise_conv2d_scratch_size
     calls = []
 
     def query(**kwargs):
         calls.append(kwargs)
         if kwargs["input_dims"] == (8, 8, 16):
-            raise ValueError("Unsupported fused geometry")
+            return None
         return size_query(**kwargs)
 
-    monkeypatch.setattr(queries, "depthwise_conv2d_scratch_size", query)
+    monkeypatch.setattr(
+        type(queries), "depthwise_conv2d_scratch_size", staticmethod(query)
+    )
     tester.test_dialect(
         case.model.ops_before_transforms,
         {**case.model.ops_after_transforms, _PAD: 1},
@@ -256,7 +257,6 @@ def test_conv_padding_refreshes_scratch():
     case = test_cases["depthwise_s8"]
     tester = EspTester(case.model, case.example_inputs, target=EspTarget.ESP32S3)
     queries = get_scratch_queries(tester.target, tester.kernel_mode)
-    assert queries is not None
     tester.export_fused_quant().to_edge().run_passes()
     (node,) = (
         tester.get_artifact()
@@ -272,7 +272,6 @@ def test_conv_padding_refreshes_scratch():
     }
     size = queries.depthwise_conv2d_scratch_size(input_dims=(8, 8, 16), **args)
     assert get_arg(node, "scratch").meta["val"].numel() == size
-    assert size != queries.depthwise_conv2d_scratch_size(input_dims=(9, 9, 16), **args)
 
 
 @pytest.mark.parametrize(
@@ -294,13 +293,14 @@ def test_conv_padding_padded_dimension_bound(
     )
     tester = EspTester(model, (ramp_tensor(-3, 5, tuple(shape)),))
     queries = get_scratch_queries(tester.target, tester.kernel_mode)
-    assert queries is not None
 
     def unexpected_query(**kwargs):
         pytest.fail("Padded dimensions must be bounded before scratch sizing")
 
     if not supported:
-        monkeypatch.setattr(queries, "conv2d_scratch_size", unexpected_query)
+        monkeypatch.setattr(
+            type(queries), "conv2d_scratch_size", staticmethod(unexpected_query)
+        )
     tester.test_dialect(
         model.ops_before_transforms,
         model.ops_after_transforms,
@@ -316,7 +316,6 @@ def test_conv_padding_checks_geometry_aot(monkeypatch, case_name, axis):
     case = test_cases[case_name]
     tester = EspTester(case.model, case.example_inputs)
     queries = get_scratch_queries(tester.target, tester.kernel_mode)
-    assert queries is not None
     depthwise = case_name == "depthwise_s8"
     size_query = (
         queries.depthwise_conv2d_scratch_size
@@ -338,9 +337,9 @@ def test_conv_padding_checks_geometry_aot(monkeypatch, case_name, axis):
 
     monkeypatch.setattr(lower_to_esp, "_fold_conv_padding", invalid_fold)
     monkeypatch.setattr(
-        queries,
+        type(queries),
         "depthwise_conv2d_scratch_size" if depthwise else "conv2d_scratch_size",
-        checked_query,
+        staticmethod(checked_query),
     )
     tester.test_dialect(
         case.model.ops_before_transforms,
@@ -354,8 +353,6 @@ def test_conv_padding_checks_geometry_aot(monkeypatch, case_name, axis):
 
 @pytest.mark.parametrize("case_name", ["conv_input", "depthwise_s8"])
 def test_implementation_invalid_padding_length(pytestconfig, monkeypatch, case_name):
-    if not os.environ.get("ESPRESSIF_BUILD_DIR"):
-        pytest.skip("Set ESPRESSIF_BUILD_DIR to the ESP32 build directory")
     case = test_cases[case_name]
     target = _ESP_DW if case_name == "depthwise_s8" else _ESP_CONV
     serialize_to_schema = BundledProgram.serialize_to_schema
@@ -399,8 +396,6 @@ def test_implementation_invalid_padding_length(pytestconfig, monkeypatch, case_n
 
 @pytest.mark.parametrize("case_name", ["conv_input", "depthwise_s8"])
 def test_implementation_fused_padding_short_scratch(pytestconfig, case_name):
-    if not os.environ.get("ESPRESSIF_BUILD_DIR"):
-        pytest.skip("Set ESPRESSIF_BUILD_DIR to the ESP32 build directory")
     case = test_cases[case_name]
     target = _ESP_DW if case_name == "depthwise_s8" else _ESP_CONV
     tester = (

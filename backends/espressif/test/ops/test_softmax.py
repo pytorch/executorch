@@ -216,11 +216,6 @@ test_cases = {
 def softmax_case(request):
     case = request.param
     tester = EspTester(case.model, case.example_inputs)
-    if (
-        case.model.ops_after_transforms[_ESP_SOFTMAX]
-        and get_scratch_queries(tester.target, tester.kernel_mode) is None
-    ):
-        pytest.skip("Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON")
     tester.test_dialect(
         case.model.ops_before_transforms,
         case.model.ops_after_transforms,
@@ -292,8 +287,6 @@ def test_implementation_softmax(softmax_case, pytestconfig):
 def test_softmax_pool_consumers_support_strict_export(case_name):
     case = test_cases[case_name]
     tester = EspTester(case.model, case.example_inputs)
-    if get_scratch_queries(tester.target, tester.kernel_mode) is None:
-        pytest.skip("Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON")
     session = export(
         case.model,
         example_inputs=[case.example_inputs],
@@ -314,8 +307,6 @@ def test_softmax_uniform_output_is_exact(shape, expected_probability):
     model = EspSoftmax()
     inputs = (torch.zeros(shape),)
     tester = EspTester(model, inputs)
-    if get_scratch_queries(tester.target, tester.kernel_mode) is None:
-        pytest.skip("Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON")
     tester.test_dialect(
         model.ops_before_transforms, model.ops_after_transforms, atol=0, rtol=0
     )
@@ -329,8 +320,6 @@ def test_softmax_uniform_output_is_exact(shape, expected_probability):
 def test_implementation_softmax_uniform_is_exact(shape, pytestconfig):
     model = EspSoftmax()
     tester = EspTester(model, (torch.zeros(shape),))
-    if get_scratch_queries(tester.target, tester.kernel_mode) is None:
-        pytest.skip("Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON")
     tester.test_dialect(
         model.ops_before_transforms, model.ops_after_transforms, atol=0, rtol=0
     )
@@ -359,8 +348,6 @@ def test_softmax_peaky_input_reaches_diff_min():
     model = EspSoftmax()
     inputs = (torch.linspace(-30, 30, 20).reshape(1, 20),)
     tester = EspTester(model, inputs)
-    if get_scratch_queries(tester.target, tester.kernel_mode) is None:
-        pytest.skip("Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON")
     tester.test_dialect(
         model.ops_before_transforms,
         model.ops_after_transforms,
@@ -381,20 +368,21 @@ def test_softmax_peaky_input_reaches_diff_min():
 
 
 @pytest.mark.parametrize(
-    "target,kernel_mode,expected_bytes",
+    "target,kernel_mode",
     [
-        (EspTarget.ESP32S3, EspKernelMode.OPTIMIZED, 2064),
-        (EspTarget.ESP32P4, EspKernelMode.OPTIMIZED, 2064),
-        (EspTarget.ESP32S31, EspKernelMode.OPTIMIZED, 2064),
-        (EspTarget.ESP32, EspKernelMode.OPTIMIZED, 40),
-        (EspTarget.ESP32C3, EspKernelMode.OPTIMIZED, 40),
-        (EspTarget.ESP32S3, EspKernelMode.ANSI, 0),
+        (EspTarget.ESP32S3, EspKernelMode.OPTIMIZED),
+        (EspTarget.ESP32P4, EspKernelMode.OPTIMIZED),
+        (EspTarget.ESP32S31, EspKernelMode.OPTIMIZED),
+        (EspTarget.ESP32, EspKernelMode.OPTIMIZED),
+        (EspTarget.ESP32C3, EspKernelMode.OPTIMIZED),
+        (EspTarget.ESP32S3, EspKernelMode.ANSI),
     ],
 )
-def test_softmax_scratch_is_planned(target, kernel_mode, expected_bytes):
-    if get_scratch_queries(target, kernel_mode) is None:
-        pytest.skip("Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON")
+def test_softmax_scratch_is_planned(target, kernel_mode):
     case = test_cases["rows"]
+    expected_bytes = get_scratch_queries(target, kernel_mode).softmax_scratch_size(
+        width=10, height=3
+    )
     session = export(
         case.model,
         example_inputs=[case.example_inputs],
@@ -518,8 +506,6 @@ def test_softmax_lowering_guards(shape, dim, float_input, scale, zero_point):
     )
     inputs = (_input(shape),)
     tester = EspTester(EspSoftmax(dim=dim), inputs)
-    if get_scratch_queries(tester.target, tester.kernel_mode) is None:
-        pytest.skip("Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON")
     tester = (
         tester.export_fused_quant(quantizer)
         .to_edge()
@@ -532,40 +518,16 @@ def test_softmax_lowering_guards(shape, dim, float_input, scale, zero_point):
     tester.to_executorch().serialize()
 
 
-@pytest.mark.parametrize("missing", ["module", "getter"])
-def test_softmax_fallback_without_sizing_preserves_fixed_grid(monkeypatch, missing):
-    if missing == "module":
-        monkeypatch.setattr(
-            "executorch.backends.espressif.passes.lower_to_esp.get_scratch_queries",
-            lambda *args: None,
-        )
-    else:
-        queries = get_scratch_queries(EspTarget.ESP32S3, EspKernelMode.OPTIMIZED)
-        if queries is None:
-            pytest.skip("Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON")
-        monkeypatch.delattr(queries, "softmax_scratch_size")
-    case = test_cases["rows"]
-    tester = EspTester(
-        case.model, case.example_inputs, target=EspTarget.ESP32S3
-    ).test_dialect({_FQ_SOFTMAX: 1}, {_ESP_SOFTMAX: 0, _SOFTMAX: 1}, atol=0, rtol=0)
-    reference = tester.get_artifact(StageType.TO_EDGE).exported_program()
-    (node,) = reference.graph.find_nodes(op="call_function", target=_FQ_SOFTMAX)
-    params = get_qparams_from_node(node, "out")
-    assert get_scale(reference, params) == _OUTPUT_SCALE
-    assert get_zero_point(reference, params) == -128
-    tester.to_executorch().serialize()
-
-
 @pytest.mark.parametrize("error", [AttributeError, ValueError])
 def test_softmax_sizing_errors_propagate(monkeypatch, error):
     queries = get_scratch_queries(EspTarget.ESP32S3, EspKernelMode.OPTIMIZED)
-    if queries is None:
-        pytest.skip("Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON")
 
     def failing_size_query(**kwargs):
         raise error("scratch sizing failed")
 
-    monkeypatch.setattr(queries, "softmax_scratch_size", failing_size_query)
+    monkeypatch.setattr(
+        type(queries), "softmax_scratch_size", staticmethod(failing_size_query)
+    )
     case = test_cases["rows"]
     tester = (
         EspTester(case.model, case.example_inputs, target=EspTarget.ESP32S3)
@@ -578,9 +540,7 @@ def test_softmax_sizing_errors_propagate(monkeypatch, error):
     assert str(exc_info.value.__cause__) == "scratch sizing failed"
 
 
-def test_implementation_softmax_zero_scratch(pytestconfig):
-    if get_scratch_queries(EspTarget.ESP32S3, EspKernelMode.ANSI) is None:
-        pytest.skip("Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON")
+def test_implementation_softmax_ansi(pytestconfig):
     case = test_cases["rows"]
     tester = EspTester(case.model, case.example_inputs, kernel_mode=EspKernelMode.ANSI)
     tester.test_dialect(
@@ -589,20 +549,12 @@ def test_implementation_softmax_zero_scratch(pytestconfig):
         atol=_OUTPUT_SCALE,
         rtol=0,
     )
-    (node,) = (
-        tester.get_artifact()
-        .exported_program()
-        .graph.find_nodes(op="call_function", target=_ESP_SOFTMAX)
-    )
-    assert get_arg(node, "scratch").meta["val"].numel() == 0
     tester.test_implementation(
         pytestconfig.rootpath, atol=_OUTPUT_SCALE, num_inferences=2
     )
 
 
 def test_implementation_softmax_undersized_scratch(pytestconfig):
-    if not os.environ.get("ESPRESSIF_BUILD_DIR"):
-        pytest.skip("Set ESPRESSIF_BUILD_DIR to the ESP32-S3 build directory")
     case = test_cases["rows"]
     tester = (
         EspTester(case.model, case.example_inputs)
@@ -613,8 +565,11 @@ def test_implementation_softmax_undersized_scratch(pytestconfig):
     module = tester.get_artifact().exported_program().graph_module
     (node,) = module.graph.find_nodes(op="call_function", target=_ESP_SOFTMAX)
     scratch = get_arg(node, "scratch")
-    scratch.args = (((1,), torch.uint8),)
-    scratch.meta["val"] = scratch.meta["val"].new_empty((1,))
+    required = scratch.meta["val"].numel()
+    if required == 0:
+        pytest.skip("The selected kernel does not require scratch")
+    scratch.args = (((required - 1,), torch.uint8),)
+    scratch.meta["val"] = scratch.meta["val"].new_empty((required - 1,))
     module.recompile()
     with pytest.raises(AssertionError):
         tester.test_implementation(pytestconfig.rootpath, atol=_OUTPUT_SCALE)

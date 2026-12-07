@@ -186,9 +186,8 @@ def test_mean_uses_independent_qparams():
 )
 def test_mean_with_scratch_falls_back(target, kernel_mode, monkeypatch):
     queries = get_scratch_queries(target, kernel_mode)
-    assert queries is not None, "Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON"
     size_query = Mock(return_value=16)
-    monkeypatch.setattr(queries, "mean_scratch_size", size_query)
+    monkeypatch.setattr(type(queries), "mean_scratch_size", staticmethod(size_query))
     case = test_cases["batches"]
     EspTester(
         case.model, case.example_inputs, target=target, kernel_mode=kernel_mode
