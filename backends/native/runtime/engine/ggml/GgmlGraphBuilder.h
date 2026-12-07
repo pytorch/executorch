@@ -316,6 +316,7 @@ class GraphBuilder {
       bool fallback) const;
   std::vector<int64_t> int_list(const Argument& arg) const;
   void set_single_output(const Node& node, TensorRef result);
+  void check_high_rank_node(const Node& node, const std::string& key) const;
   void lower(const Node& node);
   void lower_linear(const Node& node);
   void lower_row_gather(const Node& node);
@@ -383,6 +384,7 @@ class GraphBuilder {
       size_t positional) const;
   void require_only_first_output_used(const Node& node) const;
   static void require_f32(const Node& node, const ggml_tensor* tensor);
+  void lower_patch_conv3d(const Node& node);
   void lower_convolution(const Node& node);
   void lower_batch_norm(const Node& node);
   void lower_max_pool2d(const Node& node);
