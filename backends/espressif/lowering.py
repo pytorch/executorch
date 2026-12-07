@@ -123,6 +123,17 @@ def _require_no_portable_compute(edge: EdgeProgramManager) -> list:
     return []
 
 
+def _initialize_mutable_buffers(edge: EdgeProgramManager) -> dict:
+    return {
+        method: [
+            InitializedMutableBufferPass(
+                list(edge.exported_program(method).graph_signature.inputs_to_buffers)
+            )
+        ]
+        for method in edge.methods
+    }
+
+
 def get_esp_fused_quant_recipe(
     calibration_inputs_fn: Callable[[], Iterable[tuple]] | None = None,
     *,
@@ -146,7 +157,10 @@ def get_esp_fused_quant_recipe(
     quantization_recipe.calibration_inputs_fn = calibration_inputs_fn
     quantization_recipe.convert_kwargs["fold_quantize_into_mutable_buffers"] = True
 
-    transforms = [lambda _: EspPassManager(target=target, kernel_mode=kernel_mode)]
+    transforms = [
+        _initialize_mutable_buffers,
+        lambda _: EspPassManager(target=target, kernel_mode=kernel_mode),
+    ]
     if not allow_cpu_fallback:
         transforms.append(_require_no_portable_compute)
     return ExportRecipe(
@@ -155,13 +169,6 @@ def get_esp_fused_quant_recipe(
         aten_transform_passes=get_fused_quant_aten_transform_passes(quantizer),
         lowering_recipe=LoweringRecipe(
             edge_compile_config=get_fused_quant_edge_compile_config(()),
-            edge_transform_passes=[
-                lambda _, program: [
-                    InitializedMutableBufferPass(
-                        list(program.graph_signature.inputs_to_buffers)
-                    )
-                ]
-            ],
             edge_manager_transform_passes=transforms,
         ),
         pipeline_stages=[
