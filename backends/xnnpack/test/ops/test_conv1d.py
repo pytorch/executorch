@@ -56,23 +56,46 @@ class TestConv1d(unittest.TestCase):
                     )
                     tester.run_method_and_compare_outputs(inputs=(inputs,))
 
-    def test_bf16_conv1d_fallback(self):
-        (
-            Tester(
-                torch.nn.Conv1d(2, 2, 3).eval().to(torch.bfloat16),
-                (torch.randn(2, 2, 11, dtype=torch.bfloat16),),
-            )
-            .export()
-            .to_edge_transform_and_lower(
-                ToEdgeTransformAndLower(
-                    partitioners=[XnnpackPartitioner(enable_bf16=True)]
+    def test_bf16_conv1d(self):
+        for groups, out_channels, bias in (
+            (1, 6, True),
+            (2, 6, False),
+            (4, 4, True),
+            (4, 8, False),
+        ):
+            with self.subTest(groups=groups, out_channels=out_channels, bias=bias):
+                model = (
+                    torch.nn.Conv1d(4, out_channels, 3, groups=groups, bias=bias)
+                    .eval()
+                    .bfloat16()
                 )
-            )
-            .check_count({"torch.ops.higher_order.executorch_call_delegate": 0})
-            .to_executorch()
-            .serialize()
-            .run_method_and_compare_outputs(atol=0.01, rtol=0.01)
-        )
+                inputs = (torch.randn(2, 4, 11, dtype=torch.bfloat16),)
+                (
+                    Tester(
+                        model,
+                        inputs,
+                        dynamic_shapes=(
+                            {2: torch.export.Dim("length", min=5, max=16)},
+                        ),
+                    )
+                    .export()
+                    .to_edge_transform_and_lower(
+                        ToEdgeTransformAndLower([XnnpackPartitioner(enable_bf16=True)])
+                    )
+                    .check_xnnpack_node_count(
+                        {"XNNDepthwiseConv2d" if groups == 4 else "XNNConv2d": 1}
+                    )
+                    .check_not(
+                        ["executorch_exir_dialects_edge__ops_aten_convolution_default"]
+                    )
+                    .to_executorch()
+                    .serialize()
+                    .run_method_and_compare_outputs(
+                        inputs=(torch.randn(2, 4, 16, dtype=torch.bfloat16),),
+                        atol=0.01,
+                        rtol=0.01,
+                    )
+                )
 
     class Conv1d(torch.nn.Module):
         def __init__(self, dtype: torch.dtype = torch.float):

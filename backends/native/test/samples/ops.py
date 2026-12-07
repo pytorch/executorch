@@ -10,6 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from executorch.backends.native.test.samples import (
+    argmax,
     attention,
     core_ops,
     elu,
@@ -72,5 +73,6 @@ def ops() -> dict[str, Op]:
         "log10": Op(log10.cases, dtypes=("f32",)),
         "global_max": Op(global_max.cases),
         "glu": Op(glu.cases, dtypes=("f32",)),
+        "argmax": Op(argmax.cases),
         "silu": Op(silu.cases),
     }

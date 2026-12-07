@@ -5482,6 +5482,16 @@ void VgfRepr::invalidate_execution_state() {
   free_vgf();
 }
 
+VgfRepr::~VgfRepr() {
+  wait_for_device_idle_locked();
+  free_vgf();
+  if (vk_pipeline_cache != VK_NULL_HANDLE) {
+    // This cache is private to the representation.
+    vkDestroyPipelineCache(vk_device, vk_pipeline_cache, nullptr);
+    vk_pipeline_cache = VK_NULL_HANDLE;
+  }
+}
+
 void VgfRepr::free_vgf() {
   unmap_persistent_io_memory();
 
