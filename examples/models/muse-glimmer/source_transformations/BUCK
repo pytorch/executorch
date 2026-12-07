@@ -24,7 +24,9 @@ fbcode_target(
     visibility = ["//executorch/examples/models/muse-glimmer/..."],
     deps = [
         ":sampler",
+        ":torchao_8da4w",
         "//caffe2:torch",
+        "//executorch/backends/cuda:q4_zpf16_a8_linear",
         "//executorch/backends/cuda:triton_kernels",
         "//executorch/examples/models/muse-glimmer/model:dflash_model",
         "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
@@ -32,5 +34,20 @@ fbcode_target(
         "//executorch/extension/llm/export:model_metadata",
         "//executorch/extension/llm/modules:turboquant",
         "fbsource//third-party/pypi/triton:triton",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "torchao_8da4w",
+    srcs = ["torchao_8da4w.py"],
+    _is_external_target = True,
+    base_module = "executorch.examples.models.muse_glimmer.source_transformations",
+    visibility = ["//executorch/examples/models/muse-glimmer/..."],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
+        "//executorch/examples/models/muse-glimmer/model:torchao_8da4w_reference",
+        "//executorch/extension/llm/export:int4",
     ],
 )

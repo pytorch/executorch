@@ -53,13 +53,15 @@ struct ZipDiscard {
 class TempPackage {
  private:
   const std::string program_ = "program";
-  const std::string aliases_ = R"({"tied_weight":"weight"})";
+  std::string aliases_;
   std::filesystem::path path_;
 
  public:
   explicit TempPackage(
       std::vector<uint8_t> tensors = {},
-      const std::vector<std::pair<std::string, std::string>>& extra = {}) {
+      const std::vector<std::pair<std::string, std::string>>& extra = {},
+      std::string aliases = R"({"tied_weight":"weight"})")
+      : aliases_(std::move(aliases)) {
     path_ = std::filesystem::temp_directory_path() /
         ("ptn_package_" + std::to_string(reinterpret_cast<uintptr_t>(this)) +
          ".ptn");
@@ -139,6 +141,25 @@ TEST(PackageTest, LoadsConstantsOnDemand) {
   ASSERT_TRUE(acquired);
   EXPECT_TRUE(std::ranges::equal(acquired->span(), destination));
   EXPECT_NO_THROW(package.verify());
+}
+
+TEST(PackageTest, LeavesPaddingOutOfItsConstants) {
+  const TempPackage file(make_safetensors(
+      R"({"weight":{"dtype":"U8","shape":[4],"data_offsets":[0,4]},"__padding__.0":{"dtype":"U8","shape":[4],"data_offsets":[4,8]},"bias":{"dtype":"I16","shape":[1],"data_offsets":[8,10]}})",
+      std::string_view("data\0\0\0\0xy", 10)));
+  const Package package = Package::load(file.path());
+
+  EXPECT_EQ(
+      package.keys(),
+      (std::vector<std::string>{"bias", "tied_weight", "weight"}));
+  EXPECT_EQ(package.owner_keys(), (std::vector<std::string>{"weight", "bias"}));
+  EXPECT_EQ(package.constant_bytes(), 6);
+  EXPECT_FALSE(package.constant_info("__padding__.0"));
+}
+
+TEST(PackageTest, RefusesAnAliasKeyNamingPadding) {
+  const TempPackage file({}, {}, R"({"__padding__.0":"weight"})");
+  EXPECT_THROW(Package::load(file.path()), std::runtime_error);
 }
 
 TEST(PackageTest, IgnoresSampleMembers) {
