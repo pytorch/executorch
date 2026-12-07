@@ -110,6 +110,10 @@ struct OffGraphCacheBinding {
     int window = 0;
     // A ring layer attends all its rows; any other, the first `keys`.
     bool ring = false;
+    // Block type rows are quantized and dequantized through before they are
+    // written to floating storage (emulated quantized storage);
+    // GGML_TYPE_COUNT for none.
+    ggml_type emulate = GGML_TYPE_COUNT;
   };
   std::vector<Layer> layers;
   // Rows a non-ring layer's attention reads, a prefix of its storage.
