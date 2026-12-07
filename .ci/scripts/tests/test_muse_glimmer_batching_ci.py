@@ -4,10 +4,16 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import json
+import os
 import re
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
+
+import yaml
+from workflow_test_utils import evaluate_condition
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -59,7 +65,9 @@ class MuseGlimmerBatchingCITest(unittest.TestCase):
         filters = workflow.split("  pull_request:\n", 1)[1].split(
             "  workflow_dispatch:", 1
         )[0]
-        e2e_job = workflow.split("  test-muse-glimmer-cuda-e2e:", 1)[1]
+        e2e_job = workflow.split("  select-muse-glimmer-models:", 1)[1].split(
+            "  test-muse-glimmer-cuda-e2e:", 1
+        )[0]
         for path in CORRECTNESS_PATHS:
             self.assertIn(f"      - {path}\n", filters)
             self.assertIn(f"'{path}'", unit_job)
@@ -73,6 +81,60 @@ class MuseGlimmerBatchingCITest(unittest.TestCase):
             ".ci/scripts/tests/muse_glimmer_batching",
         ):
             self.assertNotIn(f"'{prefix}'", unit_job + e2e_job)
+
+    def select_model_matrix(self, event, ref, paths, sampled=False):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/cuda.yml").read_text())
+        step = workflow["jobs"]["select-muse-glimmer-models"]["steps"][0]
+        values = {
+            name: str(evaluate_condition(condition, event, ref, paths, sampled)).lower()
+            for name, condition in step["env"].items()
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output"
+            subprocess.run(
+                ["bash", "-c", step["run"]],
+                env={**os.environ, **values, "GITHUB_OUTPUT": str(output)},
+                check=True,
+            )
+            result = dict(
+                line.split("=", 1) for line in output.read_text().splitlines()
+            )
+            return result["enabled"] == "true", json.loads(result["matrix"])["include"]
+
+    def test_generic_cuda_changes_keep_a_full_checkpoint_smoke(self):
+        enabled, rows = self.select_model_matrix(
+            "pull_request", "refs/pull/1/merge", "backends/cuda/op.cpp"
+        )
+        self.assertTrue(enabled)
+        self.assertEqual(rows, [{"variant": "kquant-dynamic", "mode": "solo-text"}])
+        enabled, _ = self.select_model_matrix("push", "refs/heads/main", "docs/a.md")
+        self.assertFalse(enabled)
+
+    def test_release_model_unknown_and_sampled_changes_keep_all_variants(self):
+        for event, ref, paths, sampled in [
+            ("push", "refs/heads/release/1.6", "backends/cuda/op.cpp", False),
+            ("push", "refs/heads/main", "* docs/a.md", False),
+            ("push", "refs/heads/main", "docs/a.md", True),
+            (
+                "pull_request",
+                "refs/pull/1/merge",
+                "examples/models/muse-glimmer/model.py",
+                False,
+            ),
+            ("schedule", "refs/heads/main", "*", False),
+            ("workflow_dispatch", "refs/heads/main", "*", False),
+            ("push", "refs/tags/ciflow/cuda/test", "*", False),
+        ]:
+            with self.subTest(event=event, ref=ref, paths=paths):
+                enabled, rows = self.select_model_matrix(event, ref, paths, sampled)
+                self.assertTrue(enabled)
+                self.assertEqual(len(rows), 3)
+                self.assertIn(
+                    {"variant": "kquant-17gb", "mode": "dflash-image-batching"}, rows
+                )
+                self.assertIn(
+                    {"variant": "kquant-dynamic", "mode": "dflash-image"}, rows
+                )
 
     def test_smoke_uses_shared_runtime_and_has_no_measurement_features(self):
         source = (SCRIPTS / "muse_glimmer_batching_smoke.cpp").read_text()
