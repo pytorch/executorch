@@ -55,6 +55,10 @@ class VectorNormModel(torch.nn.Module):
 test_modules = {
     "default": lambda: (VectorNormModel(dim=1), (torch.rand(10, 4),)),
     "ord1": lambda: (VectorNormModel(ord=1, dim=1), (torch.rand(10, 4),)),
+    "ord1_signed": lambda: (
+        VectorNormModel(ord=1, dim=1),
+        (torch.linspace(-4, 4, 40).reshape(10, 4),),
+    ),
     "ord2": lambda: (VectorNormModel(ord=2, dim=1), (torch.rand(10, 20),)),
     # Norm computed along a specific dimension of a 3D tensor
     "dim_3d": lambda: (VectorNormModel(dim=2), (torch.rand(4, 5, 6),)),
@@ -106,7 +110,9 @@ def test_vector_norm_u55_INT_fvp(test_module):
         exir_op_q_decomposed,
         symmetric_io_quantization=True,
     )
-    pipeline.pop_stage("check_not.exir")
+    pipeline.change_args(
+        "check_not.exir", ["executorch_exir_dialects_edge__ops_aten_abs_default"]
+    )
     pipeline.run()
 
 

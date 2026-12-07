@@ -172,6 +172,9 @@ def test_index_copy_u55_INT(test_data):
         u55_subset=True,
         n_expected_delegates=0,
     )
+    if inputs[0] != 0:
+        # Normalization may delegate surrounding permutes; writes stay on CPU.
+        pipeline.change_args("check_count.exir", {IndexCopyModule.exir_op: 1})
     pipeline.run()
 
 
