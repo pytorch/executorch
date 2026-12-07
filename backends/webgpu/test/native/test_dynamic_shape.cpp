@@ -31,6 +31,7 @@
 
 #include <executorch/backends/webgpu/runtime/WebGPUDevice.h>
 #include <executorch/backends/webgpu/runtime/WebGPUQueryPool.h>
+#include <executorch/backends/webgpu/runtime/passes/QkvBk64.h>
 #include <executorch/extension/module/module.h>
 #include <executorch/extension/tensor/tensor.h>
 #include <executorch/runtime/backend/backend_options_map.h>
@@ -430,6 +431,8 @@ constexpr float kBk64Atol = 5e-2f;
 constexpr float kBk64Rtol = 3e-2f;
 constexpr float kBk64Nrmse = 7.5e-3f;
 constexpr float kBk64TailNrmse = 1e-2f;
+// silu(gate) * up of two bk64 projections; measured 9.6e-3 at M=128.
+constexpr float kBk64GatedNrmse = 1.5e-2f;
 constexpr float kBk64DownAtol = 5e-2f;
 constexpr float kBk64DownRtol = 8e-2f;
 constexpr float kBk64DownNrmse = 1.5e-2f;
@@ -440,7 +443,11 @@ void expect_bk64_tensor(
     const std::vector<float>& golden,
     int m_rows,
     int width,
-    const std::string& label) {
+    const std::string& label,
+    float atol = kBk64Atol,
+    float rtol = kBk64Rtol,
+    float nrmse = kBk64Nrmse,
+    float tail_nrmse = kBk64TailNrmse) {
   const size_t numel = static_cast<size_t>(m_rows) * width;
   ASSERT_EQ(static_cast<size_t>(output.numel()), numel) << label;
   ASSERT_EQ(golden.size(), numel) << label;
@@ -457,7 +464,7 @@ void expect_bk64_tensor(
     const double error = static_cast<double>(data[i]) - golden[i];
     const float abs_error = std::fabs(static_cast<float>(error));
     const float rel_error = abs_error / std::fmax(std::fabs(golden[i]), 1e-6f);
-    within_tolerance &= abs_error <= kBk64Atol || rel_error <= kBk64Rtol;
+    within_tolerance &= abs_error <= atol || rel_error <= rtol;
     error_sq_sum += error * error;
     golden_sq_sum += static_cast<double>(golden[i]) * golden[i];
     if (i >= tail_begin) {
@@ -467,17 +474,17 @@ void expect_bk64_tensor(
   }
   EXPECT_TRUE(within_tolerance) << label << " hybrid tolerance";
   ASSERT_GT(golden_sq_sum, 0.0) << label << " zero golden norm";
-  EXPECT_LT(std::sqrt(error_sq_sum / golden_sq_sum), kBk64Nrmse)
+  EXPECT_LT(std::sqrt(error_sq_sum / golden_sq_sum), nrmse)
       << label << " full-output NRMSE";
   ASSERT_GT(tail_golden_sq_sum, 0.0) << label << " zero final-row golden norm";
-  EXPECT_LT(std::sqrt(tail_error_sq_sum / tail_golden_sq_sum), kBk64TailNrmse)
+  EXPECT_LT(std::sqrt(tail_error_sq_sum / tail_golden_sq_sum), tail_nrmse)
       << label << " final-row NRMSE";
 
   for (size_t i :
        {size_t{0}, static_cast<size_t>(width - 1), tail_begin, numel - 1}) {
     const float abs_error = std::fabs(data[i] - golden[i]);
     const float rel_error = abs_error / std::fmax(std::fabs(golden[i]), 1e-6f);
-    EXPECT_TRUE(abs_error <= kBk64Atol || rel_error <= kBk64Rtol)
+    EXPECT_TRUE(abs_error <= atol || rel_error <= rtol)
         << label << " boundary i=" << i;
   }
 }
@@ -610,16 +617,38 @@ void run_swiglu_qkv_overlap(Module& module, int m_rows) {
   ASSERT_TRUE(result.ok());
   ASSERT_EQ(result.get().size(), 2u);
   const int widths[] = {2048, kSwiGluQkvOverlapWidth};
+  // Q, gate and up run through the fused bk64 Q/K/V kernel (f16 accumulation)
+  // when the device supports it. Output 0 is sigmoid(Q), which shrinks Q's
+  // error; output 1 is silu(gate) * up, which compounds two projections' error.
+  const float nrmse_limits[] = {kBk64Nrmse, kBk64GatedNrmse};
+  const auto* context = get_default_webgpu_context();
+  const bool fused =
+      context != nullptr && passes::qkv_bk64_device_supported(context->device);
   for (size_t index = 0; index < 2; index++) {
     ASSERT_TRUE(result.get()[index].isTensor());
     const auto& output = result.get()[index].toTensor();
-    const size_t numel = static_cast<size_t>(m_rows) * widths[index];
-    ASSERT_EQ(static_cast<size_t>(output.numel()), numel);
-    std::vector<float> got(
-        output.const_data_ptr<float>(), output.const_data_ptr<float>() + numel);
     const auto golden =
         read_bin(base + "golden" + std::to_string(index) + ".bin");
-    EXPECT_LT(max_err(got, golden), 1e-2f) << "overlap output " << index;
+    const std::string label = "overlap output " + std::to_string(index);
+    if (fused) {
+      expect_bk64_tensor(
+          output,
+          golden,
+          m_rows,
+          widths[index],
+          label,
+          kBk64Atol,
+          kBk64Rtol,
+          nrmse_limits[index],
+          kBk64TailNrmse);
+    } else {
+      const size_t numel = static_cast<size_t>(m_rows) * widths[index];
+      ASSERT_EQ(static_cast<size_t>(output.numel()), numel) << label;
+      std::vector<float> got(
+          output.const_data_ptr<float>(),
+          output.const_data_ptr<float>() + numel);
+      EXPECT_LT(max_err(got, golden), 1e-2f) << label;
+    }
   }
 }
 
@@ -1313,6 +1342,13 @@ TEST(DynamicShape, QuantizedLinearBk64QkvReusedGraphAndFallbacks) {
       kBk64KvN,
       kBk64KvN,
       true);
+
+  Module fallback_max_m(g_dir + "/dyn_qkv_bk64_maxm511.pte");
+  ASSERT_EQ(fallback_max_m.load_forward(), Error::Ok)
+      << "load dyn_qkv_bk64_maxm511.pte";
+  for (int m_rows : {511, 1}) {
+    run_bk64_qkv(fallback_max_m, m_rows, "dyn_qkv_bk64_maxm511");
+  }
 }
 
 #ifdef WGPU_BACKEND_ENABLE_PROFILING
