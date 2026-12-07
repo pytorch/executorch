@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import hashlib
 import json
 import operator
 import os
@@ -25,11 +26,13 @@ from executorch.backends.native.serialization.schema import (
     Graph,
     Method,
     MutableBufferSpec,
+    OpKind,
     OutputKind,
     Program,
 )
 from executorch.exir import to_edge_transform_and_lower
 from executorch.exir._serialize._ptn import (
+    _PADDING_PREFIX,
     ALIASES_ENTRY,
     METADATA_ENTRY,
     PTG_ENTRY,
@@ -65,7 +68,9 @@ def _canonical_graph(graph) -> str:
 def _safetensors_keys(blob: bytes) -> set[str]:
     header_len = int.from_bytes(blob[:8], "little")
     header = json.loads(blob[8 : 8 + header_len])
-    return {k for k in header if k != "__metadata__"}
+    return {
+        k for k in header if k != "__metadata__" and not k.startswith(_PADDING_PREFIX)
+    }
 
 
 def _to_native_retraced_as(program, retraced, **kwargs):
@@ -305,6 +310,43 @@ class ToNativeEquivalenceTest(unittest.TestCase):
         ep = torch.export.export(ConstAdd(), (torch.randn(2, 4),))
         _, st_keys, _ = self._test_equivalence(ep)
         self.assertEqual(st_keys, {"forward/_lifted_tensor_constant0"})
+
+    def test_lowered_program_keeps_each_saved_calls_module_stack(self):
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.body = nn.Sequential(nn.Linear(8, 8), nn.ReLU())
+
+            def forward(self, x):
+                return self.body(x) + 1.0
+
+        package = to_native(torch.export.export(Model(), (torch.randn(2, 8),)))
+
+        lowered = package.lowered_program("forward")
+
+        stacks = {
+            node.name: [path for path, _ in node.meta["nn_module_stack"].values()]
+            for node in lowered.graph.nodes
+            if node.op == "call_function" and "nn_module_stack" in node.meta
+        }
+        targets = {
+            node.name: node.target.removeprefix("torch.ops.aten.")
+            for node in package.program.methods[0].graph.nodes
+            if node.op_kind == OpKind.CALL_FUNCTION
+        }
+        self.assertLessEqual(set(targets), set(stacks))
+        self.assertEqual(
+            {
+                target: [p for p in stacks[name] if p]
+                for name, target in targets.items()
+            },
+            {
+                "linear.default": ["body", "body.0"],
+                # Reinplaced, it keeps the stack of the relu it replaced.
+                "relu_.default": ["body", "body.1"],
+                "add.Tensor": [],
+            },
+        )
 
 
 class ToNativeInputValidationTest(unittest.TestCase):
@@ -868,6 +910,70 @@ class MetadataTest(unittest.TestCase):
                 to_native(program, metadata=metadata)
         with self.assertRaisesRegex(ValueError, "non-finite"):
             to_native(program, metadata={"nan": float("nan")})
+
+
+class PackageDeterminismTest(unittest.TestCase):
+    def test_identical_exports_write_identical_files(self):
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = nn.Linear(8, 8)
+                self.register_buffer("a", torch.ones(8))
+                self.register_buffer("b", torch.ones(8))
+
+            def forward(self, x):
+                return self.linear(x) + self.a + self.b
+
+        x = torch.randn(2, 8)
+        golden = SampleSet([Sample([Call("forward", [x])])])
+        for metadata in (None, {"get_windows": [0, 8], "arch": "llama"}):
+            digests = []
+            with self.subTest(metadata=metadata), tempfile.TemporaryDirectory() as td:
+                # Saved an hour apart: no writer clock may reach the bytes.
+                for i, now in enumerate((1.7e9, 1.7e9 + 3600)):
+                    torch.manual_seed(0)
+                    ep = torch.export.export(Model().eval(), (x,))
+                    path = os.path.join(td, f"{i}.ptn")
+                    with mock.patch("time.time", return_value=now):
+                        to_native(ep, metadata=metadata).save(path)
+                        write_samples(path, "golden", golden)
+                    with open(path, "rb") as f:
+                        digests.append(hashlib.sha256(f.read()).hexdigest())
+                self.assertEqual(digests[0], digests[1])
+
+    def test_buffer_access_order_does_not_reach_the_program(self):
+        # Gemma 4 computes one rotary table per layer type in the iteration
+        # order of a set of strings, which follows the process's hash seed;
+        # strict export lifts the buffers it reads in that order.
+        class PerTypeTables(nn.Module):
+            def __init__(self, order):
+                super().__init__()
+                self.order = order
+                self.register_buffer("full_inv_freq", torch.rand(4), persistent=False)
+                self.register_buffer(
+                    "sliding_inv_freq", torch.rand(4), persistent=False
+                )
+                self.linear = nn.Linear(4, 4)
+
+            def forward(self, x):
+                tables = {k: getattr(self, f"{k}_inv_freq") for k in self.order}
+                return self.linear(x * tables["sliding"]) + x * tables["full"]
+
+        x = torch.randn(2, 4)
+        for strict in (False, True):
+            programs = []
+            for order in (("full", "sliding"), ("sliding", "full")):
+                torch.manual_seed(0)
+                ep = torch.export.export(
+                    PerTypeTables(order).eval(), (x,), strict=strict
+                )
+                with tempfile.TemporaryDirectory() as td:
+                    path = os.path.join(td, "m.ptn")
+                    to_native(ep).save(path)
+                    with zipfile.ZipFile(path) as pkg:
+                        programs.append(pkg.read(PTG_ENTRY))
+            with self.subTest(strict=strict):
+                self.assertEqual(programs[0], programs[1])
 
 
 if __name__ == "__main__":

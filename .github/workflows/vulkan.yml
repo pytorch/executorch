@@ -27,6 +27,7 @@ on:
       - runtime/**
       - schema/**
       - install_requirements.py
+      - torch_pin.py
       - requirements-examples.txt
       - setup.py
       - CMakeLists.txt
@@ -124,7 +125,7 @@ jobs:
         PYTHON_EXECUTABLE=python bash backends/vulkan/test/ops/benchmark_v2/build.sh
         for op in binary/add gemm/linear/qw/q8csw convolution/qw/q8csw gemm/linear/qw/q4gsw \
                   quantization/choose_qparams_per_row quantize/q8ta clone/q8ta binary/q8ta \
-                  warp; do
+                  warp attention/sdpa; do
           ./cmake-out/backends/vulkan/test/ops/benchmark_v2/etvk_ops_bench --validation_only \
             --config=backends/vulkan/test/ops/benchmark_v2/operators/${op}/cases/correctness.json
         done
@@ -156,6 +157,7 @@ jobs:
       contains(needs.changed-files.outputs.changed-files, 'runtime/') ||
       contains(needs.changed-files.outputs.changed-files, 'schema/') ||
       contains(needs.changed-files.outputs.changed-files, 'install_requirements.py') ||
+      contains(needs.changed-files.outputs.changed-files, 'torch_pin.py') ||
       contains(needs.changed-files.outputs.changed-files, 'requirements-examples.txt') ||
       contains(needs.changed-files.outputs.changed-files, 'setup.py') ||
       contains(needs.changed-files.outputs.changed-files, 'CMakeLists.txt') ||
