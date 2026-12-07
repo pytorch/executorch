@@ -690,6 +690,34 @@ class TestCombineRecipesQuantization(unittest.TestCase):
             combined.quantization_recipe.convert_kwargs, {"fold_quantize": False}
         )
 
+    def test_convert_kwargs_only_recipe_requires_matching_qat_settings(self) -> None:
+        quantization = QuantizationRecipe(
+            quantizers=[Mock()],
+            is_qat=True,
+            qat_export_in_eval_mode=True,
+            train_fn=Mock(),
+        )
+        options = QuantizationRecipe(convert_kwargs={"fold_quantize": False})
+        recipes = [
+            ExportRecipe(quantization_recipe=quantization),
+            ExportRecipe(quantization_recipe=options),
+        ]
+
+        with self.assertRaisesRegex(ValueError, "'is_qat'"):
+            ExportRecipe.combine(recipes)
+
+        options.is_qat = True
+        with self.assertRaisesRegex(ValueError, "'qat_export_in_eval_mode'"):
+            ExportRecipe.combine(recipes)
+
+        options.qat_export_in_eval_mode = True
+        combined = ExportRecipe.combine(recipes).quantization_recipe
+        self.assertTrue(combined.is_qat)
+        self.assertTrue(combined.qat_export_in_eval_mode)
+        self.assertEqual(combined.quantizers, quantization.quantizers)
+        self.assertIs(combined.train_fn, quantization.train_fn)
+        self.assertEqual(combined.convert_kwargs, {"fold_quantize": False})
+
     def test_two_train_fns_raises(self) -> None:
         fn1 = Mock()
         fn2 = Mock()
