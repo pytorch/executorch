@@ -22,6 +22,7 @@ from unittest import mock
 
 import executorch.backends.cuda.passes.lower_offgraph_kv as lower_offgraph_kv
 import torch
+import torch._inductor.config as inductor_config
 import torch.nn.functional as F
 from executorch.backends.cuda.cuda_backend import CudaBackend
 from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
@@ -608,8 +609,6 @@ class Q4Gs32Zpf16CompileTest(unittest.TestCase):
         _skip_if_no_cuda()
 
     def test_store_and_attention_use_the_storage_in_place(self) -> None:
-        import torch._inductor.config as inductor_config
-
         manifest = json.dumps(_manifest(maximum_capacity=512, max_write=32))
         t = torch.export.Dim("t", min=2, max=32)
         programs = {
@@ -660,8 +659,6 @@ class Q4Gs32Zpf16CompileTest(unittest.TestCase):
 
     def _stack_code(self, fused):
         """AOTI code of the stack's static one-token and dynamic methods."""
-        import torch._inductor.config as inductor_config
-
         manifest = json.dumps(_stack_manifest(512, 32)).encode()
         module = _GlobalLocalStack()
 
