@@ -172,6 +172,7 @@ class PrefillMatrixTest(OpTestCase):
                 65, 4160, 1, force_non_nax=True
             ),  # Wide projection with a partial row tile.
             SharedMetadataTest(),
+            ActivationGroupSumTest(),
             *(
                 ExactZeroTest(rows, force_non_nax=force)
                 for rows, force in ((1, False), (5, False), (16, True))
@@ -365,6 +366,27 @@ class PrefillMatrixTest(OpTestCase):
         assert (expected.float() - eager.float()).norm() <= 0.01 * eager.float().norm()
         save_tensors_to_bin([expected], self.get_test_dir() / "affine_expected.bin")
         return fp16.reshape_as(eager)
+
+
+class ActivationGroupSumTest(OpTestCase):
+    name = "packed_int4_linear_activation_group_sums"
+    rtol = atol = 0
+
+    def create_model(self):
+        # 0x8 is zero in the signed dot after repacking. The two affine
+        # offsets make the output equal to the first group sum minus the second.
+        codes = torch.full((64, 256), 0x88, dtype=torch.uint8)
+        scale = torch.ones(64, 2, dtype=torch.float16)
+        offset = torch.tensor([-7, -9], dtype=torch.float16).repeat(64, 1)
+        return ConstantPackedLinear(codes, scale, offset)
+
+    def create_inputs(self):
+        # Exercise both signed extrema (+/-32512) and a partial final tile.
+        x = torch.zeros(65, 512, dtype=torch.bfloat16)
+        x[::2, :256] = 127
+        x[1::2, :256] = -127
+        x[::3, 256:] = -127
+        return (x,)
 
 
 class ExactZeroTest(PrefillMatrixTest):
