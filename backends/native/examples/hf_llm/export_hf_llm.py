@@ -23,6 +23,8 @@ A linear-attention model's Gated DeltaNet rules export as
 ``native::gated_delta_rule``, or with ``--gdn_op aten`` as transformers' ATen
 ops. With the native op it also exports ``prefill``, taking 2 to
 ``--prefill_tokens`` prompt tokens per call and sharing ``forward``'s states.
+The package's ``annotations.json`` gives the ``llm`` names a runtime feature
+resolves, such as each decoder layer's input, as transformers defines them.
 """
 
 import argparse
@@ -36,6 +38,10 @@ from collections.abc import Iterator
 import torch
 import torch.nn as nn
 from executorch.backends.native.custom_ops import gated_delta_rule_op
+from executorch.backends.native.examples.hf_llm.annotations import (
+    checked_annotations,
+    llm_annotations,
+)
 from executorch.backends.native.examples.hf_llm.gguf_hf import (
     check_config_tensors,
     gguf_architecture,
@@ -45,12 +51,18 @@ from executorch.backends.native.examples.hf_llm.hf_utils import (
     PositionedStaticLayer,
     report_lowering,
 )
-from executorch.backends.native.examples.hf_llm.muse_glimmer import MuseGlimmerTextLM
 from executorch.backends.native.examples.hf_llm.source_metadata import (
     gguf_source_metadata,
     resolve_hf_source,
 )
-from executorch.exir.native import Call, Sample, SampleSet, to_native, write_samples
+from executorch.exir.native import (
+    Call,
+    NativeProgramManager,
+    Sample,
+    SampleSet,
+    to_native,
+    write_samples,
+)
 from executorch.extension.llm.cache.hf_attention import register_offgraph_attention
 from executorch.extension.llm.cache.reference_cache import (
     CacheConfig,
@@ -66,6 +78,7 @@ from executorch.extension.llm.export.model_metadata import (
     write_max_context_len,
 )
 from executorch.extension.llm.export.quant.convert import Convert
+from executorch.extension.llm.export.text_lm import TEXT_ONLY
 from huggingface_hub import ModelInfo
 from torch.export import Dim, export, ExportedProgram
 from torch.utils.hooks import RemovableHandle
@@ -80,7 +93,6 @@ from transformers import (
     AttentionInterface,
     AutoConfig,
     AutoModelForCausalLM,
-    AutoModelForImageTextToText,
     AutoTokenizer,
     PreTrainedModel,
 )
@@ -102,6 +114,8 @@ from transformers.masking_utils import (
     sliding_window_overlay,
 )
 
+
+logger: logging.Logger = logging.getLogger(__name__)
 
 _OFFGRAPH_ATTENTION = "offgraph"
 
@@ -128,9 +142,6 @@ def _parameters_on_meta() -> Iterator[None]:
         nn.Module.register_parameter = register
 
 
-# Models Transformers builds only with their vision tower: the class that
-# builds one, and the text-only module to export instead.
-_TEXT_ONLY = {"muse_glimmer": (AutoModelForImageTextToText, MuseGlimmerTextLM)}
 # Per-layer config lists, kept for the layers --layers keeps.
 _PER_LAYER = ("layer_types", "layer_rope_theta")
 
@@ -150,7 +161,7 @@ def _load(
         for name in _PER_LAYER:
             if getattr(text_config, name, None):
                 setattr(text_config, name, getattr(text_config, name)[:layers])
-    auto_class, text_only = _TEXT_ONLY.get(
+    auto_class, text_only = TEXT_ONLY.get(
         config.model_type, (AutoModelForCausalLM, None)
     )
     if text_only and not offgraph_cache:
@@ -1084,7 +1095,9 @@ def _parse_args() -> argparse.Namespace:
         default=0,
         help=f"Append eager logits for the first N of {len(_PROMPTS)} built-in "
         f"prompts, each a prefill and {_DECODE_STEPS} decode calls, as forward's "
-        "'golden' sample set; needs --output and a tokenizer in --model.",
+        "'golden' sample set, and check the llm names against transformers on "
+        "them, leaving out, with an error, any the check does not confirm; "
+        "needs --output and a tokenizer in --model.",
     )
     args = parser.parse_args()
     if not 0 <= args.samples <= len(_PROMPTS) or (args.samples and not args.output):
@@ -1130,7 +1143,34 @@ def _parse_args() -> argparse.Namespace:
     return args
 
 
-def main(
+def _annotations(
+    wrapper: nn.Module,
+    model: nn.Module,
+    package: NativeProgramManager,
+    samples: SampleSet | None,
+    quantized_activations: bool,
+) -> dict[str, dict[str, object]] | None:
+    """The llm names to save with `package`, checked against transformers on
+    `samples` when there are any, or None if finding or checking them fails:
+    the names are optional, so the package is then saved without them."""
+    try:
+        annotations = llm_annotations(wrapper, model, package)
+        if samples is not None:
+            annotations = checked_annotations(
+                wrapper,
+                model,
+                package,
+                annotations,
+                samples.samples,
+                quantized_activations=quantized_activations,
+            )
+        return annotations
+    except Exception:
+        logger.exception("llm: saving without annotations.json")
+        return None
+
+
+def main(  # noqa: C901
     *, gguf_published: ModelInfo | None = None, gguf_endpoint: str | None = None
 ) -> None:
     """Export; programmatic callers may supply previously fetched HF file info."""
@@ -1227,11 +1267,18 @@ def main(
         for name, program in programs.items():
             report_lowering(program, name)
 
+        samples = (
+            golden_samples(wrapper, prompts, _DECODE_STEPS, prefill_tokens)
+            if prompts
+            else None
+        )
         if package is not None:
-            package.save(args.output)
+            annotations = _annotations(
+                wrapper, model, package, samples, args.quantize == "8da4w"
+            )
+            package.save(args.output, annotations=annotations)
             print(f"saved {args.output}")
-        if prompts:
-            samples = golden_samples(wrapper, prompts, _DECODE_STEPS, prefill_tokens)
+        if samples is not None:
             write_samples(args.output, "golden", samples)
             print(f"wrote {len(prompts)} golden samples")
 
