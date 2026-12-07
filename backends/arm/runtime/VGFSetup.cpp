@@ -15,6 +15,7 @@
 #include <executorch/backends/arm/runtime/VGFMutableAlias.h>
 #include <executorch/backends/arm/runtime/VGFSetup.h>
 #include <executorch/backends/arm/runtime/VGFShapeUtils.h>
+#include <executorch/backends/arm/runtime/VGFValidation.h>
 
 #include <executorch/runtime/platform/log.h>
 
@@ -1894,17 +1895,22 @@ bool VgfRepr::process_vgf(
     }
   }
 
+  const int segment_count = sequence_decoder->modelSequenceTableSize();
+  if (segment_count <= 0) {
+    ET_LOG(Error, "Expected at least one segment");
+    return false;
+  }
+  if (!validate_vgf_cross_table_references(
+          *sequence_decoder, *resource_decoder, *constant_decoder)) {
+    return false;
+  }
+
   // Parse the sequences in the VGF (there can be multiple segments).
   // Do not even walk decoder metadata unless Debug logging is compiled in.
   if constexpr (vgf_debug_logging_enabled()) {
     VGF_PROFILE_SCOPE(event_tracer, "VGF_INIT_DEBUG_PRINT_SEQUENCE");
 
     debug_print_sequence(sequence_decoder);
-  }
-  const int segment_count = sequence_decoder->modelSequenceTableSize();
-  if (segment_count <= 0) {
-    ET_LOG(Error, "Expected at least one segment");
-    return false;
   }
 
   // Extract modules
@@ -3545,10 +3551,6 @@ bool VgfRepr::process_vgf(
       vector<VkDataGraphPipelineConstantARM> constants;
       auto constant_indexes =
           sequence_decoder->getSegmentConstantIndexes(segment_id);
-      if (!segment.use_data_graph_pipeline && !constant_indexes.empty()) {
-        ET_LOG(Error, "Constants are not supported with compute segments");
-        return false;
-      }
       if (segment.use_data_graph_pipeline) {
         for (uint32_t i : constant_indexes) {
           auto mrt_i = constant_decoder->getConstantMrtIndex(i);
@@ -5478,6 +5480,16 @@ void VgfRepr::invalidate_execution_state() {
   // execute is allowed to observe or reuse this torn-down representation.
   execution_valid_ = false;
   free_vgf();
+}
+
+VgfRepr::~VgfRepr() {
+  wait_for_device_idle_locked();
+  free_vgf();
+  if (vk_pipeline_cache != VK_NULL_HANDLE) {
+    // This cache is private to the representation.
+    vkDestroyPipelineCache(vk_device, vk_pipeline_cache, nullptr);
+    vk_pipeline_cache = VK_NULL_HANDLE;
+  }
 }
 
 void VgfRepr::free_vgf() {

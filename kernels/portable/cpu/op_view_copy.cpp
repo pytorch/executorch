@@ -26,9 +26,11 @@ Tensor& view_copy_out(
     const Tensor& self,
     executorch::aten::ArrayRef<int64_t> size_int64_t,
     Tensor& out) {
-  (void)ctx;
+  ET_KERNEL_CHECK(
+      ctx, tensors_have_same_dtype(self, out), InvalidArgument, out);
 
-  Tensor::SizesType expected_output_size[16];
+  Tensor::SizesType
+      expected_output_size[executorch::runtime::kTensorDimensionLimit];
   ET_KERNEL_CHECK(
       ctx,
       get_view_copy_target_size(
@@ -47,9 +49,6 @@ Tensor& view_copy_out(
       "Failed to resize output tensor.");
 
   ET_KERNEL_CHECK(ctx, tensor_is_default_dim_order(out), InvalidArgument, out);
-
-  ET_KERNEL_CHECK(
-      ctx, check_view_copy_args(self, size_int64_t, out), InvalidArgument, out);
 
   if (self.nbytes() == 0) {
     return out;

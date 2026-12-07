@@ -110,6 +110,10 @@ struct OffGraphCacheBinding {
     int window = 0;
     // A ring layer attends all its rows; any other, the first `keys`.
     bool ring = false;
+    // Block type rows are quantized and dequantized through before they are
+    // written to floating storage (emulated quantized storage);
+    // GGML_TYPE_COUNT for none.
+    ggml_type emulate = GGML_TYPE_COUNT;
   };
   std::vector<Layer> layers;
   // Rows a non-ring layer's attention reads, a prefix of its storage.
@@ -327,6 +331,7 @@ class GraphBuilder {
   void lower_rms_norm(const Node& node);
   void lower_layer_norm(const Node& node);
   void lower_gelu(const Node& node);
+  void lower_glu(const Node& node);
   void lower_constant_pad(const Node& node);
   void lower_reshape(const Node& node);
   void lower_permute(const Node& node);
@@ -404,6 +409,8 @@ class GraphBuilder {
   ggml_tensor* nan_where_rows_hold_nan(ggml_tensor* rows, ggml_tensor* values);
   void lower_split(const Node& node, const std::string& key);
   void lower_topk(const Node& node);
+  void lower_argmax(const Node& node);
+  ggml_tensor* gpu_argmax(ggml_tensor* rows);
   ggml_tensor* softmax_rows(ValueId id) const;
   void set_as_output_type(ValueId id, TensorRef result);
   void lower_where(const Node& node);

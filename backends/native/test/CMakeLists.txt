@@ -9,6 +9,7 @@ add_executable(
   ../runtime/api/test/ApiTypesTest.cpp
   ../runtime/deserialize/test/ReaderBoundsTest.cpp
   ../runtime/deserialize/test/ValidationTest.cpp
+  ../runtime/test/AnnotationsTest.cpp
   ../runtime/test/MethodMetaTest.cpp
   ../runtime/test/ProgramVersionTest.cpp
   runtime/deserialize/test_samples.cpp
@@ -143,7 +144,10 @@ if(EXECUTORCH_BUILD_NATIVE_VULKAN)
 endif()
 
 if(EXECUTORCH_BUILD_NATIVE_GGML)
-  add_executable(native_ggml_engine_test runtime/ggml/test_ggml_engine.cpp)
+  add_executable(
+    native_ggml_engine_test runtime/ggml/test_ggml_engine.cpp
+                            runtime/ggml/test_ggml_precision.cpp
+  )
   target_link_libraries(
     native_ggml_engine_test PRIVATE native_ggml_engine native_graph_schema ggml
                                     extension_llm_cache GTest::gtest_main
@@ -155,6 +159,22 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
     PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
             $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
   )
+
+  if(TARGET native_batching)
+    # Skips unless ET_NATIVE_BATCHING_PTN names the output of
+    # llm/batching/export_toy_llm.py.
+    add_executable(native_batching_test llm/batching/test_native_executor.cpp)
+    target_link_libraries(
+      native_batching_test PRIVATE native_batching native_ggml_engine
+                                   GTest::gtest_main
+    )
+    add_test(NAME native_batching_test COMMAND native_batching_test)
+    target_compile_options(
+      native_batching_test
+      PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
+              $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
+    )
+  endif()
 
   add_executable(
     native_ggml_sample_test
@@ -301,6 +321,14 @@ if(EXECUTORCH_BUILD_NATIVE_CPU)
   # CPU-engine gap; remove it once the engine runs it. runtime/cpu/targets.bzl
   # keeps the same list.
   set(_native_cpu_engine_gaps
+      # No linked CPU provider accepts aten.matmul.default with these batch
+      # shapes.
+      matmul_float.filterbank_singleton_batch_bf16
+      matmul_float.filterbank_singleton_batch_f16
+      matmul_float.filterbank_singleton_batch_f32
+      matmul_float.matmul_leading_singletons_bf16
+      matmul_float.matmul_leading_singletons_f16
+      matmul_float.matmul_leading_singletons_f32
       # CPU engine: topk runtime error 33.
       topk_float.all_bf16
       topk_float.all_f16
@@ -328,6 +356,12 @@ if(EXECUTORCH_BUILD_NATIVE_CPU)
       # CPU engine: functionalize_aliases rejects the select.int view.
       gdn_float.recurrent_qwen35_f32
       gdn_float.recurrent_small_f32
+      # CPU engine has no provider for aten.silu.default.
+      silu_float.activation_bf16
+      silu_float.activation_f16
+      silu_float.activation_f32
+      moe_float.quantized_experts_top2_f32
+      moe_float.quantized_experts_top8_f32
       # CPU engine: functionalize_aliases rejects the expand view.
       moe_float.quantized_experts_top1_f32
       # CPU engine: provider selection fails (error 16).
