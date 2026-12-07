@@ -31,7 +31,7 @@ row quantizer (``q4_gs32_zpf16_kv_store``) and the tile decode
 the cache layer's reference codec (extension/llm/cache/kv_codec.h).
 """
 
-from typing import Callable, NamedTuple
+from typing import Callable, NamedTuple, Optional
 
 import torch
 import triton
@@ -120,6 +120,10 @@ def q4_gs32_zpf16_kv_dequantize_reference(rows: torch.Tensor) -> torch.Tensor:
     x = (codes.unflatten(-1, (D // 32, 32)) + pairs[..., 1:]) * pairs[..., :1]
     return x.flatten(-2).to(torch.bfloat16)
 
+
+# Widest head the store's fused K norm (``_bf16_rms_norm``) sums in its fixed
+# order.
+Q4_GS32_ZPF16_KV_NORM_MAX_HEAD_DIM = 256
 
 # fl32(1 / 15): the scale is span times it, as PyTorch computes span / 15 on CUDA.
 _RCP15 = tl.constexpr(float.fromhex("0x1.111112p-4"))
@@ -233,6 +237,46 @@ def _load_kv_tile(
 
 
 @triton.jit
+def _add_pairs(x, N: tl.constexpr):
+    """x[0::2] + x[1::2] of a [N] vector, one addition per output."""
+    a, b = tl.split(tl.reshape(x, (N // 2, 2)))
+    return a + b
+
+
+@triton.jit
+def _add_halves(x, N: tl.constexpr):
+    """x[: N // 2] + x[N // 2 :] of a [N] vector, one addition per output."""
+    a, b = tl.split(tl.permute(tl.reshape(x, (2, N // 2)), (1, 0)))
+    return a + b
+
+
+@triton.jit
+def _bf16_rms_norm(ke, ko, eps, D: tl.constexpr):
+    """The gainless RMS norm of a BF16 row (even/odd fp32 halves [D/2]),
+    rounded back to BF16: what Inductor computes for ``F.rms_norm`` over the
+    last dim of a BF16 tensor, operation for operation.
+
+    Its persistent reduction sums the squares in the order of the tile layout
+    it autotunes; the order here, spelled out one addition at a time, is that
+    of its multi-row tiles on SM80 (8 elements per thread, D / 8 lanes; at
+    D = 32 those of 32 rows and more): an adjacent pairwise tree over each
+    thread's 8, then a butterfly over the lanes, halves first. Its one-row
+    tile (XBLOCK 1, its only choice for at most 4 rows, such as a one-token
+    step of 2 KV heads) sums in another order and rounds about 2e-4 of random
+    rows differently, as does eager ``F.rms_norm``.
+    """
+    # Rounded on their own, as Inductor's kernels (without fp fusion) do.
+    s = libdevice.mul_rn(ke, ke) + libdevice.mul_rn(ko, ko)
+    s = _add_pairs(_add_pairs(s, D // 2), D // 4)
+    for i in tl.static_range((D // 8).bit_length() - 1):
+        s = _add_halves(s, (D // 8) >> i)
+    r = libdevice.rsqrt(tl.sum(s, 0) / D + eps)
+    ke = (ke * r).to(tl.bfloat16).to(tl.float32)
+    ko = (ko * r).to(tl.bfloat16).to(tl.float32)
+    return ke, ko
+
+
+@triton.jit
 def _q4_gs32_zpf16_kv_store_kernel(
     K_ptr,
     V_ptr,
@@ -252,10 +296,13 @@ def _q4_gs32_zpf16_kv_store_kernel(
     S,
     rows,
     columns,
+    eps: tl.float32,
+    NORM_K: tl.constexpr,
     D: tl.constexpr,
     ROW: tl.constexpr,
 ):
     t = tl.program_id(0)
+    eps = eps.to(tl.float32)  # AOTI passes Python floats as f64
     bh = tl.program_id(1)
     b = bh // H
     h = bh % H
@@ -270,6 +317,8 @@ def _q4_gs32_zpf16_kv_store_kernel(
     kbase = K_ptr + b * stride_kb + h * stride_kh + t * stride_kt
     ke = tl.load(kbase + (2 * half) * stride_kd).to(tl.float32)
     ko = tl.load(kbase + (2 * half + 1) * stride_kd).to(tl.float32)
+    if NORM_K:
+        ke, ko = _bf16_rms_norm(ke, ko, eps, D)
     _q4_gs32_zpf16_quantize_row(ke, ko, KS + row, live, D)
     vbase = V_ptr + b * stride_vb + h * stride_vh + t * stride_vt
     ve = tl.load(vbase + (2 * half) * stride_vd).to(tl.float32)
@@ -286,6 +335,7 @@ def q4_gs32_zpf16_kv_store(
     seq_cols: torch.Tensor,
     rows: int,
     columns: int,
+    k_norm_eps: Optional[float] = None,
 ) -> None:
     """Quantize BF16 ``k``/``v`` [B, H_kv, T, D] (any strides) to q4_gs32_zpf16 and
     write token t into one packed row of storage [B, S, H_kv, D/2 + D/8].
@@ -297,9 +347,11 @@ def q4_gs32_zpf16_kv_store(
     write one row of a live column, since their bytes would mix; the last
     column is the layout's scratch, which every padding token of a static step
     writes and no step reads. Eager calls outside CUDA-graph capture check both
-    (a device sync), traced, compiled and captured calls do not. A plain Triton
-    launch, not a custom op, so the caller that traces it owns the storage
-    mutation.
+    (a device sync), traced, compiled and captured calls do not. With
+    ``k_norm_eps``, ``k`` is K before its gainless RMS norm, which the store
+    applies to each row as the graph would (``_bf16_rms_norm``; D at most 256)
+    before quantizing it. A plain Triton launch, not a custom op, so the caller
+    that traces it owns the storage mutation.
     """
     fmt = KV_FORMATS[KV_FORMAT_Q4_GS32_ZPF16]
     B, H, T, D = k.shape
@@ -319,11 +371,16 @@ def q4_gs32_zpf16_kv_store(
         or rows <= 0
         or D < fmt.min_head_dim
         or D & (D - 1)
+        or (
+            k_norm_eps is not None
+            and (not k_norm_eps >= 0 or D > Q4_GS32_ZPF16_KV_NORM_MAX_HEAD_DIM)
+        )
     ):
         raise ValueError(
             "q4_gs32_zpf16_kv_store: BF16 k and v [B, H_kv, T, D] (D a power of two >= "
-            "32), contiguous uint8 storage [B, S, H_kv, D/2 + D/8] starting on a "
-            "4-byte boundary, contiguous [T] positions and seq_cols, and rows > 0"
+            "32, at most 256 with k_norm_eps), contiguous uint8 storage "
+            "[B, S, H_kv, D/2 + D/8] starting on a 4-byte boundary, contiguous "
+            "[T] positions and seq_cols, rows > 0 and k_norm_eps >= 0"
         )
     if not is_fake(positions) and not torch.cuda.is_current_stream_capturing():
         if columns <= 0 or not bool(((seq_cols >= 0) & (seq_cols < columns)).all()):
@@ -355,6 +412,8 @@ def q4_gs32_zpf16_kv_store(
         k_storage.shape[1],
         rows,
         columns,
+        0.0 if k_norm_eps is None else float(k_norm_eps),
+        NORM_K=k_norm_eps is not None,
         D=D,
         ROW=fmt.row_width(D),
         num_warps=1,

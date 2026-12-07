@@ -4,9 +4,17 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Step plans the batched-sequence off-graph KV tests feed the lowered steps."""
+"""Shared inputs of the off-graph KV tests: the step plans the
+batched-sequence tests feed the lowered steps, and the RMS norm the graph of a
+lowered program computes."""
+
+import contextlib
+from unittest import mock
 
 import torch
+import torch.nn.functional as F
+from torch._inductor import config as inductor_config
+from torch._inductor.runtime import triton_heuristics
 
 # (seq, start position, tokens) per step: two sequences prefilling in one
 # step, decoding together, then one decoding beside the other's chunk, then a
@@ -36,3 +44,59 @@ def batched_sequence_plan(seq_ids, position, width, max_segments, scratch):
         torch.tensor(seq_cols, dtype=torch.long, device="cuda"),
         torch.tensor(info, dtype=torch.int32, device="cuda"),
     )
+
+
+# Two copies, one per tile choice: Dynamo caches compiled code per function.
+def fused_k_norm_is_exact() -> bool:
+    """Whether the q4_gs32_zpf16 store's fused K norm sums in the order of Inductor's
+    multi-row tiles on this GPU, verified on SM80 (SM8x share its layout).
+    Elsewhere a few rows may round differently (``fused_k_norm_row_budget``)."""
+    return torch.cuda.get_device_capability()[0] == 8
+
+
+def fused_k_norm_row_budget(n: int) -> float:
+    """Rows of ``n`` the fused K norm may round differently from Inductor's
+    multi-row tiles: none on SM8x, 1e-3 of them on SM120 (measured up to about
+    1e-4 at D = 256), 1e-4 elsewhere."""
+    if fused_k_norm_is_exact():
+        return 0
+    return (1e-3 if torch.cuda.get_device_capability()[0] >= 12 else 1e-4) * n
+
+
+def _rms_norm(x, eps):
+    return F.rms_norm(x, (x.shape[-1],), None, eps)
+
+
+def _one_row_rms_norm(x, eps):
+    return F.rms_norm(x, (x.shape[-1],), None, eps)
+
+
+@contextlib.contextmanager
+def inductor_rms_norms(one_row=False):
+    """Yields ``norm(x, eps)``: ``F.rms_norm`` of BF16 ``x`` over its last dim
+    as Inductor compiles it, with the multi-row tiles its persistent reduction
+    autotunes among for prefill-sized steps or, with ``one_row``, the one-row
+    tile, its only choice for at most 4 rows (a decode step), and the CUDA
+    backend's Inductor settings. Each tile choice compiles its own function, so
+    Dynamo never reuses the other's kernels (and is never reset, which would
+    drop the Triton kernels traced programs refer to)."""
+    configs = triton_heuristics._persistent_reduction_configs
+
+    def pinned(size_hints, *args, **kwargs):
+        every = configs({**size_hints, "x": 4096}, *args, **kwargs)
+        return [c for c in every if (c.kwargs["XBLOCK"] == 1) == one_row]
+
+    with mock.patch.object(
+        triton_heuristics, "_persistent_reduction_configs", pinned
+    ), inductor_config.patch(
+        # As CudaBackend compiles (no fp fusion).
+        emulate_precision_casts=True,
+        max_autotune=True,
+        force_disable_caches=True,
+        compile_threads=1,
+    ), torch._dynamo.config.patch(
+        recompile_limit=64, fail_on_recompile_limit_hit=True
+    ):
+        yield torch.compile(
+            _one_row_rms_norm if one_row else _rms_norm, fullgraph=True, dynamic=False
+        )
