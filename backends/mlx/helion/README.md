@@ -46,6 +46,22 @@ storage's shapes and dtypes, the window and the start) and the chain that ran,
 if any: the calls a model makes, which a target's variants pin. The sources
 build in with CMake only, as the MLX runtime itself does.
 
+A generated source records what it was generated from: the Helion commit and
+torch version that captured it, and a digest of each other input (each kernel
+its target launches, with the module-level code it reads; the target's
+variants; and the capture, registry and generator code, without comments or
+docstrings). A source thus stays pinned to its own Helion when Helion moves on
+for anything else, and is generated again only when an input changes: a test
+of its target compares the digests, with neither Helion nor a GPU
+(`generate_cache_kernels.stale_inputs`), and generating again records the
+Helion and torch used. With the recorded Helion and an MPS device,
+
+```
+python -m executorch.backends.mlx.helion.tools.generate_cache_kernels --check <generated>.cpp
+```
+
+also checks that capturing again writes the same bytes.
+
 ## Tests
 
 `test/test_helion.py` covers the registry with stub kernels and the reference

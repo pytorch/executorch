@@ -17,6 +17,7 @@
 #include <vector>
 
 #include <mlx/array.h>
+#include <mlx/backend/metal/metal.h>
 #include <mlx/fast.h>
 #include <mlx/mlx.h>
 #include <mlx/ops.h>
@@ -2531,6 +2532,12 @@ class Interpreter {
       case OpCode::ADDMM:
         ops::exec_addmm(std::get<AddmmNode>(instr.node), st, s);
         break;
+      case OpCode::DEVICE_HAS_NAX: {
+        // Resolve against the executing GPU once. This is a host scalar.
+        static const int32_t has_nax = ::mlx::core::metal::is_nax_available();
+        st.set_value(std::get<DeviceHasNaxNode>(instr.node).out, has_nax);
+        break;
+      }
       case OpCode::ITEM_INT:
         ops::exec_item_int(std::get<ItemIntNode>(instr.node), st, s);
         break;

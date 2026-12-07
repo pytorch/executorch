@@ -12,7 +12,7 @@ combine. tools/generate_cache_kernels.py captures each chain with Helion, and
 each runs through MLX's metal_kernel as run_cache_kernel in MLXInterpreter.h
 wires it: at starts that open, fill and end a full layer's buffer, and at
 starts whose window or rows wrap a ring. Needs Helion, MLX and an MPS device;
-skips otherwise. CI's test-mlx-helion job installs Helion and MLX to run it.
+skips otherwise.
 
     python -m pytest backends/mlx/helion/test/test_cache_kernels.py
 """

@@ -14,10 +14,12 @@ one.
 """
 
 import dataclasses
+import importlib
 import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -226,6 +228,69 @@ class TestChains(unittest.TestCase):
                 t = target(f"test-gen-cannot-run-{i}", variant)
                 with self.assertRaisesRegex(ValueError, error):
                     gen.chain(t, t.variants_for(CACHE_ATTENTION)[0])
+
+
+KERNEL_MODULE = """
+SCALE = 2.0
+
+
+def helper(x):
+    return x * SCALE
+
+
+def kernel(x):
+    \"\"\"Doc.\"\"\"
+    return helper(x)  # comment
+
+
+def other(x):
+    return x
+"""
+
+
+class TestProvenance(unittest.TestCase):
+    @mock.patch.object(gen, "capture", fake_capture)
+    def test_source_records_its_provenance(self) -> None:
+        t = target("test-gen-provenance", cache_variant())
+        chains = [gen.chain(t, v, "sig") for v in t.variants_for(CACHE_ATTENTION)]
+        p = gen.Provenance(
+            "test.module",
+            "0" * 40,
+            "2.15.0",
+            {"kernel k": "0123456789abcdef", "target": "fedcba9876543210"},
+        )
+        self.assertEqual(gen.Provenance.of(gen.emit(t, chains, "test.module", p)), p)
+        self.assertIsNone(gen.Provenance.of(gen.emit(t, chains, "test.module")))
+
+    def test_kernel_code_is_what_the_kernel_runs(self) -> None:
+        """A kernel's code covers it and the module-level code it reads, not
+        comments, docstrings or code it does not read."""
+        same = {
+            "docs": KERNEL_MODULE.replace("Doc.", "Other doc.").replace(
+                "# comment", "# other comment"
+            ),
+            "unread": KERNEL_MODULE.replace("    return x\n", "    return -x\n"),
+        }
+        changed = {
+            "helper": KERNEL_MODULE.replace("x * SCALE", "x + SCALE"),
+            "constant": KERNEL_MODULE.replace("SCALE = 2.0", "SCALE = 3.0"),
+            "kernel": KERNEL_MODULE.replace("helper(x)  #", "helper(x) + 1  #"),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in {"base": KERNEL_MODULE, **same, **changed}.items():
+                Path(tmp, f"kernels_{name}.py").write_text(textwrap.dedent(text))
+            sys.path.insert(0, tmp)
+            importlib.invalidate_caches()
+            try:
+                base = gen.kernel_code("kernels_base", "kernel")
+                for name in same:
+                    self.assertEqual(gen.kernel_code(f"kernels_{name}", "kernel"), base)
+                for name in changed:
+                    self.assertNotEqual(
+                        gen.kernel_code(f"kernels_{name}", "kernel"), base
+                    )
+            finally:
+                sys.path.remove(tmp)
 
 
 @mock.patch.object(gen, "capture", fake_capture)

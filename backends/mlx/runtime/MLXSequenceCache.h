@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "MLXCache.h"
+#include "MLXKVCodec.h"
 
 #include <executorch/extension/llm/cache/cache.h>
 
@@ -880,6 +881,8 @@ class KVAttentionLayer final : public AttentionLayer {
 
 struct LayerEntry {
   std::unique_ptr<AttentionLayer> attention;
+  // Quantized storage is emulated: incoming K/V are rounded before writing.
+  cache::KVStorage storage = cache::KVStorage::FP32;
   bool visited = false;
 };
 
@@ -937,14 +940,28 @@ class MLXSequenceCache final : public cache::Cache,
       : capacity_(cfg.capacity) {
     using sequence::detail::require;
     require(cache::valid(cfg), "sequence: invalid config");
+    require(
+        cfg.layer_storage.empty() || cache::valid(geometry, cfg),
+        "sequence: invalid KV storage");
+    require(
+        !cfg.uses_quantized_storage() || !geometry.dflash_block_size,
+        "sequence: a DFlash cache stores floating K/V only");
     require(!geometry.layers.empty(), "sequence: no layers");
+    note_emulated_kv_storage(cfg);
     require(
         factories.size() == geometry.layers.size(), "sequence: factory count");
     layers_.reserve(geometry.layers.size());
     for (size_t l = 0; l < geometry.layers.size(); ++l) {
+      // A DFlash layer attends temporary block K/V that are never stored, so
+      // its K/V stay floating whatever geometry its factory came from.
+      require(
+          cfg.storage_for(l) == cache::KVStorage::FP32 ||
+              dynamic_cast<const sequence::detail::DFlash*>(
+                  factories[l].get()) == nullptr,
+          "sequence: a DFlash cache stores floating K/V only");
       auto attention = sequence::AttentionLayerFactory::create(
           std::move(factories[l]), geometry.layers[l], cfg);
-      layers_.push_back({std::move(attention)});
+      layers_.push_back({std::move(attention), cfg.storage_for(l)});
     }
   }
 
@@ -960,7 +977,7 @@ class MLXSequenceCache final : public cache::Cache,
       require(
           attention != nullptr && attention->length() == keep,
           "sequence: invalid cloned layer");
-      layers_.push_back({std::move(attention)});
+      layers_.push_back({std::move(attention), layer.storage});
     }
     reset_forward(keep);
   }
@@ -1099,7 +1116,7 @@ class MLXSequenceCache final : public cache::Cache,
     Tensor output = layers_[l].attention->attend_staged(
         positions.front(),
         q,
-        incoming,
+        stored(l, incoming, s),
         scale,
         update,
         s,
@@ -1185,7 +1202,7 @@ class MLXSequenceCache final : public cache::Cache,
       StreamOrDevice s) {
     check_update(l, position, incoming, update);
     Tensor output = layers_[l].attention->update_and_attend(
-        position, q, incoming, scale, update, s, cached_mask_);
+        position, q, stored(l, incoming, s), scale, update, s, cached_mask_);
     advance(l, update);
     return output;
   }
@@ -1210,6 +1227,19 @@ class MLXSequenceCache final : public cache::Cache,
           !pending_end_ || *pending_end_ == update.end,
           "sequence: unequal persistent ends");
     }
+  }
+
+  // The K/V a layer stores: quantized storage is emulated by rounding the
+  // incoming rows before they are written or attended over.
+  sequence::KV stored(size_t l, const sequence::KV& incoming, StreamOrDevice s)
+      const {
+    const auto storage = layers_[l].storage;
+    if (storage == cache::KVStorage::FP32) {
+      return incoming;
+    }
+    return sequence::KV{
+        emulate_kv_storage(incoming.k, storage, s),
+        emulate_kv_storage(incoming.v, storage, s)};
   }
 
   // The forward's bookkeeping after layer l's update is published.
