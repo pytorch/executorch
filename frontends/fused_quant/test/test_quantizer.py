@@ -10,6 +10,7 @@ from collections.abc import Callable
 
 import executorch.exir.dialects.fused_quant.ops  # noqa: F401
 import torch
+from executorch.backends.test.program_builder import IrMode, ProgramBuilder
 from executorch.backends.transforms.fused_quant.graph_utils import (
     is_per_channel_quant_node,
     is_per_tensor_quant_node,
@@ -19,9 +20,13 @@ from executorch.frontends.fused_quant.quantizer.quantizer import (
     ConvolutionQuantizer,
     FusedQuantQuantizer,
     get_core_aten_quantizers,
+    OpQuantizer,
+    QUANTIZED_KEY,
 )
 from parameterized import parameterized
 from torch import fx, nn
+from torch.export import ExportedProgram
+from torch.export.graph_signature import InputKind
 from torchao.quantization.pt2e import MinMaxObserver, PerChannelMinMaxObserver
 from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e
 from torchao.quantization.pt2e.quantizer import QuantizationConfig, QuantizationSpec
@@ -361,3 +366,185 @@ class ConvolutionQuantizerTest(unittest.TestCase):
                         per_tensor, weight=weight
                     ),
                 )
+
+
+def _fuse_claimed(program: ExportedProgram, quantizer: OpQuantizer) -> ExportedProgram:
+    for node in program.graph.find_nodes(op="call_function", target=quantizer.op):
+        node.meta.setdefault("custom", {})[QUANTIZED_KEY] = True
+    FusedQuantQuantizer([quantizer]).fuse(program)
+    return program
+
+
+def _affine_dq_relu(
+    scale_shape: tuple[int, ...], bounds: bool, zero_point: bool
+) -> ExportedProgram:
+    """int8 constant -> dequantize_affine (block_size [1, 4]) -> relu."""
+    builder = ProgramBuilder(mode=IrMode.ATEN)
+    x = builder.placeholder(
+        "x",
+        torch.randint(-128, 128, (2, 4), dtype=torch.int8),
+        input_kind=InputKind.CONSTANT_TENSOR,
+    )
+    scale = builder.placeholder(
+        "scale", torch.full(scale_shape, 0.05), input_kind=InputKind.CONSTANT_TENSOR
+    )
+    zp = (
+        builder.placeholder(
+            "zero_point",
+            torch.zeros(scale_shape, dtype=torch.int32),
+            input_kind=InputKind.CONSTANT_TENSOR,
+        )
+        if zero_point
+        else None
+    )
+    qparams = ([1, 4], scale, zp, torch.int8, *((-128, 127) if bounds else ()))
+    dq = builder.call_operator(
+        torch.ops.torchao.dequantize_affine.default, (x, *qparams)
+    )
+    relu = builder.call_operator(torch.ops.aten.relu.default, (dq,))
+    builder.output([relu])
+    return builder.get_program()
+
+
+class AffineQDQFusionTest(unittest.TestCase):
+    def test_canonical_affine_dq_fuses(self) -> None:
+        program = _affine_dq_relu((2, 1), bounds=True, zero_point=True)
+
+        _fuse_claimed(
+            program,
+            OpQuantizer(
+                torch.ops.aten.relu.default,
+                torch.ops.fused_quant.relu.default,
+                _qconfig(False),
+            ),
+        )
+
+        (fused,) = program.graph.find_nodes(
+            op="call_function", target=torch.ops.fused_quant.relu.default
+        )
+        self.assertEqual(fused.args[0].meta["val"].dtype, torch.int8)
+
+    @parameterized.expand(
+        [
+            ("omitted_bounds", (2, 1), False, True),
+            ("flat_qparams", (2,), True, True),
+            ("absent_zero_point", (2, 1), True, False),
+        ]
+    )
+    def test_non_canonical_affine_dq_rejected(
+        self,
+        _name: str,
+        scale_shape: tuple[int, ...],
+        bounds: bool,
+        zero_point: bool,
+    ) -> None:
+        program = _affine_dq_relu(scale_shape, bounds, zero_point)
+
+        with self.assertRaisesRegex(ValueError, "canonical"):
+            _fuse_claimed(
+                program,
+                OpQuantizer(
+                    torch.ops.aten.relu.default,
+                    torch.ops.fused_quant.relu.default,
+                    _qconfig(False),
+                ),
+            )
+
+    def test_non_canonical_qdq_rejected_before_anything_fuses(self) -> None:
+        builder = ProgramBuilder(mode=IrMode.ATEN)
+        x = builder.placeholder("x", torch.randn(2, 4))
+        q = builder.call_operator(
+            torch.ops.quantized_decomposed.quantize_per_tensor.default,
+            (x, 0.05, 0, -128, 127, torch.int8),
+        )
+        dq = builder.call_operator(
+            torch.ops.quantized_decomposed.dequantize_per_tensor.default,
+            (q, 0.05, 0, -128, 127, torch.int8),
+        )
+        relu = builder.call_operator(torch.ops.aten.relu.default, (dq,))
+        scale = builder.placeholder(
+            "scale", torch.full((2,), 0.05), input_kind=InputKind.CONSTANT_TENSOR
+        )
+        zp = builder.placeholder(
+            "zero_point",
+            torch.zeros(2, dtype=torch.int32),
+            input_kind=InputKind.CONSTANT_TENSOR,
+        )
+        w = builder.placeholder(
+            "w",
+            torch.randint(-128, 128, (2, 4), dtype=torch.int8),
+            input_kind=InputKind.CONSTANT_TENSOR,
+        )
+        dq_w = builder.call_operator(
+            torch.ops.torchao.dequantize_affine.default,
+            (w, [1, 4], scale, zp, torch.int8, -128, 127),
+        )
+        sigmoid = builder.call_operator(torch.ops.aten.sigmoid.default, (dq_w,))
+        builder.output([relu, sigmoid])
+        program = builder.get_program()
+        quantizers = [
+            OpQuantizer(op, fused_op, _qconfig(False))
+            for op, fused_op in (
+                (torch.ops.aten.relu.default, torch.ops.fused_quant.relu.default),
+                (
+                    torch.ops.aten.sigmoid.default,
+                    torch.ops.fused_quant.sigmoid.default,
+                ),
+            )
+        ]
+        for quantizer in quantizers:
+            for node in program.graph.find_nodes(
+                op="call_function", target=quantizer.op
+            ):
+                node.meta.setdefault("custom", {})[QUANTIZED_KEY] = True
+
+        with self.assertRaisesRegex(ValueError, "canonical"):
+            FusedQuantQuantizer(quantizers).fuse(program)
+
+        self.assertEqual(
+            program.graph.find_nodes(
+                op="call_function", target=torch.ops.fused_quant.relu.default
+            ),
+            [],
+        )
+
+    def test_per_channel_activation_dequantize_fuses(self) -> None:
+        inp = torch.randn(1, 3, 2, 2)
+        builder = ProgramBuilder(mode=IrMode.ATEN)
+        x = builder.placeholder("x", inp)
+        scales = builder.placeholder(
+            "scales",
+            torch.tensor([0.05, 0.1, 0.2]),
+            input_kind=InputKind.CONSTANT_TENSOR,
+        )
+        zero_points = builder.placeholder(
+            "zero_points",
+            torch.zeros(3, dtype=torch.int64),
+            input_kind=InputKind.CONSTANT_TENSOR,
+        )
+        qparams = (scales, zero_points, 1, -128, 127, torch.int8)
+        q = builder.call_operator(
+            torch.ops.quantized_decomposed.quantize_per_channel.default, (x, *qparams)
+        )
+        dq = builder.call_operator(
+            torch.ops.quantized_decomposed.dequantize_per_channel.default,
+            (q, *qparams),
+        )
+        builder.output([builder.call_operator(torch.ops.aten.relu.default, (dq,))])
+        program = builder.get_program()
+        expected = program.module()(inp)
+
+        _fuse_claimed(
+            program,
+            OpQuantizer(
+                torch.ops.aten.relu.default,
+                torch.ops.fused_quant.relu.default,
+                _qconfig(False),
+            ),
+        )
+
+        (fused,) = program.graph.find_nodes(
+            op="call_function", target=torch.ops.fused_quant.relu.default
+        )
+        self.assertEqual(fused.args[0].meta["val"].dtype, torch.int8)
+        torch.testing.assert_close(program.module()(inp), expected)

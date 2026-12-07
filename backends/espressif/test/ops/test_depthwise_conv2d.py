@@ -432,8 +432,13 @@ def test_depthwise_padding_bound(s3_queries, monkeypatch):
 
 
 @pytest.mark.parametrize("axis", [0, 1], ids=["height", "width"])
+@pytest.mark.parametrize(
+    "case_name, stride_value",
+    [("s8_padded", 8192), ("s16", 2)],
+    ids=["index_bound", "window_bound"],
+)
 def test_implementation_depthwise_rejects_out_of_bounds_windows(
-    pytestconfig, s3_queries, monkeypatch, axis
+    pytestconfig, s3_queries, monkeypatch, axis, case_name, stride_value
 ):
     if not os.environ.get("ESPRESSIF_BUILD_DIR"):
         pytest.skip("Set ESPRESSIF_BUILD_DIR to the ESP32-S3 build directory")
@@ -456,14 +461,14 @@ def test_implementation_depthwise_rejects_out_of_bounds_windows(
         )
         stride = list(plan.values[call.args[stride_index]].val.items)
         stride[axis] = len(plan.values)
-        plan.values.append(EValue(Int(2)))
+        plan.values.append(EValue(Int(stride_value)))
         call.args[stride_index] = len(plan.values)
         plan.values.append(EValue(IntList(stride)))
         schema.program = bytes(serialize_pte_binary(pte))
         return schema
 
     monkeypatch.setattr(BundledProgram, "serialize_to_schema", invalid_stride)
-    case = test_cases["s8_padded"]
+    case = test_cases[case_name]
     tester = EspTester(case.model, case.example_inputs)
     with pytest.raises(AssertionError):
         tester.test_implementation(pytestconfig.rootpath)
@@ -475,7 +480,7 @@ def test_implementation_depthwise_rejects_out_of_bounds_windows(
     )
     text = log.read_text()
     assert "op_quantized_depthwise_conv2d.cpp" in text
-    assert "weight.size(axis + 1)" in text
+    assert "trailing_limit" in text
 
 
 def test_implementation_depthwise_zero_scratch(pytestconfig):
