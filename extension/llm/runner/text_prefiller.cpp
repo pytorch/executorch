@@ -46,6 +46,10 @@ TextPrefiller::TextPrefiller(
     ET_CHECK_OK_OR_RETURN_ERROR(text_decoder_runner_->load());
   }
 
+  if (!use_kv_cache_) {
+    return prefill_chunk(prompt_tokens, start_pos, temperature);
+  }
+
   // Check if we need to chunk the prompt tokens
   int32_t num_prompt_tokens = prompt_tokens.size();
 
