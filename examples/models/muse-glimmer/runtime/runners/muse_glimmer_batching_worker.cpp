@@ -8,6 +8,7 @@
 #include <executorch/examples/llm_server/cpp/multiplexed_worker.h>
 #include <executorch/examples/models/muse-glimmer/runtime/runners/batching_bootstrap.h>
 #include <unistd.h>
+#include <chrono>
 #include <csignal>
 #include <iostream>
 
@@ -30,6 +31,11 @@ int main(int argc, char** argv) {
     transport.max_inflight_requests = FLAGS_max_inflight_requests;
     transport.max_input_frame_bytes = FLAGS_max_input_frame_bytes;
     transport.max_frame_bytes = 1024 * 1024;
+    // The runtime compiles the model and uploads its weights before it is
+    // ready, which for large models, such as a 30B package on the native ggml
+    // engine, takes longer than the default. A failed initialization still
+    // exits at once.
+    transport.startup_timeout = std::chrono::minutes(10);
     transport.prompt_preparer =
         [spec = batching_runtime->backend.preparation](
             const nlohmann::json& request,

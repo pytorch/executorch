@@ -26,6 +26,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import triton
 import triton.language as tl
+from executorch.backends.cuda.triton.kernels.topk import MAX_TOPK_WIDTH
 from executorch.examples.models.muse_glimmer.model.dflash_model import (
     build_dflash_swa_mask,
     rotate_half,
@@ -365,7 +366,7 @@ def dflash_cuda_source_transformations(model: nn.Module) -> None:
         model: ``DFlashDraftModel`` instance to transform in place.
     """
     if model.config.selector_top_k or model.config.conv_kernel_size:
-        raise ValueError("CUDA DFlash2 export is unsupported")
+        raise ValueError("CUDA DFlash2 requires off-graph KV cache")
     block_size = model.config.block_size
     n_swapped = 0
     for layer in model.layers:
@@ -410,8 +411,11 @@ def _packed_dflash_attention_forward(self, x, target_hidden, positions, kv_order
 
 
 def _packed_dflash_layer_forward(self, x, ctx, positions, kv_order):
-    x = x + self.self_attn(self.input_layernorm(x), ctx, positions, kv_order)
-    return x + self.mlp(self.post_attention_layernorm(x))
+    # Convolve within each owner's block, packing only the attention queries.
+    h, coefficients = self.prepare_attention(x)
+    h = self.self_attn(h.reshape(1, -1, h.shape[-1]), ctx, positions, kv_order)
+    x = x + self.finish_attention(h.reshape_as(x), coefficients)
+    return x + self.feed_forward(x)
 
 
 def _packed_dflash_model_forward(
@@ -421,13 +425,112 @@ def _packed_dflash_model_forward(
     x = noise_embedding
     for layer in self.layers:
         x = layer(x, ctx, positions, kv_order)
-    return self.norm(x)
+    return self.norm(x).reshape(1, -1, x.shape[-1])
+
+
+@triton.jit
+def _dflash2_sample_argmax_kernel(
+    ids, scores, output, steps, K: tl.constexpr, BLOCK: tl.constexpr
+):
+    owner = tl.program_id(0)
+    lanes = tl.arange(0, BLOCK)
+    previous = 0
+    for step in range(steps):
+        row = owner * steps + step
+        values = tl.load(
+            scores + (row * K + previous) * K + lanes,
+            mask=lanes < K,
+            other=-float("inf"),
+        )
+        valid = (
+            tl.sum(
+                ((lanes < K) & ~(tl.abs(values) < float("inf"))).to(tl.int32), axis=0
+            )
+            == 0
+        )
+        previous = tl.where(valid, tl.argmax(values, axis=0, tie_break_left=True), 0)
+        token = tl.load(ids + row * K + previous)
+        tl.store(output + row, tl.where(valid, token, -1))
+
+
+@triton_op("triton::dflash2_sample_argmax", mutates_args={})
+def dflash2_sample_argmax(ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
+    """Walk each owner's conditional candidate rows; only token IDs leave the GPU."""
+    if (
+        ids.ndim != 3
+        or scores.ndim != 4
+        or ids.dtype != torch.long
+        or scores.dtype != torch.float32
+    ):
+        raise ValueError(
+            "expected int64 IDs [owners, steps, K] and float scores [owners, steps, K, K]"
+        )
+    owners, steps, k = ids.shape
+    torch._check(k > 0)
+    for i, size in enumerate((owners, steps, k, k)):
+        torch._check(scores.shape[i] == size)
+    if ids.device != scores.device:
+        raise ValueError("DFlash2 IDs and scores must share a device")
+    output = ids.new_empty((owners, steps))
+    wrap_triton(_dflash2_sample_argmax_kernel)[(owners,)](
+        ids.contiguous(),
+        scores.contiguous(),
+        output,
+        steps,
+        K=k,
+        BLOCK=triton.next_power_of_2(k),
+        num_warps=1,
+    )
+    return output
+
+
+@dflash2_sample_argmax.register_fake
+def _dflash2_sample_argmax_fake(ids, scores):
+    return ids.new_empty(ids.shape[:2])
+
+
+def dflash2_top_candidates(logits, k):
+    """Preserve PyTorch CUDA's unsorted float32 top-k order for the conditional walk."""
+    tile = MAX_TOPK_WIDTH
+    vocab = logits.shape[-1]
+    if vocab <= tile:
+        return torch.topk(logits, k, dim=-1, sorted=False)
+    chunks, tail = divmod(vocab, tile)
+    if chunks * k + min(tail, k) > tile:
+        # The finalists exceed the single-block limit. Stable sorting CUDA's
+        # float radix ranks keeps the lowest token IDs at a tied cutoff.
+        bits = logits.contiguous().view(torch.int32)
+        ranks = bits ^ ((bits >> 31) & 0x7FFFFFFF)
+        ranks = torch.where(logits.isnan(), 0x7FFFFFFF, ranks)
+        ranks, ids = torch.sort(ranks, dim=-1, descending=True, stable=True)
+        ranks, ids = ranks[..., :k], ids[..., :k]
+        gather_order = ids + (ranks == ranks[..., -1:]).long() * vocab
+        ids = ids.gather(-1, torch.argsort(gather_order, dim=-1, stable=True))
+        return logits.gather(-1, ids), ids
+
+    # Each full tile keeps strict winners in token order, then cutoff ties in
+    # token order. The merge can therefore perform the same gather globally.
+    boundary = chunks * tile
+    values, ids = torch.topk(
+        logits[..., :boundary].unflatten(-1, (chunks, tile)), k, sorted=False
+    )
+    offsets = torch.arange(chunks, device=logits.device)[:, None] * tile
+    values, ids = values.flatten(-2), (ids + offsets).flatten(-2)
+    if tail:
+        last = logits[..., boundary:]
+        if tail > k:
+            last, local = torch.topk(last, k, sorted=False)
+        else:
+            # Every tail element reaches the merge in its original order.
+            local = torch.arange(tail, device=logits.device).expand_as(last)
+        values = torch.cat((values, last), dim=-1)
+        ids = torch.cat((ids, local + boundary), dim=-1)
+    unary, selected = torch.topk(values, k, sorted=False)
+    return unary, ids.gather(-1, selected)
 
 
 def enable_dflash_offgraph_kv_cache(model: nn.Module, max_write: int) -> str:
-    """Packed cell-cache draft, with block-only queries and real context K/V."""
-    if model.config.selector_top_k or model.config.conv_kernel_size:
-        raise ValueError("CUDA DFlash2 export is unsupported")
+    """Packed off-graph draft, with block-only queries and real context K/V."""
     layers = []
     for i, layer in enumerate(model.layers):
         attn = layer.self_attn
@@ -759,6 +862,40 @@ def offgraph_kv_cache_geometry(model: nn.Module) -> dict[str, object]:
         head_dims.append(attn.head_dim)
         windows.append(attn.window_size if attn.is_sliding else 0)
     return write_cache_geometry(kv_heads, head_dims, windows)
+
+
+def replace_8da4w_weights_for_cuda(model: nn.Module) -> None:
+    """Run a TorchAO 8da4w decoder on the CUDA q4_zpf16 kernels.
+
+    The shared 8da4w transform hands every linear its unquantized BF16 input
+    and its codes packed once into the kernels' layout: ``q4_zpf16_a8_linear``
+    quantizes the input per token with ``triton::int8_act_quant`` (the
+    reference formula, bitwise) and routes by M. Each fused gate/up MLP runs
+    ``q4_zpf16_a8_gated_linear`` and the token embedding
+    ``triton::q4_zpf16_embedding``. Norm gains and runtime constants stay FP32.
+    """
+    from executorch.backends.cuda.q4_zpf16_a8_linear import (
+        q4_zpf16_a8_gated_linear,
+        q4_zpf16_a8_linear,
+    )
+    from executorch.backends.cuda.triton.kernels.q4_zpf16_a8_quantized_gemm import (
+        pack_q4_zpf16_linear,
+    )
+    from executorch.backends.cuda.triton.kernels.q4_zpf16_embedding import (
+        q4_zpf16_embedding,
+    )
+    from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (
+        replace_8da4w_weights,
+    )
+
+    replace_8da4w_weights(
+        model,
+        packed_linear=q4_zpf16_a8_linear,
+        quantize_activations=False,
+        pack_codes=pack_q4_zpf16_linear,
+        packed_embedding=q4_zpf16_embedding,
+        packed_gated_linear=q4_zpf16_a8_gated_linear,
+    )
 
 
 def cuda_source_transformations(

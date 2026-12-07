@@ -110,6 +110,22 @@ def _indices_tensor_meta(output_tensor_meta):
     )
 
 
+def _pooling_output_size(
+    input_size: int,
+    kernel_size: int,
+    stride: int,
+    padding: int,
+    ceil_mode: bool,
+) -> int:
+    numerator = input_size + 2 * padding - kernel_size
+    output_size = numerator // stride + 1
+    if ceil_mode and numerator % stride != 0:
+        output_size += 1
+    if ceil_mode and (output_size - 1) * stride >= input_size + padding:
+        output_size -= 1
+    return output_size
+
+
 def _restore_max_pool2d_with_indices_fallback(
     graph_module: torch.fx.GraphModule,
 ) -> bool:
@@ -939,12 +955,40 @@ def _get_avg_pool2d_replacement(
 
     avg_padding = padding
     if count_include_pad and any(padding):
-        pad_h, pad_w = padding
+        input_tensor = get_first_fake_tensor(input_node)
+        spatial = slice(1, 3) if explicit_nhwc else slice(2, 4)
+        input_h, input_w = (int(size) for size in input_tensor.shape[spatial])
+        output_h = _pooling_output_size(
+            input_h,
+            kernel_size[0],
+            stride[0],
+            padding[0],
+            ceil_mode,
+        )
+        output_w = _pooling_output_size(
+            input_w,
+            kernel_size[1],
+            stride[1],
+            padding[1],
+            ceil_mode,
+        )
+        # CMSIS-NN divides by the in-bounds count; pad only what the last window reads.
+        post_padding = [
+            max(0, min(pad, (out - 1) * step + kernel - size - pad))
+            for pad, out, step, kernel, size in zip(
+                padding,
+                (output_h, output_w),
+                stride,
+                kernel_size,
+                (input_h, input_w),
+            )
+        ]
         if explicit_nhwc:
-            pre_pad = post_pad = [0, pad_h, pad_w, 0]
+            pre_pad = [0, *padding, 0]
+            post_pad = [0, *post_padding, 0]
         else:
-            input_tensor = get_first_fake_tensor(input_node)
-            pre_pad = post_pad = to_physical_order([0, 0, pad_h, pad_w], input_tensor)
+            pre_pad = to_physical_order([0, 0, *padding], input_tensor)
+            post_pad = to_physical_order([0, 0, *post_padding], input_tensor)
         with node.graph.inserting_before(node):
             input_node = node.graph.create_node(
                 "call_function",
