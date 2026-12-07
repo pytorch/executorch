@@ -42,6 +42,9 @@ LOGITS_TO_KEEP_MODES = {"full": 0, "last": 1, "selected": 2}
 # Serialized off-graph KV storage, numbered as the cache layer's KVStorage:
 # "bf16" is its unquantized FP32 storage, values in the cache's kv_dtype (BF16
 # here). Keep in sync with KVStorage in extension/llm/cache/cache.h.
+# TODO: the export side names format 0 by its compiled dtype ("bf16") while
+# KVStorage names it FP32; align the names once the cache layer settles on a
+# dtype-neutral name.
 OFFGRAPH_KV_FORMATS = {"bf16": 0, "q4_gs32_zpf16": 1}
 
 

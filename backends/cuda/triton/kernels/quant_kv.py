@@ -218,7 +218,9 @@ def _q4_gs32_zpf16_kv_store_kernel(
     slot = tl.where(slot < 0, slot + rows, slot) * columns + tl.load(COL_ptr + t)
     live = (slot >= 0) & (slot < S)
     row = ((b * S + slot).to(tl.int64) * H + h) * ROW
-    half = tl.arange(0, D // 2)
+    # K/V of any strides: their offsets are 64-bit too.
+    half = tl.arange(0, D // 2).to(tl.int64)
+    b, h, t = b.to(tl.int64), h.to(tl.int64), t.to(tl.int64)
     kbase = K_ptr + b * stride_kb + h * stride_kh + t * stride_kt
     ke = tl.load(kbase + (2 * half) * stride_kd).to(tl.float32)
     ko = tl.load(kbase + (2 * half + 1) * stride_kd).to(tl.float32)
@@ -245,12 +247,13 @@ def q4_gs32_zpf16_kv_store(
     The row is ``positions[t]`` modulo ``rows`` (as ``torch.remainder``),
     times ``columns`` plus ``seq_cols[t]``: the batched-sequence layout's
     ``[rows, columns]`` slots. Tokens at rows outside [0, S) are not written.
-    No two tokens may write one row of a live column, since their bytes would
-    mix; the last column is the layout's scratch, which every padding token of
-    a static step writes and no step reads. Eager calls outside CUDA-graph
-    capture check it (a device sync), traced, compiled and captured calls do
-    not. A plain Triton launch, not a custom op, so the caller that traces it
-    owns the storage mutation.
+    Each ``seq_cols[t]`` must lie in [0, ``columns``), and no two tokens may
+    write one row of a live column, since their bytes would mix; the last
+    column is the layout's scratch, which every padding token of a static step
+    writes and no step reads. Eager calls outside CUDA-graph capture check both
+    (a device sync), traced, compiled and captured calls do not. A plain Triton
+    launch, not a custom op, so the caller that traces it owns the storage
+    mutation.
     """
     fmt = KV_FORMATS[KV_FORMAT_Q4_GS32_ZPF16]
     B, H, T, D = k.shape
@@ -277,6 +280,11 @@ def q4_gs32_zpf16_kv_store(
             "4-byte boundary, contiguous [T] positions and seq_cols, and rows > 0"
         )
     if not is_fake(positions) and not torch.cuda.is_current_stream_capturing():
+        if columns <= 0 or not bool(((seq_cols >= 0) & (seq_cols < columns)).all()):
+            raise ValueError(
+                "q4_gs32_zpf16_kv_store: columns must be positive and every "
+                "seq_cols in [0, columns)"
+            )
         slots = torch.remainder(positions, rows) * columns + seq_cols
         live = (slots >= 0) & (slots < k_storage.shape[1]) & (seq_cols != columns - 1)
         written = slots[live]
