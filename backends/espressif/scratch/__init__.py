@@ -67,6 +67,10 @@ def get_scratch_queries(target: EspTarget, kernel_mode: EspKernelMode) -> Scratc
             from executorch.backends.espressif._esp_nn_scratch_riscv_pie import (
                 ScratchQuery as NativeScratchQuery,
             )
+        elif target == EspTarget.ESP32:
+            from executorch.backends.espressif._esp_nn_scratch_esp32 import (
+                ScratchQuery as NativeScratchQuery,
+            )
         else:
             from executorch.backends.espressif._esp_nn_scratch_generic import (
                 ScratchQuery as NativeScratchQuery,

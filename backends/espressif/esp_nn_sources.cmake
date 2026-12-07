@@ -7,7 +7,7 @@
 include(FetchContent)
 
 set(ESPNN_GIT_TAG
-    "v1.5.0"
+    "v1.6.0"
     CACHE STRING "ESP-NN revision to fetch when no local checkout is given"
 )
 set(ESPNN_LOCAL_PATH

@@ -48,9 +48,12 @@ set(generic_sources
     src/convolution/esp_nn_depthwise_conv_opt.c
     src/softmax/esp_nn_softmax_opt.c
 )
+set(esp32_sources ${generic_sources}
+                  src/convolution/esp_nn_scratch_sizes_esp32.c
+)
 
 add_custom_target(_esp_nn_scratch)
-foreach(profile esp32s3 riscv_pie generic ansi)
+foreach(profile esp32s3 riscv_pie esp32 generic ansi)
   set(sources ${common_sources} ${${profile}_sources})
   list(TRANSFORM sources PREPEND "${espnn_source_dir}/")
   set(module "_esp_nn_scratch_${profile}")
@@ -70,6 +73,10 @@ foreach(profile esp32s3 riscv_pie generic ansi)
     target_compile_definitions(${module} PRIVATE CONFIG_IDF_TARGET_ESP32S3=1)
   elseif(profile STREQUAL "riscv_pie")
     target_compile_definitions(${module} PRIVATE CONFIG_IDF_TARGET_ESP32P4=1)
+  elseif(profile STREQUAL "esp32")
+    target_compile_definitions(
+      ${module} PRIVATE CONFIG_IDF_TARGET_ESP32=1 CONFIG_NN_ESP32_MAC16=1
+    )
   endif()
 
   # Some getters share a source file with kernels; retain only the sizing code.
