@@ -190,7 +190,12 @@ def main() -> None:
     all_ops, all_schemes = ops(), schemes()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--ops", nargs="+", choices=all_ops, default=list(all_ops))
+    parser.add_argument(
+        "--ops",
+        nargs="+",
+        choices=all_ops,
+        default=[name for name, op in all_ops.items() if op.include_by_default],
+    )
     parser.add_argument(
         "--schemes", nargs="+", choices=all_schemes, default=list(all_schemes)
     )
