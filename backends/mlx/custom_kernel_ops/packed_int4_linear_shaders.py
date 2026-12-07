@@ -63,6 +63,8 @@ ACTIVATION_CODES_FP16 = """
 
 QUANTIZE_PER_TOKEN_INT8 = """
     constexpr int GS = K / G;
+    static_assert(GS * 127 <= 32767, "activation group sum must fit in int16");
+    uint padded_rows = threadgroups_per_grid.y;
     uint m = threadgroup_position_in_grid.y, tid = thread_index_in_threadgroup;
     uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
     uint M = 1;
@@ -73,7 +75,7 @@ QUANTIZE_PER_TOKEN_INT8 = """
     bool invalid = as_type<uint>(s) == 0x7f800000u;
     if (m >= M || invalid) {
         for (uint i = tid; i < K/4; i += 256) dest[i] = char4(0);
-        for (uint g = tid; g < G; g += 256) sums[size_t(m)*G+g] = 0.f;
+        for (uint g = tid; g < G; g += 256) sums[size_t(g)*padded_rows+m] = 0;
         if (tid == 0) row_scale[m] = m < M ? as_type<float>(0x7fc00000u) : 0.f;
         return;
     }
@@ -91,7 +93,7 @@ QUANTIZE_PER_TOKEN_INT8 = """
             sum += (q.x+q.y)+(q.z+q.w);
         }
         sum = simd_sum(sum);
-        if (lane == 0) sums[size_t(m)*G+g] = sum;
+        if (lane == 0) sums[size_t(g)*padded_rows+m] = short(sum);
     }
     num = simd_sum(num); den = simd_sum(den);
     if (lane == 0) { nums[sg] = num; dens[sg] = den; }
@@ -138,7 +140,7 @@ INT8_INT4_AFFINE_GEMM = """
             if (sum.is_valid_element(i)) {
                 auto c = sum.get_multidimensional_index(i);
                 size_t weight = size_t(g)*N + n0 + c[0];
-                float qsum = sums[size_t(m0+c[1])*G+g];
+                float qsum = sums[size_t(g)*sums_shape[1]+m0+c[1]];
                 // Recover the unsigned integer dot exactly before applying the
                 // original offset. Each group cancels before it enters the sum.
                 float udot = float(group_dot[i]) + 8.f*qsum;
