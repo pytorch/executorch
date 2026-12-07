@@ -221,6 +221,23 @@ class AutotuneLaunchParamTest(unittest.TestCase):
             _toy_launch(self.x, 16)
         self.assertEqual((stats.out_of_memory, stats.untimed, _CALLS[-1]), (1, 0, 1))
 
+    def test_out_of_memory_falls_back_past_the_rejected_candidates(self) -> None:
+        @autotune_launch_param("split_k", (4, 1, 2))
+        def launch(x, *, split_k):
+            if split_k == 4:
+                raise OutOfResources(106496, 101376, "shared memory")
+            return _toy_launch.__wrapped__(x, 16, split_k=split_k)
+
+        with mock.patch.object(
+            launch_params,
+            "time_with_cuda_graph_us",
+            side_effect=torch.OutOfMemoryError("oom"),
+        ) as graph_timing, autotune_launch_params() as stats:
+            launch(self.x)
+        # Both attempts run out of memory after rejecting split_k=4.
+        self.assertEqual(graph_timing.call_count, 2)
+        self.assertEqual((stats.out_of_memory, stats.untimed, _CALLS[-1]), (1, 0, 1))
+
     def test_no_legal_candidate_raises(self) -> None:
         with autotune_launch_params(), self.assertRaisesRegex(
             ValueError, "no legal split_k"
