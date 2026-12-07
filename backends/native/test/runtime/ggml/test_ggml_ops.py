@@ -27,6 +27,7 @@ from executorch.backends.native.examples.hf_llm.export_hf_llm import (
     LastTokenLM,
     native_gdn_rules,
 )
+from executorch.backends.native.test.samples import conv3d
 from executorch.backends.native.test.samples.core_ops import _ScalarTensor
 from executorch.exir.native import to_native
 from executorch.extension.llm.export.gguf import ExportableGGUFTensor
@@ -1057,11 +1058,11 @@ class GgmlOpsTest(unittest.TestCase):
         self._check(Lambda(lambda x: x.permute(1, 0) + 1.0), (torch.randn(2, 3),))
 
     def test_rank5_with_a_leading_dim_above_one_is_refused(self):
-        with self.assertRaisesRegex(AssertionError, "extra leading dim to be 1"):
+        with self.assertRaisesRegex(AssertionError, "flattened logical high-rank"):
             self._check(Lambda(lambda x: x * 2.0), (torch.randn(2, 1, 2, 3, 4),))
 
-    def test_rank5_permute_moving_its_leading_one_inward_is_refused(self):
-        with self.assertRaisesRegex(AssertionError, "leading 1s in front"):
+    def test_rank5_permute_then_arithmetic_is_refused(self):
+        with self.assertRaisesRegex(AssertionError, "flattened logical high-rank"):
             self._check(
                 Lambda(lambda x: x.permute(1, 0, 2, 3, 4) * 2.0),
                 (torch.randn(1, 2, 3, 4, 5),),
@@ -1078,7 +1079,7 @@ class GgmlOpsTest(unittest.TestCase):
                 self._check(Lambda(fn), (torch.randn(1, 2, 3, 4, 5),))
 
     def test_rank5_cat_along_a_folded_leading_one_is_refused(self):
-        with self.assertRaisesRegex(AssertionError, "folded away above rank 4"):
+        with self.assertRaisesRegex(AssertionError, "flattened logical high-rank"):
             self._check(
                 Lambda(lambda x, y: torch.cat([x, y], 0)),
                 (torch.randn(1, 2, 3, 4, 5), torch.randn(1, 2, 3, 4, 5)),
@@ -1438,6 +1439,165 @@ class GgmlOpsTest(unittest.TestCase):
                 )
                 self.assertGreater(ops["SQRT"], 0)
                 self.assertEqual(ops["CPY"], 0)
+
+    def test_conv3d_patch_projection(self):
+        for batch, kernel, channels, out in (
+            (1, (2, 14, 14), 3, 32),
+            (5, (2, 14, 14), 3, 32),
+            (3, (1, 1, 1), 1, 1),
+            (4, (2, 3, 5), 2, 7),
+        ):
+            with self.subTest(batch=batch, kernel=kernel):
+                model = torch.nn.Conv3d(
+                    channels, out, kernel, stride=kernel, bias=False
+                )
+                ops = collections.Counter()
+                self._check(
+                    model,
+                    (torch.randn(batch, channels, *kernel),),
+                    graph_ops=ops,
+                    **_MATMUL_TOL,
+                )
+                self.assertGreater(ops["MUL_MAT"], 0)
+                self.assertEqual(ops["IM2COL"], 0)
+                self.assertEqual([op for op in ops if "CUSTOM" in op], [])
+
+    def test_conv3d_strided_patch(self):
+        weight = torch.randn(7, 3, 2, 3, 5)
+        self._check(
+            Lambda(
+                lambda x: F.conv3d(x.permute(0, 4, 1, 2, 3), weight, stride=(2, 3, 5))
+            ),
+            (torch.randn(4, 2, 3, 5, 3),),
+            **_MATMUL_TOL,
+        )
+
+    def test_conv3d_single_window_at_any_stride(self):
+        self._check(
+            torch.nn.Conv3d(3, 6, (2, 3, 5), stride=(1, 3, 7), bias=False),
+            (torch.randn(2, 3, 2, 3, 5),),
+            **_MATMUL_TOL,
+        )
+
+    def test_conv3d_half_checkpoint_cast(self):
+        class HalfCheckpoint(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("weight", torch.randn(7, 3, 2, 3, 5).half())
+
+            def forward(self, x):
+                return F.conv3d(x, self.weight.to(x.dtype), stride=(2, 3, 5))
+
+        model = HalfCheckpoint()
+        self.assertEqual(model.weight.dtype, torch.float16)
+        self._check(model, (torch.randn(4, 3, 2, 3, 5),), **_MATMUL_TOL)
+
+    def test_conv3d_rejects_outside_patch_scope(self):
+        kernel = (2, 3, 5)
+        cases = {
+            "multiple_patches": ({"stride": kernel}, (2, 3, 4, 3, 5)),
+            "padding": ({"stride": kernel, "padding": 1}, (2, 3, 2, 3, 5)),
+            "dilation": ({"stride": kernel, "dilation": 2}, (2, 3, 3, 5, 9)),
+            "groups": ({"stride": kernel, "groups": 3}, (2, 3, 2, 3, 5)),
+            "bias": ({"stride": kernel, "bias": True}, (2, 3, 2, 3, 5)),
+        }
+        for name, (kwargs, shape) in cases.items():
+            with self.subTest(case=name), self.assertRaisesRegex(
+                AssertionError, "Conv3d supports only kernel-sized"
+            ):
+                args = {"bias": False} | kwargs
+                self._check(
+                    torch.nn.Conv3d(3, 6, kernel, **args), (torch.randn(shape),)
+                )
+        with self.assertRaisesRegex(AssertionError, "non-transposed"):
+            self._check(
+                torch.nn.ConvTranspose3d(3, 6, kernel, bias=False),
+                (torch.randn(2, 3, 2, 3, 5),),
+            )
+
+    def test_conv3d_refuses_half_activations_without_cast(self):
+        with self.assertRaisesRegex(AssertionError, "F32 tensors only"):
+            self._check(
+                torch.nn.Conv3d(3, 6, (2, 3, 5), stride=(2, 3, 5), bias=False).half(),
+                (torch.randn(2, 3, 2, 3, 5).half(),),
+            )
+
+    def test_conv3d_dynamic_patch_replay(self):
+        model = torch.nn.Conv3d(3, 16, (2, 3, 5), stride=(2, 3, 5), bias=False).eval()
+        steps = [(torch.randn(n, 3, 2, 3, 5),) for n in (5, 1, 9, 5)]
+        ep = torch.export.export(
+            model, steps[0], dynamic_shapes={"input": {0: Dim("patches", min=1, max=9)}}
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            outdir = Path(tmp)
+            package = outdir / "conv3d.ptn"
+            to_native(ep).save(str(package))
+            for cache in (2, 0):
+                with self.subTest(cache=cache):
+                    got = _run_ggml(
+                        package, steps, outdir, 1, resize=True, max_cached_graphs=cache
+                    )
+                    self.assertEqual(len(got), len(steps))
+                    for xs, [(raw, shape)] in zip(steps, got, strict=True):
+                        with torch.no_grad():
+                            expected = model(*xs)
+                        self.assertEqual(shape, tuple(expected.shape))
+                        torch.testing.assert_close(
+                            torch.frombuffer(
+                                bytearray(raw), dtype=torch.float32
+                            ).reshape(shape),
+                            expected,
+                            **_MATMUL_TOL,
+                        )
+
+    def test_high_rank_permute_and_expand(self):
+        for rank in range(5, 10):
+            with self.subTest(rank=rank):
+                self._check(
+                    Lambda(lambda x: x.permute(tuple(reversed(range(x.ndim))))),
+                    (torch.randn((2,) * rank),),
+                    atol=0,
+                    rtol=0,
+                )
+        self._check(
+            Lambda(lambda x: x.expand(2, 3, 2, 4, 2, 3, 2, 3, 2)),
+            (torch.randn(1, 3, 1, 4, 1, 3, 1, 3, 1),),
+            atol=0,
+            rtol=0,
+        )
+
+    def test_high_rank_unflatten_squeeze_cast(self):
+        self._check(
+            Lambda(
+                lambda x: x.reshape(2, 2, 2, 2, 2)
+                .unsqueeze(2)
+                .to(torch.float16)
+                .squeeze(2)
+                .reshape(4, 8)
+            ),
+            (torch.randn(4, 8),),
+            atol=0,
+            rtol=0,
+        )
+
+    def test_high_rank_unsupported_consumers_are_refused(self):
+        x = torch.randn(2, 2, 2, 2, 2)
+        consumers = {
+            "add": lambda x: x + x,
+            "sum": lambda x: x.sum(2),
+            "slice": lambda x: x[:, 1:],
+            "cat": lambda x: torch.cat((x, x), 0),
+            "linear": lambda x: F.linear(x, torch.ones(3, 2)),
+        }
+        for name, fn in consumers.items():
+            with self.subTest(op=name), self.assertRaisesRegex(
+                AssertionError, "flattened logical high-rank"
+            ):
+                self._check(Lambda(fn), (x,))
+
+    def test_high_rank_above_nine_is_refused(self):
+        with self.assertRaisesRegex(AssertionError, "logical rank at most 9"):
+            self._check(Lambda(lambda x: x.reshape((2,) * 10)), (torch.randn(32, 32),))
 
     def test_conv2d(self):
         self._check(
