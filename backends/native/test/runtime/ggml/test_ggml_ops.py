@@ -1839,6 +1839,61 @@ class GgmlOpsTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "empty dimension"):
             self._check(Lambda(lambda x: torch.softmax(x, -1)), (torch.randn(2, 0),))
 
+    def test_index_select(self):
+        x = torch.randn(3, 4, 5)
+        for dim in (0, 1, -1):
+            index = torch.tensor([2, 0, 2]) if dim != 1 else torch.tensor([3, 1])
+            with self.subTest(dim=dim, index="input"):
+                self._check(
+                    Lambda(lambda x, i, dim=dim: torch.index_select(x, dim, i)),
+                    (x, index),
+                )
+            with self.subTest(dim=dim, index="constant"):
+                self._check(
+                    Lambda(
+                        lambda x, dim=dim, index=index: torch.index_select(
+                            x, dim, index.clone()
+                        )
+                    ),
+                    (x,),
+                )
+
+    def test_index_select_rejects_out_of_range_indices(self):
+        model = Lambda(lambda x, i: torch.index_select(x, 1, i))
+        x = torch.randn(2, 4)
+        ep = torch.export.export(model, (x, torch.tensor([0, 3])))
+        with tempfile.TemporaryDirectory() as tmp:
+            outdir = Path(tmp)
+            package = outdir / "model.ptn"
+            to_native(ep).save(str(package))
+            # The second run replays the first run's graph.
+            steps = [(x, torch.tensor([0, 3])), (x, torch.tensor([0, 4]))]
+            with self.assertRaisesRegex(AssertionError, "row index is outside"):
+                _run_ggml(package, steps, outdir, 1)
+
+    def test_copy_of_an_integer_constant_checks_that_f32_holds_it(self):
+        class CopyConstant(torch.nn.Module):
+            def __init__(self, values):
+                super().__init__()
+                self.register_buffer("values", torch.tensor(values))
+
+            def forward(self, i):
+                t = i + 1
+                t.copy_(self.values)
+                return t
+
+        i = torch.tensor([5, 6])
+        self._check(CopyConstant([1, 2]), (i,))
+        with self.assertRaisesRegex(AssertionError, "constant outside"):
+            self._check(CopyConstant([1, (1 << 24) + 1]), (i,))
+
+    def test_index_select_of_empty_dims_is_refused(self):
+        with self.assertRaisesRegex(AssertionError, "empty"):
+            self._check(
+                Lambda(lambda x, i: torch.index_select(x, 1, i)),
+                (torch.randn(2, 4), torch.tensor([], dtype=torch.long)),
+            )
+
     def test_softmax_last_dim(self):
         self._check(
             Lambda(lambda x: torch.softmax(x, dim=-1)),
@@ -1965,6 +2020,29 @@ class GgmlOpsTest(unittest.TestCase):
                     **_MATMUL_TOL,
                 )
                 self.assertGreater(ops[f"MUL_MAT_ID {layout}"], 0)
+
+    def test_repeated_tokens_feed_mul_mat_id_once_with_constant_ids(self):
+        # As above, with the expert ids a constant of the graph, which reaches
+        # check_row_indices as constant row indices.
+        weight = torch.randn(4, 16, 64) / 8
+        ids = torch.tensor([3, 0, 1, 3, 2, 0])
+
+        def interleaved(x):
+            rows = x.repeat_interleave(2, dim=0).unsqueeze(-1)
+            return torch.bmm(weight[ids], rows).squeeze(-1)
+
+        def tiled(x):
+            rows = x.repeat(2, 1).unsqueeze(-1)
+            return torch.bmm(weight[ids], rows).squeeze(-1)
+
+        for name, fn, repeats in (("interleaved", interleaved, 0), ("tiled", tiled, 1)):
+            with self.subTest(name):
+                ops = collections.Counter()
+                self._check(
+                    Lambda(fn), (torch.randn(3, 64),), graph_ops=ops, **_MATMUL_TOL
+                )
+                self.assertGreater(ops["MUL_MAT_ID"], 0)
+                self.assertEqual(ops["REPEAT"] > 0, repeats > 0)
 
     def test_expert_matmul_over_no_ids_is_refused(self):
         # No experts per token flatten to no ids.

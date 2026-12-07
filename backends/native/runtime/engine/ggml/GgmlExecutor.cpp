@@ -2704,11 +2704,10 @@ class GgmlExecutable final : public EngineExecutable {
     if (valid(offgraph_position_)) {
       // The cache rows the step reads, bucketed like masks.
       const int64_t needed = offgraph_step_->rows;
-      out.extents.push_back(
-          std::min<int64_t>(
-              offgraph_storage_->rows,
-              (needed + kKeyExtentBucket - 1) / kKeyExtentBucket *
-                  kKeyExtentBucket));
+      out.extents.push_back(std::min<int64_t>(
+          offgraph_storage_->rows,
+          (needed + kKeyExtentBucket - 1) / kKeyExtentBucket *
+              kKeyExtentBucket));
     }
     return out;
   }
@@ -3172,6 +3171,10 @@ GraphBuilder GgmlExecutable::graph_builder(
       options_.device == GgmlDevice::Gpu,
       options_.exact_topk_for_testing,
       options_.exact_gelu_for_testing,
+      [this](ValueId id) -> std::optional<std::vector<int64_t>> {
+        std::optional<HostInts> c = host_constant(id);
+        return c ? std::optional(std::move(c->data)) : std::nullopt;
+      },
       f32_accumulation_,
       options_.flash_attention != GgmlFlashAttention::Off,
       options_.f32_attention_kv_for_testing,
