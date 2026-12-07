@@ -407,6 +407,11 @@ captured into a CUDA graph), a dynamic `forward_others` for wider steps, and
 device samplers. Without `--use-offgraph-kv-cache` CUDA keeps its in-graph
 prefill and decode export.
 
+**Re-export existing CUDA batched-sequence models** (`--kv-layout sequence`)
+when updating the runtime: the compiled `seq_info` buffer now has five fields
+instead of four. Export a new `.pte` and its matching `.ptd` together. The CUDA
+cell layout is unaffected.
+
 ```sh
 python -m executorch.examples.models.muse_glimmer.export.export_solo \
   --backend cuda \

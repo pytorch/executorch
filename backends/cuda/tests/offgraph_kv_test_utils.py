@@ -30,16 +30,20 @@ BATCHED_SEQUENCE_STEPS = (
 
 def batched_sequence_plan(seq_ids, position, width, max_segments, scratch):
     """The runtime's step buffers, sequence s in column s: each token's column
-    and one (q_start, q_len, col, kv_end) row per run of one sequence."""
+    and one (q_start, q_len, col, kv_end, physical_columns) row per run of one
+    sequence. The physical pitch is the scratch column plus one."""
     seq_cols = seq_ids + [scratch] * (width - len(seq_ids))
     segments, start, positions = [], 0, position.tolist()
+    pitch = scratch + 1
     while start < len(seq_ids):
         end = start
         while end < len(seq_ids) and seq_ids[end] == seq_ids[start]:
             end += 1
-        segments.append((start, end - start, seq_ids[start], positions[end - 1] + 1))
+        segments.append(
+            (start, end - start, seq_ids[start], positions[end - 1] + 1, pitch)
+        )
         start = end
-    info = segments + [(0, 0, 0, 0)] * (max_segments - len(segments))
+    info = segments + [(0, 0, 0, 0, pitch)] * (max_segments - len(segments))
     return (
         torch.tensor(seq_cols, dtype=torch.long, device="cuda"),
         torch.tensor(info, dtype=torch.int32, device="cuda"),

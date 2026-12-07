@@ -282,6 +282,7 @@ def _q4_gs32_zpf16_kv_store_kernel(
     V_ptr,
     POS_ptr,
     COL_ptr,
+    COLUMNS_ptr,
     KS,
     VS,
     stride_kb,
@@ -295,7 +296,6 @@ def _q4_gs32_zpf16_kv_store_kernel(
     H,
     S,
     rows,
-    columns,
     eps: tl.float32,
     NORM_K: tl.constexpr,
     D: tl.constexpr,
@@ -308,6 +308,7 @@ def _q4_gs32_zpf16_kv_store_kernel(
     h = bh % H
     # torch.remainder: a non-negative row for any position.
     slot = tl.load(POS_ptr + t) % rows
+    columns = tl.load(COLUMNS_ptr)
     slot = tl.where(slot < 0, slot + rows, slot) * columns + tl.load(COL_ptr + t)
     live = (slot >= 0) & (slot < S)
     row = ((b * S + slot).to(tl.int64) * H + h) * ROW
@@ -334,7 +335,7 @@ def q4_gs32_zpf16_kv_store(
     v_storage: torch.Tensor,
     seq_cols: torch.Tensor,
     rows: int,
-    columns: int,
+    columns: torch.Tensor,
     k_norm_eps: Optional[float] = None,
 ) -> None:
     """Quantize BF16 ``k``/``v`` [B, H_kv, T, D] (any strides) to q4_gs32_zpf16 and
@@ -342,7 +343,10 @@ def q4_gs32_zpf16_kv_store(
 
     The row is ``positions[t]`` modulo ``rows`` (as ``torch.remainder``),
     times ``columns`` plus ``seq_cols[t]``: the batched-sequence layout's
-    ``[rows, columns]`` slots. Tokens at rows outside [0, S) are not written.
+    ``[rows, columns]`` slots. ``columns`` is a one-element int32 tensor on the
+    device, read by the kernel, so a compiled or captured store follows the
+    physical width the runtime sets. Tokens at rows outside [0, S) are not
+    written.
     Each ``seq_cols[t]`` must lie in [0, ``columns``), and no two tokens may
     write one row of a live column, since their bytes would mix; the last
     column is the layout's scratch, which every padding token of a static step
@@ -368,6 +372,8 @@ def q4_gs32_zpf16_kv_store(
         or k_storage.storage_offset() % 4
         or v_storage.storage_offset() % 4
         or not all(i.shape == (T,) and i.is_contiguous() for i in (positions, seq_cols))
+        or columns.shape != (1,)
+        or columns.dtype != torch.int32
         or rows <= 0
         or D < fmt.min_head_dim
         or D & (D - 1)
@@ -380,16 +386,18 @@ def q4_gs32_zpf16_kv_store(
             "q4_gs32_zpf16_kv_store: BF16 k and v [B, H_kv, T, D] (D a power of two >= "
             "32, at most 256 with k_norm_eps), contiguous uint8 storage "
             "[B, S, H_kv, D/2 + D/8] starting on a 4-byte boundary, contiguous "
-            "[T] positions and seq_cols, rows > 0 and k_norm_eps >= 0"
+            "[T] positions and seq_cols, int32 [1] columns, rows > 0 and "
+            "k_norm_eps >= 0"
         )
     if not is_fake(positions) and not torch.cuda.is_current_stream_capturing():
-        if columns <= 0 or not bool(((seq_cols >= 0) & (seq_cols < columns)).all()):
+        width = int(columns.item())
+        if width <= 0 or not bool(((seq_cols >= 0) & (seq_cols < width)).all()):
             raise ValueError(
                 "q4_gs32_zpf16_kv_store: columns must be positive and every "
                 "seq_cols in [0, columns)"
             )
-        slots = torch.remainder(positions, rows) * columns + seq_cols
-        live = (slots >= 0) & (slots < k_storage.shape[1]) & (seq_cols != columns - 1)
+        slots = torch.remainder(positions, rows) * width + seq_cols
+        live = (slots >= 0) & (slots < k_storage.shape[1]) & (seq_cols != width - 1)
         written = slots[live]
         if written.unique().numel() != written.numel():
             raise ValueError("q4_gs32_zpf16_kv_store: two tokens write one storage row")
@@ -398,6 +406,7 @@ def q4_gs32_zpf16_kv_store(
         v,
         positions,
         seq_cols,
+        columns,
         k_storage,
         v_storage,
         k.stride(0),
@@ -411,7 +420,6 @@ def q4_gs32_zpf16_kv_store(
         H,
         k_storage.shape[1],
         rows,
-        columns,
         0.0 if k_norm_eps is None else float(k_norm_eps),
         NORM_K=k_norm_eps is not None,
         D=D,

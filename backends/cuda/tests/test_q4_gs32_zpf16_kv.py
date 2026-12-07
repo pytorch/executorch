@@ -46,6 +46,11 @@ from executorch.backends.cuda.triton.kernels.quant_kv import (
 HEAD_DIMS = (32, 64, 128, 256)
 
 
+def _columns(n):
+    """The store's physical column count, as the device tensor it reads."""
+    return torch.tensor([n], dtype=torch.int32, device="cuda")
+
+
 def _qdq(x, group_size):
     """The format's defining quantize-dequantize, op by op."""
     rows = x.float().reshape(-1, group_size)
@@ -287,7 +292,9 @@ class StoreTest(unittest.TestCase):
     def _store_in_order(self, k, v, k_rows, v_rows):
         T = k.shape[2]
         pos = torch.arange(T, device="cuda")
-        q4_gs32_zpf16_kv_store(k, v, pos, k_rows, v_rows, torch.zeros_like(pos), T, 1)
+        q4_gs32_zpf16_kv_store(
+            k, v, pos, k_rows, v_rows, torch.zeros_like(pos), T, _columns(1)
+        )
 
     def test_store_bytes_match_the_reference(self) -> None:
         for head_dim in HEAD_DIMS:
@@ -311,7 +318,7 @@ class StoreTest(unittest.TestCase):
         rows = torch.zeros(1, 3, 1, 40, device="cuda", dtype=torch.uint8)
         pos = torch.arange(3, device="cuda")
         q4_gs32_zpf16_kv_store(
-            x, x, pos, rows, rows.clone(), torch.zeros_like(pos), 3, 1
+            x, x, pos, rows, rows.clone(), torch.zeros_like(pos), 3, _columns(1)
         )
         self.assertEqual(rows[0, :, 0].tolist(), _CODEC_BYTES)
 
@@ -360,7 +367,14 @@ class StoreTest(unittest.TestCase):
             k_buf = torch.zeros(1, S + 1, 2, 40, device=dev, dtype=torch.uint8)
             v_buf = torch.zeros_like(k_buf)
             q4_gs32_zpf16_kv_store(
-                k, v, position, k_buf[:, :S], v_buf[:, :S], cols, rows, columns
+                k,
+                v,
+                position,
+                k_buf[:, :S],
+                v_buf[:, :S],
+                cols,
+                rows,
+                _columns(columns),
             )
             target = torch.remainder(position, rows) * columns + cols
             live = target < S
@@ -369,6 +383,46 @@ class StoreTest(unittest.TestCase):
                 expected = torch.zeros_like(buf)
                 expected[0, target[live]] = ref[0].transpose(0, 1)[live]
                 self.assertTrue(torch.equal(buf, expected), (rows, columns, S))
+
+    def test_captured_store_reads_the_current_columns(self) -> None:
+        # The column count is read on the device, so one captured store writes
+        # at whatever physical width the runtime sets before each replay, with
+        # and without the fused K norm.
+        k, v, k_ref, v_ref = self._kv(64)
+        T = 8
+        k, v, k_ref, v_ref = k[:, :, :T], v[:, :, :T], k_ref[:, :, :T], v_ref[:, :, :T]
+        position = torch.arange(T, device="cuda") + 5
+        cols = torch.tensor([0, 1, 0, 1, 0, 1, 0, 1], device="cuda")
+        rows = 16
+        for eps in (None, 1e-5):
+            ks = torch.zeros(1, rows * 9, 2, 40, device="cuda", dtype=torch.uint8)
+            vs = torch.zeros_like(ks)
+            columns = _columns(9)
+            q4_gs32_zpf16_kv_store(k, v, position, ks, vs, cols, rows, columns, eps)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                q4_gs32_zpf16_kv_store(k, v, position, ks, vs, cols, rows, columns, eps)
+            for width in (3, 2, 9):
+                ks.zero_()
+                vs.zero_()
+                columns.fill_(width)
+                graph.replay()
+                eager_k = torch.zeros_like(ks)
+                eager_v = torch.zeros_like(vs)
+                q4_gs32_zpf16_kv_store(
+                    k, v, position, eager_k, eager_v, cols, rows, columns, eps
+                )
+                self.assertTrue(torch.equal(ks, eager_k), (eps, width))
+                self.assertTrue(torch.equal(vs, eager_v), (eps, width))
+                target = (position % rows) * width + cols
+                self.assertTrue(ks[0, target].any(-1).any(-1).all())
+                if eps is None:
+                    self.assertTrue(
+                        torch.equal(ks[0, target], k_ref[0].transpose(0, 1))
+                    )
+                    self.assertTrue(
+                        torch.equal(vs[0, target], v_ref[0].transpose(0, 1))
+                    )
 
     def test_store_rejects_invalid_operands(self) -> None:
         k, v, _, _ = self._kv(64)
@@ -380,22 +434,25 @@ class StoreTest(unittest.TestCase):
         shifted = shifted[2:].view(1, T, 2, 40)
         cases = {
             "fp32 K/V": lambda: q4_gs32_zpf16_kv_store(
-                k.float(), v.float(), pos, ks, ks.clone(), cols, T, 1
+                k.float(), v.float(), pos, ks, ks.clone(), cols, T, _columns(1)
             ),
             "row width": lambda: q4_gs32_zpf16_kv_store(
-                k, v, pos, ks[..., :36], ks[..., :36].clone(), cols, T, 1
+                k, v, pos, ks[..., :36], ks[..., :36].clone(), cols, T, _columns(1)
             ),
             "BF16 storage": lambda: q4_gs32_zpf16_kv_store(
-                k, v, pos, ks.bfloat16(), ks.bfloat16(), cols, T, 1
+                k, v, pos, ks.bfloat16(), ks.bfloat16(), cols, T, _columns(1)
             ),
             "unaligned storage": lambda: q4_gs32_zpf16_kv_store(
-                k, v, pos, shifted, shifted, cols, T, 1
+                k, v, pos, shifted, shifted, cols, T, _columns(1)
             ),
             "seq_cols shape": lambda: q4_gs32_zpf16_kv_store(
-                k, v, pos, ks, ks.clone(), cols[:3], 8, 3
+                k, v, pos, ks, ks.clone(), cols[:3], 8, _columns(3)
             ),
             "rows": lambda: q4_gs32_zpf16_kv_store(
-                k, v, pos, ks, ks.clone(), cols, 0, 1
+                k, v, pos, ks, ks.clone(), cols, 0, _columns(1)
+            ),
+            "int64 columns": lambda: q4_gs32_zpf16_kv_store(
+                k, v, pos, ks, ks.clone(), cols, T, _columns(1).long()
             ),
         }
         for name, store in cases.items():
@@ -415,16 +472,20 @@ class StoreTest(unittest.TestCase):
             position = torch.tensor(position, device="cuda")
             with self.assertRaisesRegex(ValueError, "two tokens write one storage row"):
                 q4_gs32_zpf16_kv_store(
-                    k, v, position, storage, storage.clone(), cols, 8, 2
+                    k, v, position, storage, storage.clone(), cols, 8, _columns(2)
                 )
         # A row past the storage is not written, so tokens may share it.
         position = torch.tensor([20, 60], device="cuda")
-        q4_gs32_zpf16_kv_store(k, v, position, storage, storage.clone(), cols, 40, 2)
+        q4_gs32_zpf16_kv_store(
+            k, v, position, storage, storage.clone(), cols, 40, _columns(2)
+        )
         self.assertFalse(storage.any())
         # Padding tokens of a static step all write the scratch column.
         position = torch.zeros(2, dtype=torch.long, device="cuda")
         scratch = torch.ones_like(cols)
-        q4_gs32_zpf16_kv_store(k, v, position, storage, storage.clone(), scratch, 8, 2)
+        q4_gs32_zpf16_kv_store(
+            k, v, position, storage, storage.clone(), scratch, 8, _columns(2)
+        )
         self.assertTrue(storage[0, 1].any())
         self.assertFalse(storage[0, 0].any() or storage[0, 2:].any())
 
@@ -441,7 +502,7 @@ class StoreTest(unittest.TestCase):
                 ValueError, r"seq_cols in \[0, columns\)"
             ):
                 q4_gs32_zpf16_kv_store(
-                    k, v, position, storage, storage.clone(), cols, 8, columns
+                    k, v, position, storage, storage.clone(), cols, 8, _columns(columns)
                 )
         self.assertFalse(storage.any())
 
@@ -521,7 +582,7 @@ def _stored(k, v, k_norm_eps=None, position=None, seq_cols=None, rows=0, columns
     )
     v_rows = k_rows.clone()
     q4_gs32_zpf16_kv_store(
-        k, v, position, k_rows, v_rows, seq_cols, rows, columns, k_norm_eps
+        k, v, position, k_rows, v_rows, seq_cols, rows, _columns(columns), k_norm_eps
     )
     return k_rows, v_rows
 
