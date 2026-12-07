@@ -52,6 +52,17 @@ class TestGenMaxKernelNum(unittest.TestCase):
     def test_counts_prim_ops_from_source(self) -> None:
         self.assertEqual(_count_prim_ops(self.prim_ops_source), 3)
 
+    def test_counts_const_and_constexpr_prim_ops_from_source(self) -> None:
+        for qualifier in ("const", "constexpr"):
+            qualified_source = self.tmp / f"{qualifier}_prim_ops.cpp"
+            qualified_source.write_text(
+                PRIM_OPS_STUB.replace(
+                    "static Kernel prim_ops[]",
+                    f"static {qualifier} Kernel prim_ops[]",
+                )
+            )
+            self.assertEqual(_count_prim_ops(qualified_source), 3)
+
     def test_counts_prim_ops_errors_when_array_missing(self) -> None:
         empty = self.tmp / "empty.cpp"
         empty.write_text("// no kernels here\n")

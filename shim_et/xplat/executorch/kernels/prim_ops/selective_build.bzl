@@ -52,6 +52,7 @@ def prim_ops_registry_selective(name, selected_prim_ops_header_target, aten_suff
             "//executorch/runtime/core:evalue" + aten_suffix,
             "//executorch/runtime/kernel:operator_registry" + aten_suffix,
             "//executorch/runtime/kernel:kernel_includes" + aten_suffix,
+            "//executorch/runtime/platform:compiler",
         ],
         **kwargs
     )

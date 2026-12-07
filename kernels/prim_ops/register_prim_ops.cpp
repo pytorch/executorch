@@ -11,6 +11,7 @@
 #include <executorch/runtime/core/evalue.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 #include <executorch/runtime/kernel/operator_registry.h>
+#include <executorch/runtime/platform/compiler.h>
 
 /*
 For internal builds using buck rules, the target that depends on
@@ -26,7 +27,9 @@ name unlike the header files above.
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
+#include <type_traits>
 
 using torch::executor::function::et_copy_index;
 
@@ -36,131 +39,348 @@ namespace function {
 
 namespace {
 
-#define __ET_PRIM_OP_ERROR_IMPL(a, b, context) \
-  else {                                       \
-    ET_KERNEL_CHECK_MSG(                       \
-        context,                               \
-        false,                                 \
-        InvalidType,                           \
-        /* void */,                            \
-        "%zu, %zu",                            \
-        (size_t)a.tag,                         \
-        (size_t)b.tag);                        \
-  }
-
-#define __NUMBER_ET_PRIM_OP_IMPL(operator, stack, context) \
-  EValue& a = *stack[0];                                   \
-  EValue& b = *stack[1];                                   \
-  EValue& out = *stack[2];                                 \
-  if (a.isInt() && b.isInt()) {                            \
-    out = EValue(a.toInt() operator b.toInt());            \
-  } else if (a.isDouble() && b.isDouble()) {               \
-    out = EValue(a.toDouble() operator b.toDouble());      \
-  } else if (a.isInt() && b.isDouble()) {                  \
-    out = EValue(a.toInt() operator b.toDouble());         \
-  } else if (a.isDouble() && b.isInt()) {                  \
-    out = EValue(a.toDouble() operator b.toInt());         \
-  }
-
-#define __ET_PRIM_OP_NUM_ARGS_CHECK_IMPL(stack, context) \
-  ET_KERNEL_CHECK_MSG(                                   \
-      context,                                           \
-      stack.size() == 3,                                 \
-      InvalidProgram,                                    \
-      /* void */,                                        \
-      "Expected %zu args, got %zu",                      \
-      (size_t)3,                                         \
+[[maybe_unused]] bool check_stack_size(
+    KernelRuntimeContext& context,
+    Span<EValue*> stack,
+    size_t expected) {
+  ET_KERNEL_CHECK_MSG(
+      context,
+      stack.size() == expected,
+      InvalidProgram,
+      false,
+      "Expected %zu args, got %zu",
+      expected,
       stack.size());
+  return true;
+}
 
-#define ALGEBRA_ET_PRIM_OP(operator, stack, context) \
-  __ET_PRIM_OP_NUM_ARGS_CHECK_IMPL(stack, context)   \
-  __NUMBER_ET_PRIM_OP_IMPL(operator, stack, context) \
-  __ET_PRIM_OP_ERROR_IMPL(a, b, context)
-
-#define BOOLEAN_ET_PRIM_OP(operator, stack, context) \
-  __ET_PRIM_OP_NUM_ARGS_CHECK_IMPL(stack, context)   \
-  __NUMBER_ET_PRIM_OP_IMPL(operator, stack, context) \
-  else if (a.isBool() && b.isBool()) {               \
-    out = EValue(a.toBool() operator b.toBool());    \
-  }                                                  \
-  __ET_PRIM_OP_ERROR_IMPL(a, b, context)
+[[maybe_unused]] void fail_invalid_binary_type(
+    KernelRuntimeContext& context,
+    [[maybe_unused]] const EValue& a,
+    [[maybe_unused]] const EValue& b) {
+  ET_KERNEL_CHECK_MSG(
+      context,
+      false,
+      InvalidType,
+      /* void */,
+      "%zu, %zu",
+      static_cast<size_t>(a.tag),
+      static_cast<size_t>(b.tag));
+}
 
 // For int/int operands, division by zero is an error. INT64_MIN // -1 has no
 // int64 result; like the portable floor_divide kernel, it wraps to INT64_MIN.
-void floor_div_int(
+[[maybe_unused]] void floor_div_int(
     KernelRuntimeContext& context,
     int64_t a,
     int64_t b,
     EValue& out) {
   ET_KERNEL_CHECK_MSG(
       context, b != 0, InvalidArgument, /* void */, "Integer division by zero");
-  if (a == std::numeric_limits<int64_t>::min() && b == -1) {
-    out = EValue(a);
-    return;
+  int64_t res = a;
+  if (!(a == std::numeric_limits<int64_t>::min() && b == -1)) {
+    const int64_t quot = a / b;
+    res = ((a < 0) != (b < 0) && (a % b != 0)) ? quot - 1 : quot;
   }
-  const int64_t quot = a / b;
-  if ((a < 0) == (b < 0)) {
-    out = EValue(quot);
-    return;
-  }
-  const int64_t rem = a % b;
-  out = EValue(rem ? quot - 1 : quot);
+  out = EValue(res);
 }
 
-void floor_div_double(double a, double b, EValue& out) {
+/**
+ * Python's __floordiv__ operator is more complicated than just floor(a / b).
+ * It aims to maintain the property: a == (a // b) * b + remainder(a, b) which
+ * can otherwise fail due to rounding errors in the remainder. So, instead it is
+ * calculated as: a // b = (a - remainder(a, b)) / b with additional fix-ups.
+ */
+[[maybe_unused]] void floor_div_double(double a, double b, EValue& out) {
+  double res;
   if (b == 0) {
-    out = EValue(std::signbit(a) ? -INFINITY : INFINITY);
-    return;
+    res = std::signbit(a) ? -INFINITY : INFINITY;
+  } else {
+    const auto mod = std::fmod(a, b);
+    const auto div = (a - mod) / b;
+    res = ((mod != 0) && std::signbit(b) != std::signbit(mod)) ? div - 1 : div;
   }
-  const auto mod = std::fmod(a, b);
-  auto div = (a - mod) / b;
-  if ((mod != 0) && std::signbit(b) != std::signbit(mod)) {
-    out = EValue(div - 1);
-    return;
-  }
-  out = EValue(div);
+  out = EValue(res);
 }
 
 // Python's % takes the sign of the divisor, C++'s % the sign of the dividend.
-void python_mod(
-    KernelRuntimeContext& context,
-    int64_t a,
-    int64_t b,
-    EValue& out) {
+[[maybe_unused]] void
+python_mod(KernelRuntimeContext& context, int64_t a, int64_t b, EValue& out) {
   ET_KERNEL_CHECK_MSG(
       context, b != 0, InvalidArgument, /* void */, "Integer modulo by zero");
+  int64_t res = 0;
   // Any value mod -1 is 0, and INT64_MIN % -1 overflows in C++.
-  if (b == -1) {
-    out = EValue(int64_t{0});
-    return;
+  if (b != -1) {
+    const int64_t rem = a % b;
+    res = (rem != 0 && (rem < 0) != (b < 0)) ? rem + b : rem;
   }
-  const int64_t rem = a % b;
-  out = EValue((rem != 0 && (rem < 0) != (b < 0)) ? rem + b : rem);
+  out = EValue(res);
 }
 
-static Kernel prim_ops[] = {
+// Round half to even to match Python round(). Need an explicit implementation
+// as not all platforms support fenv rounding modes.
+// See https://codeyarns.com/tech/2018-08-17-how-to-round-half-to-even.html
+[[maybe_unused]] double round_half_to_even(double val) {
+  const auto r = std::round(val);
+  const auto d = r - val;
+  // When |r - val| == 0.5, |val| < 2^52 in IEEE 754 double, so r is an exact
+  // integer within int64_t range and its parity can be tested without fmod.
+  if (std::abs(d) != 0.5 || (static_cast<int64_t>(r) % 2) == 0) {
+    return r;
+  }
+  return val - d;
+}
+
+[[maybe_unused]] bool try_as_double(const EValue& v, double& out) {
+  if (v.isInt()) {
+    out = static_cast<double>(v.toInt());
+    return true;
+  }
+  if (v.isDouble()) {
+    out = v.toDouble();
+    return true;
+  }
+  return false;
+}
+
+// Comparison ops are grouped at the end (>= Eq) so is_comparison_op() compiles
+// to a single unsigned comparison.
+enum class BinaryScalarOp : uint8_t {
+  Add,
+  Sub,
+  Mul,
+  Truediv,
+  Eq,
+  Gt,
+  Lt,
+  Ge,
+  Le,
+};
+
+[[maybe_unused]] constexpr bool is_comparison_op(BinaryScalarOp op) {
+  return static_cast<uint8_t>(op) >= static_cast<uint8_t>(BinaryScalarOp::Eq);
+}
+
+template <typename T>
+inline bool apply_compare(T a, T b, BinaryScalarOp op) {
+  switch (op) {
+    case BinaryScalarOp::Eq:
+      return a == b;
+    case BinaryScalarOp::Gt:
+      return a > b;
+    case BinaryScalarOp::Lt:
+      return a < b;
+    case BinaryScalarOp::Ge:
+      return a >= b;
+    case BinaryScalarOp::Le:
+      return a <= b;
+    case BinaryScalarOp::Add:
+    case BinaryScalarOp::Sub:
+    case BinaryScalarOp::Mul:
+    case BinaryScalarOp::Truediv:
+      ET_UNREACHABLE();
+  }
+  ET_UNREACHABLE();
+}
+
+[[maybe_unused]] void binary_scalar_op(
+    KernelRuntimeContext& context,
+    Span<EValue*> stack,
+    BinaryScalarOp op) {
+  if (!check_stack_size(context, stack, 3)) {
+    return;
+  }
+  const EValue& a = *stack[0];
+  const EValue& b = *stack[1];
+  EValue& out = *stack[2];
+
+  if (a.isInt() && b.isInt()) {
+    const int64_t ia = a.toInt();
+    const int64_t ib = b.toInt();
+    if (is_comparison_op(op)) {
+      out = EValue(apply_compare<int64_t>(ia, ib, op));
+      return;
+    }
+    int64_t res = 0;
+    switch (op) {
+      case BinaryScalarOp::Add:
+#if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
+    defined(INCLUDE_EXECUTORCH_PRIM_ADD_SCALAR)
+        res = ia + ib;
+        break;
+#else
+        ET_UNREACHABLE();
+#endif
+      case BinaryScalarOp::Sub:
+#if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
+    defined(INCLUDE_EXECUTORCH_PRIM_SUB_SCALAR)
+        res = ia - ib;
+        break;
+#else
+        ET_UNREACHABLE();
+#endif
+      case BinaryScalarOp::Mul:
+#if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
+    defined(INCLUDE_EXECUTORCH_PRIM_MUL_SCALAR)
+        res = ia * ib;
+        break;
+#else
+        ET_UNREACHABLE();
+#endif
+      case BinaryScalarOp::Truediv:
+        // Guard arithmetic cases so selective builds omitting an op do not
+        // pull unused soft-float helpers (e.g. __aeabi_ddiv/__aeabi_dmul).
+#if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
+    defined(INCLUDE_EXECUTORCH_PRIM_TRUEDIV_SCALAR)
+        out = EValue(static_cast<double>(ia) / static_cast<double>(ib));
+        return;
+#else
+        ET_UNREACHABLE();
+#endif
+      case BinaryScalarOp::Eq:
+      case BinaryScalarOp::Gt:
+      case BinaryScalarOp::Lt:
+      case BinaryScalarOp::Ge:
+      case BinaryScalarOp::Le:
+        ET_UNREACHABLE();
+    }
+    out = EValue(res);
+    return;
+  }
+
+  double da = 0.0;
+  double db = 0.0;
+  if (try_as_double(a, da) && try_as_double(b, db)) {
+    if (is_comparison_op(op)) {
+      out = EValue(apply_compare(da, db, op));
+      return;
+    }
+    double res = 0.0;
+    switch (op) {
+      case BinaryScalarOp::Add:
+#if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
+    defined(INCLUDE_EXECUTORCH_PRIM_ADD_SCALAR)
+        res = da + db;
+        break;
+#else
+        ET_UNREACHABLE();
+#endif
+      case BinaryScalarOp::Sub:
+#if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
+    defined(INCLUDE_EXECUTORCH_PRIM_SUB_SCALAR)
+        res = da - db;
+        break;
+#else
+        ET_UNREACHABLE();
+#endif
+      case BinaryScalarOp::Mul:
+#if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
+    defined(INCLUDE_EXECUTORCH_PRIM_MUL_SCALAR)
+        res = da * db;
+        break;
+#else
+        ET_UNREACHABLE();
+#endif
+      case BinaryScalarOp::Truediv:
+#if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
+    defined(INCLUDE_EXECUTORCH_PRIM_TRUEDIV_SCALAR)
+        res = da / db;
+        break;
+#else
+        ET_UNREACHABLE();
+#endif
+      case BinaryScalarOp::Eq:
+      case BinaryScalarOp::Gt:
+      case BinaryScalarOp::Lt:
+      case BinaryScalarOp::Ge:
+      case BinaryScalarOp::Le:
+        ET_UNREACHABLE();
+    }
+    out = EValue(res);
+    return;
+  }
+
+  if (is_comparison_op(op) && a.isBool() && b.isBool()) {
+    out = EValue(apply_compare<int64_t>(
+        static_cast<int64_t>(a.toBool()),
+        static_cast<int64_t>(b.toBool()),
+        op));
+    return;
+  }
+
+  fail_invalid_binary_type(context, a, b);
+}
+
+[[maybe_unused]] void
+sym_minmax_op(KernelRuntimeContext& context, Span<EValue*> stack, bool is_max) {
+  if (!check_stack_size(context, stack, 3)) {
+    return;
+  }
+  const EValue& a = *stack[0];
+  const EValue& b = *stack[1];
+  if (a.isInt() && b.isInt()) {
+    const int64_t ia = a.toInt();
+    const int64_t ib = b.toInt();
+    *stack[2] = EValue(is_max ? std::max(ia, ib) : std::min(ia, ib));
+  } else {
+    ET_KERNEL_CHECK_MSG(
+        context,
+        false,
+        InvalidType,
+        /* void */,
+        "%s only supports int inputs, got %zu, %zu",
+        is_max ? "sym_max" : "sym_min",
+        static_cast<size_t>(a.tag),
+        static_cast<size_t>(b.tag));
+  }
+}
+
+using BinaryIntFn = void (*)(KernelRuntimeContext&, int64_t, int64_t, EValue&);
+
+[[maybe_unused]] void binary_int_op(
+    KernelRuntimeContext& context,
+    Span<EValue*> stack,
+    BinaryIntFn fn) {
+  if (!check_stack_size(context, stack, 3)) {
+    return;
+  }
+  fn(context, stack[0]->toInt(), stack[1]->toInt(), *stack[2]);
+}
+
+[[maybe_unused]] void unary_double_to_int_op(
+    KernelRuntimeContext& context,
+    Span<EValue*> stack,
+    double (*op)(double)) {
+  if (!check_stack_size(context, stack, 2)) {
+    return;
+  }
+  const EValue& a = *stack[0];
+  if (a.isDouble()) {
+    *stack[1] = EValue(static_cast<int64_t>(op(a.toDouble())));
+  } else {
+    ET_KERNEL_CHECK_MSG(
+        context,
+        false,
+        InvalidType,
+        /* void */,
+        "Unsupported DType %zu",
+        static_cast<size_t>(a.tag));
+  }
+}
+
+static const Kernel prim_ops[] = {
 #if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
     defined(INCLUDE_ATEN_SYM_SIZE_INT)
     // aten::sym_size.int(Tensor self, int dim) -> SymInt
     Kernel(
         "aten::sym_size.int",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
-          ET_KERNEL_CHECK_MSG(
-              context,
-              stack.size() == 3,
-              InvalidProgram,
-              /* void */,
-              "Expected %zu args, got %zu",
-              (size_t)3,
-              stack.size());
-          EValue& self = *stack[0];
-          EValue& dim = *stack[1];
-          EValue& out = *stack[2];
-          executorch::aten::Tensor self_tensor =
-              self.to<executorch::aten::Tensor>();
-          int64_t dim_val = dim.to<int64_t>();
-          int64_t size = self_tensor.size(dim_val);
-          out = EValue(size);
+          if (!check_stack_size(context, stack, 3)) {
+            return;
+          }
+          const executorch::aten::Tensor& self_tensor = stack[0]->toTensor();
+          int64_t dim_val = stack[1]->toInt();
+          *stack[2] = EValue(static_cast<int64_t>(self_tensor.size(dim_val)));
         }),
 #endif
 #if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
@@ -169,24 +389,18 @@ static Kernel prim_ops[] = {
     Kernel(
         "aten::_local_scalar_dense",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
-          ET_KERNEL_CHECK_MSG(
-              context,
-              stack.size() == 2,
-              InvalidProgram,
-              /* void */,
-              "Expected %zu args, got %zu",
-              (size_t)2,
-              stack.size());
-          EValue& self = *stack[0];
-          EValue& out = *stack[1];
-          executorch::aten::Tensor self_tensor =
-              self.to<executorch::aten::Tensor>();
+          if (!check_stack_size(context, stack, 2)) {
+            return;
+          }
+          const executorch::aten::Tensor& self_tensor = stack[0]->toTensor();
           ET_KERNEL_CHECK_MSG(
               context,
               self_tensor.numel() >= 1,
               InvalidArgument,
               /* void */,
               "Expected tensor with at least 1 element");
+          EValue& out = *stack[1];
+          const void* data = self_tensor.const_data_ptr();
           ET_SWITCH_REAL_TYPES_AND(
               Bool,
               self_tensor.scalar_type(),
@@ -194,7 +408,14 @@ static Kernel prim_ops[] = {
               "_local_scalar_dense",
               CTYPE,
               [&]() {
-                out = EValue(Scalar(self_tensor.const_data_ptr<CTYPE>()[0]));
+                const CTYPE val = *static_cast<const CTYPE*>(data);
+                if constexpr (std::is_same_v<CTYPE, bool>) {
+                  out = EValue(static_cast<bool>(val));
+                } else if constexpr (std::is_floating_point_v<CTYPE>) {
+                  out = EValue(static_cast<double>(val));
+                } else {
+                  out = EValue(static_cast<int64_t>(val));
+                }
               });
         }),
 #endif
@@ -204,20 +425,11 @@ static Kernel prim_ops[] = {
     Kernel(
         "aten::sym_numel",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
-          ET_KERNEL_CHECK_MSG(
-              context,
-              stack.size() == 2,
-              InvalidProgram,
-              /* void */,
-              "Expected %zu args, got %zu",
-              (size_t)2,
-              stack.size());
-          EValue& self = *stack[0];
-          EValue& out = *stack[1];
-          executorch::aten::Tensor self_tensor =
-              self.to<executorch::aten::Tensor>();
-          int64_t numel = self_tensor.numel();
-          out = EValue(numel);
+          if (!check_stack_size(context, stack, 2)) {
+            return;
+          }
+          const executorch::aten::Tensor& self_tensor = stack[0]->toTensor();
+          *stack[1] = EValue(static_cast<int64_t>(self_tensor.numel()));
         }),
 #endif
 #if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
@@ -226,30 +438,7 @@ static Kernel prim_ops[] = {
     Kernel(
         "executorch_prim::sym_max.Scalar",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
-          ET_KERNEL_CHECK_MSG(
-              context,
-              stack.size() == 3,
-              InvalidProgram,
-              /* void */,
-              "Expected %zu args, got %zu",
-              (size_t)3,
-              stack.size());
-
-          EValue& a = *stack[0];
-          EValue& b = *stack[1];
-          EValue& out = *stack[2];
-          if (a.isInt() && b.isInt()) {
-            out = EValue(std::max(a.toInt(), b.toInt()));
-          } else {
-            ET_KERNEL_CHECK_MSG(
-                context,
-                false,
-                InvalidType,
-                /* void */,
-                "sym_max only supports int inputs, got %zu, %zu",
-                (size_t)a.tag,
-                (size_t)b.tag);
-          }
+          sym_minmax_op(context, stack, /*is_max=*/true);
         }),
 #endif
 #if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
@@ -258,29 +447,7 @@ static Kernel prim_ops[] = {
     Kernel(
         "executorch_prim::sym_min.Scalar",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
-          ET_KERNEL_CHECK_MSG(
-              context,
-              stack.size() == 3,
-              InvalidProgram,
-              /* void */,
-              "Expected %zu args, got %zu",
-              (size_t)3,
-              stack.size());
-          EValue& a = *stack[0];
-          EValue& b = *stack[1];
-          EValue& out = *stack[2];
-          if (a.isInt() && b.isInt()) {
-            out = EValue(std::min(a.toInt(), b.toInt()));
-          } else {
-            ET_KERNEL_CHECK_MSG(
-                context,
-                false,
-                InvalidType,
-                /* void */,
-                "sym_min only supports int inputs, got %zu, %zu",
-                (size_t)a.tag,
-                (size_t)b.tag);
-          }
+          sym_minmax_op(context, stack, /*is_max=*/false);
         }),
 #endif
 #if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
@@ -289,7 +456,7 @@ static Kernel prim_ops[] = {
     Kernel(
         "executorch_prim::add.Scalar",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
-          ALGEBRA_ET_PRIM_OP(+, stack, context);
+          binary_scalar_op(context, stack, BinaryScalarOp::Add);
         }),
 #endif
 
@@ -299,7 +466,7 @@ static Kernel prim_ops[] = {
     Kernel(
         "executorch_prim::sub.Scalar",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
-          ALGEBRA_ET_PRIM_OP(-, stack, context);
+          binary_scalar_op(context, stack, BinaryScalarOp::Sub);
         }),
 #endif
 
@@ -309,52 +476,32 @@ static Kernel prim_ops[] = {
     Kernel(
         "executorch_prim::mul.Scalar",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
-          ALGEBRA_ET_PRIM_OP(*, stack, context);
+          binary_scalar_op(context, stack, BinaryScalarOp::Mul);
         }),
 #endif
 
 #if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
     defined(INCLUDE_EXECUTORCH_PRIM_FLOORDIV_SCALAR)
-    /**
-     * Python's __floordiv__ operator is more complicated than just floor(a /
-     * b). It aims to maintain the property: a == (a // b) * b + remainder(a, b)
-     * which can otherwise fail due to rounding errors in the remainder.
-     * So, instead it is calculated as: a // b = (a - remainder(a, b)) / b
-     * With some additional fix-ups added to the result.
-     *
-     * executorch_prim::floordiv.Scalar(Scalar, Scalar) -> Scalar
-     */
+    // executorch_prim::floordiv.Scalar(Scalar, Scalar) -> Scalar
     Kernel(
         "executorch_prim::floordiv.Scalar",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
-          ET_KERNEL_CHECK_MSG(
-              context,
-              stack.size() == 3,
-              InvalidProgram,
-              /* void */,
-              "Expected %zu args, got %zu",
-              (size_t)3,
-              stack.size());
-          EValue& a = *stack[0];
-          EValue& b = *stack[1];
+          if (!check_stack_size(context, stack, 3)) {
+            return;
+          }
+          const EValue& a = *stack[0];
+          const EValue& b = *stack[1];
           EValue& out = *stack[2];
           if (a.isInt() && b.isInt()) {
             floor_div_int(context, a.toInt(), b.toInt(), out);
-          } else if (a.isDouble() && b.isDouble()) {
-            floor_div_double(a.toDouble(), b.toDouble(), out);
-          } else if (a.isInt() && b.isDouble()) {
-            floor_div_double(static_cast<double>(a.toInt()), b.toDouble(), out);
-          } else if (a.isDouble() && b.isInt()) {
-            floor_div_double(a.toDouble(), static_cast<double>(b.toInt()), out);
           } else {
-            ET_KERNEL_CHECK_MSG(
-                context,
-                false,
-                InvalidType,
-                /* void */,
-                "%zu, %zu",
-                (size_t)a.tag,
-                (size_t)b.tag);
+            double da = 0.0;
+            double db = 0.0;
+            if (try_as_double(a, da) && try_as_double(b, db)) {
+              floor_div_double(da, db, out);
+            } else {
+              fail_invalid_binary_type(context, a, b);
+            }
           }
         }),
 #endif
@@ -365,38 +512,7 @@ static Kernel prim_ops[] = {
     Kernel(
         "executorch_prim::truediv.Scalar",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
-          // can't use macro because of custom casting behavior
-          ET_KERNEL_CHECK_MSG(
-              context,
-              stack.size() == 3,
-              InvalidProgram,
-              /* void */,
-              "Expected %zu args, got %zu",
-              (size_t)3,
-              stack.size());
-          EValue& a = *stack[0];
-          EValue& b = *stack[1];
-          EValue& out = *stack[2];
-          if (a.isInt() && b.isInt()) {
-            out = EValue(
-                static_cast<double>(a.toInt()) /
-                static_cast<double>(b.toInt()));
-          } else if (a.isDouble() && b.isDouble()) {
-            out = EValue(a.toDouble() / b.toDouble());
-          } else if (a.isInt() && b.isDouble()) {
-            out = EValue(a.toInt() / b.toDouble());
-          } else if (a.isDouble() && b.isInt()) {
-            out = EValue(a.toDouble() / b.toInt());
-          } else {
-            ET_KERNEL_CHECK_MSG(
-                context,
-                false,
-                InvalidType,
-                /* void */,
-                "%zu, %zu",
-                (size_t)a.tag,
-                (size_t)b.tag);
-          }
+          binary_scalar_op(context, stack, BinaryScalarOp::Truediv);
         }),
 #endif
 
@@ -406,30 +522,27 @@ static Kernel prim_ops[] = {
     Kernel(
         "executorch_prim::sym_float.Scalar",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
-          // can't use macro because of custom casting behavior
-          // TODO: Now that we are reliably generating conversion operators,
-          // we can remove the mixed type handling for other operators
-          ET_KERNEL_CHECK_MSG(
-              context,
-              stack.size() == 2,
-              InvalidProgram,
-              /* void */,
-              "Expected %zu args, got %zu",
-              (size_t)2,
-              stack.size());
-          EValue& a = *stack[0];
-          EValue& out = *stack[1];
+          if (!check_stack_size(context, stack, 2)) {
+            return;
+          }
+          const EValue& a = *stack[0];
+          double res = 0.0;
           if (a.isInt()) {
-            out = EValue(static_cast<double>(a.toInt()));
+            res = static_cast<double>(a.toInt());
           } else if (a.isDouble()) {
-            // TODO: This should be impossible
-            out = EValue(a.toDouble());
+            res = a.toDouble();
           } else if (a.isBool()) {
-            out = EValue(static_cast<double>(a.toBool()));
+            res = static_cast<double>(a.toBool());
           } else {
             ET_KERNEL_CHECK_MSG(
-                context, false, InvalidType, /* void */, "%zu", (size_t)a.tag);
+                context,
+                false,
+                InvalidType,
+                /* void */,
+                "%zu",
+                static_cast<size_t>(a.tag));
           }
+          *stack[1] = EValue(res);
         }),
 #endif
 
@@ -439,22 +552,17 @@ static Kernel prim_ops[] = {
     Kernel(
         "executorch_prim::sym_int.Scalar",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
-          ET_KERNEL_CHECK_MSG(
-              context,
-              stack.size() == 2,
-              InvalidProgram,
-              /* void */,
-              "Expected %zu args, got %zu",
-              (size_t)2,
-              stack.size());
-          EValue& a = *stack[0];
-          EValue& out = *stack[1];
+          if (!check_stack_size(context, stack, 2)) {
+            return;
+          }
+          const EValue& a = *stack[0];
+          int64_t res = 0;
           if (a.isInt()) {
-            out = EValue(a.toInt());
+            res = a.toInt();
           } else if (a.isDouble()) {
-            out = EValue(static_cast<int64_t>(a.toDouble()));
+            res = static_cast<int64_t>(a.toDouble());
           } else if (a.isBool()) {
-            out = EValue(static_cast<int64_t>(a.toBool()));
+            res = static_cast<int64_t>(a.toBool());
           } else {
             ET_KERNEL_CHECK_MSG(
                 context,
@@ -462,8 +570,9 @@ static Kernel prim_ops[] = {
                 InvalidType,
                 /* void */,
                 "sym_int only supports int, double, or bool inputs, got %zu",
-                (size_t)a.tag);
+                static_cast<size_t>(a.tag));
           }
+          *stack[1] = EValue(res);
         }),
 #endif
 
@@ -473,7 +582,7 @@ static Kernel prim_ops[] = {
     Kernel(
         "executorch_prim::eq.Scalar",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
-          BOOLEAN_ET_PRIM_OP(==, stack, context);
+          binary_scalar_op(context, stack, BinaryScalarOp::Eq);
         }),
 #endif
 
@@ -483,7 +592,7 @@ static Kernel prim_ops[] = {
     Kernel(
         "executorch_prim::gt.Scalar",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
-          BOOLEAN_ET_PRIM_OP(>, stack, context);
+          binary_scalar_op(context, stack, BinaryScalarOp::Gt);
         }),
 #endif
 
@@ -493,7 +602,7 @@ static Kernel prim_ops[] = {
     Kernel(
         "executorch_prim::lt.Scalar",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
-          BOOLEAN_ET_PRIM_OP(<, stack, context);
+          binary_scalar_op(context, stack, BinaryScalarOp::Lt);
         }),
 #endif
 
@@ -503,7 +612,7 @@ static Kernel prim_ops[] = {
     Kernel(
         "executorch_prim::ge.Scalar",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
-          BOOLEAN_ET_PRIM_OP(>=, stack, context);
+          binary_scalar_op(context, stack, BinaryScalarOp::Ge);
         }),
 #endif
 
@@ -513,7 +622,7 @@ static Kernel prim_ops[] = {
     Kernel(
         "executorch_prim::le.Scalar",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
-          BOOLEAN_ET_PRIM_OP(<=, stack, context);
+          binary_scalar_op(context, stack, BinaryScalarOp::Le);
         }),
 #endif
 
@@ -523,23 +632,22 @@ static Kernel prim_ops[] = {
     Kernel(
         "executorch_prim::neg.Scalar",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
-          ET_KERNEL_CHECK_MSG(
-              context,
-              stack.size() == 2,
-              InvalidProgram,
-              /* void */,
-              "Expected %zu args, got %zu",
-              (size_t)2,
-              stack.size());
-          EValue& a = *stack[0];
-          EValue& out = *stack[1];
+          if (!check_stack_size(context, stack, 2)) {
+            return;
+          }
+          const EValue& a = *stack[0];
           if (a.isInt()) {
-            out = EValue(-a.toInt());
+            *stack[1] = EValue(-a.toInt());
           } else if (a.isDouble()) {
-            out = EValue(-a.toDouble());
+            *stack[1] = EValue(-a.toDouble());
           } else {
             ET_KERNEL_CHECK_MSG(
-                context, false, InvalidType, /* void */, "%zu", (size_t)a.tag);
+                context,
+                false,
+                InvalidType,
+                /* void */,
+                "%zu",
+                static_cast<size_t>(a.tag));
           }
         }),
 #endif
@@ -550,18 +658,12 @@ static Kernel prim_ops[] = {
     Kernel(
         "executorch_prim::sym_not.Scalar",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
-          ET_KERNEL_CHECK_MSG(
-              context,
-              stack.size() == 2,
-              InvalidProgram,
-              /* void */,
-              "Expected %zu args, got %zu",
-              (size_t)2,
-              stack.size());
-          EValue& a = *stack[0];
-          EValue& out = *stack[1];
+          if (!check_stack_size(context, stack, 2)) {
+            return;
+          }
+          const EValue& a = *stack[0];
           if (a.isBool()) {
-            out = EValue(!a.toBool());
+            *stack[1] = EValue(!a.toBool());
           } else {
             ET_KERNEL_CHECK_MSG(
                 context,
@@ -569,7 +671,7 @@ static Kernel prim_ops[] = {
                 InvalidType,
                 /* void */,
                 "sym_not only supports bool inputs, got %zu",
-                (size_t)a.tag);
+                static_cast<size_t>(a.tag));
           }
         }),
 #endif
@@ -580,30 +682,20 @@ static Kernel prim_ops[] = {
     Kernel(
         "executorch_prim::sym_ite.Scalar",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
-          ET_KERNEL_CHECK_MSG(
-              context,
-              stack.size() == 4,
-              InvalidProgram,
-              /* void */,
-              "Expected %zu args, got %zu",
-              (size_t)4,
-              stack.size());
-          EValue& b = *stack[0];
-          EValue& out = *stack[3];
+          if (!check_stack_size(context, stack, 4)) {
+            return;
+          }
+          const EValue& b = *stack[0];
           ET_KERNEL_CHECK_MSG(
               context,
               b.isBool(),
               InvalidType,
               /* void */,
               "sym_ite condition must be bool, got %zu",
-              (size_t)b.tag);
-          EValue& selected = b.toBool() ? *stack[1] : *stack[2];
-          if (selected.isInt()) {
-            out = EValue(selected.toInt());
-          } else if (selected.isDouble()) {
-            out = EValue(selected.toDouble());
-          } else if (selected.isBool()) {
-            out = EValue(selected.toBool());
+              static_cast<size_t>(b.tag));
+          const EValue& selected = b.toBool() ? *stack[1] : *stack[2];
+          if (selected.isScalar()) {
+            *stack[3] = selected;
           } else {
             ET_KERNEL_CHECK_MSG(
                 context,
@@ -611,7 +703,7 @@ static Kernel prim_ops[] = {
                 InvalidType,
                 /* void */,
                 "sym_ite value must be int, double, or bool, got %zu",
-                (size_t)selected.tag);
+                static_cast<size_t>(selected.tag));
           }
         }),
 #endif
@@ -622,18 +714,7 @@ static Kernel prim_ops[] = {
     Kernel(
         "executorch_prim::floordiv.int",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
-          ET_KERNEL_CHECK_MSG(
-              context,
-              stack.size() == 3,
-              InvalidProgram,
-              /* void */,
-              "Expected %zu args, got %zu",
-              (size_t)3,
-              stack.size());
-          EValue& a = *stack[0];
-          EValue& b = *stack[1];
-          EValue& out = *stack[2];
-          floor_div_int(context, a.toInt(), b.toInt(), out);
+          binary_int_op(context, stack, floor_div_int);
         }),
 #endif
 
@@ -643,18 +724,7 @@ static Kernel prim_ops[] = {
     Kernel(
         "executorch_prim::mod.int",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
-          ET_KERNEL_CHECK_MSG(
-              context,
-              stack.size() == 3,
-              InvalidProgram,
-              /* void */,
-              "Expected %zu args, got %zu",
-              (size_t)3,
-              stack.size());
-          EValue& a = *stack[0];
-          EValue& b = *stack[1];
-          EValue& out = *stack[2];
-          python_mod(context, a.toInt(), b.toInt(), out);
+          binary_int_op(context, stack, python_mod);
         }),
 #endif
 
@@ -664,28 +734,15 @@ static Kernel prim_ops[] = {
     Kernel(
         "executorch_prim::mod.Scalar",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
-          ET_KERNEL_CHECK_MSG(
-              context,
-              stack.size() == 3,
-              InvalidProgram,
-              /* void */,
-              "Expected %zu args, got %zu",
-              (size_t)3,
-              stack.size());
-          EValue& a = *stack[0];
-          EValue& b = *stack[1];
-          EValue& out = *stack[2];
+          if (!check_stack_size(context, stack, 3)) {
+            return;
+          }
+          const EValue& a = *stack[0];
+          const EValue& b = *stack[1];
           if (a.isInt() && b.isInt()) {
-            python_mod(context, a.toInt(), b.toInt(), out);
+            python_mod(context, a.toInt(), b.toInt(), *stack[2]);
           } else {
-            ET_KERNEL_CHECK_MSG(
-                context,
-                false,
-                InvalidType,
-                /* void */,
-                "%zu, %zu",
-                (size_t)a.tag,
-                (size_t)b.tag);
+            fail_invalid_binary_type(context, a, b);
           }
         }),
 #endif
@@ -696,27 +753,8 @@ static Kernel prim_ops[] = {
     Kernel(
         "executorch_prim::ceil.Scalar",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
-          ET_KERNEL_CHECK_MSG(
-              context,
-              stack.size() == 2,
-              InvalidProgram,
-              /* void */,
-              "Expected %zu args, got %zu",
-              (size_t)2,
-              stack.size());
-          EValue& a = *stack[0];
-          EValue& out = *stack[1];
-          if (a.isDouble()) {
-            out = EValue(static_cast<int64_t>(ceil(a.toDouble())));
-          } else {
-            ET_KERNEL_CHECK_MSG(
-                context,
-                false,
-                InvalidType,
-                /* void */,
-                "Unsupported DType %zu",
-                (size_t)a.tag);
-          }
+          unary_double_to_int_op(
+              context, stack, [](double v) { return std::ceil(v); });
         }),
 #endif
 
@@ -726,16 +764,11 @@ static Kernel prim_ops[] = {
     Kernel(
         "executorch_prim::floor.Scalar",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
-          ET_KERNEL_CHECK_MSG(
-              context,
-              stack.size() == 2,
-              InvalidProgram,
-              /* void */,
-              "Expected %zu args, got %zu",
-              (size_t)2,
-              stack.size());
-          EValue& a = *stack[0];
-          EValue& out = *stack[1];
+          if (!check_stack_size(context, stack, 2)) {
+            return;
+          }
+          const EValue& a = *stack[0];
+          int64_t res = 0;
           if (a.isDouble()) {
             const double val = std::floor(a.toDouble());
             // Both -2^63 (INT64_MIN) and +2^63 are exact in IEEE 754 double;
@@ -750,11 +783,11 @@ static Kernel prim_ops[] = {
                 /* void */,
                 "floor input %g is out of int64_t range",
                 a.toDouble());
-            out = EValue(static_cast<int64_t>(val));
+            res = static_cast<int64_t>(val);
           } else if (a.isInt()) {
-            out = EValue(a.toInt());
+            res = a.toInt();
           } else if (a.isBool()) {
-            out = EValue(static_cast<int64_t>(a.toBool()));
+            res = static_cast<int64_t>(a.toBool());
           } else {
             ET_KERNEL_CHECK_MSG(
                 context,
@@ -762,8 +795,9 @@ static Kernel prim_ops[] = {
                 InvalidType,
                 /* void */,
                 "Unsupported DType %zu",
-                (size_t)a.tag);
+                static_cast<size_t>(a.tag));
           }
+          *stack[1] = EValue(res);
         }),
 #endif
 
@@ -773,44 +807,7 @@ static Kernel prim_ops[] = {
     Kernel(
         "executorch_prim::round.Scalar",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
-          ET_KERNEL_CHECK_MSG(
-              context,
-              stack.size() == 2,
-              InvalidProgram,
-              /* void */,
-              "Expected %zu args, got %zu",
-              (size_t)2,
-              stack.size());
-          EValue& a = *stack[0];
-          EValue& out = *stack[1];
-          if (a.isDouble()) {
-            // Round half to even to match Python round(). Need an explicit
-            // implementation as not all platforms support fenv rounding modes.
-            // See
-            // https://codeyarns.com/tech/2018-08-17-how-to-round-half-to-even.html
-            const auto val = a.toDouble();
-            const auto r = round(val);
-            const auto d = r - val;
-            auto res = 0.0;
-
-            if (std::abs(d) != 0.5) {
-              res = r;
-            } else if (fmod(r, 2.0) == 0.0) {
-              res = r;
-            } else {
-              res = val - d;
-            }
-
-            out = EValue(static_cast<int64_t>(res));
-          } else {
-            ET_KERNEL_CHECK_MSG(
-                context,
-                false,
-                InvalidType,
-                /* void */,
-                "Unsupported DType %zu",
-                (size_t)a.tag);
-          }
+          unary_double_to_int_op(context, stack, round_half_to_even);
         }),
 #endif
 
@@ -820,22 +817,8 @@ static Kernel prim_ops[] = {
     Kernel(
         "executorch_prim::trunc.Scalar",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
-          ET_KERNEL_CHECK_MSG(
-              context,
-              stack.size() == 2,
-              InvalidProgram,
-              /* void */,
-              "Expected %zu args, got %zu",
-              (size_t)2,
-              stack.size());
-          EValue& a = *stack[0];
-          EValue& out = *stack[1];
-          if (a.isDouble()) {
-            out = EValue(static_cast<int64_t>(trunc(a.toDouble())));
-          } else {
-            ET_KERNEL_CHECK_MSG(
-                context, false, InvalidType, /* void */, "%zu", (size_t)a.tag);
-          }
+          unary_double_to_int_op(
+              context, stack, [](double v) { return std::trunc(v); });
         }),
 #endif
 
@@ -853,13 +836,11 @@ static Kernel prim_ops[] = {
 
 };
 
-executorch::runtime::Span<const executorch::ET_RUNTIME_NAMESPACE::Kernel>
-    kernel_span(prim_ops, prim_ops + sizeof(prim_ops) / sizeof(Kernel));
-
 // Return value not used. Keep the static variable assignment to register
 // operators in static initialization time.
 auto success_with_kernel_reg =
-    executorch::ET_RUNTIME_NAMESPACE::register_kernels(kernel_span);
+    executorch::ET_RUNTIME_NAMESPACE::register_kernels(
+        {prim_ops, sizeof(prim_ops) / sizeof(Kernel)});
 
 } // namespace
 } // namespace function
