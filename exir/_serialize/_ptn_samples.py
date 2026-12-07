@@ -12,7 +12,7 @@ Optional recorded method calls stored inside a .ptn package.
 Each set lives under its own prefix, so adding one only appends members:
 
     samples/<set>/index.json         each call's method, tensors and scalars
-    samples/<set>/data.safetensors   those tensors, aligned like constants
+    samples/<set>/data.safetensors   those tensors, each naturally aligned
 
 Program loaders ignore these members. The format is specified in
 backends/native/README.md; read_samples enforces it.
@@ -36,6 +36,7 @@ from executorch.exir._serialize._ptn import (
     _DATA_ALIGNMENT,
     _DTYPE_CODES,
     _LOCAL_HEADER_SIZE,
+    _PADDING_PREFIX,
     _write_safetensors,
     _zip_entry,
     PTG_ENTRY,
@@ -392,7 +393,11 @@ def read_samples(path: str) -> dict[str, SampleSet]:  # noqa: C901
             try:
                 data = pkg.read(members[_DATA_ENTRY])
                 index = json.loads(pkg.read(members[_INDEX_ENTRY]))
-                tensors = safetensors_load(data)
+                tensors = {
+                    key: tensor
+                    for key, tensor in safetensors_load(data).items()
+                    if not key.startswith(_PADDING_PREFIX)
+                }
             except (
                 ValueError,
                 KeyError,
