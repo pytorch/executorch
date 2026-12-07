@@ -16,6 +16,8 @@ unsupported operators stay on the ExecuTorch CPU (portable) kernels.
 from __future__ import annotations
 
 import math
+import platform
+from contextlib import AbstractContextManager, nullcontext
 
 import pytest
 import torch
@@ -122,6 +124,17 @@ CASES = [
 ]
 
 
+def host_reference_backend(name: str) -> AbstractContextManager[None]:
+    if (
+        name == "lstm-keywords"
+        and platform.system() == "Darwin"
+        and platform.machine().lower() in {"arm64", "aarch64"}
+    ):
+        # The oneDNN LSTM primitive fails on Apple Silicon; use native ATen.
+        return torch.backends.mkldnn.flags(enabled=False)
+    return nullcontext()
+
+
 def lower(model, shapes):
     converted, program = quantize(model, shapes)
     edge, report = to_espnn_edge(program)
@@ -132,29 +145,30 @@ def lower(model, shapes):
     "name, model, shapes, min_sqnr", CASES, ids=[c[0] for c in CASES]
 )
 def test_partial_delegation_tracks_pytorch(name, model, shapes, min_sqnr):
-    converted, edge, report = lower(model, shapes)
-    program = edge.exported_program()
-    delegates = [
-        m
-        for _, m in program.graph_module.named_children()
-        if isinstance(m, LoweredBackendModule)
-    ]
-    assert delegates, f"{name}: nothing was delegated"
-    assert report["cpu_ops"], f"{name}: expected some operators to fall back to the CPU"
-    emulator = ProgramEmulator(program)
-    for trial in range(3):
-        torch.manual_seed(500 + trial)
-        inputs = [torch.randn(shape) for shape in shapes]
-        expected = converted(*inputs)
-        actual = emulator(*inputs)
-        expected = expected if isinstance(expected, (tuple, list)) else (expected,)
-        actual = actual if isinstance(actual, (tuple, list)) else (actual,)
-        for want, got in zip(expected, actual):
-            assert got.shape == want.shape
-            assert (
-                sqnr_db(want, got) >= min_sqnr
-            ), f"{name}: SQNR {sqnr_db(want, got):.1f} dB"
-    assert len(edge.to_executorch().buffer) > 0
+    with host_reference_backend(name):
+        converted, edge, report = lower(model, shapes)
+        program = edge.exported_program()
+        delegates = [
+            m
+            for _, m in program.graph_module.named_children()
+            if isinstance(m, LoweredBackendModule)
+        ]
+        assert delegates, f"{name}: nothing was delegated"
+        assert report["cpu_ops"], f"{name}: expected some operators to fall back to the CPU"
+        emulator = ProgramEmulator(program)
+        for trial in range(3):
+            torch.manual_seed(500 + trial)
+            inputs = [torch.randn(shape) for shape in shapes]
+            expected = converted(*inputs)
+            actual = emulator(*inputs)
+            expected = expected if isinstance(expected, (tuple, list)) else (expected,)
+            actual = actual if isinstance(actual, (tuple, list)) else (actual,)
+            for want, got in zip(expected, actual):
+                assert got.shape == want.shape
+                assert (
+                    sqnr_db(want, got) >= min_sqnr
+                ), f"{name}: SQNR {sqnr_db(want, got):.1f} dB"
+        assert len(edge.to_executorch().buffer) > 0
 
 
 def test_fully_supported_model_has_no_cpu_ops():
