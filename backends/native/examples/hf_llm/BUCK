@@ -20,8 +20,8 @@ fbcode_target(
     _kind = runtime.python_library,
     name = "export_hf_llm_lib",
     srcs = [
+        "annotations.py",
         "export_hf_llm.py",
-        "muse_glimmer.py",
     ],
     deps = [
         ":gguf_hf",
@@ -37,6 +37,7 @@ fbcode_target(
         "//executorch/extension/llm/export:load",
         "//executorch/extension/llm/export:model_metadata",
         "//executorch/extension/llm/export:quant",
+        "//executorch/extension/llm/export/text_lm:text_lm",
         "fbsource//third-party/pypi/accelerate:accelerate",
         "fbsource//third-party/pypi/huggingface-hub:huggingface-hub",
         "fbsource//third-party/pypi/safetensors:safetensors",

@@ -33,9 +33,10 @@ _PERMUTE = exir_ops.edge.aten.permute_copy.default
 
 
 class EspAvgPool2d(Model):
-    def __init__(self, *, supported=True, divisor_override=None, **kwargs):
+    def __init__(self, *, supported=True, divisor_override=None, qtol=1, **kwargs):
         super().__init__(**kwargs)
         self.avgpool.divisor_override = divisor_override
+        self.qtol = qtol if supported else 0
         self.ops_before_transforms = {_FQ_POOL: 1}
         self.ops_after_transforms = {
             _POOL: 0 if supported else 1,
@@ -46,7 +47,7 @@ class EspAvgPool2d(Model):
 
 class EspAvgPoolChain(EspAvgPool2d):
     def __init__(self):
-        super().__init__(kernel_size=2)
+        super().__init__(kernel_size=2, qtol=2)
         self.ops_before_transforms[_FQ_POOL] = 2
         self.ops_after_transforms[_ESP_POOL] = 2
 
@@ -87,6 +88,56 @@ class EspAvgPoolWithBuffer(EspAvgPoolChain):
 
     def forward(self, x):
         return self.avgpool(self.avgpool(x) + self.offset)
+
+
+class EspAvgPoolLinear(EspAvgPool2d):
+    def __init__(self, kernel_size, in_features):
+        super().__init__(kernel_size=kernel_size, qtol=2)
+        self.linear = torch.nn.Linear(in_features, 4)
+        self.ops_before_transforms[exir_ops.edge.fused_quant.linear.default] = 1
+        self.ops_after_transforms[
+            exir_ops.edge.esp_nn.quantized_linear_int8.default
+        ] = 1
+
+    def forward(self, x):
+        return self.linear(self.avgpool(x).flatten(1))
+
+
+class EspAvgPoolConv(EspAvgPool2d):
+    def __init__(self):
+        super().__init__(kernel_size=2, qtol=2)
+        self.conv = torch.nn.Conv2d(4, 8, 1)
+        self.ops_before_transforms[exir_ops.edge.fused_quant.convolution.default] = 1
+        self.ops_after_transforms[
+            exir_ops.edge.esp_nn.quantized_conv2d_int8.default
+        ] = 1
+
+    def forward(self, x):
+        return self.conv(self.avgpool(x).transpose(2, 3))
+
+
+class EspAvgPoolMul(EspAvgPool2d):
+    def __init__(self):
+        super().__init__(kernel_size=2, qtol=2)
+        self.ops_before_transforms[exir_ops.edge.fused_quant.mul.default] = 1
+        self.ops_after_transforms[exir_ops.edge.esp_nn.quantized_mul_int8.default] = 1
+
+    def forward(self, x, y):
+        return self.avgpool(x).transpose(2, 3) * y
+
+
+class EspAvgPoolReaders(EspAvgPoolLinear):
+    def __init__(self):
+        super().__init__(kernel_size=2, in_features=48)
+        self.conv = torch.nn.Conv2d(4, 8, 1)
+        self.ops_before_transforms[exir_ops.edge.fused_quant.convolution.default] = 1
+        self.ops_after_transforms[
+            exir_ops.edge.esp_nn.quantized_conv2d_int8.default
+        ] = 1
+
+    def forward(self, x):
+        pooled = self.avgpool(x)
+        return self.linear(pooled.flatten(1)), self.conv(pooled.transpose(2, 3))
 
 
 def _input(shape, *, negative=False):
@@ -130,6 +181,19 @@ test_cases = {
         EspAvgPoolWithBuffer(), (torch.linspace(-2, 4, 64).reshape(1, 4, 4, 4),)
     ),
     "float_users": EspTestCase(EspAvgPoolWithFloatUsers(), (_input((1, 4, 7, 9)),)),
+    "local_pool_linear_reader": EspTestCase(
+        EspAvgPoolLinear(kernel_size=2, in_features=48), (_input((2, 4, 6, 8)),)
+    ),
+    "global_pool_linear_reader": EspTestCase(
+        EspAvgPoolLinear(kernel_size=(6, 8), in_features=4), (_input((2, 4, 6, 8)),)
+    ),
+    "local_pool_conv_reader": EspTestCase(EspAvgPoolConv(), (_input((2, 4, 6, 8)),)),
+    "local_pool_mul_reader": EspTestCase(
+        EspAvgPoolMul(), (_input((2, 4, 6, 8)), torch.full((2, 4, 4, 3), 0.125))
+    ),
+    "local_pool_multiple_readers": EspTestCase(
+        EspAvgPoolReaders(), (_input((2, 4, 6, 8)),)
+    ),
     "wide_output_channels_4": EspTestCase(
         EspAvgPool2d(kernel_size=2), (_input((1, 4, 5, 7)),)
     ),
@@ -164,7 +228,7 @@ def test_dialect_avgpool2d(test_case):
     tester.test_dialect(
         test_case.model.ops_before_transforms,
         test_case.model.ops_after_transforms,
-        qtol=test_case.model.ops_after_transforms[_ESP_POOL],
+        qtol=test_case.model.qtol,
         atol=1e-6 if test_case.model.ops_after_transforms[_ESP_POOL] else 0,
         rtol=0,
     )

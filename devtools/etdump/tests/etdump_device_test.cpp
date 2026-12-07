@@ -35,10 +35,11 @@ MockCudaAllocator g_mock_cuda;
 
 class ETDumpDeviceTest : public ::testing::Test {
  protected:
-  // The registry only accepts allocators with static lifetime and aborts on a
-  // second registration for the same device type, so register once per binary.
+  // Test runners can set up the suite more than once in the same process.
   static void SetUpTestSuite() {
-    register_device_allocator(&g_mock_cuda);
+    if (get_device_allocator(DeviceType::CUDA) != &g_mock_cuda) {
+      register_device_allocator(&g_mock_cuda);
+    }
   }
 
   void SetUp() override {
