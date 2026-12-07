@@ -43,12 +43,12 @@ OPT_OUT_HEADER = """\
 // Selective build opted into all operators; registry uses compile-time default.
 """
 
-# Locates the `static [constexpr|const] Kernel prim_ops[] = { ... };` array
-# literal. The count lives in the array itself (`sizeof(prim_ops)/sizeof(Kernel)`
-# at compile time), so we bracket-match the array body and count Kernel(
+# Locates the `static Kernel prim_ops[] = { ... };` array literal. The count
+# lives in the array itself (`kernel_span` uses `sizeof(prim_ops)/sizeof(Kernel)`
+# at compile time), so we just bracket-match the array body and count Kernel(
 # entries inside it, ignoring the rest of the file.
 PRIM_OPS_ARRAY_RE = re.compile(
-    r"static\s+(?:constexpr\s+|const\s+)?Kernel\s+prim_ops\s*\[\s*\]\s*=\s*\{(.*?)^\};",
+    r"static\s+Kernel\s+prim_ops\s*\[\s*\]\s*=\s*\{(.*?)^\};",
     re.DOTALL | re.MULTILINE,
 )
 PRIM_OPS_KERNEL_RE = re.compile(r"\bKernel\s*\(")
@@ -59,9 +59,9 @@ def _count_prim_ops(prim_ops_source: Path) -> int:
     match = PRIM_OPS_ARRAY_RE.search(source)
     if match is None:
         raise RuntimeError(
-            f"Failed to locate `static [constexpr|const] Kernel prim_ops[] = "
-            f"{{ ... }};` in {prim_ops_source}. The array may have been renamed; "
-            "update PRIM_OPS_ARRAY_RE in gen_max_kernel_num.py."
+            f"Failed to locate `static Kernel prim_ops[] = {{ ... }};` in "
+            f"{prim_ops_source}. The array may have been renamed; update "
+            "PRIM_OPS_ARRAY_RE in gen_max_kernel_num.py."
         )
     count = len(PRIM_OPS_KERNEL_RE.findall(match.group(1)))
     if count == 0:
