@@ -15,6 +15,7 @@
 /backends/vulkan @SS-JIA
 /backends/xnnpack @digantdesai
 /backends/nxp @robert-kalmar
+/backends/samsung @psiddh
 
 /devtools @Gasoonjia
 

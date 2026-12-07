@@ -13,6 +13,7 @@ from executorch.backends.xnnpack.quantizer.xnnpack_quantizer import (
     get_symmetric_quantization_config,
 )
 from executorch.frontends.fused_quant.quantizer.quantizer import (
+    annotate_output_qspec,
     ConvolutionQuantizer,
     FusedQuantQuantizer,
     get_core_aten_quantizers,
@@ -26,10 +27,7 @@ from torchao.quantization.pt2e.quantizer import (
     SharedQuantizationSpec,
 )
 from torchao.quantization.pt2e.quantizer.quantizer import Q_ANNOTATION_KEY
-from torchao.quantization.pt2e.quantizer.utils import (
-    annotate_input_qspec_map,
-    annotate_output_qspec,
-)
+from torchao.quantization.pt2e.quantizer.utils import annotate_input_qspec_map
 
 
 _SOFTMAX_OUTPUT_FIXED_QSPEC = FixedQParamsQuantizationSpec(
@@ -139,7 +137,9 @@ def _annotate_bias(node: torch.fx.Node) -> None:
     )
 
 
-class _AvgPoolQuantizer(OpQuantizer):
+class _SharedQparamsQuantizer(OpQuantizer):
+    """Use the same observer for a unary operator's input and output."""
+
     def annotate_node(self, node: torch.fx.Node) -> None:
         super().annotate_node(node)
         annotate_output_qspec(node, SharedQuantizationSpec((node.args[0], node)))
@@ -266,11 +266,25 @@ class _EspFusedQuantizer(FusedQuantQuantizer):
                 _ConvolutionQuantizer(
                     weighted_config=weighted_config, grouped_transposed_config=config
                 ),
-                _AvgPoolQuantizer(
+                _SharedQparamsQuantizer(
                     torch.ops.aten.avg_pool2d.default,
                     torch.ops.fused_quant.avg_pool2d.default,
                     config,
                     node_filter=lambda node: get_arg(node, "divisor_override") is None,
+                ),
+                _SharedQparamsQuantizer(
+                    torch.ops.aten.constant_pad_nd.default,
+                    torch.ops.fused_quant.constant_pad_nd.default,
+                    config,
+                    node_filter=lambda node: (
+                        node.meta["val"].dim() == 4
+                        and len(get_arg(node, "pad")) <= 4
+                        and all(
+                            type(size) is int and size >= 0
+                            for size in get_arg(node, "pad")
+                        )
+                        and get_arg(node, "value") == 0
+                    ),
                 ),
                 *get_core_aten_quantizers(config, weighted_config),
             ]
