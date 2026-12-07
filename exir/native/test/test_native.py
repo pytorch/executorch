@@ -26,6 +26,7 @@ from executorch.backends.native.serialization.schema import (
     Graph,
     Method,
     MutableBufferSpec,
+    OpKind,
     OutputKind,
     Program,
 )
@@ -306,6 +307,43 @@ class ToNativeEquivalenceTest(unittest.TestCase):
         ep = torch.export.export(ConstAdd(), (torch.randn(2, 4),))
         _, st_keys, _ = self._test_equivalence(ep)
         self.assertEqual(st_keys, {"forward/_lifted_tensor_constant0"})
+
+    def test_lowered_program_keeps_each_saved_calls_module_stack(self):
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.body = nn.Sequential(nn.Linear(8, 8), nn.ReLU())
+
+            def forward(self, x):
+                return self.body(x) + 1.0
+
+        package = to_native(torch.export.export(Model(), (torch.randn(2, 8),)))
+
+        lowered = package.lowered_program("forward")
+
+        stacks = {
+            node.name: [path for path, _ in node.meta["nn_module_stack"].values()]
+            for node in lowered.graph.nodes
+            if node.op == "call_function" and "nn_module_stack" in node.meta
+        }
+        targets = {
+            node.name: node.target.removeprefix("torch.ops.aten.")
+            for node in package.program.methods[0].graph.nodes
+            if node.op_kind == OpKind.CALL_FUNCTION
+        }
+        self.assertLessEqual(set(targets), set(stacks))
+        self.assertEqual(
+            {
+                target: [p for p in stacks[name] if p]
+                for name, target in targets.items()
+            },
+            {
+                "linear.default": ["body", "body.0"],
+                # Reinplaced, it keeps the stack of the relu it replaced.
+                "relu_.default": ["body", "body.1"],
+                "add.Tensor": [],
+            },
+        )
 
 
 class ToNativeInputValidationTest(unittest.TestCase):

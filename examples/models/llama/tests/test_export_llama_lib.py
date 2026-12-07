@@ -143,7 +143,7 @@ class ExportLlamaLibTest(unittest.TestCase):
                     storage = exported.state_dict if persistent else exported.constants
                     self.assertGreater(storage[name].count_nonzero().item(), 0)
 
-                export_llama_lib._reset_vgf_static_kv_buffers(builder)
+                export_llama_lib._reset_vgf_mutable_buffers(builder)
 
                 module = builder.pre_autograd_graph_module
                 for name in names:
@@ -160,11 +160,13 @@ class ExportLlamaLibTest(unittest.TestCase):
                 torch.testing.assert_close(k, expected)
                 torch.testing.assert_close(v, expected * 2)
 
-    def test_reset_vgf_static_kv_buffers_rejects_non_int8_buffers(self):
+    def test_reset_vgf_mutable_buffers_rejects_unsupported_dtype(self):
         class Model(torch.nn.Module):
             def __init__(self, persistent):
                 super().__init__()
-                self.register_buffer("cache", torch.ones(2), persistent=persistent)
+                self.register_buffer(
+                    "cache", torch.ones(2, dtype=torch.int16), persistent=persistent
+                )
 
             def forward(self, value):
                 self.cache.copy_(value)
@@ -177,10 +179,10 @@ class ExportLlamaLibTest(unittest.TestCase):
                     modelname="float_kv",
                     max_seq_len=1,
                     use_kv_cache=True,
-                    example_inputs=(torch.ones(2),),
+                    example_inputs=(torch.ones(2, dtype=torch.int16),),
                 ).export()
                 with self.assertRaisesRegex(ValueError, "must use torch.int8"):
-                    export_llama_lib._reset_vgf_static_kv_buffers(builder)
+                    export_llama_lib._reset_vgf_mutable_buffers(builder)
 
     def test_new_model_identity_cli_args(self):
         args = build_args_parser().parse_args(["--model-id", "qwen2_5_0_5b"])
