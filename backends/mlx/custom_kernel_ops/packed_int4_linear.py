@@ -6,12 +6,13 @@
 
 """Lower TorchAO dynamic INT8 activation / groupwise INT4 weight linears.
 
-Export stores signed K-contiguous INT4 codes and the original FP16 scale and
+Export stores unsigned K-contiguous INT4 codes and the original FP16 scale and
 offset. Both GPUs run FP16 QMV for short rows, with FP32 accumulation and the
 original per-token scale applied before BF16 output. From 5 rows, NAX GPUs
-use INT8 x INT4 tensor operations with a fitted row gain. From 16 rows, other
-GPUs use MLX affine quantized matmul on q/C and restore C * token_scale in
-FP32. Export selects a power-of-two divisor per projection or promotes to FP32.
+stage the INT4 weights as signed bytes for INT8 tensor operations with a
+fitted row gain. From 16 rows, other GPUs use MLX affine quantized matmul on
+q/C and restore C * token_scale in FP32. Export selects a power-of-two divisor
+per projection or promotes to FP32.
 """
 
 import torch
@@ -31,7 +32,6 @@ from executorch.backends.mlx.custom_kernel_ops import (
 )
 from executorch.backends.mlx.serialization.mlx_graph_schema import (
     AsTypeNode,
-    BitwiseXorNode,
     ContiguousNode,
     DeviceHasNaxNode,
     IfNode,
@@ -253,21 +253,7 @@ def _group_major_coefficients(P, slots, keys):
     return result
 
 
-def _mlx_affine_weights(P, signed, alpha, offset_slot, group_size, fits_fp16):
-    # MLX consumes eight unsigned nibbles per word. Keep the conversion
-    # local to this matmul so decode never materializes another weight copy.
-    _, packed = P.make_tmp_slot()
-    flip = P.make_or_get_constant(
-        "packed_int4.sign_bits", torch.tensor(0x88888888, dtype=torch.uint32)
-    )
-    P.emit(
-        BitwiseXorNode(
-            a=P.slot_to_tid(signed),
-            b=P.slot_to_tid(flip),
-            out=P.slot_to_tid(packed),
-        )
-    )
-
+def _mlx_affine_coefficients(P, alpha, offset_slot, group_size, fits_fp16):
     if not fits_fp16:
         # A float scale promotes the public affine matmul and its output.
         _, wide_scale = P.make_tmp_slot()
@@ -301,7 +287,7 @@ def _mlx_affine_weights(P, signed, alpha, offset_slot, group_size, fits_fp16):
                 )
             )
         alpha = repeated_scale
-    return packed, alpha, bias, mlx_group
+    return alpha, bias, mlx_group
 
 
 def _validated_weight_shapes(
@@ -357,8 +343,12 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
     scale_key, scale = P.get_placeholder_target_and_tensor(scale_node)
     offset_key, offset = P.get_placeholder_target_and_tensor(offset_node)
     _validate_weight_range(codes, scale, offset)
-    signed = P.make_or_get_constant(
-        f"{code_key}.signed_int4", (codes ^ 0x88).contiguous().view(torch.uint32)
+    codes = codes.contiguous()
+    # A contiguous byte slice can still start between uint32 words.
+    if codes.storage_offset() % 4:
+        codes = codes.clone()
+    packed_words = P.make_or_get_constant(
+        f"{code_key}.unsigned_int4", codes.view(torch.uint32)
     )
     if len(code_node.users) == 1:
         P.release_placeholder_tensor(code_node)
@@ -396,7 +386,7 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
                 "activations": a,
                 "row_scale": row_scale,
                 "sums": sums,
-                "codes": signed,
+                "codes": packed_words,
                 "scales": scales,
                 "offsets": offsets,
                 "x": slots[0],
@@ -434,10 +424,10 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
                 P,
                 "qmv",
                 shaders.QMV,
-                shaders.SIGNED_INT4_HEADER,
+                shaders.PACKED_INT4_HEADER,
                 {
                     "x": x,
-                    "codes": signed,
+                    "codes": packed_words,
                     "scales": slots[2],
                     "offsets": slots[3],
                     "s": token_scale,
@@ -465,9 +455,8 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
     def qmm():
         divisor = _qmm_fp16_divisor(codes, scale, offset)
         x, restore = activation_codes_fp16(leading, divisor or 1)
-        packed, alpha, bias, mlx_group = _mlx_affine_weights(
+        alpha, bias, mlx_group = _mlx_affine_coefficients(
             P,
-            signed,
             slots[2],
             slots[3],
             group_size,
@@ -476,7 +465,7 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
         P.emit(
             QuantizedMatmulNode(
                 x=P.slot_to_tid(x),
-                w=P.slot_to_tid(packed),
+                w=P.slot_to_tid(packed_words),
                 scales=P.slot_to_tid(alpha),
                 biases=P.slot_to_tid(bias),
                 out=P.slot_to_tid(out),

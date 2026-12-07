@@ -31,6 +31,7 @@ from executorch.backends.mlx.test.test_utils import (
     OpTestCase,
     save_tensors_to_bin,
 )
+from executorch.exir._serialize._program import deserialize_pte_binary
 from torch import nn
 from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -52,6 +53,7 @@ class ConstantPackedLinear(nn.Module):
 
 
 class SharedMetadataTest(OpTestCase):
+    expected_node_counts = {"BitwiseXorNode": 0}
     name = "packed_int4_linear_shared_metadata"
     rtol = atol = 0
 
@@ -63,7 +65,7 @@ class SharedMetadataTest(OpTestCase):
                     "codes", torch.full((64, 128), 0x88, dtype=torch.uint8)
                 )
                 for key, value in (
-                    ("codes_signed_int4", 1),
+                    ("codes_unsigned_int4", 1),
                     ("b_c", -8),
                     ("a_b", 2),
                     ("c", -7),
@@ -76,7 +78,7 @@ class SharedMetadataTest(OpTestCase):
             def forward(self, x):
                 return (
                     packed_8da4w_linear(
-                        x, self.codes, self.codes_signed_int4, self.b_c
+                        x, self.codes, self.codes_unsigned_int4, self.b_c
                     ),
                     packed_8da4w_linear(x, self.codes, self.a_b, self.c),
                     packed_8da4w_linear(x, self.codes, self.shared, self.shared),
@@ -88,8 +90,8 @@ class SharedMetadataTest(OpTestCase):
         files = super().generate_test_files(verbose=verbose)
         slots = inspect_pte_file(files[0])["graph"]["named_slots"]
         names = [slot["name"].rsplit("/", 1)[-1] for slot in slots]
-        assert "codes_signed_int4" in names
-        assert names.count("codes.signed_int4") == 1
+        assert "codes_unsigned_int4" in names
+        assert names.count("codes.unsigned_int4") == 1
         assert names.count("shared.int4_group_major") == 1
         return files
 
@@ -173,6 +175,9 @@ class PrefillMatrixTest(OpTestCase):
             ),  # Wide projection with a partial row tile.
             SharedMetadataTest(),
             ActivationGroupSumTest(),
+            *(PackedTileTest(size, 3) for size in (32, 64, 128, 256)),
+            PackedTileTest(32, 1),
+            *(PackedTileTest(256, 3, rows) for rows in (1, 4, 15)),
             *(
                 ExactZeroTest(rows, force_non_nax=force)
                 for rows, force in ((1, False), (5, False), (16, True))
@@ -368,12 +373,42 @@ class PrefillMatrixTest(OpTestCase):
         return fp16.reshape_as(eager)
 
 
+class PackedTileTest(OpTestCase):
+    """Exercise both output tiles and the final partial row tile with exact dots."""
+
+    rtol = atol = 0
+
+    def __init__(self, group_size, groups, rows=65):
+        self.rows = rows
+        self.groups = groups
+        self.k = groups * group_size
+        self.name = f"packed_int4_linear_exact_tiles_m{rows}_gs{group_size}_k{self.k}"
+
+    def create_model(self):
+        gen = torch.Generator().manual_seed(17)
+        codes = torch.randint(256, (128, self.k // 2), dtype=torch.uint8, generator=gen)
+        shape = (128, self.groups)
+        scale = (torch.randint(1, 3, shape, generator=gen) / 64).half()
+        offset = torch.randint(-9, -6, shape, generator=gen).half()
+        return ConstantPackedLinear(codes, scale, offset)
+
+    def create_inputs(self):
+        rows = torch.arange(self.rows)
+        # The token scale is one. Two nonzeros probe nibble order and keep
+        # each dot exactly representable through the FP16 path on non-NAX GPUs.
+        col = (rows * 31) % self.k
+        x = torch.zeros(self.rows, self.k, dtype=torch.bfloat16)
+        x[rows, col] = 127
+        x[rows, (col + 1) % self.k] = -1
+        return (x,)
+
+
 class ActivationGroupSumTest(OpTestCase):
     name = "packed_int4_linear_activation_group_sums"
     rtol = atol = 0
 
     def create_model(self):
-        # 0x8 is zero in the signed dot after repacking. The two affine
+        # The unsigned code 8 centers to zero in the signed dot. The two affine
         # offsets make the output equal to the first group sum minus the second.
         codes = torch.full((64, 256), 0x88, dtype=torch.uint8)
         scale = torch.ones(64, 2, dtype=torch.float16)
@@ -707,6 +742,26 @@ def test_qmm_divisor(scale_value, expected):
 
 def test_opcheck():
     torch.library.opcheck(packed_8da4w_linear, inputs())
+
+
+@pytest.mark.parametrize("byte_offset", [0, 1, 2, 3, 4])
+def test_export_sliced_packed_weights(tmp_path, byte_offset):
+    storage = torch.arange(64 * 16 + byte_offset).to(torch.uint8)
+    codes = storage[byte_offset:].view(64, 16)
+    assert codes.is_contiguous() and codes.storage_offset() == byte_offset
+    scale = torch.ones(64, 1, dtype=torch.float16)
+    model = ConstantPackedLinear(codes, scale, torch.zeros_like(scale))
+    pte = tmp_path / "model.pte"
+    export_model_to_pte(model, (torch.ones(5, 32, dtype=torch.bfloat16),), pte)
+
+    data = deserialize_pte_binary(pte.read_bytes()).named_data
+    assert data is not None
+    (entry,) = (
+        entry
+        for name, entry in data.pte_data.items()
+        if name.rsplit("/", 1)[-1] == "codes.unsigned_int4"
+    )
+    assert data.buffers[entry.buffer_index] == codes.numpy().tobytes()
 
 
 @pytest.mark.parametrize("fake", [False, True], ids=["eager", "fake"])
