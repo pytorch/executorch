@@ -10,6 +10,7 @@
 #include <pytorch/tokenizers/hf_tokenizer.h>
 #include <algorithm>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -32,6 +33,18 @@ DEFINE_string(
     "cpu",
     "Native backend ggml device: cpu, or gpu with a ggml GPU backend built");
 DEFINE_string(native_kv_dtype, "fp32", "Native backend KV cache: fp32 or fp16");
+DEFINE_string(
+    kv_storage,
+    "",
+    "CUDA: the off-graph KV storage of the full-attention layers, fp32 "
+    "(unquantized), q4_gs32_zpf16 or q4_1 (the windowed layers stay "
+    "unquantized); empty takes the program's. The program fixes its storage "
+    "when it is exported, so other storage is refused");
+DEFINE_string(
+    kv_quant_impl,
+    "auto",
+    "CUDA: how quantized KV layers are stored, auto or emulated; the CUDA "
+    "cache stores them packed and refuses emulated for them");
 DEFINE_int32(max_sessions, 4, "Maximum logical sessions");
 DEFINE_int32(
     max_session_tokens,
@@ -89,6 +102,27 @@ create_muse_glimmer_batching_runtime() {
         "--prefix_checkpoint_prompt_end=every requires "
         "--prefix_cache_entries > 0");
   }
+  std::optional<cache::KVStorage> kv_storage;
+  for (const cache::KVStorage storage :
+       {cache::KVStorage::FP32,
+        cache::KVStorage::Q4_GS32_ZPF16,
+        cache::KVStorage::Q4_1}) {
+    if (FLAGS_kv_storage == cache::kv_storage_traits(storage)->name) {
+      kv_storage = storage;
+    }
+  }
+  if (!kv_storage && !FLAGS_kv_storage.empty()) {
+    throw std::invalid_argument(
+        "--kv_storage must be fp32, q4_gs32_zpf16 or q4_1");
+  }
+  if (FLAGS_kv_quant_impl != "auto" && FLAGS_kv_quant_impl != "emulated") {
+    throw std::invalid_argument("--kv_quant_impl must be auto or emulated");
+  }
+  if ((kv_storage || FLAGS_kv_quant_impl != "auto") &&
+      FLAGS_backend != "cuda") {
+    throw std::invalid_argument(
+        "--kv_storage and --kv_quant_impl require --backend=cuda");
+  }
   if (FLAGS_pte.empty() || FLAGS_tokenizer.empty() || FLAGS_max_sessions <= 0 ||
       FLAGS_max_inflight_requests <= 0 || FLAGS_max_decode_sequences <= 0 ||
       FLAGS_prefix_cache_entries < 0 || FLAGS_max_image_bytes == 0 ||
@@ -142,6 +176,10 @@ create_muse_glimmer_batching_runtime() {
   backend.dflash_n_draft = FLAGS_dflash_n_draft;
   backend.native_device = FLAGS_native_device;
   backend.native_kv_dtype = FLAGS_native_kv_dtype;
+  backend.kv_storage = kv_storage;
+  backend.kv_quant_impl = FLAGS_kv_quant_impl == "emulated"
+      ? cache::KVQuantImpl::Emulated
+      : cache::KVQuantImpl::Auto;
   auto created = create_muse_glimmer_backend(backend);
   if (!created.ok())
     throw std::runtime_error(
