@@ -153,6 +153,7 @@ from executorch.backends.arm._passes import (  # type: ignore[attr-defined]
     MatchArgDtypePass,
     MatchArgRanksPass,
     MoveDataMovementOpsToSmallerDtypePass,
+    NarrowIntegerElementwisePass,
     NormalizeDelegateIOLayoutPass,
     NormalizeIndexPutBoolIndexTensorPass,
     NormalizeIndexPutNoneIndicesPass,
@@ -194,6 +195,7 @@ from executorch.backends.arm._passes import (  # type: ignore[attr-defined]
     RewriteUpsamplePass,
     ScalarsToAttributePass,
     SizeAdjustInputPass,
+    SplitQuantizedComparisonsPass,
     SymbolicToTosaShapesPass,
     UnsqueezeBeforeRepeatPass,
     UnsqueezeScalarPlaceholdersPass,
@@ -569,6 +571,13 @@ class ArmPassManager(ExportedProgramPassManager):
         # Allow subclasses to configure pass insertions before building pipeline
         self._configure_pass_insertions(exported_program)
 
+        split_comparison_passes = (
+            [SplitQuantizedComparisonsPass()]
+            if self.tosa_spec.support_integer()
+            and self.compile_spec._get_output_format() != "vgf"
+            else []
+        )
+
         # Node transformation passes (pre q/dq folding)
         self.add_passes(
             [
@@ -580,6 +589,7 @@ class ArmPassManager(ExportedProgramPassManager):
                 PrepareGatherIndicesPass(self.tosa_spec),
                 CanonicalizeGatherPass(),
                 ConvertToClampPass(),
+                *split_comparison_passes,
                 DecomposeTOSAUnsupportedClampPass(),
                 DecomposeGroupNormPass(),
                 DecomposeLayerNormPass(),
@@ -788,6 +798,13 @@ class ArmPassManager(ExportedProgramPassManager):
             ]
         )
 
+        # U85 has native INT32 comparisons; only U55 needs legalization.
+        narrow_elementwise_passes = (
+            [NarrowIntegerElementwisePass(exported_program)]
+            if self.tosa_spec.is_U55_subset
+            else []
+        )
+
         # Postprocessing/cleanup passes
         self.add_passes(
             [
@@ -809,6 +826,9 @@ class ArmPassManager(ExportedProgramPassManager):
                 # fusing generated RESCALE users can corrupt distinct quantized paths.
                 FuseDuplicateUsersPass(),
                 InsertRescalePass(),
+                # Run after decompositions and rescale fusion so newly introduced
+                # INT32 elementwise operations receive the same legalization.
+                *narrow_elementwise_passes,
                 DeduplicateConstShapesPass(),
                 EnsureUniqueOutputNodesPass(),
             ]

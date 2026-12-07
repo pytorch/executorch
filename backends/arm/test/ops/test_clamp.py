@@ -519,7 +519,9 @@ def test_clamp_u55_INT_tensor(test_data):
         aten_op_tensor,
         exir_op_tensor,
     )
-    if test_data is test_data_suite_tensor_INT32["int32_rank4_large_range"]:
+    if min_val is None or max_val is None:
+        pipeline.expect_portable_ops([exir_op_tensor], n_expected_delegates=0)
+    elif test_data is test_data_suite_tensor_INT32["int32_rank4_large_range"]:
         _expect_portable_clone(pipeline)
     pipeline.run()
 
@@ -541,8 +543,43 @@ def test_clamp_u55_INT_16a8w_tensor(test_data):
         a16w8_quantization=True,
         use_to_edge_transform_and_lower=True,
     )
-    if test_data is test_data_suite_tensor_INT32["int32_rank4_large_range"]:
+    if min_val is None or max_val is None:
+        pipeline.expect_portable_ops([exir_op_tensor], n_expected_delegates=0)
+    elif test_data is test_data_suite_tensor_INT32["int32_rank4_large_range"]:
         _expect_portable_clone(pipeline)
+    pipeline.run()
+
+
+@common.parametrize("a16w8_quantization", {"int8": False, "int16": True})
+@common.XfailIfNoCorstone300
+def test_clamp_u55_INT_tensor_extrema(a16w8_quantization: bool):
+    input_tensor = torch.tensor(
+        [
+            torch.iinfo(torch.int32).min,
+            -32769,
+            -32768,
+            -11,
+            -10,
+            0,
+            10,
+            11,
+            32767,
+            32768,
+            torch.iinfo(torch.int32).max,
+        ],
+        dtype=torch.int32,
+    )
+    model = Clamp(
+        torch.tensor(-10, dtype=torch.int32), torch.tensor(10, dtype=torch.int32)
+    )
+    pipeline = EthosU55PipelineINT[input_t](
+        model,
+        (input_tensor,),
+        aten_op_tensor,
+        exir_op_tensor,
+        per_channel_quantization=False,
+        a16w8_quantization=a16w8_quantization,
+    )
     pipeline.run()
 
 

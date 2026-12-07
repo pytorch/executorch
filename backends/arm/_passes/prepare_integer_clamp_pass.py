@@ -53,7 +53,7 @@ def _constant_tensor(exported_program, node):
     return None
 
 
-def _integer_clamp_bounds(
+def integer_clamp_bounds(
     exported_program: ExportedProgram | None, node: torch.fx.Node
 ) -> tuple[int | torch.Tensor | None, int | torch.Tensor | None] | None:
     """Resolve actual constant integer bounds, including their dtype casts.
@@ -94,7 +94,7 @@ def _integer_clamp_bounds(
 
 
 class PrepareIntegerClampPass(ExportPass):
-    """Remove full-range integer clamps while preserving output layout."""
+    """Prove narrow constant bounds and remove full-range integer clamps."""
 
     def __init__(self, exported_program: ExportedProgram):
         super().__init__()
@@ -113,7 +113,7 @@ class PrepareIntegerClampPass(ExportPass):
             return PassResult(graph_module, False)
         modified = False
         for node in list(graph_module.graph.nodes):
-            bounds = _integer_clamp_bounds(self.exported_program, node)
+            bounds = integer_clamp_bounds(self.exported_program, node)
             if bounds is None:
                 continue
             source = node.args[0]
@@ -123,6 +123,19 @@ class PrepareIntegerClampPass(ExportPass):
             ) != tuple(get_first_fake_tensor(node).shape):
                 continue
             minimum, maximum = bounds
+            if value.dtype == torch.int32 and all(
+                v is not None
+                and bool(
+                    torch.all(
+                        (torch.as_tensor(v) >= -32768) & (torch.as_tensor(v) <= 32767)
+                    )
+                )
+                for v in bounds
+            ):
+                # Capability checks later replace parameter data with fake tensors.
+                # Preserve this proof for those checks; backend lowering still
+                # rechecks the real bounds before emitting narrow operations.
+                node.meta.setdefault("custom", {})["arm_int16_clamp_bounds"] = True
             # Later views can depend on both strides and storage offsets.
             output = get_first_fake_tensor(node)
             if (

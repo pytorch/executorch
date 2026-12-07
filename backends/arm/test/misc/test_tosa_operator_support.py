@@ -13,6 +13,9 @@ from executorch.backends.arm._passes.decompose_topk_pass import get_static_topk_
 from executorch.backends.arm._passes.prepare_integer_clamp_pass import (
     PrepareIntegerClampPass,
 )
+from executorch.backends.arm.operator_support.ethos_u55_support import (
+    EthosU55NotSupported,
+)
 from executorch.backends.arm.operator_support.index_tensor_support import (
     IndexTensorSupported,
 )
@@ -419,6 +422,21 @@ def test_tosa_symbolic_scalar_boundaries(boundary, caplog) -> None:
 
 
 @pytest.mark.parametrize(
+    "bounds,expected", [((-2, 3), True), ((None, 3), False), ((-40000, 3), False)]
+)
+def test_u55_int32_clamp_requires_two_narrow_bounds(bounds, expected):
+    graph = torch.fx.Graph()
+    x = _placeholder(graph, "x", (4,), torch.int32)
+    node = graph.call_function(exir_ops.edge.aten.clamp.default, (x, *bounds))
+    node.meta["val"] = x.meta["val"]
+    checker = EthosU55NotSupported(
+        WhyNoPartitionReporter(),
+        TosaSpecification.create_from_string("TOSA-1.0+INT+u55"),
+    )
+    assert checker.is_node_supported({}, node) == expected
+
+
+@pytest.mark.parametrize(
     "dtype,low,high,removed",
     [
         (torch.int32, -2147483648, 2147483647, True),
@@ -496,6 +514,97 @@ def test_identity_integer_clamp_preserves_mutation(mutation):
                 assert torch.equal(result, value)
 
 
+@pytest.mark.parametrize(
+    "target",
+    [
+        exir_ops.edge.aten.abs.default,
+        exir_ops.edge.aten.maximum.default,
+        exir_ops.edge.aten.minimum.default,
+    ],
+)
+def test_u55_raw_int32_comparison_stays_portable(target):
+    graph = torch.fx.Graph()
+    x = _placeholder(graph, "x", (4,), torch.int32)
+    node = graph.call_function(
+        target, (x,) if target == exir_ops.edge.aten.abs.default else (x, x)
+    )
+    node.meta["val"] = x.meta["val"]
+    checker = EthosU55NotSupported(
+        WhyNoPartitionReporter(),
+        TosaSpecification.create_from_string("TOSA-1.0+INT+u55"),
+    )
+    assert not checker.is_node_supported({}, node)
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        exir_ops.edge.aten.abs.default,
+        exir_ops.edge.aten.maximum.default,
+        exir_ops.edge.aten.minimum.default,
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.int8, torch.int16])
+@pytest.mark.parametrize("mixed_user", [False, True])
+def test_u55_quantized_comparison_is_legalized(target, dtype, mixed_user):
+    graph = torch.fx.Graph()
+    x = _placeholder(graph, "x", (4,), dtype)
+    dq = graph.call_function(
+        exir_ops.edge.quantized_decomposed.dequantize_per_tensor.default,
+        (x, 1.0, 0, -128, 127, dtype),
+    )
+    dq.meta["val"] = _fake_tensor((4,))
+    node = graph.call_function(
+        target, (dq,) if target == exir_ops.edge.aten.abs.default else (dq, dq)
+    )
+    node.meta["val"] = dq.meta["val"]
+    graph.call_function(
+        exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
+        (node, 1.0, 0, -128, 127, dtype),
+    )
+    if mixed_user:
+        graph.call_function(exir_ops.edge.aten.add.Tensor, (node, dq))
+    checker = EthosU55NotSupported(
+        WhyNoPartitionReporter(),
+        TosaSpecification.create_from_string("TOSA-1.0+INT+u55"),
+    )
+    assert checker.is_node_supported({}, node) == (not mixed_user)
+
+
+@pytest.mark.parametrize(
+    "dynamic,expanded", [(False, False), (True, False), (False, True)]
+)
+def test_u55_tensor_clamp_requires_constant_bounds_and_same_shape(dynamic, expanded):
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("low", torch.tensor([-2], dtype=torch.int32))
+            self.register_buffer(
+                "high",
+                (
+                    torch.tensor([3, 4], dtype=torch.int32)
+                    if expanded
+                    else torch.tensor([3], dtype=torch.int32)
+                ),
+            )
+
+        def forward(self, x, low):
+            return torch.clamp(x, low if dynamic else self.low, self.high)
+
+    ep = torch.export.export(
+        Model(),
+        (torch.tensor([0], dtype=torch.int32), torch.tensor([-2], dtype=torch.int32)),
+    )
+    node = next(n for n in ep.graph.nodes if n.target == torch.ops.aten.clamp.Tensor)
+    node.target = exir_ops.edge.aten.clamp.Tensor
+    checker = EthosU55NotSupported(
+        WhyNoPartitionReporter(),
+        TosaSpecification.create_from_string("TOSA-1.0+INT+u55"),
+        ep,
+    )
+    assert checker.is_node_supported({}, node) == (not dynamic and not expanded)
+
+
 @pytest.mark.parametrize("layout", ["stride", "offset"])
 def test_identity_clamp_preserves_layout_for_downstream_view(layout):
     class Model(torch.nn.Module):
@@ -533,7 +642,7 @@ def test_identity_clamp_keeps_broadcast_output_shape():
 @pytest.mark.parametrize("low", [-2, 4294967294, 2147483648])
 def test_integer_clamp_bounds_follow_only_constant_casts(constant, low):
     from executorch.backends.arm._passes.prepare_integer_clamp_pass import (
-        _integer_clamp_bounds,
+        integer_clamp_bounds,
     )
 
     class Model(torch.nn.Module):
@@ -560,12 +669,66 @@ def test_integer_clamp_bounds_follow_only_constant_casts(constant, low):
             cast.target = exir_ops.edge.dim_order_ops._to_dim_order_copy.default
             cast.args = (cast.args[0],)
             cast.kwargs = {"dtype": dtype}
-    bounds = _integer_clamp_bounds(ep, node)
+    bounds = integer_clamp_bounds(ep, node)
     if constant:
         assert bounds is not None
         assert bounds[0].item() == torch.tensor(low).to(torch.int32).item()
+        node.target = exir_ops.edge.aten.clamp.Tensor
+        checker = EthosU55NotSupported(
+            WhyNoPartitionReporter(),
+            TosaSpecification.create_from_string("TOSA-1.0+INT+u55"),
+            ep,
+        )
+        assert checker.is_node_supported({}, node) == (low != 2147483648)
     else:
         assert bounds is None
+
+
+def test_integer_clamp_proof_survives_fake_capability_parameters():
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("low", torch.tensor([-2], dtype=torch.int32))
+            self.register_buffer("high", torch.tensor([3], dtype=torch.int32))
+
+        def forward(self, x):
+            return torch.clamp(x, self.low, self.high)
+
+    ep = torch.export.export(Model(), (torch.tensor([0], dtype=torch.int32),))
+    PrepareIntegerClampPass(ep)(ep.graph_module)
+    node = next(n for n in ep.graph.nodes if n.target == torch.ops.aten.clamp.Tensor)
+    assert node.meta["custom"]["arm_int16_clamp_bounds"]
+    for name, value in ep.state_dict.items():
+        ep.state_dict[name] = _fake_tensor(tuple(value.shape), value.dtype)
+    node.target = exir_ops.edge.aten.clamp.Tensor
+    checker = EthosU55NotSupported(
+        WhyNoPartitionReporter(),
+        TosaSpecification.create_from_string("TOSA-1.0+INT+u55"),
+        ep,
+    )
+    assert checker.is_node_supported({}, node)
+    del node.meta["custom"]["arm_int16_clamp_bounds"]
+    assert not checker.is_node_supported({}, node)
+
+
+def test_integer_clamp_does_not_certify_mutable_buffer():
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("low", torch.tensor([-2], dtype=torch.int32))
+            self.register_buffer("high", torch.tensor([3], dtype=torch.int32))
+
+        def forward(self, x):
+            self.low.add_(1)
+            return torch.clamp(x, self.low, self.high)
+
+    ep = torch.export.export(
+        Model(), (torch.tensor([0], dtype=torch.int32),)
+    ).run_decompositions({})
+    PrepareIntegerClampPass(ep)(ep.graph_module)
+    assert not any(
+        n.meta.get("custom", {}).get("arm_int16_clamp_bounds") for n in ep.graph.nodes
+    )
 
 
 @pytest.mark.parametrize(
@@ -587,6 +750,14 @@ def test_integer_clamp_preserves_promoted_output_dtype(dtype, low, high):
     assert len(nodes) == 1
     node = nodes[0]
     assert node.meta["val"].dtype == torch.int64
+    assert not node.meta.get("custom", {}).get("arm_int16_clamp_bounds")
+    node.target = exir_ops.edge.aten.clamp.Tensor
+    checker = EthosU55NotSupported(
+        WhyNoPartitionReporter(),
+        TosaSpecification.create_from_string("TOSA-1.0+INT+u55"),
+        ep,
+    )
+    assert not checker.is_node_supported({}, node)
 
 
 @pytest.mark.parametrize("bound_dtype", [torch.int8, torch.int16])
