@@ -1014,6 +1014,52 @@ void expect_compile_error(
   expect_compile_error(*make_context(*host, program), message);
 }
 
+TEST(GgmlEngineTest, FloatToLongCopyRejectsSourceModifiedInPlace) {
+  TestProgram program;
+  program.input("dest", fbs::ScalarType::LONG, {2, 3});
+  program.input("src", fbs::ScalarType::FLOAT, {2, 3});
+  program.input("row", fbs::ScalarType::LONG, {1});
+  program.input("values", fbs::ScalarType::FLOAT, {1, 3});
+  program.call(
+      "updated",
+      "torch.ops.aten.index_put_.default",
+      {{"self", std::string("src")},
+       {"indices", TestOptionalTensors{"row"}},
+       {"values", std::string("values")}},
+      fbs::ScalarType::FLOAT,
+      {2, 3});
+  program.call(
+      "out",
+      "torch.ops.aten.copy.default",
+      {{"self", std::string("dest")}, {"src", std::string("src")}},
+      fbs::ScalarType::LONG,
+      {2, 3});
+  expect_compile_error(
+      program.finish("out"),
+      "ggml: cannot bound a floating copy source modified in place");
+}
+
+TEST(GgmlEngineTest, FloatToLongCopyRejectsComputedSource) {
+  TestProgram program;
+  program.input("dest", fbs::ScalarType::LONG, {2});
+  program.input("x", fbs::ScalarType::FLOAT, {2});
+  program.call(
+      "twice",
+      "torch.ops.aten.mul.Tensor",
+      {{"self", std::string("x")}, {"other", 2.0}},
+      fbs::ScalarType::FLOAT,
+      {2});
+  program.call(
+      "out",
+      "torch.ops.aten.copy.default",
+      {{"self", std::string("dest")}, {"src", std::string("twice")}},
+      fbs::ScalarType::LONG,
+      {2});
+  expect_compile_error(
+      program.finish("out"),
+      "ggml: floating copy to Long needs a graph input or an immutable constant");
+}
+
 struct InvalidDimOpInput {
   std::vector<int64_t> sizes;
   fbs::ScalarType dtype;
