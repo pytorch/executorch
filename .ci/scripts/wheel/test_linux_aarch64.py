@@ -24,6 +24,8 @@ if __name__ == "__main__":
     # https://github.com/apple/coremltools/issues/1254
     # https://github.com/apple/coremltools/issues/2195
 
+    test_base.test_esp_nn_scratch_install()
+
     from executorch.extension.pybindings.portable_lib import (
         _get_registered_backend_names,
     )
