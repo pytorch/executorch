@@ -64,17 +64,16 @@ test_cases = {
         {
             _ESP.quantized_conv2d_int8.default: 5,
             _ESP.quantized_depthwise_conv2d_int8.default: 4,
+            _ESP.quantized_avg_pool2d_int8.default: 1,
             _ESP.quantized_linear_int8.default: 1,
             _ESP.quantized_softmax_int8.default: 1,
         },
-        {
-            "aten::avg_pool2d": 1,
-        },
+        {},
         quantization_ops={
-            "quantized_decomposed::quantize_per_tensor": 2,
-            "quantized_decomposed::dequantize_per_tensor": 2,
+            "quantized_decomposed::quantize_per_tensor": 1,
+            "quantized_decomposed::dequantize_per_tensor": 1,
         },
-        layout_ops={"aten::view_copy": 2, "aten::permute_copy": 2},
+        layout_ops={"aten::view_copy": 2},
     ),
     "resnet8": ModelCase(
         ResNet8Model,
