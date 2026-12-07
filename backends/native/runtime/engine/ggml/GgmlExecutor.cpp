@@ -3168,7 +3168,7 @@ GraphBuilder GgmlExecutable::graph_builder(
       std::move(key_starts),
       std::move(flags),
       options_.graph_size,
-      options_.device == GgmlDevice::Gpu,
+      gpu_device_,
       options_.exact_topk_for_testing,
       options_.exact_gelu_for_testing,
       [this](ValueId id) -> std::optional<std::vector<int64_t>> {

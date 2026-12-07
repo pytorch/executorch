@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <iterator>
 #include <limits>
@@ -255,7 +256,7 @@ GraphBuilder::GraphBuilder(
     std::unordered_map<ValueId, int64_t> key_starts,
     std::unordered_map<ValueId, int64_t> host_flags,
     size_t graph_size,
-    bool gpu,
+    ggml_backend_dev_t gpu,
     bool exact_topk,
     bool exact_gelu,
     ConstantInts constant_ints,
@@ -290,9 +291,100 @@ GraphBuilder::GraphBuilder(
 
 namespace {
 
-// Metadata room for the tensors lowering creates: a generous allowance per
-// value and per node for views, casts and shape helpers, plus a reserve for
-// per-graph tensors such as masks. ggml aborts if a graph outgrows it.
+bool is_input_extent(
+    const Graph& graph,
+    const IntListArg& output_size,
+    ValueId input,
+    size_t axis) {
+  const size_t i = axis - 2;
+  if (output_size.values.size() != 2) {
+    return false;
+  }
+  if (output_size.ids.empty() || !valid(output_size.ids.at(i))) {
+    const TensorMeta& meta = graph.value(input).tensor_meta();
+    return meta.sizes[axis] == output_size.values[i] &&
+        (meta.lower_bounds.empty() ||
+         meta.lower_bounds[axis] == meta.sizes[axis]);
+  }
+  const NodeId producer = graph.value(output_size.ids[i]).producer_id;
+  if (!valid(producer)) {
+    return false;
+  }
+  const Node& size = graph.node(producer);
+  if (op_key(size.target) != "aten.sym_size.int") {
+    return false;
+  }
+  const auto& self = require_arg(size, "self", 0).arg.as_tensor();
+  const auto& dim = require_arg(size, "dim", 1).arg.as_int();
+  return self.id == input && !valid(dim.id) &&
+      normalize_dim(dim.value, 4) == static_cast<int64_t>(axis);
+}
+
+size_t
+resize_axis_budget(int64_t input, int64_t output_min, int64_t output_max) {
+  if (input <= 0 || output_max <= 0) {
+    return 0;
+  }
+  // Empty executions are rejected by lowering; bound every nonempty execution.
+  output_min = std::max<int64_t>(output_min, 1);
+  const double scale = std::max(static_cast<double>(input) / output_min, 1.0);
+  const double bound = 2 * (std::ceil(2 * scale) + 1) + 1;
+  const double tap_bound = std::min(static_cast<double>(input), bound);
+  if (tap_bound > static_cast<double>(kResizeMaxTapSpan)) {
+    throw std::runtime_error("ggml: resize tap span exceeds resource limit");
+  }
+  const size_t taps = static_cast<size_t>(tap_bound);
+  if (output_max > kResizeMaxGatherRows ||
+      static_cast<size_t>(output_max) >
+          static_cast<size_t>(kResizeMaxGatherRows) / taps) {
+    throw std::runtime_error("ggml: resize gather rows exceed I32 limit");
+  }
+  const size_t groups = std::min(static_cast<size_t>(output_max), taps);
+  if (taps > (SIZE_MAX - 7) / 2 || groups > (SIZE_MAX - 8) / (7 + 2 * taps)) {
+    throw std::runtime_error("ggml: resize metadata budget overflows");
+  }
+  return 8 + groups * (7 + 2 * taps);
+}
+
+size_t resize_metadata_budget(const Method& method) {
+  size_t total = 0;
+  for (const Node& node : method.graph.nodes) {
+    if (!node.is_call() ||
+        op_key(node.target) != "aten._upsample_bicubic2d_aa.default") {
+      continue;
+    }
+    const auto* input = find_arg(node, "self", 0);
+    const auto ids = output_ids(node);
+    if (input == nullptr || input->arg.kind() != ArgKind::Tensor ||
+        ids.size() != 1) {
+      continue;
+    }
+    const ValueId input_id = input->arg.as_tensor().id;
+    const TensorMeta& in = method.graph.value(input_id).tensor_meta();
+    const TensorMeta& out = method.graph.value(ids.front()).tensor_meta();
+    if (in.sizes.size() != 4 || out.sizes.size() != 4) {
+      continue;
+    }
+    const auto& output_size =
+        require_arg(node, "output_size", 1).arg.as_int_list();
+    for (size_t axis : {size_t{2}, size_t{3}}) {
+      if (is_input_extent(method.graph, output_size, input_id, axis)) {
+        continue;
+      }
+      const int64_t low =
+          out.lower_bounds.empty() ? out.sizes[axis] : out.lower_bounds[axis];
+      const size_t extra =
+          resize_axis_budget(in.sizes[axis], low, out.sizes[axis]);
+      if (extra > kResizeMaxMetadataTensors - total) {
+        throw std::runtime_error(
+            "ggml: resize metadata exceeds resource limit");
+      }
+      total += extra;
+    }
+  }
+  return total;
+}
+
 size_t metadata_budget(const Method& method) {
   constexpr size_t kTensorsPerValue = 12;
   // Lowerings expand a node into dozens of tensors (views, casts, argument
@@ -319,9 +411,15 @@ size_t metadata_budget(const Method& method) {
                   : sum;
             });
       });
-  return method.graph.values.size() * kTensorsPerValue +
+  const size_t base = method.graph.values.size() * kTensorsPerValue +
       method.graph.nodes.size() * kTensorsPerNode +
       list_entries * kTensorsPerListEntry + kReservedTensors;
+  const size_t resize = resize_metadata_budget(method);
+  if (resize > SIZE_MAX - base ||
+      base + resize > SIZE_MAX / ggml_tensor_overhead()) {
+    throw std::runtime_error("ggml: graph metadata budget overflows");
+  }
+  return base + resize;
 }
 
 } // namespace
@@ -505,8 +603,9 @@ ggml_tensor* GraphBuilder::snapshot(ggml_tensor* tensor) {
 }
 
 void check_long_copy_range(const std::vector<float>& values) {
+  constexpr float kMinI32 = std::numeric_limits<int32_t>::min();
   if (!std::ranges::all_of(
-          values, [](float x) { return x >= -0x1p31f && x < 0x1p31f; })) {
+          values, [](float x) { return x >= kMinI32 && x < -kMinI32; })) {
     throw std::out_of_range(
         "ggml: floating copy to Long exceeds the I32 range");
   }
@@ -978,6 +1077,8 @@ void GraphBuilder::lower(const Node& node) {
     lower_elu(node);
   } else if (key == "aten.sqrt.default") {
     lower_sqrt(node);
+  } else if (key == "aten._upsample_bicubic2d_aa.default") {
+    lower_bicubic2d_aa(node);
   } else if (
       key == "aten.convolution.default" || key == "aten.conv3d.default") {
     lower_convolution(node);

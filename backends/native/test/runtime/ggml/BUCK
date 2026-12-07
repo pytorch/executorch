@@ -26,7 +26,7 @@ oncall("executorch")
 fbcode_target(
     _kind = runtime.cxx_test,
     name = "ggml_engine_test",
-    srcs = ["test_ggml_engine.cpp", "test_ggml_precision.cpp"],
+    srcs = ["test_ggml_engine.cpp", "test_ggml_precision.cpp", "test_ggml_resize_resources.cpp"],
     deps = [
         "//executorch/backends/native/runtime:native_graph_schema",
         "//executorch/backends/native/runtime:runtime",

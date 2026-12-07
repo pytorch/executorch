@@ -26,6 +26,7 @@ from executorch.backends.native.test.samples import (
     moe,
     pad_pool,
     reflection_pad,
+    resize,
     silu,
 )
 from executorch.backends.native.test.samples.cases import Case
@@ -43,6 +44,7 @@ def ops() -> dict[str, Op]:
     return {
         "conv3d": Op(conv3d.cases, dtypes=("f32",)),
         "high_rank_shape": Op(conv3d.shape_cases, dtypes=("f32",)),
+        "bicubic_aa": Op(resize.resize_cases, dtypes=("f32",)),
         "elu": Op(elu.cases),
         "embedding": Op(embedding.cases),
         "linear": Op(linear.cases),
