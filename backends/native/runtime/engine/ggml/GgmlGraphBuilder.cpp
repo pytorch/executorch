@@ -258,6 +258,7 @@ GraphBuilder::GraphBuilder(
     bool gpu,
     bool exact_topk,
     bool exact_gelu,
+    ConstantInts constant_ints,
     bool f32_accumulation,
     bool flash_attention,
     bool f32_attention_kv,
@@ -279,6 +280,7 @@ GraphBuilder::GraphBuilder(
       f32_accumulation_(f32_accumulation),
       flash_attention_(flash_attention),
       f32_attention_kv_(f32_attention_kv),
+      constant_ints_(std::move(constant_ints)),
       offgraph_cache_(offgraph_cache),
       values_(method.graph.values.size()) {
   for (const auto& [id, tensor] : persistent) {
@@ -503,10 +505,10 @@ ggml_tensor* GraphBuilder::snapshot(ggml_tensor* tensor) {
 }
 
 void check_long_copy_range(const std::vector<float>& values) {
-  if (!std::ranges::all_of(values, [](float x) {
-        return x >= -0x1p31f && x < 0x1p31f;
-      })) {
-    throw std::out_of_range("ggml: floating copy to Long exceeds the I32 range");
+  if (!std::ranges::all_of(
+          values, [](float x) { return x >= -0x1p31f && x < 0x1p31f; })) {
+    throw std::out_of_range(
+        "ggml: floating copy to Long exceeds the I32 range");
   }
 }
 
@@ -991,6 +993,8 @@ void GraphBuilder::lower(const Node& node) {
     lower_sum(node);
   } else if (key == "aten.amax.default" || key == "aten.max.default") {
     lower_amax(node);
+  } else if (key == "aten.index_select.default") {
+    lower_index_select(node);
   } else if (key == "aten._softmax.default") {
     lower_softmax(node);
   } else if (
@@ -1097,8 +1101,9 @@ bool keeps_integer_values(const std::string& key) {
 }
 
 // Row indices are checked on the host, which needs them to come from a
-// graph input through integer casts, views or repeats, an integer arange
-// whose bounds are resolved when building the graph, or topk's indices.
+// graph input or a small constant through integer casts, views or repeats, an
+// integer arange whose bounds are resolved when building the graph, or topk's
+// indices.
 void GraphBuilder::check_row_indices(ValueId id, int64_t rows) {
   const auto is_index = [this](ValueId value) {
     const ScalarType dtype = method_.graph.value(value).tensor_meta().dtype;
@@ -1117,7 +1122,20 @@ void GraphBuilder::check_row_indices(ValueId id, int64_t rows) {
       break;
     }
     const Node& node = method_.graph.node(producer);
-    if (node.is_call() && op_key(node.target) == "aten.topk.default" &&
+    if (!node.is_call()) {
+      const std::optional<std::vector<int64_t>> constant =
+          constant_ints_ ? constant_ints_(id) : std::nullopt;
+      if (!constant) {
+        break;
+      }
+      if (std::ranges::any_of(
+              *constant, [rows](int64_t i) { return i < 0 || i >= rows; })) {
+        throw std::out_of_range(
+            "ggml: constant row index is outside the table");
+      }
+      return;
+    }
+    if (op_key(node.target) == "aten.topk.default" &&
         node.outputs.size() == 2 && node.outputs[1].value_id == id) {
       const std::vector<int64_t> searched =
           view(tensor_arg_id(node, "self", 0)).sizes;
@@ -1126,7 +1144,7 @@ void GraphBuilder::check_row_indices(ValueId id, int64_t rows) {
       }
       return;
     }
-    if (node.is_call() && op_key(node.target) == "aten.arange.start_step") {
+    if (op_key(node.target) == "aten.arange.start_step") {
       const int64_t start = int_arg(node, "start", 0, 0);
       const int64_t step = int_arg(node, "step", 2, 1, true);
       const int64_t count = ggml_nelements(tensor(id).tensor);
@@ -1140,23 +1158,24 @@ void GraphBuilder::check_row_indices(ValueId id, int64_t rows) {
       return;
     }
     const NamedArgument* source = find_arg(node, "self", 0);
-    if (!node.is_call() || !keeps_integer_values(op_key(node.target)) ||
-        source == nullptr || source->arg.kind() != ArgKind::Tensor) {
+    if (!keeps_integer_values(op_key(node.target)) || source == nullptr ||
+        source->arg.kind() != ArgKind::Tensor) {
       break;
     }
     id = source->arg.as_tensor().id;
   }
   throw std::runtime_error(
-      "ggml: row indices must come from a graph input, through integer "
-      "casts, views or repeats, an integer arange, or topk");
+      "ggml: row indices must come from a graph input or a small constant, "
+      "through integer casts, views or repeats, an integer arange, or topk");
 }
 
 // Integers some ops compute on in F32 must be exact there: from a graph input,
-// checked on every run, or an arange whose bounds are known when building,
-// through integer casts, views or repeats. `defer_to_host` permits any other
-// integer and leaves it to the host, which refuses at compile one it can never
-// bound (it follows adds and subtracts too) and checks that it stays within
-// +-2^24: once per graph when constants and shapes bound it, else every run.
+// checked on every run, or a small constant or an arange whose values are known
+// when building, through integer casts, views or repeats. `defer_to_host`
+// permits any other integer and leaves it to the host, which refuses at compile
+// one it can never bound (it follows adds and subtracts too) and checks that it
+// stays within +-2^24: once per graph when constants and shapes bound it, else
+// every run.
 void GraphBuilder::require_exact_integers(
     ValueId id,
     const std::string& what,
@@ -1180,7 +1199,20 @@ void GraphBuilder::require_exact_integers(
     }
     const Node& node = method_.graph.node(producer);
     if (!node.is_call()) {
-      break;
+      const std::optional<std::vector<int64_t>> constant =
+          constant_ints_ ? constant_ints_(id) : std::nullopt;
+      if (!constant) {
+        break;
+      }
+      if (std::ranges::any_of(*constant, [](int64_t value) {
+            return value < -kExactF32Integer || value > kExactF32Integer;
+          })) {
+        throw std::out_of_range(
+            "ggml: " + what +
+            " is a constant outside +-2^24, which "
+            "F32 holds exactly");
+      }
+      return;
     }
     // lower_where checks both candidates, including on cached graph replays.
     if (op_key(node.target) == "aten.where.self") {
@@ -1216,8 +1248,8 @@ void GraphBuilder::require_exact_integers(
   }
   throw std::runtime_error(
       "ggml: " + what +
-      " must be an integer F32 holds exactly: a graph input "
-      "or an arange, through integer casts, views or repeats");
+      " must be an integer F32 holds exactly: a graph input, "
+      "a small constant or an arange, through integer casts, views or repeats");
 }
 
 ggml_tensor* GraphBuilder::as_f32(ggml_tensor* tensor) {

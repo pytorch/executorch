@@ -42,9 +42,7 @@ class Op:
 def ops() -> dict[str, Op]:
     return {
         "conv3d": Op(conv3d.cases, dtypes=("f32",)),
-        "high_rank_shape": Op(
-            conv3d.shape_cases, dtypes=("f32",)
-        ),
+        "high_rank_shape": Op(conv3d.shape_cases, dtypes=("f32",)),
         "elu": Op(elu.cases),
         "embedding": Op(embedding.cases),
         "linear": Op(linear.cases),
@@ -69,6 +67,7 @@ def ops() -> dict[str, Op]:
         "mean": Op(core_ops.mean_cases, ("f32",)),
         "amax": Op(core_ops.amax_cases, ("f32",)),
         "softmax": Op(core_ops.softmax_cases, ("f32",)),
+        "index_select": Op(core_ops.index_select_cases),
         "repeat_interleave": Op(core_ops.repeat_interleave_cases),
         "gdn": Op(gdn.cases, dtypes=("f32",)),
         "moe": Op(moe.cases, dtypes=("f32",)),
