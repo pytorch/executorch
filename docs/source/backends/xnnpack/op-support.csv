@@ -13,7 +13,6 @@ conv1d,"bf16, fp16, fp32","PT2E: static or dynamic int8 activations
 8-bit weights, symmetric per-tensor or per-channel","constant weights and bias (if present), bf16 requires enable_bf16 and a non-transposed regular, grouped or depthwise convolution, convolutions dequantized to bf16 run on portable kernels"
 conv2d,"bf16, fp16, fp32","PT2E: static or dynamic int8 activations
 8-bit weights, symmetric per-tensor or per-channel","constant weights and bias (if present), bf16 requires enable_bf16 and a non-transposed regular, grouped or depthwise convolution, convolutions dequantized to bf16 run on portable kernels"
-conv3d,"bf16, fp16, fp32",,"unquantized input, immutable or foldable filter and optional bias, kernel covers the full static input volume, groups=1, no transposition or padding, unit dilation, single-use ReLU/Hardtanh can fuse, bf16 requires enable_bf16"
 dequantize_per_tensor,"bf16, fp16, fp32",,bf16 requires enable_bf16
 div,"bf16, fp16, fp32",,bf16 requires enable_bf16
 elu,"fp16, fp32",,"alpha positive and normal in the compute dtype, scale = 1, input_scale = 1"
