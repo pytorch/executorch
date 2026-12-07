@@ -240,11 +240,21 @@ def define_common_targets():
     )
 
     runtime.python_library(
+        name = "replace_inplace_ops",
+        srcs = ["replace_inplace_ops.py"],
+        visibility = ["PUBLIC"],
+        deps = [
+            "//caffe2:torch",
+        ],
+    )
+
+    runtime.python_library(
         name = "remove_clone_ops",
         srcs = ["remove_clone_ops.py"],
         visibility = ["PUBLIC"],
         deps = [
             ":permute_pass_utils",
+            ":utils",
             "//caffe2:torch",
             "//executorch/exir:pass_base",
             "//executorch/exir/dialects:lib",
@@ -693,6 +703,18 @@ def define_common_targets():
     )
 
     runtime.python_test(
+        name = "test_replace_inplace_ops",
+        srcs = [
+            "test/test_replace_inplace_ops.py",
+        ],
+        deps = [
+            "fbsource//third-party/pypi/parameterized:parameterized",
+            "//caffe2:torch",
+            ":replace_inplace_ops",
+        ],
+    )
+
+    runtime.python_test(
         name = "test_remove_clone_ops",
         srcs = [
             "test/test_remove_clone_ops.py",
@@ -858,12 +880,14 @@ def define_common_targets():
             "fbsource//third-party/pypi/parameterized:parameterized",
             "//caffe2:torch",
             "//executorch/backends/test:graph_builder",
+            "//executorch/backends/transforms/fused_quant:graph_utils",
             "//executorch/exir:lib",
             "//executorch/exir:pass_base",
             "//executorch/exir/dialects:lib",
             ":fuse_cascaded_transpose_or_permute_ops",
             ":fuse_cascaded_view_ops",
             ":fuse_transpose_or_permute_op_pairs_pass",
+            ":permute_pass_utils",
             ":postpone_permute_below_squeeze_view",
             ":remove_permutes_around_elementwise_ops",
             ":replace_nop_transpose_or_permute_with_view",
