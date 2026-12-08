@@ -17,6 +17,34 @@ from pathlib import Path
     "requires native batching runner and worker binaries",
 )
 class NativeStartupTest(unittest.TestCase):
+    def test_non_native_rejects_explicit_native_flags(self):
+        options = {
+            "native_device": "cpu",
+            "native_kv_dtype": "auto",
+            "native_cpu_threads": "0",
+            "native_dequantize_weight_only_for_testing": "false",
+            "native_f32_attention_kv_for_testing": "false",
+        }
+        for kind in ("RUNNER", "WORKER"):
+            for backend in ("cuda", "mlx"):
+                for name, value in options.items():
+                    with self.subTest(kind=kind, backend=backend, flag=name):
+                        result = subprocess.run(
+                            [
+                                os.environ[f"ET_NATIVE_BATCHING_{kind}"],
+                                f"--backend={backend}",
+                                f"--{name}={value}",
+                            ],
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                        )
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        self.assertIn(
+                            f"--{name} requires --backend=native", result.stderr
+                        )
+
     def test_invalid_device_reports_error_instead_of_aborting(self):
         with tempfile.TemporaryDirectory() as directory:
             tokenizer = Path(directory) / "tokenizer.json"
