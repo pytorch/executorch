@@ -306,6 +306,19 @@ class TestTensor(unittest.TestCase):
         dim_order = dim_order_from_stride((2 * u0, u0))
         self.assertEqual((0, 1), dim_order)
 
+        # (3 * u0, 3, 1) from shape (2, u0, 3): 3 * u0 < 3 should be False
+        # via divisibility ((3*u0) % 3 == 0)
+        dim_order = dim_order_from_stride((3 * u0, 3, 1))
+        self.assertEqual((0, 1, 2), dim_order)
+
+        # Two unbacked factors: u0 * u1 is a multiple of u1, and u1 of 1
+        dim_order = dim_order_from_stride((u0 * u1, u1, 1))
+        self.assertEqual((0, 1, 2), dim_order)
+
+        # Permuted: mixes the new False answers with the old True ones
+        dim_order = dim_order_from_stride((u0, 2 * u0, 1))
+        self.assertEqual((1, 0, 2), dim_order)
+
         # u0 < 2 * u0 should be True via divisibility ((2*u0) % u0 == 0) and
         # provable inequality (u0 != 0 after torch._check).
         dim_order = dim_order_from_stride((u0, 2 * u0))
@@ -329,6 +342,21 @@ class TestTensor(unittest.TestCase):
         # via torch._check.
         with self.assertRaises(RuntimeError):
             dim_order_from_stride((u0, 0, 1))
+
+    def test_tensor_spec_unbacked_size(self) -> None:
+        # TensorSpec builds contiguous strides from the shape and sorts them.
+        # An unbacked size used to crash that sort.
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        u0 = shape_env.create_unbacked_symint()
+        torch._check(u0 >= 0)
+
+        spec = TensorSpec(torch.float32, torch.Size([3, u0]))
+        self.assertEqual((0, 1), spec.dim_order)
+
+        spec = TensorSpec(torch.float32, torch.Size([2, u0, 3]))
+        self.assertEqual((0, 1, 2), spec.dim_order)
 
     def test_dim_order_from_stride_with_sizes(self) -> None:
         dim_order = dim_order_from_stride((490, 1, 10, 1), (1, 1, 49, 10))

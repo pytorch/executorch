@@ -44,7 +44,8 @@ def contiguous_stride_from_shape(shape: torch.Size) -> Tuple[int]:
                 accum *= sz
         else:
             # Unbacked symints may error on the != 0 check
-            accum *= sz
+            # Instead use sym_max to ensure that the size is at least 1
+            accum *= torch.sym_max(sz, 1)
     return tuple(reversed(strides))
 
 
@@ -91,7 +92,7 @@ def dim_order_from_stride(
             #   u0 < u1 (no info) -> DDE
             #   u0 < 2 * u0       -> True   (divisibility)
             #   1  < u0           -> True   (1 divides anything)
-            #   u0 < 1            -> False
+            #   u0 < 1            -> False  (u0 is a multiple of 1)
             if guard_or_false(self.stride < other.stride):
                 return True  # statically known inequality
             if guard_or_false(other.stride % self.stride == 0) and guard_or_true(
@@ -99,7 +100,7 @@ def dim_order_from_stride(
             ):
                 return True  # symbolic inequality (e.g. u0 < 2048 * u0)
             if guard_or_false(self.stride % other.stride == 0):
-                return False
+                return False  # multiple is never smaller (e.g. 2048 * u0 < u0)
             return self.stride < other.stride
 
     sorted_dims = [
