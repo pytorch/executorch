@@ -104,6 +104,8 @@ def define_arm_tests():
         # "misc/test_evaluate_model.py",
         "misc/test_pass_pipeline_config.py",
         "misc/test_pool_padding_lowering.py",
+        "misc/test_process_node.py",
+        "misc/test_reshape_permute_5d_regression.py",
         "misc/test_tosa_constant_pool.py",
         "misc/test_tosa_mx_tensor.py",
         "misc/test_tosa_operator_support.py",
@@ -113,6 +115,7 @@ def define_arm_tests():
         "misc/tosa_dialect/test_tosa_dialect_mxfp_conv2d.py",
         "misc/tosa_dialect/test_tosa_dialect_mxfp_linear.py",
         "misc/tosa_dialect/test_tosa_resize.py",
+        "misc/tosa_dialect/test_tosa_shape_node_visitors.py",
         "misc/tosa_dialect/test_tosa_spec.py",
         "misc/test_bn_relu_folding_qat.py",
         "misc/test_custom_partition.py",
@@ -208,7 +211,6 @@ def define_arm_tests():
                 "fbsource//third-party/pypi/pytest:pytest",
                 "fbsource//third-party/pypi/parameterized:parameterized",
                 "fbsource//third-party/tosa_tools:serializer",
-                "fbsource//third-party/tosa_tools:tosa",
                 "fbsource//third-party/tosa_tools:tosa_reference_model",
             ] + ([
                 # Needed only by the OSS-only public API manifest tests above.
