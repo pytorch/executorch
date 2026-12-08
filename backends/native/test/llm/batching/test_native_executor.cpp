@@ -242,6 +242,48 @@ TEST(NativeExecutorCreateTest, UsesEngineKvDefaultOnlyForAuto) {
   check(config, ScalarType::Float, 0);
 }
 
+TEST(NativeExecutorCreateTest, RefusesUnsupportedExecutionPolicy) {
+  const char* path = std::getenv("ET_NATIVE_BATCHING_PTN");
+  if (path == nullptr) {
+    GTEST_SKIP() << "ET_NATIVE_BATCHING_PTN names no package";
+  }
+  executorch::runtime::runtime_init();
+  int default_queries = 0;
+  int resolved_dtype = -1;
+  for (const auto& options :
+       {ptn::EngineExecutionPolicy{.cpu_threads = 2},
+        ptn::EngineExecutionPolicy{.f32_attention_kv_for_testing = true}}) {
+    // The fake host inherits the base refusal policy. Even an unregistered
+    // cache backend must get the option error first.
+    auto result = ptn::NativeExecutor::create(
+        {.model_path = path,
+         .make_host =
+             [&] {
+               return std::make_unique<DtypeTestHost>(
+                   default_queries, resolved_dtype);
+             },
+         .cache_backend_id = "no-cache",
+         .execution_policy = options});
+    EXPECT_EQ(result.error(), executorch::runtime::Error::NotSupported);
+  }
+}
+
+TEST(NativeExecutorCreateTest, RefusesF32AttentionWithAHalfCache) {
+  const char* path = std::getenv("ET_NATIVE_BATCHING_PTN");
+  if (path == nullptr) {
+    GTEST_SKIP() << "ET_NATIVE_BATCHING_PTN names no package";
+  }
+  executorch::runtime::runtime_init();
+  ptn::register_ggml_cache_builders();
+  auto result = ptn::NativeExecutor::create(
+      {.model_path = path,
+       .make_host = [] { return ptn::GgmlEngineHost::create(); },
+       .cache_backend_id = ptn::kGgmlCacheBackendId,
+       .kv_dtype = ptn::ScalarType::Half,
+       .execution_policy = {.f32_attention_kv_for_testing = true}});
+  EXPECT_EQ(result.error(), executorch::runtime::Error::NotSupported);
+}
+
 TEST(NativeExecutorCreateTest, GgmlRefusesUnsupportedExplicitKvDtype) {
   const char* path = std::getenv("ET_NATIVE_BATCHING_PTN");
   if (path == nullptr) {
