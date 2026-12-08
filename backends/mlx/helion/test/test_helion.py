@@ -10,11 +10,13 @@
     python -m pytest backends/mlx/helion/test/test_helion.py
 """
 
+import dataclasses
 import unittest
 
 import torch
 import torch.nn.functional as F
 from executorch.backends.mlx.helion import (
+    Dim,
     helion_target,
     HelionOp,
     HelionTarget,
@@ -102,12 +104,53 @@ class TestRegistry(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pins"):
             target("test-partial-call", DOUBLE_AT, [triple_variant(4)])
 
-    def test_size_ranges_rejected(self) -> None:
-        """A launch's grid is fixed at capture, so a variant pins exact sizes."""
+    def test_size_ranges_are_dims(self) -> None:
+        """A size that ranges is a Dim, not an IntRange."""
         v = triple_variant(4)
         call = (("x", TensorSpec((1, IntRange(1, 8), D), "float16")),)
-        with self.assertRaisesRegex(ValueError, "tensor sizes must be exact"):
+        with self.assertRaisesRegex(ValueError, "an int or a Dim"):
             target("test-size-range", DOUBLE, [Variant(call, v.launches, v.results)])
+
+    def test_dim_variants_overlap_by_range(self) -> None:
+        low, high = Dim("rows", 1, 4), Dim("rows", 5, 8)
+        target(
+            "test-dims-disjoint", DOUBLE, [triple_variant(low), triple_variant(high)]
+        )
+        target(
+            "test-dims-exact-beside", DOUBLE, [triple_variant(low), triple_variant(5)]
+        )
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            target(
+                "test-dims-overlap",
+                DOUBLE,
+                [triple_variant(low), triple_variant(Dim("rows", 4, 8))],
+            )
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            target(
+                "test-dims-exact-inside",
+                DOUBLE,
+                [triple_variant(low), triple_variant(3)],
+            )
+
+    def test_dims_are_consistent_positive_ranges_of_the_call(self) -> None:
+        v = triple_variant(Dim("rows", 1, 4))
+        launch = v.launches[0]
+        other = dataclasses.replace(
+            launch, args=(TensorSpec((Dim("rows", 1, 8) * D,), "float16"),)
+        )
+        with self.assertRaisesRegex(ValueError, "ranges over both"):
+            target(
+                "test-dims-two-ranges", DOUBLE, [Variant(v.call, (other,), v.results)]
+            )
+        with self.assertRaisesRegex(ValueError, "positive sizes"):
+            target("test-dims-zero", DOUBLE, [triple_variant(Dim("rows", 0, 4))])
+        unknown = dataclasses.replace(
+            launch, args=(TensorSpec((Dim("slots", 1, 8),), "float16"),)
+        )
+        with self.assertRaisesRegex(ValueError, "size no argument of the call"):
+            target(
+                "test-dims-unknown", DOUBLE, [Variant(v.call, (unknown,), v.results)]
+            )
 
     def test_unknown_target(self) -> None:
         with self.assertRaisesRegex(ValueError, "not registered"):

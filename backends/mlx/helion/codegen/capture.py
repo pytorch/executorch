@@ -36,14 +36,18 @@ DEV = "mps"
 
 
 @functools.cache
-def helion_kernel(module: str, name: str, config: str) -> helion.Kernel:
-    """``module.name`` as a Helion Metal kernel at ``config`` (JSON). A
-    target names its kernels by module so that it imports no Helion."""
+def helion_kernel(
+    module: str, name: str, config: str, static_shapes: bool = True
+) -> helion.Kernel:
+    """``module.name`` as a Helion Metal kernel at ``config`` (JSON),
+    compiled for exact shapes, or for dynamic ones (a shape-generic
+    capture). A target names its kernels by module so that it imports no
+    Helion."""
     fn = vars(importlib.import_module(module))[name]
     return helion.kernel(
         fn,
         backend="metal",
-        static_shapes=True,
+        static_shapes=static_shapes,
         config=helion.Config(**json.loads(config)),
     )
 
@@ -77,10 +81,17 @@ def record(launch: MetalLaunch) -> Dict[str, Any]:
     }
 
 
-def capture_launch(req: Dict[str, Any], args: Sequence[object]) -> MetalLaunch:
-    """The one Metal launch of ``req``'s kernel at its config on ``args``."""
+def capture_launch(
+    req: Dict[str, Any], args: Sequence[object], dynamic: bool = False
+) -> MetalLaunch:
+    """The one Metal launch of ``req``'s kernel at its config on ``args``;
+    ``dynamic``, of the kernel compiled for dynamic shapes, whose
+    ``to_mlx`` reads the sizes it does not specialize at run time
+    (``MLXKernel.runtime_sizes``)."""
     config = json.dumps(req["config"], sort_keys=True)
-    kernel = helion_kernel(req["module"], req["kernel"], config)
+    kernel = helion_kernel(
+        req["module"], req["kernel"], config, static_shapes=not dynamic
+    )
     launches = capture_metal_launches(kernel, args, helion.Config(**req["config"]))
     if len(launches) != 1:
         raise RuntimeError(
