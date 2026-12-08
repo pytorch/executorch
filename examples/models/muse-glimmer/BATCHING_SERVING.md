@@ -422,6 +422,14 @@ reduce the context or slot counts if they do not fit.
 The cell pool tracks at most 64 resident sessions. Unlike on MLX, prefix snapshots
 clone a session's cells by reference, sharing the prompt's KV rather than copying it.
 
+For CUDA batched-sequence exports, automatic KV column compaction is on by
+default after 500 ms of inactivity when occupancy is low. It preserves open
+sessions. Caches with packed q4 KV retain their declared width and do not compact.
+To disable automatic compaction, pass `--kv-column-compaction-delay-ms=-1` to
+the Python launcher, `--kv_column_compaction_delay_ms=-1` to the worker directly,
+or `std::nullopt` in the C++ configuration. A burst after compaction may
+regrow the cache, copying live KV history and recapturing CUDA graphs.
+
 For DFlash or DFlash2, export the tapped target and packed draft with
 `export_dflash --backend cuda --use-offgraph-kv-cache` (add `--draft-max-cells`
 and `--max-draft-owners`), then add `--dflash` to the serve command above. The

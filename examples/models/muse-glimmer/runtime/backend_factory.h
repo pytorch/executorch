@@ -11,6 +11,7 @@
 #include <executorch/extension/llm/batching/executor.h>
 #include <executorch/extension/llm/cache/cache.h>
 
+#include <chrono>
 #include <optional>
 
 namespace executorch::extension::llm {
@@ -34,6 +35,10 @@ struct MuseGlimmerBackendConfig {
   // stored (CudaExecutorConfig::kv_quant_impl).
   std::optional<cache::KVStorage> kv_storage;
   cache::KVQuantImpl kv_quant_impl = cache::KVQuantImpl::Auto;
+  // CUDA target and DFlash draft column compaction; nullopt disables it. Open
+  // sessions persist.
+  std::optional<std::chrono::milliseconds> kv_column_compaction_delay{
+      cache::kDefaultColumnCompactionDelay};
 };
 
 struct MuseGlimmerBackend {

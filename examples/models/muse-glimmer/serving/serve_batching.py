@@ -45,6 +45,7 @@ _MAX_IMAGE_BYTES = 20 * 1024 * 1024
 _MAX_REQUEST_BYTES = 32 * 1024 * 1024
 _MAX_MESSAGE_BYTES = 1024 * 1024
 _INT32_MAX = (1 << 31) - 1
+_INT64_MAX = (1 << 63) - 1
 _UINT64_MAX = (1 << 64) - 1
 
 
@@ -78,6 +79,13 @@ def _parse_args(argv=None):
     parser.add_argument("--model-id", default="muse_glimmer")
     parser.add_argument("--max-context", type=int, required=True)
     parser.add_argument("--max-sessions", type=int, default=4)
+    parser.add_argument(
+        "--kv-column-compaction-delay-ms",
+        type=int,
+        help="CUDA batched-sequence KV compaction quiet interval (worker default: "
+        "500 ms); -1 disables it, 0 allows the next idle check. Regrowing KV "
+        "can copy history and recapture CUDA graphs.",
+    )
     parser.add_argument(
         "--evict-idle-sessions",
         action="store_true",
@@ -170,6 +178,14 @@ def _parse_args(argv=None):
 
 
 def _validate_backend(parser, args):
+    delay = args.kv_column_compaction_delay_ms
+    if delay is not None:
+        if args.backend != "cuda":
+            parser.error("--kv-column-compaction-delay-ms requires --backend cuda")
+        if not -1 <= delay <= _INT64_MAX:
+            parser.error(
+                "--kv-column-compaction-delay-ms must be -1 or a nonnegative int64"
+            )
     if args.backend != "native" and (args.native_device or args.native_kv_dtype):
         parser.error("--native-device and --native-kv-dtype need --backend native")
     if args.backend == "native":
@@ -222,6 +238,7 @@ def _worker_command(args):
         ("dflash", str(args.dflash).lower()),
         ("dflash_n_draft", args.dflash_n_draft),
         ("max_sessions", args.max_sessions),
+        ("kv_column_compaction_delay_ms", args.kv_column_compaction_delay_ms),
         ("max_session_tokens", args.max_context),
         ("max_decode_sequences", args.max_decode_sequences),
         ("max_inflight_requests", args.max_inflight_requests),

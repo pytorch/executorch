@@ -18,6 +18,7 @@
 // fills in, all usable without picking a layout. Each backend-facing planner
 // face lives with its layout, in sequence_cache.h or cell_cache.h.
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -244,6 +245,9 @@ enum class ET_EXPERIMENTAL KVQuantImpl : int {
   // Float kv_dtype it holds exactly the format's values.
   Emulated = 1,
 };
+
+// Default quiet interval for automatic maintenance of runtime-sized columns.
+inline constexpr std::chrono::milliseconds kDefaultColumnCompactionDelay{500};
 
 // Runtime-selected cache sizing and storage settings.
 struct ET_EXPERIMENTAL CacheConfig {
