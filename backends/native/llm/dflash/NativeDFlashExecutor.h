@@ -100,6 +100,9 @@ class NativeDFlashExecutor final
       std::optional<uint64_t> seed) override;
   bool accepts(const executorch::extension::llm::batching::PreparedInput& input)
       const override;
+  // The inner speculative executor's, which reaches the base's.
+  executorch::extension::llm::batching::IdleMaintenanceResult on_idle()
+      override;
   bool execute(
       const executorch::extension::llm::batching::BatchInput& batch,
       executorch::extension::llm::batching::BatchOutput& out) override;

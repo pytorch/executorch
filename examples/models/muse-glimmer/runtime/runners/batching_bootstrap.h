@@ -12,6 +12,7 @@
 #include <gflags/gflags.h>
 #include <pytorch/tokenizers/tokenizer.h>
 
+#include <chrono>
 #include <optional>
 
 DECLARE_string(backend);
@@ -21,6 +22,10 @@ DECLARE_int32(max_inflight_requests);
 DECLARE_uint64(max_input_frame_bytes);
 
 namespace executorch::extension::llm {
+namespace detail {
+std::optional<std::chrono::milliseconds>
+kv_column_compaction_delay_from_flags();
+} // namespace detail
 
 // Shared startup only: execution and scheduling remain in the generic runtime.
 struct MuseGlimmerBatchingRuntime {
