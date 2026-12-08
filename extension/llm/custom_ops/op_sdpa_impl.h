@@ -16,6 +16,11 @@
 // @lint-ignore CLANGTIDY facebook-unused-include-check
 #include <executorch/runtime/core/exec_aten/util/scalar_type_util.h>
 
+#include <algorithm>
+#include <limits>
+#include <memory>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #ifdef ET_USE_THREADPOOL
@@ -682,6 +687,48 @@ inline void fill_stub(scalar_t* data, scalar_t val, int64_t size) {
   }
 }
 
+// Returns the keys [start, end) within [begin, end) that run from the first
+// to the last kKvTileSize-key tile in which some of the `rows` mask rows
+// attend to at least one key; start == end if no row attends to any key.
+// Keys outside the range are -inf in every row and have zero softmax weight;
+// they are not read, so non-finite K/V values there do not reach the output.
+// The range starts on a tile boundary relative to `begin`, so kept keys keep
+// their softmax vector lanes.
+template <typename accum_t>
+std::pair<int64_t, int64_t> attendable_key_range(
+    const accum_t* mask,
+    int64_t mask_row_stride,
+    int64_t rows,
+    int64_t begin,
+    int64_t end) {
+  constexpr int64_t kKvTileSize = 32;
+  const auto tile_is_attendable = [&](int64_t tile_start) {
+    const int64_t tile_end = std::min(tile_start + kKvTileSize, end);
+    for (int64_t row = 0; row < rows; ++row) {
+      const accum_t* mask_row = mask + row * mask_row_stride;
+      if (std::any_of(
+              mask_row + tile_start, mask_row + tile_end, [](accum_t x) {
+                return x != -std::numeric_limits<accum_t>::infinity();
+              })) {
+        return true;
+      }
+    }
+    return false;
+  };
+  int64_t start = begin;
+  while (start < end && !tile_is_attendable(start)) {
+    start += kKvTileSize;
+  }
+  if (start >= end) {
+    return {end, end};
+  }
+  int64_t last = begin + (end - begin - 1) / kKvTileSize * kKvTileSize;
+  while (!tile_is_attendable(last)) {
+    last -= kKvTileSize;
+  }
+  return {start, std::min(last + kKvTileSize, end)};
+}
+
 /*
 Note on start_pos as a parameter:
 What is start_pos?
@@ -1070,6 +1117,39 @@ void cpu_flash_attention(
   scalar_t* buf_reduced_data =
       is_reduced_type ? reinterpret_cast<scalar_t*>(buf_reduced) : nullptr;
 
+  // With a mask, each (q block, kv_split_size block) pair visits only the
+  // keys [kv_ranges[2 * i], kv_ranges[2 * i + 1]); empty ranges are skipped.
+  const int64_t num_kv_split_blocks =
+      kvSize > 0 ? (kvSize - 1) / kvSplitSize + 1 : 0;
+  std::unique_ptr<int64_t[]> allocated_kv_ranges;
+  int64_t* kv_ranges = nullptr;
+  if (has_attn_mask) {
+    const int64_t num_ranges = qSlice * num_kv_split_blocks;
+    Result<void*> scratch_ranges =
+        ctx.allocate_temp(2 * num_ranges * sizeof(int64_t), alignof(int64_t));
+    if (!scratch_ranges.ok()) {
+      allocated_kv_ranges = std::make_unique<int64_t[]>(2 * num_ranges);
+      kv_ranges = allocated_kv_ranges.get();
+    } else {
+      kv_ranges = static_cast<int64_t*>(scratch_ranges.get());
+    }
+    int64_t* range = kv_ranges;
+    for (int64_t k = 0; k < qSlice; ++k) {
+      const int64_t m = k * qSplitSize;
+      const int64_t rows = std::min(qSplitSize, qSize - m);
+      const int64_t num_keys =
+          is_causal ? std::min(m + start_pos + rows, kvSize) : kvSize;
+      for (int64_t n = 0; n < kvSize; n += kvSplitSize, range += 2) {
+        std::tie(range[0], range[1]) = attendable_key_range(
+            mask_data + m * mStrideM,
+            mStrideM,
+            rows,
+            std::min(n, num_keys),
+            std::min(n + kvSplitSize, num_keys));
+      }
+    }
+  }
+
   auto compute_lambda = [&](int64_t begin, int64_t end) {
     int64_t i = 0, j = 0, k = 0;
     data_index_init(begin, i, batchSize, j, num_head, k, qSlice);
@@ -1129,14 +1209,27 @@ void cpu_flash_attention(
       int64_t m_start_pos = m + start_pos;
       auto j_kv = j / num_reps;
       fill_stub(dst_data, static_cast<accum_t>(0), qBlockSize * headSize);
-      for (int64_t n = 0; n < num_keys; n += kvSplitSize) {
+      bool is_first_kv_block = true;
+      for (int64_t block_start = 0; block_start < num_keys;
+           block_start += kvSplitSize) {
+        int64_t n = block_start;
+        int64_t kv_end = std::min(block_start + kvSplitSize, num_keys);
+        if (has_attn_mask) {
+          const int64_t* range = kv_ranges +
+              2 * (k * num_kv_split_blocks + block_start / kvSplitSize);
+          n = range[0];
+          kv_end = range[1];
+          if (n >= kv_end) {
+            continue;
+          }
+        }
         // Only the first num_keys columns are causally attendable; the rest
         // would be masked to -inf and contribute exactly zero, so clamping
         // here skips their gemm, softmax and v-multiply. This matters for the
         // leading query blocks of a prefill, where num_keys is much smaller
         // than the key-cache extent. Not bit-exact: shortening the reduction
         // moves the vector-lane partition, so the accumulation order changes.
-        int64_t kvBlockSize = std::min(kvSplitSize, num_keys - n);
+        const int64_t kvBlockSize = kv_end - n;
         // Calculate scale * q @ k.T
         fill_stub(qk_data, static_cast<accum_t>(0), qBlockSize * kvBlockSize);
 
@@ -1266,7 +1359,7 @@ void cpu_flash_attention(
             // max[row] <- max
             qk_max_data[row] = tmp_max;
             // dst <- dst * exp_tmp
-            if (n > 0) {
+            if (!is_first_kv_block) {
               vec::map<accum_t>(
                   [exp_tmp](Vec x) { return x * Vec(exp_tmp); },
                   dst_data + row * headSize,
@@ -1334,10 +1427,12 @@ void cpu_flash_attention(
             vStrideN,
             dst_data,
             headSize,
-            n == 0 ? static_cast<accum_t>(0) : static_cast<accum_t>(1),
+            is_first_kv_block ? static_cast<accum_t>(0)
+                              : static_cast<accum_t>(1),
             buf_qdq_ptr,
             widen_v,
             use_fp32_qk_weights);
+        is_first_kv_block = false;
       }
       // dst <- dst / sum[row]
       // reorder MHA output with strides
