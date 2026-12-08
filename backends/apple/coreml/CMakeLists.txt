@@ -300,9 +300,12 @@ if(APPLE)
   executorch_target_link_options_shared_lib(coremldelegate)
 
   if(EXECUTORCH_COREML_BUILD_EXECUTOR_RUNNER)
-    target_link_libraries(
-      coremldelegate PRIVATE portable_ops_lib portable_kernels
-    )
+    if(TARGET portable_ops_lib)
+      add_dependencies(coremldelegate portable_ops_lib)
+    endif()
+    if(TARGET portable_kernels)
+      add_dependencies(coremldelegate portable_kernels)
+    endif()
   endif()
 
   target_compile_options(
