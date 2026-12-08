@@ -42,11 +42,11 @@ class TestResourceFiles(unittest.TestCase):
         Args:
             files: Mapping of filename to contents.
         """
-        with patch.object(
-            _flatbuffer.importlib.resources, "read_binary"
-        ) as mock_read_binary:
-            # Use the fake resource files when looking up resources.
-            mock_read_binary.side_effect = lambda _, name: files[name]
+        with tempfile.TemporaryDirectory() as resource_dir, patch.object(
+            _flatbuffer.importlib.resources, "files", return_value=Path(resource_dir)
+        ):
+            for name, data in files.items():
+                Path(resource_dir, name).write_bytes(data)
             return _ResourceFiles(tuple(files.keys()))
 
     def test_load_and_write(self) -> None:
@@ -116,11 +116,11 @@ class TestPrepareSchema(unittest.TestCase):
         """Calls _prepare_schema(), using `files` to get the original contents
         of the schema files.
         """
-        with patch.object(
-            _flatbuffer.importlib.resources, "read_binary"
-        ) as mock_read_binary:
-            # Use the fake resource files when looking up resources.
-            mock_read_binary.side_effect = lambda _, name: schema_files[name]
+        with tempfile.TemporaryDirectory() as resource_dir, patch.object(
+            _flatbuffer.importlib.resources, "files", return_value=Path(resource_dir)
+        ):
+            for name, data in schema_files.items():
+                Path(resource_dir, name).write_bytes(data)
             return _flatbuffer._prepare_schema(
                 out_dir=out_dir,
                 constant_tensor_alignment=constant_tensor_alignment,
