@@ -13,6 +13,7 @@ fbcode_target(_kind = runtime.python_library,
     base_module = "executorch.examples.models.smolvlm",
     resources = {
         "500M_config.json": "500M_config.json",
+        "256M_config.json": "256M_config.json",
     },
     deps = [
         "//caffe2:torch",
