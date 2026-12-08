@@ -1199,6 +1199,63 @@ ET_NODISCARD Error resize_tensor_impl(
 
 } // namespace internal
 
+// Resolve an optional -1 dimension and check that the shape preserves numel.
+// out_sizes is caller-provided scratch space with room for the output rank.
+inline bool infer_view_shape(
+    uint64_t input_numel,
+    executorch::aten::ArrayRef<int64_t> requested_sizes,
+    int64_t output_rank,
+    Span<executorch::aten::SizesType> out_sizes) {
+  using SizesType = executorch::aten::SizesType;
+  constexpr uint64_t max_dim_size = std::numeric_limits<SizesType>::max();
+  constexpr uint64_t max_numel = std::numeric_limits<int64_t>::max();
+  uint64_t known_numel = 1;
+  size_t inferred_dim = requested_sizes.size();
+
+  if (output_rank < 0 ||
+      static_cast<size_t>(output_rank) != requested_sizes.size() ||
+      requested_sizes.size() > out_sizes.size()) {
+    return false;
+  }
+
+  for (const auto i : c10::irange(requested_sizes.size())) {
+    const auto size = requested_sizes[i];
+    if (size == -1) {
+      if (inferred_dim != requested_sizes.size()) {
+        return false;
+      }
+      inferred_dim = i;
+      continue;
+    }
+    // Negative sizes other than -1 exceed the bound after the unsigned cast.
+    if (static_cast<uint64_t>(size) > max_dim_size) {
+      return false;
+    }
+    uint64_t next_numel;
+    if (c10::mul_overflows(
+            known_numel, static_cast<uint64_t>(size), &next_numel) ||
+        next_numel > max_numel) {
+      return false;
+    }
+    known_numel = next_numel;
+    out_sizes[i] = static_cast<SizesType>(size);
+  }
+
+  if (inferred_dim == requested_sizes.size()) {
+    return known_numel == input_numel;
+  }
+
+  if (known_numel == 0 || input_numel % known_numel != 0) {
+    return false;
+  }
+  const auto inferred_size = input_numel / known_numel;
+  if (inferred_size > max_dim_size) {
+    return false;
+  }
+  out_sizes[inferred_dim] = static_cast<SizesType>(inferred_size);
+  return true;
+}
+
 /**
  * Resize a tensor to new_sizes, rank must stay the same. Currently does not
  * expand the tensor if new size exceeds the current capacity. Currently

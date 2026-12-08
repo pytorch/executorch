@@ -751,6 +751,28 @@ TEST_F(RegisterPrimOpsTest, TestETViewDynamic) {
   EXPECT_EQ(out.const_data_ptr(), self.const_data_ptr());
 }
 
+TEST_F(RegisterPrimOpsTest, TestETViewRejectsNonDivisibleShapeBeforeResize) {
+  testing::TensorFactory<ScalarType::Int> tf;
+  auto self = tf.ones({5});
+  auto out = tf.zeros({2, 3}, TensorShapeDynamism::DYNAMIC_BOUND);
+  const auto* original_data = out.const_data_ptr();
+
+  EValue dims[] = {EValue(int64_t{2}), EValue(int64_t{-1})};
+  EValue* wrapped_dims[] = {&dims[0], &dims[1]};
+  int64_t unwrapped_dims[2]{};
+  BoxedEvalueList<int64_t> size(wrapped_dims, unwrapped_dims, 2);
+  EValue self_evalue(self), size_evalue(&size), out_evalue(out);
+  EValue* stack[] = {&self_evalue, &size_evalue, &out_evalue};
+
+  ET_EXPECT_KERNEL_FAILURE(
+      context_,
+      getOpsFn("executorch_prim::et_view.default")(
+          context_, Span<EValue*>(stack)));
+  EXPECT_EQ(context_.failure_state(), Error::InvalidArgument);
+  EXPECT_TENSOR_EQ(out, tf.zeros({2, 3}));
+  EXPECT_EQ(original_data, out.const_data_ptr());
+}
+
 TEST_F(RegisterPrimOpsTest, TestETViewEmpty) {
   testing::TensorFactory<ScalarType::Int> tf;
 
