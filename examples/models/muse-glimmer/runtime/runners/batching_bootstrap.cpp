@@ -7,6 +7,9 @@
  */
 #include <executorch/examples/models/muse-glimmer/runtime/runners/batching_bootstrap.h>
 #include <executorch/extension/llm/batching/decode_first_scheduler.h>
+#ifdef EXECUTORCH_BUILD_NATIVE
+#include <executorch/runtime/platform/runtime.h>
+#endif
 #include <pytorch/tokenizers/hf_tokenizer.h>
 #include <algorithm>
 #include <limits>
@@ -32,7 +35,11 @@ DEFINE_string(
     native_device,
     "cpu",
     "Native backend ggml device: cpu, or gpu with a ggml GPU backend built");
-DEFINE_string(native_kv_dtype, "fp32", "Native backend KV cache: fp32 or fp16");
+DEFINE_string(
+    native_kv_dtype,
+    "auto",
+    "Native backend KV cache: auto (fp16 on a GPU, fp32 on the CPU), fp32 or "
+    "fp16");
 DEFINE_string(
     kv_storage,
     "",
@@ -45,6 +52,20 @@ DEFINE_string(
     "auto",
     "CUDA: how quantized KV layers are stored, auto or emulated; the CUDA "
     "cache stores them packed and refuses emulated for them");
+DEFINE_int32(
+    native_cpu_threads,
+    0,
+    "Native backend ggml CPU threads; 0 keeps ggml's default");
+DEFINE_bool(
+    native_dequantize_weight_only_for_testing,
+    false,
+    "Native backend, testing only: load weight-only quantized weights as F32 "
+    "and run their matmuls without activation quantization");
+DEFINE_bool(
+    native_f32_attention_kv_for_testing,
+    false,
+    "Native backend, testing only: require F32 off-graph attention inputs "
+    "(ggml CPU with an FP32 cache)");
 DEFINE_int32(max_sessions, 4, "Maximum logical sessions");
 DEFINE_int32(
     max_session_tokens,
@@ -87,6 +108,22 @@ DEFINE_uint64(eos_id, 200001, "Additional EOS token ID (never eom)");
 namespace executorch::extension::llm {
 std::unique_ptr<MuseGlimmerBatchingRuntime>
 create_muse_glimmer_batching_runtime() {
+#ifdef EXECUTORCH_BUILD_NATIVE
+  executorch::runtime::runtime_init();
+#endif
+  if (FLAGS_backend != "native") {
+    for (const char* flag :
+         {"native_device",
+          "native_kv_dtype",
+          "native_cpu_threads",
+          "native_dequantize_weight_only_for_testing",
+          "native_f32_attention_kv_for_testing"}) {
+      if (!gflags::GetCommandLineFlagInfoOrDie(flag).is_default) {
+        throw std::invalid_argument(
+            std::string("--") + flag + " requires --backend=native");
+      }
+    }
+  }
   const bool every_prompt_end = FLAGS_prefix_checkpoint_prompt_end == "every";
   if (!every_prompt_end && FLAGS_prefix_checkpoint_prompt_end != "initial") {
     throw std::invalid_argument(
@@ -180,6 +217,11 @@ create_muse_glimmer_batching_runtime() {
   backend.kv_quant_impl = FLAGS_kv_quant_impl == "emulated"
       ? cache::KVQuantImpl::Emulated
       : cache::KVQuantImpl::Auto;
+  backend.native_cpu_threads = FLAGS_native_cpu_threads;
+  backend.native_dequantize_weight_only_for_testing =
+      FLAGS_native_dequantize_weight_only_for_testing;
+  backend.native_f32_attention_kv_for_testing =
+      FLAGS_native_f32_attention_kv_for_testing;
   auto created = create_muse_glimmer_backend(backend);
   if (!created.ok())
     throw std::runtime_error(

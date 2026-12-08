@@ -72,6 +72,8 @@ class GgmlKvPool {
   // type.
   void reserve(ggml_backend_t backend, int rows);
 
+  bool stores_f32() const;
+
   // The current storage; null before the first reserve. Graphs built over a
   // storage stay valid while their executable holds it.
   const std::shared_ptr<const Storage>& storage() const {
