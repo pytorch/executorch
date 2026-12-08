@@ -392,11 +392,12 @@ inline const CacheAttentionKernel* match_cache_kernel(
     return nullptr;
   }
   for (const auto* k : kernels) {
-    if (k->heads == q.shape(1) && k->rows == q.shape(2) &&
-        k->head_dim == q.shape(3) && q.dtype() == resolve_dtype(k->q_dtype) &&
-        k->scale == scale && k->groups == view.k.shape(1) &&
-        k->head_dim == view.k.shape(3) && k->window == view.window &&
-        k->slots == view.k.shape(2) && view.start >= k->start_lo &&
+    if (k->heads == q.shape(1) && q.shape(2) >= k->rows_lo &&
+        q.shape(2) <= k->rows_hi && k->head_dim == q.shape(3) &&
+        q.dtype() == resolve_dtype(k->q_dtype) && k->scale == scale &&
+        k->groups == view.k.shape(1) && k->head_dim == view.k.shape(3) &&
+        k->window == view.window && view.k.shape(2) >= k->slots_lo &&
+        view.k.shape(2) <= k->slots_hi && view.start >= k->start_lo &&
         view.start <= k->start_hi &&
         view.k.dtype() == resolve_dtype(k->kv_dtype) &&
         view.v.dtype() == view.k.dtype()) {
@@ -430,7 +431,9 @@ inline void log_staged_call(
     std::cout << " -> chain "
               << (std::find(kernels.begin(), kernels.end(), chain) -
                   kernels.begin())
-              << " (start " << chain->start_lo << "-" << chain->start_hi
+              << " (rows " << chain->rows_lo << "-" << chain->rows_hi
+              << ", slots " << chain->slots_lo << "-" << chain->slots_hi
+              << ", start " << chain->start_lo << "-" << chain->start_hi
               << ")\n";
   } else {
     std::cout << " -> no chain matches; the cache's own attention\n";
@@ -444,8 +447,11 @@ inline array run_cache_kernel(
     const array& q,
     ExecutionState& st,
     StreamOrDevice s) {
-  auto as = [](const std::vector<int32_t>& shape) {
-    return ::mlx::core::Shape(shape.begin(), shape.end());
+  const int64_t rows = q.shape(2);
+  const int64_t slots = view.k.shape(2);
+  auto as = [rows, slots](const CacheKernelShape& shape) {
+    const std::vector<int32_t> dims = shape(rows, slots);
+    return ::mlx::core::Shape(dims.begin(), dims.end());
   };
   std::vector<std::vector<array>> outputs;
   outputs.reserve(chain.launches.size());
@@ -506,11 +512,12 @@ inline array run_cache_kernel(
     for (int8_t d : l.output_dtypes) {
       out_dtypes.push_back(resolve_dtype(d));
     }
+    const std::array<int32_t, 3> grid = l.grid(rows, slots);
     outputs.push_back(fn->second(
         inputs,
         out_shapes,
         out_dtypes,
-        {l.grid[0], l.grid[1], l.grid[2]},
+        {grid[0], grid[1], grid[2]},
         {l.threadgroup[0], l.threadgroup[1], l.threadgroup[2]},
         {},
         std::nullopt,
