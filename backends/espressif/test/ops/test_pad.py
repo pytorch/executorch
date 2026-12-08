@@ -179,9 +179,12 @@ def test_pad_preserves_all_int8_codes(input_grid, output_grid, identity):
     assert pad.meta["val"].dtype == torch.int8
     assert get_arg(pad, "value") == output_grid[1]
     for target in (_QUANTIZE, _DEQUANTIZE):
-        assert len(lowered.graph.find_nodes(op="call_function", target=target)) == int(
-            not identity
+        assert not lowered.graph.find_nodes(op="call_function", target=target)
+    assert len(
+        lowered.graph.find_nodes(
+            op="call_function", target=exir_ops.edge.esp_nn.quantized_lut_int8.default
         )
+    ) == int(not identity)
 
 
 def test_pad_preserves_intermediate_rounding():

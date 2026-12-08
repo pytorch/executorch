@@ -221,8 +221,32 @@ def _lower_lut(program, node) -> bool:
         for value in (inp.meta.get("val"), node.meta.get("val"))
     ):
         return False
-    if any(_qparams(program, node, prefix) is None for prefix in ("inp", "out")):
-        return False
+    params = []
+    for prefix in ("inp", "out"):
+        param = _qparams(program, node, prefix)
+        if param is None:
+            return False
+        params.append(param)
+    if node.target == exir_ops.edge.fused_quant.requantize.default:
+        if any(
+            get_constant(program, get_arg(node, f"{prefix}_scale")).dtype
+            != torch.float32
+            for prefix in ("inp", "out")
+        ):
+            return False
+        input_params, output_params = params
+        max_code = max(abs(-128 - input_params.zp), abs(127 - input_params.zp))
+        max_float_input = c_float(max_code * input_params.scale).value
+        inverse_scale = c_float(1.0 / output_params.scale).value
+        if not all(
+            math.isfinite(value)
+            for value in (
+                max_float_input,
+                inverse_scale,
+                c_float(max_float_input * inverse_scale).value,
+            )
+        ):
+            return False
 
     # ESP-NN indexes the table by casting int8 input to uint8.
     codes = torch.arange(256, dtype=torch.int32).to(torch.int8)
@@ -242,6 +266,15 @@ def _lower_lut(program, node) -> bool:
     node.replace_all_uses_with(replacement)
     node.graph.erase_node(node)
     return True
+
+
+def _lower_requantize(program) -> bool:
+    modified = False
+    for node in program.graph.find_nodes(
+        op="call_function", target=exir_ops.edge.fused_quant.requantize.default
+    ):
+        modified |= _lower_lut(program, node)
+    return modified
 
 
 def _lower_pad(program, node) -> bool:
@@ -1094,6 +1127,8 @@ class LowerToEsp(ExportedProgramPassBase):
             node.replace_all_uses_with(replacement)
             graph.erase_node(node)
             modified = True
+        # Padding can introduce requantization during the lowering walk above.
+        modified |= _lower_requantize(exported_program)
         if modified:
             graph.eliminate_dead_code()
             graph.lint()
