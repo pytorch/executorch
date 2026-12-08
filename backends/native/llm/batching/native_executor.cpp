@@ -7,9 +7,11 @@
 #include <executorch/backends/native/llm/batching/native_executor.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <exception>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -60,6 +62,10 @@ NativeExecutor::~NativeExecutor() = default;
 
 Result<std::unique_ptr<NativeExecutor>> NativeExecutor::create(
     NativeExecutorConfig config) {
+  if (config.execution_policy.cpu_threads < 0) {
+    ET_LOG(Error, "NativeExecutor: CPU thread count must be non-negative");
+    return Error::InvalidArgument;
+  }
   if (!config.make_host || config.max_sessions <= 0 ||
       config.max_session_tokens < 0) {
     ET_LOG(Error, "NativeExecutor: invalid engine or session limits");
@@ -138,6 +144,15 @@ Result<std::unique_ptr<NativeExecutor>> NativeExecutor::create(
     }
     const auto kv_dtype =
         config.kv_dtype ? *config.kv_dtype : state->host->default_kv_dtype();
+    try {
+      state->host->validate_execution_policy(config.execution_policy, kv_dtype);
+    } catch (const std::invalid_argument& error) {
+      std::fprintf(stderr, "NativeExecutor: %s\n", error.what());
+      return Error::InvalidArgument;
+    } catch (const std::runtime_error& error) {
+      std::fprintf(stderr, "NativeExecutor: %s\n", error.what());
+      return Error::NotSupported;
+    }
 
     // Every resident session may fill its context, so the pool holds them
     // all; storage grows with the cells in use.
@@ -183,8 +198,11 @@ Result<std::unique_ptr<NativeExecutor>> NativeExecutor::create(
         options.get_option(cache::kCacheKeyOption, key) != Error::Ok) {
       return Error::Internal;
     }
-    state->context = state->host->create_context_with_options(
-        state->program, state->package, {{cache::kCacheKeyOption, key}});
+    state->context = state->host->create_context_with_policy(
+        state->program,
+        state->package,
+        {{cache::kCacheKeyOption, key}},
+        config.execution_policy);
     return std::unique_ptr<NativeExecutor>(
         new NativeExecutor(std::move(state)));
   } catch (const std::exception& error) {

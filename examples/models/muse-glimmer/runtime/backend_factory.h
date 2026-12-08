@@ -34,6 +34,11 @@ struct MuseGlimmerBackendConfig {
   // stored (CudaExecutorConfig::kv_quant_impl).
   std::optional<cache::KVStorage> kv_storage;
   cache::KVQuantImpl kv_quant_impl = cache::KVQuantImpl::Auto;
+  int native_cpu_threads = 0; // native: ggml CPU threads; 0 is ggml's default
+  // ggml diagnostic: dequantize weight-only kernels' weights to F32.
+  bool native_dequantize_weight_only_for_testing = false;
+  // Require F32 keys and values at off-graph attention, with storage unchanged.
+  bool native_f32_attention_kv_for_testing = false;
 };
 
 struct MuseGlimmerBackend {

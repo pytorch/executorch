@@ -54,7 +54,7 @@ struct GgmlEngineHost::Impl {
     }
   }
 
-  GgmlEngineOptions options;
+  const GgmlEngineOptions options;
   std::string name;
   std::string device_name;
 };
@@ -83,6 +83,29 @@ ScalarType GgmlEngineHost::default_kv_dtype() const {
                                                   : ScalarType::Float;
 }
 
+void GgmlEngineHost::validate_execution_policy(
+    const EngineExecutionPolicy& policy,
+    std::optional<ScalarType> offgraph_kv_dtype) const {
+  if (policy.cpu_threads < 0) {
+    throw std::invalid_argument("ggml: CPU thread count must be non-negative");
+  }
+  if (policy.f32_attention_kv_for_testing &&
+      (impl_->options.device != GgmlDevice::Cpu ||
+       offgraph_kv_dtype != ScalarType::Float)) {
+    throw std::runtime_error(
+        "ggml: F32 attention inputs require CPU and an off-graph FP32 KV cache");
+  }
+}
+
+std::unique_ptr<EngineContext> GgmlEngineHost::create_context_with_policy(
+    std::shared_ptr<const Program> program,
+    std::shared_ptr<const Package> package,
+    const EngineContextOptions& bindings,
+    const EngineExecutionPolicy& policy) {
+  return create_ggml_context_impl(
+      std::move(program), std::move(package), bindings, policy);
+}
+
 std::unique_ptr<EngineContext> GgmlEngineHost::create_context(
     std::shared_ptr<const Program> program,
     std::shared_ptr<const Package> package) {
@@ -100,10 +123,19 @@ std::unique_ptr<GgmlEngineContext> GgmlEngineHost::create_ggml_context(
     std::shared_ptr<const Program> program,
     std::shared_ptr<const Package> package,
     const EngineContextOptions& options) {
+  return create_ggml_context_impl(
+      std::move(program), std::move(package), options, {});
+}
+
+std::unique_ptr<GgmlEngineContext> GgmlEngineHost::create_ggml_context_impl(
+    std::shared_ptr<const Program> program,
+    std::shared_ptr<const Package> package,
+    const EngineContextOptions& bindings,
+    const EngineExecutionPolicy& policy) {
   namespace cache = executorch::extension::llm::cache;
   std::shared_ptr<cache::Cache> installed;
   GgmlKvCache kv_cache;
-  for (const auto& [name, value] : options) {
+  for (const auto& [name, value] : bindings) {
     if (name != cache::kCacheKeyOption) {
       throw std::invalid_argument(
           impl_->name + ": unsupported context option '" + name + "'");
@@ -123,10 +155,21 @@ std::unique_ptr<GgmlEngineContext> GgmlEngineHost::create_ggml_context(
           kGgmlCacheBackendId + "')");
     }
   }
+  std::optional<ScalarType> storage;
+  if (kv_cache) {
+    storage =
+        kv_cache.pool().stores_f32() ? ScalarType::Float : ScalarType::Half;
+  }
+  validate_execution_policy(policy, storage);
+  auto effective = impl_->options;
+  if (policy.cpu_threads > 0) {
+    effective.cpu_threads = policy.cpu_threads;
+  }
+  effective.f32_attention_kv_for_testing |= policy.f32_attention_kv_for_testing;
   return std::unique_ptr<GgmlEngineContext>(new GgmlEngineContext(
       std::move(program),
       std::move(package),
-      impl_->options,
+      std::move(effective),
       std::move(installed),
       kv_cache));
 }
