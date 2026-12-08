@@ -8,6 +8,9 @@ from typing import Tuple
 
 import torch
 
+from executorch.backends.arm.quantizer.arm_quantizer import (
+    get_symmetric_a16w8_quantization_config,
+)
 from executorch.backends.arm.test import common
 
 from executorch.backends.arm.test.tester.test_pipeline import (
@@ -163,6 +166,74 @@ def test_reciprocal_a16w8_u55_INT(test_data: torch.Tensor):
 @common.parametrize("test_data", a16w8_reciprocal_test_parameters)
 @common.XfailIfNoCorstone320
 def test_reciprocal_a16w8_u85_INT(test_data: torch.Tensor):
+    pipeline = EthosU85PipelineINT[input_t1](
+        Reciprocal(),
+        (test_data(),),
+        aten_op,
+        exir_ops=[],
+        a16w8_quantization=True,
+        symmetric_io_quantization=True,
+        qtol=128,
+        epsilon=2**-16,
+    )
+    pipeline.run()
+
+
+# Inputs whose quantized magnitude is small compared to the tensor range.
+# A single 513-entry INT16 TABLE interpolates linearly between the saturated
+# value at x = 0 and the value at x = 128 * scale, which overestimates
+# 1/x for every input in that segment.
+a16w8_reciprocal_near_zero_test_parameters = {
+    "rank1_near_zero": lambda: torch.cat(
+        (torch.linspace(0.02, 1.0, 50), torch.tensor([50.0]))
+    ),
+    "rank1_near_zero_negative": lambda: torch.cat(
+        (torch.linspace(-1.0, -0.02, 50), torch.tensor([-50.0]))
+    ),
+    "rank1_near_zero_mixed_sign": lambda: torch.cat(
+        (
+            torch.linspace(-1.0, -0.02, 25),
+            torch.linspace(0.02, 1.0, 25),
+            torch.tensor([50.0]),
+        )
+    ),
+    "rank4_near_zero": lambda: torch.cat(
+        (
+            torch.rand(1, 3, 8, 8) * 0.5 + 0.02,
+            torch.full((1, 1, 8, 8), 40.0),
+        ),
+        dim=1,
+    ),
+}
+
+
+@common.parametrize(
+    "test_data",
+    a16w8_reciprocal_test_parameters | a16w8_reciprocal_near_zero_test_parameters,
+)
+def test_reciprocal_16a8w_tosa_INT(test_data: torch.Tensor):
+    """Test reciprocal with 16A8W quantization, including inputs near zero."""
+    pipeline = TosaPipelineINT[input_t1](
+        Reciprocal(),
+        (test_data(),),
+        aten_op,
+        exir_op=[],
+        per_channel_quantization=False,
+        use_to_edge_transform_and_lower=True,
+        tosa_extensions=["int16"],
+        frobenius_threshold=None,
+        cosine_threshold=None,
+        qtol=128,
+    )
+    pipeline.quantizer.set_global(
+        get_symmetric_a16w8_quantization_config(is_per_channel=False, epsilon=2**-16)
+    )
+    pipeline.run()
+
+
+@common.parametrize("test_data", a16w8_reciprocal_near_zero_test_parameters)
+@common.XfailIfNoCorstone320
+def test_reciprocal_a16w8_near_zero_u85_INT(test_data: torch.Tensor):
     pipeline = EthosU85PipelineINT[input_t1](
         Reciprocal(),
         (test_data(),),
