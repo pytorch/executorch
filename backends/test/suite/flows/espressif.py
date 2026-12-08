@@ -31,6 +31,7 @@ so a mismatch is not by itself evidence of a lowering bug.
 """
 
 import copy
+import math
 import os
 import re
 from functools import partial
@@ -50,18 +51,21 @@ from executorch.backends.test.suite.flow import TestFlow
 from executorch.devtools.bundled_program.config import MethodTestCase, MethodTestSuite
 from executorch.devtools.bundled_program.core import BundledProgram
 from executorch.exir import ExecutorchProgramManager
+from executorch.exir.schema import Tensor
+from executorch.exir.tensor import get_scalar_type
 from executorch.frontends.fused_quant.recipe import get_fused_quant_edge_compile_config
 from torch.export import ExportedProgram
 from torch.utils._pytree import tree_flatten
 
 # The runner prints each element of each output tensor on its own line.
 _OUTPUT_LINE = re.compile(
-    r"^Output\[(\d+)\]\[(\d+)\]: \((int|float|char|bool)\) (\S+)(?:\s+\((0x[0-9a-f]+)\))?",
+    r"^Output\[(\d+)\]\[(\d+)\]: \((int|int64|float|char|bool)\) (\S+)(?:\s+\((0x[0-9a-f]+)\))?",
     re.MULTILINE,
 )
 _PARSED_DTYPES = {
     torch.float32: "float",
     torch.int32: "int",
+    torch.int64: "int64",
     torch.int8: "char",
     torch.bool: "bool",
 }
@@ -98,7 +102,7 @@ class _ExportFusedQuant(EspExportFusedQuant):
         super().__init__(quantizer=None, calibration_samples=None)
 
 
-def _parse_outputs(log: str, specs: list[torch.Tensor]) -> list[torch.Tensor]:
+def _parse_outputs(log: str, specs: list[Tensor]) -> list[torch.Tensor]:
     values: dict[int, dict[int, float]] = {i: {} for i in range(len(specs))}
     for match in _OUTPUT_LINE.finditer(log):
         index, element, kind, text, raw = match.groups()
@@ -112,20 +116,28 @@ def _parse_outputs(log: str, specs: list[torch.Tensor]) -> list[torch.Tensor]:
 
     outputs = []
     for index, spec in enumerate(specs):
-        if spec.dtype not in _PARSED_DTYPES:
+        dtype = get_scalar_type(spec.scalar_type)
+        if dtype not in _PARSED_DTYPES:
             raise RuntimeError(
-                f"The ESP32 runner does not print {spec.dtype} outputs (output {index})"
+                f"The ESP32 runner does not print {dtype} outputs (output {index})"
             )
+        numel = math.prod(spec.sizes)
         found = values.get(index, {})
-        if len(found) != spec.numel():
+        if len(found) != numel:
             failures = _RUNNER_FAILURE.findall(log)
             raise RuntimeError(
-                f"Output {index}: expected {spec.numel()} values in the emulator log, "
+                f"Output {index}: expected {numel} values in the emulator log, "
                 f"found {len(found)}"
                 + (f". The runner reported: {failures[-1]}" if failures else "")
             )
-        flat = [found[i] for i in range(spec.numel())]
-        outputs.append(torch.tensor(flat, dtype=spec.dtype).reshape(spec.shape))
+        flat = [found[i] for i in range(numel)]
+        physical_shape = [spec.sizes[dim] for dim in spec.dim_order]
+        inverse_order = [spec.dim_order.index(dim) for dim in range(len(spec.sizes))]
+        outputs.append(
+            torch.tensor(flat, dtype=dtype)
+            .reshape(physical_shape)
+            .permute(inverse_order)
+        )
     return outputs
 
 
@@ -185,7 +197,9 @@ class EspEmulatorSerialize(Serialize):
                 f"-DET_ESP_METHOD_ALLOCATOR_POOL_SIZE={_METHOD_POOL_BYTES}",
             ),
         )
-        return _parse_outputs(log, expected)
+        plan = self.program.executorch_program.execution_plan[0]
+        specs = [plan.values[index].val for index in plan.outputs]
+        return _parse_outputs(log, specs)
 
 
 class EspSuiteTester(EspTester):
