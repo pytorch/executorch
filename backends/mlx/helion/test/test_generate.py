@@ -24,7 +24,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import sympy
 from executorch.backends.mlx.helion import (
+    Dim,
     helion_target,
     HelionOp,
     HelionTarget,
@@ -53,12 +55,13 @@ PARAMS = {
 
 
 def cache_variant(
-    window=0, kernel=None, q_view=None, scale=HEAD_DIM**-0.5, rows=1
+    window=0, kernel=None, q_view=None, scale=HEAD_DIM**-0.5, rows=1, slots=None
 ) -> Variant:
-    """A variant for ``rows`` rows: ``kernel``'s partials (the layout's own by
-    default) and their combine."""
+    """A variant for ``rows`` rows (an int, or a ``Dim`` of them) over
+    ``slots`` slots: ``kernel``'s partials (the layout's own by default) and
+    their combine."""
     kernel = kernel or (RING_PARTIAL if window else FLAT)
-    slots = RING if window else SLOTS
+    slots = slots or (RING if window else SLOTS)
     qv, kv = (G, HPG * rows, HEAD_DIM), (G, slots, HEAD_DIM)
     q_view = q_view or View("q", qv, "float16")
 
@@ -105,6 +108,11 @@ def cache_variant(
     return Variant(call, (partial, combine), (Output(1, "out"),))
 
 
+#: The guards fake_capture gives a combine of ranged rows, as Helion's view of
+#: o assumes more than one row.
+COMBINE_GUARDS = (sympy.Ne(gen.SYMBOLS["rows"], 1),)
+
+
 def fake_capture(launch: PinnedLaunch) -> gen.Captured:
     """A launch as Helion captures it: the partials read q, k, v and pos and
     allocate o and lse; the combine reads views of o and lse, which Helion
@@ -122,6 +130,8 @@ def fake_capture(launch: PinnedLaunch) -> gen.Captured:
             "o": TensorSpec((chunks, g, r, d), "float32"),
             "lse": TensorSpec((chunks, g, r), "float32"),
         }
+    # A grid of a threadgroup per query row, as the partials' grows with rows.
+    rows = gen.size(args["out" if fn == "attention_combine" else "q"].shape[-2])
     return gen.Captured(
         gen.Launch(
             name=f"_helion_{fn}",
@@ -130,15 +140,16 @@ def fake_capture(launch: PinnedLaunch) -> gen.Captured:
             input_names=tuple(n for n, _ in inputs),
             output_names=tuple(outputs),
             inputs=(),
-            output_shapes=tuple(s.shape for s in outputs.values()),
+            output_shapes=tuple(gen.shape_of(s.shape) for s in outputs.values()),
             output_dtypes=tuple(s.dtype for s in outputs.values()),
-            grid=(32, 1, 1),
+            grid=(32 * rows, sympy.Integer(1), sympy.Integer(1)),
             threadgroup=(32, 1, 1),
         ),
-        tuple(args[p].shape for _, p in inputs),
+        tuple(gen.shape_of(args[p].shape) for _, p in inputs),
         tuple(p for _, p in inputs),
         tuple(outputs),
         PARAMS[fn],
+        COMBINE_GUARDS if fn == "attention_combine" and rows.free_symbols else (),
     )
 
 
@@ -171,8 +182,11 @@ class TestChains(unittest.TestCase):
         t = target("test-gen-flat", cache_variant())
         c = gen.chain(t, t.variants_for(CACHE_ATTENTION)[0])
         self.assertEqual(
-            (c.heads, c.rows, c.head_dim, c.q_dtype, c.groups, c.slots, c.kv_dtype),
-            (G * HPG, 1, HEAD_DIM, "float16", G, SLOTS, "float16"),
+            (c.heads, c.rows_lo, c.rows_hi, c.head_dim, c.q_dtype, c.groups),
+            (G * HPG, 1, 1, HEAD_DIM, "float16", G),
+        )
+        self.assertEqual(
+            (c.slots_lo, c.slots_hi, c.kv_dtype), (SLOTS, SLOTS, "float16")
         )
         self.assertEqual((c.window, c.start_lo, c.start_hi), (0, 0, 2**31 - 1))
         self.assertEqual(c.scale, gen.float32(HEAD_DIM**-0.5))
@@ -181,27 +195,85 @@ class TestChains(unittest.TestCase):
         self.assertEqual(
             partial.inputs,
             (
-                gen.Input("Positions", (1,)),
-                gen.Input("Q", (G, HPG, HEAD_DIM)),
-                gen.Input("K", (G, SLOTS, HEAD_DIM)),
-                gen.Input("V", (G, SLOTS, HEAD_DIM)),
+                gen.Input("Positions", gen.shape_of((1,))),
+                gen.Input("Q", gen.shape_of((G, HPG, HEAD_DIM))),
+                gen.Input("K", gen.shape_of((G, SLOTS, HEAD_DIM))),
+                gen.Input("V", gen.shape_of((G, SLOTS, HEAD_DIM))),
             ),
         )
         # The combine reads lse4 and o5: the partials' outputs 1 and 0.
         self.assertEqual(
             combine.inputs,
             (
-                gen.Input("Output", (CHUNKS, G, HPG), 0, 1),
-                gen.Input("Output", (CHUNKS, G, HPG, HEAD_DIM), 0, 0),
+                gen.Input("Output", gen.shape_of((CHUNKS, G, HPG)), 0, 1),
+                gen.Input("Output", gen.shape_of((CHUNKS, G, HPG, HEAD_DIM)), 0, 0),
             ),
         )
 
     def test_ring_chain_of_several_rows(self) -> None:
         t = target("test-gen-ring", cache_variant(WINDOW, rows=4))
         c = gen.chain(t, t.variants_for(CACHE_ATTENTION)[0])
-        self.assertEqual((c.rows, c.window, c.slots), (4, WINDOW, RING))
-        self.assertEqual(c.launches[0].inputs[0], gen.Input("Positions", (4,)))
+        self.assertEqual(
+            (c.rows_lo, c.rows_hi, c.window, c.slots_lo, c.slots_hi),
+            (4, 4, WINDOW, RING, RING),
+        )
+        self.assertEqual(
+            c.launches[0].inputs[0], gen.Input("Positions", gen.shape_of((4,)))
+        )
         self.assertEqual(c.launches[0].name, f"_helion_{RING_PARTIAL}")
+
+    def test_chain_over_ranges_of_rows_and_slots(self) -> None:
+        """A variant over ranges of rows and slots is one chain, whose shapes
+        and grid are functions of the call's rows and slots."""
+        rows, slots = Dim("rows", 2, 16), Dim("slots", 1, 2**31 - 1)
+        t = target("test-gen-ranges", cache_variant(rows=rows, slots=slots))
+        c = gen.chain(t, t.variants_for(CACHE_ATTENTION)[0])
+        self.assertEqual((c.rows_lo, c.rows_hi), (2, 16))
+        self.assertEqual((c.slots_lo, c.slots_hi), (1, 2**31 - 1))
+        r, s = gen.SYMBOLS["rows"], gen.SYMBOLS["slots"]
+        partial, combine = c.launches
+        self.assertEqual(
+            partial.inputs,
+            (
+                gen.Input("Positions", (r,)),
+                gen.Input("Q", gen.shape_of((G, HPG * rows, HEAD_DIM))),
+                gen.Input("K", (sympy.Integer(G), s, sympy.Integer(HEAD_DIM))),
+                gen.Input("V", (sympy.Integer(G), s, sympy.Integer(HEAD_DIM))),
+            ),
+        )
+        self.assertEqual(
+            partial.output_shapes[0], gen.shape_of((CHUNKS, G, HPG * rows, HEAD_DIM))
+        )
+        self.assertEqual(combine.grid[0], 32 * r)
+
+    def test_ranges_must_satisfy_the_kernels_guards(self) -> None:
+        """A chain's ranges hold every guard of its kernels: a combine that
+        assumes more than one row serves no range with one."""
+        t = target(
+            "test-gen-guarded",
+            cache_variant(rows=Dim("rows", 1, 4), slots=Dim("slots", 2, 64)),
+        )
+        with self.assertRaisesRegex(ValueError, "Ne\\(rows, 1\\)"):
+            gen.chain(t, t.variants_for(CACHE_ATTENTION)[0])
+
+    def test_ranges_the_cache_cannot_run_rejected(self) -> None:
+        """Only the call's rows and slots range, each unscaled."""
+        cases = {
+            "not Dim\\('rows'": cache_variant(rows=Dim("slots", 2, 4)),
+            "varying in rows and slots only": with_call(
+                cache_variant(),
+                q=TensorSpec((1, G * HPG, 1, Dim("head_dim", 32, 64)), "float16"),
+            ),
+        }
+        for i, (error, variant) in enumerate(cases.items()):
+            with self.subTest(error):
+                try:
+                    t = target(f"test-gen-bad-range-{i}", variant)
+                except ValueError as e:
+                    self.assertRegex(str(e), "size no argument|ranges over")
+                    continue
+                with self.assertRaisesRegex(ValueError, error):
+                    gen.chain(t, t.variants_for(CACHE_ATTENTION)[0])
 
     def test_variants_the_cache_cannot_run_rejected(self) -> None:
         f32 = "float32"
@@ -295,8 +367,44 @@ class TestProvenance(unittest.TestCase):
 
 @mock.patch.object(gen, "capture", fake_capture)
 class TestEmit(unittest.TestCase):
+    def test_cxx_expressions(self) -> None:
+        r, s = gen.SYMBOLS["rows"], gen.SYMBOLS["slots"]
+        from torch.utils._sympy.functions import FloorDiv
+
+        self.assertEqual(gen.cxx(16 * r), "(16 * rows)")
+        self.assertEqual(
+            gen.cxx(FloorDiv(16 * r + 31, 32) * 64), "(64 * ((31 + (16 * rows)) / 32))"
+        )
+        self.assertEqual(gen.cxx(128 * s), "(128 * slots)")
+        with self.assertRaises(ValueError):
+            gen.cxx(r / 3)
+        with self.assertRaisesRegex(ValueError, "nonnegative"):
+            gen.cxx(FloorDiv(5 - r, 3))
+
+    def test_helion_size_expressions(self) -> None:
+        """Helion's runtime sizes, stated in the kernel's arguments' sizes,
+        as expressions of the chain's symbols."""
+        r, s = gen.SYMBOLS["rows"], gen.SYMBOLS["slots"]
+        from torch.utils._sympy.functions import PythonMod
+
+        sizes = {"q": (2, 16 * r, 128), "k": (2, s, 128)}
+        grid = ("mul", 128, ("floordiv", ("add", 15, ("size", "q", 1)), 16))
+        self.assertEqual(gen.size_expr(grid, sizes), 128 * r)
+        self.assertEqual(
+            gen.size_expr(("mod", ("size", "k", 1), 4), sizes), PythonMod(s, 4)
+        )
+        self.assertEqual(
+            gen.size_expr(("max", ("size", "k", 1), 3), sizes), sympy.Max(s, 3)
+        )
+        fits = ("le", ("mul", 256, ("size", "k", 1)), 2**31 - 1)
+        self.assertEqual(gen.size_guard(fits, sizes), sympy.Le(256 * s, 2**31 - 1))
+        self.assertIs(gen.size_guard(("eq", ("size", "q", 0), 2), sizes), sympy.true)
+
     def source(self) -> str:
-        t = target("test-gen-emit", cache_variant(), cache_variant(WINDOW))
+        ranged = cache_variant(
+            rows=Dim("rows", 2, 16), slots=Dim("slots", 1, 2**31 - 1)
+        )
+        t = target("test-gen-emit", cache_variant(), cache_variant(WINDOW), ranged)
         chains = [gen.chain(t, v, "sig") for v in t.variants_for(CACHE_ATTENTION)]
         return gen.emit(t, chains, "test.module")
 
@@ -305,7 +413,15 @@ class TestEmit(unittest.TestCase):
         self.assertIn("register_cache_kernels", src)
         self.assertIn('"test-gen-emit"', src)
         self.assertIn('"test-chip"', src)
-        self.assertEqual(src.count("// sig\n"), 2)
+        self.assertEqual(src.count("// sig\n"), 3)
+        # Exact chains give exact shapes; the ranged one gives functions.
+        self.assertIn(f"exact_shape({{{G}, {SLOTS}, {HEAD_DIM}}})", src)
+        self.assertIn(
+            "[](int64_t, int64_t slots) -> std::vector<int32_t> "
+            f"{{ return {{{G}, static_cast<int32_t>(slots), {HEAD_DIM}}}; }}",
+            src,
+        )
+        self.assertIn("/*rows_lo=*/2, /*rows_hi=*/16", src)
         # Header parts shared by launches are emitted once.
         self.assertEqual(src.count('R"helion(#include <metal_stdlib>)helion"'), 1)
 
