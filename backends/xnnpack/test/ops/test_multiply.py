@@ -90,6 +90,31 @@ class TestMul(unittest.TestCase):
             .run_method_and_compare_outputs()
         )
 
+    def test_fp32_complex_mul_with_user_input(self):
+        class ComplexMul(torch.nn.Module):
+            def forward(self, x, freqs):
+                pairs = torch.view_as_complex(x.unflatten(-1, (-1, 2)))
+                return torch.view_as_real(pairs * freqs).flatten(-2)
+
+        x = torch.arange(48, dtype=torch.float32).reshape(2, 4, 6) / 16
+        freqs = torch.ones((4, 3), dtype=torch.complex64)
+        tester = (
+            Tester(ComplexMul(), (x, freqs))
+            .export()
+            .to_edge_transform_and_lower()
+            .check_not(["executorch_exir_dialects_edge__ops_aten_mul_Tensor"])
+            .check_count(
+                {
+                    "executorch_exir_dialects_edge__ops_aten_view_as_real_copy_default": 1,
+                    "torch.ops.higher_order.executorch_call_delegate": 1,
+                }
+            )
+            .to_executorch()
+            .serialize()
+        )
+        for rotation in (freqs, freqs * 1j):
+            tester.run_method_and_compare_outputs(inputs=(x, rotation))
+
     def test_qs8_mul(self):
         inputs = (torch.randn(1, 1, 4, 4), torch.randn(1, 1, 4, 1))
         (

@@ -925,6 +925,29 @@ class TestProgramManagers(unittest.TestCase):
                         model(x, shift, gain),
                     )
 
+    def test_to_edge_transform_and_lower_complex_rotary_embedding_with_user_input(self):
+        class Rope(torch.nn.Module):
+            def forward(self, query, freqs):
+                pairs = query.float().unflatten(-1, (-1, 2))
+                rotated = torch.view_as_complex(pairs) * freqs
+                return torch.view_as_real(rotated).flatten(-2).to(query.dtype)
+
+        model = Rope()
+        query = torch.arange(64, dtype=torch.float32).reshape(1, 4, 2, 8) / 16
+        freqs = torch.ones((1, 4, 1, 4), dtype=torch.complex64)
+        for dtype in (torch.bfloat16, torch.float32):
+            with self.subTest(dtype=dtype):
+                x = query.to(dtype)
+                exported = export(model, (x, freqs))
+                edge = to_edge_transform_and_lower(exported)
+                program = _load_for_executorch_from_buffer(edge.to_executorch().buffer)
+
+                # Changing only the frequencies must change the result at runtime
+                for rotation in (freqs, freqs * 1j):
+                    torch.testing.assert_close(
+                        program.forward((x, rotation))[0], model(x, rotation)
+                    )
+
     def test_to_edge_transform_and_lower_keeps_complex_tensors_of_its_input(self):
         class Rope(torch.nn.Module):
             def __init__(self):
