@@ -53,6 +53,13 @@ class RopeWithAttentionSink(Rope):
         self.window_size = window_size
         self.sink_size = sink_size
         self.ring_size = window_size * 2
+        # get_freqs indexes the table with positions remapped into the ring.
+        if self.freqs_cos.shape[0] < sink_size + self.ring_size:
+            raise ValueError(
+                f"Attention sink needs {sink_size + self.ring_size} RoPE positions "
+                f"(sink_size + 2 * window_size), but the table has "
+                f"{self.freqs_cos.shape[0]}. Raise export.max_context_length."
+            )
 
     def _remap_input_pos(self, input_pos: torch.Tensor) -> torch.Tensor:
         """Remap positions: sink tokens stay, window tokens wrap in ring buffer."""
