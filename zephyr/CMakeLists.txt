@@ -147,7 +147,9 @@ if(CONFIG_EXECUTORCH)
   endforeach()
 
   if(TARGET zephyr_interface)
-    target_link_libraries(executorch_core PUBLIC zephyr_interface)
+    target_link_libraries(
+      executorch_core PUBLIC zephyr_interface zephyr_generated_headers
+    )
   endif()
 
   # Create a single Zephyr library that includes ExecuTorch integration and PAL

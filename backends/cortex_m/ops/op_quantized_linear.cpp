@@ -14,6 +14,41 @@ namespace native {
 using KernelRuntimeContext = torch::executor::KernelRuntimeContext;
 
 namespace {
+// Require [*batch, in_features] input, [out_features, in_features] weights,
+// and [*batch, out_features] output, with optional 1-D int32 bias and
+// kernel_sum of length out_features, before CMSIS-NN uses their buffers.
+bool validate_linear_tensors(
+    KernelRuntimeContext& context,
+    const char* op_name,
+    const Tensor& input,
+    const Tensor& weights,
+    const std::optional<Tensor>& bias,
+    const std::optional<Tensor>& kernel_sum,
+    const Tensor& out) {
+  bool valid =
+      input.dim() >= 1 && weights.dim() == 2 && out.dim() == input.dim();
+  if (valid) {
+    valid = input.size(input.dim() - 1) == weights.size(1) &&
+        out.size(out.dim() - 1) == weights.size(0);
+    for (size_t i = 0; valid && i + 1 < input.dim(); ++i) {
+      valid = input.size(i) == out.size(i);
+    }
+    const auto out_features = weights.size(0);
+    valid = valid &&
+        (!bias ||
+         (bias->scalar_type() == ScalarType::Int && bias->dim() == 1 &&
+          bias->numel() == out_features)) &&
+        (!kernel_sum ||
+         (kernel_sum->scalar_type() == ScalarType::Int &&
+          kernel_sum->dim() == 1 && kernel_sum->numel() == out_features));
+  }
+  if (!valid) {
+    ET_LOG(Error, "%s: incompatible linear tensors", op_name);
+    context.fail(Error::InvalidArgument);
+  }
+  return valid;
+}
+
 template <typename QuantParams, typename FullyConnectedFn>
 Tensor& quantized_linear_impl(
     FullyConnectedFn fully_connected,
@@ -65,11 +100,6 @@ Tensor& quantized_linear_impl(
       out_feat,
       batches,
       kernel_sum.has_value() ? kernel_sum.value().numel() : 0);
-  ET_LOG(
-      Debug,
-      "kernel_sum[0]: %d, kernel_sum[1]: %d",
-      kernel_sum_data != nullptr ? kernel_sum_data[0] : -1,
-      kernel_sum_data != nullptr ? kernel_sum_data[1] : -1);
   cmsis_nn_dims input_dims = {batches, 1, 1, in_feat};
   cmsis_nn_dims filter_dims = {in_feat, 1, 1, out_feat};
   cmsis_nn_dims bias_dims = {1, 1, 1, out_feat};
@@ -113,6 +143,16 @@ Tensor& quantized_linear_out(
     const int64_t activation_max,
     const int64_t activation_min,
     Tensor& out) {
+  if (!validate_linear_tensors(
+          context,
+          "quantized_linear_out",
+          input,
+          weights,
+          bias,
+          kernel_sum,
+          out)) {
+    return out;
+  }
   const cmsis_nn_per_tensor_quant_params quant_params{
       static_cast<int32_t>(requantize_multipliers.at(0)),
       static_cast<int32_t>(requantize_shifts.at(0))};
@@ -148,6 +188,16 @@ Tensor& quantized_linear_per_channel_out(
     const int64_t activation_max,
     const int64_t activation_min,
     Tensor& out) {
+  if (!validate_linear_tensors(
+          context,
+          "quantized_linear_per_channel_out",
+          input,
+          weights,
+          bias,
+          kernel_sum,
+          out)) {
+    return out;
+  }
   const int64_t out_features = out.size(out.dim() - 1);
   if (requantize_multipliers.scalar_type() != ScalarType::Int ||
       requantize_shifts.scalar_type() != ScalarType::Int ||
