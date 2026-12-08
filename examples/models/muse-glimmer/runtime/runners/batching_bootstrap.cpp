@@ -35,7 +35,11 @@ DEFINE_string(
     native_device,
     "cpu",
     "Native backend ggml device: cpu, or gpu with a ggml GPU backend built");
-DEFINE_string(native_kv_dtype, "fp32", "Native backend KV cache: fp32 or fp16");
+DEFINE_string(
+    native_kv_dtype,
+    "auto",
+    "Native backend KV cache: auto (fp16 on a GPU, fp32 on the CPU), fp32 or "
+    "fp16");
 DEFINE_string(
     kv_storage,
     "",

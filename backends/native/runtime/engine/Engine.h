@@ -129,6 +129,12 @@ class EngineHost {
   virtual const std::string& name() const = 0;
   virtual const std::string& device_name() const = 0;
 
+  // Storage dtype for an off-graph KV cache when its caller requests auto.
+  // The cache builder still validates that it can store the chosen dtype.
+  virtual ScalarType default_kv_dtype() const {
+    return ScalarType::Float;
+  }
+
   // Create an isolated state domain, sharing ownership of `program` and
   // `package`. Returns non-null or throws on invalid or unsupported resources.
   virtual std::unique_ptr<EngineContext> create_context(
