@@ -340,6 +340,44 @@ def test_fuse_batch_norm_with_conv(request, kwargs):
     FuseBatchNormWithConv.test(request, kwargs)  # noqa: F405
 
 
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param(
+            {"backend_type": QnnExecuTorchBackendType.kHtpBackend, "fp16": False},
+            id="htp",
+            marks=pytest.mark.skip(
+                reason=(
+                    "TODO: torchao folds ConvTranspose+BatchNorm before QNN "
+                    "passes; grouped ConvTranspose fails in prepare_pt2e because "
+                    "its fold does not regroup weights."
+                )
+            ),
+        ),
+        pytest.param(
+            {"backend_type": QnnExecuTorchBackendType.kLpaiBackend, "fp16": False},
+            id="lpai",
+            marks=pytest.mark.skip(
+                reason=(
+                    "TODO: torchao folds ConvTranspose+BatchNorm before QNN "
+                    "passes; grouped ConvTranspose fails in prepare_pt2e because "
+                    "its fold does not regroup weights."
+                )
+            ),
+        ),
+        pytest.param(
+            {"backend_type": QnnExecuTorchBackendType.kHtpBackend, "fp16": True},
+            id="htp_fp16",
+        ),
+    ],
+)
+@repack_pass_fixtures
+def test_fuse_batch_norm_with_conv_transposed(request, kwargs):
+    # `fp16=True` selects the unquantized QNN edge pipeline. Quantized
+    # ConvTranspose+BatchNorm is folded in prepare_pt2e before this pass runs.
+    FuseBatchNormWithConv.test_transposed(request, kwargs)  # noqa: F405
+
+
 # Test case tests pytorch dtype conversion,
 # since LPAI only supports quant type casting, skip LPAI for now.
 @enumerate_backends(

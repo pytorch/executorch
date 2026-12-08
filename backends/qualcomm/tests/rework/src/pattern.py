@@ -16,7 +16,7 @@ import pytest
 import torch
 
 from executorch.backends.qualcomm import _passes
-from executorch.backends.qualcomm._passes.fuse_batch_norm_with_conv import (
+from executorch.backends.qualcomm._passes import (
     FuseBatchNormWithConv as FuseBatchNormWithConvQnn,
 )
 
@@ -4267,13 +4267,32 @@ class FuseBatchNormWithConv:
             return self.bn2(self.pw(x))
 
     class _ConvTranspose2dBn(torch.nn.Module):
-        """A transposed conv must NOT be folded: its weight is
-        [in, out/groups, *kernel], so scaling dim 0 hits the wrong axis."""
-
-        def __init__(self, cin=4, cout=8):
+        def __init__(self, cin=4, cout=8, groups=1, bias=True, dilation=1):
             super().__init__()
-            self.conv = torch.nn.ConvTranspose2d(cin, cout, 3)
+            self.conv = torch.nn.ConvTranspose2d(
+                cin, cout, 3, groups=groups, bias=bias, dilation=dilation
+            )
             self.bn = torch.nn.BatchNorm2d(cout)
+            self.eval()
+
+        def forward(self, x):
+            return self.bn(self.conv(x))
+
+    class _ConvTranspose1dBn(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = torch.nn.ConvTranspose1d(4, 8, 3)
+            self.bn = torch.nn.BatchNorm1d(8)
+            self.eval()
+
+        def forward(self, x):
+            return self.bn(self.conv(x))
+
+    class _ConvTranspose3dBn(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = torch.nn.ConvTranspose3d(4, 8, 3)
+            self.bn = torch.nn.BatchNorm3d(8)
             self.eval()
 
         def forward(self, x):
@@ -4299,8 +4318,10 @@ class FuseBatchNormWithConv:
     def _seed_batch_norms(module: torch.nn.Module) -> torch.nn.Module:
         """Small running variances give the large BatchNorm scales that hurt
         HTP fp16; folding them away is the point of the pass."""
-        for m in module.modules():
-            if isinstance(m, torch.nn.modules.batchnorm._BatchNorm):
+        with torch.no_grad():
+            for m in module.modules():
+                if not isinstance(m, torch.nn.modules.batchnorm._BatchNorm):
+                    continue
                 m.running_mean.uniform_(-2, 2)
                 m.running_var.uniform_(1e-3, 1e-2)
         return module
@@ -4349,22 +4370,73 @@ class FuseBatchNormWithConv:
                 assertions.assert_no_target(gm, FuseBatchNormWithConv._BN_OPS)
                 assertions.assert_target_count(gm, conv, conv_count)
 
-        # Folding a transposed conv would scale the wrong weight axis, so the
-        # pass has to leave its BatchNorm standing.
-        with subtests.test(msg="conv_transpose2d_bn_is_skipped"):
-            module = FuseBatchNormWithConv._seed_batch_norms(
-                FuseBatchNormWithConv._ConvTranspose2dBn()
-            )
-            gm = pass_pipeline.lower_edge_ep(
-                module=module,
-                sample_input=(torch.randn(1, 4, 8, 8),),
-                target_pass=target_pass,
-                backend_type=backend_type,
-                compile_spec=compile_spec,
-                quantizer=quantizer,
-            ).graph_module
-            assertions.assert_target_count(gm, conv, 1)
-            assertions.assert_target_count(gm, FuseBatchNormWithConv._BN_OPS, 1)
+    @staticmethod
+    @unpack_pass_fixtures
+    def test_transposed(
+        subtests,
+        quantizer,
+        compile_spec,
+        backend_type: QnnExecuTorchBackendType,
+        assertions: Assertions,
+        pass_pipeline: PassPipeline,
+    ):
+        torch.manual_seed(0)
+        target_pass = FuseBatchNormWithConvQnn
+        conv = exir_ops.edge.aten.convolution.default
+        transpose_cases = (
+            (
+                "conv_transpose1d_bn",
+                FuseBatchNormWithConv._ConvTranspose1dBn(),
+                (1, 4, 8),
+            ),
+            (
+                "conv_transpose2d_bn_unequal_channels",
+                FuseBatchNormWithConv._ConvTranspose2dBn(cin=4, cout=8),
+                (1, 4, 8, 8),
+            ),
+            (
+                "conv_transpose2d_bn_no_bias",
+                FuseBatchNormWithConv._ConvTranspose2dBn(cin=8, cout=4, bias=False),
+                (1, 8, 8, 8),
+            ),
+            (
+                "grouped_conv_transpose2d_bn",
+                FuseBatchNormWithConv._ConvTranspose2dBn(cin=8, cout=12, groups=2),
+                (1, 8, 8, 8),
+            ),
+            (
+                "depthwise_conv_transpose2d_bn",
+                FuseBatchNormWithConv._ConvTranspose2dBn(cin=8, cout=8, groups=8),
+                (1, 8, 8, 8),
+            ),
+            (
+                "dilated_conv_transpose2d_bn",
+                FuseBatchNormWithConv._ConvTranspose2dBn(dilation=2),
+                (1, 4, 8, 8),
+            ),
+            (
+                "conv_transpose3d_bn",
+                FuseBatchNormWithConv._ConvTranspose3dBn(),
+                (1, 4, 6, 6, 6),
+            ),
+        )
+        for msg, module, shape in transpose_cases:
+            with subtests.test(msg=msg):
+                sample_input = (torch.randn(*shape),)
+                module = FuseBatchNormWithConv._seed_batch_norms(module)
+                expected = module(*sample_input)
+                edge_ep = pass_pipeline.lower_edge_ep(
+                    module=module,
+                    sample_input=sample_input,
+                    target_pass=target_pass,
+                    backend_type=backend_type,
+                    compile_spec=compile_spec,
+                    quantizer=quantizer,
+                )
+                gm = edge_ep.graph_module
+                assertions.assert_no_target(gm, FuseBatchNormWithConv._BN_OPS)
+                assertions.assert_target_count(gm, conv, 1)
+                torch.testing.assert_close(edge_ep.module()(*sample_input), expected)
 
 
 class FuseConsecutiveCast:
