@@ -8,11 +8,14 @@
 
 #include <executorch/backends/native/runtime/api/MethodInfo.h>
 #include <executorch/backends/native/runtime/api/Model.h>
+#include <executorch/backends/native/runtime/api/SafeTensors.h>
 #include <executorch/backends/native/runtime/api/Session.h>
 #include <executorch/backends/native/runtime/api/Tensor.h>
 
 #include <array>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <optional>
 #include <stdexcept>
@@ -375,6 +378,45 @@ TEST(ModelTest, ReadsMetadataByName) {
 
   Model moved = std::move(model);
   EXPECT_THROW(model.metadata_string("model"), std::logic_error); // NOLINT
+}
+
+TEST(LoadSafetensorTest, ReadsNamedTensorIntoOwnedStorage) {
+  const std::string header =
+      R"({"__metadata__":{"format":"pt"},)"
+      R"("fp8":{"dtype":"F8_E4M3","shape":[1],"data_offsets":[0,1]},)"
+      R"("__padding__.voice":{"dtype":"U8","shape":[1,2],"data_offsets":[1,3]},)"
+      R"("empty":{"dtype":"F32","shape":[0],"data_offsets":[3,3]}})";
+  auto bytes = testing::make_safetensors(header, 3);
+  bytes[bytes.size() - 2] = 5;
+  bytes.back() = 7;
+  const auto path = std::filesystem::temp_directory_path() /
+      ("ptn_voice_" +
+       std::to_string(reinterpret_cast<uintptr_t>(bytes.data())) +
+       ".safetensors");
+  ASSERT_TRUE(
+      std::ofstream(path, std::ios::binary)
+          .write(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+  const OwnedTensor voice = load_safetensor(path.string(), "__padding__.voice");
+  EXPECT_TRUE(load_safetensor(path.string(), "empty").data.empty());
+  EXPECT_THROW(load_safetensor(path.string(), "fp8"), std::runtime_error);
+  EXPECT_THROW(load_safetensor(path.string(), "missing"), std::runtime_error);
+
+  ASSERT_TRUE(std::ofstream(path, std::ios::binary).write("bad", 3));
+  EXPECT_THROW(
+      load_safetensor(path.string(), "__padding__.voice"), std::runtime_error);
+  std::filesystem::remove(path);
+  EXPECT_THROW(
+      load_safetensor(path.string(), "__padding__.voice"), std::runtime_error);
+
+  EXPECT_EQ(voice.dtype, kByte);
+  EXPECT_EQ(voice.sizes, (std::vector<int64_t>{1, 2}));
+  EXPECT_EQ(voice.data, (std::vector<uint8_t>{5, 7}));
+}
+
+TEST(LoadSafetensorTest, RejectsNullByteInPath) {
+  EXPECT_THROW(
+      load_safetensor(std::string_view("a\0b", 3), "voice"),
+      std::invalid_argument);
 }
 
 TEST(ModelTest, RejectsMalformedBytes) {
