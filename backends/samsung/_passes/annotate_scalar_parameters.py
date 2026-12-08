@@ -38,6 +38,22 @@ class AnnotateScalarParametersPass(ExportPass):
             self.edge_program, node
         )
 
+    @staticmethod
+    def _fits_qparams(value: torch.Tensor, qparams) -> bool:
+        """True if per-tensor qparams can represent the finite ``value``."""
+        key = QuantConstants.QUANT_KEY
+        scale = torch.as_tensor(qparams[key.scale], dtype=torch.float64).reshape(-1)
+        zero_point = torch.as_tensor(
+            qparams[key.zero_point], dtype=torch.float64
+        ).reshape(-1)
+        if scale.numel() != 1 or not torch.isfinite(value).all():
+            return False
+        q_dtype = qparams[key.quant_dtype]
+        quant_min = qparams.get(key.quant_min, torch.iinfo(q_dtype).min)
+        quant_max = qparams.get(key.quant_max, torch.iinfo(q_dtype).max)
+        q = torch.round(value.to(torch.float64) / scale) + zero_point
+        return bool(quant_min <= q.min() and q.max() <= quant_max)
+
     def annotate(self, graph_module: torch.fx.GraphModule):
         for node in graph_module.graph.nodes:
             if node.target not in self.TARGET_OPS or "quantize_attrs" not in node.meta:
@@ -60,6 +76,13 @@ class AnnotateScalarParametersPass(ExportPass):
             if not param_tensor.shape:
                 if param_tensor_node.meta.get("quantize_attrs"):
                     # Already has complete qparams of its own, dtype range included.
+                    continue
+                if node.target == exir_ops.edge.aten.where.self:
+                    # Where needs both value inputs on one scale, so the
+                    # constant takes the other branch's qparams if they can
+                    # represent it; -inf or float32 min mask values cannot.
+                    if self._fits_qparams(param_tensor, quantize_attrs):
+                        param_tensor_node.meta["quantize_attrs"] = dict(quantize_attrs)
                     continue
                 zero_point = 0
                 scale = abs(float(param_tensor))

@@ -27,13 +27,20 @@ class Where(torch.nn.Module):
         return torch.where(cond, x, y)
 
 
+class WhereConstant(torch.nn.Module):
+    def forward(self, cond: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        return torch.where(cond, x * 2, torch.tensor(0.5))
+
+
 class TestWhere(unittest.TestCase):
-    def _test(self, module: torch.nn.Module, inputs):
+    def _test(self, module: torch.nn.Module, inputs, quantize: bool = False):
         tester = SamsungTester(
             module,
             inputs,
             [gen_samsung_backend_compile_spec(TestConfig.chipset)],
         )
+        if quantize:
+            tester.quantize()
         (
             tester.export()
             .check_count({"torch.ops.aten.where.self": 1})
@@ -41,13 +48,23 @@ class TestWhere(unittest.TestCase):
             .check_not(["executorch_exir_dialects_edge__ops_aten_where_self"])
             .check_count({"torch.ops.higher_order.executorch_call_delegate": 1})
             .to_executorch()
-            .run_method_and_compare_outputs(inputs=inputs)
+            .run_method_and_compare_outputs(
+                inputs=inputs, atol=0.2 if quantize else 1e-5
+            )
         )
 
     def test_fp32_where(self):
         cond = torch.randint(0, 2, (1, 3, 8, 8)).bool()
         inputs = (cond, torch.randn(1, 3, 8, 8), torch.randn(1, 3, 8, 8))
         self._test(Where(), inputs)
+
+    def test_fp32_where_constant_branch(self):
+        cond = torch.randint(0, 2, (1, 3, 8, 8)).bool()
+        self._test(WhereConstant(), (cond, torch.randn(1, 3, 8, 8)))
+
+    def test_a8w8_where_constant_branch(self):
+        cond = torch.randint(0, 2, (1, 3, 8, 8)).bool()
+        self._test(WhereConstant(), (cond, torch.randn(1, 3, 8, 8)), quantize=True)
 
     def test_fp32_where_broadcast(self):
         cond = torch.randint(0, 2, (1, 1, 8, 8)).bool()

@@ -30,7 +30,7 @@ class OneHotVisitor(NodeVisitor):
         input_indices = node.args[0]
         num_classes = cast(int, node.args[1])
 
-        if num_classes < 0:
+        if num_classes <= 0:
             return False
 
         input_id = self.define_tensor(input_indices, enn_graph, vals_to_ids)

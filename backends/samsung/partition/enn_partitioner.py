@@ -49,7 +49,6 @@ SUPPORTED_OPS = [
     exir_ops.edge.aten.clone.default,
     exir_ops.edge.aten.pow.Tensor_Scalar,
     exir_ops.edge.aten.as_strided_copy.default,
-    exir_ops.edge.aten.eq.Scalar,
 ]
 
 
@@ -219,4 +218,16 @@ class EnnPartitioner(Partitioner):
             torch.ops.aten.one_hot.default,
             torch.ops.aten.all.dim,
         ]
-        return (ops_not_to_decompose, None)
+        return (ops_not_to_decompose, _keep_undecomposed)
+
+
+def _keep_undecomposed(node: torch.fx.Node) -> bool:
+    # one_hot and all have no portable kernel, so only keep the ones the ENN
+    # visitors accept; the rest decompose into ops that run anywhere.
+    if node.target == torch.ops.aten.one_hot.default:
+        num_classes = node.args[1] if len(node.args) > 1 else -1
+        return num_classes > 0
+    if node.target == torch.ops.aten.all.dim:
+        val = node.args[0].meta["val"]
+        return val.dtype == torch.bool and val.dim() > 0
+    return True

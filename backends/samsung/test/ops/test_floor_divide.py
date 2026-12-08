@@ -39,14 +39,14 @@ class TestFloorDivide(unittest.TestCase):
             .run_method_and_compare_outputs(inputs=inputs)
         )
 
-    def test_fp32_floor_divide(self):
+    def test_int64_floor_divide(self):
         inputs = (
             torch.randint(1, 100, (1, 3, 8, 8)),
             torch.randint(1, 10, (1, 3, 8, 8)),
         )
         self._test(FloorDivide(), inputs)
 
-    def test_fp32_floor_divide_broadcast(self):
+    def test_int64_floor_divide_broadcast(self):
         inputs = (
             torch.randint(1, 100, (1, 3, 8, 8)),
             torch.randint(1, 10, (1, 1, 8, 8)),

@@ -51,3 +51,16 @@ class TestAll(unittest.TestCase):
     def test_bool_all_last_dim_keepdim(self):
         inputs = (torch.randint(0, 2, (2, 4, 8)).bool(),)
         self._test(All(dim=-1, keepdim=True), inputs)
+
+    def test_non_bool_all_is_decomposed(self):
+        inputs = (torch.randn(2, 4, 8),)
+        tester = SamsungTester(
+            All(dim=1),
+            inputs,
+            [gen_samsung_backend_compile_spec(TestConfig.chipset)],
+        )
+        (
+            tester.export()
+            .to_edge_transform_and_lower()
+            .check_not(["executorch_exir_dialects_edge__ops_aten_all_dim"])
+        )

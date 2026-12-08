@@ -33,6 +33,10 @@ class ClampVisitor(NodeVisitor):
     ) -> bool:
         input = node.args[0]
         input_id = self.define_tensor(input, enn_graph, vals_to_ids)
+        input_tensor = get_tensor(self.exported_program, input)
+        if input_tensor.dtype == torch.int64:
+            logging.warning("Currently, int64 clip is unsupported!")
+            return False
 
         # clamp.default takes Scalar bounds, clamp.Tensor takes constant
         # tensors; a missing or infinite bound means no limit on that side.
