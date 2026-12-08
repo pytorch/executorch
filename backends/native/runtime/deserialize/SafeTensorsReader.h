@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 #include <executorch/backends/native/runtime/deserialize/ByteSpan.h>
@@ -32,44 +33,54 @@ struct TensorEntry {
 //     [u64 header_len][JSON header][data section]
 //
 // The header maps a tensor name to its dtype, shape, and byte range within the
-// data section. The reserved "__metadata__" member must be empty until the
-// reader exposes metadata semantics.
+// data section. The reserved "__metadata__" member maps names to strings.
 //
 // safetensors forbids holes in the data section, so a writer that aligns
 // tensors fills each gap with a zero-filled U8 vector named with
-// kPaddingPrefix. The reader skips those entries. An entry's absolute
+// kPaddingPrefix. Package readers skip those entries. An entry's absolute
 // alignment within the file is whatever its writer chose, so consumers check
 // it and copy bytes into any destination that requires stronger alignment.
 class SafeTensorsReader {
  private:
-  std::unordered_map<std::string, TensorEntry> entries_;
+  // Standalone files may contain dtypes with no Native equivalent. Keep the
+  // static dtype code for those entries so lookup can report it by name.
+  std::unordered_map<std::string, std::variant<TensorEntry, std::string_view>>
+      entries_;
   std::vector<std::string> names_;
   size_t total_bytes_ = 0;
 
  public:
+  enum class Format { PackageWeights, Standalone };
+
   static constexpr size_t kLengthPrefixSize = 8;
   static constexpr std::string_view kPaddingPrefix = "__padding__";
 
   // Parse `blob`'s index. Throws std::runtime_error if the blob is truncated,
-  // the header is not a JSON object, a dtype has no ScalarType, or a byte range
-  // is inconsistent with its dtype and shape.
-  static SafeTensorsReader open(ByteSpan blob);
+  // the index is malformed, or a package weight's dtype has no ScalarType.
+  static SafeTensorsReader open(
+      ByteSpan blob,
+      Format format = Format::PackageWeights);
 
   // Decode the format's little-endian length prefix.
   static size_t header_size(ByteSpan prefix);
 
-  // Parse a header without loading its data section.
-  static SafeTensorsReader open_header(ByteSpan header, size_t data_size);
+  // Parse a header without loading its data section. Standalone files can
+  // use any tensor name, including names the package reserves for padding.
+  static SafeTensorsReader open_header(
+      ByteSpan header,
+      size_t data_size,
+      Format format = Format::PackageWeights);
 
-  // Entry for `name`, or nullptr when absent.
+  // Entry for `name`, or nullptr when absent. Throws std::runtime_error if
+  // the named tensor's dtype has no ScalarType.
   const TensorEntry* find(const std::string& name) const;
 
-  // Tensor names, in header order, excluding "__metadata__" and padding.
+  // Tensor names in header order, excluding "__metadata__" and package padding.
   const std::vector<std::string>& names() const {
     return names_;
   }
 
-  // Total payload bytes across all entries but padding.
+  // Total payload bytes across all entries except package padding.
   size_t total_bytes() const;
 };
 

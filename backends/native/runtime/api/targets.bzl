@@ -5,10 +5,14 @@ def define_common_targets():
     # libraries.
     runtime.cxx_library(
         name = "api",
-        srcs = ["Model.cpp"],
+        srcs = [
+            "Model.cpp",
+            "SafeTensors.cpp",
+        ],
         exported_headers = [
             "MethodInfo.h",
             "Model.h",
+            "SafeTensors.h",
             "Session.h",
             "Tensor.h",
         ],
@@ -20,9 +24,11 @@ def define_common_targets():
         deps = [
             "//executorch/backends/native/runtime:runtime",
             "//executorch/backends/native/runtime:validation",
+            "//executorch/backends/native/runtime/deserialize:deserialize_error",
             "//executorch/backends/native/runtime/deserialize:limits",
             "//executorch/backends/native/runtime/deserialize:owned_bytes",
             "//executorch/backends/native/runtime/deserialize:package",
+            "//executorch/backends/native/runtime/deserialize:safetensors_reader",
             "//executorch/backends/native/runtime/engine:engine",
         ],
         visibility = ["PUBLIC"],
@@ -34,8 +40,11 @@ def define_common_targets():
         deps = [
             ":api",
             "//executorch/backends/native/runtime:native_graph_schema",
+            "//executorch/backends/native/runtime/deserialize:deserialize_error",
+            "//executorch/backends/native/runtime/deserialize:limits",
             "//executorch/backends/native/runtime/deserialize:package",
             "//executorch/backends/native/runtime/deserialize:package_test_data",
             "//executorch/backends/native/runtime/engine:engine",
+            "//executorch/extension/testing_util:temp_file",
         ],
     )
