@@ -10,7 +10,9 @@ import inspect
 import io
 import math
 import operator
+from contextlib import ExitStack
 from functools import partial
+from itertools import product
 from typing import TYPE_CHECKING
 
 import pytest
@@ -46,6 +48,12 @@ from executorch.backends.qualcomm.utils.constants import (
 from executorch.exir import EdgeCompileConfig, to_edge
 from executorch.exir.delegate import executorch_call_delegate
 from executorch.exir.dialects._ops import ops as exir_ops
+from torch._functorch._aot_autograd.descriptors import (
+    ParamAOTInput,
+    PlainAOTInput,
+    TangentAOTInput,
+)
+from torch._functorch.aot_autograd import aot_export_joint_with_descriptors
 from torch.fx.passes.utils.source_matcher_utils import get_source_partitions
 
 # Mechanism to not import but provide type hint below in this file.
@@ -5330,6 +5338,118 @@ class RecomposePixelUnshuffle:
 
 
 class RecomposeRmsNorm:
+    class _OptionalWeightNorms(torch.nn.Module):
+        def __init__(self, first, second, product_square):
+            super().__init__()
+            self.first_weight = torch.nn.Parameter(torch.rand(8)) if first else None
+            self.second_weight = torch.nn.Parameter(torch.rand(8)) if second else None
+            self.product_square = product_square
+
+        def forward(self, x):
+            scaled = x * (1 / 16)
+            square = scaled * scaled if self.product_square else scaled.pow(2)
+            variance = square.mean(-1, keepdim=True) + 1e-6 / 256
+            inverse = variance.rsqrt() if self.product_square else variance.pow(-0.5)
+            normalized = scaled * inverse
+            first = normalized
+            if self.first_weight is not None:
+                first = first * self.first_weight
+            second = first * (first.pow(2).mean(-1, keepdim=True) + 1e-6).rsqrt()
+            if self.second_weight is not None:
+                second = second * self.second_weight
+            return first, second, normalized * x, inverse * (1 / 16)
+
+    @staticmethod
+    def _test_optional_weights(compile_spec, compile_specs, subtests):
+        def check(model, weights, args, capture=False, spec=compile_spec, joint=False):
+            args[0].reshape(-1, args[0].shape[-1])[0].zero_()
+            args = tuple(arg.detach().requires_grad_(joint) for arg in args)
+            program = torch.export.export(model, args)
+            if joint:
+                with ExitStack() as stack:
+                    gm = aot_export_joint_with_descriptors(
+                        stack, model, args
+                    ).graph_module
+                joint_inputs = []
+                for node in gm.graph.find_nodes(op="placeholder"):
+                    descriptor = node.meta["desc"]
+                    if isinstance(descriptor, ParamAOTInput):
+                        value = model.get_parameter(descriptor.target)
+                    elif isinstance(descriptor, PlainAOTInput):
+                        value = args[descriptor.idx]
+                    else:
+                        assert isinstance(descriptor, TangentAOTInput)
+                        value = torch.randn(node.meta["val"].shape)
+                    joint_inputs.append(value)
+                expected = torch.fx.Interpreter(gm).run(*joint_inputs)
+            else:
+                if not capture:
+                    program = to_edge(program).exported_program()
+                gm = program.graph_module
+                expected = model(*args)
+            graph_pass = _passes.RecomposeRmsNorm(
+                edge_program=program, quantization_capture=capture, compiler_specs=spec
+            )
+            graph_pass(gm)
+            target = (
+                torch.ops.aten.rms_norm.default
+                if capture
+                else exir_ops.edge.aten.rms_norm.default
+            )
+            assert [
+                node.args[2] is not None
+                for node in gm.graph.nodes
+                if node.target == target
+            ] == weights
+            gm.graph.lint()
+            actual = (
+                torch.fx.Interpreter(gm).run(*joint_inputs)
+                if joint
+                else program.module()(*args)
+            )
+            torch.testing.assert_close(actual, expected)
+            before = str(gm.graph)
+            graph_pass(gm)
+            assert str(gm.graph) == before
+
+        inputs = (torch.randn(2, 4, 8),)
+        for first, second, capture in product((False, True), repeat=3):
+            joint = first and not second and not capture
+            with subtests.test(
+                first=first, second=second, capture=capture, joint=joint
+            ):
+                check(
+                    RecomposeRmsNorm._OptionalWeightNorms(first, second, capture),
+                    [first, second],
+                    inputs,
+                    capture=capture,
+                    joint=joint,
+                )
+
+        unweighted = RecomposeRmsNorm._RmsNorm(8)
+        unweighted.weight = None
+        broadcast = RecomposeRmsNorm._RmsNorm(8, eps=torch.tensor([[1e-6]]))
+        broadcast.weight = None
+        for capture in (False, True):
+            with subtests.test(msg="broadcast_epsilon", capture=capture):
+                check(broadcast, [], (torch.randn(8),), capture=capture)
+        for name, specs in (
+            (
+                "htp_quantized",
+                compile_specs(QnnExecuTorchBackendType.kHtpBackend, use_fp16=False),
+            ),
+            ("missing_specs", None),
+            (
+                "gpu",
+                compile_specs(QnnExecuTorchBackendType.kGpuBackend),
+            ),
+        ):
+            with subtests.test(msg="htp_fp16_gate", case=name):
+                check(unweighted, [], inputs, spec=specs)
+        for dtype in (torch.float16, torch.bfloat16, torch.float64):
+            with subtests.test(msg="float32_gate", dtype=dtype):
+                check(unweighted, [], (torch.randn(2, 8, dtype=dtype),))
+
     class _BufferRmsNorm(torch.nn.Module):
         def __init__(
             self,
@@ -5456,7 +5576,7 @@ class RecomposeRmsNorm:
                 x.pow(2).mean(self.reduction_dim, keepdim=self.keepdim)
                 + (torch.tensor([self.eps]) if self.tensor_eps else self.eps)
             )
-            return norm * self.weight
+            return norm if self.weight is None else norm * self.weight
 
     class _Gemma4RmsNorm(_RmsNorm):
         def __init__(
@@ -5615,11 +5735,17 @@ class RecomposeRmsNorm:
     def test(
         quantizer,
         compile_spec,
+        compile_specs,
         backend_type: QnnExecuTorchBackendType,
         assertions: Assertions,
         pass_pipeline: PassPipeline,
         subtests,
     ):
+        if backend_type == QnnExecuTorchBackendType.kHtpBackend and quantizer is None:
+            RecomposeRmsNorm._test_optional_weights(
+                compile_spec, compile_specs, subtests
+            )
+
         for name, options, expected_count in (
             ("saved_buffers", {}, 1),
             ("activation_mutation", {"mutate": "activation"}, 1),

@@ -25,7 +25,11 @@ from executorch.exir.dialects.edge._ops import EdgeOpOverload
 from executorch.exir.pass_base import ExportPass, PassResult
 from executorch.exir.passes import dead_code_elimination_pass
 from executorch.exir.passes.constant_prop_pass import _nodes_written_in_place
-from torch._functorch._aot_autograd.descriptors import BufferAOTInput, ParamAOTInput
+from torch._functorch._aot_autograd.descriptors import (
+    BufferAOTInput,
+    ParamAOTInput,
+    PlainAOTInput,
+)
 from torch._subclasses.fake_tensor import FakeTensor
 
 logger = logging.getLogger(__name__)
@@ -366,6 +370,10 @@ class RecomposeRmsNorm(ExportPass):
             if matched_patterns is None:
                 continue
             for candidate in matched_patterns:
+                if len(candidate) == 5:
+                    # Pad an unweighted match to the validator's seven-node layout:
+                    # the normalized output fills the weight-mul slot, with no cast.
+                    candidate = [candidate[0], None, *candidate]
                 eps = self._validate_rms_norm(candidate)
                 if eps is not None:
                     return candidate, eps
@@ -497,7 +505,11 @@ class RecomposeRmsNorm(ExportPass):
             node
             for node in graph.nodes
             if node.op == "placeholder"
-            and (runtime_inputs is None or node.name in runtime_inputs)
+            and (
+                runtime_inputs is None
+                or node.name in runtime_inputs
+                or isinstance(node.meta.get("desc"), PlainAOTInput)
+            )
         }
         self.reads_runtime_input = set()
         for node in graph.nodes:
@@ -589,18 +601,27 @@ class RecomposeRmsNorm(ExportPass):
             [_is_mul, "*", _is_mul, _is_pow, _is_add, _is_mean, _is_pow],
         ]
 
-        for node in graph.nodes:
+        candidates = (
+            (node, match_patterns)
+            for match_patterns in (patterns, [pattern[2:] for pattern in patterns])
+            for node in graph.nodes
+        )
+        for node, match_patterns in candidates:
             if not _is_mul(node):
                 continue
 
-            match = self._find_rms_norm_pattern(node, patterns)
+            match = self._find_rms_norm_pattern(node, match_patterns)
             if match is None:
                 continue
             rms_norm_pattern, eps = match
 
             last_mul_node = rms_norm_pattern[0]
-            gamma_node = self._get_rms_norm_weight(
-                last_mul_node, rms_norm_pattern[2], rms_norm_pattern[6].args[0]
+            gamma_node = (
+                None
+                if last_mul_node is rms_norm_pattern[2]
+                else self._get_rms_norm_weight(
+                    last_mul_node, rms_norm_pattern[2], rms_norm_pattern[6].args[0]
+                )
             )
             input_node = (
                 self._get_norm_input(rms_norm_pattern, gamma_node)
@@ -608,7 +629,12 @@ class RecomposeRmsNorm(ExportPass):
                 else None
             )
             dtype = _tensor_dtype(rms_norm_pattern[2])
-            if input_node is None and self.htp_fp16 and dtype == torch.float32:
+            if (
+                input_node is None
+                and self.htp_fp16
+                and dtype == torch.float32
+                and not rms_norm_pattern[2].meta.get("qnn_recomposed_rms_norm")
+            ):
                 # Preserve float32 accumulation when the weight or output cast
                 # prevents rebuilding the entire norm for HTP float16.
                 output_node, gamma_node = rms_norm_pattern[2], None
@@ -622,6 +648,10 @@ class RecomposeRmsNorm(ExportPass):
                 isinstance(dim, int) for dim in input_shape
             ):
                 continue
+
+            if gamma_node is not None:
+                # Shared normalization values remain covered on subsequent runs.
+                rms_norm_pattern[2].meta["qnn_recomposed_rms_norm"] = True
 
             with graph.inserting_before(output_node):
                 rms_node = graph.create_node(
