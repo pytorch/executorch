@@ -47,6 +47,7 @@ TEST_F(RegisterPrimOpsTest, OpRegistered) {
   EXPECT_TRUE(hasOpsFn("executorch_prim::sym_int.Scalar"));
   EXPECT_TRUE(hasOpsFn("executorch_prim::sym_ite.Scalar"));
   EXPECT_TRUE(hasOpsFn("executorch_prim::floor.Scalar"));
+  EXPECT_TRUE(hasOpsFn("executorch_prim::pow.Scalar"));
 }
 
 TEST_F(RegisterPrimOpsTest, SymSizeReturnsCorrectValue) {
@@ -903,6 +904,171 @@ TEST_F(RegisterPrimOpsTest, TestFloorInvalidInputs) {
   EXPECT_EQ(context_.failure_state(), Error::InvalidType);
 }
 
+TEST_F(RegisterPrimOpsTest, TestPow) {
+  struct IntPowCase {
+    int64_t base;
+    int64_t exp;
+    int64_t expected;
+  };
+  const IntPowCase int_cases[] = {
+      {0, 0, 1},
+      {0, 5, 0},
+      {1, 0, 1},
+      {1, std::numeric_limits<int64_t>::max(), 1},
+      {-1, 0, 1},
+      {-1, std::numeric_limits<int64_t>::max(), -1},
+      {-1, std::numeric_limits<int64_t>::max() - 1, 1},
+      {2, 0, 1},
+      {2, 10, 1024},
+      {2, 62, int64_t(1) << 62},
+      {-2, 62, int64_t(1) << 62},
+      {-2, 63, std::numeric_limits<int64_t>::min()},
+      {3, 34, int64_t(16677181699666569LL)},
+      {std::numeric_limits<int64_t>::min(), 0, 1},
+      {std::numeric_limits<int64_t>::min(), 1, std::numeric_limits<int64_t>::min()},
+  };
+  for (const auto& c : int_cases) {
+    EValue values[3] = {EValue(c.base), EValue(c.exp), EValue(int64_t(-999))};
+    EValue* stack[3] = {&values[0], &values[1], &values[2]};
+    getOpsFn("executorch_prim::pow.Scalar")(context_, Span<EValue*>(stack));
+    EXPECT_EQ(context_.failure_state(), Error::Ok)
+        << "base=" << c.base << " exp=" << c.exp;
+    EXPECT_TRUE(stack[2]->isInt()) << "base=" << c.base << " exp=" << c.exp;
+    EXPECT_EQ(stack[2]->toInt(), c.expected)
+        << "base=" << c.base << " exp=" << c.exp;
+  }
+
+  // Bool on either side of integer pow.
+  {
+    EValue values[3] = {EValue(int64_t(5)), EValue(true), EValue()};
+    EValue* stack[3] = {&values[0], &values[1], &values[2]};
+    getOpsFn("executorch_prim::pow.Scalar")(context_, Span<EValue*>(stack));
+    EXPECT_EQ(context_.failure_state(), Error::Ok);
+    EXPECT_TRUE(stack[2]->isInt());
+    EXPECT_EQ(stack[2]->toInt(), 5);
+  }
+  {
+    EValue values[3] = {EValue(true), EValue(int64_t(4)), EValue()};
+    EValue* stack[3] = {&values[0], &values[1], &values[2]};
+    getOpsFn("executorch_prim::pow.Scalar")(context_, Span<EValue*>(stack));
+    EXPECT_EQ(context_.failure_state(), Error::Ok);
+    EXPECT_TRUE(stack[2]->isInt());
+    EXPECT_EQ(stack[2]->toInt(), 1);
+  }
+  {
+    EValue values[3] = {EValue(false), EValue(false), EValue()};
+    EValue* stack[3] = {&values[0], &values[1], &values[2]};
+    getOpsFn("executorch_prim::pow.Scalar")(context_, Span<EValue*>(stack));
+    EXPECT_EQ(context_.failure_state(), Error::Ok);
+    EXPECT_TRUE(stack[2]->isInt());
+    EXPECT_EQ(stack[2]->toInt(), 1);
+  }
+
+  // Negative integer exponent and double operands return Double.
+  {
+    EValue values[3] = {EValue(int64_t(2)), EValue(int64_t(-2)), EValue()};
+    EValue* stack[3] = {&values[0], &values[1], &values[2]};
+    getOpsFn("executorch_prim::pow.Scalar")(context_, Span<EValue*>(stack));
+    EXPECT_EQ(context_.failure_state(), Error::Ok);
+    EXPECT_TRUE(stack[2]->isDouble());
+    EXPECT_DOUBLE_EQ(stack[2]->toDouble(), 0.25);
+  }
+  {
+    EValue values[3] = {EValue(9.0), EValue(0.5), EValue()};
+    EValue* stack[3] = {&values[0], &values[1], &values[2]};
+    getOpsFn("executorch_prim::pow.Scalar")(context_, Span<EValue*>(stack));
+    EXPECT_EQ(context_.failure_state(), Error::Ok);
+    EXPECT_TRUE(stack[2]->isDouble());
+    EXPECT_DOUBLE_EQ(stack[2]->toDouble(), 3.0);
+  }
+  {
+    EValue values[3] = {EValue(int64_t(4)), EValue(0.5), EValue()};
+    EValue* stack[3] = {&values[0], &values[1], &values[2]};
+    getOpsFn("executorch_prim::pow.Scalar")(context_, Span<EValue*>(stack));
+    EXPECT_EQ(context_.failure_state(), Error::Ok);
+    EXPECT_TRUE(stack[2]->isDouble());
+    EXPECT_DOUBLE_EQ(stack[2]->toDouble(), 2.0);
+  }
+  {
+    EValue values[3] = {EValue(2.5), EValue(int64_t(2)), EValue()};
+    EValue* stack[3] = {&values[0], &values[1], &values[2]};
+    getOpsFn("executorch_prim::pow.Scalar")(context_, Span<EValue*>(stack));
+    EXPECT_EQ(context_.failure_state(), Error::Ok);
+    EXPECT_TRUE(stack[2]->isDouble());
+    EXPECT_DOUBLE_EQ(stack[2]->toDouble(), 6.25);
+  }
+  {
+    EValue values[3] = {EValue(2.5), EValue(true), EValue()};
+    EValue* stack[3] = {&values[0], &values[1], &values[2]};
+    getOpsFn("executorch_prim::pow.Scalar")(context_, Span<EValue*>(stack));
+    EXPECT_EQ(context_.failure_state(), Error::Ok);
+    EXPECT_TRUE(stack[2]->isDouble());
+    EXPECT_DOUBLE_EQ(stack[2]->toDouble(), 2.5);
+  }
+}
+
+TEST_F(RegisterPrimOpsTest, TestPowInvalidInputs) {
+  // Integer overflows.
+  const std::pair<int64_t, int64_t> overflow_cases[] = {
+      {2, 63},
+      {2, 64},
+      {3, 40},
+      {std::numeric_limits<int64_t>::max(), 2},
+      {std::numeric_limits<int64_t>::min(), 2},
+      {-1000000000LL, 3},
+  };
+  for (const auto& [base, exp] : overflow_cases) {
+    context_ = KernelRuntimeContext();
+    EValue values[3] = {EValue(base), EValue(exp), EValue(int64_t(0))};
+    EValue* stack[3] = {&values[0], &values[1], &values[2]};
+    ET_EXPECT_KERNEL_FAILURE(
+        context_,
+        getOpsFn("executorch_prim::pow.Scalar")(
+            context_, Span<EValue*>(stack)));
+    EXPECT_EQ(context_.failure_state(), Error::InvalidArgument)
+        << "base=" << base << " exp=" << exp;
+  }
+
+  // Zero raised to negative power in both int and float paths.
+  const std::pair<EValue, EValue> zero_neg_cases[] = {
+      {EValue(int64_t(0)), EValue(int64_t(-1))},
+      {EValue(false), EValue(int64_t(-2))},
+      {EValue(0.0), EValue(-1.0)},
+      {EValue(-0.0), EValue(-0.5)},
+      {EValue(0.0), EValue(int64_t(-1))},
+      {EValue(int64_t(0)), EValue(-1.0)},
+      {EValue(false), EValue(-1.0)},
+  };
+  for (const auto& [base_val, exp_val] : zero_neg_cases) {
+    context_ = KernelRuntimeContext();
+    EValue values[3] = {base_val, exp_val, EValue()};
+    EValue* stack[3] = {&values[0], &values[1], &values[2]};
+    ET_EXPECT_KERNEL_FAILURE(
+        context_,
+        getOpsFn("executorch_prim::pow.Scalar")(
+            context_, Span<EValue*>(stack)));
+    EXPECT_EQ(context_.failure_state(), Error::InvalidArgument);
+  }
+
+  // Unsupported operand tags return InvalidType without aborting.
+  const std::pair<EValue, EValue> bad_type_cases[] = {
+      {EValue(), EValue(int64_t(2))},
+      {EValue(int64_t(2)), EValue()},
+      {EValue(), EValue(2.0)},
+      {EValue(2.0), EValue()},
+  };
+  for (const auto& [base_val, exp_val] : bad_type_cases) {
+    context_ = KernelRuntimeContext();
+    EValue values[3] = {base_val, exp_val, EValue()};
+    EValue* stack[3] = {&values[0], &values[1], &values[2]};
+    ET_EXPECT_KERNEL_FAILURE(
+        context_,
+        getOpsFn("executorch_prim::pow.Scalar")(
+            context_, Span<EValue*>(stack)));
+    EXPECT_EQ(context_.failure_state(), Error::InvalidType);
+  }
+}
+
 TEST_F(RegisterPrimOpsTest, TestRound) {
   // Note that Python uses round-to-even for halfway values.
   std::array<double, 10> inputs = {
@@ -1070,6 +1236,12 @@ TEST_F(RegisterPrimOpsTest, TestInvalidProgramErrorOnShortStack) {
     ET_EXPECT_KERNEL_FAILURE(
         context_,
         getOpsFn("executorch_prim::truediv.Scalar")(
+            context_, Span<EValue*>(stack)));
+    EXPECT_EQ(context_.failure_state(), Error::InvalidProgram);
+
+    ET_EXPECT_KERNEL_FAILURE(
+        context_,
+        getOpsFn("executorch_prim::pow.Scalar")(
             context_, Span<EValue*>(stack)));
     EXPECT_EQ(context_.failure_state(), Error::InvalidProgram);
 

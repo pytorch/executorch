@@ -138,6 +138,62 @@ void python_mod(
   out = EValue((rem != 0 && (rem < 0) != (b < 0)) ? rem + b : rem);
 }
 
+#if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
+    defined(INCLUDE_EXECUTORCH_PRIM_POW_SCALAR)
+bool mul_overflows_i64(int64_t x, int64_t y, int64_t* out) {
+  if (x == 0 || y == 0) {
+    *out = 0;
+    return false;
+  }
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+  if (x > 0) {
+    if (y > 0) {
+      if (x > kMax / y) {
+        return true;
+      }
+    } else {
+      if (y < kMin / x) {
+        return true;
+      }
+    }
+  } else {
+    if (y > 0) {
+      if (x < kMin / y) {
+        return true;
+      }
+    } else {
+      if (x < kMax / y) {
+        return true;
+      }
+    }
+  }
+  *out = x * y;
+  return false;
+}
+
+bool pow_int64(int64_t base, int64_t exp, int64_t* out) {
+  int64_t result = 1;
+  int64_t cur = base;
+  uint64_t e = static_cast<uint64_t>(exp);
+  while (e > 0) {
+    if (e & 1) {
+      if (mul_overflows_i64(result, cur, &result)) {
+        return false;
+      }
+    }
+    e >>= 1;
+    if (e > 0) {
+      if (mul_overflows_i64(cur, cur, &cur)) {
+        return false;
+      }
+    }
+  }
+  *out = result;
+  return true;
+}
+#endif
+
 static Kernel prim_ops[] = {
 #if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
     defined(INCLUDE_ATEN_SYM_SIZE_INT)
@@ -310,6 +366,75 @@ static Kernel prim_ops[] = {
         "executorch_prim::mul.Scalar",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
           ALGEBRA_ET_PRIM_OP(*, stack, context);
+        }),
+#endif
+
+#if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
+    defined(INCLUDE_EXECUTORCH_PRIM_POW_SCALAR)
+    // executorch_prim::pow.Scalar(Scalar, Scalar) -> Scalar
+    Kernel(
+        "executorch_prim::pow.Scalar",
+        [](KernelRuntimeContext& context, Span<EValue*> stack) {
+          __ET_PRIM_OP_NUM_ARGS_CHECK_IMPL(stack, context);
+          EValue& a = *stack[0];
+          EValue& b = *stack[1];
+          EValue& out = *stack[2];
+
+          auto is_int_or_bool = [](const EValue& v) {
+            return v.isInt() || v.isBool();
+          };
+          auto to_int64 = [](const EValue& v) -> int64_t {
+            return v.isBool() ? static_cast<int64_t>(v.toBool()) : v.toInt();
+          };
+
+          if (is_int_or_bool(a) && is_int_or_bool(b)) {
+            int64_t base = to_int64(a);
+            int64_t exp = to_int64(b);
+            if (exp >= 0) {
+              int64_t result = 0;
+              ET_KERNEL_CHECK_MSG(
+                  context,
+                  pow_int64(base, exp, &result),
+                  InvalidArgument,
+                  /* void */,
+                  "pow.Scalar result exceeds int64_t range");
+              out = EValue(result);
+            } else {
+              ET_KERNEL_CHECK_MSG(
+                  context,
+                  base != 0,
+                  InvalidArgument,
+                  /* void */,
+                  "Zero cannot be raised to a negative power");
+              out = EValue(
+                  std::pow(static_cast<double>(base), static_cast<double>(exp)));
+            }
+          } else if (
+              (is_int_or_bool(a) || a.isDouble()) &&
+              (is_int_or_bool(b) || b.isDouble())) {
+            double base = is_int_or_bool(a)
+                ? static_cast<double>(to_int64(a))
+                : a.toDouble();
+            double exp = is_int_or_bool(b)
+                ? static_cast<double>(to_int64(b))
+                : b.toDouble();
+            ET_KERNEL_CHECK_MSG(
+                context,
+                !(base == 0.0 && exp < 0.0),
+                InvalidArgument,
+                /* void */,
+                "Zero cannot be raised to a negative power");
+            out = EValue(std::pow(base, exp));
+          } else {
+            ET_KERNEL_CHECK_MSG(
+                context,
+                false,
+                InvalidType,
+                /* void */,
+                "%zu, %zu",
+                (size_t)a.tag,
+                (size_t)b.tag);
+          }
         }),
 #endif
 

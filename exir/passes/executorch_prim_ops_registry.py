@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from torch._inductor.fx_passes.dedupe_symint_uses import _SymHashingDict
 import builtins
 import math
 import operator
@@ -52,6 +53,10 @@ def floordiv(a: _SymScalar, b: _SymScalar) -> _SymScalar:
 def truediv(a: _SymScalar, b: _SymScalar) -> _SymScalar:
     return a / b  # pyre-ignore
 
+@bind_pattern_to_op(executorch_prims_lib, "pow.Scalar(Scalar a, Scalar b) -> Scalar")
+def pow_op(a: _SymScalar, b: _SymScalar) -> _SymHashingDict:
+    """Raises symbolic scalar a to the power of b"""
+    return a ** b # pyre-ignore
 
 @bind_pattern_to_op(executorch_prims_lib, "sym_float.Scalar(Scalar a) -> Scalar")
 def sym_float(a: _SymScalar) -> _SymScalar:
@@ -151,8 +156,9 @@ _PYTHON_SYM_OPS_TO_EXECUTORCH_SYM_OPS: Dict[Any, OpOverload] = {
     math.ceil: ops.backend.executorch_prim.ceil.Scalar,
     math.floor: ops.backend.executorch_prim.floor.Scalar,
     math.trunc: ops.backend.executorch_prim.trunc.Scalar,
+    operator.pow: ops.backend.executorch_prim.pow.Scalar,
     operator.sub: ops.backend.executorch_prim.sub.Scalar,
-    operator.mul: ops.backend.executorch_prim.mul.Scalar,
+    operator.mul: ops.backend.executorch_prim.mul.Scalar,   
     operator.add: ops.backend.executorch_prim.add.Scalar,
     operator.floordiv: ops.backend.executorch_prim.floordiv.Scalar,
     operator.truediv: ops.backend.executorch_prim.truediv.Scalar,
