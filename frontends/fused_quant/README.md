@@ -352,11 +352,11 @@ rest of the package:
   `fused_quant` op. Takes a `QuantizationConfig` plus the schema names of its quantized
   activations, weights, and passthrough operands (such as `bias`), and an optional
   `node_filter`. Most quantizers are instances of this rather than subclasses; subclass
-  it only when an op needs custom annotation or fusion. Its `activation_names_for`
-  and `fused_op_for` hooks vary those per node.
-- `BinaryQuantizer` — `add`, `sub` and `mul`, whose second operand is a tensor or a
-  Python scalar. `x + 1e-5` traces to `aten.add.Tensor` with a scalar `other`, so a node
-  with a scalar quantizes only `input` and fuses into the `.Scalar` fused op.
+  it only when an op needs custom annotation or fusion.
+- `ScalarBinaryQuantizer` — `add`, `sub`, `mul` and `div` with a Python scalar second
+  operand. `x + 1e-5` traces to `aten.add.Tensor` with a scalar `other`;
+  `transform_for_annotation` rewrites it to `aten.add.Scalar` before annotation so it is
+  annotated and fused as a plain single-activation op into the `.Scalar` fused op.
 - `ConvolutionQuantizer` / `TransposedConvolutionQuantizer` /
   `GroupedTransposedConvolutionQuantizer` — splits `aten.convolution` into regular
   convolutions, ungrouped transposed convolutions (per-channel weight scales on axis 1),
