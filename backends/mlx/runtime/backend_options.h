@@ -31,9 +31,27 @@ inline constexpr char kMLXBackendId[] = "MLXBackend";
 // the aggregate of their executes and any handle's flush frees the shared pool
 // for all. This bounds resident-*average*: between flushes the cache can still
 // grow to MLX's default ceiling, and each flush is followed by a cold-cache
-// realloc. A future set_cache_limit-style key could complement this by bounding
-// peak footprint continuously.
+// realloc. kCacheLimitBytesKey bounds the cache continuously instead.
 inline constexpr char kClearCacheIntervalKey[] = "clear_cache_interval";
+
+// Runtime-spec key. Value N means: call mlx::core::set_cache_limit(N) when the
+// delegate is initialized, capping MLX's cached buffer pool at N bytes. 0 keeps
+// no freed buffer cached; unset leaves MLX's limit alone and is the default.
+//
+// WHY: MLX keeps freed buffers in a cache keyed by size and only starts
+// reclaiming them near its memory limit, which defaults to a multiple of the
+// device's recommended working set. Buffer sizes follow input shapes, so a
+// model with a dynamic input (an LLM prefilled with prompts of different
+// lengths) leaves a new set of cached buffers behind for every new shape and
+// reuses almost none of them. Qwen3 1.7B holds 3 GB of cache after eight
+// distinct prefill lengths while its active memory does not move.
+//
+// NOTE on granularity: the cache is a process-global singleton, so the limit
+// applies to every MLX handle in the process even though the key is read per
+// delegate handle, and the most recently initialized handle that carries the
+// key wins. A limit too small for the model's steady-state buffers costs
+// reallocations on every execute(); tune it against measurements.
+inline constexpr char kCacheLimitBytesKey[] = "cache_limit_bytes";
 
 // Per-model runtime-spec key (bool). When true, the handle does not allocate
 // its own default mutable buffers at init() — per-session buffers are managed

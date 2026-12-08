@@ -170,6 +170,26 @@ if(EXECUTORCH_MLX_ENABLE_SANITIZERS)
   )
 endif()
 
+# Buffer cache limit (kCacheLimitBytesKey). Drives MLXBackend::init without a
+# delegate payload; no model/tokenizer needed.
+et_cxx_test(
+  mlx_cache_limit_test
+  SOURCES
+  ${CMAKE_CURRENT_LIST_DIR}/mlx_cache_limit_test.cpp
+  EXTRA_LIBS
+  mlxdelegate
+  mlx
+)
+if(EXECUTORCH_MLX_ENABLE_SANITIZERS)
+  target_compile_options(
+    mlx_cache_limit_test PRIVATE -fsanitize=address,undefined
+                                 -fno-omit-frame-pointer
+  )
+  target_link_options(
+    mlx_cache_limit_test PRIVATE ${_mlx_sanitizer_link_options}
+  )
+endif()
+
 # Temp-slot release. Drives the interpreter over hand-built programs; no
 # model/tokenizer needed.
 et_cxx_test(
