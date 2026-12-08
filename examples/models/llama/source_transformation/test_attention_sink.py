@@ -379,6 +379,15 @@ class KVCacheWithAttentionSinkTest(unittest.TestCase):
                 f"Unfilled slot {i} should be masked",
             )
 
+    def test_update_and_mask_run_on_the_cache_device(self):
+        """The meta device stands in for CUDA, so this needs no GPU."""
+        self.kv_cache.to("meta")
+        k, v = (t.to("meta") for t in self._rand_kv(5))
+        k_out, _ = self.kv_cache.update(torch.tensor([0], dtype=torch.long), k, v)
+        mask = self.kv_cache.create_causal_mask_for_ring_buffer(start_pos=0, seq_len=5)
+        self.assertEqual(k_out.device.type, "meta")
+        self.assertEqual(mask.device.type, "meta")
+
     @parameterized.expand(
         [
             [0],  # No sink, pure sliding window
