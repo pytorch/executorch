@@ -131,6 +131,8 @@ fbcode_target(
     ),
     deps = [
         "//caffe2:torch",
+        "//executorch/backends/cuda:cuda_partitioner",
+        "//executorch/backends/cuda:cuda_passes",
         "//executorch/backends/cuda:q4_zpf16_a8_linear",
         "//executorch/backends/cuda:triton_kernels",
         "//executorch/examples/models/muse-glimmer:cuda_export",
@@ -140,7 +142,10 @@ fbcode_target(
         "//executorch/examples/models/muse-glimmer/source_transformations:cuda",
         "//executorch/examples/models/muse-glimmer/source_transformations:torchao_8da4w",
         "//executorch/exir:lib",
+        "//executorch/exir/dialects:lib",
         "//executorch/extension/llm/cache:cache",
+        "//executorch/extension/llm/export:model_metadata",
+        "//executorch/runtime:runtime",
     ],
 )
 

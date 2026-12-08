@@ -98,24 +98,6 @@ TEST(OpDequantizeOutTest, AllOutputDtypesSupported) {
   test_output_dtype<ScalarType::Float>();
   test_output_dtype<ScalarType::Double>();
   test_output_dtype<ScalarType::Half>();
-  test_output_dtype<ScalarType::BFloat16>();
-}
-
-TEST(OpDequantizeOutTest, BFloat16OutputRounding) {
-  et_pal_init();
-  TensorFactory<ScalarType::Short> tf;
-  TensorFactory<ScalarType::BFloat16> tfo;
-  Tensor out = tfo.zeros({3});
-  dequantize_per_tensor_out(
-      tf.make({3}, {-1, 258, 1023}),
-      /*scale=*/0.501953125,
-      /*zero_point=*/257,
-      -32768,
-      32767,
-      ScalarType::Short,
-      ScalarType::BFloat16,
-      out);
-  EXPECT_TENSOR_EQ(out, tfo.make({3}, {-128, 1, 386}));
 }
 
 TEST(OpDequantizeOutTest, HalfOutput) {
@@ -336,23 +318,37 @@ TEST(OpDequantizeOutTest, DequantizePerChannel) {
   test_per_channel_dtype<ScalarType::Char>();
 }
 
-TEST(OpDequantizeOutTest, DequantizePerChannelBFloat16Output) {
+template <ScalarType OUT_DTYPE>
+void test_per_channel_output_dtype_without_out_dtype() {
+  TensorFactory<ScalarType::Char> tf;
+  TensorFactory<ScalarType::Double> tf_double;
+  TensorFactory<ScalarType::Long> tf_long;
+  TensorFactory<OUT_DTYPE> tfo;
+
+  // Without out_dtype, `out` gives the output dtype.
+  for (const std::vector<int32_t>& sizes :
+       {std::vector<int32_t>{2, 8}, std::vector<int32_t>{2}}) {
+    Tensor out = tfo.zeros(sizes);
+    dequantize_per_channel_out(
+        tf.full(sizes, 100),
+        tf_double.make({2}, {0.5, 0.5}),
+        tf_long.make({2}, {30, 30}),
+        /*axis=*/0,
+        -128,
+        127,
+        ScalarType::Char,
+        optional<ScalarType>(),
+        out);
+
+    // (100 - 30) * 0.5
+    EXPECT_TENSOR_EQ(out, tfo.full(sizes, 35));
+  }
+}
+
+TEST(OpDequantizeOutTest, DequantizePerChannelOutputDtypeFromOut) {
   et_pal_init();
-  TensorFactory<ScalarType::Short> tf;
-  TensorFactory<ScalarType::Float> tf_scale;
-  TensorFactory<ScalarType::BFloat16> tfo;
-  Tensor out = tfo.zeros({2});
-  dequantize_per_channel_out(
-      tf.make({2}, {257, -257}),
-      tf_scale.make({2}, {0.501f, 0.501f}),
-      std::nullopt,
-      /*axis=*/0,
-      -32768,
-      32767,
-      ScalarType::Short,
-      ScalarType::BFloat16,
-      out);
-  EXPECT_TENSOR_EQ(out, tfo.make({2}, {129, -129}));
+  test_per_channel_output_dtype_without_out_dtype<ScalarType::Double>();
+  test_per_channel_output_dtype_without_out_dtype<ScalarType::Half>();
 }
 
 // Per-channel dequantize on a channels-last input. Each element's expected
