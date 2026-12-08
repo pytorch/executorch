@@ -4,7 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Tests for pinned Helion targets (backends/mlx/helion), without Helion.
+"""Tests for pinned Helion targets and the reference attention
+(backends/mlx/helion), without Helion.
 
     python -m pytest backends/mlx/helion/test/test_helion.py
 """
@@ -12,6 +13,7 @@
 import unittest
 
 import torch
+import torch.nn.functional as F
 from executorch.backends.mlx.helion import (
     helion_target,
     HelionOp,
@@ -22,6 +24,7 @@ from executorch.backends.mlx.helion import (
     TensorSpec,
     Variant,
 )
+from executorch.backends.mlx.helion.interfaces import cache_attention
 from executorch.backends.mlx.helion.registry import Arg, IntRange, Output
 
 D = 64
@@ -128,6 +131,46 @@ class TestRegistry(unittest.TestCase):
             "test-list-shapes", DOUBLE, [Variant(call, v.launches, v.results)]
         ).variants_for(DOUBLE)
         self.assertEqual(variant.call, triple_variant(4).call)
+
+
+class TestReference(unittest.TestCase):
+    def test_cache_attention_is_attention_over_logical_keys(self) -> None:
+        """Over a staged buffer (position p in slot p, or p % slots for a
+        ring), cache_attention is SDPA over the keys each query sees."""
+        gen = torch.Generator().manual_seed(0)
+        heads, groups, dim, scale = 4, 2, 8, 0.3
+        for window, slots, start, t in [
+            (0, 16, 0, 1),
+            (0, 16, 5, 3),
+            (4, 6, 0, 1),
+            (4, 6, 3, 3),
+            (4, 6, 9, 2),
+        ]:
+            with self.subTest(window=window, slots=slots, start=start, t=t):
+                end = start + t
+                keys = torch.randn(1, groups, end, dim, generator=gen)
+                values = torch.randn(1, groups, end, dim, generator=gen)
+                q = torch.randn(1, heads, t, dim, generator=gen)
+                k = torch.zeros(1, groups, slots, dim)
+                v = torch.zeros(1, groups, slots, dim)
+                for p in range(end):
+                    k[:, :, p % slots if window else p] = keys[:, :, p]
+                    v[:, :, p % slots if window else p] = values[:, :, p]
+                qpos = torch.arange(start, end)[:, None]
+                kpos = torch.arange(end)[None, :]
+                mask = kpos <= qpos
+                if window:
+                    mask &= kpos > qpos - window
+                expected = F.scaled_dot_product_attention(
+                    q,
+                    keys.repeat_interleave(heads // groups, 1),
+                    values.repeat_interleave(heads // groups, 1),
+                    attn_mask=mask,
+                    scale=scale,
+                )
+                torch.testing.assert_close(
+                    cache_attention(q, k, v, start, window, scale), expected
+                )
 
 
 if __name__ == "__main__":

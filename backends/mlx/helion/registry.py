@@ -7,7 +7,7 @@
 """Pinned Helion selections for the MLX backend, per chip.
 
 A ``HelionTarget`` lists, for one chip, the Helion variants chosen offline
-(by the pin tool) for the backend's interface ops. A variant states the
+(by the pin tool) for the backend's interface ops (``interfaces.py``). A variant states the
 op's call it serves (``Variant.call``: each tensor's exact shape and dtype,
 each scalar's value, an int's possibly as an ``IntRange``) and the launches,
 in order, that compute it: each a Helion kernel at a config on exact
