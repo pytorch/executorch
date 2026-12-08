@@ -17,9 +17,9 @@ from executorch.backends.transforms.fused_quant.graph_utils import (
 )
 from executorch.backends.transforms.permute_pass_utils import get_arg
 from executorch.frontends.fused_quant.quantizer.quantizer import (
-    ConvolutionQuantizer,
     FusedQuantQuantizer,
     get_core_aten_quantizers,
+    GroupedTransposedConvolutionQuantizer,
     OpQuantizer,
     QUANTIZED_KEY,
 )
@@ -357,15 +357,21 @@ class ConvolutionQuantizerTest(unittest.TestCase):
             ("unquantized", None),
             ("per_channel", per_channel.weight),
         ):
-            with self.subTest(name), self.assertRaisesRegex(
-                ValueError, "grouped_transposed_config"
-            ):
-                ConvolutionQuantizer(
-                    weighted_config=per_channel,
-                    grouped_transposed_config=dataclasses.replace(
-                        per_tensor, weight=weight
-                    ),
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "per tensor"):
+                GroupedTransposedConvolutionQuantizer.from_configs(
+                    dataclasses.replace(per_tensor, weight=weight),
+                    per_channel,
                 )
+
+    def test_grouped_transposed_uses_weighted_config_when_per_tensor(self) -> None:
+        per_tensor = _qconfig(weight_per_channel=False)
+        activation_only = dataclasses.replace(per_tensor, weight=None)
+
+        quantizer = GroupedTransposedConvolutionQuantizer.from_configs(
+            activation_only, per_tensor
+        )
+
+        self.assertIs(quantizer.config, per_tensor)
 
 
 def _fuse_claimed(program: ExportedProgram, quantizer: OpQuantizer) -> ExportedProgram:
@@ -548,3 +554,54 @@ class AffineQDQFusionTest(unittest.TestCase):
         )
         self.assertEqual(fused.args[0].meta["val"].dtype, torch.int8)
         torch.testing.assert_close(program.module()(inp), expected)
+
+
+class ConfigForTest(unittest.TestCase):
+    def test_config_for_varies_annotation_per_node(self) -> None:
+        class _TwoConvs(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.small = nn.Conv2d(4, 4, 1)
+                self.large = nn.Conv2d(4, 8, 1)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.large(self.small(x))
+
+        class _ChannelDependentConvQuantizer(OpQuantizer):
+            def __init__(
+                self,
+                small_config: QuantizationConfig,
+                large_config: QuantizationConfig,
+            ) -> None:
+                super().__init__(
+                    torch.ops.aten.convolution.default,
+                    torch.ops.fused_quant.convolution.default,
+                    small_config,
+                    activation_names=("input",),
+                    weight_names=("weight",),
+                    other_names=("bias",),
+                )
+                self.large_config = large_config
+
+            def config_for(self, node: fx.Node) -> QuantizationConfig:
+                if node.meta["val"].shape[1] > 4:
+                    return self.large_config
+                return self.config
+
+        torch.manual_seed(0)
+        inputs = (torch.randn(1, 4, 4, 4),)
+        quantizer = FusedQuantQuantizer(
+            [
+                _ChannelDependentConvQuantizer(
+                    _qconfig(weight_per_channel=False),
+                    _qconfig(weight_per_channel=True),
+                )
+            ]
+        )
+        graph_module = _quantize(_TwoConvs(), inputs, quantizer)
+
+        small, large = graph_module.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.convolution.default
+        )
+        self.assertTrue(is_per_tensor_quant_node(get_arg(small, "weight", fx.Node)))
+        self.assertTrue(is_per_channel_quant_node(get_arg(large, "weight", fx.Node)))
