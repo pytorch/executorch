@@ -7,8 +7,11 @@
 """Helion kernels the MLX backend can run in place of its own ops.
 
 Each kernel is a Helion kernel body; ``capture.py`` wraps it with
-``helion.kernel(fn, backend="metal", static_shapes=True)``, following the math
-of the MLX ops it replaces. The attention partials accumulate in float32 but,
+``helion.kernel(fn, backend="metal")``, following the math of the MLX ops it
+replaces. Each specializes every size and inner stride but the rows of the
+call (``T``, and the ``hpg * T`` query rows) and the cache's slots, so that,
+compiled with ``static_shapes=False``, one kernel serves every row and slot
+count of a range (a shape-generic capture, ``generate_cache_kernels.py``). The attention partials accumulate in float32 but,
 as flash attention kernels do, round the softmax weights to the values' dtype
 before weighting them, where MLX's decode SDPA keeps them in float32; their
 results agree with it to that rounding.
@@ -30,7 +33,15 @@ def attention_combine(
     [1, heads, T, D]), in its dtype: head g * hpg + j, partial row r = j * T + t."""
     chunks, g, r, d = o.size()
     _, hpg, b, _ = out.size()
+    hl.specialize(chunks)
+    hl.specialize(g)
     hl.specialize(d)
+    hl.specialize(hpg)
+    hl.specialize(o.stride(2))
+    hl.specialize(o.stride(3))
+    hl.specialize(lse.stride(2))
+    hl.specialize(out.stride(2))
+    hl.specialize(out.stride(3))
     o5 = o.view(chunks, g, hpg, b, d)
     lse4 = lse.view(chunks, g, hpg, b)
     for tile_g, tile_j, tile_t in hl.tile([g, hpg, b]):
@@ -70,7 +81,21 @@ def cache_flat_attention_partial(
     (capacity, or the suffix a rewind or overwrite leaves) are never read."""
     g, r, d = q.size()
     t = pos.size(0)
-    hl.specialize(d)
+    # Every size and inner stride but q's rows and the cache's slots.
+    hl.specialize(q.size(0))
+    hl.specialize(q.size(2))
+    hl.specialize(k.size(0))
+    hl.specialize(k.size(2))
+    hl.specialize(v.size(0))
+    hl.specialize(v.size(2))
+    hl.specialize(q.stride(1))
+    hl.specialize(q.stride(2))
+    hl.specialize(k.stride(1))
+    hl.specialize(k.stride(2))
+    hl.specialize(v.stride(1))
+    hl.specialize(v.stride(2))
+    hl.specialize(pos.stride(0))
+    hl.specialize(chunks)
     o = torch.empty([chunks, g, r, d], dtype=F32, device=q.device)
     lse = torch.empty([chunks, g, r], dtype=F32, device=q.device)
     qk_scale = scale * LOG2E
@@ -127,7 +152,22 @@ def cache_ring_attention_partial(
     g, r, d = q.size()
     n = k.size(1)
     t = pos.size(0)
-    hl.specialize(d)
+    # Every size and inner stride but q's rows and the cache's slots.
+    hl.specialize(q.size(0))
+    hl.specialize(q.size(2))
+    hl.specialize(k.size(0))
+    hl.specialize(k.size(2))
+    hl.specialize(v.size(0))
+    hl.specialize(v.size(2))
+    hl.specialize(q.stride(1))
+    hl.specialize(q.stride(2))
+    hl.specialize(k.stride(1))
+    hl.specialize(k.stride(2))
+    hl.specialize(v.stride(1))
+    hl.specialize(v.stride(2))
+    hl.specialize(pos.stride(0))
+    hl.specialize(chunks)
+    hl.specialize(window)
     o = torch.empty([chunks, g, r, d], dtype=F32, device=q.device)
     lse = torch.empty([chunks, g, r], dtype=F32, device=q.device)
     qk_scale = scale * LOG2E

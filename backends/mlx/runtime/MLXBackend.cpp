@@ -434,23 +434,24 @@ class MLXBackend final : public ::executorch::runtime::BackendInterface {
         // face. It is named by MLXCache itself rather than by cache.h, so
         // nullptr here means the key names another backend's cache.
         handle->state.cache = handle->cache_shared->as<MLXCache>();
-        // Built-in cache kernel chains (MLXCacheKernels.h) are an
-        // optimization: they run only on the chip they were pinned for, and
-        // every call no chain matches attends with the cache's own attention.
-        // A chain is not compiled until it first runs, so one that fails to
-        // compile fails that execution (MLXCacheStaging), and
-        // ET_MLX_DISABLE_HELION_CACHE_KERNELS=1 turns them all off without a
-        // rebuild. Chains bind by Metal device name, which does not tell a
-        // chip's GPU core-count bins apart: each bin runs the chains pinned
-        // for the name, correctly, though tuned on one of them.
-        const char* disable =
-            std::getenv("ET_MLX_DISABLE_HELION_CACHE_KERNELS");
-        if (disable != nullptr && std::strcmp(disable, "1") == 0) {
+        // Built-in cache kernel chains (MLXCacheKernels.h) are an opt-in
+        // optimization: built into the runtime, they run only with
+        // ET_MLX_ENABLE_HELION_CACHE_KERNELS=1, then only on the chip they
+        // were pinned for, and every call no chain matches attends with the
+        // cache's own attention. A chain is not compiled until it first runs,
+        // so one that fails to compile fails that execution
+        // (MLXCacheStaging). Chains bind by Metal device name, which does not
+        // tell a chip's GPU core-count bins apart: each bin runs the chains
+        // pinned for the name, correctly, though tuned on one of them.
+        const char* enable = std::getenv("ET_MLX_ENABLE_HELION_CACHE_KERNELS");
+        const bool enabled = enable != nullptr && std::strcmp(enable, "1") == 0;
+        if (!enabled && !cache_kernel_sets().empty()) {
           ET_LOG(
               Info,
-              "init: built-in cache kernels disabled by "
-              "ET_MLX_DISABLE_HELION_CACHE_KERNELS");
-        } else if (const auto& sets = cache_kernel_sets(); !sets.empty()) {
+              "init: built-in cache kernels are off; "
+              "ET_MLX_ENABLE_HELION_CACHE_KERNELS=1 turns them on");
+        } else if (const auto& sets = cache_kernel_sets();
+                   enabled && !sets.empty()) {
           std::string chip;
           const auto& info = ::mlx::core::device_info(::mlx::core::Device::gpu);
           if (auto it = info.find("device_name"); it != info.end()) {
