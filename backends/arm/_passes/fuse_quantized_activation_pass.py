@@ -13,6 +13,7 @@ from executorch.backends.arm._passes.fold_qdq_with_annotated_qparams_pass import
     FoldAndAnnotateQParamsPass,
 )
 from executorch.backends.arm._passes.quant_args import QuantArgs
+from executorch.backends.arm.common.source_handles import merge_source_handles
 from executorch.backends.arm.constants import QUANT_PER_TENSOR_OP
 from executorch.backends.transforms.remove_getitem_op import RemoveGetItemPass
 from executorch.exir.dialects._ops import ops as exir_ops
@@ -82,6 +83,8 @@ class FuseQuantizedActivationPass(ArmPass):
 
             quant_node = next(iter(node.users))
             FuseQuantizedActivationPass._set_quant_qmin_to_zp(quant_node)
+            # Output quantizer folding keeps the producer and erases the quantizer.
+            merge_source_handles(input_node, node)
             node.replace_all_uses_with(input_node)
             graph_module.graph.erase_node(node)
             modified = True

@@ -19,6 +19,7 @@ import torch
 import tosa_serializer as ts
 
 from executorch.backends.arm.common.arm_compile_spec import ArmCompileSpec
+from executorch.backends.arm.common.source_handles import SOURCE_HANDLES
 from executorch.backends.arm.debug.schema import DebugHook
 from executorch.backends.arm.operators.operator_validation_utils import (
     validate_num_inputs,
@@ -30,7 +31,6 @@ from executorch.backends.arm.tosa.specification import (
     TosaSpecification,
     TosaSpecMapping,
 )
-
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +85,7 @@ class NodeVisitor:
             None: Mutates ``tosa_graph`` in place.
 
         """
-        op_location = None
+        location_data = {}
         if self.debug_hook:
             debug_info = self.debug_hook.add(
                 node,
@@ -94,14 +94,17 @@ class NodeVisitor:
             )
 
             if self.debug_hook.mode == ArmCompileSpec.DebugMode.TOSA:
-                op_location = json.dumps(debug_info.to_dict())
+                location_data = debug_info.to_dict()
+
+        if handles := getattr(node, "meta", {}).get(SOURCE_HANDLES):
+            location_data[SOURCE_HANDLES] = handles
 
         tosa_graph.addOperator(
             tosa_op,
             inputs=inputs,
             outputs=outputs,
             attributes=attributes,
-            location=op_location,
+            location=json.dumps(location_data) if location_data else None,
         )
 
     def validate(

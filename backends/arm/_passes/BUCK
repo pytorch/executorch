@@ -64,6 +64,7 @@ fbcode_target(
         "tosa_lowering_utils.py",
     ]),
     deps = [
+        "//executorch/backends/arm:common",
         ":core",
         ":arm_pass_manager_base" if runtime.is_oss else ":arm_pass_manager_fb",
         "//executorch/backends/arm:arm_vela",

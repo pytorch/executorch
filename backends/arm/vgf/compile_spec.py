@@ -28,7 +28,8 @@ class VgfCompileSpec(ArmCompileSpec):
             Defaults to ``"TOSA-1.0+FP+INT+int4+int16+bf16"``.
         compiler_flags (list[str] | None): Optional converter-backend flags.
         emit_debug_info (bool): Preserve Model Converter debug information in
-            the generated VGF. Defaults to ``False``.
+            the generated VGF and record compiled operation provenance in ETRecord.
+            Defaults to ``False``.
         alias_buffer_mutations (bool): Whether eligible mutable buffers should
             be delegated as persistent VGF state. Defaults to ``False``.
 

@@ -10,6 +10,7 @@ from executorch.backends.arm._passes.arm_pass_utils import (
     create_node,
     create_shape_node,
 )
+from executorch.backends.arm.common.source_handles import merge_source_handles
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 from torch.fx import GraphModule, Node
@@ -107,5 +108,6 @@ class FuseConsecutiveSlicesPass(ArmPass):
                 inherit_qparams=True,
             )
 
+        merge_source_handles(fused_slice, input_node, node)
         node.replace_all_uses_with(fused_slice)
         return True

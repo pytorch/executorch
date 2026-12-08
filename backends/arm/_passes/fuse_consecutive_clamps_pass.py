@@ -11,6 +11,7 @@ from executorch.backends.arm._passes.arm_pass import ArmPass
 from executorch.backends.arm._passes.fold_qdq_with_annotated_qparams_pass import (
     QuantizeClampArgumentsPass,
 )
+from executorch.backends.arm.common.source_handles import merge_source_handles
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 from torch.fx import GraphModule, Node
@@ -170,6 +171,7 @@ def _fuse_pair(first: Node, second: Node) -> bool:
     # Rewire the survivor to read first's input, writing a canonical
     # (input, min, max) layout and dropping any stale min/max spelled as kwargs
     # on the original clamp.
+    merge_source_handles(second, first)
     second.args = (first_input, new_min, new_max)
     if second.kwargs:
         second.kwargs = {

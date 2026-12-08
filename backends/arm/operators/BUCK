@@ -13,6 +13,7 @@ fbcode_target(
     ],
     deps = [
         ":operator_validation_utils",
+        "//executorch/backends/arm:common",
         "//executorch/backends/arm/debug:schema",
         "//executorch/backends/arm/tosa:mapping",
         "//executorch/backends/arm/tosa:tosa",
@@ -46,6 +47,7 @@ fbcode_target(
     srcs = glob(["op_*.py", "ops_*.py"], exclude = ["op_tosa_rescale.py"]),
     deps = [
         "fbsource//third-party/tosa_tools:serializer",
+        "//executorch/backends/arm:common",
         ":node_visitor",
         ":op_tosa_rescale",
         ":operator_validation_utils",

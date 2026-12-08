@@ -8,7 +8,7 @@ import copy
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
 from executorch.exir._serialize._named_data_store import NamedDataStoreOutput
 from executorch.exir._warnings import experimental
@@ -55,9 +55,9 @@ class DelegateScratchSpec:
 @dataclass
 class PreprocessResult:
     processed_bytes: bytes = bytes()
-    debug_handle_map: Optional[Union[Dict[int, Tuple[int]], Dict[str, Tuple[int]]]] = (
-        None
-    )
+    debug_handle_map: Optional[
+        Union[Mapping[int, Tuple[int, ...]], Mapping[str, Tuple[int, ...]]]
+    ] = None
     # Data Store output created from NamedDataStore.
 
     # Named Data store contains all the named data that is stored in the PTE file,
@@ -83,6 +83,13 @@ class PreprocessResult:
     # scratch_specs is not empty, because the runtime keeps scratch on the
     # delegate and each call has its own.
     share_handle_across_calls: bool = False
+
+    def __post_init__(self) -> None:
+        # ETRecord serializes delegate maps as JSON objects.
+        if self.debug_handle_map is not None and not isinstance(
+            self.debug_handle_map, dict
+        ):
+            self.debug_handle_map = dict(self.debug_handle_map)
 
 
 """
@@ -149,9 +156,9 @@ class BackendDetails(ABC):
             PreprocessResult: It wraps the following information:
                 processed_bytes -> bytes: A compiled blob - a binary that can run the desired
                 program in the backend.
-                debug_handle_map (Optional[Dict[int, Tuple[int]]]): For profiling purposes, a
-                map from the node_id  in the final graph (either EXIR or the user's self-defined
-                IR) to debug handle id attached in the original exported program.
+                debug_handle_map: An optional map from integer or string identifiers in
+                the compiled graph to tuples of source debug handles. A fused operation
+                can have multiple source handles.
         """
         # Users should return a compiled blob - a binary that can run the desired
         # program in the backend.

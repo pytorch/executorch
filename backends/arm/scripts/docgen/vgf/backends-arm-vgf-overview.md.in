@@ -56,6 +56,25 @@ $COMPILE_SPEC
 
 See [Partitioner API](arm-vgf-partitioner.md) for more information of the Partitioner API. <!-- @lint-ignore -->
 
+### Source handles for compiled VGF operations
+
+Export with `VgfCompileSpec(emit_debug_info=True)` and generate an ETRecord.
+After loading it, call `get_delegate_partition_provenance(record)` from
+`executorch.devtools.etrecord`. Each partition's `delegate_debug_map` uses
+keys of the form `vgf/segment/<sequence index>/spirv/<result ID>`. Resolve
+them within that method, delegate instruction and compiled artifact. Each
+value contains the originating Edge debug handles. Several IDs may carry
+the same handle, and a fused operation can carry several handles.
+
+The map comes from explicit `NonSemantic.Graph.DebugInfo.1` operation records
+in the final graph module. For an embedded SPIR-V custom compute shader,
+a debug-only OpString identifies the dispatched entry-point function and its
+source handles. Internal shader instructions have no individual Edge mapping.
+Operations without recorded origins and external or source-text shader
+implementations have no source entry. The VGF SDK Python
+decoder (`vgfpy`) is included in the VGF extra. Intermediate file dumping
+is optional.
+
 ## Quantization
 
 The VGF quantizer supports [Post Training Quantization (PT2E)](https://docs.pytorch.org/ao/main/pt2e_quantization/pt2e_quant_ptq.html)

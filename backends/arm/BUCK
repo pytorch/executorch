@@ -112,6 +112,7 @@ fbcode_target(
         "vgf/backend.py",
         "vgf/check_env.py",
         "vgf/compile_spec.py",
+        "vgf/debug_handle_map.py",
         "vgf/model_converter.py",
         "vgf/quantization_quality.py",
         "vgf/quantization_assessment.py",
@@ -137,7 +138,9 @@ fbcode_target(
         "vgf/shaders/grid_sampler_sampler_int8_align_corners.spirv.b64",
     ],
     deps = [
+        "fbsource//third-party/pypi/ai-ml-sdk-vgf-library:ai-ml-sdk-vgf-library",
         ":arm_compile_spec",
+        ":common",
         "//caffe2:torch",
         "//executorch/backends/arm/_passes:passes",
         "//executorch/backends/arm/operator_support:operator_support",

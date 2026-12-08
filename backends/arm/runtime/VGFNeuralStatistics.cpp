@@ -165,6 +165,7 @@ void append_interpretation_metadata(
   out << "}";
 
   const bool layout_available = has_mali_g2_counter_layout(metadata);
+  const int g2_words_per_task = mode_index == 0 ? 16 : 64;
   const std::string schema_id = layout_available
       ? (mode_index == 0 ? "arm.mali-g2.neural-statistics.mode0"
                          : "arm.mali-g2.neural-statistics.mode1")
@@ -177,7 +178,7 @@ void append_interpretation_metadata(
   out << ",\"schema_version\":" << (layout_available ? 1 : 0);
   out << ",\"endianness\":\"little\"";
   out << ",\"word_type\":\"uint32\"";
-  out << ",\"words_per_task\":" << (layout_available ? 64 : 0);
+  out << ",\"words_per_task\":" << (layout_available ? g2_words_per_task : 0);
   out << ",\"leading_block_count\":" << (layout_available ? 1 : 0);
   out << ",\"reason\":"
       << json_escape(

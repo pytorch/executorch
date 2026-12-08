@@ -6,10 +6,12 @@
 from collections import Counter
 from typing import Tuple
 
+import pytest
 import torch
 from executorch.backends.arm._passes.fold_scalar_mul_into_conv_pass import (
     FoldScalarMulIntoConvPass,
 )
+from executorch.backends.arm.common.source_handles import SOURCE_HANDLES
 from executorch.backends.arm.test.tester.test_pipeline import (
     PassPipeline,
     TosaPipelineFP,
@@ -234,3 +236,35 @@ def test_fold_scalar_mul_into_conv_pipeline() -> None:
         ops_not_after_pass=[mul],
         passes_with_exported_program=[FoldScalarMulIntoConvPass],
     ).run()
+
+
+@pytest.mark.parametrize(
+    "model_type,should_fold",
+    [(ConvMulScalar, True), (ConvMulChannelScale, True), (ConvMulMultipleUsers, False)],
+)
+def test_conv_mul_source_handles(model_type, should_fold) -> None:
+    inputs = (torch.randn(1, 3, 8, 8),)
+    program = to_edge(
+        torch.export.export(model_type().eval(), inputs, strict=True),
+        compile_config=EdgeCompileConfig(_check_ir_validity=False),
+    ).exported_program()
+    graph = program.graph_module.graph
+    (conv,) = graph.find_nodes(
+        op="call_function", target=exir_ops.edge.aten.convolution.default
+    )
+    mul_ops = (exir_ops.edge.aten.mul.Tensor, exir_ops.edge.aten.mul.Scalar)
+    (mul,) = [n for n in graph.nodes if n.target in mul_ops]
+    # Exercise previously merged origins, duplicates and the valid handle zero.
+    conv.meta[SOURCE_HANDLES] = (3, 7)
+    mul.meta[SOURCE_HANDLES] = (0, 7)
+
+    result = FoldScalarMulIntoConvPass(program).call(program.graph_module)
+    assert result.modified == should_fold
+    assert conv in list(result.graph_module.graph.nodes)
+    if should_fold:
+        assert conv.meta[SOURCE_HANDLES] == (0, 3, 7)
+        assert not any(n.target in mul_ops for n in result.graph_module.graph.nodes)
+    else:
+        assert conv.meta[SOURCE_HANDLES] == (3, 7)
+        assert mul in list(result.graph_module.graph.nodes)
+        assert mul.meta[SOURCE_HANDLES] == (0, 7)

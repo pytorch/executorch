@@ -9,6 +9,8 @@ from typing import Any, List
 import torch
 import tosa_serializer as ts
 
+from executorch.backends.arm.common.source_handles import SOURCE_HANDLES
+from executorch.backends.arm.common.spirv_debug import tag_shader_dispatch
 from executorch.backends.arm.operators.node_visitor import (
     NodeVisitor,
     register_node_visitor,
@@ -157,6 +159,11 @@ class CustomVisitor(NodeVisitor):
             inputs=expanded,
             output=output,
         )
+
+        if domain_name == _VULKAN_CUSTOM_SHADER_DOMAIN and node.meta.get(
+            SOURCE_HANDLES
+        ):
+            impl_list = tag_shader_dispatch(impl_list, node.meta[SOURCE_HANDLES])
 
         attr = ts.TosaSerializerAttribute()
         attr.CustomAttribute(

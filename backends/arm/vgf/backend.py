@@ -34,6 +34,7 @@ from executorch.backends.arm._passes.arm_pass_manager import (
     PassInsertions,
     register_pass_insertions_before,
 )
+from executorch.backends.arm.common.source_handles import annotate_partition
 from executorch.backends.arm.tosa.backend import (
     arm_get_first_delegation_tag,
     TOSABackend,
@@ -48,6 +49,7 @@ from executorch.backends.arm.vgf._passes import (
 )
 
 from executorch.backends.arm.vgf.compile_spec import VgfCompileSpec
+from executorch.backends.arm.vgf.debug_handle_map import read_vgf_debug_handle_map
 from executorch.backends.arm.vgf.model_converter import (
     model_converter_env,
     require_model_converter_executable,
@@ -430,6 +432,11 @@ class VgfBackend(BackendDetails):
             # ('All backend implementation are final...'), so use composition instead.
             # preprocess returns the serialized TOSA flatbuffer in .processed_bytes,
             # which can be passed on to next compilation step.
+            emit_provenance = compile_spec.emit_debug_info or (
+                "--emit-debug-info" in compile_spec.compiler_flags
+            )
+            if emit_provenance:
+                annotate_partition(edge_program.graph_module)
             tosa_preprocess = TOSABackend._preprocess(edge_program, tosa_compile_spec)
             _validate_vgf_custom_domains(edge_program)
 
@@ -441,7 +448,12 @@ class VgfBackend(BackendDetails):
         finally:
             _restore_registered_pass_insertions(insertions_snapshot)
 
-        return PreprocessResult(processed_bytes=binary)
+        return PreprocessResult(
+            processed_bytes=binary,
+            debug_handle_map=(
+                read_vgf_debug_handle_map(binary) if emit_provenance else None
+            ),
+        )
 
 
 _SAFE_VGF_TAG_NAME_RE = re.compile(r"[A-Za-z0-9_.-]*")

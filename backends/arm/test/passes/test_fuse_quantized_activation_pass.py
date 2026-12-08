@@ -8,10 +8,16 @@ import copy
 from collections import Counter
 from typing import Tuple
 
+import pytest
 import torch
+from executorch.backends.arm._passes.fold_qdq_with_annotated_qparams_pass import (
+    FoldAndAnnotateQParamsPass,
+)
 from executorch.backends.arm._passes.fuse_quantized_activation_pass import (
     FuseQuantizedActivationPass,
 )
+from executorch.backends.arm.common.annotation_meta import ArmAnnotationInfo
+from executorch.backends.arm.common.source_handles import SOURCE_HANDLES
 from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
 from executorch.exir.dialects._ops import ops as exir_ops
 
@@ -164,6 +170,36 @@ def test_relu_fusion_preserves_quantized_values() -> None:
         node.target for node in graph_module.graph.nodes if node.op == "call_function"
     )
     assert counts[exir_ops.edge.aten.relu.default] == 0
+
+
+@pytest.mark.parametrize(
+    "target,args",
+    [
+        (exir_ops.edge.aten.relu.default, ()),
+        (exir_ops.edge.aten.hardtanh.default, (0.0, 13.0)),
+    ],
+    ids=["relu", "saturating_hardtanh"],
+)
+def test_fused_activation_handles_survive_qparam_folding_tosa_INT(target, args) -> None:
+    graph_module = _activation_quant_graph(target, args)
+    (linear,) = graph_module.graph.find_nodes(
+        op="call_function", target=exir_ops.edge.aten.linear.default
+    )
+    (activation,) = graph_module.graph.find_nodes(op="call_function", target=target)
+    linear.meta["custom"] = {
+        ArmAnnotationInfo.CUSTOM_META_KEY: ArmAnnotationInfo(quantized=True)
+    }
+    linear.meta[SOURCE_HANDLES] = (3,)
+    activation.meta[SOURCE_HANDLES] = (7, 11)
+
+    fused = FuseQuantizedActivationPass().call(graph_module)
+    folded = FoldAndAnnotateQParamsPass().call(fused.graph_module)
+
+    (survivor,) = (
+        node for node in folded.graph_module.graph.nodes if node.op == "call_function"
+    )
+    assert survivor.target == exir_ops.edge.aten.linear.default
+    assert survivor.meta[SOURCE_HANDLES] == (3, 7, 11)
 
 
 def test_relu_with_tensor_qparams_is_not_fuseable() -> None:

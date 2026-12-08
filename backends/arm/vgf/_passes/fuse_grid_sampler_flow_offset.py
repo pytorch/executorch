@@ -39,6 +39,10 @@ from executorch.backends.arm._passes.fold_qdq_with_annotated_qparams_pass import
     get_output_qparams,
 )
 from executorch.backends.arm._passes.quant_args import QuantArgs
+from executorch.backends.arm.common.source_handles import (
+    merge_source_handles,
+    SOURCE_HANDLES,
+)
 from executorch.backends.arm.constants import NHWC_INVERSE_ORDER, NHWC_ORDER
 from executorch.backends.arm.tosa.dialect.ops.custom import register_fake_tosa
 from executorch.backends.arm.vgf._passes.rewrite_grid_sampler_to_tosa_custom import (
@@ -701,6 +705,18 @@ class FuseGridSamplerFlowOffsetPass(RewriteGridSamplerToTosaCustomPass):
                 },
             )
             custom_node.meta = dict(node.meta)
+            # The matched shader replaces exactly the slice between its original
+            # quantized inputs and the sampler's output quantizers.
+            if SOURCE_HANDLES in node.meta:
+                boundary = {input_tensor, flow}
+                contributors = set()
+                pending = list(output_quantizers) + [node]
+                while pending:
+                    current = pending.pop()
+                    if current not in contributors and current not in boundary:
+                        contributors.add(current)
+                        pending.extend(current.all_input_nodes)
+                merge_source_handles(custom_node, *contributors)
             if "input_qparams" in custom_node.meta:
                 custom_node.meta["input_qparams"] = {
                     0: custom_node.meta["input_qparams"][0]
