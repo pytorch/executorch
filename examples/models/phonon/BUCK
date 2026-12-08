@@ -1,0 +1,27 @@
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
+load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
+
+oncall("executorch")
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "phonon",
+    srcs = [
+        "__init__.py",
+        "export_phonon.py",
+        "model.py",
+        "source_transformations.py",
+    ],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/backends/xnnpack/partition:xnnpack_partitioner",
+        "//executorch/devtools/backend_debug:delegation_info",
+        "//executorch/examples/models/llama:transformer_modules",
+        "//executorch/exir:lib",
+        "//executorch/extension/llm/custom_ops:custom_ops_aot_py",
+        "//executorch/extension/llm/export:export_lib",
+        "//pytorch/ao:torchao",
+        "fbsource//third-party/pypi/huggingface-hub:huggingface-hub",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+    ],
+)

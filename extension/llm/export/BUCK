@@ -33,6 +33,7 @@ fbcode_target(_kind = runtime.python_library,
     visibility = [
         "//bento/...",
         "//bento_kernels/...",
+        "//executorch/backends/native/examples/audio:",
         "//executorch/examples/...",
         "//executorch/extension/llm/...",
         "//meta_intern_odllm/...",

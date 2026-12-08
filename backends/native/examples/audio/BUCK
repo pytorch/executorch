@@ -53,3 +53,43 @@ fbcode_target(
     external_deps = ["gflags"],
     visibility = ["PUBLIC"],
 )
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "audio_package",
+    srcs = ["audio_package.py"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/exir/native:native",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "flow_lm",
+    srcs = ["_flow_lm.py"],
+    deps = [
+        ":audio_package",
+        "//caffe2:torch",
+        "//executorch/examples/models/llama:transformer_modules",
+        "//executorch/examples/models/phonon:phonon",
+        "//executorch/examples/models/pocket_tts:pocket_tts",
+        "//executorch/exir/native:native",
+        "//executorch/extension/llm/export:export_lib",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_test,
+    name = "test_flow_lm",
+    srcs = ["test_flow_lm.py"],
+    deps = [
+        ":flow_lm",
+        "//caffe2:torch",
+        "//executorch/backends/native:lib",
+        "//executorch/examples/models/phonon:phonon",
+        "//executorch/examples/models/pocket_tts:pocket_tts",
+        "//executorch/exir:lib",
+        "//executorch/exir/native:native",
+    ],
+)
