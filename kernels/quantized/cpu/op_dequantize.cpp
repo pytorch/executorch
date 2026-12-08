@@ -268,9 +268,10 @@ bool is_contiguous(const Tensor& in) {
 bool can_use_optimized_dequantize_per_channel(
     const Tensor& in,
     const ScalarType in_dtype,
-    std::optional<ScalarType>& out_dtype) {
+    const Tensor& out) {
+  // The optimized path writes float.
   if (!is_contiguous(in) || (in_dtype != ScalarType::Char) ||
-      (out_dtype.has_value() && out_dtype.value() != ScalarType::Float)) {
+      (out.scalar_type() != ScalarType::Float)) {
     return false;
   }
   return true;
@@ -292,11 +293,8 @@ void dequantize_per_channel_optimized(
       in_dtype == ScalarType::Char,
       "in.scalar_type() %" PRId8 " is not supported:",
       static_cast<int8_t>(in.scalar_type()));
-  if (out_dtype.has_value()) {
-    ET_CHECK_MSG(
-        out_dtype.value() == ScalarType::Float,
-        "Only float output is supported");
-  }
+  ET_CHECK_MSG(
+      out.scalar_type() == ScalarType::Float, "Only float output is supported");
   const int8_t* in_data = in.const_data_ptr<int8_t>();
   float* out_data = out.mutable_data_ptr<float>();
   const Tensor* zero_points =
@@ -524,7 +522,7 @@ Tensor& dequantize_per_channel_out(
   check_dequantize_per_tensor_args(
       input, quant_min, quant_max, dtype, out_dtype, out);
 
-  if (can_use_optimized_dequantize_per_channel(input, dtype, out_dtype)) {
+  if (can_use_optimized_dequantize_per_channel(input, dtype, out)) {
     dequantize_per_channel_optimized(
         input,
         scale,
