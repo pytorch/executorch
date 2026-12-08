@@ -19,6 +19,13 @@ wired, and writes a source that registers the chains
 (``-DET_MLX_CACHE_KERNEL_SOURCES=<source>``) runs them on the target's chip;
 export and the .pte are unchanged.
 
+A variant whose call's rows or slots are a ``Dim`` (``Dim("rows", 4, 16)``)
+is captured shape-generically, its kernels compiled for dynamic shapes: one
+MLX kernel per launch for every value in the range, which reads the sizes
+that vary from its inputs' shapes at run time (Helion's
+``MLXKernel.runtime_sizes``), and the source gives each launch's shapes and
+grid as functions of the call's rows and slots.
+
 A source records what it was generated from (``Provenance``): the Helion
 commit and torch version that captured it, and a digest of each other input
 (``inputs``: each kernel its target launches, the target's variants, and the
@@ -45,7 +52,6 @@ import importlib.metadata
 import importlib.util
 import inspect
 import json
-import math
 import re
 import subprocess
 import sys
@@ -53,31 +59,69 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
+import sympy
 import torch
 from executorch.backends.mlx.builder.op_helpers import torch_dtype_to_scalar_type
 from executorch.backends.mlx.helion.interfaces import CACHE_ATTENTION
 from executorch.backends.mlx.helion.registry import (
     Arg,
     bounds,
+    Dim,
+    dims,
     float32,
     helion_target,
     HelionTarget,
     Output,
     PinnedLaunch,
     Positions,
+    Size,
+    size_bounds,
     TensorSpec,
     thaw,
     Variant,
     View,
 )
+from torch.utils._sympy.functions import CeilDiv, CleanDiv, FloorDiv, Mod, PythonMod
+from torch.utils._sympy.value_ranges import bound_sympy, ValueRanges
 
 INT32_MAX = 2**31 - 1
+
+#: The sizes a chain's call may vary in, as the runtime passes them to a
+#: chain's shape and grid functions: q's rows and the staged storage's slots.
+SYMBOLS = {
+    name: sympy.Symbol(name, integer=True, positive=True) for name in ("rows", "slots")
+}
+#: The value each symbol takes in a shape-generic capture, whatever its
+#: range: Helion captures the launch there and states it at every size.
+HINTS = {"rows": 3, "slots": 3001}
+
+Shape = Tuple[sympy.Expr, ...]
+
+
+def size(d: Size) -> sympy.Expr:
+    """A size as an expression of the chain's symbols: a ``Dim`` of one
+    value is that value."""
+    if not isinstance(d, Dim):
+        return sympy.Integer(d)
+    if d.lo == d.hi:
+        return sympy.Integer(d.lo * d.coeff)
+    if d.name not in SYMBOLS:
+        raise ValueError(f"{d}: a chain's call varies only in {sorted(SYMBOLS)}")
+    return d.coeff * SYMBOLS[d.name]
+
+
+def shape_of(shape: Sequence[Size]) -> Shape:
+    return tuple(size(d) for d in shape)
+
+
+def numel(shape: Sequence[sympy.Expr]) -> sympy.Expr:
+    return sympy.expand(sympy.Mul(*shape))
 
 
 @dataclass(frozen=True)
 class Input:
     source: str  # "Q", "K", "V", "Positions" or "Output"
-    shape: Tuple[int, ...]
+    shape: Shape
     launch: int = 0
     index: int = 0
 
@@ -90,9 +134,9 @@ class Launch:
     input_names: Tuple[str, ...]
     output_names: Tuple[str, ...]
     inputs: Tuple[Input, ...]
-    output_shapes: Tuple[Tuple[int, ...], ...]
+    output_shapes: Tuple[Shape, ...]
     output_dtypes: Tuple[str, ...]
-    grid: Tuple[int, int, int]
+    grid: Shape
     threadgroup: Tuple[int, int, int]
 
 
@@ -102,12 +146,14 @@ class Chain:
 
     signature: str
     heads: int
-    rows: int
+    rows_lo: int
+    rows_hi: int
     head_dim: int
     q_dtype: str
     scale: float
     groups: int
-    slots: int
+    slots_lo: int
+    slots_hi: int
     kv_dtype: str
     window: int
     start_lo: int
@@ -121,25 +167,70 @@ class Chain:
 class Captured:
     """One pinned launch as MLX runs it (its inputs not yet wired), the shape
     it reads each input as, and the kernel parameter each buffer is or views
-    (None for an input, its own name for an output, the kernel allocates)."""
+    (None for an input, its own name for an output, the kernel allocates).
+    Sizes are expressions of the chain's symbols, and ``guards`` the
+    conditions on them the kernel holds under (``size_guard``)."""
 
     launch: Launch
-    input_shapes: Tuple[Tuple[int, ...], ...]
+    input_shapes: Tuple[Shape, ...]
     input_params: Tuple[Optional[str], ...]
     output_params: Tuple[str, ...]
     params: Tuple[str, ...]
+    guards: Tuple[sympy.Basic, ...] = ()
+
+
+def size_expr(e: object, sizes: Dict[str, Shape]) -> sympy.Expr:
+    """Helion's ``SizeExpr`` (``export.SizeExpr``) as an expression of the
+    chain's symbols, ``sizes`` the kernel arguments' shapes by parameter."""
+    if isinstance(e, int):
+        return sympy.Integer(e)
+    op, *xs = e
+    if op == "size":
+        name, d = xs
+        return sizes[name][d]
+    a = [size_expr(x, sizes) for x in xs]
+    ops = {
+        "add": sympy.Add,
+        "mul": sympy.Mul,
+        "max": sympy.Max,
+        "min": sympy.Min,
+        "floordiv": FloorDiv,
+        "mod": PythonMod,
+    }
+    return ops[op](*a)
+
+
+def size_guard(g: object, sizes: Dict[str, Shape]) -> sympy.Basic:
+    """Helion's ``SizeGuard`` as a condition on the chain's symbols."""
+    rel, a, b = g
+    ops = {"eq": sympy.Eq, "ne": sympy.Ne, "lt": sympy.Lt, "le": sympy.Le}
+    return ops[rel](size_expr(a, sizes), size_expr(b, sizes))
+
+
+def _hint(d: Size) -> int:
+    """``d`` where a shape-generic capture takes it."""
+    if not isinstance(d, Dim):
+        return d
+    return (d.lo if d.lo == d.hi else HINTS[d.name]) * d.coeff
 
 
 def capture(launch: PinnedLaunch) -> Captured:
     from executorch.backends.mlx.helion.codegen import capture as helion_capture
 
     module, fn = launch.kernel.module, launch.kernel.function
+    params = tuple(
+        inspect.signature(vars(importlib.import_module(module))[fn]).parameters
+    )
+    if len(params) != len(launch.args):
+        raise ValueError(
+            f"{fn} takes {list(params)}, pinned with {len(launch.args)} arguments"
+        )
     req = {
         "module": module,
         "kernel": fn,
         "args": [
             (
-                {"shape": list(a.shape), "dtype": a.dtype}
+                {"shape": [_hint(d) for d in a.shape], "dtype": a.dtype}
                 if isinstance(a, TensorSpec)
                 else {"value": a}
             )
@@ -147,15 +238,19 @@ def capture(launch: PinnedLaunch) -> Captured:
         ],
         "config": thaw(launch.config),
     }
+    sizes = {
+        p: shape_of(a.shape)
+        for p, a in zip(params, launch.args)
+        if isinstance(a, TensorSpec)
+    }
+    dynamic = any(e.free_symbols for shape in sizes.values() for e in shape)
     args = helion_capture.placeholder_args(req["args"])
-    metal = helion_capture.capture_launch(req, args)
+    metal = helion_capture.capture_launch(req, args, dynamic)
     k = metal.to_mlx(init_value=None)
-    params = tuple(
-        inspect.signature(vars(importlib.import_module(module))[fn]).parameters
-    )
-    if len(params) != len(launch.args):
+    if dynamic and k.runtime_sizes is None:
         raise ValueError(
-            f"{fn} takes {list(params)}, pinned with {len(launch.args)} arguments"
+            f"{fn}: Helion exported the launch with its sizes baked in; a "
+            "shape-generic chain needs MLXKernel.runtime_sizes"
         )
     storage = {
         a.untyped_storage().data_ptr(): p
@@ -179,6 +274,25 @@ def capture(launch: PinnedLaunch) -> Captured:
     for mlx_name in k.output_names:
         name, t = buffer(mlx_name)
         outputs.append(param(t) or name)
+    ints = lambda xs: tuple(sympy.Integer(x) for x in xs)  # noqa: E731
+    guards: Tuple[sympy.Basic, ...] = ()
+    if not dynamic:
+        grid = ints(k.grid)
+        input_shapes = tuple(ints(t.shape) for t in k.inputs)
+        output_shapes = tuple(ints(s) for s in k.output_shapes)
+    else:
+        rs = k.runtime_sizes
+        grid = tuple(size_expr(e, sizes) for e in rs.grid)
+        input_shapes = tuple(
+            tuple(size_expr(e, sizes) for e in s) for s in rs.input_shapes
+        )
+        output_shapes = tuple(
+            tuple(size_expr(e, sizes) for e in s) for s in rs.output_shapes
+        )
+        conditions = [size_guard(g, sizes) for g in rs.guards]
+        if sympy.false in conditions:
+            raise ValueError(f"{fn}: a guard of its launch fails at every size")
+        guards = tuple(g for g in conditions if g is not sympy.true)
     return Captured(
         Launch(
             name=k.name,
@@ -187,16 +301,26 @@ def capture(launch: PinnedLaunch) -> Captured:
             input_names=tuple(k.input_names),
             output_names=tuple(k.output_names),
             inputs=(),
-            output_shapes=tuple(tuple(s) for s in k.output_shapes),
+            output_shapes=output_shapes,
             output_dtypes=tuple(str(d).removeprefix("torch.") for d in k.output_dtypes),
-            grid=tuple(k.grid),
+            grid=grid,
             threadgroup=tuple(k.threadgroup),
         ),
-        tuple(tuple(t.shape) for t in k.inputs),
+        input_shapes,
         tuple(param(t) for t in k.inputs),
         tuple(outputs),
         params,
+        guards,
     )
+
+
+def _range(d: Size, name: str, where: str) -> Tuple[int, int]:
+    """The values the call's size ``d`` takes: exact, or a ``Dim`` of the
+    chain's symbol ``name``, unscaled."""
+    if isinstance(d, Dim) and (d.name != name or d.coeff != 1):
+        raise ValueError(f"{where}: the call's {name} is {d}, not Dim({name!r}, ...)")
+    lo, hi = size_bounds(d)
+    return lo, min(hi, INT32_MAX)
 
 
 def chain(  # noqa: C901
@@ -216,12 +340,29 @@ def chain(  # noqa: C901
         or call["v"] != ks
         or ks.shape[3] != qs.shape[3]
         or not isinstance(window, int)
+        or any(
+            isinstance(d, Dim)
+            for d in (*qs.shape[:2], qs.shape[3], *ks.shape[:2], ks.shape[3])
+        )
     ):
         raise ValueError(
             f"{where}: the cache runs one sequence's call with v like k, of q's "
-            "head dim, at an exact window"
+            "head dim, at an exact window, varying in rows and slots only"
         )
+    rows_lo, rows_hi = _range(t, "rows", where)
+    slots_lo, slots_hi = _range(ks.shape[2], "slots", where)
     captured = [capture(launch) for launch in variant.launches]
+    ranges = {
+        SYMBOLS["rows"]: ValueRanges(rows_lo, rows_hi),
+        SYMBOLS["slots"]: ValueRanges(slots_lo, slots_hi),
+    }
+    for guard in dict.fromkeys(g for c in captured for g in c.guards):
+        if bound_sympy(guard, ranges).lower is not sympy.true:
+            raise ValueError(
+                f"{where}: its kernels hold where {guard}, which rows in "
+                f"[{rows_lo}, {rows_hi}] and slots in [{slots_lo}, {slots_hi}] "
+                "need not satisfy; narrow the ranges"
+            )
     # A ring's partials take its window; a full layer's take none.
     if bool(window) != any("window" in c.params for c in captured):
         raise ValueError(f"{where}: its launches do not attend over window {window}")
@@ -246,17 +387,22 @@ def chain(  # noqa: C901
             if isinstance(w, (Arg, View)) and w.name in ("q", "k", "v"):
                 arg = call[w.name]
                 seen = w if isinstance(w, View) else arg
-                if seen.dtype != arg.dtype or math.prod(seen.shape) != math.prod(
-                    arg.shape
+                if seen.dtype != arg.dtype or numel(shape_of(seen.shape)) != numel(
+                    shape_of(arg.shape)
                 ):
                     raise ValueError(
                         f"{where}: views {w.name} {arg.dtype}{list(arg.shape)} as "
                         f"{seen.dtype}{list(seen.shape)}; the cache only reshapes it"
                     )
-                wired, source, launch_of, index = seen, w.name.upper(), 0, 0
-            elif isinstance(w, Positions) and w.start == "start" and w.length == t:
+                wired = (shape_of(seen.shape), seen.dtype)
+                source, launch_of, index = w.name.upper(), 0, 0
+            elif (
+                isinstance(w, Positions)
+                and w.start == "start"
+                and size(w.length) == size(t)
+            ):
                 wired, source, launch_of, index = (
-                    TensorSpec((t,), "int64"),
+                    ((size(t),), "int64"),
                     "Positions",
                     0,
                     0,
@@ -268,20 +414,24 @@ def chain(  # noqa: C901
                     )
                 index = captured[w.launch].output_params.index(w.name)
                 produced = launches[w.launch]
-                wired = TensorSpec(
-                    produced.output_shapes[index], produced.output_dtypes[index]
-                )
+                wired = (produced.output_shapes[index], produced.output_dtypes[index])
                 source, launch_of = "Output", w.launch
             else:
                 raise ValueError(
                     f"{where}: {p!r} of launch {j} reads {w}, which the cache lacks"
                 )
-            if args[p] != TensorSpec(tuple(wired.shape), wired.dtype):
+            pinned_arg = args[p]
+            if (
+                not isinstance(pinned_arg, TensorSpec)
+                or tuple(map(sympy.expand, shape_of(pinned_arg.shape)))
+                != tuple(map(sympy.expand, wired[0]))
+                or pinned_arg.dtype != wired[1]
+            ):
                 raise ValueError(
-                    f"{where}: {p} of launch {j} is wired as {wired.dtype}"
-                    f"{list(wired.shape)}, pinned as {args[p]}"
+                    f"{where}: {p} of launch {j} is wired as {wired[1]}"
+                    f"{list(wired[0])}, pinned as {pinned_arg}"
                 )
-            if math.prod(read) != math.prod(wired.shape):
+            if numel(read) != numel(wired[0]):
                 raise ValueError(f"{where}: launch {j} reads {p} as {list(read)}")
             inputs.append(Input(source, read, launch_of, index))
         launches.append(replace(c.launch, inputs=tuple(inputs)))
@@ -293,7 +443,7 @@ def chain(  # noqa: C901
     result_index = captured[result.launch].output_params.index(result.name)
     produced = launches[result.launch]
     if (
-        math.prod(produced.output_shapes[result_index]) != math.prod(qs.shape)
+        numel(produced.output_shapes[result_index]) != numel(shape_of(qs.shape))
         or produced.output_dtypes[result_index] != qs.dtype
     ):
         raise ValueError(f"{where}: result {result} is not q's size and dtype")
@@ -301,12 +451,14 @@ def chain(  # noqa: C901
     return Chain(
         signature=signature,
         heads=qs.shape[1],
-        rows=t,
+        rows_lo=rows_lo,
+        rows_hi=rows_hi,
         head_dim=qs.shape[3],
         q_dtype=qs.dtype,
         scale=float32(call["scale"]),
         groups=ks.shape[1],
-        slots=ks.shape[2],
+        slots_lo=slots_lo,
+        slots_hi=slots_hi,
         kv_dtype=ks.dtype,
         window=window,
         start_lo=start_lo,
@@ -317,15 +469,38 @@ def chain(  # noqa: C901
     )
 
 
+def _size_text(d: Size) -> str:
+    if not isinstance(d, Dim):
+        return str(d)
+    scale = f"{d.coeff}*" if d.coeff != 1 else ""
+    return f"{scale}{d.name}" if d.lo != d.hi else str(d.lo * d.coeff)
+
+
 def _signature(variant: Variant) -> str:
-    """``kernel(float16[2, 16, 128], ..., 16) + ...``: a chain's launches."""
+    """``kernel(float16[2, 16*rows, 128], ..., 16) + ...``: a chain's
+    launches, with the rows and slots its call ranges over."""
 
     def arg(a) -> str:
-        return f"{a.dtype}{list(a.shape)}" if isinstance(a, TensorSpec) else repr(a)
+        if isinstance(a, TensorSpec):
+            return f"{a.dtype}[{', '.join(map(_size_text, a.shape))}]"
+        return repr(a)
 
-    return " + ".join(
-        f"{p.kernel.function}({', '.join(arg(a) for a in p.args)})"
-        for p in variant.launches
+    ranges = {
+        d.name: (d.lo, d.hi)
+        for d in dims(
+            tuple(a.shape for _, a in variant.call if isinstance(a, TensorSpec))
+        )
+        if d.lo != d.hi
+    }
+    where = "".join(f", {n} in [{lo}, {hi}]" for n, (lo, hi) in sorted(ranges.items()))
+    start = dict(variant.call)["start"]
+    lo, hi = bounds(start)
+    return (
+        " + ".join(
+            f"{p.kernel.function}({', '.join(arg(a) for a in p.args)})"
+            for p in variant.launches
+        )
+        + f"; start in [{lo}, {min(hi, INT32_MAX)}]{where}"
     )
 
 
@@ -345,6 +520,57 @@ def _raw(text: str) -> str:
     if ')helion"' in text:
         raise ValueError("a kernel's text ends the raw string delimiter")
     return f'R"helion({text})helion"'
+
+
+def cxx(e: sympy.Expr) -> str:
+    """``e``, an integer expression of the positive ``rows`` and ``slots``,
+    in C++ over ``int64_t``: a division or remainder only of operands sympy
+    proves nonnegative, where C's agree with Python's."""
+
+    def c(x: sympy.Basic) -> str:
+        if isinstance(x, sympy.Integer):
+            return str(int(x))
+        if isinstance(x, sympy.Symbol):
+            return x.name
+        if isinstance(x, sympy.Add):
+            return "(" + " + ".join(c(a) for a in x.args) + ")"
+        if isinstance(x, sympy.Mul) and all(
+            isinstance(a, sympy.Integer) or not a.is_Number for a in x.args
+        ):
+            return "(" + " * ".join(c(a) for a in x.args) + ")"
+        if isinstance(x, (FloorDiv, CleanDiv, CeilDiv, Mod, PythonMod, sympy.Mod)):
+            a, b = x.args
+            if not (a.is_nonnegative and b.is_positive):
+                raise ValueError(
+                    f"{x}: C divides as Python does only for nonnegative operands"
+                )
+            if isinstance(x, CeilDiv):
+                return f"(({c(a)} + {c(b)} - 1) / {c(b)})"
+            op = "/" if isinstance(x, (FloorDiv, CleanDiv)) else "%"
+            return f"({c(a)} {op} {c(b)})"
+        raise ValueError(f"size {x} ({type(x).__name__}) has no C++ form here")
+
+    return c(sympy.sympify(e))
+
+
+def _function(values: Sequence[sympy.Expr], returns: str) -> str:
+    """A captureless lambda of the call's rows and slots returning
+    ``values``, or the exact shape or grid when none varies."""
+    free = {s.name for e in values for s in sympy.sympify(e).free_symbols}
+    if not free:
+        exact = "exact_shape" if returns == "shape" else "exact_grid"
+        return f"{exact}({_ints(values)})"
+    params = ", ".join(f"int64_t {n}" if n in free else "int64_t" for n in SYMBOLS)
+    body = ", ".join(
+        (
+            f"static_cast<int32_t>({cxx(e)})"
+            if sympy.sympify(e).free_symbols
+            else str(int(e))
+        )
+        for e in values
+    )
+    ret = "std::vector<int32_t>" if returns == "shape" else "std::array<int32_t, 3>"
+    return f"[]({params}) -> {ret} {{ return {{{body}}}; }}"
 
 
 #: The code besides a target's kernels that decides what a source holds.
@@ -525,26 +751,30 @@ def emit(
     for c in chains:
         launches = []
         for launch in c.launches:
-            inputs = ", ".join(
-                f"{{CacheKernelSource::{i.source}, {_ints(i.shape)}, {i.launch}, {i.index}}}"
+            inputs = ",\n            ".join(
+                f"{{CacheKernelSource::{i.source}, {_function(i.shape, 'shape')}, "
+                f"{i.launch}, {i.index}}}"
                 for i in launch.inputs
             )
+            outputs = ", ".join(_function(s, "shape") for s in launch.output_shapes)
             launches.append(
                 "          {"
                 f"{json.dumps(launch.name)}, {text(launch.source)},\n"
                 f"           {header(launch.header)},\n"
                 f"           {_strings(launch.input_names)}, {_strings(launch.output_names)},\n"
                 f"           {{{inputs}}},\n"
-                f"           {{{', '.join(_ints(s) for s in launch.output_shapes)}}}, "
-                f"{_ints(_scalar_type(d) for d in launch.output_dtypes)}, "
-                f"{_ints(launch.grid)}, {_ints(launch.threadgroup)}}},"
+                f"           {{{outputs}}},\n"
+                f"           {_ints(_scalar_type(d) for d in launch.output_dtypes)},\n"
+                f"           {_function(launch.grid, 'grid')}, {_ints(launch.threadgroup)}}},"
             )
         body.append(
             f"      // {c.signature}\n"
             "      {"
-            f"/*heads=*/{c.heads}, /*rows=*/{c.rows}, /*head_dim=*/{c.head_dim}, "
+            f"/*heads=*/{c.heads}, /*rows_lo=*/{c.rows_lo}, /*rows_hi=*/{c.rows_hi}, "
+            f"/*head_dim=*/{c.head_dim}, "
             f"/*q_dtype=*/{_scalar_type(c.q_dtype)}, /*scale=*/{c.scale!r}f, "
-            f"/*groups=*/{c.groups}, /*slots=*/{c.slots}, "
+            f"/*groups=*/{c.groups}, /*slots_lo=*/{c.slots_lo}, "
+            f"/*slots_hi=*/{c.slots_hi}, "
             f"/*kv_dtype=*/{_scalar_type(c.kv_dtype)}, /*window=*/{c.window}, "
             f"/*start_lo=*/{c.start_lo}, /*start_hi=*/{c.start_hi},\n"
             "       {\n" + "\n".join(launches) + "\n       },\n"
@@ -567,11 +797,16 @@ def emit(
             "",
             '#include "MLXCacheKernels.h"',
             "",
+            "#include <array>",
+            "#include <cstdint>",
             "#include <string_view>",
+            "#include <vector>",
             "",
             "namespace {",
             "",
             "using ::executorch::backends::mlx::CacheKernelSource;",
+            "using ::executorch::backends::mlx::exact_grid;",
+            "using ::executorch::backends::mlx::exact_shape;",
             "",
             *constants,
             "",

@@ -129,8 +129,16 @@ def starts(rows: int, window: int) -> list[int]:
 
 def run_chain(chain, q, k, v, start: int):
     """``chain`` (``generate_cache_kernels.Chain``) over MLX arrays, as
-    ``run_cache_kernel`` in ``MLXInterpreter.h`` runs it."""
+    ``run_cache_kernel`` in ``MLXInterpreter.h`` runs it: its shapes and
+    grid at the call's rows and the buffer's slots."""
     import mlx.core as mx
+    from executorch.backends.mlx.helion.tools import generate_cache_kernels as gen
+
+    rows, slots = q.shape[2], k.shape[2]
+    values = {gen.SYMBOLS["rows"]: rows, gen.SYMBOLS["slots"]: slots}
+
+    def at(shape):
+        return [int(d.xreplace(values)) for d in shape]
 
     outputs = []
     for launch in chain.launches:
@@ -146,16 +154,16 @@ def run_chain(chain, q, k, v, start: int):
             if i.source == "Output":
                 x = outputs[i.launch][i.index]
             elif i.source == "Positions":
-                x = mx.arange(start, start + chain.rows, dtype=mx.int64)
+                x = mx.arange(start, start + rows, dtype=mx.int64)
             else:
                 x = {"Q": q, "K": k, "V": v}[i.source]
-            inputs.append(x.reshape(i.shape))
+            inputs.append(x.reshape(at(i.shape)))
         outputs.append(
             fn(
                 inputs=inputs,
-                grid=launch.grid,
+                grid=tuple(at(launch.grid)),
                 threadgroup=launch.threadgroup,
-                output_shapes=list(launch.output_shapes),
+                output_shapes=[at(s) for s in launch.output_shapes],
                 output_dtypes=[getattr(mx, d) for d in launch.output_dtypes],
             )
         )
