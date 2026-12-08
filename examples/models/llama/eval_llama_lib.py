@@ -394,10 +394,21 @@ def eval_llama_with_attention_sink(model_name: str, args: argparse.ArgumentParse
     assert args.attention_sink_eval_tokens > 0
     attention_sink_params = llm_config.model.use_attention_sink.split(",")
     assert len(attention_sink_params) == 2
-    sink_size = int(attention_sink_params[0])
     window_size = int(attention_sink_params[1])
+    if llm_config.model.local_global_attention:
+        raise ValueError(
+            "The attention sink eval does not support local_global_attention, "
+            "because it sizes its chunks from the attention sink window alone."
+        )
 
-    assert llm_config.export.max_seq_length == sink_size + window_size
+    # A call longer than window_size + 1 tokens would overwrite tokens still in
+    # the window, so feed each line in chunks of at most that many. A model
+    # built with static shapes takes one token per call.
+    chunk_size = (
+        min(llm_config.export.max_seq_length, window_size + 1)
+        if llm_config.model.enable_dynamic_shape
+        else 1
+    )
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     manager: LLMEdgeManager = _prepare_for_llama_export(llm_config)
@@ -419,19 +430,27 @@ def eval_llama_with_attention_sink(model_name: str, args: argparse.ArgumentParse
                 num_tokens = min(
                     len(tokens) - 1, args.attention_sink_eval_tokens - input_pos
                 )
-                logits = model(
-                    torch.tensor(
-                        [tokens[:num_tokens]], dtype=torch.int64, device=device
-                    ),
-                    torch.tensor([input_pos], dtype=torch.int64, device=device),
-                ).squeeze(dim=0)
-                neg_log_likelihood = loss_fn(
-                    logits,
-                    torch.tensor(
-                        [tokens[1 : num_tokens + 1]], dtype=torch.int64, device=device
-                    ).view(-1),
-                )
-                nlls.append(neg_log_likelihood)
+                for start in range(0, num_tokens, chunk_size):
+                    end = min(start + chunk_size, num_tokens)
+                    logits = model(
+                        torch.tensor(
+                            [tokens[start:end]], dtype=torch.int64, device=device
+                        ),
+                        {
+                            "input_pos": torch.tensor(
+                                [input_pos + start], dtype=torch.int64, device=device
+                            )
+                        },
+                    ).squeeze(dim=0)
+                    neg_log_likelihood = loss_fn(
+                        logits,
+                        torch.tensor(
+                            [tokens[start + 1 : end + 1]],
+                            dtype=torch.int64,
+                            device=device,
+                        ).view(-1),
+                    )
+                    nlls.append(neg_log_likelihood)
                 input_pos += num_tokens
                 progress_bar.update(num_tokens)
             if input_pos >= args.attention_sink_eval_tokens:
