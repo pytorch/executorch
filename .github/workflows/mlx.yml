@@ -21,10 +21,12 @@ on:
       - extension/audio/**
       - examples/llm_server/cpp/**
       - examples/models/gemma4_31b/**
+      - examples/models/llama/attention.py
       - examples/models/muse-glimmer/**
       - examples/models/nemotron3_diarization/**
       - examples/models/parakeet/**
       - examples/models/phonon/**
+      - examples/models/spark_x2_5/**
       - examples/models/supertonic/**
       - examples/models/reverb/**
       - examples/models/voxtral_realtime/**

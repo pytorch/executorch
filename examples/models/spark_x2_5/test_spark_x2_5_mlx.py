@@ -6,7 +6,7 @@ for Spark-X2.5 configurations, including:
 - Sliding window attention with ring buffer cache
 - Headwise output gate
 - Per-layer RoPE parameters (partial rotary factor)
-- Ring buffer sizing, chunked prefill, and the single-write prefill bound
+- Ring buffer sizing, chunked prefill, and the construction-time prefill bound
 """
 
 import pytest
@@ -108,6 +108,7 @@ def test_mlx_attention_matches_eager_sliding_window() -> None:
         layer_types=layer_types,
         sliding_window=4,
         headwise_attn_output_gate=True,
+        max_seq_len=4,
     )
 
     # Test sliding attention layer (layer 0)
@@ -134,6 +135,7 @@ def test_mlx_attention_matches_eager_past_window() -> None:
         layer_types=layer_types,
         sliding_window=4,
         headwise_attn_output_gate=True,
+        max_seq_len=4,
     )
 
     eager_attn = _create_eager_attention(
@@ -156,6 +158,7 @@ def test_mlx_attention_chunked_prefill_past_window() -> None:
         layer_types=layer_types,
         sliding_window=4,
         headwise_attn_output_gate=True,
+        max_seq_len=4,
     )
 
     eager_attn = _create_eager_attention(
@@ -163,8 +166,8 @@ def test_mlx_attention_chunked_prefill_past_window() -> None:
     )
     mlx_attn = MLXAttentionMHA.from_attention_mha(eager_attn, dtype=torch.float32)
 
-    # Chunks of <= max_write_len (min(max_seq_len, window) = 4); the second
-    # chunk crosses the window boundary and the third evicts positions.
+    # Chunks of <= max_write_len (= max_seq_len = 4); the second chunk
+    # crosses the window boundary and the third evicts positions.
     pos = 0
     for chunk_len in (3, 3, 2, 1):
         x = torch.randn(1, chunk_len, args.dim)
@@ -173,10 +176,11 @@ def test_mlx_attention_chunked_prefill_past_window() -> None:
 
 
 def test_mlx_attention_prefill_longer_than_window_raises() -> None:
-    """A single forward writing more tokens than max_write_len must fail loudly.
+    """Constructing a ring-buffer layer with max_seq_len > window must fail loudly.
 
     The ring buffer cannot keep a contiguous in-window range for writes longer
-    than max_write_len, so long prompts must be chunked (see README).
+    than the window, so export.max_seq_length must be capped and long prompts
+    chunked (see README).
     """
     torch.manual_seed(42)
 
@@ -191,13 +195,12 @@ def test_mlx_attention_prefill_longer_than_window_raises() -> None:
     eager_attn = _create_eager_attention(
         args, layer_id=0, layer_type="sliding_attention"
     )
-    mlx_attn = MLXAttentionMHA.from_attention_mha(eager_attn, dtype=torch.float32)
-    assert mlx_attn.kv_cache.max_write_len == 4
+    with pytest.raises(ValueError, match="export.max_seq_length"):
+        MLXAttentionMHA.from_attention_mha(eager_attn, dtype=torch.float32)
 
-    x = torch.randn(1, 8, args.dim)
-    input_pos = torch.arange(8)
-    with pytest.raises(RuntimeError, match="max_write_len"):
-        mlx_attn(x, freqs_cos=None, freqs_sin=None, input_pos=input_pos)
+    rope_args = _create_layer_args(args, "sliding_attention")
+    with pytest.raises(ValueError, match="export.max_seq_length"):
+        MLXAttentionMHA(args, layer_id=0, rope=Rope(rope_args))
 
 
 def test_mlx_attention_full_attention_layer() -> None:
@@ -248,7 +251,7 @@ def test_ring_buffer_sized_by_max_seq_len() -> None:
     mlx_attn = MLXAttentionMHA.from_attention_mha(eager_attn, dtype=torch.float32)
 
     assert isinstance(mlx_attn.kv_cache, RingBufferKVCache)
-    assert mlx_attn.kv_cache.max_write_len == min(args.max_seq_len, args.sliding_window)
+    assert mlx_attn.kv_cache.max_write_len == args.max_seq_len
     assert mlx_attn.kv_cache.buffer_size == args.sliding_window + 8 - 1
 
 
@@ -343,3 +346,85 @@ def test_mlx_attention_init_rejects_kv_shared_layers() -> None:
 
     # layer_id 0 is not shared and constructs fine
     MLXAttentionMHA(args, layer_id=0, rope=Rope(rope_args))
+
+
+def test_mlx_ring_buffer_export_and_runtime() -> None:
+    """Export, lower, and run the Spark ring-buffer path on the MLX runtime.
+
+    Covers what the eager-vs-MLX numerical tests cannot: torch.export tracing
+    of the ring update with an unbacked start_pos, the sliding-window mask,
+    and custom_sdpa over the ring buffer, across chunked prefill and decode
+    past the window.
+    """
+    try:
+        from executorch.backends.mlx import MLXPartitioner
+    except ImportError:
+        pytest.skip("MLX backend not available")
+
+    import copy
+    import os
+    import tempfile
+
+    import torch.nn as nn
+    from executorch.backends.mlx.llm.source_transformation import (
+        transform_attention_mha_to_mlx,
+    )
+    from executorch.examples.models.llama.llama_transformer import construct_transformer
+    from executorch.exir import to_edge_transform_and_lower
+    from executorch.runtime import Runtime, Verification
+    from torch.export import Dim, export
+
+    torch.manual_seed(42)
+    args = _create_tiny_model_args(
+        layer_types=["sliding_attention"] * 3 + ["full_attention"],
+        sliding_window=4,
+        max_seq_len=4,
+        max_context_len=16,
+    )
+    args.generate_full_logits = True
+    eager_args = ModelArgs(**{**args.__dict__, "attention_type": "mha"})
+    eager = construct_transformer(eager_args).eval()
+    mlx_model = copy.deepcopy(eager)
+    transform_attention_mha_to_mlx(mlx_model, dtype=torch.float32)
+
+    class Wrapper(nn.Module):
+        def __init__(self, transformer: nn.Module):
+            super().__init__()
+            self.transformer = transformer
+
+        def forward(
+            self, tokens: torch.Tensor, input_pos: torch.Tensor
+        ) -> torch.Tensor:
+            return self.transformer(tokens, {"input_pos": input_pos})
+
+    eager_wrapper = Wrapper(eager)
+    seq_dim = Dim("seq", min=1, max=args.max_seq_len)
+    tokens = torch.randint(0, args.vocab_size, (1, 3))
+    input_pos = torch.arange(3)
+    ep = export(
+        Wrapper(mlx_model),
+        (tokens, input_pos),
+        dynamic_shapes=({1: seq_dim}, {0: seq_dim}),
+        strict=True,
+    )
+    program = to_edge_transform_and_lower(
+        ep, partitioner=[MLXPartitioner()]
+    ).to_executorch()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        pte = os.path.join(tmp, "model.pte")
+        with open(pte, "wb") as f:
+            f.write(program.buffer)
+        rt_program = Runtime.get().load_program(pte, verification=Verification.Minimal)
+        forward = rt_program.load_method("forward")
+
+        pos = 0
+        for chunk_len in (3, 3, 2, 1, 1, 1, 1, 1, 1, 1, 1):
+            tokens = torch.randint(0, args.vocab_size, (1, chunk_len))
+            input_pos = torch.arange(pos, pos + chunk_len)
+            with torch.no_grad():
+                ref = eager_wrapper(tokens, input_pos)
+            out = forward.execute([tokens, input_pos])[0]
+            torch.testing.assert_close(out, ref, rtol=1e-3, atol=1e-4)
+            pos += chunk_len
+        assert pos > args.sliding_window
