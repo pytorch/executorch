@@ -20,6 +20,10 @@ from executorch.backends.aoti.aoti_backend import AotiBackend
 from executorch.backends.cuda.cuda_backend import CudaBackend
 from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
 from executorch.backends.cuda.passes.remove_assert_async import RemoveAssertAsyncPass
+from executorch.backends.cuda.tests.host_memory_test_utils import (
+    IS_LINUX,
+    resident_bytes,
+)
 from executorch.backends.cuda.tests.routing_test_utils import (
     static_routing_compile_specs,
 )
@@ -126,6 +130,62 @@ class TestCudaBackendCompileOptions(unittest.TestCase):
 
         self.assertEqual(result, "run-result")
         self.assertEqual(base.untyped_storage().nbytes(), 0)
+
+    def test_low_memory_kv_zeros_fallback_ignores_default_device(self):
+        from executorch.backends.cuda import cuda_backend
+
+        with (
+            torch.device("meta"),
+            mock.patch.object(cuda_backend, "sys", mock.Mock(platform="win32")),
+            mock.patch.object(cuda_backend, "mmap") as mmap_module,
+        ):
+            mmap_module.mmap.side_effect = AssertionError("non-Linux mmap called")
+            declared = torch.empty_strided((2, 3), (5, 1), dtype=torch.bfloat16)
+            self.assertEqual(declared.device.type, "meta")
+            zeros = cuda_backend._full_zeros_preserving_strides(declared)
+        mmap_module.mmap.assert_not_called()
+        self.assertEqual(zeros.device.type, "cpu")
+        self.assertEqual(zeros.shape, declared.shape)
+        self.assertEqual(zeros.stride(), declared.stride())
+        self.assertEqual(zeros.dtype, declared.dtype)
+        self.assertEqual(zeros.untyped_storage().nbytes(), 8 * declared.element_size())
+        self.assertEqual(torch.count_nonzero(zeros).item(), 0)
+
+    @unittest.skipUnless(IS_LINUX, "reads /proc/self/statm")
+    def test_low_memory_kv_zeros_take_host_memory_only_once_written(self):
+        """Re-synthesized KV zeros keep their full logical storage size, but
+        an unwritten page takes no host memory."""
+        from executorch.backends.cuda.cuda_backend import _full_zeros_preserving_strides
+
+        # A sequence-major off-graph KV pool, [1, rows * columns, heads, dim],
+        # with each row padded to twice its width, so zeros sized by numel() or
+        # laid out contiguously fail the stride and storage checks. Declared on
+        # the meta device, so zeros that follow x's device fail the CPU check.
+        declared = torch.empty_strided(
+            (1, 1 << 20, 4, 128),
+            (1 << 30, 1024, 128, 1),
+            dtype=torch.bfloat16,
+            device="meta",
+        )
+        # The last row has no padding after it.
+        nbytes = ((1 << 30) - 512) * declared.element_size()
+        before = resident_bytes()
+        zeros = _full_zeros_preserving_strides(declared)
+        self.assertLess(resident_bytes() - before, nbytes // 8)
+        self.assertEqual(zeros.shape, declared.shape)
+        self.assertEqual(zeros.stride(), declared.stride())
+        self.assertEqual(zeros.dtype, torch.bfloat16)
+        self.assertEqual(zeros.device.type, "cpu")
+        storage = zeros.untyped_storage()
+        self.assertEqual(storage.nbytes(), nbytes)
+        # Fresh torch.empty pages can also read as zero. The mmap buffer is
+        # externally owned and cannot be resized.
+        self.assertFalse(storage.resizable())
+        # Reading every page must not back it either; a shared mapping would.
+        self.assertEqual(torch.count_nonzero(zeros), 0)
+        self.assertLess(resident_bytes() - before, nbytes // 8)
+        zeros[0, :2].fill_(1)
+        self.assertEqual(torch.count_nonzero(zeros), 2 * 4 * 128)
 
     def test_emulate_precision_casts_compile_spec(self):
         options = CudaBackend.get_aoti_compile_options(
