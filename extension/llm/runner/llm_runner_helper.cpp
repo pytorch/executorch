@@ -13,6 +13,8 @@
 
 #include <executorch/extension/llm/runner/image_prefiller.h>
 #include <executorch/extension/llm/runner/llm_runner_helper.h>
+
+#include <executorch/extension/llm/runner/io_manager/hf_static_io_manager.h>
 #include <executorch/extension/llm/runner/multimodal_decoder_runner.h>
 #include <executorch/extension/llm/runner/multimodal_prefiller.h>
 #include <executorch/extension/llm/runner/multimodal_runner.h>
@@ -29,10 +31,17 @@
 #include <pytorch/tokenizers/tekken.h>
 #include <pytorch/tokenizers/tiktoken.h>
 
+#include <algorithm>
+#include <limits>
+
 namespace executorch::extension::llm {
 
 using ::executorch::extension::Module;
 using ::executorch::runtime::Error;
+
+void register_builtin_io_managers() {
+  register_hf_static_io_manager();
+}
 
 std::unique_ptr<tokenizers::Tokenizer> load_tokenizer(
     const std::string& tokenizer_path,
@@ -133,6 +142,13 @@ get_llm_metadata(tokenizers::Tokenizer* tokenizer, Module* module) {
       if (!get_result.ok()) {
         return get_result.error();
       }
+      if (!get_result->isInt() && !get_result->isBool()) {
+        ET_LOG(
+            Error,
+            "Metadata method %s must return an integer or boolean.",
+            method_name.c_str());
+        return Error::InvalidArgument;
+      }
       value = get_result->toScalar().to<decltype(metadata)::mapped_type>();
     } else {
       ET_LOG(
@@ -155,10 +171,39 @@ get_llm_metadata(tokenizers::Tokenizer* tokenizer, Module* module) {
         metadata[llm::kMaxContextLen]);
   }
 
+  for (const auto* name : {kMaxSeqLen, kMaxContextLen}) {
+    const auto value = metadata.at(name);
+    ET_CHECK_OR_RETURN_ERROR(
+        value > 0 && value <= std::numeric_limits<int32_t>::max(),
+        InvalidArgument,
+        "Metadata %s must be in [1, INT32_MAX].",
+        name);
+  }
+
   // Set tokenizer-related metadata
   metadata[llm::kBosId] = tokenizer->bos_tok();
   metadata[llm::kVocabSize] = tokenizer->vocab_size();
   return metadata;
+}
+
+// Bound sampling by both the logits row and the tokenizer's decodable IDs.
+static runtime::Result<int32_t> sampler_vocab_size(
+    Module& module,
+    const IOManager& io_manager,
+    const std::string& method,
+    uint64_t tokenizer_vocab_size) {
+  auto meta = module.method_meta(method);
+  ET_CHECK_OK_OR_RETURN_ERROR(meta.error());
+  auto logits = meta->output_tensor_meta(io_manager.logits_output_index());
+  ET_CHECK_OK_OR_RETURN_ERROR(logits.error());
+  const auto sizes = logits->sizes();
+  const auto width = sizes.empty() ? 0 : sizes[sizes.size() - 1];
+  ET_CHECK_OR_RETURN_ERROR(
+      width > 0 && tokenizer_vocab_size > 0,
+      InvalidArgument,
+      "Method %s must have a nonempty logits vocabulary.",
+      method.c_str());
+  return static_cast<int32_t>(std::min<uint64_t>(width, tokenizer_vocab_size));
 }
 
 std::unordered_set<uint64_t> get_eos_ids(
@@ -273,13 +318,34 @@ std::unique_ptr<TextLLMRunner> create_text_llm_runner(
   auto eos_ids = std::make_unique<std::unordered_set<uint64_t>>(
       llm::get_eos_ids(tokenizer.get(), module.get()));
 
-  // Create IOManager
-  std::unique_ptr<IOManager> io_manager = std::make_unique<IOManager>(*module);
+  // Create the IOManager for the I/O contract the program declares, if any.
+  register_builtin_io_managers();
+  std::string io_contract;
+  if (auto names = module->method_names();
+      names.ok() && names->count(kIoContract)) {
+    auto contract = module->get(kIoContract);
+    if (!contract.ok() || !contract->isString()) {
+      ET_LOG(Error, "Failed to read the program's I/O contract label.");
+      return nullptr;
+    }
+    io_contract = std::string(contract->toString());
+    if (io_contract.empty()) {
+      ET_LOG(Error, "The program's I/O contract label is empty.");
+      return nullptr;
+    }
+    ET_LOG(Info, "I/O contract: %s", io_contract.c_str());
+  }
+  auto io_manager_result = make_io_manager(*module, io_contract);
+  if (!io_manager_result.ok()) {
+    ET_LOG(
+        Error,
+        "Failed to create the IOManager: 0x%x.",
+        static_cast<unsigned>(io_manager_result.error()));
+    return nullptr;
+  }
+  auto io_manager = std::move(*io_manager_result);
 
-  // Read vocab_size for Sampler
-  int32_t vocab_size = static_cast<int32_t>(metadata.at(kVocabSize));
   float init_temp = temperature == -1.0f ? 0.0f : temperature;
-  auto sampler = std::make_unique<Sampler>(vocab_size, init_temp);
 
   auto stats = std::make_unique<Stats>();
 
@@ -296,54 +362,83 @@ std::unique_ptr<TextLLMRunner> create_text_llm_runner(
       method_names.count(kPrefillMethod) > 0) {
     prefill_method_name = kPrefillMethod;
   }
+  // An IOManager may drive methods of its own contract's names.
+  auto [io_prefill, io_decode] = io_manager->method_names(method_names);
+  if (!io_prefill.empty()) {
+    prefill_method_name = io_prefill;
+  }
+  const std::string& decode_method_name = !io_decode.empty()
+      ? io_decode
+      : (method_names.count(kDecodeMethod) > 0 ? kDecodeMethod
+                                               : prefill_method_name);
+  if (io_manager->load(prefill_method_name, decode_method_name) != Error::Ok) {
+    ET_LOG(Error, "Failed to load the IOManager");
+    return nullptr;
+  }
 
-  // Create text_decoder_runner
+  auto prefill_vocab = sampler_vocab_size(
+      *module, *io_manager, prefill_method_name, tokenizer->vocab_size());
+  if (!prefill_vocab.ok()) {
+    ET_LOG(Error, "Failed to read the prefill logits width.");
+    return nullptr;
+  }
+
   ET_LOG(Info, "Using method: %s", prefill_method_name.c_str());
   auto text_decoder_runner = std::make_unique<TextDecoderRunner>(
       module.get(),
       io_manager.get(),
       prefill_method_name,
-      std::move(sampler),
+      std::make_unique<Sampler>(*prefill_vocab, init_temp),
       stats.get(),
       metadata.at(kEnableDynamicShape));
 
-  // The decode stage gets its own decoder runner when the PTE exports a
-  // separate decode method; otherwise both stages share text_decoder_runner.
   std::unique_ptr<TextDecoderRunner> decode_text_decoder_runner;
-  if (method_names.count(kDecodeMethod) > 0 &&
-      prefill_method_name != kDecodeMethod) {
-    ET_LOG(Info, "Using decode method: %s", kDecodeMethod);
+  if (decode_method_name != prefill_method_name) {
+    auto decode_vocab = sampler_vocab_size(
+        *module, *io_manager, decode_method_name, tokenizer->vocab_size());
+    if (!decode_vocab.ok()) {
+      ET_LOG(Error, "Failed to read the decode logits width.");
+      return nullptr;
+    }
+    ET_LOG(Info, "Using decode method: %s", decode_method_name.c_str());
     decode_text_decoder_runner = std::make_unique<TextDecoderRunner>(
         module.get(),
         io_manager.get(),
-        kDecodeMethod,
-        std::make_unique<Sampler>(vocab_size, init_temp),
+        decode_method_name,
+        std::make_unique<Sampler>(*decode_vocab, init_temp),
         stats.get());
   }
   TextDecoderRunner* decode_runner = decode_text_decoder_runner
       ? decode_text_decoder_runner.get()
       : text_decoder_runner.get();
 
-  auto prefill_meta = module->method_meta(prefill_method_name);
-  if (!prefill_meta.ok()) {
-    ET_LOG(Error, "Failed to read prefill method metadata");
-    return nullptr;
+  const int64_t step_tokens =
+      io_manager->max_tokens_per_step(prefill_method_name);
+  int64_t max_prefill_chunk = step_tokens;
+  if (step_tokens < 0) {
+    auto prefill_meta = module->method_meta(prefill_method_name);
+    if (!prefill_meta.ok()) {
+      ET_LOG(Error, "Failed to read prefill method metadata");
+      return nullptr;
+    }
+    auto token_meta = prefill_meta->input_tensor_meta(0);
+    if (!token_meta.ok() || token_meta->sizes().size() != 2 ||
+        token_meta->sizes()[1] <= 0) {
+      ET_LOG(Error, "Expected a bounded rank-two token input");
+      return nullptr;
+    }
+    max_prefill_chunk =
+        std::min<int64_t>(metadata.at(kMaxSeqLen), token_meta->sizes()[1]);
   }
-  auto token_meta = prefill_meta->input_tensor_meta(0);
-  if (!token_meta.ok() || token_meta->sizes().size() != 2 ||
-      token_meta->sizes()[1] <= 0) {
-    ET_LOG(Error, "Expected a bounded rank-two token input");
-    return nullptr;
-  }
-  const int64_t max_prefill_chunk =
-      std::min<int64_t>(metadata.at(kMaxSeqLen), token_meta->sizes()[1]);
 
-  // Create text_prefiller
+  // A contract with a fixed prompt step can route the last partial chunk
+  // through decode when a full prefill step would not fit.
   auto text_prefiller = std::make_unique<TextPrefiller>(
       text_decoder_runner.get(),
       metadata.at(kUseKVCache),
-      metadata.at(kEnableDynamicShape),
-      max_prefill_chunk);
+      step_tokens > 1 || metadata.at(kEnableDynamicShape),
+      max_prefill_chunk,
+      step_tokens > 1 ? decode_runner : nullptr);
 
   // Create text_token_generator with stats
   auto text_token_generator = std::make_unique<TextTokenGenerator>(
@@ -401,9 +496,13 @@ std::unique_ptr<MultimodalRunner> create_multimodal_runner(
   // Create IOManager
   std::unique_ptr<IOManager> io_manager = std::make_unique<IOManager>(*module);
 
-  // Read vocab_size for Sampler
-  int32_t vocab_size = static_cast<int32_t>(metadata.at(kVocabSize));
-  auto sampler = std::make_unique<Sampler>(vocab_size, 0.0f); // Default temp
+  auto vocab_size = sampler_vocab_size(
+      *module, *io_manager, kTextModelMethod, tokenizer->vocab_size());
+  if (!vocab_size.ok()) {
+    ET_LOG(Error, "Failed to read the multimodal logits width.");
+    return nullptr;
+  }
+  auto sampler = std::make_unique<Sampler>(*vocab_size, 0.0f);
 
   // Create text_decoder_runner
   auto text_decoder_runner = std::make_unique<MultimodalDecoderRunner>(
