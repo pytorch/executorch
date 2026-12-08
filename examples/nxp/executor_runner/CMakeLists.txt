@@ -20,10 +20,10 @@ set(EIQ_NEUTRON_TARGETS
 set(EXECUTORCH_PATH ${CMAKE_CURRENT_LIST_DIR}/../../../)
 
 # Targets whose nsys needs a config file (--nsys_config is mandatory)
-set(NXP_RUNNER_NC_TARGETS imxrt700)
+set(NXP_RUNNER_NSYS_CONFIG_FILE_TARGETS imxrt700)
 # Targets whose nsys is selected by SoC name, built into the driver (no config
 # file)
-set(NXP_RUNNER_SOC_TARGETS imx95 imx943 s32k5)
+set(NXP_RUNNER_NSYS_SOC_NAME_TARGETS imx95 imx943 s32k5)
 
 find_package(
   Python
@@ -136,14 +136,14 @@ set(CMAKE_CXX_STANDARD 17)
 foreach(target IN LISTS EIQ_NEUTRON_TARGETS)
   set(NXP_RUNNER_NAME nxp_executor_runner_${target})
 
-  if(${target} IN_LIST NXP_RUNNER_NC_TARGETS)
-    set(NXP_RUNNER_NSYS_DEFINE NXP_RUNNER_NSYS_NC)
-  elseif(${target} IN_LIST NXP_RUNNER_SOC_TARGETS)
-    set(NXP_RUNNER_NSYS_DEFINE NXP_RUNNER_NSYS_SOC)
+  if(${target} IN_LIST NXP_RUNNER_NSYS_CONFIG_FILE_TARGETS)
+    set(NXP_RUNNER_NSYS_DEFINE NXP_RUNNER_NSYS_CONFIG_FILE)
+  elseif(${target} IN_LIST NXP_RUNNER_NSYS_SOC_NAME_TARGETS)
+    set(NXP_RUNNER_NSYS_DEFINE NXP_RUNNER_NSYS_SOC_NAME)
   else()
     message(
       FATAL_ERROR
-        "Neutron target ${target} is not in NXP_RUNNER_NC_TARGETS nor NXP_RUNNER_SOC_TARGETS"
+        "Neutron target ${target} is not in NXP_RUNNER_NSYS_CONFIG_FILE_TARGETS nor NXP_RUNNER_NSYS_SOC_NAME_TARGETS"
     )
   endif()
 
