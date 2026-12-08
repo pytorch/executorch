@@ -18,6 +18,7 @@ OPERATOR_TESTS = {
     "quantize_per_tensor": ["dequantize_per_tensor", "quantize_per_tensor"],
     "quantized_batch_matmul": ["quantized_batch_matmul"],
     "quantized_conv2d": ["quantized_conv2d", "quantized_depthwise_conv2d", "quantized_transpose_conv2d"],
+    "quantized_linear": ["quantized_linear"],
     "quantized_pool2d": ["quantized_avg_pool2d", "quantized_max_pool2d"],
     "softmax": ["softmax"],
 }
