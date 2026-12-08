@@ -14,6 +14,7 @@
 #include <array>
 #include <cstring>
 #include <initializer_list>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -43,18 +44,22 @@ static_assert(std::is_nothrow_move_constructible_v<Session>);
 static_assert(std::is_trivially_copyable_v<ConstTensorView>);
 static_assert(std::is_trivially_copyable_v<MutableTensorView>);
 
-std::vector<uint8_t> make_empty_package() {
+std::vector<uint8_t> make_empty_program() {
   flatbuffers::FlatBufferBuilder builder;
   const auto version = builder.CreateString("1.0");
   const auto methods = builder.CreateVector(
       std::vector<flatbuffers::Offset<native_backend::Method>>{});
-  const auto program = native_backend::CreateProgram(builder, version, methods);
-  native_backend::FinishProgramBuffer(builder, program);
-  return testing::make_zip({
-      {kProgramEntry,
-       {builder.GetBufferPointer(),
-        builder.GetBufferPointer() + builder.GetSize()}},
-  });
+  native_backend::FinishProgramBuffer(
+      builder, native_backend::CreateProgram(builder, version, methods));
+  return {
+      builder.GetBufferPointer(),
+      builder.GetBufferPointer() + builder.GetSize()};
+}
+
+std::vector<uint8_t> make_empty_package(
+    std::vector<testing::StoredMember> metadata = {}) {
+  metadata.insert(metadata.begin(), {kProgramEntry, make_empty_program()});
+  return testing::make_zip(metadata);
 }
 
 std::vector<uint8_t> make_tensor_package(
@@ -90,30 +95,27 @@ std::vector<uint8_t> make_tensor_package(
     op_inputs.push_back(tensor_arg(name));
     const std::vector<flatbuffers::Offset<native_backend::Output>> outputs = {
         native_backend::CreateOutputDirect(builder, name)};
-    nodes.push_back(
-        native_backend::CreateNodeDirect(
-            builder,
-            name,
-            native_backend::OpKind::PLACEHOLDER,
-            "",
-            nullptr,
-            &outputs));
+    nodes.push_back(native_backend::CreateNodeDirect(
+        builder,
+        name,
+        native_backend::OpKind::PLACEHOLDER,
+        "",
+        nullptr,
+        &outputs));
   }
   const std::vector<flatbuffers::Offset<native_backend::Output>> op_outputs = {
       native_backend::CreateOutputDirect(builder, "output")};
   const std::vector<flatbuffers::Offset<native_backend::NamedArgument>>
       results = {tensor_arg("output")};
-  nodes.push_back(
-      native_backend::CreateNodeDirect(
-          builder,
-          "output",
-          native_backend::OpKind::CALL_FUNCTION,
-          "test.op",
-          &op_inputs,
-          &op_outputs));
-  nodes.push_back(
-      native_backend::CreateNodeDirect(
-          builder, "return", native_backend::OpKind::OUTPUT, "", &results));
+  nodes.push_back(native_backend::CreateNodeDirect(
+      builder,
+      "output",
+      native_backend::OpKind::CALL_FUNCTION,
+      "test.op",
+      &op_inputs,
+      &op_outputs));
+  nodes.push_back(native_backend::CreateNodeDirect(
+      builder, "return", native_backend::OpKind::OUTPUT, "", &results));
   const auto output_name = builder.CreateString("output");
   values.push_back(
       native_backend::CreateTensorValue(builder, output_name, metadata));
@@ -351,6 +353,28 @@ TEST(ModelTest, LoadsAndCreatesAnIsolatedSession) {
   EXPECT_FALSE(session.is_prepared("missing"));
   EXPECT_THROW(session.prepare("missing"), std::invalid_argument);
   EXPECT_THROW(session.release("missing"), std::invalid_argument);
+}
+
+TEST(ModelTest, ReadsMetadataByName) {
+  const std::string json =
+      R"({"model":"phonon","sample_rate":24000,"temperature":0.3,"ids":[1,5]})";
+  Model model = Model::load_bytes(make_empty_package({
+      {kMetadataEntry, {json.begin(), json.end()}},
+  }));
+
+  EXPECT_EQ(model.metadata_string("model"), "phonon");
+  EXPECT_EQ(model.metadata_int("sample_rate"), 24000);
+  EXPECT_EQ(model.metadata_double("sample_rate"), 24000.0);
+  EXPECT_EQ(model.metadata_double("temperature"), 0.3);
+  EXPECT_EQ(model.metadata_ints("ids"), (std::vector<int64_t>{1, 5}));
+
+  EXPECT_FALSE(model.metadata_int("missing"));
+  EXPECT_FALSE(model.metadata_ints("missing"));
+  EXPECT_THROW(model.metadata_int("model"), std::runtime_error);
+  EXPECT_THROW(model.metadata_ints("sample_rate"), std::runtime_error);
+
+  Model moved = std::move(model);
+  EXPECT_THROW(model.metadata_string("model"), std::logic_error); // NOLINT
 }
 
 TEST(ModelTest, RejectsMalformedBytes) {
