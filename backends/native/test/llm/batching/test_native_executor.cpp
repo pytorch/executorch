@@ -129,6 +129,7 @@ class PreparedStub final : public batching::PreparedInput {
 } // namespace
 
 TEST(NativeExecutorCreateTest, RefusesAMissingEngine) {
+  executorch::runtime::runtime_init();
   EXPECT_EQ(
       ptn::NativeExecutor::create({.model_path = "unused.ptn"}).error(),
       executorch::runtime::Error::InvalidArgument);

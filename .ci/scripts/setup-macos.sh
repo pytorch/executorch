@@ -60,6 +60,8 @@ function write_sccache_stub() {
 install_sccache() {
   # Use existing S3 cache bucket for self-hosted MacOS runner
   export SCCACHE_BUCKET=ossci-compiler-cache-circleci-v2
+  # sccache 0.16.0, which PyTorch's macOS build now installs on the shared runners,
+  # does not start without a region; 0.4.1 reads it too
   export SCCACHE_REGION="${SCCACHE_REGION:-us-east-1}"
   export SCCACHE_S3_KEY_PREFIX=executorch
   export SCCACHE_IDLE_TIMEOUT=0

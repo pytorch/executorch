@@ -347,7 +347,7 @@ def _pool_kernel_args(program, node, output_value) -> tuple | None:
             return None
         pairs.append(pair)
     kernel, stride, padding = pairs
-    if get_arg(node, "ceil_mode") or min(*kernel, *stride) == 0:
+    if min(*kernel, *stride) == 0:
         return None
     if any(pad > window // 2 for pad, window in zip(padding, kernel)):
         return None
@@ -356,6 +356,7 @@ def _pool_kernel_args(program, node, output_value) -> tuple | None:
         or input_value.shape[3] != output_value.shape[3]
     ):
         return None
+    # Ceil-mode max pooling is equivalent when it adds no output windows.
     if any(
         (size + 2 * pad - window) // step + 1 != out_size
         for size, pad, window, step, out_size in zip(
@@ -392,7 +393,7 @@ def _lower_max_pool2d(program, node) -> bool:
 
 
 def _lower_avg_pool2d(program, node) -> bool:
-    if get_arg(node, "divisor_override") is not None:
+    if get_arg(node, "ceil_mode") or get_arg(node, "divisor_override") is not None:
         return False
     args = _pool_kernel_args(program, node, node.meta["val"])
     if args is None:
