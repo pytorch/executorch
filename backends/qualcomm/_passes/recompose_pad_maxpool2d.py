@@ -12,6 +12,7 @@ import torch
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 from executorch.exir.passes import dead_code_elimination_pass
+from torch._subclasses.fake_tensor import get_fake_mode
 
 
 def add_fake_tensor_to_node(padding_node, input_shape, padding_args, dtype, fake_mode):
@@ -110,7 +111,7 @@ class RecomposePadMaxPool2d(ExportPass):
                         input_node.meta["val"].shape,
                         padding,
                         input_node.meta["val"].dtype,
-                        input_node.meta["val"].fake_mode,
+                        get_fake_mode(input_node.meta["val"]),
                     )
                     if quant_attrs:
                         padding_node.meta["quant_attrs"] = node.meta["quant_attrs"]

@@ -26,7 +26,12 @@ from executorch.exir.pass_manager import ExportedProgramPassManager, PassManager
 from executorch.exir.passes import ScalarToTensorPass
 from executorch.exir.passes.pass_registry import PassRegistry
 from executorch.exir.program import to_edge
-from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+from torch._subclasses.fake_tensor import (
+    FakeTensor,
+    FakeTensorMode,
+    maybe_get_fake_constant,
+    set_fake_constant,
+)
 from torch.export import Dim, export, ExportedProgram
 from torch.export.graph_signature import InputKind, InputSpec, TensorArgument
 from torch.fx.experimental.proxy_tensor import make_fx
@@ -707,7 +712,7 @@ class TestPassBaseSymbolicInputs(unittest.TestCase):
         self.assertIsInstance(original_value, FakeTensor)
         assert isinstance(original_value, FakeTensor)
         constant = torch.randn(2, 3)
-        original_value.constant = constant
+        set_fake_constant(original_value, constant)
 
         new_graph_module = ExportPass()(graph_module).graph_module
         new_input = self._find_input_node(new_graph_module)
@@ -715,7 +720,7 @@ class TestPassBaseSymbolicInputs(unittest.TestCase):
 
         self.assertIsInstance(new_value, FakeTensor)
         assert isinstance(new_value, FakeTensor)
-        self.assertIs(new_value.constant, constant)
+        self.assertIs(maybe_get_fake_constant(new_value), constant)
         self.assertEqual(
             self._symbolic_input_shape(new_input),
             self._symbolic_input_shape(original_input),

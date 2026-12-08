@@ -22,6 +22,7 @@ from torchao.quantization.pt2e.quantizer import (
     SharedQuantizationSpec,
 )
 from torchao.quantization.pt2e.utils import get_new_attr_name_with_prefix
+from torch._subclasses.fake_tensor import get_fake_mode
 
 __all__ = [
     "OP_TO_ANNOTATOR",
@@ -214,7 +215,7 @@ def _convert_scalars_to_attrs(model: torch.fx.GraphModule) -> torch.fx.GraphModu
             tensor_constant_name = get_new_attr_name(model)
             scalar_tensor = torch.tensor(args[i], dtype=n.meta["val"].dtype)
             model.register_buffer(tensor_constant_name, scalar_tensor)
-            fake_mode = n.meta["val"].fake_mode
+            fake_mode = get_fake_mode(n.meta["val"])
             with model.graph.inserting_before(n):
                 get_attr_node = model.graph.create_node(
                     "get_attr", tensor_constant_name, (), {}

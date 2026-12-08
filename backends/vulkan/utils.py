@@ -20,7 +20,7 @@ from executorch.exir.backend.canonical_partitioners.config_partitioner import (
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
 from executorch.exir.tensor import TensorSpec
 from torch._export.utils import is_buffer, is_lifted_tensor_constant, is_param
-from torch._subclasses.fake_tensor import FakeTensor, FakeTensorConverter
+from torch._subclasses.fake_tensor import FakeTensor, get_fake_mode
 from torch.export import ExportedProgram
 from torch.export.exported_program import InputKind
 from torch.export.graph_signature import TensorArgument
@@ -2077,10 +2077,9 @@ def align_width_and_update_state_dict(
     if added_padding or force_update:
         update_program_state_dict(ep, node.name, aligned_tensor)
         # FakeTensor needs to match updated tensor
-        cur_fake_tensor = node.meta["val"]
-        node.meta["val"] = FakeTensorConverter().from_real_tensor(
-            cur_fake_tensor.fake_mode,
-            aligned_tensor,
+        fake_mode = get_fake_mode(node.meta["val"])
+        node.meta["val"] = fake_mode.fake_tensor_converter.from_real_tensor(
+            fake_mode, aligned_tensor
         )
 
     return aligned_tensor

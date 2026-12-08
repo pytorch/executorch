@@ -19,6 +19,7 @@ from executorch.backends.cadence.aot.quantizer.utils import (
 from executorch.backends.cadence.aot.utils import is_depthwise_conv
 from torch import fx
 from torch._ops import OpOverload
+from torch._subclasses.fake_tensor import get_fake_mode, set_fake_constant
 
 DQ_PER_TENSOR: OpOverload = torch.ops.quantized_decomposed.dequantize_per_tensor.default
 DQ_PER_CHANNEL: OpOverload = (
@@ -162,10 +163,12 @@ def add_constant_placeholder(
             node = ep.graph.placeholder(fqn)
         spec_idx = len(specs)
 
-    fake_mode = like_node.meta["val"].fake_mode if "val" in like_node.meta else None
+    fake_mode = (
+        get_fake_mode(like_node.meta["val"]) if "val" in like_node.meta else None
+    )
     if fake_mode is not None:
         node.meta["val"] = fake_mode.from_tensor(tensor, static_shapes=True)
-        node.meta["val"].constant = tensor
+        set_fake_constant(node.meta["val"], tensor)
     else:
         node.meta["val"] = tensor
 
@@ -284,7 +287,7 @@ def insert_node_with_meta(
     with gm.graph.inserting_before(insert_before):
         node = gm.graph.call_function(op, args, kwargs or {})
     assert "val" in like_node.meta
-    fake_mode = like_node.meta["val"].fake_mode
+    fake_mode = get_fake_mode(like_node.meta["val"])
     assert fake_mode is not None
 
     def _resolve(x: Any) -> Any:

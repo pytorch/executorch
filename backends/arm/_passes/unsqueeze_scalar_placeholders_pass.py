@@ -12,6 +12,7 @@ from executorch.exir import ExportedProgram
 from executorch.exir.pass_base import ExportPass, PassResult
 from torch._export.utils import is_buffer, is_param
 from torch.export.graph_signature import InputKind
+from torch._subclasses.fake_tensor import get_fake_mode
 
 
 class UnsqueezeScalarPlaceholdersPass(ArmPass):
@@ -79,7 +80,7 @@ class UnsqueezeScalarPlaceholdersPass(ArmPass):
 
                 # update or create entry in state_dict, recreate fake
                 self.exported_program.state_dict[name] = tensor
-                node.meta["val"] = node.meta["val"].fake_mode.from_tensor(
+                node.meta["val"] = get_fake_mode(node.meta["val"]).from_tensor(
                     tensor, static_shapes=True
                 )
                 modified = True

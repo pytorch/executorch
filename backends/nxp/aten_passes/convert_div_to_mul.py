@@ -15,6 +15,7 @@ from torch.ao.quantization.fx.utils import get_new_attr_name_with_prefix
 from torch.export.unflatten import _assign_attr, _AttrKind
 from torch.fx import GraphModule, Node
 from torch.fx.passes.infra.pass_base import PassBase, PassResult
+from torch._subclasses.fake_tensor import get_fake_mode
 
 
 class ConvertDivToMulPass(PassBase):
@@ -123,7 +124,7 @@ class ConvertDivToMulPass(PassBase):
             _AttrKind.PARAMETER,
         )
 
-        fake_mode = div_node.meta["val"].fake_mode
+        fake_mode = get_fake_mode(div_node.meta["val"])
         with self.graph_module.graph.inserting_before(div_node):
             get_attr_node = self.graph_module.graph.create_node(
                 "get_attr", tensor_name, (), {}

@@ -35,7 +35,11 @@ from executorch.exir.error import ExportError, ExportErrorType
 from torch import fx
 from torch._dispatch.python import enable_python_dispatcher
 from torch._subclasses import FakeTensorMode, UnsupportedFakeTensorException
-from torch._subclasses.fake_tensor import FakeTensor
+from torch._subclasses.fake_tensor import (
+    FakeTensor,
+    maybe_get_fake_constant,
+    maybe_get_fake_mode,
+)
 from torch._subclasses.functional_tensor import FunctionalTensor, FunctionalTensorMode
 from torch.export import ExportedProgram
 from torch.export.graph_signature import ConstantArgument
@@ -123,7 +127,7 @@ def _leaf_symbolic_snapshot(value: Argument) -> Any:
         return scalar_snapshot
 
     if isinstance(value, FakeTensor):
-        if value.constant is not None:
+        if maybe_get_fake_constant(value) is not None:
             return None
         dims = []
         has_symbolic_dim = False
@@ -404,9 +408,10 @@ class _ExportPassBase(PassBase):
                     self.root.add_module(name_submodule, a)
                     self.submodules[a] = name_submodule
             elif isinstance(a, FakeTensor):
-                if not hasattr(a, "constant") or a.constant is None:
+                constant = maybe_get_fake_constant(a)
+                if constant is None:
                     raise ExportPassBaseError(f"Cannot add {a} to graph.")
-                a = a.constant
+                a = constant
             elif isinstance(a, torch.SymInt):
                 if a.node.constant is not None:
                     return a.node.constant
@@ -699,8 +704,8 @@ class _ExportPassBase(PassBase):
         def extract_input(node: torch.fx.Node) -> Optional[FakeTensor]:
             if "val" in node.meta:
                 fake = node.meta["val"]
-                if hasattr(fake, "constant") and fake.constant is not None:
-                    return fake.constant
+                if (constant := maybe_get_fake_constant(fake)) is not None:
+                    return constant
                 return fake
             elif tensor_meta := node.meta.get("tensor_meta"):
                 assert self.fake_tensor_mode is not None
@@ -949,10 +954,11 @@ class _ExportPassBase(PassBase):
         fake_tensor_mode = None
         for i in inputs:
             if isinstance(i, FakeTensor):
+                mode = maybe_get_fake_mode(i)
                 assert (
-                    fake_tensor_mode is None or fake_tensor_mode is i.fake_mode
+                    fake_tensor_mode is None or fake_tensor_mode is mode
                 ), "Multiple fake tensor mode detected."
-                fake_tensor_mode = i.fake_mode
+                fake_tensor_mode = mode
         if fake_tensor_mode is None:
             fake_tensor_mode = FakeTensorMode(allow_non_fake_inputs=True)
             dispatcher_mode = nullcontext()  # type: ignore[assignment]

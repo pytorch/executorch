@@ -26,7 +26,7 @@ from executorch.backends.cuda.tests.routing_test_utils import (
     backend_graphs as _backend_graphs,
     LOWERING_APIS as _APIS,
 )
-from torch._subclasses.fake_tensor import FakeTensorMode
+from torch._subclasses.fake_tensor import FakeTensorMode, get_fake_mode
 
 _PASS_LOGGER = "executorch.backends.cuda.triton.replacement_pass"
 
@@ -250,7 +250,7 @@ class ConvRoutingTest(_PassTest):
                     if n.op == "call_function" and "conv" in str(n.target)
                 )
                 val = conv.meta["val"]
-                with val.fake_mode:
+                with get_fake_mode(val):
                     conv.meta["val"] = torch.empty_strided(
                         size, strides, dtype=val.dtype, device=val.device
                     )

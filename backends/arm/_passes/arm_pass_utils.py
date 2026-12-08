@@ -30,7 +30,11 @@ from torch._export.utils import (
     is_param,
 )
 from torch._ops import OpOverload
-from torch._subclasses.fake_tensor import FakeTensor
+from torch._subclasses.fake_tensor import (
+    FakeTensor,
+    get_fake_mode,
+    maybe_get_fake_constant,
+)
 from torch.export.graph_signature import InputKind
 
 _Dim = int | torch.SymInt
@@ -358,7 +362,7 @@ def _get_constant_scalar_value(value) -> float | None:
 
     # Export can also retain a real compile-time value on a FakeTensor constant.
     meta_value = value.meta.get("val")
-    constant = getattr(meta_value, "constant", None)
+    constant = maybe_get_fake_constant(meta_value)
     scalar = _tensor_constant_to_float(constant)
     if scalar is not None:
         return scalar
@@ -846,4 +850,7 @@ def permute_fake_tensor_metadata(
         device="meta",
         requires_grad=fake_tensor.requires_grad,
     )
-    return FakeTensor(fake_tensor.fake_mode, meta_tensor, fake_tensor.fake_device)
+    fake_mode = get_fake_mode(fake_tensor)
+    return fake_mode.fake_tensor_converter.from_meta_and_device(
+        fake_mode, meta_tensor, fake_tensor.device
+    )
