@@ -16,6 +16,7 @@ from executorch.exir.passes import dead_code_elimination_pass
 from torch import fx
 from torch.ops import aten as aten
 from torchao.quantization.pt2e.utils import get_new_attr_name_with_prefix
+from torch._subclasses.fake_tensor import get_fake_mode
 
 
 @dataclass(frozen=True)
@@ -122,7 +123,7 @@ class LiftConstantScalarOperands(ExportPass):
     ) -> fx.Node:
         gm.register_buffer(tensor_constant.name, tensor_constant.tensor)
 
-        fake_mode = node.meta["val"].fake_mode
+        fake_mode = get_fake_mode(node.meta["val"])
         with gm.graph.inserting_before(node):
             get_attr_node = gm.graph.get_attr(tensor_constant.name)
             get_attr_node.meta["val"] = fake_mode.from_tensor(tensor_constant.tensor)

@@ -22,6 +22,7 @@ from torch.fx.passes.utils.source_matcher_utils import (
 )
 from torchao.quantization.pt2e import ObserverOrFakeQuantize
 from torchao.quantization.pt2e.quantizer.quantizer import Q_ANNOTATION_KEY
+from torch._subclasses.fake_tensor import get_fake_mode
 
 
 def copy_node_metadata(dest_node: fx.Node, src_node: fx.Node) -> None:
@@ -150,7 +151,7 @@ def create_zero_bias_int32(
     )
 
     if "val" in weight_node.meta:
-        fake_mode = weight_node.meta["val"].fake_mode
+        fake_mode = get_fake_mode(weight_node.meta["val"])
         if fake_mode is not None:
             with fake_mode:
                 fake_bias = torch.zeros([bias_shape], dtype=torch.int32)

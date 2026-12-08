@@ -65,6 +65,7 @@ from executorch.exir.dialects.edge._ops import EdgeOpOverload
 from executorch.exir.passes.constant_prop_pass import constant_prop_pass
 from torch._guards import detect_fake_mode
 from torch.export.exported_program import ExportedProgram
+from torch._subclasses.fake_tensor import set_fake_constant
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -239,7 +240,7 @@ def _write_constant(
     )
     if fake_mode is not None:
         node.meta["val"] = fake_mode.from_tensor(value, static_shapes=True)
-        node.meta["val"].constant = value
+        set_fake_constant(node.meta["val"], value)
     else:
         node.meta["val"] = value
     return True

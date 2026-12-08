@@ -20,6 +20,7 @@ from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 
 from torch.export import ExportedProgram
+from torch._subclasses.fake_tensor import maybe_get_fake_mode
 
 # Mirrors kIm2colMinCOut in Convolution.cpp. At or above this output channel
 # count, should_use_conv2d_im2col() selects the im2col + GEMM path on every
@@ -29,7 +30,7 @@ _IM2COL_MIN_C_OUT = 128
 
 
 def _reshape_fake(val: torch.Tensor, sizes: List[int]) -> torch.Tensor:
-    fake_mode = getattr(val, "fake_mode", None)
+    fake_mode = maybe_get_fake_mode(val)
     if fake_mode is None:
         return val.reshape(sizes)
     with fake_mode:

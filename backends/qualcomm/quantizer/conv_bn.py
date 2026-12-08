@@ -46,6 +46,7 @@ from torchao.quantization.pt2e.quantizer import QuantizationAnnotation
 
 from .qconfig import QuantizationConfig
 from .rules import _is_annotated, _mark_nodes_as_annotated, Q_ANNOTATION_KEY
+from torch._subclasses.fake_tensor import get_fake_mode
 
 # Only the overloads torchao's `_fuse_conv_bn_qat` / `_fold_conv_bn_qat` can
 # actually match. Both trace their patterns from `F.conv1d`, `F.conv2d`,
@@ -126,7 +127,7 @@ def _materialize_conv_bias(gm: GraphModule, conv: Node) -> Optional[Node]:
     gm.register_parameter(name, torch.nn.Parameter(zeros, requires_grad=False))
     with gm.graph.inserting_before(conv):
         bias = gm.graph.get_attr(name)
-    bias.meta["val"] = val.fake_mode.from_tensor(zeros, static_shapes=True)
+    bias.meta["val"] = get_fake_mode(val).from_tensor(zeros, static_shapes=True)
 
     args[2] = bias
     conv.args = tuple(args)

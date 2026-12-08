@@ -18,6 +18,7 @@ from executorch.exir.pass_base import ExportPass, PassResult
 from torch.fx import GraphModule, Node
 from torch.fx.node import Argument
 from torchao.quantization.pt2e.utils import get_new_attr_name_with_prefix
+from torch._subclasses.fake_tensor import get_fake_mode
 
 
 class ScalarsToAttributePass(ArmPass):
@@ -100,7 +101,7 @@ class ScalarsToAttributePass(ArmPass):
                 dtype=output_fake_tensor.dtype,
             ).reshape((1,) * biggest_rank)
             graph_module.register_buffer(tensor_constant_name, float_tensor)
-            fake_mode = n.meta["val"].fake_mode
+            fake_mode = get_fake_mode(n.meta["val"])
 
             with graph_module.graph.inserting_before(n):
                 get_attr_node = graph_module.graph.create_node(

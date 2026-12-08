@@ -10,6 +10,7 @@ from executorch.exir.dialects.edge._ops import EdgeOpOverload
 from executorch.exir.pass_base import ExportPass, PassResult
 
 from .utils import copy_meta
+from torch._subclasses.fake_tensor import get_fake_mode
 
 
 class DecomposeDiagonal(ExportPass):
@@ -89,7 +90,7 @@ class DecomposeDiagonal(ExportPass):
     ):
         """Build the decomposed graph: permute → view → arange → index_select."""
         meta = node.meta
-        fake_mode = meta["val"].fake_mode
+        fake_mode = get_fake_mode(meta["val"])
 
         with graph.inserting_before(node):
             # Step 1: Permute dim1, dim2 to last positions (if needed)

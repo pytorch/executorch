@@ -15,6 +15,7 @@ from torch._export.utils import (
     is_lifted_tensor_constant,
     is_param,
 )
+from torch._subclasses.fake_tensor import maybe_get_fake_constant
 
 
 def get_attr_from_target(graph_module: torch.fx.GraphModule, target: str) -> Any:
@@ -174,7 +175,7 @@ def is_constant(
     # breakage happened:
     # pytorch/torch/_export/passes/lift_constant_tensor_pass.py
     if is_parameter(tensor, edge_program):
-        return tensor.meta["val"].constant is not None
+        return maybe_get_fake_constant(tensor.meta["val"]) is not None
 
     return False
 

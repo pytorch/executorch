@@ -27,6 +27,7 @@ from torch._export.utils import (
 from torch._guards import detect_fake_mode
 from torch.export.exported_program import ExportedProgram
 from torch.fx.passes.infra.pass_base import PassBase, PassResult
+from torch._subclasses.fake_tensor import set_fake_constant
 
 
 _QAT_CONV_TARGETS: tuple[Any, ...] = (
@@ -85,7 +86,7 @@ def _write_param_or_buffer(
         )
         if fake_mode is not None:
             node.meta["val"] = fake_mode.from_tensor(value, static_shapes=True)
-            node.meta["val"].constant = value
+            set_fake_constant(node.meta["val"], value)
         return True
     return False
 

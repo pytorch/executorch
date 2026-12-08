@@ -13,6 +13,7 @@ from executorch.backends.qualcomm.partition.utils import get_backend_info
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 from executorch.exir.passes import dead_code_elimination_pass
+from torch._subclasses.fake_tensor import maybe_get_fake_constant
 
 
 def _is_node(node):
@@ -331,7 +332,7 @@ class RecomposeRmsNorm(ExportPass):
 
                 eps = rms_norm_pattern[4].args[1]
                 if isinstance(eps, torch.fx.Node):
-                    eps = eps.meta["val"].constant
+                    eps = maybe_get_fake_constant(eps.meta["val"])
                     if eps is None:
                         continue
                     eps = eps.item()

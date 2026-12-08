@@ -44,6 +44,7 @@ from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
 from executorch.exir.pass_base import PassResult
 from torch.fx.passes.infra.pass_base import PassBase
+from torch._subclasses.fake_tensor import get_fake_mode
 
 # A map to represent ops that:
 # (a) are functionally equivalent; and
@@ -2359,7 +2360,7 @@ class ReplaceMulTensorWithMulAndFullOpsPass(RemoveOrReplacePassInterface):
             )
             full_node.meta = node.meta.copy()
             # Create a proper FakeTensor for metadata instead of Python list
-            fake_mode = node.meta["val"].fake_mode
+            fake_mode = get_fake_mode(node.meta["val"])
             if fake_mode is not None:
                 with fake_mode:
                     full_node.meta["val"] = torch.full(

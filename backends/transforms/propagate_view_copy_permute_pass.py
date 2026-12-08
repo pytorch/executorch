@@ -38,7 +38,7 @@ from executorch.backends.transforms.utils import (
 from executorch.exir import ExportedProgram
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
-from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode, get_fake_mode
 from torch.fx.node import map_arg
 
 
@@ -211,7 +211,7 @@ class PropagateViewCopyPermutePass(ExportPass, ABC):
         kwargs = map_arg(node.kwargs, lambda input_node: input_node.meta["val"])
         fake_mode = next(
             (
-                value.fake_mode
+                get_fake_mode(value)
                 for input_node in node.all_input_nodes
                 if isinstance((value := input_node.meta.get("val")), FakeTensor)
             ),

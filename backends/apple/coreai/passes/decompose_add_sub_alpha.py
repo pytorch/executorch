@@ -11,6 +11,7 @@ from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
 from executorch.exir.pass_base import PassResult
 from torch.fx import GraphModule, Node
+from torch._subclasses.fake_tensor import get_fake_mode
 
 _ADD_SUB = (
     torch.ops.aten.add.Tensor,
@@ -71,7 +72,7 @@ def _scale_tensor(graph_module: GraphModule, node: Node, alpha) -> Node:
     out_dtype = node.meta["val"].dtype
     other = node.args[1]
     other_val = other.meta["val"]
-    fake_mode = other_val.fake_mode
+    fake_mode = get_fake_mode(other_val)
 
     if isinstance(node.target, EdgeOpOverload):
         mul_op = exir_ops.edge.aten.mul.Tensor

@@ -14,6 +14,7 @@ from torch.ao.quantization.fx.utils import get_new_attr_name_with_prefix
 from torch.export.unflatten import _assign_attr, _AttrKind
 from torch.fx import GraphModule, Node
 from torch.fx.passes.infra.pass_base import PassBase, PassResult
+from torch._subclasses.fake_tensor import get_fake_mode
 
 # aten.conv1d args: (input_node, weight_node, bias_node, stride, padding, dilation, groups)
 Conv1dArgs = tuple[Node, Node, (Node | None), list[int], list[int], list[int], int]
@@ -224,7 +225,9 @@ class ConvertConv1dToConv2dPass(PassBase):
         get_attr_node = self.graph_module.graph.create_node("get_attr", t_name, (), {})
         meta_val = node.meta.get("val") if hasattr(node, "meta") else None
         fake_mode = (
-            meta_val.fake_mode if isinstance(meta_val, FakeTensor) else FakeTensorMode()
+            get_fake_mode(meta_val)
+            if isinstance(meta_val, FakeTensor)
+            else FakeTensorMode()
         )
         get_attr_node.meta["val"] = fake_mode.from_tensor(t_node, static_shapes=True)
 
