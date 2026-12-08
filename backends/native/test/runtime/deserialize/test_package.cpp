@@ -157,6 +157,12 @@ TEST(PackageTest, LeavesPaddingOutOfItsConstants) {
   EXPECT_FALSE(package.constant_info("__padding__.0"));
 }
 
+TEST(PackageTest, RejectsStringMetadataInProgramWeights) {
+  const TempPackage file(
+      make_safetensors(R"({"__metadata__":{"format":"pt"}})", ""), {}, "{}");
+  EXPECT_THROW(Package::load(file.path()), std::runtime_error);
+}
+
 TEST(PackageTest, RefusesAnAliasKeyNamingPadding) {
   const TempPackage file({}, {}, R"({"__padding__.0":"weight"})");
   EXPECT_THROW(Package::load(file.path()), std::runtime_error);
@@ -184,7 +190,7 @@ TEST(PackageTest, ReadsMetadataByName) {
   const TempPackage file(
       {},
       {{kMetadataEntry,
-        R"({"get_n_caches":2,"get_windows":[0,4096],"arch":"llama","tied":true})"}});
+        R"({"get_n_caches":2,"get_windows":[0,4096],"arch":"llama","tied":true,"temperature":0.3})"}});
   const Package package = Package::load(file.path());
 
   EXPECT_EQ(package.metadata_int("get_n_caches"), 2);
@@ -196,11 +202,42 @@ TEST(PackageTest, ReadsMetadataByName) {
   EXPECT_THROW(package.metadata_ints("get_n_caches"), std::runtime_error);
   EXPECT_THROW(package.metadata_int("arch"), std::runtime_error);
   EXPECT_THROW(package.metadata_int("tied"), std::runtime_error);
+  EXPECT_EQ(package.metadata_string("arch"), "llama");
+  EXPECT_EQ(package.metadata_string("missing"), std::nullopt);
+  EXPECT_THROW(package.metadata_string("tied"), std::runtime_error);
+  EXPECT_THROW(package.metadata_string("get_n_caches"), std::runtime_error);
+  EXPECT_THROW(package.metadata_string("get_windows"), std::runtime_error);
+  EXPECT_EQ(package.metadata_double("temperature"), 0.3);
+  EXPECT_EQ(package.metadata_double("get_n_caches"), 2.0);
+  EXPECT_EQ(package.metadata_double("missing"), std::nullopt);
+  EXPECT_THROW(package.metadata_double("arch"), std::runtime_error);
+  EXPECT_THROW(package.metadata_double("tied"), std::runtime_error);
+  EXPECT_THROW(package.metadata_double("get_windows"), std::runtime_error);
   EXPECT_NO_THROW(package.verify());
 
   const TempPackage none;
+  const Package no_metadata = Package::load(none.path());
+  EXPECT_EQ(no_metadata.metadata_int("get_n_caches"), std::nullopt);
+  EXPECT_EQ(no_metadata.metadata_string("arch"), std::nullopt);
+  EXPECT_EQ(no_metadata.metadata_strings("dflash.target_taps"), std::nullopt);
+}
+
+TEST(PackageTest, ReadsStringListMetadata) {
+  const TempPackage file(
+      {},
+      {{kMetadataEntry,
+        R"({"dflash.target_taps":["blk.2.inp","blk.14.inp"],)"
+        R"("empty":[],"scalar":"","mixed":["a",1]})"}});
+  const Package package = Package::load(file.path());
+
   EXPECT_EQ(
-      Package::load(none.path()).metadata_int("get_n_caches"), std::nullopt);
+      package.metadata_strings("dflash.target_taps"),
+      (std::vector<std::string>{"blk.2.inp", "blk.14.inp"}));
+  EXPECT_EQ(package.metadata_strings("empty"), std::vector<std::string>{});
+  EXPECT_EQ(package.metadata_strings("missing"), std::nullopt);
+  EXPECT_EQ(package.metadata_string("scalar"), "");
+  EXPECT_THROW(package.metadata_strings("scalar"), std::runtime_error);
+  EXPECT_THROW(package.metadata_strings("mixed"), std::runtime_error);
 }
 
 TEST(PackageTest, RejectsMalformedMetadata) {

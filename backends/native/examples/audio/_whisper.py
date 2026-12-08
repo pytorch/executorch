@@ -26,25 +26,27 @@ into one ``.ptn`` for the native runtime:
   ``cache_position`` in-graph, so there is no attention-mask input. Cross K/V
   reach the decoder as ordinary inputs reused throughout decoding.
 
-Reports which operators the native partitioner leaves behind, like
-``export_hf_llm``. ``--dump_dir`` additionally writes the example mel input
+With ``--diagnostics``, report which operators the native partitioner leaves
+behind. ``--dump-dir`` also writes the example mel input
 and an eager greedy transcript (``input_features.bin``, ``prompt_ids.txt``,
 ``expected_ids.txt``) for the ``examples/audio`` runner.
 """
 
 from __future__ import annotations
 
-import argparse
 import logging
 import os
+import shutil
+from pathlib import Path
 
 import torch
 import torch.nn as nn
+from executorch.backends.native.examples.audio.audio_package import audio_package
 from executorch.backends.native.examples.hf_llm.hf_utils import (
     PositionedStaticLayer,
     report_lowering,
 )
-from executorch.exir.native import to_native
+from executorch.exir.native import NativeProgramManager
 from torch.export import Dim, export, ExportedProgram
 from transformers import (
     AutoConfig,
@@ -381,58 +383,41 @@ def _dump_test_vectors(
     print(f"wrote test vectors to {dump_dir}")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--model",
-        default="openai/whisper-tiny",
-        help="Hugging Face model directory or hub ID.",
-    )
-    parser.add_argument(
-        "--random_weights",
-        action="store_true",
-        help="Use only the model's config, with random weights.",
-    )
-    parser.add_argument("--encoder_layers", type=int, default=0)
-    parser.add_argument("--decoder_layers", type=int, default=0)
-    parser.add_argument("--output", default="")
-    parser.add_argument(
-        "--dump_dir",
-        default="",
-        help="Also write runner test vectors (mel input, prompt, eager ids).",
-    )
-    parser.add_argument(
-        "--max_new_tokens",
-        type=int,
-        default=32,
-        help="Maximum new test-vector tokens, capped by the decoder context.",
-    )
-    args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO)
+def build_package(
+    model: str,
+    *,
+    random_weights: bool = False,
+    encoder_layers: int = 0,
+    decoder_layers: int = 0,
+    dump_dir: str = "",
+    max_new_tokens: int = 32,
+    diagnostics: bool = False,
+    assets_dir: Path | None = None,
+) -> NativeProgramManager:
     torch.manual_seed(0)
 
-    model = _load(
-        args.model, args.encoder_layers, args.decoder_layers, args.random_weights
-    )
-    example_features = example_input_features(model.config)
+    if assets_dir is not None:
+        tokenizer = cached_file(model, "tokenizer.json")
+        if tokenizer is None:
+            raise FileNotFoundError(f"{model}/tokenizer.json")
+        shutil.copyfile(tokenizer, assets_dir / "tokenizer.json")
+    whisper = _load(model, encoder_layers, decoder_layers, random_weights)
+    example_features = example_input_features(whisper.config)
     encoder, _cross_kv, _decoder, programs = build_exported_programs(
-        model, example_features
+        whisper, example_features
     )
-    for name, ep in programs.items():
-        report_lowering(ep, name)
+    if diagnostics:
+        for name, ep in programs.items():
+            report_lowering(ep, name)
 
-    if args.dump_dir:
+    if dump_dir:
         _dump_test_vectors(
-            args.dump_dir,
-            model,
+            dump_dir,
+            whisper,
             encoder,
             example_features,
-            args.max_new_tokens,
+            max_new_tokens,
         )
-    if args.output:
-        to_native(programs).save(args.output)
-        print(f"saved {args.output}")
-
-
-if __name__ == "__main__":
-    main()
+    if assets_dir is not None:
+        whisper.generation_config.save_pretrained(assets_dir)
+    return audio_package(programs, model="whisper", sample_rate=16000, format_version=1)

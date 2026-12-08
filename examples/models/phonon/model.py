@@ -33,7 +33,7 @@ from typing import Any, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
-from executorch.examples.models.llama.rope import rotate_half
+from executorch.examples.models.llama.rope import hf_rope, hf_rope_qk
 from torch import nn
 
 # Checkpoint tensors the official runtime drops: a training-only loss weighting
@@ -225,15 +225,6 @@ def rope_inv_freq(head_dim: int, max_period: float) -> torch.Tensor:
     half = head_dim // 2
     i = torch.arange(half, dtype=torch.float32)
     return 1.0 / torch.pow(torch.tensor(max_period, dtype=torch.float32), i / half)
-
-
-def hf_rope(x: torch.Tensor, positions: torch.Tensor, inv_freq: torch.Tensor):
-    """Rotate [batch, heads, sequence, channels] with HF's FP32 phases."""
-    freqs = positions[..., None].float() * inv_freq.float()
-    angles = torch.cat([freqs, freqs], -1)
-    cos = angles.cos().to(x.dtype).unsqueeze(1)
-    sin = angles.sin().to(x.dtype).unsqueeze(1)
-    return x * cos + rotate_half(x) * sin
 
 
 def interleaved_to_half_split(in_proj: torch.Tensor, num_heads: int) -> torch.Tensor:
@@ -695,6 +686,7 @@ class FlowLMStep(nn.Module):
         self.register_buffer(
             "rope_inv_freq", rope_inv_freq(cfg.head_dim, cfg.max_period)
         )
+        # Slicing FP32 positions avoids a runtime arange and cast on WebGPU.
         self.register_buffer(
             "rope_positions", torch.arange(cfg.max_context, dtype=torch.float32)
         )
@@ -720,8 +712,7 @@ class FlowLMStep(nn.Module):
         torch._check(start >= 0)
         torch._check(start + seq <= cfg.max_context)
         pos = self.rope_positions.narrow(0, start, seq)
-        q = hf_rope(q.transpose(1, 2), pos[None], self.rope_inv_freq).transpose(1, 2)
-        k = hf_rope(k.transpose(1, 2), pos[None], self.rope_inv_freq).transpose(1, 2)
+        q, k = hf_rope_qk(q, k, pos[None], self.rope_inv_freq, unsqueeze_dim=2)
         return torch.ops.llama.sdpa_with_kv_cache(
             q,
             k,
@@ -736,17 +727,18 @@ class FlowLMStep(nn.Module):
             None,
         )
 
-    def _attend_sdpa(self, i, q, k, v, input_pos):
-        cfg = self.cfg
-        seq = q.shape[1]
+    def _positions_and_mask(self, input_pos, seq):
         pos = input_pos + torch.arange(seq, dtype=torch.long, device=input_pos.device)
-        q = hf_rope(q.transpose(1, 2), pos[None], self.rope_inv_freq).transpose(1, 2)
-        k = hf_rope(k.transpose(1, 2), pos[None], self.rope_inv_freq).transpose(1, 2)
+        keys = torch.arange(self.cfg.max_context, dtype=torch.long, device=pos.device)
+        return pos, torch.where(keys[None, :] <= pos[:, None], 0.0, float("-inf"))
+
+    def _attend_sdpa(self, i, q, k, v, input_pos):
+        pos, mask = self._positions_and_mask(input_pos, q.shape[1])
+        q = hf_rope(q, pos[None], self.rope_inv_freq, unsqueeze_dim=2)
+        k = hf_rope(k, pos[None], self.rope_inv_freq, unsqueeze_dim=2)
         k_cache, v_cache = getattr(self, f"k_cache_{i}"), getattr(self, f"v_cache_{i}")
         k_cache.index_copy_(2, pos, k.transpose(1, 2))
         v_cache.index_copy_(2, pos, v.transpose(1, 2))
-        keys = torch.arange(cfg.max_context, dtype=torch.long, device=pos.device)
-        mask = torch.where(keys[None, :] <= pos[:, None], 0.0, float("-inf"))
         o = F.scaled_dot_product_attention(
             q.transpose(1, 2), k_cache, v_cache, attn_mask=mask
         )
@@ -773,8 +765,8 @@ class FlowLMStep(nn.Module):
             x = x + layer.self_attn.out_proj(o.reshape(1, seq, d))
             x = layer.feed_forward(x)
         h = self.out_norm(x[:, -1, :])
-        eos_logit = self.out_eos(h)
         latent = noise + self.flow_net(h, noise, self.t_cond)
+        eos_logit = self.out_eos(h)
         next_embeds = self.input_linear(latent).reshape(1, 1, d) + self.cond
         return latent, eos_logit, next_embeds
 
@@ -843,6 +835,15 @@ class MimiDecodeStep(nn.Module):
         self.register_buffer("band", band)
         self.register_buffer("ones_seen", torch.ones(1, 1, 1, t))
 
+    def _rope_window(self, q, k, k_state, positions):
+        """Return rotated queries, keys for attention, and keys for the next frame."""
+        q, k = hf_rope_qk(q, k, positions, self.inv_freq, unsqueeze_dim=2)
+        _, t, h, hd = q.shape
+        keys = torch.cat(
+            [k_state.reshape(h, -1, hd), k.reshape(t, h, hd).permute(1, 0, 2)], 1
+        )
+        return q.reshape(t, h, hd).permute(1, 0, 2), keys, keys
+
     def _attention(self, layer, x, k_state, v_state, seen_all, positions):
         cfg = self.cfg
         t, w, h, hd, d = (
@@ -856,13 +857,10 @@ class MimiDecodeStep(nn.Module):
         q = qkv[:, :d].reshape(1, t, h, hd)
         k = qkv[:, d : 2 * d].reshape(1, t, h, hd)
         v = qkv[:, 2 * d :].reshape(t, h, hd)
-        q = hf_rope(q.transpose(1, 2), positions, self.inv_freq).transpose(1, 2)
-        k = hf_rope(k.transpose(1, 2), positions, self.inv_freq).transpose(1, 2)
-        q, k = q.reshape(t, h, hd), k.reshape(t, h, hd)
-        keys = torch.cat([k_state.reshape(h, w, hd), k.permute(1, 0, 2)], 1)
+        q, attended_keys, keys = self._rope_window(q, k, k_state, positions)
         values = torch.cat([v_state.reshape(h, w, hd), v.permute(1, 0, 2)], 1)
         mask = self.band + (seen_all.reshape(1, w + t) - 1.0) * 1.0e30
-        scores = torch.bmm(q.permute(1, 0, 2), keys.transpose(1, 2)) * (hd**-0.5)
+        scores = torch.bmm(q, attended_keys.transpose(1, 2)) * (hd**-0.5)
         probs = torch.softmax(scores + mask, -1)
         o = torch.bmm(probs, values).permute(1, 0, 2).reshape(t, d)
         x = x + layer.layer_scale_1(layer.self_attn.out_proj(o))

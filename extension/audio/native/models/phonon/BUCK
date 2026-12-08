@@ -1,0 +1,41 @@
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
+load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
+
+oncall("executorch")
+
+fbcode_target(
+    _kind = runtime.cxx_library,
+    name = "phonon",
+    srcs = ["PhononModel.cpp"],
+    exported_headers = ["PhononModel.h"],
+    exported_deps = ["//executorch/extension/audio/native/tts:tts_model"],
+    deps = [
+        "//executorch/extension/audio/native/common:common",
+        "//executorch/extension/audio/native/models/components/flow_lm:flow_lm",
+        "//executorch/extension/audio/native/models/components/mimi:mimi",
+    ],
+    visibility = ["//executorch/extension/audio/native/..."],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "phonon_model_test",
+    srcs = ["test/PhononModelTest.cpp"],
+    deps = [":phonon"],
+)
+
+fbcode_target(
+    _kind = runtime.python_test,
+    name = "test_phonon_session",
+    srcs = ["test/test_phonon_session.py"],
+    env = {
+        "TOKENIZER_RESOURCES": "$(location //pytorch/tokenizers/test:resources)/resources",
+        "TTS_RUNNER": "$(location //executorch/examples/audio/native:tts_runner)",
+    },
+    target_compatible_with = ["ovr_config//cpu:x86_64", "ovr_config//os:linux"],
+    deps = [
+        "//executorch/extension/audio/native/models/components/test:flow_tts_fixture",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+        "fbsource//third-party/pypi/sentencepiece:sentencepiece",
+    ],
+)
