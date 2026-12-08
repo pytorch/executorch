@@ -25,9 +25,13 @@ from executorch.backends.mlx.helion import helion_target
 from executorch.backends.mlx.helion.interfaces import cache_attention, CACHE_ATTENTION
 from executorch.examples.models.muse_glimmer.helion_kernels import m5_max_offgraph_bf16
 
+#: The generated sources, beside the target modules in the checkout: an installed
+#: package does not ship them.
+HELION_KERNELS = Path(__file__).resolve().parents[1] / "helion_kernels"
+
 # (target module, its generated source, the dtype of its Q/K/V)
 TARGETS = tuple(
-    (m, Path(m.__file__).with_name(m.__name__.rsplit(".", 1)[1] + "_kernels.cpp"), d)
+    (m, HELION_KERNELS / (m.__name__.rsplit(".", 1)[1] + "_kernels.cpp"), d)
     for m, d in ((m5_max_offgraph_bf16, torch.bfloat16),)
 )
 CAPTURE = (
