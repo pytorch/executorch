@@ -119,7 +119,7 @@ class GetCoreAtenQuantizersTest(unittest.TestCase):
                 "add_scalar",
                 _Unary(lambda x: x + 1.0),
                 [vector],
-                aten.add.Tensor,
+                aten.add.Scalar,
                 fused_quant.add.Scalar,
             ),
             (
@@ -133,7 +133,7 @@ class GetCoreAtenQuantizersTest(unittest.TestCase):
                 "mul_scalar",
                 _Unary(lambda x: x * 2.0),
                 [vector],
-                aten.mul.Tensor,
+                aten.mul.Scalar,
                 fused_quant.mul.Scalar,
             ),
             (
@@ -147,7 +147,7 @@ class GetCoreAtenQuantizersTest(unittest.TestCase):
                 "sub_scalar",
                 _Unary(lambda x: x - 1.0),
                 [vector],
-                aten.sub.Tensor,
+                aten.sub.Scalar,
                 fused_quant.sub.Scalar,
             ),
             (
@@ -161,7 +161,7 @@ class GetCoreAtenQuantizersTest(unittest.TestCase):
                 "div_scalar",
                 _Unary(lambda x: x / 4.0),
                 [vector],
-                aten.div.Tensor,
+                aten.div.Scalar,
                 fused_quant.div.Scalar,
             ),
             (
