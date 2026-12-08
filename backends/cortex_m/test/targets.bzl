@@ -31,6 +31,10 @@ def define_operator_test_target(test, operators, is_fbcode):
             "{}/backends/cortex_m/tests/kernels:op_{}_test.cpp".format(executorch_root, test),
         ],
         platforms = CXX,
+        compatible_with = [] if test in ("dequantize_per_tensor", "quantize_per_tensor") else [
+            "ovr_config//cpu:arm32-embedded",
+            "ovr_config//cpu:arm32-embedded-fpu",
+        ],
         deps = [
             "//executorch/runtime/kernel:kernel_includes",
             "//executorch/kernels/test:test_util",
