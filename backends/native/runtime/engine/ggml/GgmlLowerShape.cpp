@@ -317,14 +317,37 @@ void GraphBuilder::lower_slice(const Node& node, bool copy) {
   int64_t end =
       int_arg(node, "end", 3, input.sizes[static_cast<size_t>(dim)], true);
   const int64_t step = int_arg(node, "step", 4, 1, true);
-  if (step != 1) {
-    throw std::runtime_error("ggml: slice step must be one");
+  if (step < 1) {
+    throw std::runtime_error("ggml: slice step must be positive");
   }
   const int64_t extent = input.sizes[static_cast<size_t>(dim)];
   start = std::clamp(start < 0 ? start + extent : start, int64_t{0}, extent);
   end = std::clamp(end < 0 ? end + extent : end, start, extent);
   std::vector<int64_t> sizes = input.sizes;
-  sizes[static_cast<size_t>(dim)] = end - start;
+  sizes[static_cast<size_t>(dim)] = (end - start + step - 1) / step;
+  if (step > 1) {
+    // A strided view of the contiguous [outer, extent, inner] tensor, copied
+    // out: ggml views keep the innermost stride, so `inner` may be 1.
+    ggml_context* ctx = instance_.context.get();
+    ggml_tensor* source = contiguous(input.tensor);
+    const auto inner = static_cast<int64_t>(checked_numel(std::vector<int64_t>(
+        input.sizes.begin() + dim + 1, input.sizes.end())));
+    const auto outer = static_cast<int64_t>(checked_numel(
+        std::vector<int64_t>(input.sizes.begin(), input.sizes.begin() + dim)));
+    const size_t element = ggml_element_size(source);
+    ggml_tensor* strided = ggml_view_3d(
+        ctx,
+        source,
+        inner,
+        sizes[static_cast<size_t>(dim)],
+        outer,
+        static_cast<size_t>(step * inner) * element,
+        static_cast<size_t>(extent * inner) * element,
+        static_cast<size_t>(start * inner) * element);
+    set_single_output(
+        node, TensorRef{reshape(ctx, ggml_cont(ctx, strided), sizes), sizes});
+    return;
+  }
   const std::optional<size_t> gdim =
       ggml_axis(input.sizes, static_cast<size_t>(dim));
   ggml_tensor* result = view_with_shape(

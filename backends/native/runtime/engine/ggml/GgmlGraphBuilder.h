@@ -319,6 +319,7 @@ class GraphBuilder {
   void lower(const Node& node);
   void lower_linear(const Node& node);
   void lower_row_gather(const Node& node);
+  void lower_index_select(const Node& node);
   void lower_expert_matmul(const Node& bmm, const Node& index);
   std::optional<std::pair<ValueId, int64_t>> repeated_tokens(
       ValueId mat2) const;
