@@ -152,6 +152,7 @@ class GgmlEngineHost final : public EngineHost {
 
   const std::string& name() const override;
   const std::string& device_name() const override;
+  ScalarType default_kv_dtype() const override;
 
   std::unique_ptr<EngineContext> create_context(
       std::shared_ptr<const Program> program,

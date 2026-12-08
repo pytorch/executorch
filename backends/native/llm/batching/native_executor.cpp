@@ -131,6 +131,14 @@ Result<std::unique_ptr<NativeExecutor>> NativeExecutor::create(
       return Error::InvalidProgram;
     }
 
+    state->host = config.make_host();
+    if (state->host == nullptr) {
+      ET_LOG(Error, "NativeExecutor: the host factory returned no engine");
+      return Error::InvalidArgument;
+    }
+    const auto kv_dtype =
+        config.kv_dtype ? *config.kv_dtype : state->host->default_kv_dtype();
+
     // Every resident session may fill its context, so the pool holds them
     // all; storage grows with the cells in use.
     auto built = cache::CacheFactory::global().build(
@@ -139,7 +147,7 @@ Result<std::unique_ptr<NativeExecutor>> NativeExecutor::create(
         *geometry,
         cache::CacheConfig{
             .capacity = config.max_sessions * state->max_session_tokens,
-            .kv_dtype = static_cast<int>(config.kv_dtype)});
+            .kv_dtype = static_cast<int>(kv_dtype)});
     if (!built.ok()) {
       ET_LOG(
           Error,
@@ -174,11 +182,6 @@ Result<std::unique_ptr<NativeExecutor>> NativeExecutor::create(
     if (state->guard->set_option(options) != Error::Ok ||
         options.get_option(cache::kCacheKeyOption, key) != Error::Ok) {
       return Error::Internal;
-    }
-    state->host = config.make_host();
-    if (state->host == nullptr) {
-      ET_LOG(Error, "NativeExecutor: the host factory returned no engine");
-      return Error::InvalidArgument;
     }
     state->context = state->host->create_context_with_options(
         state->program, state->package, {{cache::kCacheKeyOption, key}});

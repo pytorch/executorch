@@ -522,5 +522,5 @@ its storage grows with the cells in use. `--max-context` must fit the context
 length the package was exported with. The native worker serves text only and
 reads its weights from the `.ptn`: `--dflash`, `--pos-embed-path` and
 `--data-path` are rejected. `--native-device` picks `cpu` (default) or
-`gpu`, and `--native-kv-dtype` stores the cache as `fp32` (default) or
-`fp16`.
+`gpu`, and `--native-kv-dtype` stores the cache as `fp16` on a GPU and
+`fp32` on the CPU (`auto`, the default), or as `fp32` or `fp16`.

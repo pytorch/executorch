@@ -65,8 +65,9 @@ def _parse_args(argv=None):
     )
     parser.add_argument(
         "--native-kv-dtype",
-        choices=("fp32", "fp16"),
-        help="--backend native: the KV cache storage, fp32 by default.",
+        choices=("auto", "fp32", "fp16"),
+        help="--backend native: the KV cache storage; auto, the default, is "
+        "fp16 on a GPU and fp32 on the CPU.",
     )
     parser.add_argument("--dflash", action="store_true")
     parser.add_argument(

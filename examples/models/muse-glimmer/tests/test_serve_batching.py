@@ -219,6 +219,14 @@ def test_native_worker_takes_its_engine_options(arguments):
     assert "--native_kv_dtype" not in flags
 
 
+def test_native_worker_takes_the_auto_kv_dtype(arguments):
+    args = serve_batching._parse_args(
+        arguments + ["--backend", "native", "--native-kv-dtype", "auto"]
+    )
+    flags = dict(arg.split("=", 1) for arg in serve_batching._worker_command(args)[1:])
+    assert flags["--native_kv_dtype"] == "auto"
+
+
 def test_native_worker_keeps_its_default_engine_options(arguments):
     args = serve_batching._parse_args(arguments + ["--backend", "native"])
     flags = serve_batching._worker_command(args)
