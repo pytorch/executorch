@@ -101,3 +101,54 @@ fbcode_target(_kind = runtime.cxx_test,
         "ET_PREFILL_STATIC_PATH": "$(location :prefill_fixtures[PrefillFixture_static.pte])",
     },
 )
+
+fbcode_target(_kind = runtime.python_library,
+    name = "export_kv_prefill_fixture_lib",
+    srcs = ["export_kv_prefill_fixture.py"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/examples/models/llama:llama_transformer",
+        "//executorch/examples/models/llama:transformer_modules",
+        "//executorch/exir:lib",
+        "//executorch/exir/passes:init_mutable_pass",
+        "//executorch/extension/llm/export:export_lib",
+    ],
+    visibility = [],
+)
+
+fbcode_target(_kind = runtime.python_binary,
+    name = "export_kv_prefill_fixture",
+    main_module = "executorch.extension.llm.runner.test.export_kv_prefill_fixture",
+    par_style = "xar",
+    deps = [":export_kv_prefill_fixture_lib"],
+    visibility = [],
+)
+
+fbcode_target(_kind = runtime.genrule,
+    name = "kv_prefill_fixtures",
+    cmd = "$(exe :export_kv_prefill_fixture) --outdir $OUT",
+    outs = {
+        "schedule.pte": ["schedule.pte"],
+        "attention_c8.pte": ["attention_c8.pte"],
+        "attention_c16.pte": ["attention_c16.pte"],
+    },
+    default_outs = ["."],
+    env = {"PYTORCH_DISABLE_JUSTKNOBS": "1"},
+)
+
+fbcode_target(_kind = runtime.cxx_test,
+    name = "test_kv_prefill_fixture",
+    srcs = ["test_kv_prefill_fixture.cpp"],
+    deps = [
+        "//executorch/extension/llm/runner:runner_lib",
+        "//executorch/extension/llm/runner/io_manager:io_manager",
+        "//executorch/extension/module:module",
+        "//executorch/kernels/portable:generated_lib",
+        "//executorch/runtime/platform:platform",
+    ],
+    env = {
+        "ET_KV_SCHEDULE_PATH": "$(location :kv_prefill_fixtures[schedule.pte])",
+        "ET_KV_EQUAL_CONTEXT_PATH": "$(location :kv_prefill_fixtures[attention_c8.pte])",
+        "ET_KV_LARGER_CONTEXT_PATH": "$(location :kv_prefill_fixtures[attention_c16.pte])",
+    },
+)
