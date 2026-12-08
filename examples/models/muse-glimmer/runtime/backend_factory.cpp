@@ -47,6 +47,10 @@ runtime::Result<MuseGlimmerBackend> create_muse_glimmer_backend(
         "Muse Glimmer native: --native_device must be cpu or gpu and "
         "--native_kv_dtype auto, fp32 or fp16");
     ET_CHECK_OR_RETURN_ERROR(
+        config.native_cpu_threads >= 0,
+        InvalidArgument,
+        "Muse Glimmer native: --native_cpu_threads must be nonnegative");
+    ET_CHECK_OR_RETURN_ERROR(
         config.data_path.empty() && config.pos_embed_path.empty(),
         InvalidArgument,
         "Muse Glimmer native: the .ptn holds the weights and serves text "
@@ -60,18 +64,24 @@ runtime::Result<MuseGlimmerBackend> create_muse_glimmer_backend(
       kv_dtype = config.native_kv_dtype == "fp16" ? ptn::ScalarType::Half
                                                   : ptn::ScalarType::Float;
     }
+    const ptn::GgmlEngineOptions options{
+        .device = device,
+        .dequantize_weight_only_for_testing =
+            config.native_dequantize_weight_only_for_testing};
     ET_ASSIGN_OR_RETURN(
         executor,
         ptn::NativeExecutor::create(
             {.model_path = config.model_path,
              .make_host =
-                 [device] {
-                   return ptn::GgmlEngineHost::create({.device = device});
-                 },
+                 [options] { return ptn::GgmlEngineHost::create(options); },
              .cache_backend_id = ptn::kGgmlCacheBackendId,
              .max_sessions = config.max_sessions,
              .max_session_tokens = config.max_session_tokens,
-             .kv_dtype = kv_dtype}));
+             .kv_dtype = kv_dtype,
+             .execution_policy = {
+                 .cpu_threads = config.native_cpu_threads,
+                 .f32_attention_kv_for_testing =
+                     config.native_f32_attention_kv_for_testing}}));
     const int32_t vocab = executor->vocab_size();
     ET_CHECK_OR_RETURN_ERROR(
         vocab > 200092 && config.bos_id < static_cast<uint64_t>(vocab),

@@ -43,6 +43,7 @@ struct NativeExecutorConfig {
   // historical FP32 storage.
   std::optional<ScalarType> kv_dtype = ScalarType::Float;
   std::string method = "forward";
+  EngineExecutionPolicy execution_policy = {};
 };
 
 class NativeExecutor final

@@ -524,3 +524,9 @@ reads its weights from the `.ptn`: `--dflash`, `--pos-embed-path` and
 `--data-path` are rejected. `--native-device` picks `cpu` (default) or
 `gpu`, and `--native-kv-dtype` stores the cache as `fp16` on a GPU and
 `fp32` on the CPU (`auto`, the default), or as `fp32` or `fp16`.
+`--native-cpu-threads` sets the Native context's CPU thread count (0 keeps
+the engine default). For testing, the worker's
+`--native_f32_attention_kv_for_testing` requires F32 inputs to off-graph
+attention. ggml supports this on CPU with an FP32 cache; it rejects a
+request on GPU or with an FP16 cache. It changes neither cache storage nor
+accumulation precision.
