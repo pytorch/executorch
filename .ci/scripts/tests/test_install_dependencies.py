@@ -408,6 +408,18 @@ class TestInstallDependencies(unittest.TestCase):
                     f"{source_version}+git{source_commit[:7]}", metadata.specifier
                 )
 
+    def test_timm_pins_match_the_jit_compatible_release(self):
+        pins = []
+        for relative in ("requirements-examples.txt", ".ci/docker/requirements-ci.txt"):
+            text = (ROOT / relative).read_text()
+            requirement = Requirement(
+                next(line for line in text.splitlines() if line.startswith("timm"))
+            )
+            self.assertIn("1.0.31", requirement.specifier)
+            self.assertNotIn("1.0.7", requirement.specifier)
+            pins.append(str(requirement.specifier))
+        self.assertEqual(pins[0], pins[1])
+
     def test_wheel_torchao_bound_is_the_same_for_every_train(self):
         version = self.installer.TORCHAO_NIGHTLY_VERSION
         major, minor = (int(part) for part in version.split(".")[:2])
