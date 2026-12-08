@@ -78,6 +78,11 @@ const std::string& GgmlEngineHost::device_name() const {
   return impl_->device_name;
 }
 
+ScalarType GgmlEngineHost::default_kv_dtype() const {
+  return impl_->options.device == GgmlDevice::Gpu ? ScalarType::Half
+                                                  : ScalarType::Float;
+}
+
 std::unique_ptr<EngineContext> GgmlEngineHost::create_context(
     std::shared_ptr<const Program> program,
     std::shared_ptr<const Package> package) {

@@ -19,6 +19,7 @@
 #endif
 
 #include <memory>
+#include <optional>
 #include <utility>
 
 namespace executorch::extension::llm {
@@ -39,11 +40,12 @@ runtime::Result<MuseGlimmerBackend> create_muse_glimmer_backend(
         "Muse Glimmer native: DFlash is unsupported");
     ET_CHECK_OR_RETURN_ERROR(
         (config.native_device == "cpu" || config.native_device == "gpu") &&
-            (config.native_kv_dtype == "fp32" ||
+            (config.native_kv_dtype == "auto" ||
+             config.native_kv_dtype == "fp32" ||
              config.native_kv_dtype == "fp16"),
         InvalidArgument,
         "Muse Glimmer native: --native_device must be cpu or gpu and "
-        "--native_kv_dtype fp32 or fp16");
+        "--native_kv_dtype auto, fp32 or fp16");
     ET_CHECK_OR_RETURN_ERROR(
         config.data_path.empty() && config.pos_embed_path.empty(),
         InvalidArgument,
@@ -53,6 +55,11 @@ runtime::Result<MuseGlimmerBackend> create_muse_glimmer_backend(
     const ptn::GgmlDevice device = config.native_device == "cpu"
         ? ptn::GgmlDevice::Cpu
         : ptn::GgmlDevice::Gpu;
+    std::optional<ptn::ScalarType> kv_dtype;
+    if (config.native_kv_dtype != "auto") {
+      kv_dtype = config.native_kv_dtype == "fp16" ? ptn::ScalarType::Half
+                                                  : ptn::ScalarType::Float;
+    }
     ET_ASSIGN_OR_RETURN(
         executor,
         ptn::NativeExecutor::create(
@@ -64,9 +71,7 @@ runtime::Result<MuseGlimmerBackend> create_muse_glimmer_backend(
              .cache_backend_id = ptn::kGgmlCacheBackendId,
              .max_sessions = config.max_sessions,
              .max_session_tokens = config.max_session_tokens,
-             .kv_dtype = config.native_kv_dtype == "fp16"
-                 ? ptn::ScalarType::Half
-                 : ptn::ScalarType::Float}));
+             .kv_dtype = kv_dtype}));
     const int32_t vocab = executor->vocab_size();
     ET_CHECK_OR_RETURN_ERROR(
         vocab > 200092 && config.bos_id < static_cast<uint64_t>(vocab),
