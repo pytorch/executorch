@@ -60,6 +60,7 @@ function write_sccache_stub() {
 install_sccache() {
   # Use existing S3 cache bucket for self-hosted MacOS runner
   export SCCACHE_BUCKET=ossci-compiler-cache-circleci-v2
+  export SCCACHE_REGION="${SCCACHE_REGION:-us-east-1}"
   export SCCACHE_S3_KEY_PREFIX=executorch
   export SCCACHE_IDLE_TIMEOUT=0
   export SCCACHE_ERROR_LOG=/tmp/sccache_error.log
@@ -69,11 +70,19 @@ install_sccache() {
   # NB: The function is adopted from PyTorch MacOS build workflow
   # https://github.com/pytorch/pytorch/blob/main/.github/workflows/_mac-build.yml
   if ! command -v sccache &> /dev/null; then
-    sudo curl --retry 3 --retry-all-errors "https://s3.amazonaws.com/ossci-macos/sccache/sccache-v0.4.1-${RUNNER_ARCH}" --output "${SCCACHE_PATH}/sccache"
-    sudo chmod +x "${SCCACHE_PATH}/sccache"
+    if ! sudo curl --fail --retry 3 --retry-all-errors "https://s3.amazonaws.com/ossci-macos/sccache/sccache-v0.4.1-${RUNNER_ARCH}" --output "${SCCACHE_PATH}/sccache" ||
+      ! sudo chmod +x "${SCCACHE_PATH}/sccache"; then
+      echo "::warning::Could not install sccache. Continuing without compiler caching."
+      return 0
+    fi
   fi
 
   export PATH="${SCCACHE_PATH}:${PATH}"
+  echo "sccache region: ${SCCACHE_REGION}"
+  if ! sccache --version || ! sccache --zero-stats; then
+    echo "::warning::Could not initialize sccache. Continuing without compiler caching."
+    return 0
+  fi
 
   # Create temp directory for sccache shims if TMP_DIR doesn't exist
   if [ -z "${TMP_DIR:-}" ]; then
@@ -86,8 +95,6 @@ install_sccache() {
   write_sccache_stub "${TMP_DIR}/cc"
   write_sccache_stub "${TMP_DIR}/clang++"
   write_sccache_stub "${TMP_DIR}/clang"
-
-  sccache --zero-stats || true
 }
 
 # This is the same rpath fix copied from PyTorch macos setup script
