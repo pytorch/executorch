@@ -204,6 +204,17 @@ target_include_directories(
 )
 
 et_cxx_test(
+  constant_storage_test SOURCES constant_storage_test.cpp EXTRA_LIBS
+  extension_data_loader program_schema
+)
+
+target_include_directories(
+  constant_storage_test
+  PRIVATE "${CMAKE_INSTALL_PREFIX}/schema/include"
+          "${EXECUTORCH_ROOT}/third-party/flatbuffers/include"
+)
+
+et_cxx_test(
   program_test SOURCES program_test.cpp EXTRA_LIBS extension_data_loader
   program_schema
 )

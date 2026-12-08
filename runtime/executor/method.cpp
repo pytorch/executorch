@@ -755,6 +755,112 @@ Error Method::parse_values(const NamedDataMap* external_data_map) {
 }
 
 namespace {
+
+/**
+ * True if the serialized tensor is backed by constant storage: its data lives
+ * in the program's constant segment/buffer or in an external constants file.
+ * These are the two branches in getTensorDataPtr() that cast away const under
+ * the invariant that the runtime never modifies the backing bytes.
+ */
+bool is_constant_tensor(const executorch_flatbuffer::Tensor* s_tensor) {
+  if (s_tensor->allocation_info() != nullptr) {
+    return false;
+  }
+  if (s_tensor->data_buffer_idx() != 0) {
+    return true;
+  }
+  const auto* info = s_tensor->extra_tensor_info();
+  return info != nullptr &&
+      info->location() == executorch_flatbuffer::TensorDataLocation::EXTERNAL;
+}
+
+using SerializedValues =
+    flatbuffers::Vector<flatbuffers::Offset<executorch_flatbuffer::EValue>>;
+
+// Share the checks and FlatBuffers accessors for direct inputs and list items.
+ET_NOINLINE const executorch_flatbuffer::EValue* get_mutable_input_value(
+    const SerializedValues& values,
+    int32_t index) {
+  if (index < 0 || static_cast<size_t>(index) >= values.size()) {
+    return nullptr;
+  }
+  using executorch_flatbuffer::KernelTypes;
+  const auto* value = values.Get(static_cast<size_t>(index));
+  const auto type = value->val_type();
+  if (type == KernelTypes::Null) {
+    return value;
+  }
+  const auto* payload = value->val();
+  if (payload == nullptr ||
+      (type == KernelTypes::Tensor &&
+       is_constant_tensor(
+           static_cast<const executorch_flatbuffer::Tensor*>(payload)))) {
+    return nullptr;
+  }
+  return value;
+}
+
+bool input_is_mutable(const SerializedValues& values, int32_t index) {
+  using executorch_flatbuffer::KernelTypes;
+  const auto* value = get_mutable_input_value(values, index);
+  if (value == nullptr) {
+    return false;
+  }
+  const auto type = value->val_type();
+  const bool optional = type == KernelTypes::OptionalTensorList;
+  if (!optional && type != KernelTypes::TensorList) {
+    return true;
+  }
+  const auto* payload = value->val();
+  const auto* items = optional
+      ? static_cast<const executorch_flatbuffer::OptionalTensorList*>(payload)
+            ->items()
+      : static_cast<const executorch_flatbuffer::TensorList*>(payload)->items();
+  if (items == nullptr) {
+    return false;
+  }
+  for (size_t i = 0; i < items->size(); ++i) {
+    const int32_t item = items->Get(i);
+    // OptionalTensorList encodes std::nullopt as -1 or as a Null EValue.
+    if (optional && item == -1) {
+      continue;
+    }
+    if (get_mutable_input_value(values, item) == nullptr) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Validates that no tensor reachable from `plan->inputs()` is backed by
+ * constant storage.
+ *
+ * Per schema/program.fbs, ExecutionPlan.inputs contains only non-constant
+ * values. A constant input resolves to a pointer into constant program or
+ * external data, and MethodMeta::input_tensor_meta() marks data_buffer_idx != 0
+ * as memory planned, causing Method::set_input() to copy caller bytes into
+ * read-only constant storage.
+ */
+Error validate_inputs_are_mutable(
+    const executorch_flatbuffer::ExecutionPlan* plan) {
+  const auto* inputs = plan->inputs();
+  if (inputs == nullptr) {
+    return Error::Ok;
+  }
+  const auto* values = plan->values();
+  ET_CHECK_OR_RETURN_ERROR(values != nullptr, InvalidProgram, "Missing values");
+
+  for (size_t i = 0; i < inputs->size(); ++i) {
+    ET_CHECK_OR_RETURN_ERROR(
+        input_is_mutable(*values, inputs->Get(i)),
+        InvalidProgram,
+        "Method input %" ET_PRIsize_t " has an invalid or constant value",
+        i);
+  }
+  return Error::Ok;
+}
+
 /**
  * Validates that t_src's physical layout matches t_dst's, which must already
  * be resized to t_src's sizes. set_input() copies or shares t_src's buffer
@@ -1067,6 +1173,15 @@ Error Method::init(
       InitializationState::InitializationFailed; // Until proven otherwise
   serialization_plan_ = s_plan;
   auto method_allocator = memory_manager_->method_allocator();
+
+  {
+    // Fail before allocating values_ or resolving constants if any input is
+    // backed by constant storage.
+    Error err = validate_inputs_are_mutable(serialization_plan_);
+    if (err != Error::Ok) {
+      return err;
+    }
+  }
 
   {
     // Parse the elements of the values_ array.
