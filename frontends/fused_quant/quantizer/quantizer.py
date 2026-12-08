@@ -352,58 +352,90 @@ _PER_CHANNEL_QSCHEMES = (torch.per_channel_affine, torch.per_channel_symmetric)
 
 
 class ConvolutionQuantizer(OpQuantizer):
-    """``aten.convolution`` with ``weighted_config``, adjusted for transposed ones.
+    """Quantizer for regular (non-transposed) ``aten.convolution``."""
 
-    A transposed convolution's weight is ``[C_in, C_out // groups, ...]``, so
-    per-output-channel weight scales sit on axis 1, not axis 0. With groups > 1
-    axis 1 holds only ``C_out // groups`` channels, so when ``weighted_config``
-    is per channel those use ``grouped_transposed_config``, which must quantize
-    weights per tensor.
+    def __init__(self, config: QuantizationConfig) -> None:
+        super().__init__(
+            torch.ops.aten.convolution.default,
+            torch.ops.fused_quant.convolution.default,
+            config,
+            activation_names=("input",),
+            weight_names=("weight",),
+            other_names=("bias",),
+            node_filter=lambda node: not get_arg(node, "transposed"),
+        )
+
+
+class TransposedConvolutionQuantizer(OpQuantizer):
+    """Quantizer for ungrouped transposed ``aten.convolution``.
+
+    A transposed convolution's weight is ``[C_in, C_out, ...]``, so
+    per-output-channel weight scales sit on axis 1, not axis 0.
     """
 
-    def __init__(
-        self,
-        *,
-        weighted_config: QuantizationConfig,
-        grouped_transposed_config: QuantizationConfig,
-    ) -> None:
-        weight = weighted_config.weight
-        grouped_weight = grouped_transposed_config.weight
-        if (
-            weight is not None
-            and weight.qscheme in _PER_CHANNEL_QSCHEMES
-            and (
-                grouped_weight is None
-                or grouped_weight.qscheme in _PER_CHANNEL_QSCHEMES
-            )
-        ):
-            raise ValueError(
-                "ConvolutionQuantizer: grouped_transposed_config must quantize "
-                "weights per tensor, since grouped transposed convolutions cannot "
-                "take the per-channel weights of weighted_config"
+    def __init__(self, config: QuantizationConfig) -> None:
+        weight = config.weight
+        if weight is not None and weight.qscheme in _PER_CHANNEL_QSCHEMES:
+            config = dataclasses.replace(
+                config, weight=dataclasses.replace(weight, ch_axis=1)
             )
         super().__init__(
             torch.ops.aten.convolution.default,
             torch.ops.fused_quant.convolution.default,
-            weighted_config,
+            config,
             activation_names=("input",),
             weight_names=("weight",),
             other_names=("bias",),
+            node_filter=lambda node: (
+                bool(get_arg(node, "transposed")) and get_arg(node, "groups") == 1
+            ),
         )
-        self.grouped_transposed_config = grouped_transposed_config
 
-    def config_for(self, node: fx.Node) -> QuantizationConfig:
-        weight = self.config.weight
-        if (
-            not get_arg(node, "transposed")
-            or weight is None
-            or weight.qscheme not in _PER_CHANNEL_QSCHEMES
-        ):
-            return self.config
-        if get_arg(node, "groups") != 1:
-            return self.grouped_transposed_config
-        return dataclasses.replace(
-            self.config, weight=dataclasses.replace(weight, ch_axis=1)
+
+class GroupedTransposedConvolutionQuantizer(OpQuantizer):
+    """Quantizer for grouped transposed ``aten.convolution``.
+
+    With ``groups > 1``, axis 1 of a transposed convolution's weight holds only
+    ``C_out // groups`` channels, so per-channel weight quantization is not
+    valid here.
+    """
+
+    @classmethod
+    def from_configs(
+        cls,
+        config: QuantizationConfig,
+        weighted_config: QuantizationConfig,
+    ) -> "GroupedTransposedConvolutionQuantizer":
+        """Use ``weighted_config`` unless its weights are per channel, in which
+        case fall back to ``config`` (which must quantize weights per tensor)."""
+        weight = weighted_config.weight
+        if weight is None or weight.qscheme not in _PER_CHANNEL_QSCHEMES:
+            return cls(weighted_config)
+        if config.weight is None:
+            raise ValueError(
+                "GroupedTransposedConvolutionQuantizer: fallback config must "
+                "quantize weights per tensor when weighted_config is per channel"
+            )
+        return cls(config)
+
+    def __init__(self, config: QuantizationConfig) -> None:
+        weight = config.weight
+        if weight is not None and weight.qscheme in _PER_CHANNEL_QSCHEMES:
+            raise ValueError(
+                "GroupedTransposedConvolutionQuantizer: config must quantize "
+                "weights per tensor, since grouped transposed convolutions "
+                "cannot quantize output channels along a single axis"
+            )
+        super().__init__(
+            torch.ops.aten.convolution.default,
+            torch.ops.fused_quant.convolution.default,
+            config,
+            activation_names=("input",),
+            weight_names=("weight",),
+            other_names=("bias",),
+            node_filter=lambda node: (
+                bool(get_arg(node, "transposed")) and get_arg(node, "groups") != 1
+            ),
         )
 
 
@@ -424,7 +456,7 @@ def get_core_aten_quantizers(
     rather than by granularity. The exception is grouped transposed convolution:
     it cannot have per-channel weights, so when ``weighted_config`` is per
     channel it uses ``config``, whose weights must then be per tensor (see
-    ``ConvolutionQuantizer``).
+    ``GroupedTransposedConvolutionQuantizer``).
 
     An op with a rule of its own has a named quantizer; every other op is a
     plain ``OpQuantizer``.
@@ -464,9 +496,9 @@ def get_core_aten_quantizers(
         OpQuantizer(aten.relu.default, fused_quant.relu.default, config),
         MaxPoolQuantizer(config),
         OpQuantizer(aten.avg_pool2d.default, fused_quant.avg_pool2d.default, config),
-        ConvolutionQuantizer(
-            weighted_config=weighted_config, grouped_transposed_config=config
-        ),
+        TransposedConvolutionQuantizer(weighted_config),
+        GroupedTransposedConvolutionQuantizer.from_configs(config, weighted_config),
+        ConvolutionQuantizer(weighted_config),
         OpQuantizer(aten.sigmoid.default, fused_quant.sigmoid.default, config),
         OpQuantizer(aten.tanh.default, fused_quant.tanh.default, config),
         OpQuantizer(aten.hardtanh.default, fused_quant.hard_tanh.default, config),
