@@ -12,6 +12,7 @@
 #endif
 #include <pytorch/tokenizers/hf_tokenizer.h>
 #include <algorithm>
+#include <chrono>
 #include <initializer_list>
 #include <limits>
 #include <optional>
@@ -70,6 +71,10 @@ DEFINE_bool(
     "Native backend, testing only: require F32 off-graph attention inputs "
     "(ggml CPU with an FP32 cache)");
 DEFINE_int32(max_sessions, 4, "Maximum logical sessions");
+DEFINE_int64(
+    kv_column_compaction_delay_ms,
+    executorch::extension::llm::cache::kDefaultColumnCompactionDelay.count(),
+    "CUDA column compaction quiet interval; -1 disables, 0 allows the next idle check");
 DEFINE_int32(
     max_session_tokens,
     0,
@@ -109,6 +114,19 @@ DEFINE_uint64(bos_id, 200000, "BOS token ID");
 DEFINE_uint64(eos_id, 200001, "Additional EOS token ID (never eom)");
 
 namespace executorch::extension::llm {
+namespace detail {
+std::optional<std::chrono::milliseconds>
+kv_column_compaction_delay_from_flags() {
+  const auto delay = FLAGS_kv_column_compaction_delay_ms;
+  if (delay < -1) {
+    throw std::invalid_argument(
+        "--kv_column_compaction_delay_ms must be -1 or nonnegative");
+  }
+  return delay == -1 ? std::nullopt
+                     : std::make_optional(std::chrono::milliseconds{delay});
+}
+} // namespace detail
+
 std::unique_ptr<MuseGlimmerBatchingRuntime>
 create_muse_glimmer_batching_runtime() {
 #ifdef EXECUTORCH_BUILD_NATIVE
@@ -127,6 +145,8 @@ create_muse_glimmer_batching_runtime() {
       }
     }
   }
+  const auto column_compaction_delay =
+      detail::kv_column_compaction_delay_from_flags();
   const bool every_prompt_end = FLAGS_prefix_checkpoint_prompt_end == "every";
   if (!every_prompt_end && FLAGS_prefix_checkpoint_prompt_end != "initial") {
     throw std::invalid_argument(
@@ -230,6 +250,7 @@ create_muse_glimmer_batching_runtime() {
       FLAGS_native_dequantize_weight_only_for_testing;
   backend.native_f32_attention_kv_for_testing =
       FLAGS_native_f32_attention_kv_for_testing;
+  backend.kv_column_compaction_delay = column_compaction_delay;
   auto created = create_muse_glimmer_backend(backend);
   if (!created.ok())
     throw std::runtime_error(

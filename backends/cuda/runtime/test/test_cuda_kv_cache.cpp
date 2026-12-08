@@ -3182,6 +3182,16 @@ namespace {
 
 class CudaRuntimeColumnCacheTest : public CudaKVCacheTest {
  protected:
+  // What the KV storage pool reserves for its live storage but does not use,
+  // once a synchronization has returned what it freed. Later KV allocations
+  // draw on that before the driver's free memory.
+  static size_t kv_pool_slack(const cu::CudaKVCache& kv) {
+    const auto metrics = kv.metrics();
+    return metrics.reserved_bytes > metrics.allocated_bytes
+        ? static_cast<size_t>(metrics.reserved_bytes - metrics.allocated_bytes)
+        : 0;
+  }
+
   static constexpr int kCapacity = 64;
   static constexpr int kMaxWrite = 32;
   static constexpr int kMaxSeqs = 21;
@@ -3229,12 +3239,31 @@ class CudaRuntimeColumnCacheTest : public CudaKVCacheTest {
   // One cudaMalloc of nearly all of cudaMemGetInfo's free memory can fail by
   // tens of MiB depending on the device's state, so take most of it in one
   // block, fill the rest in small blocks and give `budget` of those back.
+  //
+  // With `slack`, it instead takes a single block that leaves between `budget`
+  // and `budget + slack` free. Filling to exhaustion lets some drivers hand
+  // other memory pools' idle memory over, which a test of that idle memory
+  // must keep.
   class DeviceMemoryHold {
    public:
-    explicit DeviceMemoryHold(size_t budget) : budget_(budget) {
+    explicit DeviceMemoryHold(size_t budget, size_t slack = 0)
+        : budget_(budget) {
       constexpr size_t kHeadroom = size_t{512} << 20;
       size_t free_bytes = 0, total_bytes = 0;
       if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+        return;
+      }
+      if (slack > 0) {
+        void* block = nullptr;
+        for (size_t extra = 0; extra <= slack; extra += kBlock) {
+          if (free_bytes > budget + extra &&
+              cudaMalloc(&block, free_bytes - budget - extra) == cudaSuccess) {
+            large_ = block;
+            held_ = true;
+            return;
+          }
+          (void)cudaGetLastError();
+        }
         return;
       }
       void* block = nullptr;
@@ -3475,6 +3504,14 @@ class CudaColumnStorageTest
     return bytes;
   }
 
+  // The KV pool's unused reservation a replacement allocation can draw on:
+  // not the granule tails of live storage at `columns`.
+  size_t replacement_slack(const cu::CudaKVCache& kv, int columns) const {
+    const size_t tails = large_bytes(columns, true) - large_bytes(columns);
+    const size_t slack = kv_pool_slack(kv);
+    return slack > tails ? slack - tails : 0;
+  }
+
   // What a program lowered for the last make_storage() declares.
   FakeContainer storage_container() const {
     auto fake = flat_and_ring_container();
@@ -3595,6 +3632,63 @@ INSTANTIATE_TEST_SUITE_P(
 
 } // namespace
 
+TEST_P(CudaColumnStorageTest, AdmissionWithoutGrowthKeepsSparseColumns) {
+  // Owners 2 and 3 survive in columns 2 and 3 of five. An admission that needs
+  // no growth copies nothing, so it must not move them onto a closed owner's
+  // column.
+  for (const bool clone : {false, true}) {
+    SCOPED_TRACE("clone=" + std::to_string(clone));
+    auto cache_ptr = make_small();
+    ASSERT_NE(cache_ptr, nullptr);
+    auto* control = cache_ptr->as<cache::BatchControl>();
+    auto* kv = cache_ptr->as<cu::CudaKVCache>();
+    auto fake = storage_container();
+    auto handle = make_handle(fake);
+    ASSERT_TRUE(kv->note_handle(&handle).get());
+    std::vector<int32_t> ids;
+    for (int index = 0; index < 4; ++index) {
+      const auto id = control->seq_new();
+      ASSERT_TRUE(id.has_value());
+      ids.push_back(*id);
+    }
+    ASSERT_EQ(step(*cache_ptr, handle, ids), Error::Ok);
+    ASSERT_EQ(kv->metrics().physical_columns, 5);
+    for (int column = 0; column < 4; ++column) {
+      seed_owner(fake, 5, column, 1);
+    }
+    ASSERT_TRUE(control->seq_rm(ids[0]));
+    ASSERT_TRUE(control->seq_rm(ids[1]));
+    const auto before = kv->metrics();
+    const auto admitted =
+        clone ? control->seq_clone(ids[2], 1) : control->seq_new();
+    ASSERT_TRUE(admitted.has_value());
+    EXPECT_EQ(*admitted, 0);
+    EXPECT_EQ(kv->metrics().physical_columns, 5);
+    EXPECT_EQ(kv->metrics().column_resize_count, before.column_resize_count);
+    ASSERT_EQ(step(*cache_ptr, handle, {ids[2], ids[3], *admitted}), Error::Ok);
+    std::array<int64_t, 3> cols{};
+    ASSERT_EQ(
+        cudaMemcpy(
+            cols.data(),
+            fake.bound["seq_cols"].data,
+            sizeof(cols),
+            cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    EXPECT_EQ(cols[0], 2);
+    EXPECT_EQ(cols[1], 3);
+    // Each survivor still reads its own history, and a clone its source's.
+    expect_owner(fake, 5, 2, 2, 1);
+    expect_owner(fake, 5, 3, 3, 1);
+    if (clone) {
+      expect_owner(fake, 5, static_cast<int>(cols[2]), 2, 1);
+    }
+    EXPECT_EQ(control->pos(ids[2]), 2);
+    EXPECT_EQ(control->pos(ids[3]), 2);
+    EXPECT_EQ(control->pos(*admitted), clone ? 2 : 1);
+    kv->forget_handle(&handle);
+  }
+}
+
 TEST_F(CudaRuntimeColumnCacheTest, ClearRecoversAbandonedGrowingStep) {
   auto ptr = make();
   ASSERT_NE(ptr, nullptr);
@@ -3623,7 +3717,7 @@ TEST_F(CudaRuntimeColumnCacheTest, ClearRecoversAbandonedGrowingStep) {
   kv->forget_handle(&handle);
 }
 
-TEST_P(CudaColumnStorageTest, GrowthAndSparseIdsPreserveAllKV) {
+TEST_P(CudaColumnStorageTest, GrowthAndSparseIdCompactionPreserveAllKV) {
   auto cache_ptr = make_small();
   ASSERT_NE(cache_ptr, nullptr);
   auto* control = cache_ptr->as<cache::BatchControl>();
@@ -3682,7 +3776,7 @@ TEST_P(CudaColumnStorageTest, GrowthAndSparseIdsPreserveAllKV) {
     }
   }
 
-  // Closing other owners preserves the survivor and the allocated width.
+  // Preserve a nonzero logical ID while compacting it into physical column 0.
   const int32_t survivor = ids[5];
   const int rows = control->pos(survivor);
   seed_owner(fake, columns, 5, rows);
@@ -3692,14 +3786,19 @@ TEST_P(CudaColumnStorageTest, GrowthAndSparseIdsPreserveAllKV) {
       ASSERT_TRUE(control->seq_rm(id));
     }
   }
+  EXPECT_EQ(kv->metrics().physical_columns, before.physical_columns);
+  EXPECT_EQ(kv->metrics().allocated_bytes, before.allocated_bytes);
+  ASSERT_EQ(kv->compact_columns(0, std::chrono::milliseconds{0}), Error::Ok);
   const auto after = kv->metrics();
-  EXPECT_EQ(after.physical_columns, columns);
+  EXPECT_EQ(after.physical_columns, 2);
   EXPECT_EQ(after.live_sequences, 1);
   EXPECT_EQ(after.flat_capacity, before.flat_capacity);
-  EXPECT_EQ(after.allocated_bytes, before.allocated_bytes);
   EXPECT_EQ(control->pos(survivor), rows);
+  EXPECT_LT(after.allocated_bytes, before.allocated_bytes);
+  EXPECT_EQ(after.allocated_bytes * columns, before.allocated_bytes * 2);
+  ASSERT_EQ(kv->rebind_for_execute(&handle), Error::Ok);
+  expect_owner(fake, 2, 0, 5, rows);
   ASSERT_EQ(step(*cache_ptr, handle, {survivor}, 4), Error::Ok);
-  expect_owner(fake, columns, 5, 5, rows);
   std::array<int64_t, 4> cols{};
   ASSERT_EQ(
       cudaMemcpy(
@@ -3708,11 +3807,11 @@ TEST_P(CudaColumnStorageTest, GrowthAndSparseIdsPreserveAllKV) {
           sizeof(cols),
           cudaMemcpyDeviceToHost),
       cudaSuccess);
-  EXPECT_EQ(cols, (std::array<int64_t, 4>{5, 16, 16, 16}));
+  EXPECT_EQ(cols, (std::array<int64_t, 4>{0, 1, 1, 1}));
   const auto info = read_info(fake.bound["seq_info"].data, kSegments);
-  EXPECT_EQ(info[0], (std::array<int32_t, 5>{0, 1, 5, rows + 1, columns}));
+  EXPECT_EQ(info[0], (std::array<int32_t, 5>{0, 1, 0, rows + 1, 2}));
   for (int row = 0; row < kSegments; ++row) {
-    EXPECT_EQ(info[row][4], columns);
+    EXPECT_EQ(info[row][4], 2);
   }
   kv->forget_handle(&handle);
 }
@@ -3818,7 +3917,7 @@ TEST_P(CudaColumnStorageTest, StartsAtTwoColumnsAndGrowsOnAdmission) {
   kv->forget_handle(&handle);
 }
 
-TEST_P(CudaColumnStorageTest, CloneCopiesWrappedRingHistoryAfterGrowth) {
+TEST_P(CudaColumnStorageTest, CloneAndContractionCopyWrappedRingHistory) {
   auto cache_ptr = make_small();
   ASSERT_NE(cache_ptr, nullptr);
   auto* control = cache_ptr->as<cache::BatchControl>();
@@ -3842,14 +3941,15 @@ TEST_P(CudaColumnStorageTest, CloneCopiesWrappedRingHistoryAfterGrowth) {
   expect_owner(fake, 3, 0, 0, 40);
   expect_owner(fake, 3, 1, 0, 40);
   ASSERT_TRUE(control->seq_rm(*source));
+  ASSERT_EQ(kv->compact_columns(0, std::chrono::milliseconds{0}), Error::Ok);
   ASSERT_EQ(kv->rebind_for_execute(&handle), Error::Ok);
   EXPECT_EQ(control->pos(*clone), 40);
-  expect_owner(fake, 3, 1, 0, 40);
+  expect_owner(fake, 2, 0, 0, 40);
   ASSERT_EQ(step(*cache_ptr, handle, {*clone}), Error::Ok);
   EXPECT_EQ(control->pos(*clone), 41);
   EXPECT_EQ(
       read_info(fake.bound["seq_info"].data, 1)[0],
-      (std::array<int32_t, 5>{0, 1, 1, 41, 3}));
+      (std::array<int32_t, 5>{0, 1, 0, 41, 2}));
   kv->forget_handle(&handle);
 }
 
@@ -3962,6 +4062,69 @@ TEST_F(CudaBatchedSequenceCacheTest, AbortInvalidatesOnlyPreparedTargetOwners) {
   ASSERT_EQ(control->seq_new(), affected);
   ASSERT_EQ(step(*cache_ptr, handle, {*affected}), Error::Ok);
   EXPECT_EQ(control->pos(*affected), 1);
+  kv->forget_handle(&handle);
+}
+
+TEST_P(CudaColumnStorageTest, CompactionPreservesHealthyOwnerAfterAbort) {
+  auto cache_ptr = make_small();
+  ASSERT_NE(cache_ptr, nullptr);
+  auto* control = cache_ptr->as<cache::BatchControl>();
+  auto* kv = cache_ptr->as<cu::CudaKVCache>();
+  auto fake = storage_container();
+  auto handle = make_handle(fake);
+  ASSERT_TRUE(kv->note_handle(&handle).get());
+  const auto affected = control->seq_new();
+  const auto gap1 = control->seq_new();
+  const auto gap2 = control->seq_new();
+  const auto survivor = control->seq_new();
+  ASSERT_TRUE(affected && gap1 && gap2 && survivor);
+  constexpr int kRingRows = kMaxWrite + 1;
+  ASSERT_EQ(
+      step(*cache_ptr, handle, std::vector<int32_t>(kMaxWrite, *affected)),
+      Error::Ok);
+  ASSERT_EQ(
+      step(*cache_ptr, handle, {*affected, *survivor, *survivor}), Error::Ok);
+  const auto read_cols = [&](int count) {
+    std::vector<int64_t> result(count);
+    EXPECT_EQ(
+        cudaMemcpy(
+            result.data(),
+            fake.bound.at("seq_cols").data,
+            result.size() * sizeof(int64_t),
+            cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    return result;
+  };
+  constexpr int kOldWidth = 5;
+  ASSERT_EQ(kv->metrics().physical_columns, kOldWidth);
+  ASSERT_EQ(read_cols(2)[1], 3);
+  seed_owner(fake, kOldWidth, 3, 2);
+  ASSERT_TRUE(control->declare_step({*affected}));
+  ASSERT_EQ(kv->prepare_step(1, cudaStreamPerThread), Error::Ok);
+  ASSERT_EQ(kv->rebind_for_execute(&handle), Error::Ok);
+  // A partial write to the affected owner's wrapped ring row before abort.
+  const int affected_col = read_cols(1)[0];
+  const int wrapped_row = control->pos(*affected) % kRingRows;
+  ASSERT_EQ(
+      cudaMemsetAsync(
+          slot_data(fake, 2, kOldWidth, affected_col, wrapped_row),
+          0xff,
+          slot(2),
+          cudaStreamPerThread),
+      cudaSuccess);
+  ASSERT_EQ(kv->abort_step(), Error::Ok);
+  ASSERT_TRUE(control->seq_rm(*gap1));
+  ASSERT_TRUE(control->seq_rm(*gap2));
+  ASSERT_EQ(kv->compact_columns(0, std::chrono::milliseconds{0}), Error::Ok);
+  EXPECT_EQ(kv->metrics().live_sequences, 2);
+  EXPECT_EQ(kv->metrics().physical_columns, 3);
+  EXPECT_FALSE(control->declare_step({*affected}));
+  EXPECT_FALSE(control->seq_clone(*affected, std::nullopt));
+  EXPECT_FALSE(control->rewind(*affected, kRingRows));
+  ASSERT_EQ(step(*cache_ptr, handle, {*survivor}), Error::Ok);
+  EXPECT_EQ(read_cols(1)[0], 1);
+  EXPECT_EQ(control->pos(*survivor), 3);
+  expect_owner(fake, 3, 1, 3, 2);
   kv->forget_handle(&handle);
 }
 
@@ -4120,6 +4283,51 @@ TEST_F(CudaRuntimeColumnCacheTest, OwnerReuseKeepsMappingAndBindings) {
   kv->forget_handle(&handle);
 }
 
+TEST_P(CudaColumnStorageTest, SameWidthCompactionKeepsMappingAndBindings) {
+  auto cache_ptr = make_small();
+  ASSERT_NE(cache_ptr, nullptr);
+  auto* control = cache_ptr->as<cache::BatchControl>();
+  auto* kv = cache_ptr->as<cu::CudaKVCache>();
+  auto fake = storage_container();
+  auto handle = make_handle(fake);
+  ASSERT_TRUE(kv->note_handle(&handle).get());
+  const auto first = control->seq_new();
+  const auto second = control->seq_new();
+  ASSERT_TRUE(first.has_value());
+  ASSERT_TRUE(second.has_value());
+  ASSERT_EQ(step(*cache_ptr, handle, {*first, *second}), Error::Ok);
+  ASSERT_TRUE(control->seq_rm(*first));
+  ASSERT_EQ(kv->compact_columns(0, std::chrono::milliseconds{0}), Error::Ok);
+  ASSERT_EQ(kv->metrics().physical_columns, 2);
+  EXPECT_EQ(control->seq_new(), first);
+  ASSERT_EQ(step(*cache_ptr, handle, {*first, *second}), Error::Ok);
+  ASSERT_EQ(kv->metrics().physical_columns, 3);
+  seed_owner(fake, 3, 0, 2);
+  seed_owner(fake, 3, 1, 2);
+  void* const pointer = fake.bound["flat_k"].data;
+  const int updates = fake.updates;
+  const auto count = kv->metrics().column_resize_count;
+  handle.cuda_graph_state.phase = cu::CudaGraphPhase::Warmup;
+  handle.cuda_graph_state.warmup_remaining = 0;
+  ASSERT_EQ(
+      kv->compact_columns(kMaxSeqs, std::chrono::milliseconds{0}), Error::Ok);
+  EXPECT_EQ(kv->metrics().physical_columns, 3);
+  ASSERT_EQ(kv->compact_columns(0, std::chrono::milliseconds{0}), Error::Ok);
+  EXPECT_EQ(kv->metrics().column_resize_count, count);
+  EXPECT_EQ(handle.cuda_graph_state.phase, cu::CudaGraphPhase::Warmup);
+  EXPECT_EQ(handle.cuda_graph_state.warmup_remaining, 0);
+  ASSERT_EQ(kv->rebind_for_execute(&handle), Error::Ok);
+  EXPECT_EQ(fake.updates, updates);
+  EXPECT_EQ(fake.bound["flat_k"].data, pointer);
+  expect_owner(fake, 3, 0, 0, 2);
+  expect_owner(fake, 3, 1, 1, 2);
+  ASSERT_EQ(step(*cache_ptr, handle, {*first, *second}), Error::Ok);
+  EXPECT_EQ(
+      read_info(fake.bound["seq_info"].data, 2),
+      (std::vector<std::array<int32_t, 5>>{{0, 1, 1, 2, 3}, {1, 1, 0, 3, 3}}));
+  kv->forget_handle(&handle);
+}
+
 TEST_F(CudaRuntimeColumnCacheTest, RegistryGrowsColumnsByDefault) {
   auto cfg = config(kCapacity, 4, kMaxWrite);
   cfg.max_seqs = kMaxSeqs;
@@ -4223,6 +4431,284 @@ TEST_F(CudaRuntimeColumnCacheTest, ColumnGrowthFollowsPendingHistoryWrites) {
   ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 
+TEST_F(
+    CudaRuntimeColumnCacheTest,
+    CompactionReturnsUnusedReservationToTheDriver) {
+  auto geometry = flat_and_ring(32);
+  for (auto& layer : geometry.layers) {
+    layer.n_kv_heads = 4;
+    layer.head_dim = 64;
+  }
+  // The burst exceeds CUDA pool backing granularity, so retained tiny
+  // buffers cannot pin every freed page as they can for a 1K-row pool.
+  constexpr int kRows = 8192;
+  auto cfg = config(kRows, kRows, 16);
+  cfg.max_seqs = 16;
+  auto ptr = cu::make_cuda_batched_sequence_kv_cache(geometry, cfg);
+  auto* control = ptr->as<cache::BatchControl>();
+  auto* kv = ptr->as<cu::CudaKVCache>();
+  auto layout = [&]() {
+    auto fake = container();
+    for (size_t index = 0; index < 4; ++index) {
+      declare(
+          fake,
+          fake.fqns[index],
+          slimc10::ScalarType::BFloat16,
+          {1, (index < 2 ? kRows : 47) * 17, 4, 64});
+    }
+    declare(fake, fake.fqns[4], slimc10::ScalarType::Long, {16});
+    declare(fake, fake.fqns[5], slimc10::ScalarType::Int, {32, 5});
+    return fake;
+  };
+  // A cache allocated directly at `count` + 1 columns: the KV pool's
+  // reservation for that layout alone, with nothing retired.
+  auto direct = [&](int count) {
+    auto fresh = cu::make_cuda_batched_sequence_kv_cache(geometry, cfg);
+    auto* fresh_control = fresh->as<cache::BatchControl>();
+    auto* fresh_kv = fresh->as<cu::CudaKVCache>();
+    auto fresh_fake = layout();
+    auto fresh_handle = make_handle(fresh_fake);
+    EXPECT_TRUE(fresh_kv->note_handle(&fresh_handle).get());
+    std::vector<int32_t> ids;
+    for (int i = 0; i < count; ++i) {
+      ids.push_back(fresh_control->seq_new().value_or(-1));
+    }
+    EXPECT_EQ(step(*fresh, fresh_handle, ids), Error::Ok);
+    EXPECT_EQ(cudaStreamSynchronize(cudaStreamPerThread), cudaSuccess);
+    const auto metrics = fresh_kv->metrics();
+    fresh_kv->forget_handle(&fresh_handle);
+    return metrics;
+  };
+  auto fake = layout();
+  auto handle = make_handle(fake);
+  ASSERT_TRUE(kv->note_handle(&handle).get());
+  int device = 0;
+  ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
+  // Unused reservation another user leaves in the shared allocator pool.
+  // Compaction must keep it.
+  constexpr size_t kUnrelatedBytes = 32u << 20;
+  auto unrelated = ::executorch::extension::cuda::CudaAllocator::allocate_async(
+      kUnrelatedBytes, device, cudaStreamPerThread);
+  ASSERT_TRUE(unrelated.ok());
+  ::executorch::extension::cuda::CudaAllocator::deallocate_async(
+      unrelated.get(), device, cudaStreamPerThread);
+  ASSERT_EQ(cudaStreamSynchronize(cudaStreamPerThread), cudaSuccess);
+  const auto shared_pool =
+      ::executorch::extension::cuda::CudaAllocator::pool_for_device(device);
+  // Admissions after the first forward grow the columns 2->3->5->9->17; each
+  // growth frees the storage it replaces, which a synchronization returns.
+  std::vector<int32_t> owners;
+  for (int i = 0; i < 16; ++i) {
+    const auto owner = control->seq_new();
+    ASSERT_TRUE(owner.has_value());
+    owners.push_back(*owner);
+    if (i == 0) {
+      ASSERT_EQ(step(*ptr, handle, owners), Error::Ok);
+    }
+  }
+  ASSERT_EQ(kv->metrics().physical_columns, 17);
+  ASSERT_EQ(kv->metrics().column_resize_count, 4);
+  ASSERT_EQ(step(*ptr, handle, owners), Error::Ok);
+  ASSERT_EQ(cudaStreamSynchronize(cudaStreamPerThread), cudaSuccess);
+  const auto grown = kv->metrics();
+  if (grown.reserved_bytes == 0) {
+    kv->forget_handle(&handle);
+    GTEST_SKIP() << "CUDA memory pools are unavailable";
+  }
+  const auto widest = direct(16);
+  const auto narrowest = direct(1);
+  uint64_t shared_before = 0, shared_after = 0;
+  if (shared_pool != nullptr) {
+    ASSERT_EQ(
+        cudaMemPoolGetAttribute(
+            shared_pool, cudaMemPoolAttrReservedMemCurrent, &shared_before),
+        cudaSuccess);
+  }
+  // Beyond what the 17-column layout itself reserves, the KV pool may keep a
+  // block that live storage still partly uses, but not the layouts growth
+  // retired: the last of them alone held nine columns.
+  EXPECT_EQ(grown.allocated_bytes, widest.allocated_bytes);
+  const int64_t retired_bytes = 9 * (grown.allocated_bytes / 17);
+  EXPECT_LT(grown.reserved_bytes, widest.reserved_bytes + retired_bytes);
+  for (size_t i = 0; i + 1 < owners.size(); ++i) {
+    ASSERT_TRUE(control->seq_rm(owners[i]));
+  }
+  ASSERT_EQ(kv->compact_columns(0, std::chrono::milliseconds{0}), Error::Ok);
+  const auto compacted = kv->metrics();
+  EXPECT_EQ(compacted.physical_columns, 2);
+  EXPECT_EQ(compacted.allocated_bytes, narrowest.allocated_bytes);
+  // Everything but the compacted layout went back to the driver.
+  EXPECT_GE(compacted.reserved_bytes, compacted.allocated_bytes);
+  EXPECT_LE(compacted.reserved_bytes, narrowest.reserved_bytes);
+  if (shared_pool != nullptr) {
+    ASSERT_EQ(
+        cudaMemPoolGetAttribute(
+            shared_pool, cudaMemPoolAttrReservedMemCurrent, &shared_after),
+        cudaSuccess);
+    EXPECT_EQ(shared_after, shared_before);
+    EXPECT_GE(shared_after, kUnrelatedBytes);
+  }
+  EXPECT_EQ(control->pos(owners.back()), 1);
+  ASSERT_EQ(step(*ptr, handle, {owners.back()}), Error::Ok);
+  EXPECT_EQ(control->pos(owners.back()), 2);
+  kv->forget_handle(&handle);
+}
+
+TEST_P(CudaColumnStorageTest, CompactionRejectsAnInflightForward) {
+  auto ptr = make_small();
+  auto* control = ptr->as<cache::BatchControl>();
+  auto* kv = ptr->as<cu::CudaKVCache>();
+  auto fake = storage_container();
+  auto handle = make_handle(fake);
+  ASSERT_TRUE(kv->note_handle(&handle).get());
+  const auto id = control->seq_new();
+  ASSERT_TRUE(id.has_value());
+  ASSERT_TRUE(control->declare_step({*id}));
+  ASSERT_EQ(kv->prepare_step(1, cudaStreamPerThread), Error::Ok);
+  EXPECT_EQ(
+      kv->compact_columns(0, std::chrono::milliseconds{0}),
+      Error::InvalidState);
+  ASSERT_EQ(kv->commit_step(1), Error::Ok);
+  EXPECT_EQ(kv->compact_columns(0, std::chrono::milliseconds{0}), Error::Ok);
+  EXPECT_EQ(control->pos(*id), 1);
+  EXPECT_EQ(
+      kv->compact_columns(-1, std::chrono::milliseconds{0}),
+      Error::InvalidArgument);
+  EXPECT_EQ(
+      kv->compact_columns(0, std::chrono::milliseconds{-1}),
+      Error::InvalidArgument);
+  EXPECT_EQ(
+      kv->compact_columns(kMaxSeqs + 1, std::chrono::milliseconds{0}),
+      Error::InvalidArgument);
+  kv->forget_handle(&handle);
+}
+
+TEST_P(CudaColumnStorageTest, CompactionMovesSparseSurvivorsAndRegrows) {
+  auto cache_ptr = make_small();
+  ASSERT_NE(cache_ptr, nullptr);
+  auto* control = cache_ptr->as<cache::BatchControl>();
+  auto* kv = cache_ptr->as<cu::CudaKVCache>();
+  auto fake = storage_container();
+  auto handle = make_handle(fake);
+  ASSERT_TRUE(kv->note_handle(&handle).get());
+  std::vector<int32_t> ids;
+  for (int owner = 0; owner < 8; ++owner) {
+    const auto id = control->seq_new();
+    ASSERT_TRUE(id.has_value());
+    ids.push_back(*id);
+  }
+  ASSERT_EQ(kv->metrics().physical_columns, 9);
+  // Owner i holds i + 1 rows in column i.
+  for (int owner = 0; owner < 8; ++owner) {
+    ASSERT_EQ(
+        step(*cache_ptr, handle, std::vector<int32_t>(owner + 1, ids[owner])),
+        Error::Ok);
+  }
+  for (int owner = 0; owner < 8; ++owner) {
+    seed_owner(fake, 9, owner, owner + 1);
+  }
+  for (const int owner : {0, 2, 3, 5, 7}) {
+    ASSERT_TRUE(control->seq_rm(ids[owner]));
+  }
+  // Three survivors need four columns. Owner 1 is already below the new
+  // scratch column and stays; owners 4 and 6 move into the free columns 0
+  // and 2.
+  const auto before = kv->metrics();
+  const int updates = fake.updates;
+  handle.cuda_graph_state.phase = cu::CudaGraphPhase::Replay;
+  ASSERT_EQ(kv->compact_columns(0, std::chrono::milliseconds{0}), Error::Ok);
+  const auto after = kv->metrics();
+  EXPECT_EQ(after.physical_columns, 4);
+  EXPECT_EQ(after.live_sequences, 3);
+  EXPECT_EQ(after.column_resize_count, before.column_resize_count + 1);
+  EXPECT_EQ(after.allocated_bytes * 9, before.allocated_bytes * 4);
+  EXPECT_EQ(handle.cuda_graph_state.phase, cu::CudaGraphPhase::Warmup);
+  ASSERT_EQ(kv->rebind_for_execute(&handle), Error::Ok);
+  EXPECT_EQ(fake.updates, updates + 1);
+  expect_owner(fake, 4, 1, 1, 2);
+  expect_owner(fake, 4, 0, 4, 5);
+  expect_owner(fake, 4, 2, 6, 7);
+  const std::vector<int32_t> survivors{ids[1], ids[4], ids[6]};
+  ASSERT_EQ(step(*cache_ptr, handle, survivors), Error::Ok);
+  auto info = read_info(fake.bound["seq_info"].data, kSegments);
+  EXPECT_EQ(info[0], (std::array<int32_t, 5>{0, 1, 1, 3, 4}));
+  EXPECT_EQ(info[1], (std::array<int32_t, 5>{1, 1, 0, 6, 4}));
+  EXPECT_EQ(info[2], (std::array<int32_t, 5>{2, 1, 2, 8, 4}));
+  for (int row = 0; row < kSegments; ++row) {
+    EXPECT_EQ(info[row][4], 4);
+  }
+  // A later burst grows the compacted storage again, carrying the moved
+  // histories.
+  const auto fresh = control->seq_new();
+  ASSERT_TRUE(fresh.has_value());
+  EXPECT_EQ(kv->metrics().physical_columns, 7);
+  EXPECT_EQ(kv->metrics().column_resize_count, after.column_resize_count + 1);
+  ASSERT_EQ(kv->rebind_for_execute(&handle), Error::Ok);
+  expect_owner(fake, 7, 1, 1, 2);
+  expect_owner(fake, 7, 0, 4, 5);
+  expect_owner(fake, 7, 2, 6, 7);
+  ASSERT_EQ(
+      step(*cache_ptr, handle, {ids[1], ids[4], ids[6], *fresh}), Error::Ok);
+  info = read_info(fake.bound["seq_info"].data, kSegments);
+  EXPECT_EQ(info[3], (std::array<int32_t, 5>{3, 1, 3, 1, 7}));
+  for (int row = 0; row < kSegments; ++row) {
+    EXPECT_EQ(info[row][4], 7);
+  }
+  kv->forget_handle(&handle);
+}
+
+TEST_P(CudaColumnStorageTest, IdleCompactionFollowsOccupancyAndQuietInterval) {
+  auto cache_ptr = make_small();
+  ASSERT_NE(cache_ptr, nullptr);
+  auto* control = cache_ptr->as<cache::BatchControl>();
+  auto* kv = cache_ptr->as<cu::CudaKVCache>();
+  auto fake = storage_container();
+  auto handle = make_handle(fake);
+  ASSERT_TRUE(kv->note_handle(&handle).get());
+  std::vector<int32_t> ids;
+  for (int owner = 0; owner < 8; ++owner) {
+    const auto id = control->seq_new();
+    ASSERT_TRUE(id.has_value());
+    ids.push_back(*id);
+  }
+  ASSERT_EQ(step(*cache_ptr, handle, ids), Error::Ok);
+  ASSERT_EQ(kv->metrics().physical_columns, 9);
+  for (int owner = 0; owner < 8; ++owner) {
+    seed_owner(fake, 9, owner, 1);
+  }
+  for (const int owner : {0, 1, 2, 3, 4, 5}) {
+    ASSERT_TRUE(control->seq_rm(ids[owner]));
+  }
+  const auto resizes = kv->metrics().column_resize_count;
+  // Two owners in nine columns are not below 25% occupancy.
+  EXPECT_TRUE(cu::compact_idle_columns(*kv, std::chrono::milliseconds{0}));
+  EXPECT_EQ(kv->metrics().physical_columns, 9);
+  EXPECT_EQ(kv->metrics().column_resize_count, resizes);
+  // One is, but the cache was just mutated.
+  ASSERT_TRUE(control->seq_rm(ids[6]));
+  EXPECT_TRUE(cu::compact_idle_columns(*kv, std::chrono::hours{1}));
+  EXPECT_EQ(kv->metrics().physical_columns, 9);
+  // Once quiet, it keeps one spare column per live owner.
+  EXPECT_TRUE(cu::compact_idle_columns(*kv, std::chrono::milliseconds{0}));
+  EXPECT_EQ(kv->metrics().physical_columns, 3);
+  EXPECT_EQ(kv->metrics().column_resize_count, resizes + 1);
+  ASSERT_EQ(kv->rebind_for_execute(&handle), Error::Ok);
+  expect_owner(fake, 3, 0, 7, 1);
+  // The spare column admits the next owner without a resize, and two owners
+  // in three columns are left alone.
+  const auto fresh = control->seq_new();
+  ASSERT_TRUE(fresh.has_value());
+  EXPECT_TRUE(cu::compact_idle_columns(*kv, std::chrono::milliseconds{0}));
+  EXPECT_EQ(kv->metrics().physical_columns, 3);
+  EXPECT_EQ(kv->metrics().column_resize_count, resizes + 1);
+  ASSERT_EQ(step(*cache_ptr, handle, {ids[7], *fresh}), Error::Ok);
+  EXPECT_EQ(
+      read_info(fake.bound["seq_info"].data, 2),
+      (std::vector<std::array<int32_t, 5>>{{0, 1, 0, 2, 3}, {1, 1, 1, 1, 3}}));
+  expect_owner(fake, 3, 0, 7, 1);
+  kv->forget_handle(&handle);
+}
+
 TEST_P(CudaColumnStorageTest, GrowthInvalidatesEveryGraphAndBinding) {
   auto cache_ptr = make_small();
   auto* control = cache_ptr->as<cache::BatchControl>();
@@ -4301,6 +4787,7 @@ TEST_F(CudaKVPoolTest, FailedColumnGrowthKeepsOldStorageAndBindingsUsable) {
       EXPECT_EQ(
           pool.resize_columns(
               kDeclaredColumns,
+              {{0, 0}},
               /*live_rows=*/1,
               cudaStreamPerThread),
           Error::MemoryAllocationFailed);
@@ -4343,15 +4830,19 @@ TEST_P(CudaColumnStorageTest, FailedAdmissionKeepsLiveOwnersUsable) {
   ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
   ::executorch::extension::cuda::CudaAllocator::release_cached_memory(device);
+  const size_t kv_slack = replacement_slack(*kv, 2);
   size_t free_bytes = 0, total_bytes = 0;
   ASSERT_EQ(cudaMemGetInfo(&free_bytes, &total_bytes), cudaSuccess);
+  // KV allocations also draw on the KV pool's unused reservation.
+  free_bytes += kv_slack;
   constexpr size_t kMargin = 32 * 1024 * 1024;
   if (free_bytes <= 8 * kMargin) {
     kv->forget_handle(&handle);
     GTEST_SKIP()
         << "Insufficient free memory for a controlled admission failure";
   }
-  auto held = std::make_unique<DeviceMemoryHold>(kMargin);
+  auto held =
+      std::make_unique<DeviceMemoryHold>(kMargin - std::min(kv_slack, kMargin));
   if (!held->held()) {
     kv->forget_handle(&handle);
     GTEST_SKIP() << "Cannot reserve free memory for a controlled failure";
@@ -4445,13 +4936,17 @@ TEST_P(CudaColumnStorageTest, AdmissionRetriesAtRequiredWidth) {
     ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     ::executorch::extension::cuda::CudaAllocator::release_cached_memory(device);
+    const size_t kv_slack = replacement_slack(*kv, 5);
     size_t free_bytes = 0, total_bytes = 0;
     ASSERT_EQ(cudaMemGetInfo(&free_bytes, &total_bytes), cudaSuccess);
+    // KV allocations also draw on the KV pool's unused reservation.
+    free_bytes += kv_slack;
     if (free_bytes <= kMargin + 128 * 1024 * 1024) {
       kv->forget_handle(&handle);
       GTEST_SKIP() << "Insufficient free memory for controlled growth fallback";
     }
-    auto held = std::make_unique<DeviceMemoryHold>(kMargin);
+    auto held = std::make_unique<DeviceMemoryHold>(
+        kMargin - std::min(kv_slack, kMargin));
     if (!held->held()) {
       kv->forget_handle(&handle);
       GTEST_SKIP()
@@ -4522,13 +5017,17 @@ TEST_P(CudaColumnStorageTest, FirstAllocationFallsBackToTheWidestFit) {
     ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     ::executorch::extension::cuda::CudaAllocator::release_cached_memory(device);
+    const size_t kv_slack = kv_pool_slack(*kv);
     size_t free_bytes = 0, total_bytes = 0;
     ASSERT_EQ(cudaMemGetInfo(&free_bytes, &total_bytes), cudaSuccess);
+    // KV allocations also draw on the KV pool's unused reservation.
+    free_bytes += kv_slack;
     if (free_bytes <= kMargin + 128 * 1024 * 1024) {
       kv->forget_handle(&handle);
       GTEST_SKIP() << "Insufficient free memory for controlled first fallback";
     }
-    auto held = std::make_unique<DeviceMemoryHold>(kMargin);
+    auto held = std::make_unique<DeviceMemoryHold>(
+        kMargin - std::min(kv_slack, kMargin));
     if (!held->held()) {
       kv->forget_handle(&handle);
       GTEST_SKIP()
@@ -4791,6 +5290,9 @@ TEST_F(
   ASSERT_EQ(kv->abort_step(), Error::Ok);
   EXPECT_FALSE(control->seq_new().has_value());
   EXPECT_FALSE(control->seq_clone(*a, 1).has_value());
+  EXPECT_EQ(
+      kv->compact_columns(0, std::chrono::milliseconds{0}),
+      Error::InvalidState);
   EXPECT_NE(step(*cache_ptr, handle, draft_ids({*a}, 1, kBlock)), Error::Ok);
   control->clear();
   const auto fresh = control->seq_new();
@@ -4984,6 +5486,458 @@ TEST_F(CudaRuntimeColumnCacheTest, FailedDraftAdmissionKeepsLiveOwnersUsable) {
       read_rows(
           static_cast<uint16_t*>(fake.bound["flat_k"].data) + kLargeDim, 1),
       history);
+  kv->forget_handle(&handle);
+}
+
+TEST_F(CudaRuntimeColumnCacheTest, KVAllocationReclaimsSharedAllocatorCache) {
+  // Behavior test: KV growth and compaction must reach memory the shared
+  // allocator pool holds idle, as AOTI intermediates leave it. It does not
+  // tell the two mechanisms apart: the CUDA 13.2 driver releases that memory
+  // on its own, and the KV pool's retry does so on drivers that do not.
+  constexpr int kLargeDim = 1 << 23;
+  constexpr int kMaxOwners = 8;
+  // One physical column holds two BF16 rows of K and of V.
+  constexpr size_t kColumnBytes = size_t{2} * 2 * kLargeDim * 2;
+  constexpr size_t kMargin = 32 * 1024 * 1024;
+  auto cfg = config(/*capacity=*/2, /*initial=*/2, /*max_write=*/1);
+  cfg.max_seqs = kMaxOwners;
+  cache::CacheGeometry geometry;
+  geometry.layers = {{{cache::LayerPolicy::Kind::Flat, 0}, 1, kLargeDim}};
+  auto ptr = cu::make_cuda_batched_sequence_kv_cache(geometry, cfg);
+  ASSERT_NE(ptr, nullptr);
+  auto* control = ptr->as<cache::BatchControl>();
+  auto* kv = ptr->as<cu::CudaKVCache>();
+  FakeContainer fake;
+  fake.internal_names = {"flat_k", "flat_v", "seq_cols", "seq_info"};
+  fake.fqns = {
+      "__et_offgraph_kv_layer_0_k",
+      "__et_offgraph_kv_layer_0_v",
+      "__et_offgraph_kv_seq_cols",
+      "__et_offgraph_kv_seq_info"};
+  for (int index = 0; index < 2; ++index) {
+    declare(
+        fake,
+        fake.fqns[index],
+        slimc10::ScalarType::BFloat16,
+        {1, 2 * (kMaxOwners + 1), 1, kLargeDim});
+  }
+  declare(fake, fake.fqns[2], slimc10::ScalarType::Long, {1});
+  declare(fake, fake.fqns[3], slimc10::ScalarType::Int, {2 * kMaxOwners, 5});
+  auto handle = make_handle(fake);
+  ASSERT_TRUE(kv->note_handle(&handle).get());
+  std::vector<int32_t> owners;
+  for (int count = 0; count < 4; ++count) {
+    const auto owner = control->seq_new();
+    ASSERT_TRUE(owner.has_value());
+    owners.push_back(*owner);
+    ASSERT_EQ(step(*ptr, handle, {*owner}), Error::Ok);
+  }
+  ASSERT_EQ(kv->metrics().physical_columns, 5);
+  if (kv->metrics().reserved_bytes == 0) {
+    kv->forget_handle(&handle);
+    GTEST_SKIP() << "CUDA memory pools are unavailable";
+  }
+  const auto history = iota_rows(1);
+  ASSERT_EQ(kv->rebind_for_execute(&handle), Error::Ok);
+  ASSERT_EQ(
+      cudaMemcpy(
+          fake.bound["flat_k"].data,
+          history.data(),
+          history.size() * sizeof(uint16_t),
+          cudaMemcpyHostToDevice),
+      cudaSuccess);
+  int device = 0;
+  ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
+  // Leaves `idle` bytes cached in the shared allocator pool, as AOTI
+  // intermediates do between steps, then takes all but kMargin of what the
+  // driver still has free.
+  auto squeeze = [&](size_t idle) -> std::unique_ptr<DeviceMemoryHold> {
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    ::executorch::extension::cuda::CudaAllocator::release_cached_memory(device);
+    auto cached = ::executorch::extension::cuda::CudaAllocator::allocate_async(
+        idle, device, cudaStreamPerThread);
+    if (!cached.ok()) {
+      return nullptr;
+    }
+    ::executorch::extension::cuda::CudaAllocator::deallocate_async(
+        cached.get(), device, cudaStreamPerThread);
+    EXPECT_EQ(cudaStreamSynchronize(cudaStreamPerThread), cudaSuccess);
+    const auto shared =
+        ::executorch::extension::cuda::CudaAllocator::pool_for_device(device);
+    uint64_t reserved = 0;
+    EXPECT_NE(shared, nullptr);
+    EXPECT_EQ(
+        cudaMemPoolGetAttribute(
+            shared, cudaMemPoolAttrReservedMemCurrent, &reserved),
+        cudaSuccess);
+    EXPECT_GE(reserved, idle);
+    size_t free_bytes = 0, total_bytes = 0;
+    EXPECT_EQ(cudaMemGetInfo(&free_bytes, &total_bytes), cudaSuccess);
+    if (free_bytes <= kMargin + 128 * 1024 * 1024) {
+      return nullptr;
+    }
+    // Up to 96 MiB more stays free: still short of either resize below.
+    auto held = std::make_unique<DeviceMemoryHold>(kMargin, size_t{96} << 20);
+    return held->held() ? std::move(held) : nullptr;
+  };
+  {
+    // Growing five columns to nine needs 576 MiB at once; only the shared
+    // pool's idle 640 MiB can provide it.
+    const auto held = squeeze(10 * kColumnBytes);
+    if (held == nullptr) {
+      kv->forget_handle(&handle);
+      GTEST_SKIP() << "Cannot set up shared-pool memory pressure";
+    }
+    const auto admitted = control->seq_new();
+    ASSERT_TRUE(admitted.has_value());
+    owners.push_back(*admitted);
+    EXPECT_EQ(kv->metrics().physical_columns, 9);
+    ASSERT_EQ(kv->rebind_for_execute(&handle), Error::Ok);
+    EXPECT_EQ(read_rows(fake.bound["flat_k"].data, 1), history);
+  }
+  for (size_t index = 1; index + 1 < owners.size(); ++index) {
+    ASSERT_TRUE(control->seq_rm(owners[index]));
+  }
+  {
+    // Compacting to three columns needs 192 MiB of replacement storage, more
+    // than the driver has free outside the shared pool's idle 384 MiB.
+    const auto held = squeeze(6 * kColumnBytes);
+    if (held == nullptr) {
+      kv->forget_handle(&handle);
+      GTEST_SKIP() << "Cannot set up shared-pool memory pressure";
+    }
+    ASSERT_EQ(kv->compact_columns(0, std::chrono::milliseconds{0}), Error::Ok);
+    EXPECT_EQ(kv->metrics().physical_columns, 3);
+    ASSERT_EQ(kv->rebind_for_execute(&handle), Error::Ok);
+    EXPECT_EQ(read_rows(fake.bound["flat_k"].data, 1), history);
+  }
+  EXPECT_EQ(control->pos(owners.front()), 1);
+  EXPECT_EQ(control->pos(owners.back()), 0);
+  ASSERT_EQ(step(*ptr, handle, {owners.back()}), Error::Ok);
+  EXPECT_EQ(control->pos(owners.back()), 1);
+  kv->forget_handle(&handle);
+}
+
+TEST_P(CudaColumnStorageTest, FailedContractionPreservesSparseOwners) {
+  auto ptr = make_large(/*max_seqs=*/8);
+  ASSERT_NE(ptr, nullptr);
+  auto* control = ptr->as<cache::BatchControl>();
+  auto* kv = ptr->as<cu::CudaKVCache>();
+  auto fake = storage_container();
+  auto handle = make_handle(fake);
+  ASSERT_TRUE(kv->note_handle(&handle).get());
+  std::vector<int32_t> owners;
+  for (int index = 0; index < 8; ++index) {
+    auto owner = control->seq_new();
+    ASSERT_TRUE(owner.has_value());
+    owners.push_back(*owner);
+  }
+  for (const auto owner : owners) {
+    ASSERT_EQ(step(*ptr, handle, {owner}), Error::Ok);
+  }
+  ASSERT_EQ(kv->metrics().physical_columns, 9);
+  void* const old_k = fake.bound["flat_k"].data;
+  void* const old_ring_v = fake.bound["ring_v"].data;
+  for (const int index : {5, 7}) {
+    seed_owner(fake, 9, index, 1);
+  }
+  for (int index = 0; index < 8; ++index) {
+    if (index != 5 && index != 7) {
+      ASSERT_TRUE(control->seq_rm(owners[index]));
+    }
+  }
+  int device = 0;
+  ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  // Idle shared-pool memory, such as an earlier test leaves, would also be
+  // reachable by the K/V allocations meant to fail below.
+  ::executorch::extension::cuda::CudaAllocator::release_cached_memory(device);
+  const size_t kv_slack = replacement_slack(*kv, 9);
+  size_t free_bytes = 0, total_bytes = 0;
+  ASSERT_EQ(cudaMemGetInfo(&free_bytes, &total_bytes), cudaSuccess);
+  // KV allocations also draw on the KV pool's unused reservation.
+  free_bytes += kv_slack;
+  constexpr size_t kMargin = 32 * 1024 * 1024;
+  if (free_bytes <= large_bytes(9, true)) {
+    kv->forget_handle(&handle);
+    GTEST_SKIP()
+        << "Insufficient free memory for a controlled contraction failure";
+  }
+  {
+    // With room for four columns, even after a failed attempt, but not five,
+    // a contraction keeping two spare columns fails instead of retrying below
+    // the requested spare columns.
+    const size_t spare_margin =
+        (large_bytes(4, true) + large_bytes(5, true)) / 2;
+    DeviceMemoryHold spare_hold(
+        spare_margin - std::min(kv_slack, spare_margin));
+    if (!spare_hold.held()) {
+      kv->forget_handle(&handle);
+      GTEST_SKIP() << "Cannot reserve free memory for a controlled failure";
+    }
+    const auto before = kv->metrics();
+    EXPECT_EQ(
+        kv->compact_columns(2, std::chrono::milliseconds{0}),
+        Error::MemoryAllocationFailed);
+    const auto failed = kv->metrics();
+    EXPECT_EQ(failed.physical_columns, 9);
+    EXPECT_EQ(failed.column_resize_count, before.column_resize_count);
+    EXPECT_EQ(failed.allocated_bytes, before.allocated_bytes);
+    if (before.reserved_bytes != 0) {
+      // The attempt reserved some replacement storage before it failed, and
+      // the failure gave it back rather than leaving it in the KV pool.
+      EXPECT_GT(failed.peak_reserved_bytes, before.reserved_bytes);
+      EXPECT_LE(failed.reserved_bytes, before.reserved_bytes);
+    }
+    spare_hold.release();
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    ::executorch::extension::cuda::CudaAllocator::release_cached_memory(device);
+  }
+  const size_t kv_slack_after = replacement_slack(*kv, 9);
+  auto held = std::make_unique<DeviceMemoryHold>(
+      kMargin - std::min(kv_slack_after, kMargin));
+  if (!held->held()) {
+    kv->forget_handle(&handle);
+    GTEST_SKIP() << "Cannot reserve free memory for a controlled failure";
+  }
+  const auto before = kv->metrics();
+  const int updates = fake.updates;
+  handle.cuda_graph_state.phase = cu::CudaGraphPhase::Replay;
+  EXPECT_EQ(
+      kv->compact_columns(0, std::chrono::milliseconds{0}),
+      Error::MemoryAllocationFailed);
+  EXPECT_EQ(kv->metrics().physical_columns, before.physical_columns);
+  EXPECT_EQ(kv->metrics().column_resize_count, before.column_resize_count);
+  EXPECT_EQ(kv->metrics().allocated_bytes, before.allocated_bytes);
+  EXPECT_EQ(kv->metrics().live_sequences, 2);
+  EXPECT_EQ(handle.cuda_graph_state.phase, cu::CudaGraphPhase::Replay);
+  ASSERT_EQ(kv->rebind_for_execute(&handle), Error::Ok);
+  EXPECT_EQ(fake.updates, updates);
+  EXPECT_EQ(fake.bound["flat_k"].data, old_k);
+  EXPECT_EQ(fake.bound["ring_v"].data, old_ring_v);
+  for (const int index : {5, 7}) {
+    EXPECT_EQ(control->pos(owners[index]), 1);
+    expect_owner(fake, 9, index, index, 1);
+  }
+  for (const int index : {5, 7}) {
+    ASSERT_EQ(step(*ptr, handle, {owners[index]}), Error::Ok);
+    EXPECT_EQ(
+        read_info(fake.bound["seq_info"].data, 1)[0],
+        (std::array<int32_t, 5>{0, 1, index, 2, 9}));
+  }
+  held.reset();
+  ASSERT_EQ(kv->compact_columns(0, std::chrono::milliseconds{0}), Error::Ok);
+  EXPECT_EQ(kv->metrics().physical_columns, 3);
+  ASSERT_EQ(kv->rebind_for_execute(&handle), Error::Ok);
+  expect_owner(fake, 3, 0, 5, 1);
+  expect_owner(fake, 3, 1, 7, 1);
+  ASSERT_TRUE(control->rewind(owners[5], 1));
+  ASSERT_TRUE(control->rewind(owners[7], 1));
+  for (const int index : {5, 7}) {
+    ASSERT_EQ(step(*ptr, handle, {owners[index]}), Error::Ok);
+    EXPECT_EQ(
+        read_info(fake.bound["seq_info"].data, 1)[0],
+        (std::array<int32_t, 5>{0, 1, index == 5 ? 0 : 1, 2, 3}));
+  }
+  EXPECT_EQ(control->pos(owners[5]), 2);
+  EXPECT_EQ(control->pos(owners[7]), 2);
+  kv->forget_handle(&handle);
+}
+
+TEST_F(CudaRuntimeColumnCacheTest, CacheMutationsRestartQuietInterval) {
+  constexpr std::chrono::milliseconds kQuiet{400};
+  constexpr std::chrono::milliseconds kPastQuiet{500};
+  enum class Mutation { New, Clone, Remove, Rewind, Step };
+  for (const Mutation mutation :
+       {Mutation::New,
+        Mutation::Clone,
+        Mutation::Remove,
+        Mutation::Rewind,
+        Mutation::Step}) {
+    SCOPED_TRACE("mutation=" + std::to_string(static_cast<int>(mutation)));
+    auto ptr = make();
+    auto* control = ptr->as<cache::BatchControl>();
+    auto* kv = ptr->as<cu::CudaKVCache>();
+    auto fake = container();
+    auto handle = make_handle(fake);
+    ASSERT_TRUE(kv->note_handle(&handle).get());
+    std::vector<int32_t> owners;
+    for (int index = 0; index < 4; ++index) {
+      const auto owner = control->seq_new();
+      ASSERT_TRUE(owner.has_value());
+      owners.push_back(*owner);
+    }
+    ASSERT_EQ(step(*ptr, handle, {owners[0], owners[1]}), Error::Ok);
+    ASSERT_TRUE(control->seq_rm(owners[2]));
+    ASSERT_TRUE(control->seq_rm(owners[3]));
+    ASSERT_EQ(kv->metrics().physical_columns, 5);
+    // Let the interval elapse, so only the mutation below can hold it back.
+    std::this_thread::sleep_for(kPastQuiet);
+    switch (mutation) {
+      case Mutation::New:
+        ASSERT_TRUE(control->seq_new().has_value());
+        break;
+      case Mutation::Clone:
+        ASSERT_TRUE(control->seq_clone(owners[0], 1).has_value());
+        break;
+      case Mutation::Remove:
+        ASSERT_TRUE(control->seq_rm(owners[1]));
+        break;
+      case Mutation::Rewind:
+        ASSERT_TRUE(control->rewind(owners[0], 0));
+        break;
+      case Mutation::Step:
+        ASSERT_EQ(step(*ptr, handle, {owners[0]}), Error::Ok);
+        break;
+    }
+    ASSERT_EQ(kv->compact_columns(0, kQuiet), Error::Ok);
+    EXPECT_EQ(kv->metrics().physical_columns, 5);
+    std::this_thread::sleep_for(kPastQuiet);
+    ASSERT_EQ(kv->compact_columns(0, kQuiet), Error::Ok);
+    EXPECT_LT(kv->metrics().physical_columns, 5);
+    EXPECT_EQ(kv->metrics().physical_columns, kv->metrics().live_sequences + 1);
+    kv->forget_handle(&handle);
+  }
+}
+
+TEST_F(CudaRuntimeColumnCacheTest, DraftCompactionMovesSparseOwnersAndRings) {
+  constexpr int kBlock = 4;
+  auto cache_ptr = make_draft(kBlock);
+  auto* control = cache_ptr->as<cache::BatchControl>();
+  auto* kv = cache_ptr->as<cu::CudaKVCache>();
+  auto fake = container();
+  auto handle = make_handle(fake);
+  ASSERT_TRUE(kv->note_handle(&handle).get());
+  std::vector<int32_t> ids;
+  for (int owner = 0; owner < 5; ++owner) {
+    const auto id = control->seq_new();
+    ASSERT_TRUE(id.has_value());
+    ids.push_back(*id);
+    ASSERT_EQ(step(*cache_ptr, handle, draft_ids(ids, 2, kBlock)), Error::Ok);
+  }
+  ASSERT_EQ(kv->metrics().physical_columns, 9);
+  for (const int index : {0, 2, 3}) {
+    ASSERT_TRUE(control->seq_rm(ids[index]));
+  }
+  const int32_t first = ids[1];
+  const int32_t second = ids[4];
+  // The survivors draft past the 33-row ring, so it wraps.
+  for (int round = 0; round < 4; ++round) {
+    ASSERT_EQ(
+        step(*cache_ptr, handle, draft_ids({first, second}, 10, kBlock)),
+        Error::Ok);
+  }
+  const int first_position = control->pos(first);
+  const int second_position = control->pos(second);
+  ASSERT_EQ(first_position, 48);
+  ASSERT_EQ(second_position, 42);
+  std::array<std::array<std::vector<uint16_t>, 4>, 2> expected;
+  for (size_t layer = 0; layer < 4; ++layer) {
+    const int rows = layer < 2 ? first_position : 33;
+    std::vector<uint16_t> values(rows * 9 * kRow);
+    for (int row = 0; row < rows; ++row) {
+      for (int column = 0; column < 9; ++column) {
+        for (int element = 0; element < kRow; ++element) {
+          values[(row * 9 + column) * kRow + element] = static_cast<uint16_t>(
+              1000 * layer + 50 * row + 5 * column + element);
+        }
+      }
+    }
+    ASSERT_EQ(
+        cudaMemcpy(
+            fake.bound[fake.internal_names[layer]].data,
+            values.data(),
+            values.size() * sizeof(uint16_t),
+            cudaMemcpyHostToDevice),
+        cudaSuccess);
+    expected[0][layer] =
+        read_column(fake.bound[fake.internal_names[layer]].data, rows, 9, 1);
+    expected[1][layer] =
+        read_column(fake.bound[fake.internal_names[layer]].data, rows, 9, 4);
+  }
+  // A prepared draft forward claims its block; compaction waits for it.
+  ASSERT_TRUE(control->declare_step(draft_ids({first}, 1, kBlock)));
+  ASSERT_EQ(kv->prepare_step(1 + kBlock, cudaStreamPerThread), Error::Ok);
+  EXPECT_EQ(
+      kv->compact_columns(0, std::chrono::milliseconds{0}),
+      Error::InvalidState);
+  ASSERT_EQ(kv->rebind_for_execute(&handle), Error::Ok);
+  ASSERT_EQ(kv->commit_step(1 + kBlock), Error::Ok);
+  const auto before = kv->metrics();
+  ASSERT_EQ(kv->compact_columns(0, std::chrono::milliseconds{0}), Error::Ok);
+  const auto after = kv->metrics();
+  EXPECT_EQ(after.physical_columns, 3);
+  EXPECT_EQ(after.column_resize_count, before.column_resize_count + 1);
+  EXPECT_LT(after.allocated_bytes, before.allocated_bytes);
+  EXPECT_EQ(control->pos(first), first_position + 1);
+  EXPECT_EQ(control->pos(second), second_position);
+  ASSERT_EQ(kv->rebind_for_execute(&handle), Error::Ok);
+  // The owner already below the new scratch column stays; the other moves
+  // into free column 0, so its ID (4) is no longer its column.
+  for (size_t layer = 0; layer < 4; ++layer) {
+    const int rows = layer < 2 ? first_position : 33;
+    const int second_rows = layer < 2 ? second_position : 33;
+    EXPECT_EQ(
+        read_column(fake.bound[fake.internal_names[layer]].data, rows, 3, 1),
+        expected[0][layer]);
+    EXPECT_EQ(
+        read_column(
+            fake.bound[fake.internal_names[layer]].data, second_rows, 3, 0),
+        std::vector<uint16_t>(
+            expected[1][layer].begin(),
+            expected[1][layer].begin() + second_rows * kRow));
+  }
+  ASSERT_EQ(
+      step(*cache_ptr, handle, draft_ids({first, second}, 1, kBlock)),
+      Error::Ok);
+  const auto info = read_info(fake.bound["seq_info"].data, 2);
+  EXPECT_EQ(
+      info[0],
+      (std::array<int32_t, 5>{0, kBlock, 1, first_position + 2 + kBlock, 3}));
+  EXPECT_EQ(
+      info[1],
+      (std::array<int32_t, 5>{
+          kBlock, kBlock, 0, second_position + 1 + kBlock, 3}));
+  kv->forget_handle(&handle);
+}
+
+TEST_F(CudaRuntimeColumnCacheTest, IdleCompactionAppliesToTheDraftCache) {
+  constexpr int kBlock = 4;
+  auto cache_ptr = make_draft(kBlock);
+  auto* control = cache_ptr->as<cache::BatchControl>();
+  auto* kv = cache_ptr->as<cu::CudaKVCache>();
+  auto fake = container();
+  auto handle = make_handle(fake);
+  ASSERT_TRUE(kv->note_handle(&handle).get());
+  std::vector<int32_t> ids;
+  for (int owner = 0; owner < 5; ++owner) {
+    const auto id = control->seq_new();
+    ASSERT_TRUE(id.has_value());
+    ids.push_back(*id);
+  }
+  ASSERT_EQ(step(*cache_ptr, handle, draft_ids(ids, 2, kBlock)), Error::Ok);
+  ASSERT_EQ(kv->metrics().physical_columns, 9);
+  for (size_t index = 0; index + 1 < ids.size(); ++index) {
+    ASSERT_TRUE(control->seq_rm(ids[index]));
+  }
+  // One live owner in nine columns is below 25% occupancy, but the cache
+  // was just mutated.
+  EXPECT_TRUE(cu::compact_idle_columns(*kv, std::chrono::hours{1}));
+  EXPECT_EQ(kv->metrics().physical_columns, 9);
+  EXPECT_TRUE(cu::compact_idle_columns(*kv, std::chrono::milliseconds{0}));
+  EXPECT_EQ(kv->metrics().physical_columns, 3);
+  // Two owners in three columns are left alone.
+  const auto fresh = control->seq_new();
+  ASSERT_TRUE(fresh.has_value());
+  const auto resizes = kv->metrics().column_resize_count;
+  EXPECT_TRUE(cu::compact_idle_columns(*kv, std::chrono::milliseconds{0}));
+  EXPECT_EQ(kv->metrics().physical_columns, 3);
+  EXPECT_EQ(kv->metrics().column_resize_count, resizes);
+  ASSERT_EQ(
+      step(*cache_ptr, handle, draft_ids({ids.back(), *fresh}, 1, kBlock)),
+      Error::Ok);
+  EXPECT_EQ(control->pos(ids.back()), 3);
+  EXPECT_EQ(control->pos(*fresh), 1);
   kv->forget_handle(&handle);
 }
 

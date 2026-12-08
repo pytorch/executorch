@@ -755,9 +755,12 @@ jobs:
 
         # The batching export on a tiny model, and the CLI's backend dispatch.
         pip install gguf
-        python examples/models/muse-glimmer/tests/check_runtime_kv_columns.py \
-          --probe "${BATCHING_BIN_DIR}/muse_glimmer_runtime_kv_probe" \
-          --output-dir "${RUNNER_TEMP:-/tmp}/muse_glimmer_runtime_kv_columns"
+        export ET_KV_COLUMNS_TINY_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/muse_glimmer_runtime_kv_columns.XXXXXX")"
+        for kv_dtype in bf16 q4_gs32_zpf16; do
+          python examples/models/muse-glimmer/tests/check_runtime_kv_columns.py \
+            --probe "${BATCHING_BIN_DIR}/muse_glimmer_runtime_kv_probe" \
+            --output-dir "${ET_KV_COLUMNS_TINY_DIR}" --kv-cache-dtype "${kv_dtype}"
+        done
 
         python -m pytest -v -o "addopts=" \
           examples/models/muse-glimmer/tests/test_cuda_batching_pipeline.py \
@@ -780,6 +783,12 @@ jobs:
         export ET_MUSE_DFLASH2_TINY_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_dflash2_tiny"
         python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
           --dflash2 --output-dir "${ET_MUSE_DFLASH2_TINY_DIR}"
+        export ET_MUSE_DFLASH_SEQUENCE_TINY_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_dflash_sequence_tiny"
+        python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
+          --output-dir "${ET_MUSE_DFLASH_SEQUENCE_TINY_DIR}" --kv-layout sequence
+        export ET_MUSE_DFLASH2_SEQUENCE_TINY_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_dflash2_sequence_tiny"
+        python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
+          --dflash2 --output-dir "${ET_MUSE_DFLASH2_SEQUENCE_TINY_DIR}" --kv-layout sequence
         ctest --test-dir "${BATCHING_BIN_DIR}" -R '^muse_glimmer_cuda_dflash$' \
           --output-on-failure --no-tests=error -V > /tmp/muse_glimmer_cuda_dflash.log 2>&1 \
           || { cat /tmp/muse_glimmer_cuda_dflash.log; exit 1; }
