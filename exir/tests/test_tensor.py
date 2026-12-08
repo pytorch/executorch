@@ -306,7 +306,7 @@ class TestTensor(unittest.TestCase):
         dim_order = dim_order_from_stride((2 * u0, u0))
         self.assertEqual((0, 1), dim_order)
 
-        # (3 * u0, 3, 1) from shape (2, u0, 3): 3 * u0 < 3 should be False
+        # (3 * u0, 3, 1): 3 * u0 < 3 should be False
         # via divisibility ((3*u0) % 3 == 0)
         dim_order = dim_order_from_stride((3 * u0, 3, 1))
         self.assertEqual((0, 1, 2), dim_order)
@@ -346,16 +346,28 @@ class TestTensor(unittest.TestCase):
     def test_tensor_spec_unbacked_size(self) -> None:
         # TensorSpec builds contiguous strides from the shape and sorts them.
         # An unbacked size used to crash that sort.
-        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+        from torch.fx.experimental.symbolic_shapes import (
+            ShapeEnv,
+            statically_known_true,
+        )
 
         shape_env = ShapeEnv()
         u0 = shape_env.create_unbacked_symint()
+        u1 = shape_env.create_unbacked_symint()
         torch._check(u0 >= 0)
+        torch._check(u1 >= 0)
 
         spec = TensorSpec(torch.float32, torch.Size([3, u0]))
         self.assertEqual((0, 1), spec.dim_order)
+        # Strides use Max(1, u0) like core PyTorch, so u0 != 0 is not recorded.
+        self.assertTrue(statically_known_true(spec.stride[0] == torch.sym_max(u0, 1)))
+        self.assertFalse(statically_known_true(u0 != 0))
 
         spec = TensorSpec(torch.float32, torch.Size([2, u0, 3]))
+        self.assertEqual((0, 1, 2), spec.dim_order)
+
+        # Two unbacked sizes: Max(1, u0) * Max(1, u1) vs Max(1, u1) needs divisibility.
+        spec = TensorSpec(torch.float32, torch.Size([2, u0, u1]))
         self.assertEqual((0, 1, 2), spec.dim_order)
 
     def test_dim_order_from_stride_with_sizes(self) -> None:

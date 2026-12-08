@@ -138,7 +138,7 @@ class TestMemoryFormatOpsPass(unittest.TestCase):
             self.assertTrue(torch.equal(output, y.expand(size, 3)))
 
     def test_masked_transpose_data_dependent_size(self) -> None:
-        # Mask leaves unknown row count u, so contiguous transpose has strides (u, 1).
+        # Mask leaves unknown row count u; the transpose has strides (Max(1, u), 1).
         class MaskTranspose(torch.nn.Module):
             def forward(self, x: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
                 return x[keep].transpose(0, 1).contiguous() * 2
