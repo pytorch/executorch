@@ -1,0 +1,24 @@
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
+load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
+
+oncall("executorch")
+
+fbcode_target(
+    _kind = runtime.cxx_library,
+    name = "audio_model_dir",
+    srcs = ["AudioModelDir.cpp"],
+    exported_headers = ["AudioModelDir.h"],
+    exported_deps = ["//executorch/backends/native/runtime/api:api"],
+    visibility = ["PUBLIC"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "audio_model_dir_test",
+    srcs = ["test/AudioModelDirTest.cpp"],
+    deps = [
+        ":audio_model_dir",
+        "//executorch/backends/native/runtime/deserialize:package",
+        "//executorch/backends/native/runtime/deserialize:package_test_data",
+    ],
+)
