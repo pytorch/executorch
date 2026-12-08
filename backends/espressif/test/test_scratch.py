@@ -40,6 +40,7 @@ def test_vendor_scratch_queries(target, kernel_mode):
     }
     sizes = (
         queries.conv2d_scratch_size(**conv_args),
+        queries.conv2d_scratch_size(**{**conv_args, "filter_dims": (3, 2, 16)}),
         queries.depthwise_conv2d_scratch_size(**conv_args, channel_multiplier=2),
         queries.softmax_scratch_size(width=32, height=8),
         queries.mean_scratch_size(height=8, width=8, channels=16),
