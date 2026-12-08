@@ -1117,6 +1117,27 @@ TEST_F(OpAvgPool2DOutTest, SanityCheck4DCeilModeNoIncludePadding) {
 #undef TEST_ENTRY
 }
 
+TEST_F(OpAvgPool2DOutTest, ChannelsLastPaddedCeilWindows) {
+  torch::executor::testing::TensorFactory<ScalarType::Float> tf;
+  auto input = tf.make(
+      {1, 2, 2, 4}, {1, 2, 3, 4, 5, 6, 7, 8, 10, 20, 30, 40, 50, 60, 70, 80});
+  auto nhwc_input = tf.channels_last_like(input);
+  auto expected = tf.zeros({1, 2, 2, 3});
+  auto output = tf.channels_last_like(expected);
+  for (const bool include_pad : {false, true}) {
+    for (const auto divisor :
+         {std::optional<int64_t>{}, std::optional<int64_t>{3}}) {
+      SCOPED_TRACE(
+          ::testing::Message() << "include_pad=" << include_pad
+                               << " divisor=" << divisor.value_or(0));
+      op_avg_pool2d_out(input, 3, 2, 1, true, include_pad, divisor, expected);
+      op_avg_pool2d_out(
+          nhwc_input, 3, 2, 1, true, include_pad, divisor, output);
+      EXPECT_TENSOR_EQ(output, tf.channels_last_like(expected));
+    }
+  }
+}
+
 TEST_F(OpAvgPool2DOutTest, BFloat16LargeKernelAccumulatesInFloat) {
   torch::executor::testing::TensorFactory<ScalarType::BFloat16> tf;
   // A 32x32 window sums 1024 ones. A BFloat16 running sum stops growing at

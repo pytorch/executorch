@@ -63,9 +63,10 @@ candidate eligibility/rejection reasons and the captured execution properties.
 Priority selection still has unknown cost. Dynamic shape inference, transactional
 plan replacement, resource bindings and memory budgets remain future work.
 
-Reference's current routes declare no temporary storage and receive a bounded,
-empty instruction allocator. Adding a route that needs temporary allocation requires a
-storage declaration and an instruction-local allocator over planned scratch.
+Reference binds FP32 channels-last convolution and pooling directly to graph
+buffers using strided tensor views. These routes require zero layout scratch
+and retain constant weights for execution. ET kernels receive a bounded, empty
+instruction allocator. Kernels needing temporary allocation must declare it.
 XNNPACK workspace and packed-cache capacities remain unknown. These are separate
 from the reported boundary arena, shared scratch and converted constants.
 

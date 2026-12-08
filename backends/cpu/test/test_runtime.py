@@ -16,6 +16,7 @@ from contextlib import contextmanager
 import torch
 from executorch.backends.cpu.partitioner import CPUPartitioner
 from executorch.exir import to_edge_transform_and_lower
+from executorch.exir.dialects.fused_quant import ops  # noqa: F401
 from executorch.extension.pybindings.portable_lib import (
     _load_for_executorch_from_buffer,
 )
@@ -429,3 +430,92 @@ class CPURuntimeTest(unittest.TestCase):
                 )
                 self.assertEqual(report["released_constant_bytes"], released)
                 torch.testing.assert_close(actual, model(*inputs), rtol=1e-5, atol=1e-5)
+
+    def test_convolution_provider_selection_without_recipe(self):
+        class ChannelsLast(torch.nn.Module):
+            def __init__(self, conv):
+                super().__init__()
+                self.register_buffer(
+                    "weight", conv.weight.detach().movedim(1, -1).contiguous()
+                )
+                self.bias = conv.bias
+                self.attrs = (
+                    conv.stride,
+                    conv.padding,
+                    conv.dilation,
+                    conv.transposed,
+                    conv.output_padding,
+                    conv.groups,
+                )
+
+            def forward(self, x, weight=None):
+                qparams = (None, None, torch.float32, 0, 0) * 4
+                return torch.ops.fused_quant.convolution_channels_last.default(
+                    x,
+                    self.weight if weight is None else weight,
+                    self.bias,
+                    *qparams,
+                    *self.attrs,
+                )
+
+        def check(model, inputs, provider):
+            def run():
+                with self._lower(model, inputs) as runtime:
+                    for current in (inputs, tuple(-v for v in inputs)):
+                        torch.testing.assert_close(
+                            runtime.forward(current)[0], model(*current)
+                        )
+
+            _, log = _run_capturing_stderr(run)
+            self.assertEqual(
+                [r["provider"] for r in _plan_report(log)["regions"]], [provider]
+            )
+
+        x1 = torch.randn(2, 4, 17)
+        grouped = torch.nn.Conv1d(4, 6, 3, stride=2, padding=2, dilation=2, groups=2)
+        check(grouped, (x1,), "XNNPACK")
+        for conv, shape, runtime_weight, provider in (
+            (grouped, x1.shape, False, "XNNPACK"),
+            (grouped, x1.shape, True, "Reference"),
+            (
+                torch.nn.Conv1d(4, 4, 3, groups=4, bias=False),
+                x1.shape,
+                False,
+                "XNNPACK",
+            ),
+            (torch.nn.Conv1d(4, 8, 3, groups=4), x1.shape, False, "XNNPACK"),
+            (
+                torch.nn.Conv3d(4, 6, (2, 3, 1), groups=2),
+                (1, 4, 5, 6, 7),
+                False,
+                "Reference",
+            ),
+            (
+                torch.nn.ConvTranspose1d(4, 6, 3, stride=2, output_padding=1, groups=2),
+                x1.shape,
+                False,
+                "Reference",
+            ),
+            (
+                torch.nn.ConvTranspose2d(
+                    4, 6, (2, 3), stride=2, output_padding=(1, 0), groups=2
+                ),
+                (2, 4, 5, 7),
+                True,
+                "Reference",
+            ),
+            (
+                torch.nn.ConvTranspose3d(
+                    4, 6, (2, 3, 1), stride=2, output_padding=(1, 0, 1), groups=2
+                ),
+                (1, 4, 5, 6, 7),
+                False,
+                "Reference",
+            ),
+        ):
+            with self.subTest(conv=conv, runtime_weight=runtime_weight):
+                model = ChannelsLast(conv)
+                inputs = (torch.randn(shape).movedim(1, -1).contiguous(),)
+                if runtime_weight:
+                    inputs += (torch.randn_like(model.weight),)
+                check(model, inputs, provider)

@@ -150,6 +150,7 @@ fbcode_target(
         ":lib",
         "//caffe2:torch",
         "//executorch/exir:lib",
+        "//executorch/exir/dialects/fused_quant:ops",
         "//executorch/extension/pybindings:portable_lib",
     ],
 )
