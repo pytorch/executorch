@@ -20,6 +20,7 @@ attention chains into the runtime (README.md).
 
 from executorch.backends.mlx.helion.registry import (
     Arg,
+    Dim,
     helion_target,
     HelionOp,
     HelionTarget,
@@ -36,6 +37,7 @@ from executorch.backends.mlx.helion.registry import (
 
 __all__ = [
     "Arg",
+    "Dim",
     "Output",
     "Positions",
     "IntRange",

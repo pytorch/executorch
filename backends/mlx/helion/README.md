@@ -12,7 +12,7 @@ place of the ops they replace.
 
 | File | What it holds |
 |---|---|
-| `registry.py` | The target model: `HelionTarget(name, chip, ops)`, each `HelionOp(op, variants)`; a `Variant` pins the call it serves (`call`: exact tensor shapes, an int argument possibly an `IntRange`), its `PinnedLaunch`es (kernel, config, exact arguments, and input wiring: `Arg`, `View`, `Positions`, `Output`), and its `results`. Registration checks every variant's wiring, that its tensor sizes are exact, and that no two variants of an op can serve the same call. |
+| `registry.py` | The target model: `HelionTarget(name, chip, ops)`, each `HelionOp(op, variants)`; a `Variant` pins the call it serves (`call`: tensor shapes, each size exact or a `Dim` range such as `Dim("rows", 4, 16)`; an int argument possibly an `IntRange`), its `PinnedLaunch`es (kernel, config, arguments, and input wiring: `Arg`, `View`, `Positions`, `Output`), and its `results`. Registration checks every variant's wiring and `Dim`s, and that no two variants of an op can serve the same call. |
 | `interfaces.py` | The ops variants pin calls of, each with a reference implementation: `mlx_helion::cache_attention`, the off-graph KV cache's attention over a staged layer. |
 | `codegen/` | The capture of a pinned launch (`capture.py`) and the Helion kernels (`kernels.py`): the off-graph cache's split-K attention partials over its flat buffer or ring, and their combine. |
 | `tools/generate_cache_kernels.py` | A target's `cache_attention` variants as C++ the runtime builds in (`runtime/MLXCacheKernels.h`). |
@@ -35,12 +35,26 @@ needed to generate, not to build or run) and checks that the cache can run
 each chain as wired; the source it writes registers the chains when the
 backend loads. At init, a program with an off-graph cache binds the chains
 pinned for the GPU's Metal device name. When a call runs, the cache stages its
-write, the chain whose rows, heads, dtype, scale, window, slots and start range
-match runs over the staged storage, or else the cache's own attention, and the
-cache publishes the write.
+write, the chain whose heads, dtype, scale, window, start range, row range and
+slot range hold the call runs over the staged storage, or else the cache's own
+attention, and the cache publishes the write.
 
-`ET_MLX_DISABLE_HELION_CACHE_KERNELS=1` turns the chains off at init, without a
-rebuild. A backend built with `-DET_MLX_ENABLE_OP_LOGGING=ON` and run with
+A variant whose rows or slots are a `Dim` is one chain for the whole range: the
+generator captures its launches with the kernels compiled for dynamic shapes,
+and Helion's `MetalLaunch.to_mlx` writes each as one MLX kernel that reads the
+sizes it does not specialize from its inputs' shapes at run time
+(`MLXKernel.runtime_sizes`: the grid, shapes and guards in the kernel
+arguments' sizes). The generator states those in the call's rows and slots,
+checks that the chain's ranges meet every guard, and the source gives each
+launch's shapes and grid as functions of the call's rows and slots. One chain
+then serves, say, every decode and verify row count from 2 to 8 over every
+buffer size a growing full-attention layer passes through. Shape-generic
+capture needs a Helion whose MLX export reads sizes at run time.
+
+Built-in chains are off by default: a runtime built with them runs them only
+with `ET_MLX_ENABLE_HELION_CACHE_KERNELS=1` set when it loads a program, and
+every other run attends with the cache's own attention, the same program
+either way. A backend built with `-DET_MLX_ENABLE_OP_LOGGING=ON` and run with
 `ET_MLX_ENABLE_OP_LOGGING=1` logs each staged call (q's and the staged
 storage's shapes and dtypes, the window and the start) and the chain that ran,
 if any: the calls a model makes, which a target's variants pin. The sources
