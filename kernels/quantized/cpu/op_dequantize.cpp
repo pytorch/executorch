@@ -11,7 +11,6 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
-#include <type_traits>
 #if defined(__aarch64__) || defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
@@ -23,7 +22,6 @@ namespace torch {
 namespace executor {
 namespace native {
 
-using executorch::aten::BFloat16;
 using Tensor = executorch::aten::Tensor;
 using Scalar = executorch::aten::Scalar;
 using ScalarType = executorch::aten::ScalarType;
@@ -191,7 +189,7 @@ int64_t get_zero_point(const Tensor& zero_points, size_t channel_ix) {
 bool can_use_optimized_dequantize_per_channel(
     const Tensor& in,
     const ScalarType in_dtype,
-    std::optional<ScalarType>& out_dtype) {
+    const Tensor& out) {
   bool is_contiguous = false;
 #ifdef USE_ATEN_LIB
   is_contiguous = in.is_contiguous();
@@ -199,8 +197,9 @@ bool can_use_optimized_dequantize_per_channel(
   is_contiguous = executorch::runtime::is_contiguous_dim_order(
       in.dim_order().data(), in.dim());
 #endif
+  // The optimized path writes float.
   if (!is_contiguous || (in_dtype != ScalarType::Char) ||
-      (out_dtype.has_value() && out_dtype.value() != ScalarType::Float)) {
+      (out.scalar_type() != ScalarType::Float)) {
     return false;
   }
   return true;
@@ -222,11 +221,8 @@ void dequantize_per_channel_optimized(
       in_dtype == ScalarType::Char,
       "in.scalar_type() %" PRId8 " is not supported:",
       static_cast<int8_t>(in.scalar_type()));
-  if (out_dtype.has_value()) {
-    ET_CHECK_MSG(
-        out_dtype.value() == ScalarType::Float,
-        "Only float output is supported");
-  }
+  ET_CHECK_MSG(
+      out.scalar_type() == ScalarType::Float, "Only float output is supported");
   const int8_t* in_data = in.const_data_ptr<int8_t>();
   float* out_data = out.mutable_data_ptr<float>();
   const Tensor* zero_points =
@@ -302,23 +298,15 @@ Tensor& dequantize_per_tensor_out(
     const auto* input_data_ptr = input.const_data_ptr<IN_CTYPE>();             \
     const auto input_numel = input.numel();                                    \
     for (size_t i = 0; i < input_numel; i++) {                                 \
-      if constexpr (std::is_same_v<OUT_CTYPE, BFloat16>) {                     \
-        /* PyTorch subtracts in BF16 and multiplies by the FP32 scale. */      \
-        out_data_ptr[i] =                                                      \
-            (BFloat16(input_data_ptr[i]) - BFloat16(zero_point)) *             \
-            static_cast<float>(scale);                                         \
-      } else {                                                                 \
-        out_data_ptr[i] = static_cast<OUT_CTYPE>(                              \
-            (input_data_ptr[i] - static_cast<int32_t>(zero_point)) *           \
-            static_cast<float>(scale));                                        \
-      }                                                                        \
+      out_data_ptr[i] = static_cast<OUT_CTYPE>(                                \
+          (input_data_ptr[i] - static_cast<int32_t>(zero_point)) *             \
+          static_cast<float>(scale));                                          \
     }                                                                          \
   } break;
 #define CALCULATE_INT_TYPE(IN_CTYPE, in_dtype)                \
   case ScalarType::in_dtype:                                  \
     switch (out.scalar_type()) {                              \
       ET_FORALL_FLOATH_TYPES_WITH(IN_CTYPE, DEQUANTIZE_IMPL); \
-      DEQUANTIZE_IMPL(IN_CTYPE, BFloat16, BFloat16);          \
       default:                                                \
         ET_CHECK_MSG(                                         \
             false,                                            \
@@ -426,7 +414,7 @@ Tensor& dequantize_per_channel_out(
   check_dequantize_per_tensor_args(
       input, quant_min, quant_max, dtype, out_dtype, out);
 
-  if (can_use_optimized_dequantize_per_channel(input, dtype, out_dtype)) {
+  if (can_use_optimized_dequantize_per_channel(input, dtype, out)) {
     dequantize_per_channel_optimized(
         input,
         scale,
@@ -481,10 +469,11 @@ Tensor& dequantize_per_channel_out(
               if (zero_point_tensor != nullptr) {                              \
                 zero_point = get_zero_point(*zero_point_tensor, current_ix);   \
               }                                                                \
-              out_data_ptr[current_ix] = static_cast<CTYPE_OUT>(               \
-                  (input_data_ptr[current_ix] -                                \
-                   static_cast<int32_t>(zero_point)) *                         \
-                  _scale);                                                     \
+              out_data_ptr[current_ix] =                                       \
+                  static_cast<CTYPE_OUT>(                                      \
+                      input_data_ptr[current_ix] -                             \
+                      static_cast<int32_t>(zero_point)) *                      \
+                  _scale;                                                      \
             }                                                                  \
           },                                                                   \
           input,                                                               \
@@ -514,7 +503,6 @@ Tensor& dequantize_per_channel_out(
   case ScalarType::in_dtype:                                  \
     switch (out.scalar_type()) {                              \
       ET_FORALL_FLOATH_TYPES_WITH(CTYPE_IN, DEQUANTIZE_IMPL); \
-      DEQUANTIZE_IMPL(CTYPE_IN, BFloat16, BFloat16);          \
       default:                                                \
         ET_CHECK_MSG(                                         \
             false,                                            \

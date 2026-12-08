@@ -733,7 +733,104 @@ def _weighted_constants(program, node, constants, weight, input_params, output_p
     return multiplier_node, shift_node
 
 
-def _conv2d_kernel_args(program, node, constants, size_query, *, depthwise=False):
+def _fold_conv_padding(program, node, constants):
+    inp = get_arg(node, "inp")
+    layout = None
+    if inp.target == exir_ops.edge.aten.permute_copy.default:
+        if get_arg(inp, "dims") != [0, 2, 3, 1] or len(inp.users) != 1:
+            return None
+        layout, inp = inp, inp.args[0]
+    elif inp.target == exir_ops.edge.aten.view_copy.default:
+        source_shape = inp.args[0].meta["val"].shape
+        # Shared FQ replaces N1HW -> NHW1 permutations with views.
+        if (
+            len(source_shape) != 4
+            or any(type(size) is not int for size in source_shape)
+            or source_shape[1] != 1
+            or tuple(inp.meta["val"].shape)
+            != tuple(source_shape[i] for i in (0, 2, 3, 1))
+            or len(inp.users) != 1
+        ):
+            return None
+        layout, inp = inp, inp.args[0]
+    if inp.target != exir_ops.edge.aten.constant_pad_nd.default or len(inp.users) != 1:
+        return None
+    source = inp.args[0]
+    value = source.meta.get("val")
+    params = _qparams(program, node, "inp")
+    if (
+        not isinstance(value, torch.Tensor)
+        or value.dtype != torch.int8
+        or value.dim() != 4
+        or not value.is_contiguous()
+        or any(type(size) is not int or size <= 0 for size in value.shape)
+        or params is None
+        or get_arg(inp, "value") != params.zp
+    ):
+        return None
+    pad = get_arg(inp, "pad")
+    stride, padding = (get_arg(node, name) for name in ("stride", "padding"))
+    weight = constants.get(get_arg(node, "weight"))
+    if (
+        len(pad) > 8
+        or len(pad) % 2
+        or any(type(size) is not int or size < 0 for size in pad)
+        or len(padding) != 2
+        or len(stride) != 2
+        or any(type(size) is not int or size <= 0 for size in stride)
+        or any(type(size) is not int or size < 0 for size in padding)
+        or get_arg(node, "dilation") != [1, 1]
+        or not isinstance(weight, torch.Tensor)
+        or weight.dim() != 4
+    ):
+        return None
+    before, after = [0] * 4, [0] * 4
+    for axis in range(len(pad) // 2):
+        before[3 - axis], after[3 - axis] = pad[2 * axis : 2 * axis + 2]
+    height_dim, width_dim, channel_dim = (2, 3, 1) if layout is not None else (1, 2, 3)
+    if any(before[axis] or after[axis] for axis in (0, channel_dim)):
+        return None
+    fused = [
+        before[height_dim] + padding[0],
+        before[width_dim] + padding[1],
+        after[height_dim] + padding[0],
+        after[width_dim] + padding[1],
+    ]
+    total = [
+        max(((size + step - 1) // step - 1) * step + kernel - size, 0)
+        for size, step, kernel in zip(
+            (value.shape[height_dim], value.shape[width_dim]), stride, weight.shape[1:3]
+        )
+    ]
+    if fused != [
+        total[0] // 2,
+        total[1] // 2,
+        total[0] - total[0] // 2,
+        total[1] - total[1] // 2,
+    ]:
+        return None
+    if layout is not None:
+        value = value.permute(0, 2, 3, 1).contiguous()
+        with node.graph.inserting_before(node):
+            source = node.graph.call_function(
+                layout.target,
+                (
+                    source,
+                    (
+                        list(value.shape)
+                        if layout.target == exir_ops.edge.aten.view_copy.default
+                        else [0, 2, 3, 1]
+                    ),
+                ),
+            )
+        source.meta = layout.meta.copy()
+        source.meta["val"] = value
+    return source, fused[:2] if fused[:2] == fused[2:] else fused
+
+
+def _conv2d_kernel_args(
+    program, node, constants, size_query, *, depthwise=False, folded_padding=None
+):
     if (
         get_arg(node, "transposed")
         or (not depthwise and get_arg(node, "groups") != 1)
@@ -744,6 +841,8 @@ def _conv2d_kernel_args(program, node, constants, size_query, *, depthwise=False
     inp, weight_node, bias_node = (
         get_arg(node, name) for name in ("inp", "weight", "bias")
     )
+    stride = get_arg(node, "stride")
+    inp, padding = folded_padding or (inp, get_arg(node, "padding"))
     input_value, output_value = inp.meta.get("val"), node.meta.get("val")
     weight = constants.get(weight_node)
     if not all(
@@ -757,30 +856,29 @@ def _conv2d_kernel_args(program, node, constants, size_query, *, depthwise=False
         return None
     batch, height, width, channels = input_value.shape
     outputs, kernel_h, kernel_w, weight_channels = weight.shape
-    stride, padding = (get_arg(node, name) for name in ("stride", "padding"))
     if (
         len(stride) != 2
-        or len(padding) != 2
+        or len(padding) not in (2, 4)
         or any(type(v) is not int or not 0 < v <= 65535 for v in stride)
         or any(type(v) is not int or not 0 <= v <= 65535 for v in padding)
         or weight_channels != (1 if depthwise else channels)
         or (depthwise and (get_arg(node, "groups") != channels or outputs % channels))
-        or output_value.shape
-        != (
-            batch,
-            (height + 2 * padding[0] - kernel_h) // stride[0] + 1,
-            (width + 2 * padding[1] - kernel_w) // stride[1] + 1,
-            outputs,
-        )
+    ):
+        return None
+    top, left, bottom, right = tuple(padding) * 2 if len(padding) == 2 else padding
+    padded_h, padded_w = height + top + bottom, width + left + right
+    if max(padded_h, padded_w) > 65535 or output_value.shape != (
+        batch,
+        (padded_h - kernel_h) // stride[0] + 1,
+        (padded_w - kernel_w) // stride[1] + 1,
+        outputs,
     ):
         return None
     # Bound aligned copies, padded input and SIMD staging before the int32 vendor query.
     aligned_window = (kernel_h * kernel_w * channels + 15) & ~15
     aligned_channels = (channels + 15) & ~15
     scratch_bound = (
-        (height + 2 * padding[0] + kernel_h)
-        * (width + 2 * padding[1] + kernel_w)
-        * aligned_channels
+        (padded_h + kernel_h) * (padded_w + kernel_w) * aligned_channels
         + (kernel_w * aligned_channels + 15) * kernel_h * outputs
         + 40 * aligned_window
         + 8 * outputs
@@ -791,14 +889,14 @@ def _conv2d_kernel_args(program, node, constants, size_query, *, depthwise=False
         # Vendor C paths store each window's spatial origin in int16.
         if aligned_channels > 65535 or any(
             pad > 32768 or (out - 1) * step - pad > 32767
-            for out, step, pad in zip(output_value.shape[1:3], stride, padding)
+            for out, step, pad in zip(output_value.shape[1:3], stride, (top, left))
         ):
             return None
         scratch_bound = (
             2 * kernel_h * kernel_w * max(aligned_channels, outputs)
             + 2
-            * (height + 2 * padding[0] + 2 * kernel_h + 2 * stride[0])
-            * (width + 2 * padding[1] + 2 * kernel_w + 2 * stride[1])
+            * (padded_h + 2 * kernel_h + 2 * stride[0])
+            * (padded_w + 2 * kernel_w + 2 * stride[1])
             * aligned_channels
             + output_value.shape[1] * output_value.shape[2] * aligned_channels
             + 12 * aligned_channels
@@ -821,7 +919,7 @@ def _conv2d_kernel_args(program, node, constants, size_query, *, depthwise=False
             filter_dims=(kernel_w, kernel_h, outputs if depthwise else channels),
             output_dims=(output_value.shape[2], output_value.shape[1], outputs),
             stride=tuple(reversed(stride)),
-            padding=tuple(reversed(padding)),
+            padding=(left, top),
             **({"channel_multiplier": outputs // channels} if depthwise else {}),
         )
         if not 0 <= scratch_bytes <= scratch_bound:
@@ -887,9 +985,19 @@ def _lower_conv2d(program, node, constants, target, kernel_mode):
         )
     except AttributeError:
         return False
+    folded_padding = _fold_conv_padding(program, node, constants)
     args = _conv2d_kernel_args(
-        program, node, constants, size_query, depthwise=depthwise
+        program,
+        node,
+        constants,
+        size_query,
+        depthwise=depthwise,
+        folded_padding=folded_padding,
     )
+    if args is None and folded_padding is not None:
+        args = _conv2d_kernel_args(
+            program, node, constants, size_query, depthwise=depthwise
+        )
     if args is None:
         return False
     with node.graph.inserting_before(node):

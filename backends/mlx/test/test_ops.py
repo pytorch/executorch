@@ -8824,11 +8824,11 @@ class TorchAO8da4wLinearTest(OpTestCase):
 
     name = "torchao_8da4w_linear"
     rtol = atol = 0
+    expected_node_counts = {"MetalKernelNode": 3, "QuantizedMatmulNode": 1}
 
     def __init__(self, rows: int = 2, *, dtype=torch.bfloat16):
         self.rows = rows
         self.dtype = dtype
-        self.expected_node_counts = {"MetalKernelNode": 2 if rows < 5 else 4}
         self.name = f"torchao_8da4w_linear_m{rows}"
         if dtype == torch.float32:
             self.name += "_fp32"

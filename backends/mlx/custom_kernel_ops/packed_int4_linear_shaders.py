@@ -4,15 +4,14 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Metal kernels for FP16 QMV, FP16 QMM, and INT8 × INT4 affine GEMM."""
+"""Metal kernels for FP16 QMV, activation quantization, and INT8 × INT4 affine GEMM."""
 
-SIGNED_INT4_HEADER = """
+PACKED_INT4_HEADER = """
 #include <metal_stdlib>
 using namespace metal;
 
 // Even K occupies the low nibble. Round each affine weight once to FP16.
-inline half4 packed_int4_weights(ushort packed, float scale, float offset) {
-    ushort p = packed ^ 0x8888;
+inline half4 packed_int4_weights(ushort p, float scale, float offset) {
     float4 u(p & 15, (p >> 4) & 15, (p >> 8) & 15, p >> 12);
     return half4((u + offset) * scale);
 }
@@ -53,16 +52,18 @@ ACTIVATION_CODES_FP16 = """
     float scale = activation_scale<K>(x, m, tid, thread_index_in_simdgroup,
                                       simdgroup_index_in_threadgroup, scratch);
     bool invalid = as_type<uint>(scale) == 0x7f800000u;
-    if (tid == 0) s[m] = invalid ? as_type<float>(0x7fc00000u) : scale;
+    if (tid == 0) s[m] = invalid ? as_type<float>(0x7fc00000u) : scale * DIVISOR;
     for (uint i = tid; i < K/4; i += 256) {
         size_t j = size_t(m)*(K/4) + i;
         ((device half4*)q)[j] = invalid ? half4(0) :
-            half4(activation_codes(((device const bfloat4*)x)[j], scale));
+            half4(activation_codes(((device const bfloat4*)x)[j], scale) / float(DIVISOR));
     }
 """
 
 QUANTIZE_PER_TOKEN_INT8 = """
     constexpr int GS = K / G;
+    static_assert(GS * 127 <= 32767, "activation group sum must fit in int16");
+    uint padded_rows = threadgroups_per_grid.y;
     uint m = threadgroup_position_in_grid.y, tid = thread_index_in_threadgroup;
     uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
     uint M = 1;
@@ -73,7 +74,7 @@ QUANTIZE_PER_TOKEN_INT8 = """
     bool invalid = as_type<uint>(s) == 0x7f800000u;
     if (m >= M || invalid) {
         for (uint i = tid; i < K/4; i += 256) dest[i] = char4(0);
-        for (uint g = tid; g < G; g += 256) sums[size_t(m)*G+g] = 0.f;
+        for (uint g = tid; g < G; g += 256) sums[size_t(g)*padded_rows+m] = 0;
         if (tid == 0) row_scale[m] = m < M ? as_type<float>(0x7fc00000u) : 0.f;
         return;
     }
@@ -84,14 +85,19 @@ QUANTIZE_PER_TOKEN_INT8 = """
         float sum = 0.f;
         for (uint i = g*(GS/4)+lane; i < (g+1)*(GS/4); i += 32) {
             float4 q = activation_codes(src[i], s);
-            dest[i] = char4(q);
+            // Pair adjacent lanes so eight codes are stored even-K first,
+            // then odd-K, matching the low/high nibbles in the weight tile.
+            char4 local = char4(q);
+            char4 peer = as_type<char4>(simd_shuffle_xor(as_type<uint>(local), ushort(1)));
+            dest[i] = (i & 1) ? char4(peer.y, peer.w, local.y, local.w)
+                              : char4(local.x, local.z, peer.x, peer.z);
             float4 r = q*s;
             num += dot(q, float4(bfloat4(r)) - r);
             den += dot(q,q);
             sum += (q.x+q.y)+(q.z+q.w);
         }
         sum = simd_sum(sum);
-        if (lane == 0) sums[size_t(m)*G+g] = sum;
+        if (lane == 0) sums[size_t(g)*padded_rows+m] = short(sum);
     }
     num = simd_sum(num); den = simd_sum(den);
     if (lane == 0) { nums[sg] = num; dens[sg] = den; }
@@ -111,120 +117,99 @@ using namespace metal;
 using namespace mpp::tensor_ops;
 """
 
+# The activation fragment layout and staged tile loading follow MLX's quantized_nax.h
+# (Copyright © 2023–2024 Apple Inc., MIT; see backends/mlx/third-party/mlx/LICENSE).
 INT8_INT4_AFFINE_GEMM = """
-    constexpr int S = 32;
     constexpr int GS = K / G;
-    uint M = 1;
-    for (int i = 0; i+1 < x_ndim; ++i) M *= x_shape[i];
-    const int m0 = int(threadgroup_position_in_grid.y*2 + simdgroup_index_in_threadgroup/2)*S;
-    const int n0 = (int(threadgroup_position_in_grid.x)*2 + int(simdgroup_index_in_threadgroup%2))*S;
-    using ATensor = tensor<device int8_t, dextents<int, 2>, tensor_inline>;
-    using WTensor = tensor<device int4b_format, dextents<int, 2>, tensor_inline>;
-    ATensor A((device int8_t*)activations + size_t(m0)*K, dextents<int,2>(K,S), array<int,2>{1,K});
-    WTensor W((device uchar*)codes, dextents<int,2>(K,N), array<int,2>{1,K});
-    constexpr auto desc = matmul2d_descriptor(S,S,GS,false,true,false,matmul2d_descriptor::mode::multiply);
+    constexpr int BK = GS < 128 ? GS : 128;
+    constexpr int STRIDE = BK + 16;
+    constexpr int CHUNKS = (BK + 63) / 64;
+    int M = 1;
+    for (int i = 0; i + 1 < x_ndim; ++i) M *= x_shape[i];
+    const int n0 = threadgroup_position_in_grid.x * 64;
+    const int m0 = threadgroup_position_in_grid.y * 64 + simdgroup_index_in_threadgroup * 16;
+
+    // Each SIMD group computes 16 rows by 64 channels. Its lanes load two
+    // eight-byte activation fragments separated by eight rows (MLX NAX layout).
+    const int tid = thread_index_in_threadgroup, lane = tid % 32;
+    const int frag_row = ((lane >> 2) & 4) | ((lane >> 1) & 3);
+    const int frag_col = (((lane >> 2) & 2) | (lane & 1)) * 8;
+    const device uint2* top = (device const uint2*)(
+        activations + size_t(m0 + frag_row) * K + frag_col);
+    const device uint2* bottom = top + K;
+    constexpr auto desc = matmul2d_descriptor(
+        16, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroup> mm;
-    auto a0 = A.template slice<GS,S>(0,0);
-    auto w0 = W.template slice<GS,S>(0,n0);
-    auto group_dot = mm.template get_destination_cooperative_tensor<decltype(a0),decltype(w0),int>();
-    auto sum = mm.template get_destination_cooperative_tensor<decltype(a0),decltype(w0),float>();
-    for (ushort i = 0; i < sum.get_capacity(); ++i) sum[i] = 0.f;
-    for (int g = 0; g < G; ++g) {
-        auto ag = A.template slice<GS,S>(g*GS,0);
-        auto wg = W.template slice<GS,S>(g*GS,n0);
-        mm.run(ag,wg,group_dot);
+    using WeightTile = tensor<threadgroup int8_t, extents<int, 32, 64>, tensor_inline>;
+    auto a = mm.template get_left_input_cooperative_tensor<int8_t, int8_t, int>();
+    auto dot = mm.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(a)>, WeightTile, int>();
+    float acc[32] = {};
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < 32; ++i) dot[i] = 0;
+
+    // Two threads stage each channel in 32-weight chunks. All four SIMD
+    // groups reuse the staged weights. Padding separates banks across rows.
+    threadgroup uint4 storage[2][64 * STRIDE / 16];
+    const int row = tid / 2, col = (tid % 2) * 32;
+    const device uint4* packed = (device const uint4*)codes + (size_t(n0 + row) * K + col) / 32;
+    uint4 words[CHUNKS];
+    if (col < BK) {
         #pragma clang loop unroll(full)
-        for (ushort i = 0; i < sum.get_capacity(); ++i) {
-            if (sum.is_valid_element(i)) {
-                auto c = sum.get_multidimensional_index(i);
-                size_t weight = size_t(g)*N + n0 + c[0];
-                float qsum = sums[size_t(m0+c[1])*G+g];
-                // Recover the unsigned integer dot exactly before applying the
-                // original offset. Each group cancels before it enters the sum.
-                float udot = float(group_dot[i]) + 8.f*qsum;
+        for (int h = 0; h < CHUNKS; ++h) words[h] = packed[2 * h];
+    }
+    uint2 x0 = top[0], x1 = bottom[0];
+    for (int k = 0; k < K; k += BK) {
+        threadgroup int8_t* tile = (threadgroup int8_t*)storage[(k / BK) & 1];
+        if (col < BK) {
+            #pragma clang loop unroll(full)
+            for (int h = 0; h < CHUNKS; ++h) {
+                const uint4 word = words[h];
+                threadgroup uint4* dst = (threadgroup uint4*)(tile + row * STRIDE + col + h * 64);
+                // Center four nibbles per word without a carry between bytes.
+                dst[0] = ((word & 0x0f0f0f0fu) + 0x78787878u) ^ 0x80808080u;
+                dst[1] = (((word >> 4) & 0x0f0f0f0fu) + 0x78787878u) ^ 0x80808080u;
+                if (k + BK < K) words[h] = packed[(k + BK) / 32 + 2 * h];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (int kk = 0; kk < BK; kk += 32) {
+            const int next = k + kk + 32 < K ? k + kk + 32 : 0;
+            const uint2 next0 = top[next / 8], next1 = bottom[next / 8];
+            const char4 lo0 = as_type<char4>(x0.x), hi0 = as_type<char4>(x0.y);
+            const char4 lo1 = as_type<char4>(x1.x), hi1 = as_type<char4>(x1.y);
+            #pragma clang loop unroll(full)
+            for (int c = 0; c < 4; ++c) {
+                a[c] = lo0[c];
+                a[4 + c] = lo1[c];
+                a[8 + c] = hi0[c];
+                a[12 + c] = hi1[c];
+            }
+            WeightTile w(tile + kk, extents<int, 32, 64>(), array<int, 2>{1, STRIDE});
+            mm.run(a, w, dot);
+            x0 = next0;
+            x1 = next1;
+        }
+        if ((k + BK) % GS == 0) {
+            const int g = k / GS;
+            #pragma clang loop unroll(full)
+            for (ushort i = 0; i < 32; ++i) {
+                auto c = dot.get_multidimensional_index(i);
+                size_t weight = size_t(g) * N + n0 + c[0];
+                float qsum = sums[size_t(g) * sums_shape[1] + m0 + c[1]];
+                float udot = float(dot[i]) + 8.f * qsum;
                 float corrected = fma(float(offsets[weight]), qsum, udot);
-                sum[i] = fma(corrected, float(scales[weight]), sum[i]);
+                acc[i] = fma(corrected, float(scales[weight]), acc[i]);
+                dot[i] = 0;
             }
         }
     }
     #pragma clang loop unroll(full)
-    for (ushort i = 0; i < sum.get_capacity(); ++i) {
-        if (sum.is_valid_element(i)) {
-            auto c = sum.get_multidimensional_index(i);
-            uint m = m0+c[1];
-            if (m < M) out[size_t(m)*N+n0+c[0]] = bfloat(sum[i] * row_scale[m]);
-        }
-    }
-"""
-
-
-# Adapted from the GGUF Q4_K prefill tile loop (llama.cpp kernel_mul_mm).
-# Four SIMD groups compute 32 token rows by 64 output channels in 8x8 tiles.
-QMM_HEADER = (
-    SIGNED_INT4_HEADER
-    + """
-#include <metal_simdgroup>
-#include <metal_simdgroup_matrix>
-"""
-)
-
-QMM = """
-    constexpr uint BM = 32, BN = 64, BK = 32;
-    const uint tid = thread_index_in_threadgroup;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint n0 = threadgroup_position_in_grid.x * BN;
-    const uint m0 = threadgroup_position_in_grid.y * BM;
-    const uint rows = min(BM, uint(x_shape[0]) - m0);
-
-    // Each thread loads 16 weights from one channel and 8 codes from one row.
-    const uint wn = tid / 2, wk = (tid % 2) * 16;
-    const uint am = tid / 4, ak = (tid % 4) * 8;
-    const size_t weight_row = size_t(n0 + wn) * (K / 2);
-    const size_t group_row = size_t(n0 + wn) * (K / GS);
-    const size_t act_row = size_t(m0 + min(am, rows - 1)) * K;
-    threadgroup float tile[BM * BN]; // Reused for FP32 output after the K loop.
-    threadgroup half* wt = (threadgroup half*)tile;
-    threadgroup half at[BM * BK];
-    simdgroup_float8x8 accum[8];
-    for (ushort i = 0; i < 8; ++i)
-        accum[i] = make_filled_simdgroup_matrix<float, 8>(0.f);
-
-    for (uint k = 0; k < K; k += BK) {
-        const ushort4 packed = *(device const ushort4*)(codes + weight_row + (k + wk) / 2);
-        const float scale = float(scales[group_row + k / GS]);
-        const float offset = float(offsets[group_row + k / GS]);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        // Stage W transposed and A row-major, each as contiguous 8x8 tiles.
-        for (ushort j = 0; j < 4; ++j) {
-            const half4 weights = packed_int4_weights(packed[j], scale, offset);
-            const uint kw = wk + 4 * j;
-            threadgroup half* dst = wt + 64 * ((kw / 8) * (BN / 8) + wn / 8)
-                                      + 8 * (kw % 8) + wn % 8;
-            for (ushort i = 0; i < 4; ++i) dst[i * 8] = weights[i];
-        }
-        const uint ai = 64 * ((ak / 8) * (BM / 8) + am / 8) + 8 * (am % 8);
-        *(threadgroup half2x4*)(at + ai) = *(device const half2x4*)(x + act_row + k + ak);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (ushort ik = 0; ik < BK / 8; ++ik) {
-            simdgroup_half8x8 a[2], w[4];
-            for (ushort i = 0; i < 2; ++i)
-                simdgroup_load(a[i], at + 64 * (ik * (BM / 8) + 2 * (sg / 2) + i), 8);
-            for (ushort j = 0; j < 4; ++j)
-                simdgroup_load(w[j], wt + 64 * (ik * (BN / 8) + 4 * (sg % 2) + j), 8);
-            for (ushort i = 0; i < 8; ++i)
-                simdgroup_multiply_accumulate(accum[i], a[i / 4], w[i % 4], accum[i]);
-        }
-    }
-
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    threadgroup float* dst = tile + 16 * (sg / 2) * BN + 32 * (sg % 2);
-    for (ushort i = 0; i < 8; ++i)
-        simdgroup_store(accum[i], dst + 8 * (i / 4) * BN + 8 * (i % 4), BN);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = tid; i < rows * BN; i += 128) {
-        const uint row = m0 + i / BN;
-        out[size_t(row) * N + n0 + i % BN] = bfloat(tile[i] * s[row]);
+    for (ushort i = 0; i < 32; ++i) {
+        auto c = dot.get_multidimensional_index(i);
+        int m = m0 + c[1];
+        if (m < M) out[size_t(m) * N + n0 + c[0]] = bfloat(acc[i] * row_scale[m]);
     }
 """
 
@@ -238,7 +223,7 @@ QMV = """
     float acc[NV] = {};
     for (uint k = kl * VPL; k < K; k += KL * VPL) {
         size_t i = size_t(n) * K + k;
-        device const ushort* packed = (device const ushort*)(codes + i / 2);
+        device const ushort* packed = (device const ushort*)((device const uchar*)codes + i / 2);
         size_t gi = size_t(n) * (K / GS) + k / GS;
         float scale = float(scales[gi]), offset = float(offsets[gi]);
         float4 w[VPL/4];
