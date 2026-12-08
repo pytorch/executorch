@@ -42,20 +42,18 @@ if [ ${#staged_files[@]} -eq 0 ]; then
     exit 0
 fi
 
-file_hashes=()
-for path in "${staged_files[@]}"; do
-    file_hashes+=("$(git hash-object -- "$path")")
-done
+if ! git --literal-pathspecs diff --quiet -- "${staged_files[@]}"; then
+    echo "Staged files have unstaged changes. Stage or set aside those changes before linting."
+    exit 1
+fi
 
 lintrunner -a --skip MYPY "${staged_files[@]}"
 lint_status=$?
 
-for i in "${!staged_files[@]}"; do
-    if [ "$(git hash-object -- "${staged_files[$i]}")" != "${file_hashes[$i]}" ]; then
-        echo "Lintrunner modified files. Review with 'git diff', then stage the intended fixes and retry."
-        exit 1
-    fi
-done
+if ! git --literal-pathspecs diff --quiet -- "${staged_files[@]}"; then
+    echo "Lintrunner modified files. Review with 'git diff', then stage the intended fixes and retry."
+    exit 1
+fi
 
 if [ $lint_status -ne 0 ]; then
     echo "Lint errors found. Fix them and try again, or use 'git commit --no-verify' to skip."
