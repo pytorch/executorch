@@ -117,6 +117,7 @@ EXECUTORCH_DEFINED_MODEL_FAMILIES = [
     ModelFamily.smollm2,
     ModelFamily.lfm2,
     ModelFamily.lfm2_5,
+    ModelFamily.lfm3,
     ModelFamily.spark_x2_5,
 ]
 TORCHTUNE_DEFINED_MODEL_FAMILIES = [ModelFamily.llama3_2_vision]
@@ -196,6 +197,8 @@ def _get_hf_weight_converter(model_family: ModelFamily) -> Callable[[str, str], 
         from executorch.examples.models.smollm2 import convert_weights
     elif model_family in (ModelFamily.lfm2, ModelFamily.lfm2_5):
         from executorch.examples.models.lfm2 import convert_weights
+    elif model_family == ModelFamily.lfm3:
+        from executorch.examples.models.lfm3 import convert_weights
     elif model_family == ModelFamily.spark_x2_5:
         from executorch.examples.models.spark_x2_5 import convert_weights
     else:
@@ -1029,6 +1032,9 @@ def _prepare_for_llama_export(llm_config: LlmConfig) -> LLMEdgeManager:
         )
     )
 
+    edge_manager.metadata["get_is_ring_only"] = (
+        llm_config.model.use_kv_cache and _is_ring_only(edge_manager.model)
+    )
     return edge_manager
 
 
@@ -2058,6 +2064,17 @@ def _export_llama(llm_config: LlmConfig) -> LLMEdgeManager:  # noqa: C901
     return builder
 
 
+def _is_ring_only(model: torch.nn.Module) -> bool:
+    caches = [
+        module.kv_cache
+        for module in model.modules()
+        if hasattr(module, "kv_cache") and module.kv_cache is not None
+    ]
+    return bool(caches) and all(
+        hasattr(cache, "is_ring_buffer") and cache.is_ring_buffer for cache in caches
+    )
+
+
 def _load_llama_model_metadata(
     use_kv_cache: bool,
     use_sdpa_with_kv_cache: bool,
@@ -2068,6 +2085,7 @@ def _load_llama_model_metadata(
     vocab_size: int,
     metadata_str: Optional[str] = None,
     num_kv_shared_layers: int = 0,
+    is_ring_only: bool = False,
 ):
     metadata = {
         "get_max_seq_len": max_seq_len,
@@ -2088,6 +2106,7 @@ def _load_llama_model_metadata(
                 metadata[k] = v
         except JSONDecodeError:
             logging.error("Invalid metadata, should be a valid JSON string")
+    metadata["get_is_ring_only"] = is_ring_only
     return metadata
 
 
