@@ -7,11 +7,15 @@
 """Helion-generated Metal kernels in the MLX backend.
 
 A ``HelionTarget`` (``registry.py``) pins, for one chip, the Helion variants
-chosen offline: for each op Helion can serve, the calls where Helion beat the
-MLX ops, and the exact launches, with their wiring, that compute them. A target
-is registered under its name, usually by importing its module::
+chosen offline by the pin tool: for each of the backend's interface ops
+(``interfaces.py``), the calls where Helion beat the MLX ops, and the exact
+launches, with their wiring, that compute them. A target is registered under
+its name, usually by importing its module::
 
     register_helion_target(MY_TARGET)
+
+``tools/generate_cache_kernels.py`` builds a target's off-graph cache
+attention chains into the runtime (README.md).
 """
 
 from executorch.backends.mlx.helion.registry import (
