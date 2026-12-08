@@ -14,6 +14,7 @@ from executorch.backends.arm._passes.tosa_lowering_utils import (
     create_rescale_node,
     rescale_parameters,
 )
+from executorch.backends.arm.ethosu import EthosUCompileSpec, EthosUPartitioner
 from executorch.backends.arm.tosa.specification import (
     TosaLoweringContext,
     TosaSpecification,
@@ -411,7 +412,6 @@ def test_branched_comparisons_keep_each_output_rescale():
 @pytest.mark.parametrize("target", ["ethos-u55-256", "ethos-u85-256"])
 @pytest.mark.parametrize("bounds", ["matching", "mismatched", "partial"])
 def test_quantized_tensor_clamp_fanout_lowers(target, bounds, caplog):
-    from executorch.backends.arm import EthosUCompileSpec, EthosUPartitioner
     from executorch.backends.arm.common.annotation_meta import ArmAnnotationInfo
     from executorch.exir import to_edge_transform_and_lower
 
@@ -463,7 +463,6 @@ def test_quantized_tensor_clamp_fanout_lowers(target, bounds, caplog):
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.int8, torch.int16, torch.int32])
 def test_int32_clamp_with_narrow_constant_bounds_lowers(target, dtype):
     """Lower INT32 clamps with constant bounds stored in each integer dtype."""
-    from executorch.backends.arm import EthosUCompileSpec, EthosUPartitioner
     from executorch.exir import to_edge_transform_and_lower
 
     class Model(torch.nn.Module):

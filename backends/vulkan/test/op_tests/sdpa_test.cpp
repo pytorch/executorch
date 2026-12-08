@@ -521,6 +521,13 @@ void test_vulkan_sdpa(
            at::indexing::Slice(0, context_len)});
     }
 
+    if (mode == SDPAMode::ATTN_WEIGHT_ONLY && dtype == at::kHalf) {
+      // Masked weights are -inf, which fp16 shader math need not preserve on
+      // GPUs without shaderSignedZeroInfNanPreserveFloat16. DECOMPOSED and
+      // FUSED still check the mask end to end through the softmax.
+      vk_out = at::where(at::isneginf(reference_out), reference_out, vk_out);
+    }
+
     const double rtol = dtype == at::kHalf ? 1e-2 : 1e-5;
     const double atol = dtype == at::kHalf ? 1e-2 : 1e-8;
     const bool output_correct = at::allclose(reference_out, vk_out, rtol, atol);
