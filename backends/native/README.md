@@ -516,17 +516,12 @@ install/bin/run_whisper_ggml_cpu --cpu_threads 4 \
   --prompt prompt_ids.txt --expected expected_ids.txt --eos_ids 50257
 ```
 
-Export the `.ptn` with
-[`export_hf_whisper.py`](examples/audio/export_hf_whisper.py); `--dump_dir` also
-writes the log-mel input, forced prompt, and eager greedy ids, and the exporter
-prints the model's EOS ids. The runner projects cross-attention K/V once, then
-preserves those inputs and its self-attention cache across prefill and decode,
-including GGML graph rebuilds. It greedily decodes until EOS or
-`--max_new_tokens` (default 32, matching the exporter), capped by the remaining
-decoder context. `--max_cached_graphs` defaults to 1; 0 rebuilds each call.
-When `--expected` is given, it exits nonzero if the generated ids differ from
-the reference. Use the same `--max_new_tokens` value when exporting reference
-vectors and running the comparison.
+Export the package and reference vectors for the command above with
+
+```sh
+python -m executorch.backends.native.examples.audio.export_audio \
+  --model openai/whisper-tiny --out whisper_tiny.ptn --dump-dir .
+```
 
 ## Native LLM runner
 

@@ -124,6 +124,14 @@ yet; `--webgpu-compat-ops` replaces them (and `native_layer_norm` and
 `aten.silu`) with equivalent ops, so every method but the text embedding runs
 on the GPU. Without it, those ops run on the CPU.
 
+`export_audio` writes `phonon.ptn` for
+[ExecuTorch Native](../../../backends/native/README.md).
+
+```bash
+python -m executorch.backends.native.examples.audio.export_audio \
+  --model gradium/phonon-31m-en --out-dir phonon_exports/native
+```
+
 Phonon reads English only; spell out numbers and symbols. The tests
 (`python -m pytest examples/models/phonon/tests -q`) compare the exported
 programs of a small random model with a reference implementation of the

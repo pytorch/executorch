@@ -6,9 +6,10 @@ oncall("executorch")
 fbcode_target(
     _kind = runtime.python_library,
     name = "hf_whisper",
-    srcs = ["export_hf_whisper.py"],
+    srcs = ["_whisper.py"],
     visibility = ["//executorch/backends/native/test/..."],
     deps = [
+        ":audio_package",
         "//caffe2:torch",
         "//executorch/backends/native/examples/hf_llm:hf_utils",
         "//executorch/exir:lib",
@@ -18,12 +19,38 @@ fbcode_target(
 )
 
 fbcode_target(
-    _kind = runtime.python_binary,
-    name = "export_hf_whisper",
-    main_function = "executorch.backends.native.examples.audio.export_hf_whisper.main",
+    _kind = runtime.python_library,
+    name = "export_audio_lib",
+    srcs = ["export_audio.py"],
     deps = [
+        ":flow_lm",
         ":hf_whisper",
-        "fbsource//third-party/pypi/safetensors:safetensors",
+        "//executorch/examples/models/phonon:phonon",
+        "//executorch/examples/models/pocket_tts:pocket_tts",
+        "//executorch/exir/native:native",
+        "fbsource//third-party/pypi/huggingface-hub:huggingface-hub",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_binary,
+    name = "export_audio",
+    par_style = "xar",
+    main_function = "executorch.backends.native.examples.audio.export_audio.main",
+    preload_deps = ["//executorch/extension/llm/custom_ops:custom_ops_aot_lib"],
+    deps = [":export_audio_lib"],
+)
+
+fbcode_target(
+    _kind = runtime.python_test,
+    name = "test_export_audio",
+    srcs = ["test_export_audio.py"],
+    preload_deps = ["//executorch/extension/llm/custom_ops:custom_ops_aot_lib"],
+    deps = [
+        ":export_audio_lib",
+        "//executorch/exir/native:native",
+        "fbsource//third-party/pypi/huggingface-hub:huggingface-hub",
+        "fbsource//third-party/pypi/transformers:transformers",
     ],
 )
 

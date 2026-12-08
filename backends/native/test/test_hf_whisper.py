@@ -24,7 +24,7 @@ from pathlib import Path
 
 import torch
 from executorch.backends.native import get_default_compile_config
-from executorch.backends.native.examples.audio.export_hf_whisper import (
+from executorch.backends.native.examples.audio._whisper import (
     _dump_test_vectors,
     _greedy_transcript,
     _load,
@@ -94,7 +94,7 @@ class WhisperNativeExportTest(unittest.TestCase):
             self.model.config.save_pretrained(path)
 
             with self.assertLogs(
-                "executorch.backends.native.examples.audio.export_hf_whisper",
+                "executorch.backends.native.examples.audio._whisper",
                 level="WARNING",
             ) as logs:
                 loaded = _load(path, 0, 0, random_weights=True)
