@@ -27,12 +27,21 @@ import executorch.backends.vulkan.custom_ops_lib  # noqa: F401
 
 import torch
 from executorch.backends.vulkan import VulkanPartitioner
+from executorch.backends.vulkan._passes.fuse_patterns import FusePatternsPass
+from executorch.backends.vulkan.serialization.vulkan_graph_serialize import (
+    extract_vk_flatbuffer,
+    flatbuffer_to_vk_graph,
+)
+from executorch.backends.webgpu.partitioner import WebGPUPartitioner
 from executorch.examples.models.llama.rope import (
     hf_apply_rotary_emb,
     hf_precompute_freqs_cis,
+    hf_rope_qk,
+    rotate_half,
 )
-from executorch.exir import to_edge_transform_and_lower
+from executorch.exir import to_edge, to_edge_transform_and_lower
 from executorch.exir.backend.utils import get_delegates, get_non_lowered_nodes
+from executorch.exir.dialects._ops import ops as exir_ops
 
 # B batch, S tokens, NH query heads, NKV kv heads (NH != NKV so the two outputs
 # are distinguishable by numel), HD head dim (even; full rotary, rotary_dim==HD).
@@ -64,6 +73,11 @@ class HfRope(torch.nn.Module):
     # [B, S, NH, HD] q/k, matching the WebGPU kernel + HfRotaryEmbeddingPattern.
     def forward(self, xq, xk, freqs_cos, freqs_sin):
         return hf_apply_rotary_emb(xq, xk, freqs_cos, freqs_sin, unsqueeze_dim=1)
+
+
+class InGraphHfRope(torch.nn.Module):
+    def forward(self, q, k, positions, inv_freq):
+        return hf_rope_qk(q, k, positions, inv_freq, unsqueeze_dim=2)
 
 
 class DynamicHfRope(torch.nn.Module):
@@ -255,7 +269,87 @@ def _export_dynamic_sequence_program():
     return et
 
 
+def _fuse(program):
+    edge = to_edge(program).exported_program()
+    fuse = FusePatternsPass()
+    fuse._exported_program = edge
+    return fuse(edge.graph_module).graph_module
+
+
 class TestRopeHf(unittest.TestCase):
+    def test_in_graph_angles(self) -> None:
+        model = InGraphHfRope()
+        q, k, _, _ = _inputs(SHAPES[0])
+        inv_freq = 10000.0 ** (-torch.arange(0, q.shape[-1], 2) / q.shape[-1])
+        positions = torch.arange(q.shape[1], dtype=torch.float32)[None] + 7
+        inputs = (q, k, positions, inv_freq)
+        seq = torch.export.Dim("seq", max=16)
+        program = torch.export.export(
+            model, inputs, dynamic_shapes=({1: seq}, {1: seq}, {1: seq}, None)
+        )
+
+        fused = _fuse(program)
+        for length in (1, q.shape[1]):
+            args = (q[:, :length], k[:, :length], positions[:, :length], inv_freq)
+            torch.testing.assert_close(fused(*args), model(*args))
+
+        for partitioner in (VulkanPartitioner, WebGPUPartitioner):
+            with self.subTest(partitioner=partitioner.__name__):
+                lowered = to_edge_transform_and_lower(
+                    program,
+                    partitioner=[
+                        partitioner(
+                            compile_options={
+                                "force_fp16": False,
+                                "require_dynamic_shapes": True,
+                            }
+                        )
+                    ],
+                )
+                _assert_fully_delegated(lowered)
+                blob = (
+                    lowered.exported_program().graph_module.lowered_module_0.processed_bytes
+                )
+                ops = [
+                    op.name
+                    for op in flatbuffer_to_vk_graph(extract_vk_flatbuffer(blob)).chain
+                ]
+                self.assertEqual(ops.count("et_vk.apply_rotary_emb_hf.default"), 1)
+                self.assertEqual(ops.count("aten.squeeze_copy.dims"), 2)
+                self.assertIn("aten.cos.default", ops)
+                self.assertIn("aten.sin.default", ops)
+
+    def test_in_graph_angles_skip_unsupported_shapes(self) -> None:
+        model = InGraphHfRope()
+        for batch, head_dim in ((2, 32), (1, 12)):
+            with self.subTest(batch=batch, head_dim=head_dim):
+                inputs = (
+                    torch.rand(batch, 3, 4, head_dim),
+                    torch.rand(batch, 3, 2, head_dim),
+                    torch.rand(batch, 3),
+                    torch.rand(head_dim // 2),
+                )
+                fused = _fuse(torch.export.export(model, inputs))
+                self.assertNotIn(
+                    exir_ops.edge.et_vk.apply_rotary_emb_hf.default,
+                    [n.target for n in fused.graph.nodes],
+                )
+
+    def test_in_graph_angles_require_repeated_halves(self) -> None:
+        class DifferentHalves(torch.nn.Module):
+            def forward(self, q, k, phases):
+                angles = torch.cat((phases, -phases), dim=-1)
+                cos, sin = angles.cos().unsqueeze(2), angles.sin().unsqueeze(2)
+                return q * cos + rotate_half(q) * sin, k * cos + rotate_half(k) * sin
+
+        q, k, _, _ = _inputs(SHAPES[0])
+        inputs = (q, k, torch.rand(1, q.shape[1], q.shape[-1] // 2))
+        fused = _fuse(torch.export.export(DifferentHalves(), inputs))
+        self.assertNotIn(
+            exir_ops.edge.et_vk.apply_rotary_emb_hf.default,
+            [n.target for n in fused.graph.nodes],
+        )
+
     def test_export_delegates(self) -> None:
         for shape in SHAPES:
             with self.subTest(shape=shape.name):
