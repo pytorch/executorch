@@ -155,6 +155,33 @@ class TestMemoryFormatOpsPass(unittest.TestCase):
             output = module.run_method("forward", (x, keep))[0]
             self.assertTrue(torch.equal(output, model(x, keep)))
 
+    def test_op_empty_like_preserves_dynamic_width_range(self) -> None:
+        from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+        class EmptyLikeCopy(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return torch.empty_like(x).copy_(x)
+
+        # The singleton dimension can have stride 2 at either width.
+        inputs = [
+            torch.randn(3, width).as_strided((3, 1, width), (width, 2, 1))
+            for width in (8, 9)
+        ]
+        ep = export(
+            EmptyLikeCopy(),
+            (inputs[0],),
+            dynamic_shapes=({2: Dim("width", min=7, max=20)},),
+        )
+        edge = to_edge_transform_and_lower(ep).exported_program()
+        (input_node,) = edge.graph.find_nodes(op="placeholder")
+        width = input_node.meta["val"].shape[2]
+        # PyTorch can skip runtime guard checks when called from ExecuTorch.
+        self.assertFalse(statically_known_true(width % 2 == 0))
+
+        module = edge.module()
+        for x in inputs:
+            torch.testing.assert_close(module(x), x)
+
     def test_op_empty_like_follows_layout_of_input(self) -> None:
         class EmptyLikeCopy(torch.nn.Module):
             def __init__(self, transform=lambda x: x, **kwargs):

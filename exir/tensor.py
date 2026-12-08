@@ -99,7 +99,7 @@ def dim_order_from_stride(
                 self.stride != other.stride
             ):
                 return True  # symbolic inequality (e.g. u0 < 2048 * u0)
-            if guard_or_false(self.stride % other.stride == 0):
+            if statically_known_true(self.stride % other.stride == 0):
                 return False  # multiple is never smaller (e.g. 2048 * u0 < u0)
             return self.stride < other.stride
 
