@@ -167,6 +167,7 @@ class ConvertInt64OutputOpsToInt32Pass(ArmPass):
                     to_copy_op,
                     args=(node,),
                     kwargs={"dtype": torch.int64},
+                    from_node=node,
                 )
         return boundaries[node]
 
@@ -197,6 +198,7 @@ class ConvertInt64OutputOpsToInt32Pass(ArmPass):
                     to_copy_op,
                     args=(source,),
                     kwargs={"dtype": torch.int32},
+                    from_node=source,
                 )
             self._safe_index_casts += 1
         else:
@@ -237,6 +239,7 @@ class ConvertInt64OutputOpsToInt32Pass(ArmPass):
                             to_copy_op,
                             args=(input_node,),
                             kwargs={"dtype": torch.int32},
+                            from_node=input_node,
                         )
                 consumer.replace_input_with(input_node, constant_casts[input_node])
 
@@ -331,7 +334,12 @@ class ConvertInt64OutputOpsToInt32Pass(ArmPass):
         for user in remaining_users:
             with graph.inserting_before(user):
                 int64_indices = create_node(
-                    graph, to_copy_op, (int32_indices,), {"dtype": torch.int64}
+                    graph,
+                    to_copy_op,
+                    (int32_indices,),
+                    {"dtype": torch.int64},
+                    # For a graph return, attribute the cast to the returned tuple slot.
+                    from_node=indices if user.op == "output" else user,
                 )
             user.replace_input_with(indices, int64_indices)
         return True
