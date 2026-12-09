@@ -362,12 +362,12 @@ TEST_F(XNNWeightsCacheTest, UnnamedEntryOutlivesReleaseOfNamedEntries) {
         provider->look_up_or_insert(provider->context, &key, packed, 64);
     return std::make_pair(packed, offset);
   };
-  auto pack_named_weight = [&]() {
+  auto pack_named_weight = [&](size_t* offset) {
     weight_cache.initialize_for_runtime(
         memory_allocator_.get(), data_map_.get());
     Result<const uint8_t*> weight = weight_cache.load_unpacked_data("weight");
     ASSERT_EQ(weight.error(), Error::Ok);
-    pack(weight.get());
+    *offset = pack(weight.get()).second;
   };
 
   // A runtime that packs a constant the cache has no name for.
@@ -377,17 +377,44 @@ TEST_F(XNNWeightsCacheTest, UnnamedEntryOutlivesReleaseOfNamedEntries) {
   ASSERT_EQ(weight_cache.finalize_for_runtime().error(), Error::Ok);
 
   // Another runtime packs a named weight and is destroyed.
-  pack_named_weight();
+  size_t named_offset = 0;
+  pack_named_weight(&named_offset);
   Result<std::vector<std::string>> names = weight_cache.finalize_for_runtime();
   ASSERT_EQ(names.error(), Error::Ok);
   ASSERT_EQ(weight_cache.delete_packed_data(names.get()), Error::Ok);
 
   // A third runtime must not take the slot the first one still reads.
-  pack_named_weight();
+  pack_named_weight(&named_offset);
   ASSERT_EQ(weight_cache.finalize_for_runtime().error(), Error::Ok);
+  EXPECT_GT(named_offset, unnamed_offset);
   EXPECT_EQ(
       provider->offset_to_addr(provider->context, unnamed_offset), unnamed);
 }
+
+#ifndef _WIN32
+// full_unload does nothing on Windows, so slots are never reused there.
+TEST_F(XNNWeightsCacheTest, SlotsAreReusedOnceTheCacheIsEmpty) {
+  XNNWeightsCache weight_cache;
+  xnn_weights_cache_t provider = weight_cache.get();
+  std::vector<size_t> offsets;
+  for (int runtime = 0; runtime < 2; runtime++) {
+    weight_cache.initialize_for_runtime(
+        memory_allocator_.get(), data_map_.get());
+    Result<const uint8_t*> weight = weight_cache.load_unpacked_data("weight");
+    ASSERT_EQ(weight.error(), Error::Ok);
+    xnn_weights_cache_look_up_key key{};
+    key.kernel = weight.get();
+    void* packed = provider->reserve_space(provider->context, 64);
+    offsets.push_back(
+        provider->look_up_or_insert(provider->context, &key, packed, 64));
+    Result<std::vector<std::string>> names =
+        weight_cache.finalize_for_runtime();
+    ASSERT_EQ(names.error(), Error::Ok);
+    ASSERT_EQ(weight_cache.delete_packed_data(names.get()), Error::Ok);
+  }
+  EXPECT_EQ(offsets[1], offsets[0]);
+}
+#endif
 
 TEST_F(XNNWeightsCacheTest, TakenUnpackedDataSurvivesFinalize) {
   // XNNPACK does not pack every constant it is given: PReLU slopes, for one,
