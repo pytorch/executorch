@@ -3722,19 +3722,15 @@ class TestPasses(unittest.TestCase):
 
     def test_full_with_runtime_fill_value_stays_on_cpu(self):
         """aten.full is lowered as a static tensor, so a fill_value only known at runtime
-        (YOLO's `torch.full(..., stride.item())`) must leave it on CPU rather than crash
-        the partitioner's support check.
+        must leave it on CPU rather than crash the partitioner's support check.
+        The value comes from an input: a buffer-derived one is constant-folded first.
         """
 
         class FullFromTensor(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.register_buffer("stride", torch.tensor([8.0, 16.0]))
+            def forward(self, x, stride):
+                return x * torch.full((4, 1), stride[0].item())
 
-            def forward(self, x):
-                return x * torch.full((4, 1), self.stride[0].item())
-
-        sample_input = (torch.randn(4, 3),)
+        sample_input = (torch.randn(4, 3), torch.tensor([8.0, 16.0]))
         compiler_specs = generate_qnn_executorch_compiler_spec(
             soc_model=QcomChipset.SM8650,
             backend_options=generate_htp_compiler_spec(use_fp16=True),
