@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -11,6 +12,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <type_traits>
 
 #if defined(__aarch64__) || defined(__ARM_NEON__)
 #include <arm_neon.h>
@@ -143,13 +145,15 @@ T quantize_val_with_inv_scale(
     int64_t quant_min,
     int64_t quant_max,
     bool zero_point_before_rounding = false) {
-  const S scaled_value = static_cast<S>(inv_scale * value);
+  const S scaled_value = static_cast<S>(
+      static_cast<double>(inv_scale) * static_cast<double>(value));
   // Map NaN to the zero point and clamp infinities before integer conversion.
   // Double precision keeps int32 bounds exactly representable while clamping.
   double qvalue = static_cast<double>(zero_point);
   if (!std::isnan(scaled_value)) {
-    qvalue = zero_point_before_rounding ? std::nearbyint(scaled_value + qvalue)
-                                        : qvalue + std::nearbyint(scaled_value);
+    qvalue = zero_point_before_rounding
+        ? std::nearbyint(static_cast<double>(scaled_value) + qvalue)
+        : qvalue + static_cast<double>(std::nearbyint(scaled_value));
   }
   const double clamped_value = std::min(
       static_cast<double>(quant_max),
@@ -429,7 +433,7 @@ Tensor& quantize_per_tensor_out(
     auto* out_data_ptr = out.mutable_data_ptr<OUT_CTYPE>();        \
     const auto* input_data_ptr = input.const_data_ptr<IN_CTYPE>(); \
     const auto input_numel = input.numel();                        \
-    for (size_t i = 0; i < input_numel; i++) {                     \
+    for (decltype(input.numel()) i = 0; i < input_numel; i++) {    \
       IN_CTYPE value = input_data_ptr[i];                          \
       out_data_ptr[i] = quantize_val<OUT_CTYPE, IN_CTYPE>(         \
           scale, zero_point, value, quant_min, quant_max);         \

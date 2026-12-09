@@ -39,8 +39,11 @@ struct NativeExecutorConfig {
   int max_sessions = 1;
   // Zero uses the package's context length.
   int max_session_tokens = 0;
-  ScalarType kv_dtype = ScalarType::Float;
+  // nullopt uses the engine host's default; omitted keeps the caller's
+  // historical FP32 storage.
+  std::optional<ScalarType> kv_dtype = ScalarType::Float;
   std::string method = "forward";
+  EngineExecutionPolicy execution_policy = {};
 };
 
 class NativeExecutor final
