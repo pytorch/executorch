@@ -28,6 +28,10 @@ from typing import Callable, Iterable, List, Optional, Tuple
 
 import numpy as np
 import torch
+from executorch.backends.nxp.backend.compile_spec_defaults import (
+    DEFAULT_COMPILE_SPEC,
+    DEFAULT_TARGET,
+)
 
 from executorch.backends.nxp.backend.custom_delegation_options import (
     CustomDelegationOptions,
@@ -130,7 +134,7 @@ class NeutronQuantize(Stage):
 
     def __init__(
         self,
-        target: str = "imxrt700",
+        target: str = DEFAULT_TARGET,
         calibration_samples: Optional[Iterable[Tuple[torch.Tensor, ...]]] = None,
         get_calibration_inputs_fn: Optional[
             Callable[
@@ -229,10 +233,10 @@ class NeutronToEdgeTransformAndLower(ToEdgeTransformAndLower):
 
     def __init__(
         self,
-        target: str = "imxrt700",
+        target: str = DEFAULT_TARGET,
         operators_not_to_delegate: Optional[List[str]] = None,
         custom_delegation_options: Optional[CustomDelegationOptions] = None,
-        use_neutron_for_format_conversion: bool = True,
+        use_neutron_for_format_conversion: bool = DEFAULT_COMPILE_SPEC.use_neutron_for_format_conversion,
         use_quant_state_dict: bool = True,
     ):
         # Initialize the base with no partitioners -- we build the Neutron
@@ -430,7 +434,7 @@ class NeutronSerialize(Serialize):
     available, run_artifact() raises RuntimeError with a clear message.
     """
 
-    def __init__(self, target: str = "imxrt700"):
+    def __init__(self, target: str = DEFAULT_TARGET):
         super().__init__()
         self._target = target
 
@@ -575,10 +579,10 @@ class NeutronTester(TesterBase):
         self,
         module: torch.nn.Module,
         example_inputs: Tuple[torch.Tensor, ...],
-        target: str = "imxrt700",
+        target: str = DEFAULT_TARGET,
         operators_not_to_delegate: Optional[List[str]] = None,
         custom_delegation_options: Optional[CustomDelegationOptions] = None,
-        use_neutron_for_format_conversion: bool = True,
+        use_neutron_for_format_conversion: bool = DEFAULT_COMPILE_SPEC.use_neutron_for_format_conversion,
         use_quant_state_dict: bool = True,
         calibration_samples: Optional[Iterable[Tuple[torch.Tensor, ...]]] = None,
         get_calibration_inputs_fn: Optional[Callable] = None,
