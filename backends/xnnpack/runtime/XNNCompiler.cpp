@@ -2682,16 +2682,6 @@ ET_NODISCARD Error XNNCompiler::compileModel(
   runtime_flags |= XNN_FLAG_BASIC_PROFILING;
 #endif
 
-  if (options.disable_packed_lhs) {
-#if defined(XNN_FLAG_NO_PACKED_LHS)
-    runtime_flags |= XNN_FLAG_NO_PACKED_LHS;
-#else
-    ET_LOG(
-        Error,
-        "Ignoring disable_packed_lhs: this XNNPACK build does not support it");
-#endif
-  }
-
   xnn_runtime_t runtime_ptr = nullptr;
 
   xnn_weights_cache_t weights_cache_ptr = nullptr;
