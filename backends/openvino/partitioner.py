@@ -15,6 +15,9 @@ from executorch.backends.openvino.preprocess import (
     OpenvinoBackend,
 )
 from executorch.exir.backend.backend_details import CompileSpec
+from executorch.exir.backend.canonical_partitioners.group_partitioner import (
+    GroupBasedPartitioner,
+)
 from executorch.exir.backend.partitioner import (
     DelegationSpec,
     Partitioner,
@@ -26,7 +29,7 @@ from openvino.frontend.pytorch.torchdynamo.op_support import (  # type: ignore[i
 )
 
 from torch.export.exported_program import ExportedProgram
-from torch.fx.passes.infra.partitioner import CapabilityBasedPartitioner, Partition
+from torch.fx.passes.infra.partitioner import Partition
 from torch.fx.passes.operator_support import OperatorSupportBase
 
 # OpenVINO converts these to nothing, so their output is their input.
@@ -419,7 +422,7 @@ class OpenvinoPartitioner(Partitioner):
                     message += " That turns off every NNCF int4 weight pattern."
                 raise ValueError(message)
         self.capture_nncf_patterns(exported_program.graph_module)
-        partitioner = CapabilityBasedPartitioner(
+        partitioner = GroupBasedPartitioner(
             exported_program.graph_module,
             OpenvinoOperatorsSupport(
                 self._op_types_to_skip,
