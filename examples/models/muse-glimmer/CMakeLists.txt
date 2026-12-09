@@ -398,6 +398,11 @@ if(MUSE_GLIMMER_BUILD_BATCHING OR MUSE_GLIMMER_BUILD_BATCHING_TESTS)
                  COMMAND muse_glimmer_mlx_dflash_test
                          ${MUSE_GLIMMER_MLX_TEST_FIXTURES}
         )
+        add_test(
+          NAME muse_glimmer_mlx_extended_context
+          COMMAND muse_glimmer_mlx_dflash_test
+                  ${MUSE_GLIMMER_MLX_TEST_FIXTURES} --only-extended-context
+        )
       endif()
     endif()
     if(MUSE_GLIMMER_BUILD_BATCHING AND _batching_backend STREQUAL "cuda")

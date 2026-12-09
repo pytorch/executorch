@@ -22,8 +22,13 @@ cmake --build cmake-out/examples/models/muse-glimmer-batching \
 ctest --test-dir cmake-out/examples/models/muse-glimmer-batching \
   -R '^muse_glimmer_sampling$' --output-on-failure --no-tests=error
 ctest --test-dir cmake-out/examples/models/muse-glimmer-batching \
-  -R '^muse_glimmer_mlx_dflash$' --output-on-failure --no-tests=error
+  -R '^muse_glimmer_mlx_(dflash|extended_context)$' --output-on-failure --no-tests=error
 ```
+
+The separate `muse_glimmer_mlx_extended_context` case compares the first decode
+step past the checkpoint context against the same weights exported with a larger
+context, and checks that the opt-in does not bypass the runtime budget, the FP32
+position bound, or the DFlash exclusion.
 
 Random and quantized PTE fixtures compare draft numerics against eager references.
 Controlled rejection and cache-lifecycle checks assert expected tokens and

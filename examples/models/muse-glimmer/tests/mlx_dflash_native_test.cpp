@@ -82,53 +82,77 @@ forward(b::Executor& executor, b::SessionId sid, int position, Tokens tokens) {
 void check_extended_context(const std::string& root) {
   using executorch::runtime::Error;
   llm::MuseGlimmerBackendConfig config;
-  config.model_path = root + "/extended_context/model.pte";
+  config.model_path = root + "/extended_context/64/model.pte";
   config.max_sessions = 1;
   {
     auto default_backend = llm::MuseGlimmerMLXExecutor::create(config);
+    require(default_backend.ok(), "context-64 fixture failed to load");
     require(
-        default_backend.ok() &&
-            default_backend->preparation->max_context_length == 64,
+        default_backend->preparation->max_context_length == 64,
         "zero override did not use the checkpoint context");
   }
+  config.max_session_tokens = 65;
+  require(
+      llm::MuseGlimmerMLXExecutor::create(config).error() ==
+          Error::InvalidArgument,
+      "oversized override was accepted without opt-in");
+  config.allow_extended_context = true;
   config.max_session_tokens = (1 << 24) + 1;
   require(
       llm::MuseGlimmerMLXExecutor::create(config).error() ==
           Error::InvalidArgument,
-      "override exceeded the exported position limit");
+      "opt-in accepted a budget beyond the FP32 position bound");
 
+  const auto predict_at_boundary =
+      [](const llm::MuseGlimmerBackendConfig& cfg) {
+        auto backend = llm::MuseGlimmerMLXExecutor::create(cfg);
+        require(
+            backend.ok(), "boundary-test fixture rejected the runtime budget");
+        auto& executor = *backend->executor;
+        require(executor.initialize(), "boundary-test initialization failed");
+        const auto sid = executor.open_session();
+        require(sid.has_value(), "boundary-test session allocation failed");
+        b::BatchInput batch;
+        b::BatchOutput output;
+        for (int position = 0; position < 64; position += 8) {
+          Tokens tokens(8);
+          std::iota(tokens.begin(), tokens.end(), position + 1);
+          batch.inputs = {input(*sid, position, std::move(tokens))};
+          batch.inputs[0].produce_output = false;
+          require(executor.execute(batch, output), "chunked prefill failed");
+        }
+        executor.set_sampling(*sid, {}, 42);
+        batch.inputs = {input(*sid, 64, {65})};
+        require(
+            executor.execute(batch, output) && output.outputs.size() == 1 &&
+                output.outputs[0] && output.outputs[0]->tokens.size() == 1,
+            "position 64 did not produce a prediction");
+        const auto prediction = output.outputs[0]->tokens.front();
+        batch.inputs = {input(*sid, 65, {prediction})};
+        require(
+            !executor.execute(batch, output),
+            "executor accepted a write beyond the 65-token budget");
+        executor.close_session(*sid);
+        return prediction;
+      };
   config.max_session_tokens = 65;
-  auto backend = llm::MuseGlimmerMLXExecutor::create(config);
-  require(backend.ok(), "extended-context fixture rejected the override");
-  auto& executor = *backend->executor;
-  require(executor.initialize(), "extended-context initialization failed");
-  const auto sid = executor.open_session();
-  require(sid.has_value(), "extended-context session allocation failed");
-  b::BatchInput batch;
-  b::BatchOutput output;
-  for (int position = 0; position < 64; position += 8) {
-    batch.inputs = {input(*sid, position, Tokens(8, 1))};
-    batch.inputs[0].produce_output = false;
-    require(executor.execute(batch, output), "chunked prefill failed");
-  }
-  executor.set_sampling(*sid, {}, 42);
-  batch.inputs = {input(*sid, 64, {1})};
+  const auto extended = predict_at_boundary(config);
+  config.model_path = root + "/extended_context/128/model.pte";
+  config.allow_extended_context = false;
   require(
-      executor.execute(batch, output) && output.outputs.size() == 1 &&
-          output.outputs[0] && output.outputs[0]->tokens.size() == 1,
-      "forward did not produce a prediction beyond the checkpoint context");
-  batch.inputs = {input(*sid, 65, {1})};
-  require(
-      !executor.execute(batch, output), "forward exceeded the runtime budget");
-  executor.close_session(*sid);
+      extended == predict_at_boundary(config),
+      "position-64 prediction differs from the 128-context export");
 
   config.model_path = root + "/reject_-1/model.pte";
   config.max_session_tokens = 33;
-  config.use_dflash = true;
-  require(
-      llm::MuseGlimmerMLXExecutor::create(config).error() ==
-          Error::InvalidArgument,
-      "artifact without a decoder position limit accepted an oversized override");
+  config.allow_extended_context = true;
+  for (bool dflash : {false, true}) {
+    config.use_dflash = dflash;
+    require(
+        llm::MuseGlimmerMLXExecutor::create(config).error() ==
+            Error::InvalidArgument,
+        "DFlash artifact accepted the extended-context opt-in");
+  }
 }
 
 void check_cycles(const std::string& path, int proposals, int rejected) {
@@ -908,11 +932,11 @@ int main(int argc, char** argv) {
   try {
     require(
         argc == 2 ||
-            (argc == 3 && std::string(argv[2]) == "--extended-context"),
-        "usage: muse_glimmer_mlx_dflash_test FIXTURE_DIRECTORY [--extended-context]");
+            (argc == 3 && std::string(argv[2]) == "--only-extended-context"),
+        "usage: muse_glimmer_mlx_dflash_test FIXTURE_DIRECTORY [--only-extended-context]");
     const std::string root = argv[1];
-    check_extended_context(root);
     if (argc == 3) {
+      check_extended_context(root);
       return 0;
     }
     check_selector_metadata(root + "/nonconstant_selector.pte");

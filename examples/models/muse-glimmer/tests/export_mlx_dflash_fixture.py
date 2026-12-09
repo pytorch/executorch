@@ -11,6 +11,7 @@ import copy
 import json
 import math
 import operator
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -382,16 +383,22 @@ def export_extended_context_fixture(directory: Path):
         global_attn_cfg="[8,0]",
         max_seq_len=64,
     )
-    directory.mkdir(parents=True, exist_ok=True)
-    export_solo.export_and_lower(
-        MuseGlimmerModel(config).eval(),
-        config,
-        str(directory),
-        backend="mlx",
-        activation_dtype=torch.float16,
-        max_prefill_chunk=8,
-        use_offgraph_kv_cache=True,
-    )
+    weights = MuseGlimmerModel(config).state_dict()
+    for context in (64, 128):
+        export_config = replace(config, max_seq_len=context)
+        model = MuseGlimmerModel(export_config).eval()
+        model.load_state_dict(weights)
+        output_dir = directory / str(context)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        export_solo.export_and_lower(
+            model,
+            export_config,
+            str(output_dir),
+            backend="mlx",
+            activation_dtype=torch.float16,
+            max_prefill_chunk=8,
+            use_offgraph_kv_cache=True,
+        )
 
 
 if __name__ == "__main__":

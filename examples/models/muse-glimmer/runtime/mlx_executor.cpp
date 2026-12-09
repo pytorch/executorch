@@ -19,7 +19,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 #include <exception>
 #include <initializer_list>
 #include <limits>
@@ -34,6 +33,8 @@ using muse_glimmer_abi::tensor_abi;
 using runtime::Error;
 constexpr const char* kDecoder = "forward_from_embeddings";
 constexpr const char* kBackend = "MLXBackend";
+// The text decoder casts zero-based positions to FP32 before computing RoPE.
+constexpr int64_t kMaxExactFp32PositionCount = int64_t{1} << 24;
 
 Error check_mlx_backends(const runtime::MethodMeta& meta) {
   return muse_glimmer_abi::check_backends(meta, kBackend);
@@ -155,35 +156,22 @@ runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
         width > context) {
       return Error::InvalidProgram;
     }
-    constexpr auto kMaxDecoderPositions = "get_max_decoder_positions";
-    int64_t position_limit = context;
-    if (names.count(kMaxDecoderPositions)) {
-      ET_CHECK_OK_OR_RETURN_ERROR(
-          check_constant_method(*module, kMaxDecoderPositions));
-      ET_ASSIGN_OR_RETURN(
-          count,
-          detail::read_required_positive_int(*module, kMaxDecoderPositions));
-      if (count < context || count > std::numeric_limits<int32_t>::max()) {
-        return Error::InvalidProgram;
-      }
-      position_limit = count;
-    }
+    const bool target_taps = names.count("draft_forward") != 0;
+    const bool has_vision = names.count("vision_encoder") != 0;
+    ET_CHECK_OR_RETURN_ERROR(
+        !config.allow_extended_context || (!target_taps && !has_vision),
+        InvalidArgument,
+        "allow_extended_context requires a text-only, non-speculative MLX artifact");
+    const int64_t position_limit = config.allow_extended_context
+        ? std::max(context, kMaxExactFp32PositionCount)
+        : context;
     ET_CHECK_OR_RETURN_ERROR(
         config.max_session_tokens <= position_limit,
         InvalidArgument,
         "Muse Glimmer requested context %d exceeds exported limit %lld",
         config.max_session_tokens,
         static_cast<long long>(position_limit));
-    if (config.max_session_tokens > context) {
-      std::fprintf(
-          stderr,
-          "Warning: Muse Glimmer requested context %d exceeds the checkpoint "
-          "context %lld; model quality beyond that range is not guaranteed\n",
-          config.max_session_tokens,
-          static_cast<long long>(context));
-    }
     ET_ASSIGN_OR_RETURN(meta, module->method_meta(kDecoder));
-    const bool target_taps = names.count("draft_forward") != 0;
     if (meta.num_inputs() != 3 || meta.num_outputs() != (target_taps ? 2 : 1)) {
       return Error::InvalidProgram;
     }
@@ -219,7 +207,6 @@ runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
         !tensor_abi(embed_output, dtype, {1, embed_capacity, hidden})) {
       return Error::InvalidProgram;
     }
-    const bool has_vision = names.count("vision_encoder") != 0;
     int64_t max_soft_tokens = 0;
     if (has_vision) {
       ET_ASSIGN_OR_RETURN(
@@ -423,6 +410,13 @@ runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
             config.max_sessions));
     executor->dflash_ = std::move(dflash);
     executor->target_taps_ = target_taps;
+    if (session_capacity > context) {
+      ET_LOG(
+          Info,
+          "Warning: Muse Glimmer context %d exceeds checkpoint context %lld; model quality beyond that range is not guaranteed",
+          session_capacity,
+          static_cast<long long>(context));
+    }
     return MuseGlimmerBackend{std::move(executor), spec};
 #if ET_HAS_EXCEPTIONS
   } catch (const std::exception& error) {

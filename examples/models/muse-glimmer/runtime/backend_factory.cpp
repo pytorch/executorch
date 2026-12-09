@@ -25,6 +25,10 @@
 namespace executorch::extension::llm {
 runtime::Result<MuseGlimmerBackend> create_muse_glimmer_backend(
     const MuseGlimmerBackendConfig& config) {
+  ET_CHECK_OR_RETURN_ERROR(
+      !config.allow_extended_context || config.backend == "mlx",
+      InvalidArgument,
+      "allow_extended_context requires the MLX backend");
 #if defined(EXECUTORCH_BUILD_MLX)
   if (config.backend == "mlx") {
     return MuseGlimmerMLXExecutor::create(config);
