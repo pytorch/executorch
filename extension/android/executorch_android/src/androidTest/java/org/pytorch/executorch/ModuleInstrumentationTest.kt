@@ -195,6 +195,54 @@ class ModuleInstrumentationTest {
     }
   }
 
+  // --- Backend options tests ---
+
+  @Test
+  @Throws(IOException::class)
+  fun testLoadWithIntBackendOption() {
+    val options = BackendOptionsMap().setInt(XNNPACK_BACKEND, "workspace_sharing_mode", 1)
+    val module = Module.load(getTestFilePath(TEST_FILE_NAME), options)
+    try {
+      val results = module.forward(EValue.from(dummyInput()))
+      assertSingleTensorResultWithShape(results, expectedOutputShape)
+    } finally {
+      module.destroy()
+    }
+  }
+
+  @Test
+  @Throws(IOException::class)
+  fun testLoadWithBoolAndStringBackendOptions() {
+    val cacheFile = File(getTestFilePath(PACKED_CACHE_FILE_NAME))
+    cacheFile.delete()
+    val options =
+        BackendOptionsMap()
+            .setBool(XNNPACK_BACKEND, "weight_cache_enabled", true)
+            .setString(XNNPACK_BACKEND, "packed_cache_path", cacheFile.absolutePath)
+    val module = Module.load(getTestFilePath(TEST_FILE_NAME), options)
+    try {
+      val results = module.forward(EValue.from(dummyInput()))
+      assertSingleTensorResultWithShape(results, expectedOutputShape)
+      // XNNPACK packs into this file only if both options reached the delegate intact.
+      Assert.assertTrue(cacheFile.length() > 0)
+    } finally {
+      module.destroy()
+      cacheFile.delete()
+    }
+  }
+
+  @Test
+  @Throws(IOException::class)
+  fun testLoadRejectsTooLongStringBackendOption() {
+    val options =
+        BackendOptionsMap().setString(XNNPACK_BACKEND, "packed_cache_path", "a".repeat(256))
+    val exception =
+        Assert.assertThrows(ExecutorchRuntimeException::class.java) {
+          Module.load(getTestFilePath(TEST_FILE_NAME), options).destroy()
+        }
+    Assert.assertEquals(ExecutorchRuntimeException.INVALID_ARGUMENT, exception.errorCode)
+  }
+
   // --- getMethods / getMethodMetadata tests ---
 
   @Test
@@ -305,6 +353,8 @@ class ModuleInstrumentationTest {
     private const val TEST_FILE_NAME = "/mobilenet_v2.pte"
     private const val MISSING_FILE_NAME = "/missing.pte"
     private const val NON_PTE_FILE_NAME = "/test.txt"
+    private const val PACKED_CACHE_FILE_NAME = "/mobilenet_v2_packed_weights.bin"
+    private const val XNNPACK_BACKEND = "XnnpackBackend"
     private const val FORWARD_METHOD = "forward"
     private const val NONE_METHOD = "none"
     private val inputShape = longArrayOf(1, 3, 224, 224)

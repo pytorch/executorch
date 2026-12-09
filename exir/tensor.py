@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 import math
-import typing
 from typing import Dict, List, NamedTuple, Optional, Tuple, Union
 
 import executorch.exir.schema as schema
@@ -45,13 +44,14 @@ def contiguous_stride_from_shape(shape: torch.Size) -> Tuple[int]:
                 accum *= sz
         else:
             # Unbacked symints may error on the != 0 check
-            accum *= sz
+            # Instead use sym_max to ensure that the size is at least 1
+            accum *= torch.sym_max(sz, 1)
     return tuple(reversed(strides))
 
 
 def dim_order_from_stride(
     stride: Tuple[int, ...], sizes: Optional[Tuple[int, ...]] = None
-) -> Tuple[bytes]:
+) -> Tuple[int, ...]:
     """
     Dimension order represents how dimensions are laid out in memory,
     starting from the outer-most to the inner-most dimension.
@@ -92,12 +92,15 @@ def dim_order_from_stride(
             #   u0 < u1 (no info) -> DDE
             #   u0 < 2 * u0       -> True   (divisibility)
             #   1  < u0           -> True   (1 divides anything)
+            #   u0 < 1            -> False  (u0 is a multiple of 1)
             if guard_or_false(self.stride < other.stride):
                 return True  # statically known inequality
             if guard_or_false(other.stride % self.stride == 0) and guard_or_true(
                 self.stride != other.stride
             ):
                 return True  # symbolic inequality (e.g. u0 < 2048 * u0)
+            if statically_known_true(self.stride % other.stride == 0):
+                return False  # multiple is never smaller (e.g. 2048 * u0 < u0)
             return self.stride < other.stride
 
     sorted_dims = [
@@ -115,7 +118,7 @@ def dim_order_from_stride(
         expected = make_channels_last_strides_for(sizes)
         if all(statically_known_true(s == e) for s, e in zip(stride, expected)):
             sorted_dims = [0, *range(2, ndim), 1]
-    return tuple(typing.cast(Tuple[bytes], sorted_dims))
+    return tuple(sorted_dims)
 
 
 def without_zero_strides(tensor: torch.Tensor) -> torch.Tensor:
@@ -135,6 +138,22 @@ def without_zero_strides(tensor: torch.Tensor) -> torch.Tensor:
     ):
         return tensor.clone(memory_format=torch.channels_last)
     return tensor.clone(memory_format=torch.contiguous_format)
+
+
+def placeholder_constant(tensor: torch.Tensor) -> torch.Tensor:
+    """
+    Returns the tensor, or a copy of it, in the form the emitter stores for a
+    constant placeholder: contiguous or channels-last, and not a view into a
+    larger storage.
+    """
+    if not (
+        tensor.is_contiguous()
+        or tensor.is_contiguous(memory_format=torch.channels_last)
+    ):
+        tensor = tensor.contiguous()
+    if tensor.nbytes != tensor.untyped_storage().nbytes():
+        tensor = tensor.clone()
+    return tensor
 
 
 def stride_from_dim_order(sizes: List[int], dim_order: List[int]) -> List[int]:
@@ -202,7 +221,7 @@ class TensorSpec:
         # convert to list making it easier to handle type checking
         self.shape: List[int] = list(shape)
         self.stride: Tuple[int] = contiguous_stride_from_shape(shape)
-        self.dim_order: Tuple[bytes] = dim_order_from_stride(self.stride)
+        self.dim_order: Tuple[int, ...] = dim_order_from_stride(self.stride)
         self.requires_grad = requires_grad
         self.layout = layout
         self.is_sparse = is_sparse
