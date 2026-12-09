@@ -10,7 +10,6 @@ import json
 import os
 import tempfile
 from collections import Counter
-from collections.abc import Iterator
 from typing import Any, Callable, Dict, get_args, List, Optional, Sequence, Tuple, Type
 
 import executorch
@@ -43,8 +42,10 @@ from torch._export.pass_base import PassType
 from torchao.quantization.pt2e.quantizer import Quantizer
 
 
-def xnnpack_graphs(graph_module: torch.fx.GraphModule) -> Iterator[Dict[str, Any]]:
-    """Decode the serialized FlatBuffer for each XNNPACK delegate in graph_module."""
+def xnnpack_node_types(graph_module: torch.fx.GraphModule) -> Counter:
+    """Node types in the serialized graphs of every XNNPACK delegate of
+    graph_module."""
+    node_types = Counter()
     for node in graph_module.graph.nodes:
         if node.target != torch.ops.higher_order.executorch_call_delegate:
             continue
@@ -69,16 +70,10 @@ def xnnpack_graphs(graph_module: torch.fx.GraphModule) -> Iterator[Dict[str, Any
                 text = (
                     f.read().replace("-inf", "-Infinity").replace(" inf", " Infinity")
                 )
-        yield json.loads(text)
-
-
-def xnnpack_node_types(graph_module: torch.fx.GraphModule) -> Counter:
-    """Count serialized node types across all XNNPACK delegates in graph_module."""
-    return Counter(
-        node["xnode_union_type"]
-        for graph in xnnpack_graphs(graph_module)
-        for node in graph["xnodes"]
-    )
+        node_types.update(
+            xnode["xnode_union_type"] for xnode in json.loads(text)["xnodes"]
+        )
+    return node_types
 
 
 class Export(BaseStages.Export):

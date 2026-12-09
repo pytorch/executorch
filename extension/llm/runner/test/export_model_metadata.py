@@ -17,6 +17,7 @@ from executorch.extension.llm.export.model_metadata import (
     write_logits_to_keep_mode,
     write_max_context_len,
     write_max_seq_len,
+    write_offgraph_kv_formats,
     write_vocab_size,
 )
 
@@ -94,6 +95,25 @@ def main() -> None:
         methods[field] = value
         program = to_edge(exported, constant_methods=methods).to_executorch()
         (output_dir / f"ModelMetadata_geometry_{name}.pte").write_bytes(program.buffer)
+
+    # Layers that store differently publish a format per layer.
+    for name, formats in (
+        (
+            "offgraph_kv_formats",
+            write_offgraph_kv_formats(["q4_gs32_zpf16", "bf16", "bf16"]),
+        ),
+        (
+            "offgraph_kv_formats_empty",
+            {"get_offgraph_kv_formats": torch.tensor([], dtype=torch.int32)},
+        ),
+        (
+            "offgraph_kv_formats_unknown",
+            {"get_offgraph_kv_formats": torch.tensor([1, 7], dtype=torch.int32)},
+        ),
+    ):
+        methods = {**all_methods("full", "fp32"), **formats}
+        program = to_edge(exported, constant_methods=methods).to_executorch()
+        (output_dir / f"ModelMetadata_{name}.pte").write_bytes(program.buffer)
 
     # No constant methods: exercises rejection of missing required fields.
     missing_program = to_edge(exported).to_executorch()

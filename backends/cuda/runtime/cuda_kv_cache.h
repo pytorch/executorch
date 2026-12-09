@@ -176,8 +176,16 @@ runtime::Error attach_offgraph_kv_cache(
 //
 // Every layer starts at cfg.initial_capacity rows and grows geometrically: a
 // flat layer up to cfg.capacity, a ring layer up to window + max_write - 1.
-// cfg.kv_dtype is an ExecuTorch ScalarType; the slim enum the storage uses
-// shares its numbering, and unsupported values are rejected here.
+// Each layer stores what cfg.storage_for() names. A floating layer holds
+// head_dim values of cfg.kv_dtype per token-head, an ExecuTorch ScalarType the
+// slim enum the storage uses numbers alike; unsupported values are rejected
+// here. A Q4_GS32_ZPF16 layer, for a power-of-two head_dim of at least 32,
+// holds head_dim / 2 + head_dim / 8 bytes stored as Byte: head_dim / 2 bytes of
+// unsigned 4-bit codes (element 2m in the low nibble of byte m), then for each
+// group of 32 elements its fp16 scale and fp16 offset, little-endian; element
+// d is (code[d] + offset[d / 32]) * scale[d / 32]. Q4_1 storage, and
+// cfg.kv_quant_impl Emulated for a quantized layer, are refused: quantized
+// layers are stored packed.
 std::shared_ptr<cache::Cache> make_cuda_sequence_kv_cache(
     const cache::CacheGeometry& geometry,
     const cache::CacheConfig& cfg);

@@ -14,6 +14,7 @@
 //
 // Must run on Apple Silicon: MLX needs the Metal backend.
 
+#include "MLXBatchedCache.h"
 #include "MLXCache.h"
 #include "MLXSequenceCache.h"
 #include "backend_options.h" // kMLXBackendId
@@ -1303,5 +1304,69 @@ INSTANTIATE_TEST_SUITE_P(
       return info.param == cache::kind::kBatched ? "Batched"
                                                  : "BatchedSequence";
     });
+
+std::optional<array> own_attention(const StagedView&) {
+  return std::nullopt;
+}
+
+// A one-sequence step stages its sequence's write; a staged attention that
+// throws leaves the step as declared, and a step of two sequences is not
+// staged, and is left as declared.
+TEST(MLXBatchedCacheStagingTest, StagesOneSequenceSteps) {
+  using namespace ::mlx::core;
+  auto args = flat_config(16, 1, 1, 8, static_cast<int>(ScalarType::Float), 4);
+  args.config.max_write = 4;
+  MLXBatchedCache c(args.geometry, args.config);
+  EXPECT_EQ(static_cast<cache::Cache&>(c).as<MLXCacheStaging>(), &c);
+  const int32_t id = c.seq_new().value();
+  const auto x = ones({1, 1, 1, 8}, float32);
+  auto failing = [](const StagedView&) -> std::optional<array> {
+    throw std::runtime_error("chain failed");
+  };
+
+  ASSERT_TRUE(c.declare_step({id}));
+  ASSERT_TRUE(c.attend_staged(0, {0}, x, x, x, 1.0f, {}, own_attention));
+  EXPECT_EQ(c.pos(id), 1);
+
+  ASSERT_TRUE(c.declare_step({id}));
+  EXPECT_THROW(
+      c.attend_staged(0, {1}, x, x, x, 1.0f, {}, failing), std::runtime_error);
+  EXPECT_EQ(c.pos(id), 1);
+  ASSERT_TRUE(c.attend_staged(0, {1}, x, x, x, 1.0f, {}, own_attention));
+  EXPECT_EQ(c.pos(id), 2);
+
+  const int32_t other = c.seq_new().value();
+  ASSERT_TRUE(c.declare_step({id, other}));
+  const auto x2 = ones({1, 1, 2, 8}, float32);
+  EXPECT_FALSE(c.attend_staged(0, {2, 0}, x2, x2, x2, 1.0f, {}, own_attention));
+  c.attend(0, {2, 0}, x2, x2, x2, 1.0f, {});
+  EXPECT_EQ(c.pos(id), 3);
+  EXPECT_EQ(c.pos(other), 1);
+}
+
+// Each layer of a one-sequence step stages in turn: later layers check their
+// positions against the placed step, and the last layer completes it.
+TEST(MLXBatchedCacheStagingTest, LayersOfAStepStageInTurn) {
+  using namespace ::mlx::core;
+  auto args = flat_config(16, 2, 1, 8, static_cast<int>(ScalarType::Float), 4);
+  args.config.max_write = 4;
+  MLXBatchedCache c(args.geometry, args.config);
+  const int32_t id = c.seq_new().value();
+  const auto x = ones({1, 1, 1, 8}, float32);
+  for (int position : {0, 1}) {
+    ASSERT_TRUE(c.declare_step({id}));
+    for (int layer : {0, 1}) {
+      EXPECT_EQ(c.pos(id), position);
+      ASSERT_TRUE(
+          c.attend_staged(layer, {position}, x, x, x, 1.0f, {}, own_attention));
+    }
+    EXPECT_EQ(c.pos(id), position + 1);
+  }
+  ASSERT_TRUE(c.declare_step({id}));
+  ASSERT_TRUE(c.attend_staged(0, {2}, x, x, x, 1.0f, {}, own_attention));
+  EXPECT_THROW(
+      c.attend_staged(1, {3}, x, x, x, 1.0f, {}, own_attention),
+      std::runtime_error);
+}
 
 } // namespace
