@@ -6,17 +6,42 @@
 
 import collections
 import copy
+import hashlib
 import io
+import json
+import os
 import re
 import sys
 import tempfile
 import unittest
+import zipfile
+from pathlib import Path
 from unittest import mock
 
 import gguf
 import torch
+import torch.nn as nn
 from executorch.backends.native import get_default_compile_config
-from executorch.backends.native.examples.hf_llm import export_hf_llm
+from executorch.backends.native.custom_ops import gated_delta_rule_op
+from executorch.backends.native.examples.hf_llm import (
+    annotations as hf_annotations,
+    export_hf_llm,
+    source_metadata,
+)
+from executorch.backends.native.examples.hf_llm.annotations import (
+    _decoder_layers,
+    _layer_inputs,
+    _module_output,
+    _structure_problems,
+    _value_problems,
+    annotation_problems,
+    checked_annotations,
+    eager_values,
+    graph_values,
+    llm_annotations,
+    module_stacks,
+    unattributed_calls,
+)
 from executorch.backends.native.examples.hf_llm.export_hf_llm import (
     _check_attention_args,
     _DECODE_STEPS,
@@ -27,19 +52,33 @@ from executorch.backends.native.examples.hf_llm.export_hf_llm import (
     _quantize_8da4w,
     _QUANTIZED_TOL,
     _sample_prompts,
+    export_prefill,
     golden_samples,
     LastTokenLM,
     load_gguf,
+    native_gdn_rules,
     OffGraphLastTokenLM,
+    prefill_calls,
 )
 from executorch.backends.native.passes import FuseRoPEPass
 from executorch.backends.native.passes._utils import _resolve_aten
+from executorch.backends.native.serialization.schema import (
+    Argument,
+    Graph,
+    NamedArgument,
+    Node,
+    OpKind,
+    Output,
+    TensorArg,
+)
 from executorch.exir import to_edge
-from executorch.exir.native import to_native
+from executorch.exir._serialize._ptn import read_ptn, write_ptn
+from executorch.exir.native import Call, read_annotations, Sample, SampleSet, to_native
 from executorch.extension.llm.cache.hf_attention import register_offgraph_attention
 from executorch.extension.llm.cache.reference_cache import LayerPolicy
 from executorch.extension.llm.cache.update_and_attend import REGISTRY
 from executorch.extension.llm.export.gguf import ExportableGGUFTensor
+from huggingface_hub import ModelInfo
 from torchao.utils import TorchAOBaseTensor
 from transformers import (
     AutoModelForCausalLM,
@@ -47,12 +86,16 @@ from transformers import (
     Gemma2Config,
     Gemma3Config,
     Gemma3TextConfig,
+    Gemma4TextConfig,
+    Gemma4UnifiedTextConfig,
     GemmaConfig,
     GptOssConfig,
     GraniteConfig,
+    JambaConfig,
     Llama4TextConfig,
     LlamaConfig,
     MistralConfig,
+    OlmoHybridConfig,
     PreTrainedModel,
     Qwen2Config,
     Qwen3_5MoeTextConfig,
@@ -74,6 +117,7 @@ from transformers.masking_utils import (
 )
 from transformers.models.qwen3_5 import modeling_qwen3_5 as qwen35
 from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe as qwen35moe
+from transformers.utils.output_capturing import OutputRecorder
 
 # Architectures gguf_hf maps; the GGUF test covers each.
 _CONFIGS = {
@@ -217,6 +261,95 @@ def _random_gemma(arch: str, **config) -> PreTrainedModel:
     for weight in model.parameters():
         weight.uniform_(-0.5, 0.5)
     return model
+
+
+def _random_gemma4(
+    config_cls, randomize: bool = True, **moe: object
+) -> PreTrainedModel:
+    """A tiny Gemma 4 text decoder shaped as the 12B: a sliding-window layer,
+    then a global layer whose values are its keys, with a wider head, one KV
+    head and proportional RoPE, and capped final logits."""
+    torch.manual_seed(7)
+    extra = {"hidden_size_per_layer_input": 0} if config_cls is Gemma4TextConfig else {}
+    config = config_cls(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        global_head_dim=32,
+        num_global_key_value_heads=1,
+        attention_k_eq_v=True,
+        layer_types=["sliding_attention", "full_attention"],
+        sliding_window=3,
+        max_position_embeddings=64,
+        final_logit_softcapping=30.0,
+        **extra,
+        **moe,
+    )
+    model = AutoModelForCausalLM.from_config(
+        config, experts_implementation="batched_mm" if moe else None
+    )
+    model = model.eval().requires_grad_(False)
+    model.config._attn_implementation = "sdpa"
+    model.generation_config.use_cache = True
+    model.generation_config.cache_implementation = "static"
+    if randomize:
+        for weight in model.parameters():
+            weight.uniform_(-0.5, 0.5)
+        for i, layer in enumerate(model.model.layers):
+            layer.layer_scalar.fill_(0.5 + 0.25 * i)
+    return model
+
+
+# HF Gemma 4 FQN suffix -> llama.cpp's tensor name, from its converter.
+_GEMMA4_GGUF = {
+    "input_layernorm.weight": "attn_norm.weight",
+    "self_attn.q_proj.weight": "attn_q.weight",
+    "self_attn.k_proj.weight": "attn_k.weight",
+    "self_attn.v_proj.weight": "attn_v.weight",
+    "self_attn.o_proj.weight": "attn_output.weight",
+    "self_attn.q_norm.weight": "attn_q_norm.weight",
+    "self_attn.k_norm.weight": "attn_k_norm.weight",
+    "post_attention_layernorm.weight": "post_attention_norm.weight",
+    "pre_feedforward_layernorm.weight": "ffn_norm.weight",
+    "mlp.gate_proj.weight": "ffn_gate.weight",
+    "mlp.up_proj.weight": "ffn_up.weight",
+    "mlp.down_proj.weight": "ffn_down.weight",
+    "post_feedforward_layernorm.weight": "post_ffw_norm.weight",
+    "layer_scalar": "layer_output_scale.weight",
+    "router.proj.weight": "ffn_gate_inp.weight",
+    "router.scale": "ffn_gate_inp.scale",
+    "router.per_expert_scale": "ffn_down_exps.scale",
+    "experts.gate_up_proj": "ffn_gate_up_exps.weight",
+    "experts.down_proj": "ffn_down_exps.weight",
+    "pre_feedforward_layernorm_2.weight": "pre_ffw_norm_2.weight",
+    "post_feedforward_layernorm_1.weight": "post_ffw_norm_1.weight",
+    "post_feedforward_layernorm_2.weight": "post_ffw_norm_2.weight",
+}
+_GEMMA4_MOE = {
+    "enable_moe_block": True,
+    "num_experts": 4,
+    "top_k_experts": 2,
+    "moe_intermediate_size": 32,
+}
+
+
+def _gemma4_gguf_tensors(model: PreTrainedModel) -> list[tuple[str, torch.Tensor]]:
+    """The model's weights as llama.cpp's converter writes a Gemma 4 GGUF:
+    norms as stored, the output tied to the embedding, a derived rope_freqs."""
+    pairs = [
+        ("token_embd.weight", model.model.embed_tokens.weight.clone()),
+        ("output_norm.weight", model.model.norm.weight.clone()),
+        ("rope_freqs.weight", torch.ones(16)),
+    ]
+    for fqn, weight in model.state_dict().items():
+        layer, _, suffix = fqn.removeprefix("model.layers.").partition(".")
+        if fqn.startswith("model.layers.") and suffix in _GEMMA4_GGUF:
+            pairs.append((f"blk.{layer}.{_GEMMA4_GGUF[suffix]}", weight.clone()))
+    return pairs
 
 
 def _eager_logits(model: PreTrainedModel, ids: torch.Tensor) -> torch.Tensor:
@@ -371,6 +504,51 @@ class ExportHfLlmTest(unittest.TestCase):
                     self.assertTrue(torch.allclose(got, want, atol=1e-4, rtol=0))
                 else:
                     self.assertTrue(torch.equal(got, want))
+
+    def test_gemma4_gguf_weights_reproduce_the_model(self) -> None:
+        ids = torch.tensor([[3, 4, 5, 6, 7, 8]])
+        for config_cls in (Gemma4TextConfig, Gemma4UnifiedTextConfig):
+            with self.subTest(config_cls.__name__):
+                reference = _random_gemma4(config_cls)
+                loaded = _random_gemma4(config_cls, randomize=False)
+                pairs = _gemma4_gguf_tensors(reference)
+
+                load_gguf(loaded, "model.gguf", "gemma4", lambda _, p=pairs: iter(p))
+
+                self.assertEqual(
+                    [layer.layer_scalar.item() for layer in loaded.model.layers],
+                    [0.5, 0.75],
+                )
+                with torch.no_grad():
+                    got, want = loaded(ids).logits, reference(ids).logits
+                self.assertTrue(torch.equal(got, want))
+
+    def test_gemma4_moe_gguf_weights_reproduce_the_model(self) -> None:
+        ids = torch.tensor([[3, 4, 5, 6, 7, 8]])
+        reference = _random_gemma4(Gemma4TextConfig, **_GEMMA4_MOE)
+        loaded = _random_gemma4(Gemma4TextConfig, randomize=False, **_GEMMA4_MOE)
+        pairs = _gemma4_gguf_tensors(reference)
+        self.assertIn("blk.1.ffn_gate_up_exps.weight", dict(pairs))
+
+        load_gguf(loaded, "model.gguf", "gemma4", lambda _: iter(pairs))
+
+        with torch.no_grad():
+            got, want = loaded(ids).logits, reference(ids).logits
+        self.assertTrue(torch.equal(got, want))
+
+    def test_gguf_buffers_it_lacks_keep_their_initial_values(self) -> None:
+        pairs = [
+            pair
+            for pair in _gemma4_gguf_tensors(_random_gemma4(Gemma4TextConfig))
+            if pair[0] != "blk.1.layer_output_scale.weight"
+        ]
+        loaded = _random_gemma4(Gemma4TextConfig, randomize=False)
+
+        load_gguf(loaded, "model.gguf", "gemma4", lambda _: iter(pairs))
+
+        self.assertEqual(
+            [layer.layer_scalar.item() for layer in loaded.model.layers], [0.5, 1.0]
+        )
 
     def test_gguf_rejects_unknown_and_missing_weights(self) -> None:
         pairs = _as_gguf_tensors(_tiny(), "llama")
@@ -915,6 +1093,11 @@ class ExportHfLlmTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "chunked_attention"):
             OffGraphLastTokenLM(model, 32)
 
+    def test_offgraph_cache_refuses_per_layer_head_shapes(self) -> None:
+        model = _random_gemma4(Gemma4TextConfig)
+        with self.assertRaisesRegex(NotImplementedError, "per layer"):
+            OffGraphLastTokenLM(model, 32)
+
     def test_offgraph_cache_scope_uninstalls_its_reference_cache(self) -> None:
         wrapper = OffGraphLastTokenLM(_tiny(), 32)
         with wrapper.cache_scope():
@@ -1050,6 +1233,120 @@ class ExportHfLlmTest(unittest.TestCase):
                     got = _one_token_logits(run, ids, want)
                     for a, b in zip(got, want, strict=True):
                         torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-5)
+
+    def test_native_gdn_rule_is_one_op_per_layer_and_call(self) -> None:
+        # transformers' own rules and dynamic cache, the prompt in one call,
+        # against the wrapper's 8-token and one-token calls on native's op.
+        model = _tiny_qwen35()
+        ids = list(range(3, 22))
+        want = _hf_greedy_logits(model, ids, 2)
+        with native_gdn_rules(model), torch.no_grad():
+            wrapper = LastTokenLM(copy.deepcopy(model), 32).eval()
+            programs = {
+                size: torch.export.export(
+                    wrapper,
+                    (torch.zeros((1, size), dtype=torch.long), torch.arange(size)),
+                    strict=True,
+                )
+                for size in (1, 8)
+            }
+            start = 0
+            for size in (8, 8, 1, 1, 1):
+                chunk = torch.tensor([ids[start : start + size]])
+                logits = wrapper(chunk, torch.arange(start, start + size))
+                start += size
+        torch.testing.assert_close(logits, want[0], atol=1e-4, rtol=1e-4)
+        for name, program in programs.items():
+            with self.subTest(method=name):
+                targets = [
+                    n.target for n in program.graph.nodes if n.op == "call_function"
+                ]
+                # One per linear-attention layer; no ATen rule is left.
+                self.assertEqual(targets.count(gated_delta_rule_op), 3)
+                self.assertNotIn(torch.ops.aten.cumsum.default, targets)
+
+    def test_native_gdn_rules_restore_transformers_rules(self) -> None:
+        model = _tiny_qwen35()
+        module = sys.modules[type(model.model.layers[0].linear_attn).__module__]
+        rules = (
+            module.torch_chunk_gated_delta_rule,
+            module.torch_recurrent_gated_delta_rule,
+        )
+        with native_gdn_rules(model):
+            self.assertIsNot(module.torch_chunk_gated_delta_rule, rules[0])
+        self.assertEqual(
+            (
+                module.torch_chunk_gated_delta_rule,
+                module.torch_recurrent_gated_delta_rule,
+            ),
+            rules,
+        )
+
+    def test_prefill_calls_take_full_calls_then_the_rest(self) -> None:
+        self.assertEqual(prefill_calls(1100, 512), [512, 512, 76])
+        self.assertEqual(prefill_calls(513, 512), [512, 1])
+        self.assertEqual(prefill_calls(3, 0), [1, 1, 1])
+
+    def test_prefill_takes_any_token_count_and_matches_transformers(self) -> None:
+        # transformers' own rules and dynamic cache, the prompt in one call,
+        # against prefill calls of 8, 8 and 3 tokens on native's op, then the
+        # exported prefill on calls of 2, 5 and 8 tokens against eager.
+        model = _tiny_qwen35()
+        ids = list(range(3, 22))
+        want = _hf_greedy_logits(model, ids, 2)
+        with native_gdn_rules(model), torch.no_grad():
+            wrapper = LastTokenLM(copy.deepcopy(model), 32).eval()
+            prefill = export_prefill(wrapper, 8)
+            forward = torch.export.export(
+                wrapper, (torch.zeros((1, 1), dtype=torch.long), torch.arange(1))
+            )
+            self.assertEqual(
+                set(prefill.graph_signature.buffers_to_mutate.values()),
+                set(forward.graph_signature.buffers_to_mutate.values()),
+            )
+            start = 0
+            for size in prefill_calls(len(ids), 8):
+                chunk = torch.tensor([ids[start : start + size]])
+                logits = wrapper(chunk, torch.arange(start, start + size))
+                start += size
+            torch.testing.assert_close(logits, want[0], atol=1e-4, rtol=1e-4)
+            for size in (2, 5, 8):
+                with self.subTest(tokens=size):
+                    first = (torch.tensor([ids[:size]]), torch.arange(size))
+                    fresh = LastTokenLM(copy.deepcopy(model), 32).eval()
+                    torch.testing.assert_close(prefill.module()(*first), fresh(*first))
+            targets = [n.target for n in prefill.graph.nodes if n.op == "call_function"]
+            self.assertEqual(targets.count(gated_delta_rule_op), 3)
+
+    def test_golden_samples_call_prefill_then_forward(self) -> None:
+        with native_gdn_rules(model := _tiny_qwen35()):
+            wrapper = LastTokenLM(model, 32).eval()
+            (sample,) = golden_samples(wrapper, [list(range(3, 14))], 2, 8).samples
+        methods = [call.method for call in sample.calls]
+        self.assertEqual(methods, ["prefill", "prefill", "forward", "forward"])
+        positions = torch.cat([call.inputs[1] for call in sample.calls])
+        self.assertTrue(torch.equal(positions, torch.arange(13)))
+
+    def test_golden_samples_refuse_an_empty_prompt(self) -> None:
+        with native_gdn_rules(model := _tiny_qwen35()):
+            wrappers = [LastTokenLM(_tiny(), 32), LastTokenLM(model, 32)]
+            for wrapper in wrappers:
+                with self.subTest(recurrent=bool(wrapper.tokens_per_call)):
+                    with self.assertRaisesRegex(ValueError, "at least one token"):
+                        golden_samples(wrapper.eval(), [[3, 4], []], 1, 8)
+
+    def test_prefill_tokens_needs_the_native_rule_and_a_fitting_count(self) -> None:
+        for flags in (
+            ["--gdn_op", "aten", "--prefill_tokens", "8"],
+            ["--prefill_tokens", "1"],
+            ["--prefill_tokens", "200"],
+        ):
+            argv = ["export_hf_llm", "--model", "unused", *flags]
+            with self.subTest(flags=flags), mock.patch.object(sys, "argv", argv):
+                with mock.patch.object(export_hf_llm, "_load") as load:
+                    with self.assertRaises(SystemExit):
+                        export_hf_llm.main()
+                load.assert_not_called()
 
     def test_golden_samples_feed_linear_attention_prompts_one_token_per_call(
         self,
@@ -1241,6 +1538,14 @@ class ExportHfLlmTest(unittest.TestCase):
                 )
                 self._check_matches_eager(model)
 
+    def test_gemma4_layers_match_eager_past_the_window(self) -> None:
+        for config_cls in (Gemma4TextConfig, Gemma4UnifiedTextConfig):
+            with self.subTest(config_cls.__name__):
+                self._check_matches_eager(_random_gemma4(config_cls))
+
+    def test_gemma4_moe_layers_match_eager(self) -> None:
+        self._check_matches_eager(_random_gemma4(Gemma4TextConfig, **_GEMMA4_MOE))
+
     def test_attention_logit_softcapping_matches_eager_when_configured_eager(
         self,
     ) -> None:
@@ -1400,16 +1705,173 @@ class ExportHfLlmTest(unittest.TestCase):
         load.assert_not_called()
         self.assertIn("--dequantize_gguf needs --gguf", stderr.getvalue())
 
+    def test_main_pins_source_for_loading_and_metadata(self) -> None:
+        revision = "1" * 40
+        provenance = {
+            "general.source.repo_url": "https://huggingface.co/org/model",  # @lint-ignore
+            "general.source.revision": revision,
+        }
+        argv = ["export_hf_llm", "--model", "org/model", "--output", "out.ptn"]
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(
+                export_hf_llm, "resolve_hf_source", return_value=(revision, provenance)
+            ) as source,
+            mock.patch.object(export_hf_llm, "_load") as load,
+            mock.patch.object(export_hf_llm, "LastTokenLM") as wrapper,
+            mock.patch.object(export_hf_llm, "export") as export,
+            mock.patch.object(export_hf_llm, "to_native") as package,
+            mock.patch.object(export_hf_llm, "report_lowering"),
+        ):
+            wrapper.return_value.eval.return_value.tokens_per_call = None
+            export_hf_llm.main()
+        source.assert_called_once_with("org/model")
+        load.assert_called_once_with(
+            "org/model",
+            0,
+            False,
+            empty_weights=False,
+            offgraph_cache=False,
+            revision=revision,
+        )
+        package.assert_called_once_with(export.return_value, metadata=provenance)
+        self.assertNotIn(
+            "get_logits_to_keep_mode", package.call_args.kwargs["metadata"]
+        )
+
+    def test_main_recovers_one_source_pin_before_loading_samples(self) -> None:
+        commit = "4" * 40
+        argv = [
+            "export_hf_llm",
+            "--model",
+            "org/model",
+            "--output",
+            "out.ptn",
+            "--samples",
+            "1",
+        ]
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(source_metadata, "resolve_revision", return_value=None),
+            mock.patch.object(
+                source_metadata,
+                "hf_hub_download",
+                return_value=f"/cache/models--org--model/snapshots/{commit}/config.json",
+            ) as config,
+            mock.patch.object(
+                export_hf_llm, "_sample_prompts", return_value=[]
+            ) as samples,
+            mock.patch.object(export_hf_llm, "_load") as load,
+            mock.patch.object(export_hf_llm, "LastTokenLM") as wrapper,
+            mock.patch.object(export_hf_llm, "export"),
+            mock.patch.object(export_hf_llm, "to_native") as package,
+            mock.patch.object(export_hf_llm, "report_lowering"),
+        ):
+            wrapper.return_value.eval.return_value.tokens_per_call = None
+            export_hf_llm.main()
+        config.assert_called_once_with("org/model", "config.json", revision=None)
+        revision = load.call_args.kwargs["revision"]
+        self.assertEqual(revision.resolved, commit)
+        self.assertIs(samples.call_args.kwargs["revision"], revision)
+        self.assertEqual(
+            package.call_args.kwargs["metadata"]["general.source.revision"], commit
+        )
+
+    def test_main_loads_normally_when_source_revision_is_unknown(self) -> None:
+        argv = [
+            "export_hf_llm",
+            "--model",
+            "org/model",
+            "--output",
+            "out.ptn",
+            "--samples",
+            "1",
+        ]
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(source_metadata, "resolve_revision", return_value=None),
+            mock.patch.object(
+                source_metadata, "hf_hub_download", side_effect=OSError("offline")
+            ),
+            mock.patch.object(
+                export_hf_llm, "_sample_prompts", return_value=[]
+            ) as samples,
+            mock.patch.object(export_hf_llm, "_load") as load,
+            mock.patch.object(export_hf_llm, "LastTokenLM") as wrapper,
+            mock.patch.object(export_hf_llm, "export"),
+            mock.patch.object(export_hf_llm, "to_native") as package,
+            mock.patch.object(export_hf_llm, "report_lowering"),
+        ):
+            wrapper.return_value.eval.return_value.tokens_per_call = None
+            export_hf_llm.main()
+        self.assertIsNone(load.call_args.kwargs["revision"])
+        self.assertIsNone(samples.call_args.kwargs["revision"])
+        self.assertEqual(
+            package.call_args.kwargs["metadata"],
+            {
+                "general.source.repo_url": "https://huggingface.co/org/model",  # @lint-ignore
+            },
+        )
+
+    def test_load_and_tokenizer_receive_the_resolved_source_revision(self) -> None:
+        revision = "1" * 40
+        model = _tiny()
+        with (
+            mock.patch.object(
+                export_hf_llm.AutoConfig, "from_pretrained", return_value=model.config
+            ) as config,
+            mock.patch.object(
+                export_hf_llm.AutoModelForCausalLM,
+                "from_pretrained",
+                return_value=model,
+            ) as weights,
+        ):
+            _load("org/model", 0, False, False, revision=revision)
+        config.assert_called_once_with("org/model", revision=revision)
+        self.assertEqual(weights.call_args.kwargs["revision"], revision)
+        with mock.patch.object(
+            export_hf_llm.AutoTokenizer, "from_pretrained"
+        ) as tokenizer:
+            tokenizer.return_value.encode.return_value = [3, 4]
+            _sample_prompts("org/model", 1, 8, 16, revision=revision)
+        tokenizer.assert_called_once_with("org/model", revision=revision)
+
+    def test_main_saves_the_package_when_naming_fails(self) -> None:
+        argv = ["export_hf_llm", "--model", "config", "--output", "out.ptn"]
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(export_hf_llm, "_load"),
+            mock.patch.object(
+                export_hf_llm, "resolve_hf_source", return_value=(None, {})
+            ),
+            mock.patch.object(export_hf_llm, "LastTokenLM") as wrapper,
+            mock.patch.object(export_hf_llm, "export"),
+            mock.patch.object(export_hf_llm, "to_native") as to_native,
+            mock.patch.object(export_hf_llm, "report_lowering"),
+            mock.patch.object(
+                export_hf_llm, "llm_annotations", side_effect=TypeError("no names")
+            ),
+            self.assertLogs(export_hf_llm.logger, "ERROR") as logs,
+        ):
+            wrapper.return_value.eval.return_value.tokens_per_call = None
+            export_hf_llm.main()
+        to_native.return_value.save.assert_called_once_with("out.ptn", annotations=None)
+        self.assertIn("no names", "\n".join(logs.output))
+
     def test_main_takes_the_package_before_the_lowering_report(self) -> None:
         argv = ["export_hf_llm", "--model", "config", "--output", "out.ptn"]
         calls = mock.Mock()
         with (
             mock.patch.object(sys, "argv", argv),
             mock.patch.object(export_hf_llm, "_load"),
+            mock.patch.object(
+                export_hf_llm, "resolve_hf_source", return_value=(None, {})
+            ),
             mock.patch.object(export_hf_llm, "LastTokenLM") as wrapper,
             mock.patch.object(export_hf_llm, "export") as export,
             mock.patch.object(export_hf_llm, "to_native", calls.to_native),
             mock.patch.object(export_hf_llm, "report_lowering", calls.report_lowering),
+            mock.patch.object(export_hf_llm, "llm_annotations") as names,
         ):
             wrapper.return_value.eval.return_value.tokens_per_call = None
             export_hf_llm.main()
@@ -1419,9 +1881,327 @@ class ExportHfLlmTest(unittest.TestCase):
             [
                 mock.call.to_native(ep, metadata=None),
                 mock.call.report_lowering(ep, "forward"),
-                mock.call.to_native().save("out.ptn"),
+                mock.call.to_native().save("out.ptn", annotations=names.return_value),
             ],
         )
+
+    def test_gguf_provenance_reaches_metadata_without_changing_cache_fields(
+        self,
+    ) -> None:
+        for offgraph in (False, True):
+            for dequantize in (False, True):
+                argv = [
+                    "export_hf_llm",
+                    "--model",
+                    "config",
+                    "--gguf",
+                    "local.gguf",
+                    "--output",
+                    "out.ptn",
+                ]
+                argv += (
+                    ["--offgraph_cache", "--logits_to_keep", "selected"]
+                    if offgraph
+                    else []
+                )
+                argv += ["--dequantize_gguf"] if dequantize else []
+                source = {
+                    "general.source.repo_url": "https://huggingface.co/org/base",  # @lint-ignore
+                }
+                gguf_source = {"general.source.gguf.sha256": "f" * 64}
+                cache = {"get_logits_to_keep_mode": 2, "get_n_caches": 2}
+                with (
+                    self.subTest(offgraph=offgraph, dequantize=dequantize),
+                    mock.patch.object(sys, "argv", argv),
+                    mock.patch.object(
+                        export_hf_llm, "resolve_hf_source", return_value=(None, source)
+                    ),
+                    mock.patch.object(
+                        export_hf_llm, "gguf_source_metadata", return_value=gguf_source
+                    ) as provenance,
+                    mock.patch.object(export_hf_llm, "_load"),
+                    mock.patch.object(export_hf_llm, "load_gguf"),
+                    mock.patch.object(
+                        export_hf_llm,
+                        "OffGraphLastTokenLM" if offgraph else "LastTokenLM",
+                    ) as wrapper,
+                    mock.patch.object(export_hf_llm, "export") as export,
+                    mock.patch.object(export_hf_llm, "to_native") as package,
+                    mock.patch.object(export_hf_llm, "report_lowering"),
+                ):
+                    prepared = wrapper.return_value.eval.return_value
+                    prepared.tokens_per_call = None
+                    prepared.metadata.return_value = cache
+                    export_hf_llm.main()
+                provenance.assert_called_once_with(
+                    "local.gguf", published=None, endpoint=None
+                )
+                package.assert_called_once_with(
+                    export.return_value,
+                    metadata=source | gguf_source | (cache if offgraph else {}),
+                )
+
+    def test_incomplete_split_error_precedes_provenance(self) -> None:
+        argv = [
+            "export_hf_llm",
+            "--model",
+            "config",
+            "--gguf",
+            "split.gguf",
+            "--output",
+            "out.ptn",
+        ]
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(
+                export_hf_llm, "resolve_hf_source", return_value=(None, {})
+            ),
+            mock.patch.object(export_hf_llm, "_load"),
+            mock.patch.object(
+                export_hf_llm,
+                "load_gguf",
+                side_effect=ValueError("GGUF is missing required weights"),
+            ),
+            mock.patch.object(
+                export_hf_llm, "gguf_source_metadata", side_effect=AssertionError
+            ) as source,
+        ):
+            with self.assertRaisesRegex(ValueError, "GGUF is missing"):
+                export_hf_llm.main()
+        source.assert_not_called()
+
+    def test_programmatic_gguf_evidence_reaches_exported_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "local.gguf")
+            writer = gguf.GGUFWriter(path, "test")
+            writer.write_header_to_file()
+            writer.write_kv_data_to_file()
+            writer.write_tensors_to_file()
+            writer.close()
+            data = Path(path).read_bytes()
+            digest = hashlib.sha256(data).hexdigest()
+            info = ModelInfo(
+                id="org/weights",
+                sha="a" * 40,
+                siblings=[
+                    {
+                        "rfilename": "weights.gguf",
+                        "size": len(data),
+                        "lfs": {
+                            "sha256": digest,
+                            "size": len(data),
+                            "pointerSize": 128,
+                        },
+                    }
+                ],
+            )
+            argv = [
+                "export_hf_llm",
+                "--model",
+                "config",
+                "--gguf",
+                path,
+                "--output",
+                "out.ptn",
+            ]
+            with (
+                mock.patch.object(sys, "argv", argv),
+                mock.patch.object(
+                    export_hf_llm, "resolve_hf_source", return_value=(None, {})
+                ),
+                mock.patch.object(export_hf_llm, "_load"),
+                mock.patch.object(export_hf_llm, "load_gguf"),
+                mock.patch.object(export_hf_llm, "LastTokenLM") as wrapper,
+                mock.patch.object(export_hf_llm, "export") as export,
+                mock.patch.object(export_hf_llm, "to_native") as package,
+                mock.patch.object(export_hf_llm, "report_lowering"),
+            ):
+                wrapper.return_value.eval.return_value.tokens_per_call = None
+                export_hf_llm.main(
+                    gguf_published=info, gguf_endpoint="https://huggingface.co"
+                )
+            package.assert_called_once_with(
+                export.return_value,
+                metadata={
+                    "general.source.gguf.sha256": digest,
+                    "general.source.gguf.repo_url": "https://huggingface.co/org/weights",  # @lint-ignore
+                    "general.source.gguf.revision": "a" * 40,
+                    "general.source.gguf.file": "weights.gguf",
+                },
+            )
+
+    def test_report_only_gguf_checks_splits_without_hashing(self) -> None:
+        argv = ["export_hf_llm", "--model", "config", "--gguf", "local.gguf"]
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(
+                export_hf_llm, "resolve_hf_source", return_value=(None, {})
+            ),
+            mock.patch.object(export_hf_llm, "_load"),
+            mock.patch.object(export_hf_llm, "load_gguf") as load,
+            mock.patch.object(
+                export_hf_llm, "gguf_source_metadata", side_effect=AssertionError
+            ) as metadata,
+            mock.patch.object(export_hf_llm, "LastTokenLM") as wrapper,
+            mock.patch.object(export_hf_llm, "export"),
+            mock.patch.object(export_hf_llm, "report_lowering"),
+        ):
+            wrapper.return_value.eval.return_value.tokens_per_call = None
+            export_hf_llm.main()
+        load.assert_called_once()
+        metadata.assert_not_called()
+
+    def test_gguf_source_metadata_changes_only_the_metadata_member(self) -> None:
+        metadata = {"get_logits_to_keep_mode": 2}
+        source = {"general.source.gguf.sha256": "f" * 64}
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [
+                str(Path(directory) / name) for name in ("before.ptn", "after.ptn")
+            ]
+            for path, values in zip(paths, (metadata, metadata | source)):
+                write_ptn(path, b"opaque graph", {"x": torch.ones(2)}, metadata=values)
+            with (
+                zipfile.ZipFile(paths[0]) as before,
+                zipfile.ZipFile(paths[1]) as after,
+            ):
+                self.assertEqual(before.namelist(), after.namelist())
+                self.assertEqual(
+                    json.loads(after.read("metadata.json")), metadata | source
+                )
+                for name in before.namelist():
+                    if name != "metadata.json":
+                        self.assertEqual(before.read(name), after.read(name), name)
+
+    def test_prior_loader_split_behavior_for_full_and_truncated_models(self) -> None:
+        reference = _tiny()
+        pairs = _as_gguf_tensors(reference, "llama")
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [str(Path(directory) / f"part-{index}.gguf") for index in range(2)]
+            for index, path in enumerate(paths):
+                writer = gguf.GGUFWriter(path, "llama")
+                writer.add_uint16("split.count", 2)
+                writer.add_uint16("split.no", index)
+                for name, value in pairs:
+                    if name.startswith("blk.1.") == bool(index):
+                        writer.add_tensor(name, value.detach().numpy())
+                writer.write_header_to_file()
+                writer.write_kv_data_to_file()
+                writer.write_tensors_to_file()
+                writer.close()
+            # load_gguf itself is unchanged by the provenance row. It reads only
+            # the first shard, not the adjacent second shard.
+            with self.assertRaisesRegex(ValueError, "GGUF is missing"):
+                load_gguf(_tiny(), paths[0])
+            truncated = _tiny()
+            truncated.model.layers = torch.nn.ModuleList(
+                list(truncated.model.layers)[:1]
+            )
+            truncated.config.num_hidden_layers = 1
+            load_gguf(truncated, paths[0], truncated=True)
+            for name, value in truncated.state_dict().items():
+                torch.testing.assert_close(
+                    value, reference.state_dict()[name], rtol=0, atol=0
+                )
+            for output in ("", "out.ptn"):
+                argv = [
+                    "export_hf_llm",
+                    "--model",
+                    "config",
+                    "--layers",
+                    "1",
+                    "--gguf",
+                    paths[0],
+                ]
+                argv += ["--output", output] if output else []
+                hf_source = {
+                    "general.source.repo_url": "https://huggingface.co/org/base",  # @lint-ignore
+                }
+                with (
+                    self.subTest(output=bool(output)),
+                    mock.patch.object(sys, "argv", argv),
+                    mock.patch.object(
+                        export_hf_llm,
+                        "resolve_hf_source",
+                        return_value=(None, hf_source.copy()),
+                    ),
+                    mock.patch.object(export_hf_llm, "_load", return_value=truncated),
+                    mock.patch.object(export_hf_llm, "LastTokenLM") as wrapper,
+                    mock.patch.object(export_hf_llm, "export"),
+                    mock.patch.object(export_hf_llm, "to_native") as package,
+                    mock.patch.object(export_hf_llm, "report_lowering"),
+                    mock.patch.object(export_hf_llm, "llm_annotations"),
+                ):
+                    wrapper.return_value.eval.return_value.tokens_per_call = None
+                    export_hf_llm.main()
+                if output:
+                    actual = package.call_args.kwargs["metadata"]
+                    self.assertEqual(actual, hf_source)
+                    self.assertFalse(
+                        any(key.startswith("general.source.gguf.") for key in actual)
+                    )
+                else:
+                    package.assert_not_called()
+
+    def test_main_saves_the_annotations_the_check_confirms(self) -> None:
+        argv = ["export_hf_llm", "--model", "config", "--output", "out.ptn"]
+        samples = SampleSet([Sample([Call("forward", [], [])])])
+        calls = mock.Mock()
+        with (
+            mock.patch.object(sys, "argv", argv + ["--samples", "2"]),
+            mock.patch.object(export_hf_llm, "_load"),
+            mock.patch.object(export_hf_llm, "LastTokenLM") as wrapper,
+            mock.patch.object(export_hf_llm, "export"),
+            mock.patch.object(export_hf_llm, "report_lowering"),
+            mock.patch.object(export_hf_llm, "_sample_prompts", return_value=[[1]]),
+            mock.patch.object(export_hf_llm, "golden_samples", return_value=samples),
+            mock.patch.object(export_hf_llm, "to_native", calls.to_native),
+            mock.patch.object(export_hf_llm, "llm_annotations", calls.names),
+            mock.patch.object(export_hf_llm, "checked_annotations", calls.check),
+            mock.patch.object(export_hf_llm, "write_samples", calls.write_samples),
+            mock.patch.object(
+                export_hf_llm, "resolve_hf_source", return_value=(None, {})
+            ),
+        ):
+            wrapper.return_value.eval.return_value.tokens_per_call = None
+            export_hf_llm.main()
+
+        self.assertEqual(
+            [name for name, _, _ in calls.mock_calls],
+            ["to_native", "names", "check", "to_native().save", "write_samples"],
+        )
+        self.assertEqual(calls.check.call_args.args[4], samples.samples)
+        self.assertEqual(calls.check.call_args.kwargs, {"quantized_activations": False})
+        self.assertEqual(
+            calls.mock_calls[3].kwargs["annotations"], calls.check.return_value
+        )
+
+    def test_main_saves_the_package_when_the_check_fails(self) -> None:
+        argv = ["export_hf_llm", "--model", "config", "--output", "out.ptn"]
+        samples = SampleSet([Sample([Call("forward", [], [])])])
+        with (
+            mock.patch.object(sys, "argv", argv + ["--samples", "2"]),
+            mock.patch.object(export_hf_llm, "_load"),
+            mock.patch.object(export_hf_llm, "LastTokenLM") as wrapper,
+            mock.patch.object(export_hf_llm, "export"),
+            mock.patch.object(export_hf_llm, "report_lowering"),
+            mock.patch.object(export_hf_llm, "_sample_prompts", return_value=[[1]]),
+            mock.patch.object(export_hf_llm, "golden_samples", return_value=samples),
+            mock.patch.object(export_hf_llm, "to_native") as to_native,
+            mock.patch.object(export_hf_llm, "llm_annotations"),
+            mock.patch.object(
+                export_hf_llm, "checked_annotations", side_effect=ValueError("check")
+            ),
+            mock.patch.object(export_hf_llm, "write_samples") as write_samples,
+            mock.patch.object(
+                export_hf_llm, "resolve_hf_source", return_value=(None, {})
+            ),
+            self.assertLogs(export_hf_llm.logger, "ERROR"),
+        ):
+            wrapper.return_value.eval.return_value.tokens_per_call = None
+            export_hf_llm.main()
+
+        to_native.return_value.save.assert_called_once_with("out.ptn", annotations=None)
+        write_samples.assert_called_once_with("out.ptn", "golden", samples)
 
     def test_gguf_flags_reach_load_gguf(self) -> None:
         for dequantize in (False, True):
@@ -1432,13 +2212,24 @@ class ExportHfLlmTest(unittest.TestCase):
                 mock.patch.object(sys, "argv", argv),
                 mock.patch.object(export_hf_llm, "_load") as load,
                 mock.patch.object(
+                    export_hf_llm, "resolve_hf_source", return_value=(None, {})
+                ),
+                mock.patch.object(
+                    export_hf_llm, "gguf_source_metadata", return_value={}
+                ),
+                mock.patch.object(
                     export_hf_llm, "load_gguf", side_effect=RuntimeError("loaded")
                 ) as load_gguf,
             ):
                 with self.assertRaisesRegex(RuntimeError, "loaded"):
                     export_hf_llm.main()
                 load.assert_called_once_with(
-                    "config", 0, False, empty_weights=True, offgraph_cache=False
+                    "config",
+                    0,
+                    False,
+                    empty_weights=True,
+                    offgraph_cache=False,
+                    revision=None,
                 )
                 load_gguf.assert_called_once_with(
                     load.return_value,
@@ -1446,3 +2237,542 @@ class ExportHfLlmTest(unittest.TestCase):
                     truncated=False,
                     dequantize=dequantize,
                 )
+
+
+class AnnotationsTest(unittest.TestCase):
+    def test_decoder_layers_reads_each_recorder_transformers_accepts(self) -> None:
+        class Attention(nn.Module):
+            pass
+
+        class Recurrent(nn.Module):
+            pass
+
+        class Model(nn.Module):
+            def __init__(self, spec: object) -> None:
+                super().__init__()
+                self._can_record_outputs = {"hidden_states": spec}
+                self.layers = nn.ModuleList([Attention(), Recurrent(), Attention()])
+
+        for spec, want in (
+            (Attention, [0, 2]),
+            (OutputRecorder(Attention), [0, 2]),
+            ([Attention, Recurrent], [0, 1, 2]),
+            ((Attention, OutputRecorder(Recurrent)), [0, 1, 2]),
+            ("Attention", []),
+        ):
+            with self.subTest(spec=spec):
+                model = Model(spec)
+                self.assertEqual(
+                    _decoder_layers(model), [model.layers[n] for n in want]
+                )
+
+    def test_decoder_layers_of_models_with_two_layer_classes(self) -> None:
+        configs = (
+            JambaConfig(
+                vocab_size=64,
+                pad_token_id=0,
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=4,
+                num_attention_heads=2,
+                num_key_value_heads=1,
+                num_experts=2,
+                num_experts_per_tok=1,
+                attn_layer_period=2,
+                attn_layer_offset=1,
+                use_mamba_kernels=False,
+                mamba_d_state=4,
+                mamba_d_conv=2,
+            ),
+            OlmoHybridConfig(
+                vocab_size=64,
+                pad_token_id=0,
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=4,
+                num_attention_heads=2,
+                num_key_value_heads=2,
+                linear_num_key_heads=2,
+                linear_num_value_heads=2,
+                linear_key_head_dim=8,
+                linear_value_head_dim=8,
+            ),
+        )
+        for config in configs:
+            with self.subTest(model=config.model_type):
+                model = AutoModelForCausalLM.from_config(config)
+                layers = list(model.model.layers)
+                self.assertGreater(len({type(layer) for layer in layers}), 1)
+                self.assertEqual(_decoder_layers(model), layers)
+
+    def test_llm_annotations_logs_a_model_without_recorded_layers(self) -> None:
+        model = _tiny()
+        package = mock.Mock(program=mock.Mock(methods=[]))
+        with (
+            mock.patch(
+                f"{llm_annotations.__module__}._decoder_layers", return_value=[]
+            ),
+            self.assertLogs(llm_annotations.__module__, "WARNING") as logs,
+        ):
+            llm_annotations(model, model, package)
+        self.assertIn("no decoder layers", "\n".join(logs.output))
+
+    def _export(self, model: PreTrainedModel):
+        """`model`'s wrapper, package, llm names and a call over every row."""
+        wrapper = OffGraphLastTokenLM(model, 32, selected=True).eval()
+        seq = torch.export.Dim("seq", min=1, max=31)
+        rows = torch.export.Dim("rows", min=1, max=31)
+        with torch.no_grad():
+            ep = torch.export.export(
+                wrapper,
+                (torch.tensor([[3, 4, 5]]), torch.arange(3), torch.tensor([0, 2])),
+                dynamic_shapes={
+                    "input_ids": {1: seq},
+                    "cache_position": {0: seq},
+                    "logits_to_keep": {0: rows},
+                },
+                strict=False,
+            )
+        package = to_native(ep)
+        ids = torch.tensor([[3, 4, 5, 6, 7]])
+        rows = torch.arange(ids.shape[1])
+        annotations = llm_annotations(wrapper, model, package)
+        return wrapper, package, annotations, Call("forward", [ids, rows, rows], [])
+
+    def _annotate(self, model: PreTrainedModel, layers: int) -> dict[str, object]:
+        """Exports `model`, writes its llm names and checks each against what
+        transformers computes, on every row, then that the export's own check
+        confirms them all: a known-good model loses no name."""
+        wrapper, package, annotations, call = self._export(model)
+        program = package.program.methods[0]
+        stacks = module_stacks(package.lowered_program("forward"))
+        self.assertEqual(unattributed_calls(program.graph, stacks), [])
+        with tempfile.TemporaryDirectory() as path:
+            output = os.path.join(path, "model.ptn")
+            package.save(output, annotations=annotations)
+            self.assertEqual(read_annotations(output), annotations)
+            _, constants = read_ptn(output)
+
+        names = annotations["llm"]["methods"]["forward"]
+        self.assertEqual(
+            set(names),
+            {"token_embd.weight", "output.weight", "decoder.in", "result_output"}
+            | {f"blk.{n}.inp" for n in range(layers)},
+        )
+        weights = {
+            "token_embd.weight": model.get_input_embeddings().weight,
+            "output.weight": model.get_output_embeddings().weight,
+        }
+        for name, weight in weights.items():
+            with self.subTest(name=name):
+                self.assertTrue(torch.equal(constants[names[name]], weight))
+        want = eager_values(wrapper, model, [call])
+        got = graph_values(wrapper, package, [call], set(names.values()))
+        for name, reference in names.items():
+            if name in want:
+                with self.subTest(name=name):
+                    torch.testing.assert_close(
+                        got[reference], want[name], atol=1e-5, rtol=1e-5
+                    )
+        self.assertEqual(
+            annotation_problems(wrapper, model, package, annotations, [Sample([call])]),
+            {},
+        )
+        return annotations
+
+    def test_decoder_in_is_left_out_when_the_embedding_norm_loses_its_stack(
+        self,
+    ) -> None:
+        def call(name: str, *reads: str) -> Node:
+            args = [NamedArgument(Argument(TensorArg(read))) for read in reads]
+            return Node(name, OpKind.CALL_FUNCTION, "op", args, [Output(name)])
+
+        graph = Graph(
+            [call("lookup", "ids"), call("norm", "lookup"), call("add", "norm")]
+        )
+        stacks = {"lookup": ["embed"], "norm": ["embed"], "add": ["layers.0"]}
+        self.assertEqual(_module_output(graph, stacks, "embed"), "norm")
+
+        del stacks["norm"]
+
+        # Not the raw lookup, which would get the norm applied twice.
+        self.assertIsNone(_module_output(graph, stacks, "embed"))
+
+    def test_layer_inputs_leave_out_a_hidden_state_a_stackless_node_touches(
+        self,
+    ) -> None:
+        def call(name: str, *reads: str) -> Node:
+            args = [NamedArgument(Argument(TensorArg(read))) for read in reads]
+            return Node(name, OpKind.CALL_FUNCTION, "op", args, [Output(name)])
+
+        # Layer 1 normalizes h1 for its attention and adds the result back.
+        graph = Graph(
+            [
+                call("l0", "e"),
+                call("norm1", "l0"),
+                call("attn1", "norm1"),
+                call("add1", "l0", "attn1"),
+            ]
+        )
+        hidden = {"e", "l0", "norm1", "add1"}
+        layers = ["layers.0", "layers.1"]
+        stacks = {
+            name: [layers[name != "l0"]] for name in ["l0", "norm1", "attn1", "add1"]
+        }
+        self.assertEqual(
+            _layer_inputs(graph, stacks, layers, hidden), {0: "e", 1: "l0"}
+        )
+
+        del stacks["norm1"], stacks["add1"]
+
+        # Not the normalized state the attention reads.
+        self.assertEqual(_layer_inputs(graph, stacks, layers, hidden), {0: "e"})
+
+    def test_names_match_transformers_with_a_tied_head(self) -> None:
+        torch.manual_seed(7)
+        register_offgraph_attention("offgraph")
+        model = _tiny()
+        model.config._attn_implementation = "offgraph"
+
+        annotations = self._annotate(model, layers=2)
+
+        self.assertEqual(
+            annotations["llm"]["ties"], {"output.weight": "token_embd.weight"}
+        )
+
+    def test_names_match_transformers_with_an_untied_head(self) -> None:
+        torch.manual_seed(7)
+        register_offgraph_attention("offgraph")
+        model = _tiny(tie_word_embeddings=False)
+        model.config._attn_implementation = "offgraph"
+
+        annotations = self._annotate(model, layers=2)
+
+        self.assertNotIn("ties", annotations["llm"])
+        names = annotations["llm"]["methods"]["forward"]
+        self.assertNotEqual(names["token_embd.weight"], names["output.weight"])
+
+    def test_names_follow_a_head_trimmed_below_the_vocabulary(self) -> None:
+        torch.manual_seed(7)
+        register_offgraph_attention("offgraph")
+        model = _tiny(tie_word_embeddings=False)
+        model.config._attn_implementation = "offgraph"
+        # As load_gguf leaves a GGUF vocabulary trimmed to its tokenizer.
+        model.lm_head = torch.nn.Linear(64, 120, bias=False)
+
+        annotations = self._annotate(model, layers=2)
+
+        self.assertIn("result_output", annotations["llm"]["methods"]["forward"])
+
+    def test_muse_glimmer_names_its_normalized_embeddings(self) -> None:
+        with tempfile.TemporaryDirectory() as path:
+            torch.manual_seed(7)
+            reference = _tiny_muse_glimmer_dir(path)
+            if reference is None:
+                self.skipTest("transformers has no Muse Glimmer")
+            model = _load(path, 0, True, False, offgraph_cache=True)
+        model.load_state_dict(reference.state_dict(), strict=False)
+
+        annotations = self._annotate(model, layers=4)
+
+        names = annotations["llm"]["methods"]["forward"]
+        self.assertEqual(names["decoder.in"], names["blk.0.inp"])
+        self.assertNotIn("ties", annotations["llm"])
+
+    def _tiny_export(self):
+        torch.manual_seed(7)
+        register_offgraph_attention("offgraph")
+        model = _tiny(tie_word_embeddings=False)
+        model.config._attn_implementation = "offgraph"
+        return model, *self._export(model)
+
+    def _qwen35_export(self):
+        """A tiny Qwen3.5 exported with prefill and forward, its llm names, and
+        samples that prefill 11 tokens, in calls of 8 and 3, then decode."""
+        model = _tiny_qwen35()
+        with native_gdn_rules(model), torch.no_grad():
+            wrapper = LastTokenLM(model, 32).eval()
+            forward = torch.export.export(
+                wrapper,
+                (torch.zeros((1, 1), dtype=torch.long), torch.arange(1)),
+                strict=True,
+            )
+            package = to_native(
+                {"forward": forward, "prefill": export_prefill(wrapper, 8)}
+            )
+            samples = golden_samples(wrapper, [list(range(3, 14))], 2, 8).samples
+        annotations = llm_annotations(wrapper, model, package)
+        return model, wrapper, package, annotations, samples
+
+    def test_check_refuses_swapped_layer_inputs(self) -> None:
+        model, wrapper, package, annotations, call = self._tiny_export()
+        names = annotations["llm"]["methods"]["forward"]
+        names["blk.0.inp"], names["blk.1.inp"] = names["blk.1.inp"], names["blk.0.inp"]
+
+        problems = annotation_problems(
+            wrapper, model, package, annotations, [Sample([call])]
+        )
+
+        self.assertLessEqual({"blk.0.inp", "blk.1.inp"}, set(problems["forward"]))
+        # blk.1.inp now names the embedding output, which is blk.0.inp exactly.
+        self.assertIn("closer to blk.0.inp", problems["forward"]["blk.1.inp"])
+
+    def test_check_refuses_values_that_are_not_finite(self) -> None:
+        want = {
+            "blk.0.inp": torch.ones(1, 2, 4),
+            "blk.1.inp": torch.full((1, 2, 4), 2.0),
+        }
+        for bad in (float("nan"), float("inf")):
+            with self.subTest(value=bad):
+                got = {"x": torch.full((1, 2, 4), bad)}
+
+                problems, _ = _value_problems({"blk.0.inp": "x"}, got, want)
+
+                self.assertEqual(list(problems), ["blk.0.inp"])
+
+    def test_check_refuses_a_saved_node_with_other_arguments(self) -> None:
+        model, wrapper, package, annotations, call = self._tiny_export()
+        names = annotations["llm"]["methods"]["forward"]
+        program = package.program
+        node = next(
+            node
+            for node in program.methods[0].graph.nodes
+            if any(out.name == names["blk.1.inp"] for out in node.outputs or [])
+        )
+        node.inputs[0].arg, node.inputs[1].arg = node.inputs[1].arg, node.inputs[0].arg
+
+        with mock.patch.object(
+            type(package),
+            "program",
+            new_callable=mock.PropertyMock,
+            return_value=program,
+        ):
+            problems = annotation_problems(
+                wrapper, model, package, annotations, [Sample([call])]
+            )
+
+        self.assertEqual(
+            problems,
+            {"forward": {"blk.1.inp": "the saved node is not the lowered graph's"}},
+        )
+
+    def test_check_serializes_view_copies_as_preprocess_does(self) -> None:
+        model, wrapper, package, annotations, call = self._tiny_export()
+        method = package.program.methods[0]
+        values = {
+            node.name: node.name
+            for node in method.graph.nodes
+            if node.op_kind == OpKind.CALL_FUNCTION
+            and [out.name for out in node.outputs or []] == [node.name]
+        }
+
+        self.assertEqual(_structure_problems(package, method, values), [])
+
+    def test_check_accepts_names_read_through_packed_gguf_weights(self) -> None:
+        torch.manual_seed(7)
+        register_offgraph_attention("offgraph")
+        config = LlamaConfig(
+            vocab_size=256,
+            hidden_size=256,
+            intermediate_size=512,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=64,
+            max_position_embeddings=64,
+            pad_token_id=0,
+        )
+        model = AutoModelForCausalLM.from_config(config).eval().requires_grad_(False)
+        pairs = _k_quant_pairs(model, torch.Generator().manual_seed(5))
+        load_gguf(model, "model.gguf", "llama", lambda _: iter(pairs))
+        model.config._attn_implementation = "offgraph"
+        wrapper, package, annotations, call = self._export(model)
+
+        # The embedding and the head read their Q4_K weights through a
+        # dequantize the serializer folds into the packed constant.
+        problems = annotation_problems(
+            wrapper, model, package, annotations, [Sample([call])]
+        )
+
+        self.assertEqual(problems, {})
+        self.assertIn("result_output", annotations["llm"]["methods"]["forward"])
+
+    def test_check_accepts_weights_serialization_repacks(self) -> None:
+        torch.manual_seed(7)
+        register_offgraph_attention("offgraph")
+        model = _tiny(tie_word_embeddings=False)
+        # int4 values, saved two to a byte.
+        _quantize_8da4w(model, 32, 32)
+        model.config._attn_implementation = "offgraph"
+        wrapper, package, annotations, call = self._export(model)
+
+        problems = annotation_problems(
+            wrapper,
+            model,
+            package,
+            annotations,
+            [Sample([call])],
+            quantized_activations=True,
+        )
+
+        self.assertEqual(problems, {})
+
+    def test_check_refuses_weights_transformers_does_not_hold(self) -> None:
+        model, wrapper, package, annotations, call = self._tiny_export()
+        names = dict(annotations["llm"]["methods"]["forward"])
+        embed, head = names["token_embd.weight"], names["output.weight"]
+        cases = {
+            "swapped": (
+                {"token_embd.weight": head, "output.weight": embed},
+                {"token_embd.weight", "output.weight"},
+            ),
+            "unbound": (
+                {"token_embd.weight": "forward/model.missing.weight"},
+                {"token_embd.weight"},
+            ),
+        }
+        for case, (refs, wrong) in cases.items():
+            with self.subTest(case=case):
+                annotations["llm"]["methods"]["forward"] = {**names, **refs}
+
+                problems = annotation_problems(
+                    wrapper, model, package, annotations, [Sample([call])]
+                )
+
+                self.assertEqual(set(problems["forward"]), wrong)
+
+    def test_check_compares_no_value_when_activations_are_quantized(self) -> None:
+        model, wrapper, package, annotations, call = self._tiny_export()
+        names = dict(annotations["llm"]["methods"]["forward"])
+        annotations["llm"]["methods"]["forward"] = {
+            **names,
+            "token_embd.weight": names["output.weight"],
+            "output.weight": names["token_embd.weight"],
+        }
+
+        with mock.patch.object(hf_annotations, "graph_values") as values:
+            problems = annotation_problems(
+                wrapper,
+                model,
+                package,
+                annotations,
+                [Sample([call])],
+                quantized_activations=True,
+            )
+
+        values.assert_not_called()
+        self.assertEqual(
+            set(problems["forward"]), {"token_embd.weight", "output.weight"}
+        )
+
+    def test_check_compares_forward_after_the_prefill_calls_before_it(self) -> None:
+        model, wrapper, package, annotations, samples = self._qwen35_export()
+        names = annotations["llm"]["methods"]["forward"]
+        swapped = {
+            **names,
+            "blk.1.inp": names["blk.2.inp"],
+            "blk.2.inp": names["blk.1.inp"],
+        }
+
+        with native_gdn_rules(model):
+            confirmed = annotation_problems(
+                wrapper, model, package, annotations, samples
+            )
+            annotations["llm"]["methods"]["forward"] = swapped
+            refused = annotation_problems(wrapper, model, package, annotations, samples)
+
+        self.assertEqual(
+            [call.method for call in samples[0].calls[:3]],
+            ["prefill", "prefill", "forward"],
+        )
+        self.assertEqual(confirmed, {})
+        self.assertEqual(set(refused), {"forward"})
+        self.assertLessEqual({"blk.1.inp", "blk.2.inp"}, set(refused["forward"]))
+
+    def test_check_confirms_no_name_of_a_method_no_sample_calls(self) -> None:
+        model, wrapper, package, annotations, _ = self._qwen35_export()
+        call = Call("forward", [torch.tensor([[3]]), torch.arange(1)], [])
+
+        with native_gdn_rules(model):
+            problems = annotation_problems(
+                wrapper, model, package, annotations, [Sample([call])]
+            )
+
+        self.assertEqual(set(problems), {"prefill"})
+        self.assertEqual(
+            set(problems["prefill"]), set(annotations["llm"]["methods"]["prefill"])
+        )
+
+    def test_checked_annotations_leave_out_only_names_the_check_refuses(self) -> None:
+        annotations = {
+            "llm": {
+                "version": "0.1",
+                "methods": {
+                    "forward": {
+                        "token_embd.weight": "e",
+                        "output.weight": "e",
+                        "blk.0.inp": "a",
+                        "blk.1.inp": "b",
+                    },
+                    "prefill": {"blk.1.inp": "c"},
+                },
+                "ties": {"output.weight": "token_embd.weight"},
+            }
+        }
+        problems = {
+            "forward": {
+                "output.weight": "'e' is not the weight of Linear",
+                "blk.1.inp": "relative error 5.0e-02",
+            },
+            "prefill": {"blk.1.inp": "no sample calls prefill"},
+        }
+
+        with (
+            mock.patch.object(
+                hf_annotations, "annotation_problems", return_value=problems
+            ),
+            self.assertLogs(hf_annotations.logger, "ERROR") as logs,
+        ):
+            checked = checked_annotations(None, None, None, annotations, [])
+
+        self.assertEqual(
+            checked,
+            {
+                "llm": {
+                    "version": "0.1",
+                    "methods": {
+                        "forward": {"token_embd.weight": "e", "blk.0.inp": "a"}
+                    },
+                }
+            },
+        )
+        self.assertIn("forward: blk.1.inp (relative error 5.0e-02)", logs.output[0])
+
+    def test_main_names_and_checks_both_methods_of_a_linear_attention_lm(
+        self,
+    ) -> None:
+        # Its M-RoPE positions leave a node without a module stack.
+        with tempfile.TemporaryDirectory() as path:
+            _tiny_qwen35().config.save_pretrained(path)
+            output = os.path.join(path, "model.ptn")
+            argv = ["export_hf_llm", "--model", path, "--random_weights"]
+            argv += ["--prefill_tokens", "8", "--max_seq_length", "32"]
+            argv += ["--samples", "1", "--output", output]
+            with (
+                mock.patch.object(sys, "argv", argv),
+                mock.patch.object(
+                    export_hf_llm, "_sample_prompts", return_value=[list(range(3, 14))]
+                ),
+                self.assertLogs(hf_annotations.logger, "INFO") as logs,
+            ):
+                export_hf_llm.main()
+            methods = read_annotations(output)["llm"]["methods"]
+
+        names = {"token_embd.weight", "output.weight", "decoder.in", "result_output"}
+        names |= {f"blk.{n}.inp" for n in range(4)}
+        self.assertEqual(
+            {method: set(found) for method, found in methods.items()},
+            {"forward": names, "prefill": names},
+        )
+        self.assertEqual(sum("names checked" in line for line in logs.output), 2)
+        self.assertFalse(any("left out after" in line for line in logs.output))

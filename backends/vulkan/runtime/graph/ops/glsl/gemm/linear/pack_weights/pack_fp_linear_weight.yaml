@@ -18,5 +18,6 @@ pack_fp_linear_weight:
         - parameter_values: [texture2d, half, float]
         - parameter_values: [buffer, float, float]
         - parameter_values: [buffer, half, half]
+        - parameter_values: [buffer, half, float]
   shader_variants:
     - NAME: pack_fp_linear_weight
