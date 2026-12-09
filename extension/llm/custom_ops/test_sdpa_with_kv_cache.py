@@ -232,6 +232,62 @@ class SDPATest(unittest.TestCase):
         self.assertTrue(torch.allclose(ref_output, op_output))
 
 
+class SDPAFullyMaskedRowTest(unittest.TestCase):
+    def test_fully_masked_row_across_kv_blocks(self):
+        _unsafe_reset_threadpool(3)
+        torch.manual_seed(42)
+        query = torch.rand(1, 3, 2, 8)
+        key = torch.rand(1, 3, 1, 8)
+        value = torch.rand(1, 3, 1, 8)
+        key_cache = torch.rand(1, 640, 1, 8)
+        value_cache = torch.rand(1, 640, 1, 8)
+        start_pos = 637
+        expected_key = key_cache.clone()
+        expected_value = value_cache.clone()
+        expected_key[:, start_pos:] = key
+        expected_value[:, start_pos:] = value
+        mask = torch.full((3, 640), float("-inf"))
+        mask[1, 600] = 0
+        mask[2] = 0
+        expected = F.scaled_dot_product_attention(
+            query.transpose(1, 2),
+            expected_key.transpose(1, 2).repeat_interleave(2, dim=1),
+            expected_value.transpose(1, 2).repeat_interleave(2, dim=1),
+            attn_mask=mask,
+        ).transpose(1, 2)
+
+        for with_cache in (False, True):
+            with self.subTest(with_cache=with_cache):
+                if with_cache:
+                    output = torch.ops.llama.sdpa_with_kv_cache(
+                        query,
+                        key,
+                        value,
+                        key_cache.clone(),
+                        value_cache.clone(),
+                        start_pos,
+                        3,
+                        mask,
+                        0.0,
+                        False,
+                    )
+                else:
+                    output = torch.ops.llama.custom_sdpa(
+                        query,
+                        expected_key,
+                        expected_value,
+                        start_pos,
+                        mask,
+                        0.0,
+                        False,
+                    )
+                self.assertTrue(torch.isfinite(output).all())
+                self.assertTrue(
+                    torch.equal(output[:, 0], torch.zeros_like(output[:, 0]))
+                )
+                torch.testing.assert_close(output, expected, atol=1e-6, rtol=1e-5)
+
+
 class SDPAWithAttentionMaskTest(SDPATest):
     def setUp(self):
         SDPATest.setUp(self)
