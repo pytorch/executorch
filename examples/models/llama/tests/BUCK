@@ -1,3 +1,8 @@
+# Copyright 2026 Arm Limited and/or its affiliates.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
 load("@fbcode_macros//build_defs:python_unittest.bzl", "python_unittest")
 
@@ -22,6 +27,20 @@ fbcode_target(_kind = python_unittest,
     deps = [
         "//executorch/examples/models/llama:eval_library",
         "fbsource//third-party/pypi/pytest:pytest",
+    ],
+)
+
+fbcode_target(_kind = python_unittest,
+    name = "test_model_initialization",
+    srcs = [
+        "test_model_initialization.py",
+    ],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/examples/models/llama:llama2_model",
+        "//executorch/examples/models/llama:llama_transformer",
+        "//executorch/examples/models/llama:transformer_modules",
+        "//executorch/extension/llm/export/config:llm_config",
     ],
 )
 

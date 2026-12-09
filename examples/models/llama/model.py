@@ -145,9 +145,10 @@ class Llama2Model(EagerModelBase):
                 print(f"{key} : {weights.numel()} : {weights.size()}")
             print("============= /weights ================")
 
-        # Within the device="meta" context, tensors that are created do not carry data.
-        # They possess all other metadata a tensor carries such as size, stride, requires_grad.
-        with torch.device("meta"):
+        # Only skip initialization when checkpoint weights will replace it.
+        if not checkpoint:
+            model_args.device = "cpu"
+        with torch.device("meta" if checkpoint else "cpu"):
             # Model itself is loaded in default dtype, fp32.
             self.model_ = construct_transformer(model_args)
             # Get checkpoint dtype.
@@ -257,16 +258,6 @@ class Llama2Model(EagerModelBase):
                     print(f"Unexpected keys: {unexpected}")
         else:
             print("Checkpoint not provided, using default initialization.")
-            # Because we loaded onto meta device, it is annoying to now load onto cpu
-            # with the standard random initialization.
-            self.model_.to_empty(device="cpu")
-
-            def weight_reset(m):
-                reset_parameters = getattr(m, "reset_parameters", None)
-                if callable(reset_parameters):
-                    m.reset_parameters()
-
-            self.model_.apply(weight_reset)
 
         # Prune the input layer if input_prune_map is provided
         if input_prune_map is not None:
