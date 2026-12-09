@@ -65,8 +65,14 @@ def _parse_args(argv=None):
     )
     parser.add_argument(
         "--native-kv-dtype",
-        choices=("fp32", "fp16"),
-        help="--backend native: the KV cache storage, fp32 by default.",
+        choices=("auto", "fp32", "fp16"),
+        help="--backend native: the KV cache storage; auto, the default, is "
+        "fp16 on a GPU and fp32 on the CPU.",
+    )
+    parser.add_argument(
+        "--native-cpu-threads",
+        type=int,
+        help="--backend native: ggml CPU threads; 0 keeps ggml's default.",
     )
     parser.add_argument("--dflash", action="store_true")
     parser.add_argument(
@@ -170,9 +176,15 @@ def _parse_args(argv=None):
 
 
 def _validate_backend(parser, args):
-    if args.backend != "native" and (args.native_device or args.native_kv_dtype):
-        parser.error("--native-device and --native-kv-dtype need --backend native")
+    native_options = (args.native_device, args.native_kv_dtype, args.native_cpu_threads)
+    if args.backend != "native" and any(o is not None for o in native_options):
+        parser.error(
+            "--native-device, --native-kv-dtype and --native-cpu-threads need "
+            "--backend native"
+        )
     if args.backend == "native":
+        if args.native_cpu_threads is not None and args.native_cpu_threads < 0:
+            parser.error("--native-cpu-threads must be nonnegative")
         if args.dflash:
             parser.error("--backend native does not support --dflash")
         if args.pos_embed_path is not None:
@@ -244,6 +256,7 @@ def _worker_command(args):
         ("pos_embed_path", args.pos_embed_path),
         ("native_device", args.native_device),
         ("native_kv_dtype", args.native_kv_dtype),
+        ("native_cpu_threads", args.native_cpu_threads),
     ):
         if value is not None:
             # gflags requires '=' to pass false for boolean flags.

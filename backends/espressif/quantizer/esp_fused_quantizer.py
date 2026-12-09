@@ -94,11 +94,7 @@ class _ConvolutionQuantizer(ConvolutionQuantizer):
     def annotate_node(self, node: torch.fx.Node) -> None:
         super().annotate_node(node)
         shape = get_arg(node, "input", torch.fx.Node).meta["val"].shape
-        if (
-            not get_arg(node, "transposed")
-            and len(shape) == 4
-            and get_arg(node, "groups") in (1, shape[1])
-        ):
+        if len(shape) == 4 and get_arg(node, "groups") in (1, shape[1]):
             _annotate_bias(node)
 
 
@@ -259,9 +255,7 @@ class _EspFusedQuantizer(FusedQuantQuantizer):
                     config,
                 ),
                 _LinearQuantizer(weighted_config),
-                _ConvolutionQuantizer(
-                    weighted_config=weighted_config, grouped_transposed_config=config
-                ),
+                _ConvolutionQuantizer(weighted_config),
                 _SharedQparamsQuantizer(
                     torch.ops.aten.avg_pool2d.default,
                     torch.ops.fused_quant.avg_pool2d.default,
