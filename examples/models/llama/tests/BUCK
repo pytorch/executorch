@@ -102,6 +102,17 @@ fbcode_target(_kind = python_unittest,
 )
 
 fbcode_target(_kind = python_unittest,
+    name = "test_sliding_prefill",
+    srcs = [
+        "test_sliding_prefill.py",
+    ],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/examples/models/llama:llama_transformer",
+    ],
+)
+
+fbcode_target(_kind = python_unittest,
     name = "test_transformer_block",
     srcs = [
         "test_transformer_block.py",

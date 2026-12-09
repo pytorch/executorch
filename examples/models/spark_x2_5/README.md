@@ -44,18 +44,18 @@ python -m extension.llm.export.export_llm \
   +export.output_name="spark_x2_5_4b_8da4w.pte"
 ```
 
-To export with extended context (up to 1024 tokens, bounded by the sliding-window ring cache):
+To export with a 1024-token total context and prefill chunks of up to 512 tokens:
 ```
 python -m extension.llm.export.export_llm \
   --config examples/models/spark_x2_5/config/spark_x2_5_xnnpack_q8da4w.yaml \
   +base.model_class="spark_x2_5_1_7b" \
   +base.params="examples/models/spark_x2_5/config/spark_x2_5_1_7b_config.json" \
-  +export.max_seq_length=1024 \
+  +export.max_seq_length=512 \
   +export.max_context_length=1024 \
   +export.output_name="spark_x2_5_1_7b_8da4w.pte"
 ```
 
-Note: the sliding-window attention layers use a ring buffer sized `2 * sliding_window` = 1024 slots, so prefill is bounded to 1024 tokens regardless of `max_seq_length`. The full-attention layers can attend to the full `max_context_length`.
+Note: use `max_seq_length=512`, not the previous 1024-token recipe. `max_seq_length` must not exceed the sliding window (512). The ring has `2 * sliding_window` slots, but a chunk longer than `sliding_window + 1` overwrites keys the chunk's first queries still need. The full-attention layers retain the configured `max_context_length`; prompt plus generated tokens must fit that context.
 
 ### Example run
 
