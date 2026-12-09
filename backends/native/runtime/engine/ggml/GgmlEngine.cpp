@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -53,7 +54,7 @@ struct GgmlEngineHost::Impl {
     }
   }
 
-  GgmlEngineOptions options;
+  const GgmlEngineOptions options;
   std::string name;
   std::string device_name;
 };
@@ -77,6 +78,34 @@ const std::string& GgmlEngineHost::device_name() const {
   return impl_->device_name;
 }
 
+ScalarType GgmlEngineHost::default_kv_dtype() const {
+  return impl_->options.device == GgmlDevice::Gpu ? ScalarType::Half
+                                                  : ScalarType::Float;
+}
+
+void GgmlEngineHost::validate_execution_policy(
+    const EngineExecutionPolicy& policy,
+    std::optional<ScalarType> offgraph_kv_dtype) const {
+  if (policy.cpu_threads < 0) {
+    throw std::invalid_argument("ggml: CPU thread count must be non-negative");
+  }
+  if (policy.f32_attention_kv_for_testing &&
+      (impl_->options.device != GgmlDevice::Cpu ||
+       offgraph_kv_dtype != ScalarType::Float)) {
+    throw std::runtime_error(
+        "ggml: F32 attention inputs require CPU and an off-graph FP32 KV cache");
+  }
+}
+
+std::unique_ptr<EngineContext> GgmlEngineHost::create_context_with_policy(
+    std::shared_ptr<const Program> program,
+    std::shared_ptr<const Package> package,
+    const EngineContextOptions& bindings,
+    const EngineExecutionPolicy& policy) {
+  return create_ggml_context_impl(
+      std::move(program), std::move(package), bindings, policy);
+}
+
 std::unique_ptr<EngineContext> GgmlEngineHost::create_context(
     std::shared_ptr<const Program> program,
     std::shared_ptr<const Package> package) {
@@ -94,66 +123,146 @@ std::unique_ptr<GgmlEngineContext> GgmlEngineHost::create_ggml_context(
     std::shared_ptr<const Program> program,
     std::shared_ptr<const Package> package,
     const EngineContextOptions& options) {
+  return create_ggml_context_impl(
+      std::move(program), std::move(package), options, {});
+}
+
+std::unique_ptr<GgmlEngineContext> GgmlEngineHost::create_ggml_context_impl(
+    std::shared_ptr<const Program> program,
+    std::shared_ptr<const Package> package,
+    const EngineContextOptions& bindings,
+    const EngineExecutionPolicy& policy) {
   namespace cache = executorch::extension::llm::cache;
-  std::shared_ptr<GgmlSequenceCache> kv_cache;
-  for (const auto& [name, value] : options) {
+  std::shared_ptr<cache::Cache> installed;
+  GgmlKvCache kv_cache;
+  for (const auto& [name, value] : bindings) {
     if (name != cache::kCacheKeyOption) {
       throw std::invalid_argument(
           impl_->name + ": unsupported context option '" + name + "'");
     }
-    std::shared_ptr<cache::Cache> installed =
-        cache::CacheRegistry::global().get(value);
+    installed = cache::CacheRegistry::global().get(value);
     if (!installed) {
       throw std::invalid_argument(
           impl_->name + ": no KV cache is installed under key '" + value + "'");
     }
-    GgmlSequenceCache* ggml_cache = installed->as<GgmlSequenceCache>();
-    if (ggml_cache == nullptr) {
+    kv_cache = {
+        .sequence = installed->as<GgmlSequenceCache>(),
+        .cells = installed->as<GgmlCellCache>()};
+    if (!kv_cache) {
       throw std::invalid_argument(
           impl_->name + ": KV cache '" + value +
           "' was not built for this engine (CacheFactory backend '" +
-          kGgmlCacheBackendId + "', kind 'single')");
+          kGgmlCacheBackendId + "')");
     }
-    kv_cache = std::shared_ptr<GgmlSequenceCache>(installed, ggml_cache);
   }
+  std::optional<ScalarType> storage;
+  if (kv_cache) {
+    storage =
+        kv_cache.pool().stores_f32() ? ScalarType::Float : ScalarType::Half;
+  }
+  validate_execution_policy(policy, storage);
+  auto effective = impl_->options;
+  if (policy.cpu_threads > 0) {
+    effective.cpu_threads = policy.cpu_threads;
+  }
+  effective.f32_attention_kv_for_testing |= policy.f32_attention_kv_for_testing;
   return std::unique_ptr<GgmlEngineContext>(new GgmlEngineContext(
       std::move(program),
       std::move(package),
-      impl_->options,
-      std::move(kv_cache)));
+      std::move(effective),
+      std::move(installed),
+      kv_cache));
 }
 
 struct GgmlEngineContext::Impl {
-  Impl(GgmlEngineOptions value, std::shared_ptr<GgmlSequenceCache> cache)
-      : options(std::move(value)), kv_cache(std::move(cache)) {}
+  Impl(
+      GgmlEngineOptions value,
+      std::shared_ptr<executorch::extension::llm::cache::Cache> owner,
+      GgmlKvCache cache)
+      : options(std::move(value)), cache(std::move(owner)), kv_cache(cache) {}
 
   GgmlEngineOptions options;
-  std::shared_ptr<GgmlSequenceCache> kv_cache;
+  // Keeps the cache kv_cache points into alive.
+  std::shared_ptr<executorch::extension::llm::cache::Cache> cache;
+  GgmlKvCache kv_cache;
   size_t materialized_constant_bytes = 0;
   size_t heap_copied_constant_bytes = 0;
-  GgmlMutableKeyOwners mutable_key_owners;
+  size_t f16_kv_cache_bytes = 0;
+  GgmlContextState state;
 };
 
 GgmlEngineContext::GgmlEngineContext(
     std::shared_ptr<const Program> program,
     std::shared_ptr<const Package> package,
     GgmlEngineOptions options,
-    std::shared_ptr<GgmlSequenceCache> cache)
+    std::shared_ptr<executorch::extension::llm::cache::Cache> cache,
+    GgmlKvCache kv_cache)
     : EngineContext(std::move(program), std::move(package)),
-      impl_(std::make_unique<Impl>(std::move(options), std::move(cache))) {}
+      impl_(std::make_unique<Impl>(
+          std::move(options),
+          std::move(cache),
+          kv_cache)) {
+  // A method that only reads a key another method writes still binds the
+  // shared storage.
+  for (const std::string& name : this->program().method_names()) {
+    const Method& method = this->program().get_method(name);
+    impl_->state.methods.push_back(&method);
+    for (const DataBinding& binding : method.data_bindings) {
+      if (binding.mutated && !binding.key.empty()) {
+        impl_->state.keys.insert(binding.key);
+      }
+    }
+  }
+}
 
-GgmlEngineContext::~GgmlEngineContext() = default;
+GgmlEngineContext::~GgmlEngineContext() {
+  if (impl_->options.print_memory) {
+    print_memory("at exit");
+  }
+}
 
 std::unique_ptr<EngineExecutable> GgmlEngineContext::compile_method(
     const Method& method) {
-  return make_ggml_executable(
+  std::unique_ptr<EngineExecutable> executable = make_ggml_executable(
       method,
       package(),
       impl_->options,
       &impl_->materialized_constant_bytes,
       &impl_->heap_copied_constant_bytes,
-      impl_->mutable_key_owners,
-      impl_->kv_cache.get());
+      &impl_->f16_kv_cache_bytes,
+      impl_->state,
+      impl_->kv_cache);
+  if (impl_->options.print_memory) {
+    print_memory("after compiling " + method.name);
+  }
+  return executable;
+}
+
+void GgmlEngineContext::print_memory(const std::string& when) const {
+  ggml_backend_dev_t device = impl_->options.device == GgmlDevice::Gpu
+      ? select_ggml_gpu_device(impl_->options)
+      : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+  size_t free = 0;
+  size_t total = 0;
+  ggml_backend_dev_memory(device, &free, &total);
+  std::fprintf(
+      stderr,
+      "ggml memory %s: constants %zu bytes, compute %zu bytes in %zu "
+      "allocations, device %zu of %zu bytes free\n",
+      when.c_str(),
+      impl_->materialized_constant_bytes,
+      impl_->state.compute_buffer_bytes,
+      impl_->state.compute_buffer_allocations,
+      free,
+      total);
+}
+
+size_t GgmlEngineContext::compute_buffer_bytes() const {
+  return impl_->state.compute_buffer_bytes;
+}
+
+size_t GgmlEngineContext::compute_buffer_allocations() const {
+  return impl_->state.compute_buffer_allocations;
 }
 
 size_t GgmlEngineContext::materialized_constant_bytes() const {
@@ -162,6 +271,18 @@ size_t GgmlEngineContext::materialized_constant_bytes() const {
 
 size_t GgmlEngineContext::heap_copied_constant_bytes() const {
   return impl_->heap_copied_constant_bytes;
+}
+
+size_t GgmlEngineContext::f16_kv_cache_bytes() const {
+  return impl_->f16_kv_cache_bytes;
+}
+
+size_t GgmlEngineContext::offgraph_kv_cache_bytes() const {
+  if (!impl_->kv_cache) {
+    return 0;
+  }
+  const auto& storage = impl_->kv_cache.pool().storage();
+  return storage ? ggml_backend_buffer_get_size(storage->buffer.get()) : 0;
 }
 
 } // namespace ptn

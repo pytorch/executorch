@@ -83,7 +83,8 @@ ATen graph
   |  prepare_pt2e (folds batch norms, annotates) -> calibrate -> convert_pt2e
   v
 q/dq graph
-  |  FusedQuantQuantizer.fuse: each annotated dq -> op -> q becomes one fused_quant op
+  |  torch.export, then FusedQuantQuantizer.fuse: each annotated dq -> op -> q
+  |  becomes one fused_quant op
   v
 fused_quant graph
   |  to_edge (same ops kept whole), then get_fused_quant_passes()
@@ -97,7 +98,7 @@ to_executorch: delegated ops + q/dq and portable kernels for the rest
 ```
 
 The quantizer is a torchao PT2E quantizer, so annotation, calibration and conversion are
-the standard PT2E flow. What `fused_quant` adds is the fuse step after `convert_pt2e`, the
+the standard PT2E flow. What `fused_quant` adds is the fuse step on the exported program, the
 passes on the fused graph, and the contract (claims, decomposition) between that graph
 and a backend.
 
@@ -351,14 +352,15 @@ rest of the package:
   `fused_quant` op. Takes a `QuantizationConfig` plus the schema names of its quantized
   activations, weights, and passthrough operands (such as `bias`), and an optional
   `node_filter`. Most quantizers are instances of this rather than subclasses; subclass
-  it only when an op needs custom annotation or fusion. Its `config_for`,
-  `activation_names_for` and `fused_op_for` hooks vary those per node.
-- `BinaryQuantizer` — `add`, `sub` and `mul`, whose second operand is a tensor or a
-  Python scalar. `x + 1e-5` traces to `aten.add.Tensor` with a scalar `other`, so a node
-  with a scalar quantizes only `input` and fuses into the `.Scalar` fused op.
-- `ConvolutionQuantizer` — puts a transposed convolution's per-channel weight scales on
-  axis 1, where its output channels are; a grouped transposed convolution gets
-  per-tensor weights instead.
+  it only when an op needs custom annotation or fusion.
+- `ScalarBinaryQuantizer` — `add`, `sub`, `mul` and `div` with a Python scalar second
+  operand. `x + 1e-5` traces to `aten.add.Tensor` with a scalar `other`;
+  `transform_for_annotation` rewrites it to `aten.add.Scalar` before annotation so it is
+  annotated and fused as a plain single-activation op into the `.Scalar` fused op.
+- `ConvolutionQuantizer` / `TransposedConvolutionQuantizer` /
+  `GroupedTransposedConvolutionQuantizer` — splits `aten.convolution` into regular
+  convolutions, ungrouped transposed convolutions (per-channel weight scales on axis 1),
+  and grouped transposed convolutions (per-tensor weights).
 - `MaxPoolQuantizer` — `max_pool2d_with_indices`, whose pooled values share the input's
   observer.
 - `NoopQuantizer` — claims nodes with an empty annotation so a later quantizer skips them,

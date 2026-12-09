@@ -9,6 +9,7 @@
     python -m pytest backends/cuda/tests/test_cuda_graph_timing.py -v
 """
 
+import contextlib
 import statistics
 import struct
 import unittest
@@ -66,6 +67,21 @@ class CudaGraphTimingTest(unittest.TestCase):
             )
         self.assertGreater(t_large, 10 * t_small)
 
+    def test_mean_timing_executes_three_graph_replays(self) -> None:
+        x = torch.zeros(1, device="cuda")
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream), cgt.cuda_graph_timing() as stats:
+            us = cgt.time_with_cuda_graph_us_counted(
+                lambda: x.add_(1), statistic="mean", replays=3
+            )
+        count = int(x.item()) - 2
+        self.assertGreater(us, 0.0)
+        self.assertEqual(stats.captured, 1)
+        self.assertEqual(count % 3, 0)
+        self.assertGreaterEqual(count // 3, cgt._MIN_CALLS)
+        self.assertLessEqual(count // 3, cgt._MAX_CALLS)
+
     def test_uncapturable_candidate_falls_back(self) -> None:
         x = torch.zeros(16, device="cuda")
 
@@ -89,12 +105,12 @@ class CudaGraphTimingTest(unittest.TestCase):
         sizes_during_capture = []
         real = cgt.time_with_cuda_graph_us
 
-        def flaky(fn):
+        def flaky(fn, **kwargs):
             if len(sizes_during_capture) < 2:
                 sizes_during_capture.append(weights.untyped_storage().nbytes())
                 raise torch.OutOfMemoryError("simulated")
             sizes_during_capture.append(weights.untyped_storage().nbytes())
-            return real(fn)
+            return real(fn, **kwargs)
 
         y = torch.zeros(16, device="cuda")
         with mock.patch.object(cgt, "time_with_cuda_graph_us", side_effect=flaky):
@@ -107,6 +123,20 @@ class CudaGraphTimingTest(unittest.TestCase):
         self.assertTrue(weights.is_cuda)
         torch.testing.assert_close(weights, expected)
         self.assertEqual(alias.data_ptr(), weights.data_ptr())
+
+    def test_oom_with_nothing_to_park_falls_back_without_parking(self) -> None:
+        def oom(fn, **_):
+            raise torch.OutOfMemoryError("simulated")
+
+        emptied = torch.empty(16, device="cuda")
+        emptied.untyped_storage().resize_(0)
+        y = torch.zeros(16, device="cuda")
+        with mock.patch.object(cgt, "time_with_cuda_graph_us", side_effect=oom):
+            with cgt.cuda_graph_timing(offload=lambda: [emptied]) as stats:
+                benchmarking.benchmarker.benchmark(lambda: y.add_(1), device="cuda")
+        self.assertEqual(
+            (stats.oom_retries, stats.offloads, stats.fallbacks), (2, 0, 1)
+        )
 
     def test_a_failed_restore_stops_the_compile(self) -> None:
         for error in (torch.OutOfMemoryError("simulated"), RuntimeError("simulated")):
@@ -121,7 +151,7 @@ class CudaGraphTimingTest(unittest.TestCase):
                         raise error
                     real(storage, host)
 
-                def oom(fn):
+                def oom(fn, **_):
                     raise torch.OutOfMemoryError("simulated")
 
                 y = torch.zeros(16, device="cuda")
@@ -269,6 +299,58 @@ class RegretTest(unittest.TestCase):
             for best in (31250, 1_000_000):
                 with self.subTest(tick=tick, best=best):
                     self.assertGreater(self._regret_in_ticks(tick, best, best + 2), 1.0)
+
+
+class TimingStatisticTest(unittest.TestCase):
+    def test_median_of_replay_statistics(self) -> None:
+        replays = [[1.0, 3.0], [10.0, 10.0], [2.0, 4.0]]
+        with mock.patch.object(
+            cgt, "_replay_call_times_us", return_value=replays
+        ) as times:
+            mean = cgt.time_with_cuda_graph_us(int, statistic="mean", replays=3)
+            minimum = cgt.time_with_cuda_graph_us(int, statistic="min", replays=3)
+        self.assertEqual((mean, minimum), (3.0, 2.0))
+        self.assertEqual(times.call_args_list, [mock.call(int, 3)] * 2)
+
+    def test_rejects_unknown_statistic_and_replays(self) -> None:
+        for kwargs in ({"statistic": "max"}, {"replays": 0}):
+            with self.subTest(**kwargs), self.assertRaises(ValueError):
+                cgt.time_with_cuda_graph_us(int, **kwargs)
+
+
+class TimingStatisticRetryTest(unittest.TestCase):
+    def setUp(self) -> None:
+        _require_cuda(self)
+
+    def test_mean_statistic_survives_oom_retries_and_offload(self) -> None:
+        def fn():
+            return None
+
+        weight = torch.empty(16, device="cuda")
+        with (
+            mock.patch.object(
+                cgt,
+                "time_with_cuda_graph_us",
+                side_effect=[
+                    torch.OutOfMemoryError("first"),
+                    torch.OutOfMemoryError("second"),
+                    7.0,
+                ],
+            ) as timing,
+            mock.patch.object(cgt, "_cleanup_after_oom"),
+            mock.patch.object(
+                cgt, "_parked_on_cpu", return_value=contextlib.nullcontext(1024)
+            ),
+            cgt.cuda_graph_timing(offload=lambda: [weight]) as stats,
+        ):
+            actual = cgt.time_with_cuda_graph_us_counted(
+                fn, statistic="mean", replays=3
+            )
+        self.assertEqual(actual, 7.0)
+        self.assertEqual((stats.oom_retries, stats.offloads, stats.captured), (2, 1, 1))
+        self.assertEqual(
+            timing.call_args_list, [mock.call(fn, statistic="mean", replays=3)] * 3
+        )
 
 
 class SaturatedCpuExportTest(unittest.TestCase):

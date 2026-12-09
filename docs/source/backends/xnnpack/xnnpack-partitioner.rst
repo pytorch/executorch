@@ -15,6 +15,8 @@ Operator Support
 
 This section lists the operators supported by the XNNPACK backend. Operators are the building blocks of the ML model. See `IRs <https://docs.pytorch.org/docs/stable/torch.compiler_ir.html>`_ for more information on the PyTorch operator set.
 
+Pass ``XnnpackPartitioner(enable_bf16=True)`` to delegate operators that list BF16 tensor support. XNNPACK may compute in FP32 internally depending on the operator and CPU.
+
 All operators support dynamic input shapes unless otherwise noted.
 
 .. csv-table:: Operator Support

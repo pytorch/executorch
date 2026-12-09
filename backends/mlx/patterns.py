@@ -63,7 +63,7 @@ def _unpack_int4_to_intx_fields(
 
     Input is the torchao ``Int4Tensor`` layout: ``qdata_packed`` ``(N, K//2)`` uint8
     (two nibbles/byte, even index -> low nibble, unsigned [0, 15]) and ``scale`` /
-    ``zero_point`` ``(K // gs, N)`` (zero_point unsigned [0, 15]).
+    ``zero_point`` ``(K // gs, N)`` (zero_point in unsigned-code coordinates, possibly outside [0, 15]).
 
     Returns ``(qdata, scale, zero_point)`` where ``qdata`` is ``(N, K)`` int8 in
     [-8, 7], and ``scale`` / ``zero_point`` are ``(N, K // gs)`` (zero_point
