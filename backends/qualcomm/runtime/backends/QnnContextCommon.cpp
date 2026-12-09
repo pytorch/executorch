@@ -37,11 +37,9 @@ void QnnContext::WriteHeapProfile() {
   }
 }
 
-QnnContext::~QnnContext() {
-  const QnnInterface& qnn_interface = implementation_->GetQnnInterface();
-  Qnn_ErrorHandle_t error = QNN_SUCCESS;
-
+Error QnnContext::Reset() {
   if (handle_ != nullptr) {
+    const QnnInterface& qnn_interface = implementation_->GetQnnInterface();
     QNN_EXECUTORCH_LOG_INFO("Destroy Qnn context");
 
     bool do_heap_profile = false;
@@ -52,7 +50,7 @@ QnnContext::~QnnContext() {
         do_heap_profile = (htp_context_count_ == 0);
       }
     }
-    error = qnn_interface.qnn_context_free(
+    Qnn_ErrorHandle_t error = qnn_interface.qnn_context_free(
         handle_, do_heap_profile ? qnn_profiler_->GetHandle() : nullptr);
     if (error != QNN_SUCCESS) {
       QNN_EXECUTORCH_LOG_ERROR(
@@ -61,11 +59,13 @@ QnnContext::~QnnContext() {
           "ID %u, error %d",
           qnn_interface.GetBackendId(),
           QNN_GET_ERROR_CODE(error));
+      return Error::Internal;
     } else if (do_heap_profile) {
       WriteHeapProfile();
     }
     handle_ = nullptr;
   }
+  return Error::Ok;
 }
 
 Error QnnContext::Configure() {
@@ -81,7 +81,7 @@ Error QnnContext::Configure() {
 
   if (cache_->GetCacheState() == QnnBackendCache::DESERIALIZE) {
     const QnnExecuTorchContextBinary& qnn_context_blob =
-        cache_->GetQnnContextBlob();
+        PrepareContextBinary(cache_->GetQnnContextBlob());
     /*
     Total DSP heap usage can be measured in two conditions, first context
     creation and last context free. By the QNN documentation, we need to insert
@@ -207,6 +207,13 @@ Error QnnContext::GetContextBinary(
   }
   return Error::Ok;
 }
+
+QnnContext::~QnnContext() {
+  if (Reset() != Error::Ok) {
+    QNN_EXECUTORCH_LOG_ERROR("Failed to reset during QnnContext destruction");
+  }
+}
+
 } // namespace qnn
 } // namespace backends
 } // namespace executorch

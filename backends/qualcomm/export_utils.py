@@ -326,10 +326,10 @@ def _run_subprocess(
         result = subprocess.run(
             cmds, stdout=subprocess.DEVNULL if error_only else sys.__stdout__
         )
-    if result.returncode != 0:
-        raise RuntimeError(f"device command failed: {cmds}")
     if output_callback:
         output_callback(result.stdout)
+    if result.returncode != 0:
+        raise RuntimeError(f"device command failed: {cmds}")
 
 
 class ADB(DeviceBridge):

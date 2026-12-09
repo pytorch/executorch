@@ -9,6 +9,7 @@
 
 #include <executorch/backends/qualcomm/aot/wrappers/QuantizeParamsWrapper.h>
 #include <executorch/backends/qualcomm/runtime/Logging.h>
+#include <executorch/backends/qualcomm/runtime/backends/QnnAlignment.h>
 #include <executorch/runtime/core/error.h>
 
 #include <memory>
@@ -18,9 +19,6 @@
 
 #define QNN_TENSOR_VER_PTR(x) (&((x).v2))
 #define QNN_OP_VER_PTR(x) (&((x).v1))
-
-// This is for direct mode, especially LPAI
-#define QNN_TENSOR_ALIGNMENT 64
 
 namespace executorch {
 namespace backends {

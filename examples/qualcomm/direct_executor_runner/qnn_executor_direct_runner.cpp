@@ -55,12 +55,30 @@ DEFINE_int32(
     3, // CDSP=3
     "The domain fastrpc communicates with.");
 
+DEFINE_int32(
+    lpai_mem_type,
+    0,
+    "Select LPAI memory type for the model binary and I/O tensors between 1-3. "
+    "1: kDdr; 3: kTcm (TCM is only supported in ADSP Direct Mode). "
+    "2: kLlc is not supported in direct mode. "
+    "This is a runtime option and will override the memory type set during AOT. "
+    "Refer to QnnExecuTorchLpaiMemType under qc_compiler_spec.fbs for more info. "
+    "Leave unset to keep the AOT-compiled value.");
+
 int main(int argc, char** argv) {
   gflags::ParseCommandLineFlags(&argc, &argv, true);
 
   // For domain_id 0 (ADSP), use signed_pd.
   // For other domain (CDSP for now), use unsigned_pd.
   bool is_unsignedpd_requested = (FLAGS_domain_id != 0);
+  bool lpai_mem_type_set_on_non_adsp =
+      (FLAGS_domain_id != 0) && (FLAGS_lpai_mem_type != 0);
+  ET_CHECK_MSG(
+      !lpai_mem_type_set_on_non_adsp,
+      "lpai_mem_type override (%d) is only supported on ADSP (domain_id 0), "
+      "but domain_id is %d",
+      FLAGS_lpai_mem_type,
+      FLAGS_domain_id);
   std::string domain_uri(qnn_executorch_URI);
 
   domain* my_domain = NULL;
@@ -93,7 +111,13 @@ int main(int argc, char** argv) {
 
   // load model
   const char* model_path = FLAGS_model_path.c_str();
-  remote_status = qnn_executorch_load(handle, model_path, FLAGS_method_index);
+  if (FLAGS_lpai_mem_type != 0) {
+    ET_LOG(Info, "Setting runtime LPAI memory type: %d", FLAGS_lpai_mem_type);
+    remote_status = qnn_executorch_load_with_lpai_mem_type(
+        handle, model_path, FLAGS_method_index, FLAGS_lpai_mem_type);
+  } else {
+    remote_status = qnn_executorch_load(handle, model_path, FLAGS_method_index);
+  }
   ET_CHECK_MSG(
       remote_status == AEE_SUCCESS,
       "qnn_executorch_load failed: 0x%x",

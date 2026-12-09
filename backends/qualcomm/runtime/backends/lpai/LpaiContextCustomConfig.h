@@ -10,6 +10,7 @@
 
 #include <executorch/backends/qualcomm/qc_compiler_spec_generated.h>
 #include <executorch/backends/qualcomm/runtime/backends/QnnContextCommon.h>
+#include <executorch/backends/qualcomm/runtime/backends/lpai/LpaiMemManager.h>
 
 #include <memory>
 #include <vector>
@@ -26,7 +27,8 @@ class LpaiContextCustomConfig {
  public:
   explicit LpaiContextCustomConfig() {}
 
-  std::vector<QnnContext_CustomConfig_t> CreateContextCustomConfig();
+  std::vector<QnnContext_CustomConfig_t> CreateContextCustomConfig(
+      QnnLpaiMem_MemType_t mem_type);
 
  private:
   QnnLpaiContext_CustomConfig_t* AllocContextCustomConfig() {
@@ -37,6 +39,7 @@ class LpaiContextCustomConfig {
   }
   std::vector<std::unique_ptr<QnnLpaiContext_CustomConfig_t>>
       lpai_context_config_;
+  std::unique_ptr<QnnLpaiMem_MemType_t> lpai_context_mem_type_;
 };
 
 } // namespace qnn

@@ -178,7 +178,9 @@ std::unique_ptr<BackendConfigParameters> QnnBackendFactory::Create(
           qnn_backend_ptr,
           backend_params->qnn_context_ptr_.get(),
           get_option(options->profile_level(), QNN_RUNTIME_PROFILE_LEVEL),
-          lpai_options);
+          lpai_options,
+          static_cast<LpaiContext*>(backend_params->qnn_context_ptr_.get())
+              ->GetLpaiMemManager());
     } break;
     case QnnExecuTorchBackendType::kDspBackend:
     case QnnExecuTorchBackendType::kUndefinedBackend:

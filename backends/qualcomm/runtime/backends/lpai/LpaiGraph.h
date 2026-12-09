@@ -11,6 +11,7 @@
 #include <executorch/backends/qualcomm/qc_compiler_spec_generated.h>
 #include <executorch/backends/qualcomm/runtime/backends/QnnGraphCommon.h>
 #include <executorch/backends/qualcomm/runtime/backends/QnnSdkCompatibility.h>
+#include <executorch/backends/qualcomm/runtime/backends/lpai/LpaiMemManager.h>
 
 #include <memory>
 #include <vector>
@@ -28,9 +29,11 @@ class LpaiGraph : public QnnGraph {
       QnnBackend* backend,
       QnnContext* context,
       const QnnExecuTorchProfileLevel& profile_level,
-      const QnnExecuTorchLpaiBackendOptions* lpai_options)
+      const QnnExecuTorchLpaiBackendOptions* lpai_options,
+      std::shared_ptr<LpaiMemManager> lpai_mem_manager)
       : QnnGraph(implementation, backend, context, profile_level),
-        lpai_options_(lpai_options){};
+        lpai_options_(lpai_options),
+        lpai_mem_manager_(lpai_mem_manager){};
 
  protected:
   executorch::runtime::Error MakeConfig(
@@ -52,7 +55,11 @@ class LpaiGraph : public QnnGraph {
   std::vector<std::unique_ptr<QnnLpaiGraph_CoreAffinity_t>> lpai_core_affinity_;
   std::vector<std::unique_ptr<QnnLpaiGraph_CustomConfigPrepare_t>>
       lpai_prepare_;
-  std::vector<uint8_t> scratch_buf_, persistent_buf_;
+  // Shared with the owning LpaiContext, which also allocates and
+  // frees LPAI TCM memory (e.g. context binary). Buffers are tracked
+  // in the same allocation table, as scratch and persistent buffers
+  // are also freed after `QnnContext_free`.
+  std::shared_ptr<LpaiMemManager> lpai_mem_manager_;
 
   QnnLpaiGraph_Mem_t* AllocMem() {
     lpai_mem_.emplace_back(std::make_unique<QnnLpaiGraph_Mem_t>());

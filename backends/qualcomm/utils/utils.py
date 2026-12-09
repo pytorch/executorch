@@ -1195,7 +1195,7 @@ def generate_lpai_compiler_spec(
             Specifies the target environment for the LPAI execution
             kArm - Targeting ARM architecture
             kX86 - Targeting x86 architecture
-            kAdsp - (WIP) Direcltly execute on the DSP instead of FastRPC communication
+            kAdsp - Directly execute on the DSP instead of FastRPC communication
 
         Example for 2 cores:
         +--------+--------+---------------+-------------------------------------------------------------------------+
