@@ -260,6 +260,22 @@ server remains single-image.
   separately. Set all three according to available memory and desired concurrency.
 - `--max-inflight-requests` accepts positive signed-32-bit integers without a
   build-time concurrency ceiling. The worker advertises its capacity to the client.
+- The batching HTTP launcher accepts up to `--max-inflight-requests` plus
+  `--max-queued-requests` outstanding chat requests, including incomplete uploads.
+  The queue bound defaults to the in-flight limit. With defaults, four complete
+  requests can run and four more can wait. Further arrivals receive HTTP 429
+  (`capacity_exhausted`, `Retry-After: 1`) before the server reads their bodies.
+  Set `--max-queued-requests 0` for no extra waiting capacity.
+- Uploads do not reserve execution slots. Each chat body must fit
+  `--max-request-bytes` (413 otherwise) and finish uploading within
+  `--upload-timeout` seconds (default 60; 408 otherwise). Completed uploads
+  compete FIFO for execution. The upload deadline does not limit queue wait,
+  generation, or streaming. A slot stays occupied through response cleanup.
+- The queue is per server process, has no wait timeout, and applies only to
+  `POST /v1/chat/completions`. It does not add native slots. Session operations
+  bypass the queue but share native capacity; those operations, unsettled
+  cancellations, or exhausted named sessions can still cause a chat request to
+  receive 429 after admission.
 - `--max-context` must be greater than 1, fit a signed 32-bit integer, and be
   supported by the exported model.
 - `--max-vision-patches` defaults to 4096, versus the export CLI default of 16384.

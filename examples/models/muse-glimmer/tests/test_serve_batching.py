@@ -44,6 +44,20 @@ def arguments(tmp_path):
     ]
 
 
+@pytest.mark.parametrize(
+    "options,expected",
+    [
+        ([], 4),
+        (["--max-inflight-requests", "6"], 6),
+        (["--max-queued-requests", "0"], 0),
+    ],
+)
+def test_http_queue_bound_is_not_a_worker_flag(arguments, options, expected):
+    args = serve_batching._parse_args(arguments + options)
+    assert args.max_queued_requests == expected
+    assert not any("queued" in flag for flag in serve_batching._worker_command(args))
+
+
 @pytest.mark.parametrize("captures", [0, 1, 8])
 def test_prefix_capture_override_reaches_worker(arguments, captures):
     args = serve_batching._parse_args(
@@ -143,6 +157,11 @@ def test_draft_count_forwarded(arguments, n_draft):
         ("--dflash-n-draft", "-1"),
         ("--dflash-n-draft", str((1 << 31) - 1)),
         ("--dflash-n-draft", "2"),
+        ("--max-queued-requests", "-1"),
+        ("--upload-timeout", "0"),
+        ("--upload-timeout", "nan"),
+        ("--upload-timeout", "inf"),
+        ("--max-queued-requests", str(1 << 31)),
         ("--max-vision-patches", "3"),
         ("--max-vision-patches", str(1 << 31)),
         ("--prefix-checkpoint-interval", "8"),
@@ -346,17 +365,20 @@ def test_chat_factory_closes_worker(
     )
     monkeypatch.setattr(serve_batching, "SessionRuntime", Runtime)
     monkeypatch.setattr(serve_batching, "spawn_multiplexed_worker", spawn)
-    monkeypatch.setattr(
-        serve_batching,
-        "build_app",
-        lambda _, model_id, *, serving_factory, **kwargs: serving_factory,
-    )
     args = serve_batching._parse_args(arguments)
-    factory = serve_batching.build_app_from_args(args)
+    app = serve_batching.build_app_from_args(args)
+    gate = next(m for m in app.user_middleware if m.cls is serve_batching.ChatAdmission)
+    assert gate.kwargs == {
+        "active": args.max_inflight_requests,
+        "queued": args.max_queued_requests,
+        "max_bytes": args.max_request_bytes,
+        "upload_timeout": args.upload_timeout,
+    }
     assert "command" not in captured
 
     async def scenario():
-        async with factory() as chat:
+        async with app.router.lifespan_context(app):
+            chat = app.state.serving
             assert isinstance(chat, serve.MuseGlimmerServingChat)
             assert chat.api_dialect == ("openrouter" if bounded else "openai")
             assert chat._streaming_preflight_timeout == (0.25 if bounded else None)

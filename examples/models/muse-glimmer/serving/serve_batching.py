@@ -17,6 +17,7 @@ launcher and runners remain separate.
 import argparse
 import asyncio
 import logging
+import math
 import os
 import shutil
 from contextlib import asynccontextmanager
@@ -33,6 +34,7 @@ from executorch.examples.llm_server.python.serve import (
 from executorch.examples.llm_server.python.server import build_app
 from executorch.examples.llm_server.python.session_runtime import SessionRuntime
 from executorch.examples.models.muse_glimmer.serving import serve as legacy
+from executorch.examples.models.muse_glimmer.serving.chat_admission import ChatAdmission
 from executorch.examples.models.muse_glimmer.serving.chat_template import (
     MuseGlimmerChatTemplate as ChatTemplate,
 )
@@ -93,6 +95,12 @@ def _parse_args(argv=None):
     parser.add_argument("--max-decode-sequences", type=int, default=4)
     parser.add_argument("--max-inflight-requests", type=int, default=4)
     parser.add_argument(
+        "--max-queued-requests",
+        type=int,
+        help="Waiting HTTP chat requests; defaults to --max-inflight-requests. "
+        "Use 0 to reject excess requests immediately.",
+    )
+    parser.add_argument(
         "--prefix-cache-entries",
         type=int,
         default=0,
@@ -117,6 +125,13 @@ def _parse_args(argv=None):
         type=int,
         default=0,
         help="Periodic checkpoint interval in tokens; 0 disables periodic capture.",
+    )
+    parser.add_argument(
+        "--upload-timeout",
+        type=float,
+        default=60.0,
+        help="Seconds to receive a complete HTTP chat body (default: 60). "
+        "Does not limit queue wait or generation.",
     )
     parser.add_argument("--max-image-bytes", type=int, default=_MAX_IMAGE_BYTES)
     parser.add_argument(
@@ -152,6 +167,12 @@ def _parse_args(argv=None):
         prefix_capture_slots=args.prefix_capture_slots,
         prefix_checkpoint_prompt_end=args.prefix_checkpoint_prompt_end,
     )
+    if not math.isfinite(args.upload_timeout) or args.upload_timeout <= 0:
+        parser.error("--upload-timeout must be finite and positive")
+    if args.max_queued_requests is None:
+        args.max_queued_requests = args.max_inflight_requests
+    elif not 0 <= args.max_queued_requests <= _INT32_MAX:
+        parser.error(f"--max-queued-requests must be between 0 and {_INT32_MAX}")
     if not 0 <= args.dflash_n_draft < _INT32_MAX:
         parser.error("--dflash-n-draft must be nonnegative and below INT32_MAX")
     if args.dflash_n_draft and not args.dflash:
@@ -312,7 +333,7 @@ def build_app_from_args(args):
                     await runtime.aclose_worker()
 
     host = f"[{args.host}]" if ":" in args.host else args.host
-    return build_app(
+    app = build_app(
         None,
         args.model_id,
         serving_factory=serving_factory,
@@ -322,6 +343,14 @@ def build_app_from_args(args):
         hud=True,
         listen_address=f"http://{host}:{args.port}",
     )
+    app.add_middleware(
+        ChatAdmission,
+        active=args.max_inflight_requests,
+        queued=args.max_queued_requests,
+        max_bytes=args.max_request_bytes,
+        upload_timeout=args.upload_timeout,
+    )
+    return app
 
 
 def main(argv=None):

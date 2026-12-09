@@ -47,6 +47,7 @@ jobs:
           --junitxml="${RUNNER_TEST_RESULTS_DIR}/llm-server.xml" \
           examples/llm_server/python/tests \
           examples/models/muse-glimmer/tests/test_serve.py \
+          examples/models/muse-glimmer/tests/test_chat_admission.py \
           examples/models/muse-glimmer/tests/test_serve_batching.py \
           examples/models/muse-glimmer/tests/test_serve_image_history.py \
           examples/models/muse-glimmer/tests/test_stream_parser.py \
