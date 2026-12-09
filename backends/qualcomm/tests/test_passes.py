@@ -84,6 +84,7 @@ from executorch.backends.qualcomm.tests.models import (
 from executorch.backends.qualcomm.tests.tester import ToEdgeTransformAndLower
 from executorch.backends.qualcomm.utils.constants import (
     QCOM_AXIS_ORDER,
+    QCOM_DATA,
     QCOM_DTYPE,
     QCOM_ENCODING,
     QCOM_FALLBACK_NODE,
@@ -722,6 +723,170 @@ class TestPasses(unittest.TestCase):
             op_name, check_ir_validity=True
         )
         self.assertEqual(1, len(context_loader_nodes))
+
+    def test_rms_norm_builder_reads_keyword_weight_and_eps(self):
+        from executorch.backends.qualcomm.builders.node_visitor_manager import (
+            _node_visitor_dict,
+        )
+        from executorch.backends.qualcomm.builders.qnn_constants import OpRmsNorm
+
+        for logical_dtype, storage_dtype, eps, expected_eps in (
+            (torch.float32, torch.float32, 0.125, 0.125),
+            (torch.float32, torch.float32, None, torch.finfo(torch.float32).eps),
+            (torch.float16, torch.float16, None, torch.finfo(torch.float16).eps),
+            (torch.float32, torch.uint8, 0.125, 0.125),
+            (torch.float32, torch.uint8, None, torch.finfo(torch.float32).eps),
+        ):
+            with self.subTest(
+                logical_dtype=logical_dtype, storage_dtype=storage_dtype, eps=eps
+            ):
+                graph = torch.fx.Graph()
+                input_node = graph.placeholder("input")
+                input_node.meta["val"] = torch.empty(1, 4, 16, dtype=logical_dtype)
+                rms_input_node = input_node
+                if storage_dtype != logical_dtype:
+                    quantize_node = graph.call_function(
+                        exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
+                        (input_node, 1.0, 0, 0, 255, storage_dtype),
+                    )
+                    quantize_node.meta["val"] = torch.empty(
+                        1, 4, 16, dtype=storage_dtype
+                    )
+                    rms_input_node = graph.call_function(
+                        exir_ops.edge.quantized_decomposed.dequantize_per_tensor.default,
+                        (quantize_node, 1.0, 0, 0, 255, storage_dtype),
+                    )
+                    rms_input_node.meta["val"] = torch.empty(
+                        1, 4, 16, dtype=logical_dtype
+                    )
+                weight_node = graph.placeholder("weight")
+                node = graph.call_function(
+                    exir_ops.edge.aten.rms_norm.default,
+                    (rms_input_node, [16]),
+                    {"weight": weight_node, "eps": eps},
+                )
+                node.meta["val"] = torch.empty(1, 4, 16, dtype=logical_dtype)
+                edge_program = MagicMock()
+                visitor = _node_visitor_dict["aten.rms_norm.default"](
+                    {}, edge_program, False
+                )
+                visitor.get_tensor = MagicMock(
+                    side_effect=lambda input_node, *_: input_node.meta["val"]
+                )
+                visitor.define_tensor = MagicMock(return_value=MagicMock())
+
+                with (
+                    patch(
+                        "executorch.backends.qualcomm.builders.op_rms_norm."
+                        "get_parameter",
+                        return_value=torch.arange(1, 17, dtype=torch.float32),
+                    ) as get_parameter,
+                    patch(
+                        "executorch.backends.qualcomm.builders.op_rms_norm."
+                        "PyQnnManager.PyQnnOpWrapper",
+                    ) as op_wrapper,
+                ):
+                    visitor.define_node(node, {})
+
+                get_parameter.assert_called_once_with(weight_node, edge_program)
+                epsilon_call = next(
+                    call
+                    for call in op_wrapper.return_value.AddScalarParam.call_args_list
+                    if call.args[0] == OpRmsNorm.param_epsilon
+                )
+                self.assertEqual(expected_eps, epsilon_call.args[2][QCOM_DATA])
+
+    def test_rms_norm_recomposition_rejects_scaled_eps(self):
+        from executorch.backends.qualcomm._passes.recompose_rms_norm import (
+            RecomposeRmsNorm,
+        )
+
+        graph = torch.fx.Graph()
+        input_node = graph.placeholder("input")
+        square = graph.call_function(torch.ops.aten.pow.Tensor_Scalar, (input_node, 2))
+        mean = graph.call_function(torch.ops.aten.mean.dim, (square, [-1], True))
+        add = graph.call_function(
+            torch.ops.aten.add.Tensor,
+            (mean, 1e-6),
+            {"alpha": 2},
+        )
+        inverse_sqrt = graph.call_function(
+            torch.ops.aten.pow.Tensor_Scalar, (add, -0.5)
+        )
+        outer_mul = graph.call_function(
+            torch.ops.aten.mul.Tensor, (input_node, inverse_sqrt)
+        )
+        last_mul = graph.call_function(
+            torch.ops.aten.mul.Tensor, (outer_mul, input_node)
+        )
+        for node in (input_node, square, outer_mul, last_mul):
+            node.meta["val"] = torch.empty(2, 8)
+        for node in (mean, add, inverse_sqrt):
+            node.meta["val"] = torch.empty(2, 1)
+
+        pattern = (last_mul, None, outer_mul, inverse_sqrt, add, mean, square)
+        recompose = RecomposeRmsNorm()
+        add.kwargs = {"alpha": 1}
+        self.assertTrue(recompose._is_valid_rms_norm(pattern))
+        add.kwargs = {"alpha": 2}
+
+        self.assertFalse(recompose._is_valid_rms_norm(pattern))
+
+    def test_rms_norm_recomposition_preserves_scalar_broadcast_shape(self):
+        class Norm(torch.nn.Module):
+            def __init__(self, scalar_shape, tensor_exponent):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.ones(8))
+                self.scalar = 2.0 if tensor_exponent else 1e-6
+                for _ in scalar_shape:
+                    self.scalar = [self.scalar]
+                self.tensor_exponent = tensor_exponent
+
+            def forward(self, x):
+                scalar = torch.tensor(self.scalar)
+                square = x.pow(scalar if self.tensor_exponent else 2)
+                eps = 1e-6 if self.tensor_exponent else scalar
+                return (
+                    x * torch.rsqrt(square.mean(-1, keepdim=True) + eps) * self.weight
+                )
+
+        for input_shape, scalar_shape, expected_count in (
+            ((8,), (), 1),
+            ((8,), (1,), 1),
+            ((8,), (1, 1), 0),
+            ((1, 8), (1, 1), 1),
+        ):
+            for tensor_exponent in (False, True):
+                with self.subTest(
+                    input_shape=input_shape,
+                    scalar_shape=scalar_shape,
+                    tensor_exponent=tensor_exponent,
+                ):
+                    model = Norm(scalar_shape, tensor_exponent)
+                    inputs = (torch.rand(input_shape) + 0.5,)
+                    program = torch.export.export(model, inputs)
+                    RecomposeRmsNorm(
+                        quantization_capture=True, edge_program=program
+                    ).call(program.graph_module)
+                    rms_nodes = [
+                        node
+                        for node in program.graph.nodes
+                        if node.target == torch.ops.aten.rms_norm.default
+                    ]
+                    self.assertEqual(len(rms_nodes), expected_count)
+                    torch.testing.assert_close(
+                        program.module()(*inputs), model(*inputs)
+                    )
+
+    def test_rms_norm_recomposition_unwraps_literal_scalar(self):
+        from executorch.backends.qualcomm._passes.recompose_rms_norm import _get_scalar
+
+        graph = torch.fx.Graph()
+        scalar = graph.call_function(
+            torch.ops.aten.lift_fresh_copy.default, (torch.tensor(-0.5),)
+        )
+
+        self.assertEqual(_get_scalar(scalar), -0.5)
 
     def test_skip_decomp_table_preserves_conv_backward(self):
         self.assertIn(
@@ -1418,11 +1583,12 @@ class TestPasses(unittest.TestCase):
             (
                 (Norm(), torch.randn(1, 2, 3, 4, 32, dtype=bf16), None, []),
                 (ScaledNorm(weight), torch.randn(1, 2, 3, 4, 32), None, []),
-                (BufferEpsNorm(), torch.randn(4, 32, dtype=bf16), None, []),
-                (BufferEpsNorm(torch.float32), torch.randn(4, 32), None, []),
+                (BufferEpsNorm(), torch.randn(4, 32, dtype=bf16), None, [False]),
+                (BufferEpsNorm(torch.float32), torch.randn(4, 32), None, [True]),
                 (ScaledNorm(weight), torch.randn(4, 32), dynamic, []),
                 (ScaledNorm(scale, gate=True), torch.randn(4, 32), dynamic, []),
                 (ScaledNorm(scale), torch.randn(4, 32), None, [False]),
+                (ScaledNorm(torch.randn(1)), torch.randn(()), None, []),
                 (ScaledNorm(weight, dim=0), torch.randn(32, 32), None, []),
                 (ScaledNorm(weight, dim=None), torch.randn(32, 32), None, []),
                 (ScaledNorm(weight, keepdim=False), torch.randn(32, 32), None, []),
