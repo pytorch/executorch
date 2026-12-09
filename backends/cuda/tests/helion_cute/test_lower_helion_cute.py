@@ -7,14 +7,16 @@
 """Runs the Helion lowering tests for kernels on Helion's CuTe backend."""
 
 import importlib.util
+import subprocess
 import threading
 import unittest
+from unittest import mock
 
 import executorch.backends.cuda.tests.test_lower_helion as helion_tests
 import torch
 from executorch.backends.cuda.cuda_backend import CudaBackend
 from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
-from executorch.backends.cuda.passes import helion_cute
+from executorch.backends.cuda.passes import helion_cute, lower_helion
 from executorch.backends.cuda.passes.lower_helion import LowerHelionPass
 from executorch.exir import to_edge_transform_and_lower
 
@@ -23,6 +25,9 @@ if (
     or importlib.util.find_spec("cutlass") is None
 ):
     raise unittest.SkipTest("Helion's CuTe backend is not installed")
+
+import cutlass
+import cutlass.cute as cute
 
 # Outside any guard on purpose: a moved private module must fail, not skip.
 from helion._compiler.cute.cutedsl_compat import check_cute_backend_requirements
@@ -37,6 +42,17 @@ def _cute_unavailable_reason() -> str | None:
     # install: fail loudly instead of skipping the whole suite.
     check_cute_backend_requirements()
     return None
+
+
+@cute.kernel
+def _add_with_96_kib_smem(x: cute.Tensor, y: cute.Tensor, out: cute.Tensor):
+    thread = cute.arch.thread_idx()[0]
+    scratch = cutlass.utils.SmemAllocator().allocate_tensor(
+        cutlass.Float32, cute.make_layout((24 * 1024,))
+    )
+    scratch[24 * 1024 - 32 + thread] = x[thread] + y[thread]
+    cute.arch.sync_threads()
+    out[thread] = scratch[24 * 1024 - 1 - thread]
 
 
 _UNAVAILABLE_REASON = _cute_unavailable_reason()
@@ -74,10 +90,70 @@ class LowerHelionCuteTest(helion_tests.LowerHelionTest):
 
         self._export_and_run(Model(), x, x[0] + 2 * x[1])
 
+    def test_aligned_intermediate_view_export_and_cpp_runtime(self) -> None:
+        kernel = self._kernel(
+            helion_tests._add,
+            helion_tests.helion.Config(block_sizes=[256]),
+            static_shapes=True,
+        )
+        x = torch.randn(261, device="cuda")
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                view = x.sin()[4:]
+                return kernel(view, view)
+
+        with mock.patch.object(
+            helion_cute, "export_cute_launch", wraps=helion_cute.export_cute_launch
+        ) as export_launch:
+            self._export_and_run(Model(), x, x.sin()[4:] * 2)
+        self.assertEqual(export_launch.call_args.args[-1], frozenset({0, 1}))
+
+    def test_large_dynamic_shared_memory_export_and_cpp_runtime(self) -> None:
+        kernel = self._kernel(
+            helion_tests._add,
+            helion_tests.helion.Config(block_sizes=[32]),
+            static_shapes=True,
+        )
+        x = torch.arange(32, device="cuda", dtype=torch.float32)
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return kernel(x, x)
+
+        def entrypoint(x, y, _launcher):
+            out = torch.empty_like(x)
+            _launcher(_add_with_96_kib_smem, (1,), x, y, out, block=(32,))
+            return out
+
+        original_check = helion_cute._check_runtime_symbols
+
+        def check_symbols(workdir, prefix):
+            original_check(workdir, prefix)
+            symbols = subprocess.run(
+                ["nm", "--undefined-only", str(workdir / f"{prefix}.o")],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.split()
+            self.assertIn("_cudaKernelSetAttributeForDevice", symbols)
+
+        with (
+            mock.patch.object(
+                lower_helion,
+                "_render_entrypoint",
+                return_value=(entrypoint, "test_add_with_96_kib_smem"),
+            ),
+            mock.patch.object(
+                helion_cute, "_check_runtime_symbols", side_effect=check_symbols
+            ) as check,
+        ):
+            self._export_and_run(Model(), x, (x + x).flip((0,)))
+        check.assert_called_once()
+
     def test_chained_calls_share_one_launch(self) -> None:
-        # The first call sees a user input (fully aligned), the second an
-        # activation (element alignment): both must share the launch
-        # exported at the weakest alignment, not split into two launches.
+        # Before lowering, the first call's result has no proven storage.
+        # Both calls must use the weaker alignment and share one launch.
         kernel = self._kernel(
             helion_tests._add,
             helion_tests.helion.Config(block_sizes=[256]),
@@ -95,7 +171,14 @@ class LowerHelionCuteTest(helion_tests.LowerHelionTest):
                 return kernel(kernel(x, self.w), self.w)
 
         program = torch.export.export(Model(), (x,), strict=True)
-        LowerHelionPass()(program)
+        with mock.patch.object(
+            helion_cute, "export_cute_launch", wraps=helion_cute.export_cute_launch
+        ) as export_launch:
+            LowerHelionPass()(program)
+        self.assertEqual(
+            [call.args[-1] for call in export_launch.call_args_list],
+            [frozenset({1}), frozenset({1})],
+        )
         self.assertEqual(len(helion_cute._STATE.program_launches()), 1)
         self._export_and_run(Model(), x, x + w * 2)
 

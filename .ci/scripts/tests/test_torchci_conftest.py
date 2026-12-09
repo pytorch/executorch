@@ -76,6 +76,9 @@ def configure(env, config=None, **stubs):
     with contextlib.ExitStack() as stack:
         stack.enter_context(mock.patch.dict(sys.modules, stub_modules(**stubs)))
         stack.enter_context(mock.patch.dict(os.environ, env, clear=True))
+        stack.enter_context(mock.patch.object(sys, "path", [str(ROOT), *sys.path]))
+        sys.modules.pop("tools", None)
+        sys.modules.pop("tools.pytest_torchci", None)
         spec.loader.exec_module(module)
         module.pytest_configure(config)
     return module, config

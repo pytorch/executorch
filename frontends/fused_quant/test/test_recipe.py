@@ -440,7 +440,7 @@ class CoreAtenQuantizersTest(unittest.TestCase):
     def test_every_quantized_op_is_core_aten(self) -> None:
         """Core ATen ops survive decomposition, so the capture never has to
         preserve them."""
-        ops = _quantizer().preserved_ops()
+        ops = [op for q in _quantizer().child_quantizers for op in q.preserved_ops()]
 
         self.assertTrue(ops)
         for op in ops:
