@@ -130,7 +130,9 @@ class _ResourceFiles:
         # Map each name to its contents.
         self._files: Dict[str, bytes] = {}
         for name in resource_names:
-            self._files[name] = importlib.resources.read_binary(__package__, name)
+            self._files[name] = (
+                importlib.resources.files(__package__).joinpath(name).read_bytes()
+            )
 
     def patch_files(self, patch_fn: Callable[[bytes], bytes]) -> None:
         """Uses the provided patching function to update the contents of all
