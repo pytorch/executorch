@@ -444,7 +444,7 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
 
         class Index(nn.Module):
             def forward(self, x, rows, cols):
-                return x[rows, cols]
+                return x[rows, cols].sum(0)
 
         def run(model, *inputs):
             program = _lower(model, inputs)
@@ -458,6 +458,8 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
         self.assertTrue(torch.equal(out, torch.zeros(4)))
         out = run(Gather(), torch.zeros(3, 0), torch.zeros(3, 0, dtype=torch.long))
         self.assertTrue(torch.equal(out, torch.zeros(3)))
+        out = run(Index(), empty, no_index, no_index.clone())
+        self.assertTrue(torch.equal(out, torch.tensor(0.0)))
         # Eager raises on a non-empty write, but there is nowhere to write,
         # so the delegate returns the input.
         out = run(IndexPut(), empty, torch.tensor([0]), torch.ones(1, 4))
