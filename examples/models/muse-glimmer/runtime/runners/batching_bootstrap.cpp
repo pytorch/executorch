@@ -71,10 +71,6 @@ DEFINE_int32(
     max_session_tokens,
     0,
     "Context cap; zero uses model metadata (CUDA: the cell pool shared evenly)");
-DEFINE_bool(
-    allow_extended_context,
-    false,
-    "Allow an explicit context cap above the checkpoint context for text-only off-graph MLX");
 DEFINE_int32(max_decode_sequences, 4, "Maximum decodes in a batch");
 DEFINE_int32(max_inflight_requests, 4, "Maximum admitted requests");
 DEFINE_int32(
@@ -209,7 +205,6 @@ create_muse_glimmer_batching_runtime() {
   backend.pos_embed_path = FLAGS_pos_embed_path;
   backend.max_sessions = static_cast<int>(physical);
   backend.max_session_tokens = FLAGS_max_session_tokens;
-  backend.allow_extended_context = FLAGS_allow_extended_context;
   backend.max_vision_patches = FLAGS_max_vision_patches;
   backend.image_limits.max_encoded_bytes = FLAGS_max_image_bytes;
   backend.image_limits.max_image_pixels = FLAGS_max_image_pixels;

@@ -116,22 +116,6 @@ def test_worker_forwards_mg_options(arguments):
     assert flags["--prefix_checkpoint_interval"] == "512"
 
 
-def test_extended_context_is_opt_in_and_reaches_worker(arguments):
-    flag = "--allow_extended_context=true"
-    default = serve_batching._parse_args(arguments)
-    assert flag not in serve_batching._worker_command(default)
-    opted_in = serve_batching._parse_args(arguments + ["--allow-extended-context"])
-    assert flag in serve_batching._worker_command(opted_in)
-
-
-@pytest.mark.parametrize("options", [["--backend", "cuda"], ["--dflash"]])
-def test_extended_context_requires_nonspeculative_mlx(arguments, options, capsys):
-    with pytest.raises(SystemExit) as error:
-        serve_batching._parse_args(arguments + ["--allow-extended-context"] + options)
-    assert error.value.code == 2
-    assert "--allow-extended-context requires" in capsys.readouterr().err
-
-
 @pytest.mark.parametrize("options,enabled", [([], "false"), (["--dflash"], "true")])
 def test_dflash_is_opt_in(arguments, options, enabled):
     args = serve_batching._parse_args(arguments + options)

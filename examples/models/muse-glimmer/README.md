@@ -264,13 +264,11 @@ This includes the vision encoder and writes its position-embedding data alongsid
 the model. The resulting export can serve both text-only and image requests;
 a separate text-only export is not required.
 
-The server requires an explicit `--max-context` greater than 1 to set the
-per-session runtime limit. With a text-only MLX off-graph PTE, add
-`--allow-extended-context` to request more than the checkpoint context. This is
-an opt-in to try a larger budget, not a guarantee of model quality. Vision and
-DFlash exports keep their existing limits. MLX off-graph exports ignore
-`--max-seq-len`, and their KV storage grows as needed rather than allocating the
-full context up front.
+The server's `--max-context` sets the per-session runtime limit. For MLX
+off-graph exports it may exceed the checkpoint context without a re-export;
+model quality outside that range is not guaranteed. MLX off-graph exports
+ignore `--max-seq-len`, and their KV storage grows as needed rather than
+allocating the full context up front.
 
 ### Helion attention kernels on Apple M5 Max
 

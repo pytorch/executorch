@@ -83,11 +83,6 @@ def _parse_args(argv=None):
     )
     parser.add_argument("--model-id", default="muse_glimmer")
     parser.add_argument("--max-context", type=int, required=True)
-    parser.add_argument(
-        "--allow-extended-context",
-        action="store_true",
-        help="Allow --max-context above the checkpoint context for text-only off-graph MLX.",
-    )
     parser.add_argument("--max-sessions", type=int, default=4)
     parser.add_argument(
         "--evict-idle-sessions",
@@ -165,8 +160,6 @@ def _parse_args(argv=None):
         parser.error(f"--max-vision-patches must be between 4 and {_INT32_MAX}")
     if args.max_context <= 1:
         parser.error("--max-context must be greater than 1")
-    if args.allow_extended_context and (args.backend != "mlx" or args.dflash):
-        parser.error("--allow-extended-context requires text-only MLX without DFlash")
     for name, maximum in (
         ("max_image_bytes", _MAX_IMAGE_BYTES),
         ("max_request_bytes", _MAX_REQUEST_BYTES),
@@ -242,7 +235,6 @@ def _worker_command(args):
         ("dflash_n_draft", args.dflash_n_draft),
         ("max_sessions", args.max_sessions),
         ("max_session_tokens", args.max_context),
-        ("allow_extended_context", "true" if args.allow_extended_context else None),
         ("max_decode_sequences", args.max_decode_sequences),
         ("max_inflight_requests", args.max_inflight_requests),
         ("prefix_cache_entries", args.prefix_cache_entries),

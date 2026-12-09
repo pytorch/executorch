@@ -47,11 +47,15 @@ b::Input input(b::SessionId sid, int position, Tokens tokens) {
       position};
 }
 
-std::unique_ptr<b::Executor>
-create(const std::string& path, int proposals, bool speculative = true) {
+std::unique_ptr<b::Executor> create(
+    const std::string& path,
+    int proposals,
+    bool speculative = true,
+    int max_session_tokens = 0) {
   llm::MuseGlimmerBackendConfig config;
   config.model_path = path;
   config.max_sessions = 4;
+  config.max_session_tokens = max_session_tokens;
   config.use_dflash = speculative;
   config.dflash_n_draft = speculative ? proposals : 0;
   auto backend = llm::MuseGlimmerMLXExecutor::create(config);
@@ -91,17 +95,11 @@ void check_extended_context(const std::string& root) {
         default_backend->preparation->max_context_length == 64,
         "zero override did not use the checkpoint context");
   }
-  config.max_session_tokens = 65;
-  require(
-      llm::MuseGlimmerMLXExecutor::create(config).error() ==
-          Error::InvalidArgument,
-      "oversized override was accepted without opt-in");
-  config.allow_extended_context = true;
   config.max_session_tokens = (1 << 24) + 1;
   require(
       llm::MuseGlimmerMLXExecutor::create(config).error() ==
           Error::InvalidArgument,
-      "opt-in accepted a budget beyond the FP32 position bound");
+      "executor accepted a budget beyond the FP32 position bound");
 
   const auto predict_at_boundary =
       [](const llm::MuseGlimmerBackendConfig& cfg) {
@@ -138,25 +136,20 @@ void check_extended_context(const std::string& root) {
   config.max_session_tokens = 65;
   const auto extended = predict_at_boundary(config);
   config.model_path = root + "/extended_context/128/model.pte";
-  config.allow_extended_context = false;
   require(
       extended == predict_at_boundary(config),
       "position-64 prediction differs from the 128-context export");
-
-  config.model_path = root + "/reject_-1/model.pte";
-  config.max_session_tokens = 33;
-  config.allow_extended_context = true;
-  for (bool dflash : {false, true}) {
-    config.use_dflash = dflash;
-    require(
-        llm::MuseGlimmerMLXExecutor::create(config).error() ==
-            Error::InvalidArgument,
-        "DFlash artifact accepted the extended-context opt-in");
-  }
 }
 
-void check_cycles(const std::string& path, int proposals, int rejected) {
-  auto executor = create(path, proposals);
+void check_cycles(
+    const std::string& path,
+    int proposals,
+    int rejected,
+    int max_session_tokens = 0) {
+  constexpr int kCheckpointContext = 32;
+  const int session_capacity =
+      max_session_tokens ? max_session_tokens : kCheckpointContext;
+  auto executor = create(path, proposals, true, max_session_tokens);
   const auto sid = executor->open_session();
   require(sid.has_value(), "session allocation failed");
   const int accepted = rejected < 0 ? proposals : std::min(rejected, proposals);
@@ -164,15 +157,18 @@ void check_cycles(const std::string& path, int proposals, int rejected) {
   int position = 0;
   Tokens tokens{1, 2};
   int speculative_cycles = 0, fallback_cycles = 0;
-  while (position + static_cast<int>(tokens.size()) <= 32) {
+  bool speculated_past_checkpoint = false;
+  while (position + static_cast<int>(tokens.size()) <= session_capacity) {
     const int end = position + static_cast<int>(tokens.size());
     auto output = forward(*executor, *sid, position, tokens);
     const bool input_anchor = position > 0 && tokens.size() == 1;
-    if (end - static_cast<int>(input_anchor) <= 28) {
+    if (end - static_cast<int>(input_anchor) <= session_capacity - 4) {
       require(
           output.size() == expected - static_cast<size_t>(input_anchor),
           "wrong accepted prefix/correction count");
       ++speculative_cycles;
+      speculated_past_checkpoint |=
+          position >= kCheckpointContext && output.size() > 1;
     } else {
       require(output.size() == 1, "context-tail fallback did not run");
       ++fallback_cycles;
@@ -185,6 +181,9 @@ void check_cycles(const std::string& path, int proposals, int rejected) {
   require(
       speculative_cycles > 1 && fallback_cycles > 0,
       "missing lifecycle coverage");
+  require(
+      session_capacity <= kCheckpointContext || speculated_past_checkpoint,
+      "no speculative cycle ran past the checkpoint context");
   executor->close_session(*sid);
   const auto fresh = executor->open_session();
   require(fresh.has_value(), "session reuse failed");
@@ -937,6 +936,8 @@ int main(int argc, char** argv) {
     const std::string root = argv[1];
     if (argc == 3) {
       check_extended_context(root);
+      check_cycles(root + "/legacy/model.pte", 3, -1, 48);
+      check_cycles(root + "/reject_-1/model.pte", 3, -1, 48);
       return 0;
     }
     check_selector_metadata(root + "/nonconstant_selector.pte");

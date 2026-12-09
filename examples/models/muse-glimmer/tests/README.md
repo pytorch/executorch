@@ -27,8 +27,8 @@ ctest --test-dir cmake-out/examples/models/muse-glimmer-batching \
 
 The separate `muse_glimmer_mlx_extended_context` case compares the first decode
 step past the checkpoint context against the same weights exported with a larger
-context, and checks that the opt-in does not bypass the runtime budget, the FP32
-position bound, or the DFlash exclusion.
+context. It checks the runtime and FP32 limits and runs speculative cycles past
+the checkpoint context with both DFlash and DFlash2.
 
 Random and quantized PTE fixtures compare draft numerics against eager references.
 Controlled rejection and cache-lifecycle checks assert expected tokens and

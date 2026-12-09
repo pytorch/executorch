@@ -156,22 +156,16 @@ runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
         width > context) {
       return Error::InvalidProgram;
     }
-    const bool target_taps = names.count("draft_forward") != 0;
-    const bool has_vision = names.count("vision_encoder") != 0;
-    ET_CHECK_OR_RETURN_ERROR(
-        !config.allow_extended_context || (!target_taps && !has_vision),
-        InvalidArgument,
-        "allow_extended_context requires a text-only, non-speculative MLX artifact");
-    const int64_t position_limit = config.allow_extended_context
-        ? std::max(context, kMaxExactFp32PositionCount)
-        : context;
+    const int64_t position_limit =
+        std::max(context, kMaxExactFp32PositionCount);
     ET_CHECK_OR_RETURN_ERROR(
         config.max_session_tokens <= position_limit,
         InvalidArgument,
-        "Muse Glimmer requested context %d exceeds exported limit %lld",
+        "Muse Glimmer requested context %d exceeds position limit %lld",
         config.max_session_tokens,
         static_cast<long long>(position_limit));
     ET_ASSIGN_OR_RETURN(meta, module->method_meta(kDecoder));
+    const bool target_taps = names.count("draft_forward") != 0;
     if (meta.num_inputs() != 3 || meta.num_outputs() != (target_taps ? 2 : 1)) {
       return Error::InvalidProgram;
     }
@@ -207,6 +201,7 @@ runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
         !tensor_abi(embed_output, dtype, {1, embed_capacity, hidden})) {
       return Error::InvalidProgram;
     }
+    const bool has_vision = names.count("vision_encoder") != 0;
     int64_t max_soft_tokens = 0;
     if (has_vision) {
       ET_ASSIGN_OR_RETURN(

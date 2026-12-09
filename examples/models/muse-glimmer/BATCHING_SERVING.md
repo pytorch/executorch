@@ -39,14 +39,12 @@ server requires an explicit `--max-context` greater than 1 to set the per-sessio
 runtime context/cache budget. When invoking the native worker directly,
 `--max_session_tokens=0` instead uses the checkpoint context.
 
-Add `--allow-extended-context` to the Python launcher (or
-`--allow_extended_context` to the native worker) to request a larger explicit
-budget on a text-only off-graph PTE. No re-export is needed. The opt-in leaves
-per-forward width, cache and overflow checks in place. It limits the larger
-budget to `2^24` tokens so each zero-based position survives the FP32 cast used
-by RoPE exactly. That does not guarantee RoPE phase accuracy, model quality, or
-available KV memory at that bound. Vision and DFlash exports do not support the
-opt-in. Exporting the full context does not preallocate that KV capacity.
+For MLX off-graph PTEs, a larger explicit budget can exceed the checkpoint
+context without re-exporting. Per-forward width, cache and overflow checks
+still apply. Extensions are limited to `2^24` tokens so zero-based positions
+survive the FP32 cast used by RoPE exactly. This does not guarantee RoPE phase
+accuracy, model quality, or available KV memory at that bound. Exporting the
+full checkpoint context does not preallocate that KV capacity.
 
 The DFlash exporter accepts `--backend mlx --use-offgraph-kv-cache`.
 Serve that artifact with `--dflash`. Draft proposals are always greedy;

@@ -22,7 +22,6 @@ struct MuseGlimmerBackendConfig {
   std::string pos_embed_path;
   int max_sessions = 4;
   int max_session_tokens = 0; // zero uses published context
-  bool allow_extended_context = false; // text-only off-graph MLX only
   int max_vision_patches = 4096;
   MuseGlimmerImageLimits image_limits;
   batching::Token bos_id = 200000;
