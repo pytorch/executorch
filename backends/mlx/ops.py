@@ -2626,6 +2626,9 @@ def _index_select_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     index_select(input, dim, index) returns input.take(index, axis=dim).
     Unlike select (which takes a scalar index and removes the dim),
     index_select takes a tensor of indices and preserves the dim.
+
+    Unlike eager, a bad index does not raise: the runtime clamps it to
+    [-size, size - 1], so a negative index counts from the end.
     """
     args = P.args(n)
     require_args(args, 3, 3, "aten.index_select")
@@ -2749,6 +2752,10 @@ def _scatter_add_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     scatter_add(self, dim, index, src) -> Tensor
 
     Maps to mlx::scatter_add_axis(a, indices, updates, axis).
+
+    Unlike eager, a bad index does not raise: the runtime clamps it to
+    [-size, size - 1], so a negative index counts from the end. If the axis is
+    empty, the runtime returns self unchanged.
     """
     args = P.args(n)
     require_args(args, 4, 4, "aten.scatter_add")

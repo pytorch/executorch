@@ -370,35 +370,56 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
     def test_index_clamps_out_of_range_indices(self):
         class Index(nn.Module):
             def forward(self, x, rows, cols):
-                return x[rows], torch.index_select(x, 0, rows), x[rows, cols]
+                return (
+                    x[rows],
+                    torch.index_select(x, 0, rows),
+                    torch.index_select(x, 1, cols),
+                    x[rows, cols],
+                )
 
         x = torch.arange(32.0).reshape(8, 4)
-        program = _lower(Index(), (x, torch.tensor([0, 1, 2]), torch.tensor([0, 1, 2])))
+        program = _lower(Index(), (x, torch.arange(4), torch.arange(4)))
         self.assertEqual(_cpu_ops(program), set())
         method = Runtime.get().load_program(program.buffer).load_method("forward")
-        # Eager raises on 8, 100, -9 and 9. The delegate clamps them to the
+        # Eager raises on 8, 100, -9, 9 and -5, and index_select also on -1.
+        # The delegate counts -1 from the end and clamps the others to the
         # nearest end instead of reading outside x.
-        out = method.execute([x, torch.tensor([8, 100, -9]), torch.tensor([9, 1, 2])])
-        expected = Index()(x, torch.tensor([7, 7, 0]), torch.tensor([3, 1, 2]))
+        rows, cols = torch.tensor([8, 100, -9, -1]), torch.tensor([9, -5, 2, -1])
+        out = method.execute([x, rows, cols])
+        expected = Index()(x, torch.tensor([7, 7, 0, 7]), torch.tensor([3, 0, 2, 3]))
         self.assertEqual(len(out), len(expected))
         for got, want in zip(out, expected):
             self.assertTrue(torch.equal(got, want))
 
     def test_scatter_add_clamps_out_of_range_indices(self):
         class ScatterAdd(nn.Module):
-            def forward(self, x, index, src):
-                return x.scatter_add(0, index, src)
+            def forward(self, x, rows, cols, src):
+                return (
+                    x.scatter_add(0, rows, src[:4]),
+                    x.scatter_add(-1, cols, src[:, :2]),
+                )
 
-        x, src = torch.zeros(8, 4), torch.ones(3, 4)
-        program = _lower(ScatterAdd(), (x, torch.zeros(3, 4, dtype=torch.long), src))
+        x, src = torch.zeros(8, 4), torch.ones(8, 4)
+        rows = torch.zeros(4, 4, dtype=torch.long)
+        cols = torch.zeros(8, 2, dtype=torch.long)
+        program = _lower(ScatterAdd(), (x, rows, cols, src))
         self.assertEqual(_cpu_ops(program), set())
         method = Runtime.get().load_program(program.buffer).load_method("forward")
-        # Eager raises on 8, 100 and -9. The delegate clamps them to the
-        # nearest end instead of writing outside x.
-        index = torch.tensor([[8], [100], [-9]]).repeat(1, 4)
-        out = method.execute([x, index, src])[0]
-        expected = ScatterAdd()(x, torch.tensor([[7], [7], [0]]).repeat(1, 4), src)
-        self.assertTrue(torch.equal(out, expected))
+        # Eager raises on 8, 100, -9, 5, -5 and -1. The delegate counts -1 from
+        # the end and clamps the others to the nearest end instead of writing
+        # outside x.
+        rows = torch.tensor([[8], [100], [-9], [-1]]).repeat(1, 4)
+        cols = torch.tensor([[5, -1], [-5, 1]]).repeat(4, 1)
+        out = method.execute([x, rows, cols, src])
+        expected = ScatterAdd()(
+            x,
+            torch.tensor([[7], [7], [0], [7]]).repeat(1, 4),
+            torch.tensor([[3, 3], [0, 1]]).repeat(4, 1),
+            src,
+        )
+        self.assertEqual(len(out), len(expected))
+        for got, want in zip(out, expected):
+            self.assertTrue(torch.equal(got, want))
 
     def test_empty_axis(self):
         # The delegate cannot return an empty tensor yet, so both models sum.
@@ -409,6 +430,18 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
         class Gather(nn.Module):
             def forward(self, x, index):
                 return torch.gather(x, 1, index).sum(1)
+
+        class ScatterAdd(nn.Module):
+            def forward(self, x, index, src):
+                return x.scatter_add(0, index, src).sum(0)
+
+        class IndexSelect(nn.Module):
+            def forward(self, x, index):
+                return torch.index_select(x, 0, index).sum(0)
+
+        class Index(nn.Module):
+            def forward(self, x, rows, cols):
+                return x[rows, cols].sum(0)
 
         def run(model, *inputs):
             program = _lower(model, inputs)
@@ -426,9 +459,16 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
         # so the delegate returns the input.
         out = run(IndexPut(), empty, torch.tensor([0]), torch.ones(1, 4))
         self.assertTrue(torch.equal(out, torch.zeros(4)))
+        index = torch.zeros(1, 4, dtype=torch.long)
+        out = run(ScatterAdd(), empty, index, torch.ones(1, 4))
+        self.assertTrue(torch.equal(out, torch.zeros(4)))
         # Eager raises; with no element to clamp to, the delegate must too.
         with self.assertRaisesRegex(RuntimeError, "empty axis"):
             run(Gather(), torch.zeros(3, 0), torch.zeros(3, 2, dtype=torch.long))
+        with self.assertRaisesRegex(RuntimeError, "empty axis"):
+            run(IndexSelect(), empty, torch.tensor([0]))
+        with self.assertRaisesRegex(RuntimeError, "input is empty"):
+            run(Index(), empty, torch.tensor([0]), torch.tensor([0]))
 
     def test_unsupported_forms_run_on_the_cpu(self):
         class IndexPut(nn.Module):
