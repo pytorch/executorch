@@ -59,7 +59,9 @@ vkapi::ShaderInfo pick_linear_dqa_qw_shader(
   }
 
   std::string kernel_name = "linear_dq8ca_q4gsw";
-  kernel_name += is_gemv_case ? "_coop" : "_tiled";
+  kernel_name += is_gemv_case
+      ? (can_use_adreno_q4gsw_gemv(graph, out) ? "_coop_adreno" : "_coop")
+      : "_tiled";
   add_storage_type_suffix(kernel_name, graph->storage_type_of(out));
   add_storage_type_suffix(kernel_name, graph->storage_type_of(int_weight));
   add_dtype_suffix(kernel_name, graph->dtype_of(out));
