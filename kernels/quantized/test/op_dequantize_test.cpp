@@ -102,6 +102,23 @@ TEST(OpDequantizeOutTest, AllOutputDtypesSupported) {
   test_output_dtype<ScalarType::BFloat16>();
 }
 
+TEST(OpDequantizeOutTest, BFloat16OutputRounding) {
+  et_pal_init();
+  TensorFactory<ScalarType::Short> tf;
+  TensorFactory<ScalarType::BFloat16> tfo;
+  Tensor out = tfo.zeros({3});
+  dequantize_per_tensor_out(
+      tf.make({3}, {-1, 258, 1023}),
+      /*scale=*/0.501953125,
+      /*zero_point=*/257,
+      -32768,
+      32767,
+      ScalarType::Short,
+      ScalarType::BFloat16,
+      out);
+  EXPECT_TENSOR_EQ(out, tfo.make({3}, {-128, 1, 386}));
+}
+
 TEST(OpDequantizeOutTest, HalfOutput) {
   et_pal_init();
   TensorFactory<ScalarType::Byte> tf;
@@ -348,6 +365,25 @@ TEST(OpDequantizeOutTest, DequantizePerChannel) {
 }
 
 TEST(OpDequantizeOutTest, DequantizePerChannelBFloat16Output) {
+  et_pal_init();
+  TensorFactory<ScalarType::Short> tf;
+  TensorFactory<ScalarType::Float> tf_scale;
+  TensorFactory<ScalarType::BFloat16> tfo;
+  Tensor out = tfo.zeros({2});
+  dequantize_per_channel_out(
+      tf.make({2}, {257, -257}),
+      tf_scale.make({2}, {0.501f, 0.501f}),
+      std::nullopt,
+      /*axis=*/0,
+      -32768,
+      32767,
+      ScalarType::Short,
+      ScalarType::BFloat16,
+      out);
+  EXPECT_TENSOR_EQ(out, tfo.make({2}, {129, -129}));
+}
+
+TEST(OpDequantizeOutTest, DequantizePerChannelBFloat16OutputDoubleScale) {
   et_pal_init();
   TensorFactory<ScalarType::Char> tf;
   TensorFactory<ScalarType::Double> tf_double;

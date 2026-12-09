@@ -294,6 +294,7 @@ def build_app_from_args(args):
                     streaming_preflight_timeout=args.streaming_preflight_timeout,
                     api_dialect=args.api_dialect,
                     max_image_bytes=args.max_image_bytes,
+                    max_images=8,
                     tool_detector_cls=legacy._tool_detector(args.tool_parser),
                     prompt_token_offset=1,
                     content_filter_specials=legacy._MUSE_GLIMMER_HEADER_SPECIALS,

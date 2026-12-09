@@ -8,6 +8,7 @@
  */
 
 #include <executorch/kernels/portable/cpu/util/reduce_util.h>
+#include <executorch/runtime/core/function_ref.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 #include <algorithm>
 #include <cinttypes>
@@ -25,6 +26,7 @@ namespace torch {
 namespace executor {
 namespace native {
 
+using executorch::aten::BFloat16;
 using Tensor = executorch::aten::Tensor;
 using Scalar = executorch::aten::Scalar;
 using ScalarType = executorch::aten::ScalarType;
@@ -32,6 +34,14 @@ using StridesType = executorch::aten::StridesType;
 using SizesType = executorch::aten::SizesType;
 
 namespace {
+
+struct DequantizeElementVisitor {
+  executorch::runtime::FunctionRef<void(size_t)> fn;
+
+  void operator()(size_t index) const {
+    fn(index);
+  }
+};
 
 /**
  * Asserts that the parameters are valid.
@@ -412,17 +422,17 @@ Tensor& dequantize_per_tensor_out(
           input_data_ptr[i], zero_point, scale);                               \
     }                                                                          \
   } break;
-#define CALCULATE_INT_TYPE(IN_CTYPE, in_dtype)                          \
-  case ScalarType::in_dtype:                                            \
-    switch (out.scalar_type()) {                                        \
-      ET_FORALL_FLOATH_TYPES_WITH(IN_CTYPE, DEQUANTIZE_IMPL);           \
-      DEQUANTIZE_IMPL(IN_CTYPE, ::executorch::aten::BFloat16, BFloat16) \
-      default:                                                          \
-        ET_CHECK_MSG(                                                   \
-            false,                                                      \
-            "Unhandled output dtype %" PRId8,                           \
-            static_cast<int8_t>(out.scalar_type()));                    \
-    }                                                                   \
+#define CALCULATE_INT_TYPE(IN_CTYPE, in_dtype)                \
+  case ScalarType::in_dtype:                                  \
+    switch (out.scalar_type()) {                              \
+      ET_FORALL_FLOATH_TYPES_WITH(IN_CTYPE, DEQUANTIZE_IMPL); \
+      DEQUANTIZE_IMPL(IN_CTYPE, BFloat16, BFloat16);          \
+      default:                                                \
+        ET_CHECK_MSG(                                         \
+            false,                                            \
+            "Unhandled output dtype %" PRId8,                 \
+            static_cast<int8_t>(out.scalar_type()));          \
+    }                                                         \
     break;
 
   switch (input.scalar_type()) {
@@ -556,6 +566,9 @@ Tensor& dequantize_per_channel_out(
   const bool long_zero_point = zero_point_tensor == nullptr ||
       zero_point_tensor->scalar_type() == ScalarType::Long;
 
+  // Share the strided traversal across dtype pairs to limit kernel code size.
+  const ApplyOverDimListPlan plan(input, optional_dim_list);
+
   // Actual dequantization logic
   // input, out are the input and output tensors
   // channel_ix is the index along the axis dimension. 0 <= channel_ix <
@@ -609,36 +622,34 @@ Tensor& dequantize_per_channel_out(
       }                                                                      \
       auto* out_data_ptr = out.mutable_data_ptr<CTYPE_OUT>();                \
       const auto* input_data_ptr = input.const_data_ptr<CTYPE_IN>();         \
-      apply_over_dim_list(                                                   \
-          [input_data_ptr,                                                   \
-           out_data_ptr,                                                     \
-           _scale,                                                           \
-           _zero_point,                                                      \
-           long_zero_point,                                                  \
-           double_scale](size_t in_ix) {                                     \
+      plan.execute(                                                          \
+          DequantizeElementVisitor{[input_data_ptr,                          \
+                                    out_data_ptr,                            \
+                                    _scale,                                  \
+                                    _zero_point,                             \
+                                    long_zero_point,                         \
+                                    double_scale](size_t in_ix) {            \
             out_data_ptr[in_ix] = dequantize_per_channel_val<CTYPE_OUT>(     \
                 input_data_ptr[in_ix],                                       \
                 _zero_point,                                                 \
                 long_zero_point,                                             \
                 _scale,                                                      \
                 double_scale);                                               \
-          },                                                                 \
-          input,                                                             \
-          optional_dim_list,                                                 \
+          }},                                                                \
           channel_ix);                                                       \
     }                                                                        \
     break;
-#define CALCULATE_FLOAT_TYPE(CTYPE_IN, in_dtype)                        \
-  case ScalarType::in_dtype:                                            \
-    switch (out.scalar_type()) {                                        \
-      ET_FORALL_FLOATH_TYPES_WITH(CTYPE_IN, DEQUANTIZE_IMPL);           \
-      DEQUANTIZE_IMPL(CTYPE_IN, ::executorch::aten::BFloat16, BFloat16) \
-      default:                                                          \
-        ET_CHECK_MSG(                                                   \
-            false,                                                      \
-            "Unhandled output dtype %" PRId8,                           \
-            static_cast<int8_t>(out.scalar_type()));                    \
-    }                                                                   \
+#define CALCULATE_FLOAT_TYPE(CTYPE_IN, in_dtype)              \
+  case ScalarType::in_dtype:                                  \
+    switch (out.scalar_type()) {                              \
+      ET_FORALL_FLOATH_TYPES_WITH(CTYPE_IN, DEQUANTIZE_IMPL); \
+      DEQUANTIZE_IMPL(CTYPE_IN, BFloat16, BFloat16);          \
+      default:                                                \
+        ET_CHECK_MSG(                                         \
+            false,                                            \
+            "Unhandled output dtype %" PRId8,                 \
+            static_cast<int8_t>(out.scalar_type()));          \
+    }                                                         \
     break;
 
   switch (input.scalar_type()) {
