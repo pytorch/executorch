@@ -8,61 +8,18 @@
 
 #include <executorch/kernels/prim_ops/et_view.h>
 
-#include <cstring>
-
-#include <executorch/runtime/core/array_ref.h>
-#include <executorch/runtime/core/exec_aten/exec_aten.h>
 #include <executorch/runtime/core/exec_aten/util/tensor_util.h>
 #include <executorch/runtime/platform/assert.h>
 
 using executorch::aten::SizesType;
+using executorch::ET_RUNTIME_NAMESPACE::infer_view_shape;
+using executorch::runtime::kTensorDimensionLimit;
 using torch::executor::Error;
 using torch::executor::resize_tensor;
 
 namespace torch {
 namespace executor {
 namespace function {
-
-constexpr size_t kTensorDimensionLimit = 16;
-
-namespace {
-bool get_view_target_size(
-    const executorch::aten::Tensor self,
-    executorch::aten::ArrayRef<int64_t> size,
-    int64_t dim,
-    executorch::aten::SizesType* out_size) {
-  ET_LOG_AND_RETURN_IF_FALSE(
-      dim >= 0 && size.size() == static_cast<size_t>(dim));
-  int minus1_dim = -1;
-  int n_zero = 0;
-  int64_t numel_without_minus_1 = 1;
-  for (int i = 0; i < dim; i++) {
-    if (size[i] == -1) {
-      ET_CHECK_OR_RETURN_FALSE(
-          minus1_dim == -1, "At most one view dim can be -1.");
-      minus1_dim = i;
-    } else {
-      // The size[i] must be non-negative now, but we check size[i] >= -1
-      // in case code is reordered in the future.
-      ET_CHECK_OR_RETURN_FALSE(
-          size[i] >= -1, "Negative sizes are not allowed.");
-
-      numel_without_minus_1 *= size[i];
-      out_size[i] = static_cast<executorch::aten::SizesType>(size[i]);
-
-      if (size[i] == 0) {
-        n_zero++;
-      }
-    }
-  }
-  if (minus1_dim >= 0) {
-    ET_CHECK_OR_RETURN_FALSE(
-        n_zero == 0, "Cannot infer dimension size if there is a zero dim.");
-    out_size[minus1_dim] = self.numel() / numel_without_minus_1;
-  }
-  return true;
-}
-} // namespace
 
 void et_view(KernelRuntimeContext& context, Span<EValue*> stack) {
   ET_KERNEL_CHECK_MSG(
@@ -85,7 +42,7 @@ void et_view(KernelRuntimeContext& context, Span<EValue*> stack) {
   SizesType expected_output_size[kTensorDimensionLimit];
   ET_KERNEL_CHECK(
       context,
-      get_view_target_size(self, size, out.dim(), expected_output_size),
+      infer_view_shape(self.numel(), size, out.dim(), expected_output_size),
       InvalidArgument, );
 
   // Resize for dynamic shape
@@ -97,16 +54,6 @@ void et_view(KernelRuntimeContext& context, Span<EValue*> stack) {
       Internal,
       ,
       "Failed to resize output tensor.");
-
-  // Do some checks
-  ET_KERNEL_CHECK_MSG(
-      context,
-      self.numel() == out.numel(),
-      InvalidArgument,
-      ,
-      "self.numel(): %" ET_PRIsize_t ", out.numel(): %" ET_PRIsize_t,
-      static_cast<size_t>(self.numel()),
-      static_cast<size_t>(out.numel()));
 
   // Update data ptr
   ET_KERNEL_CHECK_MSG(
