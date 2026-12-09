@@ -79,6 +79,68 @@ def _ties(rows: int, cols: int) -> list[Inputs]:
     ]
 
 
+def _rotary_angles(positions: int, half_dim: int, theta: float) -> list[Inputs]:
+    """Angles position * theta^(-2i / dim), as RoPE feeds cos and sin."""
+    inv_freq = theta ** (-torch.arange(half_dim, dtype=torch.float32) / half_dim)
+    return [(torch.arange(positions, dtype=torch.float32)[:, None] * inv_freq,)]
+
+
+def _far_angles() -> list[Inputs]:
+    """Angles spread out to |x| = 2^24."""
+    return [(torch.linspace(-(2.0**24), 2.0**24, 1024).reshape(4, 256),)]
+
+
+def _far_rotary_angles() -> list[Inputs]:
+    """RoPE angles of positions out to 2^24."""
+    inv_freq = 1e6 ** (-torch.arange(32, dtype=torch.float32) / 32)
+    positions = torch.arange(0, 2**24, 2**16, dtype=torch.float32)[:, None]
+    return [(positions * inv_freq,)]
+
+
+def _trig(fn: Callable[[torch.Tensor], torch.Tensor]) -> Callable[[], list[Case]]:
+    def cases() -> list[Case]:
+        tokens = Dim("tokens", min=1, max=64)
+        return [
+            Case("unit", _Fn(fn), draws(4, (4, 256))),
+            Case("wide", _Fn(fn), _scaled(draws(2, (8, 256)), 30.0)),
+            Case("rotary_angles", _Fn(fn), _rotary_angles(512, 64, 1e6)),
+            chain("dynamic_tokens", _Fn(fn), (1, tokens, 64)),
+        ]
+
+    return cases
+
+
+def cos_cases() -> list[Case]:
+    return _trig(torch.cos)()
+
+
+def sin_cases() -> list[Case]:
+    # one / sin(x) is -inf at -0 and inf at +0.
+    signs = torch.tensor([-0.0, 0.0, 1.0, -1.0]).repeat(4, 16)
+    return _trig(torch.sin)() + [
+        Case(
+            "signed_zero",
+            _Fn(lambda x, one: one / torch.sin(x)),
+            [(signs, torch.ones(4, 64))],
+        )
+    ]
+
+
+def _far_trig(fn: Callable[[torch.Tensor], torch.Tensor]) -> list[Case]:
+    return [
+        Case("far_angles", _Fn(fn), _far_angles()),
+        Case("far_rotary_angles", _Fn(fn), _far_rotary_angles()),
+    ]
+
+
+def far_cos_cases() -> list[Case]:
+    return _far_trig(torch.cos)
+
+
+def far_sin_cases() -> list[Case]:
+    return _far_trig(torch.sin)
+
+
 def split_cases() -> list[Case]:
     return [
         # A fused projection split into its parts.
@@ -155,6 +217,11 @@ def topk_cases() -> list[Case]:
         Case("nan_and_inf_largest", _topk(4), _nan_rows()),
         Case("nan_and_inf_smallest", _topk(4, largest=False), _nan_rows()),
     ]
+
+
+def _indices(rows: int, cols: int, k: int) -> torch.Tensor:
+    generator = torch.Generator().manual_seed(1)
+    return torch.randint(0, cols, (rows, k), generator=generator)
 
 
 def _reduce(fn: Callable[..., torch.Tensor]) -> Callable[[], list[Case]]:
@@ -388,6 +455,64 @@ def full_cases() -> list[Case]:
             "dynamic_tokens",
             _Fn(lambda x: x + torch.full((x.shape[0], 64), 0.75)),
             (_tokens(), 64),
+        ),
+    ]
+
+
+def _copied(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    t = x * 2
+    t.copy_(y)
+    return t + x
+
+
+def _copied_to_int(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    t = (x * 4).to(torch.int32)
+    t.copy_(y * 4)
+    return t.to(x.dtype) + x
+
+
+def copy_cases() -> list[Case]:
+    return [
+        Case("same_shape", _Fn(_copied), draws(2, (4, 256), (4, 256))),
+        Case("broadcast", _Fn(_copied), draws(2, (4, 256), (1, 256))),
+        Case(
+            "from_int",
+            _Fn(lambda x, y: _copied(x, (y < 0).to(torch.int32))),
+            draws(2, (4, 64), (4, 64)),
+        ),
+        # A float src truncates into an integer self.
+        Case("to_int", _Fn(_copied_to_int), draws(2, (4, 64), (4, 64))),
+        chain("dynamic_tokens", _Fn(_copied), *_pair(64)),
+        _quantized("broadcast", lambda s: _copied(s, s[:1])),
+    ]
+
+
+def index_select_cases() -> list[Case]:
+    (x,) = draws(1, (16, 8, 32))[0]
+    rows = torch.tensor([3, 0, 15, 3, 7])
+    return [
+        Case(
+            "rows_input",
+            _Fn(lambda x, i: torch.index_select(x, 0, i)),
+            [(x, rows)],
+        ),
+        Case(
+            "inner_constant",
+            _Fn(lambda x: torch.index_select(x, 1, torch.tensor([7, 1, 1, 0]))),
+            [(x,)],
+        ),
+        Case(
+            "last_input",
+            _Fn(lambda x, i: torch.index_select(x, -1, i)),
+            [(x, _indices(1, 32, 9).reshape(-1))],
+        ),
+        chain(
+            "dynamic_tokens",
+            _Fn(lambda x: torch.index_select(x, 1, torch.tensor([0, 2, 5]))),
+            (_tokens(), 8),
+        ),
+        _quantized(
+            "columns", lambda y: torch.index_select(y, -1, torch.tensor([0, 3, 7, 3]))
         ),
     ]
 

@@ -26,7 +26,7 @@ oncall("executorch")
 fbcode_target(
     _kind = runtime.cxx_test,
     name = "ggml_engine_test",
-    srcs = ["test_ggml_engine.cpp", "test_ggml_precision.cpp"],
+    srcs = ["test_ggml_engine.cpp", "test_ggml_precision.cpp", "test_ggml_resize_resources.cpp"],
     deps = [
         "//executorch/backends/native/runtime:native_graph_schema",
         "//executorch/backends/native/runtime:runtime",
@@ -155,6 +155,17 @@ _GPU_FA_OFF = [
     "sdpa_grouped_float.gqa6_d256_prefill_f32",
 ]
 
+# ggml-cuda's fast-math cosf and sinf exceed the eager sample tolerances
+# for these angles (README, Known ggml GPU numerics).
+_CUDA_FAST_MATH_TRIG = [
+    "cos_float.wide_f32",
+    "cos_float.rotary_angles_f32",
+    "sin_float.wide_f32",
+    "sin_float.rotary_angles_f32",
+    "far_cos_float.far_*",
+    "far_sin_float.far_*",
+]
+
 # The TF32 inputs of dynamic_tokens' multi-row calls; HIP passes it.
 _CUDA_FA_OFF = ["sdpa_float.dynamic_tokens_f32"]
 
@@ -189,7 +200,7 @@ _VARIANTS = [
         },
 
         "act_quant_args": _GPU_ACT_QUANT_ARGS,
-        "excluded": _GPU_F16_ATTENTION + _GPU_FLASH_ATTENTION_BIAS,
+        "excluded": _GPU_F16_ATTENTION + _GPU_FLASH_ATTENTION_BIAS + _CUDA_FAST_MATH_TRIG,
         "fa_off_excluded": _GPU_FA_OFF + _CUDA_FA_OFF,
     },
     {
@@ -372,6 +383,22 @@ _F16_ATTENTION_KV_ON_GPUS = [
         # attention (--flash_attention=off).
         ("_fa_off", ["--dequantize_weight_only_for_testing", "--flash_attention=off"], [], "sdpa_*"),
     ]
+]
+
+[
+    fbcode_target(
+        _kind = runtime.cxx_test,
+        name = "ggml_image_sample_test_cache" + str(cache),
+        args = [
+            "--packages=$(location //executorch/backends/native/test/samples:image_op_samples)",
+            "--device=cpu",
+            "--max_cached_graphs=" + str(cache),
+        ],
+        test_main = "//executorch/backends/native/test/samples:sample_test_main",
+        deps = [":ggml_engine_host"],
+        **TORCH_COMPAT
+    )
+    for cache in [2, 0]
 ]
 
 [
