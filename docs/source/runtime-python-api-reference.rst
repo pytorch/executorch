@@ -65,4 +65,4 @@ CUDA streams
 With ExecuTorch built with CUDA support, ``executorch.runtime.cuda`` makes the CUDA and TensorRT delegates of any number of programs run on one stream you choose, for example a CUDA green-context stream. It does not need PyTorch. The module documentation below gives an example and the rules.
 
 .. automodule:: executorch.runtime.cuda
-    :members: Stream, ExternalStream, stream
+    :members: Stream, ExternalStream, stream, empty_cache
