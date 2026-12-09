@@ -1126,9 +1126,9 @@ exec_gather(const GatherNode& n, ExecutionState& st, StreamOrDevice s) {
   Shape slice_sizes(n.slice_sizes.begin(), n.slice_sizes.end());
   check_allocation_bounded(slice_sizes, x.dtype(), "gather");
 
-  // Clamped like TakeAlongAxisNode: mlx::gather checks neither the index
-  // values nor where a slice ends, and either one out of range would read
-  // outside x. The handler always emits a slice of size 1 on each indexed axis.
+  // Clamped like ScatterNode: mlx::gather checks neither the index values nor
+  // where a slice ends, and either one out of range would read outside x. The
+  // handler always emits a slice of size 1 on each indexed axis.
   std::vector<array> indices;
   indices.reserve(n.indices.size());
   for (size_t i = 0; i < n.indices.size(); ++i) {
@@ -1154,6 +1154,11 @@ inline void exec_scatter_add(
   const int axis =
       normalize_axis(n.axis, static_cast<int>(x.ndim()), "ScatterAdd");
   const int size = x.shape(axis);
+  if (size == 0) {
+    // x is empty, so there is nowhere to write.
+    st.set_tensor(n.out, x);
+    return;
+  }
   // Clamped like ScatterNode: mlx::scatter_add_axis would write out of range.
   const auto indices =
       clip(st.const_tensor_ref(n.indices), array(-size), array(size - 1), s);
