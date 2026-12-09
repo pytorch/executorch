@@ -108,19 +108,31 @@ def _export_cuda_sampler_methods(
 
 STATIC_DRAFT_PREFIX = "draft_forward_"
 VERIFY_METHOD = "dflash_verify"
-VERIFY_ARGMAX_METHOD = "dflash_verify_argmax"
+VERIFY_GUMBEL_METHOD = "dflash_verify_gumbel"
 SELECTOR_TOP_K_METHOD = "get_dflash_selector_top_k"
-DFLASH2_SAMPLE_METHOD = "dflash2_sample_argmax"
+DFLASH2_SAMPLE_METHOD = "dflash2_sample"
+TARGET_SAMPLE_METHOD = "dflash_target_sample"
 
 
 def cuda_owner_verifier_programs(
     vocab_size: int, max_owners: int, block: int, selector_top_k: int = 0
 ) -> dict[str, torch.export.ExportedProgram]:
-    """Export target verification and, for DFlash2, greedy draft sampling."""
+    """Export target verification, target row sampling and DFlash2 proposal
+    sampling.
+
+    Like the solo sampler, the Gumbel methods serve every temperature, and zero
+    selects the argmax. ``dflash2_sample`` couples DFlash2 proposals to the
+    target's samples. ``dflash_verify`` keeps rejection sampling for top-k and
+    top-p.
+    """
+    from executorch.examples.models.muse_glimmer.export.export_solo import (
+        MAX_SAMPLE_ROWS,
+    )
     from executorch.examples.models.muse_glimmer.model.dflash_token_sampler import (
-        DFlash2ArgmaxSampler,
-        DFlashOwnerArgmaxVerifier,
+        DFlash2Sampler,
+        DFlashOwnerGumbelVerifier,
         DFlashOwnerVerifier,
+        DFlashTargetSampler,
     )
     from torch.export import Dim, export
 
@@ -134,6 +146,9 @@ def cuda_owner_verifier_programs(
     logits = torch.zeros(max_owners, block, vocab_size)
     candidates = torch.zeros(max_owners, block, dtype=torch.long)
     params = torch.zeros(max_owners, block + 3)
+    temperature = torch.ones(max_owners)
+    keys = torch.zeros(max_owners, 2, dtype=torch.long)
+    owner_shape = {0: owners}
     methods = {
         VERIFY_METHOD: export(
             DFlashOwnerVerifier(),
@@ -145,13 +160,32 @@ def cuda_owner_verifier_programs(
             ),
             strict=True,
         ),
-        VERIFY_ARGMAX_METHOD: export(
-            DFlashOwnerArgmaxVerifier(),
-            (logits, candidates),
-            dynamic_shapes=({0: owners, 1: width}, {0: owners, 1: width}),
+        VERIFY_GUMBEL_METHOD: export(
+            DFlashOwnerGumbelVerifier(),
+            (logits, candidates, temperature, keys),
+            dynamic_shapes=(
+                {0: owners, 1: width},
+                {0: owners, 1: width},
+                owner_shape,
+                owner_shape,
+            ),
             strict=True,
         ),
     }
+    # Coupled target rows outside verification, as many as the target
+    # samplers take.
+    max_rows = MAX_SAMPLE_ROWS
+    rows = {0: Dim("gumbel_rows", min=1, max=max_rows)}
+    methods[TARGET_SAMPLE_METHOD] = export(
+        DFlashTargetSampler(),
+        (
+            torch.zeros(max_rows, vocab_size),
+            torch.ones(max_rows),
+            torch.zeros(max_rows, 2, dtype=torch.long),
+        ),
+        dynamic_shapes=(rows, rows, rows),
+        strict=True,
+    )
     if selector_top_k:
         # Register the CUDA Triton implementation used by the exported sampler.
         from executorch.examples.models.muse_glimmer.source_transformations import (  # noqa: F401
@@ -164,9 +198,9 @@ def cuda_owner_verifier_programs(
         ids = torch.zeros(max_owners, block - 1, selector_top_k, dtype=torch.long)
         scores = torch.zeros(*ids.shape, selector_top_k)
         methods[DFLASH2_SAMPLE_METHOD] = export(
-            DFlash2ArgmaxSampler(),
-            (ids, scores),
-            dynamic_shapes=(shape, shape),
+            DFlash2Sampler(),
+            (ids, scores, temperature, keys),
+            dynamic_shapes=(shape, shape, owner_shape, owner_shape),
             strict=True,
         )
     return methods

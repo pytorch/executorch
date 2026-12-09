@@ -92,9 +92,11 @@ only its length is used to select the first N proposals. Its values are ignored.
 It returns token IDs `[owners, N, K]` and float scores `[owners, N, K, K]`.
 Each proposal is conditioned on the previously selected candidate. MLX walks
 these rows on the host. CUDA keeps both outputs on device and passes them to
-the exported `dflash2_sample_argmax` method. Only the selected token IDs return
-to the host to construct the target verification step. Both backends use greedy
-draft proposals and apply the request's sampling policy during verification.
+the exported `dflash2_sample` method. Only the selected token IDs return
+to the host to construct the target verification step. MLX always uses greedy
+draft proposals and applies the request's sampling policy during verification.
+CUDA couples the DFlash2 proposals of unfiltered sampled requests to the
+target, as described for CUDA DFlash below.
 CUDA follows the pinned PyTorch CUDA reference's unsorted top-k order. Candidates
 above the unary cutoff appear in token-ID order, followed by candidates at the
 cutoff in token-ID order. A conditional-score tie selects the first maximum in
@@ -429,6 +431,24 @@ and `--max-draft-owners`), then add `--dflash` to the serve command above. The
 CUDA verifier accepts 2 to D - 1 proposals for a trained block of size D.
 Original DFlash can run static decode drafts in CUDA graphs. DFlash2 uses the
 dynamic draft method so the output projection can select the requested prefix.
+
+Verification accepts a proposal when it equals the target's draw at that
+position. For a sampled request without top-k or top-p, every target token
+derives from Gumbel noise keyed by the request's seed and position, including
+target tokens sampled outside verification. A seed therefore produces
+different tokens than with artifacts exported without `dflash_verify_gumbel`,
+which keep rejection sampling. The tokens follow the target distribution and,
+up to numerical differences in the target logits, do not depend on batching
+or the draft count. For such requests DFlash2 adds the same noise to its
+tempered draft scores, so acceptance improves when the draft's tempered
+distribution tracks the target's. Original DFlash, which predicts each row
+without the previous proposal, always proposes greedily, as DFlash2 does for
+other requests. Each new method serves every temperature, as the solo
+sampler's `sample` method does: new artifacts export `dflash_verify_gumbel`
+instead of `dflash_verify_argmax` and add `dflash_target_sample`, and new
+DFlash2 artifacts export `dflash2_sample` instead of `dflash2_sample_argmax`.
+They need a runtime that knows these methods; the runtime still loads older
+artifacts.
 
 ATEM tool intent must start a line outside Markdown code or immediately follow a
 tool recipient header. User-directed examples and quoted markers remain content.

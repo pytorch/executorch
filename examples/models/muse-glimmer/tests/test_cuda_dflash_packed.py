@@ -710,7 +710,8 @@ class PackedDraftCudaTest(unittest.TestCase):
                 "sample",
                 "sample_argmax",
                 "dflash_verify",
-                "dflash_verify_argmax",
+                "dflash_verify_gumbel",
+                "dflash_target_sample",
             },
         )
         from executorch.backends.cuda.cuda_weight_collector import (
@@ -754,14 +755,18 @@ class PackedDraftCudaTest(unittest.TestCase):
 class SingleOwnerVerifierExportTest(unittest.TestCase):
     def test_single_owner_accepts_runtime_draft_widths(self):
         methods = cuda_owner_verifier_programs(32, 1, 16)
-        verifier = methods["dflash_verify_argmax"].module()
+        self.assertNotIn("dflash_verify_argmax", methods)
+        verifier = methods["dflash_verify_gumbel"].module()
+        greedy = (torch.zeros(1), torch.zeros(1, 2, dtype=torch.long))
         for width in (3, 4, 16):
             logits = torch.zeros(1, width, 32)
             logits[:, :, 7] = 1
             candidates = torch.full((1, width), 7, dtype=torch.long)
-            self.assertEqual(verifier(logits, candidates).tolist(), [[width - 1, 7]])
+            self.assertEqual(
+                verifier(logits, candidates, *greedy).tolist(), [[width - 1, 7]]
+            )
             candidates[0, 2] = 5
-            self.assertEqual(verifier(logits, candidates).tolist(), [[1, 7]])
+            self.assertEqual(verifier(logits, candidates, *greedy).tolist(), [[1, 7]])
 
 
 if __name__ == "__main__":

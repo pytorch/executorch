@@ -12,8 +12,10 @@
 The original fixture has vocabulary 256, 128 tapped hidden columns, a 16-token
 block, 32-token steps, and four owners. With `--dflash2`, export a quantized
 GGUF with the full vocabulary and a controlled model under `controlled/`
-for testing per-owner acceptance. Use `--dflash2 controlled` to export just
-the latter fixture.
+for testing per-owner acceptance. Each non-controlled fixture's `no_gumbel/`
+holds the same program with the method set exported before the Gumbel
+samplers: `dflash_verify_argmax` and, for DFlash2, `dflash2_sample_argmax`.
+Use `--dflash2 controlled` to export just the latter fixture.
 """
 
 import argparse
@@ -28,8 +30,14 @@ from executorch.examples.models.muse_glimmer.model.dflash_model import (
     DFlashConfig,
     DFlashDraftModel,
 )
+from executorch.examples.models.muse_glimmer.model.dflash_token_sampler import (
+    verify_owners_greedy,
+)
 from executorch.examples.models.muse_glimmer.model.model import MuseGlimmerModel
 from executorch.examples.models.muse_glimmer.tests.test_pipeline import TINY_CONFIG
+
+LEGACY_ARGMAX_VERIFIER = "dflash_verify_argmax"
+LEGACY_DFLASH2_SAMPLER = "dflash2_sample_argmax"
 
 
 def export(output_dir: Path) -> None:
@@ -52,6 +60,7 @@ def export(output_dir: Path) -> None:
     )
     draft = DFlashDraftModel(draft_config, max_context_length=32)
     output_dir.mkdir(parents=True, exist_ok=True)
+    owners = 4
     export_cuda_batching(
         target,
         target.config,
@@ -60,9 +69,95 @@ def export(output_dir: Path) -> None:
         max_cells=512,
         forward_sizes=(1, 2, 4, 8, 16),
         dflash_draft=draft.to(torch.bfloat16).eval(),
-        max_draft_owners=4,
+        max_draft_owners=owners,
+        extra_samplers=legacy_samplers(
+            config.vocab_size, owners, draft_config.block_size
+        ),
     )
+    split_legacy_methods(output_dir)
     print(f"Wrote {output_dir}/model.pte and aoti_cuda_blob.ptd")
+
+
+class LegacyArgmaxVerifier(torch.nn.Module):
+    def forward(self, target_logits, candidates):
+        return verify_owners_greedy(target_logits, candidates)
+
+
+class LegacyDFlash2ArgmaxSampler(torch.nn.Module):
+    def forward(self, candidate_ids, scores):
+        return torch.ops.triton.dflash2_sample_argmax(candidate_ids, scores)
+
+
+def legacy_samplers(
+    vocab_size: int, max_owners: int, block: int, selector_top_k: int = 0
+) -> dict[str, torch.export.ExportedProgram]:
+    """The greedy samplers that artifacts exported before the Gumbel ones carry."""
+    from torch.export import Dim, export
+
+    owners = (
+        Dim("verify_owners", min=1, max=max_owners) if max_owners > 1 else Dim.STATIC
+    )
+    width = Dim("verify_width", min=3, max=block)
+    methods = {
+        LEGACY_ARGMAX_VERIFIER: export(
+            LegacyArgmaxVerifier(),
+            (
+                torch.zeros(max_owners, block, vocab_size),
+                torch.zeros(max_owners, block, dtype=torch.long),
+            ),
+            dynamic_shapes=({0: owners, 1: width}, {0: owners, 1: width}),
+            strict=True,
+        )
+    }
+    if selector_top_k:
+        from executorch.examples.models.muse_glimmer.source_transformations import (  # noqa: F401
+            cuda,
+        )
+
+        shape = {0: owners, 1: Dim("sample_proposals", min=1, max=block - 1)}
+        ids = torch.zeros(max_owners, block - 1, selector_top_k, dtype=torch.long)
+        methods[LEGACY_DFLASH2_SAMPLER] = export(
+            LegacyDFlash2ArgmaxSampler(),
+            (ids, torch.zeros(*ids.shape, selector_top_k)),
+            dynamic_shapes=(shape, shape),
+            strict=True,
+        )
+    return methods
+
+
+def split_legacy_methods(output_dir: Path) -> None:
+    """Writes the new and the old method sets from one export.
+
+    The runtime looks methods up by name, so renaming a method hides it while
+    keeping the delegate data consistent.
+    """
+    from executorch.examples.models.muse_glimmer.export.export_dflash import (
+        DFLASH2_SAMPLE_METHOD,
+        TARGET_SAMPLE_METHOD,
+        VERIFY_GUMBEL_METHOD,
+    )
+    from executorch.exir._serialize._program import (
+        deserialize_pte_binary,
+        serialize_pte_binary,
+    )
+
+    exported = (output_dir / "model.pte").read_bytes()
+    legacy = output_dir / "no_gumbel"
+    legacy.mkdir(exist_ok=True)
+    for directory, hidden in (
+        (output_dir, (LEGACY_ARGMAX_VERIFIER, LEGACY_DFLASH2_SAMPLER)),
+        (legacy, (TARGET_SAMPLE_METHOD, DFLASH2_SAMPLE_METHOD, VERIFY_GUMBEL_METHOD)),
+    ):
+        pte = deserialize_pte_binary(exported)
+        for plan in pte.program.execution_plan:
+            if plan.name in hidden:
+                plan.name = f"unused_{plan.name}"
+        (directory / "model.pte").write_bytes(
+            bytes(serialize_pte_binary(pte, extract_delegate_segments=True))
+        )
+    data = legacy / "aoti_cuda_blob.ptd"
+    data.unlink(missing_ok=True)
+    data.symlink_to(Path("..") / "aoti_cuda_blob.ptd")
 
 
 def export_dflash2(output_dir: Path) -> None:
@@ -92,6 +187,7 @@ def export_dflash2(output_dir: Path) -> None:
     )
     target = MuseGlimmerModel(config).to(torch.bfloat16).eval()
     target.activation_dtype = torch.bfloat16
+    owners = 2
     export_cuda_batching(
         target,
         config,
@@ -100,8 +196,12 @@ def export_dflash2(output_dir: Path) -> None:
         max_cells=512,
         forward_sizes=(1, 4),
         dflash_draft=draft,
-        max_draft_owners=2,
+        max_draft_owners=owners,
+        extra_samplers=legacy_samplers(
+            dc.vocab_size, owners, dc.block_size, dc.selector_top_k
+        ),
     )
+    split_legacy_methods(output_dir)
 
 
 def export_controlled_dflash2(output_dir: Path) -> None:
