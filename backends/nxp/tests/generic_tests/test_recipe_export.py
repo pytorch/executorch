@@ -24,7 +24,6 @@ from executorch.backends.nxp.edge_passes.neutron_edge_pass_manager import (
 )
 from executorch.backends.nxp.neutron_partitioner import NeutronPartitioner
 from executorch.backends.nxp.recipes.nxp_recipe_provider import (
-    _histogram_observer_fix_pass,
     NEUTRON_RECIPE_CONFIG_KEY,
     NeutronRecipeConfig,
     NXPRecipeProvider,
@@ -222,6 +221,27 @@ class TestNeutronRecipeConfigFlags:
         ), "Expected exactly one NeutronPartitioner to be created."
         spec_map = {s.key: s.value.decode() for s in captured[0].delegation_spec[1]}
         assert spec_map["fetch_constants_to_sram"] == "True"
+
+    def test_use_sequencer_flag(self, mocker):
+        """use_sequencer=True reaches the NeutronPartitioner used during export."""
+        model = SimpleCNN()
+        rc = NeutronRecipeConfig(INPUT_SHAPE, use_sequencer=True)
+
+        captured = []
+        original_init = NeutronPartitioner.__init__
+
+        def capturing_init(self_, *args, **kwargs):
+            original_init(self_, *args, **kwargs)
+            captured.append(self_)
+
+        mocker.patch.object(NeutronPartitioner, "__init__", capturing_init)
+        _run_export(model, rc)
+
+        assert (
+            len(captured) == 1
+        ), "Expected exactly one NeutronPartitioner to be created."
+        spec_map = {s.key: s.value.decode() for s in captured[0].delegation_spec[1]}
+        assert spec_map["use_sequencer"] == "True"
 
     def test_use_profiling_flag(self, mocker):
         """use_profiling=True reaches the NeutronPartitioner used during export."""
@@ -481,15 +501,15 @@ def _run_qat_export(model, train_fn=None, recipe_type=NXPRecipeType.INT8_QAT_NEU
 # ---------------------------------------------------------------------------
 
 
-# Both QAT recipe types must reject a missing train_fn.
+# Both QAT recipe types must reject missing train_fn and missing calibration_inputs_fn.
 @pytest.mark.parametrize(
     "recipe_type",
     [NXPRecipeType.INT8_QAT_NEUTRON, NXPRecipeType.INT8_QAT_NO_DELEGATE],
     ids=lambda r: r.value,
 )
 def test__qat_requires_train_fn(recipe_type):
-    """Any QAT recipe raises ValueError when train_fn is absent from NeutronRecipeConfig."""
-    rc = NeutronRecipeConfig(INPUT_SHAPE)  # train_fn=None (default)
+    """Any QAT recipe raises ValueError when both train_fn and calibration_inputs_fn are absent."""
+    rc = NeutronRecipeConfig(INPUT_SHAPE)  # train_fn=None, calibration_inputs_fn=None
     with pytest.raises(ValueError, match="train_fn"):
         NXPRecipeProvider().create_recipe(recipe_type, neutron_recipe_config=rc)
 
@@ -549,6 +569,7 @@ class TestInt8QATNeutron:
         assert qr is not None
         assert qr.is_qat is True
         assert qr.train_fn is _noop_train_fn
+        assert qr.qat_export_in_eval_mode is True
         assert len(qr.quantizers) == 1
         assert recipe.lowering_recipe.partitioners is not None
         assert len(recipe.lowering_recipe.partitioners) == 1
@@ -609,14 +630,6 @@ class TestQATNXPPasses:
             AddSimulatedLinearBatchNormFusionQATPass.__name__ in first_pass.__qualname__
         )
 
-    def test__post_prepare_passes_end_with_histogram_observer_fix(self, recipe_type):
-        """QAT post_prepare_passes: last pass is _histogram_observer_fix_pass."""
-        recipe = self._get_qat_recipe(recipe_type)
-        qr = recipe.quantization_recipe
-        assert qr.post_prepare_passes is not None
-        last_pass = qr.post_prepare_passes[-1]
-        assert last_pass is _histogram_observer_fix_pass
-
     def test__pre_convert_passes_include_remove_bn_fusion_and_fold(self, recipe_type):
         """QAT pre_convert_passes: contains RemoveSimulatedLinearBatchNormFusionQATPass
         followed by FuseBatchNormWithLinearPass (each applied once)."""
@@ -671,12 +684,6 @@ class TestPTQNXPPasses:
         assert qr.pre_convert_passes is None
         assert qr.post_convert_passes is None
 
-    def test__post_prepare_passes_include_histogram_observer_fix(self):
-        """PTQ recipe post_prepare_passes contains _histogram_observer_fix_pass."""
-        qr = self._get_ptq_recipe().quantization_recipe
-        assert qr.post_prepare_passes is not None
-        assert _histogram_observer_fix_pass in qr.post_prepare_passes
-
     def test__post_prepare_passes_do_not_include_add_bn_fusion(self):
         """PTQ recipe post_prepare_passes must NOT contain AddSimulatedLinearBatchNormFusionQATPass."""
         qr = self._get_ptq_recipe().quantization_recipe
@@ -684,6 +691,13 @@ class TestPTQNXPPasses:
             assert AddSimulatedLinearBatchNormFusionQATPass.__name__ not in getattr(
                 p, "__qualname__", ""
             )
+
+    def test__post_prepare_passes_is_empty(self):
+        """PTQ recipe post_prepare_passes is empty: NeutronQuantizer itself suppresses
+        quantization annotation for non-float nodes, so no post-prepare fixup pass is
+        needed (previously _histogram_observer_fix_pass was appended here)."""
+        qr = self._get_ptq_recipe().quantization_recipe
+        assert qr.post_prepare_passes == []
 
 
 # ---------------------------------------------------------------------------

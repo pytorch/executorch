@@ -12,24 +12,58 @@ fbcode_target(
         "//caffe2:torch",
         "//executorch/backends/native:lib",
         "//executorch/exir:lib",
+        "fbsource//third-party/pypi/transformers:transformers",
     ],
 )
 
 fbcode_target(
     _kind = runtime.python_library,
     name = "export_hf_llm_lib",
-    srcs = ["export_hf_llm.py"],
+    srcs = [
+        "annotations.py",
+        "export_hf_llm.py",
+    ],
     deps = [
         ":gguf_hf",
         ":hf_utils",
+        ":source_metadata",
         "//caffe2:torch",
         "//executorch/backends/native:lib",
         "//executorch/exir:lib",
         "//executorch/exir/native:native",
+        "//executorch/extension/llm/cache:cache",
+        "//executorch/extension/llm/cache:hf_attention",
+        "//executorch/extension/llm/export:gguf",
         "//executorch/extension/llm/export:load",
+        "//executorch/extension/llm/export:model_metadata",
+        "//executorch/extension/llm/export:quant",
+        "//executorch/extension/llm/export/text_lm:text_lm",
+        "fbsource//third-party/pypi/accelerate:accelerate",
+        "fbsource//third-party/pypi/huggingface-hub:huggingface-hub",
         "fbsource//third-party/pypi/safetensors:safetensors",
         "fbsource//third-party/pypi/transformers:transformers",
         "//pytorch/ao:torchao",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "source_metadata",
+    srcs = ["source_metadata.py"],
+    deps = [
+        "fbsource//third-party/pypi/huggingface-hub:huggingface-hub",
+        "fbsource//third-party/pypi/transformers:transformers",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_test,
+    name = "test_source_metadata",
+    srcs = ["test_source_metadata.py"],
+    deps = [
+        ":source_metadata",
+        "fbsource//third-party/pypi/gguf:gguf",
+        "fbsource//third-party/pypi/huggingface-hub:huggingface-hub",
     ],
 )
 
@@ -47,7 +81,13 @@ fbcode_target(
     deps = [
         ":export_hf_llm_lib",
         "//caffe2:torch",
+        "//executorch/backends/native:lib",
+        "//executorch/exir:lib",
+        "//executorch/exir/_serialize:ptn",
+        "//executorch/extension/llm/export:gguf",
+        "//pytorch/ao:torchao",
         "fbsource//third-party/pypi/gguf:gguf",
+        "fbsource//third-party/pypi/huggingface-hub:huggingface-hub",
         "fbsource//third-party/pypi/transformers:transformers",
     ],
 )
@@ -88,5 +128,6 @@ fbcode_target(
         "//executorch/extension/llm/export:gguf",
         "//executorch/extension/llm/export:quant",
         "fbsource//third-party/pypi/gguf:gguf",
+        "fbsource//third-party/pypi/transformers:transformers",
     ],
 )

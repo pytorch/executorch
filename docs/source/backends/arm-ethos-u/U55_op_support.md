@@ -6,11 +6,11 @@ This page lists Ethos-U55-supported PyTorch APIs and the dtype and quantization 
 
 `8x8` means 8-bit activations and 8-bit weights. `16x8` means 16-bit activations and 8-bit weights. `8x4` means 8-bit activations and 4-bit weights.
 
-Total supported PyTorch APIs: **107**.
+Total supported PyTorch APIs: **108**.
 
 | PyTorch API | Support profile | DType | Quantization mode |
 | --- | --- | --- | --- |
-| `torch.abs` | INT | `INT8` | 8x8 |
+| `torch.abs` | INT | `INT8`, `INT16` | 8x8, 16x8 |
 | `torch.acos` | INT | `INT8` | 8x8 |
 | `torch.acosh` | INT | `INT8` | 8x8 |
 | `torch.add` / `+` | INT | `INT8`, `INT16` | 8x8, 16x8 |
@@ -77,6 +77,7 @@ Total supported PyTorch APIs: **107**.
 | `torch.nn.Hardtanh` / `torch.nn.functional.hardtanh` | INT | `INT8` | 8x8 |
 | `torch.nn.LeakyReLU` / `torch.nn.functional.leaky_relu` | INT | `INT8` | 8x8 |
 | `torch.nn.Linear` / `torch.nn.functional.linear` | INT | `INT8`, `INT16` | 8x8, 16x8 |
+| `torch.nn.Mish` / `torch.nn.functional.mish` | INT | `INT8` | 8x8 |
 | `torch.nn.SiLU` / `torch.nn.functional.silu` | INT | `INT8` | 8x8 |
 | `torch.ones` | INT | `INT8` | 8x8 |
 | `torch.permute` / `torch.Tensor.permute` | INT | `INT8`, `INT16` | 8x8, 16x8 |

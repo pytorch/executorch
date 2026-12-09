@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from typing import Any
 
 import torch
+from executorch.backends.arm._passes.tosa_lowering_utils import rescale_parameters
 from executorch.backends.arm.tosa.mapping import TosaSpecialDtype
 from executorch.backends.transforms.propagate_view_copy_permute_pass import (
     PropagateViewCopyPermuteDownPass as _DownPass,
@@ -116,8 +117,18 @@ class TosaPropagationOverrides(_BasePass):
                 )
         return super().is_swappable(next_node)
 
-    def is_multi_input_elementwise(self, node: torch.fx.Node) -> bool:
-        return node.target == exir_ops.backend.tosa.TABLE.default
+    def is_backend_elementwise(self, node: torch.fx.Node) -> bool:
+        return node.target == exir_ops.backend.tosa.TABLE.default or (
+            node.target == exir_ops.backend.tosa.RESCALE.default
+            and self._is_per_tensor_rescale(node)
+        )
+
+    def _layout_dependent_inputs(
+        self, node: torch.fx.Node, rank: int
+    ) -> list[torch.fx.Node]:
+        if node.target == exir_ops.backend.tosa.TABLE.default:
+            return list(node.all_input_nodes[:1])
+        return super()._layout_dependent_inputs(node, rank)
 
     def blocks_crossing(self, node: torch.fx.Node) -> bool:
         return node.target == exir_ops.backend.tosa.SCATTER.default
@@ -125,8 +136,6 @@ class TosaPropagationOverrides(_BasePass):
     def is_elementwise(self, node: torch.fx.Node) -> bool:
         if node.target == exir_ops.backend.tosa.RESCALE.default:
             return self._is_per_tensor_rescale(node)
-        if node.target == exir_ops.backend.tosa.TABLE.default:
-            return True
         return super().is_elementwise(node)
 
     def _is_per_tensor_rescale(self, node: torch.fx.Node) -> bool:
@@ -140,7 +149,7 @@ class TosaPropagationOverrides(_BasePass):
             special_dtype_key
         ):
             return False
-        scales = node.args[2]
+        scales = rescale_parameters(node)[0]
         return not isinstance(scales, Sequence) or len(scales) == 1
 
 

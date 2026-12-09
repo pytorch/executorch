@@ -19,6 +19,7 @@
 #include <executorch/runtime/platform/log.h>
 #include <executorch/runtime/platform/platform.h>
 #include <executorch/runtime/platform/runtime.h>
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <iostream>
@@ -60,8 +61,6 @@ class TensorHybrid : public facebook::jni::HybridClass<TensorHybrid> {
 
   static facebook::jni::local_ref<TensorHybrid::javaobject>
   newJTensorFromTensor(const executorch::aten::Tensor& tensor) {
-    // Java wrapper currently only supports contiguous tensors.
-
     const auto scalarType = tensor.scalar_type();
     if (scalar_type_to_java_dtype.count(scalarType) == 0) {
       std::stringstream ss;
@@ -83,6 +82,22 @@ class TensorHybrid : public facebook::jni::HybridClass<TensorHybrid> {
     jTensorShape->setRegion(
         0, tensor_shape_vec.size(), tensor_shape_vec.data());
 
+    std::vector<jint> dim_order_vec;
+    dim_order_vec.reserve(tensor_shape_vec.size());
+    const auto tensor_dim_order = tensor.dim_order();
+    if (tensor_dim_order.size() == tensor_shape_vec.size()) {
+      for (const auto& d : tensor_dim_order) {
+        dim_order_vec.push_back(static_cast<jint>(d));
+      }
+    } else {
+      for (size_t i = 0; i < tensor_shape_vec.size(); ++i) {
+        dim_order_vec.push_back(static_cast<jint>(i));
+      }
+    }
+    facebook::jni::local_ref<facebook::jni::JArrayInt> jDimOrder =
+        facebook::jni::make_int_array(dim_order_vec.size());
+    jDimOrder->setRegion(0, dim_order_vec.size(), dim_order_vec.data());
+
     static auto cls = TensorHybrid::javaClassStatic();
     // Note: this is safe as long as the data stored in tensor is valid; the
     // data won't go out of scope as long as the Method for the inference is
@@ -97,10 +112,16 @@ class TensorHybrid : public facebook::jni::HybridClass<TensorHybrid> {
         cls->getStaticMethod<facebook::jni::local_ref<TensorHybrid::javaobject>(
             facebook::jni::alias_ref<facebook::jni::JByteBuffer>,
             facebook::jni::alias_ref<jlongArray>,
+            facebook::jni::alias_ref<facebook::jni::JArrayInt>,
             jint,
             facebook::jni::alias_ref<jhybriddata>)>("nativeNewTensor");
     return jMethodNewTensor(
-        cls, jTensorBuffer, jTensorShape, jdtype, makeCxxInstance(tensor));
+        cls,
+        jTensorBuffer,
+        jTensorShape,
+        jDimOrder,
+        jdtype,
+        makeCxxInstance(tensor));
   }
 
   static TensorPtr newTensorFromJTensor(
@@ -111,6 +132,10 @@ class TensorHybrid : public facebook::jni::HybridClass<TensorHybrid> {
 
     static const auto shapeField = cls->getField<jlongArray>("shape");
     auto jshape = jtensor->getFieldValue(shapeField);
+
+    static const auto dimOrderField =
+        cls->getField<facebook::jni::JArrayInt>("dimOrder");
+    auto jdim_order = jtensor->getFieldValue(dimOrderField);
 
     static auto dataBufferMethod = cls->getMethod<
         facebook::jni::local_ref<facebook::jni::JBuffer::javaobject>()>(
@@ -131,6 +156,29 @@ class TensorHybrid : public facebook::jni::HybridClass<TensorHybrid> {
     for (int i = rank - 1; i >= 0; --i) {
       numel *= shapeArr[i];
     }
+
+    std::vector<executorch::aten::DimOrderType> dim_order_vec;
+    dim_order_vec.reserve(rank);
+    if (!jdim_order || jdim_order->size() != rank) {
+      jni_helper::throwExecutorchException(
+          static_cast<uint32_t>(Error::InvalidArgument),
+          "Tensor dim_order size must match shape size");
+      return nullptr;
+    }
+    const auto dimOrderArr = jdim_order->getRegion(0, rank);
+    std::vector<char> seen_dim(rank, 0);
+    for (int i = 0; i < rank; i++) {
+      const jint d = dimOrderArr[i];
+      if (d < 0 || d >= static_cast<jint>(rank) || seen_dim[d] != 0) {
+        jni_helper::throwExecutorchException(
+            static_cast<uint32_t>(Error::InvalidArgument),
+            "Tensor dim_order must be a permutation of shape dimensions");
+        return nullptr;
+      }
+      seen_dim[d] = 1;
+      dim_order_vec.push_back(static_cast<executorch::aten::DimOrderType>(d));
+    }
+
     JNIEnv* jni = facebook::jni::Environment::current();
     if (java_dtype_to_scalar_type.count(jdtype) == 0) {
       std::stringstream ss;
@@ -163,8 +211,12 @@ class TensorHybrid : public facebook::jni::HybridClass<TensorHybrid> {
           static_cast<uint32_t>(Error::InvalidArgument), ss.str().c_str());
       return nullptr;
     }
-    return from_blob(
-        jni->GetDirectBufferAddress(jbuffer.get()), shape_vec, scalar_type);
+    return for_blob(
+               jni->GetDirectBufferAddress(jbuffer.get()),
+               shape_vec,
+               scalar_type)
+        .dim_order(std::move(dim_order_vec))
+        .make_tensor_ptr();
   }
 
  private:
@@ -285,6 +337,29 @@ class ExecuTorchJni : public facebook::jni::HybridClass<ExecuTorchJni> {
         optionValues);
   }
 
+  static facebook::jni::local_ref<jhybriddata> initHybridWithTypedOptions(
+      facebook::jni::alias_ref<jclass>,
+      facebook::jni::alias_ref<jstring> modelPath,
+      jint loadMode,
+      jint numThreads,
+      facebook::jni::alias_ref<facebook::jni::JArrayClass<jstring>>
+          backendNames,
+      facebook::jni::alias_ref<facebook::jni::JArrayClass<jstring>> optionKeys,
+      facebook::jni::alias_ref<facebook::jni::JArrayInt> optionTypes,
+      facebook::jni::alias_ref<facebook::jni::JArrayInt> optionIntValues,
+      facebook::jni::alias_ref<facebook::jni::JArrayClass<jstring>>
+          optionStringValues) {
+    return makeCxxInstance(
+        modelPath,
+        loadMode,
+        numThreads,
+        backendNames,
+        optionKeys,
+        optionTypes,
+        optionIntValues,
+        optionStringValues);
+  }
+
   ExecuTorchJni(
       facebook::jni::alias_ref<jstring> modelPath,
       jint loadMode,
@@ -352,10 +427,6 @@ class ExecuTorchJni : public facebook::jni::HybridClass<ExecuTorchJni> {
       facebook::jni::alias_ref<facebook::jni::JArrayClass<jstring>> optionKeys,
       facebook::jni::alias_ref<facebook::jni::JArrayInt> optionValues)
       : ExecuTorchJni(modelPath, loadMode, numThreads) {
-    // Group entries by backend; the grouped vectors back the map's Spans, so
-    // they must outlive the load() call (which deep-copies).
-    std::map<std::string, std::vector<executorch::runtime::BackendOption>>
-        grouped;
     const size_t count = backendNames->size();
     if (optionKeys->size() != count || optionValues->size() != count) {
       executorch::jni_helper::throwExecutorchException(
@@ -364,6 +435,92 @@ class ExecuTorchJni : public facebook::jni::HybridClass<ExecuTorchJni> {
       return;
     }
     auto values = optionValues->pin();
+    load_with_backend_options(
+        backendNames,
+        optionKeys,
+        [&](size_t i, executorch::runtime::BackendOption& option) {
+          option.value = static_cast<int>(values[i]);
+          return true;
+        });
+  }
+
+  ExecuTorchJni(
+      facebook::jni::alias_ref<jstring> modelPath,
+      jint loadMode,
+      jint numThreads,
+      facebook::jni::alias_ref<facebook::jni::JArrayClass<jstring>>
+          backendNames,
+      facebook::jni::alias_ref<facebook::jni::JArrayClass<jstring>> optionKeys,
+      facebook::jni::alias_ref<facebook::jni::JArrayInt> optionTypes,
+      facebook::jni::alias_ref<facebook::jni::JArrayInt> optionIntValues,
+      facebook::jni::alias_ref<facebook::jni::JArrayClass<jstring>>
+          optionStringValues)
+      : ExecuTorchJni(modelPath, loadMode, numThreads) {
+    const size_t count = backendNames->size();
+    if (optionKeys->size() != count || optionTypes->size() != count ||
+        optionIntValues->size() != count ||
+        optionStringValues->size() != count) {
+      executorch::jni_helper::throwExecutorchException(
+          static_cast<uint32_t>(Error::InvalidArgument),
+          "backend option arrays must have equal length");
+      return;
+    }
+    auto types = optionTypes->pin();
+    auto int_values = optionIntValues->pin();
+    load_with_backend_options(
+        backendNames,
+        optionKeys,
+        [&](size_t i, executorch::runtime::BackendOption& option) {
+          switch (types[i]) {
+            case kBackendOptionTypeInt:
+              option.value = static_cast<int>(int_values[i]);
+              return true;
+            case kBackendOptionTypeBool:
+              option.value = int_values[i] != 0;
+              return true;
+            case kBackendOptionTypeString: {
+              const std::string value =
+                  optionStringValues->getElement(i)->toStdString();
+              if (value.size() >= executorch::runtime::kMaxOptionValueLength) {
+                executorch::jni_helper::throwExecutorchException(
+                    static_cast<uint32_t>(Error::InvalidArgument),
+                    std::string("backend option value too long for key: ") +
+                        option.key);
+                return false;
+              }
+              std::array<char, executorch::runtime::kMaxOptionValueLength>
+                  chars{};
+              value.copy(chars.data(), value.size());
+              option.value = chars;
+              return true;
+            }
+            default:
+              executorch::jni_helper::throwExecutorchException(
+                  static_cast<uint32_t>(Error::InvalidArgument),
+                  std::string("unknown backend option type for key: ") +
+                      option.key);
+              return false;
+          }
+        });
+  }
+
+ private:
+  // Must match the type tags in BackendOptionsMap.kt.
+  static constexpr jint kBackendOptionTypeInt = 0;
+  static constexpr jint kBackendOptionTypeBool = 1;
+  static constexpr jint kBackendOptionTypeString = 2;
+
+  template <typename SetValue>
+  void load_with_backend_options(
+      facebook::jni::alias_ref<facebook::jni::JArrayClass<jstring>>
+          backendNames,
+      facebook::jni::alias_ref<facebook::jni::JArrayClass<jstring>> optionKeys,
+      SetValue set_value) {
+    // Group entries by backend; the grouped vectors back the map's Spans, so
+    // they must outlive the load() call (which deep-copies).
+    std::map<std::string, std::vector<executorch::runtime::BackendOption>>
+        grouped;
+    const size_t count = backendNames->size();
     for (size_t i = 0; i < count; ++i) {
       executorch::runtime::BackendOption option{};
       const std::string key = optionKeys->getElement(i)->toStdString();
@@ -378,7 +535,9 @@ class ExecuTorchJni : public facebook::jni::HybridClass<ExecuTorchJni> {
           key.c_str(),
           executorch::runtime::kMaxOptionKeyLength - 1);
       option.key[executorch::runtime::kMaxOptionKeyLength - 1] = '\0';
-      option.value = static_cast<int>(values[i]);
+      if (!set_value(i, option)) {
+        return;
+      }
       grouped[backendNames->getElement(i)->toStdString()].push_back(option);
     }
 
@@ -404,6 +563,7 @@ class ExecuTorchJni : public facebook::jni::HybridClass<ExecuTorchJni> {
     }
   }
 
+ public:
   facebook::jni::local_ref<facebook::jni::JArrayClass<JEValue>> execute(
       facebook::jni::alias_ref<jstring> methodName,
       facebook::jni::alias_ref<
@@ -587,7 +747,7 @@ class ExecuTorchJni : public facebook::jni::HybridClass<ExecuTorchJni> {
          << "]";
 
       jni_helper::throwExecutorchException(
-          static_cast<uint32_t>(Error::InvalidArgument), ss.str());
+          static_cast<uint32_t>(names_result.error()), ss.str());
       return {};
     }
     const auto& methods = names_result.get();
@@ -642,6 +802,9 @@ class ExecuTorchJni : public facebook::jni::HybridClass<ExecuTorchJni> {
         makeNativeMethod("initHybrid", ExecuTorchJni::initHybrid),
         makeNativeMethod(
             "initHybridWithOptions", ExecuTorchJni::initHybridWithOptions),
+        makeNativeMethod(
+            "initHybridWithTypedOptions",
+            ExecuTorchJni::initHybridWithTypedOptions),
         makeNativeMethod("executeNative", ExecuTorchJni::execute),
         makeNativeMethod("loadMethodNative", ExecuTorchJni::load_method),
         makeNativeMethod("readLogBufferNative", ExecuTorchJni::readLogBuffer),

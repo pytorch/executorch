@@ -31,6 +31,8 @@ fi
 
 bash .ci/scripts/tests/vulkan/test_vulkan_cmake_package.sh
 
+source .ci/scripts/setup-hf-cache.sh
+
 # Run pytest with coverage
 pytest -n auto --cov=./ --cov-report=xml
 # Run gtest

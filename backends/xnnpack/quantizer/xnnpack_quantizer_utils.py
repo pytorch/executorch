@@ -5,6 +5,7 @@
 
 # mypy: allow-untyped-defs
 import itertools
+import operator
 from typing import Callable, Optional
 
 import torch
@@ -12,6 +13,7 @@ import torch.nn.functional as F
 from executorch.backends.xnnpack.utils.utils import (
     get_groups_from_conv,
     is_depthwise_conv,
+    why_not_x2_nearest_upsample,
 )
 from torch._subclasses import FakeTensor
 from torch.fx import Node
@@ -239,6 +241,11 @@ def _annotate_linear_relu(
     return annotated_partitions
 
 
+def _is_1d_or_2d_conv(weight_shape: Optional[torch.Size]) -> bool:
+    # XNNPACK runs no other convs.
+    return weight_shape is None or len(weight_shape) <= 4
+
+
 def _do_annotate_conv(
     gm: torch.fx.GraphModule,
     quantization_config: Optional[QuantizationConfig],
@@ -273,9 +280,11 @@ def _do_annotate_conv(
         assert isinstance(weight, Node)
         weight_qspec = get_weight_qspec(quantization_config)
         num_groups = get_groups_from_conv(conv_node)
+        weight_shape = getattr(weight.meta.get("val", None), "shape", None)
 
         # skip if transposed conv has more than 1 group
         skip = skip or (is_conv_transpose and num_groups != 1)
+        skip = skip or not _is_1d_or_2d_conv(weight_shape)
 
         if is_conv_transpose:
             # transposed convs per output channel quantization
@@ -290,8 +299,6 @@ def _do_annotate_conv(
 
         # Only annotate dynamically quantized conv if it's 2D and not depthwise
         if is_dynamic:
-            weight_val = weight.meta.get("val", None)
-            weight_shape = getattr(weight_val, "shape", None)
             # Skip if not a 4D weight tensor (i.e. not conv2d)
             skip = skip or (weight_shape is not None and len(weight_shape) != 4)
             # Skip if depthwise (default to groups=1 since it's not an arg)
@@ -355,6 +362,7 @@ def _do_annotate_conv_relu(
         assert isinstance(weight, Node)
         weight_qspec = get_weight_qspec(quantization_config)
         groups = get_groups_from_conv(conv_node)
+        weight_shape = getattr(weight.meta.get("val", None), "shape", None)
         if is_conv_transpose:
             # transposed convs per output channel quantization
             weight_qspec = change_quantization_config(weight_qspec, ch_axis=1)
@@ -370,7 +378,7 @@ def _do_annotate_conv_relu(
         if _is_annotated(partition):
             continue
 
-        if is_conv_transpose and groups != 1:
+        if (is_conv_transpose and groups != 1) or not _is_1d_or_2d_conv(weight_shape):
             continue
 
         if filter_fn and not filter_fn(conv_node):
@@ -724,6 +732,44 @@ def _annotate_adaptive_avg_pool2d(
             output_qspec=output_act_qspec,
             _annotated=True,
         )
+    return annotated_partitions
+
+
+@register_annotator("upsample_nearest2d")
+def _annotate_upsample_nearest2d(
+    gm: torch.fx.GraphModule,
+    quantization_config: Optional[QuantizationConfig],
+    filter_fn: Optional[Callable[[Node], bool]] = None,
+) -> Optional[list[list[Node]]]:
+    """Nearest upsampling only copies values, so its output shares the
+    input's quantization parameters. Only the x2 case XNNPACK lowers is
+    annotated; any other stays a float op outside the delegate."""
+    annotated_partitions = []
+    for node in gm.graph.nodes:
+        if node.target != torch.ops.aten.upsample_nearest2d.vec:
+            continue
+        if _is_annotated([node]) or (filter_fn and not filter_fn(node)):
+            continue
+        if why_not_x2_nearest_upsample(node) is not None:
+            continue
+
+        input_act = node.args[0]
+        assert isinstance(input_act, Node)
+        if (
+            Q_ANNOTATION_KEY not in input_act.meta
+            or not input_act.meta[Q_ANNOTATION_KEY]._annotated
+            or input_act.meta[Q_ANNOTATION_KEY].output_qspec is None
+        ):
+            input_act_qspec = get_input_act_qspec(quantization_config)
+        else:
+            input_act_qspec = SharedQuantizationSpec(input_act)
+
+        node.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
+            input_qspec_map={input_act: input_act_qspec},
+            output_qspec=SharedQuantizationSpec((input_act, node)),
+            _annotated=True,
+        )
+        annotated_partitions.append([node])
     return annotated_partitions
 
 
@@ -1109,8 +1155,17 @@ def _is_share_obs_or_fq_op(op: Callable) -> bool:
         torch.ops.aten.permute.default,
         torch.ops.aten.permute_copy.default,
         torch.ops.aten.transpose.int,
+        torch.ops.aten.transpose_copy.int,
+        torch.ops.aten.t.default,
+        torch.ops.aten.t_copy.default,
+        torch.ops.aten.swapaxes.default,
+        torch.ops.aten.swapdims.default,
+        torch.ops.aten.squeeze.default,
         torch.ops.aten.squeeze.dim,
+        torch.ops.aten.squeeze.dims,
+        torch.ops.aten.squeeze_copy.default,
         torch.ops.aten.squeeze_copy.dim,
+        torch.ops.aten.squeeze_copy.dims,
         # TODO: remove?
         torch.ops.aten.adaptive_avg_pool2d.default,
         torch.ops.aten.view_copy.default,
@@ -1118,6 +1173,9 @@ def _is_share_obs_or_fq_op(op: Callable) -> bool:
         torch.ops.aten.reshape.default,
         torch.ops.aten.slice.Tensor,
         torch.ops.aten.slice_copy.Tensor,
+        torch.ops.aten.split.Tensor,
+        torch.ops.aten.split_with_sizes.default,
+        torch.ops.aten.split_with_sizes_copy.default,
         torch.ops.aten.flatten.using_ints,
         # Identity once not training, which is how a quantized model is deployed.
         torch.ops.aten.dropout.default,
@@ -1168,6 +1226,11 @@ def propagate_annotation(model: torch.fx.GraphModule) -> None:
             output_qspec=shared_qspec,
             _annotated=True,
         )
+        for user in n.users:
+            if user.target == operator.getitem:
+                user.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
+                    output_qspec=shared_qspec, _annotated=True
+                )
 
 
 # TODO: make the list of ops customizable

@@ -9,11 +9,13 @@
 import copy
 import unittest
 from typing import Any, Dict
+from unittest.mock import patch
 
 import torch
 from executorch.exir import EdgeCompileConfig, ExecutorchBackendConfig
 from executorch.exir.backend.test.op_partitioner_demo import (
     AddMulPartitionerDemo,
+    AllNodesPartitionerDemo,
     NonDecompTestPartitioner,
 )
 from executorch.exir.dialects._ops import ops as exir_ops
@@ -344,6 +346,114 @@ class TestProgramManagers(unittest.TestCase):
                 return x * 2
 
         to_edge(export(M(), (torch.randn(4),))).to_executorch()
+
+    def test_sort(self):
+        class Sort(torch.nn.Module):
+            def forward(self, x):
+                values, indices = torch.sort(x, descending=True, stable=True)
+                return torch.sort(x).values, values, indices
+
+        model = Sort()
+        x = torch.tensor([[2.0, 1.0], [0.0, -1.0]]).repeat(1, 16)
+        program = to_edge(export(model, (x,))).to_executorch()
+        stable_sorts = program.exported_program().graph.find_nodes(
+            op="call_function", target=torch.ops.aten.sort.values_stable
+        )
+        self.assertEqual(len(stable_sorts), 1)
+        self.assertIs(stable_sorts[0].kwargs["stable"], True)
+        module = _load_for_executorch_from_buffer(program.buffer)
+        torch.testing.assert_close(tuple(module.forward((x,))), model(x))
+
+    def test_embedding_bag_frozen_weight(self):
+        model = torch.nn.EmbeddingBag(10, 3, mode="sum").requires_grad_(False)
+        inputs = (torch.tensor([1, 2, 4, 5, 4, 3]), torch.tensor([0, 2, 4]))
+        executorch_module = _load_for_executorch_from_buffer(
+            to_edge(export(model, inputs)).to_executorch().buffer
+        )
+        self.assertTrue(
+            torch.allclose(
+                executorch_module.run_method("forward", inputs)[0], model(*inputs)
+            )
+        )
+
+    def test_embedding_bag_int32_offsets(self):
+        # Export allocates the auxiliary outputs with the offsets dtype.
+        inputs = (
+            torch.tensor([1, 2, 4, 5, 4, 3]),
+            torch.tensor([0, 2, 4], dtype=torch.int32),
+        )
+        for mode in ("sum", "mean", "max"):
+            with self.subTest(mode=mode):
+                model = torch.nn.EmbeddingBag(10, 3, mode=mode)
+                executorch_module = _load_for_executorch_from_buffer(
+                    to_edge(export(model, inputs)).to_executorch().buffer
+                )
+                self.assertTrue(
+                    torch.allclose(
+                        executorch_module.run_method("forward", inputs)[0],
+                        model(*inputs),
+                    )
+                )
+
+    def test_antialiased_resize(self):
+        class Resize(torch.nn.Module):
+            def forward(self, x):
+                return (
+                    F.interpolate(x, size=(24, 18), mode="bicubic", antialias=True),
+                    F.interpolate(
+                        x, scale_factor=(1.75, 0.45), mode="bicubic", antialias=True
+                    ),
+                    F.interpolate(
+                        x,
+                        scale_factor=(0.4, 1.3),
+                        mode="bicubic",
+                        align_corners=True,
+                        antialias=True,
+                    ),
+                )
+
+        generator = torch.Generator().manual_seed(0)
+
+        def image(h, w, dtype, memory_format=torch.contiguous_format):
+            if dtype == torch.uint8:
+                t = torch.randint(
+                    0, 256, (1, 3, h, w), dtype=dtype, generator=generator
+                )
+            else:
+                t = torch.randn(1, 3, h, w, generator=generator)
+            return t.to(memory_format=memory_format)
+
+        dims = {"x": {2: Dim("h", min=8, max=64), 3: Dim("w", min=8, max=64)}}
+        sizes = [(24, 32), (64, 64)]
+        cases = []
+        for dtype in (torch.float32, torch.uint8):
+            cases.append((None, [image(24, 32, dtype)]))
+            for f in (torch.contiguous_format, torch.channels_last):
+                cases.append((dims, [image(h, w, dtype, f) for h, w in sizes]))
+        for dynamic_shapes, inputs in cases:
+            edge = to_edge(
+                export(Resize(), (inputs[0],), dynamic_shapes=dynamic_shapes)
+            )
+            # The op stays whole and runs on its portable kernel.
+            self.assertEqual(
+                self._count_nodes(
+                    edge.exported_program().graph_module,
+                    [exir_ops.edge.aten._upsample_bicubic2d_aa.default],
+                ),
+                3,
+            )
+            program = _load_for_executorch_from_buffer(edge.to_executorch().buffer)
+            for t in inputs:
+                with self.subTest(
+                    dtype=t.dtype,
+                    dynamic=dynamic_shapes is not None,
+                    shape=t.shape,
+                    channels_last=t.is_contiguous(memory_format=torch.channels_last),
+                ):
+                    # uint8 follows ATen's fixed-point path exactly.
+                    tol = 0 if t.dtype == torch.uint8 else 1e-5
+                    for actual, expected in zip(program.forward((t,)), Resize()(t)):
+                        torch.testing.assert_close(actual, expected, atol=tol, rtol=tol)
 
     def test_float_sym_max_min_rejected(self):
         # The runtime's sym_max and sym_min kernels only take ints.
@@ -764,6 +874,98 @@ class TestProgramManagers(unittest.TestCase):
 
         self._test_model_with_non_decomp_partitioner(TestLSTM())
 
+    def test_to_edge_transform_and_lower_complex_rotary_embedding(self):
+        class Rope(torch.nn.Module):
+            def __init__(self, precision):
+                super().__init__()
+                self.precision = precision
+                angles = torch.outer(torch.arange(16.0), torch.rand(4)).to(precision)
+                self.register_buffer(
+                    "freqs", torch.polar(torch.ones_like(angles), angles)
+                )
+
+            def forward(self, x, shift, gain):
+                # Export asserts the dtype of a tensor that .to() reads.
+                freqs = self.freqs.to(x.device)[: x.shape[1]]
+                pairs = torch.view_as_complex(
+                    x.to(self.precision).unflatten(-1, (-1, 2))
+                )
+                # Factors with no dims keep the precision of their product.
+                # Each product casts its inputs, so only a last product shows
+                # a wrong dtype: the outputs end with a complex factor, and a
+                # real one on either side.
+                turn = torch.polar(gain, gain)
+                spin = turn * shift
+                rotated = (
+                    pairs * 0.5 * freqs * shift.to(freqs.dtype) * gain * spin * turn
+                )
+                # Views of the pair keep the dims of the complex tensor.
+                rotated = rotated.transpose(0, 1).reshape(x.shape[1], -1)
+                return (
+                    torch.view_as_real(rotated).flatten(-2),
+                    torch.view_as_real(spin * gain),
+                    torch.view_as_real(gain * spin),
+                )
+
+        shift, gain = torch.randn(4), torch.tensor(0.5).double()
+        length = Dim("length", min=2, max=16)
+        for precision in (torch.float32, torch.float64):
+            with self.subTest(precision=precision):
+                model = Rope(precision)
+                exported = export(
+                    model,
+                    (torch.randn(2, 8, 8), shift, gain),
+                    dynamic_shapes=({1: length}, None, None),
+                )
+                edge = to_edge_transform_and_lower(exported)
+                program = _load_for_executorch_from_buffer(edge.to_executorch().buffer)
+                for x in (torch.randn(2, 8, 8), torch.randn(2, 5, 8)):
+                    torch.testing.assert_close(
+                        tuple(program.forward((x, shift, gain))),
+                        model(x, shift, gain),
+                    )
+
+    def test_to_edge_transform_and_lower_keeps_complex_tensors_of_its_input(self):
+        class Rope(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                angles = torch.outer(torch.arange(8.0), torch.rand(4))
+                freqs = torch.polar(torch.ones_like(angles), angles)
+                # The pass writes both to the constants and to the state of
+                # the program it lowers.
+                self.register_buffer("freqs", freqs, persistent=False)
+                self.phase = torch.polar(torch.ones(4), torch.rand(4))
+                self.register_buffer("turn", torch.polar(torch.ones(4), torch.rand(4)))
+
+            def forward(self, x):
+                pairs = torch.view_as_complex(x.unflatten(-1, (-1, 2)))
+                rotated = pairs * self.freqs * self.phase * self.turn
+                return torch.view_as_real(rotated).flatten(-2)
+
+        model = Rope()
+        x = torch.randn(2, 8, 8)
+        exported = export(model, (x,))
+
+        def tensors():
+            return [*exported.constants.values(), *exported.state_dict.values()]
+
+        self.assertEqual(len(tensors()), 3)
+        to_edge_transform_and_lower(exported)
+        self.assertTrue(all(t.is_complex() for t in tensors()))
+        torch.testing.assert_close(exported.module()(x), model(x))
+
+    def test_to_edge_transform_and_lower_keeps_complex_kernels(self):
+        class Spectrum(torch.nn.Module):
+            def forward(self, x):
+                return torch.view_as_real(torch.fft.rfft(x))
+
+        # A program with complex ops that the pass cannot rewrite but the
+        # portable kernels support still lowers.
+        x = torch.randn(2, 16)
+        edge = to_edge_transform_and_lower(export(Spectrum(), (x,)))
+        program = _load_for_executorch_from_buffer(edge.to_executorch().buffer)
+        torch.testing.assert_close(program.forward((x,))[0], Spectrum()(x))
+
     def test_to_edge_transform_and_lower_with_exception(self):
         class TestLinear(torch.nn.Module):
             def __init__(self):
@@ -878,6 +1080,36 @@ class TestProgramManagers(unittest.TestCase):
             program, ops_not_to_decompose, expected_non_decomposed_edge_ops
         )
 
+    def test_to_edge_leaves_the_preserve_ops_list_unchanged(self):
+        model = TestLinear()
+        program = torch.export.export(model, model._get_random_inputs(), strict=True)
+        preserve_ops = [torch.ops.aten.linear.default]
+
+        for _ in range(2):
+            to_edge(
+                program, compile_config=EdgeCompileConfig(preserve_ops=preserve_ops)
+            )
+
+        self.assertEqual(preserve_ops, [torch.ops.aten.linear.default])
+
+    def test_edge_program_manager_leaves_the_exception_list_unchanged(self):
+        model = TestLinear()
+        program = torch.export.export(model, model._get_random_inputs(), strict=True)
+        edge_program = to_edge(program).exported_program()
+        exception_list = [torch.ops.aten._linalg_svd.default]
+
+        EdgeProgramManager(
+            edge_program,
+            compile_config=EdgeCompileConfig(
+                _core_aten_ops_exception_list=[
+                    torch.ops.aten.linalg_vector_norm.default
+                ]
+            ),
+            core_aten_ops_exception_list=exception_list,
+        )
+
+        self.assertEqual(exception_list, [torch.ops.aten._linalg_svd.default])
+
     def test_to_edge_with_partial_ops_preserved(self):
         model = TestLinearSDPACombined()
         program = torch.export.export(model, model._get_random_inputs(), strict=True)
@@ -959,6 +1191,129 @@ class TestProgramManagers(unittest.TestCase):
         )
         self.assertEqual(addmm_count, 0)
 
+    def test_to_edge_promotes_mixed_dtype_tensor_lists(self):
+        class Cat(torch.nn.Module):
+            def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+                return torch.cat([x, y, x])
+
+        class Stack(torch.nn.Module):
+            def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+                return torch.stack([x, y, x])
+
+        class CatWithEmpty(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                empty = torch.empty(0, 3, dtype=torch.float64)
+                return torch.cat([empty, x])
+
+        bf16 = torch.randn(2, 3, dtype=torch.bfloat16)
+        f32 = torch.randn(2, 3)
+        i32 = torch.randint(-9, 9, (2, 3), dtype=torch.int32)
+        cat = exir_ops.edge.aten.cat.default
+        stack = exir_ops.edge.aten.stack.default
+        cast = exir_ops.edge.dim_order_ops._to_dim_order_copy.default
+        # Without preserving it, stack would decompose into cat.
+        config = EdgeCompileConfig(preserve_ops=[torch.ops.aten.stack.default])
+        for module, op, inputs, dtype in (
+            # The repeated bfloat16 input is cast once.
+            (Cat(), cat, (bf16, f32), torch.float32),
+            (Stack(), stack, (bf16, f32), torch.float32),
+            # Only an input after the first one has another dtype.
+            (Cat(), cat, (f32, i32), torch.float32),
+            # An earlier pass drops the empty float64 input, which still decides
+            # the output dtype.
+            (CatWithEmpty(), cat, (bf16,), torch.float64),
+        ):
+            with self.subTest(
+                module=type(module).__name__, dtypes=[t.dtype for t in inputs]
+            ):
+                edge = to_edge(
+                    export(module, inputs, strict=True), compile_config=config
+                )
+                graph_module = edge.exported_program().graph_module
+                node = next(n for n in graph_module.graph.nodes if n.target == op)
+                self.assertEqual({t.meta["val"].dtype for t in node.args[0]}, {dtype})
+                self.assertEqual(self._count_nodes(graph_module, [cast]), 1)
+                torch.testing.assert_close(
+                    edge.exported_program().module()(*inputs), module(*inputs)
+                )
+
+    def test_to_edge_mixed_dtype_native_layer_norm(self):
+        class LayerNorm(torch.nn.Module):
+            def forward(self, x, weight, bias):
+                out, mean, rstd = torch.native_layer_norm(x, [2], weight, bias, 1e-5)
+                return out, mean, rstd, mean * rstd, torch.cat([mean, rstd])
+
+        model = LayerNorm()
+        weight = torch.tensor([1.0003, 0.9997])
+        bias = torch.tensor([1.0002, -1.0002])
+        for dtype, w, b in (
+            (torch.bfloat16, weight, bias),
+            (torch.float16, weight, None),
+            (torch.bfloat16, None, bias),
+            (torch.bfloat16, None, None),
+        ):
+            with self.subTest(dtype=dtype, weight=w, bias=b):
+                x = torch.tensor([[-0.25, 1.5], [2.5, -3.0]], dtype=dtype)
+                inputs = (x, w, b)
+                edge = to_edge(export(model, inputs))
+                program = _load_for_executorch_from_buffer(edge.to_executorch().buffer)
+                torch.testing.assert_close(
+                    tuple(program.forward(inputs)), model(*inputs)
+                )
+
+    def test_to_edge_transform_and_lower_layer_norm(self):
+        cast = exir_ops.edge.dim_order_ops._to_dim_order_copy.default
+        for dtype in (torch.bfloat16, torch.float16):
+            for affine_dtype in (torch.float32, dtype):
+                with self.subTest(dtype=dtype, affine_dtype=affine_dtype):
+                    model = torch.nn.LayerNorm(3, dtype=affine_dtype)
+                    with torch.no_grad():
+                        model.weight.copy_(torch.tensor([0.75, -1.25, 1.125]))
+                        model.bias.copy_(torch.tensor([0.125, 1.5, -0.125]))
+                    x = torch.tensor([[0.5, -0.5, 1.25]], dtype=dtype)
+                    edge = to_edge_transform_and_lower(
+                        export(model, (x,)), partitioner=[AddMulPartitionerDemo()]
+                    )
+                    graph = edge.exported_program().graph
+                    (norm,) = graph.find_nodes(
+                        op="call_function",
+                        target=exir_ops.edge.aten.native_layer_norm.default,
+                    )
+                    self.assertEqual(norm.args[0].meta["val"].dtype, affine_dtype)
+                    self.assertEqual(
+                        [
+                            n.kwargs["dtype"]
+                            for n in graph.find_nodes(op="call_function", target=cast)
+                        ],
+                        [torch.float32, dtype] if affine_dtype != dtype else [],
+                    )
+                    program = _load_for_executorch_from_buffer(
+                        edge.to_executorch().buffer
+                    )
+                    torch.testing.assert_close(program.forward((x,))[0], model(x))
+
+    def test_partitioner_preserves_native_layer_norm(self):
+        native = torch.ops.aten.native_layer_norm.default
+        # The table's keys also determine whether partitioners retrace an already-core graph.
+        self.assertNotIn(native, _default_decomposition_table())
+        model = torch.nn.LayerNorm(3)
+        x = torch.tensor([[0.5, -0.5, 1.25]], dtype=torch.bfloat16)
+        ep = export(model, (x,)).run_decompositions()
+        partitioner = AllNodesPartitionerDemo()
+        with patch.object(
+            partitioner, "ops_to_not_decompose", return_value=([native], None)
+        ):
+            edge = to_edge_transform_and_lower(ep, partitioner=[partitioner])
+        ((_, delegate, _),) = get_lowered_submodules(
+            edge.exported_program().graph_module
+        )
+        (norm,) = delegate.original_module.graph.find_nodes(
+            op="call_function", target=exir_ops.edge.aten.native_layer_norm.default
+        )
+        self.assertEqual(norm.args[0].meta["val"].dtype, torch.float32)
+        program = _load_for_executorch_from_buffer(delegate.processed_bytes)
+        torch.testing.assert_close(program.forward((x,))[0], model(x))
+
     def test_save_fails(self):
         model = TestLinear()
         program = torch.export.export(model, model._get_random_inputs(), strict=True)
@@ -986,3 +1341,102 @@ class TestProgramManagers(unittest.TestCase):
         )
         self.assertTrue(issubclass(transformed.verifiers[0], MyVerifier))
         self.assertFalse(issubclass(program.verifiers[0], MyVerifier))
+
+    def test_to_edge_decomposes_bernoulli_p(self):
+        class BernoulliP(torch.nn.Module):
+            def __init__(self, p: float):
+                super().__init__()
+                self.p = p
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x * torch.bernoulli(x, p=self.p)
+
+        dtypes = (
+            torch.float32,
+            torch.float16,
+            torch.bfloat16,
+            torch.float64,
+            torch.int64,
+            torch.bool,
+        )
+        for p in (0.0, 0.5, 1.0):
+            for dtype in dtypes:
+                with self.subTest(p=p, dtype=dtype):
+                    x = (
+                        torch.ones(2, 4, dtype=dtype)
+                        if dtype in (torch.int64, torch.bool)
+                        else torch.rand(2, 4).to(dtype) + 0.5
+                    )
+                    ep = export(BernoulliP(p), (x,), strict=True)
+                    edge = to_edge(ep)
+                    self.assertEqual(
+                        self._count_nodes(
+                            edge.exported_program().graph_module,
+                            [
+                                torch.ops.aten.bernoulli.p,
+                                exir_ops.edge.aten.bernoulli.p,
+                            ],
+                        ),
+                        0,
+                    )
+                    self.assertEqual(
+                        self._count_nodes(
+                            edge.exported_program().graph_module,
+                            [exir_ops.edge.aten.rand.default],
+                        ),
+                        0 if p == 1.0 else 1,
+                    )
+                    et = edge.to_executorch()
+                    executorch_module = _load_for_executorch_from_buffer(et.buffer)
+                    (output,) = executorch_module.run_method("forward", (x,))
+                    if p == 0.0:
+                        torch.testing.assert_close(output, torch.zeros_like(x))
+                    elif p == 1.0:
+                        torch.testing.assert_close(output, x)
+                    else:
+                        self.assertTrue(torch.all((output == 0) | (output == x)))
+
+        # Verify dynamic shapes and to_edge_transform_and_lower.
+        x = torch.rand(2, 4)
+        for p in (0.0, 1.0):
+            with self.subTest(dynamic_p=p):
+                ep = export(
+                    BernoulliP(p),
+                    (x,),
+                    dynamic_shapes=({0: Dim("batch", min=1, max=4)},),
+                    strict=True,
+                )
+                edge_lowered = to_edge_transform_and_lower(ep)
+                self.assertEqual(
+                    self._count_nodes(
+                        edge_lowered.exported_program().graph_module,
+                        [torch.ops.aten.bernoulli.p, exir_ops.edge.aten.bernoulli.p],
+                    ),
+                    0,
+                )
+                self.assertEqual(
+                    self._count_nodes(
+                        edge_lowered.exported_program().graph_module,
+                        [exir_ops.edge.aten.rand.default],
+                    ),
+                    0 if p == 1.0 else 1,
+                )
+                et_lowered = edge_lowered.to_executorch()
+                lowered_module = _load_for_executorch_from_buffer(et_lowered.buffer)
+                for batch in (1, 4):
+                    inp = torch.rand(batch, 4) + 0.5
+                    (output,) = lowered_module.run_method("forward", (inp,))
+                    expected = torch.zeros_like(inp) if p == 0.0 else inp
+                    torch.testing.assert_close(output, expected)
+
+        # Preserve op when a generator is supplied.
+        decomp = _default_decomposition_table()[torch.ops.aten.bernoulli.p]
+        self.assertIs(decomp(x, 0.5, generator=torch.Generator()), NotImplemented)
+        self.assertIs(decomp(x, 1.0, generator=torch.Generator()), NotImplemented)
+
+        # Out-of-range or NaN p should raise RuntimeError.
+        for bad_p in (-0.1, 1.5, float("nan")):
+            with self.subTest(bad_p=bad_p):
+                bad_ep = export(BernoulliP(bad_p), (x,), strict=True)
+                with self.assertRaises(RuntimeError):
+                    to_edge(bad_ep)

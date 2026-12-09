@@ -4,9 +4,10 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 import copy
+import functools
 import logging
 from collections import defaultdict
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import torch
 from executorch.backends.qualcomm.builders import node_visitor_manager
@@ -46,9 +47,12 @@ from executorch.exir.backend.partitioner import (
 )
 from executorch.exir.backend.utils import tag_constant_data, tag_mutated_buffer
 from executorch.exir.dialects._ops import ops as exir_ops
+from executorch.exir.tracer import _default_decomposition_table
 from torch.export.exported_program import ExportedProgram
+from torch.export.graph_signature import InputKind
 from torch.fx.passes.infra.partitioner import Partition
 from torch.fx.passes.operator_support import OperatorSupportBase
+from torch.utils import _pytree as pytree
 
 from .common_defs import (
     allow_list_operator,
@@ -58,10 +62,14 @@ from .common_defs import (
 )
 from .utils import (
     filter_fn,
+    find_nodes_left_on_cpu,
     generate_qnn_executorch_option,
+    get_htp_skip_reason,
     get_skip_decomp_table,
     has_data_dependent_shape,
     has_unsupported_dtype,
+    is_quantized,
+    must_stay_on_cpu,
     warn_if_dilated_conv_may_not_fit_vtcm,
 )
 
@@ -88,10 +96,12 @@ class QnnOperatorSupport(OperatorSupportBase):
     ):
         option = generate_qnn_executorch_option(compiler_specs)
         python_options = flatbuffer_to_option(option)
+        self.edge_program = edge_program
         self.node_visitors = node_visitor_manager.get_node_visitors(
             edge_program,
             op_package_infos=python_options.op_package_options.op_package_infos,
             is_qnn_partitioner=is_qnn_partitioner,
+            backend_type=python_options.backend_options.backend_type,
         )
 
         self.skip_node_op_set = skip_node_op_set
@@ -103,12 +113,7 @@ class QnnOperatorSupport(OperatorSupportBase):
         self.soc_info = python_options.soc_info
         self.backend_type = python_options.backend_options.backend_type
         htp_options = python_options.backend_options.htp_options
-        # Gate for the VTCM diagnostic in is_node_supported. Only fp16 HTP: the
-        # quantized path rejects an untileable dilated conv at finalize, so it
-        # needs no warning. Not gated on log level, unlike the backend's other
-        # diagnostics -- the failure it points at is a silent unresponsive DSP
-        # with no other clue in the log, so it has to be visible by default.
-        self.warn_dilated_conv_vtcm = (
+        self.is_htp_fp16 = (
             self.backend_type == QnnExecuTorchBackendType.kHtpBackend
             and htp_options is not None
             and htp_options.precision == QnnExecuTorchHtpPrecision.kHtpFp16
@@ -127,24 +132,41 @@ class QnnOperatorSupport(OperatorSupportBase):
             for soc_model in target_socs
         ]
 
-    def is_node_supported(self, _, node: torch.fx.Node) -> bool:  # noqa: C901
-        if node.op != "call_function" or node.target in not_supported_operator:
-            return False
+    def _passes_backend_capability_checks(self, node: torch.fx.Node) -> bool:
+        # Scoped to HTP: other backends reusing this checker have no htp_arch.
+        if (
+            self.backend_type != QnnExecuTorchBackendType.kHtpBackend
+            or self.soc_info.htp_info.htp_arch >= HtpArch.V69
+        ):
+            return True
 
         # Per-channel-group lowers to blockwise expansion (the encoding LPBQ
         # uses), which requires HTP >= V69. Pre-quantized weights bypass the
         # quantizer's validate_lpbq_support check, so gate the delegation here.
-        # Scoped to HTP: other backends reusing this checker have no htp_arch.
-        if (
-            node.target in PER_CHANNEL_GROUP_ENCODING
-            and self.backend_type == QnnExecuTorchBackendType.kHtpBackend
-            and self.soc_info.htp_info.htp_arch < HtpArch.V69
-        ):
+        if node.target in PER_CHANNEL_GROUP_ENCODING:
             logger.warning(
                 f"[{self.phase}] {node.target.__name__} | Skipped: blockwise "
                 f"(per-channel-group) encoding requires HTP arch >= V69, got "
                 f"{self.soc_info.htp_info.htp_arch!r}"
             )
+            return False
+
+        # TransposeConv2d generated for convolution_backward is unsupported by
+        # the V68 compiler despite passing the QNN op-support query.
+        if node.target == exir_ops.edge.aten.convolution_backward.default:
+            logger.warning(
+                f"[{self.phase}] {node.target.__name__} | Skipped: requires HTP "
+                f"arch >= V69, got {self.soc_info.htp_info.htp_arch!r}"
+            )
+            return False
+
+        return True
+
+    def is_node_supported(self, _, node: torch.fx.Node) -> bool:  # noqa: C901
+        if node.op != "call_function" or node.target in not_supported_operator:
+            return False
+
+        if not self._passes_backend_capability_checks(node):
             return False
 
         if node.target in to_be_implemented_operator:
@@ -186,10 +208,27 @@ class QnnOperatorSupport(OperatorSupportBase):
             )
             return False
 
+        htp_skip_reason = get_htp_skip_reason(
+            node,
+            self.edge_program,
+            self.backend_type == QnnExecuTorchBackendType.kHtpBackend,
+            self.is_htp_fp16,
+        )
+        if htp_skip_reason is not None:
+            logger.info(
+                f"[{self.phase}] {node.target.__name__} | Skipped, {htp_skip_reason}"
+            )
+            return False
+
         # TODO: workaround for https://github.com/pytorch/executorch/issues/23096.
         # Remove this once the fp16 path performs the TCM-fit check the quantized
         # path does.
-        if self.warn_dilated_conv_vtcm:
+        # Only fp16 HTP: the quantized path rejects an untileable dilated conv
+        # at finalize, so it needs no warning. Not gated on log level, unlike
+        # the backend's other diagnostics -- the failure it points at is a
+        # silent unresponsive DSP with no other clue in the log, so it has to
+        # be visible by default.
+        if self.is_htp_fp16:
             warn_if_dilated_conv_may_not_fit_vtcm(
                 node, self.soc_info.htp_info.vtcm_size_in_mb, self.phase
             )
@@ -311,6 +350,26 @@ class QnnPartitioner(Partitioner):
         return [partition for partition in partitions if partition.nodes]
 
     @staticmethod
+    def _constant_inputs(edge_program: torch.export.ExportedProgram) -> Set[str]:
+        """
+        Names of the inputs that hold the same value on every run: parameters,
+        buffers that are never mutated, and lifted constants.
+        """
+        signature = edge_program.graph_signature
+        mutated = set(signature.buffers_to_mutate.values())
+        return {
+            spec.arg.name
+            for spec in signature.input_specs
+            if spec.kind
+            in (InputKind.PARAMETER, InputKind.BUFFER, InputKind.CONSTANT_TENSOR)
+            and spec.target not in mutated
+        }
+
+    @staticmethod
+    def _is_runtime_input(node: torch.fx.Node, constant_inputs: Set[str]) -> bool:
+        return node.op != "get_attr" and node.name not in constant_inputs
+
+    @staticmethod
     def _drop_partitions_without_runtime_inputs(
         partitions: List[Partition], edge_program: torch.export.ExportedProgram
     ) -> List[Partition]:
@@ -319,22 +378,64 @@ class QnnPartitioner(Partitioner):
         only by constants once a CPU op splits it from the rest. Such a
         partition stays on CPU.
         """
-
-        def is_runtime_input(node: torch.fx.Node) -> bool:
-            return not is_parameter(node, edge_program) or is_mutable_buffer_input(
-                node, edge_program
-            )
-
+        constant_inputs = QnnPartitioner._constant_inputs(edge_program)
         return [
             partition
             for partition in partitions
             if any(
-                is_runtime_input(arg)
+                QnnPartitioner._is_runtime_input(arg, constant_inputs)
                 for node in partition.nodes
                 for arg in node.all_input_nodes
                 if arg not in partition.nodes
             )
         ]
+
+    @staticmethod
+    def _may_run_on_qnn(node: torch.fx.Node) -> bool:
+        """
+        Whether QNN's op check may accept the node, as far as can be told
+        before the kept-whole ops are decomposed. Ops whose dtypes or shapes
+        rule QNN out, ops without a tensor output, such as the runtime
+        asserts export adds, and higher-order ops, which have no node visitor,
+        stay on CPU. Every getitem is accepted, as in QNN's op check.
+        """
+        if node.op != "call_function":
+            return False
+        if node.target in allow_list_operator:
+            return True
+        if not isinstance(node.target, torch._ops.OpOverload):
+            return False
+        # Retracing can drop the "val" of an assert, but not its schema.
+        if not node.target._schema.returns:
+            return False
+        if "val" in node.meta and not any(
+            isinstance(val, torch.Tensor)
+            for val in pytree.tree_leaves(node.meta["val"])
+        ):
+            return False
+        return not must_stay_on_cpu(node)
+
+    @staticmethod
+    def _left_on_cpu(ep: ExportedProgram) -> Set[torch.fx.Node]:
+        """
+        Estimates, on the ATen program, which ops HTP leaves on CPU, so that
+        the kept-whole ones among them can be decomposed.
+        """
+
+        # Partitioning here would take time quadratic in the graph size, so
+        # only the ops that _may_run_on_qnn rules out count as CPU ops.
+        # Skips are left out, since a skip that changed what is decomposed
+        # would rename later nodes, so a skip_node_id_set entry could name a
+        # different node.
+        # An op can also be decomposed although a partition that reads a
+        # runtime value takes it.
+        nodes = list(ep.graph.nodes)
+        constant_inputs = QnnPartitioner._constant_inputs(ep)
+        return find_nodes_left_on_cpu(
+            nodes,
+            set(filter(QnnPartitioner._may_run_on_qnn, nodes)),
+            lambda arg: QnnPartitioner._is_runtime_input(arg, constant_inputs),
+        )
 
     def tag_nodes(
         self, partitions: List[Partition], edge_program: torch.export.ExportedProgram
@@ -380,10 +481,24 @@ class QnnPartitioner(Partitioner):
                 "Qnn partitioner will delegate torch mutable buffer with the same I/O address during the runtime, "
                 "so if your model contains mutable buffer, "
                 "then you can get the better performance with skip_mutable_buffer=False. "
+                "Buffers that are not floating point stay on CPU. "
                 "If you encounter accuracy issue during the runtime, "
                 "then please set `skip_mutable_buffer=True` and try again."
             )
             tag_mutated_buffer(edge_program)
+            # A buffer that a delegate owns starts at zero: the QNN runtime
+            # does not load the starting value that InitializedMutableBufferPass
+            # saves in the program. Buffers that are not floating point stay
+            # on CPU, which loads it.
+            # TODO: https://github.com/pytorch/executorch/issues/24749, this is
+            # a stopgap. A delegated floating-point buffer still starts at zero
+            # unless skip_mutable_buffer=True. Remove this special case once the
+            # QNN runtime loads the starting value of the buffers it owns.
+            for node in edge_program.graph.nodes:
+                if is_mutable_buffer_input(node, edge_program) and not (
+                    node.meta["val"].is_floating_point()
+                ):
+                    node.meta.pop("delegation_tag", None)
 
         return PartitionResult(
             tagged_exported_program=edge_program, partition_tags=self.partition_tags
@@ -397,6 +512,47 @@ class QnnPartitioner(Partitioner):
         Determines which op should not be decomposed during partitioning.
         The list of operators is obtained from `get_skip_decomp_table()`.
         The filter function (`filter_fn`) can be used to further refine which nodes are not decomposed. (advanced use case)
+        On HTP, kept-whole ops that `_drop_partitions_without_runtime_inputs`
+        would leave on CPU, as far as can be told before they are decomposed,
+        are decomposed too. Quantized ops stay whole, and exir cannot
+        decompose some ops, such as elu and the scatter variants, so such an op
+        still fails as before.
         """
         do_not_decompose = get_skip_decomp_table()
-        return (do_not_decompose, filter_fn)
+        # On the lowered program exir reports every kept-whole op left there
+        # that the filter accepts, so it stays plain filter_fn.
+        if self.backend != QnnExecuTorchBackendType.kHtpBackend or ep.dialect == "EDGE":
+            return (do_not_decompose, filter_fn)
+
+        # exir calls this method several times on the ATen program but uses
+        # only one of the filters, so the estimate runs on first use. That is
+        # before exir renames the targets of the ops it keeps whole, which
+        # would hide the dequantize ops.
+        # Quantized ops stay whole, in case the estimate is wrong: their pieces
+        # would have no quantization encodings, so QNN would reject them where
+        # a partition would take them.
+        @functools.cache
+        def decomposed():
+            nodes = {node for node in self._left_on_cpu(ep) if not is_quantized(node)}
+            decompositions = _default_decomposition_table()
+            names = sorted(
+                node.name
+                for node in nodes
+                if node.target in do_not_decompose
+                and node.target in decompositions
+                and filter_fn(node)
+            )
+            message = f"[QnnPartitioner] Decomposing kept-whole ops HTP would leave on CPU: {names}"
+            if names and self.skip_node_id_set:
+                logger.warning(
+                    f"{message}. Decomposing renames later nodes, so check that "
+                    "skip_node_id_set still names the intended nodes."
+                )
+            elif names:
+                logger.info(message)
+            return nodes
+
+        return (
+            do_not_decompose,
+            lambda node: filter_fn(node) and node not in decomposed(),
+        )

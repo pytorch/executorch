@@ -9,6 +9,7 @@ from typing import Any, Callable, Optional, Set, TYPE_CHECKING
 import torch
 import torch._dynamo as torchdynamo
 import torch.nn.functional as F
+from executorch.backends.transforms.replace_inplace_ops import ReplaceInplaceOpsPass
 from executorch.backends.xnnpack.quantizer.xnnpack_quantizer_utils import (
     _convert_scalars_to_attrs,
     OP_TO_ANNOTATOR,
@@ -257,8 +258,6 @@ CONV_TRANSPOSE_TARGETS = {
     torch.ops.aten.conv_transpose1d.default,
     torch.ops.aten.conv_transpose2d,
     torch.ops.aten.conv_transpose2d.input,
-    torch.ops.aten.conv_transpose3d,
-    torch.ops.aten.conv_transpose3d.input,
 }
 
 LINEAR_TARGETS = {
@@ -272,6 +271,8 @@ ADD_TARGETS = {torch.ops.aten.add.Tensor}
 MUL_TARGETS = {torch.ops.aten.mul.Tensor}
 
 CAT_TARGETS = {torch.ops.aten.cat.default}
+
+UPSAMPLE_NEAREST2D_TARGETS = {torch.ops.aten.upsample_nearest2d.vec}
 
 
 class XNNPACKQuantizer(Quantizer):
@@ -293,6 +294,7 @@ class XNNPACKQuantizer(Quantizer):
         QuantPattern("mul_relu", False, False, MUL_TARGETS),
         QuantPattern("mul", False, False, MUL_TARGETS),
         QuantPattern("cat", False, False, CAT_TARGETS),
+        QuantPattern("upsample_nearest2d", False, False, UPSAMPLE_NEAREST2D_TARGETS),
     ]
 
     def __init__(self) -> None:
@@ -380,7 +382,9 @@ class XNNPACKQuantizer(Quantizer):
     def transform_for_annotation(
         self, model: torch.fx.GraphModule
     ) -> torch.fx.GraphModule:
-        """Transforms scalar values to tensor attributes"""
+        """Replaces in-place writes through views and transforms scalar values
+        to tensor attributes"""
+        model = ReplaceInplaceOpsPass()(model).graph_module
         return _convert_scalars_to_attrs(model)
 
     def annotate(self, model: torch.fx.GraphModule) -> torch.fx.GraphModule:

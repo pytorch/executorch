@@ -534,7 +534,7 @@ def quantized_linear_common(
             if isinstance(out_shift, torch.Tensor)
             else out_shift
         )
-        out_scale = 1.0 / (-_multiplier * (1 / (1 << 31)) * (2**_shift))
+        out_scale = 1.0 / (_multiplier * (1 / (1 << 31)) * (2**_shift))
         return quantize_per_tensor(
             out,
             out_scale,
@@ -554,7 +554,7 @@ def quantized_linear_common(
             f"{out_multiplier.numel()}/{out_shift.numel()}"
         )
     requant_scale = (
-        -out_multiplier.to(torch.float64).flatten()
+        out_multiplier.to(torch.float64).flatten()
         * (1 / (1 << 31))
         * torch.pow(2.0, out_shift.to(torch.float64).flatten())
     )
@@ -756,7 +756,7 @@ def quantized_matmul(
     if transposed:
         Y = Y.transpose(-1, -2)
 
-    out_scale = 1.0 / (-out_multiplier * (1 / (1 << 31)) * (2**out_shift))
+    out_scale = 1.0 / (out_multiplier * (1 / (1 << 31)) * (2**out_shift))
 
     out = torch.matmul(
         X.float() - X_zero_point,
@@ -1638,6 +1638,51 @@ def quantized_w8a32_gru(
     return torch.stack([new_hidden_expanded, new_hidden_expanded], dim=0)
 
 
+@impl_tracked(m, "quantized_w8a32_transpose_conv2d")
+def quantized_w8a32_transpose_conv2d(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    w_scale: float,
+    bias: torch.Tensor,
+    b_scale: float,
+    stride_w: int,
+) -> torch.Tensor:
+    # input: [N, H=1, W, IC] (NHWC format)
+    # weight: [OC, kH=1, kW, IC] (OHWI format)
+    # output: [N, H=1, W_out, OC] (NHWC format)
+    assert weight.dtype == torch.int8
+    assert bias.dtype == torch.int8
+    assert input.dtype == torch.float32
+    assert len(input.shape) == 4
+    assert len(weight.shape) == 4
+
+    in_channels = input.shape[3]
+    assert (in_channels % 4) == 0, "in_channels must be multiple of 4 for SIMD"
+
+    dequant_weight = weight.float() * w_scale
+    dequant_bias = bias.float() * b_scale
+
+    # Squeeze H dim: [N, 1, W, IC] -> [N, W, IC], then permute to NCL: [N, IC, W]
+    src_ncl = input.squeeze(1).permute(0, 2, 1)
+    # Squeeze H dim: [OC, 1, kW, IC] -> [OC, kW, IC], then permute to IOK: [IC, OC, kW]
+    weight_iok = dequant_weight.squeeze(1).permute(2, 0, 1)
+
+    output = F.conv_transpose1d(
+        src_ncl,
+        weight_iok,
+        bias=dequant_bias,
+        stride=stride_w,
+        padding=0,
+        output_padding=0,
+        groups=1,
+        dilation=1,
+    )
+
+    # output is [N, OC, W_out] in NCL format
+    # Permute to NWC: [N, W_out, OC], then unsqueeze H dim: [N, 1, W_out, OC]
+    return output.permute(0, 2, 1).unsqueeze(1)
+
+
 @impl_tracked(m, "quantized_conv2d_nhwc.per_tensor")
 def quantized_conv2d_nhwc_per_tensor(
     input_tensor: torch.Tensor,
@@ -2149,7 +2194,7 @@ def quantized_relu_common(
     if X.dtype not in supported_dtypes:
         raise ValueError(f"X dtype must be one of {supported_dtypes}. Got {X.dtype}")
 
-    out_scale = 1.0 / (-out_multiplier * (1 / (1 << 31)) * (2**out_shift))
+    out_scale = 1.0 / (out_multiplier * (1 / (1 << 31)) * (2**out_shift))
     dequantized_X = torch.where(
         X > X_zero_point, X.float() - X_zero_point, torch.zeros_like(X)
     )
@@ -2825,26 +2870,6 @@ def quantized_embedding_byte(
     return weight[indices]
 
 
-@impl_tracked(m, "idma_copy")
-def idma_copy(src: torch.Tensor, task_num: int = 0, channel: int = 0) -> torch.Tensor:
-    return src.clone()
-
-
-@impl_tracked(m, "idma_store")
-def idma_store(src: torch.Tensor, task_num: int = 0, channel: int = 0) -> torch.Tensor:
-    return src.clone()
-
-
-@impl_tracked(m, "idma_load")
-def idma_load(src: torch.Tensor, task_num: int = 0, channel: int = 0) -> torch.Tensor:
-    return src.clone()
-
-
-@impl_tracked(m, "idma_wait")
-def idma_wait(src: torch.Tensor, task_num: int = 0, channel: int = 0) -> torch.Tensor:
-    return src.clone()
-
-
 @impl_tracked(m, "linalg_svd")
 def linalg_svd(
     A: torch.Tensor,
@@ -3087,6 +3112,18 @@ def sdpa_bitwise_causal_mask_gen(
         torch.bitwise_left_shift(torch.full_like(visible_bits, 0xFF), visible_bits),
         0xFF,
     ).to(torch.uint8)
+
+
+@impl_tracked(m, "sdpa_bitwise_causal_mask_gen_bounded")
+def sdpa_bitwise_causal_mask_gen_bounded(
+    positions: torch.Tensor, key_length: int, block: int
+) -> torch.Tensor:
+    """The full causal mask of sdpa_bitwise_causal_mask_gen. The runtime kernel
+    writes only the keys 0 through the largest position, rounded up to whole
+    blocks, and leaves the rest unwritten. The reference consumers read whole
+    rows, so the keys past the bound keep their masked bits here."""
+    assert block > 0 and block % 8 == 0, "Block must be a positive multiple of 8"
+    return sdpa_bitwise_causal_mask_gen(positions, key_length)
 
 
 @impl_tracked(m, "sdpa_bitwise_ring_mask_gen")

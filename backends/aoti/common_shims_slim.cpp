@@ -10,6 +10,9 @@
 #include <executorch/runtime/platform/abort.h>
 #include <executorch/runtime/platform/log.h>
 
+// Keep this file free of static and thread_local state: a Windows build
+// without EXECUTORCH_BUILD_SHARED links it twice (see backends/cuda).
+
 namespace executorch {
 namespace backends {
 namespace aoti {
@@ -145,6 +148,10 @@ int32_t aoti_torch_dtype_float32() {
   return 6; // ScalarType::Float
 }
 
+int32_t aoti_torch_dtype_float64() {
+  return 7; // ScalarType::Double
+}
+
 int32_t aoti_torch_dtype_bfloat16() {
   return 15; // ScalarType::BFloat16
 }
@@ -175,6 +182,18 @@ int32_t aoti_torch_dtype_uint8() {
 
 int32_t aoti_torch_dtype_bool() {
   return 11; // ScalarType::Bool
+}
+
+size_t aoti_torch_dtype_element_size(int32_t dtype) {
+  // ScalarType is int8_t-backed, so the cast truncates; scalar_type is read
+  // only after the range check passes.
+  const auto scalar_type = static_cast<slim::c10::ScalarType>(dtype);
+  if (dtype < 0 || dtype > INT8_MAX ||
+      !slim::c10::isValidScalarType(scalar_type)) {
+    ET_LOG(Error, "Unsupported dtype %d for element size", dtype);
+    return 0;
+  }
+  return slim::c10::elementSize(scalar_type);
 }
 
 // ============================================================

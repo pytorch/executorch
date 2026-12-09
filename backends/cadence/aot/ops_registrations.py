@@ -539,6 +539,12 @@ lib.define(
 lib.define(
     "sdpa_bitwise_causal_mask_gen.out(Tensor positions, int key_length, *, Tensor(a!) out) -> Tensor(a!)"
 )
+lib.define(
+    "sdpa_bitwise_causal_mask_gen_bounded(Tensor positions, int key_length, int block) -> (Tensor out)"
+)
+lib.define(
+    "sdpa_bitwise_causal_mask_gen_bounded.out(Tensor positions, int key_length, int block, *, Tensor(a!) out) -> Tensor(a!)"
+)
 
 lib.define(
     "sdpa_bitwise_ring_mask_gen(Tensor positions, int sliding_window, int cache_length) -> Tensor"
@@ -546,27 +552,6 @@ lib.define(
 lib.define(
     "sdpa_bitwise_ring_mask_gen.out(Tensor positions, int sliding_window, int cache_length, *, Tensor(a!) out) -> Tensor(a!)"
 )
-
-# Load/store with iDMA. These only exist before memory planning.
-# Post memory planning, we check that outputs/inputs for the load/store are in
-# DTCM and replace idma_load/idma_store with idma_copy.
-lib.define("idma_load(Tensor src, int task_num=0, int channel=0) -> Tensor")
-lib.define(
-    "idma_load.out(Tensor src, int task_num=0, int channel=0, *, Tensor(a!) out) -> Tensor(a!)"
-)
-lib.define("idma_store(Tensor src, int task_num=0, int channel=0) -> Tensor")
-lib.define(
-    "idma_store.out(Tensor src, int task_num=0, int channel=0, *, Tensor(a!) out) -> Tensor(a!)"
-)
-
-# Non-blocking iDMA copy.
-lib.define("idma_copy(Tensor src, int task_num=0, int channel=0) -> Tensor")
-lib.define(
-    "idma_copy.out(Tensor src, int task_num=0, int channel=0, *, Tensor(a!) out) -> Tensor(a!)"
-)
-# iDMA wait.
-lib.define("idma_wait(Tensor src, int task_num=0) -> Tensor")
-lib.define("idma_wait.out(Tensor src, int task_num=0, *, Tensor(a!) out) -> Tensor(a!)")
 
 # ------------------------------------ #
 #   Migrated from custom_ops.yaml      #
@@ -756,6 +741,14 @@ lib.define(
 
 lib.define(
     "quantized_w8a32_gru.out(Tensor inputs, Tensor hidden, Tensor weights_inputs, float w_i_scale, Tensor weights_hidden, float w_h_scale, Tensor bias_inputs, float b_scale, Tensor bias_hidden, *, Tensor(a!) out) -> Tensor(a!)"
+)
+
+lib.define(
+    "quantized_w8a32_transpose_conv2d(Tensor input, Tensor weight, float w_scale, Tensor bias, float b_scale, int stride_w) -> Tensor"
+)
+
+lib.define(
+    "quantized_w8a32_transpose_conv2d.out(Tensor input, Tensor weight, float w_scale, Tensor bias, float b_scale, int stride_w, *, Tensor(a!) out) -> Tensor(a!)"
 )
 
 lib.define(
@@ -2725,7 +2718,7 @@ def fully_connected_meta(
     torch._check(
         src.dtype in (torch.float32, torch.bfloat16), lambda: "expected float dtype"
     )
-    torch._check(src.size(0) == 1, lambda: "expected batch size of 1")
+    torch._check(prod(src.shape[:-1]) == 1, lambda: "expected batch size of 1")
     # src comes in shape [leading_dims, in_dim]
     # weight comes in shape [out_dim, in_dim]
     # output comes in empty with shape [leading_dims, out_dim]
@@ -2750,11 +2743,10 @@ def quantized_fully_connected_meta(
 ) -> torch.Tensor:
     torch._check(bias.dtype == torch.int32, lambda: "expected int32")
     torch._check(weight.dim() == 2, lambda: "expected 2D tensor")
-    torch._check(src.size(0) == 1, lambda: "expected batch size of 1")
+    torch._check(prod(src.shape[:-1]) == 1, lambda: "expected batch size of 1")
     # src comes in shape [leading_dims, in_dim]
     # weight comes in shape [out_dim, in_dim]
     # output comes in empty with shape [leading_dims, out_dim]
-    assert src.shape[0] == 1
     out_size = list(src.size())
     weight_size = list(weight.size())
     assert len(weight_size) == 2
@@ -2776,11 +2768,10 @@ def quantized_fully_connected_per_tensor_meta(
 ) -> torch.Tensor:
     torch._check(bias.dtype == torch.int32, lambda: "expected int32")
     torch._check(weight.dim() == 2, lambda: "expected 2D tensor")
-    torch._check(src.size(0) == 1, lambda: "expected batch size of 1")
+    torch._check(prod(src.shape[:-1]) == 1, lambda: "expected batch size of 1")
     # src comes in shape [leading_dims, in_dim]
     # weight comes in shape [out_dim, in_dim]
     # output comes in empty with shape [leading_dims, out_dim]
-    assert src.shape[0] == 1
     out_size = list(src.size())
     weight_size = list(weight.size())
     assert len(weight_size) == 2
@@ -2804,7 +2795,7 @@ def quantized_fully_connected_packed_meta(
 ) -> torch.Tensor:
     torch._check(bias.dtype == torch.int32, lambda: "expected int32")
     torch._check(weight.dim() == 2, lambda: "expected 2D tensor")
-    torch._check(src.size(0) == 1, lambda: "expected batch size of 1")
+    torch._check(prod(src.shape[:-1]) == 1, lambda: "expected batch size of 1")
     # src comes in shape [leading_dims, in_dim]
     # weight comes in shape [out_dim, packed_row_bytes], so out_dim is still
     # size(0) - that is what packing per row buys us - but in_dim is an
@@ -2833,11 +2824,10 @@ def quantized_fully_connected_asym8sxasym8s_asym8s_per_tensor_meta(
     )
     torch._check(bias.dtype == torch.int32, lambda: "expected int32")
     torch._check(weight.dim() == 2, lambda: "expected 2D tensor")
-    torch._check(src.size(0) == 1, lambda: "expected batch size of 1")
+    torch._check(prod(src.shape[:-1]) == 1, lambda: "expected batch size of 1")
     # src comes in shape [leading_dims, in_dim]
     # weight comes in shape [out_dim, in_dim]
     # output comes in empty with shape [leading_dims, out_dim]
-    assert src.shape[0] == 1
     out_size = list(src.size())
     weight_size = list(weight.size())
     assert len(weight_size) == 2
@@ -2863,11 +2853,10 @@ def quantized_fully_connected_asym8uxasym8u_asym8u_per_tensor_meta(
     )
     torch._check(bias.dtype == torch.int32, lambda: "expected int32")
     torch._check(weight.dim() == 2, lambda: "expected 2D tensor")
-    torch._check(src.size(0) == 1, lambda: "expected batch size of 1")
+    torch._check(prod(src.shape[:-1]) == 1, lambda: "expected batch size of 1")
     # src comes in shape [leading_dims, in_dim]
     # weight comes in shape [out_dim, in_dim]
     # output comes in empty with shape [leading_dims, out_dim]
-    assert src.shape[0] == 1
     out_size = list(src.size())
     weight_size = list(weight.size())
     assert len(weight_size) == 2
@@ -3291,45 +3280,6 @@ def quantized_rope_rotate_stacked_halves_meta(
     return rope_rotate_stacked_halves_meta(input, sin_tensor, cos_tensor, pos)
 
 
-@register_fake("cadence::idma_copy")
-def copy_idma_copy_impl(
-    src: torch.Tensor,
-    task_num: int = 0,
-    channel: int = 0,
-) -> torch.Tensor:
-    return src.new_empty(*src.shape, dtype=src.dtype)
-
-
-@register_fake("cadence::idma_wait")
-def copy_idma_wait_impl(
-    src: torch.Tensor,
-    task_num: int = 0,
-) -> torch.Tensor:
-    return src.new_empty(*src.shape, dtype=src.dtype)
-
-
-@register_fake("cadence::idma_load")
-def idma_load_impl(
-    src: torch.Tensor,
-    task_num: int = 0,
-    channel: int = 0,
-) -> torch.Tensor:
-    res = copy_idma_copy_impl(src, task_num, channel)
-    assert isinstance(res, torch.Tensor)
-    return res
-
-
-@register_fake("cadence::idma_store")
-def idma_store_impl(
-    src: torch.Tensor,
-    task_num: int = 0,
-    channel: int = 0,
-) -> torch.Tensor:
-    res = copy_idma_copy_impl(src, task_num, channel)
-    assert isinstance(res, torch.Tensor)
-    return res
-
-
 @register_fake("cadence::roi_align_box_processor")
 def roi_align_box_processor_meta(
     rois: torch.Tensor,
@@ -3415,6 +3365,17 @@ def sdpa_bitwise_causal_mask_gen_meta(
     torch._check(key_length > 0, lambda: "key_length must be positive")
     torch._check(key_length % 8 == 0, lambda: "key_length must be a multiple of 8")
     return positions.new_empty((positions.numel(), key_length // 8), dtype=torch.uint8)
+
+
+@register_fake("cadence::sdpa_bitwise_causal_mask_gen_bounded")
+def sdpa_bitwise_causal_mask_gen_bounded_meta(
+    positions: torch.Tensor,
+    key_length: int,
+    block: int,
+) -> torch.Tensor:
+    torch._check(block > 0, lambda: "block must be positive")
+    torch._check(block % 8 == 0, lambda: "block must be a multiple of 8")
+    return sdpa_bitwise_causal_mask_gen_meta(positions, key_length)
 
 
 @register_fake("cadence::sdpa_bitwise_ring_mask_gen")
@@ -3514,6 +3475,37 @@ def quantized_w8a32_gru_meta(
     return hidden.new_empty(
         (2, inputs.shape[0], inputs.shape[1], hidden.shape[-1]), dtype=torch.float32
     )
+
+
+@register_fake("cadence::quantized_w8a32_transpose_conv2d")
+def quantized_w8a32_transpose_conv2d_meta(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    w_scale: float,
+    bias: torch.Tensor,
+    b_scale: float,
+    stride_w: int,
+) -> torch.Tensor:
+    # input: [N, H=1, W, IC] (NHWC format)
+    # weight: [OC, kH=1, kW, IC] (OHWI format)
+    # output: [N, H=1, W_out, OC] (NHWC format)
+    assert len(input.shape) == 4
+    assert len(weight.shape) == 4
+    assert input.dtype == torch.float32
+    assert weight.dtype == torch.int8
+
+    batch_size = input.shape[0]
+    H = input.shape[1]
+    W = input.shape[2]
+
+    out_channels = weight.shape[0]
+    kW = weight.shape[2]
+
+    # conv_transpose output: W_out = (W - 1) * stride + kW
+    W_out = (W - 1) * stride_w + kW
+
+    output_shape = (batch_size, H, W_out, out_channels)
+    return input.new_empty(output_shape, dtype=input.dtype)
 
 
 @register_fake("cadence::slice_scatter_")

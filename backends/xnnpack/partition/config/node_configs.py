@@ -11,12 +11,20 @@ from typing import List, Optional
 import torch
 from executorch.backends.xnnpack._passes.decompose_batch_norm import DecomposeBatchNorm
 from executorch.backends.xnnpack._passes.fuse_batch_norm import FuseBatchNormPass
+from executorch.backends.xnnpack.partition.config.generic_node_configs import (
+    _q_dq_params_match,
+)
 from executorch.backends.xnnpack.partition.config.xnnpack_config import (
     ConfigPrecisionType,
     XNNPartitionerConfig,
 )
+from executorch.backends.xnnpack.utils.quant_utils import is_dequant, is_quant
 from executorch.backends.xnnpack.utils.utils import is_param_node
+from executorch.exir.backend.canonical_partitioners.config_partitioner import (
+    format_target_name,
+)
 from executorch.exir.backend.utils import WhyNoPartition
+from executorch.exir.dialects._ops import ops as exir_ops
 from torch.export import ExportedProgram
 
 logger = logging.getLogger(__name__)
@@ -38,6 +46,17 @@ class BatchNormConfig(XNNPartitionerConfig):
 
         if not can_fuse and not can_decompose:
             why(node, f"BatchNorm cannot be decomposed or fused with {input_node}")
+            return False
+
+        # Unless it fuses into a linear, a BatchNorm becomes a depthwise convolution
+        # or folds into a convolution, and the pinned XNNPACK defines neither in bf16.
+        if input_node.meta["val"].dtype == torch.bfloat16 and not (
+            can_fuse and input_node.target == exir_ops.edge.aten.linear.default
+        ):
+            why(
+                node,
+                "XNNPACK supports a bf16 BatchNorm only when it fuses into a linear",
+            )
             return False
 
         return True
@@ -109,6 +128,69 @@ class MaxDimConfig(XNNPartitionerConfig):
 
     def supported_precision_types(self) -> List[ConfigPrecisionType]:
         return [ConfigPrecisionType.FP32]
+
+
+def _is_per_tensor(node: torch.fx.Node, target_name: str) -> bool:
+    return (is_quant(node) or is_dequant(node)) and format_target_name(
+        node.target.__name__  # pyre-ignore
+    ) == target_name
+
+
+class SplitWithSizesCopyConfig(XNNPartitionerConfig):
+    target_name = "split_with_sizes_copy.default"
+
+    def check_constraints(self, node: torch.fx.Node, ep: ExportedProgram) -> bool:
+        if not self.check_common_constraints(node, ep):
+            return False
+
+        input_node = node.all_input_nodes[0]
+        if any(not isinstance(dim, int) for dim in input_node.meta["val"].shape):
+            why(node, "split_with_sizes_copy needs a static input shape")
+            return False
+
+        split_sizes = node.args[1]
+        if any(not isinstance(size, int) or size == 0 for size in split_sizes):
+            why(node, "split_with_sizes_copy needs static, non-zero split sizes")
+            return False
+
+        return True
+
+    def _get_quant_nodes(
+        self, node: torch.fx.Node, ep: ExportedProgram
+    ) -> Optional[List[torch.fx.Node]]:
+        if ConfigPrecisionType.STATIC_QUANT not in self.enabled_precision_types:
+            return None
+
+        dequant_node = node.all_input_nodes[0]
+        if not _is_per_tensor(dequant_node, "dequantize_per_tensor.default"):
+            return None
+
+        quant_nodes = []
+        for getitem in node.users:
+            users = list(getitem.users)
+            if (
+                len(users) != 1
+                or not _is_per_tensor(users[0], "quantize_per_tensor.default")
+                or not _q_dq_params_match(dequant_node, users[0], ep)
+            ):
+                return None
+            quant_nodes.append(users[0])
+        return quant_nodes
+
+    def get_node_and_deps(
+        self, node: torch.fx.Node, ep: ExportedProgram
+    ) -> List[torch.fx.Node]:
+        deps = [node] + list(node.users)
+        quant_nodes = self._get_quant_nodes(node, ep)
+        if quant_nodes is not None:
+            deps += [node.all_input_nodes[0]] + quant_nodes
+        return deps
+
+    def get_original_aten(self) -> Optional[torch._ops.OpOverload]:
+        return None
+
+    def supported_precision_types(self) -> List[ConfigPrecisionType]:
+        return [ConfigPrecisionType.FP32, ConfigPrecisionType.STATIC_QUANT]
 
 
 class PreluConfig(XNNPartitionerConfig):

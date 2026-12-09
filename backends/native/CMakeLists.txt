@@ -11,9 +11,14 @@ if(NOT DEFINED CMAKE_POSITION_INDEPENDENT_CODE)
 endif()
 
 find_package(Threads REQUIRED)
-find_package(libzip CONFIG REQUIRED)
-if(NOT TARGET nlohmann_json::nlohmann_json)
-  find_package(nlohmann_json CONFIG REQUIRED)
+
+# A CPU backend build without EXECUTORCH_BUILD_NATIVE only needs the graph and
+# the program reader, which have no third-party dependencies.
+if(EXECUTORCH_BUILD_NATIVE)
+  find_package(libzip CONFIG REQUIRED)
+  if(NOT TARGET nlohmann_json::nlohmann_json)
+    find_package(nlohmann_json CONFIG REQUIRED)
+  endif()
 endif()
 
 add_subdirectory(runtime)
@@ -30,6 +35,11 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
   add_subdirectory(runtime/engine/ggml)
 endif()
 
+# The batching executor implements extension/llm/batching's executor seam.
+if(EXECUTORCH_BUILD_NATIVE AND TARGET extension_llm_batching_util)
+  add_subdirectory(llm/batching)
+endif()
+
 install(
   DIRECTORY runtime/
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/executorch/backends/native/runtime
@@ -41,10 +51,13 @@ install(
   PATTERN "ggml" EXCLUDE
 )
 
-if(EXECUTORCH_BUILD_NATIVE_VISION_RUNNER OR EXECUTORCH_BUILD_NATIVE_LLM_RUNNER)
+if(EXECUTORCH_BUILD_NATIVE_VISION_RUNNER
+   OR EXECUTORCH_BUILD_NATIVE_AUDIO_RUNNER
+   OR EXECUTORCH_BUILD_NATIVE_LLM_RUNNER
+)
   add_subdirectory(examples)
 endif()
 
-if(EXECUTORCH_BUILD_TESTS)
+if(EXECUTORCH_BUILD_NATIVE AND EXECUTORCH_BUILD_TESTS)
   add_subdirectory(test)
 endif()

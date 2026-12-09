@@ -55,6 +55,7 @@ if(EXECUTORCH_BUILD_ARM_BAREMETAL OR EXECUTORCH_BUILD_ARM_ETHOSU_LINUX)
   set(_arm_backend_sources
       backends/arm/runtime/EthosUBackend.cpp
       backends/arm/runtime/EthosUBackend_IoMemcpy.cpp
+      backends/arm/runtime/EthosUIOPlan.cpp
       backends/arm/runtime/VelaBinStream.cpp
   )
   list(TRANSFORM _arm_backend_sources PREPEND "${EXECUTORCH_ROOT}/")
@@ -64,6 +65,18 @@ if(EXECUTORCH_BUILD_ARM_BAREMETAL OR EXECUTORCH_BUILD_ARM_ETHOSU_LINUX)
   target_include_directories(
     executorch_delegate_ethos_u PRIVATE ${_common_include_directories}
   )
+
+  add_library(
+    ethosu_execution_stats STATIC EXCLUDE_FROM_ALL
+    ${EXECUTORCH_ROOT}/backends/arm/runtime/EthosUExecutionStats.cpp
+  )
+  target_include_directories(
+    ethosu_execution_stats
+    PRIVATE ${_common_include_directories}
+    PUBLIC
+      $<BUILD_INTERFACE:${ETHOS_SDK_PATH}/core_software/core_driver/include>
+  )
+  target_link_libraries(ethosu_execution_stats PUBLIC executorch_core)
 
   if(EXECUTORCH_BUILD_ARM_BAREMETAL)
     target_sources(
@@ -90,7 +103,24 @@ if(EXECUTORCH_BUILD_ARM_BAREMETAL OR EXECUTORCH_BUILD_ARM_ETHOSU_LINUX)
       executorch_delegate_ethos_u PRIVATE ${DRIVER_ETHOSU_INCLUDE_DIR}
     )
     target_link_libraries(executorch_delegate_ethos_u PUBLIC ethosu_core_driver)
+    target_sources(
+      ethosu_execution_stats
+      PRIVATE
+        ${EXECUTORCH_ROOT}/backends/arm/runtime/EthosUExecutionStats_CoreDriver.cpp
+    )
+    target_link_libraries(ethosu_execution_stats PUBLIC ethosu_core_driver)
   elseif(EXECUTORCH_BUILD_ARM_ETHOSU_LINUX)
+    target_compile_definitions(
+      executorch_delegate_ethos_u PUBLIC EXECUTORCH_BUILD_ARM_ETHOSU_LINUX=1
+    )
+    target_compile_definitions(
+      ethosu_execution_stats PUBLIC EXECUTORCH_BUILD_ARM_ETHOSU_LINUX=1
+    )
+    target_sources(
+      ethosu_execution_stats
+      PRIVATE
+        ${EXECUTORCH_ROOT}/backends/arm/runtime/EthosUExecutionStats_LinuxDriver.cpp
+    )
     target_sources(
       executorch_delegate_ethos_u
       PRIVATE
@@ -114,6 +144,14 @@ if(EXECUTORCH_BUILD_ARM_BAREMETAL OR EXECUTORCH_BUILD_ARM_ETHOSU_LINUX)
       set(ETHOSU_LINUX_DRIVER_SOURCE_DIR ${ethosu_linux_driver_src_SOURCE_DIR})
     endif()
 
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/ArmEthosUPmu.cmake)
+    arm_add_ethosu_linux_pmu_events(
+      ethosu_execution_stats "${ETHOSU_LINUX_DRIVER_SOURCE_DIR}"
+    )
+    target_include_directories(
+      ethosu_execution_stats
+      PRIVATE ${ETHOSU_LINUX_DRIVER_SOURCE_DIR}/driver_library/include
+    )
     target_include_directories(
       executorch_delegate_ethos_u
       PRIVATE ${ETHOSU_LINUX_DRIVER_SOURCE_DIR}/driver_library/include
@@ -265,9 +303,12 @@ if(EXECUTORCH_BUILD_VGF)
 
   # Add backend delegate for VGF
   set(_vgf_backend_sources
-      backends/arm/runtime/VGFBackend.cpp backends/arm/runtime/VGFSetup.cpp
+      backends/arm/runtime/VGFBackend.cpp
+      backends/arm/runtime/VGFSetup.cpp
+      backends/arm/runtime/VGFSharedDevice.cpp
       backends/arm/runtime/VGFZeroCopy.cpp
       backends/arm/runtime/VGFNeuralStatistics.cpp
+      backends/arm/runtime/VGFValidation.cpp
   )
   if(NOT EXECUTORCH_BUILD_VULKAN)
     list(APPEND _vgf_backend_sources backends/vulkan/third-party/volk/volk.c)
@@ -277,8 +318,8 @@ if(EXECUTORCH_BUILD_VGF)
   list(TRANSFORM _vgf_backend_sources PREPEND "${EXECUTORCH_ROOT}/")
   add_library(vgf_backend ${_vgf_backend_sources})
 
-  option(EXECUTORCH_VGF_ZERO_COPY_IO
-         "Enable VGF model-boundary host zero-copy I/O" OFF
+  option(EXECUTORCH_VGF_ZERO_COPY_IO "Enable VGF model-boundary zero-copy I/O"
+         OFF
   )
   if(EXECUTORCH_VGF_ZERO_COPY_IO)
     target_compile_definitions(vgf_backend PUBLIC EXECUTORCH_VGF_ZERO_COPY_IO=1)
@@ -336,6 +377,23 @@ if(EXECUTORCH_BUILD_VGF)
   target_link_libraries(vgf_backend PRIVATE executorch_core)
   target_link_libraries(vgf_backend PRIVATE vgf)
 
+  target_compile_features(vgf_backend PUBLIC cxx_std_17)
+  target_link_libraries(vgf_backend PUBLIC executorch_vulkan_shared_runtime)
+  target_compile_options(
+    vgf_backend PRIVATE "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>"
+                        "$<$<CXX_COMPILER_ID:MSVC>:/EHsc>"
+  )
+  if(EXECUTORCH_BUILD_VULKAN)
+    target_compile_definitions(
+      vgf_backend PUBLIC EXECUTORCH_VGF_SHARED_DEVICE=1
+    )
+    target_link_libraries(vgf_backend PRIVATE vulkan_backend)
+  else()
+    target_compile_definitions(
+      vgf_backend PUBLIC EXECUTORCH_VGF_SHARED_DEVICE=0
+    )
+  endif()
+
   # When VGF compiles volk.c itself, link libdl for dlopen/dlsym
   if(NOT EXECUTORCH_BUILD_VULKAN)
     target_link_libraries(vgf_backend PRIVATE ${CMAKE_DL_LIBS})
@@ -344,6 +402,49 @@ if(EXECUTORCH_BUILD_VGF)
   executorch_target_link_options_shared_lib(vgf_backend)
 
   if(EXECUTORCH_BUILD_TESTS)
+    add_executable(
+      vgf_validation_test
+      ${EXECUTORCH_ROOT}/backends/arm/test/vgf_validation_test.cpp
+      ${EXECUTORCH_ROOT}/backends/arm/runtime/VGFValidation.cpp
+    )
+    target_include_directories(
+      vgf_validation_test PRIVATE ${_common_include_directories}
+    )
+    target_link_libraries(vgf_validation_test PRIVATE executorch_core vgf)
+    if(TARGET GTest::gtest_main)
+      target_link_libraries(vgf_validation_test PRIVATE GTest::gtest_main)
+    else()
+      target_link_libraries(vgf_validation_test PRIVATE gtest gtest_main)
+    endif()
+    add_test(NAME vgf_validation_test COMMAND vgf_validation_test)
+
+    add_executable(
+      vgf_process_validation_test
+      ${EXECUTORCH_ROOT}/backends/arm/test/vgf_process_validation_test.cpp
+    )
+    target_include_directories(
+      vgf_process_validation_test
+      PRIVATE ${_common_include_directories} ${VULKAN_HEADERS_PATH}
+              ${VOLK_HEADERS_PATH}
+    )
+    target_compile_options(
+      vgf_process_validation_test PRIVATE -DUSE_VULKAN_WRAPPER
+                                          -DUSE_VULKAN_VOLK
+    )
+    target_link_libraries(vgf_process_validation_test PRIVATE vgf_backend vgf)
+    if(TARGET GTest::gtest_main)
+      target_link_libraries(
+        vgf_process_validation_test PRIVATE GTest::gtest_main
+      )
+    else()
+      target_link_libraries(
+        vgf_process_validation_test PRIVATE gtest gtest_main
+      )
+    endif()
+    add_test(NAME vgf_process_validation_test
+             COMMAND vgf_process_validation_test
+    )
+
     add_executable(
       vgf_neural_statistics_test
       ${EXECUTORCH_ROOT}/backends/arm/test/vgf_neural_statistics_test.cpp
@@ -422,6 +523,30 @@ if(EXECUTORCH_BUILD_VGF)
     endif()
     add_test(NAME vgf_zero_copy_test COMMAND vgf_zero_copy_test)
   endif()
+
+  if(EXECUTORCH_BUILD_TESTS)
+    add_executable(
+      vgf_shared_device_test
+      ${EXECUTORCH_ROOT}/backends/arm/test/vgf_shared_device_test.cpp
+    )
+    target_include_directories(
+      vgf_shared_device_test
+      PRIVATE ${_common_include_directories} ${VULKAN_HEADERS_PATH}
+              ${VOLK_HEADERS_PATH}
+    )
+    target_compile_options(
+      vgf_shared_device_test PRIVATE -DUSE_VULKAN_WRAPPER -DUSE_VULKAN_VOLK
+    )
+    target_link_libraries(vgf_shared_device_test PRIVATE vgf_backend)
+    if(TARGET GTest::gtest_main)
+      target_link_libraries(vgf_shared_device_test PRIVATE GTest::gtest_main)
+    else()
+      target_link_libraries(vgf_shared_device_test PRIVATE gtest gtest_main)
+    endif()
+    add_test(NAME vgf_shared_device_test COMMAND vgf_shared_device_test)
+  endif()
+
+  # The mixed example is configured at the root after dependencies exist.
 
   # end config for VGF builds
 endif()
