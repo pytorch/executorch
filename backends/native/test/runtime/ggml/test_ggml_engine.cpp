@@ -4309,6 +4309,128 @@ std::unique_ptr<GgmlEngineContext> make_float_constant_context(
           })))));
 }
 
+void add_patch_convolution(
+    TestProgram& program,
+    int64_t batch,
+    const std::string& weight) {
+  program.call(
+      "c",
+      "torch.ops.aten.convolution.default",
+      {{"input", std::string("x")},
+       {"weight", weight},
+       {"bias", std::monostate{}},
+       {"stride", std::vector<int64_t>{2, 3, 5}},
+       {"padding", std::vector<int64_t>{0, 0, 0}},
+       {"dilation", std::vector<int64_t>{1, 1, 1}},
+       {"transposed", BoolValue{false}},
+       {"output_padding", std::vector<int64_t>{0, 0, 0}},
+       {"groups", int64_t{1}}},
+      fbs::ScalarType::FLOAT,
+      {batch, 3, 1, 1, 1});
+}
+
+TEST(GgmlEngineTest, PatchConv3dRejectsAbsorbedBatchNormBias) {
+  TestProgram program;
+  program.input("x", fbs::ScalarType::FLOAT, {1, 2, 2, 3, 5});
+  program.float_constant("w", {3, 2, 2, 3, 5});
+  program.float_constant("mean", {3});
+  program.float_constant("var", {3});
+  add_patch_convolution(program, 1, "w");
+  program.call(
+      "y",
+      "torch.ops.aten._native_batch_norm_legit_no_training.default",
+      {{"input", std::string("c")},
+       {"weight", std::monostate{}},
+       {"bias", std::monostate{}},
+       {"running_mean", std::string("mean")},
+       {"running_var", std::string("var")},
+       {"momentum", 0.1},
+       {"eps", 0.0}},
+      fbs::ScalarType::FLOAT,
+      {1, 3, 1, 1, 1});
+  const std::vector<FloatConstant> constants = {
+      {"w", "3,2,2,3,5", std::vector<float>(180, 0.125f)},
+      {"mean", "3", {1.0f, -2.0f, 0.5f}},
+      {"var", "3", {4.0f, 0.25f, 1.0f}},
+  };
+  auto host = GgmlEngineHost::create();
+  auto context =
+      make_float_constant_context(*host, program.finish("y"), constants);
+  expect_compile_error(
+      *context, "patch Conv3d does not support absorbed batch norm bias");
+}
+
+TEST(GgmlEngineTest, PatchConv3dMethodsShareHighRankConstantsAndFolds) {
+  constexpr int64_t kBatch = 2;
+  constexpr size_t kWidth = 2 * 2 * 3 * 5;
+  constexpr size_t kChannels = 3;
+  const std::vector<int64_t> weight_shape{3, 2, 2, 3, 5};
+  std::vector<float> weights(kChannels * kWidth);
+  for (size_t i = 0; i < weights.size(); ++i) {
+    weights[i] = static_cast<float>(static_cast<int>(i % 13) - 6) / 16.0f;
+  }
+  for (const bool folded_kernel : {false, true}) {
+    SCOPED_TRACE(folded_kernel);
+    TestProgram program;
+    for (const char* name : {"a", "b"}) {
+      program.input("x", fbs::ScalarType::FLOAT, {kBatch, 2, 2, 3, 5});
+      program.float_constant("w", weight_shape);
+      if (folded_kernel) {
+        program.call(
+            "kernel",
+            "torch.ops.aten.clone.default",
+            {{"self", std::string("w")}},
+            fbs::ScalarType::FLOAT,
+            weight_shape);
+      }
+      add_patch_convolution(program, kBatch, folded_kernel ? "kernel" : "w");
+      program.end_method(name, "c");
+    }
+    auto host =
+        GgmlEngineHost::create(GgmlEngineOptions{.max_cached_graphs = 2});
+    auto context = make_float_constant_context(
+        *host, program.finish_program(), {{"w", "3,2,2,3,5", weights}});
+    auto a = context->compile("a");
+    const size_t bytes =
+        weights.size() * sizeof(float) * (folded_kernel ? 2 : 1);
+    EXPECT_EQ(context->materialized_constant_bytes(), bytes);
+    auto b = context->compile("b");
+    EXPECT_EQ(context->materialized_constant_bytes(), bytes);
+    a.reset();
+    a = context->compile("a");
+    EXPECT_EQ(context->materialized_constant_bytes(), bytes);
+    for (const float sign : {1.0f, -1.0f}) {
+      std::vector<float> input(kBatch * kWidth);
+      for (size_t i = 0; i < input.size(); ++i) {
+        input[i] =
+            sign * static_cast<float>(static_cast<int>(i % 11) - 5) / 8.0f;
+      }
+      std::vector<float> expected(kBatch * kChannels);
+      for (size_t n = 0; n < kBatch; ++n) {
+        for (size_t c = 0; c < kChannels; ++c) {
+          double sum = 0;
+          for (size_t k = 0; k < kWidth; ++k) {
+            sum += static_cast<double>(input[n * kWidth + k]) *
+                weights[c * kWidth + k];
+          }
+          expected[n * kChannels + c] = static_cast<float>(sum);
+        }
+      }
+      for (EngineExecutable* executable : {a.get(), b.get()}) {
+        executable->set_input(0, input.data(), input.size(), ScalarType::Float);
+        executable->execute();
+        EXPECT_EQ(
+            executable->output_sizes(0),
+            (std::vector<int64_t>{kBatch, 3, 1, 1, 1}));
+        std::vector<float> actual(expected.size());
+        executable->get_output(
+            0, actual.data(), actual.size(), ScalarType::Float);
+        EXPECT_EQ(actual, expected);
+      }
+    }
+  }
+}
+
 // Each (method, variance key) runs a 1x1 convolution with weight `w`, then a
 // batch norm with statistics `mean` and that variance, which the loader folds
 // into `w`.
