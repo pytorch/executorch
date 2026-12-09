@@ -2487,6 +2487,16 @@ class TestQNNFloatingPointOperator(TestQNN):
             with self.subTest(i=i):
                 self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_fp32_rms_norm(self):
+        if get_backend_type(self.backend) != QnnExecuTorchBackendType.kHtpBackend:
+            self.skipTest("validates HTP FP32 RMSNorm accumulation")
+        module = UpcastRmsNorm(torch.float16, dim=16)  # noqa: F405
+        module.weight = torch.nn.Parameter(torch.ones(16, dtype=torch.float16))
+        sample_input = (
+            torch.linspace(-4096, 4096, 16, dtype=torch.float16).reshape(1, 1, 1, 16),
+        )
+        self.lower_module_and_test_output(module, sample_input)
+
     def test_qnn_backend_rms_norm_upcast(self):
         # Qwen-style norms, which normalize in float32: a float16 one, and a
         # float32 one with a bfloat16 weight and values whose squares pass the

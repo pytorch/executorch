@@ -2567,9 +2567,9 @@ class RmsNorm(torch.nn.Module):
 
 
 class UpcastRmsNorm(torch.nn.Module):
-    def __init__(self, dtype):
+    def __init__(self, dtype, dim=32):
         super().__init__()
-        self.weight = torch.nn.Parameter(torch.randn(32, dtype=dtype))
+        self.weight = torch.nn.Parameter(torch.randn(dim, dtype=dtype))
 
     def forward(self, x):
         h = x.float()
