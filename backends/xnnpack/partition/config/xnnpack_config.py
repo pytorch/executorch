@@ -60,11 +60,14 @@ class XNNPartitionerConfig(PartitionerConfig):
     def __init__(self, **kwargs):
         super().__init__()
         self.enabled_precision_types = self.supported_precision_types()
-        # Keep the parameters of unquantized fp16 and fp32 linear ops outside the delegate.
+        # Flag used in GEMMConfig()
         self.force_non_static_weights_for_f32_linear = kwargs.get(
             "force_non_static_weights_for_f32_linear", False
         )
-        # Delegate supported bf16 operators only when the caller opts in.
+        # Opt-in flag for bf16 delegation (e.g. bf16 fully-connected). XNNPACK
+        # only supports bf16 fully-connected on new enough revisions, so this
+        # stays off by default and bf16 nodes fall back to the portable op
+        # unless the caller explicitly enables it.
         self.enable_bf16 = kwargs.get("enable_bf16", False)
 
     def get_partition(
@@ -265,7 +268,7 @@ class XNNPartitionerConfig(PartitionerConfig):
         if node_val is None:
             return True
 
-        if not isinstance(node_val, tuple):
+        if not isinstance(node_val, (list, tuple)):
             node_val = (node_val,)
 
         for val in node_val:

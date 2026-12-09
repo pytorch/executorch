@@ -23,6 +23,7 @@ from executorch.backends.cortex_m.target_config import CortexMTargetConfig
 
 from executorch.backends.cortex_m.utils import (
     is_foldable_alpha,
+    minimum_maximum_meta_kernel,
     quantize_multiplier_aot,
     quantize_val,
     SHIFT_INT8,
@@ -33,6 +34,7 @@ from executorch.backends.transforms.aten_to_dialect_pass import (
     DialectNodeSpec,
 )
 from executorch.backends.transforms.utils import (
+    compute_meta_val,
     create_constant_placeholder,
     get_param_tensor,
     is_param_node,
@@ -107,6 +109,22 @@ def _indices_tensor_meta(output_tensor_meta):
     return output_tensor_meta._replace(
         dtype=torch.int64, is_quantized=False, qparams={}
     )
+
+
+def _pooling_output_size(
+    input_size: int,
+    kernel_size: int,
+    stride: int,
+    padding: int,
+    ceil_mode: bool,
+) -> int:
+    numerator = input_size + 2 * padding - kernel_size
+    output_size = numerator // stride + 1
+    if ceil_mode and numerator % stride != 0:
+        output_size += 1
+    if ceil_mode and (output_size - 1) * stride >= input_size + padding:
+        output_size -= 1
+    return output_size
 
 
 def _restore_max_pool2d_with_indices_fallback(
@@ -224,6 +242,8 @@ def _compute_softmax_params(input_scale: float) -> tuple[int, int, int]:
 
 def _get_input_tensor_data(node: Node, arg_index: int = 0):
     arg = node.args[arg_index]
+    if isinstance(arg, torch.Tensor):
+        return arg
     if isinstance(arg, Node) and "val" in arg.meta:
         return get_first_fake_tensor(arg)
     if "val" in node.meta:
@@ -841,6 +861,7 @@ def _get_bmm_replacement(
                 target=exir_ops.edge.cortex_m.transpose.default,
                 args=(rhs_node, [0, 2, 1]),
             )
+        rhs_transposed.meta["val"] = compute_meta_val(rhs_transposed)
 
     scratch = _create_uninitialized_alloc_node(node, exported_program)
 
@@ -887,18 +908,47 @@ def _get_avg_pool2d_replacement(
 
     avg_padding = padding
     if count_include_pad and any(padding):
-        pad_h, pad_w = padding
+        input_tensor = get_first_fake_tensor(input_node)
+        spatial = slice(1, 3) if explicit_nhwc else slice(2, 4)
+        input_h, input_w = (int(size) for size in input_tensor.shape[spatial])
+        output_h = _pooling_output_size(
+            input_h,
+            kernel_size[0],
+            stride[0],
+            padding[0],
+            ceil_mode,
+        )
+        output_w = _pooling_output_size(
+            input_w,
+            kernel_size[1],
+            stride[1],
+            padding[1],
+            ceil_mode,
+        )
+        # CMSIS-NN divides by the in-bounds count; pad only what the last window reads.
+        post_padding = [
+            max(0, min(pad, (out - 1) * step + kernel - size - pad))
+            for pad, out, step, kernel, size in zip(
+                padding,
+                (output_h, output_w),
+                stride,
+                kernel_size,
+                (input_h, input_w),
+            )
+        ]
         if explicit_nhwc:
-            pre_pad = post_pad = [0, pad_h, pad_w, 0]
+            pre_pad = [0, *padding, 0]
+            post_pad = [0, *post_padding, 0]
         else:
-            input_tensor = get_first_fake_tensor(input_node)
-            pre_pad = post_pad = to_physical_order([0, 0, pad_h, pad_w], input_tensor)
+            pre_pad = to_physical_order([0, 0, *padding], input_tensor)
+            post_pad = to_physical_order([0, 0, *post_padding], input_tensor)
         with node.graph.inserting_before(node):
             input_node = node.graph.create_node(
                 "call_function",
                 target=exir_ops.edge.cortex_m.pad.default,
                 args=(input_node, pre_pad, post_pad, int(input_zp)),
             )
+        input_node.meta["val"] = compute_meta_val(input_node)
         avg_padding = [0, 0]
 
     scratch = _create_uninitialized_alloc_node(node, exported_program)
@@ -1232,7 +1282,10 @@ def _get_minimum_replacement(
 ) -> DialectNodeSpec | None:
     del dialect_pass
     input_tensor = _get_input_tensor_data(node)
-    if input_tensor.dtype not in (torch.int8, torch.int32):
+    other_tensor = _get_input_tensor_data(node, 1)
+    if input_tensor.dtype != torch.int8 or other_tensor.dtype != torch.int8:
+        return None
+    if minimum_maximum_meta_kernel(input_tensor, other_tensor) is None:
         return None
     return DialectNodeSpec(exir_ops.edge.cortex_m.minimum.default, node.args)
 
@@ -1243,7 +1296,10 @@ def _get_maximum_replacement(
 ) -> DialectNodeSpec | None:
     del dialect_pass
     input_tensor = _get_input_tensor_data(node)
-    if input_tensor.dtype != torch.int8:
+    other_tensor = _get_input_tensor_data(node, 1)
+    if input_tensor.dtype != torch.int8 or other_tensor.dtype != torch.int8:
+        return None
+    if minimum_maximum_meta_kernel(input_tensor, other_tensor) is None:
         return None
     return DialectNodeSpec(exir_ops.edge.cortex_m.maximum.default, node.args)
 

@@ -245,12 +245,13 @@ def _resolve_external_deps(kwargs):
                 # the target.
                 remaining_deps.append(dep)
             else:
-                # Add the real targets that the external_deps entry refers to.
-                if (prefix + "deps") not in kwargs:
-                    kwargs[prefix + "deps"] = []
-
-                # Do not use extend because kwargs[prefix + "deps"] may be a select.
-                kwargs[prefix + "deps"] += targets
+                key = prefix + "deps"
+                deps = kwargs.get(key, [])
+                if env.is_oss and dep == "libtorch":
+                    # Search the installed Torch headers before transitive portable headers.
+                    kwargs[key] = targets + deps
+                else:
+                    kwargs[key] = deps + targets
         if remaining_deps:
             kwargs[prefix + "external_deps"] = remaining_deps
 
