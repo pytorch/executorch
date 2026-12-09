@@ -25,6 +25,7 @@ def define_common_targets():
             "runtime/KernelProvider.h",
             "runtime/CPUPlan.h",
             "runtime/op_helpers/Convolution.h",
+            "runtime/op_helpers/ChannelsLast.h",
         ],
         exported_deps = [
             "//executorch/backends/native/runtime:runtime",

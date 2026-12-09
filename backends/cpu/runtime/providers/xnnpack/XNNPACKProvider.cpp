@@ -4,6 +4,7 @@
 // This source code is licensed under the BSD-style license found in the
 // LICENSE file in the root directory of this source tree.
 
+#include <executorch/backends/cpu/runtime/op_helpers/ChannelsLast.h>
 #include <executorch/backends/cpu/runtime/op_helpers/Convolution.h>
 #include <executorch/backends/cpu/runtime/providers/xnnpack/XNNPACKPasses.h>
 #include <executorch/backends/cpu/runtime/providers/xnnpack/XNNPACKProvider.h>
@@ -226,7 +227,8 @@ struct AvgPool2d {
 };
 
 std::optional<AvgPool2d> parse_avg_pool2d(const Kernel& node) {
-  if (node.inputs.size() != 7 || node.outputs.size() != 1 ||
+  if (node.target != "torch.ops.aten.avg_pool2d.default" ||
+      node.inputs.size() != 7 || node.outputs.size() != 1 ||
       node.outputs[0].kind != ptn::OutputValueKind::Tensor ||
       std::any_of(node.inputs.begin(), node.inputs.end(), [](const auto& in) {
         return in.mutated;
@@ -377,7 +379,11 @@ class XNNExecutable final : public Executable {
         used.insert(value);
       }
       const auto output_count =
-          parse_max_pool2d(node) ? 1 : node.outputs.size();
+          (node.target == "torch.ops.aten.max_pool2d_with_indices.default" ||
+           node.target ==
+               "torch.ops.fused_quant.max_pool2d_with_indices_channels_last.default")
+          ? 1
+          : node.outputs.size();
       for (size_t i = 0; i < output_count; ++i) {
         used.insert(node.outputs[i].value_id);
       }
@@ -585,66 +591,109 @@ class XNNExecutable final : public Executable {
   }
 
   static bool supports_convolution(
-      const Kernel& node,
+      const Kernel& original,
       const ptn::Graph& graph) {
+    const auto normalized = fp32_channels_last(original, graph);
+    const auto& node = normalized ? *normalized : original;
+    const bool channels_last = normalized.has_value();
     const auto parsed = parse_convolution(node);
     if (!parsed || parsed->transposed || !fp32(node, graph)) {
       return false;
     }
-    const auto& input = graph.value(parsed->input).tensor_meta().sizes;
+    const auto input =
+        channels_first_sizes(graph.value(parsed->input), channels_last);
     const auto& weight = graph.value(parsed->weight);
-    const auto& filter = weight.tensor_meta().sizes;
+    const auto filter = channels_first_sizes(weight, channels_last);
     const auto groups = parsed->groups;
-    if (input.size() != 4 || filter.size() != 4 || !constant(weight) ||
-        groups <= 0 || input[1] != filter[1] * groups ||
+    if ((input.size() != 3 && input.size() != 4) ||
+        filter.size() != input.size() ||
+        graph.value(parsed->output).tensor_meta().sizes.size() !=
+            input.size() ||
+        !constant(weight) || groups <= 0 || input[1] != filter[1] * groups ||
         filter[0] % groups != 0) {
       return false;
     }
-    const auto positive = [](const auto& list) {
-      return list.size() == 2 &&
+    const auto spatial_rank = input.size() - 2;
+    const auto positive = [spatial_rank](const auto& list) {
+      return list.size() == spatial_rank &&
           std::all_of(list.begin(), list.end(), [](auto v) { return v >= 1; });
     };
     if (!positive(parsed->stride) || !positive(parsed->dilation) ||
-        parsed->padding.size() != 2 ||
+        parsed->padding.size() != spatial_rank ||
         std::any_of(
             parsed->padding.begin(),
             parsed->padding.end(),
             [](auto value) { return value < 0; }) ||
-        parsed->output_padding != std::vector<int64_t>{0, 0}) {
+        parsed->output_padding != std::vector<int64_t>(spatial_rank, 0)) {
       return false;
     }
     return parsed->bias == ptn::kInvalid || constant(graph.value(parsed->bias));
   }
 
-  Error convolution(const Kernel& node) {
+  Error convolution(const Kernel& original) {
+    const auto normalized = fp32_channels_last(original, context_.graph);
+    const auto& node = normalized ? *normalized : original;
+    const bool channels_last = normalized.has_value();
     const auto parsed = parse_convolution(node);
     ET_CHECK_OR_RETURN_ERROR(
         parsed, InvalidProgram, "XNNPACK convolution schema mismatch");
-    const auto input = parsed->input;
+    uint32_t input = parsed->input, output = parsed->output;
     const auto weight = parsed->weight;
     const auto bias =
         parsed->bias == ptn::kInvalid ? XNN_INVALID_VALUE_ID : parsed->bias;
-    const auto output = parsed->output;
-    const auto in = dimensions(input);
-    const auto out = dimensions(output);
-    const auto filter = dimensions(weight);
-    const auto& stride = parsed->stride;
-    const auto& padding = parsed->padding;
-    const auto& dilation = parsed->dilation;
+    const bool conv1d = parsed->stride.size() == 1;
+    const auto shape_2d = [&](ptn::ValueId id) {
+      auto shape = dimensions(id);
+      if (conv1d) {
+        shape.insert(shape.begin() + (channels_last ? 1 : 2), 1);
+      }
+      return shape;
+    };
+    auto in = shape_2d(input);
+    auto out = shape_2d(output);
+    auto filter = shape_2d(weight);
+    const auto height_width = [conv1d](const auto& values, int64_t unit) {
+      return std::array<int64_t, 2>{
+          conv1d ? unit : values.front(), values.back()};
+    };
+    const auto stride = height_width(parsed->stride, 1);
+    const auto padding = height_width(parsed->padding, 0);
+    const auto dilation = height_width(parsed->dilation, 1);
     const size_t groups = parsed->groups;
-    uint32_t nhwc_in, nhwc_out, packed_weight;
-    auto error = tensor({in[0], in[2], in[3], in[1]}, nhwc_in);
-    if (error != Error::Ok) {
-      return error;
+    if (conv1d) {
+      auto error = tensor(in, input);
+      if (error != Error::Ok) {
+        return error;
+      }
+      CPU_XNN_CHECK(xnn_define_static_reshape(
+          subgraph_, in.size(), in.data(), parsed->input, input, 0));
+      error = tensor(out, output);
+      if (error != Error::Ok) {
+        return error;
+      }
     }
-    error = tensor({out[0], out[2], out[3], out[1]}, nhwc_out);
-    if (error != Error::Ok) {
-      return error;
+    if (channels_last) {
+      for (auto* shape : {&in, &out, &filter}) {
+        move_channel_axis(*shape, true);
+      }
+    }
+    uint32_t nhwc_in = input, nhwc_out = output, packed_weight;
+    if (!channels_last) {
+      auto error = tensor({in[0], in[2], in[3], in[1]}, nhwc_in);
+      if (error != Error::Ok) {
+        return error;
+      }
+      error = tensor({out[0], out[2], out[3], out[1]}, nhwc_out);
+      if (error != Error::Ok) {
+        return error;
+      }
     }
     constexpr std::array<size_t, 4> to_nhwc{0, 2, 3, 1};
     constexpr std::array<size_t, 4> to_nchw{0, 3, 1, 2};
-    CPU_XNN_CHECK(xnn_define_static_transpose(
-        subgraph_, 4, to_nhwc.data(), input, nhwc_in, 0));
+    if (!channels_last) {
+      CPU_XNN_CHECK(xnn_define_static_transpose(
+          subgraph_, 4, to_nhwc.data(), input, nhwc_in, 0));
+    }
     const bool depthwise =
         groups == in[1] && filter[1] == 1 && filter[0] == groups;
     const auto key = std::make_pair(weight, depthwise);
@@ -652,7 +701,7 @@ class XNNExecutable final : public Executable {
         static_cast<const float*>(context_.buffers.at(weight).data);
     const bool compatible = depthwise
         ? (filter[0] == 1 || filter[2] * filter[3] == 1)
-        : (filter[1] == 1 || filter[2] * filter[3] == 1);
+        : (channels_last || filter[1] == 1 || filter[2] * filter[3] == 1);
     if (!compatible) {
       const auto cached = state_.converted_weights.find(key);
       if (cached != state_.converted_weights.end()) {
@@ -671,8 +720,9 @@ class XNNExecutable final : public Executable {
           for (size_t ic = 0; ic < filter[1]; ++ic) {
             for (size_t y = 0; y < filter[2]; ++y) {
               for (size_t x = 0; x < filter[3]; ++x) {
-                const size_t from =
-                    ((oc * filter[1] + ic) * filter[2] + y) * filter[3] + x;
+                const size_t from = channels_last
+                    ? ((oc * filter[2] + y) * filter[3] + x) * filter[1] + ic
+                    : ((oc * filter[1] + ic) * filter[2] + y) * filter[3] + x;
                 const size_t to = depthwise
                     ? (y * filter[3] + x) * filter[0] + oc
                     : ((oc * filter[2] + y) * filter[3] + x) * filter[1] + ic;
@@ -685,7 +735,7 @@ class XNNExecutable final : public Executable {
         packed = converted;
       }
     }
-    error = tensor(
+    const auto error = tensor(
         depthwise
             ? std::vector<size_t>{1, filter[2], filter[3], filter[0]}
             : std::vector<size_t>{filter[0], filter[2], filter[3], filter[1]},
@@ -741,8 +791,15 @@ class XNNExecutable final : public Executable {
           nhwc_out,
           0));
     }
-    CPU_XNN_CHECK(xnn_define_static_transpose(
-        subgraph_, 4, to_nchw.data(), nhwc_out, output, 0));
+    if (!channels_last) {
+      CPU_XNN_CHECK(xnn_define_static_transpose(
+          subgraph_, 4, to_nchw.data(), nhwc_out, output, 0));
+    }
+    if (conv1d) {
+      const auto shape = dimensions(parsed->output);
+      CPU_XNN_CHECK(xnn_define_static_reshape(
+          subgraph_, shape.size(), shape.data(), output, parsed->output, 0));
+    }
     return Error::Ok;
   }
 
@@ -938,27 +995,34 @@ class XNNExecutable final : public Executable {
          (shape.size() == 1 && (shape[0] == 1 || shape[0] == filter[0])));
   }
 
-  static bool supports_avg_pool(const Kernel& node, const ptn::Graph& graph) {
+  static bool supports_avg_pool(
+      const Kernel& original,
+      const ptn::Graph& graph) {
+    const auto normalized = fp32_channels_last(original, graph);
+    const auto& node = normalized ? *normalized : original;
+    const bool channels_last = normalized.has_value();
     const auto parsed = parse_avg_pool2d(node);
     if (!parsed) {
       return false;
     }
-    const auto& input = graph.value(parsed->input).tensor_meta();
-    const auto& output = graph.value(parsed->output).tensor_meta();
-    if (input.dtype != ptn::ScalarType::Float ||
-        output.dtype != ptn::ScalarType::Float || input.quant || output.quant ||
-        input.sizes.size() != 4 || output.sizes.size() != 4 ||
-        input.sizes[0] != output.sizes[0] ||
-        input.sizes[1] != output.sizes[1]) {
+    const auto& input = graph.value(parsed->input);
+    const auto& output = graph.value(parsed->output);
+    const auto in_sizes = channels_first_sizes(input, channels_last);
+    const auto out_sizes = channels_first_sizes(output, channels_last);
+    if (input.tensor_meta().dtype != ptn::ScalarType::Float ||
+        output.tensor_meta().dtype != ptn::ScalarType::Float ||
+        input.tensor_meta().quant || output.tensor_meta().quant ||
+        in_sizes.size() != 4 || out_sizes.size() != 4 ||
+        in_sizes[0] != out_sizes[0] || in_sizes[1] != out_sizes[1]) {
       return false;
     }
     for (const auto& [axis, kernel, stride, padding] :
          {std::array<int64_t, 4>{2, parsed->kh, parsed->sh, parsed->ph},
           std::array<int64_t, 4>{3, parsed->kw, parsed->sw, parsed->pw}}) {
-      const auto size = input.sizes[axis];
+      const auto size = in_sizes[axis];
       if (size > std::numeric_limits<uint32_t>::max() ||
           size + 2 * padding < kernel ||
-          output.sizes[axis] !=
+          out_sizes[axis] !=
               pooling_output_size(
                   size, kernel, stride, padding, 1, parsed->ceil_mode) ||
           (parsed->ceil_mode &&
@@ -970,18 +1034,25 @@ class XNNExecutable final : public Executable {
     return true;
   }
 
-  Error avg_pool(const Kernel& node) {
+  Error avg_pool(const Kernel& original) {
+    const auto normalized = fp32_channels_last(original, context_.graph);
+    const auto& node = normalized ? *normalized : original;
+    const bool channels_last = normalized.has_value();
     const auto parsed = parse_avg_pool2d(node);
     ET_CHECK_OR_RETURN_ERROR(
         parsed, InvalidProgram, "XNNPACK avg_pool2d schema mismatch");
     const auto input = parsed->input;
     const auto output = parsed->output;
-    const auto in = dimensions(input);
-    const auto out = dimensions(output);
+    const auto in_sizes =
+        channels_first_sizes(context_.graph.value(input), channels_last);
+    const std::vector<size_t> in(in_sizes.begin(), in_sizes.end());
+    const auto out_sizes =
+        channels_first_sizes(context_.graph.value(output), channels_last);
+    const std::vector<size_t> out(out_sizes.begin(), out_sizes.end());
     if (parsed->ph == 0 && parsed->pw == 0 &&
         static_cast<size_t>(parsed->kh) == in[2] &&
         static_cast<size_t>(parsed->kw) == in[3]) {
-      const int64_t axes[] = {2, 3};
+      const int64_t axes[] = {channels_last ? 1 : 2, channels_last ? 2 : 3};
       CPU_XNN_CHECK(xnn_define_static_reduce_v2(
           subgraph_,
           xnn_reduce_mean,
@@ -992,19 +1063,22 @@ class XNNExecutable final : public Executable {
           XNN_FLAG_KEEP_DIMS));
       return Error::Ok;
     }
-    uint32_t nhwc_in, nhwc_out;
-    auto error = tensor({in[0], in[2], in[3], in[1]}, nhwc_in);
-    if (error != Error::Ok) {
-      return error;
-    }
-    error = tensor({out[0], out[2], out[3], out[1]}, nhwc_out);
-    if (error != Error::Ok) {
-      return error;
-    }
+    uint32_t nhwc_in = input, nhwc_out = output;
+    Error error = Error::Ok;
     const size_t to_nhwc[] = {0, 2, 3, 1};
     const size_t to_nchw[] = {0, 3, 1, 2};
-    CPU_XNN_CHECK(
-        xnn_define_static_transpose(subgraph_, 4, to_nhwc, input, nhwc_in, 0));
+    if (!channels_last) {
+      error = tensor({in[0], in[2], in[3], in[1]}, nhwc_in);
+      if (error != Error::Ok) {
+        return error;
+      }
+      error = tensor({out[0], out[2], out[3], out[1]}, nhwc_out);
+      if (error != Error::Ok) {
+        return error;
+      }
+      CPU_XNN_CHECK(xnn_define_static_transpose(
+          subgraph_, 4, to_nhwc, input, nhwc_in, 0));
+    }
     int64_t top = parsed->ph, left = parsed->pw;
     int64_t bottom = top, right = left;
     if (parsed->ceil_mode) {
@@ -1046,18 +1120,27 @@ class XNNExecutable final : public Executable {
         nhwc_in,
         nhwc_out,
         0));
-    CPU_XNN_CHECK(xnn_define_static_transpose(
-        subgraph_, 4, to_nchw, nhwc_out, output, 0));
+    if (!channels_last) {
+      CPU_XNN_CHECK(xnn_define_static_transpose(
+          subgraph_, 4, to_nchw, nhwc_out, output, 0));
+    }
     return Error::Ok;
   }
 
-  static bool supports_max_pool(const Kernel& node, const ptn::Graph& graph) {
+  static bool supports_max_pool(
+      const Kernel& original,
+      const ptn::Graph& graph) {
+    const auto normalized = fp32_channels_last(original, graph);
+    const auto& node = normalized ? *normalized : original;
+    const bool channels_last = normalized.has_value();
     const auto parsed = parse_max_pool2d(node);
     if (!parsed) {
       return false;
     }
-    const auto& input = graph.value(parsed->input).tensor_meta();
-    const auto& output = graph.value(parsed->output).tensor_meta();
+    const auto& input = graph.value(parsed->input);
+    const auto& output = graph.value(parsed->output);
+    const auto in_sizes = channels_first_sizes(input, channels_last);
+    const auto out_sizes = channels_first_sizes(output, channels_last);
     const auto indices_id = node.outputs[1].value_id;
     const auto& indices = graph.value(indices_id);
     if (!indices.consumer_ids.empty() ||
@@ -1065,25 +1148,25 @@ class XNNExecutable final : public Executable {
             graph.output_ids.begin(), graph.output_ids.end(), indices_id) !=
             graph.output_ids.end() ||
         indices.tensor_meta().dtype != ptn::ScalarType::Long ||
-        indices.tensor_meta().sizes != output.sizes ||
-        input.dtype != ptn::ScalarType::Float ||
-        output.dtype != ptn::ScalarType::Float || input.sizes.size() != 4 ||
-        output.sizes.size() != 4 || input.quant || output.quant ||
-        input.sizes[0] != output.sizes[0] ||
-        input.sizes[1] != output.sizes[1]) {
+        channels_first_sizes(indices, channels_last) != out_sizes ||
+        input.tensor_meta().dtype != ptn::ScalarType::Float ||
+        output.tensor_meta().dtype != ptn::ScalarType::Float ||
+        in_sizes.size() != 4 || out_sizes.size() != 4 ||
+        input.tensor_meta().quant || output.tensor_meta().quant ||
+        in_sizes[0] != out_sizes[0] || in_sizes[1] != out_sizes[1]) {
       return false;
     }
-    return output.sizes[2] ==
+    return out_sizes[2] ==
         pooling_output_size(
-               input.sizes[2],
+               in_sizes[2],
                parsed->kh,
                parsed->sh,
                parsed->ph,
                parsed->dh,
                parsed->ceil_mode) &&
-        output.sizes[3] ==
+        out_sizes[3] ==
         pooling_output_size(
-            input.sizes[3],
+            in_sizes[3],
             parsed->kw,
             parsed->sw,
             parsed->pw,
@@ -1091,14 +1174,21 @@ class XNNExecutable final : public Executable {
             parsed->ceil_mode);
   }
 
-  Error max_pool(const Kernel& node) {
+  Error max_pool(const Kernel& original) {
+    const auto normalized = fp32_channels_last(original, context_.graph);
+    const auto& node = normalized ? *normalized : original;
+    const bool channels_last = normalized.has_value();
     const auto parsed = parse_max_pool2d(node);
     ET_CHECK_OR_RETURN_ERROR(
         parsed, InvalidProgram, "XNNPACK max_pool2d schema mismatch");
     const auto input = parsed->input;
     const auto output = parsed->output;
-    const auto in = dimensions(input);
-    const auto out = dimensions(output);
+    const auto in_sizes =
+        channels_first_sizes(context_.graph.value(input), channels_last);
+    const std::vector<size_t> in(in_sizes.begin(), in_sizes.end());
+    const auto out_sizes =
+        channels_first_sizes(context_.graph.value(output), channels_last);
+    const std::vector<size_t> out(out_sizes.begin(), out_sizes.end());
     int64_t pad_top = parsed->ph, pad_left = parsed->pw;
     int64_t pad_bottom = parsed->ph, pad_right = parsed->pw;
     if (parsed->ceil_mode) {
@@ -1107,19 +1197,25 @@ class XNNExecutable final : public Executable {
       pad_right += ceil_pad_amount(
           in[3], parsed->kw, parsed->sw, parsed->pw, parsed->dw);
     }
-    uint32_t nhwc_in, nhwc_out;
-    auto error = tensor({in[0], in[2], in[3], in[1]}, nhwc_in);
-    if (error != Error::Ok) {
-      return error;
+    uint32_t nhwc_in = input, nhwc_out = output;
+    if (!channels_last) {
+      const auto error = tensor({in[0], in[2], in[3], in[1]}, nhwc_in);
+      if (error != Error::Ok) {
+        return error;
+      }
     }
-    error = tensor({out[0], out[2], out[3], out[1]}, nhwc_out);
-    if (error != Error::Ok) {
-      return error;
+    if (!channels_last) {
+      const auto error = tensor({out[0], out[2], out[3], out[1]}, nhwc_out);
+      if (error != Error::Ok) {
+        return error;
+      }
     }
     const size_t to_nhwc[] = {0, 2, 3, 1};
     const size_t to_nchw[] = {0, 3, 1, 2};
-    CPU_XNN_CHECK(
-        xnn_define_static_transpose(subgraph_, 4, to_nhwc, input, nhwc_in, 0));
+    if (!channels_last) {
+      CPU_XNN_CHECK(xnn_define_static_transpose(
+          subgraph_, 4, to_nhwc, input, nhwc_in, 0));
+    }
     const auto infinity = std::numeric_limits<float>::infinity();
     // XNNPACK's implicit padding assumes every window samples the input.
     if (in[2] < static_cast<size_t>(parsed->dh) ||
@@ -1142,7 +1238,7 @@ class XNNExecutable final : public Executable {
           static_cast<size_t>(pad_right),
           0};
       uint32_t padded_input;
-      error = tensor(
+      const auto error = tensor(
           {in[0], in[2] + pre[1] + post[1], in[3] + pre[2] + post[2], in[1]},
           padded_input);
       if (error != Error::Ok) {
@@ -1170,8 +1266,10 @@ class XNNExecutable final : public Executable {
         nhwc_in,
         nhwc_out,
         0));
-    CPU_XNN_CHECK(xnn_define_static_transpose(
-        subgraph_, 4, to_nchw, nhwc_out, output, 0));
+    if (!channels_last) {
+      CPU_XNN_CHECK(xnn_define_static_transpose(
+          subgraph_, 4, to_nchw, nhwc_out, output, 0));
+    }
     return Error::Ok;
   }
 
@@ -1384,15 +1482,38 @@ class XNNExecutable final : public Executable {
   }
 
   Error permute(const Kernel& node) {
+    const auto shape = dimensions(arg(node, 0).as_tensor().id);
     const auto& order = arg(node, 1).as_int_list().values;
     if (order.empty()) {
       return static_reshape(node);
     }
+    ET_CHECK_OR_RETURN_ERROR(
+        order.size() == shape.size(), InvalidProgram, "Invalid permutation");
     std::vector<size_t> permutation(order.size());
     std::transform(
         order.begin(), order.end(), permutation.begin(), [&](auto dimension) {
           return dimension < 0 ? dimension + order.size() : dimension;
         });
+    std::vector<bool> seen(shape.size());
+    std::vector<size_t> before, after;
+    for (size_t axis = 0; axis < shape.size(); ++axis) {
+      if (shape[axis] != 1) {
+        before.push_back(axis);
+      }
+    }
+    for (auto axis : permutation) {
+      ET_CHECK_OR_RETURN_ERROR(
+          axis < shape.size() && !seen[axis],
+          InvalidProgram,
+          "Invalid permutation axis");
+      seen[axis] = true;
+      if (shape[axis] != 1) {
+        after.push_back(axis);
+      }
+    }
+    if (before == after) {
+      return static_reshape(node);
+    }
     CPU_XNN_CHECK(xnn_define_static_transpose(
         subgraph_,
         permutation.size(),
@@ -1474,6 +1595,15 @@ class XNNExecutable final : public Executable {
 const XNNOp* find_op(std::string_view target) {
   using E = XNNExecutable;
   static constexpr XNNOp kOps[] = {
+      {"torch.ops.fused_quant.convolution_channels_last.default",
+       &E::supports_convolution,
+       &E::convolution},
+      {"torch.ops.fused_quant.avg_pool2d_channels_last.default",
+       &E::supports_avg_pool,
+       &E::avg_pool},
+      {"torch.ops.fused_quant.max_pool2d_with_indices_channels_last.default",
+       &E::supports_max_pool,
+       &E::max_pool},
       {"torch.ops.aten.add.Tensor",
        &E::supports_binary,
        &E::binary<xnn_binary_add>},
@@ -1525,10 +1655,13 @@ const XNNOp* find_op(std::string_view target) {
   return found == std::end(kOps) ? nullptr : found;
 }
 
-// XNNPACK packs constants in these positions while creating the runtime and
-// reads every other operand on each run.
+// For selected nodes, XNNPACK packs these constant operands at runtime creation
+// and reads every other operand on each run.
 bool packed_operand(const Kernel& node, ptn::ValueId id) {
-  if (node.target == "torch.ops.aten.linear.default") {
+  if (node.target == "torch.ops.aten.linear.default" ||
+      node.target == "torch.ops.aten.convolution.default" ||
+      node.target ==
+          "torch.ops.fused_quant.convolution_channels_last.default") {
     return arg(node, 0).as_tensor().id != id &&
         (arg(node, 1).as_tensor().id == id ||
          (arg(node, 2).kind() == ptn::ArgKind::Tensor &&
@@ -1538,9 +1671,7 @@ bool packed_operand(const Kernel& node, ptn::ValueId id) {
     return arg(node, 0).as_tensor().id != id &&
         arg(node, 1).as_tensor().id == id;
   }
-  const auto convolution = parse_convolution(node);
-  return convolution && convolution->input != id &&
-      (convolution->weight == id || convolution->bias == id);
+  return false;
 }
 
 class XNNImplementation final : public KernelImplementation {

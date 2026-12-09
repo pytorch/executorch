@@ -8,6 +8,7 @@
 
 #include <c10/util/irange.h>
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <limits>
 
@@ -491,15 +492,19 @@ bool check_convolution_args(
     const Tensor& out) {
   ET_LOG_AND_RETURN_IF_FALSE(tensors_have_same_dtype(in, weight, out));
 
-  ET_LOG_AND_RETURN_IF_FALSE(tensor_is_default_or_channels_last_dim_order(in));
+  const auto valid_dim_order = [](const Tensor& t) {
+    constexpr std::array<executorch::aten::DimOrderType, 3> nwc{0, 2, 1};
+    return t.dim_order().equals(nwc) ||
+        tensor_is_default_or_channels_last_dim_order(t);
+  };
+  ET_LOG_AND_RETURN_IF_FALSE(valid_dim_order(in));
   // Transposed weights can have a non-default dim order (e.g. out_channels == 1
   // gives [1, 0, 2, 3]); the kernel indexes them by their strides, so any order
   // is valid here.
   if (!transposed) {
-    ET_LOG_AND_RETURN_IF_FALSE(
-        tensor_is_default_or_channels_last_dim_order(weight));
+    ET_LOG_AND_RETURN_IF_FALSE(valid_dim_order(weight));
   }
-  ET_LOG_AND_RETURN_IF_FALSE(tensor_is_default_or_channels_last_dim_order(out));
+  ET_LOG_AND_RETURN_IF_FALSE(valid_dim_order(out));
 
   ET_CHECK_OR_RETURN_FALSE(
       in.dim() >= 3 && in.dim() <= 5,

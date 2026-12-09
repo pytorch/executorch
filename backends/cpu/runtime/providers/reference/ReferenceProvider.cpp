@@ -4,6 +4,7 @@
 // This source code is licensed under the BSD-style license found in the
 // LICENSE file in the root directory of this source tree.
 
+#include <executorch/backends/cpu/runtime/op_helpers/ChannelsLast.h>
 #include <executorch/backends/cpu/runtime/providers/reference/ReferenceProvider.h>
 #include <executorch/runtime/kernel/kernel_runtime_context.h>
 #include <executorch/runtime/kernel/operator_registry.h>
@@ -12,6 +13,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 
@@ -1024,17 +1026,32 @@ class ReferenceExecutable final : public Executable {
     EValue value;
   };
 
-  Result<EValue*> tensor_value(ptn::ValueId id, bool writable) {
+  Result<EValue*>
+  tensor_value(ptn::ValueId id, bool writable, bool channels_last = false) {
     const auto& shape = context_.graph.value(id).tensor_meta().sizes;
-    return tensor_value(id, writable, Sizes(shape.begin(), shape.end()));
+    Sizes sizes(shape.begin(), shape.end());
+    channels_last = channels_last && sizes.size() >= 3;
+    if (channels_last) {
+      move_channel_axis(sizes, true);
+    }
+    return tensor_value(id, writable, sizes, channels_last);
   }
 
   // Views of one value share its buffer but keep separate tensor metadata.
-  Result<EValue*>
-  tensor_value(ptn::ValueId id, bool writable, const Sizes& sizes) {
+  Result<EValue*> tensor_value(
+      ptn::ValueId id,
+      bool writable,
+      const Sizes& sizes,
+      bool channels_last = false) {
+    std::vector<aten::DimOrderType> order(sizes.size());
+    std::iota(order.begin(), order.end(), 0);
+    if (channels_last) {
+      move_channel_axis(order, false);
+    }
     const auto existing = std::find_if(
-        tensors_.begin(), tensors_.end(), [id, &sizes](const auto& storage) {
-          return storage->id == id && storage->sizes == sizes;
+        tensors_.begin(), tensors_.end(), [&](const auto& storage) {
+          return storage->id == id && storage->sizes == sizes &&
+              storage->order == order;
         });
     if (existing != tensors_.end()) {
       (*existing)->writable |= writable;
@@ -1049,12 +1066,11 @@ class ReferenceExecutable final : public Executable {
     storage->id = id;
     storage->writable = writable;
     storage->sizes = sizes;
-    storage->order.resize(sizes.size());
+    storage->order = std::move(order);
     storage->strides.resize(sizes.size());
     int64_t stride = 1;
     for (size_t reverse = sizes.size(); reverse > 0; --reverse) {
-      const auto dim = reverse - 1;
-      storage->order[dim] = dim;
+      const auto dim = storage->order[reverse - 1];
       storage->strides[dim] = static_cast<aten::StridesType>(stride);
       stride *= sizes[dim];
     }
@@ -1128,7 +1144,9 @@ class ReferenceExecutable final : public Executable {
     instructions_.reserve(region.nodes.size());
     tensors_.reserve(region.inputs.size() + region.outputs.size());
     for (auto id : region.nodes) {
-      const auto& node = context_.graph.node(id);
+      const auto& original = context_.graph.node(id);
+      const auto normalized = fp32_channels_last(original, context_.graph);
+      const auto& node = normalized ? *normalized : original;
       const auto* route = routes.find(node.target);
       ET_CHECK_OR_RETURN_ERROR(
           route != nullptr,
@@ -1141,7 +1159,7 @@ class ReferenceExecutable final : public Executable {
         ET_LOG(
             Error,
             "Reference provider %s: %s",
-            node.target.c_str(),
+            original.target.c_str(),
             reason.data());
         return Error::NotSupported;
       }
@@ -1161,7 +1179,7 @@ class ReferenceExecutable final : public Executable {
       }
       const auto views = linear_views(node, context_.graph);
       auto instruction = std::make_unique<Instruction>();
-      instruction->node = &node;
+      instruction->node = &original;
       instruction->kernel = route->kernel;
       instruction->arguments.reserve(node.inputs.size());
       instruction->stack.reserve(node.inputs.size() + node.outputs.size() + 1);
@@ -1185,7 +1203,7 @@ class ReferenceExecutable final : public Executable {
           const auto value_id = input.arg.as_tensor().id;
           auto value = views && index < views->inputs.size()
               ? tensor_value(value_id, false, views->inputs[index])
-              : tensor_value(value_id, false);
+              : tensor_value(value_id, false, normalized.has_value());
           if (!value.ok()) {
             return value.error();
           }
@@ -1240,8 +1258,9 @@ class ReferenceExecutable final : public Executable {
             InvalidProgram,
             "Reference provider requires tensor outputs: %s",
             node.target.c_str());
-        auto value = views ? tensor_value(output.value_id, true, views->output)
-                           : tensor_value(output.value_id, true);
+        auto value = views
+            ? tensor_value(output.value_id, true, views->output)
+            : tensor_value(output.value_id, true, normalized.has_value());
         if (!value.ok()) {
           return value.error();
         }
@@ -1410,11 +1429,13 @@ class ReferenceImplementation final : public KernelImplementation {
       const Kernel& kernel,
       const ptn::Graph& graph,
       const ExecutionContext&) const override {
-    const auto* route = routes_.find(kernel.target);
+    const auto normalized = fp32_channels_last(kernel, graph);
+    const auto& node = normalized ? *normalized : kernel;
+    const auto* route = routes_.find(node.target);
     if (route == nullptr) {
       return {false, "no linked Reference route"};
     }
-    if (const auto reason = check_node(*route->spec, kernel, graph);
+    if (const auto reason = check_node(*route->spec, node, graph);
         !reason.empty()) {
       return {false, reason};
     }

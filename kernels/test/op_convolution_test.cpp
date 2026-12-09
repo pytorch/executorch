@@ -518,6 +518,18 @@ TEST_F(OpConvCorrectnessTest, 2DSanityCheck) {
   EXPECT_TENSOR_CLOSE(out, expected);
 }
 
+TEST_F(OpConvCorrectnessTest, Conv1dChannelsLast) {
+  TensorFactory<ScalarType::Float> tf;
+  const std::vector<uint8_t> nwc{0, 2, 1};
+  auto input = tf.make_with_dimorder({1, 2, 3}, {1, 10, 2, 20, 3, 30}, nwc);
+  auto weight = tf.make_with_dimorder({2, 2, 2}, {1, 0, 0, 1, 0, 1, 1, 0}, nwc);
+  auto out = tf.make_with_dimorder({1, 2, 2}, {0, 0, 0, 0}, nwc);
+  auto expected = tf.make_with_dimorder({1, 2, 2}, {21, 12, 32, 23}, nwc);
+
+  op_convolution_out(input, weight, std::nullopt, 1, 0, 1, false, 0, 1, out);
+  EXPECT_TENSOR_EQ(out, expected);
+}
+
 TEST_F(OpConvCorrectnessTest, 2DSanityCheckChannelsLast) {
   /* %python
   %past-rewrite(correctness_test_template) */

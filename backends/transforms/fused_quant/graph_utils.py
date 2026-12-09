@@ -5,20 +5,62 @@
 # LICENSE file in the root directory of this source tree.
 
 
+from collections.abc import Callable
 from typing import Optional
 
 import torch
 from executorch.backends.transforms.permute_pass_utils import get_arg
 from executorch.backends.transforms.utils import get_constant
+from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
 from executorch.exir.dialects.fused_quant.ops import QuantParamsStruct
+from executorch.frontends.fused_quant.colorer import CLAIM_KEY
 from torch import fx
 from torch._ops import OpOverload
 from torch.export import ExportedProgram
+from torch.fx.passes.shape_prop import _extract_tensor_metadata
+from torch.utils._pytree import tree_map
 
 
 _OpOverload = EdgeOpOverload | OpOverload
 _QPARAM_FIELDS = ("scale", "zero_point", "dtype", "quant_min", "quant_max")
+_SOURCE_META: tuple[str, ...] = (
+    "stack_trace",
+    "nn_module_stack",
+    "source_fn_stack",
+    "from_node",
+    "original_aten",
+    "torch_fn",
+)
+
+
+def insert_layout_op(
+    source: fx.Node,
+    target: Callable[..., object],
+    args: tuple[fx.node.Argument, ...],
+    *,
+    replaces_source: bool = False,
+) -> fx.Node:
+    """Run a layout op on its fake inputs and attribute it to its source."""
+    node = source.graph.call_function(target, args)
+    keys = _SOURCE_META
+    if replaces_source:
+        keys += ("debug_handle", "delegation_tag", CLAIM_KEY)
+    node.meta.update({key: source.meta[key] for key in keys if key in source.meta})
+    value = target(*fx.map_arg(args, lambda arg: arg.meta["val"]))
+    node.meta["val"] = value
+    if source.meta.get("tensor_meta") is not None:
+        node.meta["tensor_meta"] = tree_map(_extract_tensor_metadata, value)
+    if "type" in source.meta:
+        node.meta["type"] = type(value)
+    return node
+
+
+def insert_permute_copy(source_op: fx.Node, tensor: fx.Node, dims: list[int]) -> fx.Node:
+    """Attribute a layout conversion to the fused op being rewritten."""
+    return insert_layout_op(
+        source_op, exir_ops.edge.aten.permute_copy.default, (tensor, dims)
+    )
 
 
 def split_fused_arg_names(target: _OpOverload) -> tuple[list[str], list[str]]:

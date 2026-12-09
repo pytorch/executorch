@@ -21,7 +21,8 @@ from executorch.backends.transforms.fused_quant.test.helpers import (
 )
 from executorch.backends.transforms.permute_pass_utils import get_arg
 from executorch.exir.dialects._ops import ops as exir_ops
-from executorch.frontends.fused_quant.colorer import claim
+from executorch.frontends.fused_quant.colorer import CLAIM_KEY, claim
+from torch.fx.passes.shape_prop import ShapeProp
 
 
 class ToChannelsFirstTest(unittest.TestCase):
@@ -66,6 +67,9 @@ class ToChannelsFirstTest(unittest.TestCase):
         builder.output([convolution])
         program = builder.get_program()
         expected = program.module()(inp, weight)
+        ShapeProp(program.graph_module).propagate(
+            *(n.meta["val"] for n in program.graph.nodes if n.op == "placeholder")
+        )
 
         result = ToChannelsFirst().call(program.graph_module)
 
@@ -84,6 +88,9 @@ class ToChannelsFirstTest(unittest.TestCase):
         )
         self.assertFalse(get_arg(channels_first, "transposed", bool))
         self.assertEqual(get_arg(channels_first, "output_padding", list[int]), [0, 0])
+        scale = get_arg(channels_first, "weight_scale", torch.fx.Node)
+        self.assertEqual(scale.meta["tensor_meta"].dtype, torch.float32)
+        self.assertEqual(scale.meta["tensor_meta"].shape, (3, 1, 1, 1))
 
     def test_max_pool2d_with_indices(self) -> None:
         inp = torch.randint(-8, 8, (1, 6, 6, 2), dtype=torch.int8)
@@ -163,27 +170,27 @@ class ToChannelsFirstTest(unittest.TestCase):
         )
 
     def test_leaves_claimed_node_alone(self) -> None:
-        """Of two identical pools, only the unclaimed one is relaid out."""
+        """The fallback pool's input permute must not inherit its producer's claim."""
         inp = torch.randint(-8, 8, (1, 6, 6, 2), dtype=torch.int8)
         builder = ProgramBuilder()
-        inp_node = builder.placeholder("inp", inp)
-        pools = [
-            builder.call_operator(
+        value = builder.placeholder("inp", inp)
+        pools = []
+        for ceil_mode in (False, True):
+            value = builder.call_operator(
                 exir_ops.edge.fused_quant.avg_pool2d_channels_last.default,
                 args=(
-                    inp_node,
+                    value,
                     *create_per_tensor_qparams(builder, scale=0.5, dtype=torch.float32),
                     *create_per_tensor_qparams(builder, scale=0.25),
                     [3, 3],
                     [2, 2],
                     [1, 1],
-                    False,
+                    ceil_mode,
                     True,
                     None,
                 ),
             )
-            for _ in range(2)
-        ]
+            pools.append(value)
         builder.output(pools)
         program = builder.get_program()
         claimed, _ = program.graph.find_nodes(
@@ -207,12 +214,11 @@ class ToChannelsFirstTest(unittest.TestCase):
         )
         self.assertEqual(get_arg(claimed, "inp", torch.fx.Node).op, "placeholder")
         self.assertEqual(tuple(claimed.meta["val"].shape), (1, 3, 3, 2))
-        self.assertEqual(
-            len(
-                graph.find_nodes(
-                    op="call_function",
-                    target=exir_ops.edge.fused_quant.avg_pool2d.default,
-                )
-            ),
-            1,
+        self.assertEqual(claimed.meta[CLAIM_KEY], "test_backend")
+        [fallback] = graph.find_nodes(
+            op="call_function", target=exir_ops.edge.fused_quant.avg_pool2d.default
         )
+        permute = get_arg(fallback, "inp", torch.fx.Node)
+        self.assertEqual(permute.target, exir_ops.edge.aten.permute_copy.default)
+        self.assertIs(permute.args[0], claimed)
+        self.assertNotIn(CLAIM_KEY, permute.meta)

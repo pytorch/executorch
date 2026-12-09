@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -666,6 +667,1091 @@ TEST_F(XNNLayoutTest, AveragePoolDivisorOverrideUsesReference) {
        ptn::IntArg{3}},
       {1, 2, 2, 2});
   check({output}, {"Reference"});
+}
+
+class ReferenceSubsetProvider final : public KernelProvider,
+                                      public KernelImplementation {
+ public:
+  static constexpr std::string_view kNode = "reference_subset_cut";
+  std::string_view name() const override {
+    return "reference_subset";
+  }
+  std::vector<KernelImplementation*> implementations() override {
+    return {this};
+  }
+  int priority() const override {
+    return 0;
+  }
+  Support supports(
+      const Kernel& kernel,
+      const ptn::Graph& graph,
+      const ExecutionContext& context) const override {
+    if (kernel.name != kNode) {
+      return {false, "outside the preferred Reference subset"};
+    }
+    return registry_->supports(kernel, graph, context);
+  }
+  Result<StorageRequirements> requirements(
+      const KernelRegion& region,
+      const ptn::Graph& graph,
+      const ExecutionContext& context) const override {
+    return registry_->requirements(region, graph, context);
+  }
+  Result<std::unique_ptr<Executable>> compile(
+      const KernelRegion& region,
+      PreparationContext& context) override {
+    return registry_->compile(region, context);
+  }
+  Error finish() override {
+    return reference_->finish();
+  }
+
+ private:
+  std::unique_ptr<KernelProvider> reference_ = create_reference_provider();
+  KernelImplementation* registry_ = reference_->implementations().front();
+};
+
+std::unique_ptr<KernelProvider> create_reference_subset_provider() {
+  return std::make_unique<ReferenceSubsetProvider>();
+}
+
+// Explicit NHWC semantics, shared by both providers.
+class ChannelsLastXNNTest : public XNNLayoutTest {
+ protected:
+  static constexpr std::string_view kTranspose = "Transpose (ND, X32)";
+  static constexpr std::string_view kReshape = "Static Reshape (NC)";
+  static constexpr std::string_view kConvolution = "Convolution (NHWC, ";
+  static constexpr std::string_view kPermuteKernel =
+      "native_call_permute_copy.out";
+  static constexpr std::string_view kConvolutionKernel =
+      "native_call_convolution.out";
+
+  struct Geometry {
+    std::vector<int64_t> stride{1, 1};
+    std::vector<int64_t> padding{0, 0};
+    std::vector<int64_t> dilation{1, 1};
+  };
+
+  struct Convolution {
+    ptn::ValueId weight = ptn::kInvalid;
+    ptn::ValueId bias = ptn::kInvalid;
+    Geometry geometry;
+    bool channels_last = false;
+  };
+
+  struct Pool {
+    std::vector<int64_t> kernel;
+    std::vector<int64_t> stride;
+    std::vector<int64_t> padding{0, 0};
+    std::optional<int64_t> divisor;
+  };
+
+  ptn::ValueId permute(ptn::ValueId input, std::vector<int64_t> order) {
+    std::vector<int64_t> shape;
+    for (const auto dimension : order) {
+      shape.push_back(graph.value(input).tensor_meta().sizes.at(dimension));
+    }
+    return operation(
+        "torch.ops.aten.permute_copy.default",
+        {ptn::TensorArg{input}, ptn::IntListArg{std::move(order), {}}},
+        std::move(shape));
+  }
+
+  ptn::ValueId convolution2d(
+      ptn::ValueId input,
+      ptn::ValueId weight,
+      ptn::ValueId bias,
+      const Geometry& geometry) {
+    const auto in = graph.value(input).tensor_meta().sizes;
+    const auto filter = graph.value(weight).tensor_meta().sizes;
+    std::vector<int64_t> shape{in[0], filter[0], 0, 0};
+    for (size_t axis = 0; axis < 2; ++axis) {
+      shape[axis + 2] = (in[axis + 2] + 2 * geometry.padding[axis] -
+                         geometry.dilation[axis] * (filter[axis + 2] - 1) - 1) /
+              geometry.stride[axis] +
+          1;
+    }
+    return operation(
+        "torch.ops.aten.convolution.default",
+        {ptn::TensorArg{input},
+         ptn::TensorArg{weight},
+         bias == ptn::kInvalid ? ptn::Argument(ptn::NoneArg{})
+                               : ptn::Argument(ptn::TensorArg{bias}),
+         ptn::IntListArg{geometry.stride, {}},
+         ptn::IntListArg{geometry.padding, {}},
+         ptn::IntListArg{geometry.dilation, {}},
+         ptn::BoolArg{false},
+         ptn::IntListArg{{0, 0}, {}},
+         ptn::IntArg{1}},
+        std::move(shape));
+  }
+
+  static std::vector<ptn::Argument> qparams(size_t count) {
+    std::vector<ptn::Argument> result;
+    for (size_t i = 0; i < count; ++i) {
+      for (const ptn::Argument arg :
+           {ptn::Argument(ptn::NoneArg{}),
+            ptn::Argument(ptn::NoneArg{}),
+            ptn::Argument(ptn::ScalarTypeArg{ptn::ScalarType::Float}),
+            ptn::Argument(ptn::IntArg{0}),
+            ptn::Argument(ptn::IntArg{0})})
+        result.push_back(arg);
+    }
+    return result;
+  }
+
+  ptn::ValueId channels_last_convolution(
+      ptn::ValueId input,
+      const Convolution& layer,
+      int64_t groups = 1) {
+    const auto in = graph.value(input).tensor_meta().sizes;
+    const auto filter = graph.value(layer.weight).tensor_meta().sizes;
+    auto shape = in;
+    shape.back() = filter[0];
+    for (size_t axis = 0; axis < layer.geometry.stride.size(); ++axis) {
+      shape[axis + 1] =
+          (in[axis + 1] + 2 * layer.geometry.padding[axis] -
+           layer.geometry.dilation[axis] * (filter[axis + 1] - 1) - 1) /
+              layer.geometry.stride[axis] +
+          1;
+    }
+    std::vector<ptn::Argument> args{
+        ptn::TensorArg{input},
+        ptn::TensorArg{layer.weight},
+        layer.bias == ptn::kInvalid
+            ? ptn::Argument(ptn::NoneArg{})
+            : ptn::Argument(ptn::TensorArg{layer.bias})};
+    const auto identity = qparams(4);
+    args.insert(args.end(), identity.begin(), identity.end());
+    args.insert(
+        args.end(),
+        {ptn::IntListArg{layer.geometry.stride, {}},
+         ptn::IntListArg{layer.geometry.padding, {}},
+         ptn::IntListArg{layer.geometry.dilation, {}},
+         ptn::BoolArg{false},
+         ptn::IntListArg{
+             std::vector<int64_t>(layer.geometry.stride.size(), 0), {}},
+         ptn::IntArg{groups}});
+    return operation(
+        "torch.ops.fused_quant.convolution_channels_last.default",
+        std::move(args),
+        shape);
+  }
+
+  ptn::ValueId convolution2d(ptn::ValueId input, const Convolution& layer) {
+    return layer.channels_last
+        ? channels_last_convolution(input, layer)
+        : convolution2d(input, layer.weight, layer.bias, layer.geometry);
+  }
+
+  void chain_parameters() {
+    input = tensor({2, 3, 6, 7}, ptn::ValueRole::UserInput);
+    first = {
+        tensor({5, 3, 3, 3}, ptn::ValueRole::Parameter),
+        tensor({5}, ptn::ValueRole::ConstantTensor),
+        {{1, 1}, {1, 1}, {1, 1}}};
+    second = {
+        tensor({4, 5, 3, 2}, ptn::ValueRole::Parameter),
+        tensor({4}, ptn::ValueRole::Buffer),
+        {{2, 1}, {1, 1}, {1, 2}}};
+  }
+
+  ptn::ValueId channels_last_chain(bool split = false) {
+    chain_parameters();
+    auto value = permute(input, to_nhwc);
+    for (auto* layer : {&first, &second}) {
+      auto& sizes = graph.values[layer->weight].tensor_meta().sizes;
+      sizes = {sizes[0], sizes[2], sizes[3], sizes[1]};
+      layer->channels_last = true;
+      if (split && layer == &second) {
+        const auto shape = graph.value(value).tensor_meta().sizes;
+        value = operation(
+            "torch.ops.aten.slice_copy.Tensor",
+            {ptn::TensorArg{value},
+             ptn::IntArg{1},
+             ptn::IntArg{0},
+             ptn::IntArg{shape[1]},
+             ptn::IntArg{1}},
+            shape);
+      }
+      convolutions.push_back(static_cast<KernelId>(graph.nodes.size()));
+      value = activation(
+          "torch.ops.aten.relu.default", convolution2d(value, *layer));
+    }
+    return permute(value, to_nchw);
+  }
+
+  ptn::ValueId nchw_chain() {
+    chain_parameters();
+    auto value = input;
+    for (const auto* layer : {&first, &second}) {
+      value = activation(
+          "torch.ops.aten.relu.default", convolution2d(value, *layer));
+    }
+    return value;
+  }
+
+  void execute(
+      std::vector<ptn::ValueId> outputs,
+      RuntimeConfiguration plan_configuration) {
+    plan.reset();
+    reference.reset();
+    tracer = std::make_unique<etdump::ETDumpGen>();
+    arena.reset();
+    finish(std::move(outputs));
+    reference_buffers.assign(graph.values.size(), Buffer{});
+    for (size_t id = 0; id < graph.values.size(); ++id) {
+      const auto role = graph.values[id].role;
+      if (role != ptn::ValueRole::Parameter &&
+          role != ptn::ValueRole::ConstantTensor &&
+          role != ptn::ValueRole::Buffer) {
+        continue;
+      }
+      const auto bytes = tensor_bytes(graph.values[id]).get();
+      auto constant = allocate_buffer(arena, bytes);
+      auto reference_constant = allocate_buffer(arena, bytes);
+      ASSERT_TRUE(constant.ok());
+      ASSERT_TRUE(reference_constant.ok());
+      buffers[id] = constant.get();
+      reference_buffers[id] = reference_constant.get();
+      auto* data = static_cast<float*>(constant->data);
+      for (size_t index = 0; index < graph.values[id].tensor_meta().numel();
+           ++index) {
+        data[index] = (float((index * 7 + id) % 17) - 8) / 32;
+      }
+      std::memcpy(reference_constant->data, constant->data, bytes);
+    }
+    traced = execution;
+    traced.event_tracer = tracer.get();
+    plan = std::make_unique<CPUPlan>(
+        graph, buffers, std::move(plan_configuration), traced);
+    auto reference_configuration = configuration;
+    reference_configuration.preferences = {{"Reference", ""}};
+    reference_configuration.force = true;
+    reference = std::make_unique<CPUPlan>(
+        graph,
+        reference_buffers,
+        std::move(reference_configuration),
+        ExecutionContext{});
+    ASSERT_EQ(plan->select(), Error::Ok);
+    ASSERT_EQ(reference->select(), Error::Ok);
+    ASSERT_EQ(plan->prepare(arena), Error::Ok);
+    ASSERT_EQ(reference->prepare(arena), Error::Ok);
+    for (auto id : preparation_only_constants) {
+      ASSERT_TRUE(plan->can_release_constant(id)) << id;
+      std::memset(buffers[id].data, 0xFF, buffers[id].readable_bytes);
+      buffers[id] = {};
+    }
+    auto binding_ids = graph.input_ids;
+    for (auto id : graph.output_ids) {
+      if (graph.value(id).role == ptn::ValueRole::Intermediate) {
+        binding_ids.push_back(id);
+      }
+    }
+    std::vector<Buffer> replacements;
+    for (auto id : binding_ids) {
+      auto replacement =
+          allocate_buffer(arena, tensor_bytes(graph.value(id)).get());
+      ASSERT_TRUE(replacement.ok());
+      replacements.push_back(replacement.get());
+    }
+    for (int run = 0; run < 2; ++run) {
+      if (run == 1) {
+        for (size_t index = 0; index < binding_ids.size(); ++index) {
+          buffers[binding_ids[index]] = replacements[index];
+        }
+      }
+      inputs.assign(graph.values.size(), {});
+      for (size_t index = 0; index < graph.input_ids.size(); ++index) {
+        const auto id = graph.input_ids[index];
+        for (size_t element = 0;
+             element < graph.value(id).tensor_meta().numel();
+             ++element) {
+          const float value =
+              (float((element * 13 + index) % 31) - 15) / 8 + float(run) / 4;
+          static_cast<float*>(buffers[id].data)[element] = value;
+          static_cast<float*>(reference_buffers[id].data)[element] = value;
+          inputs[id].push_back(value);
+        }
+      }
+      tracer->create_event_block("forward");
+      ASSERT_EQ(plan->execute(traced), Error::Ok);
+      ASSERT_EQ(reference->execute(ExecutionContext{}), Error::Ok);
+      for (auto id : graph.output_ids) {
+        SCOPED_TRACE(id);
+        if (graph.value(id).tensor_meta().dtype == ptn::ScalarType::Long) {
+          const auto* actual = static_cast<const int64_t*>(buffers[id].data);
+          const auto* expected =
+              static_cast<const int64_t*>(reference_buffers[id].data);
+          const auto count = graph.value(id).tensor_meta().numel();
+          EXPECT_EQ(
+              std::vector<int64_t>(actual, actual + count),
+              std::vector<int64_t>(expected, expected + count));
+          continue;
+        }
+        const auto* actual = static_cast<const float*>(buffers[id].data);
+        const auto* expected =
+            static_cast<const float*>(reference_buffers[id].data);
+        for (size_t element = 0;
+             element < graph.value(id).tensor_meta().numel();
+             ++element) {
+          EXPECT_NEAR(
+              actual[element],
+              expected[element],
+              2e-5f * std::max(1.0f, std::abs(expected[element])))
+              << element;
+        }
+      }
+    }
+    runs = read_trace(*tracer);
+  }
+
+  std::vector<float> reference_values(ptn::ValueId id) const {
+    const auto* data = static_cast<const float*>(reference_buffers.at(id).data);
+    return {data, data + graph.value(id).tensor_meta().numel()};
+  }
+
+  std::vector<float> source_values(ptn::ValueId id) const {
+    return graph.value(id).role == ptn::ValueRole::UserInput
+        ? inputs.at(id)
+        : reference_values(id);
+  }
+
+  static std::vector<float> eager_permute(
+      const std::vector<float>& values,
+      std::vector<int64_t>& shape,
+      const std::vector<int64_t>& order) {
+    std::vector<int64_t> out(order.size());
+    std::vector<int64_t> strides(shape.size(), 1);
+    for (size_t axis = shape.size() - 1; axis > 0; --axis) {
+      strides[axis - 1] = strides[axis] * shape[axis];
+    }
+    for (size_t axis = 0; axis < order.size(); ++axis) {
+      out[axis] = shape[order[axis]];
+    }
+    std::vector<float> output(values.size());
+    for (size_t index = 0; index < output.size(); ++index) {
+      size_t remainder = index;
+      size_t source = 0;
+      for (size_t axis = out.size(); axis > 0; --axis) {
+        source += (remainder % out[axis - 1]) * strides[order[axis - 1]];
+        remainder /= out[axis - 1];
+      }
+      output[index] = values[source];
+    }
+    shape = std::move(out);
+    return output;
+  }
+
+  std::vector<float> eager_convolution(
+      const std::vector<float>& input_values,
+      std::vector<int64_t>& shape,
+      const Convolution& layer,
+      bool relu = true,
+      int64_t groups = 1) const {
+    auto filter = graph.value(layer.weight).tensor_meta().sizes;
+    auto weight = reference_values(layer.weight);
+    if (layer.channels_last)
+      weight = eager_permute(weight, filter, to_nchw);
+    const auto bias = layer.bias == ptn::kInvalid
+        ? std::vector<float>(filter[0])
+        : reference_values(layer.bias);
+    const auto& [stride, padding, dilation] = layer.geometry;
+    std::vector<int64_t> out{shape[0], filter[0], 0, 0};
+    for (size_t axis = 0; axis < 2; ++axis) {
+      out[axis + 2] = (shape[axis + 2] + 2 * padding[axis] -
+                       dilation[axis] * (filter[axis + 2] - 1) - 1) /
+              stride[axis] +
+          1;
+    }
+    std::vector<float> output(out[0] * out[1] * out[2] * out[3]);
+    for (int64_t n = 0; n < out[0]; ++n) {
+      for (int64_t o = 0; o < out[1]; ++o) {
+        for (int64_t y = 0; y < out[2]; ++y) {
+          for (int64_t x = 0; x < out[3]; ++x) {
+            float sum = bias[o];
+            const auto first_channel = o / (filter[0] / groups) * filter[1];
+            for (int64_t c = 0; c < filter[1]; ++c) {
+              for (int64_t ky = 0; ky < filter[2]; ++ky) {
+                for (int64_t kx = 0; kx < filter[3]; ++kx) {
+                  const auto iy = y * stride[0] - padding[0] + ky * dilation[0];
+                  const auto ix = x * stride[1] - padding[1] + kx * dilation[1];
+                  if (iy < 0 || iy >= shape[2] || ix < 0 || ix >= shape[3]) {
+                    continue;
+                  }
+                  sum += input_values
+                             [((n * shape[1] + first_channel + c) * shape[2] +
+                               iy) *
+                                  shape[3] +
+                              ix] *
+                      weight[((o * filter[1] + c) * filter[2] + ky) *
+                                 filter[3] +
+                             kx];
+                }
+              }
+            }
+            output[((n * out[1] + o) * out[2] + y) * out[3] + x] =
+                relu ? std::max(sum, 0.0f) : sum;
+          }
+        }
+      }
+    }
+    shape = std::move(out);
+    return output;
+  }
+
+  // relu(conv2(relu(conv1(x)))) in NCHW, computed without any provider.
+  void expect_eager_chain(ptn::ValueId output) const {
+    auto shape = graph.value(input).tensor_meta().sizes;
+    auto expected = eager_convolution(inputs.at(input), shape, first);
+    expected = eager_convolution(expected, shape, second);
+    expect_values(output, expected, shape);
+  }
+
+  // aten.avg_pool2d with count_include_pad, evaluated on NHWC values.
+  std::vector<float> eager_avg_pool(
+      ptn::ValueId input,
+      ptn::ValueId output,
+      const Pool& pool) const {
+    const auto& in = graph.value(input).tensor_meta().sizes;
+    const auto& out = graph.value(output).tensor_meta().sizes;
+    const auto values = source_values(input);
+    std::vector<float> result;
+    for (int64_t n = 0; n < out[0]; ++n) {
+      for (int64_t y = 0; y < out[1]; ++y) {
+        for (int64_t x = 0; x < out[2]; ++x) {
+          const auto y0 = y * pool.stride[0] - pool.padding[0];
+          const auto x0 = x * pool.stride[1] - pool.padding[1];
+          const auto y1 =
+              std::min(y0 + pool.kernel[0], in[1] + pool.padding[0]);
+          const auto x1 =
+              std::min(x0 + pool.kernel[1], in[2] + pool.padding[1]);
+          for (int64_t c = 0; c < out[3]; ++c) {
+            float sum = 0;
+            for (auto iy = std::max<int64_t>(y0, 0); iy < std::min(y1, in[1]);
+                 ++iy) {
+              for (auto ix = std::max<int64_t>(x0, 0); ix < std::min(x1, in[2]);
+                   ++ix) {
+                sum += values[((n * in[1] + iy) * in[2] + ix) * in[3] + c];
+              }
+            }
+            result.push_back(
+                sum / float(pool.divisor.value_or((y1 - y0) * (x1 - x0))));
+          }
+        }
+      }
+    }
+    return result;
+  }
+
+  // aten.max_pool2d_with_indices evaluated on NHWC values. Each index is the
+  // flat h * W + w offset of the maximum within its input plane.
+  std::pair<std::vector<float>, std::vector<int64_t>> eager_max_pool(
+      ptn::ValueId input,
+      ptn::ValueId output,
+      const Pool& pool,
+      const std::vector<int64_t>& dilation) const {
+    const auto& in = graph.value(input).tensor_meta().sizes;
+    const auto& out = graph.value(output).tensor_meta().sizes;
+    const auto values = source_values(input);
+    std::pair<std::vector<float>, std::vector<int64_t>> result;
+    for (int64_t n = 0; n < out[0]; ++n) {
+      for (int64_t y = 0; y < out[1]; ++y) {
+        for (int64_t x = 0; x < out[2]; ++x) {
+          for (int64_t c = 0; c < out[3]; ++c) {
+            float best = 0;
+            int64_t index = -1;
+            for (int64_t ky = 0; ky < pool.kernel[0]; ++ky) {
+              for (int64_t kx = 0; kx < pool.kernel[1]; ++kx) {
+                const auto iy =
+                    y * pool.stride[0] - pool.padding[0] + ky * dilation[0];
+                const auto ix =
+                    x * pool.stride[1] - pool.padding[1] + kx * dilation[1];
+                if (iy < 0 || iy >= in[1] || ix < 0 || ix >= in[2]) {
+                  continue;
+                }
+                const auto value =
+                    values[((n * in[1] + iy) * in[2] + ix) * in[3] + c];
+                if (index < 0 || value > best) {
+                  best = value;
+                  index = iy * in[2] + ix;
+                }
+              }
+            }
+            result.first.push_back(best);
+            result.second.push_back(index);
+          }
+        }
+      }
+    }
+    return result;
+  }
+
+  void expect_values(
+      ptn::ValueId output,
+      const std::vector<float>& expected,
+      const std::vector<int64_t>& shape) const {
+    SCOPED_TRACE(output);
+    ASSERT_EQ(shape, graph.value(output).tensor_meta().sizes);
+    const auto* actual = static_cast<const float*>(buffers.at(output).data);
+    for (size_t index = 0; index < expected.size(); ++index) {
+      EXPECT_NEAR(
+          actual[index],
+          expected[index],
+          1e-4f * std::max(1.0f, std::abs(expected[index])))
+          << index;
+    }
+  }
+
+  std::vector<std::string> providers() const {
+    std::vector<std::string> names;
+    for (const auto& step : plan->steps()) {
+      names.emplace_back(step.provider->name());
+    }
+    return names;
+  }
+
+  const PlanStep& step_of(KernelId node) const {
+    const auto& steps = plan->steps();
+    return *std::find_if(steps.begin(), steps.end(), [node](const auto& step) {
+      return std::find(
+                 step.region.nodes.begin(), step.region.nodes.end(), node) !=
+          step.region.nodes.end();
+    });
+  }
+
+  size_t operators(std::string_view prefix) const {
+    const auto& names = runs.back().delegates;
+    return std::count_if(names.begin(), names.end(), [prefix](const auto& n) {
+      return n.rfind(prefix, 0) == 0;
+    });
+  }
+
+  // XNNPACK operator events; plan step events are provider/implementation.
+  size_t xnn_operators() const {
+    const auto& names = runs.back().delegates;
+    return std::count_if(names.begin(), names.end(), [](const auto& n) {
+      return n.find('/') == std::string::npos;
+    });
+  }
+
+  size_t kernels(std::string_view name) const {
+    const auto& names = runs.back().kernels;
+    return std::count_if(names.begin(), names.end(), [name](const auto& n) {
+      return n == name;
+    });
+  }
+
+  std::string trace_text() const {
+    std::string text;
+    for (const auto* names : {&runs.back().delegates, &runs.back().kernels}) {
+      for (const auto& name : *names) {
+        text += name + "; ";
+      }
+    }
+    return text;
+  }
+
+  // First input shape of each XNNPACK convolution operator, in run order.
+  std::vector<std::string> convolution_inputs() const {
+    constexpr std::string_view prefix = "{\"inputs\":[";
+    std::vector<std::string> shapes;
+    const auto& run = runs.back();
+    for (size_t index = 0; index < run.delegates.size(); ++index) {
+      if (run.delegates[index].rfind(kConvolution, 0) == 0) {
+        const auto& metadata = run.metadata[index];
+        const auto end = metadata.find(']', prefix.size());
+        shapes.push_back(metadata.substr(
+            prefix.size(),
+            end == std::string::npos ? end : end + 1 - prefix.size()));
+      }
+    }
+    return shapes;
+  }
+
+  const std::vector<int64_t> to_nhwc{0, 2, 3, 1};
+  const std::vector<int64_t> to_nchw{0, 3, 1, 2};
+  const std::array<ProviderFactory, 3> subset_factories{
+      create_reference_subset_provider,
+      create_xnnpack_provider,
+      create_reference_provider};
+  ptn::ValueId input = ptn::kInvalid;
+  Convolution first;
+  Convolution second;
+  std::vector<KernelId> convolutions;
+  alignas(128) std::array<uint8_t, 1 << 20> memory{};
+  MemoryAllocator arena{static_cast<uint32_t>(memory.size()), memory.data()};
+  std::vector<Buffer> reference_buffers;
+  std::unique_ptr<etdump::ETDumpGen> tracer;
+  ExecutionContext traced;
+  std::unique_ptr<CPUPlan> plan;
+  std::unique_ptr<CPUPlan> reference;
+  std::vector<std::vector<float>> inputs;
+  std::vector<TraceRun> runs;
+};
+
+TEST_F(ChannelsLastXNNTest, ChannelsLastChainKeepsOnlyEntryAndExitTransposes) {
+  const auto output = channels_last_chain();
+  ASSERT_NO_FATAL_FAILURE(execute({output}, configuration));
+  expect_eager_chain(output);
+  ASSERT_EQ(providers(), (std::vector<std::string>{"XNNPACK"}));
+  EXPECT_EQ(
+      plan->steps()[0].region.nodes, (std::vector<KernelId>{0, 1, 2, 3, 4, 5}));
+  EXPECT_EQ(
+      plan->steps()[0].region.outputs, (std::vector<ptn::ValueId>{output}));
+#ifdef ET_EVENT_TRACER_ENABLED
+  ASSERT_EQ(runs.size(), 2);
+  EXPECT_EQ(runs[1].delegates, runs[0].delegates);
+  EXPECT_EQ(operators(kConvolution), 2) << trace_text();
+  EXPECT_EQ(operators(kTranspose), 2) << trace_text();
+  EXPECT_EQ(kernels(kPermuteKernel), 0) << trace_text();
+#ifdef ENABLE_CPU_XNNPACK_OPERATOR_SHAPES
+  EXPECT_EQ(
+      convolution_inputs(),
+      (std::vector<std::string>{"[2,6,7,3]", "[2,6,7,5]"}));
+#endif
+#endif
+}
+
+TEST_F(ChannelsLastXNNTest, BroadcastChannelGateUsesNhwcWithoutTransposes) {
+  const auto spatial = tensor({2, 4, 5, 3}, ptn::ValueRole::UserInput);
+  const Convolution layer{tensor({3, 1, 1, 3}, ptn::ValueRole::Parameter)};
+  const auto spatial_value = channels_last_convolution(spatial, layer);
+  const auto pooled = operation(
+      "torch.ops.aten.mean.dim",
+      {ptn::TensorArg{spatial_value},
+       ptn::IntListArg{{1, 2}, {}},
+       ptn::BoolArg{true},
+       ptn::NoneArg{}},
+      {2, 1, 1, 3});
+  const auto gate = channels_last_convolution(pooled, layer);
+  const auto output =
+      binary("torch.ops.aten.mul.Tensor", spatial_value, gate, {2, 4, 5, 3});
+  ASSERT_NO_FATAL_FAILURE(execute({output}, configuration));
+  EXPECT_EQ(providers(), std::vector<std::string>{"XNNPACK"});
+#ifdef ET_EVENT_TRACER_ENABLED
+  EXPECT_EQ(operators(kTranspose), 0) << trace_text();
+#endif
+}
+
+TEST_F(ChannelsLastXNNTest, NlcConv1dUsesUnitHeight) {
+  const auto input = tensor({2, 17, 4}, ptn::ValueRole::UserInput);
+  const Convolution layer{
+      tensor({6, 3, 2}, ptn::ValueRole::Parameter),
+      tensor({6}, ptn::ValueRole::Buffer),
+      {{2}, {2}, {2}}};
+  const auto output = channels_last_convolution(input, layer, 2);
+  ASSERT_NO_FATAL_FAILURE(execute({output}, configuration));
+  EXPECT_EQ(providers(), std::vector<std::string>{"XNNPACK"});
+#ifdef ET_EVENT_TRACER_ENABLED
+  ASSERT_EQ(runs.size(), 2);
+  EXPECT_EQ(operators(kTranspose), 0) << trace_text();
+  EXPECT_EQ(operators(kConvolution), 1) << trace_text();
+  EXPECT_EQ(operators(kReshape), 2) << trace_text();
+#ifdef ENABLE_CPU_XNNPACK_OPERATOR_SHAPES
+  EXPECT_EQ(convolution_inputs(), std::vector<std::string>{"[2,1,17,4]"});
+#endif
+#endif
+}
+
+TEST_F(ChannelsLastXNNTest, GroupedNhwcWeightsMatchEagerConvolution) {
+  struct Case {
+    const char* name;
+    std::vector<int64_t> input;
+    std::vector<int64_t> weight;
+    int64_t groups;
+    bool bias;
+  };
+  for (const auto& [name, input_shape, weight_shape, groups, bias] :
+       {Case{"depthwise", {2, 6, 7, 3}, {3, 2, 4, 1}, 3, false},
+        Case{"depthwise_multiplier", {2, 6, 7, 3}, {6, 2, 4, 1}, 3, true},
+        Case{"grouped", {2, 6, 7, 4}, {6, 3, 2, 2}, 2, true}}) {
+    SCOPED_TRACE(name);
+    graph = {};
+    buffers.clear();
+    const auto value = tensor(input_shape, ptn::ValueRole::UserInput);
+    const Convolution layer{
+        tensor(weight_shape, ptn::ValueRole::Parameter),
+        bias ? tensor({weight_shape[0]}, ptn::ValueRole::ConstantTensor)
+             : ptn::kInvalid,
+        {{1, 1}, {1, 1}, {1, 1}},
+        true};
+    const auto output = channels_last_convolution(value, layer, groups);
+    preparation_only_constants = {layer.weight};
+    if (bias) {
+      preparation_only_constants.push_back(layer.bias);
+    }
+    ASSERT_NO_FATAL_FAILURE(execute({output}, configuration));
+    auto shape = graph.value(value).tensor_meta().sizes;
+    auto expected = eager_permute(inputs.at(value), shape, to_nchw);
+    expected = eager_convolution(expected, shape, layer, false, groups);
+    expected = eager_permute(expected, shape, to_nhwc);
+    expect_values(output, expected, shape);
+    EXPECT_EQ(providers(), std::vector<std::string>{"XNNPACK"});
+    const bool depthwise =
+        groups == weight_shape[0] && weight_shape.back() == 1;
+    EXPECT_EQ(plan->released_private_constant_bytes() > 0, depthwise);
+    EXPECT_EQ(plan->private_constant_bytes(), 0);
+#ifdef ET_EVENT_TRACER_ENABLED
+    EXPECT_EQ(operators(kTranspose), 0) << trace_text();
+#endif
+  }
+}
+
+TEST_F(ChannelsLastXNNTest, NhwcAveragePoolHandlesGlobalPaddingAndFallback) {
+  for (const int mode : {0, 1, 2}) {
+    SCOPED_TRACE(mode);
+    graph = {};
+    buffers.clear();
+    const auto input = tensor({2, 6, 9, 3}, ptn::ValueRole::UserInput);
+    const bool global = mode == 0;
+    const Pool pool{
+        global ? std::vector<int64_t>{6, 9} : std::vector<int64_t>{3, 3},
+        {2, 2},
+        global ? std::vector<int64_t>{0, 0} : std::vector<int64_t>{1, 1},
+        mode == 2 ? std::optional<int64_t>{3} : std::nullopt};
+    std::vector<ptn::Argument> args{ptn::TensorArg{input}};
+    const auto identity = qparams(2);
+    args.insert(args.end(), identity.begin(), identity.end());
+    args.insert(
+        args.end(),
+        {ptn::IntListArg{pool.kernel, {}},
+         ptn::IntListArg{pool.stride, {}},
+         ptn::IntListArg{pool.padding, {}},
+         ptn::BoolArg{!global},
+         ptn::BoolArg{true},
+         pool.divisor ? ptn::Argument(ptn::IntArg{*pool.divisor})
+                      : ptn::Argument(ptn::NoneArg{})});
+    const auto output = operation(
+        "torch.ops.fused_quant.avg_pool2d_channels_last.default",
+        args,
+        global ? std::vector<int64_t>{2, 1, 1, 3}
+               : std::vector<int64_t>{2, 4, 5, 3});
+    ASSERT_NO_FATAL_FAILURE(execute({output}, configuration));
+    expect_values(
+        output,
+        eager_avg_pool(input, output, pool),
+        graph.value(output).tensor_meta().sizes);
+    EXPECT_EQ(
+        providers(),
+        std::vector<std::string>{mode == 2 ? "Reference" : "XNNPACK"});
+    EXPECT_EQ(plan->scratch_bytes(), 0);
+#ifdef ET_EVENT_TRACER_ENABLED
+    EXPECT_EQ(kernels(kPermuteKernel), 0) << trace_text();
+    EXPECT_EQ(operators(kTranspose), 0) << trace_text();
+#endif
+  }
+}
+
+TEST_F(ChannelsLastXNNTest, NhwcMaxPoolFallsBackWhenIndicesAreLive) {
+  const Pool pool{{2, 2}, {2, 2}, {1, 1}};
+  const std::vector<int64_t> dilation{2, 2};
+  for (const bool indices_live : {false, true}) {
+    SCOPED_TRACE(indices_live);
+    graph = {};
+    buffers.clear();
+    const auto input = tensor({2, 6, 8, 4}, ptn::ValueRole::UserInput);
+    std::vector<ptn::Argument> args{ptn::TensorArg{input}};
+    const auto identity = qparams(2);
+    args.insert(args.end(), identity.begin(), identity.end());
+    args.insert(
+        args.end(),
+        {ptn::IntListArg{pool.kernel, {}},
+         ptn::IntListArg{pool.stride, {}},
+         ptn::IntListArg{pool.padding, {}},
+         ptn::IntListArg{dilation, {}},
+         ptn::BoolArg{true}});
+    const auto values = operation(
+        "torch.ops.fused_quant.max_pool2d_with_indices_channels_last.default",
+        args,
+        {2, 4, 5, 4});
+    const auto indices = tensor({2, 4, 5, 4});
+    graph.values[indices].tensor_meta().dtype = ptn::ScalarType::Long;
+    graph.nodes.back().outputs.push_back(
+        {ptn::OutputValueKind::Tensor, indices, {}});
+    ASSERT_NO_FATAL_FAILURE(execute(
+        indices_live ? std::vector<ptn::ValueId>{values, indices}
+                     : std::vector<ptn::ValueId>{values},
+        configuration));
+    const auto [expected_values, expected_indices] =
+        eager_max_pool(input, values, pool, dilation);
+    expect_values(
+        values, expected_values, graph.value(values).tensor_meta().sizes);
+    if (indices_live) {
+      const auto* actual =
+          static_cast<const int64_t*>(buffers.at(indices).data);
+      EXPECT_EQ(
+          std::vector<int64_t>(actual, actual + expected_indices.size()),
+          expected_indices);
+    }
+    EXPECT_EQ(
+        providers(),
+        std::vector<std::string>{indices_live ? "Reference" : "XNNPACK"});
+    EXPECT_EQ(plan->scratch_bytes(), 0);
+#ifdef ET_EVENT_TRACER_ENABLED
+    EXPECT_EQ(operators(kTranspose), 0) << trace_text();
+    EXPECT_EQ(kernels(kPermuteKernel), 0) << trace_text();
+#endif
+  }
+}
+
+TEST_F(
+    ChannelsLastXNNTest,
+    ChannelsLastAcceptsAbsentQparamsAndRejectsMalformedSchemas) {
+  const auto input = tensor({2, 4, 5, 3}, ptn::ValueRole::UserInput);
+  const Convolution layer{
+      tensor({4, 1, 1, 3}, ptn::ValueRole::Parameter),
+      tensor({4}, ptn::ValueRole::ConstantTensor)};
+  channels_last_convolution(input, layer);
+  const auto convolution = graph.nodes.back();
+  std::vector<ptn::Argument> pool_args{ptn::TensorArg{input}};
+  const auto identity = qparams(2);
+  pool_args.insert(pool_args.end(), identity.begin(), identity.end());
+  pool_args.insert(
+      pool_args.end(),
+      {ptn::IntListArg{{2, 2}, {}},
+       ptn::IntListArg{{2, 2}, {}},
+       ptn::IntListArg{{0, 0}, {}}});
+  auto average_args = pool_args;
+  average_args.insert(
+      average_args.end(),
+      {ptn::BoolArg{false}, ptn::BoolArg{true}, ptn::NoneArg{}});
+  operation(
+      "torch.ops.fused_quant.avg_pool2d_channels_last.default",
+      std::move(average_args),
+      {2, 2, 2, 3});
+  const auto average_pool = graph.nodes.back();
+  pool_args.insert(
+      pool_args.end(), {ptn::IntListArg{{1, 1}, {}}, ptn::BoolArg{false}});
+  operation(
+      "torch.ops.fused_quant.max_pool2d_with_indices_channels_last.default",
+      std::move(pool_args),
+      {2, 2, 2, 3});
+  const auto indices = tensor({2, 2, 2, 3});
+  graph.values[indices].tensor_meta().dtype = ptn::ScalarType::Long;
+  graph.nodes.back().outputs.push_back(
+      {ptn::OutputValueKind::Tensor, indices, {}});
+  const auto max_pool = graph.nodes.back();
+  auto xnn = create_xnnpack_provider();
+  auto reference = create_reference_provider();
+  const auto expect = [&](const Kernel& node, bool supported) {
+    for (auto* provider : {xnn.get(), reference.get()}) {
+      EXPECT_EQ(
+          provider->implementations()[0]
+              ->supports(node, graph, execution)
+              .supported,
+          supported)
+          << provider->name();
+    }
+  };
+  const auto consumers = {&convolution, &average_pool, &max_pool};
+  for (const auto* node : consumers) {
+    SCOPED_TRACE(node->target);
+    expect(*node, true);
+    auto invalid = *node;
+    invalid.inputs.pop_back();
+    expect(invalid, false);
+    invalid = *node;
+    invalid.inputs[0].mutated = true;
+    expect(invalid, false);
+    const size_t first = node == &convolution ? 3 : 1;
+    const size_t blocks = node == &convolution ? 4 : 2;
+    invalid = *node;
+    invalid.inputs.erase(
+        invalid.inputs.begin() + first,
+        invalid.inputs.begin() + first + 5 * blocks);
+    expect(invalid, false);
+    for (size_t index = first; index < first + 5 * blocks; ++index) {
+      SCOPED_TRACE(index);
+      auto variant = *node;
+      variant.inputs[index].arg = ptn::TensorArg{input};
+      expect(variant, false);
+      const auto slot = (index - first) % 5;
+      if (slot == 2) {
+        variant.inputs[index].arg = ptn::ScalarTypeArg{ptn::ScalarType::Char};
+        expect(variant, true);
+      } else if (slot > 2) {
+        variant.inputs[index].arg = ptn::IntArg{slot == 3 ? -128 : 127};
+        expect(variant, true);
+        variant.inputs[index].arg = ptn::IntArg{0, input};
+        expect(variant, false);
+      }
+    }
+  }
+  auto transposed = convolution;
+  transposed.inputs[26].arg = ptn::BoolArg{true, input};
+  expect(transposed, false);
+  const auto expect_tensor = [&](ptn::ValueId id,
+                                 auto mutate,
+                                 std::initializer_list<const Kernel*> nodes) {
+    auto& meta = graph.values[id].tensor_meta();
+    const auto original = meta;
+    mutate(meta);
+    for (const auto* node : nodes) {
+      expect(*node, false);
+    }
+    meta = original;
+  };
+  expect_tensor(
+      input, [](auto& meta) { meta.dtype = ptn::ScalarType::Char; }, consumers);
+  expect_tensor(
+      input,
+      [](auto& meta) { meta.quant = ptn::AffineGroupQuant{}; },
+      consumers);
+  expect_tensor(
+      layer.weight, [](auto& meta) { meta.sizes = {4, 3}; }, {&convolution});
+  expect_tensor(
+      indices,
+      [](auto& meta) { meta.dtype = ptn::ScalarType::Float; },
+      {&max_pool});
+}
+
+TEST_F(ChannelsLastXNNTest, ForcedReferenceUsesOnlyGraphPermutes) {
+  const auto output = channels_last_chain();
+  auto forced = configuration;
+  forced.preferences = {{"Reference", ""}};
+  forced.force = true;
+  ASSERT_NO_FATAL_FAILURE(execute({output}, forced));
+  expect_eager_chain(output);
+  EXPECT_EQ(providers(), std::vector<std::string>(6, "Reference"));
+  EXPECT_FALSE(plan->can_release_constant(first.weight));
+  EXPECT_FALSE(plan->can_release_constant(second.weight));
+  EXPECT_EQ(plan->private_constant_bytes(), 0);
+  EXPECT_EQ(plan->scratch_bytes(), 0);
+#ifdef ET_EVENT_TRACER_ENABLED
+  ASSERT_EQ(runs.size(), 2);
+  EXPECT_EQ(kernels(kPermuteKernel), 2) << trace_text();
+  EXPECT_EQ(kernels(kConvolutionKernel), 2) << trace_text();
+  EXPECT_EQ(kernels("native_call_relu.out"), 2) << trace_text();
+  EXPECT_EQ(runs.back().delegates.size(), 6) << trace_text();
+  EXPECT_EQ(operators("Reference/registry:"), 6) << trace_text();
+#endif
+}
+
+TEST_F(ChannelsLastXNNTest, RuntimeNhwcWeightsUseReboundBuffers) {
+  const auto value = tensor({2, 6, 7, 3}, ptn::ValueRole::UserInput);
+  first = {
+      tensor({5, 3, 3, 3}, ptn::ValueRole::UserInput),
+      tensor({5}, ptn::ValueRole::ConstantTensor),
+      {{1, 1}, {1, 1}, {1, 1}},
+      true};
+  const auto output = channels_last_convolution(value, first);
+  ASSERT_NO_FATAL_FAILURE(execute({output}, configuration));
+  auto shape = graph.value(value).tensor_meta().sizes;
+  auto expected = eager_permute(inputs.at(value), shape, to_nchw);
+  expected = eager_convolution(expected, shape, first, false);
+  expected = eager_permute(expected, shape, to_nhwc);
+  expect_values(output, expected, shape);
+  EXPECT_EQ(providers(), std::vector<std::string>{"Reference"});
+  EXPECT_EQ(plan->private_constant_bytes(), 0);
+  EXPECT_EQ(plan->scratch_bytes(), 0);
+#ifdef ET_EVENT_TRACER_ENABLED
+  EXPECT_EQ(kernels(kPermuteKernel), 0) << trace_text();
+#endif
+}
+
+TEST_F(ChannelsLastXNNTest, ReferenceIslandBreaksKeepTheirEntryAndExitCopies) {
+  for (const bool slice : {false, true}) {
+    SCOPED_TRACE(slice ? "unsupported_slice" : "preferred_convolution");
+    graph = {};
+    buffers.clear();
+    convolutions.clear();
+    const auto output = channels_last_chain(slice);
+    auto selected = configuration;
+    if (!slice) {
+      graph.nodes[convolutions[1]].name = ReferenceSubsetProvider::kNode;
+      selected.providers = {subset_factories.data(), subset_factories.size()};
+      selected.preferences = {{"reference_subset", ""}, {"XNNPACK", ""}};
+    }
+    ASSERT_NO_FATAL_FAILURE(execute({output}, selected));
+    expect_eager_chain(output);
+    const KernelId cut = slice ? 3 : convolutions[1];
+    EXPECT_EQ(
+        step_of(cut).provider->name(),
+        slice ? "Reference" : "reference_subset");
+    EXPECT_EQ(step_of(cut).region.nodes, (std::vector<KernelId>{cut}));
+    for (const auto& step : plan->steps()) {
+      if (&step != &step_of(cut)) {
+        EXPECT_EQ(step.provider->name(), "XNNPACK");
+      }
+    }
+    const size_t xnn_convolutions = slice ? 2 : 1;
+#ifdef ET_EVENT_TRACER_ENABLED
+    ASSERT_EQ(runs.size(), 2);
+    EXPECT_EQ(operators(kConvolution), xnn_convolutions) << trace_text();
+    EXPECT_EQ(kernels(kConvolutionKernel), 2 - xnn_convolutions)
+        << trace_text();
+    EXPECT_EQ(kernels(kPermuteKernel), 0) << trace_text();
+    EXPECT_EQ(operators(kTranspose), 2) << trace_text();
+#endif
+  }
+}
+
+TEST_F(ChannelsLastXNNTest, NchwConvolutionChainKeepsPrivateTransposes) {
+  const auto output = nchw_chain();
+  ASSERT_NO_FATAL_FAILURE(execute({output}, configuration));
+  expect_eager_chain(output);
+  EXPECT_EQ(providers(), (std::vector<std::string>{"XNNPACK"}));
+#ifdef ET_EVENT_TRACER_ENABLED
+  ASSERT_EQ(runs.size(), 2);
+  EXPECT_EQ(operators(kConvolution), 2) << trace_text();
+  EXPECT_EQ(operators(kTranspose), 4) << trace_text();
+  EXPECT_EQ(kernels(kPermuteKernel), 0) << trace_text();
+#endif
+}
+
+TEST_F(ChannelsLastXNNTest, NhwcGraphBoundariesFeedOneDirectConvolution) {
+  for (const auto role :
+       {ptn::ValueRole::UserInput, ptn::ValueRole::Parameter}) {
+    SCOPED_TRACE(role == ptn::ValueRole::UserInput ? "input" : "constant");
+    graph = {};
+    buffers.clear();
+    const auto nhwc = tensor({2, 6, 7, 3}, role);
+    first = {
+        tensor({5, 3, 3, 3}, ptn::ValueRole::Parameter),
+        tensor({5}, ptn::ValueRole::ConstantTensor),
+        {{2, 1}, {1, 1}, {1, 2}},
+        true};
+    const auto output = channels_last_convolution(nhwc, first);
+    preparation_only_constants = {first.weight, first.bias};
+    ASSERT_NO_FATAL_FAILURE(execute({output}, configuration));
+    auto shape = graph.value(nhwc).tensor_meta().sizes;
+    auto expected = eager_permute(source_values(nhwc), shape, to_nchw);
+    expected = eager_convolution(expected, shape, first, false);
+    expected = eager_permute(expected, shape, to_nhwc);
+    expect_values(output, expected, shape);
+    EXPECT_EQ(providers(), (std::vector<std::string>{"XNNPACK"}));
+#ifdef ET_EVENT_TRACER_ENABLED
+    ASSERT_EQ(runs.size(), 2);
+    EXPECT_EQ(operators(kConvolution), 1) << trace_text();
+    EXPECT_EQ(operators(kTranspose), 0) << trace_text();
+    EXPECT_EQ(xnn_operators(), 1) << trace_text();
+#endif
+  }
+}
+
+TEST_F(ChannelsLastXNNTest, UnitAxisLayoutPermutesLowerWithoutTranspose) {
+  for (const bool to_channels_last : {true, false}) {
+    SCOPED_TRACE(to_channels_last);
+    graph = {};
+    buffers.clear();
+    const auto value = tensor(
+        to_channels_last ? std::vector<int64_t>{2, 1, 3, 4}
+                         : std::vector<int64_t>{2, 3, 4, 1},
+        ptn::ValueRole::UserInput);
+    const auto& order = to_channels_last ? to_nhwc : to_nchw;
+    const auto output = permute(value, order);
+    ASSERT_NO_FATAL_FAILURE(execute({output}, configuration));
+    auto shape = graph.value(value).tensor_meta().sizes;
+    expect_values(output, eager_permute(inputs.at(value), shape, order), shape);
+    EXPECT_EQ(providers(), (std::vector<std::string>{"XNNPACK"}));
+#ifdef ET_EVENT_TRACER_ENABLED
+    ASSERT_EQ(runs.size(), 2);
+    EXPECT_EQ(operators(kTranspose), 0) << trace_text();
+    EXPECT_EQ(operators(kReshape), 1) << trace_text();
+    EXPECT_EQ(xnn_operators(), 1) << trace_text();
+#endif
+  }
 }
 
 TEST_F(CPUPlanTest, MaxPool2dPreservesReferenceFallbackAndSkipsUnusedIndices) {
