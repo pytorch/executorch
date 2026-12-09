@@ -8,9 +8,6 @@ from typing import Tuple
 
 import torch
 
-from executorch.backends.arm.quantizer.arm_quantizer import (
-    get_symmetric_a16w8_quantization_config,
-)
 from executorch.backends.arm.test import common
 
 from executorch.backends.arm.test.tester.test_pipeline import (
@@ -144,46 +141,7 @@ a16w8_reciprocal_test_parameters = {
     "rank1": lambda: torch.rand(10) + 0.5,
     "rank2": lambda: torch.rand(5, 10) + 0.5,
     "rank3": lambda: torch.rand(2, 5, 10) + 0.5,
-}
-
-
-@common.parametrize("test_data", a16w8_reciprocal_test_parameters)
-@common.XfailIfNoCorstone300
-def test_reciprocal_a16w8_u55_INT(test_data: torch.Tensor):
-    pipeline = EthosU55PipelineINT[input_t1](
-        Reciprocal(),
-        (test_data(),),
-        aten_op,
-        exir_ops=[],
-        a16w8_quantization=True,
-        symmetric_io_quantization=True,
-        qtol=128,
-        epsilon=2**-16,
-    )
-    pipeline.run()
-
-
-@common.parametrize("test_data", a16w8_reciprocal_test_parameters)
-@common.XfailIfNoCorstone320
-def test_reciprocal_a16w8_u85_INT(test_data: torch.Tensor):
-    pipeline = EthosU85PipelineINT[input_t1](
-        Reciprocal(),
-        (test_data(),),
-        aten_op,
-        exir_ops=[],
-        a16w8_quantization=True,
-        symmetric_io_quantization=True,
-        qtol=128,
-        epsilon=2**-16,
-    )
-    pipeline.run()
-
-
-# Inputs whose quantized magnitude is small compared to the tensor range.
-# A single 513-entry INT16 TABLE interpolates linearly between the saturated
-# value at x = 0 and the value at x = 128 * scale, which overestimates
-# 1/x for every input in that segment.
-a16w8_reciprocal_near_zero_test_parameters = {
+    # Most values near zero: the generic 513-entry TABLE overestimates them.
     "rank1_near_zero": lambda: torch.cat(
         (torch.linspace(0.02, 1.0, 50), torch.tensor([50.0]))
     ),
@@ -204,15 +162,16 @@ a16w8_reciprocal_near_zero_test_parameters = {
         ),
         dim=1,
     ),
+    # The output saturates at input code ~120 and ~2730.
+    "saturation_code_120": lambda: torch.linspace(1.0, 273.06, 64),
+    "saturation_code_2730": lambda: torch.linspace(1.0, 12.0, 64),
+    # 1e-6 quantizes to code 0, whose reciprocal saturates.
+    "quantized_zero": lambda: torch.tensor([1e-6, 0.01, 0.5, 2.0, -0.3]),
 }
 
 
-@common.parametrize(
-    "test_data",
-    a16w8_reciprocal_test_parameters | a16w8_reciprocal_near_zero_test_parameters,
-)
+@common.parametrize("test_data", a16w8_reciprocal_test_parameters)
 def test_reciprocal_16a8w_tosa_INT(test_data: torch.Tensor):
-    """Test reciprocal with 16A8W quantization, including inputs near zero."""
     pipeline = TosaPipelineINT[input_t1](
         Reciprocal(),
         (test_data(),),
@@ -221,19 +180,31 @@ def test_reciprocal_16a8w_tosa_INT(test_data: torch.Tensor):
         per_channel_quantization=False,
         use_to_edge_transform_and_lower=True,
         tosa_extensions=["int16"],
-        frobenius_threshold=None,
-        cosine_threshold=None,
-        qtol=128,
-    )
-    pipeline.quantizer.set_global(
-        get_symmetric_a16w8_quantization_config(is_per_channel=False, epsilon=2**-16)
+        epsilon=2**-16,
+        qtol=1,
     )
     pipeline.run()
 
 
-@common.parametrize("test_data", a16w8_reciprocal_near_zero_test_parameters)
+@common.parametrize("test_data", a16w8_reciprocal_test_parameters)
+@common.XfailIfNoCorstone300
+def test_reciprocal_a16w8_u55_INT(test_data: torch.Tensor):
+    pipeline = EthosU55PipelineINT[input_t1](
+        Reciprocal(),
+        (test_data(),),
+        aten_op,
+        exir_ops=[],
+        a16w8_quantization=True,
+        symmetric_io_quantization=True,
+        qtol=1,
+        epsilon=2**-16,
+    )
+    pipeline.run()
+
+
+@common.parametrize("test_data", a16w8_reciprocal_test_parameters)
 @common.XfailIfNoCorstone320
-def test_reciprocal_a16w8_near_zero_u85_INT(test_data: torch.Tensor):
+def test_reciprocal_a16w8_u85_INT(test_data: torch.Tensor):
     pipeline = EthosU85PipelineINT[input_t1](
         Reciprocal(),
         (test_data(),),
@@ -241,7 +212,7 @@ def test_reciprocal_a16w8_near_zero_u85_INT(test_data: torch.Tensor):
         exir_ops=[],
         a16w8_quantization=True,
         symmetric_io_quantization=True,
-        qtol=128,
+        qtol=1,
         epsilon=2**-16,
     )
     pipeline.run()
