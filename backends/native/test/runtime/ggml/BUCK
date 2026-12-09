@@ -7,10 +7,26 @@ load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 
 oncall("executorch")
 
+[
+    fbcode_target(
+        _kind = runtime.cxx_test,
+        name = "ggml_ge_sample_test_cache" + str(cache),
+        args = [
+            "--packages=$(location //executorch/backends/native/test/samples:op_samples)/ge_float.ptn",
+            "--device=cpu",
+            "--max_cached_graphs=" + str(cache),
+        ],
+        test_main = "//executorch/backends/native/test/samples:sample_test_main",
+        deps = [":ggml_engine_host"],
+        **TORCH_COMPAT
+    )
+    for cache in (0, 2)
+]
+
 fbcode_target(
     _kind = runtime.cxx_test,
     name = "ggml_engine_test",
-    srcs = ["test_ggml_engine.cpp"],
+    srcs = ["test_ggml_engine.cpp", "test_ggml_precision.cpp"],
     deps = [
         "//executorch/backends/native/runtime:native_graph_schema",
         "//executorch/backends/native/runtime:runtime",
@@ -20,6 +36,7 @@ fbcode_target(
         "//executorch/backends/native/runtime/engine:engine",
         "//executorch/backends/native/runtime/engine:ggml_engine_cpu",
         "//executorch/extension/llm/cache:kv_cache",
+        "//executorch/runtime/platform:platform",
         "fbsource//third-party/llama.cpp:ggml_cpu",
     ],
     **CPU_COMPAT
@@ -85,39 +102,6 @@ _GPU_TF32_INPUTS = [
     "moe_int4wo_g32.quantized_qwen35_block_f32",
 ]
 
-# Samples of ops the engine does not lower yet, refused on every backend.
-# test/CMakeLists.txt keeps the same list.
-# ggml engine: no lowering for aten.ge.
-_ENGINE_GAPS = [
-    "ge_float.arange_positions_bf16",
-    "ge_float.arange_positions_f16",
-    "ge_float.arange_positions_f32",
-    "ge_float.dynamic_tokens_bf16",
-    "ge_float.dynamic_tokens_f16",
-    "ge_float.dynamic_tokens_f32",
-    "ge_float.far_positions_bf16",
-    "ge_float.far_positions_f16",
-    "ge_float.far_positions_f32",
-    "ge_float.floats_bf16",
-    "ge_float.floats_f16",
-    "ge_float.floats_f32",
-    "ge_float.inf_scalar_bf16",
-    "ge_float.inf_scalar_f16",
-    "ge_float.inf_scalar_f32",
-    "ge_float.nan_scalar_bf16",
-    "ge_float.nan_scalar_f16",
-    "ge_float.nan_scalar_f32",
-    "ge_float.offset_arange_bf16",
-    "ge_float.offset_arange_f16",
-    "ge_float.offset_arange_f32",
-    "ge_float.special_pairs_bf16",
-    "ge_float.special_pairs_f16",
-    "ge_float.special_pairs_f32",
-    "ge_float.window_bound_bf16",
-    "ge_float.window_bound_f16",
-    "ge_float.window_bound_f32",
-]
-
 # The ggml engine does not run Gated DeltaNet on transformers' ATen rule
 # (`--gdn_op aten`), and no other engine's sample tests run these cases yet:
 # they are parked until one does.
@@ -158,6 +142,22 @@ _GPU_FLASH_ATTENTION_BIAS = [
     "sdpa_grouped_float.gqa6_d256_prefill_f16",
 ]
 
+# With flash attention off, ggml's GPU attention runs as two matmuls,
+# off eager past the default judge: over a KV cache, which the GPU stores in
+# F16 by default, they read F16 keys and values (these pass with the
+# testing option f32_gpu_kv_cache_for_testing); over more than one query row
+# they read F32 inputs as TF32 (CUDA) or XF32 (HIP), errors that eager with
+# truncated TF32 inputs reproduces (README, Known ggml GPU numerics).
+_GPU_FA_OFF = [
+    "sdpa_float.dynamic_kv_cache_causal_f32",
+    "sdpa_float.dynamic_kv_cache_gemma_global_f32",
+    "sdpa_float.dynamic_kv_cache_sliding_f32",
+    "sdpa_grouped_float.gqa6_d256_prefill_f32",
+]
+
+# The TF32 inputs of dynamic_tokens' multi-row calls; HIP passes it.
+_CUDA_FA_OFF = ["sdpa_float.dynamic_tokens_f32"]
+
 _GPU_ACT_QUANT_ARGS = ["--gpu_fp16_block_scales"]
 
 # The op suite runs once per ggml backend set; only the engine variant, the
@@ -190,6 +190,7 @@ _VARIANTS = [
 
         "act_quant_args": _GPU_ACT_QUANT_ARGS,
         "excluded": _GPU_F16_ATTENTION + _GPU_FLASH_ATTENTION_BIAS,
+        "fa_off_excluded": _GPU_FA_OFF + _CUDA_FA_OFF,
     },
     {
         "suffix": "_hip",
@@ -203,6 +204,7 @@ _VARIANTS = [
         ),
         "act_quant_args": _GPU_ACT_QUANT_ARGS,
         "excluded": _GPU_F16_ATTENTION + _GPU_FLASH_ATTENTION_BIAS,
+        "fa_off_excluded": _GPU_FA_OFF,
     },
 ]
 
@@ -256,6 +258,51 @@ _EXACT_GELU_ONLY_ON_CPU = [
     "moe_float.quantized_gemma4_block_f32",
 ]
 
+# ggml's flash attention reads F32 keys and values cast to F16 by default,
+# a few 1e-4 RMS from eager; these samples match eager on the CPU only
+# with the testing option f32_attention_kv_for_testing (on CUDA and HIP, see
+# _GPU_F16_ATTENTION).
+_F16_ATTENTION_KV_ON_CPU = [
+    "sdpa_float.causal_decode_d128_f32",
+    "sdpa_float.causal_decode_d256_f32",
+    "sdpa_float.causal_decode_d512_f32",
+    "sdpa_float.causal_decode_d64_f32",
+    "sdpa_float.causal_decode_gqa8_f32",
+    "sdpa_float.causal_prefill_d128_f32",
+    "sdpa_float.causal_prefill_d256_f32",
+    "sdpa_float.causal_prefill_d512_f32",
+    "sdpa_float.causal_prefill_d64_f32",
+    "sdpa_float.causal_prefill_gqa1_f32",
+    "sdpa_float.causal_prefill_gqa4_f32",
+    "sdpa_float.causal_prefill_repeat_kv_f32",
+    "sdpa_float.dynamic_kv_cache_causal_f32",
+    "sdpa_float.dynamic_kv_cache_gemma_global_f32",
+    "sdpa_float.dynamic_kv_cache_sliding_f32",
+    "sdpa_float.dynamic_tokens_f32",
+    "sdpa_float.gemma_global_decode_256_keys_f32",
+    "sdpa_float.gemma_global_decode_f32",
+    "sdpa_float.gemma_global_prefill_f32",
+    "sdpa_float.gemma_sliding_decode_f32",
+    "sdpa_float.shared_masks_decode_f32",
+    "sdpa_float.shared_masks_prefill_f32",
+    "sdpa_float.sliding_decode_f32",
+    "sdpa_float.sliding_prefill_f32",
+    "sdpa_grouped_float.gqa6_d256_decode_f32",
+    "sdpa_grouped_float.gqa6_d256_prefill_f32",
+]
+
+# ggml-cuda's flash attention has no kernel for head-512 attention over fewer
+# than 256 keys, so ggml runs it on the CPU: on CUDA and HIP too, these samples
+# read the cast's F16 keys and values and match eager only with
+# f32_attention_kv_for_testing; eager with F16 keys and values reproduces them.
+_F16_ATTENTION_KV_ON_GPUS = [
+    "sdpa_float.causal_decode_d512_f32",
+    "sdpa_float.causal_prefill_d512_f32",
+    "sdpa_float.dynamic_kv_cache_gemma_global_f32",
+    "sdpa_float.gemma_global_decode_f32",
+    "sdpa_float.gemma_global_prefill_f32",
+]
+
 # The engine's tests on GPUs: GPU CI runs the tests of default behavior,
 # ggml_engine_gpu_test, while the tests of testing options,
 # ggml_engine_option_test, are run by hand: GPU CI runs no testing options.
@@ -276,6 +323,7 @@ _EXACT_GELU_ONLY_ON_CPU = [
             "//executorch/backends/native/runtime/engine:engine",
             "//executorch/backends/native/runtime/engine:" + v["engine"],
             "//executorch/extension/llm/cache:kv_cache",
+            "//executorch/runtime/platform:platform",
             "fbsource//third-party/llama.cpp:ggml_" + v["suffix"].lstrip("_"),
         ] + v.get("deps", []),
         external_deps = v.get("external_deps", []),
@@ -297,8 +345,11 @@ _EXACT_GELU_ONLY_ON_CPU = [
         args = [
             "--packages=$(location //executorch/backends/native/test/samples:op_samples)",
             "--device=" + v["device"],
-            "--gtest_filter=-" + ":".join(
-                excluded + _ENGINE_GAPS + _ATEN_GDN_RULE + v.get("excluded", []) +
+            "--gtest_filter=" + positive + "-" + ":".join(
+                excluded + _ATEN_GDN_RULE +
+                # _fa_off takes its own GPU exclusions, validated without flash
+                # attention.
+                (v.get("fa_off_excluded", []) if name == "_fa_off" else v.get("excluded", [])) +
                 (_FP16_SCALE_UNBOUNDED + _GPU_TF32_INPUTS if name == "_act_quant" and v["device"] == "gpu" else []),
             ),
         ] + flags + (v.get("act_quant_args", []) if name == "_act_quant" else []),
@@ -311,12 +362,15 @@ _EXACT_GELU_ONLY_ON_CPU = [
         **v.get("torch_compat", v.get("compat", {}))
     )
     for v in _VARIANTS
-    for name, flags, excluded in [
-        ("", ["--dequantize_weight_only_for_testing"], []),
-        ("_act_quant", [], ["elu_float.elu_f32_alpha_*"] + _INT8_ACT_UNMODELED + _EXACT_TOPK_ONLY + (_EXACT_GELU_ONLY_ON_CPU if v["device"] == "cpu" else [])),
-        ("_no_linear", ["--dequantize_weight_only_for_testing"], ["linear_*", "*.quantized_*", "elu_float.elu_f32_alpha_*"] + _EXACT_TOPK_ONLY + (_EXACT_GELU_ONLY_ON_CPU if v["device"] == "cpu" else [])),
+    for name, flags, excluded, positive in [
+        ("", ["--dequantize_weight_only_for_testing"], [], ""),
+        ("_act_quant", [], ["elu_float.elu_f32_alpha_*"] + _INT8_ACT_UNMODELED + _EXACT_TOPK_ONLY + (_EXACT_GELU_ONLY_ON_CPU + _F16_ATTENTION_KV_ON_CPU if v["device"] == "cpu" else _F16_ATTENTION_KV_ON_GPUS), ""),
+        ("_no_linear", ["--dequantize_weight_only_for_testing"], ["linear_*", "*.quantized_*", "elu_float.elu_f32_alpha_*"] + _EXACT_TOPK_ONLY + (_EXACT_GELU_ONLY_ON_CPU + _F16_ATTENTION_KV_ON_CPU if v["device"] == "cpu" else _F16_ATTENTION_KV_ON_GPUS), ""),
         # Every sample with the engine's testing options on.
-        ("_testing_options", ["--dequantize_weight_only_for_testing", "--exact_topk_for_testing", "--exact_gelu_for_testing"], []),
+        ("_testing_options", ["--dequantize_weight_only_for_testing", "--exact_topk_for_testing", "--exact_gelu_for_testing", "--f32_attention_kv_for_testing"], [], ""),
+        # The attention samples with attention lowered without flash
+        # attention (--flash_attention=off).
+        ("_fa_off", ["--dequantize_weight_only_for_testing", "--flash_attention=off"], [], "sdpa_*"),
     ]
 ]
 
@@ -342,6 +396,7 @@ _EXACT_GELU_ONLY_ON_CPU = [
             "//caffe2:torch",
             "//executorch/backends/native:lib",
             "//executorch/backends/native/examples/hf_llm:export_hf_llm_lib",
+            "//executorch/backends/native/test/samples:record",
             "//executorch/exir/native:native",
             "//executorch/extension/llm/export:gguf",
             "//pytorch/ao:torchao",

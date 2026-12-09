@@ -66,6 +66,7 @@ from omegaconf import DictConfig, OmegaConf
 from torch.export import ExportedProgram
 
 from ..model_factory import EagerModelFactory
+from .attention import AttentionGatedDeltaNet, KVCache
 from .source_transformation.apply_spin_quant_r1_r2 import (
     fuse_layer_norms,
     get_model_with_r1_r2,
@@ -78,6 +79,7 @@ from .source_transformation.custom_kv_cache import (
     replace_kv_cache_with_quantized_kv_cache,
     replace_kv_cache_with_ring_kv_cache,
     replace_kv_cache_with_static_quantized_kv_cache,
+    StaticQuantizedKVCache,
 )
 from .source_transformation.quantize import (
     get_quant_embedding_transform,
@@ -115,6 +117,7 @@ EXECUTORCH_DEFINED_MODEL_FAMILIES = [
     ModelFamily.smollm2,
     ModelFamily.lfm2,
     ModelFamily.lfm2_5,
+    ModelFamily.lfm3,
     ModelFamily.spark_x2_5,
 ]
 TORCHTUNE_DEFINED_MODEL_FAMILIES = [ModelFamily.llama3_2_vision]
@@ -194,6 +197,8 @@ def _get_hf_weight_converter(model_family: ModelFamily) -> Callable[[str, str], 
         from executorch.examples.models.smollm2 import convert_weights
     elif model_family in (ModelFamily.lfm2, ModelFamily.lfm2_5):
         from executorch.examples.models.lfm2 import convert_weights
+    elif model_family == ModelFamily.lfm3:
+        from executorch.examples.models.lfm3 import convert_weights
     elif model_family == ModelFamily.spark_x2_5:
         from executorch.examples.models.spark_x2_5 import convert_weights
     else:
@@ -1027,6 +1032,9 @@ def _prepare_for_llama_export(llm_config: LlmConfig) -> LLMEdgeManager:
         )
     )
 
+    edge_manager.metadata["get_is_ring_only"] = (
+        llm_config.model.use_kv_cache and _is_ring_only(edge_manager.model)
+    )
     return edge_manager
 
 
@@ -1154,7 +1162,53 @@ def _validate_static_kv_cache_args(llm_config):
         )
 
 
+def _validate_cuda_args(llm_config: LlmConfig) -> None:
+    other_backends = (
+        llm_config.backend.xnnpack,
+        llm_config.backend.coreml,
+        llm_config.backend.vulkan,
+        llm_config.backend.qnn,
+        llm_config.backend.openvino,
+        llm_config.backend.tosa,
+        llm_config.backend.ethosu,
+        llm_config.backend.vgf,
+        llm_config.backend.mlx,
+        llm_config.backend.samsung,
+    )
+    if any(backend.enabled for backend in other_backends):
+        raise ValueError("CUDA export cannot be combined with another backend")
+    if llm_config.quantization.pt2e_quantize is not None:
+        raise ValueError("CUDA export does not support PT2E quantization")
+    if (
+        llm_config.export.foundation_weights_file is not None
+        or llm_config.export.lora_weights_file is not None
+    ):
+        raise ValueError(
+            "CUDA export uses aoti_cuda_blob.ptd; separate foundation/LoRA files are unsupported"
+        )
+    if llm_config.multimethod.enabled:
+        raise ValueError("CUDA export currently supports a single method")
+    if llm_config.model.use_sdpa_with_kv_cache:
+        raise ValueError("CUDA export requires the ATen SDPA implementation")
+    if llm_config.model.quantize_kv_cache or llm_config.model.static_quantize_kv_cache:
+        raise ValueError("CUDA export does not support quantized KV caches")
+    if (
+        llm_config.backend.torchao.use_torchao_kernels_linear
+        or llm_config.backend.torchao.use_torchao_kernels_tied_embedding
+    ):
+        raise ValueError("CUDA export does not support backend.torchao CPU kernels")
+    if (
+        llm_config.quantization.qmode is not None
+        or llm_config.quantization.embedding_quantize is not None
+    ):
+        raise ValueError(
+            "CUDA export supports unquantized models; qmode and embedding_quantize are unsupported"
+        )
+
+
 def _validate_args(llm_config):
+    if llm_config.backend.cuda.enabled:
+        _validate_cuda_args(llm_config)
     _validate_static_kv_cache_args(llm_config)
 
     if llm_config.export.max_context_length < llm_config.export.max_seq_length:
@@ -1314,6 +1368,38 @@ def _save_etrecord_if_generated(builder) -> None:
     logging.info("Generated %s", path)
 
 
+def _to_edge_and_lower_llama_cuda(
+    builder_exported: LLMEdgeManager,
+    additional_passes,
+    *,
+    max_autotune: Optional[bool],
+    autotune_at_compile_time: Optional[bool],
+    cuda_graph_autotune_timing: Optional[bool],
+    generate_etrecord: bool,
+) -> LLMEdgeManager:
+    from executorch.backends.cuda.cuda_backend import (
+        CUDA_GRAPH_AUTOTUNE_TIMING_COMPILE_SPEC,
+        CudaBackend,
+    )
+    from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
+    from executorch.exir.backend.compile_spec_schema import CompileSpec
+
+    specs = [CudaBackend.generate_method_name_compile_spec("forward")]
+    for key, enabled in (
+        ("max_autotune", max_autotune),
+        ("autotune_at_compile_time", autotune_at_compile_time),
+        (CUDA_GRAPH_AUTOTUNE_TIMING_COMPILE_SPEC, cuda_graph_autotune_timing),
+    ):
+        if enabled is not None:
+            specs.append(CompileSpec(key, b"ON" if enabled else b"OFF"))
+    partitioner = CudaPartitioner(specs)
+    builder_exported.generate_etrecord = generate_etrecord
+    # CudaBackend moves the captured CPU graph and its state to the target GPU.
+    return builder_exported.to_edge_transform_and_lower([partitioner]).to_executorch(
+        passes=additional_passes
+    )
+
+
 def _to_edge_and_lower_llama_openvino(
     builder_exported,
     modelname,
@@ -1349,20 +1435,42 @@ def _to_edge_and_lower_llama_openvino(
     return builder.to_executorch(passes=additional_passes)
 
 
-def _reset_vgf_static_kv_buffers(builder: LLMEdgeManager) -> None:
+def _vgf_mutable_buffer_names(model: torch.nn.Module) -> set[str]:
+    names = set()
+    for name, module in model.named_modules():
+        if isinstance(module, (KVCache, StaticQuantizedKVCache)):
+            buffers = ("k_cache", "v_cache")
+        elif isinstance(module, AttentionGatedDeltaNet):
+            buffers = ("conv_state", "recurrent_state")
+        else:
+            continue
+        names.update(
+            f"{name}.{buffer_name}" if name else buffer_name for buffer_name in buffers
+        )
+    return names
+
+
+def _reset_vgf_mutable_buffers(
+    builder: LLMEdgeManager, buffer_names: Optional[set[str]] = None
+) -> None:
     assert builder.pre_autograd_graph_module is not None
     exported_program = builder._export(builder.pre_autograd_graph_module)
     signature = exported_program.graph_signature
     mutated_buffers = set(signature.buffers_to_mutate.values())
+    if buffer_names is not None:
+        missing = buffer_names - mutated_buffers
+        if missing:
+            raise ValueError(f"VGF mutable buffers are absent: {sorted(missing)}")
+        mutated_buffers &= buffer_names
     for name in mutated_buffers:
         buffer = (
             exported_program.constants[name]
             if name in signature.non_persistent_buffers
             else exported_program.state_dict[name]
         )
-        if buffer.dtype != torch.int8:
+        if buffer.dtype not in (torch.int8, torch.float32):
             raise ValueError(
-                f"VGF mutable buffer {name!r} must use torch.int8, "
+                f"VGF mutable buffer {name!r} must use torch.int8 or torch.float32, "
                 f"got {buffer.dtype}."
             )
         buffer.zero_()
@@ -1425,6 +1533,7 @@ def _to_edge_and_lower_llama_arm(
                 llm_config.backend.vgf.compile_spec,
                 llm_config.backend.vgf.compiler_flags,
                 llm_config.backend.vgf.alias_buffer_mutations,
+                mutable_buffer_names=_vgf_mutable_buffer_names(builder_exported.model),
             )
         )
         modelname = f"vgf_{modelname}"
@@ -1434,12 +1543,8 @@ def _to_edge_and_lower_llama_arm(
 
     builder_exported.generate_etrecord = llm_config.debug.generate_etrecord
     builder = builder_exported.pt2e_quantize(quantizers)
-    if (
-        llm_config.backend.vgf.enabled
-        and llm_config.backend.vgf.alias_buffer_mutations
-        and llm_config.model.static_quantize_kv_cache
-    ):
-        _reset_vgf_static_kv_buffers(builder)
+    if llm_config.backend.vgf.enabled and llm_config.backend.vgf.alias_buffer_mutations:
+        _reset_vgf_mutable_buffers(builder, _vgf_mutable_buffer_names(builder.model))
     builder = builder.to_edge_transform_and_lower(partitioners)
 
     if verbose:
@@ -1608,9 +1713,10 @@ def _to_edge_and_lower_llama(  # noqa: C901
         )
         from executorch.extension.llm.custom_ops import model_sharding
 
-        partitioners.append(
-            get_qnn_partitioner(use_kv_cache, pt2e_quantize, num_sharding, soc_model)
+        qnn_partitioner = get_qnn_partitioner(
+            use_kv_cache, pt2e_quantize, num_sharding, soc_model
         )
+        partitioners.append(qnn_partitioner)
         # pyre-ignore: Undefined import [21]: Could not find a module corresponding to import `executorch.backends.qualcomm._passes`
         from executorch.backends.qualcomm._passes import (
             AnnotateStack,
@@ -1672,6 +1778,9 @@ def _to_edge_and_lower_llama(  # noqa: C901
             builder_exported_to_edge.edge_manager.exported_program(),
             dep_table=dep_table,
             passes_job=passes_job,
+            compiler_specs=qnn_partitioner.compiler_specs_snapshot,
+            skip_node_id_set=qnn_partitioner.skip_node_id_set,
+            skip_node_op_set=qnn_partitioner.skip_node_op_set,
         )
 
     logging.info("Lowering model using following partitioner(s): ")
@@ -1895,7 +2004,16 @@ def _export_llama(llm_config: LlmConfig) -> LLMEdgeManager:  # noqa: C901
         # Force xnnpack to be true if pt2e_quant_params is not None and xnnpack is False
         llm_config.backend.xnnpack.enabled = True
 
-    if llm_config.backend.xnnpack.enabled:
+    if llm_config.backend.cuda.enabled:
+        builder = _to_edge_and_lower_llama_cuda(
+            builder_exported,
+            additional_passes,
+            max_autotune=llm_config.backend.cuda.max_autotune,
+            autotune_at_compile_time=llm_config.backend.cuda.autotune_at_compile_time,
+            cuda_graph_autotune_timing=llm_config.backend.cuda.cuda_graph_autotune_timing,
+            generate_etrecord=llm_config.debug.generate_etrecord,
+        )
+    elif llm_config.backend.xnnpack.enabled:
         gen_tag_fn = None
         if (
             llm_config.export.foundation_weights_file is not None
@@ -2033,6 +2151,17 @@ def _export_llama(llm_config: LlmConfig) -> LLMEdgeManager:  # noqa: C901
     return builder
 
 
+def _is_ring_only(model: torch.nn.Module) -> bool:
+    caches = [
+        module.kv_cache
+        for module in model.modules()
+        if hasattr(module, "kv_cache") and module.kv_cache is not None
+    ]
+    return bool(caches) and all(
+        hasattr(cache, "is_ring_buffer") and cache.is_ring_buffer for cache in caches
+    )
+
+
 def _load_llama_model_metadata(
     use_kv_cache: bool,
     use_sdpa_with_kv_cache: bool,
@@ -2043,6 +2172,7 @@ def _load_llama_model_metadata(
     vocab_size: int,
     metadata_str: Optional[str] = None,
     num_kv_shared_layers: int = 0,
+    is_ring_only: bool = False,
 ):
     metadata = {
         "get_max_seq_len": max_seq_len,
@@ -2063,6 +2193,7 @@ def _load_llama_model_metadata(
                 metadata[k] = v
         except JSONDecodeError:
             logging.error("Invalid metadata, should be a valid JSON string")
+    metadata["get_is_ring_only"] = is_ring_only
     return metadata
 
 

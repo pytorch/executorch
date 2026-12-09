@@ -171,6 +171,24 @@ class TestXnnpackPartitioner(unittest.TestCase):
         self.assertTrue(torch.allclose(fwd1_eager, fwd1_et[0], 1e-3))
         self.assertTrue(torch.allclose(fwd2_eager, fwd2_et[0], 1e-3))
 
+    def test_enable_bf16_delegates_gelu(self):
+        x = torch.linspace(-4, 4, 257, dtype=torch.bfloat16)
+        for approximate in ("none", "tanh"):
+            with self.subTest(approximate=approximate):
+                module = torch.nn.GELU(approximate=approximate)
+                program = to_edge_transform_and_lower(
+                    export(module, (x,)),
+                    partitioner=[XnnpackPartitioner(enable_bf16=True)],
+                )
+                self.assertEqual(
+                    _ops_outside_delegates(program),
+                    ["executorch_call_delegate", "getitem"],
+                )
+                runtime = _load_for_executorch_from_buffer(
+                    program.to_executorch().buffer
+                )
+                torch.testing.assert_close(runtime.forward((x,))[0], module(x))
+
     def test_enable_bf16_leaves_ops_xnnpack_cannot_define_in_bf16(self):
         """
         XNNPACK refuses these ops on bf16 tensors when the program loads, so even

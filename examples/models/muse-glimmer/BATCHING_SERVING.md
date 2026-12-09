@@ -2,10 +2,11 @@
 
 The batching runner and multiplexed worker support MLX and CUDA autoregressive
 generation with text only or text plus one image across the submitted
-conversation. They are opt-in entry points; the
+conversation, and text-only generation on the native ggml engine. They are
+opt-in entry points; the
 legacy runners and export defaults remain unchanged. DFlash batching runs on MLX
 (text only) and CUDA, which also serves images when exported with `--mmproj`.
-CUDA specifics are in [CUDA](#cuda) below.
+CUDA specifics are in [CUDA](#cuda) below, native ones in [Native](#native).
 
 ## Export
 
@@ -478,3 +479,54 @@ ATEM opening tag are emitted as ordinary text.
 With `ignore_eos`, reasoning-token details are omitted
 because the generated IDs can contain hidden post-EOS text; total completion
 usage still includes all generated tokens.
+
+## Native
+
+The native worker serves a `.ptn` on the native backend's ggml engine, on the
+CPU or a GPU backend ggml was built with, under the same serving
+runtime, prefix cache, scheduler and launcher. Export the Hugging Face model
+from its GGUF with the off-graph cache and selected logits; the package
+carries the sliding windows and context length:
+
+```sh
+python -m executorch.backends.native.examples.hf_llm.export_hf_llm \
+  --model /path/to/models/mg-hf \
+  --gguf /path/to/models/mg/model.gguf \
+  --offgraph_cache --logits_to_keep selected \
+  --output /path/to/models/mg-native/model.ptn
+```
+
+`--model` names the Hugging Face `meta-models/Muse-Glimmer-30B` directory for
+its config and tokenizer, which needs a transformers release with Muse Glimmer.
+The native engine needs the `backends/native/third-party/llama.cpp` submodule,
+and libzip and nlohmann_json installed (`brew install libzip nlohmann-json` on
+macOS). Build with `make muse-glimmer-batching-native`, which builds ggml's CPU
+backend and, on Apple, Metal. Then serve, adding `--native-device gpu` for
+Metal:
+
+```sh
+python -m executorch.examples.models.muse_glimmer.serving.serve_batching \
+  --backend native \
+  --worker-bin /path/to/executorch/cmake-out/examples/models/muse-glimmer-batching/muse_glimmer_batching_worker \
+  --model-path /path/to/models/mg-native/model.ptn \
+  --tokenizer-path /path/to/models/mg-hf/tokenizer.json \
+  --hf-tokenizer /path/to/models/mg-hf \
+  --max-context 8192
+```
+
+Sessions are sequences of the engine's cell cache: a batch puts several in one
+forward, and prefix snapshots clone a session's cells rather than copy them.
+The pool holds `--max-context` cells for every resident session
+(`--max-sessions`, `--prefix-cache-entries` snapshots and capture slots), and
+its storage grows with the cells in use. `--max-context` must fit the context
+length the package was exported with. The native worker serves text only and
+reads its weights from the `.ptn`: `--dflash`, `--pos-embed-path` and
+`--data-path` are rejected. `--native-device` picks `cpu` (default) or
+`gpu`, and `--native-kv-dtype` stores the cache as `fp16` on a GPU and
+`fp32` on the CPU (`auto`, the default), or as `fp32` or `fp16`.
+`--native-cpu-threads` sets the Native context's CPU thread count (0 keeps
+the engine default). For testing, the worker's
+`--native_f32_attention_kv_for_testing` requires F32 inputs to off-graph
+attention. ggml supports this on CPU with an FP32 cache; it rejects a
+request on GPU or with an FP16 cache. It changes neither cache storage nor
+accumulation precision.

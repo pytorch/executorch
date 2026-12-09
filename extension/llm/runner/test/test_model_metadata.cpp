@@ -11,6 +11,7 @@
 
 #include <cstdlib>
 #include <memory>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -24,6 +25,7 @@ using ::executorch::extension::llm::read_cache_geometry;
 using ::executorch::extension::llm::read_logits_to_keep_mode;
 using ::executorch::extension::llm::read_max_context_length;
 using ::executorch::extension::llm::read_max_seq_len;
+using ::executorch::extension::llm::read_offgraph_kv_formats;
 using ::executorch::extension::llm::read_vocab_size;
 using ::executorch::runtime::Error;
 
@@ -83,6 +85,31 @@ TEST_P(ModelMetadataTest, ReadsPythonExportedConstants) {
   const auto logits_to_keep_mode = read_logits_to_keep_mode(*module);
   ASSERT_TRUE(logits_to_keep_mode.ok());
   EXPECT_EQ(*logits_to_keep_mode, GetParam().expected_mode);
+
+  // Every layer stores BF16, so no per-layer formats.
+  const auto offgraph_kv_formats = read_offgraph_kv_formats(*module);
+  ASSERT_TRUE(offgraph_kv_formats.ok());
+  EXPECT_TRUE(offgraph_kv_formats->empty());
+}
+
+TEST(ModelMetadataTest, ReadsPerLayerOffGraphKVFormats) {
+  using ::executorch::extension::llm::cache::KVStorage;
+  auto module = load_fixture("ET_MODEL_METADATA_OFFGRAPH_KV_FORMATS_PATH");
+  const auto formats = read_offgraph_kv_formats(*module);
+  ASSERT_TRUE(formats.ok());
+  EXPECT_EQ(
+      *formats,
+      (std::vector<KVStorage>{
+          KVStorage::Q4_GS32_ZPF16, KVStorage::FP32, KVStorage::FP32}));
+
+  for (const char* fixture :
+       {"ET_MODEL_METADATA_OFFGRAPH_KV_FORMATS_EMPTY_PATH",
+        "ET_MODEL_METADATA_OFFGRAPH_KV_FORMATS_UNKNOWN_PATH"}) {
+    auto malformed = load_fixture(fixture);
+    const auto rejected = read_offgraph_kv_formats(*malformed);
+    ASSERT_FALSE(rejected.ok()) << fixture;
+    EXPECT_EQ(rejected.error(), Error::InvalidProgram) << fixture;
+  }
 }
 
 TEST(ModelMetadataTest, RejectsNonPositiveSizes) {
@@ -124,6 +151,9 @@ TEST(ModelMetadataTest, RejectsMissingRequiredFields) {
   EXPECT_FALSE(read_activation_dtype(*module).ok());
   EXPECT_FALSE(read_logits_to_keep_mode(*module).ok());
   EXPECT_FALSE(read_cache_geometry(*module).ok());
+  const auto offgraph_kv_formats = read_offgraph_kv_formats(*module);
+  ASSERT_TRUE(offgraph_kv_formats.ok());
+  EXPECT_TRUE(offgraph_kv_formats->empty());
 }
 
 TEST(ModelMetadataTest, RejectsMalformedCacheGeometry) {

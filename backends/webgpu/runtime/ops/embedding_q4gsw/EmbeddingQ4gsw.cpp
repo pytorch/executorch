@@ -86,7 +86,7 @@ void resize_embedding_q4gsw(
   g.set_cur_dims(out_id, od);
   EmbeddingParams p = make_embedding_params(
       layout, static_cast<uint32_t>(ni), static_cast<uint32_t>(total_blocks));
-  wgpuQueueWriteBuffer(g.queue(), params_buf, 0, &p, sizeof(p));
+  g.write_params(params_buf, 0, &p, sizeof(p));
   g.dispatch_at(dispatch_idx).workgroup_count_x =
       utils::compute_1d_workgroup_count(
           g.device(),

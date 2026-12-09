@@ -2273,6 +2273,15 @@ class TestDynamicShapeUpperBound(unittest.TestCase):
         ):
             torch.testing.assert_close(runtime.forward([x, y])[0], model(x, y))
 
+    def test_tightens_truncated_division_when_integer_enumerable(self) -> None:
+        shape_env = ShapeEnv()
+        s = _ranged_symint(shape_env, "s", 4, 2, 16)
+        size = torch.sym_int(s / 3) + _window(s + 1)
+        # Enumeration starts at 0. Older Torch returns a SymPy Float there.
+        at_zero = size.node.expr.subs(s.node.expr, 0)
+        expected = 13 if at_zero.is_Integer else 80
+        self.assertEqual(eval_upper_bound(size, EnumerationBudget(1024)), expected)
+
     def test_keeps_interval_bound(self) -> None:
         shape_env = ShapeEnv()
         large = _ranged_symint(shape_env, "large", 4, 2, 2000)
@@ -2286,8 +2295,6 @@ class TestDynamicShapeUpperBound(unittest.TestCase):
         for size in (
             # More values than one size may try, though within the budget.
             _window(large),
-            # A float result at s = 0, which sympy gives for TruncToInt(0).
-            torch.sym_int(s / 3) + _window(s + 1),
             # No // or %. Interval arithmetic overshoots here too, but it is close
             # for most such sizes, so they are not enumerated.
             s * (16 - s),

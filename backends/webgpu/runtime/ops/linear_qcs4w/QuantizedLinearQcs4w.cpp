@@ -188,7 +188,7 @@ void qcs4w_linear_impl(WebGPUGraph& graph, const std::vector<int>& args) {
         p.N = N;
         p.K = K;
         p.K_packed = K_packed;
-        wgpuQueueWriteBuffer(g.queue(), uniform_buffer, 0, &p, sizeof(p));
+        g.write_params(uniform_buffer, 0, &p, sizeof(p));
         g.dispatch_at(dispatch_idx).workgroup_count_x = wgc.x;
         g.dispatch_at(dispatch_idx).workgroup_count_y = wgc.y;
         std::vector<int64_t> od(d.begin(), d.end());

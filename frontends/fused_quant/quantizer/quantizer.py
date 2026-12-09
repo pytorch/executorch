@@ -14,6 +14,7 @@ from executorch.backends.transforms.fused_quant.fuse_aten import (
     arg_names,
     fuse_aten,
     output_node,
+    verify_canonical_affine_qdq,
 )
 from executorch.backends.transforms.fused_quant.graph_utils import is_dequantize_node
 from executorch.backends.transforms.permute_pass_utils import get_arg
@@ -145,7 +146,7 @@ class OpQuantizer(QuantizerBase):
                 and x.meta["val"].is_floating_point()
             )
 
-        for name in (*self.activation_names_for(node), *self.weight_names):
+        for name in (*self.activation_names, *self.weight_names):
             # get_arg is not necessarily Node type, e.g. aten.add with scalar rhs.
             arg = get_arg(node, name)
             if not isinstance(arg, fx.Node) or not is_float_tensor(arg):
@@ -167,7 +168,7 @@ class OpQuantizer(QuantizerBase):
     def annotate_node(self, node: fx.Node) -> None:
         """Annotate node. Subclasses may override this for custom annotation."""
         config = self.config_for(node)
-        for name in self.activation_names_for(node):
+        for name in self.activation_names:
             annotate_input_qspec_map(
                 node, cast(fx.Node, get_arg(node, name)), config.input_activation
             )
@@ -204,8 +205,8 @@ class OpQuantizer(QuantizerBase):
         return fuse_aten(
             exported_program,
             node,
-            self.fused_op_for(node),
-            self.activation_names_for(node),
+            self.fused_op,
+            self.activation_names,
             self.weight_names,
             self.other_names,
             self.output_indices,
@@ -214,14 +215,6 @@ class OpQuantizer(QuantizerBase):
     def config_for(self, node: fx.Node) -> QuantizationConfig:
         """The config node is annotated with. Subclasses may vary it per node."""
         return self.config
-
-    def activation_names_for(self, node: fx.Node) -> tuple[str, ...]:
-        """The activation inputs of node. Subclasses may vary them per node."""
-        return self.activation_names
-
-    def fused_op_for(self, node: fx.Node) -> OpOverload:
-        """The fused op node lowers into. Subclasses may vary it per node."""
-        return self.fused_op
 
     def preserved_ops(self) -> Iterable[OpOverload]:
         return (self.op,)
@@ -299,8 +292,10 @@ class FusedQuantQuantizer(ComposableQuantizer, QuantizerBase):
         """Fuse via every child quantizer; return whether anything fused.
 
         ``exported_program`` is the program exported from the output of
-        ``convert_pt2e``.
+        ``convert_pt2e``. Its affine q/dq must be canonical (see
+        ``verify_canonical_affine_qdq``); that is checked before anything fuses.
         """
+        verify_canonical_affine_qdq(exported_program.graph)
         modified = False
         for q in self.child_quantizers:
             modified |= q.fuse(exported_program)
@@ -316,91 +311,134 @@ class FusedQuantQuantizer(ComposableQuantizer, QuantizerBase):
         return [op for q in self.child_quantizers for op in q.preserved_ops()]
 
 
-class BinaryQuantizer(OpQuantizer):
-    """An elementwise binary op whose second operand is a tensor or a scalar.
+class ScalarBinaryQuantizer(OpQuantizer):
+    """Quantizer for a binary op's ``.Scalar`` overload.
 
-    PyTorch gives scalar arithmetic no overload of its own: ``x + 1e-5`` (e.g.
-    RMSNorm's ``variance + eps``) traces to ``aten.add.Tensor`` with a Python
-    scalar as ``other``, not to ``aten.add.Scalar``. Annotating a scalar as a
-    quant edge breaks PT2E prepare, so a node with a scalar ``other`` quantizes
-    only ``input`` and fuses into ``scalar_fused_op``, which takes the scalar as a
-    trailing arg. A node with two tensors quantizes both and fuses into
-    ``fused_op``.
+    PyTorch traces ``x + 1e-5`` (e.g. RMSNorm's ``variance + eps``) to
+    ``aten.add.Tensor`` with a Python scalar as ``other`` rather than
+    ``aten.add.Scalar``. ``transform_for_annotation`` rewrites any such
+    ``.Tensor`` node into ``scalar_op`` before annotation, so both traced
+    scalar arithmetic and explicit ``scalar_op`` nodes (e.g. from
+    decompositions) are annotated and fused uniformly as a single-activation
+    ``OpQuantizer``.
     """
 
     def __init__(
         self,
-        op: OpOverload,
+        scalar_op: OpOverload,
         fused_op: OpOverload,
-        scalar_fused_op: OpOverload,
         config: QuantizationConfig,
+        *,
+        node_filter: Optional[Callable[[fx.Node], bool]] = None,
     ) -> None:
-        super().__init__(op, fused_op, config, activation_names=("input", "other"))
-        self.scalar_fused_op = scalar_fused_op
+        super().__init__(
+            scalar_op,
+            fused_op,
+            config,
+            activation_names=("input",),
+            node_filter=node_filter,
+        )
+        self.tensor_op: OpOverload = scalar_op.overloadpacket.Tensor
 
-    def activation_names_for(self, node: fx.Node) -> tuple[str, ...]:
-        return ("input",) if arg1_is_scalar(node) else self.activation_names
-
-    def fused_op_for(self, node: fx.Node) -> OpOverload:
-        return self.scalar_fused_op if arg1_is_scalar(node) else self.fused_op
+    def transform_for_annotation(self, model: fx.GraphModule) -> fx.GraphModule:
+        modified = False
+        for node in model.graph.find_nodes(op="call_function", target=self.tensor_op):
+            if arg1_is_scalar(node):
+                node.target = self.op
+                modified = True
+        if modified:
+            model.recompile()
+        return model
 
 
 _PER_CHANNEL_QSCHEMES = (torch.per_channel_affine, torch.per_channel_symmetric)
 
 
 class ConvolutionQuantizer(OpQuantizer):
-    """``aten.convolution`` with ``weighted_config``, adjusted for transposed ones.
+    """Quantizer for regular (non-transposed) ``aten.convolution``."""
 
-    A transposed convolution's weight is ``[C_in, C_out // groups, ...]``, so
-    per-output-channel weight scales sit on axis 1, not axis 0. With groups > 1
-    axis 1 holds only ``C_out // groups`` channels, so when ``weighted_config``
-    is per channel those use ``grouped_transposed_config``, which must quantize
-    weights per tensor.
+    def __init__(self, config: QuantizationConfig) -> None:
+        super().__init__(
+            torch.ops.aten.convolution.default,
+            torch.ops.fused_quant.convolution.default,
+            config,
+            activation_names=("input",),
+            weight_names=("weight",),
+            other_names=("bias",),
+            node_filter=lambda node: not get_arg(node, "transposed"),
+        )
+
+
+class TransposedConvolutionQuantizer(OpQuantizer):
+    """Quantizer for ungrouped transposed ``aten.convolution``.
+
+    A transposed convolution's weight is ``[C_in, C_out, ...]``, so
+    per-output-channel weight scales sit on axis 1, not axis 0.
     """
 
-    def __init__(
-        self,
-        *,
-        weighted_config: QuantizationConfig,
-        grouped_transposed_config: QuantizationConfig,
-    ) -> None:
-        weight = weighted_config.weight
-        grouped_weight = grouped_transposed_config.weight
-        if (
-            weight is not None
-            and weight.qscheme in _PER_CHANNEL_QSCHEMES
-            and (
-                grouped_weight is None
-                or grouped_weight.qscheme in _PER_CHANNEL_QSCHEMES
-            )
-        ):
-            raise ValueError(
-                "ConvolutionQuantizer: grouped_transposed_config must quantize "
-                "weights per tensor, since grouped transposed convolutions cannot "
-                "take the per-channel weights of weighted_config"
+    def __init__(self, config: QuantizationConfig) -> None:
+        weight = config.weight
+        if weight is not None and weight.qscheme in _PER_CHANNEL_QSCHEMES:
+            config = dataclasses.replace(
+                config, weight=dataclasses.replace(weight, ch_axis=1)
             )
         super().__init__(
             torch.ops.aten.convolution.default,
             torch.ops.fused_quant.convolution.default,
-            weighted_config,
+            config,
             activation_names=("input",),
             weight_names=("weight",),
             other_names=("bias",),
+            node_filter=lambda node: (
+                bool(get_arg(node, "transposed")) and get_arg(node, "groups") == 1
+            ),
         )
-        self.grouped_transposed_config = grouped_transposed_config
 
-    def config_for(self, node: fx.Node) -> QuantizationConfig:
-        weight = self.config.weight
-        if (
-            not get_arg(node, "transposed")
-            or weight is None
-            or weight.qscheme not in _PER_CHANNEL_QSCHEMES
-        ):
-            return self.config
-        if get_arg(node, "groups") != 1:
-            return self.grouped_transposed_config
-        return dataclasses.replace(
-            self.config, weight=dataclasses.replace(weight, ch_axis=1)
+
+class GroupedTransposedConvolutionQuantizer(OpQuantizer):
+    """Quantizer for grouped transposed ``aten.convolution``.
+
+    With ``groups > 1``, axis 1 of a transposed convolution's weight holds only
+    ``C_out // groups`` channels, so per-channel weight quantization is not
+    valid here.
+    """
+
+    @classmethod
+    def from_configs(
+        cls,
+        config: QuantizationConfig,
+        weighted_config: QuantizationConfig,
+    ) -> "GroupedTransposedConvolutionQuantizer":
+        """Use ``weighted_config`` unless its weights are per channel, in which
+        case fall back to ``config`` (which must quantize weights per tensor)."""
+        weight = weighted_config.weight
+        if weight is None or weight.qscheme not in _PER_CHANNEL_QSCHEMES:
+            return cls(weighted_config)
+        if config.weight is None:
+            raise ValueError(
+                "GroupedTransposedConvolutionQuantizer: fallback config must "
+                "quantize weights per tensor when weighted_config is per channel"
+            )
+        return cls(config)
+
+    def __init__(self, config: QuantizationConfig) -> None:
+        weight = config.weight
+        if weight is not None and weight.qscheme in _PER_CHANNEL_QSCHEMES:
+            raise ValueError(
+                "GroupedTransposedConvolutionQuantizer: config must quantize "
+                "weights per tensor, since grouped transposed convolutions "
+                "cannot quantize output channels along a single axis"
+            )
+        super().__init__(
+            torch.ops.aten.convolution.default,
+            torch.ops.fused_quant.convolution.default,
+            config,
+            activation_names=("input",),
+            weight_names=("weight",),
+            other_names=("bias",),
+            node_filter=lambda node: (
+                bool(get_arg(node, "transposed")) and get_arg(node, "groups") != 1
+            ),
         )
 
 
@@ -421,25 +459,41 @@ def get_core_aten_quantizers(
     rather than by granularity. The exception is grouped transposed convolution:
     it cannot have per-channel weights, so when ``weighted_config`` is per
     channel it uses ``config``, whose weights must then be per tensor (see
-    ``ConvolutionQuantizer``).
+    ``GroupedTransposedConvolutionQuantizer``).
 
     An op with a rule of its own has a named quantizer; every other op is a
     plain ``OpQuantizer``.
     """
     aten, fused_quant = torch.ops.aten, torch.ops.fused_quant
     return [
-        BinaryQuantizer(
-            aten.add.Tensor, fused_quant.add.default, fused_quant.add.Scalar, config
+        OpQuantizer(
+            aten.add.Tensor,
+            fused_quant.add.default,
+            config,
+            activation_names=("input", "other"),
         ),
-        BinaryQuantizer(
-            aten.mul.Tensor, fused_quant.mul.default, fused_quant.mul.Scalar, config
+        ScalarBinaryQuantizer(aten.add.Scalar, fused_quant.add.Scalar, config),
+        OpQuantizer(
+            aten.mul.Tensor,
+            fused_quant.mul.default,
+            config,
+            activation_names=("input", "other"),
         ),
-        BinaryQuantizer(
-            aten.sub.Tensor, fused_quant.sub.default, fused_quant.sub.Scalar, config
+        ScalarBinaryQuantizer(aten.mul.Scalar, fused_quant.mul.Scalar, config),
+        OpQuantizer(
+            aten.sub.Tensor,
+            fused_quant.sub.default,
+            config,
+            activation_names=("input", "other"),
         ),
-        BinaryQuantizer(
-            aten.div.Tensor, fused_quant.div.default, fused_quant.div.Scalar, config
+        ScalarBinaryQuantizer(aten.sub.Scalar, fused_quant.sub.Scalar, config),
+        OpQuantizer(
+            aten.div.Tensor,
+            fused_quant.div.default,
+            config,
+            activation_names=("input", "other"),
         ),
+        ScalarBinaryQuantizer(aten.div.Scalar, fused_quant.div.Scalar, config),
         OpQuantizer(
             aten.minimum.default,
             fused_quant.minimum.default,
@@ -461,9 +515,9 @@ def get_core_aten_quantizers(
         OpQuantizer(aten.relu.default, fused_quant.relu.default, config),
         MaxPoolQuantizer(config),
         OpQuantizer(aten.avg_pool2d.default, fused_quant.avg_pool2d.default, config),
-        ConvolutionQuantizer(
-            weighted_config=weighted_config, grouped_transposed_config=config
-        ),
+        TransposedConvolutionQuantizer(weighted_config),
+        GroupedTransposedConvolutionQuantizer.from_configs(config, weighted_config),
+        ConvolutionQuantizer(weighted_config),
         OpQuantizer(aten.sigmoid.default, fused_quant.sigmoid.default, config),
         OpQuantizer(aten.tanh.default, fused_quant.tanh.default, config),
         OpQuantizer(aten.hardtanh.default, fused_quant.hard_tanh.default, config),
