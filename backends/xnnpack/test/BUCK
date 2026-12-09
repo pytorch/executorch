@@ -110,6 +110,7 @@ fbcode_target(_kind = runtime.python_test,
         "//executorch/exir/capture:config",
         "//executorch/exir/passes:constant_prop_pass",
         "//executorch/export:export_utils",
+        "//executorch/kernels/quantized:quantized_ops_lib",
         "//executorch/runtime:runtime",
         "//pytorch/ao:torchao",  # @manual
     ],
@@ -154,6 +155,7 @@ fbcode_target(_kind = runtime.python_test,
         "quantizer/*.py",
     ]),
     deps = [
+        "fbsource//third-party/pypi/parameterized:parameterized",
         "//executorch/backends/xnnpack:xnnpack_preprocess",
         "//executorch/backends/xnnpack/quantizer:xnnpack_quantizer",
         "//pytorch/ao:torchao",  # @manual

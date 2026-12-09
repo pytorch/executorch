@@ -60,7 +60,7 @@ void resize_rms_norm(
   p.num_rows = rows;
   p.row_width = row_width;
   p.epsilon = epsilon;
-  wgpuQueueWriteBuffer(g.queue(), params_buf, 0, &p, sizeof(p));
+  g.write_params(params_buf, 0, &p, sizeof(p));
   g.dispatch_at(dispatch_idx).workgroup_count_x = rows;
   g.set_cur_dims(out_id, d);
 }
