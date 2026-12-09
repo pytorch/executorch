@@ -17,7 +17,7 @@ from unittest.mock import patch
 import torch
 from executorch import exir
 from executorch.backends.mlx.pte_inspector import parse_mlx_payload
-from executorch.examples.models.muse_glimmer.export import export_dflash
+from executorch.examples.models.muse_glimmer.export import export_dflash, export_solo
 from executorch.examples.models.muse_glimmer.loaders.dflash_loader import (
     load_dflash_gguf,
 )
@@ -369,10 +369,36 @@ def export_fixture(
         )
 
 
+def export_extended_context_fixture(directory: Path):
+    torch.manual_seed(73)
+    config = MuseGlimmerConfig(
+        dim=32,
+        n_layers=2,
+        n_heads=2,
+        n_kv_heads=1,
+        head_dim=16,
+        ffn_dim_multiplier=1.0,
+        vocab_size=200096,
+        global_attn_cfg="[8,0]",
+        max_seq_len=64,
+    )
+    directory.mkdir(parents=True, exist_ok=True)
+    export_solo.export_and_lower(
+        MuseGlimmerModel(config).eval(),
+        config,
+        str(directory),
+        backend="mlx",
+        activation_dtype=torch.float16,
+        max_prefill_chunk=8,
+        use_offgraph_kv_cache=True,
+    )
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
+    export_extended_context_fixture(args.output / "extended_context")
     for reject_at in (-1, 0, 1, 2):
         export_fixture(args.output / f"reject_{reject_at}", reject_at)
     write_nonconstant_selector_fixture(args.output)

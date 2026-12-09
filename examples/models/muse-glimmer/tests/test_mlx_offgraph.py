@@ -457,6 +457,7 @@ class MLXOffgraphTest(unittest.TestCase):
                     "get_max_seq_len": 8,
                     "get_max_prefill_chunk": 8,
                     "get_max_context_len": CONFIG.max_seq_len,
+                    "get_max_decoder_positions": 1 << 24,
                     "get_n_caches": CONFIG.n_layers,
                 }.items():
                     self.assertEqual(

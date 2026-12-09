@@ -1136,6 +1136,15 @@ def _export_mlx(
         max_vision_patches=max_vision_patches,
         use_offgraph_kv_cache=use_offgraph_kv_cache,
     )
+    max_exact_position_count = 1 << 24
+    if (
+        use_offgraph_kv_cache
+        and not has_vision
+        and config.max_seq_len < max_exact_position_count
+    ):
+        # The decoder computes RoPE from input positions cast to FP32. Unlike
+        # the checkpoint context, this bound comes from exact integer positions.
+        constant_methods["get_max_decoder_positions"] = max_exact_position_count
     constant_methods["use_sampling"] = False
 
     print(

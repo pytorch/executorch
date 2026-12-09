@@ -34,11 +34,15 @@ Off-graph MLX export uses the checkpoint's native context limit and ignores
 warning before checkpoint loading. Missing or invalid native context metadata is
 an error. The three relevant limits are independent:
 
-- The checkpoint's native context limit bounds token positions.
+- The checkpoint's native context is the worker's default (`--max_session_tokens=0`).
 - `--max-prefill-chunk` bounds positions processed per model forward.
-- The server's `--max-context` controls the runtime context/cache budget and may be
-  lower than the exported limit. Exporting the full context does not allocate that
-  full KV capacity at runtime.
+- The server's `--max-context` sets the runtime context/cache budget. On text-only
+  exports from `export_solo` that publish `get_max_decoder_positions`, it can
+  exceed the checkpoint context up to that position limit. The worker warns
+  about going beyond the checkpoint context; model quality there is not guaranteed.
+  Older artifacts and vision or DFlash exports still use the checkpoint context
+  as a ceiling. Exporting the full context does not allocate that full KV capacity
+  at runtime.
 
 The DFlash exporter accepts `--backend mlx --use-offgraph-kv-cache`.
 Serve that artifact with `--dflash`. Draft proposals are always greedy;

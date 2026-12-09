@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <exception>
 #include <initializer_list>
 #include <limits>
@@ -154,13 +155,32 @@ runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
         width > context) {
       return Error::InvalidProgram;
     }
+    constexpr auto kMaxDecoderPositions = "get_max_decoder_positions";
+    int64_t position_limit = context;
+    if (names.count(kMaxDecoderPositions)) {
+      ET_CHECK_OK_OR_RETURN_ERROR(
+          check_constant_method(*module, kMaxDecoderPositions));
+      ET_ASSIGN_OR_RETURN(
+          count,
+          detail::read_required_positive_int(*module, kMaxDecoderPositions));
+      if (count < context || count > std::numeric_limits<int32_t>::max()) {
+        return Error::InvalidProgram;
+      }
+      position_limit = count;
+    }
+    ET_CHECK_OR_RETURN_ERROR(
+        config.max_session_tokens <= position_limit,
+        InvalidArgument,
+        "Muse Glimmer requested context %d exceeds exported limit %lld",
+        config.max_session_tokens,
+        static_cast<long long>(position_limit));
     if (config.max_session_tokens > context) {
-      ET_LOG(
-          Error,
-          "Muse Glimmer requested context %d exceeds exported context %lld",
+      std::fprintf(
+          stderr,
+          "Warning: Muse Glimmer requested context %d exceeds the checkpoint "
+          "context %lld; model quality beyond that range is not guaranteed\n",
           config.max_session_tokens,
           static_cast<long long>(context));
-      return Error::InvalidProgram;
     }
     ET_ASSIGN_OR_RETURN(meta, module->method_meta(kDecoder));
     const bool target_taps = names.count("draft_forward") != 0;
