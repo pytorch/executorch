@@ -893,3 +893,33 @@ def test_convolution_2d_u85_INT_a16w8(test_data: input_t):
         per_channel_quantization=per_channel_quantization,
     )
     pipeline.run()
+
+
+def test_convolution_2d_tosa_FP_shape():
+    from torch.export import Dim
+
+    model = Conv2d(
+        in_channels=3,
+        out_channels=5,
+        kernel_size=(3, 3),
+        stride=1,
+        padding=0,
+        width=14,
+        height=15,
+        batches=1,
+    )
+    pipeline = TosaPipelineFP[input_t](
+        model,
+        model.get_inputs(),
+        aten_op,
+        exir_op,
+        dynamic_shapes=(
+            {
+                2: Dim("height", min=4, max=16),
+                3: Dim("width", min=4, max=16),
+            },
+        ),
+        tosa_version="1.1",
+        tosa_extensions=["shape"],
+    )
+    pipeline.run()
