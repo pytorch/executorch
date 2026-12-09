@@ -23,6 +23,8 @@ import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+from executorch.examples.llm_server.python.chat_admission import ChatAdmission
+
 from executorch.examples.llm_server.python.hud.worker_logs import capture_worker_logs
 from executorch.examples.llm_server.python.multiplexed_worker_client import (
     spawn_multiplexed_worker,
@@ -34,7 +36,6 @@ from executorch.examples.llm_server.python.serve import (
 from executorch.examples.llm_server.python.server import build_app
 from executorch.examples.llm_server.python.session_runtime import SessionRuntime
 from executorch.examples.models.muse_glimmer.serving import serve as legacy
-from executorch.examples.models.muse_glimmer.serving.chat_admission import ChatAdmission
 from executorch.examples.models.muse_glimmer.serving.chat_template import (
     MuseGlimmerChatTemplate as ChatTemplate,
 )

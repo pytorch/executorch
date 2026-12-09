@@ -17,6 +17,7 @@ pytest.importorskip("pydantic", minversion="2")
 pytest.importorskip("jsonschema")
 pytest.importorskip("regex")
 
+from executorch.examples.llm_server.python.chat_admission import ChatAdmission
 from executorch.examples.llm_server.python.server import build_app
 from executorch.examples.llm_server.python.session_runtime import SessionRuntime
 from executorch.examples.llm_server.python.tests.test_concurrent_serving import (
@@ -25,23 +26,25 @@ from executorch.examples.llm_server.python.tests.test_concurrent_serving import 
     _NativeWorker,
     _request,
 )
-from executorch.examples.models.muse_glimmer.serving.chat_admission import ChatAdmission
 
 _CHAT = "/v1/chat/completions"
 
 
 @asynccontextmanager
-async def _server(active=1, queued=1, upload_timeout=60.0, **worker_options):
+async def _server(
+    *, active=1, queued=1, upload_timeout=60.0, install_admission=True, **worker_options
+):
     worker = _NativeWorker(max_inflight_requests=active, **worker_options)
     runtime = SessionRuntime(worker, cancel_grace_seconds=0.01)
     app = build_app(_chat(runtime), "test-model")
-    app.add_middleware(
-        ChatAdmission,
-        active=active,
-        queued=queued,
-        max_bytes=1024,
-        upload_timeout=upload_timeout,
-    )
+    if install_admission:
+        app.add_middleware(
+            ChatAdmission,
+            active=active,
+            queued=queued,
+            max_bytes=1024,
+            upload_timeout=upload_timeout,
+        )
     try:
         yield app, worker
     finally:
@@ -104,6 +107,22 @@ class _Exchange:
         await self.task
         assert self.status == 429 and self.headers[b"retry-after"] == b"1"
         assert json.loads(self.body)["error"]["code"] == "capacity_exhausted"
+
+
+def test_shared_server_without_middleware_keeps_native_admission():
+    async def scenario():
+        async with _server(install_admission=False) as (app, worker):
+            first = _Exchange.chat(app, "active")
+            _, generation, _ = await _call(worker)
+            second = _Exchange.chat(app, "excess")
+            await second.task
+            assert second.status == 429
+            assert worker.calls.empty()
+            worker.finish(generation)
+            await first.task
+            assert first.status == 200
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
 
 
 def test_one_extra_wave_waits_fifo_for_streaming_and_normal_requests():

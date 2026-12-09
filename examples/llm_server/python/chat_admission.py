@@ -11,10 +11,11 @@ from contextlib import AsyncExitStack
 from io import BytesIO
 
 import anyio
-from executorch.examples.llm_server.python.errors import APIError, SessionCapacity
 from starlette.datastructures import MutableHeaders
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
+
+from .errors import APIError, SessionCapacity
 
 
 async def _buffer_upload(receive: Receive, max_bytes: int) -> Receive | None:
