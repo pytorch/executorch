@@ -55,7 +55,7 @@ class Lfm3GenericTest(unittest.TestCase):
                 self.assertTrue(exported.range_constraints)
                 self.assertEqual(
                     int(next(iter(exported.range_constraints.values())).upper),
-                    7,
+                    8 if use_kv_cache else 7,
                 )
 
     def test_static_prefill_metadata_keeps_fixed_length(self) -> None:

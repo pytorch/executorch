@@ -44,6 +44,7 @@ rsqrt,"fp16, fp32",,
 sigmoid,"fp16, fp32",,
 slice_copy,"fp16, fp32",,"no zero-dim tensors, no dynamic shapes"
 softmax,"bf16, fp16, fp32",,"dim must be last dimension, bf16 requires enable_bf16 and is computed in fp32"
+split_with_sizes_copy,"bf16, fp16, fp32",PT2E: static int8,"static shapes, no zero-size pieces, bf16 requires enable_bf16, static int8 needs the same per-tensor parameters on the input and every output, otherwise the split runs in fp32"
 sqrt,"fp16, fp32",,
 squeeze_copy,"bf16, fp16, fp32",PT2E: static int8,"nonempty static input, bf16 requires enable_bf16, quantized input and output require matching per-tensor parameters"
 sub,"bf16, fp16, fp32",,"alpha=1, bf16 requires enable_bf16"
