@@ -161,23 +161,25 @@ kernel's Helion backend:
   for the export GPU, exports it as an object file with a C entry point, and replaces the Helion op
   with a custom op whose C implementation AOTInductor links into its shared library. The kernel then
   lives in the `.pte` like the Triton kernels. Export needs `nvidia-cutlass-dsl` 4.7 or newer and a
-  CUDA 12.5 or newer toolkit matching the CUDA major version PyTorch was built with; the program runs only on GPUs of the export GPU's architecture, and CuTe kernels
+  CUDA 12.6 or newer toolkit matching the CUDA major version PyTorch was built with; the program runs only on GPUs of the export GPU's architecture, and CuTe kernels
   are Linux-only (they are rejected when exporting for Windows). A CuTe kernel is compiled for the
-  exported sizes, strides and pointer alignments: user inputs, parameters, buffers and outputs
-  allocated by the kernel's host code are compiled as starting at their allocation (any of them
-  that is itself a view at an offset that is not 16-byte aligned is compiled for element
-  alignment only), while every
-  other operand (an activation, or a tensor passed into a `torch.cond` branch) is compiled for
-  element alignment only. Calls of one kernel with the same config and argument layouts share one launch (one
-  kernel, config and set of argument layouts), compiled at the weakest alignment among
-  them; calls with other layouts, or at a different alignment in another partition or
-  method, get their own launch. A config that needs more than element alignment on an element-aligned operand
+  exported sizes, strides and pointer alignments. Root user inputs, parameters, buffers,
+  and intermediates backed by a proven CUDA allocation can use 16-byte alignment if their
+  refreshed storage offset in bytes is a multiple of 16. Other operands, including opaque
+  producers and `torch.cond` branch inputs, are compiled for element alignment only.
+  Outputs allocated by the kernel's host code start at their allocation. Calls of one
+  kernel with the same config and argument layouts share one launch, compiled at the
+  weakest alignment among them. Calls with other layouts, or at a different alignment in
+  another partition or method, get their own launch. A config that needs more than element
+  alignment on an element-aligned operand
   stages (copies) it, which this lowering rejects, so it cannot be exported at all. At run time
   each call checks its arguments against the
   compiled layout and alignment and fails the call, rather than launching, on a mismatch.
 
 The pass runs after the backend's other passes and before AOTInductor. It never tunes or launches
 the kernel: picking the config, for example with Helion's autotuner, is a separate offline step.
+
+Dynamic Triton kernels need a finite `max=` for every dynamic `Dim`. Use `index_dtype=torch.int64` if the bounded range exceeds signed int32 or the generated index expressions cannot be proven safe in int32.
 
 The pass supports:
 
@@ -196,7 +198,7 @@ The pass supports:
 It rejects, with an error during export, calls it cannot lower exactly: kernels on other Helion
 backends, kernels that leave the choice of config to Helion (no `config=`, so
 Helion autotunes on the first call, or more than one config), scalar, container or defaulted arguments, dynamic shapes on the CuTe backend or with a
-`static_shapes=True` kernel, dynamic shapes for written arguments, dynamic shapes for kernels that specialize a dynamic size with `hl.specialize`, Triton dynamic ranges whose largest element offset or element count can exceed 2**31 - 1 without `index_dtype=torch.int64` (every dynamic `Dim` needs a `max=`, because memory planning sizes an unbounded dimension at the example size; `index_dtype=torch.int64` covers bounded ranges that still exceed the limit), kernels whose binding or tracing adds a guard on an exported size in the export's shape environment, a Helion call on a `torch.cond` output whose branches call Helion, a Helion call on a `while_loop` output that carries a restored view, outputs that alias inputs, outputs whose shape or dtype differs
+`static_shapes=True` kernel, dynamic shapes for written arguments, dynamic shapes for kernels that specialize a dynamic size with `hl.specialize`, Triton dynamic ranges whose generated index arithmetic (including masked tail lanes) cannot be proven to fit in signed int32 without `index_dtype=torch.int64`, shape assumptions introduced by lowering or replaying downstream layouts that were not in the exported program, a Helion call on a `torch.cond` output whose branches call Helion, a Helion call on a `while_loop` output that carries a restored view, outputs that alias inputs, outputs whose shape or dtype differs
 from the one recorded for the call, more than one launch site, host tensor descriptors, and
 launch options AOTInductor cannot reproduce, such as cooperative grids, clusters or PDL. For CuTe
 kernels it also rejects launches with scalar arguments, workspace tensors, dynamic layouts, empty

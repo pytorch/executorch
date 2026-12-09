@@ -34,6 +34,9 @@ def _keeps_last_dim(view_node: torch.fx.Node) -> bool:
     return str(src.meta["val"].shape[-1]) == str(view_node.meta["val"].shape[-1])
 
 
+Q4GSW_GROUP_SIZE_META = "vk_q4gsw_group_size"
+
+
 class QuantizedLinearMatch(PatternMatch):
     def __init__(self, mm_node: torch.fx.Node) -> None:  # noqa: C901
         self.anchor_node = mm_node
@@ -285,6 +288,9 @@ class QuantizedLinearMatch(PatternMatch):
         partitioner delegates every node of a match, so a match without one
         would leave its dequantize nodes, which have no Vulkan implementation,
         in the delegate."""
+        if Q4GSW_GROUP_SIZE_META in self.weight_node.meta:
+            # Already packed by an earlier match of the same weight.
+            return self.is_weight_only_quantized()
         if self.is_input_static_per_tensor_quantized():
             return self.is_weight_perchannel_quantized()
         if self.is_weight_only_quantized() and utils.is_dequant_per_channel_node(
@@ -397,10 +403,16 @@ def make_linear_q4gsw_op(
     match: QuantizedLinearMatch,
     weight_tensor: torch.Tensor,
     weight_scales_tensor: torch.Tensor,
+    group_size: Optional[int] = None,
 ):
-    num_groups = weight_scales_tensor.shape[-1]
-    in_channels = weight_tensor.shape[-1]
-    group_size = in_channels // num_groups
+    if group_size is None:
+        num_groups = weight_scales_tensor.shape[-1]
+        in_channels = weight_tensor.shape[-1]
+        group_size = in_channels // num_groups
+    # A weight used by several linears (e.g. a module called more than once) is
+    # packed on its first match; later matches see the packed tensor, so remember
+    # the group size on the weight for them.
+    match.weight_node.meta[Q4GSW_GROUP_SIZE_META] = group_size
 
     if utils.register_param_mutation(ep, match.weight_node, "4 bit linear weight"):
         weight_tensor = pack_4bit_weight_tensor(weight_tensor)
@@ -679,6 +691,17 @@ def replace_quantized_linear_patterns(
     assert weight_zeros_tensor is not None
 
     # Route to appropriate custom op.
+    seen_group_size = match.weight_node.meta.get(Q4GSW_GROUP_SIZE_META)
+    if seen_group_size is not None and match.is_weight_only_quantized():
+        make_linear_q4gsw_op(
+            ep,
+            graph_module,
+            match,
+            weight_tensor,
+            weight_scales_tensor,
+            seen_group_size,
+        )
+        return
     if (
         match.is_input_static_per_tensor_quantized()
         and match.is_weight_perchannel_quantized()

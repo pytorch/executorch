@@ -315,6 +315,11 @@ def _install_helion_cute_links(active):
         if not libraries:
             return result
         definitions, include_dirs, cflags, ldflags, lib_dirs, libs, *rest = result
+        # Inductor emits fbcode's passthrough cudart before its -l options.
+        # Rescan the same static archive after the CuTe runtime, even when
+        # the model object itself did not pull in its member.
+        if rest and any("-lcudart_static" in arg.split() for arg in rest[0]):
+            libraries = [*libraries, ":libcudart_static.a"]
         return (
             definitions,
             include_dirs,

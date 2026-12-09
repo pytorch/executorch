@@ -99,6 +99,12 @@ def test_rewrite_mxfp_conv2d_replaces_custom_op() -> None:
     assert tuple(cast_node.meta["val"][1].shape) == (1, 10, 12, 1)
 
     conv_node = conv_nodes[0]
+    pad_node = conv_node.args[5]
+    stride_node = conv_node.args[6]
+    assert isinstance(pad_node, torch.fx.Node)
+    assert isinstance(stride_node, torch.fx.Node)
+    assert pad_node.args[0] == [1, 1, 1, 1]
+    assert stride_node.args[0] == [2, 2]
     assert tuple(conv_node.meta["val"].shape) == (1, 5, 6, 8)
 
 

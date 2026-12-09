@@ -24,6 +24,7 @@ import functools
 import hashlib
 import importlib
 import importlib.metadata
+import inspect
 import os
 import re
 import shutil
@@ -31,6 +32,7 @@ import subprocess
 import tempfile
 import threading
 from collections.abc import Callable, Iterator, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast, NamedTuple
 
@@ -153,7 +155,6 @@ extern "C" AOTITorchError {shim}({parameters}, AtenTensorHandle* /*unused*/) {{
 _RUNTIME_LIBRARY = "helion_cute_runtime"
 _RUNTIME_TEMPLATE = """\
 #include <cuda.h>
-#include <dlfcn.h>
 #include <cuda_profiler_api.h>
 #include <cuda_runtime.h>
 
@@ -314,45 +315,10 @@ cudaError_t _cudaGraphKernelNodeSetAttribute(
     const cudaKernelNodeAttrValue* value) {
   return cudaGraphKernelNodeSetAttribute(node, attr, value);
 }
-cudaError_t _cudaKernelSetAttributeForDevice(const void* kernel, int attr,
-                                             const void* value, int device) {
-  // The attribute types were renamed between CUDA releases; the ABI is
-  // (pointer, enum, pointer, int) in every one, so resolve the runtime
-  // entry point once and forward opaquely.
-  using Fn = cudaError_t (*)(const void*, int, const void*, int);
-  static const auto fn = [] {
-    // Prefer a CUDA runtime that is already loaded, so this never loads
-    // a second, different-major runtime into the process. If none is
-    // (the runtime can be linked statically into the .so), load the
-    // shared runtime of the CUDA major version this file was compiled
-    // against, which the export checked matches PyTorch's.
-    for (const char* name :
-         {"libcudart.so.13", "libcudart.so.12", "libcudart.so"}) {
-      void* handle = dlopen(name, RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
-      if (handle != nullptr) {
-        if (void* symbol =
-                dlsym(handle, "cudaKernelSetAttributeForDevice")) {
-          return reinterpret_cast<Fn>(symbol);
-        }
-      }
-    }
-#if CUDA_VERSION >= 13000
-    const char* own_runtime = "libcudart.so.13";
-#else
-    const char* own_runtime = "libcudart.so.12";
-#endif
-    if (void* handle = dlopen(own_runtime, RTLD_NOW | RTLD_LOCAL)) {
-      if (void* symbol = dlsym(handle, "cudaKernelSetAttributeForDevice")) {
-        return reinterpret_cast<Fn>(symbol);
-      }
-    }
-    return reinterpret_cast<Fn>(
-        dlsym(RTLD_DEFAULT, "cudaKernelSetAttributeForDevice"));
-  }();
-  if (fn == nullptr) {
-    return cudaErrorInvalidValue;
-  }
-  return fn(kernel, attr, value, device);
+cudaError_t _cudaKernelSetAttributeForDevice(cudaKernel_t kernel,
+                                             cudaFuncAttribute attr,
+                                             int value, int device) {
+  return cudaKernelSetAttributeForDevice(kernel, attr, value, device);
 }
 cudaError_t _cudaMemcpy3D(const cudaMemcpy3DParms* params) {
   return cudaMemcpy3D(params);
@@ -596,6 +562,7 @@ class _CapturedLaunch(NamedTuple):
     block: tuple[int, int, int]
     compile_options: str | None
     tensors: tuple[torch.Tensor, ...]
+    alignment_caps: tuple[int | None, ...] = ()
 
 
 def _xyz(dims: Sequence[object]) -> tuple[int, int, int]:
@@ -659,10 +626,9 @@ def _capture_launch(
 def _example_like(fake: torch.Tensor, aligned: bool) -> torch.Tensor:
     """A real tensor with ``fake``'s layout to compile the launch for.
 
-    Helion derives each pointer's assumed alignment from the example tensors. A
-    tensor that may be a view at run time, with a storage offset the exported
-    metadata does not show, gets an example one element into its storage, so
-    the kernel assumes only element alignment for it.
+    Helion derives each pointer's assumed alignment from the example tensors.
+    If 16-byte alignment could not be proven for every sharing call, use an
+    example one element into its storage.
     """
     offset = 0 if aligned else 1
     extent = 1 + sum((n - 1) * s for n, s in zip(fake.shape, fake.stride()))
@@ -704,13 +670,17 @@ def _runtime_archive_directory() -> Path:
             raise RuntimeError(
                 f"Helion CuTe lowering cannot read CUDA_VERSION from {header}"
             )
-        toolkit_major = int(match.group(1)) // 1000
-        if int(match.group(1)) < 12050:
+        toolkit_version = int(match.group(1))
+        toolkit_major = toolkit_version // 1000
+        torch_version = tuple(map(int, torch.version.cuda.split(".")[:2]))
+        if toolkit_version < 12060 or torch_version < (12, 6):
             raise RuntimeError(
-                "Helion CuTe lowering needs a CUDA 12.5 or newer toolkit; "
-                f"CUDA_HOME ({CUDA_HOME}) is older"
+                "Helion CuTe lowering needs CUDA 12.6 or newer for "
+                "cudaKernelSetAttributeForDevice; "
+                f"CUDA_HOME ({CUDA_HOME}) has CUDA_VERSION={toolkit_version} "
+                f"and PyTorch was built with CUDA {torch.version.cuda}"
             )
-        torch_major = int(torch.version.cuda.split(".")[0])
+        torch_major = torch_version[0]
         if toolkit_major != torch_major:
             raise RuntimeError(
                 "Helion CuTe lowering needs a CUDA toolkit matching the "
@@ -865,8 +835,42 @@ def _compile_and_export(
             "Helion CuTe lowering does not support launches that copy "
             "under-aligned operands"
         )
+    kwargs = {}
+    if captured.alignment_caps:
+        if (
+            not hasattr(launcher, "_cute_arg_signature")
+            or not hasattr(launcher, "_cute_staged_plan_operands")
+            or "signature"
+            not in inspect.signature(launcher._build_cute_schema_and_args).parameters
+        ):
+            raise NotImplementedError(
+                "Helion CuTe lowering needs a launcher with explicit argument "
+                "signatures to compile a host view of an under-aligned operand"
+            )
+        if any(
+            captured.alignment_caps[index] is not None
+            for index, _ in launcher._cute_staged_plan_operands(captured.cute_kernel)
+        ):
+            raise NotImplementedError(
+                "Helion CuTe lowering does not support launches that copy "
+                "under-aligned operands"
+            )
+        signature = launcher._cute_arg_signature(captured.cute_kernel, tensors)
+        kwargs["signature"] = replace(
+            signature,
+            entries=tuple(
+                (
+                    replace(fact, alignment=min(fact.alignment, cap))
+                    if cap is not None
+                    else fact
+                )
+                for fact, cap in zip(
+                    signature.entries, captured.alignment_caps, strict=True
+                )
+            ),
+        )
     launch = launcher._build_cute_schema_and_args(
-        captured.cute_kernel, tensors, captured.grid
+        captured.cute_kernel, tensors, captured.grid, **kwargs
     )
     schema = tuple(launch.schema)
     if launch.owned_tensors or len(schema) != len(tensors):
@@ -880,6 +884,13 @@ def _compile_and_export(
                 f"Helion CuTe lowering supports static tensor arguments only, got {entry[0]!r}"
             )
         alignments.append(arg_signature.schema_pointer_alignment(entry))
+    if captured.alignment_caps and any(
+        cap is not None and alignment > cap
+        for alignment, cap in zip(alignments, captured.alignment_caps, strict=True)
+    ):
+        raise NotImplementedError(
+            "Helion CuTe lowering could not enforce a host view's alignment cap"
+        )
     launch_args = tuple(launch.launch_args)
     if (
         len(launch_args) != len(tensors) + 3
@@ -1165,6 +1176,31 @@ def _export(
     )
 
 
+def _cap_input_alias_alignment(
+    captured: _CapturedLaunch,
+    arguments: tuple[torch.Tensor, ...],
+    argument_of: dict[StorageWeakRef, int],
+    aligned_arguments: frozenset[int],
+) -> _CapturedLaunch:
+    # A host view can move a one-element-offset sample back onto an aligned
+    # address. Its sample pointer is not proof about callers' weak storage.
+    caps: list[int | None] = []
+    for tensor in captured.tensors:
+        index = argument_of.get(StorageWeakRef(tensor.untyped_storage()))
+        cap = None
+        if index is not None and index not in aligned_arguments:
+            element_alignment = min(
+                tensor.element_size(), arguments[index].element_size()
+            )
+            if (
+                element_alignment < 16
+                and tensor.data_ptr() % (element_alignment * 2) == 0
+            ):
+                cap = element_alignment
+        caps.append(cap)
+    return captured._replace(alignment_caps=tuple(caps)) if any(caps) else captured
+
+
 def export_cute_launch(
     entrypoint: Callable[..., Any],
     launcher_parameter: str,
@@ -1191,6 +1227,9 @@ def export_cute_launch(
         argument_of = {
             StorageWeakRef(a.untyped_storage()): i for i, a in enumerate(arguments)
         }
+        captured = _cap_input_alias_alignment(
+            captured, arguments, argument_of, aligned_arguments
+        )
         mutable = []
         for tensor in captured.tensors:
             index = argument_of.get(StorageWeakRef(tensor.untyped_storage()))
@@ -1216,6 +1255,7 @@ def export_cute_launch(
                 captured.grid,
                 captured.block,
                 captured.compile_options,
+                captured.alignment_caps,
                 mutable,
                 torch.cuda.get_device_capability(captured.tensors[0].device),
             )
