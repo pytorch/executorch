@@ -4845,6 +4845,17 @@ def _argmax_handler(P: MLXProgramBuilder, n: Node) -> Slot:
                 keepdims=False,
             )
         )
+        if keepdim:
+            # PyTorch keeps every input dim as size 1.
+            _, kept = P.make_tmp_slot()
+            P.emit(
+                ReshapeNode(
+                    x=P.slot_to_tid(positions),
+                    out=P.slot_to_tid(kept),
+                    shape=[P.to_int_or_vid(1)] * x_meta.dim(),
+                )
+            )
+            positions = kept
     else:
         P.emit(
             ArgmaxNode(
@@ -5188,6 +5199,17 @@ def _argmin_handler(P: MLXProgramBuilder, n: Node) -> Slot:
                 keepdims=False,
             )
         )
+        if keepdim:
+            # PyTorch keeps every input dim as size 1.
+            _, kept = P.make_tmp_slot()
+            P.emit(
+                ReshapeNode(
+                    x=P.slot_to_tid(positions),
+                    out=P.slot_to_tid(kept),
+                    shape=[P.to_int_or_vid(1)] * x_meta.dim(),
+                )
+            )
+            positions = kept
     else:
         P.emit(
             ArgminNode(
