@@ -61,6 +61,7 @@ def define_common_targets():
                 "ggml/GgmlLowerConv.cpp",
                 "ggml/GgmlLowerElementwise.cpp",
                 "ggml/GgmlLowerLinear.cpp",
+                "ggml/GgmlLowerResize.cpp",
                 "ggml/GgmlLowerShape.cpp",
                 "ggml/GgmlTypes.cpp",
             ],

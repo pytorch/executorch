@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <iterator>
 #include <limits>
@@ -184,8 +185,9 @@ ggml_tensor* reshape(
   if (!ggml_is_contiguous(tensor)) {
     tensor = ggml_cont(ctx, tensor);
   }
-  const auto ne = reversed_extents(sizes);
-  switch (fold_leading_ones(sizes).size()) {
+  const auto physical = storage_shape(sizes);
+  const auto ne = reversed_extents(physical);
+  switch (physical.size()) {
     case 0:
     case 1:
       return ggml_reshape_1d(ctx, tensor, ne[0]);
@@ -254,9 +256,10 @@ GraphBuilder::GraphBuilder(
     std::unordered_map<ValueId, int64_t> key_starts,
     std::unordered_map<ValueId, int64_t> host_flags,
     size_t graph_size,
-    bool gpu,
+    ggml_backend_dev_t gpu,
     bool exact_topk,
     bool exact_gelu,
+    ConstantInts constant_ints,
     bool f32_accumulation,
     bool flash_attention,
     bool f32_attention_kv,
@@ -278,6 +281,7 @@ GraphBuilder::GraphBuilder(
       f32_accumulation_(f32_accumulation),
       flash_attention_(flash_attention),
       f32_attention_kv_(f32_attention_kv),
+      constant_ints_(std::move(constant_ints)),
       offgraph_cache_(offgraph_cache),
       values_(method.graph.values.size()) {
   for (const auto& [id, tensor] : persistent) {
@@ -287,9 +291,100 @@ GraphBuilder::GraphBuilder(
 
 namespace {
 
-// Metadata room for the tensors lowering creates: a generous allowance per
-// value and per node for views, casts and shape helpers, plus a reserve for
-// per-graph tensors such as masks. ggml aborts if a graph outgrows it.
+bool is_input_extent(
+    const Graph& graph,
+    const IntListArg& output_size,
+    ValueId input,
+    size_t axis) {
+  const size_t i = axis - 2;
+  if (output_size.values.size() != 2) {
+    return false;
+  }
+  if (output_size.ids.empty() || !valid(output_size.ids.at(i))) {
+    const TensorMeta& meta = graph.value(input).tensor_meta();
+    return meta.sizes[axis] == output_size.values[i] &&
+        (meta.lower_bounds.empty() ||
+         meta.lower_bounds[axis] == meta.sizes[axis]);
+  }
+  const NodeId producer = graph.value(output_size.ids[i]).producer_id;
+  if (!valid(producer)) {
+    return false;
+  }
+  const Node& size = graph.node(producer);
+  if (op_key(size.target) != "aten.sym_size.int") {
+    return false;
+  }
+  const auto& self = require_arg(size, "self", 0).arg.as_tensor();
+  const auto& dim = require_arg(size, "dim", 1).arg.as_int();
+  return self.id == input && !valid(dim.id) &&
+      normalize_dim(dim.value, 4) == static_cast<int64_t>(axis);
+}
+
+size_t
+resize_axis_budget(int64_t input, int64_t output_min, int64_t output_max) {
+  if (input <= 0 || output_max <= 0) {
+    return 0;
+  }
+  // Empty executions are rejected by lowering; bound every nonempty execution.
+  output_min = std::max<int64_t>(output_min, 1);
+  const double scale = std::max(static_cast<double>(input) / output_min, 1.0);
+  const double bound = 2 * (std::ceil(2 * scale) + 1) + 1;
+  const double tap_bound = std::min(static_cast<double>(input), bound);
+  if (tap_bound > static_cast<double>(kResizeMaxTapSpan)) {
+    throw std::runtime_error("ggml: resize tap span exceeds resource limit");
+  }
+  const size_t taps = static_cast<size_t>(tap_bound);
+  if (output_max > kResizeMaxGatherRows ||
+      static_cast<size_t>(output_max) >
+          static_cast<size_t>(kResizeMaxGatherRows) / taps) {
+    throw std::runtime_error("ggml: resize gather rows exceed I32 limit");
+  }
+  const size_t groups = std::min(static_cast<size_t>(output_max), taps);
+  if (taps > (SIZE_MAX - 7) / 2 || groups > (SIZE_MAX - 8) / (7 + 2 * taps)) {
+    throw std::runtime_error("ggml: resize metadata budget overflows");
+  }
+  return 8 + groups * (7 + 2 * taps);
+}
+
+size_t resize_metadata_budget(const Method& method) {
+  size_t total = 0;
+  for (const Node& node : method.graph.nodes) {
+    if (!node.is_call() ||
+        op_key(node.target) != "aten._upsample_bicubic2d_aa.default") {
+      continue;
+    }
+    const auto* input = find_arg(node, "self", 0);
+    const auto ids = output_ids(node);
+    if (input == nullptr || input->arg.kind() != ArgKind::Tensor ||
+        ids.size() != 1) {
+      continue;
+    }
+    const ValueId input_id = input->arg.as_tensor().id;
+    const TensorMeta& in = method.graph.value(input_id).tensor_meta();
+    const TensorMeta& out = method.graph.value(ids.front()).tensor_meta();
+    if (in.sizes.size() != 4 || out.sizes.size() != 4) {
+      continue;
+    }
+    const auto& output_size =
+        require_arg(node, "output_size", 1).arg.as_int_list();
+    for (size_t axis : {size_t{2}, size_t{3}}) {
+      if (is_input_extent(method.graph, output_size, input_id, axis)) {
+        continue;
+      }
+      const int64_t low =
+          out.lower_bounds.empty() ? out.sizes[axis] : out.lower_bounds[axis];
+      const size_t extra =
+          resize_axis_budget(in.sizes[axis], low, out.sizes[axis]);
+      if (extra > kResizeMaxMetadataTensors - total) {
+        throw std::runtime_error(
+            "ggml: resize metadata exceeds resource limit");
+      }
+      total += extra;
+    }
+  }
+  return total;
+}
+
 size_t metadata_budget(const Method& method) {
   constexpr size_t kTensorsPerValue = 12;
   // Lowerings expand a node into dozens of tensors (views, casts, argument
@@ -316,9 +411,15 @@ size_t metadata_budget(const Method& method) {
                   : sum;
             });
       });
-  return method.graph.values.size() * kTensorsPerValue +
+  const size_t base = method.graph.values.size() * kTensorsPerValue +
       method.graph.nodes.size() * kTensorsPerNode +
       list_entries * kTensorsPerListEntry + kReservedTensors;
+  const size_t resize = resize_metadata_budget(method);
+  if (resize > SIZE_MAX - base ||
+      base + resize > SIZE_MAX / ggml_tensor_overhead()) {
+    throw std::runtime_error("ggml: graph metadata budget overflows");
+  }
+  return base + resize;
 }
 
 } // namespace
@@ -501,7 +602,19 @@ ggml_tensor* GraphBuilder::snapshot(ggml_tensor* tensor) {
   return tensor;
 }
 
+void check_long_copy_range(const std::vector<float>& values) {
+  constexpr float kMinI32 = std::numeric_limits<int32_t>::min();
+  if (!std::ranges::all_of(
+          values, [](float x) { return x >= kMinI32 && x < -kMinI32; })) {
+    throw std::out_of_range(
+        "ggml: floating copy to Long exceeds the I32 range");
+  }
+}
+
 std::vector<uint8_t> InputSlot::upload_bytes() const {
+  if (check_long_copy && !bytes.empty()) {
+    check_long_copy_range(to_float_vector(bytes, meta.dtype));
+  }
   if (meta.dtype == ScalarType::Long) {
     return narrow_to_int32(bytes);
   }
@@ -556,8 +669,9 @@ void GraphBuilder::set(ValueId id, RuntimeValue value) {
   }
   auto* ref = std::get_if<TensorRef>(&value);
   if (ref != nullptr) {
-    const auto ne = reversed_extents(ref->sizes);
-    if (!std::equal(ne.begin(), ne.end(), ref->tensor->ne)) {
+    const auto ne = reversed_extents(storage_shape(ref->sizes));
+    if ((needs_flat_storage(ref->sizes) && !ggml_is_contiguous(ref->tensor)) ||
+        !std::equal(ne.begin(), ne.end(), ref->tensor->ne)) {
       throw std::logic_error(
           "ggml: lowered tensor shape disagrees with value '" +
           method_.graph.value(id).name + "'");
@@ -840,8 +954,58 @@ void GraphBuilder::set_single_output(const Node& node, TensorRef result) {
   set(ids.front(), std::move(result));
 }
 
+void GraphBuilder::check_high_rank_node(
+    const Node& node,
+    const std::string& key) const {
+  static const std::unordered_set<std::string> kFlatShapeOps = {
+      "aten._unsafe_view.default",   "aten.view.default",
+      "aten.view_copy.default",      "aten.reshape.default",
+      "aten.permute.default",        "aten.permute_copy.default",
+      "aten.transpose_copy.int",     "aten.unsqueeze.default",
+      "aten.unsqueeze_copy.default", "aten.squeeze.dims",
+      "aten.squeeze_copy.dims",      "aten.expand.default",
+      "aten.expand_copy.default",    "aten.clone.default",
+      "aten.contiguous.default",     "aten.alias.default",
+      "aten._to_copy.default",       "aten.sym_size.int",
+      "aten.convolution.default",    "aten.conv3d.default",
+  };
+  const auto check = [&](ValueId id) {
+    if (!valid(id)) {
+      return;
+    }
+    const Value& declared = method_.graph.value(id);
+    const auto* ref = std::get_if<TensorRef>(&value(id));
+    const bool flat = ref != nullptr ? needs_flat_storage(ref->sizes)
+                                     : declared.is_tensor() &&
+            needs_flat_storage(declared.tensor_meta().sizes);
+    if (flat && !kFlatShapeOps.contains(key)) {
+      throw std::runtime_error(
+          "ggml: op '" + node.target +
+          "' cannot consume or produce flattened logical high-rank storage; "
+          "only shape operations and patch Conv3d are supported");
+    }
+  };
+  for (const NamedArgument& input : node.inputs) {
+    if (input.arg.kind() == ArgKind::Tensor) {
+      check(input.arg.as_tensor().id);
+    } else if (input.arg.kind() == ArgKind::TensorList) {
+      for (const ValueId id : input.arg.as_tensor_list().ids) {
+        check(id);
+      }
+    } else if (input.arg.kind() == ArgKind::OptionalTensorList) {
+      for (const ValueId id : input.arg.as_optional_tensor_list().ids) {
+        check(id);
+      }
+    }
+  }
+  for (const ValueId id : output_ids(node)) {
+    check(id);
+  }
+}
+
 void GraphBuilder::lower(const Node& node) {
   const std::string key = op_key(node.target);
+  check_high_rank_node(node, key);
   if (key == "aten.linear.default") {
     lower_linear(node);
   } else if (key == "aten.embedding.default" || key == "aten.index.Tensor") {
@@ -876,6 +1040,10 @@ void GraphBuilder::lower(const Node& node) {
     lower_unary(node, ggml_sigmoid);
   } else if (key == "aten.tanh.default") {
     lower_unary(node, ggml_tanh);
+  } else if (key == "aten.cos.default") {
+    lower_unary(node, ggml_cos);
+  } else if (key == "aten.sin.default") {
+    lower_unary(node, ggml_sin);
   } else if (key == "aten.softplus.default") {
     lower_softplus(node);
   } else if (key == "aten.gelu.default" || key == "aten.gelu_.default") {
@@ -909,7 +1077,10 @@ void GraphBuilder::lower(const Node& node) {
     lower_elu(node);
   } else if (key == "aten.sqrt.default") {
     lower_sqrt(node);
-  } else if (key == "aten.convolution.default") {
+  } else if (key == "aten._upsample_bicubic2d_aa.default") {
+    lower_bicubic2d_aa(node);
+  } else if (
+      key == "aten.convolution.default" || key == "aten.conv3d.default") {
     lower_convolution(node);
   } else if (key == "aten._native_batch_norm_legit_no_training.default") {
     lower_batch_norm(node);
@@ -923,6 +1094,8 @@ void GraphBuilder::lower(const Node& node) {
     lower_sum(node);
   } else if (key == "aten.amax.default" || key == "aten.max.default") {
     lower_amax(node);
+  } else if (key == "aten.index_select.default") {
+    lower_index_select(node);
   } else if (key == "aten._softmax.default") {
     lower_softmax(node);
   } else if (
@@ -977,6 +1150,8 @@ void GraphBuilder::lower(const Node& node) {
     lower_full(node, {});
   } else if (key == "aten.full.default") {
     lower_full(node, int_list(require_arg(node, "size", 0).arg));
+  } else if (key == "aten.copy.default") {
+    lower_functional_copy(node);
   } else if (key == "aten.arange.start_step") {
     lower_arange(node);
   } else if (key == "torchao.choose_qparams_affine.default") {
@@ -1027,8 +1202,9 @@ bool keeps_integer_values(const std::string& key) {
 }
 
 // Row indices are checked on the host, which needs them to come from a
-// graph input through integer casts, views or repeats, an integer arange
-// whose bounds are resolved when building the graph, or topk's indices.
+// graph input or a small constant through integer casts, views or repeats, an
+// integer arange whose bounds are resolved when building the graph, or topk's
+// indices.
 void GraphBuilder::check_row_indices(ValueId id, int64_t rows) {
   const auto is_index = [this](ValueId value) {
     const ScalarType dtype = method_.graph.value(value).tensor_meta().dtype;
@@ -1047,7 +1223,20 @@ void GraphBuilder::check_row_indices(ValueId id, int64_t rows) {
       break;
     }
     const Node& node = method_.graph.node(producer);
-    if (node.is_call() && op_key(node.target) == "aten.topk.default" &&
+    if (!node.is_call()) {
+      const std::optional<std::vector<int64_t>> constant =
+          constant_ints_ ? constant_ints_(id) : std::nullopt;
+      if (!constant) {
+        break;
+      }
+      if (std::ranges::any_of(
+              *constant, [rows](int64_t i) { return i < 0 || i >= rows; })) {
+        throw std::out_of_range(
+            "ggml: constant row index is outside the table");
+      }
+      return;
+    }
+    if (op_key(node.target) == "aten.topk.default" &&
         node.outputs.size() == 2 && node.outputs[1].value_id == id) {
       const std::vector<int64_t> searched =
           view(tensor_arg_id(node, "self", 0)).sizes;
@@ -1056,7 +1245,7 @@ void GraphBuilder::check_row_indices(ValueId id, int64_t rows) {
       }
       return;
     }
-    if (node.is_call() && op_key(node.target) == "aten.arange.start_step") {
+    if (op_key(node.target) == "aten.arange.start_step") {
       const int64_t start = int_arg(node, "start", 0, 0);
       const int64_t step = int_arg(node, "step", 2, 1, true);
       const int64_t count = ggml_nelements(tensor(id).tensor);
@@ -1070,23 +1259,24 @@ void GraphBuilder::check_row_indices(ValueId id, int64_t rows) {
       return;
     }
     const NamedArgument* source = find_arg(node, "self", 0);
-    if (!node.is_call() || !keeps_integer_values(op_key(node.target)) ||
-        source == nullptr || source->arg.kind() != ArgKind::Tensor) {
+    if (!keeps_integer_values(op_key(node.target)) || source == nullptr ||
+        source->arg.kind() != ArgKind::Tensor) {
       break;
     }
     id = source->arg.as_tensor().id;
   }
   throw std::runtime_error(
-      "ggml: row indices must come from a graph input, through integer "
-      "casts, views or repeats, an integer arange, or topk");
+      "ggml: row indices must come from a graph input or a small constant, "
+      "through integer casts, views or repeats, an integer arange, or topk");
 }
 
 // Integers some ops compute on in F32 must be exact there: from a graph input,
-// checked on every run, or an arange whose bounds are known when building,
-// through integer casts, views or repeats. `defer_to_host` permits any other
-// integer and leaves it to the host, which refuses at compile one it can never
-// bound (it follows adds and subtracts too) and checks that it stays within
-// +-2^24: once per graph when constants and shapes bound it, else every run.
+// checked on every run, or a small constant or an arange whose values are known
+// when building, through integer casts, views or repeats. `defer_to_host`
+// permits any other integer and leaves it to the host, which refuses at compile
+// one it can never bound (it follows adds and subtracts too) and checks that it
+// stays within +-2^24: once per graph when constants and shapes bound it, else
+// every run.
 void GraphBuilder::require_exact_integers(
     ValueId id,
     const std::string& what,
@@ -1110,7 +1300,20 @@ void GraphBuilder::require_exact_integers(
     }
     const Node& node = method_.graph.node(producer);
     if (!node.is_call()) {
-      break;
+      const std::optional<std::vector<int64_t>> constant =
+          constant_ints_ ? constant_ints_(id) : std::nullopt;
+      if (!constant) {
+        break;
+      }
+      if (std::ranges::any_of(*constant, [](int64_t value) {
+            return value < -kExactF32Integer || value > kExactF32Integer;
+          })) {
+        throw std::out_of_range(
+            "ggml: " + what +
+            " is a constant outside +-2^24, which "
+            "F32 holds exactly");
+      }
+      return;
     }
     // lower_where checks both candidates, including on cached graph replays.
     if (op_key(node.target) == "aten.where.self") {
@@ -1146,8 +1349,8 @@ void GraphBuilder::require_exact_integers(
   }
   throw std::runtime_error(
       "ggml: " + what +
-      " must be an integer F32 holds exactly: a graph input "
-      "or an arange, through integer casts, views or repeats");
+      " must be an integer F32 holds exactly: a graph input, "
+      "a small constant or an arange, through integer casts, views or repeats");
 }
 
 ggml_tensor* GraphBuilder::as_f32(ggml_tensor* tensor) {

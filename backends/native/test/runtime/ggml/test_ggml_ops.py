@@ -1057,11 +1057,11 @@ class GgmlOpsTest(unittest.TestCase):
         self._check(Lambda(lambda x: x.permute(1, 0) + 1.0), (torch.randn(2, 3),))
 
     def test_rank5_with_a_leading_dim_above_one_is_refused(self):
-        with self.assertRaisesRegex(AssertionError, "extra leading dim to be 1"):
+        with self.assertRaisesRegex(AssertionError, "flattened logical high-rank"):
             self._check(Lambda(lambda x: x * 2.0), (torch.randn(2, 1, 2, 3, 4),))
 
-    def test_rank5_permute_moving_its_leading_one_inward_is_refused(self):
-        with self.assertRaisesRegex(AssertionError, "leading 1s in front"):
+    def test_rank5_permute_then_arithmetic_is_refused(self):
+        with self.assertRaisesRegex(AssertionError, "flattened logical high-rank"):
             self._check(
                 Lambda(lambda x: x.permute(1, 0, 2, 3, 4) * 2.0),
                 (torch.randn(1, 2, 3, 4, 5),),
@@ -1078,7 +1078,7 @@ class GgmlOpsTest(unittest.TestCase):
                 self._check(Lambda(fn), (torch.randn(1, 2, 3, 4, 5),))
 
     def test_rank5_cat_along_a_folded_leading_one_is_refused(self):
-        with self.assertRaisesRegex(AssertionError, "folded away above rank 4"):
+        with self.assertRaisesRegex(AssertionError, "flattened logical high-rank"):
             self._check(
                 Lambda(lambda x, y: torch.cat([x, y], 0)),
                 (torch.randn(1, 2, 3, 4, 5), torch.randn(1, 2, 3, 4, 5)),
@@ -1439,6 +1439,248 @@ class GgmlOpsTest(unittest.TestCase):
                 self.assertGreater(ops["SQRT"], 0)
                 self.assertEqual(ops["CPY"], 0)
 
+    def test_bicubic_aa_preserves_dynamic_height(self):
+        class WidthOnly(torch.nn.Module):
+            def forward(self, x):
+                return F.interpolate(
+                    x,
+                    size=(x.shape[2], 48),
+                    mode="bicubic",
+                    align_corners=False,
+                    antialias=True,
+                )
+
+        model = WidthOnly()
+        steps = [(torch.randn(1, 3, h, 96),) for h in (8, 32)]
+        ep = torch.export.export(
+            model, steps[0], dynamic_shapes=({2: Dim("height", min=2, max=1080)},)
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp) / "resize.ptn"
+            to_native(ep).save(str(package))
+            outputs = _run_ggml(package, steps, Path(tmp), 1, resize=True)
+        for xs, [(raw, shape)] in zip(steps, outputs, strict=True):
+            actual = torch.frombuffer(bytearray(raw), dtype=torch.float32).reshape(
+                shape
+            )
+            torch.testing.assert_close(actual, model(*xs))
+
+    def test_bicubic_aa_preserved_and_without_custom_ops(self):
+        model = Lambda(
+            lambda x: F.interpolate(
+                x, size=(7, 11), mode="bicubic", align_corners=False, antialias=True
+            )
+        )
+        inputs = (torch.rand(1, 3, 13, 17),)
+        ep = torch.export.export(model, inputs)
+        self.assertIn(
+            torch.ops.aten._upsample_bicubic2d_aa.vec,
+            {n.target for n in ep.graph_module.graph.nodes},
+        )
+        ops = collections.Counter()
+        self._check(model, inputs, graph_ops=ops, atol=2e-6, rtol=1e-5)
+        self.assertGreater(ops["GET_ROWS"], 0)
+        self.assertEqual([op for op in ops if "CUSTOM" in op], [])
+
+    def test_bicubic_aa_rejects_unacknowledged_modes(self):
+        with self.assertRaisesRegex(AssertionError, "align_corners=False"):
+            self._check(
+                Lambda(
+                    lambda x: F.interpolate(
+                        x,
+                        size=(7, 11),
+                        mode="bicubic",
+                        align_corners=True,
+                        antialias=True,
+                    )
+                ),
+                (torch.rand(1, 3, 13, 17),),
+            )
+        half_model = Lambda(
+            lambda x: F.interpolate(
+                x, size=(7, 11), mode="bicubic", align_corners=False, antialias=True
+            )
+        )
+        half_inputs = (torch.rand(1, 3, 13, 17).half(),)
+        half_ep = torch.export.export(half_model, half_inputs)
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp) / "half_resize.ptn"
+            to_native(half_ep).save(str(package))
+            with self.assertRaisesRegex(AssertionError, "F32 NCHW"):
+                _run_ggml(package, [half_inputs], Path(tmp), 1)
+        with self.assertRaisesRegex(AssertionError, "without explicit scales"):
+            self._check(
+                Lambda(
+                    lambda x: F.interpolate(
+                        x,
+                        scale_factor=0.5,
+                        mode="bicubic",
+                        align_corners=False,
+                        antialias=True,
+                    )
+                ),
+                (torch.rand(1, 3, 13, 17),),
+            )
+
+    def test_conv3d_patch_projection(self):
+        for batch, kernel, channels, out in (
+            (1, (2, 14, 14), 3, 32),
+            (5, (2, 14, 14), 3, 32),
+            (3, (1, 1, 1), 1, 1),
+            (4, (2, 3, 5), 2, 7),
+        ):
+            with self.subTest(batch=batch, kernel=kernel):
+                model = torch.nn.Conv3d(
+                    channels, out, kernel, stride=kernel, bias=False
+                )
+                ops = collections.Counter()
+                self._check(
+                    model,
+                    (torch.randn(batch, channels, *kernel),),
+                    graph_ops=ops,
+                    **_MATMUL_TOL,
+                )
+                self.assertGreater(ops["MUL_MAT"], 0)
+                self.assertEqual(ops["IM2COL"], 0)
+                self.assertEqual([op for op in ops if "CUSTOM" in op], [])
+
+    def test_conv3d_strided_patch(self):
+        weight = torch.randn(7, 3, 2, 3, 5)
+        self._check(
+            Lambda(
+                lambda x: F.conv3d(x.permute(0, 4, 1, 2, 3), weight, stride=(2, 3, 5))
+            ),
+            (torch.randn(4, 2, 3, 5, 3),),
+            **_MATMUL_TOL,
+        )
+
+    def test_conv3d_single_window_at_any_stride(self):
+        self._check(
+            torch.nn.Conv3d(3, 6, (2, 3, 5), stride=(1, 3, 7), bias=False),
+            (torch.randn(2, 3, 2, 3, 5),),
+            **_MATMUL_TOL,
+        )
+
+    def test_conv3d_half_checkpoint_cast(self):
+        class HalfCheckpoint(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("weight", torch.randn(7, 3, 2, 3, 5).half())
+
+            def forward(self, x):
+                return F.conv3d(x, self.weight.to(x.dtype), stride=(2, 3, 5))
+
+        model = HalfCheckpoint()
+        self.assertEqual(model.weight.dtype, torch.float16)
+        self._check(model, (torch.randn(4, 3, 2, 3, 5),), **_MATMUL_TOL)
+
+    def test_conv3d_rejects_outside_patch_scope(self):
+        kernel = (2, 3, 5)
+        cases = {
+            "multiple_patches": ({"stride": kernel}, (2, 3, 4, 3, 5)),
+            "padding": ({"stride": kernel, "padding": 1}, (2, 3, 2, 3, 5)),
+            "dilation": ({"stride": kernel, "dilation": 2}, (2, 3, 3, 5, 9)),
+            "groups": ({"stride": kernel, "groups": 3}, (2, 3, 2, 3, 5)),
+            "bias": ({"stride": kernel, "bias": True}, (2, 3, 2, 3, 5)),
+        }
+        for name, (kwargs, shape) in cases.items():
+            args = {"bias": False} | kwargs
+            with self.subTest(case=name), self.assertRaisesRegex(
+                AssertionError, "Conv3d supports only kernel-sized"
+            ):
+                self._check(
+                    torch.nn.Conv3d(3, 6, kernel, **args), (torch.randn(shape),)
+                )
+        with self.assertRaisesRegex(AssertionError, "non-transposed"):
+            self._check(
+                torch.nn.ConvTranspose3d(3, 6, kernel, bias=False),
+                (torch.randn(2, 3, 2, 3, 5),),
+            )
+
+    def test_conv3d_refuses_half_activations_without_cast(self):
+        with self.assertRaisesRegex(AssertionError, "F32 tensors only"):
+            self._check(
+                torch.nn.Conv3d(3, 6, (2, 3, 5), stride=(2, 3, 5), bias=False).half(),
+                (torch.randn(2, 3, 2, 3, 5).half(),),
+            )
+
+    def test_conv3d_dynamic_patch_replay(self):
+        model = torch.nn.Conv3d(3, 16, (2, 3, 5), stride=(2, 3, 5), bias=False).eval()
+        steps = [(torch.randn(n, 3, 2, 3, 5),) for n in (5, 1, 9, 5)]
+        ep = torch.export.export(
+            model, steps[0], dynamic_shapes={"input": {0: Dim("patches", min=1, max=9)}}
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            outdir = Path(tmp)
+            package = outdir / "conv3d.ptn"
+            to_native(ep).save(str(package))
+            for cache in (2, 0):
+                with self.subTest(cache=cache):
+                    got = _run_ggml(
+                        package, steps, outdir, 1, resize=True, max_cached_graphs=cache
+                    )
+                    self.assertEqual(len(got), len(steps))
+                    for xs, [(raw, shape)] in zip(steps, got, strict=True):
+                        with torch.no_grad():
+                            expected = model(*xs)
+                        self.assertEqual(shape, tuple(expected.shape))
+                        torch.testing.assert_close(
+                            torch.frombuffer(
+                                bytearray(raw), dtype=torch.float32
+                            ).reshape(shape),
+                            expected,
+                            **_MATMUL_TOL,
+                        )
+
+    def test_high_rank_permute_and_expand(self):
+        for rank in range(5, 10):
+            with self.subTest(rank=rank):
+                self._check(
+                    Lambda(lambda x: x.permute(tuple(reversed(range(x.ndim))))),
+                    (torch.randn((2,) * rank),),
+                    atol=0,
+                    rtol=0,
+                )
+        self._check(
+            Lambda(lambda x: x.expand(2, 3, 2, 4, 2, 3, 2, 3, 2)),
+            (torch.randn(1, 3, 1, 4, 1, 3, 1, 3, 1),),
+            atol=0,
+            rtol=0,
+        )
+
+    def test_high_rank_unflatten_squeeze_cast(self):
+        self._check(
+            Lambda(
+                lambda x: x.reshape(2, 2, 2, 2, 2)
+                .unsqueeze(2)
+                .to(torch.float16)
+                .squeeze(2)
+                .reshape(4, 8)
+            ),
+            (torch.randn(4, 8),),
+            atol=0,
+            rtol=0,
+        )
+
+    def test_high_rank_unsupported_consumers_are_refused(self):
+        x = torch.randn(2, 2, 2, 2, 2)
+        consumers = {
+            "add": lambda x: x + x,
+            "sum": lambda x: x.sum(2),
+            "slice": lambda x: x[:, 1:],
+            "cat": lambda x: torch.cat((x, x), 0),
+            "linear": lambda x: F.linear(x, torch.ones(3, 2)),
+        }
+        for name, fn in consumers.items():
+            with self.subTest(op=name), self.assertRaisesRegex(
+                AssertionError, "flattened logical high-rank"
+            ):
+                self._check(Lambda(fn), (x,))
+
+    def test_high_rank_above_nine_is_refused(self):
+        with self.assertRaisesRegex(AssertionError, "logical rank at most 9"):
+            self._check(Lambda(lambda x: x.reshape((2,) * 10)), (torch.randn(32, 32),))
+
     def test_conv2d(self):
         self._check(
             torch.nn.Conv2d(3, 16, 3, stride=2, padding=1),
@@ -1679,6 +1921,61 @@ class GgmlOpsTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "empty dimension"):
             self._check(Lambda(lambda x: torch.softmax(x, -1)), (torch.randn(2, 0),))
 
+    def test_index_select(self):
+        x = torch.randn(3, 4, 5)
+        for dim in (0, 1, -1):
+            index = torch.tensor([2, 0, 2]) if dim != 1 else torch.tensor([3, 1])
+            with self.subTest(dim=dim, index="input"):
+                self._check(
+                    Lambda(lambda x, i, dim=dim: torch.index_select(x, dim, i)),
+                    (x, index),
+                )
+            with self.subTest(dim=dim, index="constant"):
+                self._check(
+                    Lambda(
+                        lambda x, dim=dim, index=index: torch.index_select(
+                            x, dim, index.clone()
+                        )
+                    ),
+                    (x,),
+                )
+
+    def test_index_select_rejects_out_of_range_indices(self):
+        model = Lambda(lambda x, i: torch.index_select(x, 1, i))
+        x = torch.randn(2, 4)
+        ep = torch.export.export(model, (x, torch.tensor([0, 3])))
+        with tempfile.TemporaryDirectory() as tmp:
+            outdir = Path(tmp)
+            package = outdir / "model.ptn"
+            to_native(ep).save(str(package))
+            # The second run replays the first run's graph.
+            steps = [(x, torch.tensor([0, 3])), (x, torch.tensor([0, 4]))]
+            with self.assertRaisesRegex(AssertionError, "row index is outside"):
+                _run_ggml(package, steps, outdir, 1)
+
+    def test_copy_of_an_integer_constant_checks_that_f32_holds_it(self):
+        class CopyConstant(torch.nn.Module):
+            def __init__(self, values):
+                super().__init__()
+                self.register_buffer("values", torch.tensor(values))
+
+            def forward(self, i):
+                t = i + 1
+                t.copy_(self.values)
+                return t
+
+        i = torch.tensor([5, 6])
+        self._check(CopyConstant([1, 2]), (i,))
+        with self.assertRaisesRegex(AssertionError, "constant outside"):
+            self._check(CopyConstant([1, (1 << 24) + 1]), (i,))
+
+    def test_index_select_of_empty_dims_is_refused(self):
+        with self.assertRaisesRegex(AssertionError, "empty"):
+            self._check(
+                Lambda(lambda x, i: torch.index_select(x, 1, i)),
+                (torch.randn(2, 4), torch.tensor([], dtype=torch.long)),
+            )
+
     def test_softmax_last_dim(self):
         self._check(
             Lambda(lambda x: torch.softmax(x, dim=-1)),
@@ -1805,6 +2102,29 @@ class GgmlOpsTest(unittest.TestCase):
                     **_MATMUL_TOL,
                 )
                 self.assertGreater(ops[f"MUL_MAT_ID {layout}"], 0)
+
+    def test_repeated_tokens_feed_mul_mat_id_once_with_constant_ids(self):
+        # As above, with the expert ids a constant of the graph, which reaches
+        # check_row_indices as constant row indices.
+        weight = torch.randn(4, 16, 64) / 8
+        ids = torch.tensor([3, 0, 1, 3, 2, 0])
+
+        def interleaved(x):
+            rows = x.repeat_interleave(2, dim=0).unsqueeze(-1)
+            return torch.bmm(weight[ids], rows).squeeze(-1)
+
+        def tiled(x):
+            rows = x.repeat(2, 1).unsqueeze(-1)
+            return torch.bmm(weight[ids], rows).squeeze(-1)
+
+        for name, fn, repeats in (("interleaved", interleaved, 0), ("tiled", tiled, 1)):
+            with self.subTest(name):
+                ops = collections.Counter()
+                self._check(
+                    Lambda(fn), (torch.randn(3, 64),), graph_ops=ops, **_MATMUL_TOL
+                )
+                self.assertGreater(ops["MUL_MAT_ID"], 0)
+                self.assertEqual(ops["REPEAT"] > 0, repeats > 0)
 
     def test_expert_matmul_over_no_ids_is_refused(self):
         # No experts per token flatten to no ids.
@@ -2273,6 +2593,39 @@ class GgmlOpsTest(unittest.TestCase):
             Lambda(lambda x: (x < 0.25).to(x.dtype)),
             (torch.tensor([[-1.0, 0.0, 0.25, 0.5]]),),
         )
+
+    def test_cos_and_sin(self):
+        x = torch.linspace(-20.0, 20.0, 64).reshape(2, 4, 8)
+        x[0, 0, :3] = torch.tensor([float("inf"), float("-inf"), float("nan")])
+        for fn, op in ((torch.cos, "COS"), (torch.sin, "SIN")):
+            with self.subTest(op=op):
+                ops = collections.Counter()
+                self._check(Lambda(fn), (x,), graph_ops=ops)
+                self.assertIn(op, ops)
+                self.assertEqual(ops[op], ops["graph builds"])
+                self.assertNotIn("ROUND", ops)
+                self._check(Lambda(fn), (x.half(),), atol=1e-3, rtol=1e-3)
+
+    def test_cos_and_sin_of_large_arguments(self):
+        positions = torch.arange(0.0, 2.0**24, 262147.0)
+        angles = positions[:, None] * 1e6 ** (-torch.arange(8.0) / 8)
+        large = torch.tensor([1e10, 1e30, torch.finfo(torch.float32).max])
+        x = torch.cat(
+            [angles.flatten(), torch.linspace(-(2.0**24), 2.0**24, 64), -large, large]
+        )
+        for fn in (torch.cos, torch.sin):
+            with self.subTest(op=fn.__name__):
+                if _BACKEND == "cuda":
+                    # ggml's fast-math trig can differ from eager at large angles.
+                    (got,) = self._run_exported(Lambda(fn), (x,), (x,))
+                    self.assertTrue(bool((got.abs() <= 1).all()), got)
+                else:
+                    self._check(Lambda(fn), (x,))
+
+    def test_sin_keeps_the_sign_of_zero(self):
+        # one / sin(x) is -inf at -0 and inf at +0 in eager.
+        x = torch.tensor([-0.0, 0.0, 1.0, -1.0])
+        self._check(Lambda(lambda x, one: one / torch.sin(x)), (x, torch.ones(4)))
 
     def test_scalar_tensor_float_values(self):
         for dtype in (torch.float32, torch.float16, torch.bfloat16):
@@ -2912,6 +3265,85 @@ class GgmlOpsTest(unittest.TestCase):
             return torch.cat([i + fill for fill in fills])
 
         self._check(Lambda(forward), (torch.arange(6).reshape(2, 3),))
+
+    def test_copy_into_a_bool_needs_a_bool_src(self):
+        def forward(x, y):
+            mask = x < 0
+            mask.copy_(y)
+            return mask.to(x.dtype)
+
+        with self.assertRaisesRegex(AssertionError, "needs a bool src"):
+            self._check(Lambda(forward), (torch.randn(2, 3), torch.randn(2, 3)))
+
+    def test_copy_rejects_src_that_would_expand_self(self):
+        dest = torch.zeros(2, 3)
+        src = torch.ones(2, 3)
+        rows = Dim("rows", min=1, max=4)
+        ep = torch.export.export(
+            Lambda(torch.ops.aten.copy.default),
+            (dest, src),
+            dynamic_shapes={"args": ({0: rows}, {0: rows})},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            outdir = Path(tmp)
+            package = outdir / "copy.ptn"
+            to_native(ep).save(str(package))
+            with self.assertRaisesRegex(
+                AssertionError, "ggml: copy's src does not broadcast to self"
+            ):
+                _run_ggml(package, [(dest[:1], src)], outdir, 1, resize=True)
+
+    def test_copy_of_integers_checks_that_f32_holds_them(self):
+        def copy(x, i):
+            t = x + 1
+            t.copy_(i)
+            return t
+
+        def copy_computed(x, i):
+            t = x + 1
+            t.copy_(i + 2)
+            return t
+
+        x = torch.tensor([[1, 2]])
+        # copy_computed's src leaves +-2^24 at i = 2^24 - 1, which F32 holds.
+        for fn, i in ((copy, (1 << 24) + 1), (copy_computed, (1 << 24) - 1)):
+            with self.subTest(fn=fn.__name__):
+                self._check(Lambda(fn), (x, torch.tensor([[5, 6]])))
+                with self.assertRaisesRegex(AssertionError, r"2\^24"):
+                    self._check(Lambda(fn), (x, torch.tensor([[i, 6]])))
+
+    def test_float_to_long_copy_checks_replayed_inputs(self):
+        model = Lambda(torch.ops.aten.copy.default)
+        dest = torch.zeros(3, dtype=torch.long)
+        src = torch.tensor([-(2**31), -3.75, 2**31 - 128])
+        self._check(model, (dest, src), atol=0, rtol=0)
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp) / "copy.ptn"
+            to_native(torch.export.export(model, (dest, src))).save(str(package))
+            for value in (2**31, -(2**31) - 256, float("inf"), float("nan")):
+                with self.subTest(value=value), self.assertRaisesRegex(
+                    AssertionError, "floating copy to Long exceeds the I32 range"
+                ):
+                    _run_ggml(
+                        package,
+                        [(dest, src), (dest, torch.full_like(src, value))],
+                        Path(tmp),
+                        1,
+                    )
+
+    def test_float_to_long_copy_checks_constant_source(self):
+        class CopyConstant(torch.nn.Module):
+            def __init__(self, value):
+                super().__init__()
+                self.register_buffer("src", torch.tensor([value], dtype=torch.float32))
+
+            def forward(self, dest):
+                return torch.ops.aten.copy.default(dest, self.src)
+
+        dest = torch.zeros(1, dtype=torch.long)
+        self._check(CopyConstant(-1.75), (dest,), atol=0, rtol=0)
+        with self.assertRaisesRegex(AssertionError, "exceeds the I32 range"):
+            self._check(CopyConstant(2**31), (dest,))
 
     def test_empty_tensors_are_refused(self):
         # Eager splits an empty dim into one empty piece.
