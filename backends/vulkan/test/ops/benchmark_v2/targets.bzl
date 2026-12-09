@@ -192,6 +192,7 @@ def define_common_targets(is_fbcode = False):
             "operators/convolution/q8ta/Q8taConv2dRoutes.cpp",
             "operators/gemm/matmul/MatmulRoutes.cpp",
             "operators/convolution/conv2d/DepthwiseRoutes.cpp",
+            "operators/convolution/conv2d/wmma/Conv2dWmmaRoutes.cpp",
             "operators/gemm/linear/qw/q4gsw/Q4gswRoutes.cpp",
             "operators/attention/sdpa/SdpaRoutes.cpp",
             "operators/gemm/linear/q8ta/Q8taLinearRoutes.cpp",

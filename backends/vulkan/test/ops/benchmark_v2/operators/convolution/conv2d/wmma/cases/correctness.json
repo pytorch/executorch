@@ -1,0 +1,363 @@
+[
+  {
+    "name": "conv2d wmma correctness",
+    "operator": "aten.convolution.default",
+    "target_ms": 100,
+    "warmup_runs": 5,
+    "benchmark_runs": 20,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "v_ROUTE",
+    "sweep_variables": {
+      "v_ROUTE": [
+        "auto",
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32a"}},
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32au"}},
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flau"}},
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32au"}},
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32a"}},
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32"}},
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32a"}},
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32"}},
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32a"}}
+      ]
+    },
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [1, 32, 16, 16], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [64, 32, 1, 1], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        null,
+        {"int_list": [1, 1]},
+        {"int_list": [0, 0]},
+        {"int_list": [1, 1]},
+        {"bool": false},
+        {"int_list": [0, 0]},
+        {"int": 1},
+        {"tensor": {"name": "output", "sizes": [1, 64, 16, 16], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"fill": 0}}}
+      ],
+      [
+        {"tensor": {"name": "input", "sizes": [1, 64, 9, 13], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [100, 64, 1, 1], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "bias", "sizes": [100], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"int_list": [1, 1]},
+        {"int_list": [0, 0]},
+        {"int_list": [1, 1]},
+        {"bool": false},
+        {"int_list": [0, 0]},
+        {"int": 1},
+        {"tensor": {"name": "output", "sizes": [1, 100, 9, 13], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"fill": 0}}}
+      ],
+      [
+        {"tensor": {"name": "input", "sizes": [1, 18, 7, 5], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [24, 18, 1, 1], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "bias", "sizes": [24], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"int_list": [1, 1]},
+        {"int_list": [0, 0]},
+        {"int_list": [1, 1]},
+        {"bool": false},
+        {"int_list": [0, 0]},
+        {"int": 1},
+        {"tensor": {"name": "output", "sizes": [1, 24, 7, 5], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"fill": 0}}}
+      ],
+      [
+        {"tensor": {"name": "input", "sizes": [1, 128, 8, 8], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [128, 128, 1, 1], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "bias", "sizes": [128], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"int_list": [1, 1]},
+        {"int_list": [0, 0]},
+        {"int_list": [1, 1]},
+        {"bool": false},
+        {"int_list": [0, 0]},
+        {"int": 1},
+        {"tensor": {"name": "output", "sizes": [1, 128, 8, 8], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"fill": 0}}}
+      ],
+      [
+        {"tensor": {"name": "input", "sizes": [1, 200, 5, 5], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [192, 200, 1, 1], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        null,
+        {"int_list": [1, 1]},
+        {"int_list": [0, 0]},
+        {"int_list": [1, 1]},
+        {"bool": false},
+        {"int_list": [0, 0]},
+        {"int": 1},
+        {"tensor": {"name": "output", "sizes": [1, 192, 5, 5], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"fill": 0}}}
+      ],
+      [
+        {"tensor": {"name": "input", "sizes": [1, 96, 20, 20], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [200, 96, 1, 1], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "bias", "sizes": [200], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"int_list": [1, 1]},
+        {"int_list": [0, 0]},
+        {"int_list": [1, 1]},
+        {"bool": false},
+        {"int_list": [0, 0]},
+        {"int": 1},
+        {"tensor": {"name": "output", "sizes": [1, 200, 20, 20], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"fill": 0}}}
+      ],
+      [
+        {"tensor": {"name": "input", "sizes": [1, 32, 14, 14], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [32, 32, 1, 1], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "bias", "sizes": [32], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"int_list": [2, 2]},
+        {"int_list": [0, 0]},
+        {"int_list": [1, 1]},
+        {"bool": false},
+        {"int_list": [0, 0]},
+        {"int": 1},
+        {"tensor": {"name": "output", "sizes": [1, 32, 7, 7], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"fill": 0}}}
+      ],
+      [
+        {"tensor": {"name": "input", "sizes": [1, 32, 12, 12], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [32, 32, 3, 3], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "bias", "sizes": [32], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"int_list": [1, 1]},
+        {"int_list": [1, 1]},
+        {"int_list": [1, 1]},
+        {"bool": false},
+        {"int_list": [0, 0]},
+        {"int": 1},
+        {"tensor": {"name": "output", "sizes": [1, 32, 12, 12], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"fill": 0}}}
+      ],
+      [
+        {"tensor": {"name": "input", "sizes": [1, 11, 8, 8], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [13, 11, 3, 3], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        null,
+        {"int_list": [1, 1]},
+        {"int_list": [1, 1]},
+        {"int_list": [1, 1]},
+        {"bool": false},
+        {"int_list": [0, 0]},
+        {"int": 1},
+        {"tensor": {"name": "output", "sizes": [1, 13, 8, 8], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"fill": 0}}}
+      ],
+      [
+        {"tensor": {"name": "input", "sizes": [1, 64, 6, 6], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [64, 64, 3, 3], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "bias", "sizes": [64], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"int_list": [1, 1]},
+        {"int_list": [1, 1]},
+        {"int_list": [1, 1]},
+        {"bool": false},
+        {"int_list": [0, 0]},
+        {"int": 1},
+        {"tensor": {"name": "output", "sizes": [1, 64, 6, 6], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"fill": 0}}}
+      ],
+      [
+        {"tensor": {"name": "input", "sizes": [1, 32, 17, 15], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [48, 32, 3, 3], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "bias", "sizes": [48], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"int_list": [2, 2]},
+        {"int_list": [1, 1]},
+        {"int_list": [1, 1]},
+        {"bool": false},
+        {"int_list": [0, 0]},
+        {"int": 1},
+        {"tensor": {"name": "output", "sizes": [1, 48, 9, 8], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"fill": 0}}}
+      ],
+      [
+        {"tensor": {"name": "input", "sizes": [1, 16, 12, 12], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [40, 16, 3, 3], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        null,
+        {"int_list": [1, 1]},
+        {"int_list": [0, 0]},
+        {"int_list": [2, 2]},
+        {"bool": false},
+        {"int_list": [0, 0]},
+        {"int": 1},
+        {"tensor": {"name": "output", "sizes": [1, 40, 8, 8], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"fill": 0}}}
+      ],
+      [
+        {"tensor": {"name": "input", "sizes": [1, 32, 13, 10], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [36, 32, 3, 3], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "bias", "sizes": [36], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"int_list": [2, 1]},
+        {"int_list": [0, 2]},
+        {"int_list": [1, 2]},
+        {"bool": false},
+        {"int_list": [0, 0]},
+        {"int": 1},
+        {"tensor": {"name": "output", "sizes": [1, 36, 6, 10], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"fill": 0}}}
+      ],
+      [
+        {"tensor": {"name": "input", "sizes": [1, 64, 6, 20], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [64, 64, 1, 3], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "bias", "sizes": [64], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"int_list": [1, 1]},
+        {"int_list": [0, 1]},
+        {"int_list": [1, 1]},
+        {"bool": false},
+        {"int_list": [0, 0]},
+        {"int": 1},
+        {"tensor": {"name": "output", "sizes": [1, 64, 6, 20], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"fill": 0}}}
+      ],
+      [
+        {"tensor": {"name": "input", "sizes": [1, 8, 10, 10], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [16, 8, 5, 5], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "bias", "sizes": [16], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"int_list": [1, 1]},
+        {"int_list": [2, 2]},
+        {"int_list": [1, 1]},
+        {"bool": false},
+        {"int_list": [0, 0]},
+        {"int": 1},
+        {"tensor": {"name": "output", "sizes": [1, 16, 10, 10], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "conv2d wmma correctness fp32 accumulator, fractional data",
+    "operator": "aten.convolution.default",
+    "target_ms": 100,
+    "warmup_runs": 5,
+    "benchmark_runs": 20,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "v_ROUTE",
+    "sweep_variables": {
+      "v_ROUTE": [
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32a"}},
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32au"}},
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32au"}},
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32a"}},
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32"}},
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32a"}}
+      ]
+    },
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [1, 32, 12, 12], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [32, 32, 3, 3], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "bias", "sizes": [32], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"int_list": [1, 1]},
+        {"int_list": [1, 1]},
+        {"int_list": [1, 1]},
+        {"bool": false},
+        {"int_list": [0, 0]},
+        {"int": 1},
+        {"tensor": {"name": "output", "sizes": [1, 32, 12, 12], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "conv2d wmma correctness clamp",
+    "operator": "et_vk.conv_with_clamp.default",
+    "target_ms": 100,
+    "warmup_runs": 5,
+    "benchmark_runs": 20,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "v_ROUTE",
+    "sweep_variables": {
+      "v_ROUTE": [
+        "auto",
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32a"}},
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32au"}},
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flau"}},
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32au"}},
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32a"}},
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32"}},
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32a"}},
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32"}},
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32a"}}
+      ]
+    },
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [1, 32, 8, 8], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [32, 32, 3, 3], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "bias", "sizes": [32], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"int_list": [1, 1]},
+        {"int_list": [1, 1]},
+        {"int_list": [1, 1]},
+        {"bool": false},
+        {"int_list": [0, 0]},
+        {"int": 1},
+        {"float": -2.0},
+        {"float": 3.0},
+        {"tensor": {"name": "output", "sizes": [1, 32, 8, 8], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "conv2d wmma correctness epilogue",
+    "operator": "et_vk.conv2d.with_epilogue",
+    "target_ms": 100,
+    "warmup_runs": 5,
+    "benchmark_runs": 20,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "v_ROUTE",
+    "sweep_variables": {
+      "v_ROUTE": [
+        "auto",
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32a"}},
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32au"}},
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flau"}},
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32au"}},
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32a"}},
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32"}},
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32a"}},
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32"}},
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32a"}}
+      ]
+    },
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [1, 32, 9, 13], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [64, 32, 1, 1], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"tensor": {"name": "bias", "sizes": [64], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+        {"int_list": [1, 1]},
+        {"int_list": [0, 0]},
+        {"int_list": [1, 1]},
+        {"bool": false},
+        {"int_list": [0, 0]},
+        {"int": 1},
+        {"tensor": {"name": "residual", "sizes": [1, 64, 9, 13], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"rand_uniform_int": [-2, 2]}}},
+        {"tensor": {"name": "residual_scale", "sizes": [1, 64, 1, 1], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-2, 2]}}},
+        {"string": "add"},
+        {"float": 1.0},
+        {"string": "relu"},
+        {"float": 0.0},
+        {"float": 0.0},
+        {"tensor": {"name": "output", "sizes": [1, 64, 9, 13], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "conv2d wmma dynamic_resize",
+    "check": "operator_dynamic_resize",
+    "parameters": {
+      "operator_case": {
+        "name": "conv2d wmma dynamic_resize operator",
+        "operator": "aten.convolution.default",
+        "target_ms": 100,
+        "warmup_runs": 1,
+        "benchmark_runs": 1,
+        "max_dispatches": 200,
+        "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+        "route": "auto",
+        "args_sweep": [
+          [
+            {"tensor": {"name": "input", "sizes": [1, 32, 12, 14], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+            {"tensor": {"name": "weight", "sizes": [40, 32, 3, 3], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+            {"tensor": {"name": "bias", "sizes": [40], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+            {"int_list": [1, 1]},
+            {"int_list": [1, 1]},
+            {"int_list": [1, 1]},
+            {"bool": false},
+            {"int_list": [0, 0]},
+            {"int": 1},
+            {"tensor": {"name": "output", "sizes": [1, 40, 12, 14], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"fill": 0}}}
+          ]
+        ]
+      },
+      "output_name": "output"
+    },
+    "validation_steps": [
+      {"tensor_sizes": {"input": [1, 32, 12, 14]}, "expected_output_sizes": [1, 40, 12, 14]},
+      {"tensor_sizes": {"input": [1, 32, 7, 5]}, "expected_output_sizes": [1, 40, 7, 5]},
+      {"tensor_sizes": {"input": [1, 32, 12, 14]}, "expected_output_sizes": [1, 40, 12, 14]}
+    ]
+  }
+]

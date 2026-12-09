@@ -13,6 +13,7 @@
 #include <executorch/backends/vulkan/runtime/graph/ops/impl/convolution/conv2d/Conv2dDirect.h>
 #include <executorch/backends/vulkan/runtime/graph/ops/impl/convolution/conv2d/im2col/Conv2dGemm.h>
 #include <executorch/backends/vulkan/runtime/graph/ops/impl/convolution/conv2d/winograd/Conv2dWinograd.h>
+#include <executorch/backends/vulkan/runtime/graph/ops/impl/convolution/conv2d/wmma/Conv2dWmma.h>
 
 #include <executorch/backends/vulkan/runtime/graph/ops/impl/utils/KernelUtils.h>
 
@@ -316,6 +317,12 @@ void conv2d_with_epilogue_impl(
 
   VK_CHECK_COND(graph.dim_of(in) == 4);
   const Conv2dEpilogue epilogue = conv2d_epilogue_from_args(graph, args);
+
+  // Devices of a cooperative-matrix family (Conv2dWmmaFamily.h) take the
+  // family's kernels where one of its rules applies.
+  if (try_add_conv2d_wmma_node(graph, args, epilogue)) {
+    return;
+  }
 
   const bool transposed_val = graph.get_bool(transposed);
   const int64_t groups_val = graph.get_int(groups);
