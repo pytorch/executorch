@@ -184,8 +184,9 @@ ggml_tensor* reshape(
   if (!ggml_is_contiguous(tensor)) {
     tensor = ggml_cont(ctx, tensor);
   }
-  const auto ne = reversed_extents(sizes);
-  switch (fold_leading_ones(sizes).size()) {
+  const auto physical = storage_shape(sizes);
+  const auto ne = reversed_extents(physical);
+  switch (physical.size()) {
     case 0:
     case 1:
       return ggml_reshape_1d(ctx, tensor, ne[0]);
@@ -501,7 +502,18 @@ ggml_tensor* GraphBuilder::snapshot(ggml_tensor* tensor) {
   return tensor;
 }
 
+void check_long_copy_range(const std::vector<float>& values) {
+  if (!std::ranges::all_of(values, [](float x) {
+        return x >= -0x1p31f && x < 0x1p31f;
+      })) {
+    throw std::out_of_range("ggml: floating copy to Long exceeds the I32 range");
+  }
+}
+
 std::vector<uint8_t> InputSlot::upload_bytes() const {
+  if (check_long_copy && !bytes.empty()) {
+    check_long_copy_range(to_float_vector(bytes, meta.dtype));
+  }
   if (meta.dtype == ScalarType::Long) {
     return narrow_to_int32(bytes);
   }
@@ -556,8 +568,9 @@ void GraphBuilder::set(ValueId id, RuntimeValue value) {
   }
   auto* ref = std::get_if<TensorRef>(&value);
   if (ref != nullptr) {
-    const auto ne = reversed_extents(ref->sizes);
-    if (!std::equal(ne.begin(), ne.end(), ref->tensor->ne)) {
+    const auto ne = reversed_extents(storage_shape(ref->sizes));
+    if ((needs_flat_storage(ref->sizes) && !ggml_is_contiguous(ref->tensor)) ||
+        !std::equal(ne.begin(), ne.end(), ref->tensor->ne)) {
       throw std::logic_error(
           "ggml: lowered tensor shape disagrees with value '" +
           method_.graph.value(id).name + "'");
@@ -840,8 +853,58 @@ void GraphBuilder::set_single_output(const Node& node, TensorRef result) {
   set(ids.front(), std::move(result));
 }
 
+void GraphBuilder::check_high_rank_node(
+    const Node& node,
+    const std::string& key) const {
+  static const std::unordered_set<std::string> kFlatShapeOps = {
+      "aten._unsafe_view.default",   "aten.view.default",
+      "aten.view_copy.default",      "aten.reshape.default",
+      "aten.permute.default",        "aten.permute_copy.default",
+      "aten.transpose_copy.int",     "aten.unsqueeze.default",
+      "aten.unsqueeze_copy.default", "aten.squeeze.dims",
+      "aten.squeeze_copy.dims",      "aten.expand.default",
+      "aten.expand_copy.default",    "aten.clone.default",
+      "aten.contiguous.default",     "aten.alias.default",
+      "aten._to_copy.default",       "aten.sym_size.int",
+      "aten.convolution.default",    "aten.conv3d.default",
+  };
+  const auto check = [&](ValueId id) {
+    if (!valid(id)) {
+      return;
+    }
+    const Value& declared = method_.graph.value(id);
+    const auto* ref = std::get_if<TensorRef>(&value(id));
+    const bool flat = ref != nullptr ? needs_flat_storage(ref->sizes)
+                                     : declared.is_tensor() &&
+            needs_flat_storage(declared.tensor_meta().sizes);
+    if (flat && !kFlatShapeOps.contains(key)) {
+      throw std::runtime_error(
+          "ggml: op '" + node.target +
+          "' cannot consume or produce flattened logical high-rank storage; "
+          "only shape operations and patch Conv3d are supported");
+    }
+  };
+  for (const NamedArgument& input : node.inputs) {
+    if (input.arg.kind() == ArgKind::Tensor) {
+      check(input.arg.as_tensor().id);
+    } else if (input.arg.kind() == ArgKind::TensorList) {
+      for (const ValueId id : input.arg.as_tensor_list().ids) {
+        check(id);
+      }
+    } else if (input.arg.kind() == ArgKind::OptionalTensorList) {
+      for (const ValueId id : input.arg.as_optional_tensor_list().ids) {
+        check(id);
+      }
+    }
+  }
+  for (const ValueId id : output_ids(node)) {
+    check(id);
+  }
+}
+
 void GraphBuilder::lower(const Node& node) {
   const std::string key = op_key(node.target);
+  check_high_rank_node(node, key);
   if (key == "aten.linear.default") {
     lower_linear(node);
   } else if (key == "aten.embedding.default" || key == "aten.index.Tensor") {
@@ -909,7 +972,8 @@ void GraphBuilder::lower(const Node& node) {
     lower_elu(node);
   } else if (key == "aten.sqrt.default") {
     lower_sqrt(node);
-  } else if (key == "aten.convolution.default") {
+  } else if (
+      key == "aten.convolution.default" || key == "aten.conv3d.default") {
     lower_convolution(node);
   } else if (key == "aten._native_batch_norm_legit_no_training.default") {
     lower_batch_norm(node);
@@ -977,6 +1041,8 @@ void GraphBuilder::lower(const Node& node) {
     lower_full(node, {});
   } else if (key == "aten.full.default") {
     lower_full(node, int_list(require_arg(node, "size", 0).arg));
+  } else if (key == "aten.copy.default") {
+    lower_functional_copy(node);
   } else if (key == "aten.arange.start_step") {
     lower_arange(node);
   } else if (key == "torchao.choose_qparams_affine.default") {

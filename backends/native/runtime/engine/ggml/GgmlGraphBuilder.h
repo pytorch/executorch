@@ -74,6 +74,8 @@ struct InputSlot {
   TensorMeta meta;
   std::vector<int64_t> sizes;
   std::vector<uint8_t> bytes;
+  // A floating-point input copied to Long must fit the engine's I32 storage.
+  bool check_long_copy = false;
 
   std::vector<uint8_t> upload_bytes() const;
 };
@@ -155,6 +157,7 @@ struct GraphInstance {
   std::optional<OffGraphUploads> offgraph;
   // Integer inputs some op computes on in F32, rechecked on every replay.
   std::vector<ValueId> exact_integer_checks;
+  std::unordered_set<ValueId> float_to_long_sources;
   std::vector<HostIntegerCheck> host_integer_checks;
   // The nodes in the order built. A backend may reorder a split's nodes in
   // place, as ggml-cuda moves an MoE layer's shared expert next to its routed
@@ -205,6 +208,7 @@ inline constexpr int64_t kExactF32Integer = int64_t{1} << 24;
 bool is_integer(ScalarType dtype);
 bool keeps_integer_values(const std::string& key);
 void check_exact_integer_bytes(const InputSlot& input);
+void check_long_copy_range(const std::vector<float>& values);
 
 // Whether the attention lowerings accept these query, key and value sizes:
 // [B, H, T, D] for aten SDPA, [B, T, H, D] for custom_sdpa. ggml asserts on
@@ -316,6 +320,7 @@ class GraphBuilder {
       bool fallback) const;
   std::vector<int64_t> int_list(const Argument& arg) const;
   void set_single_output(const Node& node, TensorRef result);
+  void check_high_rank_node(const Node& node, const std::string& key) const;
   void lower(const Node& node);
   void lower_linear(const Node& node);
   void lower_row_gather(const Node& node);
@@ -383,6 +388,7 @@ class GraphBuilder {
       size_t positional) const;
   void require_only_first_output_used(const Node& node) const;
   static void require_f32(const Node& node, const ggml_tensor* tensor);
+  void lower_patch_conv3d(const Node& node);
   void lower_convolution(const Node& node);
   void lower_batch_norm(const Node& node);
   void lower_max_pool2d(const Node& node);
@@ -418,6 +424,8 @@ class GraphBuilder {
       const TensorRef& ref,
       const std::vector<int64_t>& sizes);
   void lower_full(const Node& node, const std::vector<int64_t>& sizes);
+  void lower_functional_copy(const Node& node);
+  ggml_tensor* in_output_type(ValueId id, ggml_tensor* result);
   ggml_tensor* last_dim_gather(ggml_tensor* table, ggml_tensor* indices);
   void lower_slice(const Node& node, bool copy);
   void lower_select(const Node& node, bool copy);
