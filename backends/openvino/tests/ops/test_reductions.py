@@ -140,7 +140,9 @@ class TestBoolMinMax(BaseOpenvinoOpTest):
         x = torch.randn(3, 7)
         x[0] = x[0].abs() + 0.1
         x[1] = -x[1].abs() - 0.1
-        self.execute_layer_test(BoolMinMax(), (x,), expected_partitions=2)
+        # x > 0 and its flip form one partition, since the getitems of m.min(1)
+        # and m.max(1) stay on the CPU with those ops.
+        self.execute_layer_test(BoolMinMax(), (x,))
 
     def test_bool_min_of_a_buffer(self):
         class BufferMin(torch.nn.Module):

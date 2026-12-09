@@ -176,3 +176,16 @@ class TestSkipOps(BaseOpenvinoOpTest):
             with self.subTest(name=name):
                 with self.assertRaisesRegex(ValueError, message):
                     self.cpu_ops(module, {"op_names_to_skip": {name}})
+
+    def test_getitems_follow_their_source(self):
+        class Max(torch.nn.Module):
+            def forward(self, x):
+                v, i = x.max(1)
+                return v + 1, i
+
+        # A skipped getitem would leave a tuple as a partition output.
+        with self.assertRaisesRegex(ValueError, "Skip aten_max_dim, not its getitem"):
+            self.cpu_ops(Max(), {"op_names_to_skip": {"getitem_1"}})
+        self.assertEqual(
+            self.cpu_ops(Max(), {"op_types_to_skip": {"aten.max.dim"}}), ["aten::max"]
+        )
