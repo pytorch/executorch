@@ -370,8 +370,8 @@ For a vision-enabled export, add
 `--pos-embed-path /path/to/exports/mg-offgraph/pos_embed.bin` to the server command,
 using the matching export directory. Send images as OpenAI `image_url` content
 parts containing inline base64 JPEG or PNG data URLs. The batching server accepts
-one image across each submitted conversation; remote image URLs and local image
-paths are not supported.
+up to eight ordered images across each submitted conversation; use the complete
+history on follow-up turns. Remote image URLs and local image paths are not supported.
 
 The endpoint is `http://127.0.0.1:8000/v1/chat/completions`; the smoke request in
 [Serve](#serve) and the [Pi configuration](#use-from-pi) below work with this

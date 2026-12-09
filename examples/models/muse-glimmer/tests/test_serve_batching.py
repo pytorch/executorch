@@ -366,6 +366,7 @@ def test_chat_factory_closes_worker(
             )
             assert chat._prompt_token_offset == 1
             assert chat._max_image_bytes == args.max_image_bytes
+            assert chat._max_images == 8
             assert not worker.closed
 
     if constructor_failure:
