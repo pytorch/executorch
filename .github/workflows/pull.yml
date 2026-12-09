@@ -2161,6 +2161,9 @@ jobs:
         ETVK_WMMA_EXPECTED_FAMILY=software \
           ./cmake-out/backends/vulkan/test/ops/benchmark_v2/etvk_ops_bench --validation_only \
           --config=backends/vulkan/test/ops/benchmark_v2/operators/gemm/linear/qw/wmma/cases/correctness.json
+        ETVK_WMMA_EXPECTED_FAMILY=software \
+          ./cmake-out/backends/vulkan/test/ops/benchmark_v2/etvk_ops_bench --validation_only \
+          --config=backends/vulkan/test/ops/benchmark_v2/operators/convolution/conv2d/wmma/cases/correctness.json
 
         # Host-only test of the cooperative-matrix family key and kernel rows
         cmake backends/vulkan/test/custom_ops -Bcmake-out/backends/vulkan/test/custom_ops

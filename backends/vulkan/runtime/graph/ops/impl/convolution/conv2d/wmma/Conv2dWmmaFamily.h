@@ -170,9 +170,16 @@ struct Conv2dWmmaRule {
 // The rules of a family, in order (empty for kNone).
 const std::vector<Conv2dWmmaRule>& conv2d_wmma_rules(Conv2dWmmaFamily family);
 
-// The variant of the first rule of the device's family that matches `shape`
-// and whose variant fits, or nullptr for the existing routing (no family, a
-// matching rule without a variant, or no rule).
+// The variant of the first rule of `rules` that matches `shape` and whose
+// variant fits, or nullptr for the existing routing (a matching rule without a
+// variant, or no rule).
+const Conv2dWmmaVariant* select_conv2d_wmma_variant(
+    const std::vector<Conv2dWmmaRule>& rules,
+    const CoopmatDeviceKey& device,
+    const Conv2dWmmaLimits& limits,
+    const Conv2dWmmaShape& shape);
+
+// The same over the rules of the device's family (nullptr without a family).
 const Conv2dWmmaVariant* select_conv2d_wmma_variant(
     const CoopmatDeviceKey& device,
     const Conv2dWmmaLimits& limits,

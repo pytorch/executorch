@@ -100,6 +100,11 @@ std::optional<Conv2dWmmaShape> conv2d_wmma_shape(
       weight_sizes.at(0) != out_sizes.at(1)) {
     return std::nullopt;
   }
+  // get_conv2d_method() of Conv2d.cpp classifies a groups-1 convolution with a
+  // [1, 1, kH, kW] weight as depthwise; it keeps the depthwise kernels.
+  if (weight_sizes.at(0) == 1 && weight_sizes.at(1) == 1) {
+    return std::nullopt;
+  }
   if (graph.val_is_not_none(bias) &&
       (!graph.val_is_tref(bias) || graph.dtype_of(bias) != vkapi::kHalf ||
        graph.sizes_of(bias) != std::vector<int64_t>{weight_sizes.at(0)})) {
@@ -193,6 +198,12 @@ void resize_conv2d_wmma_node(
 
   const std::vector<int64_t> in_sizes = graph->sizes_of(in);
   const size_t ndim = in_sizes.size();
+  // The kernel computes one batch of the weight's input channels; with other
+  // sizes it would leave part of the output unwritten.
+  VK_CHECK_COND(
+      ndim == 4 && in_sizes.at(0) == 1 &&
+          in_sizes.at(1) == graph->sizes_of(weight_data).at(1),
+      "conv2d_wmma requires batch 1 and the input channels of its weight");
   std::vector<int64_t> new_out_sizes(ndim);
   new_out_sizes.at(ndim - 4) = in_sizes.at(ndim - 4);
   new_out_sizes.at(ndim - 3) = graph->sizes_of(weight_data).at(0);
@@ -304,9 +315,8 @@ void add_conv2d_wmma_node(
       utils::safe_downcast<int32_t>(stride_list->at(1)),
       utils::safe_downcast<int32_t>(padding_list->at(0)),
       utils::safe_downcast<int32_t>(padding_list->at(1))};
-  // An fp16 accumulator computes the epilogue in f16.
   const Conv2dEpilogueParams epilogue_params =
-      create_conv2d_epilogue_params(epilogue, !variant.acc_fp32);
+      create_conv2d_epilogue_params(epilogue, /*f16_epilogue=*/true);
 
   vkapi::SpecVarList spec_vars;
   append_conv2d_epilogue_spec_vars(spec_vars, epilogue);

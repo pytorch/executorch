@@ -293,11 +293,11 @@ const std::vector<Conv2dWmmaRule>& conv2d_wmma_rules(
 }
 
 const Conv2dWmmaVariant* select_conv2d_wmma_variant(
+    const std::vector<Conv2dWmmaRule>& rules,
     const CoopmatDeviceKey& device,
     const Conv2dWmmaLimits& limits,
     const Conv2dWmmaShape& shape) {
-  for (const Conv2dWmmaRule& rule :
-       conv2d_wmma_rules(conv2d_wmma_family(device))) {
+  for (const Conv2dWmmaRule& rule : rules) {
     if (!rule_matches(rule, shape)) {
       continue;
     }
@@ -311,6 +311,14 @@ const Conv2dWmmaVariant* select_conv2d_wmma_variant(
     }
   }
   return nullptr;
+}
+
+const Conv2dWmmaVariant* select_conv2d_wmma_variant(
+    const CoopmatDeviceKey& device,
+    const Conv2dWmmaLimits& limits,
+    const Conv2dWmmaShape& shape) {
+  return select_conv2d_wmma_variant(
+      conv2d_wmma_rules(conv2d_wmma_family(device)), device, limits, shape);
 }
 
 } // namespace vkcompute

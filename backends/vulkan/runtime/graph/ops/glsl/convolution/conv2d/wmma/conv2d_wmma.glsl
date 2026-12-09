@@ -33,14 +33,18 @@
  * 0 in shared memory; each iteration does barrier -> fetch(next) -> MMA(cur)
  * -> store(next). After the last MMA the accumulators are stored to shared
  * memory in their own type, and the work group reads them back to add the
- * bias, apply the epilogue and store the texels inside the output.
+ * bias, apply the epilogue and store the texels inside the output. The
+ * epilogue computes in f16 on the f16 value of the convolution plus its bias,
+ * as in the other fp16 conv2d shaders, so a fused residual or activation sees
+ * what the output tensor of the unfused convolution holds.
  *
  * Rows past the last pixel read the last pixel, and weight texels past the
  * last output-channel texel read the last one, so the K loop has no bounds
  * test on M or N; the output stage does not store those rows and columns.
  *
  * Feature defines (yaml parameters, all default off):
- *   ACC_FP32     fp32 accumulator; the bias add and the epilogue are fp32 too
+ *   ACC_FP32     fp32 accumulator; the bias is added in fp32 too, and the sum
+ *                is rounded to f16 once
  *   ASYNC_A      no branch or select on a loaded input texel: the zeroing of a
  *                gathered texel is a mask computed from coordinates and
  *                applied when the texel is stored to shared memory, so the
@@ -69,14 +73,14 @@
 // mediump): the kernels are validated at highp.
 #define PRECISION highp
 
-// ACC_T is also the type of the bias add and the epilogue (VEC4_T).
+// ACC_T is the type of the matrix accumulators and of the bias add; VEC4_T is
+// the texel type of conv2d_epilogue.glslh.
+#define VEC4_T f16vec4
 $if ACC_FP32:
   #define ACC_FP32
   #define ACC_T float
-  #define VEC4_T vec4
 $else:
   #define ACC_T float16_t
-  #define VEC4_T f16vec4
 
 $if ASYNC_A:
   #define ASYNC_A
@@ -104,8 +108,7 @@ ${layout_declare_tensor(B, "r", "t_scale", DTYPE, "texture2d")}
 ${layout_declare_ubo(B, "ivec4", "in_sizes")}
 ${layout_declare_ubo(B, "ivec4", "out_sizes")}
 
-// The epilogue params are rounded to f16 by the host for an fp16 accumulator
-// (conv2d_epilogue.glslh) and unrounded for ACC_FP32.
+// The epilogue params are rounded to f16 by the host (conv2d_epilogue.glslh).
 layout(push_constant) uniform restrict Block {
   int stride_h;
   int stride_w;
@@ -467,14 +470,19 @@ void drain(
     if (m < M && n4 < N4) {
       const uint h = cr * WG_TILE_N + lc4 * 4u;
 #ifdef ACC_FP32
-      VEC4_T v = uintBitsToFloat(sh[h / ACC_PER_VEC4]);
+      // round_to_f16 (defined with t_out) rounds to the nearest f16, ties to
+      // even, whatever the device does in an f32 to f16 conversion, which is
+      // then exact.
+      const VEC4_T v = VEC4_T(round_to_f16(
+          uintBitsToFloat(sh[h / ACC_PER_VEC4]) +
+          texelFetch(t_bias, ivec2(n4, 0), 0)));
 #else
       const uvec4 q = sh[h / ACC_PER_VEC4];
       const bool hi = (h % ACC_PER_VEC4) != 0u;
       VEC4_T v = VEC4_T(
           unpackFloat2x16(hi ? q.z : q.x), unpackFloat2x16(hi ? q.w : q.y));
-#endif
       v += VEC4_T(texelFetch(t_bias, ivec2(n4, 0), 0));
+#endif
       const vec4 scale =
           has_scale ? texelFetch(t_scale, ivec2(n4, 0), 0) : vec4(1);
       const ivec3 pos = ivec3(m % W_out, m / W_out, n4);

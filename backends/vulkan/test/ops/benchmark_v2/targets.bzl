@@ -310,6 +310,7 @@ def define_common_targets(is_fbcode = False):
     runtime.cxx_library(
         name = "case_checks",
         srcs = [
+            "operators/convolution/conv2d/wmma/Conv2dWmmaChecks.cpp",
             "operators/convolution/q8ta/Q8taValidationChecks.cpp",
             "operators/gemm/linear/qw/wmma/WmmaFamilyChecks.cpp",
         ],
