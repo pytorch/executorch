@@ -12,6 +12,10 @@ import executorch.export.export
 import numpy as np
 import torch
 from executorch import exir
+from executorch.backends.nxp.backend.compile_spec_defaults import (
+    DEFAULT_COMPILE_SPEC,
+    DEFAULT_TARGET,
+)
 from executorch.backends.nxp.backend.custom_delegation_options import (
     CustomDelegationOptions,
 )
@@ -66,7 +70,7 @@ logger = logging.getLogger(__name__)
 
 _USE_RECIPE_EXPORT = os.environ.get("NXP_USE_RECIPE_EXPORT", "0") == "1"
 
-neutron_target_spec = NeutronTargetSpec(target="imxrt700")
+neutron_target_spec = NeutronTargetSpec(target=DEFAULT_TARGET)
 
 
 def get_random_calibration_inputs(
@@ -179,19 +183,19 @@ def to_quantized_edge_program(
     input_spec: Iterable[ModelInputSpec] | tuple[int, ...] | list[tuple[int, ...]],
     operators_not_to_delegate: list[str] = None,
     get_calibration_inputs_fn: GetCalibrationInputsFn = get_random_calibration_inputs,
-    target: str = "imxrt700",
+    target: str = DEFAULT_TARGET,
     intermediates_dir: str | None = None,
     use_qat: bool = False,
     train_fn: Callable[[torch.fx.GraphModule], None] | None = None,
     remove_quant_io_ops: bool = False,
     custom_delegation_options: CustomDelegationOptions = CustomDelegationOptions(),  # noqa B008
     get_quantizer_fn: Callable[[], Quantizer] | None = None,
-    use_neutron_for_format_conversion: bool = True,
+    use_neutron_for_format_conversion: bool = DEFAULT_COMPILE_SPEC.use_neutron_for_format_conversion,
     use_quant_state_dict: bool = True,
-    fetch_constants_to_sram: bool = False,
-    dump_kernel_selection_code: bool = False,
-    use_profiling: bool = False,
-    use_sequencer: bool = False,
+    fetch_constants_to_sram: bool = DEFAULT_COMPILE_SPEC.fetch_constants_to_sram,
+    dump_kernel_selection_code: bool = DEFAULT_COMPILE_SPEC.dump_kernel_selection_code,
+    use_profiling: bool = DEFAULT_COMPILE_SPEC.use_profiling,
+    use_sequencer: bool = DEFAULT_COMPILE_SPEC.use_sequencer,
     delegate_to_npu=True,
     use_recipe_export: bool = _USE_RECIPE_EXPORT,
 ) -> EdgeProgramManager:
@@ -309,15 +313,15 @@ def to_quantized_edge_program(
 def to_quantized_executorch_program(
     model: torch.nn.Module,
     input_spec: Iterable[ModelInputSpec] | tuple[int, ...] | list[tuple[int, ...]],
-    target: str = "imxrt700",
+    target: str = DEFAULT_TARGET,
     intermediates_dir: str | None = None,
     use_qat: bool = False,
     train_fn: Callable[[torch.fx.GraphModule], None] | None = None,
-    use_neutron_for_format_conversion: bool = True,
+    use_neutron_for_format_conversion: bool = DEFAULT_COMPILE_SPEC.use_neutron_for_format_conversion,
     dataset_dir: str | None = None,
     delegate_to_npu=True,
-    use_profiling: bool = False,
-    use_sequencer: bool = False,
+    use_profiling: bool = DEFAULT_COMPILE_SPEC.use_profiling,
+    use_sequencer: bool = DEFAULT_COMPILE_SPEC.use_sequencer,
     operators_not_to_delegate: list[str] | None = None,
     remove_quant_io_ops: bool = False,
     use_recipe_export: bool = _USE_RECIPE_EXPORT,
