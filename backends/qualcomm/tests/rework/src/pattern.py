@@ -7,8 +7,12 @@
 from __future__ import annotations
 
 import inspect
+import io
 import math
 import operator
+from contextlib import ExitStack
+from functools import partial
+from itertools import product
 from typing import TYPE_CHECKING
 
 import pytest
@@ -34,12 +38,22 @@ from executorch.backends.qualcomm.utils.check_qnn_version import (
 )
 from executorch.backends.qualcomm.utils.constants import (
     QCOM_AXIS_ORDER,
+    QCOM_FALLBACK_NODE,
     QCOM_PASS_ACTIVATE_KEY,
     QCOM_QUANT_ATTRS,
     QCOM_REQUANTIZE,
+    QCOM_SCALE,
+    QCOM_ZERO_POINT,
 )
+from executorch.exir import EdgeCompileConfig, to_edge
 from executorch.exir.delegate import executorch_call_delegate
 from executorch.exir.dialects._ops import ops as exir_ops
+from torch._functorch._aot_autograd.descriptors import (
+    ParamAOTInput,
+    PlainAOTInput,
+    TangentAOTInput,
+)
+from torch._functorch.aot_autograd import aot_export_joint_with_descriptors
 from torch.fx.passes.utils.source_matcher_utils import get_source_partitions
 
 # Mechanism to not import but provide type hint below in this file.
@@ -282,6 +296,16 @@ class AnnotateUnbind:
         def forward(self, x):
             return torch.unbind(x, dim=0)
 
+    class _Constant(torch.nn.Module):
+        # quantized flows dequantize the constant straight from its folded data
+        def __init__(self):
+            super().__init__()
+            self.table = torch.tensor([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]])
+
+        def forward(self, x):
+            a, b = torch.unbind(self.table, dim=0)
+            return x * a + b
+
     @staticmethod
     @unpack_pass_fixtures
     def test(
@@ -291,25 +315,35 @@ class AnnotateUnbind:
         assertions: Assertions,
         pass_pipeline: PassPipeline,
     ):
-        module = AnnotateUnbind._Basic()
-        inputs = (torch.randn(4, 4),)
         target_pass = _passes.AnnotateUnbind
         _ = assertions
-        gm = pass_pipeline.lower_edge_ep(
-            module=module,
-            sample_input=inputs,
-            backend_type=backend_type,
-            compile_spec=compile_spec,
-            target_pass=target_pass,
-            quantizer=quantizer,
-        ).graph_module
-        partitions = get_source_partitions(gm.graph, target_pass._SOURCE_OPS)
-        nodes = list(partitions.values())[0][0].nodes
-        # TODO: update this once lpai starts to support unpack
-        if backend_type != QnnExecuTorchBackendType.kLpaiBackend:
-            assert all(
-                QCOM_QUANT_ATTRS in n.meta for n in nodes
-            ), "unbind partition nodes should have QCOM_QUANT_ATTRS"
+        for module in (AnnotateUnbind._Basic(), AnnotateUnbind._Constant()):
+            gm = pass_pipeline.lower_edge_ep(
+                module=module,
+                sample_input=(torch.randn(4, 4),),
+                backend_type=backend_type,
+                compile_spec=compile_spec,
+                target_pass=target_pass,
+                quantizer=quantizer,
+            ).graph_module
+            # TODO: update this once lpai starts to support unpack
+            if backend_type != QnnExecuTorchBackendType.kLpaiBackend:
+                partitions = get_source_partitions(gm.graph, target_pass._SOURCE_OPS)
+                partition = list(partitions.values())[0][0]
+                assert all(
+                    QCOM_QUANT_ATTRS in n.meta for n in partition.nodes
+                ), "unbind partition nodes should have QCOM_QUANT_ATTRS"
+                if isinstance(module, AnnotateUnbind._Constant):
+                    # without folding this case would be the same as _Basic
+                    dq = partition.input_nodes[0]
+                    assert (
+                        dq.target in dq_ops and dq.args[0].target not in q_ops
+                    ), "the constant should feed its dq directly"
+                    quant_attrs = partition.nodes[0].meta[QCOM_QUANT_ATTRS]
+                    assert [
+                        quant_attrs[QCOM_SCALE],
+                        quant_attrs[QCOM_ZERO_POINT],
+                    ] == list(dq.args[1:3]), "unbind qparams should match its dq"
 
 
 class BuildQuantIo:
@@ -487,6 +521,401 @@ class CanonicalizeConv:
                 ).graph_module
                 assertions.assert_target_count(gm, conv, 1)
                 CanonicalizeConv._assert_no_dilation(gm)
+
+
+class ConstantFolding:
+    # --- Group 1: foldable const chains ---
+    class _ConstChain(torch.nn.Module):
+        """relu(a*b) -> permute -> reshape: whole chain collapses to one const."""
+
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("a", torch.randn(1, 3, 4, 4))
+            self.register_buffer("b", torch.randn(1, 3, 4, 4))
+
+        def forward(self, x):
+            t = torch.relu(self.a * self.b).permute(0, 1, 3, 2).reshape(1, 3, 4, 4)
+            return x + t
+
+    class _ComplicatedChain(torch.nn.Module):
+        """Ensure the pass handles the case where mutli user and a user can be folded while another cannot."""
+
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("a", torch.randn(1, 3, 4, 4))
+            self.register_buffer("b", torch.randn(1, 3, 4, 4))
+            self.register_buffer("c", torch.randn(1, 3, 4, 4))
+
+        def forward(self, x):
+            const1 = self.a + self.b
+            const2 = const1 + self.c
+            non_const1 = x + const1
+            return const2 + non_const1
+
+    class _MultiUserConst(torch.nn.Module):
+        """One folded const feeding two distinct real ops: fold once, share it."""
+
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("a", torch.randn(1, 3, 4, 4))
+            self.register_buffer("b", torch.randn(1, 3, 4, 4))
+
+        def forward(self, x, y):
+            t = self.a * self.b
+            return x + t, y - t
+
+    class _Bicubic(torch.nn.Module):
+        """Motivating case: bicubic upsample of a position-embedding buffer."""
+
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("pos_emb", torch.randn(1, 3, 4, 4))
+
+        def forward(self, x):
+            up = torch.nn.functional.interpolate(
+                self.pos_emb, scale_factor=2.0, mode="bicubic"
+            )
+            return x + up
+
+    class _ConstReduction(torch.nn.Module):
+        """Reduction over a const view: shape args are ints, result is a tensor."""
+
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("a", torch.randn(2, 6))
+
+        def forward(self, x):
+            return x + self.a.reshape(2, 3, 2).sum(-1)
+
+    class _ConstDtypeChange(torch.nn.Module):
+        """Const compare + cast: the folded value changes dtype (bool) mid-chain,
+        so the materialized constant must carry the final dtype, not the leaves'."""
+
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("a", torch.randn(4, 4))
+            self.register_buffer("b", torch.randn(4, 4))
+
+        def forward(self, x):
+            return x + (self.a > self.b).to(torch.float32)
+
+    class _ConstGraphOutput(torch.nn.Module):
+        """A const chain that *is* a graph output folds up to its last op, which stays."""
+
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("a", torch.randn(4, 4))
+            self.register_buffer("b", torch.randn(4, 4))
+
+        def forward(self, x):
+            return torch.relu(self.a * self.b), x + x
+
+    # --- Group 2: chains that must NOT fold ---
+    class _MutableBuffer(torch.nn.Module):
+        """Ensure Mutable Buffer is not folded"""
+
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("cache", torch.zeros(1, 3, 4, 4))
+            self.register_buffer("w", torch.randn(1, 3, 4, 4))
+
+        def forward(self, x, idx):
+            scaled = self.cache * self.w
+            self.cache.index_put_((idx,), x)
+            return x + scaled
+
+    class _UserInputChain(torch.nn.Module):
+        """Const mixed with a user input: the op depends on x, so it cannot fold."""
+
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("a", torch.randn(1, 3, 4, 4))
+
+        def forward(self, x):
+            return (self.a * x) + self.a
+
+    class _Conv2D(torch.nn.Module):
+        # Ensure weight and bias dq is not folded
+
+        def __init__(self):
+            super().__init__()
+            self.conv = torch.nn.Conv2d(3, 4, 3, padding=1, bias=True)
+
+        def forward(self, x):
+            return self.conv(x)
+
+    class _ImpureOp(torch.nn.Module):
+
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("a", torch.randn(1, 3, 4, 4))
+            self.register_buffer("b", torch.randn(1, 3, 4, 4))
+
+        def forward(self, x):
+            return x + (self.a * self.b) + torch.rand(1, 3, 4, 4)
+
+    class _NonTensorBoundary(torch.nn.Module):
+
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("a", torch.randn(1, 3, 4, 4))
+
+        def forward(self, x):
+            return torch.clamp(x, min=self.a.min().item())
+
+    @staticmethod
+    def _lower(pass_pipeline, module, inputs, backend_type, compile_spec, quantizer):
+        return pass_pipeline.lower_edge_ep(
+            module=module,
+            sample_input=inputs,
+            target_pass=_passes.ConstantFolding,
+            backend_type=backend_type,
+            compile_spec=compile_spec,
+            quantizer=quantizer,
+        )
+
+    # TODO: Make this a general helper test and verify in all passes.
+    @staticmethod
+    def _assert_numeric_match(edge_ep, module, inputs, is_fp):
+        """
+        Bigger tolerance for quantized since weights got quantized.
+        """
+        got = edge_ep.module()(*inputs)
+        got = got if isinstance(got, (tuple, list)) else (got,)
+        ref = module(*inputs)
+        ref = ref if isinstance(ref, (tuple, list)) else (ref,)
+        tolerance = 1e-5 if is_fp else 3e-1
+        for i, (g, r) in enumerate(zip(got, ref)):
+            assert torch.allclose(g, r, atol=tolerance, rtol=tolerance), (
+                f"ConstantFolding changed output {i}: "
+                f"max abs diff = {(g - r).abs().max().item()}"
+            )
+
+    @staticmethod
+    @unpack_pass_fixtures
+    def test(
+        subtests,
+        quantizer,
+        compile_spec,
+        backend_type: QnnExecuTorchBackendType,
+        assertions: Assertions,
+        pass_pipeline: PassPipeline,
+    ):
+        lower = partial(
+            ConstantFolding._lower,
+            pass_pipeline,
+            backend_type=backend_type,
+            compile_spec=compile_spec,
+            quantizer=quantizer,
+        )
+        is_fp = quantizer is None
+
+        # --- Group 1: const chains that fold on an unquantized graph ---
+        with subtests.test(msg="const_chain_collapses"):
+            inputs = (torch.randn(1, 3, 4, 4),)
+            module = ConstantFolding._ConstChain()
+            edge_ep = lower(module, inputs)
+            gm = edge_ep.graph_module
+            for target in (
+                exir_ops.edge.aten.mul.Tensor,
+                exir_ops.edge.aten.relu.default,
+                exir_ops.edge.aten.permute_copy.default,
+                exir_ops.edge.aten.view_copy.default,
+            ):
+                assertions.assert_no_target(gm, target)
+            assertions.assert_target_count(gm, exir_ops.edge.aten.add.Tensor, 1)
+            ConstantFolding._assert_numeric_match(edge_ep, module, inputs, is_fp)
+
+        with subtests.test(msg="complicated_chain"):
+            inputs = (torch.randn(1, 3, 4, 4),)
+            module = ConstantFolding._ComplicatedChain()
+            edge_ep = lower(module, inputs)
+            gm = edge_ep.graph_module
+            assertions.assert_target_count(gm, exir_ops.edge.aten.add.Tensor, 2)
+            ConstantFolding._assert_numeric_match(edge_ep, module, inputs, is_fp)
+
+        with subtests.test(msg="upsample_bicubic2d"):
+            inputs = (torch.randn(1, 3, 8, 8),)
+            module = ConstantFolding._Bicubic()
+            edge_ep = lower(module, inputs)
+            gm = edge_ep.graph_module
+            assertions.assert_no_target(gm, exir_ops.edge.aten.upsample_bicubic2d.vec)
+            assertions.assert_target_count(gm, exir_ops.edge.aten.add.Tensor, 1)
+            ConstantFolding._assert_numeric_match(edge_ep, module, inputs, is_fp)
+
+        with subtests.test(msg="const_shared_by_two_users"):
+            inputs = (torch.randn(1, 3, 4, 4), torch.randn(1, 3, 4, 4))
+            module = ConstantFolding._MultiUserConst()
+            edge_ep = lower(module, inputs)
+            gm = edge_ep.graph_module
+            # One fold serves both users; neither real op is duplicated.
+            assertions.assert_no_target(gm, exir_ops.edge.aten.mul.Tensor)
+            assertions.assert_target_count(gm, exir_ops.edge.aten.add.Tensor, 1)
+            assertions.assert_target_count(gm, exir_ops.edge.aten.sub.Tensor, 1)
+            ConstantFolding._assert_numeric_match(edge_ep, module, inputs, is_fp)
+
+        with subtests.test(msg="const_reduction"):
+            inputs = (torch.randn(2, 3),)
+            module = ConstantFolding._ConstReduction()
+            edge_ep = lower(module, inputs)
+            gm = edge_ep.graph_module
+            assertions.assert_no_target(gm, exir_ops.edge.aten.sum.dim_IntList)
+            assertions.assert_target_count(gm, exir_ops.edge.aten.add.Tensor, 1)
+            ConstantFolding._assert_numeric_match(edge_ep, module, inputs, is_fp)
+
+        with subtests.test(msg="const_dtype_change"):
+            inputs = (torch.randn(4, 4),)
+            module = ConstantFolding._ConstDtypeChange()
+            edge_ep = lower(module, inputs)
+            gm = edge_ep.graph_module
+            assertions.assert_no_target(gm, exir_ops.edge.aten.gt.Tensor)
+            assertions.assert_target_count(gm, exir_ops.edge.aten.add.Tensor, 1)
+            ConstantFolding._assert_numeric_match(edge_ep, module, inputs, is_fp)
+
+        with subtests.test(msg="folded_const_as_graph_output"):
+            inputs = (torch.randn(4, 4),)
+            module = ConstantFolding._ConstGraphOutput()
+            edge_ep = lower(module, inputs)
+            gm = edge_ep.graph_module
+            assertions.assert_no_target(gm, exir_ops.edge.aten.mul.Tensor)
+            out_args = gm.graph.output_node().args[0]
+            assert len(out_args) == 2, f"expected 2 graph outputs, got {len(out_args)}"
+            const_out = out_args[0]
+            assert const_out.target == exir_ops.edge.aten.relu.default, (
+                f"a graph output should stay computed, "
+                f"got {const_out.op} ({const_out.target})"
+            )
+            assert const_out.args[0].op in ("placeholder", "get_attr"), (
+                f"the relu should read the folded mul, "
+                f"got {const_out.args[0].op} ({const_out.args[0].target})"
+            )
+            ConstantFolding._assert_numeric_match(edge_ep, module, inputs, is_fp)
+
+        # --- Group 2: chains that must never fold, quantized or not ---
+        with subtests.test(msg="mutable_buffer_not_folded"):
+            inputs = (torch.randn(1, 3, 4, 4), torch.tensor([0]))
+            module = ConstantFolding._MutableBuffer()
+            edge_ep = lower(module, inputs)
+            gm = edge_ep.graph_module
+            assertions.assert_target_count(gm, exir_ops.edge.aten.mul.Tensor, 1)
+            cache_nodes = [
+                n for n in gm.graph.nodes if n.op == "placeholder" and "cache" in n.name
+            ]
+            assert (
+                len(cache_nodes) == 1
+            ), "mutable buffer placeholder disappeared entirely"
+            mul_nodes = [
+                n
+                for n in gm.graph.nodes
+                if n.op == "call_function" and n.target == exir_ops.edge.aten.mul.Tensor
+            ]
+            assert len(mul_nodes) == 1, "mul node disappeared entirely"
+            cache_node = cache_nodes[0]
+            mul_node = mul_nodes[0]
+            assert (
+                len(cache_node.users) == 2
+            ), "mutable buffer has no users left: should have multiply and index_put"
+            assert cache_node in mul_node.args, (
+                f"mul no longer reads the mutable buffer directly; "
+                f"args={[getattr(a, 'name', a) for a in mul_node.args]}"
+            )
+
+        with subtests.test(msg="user_input_blocks_fold"):
+            inputs = (torch.randn(1, 3, 4, 4),)
+            module = ConstantFolding._UserInputChain()
+            edge_ep = lower(module, inputs)
+            gm = edge_ep.graph_module
+            # `a * x` depends on x, so neither it nor the following add is folded.
+            assertions.assert_target_count(gm, exir_ops.edge.aten.mul.Tensor, 1)
+            assertions.assert_target_count(gm, exir_ops.edge.aten.add.Tensor, 1)
+            ConstantFolding._assert_numeric_match(edge_ep, module, inputs, is_fp)
+
+        with subtests.test(msg="impure_op_not_folded"):
+            inputs = (torch.randn(1, 3, 4, 4),)
+            module = ConstantFolding._ImpureOp()
+            edge_ep = lower(module, inputs)
+            gm = edge_ep.graph_module
+            assertions.assert_target_count(gm, exir_ops.edge.aten.rand.default, 1)
+            assertions.assert_no_target(gm, exir_ops.edge.aten.mul.Tensor)
+
+        with subtests.test(msg="non_tensor_boundary_not_materialized"):
+            inputs = (torch.randn(1, 3, 4, 4),)
+            module = ConstantFolding._NonTensorBoundary()
+            edge_ep = lower(module, inputs)
+            gm = edge_ep.graph_module
+            assert not [
+                n
+                for n in gm.graph.nodes
+                if _passes.ConstantFolding._TENSOR_CONSTANT_PREFIX in n.name
+            ], "the scalar boundary was materialized as a buffer"
+            ConstantFolding._assert_numeric_match(edge_ep, module, inputs, is_fp)
+
+        # --- Group 3: quantized-only invariant ---
+        if quantizer is not None:
+            with subtests.test(msg="preserve_conv_dq"):
+                inputs = (torch.randn(1, 3, 8, 8),)
+                module = ConstantFolding._Conv2D()
+                edge_ep = lower(module, inputs)
+                gm = edge_ep.graph_module
+                assertions.assert_target_count(gm, dq_ops, 2)
+                assertions.assert_target_count(
+                    gm, exir_ops.edge.aten.convolution.default, 1
+                )
+                ConstantFolding._assert_numeric_match(edge_ep, module, inputs, is_fp)
+
+            with subtests.test(msg="quantized_fold_boundary_keeps_quant_attrs"):
+                inputs = (torch.randn(1, 3, 8, 8),)
+                module = ConstantFolding._Bicubic()
+                edge_ep = lower(module, inputs)
+                gm = edge_ep.graph_module
+                # The boundary here is upsample_bicubic2d, not a dq, so the folded
+                # constant only stays quantized if it inherits the boundary's attrs.
+                user_inputs = set(edge_ep.graph_signature.user_inputs)
+                add_node = [
+                    n
+                    for n in gm.graph.nodes
+                    if n.op == "call_function"
+                    and n.target == exir_ops.edge.aten.add.Tensor
+                ][0]
+                folded = [
+                    a
+                    for a in add_node.args
+                    if isinstance(a, torch.fx.Node)
+                    and a.op == "placeholder"
+                    and a.name not in user_inputs
+                ]
+                assert (
+                    len(folded) == 1
+                ), f"expected one folded constant feeding add, got {folded}"
+                assert QCOM_QUANT_ATTRS in folded[0].meta, (
+                    f"folded constant {folded[0].name} lost its quant attrs; a float "
+                    f"value would reach add in a quantized graph"
+                )
+
+    @staticmethod
+    @unpack_pass_fixtures
+    def test_idempotent(
+        quantizer,
+        compile_spec,
+        backend_type: QnnExecuTorchBackendType,
+        pass_pipeline: PassPipeline,
+    ):
+        """Ensuring that running this pass 1 time V.S multiple times returns the same graph."""
+        inputs = (torch.randn(1, 3, 4, 4),)
+        edge_ep = ConstantFolding._lower(
+            pass_pipeline,
+            ConstantFolding._ConstChain(),
+            inputs,
+            backend_type=backend_type,
+            compile_spec=compile_spec,
+            quantizer=quantizer,
+        )
+        before = [n.name for n in edge_ep.graph.nodes]
+        gm = _passes.ConstantFolding(edge_ep)(edge_ep.graph_module).graph_module
+        after = [n.name for n in gm.graph.nodes]
+        assert (
+            before == after
+        ), f"ConstantFolding is not idempotent:\nbefore={before}\nafter ={after}"
 
 
 class ConvertBmmToMatmul:
@@ -2653,6 +3082,12 @@ class DecomposeMinMaxDim:
             val, idx = torch.max(x, dim=1)
             return val, idx
 
+    class _MaxMethod(torch.nn.Module):
+        # Tensor.max is not recorded as a torch.max call
+        def forward(self, x):
+            val, idx = x.max(dim=1)
+            return val, idx
+
     @staticmethod
     @unpack_pass_fixtures
     def test(
@@ -2683,6 +3118,19 @@ class DecomposeMinMaxDim:
         with subtests.test(msg="max"):
             gm = pass_pipeline.lower_edge_ep(
                 module=DecomposeMinMaxDim._Max(),
+                sample_input=inputs,
+                backend_type=backend_type,
+                compile_spec=compile_spec,
+                target_pass=target_pass,
+                quantizer=quantizer,
+            ).graph_module
+            assertions.assert_target_count(gm, exir_ops.edge.aten.max.dim, 1)
+            assertions.assert_target_count(gm, exir_ops.edge.aten.argmax.default, 1)
+
+        # Tensor.max: same rewrite as torch.max
+        with subtests.test(msg="max_method"):
+            gm = pass_pipeline.lower_edge_ep(
+                module=DecomposeMinMaxDim._MaxMethod(),
                 sample_input=inputs,
                 backend_type=backend_type,
                 compile_spec=compile_spec,
@@ -3764,6 +4212,142 @@ class FixedLinearKeepDim:
         assertions.assert_target_count(gm, exir_ops.edge.aten.view_copy.default, 2)
 
 
+class FoldParameterSplits:
+    class _CrossAttention(torch.nn.Module):
+        # With query != value, nn.MultiheadAttention chunks in_proj_weight at runtime.
+        def __init__(self):
+            super().__init__()
+            self.attn = torch.nn.MultiheadAttention(16, 2, batch_first=True)
+
+        def forward(self, x):
+            q = x.sigmoid()
+            return self.attn(q, q, x, need_weights=False)[0]
+
+    class _SliceOfBuffer(torch.nn.Module):
+        # The buffer is only sliced here and is updated outside the graph.
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("cache", torch.zeros(4, 8))
+
+        def forward(self, x):
+            return x + self.cache[0:2]
+
+    class _TiedSplits(torch.nn.Module):
+        # The parameter is read whole and through two overlapping slices.
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.randn(8, 4))
+
+        def forward(self, x):
+            return x * self.weight + self.weight[0:6].sum() + self.weight[2:8].sum()
+
+    class _SymbolicSplitSizes(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.randn(8, 4))
+
+        def forward(self, x):
+            n = x.shape[0]
+            a, b = torch.split(self.weight, [n, 8 - n])
+            return x * a + b.sum()
+
+    @staticmethod
+    @unpack_pass_fixtures
+    def test(
+        compile_spec,
+        backend_type: QnnExecuTorchBackendType,
+        assertions: Assertions,
+        pass_pipeline: PassPipeline,
+        subtests,
+    ):
+        from executorch.backends.qualcomm.export_utils import (
+            make_quantizer,
+            prepare_qat_pt2e,
+        )
+
+        target_pass = _passes.FoldParameterSplits
+        inputs = (torch.randn(1, 5, 16),)
+
+        with subtests.test(msg="cross_attention_per_channel_8a8w"):
+            # A per-channel weight that is a split output has no scale in
+            # AnnotateQuantAttrs (KeyError: 'scale').
+            gm = pass_pipeline.lower_edge_ep(
+                module=FoldParameterSplits._CrossAttention().eval(),
+                sample_input=inputs,
+                backend_type=backend_type,
+                compile_spec=compile_spec,
+                target_pass=_passes.AnnotateQuantAttrs,
+                quantizer=make_quantizer(backend=backend_type, per_channel_linear=True),
+            ).graph_module
+            linears = [
+                n
+                for n in gm.graph.nodes
+                if n.target == exir_ops.edge.aten.linear.default
+            ]
+            assert len(linears) == 4, f"expected q, k, v and out linears: {linears}"
+            for linear in linears:
+                weight = linear.args[1]
+                assert weight.target in dq_ops, f"{linear} weight is {weight}"
+                assert (
+                    weight.args[0].op == "placeholder"
+                ), f"{linear} weight is not a parameter"
+
+        with subtests.test(msg="unused_source_removed"):
+            module = FoldParameterSplits._CrossAttention().eval()
+            gm = pass_pipeline.lower_annotation_gm(
+                module, inputs, target_pass, backend_type=backend_type
+            )
+            names = dict(gm.named_parameters())
+            assert "attn.in_proj_weight" not in names
+            assert "attn.in_proj_bias" not in names
+            assert torch.allclose(gm(*inputs), module(*inputs))
+
+        with subtests.test(msg="qat_trains_folded_parameters"):
+            module = FoldParameterSplits._CrossAttention().train()
+            exported = torch.export.export(module, inputs, strict=True).module()
+            prepared = prepare_qat_pt2e(
+                exported,
+                make_quantizer(
+                    backend=backend_type, per_channel_linear=True, is_qat=True
+                ),
+            )
+            names = dict(prepared.named_parameters())
+            assert "attn.in_proj_weight" not in names
+            folded = [p for n, p in names.items() if "in_proj" in n]
+            assert folded, "expected folded in_proj parameters"
+            prepared(*inputs).sum().backward()
+            assert all(p.grad is not None for p in folded)
+
+        with subtests.test(msg="slice_of_buffer"):
+            module = FoldParameterSplits._SliceOfBuffer()
+            x = torch.randn(2, 8)
+            gm = torch.export.export(module, (x,), strict=True).module()
+            assert not target_pass()(gm).modified
+            gm.cache.fill_(1.0)
+            assert torch.equal(gm(x), x + 1.0)
+
+        with subtests.test(msg="tied_parameter_not_folded"):
+            module = FoldParameterSplits._TiedSplits()
+            x = torch.randn(8, 4)
+            gm = torch.export.export(module, (x,), strict=True).module()
+            assert not target_pass()(gm).modified
+            assert "weight" in dict(gm.named_parameters())
+
+        with subtests.test(msg="symbolic_split_sizes"):
+            module = FoldParameterSplits._SymbolicSplitSizes()
+            x = torch.randn(3, 4)
+            gm = torch.export.export(
+                module,
+                (x,),
+                dynamic_shapes={"x": {0: torch.export.Dim("n", min=2, max=6)}},
+                strict=True,
+            ).module()
+            assert not target_pass()(gm).modified
+            assertions.assert_target_count(
+                gm, torch.ops.aten.split_with_sizes.default, 1
+            )
+
+
 class FoldQDQ:
     @staticmethod
     @unpack_pass_fixtures
@@ -4159,9 +4743,15 @@ class I64toI32:
             squeeze_out = view_out.squeeze(-1)
             return squeeze_out, conv_out
 
+    class _AddmmIntAlpha(torch.nn.Module):
+        # DecomposeAddmm turns the int64 alpha into a get_attr at the graph head
+        def forward(self, b, x, y):
+            return torch.addmm(b, x, y, alpha=2)
+
     @staticmethod
     @unpack_pass_fixtures
     def test(
+        subtests,
         quantizer,
         compile_spec,
         backend_type: QnnExecuTorchBackendType,
@@ -4186,6 +4776,20 @@ class I64toI32:
         assertions.assert_target_count(
             gm, exir_ops.edge.aten._to_copy.default, expected_casts
         )
+
+        # The int32 cast of a constant must still follow it once the constant is lifted.
+        # Unquantized only: the quantizer annotates the int64 addmm, so export fails first.
+        if quantizer is None:
+            with subtests.test(msg="constant_cast_order"):
+                gm = pass_pipeline.lower_edge_ep(
+                    module=I64toI32._AddmmIntAlpha(),
+                    sample_input=tuple(torch.randint(0, 5, (2, 2)) for _ in range(3)),
+                    backend_type=backend_type,
+                    compile_spec=compile_spec,
+                    target_pass=target_pass,
+                    quantizer=quantizer,
+                ).graph_module
+                gm.graph.lint()
 
 
 class InsertCastForFpActQuantizedWeight:
@@ -4909,38 +5513,627 @@ class RecomposePixelUnshuffle:
 
 
 class RecomposeRmsNorm:
+    class _OptionalWeightNorms(torch.nn.Module):
+        def __init__(self, first, second, product_square):
+            super().__init__()
+            self.first_weight = torch.nn.Parameter(torch.rand(8)) if first else None
+            self.second_weight = torch.nn.Parameter(torch.rand(8)) if second else None
+            self.product_square = product_square
+
+        def forward(self, x):
+            scaled = x * (1 / 16)
+            square = scaled * scaled if self.product_square else scaled.pow(2)
+            variance = square.mean(-1, keepdim=True) + 1e-6 / 256
+            inverse = variance.rsqrt() if self.product_square else variance.pow(-0.5)
+            normalized = scaled * inverse
+            first = normalized
+            if self.first_weight is not None:
+                first = first * self.first_weight
+            second = first * (first.pow(2).mean(-1, keepdim=True) + 1e-6).rsqrt()
+            if self.second_weight is not None:
+                second = second * self.second_weight
+            return first, second, normalized * x, inverse * (1 / 16)
+
+    @staticmethod
+    def _test_optional_weights(compile_spec, compile_specs, subtests):
+        def check(model, weights, args, capture=False, spec=compile_spec, joint=False):
+            args[0].reshape(-1, args[0].shape[-1])[0].zero_()
+            args = tuple(arg.detach().requires_grad_(joint) for arg in args)
+            program = torch.export.export(model, args)
+            if joint:
+                with ExitStack() as stack:
+                    gm = aot_export_joint_with_descriptors(
+                        stack, model, args
+                    ).graph_module
+                joint_inputs = []
+                for node in gm.graph.find_nodes(op="placeholder"):
+                    descriptor = node.meta["desc"]
+                    if isinstance(descriptor, ParamAOTInput):
+                        value = model.get_parameter(descriptor.target)
+                    elif isinstance(descriptor, PlainAOTInput):
+                        value = args[descriptor.idx]
+                    else:
+                        assert isinstance(descriptor, TangentAOTInput)
+                        value = torch.randn(node.meta["val"].shape)
+                    joint_inputs.append(value)
+                expected = torch.fx.Interpreter(gm).run(*joint_inputs)
+            else:
+                if not capture:
+                    program = to_edge(program).exported_program()
+                gm = program.graph_module
+                expected = model(*args)
+            graph_pass = _passes.RecomposeRmsNorm(
+                edge_program=program, quantization_capture=capture, compiler_specs=spec
+            )
+            graph_pass(gm)
+            target = (
+                torch.ops.aten.rms_norm.default
+                if capture
+                else exir_ops.edge.aten.rms_norm.default
+            )
+            assert [
+                node.args[2] is not None
+                for node in gm.graph.nodes
+                if node.target == target
+            ] == weights
+            gm.graph.lint()
+            actual = (
+                torch.fx.Interpreter(gm).run(*joint_inputs)
+                if joint
+                else program.module()(*args)
+            )
+            torch.testing.assert_close(actual, expected)
+            before = str(gm.graph)
+            graph_pass(gm)
+            assert str(gm.graph) == before
+
+        inputs = (torch.randn(2, 4, 8),)
+        for first, second, capture in product((False, True), repeat=3):
+            joint = first and not second and not capture
+            with subtests.test(
+                first=first, second=second, capture=capture, joint=joint
+            ):
+                check(
+                    RecomposeRmsNorm._OptionalWeightNorms(first, second, capture),
+                    [first, second],
+                    inputs,
+                    capture=capture,
+                    joint=joint,
+                )
+
+        unweighted = RecomposeRmsNorm._RmsNorm(8)
+        unweighted.weight = None
+        broadcast = RecomposeRmsNorm._RmsNorm(8, eps=torch.tensor([[1e-6]]))
+        broadcast.weight = None
+        for capture in (False, True):
+            with subtests.test(msg="broadcast_epsilon", capture=capture):
+                check(broadcast, [], (torch.randn(8),), capture=capture)
+        for name, specs in (
+            (
+                "htp_quantized",
+                compile_specs(QnnExecuTorchBackendType.kHtpBackend, use_fp16=False),
+            ),
+            ("missing_specs", None),
+            (
+                "gpu",
+                compile_specs(QnnExecuTorchBackendType.kGpuBackend),
+            ),
+        ):
+            with subtests.test(msg="htp_fp16_gate", case=name):
+                check(unweighted, [], inputs, spec=specs)
+        for dtype in (torch.float16, torch.bfloat16, torch.float64):
+            with subtests.test(msg="float32_gate", dtype=dtype):
+                check(unweighted, [], (torch.randn(2, 8, dtype=dtype),))
+
+    class _BufferRmsNorm(torch.nn.Module):
+        def __init__(
+            self,
+            square=2.0,
+            eps=9.765625e-10,
+            mutate=None,
+            keepdim=True,
+            detach_exponent=False,
+        ):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(8))
+            self.mutate = mutate
+            self.keepdim = keepdim
+            self.detach_exponent = detach_exponent
+            if isinstance(square, torch.nn.Parameter):
+                self.square = square
+            else:
+                self.register_buffer("square", torch.as_tensor(square))
+            self.register_buffer("eps", torch.as_tensor(eps))
+            if mutate == "buffer":
+                self.register_buffer("alias", self.square.view(()))
+
+        def forward(self, x):
+            square, eps = self.square, self.eps
+            if self.mutate == "literal":
+                square, eps = 2, torch.tensor(1e-6)
+                eps.view(()).add_(0.1)
+            elif self.mutate == "buffer":
+                self.alias.add_(2.0)
+            elif self.mutate == "computed_epsilon":
+                eps = x.sum()
+                eps.add_(0.1)
+            if self.detach_exponent:
+                square = square.detach()
+            statistic = x.pow(square).mean(-1, keepdim=self.keepdim)
+            norm = x * torch.rsqrt(statistic + eps)
+            output = norm * self.weight
+            if self.mutate == "epsilon":
+                self.eps.add_(0.1)
+            elif self.mutate == "activation":
+                output.mul_(0.75)
+            elif self.mutate == "activation_reads_epsilon":
+                output.mul_(self.eps)
+            elif self.mutate == "scalar_activation":
+                scalar = x.sum()
+                scalar.add_(0.1)
+                output = output + scalar
+            return output
+
+    @staticmethod
+    def _test_saved(options, expected_count, assertions):
+        model = RecomposeRmsNorm._BufferRmsNorm(**options)
+        inputs = (torch.rand(2, 4, 8) + 0.5 if model.keepdim else torch.zeros(8),)
+        archive = io.BytesIO()
+        torch.export.save(torch.export.export(model, inputs), archive)
+        archive.seek(0)
+        source = torch.export.load(archive)
+        # Exercise Edge re-export renaming and keep the original mutation graph.
+        for node, spec in zip(
+            source.graph.find_nodes(op="placeholder"),
+            source.graph_signature.input_specs,
+        ):
+            if spec.target is not None:
+                node.name = node.target = spec.target.replace(".", "_")
+                spec.arg.name = node.name
+        source.graph_module.recompile()
+        # PyTorch cannot re-export the saved shared-buffer mutation graph.
+        edge = options.get("mutate") != "buffer"
+        program = (
+            to_edge(
+                source, compile_config=EdgeCompileConfig(_check_ir_validity=False)
+            ).exported_program()
+            if edge
+            else source
+        )
+        for node in program.graph.nodes:
+            if program.graph_signature.inputs_to_buffers.get(node.name) in {
+                "square",
+                "eps",
+                "alias",
+            }:
+                assert node.meta["val"].constant is None
+        gm = program.graph_module
+        _passes.RecomposeRmsNorm(
+            quantization_capture=not edge, edge_program=source
+        ).call(gm)
+        gm.graph.lint()
+        target = (
+            exir_ops.edge.aten.rms_norm.default
+            if edge
+            else torch.ops.aten.rms_norm.default
+        )
+        assertions.assert_target_count(gm, target, expected_count)
+        actual = program.module()
+        for _ in range(2 if options.get("mutate") else 1):
+            torch.testing.assert_close(actual(*inputs), model(*inputs))
+        if expected_count:
+            rms = next(node for node in gm.graph.nodes if node.target == target)
+            assert rms.args[3] == model.eps.item()
+        if not options:
+            x = inputs[0].detach().requires_grad_()
+            actual_grad = torch.autograd.grad(actual(x).sum(), x)[0]
+            expected_grad = torch.autograd.grad(model(x).sum(), x)[0]
+            torch.testing.assert_close(actual_grad, expected_grad)
+
     class _RmsNorm(torch.nn.Module):
-        def __init__(self, dim: int, eps: float = 1e-6):
+        def __init__(
+            self,
+            dim: int,
+            eps: float = 1e-6,
+            reduction_dim: int = -1,
+            keepdim: bool = True,
+            tensor_eps: bool = False,
+        ):
             super().__init__()
             self.weight = torch.nn.Parameter(torch.ones(dim))
             self.eps = eps
+            self.reduction_dim = reduction_dim
+            self.keepdim = keepdim
+            self.tensor_eps = tensor_eps
 
         def forward(self, x):
+            norm = x * torch.rsqrt(
+                x.pow(2).mean(self.reduction_dim, keepdim=self.keepdim)
+                + (torch.tensor([self.eps]) if self.tensor_eps else self.eps)
+            )
+            return norm if self.weight is None else norm * self.weight
+
+    class _Gemma4RmsNorm(_RmsNorm):
+        def __init__(
+            self,
+            dim: int,
+            reduction_dim: int = -1,
+            negative_eps: bool = False,
+            tensor_eps: bool = False,
+            tensor_exponent: bool = False,
+            eps_first: bool = False,
+            activation_scale: float | None = None,
+        ):
+            super().__init__(dim)
+            self.reduction_dim = reduction_dim
+            self.negative_eps = negative_eps
+            self.tensor_eps = tensor_eps
+            self.tensor_exponent = tensor_exponent
+            self.eps_first = eps_first
+            if activation_scale is not None:
+                self.register_buffer("layer_scalar", torch.tensor([activation_scale]))
+
+        def forward(self, x, statistic_input=None):
+            eps = torch.tensor(self.eps) if self.tensor_eps else self.eps
+            exponent = torch.tensor(-0.5) if self.tensor_exponent else -0.5
+            statistic_input = x if statistic_input is None else statistic_input
+            statistic = statistic_input.pow(2).mean(self.reduction_dim, keepdim=True)
+            eps = -eps if self.negative_eps else eps
+            statistic = eps + statistic if self.eps_first else statistic + eps
+            norm = x * torch.pow(statistic, exponent)
+            output = norm * self.weight
+            if hasattr(self, "layer_scalar"):
+                output.mul_(self.layer_scalar)
+            return output
+
+    class _RmsNormWithIntermediate(_RmsNorm):
+        def forward(self, x):
             norm = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+            return (norm + 1) * self.weight
+
+    class _RmsNormWithParameterView(_RmsNorm):
+        def forward(self, x):
+            norm = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+            return norm * self.weight.view_as(self.weight)
+
+    class _RmsNormWithRuntimeWeight(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.eps = 1e-6
+
+        def forward(self, x, weight):
+            norm = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+            return norm * weight
+
+    class _RmsNormWithProductSquare(_RmsNorm):
+        def forward(self, x, y):
+            norm = x * torch.rsqrt((x * y).mean(-1, keepdim=True) + self.eps)
             return norm * self.weight
+
+    class _RsqrtTensorSquareExponent(_RmsNorm):
+        def forward(self, x):
+            norm = x * torch.rsqrt(
+                torch.pow(x, torch.tensor(4)).mean(-1, keepdim=True) + self.eps
+            )
+            return norm * self.weight
+
+    class _Fp32RmsNorm(_RmsNorm):
+        def forward(self, x):
+            input_dtype = x.dtype
+            x = x.float()
+            norm = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+            return self.weight * norm.to(input_dtype)
+
+    class _Gemma4Fp32RmsNorm(_Gemma4RmsNorm):
+        def forward(self, x):
+            input_dtype = x.dtype
+            x = x.float()
+            statistic = x.pow(2).mean(-1, keepdim=True) + self.eps
+            norm = x * torch.pow(statistic, -0.5)
+            return norm.to(input_dtype) * self.weight.to(input_dtype)
+
+    class _LlamaFp32RmsNorm(_RmsNorm):
+        def forward(self, x):
+            output = x.float()
+            output = output * torch.rsqrt(
+                output.pow(2).mean(-1, keepdim=True) + self.eps
+            )
+            return output.type_as(x) * self.weight.type_as(x)
+
+    @staticmethod
+    @unpack_pass_fixtures
+    def test_annotation(
+        backend_type: QnnExecuTorchBackendType,
+        assertions: Assertions,
+        pass_pipeline: PassPipeline,
+        subtests,
+    ):
+        for name, model, shape in (
+            (
+                "shape_preserving_weight_view",
+                RecomposeRmsNorm._RmsNormWithParameterView(16),
+                (1, 4, 8, 16),
+            ),
+            ("identity_casts", RecomposeRmsNorm._Fp32RmsNorm(8), (2, 4, 8)),
+            (
+                "rank_one_known_tensor_epsilon",
+                RecomposeRmsNorm._RmsNorm(
+                    8, reduction_dim=None, keepdim=False, tensor_eps=True
+                ),
+                (8,),
+            ),
+        ):
+            with subtests.test(msg=name):
+                inputs = (torch.rand(shape) + 0.5,)
+                if model.tensor_eps:
+                    program = torch.export.export(model, inputs)
+                    # Exercise scalar values available through constant metadata.
+                    add = next(
+                        node
+                        for node in program.graph.nodes
+                        if node.target
+                        in {torch.ops.aten.add.Tensor, exir_ops.edge.aten.add.Tensor}
+                    )
+                    add.args[1].meta["val"].constant = torch.tensor([model.eps])
+                    _passes.RecomposeRmsNorm(
+                        quantization_capture=True, edge_program=program
+                    ).call(program.graph_module)
+                    gm = program.module()
+                else:
+                    gm = pass_pipeline.lower_annotation_gm(
+                        module=model,
+                        sample_input=inputs,
+                        target_pass=_passes.RecomposeRmsNorm,
+                        backend_type=backend_type,
+                    )
+                assertions.assert_target_count(gm, torch.ops.aten.rms_norm.default, 1)
+                if name == "shape_preserving_weight_view":
+                    assertions.assert_no_target(
+                        gm,
+                        {
+                            torch.ops.aten.mean.dim,
+                            torch.ops.aten.view.default,
+                            torch.ops.aten.view_as.default,
+                            torch.ops.aten.view_copy.default,
+                        },
+                    )
+                    rms_norm = next(
+                        node
+                        for node in gm.graph.nodes
+                        if node.target == torch.ops.aten.rms_norm.default
+                    )
+                    assert rms_norm.args[2].op == "get_attr"
+                torch.testing.assert_close(gm(*inputs), model(*inputs))
 
     @staticmethod
     @unpack_pass_fixtures
     def test(
         quantizer,
         compile_spec,
+        compile_specs,
         backend_type: QnnExecuTorchBackendType,
         assertions: Assertions,
         pass_pipeline: PassPipeline,
+        subtests,
     ):
+        if backend_type == QnnExecuTorchBackendType.kHtpBackend and quantizer is None:
+            RecomposeRmsNorm._test_optional_weights(
+                compile_spec, compile_specs, subtests
+            )
+
+        for name, options, expected_count in (
+            ("saved_buffers", {}, 1),
+            ("activation_mutation", {"mutate": "activation"}, 1),
+            (
+                "activation_reads_epsilon",
+                {"mutate": "activation_reads_epsilon"},
+                1,
+            ),
+            (
+                "fresh_scalar_mutation",
+                {"mutate": "scalar_activation"},
+                1,
+            ),
+            (
+                "computed_epsilon_mutation",
+                {"mutate": "computed_epsilon"},
+                0,
+            ),
+            (
+                "trainable_exponent",
+                {
+                    "square": torch.nn.Parameter(torch.tensor(2.0)),
+                    "detach_exponent": True,
+                },
+                0,
+            ),
+            ("broadcast_epsilon", {"eps": torch.ones(1, 1, 1, 1)}, 0),
+            (
+                "aliased_buffer_mutation",
+                {"mutate": "buffer", "detach_exponent": True},
+                0,
+            ),
+            ("aliased_literal_mutation", {"mutate": "literal"}, 0),
+            ("mutated_epsilon", {"mutate": "epsilon"}, 0),
+            (
+                "promoted_epsilon_dtype",
+                {"eps": torch.tensor(1e-50, dtype=torch.float64), "keepdim": False},
+                0,
+            ),
+        ):
+            with subtests.test(msg=name):
+                RecomposeRmsNorm._test_saved(options, expected_count, assertions)
+
         dim = 16
         inputs = (torch.randn(1, 4, 8, dim),)
-        gm = pass_pipeline.lower_edge_ep(
-            module=RecomposeRmsNorm._RmsNorm(dim),
-            sample_input=inputs,
-            backend_type=backend_type,
-            compile_spec=compile_spec,
-            target_pass=_passes.RecomposeRmsNorm,
-            quantizer=quantizer,
-        ).graph_module
-        assertions.assert_target_count(gm, exir_ops.edge.aten.rms_norm.default, 1)
-        assertions.assert_no_target(gm, exir_ops.edge.aten.rsqrt.default)
-        assertions.assert_no_target(gm, exir_ops.edge.aten.mean.dim)
+        for name, module in (
+            (
+                "gemma_activation_mutation",
+                RecomposeRmsNorm._Gemma4RmsNorm(dim, activation_scale=0.75),
+            ),
+            ("rsqrt", RecomposeRmsNorm._RmsNorm(dim)),
+            (
+                "shape_preserving_weight_view",
+                RecomposeRmsNorm._RmsNormWithParameterView(dim),
+            ),
+            (
+                "gemma_positive_last_reduction_dim",
+                RecomposeRmsNorm._Gemma4RmsNorm(dim, reduction_dim=3),
+            ),
+            (
+                "gemma_tensor_scalars_commuted_eps",
+                RecomposeRmsNorm._Gemma4RmsNorm(
+                    dim, tensor_exponent=True, tensor_eps=True, eps_first=True
+                ),
+            ),
+        ):
+            with subtests.test(msg=name):
+                program = pass_pipeline.lower_edge_ep(
+                    module=module,
+                    sample_input=inputs,
+                    backend_type=backend_type,
+                    compile_spec=compile_spec,
+                    target_pass=_passes.RecomposeRmsNorm,
+                    quantizer=quantizer,
+                )
+                gm = program.graph_module
+                assertions.assert_target_count(
+                    gm, exir_ops.edge.aten.rms_norm.default, 1
+                )
+                assertions.assert_no_target(gm, exir_ops.edge.aten.mean.dim)
+                rms_norm = next(
+                    node
+                    for node in gm.graph.nodes
+                    if node.target == exir_ops.edge.aten.rms_norm.default
+                )
+                assert rms_norm.args[2].meta["val"].shape == (dim,)
+                assert math.isclose(rms_norm.args[3], module.eps, rel_tol=0.02)
+                if name == "shape_preserving_weight_view":
+                    assertions.assert_no_target(
+                        gm, exir_ops.edge.aten.view_copy.default
+                    )
+                if name == "rsqrt":
+                    assertions.assert_no_target(gm, exir_ops.edge.aten.rsqrt.default)
+                if name == "gemma_activation_mutation" and quantizer is None:
+                    torch.testing.assert_close(
+                        program.module()(*inputs), module(*inputs)
+                    )
+
+        wrong_weight_shape = RecomposeRmsNorm._RmsNorm(dim)
+        wrong_weight_shape.weight = torch.nn.Parameter(torch.ones(1))
+        for name, module, module_inputs in (
+            (
+                "rsqrt_tensor_square_exponent",
+                RecomposeRmsNorm._RsqrtTensorSquareExponent(dim),
+                inputs,
+            ),
+            (
+                "gemma_wrong_reduction_dim",
+                RecomposeRmsNorm._Gemma4RmsNorm(dim, reduction_dim=0),
+                inputs,
+            ),
+            (
+                "gemma_negative_eps",
+                RecomposeRmsNorm._Gemma4RmsNorm(dim, negative_eps=True),
+                inputs,
+            ),
+            (
+                "intermediate_add",
+                RecomposeRmsNorm._RmsNormWithIntermediate(dim),
+                inputs,
+            ),
+            (
+                "wrong_weight_shape_scalar_like",
+                wrong_weight_shape,
+                inputs,
+            ),
+            (
+                "runtime_weight",
+                RecomposeRmsNorm._RmsNormWithRuntimeWeight(),
+                (inputs[0], torch.ones(dim)),
+            ),
+            (
+                "product_square",
+                RecomposeRmsNorm._RmsNormWithProductSquare(dim),
+                (
+                    torch.rand_like(inputs[0]) + 0.5,
+                    torch.rand_like(inputs[0]) + 0.5,
+                ),
+            ),
+            (
+                "gemma_different_square_input",
+                RecomposeRmsNorm._Gemma4RmsNorm(dim),
+                (torch.randn(1, 4, 8, dim), torch.randn(1, 4, 8, dim)),
+            ),
+        ):
+            with subtests.test(msg=name):
+                gm = pass_pipeline.lower_edge_ep(
+                    module=module,
+                    sample_input=module_inputs,
+                    backend_type=backend_type,
+                    compile_spec=compile_spec,
+                    target_pass=_passes.RecomposeRmsNorm,
+                    quantizer=quantizer,
+                ).graph_module
+                normalization_only = (
+                    backend_type == QnnExecuTorchBackendType.kHtpBackend
+                    and quantizer is None
+                    and name
+                    in {
+                        "intermediate_add",
+                        "wrong_weight_shape_scalar_like",
+                        "runtime_weight",
+                    }
+                )
+                assertions.assert_target_count(
+                    gm, exir_ops.edge.aten.rms_norm.default, int(normalization_only)
+                )
+                assertions.assert_target_count(
+                    gm, exir_ops.edge.aten.mean.dim, int(not normalization_only)
+                )
+                if normalization_only:
+                    rms_norm = next(
+                        node
+                        for node in gm.graph.nodes
+                        if node.target == exir_ops.edge.aten.rms_norm.default
+                    )
+                    assert rms_norm.args[2] is None
+                if name == "gemma_negative_eps":
+                    assertions.assert_target_count(
+                        gm,
+                        {
+                            exir_ops.edge.aten.add.Scalar,
+                            exir_ops.edge.aten.add.Tensor,
+                        },
+                        1,
+                    )
+
+        if quantizer is None:
+            for name, module in (
+                ("qwen2_fp32_cast", RecomposeRmsNorm._Fp32RmsNorm(dim).half()),
+                (
+                    "gemma4_fp32_pow_neg_half_cast",
+                    RecomposeRmsNorm._Gemma4Fp32RmsNorm(dim).half(),
+                ),
+                ("llama_fp32_cast", RecomposeRmsNorm._LlamaFp32RmsNorm(dim).half()),
+            ):
+                with subtests.test(msg=name):
+                    gm = pass_pipeline.lower_edge_ep(
+                        module=module,
+                        sample_input=(torch.randn(1, 4, 8, dim, dtype=torch.float16),),
+                        backend_type=backend_type,
+                        compile_spec=compile_spec,
+                        target_pass=_passes.RecomposeRmsNorm,
+                        quantizer=quantizer,
+                    ).graph_module
+                    rms_norm = next(
+                        node
+                        for node in gm.graph.nodes
+                        if node.target == exir_ops.edge.aten.rms_norm.default
+                    )
+                    assert rms_norm.args[0].meta["val"].dtype == torch.float16
+                    assert rms_norm.args[2].meta["val"].dtype == torch.float16
+                    assert rms_norm.meta["val"].dtype == torch.float16
 
 
 class RemoveRedundancy:
@@ -4948,6 +6141,38 @@ class RemoveRedundancy:
         def forward(self, x):
             return x.clone() + 1
 
+    class _RmsNormParameterView(torch.nn.Module):
+        def __init__(self, dim: int):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(dim))
+
+        def forward(self, x):
+            return torch.ops.aten.rms_norm.default(
+                x, [self.weight.numel()], self.weight.view_as(self.weight), 1e-6
+            )
+
+    class _RmsNormReshapedParameterView(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(2, 8))
+
+        def forward(self, x):
+            return torch.ops.aten.rms_norm.default(x, [16], self.weight.view(16), 1e-6)
+
+    class _RmsNormRuntimeWeightView(torch.nn.Module):
+        def forward(self, x, weight):
+            return torch.ops.aten.rms_norm.default(
+                x, [weight.numel()], weight.view_as(weight), 1e-6
+            )
+
+    class _StaticWeightView(torch.nn.Module):
+        def __init__(self, dim: int):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(dim))
+
+        def forward(self, x):
+            return x + self.weight.view_as(self.weight)
+
     @staticmethod
     @unpack_pass_fixtures
     def test(
@@ -4956,6 +6181,7 @@ class RemoveRedundancy:
         backend_type: QnnExecuTorchBackendType,
         assertions: Assertions,
         pass_pipeline: PassPipeline,
+        subtests,
     ):
         inputs = (torch.randn(3, 4),)
         gm = pass_pipeline.lower_edge_ep(
@@ -4970,6 +6196,55 @@ class RemoveRedundancy:
             gm, exir_ops.edge.dim_order_ops._clone_dim_order.default
         )
         assertions.assert_target_count(gm, exir_ops.edge.aten.add.Tensor, 1)
+
+        if quantizer is None:
+            for name, module, module_inputs, expect_removed in (
+                (
+                    "rms_norm_parameter_view",
+                    RemoveRedundancy._RmsNormParameterView(16),
+                    (torch.randn(1, 4, 16),),
+                    True,
+                ),
+                (
+                    "rms_norm_reshaped_parameter_view",
+                    RemoveRedundancy._RmsNormReshapedParameterView(),
+                    (torch.randn(1, 4, 16),),
+                    False,
+                ),
+                (
+                    "rms_norm_runtime_weight_view",
+                    RemoveRedundancy._RmsNormRuntimeWeightView(),
+                    (torch.randn(1, 4, 16), torch.ones(16)),
+                    False,
+                ),
+                (
+                    "static_view_outside_rms_norm",
+                    RemoveRedundancy._StaticWeightView(16),
+                    (torch.randn(1, 4, 16),),
+                    False,
+                ),
+            ):
+                with subtests.test(msg=name):
+                    gm = pass_pipeline.lower_edge_ep(
+                        module=module,
+                        sample_input=module_inputs,
+                        backend_type=backend_type,
+                        compile_spec=compile_spec,
+                        target_pass=_passes.RemoveRedundancy,
+                        quantizer=quantizer,
+                    ).graph_module
+                    if expect_removed:
+                        rms_norm = next(
+                            node
+                            for node in gm.graph.nodes
+                            if node.target == exir_ops.edge.aten.rms_norm.default
+                        )
+                        assert rms_norm.args[1] == [16]
+                        assert rms_norm.args[2].op == "placeholder"
+                    else:
+                        assertions.assert_target_count(
+                            gm, exir_ops.edge.aten.view_copy.default, 1
+                        )
 
 
 class ReplaceArangeArgs:
@@ -5006,7 +6281,8 @@ class ResolveDebugHandle:
     intermediate-tensor debugging can key on it. getitem nodes inherit the
     handle from their producing tuple-output node.
 
-    Runs as the last edge pass (required — validated by _validate_edge_passes).
+    The pass manager runs it last, before only LpaiPartitionFallbackSupport on
+    LPAI.
 
     Handle numbering is assigned by graph traversal order. The quantized flow
     prepends a dequantize node that takes handle 1, shifting every subsequent
@@ -5040,8 +6316,9 @@ class ResolveDebugHandle:
             "getitem": 1 + offset,
             "getitem_1": 1 + offset,
             "aten_view_copy_default": 2 + offset,
-            "aten_index_tensor": 3 + offset,
-            "aten_add_tensor": 4 + offset,
+            "aten__to_copy_default": 3 + offset,
+            "aten_index_tensor": 4 + offset,
+            "aten_add_tensor": 5 + offset,
         }
         if quantizer is not None:
             name_handle_map["quantized_decomposed_dequantize_per_tensor_default"] = 1
@@ -5151,6 +6428,44 @@ class SeqMSE:
         )
         # convert_pt2e to ensure it doesn't break the module.
         convert_pt2e(prepared)
+
+
+class TagPositionalSinCos:
+    class _TimestepEmbedding(torch.nn.Module):
+        def forward(self, t):
+            angles = t[:, None] * torch.linspace(1, 1000, 8)
+            return torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1)
+
+    @staticmethod
+    @unpack_pass_fixtures
+    def test(
+        quantizer,
+        compile_spec,
+        backend_type: QnnExecuTorchBackendType,
+        pass_pipeline: PassPipeline,
+    ):
+        gm = pass_pipeline.lower_edge_ep(
+            module=TagPositionalSinCos._TimestepEmbedding(),
+            sample_input=(torch.tensor([1.0, 500.0]),),
+            backend_type=backend_type,
+            compile_spec=compile_spec,
+            target_pass=_passes.TagPositionalSinCos,
+            quantizer=quantizer,
+        ).graph_module
+        tagged = {
+            node.target for node in gm.graph.nodes if node.meta.get(QCOM_FALLBACK_NODE)
+        }
+        # Float16 HTP computes a float angle in float16, so it moves the sin,
+        # the cos and the ops of their angle to CPU. Quantized ops stay.
+        if quantizer is None:
+            assert {
+                exir_ops.edge.aten.sin.default,
+                exir_ops.edge.aten.cos.default,
+                exir_ops.edge.aten.mul.Tensor,
+            } <= tagged, tagged
+            assert exir_ops.edge.aten.cat.default not in tagged
+        else:
+            assert not tagged, tagged
 
 
 class TagQuantIO:

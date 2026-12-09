@@ -104,6 +104,7 @@ fbcode_target(
     srcs = [
         "vgf/__init__.py",
         "vgf/_passes/__init__.py",
+        "vgf/_passes/decompose_depthwise_conv1d_pass.py",
         "vgf/_passes/fuse_grid_sampler_flow_offset.py",
         "vgf/_passes/group_independent_custom_shaders.py",
         "vgf/_passes/insert_grid_sampler_grid_dequant_pass.py",
@@ -120,6 +121,7 @@ fbcode_target(
         "vgf/partitioner.py",
         "vgf/shaders/__init__.py",
         "vgf/shaders/grid_sampler.py",
+        "vgf/shaders/sdpa.py",
         "vgf/tosa_custom_sdpa.py",
     ],
     resources = [

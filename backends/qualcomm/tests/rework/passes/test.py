@@ -62,6 +62,18 @@ def test_canonicalize_conv(request, kwargs):
 
 @enumerate_backends()
 @repack_pass_fixtures
+def test_constant_folding(request, kwargs):
+    ConstantFolding.test(request, kwargs)  # noqa: F405
+
+
+@enumerate_backends()
+@repack_pass_fixtures
+def test_constant_folding_idempotent(request, kwargs):
+    ConstantFolding.test_idempotent(request, kwargs)  # noqa: F405
+
+
+@enumerate_backends()
+@repack_pass_fixtures
 def test_convert_bmm_to_matmul(request, kwargs):
     ConvertBmmToMatmul.test(request, kwargs)  # noqa: F405
 
@@ -316,6 +328,12 @@ def test_fixed_linear_keep_dim(request, kwargs):
     FixedLinearKeepDim.test(request, kwargs)  # noqa: F405
 
 
+@enumerate_backends_quantized()
+@repack_pass_fixtures
+def test_fold_parameter_splits(request, kwargs):
+    FoldParameterSplits.test(request, kwargs)  # noqa: F405
+
+
 @enumerate_backends()
 @repack_pass_fixtures
 def test_fold_qdq(request, kwargs):
@@ -407,6 +425,12 @@ def test_recompose_rms_norm(request, kwargs):
     RecomposeRmsNorm.test(request, kwargs)  # noqa: F405
 
 
+@enumerate_backends_quantized()
+@repack_pass_fixtures
+def test_recompose_rms_norm_annotation(request, kwargs):
+    RecomposeRmsNorm.test_annotation(request, kwargs)  # noqa: F405
+
+
 @enumerate_backends()
 @repack_pass_fixtures
 def test_remove_0d_tensor(request, kwargs):
@@ -435,6 +459,12 @@ def test_resolve_debug_handle(request, kwargs):
 @repack_pass_fixtures
 def test_seq_mse(request, kwargs):
     SeqMSE.test(request, kwargs)  # noqa: F405
+
+
+@enumerate_backends([QnnExecuTorchBackendType.kHtpBackend])
+@repack_pass_fixtures
+def test_tag_positional_sin_cos(request, kwargs):
+    TagPositionalSinCos.test(request, kwargs)  # noqa: F405
 
 
 @enumerate_backends_quantized()

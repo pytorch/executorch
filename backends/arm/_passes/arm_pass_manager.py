@@ -142,7 +142,7 @@ from executorch.backends.arm._passes import (  # type: ignore[attr-defined]
     InsertConstShapesPass,
     InsertControlFlowRescalesPass,
     InsertDataLayoutCastsPass,
-    InsertDynamicPaddingPass,
+    InsertExplicitPaddingPass,
     InsertInt32CastsAfterInt64PlaceholdersPass,
     InsertRescaleInt32Pass,
     InsertRescalePass,
@@ -153,6 +153,7 @@ from executorch.backends.arm._passes import (  # type: ignore[attr-defined]
     MatchArgDtypePass,
     MatchArgRanksPass,
     MoveDataMovementOpsToSmallerDtypePass,
+    NarrowIntegerElementwisePass,
     NormalizeDelegateIOLayoutPass,
     NormalizeIndexPutBoolIndexTensorPass,
     NormalizeIndexPutNoneIndicesPass,
@@ -160,6 +161,7 @@ from executorch.backends.arm._passes import (  # type: ignore[attr-defined]
     NormalizeTransformInputPlaceholdersPass,
     NormalizeWhileInitialArgsPass,
     PrepareGatherIndicesPass,
+    PrepareIntegerClampPass,
     PromoteBoolOperandsPass,
     PropagateViewCopyPermuteDownPass,
     PropagateViewCopyPermuteUpPass,
@@ -193,6 +195,7 @@ from executorch.backends.arm._passes import (  # type: ignore[attr-defined]
     RewriteUpsamplePass,
     ScalarsToAttributePass,
     SizeAdjustInputPass,
+    SplitQuantizedComparisonsPass,
     SymbolicToTosaShapesPass,
     UnsqueezeBeforeRepeatPass,
     UnsqueezeScalarPlaceholdersPass,
@@ -307,7 +310,10 @@ def clear_registered_pass_insertions() -> None:
 
 
 class ArmPassManager(ExportedProgramPassManager):
-    def __init__(self, compile_spec: ArmCompileSpec) -> None:
+    def __init__(
+        self,
+        compile_spec: ArmCompileSpec,
+    ) -> None:
         self.compile_spec = compile_spec
         self.tosa_spec = compile_spec.tosa_spec
         self._skip_pass_types: tuple[type, ...] = ()
@@ -498,7 +504,13 @@ class ArmPassManager(ExportedProgramPassManager):
         """Apply Arm passes before default ATen decompositions."""
         self._log_pipeline_config("pre-decomposition")
         config = self.compile_spec._get_pass_pipeline_config()
-        passes: list[ExportPass] = []
+        # Resolve shape-only dependencies before delegate inputs are chosen.
+        # Late conversion can leave an unused input, breaking the agreement
+        # between ExecuTorch's argument list and the compiled NPU program.
+        passes: list[ExportPass] = [
+            PrepareIntegerClampPass(exported_program),
+            ConvertFullLikeToFullPass(tfa_pass=True),
+        ]
 
         if config.sdpa_safe_softmax_guard is SDPASafeSoftmaxGuardPolicy.AUTO:
             passes.append(DecomposeSDPAWithRegularSoftmaxPass())
@@ -559,6 +571,13 @@ class ArmPassManager(ExportedProgramPassManager):
         # Allow subclasses to configure pass insertions before building pipeline
         self._configure_pass_insertions(exported_program)
 
+        split_comparison_passes = (
+            [SplitQuantizedComparisonsPass()]
+            if self.tosa_spec.support_integer()
+            and self.compile_spec._get_output_format() != "vgf"
+            else []
+        )
+
         # Node transformation passes (pre q/dq folding)
         self.add_passes(
             [
@@ -570,6 +589,7 @@ class ArmPassManager(ExportedProgramPassManager):
                 PrepareGatherIndicesPass(self.tosa_spec),
                 CanonicalizeGatherPass(),
                 ConvertToClampPass(),
+                *split_comparison_passes,
                 DecomposeTOSAUnsupportedClampPass(),
                 DecomposeGroupNormPass(),
                 DecomposeLayerNormPass(),
@@ -661,6 +681,7 @@ class ArmPassManager(ExportedProgramPassManager):
                 DecomposeIndexSelectToGatherPass(exported_program),
                 DecomposeStridedSliceCopyPass(),
                 DecomposeSliceScatterPass(),
+                NormalizeIndexPutNoneIndicesPass(),
                 AccumulateIndexPutPass(),
                 DecomposeIndexTensorToGatherPass(
                     exported_program,
@@ -692,7 +713,6 @@ class ArmPassManager(ExportedProgramPassManager):
             [
                 DecomposeNotEqualPass(),
                 DecomposeBoolEqualityPass(),
-                NormalizeIndexPutNoneIndicesPass(),
                 NormalizeIndexPutBoolIndexTensorPass(),
                 RewriteIndexPutPass(),
                 RewriteBoolBitwiseToLogicalPass(),
@@ -778,6 +798,13 @@ class ArmPassManager(ExportedProgramPassManager):
             ]
         )
 
+        # U85 has native INT32 comparisons; only U55 needs legalization.
+        narrow_elementwise_passes = (
+            [NarrowIntegerElementwisePass(exported_program)]
+            if self.tosa_spec.is_U55_subset
+            else []
+        )
+
         # Postprocessing/cleanup passes
         self.add_passes(
             [
@@ -786,7 +813,11 @@ class ArmPassManager(ExportedProgramPassManager):
                 FuseEqualPlaceholdersPass(exported_program),
                 NormalizeTransformInputPlaceholdersPass(exported_program),
                 ExirToTosaPass(exported_program),
-                InsertDynamicPaddingPass(),
+                InsertExplicitPaddingPass(
+                    large_stride_pool_padding=(
+                        self.compile_spec._get_pass_pipeline_config().large_stride_pool_padding
+                    )
+                ),
                 ResolveViewCopyInferredDimPass(),
                 SymbolicToTosaShapesPass(),
                 FuseConsecutiveConcatShapesPass(),
@@ -795,6 +826,9 @@ class ArmPassManager(ExportedProgramPassManager):
                 # fusing generated RESCALE users can corrupt distinct quantized paths.
                 FuseDuplicateUsersPass(),
                 InsertRescalePass(),
+                # Run after decompositions and rescale fusion so newly introduced
+                # INT32 elementwise operations receive the same legalization.
+                *narrow_elementwise_passes,
                 DeduplicateConstShapesPass(),
                 EnsureUniqueOutputNodesPass(),
             ]
@@ -903,6 +937,7 @@ class ArmPassManager(ExportedProgramPassManager):
                         tfa_pass=True,
                     ),
                     ConvertMinMaxPass(tfa_pass=True),
+                    NormalizeIndexPutNoneIndicesPass(tfa_pass=True),
                     AccumulateIndexPutPass(tfa_pass=True),
                     DecomposeMatmulPass(tfa_pass=True),
                     DecomposeMvDotPass(tfa_pass=True),

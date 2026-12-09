@@ -65,10 +65,8 @@
 // Requantize convention: this follows nnlib, i.e. a positive out_multiplier
 // scales positively. That matches the neighbouring 8-bit HiFi kernels
 // (op_quantized_fully_connected_out.cpp hands out_multiplier to nnlib
-// unchanged) and therefore the deployed per-tensor behaviour. Note it does
-// *not* bit-match the generic reference kernel, which applies
-// `-out_multiplier`; that discrepancy is pre-existing and independent of
-// packing - see the note in quantized_linear_packed.h.
+// unchanged) and the generic kernel, whose `-out_multiplier / (1 << 31)`
+// divides by INT_MIN.
 
 namespace impl {
 namespace HiFi {

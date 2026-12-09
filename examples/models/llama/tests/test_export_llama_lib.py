@@ -5,15 +5,22 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import importlib.util
+import itertools
+import json
 import os
 import tempfile
 import unittest
-from unittest.mock import patch
+import warnings
+from argparse import Namespace
+from importlib.resources import files
+from unittest.mock import Mock, patch
 
 import torch
 from executorch.devtools.backend_debug import get_delegation_info
 from executorch.devtools.etrecord import parse_etrecord
 from executorch.devtools.etrecord._etrecord import ETRecord
+from omegaconf import OmegaConf
 
 try:
     from executorch.backends.arm.quantizer.arm_quantizer import (
@@ -33,17 +40,29 @@ from executorch.examples.models.llama import export_llama_lib
 from executorch.examples.models.llama.export_llama_lib import (
     _export_llama,
     build_args_parser,
+    EXECUTORCH_DEFINED_MODELS,
     get_quantizer_and_quant_params,
+    TORCHTUNE_DEFINED_MODELS,
 )
 from executorch.examples.models.llama.source_transformation.custom_kv_cache import (
     StaticQuantizedKVCache,
 )
 from executorch.extension.llm.export.builder import LLMEdgeManager
 from executorch.extension.llm.export.config.llm_config import (
+    BaseConfig,
     LlmConfig,
     MethodConfig,
+    ModelType,
     Pt2eQuantize,
     VgfQuantizeScope,
+)
+from executorch.extension.llm.export.config.model_identity import (
+    LEGACY_MODEL_CLASS_TO_FAMILY,
+    MODEL_SPECS,
+    ModelFamily,
+)
+from executorch.extension.pybindings.portable_lib import (
+    _load_for_executorch_from_buffer,
 )
 
 UNWANTED_OPS = [
@@ -71,7 +90,333 @@ def _tiny_llm_builder():
     )
 
 
+def _llm_config(**base_options):
+    return LlmConfig(base=BaseConfig(**base_options))
+
+
+def _export_result(filename="qwen.pte"):
+    return Namespace(get_saved_pte_filename=lambda: filename)
+
+
 class ExportLlamaLibTest(unittest.TestCase):
+    def test_lfm3_model_identity_selectors(self):
+        cases = (
+            (["--model-id", "lfm3_1_7b"], "lfm3_1_7b"),
+            (["--model-family", "lfm3"], None),
+            (["--model", "lfm3_1_7b"], "lfm3_1_7b"),
+        )
+        for argv, model_id in cases:
+            with self.subTest(argv=argv), warnings.catch_warnings():
+                warnings.simplefilter("ignore", FutureWarning)
+                config = LlmConfig.from_args(build_args_parser().parse_args(argv))
+                self.assertIs(config.model_identity.family, ModelFamily.lfm3)
+                self.assertEqual(config.model_identity.model_id, model_id)
+        self.assertEqual(MODEL_SPECS["lfm3_1_7b"].hf_repo_id, "LiquidAI/LFM3-1.7B")
+
+    def test_lfm3_model_id_download_uses_shared_converter(self):
+        from executorch.examples.models.lfm3 import convert_weights
+
+        config = _llm_config(model_id="lfm3_1_7b", params="/tmp/params.json")
+        with (
+            patch.object(
+                export_llama_lib,
+                "download_and_convert_hf_checkpoint",
+                return_value="/tmp/lfm3.pth",
+            ) as download_checkpoint,
+            patch.object(
+                export_llama_lib, "_export_llama", return_value=_export_result()
+            ),
+        ):
+            export_llama_lib.export_llama(config)
+        download_checkpoint.assert_called_once_with(
+            "LiquidAI/LFM3-1.7B", convert_weights
+        )
+        self.assertEqual(config.base.checkpoint, "/tmp/lfm3.pth")
+
+    def test_exported_ring_only_metadata(self):
+        with (
+            files("executorch.examples.models.lfm3")
+            .joinpath("config/1_7b_config.json")
+            .open() as config_file
+        ):
+            lfm3_config = json.load(config_file)
+        lfm3_config.update(
+            dim=32,
+            hidden_dim=64,
+            n_heads=2,
+            n_kv_heads=1,
+            head_dim=16,
+            vocab_size=32,
+        )
+        for all_sliding in (False, True):
+            with (
+                self.subTest(all_sliding=all_sliding),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                config = dict(lfm3_config)
+                if all_sliding:
+                    config["layer_types"] = ["sliding_attention"] * config["n_layers"]
+                params_path = os.path.join(directory, "params.json")
+                with open(params_path, "w") as config_file:
+                    json.dump(config, config_file)
+                llm_config = LlmConfig()
+                llm_config.base.model_class = ModelType.lfm3_1_7b
+                llm_config.base.params = params_path
+                llm_config.base.metadata = '{"get_is_ring_only": true}'
+                llm_config.model.use_kv_cache = True
+                llm_config.export.max_seq_length = 256
+                llm_config.export.max_context_length = 1024
+                metadata = export_llama_lib._prepare_for_llama_export(
+                    llm_config
+                ).metadata
+                self.assertIs(metadata["get_is_ring_only"], all_sliding)
+                builder = _tiny_llm_builder()
+                builder.metadata.update(metadata)
+                program = (
+                    builder.export().to_edge_transform_and_lower([]).to_executorch()
+                )
+                module = _load_for_executorch_from_buffer(program.export_program.buffer)
+                self.assertEqual(
+                    module.run_method("get_is_ring_only", ()), [all_sliding]
+                )
+
+    def test_ring_only_metadata_uses_prepared_caches(self):
+        params = {
+            "dim": 32,
+            "hidden_dim": 64,
+            "n_heads": 2,
+            "n_kv_heads": 1,
+            "n_layers": 2,
+            "vocab_size": 32,
+        }
+        cases = (
+            ([8], False, None, False, True),
+            ([8, 0], False, None, False, False),
+            ([8], True, None, False, False),
+            (None, False, "0,8", False, True),
+            (None, False, "0,8", True, False),
+        )
+        for pattern, coreml, sink, quantized, expected in cases:
+            with (
+                self.subTest(
+                    pattern=pattern, coreml=coreml, sink=sink, quantized=quantized
+                ),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                params_path = os.path.join(directory, "params.json")
+                with open(params_path, "w") as config_file:
+                    json.dump(params, config_file)
+                llm_config = LlmConfig()
+                llm_config.base.params = params_path
+                llm_config.model.use_kv_cache = True
+                llm_config.model.enable_dynamic_shape = False
+                llm_config.model.local_global_attention = pattern
+                llm_config.model.use_attention_sink = sink
+                llm_config.model.quantize_kv_cache = quantized
+                llm_config.backend.coreml.enabled = coreml
+                llm_config.export.max_seq_length = 8
+                llm_config.export.max_context_length = 32
+                prepared = export_llama_lib._prepare_for_llama_export(llm_config)
+                self.assertIs(prepared.metadata["get_is_ring_only"], expected)
+
+    def test_cuda_config_is_opt_in_and_routes_to_cuda(self):
+        from omegaconf import OmegaConf
+
+        config = OmegaConf.structured(LlmConfig)
+        self.assertFalse(config.backend.cuda.enabled)
+        for flag in (
+            "max_autotune",
+            "autotune_at_compile_time",
+            "cuda_graph_autotune_timing",
+        ):
+            self.assertIsNone(config.backend.cuda[flag])
+        config = OmegaConf.to_object(
+            OmegaConf.merge(
+                config,
+                {"backend": {"cuda": {"enabled": True, "max_autotune": False}}},
+            )
+        )
+        config.debug.generate_etrecord = True
+        with (
+            patch.object(export_llama_lib, "_prepare_for_llama_export"),
+            patch.object(export_llama_lib, "_to_edge_and_lower_llama_cuda") as lowering,
+        ):
+            _export_llama(config)
+        lowering.assert_called_once()
+        self.assertFalse(lowering.call_args.kwargs["max_autotune"])
+        self.assertTrue(lowering.call_args.kwargs["generate_etrecord"])
+        self.assertIsNone(lowering.call_args.kwargs["autotune_at_compile_time"])
+        self.assertIsNone(lowering.call_args.kwargs["cuda_graph_autotune_timing"])
+
+    def test_cuda_disabled_preserves_xnnpack_route(self):
+        config = LlmConfig()
+        config.backend.cuda.enabled = False
+        config.backend.xnnpack.enabled = True
+        with (
+            patch.object(export_llama_lib, "_prepare_for_llama_export"),
+            patch.object(
+                export_llama_lib, "_to_edge_and_lower_llama_xnnpack"
+            ) as lowering,
+        ):
+            _export_llama(config)
+        lowering.assert_called_once()
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("triton") is not None,
+        "needs triton for the CUDA backend",
+    )
+    def test_cuda_autotune_compile_specs(self):
+        from executorch.backends.cuda.cuda_backend import (
+            CUDA_GRAPH_AUTOTUNE_TIMING_COMPILE_SPEC,
+            CudaBackend,
+        )
+
+        for max_tune, compile_tune, graph_timing in itertools.product(
+            (None, False, True), repeat=3
+        ):
+            with (
+                self.subTest(options=(max_tune, compile_tune, graph_timing)),
+                patch.dict(os.environ),
+            ):
+                builder = Mock()
+                export_llama_lib._to_edge_and_lower_llama_cuda(
+                    builder,
+                    [],
+                    max_autotune=max_tune,
+                    autotune_at_compile_time=compile_tune,
+                    cuda_graph_autotune_timing=graph_timing,
+                    generate_etrecord=False,
+                )
+                partitioner = builder.to_edge_transform_and_lower.call_args.args[0][0]
+                compile_specs = partitioner.delegation_spec.compile_specs
+                specs = {s.key: s.value for s in compile_specs}
+                self.assertEqual(specs["method_name"], b"forward")
+                self.assertEqual(specs["target_device"], b"cuda:0")
+                for key, enabled in (
+                    ("max_autotune", max_tune),
+                    ("autotune_at_compile_time", compile_tune),
+                    (CUDA_GRAPH_AUTOTUNE_TIMING_COMPILE_SPEC, graph_timing),
+                ):
+                    if enabled is None:
+                        self.assertNotIn(key, specs)
+                    else:
+                        self.assertEqual(specs[key], b"ON" if enabled else b"OFF")
+                if (max_tune, compile_tune, graph_timing) == (None, None, None):
+                    self.assertEqual(set(specs), {"method_name", "target_device"})
+                options = CudaBackend.get_aoti_compile_options(compile_specs)
+                self.assertEqual(
+                    options["max_autotune"], True if max_tune is None else max_tune
+                )
+                self.assertEqual(
+                    options["triton.autotune_at_compile_time"],
+                    (
+                        torch._inductor.config.triton.autotune_at_compile_time
+                        is not False
+                        if compile_tune is None
+                        else compile_tune
+                    ),
+                )
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("triton") is not None,
+        "needs triton for the CUDA backend",
+    )
+    def test_cuda_forwards_etrecord_flag_to_edge_export(self):
+        builder = _tiny_llm_builder()
+        self.assertFalse(builder.generate_etrecord)
+        with (
+            patch(
+                "executorch.extension.llm.export.builder.to_edge_transform_and_lower"
+            ) as lowering,
+            patch("executorch.backends.cuda.cuda_partitioner.CudaPartitioner"),
+        ):
+            export_llama_lib._to_edge_and_lower_llama_cuda(
+                builder,
+                [],
+                max_autotune=None,
+                autotune_at_compile_time=None,
+                cuda_graph_autotune_timing=None,
+                generate_etrecord=True,
+            )
+        self.assertTrue(lowering.call_args.kwargs["generate_etrecord"])
+
+    def test_cuda_rejects_incompatible_export_options(self):
+        for backend in (
+            "xnnpack",
+            "coreml",
+            "vulkan",
+            "qnn",
+            "openvino",
+            "tosa",
+            "ethosu",
+            "vgf",
+            "mlx",
+            "samsung",
+        ):
+            with self.subTest(backend=backend):
+                config = LlmConfig()
+                config.backend.cuda.enabled = True
+                getattr(config.backend, backend).enabled = True
+                with self.assertRaisesRegex(ValueError, "another backend"):
+                    export_llama_lib._validate_args(config)
+        for option, expected_error in (
+            ("pt2e", "PT2E"),
+            ("multimethod", "single method"),
+            ("custom_sdpa", "ATen SDPA"),
+            ("foundation_weights_file", "foundation/LoRA"),
+            ("lora_weights_file", "foundation/LoRA"),
+        ):
+            with self.subTest(option=option):
+                config = LlmConfig()
+                config.backend.cuda.enabled = True
+                if option == "pt2e":
+                    config.quantization.pt2e_quantize = Pt2eQuantize.xnnpack_dynamic
+                elif option == "multimethod":
+                    config.multimethod.methods = [MethodConfig(method_name="forward")]
+                elif option == "custom_sdpa":
+                    config.model.use_sdpa_with_kv_cache = True
+                elif option == "foundation_weights_file":
+                    config.export.foundation_weights_file = "foundation.ptd"
+                else:
+                    config.export.lora_weights_file = "adapter.ptd"
+                with self.assertRaisesRegex(ValueError, expected_error):
+                    export_llama_lib._validate_args(config)
+
+    def test_cuda_rejects_cpu_quantization_before_model_preparation(self):
+        for setting, expected_error in (
+            ("quantize_kv_cache", "quantized KV caches"),
+            ("static_quantize_kv_cache", "quantized KV caches"),
+            ("torchao_linear", "backend.torchao CPU kernels"),
+            ("torchao_embedding", "backend.torchao CPU kernels"),
+            ("qmode", "qmode and embedding_quantize"),
+            ("embedding_quantize", "qmode and embedding_quantize"),
+        ):
+            with self.subTest(setting=setting):
+                config = LlmConfig()
+                config.backend.cuda.enabled = True
+                config.model.use_kv_cache = True
+                if setting == "quantize_kv_cache":
+                    config.model.quantize_kv_cache = True
+                elif setting == "static_quantize_kv_cache":
+                    config.model.static_quantize_kv_cache = True
+                    config.model.enable_dynamic_shape = False
+                elif setting == "torchao_linear":
+                    config.backend.torchao.use_torchao_kernels_linear = True
+                elif setting == "torchao_embedding":
+                    config.backend.torchao.use_torchao_kernels_tied_embedding = True
+                elif setting == "qmode":
+                    config.quantization.qmode = "4w"
+                else:
+                    config.quantization.embedding_quantize = "4,32"
+                with patch.object(
+                    export_llama_lib, "_prepare_for_llama_export"
+                ) as prepare:
+                    with self.assertRaisesRegex(ValueError, expected_error):
+                        _export_llama(config)
+                    prepare.assert_not_called()
+                config.backend.cuda.enabled = False
+                export_llama_lib._validate_args(config)
+
     def test_reset_vgf_static_kv_buffers_handles_buffer_persistence(self):
         class Model(torch.nn.Module):
             def __init__(self, persistent):
@@ -123,7 +468,7 @@ class ExportLlamaLibTest(unittest.TestCase):
                     storage = exported.state_dict if persistent else exported.constants
                     self.assertGreater(storage[name].count_nonzero().item(), 0)
 
-                export_llama_lib._reset_vgf_static_kv_buffers(builder)
+                export_llama_lib._reset_vgf_mutable_buffers(builder)
 
                 module = builder.pre_autograd_graph_module
                 for name in names:
@@ -140,11 +485,13 @@ class ExportLlamaLibTest(unittest.TestCase):
                 torch.testing.assert_close(k, expected)
                 torch.testing.assert_close(v, expected * 2)
 
-    def test_reset_vgf_static_kv_buffers_rejects_non_int8_buffers(self):
+    def test_reset_vgf_mutable_buffers_rejects_unsupported_dtype(self):
         class Model(torch.nn.Module):
             def __init__(self, persistent):
                 super().__init__()
-                self.register_buffer("cache", torch.ones(2), persistent=persistent)
+                self.register_buffer(
+                    "cache", torch.ones(2, dtype=torch.int16), persistent=persistent
+                )
 
             def forward(self, value):
                 self.cache.copy_(value)
@@ -157,10 +504,351 @@ class ExportLlamaLibTest(unittest.TestCase):
                     modelname="float_kv",
                     max_seq_len=1,
                     use_kv_cache=True,
-                    example_inputs=(torch.ones(2),),
+                    example_inputs=(torch.ones(2, dtype=torch.int16),),
                 ).export()
                 with self.assertRaisesRegex(ValueError, "must use torch.int8"):
-                    export_llama_lib._reset_vgf_static_kv_buffers(builder)
+                    export_llama_lib._reset_vgf_mutable_buffers(builder)
+
+    def test_new_model_identity_cli_args(self):
+        args = build_args_parser().parse_args(["--model-id", "qwen2_5_0_5b"])
+
+        llm_config = LlmConfig.from_args(args)
+
+        self.assertIsNone(llm_config.base.model_family)
+        self.assertEqual(llm_config.base.model_id, "qwen2_5_0_5b")
+        self.assertIs(llm_config.model_identity.family, ModelFamily.qwen2_5)
+
+    def test_model_family_cli_arg_cannot_be_combined_with_model_id(self):
+        args = build_args_parser().parse_args(
+            ["--model-family", "qwen2_5", "--model-id", "qwen2_5_0_5b"]
+        )
+
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            LlmConfig.from_args(args)
+
+    def test_empty_model_id_from_args_is_rejected(self):
+        args = Namespace(model=None, model_family=None, model_id="")
+
+        with self.assertRaisesRegex(ValueError, "Unknown model_id ''"):
+            LlmConfig.from_args(args)
+
+    def test_legacy_model_choices_are_derived_from_legacy_mappings(self):
+        expected_executorch_models = [
+            model_class
+            for model_class, model_family in LEGACY_MODEL_CLASS_TO_FAMILY.items()
+            if model_family in export_llama_lib.EXECUTORCH_DEFINED_MODEL_FAMILIES
+        ]
+        expected_torchtune_models = [
+            model_class
+            for model_class, model_family in LEGACY_MODEL_CLASS_TO_FAMILY.items()
+            if model_family in export_llama_lib.TORCHTUNE_DEFINED_MODEL_FAMILIES
+        ]
+
+        self.assertEqual(EXECUTORCH_DEFINED_MODELS, expected_executorch_models)
+        self.assertEqual(TORCHTUNE_DEFINED_MODELS, expected_torchtune_models)
+
+    def test_registered_model_families_have_eager_routes(self):
+        registered_families = {spec.family for spec in MODEL_SPECS.values()}
+        eager_families = set(
+            export_llama_lib.EXECUTORCH_DEFINED_MODEL_FAMILIES
+            + export_llama_lib.TORCHTUNE_DEFINED_MODEL_FAMILIES
+        )
+
+        self.assertTrue(registered_families <= eager_families)
+        hf_model_families = {
+            spec.family for spec in MODEL_SPECS.values() if spec.hf_repo_id is not None
+        }
+        for model_family in hf_model_families:
+            with self.subTest(model_family=model_family):
+                self.assertTrue(
+                    callable(export_llama_lib._get_hf_weight_converter(model_family))
+                )
+
+    def test_legacy_model_cli_arg_warns(self):
+        args = build_args_parser().parse_args(["--model", "qwen3_0_6b"])
+
+        with self.assertWarnsRegex(
+            FutureWarning,
+            r"base\.model_class is deprecated and will be removed "
+            r"in a future release\. Use base\.model_id, or "
+            r"base\.model_family with base\.checkpoint for local models\.",
+        ):
+            llm_config = LlmConfig.from_args(args)
+
+        self.assertEqual(llm_config.base.model_class, ModelType.qwen3_0_6b)
+
+    def test_legacy_model_cli_arg_cannot_be_combined_with_new_model_fields(self):
+        args = build_args_parser().parse_args(
+            ["--model", "qwen3_0_6b", "--model-family", "qwen3"]
+        )
+
+        with self.assertRaisesRegex(ValueError, "base.model_class cannot be used"):
+            LlmConfig.from_args(args)
+
+    def test_model_family_selects_code_path_and_model_id_names_output(self):
+        model = Namespace(
+            max_seq_len=128,
+            max_context_len=128,
+            n_layers=2,
+            vocab_size=128,
+            num_kv_shared_layers=0,
+        )
+        cases = (
+            ({"model_id": "qwen2_5_0_5b"}, "qwen2_5_0_5b"),
+            ({"model_class": ModelType.static_llama}, "llama3_2"),
+        )
+        for selectors, expected_name in cases:
+            with self.subTest(selectors=selectors), warnings.catch_warnings():
+                warnings.simplefilter("ignore", FutureWarning)
+                llm_config = _llm_config(**selectors)
+                with patch.object(
+                    export_llama_lib.EagerModelFactory,
+                    "create_model",
+                    return_value=(model, (), {}, None),
+                ) as create_model:
+                    manager = export_llama_lib._load_llama_model(llm_config)
+
+                create_model.assert_called_once_with(
+                    "llama", "Llama2Model", llm_config=llm_config
+                )
+                self.assertEqual(manager.modelname, expected_name)
+
+    def test_mutated_identity_is_checked_before_download_or_export(self):
+        llm_config = _llm_config(model_id="qwen2_5_0_5b", params="/tmp/params.json")
+        llm_config.base.model_id = "unknown_model"
+        with (
+            patch.object(
+                export_llama_lib, "download_and_convert_hf_checkpoint"
+            ) as download_checkpoint,
+            patch.object(export_llama_lib, "_export_llama") as export_model,
+            self.assertRaisesRegex(ValueError, "Unknown model_id"),
+        ):
+            export_llama_lib.export_llama(llm_config)
+        download_checkpoint.assert_not_called()
+        export_model.assert_not_called()
+
+    def test_model_id_drives_download(self):
+        llm_config = _llm_config(
+            model_id="qwen2_5_0_5b",
+            params="/tmp/params.json",
+        )
+
+        with (
+            patch.object(
+                export_llama_lib,
+                "_get_hf_weight_converter",
+                return_value="convert_weights",
+            ) as get_converter,
+            patch.object(
+                export_llama_lib,
+                "download_and_convert_hf_checkpoint",
+                return_value="/tmp/qwen.pth",
+            ) as download_checkpoint,
+            patch.object(
+                export_llama_lib, "_export_llama", return_value=_export_result()
+            ),
+        ):
+            self.assertEqual(export_llama_lib.export_llama(llm_config), "qwen.pte")
+
+        self.assertEqual(llm_config.base.checkpoint, "/tmp/qwen.pth")
+        get_converter.assert_called_once_with(ModelFamily.qwen2_5)
+        self.assertEqual(download_checkpoint.call_args.args[0], "Qwen/Qwen2.5-0.5B")
+        self.assertEqual(download_checkpoint.call_args.args[1], "convert_weights")
+
+    def test_hf_model_id_requires_params_before_download(self):
+        llm_config = _llm_config(model_id="qwen2_5_0_5b")
+
+        with patch.object(
+            export_llama_lib, "download_and_convert_hf_checkpoint"
+        ) as download_checkpoint:
+            with self.assertRaisesRegex(
+                ValueError,
+                r"base\.model_id 'qwen2_5_0_5b' requires base\.params",
+            ):
+                export_llama_lib.export_llama(llm_config)
+
+        download_checkpoint.assert_not_called()
+
+    def test_hf_model_id_with_local_checkpoint_requires_params(self):
+        llm_config = _llm_config(model_id="qwen2_5_0_5b", checkpoint="/tmp/local.pth")
+
+        with (
+            patch.object(
+                export_llama_lib, "download_and_convert_hf_checkpoint"
+            ) as download_checkpoint,
+            patch.object(export_llama_lib, "_export_llama") as export_model,
+            self.assertRaisesRegex(
+                ValueError,
+                r"base\.model_id 'qwen2_5_0_5b' requires base\.params",
+            ),
+        ):
+            export_llama_lib.export_llama(llm_config)
+
+        download_checkpoint.assert_not_called()
+        export_model.assert_not_called()
+
+    def test_local_only_model_id_requires_checkpoint(self):
+        for model_id in (
+            "stories110m",
+            "llama3_2_1b_instruct",
+            "llama3_2_3b_instruct",
+        ):
+            with self.subTest(model_id=model_id):
+                llm_config = _llm_config(model_id=model_id)
+
+                with self.assertRaisesRegex(
+                    ValueError,
+                    rf"base\.model_id {model_id!r} has no linked Hugging Face repository",
+                ):
+                    export_llama_lib.export_llama(llm_config)
+
+    def test_local_only_model_id_uses_checkpoint(self):
+        llm_config = _llm_config(
+            model_id="llama3_2_1b_instruct",
+            checkpoint="/tmp/local.pth",
+            params="/tmp/params.json",
+        )
+
+        with (
+            patch.object(
+                export_llama_lib, "download_and_convert_hf_checkpoint"
+            ) as download_checkpoint,
+            patch.object(
+                export_llama_lib, "_export_llama", return_value=_export_result()
+            ),
+        ):
+            self.assertEqual(export_llama_lib.export_llama(llm_config), "qwen.pte")
+
+        download_checkpoint.assert_not_called()
+
+    def test_local_only_model_id_requires_params(self):
+        for model_id in (
+            "stories110m",
+            "llama3_2_1b_instruct",
+            "llama3_2_3b_instruct",
+        ):
+            with self.subTest(model_id=model_id):
+                llm_config = _llm_config(
+                    model_id=model_id,
+                    checkpoint="/tmp/local.pth",
+                )
+
+                with self.assertRaisesRegex(
+                    ValueError,
+                    rf"base\.model_id {model_id!r} requires base\.params",
+                ):
+                    export_llama_lib.export_llama(llm_config)
+
+    def test_legacy_hf_model_class_requires_params_before_download(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FutureWarning)
+            llm_config = _llm_config(model_class=ModelType.qwen3_0_6b)
+
+        with patch.object(
+            export_llama_lib, "download_and_convert_hf_checkpoint"
+        ) as download_checkpoint:
+            with self.assertRaisesRegex(
+                ValueError,
+                r"base\.model_id 'qwen3_0_6b' requires base\.params",
+            ):
+                export_llama_lib.export_llama(llm_config)
+
+        download_checkpoint.assert_not_called()
+
+    def test_legacy_stories_model_class_requires_local_inputs(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FutureWarning)
+            llm_config = _llm_config(model_class=ModelType.stories110m)
+
+        with self.assertRaisesRegex(
+            ValueError,
+            r"base\.model_id 'stories110m'.*Provide base\.checkpoint",
+        ):
+            export_llama_lib.export_llama(llm_config)
+
+        llm_config.base.checkpoint = "/tmp/local.pth"
+        with self.assertRaisesRegex(
+            ValueError,
+            r"base\.model_id 'stories110m' requires base\.params",
+        ):
+            export_llama_lib.export_llama(llm_config)
+
+    def test_checkpoint_overrides_model_id_download(self):
+        llm_config = _llm_config(
+            model_id="qwen2_5_0_5b",
+            checkpoint="/tmp/local.pth",
+            params="/tmp/params.json",
+        )
+
+        with (
+            patch.object(
+                export_llama_lib, "download_and_convert_hf_checkpoint"
+            ) as download_checkpoint,
+            patch.object(
+                export_llama_lib, "_export_llama", return_value=_export_result()
+            ),
+        ):
+            self.assertEqual(export_llama_lib.export_llama(llm_config), "qwen.pte")
+
+        download_checkpoint.assert_not_called()
+
+    def test_custom_local_checkpoint_uses_model_family_without_model_id(self):
+        llm_config = _llm_config(
+            model_family=ModelFamily.qwen3,
+            checkpoint="/tmp/custom.pth",
+        )
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            with (
+                patch.object(
+                    export_llama_lib, "download_and_convert_hf_checkpoint"
+                ) as download_checkpoint,
+                patch.object(
+                    export_llama_lib,
+                    "_export_llama",
+                    return_value=_export_result(),
+                ),
+            ):
+                self.assertEqual(export_llama_lib.export_llama(llm_config), "qwen.pte")
+
+        download_checkpoint.assert_not_called()
+
+    def test_model_family_without_weights_warns(self):
+        llm_config = _llm_config(model_family=ModelFamily.qwen2_5)
+
+        with (
+            patch.object(
+                export_llama_lib, "_export_llama", return_value=_export_result()
+            ),
+            self.assertWarnsRegex(UserWarning, "randomly initialized weights"),
+        ):
+            self.assertEqual(export_llama_lib.export_llama(llm_config), "qwen.pte")
+
+    def test_empty_model_identity_without_weights_warns(self):
+        llm_config = _llm_config()
+
+        with (
+            patch.object(
+                export_llama_lib, "_export_llama", return_value=_export_result()
+            ),
+            self.assertWarnsRegex(UserWarning, "randomly initialized weights"),
+        ):
+            self.assertEqual(export_llama_lib.export_llama(llm_config), "qwen.pte")
+
+    def test_legacy_dict_config_is_supported(self):
+        llm_config = OmegaConf.create({"base": {"model_class": "llama3"}})
+
+        with patch.object(
+            export_llama_lib, "_export_llama", return_value=_export_result("llama.pte")
+        ):
+            with self.assertWarnsRegex(
+                FutureWarning,
+                r"base\.model_class is deprecated and will be removed "
+                r"in a future release\. Use base\.model_id, or "
+                r"base\.model_family with base\.checkpoint for local models\.",
+            ):
+                self.assertEqual(export_llama_lib.export_llama(llm_config), "llama.pte")
 
     def _assert_routes_to(self, lowering, coreml=False, vulkan=False, qnn=False):
         """Assert which lowering an export routes to, without running one."""
@@ -179,9 +867,10 @@ class ExportLlamaLibTest(unittest.TestCase):
 
         # Routing is decided before the model is touched, so the export is stubbed out: without
         # this each case traces and lowers the whole model to check one branch.
-        with patch.object(
-            export_llama_lib, lowering, side_effect=Reached
-        ) as target, patch.object(export_llama_lib, "_prepare_for_llama_export"):
+        with (
+            patch.object(export_llama_lib, lowering, side_effect=Reached) as target,
+            patch.object(export_llama_lib, "_prepare_for_llama_export"),
+        ):
             with self.assertRaises(Reached):
                 _export_llama(llm_config)
         target.assert_called_once()
@@ -273,7 +962,10 @@ class ExportLlamaLibTest(unittest.TestCase):
         A `.pte` output name is used as the path verbatim, so `output_dir` points somewhere
         else here: a record keyed off `output_dir` would separate it from the model.
         """
-        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as elsewhere:
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            tempfile.TemporaryDirectory() as elsewhere,
+        ):
             self.assertEqual(
                 self._run_tiny_export(
                     generate_etrecord=True, directory=directory, output_dir=elsewhere

@@ -178,6 +178,7 @@ set(all_test_sources
     "op_atanh_test.cpp"
     "op_avg_pool1d_test.cpp"
     "op_avg_pool2d_test.cpp"
+    "op_avg_pool3d_test.cpp"
     "op_bitwise_and_test.cpp"
     "op_bitwise_left_shift_test.cpp"
     "op_bitwise_not_test.cpp"
@@ -297,6 +298,7 @@ set(all_test_sources
     "op_slice_scatter_test.cpp"
     "op_slice_copy_test.cpp"
     "op_softmax_test.cpp"
+    "op_sort_test.cpp"
     "op_split_copy_test.cpp"
     "op_split_with_sizes_copy_test.cpp"
     "op_sqrt_test.cpp"
@@ -369,10 +371,12 @@ if(EXECUTORCH_BUILD_KERNELS_OPTIMIZED)
       "op_mul_test.cpp"
       "op_native_layer_norm_test.cpp"
       "op_neg_test.cpp"
+      "op_sort_test.cpp"
       "op_sub_test.cpp"
       "op_sum_test.cpp"
       "op_where_test.cpp"
       "UnaryUfuncRealHBBF16ToFloatHBF16Test.cpp"
+      "${EXECUTORCH_ROOT}/kernels/optimized/test/complex_binary_broadcast_test.cpp"
       ${CMAKE_CURRENT_BINARY_DIR}/include/optimized/executorch/kernels/test/supported_features.cpp
   )
 

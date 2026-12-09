@@ -12,6 +12,9 @@
 
 namespace vkcompute {
 
+// A positive weight_tile_n4 selects the weight panel variants, which read a
+// buffer weight packed into panels by prepack_fp_linear_weight with the same
+// tile_n4.
 void add_linear_tiled_node(
     ComputeGraph& graph,
     const ValueRef input,
@@ -21,6 +24,7 @@ void add_linear_tiled_node(
     const ValueRef out,
     int32_t weight_B = 1,
     float alpha = 1.0f,
-    float beta = 1.0f);
+    float beta = 1.0f,
+    int32_t weight_tile_n4 = 0);
 
 } // namespace vkcompute

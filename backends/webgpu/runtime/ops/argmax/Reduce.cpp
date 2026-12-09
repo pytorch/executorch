@@ -149,7 +149,7 @@ void arg_reduce_impl(
         p.num_rows = rows;
         p.reduce_size = rsize;
         p.is_argmin = is_argmin;
-        wgpuQueueWriteBuffer(g.queue(), params_buf, 0, &p, sizeof(p));
+        g.write_params(params_buf, 0, &p, sizeof(p));
         const utils::WgCount wgc = utils::compute_2d_workgroup_count(
             g.device(), rows, 1, "arg_reduce");
         g.dispatch_at(dispatch_idx).workgroup_count_x = wgc.x;

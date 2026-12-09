@@ -9,6 +9,7 @@ pyyaml  # Imported by the kernel codegen tools.
 # SentencePiece builds from source on 3.15 with build isolation disabled.
 pybind11>=3.1.0; python_version >= "3.15"
 setuptools>=77.0.3  # For building the pip package contents.
+sentencepiece==0.2.2; platform_system == "Linux" and (platform_machine == "aarch64" or platform_machine == "arm64")
 wheel  # For building the pip package archive.
 zstd  # Imported by resolve_buck.py.
 certifi  # Imported by resolve_buck.py.
@@ -20,6 +21,7 @@ pytest>=7.3.0,<9.0
 pytest-xdist
 pytest-rerunfailures==14.0
 pytest-json-report
+filelock # For file writes during parallelized PyTest runs.
 gguf  # For extension/llm/export/test/test_gguf.py (GGUF Q4_K/Q6_K dequant tests).
 # Needed only by tests and development tools, so the executorch package does not depend on them.
 expecttest
