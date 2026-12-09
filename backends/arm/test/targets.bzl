@@ -195,6 +195,7 @@ def define_arm_tests():
             ] if test_file in (
                 "misc/test_tosa_mx_tensor.py",
                 "misc/tosa_dialect/test_data_layout_ops.py",
+                "misc/tosa_dialect/test_tosa_resize.py",
             ) else []) + ([
                 "//executorch/extension/llm/custom_ops:custom_ops_aot_py",
             ] if preload_custom_sdpa else []) + ([
