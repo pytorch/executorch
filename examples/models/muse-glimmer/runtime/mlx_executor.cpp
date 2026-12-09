@@ -218,6 +218,7 @@ runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
     cache::CacheConfig cache_config{};
     // Each cache shares one logical token budget across all sessions.
     cache_config.capacity = config.max_sessions * session_capacity;
+    cache_config.max_sequence_tokens = session_capacity;
     cache_config.kv_dtype = static_cast<int>(dtype);
     cache_config.max_write = static_cast<int>(width);
     std::unique_ptr<DFlash> dflash;
