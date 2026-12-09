@@ -39,9 +39,6 @@ class TestGroupPartitioner(unittest.TestCase):
                 "relu",
             }
 
-        def add_supported_node(self, node_name):
-            self.supported_nodes.add(node_name)
-
         def add_supported_nodes(self, node_names):
             self.supported_nodes.update(node_names)
 
@@ -1066,12 +1063,10 @@ class TestGroupPartitioner(unittest.TestCase):
         x = self.create_input()
         exported_program = self.export_program(model, x)
 
-        # Create operator support with tanh as allowed single node partition op
         op_support = self.TestOperatorSupport()
-        op_support.add_supported_node("tanh_1")
 
         # Define allowed single node partition ops
-        allowed_single_node_partition_ops = ["tanh_1"]
+        allowed_single_node_partition_ops = ["torch.ops.aten.tanh.default"]
 
         # Create both partitioners with allows_single_node_partition=False but specific ops allowed
         group_partitioner = GroupBasedPartitioner(
@@ -1097,6 +1092,9 @@ class TestGroupPartitioner(unittest.TestCase):
         self.assertTrue(
             self.compare_partitions(group_partitions, capability_partitions),
             "GroupBasedPartitioner and CapabilityBasedPartitioner should produce the same partitions",
+        )
+        self.assertEqual(
+            [[n.name for n in p.nodes] for p in group_partitions], [["tanh"]]
         )
 
     def test_with_complex_dependency_cycles(self):
@@ -1834,12 +1832,13 @@ class TestGroupPartitioner(unittest.TestCase):
         def partition(graph_module):
             return GroupBasedPartitioner(graph_module, support).propose_partitions()
 
-        # The old sets alone took about 40 MB on the chains.
+        # The parent's sets of downstream nodes took about 21 MiB on the chains.
         cases = {
             # Each run of adds between two subs becomes one partition.
             "chain": (chain, [99] * 10, 8 * 2**20),
             "long_chain": (long_chain, [1000], 8 * 2**20),
-            "wide": (wide, [2], 8 * 2**20),
+            # Peaks at about 0.6 MiB, and at about 3.5 MiB with the parent's sets.
+            "wide": (wide, [2], 2 * 2**20),
             # Nothing to merge, so nothing is built.
             "single": (single, [], 2**20),
         }
@@ -1851,6 +1850,128 @@ class TestGroupPartitioner(unittest.TestCase):
                     sorted(len(p.nodes) for p in partitions), partition_sizes
                 )
                 self.assertLess(peak, budget)
+
+    def test_inherited_methods(self):
+        """
+        Test that the methods of CapabilityBasedPartitioner, including its
+        propose_partitions, work on a GroupBasedPartitioner, whose constructor
+        stands in for the parent's.
+        """
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        x = graph.call_function(torch.ops.aten.view.default, (x, [4]))
+        x = graph.call_function(torch.ops.aten.add.Tensor, (x, x))
+        x = graph.call_function(torch.ops.aten.view.default, (x, [2, 2]))
+        graph.output(x)
+        graph_module = torch.fx.GraphModule(torch.nn.Module(), graph)
+        support = create_op_support(lambda _, node: node.op == "call_function")
+
+        def without_bookends(**kwargs):
+            partitioner = GroupBasedPartitioner(
+                graph_module, support, allows_single_node_partition=True, **kwargs
+            )
+            partitions = partitioner.propose_partitions()
+            partitioner.remove_bookend_non_compute_ops(partitions)
+            return [sorted(str(n.target) for n in p.nodes) for p in partitions]
+
+        self.assertEqual(
+            without_bookends(),
+            [["aten.add.Tensor", "aten.view.default", "aten.view.default"]],
+        )
+        self.assertEqual(
+            without_bookends(non_compute_ops=["torch.ops.aten.view.default"]),
+            [["aten.add.Tensor"]],
+        )
+
+        partitioner = GroupBasedPartitioner(
+            graph_module, support, allows_single_node_partition=True
+        )
+        self.assertEqual(
+            [
+                sorted(str(n.target) for n in p.nodes)
+                for p in CapabilityBasedPartitioner.propose_partitions(partitioner)
+            ],
+            [["aten.add.Tensor", "aten.view.default", "aten.view.default"]],
+        )
+
+        fused = GroupBasedPartitioner(
+            graph_module, support, allows_single_node_partition=True
+        ).partition_and_fuse()
+        self.assertEqual(
+            [n.op for n in fused.graph.nodes], ["placeholder", "call_module", "output"]
+        )
+
+        # An add, 2 unsupported nodes and another add, so direct users are not
+        # enough to see the cycle, plus 2 independent branches: the result
+        # depends on the full dependency sets and on horizontal fusion.
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        y = graph.call_function(torch.ops.aten.add.Tensor, (x, x))
+        y = graph.call_function(torch.ops.aten.sin.default, (y,))
+        y = graph.call_function(torch.ops.aten.cos.default, (y,))
+        y = graph.call_function(torch.ops.aten.add.Tensor, (y, y))
+        relu = graph.call_function(torch.ops.aten.relu.default, (x,))
+        tanh = graph.call_function(torch.ops.aten.tanh.default, (x,))
+        graph.output((y, relu, tanh))
+        graph_module = torch.fx.GraphModule(torch.nn.Module(), graph)
+        unsupported = {torch.ops.aten.sin.default, torch.ops.aten.cos.default}
+        support = create_op_support(
+            lambda _, node: node.op == "call_function"
+            and node.target not in unsupported
+        )
+        partitioner = GroupBasedPartitioner(
+            graph_module, support, allows_single_node_partition=True
+        )
+        capability_partitioner = CapabilityBasedPartitioner(
+            graph_module, support, allows_single_node_partition=True
+        )
+        self.assertTrue(
+            self.compare_partitions(
+                CapabilityBasedPartitioner.propose_partitions(partitioner),
+                capability_partitioner.propose_partitions(),
+            ),
+            "GroupBasedPartitioner and CapabilityBasedPartitioner should produce the same partitions",
+        )
+
+    def test_constructor_matches_parent(self):
+        """
+        Test that the constructor sets the same attributes to the same values
+        as CapabilityBasedPartitioner.__init__, except the ones it leaves out
+        or adds.
+        """
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        graph.output(graph.call_function(torch.ops.aten.add.Tensor, (x, x)))
+        graph_module = torch.fx.GraphModule(torch.nn.Module(), graph)
+        support = create_op_support(lambda _, node: node.op == "call_function")
+        ignored = {
+            "dependency_viewer",
+            "skip_horizontal_fusion",
+            "node_groups",
+            "node_to_group",
+            "all_nodes_in_groups",
+        }
+
+        for kwargs in (
+            {},
+            {
+                "allows_single_node_partition": True,
+                "non_compute_ops": ["torch.ops.aten.view.default"],
+                "allowed_single_node_partition_ops": ["torch.ops.aten.add.Tensor"],
+            },
+        ):
+            with self.subTest(kwargs=kwargs):
+                group = vars(GroupBasedPartitioner(graph_module, support, **kwargs))
+                parent = vars(
+                    CapabilityBasedPartitioner(graph_module, support, **kwargs)
+                )
+                self.assertEqual(
+                    {k: v for k, v in group.items() if k not in ignored},
+                    {k: v for k, v in parent.items() if k not in ignored},
+                )
+                # Fails once torch's constructor stops setting dependency_viewer,
+                # as it would with the lazy viewer the TODO in __init__ waits for.
+                self.assertIn("dependency_viewer", parent)
 
     def test_group_merges_with_supported_user(self):
         graph = torch.fx.Graph()
