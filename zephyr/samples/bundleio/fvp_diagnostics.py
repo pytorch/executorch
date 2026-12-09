@@ -15,8 +15,13 @@ _FAILURE = re.compile(
     r"Info: Simulation is stopping\. Reason: CPU time has been exceeded\.)"
     r"|Hard fault|Assertion"
 )
+_FATAL = re.compile(
+    r"\*{5} HARD FAULT \*{5}|>>> ZEPHYR FATAL ERROR|ASSERTION FAIL\b"
+    r"|^ExecuTorch abort$"
+)
 
-# Keep these exceptions aligned with the Arm backend FVP runner.
+# The Arm runner uses the same exception for dynamic BMM. The REDUCE_SUM
+# exceptions below were verified on Ethos-U55 with the Zephyr sample.
 _TSU = r"\[critical\]\[(u_dut\.u_npu(?:_simple)?\.u_npu_cc\.u_npu_cc_tsu\.proc)\]"
 _BMM = re.compile(_TSU + r"\[[0-9]+ ns\] Op=4: Invalid data type, ifm=5 ofm=1")
 _REDUCTION = r"Op=4: Invalid data type, ifm=[35] ofm=3"
@@ -58,14 +63,18 @@ def _downgrade_u55_diagnostics(lines: Iterable[str]) -> Iterator[str]:
     matches: list[re.Match[str]] = []
     for line in lines:
         message = line.rstrip("\r\n")
-        if match := _REDUCTION_DIAGNOSTICS.fullmatch(message):
-            block.append(line)
-            matches.append(match)
-            continue
-        if block:
+        match = _REDUCTION_DIAGNOSTICS.fullmatch(message)
+        # Consecutive dtype errors can end one sequence and start another.
+        if block and (
+            match is None or (match[3] != _ACTIVATION and matches[-1][3] != _ACTIVATION)
+        ):
             yield from _reduce_sum_warnings(block, matches)
             block.clear()
             matches.clear()
+        if match is not None:
+            block.append(line)
+            matches.append(match)
+            continue
         # Dynamic BMM works on Ethos-U55 hardware despite this FVP diagnostic.
         if _BMM.fullmatch(message):
             line = line.replace("[critical]", "[warning]", 1)
@@ -74,10 +83,23 @@ def _downgrade_u55_diagnostics(lines: Iterable[str]) -> Iterator[str]:
         yield from _reduce_sum_warnings(block, matches)
 
 
-def check_log(path: Path, *, ethos_u55: bool) -> None:
-    """Raise on the first unexpected FVP diagnostic, preserving the raw log."""
+def check_fatal_log(log) -> None:
+    """Read new, complete lines while the simulator is running."""
+    while True:
+        offset = log.tell()
+        line = log.readline()
+        if not line.endswith("\n"):
+            log.seek(offset)
+            return
+        if _FATAL.search(line):
+            raise RuntimeError(f"FVP reported {line.strip()}; see {log.name}")
+
+
+def find_diagnostic(path: Path, *, ethos_u55: bool) -> str | None:
+    """Return the first unexpected diagnostic, preserving the raw log."""
     with path.open(encoding="utf-8", errors="replace") as log:
         lines = _downgrade_u55_diagnostics(log) if ethos_u55 else log
         for line in lines:
-            if _FAILURE.search(line):
-                raise RuntimeError(f"FVP reported {line.strip()}; see {path}")
+            if _FAILURE.search(line) or _FATAL.search(line):
+                return line.strip()
+    return None

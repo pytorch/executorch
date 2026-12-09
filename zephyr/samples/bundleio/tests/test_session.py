@@ -69,7 +69,7 @@ def test_cached_builds_and_npu_switch(tmp_path, monkeypatch):
         "flash-ethos-u55-256",
     ]
     assert all(
-        "--skip-rebuild" in args for args, label in calls if label.startswith("flash")
+        "--no-rebuild" in args for args, label in calls if label.startswith("flash")
     )
     assert all("-v" in args for args, label in calls if label.startswith("flash"))
     calls.clear()
@@ -117,20 +117,22 @@ def test_reject_incompatible_target_before_build(tmp_path, monkeypatch):
         session.prepare("ethos-u55-128")
 
 
+@pytest.mark.parametrize("etdump", [False, True])
 def test_unchanged_cache_skips_cmake_but_profile_changes_reconfigure(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, etdump
 ):
     session = runner.Session(
-        "ensemble_e8_dk/ae822fa0e5597ls0/rtss_hp", build_root=tmp_path
+        "ensemble_e8_dk/ae822fa0e5597ls0/rtss_hp", build_root=tmp_path, etdump=etdump
     )
     target = "ethos-u55-256"
-    build = tmp_path / session.board.replace("/", "_") / target
+    build = session.build_root / session.board.replace("/", "_") / target
     (build / "zephyr").mkdir(parents=True)
     (build / "zephyr/zephyr.elf").touch()
     (build / "zephyr/.config").write_text(f'CONFIG_ARM_ETHOS_U_NPU_NAME="{target}"\n')
-    (build / "CMakeCache.txt").write_text(
-        f"ZEPHYR_EXTRA_MODULES:STRING={runner.REPO_ROOT}\nEXTRA_CONF_FILE:STRING=\nEXTRA_DTC_OVERLAY_FILE:STRING=\nUSER_CACHE_DIR:PATH={tmp_path / 'cache'}\n"
-    )
+    cache = f"ZEPHYR_EXTRA_MODULES:STRING={runner.REPO_ROOT}\nEXTRA_CONF_FILE:STRING=\nEXTRA_DTC_OVERLAY_FILE:STRING=\nUSER_CACHE_DIR:PATH={session.build_root / 'cache'}\n"
+    if etdump:
+        cache += "CLI_CONFIG_SAMPLE_BUNDLE_ETDUMP:INTERNAL=y\n"
+    (build / "CMakeCache.txt").write_text(cache)
     calls = []
     monkeypatch.setattr(session, "command", lambda args, *rest: calls.append(args))
     session.build(target)

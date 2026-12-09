@@ -23,36 +23,39 @@ project(executorch_bundleio)
 
 set(EXECUTORCH_DIR ${ZEPHYR_EXECUTORCH_MODULE_DIR})
 include(${EXECUTORCH_DIR}/tools/cmake/Utils.cmake)
-find_package(Python3 REQUIRED COMPONENTS Interpreter)
-find_program(FLATC_EXECUTABLE flatc REQUIRED)
 
-# Only BundleIO is needed, rather than all of the host devtools.
-set(bundle_schema_dir
-    ${CMAKE_CURRENT_BINARY_DIR}/include/executorch/devtools/bundled_program/schema
-)
-file(MAKE_DIRECTORY ${bundle_schema_dir})
-set(bundle_header ${bundle_schema_dir}/bundled_program_schema_generated.h)
-add_custom_command(
-  OUTPUT ${bundle_header} ${bundle_schema_dir}/scalar_type_generated.h
-  COMMAND
-    ${FLATC_EXECUTABLE} --cpp --cpp-std c++11 --gen-mutable --scoped-enums -o
-    ${bundle_schema_dir}
-    ${EXECUTORCH_DIR}/devtools/bundled_program/schema/bundled_program_schema.fbs
-    ${EXECUTORCH_DIR}/devtools/bundled_program/schema/scalar_type.fbs
-  DEPENDS
-    ${EXECUTORCH_DIR}/devtools/bundled_program/schema/bundled_program_schema.fbs
-    ${EXECUTORCH_DIR}/devtools/bundled_program/schema/scalar_type.fbs
-  VERBATIM
-)
-target_sources(
-  app PRIVATE src/main.cpp ${bundle_header}
-              ${EXECUTORCH_DIR}/devtools/bundled_program/bundled_program.cpp
-)
-target_include_directories(
-  app PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/include
-              ${EXECUTORCH_DIR}/third-party/flatbuffers/include
-)
+target_sources(app PRIVATE src/main.cpp)
 target_link_libraries(app PRIVATE libexecutorch extension_runner_util)
+
+if(TARGET bundled_program)
+  target_link_libraries(app PRIVATE bundled_program)
+else()
+  # Keep the unprofiled firmware independent of the other devtools libraries.
+  set(bundle_schema_source ${EXECUTORCH_DIR}/devtools/bundled_program/schema)
+  set(bundle_schema_dir
+      ${CMAKE_CURRENT_BINARY_DIR}/include/executorch/devtools/bundled_program/schema
+  )
+  set(bundle_schemas ${bundle_schema_source}/bundled_program_schema.fbs
+                     ${bundle_schema_source}/scalar_type.fbs
+  )
+  file(MAKE_DIRECTORY ${bundle_schema_dir})
+  set(bundle_header ${bundle_schema_dir}/bundled_program_schema_generated.h)
+  add_custom_command(
+    OUTPUT ${bundle_header} ${bundle_schema_dir}/scalar_type_generated.h
+    COMMAND flatc --cpp --cpp-std c++11 --gen-mutable --scoped-enums -o
+            ${bundle_schema_dir} ${bundle_schemas}
+    DEPENDS flatc ${bundle_schemas}
+    VERBATIM
+  )
+  target_sources(
+    app PRIVATE ${bundle_header}
+                ${EXECUTORCH_DIR}/devtools/bundled_program/bundled_program.cpp
+  )
+  target_include_directories(
+    app PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/include
+                ${EXECUTORCH_DIR}/third-party/flatbuffers/include
+  )
+endif()
 
 target_link_libraries_ifdef(CONFIG_SAMPLE_BUNDLE_ETDUMP app PRIVATE etdump)
 

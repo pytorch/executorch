@@ -156,6 +156,7 @@ if(CONFIG_EXECUTORCH)
       flatccrt PROPERTIES DEBUG_POSTFIX "" POSITION_INDEPENDENT_CODE OFF
     )
     fix_executorch_target_flags(flatccrt)
+    fix_executorch_target_flags(bundled_program)
   endif()
 
   if(TARGET zephyr_interface)

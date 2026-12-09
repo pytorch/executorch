@@ -25,16 +25,18 @@ spec.loader.exec_module(runner)
 
 
 @pytest.mark.parametrize(
-    "ethos_u55,extra,expect_error",
+    "ethos_u55,extra,status,expect_diagnostic",
     [
-        (True, "", False),
-        (False, "", True),
-        (True, "ERROR: simulator failure\n", True),
-        (True, "I: Assertion failed\n", True),
+        (True, "", 4, False),
+        (False, "", 4, True),
+        (True, "ERROR: simulator failure\n", 4, True),
+        (True, "I: Assertion failed\n", 4, True),
+        (True, "E [executorch:bundle.cpp] Output mismatch\n", 5, True),
+        (True, "[00:00:00.000] <err> os: ***** HARD FAULT *****\n", None, True),
     ],
 )
 def test_fvp_checks_diagnostics_after_capture(
-    tmp_path, monkeypatch, ethos_u55, extra, expect_error
+    tmp_path, monkeypatch, ethos_u55, extra, status, expect_diagnostic
 ):
     bundle = tmp_path / "model.bpte"
     bundle.write_bytes(bytes(4) + b"BP08")
@@ -42,8 +44,9 @@ def test_fvp_checks_diagnostics_after_capture(
     tsu = "[critical][u_dut.u_npu.u_npu_cc.u_npu_cc_tsu.proc]"
     dtype = "Op=4: Invalid data type, ifm=5 ofm=3"
     activation = "If LUT is not used, activation and OFM type must match"
-    messages = (
-        f"{tsu}[10 ns] {dtype}\n{tsu}[11 ns] {activation}\n{tsu}[12 ns] {dtype}\n"
+    messages = "".join(
+        f"{tsu}[{t} ns] {dtype}\n{tsu}[{t + 1} ns] {activation}\n{tsu}[{t + 2} ns] {dtype}\n"
+        for t in (10, 20)
     )
     monkeypatch.setattr(
         runner, "_read_firmware", lambda _: ({}, (0x4000, 100), (0, 0, 0))
@@ -52,23 +55,38 @@ def test_fvp_checks_diagnostics_after_capture(
     monkeypatch.setattr(
         runner.subprocess, "run", lambda *a, **kw: MagicMock(stdout="FVP")
     )
-    monkeypatch.setattr(runner, "read_capture", lambda *args: {"success": True})
+    firmware = tmp_path / "zephyr" / "zephyr.elf"
+    firmware.parent.mkdir()
+    firmware.touch()
+    monkeypatch.setattr(runner.time, "sleep", lambda _: pytest.fail("Waited for FVP"))
 
     def launch(args, cwd, stdout, stderr):
         stdout.write(messages + extra)
-        (cwd / "bundle_control.bin").write_bytes(bytes(32))
+        stdout.flush()
+        if status is not None:
+            error = 0x12 if status == 5 else 0
+            (cwd / "bundle_outputs.bin").write_bytes(
+                struct.pack("<20I", 1, 0, 1, 0, *([0] * 16))
+            )
+            (cwd / "bundle_output_data.bin").write_bytes(b"\x03")
+            (cwd / "bundle_control.bin").write_bytes(
+                struct.pack("<8I", 1, status, error, 8, 0, 1, 1, 1)
+            )
         process = MagicMock()
-        process.__enter__.return_value.poll.return_value = 0
+        process.__enter__.return_value.poll.return_value = None
         return process
 
     monkeypatch.setattr(runner.subprocess, "Popen", launch)
-    if expect_error:
-        with pytest.raises(RuntimeError, match="FVP reported.*see .*fvp.log"):
+    if status is None:
+        with pytest.raises(RuntimeError, match=r"HARD FAULT.*fvp\.log"):
             runner.run_fvp(tmp_path, bundle, output, ethos_u55=ethos_u55)
     else:
-        assert runner.run_fvp(tmp_path, bundle, output, ethos_u55=ethos_u55) == {
-            "success": True,
-        }
+        result = runner.run_fvp(tmp_path, bundle, output, ethos_u55=ethos_u55)
+        assert result["success"] is (status == 4 and not expect_diagnostic)
+        assert result["error"] == (0x12 if status == 5 else 0)
+        assert ("diagnostic" in result) is expect_diagnostic
+        assert (output / "result.json").is_file()
+        assert (output / "output-0.bin").read_bytes() == b"\x03"
     assert (output / "fvp.log").read_text() == messages + extra
 
 
@@ -167,6 +185,10 @@ def test_capture_reads_only_used_bytes_within_buffer(
     }
     if profile:
         locations["bundle_etdump"] = (0x6000, 8)
+        (tmp_path / "zephyr").mkdir()
+        (tmp_path / "zephyr/.config").write_text(
+            "CONFIG_SAMPLE_BUNDLE_ETDUMP_SIZE=262144\n"
+        )
     monkeypatch.setattr(
         runner, "_read_firmware", lambda _: (locations, (0x4000, 100), (0x5000, 0, 0))
     )
@@ -195,6 +217,18 @@ def test_capture_reads_only_used_bytes_within_buffer(
         if profile:
             assert '" 0x7000 0x3\n' in commands[-1]
             assert (output / "etdump.bin").read_bytes() == b"abc"
+
+
+def test_jlink_rejects_trace_larger_than_configured_buffer(tmp_path):
+    (tmp_path / "zephyr").mkdir()
+    (tmp_path / "zephyr/.config").write_text(
+        "CONFIG_SAMPLE_BUNDLE_ETDUMP_SIZE=262144\n"
+    )
+    (tmp_path / "bundle_etdump.bin").write_bytes(struct.pack("<II", 0x7000, 262145))
+    with pytest.raises(ValueError, match="invalid ETDump size"):
+        runner._read_jlink_etdump(
+            lambda _: pytest.fail("Read oversized ETDump"), tmp_path, tmp_path
+        )
 
 
 @pytest.mark.parametrize("etdump", [False, True])
@@ -229,6 +263,7 @@ def test_firmware_metadata_cache_tracks_file_changes(tmp_path, monkeypatch, chan
     import os
     from unittest.mock import MagicMock
 
+    pytest.importorskip("elftools")
     from elftools.elf import elffile
     from elftools.elf.sections import Symbol
 

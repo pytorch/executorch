@@ -30,6 +30,7 @@ config SAMPLE_BUNDLE_SEMIHOST
 config SAMPLE_BUNDLE_ETDUMP
 	bool "Capture an ExecuTorch profiling trace"
 	select EXECUTORCH_ENABLE_EVENT_TRACER
+	select CORTEX_M_SYSTICK_64BIT_CYCLE_COUNTER if CORTEX_M_SYSTICK
 	help
 	  Save timing events to run.etdump when using the host helper.
 	  Profiling reserves a trace buffer and adds tracing overhead.

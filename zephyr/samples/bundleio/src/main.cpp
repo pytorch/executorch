@@ -259,9 +259,6 @@ static Error execute(void* data, size_t size) {
         "PTE: inputs filled with ones; reference verification unavailable\n");
   }
   auto error = method->execute();
-  if (error != Error::Ok) {
-    return error;
-  }
 #if defined(CONFIG_SAMPLE_BUNDLE_ETDUMP)
   // The sample runs once per reset, so the trace stays intact for capture.
   const auto trace = etdump.get_etdump_data();
@@ -269,6 +266,9 @@ static Error execute(void* data, size_t size) {
       static_cast<uint32_t>(reinterpret_cast<uintptr_t>(trace.buf));
   bundle_etdump.size = static_cast<uint32_t>(trace.size);
 #endif
+  if (error != Error::Ok) {
+    return error;
+  }
   if (method->outputs_size() > 16) {
     return Error::NotSupported;
   }

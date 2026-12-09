@@ -111,22 +111,10 @@ for probe, boot configuration, and UART setup.
 
 ### Missing or incompatible flatc
 
-BundleIO generates C++ schema headers during the build. This needs a **host**
-`flatc` matching `third-party/flatbuffers/include/flatbuffers/base.h`; the other
-Zephyr samples do not generate these headers.
-Reuse an installed matching compiler, or select it with
-`-DFLATC_EXECUTABLE=/absolute/path/flatc`.
-
-If none is available, build it from the submodule:
-
-```sh
-cd "$ET"
-git submodule update --init third-party/flatbuffers
-cmake -S third-party/flatbuffers -B out/zephyr/tools/flatc \
-  -DFLATBUFFERS_BUILD_TESTS=OFF -DFLATBUFFERS_BUILD_FLATLIB=OFF
-cmake --build out/zephyr/tools/flatc --target flatc --parallel 2
-export PATH="$ET/out/zephyr/tools/flatc:$PATH"
-```
+Zephyr firmware builds use the host `flatc` built from ExecuTorch's FlatBuffers
+submodule. If the sources are missing, run
+`git submodule update --init third-party/flatbuffers` in the ExecuTorch checkout.
+Use a pristine build if an old cache still points to a different compiler.
 
 # Running sample applications
 

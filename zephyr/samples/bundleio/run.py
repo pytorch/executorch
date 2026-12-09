@@ -142,12 +142,19 @@ def _wait_status(command, capture_command, control_path, expected, timeout):
     )
 
 
-def _read_jlink_etdump(command, output):
+def _read_jlink_etdump(command, build_dir, output):
     trace_start, trace_size = struct.unpack(
         "<II", (output / "bundle_etdump.bin").read_bytes()
     )
     if not trace_size:
         return
+    capacity = re.search(
+        r"^CONFIG_SAMPLE_BUNDLE_ETDUMP_SIZE=(\d+)$",
+        (build_dir / "zephyr/.config").read_text(),
+        re.MULTILINE,
+    )
+    if capacity is None or trace_size > int(capacity[1]):
+        raise ValueError("Firmware reported an invalid ETDump size")
     trace_path = output / "etdump.bin"
     command(["halt", f'SaveBin "{trace_path}" 0x{trace_start:x} 0x{trace_size:x}', "g"])
     if trace_path.stat().st_size != trace_size:
@@ -277,11 +284,11 @@ def run_bundle(
         reads.append(save("bundle_etdump"))
     command(["halt", *reads, "g"])
     if "bundle_etdump" in locations:
-        _read_jlink_etdump(command, output)
+        _read_jlink_etdump(command, build_dir, output)
     return read_capture(build_dir, bundle, output, verify)
 
 
-def read_capture(build_dir, bundle, output, verify):
+def read_capture(build_dir, bundle, output, verify, *, diagnostic=None):
     """Decode the common result files produced by either transport."""
     firmware = build_dir / "zephyr/zephyr.elf"
     control = struct.unpack("<8I", (output / "bundle_control.bin").read_bytes())
@@ -296,17 +303,20 @@ def read_capture(build_dir, bundle, output, verify):
     for index, descriptor in enumerate(outputs):
         offset, size = descriptor["offset"], descriptor["nbytes"]
         (output / f"output-{index}.bin").write_bytes(data[offset : offset + size])
+    firmware_passed = control[1] == 4 and control[2] == 0
     result = {
-        "success": control[1] == 4 and control[2] == 0,
+        "success": firmware_passed and diagnostic is None,
         "error": control[2],
         "verification_requested": verify,
-        "verified": verify and control[1] == 4 and control[2] == 0,
+        "verified": verify and firmware_passed,
         "outputs": outputs,
         "firmware": str(firmware),
         "firmware_sha256": hashlib.sha256(firmware.read_bytes()).hexdigest(),
         "bundle_sha256": hashlib.sha256(bundle.read_bytes()).hexdigest(),
         "bundle": str(bundle),
     }
+    if diagnostic is not None:
+        result["diagnostic"] = diagnostic
     trace = output / "etdump.bin"
     if trace.is_file():
         # Keep the transport file for callers that read it by name.
@@ -386,13 +396,17 @@ def run_fvp(
     launch += ["--data", f"{bundle}@0x{address:x}", *fvp_args]
     deadline = time.monotonic() + timeout
     log_path = output / "fvp.log"
-    with log_path.open("w") as log:
+    diagnostics = runpy.run_path(str(SAMPLE_DIR / "fvp_diagnostics.py"))
+    with log_path.open("w") as log, log_path.open(
+        encoding="utf-8", errors="replace"
+    ) as console:
         with subprocess.Popen(
             launch, cwd=output, stdout=log, stderr=subprocess.STDOUT
         ) as process:
             try:
                 control = output / "bundle_control.bin"
                 while not control.exists() or control.stat().st_size < 32:
+                    diagnostics["check_fatal_log"](console)
                     if process.poll() is not None:
                         raise RuntimeError(
                             f"FVP exited before capturing results; see {log.name}"
@@ -408,9 +422,8 @@ def run_fvp(
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait(timeout=5)
-    diagnostics = runpy.run_path(str(SAMPLE_DIR / "fvp_diagnostics.py"))
-    diagnostics["check_log"](log_path, ethos_u55=ethos_u55)
-    return read_capture(build_dir, bundle, output, verify)
+    diagnostic = diagnostics["find_diagnostic"](log_path, ethos_u55=ethos_u55)
+    return read_capture(build_dir, bundle, output, verify, diagnostic=diagnostic)
 
 
 @dataclass
@@ -500,7 +513,10 @@ class Session:
         )
         if cache and not (build_dir / "zephyr/zephyr.elf").is_file():
             args.append("-c")
-        if any(cache.get(key) != value for key, value in desired.items()):
+        if any(
+            cache.get(f"CLI_{key}" if key.startswith("CONFIG_") else key) != value
+            for key, value in desired.items()
+        ):
             args += ["--", *(f"-D{key}={value}" for key, value in desired.items())]
         self.command(args, f"build-{target}", 600)
         config = (build_dir / "zephyr/.config").read_text()
@@ -535,7 +551,7 @@ class Session:
                         "flash",
                         "-d",
                         str(build_dir),
-                        "--skip-rebuild",
+                        "--no-rebuild",
                         "-r",
                         self.profile["runner"],
                         "--",

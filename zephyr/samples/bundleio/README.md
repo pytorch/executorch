@@ -12,9 +12,9 @@ For a smaller smoke test, use `--model_name add` in the export command.
 
 ## Setup
 
-Follow the [Zephyr setup guide](../../README.md) for workspace setup and
-missing `flatc`. Activate your ExecuTorch Python environment. If ExecuTorch
-is in your west manifest, run this from the west workspace root:
+Follow the [Zephyr setup guide](../../README.md) and activate your ExecuTorch
+Python environment. If ExecuTorch is in your west manifest, run this from
+the west workspace root:
 
 ```sh
 export ET="$(realpath "$(west list executorch -f '{abspath}')")"
@@ -95,8 +95,8 @@ BundleIO verification PASS
 Model run PASS: error=0x0 outputs=1 bytes=48
 ```
 
-Press Ctrl+C after the result; the firmware idles after execution. To bound the
-run, add `--simlimit 5` to `ARMFVP_EXTRA_FLAGS` before configuring the build.
+Press Ctrl+C after the result. The firmware idles after execution. To bound the
+run, add `--simlimit 10` to `ARMFVP_EXTRA_FLAGS` before configuring the build.
 Zephyr captures FVP options during CMake configuration; use `west build -c`
 after changing them.
 
@@ -121,6 +121,31 @@ run command with a new file after `--data`. The firmware ELF stays the same.
 For a direct FVP launch, use `--data /path/model.bpte@0x71000000` with the
 normal board options and `-a "$BUILD/zephyr/zephyr.elf"`.
 The model must fit the 16 MiB staging region.
+
+### Corstone-320 smoke test
+
+These CI commands use the checked-in test bundle. Run them from the west
+workspace with the ExecuTorch development environment active.
+
+<!-- RUN setup_corstone320 -->
+```sh
+ET="${ET:-$(realpath "$(west list executorch -f '{abspath}')")}"
+source "$ET/examples/arm/arm-scratch/setup_path.sh"
+```
+
+<!-- RUN test_ethos-u85_smoke -->
+```sh
+SMOKE_DIR="$ET/out/zephyr/smoke/corstone320"
+SMOKE_MODEL="$ET/extension/module/test/resources/bundled_program.bpte"
+CAPTURE="$SMOKE_DIR/capture-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$SMOKE_DIR"
+ARMFVP_EXTRA_FLAGS="-C mps4_board.subsystem.ethosu.num_macs=256 --simlimit 10" west build -p always -d "$SMOKE_DIR/embedded" -b mps4/corstone320/fvp "$ET/zephyr/samples/bundleio" -t run -- -DET_PTE_FILE_PATH="$SMOKE_MODEL" -DZEPHYR_EXTRA_MODULES="$ET" | tee "$SMOKE_DIR/embedded.log"
+grep -q 'BundleIO verification PASS' "$SMOKE_DIR/embedded.log"
+grep -q 'Model run PASS' "$SMOKE_DIR/embedded.log"
+python "$ET/zephyr/samples/bundleio/run.py" --board mps4/corstone320/fvp --target ethos-u85-256 --build-root "$SMOKE_DIR/builds" --model "$SMOKE_MODEL" --etdump --output "$CAPTURE"
+test -s "$CAPTURE/run.etdump"
+python -m pytest -q "$ET/zephyr/samples/bundleio/tests"
+```
 
 ### Board preparation
 
@@ -156,7 +181,7 @@ python -m executorch.backends.arm.scripts.aot_arm_compiler \
   --target ethos-u55-256 --memory_mode Shared_Sram \
   --output "$RUN_DIR/ds-cnn-u55.bpte" &&
 west build -p always -d "$BUILD" -b "$BOARD" "$ET/zephyr/samples/bundleio" &&
-west flash -d "$BUILD" -r jlink --skip-rebuild &&
+west flash -d "$BUILD" -r jlink --no-rebuild &&
 python "$ET/zephyr/samples/bundleio/run.py" \
   --build-dir "$BUILD" --model "$RUN_DIR/ds-cnn-u55.bpte" \
   --device AE822FA0E5597LS0_M55_HP --output "$CAPTURE"
@@ -176,7 +201,7 @@ For U85, export `ethos-u85-256` and build a separate runtime:
 BUILD="$ET/out/zephyr/manual/bundle-u85"
 west build -p always -d "$BUILD" -b "$BOARD" "$ET/zephyr/samples/bundleio" -- \
   -DEXTRA_CONF_FILE=u85.conf -DEXTRA_DTC_OVERLAY_FILE=u85.overlay &&
-west flash -d "$BUILD" -r jlink --skip-rebuild
+west flash -d "$BUILD" -r jlink --no-rebuild
 ```
 
 Pass that build directory and the U85 bundle to `run.py`. U55 and U85 share the
@@ -194,7 +219,7 @@ python -m executorch.backends.arm.scripts.aot_arm_compiler \
   --output "$RUN_DIR/ds-cnn-u55.bpte" &&
 west build -p always -d "$BUILD" -b "$BOARD" "$ET/zephyr/samples/bundleio" -- \
   -DEXTRA_CONF_FILE=embedded.conf -DET_PTE_FILE_PATH="$RUN_DIR/ds-cnn-u55.bpte" &&
-west flash -d "$BUILD" -r jlink --skip-rebuild &&
+west flash -d "$BUILD" -r jlink --no-rebuild &&
 python -m serial.tools.miniterm /dev/ttyACM0 115200
 ```
 
@@ -226,8 +251,9 @@ Choose another board/target pair from the setup table. Builds are cached under
 Short names resolve to the full target and reuse the same cached builds.
 Each command builds incrementally and invokes hardware flashing once. J-Link
 skips flash banks whose contents already match. Use `--build-dir` to reuse
-already-flashed firmware without that initial check. Board profiles live in
-[boards.yaml](boards.yaml).
+already-flashed firmware without that initial check. Flash again after a
+rebuild so the ELF's debugger symbols match the firmware on the board. Run
+one session per probe. Board profiles live in [boards.yaml](boards.yaml).
 
 For `--board` hardware runs, use `export JLINK_EXE=/path/to/JLinkExe` to
 select the executable for both flashing and model transfer.
@@ -264,8 +290,9 @@ To export a plain program, omit `--bundleio` and use an output ending in `.pte`.
 Plain PTE runs use generated tensor inputs filled with ones and cannot verify
 outputs. BPTE supplies test inputs and supports reference verification. When
 creating bundles through the [BundleIO API](https://docs.pytorch.org/executorch/stable/bundled-io.html),
-reference outputs are optional; build with `CONFIG_SAMPLE_BUNDLE_VERIFY=n`
-for embedded/preloaded runs without them.
+reference outputs are optional. Pass `--no-verify` to the host helper for
+bundles without references. For manual embedded and preloaded runs, build
+with `CONFIG_SAMPLE_BUNDLE_VERIFY=n`.
 
 ## Inspect, compare, and profile
 
@@ -393,8 +420,8 @@ arena. `CONFIG_SAMPLE_BUNDLE_OUTPUT_SIZE` limits captured outputs. After changin
 overlays, use `west build -p always` and repeat your CMake arguments.
 
 Captures contain `result.json`, `output-N.bin`, and transport logs. Tensor bytes
-retain their physical dimension order, recorded as `dim_order`. The debugger
-protocol supports up to 16 tensors of rank at most 8; non-tensor outputs are
-unsupported.
+retain their physical dimension order, recorded as `dim_order`. On FVP,
+`result.json` can also include the simulator diagnostic for a failed run.
+The debugger captures up to 16 tensor outputs of rank at most 8.
 Only load trusted programs. New boards need suitable memory configuration and
 a supported transport; the current helper targets little-endian Cortex-M.

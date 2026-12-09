@@ -6,6 +6,7 @@
 #include <executorch/runtime/platform/compiler.h>
 #include <executorch/runtime/platform/platform.h>
 #include <zephyr/kernel.h>
+#include <zephyr/logging/log_ctrl.h>
 #include <zephyr/sys/printk.h>
 #include <cstdio>
 #include <cstdlib>
@@ -13,6 +14,11 @@
 void et_pal_init(void) {}
 
 ET_NORETURN void et_pal_abort(void) {
+#if defined(CONFIG_LOG_PRINTK) && !defined(CONFIG_LOG_MODE_MINIMAL)
+  // Make printk synchronous before exiting, even with deferred logging.
+  log_panic();
+#endif
+  printk("ExecuTorch abort\n");
   _Exit(-1);
 }
 
