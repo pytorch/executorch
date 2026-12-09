@@ -1886,21 +1886,16 @@ Error Method::experimental_reset_execution() {
 }
 
 Error Method::validate_outputs() const {
-  const auto* outputs = serialization_plan_->outputs();
-  const size_t n_output = outputs->size();
+  const size_t n_output = outputs_size();
   for (size_t i = 0; i < n_output; ++i) {
-    const EValue& output = values_[outputs->Get(i)];
+    const EValue& output = get_output(i);
     if (output.isTensor()) {
       const auto& tensor = output.toTensor();
-      if (tensor.const_data_ptr() == nullptr && tensor.nbytes() > 0) {
-        ET_LOG(
-            Error,
-            "Output %" ET_PRIsize_t
-            " is not memory planned and its data pointer has not been set. "
-            "Call set_output_data_ptr() before executing.",
-            i);
-        return Error::InvalidState;
-      }
+      ET_CHECK_OR_RETURN_ERROR(
+          tensor.const_data_ptr() != nullptr || tensor.nbytes() == 0,
+          InvalidArgument,
+          "Output %" ET_PRIsize_t " has a null data pointer.",
+          i);
     }
   }
   return Error::Ok;
@@ -1944,7 +1939,12 @@ Error Method::step() {
   }
 
   if (step_state_.chain_idx == 0 && step_state_.instr_idx == 0) {
-    ET_CHECK_OK_OR_RETURN_ERROR(validate_outputs());
+    Error err = validate_outputs();
+    if (err != Error::Ok) {
+      internal::event_tracer_end_profiling_event(
+          event_tracer_, event_tracer_entry);
+      return err;
+    }
   }
 
   auto num_instructions =
@@ -2001,7 +2001,12 @@ Error Method::execute() {
         "Input %" ET_PRIsize_t " has not been set.",
         i);
   }
-  ET_CHECK_OK_OR_RETURN_ERROR(validate_outputs());
+  Error output_err = validate_outputs();
+  if (output_err != Error::Ok) {
+    internal::event_tracer_end_profiling_event(
+        event_tracer_, event_tracer_entry);
+    return output_err;
+  }
   ET_LOG(Debug, "Executing method: %s.", method_meta().name());
   if (temp_allocator_ != nullptr) {
     temp_allocator_->reset();

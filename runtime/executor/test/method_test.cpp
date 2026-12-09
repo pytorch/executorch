@@ -7,9 +7,12 @@
  */
 
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <unordered_map>
+#include <vector>
 
+#include <executorch/extension/data_loader/buffer_data_loader.h>
 #include <executorch/extension/data_loader/file_data_loader.h>
 #include <executorch/extension/flat_tensor/flat_tensor_data_map.h>
 #include <executorch/extension/runner_util/inputs.h>
@@ -18,6 +21,7 @@
 #include <executorch/runtime/executor/program.h>
 #include <executorch/runtime/executor/test/managed_memory_manager.h>
 #include <executorch/runtime/platform/runtime.h>
+#include <executorch/schema/program_generated.h>
 #include <executorch/test/utils/DeathTest.h>
 #include <gtest/gtest.h>
 
@@ -30,7 +34,110 @@ using executorch::runtime::Method;
 using executorch::runtime::Program;
 using executorch::runtime::Result;
 using executorch::runtime::testing::ManagedMemoryManager;
+using torch::executor::util::BufferDataLoader;
 using torch::executor::util::FileDataLoader;
+
+namespace {
+
+class AlignedProgramBuffer {
+ public:
+  explicit AlignedProgramBuffer(const std::vector<uint8_t>& data)
+      : buffer_(std::make_unique<uint8_t[]>(data.size() + kAlignment)),
+        size_(data.size()) {
+    uintptr_t addr = reinterpret_cast<uintptr_t>(buffer_.get());
+    offset_ = (kAlignment - (addr % kAlignment)) % kAlignment;
+    std::memcpy(buffer_.get() + offset_, data.data(), data.size());
+  }
+
+  BufferDataLoader loader() {
+    return BufferDataLoader(buffer_.get() + offset_, size_);
+  }
+
+ private:
+  static constexpr size_t kAlignment = alignof(std::max_align_t);
+  std::unique_ptr<uint8_t[]> buffer_;
+  size_t offset_;
+  size_t size_;
+};
+
+std::vector<uint8_t> create_unplanned_io_program(
+    const std::vector<std::vector<int32_t>>& tensor_shapes,
+    const std::vector<int32_t>& input_indices,
+    const std::vector<int32_t>& output_indices) {
+  flatbuffers::FlatBufferBuilder builder(1024);
+  std::vector<flatbuffers::Offset<executorch_flatbuffer::EValue>> evalues;
+  evalues.reserve(tensor_shapes.size());
+  for (const auto& shape : tensor_shapes) {
+    auto sizes_vec = builder.CreateVector(shape);
+    std::vector<uint8_t> dim_order(shape.size());
+    for (size_t i = 0; i < shape.size(); ++i) {
+      dim_order[i] = static_cast<uint8_t>(i);
+    }
+    auto dim_order_vec = builder.CreateVector(dim_order);
+    auto tensor = executorch_flatbuffer::CreateTensor(
+        builder,
+        executorch_flatbuffer::ScalarType::FLOAT,
+        /*storage_offset=*/0,
+        sizes_vec,
+        dim_order_vec,
+        /*requires_grad=*/false,
+        /*data_buffer_idx=*/0,
+        /*allocation_info=*/0,
+        /*layout=*/0,
+        executorch_flatbuffer::TensorShapeDynamism::STATIC,
+        /*extra_tensor_info=*/0);
+    evalues.push_back(executorch_flatbuffer::CreateEValue(
+        builder, executorch_flatbuffer::KernelTypes::Tensor, tensor.Union()));
+  }
+
+  std::vector<flatbuffers::Offset<executorch_flatbuffer::Instruction>>
+      instructions;
+  std::vector<flatbuffers::Offset<executorch_flatbuffer::Chain>> chains;
+  chains.push_back(executorch_flatbuffer::CreateChain(
+      builder,
+      builder.CreateVector(std::vector<int32_t>{}),
+      builder.CreateVector(std::vector<int32_t>{}),
+      builder.CreateVector(instructions),
+      /*stacktrace=*/0));
+
+  auto execution_plan = executorch_flatbuffer::CreateExecutionPlan(
+      builder,
+      builder.CreateString("forward"),
+      /*container_meta_type=*/0,
+      builder.CreateVector(evalues),
+      builder.CreateVector(input_indices),
+      builder.CreateVector(output_indices),
+      builder.CreateVector(chains),
+      builder.CreateVector(
+          std::vector<flatbuffers::Offset<executorch_flatbuffer::Operator>>{}),
+      builder.CreateVector(
+          std::vector<
+              flatbuffers::Offset<executorch_flatbuffer::BackendDelegate>>{}),
+      builder.CreateVector(std::vector<int64_t>{0}));
+
+  std::vector<flatbuffers::Offset<executorch_flatbuffer::ExecutionPlan>> plans =
+      {execution_plan};
+  auto constant_segment = executorch_flatbuffer::CreateSubsegmentOffsets(
+      builder,
+      /*segment_index=*/0,
+      builder.CreateVector(std::vector<uint64_t>{0}));
+  auto program = executorch_flatbuffer::CreateProgram(
+      builder,
+      /*version=*/0,
+      builder.CreateVector(plans),
+      /*constant_buffer=*/0,
+      /*backend_delegate_data=*/0,
+      /*segments=*/0,
+      constant_segment,
+      /*mutable_data_segments=*/0,
+      /*named_data=*/0);
+  builder.Finish(program, executorch_flatbuffer::ProgramIdentifier());
+
+  const uint8_t* buf = builder.GetBufferPointer();
+  return std::vector<uint8_t>(buf, buf + builder.GetSize());
+}
+
+} // namespace
 
 constexpr size_t kDefaultNonConstMemBytes = 32 * 1024U;
 constexpr size_t kDefaultRuntimeMemBytes = 32 * 1024U;
@@ -363,12 +470,9 @@ TEST_F(MethodTest, ExecuteFailsWhenNonPlannedOutputDataPtrUnset) {
   ASSERT_EQ(
       method->set_input(EValue(executorch::aten::Tensor(&impl)), 0), Error::Ok);
 
-  // Executing without setting the non-planned output buffer must return an
-  // error instead of crashing inside a kernel.
-  EXPECT_EQ(method->execute(), Error::InvalidState);
+  EXPECT_EQ(method->execute(), Error::InvalidArgument);
   EXPECT_FALSE(method->in_progress());
 
-  // Setting the output buffer afterwards should allow execution to succeed.
   float output[16] = {};
   ASSERT_EQ(method->set_output_data_ptr(output, sizeof(output), 0), Error::Ok);
   ASSERT_EQ(method->execute(), Error::Ok);
@@ -396,10 +500,9 @@ TEST_F(MethodTest, StepFailsWhenNonPlannedOutputDataPtrUnset) {
   ASSERT_EQ(
       method->set_input(EValue(executorch::aten::Tensor(&impl)), 0), Error::Ok);
 
-  EXPECT_EQ(method->step(), Error::InvalidState);
+  EXPECT_EQ(method->step(), Error::InvalidArgument);
   EXPECT_FALSE(method->in_progress());
 
-  // Setting the output buffer afterwards should allow step() to run cleanly.
   float output[16] = {};
   ASSERT_EQ(method->set_output_data_ptr(output, sizeof(output), 0), Error::Ok);
   Error err = Error::Ok;
@@ -435,7 +538,89 @@ TEST_F(MethodTest, SetOutputDataPtrRejectsNullBufferForNonEmptyOutput) {
       executorch::aten::ScalarType::Float, 2, sizes, input, dim_order, strides);
   ASSERT_EQ(
       method->set_input(EValue(executorch::aten::Tensor(&impl)), 0), Error::Ok);
-  EXPECT_EQ(method->execute(), Error::InvalidState);
+  EXPECT_EQ(method->execute(), Error::InvalidArgument);
+}
+
+TEST_F(MethodTest, ZeroByteNonPlannedOutputAllowsNullDataPtr) {
+  AlignedProgramBuffer buf(create_unplanned_io_program(
+      /*tensor_shapes=*/{{0, 4}},
+      /*input_indices=*/{},
+      /*output_indices=*/{0}));
+  auto loader = buf.loader();
+  Result<Program> program =
+      Program::load(&loader, Program::Verification::InternalConsistency);
+  ASSERT_EQ(program.error(), Error::Ok);
+
+  ManagedMemoryManager mmm(kDefaultNonConstMemBytes, kDefaultRuntimeMemBytes);
+  Result<Method> method = program->load_method("forward", &mmm.get());
+  ASSERT_EQ(method.error(), Error::Ok);
+
+  EXPECT_EQ(method->execute(), Error::Ok);
+  EXPECT_EQ(method->set_output_data_ptr(nullptr, 0, 0), Error::Ok);
+  EXPECT_EQ(method->execute(), Error::Ok);
+
+  EXPECT_EQ(method->step(), Error::Ok);
+  EXPECT_EQ(method->step(), Error::EndOfMethod);
+}
+
+TEST_F(MethodTest, InputAliasedOutputSucceedsAfterSetInput) {
+  AlignedProgramBuffer buf(create_unplanned_io_program(
+      /*tensor_shapes=*/{{2, 2}},
+      /*input_indices=*/{0},
+      /*output_indices=*/{0}));
+  auto loader = buf.loader();
+  Result<Program> program =
+      Program::load(&loader, Program::Verification::InternalConsistency);
+  ASSERT_EQ(program.error(), Error::Ok);
+
+  ManagedMemoryManager mmm(kDefaultNonConstMemBytes, kDefaultRuntimeMemBytes);
+  Result<Method> method = program->load_method("forward", &mmm.get());
+  ASSERT_EQ(method.error(), Error::Ok);
+
+  EXPECT_EQ(method->execute(), Error::InvalidArgument);
+  EXPECT_EQ(method->step(), Error::InvalidArgument);
+  EXPECT_FALSE(method->in_progress());
+
+  float input[4] = {1.f, 2.f, 3.f, 4.f};
+  int32_t sizes[2] = {2, 2};
+  uint8_t dim_order[2] = {0, 1};
+  int32_t strides[2] = {2, 1};
+  executorch::aten::TensorImpl impl(
+      executorch::aten::ScalarType::Float, 2, sizes, input, dim_order, strides);
+  ASSERT_EQ(
+      method->set_input(EValue(executorch::aten::Tensor(&impl)), 0), Error::Ok);
+
+  EXPECT_EQ(method->execute(), Error::Ok);
+  EXPECT_EQ(method->get_output(0).toTensor().const_data_ptr<float>(), input);
+
+  EXPECT_EQ(method->step(), Error::Ok);
+  EXPECT_EQ(method->step(), Error::EndOfMethod);
+}
+
+TEST_F(MethodTest, MultiOutputFailsWhenOneOutputUnset) {
+  AlignedProgramBuffer buf(create_unplanned_io_program(
+      /*tensor_shapes=*/{{2, 2}, {2, 2}},
+      /*input_indices=*/{},
+      /*output_indices=*/{0, 1}));
+  auto loader = buf.loader();
+  Result<Program> program =
+      Program::load(&loader, Program::Verification::InternalConsistency);
+  ASSERT_EQ(program.error(), Error::Ok);
+
+  ManagedMemoryManager mmm(kDefaultNonConstMemBytes, kDefaultRuntimeMemBytes);
+  Result<Method> method = program->load_method("forward", &mmm.get());
+  ASSERT_EQ(method.error(), Error::Ok);
+
+  float out0[4] = {};
+  ASSERT_EQ(method->set_output_data_ptr(out0, sizeof(out0), 0), Error::Ok);
+
+  EXPECT_EQ(method->execute(), Error::InvalidArgument);
+  EXPECT_EQ(method->step(), Error::InvalidArgument);
+  EXPECT_FALSE(method->in_progress());
+
+  float out1[4] = {};
+  ASSERT_EQ(method->set_output_data_ptr(out1, sizeof(out1), 1), Error::Ok);
+  EXPECT_EQ(method->execute(), Error::Ok);
 }
 
 TEST_F(MethodTest, SetInputRejectsOverflowingSizes) {

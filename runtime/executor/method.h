@@ -153,6 +153,8 @@ class Method final {
    * care that the life span of this memory outlasts the executor forward.
    *
    * @param[in] buffer The block of memory to point the specified tensor at.
+   *     Must not be null if
+   * `MethodMeta::output_tensor_meta(output_idx)->nbytes()` is non-zero.
    *
    * @param[in] size the length of buffer in bytes, must be >= the largest
    * nbytes the output can have,
@@ -162,7 +164,9 @@ class Method final {
    *     correspond to a tensor, and that tensor must not have had a buffer
    *     allocated by the memory plan.
    *
-   * @returns Error::Ok on success, non-Ok on failure.
+   * @returns Error::Ok on success, Error::InvalidArgument if `buffer` is null
+   *     for a non-empty output or `size` is too small, or another non-Ok Error
+   *     on failure.
    */
   ET_NODISCARD Error
   set_output_data_ptr(void* buffer, size_t size, size_t output_idx);
@@ -228,7 +232,9 @@ class Method final {
    * If execute() encounters an error mid-execution, the state is automatically
    * reset to allow retry attempts.
    *
-   * @returns Error::Ok on success, non-Ok on failure.
+   * @returns Error::Ok on success, Error::InvalidArgument if any input has not
+   *     been set or any non-empty tensor output has a null data pointer, or
+   *     another non-Ok Error on failure.
    */
   ET_NODISCARD Error execute();
 
@@ -236,6 +242,8 @@ class Method final {
    * EXPERIMENTAL: Advances/executes a single instruction in the method.
    *
    * @retval Error::Ok step succeeded
+   * @retval Error::InvalidArgument on the first step if any non-empty tensor
+   *     output has a null data pointer
    * @retval non-Ok step failed
    * @retval Error::EndOfMethod method finished executing successfully
    */
@@ -448,8 +456,8 @@ class Method final {
       size_t n_args);
 
   /**
-   * Verifies that all non-memory-planned output tensors with non-zero size
-   * have a valid data pointer before execution begins.
+   * Verifies that all output tensors with non-zero size have a non-null data
+   * pointer before execution begins.
    */
   ET_NODISCARD Error validate_outputs() const;
 
