@@ -50,11 +50,39 @@ _CONSTANT_COPY_DTYPES = {
 }
 
 
+# OpenVINO gets these whole unless they are skipped by type.
+_NOT_DECOMPOSED = [
+    torch.ops.aten.pixel_shuffle.default,
+    torch.ops.aten.upsample_bilinear2d.default,
+    torch.ops.aten.upsample_nearest2d.default,
+    torch.ops.aten.stack.default,
+]
+
+
 class PatternNode:
     op_types: dict[str, Optional[list]] = {}
 
     def __init__(self):
         self.op_types = {}
+
+
+def _int4_readers(stack: torch.fx.Node) -> set[torch.fx.Node]:
+    """Nodes that read the unpacked uint8 weight of an NNCF int4 pattern, also
+    through lists. OpenVINO returns int4 to any of them left out of its partition."""
+    readers: set[torch.fx.Node] = set()
+    todo = [stack]
+    while todo:
+        for reader in todo.pop().users:
+            if reader in readers:
+                continue
+            readers.add(reader)
+            val = reader.meta.get("val")
+            vals = val if isinstance(val, (list, tuple)) else [val]
+            if any(
+                isinstance(v, torch.Tensor) and v.dtype == torch.uint8 for v in vals
+            ):
+                todo.append(reader)
+    return readers
 
 
 def _reads_only_bool(node: torch.fx.Node) -> bool:
@@ -209,6 +237,12 @@ class OpenvinoOperatorsSupport(OperatorSupportBase):
         else:
             op_type = str(node.target)
 
+        if op_type in self._op_types_to_skip or node.name in self._op_names_to_skip:
+            print(
+                f"[OpenVINO Backend] The {op_type} operator with name '{node.name}' is skipped."
+            )
+            return False
+
         if node.name in self._enabled_ops_by_name:
             return True
 
@@ -227,12 +261,6 @@ class OpenvinoOperatorsSupport(OperatorSupportBase):
         else:
             print("Op not supported: ", "torch.ops." + str(op_type))
 
-        if op_type in self._op_types_to_skip or node.name in self._op_names_to_skip:
-            print(
-                f"[OpenVINO Backend] The {op_type} operator with name '{node.name}' is skipped."
-            )
-            return False
-
         return False
 
 
@@ -249,12 +277,16 @@ class OpenvinoPartitioner(Partitioner):
         Initializes the OpenvinoPartitioner class.
 
         :param compile_spec: A list of compile specifications for OpenVINO.
-        :param op_types_to_skip: A set of operator types to skip during partitioning.
-        :param op_names_to_skip: A set of operator names to skip during partitioning.
+        :param op_types_to_skip: Edge op types to keep on the CPU, such as "aten.mul.Tensor".
+            A skipped op that is kept whole, such as "aten.stack.default", is decomposed.
+        :param op_names_to_skip: Edge node names to keep on the CPU, such as
+            "aten_mul_tensor". Ops kept whole cannot be skipped by name. Skipping, in
+            either list, an op of an NNCF int4 weight pattern or a reader of its
+            unpacked weight turns that pattern off.
         """
         self.delegation_spec = DelegationSpec(OpenvinoBackend.__name__, compile_spec)
-        self._op_types_to_skip = op_types_to_skip
-        self._op_names_to_skip = op_names_to_skip
+        self._op_types_to_skip = op_types_to_skip or set()
+        self._op_names_to_skip = op_names_to_skip or set()
         self._enabled_ops_by_name: set = set()
 
     def ops_to_not_decompose(
@@ -268,15 +300,11 @@ class OpenvinoPartitioner(Partitioner):
         :param ep: The exported program.
         :return: A tuple consisting of a list of ops to keep and an optional filtering function.
         """
-        ops_not_decompose = [
-            torch.ops.aten.pixel_shuffle.default,
-            torch.ops.aten.upsample_bilinear2d.default,
-            torch.ops.aten.upsample_bilinear2d.vec,
-            torch.ops.aten.upsample_nearest2d.default,
-            torch.ops.aten.upsample_nearest2d.vec,
-            torch.ops.aten.stack.default,
-        ]
-        return (ops_not_decompose, None)
+        # Lowering rejects an op kept whole that is not delegated.
+        return (
+            [op for op in _NOT_DECOMPOSED if str(op) not in self._op_types_to_skip],
+            None,
+        )
 
     def check_pattern(
         self, node: torch.fx.Node, pattern: type[PatternNode], enabled_ops: list
@@ -329,16 +357,30 @@ class OpenvinoPartitioner(Partitioner):
             bitwise_right_shift_node,
         ]
 
+        # One partitioner lowers every method, and node names repeat across them.
+        self._enabled_ops_by_name = set()
         for node in graph_module.graph.nodes:
             if (
                 str(node.op) == "call_function"
                 and str(node.target.__name__) == "aten.stack.default"
             ):
                 enabled_ops: list = []
-                pattern_match = self.check_pattern(node, stack_node, enabled_ops)
-                if pattern_match:
-                    for pattern_op in enabled_ops:
-                        self._enabled_ops_by_name.add(pattern_op.name)
+                if not self.check_pattern(node, stack_node, enabled_ops):
+                    continue
+                if any(
+                    n.name in self._op_names_to_skip
+                    or (
+                        not isinstance(n.target, str)
+                        and n.target.__name__ in self._op_types_to_skip
+                    )
+                    for n in [*enabled_ops, *_int4_readers(node)]
+                ):
+                    print(
+                        f"[OpenVINO Backend] A skip turns off the NNCF int4 pattern of '{node.name}'."
+                    )
+                    continue
+                for pattern_op in enabled_ops:
+                    self._enabled_ops_by_name.add(pattern_op.name)
 
     def partition(self, exported_program: ExportedProgram) -> PartitionResult:
         """
@@ -347,6 +389,20 @@ class OpenvinoPartitioner(Partitioner):
         :param exported_program: The exported program.
         :return: A PartitionResult containing the partitioned graph and delegation tags.
         """
+        not_decomposed = {str(op) for op in _NOT_DECOMPOSED}
+        for node in exported_program.graph.nodes:
+            if isinstance(node.target, str) or node.name not in self._op_names_to_skip:
+                continue
+            op = node.target.__name__
+            if op == "aten.upsample_nearest2d.default":
+                raise ValueError(
+                    f"{node.name} cannot be skipped: no CPU kernel runs {op}."
+                )
+            if op in not_decomposed:
+                message = f"{node.name} cannot be skipped by name, since {op} is kept whole. Skip {op} by type instead."
+                if op == "aten.stack.default":
+                    message += " That turns off every NNCF int4 weight pattern."
+                raise ValueError(message)
         self.capture_nncf_patterns(exported_program.graph_module)
         partitioner = CapabilityBasedPartitioner(
             exported_program.graph_module,

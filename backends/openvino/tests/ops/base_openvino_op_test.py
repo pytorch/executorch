@@ -56,6 +56,7 @@ class BaseOpenvinoOpTest(unittest.TestCase):
         more_inputs: tuple[tuple[torch.Tensor, ...], ...] = (),
         compile_config: Optional[EdgeCompileConfig] = None,
         dynamic_shapes=None,
+        partitioner_kwargs: Optional[dict] = None,
     ):
 
         module = module.eval()
@@ -69,7 +70,7 @@ class BaseOpenvinoOpTest(unittest.TestCase):
         lowered_module: EdgeProgramManager = to_edge_transform_and_lower(
             aten_dialect,
             partitioner=[
-                OpenvinoPartitioner(compile_spec),
+                OpenvinoPartitioner(compile_spec, **(partitioner_kwargs or {})),
             ],
             compile_config=compile_config,
         )
