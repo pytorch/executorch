@@ -27,9 +27,11 @@ from executorch.backends.qualcomm.quantizer.rules import (
     _mark_nodes_as_annotated,
     annotate_binary,
     annotate_conv,
+    annotate_copy,
     annotate_in_out_obs_sharing_op,
     annotate_single_in,
     annotate_single_in_share_out,
+    annotate_slice_scatter,
     GeneralOpDef,
     OpQuantRule,
     Q_ANNOTATION_KEY,
@@ -303,6 +305,13 @@ class Conv2d(GeneralOpDef):
     @staticmethod
     def annotate(node: Node, quantization_config: QuantizationConfig) -> None:
         annotate_conv(node, quantization_config)
+
+
+@register_annotator([torch.ops.aten.copy.default], QnnConstants.OpReshape.op_name)
+class Copy(GeneralOpDef):
+    @staticmethod
+    def annotate(node: Node, quantization_config: QuantizationConfig) -> None:
+        annotate_copy(node, quantization_config)
 
 
 @register_annotator(
@@ -938,21 +947,7 @@ class Sigmoid(GeneralOpDef):
 class SliceScatter(GeneralOpDef):
     @staticmethod
     def annotate(node: Node, quantization_config: QuantizationConfig) -> None:
-        if _is_annotated([node]):
-            return
-
-        input = node.args[0]
-        value = node.args[1]
-
-        input_qspec_map = {}
-        input_qspec_map[input] = quantization_config.input_activation
-        input_qspec_map[value] = SharedQuantizationSpec((input, node))
-
-        node.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
-            input_qspec_map=input_qspec_map,
-            output_qspec=SharedQuantizationSpec((input, node)),
-            _annotated=True,
-        )
+        annotate_slice_scatter(node, quantization_config)
 
 
 @register_annotator(

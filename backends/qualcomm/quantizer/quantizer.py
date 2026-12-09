@@ -45,7 +45,6 @@ from executorch.backends.qualcomm.utils.constants import (
     QCOM_QUANT_ANNOTATION_KEY,
 )
 from executorch.backends.qualcomm.utils.qnn_sdk_setup import disable_mkldnn_on_amd
-from executorch.backends.transforms.replace_inplace_ops import ReplaceInplaceOpsPass
 from torch._ops import OpOverload
 
 from torch.fx import GraphModule
@@ -566,6 +565,8 @@ class QnnQuantizer(Quantizer):
     def transform_for_annotation(self, model: GraphModule) -> GraphModule:
         """
         Applies QNN-specific transformation before annotation during prepare_pt2e.
+        Among others, replaces in-place writes through views, so observers see the
+        written value (pytorch/ao#5040).
 
         Args:
             model (GraphModule): The FX GraphModule to transform.
@@ -573,7 +574,6 @@ class QnnQuantizer(Quantizer):
         Returns:
             GraphModule: The transformed model.
         """
-        model = ReplaceInplaceOpsPass()(model).graph_module
         per_block_linears = self._get_per_block_linears(model)
         # HTP FullyConnected reads BLOCKWISE_EXPANSION block scales past their
         # documented size, which can corrupt the output (pytorch/executorch#23746),

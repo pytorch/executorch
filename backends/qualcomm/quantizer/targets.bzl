@@ -15,6 +15,5 @@ def define_common_targets():
         visibility = ["PUBLIC"],
         deps = [
             "//executorch/backends/transforms:decompose_sdpa",
-            "//executorch/backends/transforms:replace_inplace_ops",
         ],
     )
