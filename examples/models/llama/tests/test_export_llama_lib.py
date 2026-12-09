@@ -5,12 +5,16 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import importlib.util
+import itertools
+import json
 import os
 import tempfile
 import unittest
 import warnings
 from argparse import Namespace
-from unittest.mock import patch
+from importlib.resources import files
+from unittest.mock import Mock, patch
 
 import torch
 from executorch.devtools.backend_debug import get_delegation_info
@@ -57,6 +61,9 @@ from executorch.extension.llm.export.config.model_identity import (
     MODEL_SPECS,
     ModelFamily,
 )
+from executorch.extension.pybindings.portable_lib import (
+    _load_for_executorch_from_buffer,
+)
 
 UNWANTED_OPS = [
     "aten_permute_copy_default",
@@ -92,6 +99,324 @@ def _export_result(filename="qwen.pte"):
 
 
 class ExportLlamaLibTest(unittest.TestCase):
+    def test_lfm3_model_identity_selectors(self):
+        cases = (
+            (["--model-id", "lfm3_1_7b"], "lfm3_1_7b"),
+            (["--model-family", "lfm3"], None),
+            (["--model", "lfm3_1_7b"], "lfm3_1_7b"),
+        )
+        for argv, model_id in cases:
+            with self.subTest(argv=argv), warnings.catch_warnings():
+                warnings.simplefilter("ignore", FutureWarning)
+                config = LlmConfig.from_args(build_args_parser().parse_args(argv))
+                self.assertIs(config.model_identity.family, ModelFamily.lfm3)
+                self.assertEqual(config.model_identity.model_id, model_id)
+        self.assertEqual(MODEL_SPECS["lfm3_1_7b"].hf_repo_id, "LiquidAI/LFM3-1.7B")
+
+    def test_lfm3_model_id_download_uses_shared_converter(self):
+        from executorch.examples.models.lfm3 import convert_weights
+
+        config = _llm_config(model_id="lfm3_1_7b", params="/tmp/params.json")
+        with (
+            patch.object(
+                export_llama_lib,
+                "download_and_convert_hf_checkpoint",
+                return_value="/tmp/lfm3.pth",
+            ) as download_checkpoint,
+            patch.object(
+                export_llama_lib, "_export_llama", return_value=_export_result()
+            ),
+        ):
+            export_llama_lib.export_llama(config)
+        download_checkpoint.assert_called_once_with(
+            "LiquidAI/LFM3-1.7B", convert_weights
+        )
+        self.assertEqual(config.base.checkpoint, "/tmp/lfm3.pth")
+
+    def test_exported_ring_only_metadata(self):
+        with (
+            files("executorch.examples.models.lfm3")
+            .joinpath("config/1_7b_config.json")
+            .open() as config_file
+        ):
+            lfm3_config = json.load(config_file)
+        lfm3_config.update(
+            dim=32,
+            hidden_dim=64,
+            n_heads=2,
+            n_kv_heads=1,
+            head_dim=16,
+            vocab_size=32,
+        )
+        for all_sliding in (False, True):
+            with (
+                self.subTest(all_sliding=all_sliding),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                config = dict(lfm3_config)
+                if all_sliding:
+                    config["layer_types"] = ["sliding_attention"] * config["n_layers"]
+                params_path = os.path.join(directory, "params.json")
+                with open(params_path, "w") as config_file:
+                    json.dump(config, config_file)
+                llm_config = LlmConfig()
+                llm_config.base.model_class = ModelType.lfm3_1_7b
+                llm_config.base.params = params_path
+                llm_config.base.metadata = '{"get_is_ring_only": true}'
+                llm_config.model.use_kv_cache = True
+                llm_config.export.max_seq_length = 256
+                llm_config.export.max_context_length = 1024
+                metadata = export_llama_lib._prepare_for_llama_export(
+                    llm_config
+                ).metadata
+                self.assertIs(metadata["get_is_ring_only"], all_sliding)
+                builder = _tiny_llm_builder()
+                builder.metadata.update(metadata)
+                program = (
+                    builder.export().to_edge_transform_and_lower([]).to_executorch()
+                )
+                module = _load_for_executorch_from_buffer(program.export_program.buffer)
+                self.assertEqual(
+                    module.run_method("get_is_ring_only", ()), [all_sliding]
+                )
+
+    def test_ring_only_metadata_uses_prepared_caches(self):
+        params = {
+            "dim": 32,
+            "hidden_dim": 64,
+            "n_heads": 2,
+            "n_kv_heads": 1,
+            "n_layers": 2,
+            "vocab_size": 32,
+        }
+        cases = (
+            ([8], False, None, False, True),
+            ([8, 0], False, None, False, False),
+            ([8], True, None, False, False),
+            (None, False, "0,8", False, True),
+            (None, False, "0,8", True, False),
+        )
+        for pattern, coreml, sink, quantized, expected in cases:
+            with (
+                self.subTest(
+                    pattern=pattern, coreml=coreml, sink=sink, quantized=quantized
+                ),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                params_path = os.path.join(directory, "params.json")
+                with open(params_path, "w") as config_file:
+                    json.dump(params, config_file)
+                llm_config = LlmConfig()
+                llm_config.base.params = params_path
+                llm_config.model.use_kv_cache = True
+                llm_config.model.enable_dynamic_shape = False
+                llm_config.model.local_global_attention = pattern
+                llm_config.model.use_attention_sink = sink
+                llm_config.model.quantize_kv_cache = quantized
+                llm_config.backend.coreml.enabled = coreml
+                llm_config.export.max_seq_length = 8
+                llm_config.export.max_context_length = 32
+                prepared = export_llama_lib._prepare_for_llama_export(llm_config)
+                self.assertIs(prepared.metadata["get_is_ring_only"], expected)
+
+    def test_cuda_config_is_opt_in_and_routes_to_cuda(self):
+        from omegaconf import OmegaConf
+
+        config = OmegaConf.structured(LlmConfig)
+        self.assertFalse(config.backend.cuda.enabled)
+        for flag in (
+            "max_autotune",
+            "autotune_at_compile_time",
+            "cuda_graph_autotune_timing",
+        ):
+            self.assertIsNone(config.backend.cuda[flag])
+        config = OmegaConf.to_object(
+            OmegaConf.merge(
+                config,
+                {"backend": {"cuda": {"enabled": True, "max_autotune": False}}},
+            )
+        )
+        config.debug.generate_etrecord = True
+        with (
+            patch.object(export_llama_lib, "_prepare_for_llama_export"),
+            patch.object(export_llama_lib, "_to_edge_and_lower_llama_cuda") as lowering,
+        ):
+            _export_llama(config)
+        lowering.assert_called_once()
+        self.assertFalse(lowering.call_args.kwargs["max_autotune"])
+        self.assertTrue(lowering.call_args.kwargs["generate_etrecord"])
+        self.assertIsNone(lowering.call_args.kwargs["autotune_at_compile_time"])
+        self.assertIsNone(lowering.call_args.kwargs["cuda_graph_autotune_timing"])
+
+    def test_cuda_disabled_preserves_xnnpack_route(self):
+        config = LlmConfig()
+        config.backend.cuda.enabled = False
+        config.backend.xnnpack.enabled = True
+        with (
+            patch.object(export_llama_lib, "_prepare_for_llama_export"),
+            patch.object(
+                export_llama_lib, "_to_edge_and_lower_llama_xnnpack"
+            ) as lowering,
+        ):
+            _export_llama(config)
+        lowering.assert_called_once()
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("triton") is not None,
+        "needs triton for the CUDA backend",
+    )
+    def test_cuda_autotune_compile_specs(self):
+        from executorch.backends.cuda.cuda_backend import (
+            CUDA_GRAPH_AUTOTUNE_TIMING_COMPILE_SPEC,
+            CudaBackend,
+        )
+
+        for max_tune, compile_tune, graph_timing in itertools.product(
+            (None, False, True), repeat=3
+        ):
+            with (
+                self.subTest(options=(max_tune, compile_tune, graph_timing)),
+                patch.dict(os.environ),
+            ):
+                builder = Mock()
+                export_llama_lib._to_edge_and_lower_llama_cuda(
+                    builder,
+                    [],
+                    max_autotune=max_tune,
+                    autotune_at_compile_time=compile_tune,
+                    cuda_graph_autotune_timing=graph_timing,
+                    generate_etrecord=False,
+                )
+                partitioner = builder.to_edge_transform_and_lower.call_args.args[0][0]
+                compile_specs = partitioner.delegation_spec.compile_specs
+                specs = {s.key: s.value for s in compile_specs}
+                self.assertEqual(specs["method_name"], b"forward")
+                self.assertEqual(specs["target_device"], b"cuda:0")
+                for key, enabled in (
+                    ("max_autotune", max_tune),
+                    ("autotune_at_compile_time", compile_tune),
+                    (CUDA_GRAPH_AUTOTUNE_TIMING_COMPILE_SPEC, graph_timing),
+                ):
+                    if enabled is None:
+                        self.assertNotIn(key, specs)
+                    else:
+                        self.assertEqual(specs[key], b"ON" if enabled else b"OFF")
+                if (max_tune, compile_tune, graph_timing) == (None, None, None):
+                    self.assertEqual(set(specs), {"method_name", "target_device"})
+                options = CudaBackend.get_aoti_compile_options(compile_specs)
+                self.assertEqual(
+                    options["max_autotune"], True if max_tune is None else max_tune
+                )
+                self.assertEqual(
+                    options["triton.autotune_at_compile_time"],
+                    (
+                        torch._inductor.config.triton.autotune_at_compile_time
+                        is not False
+                        if compile_tune is None
+                        else compile_tune
+                    ),
+                )
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("triton") is not None,
+        "needs triton for the CUDA backend",
+    )
+    def test_cuda_forwards_etrecord_flag_to_edge_export(self):
+        builder = _tiny_llm_builder()
+        self.assertFalse(builder.generate_etrecord)
+        with (
+            patch(
+                "executorch.extension.llm.export.builder.to_edge_transform_and_lower"
+            ) as lowering,
+            patch("executorch.backends.cuda.cuda_partitioner.CudaPartitioner"),
+        ):
+            export_llama_lib._to_edge_and_lower_llama_cuda(
+                builder,
+                [],
+                max_autotune=None,
+                autotune_at_compile_time=None,
+                cuda_graph_autotune_timing=None,
+                generate_etrecord=True,
+            )
+        self.assertTrue(lowering.call_args.kwargs["generate_etrecord"])
+
+    def test_cuda_rejects_incompatible_export_options(self):
+        for backend in (
+            "xnnpack",
+            "coreml",
+            "vulkan",
+            "qnn",
+            "openvino",
+            "tosa",
+            "ethosu",
+            "vgf",
+            "mlx",
+            "samsung",
+        ):
+            with self.subTest(backend=backend):
+                config = LlmConfig()
+                config.backend.cuda.enabled = True
+                getattr(config.backend, backend).enabled = True
+                with self.assertRaisesRegex(ValueError, "another backend"):
+                    export_llama_lib._validate_args(config)
+        for option, expected_error in (
+            ("pt2e", "PT2E"),
+            ("multimethod", "single method"),
+            ("custom_sdpa", "ATen SDPA"),
+            ("foundation_weights_file", "foundation/LoRA"),
+            ("lora_weights_file", "foundation/LoRA"),
+        ):
+            with self.subTest(option=option):
+                config = LlmConfig()
+                config.backend.cuda.enabled = True
+                if option == "pt2e":
+                    config.quantization.pt2e_quantize = Pt2eQuantize.xnnpack_dynamic
+                elif option == "multimethod":
+                    config.multimethod.methods = [MethodConfig(method_name="forward")]
+                elif option == "custom_sdpa":
+                    config.model.use_sdpa_with_kv_cache = True
+                elif option == "foundation_weights_file":
+                    config.export.foundation_weights_file = "foundation.ptd"
+                else:
+                    config.export.lora_weights_file = "adapter.ptd"
+                with self.assertRaisesRegex(ValueError, expected_error):
+                    export_llama_lib._validate_args(config)
+
+    def test_cuda_rejects_cpu_quantization_before_model_preparation(self):
+        for setting, expected_error in (
+            ("quantize_kv_cache", "quantized KV caches"),
+            ("static_quantize_kv_cache", "quantized KV caches"),
+            ("torchao_linear", "backend.torchao CPU kernels"),
+            ("torchao_embedding", "backend.torchao CPU kernels"),
+            ("qmode", "qmode and embedding_quantize"),
+            ("embedding_quantize", "qmode and embedding_quantize"),
+        ):
+            with self.subTest(setting=setting):
+                config = LlmConfig()
+                config.backend.cuda.enabled = True
+                config.model.use_kv_cache = True
+                if setting == "quantize_kv_cache":
+                    config.model.quantize_kv_cache = True
+                elif setting == "static_quantize_kv_cache":
+                    config.model.static_quantize_kv_cache = True
+                    config.model.enable_dynamic_shape = False
+                elif setting == "torchao_linear":
+                    config.backend.torchao.use_torchao_kernels_linear = True
+                elif setting == "torchao_embedding":
+                    config.backend.torchao.use_torchao_kernels_tied_embedding = True
+                elif setting == "qmode":
+                    config.quantization.qmode = "4w"
+                else:
+                    config.quantization.embedding_quantize = "4,32"
+                with patch.object(
+                    export_llama_lib, "_prepare_for_llama_export"
+                ) as prepare:
+                    with self.assertRaisesRegex(ValueError, expected_error):
+                        _export_llama(config)
+                    prepare.assert_not_called()
+                config.backend.cuda.enabled = False
+                export_llama_lib._validate_args(config)
+
     def test_reset_vgf_static_kv_buffers_handles_buffer_persistence(self):
         class Model(torch.nn.Module):
             def __init__(self, persistent):
@@ -542,9 +867,10 @@ class ExportLlamaLibTest(unittest.TestCase):
 
         # Routing is decided before the model is touched, so the export is stubbed out: without
         # this each case traces and lowers the whole model to check one branch.
-        with patch.object(
-            export_llama_lib, lowering, side_effect=Reached
-        ) as target, patch.object(export_llama_lib, "_prepare_for_llama_export"):
+        with (
+            patch.object(export_llama_lib, lowering, side_effect=Reached) as target,
+            patch.object(export_llama_lib, "_prepare_for_llama_export"),
+        ):
             with self.assertRaises(Reached):
                 _export_llama(llm_config)
         target.assert_called_once()
@@ -636,7 +962,10 @@ class ExportLlamaLibTest(unittest.TestCase):
         A `.pte` output name is used as the path verbatim, so `output_dir` points somewhere
         else here: a record keyed off `output_dir` would separate it from the model.
         """
-        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as elsewhere:
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            tempfile.TemporaryDirectory() as elsewhere,
+        ):
             self.assertEqual(
                 self._run_tiny_export(
                     generate_etrecord=True, directory=directory, output_dir=elsewhere

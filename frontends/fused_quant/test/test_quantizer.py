@@ -10,18 +10,23 @@ from collections.abc import Callable
 
 import executorch.exir.dialects.fused_quant.ops  # noqa: F401
 import torch
+from executorch.backends.test.program_builder import IrMode, ProgramBuilder
 from executorch.backends.transforms.fused_quant.graph_utils import (
     is_per_channel_quant_node,
     is_per_tensor_quant_node,
 )
 from executorch.backends.transforms.permute_pass_utils import get_arg
 from executorch.frontends.fused_quant.quantizer.quantizer import (
-    ConvolutionQuantizer,
     FusedQuantQuantizer,
     get_core_aten_quantizers,
+    GroupedTransposedConvolutionQuantizer,
+    OpQuantizer,
+    QUANTIZED_KEY,
 )
 from parameterized import parameterized
 from torch import fx, nn
+from torch.export import ExportedProgram
+from torch.export.graph_signature import InputKind
 from torchao.quantization.pt2e import MinMaxObserver, PerChannelMinMaxObserver
 from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e
 from torchao.quantization.pt2e.quantizer import QuantizationConfig, QuantizationSpec
@@ -114,7 +119,7 @@ class GetCoreAtenQuantizersTest(unittest.TestCase):
                 "add_scalar",
                 _Unary(lambda x: x + 1.0),
                 [vector],
-                aten.add.Tensor,
+                aten.add.Scalar,
                 fused_quant.add.Scalar,
             ),
             (
@@ -128,7 +133,7 @@ class GetCoreAtenQuantizersTest(unittest.TestCase):
                 "mul_scalar",
                 _Unary(lambda x: x * 2.0),
                 [vector],
-                aten.mul.Tensor,
+                aten.mul.Scalar,
                 fused_quant.mul.Scalar,
             ),
             (
@@ -142,7 +147,7 @@ class GetCoreAtenQuantizersTest(unittest.TestCase):
                 "sub_scalar",
                 _Unary(lambda x: x - 1.0),
                 [vector],
-                aten.sub.Tensor,
+                aten.sub.Scalar,
                 fused_quant.sub.Scalar,
             ),
             (
@@ -156,7 +161,7 @@ class GetCoreAtenQuantizersTest(unittest.TestCase):
                 "div_scalar",
                 _Unary(lambda x: x / 4.0),
                 [vector],
-                aten.div.Tensor,
+                aten.div.Scalar,
                 fused_quant.div.Scalar,
             ),
             (
@@ -352,12 +357,251 @@ class ConvolutionQuantizerTest(unittest.TestCase):
             ("unquantized", None),
             ("per_channel", per_channel.weight),
         ):
-            with self.subTest(name), self.assertRaisesRegex(
-                ValueError, "grouped_transposed_config"
-            ):
-                ConvolutionQuantizer(
-                    weighted_config=per_channel,
-                    grouped_transposed_config=dataclasses.replace(
-                        per_tensor, weight=weight
-                    ),
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "per tensor"):
+                GroupedTransposedConvolutionQuantizer.from_configs(
+                    dataclasses.replace(per_tensor, weight=weight),
+                    per_channel,
                 )
+
+    def test_grouped_transposed_uses_weighted_config_when_per_tensor(self) -> None:
+        per_tensor = _qconfig(weight_per_channel=False)
+        activation_only = dataclasses.replace(per_tensor, weight=None)
+
+        quantizer = GroupedTransposedConvolutionQuantizer.from_configs(
+            activation_only, per_tensor
+        )
+
+        self.assertIs(quantizer.config, per_tensor)
+
+
+def _fuse_claimed(program: ExportedProgram, quantizer: OpQuantizer) -> ExportedProgram:
+    for node in program.graph.find_nodes(op="call_function", target=quantizer.op):
+        node.meta.setdefault("custom", {})[QUANTIZED_KEY] = True
+    FusedQuantQuantizer([quantizer]).fuse(program)
+    return program
+
+
+def _affine_dq_relu(
+    scale_shape: tuple[int, ...], bounds: bool, zero_point: bool
+) -> ExportedProgram:
+    """int8 constant -> dequantize_affine (block_size [1, 4]) -> relu."""
+    builder = ProgramBuilder(mode=IrMode.ATEN)
+    x = builder.placeholder(
+        "x",
+        torch.randint(-128, 128, (2, 4), dtype=torch.int8),
+        input_kind=InputKind.CONSTANT_TENSOR,
+    )
+    scale = builder.placeholder(
+        "scale", torch.full(scale_shape, 0.05), input_kind=InputKind.CONSTANT_TENSOR
+    )
+    zp = (
+        builder.placeholder(
+            "zero_point",
+            torch.zeros(scale_shape, dtype=torch.int32),
+            input_kind=InputKind.CONSTANT_TENSOR,
+        )
+        if zero_point
+        else None
+    )
+    qparams = ([1, 4], scale, zp, torch.int8, *((-128, 127) if bounds else ()))
+    dq = builder.call_operator(
+        torch.ops.torchao.dequantize_affine.default, (x, *qparams)
+    )
+    relu = builder.call_operator(torch.ops.aten.relu.default, (dq,))
+    builder.output([relu])
+    return builder.get_program()
+
+
+class AffineQDQFusionTest(unittest.TestCase):
+    def test_canonical_affine_dq_fuses(self) -> None:
+        program = _affine_dq_relu((2, 1), bounds=True, zero_point=True)
+
+        _fuse_claimed(
+            program,
+            OpQuantizer(
+                torch.ops.aten.relu.default,
+                torch.ops.fused_quant.relu.default,
+                _qconfig(False),
+            ),
+        )
+
+        (fused,) = program.graph.find_nodes(
+            op="call_function", target=torch.ops.fused_quant.relu.default
+        )
+        self.assertEqual(fused.args[0].meta["val"].dtype, torch.int8)
+
+    @parameterized.expand(
+        [
+            ("omitted_bounds", (2, 1), False, True),
+            ("flat_qparams", (2,), True, True),
+            ("absent_zero_point", (2, 1), True, False),
+        ]
+    )
+    def test_non_canonical_affine_dq_rejected(
+        self,
+        _name: str,
+        scale_shape: tuple[int, ...],
+        bounds: bool,
+        zero_point: bool,
+    ) -> None:
+        program = _affine_dq_relu(scale_shape, bounds, zero_point)
+
+        with self.assertRaisesRegex(ValueError, "canonical"):
+            _fuse_claimed(
+                program,
+                OpQuantizer(
+                    torch.ops.aten.relu.default,
+                    torch.ops.fused_quant.relu.default,
+                    _qconfig(False),
+                ),
+            )
+
+    def test_non_canonical_qdq_rejected_before_anything_fuses(self) -> None:
+        builder = ProgramBuilder(mode=IrMode.ATEN)
+        x = builder.placeholder("x", torch.randn(2, 4))
+        q = builder.call_operator(
+            torch.ops.quantized_decomposed.quantize_per_tensor.default,
+            (x, 0.05, 0, -128, 127, torch.int8),
+        )
+        dq = builder.call_operator(
+            torch.ops.quantized_decomposed.dequantize_per_tensor.default,
+            (q, 0.05, 0, -128, 127, torch.int8),
+        )
+        relu = builder.call_operator(torch.ops.aten.relu.default, (dq,))
+        scale = builder.placeholder(
+            "scale", torch.full((2,), 0.05), input_kind=InputKind.CONSTANT_TENSOR
+        )
+        zp = builder.placeholder(
+            "zero_point",
+            torch.zeros(2, dtype=torch.int32),
+            input_kind=InputKind.CONSTANT_TENSOR,
+        )
+        w = builder.placeholder(
+            "w",
+            torch.randint(-128, 128, (2, 4), dtype=torch.int8),
+            input_kind=InputKind.CONSTANT_TENSOR,
+        )
+        dq_w = builder.call_operator(
+            torch.ops.torchao.dequantize_affine.default,
+            (w, [1, 4], scale, zp, torch.int8, -128, 127),
+        )
+        sigmoid = builder.call_operator(torch.ops.aten.sigmoid.default, (dq_w,))
+        builder.output([relu, sigmoid])
+        program = builder.get_program()
+        quantizers = [
+            OpQuantizer(op, fused_op, _qconfig(False))
+            for op, fused_op in (
+                (torch.ops.aten.relu.default, torch.ops.fused_quant.relu.default),
+                (
+                    torch.ops.aten.sigmoid.default,
+                    torch.ops.fused_quant.sigmoid.default,
+                ),
+            )
+        ]
+        for quantizer in quantizers:
+            for node in program.graph.find_nodes(
+                op="call_function", target=quantizer.op
+            ):
+                node.meta.setdefault("custom", {})[QUANTIZED_KEY] = True
+
+        with self.assertRaisesRegex(ValueError, "canonical"):
+            FusedQuantQuantizer(quantizers).fuse(program)
+
+        self.assertEqual(
+            program.graph.find_nodes(
+                op="call_function", target=torch.ops.fused_quant.relu.default
+            ),
+            [],
+        )
+
+    def test_per_channel_activation_dequantize_fuses(self) -> None:
+        inp = torch.randn(1, 3, 2, 2)
+        builder = ProgramBuilder(mode=IrMode.ATEN)
+        x = builder.placeholder("x", inp)
+        scales = builder.placeholder(
+            "scales",
+            torch.tensor([0.05, 0.1, 0.2]),
+            input_kind=InputKind.CONSTANT_TENSOR,
+        )
+        zero_points = builder.placeholder(
+            "zero_points",
+            torch.zeros(3, dtype=torch.int64),
+            input_kind=InputKind.CONSTANT_TENSOR,
+        )
+        qparams = (scales, zero_points, 1, -128, 127, torch.int8)
+        q = builder.call_operator(
+            torch.ops.quantized_decomposed.quantize_per_channel.default, (x, *qparams)
+        )
+        dq = builder.call_operator(
+            torch.ops.quantized_decomposed.dequantize_per_channel.default,
+            (q, *qparams),
+        )
+        builder.output([builder.call_operator(torch.ops.aten.relu.default, (dq,))])
+        program = builder.get_program()
+        expected = program.module()(inp)
+
+        _fuse_claimed(
+            program,
+            OpQuantizer(
+                torch.ops.aten.relu.default,
+                torch.ops.fused_quant.relu.default,
+                _qconfig(False),
+            ),
+        )
+
+        (fused,) = program.graph.find_nodes(
+            op="call_function", target=torch.ops.fused_quant.relu.default
+        )
+        self.assertEqual(fused.args[0].meta["val"].dtype, torch.int8)
+        torch.testing.assert_close(program.module()(inp), expected)
+
+
+class ConfigForTest(unittest.TestCase):
+    def test_config_for_varies_annotation_per_node(self) -> None:
+        class _TwoConvs(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.small = nn.Conv2d(4, 4, 1)
+                self.large = nn.Conv2d(4, 8, 1)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.large(self.small(x))
+
+        class _ChannelDependentConvQuantizer(OpQuantizer):
+            def __init__(
+                self,
+                small_config: QuantizationConfig,
+                large_config: QuantizationConfig,
+            ) -> None:
+                super().__init__(
+                    torch.ops.aten.convolution.default,
+                    torch.ops.fused_quant.convolution.default,
+                    small_config,
+                    activation_names=("input",),
+                    weight_names=("weight",),
+                    other_names=("bias",),
+                )
+                self.large_config = large_config
+
+            def config_for(self, node: fx.Node) -> QuantizationConfig:
+                if node.meta["val"].shape[1] > 4:
+                    return self.large_config
+                return self.config
+
+        torch.manual_seed(0)
+        inputs = (torch.randn(1, 4, 4, 4),)
+        quantizer = FusedQuantQuantizer(
+            [
+                _ChannelDependentConvQuantizer(
+                    _qconfig(weight_per_channel=False),
+                    _qconfig(weight_per_channel=True),
+                )
+            ]
+        )
+        graph_module = _quantize(_TwoConvs(), inputs, quantizer)
+
+        small, large = graph_module.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.convolution.default
+        )
+        self.assertTrue(is_per_tensor_quant_node(get_arg(small, "weight", fx.Node)))
+        self.assertTrue(is_per_channel_quant_node(get_arg(large, "weight", fx.Node)))

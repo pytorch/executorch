@@ -687,6 +687,7 @@ GENERATED_TEST_FILES = [
     "model.pte",
     "input.bin",
     "expected_output.bin",
+    "affine_expected.bin",
     "actual_output.bin",
 ]
 

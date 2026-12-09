@@ -252,7 +252,10 @@ def export_dflash(
         raise ValueError("Choose exactly one draft checkpoint")
     if target_torchao is not None:
         common.validate_torchao_export(
-            backend, activation_dtype, use_offgraph_kv_cache=use_offgraph_kv_cache
+            backend,
+            activation_dtype,
+            use_offgraph_kv_cache=use_offgraph_kv_cache,
+            dflash=True,
         )
 
     import executorch.extension.llm.export.gguf  # noqa: F401
@@ -1306,6 +1309,7 @@ def main() -> None:
         parser,
         args,
         torchao_flag="--target-torchao" if args.target_torchao else None,
+        dflash=True,
     )
     if args.backend == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA is required for the cuda backend.")

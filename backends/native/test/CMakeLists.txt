@@ -9,6 +9,7 @@ add_executable(
   ../runtime/api/test/ApiTypesTest.cpp
   ../runtime/deserialize/test/ReaderBoundsTest.cpp
   ../runtime/deserialize/test/ValidationTest.cpp
+  ../runtime/test/AnnotationsTest.cpp
   ../runtime/test/MethodMetaTest.cpp
   ../runtime/test/ProgramVersionTest.cpp
   runtime/deserialize/test_samples.cpp
@@ -165,7 +166,7 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
     add_executable(native_batching_test llm/batching/test_native_executor.cpp)
     target_link_libraries(
       native_batching_test PRIVATE native_batching native_ggml_engine
-                                   GTest::gtest_main
+                                   extension_llm_cache GTest::gtest_main
     )
     add_test(NAME native_batching_test COMMAND native_batching_test)
     target_compile_options(
