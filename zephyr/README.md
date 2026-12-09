@@ -94,10 +94,36 @@ modules/lib/executorch/examples/arm/setup.sh --i-agree-to-the-contained-eula
 . modules/lib/executorch/examples/arm/arm-scratch/setup_path.sh
 ```
 
+## Model export
+
+Use an ExecuTorch Python environment with the selected backend's export tools.
+See the [source installation guide](../docs/source/using-executorch-building-from-source.md)
+and [Arm setup](../examples/arm/README.md) for ExecuTorch, Vela, and FVP.
+
+## Alif Ensemble E8 workspace
+
+The `ensemble_e8_dk` board uses upstream Zephyr
+4.4.0, so it can share the workspace used for FVP. See the
+[BundleIO board instructions](samples/bundleio/README.md#board-preparation)
+for probe, boot configuration, and UART setup.
+
+## Troubleshooting
+
+### Missing or incompatible flatc
+
+Zephyr firmware builds use the host `flatc` built from ExecuTorch's FlatBuffers
+submodule. If the sources are missing, run
+`git submodule update --init third-party/flatbuffers` in the ExecuTorch checkout.
+Use a pristine build if an old cache still points to a different compiler.
+
 # Running sample applications
 
 Build and run instructions for simple Zephyr minimal example setup is documented in
 [`zephyr/samples/hello-executorch/README.md`](samples/hello-executorch/README.md).
+
+[BundleIO](samples/bundleio/README.md) runs `.bpte` models with bundled inputs
+and reference checks. It supports embedded and separately loaded models on
+FVP and the Ensemble E8 DevKit, with optional Model Explorer tools.
 
 ## Notable files
 
