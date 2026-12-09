@@ -4816,6 +4816,8 @@ def _argmax_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     x = args[0]
     dim = args[1] if len(args) > 1 else None
     keepdim = args[2] if len(args) > 2 else False
+    if dim is not None and n.args[0].meta["val"].dim() == 0:
+        raise ValueError("aten.argmax with a dim on a 0-D input is not supported")
 
     _, positions = P.make_tmp_slot()
 
@@ -5170,6 +5172,8 @@ def _argmin_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     x = args[0]
     dim = args[1] if len(args) > 1 else None
     keepdim = args[2] if len(args) > 2 else False
+    if dim is not None and n.args[0].meta["val"].dim() == 0:
+        raise ValueError("aten.argmin with a dim on a 0-D input is not supported")
 
     _, positions = P.make_tmp_slot()
 
@@ -5763,6 +5767,11 @@ def _sort_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     require_kwargs(P.kwargs(n), set(), "aten.sort")
     x = args[0]
     dim = args[1] if len(args) > 1 else -1
+    if len(args) > 2 and args[2]:
+        # MLX sorts ascending only; reversing would order ties unlike PyTorch.
+        raise NotImplementedError("aten.sort with descending=True is not supported")
+    if n.args[0].meta["val"].dim() == 0:
+        raise ValueError("aten.sort on a 0-D input is not supported")
 
     # torch.sort returns (values, indices) - 2 outputs
     output_slots = P.make_or_get_slots(n)
@@ -5800,6 +5809,11 @@ def _argsort_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     require_kwargs(P.kwargs(n), set(), "aten.argsort")
     x = args[0]
     dim = args[1] if len(args) > 1 else -1
+    if len(args) > 2 and args[2]:
+        # MLX sorts ascending only; reversing would order ties unlike PyTorch.
+        raise NotImplementedError("aten.argsort with descending=True is not supported")
+    if n.args[0].meta["val"].dim() == 0:
+        raise ValueError("aten.argsort on a 0-D input is not supported")
 
     _, positions = P.make_tmp_slot()
     P.emit(
