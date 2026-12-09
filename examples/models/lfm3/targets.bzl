@@ -25,6 +25,27 @@ def define_common_targets(is_fbcode = False):
     )
 
     runtime.python_library(
+        name = "prepare_mlx_checkpoint_lib",
+        srcs = ["prepare_mlx_checkpoint.py"],
+        _is_external_target = True,
+        base_module = "executorch.examples.models.lfm3",
+        deps = [
+            ":lfm3",
+            "//caffe2:torch",
+            "//executorch/examples/models/llama:llama_transformer",
+            "//executorch/examples/models/llama:transformer_modules",
+            "//executorch/extension/llm/export:export_lib",
+        ],
+        visibility = ["PUBLIC"],
+    )
+
+    runtime.python_binary(
+        name = "prepare_mlx_checkpoint",
+        main_function = "executorch.examples.models.lfm3.prepare_mlx_checkpoint.main",
+        deps = [":prepare_mlx_checkpoint_lib"],
+    )
+
+    runtime.python_library(
         name = "test_utils",
         srcs = ["test_utils.py"],
         _is_external_target = True,
@@ -44,7 +65,9 @@ def define_common_targets(is_fbcode = False):
         base_module = "executorch.examples.models.lfm3",
         deps = [
             ":lfm3",
+            ":prepare_mlx_checkpoint_lib",
             ":test_utils",
+            "//executorch/examples/models/llama:export_library",
             "//caffe2:torch",
             "//executorch/examples/models/llama:llama_transformer",
             "//executorch/examples/models/llama:transformer_modules",
