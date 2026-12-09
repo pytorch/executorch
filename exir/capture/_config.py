@@ -95,6 +95,13 @@ class ExecutorchBackendConfig:
         ConstraintBasedSymShapeEvalPass()
     )
 
+    # If provided, the upper bound to use for data-dependent sizes (e.g. from
+    # .item() or nonzero) that have no upper bound, so that they can still be
+    # memory planned. If not provided, such sizes raise an error during
+    # to_executorch(). At runtime, a size larger than this bound fails with an
+    # error when the output tensor is resized.
+    unbacked_symint_upper_bound: Optional[int] = None
+
     # If set to true, view_copy operations will be converted to lightweight
     # view operations in the ET runtime
     # Moreover, static views will be elided from the ExecuTorch graph

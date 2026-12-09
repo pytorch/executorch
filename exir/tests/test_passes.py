@@ -1032,6 +1032,39 @@ class TestPasses(unittest.TestCase):
         et = edge.to_executorch()
         self.assertIsNotNone(et)
 
+    def test_unbacked_symint_upper_bound(self) -> None:
+        """A size computed from data-dependent values with no upper bound
+        (u0 // u1) can only be memory planned when
+        ExecutorchBackendConfig.unbacked_symint_upper_bound gives one."""
+
+        class M(torch.nn.Module):
+            def forward(self, x, total, block):
+                n, d = total.item(), block.item()
+                torch._check(n >= 0)
+                torch._check(d >= 1)
+                return torch.zeros(n // d, x.shape[-1]) + x[:1]
+
+        inputs = (torch.randn(4, 8), torch.tensor(12), torch.tensor(4))
+
+        # Without the option, there is still no upper bound to plan with.
+        with self.assertRaisesRegex(RuntimeError, "finite upper bound"):
+            to_edge(export(M(), inputs)).to_executorch()
+
+        et = to_edge(export(M(), inputs)).to_executorch(
+            ExecutorchBackendConfig(unbacked_symint_upper_bound=1024)
+        )
+        program = _load_for_executorch_from_buffer(et.buffer)
+        for total, block in ((12, 4), (40, 3), (0, 5)):
+            args = (torch.randn(4, 8), torch.tensor(total), torch.tensor(block))
+            expected = M()(*args)
+            actual = program.forward(args)[0]
+            self.assertEqual(actual.shape, expected.shape)
+            self.assertTrue(torch.allclose(actual, expected))
+
+        # A size beyond the bound fails at runtime instead of overflowing.
+        with self.assertRaises(RuntimeError):
+            program.forward((torch.randn(4, 8), torch.tensor(2000), torch.tensor(1)))
+
     def test_compile_fix_broken_ops(self) -> None:
         class ExportableLoop(nn.Module):
             def __init__(self, hidden_size, out_channels):
