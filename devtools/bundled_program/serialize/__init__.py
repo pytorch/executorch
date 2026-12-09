@@ -48,8 +48,10 @@ SCALAR_TYPE_SCHEMA_NAME = "scalar_type"
 
 @functools.lru_cache(maxsize=1)
 def _bundled_program_file_identifier() -> bytes:
-    schema = _resources.read_binary(
-        serialization_package, f"{BUNDLED_PROGRAM_SCHEMA_NAME}.fbs"
+    schema = (
+        _resources.files(serialization_package)
+        .joinpath(f"{BUNDLED_PROGRAM_SCHEMA_NAME}.fbs")
+        .read_bytes()
     )
     match = re.search(rb'file_identifier\s+"([^"]+)"', schema)
     if match is None:
@@ -69,7 +71,9 @@ def write_schema(d: str, schema_name: str) -> None:
     schema_path = os.path.join(d, "{}.fbs".format(schema_name))
     with open(schema_path, "wb") as schema_file:
         schema_file.write(
-            _resources.read_binary(serialization_package, f"{schema_name}.fbs")
+            _resources.files(serialization_package)
+            .joinpath(f"{schema_name}.fbs")
+            .read_bytes()
         )
 
 

@@ -42,15 +42,28 @@ private constructor(
         if (backendOptions == null || backendOptions.isEmpty()) {
           initHybrid(moduleAbsolutePath, loadMode, numThreads)
         } else {
-          val (backendNames, optionKeys, optionValues) = backendOptions.toJniArrays()
-          initHybridWithOptions(
-              moduleAbsolutePath,
-              loadMode,
-              numThreads,
-              backendNames,
-              optionKeys,
-              optionValues,
-          )
+          val jni = backendOptions.toJniArrays()
+          if (jni.isIntOnly) {
+            initHybridWithOptions(
+                moduleAbsolutePath,
+                loadMode,
+                numThreads,
+                jni.backends,
+                jni.keys,
+                jni.intValues,
+            )
+          } else {
+            initHybridWithTypedOptions(
+                moduleAbsolutePath,
+                loadMode,
+                numThreads,
+                jni.backends,
+                jni.keys,
+                jni.types,
+                jni.intValues,
+                jni.stringValues,
+            )
+          }
         }
     mMethodMetadata = populateMethodMeta()
   }
@@ -316,6 +329,19 @@ private constructor(
         backendNames: Array<String>,
         optionKeys: Array<String>,
         optionValues: IntArray,
+    ): HybridData
+
+    @DoNotStrip
+    @JvmStatic
+    private external fun initHybridWithTypedOptions(
+        moduleAbsolutePath: String,
+        loadMode: Int,
+        numThreads: Int,
+        backendNames: Array<String>,
+        optionKeys: Array<String>,
+        optionTypes: IntArray,
+        optionIntValues: IntArray,
+        optionStringValues: Array<String>,
     ): HybridData
 
     @DoNotStrip @JvmStatic fun readLogBufferStatic(): Array<String>? = readLogBufferStaticNative()

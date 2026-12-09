@@ -5,6 +5,9 @@ $if DTYPE == "half":
 @group(0) @binding(2) var<storage, read> t_q: array<f32>;
 @group(0) @binding(3) var<storage, read> t_k_cache: array<${buffer_scalar_type(DTYPE)}>;
 @group(0) @binding(4) var<storage, read> t_v_cache: array<${buffer_scalar_type(DTYPE)}>;
+$if HAS_BIAS:
+  // Row 0 of the [S, L] additive attention mask (decode: S == 1).
+  @group(0) @binding(5) var<storage, read> t_bias: array<f32>;
 
 struct Params {
   _pad0: u32,
@@ -16,7 +19,10 @@ struct Params {
   split_len: u32,
   scale: f32,
 }
-@group(0) @binding(5) var<uniform> params: Params;
+$if HAS_BIAS:
+  @group(0) @binding(6) var<uniform> params: Params;
+$else:
+  @group(0) @binding(5) var<uniform> params: Params;
 
 const WG_SIZE: u32 = 64u;
 const MAX_SPLITS: u32 = 128u;
@@ -80,6 +86,9 @@ fn main(
         acc4 = acc4 + qv * kvv;
       }
       s = (acc4.x + acc4.y + acc4.z + acc4.w) * params.scale;
+      $if HAS_BIAS:
+        // A fully masked split keeps m ~ NEG_INF, so the reduce weights it by 0.
+        s = s + max(t_bias[block + t], NEG_INF);
     }
     sh_s[t] = s;
 
