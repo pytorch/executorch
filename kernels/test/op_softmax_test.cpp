@@ -159,6 +159,22 @@ TEST_F(OpSoftmaxOutTest, ChannelsLastInputAndOutputDies) {
       context_, op_softmax_out(x, /*dim=*/1, /*half_to_float*/ false, out));
 }
 
+TEST_F(OpSoftmaxOutTest, ChannelsLastUnitSpatialDims) {
+  TensorFactory<ScalarType::Float> tf;
+
+  // With H = W = 1 the memory layout is the same as with the default dim order.
+  Tensor x =
+      tf.make_channels_last({2, 3, 1, 1}, {0, 0, 0, 0, 0.6931472, 1.0986123});
+  Tensor out = tf.zeros_channels_last({2, 3, 1, 1});
+
+  op_softmax_out(x, /*dim=*/1, /*half_to_float*/ false, out);
+
+  Tensor expected = tf.make_channels_last(
+      {2, 3, 1, 1},
+      {0.3333333, 0.3333333, 0.3333333, 0.1666667, 0.3333333, 0.5});
+  EXPECT_TENSOR_CLOSE(out, expected);
+}
+
 TEST_F(OpSoftmaxOutTest, NegativeDim) {
   ET_SKIP_IF(
       torch::executor::testing::SupportedFeatures::get()->is_aten,

@@ -254,6 +254,22 @@ TEST_F(OpLogSoftmaxOutTest, ChannelsLastInputAndOutputDies) {
       context_, op_log_softmax_out(x, /*dim=*/1, /*half_to_float*/ false, out));
 }
 
+TEST_F(OpLogSoftmaxOutTest, ChannelsLastUnitSpatialDims) {
+  TensorFactory<ScalarType::Float> tf;
+
+  // With H = W = 1 the memory layout is the same as with the default dim order.
+  Tensor x =
+      tf.make_channels_last({2, 3, 1, 1}, {0, 0, 0, 0, 0.6931472, 1.0986123});
+  Tensor out = tf.zeros_channels_last({2, 3, 1, 1});
+
+  op_log_softmax_out(x, /*dim=*/1, /*half_to_float*/ false, out);
+
+  Tensor expected = tf.make_channels_last(
+      {2, 3, 1, 1},
+      {-1.0986123, -1.0986123, -1.0986123, -1.7917595, -1.0986123, -0.6931472});
+  EXPECT_TENSOR_CLOSE(out, expected);
+}
+
 TEST_F(OpLogSoftmaxOutTest, TestWithLargeNumber) {
   ET_SKIP_IF(
       !SupportedFeatures::get()->op_log_softmax_dtype_double,
