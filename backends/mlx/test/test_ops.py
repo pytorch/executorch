@@ -517,6 +517,83 @@ class LeakyReLUTest(OpTestCase):
         return (x,)
 
 
+class EluModel(nn.Module):
+    def __init__(self, form: str, alpha: float, scale: float, input_scale: float):
+        super().__init__()
+        self.form = form
+        self.alpha = alpha
+        self.scale = scale
+        self.input_scale = input_scale
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # nn.ELU and F.elu reach the handler as aten.elu with 2 arguments and
+        # nn.SELU, once decomposed, with 3, so the handler fills in the rest.
+        if self.form == "elu":
+            return nn.ELU(self.alpha)(x)
+        if self.form == "selu":
+            return nn.SELU()(x)
+        if self.form == "default":
+            return torch.ops.aten.elu.default(x)
+        return torch.ops.aten.elu.default(x, self.alpha, self.scale, self.input_scale)
+
+
+@register_test
+class EluTest(OpTestCase):
+    name = "elu"
+    rtol = 1e-5
+    atol = 1e-5
+
+    def __init__(
+        self,
+        form="aten",
+        alpha=1.0,
+        scale=1.0,
+        input_scale=1.0,
+        dtype=torch.float32,
+        multiplies=0,
+    ):
+        self.form = form
+        self.alpha = alpha
+        self.scale = scale
+        self.input_scale = input_scale
+        self.dtype = dtype
+        dtype_str = str(dtype).removeprefix("torch.")
+        if form == "selu":
+            # SELU uses its own fixed alpha and scale, not the ones passed here.
+            self.name = f"elu_selu_{dtype_str}"
+        else:
+            self.name = f"elu_{form}_a{alpha}_s{scale}_i{input_scale}_{dtype_str}"
+        # Each multiply by 1 is skipped.
+        self.expected_node_counts = {"MultiplyNode": multiplies}
+        if dtype == torch.bfloat16:
+            self.rtol = self.atol = 1e-2
+
+    @classmethod
+    def get_test_configs(cls) -> List["EluTest"]:
+        return [
+            cls(),
+            cls(alpha=0.5, multiplies=1),
+            cls(alpha=1.5, scale=1.0507, input_scale=0.8, multiplies=3),
+            cls(input_scale=float("inf"), multiplies=1),
+            cls(alpha=float("inf"), multiplies=1),
+            cls(dtype=torch.bfloat16),
+            cls(form="default"),
+            cls(form="elu"),
+            cls(form="elu", alpha=0.3, multiplies=1),
+            cls(form="selu", multiplies=2),
+            cls(form="selu", dtype=torch.bfloat16, multiplies=2),
+        ]
+
+    def create_model(self) -> nn.Module:
+        return EluModel(self.form, self.alpha, self.scale, self.input_scale)
+
+    def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        x = torch.linspace(-6.0, 6.0, steps=96)
+        # Eager gives 0 at 0 even when input_scale is inf, so test zeros.
+        x[47:49] = torch.tensor([-0.0, 0.0])
+        return (x.reshape(2, 3, 16).to(self.dtype),)
+
+
 @register_test
 class SiluRoundingTest(OpTestCase):
     name = "silu_rounding"
@@ -6141,6 +6218,125 @@ class MinGlobalTest(OpTestCase):
 
     def create_inputs(self):
         return (torch.randn(self.shape, dtype=self.dtype),)
+
+
+class MaxMinDimModel(nn.Module):
+    def __init__(self, op_fn, dim: int, keepdim: bool, outputs: str):
+        super().__init__()
+        self.op_fn, self.dim, self.keepdim, self.outputs = op_fn, dim, keepdim, outputs
+
+    def forward(self, x: torch.Tensor):
+        values, indices = self.op_fn(x, self.dim, self.keepdim)
+        if self.outputs == "values":
+            return values
+        if self.outputs == "indices":
+            return indices
+        if self.outputs == "index_math":
+            # Some differences are negative, which unsigned indices would wrap.
+            return indices - self.op_fn(-x, self.dim, self.keepdim)[1]
+        if self.outputs == "nan":
+            # NaN never compares equal, so check where the NaN values are instead.
+            return values.isnan(), indices
+        return values, indices
+
+
+@register_test
+class MaxMinDimTest(OpTestCase):
+    name = "max_min_dim"
+
+    def __init__(
+        self,
+        op="max",
+        shape=(4, 6),
+        dim=-1,
+        keepdim=False,
+        outputs="both",
+        dtype=torch.float32,
+        data="permutation",
+    ):
+        self.op, self.shape, self.dim, self.keepdim = op, shape, dim, keepdim
+        self.outputs, self.dtype, self.data = outputs, dtype, data
+        shape_str = "x".join(str(s) for s in shape)
+        dtype_str = str(dtype).removeprefix("torch.")
+        self.name = (
+            f"{op}_dim{dim}_keep{int(keepdim)}_{shape_str}_{outputs}_{dtype_str}_{data}"
+        )
+        # Only the outputs the graph uses are computed.
+        reduce, arg = (
+            ("MaxNode", "ArgmaxNode") if op == "max" else ("MinNode", "ArgminNode")
+        )
+        # Each indices result is cast to int64. The runtime converts delegate
+        # outputs to the expected dtype anyway, so only index math or this count
+        # catches a missing cast.
+        casts = {"values": 0, "index_math": 2}.get(outputs, 1)
+        self.expected_node_counts = {"AsTypeNode": casts}
+        if outputs == "values":
+            self.expected_node_counts.update({reduce: 1, arg: 0})
+        elif outputs == "indices":
+            self.expected_node_counts.update({reduce: 0, arg: 1})
+        elif outputs == "index_math":
+            # A CPU subtraction would still give one MLX segment.
+            self.expected_node_counts["SubtractNode"] = 1
+        elif outputs == "nan":
+            # The delegated isnan alone would pass the one-segment check.
+            self.expected_node_counts.update({reduce: 1, arg: 1})
+
+    @classmethod
+    def get_test_configs(cls) -> List["MaxMinDimTest"]:
+        return [
+            cls(op, shape, dim, keepdim, outputs, dtype, data)
+            for op in ("max", "min")
+            for shape, dim, keepdim, outputs, dtype, data in (
+                ((4, 6), -1, False, "both", torch.float32, "permutation"),
+                ((4, 6), 0, True, "both", torch.float32, "permutation"),
+                ((2, 3, 5), 1, False, "values", torch.float32, "permutation"),
+                ((2, 3, 5), 1, False, "indices", torch.float32, "permutation"),
+                ((4, 6), 1, False, "index_math", torch.float32, "permutation"),
+                ((6,), 0, False, "both", torch.float32, "permutation"),
+                ((4, 6), -1, False, "both", torch.bfloat16, "permutation"),
+                ((3, 5), 1, False, "both", torch.float32, "ties"),
+                ((3, 5), 0, False, "both", torch.float32, "ties"),
+                ((3, 5), 1, False, "both", torch.bfloat16, "ties"),
+                ((3, 5), 1, False, "both", torch.int64, "ties"),
+                ((3, 5), 0, False, "both", torch.bool, "ties"),
+                ((3, 5), 1, False, "nan", torch.float32, "nan"),
+                ((3, 5), 1, False, "nan", torch.bfloat16, "nan"),
+            )
+        ]
+
+    def create_model(self) -> nn.Module:
+        op_fn = torch.max if self.op == "max" else torch.min
+        return MaxMinDimModel(op_fn, self.dim, self.keepdim, self.outputs)
+
+    def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        nan = float("nan")
+        if self.data == "ties":
+            # Repeated maxima and minima in rows and columns: PyTorch returns
+            # the index of the first one.
+            x = torch.tensor(
+                [
+                    [1.0, 3.0, 3.0, 0.0, 0.0],
+                    [2.0, 3.0, 3.0, 2.0, 2.0],
+                    [-1.0, 5.0, -1.0, 5.0, 4.0],
+                ]
+            )
+        elif self.data == "nan":
+            # PyTorch returns NaN as both the max and the min, at the first NaN.
+            x = torch.tensor(
+                [
+                    [1.0, nan, 3.0, nan, 0.0],
+                    [nan, 2.0, 2.0, 2.0, 2.0],
+                    [-1.0, 5.0, 4.0, 3.0, nan],
+                ]
+            )
+        else:
+            # A permutation has no ties, so the index of the max and min is unique.
+            # bf16 holds every integer up to 256 exactly.
+            numel = 1
+            for size in self.shape:
+                numel *= size
+            x = torch.randperm(numel).reshape(self.shape)
+        return (x.to(self.dtype),)
 
 
 class TriangularModel(nn.Module):
