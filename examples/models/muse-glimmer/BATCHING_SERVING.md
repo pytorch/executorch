@@ -1,7 +1,7 @@
 # Muse Glimmer Batching Serving
 
 The batching runner and multiplexed worker support MLX and CUDA autoregressive
-generation with text only or text plus one image across the submitted
+generation with text only or with ordered images in the submitted
 conversation, and text-only generation on the native ggml engine. They are
 opt-in entry points; the
 legacy runners and export defaults remain unchanged. DFlash batching runs on MLX
@@ -245,9 +245,13 @@ unless a complete addressed header resolves them. Streaming also removes known
 control tokens inside reasoning and omits separators for control-only bodies.
 
 Image requests use the OpenAI `image_url` content part with an inline base64 JPEG
-or PNG data URL. Remote URLs, file paths, `detail`, and more than one image across
-the entire history are rejected. Resubmit the image inline when it is part of the
-submitted history; server-side image references are not supported.
+or PNG data URL. The batching server accepts up to eight images across the full
+submitted history, not eight new images per turn. For example, keep the original
+image in the first user message and include the two tool-produced crops in the
+follow-up history. Each image is encoded independently at its own position.
+Resubmit all images inline; a session ID is not a reference to omitted images.
+Remote URLs, file paths, and `detail` are not supported. The legacy non-batching
+server remains single-image.
 
 ### Limits
 
@@ -262,8 +266,10 @@ submitted history; server-side image references are not supported.
   It accepts 4 through 2147483647; the worker clips to the artifact's capacity and
   complete four-patch groups. Higher caps can improve image detail at the cost of
   more vision compute and memory; lower caps can reduce image quality.
-- `--max-image-bytes` is 1 byte through 20 MiB (default 20 MiB), measured on the
-  compressed image after base64 decoding, not on decoded pixels.
+- `--max-image-bytes` is 1 byte through 20 MiB (default 20 MiB). For an image
+  history, this budget applies to the sum of compressed JPEG/PNG file sizes after
+  base64 decoding. The worker also bounds total decoded pixels; all image and
+  text positions together must fit the model context.
 - `--max-request-bytes` is positive and at most 32 MiB (default 32 MiB), including
   JSONL framing and the newline. It must be at least
   `4 * ceil(max_image_bytes / 3) + 1024`; lower both limits together when needed.
