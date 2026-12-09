@@ -18,9 +18,10 @@ from executorch.backends.samsung.utils.utils import quantize_tensor
 
 
 class EnnGraph:
-    def __init__(self):
+    def __init__(self, pack_int4: bool = False):
         # default
         self.version = "0.6.0"
+        self.pack_int4 = pack_int4
         self.graph = PyGraphWrapper.PyEnnGraphWrapper()
         self.graph.Init()
 
@@ -69,12 +70,15 @@ class EnnGraph:
     ) -> int:
         layout = "NCHW" if len(shape) == 4 else "UNDEFINED"
 
-        # Only constant tensors that actually carry data get repacked to AINT4:
-        # without data there are no bytes to pack, so the declared quant dtype
-        # is kept as-is.
+        # With pack_int4, constants quantized to [-8, 7] are stored as AINT4.
+        # Only tensors that carry data have bytes to pack, and rows are packed
+        # whole, so the last dimension must be even.
         is_int4 = (
-            data is not None
+            self.pack_int4
+            and data is not None
             and quant_param is not None
+            and len(shape) > 0
+            and shape[-1] % 2 == 0
             and self._is_int4_range(
                 quant_param[QuantConstants.QUANT_KEY.quant_min],
                 quant_param[QuantConstants.QUANT_KEY.quant_max],
@@ -130,8 +134,8 @@ class EnnGraph:
                     ),
                     axis=quant_param.get("axis"),
                 )
-                if is_int4:
-                    data = self._pack_int4(data)
+            if is_int4:
+                data = self._pack_int4(torch.as_tensor(data))
 
         if data is not None:
             if isinstance(data, torch.Tensor):
@@ -168,15 +172,14 @@ class EnnGraph:
     def _pack_int4(values: torch.Tensor) -> np.ndarray:
         """Pack int8 values (in [-8, 7]) into ENN AINT4 layout.
 
-        Layout (GraphGen `core/graphgen_ir/graph_util/packed_int4.h`): the even
-        element value[2k] goes to the low nibble and value[2k+1] to the high
-        nibble of each byte. Total bytes == ceil(numel / 2).
+        Layout (ENN GraphGen packed_int4): the even element value[2k] goes to
+        the low nibble and value[2k+1] to the high nibble of each byte. This is
+        the reverse of FuseEmbeddingDequantPass, whose packing must match the
+        portable embedding_4bit kernel instead. The caller keeps the last
+        dimension even, so every row starts on a byte boundary.
         """
+        assert values.shape[-1] % 2 == 0, "AINT4 rows must have an even length"
         flat = values.reshape(-1).to(torch.int64)
-        if flat.numel() % 2 != 0:
-            flat = torch.cat(
-                [flat, torch.zeros(1, dtype=torch.int64, device=flat.device)]
-            )
         low = (flat[0::2] & 0xF).to(torch.uint8)
         high = (flat[1::2] & 0xF).to(torch.uint8)
         packed = low | (high << 4)

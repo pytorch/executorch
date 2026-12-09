@@ -70,9 +70,15 @@ def get_quant_config(
     )
 
 
-def _get_eps(dtype: torch.dtype) -> float:
-    # Passed in by gemma4 exports only: int16 activations need the smaller
-    # eps; int8 keeps DEFAULT_EPS to avoid regressions.
+def get_eps(dtype: torch.dtype) -> float:
+    """Per-dtype minimum scale for callers that pass it as ``eps``.
+
+    int16 activations get 0.0001 / 65535, the scale that spreads a 1e-4 wide
+    range over all 16-bit levels, so the narrow activations of the Gemma 4
+    encoders and text decoder are not clamped to a coarse scale. int8 keeps
+    DEFAULT_EPS (2**-12), since the smaller eps regresses int8 models such as
+    MobileNetV3 A8W8.
+    """
     if dtype == torch.int16:
         return 0.0001 / 65535
     return DEFAULT_EPS

@@ -27,7 +27,7 @@ from executorch.backends.samsung.quantizer.custom_annotation import (
 from executorch.backends.samsung.quantizer.observers import (
     MinMaxObserverWithFP16ZeroPoint,
 )
-from executorch.backends.samsung.quantizer.qconfig import _get_eps
+from executorch.backends.samsung.quantizer.qconfig import get_eps
 
 from executorch.examples.samsung.scripts.llm.util.util import (
     free_memory,
@@ -164,32 +164,27 @@ def _export_speech_transform(checkpoint_path: str):
 
     # Load audio config from HF checkpoint if available
     kwargs = {}
-    try:
-        # Audio feature extractor config is in processor_config.json (not config.json)
-        processor_path = os.path.join(checkpoint_path, "processor_config.json")
-        if os.path.exists(processor_path):
-            with open(processor_path, "r") as f:
-                processor_config = json.load(f)
-            audio_fe = processor_config.get("feature_extractor", {})
-            if audio_fe:
-                field_map = {
-                    "sampling_rate": "sample_rate",
-                    "feature_size": "n_mels",
-                    "min_frequency": "f_min",
-                    "max_frequency": "f_max",
-                    "mel_floor": "mel_floor",
-                    "input_scale_factor": "input_scale_factor",
-                    "frame_length": "frame_length",
-                    "hop_length": "hop_length",
-                }
-                for hf_key, our_key in field_map.items():
-                    if hf_key in audio_fe:
-                        kwargs[our_key] = audio_fe[hf_key]
-                logger.info(f"Speech transform config from checkpoint: {kwargs}")
-    except Exception as e:
-        logger.warning(
-            f"Could not load audio config from checkpoint: {e}, using defaults"
-        )
+    # Audio feature extractor config is in processor_config.json (not config.json)
+    processor_path = os.path.join(checkpoint_path, "processor_config.json")
+    if os.path.exists(processor_path):
+        with open(processor_path, "r") as f:
+            processor_config = json.load(f)
+        audio_fe = processor_config.get("feature_extractor", {})
+        if audio_fe:
+            field_map = {
+                "sampling_rate": "sample_rate",
+                "feature_size": "n_mels",
+                "min_frequency": "f_min",
+                "max_frequency": "f_max",
+                "mel_floor": "mel_floor",
+                "input_scale_factor": "input_scale_factor",
+                "frame_length": "frame_length",
+                "hop_length": "hop_length",
+            }
+            for hf_key, our_key in field_map.items():
+                if hf_key in audio_fe:
+                    kwargs[our_key] = audio_fe[hf_key]
+            logger.info(f"Speech transform config from checkpoint: {kwargs}")
 
     model = Gemma4SpeechTransformModel(**kwargs)
     model.eval()
@@ -198,7 +193,10 @@ def _export_speech_transform(checkpoint_path: str):
     num_samples = sample_rate * 30  # 30s
     example = torch.randn(num_samples)
     min_samples = model.frame_length + model.hop_length + 1
-    waveform_dim = torch.export.Dim("waveform_length", min=min_samples, max=960000)
+    # Up to 60 s of audio
+    waveform_dim = torch.export.Dim(
+        "waveform_length", min=min_samples, max=sample_rate * 60
+    )
 
     with torch.inference_mode():
         ep = torch.export.export(
@@ -501,13 +499,13 @@ def _make_enn_quantizer(precision_name: str, act_observer_cls=None) -> EnnQuanti
     """Build an EnnQuantizer configured for a Precision enum member name.
 
     The gemma4 sub-models (text decoder, vision encoder, audio encoder) pass
-    _get_eps so eps is resolved per dtype (int16 -> 0.0001/65535,
+    get_eps so eps is resolved per dtype (int16 -> 0.0001/65535,
     int8 -> DEFAULT_EPS); other models default to DEFAULT_EPS.
     """
     quantizer = EnnQuantizer()
     if act_observer_cls is None:
         quantizer.setup_quant_params(
-            getattr(Precision, precision_name), True, False, eps=_get_eps
+            getattr(Precision, precision_name), True, False, eps=get_eps
         )
     else:
         quantizer.setup_quant_params(
@@ -515,7 +513,7 @@ def _make_enn_quantizer(precision_name: str, act_observer_cls=None) -> EnnQuanti
             True,
             False,
             act_observer_cls=act_observer_cls,
-            eps=_get_eps,
+            eps=get_eps,
         )
     return quantizer
 
@@ -765,12 +763,12 @@ def _quant_status(quantize: str | None, quant_pt2: str | None) -> str:
 
 
 def _save_quantized_pt2(save_pt2_dir: str | None, name: str, program) -> None:
-    """Save a quantized component as <name>.pt2 for later reuse."""
+    """Save an exported component as <name>.pt2 for later reuse."""
     if save_pt2_dir is None:
         return
     os.makedirs(save_pt2_dir, exist_ok=True)
     torch.export.save(program, os.path.join(save_pt2_dir, f"{name}.pt2"))
-    logger.info(f"Saved quantized {name} to {save_pt2_dir}")
+    logger.info(f"Saved {name} to {save_pt2_dir}")
 
 
 def _export_audio_component(
@@ -861,7 +859,7 @@ def _export_components(
     artifact_dir: str | None = None,
     variant: str = "e2b",
     save_pt2_dir: str | None = None,
-) -> tuple[dict, dict]:
+) -> tuple[dict, dict, tuple | None]:
     """Export each requested component to an ExportedProgram."""
     components = [
         name
@@ -990,6 +988,7 @@ def _build_enn_partitioners(
     """Build per-method ENN partitioner lists."""
     from executorch.backends.samsung.partition.enn_partitioner import EnnPartitioner
     from executorch.backends.samsung.serialization.compile_options import (
+        gen_samsung_backend_compile_int4_spec,
         gen_samsung_backend_compile_spec,
         gen_samsung_backend_compile_weight_spec,
         PerformanceMode,
@@ -1020,6 +1019,8 @@ def _build_enn_partitioners(
                 weight_sharing_flag,
             ),
             gen_samsung_backend_compile_weight_spec(),
+            # The text decoder's 4-bit weights are stored as packed AINT4.
+            gen_samsung_backend_compile_int4_spec(),
         ]
         return [EnnPartitioner(specs)]
 

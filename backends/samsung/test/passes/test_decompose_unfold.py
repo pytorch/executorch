@@ -8,6 +8,7 @@ import unittest
 
 import torch
 from executorch.backends.samsung._passes.decompose_unfold import DecomposeUnfold
+from executorch.backends.samsung._passes.enn_pass_manager import EnnPassManager
 
 
 class Unfold(torch.nn.Module):
@@ -32,6 +33,8 @@ class TestDecomposeUnfold(unittest.TestCase):
             ((2, 6, 3), 1, 2, 4),
             ((2, 3, 4), 1, 3, 2),
             ((2, 2, 3), 1, 1, 2),
+            ((2, 10, 3), -2, 4, 2),
+            ((2, 10, 3), -2, 3, 2),
         ]
         for shape, dim, size, step in cases:
             with self.subTest(shape=shape, dim=dim, size=size, step=step):
@@ -46,6 +49,20 @@ class TestDecomposeUnfold(unittest.TestCase):
                     )
                 )
                 self.assertTrue(torch.equal(graph_module(x), module(x)))
+
+    def test_pass_manager_decomposes_the_exported_program(self):
+        module = Unfold(1, 4, 2)
+        x = torch.randn(2, 10, 3)
+        exported_program = EnnPassManager().transform_for_export_pass(
+            torch.export.export(module, (x,))
+        )
+        self.assertFalse(
+            any(
+                node.target == torch.ops.aten.unfold.default
+                for node in exported_program.graph.nodes
+            )
+        )
+        self.assertTrue(torch.equal(exported_program.module()(x), module(x)))
 
 
 if __name__ == "__main__":

@@ -19,9 +19,10 @@ Complete text decoder combining:
 from typing import Optional, Tuple
 
 import torch
+
+from executorch.examples.models.gemma4.text_decoder.gemma4_config import Gemma4Config
 from torch import nn
 
-from .gemma4_config import Gemma4Config
 from .gemma4_cross_decoder import Gemma4CrossDecoder
 from .gemma4_self_decoder import Gemma4SelfDecoder
 

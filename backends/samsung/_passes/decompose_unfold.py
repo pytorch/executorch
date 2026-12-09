@@ -4,17 +4,11 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Decompose aten.unfold / aten.unfold_copy into slice + unsqueeze + cat + permute.
+"""Decompose aten.unfold / aten.unfold_copy into slice + cat + permute.
 
-The previous gather-based approach required aten.gather, which demands that the
-index tensor shape matches the input tensor shape on all dimensions except the
-gather dimension. This fails for overlapping unfold (UC != K).
-
-This pass decomposes each unfold node into:
-  1. Extract windows via slice (special case C==2S uses slice+cat optimization)
-  2. unsqueeze(dim) on each window -> [*pre, 1, C, *post]
-  3. cat all windows along dim -> [*pre, U, C, *post]
-  4. permute to move C to the last dimension -> [*pre, U, *post, C]
+When the window size C is a multiple of the step S, the input is reshaped into
+S-sized blocks and the windows are cut with C / S slices. Otherwise each window
+is sliced on its own, which emits one slice per window.
 """
 
 import torch

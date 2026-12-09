@@ -320,15 +320,25 @@ class AnnotateQparamsPass(ExportPass):
                 continue
 
             for bmm_node in bmm_nodes:
-                sub_nodes = set()
-                queue = [bmm_node]
-
-                while queue:
-                    curr = queue.pop(0)
-                    if curr in partition.nodes and curr not in sub_nodes:
+                # Walk producers and consumers separately and stop at other bmm
+                # nodes, so each sub-partition holds exactly one bmm even when
+                # several share a view or expand.
+                sub_nodes = {bmm_node}
+                for neighbors in (
+                    lambda n: n.all_input_nodes,
+                    lambda n: list(n.users),
+                ):
+                    queue = list(neighbors(bmm_node))
+                    while queue:
+                        curr = queue.pop()
+                        if (
+                            curr in sub_nodes
+                            or curr not in partition.nodes
+                            or curr.target == exir_ops.edge.aten.bmm.default
+                        ):
+                            continue
                         sub_nodes.add(curr)
-                        queue.extend(curr.all_input_nodes)
-                        queue.extend(curr.users.keys())
+                        queue.extend(neighbors(curr))
 
                 sub_inputs = [
                     n
@@ -340,7 +350,7 @@ class AnnotateQparamsPass(ExportPass):
                     continue
 
                 new_part = SourcePartition(
-                    nodes=list(sub_nodes),
+                    nodes=[n for n in partition.nodes if n in sub_nodes],
                     source=partition.source,
                     input_nodes=sub_inputs,
                     output_nodes=sub_outputs,

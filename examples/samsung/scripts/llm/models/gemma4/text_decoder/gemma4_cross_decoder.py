@@ -16,9 +16,10 @@ the last num_kv_shared_layers share KV cache with earlier layers.
 from typing import Dict, Tuple
 
 import torch
+
+from executorch.examples.models.gemma4.text_decoder.gemma4_config import Gemma4Config
 from torch import nn
 
-from .gemma4_config import Gemma4Config
 from .gemma4_decoder_layer import Gemma4DecoderLayer
 
 

@@ -17,8 +17,9 @@ Maps HuggingFace model weights to the custom architecture, handling:
 - SRQ clamp semantics via ClampLinear replacement
 """
 
+from executorch.examples.models.gemma4.text_decoder.gemma4_config import Gemma4Config
+
 from .clamp_linear import ClampLinear
-from .gemma4_config import Gemma4Config
 
 
 def _get_weight_mapping(config: Gemma4Config):

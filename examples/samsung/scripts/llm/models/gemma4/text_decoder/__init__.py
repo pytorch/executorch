@@ -5,4 +5,6 @@
 # pyre-unsafe
 # LICENSE file in the root directory of this source tree.
 
-from .gemma4_config import Gemma4Config  # noqa: F401
+from executorch.examples.models.gemma4.text_decoder.gemma4_config import (  # noqa: F401
+    Gemma4Config,
+)

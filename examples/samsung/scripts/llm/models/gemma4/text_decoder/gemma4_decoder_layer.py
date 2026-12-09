@@ -17,10 +17,10 @@ from typing import Optional, Tuple
 
 import torch
 import torch.nn.functional as F
+from executorch.examples.models.gemma4.text_decoder.gemma4_config import Gemma4Config
 from torch import nn
 
 from .gemma4_attention import Gemma4Attention
-from .gemma4_config import Gemma4Config
 
 
 class Gemma4MLP(nn.Module):

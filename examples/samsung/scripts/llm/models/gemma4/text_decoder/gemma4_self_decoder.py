@@ -19,9 +19,10 @@ import math
 from typing import Dict, Optional, Tuple
 
 import torch
+
+from executorch.examples.models.gemma4.text_decoder.gemma4_config import Gemma4Config
 from torch import nn
 
-from .gemma4_config import Gemma4Config
 from .gemma4_decoder_layer import Gemma4DecoderLayer
 
 

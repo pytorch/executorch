@@ -173,6 +173,11 @@ class FuseEmbeddingDequantPass:
         weight = dequant.args[0]
         if not isinstance(weight, Node):
             return False
+        # The weight is repacked in place, so the dequant must be its only
+        # reader and this embedding the dequant's only reader; a tied lm_head
+        # or a second embedding would otherwise read the packed bytes.
+        if list(weight.users) != [dequant] or list(dequant.users) != [embedding]:
+            return False
         if not self._supported(ep, dequant):
             return False
         bits = _pick_bits(qmin, qmax)
@@ -236,13 +241,6 @@ class FuseEmbeddingDequantPass:
         from torch._guards import detect_fake_mode
 
         gm = ep.graph_module
-        # Only repack when the weight feeds exclusively this dequant pattern.
-        # Repacking mutates the single backing constant, so any other consumer
-        # (another op, an output, or a second dequant with different qmin)
-        # would observe the corrupted packed bytes.
-        if not all(u.target == self._DEQUANT for u in weight.users):
-            return False
-
         if weight.op == "get_attr":
             t = getattr(gm, weight.target)
         elif weight.op == "placeholder":

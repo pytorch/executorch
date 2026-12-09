@@ -14,12 +14,12 @@ from executorch.backends.samsung.quantizer.annotator import (
 )
 
 from executorch.backends.samsung.quantizer.qconfig import (
-    _get_eps,
     get_a16w2_enn_quant_config,
     get_a16w4_enn_quant_config,
     get_a16w8_enn_quant_config,
     get_a8w4_enn_quant_config,
     get_a8w8_enn_quant_config,
+    get_eps,
     QuantizationConfig,
 )
 
@@ -114,7 +114,9 @@ def annotate_embedding(node: Node, quant_config: QuantizationConfig) -> None:
     )
 
 
-def annotate_cat(node: Node, quant_config: QuantizationConfig) -> None:
+def annotate_cat(
+    node: Node, quant_config: QuantizationConfig, requantize_new_kv: bool = False
+) -> None:
     inputs = node.args[0]
     assert isinstance(inputs, (list, tuple)), "cat inputs must be a list/tuple"
     inputs = list(inputs)
@@ -146,7 +148,13 @@ def annotate_cat(node: Node, quant_config: QuantizationConfig) -> None:
         _annotated=True,
     )
 
-    if len(inputs) > 1 and "quantization_annotation" in inputs[1].meta:
+    # Gemma 4 appends the new K/V as the second input and quantizes it with
+    # the cache's config, overriding the producer's own output spec.
+    if (
+        requantize_new_kv
+        and len(inputs) > 1
+        and "quantization_annotation" in inputs[1].meta
+    ):
         inputs[1].meta[
             "quantization_annotation"
         ].output_qspec = quant_config.input_activation
@@ -207,7 +215,7 @@ def annotate_conv2d(node: Node, quant_config: QuantizationConfig) -> None:
 
 
 def annotate_from_index_put_to_matmul_input(
-    node: Node, quant_config: QuantizationConfig
+    node: Node, quant_config: QuantizationConfig, requantize_new_kv: bool = False
 ):
     if node.target in [
         torch.ops.aten.index_put.default,
@@ -217,7 +225,7 @@ def annotate_from_index_put_to_matmul_input(
     elif node.target in [
         torch.ops.aten.cat.default,
     ]:
-        annotate_cat(node, quant_config)
+        annotate_cat(node, quant_config, requantize_new_kv)
     else:
         # The path of matmul's 2nd input in Llama model has
         #    transpose.int, repeat_interleave.self_int and index_put_.default
@@ -229,7 +237,9 @@ def annotate_from_index_put_to_matmul_input(
         # Stop the walk at the leaf (e.g. a matmul whose 2nd input is an
         # activation rather than a KV-cache index_put path).
         if isinstance(arg0, Node) and arg0.op == "call_function":
-            annotate_from_index_put_to_matmul_input(arg0, quant_config)
+            annotate_from_index_put_to_matmul_input(
+                arg0, quant_config, requantize_new_kv
+            )
 
 
 def _is_matmul_with_call_function_inputs(node: Node) -> bool:
@@ -277,7 +287,7 @@ def custom_annotate_gemma4_text_decoder(gm: torch.fx.GraphModule) -> None:
         is_qat=False,
         act_symmetric=False,
         wei_symmetric=True,
-        eps=_get_eps,
+        eps=get_eps,
     )
     # Annotate 8a8w for second input of matmul until past_kv_cache
     quant_config_a8w8 = get_a8w8_enn_quant_config(
@@ -285,7 +295,7 @@ def custom_annotate_gemma4_text_decoder(gm: torch.fx.GraphModule) -> None:
         is_qat=False,
         act_symmetric=True,
         wei_symmetric=True,
-        eps=_get_eps,
+        eps=get_eps,
     )
     # Annotate 16a8w for lm_head op to get better performance
     quant_config_a16w8_linear = get_a16w8_enn_quant_config(
@@ -293,24 +303,25 @@ def custom_annotate_gemma4_text_decoder(gm: torch.fx.GraphModule) -> None:
         is_qat=False,
         act_symmetric=False,
         wei_symmetric=True,
-        eps=_get_eps,
+        eps=get_eps,
     )
 
-    # Annotate 16a8w for ple op to get better performance
+    # Annotate 8a8w for the per-layer-embedding (PLE) projections
     quant_config_a8w8_ple = get_a8w8_enn_quant_config(
         is_per_channel=True,
         is_qat=False,
         act_symmetric=True,
         wei_symmetric=True,
-        eps=_get_eps,
+        eps=get_eps,
     )
 
+    # Annotate 8a4w for the remaining linears
     quant_config_a8w4_linear = get_a8w4_enn_quant_config(
         is_per_channel=True,
         is_qat=False,
         act_symmetric=True,
         wei_symmetric=True,
-        eps=_get_eps,
+        eps=get_eps,
     )
     # Annotate 16a4w for embedding
     quant_config_a16w4_embedding = get_a16w4_enn_quant_config(
@@ -318,32 +329,29 @@ def custom_annotate_gemma4_text_decoder(gm: torch.fx.GraphModule) -> None:
         is_qat=False,
         act_symmetric=False,
         wei_symmetric=True,
-        eps=_get_eps,
+        eps=get_eps,
     )
 
+    # Annotate 16a2w for the token embedding
     quant_config_a16w2_embedding = get_a16w2_enn_quant_config(
         is_per_channel=True,
         is_qat=False,
         act_symmetric=False,
         wei_symmetric=True,
-        eps=_get_eps,
+        eps=get_eps,
     )
 
     # KV cache
     for node in gm.graph.nodes:
         # Changing Quant from index_put to input of Matmul to support Mixed precision.
-        if (
-            node.op == "call_function"
-            and node.target == torch.ops.aten.matmul.default
-            and (
-                node.args[0].op == "call_function"
-                and node.args[1].op == "call_function"
-            )
-        ):
+        if _is_matmul_with_call_function_inputs(node):
             annotate_2in1out_for_mul(node, quant_config_a16w8)  # for matmul op
-            annotate_from_index_put_to_matmul_input(node.args[1], quant_config_a8w8)
+            annotate_from_index_put_to_matmul_input(
+                node.args[1], quant_config_a8w8, requantize_new_kv=True
+            )
 
-        # Key linear op is A16W4 --> A16W8
+        # Linears: PLE A8W8, lm_head and the PLE model projection A16W8, the
+        # rest A8W4. Weights are matched by their placeholder names.
         if node.op == "call_function" and node.target == torch.ops.aten.linear.default:
             if "quantization_annotation" in node.meta:
                 del node.meta["quantization_annotation"]
@@ -358,7 +366,7 @@ def custom_annotate_gemma4_text_decoder(gm: torch.fx.GraphModule) -> None:
             else:
                 annotate_linear_with_config(node, quant_config_a8w4_linear)
 
-        # Per-ch (4 bits) for embedding weight
+        # Per-channel embeddings: 2 bits for the token table, 4 bits otherwise
         if (
             node.op == "call_function"
             and node.target == torch.ops.aten.embedding.default

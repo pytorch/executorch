@@ -10,6 +10,9 @@ from typing import Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from executorch.examples.models.gemma4.text_decoder.gemma4_config import (
+    Gemma4Config as ExecuGemma4Config,
+)
 
 from executorch.examples.samsung.scripts.llm.models.gemma4.text_decoder.clamp_linear import (
     ClampLinear,
@@ -17,9 +20,6 @@ from executorch.examples.samsung.scripts.llm.models.gemma4.text_decoder.clamp_li
 from executorch.examples.samsung.scripts.llm.models.gemma4.text_decoder.convert_weights import (
     convert_hf_to_custom,
     replace_linear_with_clamp,
-)
-from executorch.examples.samsung.scripts.llm.models.gemma4.text_decoder.gemma4_config import (
-    Gemma4Config as ExecuGemma4Config,
 )
 from executorch.examples.samsung.scripts.llm.util.util import free_memory
 from transformers import AutoModel
