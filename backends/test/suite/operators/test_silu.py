@@ -48,3 +48,7 @@ class TestSiLU(OperatorTest):
         # Test with specific values spanning negative and positive ranges
         x = torch.tensor([-10.0, -5.0, -1.0, 0.0, 1.0, 5.0, 10.0])
         self._test_op(Model(), (x,), flow)
+
+    def test_silu_f16_boundary_values(self, flow: TestFlow) -> None:
+        x = torch.tensor([-20.0, -6.0, -2.0, 0.0, 0.5, 6.0], dtype=torch.float16)
+        self._test_op(Model(), (x,), flow)

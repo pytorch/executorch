@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -128,6 +129,28 @@ class TestInstallDependencies(unittest.TestCase):
                 core, _, domains, _ = self.install_commands(cuda, nightly=False)
                 self.assert_pins(core, domains, nightly=False)
 
+    def test_sentencepiece_pin_only_applies_to_linux_arm64(self):
+        text = (ROOT / "requirements-dev.txt").read_text()
+        requirement = Requirement(
+            next(line for line in text.splitlines() if line.startswith("sentencepiece"))
+        )
+        self.assertIn("0.2.2", requirement.specifier)
+        self.assertNotIn("0.2.3", requirement.specifier)
+        for system, machine, applies in (
+            ("Linux", "aarch64", True),
+            ("Linux", "arm64", True),
+            ("Linux", "x86_64", False),
+            ("Darwin", "arm64", False),
+            ("Windows", "ARM64", False),
+        ):
+            with self.subTest(system=system, machine=machine):
+                self.assertEqual(
+                    requirement.marker.evaluate(
+                        {"platform_system": system, "platform_machine": machine}
+                    ),
+                    applies,
+                )
+
     def test_no_cuda_keeps_default_pins(self):
         core, _, domains, _ = self.install_commands(None)
         self.assert_pins(core, domains)
@@ -167,7 +190,7 @@ class TestInstallDependencies(unittest.TestCase):
                         ),
                     )
 
-    def test_cpu_source_build_keeps_nightly_torchao(self):
+    def test_cpu_source_build_uses_release_index_without_torchao_wheel(self):
         for flag in (
             "EXECUTORCH_BUILD_KERNELS_TORCHAO",
             "TORCHAO_BUILD_EXPERIMENTAL_MPS",
@@ -177,12 +200,12 @@ class TestInstallDependencies(unittest.TestCase):
                     None,
                     env={"EXECUTORCH_USE_RELEASE_CPU_DEPS": "1", flag: "1"},
                 )
-                self.assertIn(
-                    f"torchao=={self.installer.TORCHAO_NIGHTLY_VERSION}", core
-                )
-                self.assertIn("https://download.pytorch.org/whl/nightly/cpu", core)
+                self.assertFalse(any(arg.startswith("torchao==") for arg in core))
                 for command in (core, domains):
-                    self.assertIn("https://download.pytorch.org/whl/test/cpu", command)
+                    self.assertIn("https://download.pytorch.org/whl/cpu", command)
+                    self.assertFalse(
+                        any("/nightly/" in arg or "/test/" in arg for arg in command)
+                    )
                 self.assertIn("third-party/ao", local)
 
     def test_windows_uses_cpu_wheels(self):
@@ -385,18 +408,13 @@ class TestInstallDependencies(unittest.TestCase):
                 self.assertIn("third-party/ao", commands[1])
                 self.assertIn(".", commands[2])
                 self.assertIn(f"torch=={self.installer.TORCH_VERSION}", commands[0])
-                self.assertIn(
-                    f"torchao=={self.installer.TORCHAO_NIGHTLY_VERSION}", commands[0]
-                )
-                # Nothing after the third-party/ao build may pin torchao, or pip would
-                # replace the source build.
                 self.assertFalse(
                     any(
                         arg.startswith("torchao==")
-                        for command in commands[2:]
+                        for command in commands
                         for arg in command
                     ),
-                    commands[2:],
+                    commands,
                 )
                 source_version = self.installer.TORCHAO_NIGHTLY_VERSION.partition(
                     ".dev"
@@ -411,6 +429,18 @@ class TestInstallDependencies(unittest.TestCase):
                 self.assertIn(
                     f"{source_version}+git{source_commit[:7]}", metadata.specifier
                 )
+
+    def test_timm_pins_match_the_jit_compatible_release(self):
+        pins = []
+        for relative in ("requirements-examples.txt", ".ci/docker/requirements-ci.txt"):
+            text = (ROOT / relative).read_text()
+            requirement = Requirement(
+                next(line for line in text.splitlines() if line.startswith("timm"))
+            )
+            self.assertIn("1.0.31", requirement.specifier)
+            self.assertNotIn("1.0.7", requirement.specifier)
+            pins.append(str(requirement.specifier))
+        self.assertEqual(pins[0], pins[1])
 
     def test_wheel_torchao_bound_is_the_same_for_every_train(self):
         version = self.installer.TORCHAO_NIGHTLY_VERSION

@@ -25,6 +25,8 @@ EXCEPTIONS=(
   "examples/mediatek/models/llm_models/weights/Llama-3.2-1B-Instruct/tokenizer.json"
   "examples/mediatek/models/llm_models/weights/Llama-3.2-3B-Instruct/tokenizer.json"
   "examples/mediatek/models/llm_models/weights/llama3-8B-instruct/tokenizer.json"
+  # Generated Helion cache kernel sources (backends/mlx/helion/tools/generate_cache_kernels.py)
+  "examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_bf16_kernels.cpp"
 )
 
 is_exception() {

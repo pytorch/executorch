@@ -161,17 +161,17 @@ kernel's Helion backend:
   for the export GPU, exports it as an object file with a C entry point, and replaces the Helion op
   with a custom op whose C implementation AOTInductor links into its shared library. The kernel then
   lives in the `.pte` like the Triton kernels. Export needs `nvidia-cutlass-dsl` 4.7 or newer and a
-  CUDA 12.5 or newer toolkit matching the CUDA major version PyTorch was built with; the program runs only on GPUs of the export GPU's architecture, and CuTe kernels
+  CUDA 12.6 or newer toolkit matching the CUDA major version PyTorch was built with; the program runs only on GPUs of the export GPU's architecture, and CuTe kernels
   are Linux-only (they are rejected when exporting for Windows). A CuTe kernel is compiled for the
-  exported sizes, strides and pointer alignments: user inputs, parameters, buffers and outputs
-  allocated by the kernel's host code are compiled as starting at their allocation (any of them
-  that is itself a view at an offset that is not 16-byte aligned is compiled for element
-  alignment only), while every
-  other operand (an activation, or a tensor passed into a `torch.cond` branch) is compiled for
-  element alignment only. Calls of one kernel with the same config and argument layouts share one launch (one
-  kernel, config and set of argument layouts), compiled at the weakest alignment among
-  them; calls with other layouts, or at a different alignment in another partition or
-  method, get their own launch. A config that needs more than element alignment on an element-aligned operand
+  exported sizes, strides and pointer alignments. Root user inputs, parameters, buffers,
+  and intermediates backed by a proven CUDA allocation can use 16-byte alignment if their
+  refreshed storage offset in bytes is a multiple of 16. Other operands, including opaque
+  producers and `torch.cond` branch inputs, are compiled for element alignment only.
+  Outputs allocated by the kernel's host code start at their allocation. Calls of one
+  kernel with the same config and argument layouts share one launch, compiled at the
+  weakest alignment among them. Calls with other layouts, or at a different alignment in
+  another partition or method, get their own launch. A config that needs more than element
+  alignment on an element-aligned operand
   stages (copies) it, which this lowering rejects, so it cannot be exported at all. At run time
   each call checks its arguments against the
   compiled layout and alignment and fails the call, rather than launching, on a mismatch.

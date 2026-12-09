@@ -27,6 +27,7 @@ from executorch.backends.arm._passes.symbolic_value_range import (
 )
 from executorch.backends.arm._passes.tosa_lowering_utils import (
     create_rescale_node,
+    get_zero_points,
     rescale_parameters,
     rescale_tensor,
     set_rescale_args,
@@ -1192,10 +1193,22 @@ class RewriteConvPass(ArmPass):
                     x,
                     weight,
                     bias,
-                    stride,
                     pad,
+                    stride,
                     dilation,
                 )
+
+            input_zp, weight_zp = get_zero_points(node, (x, weight))
+            input_dtype = input_tensor_for_tosa_fake.dtype
+            if input_dtype == torch.int16:
+                acc_type = "INT48"
+            elif input_dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+                acc_type = "FP16"
+            elif input_dtype in (torch.float16, torch.bfloat16, torch.float32):
+                acc_type = "FP32"
+            else:
+                acc_type = "INT32"
+            conv_kwargs = {"local_bound": False, "acc_type": acc_type}
 
             # Compute fake tensor BEFORE materializing SymInts into FX nodes,
             # since the underlying op expects ints/SymInts (not FX Nodes).
@@ -1205,6 +1218,9 @@ class RewriteConvPass(ArmPass):
                 weight_fake_tensor,
                 bias_fake_tensor,
                 *conv_args[3:],
+                input_zp,
+                weight_zp,
+                **conv_kwargs,
             )
 
             # ``Graph.create_node`` rejects raw SymInts in call_function args.
@@ -1217,7 +1233,7 @@ class RewriteConvPass(ArmPass):
                 with graph_module.graph.inserting_before(node):
                     materialized_pad = materialize_symints(graph_module.graph, pad)
                 new_conv_args = list(conv_args)
-                new_conv_args[4] = materialized_pad
+                new_conv_args[3] = materialized_pad
                 conv_args = tuple(new_conv_args)
 
             with graph_module.graph.inserting_after(node):
@@ -1225,10 +1241,12 @@ class RewriteConvPass(ArmPass):
                     graph=graph_module.graph,
                     op_target=target_op,
                     args=conv_args,
+                    kwargs=conv_kwargs,
                     from_node=node,
                     inherit_qparams=True,
                 )
             tosa_op.meta["val"] = tosa_node_fake_tensor
+            tosa_op.args = (*tosa_op.args, input_zp, weight_zp)
 
             node_replacement, node_replacement_fake_tensor = (
                 self._insert_output_conversion(
