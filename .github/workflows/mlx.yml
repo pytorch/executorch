@@ -448,8 +448,9 @@ jobs:
           /tmp/qwen35_moe_mlx_tiny/model.pte --mlx-instructions > /tmp/qwen35_moe_mlx_tiny/instructions.txt
         ASTYPE_COUNT=$(grep -c "AsTypeNode" /tmp/qwen35_moe_mlx_tiny/instructions.txt || true)
         echo "AsType nodes: ${ASTYPE_COUNT}"
-        if [ "$ASTYPE_COUNT" -gt 23 ]; then
-          echo "Failed: expected no more than 23 AsType nodes, got ${ASTYPE_COUNT}"
+        # 4 of these cast the MoE router's topk indices to int64, one per layer.
+        if [ "$ASTYPE_COUNT" -gt 27 ]; then
+          echo "Failed: expected no more than 27 AsType nodes, got ${ASTYPE_COUNT}"
           exit 1
         fi
         echo "::endgroup::"

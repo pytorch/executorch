@@ -4817,7 +4817,7 @@ def _argmax_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     dim = args[1] if len(args) > 1 else None
     keepdim = args[2] if len(args) > 2 else False
 
-    out = P.make_or_get_slot(n)
+    _, positions = P.make_tmp_slot()
 
     if dim is None:
         # argmax without dim: flatten tensor to 1D, then argmax over axis 0
@@ -4840,7 +4840,7 @@ def _argmax_handler(P: MLXProgramBuilder, n: Node) -> Slot:
         P.emit(
             ArgmaxNode(
                 x=P.slot_to_tid(flat_slot),
-                out=P.slot_to_tid(out),
+                out=P.slot_to_tid(positions),
                 axis=0,
                 keepdims=False,
             )
@@ -4848,10 +4848,32 @@ def _argmax_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     else:
         P.emit(
             ArgmaxNode(
-                x=P.slot_to_tid(x), out=P.slot_to_tid(out), axis=dim, keepdims=keepdim
+                x=P.slot_to_tid(x),
+                out=P.slot_to_tid(positions),
+                axis=dim,
+                keepdims=keepdim,
             )
         )
+    out = P.make_or_get_slot(n)
+    _emit_index_output(P, positions, out, n.meta["val"].dtype)
     return out
+
+
+def _emit_index_output(
+    P: MLXProgramBuilder, positions: Slot, out: Slot, dtype: torch.dtype
+) -> None:
+    """Cast MLX's uint32 positions to PyTorch's index dtype.
+
+    Without the cast, index math after the op (for example a subtraction)
+    wraps around instead of going negative.
+    """
+    P.emit(
+        AsTypeNode(
+            x=P.slot_to_tid(positions),
+            out=P.slot_to_tid(out),
+            scalar_type=torch_dtype_to_scalar_type(dtype),
+        )
+    )
 
 
 @REGISTRY.register(target=[torch.ops.mlx.sample.default])
@@ -4872,13 +4894,13 @@ def _sample_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     seed = args[4] if len(args) > 4 and args[4] is not None else None
 
     temp_dt = n.args[1].meta["val"].dtype
-    out = P.make_or_get_slot(n)
+    _, positions = P.make_tmp_slot()
 
     def emit_greedy():
         P.emit(
             ArgmaxNode(
                 x=P.slot_to_tid(logits),
-                out=P.slot_to_tid(out),
+                out=P.slot_to_tid(positions),
                 axis=-1,
                 keepdims=False,
             )
@@ -5103,7 +5125,10 @@ def _sample_handler(P: MLXProgramBuilder, n: Node) -> Slot:
         )
         P.emit(
             ArgmaxNode(
-                x=P.slot_to_tid(masked), out=P.slot_to_tid(out), axis=-1, keepdims=False
+                x=P.slot_to_tid(masked),
+                out=P.slot_to_tid(positions),
+                axis=-1,
+                keepdims=False,
             )
         )
 
@@ -5120,6 +5145,8 @@ def _sample_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     _, cond_val = P.make_tmp_value_slot()
     P.emit(ItemIntNode(x=P.slot_to_tid(is_sampling), out=P.slot_to_vid(cond_val)))
     emit_if_else(P, P.to_int_or_vid(cond_val), emit_sample, emit_greedy)
+    out = P.make_or_get_slot(n)
+    _emit_index_output(P, positions, out, n.meta["val"].dtype)
     return out
 
 
@@ -5133,7 +5160,7 @@ def _argmin_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     dim = args[1] if len(args) > 1 else None
     keepdim = args[2] if len(args) > 2 else False
 
-    out = P.make_or_get_slot(n)
+    _, positions = P.make_tmp_slot()
 
     if dim is None:
         # argmin without dim: flatten tensor to 1D, then argmin over axis 0
@@ -5156,7 +5183,7 @@ def _argmin_handler(P: MLXProgramBuilder, n: Node) -> Slot:
         P.emit(
             ArgminNode(
                 x=P.slot_to_tid(flat_slot),
-                out=P.slot_to_tid(out),
+                out=P.slot_to_tid(positions),
                 axis=0,
                 keepdims=False,
             )
@@ -5164,9 +5191,14 @@ def _argmin_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     else:
         P.emit(
             ArgminNode(
-                x=P.slot_to_tid(x), out=P.slot_to_tid(out), axis=dim, keepdims=keepdim
+                x=P.slot_to_tid(x),
+                out=P.slot_to_tid(positions),
+                axis=dim,
+                keepdims=keepdim,
             )
         )
+    out = P.make_or_get_slot(n)
+    _emit_index_output(P, positions, out, n.meta["val"].dtype)
     return out
 
 
@@ -5725,13 +5757,15 @@ def _sort_handler(P: MLXProgramBuilder, n: Node) -> Slot:
             )
         )
     if 1 in used:
+        _, positions = P.make_tmp_slot()
         P.emit(
             ArgsortNode(
                 x=P.slot_to_tid(x),
-                out=P.slot_to_tid(indices_slot),
+                out=P.slot_to_tid(positions),
                 axis=dim,
             )
         )
+        _emit_index_output(P, positions, indices_slot, n.meta["val"][1].dtype)
 
     return output_slots
 
@@ -5745,14 +5779,16 @@ def _argsort_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     x = args[0]
     dim = args[1] if len(args) > 1 else -1
 
-    out = P.make_or_get_slot(n)
+    _, positions = P.make_tmp_slot()
     P.emit(
         ArgsortNode(
             x=P.slot_to_tid(x),
-            out=P.slot_to_tid(out),
+            out=P.slot_to_tid(positions),
             axis=dim,
         )
     )
+    out = P.make_or_get_slot(n)
+    _emit_index_output(P, positions, out, n.meta["val"].dtype)
     return out
 
 
@@ -5875,14 +5911,16 @@ def _topk_handler(P: MLXProgramBuilder, n: Node) -> Slot:
             emit_reverse(order_tmp, rev_order_tmp)
             order_tmp = rev_order_tmp
         # Apply the sorted order to indices
+        _, positions = P.make_tmp_slot()
         P.emit(
             TakeAlongAxisNode(
                 x=P.slot_to_tid(idx_slice_tmp),
                 indices=P.slot_to_tid(order_tmp),
-                out=P.slot_to_tid(indices_slot),
+                out=P.slot_to_tid(positions),
                 axis=dim,
             )
         )
+        _emit_index_output(P, positions, indices_slot, n.meta["val"][1].dtype)
 
     return output_slots
 
