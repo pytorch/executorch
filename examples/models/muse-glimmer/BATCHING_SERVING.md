@@ -41,8 +41,13 @@ an error. The three relevant limits are independent:
   full KV capacity at runtime.
 
 The DFlash exporter accepts `--backend mlx --use-offgraph-kv-cache`.
-Serve that artifact with `--dflash`. Draft proposals are always greedy;
-temperature, top-p, and top-k apply only to the target distribution.
+Serve that artifact with `--dflash`. MLX verification accepts a proposal when
+it equals the target's draw at that position. A sampled request without
+active top-k or top-p draws the target by Gumbel-max with noise keyed by the
+request's seed and position, and DFlash2 adds the same noise to its tempered
+draft scores. Original DFlash, which predicts each draft row without the
+previous proposal, always proposes greedily, as DFlash2 does for other
+requests.
 Set `--dflash-n-draft N` at startup to propose N tokens. On MLX, original DFlash uses
 block size N+1; DFlash2 keeps its trained block size as described below.
 Omitted or zero uses the exported maximum minus one; larger values are rejected.
@@ -93,8 +98,10 @@ It returns token IDs `[owners, N, K]` and float scores `[owners, N, K, K]`.
 Each proposal is conditioned on the previously selected candidate. MLX walks
 these rows on the host. CUDA keeps both outputs on device and passes them to
 the exported `dflash2_sample_argmax` method. Only the selected token IDs return
-to the host to construct the target verification step. Both backends use greedy
-draft proposals and apply the request's sampling policy during verification.
+to the host to construct the target verification step. Both backends apply the
+request's sampling policy during verification. MLX couples DFlash2 proposals of
+unfiltered sampled requests to the target's draws as described above; CUDA
+proposes greedily.
 CUDA follows the pinned PyTorch CUDA reference's unsorted top-k order. Candidates
 above the unary cutoff appear in token-ID order, followed by candidates at the
 cutoff in token-ID order. A conditional-score tie selects the first maximum in

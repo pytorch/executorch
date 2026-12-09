@@ -193,9 +193,12 @@ void check_input_anchors(const std::string& path) {
   executor->close_session(*fork);
 }
 
+// DFlash2 couples unfiltered proposals to the target's draws; original DFlash
+// proposes greedily.
 void check_temperature(
     const std::string& path,
     bool speculative,
+    bool coupled_drafts,
     bool input_anchor = false) {
   auto executor = create(path, 3, speculative);
   const size_t maximum = speculative ? (input_anchor ? 4 : 5) : 1;
@@ -223,7 +226,8 @@ void check_temperature(
     }
     std::array<std::array<int, 3>, 5> counts{};
     std::array<int, 5> draws{};
-    int rejections = 0;
+    const bool greedy_drafts = !coupled_drafts || variant == 1 || variant == 2;
+    int first_rejections = 0;
     for (int trial = 0; trial < trials; trial += 4) {
       std::vector<b::SessionId> sessions;
       b::BatchInput batch;
@@ -232,7 +236,10 @@ void check_temperature(
         require(sid.has_value(), "temperature session allocation failed");
         executor->set_sampling(*sid, sampling, trial + owner);
         sessions.push_back(*sid);
-        batch.inputs.push_back(input(*sid, 0, {1, 2}));
+        // Owners start at different positions; outputs ignore the prompt.
+        Tokens prompt{1, 2};
+        prompt.resize(2 + owner, 1);
+        batch.inputs.push_back(input(*sid, 0, prompt));
       }
       b::BatchOutput output;
       if (input_anchor) {
@@ -241,7 +248,7 @@ void check_temperature(
         }
         require(executor->execute(batch, output), "temperature prefill failed");
         for (size_t owner = 0; owner < sessions.size(); ++owner) {
-          batch.inputs[owner] = input(sessions[owner], 2, {5});
+          batch.inputs[owner] = input(sessions[owner], 2 + owner, {5});
         }
       }
       require(executor->execute(batch, output), "temperature execution failed");
@@ -264,7 +271,7 @@ void check_temperature(
           ++counts[position][token - 7];
           ++draws[position];
         }
-        if (speculative) {
+        if (speculative && greedy_drafts) {
           for (size_t position = input_anchor ? 0 : 1;
                position + 1 < tokens.size();
                ++position) {
@@ -276,15 +283,27 @@ void check_temperature(
             require(
                 tokens.back() != 7, "correction sampled the rejected proposal");
           }
-          rejections += tokens.size() == minimum;
+          first_rejections += tokens.size() == minimum;
         }
         executor->close_session(sessions[owner]);
       }
     }
-    if (speculative && variant != 3) {
+    // At T = 0.1 greedy and coupled proposals both nearly always match.
+    if (speculative && greedy_drafts && variant != 3) {
       require(
-          draws[maximum - 1] > 50 && rejections > 50,
+          draws[maximum - 1] > 50 && first_rejections > 50,
           "temperature test missed acceptance or rejection");
+    }
+    // The controlled draft nearly matches the target's distribution, so
+    // coupled proposals are fully accepted far more often than greedy ones
+    // (about 0.13), while rejections still exercise corrections.
+    if (speculative && !greedy_drafts && variant == 0) {
+      require(
+          draws[maximum - 1] > trials * 3 / 4,
+          "unfiltered sampling did not couple the draft to the target");
+      require(
+          trials - draws[maximum - 1] > 20,
+          "coupled sampling rejected too few proposals");
     }
     // Constant target logits make every reached position independently have p,
     // including anchors, later rejection corrections, and all-accepted bonuses.
@@ -306,16 +325,21 @@ void check_temperature(
               << " input_anchor=" << input_anchor << " variant=" << variant
               << " anchor_counts=" << counts[0][0] << ',' << counts[0][1] << ','
               << counts[0][2] << " bonuses=" << draws[maximum - 1]
-              << " first_rejections=" << rejections << '\n';
+              << " first_rejections="
+              << (greedy_drafts ? std::to_string(first_rejections) : "n/a")
+              << '\n';
   }
 }
 
-void check_sampling_schedules(const std::string& path) {
+// Returns each filter and seed's continuation.
+std::vector<Tokens> check_sampling_schedules(const std::string& path) {
+  std::vector<Tokens> continuations;
   for (int filter = 0; filter < 3; ++filter) {
     for (uint64_t seed : {0, 1, 42, 123}) {
       Tokens expected;
-      for (int schedule = 0; schedule < 4; ++schedule) {
-        auto executor = create(path, 3);
+      // Schedules 4 and 5 repeat schedule 0 with one and two proposals.
+      for (int schedule = 0; schedule < 6; ++schedule) {
+        auto executor = create(path, schedule >= 4 ? schedule - 3 : 3);
         const auto sid = executor->open_session();
         require(sid.has_value(), "sampling schedule session failed");
         b::SamplingParams sampling;
@@ -371,11 +395,13 @@ void check_sampling_schedules(const std::string& path) {
           }
           require(
               generated == expected,
-              "seeded continuation depends on batching or prompt chunking");
+              "seeded continuation depends on batching, chunking or draft count");
         }
       }
+      continuations.push_back(expected);
     }
   }
+  return continuations;
 }
 
 std::vector<Tokens> generate(
@@ -866,8 +892,11 @@ int main(int argc, char** argv) {
           "fixed single-proposal selector lost its input ABI");
       executor->close_session(*sid);
     }
-    check_sampling_schedules(root + "/reject_-1/model.pte");
-    check_sampling_schedules(root + "/legacy/model.pte");
+    // Both fixtures share the target, and committed tokens are its draws.
+    require(
+        check_sampling_schedules(root + "/reject_-1/model.pte") ==
+            check_sampling_schedules(root + "/legacy/model.pte"),
+        "seeded continuations depend on the drafter");
     for (int rejected : {-1, 0, 1, 2}) {
       const auto path =
           root + "/reject_" + std::to_string(rejected) + "/model.pte";
@@ -891,11 +920,12 @@ int main(int argc, char** argv) {
     }
     check_random_continuations(root + "/quantized/model.pte", {1, 7, 15});
     check_cycles(root + "/legacy/model.pte", 3, -1);
-    check_temperature(root + "/reject_-1/model.pte", false);
-    check_temperature(root + "/reject_-1/model.pte", true);
-    check_temperature(root + "/legacy/model.pte", true);
+    // Arguments: speculative, coupled_drafts, input_anchor.
+    check_temperature(root + "/reject_-1/model.pte", false, false);
     check_temperature(root + "/reject_-1/model.pte", true, true);
-    check_temperature(root + "/legacy/model.pte", true, true);
+    check_temperature(root + "/legacy/model.pte", true, false);
+    check_temperature(root + "/reject_-1/model.pte", true, true, true);
+    check_temperature(root + "/legacy/model.pte", true, false, true);
     auto target = create(root + "/reject_-1/model.pte", 0, false);
     const auto sid = target->open_session();
     require(sid.has_value(), "target session allocation failed");
