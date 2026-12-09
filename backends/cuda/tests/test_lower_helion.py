@@ -8,8 +8,10 @@ import math
 import operator
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -17,15 +19,19 @@ from unittest import mock
 import numpy as np
 import torch
 from executorch.backends.aoti import aoti_backend
+from executorch.backends.cuda import cuda_backend
 from executorch.backends.cuda.cuda_backend import CudaBackend
 from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
 from executorch.backends.cuda.passes import helion_cute, lower_helion
 from executorch.backends.cuda.passes.lower_helion import LowerHelionPass
 from executorch.exir import EdgeCompileConfig, to_edge, to_edge_transform_and_lower
 from executorch.exir.backend.compile_spec_schema import CompileSpec
+from executorch.exir.dialects._ops import ops
 from torch._subclasses.fake_tensor import FakeTensorMode
-from torch.fx import Graph
+from torch.fx import Graph, GraphModule
 from torch.fx.experimental.proxy_tensor import make_fx
+from torch.fx.node import map_arg
+from torch.multiprocessing.reductions import StorageWeakRef
 from triton.runtime.jit import JITFunction
 
 try:
@@ -610,6 +616,15 @@ class HelionCuteContractTest(unittest.TestCase):
                 capture_output=True,
                 text=True,
             ).stdout
+            undefined = subprocess.run(
+                ["nm", "--undefined-only", str(archive)],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.split()
+            self.assertIn("cudaKernelSetAttributeForDevice", undefined)
+            self.assertNotIn("dlopen", undefined)
+            self.assertNotIn("dlsym", undefined)
             for symbol in (
                 "_cudaLibraryLoadData",
                 "_cudaLaunchKernelEx",
@@ -618,6 +633,217 @@ class HelionCuteContractTest(unittest.TestCase):
                 "cuda_dialect_assert_success",
             ):
                 self.assertIn(symbol, defined)
+
+    def test_cute_alignment_requires_known_storage_and_concrete_offset(self) -> None:
+        aten = torch.ops.aten
+        graph = Graph()
+        x = graph.placeholder("x")
+        unknown_root = graph.placeholder("unknown_root")
+        allocation = graph.call_function(ops.edge.aten.sin.default, (x,))
+        zero = graph.call_function(aten.slice.Tensor, (allocation, 0, 0, 32))
+        aligned = graph.call_function(aten.slice.Tensor, (allocation, 0, 4, 36))
+        misaligned = graph.call_function(aten.slice.Tensor, (allocation, 0, 1, 33))
+        split = graph.call_function(aten.split.Tensor, (allocation, 4))
+        piece = graph.call_function(operator.getitem, (split, 1))
+        cast = graph.call_function(aten.view.dtype, (aligned, torch.int32))
+        opaque = graph.call_function(operator.pos, (x,))
+        opaque_view = graph.call_function(aten.slice.Tensor, (opaque, 0, 0, 32))
+        unknown_view = graph.call_function(aten.slice.Tensor, (unknown_root, 0, 0, 32))
+        graph.output(
+            (zero, aligned, misaligned, piece, cast, opaque_view, unknown_view)
+        )
+        module = GraphModule(torch.nn.Module(), graph)
+
+        with FakeTensorMode():
+            x.meta["val"] = torch.empty(40, device="cuda:0")
+            unknown_root.meta["val"] = torch.empty_like(x.meta["val"])
+            for node in graph.nodes:
+                if node is opaque:
+                    node.meta["val"] = torch.empty_like(x.meta["val"])
+                elif node.op == "call_function":
+                    value = node.target(*map_arg(node.args, lambda n: n.meta["val"]))
+                    # A view restored from a copy can keep a fake for the copy.
+                    node.meta["val"] = (
+                        value.clone() if node in (zero, aligned) else value
+                    )
+
+        stale, _ = lower_helion._refresh_view_fakes(module)
+        self.assertFalse(stale)
+        self.assertEqual(aligned.meta["val"].storage_offset(), 4)
+        self.assertEqual(
+            lower_helion._cute_operand_facts(module, {x}, stale).aligned,
+            {x, allocation, zero, aligned, piece},
+        )
+
+    def test_cute_alignment_groups_implementation_and_stable_strides(self) -> None:
+        def make_function(value):
+            def same_name(x):
+                return x + value
+
+            return same_name
+
+        fn = make_function(1)
+        other_fn = make_function(2)
+        graph = Graph()
+        stable = graph.placeholder("stable")
+        weak_same_layout = graph.placeholder("weak_same_layout")
+        weak_other_layout = graph.placeholder("weak_other_layout")
+        unstable = graph.placeholder("unstable")
+        stable.meta["val"] = torch.empty_strided((4, 1), (1, 10))
+        weak_same_layout.meta["val"] = torch.empty_strided((4, 1), (1, 1))
+        weak_other_layout.meta["val"] = torch.empty_strided((4, 1), (2, 1))
+        unstable.meta["val"] = torch.empty_strided((4, 1), (3, 1))
+        captures = {}
+        for name, operand, host in (
+            ("original", stable, fn),
+            ("clone", weak_same_layout, fn),
+            ("other_layout", weak_other_layout, fn),
+            ("unstable", unstable, fn),
+            ("same_name", weak_same_layout, other_fn),
+        ):
+            call = graph.call_function(operator.pos, (operand,))
+            call.name = name
+            captures[call] = lower_helion._CapturedHelionCall(
+                kernel=SimpleNamespace(
+                    name=host.__name__,
+                    fn=host,
+                    configs=[{}],
+                    signature=SimpleNamespace(parameters={"x": None}),
+                    settings=SimpleNamespace(backend="cute", static_shapes=True),
+                ),
+                is_functional=False,
+                tensor_args={"x": operand},
+                has_constant_args=False,
+                tensors_to_clone=(),
+                tensor_output_count=1,
+                aliases_inputs=False,
+                mutates_inputs=False,
+                output_spec={},
+            )
+        original, clone, other_layout, unstable_call, same_name = captures
+        facts = lower_helion._CuteOperandFacts(
+            {stable}, {stable, weak_same_layout, weak_other_layout}
+        )
+
+        def group(*calls):
+            return lower_helion._weakest_aligned_arguments(list(calls), lambda: facts)
+
+        with mock.patch.object(
+            lower_helion, "_read_captured_call", side_effect=captures.__getitem__
+        ):
+            self.assertEqual(
+                group(original, other_layout, same_name),
+                {
+                    original: frozenset({0}),
+                    other_layout: frozenset(),
+                    same_name: frozenset(),
+                },
+            )
+            self.assertEqual(
+                group(original, clone), {original: frozenset(), clone: frozenset()}
+            )
+            self.assertEqual(
+                group(original, other_layout, unstable_call),
+                {
+                    original: frozenset(),
+                    other_layout: frozenset(),
+                    unstable_call: frozenset(),
+                },
+            )
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux link options")
+    def test_cute_links_rescan_only_inductors_static_cudart(self) -> None:
+        from torch._inductor import cpp_builder
+
+        baseline = ([], [], [], [], ["/toolkit"], ["cuda"], [])
+        for extra, expected in (
+            (["-Wl,-Bstatic -lcudart_static -Wl,-Bdynamic"], [":libcudart_static.a"]),
+            ([], []),
+        ):
+            original = (*baseline[:-1], extra)
+            with (
+                mock.patch.object(
+                    cpp_builder, "get_cpp_torch_device_options", return_value=original
+                ),
+                mock.patch.object(
+                    helion_cute,
+                    "program_link_options",
+                    return_value=(["/cute"], ["launch", "runtime"]),
+                ),
+                torch._inductor.config.patch(
+                    {"aot_inductor.cross_target_platform": None}
+                ),
+                cuda_backend._link_helion_cute_libraries(),
+            ):
+                options = cpp_builder.get_cpp_torch_device_options(
+                    "cuda", aot_mode=True
+                )
+                self.assertEqual(
+                    options[4:],
+                    (
+                        ["/toolkit", "/cute"],
+                        ["cuda", "launch", "runtime", *expected],
+                        extra,
+                    ),
+                )
+
+    def test_cute_host_view_does_not_inherit_sample_pointer_alignment(self) -> None:
+        example = helion_cute._example_like(
+            torch.empty(8, dtype=torch.float32), aligned=False
+        )
+
+        def entrypoint(x, _launcher):
+            _launcher(object(), (1,), x[1:], x[1:].clone(), block=(1,))
+
+        captured = helion_cute._capture_launch(entrypoint, "_launcher", (example,))
+        alias, fresh = captured.tensors
+        self.assertEqual(alias.data_ptr() % 8, 0)
+        capped = helion_cute._cap_input_alias_alignment(
+            captured,
+            (example,),
+            {StorageWeakRef(example.untyped_storage()): 0},
+            frozenset(),
+        )
+        self.assertEqual(capped.alignment_caps, (4, None))
+        self.assertIs(capped.tensors[0], alias)
+        self.assertIs(capped.tensors[1], fresh)
+
+        @dataclass(frozen=True)
+        class Fact:
+            alignment: int
+
+        @dataclass(frozen=True)
+        class Signature:
+            entries: tuple[Fact, ...]
+
+        def build(kernel, tensors, grid, *, signature):
+            self.assertEqual(signature.entries, (Fact(4), Fact(16)))
+            self.assertIs(tensors[0], alias)
+            schema = tuple(
+                ("tensor", "torch.float32", 1, (7,), (1,), fact.alignment)
+                for fact in signature.entries
+            )
+            return SimpleNamespace(owned_tensors=[], schema=schema, launch_args=())
+
+        launcher = SimpleNamespace(
+            _cute_stage_under_aligned_operands=mock.Mock(return_value=None),
+            _cute_staged_plan_operands=mock.Mock(return_value=()),
+            _cute_arg_signature=mock.Mock(return_value=Signature((Fact(8), Fact(16)))),
+            _build_cute_schema_and_args=build,
+        )
+        arg_signature = SimpleNamespace(
+            schema_pointer_alignment=lambda entry: entry[-1]
+        )
+        with mock.patch.object(
+            helion_cute,
+            "_cute_launcher_modules",
+            return_value=(launcher, arg_signature, None, None),
+        ):
+            with self.assertRaisesRegex(NotImplementedError, "unexpected launch ABI"):
+                helion_cute._compile_and_export(capped, "probe", Path("."))
+            launcher._cute_staged_plan_operands.return_value = ((0, False),)
+            with self.assertRaisesRegex(NotImplementedError, "under-aligned operands"):
+                helion_cute._compile_and_export(capped, "probe", Path("."))
 
     def test_example_like_offsets(self) -> None:
         # Aligned arguments are compiled at their allocation; everything
@@ -1527,6 +1753,46 @@ class LowerHelionTest(unittest.TestCase):
                 return self.state + x
 
         self._export_and_run(Model(), x, x + 1, expected_second=x + 2)
+
+    def test_cond_on_padded_intermediate_export_and_cpp_runtime(self) -> None:
+        self._test_cond_on_padded_intermediate(use_view=False)
+
+    def test_cond_on_view_of_padded_intermediate_export_and_cpp_runtime(self) -> None:
+        # The slice shares the producer's row stride and starts at offset one.
+        self._test_cond_on_padded_intermediate(use_view=True)
+
+    def _test_cond_on_padded_intermediate(self, *, use_view: bool) -> None:
+        kernel = helion.kernel(
+            config=helion.Config(block_sizes=[32, 256]), static_shapes=True
+        )(_add_2d)
+        x = torch.rand(64, 1500, device="cuda") + 0.5
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(
+                    torch.randn(1500, 8, device="cuda"), requires_grad=False
+                )
+
+            def forward(self, x):
+                y = x * 2
+                operand = y[:, 1:] if use_view else y
+                result = torch.cond(
+                    x.sum() > 0, lambda v: kernel(v, v), lambda v: v.neg(), (operand,)
+                )
+                return result, y @ self.weight
+
+        model = Model()
+        y = x * 2
+        operand = y[:, 1:] if use_view else y
+        config = torch._inductor.config
+        options = {"comprehensive_padding": True}
+        if hasattr(config.triton, "tlx_mode"):
+            options["triton.tlx_mode"] = None
+        with config.patch(options):
+            self._export_and_run(
+                model, x, (operand * 2, y @ model.weight), rtol=1e-3, atol=1e-3
+            )
 
     def test_cond_on_view_operand_export_and_cpp_runtime(self) -> None:
         # The cond operand is a restored slice view; the branch kernel

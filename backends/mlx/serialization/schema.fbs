@@ -86,6 +86,11 @@ table AddmmNode {
     beta: float = 1.0;         // Scalar multiplier for bias
 }
 
+// Integer scalar available to host control flow on the executing GPU.
+table DeviceHasNaxNode {
+    out: Vid (required);
+}
+
 table ItemIntNode {
     x: Tid (required);
     out: Vid (required);
@@ -1231,7 +1236,8 @@ union OpNode {
     TruncNode,
     FlipNode,
     CummaxNode,
-    ScatterNode
+    ScatterNode,
+    DeviceHasNaxNode
     // BC: Add new op nodes here (append only)
 }
 
