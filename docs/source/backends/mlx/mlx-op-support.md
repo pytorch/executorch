@@ -13,7 +13,7 @@ During lowering, the MLX partitioner prints a summary of supported and unsupport
 
 Eager PyTorch raises an error when an index op gets an index outside the tensor. The MLX backend does not, because a check would have to wait for the GPU in the middle of the graph. Instead, it clamps each index to `[-size, size - 1]` on the GPU, where `size` is the length of the indexed axis. This covers `gather`, `index_put`, `embedding`, `index_select`, `scatter_add`, and reading `x[idx]` or `x[i, j]` with index tensors:
 
-- A negative index counts from the end, so `-1` is the last position. Eager `index_put` and `x[idx]` do the same, but many other eager index ops, such as `gather`, `index_add_`, `index_copy_`, `embedding`, `index_select` and `scatter_add`, raise an error on a negative index. On MLX, `-1` there reads or writes the last position.
+- A negative index counts from the end, so `-1` is the last position. Eager `index_put`, `x[idx]` and `x[i, j]` do the same, but many other eager index ops, such as `gather`, `index_add_`, `index_copy_`, `embedding`, `index_select` and `scatter_add`, raise an error on a negative index. On MLX, `-1` there reads or writes the last position, except for the `index_copy_` case below that raises.
 - An index past either end reads or writes the first or last position.
 
 For example:
@@ -30,11 +30,14 @@ So a bad index never reads or writes memory outside the tensor, but it is still 
 - `gather` returns values from the wrong place.
 - `index_put` overwrites real data at the first or last position, or adds to it with `accumulate=True`. For example, if an 8-slot cache is written as `cache[:, pos] = v` with `pos = torch.tensor([8])`, the write goes to slot 7.
 - `index_add_` lowers to `index_put` with `accumulate=True`, so it treats a bad index the same way, but adds instead of overwriting.
-- `index_copy` and `index_copy_` also lower to `index_put` and overwrite the first or last position. The exception is a method where every `index_copy` or `index_copy_` is the last write to a mutable buffer or input. There they raise an error on an index outside `[-size, size - 1]`.
-- `embedding`, `index_select`, `x[idx]` and `x[i, j]` read the first or last position. For `embedding`, a bad token id returns a real row of the table, so the model keeps running on the wrong token.
+- `index_copy` and `index_copy_` also lower to `index_put` and overwrite the first or last position. The exception is a method where every `index_copy` or `index_copy_` is the last write to a mutable buffer or input. There they raise an error on an index outside `[0, size - 1]`, as in eager.
+- `embedding`, `index_select`, `x[idx]` and `x[i, j]` read the first or last position. For `embedding`, a bad token id returns a real row of the table, so the model keeps running on the wrong token. GGUF-quantized embeddings are the exception, see below.
 - `scatter_add` adds into the first or last position.
 
-Reading `x[i]` with a Python int behaves differently: it raises an error on an index outside `[-size, size - 1]`. The `gather_mm` and `gather_qmm` custom ops, used for mixture-of-experts layers, do not clamp their expert indices yet, so keep those in range.
+Reading `x[i]` with a Python int behaves differently: it raises an error on an index outside `[-size, size - 1]`. Some ops do not clamp their indices yet, so keep those in range:
+
+- The `gather_mm` and `gather_qmm` custom ops, used for mixture-of-experts layers.
+- GGUF-quantized embeddings that run on the fused Q5_K or Q6_K kernel. A bad token id there reads outside the weight. The fused Q4_K kernel returns a zero row instead.
 
 When the tensor that `index_put` or `scatter_add` writes has an 8-byte dtype, such as `int64` or `float64`, the MLX backend does not run it. It runs on the CPU instead. There `index_put` on a non-empty tensor raises an error on an index outside `[-size, size - 1]`, and `scatter_add` on an index outside `[0, size - 1]`. This also applies to `index_add_`, and to `index_copy` and `index_copy_` where they lower to `index_put`, so a negative index there still counts from the end.
 
