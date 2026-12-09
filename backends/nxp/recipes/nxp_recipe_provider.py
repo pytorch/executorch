@@ -18,6 +18,10 @@ from executorch.backends.nxp.aten_passes.simulated_linear_bn_fusion_passes impor
     AddSimulatedLinearBatchNormFusionQATPass,
     RemoveSimulatedLinearBatchNormFusionQATPass,
 )
+from executorch.backends.nxp.backend.compile_spec_defaults import (
+    DEFAULT_COMPILE_SPEC,
+    DEFAULT_TARGET,
+)
 from executorch.backends.nxp.backend.custom_delegation_options import (
     CustomDelegationOptions,
 )
@@ -126,23 +130,25 @@ class NeutronRecipeConfig:
     """
 
     input_spec: Iterable[ModelInputSpec] | tuple[int, ...] | list[tuple[int, ...]]
-    target: str = "imxrt700"
+    target: str = DEFAULT_TARGET
     operators_not_to_delegate: list[str] | None = None
     intermediates_dir: str | None = None
     get_quantizer_fn: Callable[[], Quantizer] | None = None
     custom_delegation_options: CustomDelegationOptions | None = None
     remove_quant_io_ops: bool = False
     use_quant_state_dict: bool = True
-    use_neutron_for_format_conversion: bool = True
-    fetch_constants_to_sram: bool = False
-    dump_kernel_selection_code: bool = False
-    use_profiling: bool = False
+    use_neutron_for_format_conversion: bool = (
+        DEFAULT_COMPILE_SPEC.use_neutron_for_format_conversion
+    )
+    fetch_constants_to_sram: bool = DEFAULT_COMPILE_SPEC.fetch_constants_to_sram
+    dump_kernel_selection_code: bool = DEFAULT_COMPILE_SPEC.dump_kernel_selection_code
+    use_profiling: bool = DEFAULT_COMPILE_SPEC.use_profiling
     train_fn: Callable[["torch.fx.GraphModule"], None] | None = None
     calibration_inputs_fn: (
         Callable[[tuple["ModelInputSpec", ...]], Iterable[tuple[torch.Tensor, ...]]]
         | None
     ) = None
-    use_sequencer: bool = False
+    use_sequencer: bool = DEFAULT_COMPILE_SPEC.use_sequencer
 
 
 class NXPRecipeProvider(BackendRecipeProvider):

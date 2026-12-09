@@ -17,6 +17,7 @@ from typing import final
 
 import numpy as np
 import torch
+from executorch.backends.nxp.backend.compile_spec_defaults import DEFAULT_COMPILE_SPEC
 from executorch.backends.nxp.backend.custom_delegation_options import (
     CustomDelegationOptions,
 )
@@ -65,11 +66,15 @@ class NeutronCompileSpecBuilder:
         self.output_format = None
         self.intermediates_dir = None
         self.operators_not_to_delegate: list[str] = []
-        self.use_neutron_for_format_conversion = True
-        self.fetch_constants_to_sram = False
-        self.dump_kernel_selection_code = False
-        self.use_profiling = False
-        self.use_sequencer = False
+        self.use_neutron_for_format_conversion = (
+            DEFAULT_COMPILE_SPEC.use_neutron_for_format_conversion
+        )
+        self.fetch_constants_to_sram = DEFAULT_COMPILE_SPEC.fetch_constants_to_sram
+        self.dump_kernel_selection_code = (
+            DEFAULT_COMPILE_SPEC.dump_kernel_selection_code
+        )
+        self.use_profiling = DEFAULT_COMPILE_SPEC.use_profiling
+        self.use_sequencer = DEFAULT_COMPILE_SPEC.use_sequencer
 
     def _replace_colons(self, operator: str) -> str:
         """
@@ -83,11 +88,11 @@ class NeutronCompileSpecBuilder:
         intermediates_dir: str | None = None,
         extra_flags: str | None = None,
         operators_not_to_delegate: list[str] | None = None,
-        use_neutron_for_format_conversion: bool = True,
-        fetch_constants_to_sram: bool = False,
-        dump_kernel_selection_code: bool = False,
-        use_profiling: bool = False,
-        use_sequencer: bool = False,
+        use_neutron_for_format_conversion: bool = DEFAULT_COMPILE_SPEC.use_neutron_for_format_conversion,
+        fetch_constants_to_sram: bool = DEFAULT_COMPILE_SPEC.fetch_constants_to_sram,
+        dump_kernel_selection_code: bool = DEFAULT_COMPILE_SPEC.dump_kernel_selection_code,
+        use_profiling: bool = DEFAULT_COMPILE_SPEC.use_profiling,
+        use_sequencer: bool = DEFAULT_COMPILE_SPEC.use_sequencer,
     ) -> "NeutronCompileSpecBuilder":
         """Generate compile spec for Neutron NPU
 
@@ -176,11 +181,11 @@ def generate_neutron_compile_spec(
     extra_flags: str | None = None,
     intermediates_dir: str | None = None,
     operators_not_to_delegate: list[str] | None = None,
-    use_neutron_for_format_conversion: bool = True,
-    fetch_constants_to_sram: bool = False,
-    dump_kernel_selection_code: bool = False,
-    use_profiling: bool = False,
-    use_sequencer: bool = False,
+    use_neutron_for_format_conversion: bool = DEFAULT_COMPILE_SPEC.use_neutron_for_format_conversion,
+    fetch_constants_to_sram: bool = DEFAULT_COMPILE_SPEC.fetch_constants_to_sram,
+    dump_kernel_selection_code: bool = DEFAULT_COMPILE_SPEC.dump_kernel_selection_code,
+    use_profiling: bool = DEFAULT_COMPILE_SPEC.use_profiling,
+    use_sequencer: bool = DEFAULT_COMPILE_SPEC.use_sequencer,
 ) -> list[CompileSpec]:
     return (
         NeutronCompileSpecBuilder()
@@ -275,29 +280,26 @@ class NeutronBackend(BackendDetails):
         target = get_compile_spec_value(compile_spec, "target", "")
         intermediates_dir = get_compile_spec_value(compile_spec, "intermediates_dir")
 
-        # The defaults are taken from the `NeutronCompileSpecBuilder`, so that they are not repeated here. See
-        # EIEX-1263 for removing the remaining redundancy of the default values.
-        spec_defaults = NeutronCompileSpecBuilder()
         use_neutron_for_format_conversion = get_compile_spec_bool_value(
             compile_spec,
             "use_neutron_for_format_conversion",
-            spec_defaults.use_neutron_for_format_conversion,
+            DEFAULT_COMPILE_SPEC.use_neutron_for_format_conversion,
         )
         dump_kernel_selection_code = get_compile_spec_bool_value(
             compile_spec,
             "dump_kernel_selection_code",
-            spec_defaults.dump_kernel_selection_code,
+            DEFAULT_COMPILE_SPEC.dump_kernel_selection_code,
         )
         fetch_constants_to_sram = get_compile_spec_bool_value(
             compile_spec,
             "fetch_constants_to_sram",
-            spec_defaults.fetch_constants_to_sram,
+            DEFAULT_COMPILE_SPEC.fetch_constants_to_sram,
         )
         use_profiling = get_compile_spec_bool_value(
-            compile_spec, "use_profiling", spec_defaults.use_profiling
+            compile_spec, "use_profiling", DEFAULT_COMPILE_SPEC.use_profiling
         )
         use_sequencer = get_compile_spec_bool_value(
-            compile_spec, "use_sequencer", spec_defaults.use_sequencer
+            compile_spec, "use_sequencer", DEFAULT_COMPILE_SPEC.use_sequencer
         )
 
         # Check that the output format is set in the compile spec

@@ -24,6 +24,7 @@ Generating a JSON report:
 # quantized_decomposed::dequantize_per_tensor / quantize_per_tensor are available.
 import executorch.extension.pybindings.portable_lib  # noqa: F401
 import executorch.kernels.quantized  # noqa: F401
+from executorch.backends.nxp.backend.compile_spec_defaults import DEFAULT_TARGET
 from executorch.backends.nxp.tests.tester import NeutronTester
 from executorch.backends.test.suite.flow import TestFlow
 
@@ -46,7 +47,9 @@ _NEUTRON_XFAILS = [
 ]
 
 
-def _create_neutron_int8_ptq_flow(target: str = "imxrt700") -> TestFlow:
+def _create_neutron_int8_ptq_flow(
+    target: str = DEFAULT_TARGET,
+) -> TestFlow:
     """Create the standard INT8 PTQ flow for the Neutron backend.
 
     The tester_factory receives (model, example_inputs) from the suite

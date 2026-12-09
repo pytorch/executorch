@@ -19,6 +19,10 @@ from typing import Callable, Iterable
 
 import torch
 import yaml
+from executorch.backends.nxp.backend.compile_spec_defaults import (
+    DEFAULT_COMPILE_SPEC,
+    DEFAULT_TARGET,
+)
 from executorch.backends.nxp.backend.ops_aliases import ExecutorchDelegateCall
 from executorch.backends.nxp.tests.comparators.all_close_comparator import (
     AllCloseOutputComparator,
@@ -111,13 +115,13 @@ def _run_delegated_executorch_program(
     npu_results_dir,
     use_qat: bool = False,
     train_fn: Callable[[torch.fx.GraphModule], None] | None = None,
-    use_profiling: bool = False,
-    use_sequencer: bool = False,
-    use_neutron_for_format_conversion=True,
+    use_profiling: bool = DEFAULT_COMPILE_SPEC.use_profiling,
+    use_sequencer: bool = DEFAULT_COMPILE_SPEC.use_sequencer,
+    use_neutron_for_format_conversion=DEFAULT_COMPILE_SPEC.use_neutron_for_format_conversion,
     operators_not_to_delegate: list[str] = None,
     remove_quant_io_ops: bool = False,
     use_recipe_export: bool = False,
-    target: str = "imxrt700",
+    target: str = DEFAULT_TARGET,
 ) -> tuple[ExportedProgram, str, list[InputQuantizationSpec] | None]:
     input_quant_spec = None
     try:
@@ -393,13 +397,13 @@ def lower_run_compare(
     reference_input_spec: Iterable[ModelInputSpec] | None = None,
     use_qat: bool = False,
     train_fn: Callable[[torch.fx.GraphModule], None] | None = None,
-    use_profiling: bool = False,
-    use_sequencer: bool = False,
-    use_neutron_for_format_conversion=True,
+    use_profiling: bool = DEFAULT_COMPILE_SPEC.use_profiling,
+    use_sequencer: bool = DEFAULT_COMPILE_SPEC.use_sequencer,
+    use_neutron_for_format_conversion=DEFAULT_COMPILE_SPEC.use_neutron_for_format_conversion,
     operators_not_to_delegate: list[str] = None,
     remove_quant_io_ops: bool = False,
     use_recipe_export: bool = _USE_RECIPE_EXPORT,
-    target: str = "imxrt700",
+    target: str = DEFAULT_TARGET,
 ):
     """
     Run provided program twice with neutron-test and check if results correspond. At first,
@@ -711,7 +715,7 @@ def lower_run_compare_ptq_qat(
     output_comparator=None,
     operators_not_to_delegate: list[str] = None,
     use_recipe_export: bool = _USE_RECIPE_EXPORT,
-    target: str = "imxrt700",
+    target: str = DEFAULT_TARGET,
 ):
     """
     Run provided program twice and compare its results.

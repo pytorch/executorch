@@ -14,6 +14,7 @@ from collections import defaultdict
 import executorch.extension.pybindings.portable_lib
 import executorch.kernels.quantized  # noqa F401
 import torch
+from executorch.backends.nxp.backend.compile_spec_defaults import DEFAULT_TARGET
 from executorch.backends.nxp.backend.neutron_target_spec import NeutronTargetSpec
 from executorch.backends.nxp.edge_passes.neutron_edge_pass_manager import (
     NeutronEdgePassManager,
@@ -191,7 +192,7 @@ def _get_arg_parser():
     parser.add_argument(
         "--target",
         required=False,
-        default="imxrt700",
+        default=DEFAULT_TARGET,
         help="Platform for running the delegated model",
     )
     parser.add_argument(
