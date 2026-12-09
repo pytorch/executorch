@@ -151,9 +151,8 @@ if(EXECUTORCH_BUILD_PYBIND)
     _llm_runner "extension/llm/runner" "executorch/extension/llm/runner"
   )
   # Add include directories
-  target_include_directories(
-    _llm_runner PRIVATE ${_common_include_directories} ${TORCH_INCLUDE_DIRS}
-  )
+  executorch_target_use_torch_headers(_llm_runner)
+  target_include_directories(_llm_runner PRIVATE ${_common_include_directories})
 
   install(TARGETS _llm_runner
           LIBRARY DESTINATION executorch/extension/llm/runner
