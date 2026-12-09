@@ -79,6 +79,7 @@ from .resolve_debug_handle import ResolveDebugHandle
 from .seq_mse import SeqMSE
 from .tag_positional_sin_cos import TagPositionalSinCos
 from .tag_quant_io import TagQuantIO
+from .validate_runtime_conv_filter_layouts import ValidateRuntimeConvFilterLayouts
 
 __all__ = [
     AnnotateAvgPool1D,
@@ -156,4 +157,5 @@ __all__ = [
     SeqMSE,
     TagPositionalSinCos,
     TagQuantIO,
+    ValidateRuntimeConvFilterLayouts,
 ]
