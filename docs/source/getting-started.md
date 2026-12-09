@@ -36,6 +36,7 @@ pip install executorch torch \
 | CPU only | `cpu` |
 | NVIDIA GPU, CUDA 13.2 | `cu132` |
 | NVIDIA GPU, CUDA 13.4 | `cu134` |
+| NVIDIA GPU, CUDA 13.5 | `cu135` |
 
 The CUDA packages are built for Linux, on x86_64 and ARM64, and for Windows on
 x86_64. On Windows they run CUDA programs from C++, and programs for the CUDA

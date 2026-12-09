@@ -24,6 +24,9 @@ TORCH_VERSION = runpy.run_path(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "torch_pin.py")
 )["TORCH_VERSION"]
 
+# CUDA 13.5 wheels start with PyTorch 2.16.
+CU135_TORCH_VERSION = "2.16.0"
+
 # The pip repository that hosts nightly torch packages.
 # This will be dynamically set based on CUDA availability and CUDA backend enabled/disabled.
 TORCH_URL_BASE = "https://download.pytorch.org/whl/test"
@@ -93,8 +96,11 @@ def install_requirements(use_pytorch_nightly):
     torchao_version = get_torchao_version(torch_url)
     if torchao_version == TORCHAO_STABLE_VERSION:
         torchao_url = "https://download.pytorch.org/whl/cpu"
-    # CUDA TorchAO wheels cover x86_64 only; use CPU wheels on aarch64.
-    elif platform.machine().lower() in ("aarch64", "arm64"):
+    # CUDA 13.5 has no x86_64 TorchAO wheel; use CPU wheels there and on aarch64.
+    elif torch_url.endswith("/cu135") or platform.machine().lower() in (
+        "aarch64",
+        "arm64",
+    ):
         # The cpu channel specifically, not the index root. The root carries every variant, and a
         # pin without a local segment admits all of them while ordering a local segment highest,
         # so the xpu channel's pure python wheel would win on version before pip compares wheel
@@ -103,12 +109,16 @@ def install_requirements(use_pytorch_nightly):
     else:
         torchao_url = determine_torch_url(TORCHAO_URL_BASE)
 
+    torch_version = (
+        CU135_TORCH_VERSION if torch_url.endswith("/cu135") else TORCH_VERSION
+    )
+
     # pip packages needed by exir.
     TORCH_PACKAGE = [
         # Setting use_pytorch_nightly to false to test the pinned PyTorch commit. Note
         # that we don't need to set any version number there because they have already
         # been installed on CI before this step, so pip won't reinstall them
-        (f"torch=={TORCH_VERSION}" if use_pytorch_nightly else "torch"),
+        (f"torch=={torch_version}" if use_pytorch_nightly else "torch"),
     ]
     if not torchao_from_source():
         TORCH_PACKAGE.append(f"torchao=={torchao_version}")

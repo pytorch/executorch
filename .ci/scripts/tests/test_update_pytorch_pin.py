@@ -21,6 +21,12 @@ def load_updater():
 
 
 class TestUpdatePytorchPin(unittest.TestCase):
+    def test_torchao_channels_follow_installed_wheel_variants(self):
+        updater = load_updater()
+        self.assertEqual(
+            updater.get_supported_torchao_channels(), ["cpu", "cu132", "cu134"]
+        )
+
     def test_torchao_pin_covers_supported_nightly_channels(self):
         updater = load_updater()
         older = "0.19.0.dev20261031"

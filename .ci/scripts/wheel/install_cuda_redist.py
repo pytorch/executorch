@@ -35,7 +35,7 @@ _REDIST = "https://developer.download.nvidia.com/compute/cuda/redist"
 # SUPPORTED_CUDA_VERSIONS, which the wheel end-to-end jobs take their matrix from, and in
 # cuda-windows.yml's matrices. A train missing here fails the job at argument parsing rather
 # than testing a different release.
-_RELEASES = {"13.2": "13.2.2", "13.4": "13.4.1"}
+_RELEASES = {"13.2": "13.2.2", "13.4": "13.4.1", "13.5": "13.5.0"}
 
 # What a build of the CUDA backend needs. "a|b" names one component a release publishes
 # under either name (CCCL was renamed between releases).

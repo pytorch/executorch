@@ -65,9 +65,11 @@ class TestInstallDependencies(unittest.TestCase):
             self.installer.install_optional_example_requirements(nightly)
         return [call.args[0] for call in run.call_args_list]
 
-    def assert_pins(self, core, domains, nightly=True):
+    def assert_pins(self, core, domains, nightly=True, torch_version=None):
         if nightly:
-            self.assertIn(f"torch=={self.installer.TORCH_VERSION}", core)
+            self.assertIn(
+                f"torch=={torch_version or self.installer.TORCH_VERSION}", core
+            )
             self.assertIn(f"torchvision=={self.installer.TORCHVISION_VERSION}", domains)
             self.assertIn(f"torchaudio=={self.installer.TORCHAUDIO_VERSION}", domains)
         else:
@@ -76,14 +78,18 @@ class TestInstallDependencies(unittest.TestCase):
             self.assertIn("torchaudio", domains)
             self.assertFalse(any(arg.startswith("torch==") for arg in core))
 
-    def test_cuda_trains_share_one_set_of_pins(self):
+    def test_cuda_trains_use_matching_dependency_pins(self):
         for cuda in self.utils.SUPPORTED_CUDA_VERSIONS:
             for machine in ("x86_64", "aarch64"):
                 with self.subTest(cuda=cuda, machine=machine):
                     commands = self.install_commands(cuda, machine)
                     self.assertEqual(len(commands), 4)
                     core, local, domains, examples = commands
-                    self.assert_pins(core, domains)
+                    self.assert_pins(
+                        core,
+                        domains,
+                        torch_version="2.16.0" if cuda == (13, 5) else None,
+                    )
                     self.assertIn(
                         f"torchao=={self.installer.TORCHAO_NIGHTLY_VERSION}", core
                     )
@@ -94,7 +100,9 @@ class TestInstallDependencies(unittest.TestCase):
                     self.assertIn(
                         f"https://download.pytorch.org/whl/test/{train}", domains
                     )
-                    torchao_index = "cpu" if machine == "aarch64" else train
+                    torchao_index = (
+                        "cpu" if machine == "aarch64" or cuda == (13, 5) else train
+                    )
                     self.assertIn(
                         f"https://download.pytorch.org/whl/nightly/{torchao_index}",
                         core,

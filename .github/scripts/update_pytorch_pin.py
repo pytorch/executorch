@@ -118,7 +118,15 @@ def update_pytorch_pin(commit_hash):
 
 def get_supported_torchao_channels():
     cuda_versions = runpy.run_path("install_utils.py")["SUPPORTED_CUDA_VERSIONS"]
-    return ["cpu", *(f"cu{major}{minor}" for major, minor in cuda_versions)]
+    # CUDA 13.5 uses CPU TorchAO wheels because its index has no x86_64 wheel.
+    return [
+        "cpu",
+        *(
+            f"cu{major}{minor}"
+            for major, minor in cuda_versions
+            if (major, minor) != (13, 5)
+        ),
+    ]
 
 
 def get_torchao_versions(channel):

@@ -86,6 +86,17 @@ class CudaWorkflowTest(unittest.TestCase):
         )
         self.assertEqual(job["with"]["gpu-arch-version"], "${{ matrix.cuda-version }}")
 
+    def test_supported_trains_have_pinned_redistributables(self):
+        import runpy
+
+        releases = runpy.run_path(
+            str(ROOT / ".ci" / "scripts" / "wheel" / "install_cuda_redist.py")
+        )["_RELEASES"]
+        self.assertEqual(set(releases), set(_supported_cuda_versions()))
+        for train, release in releases.items():
+            with self.subTest(train=train):
+                self.assertTrue(release.startswith(f"{train}."), release)
+
     def test_every_cuda_job_uses_a_supported_version(self):
         supported = _supported_cuda_versions()
         checked = 0

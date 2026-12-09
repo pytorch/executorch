@@ -21,6 +21,7 @@ from typing import List, Optional, Tuple
 SUPPORTED_CUDA_VERSIONS = (
     (13, 2),
     (13, 4),
+    (13, 5),
 )
 
 
