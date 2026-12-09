@@ -17,13 +17,13 @@ source .zephyr_venv/bin/activate
 Install requirements
 <!-- RUN install_reqs -->
 ```
-pip install west "cmake<4.0.0" pyelftools ninja jsonschema
+pip install west "cmake>=3.28,<4.0.0" pyelftools ninja jsonschema
 ```
 
 Setup zephyr repo
 <!-- RUN west_init -->
 ```
-west init --manifest-rev v4.4.0
+west init --manifest-rev v4.5.0
 ```
 
 # Usage with Zephyr
