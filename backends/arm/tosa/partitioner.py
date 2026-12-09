@@ -109,6 +109,68 @@ def _is_custom_partition_op(
     return False
 
 
+def _propose_arm_partitions(  # noqa C901
+    module: GraphModule, operator_support: OperatorSupportBase
+) -> list[Partition]:
+    """Group supported nodes by the number of CPU boundaries downstream.
+
+    A path from one delegate through CPU and back to a delegate strictly
+    decreases the level. Contracting each level therefore preserves a DAG.
+
+    """
+    nodes = module.graph.nodes
+    # FX keeps tuple projections with their producer, including nested tuples.
+    # Collapse these single-input edges before assigning partition levels.
+    owner: dict[torch.fx.Node, torch.fx.Node] = {}
+    for node in nodes:
+        if not all(
+            user.op == "call_function" and user.target is operator.getitem
+            for user in node.users
+        ):
+            continue
+        for user in node.users:
+            if len(user.all_input_nodes) != 1:
+                # A dynamic index introduces another producer dependency.
+                return CapabilityBasedPartitioner(
+                    module, operator_support, allows_single_node_partition=True
+                ).propose_partitions()
+            owner[user] = owner.get(node, node)
+
+    submodules = dict(module.named_modules())
+    supported = {
+        node
+        for node in reversed(nodes)
+        if operator_support.is_node_supported(submodules, node)
+    }
+    # TopK can only be delegated with its tuple projections.
+    for projection, root in owner.items():
+        if root.target in TOPK_OPS and projection not in supported:
+            supported.discard(root)
+
+    level = dict.fromkeys(supported, 0)
+    for node in reversed(nodes):
+        consumer = owner.get(node, node)
+        depth = level.get(consumer, -1)
+        for dependency in node.all_input_nodes:
+            producer = owner.get(dependency, dependency)
+            if producer is consumer:
+                continue
+            # Increment once when crossing from delegate to CPU in forward
+            # order. Consecutive CPU nodes do not introduce further levels.
+            boundary = producer in supported and consumer not in supported
+            level[producer] = max(level.get(producer, -1), depth + boundary)
+
+    partitions: dict[int, Partition] = {}
+    for node in nodes:
+        producer = owner.get(node, node)
+        if producer in supported:
+            depth = level[producer]
+            if depth not in partitions:
+                partitions[depth] = Partition(id=depth)
+            partitions[depth].add_node(node)
+    return list(partitions.values())
+
+
 class CustomOpSupported(OperatorSupportBase):
     """Accept custom operators registered with the TOSA partitioner."""
 
@@ -739,12 +801,7 @@ class TOSAPartitioner(Partitioner):
                 )
             tags = tags | submodule_tags
         operator_support = self._create_operator_support(containing_program, reporter)
-        capability_partitioner = CapabilityBasedPartitioner(
-            module,
-            operator_support,
-            allows_single_node_partition=True,
-        )
-        partition_list = capability_partitioner.propose_partitions()
+        partition_list = _propose_arm_partitions(module, operator_support)
 
         tagged_partitions: list[tuple[Partition, str]] = []
         for partition in partition_list:
@@ -781,7 +838,7 @@ class TOSAPartitioner(Partitioner):
                 surviving = {n for n in partition.nodes if is_partitioned(n, tag)}
                 if surviving and not _validate_partition(surviving):
                     components = _find_connected_components(surviving)
-                    logger.info(
+                    logger.debug(
                         f"Partition {tag} has dependency cycle after Q/DQ "
                         f"de-tagging. Splitting into {len(components)} "
                         f"sub-partition(s)."
@@ -893,7 +950,7 @@ class TOSAPartitioner(Partitioner):
             and a mapping of partition tags to delegation specs.
 
         """
-        logger.info("TOSAPartitioner::partition")
+        logger.debug("TOSAPartitioner::partition")
         logger.info(
             f"Partitioning for {self.delegation_spec.backend_id}: {self.tosa_spec}"
         )
@@ -910,6 +967,7 @@ class TOSAPartitioner(Partitioner):
         tag_constant_data(exported_program)
         if self.delegate_mutable_buffers:
             _tag_delegate_owned_buffers(exported_program)
+        file_handler = None
         if (
             self.intermediate_path is not None
             and logger.getEffectiveLevel() <= logging.INFO
@@ -920,9 +978,15 @@ class TOSAPartitioner(Partitioner):
                 intermediate_path / "partition_report.txt"
             )
             logger.addHandler(file_handler)
-        logger.info(f"The following nodes were rejected for {self.tosa_spec}:")
-        logger.info("\n" + reporter.get_table_report())
-        logger.info("(Placeholders and outputs are not included in this list)")
+        try:
+            logger.info(f"The following nodes were rejected for {self.tosa_spec}:")
+            logger.info("\n" + reporter.get_table_report())
+            logger.info("(Placeholders and outputs are not included in this list)")
+        finally:
+            if file_handler is not None:
+                logger.removeHandler(file_handler)
+                logger.info("Saved partition report to %s.", file_handler.baseFilename)
+                file_handler.close()
         return PartitionResult(
             tagged_exported_program=exported_program, partition_tags=partition_tags
         )

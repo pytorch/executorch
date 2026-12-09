@@ -16,16 +16,24 @@
 
 #include <executorch/backends/webgpu/runtime/WebGPUCompat.h>
 #include <executorch/backends/webgpu/runtime/WebGPUDevice.h>
+#ifdef WGPU_BACKEND_ENABLE_PROFILING
+#include <executorch/backends/webgpu/runtime/WebGPUQueryPool.h>
+#endif // WGPU_BACKEND_ENABLE_PROFILING
 #include <executorch/backends/webgpu/runtime/WebGPUUtils.h>
+#include <executorch/backends/webgpu/runtime/passes/OpFusion.h>
 #include <executorch/backends/webgpu/runtime/passes/QkvBk64.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace executorch::backends::webgpu {
 
@@ -576,8 +584,8 @@ void WebGPUGraph::set_symint(int id, int32_t val) {
   }
   if (it->second.value != val) {
     it->second.value = val;
-    wgpuQueueWriteBuffer(
-        queue_, it->second.buffer, 0, &it->second.value, sizeof(int32_t));
+    queue_write(
+        it->second.buffer, 0, &it->second.value, sizeof(int32_t), false);
     dirty_symints_.insert(id);
   }
 }
@@ -691,6 +699,12 @@ void WebGPUGraph::propagate_resize() {
 }
 
 WebGPUGraph::~WebGPUGraph() {
+  for (WGPUBuffer b : token_ring_) {
+    wgpuBufferRelease(b);
+  }
+  if (upload_buffer_) {
+    wgpuBufferRelease(upload_buffer_);
+  }
   for (size_t i = 0; i < tensors_.size(); i++) {
     if (tensors_[i].buffer &&
         (i >= tensor_mem_obj_ids_.size() || tensor_mem_obj_ids_[i] < 0)) {
@@ -1134,6 +1148,17 @@ void WebGPUGraph::build(
     }
   }
 
+  // Zero-copy views: the flat-copy ops (view/squeeze/unsqueeze/clone/
+  // same-width to_copy) can share their input's buffer, but only if no other
+  // tensor reuses that buffer while the view output is live. Re-plan the
+  // shared (mem_obj_id >= 0) tensors from op-chain lifetimes with each view
+  // chain as one value; add_flat_copy then sees in.buffer == out.buffer and
+  // records no copy, so the compute pass is not split.
+  // WEBGPU_NO_VIEW_ALIAS keeps the serialized plan.
+  if (graph->chain() && std::getenv("WEBGPU_NO_VIEW_ALIAS") == nullptr) {
+    replan_shared_buffers_with_views(graph);
+  }
+
   // Allocate shared buffers and assign to tensors
   shared_buffers_.resize(shared_buffer_sizes_.size(), nullptr);
   for (size_t id = 0; id < shared_buffer_sizes_.size(); id++) {
@@ -1155,7 +1180,13 @@ void WebGPUGraph::build(
   const auto* fb_input_ids = graph->input_ids();
   if (fb_input_ids) {
     for (unsigned i = 0; i < fb_input_ids->size(); i++) {
-      input_ids_.push_back(static_cast<int>(fb_input_ids->Get(i)));
+      const int id = static_cast<int>(fb_input_ids->Get(i));
+      input_ids_.push_back(id);
+      // A SymInt delegate input (a size computed on CPU, e.g. by sym_size)
+      // makes the graph dynamic even with no sym_size inside the delegate.
+      if (value_types_[id] == ValueType::SymInt) {
+        has_symint_input_ = true;
+      }
     }
   }
   const auto* fb_output_ids = graph->output_ids();
@@ -1198,6 +1229,7 @@ void WebGPUGraph::build(
       qkv_member_ops);
 
   // Phase 3: Build operator dispatch chain
+  passes::OpFusionState fusion_state;
   if (chain) {
     for (unsigned i = 0; i < chain->size(); i++) {
       const auto* op_call = chain->Get(i);
@@ -1212,6 +1244,15 @@ void WebGPUGraph::build(
       if (fb_args) {
         for (unsigned j = 0; j < fb_args->size(); j++) {
           args.push_back(static_cast<int>(fb_args->Get(j)));
+        }
+      }
+
+      if (qkv_first_ops.count(i) == 0 && qkv_member_ops.count(i) == 0 &&
+          qkv_last_ops.count(i) == 0) {
+        if (const unsigned fused =
+                passes::fuse_op_sequence(*this, graph, i, fusion_state)) {
+          i += fused - 1;
+          continue;
         }
       }
 
@@ -1275,6 +1316,277 @@ void WebGPUGraph::build(
   constant_data_ = nullptr;
   constant_data_size_ = 0;
   named_data_map_ = nullptr;
+  defer_writes_ = !direct_writes_;
+}
+
+void WebGPUGraph::queue_write(
+    WGPUBuffer buffer,
+    uint64_t offset,
+    const void* data,
+    size_t nbytes,
+    bool skip_unchanged) {
+  if (nbytes == 0u) {
+    return;
+  }
+  const auto key = std::make_pair(buffer, offset);
+  const uint8_t* bytes = static_cast<const uint8_t*>(data);
+  if (skip_unchanged) {
+    auto& shadow = param_shadow_[key];
+    if (shadow.size() == nbytes &&
+        std::memcmp(shadow.data(), data, nbytes) == 0) {
+      stats_.skipped++;
+      return;
+    }
+    shadow.assign(bytes, bytes + nbytes);
+  }
+  const size_t padded = storage_buffer_size(nbytes);
+  if (!defer_writes_) {
+    if (padded == nbytes) {
+      wgpuQueueWriteBuffer(queue_, buffer, offset, data, nbytes);
+    } else {
+      std::vector<uint8_t> tmp(padded, 0u);
+      std::memcpy(tmp.data(), data, nbytes);
+      wgpuQueueWriteBuffer(queue_, buffer, offset, tmp.data(), padded);
+    }
+    stats_.queue_writes++;
+    return;
+  }
+  auto it = pending_index_.find(key);
+  if (it != pending_index_.end() &&
+      pending_writes_[it->second].nbytes == padded) {
+    uint8_t* dst =
+        pending_bytes_.data() + pending_writes_[it->second].src_offset;
+    std::memcpy(dst, data, nbytes);
+    std::memset(dst + nbytes, 0, padded - nbytes);
+    return;
+  }
+  const size_t src_offset = pending_bytes_.size();
+  pending_bytes_.resize(src_offset + padded, 0u);
+  std::memcpy(pending_bytes_.data() + src_offset, data, nbytes);
+  pending_index_[key] = pending_writes_.size();
+  pending_writes_.push_back({buffer, offset, src_offset, padded});
+}
+
+void WebGPUGraph::encode_pending_writes(WGPUCommandEncoder encoder) {
+  if (pending_writes_.empty()) {
+    return;
+  }
+  if (upload_capacity_ < pending_bytes_.size()) {
+    if (upload_buffer_) {
+      wgpuBufferRelease(upload_buffer_);
+    }
+    upload_capacity_ = std::max<size_t>(4096u, pending_bytes_.size() * 2u);
+    WGPUBufferDescriptor d = {};
+    d.size = upload_capacity_;
+    d.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+    upload_buffer_ = wgpuDeviceCreateBuffer(device_, &d);
+  }
+  wgpuQueueWriteBuffer(
+      queue_, upload_buffer_, 0, pending_bytes_.data(), pending_bytes_.size());
+  stats_.queue_writes++;
+  for (const auto& w : pending_writes_) {
+    wgpuCommandEncoderCopyBufferToBuffer(
+        encoder,
+        upload_buffer_,
+        w.src_offset,
+        w.buffer,
+        w.dst_offset,
+        w.nbytes);
+  }
+  stats_.staged_copies += pending_writes_.size();
+  pending_writes_.clear();
+  pending_bytes_.clear();
+  pending_index_.clear();
+}
+
+void WebGPUGraph::replan_shared_buffers_with_views(const void* vk_graph) {
+  const auto* graph = static_cast<const vkgraph::VkGraph*>(vk_graph);
+  static const std::unordered_set<std::string> kViewOps = {
+      "aten.view_copy.default",
+      "aten.squeeze_copy.dims",
+      "aten.unsqueeze_copy.default",
+      "aten.clone.default",
+      "aten.alias_copy.default",
+      "dim_order_ops._clone_dim_order.default",
+      "dim_order_ops._to_dim_order_copy.default",
+      "aten._to_copy.default",
+  };
+  const int num_vals = static_cast<int>(tensors_.size());
+  auto shared = [&](int id) {
+    return id >= 0 && id < num_vals && value_types_[id] == ValueType::Tensor &&
+        tensor_mem_obj_ids_[id] >= 0;
+  };
+  std::vector<int> parent(num_vals);
+  for (int i = 0; i < num_vals; i++) {
+    parent[i] = i;
+  }
+  std::function<int(int)> find = [&](int x) {
+    while (parent[x] != x) {
+      parent[x] = parent[parent[x]];
+      x = parent[x];
+    }
+    return x;
+  };
+  constexpr int kNever = std::numeric_limits<int>::max();
+  std::vector<int> first(num_vals, kNever);
+  std::vector<int> last(num_vals, -1);
+  auto touch = [&](int id, int t) {
+    if (shared(id)) {
+      first[id] = std::min(first[id], t);
+      last[id] = std::max(last[id], t);
+    }
+  };
+  const auto* chain = graph->chain();
+  const int num_ops = static_cast<int>(chain->size());
+  for (int ci = 0; ci < num_ops; ci++) {
+    const auto* oc = chain->Get(ci);
+    const auto* a = oc->args();
+    if (!a) {
+      continue;
+    }
+    const int t = ci + 1; // inputs are written at t = 0
+    for (unsigned j = 0; j < a->size(); j++) {
+      const int id = static_cast<int>(a->Get(j));
+      if (id < 0 || id >= num_vals) {
+        continue;
+      }
+      touch(id, t);
+      if (value_types_[id] == ValueType::ValueList) {
+        for (int item : value_lists_[id]) {
+          touch(item, t);
+        }
+      }
+    }
+    if (kViewOps.count(oc->name()->str()) != 0 && a->size() >= 2) {
+      const int in_id = static_cast<int>(a->Get(0));
+      const int out_id = static_cast<int>(a->Get(a->size() - 1));
+      if (shared(in_id) && shared(out_id) && in_id != out_id &&
+          tensors_[in_id].nbytes == tensors_[out_id].nbytes &&
+          tensors_[in_id].elem_size == tensors_[out_id].elem_size &&
+          tensors_[in_id].is_int == tensors_[out_id].is_int) {
+        parent[find(out_id)] = find(in_id);
+      }
+    }
+  }
+  // Graph inputs and outputs hold their bytes for the whole execute (and
+  // between executes: the token pipeline copies output 0 into input 0).
+  for (const auto* ids : {graph->input_ids(), graph->output_ids()}) {
+    if (ids == nullptr) {
+      continue;
+    }
+    for (unsigned i = 0; i < ids->size(); i++) {
+      touch(static_cast<int>(ids->Get(i)), 0);
+      touch(static_cast<int>(ids->Get(i)), num_ops + 1);
+    }
+  }
+
+  struct Group {
+    int start = kNever;
+    int end = -1;
+    size_t nbytes = 0;
+    int buffer = -1;
+  };
+  std::unordered_map<int, Group> groups;
+  for (int i = 0; i < num_vals; i++) {
+    if (!shared(i)) {
+      continue;
+    }
+    if (first[i] == kNever) { // never referenced: keep it alive throughout
+      first[i] = 0;
+      last[i] = num_ops + 1;
+    }
+    Group& g = groups[find(i)];
+    g.start = std::min(g.start, first[i]);
+    g.end = std::max(g.end, last[i]);
+    g.nbytes = std::max(g.nbytes, tensors_[i].nbytes);
+  }
+  std::vector<Group*> order;
+  order.reserve(groups.size());
+  for (auto& kv : groups) {
+    order.push_back(&kv.second);
+  }
+  std::sort(order.begin(), order.end(), [](const Group* x, const Group* y) {
+    return x->start != y->start ? x->start < y->start : x->nbytes > y->nbytes;
+  });
+  // Greedy interval assignment: reuse the free buffer whose size fits best.
+  std::vector<size_t> sizes;
+  std::vector<int> busy_until;
+  for (Group* g : order) {
+    int best = -1;
+    for (size_t b = 0; b < sizes.size(); b++) {
+      if (busy_until[b] >= g->start) {
+        continue;
+      }
+      if (best < 0) {
+        best = static_cast<int>(b);
+        continue;
+      }
+      const bool fits = sizes[b] >= g->nbytes;
+      const bool best_fits = sizes[best] >= g->nbytes;
+      if (fits != best_fits
+              ? fits
+              : (fits ? sizes[b] < sizes[best] : sizes[b] > sizes[best])) {
+        best = static_cast<int>(b);
+      }
+    }
+    if (best < 0) {
+      best = static_cast<int>(sizes.size());
+      sizes.push_back(0);
+      busy_until.push_back(-1);
+    }
+    sizes[best] = std::max(sizes[best], g->nbytes);
+    busy_until[best] = g->end;
+    g->buffer = best;
+  }
+
+  size_t old_bytes = 0;
+  size_t new_bytes = 0;
+  for (size_t v : shared_buffer_sizes_) {
+    old_bytes += v;
+  }
+  for (size_t v : sizes) {
+    new_bytes += v;
+  }
+  for (int i = 0; i < num_vals; i++) {
+    if (shared(i)) {
+      tensor_mem_obj_ids_[i] = groups[find(i)].buffer;
+    }
+  }
+  shared_buffer_sizes_ = sizes;
+  if (std::getenv("WEBGPU_PLAN_LOG") != nullptr) {
+    size_t aliased = 0;
+    for (int i = 0; i < num_vals; i++) {
+      aliased += shared(i) && find(i) != i ? 1 : 0;
+    }
+    ET_LOG(
+        Info,
+        "WebGPU view-alias plan: %zu aliased views, shared buffers %zu -> %zu "
+        "bytes",
+        aliased,
+        old_bytes,
+        new_bytes);
+  }
+}
+
+namespace {
+void queue_done_noop(WGPUQueueWorkDoneStatus, WGPUStringView, void*, void*) {}
+} // namespace
+
+// Every 64 MB of constant uploads, wait for the queue: a browser stages each
+// writeBuffer's bytes until the GPU process consumes them, so an unthrottled
+// 1 GB upload holds a second copy of the weights in the renderer.
+void WebGPUGraph::throttle_constant_upload(size_t nbytes) {
+  constexpr size_t kUploadWindow = size_t(64) << 20;
+  constant_upload_pending_ += nbytes;
+  if (constant_upload_pending_ < kUploadWindow) {
+    return;
+  }
+  constant_upload_pending_ = 0;
+  WGPUQueueWorkDoneCallbackInfo info = {};
+  info.mode = WGPUCallbackMode_WaitAnyOnly;
+  info.callback = queue_done_noop;
+  const WGPUFuture f = wgpuQueueOnSubmittedWorkDone(queue_, info);
+  webgpu_wait(instance_, f);
 }
 
 void WebGPUGraph::materialize_constant(int const_value_id, WGPUBuffer dst) {
@@ -1294,6 +1606,7 @@ void WebGPUGraph::materialize_constant(int const_value_id, WGPUBuffer dst) {
         "WebGPU: inline constant exceeds constant data");
     if (cs.nbytes != 0) {
       write_storage_buffer(queue_, dst, data, cs.nbytes);
+      throttle_constant_upload(cs.nbytes);
     }
   } else if (cs.nbytes == 0) {
     return;
@@ -1309,6 +1622,7 @@ void WebGPUGraph::materialize_constant(int const_value_id, WGPUBuffer dst) {
     }
     write_storage_buffer(queue_, dst, buf->data(), cs.nbytes);
     buf->Free();
+    throttle_constant_upload(cs.nbytes);
   } else {
     throw std::runtime_error("WebGPU: constant has no source");
   }
@@ -1399,7 +1713,7 @@ void WebGPUGraph::copy_inputs(const std::vector<InputData>& inputs) {
 
     // Fast path: host and GPU element types match byte-for-byte.
     if (in.nbytes == live_nbytes) {
-      write_storage_buffer(queue_, tensor.buffer, in.data, live_nbytes);
+      queue_write(tensor.buffer, 0, in.data, live_nbytes, false);
       continue;
     }
 
@@ -1419,7 +1733,7 @@ void WebGPUGraph::copy_inputs(const std::vector<InputData>& inputs) {
 #endif
         narrowed[e] = static_cast<int32_t>(src[e]);
       }
-      write_storage_buffer(queue_, tensor.buffer, narrowed.data(), live_nbytes);
+      queue_write(tensor.buffer, 0, narrowed.data(), live_nbytes, false);
       continue;
     }
 
@@ -1433,7 +1747,7 @@ void WebGPUGraph::copy_inputs(const std::vector<InputData>& inputs) {
       for (size_t e = 0; e < numel; e++) {
         narrowed[e] = executorch::runtime::etensor::Half(src[e]);
       }
-      write_storage_buffer(queue_, tensor.buffer, narrowed.data(), live_nbytes);
+      queue_write(tensor.buffer, 0, narrowed.data(), live_nbytes, false);
       continue;
     }
 
@@ -1475,6 +1789,39 @@ constexpr uint32_t kRouteQwen3Q16K16 = 1u << 13;
 constexpr uint32_t kRouteQwen3Q32K16 = 1u << 14;
 bool should_timestamp_query() {
   return std::getenv("WEBGPU_TIMESTAMP_QUERY") != nullptr;
+}
+// Bench: one timestamp pair around the first compute pass (no per-dispatch
+// passes), so the single-pass GPU time is measured as it runs unprofiled.
+bool should_timestamp_pass() {
+  return std::getenv("WEBGPU_TIMESTAMP_PASS") != nullptr;
+}
+// Bench: skip dispatches whose kernel name contains one of the comma-separated
+// substrings in WEBGPU_SKIP_KERNELS (outputs become wrong; for cost ablation).
+bool should_skip_kernel(const std::string& name) {
+  static const std::vector<std::string> patterns = [] {
+    std::vector<std::string> out;
+    const char* v = std::getenv("WEBGPU_SKIP_KERNELS");
+    std::string s = v != nullptr ? v : "";
+    size_t start = 0;
+    while (start < s.size()) {
+      size_t end = s.find(',', start);
+      if (end == std::string::npos) {
+        end = s.size();
+      }
+      if (end > start) {
+        out.push_back(s.substr(start, end - start));
+      }
+      start = end + 1;
+    }
+    return out;
+  }();
+  for (const auto& p : patterns) {
+    // "-" matches dispatches recorded without a kernel name.
+    if (p == "-" ? name.empty() : name.find(p) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
 }
 #endif // WGPU_BACKEND_ENABLE_PROFILING
 } // namespace
@@ -1539,7 +1886,7 @@ WebGPUExecutionPlan WebGPUGraph::make_execution_plan(
     if (zero_x != zero_y) {
       throw std::runtime_error("WebGPU: dispatch has a half-zero grid");
     }
-    enabled_dispatches[i] = !zero_x;
+    enabled_dispatches[i] = !zero_x && !dispatches_[i].suppressed;
   }
   return plan_webgpu_execution(
       n,
@@ -1583,17 +1930,28 @@ size_t WebGPUGraph::execute(const WebGPUExecutionPlan& plan) {
     }
     // Bench: timestamp-query pool, null unless env-gated + feature present.
     WebGPUQueryPool* qp = nullptr;
-    if (should_timestamp_query() && active_compute_count > 0) {
-      if (auto* ctx = get_default_webgpu_context()) {
-        if (ctx->timestamp_supported) {
-          if (!ctx->querypool ||
-              ctx->querypool->capacity() < active_compute_count) {
-            ctx->querypool = std::make_unique<WebGPUQueryPool>();
-            ctx->querypool->initialize(
-                device_, static_cast<uint32_t>(active_compute_count));
-          }
-          qp = ctx->querypool.get();
-          qp->reset(static_cast<uint32_t>(active_compute_count));
+    const bool ts_pass = should_timestamp_pass() && !should_timestamp_query();
+    if (ts_pass) {
+      active_compute_count = active_compute_count > 0 ? 1 : 0;
+    }
+    if ((should_timestamp_query() || ts_pass) && active_compute_count > 0) {
+      auto* ctx = get_default_webgpu_context();
+      if (ctx != nullptr && ctx->timestamp_supported) {
+        if (!ctx->querypool ||
+            ctx->querypool->capacity() < active_compute_count) {
+          ctx->querypool = std::make_shared<WebGPUQueryPool>();
+          ctx->querypool->initialize(
+              device_, static_cast<uint32_t>(active_compute_count));
+        }
+        qp = ctx->querypool.get();
+        qp->reset(static_cast<uint32_t>(active_compute_count));
+      } else {
+        static bool reported = false;
+        if (!reported) {
+          reported = true;
+          fprintf(
+              stderr,
+              "WebGPU timestamps requested but timestamp-query is unavailable\n");
         }
       }
     }
@@ -1602,15 +1960,42 @@ size_t WebGPUGraph::execute(const WebGPUExecutionPlan& plan) {
     WGPUCommandEncoderDescriptor enc_desc = {};
     WGPUCommandEncoder encoder =
         wgpuDeviceCreateCommandEncoder(device_, &enc_desc);
+    encode_pending_writes(encoder);
+    if (token_feedback_) {
+      wgpuCommandEncoderCopyBufferToBuffer(
+          encoder,
+          tensors_[output_ids_.at(0)].buffer,
+          0,
+          tensors_[input_ids_.at(0)].buffer,
+          0,
+          4);
+    }
 
-    // One pass per dispatch: enforces storage RAW ordering across deps.
+    // Dispatches share one compute pass: WebGPU makes each dispatch its own
+    // usage scope, so the implementation orders storage RAW/WAR hazards between
+    // them. A buffer copy ends the open pass. Per-dispatch passes remain for
+    // timestamp queries (one query pair per pass) and behind
+    // WEBGPU_PASS_PER_DISPATCH.
+    bool pass_per_dispatch = pass_per_dispatch_;
 #ifdef WGPU_BACKEND_ENABLE_PROFILING
     uint32_t query_index = 0;
+    pass_per_dispatch = pass_per_dispatch || (qp != nullptr && !ts_pass);
+    bool ts_started = false;
 #endif
+    WGPUComputePassEncoder open_pass = nullptr;
+    auto end_open_pass = [&]() {
+      if (open_pass != nullptr) {
+        wgpuComputePassEncoderEnd(open_pass);
+        wgpuComputePassEncoderRelease(open_pass);
+        open_pass = nullptr;
+      }
+    };
     for (const auto& dispatch_chunk : plan.dispatch_chunks) {
       for (size_t i : dispatch_chunk) {
         const auto& dispatch = dispatches_[i];
         if (dispatch.kind == WebGPUDispatch::Kind::Copy) {
+          end_open_pass();
+          stats_.graph_copies++;
           wgpuCommandEncoderCopyBufferToBuffer(
               encoder,
               dispatch.copy_src,
@@ -1622,27 +2007,37 @@ size_t WebGPUGraph::execute(const WebGPUExecutionPlan& plan) {
         }
 #ifdef WGPU_BACKEND_ENABLE_PROFILING
         record_active_route(dispatch.kernel_name);
-#endif // WGPU_BACKEND_ENABLE_PROFILING
-        WGPUComputePassDescriptor pass_desc = {};
-#ifdef WGPU_BACKEND_ENABLE_PROFILING
-        // tw must outlive BeginComputePass (the descriptor points at it).
-        WGPUPassTimestampWrites tw = {};
-        if (qp) {
-          tw = qp->writes_for(query_index);
-          pass_desc.timestampWrites = &tw;
+        if (should_skip_kernel(dispatch.kernel_name)) {
+          continue;
         }
 #endif // WGPU_BACKEND_ENABLE_PROFILING
-        WGPUComputePassEncoder pass =
-            wgpuCommandEncoderBeginComputePass(encoder, &pass_desc);
-        wgpuComputePassEncoderSetPipeline(pass, dispatch.pipeline);
-        wgpuComputePassEncoderSetBindGroup(
-            pass, 0, dispatch.bind_group, 0, nullptr);
-        wgpuComputePassEncoderDispatchWorkgroups(
-            pass, dispatch.workgroup_count_x, dispatch.workgroup_count_y, 1);
-        wgpuComputePassEncoderEnd(pass);
-        wgpuComputePassEncoderRelease(pass);
+        if (open_pass == nullptr) {
+          WGPUComputePassDescriptor pass_desc = {};
 #ifdef WGPU_BACKEND_ENABLE_PROFILING
-        if (qp) {
+          // tw must outlive BeginComputePass (the descriptor points at it).
+          WGPUPassTimestampWrites tw = {};
+          if (qp && (!ts_pass || !ts_started)) {
+            ts_started = true;
+            tw = qp->writes_for(query_index);
+            pass_desc.timestampWrites = &tw;
+          }
+#endif // WGPU_BACKEND_ENABLE_PROFILING
+          open_pass = wgpuCommandEncoderBeginComputePass(encoder, &pass_desc);
+          stats_.passes++;
+        }
+        wgpuComputePassEncoderSetPipeline(open_pass, dispatch.pipeline);
+        wgpuComputePassEncoderSetBindGroup(
+            open_pass, 0, dispatch.bind_group, 0, nullptr);
+        wgpuComputePassEncoderDispatchWorkgroups(
+            open_pass,
+            dispatch.workgroup_count_x,
+            dispatch.workgroup_count_y,
+            1);
+        if (pass_per_dispatch) {
+          end_open_pass();
+        }
+#ifdef WGPU_BACKEND_ENABLE_PROFILING
+        if (qp && !ts_pass) {
           qp->record(
               query_index,
               dispatch.kernel_name,
@@ -1653,8 +2048,24 @@ size_t WebGPUGraph::execute(const WebGPUExecutionPlan& plan) {
 #endif // WGPU_BACKEND_ENABLE_PROFILING
       }
     }
+    end_open_pass();
+#ifdef WGPU_BACKEND_ENABLE_PROFILING
+    if (qp && ts_pass && query_index == 0) {
+      qp->record(0, "whole_pass", {1, 1, 1}, {1, 1, 1});
+      query_index = 1;
+    }
+#endif // WGPU_BACKEND_ENABLE_PROFILING
 
-    for (size_t i = 0; i < output_copies_.size(); i++) {
+    if (token_ring_slot_ >= 0) {
+      wgpuCommandEncoderCopyBufferToBuffer(
+          encoder,
+          tensors_[output_ids_.at(0)].buffer,
+          0,
+          token_ring_[token_ring_slot_],
+          0,
+          4);
+    }
+    for (size_t i = 0; i < output_copies_.size() && token_ring_slot_ < 0; i++) {
       const size_t logical_nbytes = tensors_[output_ids_[i]].cur_nbytes;
       if (!plan.copy_outputs[i] || logical_nbytes == 0) {
         continue;
@@ -1684,9 +2095,15 @@ size_t WebGPUGraph::execute(const WebGPUExecutionPlan& plan) {
       qp->print_results();
     }
 #endif // WGPU_BACKEND_ENABLE_PROFILING
+    last_stats_ = stats_;
+    stats_ = {};
     return 1;
   }
 
+  if (token_ring_slot_ >= 0 || token_feedback_) {
+    throw std::runtime_error(
+        "WebGPU: the token pipeline needs unchunked execute");
+  }
 #ifdef WGPU_BACKEND_ENABLE_PROFILING
   if (should_timestamp_query()) {
     throw std::runtime_error(
@@ -1700,6 +2117,7 @@ size_t WebGPUGraph::execute(const WebGPUExecutionPlan& plan) {
     WGPUCommandEncoderDescriptor enc_desc = {};
     WGPUCommandEncoder encoder =
         wgpuDeviceCreateCommandEncoder(device_, &enc_desc);
+    encode_pending_writes(encoder);
 
     for (size_t i : plan.dispatch_chunks[chunk_index]) {
       if (dispatches_[i].kind == WebGPUDispatch::Kind::Copy) {
@@ -1750,6 +2168,8 @@ size_t WebGPUGraph::execute(const WebGPUExecutionPlan& plan) {
     wgpuCommandBufferRelease(cmd);
     wgpuCommandEncoderRelease(encoder);
   }
+  last_stats_ = stats_;
+  stats_ = {};
   return plan.dispatch_chunks.size();
 }
 
@@ -1879,6 +2299,82 @@ void WebGPUGraph::copy_outputs(
     }
     wgpuBufferUnmap(output_staging_buffers_[i]);
   }
+}
+
+void WebGPUGraph::execute_token_step(
+    const WebGPUExecutionPlan& plan,
+    bool feedback) {
+  constexpr size_t kRing = 8;
+  if (input_ids_.empty() || output_ids_.empty() ||
+      !tensors_[output_ids_[0]].is_int || !tensors_[input_ids_[0]].is_int) {
+    throw std::runtime_error(
+        "WebGPU token pipeline: input 0 and output 0 must be int tensors");
+  }
+  if (token_inflight_.size() >= kRing) {
+    throw std::runtime_error("WebGPU token pipeline: too many steps in flight");
+  }
+  if (token_ring_.empty()) {
+    for (size_t i = 0; i < kRing; i++) {
+      WGPUBufferDescriptor d = {};
+      d.size = 16;
+      d.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
+      token_ring_.push_back(wgpuDeviceCreateBuffer(device_, &d));
+    }
+    token_futures_.assign(kRing, WGPUFuture{});
+    token_map_state_.assign(kRing, nullptr);
+  }
+  const int slot = static_cast<int>(token_ring_next_ % kRing);
+  token_ring_next_++;
+  token_feedback_ = feedback;
+  token_ring_slot_ = slot;
+  try {
+    execute(plan);
+  } catch (...) {
+    token_feedback_ = false;
+    token_ring_slot_ = -1;
+    throw;
+  }
+  token_feedback_ = false;
+  token_ring_slot_ = -1;
+  const auto cb_data = std::make_shared<MapCallbackData>();
+  WGPUBufferMapCallbackInfo cb_info = {};
+  cb_info.mode = WGPUCallbackMode_WaitAnyOnly;
+  cb_info.callback = buffer_map_callback;
+  cb_info.userdata1 = new MapCallbackDataPtr(cb_data);
+  token_futures_[slot] =
+      wgpuBufferMapAsync(token_ring_[slot], WGPUMapMode_Read, 0, 16, cb_info);
+  token_map_state_[slot] = cb_data;
+  token_inflight_.push_back(slot);
+}
+
+int32_t WebGPUGraph::pop_token() {
+  if (token_inflight_.empty()) {
+    throw std::runtime_error("WebGPU token pipeline: no step in flight");
+  }
+  const int slot = token_inflight_.front();
+  token_inflight_.erase(token_inflight_.begin());
+  WGPUBuffer buf = token_ring_[slot];
+  const auto cb_data =
+      std::static_pointer_cast<MapCallbackData>(token_map_state_[slot]);
+  token_map_state_[slot] = nullptr;
+  const WGPUFuture future = token_futures_[slot];
+  if (webgpu_wait(instance_, future) != WGPUWaitStatus_Success) {
+    wgpuBufferUnmap(buf);
+    webgpu_wait(instance_, future);
+    throw std::runtime_error("WebGPU token pipeline: WaitAny failed");
+  }
+  if (cb_data->status != WGPUMapAsyncStatus_Success) {
+    throw std::runtime_error("WebGPU token pipeline: map failed");
+  }
+  const void* mapped = wgpuBufferGetConstMappedRange(buf, 0, 16);
+  if (mapped == nullptr) {
+    wgpuBufferUnmap(buf);
+    throw std::runtime_error("WebGPU token pipeline: null mapped range");
+  }
+  int32_t token = 0;
+  std::memcpy(&token, mapped, sizeof(token));
+  wgpuBufferUnmap(buf);
+  return token;
 }
 
 WebGPUMemoryStats WebGPUGraph::memory_stats() const {
