@@ -221,8 +221,11 @@ inline void exec_take(const TakeNode& n, ExecutionState& st, StreamOrDevice s) {
       break;
     }
     case 2: { // Tid (tensor of indices)
+      const int size = x.shape(axis);
       const auto& indices = st.const_tensor_ref(n.index.tid);
-      st.set_tensor(n.out, take(x, indices, axis, s));
+      // Clamped like TakeAlongAxisNode: mlx::take would read out of range.
+      const auto clamped = clip(indices, array(-size), array(size - 1), s);
+      st.set_tensor(n.out, take(x, clamped, axis, s));
       break;
     }
     default:
@@ -1123,10 +1126,21 @@ exec_gather(const GatherNode& n, ExecutionState& st, StreamOrDevice s) {
   Shape slice_sizes(n.slice_sizes.begin(), n.slice_sizes.end());
   check_allocation_bounded(slice_sizes, x.dtype(), "gather");
 
+  // Clamped like TakeAlongAxisNode: mlx::gather checks neither the index
+  // values nor where a slice ends, and either one out of range would read
+  // outside x. The handler always emits a slice of size 1 on each indexed axis.
   std::vector<array> indices;
   indices.reserve(n.indices.size());
-  for (auto tid : n.indices) {
-    indices.push_back(st.const_tensor_ref(tid));
+  for (size_t i = 0; i < n.indices.size(); ++i) {
+    const int axis = n.axes[i];
+    if (slice_sizes[static_cast<size_t>(axis)] != 1) {
+      throw std::runtime_error(
+          "GatherNode: slice size must be 1 on indexed axis " +
+          std::to_string(axis));
+    }
+    const int size = x.shape(axis);
+    indices.push_back(clip(
+        st.const_tensor_ref(n.indices[i]), array(-size), array(size - 1), s));
   }
 
   st.set_tensor(n.out, gather(x, indices, n.axes, slice_sizes, s));
@@ -1137,9 +1151,14 @@ inline void exec_scatter_add(
     ExecutionState& st,
     StreamOrDevice s) {
   const auto& x = st.const_tensor_ref(n.x);
-  const auto& indices = st.const_tensor_ref(n.indices);
+  const int axis =
+      normalize_axis(n.axis, static_cast<int>(x.ndim()), "ScatterAdd");
+  const int size = x.shape(axis);
+  // Clamped like ScatterNode: mlx::scatter_add_axis would write out of range.
+  const auto indices =
+      clip(st.const_tensor_ref(n.indices), array(-size), array(size - 1), s);
   const auto& updates = st.const_tensor_ref(n.updates);
-  st.set_tensor(n.out, scatter_add_axis(x, indices, updates, n.axis, s));
+  st.set_tensor(n.out, scatter_add_axis(x, indices, updates, axis, s));
 }
 
 inline void

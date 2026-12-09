@@ -367,6 +367,39 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
         expected = IndexAdd()(x, torch.tensor([7, 7, 0]), values)
         self.assertTrue(torch.allclose(out, expected))
 
+    def test_index_clamps_out_of_range_indices(self):
+        class Index(nn.Module):
+            def forward(self, x, rows, cols):
+                return x[rows], torch.index_select(x, 0, rows), x[rows, cols]
+
+        x = torch.arange(32.0).reshape(8, 4)
+        program = _lower(Index(), (x, torch.tensor([0, 1, 2]), torch.tensor([0, 1, 2])))
+        self.assertEqual(_cpu_ops(program), set())
+        method = Runtime.get().load_program(program.buffer).load_method("forward")
+        # Eager raises on 8, 100, -9 and 9. The delegate clamps them to the
+        # nearest end instead of reading outside x.
+        out = method.execute([x, torch.tensor([8, 100, -9]), torch.tensor([9, 1, 2])])
+        expected = Index()(x, torch.tensor([7, 7, 0]), torch.tensor([3, 1, 2]))
+        self.assertEqual(len(out), len(expected))
+        for got, want in zip(out, expected):
+            self.assertTrue(torch.equal(got, want))
+
+    def test_scatter_add_clamps_out_of_range_indices(self):
+        class ScatterAdd(nn.Module):
+            def forward(self, x, index, src):
+                return x.scatter_add(0, index, src)
+
+        x, src = torch.zeros(8, 4), torch.ones(3, 4)
+        program = _lower(ScatterAdd(), (x, torch.zeros(3, 4, dtype=torch.long), src))
+        self.assertEqual(_cpu_ops(program), set())
+        method = Runtime.get().load_program(program.buffer).load_method("forward")
+        # Eager raises on 8, 100 and -9. The delegate clamps them to the
+        # nearest end instead of writing outside x.
+        index = torch.tensor([[8], [100], [-9]]).repeat(1, 4)
+        out = method.execute([x, index, src])[0]
+        expected = ScatterAdd()(x, torch.tensor([[7], [7], [0]]).repeat(1, 4), src)
+        self.assertTrue(torch.equal(out, expected))
+
     def test_empty_axis(self):
         # The delegate cannot return an empty tensor yet, so both models sum.
         class IndexPut(nn.Module):
