@@ -100,6 +100,7 @@ fbcode_target(_kind = runtime.python_test,
     deps = [
         "fbsource//third-party/pypi/parameterized:parameterized",
         "//executorch/backends/test/harness:tester",
+        "//executorch/backends/xnnpack:xnnpack_delegate",
         "//executorch/backends/xnnpack/partition:xnnpack_partitioner",
         "//executorch/backends/xnnpack/quantizer:xnnpack_quantizer",
         "//executorch/backends/xnnpack/test/tester:tester",
