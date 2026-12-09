@@ -365,7 +365,9 @@ class MLLMLoaderAdapter(DefaultModelLoaderAdapter):
             calibration graph is present.
         """
         from executorch.backends.qualcomm.genai_pipeline.artifact_keys import (
+            ARTIFACT_AUDIO_ENCODER,
             ARTIFACT_TEXT_DECODER,
+            ARTIFACT_VISION_ENCODER,
         )
         from executorch.backends.qualcomm.genai_pipeline.graph_names import (
             GRAPH_FORWARD,
@@ -389,8 +391,14 @@ class MLLMLoaderAdapter(DefaultModelLoaderAdapter):
         return ModelInference(
             decoder=DecoderInference(
                 get_example_inputs=lambda: calibration_inputs,
-                audio_token_id=calibration_meta.get("audio_token_id"),
-                image_token_id=calibration_meta.get("image_token_id"),
+                modality_token_ids={
+                    modality: calibration_meta[key]
+                    for modality, key in (
+                        (ARTIFACT_AUDIO_ENCODER, "audio_token_id"),
+                        (ARTIFACT_VISION_ENCODER, "image_token_id"),
+                    )
+                    if key in calibration_meta
+                },
                 max_context_len=calibration_meta["get_max_context_len"],
                 max_batch_size=calibration_meta["get_max_batch_size"],
                 use_i64_token=use_i64_token,

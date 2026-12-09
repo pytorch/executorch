@@ -45,6 +45,8 @@ list(
   ${CMAKE_CURRENT_LIST_DIR}/runner/rpc_mem.h
   ${CMAKE_CURRENT_LIST_DIR}/runner/kv_manager.cpp
   ${CMAKE_CURRENT_LIST_DIR}/runner/kv_manager.h
+  ${CMAKE_CURRENT_LIST_DIR}/runner/conv_state_manager.cpp
+  ${CMAKE_CURRENT_LIST_DIR}/runner/conv_state_manager.h
   ${EXECUTORCH_SOURCE_DIR}/examples/models/llama/runner/runner.cpp
   ${EXECUTORCH_SOURCE_DIR}/examples/models/llama/runner/runner.h
 )
@@ -94,6 +96,7 @@ list(
   ${CMAKE_CURRENT_LIST_DIR}/qnn_multimodal_runner.cpp
   ${CMAKE_CURRENT_LIST_DIR}/runner/multimodal_runner/multimodal_runner.cpp
   ${CMAKE_CURRENT_LIST_DIR}/runner/multimodal_runner/multimodal_runner.h
+  ${CMAKE_CURRENT_LIST_DIR}/runner/multimodal_runner/model_version.h
   ${CMAKE_CURRENT_LIST_DIR}/runner/multimodal_runner/multimodal_embedding_merger.cpp
   ${CMAKE_CURRENT_LIST_DIR}/runner/multimodal_runner/multimodal_embedding_merger.h
   ${CMAKE_CURRENT_LIST_DIR}/runner/multimodal_runner/utils.h
@@ -109,6 +112,9 @@ list(
   ${CMAKE_CURRENT_LIST_DIR}/runner/multimodal_runner/multimodal_token_generator.h
   ${CMAKE_CURRENT_LIST_DIR}/runner/multimodal_runner/multimodal_lhd_token_generator.cpp
   ${CMAKE_CURRENT_LIST_DIR}/runner/multimodal_runner/multimodal_lhd_token_generator.h
+  ${CMAKE_CURRENT_LIST_DIR}/runner/multimodal_runner/lfm3_speech_generator.cpp
+  ${CMAKE_CURRENT_LIST_DIR}/runner/multimodal_runner/lfm3_speech_generator.h
+  ${CMAKE_CURRENT_LIST_DIR}/runner/multimodal_runner/hidden_state.h
 )
 
 list(APPEND _multimodal_runner__srcs)

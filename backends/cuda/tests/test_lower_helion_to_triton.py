@@ -972,6 +972,46 @@ class LowerHelionToTritonTest(unittest.TestCase):
 
         self._export_and_run(Model(), x, x + 1, expected_second=x + 2)
 
+    def test_cond_on_padded_intermediate_export_and_cpp_runtime(self) -> None:
+        self._test_cond_on_padded_intermediate(use_view=False)
+
+    def test_cond_on_view_of_padded_intermediate_export_and_cpp_runtime(self) -> None:
+        # The slice shares the producer's row stride and starts at offset one.
+        self._test_cond_on_padded_intermediate(use_view=True)
+
+    def _test_cond_on_padded_intermediate(self, *, use_view: bool) -> None:
+        kernel = helion.kernel(
+            config=helion.Config(block_sizes=[32, 256]), static_shapes=True
+        )(_add_2d)
+        x = torch.rand(64, 1500, device="cuda") + 0.5
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(
+                    torch.randn(1500, 8, device="cuda"), requires_grad=False
+                )
+
+            def forward(self, x):
+                y = x * 2
+                operand = y[:, 1:] if use_view else y
+                result = torch.cond(
+                    x.sum() > 0, lambda v: kernel(v, v), lambda v: v.neg(), (operand,)
+                )
+                return result, y @ self.weight
+
+        model = Model()
+        y = x * 2
+        operand = y[:, 1:] if use_view else y
+        config = torch._inductor.config
+        options = {"comprehensive_padding": True}
+        if hasattr(config.triton, "tlx_mode"):
+            options["triton.tlx_mode"] = None
+        with config.patch(options):
+            self._export_and_run(
+                model, x, (operand * 2, y @ model.weight), rtol=1e-3, atol=1e-3
+            )
+
     def test_cond_on_view_operand_export_and_cpp_runtime(self) -> None:
         # The cond operand is a restored slice view; the branch kernel
         # must be specialized on its real row stride.

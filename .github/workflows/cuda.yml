@@ -549,6 +549,7 @@ jobs:
           backends/cuda/tests/test_fused_deltanet_decode.py
           backends/cuda/tests/test_chunk_gated_delta_rule.py
           backends/cuda/tests/test_topk.py
+          backends/cuda/tests/test_topk_order.py
           backends/cuda/tests/test_autotune_inputs.py
           backends/cuda/tests/test_autotune_launch_params.py
           backends/cuda/tests/test_triton_mutation_cache.py
@@ -556,6 +557,8 @@ jobs:
           backends/cuda/tests/test_conv_binding.py
           backends/cuda/tests/test_conv_depthwise.py
           backends/cuda/tests/test_conv_implicit_gemm.py
+          backends/cuda/tests/test_q4_zpf16_embedding.py
+          backends/cuda/tests/test_q4_gs32_zpf16_kv.py
         )
         # These run in unittest-cuda-quantized-gemm.
         QUANTIZED_GEMM_TESTS=(
@@ -566,6 +569,12 @@ jobs:
           backends/cuda/tests/test_int6_large_quantized_gemm.py
           backends/cuda/tests/test_int8_quantized_gemm.py
           backends/cuda/tests/test_cuda_graph_timing.py
+          backends/cuda/tests/test_int8_act_quant.py
+          backends/cuda/tests/test_q4_zpf16_a8_gemv.py
+          backends/cuda/tests/test_q4_zpf16_a8_small_m_gemm.py
+          backends/cuda/tests/test_q4_zpf16_a8_prefill_gemm.py
+          backends/cuda/tests/test_q4_zpf16_a8_gate_up.py
+          backends/cuda/tests/test_q4_zpf16_a8_linear.py
         )
 
         # Install executorch in editable mode so custom op libs land in-tree
@@ -740,7 +749,9 @@ jobs:
         pip install gguf
         python -m pytest -v -o "addopts=" \
           examples/models/muse-glimmer/tests/test_cuda_batching_pipeline.py \
+          examples/models/muse-glimmer/tests/test_cuda_dflash2_selection.py \
           examples/models/muse-glimmer/tests/test_cuda_dflash_packed.py \
+          examples/models/muse-glimmer/tests/test_dflash2.py::DFlash2CheckpointTest::test_unsupported_export_rejects_before_loading_weights \
           examples/models/muse-glimmer/tests/test_dflash_token_sampler.py \
           examples/models/muse-glimmer/tests/test_checkpoint_context.py
 
@@ -754,6 +765,9 @@ jobs:
         export ET_MUSE_DFLASH_TINY_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_dflash_tiny"
         python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
           --output-dir "${ET_MUSE_DFLASH_TINY_DIR}"
+        export ET_MUSE_DFLASH2_TINY_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_dflash2_tiny"
+        python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
+          --dflash2 --output-dir "${ET_MUSE_DFLASH2_TINY_DIR}"
         ctest --test-dir "${BATCHING_BIN_DIR}" -R '^muse_glimmer_cuda_dflash$' \
           --output-on-failure --no-tests=error -V > /tmp/muse_glimmer_cuda_dflash.log 2>&1 \
           || { cat /tmp/muse_glimmer_cuda_dflash.log; exit 1; }
@@ -786,6 +800,17 @@ jobs:
               backends/cuda/tests/test_int6_large_quantized_gemm.py
               backends/cuda/tests/test_int8_quantized_gemm.py
               backends/cuda/tests/test_cuda_graph_timing.py
+          # Activation quantization and the q4_zpf16 W4A8 GEMMs, apart from
+          # KERNEL_TESTS: their AOTInductor round trips crash in a process that
+          # has run an ExecuTorch CUDA program, as some KERNEL_TESTS do.
+          - shard: q4-zpf16-a8
+            tests: >-
+              backends/cuda/tests/test_int8_act_quant.py
+              backends/cuda/tests/test_q4_zpf16_a8_gemv.py
+              backends/cuda/tests/test_q4_zpf16_a8_small_m_gemm.py
+              backends/cuda/tests/test_q4_zpf16_a8_prefill_gemm.py
+              backends/cuda/tests/test_q4_zpf16_a8_gate_up.py
+              backends/cuda/tests/test_q4_zpf16_a8_linear.py
     uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
     permissions:
       id-token: write

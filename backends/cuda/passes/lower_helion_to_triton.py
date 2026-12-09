@@ -670,9 +670,24 @@ def _refresh_node_layout(
         stale.add(node)
         changed.add(node)
         return
-    if _layout_differs(value, node.meta["val"]):
+    current = node.meta["val"]
+    if _layout_differs(value, current):
         node.meta["val"] = value
         changed.add(node)
+    elif (
+        replay_views
+        and is_view
+        and any(
+            isinstance(v, torch.Tensor)
+            and isinstance(c, torch.Tensor)
+            and v.layout == c.layout == torch.strided
+            and StorageWeakRef(v.untyped_storage())
+            != StorageWeakRef(c.untyped_storage())
+            for v, c in zip(pytree.tree_leaves(value), pytree.tree_leaves(current))
+        )
+    ):
+        # A restored view can have the copy's layout but not its storage.
+        node.meta["val"] = value
 
 
 def _layout_differs(value: Any, current: Any) -> bool:
@@ -870,6 +885,83 @@ def _reject_stale_helion_calls(
                 _reject_if_stale(node, stale, reasons)
 
 
+def _has_helion_branch(
+    module: GraphModule, node: Node, helion_modules: set[int]
+) -> bool:
+    if node.target is not torch.ops.higher_order.cond:
+        return False
+    for arg in node.args[1:3]:
+        if isinstance(arg, Node) and arg.op == "get_attr":
+            branch = module.get_submodule(cast(str, arg.target))
+            if any(id(child) in helion_modules for child in branch.modules()):
+                return True
+    return False
+
+
+def _cond_operand_pin_edge(operand: Node, cond: Node) -> tuple[Node, Node] | None:
+    producer, consumer = operand, cond
+    while producer.op == "call_function":
+        fake = producer.meta.get("val")
+        if not isinstance(fake, torch.Tensor) or fake.layout != torch.strided:
+            return None
+        view = producer
+        if view.target is operator.getitem and isinstance(view.args[0], Node):
+            view = view.args[0]
+        is_view_op = getattr(view.target, "is_view", False)
+        if is_view_op and view.args and isinstance(source := view.args[0], Node):
+            base = source.meta.get("val")
+            if (
+                isinstance(base, torch.Tensor)
+                and base.layout == torch.strided
+                and StorageWeakRef(fake.untyped_storage())
+                == StorageWeakRef(base.untyped_storage())
+            ):
+                producer, consumer = source, view
+                continue
+
+        offset = fake.storage_offset()
+        if (
+            fake._is_view()
+            or is_view_op
+            or fake.dim() == 0
+            or producer.target is torch.ops.aten.as_strided.default
+            or consumer.target is torch.ops.aten.as_strided.default
+            or (consumer is not cond and (not isinstance(offset, int) or offset != 0))
+        ):
+            return None
+        return producer, consumer
+    return None
+
+
+def _pin_cond_operands(graph: Graph, node: Node) -> bool:
+    operands = node.args[3]
+    if not isinstance(operands, (list, tuple)):
+        return False
+    pinned: set[tuple[Node, Node]] = set()
+    for operand in operands:
+        if not isinstance(operand, Node):
+            continue
+        edge = _cond_operand_pin_edge(operand, node)
+        if edge is None or edge in pinned:
+            continue
+        producer, consumer = edge
+        fake = producer.meta["val"]
+        # Only a non-view source of as_strided gets an exact-stride constraint
+        # in Inductor. Keep the original view chain downstream of the fence.
+        with graph.inserting_before(consumer):
+            shape, stride = tuple(fake.shape), fake.stride()
+            if any(isinstance(s, torch.SymInt) for s in (*shape, *stride)):
+                shape = tuple(graph.materialize_symints(shape))
+                stride = tuple(graph.materialize_symints(stride))
+            value = graph.call_function(
+                torch.ops.aten.as_strided.default, (producer, shape, stride)
+            )
+        value.meta.update(producer.meta)
+        consumer.replace_input_with(producer, value)
+        pinned.add(edge)
+    return bool(pinned)
+
+
 class LowerHelionToTritonPass:
     """Replace native Helion calls with the Triton launches of their selected config.
 
@@ -897,8 +989,14 @@ class LowerHelionToTritonPass:
         if helion_modules:
             stale, reached = _refresh_view_fakes(root, reasons=reasons)
             _reject_stale_helion_calls(helion_modules, reached, stale, reasons)
+        helion_module_ids = {id(module) for module in helion_modules}
         for module in modules:
             signature = exported_program.graph_signature if module is root else None
+            conds = [
+                node
+                for node in module.graph.nodes
+                if _has_helion_branch(module, node, helion_module_ids)
+            ]
             modified = False
             for node in list(module.graph.nodes):
                 if (
@@ -937,6 +1035,8 @@ class LowerHelionToTritonPass:
                     )
                     raise
                 modified = True
+            for node in conds:
+                modified |= _pin_cond_operands(module.graph, node)
             if modified:
                 module.graph.lint()
                 module.recompile()

@@ -24,6 +24,7 @@ class ModelFamily(str, Enum):
     smollm2 = "smollm2"
     lfm2 = "lfm2"
     lfm2_5 = "lfm2_5"
+    lfm3 = "lfm3"
     spark_x2_5 = "spark_x2_5"
 
 
@@ -54,6 +55,7 @@ class ModelType(str, Enum):
     lfm2_1_2b = "lfm2_1_2b"
     lfm2_5_350m = "lfm2_5_350m"
     lfm2_5_1_2b = "lfm2_5_1_2b"
+    lfm3_1_7b = "lfm3_1_7b"
     spark_x2_5_1_7b = "spark_x2_5_1_7b"
     spark_x2_5_4b = "spark_x2_5_4b"
     spark_x2_6_1_7b = "spark_x2_6_1_7b"
@@ -99,6 +101,7 @@ MODEL_SPECS: Dict[str, ModelSpec] = {
     "lfm2_1_2b": ModelSpec(ModelFamily.lfm2, "LiquidAI/LFM2-1.2B"),
     "lfm2_5_350m": ModelSpec(ModelFamily.lfm2_5, "LiquidAI/LFM2.5-350M"),
     "lfm2_5_1_2b": ModelSpec(ModelFamily.lfm2_5, "LiquidAI/LFM2.5-1.2B-Instruct"),
+    "lfm3_1_7b": ModelSpec(ModelFamily.lfm3, "LiquidAI/LFM3-1.7B"),
     "spark_x2_5_1_7b": ModelSpec(ModelFamily.spark_x2_5, "XHToken/Spark-X2.5-1.7B"),
     "spark_x2_5_4b": ModelSpec(ModelFamily.spark_x2_5, "XHToken/Spark-X2.5-4B"),
     "spark_x2_6_1_7b": ModelSpec(ModelFamily.spark_x2_5, "XHToken/Spark-X2.6-1.7B"),
