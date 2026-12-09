@@ -197,5 +197,6 @@ fbcode_target(_kind = runtime.python_test,
         "//executorch/exir:lib",
         "//executorch/export:export_utils",
         "//executorch/extension/pybindings:portable_lib",
+        "//executorch/runtime:runtime",
     ],
 )
