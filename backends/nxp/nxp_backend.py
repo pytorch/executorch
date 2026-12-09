@@ -199,19 +199,22 @@ def generate_neutron_compile_spec(
     )
 
 
-def get_compile_spec_value(compile_specs: list[CompileSpec], key: str) -> str | None:
+def get_compile_spec_value(
+    compile_specs: list[CompileSpec], key: str, default: str | None = None
+) -> str | None:
     """Get the value of a compile spec with the given key.
 
     :param compile_specs: Compile specs to search through.
     :param key: Key of the compile spec to look for.
-    :return: The decoded value, or None if the spec is not present or holds the encoded `None`.
+    :param default: Value to use when the compile spec is not present or holds the encoded `None`.
+    :return: The decoded value, or `default`.
     """
     for spec in compile_specs:
         if spec.key == key:
             value = spec.value.decode()
-            return None if value == "None" else value
+            return default if value == "None" else value
 
-    return None
+    return default
 
 
 def get_compile_spec_bool_value(
@@ -263,33 +266,43 @@ class NeutronBackend(BackendDetails):
         logger.debug(f"NeutronBackend preprocessing graph:\n{edge_program.graph}")
 
         binary = bytes()
-        output_format = get_compile_spec_value(compile_spec, "output_format") or ""
-        target = get_compile_spec_value(compile_spec, "target") or ""
+        output_format = get_compile_spec_value(compile_spec, "output_format", "")
+        target = get_compile_spec_value(compile_spec, "target", "")
         intermediates_dir = get_compile_spec_value(compile_spec, "intermediates_dir")
 
-        # The defaults must match the ones used by the `NeutronCompileSpecBuilder`.
+        # The defaults are taken from the `NeutronCompileSpecBuilder`, so that they are not repeated here. See
+        # EIEX-1263 for removing the remaining redundancy of the default values.
+        spec_defaults = NeutronCompileSpecBuilder()
         use_neutron_for_format_conversion = get_compile_spec_bool_value(
-            compile_spec, "use_neutron_for_format_conversion", True
+            compile_spec,
+            "use_neutron_for_format_conversion",
+            spec_defaults.use_neutron_for_format_conversion,
         )
         dump_kernel_selection_code = get_compile_spec_bool_value(
-            compile_spec, "dump_kernel_selection_code", False
+            compile_spec,
+            "dump_kernel_selection_code",
+            spec_defaults.dump_kernel_selection_code,
         )
         fetch_constants_to_sram = get_compile_spec_bool_value(
-            compile_spec, "fetch_constants_to_sram", False
+            compile_spec,
+            "fetch_constants_to_sram",
+            spec_defaults.fetch_constants_to_sram,
         )
         use_profiling = get_compile_spec_bool_value(
-            compile_spec, "use_profiling", False
+            compile_spec, "use_profiling", spec_defaults.use_profiling
         )
         use_sequencer = get_compile_spec_bool_value(
-            compile_spec, "use_sequencer", False
+            compile_spec, "use_sequencer", spec_defaults.use_sequencer
         )
 
         # Check that the output format is set in the compile spec
         if not output_format:
             raise RuntimeError("output format is required")
 
-        if intermediates_dir is not None and not os.path.isdir(intermediates_dir):
-            raise ValueError("intermediates_dir is not a directory path.")
+        if intermediates_dir is not None:
+            # The directory should already exist, because `NeutronPartitioner.partition()` runs first and creates it.
+            # Defensive measure: Created here as well.
+            os.makedirs(intermediates_dir, exist_ok=True)
 
         for node in edge_program.graph.nodes:
             if node.op == "call_function":

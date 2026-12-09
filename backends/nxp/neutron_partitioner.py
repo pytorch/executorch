@@ -366,7 +366,7 @@ class NeutronPartitioner(Partitioner):
         self.check_op_support = check_op_support
 
         # Number of finished `partition()` calls. Used to keep the dumps of multi-method programs apart.
-        self.partition_call_count = 0
+        self._partition_call_count = 0
 
         # dict: exir_op -> converter
         self.edge_op_to_converter = {}
@@ -385,7 +385,8 @@ class NeutronPartitioner(Partitioner):
         :param intermediates_dir: Directory to save the JSON file into.
         """
         try:
-            # Imported lazily, because it raises `ImportError` when `model_explorer` is not installed.
+            # The `model_explorer` package and the devtools visualization stack are optional dependencies, so the
+            # import is lazy and a missing package only skips the dump.
             from executorch.devtools.visualization.visualization_utils import (
                 visualize_with_clusters,
             )
@@ -399,10 +400,9 @@ class NeutronPartitioner(Partitioner):
 
         # The partitioner API does not expose the name of the partitioned method, so the number of the `partition()`
         # call is used to keep the dumps of a multi-method program apart. See EIEX-1255.
-        suffix = (
-            "" if self.partition_call_count == 0 else f"_{self.partition_call_count}"
+        json_file = os.path.join(
+            intermediates_dir, f"model_partitioned_{self._partition_call_count}.json"
         )
-        json_file = os.path.join(intermediates_dir, f"model_partitioned{suffix}.json")
         visualize_with_clusters(exported_program, json_file, reuse_server=False)
         logger.info(f"The partitioned graph was saved to `{json_file}`.")
 
@@ -549,7 +549,7 @@ class NeutronPartitioner(Partitioner):
         intermediates_dir = get_compile_spec_value(compile_specs, "intermediates_dir")
         if intermediates_dir is not None:
             self._dump_partitioned_program(exported_program, intermediates_dir)
-            self.partition_call_count += 1
+            self._partition_call_count += 1
 
         return PartitionResult(
             tagged_exported_program=exported_program, partition_tags=partition_tags

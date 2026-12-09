@@ -3,8 +3,6 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-import importlib.util
-
 import pytest
 import torch
 import torch.nn
@@ -203,11 +201,15 @@ class TestNeutronRecipeConfigFlags:
             tmp_path.iterdir()
         ), "No intermediate files written to intermediates_dir."
 
-        if importlib.util.find_spec("model_explorer") is None:
+        try:
+            from executorch.devtools.visualization.visualization_utils import (  # noqa F401
+                visualize_with_clusters,
+            )
+        except ImportError:
             pytest.skip("The `model_explorer` package is required to dump the graph.")
 
         assert (
-            tmp_path / "model_partitioned.json"
+            tmp_path / "model_partitioned_0.json"
         ).is_file(), "The partitioned graph was not written to intermediates_dir."
 
     def test_no_intermediates_dir(self, tmp_path, monkeypatch):
