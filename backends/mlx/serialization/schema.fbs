@@ -124,6 +124,9 @@ table TakeAlongAxisNode {
     axis: int32;
 }
 
+// A tensor index is clamped like ScatterNode's, so a bad index reads the
+// first or last slice instead of memory outside x. A non-empty take from an
+// empty axis fails.
 table TakeNode {
     x: Tid (required);
     out: Tid (required);
@@ -441,6 +444,9 @@ table ContiguousNode {
     out: Tid (required);
 }
 
+// Index values are clamped like ScatterNode's, so a bad index reads the
+// first or last slice instead of memory outside x. slice_sizes must be 1 on
+// every indexed axis. A non-empty gather from an empty axis fails.
 table GatherNode {
     x: Tid (required);
     indices: [Tid] (required);   // Index tensors (one per indexed axis)
@@ -478,6 +484,9 @@ table QuantizedMatmulNode {
 
 // Scatter-add: accumulate updates into input at index positions along an axis
 // Maps to mlx::scatter_add_axis(a, indices, updates, axis)
+// Index values are clamped like ScatterNode's, so a bad index adds into the
+// first or last slice instead of memory outside x. If the axis is empty, x
+// is returned.
 table ScatterAddNode {
     x: Tid (required);          // Input tensor to scatter into
     indices: Tid (required);    // Index tensor

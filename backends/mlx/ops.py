@@ -1384,6 +1384,7 @@ def _embedding_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     )
     w, x = args[0], args[1]
     # padding_idx (args[2] if present) is ignored - only affects gradients
+    # Unlike eager, a bad id does not raise: TakeNode clamps it on the device.
     out = P.make_or_get_slot(n)
     P.emit(
         TakeNode(
@@ -2628,7 +2629,8 @@ def _index_select_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     index_select takes a tensor of indices and preserves the dim.
 
     Unlike eager, a bad index does not raise: the runtime clamps it to
-    [-size, size - 1], so a negative index counts from the end.
+    [-size, size - 1], so a negative index counts from the end. A non-empty
+    take from an empty axis still raises.
     """
     args = P.args(n)
     require_args(args, 3, 3, "aten.index_select")

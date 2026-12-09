@@ -375,13 +375,15 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
                     torch.index_select(x, 0, rows),
                     torch.index_select(x, 1, cols),
                     x[rows, cols],
+                    torch.nn.functional.embedding(rows, x),
                 )
 
         x = torch.arange(32.0).reshape(8, 4)
         program = _lower(Index(), (x, torch.arange(4), torch.arange(4)))
         self.assertEqual(_cpu_ops(program), set())
         method = Runtime.get().load_program(program.buffer).load_method("forward")
-        # Eager raises on 8, 100, -9, 9 and -5, and index_select also on -1.
+        # Eager raises on 8, 100, -9, 9 and -5, and index_select and embedding
+        # also on -1.
         # The delegate counts -1 from the end and clamps the others to the
         # nearest end instead of reading outside x.
         rows, cols = torch.tensor([8, 100, -9, -1]), torch.tensor([9, -5, 2, -1])
@@ -422,7 +424,8 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
             self.assertTrue(torch.equal(got, want))
 
     def test_empty_axis(self):
-        # The delegate cannot return an empty tensor yet, so both models sum.
+        # The delegate cannot return an empty tensor yet, so the models whose
+        # result would be empty sum it.
         class IndexPut(nn.Module):
             def forward(self, x, index, values):
                 return torch.ops.aten.index_put.default(x, [index], values).sum(0)
@@ -437,11 +440,11 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
 
         class IndexSelect(nn.Module):
             def forward(self, x, index):
-                return torch.index_select(x, 0, index).sum(0)
+                return torch.index_select(x, 0, index)
 
         class Index(nn.Module):
             def forward(self, x, rows, cols):
-                return x[rows, cols].sum(0)
+                return x[rows, cols]
 
         def run(model, *inputs):
             program = _lower(model, inputs)
@@ -465,9 +468,9 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
         # Eager raises; with no element to clamp to, the delegate must too.
         with self.assertRaisesRegex(RuntimeError, "empty axis"):
             run(Gather(), torch.zeros(3, 0), torch.zeros(3, 2, dtype=torch.long))
-        with self.assertRaisesRegex(RuntimeError, "empty axis"):
+        with self.assertRaisesRegex(RuntimeError, "Take: cannot take"):
             run(IndexSelect(), empty, torch.tensor([0]))
-        with self.assertRaisesRegex(RuntimeError, "input is empty"):
+        with self.assertRaisesRegex(RuntimeError, "Gather: cannot gather"):
             run(Index(), empty, torch.tensor([0]), torch.tensor([0]))
 
     def test_unsupported_forms_run_on_the_cpu(self):
