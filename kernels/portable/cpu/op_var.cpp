@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -46,7 +47,7 @@ void compute_variance(
       (std::is_same_v<CTYPE_OUT, float> || std::is_same_v<CTYPE_OUT, double>);
   if (num == 0) {
     for (const auto out_ix : c10::irange(out.numel())) {
-      out_data[out_ix] = NAN;
+      out_data[out_ix] = static_cast<CTYPE_OUT>(NAN);
     }
   } else if (kFloatOrDouble && out.numel() == 1) {
     // As in ATen's std_var_all_cpu, a single float or double result takes the
@@ -95,7 +96,7 @@ void compute_variance(
                 [](ACC outv, ACC acc) { return acc + outv; },
                 out_ix);
             out_data[out_offset(out_ix)] =
-                static_cast<CTYPE_OUT>(sum2 / denominator);
+                static_cast<CTYPE_OUT>(static_cast<double>(sum2) / denominator);
           }
         });
     ET_KERNEL_CHECK_MSG(ctx, success, Internal, , "parallel_for failed");

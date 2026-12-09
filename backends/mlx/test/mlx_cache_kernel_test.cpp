@@ -46,21 +46,23 @@ CacheAttentionKernel chain() {
   l.input_names = {"q", "k", "pos"};
   l.output_names = {"out"};
   l.inputs = {
-      {CacheKernelSource::Q, {kDim}},
-      {CacheKernelSource::K, {kSlots * kDim}},
-      {CacheKernelSource::Positions, {1}}};
-  l.output_shapes = {{kDim}};
+      {CacheKernelSource::Q, exact_shape({kDim})},
+      {CacheKernelSource::K, exact_shape({kSlots * kDim})},
+      {CacheKernelSource::Positions, exact_shape({1})}};
+  l.output_shapes = {exact_shape({kDim})};
   l.output_dtypes = {kFloat};
-  l.grid = {kDim, 1, 1};
+  l.grid = exact_grid({kDim, 1, 1});
   l.threadgroup = {kDim, 1, 1};
   CacheAttentionKernel k{};
   k.heads = 1;
-  k.rows = 1;
+  k.rows_lo = 1;
+  k.rows_hi = 1;
   k.head_dim = kDim;
   k.q_dtype = kFloat;
   k.scale = 0.5f;
   k.groups = 1;
-  k.slots = kSlots;
+  k.slots_lo = kSlots;
+  k.slots_hi = kSlots;
   k.kv_dtype = kFloat;
   k.window = 0;
   k.start_lo = 0;
@@ -83,7 +85,7 @@ CacheAttentionKernel two_launch_chain() {
       "a[i] = 2 * q[i];\n"
       "b[i] = k[pos[0] * 4 + i];\n";
   split.output_names = {"a", "b"};
-  split.output_shapes = {{kDim}, {kDim}};
+  split.output_shapes = {exact_shape({kDim}), exact_shape({kDim})};
   split.output_dtypes = {kFloat, kFloat};
   CacheKernelLaunch difference = split;
   difference.name = "difference";
@@ -94,11 +96,45 @@ CacheAttentionKernel two_launch_chain() {
   difference.input_names = {"b", "a"};
   difference.output_names = {"zero", "out"};
   difference.inputs = {
-      {CacheKernelSource::Output, {kDim}, 0, 1},
-      {CacheKernelSource::Output, {kDim}, 0, 0}};
+      {CacheKernelSource::Output, exact_shape({kDim}), 0, 1},
+      {CacheKernelSource::Output, exact_shape({kDim}), 0, 0}};
   k.launches = {split, difference};
   k.result_launch = 1;
   k.result_index = 1;
+  return k;
+}
+
+// chain(), shape-generic: one launch for rows in [1, 3] and any slot count,
+// out row t = q row t + the staged key at the row's position.
+CacheAttentionKernel generic_chain() {
+  CacheAttentionKernel k = chain();
+  auto& l = k.launches[0];
+  l.source =
+      "uint i = thread_position_in_grid.x;\n"
+      "out[i] = q[i] + k[pos[i / 4] * 4 + i % 4];\n";
+  l.inputs = {
+      {CacheKernelSource::Q,
+       [](int64_t rows, int64_t) -> std::vector<int32_t> {
+         return {static_cast<int32_t>(rows * kDim)};
+       }},
+      {CacheKernelSource::K,
+       [](int64_t, int64_t slots) -> std::vector<int32_t> {
+         return {static_cast<int32_t>(slots * kDim)};
+       }},
+      {CacheKernelSource::Positions,
+       [](int64_t rows, int64_t) -> std::vector<int32_t> {
+         return {static_cast<int32_t>(rows)};
+       }}};
+  l.output_shapes = {[](int64_t rows, int64_t) -> std::vector<int32_t> {
+    return {static_cast<int32_t>(rows * kDim)};
+  }};
+  l.grid = [](int64_t rows, int64_t) -> std::array<int32_t, 3> {
+    return {static_cast<int32_t>(rows * kDim), 1, 1};
+  };
+  k.rows_lo = 1;
+  k.rows_hi = 3;
+  k.slots_lo = 1;
+  k.slots_hi = 1 << 20;
   return k;
 }
 
@@ -158,6 +194,32 @@ TEST(MLXCacheKernelMatch, ComparesEveryCallField) {
       nullptr);
 }
 
+// A shape-generic chain matches every row and slot count of its ranges.
+TEST(MLXCacheKernelMatch, RangesOfRowsAndSlots) {
+  using namespace ::mlx::core;
+  const CacheAttentionKernel k = generic_chain();
+  const std::vector<const CacheAttentionKernel*> kernels{&k};
+  for (int slots : {1, kSlots, 100}) {
+    const auto kv = zeros({1, 1, slots, kDim}, float32);
+    for (int rows : {1, 2, 3}) {
+      EXPECT_EQ(
+          ops::match_cache_kernel(
+              kernels,
+              StagedView{kv, kv, 0, 0},
+              zeros({1, 1, rows, kDim}, float32),
+              0.5f),
+          &k);
+    }
+    EXPECT_EQ(
+        ops::match_cache_kernel(
+            kernels,
+            StagedView{kv, kv, 0, 0},
+            zeros({1, 1, 4, kDim}, float32),
+            0.5f),
+        nullptr);
+  }
+}
+
 namespace {
 
 // One UpdateAndAttendNode of layer 0 at scale 0.5 over `cache`, with
@@ -214,10 +276,10 @@ struct Runner {
   ExecutionState st;
 };
 
-// A full layer of kSlots slots.
-MLXSequenceCache flat_cache() {
+// A full layer of kSlots slots, written up to max_write rows at a time.
+MLXSequenceCache flat_cache(int max_write = 2) {
   auto args = flat_config(kSlots, 1, 1, kDim, kFloat, kSlots);
-  args.config.max_write = 2;
+  args.config.max_write = max_write;
   return make_cache<MLXSequenceCache>(args);
 }
 
@@ -282,12 +344,13 @@ TEST(MLXCacheKernelRun, RingChainReadsWrappedSlots) {
   constexpr int kWindow = 3;
   CacheAttentionKernel k = chain();
   k.window = kWindow;
-  k.slots = kWindow;
+  k.slots_lo = kWindow;
+  k.slots_hi = kWindow;
   k.start_hi = 15;
   k.launches[0].source =
       "uint i = thread_position_in_grid.x;\n"
       "out[i] = q[i] + k[(pos[0] % 3) * 4 + i];\n";
-  k.launches[0].inputs[1].shape = {kWindow * kDim};
+  k.launches[0].inputs[1].shape = exact_shape({kWindow * kDim});
   auto cache = make_cache<MLXSequenceCache>(
       ring_config(16, kWindow, 1, 1, kDim, kFloat));
   Runner r(cache, {&k});
@@ -304,18 +367,19 @@ TEST(MLXCacheKernelRun, RingChainReadsWrappedSlots) {
 TEST(MLXCacheKernelRun, ChainReadsEveryRowAndHead) {
   using namespace ::mlx::core;
   CacheAttentionKernel k = chain();
-  k.rows = 2;
+  k.rows_lo = 2;
+  k.rows_hi = 2;
   k.heads = 2;
   auto& l = k.launches[0];
   l.source =
       "uint i = thread_position_in_grid.x;\n"
       "uint t = (i / 4) % 2;\n"
       "out[i] = q[i] + k[pos[t] * 4 + i % 4];\n";
-  l.grid = {4 * kDim, 1, 1};
+  l.grid = exact_grid({4 * kDim, 1, 1});
   l.threadgroup = {4 * kDim, 1, 1};
-  l.output_shapes = {{4 * kDim}};
-  l.inputs[0].shape = {4 * kDim};
-  l.inputs[2].shape = {2};
+  l.output_shapes = {exact_shape({4 * kDim})};
+  l.inputs[0].shape = exact_shape({4 * kDim});
+  l.inputs[2].shape = exact_shape({2});
   auto cache = flat_cache();
   Runner r(cache, {&k});
   for (int start : {0, 2}) {
@@ -324,6 +388,24 @@ TEST(MLXCacheKernelRun, ChainReadsEveryRowAndHead) {
     const auto expected = add(heads, Runner<MLXSequenceCache>::by_row(key, 2));
     EXPECT_TRUE(allclose(r.step(start, key, 2, 2), expected, 1e-5f));
     EXPECT_EQ(cache.length(), start + 2);
+  }
+}
+
+// One shape-generic chain runs calls of every row count of its range, its
+// shapes and grid evaluated at each call's rows and the storage's slots.
+TEST(MLXCacheKernelRun, ShapeGenericChainRunsEveryRowCount) {
+  using namespace ::mlx::core;
+  const CacheAttentionKernel k = generic_chain();
+  auto cache = flat_cache(3);
+  Runner r(cache, {&k});
+  int start = 0;
+  for (int rows : {1, 3, 2}) {
+    const float key = 10.0f * (start + 1);
+    const auto expected =
+        add(array(1.0f), Runner<MLXSequenceCache>::by_row(key, rows));
+    EXPECT_TRUE(allclose(r.step(start, key, 1, rows), expected, 1e-5f));
+    start += rows;
+    EXPECT_EQ(cache.length(), start);
   }
 }
 
@@ -384,7 +466,7 @@ TEST(MLXCacheKernelRun, LaunchesReadEarlierOutputs) {
 // cache as it was: the next call attends and publishes its write.
 TEST(MLXCacheKernelRun, FailedChainLeavesTheCacheUnchanged) {
   CacheAttentionKernel k = chain();
-  k.launches[0].inputs[0].shape = {kDim + 1};
+  k.launches[0].inputs[0].shape = exact_shape({kDim + 1});
   auto cache = flat_cache();
   Runner r(cache, {&k});
   EXPECT_ANY_THROW(r.step(0, 10.0f));
