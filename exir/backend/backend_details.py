@@ -1,11 +1,14 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2025-2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
 import copy
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -15,6 +18,33 @@ from executorch.exir._warnings import experimental
 
 from executorch.exir.backend.compile_spec_schema import CompileSpec
 from torch.export.exported_program import ExportedProgram
+
+
+@dataclass(frozen=True)
+class PartitionInfo:
+    """Method name, index within that method, and total partitions in this lowering batch."""
+
+    method_name: str = "forward"
+    index: int = 0
+    count: int = 1
+
+
+_current_partition = ContextVar(
+    "executorch_preprocess_partition", default=PartitionInfo()
+)
+
+
+def get_partition_info() -> PartitionInfo:
+    return _current_partition.get()
+
+
+@contextmanager
+def _partition_scope(method_name: str, index: int, count: int):
+    token = _current_partition.set(PartitionInfo(method_name, index, count))
+    try:
+        yield
+    finally:
+        _current_partition.reset(token)
 
 
 def enforcedmethod(func):
@@ -185,6 +215,7 @@ class BackendDetails(ABC):
 
 
         """
+        partition_count = sum(len(programs) for programs in edge_programs.values())
         preprocess_results = {}
         for method_name, programs in edge_programs.items():
             assert (
@@ -195,10 +226,13 @@ class BackendDetails(ABC):
                 programs
             ), f"Error: method {method_name} has {len(programs)} partitions but only {len(compile_specs_for_method)}"
             results_for_method = []
-            for program, compile_spec_for_program in zip(
-                programs, compile_specs_for_method
+            for index, (program, compile_spec_for_program) in enumerate(
+                zip(programs, compile_specs_for_method)
             ):
-                preprocess_result = cls.preprocess(program, compile_spec_for_program)
+                with _partition_scope(method_name, index, partition_count):
+                    preprocess_result = cls.preprocess(
+                        program, compile_spec_for_program
+                    )
                 results_for_method.append(preprocess_result)
 
             preprocess_results[method_name] = results_for_method

@@ -23,7 +23,11 @@ import torch
 import tosa_serializer as ts
 
 from executorch.backends.arm.common.arm_compile_spec import ArmCompileSpec
-from executorch.backends.arm.common.debug import debug_fail, debug_tosa_dump
+from executorch.backends.arm.common.debug import (
+    debug_fail,
+    debug_tosa_dump,
+    dump_tosa_debug_json,
+)
 from executorch.backends.arm.debug.schema import DebugHook
 from executorch.backends.arm.process_node import (
     process_call_function,
@@ -184,17 +188,16 @@ class TOSABackend(BackendDetails):
 
         if artifact_path:
             tag = arm_get_first_delegation_tag(edge_program.graph_module)
-            debug_tosa_dump(
-                binary,
-                artifact_path,
-                suffix="{}".format(f"_{tag}" if tag else "") + (f"_{tosa_spec}"),
-            )
-
-            if debug_hook is not None:
-                if debug_hook.mode == ArmCompileSpec.DebugMode.JSON:
-                    json_output = debug_hook.serialize()
-                    with open(f"{artifact_path}/debug.json", "w") as f:
-                        f.write(json_output)
+            if (
+                debug_hook is not None
+                and debug_hook.mode == ArmCompileSpec.DebugMode.JSON
+            ):
+                dump_tosa_debug_json(
+                    binary, artifact_path, tag, str(tosa_spec), debug_hook.serialize()
+                )
+            else:
+                suffix = f"_{tag}_{tosa_spec}" if tag else f"_{tosa_spec}"
+                debug_tosa_dump(binary, artifact_path, suffix)
 
         return PreprocessResult(processed_bytes=binary)
 
