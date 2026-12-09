@@ -1850,12 +1850,7 @@ class TestGroupPartitioner(unittest.TestCase):
                 self.assertEqual(
                     sorted(len(p.nodes) for p in partitions), partition_sizes
                 )
-                # The parent class builds dependency sets that this class does
-                # not use. Only what this class adds counts.
-                _, parent = peak_memory(
-                    CapabilityBasedPartitioner, graph_module, support
-                )
-                self.assertLess(peak - parent, budget)
+                self.assertLess(peak, budget)
 
     def test_group_merges_with_supported_user(self):
         graph = torch.fx.Graph()
