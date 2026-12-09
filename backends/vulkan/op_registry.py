@@ -627,7 +627,12 @@ def register_chooseqparams_cpp_ops():
     )
 
 
-@update_features(exir_ops.edge.torchao.choose_qparams_affine.default)
+@update_features(
+    [
+        exir_ops.edge.torchao.choose_qparams_affine.default,
+        exir_ops.edge.et_vk.choose_qparams_affine_for_linear.default,
+    ]
+)
 def register_torchao_choose_qparams_affine():
     return OpFeatures(
         inputs_storage=utils.CONTIGUOUS_ANY,

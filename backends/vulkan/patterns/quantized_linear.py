@@ -337,6 +337,46 @@ class QuantizedLinearMatch(PatternMatch):
         return input_shape[-2] == scales_shape[-1]
 
 
+def choose_qparams_used_only_by_dq8ca_linear(node: torch.fx.Node) -> bool:
+    if node.target != exir_ops.edge.torchao.choose_qparams_affine.default:
+        return False
+    if not node.users or not node.args or node.kwargs:
+        return False
+    input_node = node.args[0]
+    if not isinstance(input_node, torch.fx.Node):
+        return False
+    for getitem in node.users:
+        if (
+            getitem.target != operator.getitem
+            or len(getitem.args) != 2
+            or not isinstance(getitem.args[1], int)
+            or getitem.args[1] not in (0, 1)
+            or not getitem.users
+        ):
+            return False
+        qparam_arg_idx = 1 + getitem.args[1]
+        for consumer in getitem.users:
+            if (
+                consumer.target != exir_ops.edge.et_vk.linear_dq8ca_q4gsw.default
+                or len(consumer.args) < 3
+                or consumer.args[0] is not input_node
+                or consumer.args[qparam_arg_idx] is not getitem
+                or consumer.args.count(getitem) != 1
+                or consumer.kwargs
+            ):
+                return False
+    return True
+
+
+def mark_choose_qparams_for_linear(graph_module: torch.fx.GraphModule) -> int:
+    marked = 0
+    for node in graph_module.graph.nodes:
+        if choose_qparams_used_only_by_dq8ca_linear(node):
+            node.target = exir_ops.edge.et_vk.choose_qparams_affine_for_linear.default
+            marked += 1
+    return marked
+
+
 linear_anchor_nodes = {
     exir_ops.edge.aten.linear.default,
     exir_ops.edge.aten.mm.default,
