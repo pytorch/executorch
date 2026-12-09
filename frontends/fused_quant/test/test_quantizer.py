@@ -12,11 +12,13 @@ import executorch.exir.dialects.fused_quant.ops  # noqa: F401
 import torch
 from executorch.backends.test.program_builder import IrMode, ProgramBuilder
 from executorch.backends.transforms.fused_quant.graph_utils import (
+    is_dequantize_node,
     is_per_channel_quant_node,
     is_per_tensor_quant_node,
 )
 from executorch.backends.transforms.permute_pass_utils import get_arg
 from executorch.frontends.fused_quant.quantizer.quantizer import (
+    _duplicate_shared_dequantize,
     FusedQuantQuantizer,
     get_core_aten_quantizers,
     GroupedTransposedConvolutionQuantizer,
@@ -605,3 +607,129 @@ class ConfigForTest(unittest.TestCase):
         )
         self.assertTrue(is_per_tensor_quant_node(get_arg(small, "weight", fx.Node)))
         self.assertTrue(is_per_channel_quant_node(get_arg(large, "weight", fx.Node)))
+
+
+class UnobservedClaimTest(unittest.TestCase):
+    def test_node_reading_dequantize_is_claimed_and_fused(self) -> None:
+        program = _affine_dq_relu((2, 1), bounds=True, zero_point=True)
+        quantizer = OpQuantizer(
+            torch.ops.aten.relu.default,
+            torch.ops.fused_quant.relu.default,
+            QuantizationConfig(None, None, None, None),
+            activation_names=(),
+            other_names=("input",),
+        )
+        (relu,) = program.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.relu.default
+        )
+
+        quantizer.annotate(program.graph_module)
+        FusedQuantQuantizer([quantizer]).fuse(program)
+
+        self.assertTrue(relu.meta["custom"][QUANTIZED_KEY])
+        (fused,) = program.graph.find_nodes(
+            op="call_function", target=torch.ops.fused_quant.relu.default
+        )
+        self.assertEqual(fused.args[0].meta["val"].dtype, torch.int8)
+
+    def test_float_node_is_claimed_and_fused_without_qparams(self) -> None:
+        builder = ProgramBuilder(mode=IrMode.ATEN)
+        x = builder.placeholder("x", torch.randn(2, 4))
+        builder.output([builder.call_operator(torch.ops.aten.relu.default, (x,))])
+        program = builder.get_program()
+        quantizer = OpQuantizer(
+            torch.ops.aten.relu.default,
+            torch.ops.fused_quant.relu.default,
+            QuantizationConfig(None, None, None, None),
+            activation_names=(),
+            other_names=("input",),
+        )
+
+        quantizer.annotate(program.graph_module)
+
+        (relu,) = program.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.relu.default
+        )
+        self.assertTrue(relu.meta["custom"][QUANTIZED_KEY])
+        self.assertTrue(FusedQuantQuantizer([quantizer]).fuse(program))
+        (fused,) = program.graph.find_nodes(
+            op="call_function", target=torch.ops.fused_quant.relu.default
+        )
+        self.assertEqual(fused.args[0].meta["val"].dtype, torch.float32)
+        self.assertEqual(fused.meta["val"].dtype, torch.float32)
+
+
+def _shared_dq_program(affine: bool) -> ExportedProgram:
+    """x -> q -> dq -> {relu, sigmoid} -> add, with one dq shared by two users."""
+    builder = ProgramBuilder(mode=IrMode.ATEN)
+    x = builder.placeholder("x", torch.randn(2, 4))
+    if affine:
+        scale = builder.placeholder(
+            "scale", torch.full((1, 1), 0.05), input_kind=InputKind.CONSTANT_TENSOR
+        )
+        zp = builder.placeholder(
+            "zero_point",
+            torch.zeros((1, 1), dtype=torch.int32),
+            input_kind=InputKind.CONSTANT_TENSOR,
+        )
+        qparams = ([2, 4], scale, zp, torch.int8, -128, 127)
+        q = builder.call_operator(
+            torch.ops.torchao.quantize_affine.default, (x, *qparams)
+        )
+        dq = builder.call_operator(
+            torch.ops.torchao.dequantize_affine.default, (q, *qparams, torch.float32)
+        )
+    else:
+        qparams = (0.05, 0, -128, 127, torch.int8)
+        q = builder.call_operator(
+            torch.ops.quantized_decomposed.quantize_per_tensor.default, (x, *qparams)
+        )
+        dq = builder.call_operator(
+            torch.ops.quantized_decomposed.dequantize_per_tensor.default, (q, *qparams)
+        )
+    relu = builder.call_operator(torch.ops.aten.relu.default, (dq,))
+    sigmoid = builder.call_operator(torch.ops.aten.sigmoid.default, (dq,))
+    builder.output([builder.call_operator(torch.ops.aten.add.Tensor, (relu, sigmoid))])
+    return builder.get_program()
+
+
+class DuplicateSharedDequantizeTest(unittest.TestCase):
+    @parameterized.expand([("decomposed", False), ("affine", True)])
+    def test_splits_shared_dq_for_claimed_users(self, _name: str, affine: bool) -> None:
+        program = _shared_dq_program(affine)
+        (relu,) = program.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.relu.default
+        )
+        (sigmoid,) = program.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.sigmoid.default
+        )
+        relu.meta.setdefault("custom", {})[QUANTIZED_KEY] = True
+        sigmoid.meta.setdefault("custom", {})[QUANTIZED_KEY] = True
+
+        self.assertTrue(_duplicate_shared_dequantize(program.graph))
+        self.assertIsNot(relu.args[0], sigmoid.args[0])
+        for user in (relu, sigmoid):
+            dq = user.args[0]
+            self.assertIsInstance(dq, fx.Node)
+            self.assertTrue(is_dequantize_node(dq))
+            self.assertEqual(len(dq.users), 1)
+        # Already private: second call is a no-op.
+        self.assertFalse(_duplicate_shared_dequantize(program.graph))
+
+    def test_leaves_unclaimed_users_alone(self) -> None:
+        program = _shared_dq_program(affine=False)
+        (relu,) = program.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.relu.default
+        )
+        (sigmoid,) = program.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.sigmoid.default
+        )
+
+        self.assertFalse(_duplicate_shared_dequantize(program.graph))
+        self.assertIs(relu.args[0], sigmoid.args[0])
+
+        original_dq = relu.args[0]
+        relu.meta.setdefault("custom", {})[QUANTIZED_KEY] = True
+        self.assertTrue(_duplicate_shared_dequantize(program.graph))
+        self.assertIsNot(relu.args[0], original_dq)
+        self.assertIs(sigmoid.args[0], original_dq)
