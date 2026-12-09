@@ -11,6 +11,7 @@
 #include <executorch/runtime/core/device_allocator.h>
 #include <executorch/runtime/core/evalue.h>
 #include <executorch/runtime/core/exec_aten/exec_aten.h>
+#include <executorch/runtime/core/exec_aten/util/scalar_type_util.h>
 #include <executorch/runtime/executor/memory_manager.h>
 #include <executorch/runtime/executor/program.h>
 #include <executorch/runtime/platform/profiler.h>
@@ -160,11 +161,23 @@ NamedData* get_data_by_key(const char* key, Span<NamedData> entries) {
 #pragma GCC diagnostic ignored "-Wstringop-overread"
 #endif
 
-// Retrieve the buffer specified by the allocation_info
-ET_NODISCARD Result<void*> getMemPlannedPtr(
+namespace {
+
+bool isAligned(const void* ptr, size_t alignment) {
+  return (reinterpret_cast<uintptr_t>(ptr) & (alignment - 1)) == 0;
+}
+
+// Retrieve the buffer specified by the allocation_info, and check that it is
+// aligned to `alignment`, as tensor data of `scalar_type` requires. A
+// misaligned offset is an error in the program. An aligned offset into a
+// misaligned address means that the planned buffer supplied at runtime is
+// misaligned.
+ET_NODISCARD Result<void*> getAlignedMemPlannedPtr(
     const executorch_flatbuffer::AllocationDetails* allocation_info,
     size_t nbytes,
-    HierarchicalAllocator* allocator) {
+    HierarchicalAllocator* allocator,
+    size_t alignment,
+    [[maybe_unused]] ScalarType scalar_type) {
   ET_CHECK_OR_RETURN_ERROR(
       allocator != nullptr,
       InvalidState,
@@ -192,7 +205,43 @@ ET_NODISCARD Result<void*> getMemPlannedPtr(
         memory_offset_high,
         memory_offset_low);
   }
-  return allocator->get_offset_address(memory_id, memory_offset, nbytes);
+  Result<void*> planned_ptr =
+      allocator->get_offset_address(memory_id, memory_offset, nbytes);
+  if (!planned_ptr.ok() || isAligned(planned_ptr.get(), alignment)) {
+    return planned_ptr;
+  }
+  ET_CHECK_OR_RETURN_ERROR(
+      (memory_offset & (alignment - 1)) != 0,
+      InvalidArgument,
+      "Misaligned planned tensor data at %p: planned buffer %" PRIu32
+      " supplied at runtime is not aligned to the %" ET_PRIsize_t
+      " bytes that ScalarType %s requires",
+      planned_ptr.get(),
+      memory_id,
+      alignment,
+      ::executorch::runtime::toString(scalar_type));
+  ET_LOG(
+      Error,
+      "Misaligned planned tensor data at %p: offset %" ET_PRIsize_t
+      " in planned buffer %" PRIu32 " is not a multiple of the %" ET_PRIsize_t
+      " bytes that ScalarType %s requires",
+      planned_ptr.get(),
+      memory_offset,
+      memory_id,
+      alignment,
+      ::executorch::runtime::toString(scalar_type));
+  return Error::InvalidProgram;
+}
+
+} // namespace
+
+// Retrieve the buffer specified by the allocation_info
+ET_NODISCARD Result<void*> getMemPlannedPtr(
+    const executorch_flatbuffer::AllocationDetails* allocation_info,
+    size_t nbytes,
+    HierarchicalAllocator* allocator) {
+  return getAlignedMemPlannedPtr(
+      allocation_info, nbytes, allocator, /*alignment=*/1, ScalarType::Byte);
 }
 
 namespace {
@@ -245,6 +294,37 @@ ET_NODISCARD Error copyToDevice(
   return device_allocator->synchronize(device.index());
 }
 
+/// The alignment that tensor data must have, indexed by ScalarType value:
+/// alignof() of the C++ type, capped at alignof(std::max_align_t). The cap is
+/// the alignment that Program::load() requires of program data and that
+/// malloc() guarantees, so the runtime cannot promise more for constant
+/// segments or planned buffers. On targets where alignof(std::max_align_t) is
+/// 8, such as 32-bit Arm, it lowers the requirement for ComplexDouble from 16
+/// to 8. Zero marks a value that has no C++ type.
+constexpr uint8_t requiredAlignment(size_t type_alignment) {
+  return static_cast<uint8_t>(
+      type_alignment < alignof(std::max_align_t) ? type_alignment
+                                                 : alignof(std::max_align_t));
+}
+struct ScalarTypeAlignment {
+  uint8_t value[static_cast<size_t>(ScalarType::NumOptions)] = {};
+  constexpr ScalarTypeAlignment() {
+#define ET_SET_ALIGNMENT(ctype, name)            \
+  value[static_cast<size_t>(ScalarType::name)] = \
+      requiredAlignment(alignof(ctype));
+    ET_FORALL_SCALAR_TYPES(ET_SET_ALIGNMENT)
+#undef ET_SET_ALIGNMENT
+  }
+};
+constexpr ScalarTypeAlignment kScalarTypeAlignment;
+#define ET_CHECK_ALIGNMENT(ctype, name)                                    \
+  static_assert(                                                           \
+      kScalarTypeAlignment.value[static_cast<size_t>(ScalarType::name)] == \
+          requiredAlignment(alignof(ctype)),                               \
+      "Wrong alignment for ScalarType::" #name);
+ET_FORALL_SCALAR_TYPES(ET_CHECK_ALIGNMENT)
+#undef ET_CHECK_ALIGNMENT
+
 } // namespace
 
 ET_NODISCARD Result<void*> getTensorDataPtr(
@@ -257,6 +337,19 @@ ET_NODISCARD Result<void*> getTensorDataPtr(
   auto data_buffer_idx = s_tensor->data_buffer_idx();
   const executorch_flatbuffer::AllocationDetails* allocation_info =
       s_tensor->allocation_info();
+
+  // Kernels access tensor data through typed pointers, so the data must be
+  // aligned for the element type. Zero-byte tensors are never accessed.
+  const auto scalar_type = static_cast<ScalarType>(s_tensor->scalar_type());
+  const auto type_index = static_cast<uint8_t>(s_tensor->scalar_type());
+  ET_CHECK_OR_RETURN_ERROR(
+      type_index < sizeof(kScalarTypeAlignment.value) &&
+          kScalarTypeAlignment.value[type_index] != 0,
+      InvalidProgram,
+      "Invalid ScalarType %" PRIu8,
+      type_index);
+  const size_t alignment =
+      nbytes == 0 ? 1 : kScalarTypeAlignment.value[type_index];
 
   if (allocation_info != nullptr) {
     ET_CHECK_OR_RETURN_ERROR(
@@ -280,6 +373,15 @@ ET_NODISCARD Result<void*> getTensorDataPtr(
     // Constant value.
     if (allocation_info == nullptr) {
       NamedData* data = get_data_by_key(fqn, external_constants);
+      ET_CHECK_OR_RETURN_ERROR(
+          data == nullptr || isAligned(data->buffer.data(), alignment),
+          InvalidExternalData,
+          "Misaligned external tensor data at %p for '%s': not aligned to "
+          "the %" ET_PRIsize_t " bytes that ScalarType %s requires",
+          data->buffer.data(),
+          fqn,
+          alignment,
+          ::executorch::runtime::toString(scalar_type));
       if (data != nullptr) {
         return const_cast<void*>(data->buffer.data());
       }
@@ -305,7 +407,8 @@ ET_NODISCARD Result<void*> getTensorDataPtr(
         return err;
       }
       // Call load_into.
-      auto planned_ptr = getMemPlannedPtr(allocation_info, nbytes, allocator);
+      auto planned_ptr = getAlignedMemPlannedPtr(
+          allocation_info, nbytes, allocator, alignment, scalar_type);
       if (!planned_ptr.ok()) {
         return planned_ptr.error();
       }
@@ -331,6 +434,16 @@ ET_NODISCARD Result<void*> getTensorDataPtr(
     if (!const_data.ok()) {
       return const_data.error();
     }
+    ET_CHECK_OR_RETURN_ERROR(
+        isAligned(const_data.get(), alignment),
+        InvalidProgram,
+        "Misaligned constant tensor data at %p: data_buffer_idx %" PRIu32
+        " is not aligned to the %" ET_PRIsize_t
+        " bytes that ScalarType %s requires",
+        const_data.get(),
+        data_buffer_idx,
+        alignment,
+        ::executorch::runtime::toString(scalar_type));
 
     // The const_cast is 'ok' here because the program and runtime should
     // guarantee that this data is never modified.
@@ -338,7 +451,8 @@ ET_NODISCARD Result<void*> getTensorDataPtr(
 
     // Memory Planned, with initial state
   } else if (data_buffer_idx > 0 && allocation_info != nullptr) {
-    auto planned_ptr = getMemPlannedPtr(allocation_info, nbytes, allocator);
+    auto planned_ptr = getAlignedMemPlannedPtr(
+        allocation_info, nbytes, allocator, alignment, scalar_type);
     if (!planned_ptr.ok()) {
       return planned_ptr.error();
     }
@@ -365,7 +479,8 @@ ET_NODISCARD Result<void*> getTensorDataPtr(
 
     // Memory planned, no initial state
   } else if (data_buffer_idx == 0 && allocation_info != nullptr) {
-    return getMemPlannedPtr(allocation_info, nbytes, allocator);
+    return getAlignedMemPlannedPtr(
+        allocation_info, nbytes, allocator, alignment, scalar_type);
 
     // Pointer recived at runtime
   } else { // data_buffer_idx == 0 && allocation_info == nullptr,
