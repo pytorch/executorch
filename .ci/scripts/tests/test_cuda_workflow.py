@@ -215,14 +215,15 @@ class CudaWorkflowTest(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertIn(line, script)
 
-    def test_cuda_builds_take_the_node_driver_on_an_unpinned_v3(self):
+    def test_cuda_builds_take_the_node_driver_on_the_release_workflow(self):
         # This job used to pin linux_job_v2 to a test-infra SHA because that was
         # the only ref carrying driver-version / driver-download-url, and it
         # installed R615 for the 13.4 cell. On OSDC the driver belongs to the
         # node and a pod cannot replace it, so the job takes what the node has.
         job = WORKFLOW["jobs"]["test-cuda-builds"]
         self.assertEqual(
-            job["uses"], "pytorch/test-infra/.github/workflows/linux_job_v3.yml@main"
+            job["uses"],
+            "pytorch/test-infra/.github/workflows/linux_job_v3.yml@release/2.16",
         )
         for pin in ("test-infra-ref", "driver-version", "driver-download-url"):
             self.assertNotIn(pin, job["with"])
