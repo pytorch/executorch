@@ -303,6 +303,154 @@ def test_server_profile_in_first_system_block_only(role, with_tools):
     assert text.count(profile["tool_use_instruction"]) == int(with_tools)
 
 
+@pytest.mark.parametrize("start", ["developer", "system-developer", "system-user"])
+def test_developer_scope_has_one_tool_owner(start):
+    from executorch.examples.llm_server.python.protocol import ChatMessage
+
+    profile = {
+        "tool_schema_role": "developer",
+        "model_identity": "Model identity.",
+        "developer_identity": "Developer identity.",
+        "tool_use_instruction": "Use the listed tools.",
+    }
+    messages = []
+    if start != "developer":
+        messages.append(ChatMessage(role="system", content="Keep edit literal."))
+    if start != "system-user":
+        messages.append(ChatMessage(role="developer", content="First note."))
+    messages.extend(
+        [
+            ChatMessage(role="user", content="Say edit."),
+            ChatMessage(role="developer", content="Later note."),
+        ]
+    )
+    prompt = _bundled_template(system_profile=profile).render(
+        messages, tools=request({})["tools"]
+    )
+    system, owner, user, later, generation = prompt.split("<|eot|>")
+    assert system.startswith("<|start|>system<|message|>Model identity.")
+    assert ("Keep edit literal." in system) == (start != "developer")
+    assert system.endswith('# Valid recipients: "self", "user".')
+    assert owner.startswith("<|start|>developer<|message|>Developer identity.")
+    assert ("First note." in owner) == (start != "system-user")
+    assert '"name": "edit.edit", "description":' in owner
+    assert owner.endswith(
+        '</atem:function_calls>\n\nUse the listed tools.\n\n# Additional valid recipients: "edit.*".'
+    )
+    for marker in (
+        profile["model_identity"],
+        profile["developer_identity"],
+        profile["tool_use_instruction"],
+        "// Function schemas",
+        "# Additional valid recipients:",
+    ):
+        assert prompt.count(marker) == 1
+    assert user == "<|start|>user<|message|>Say edit."
+    assert later == "<|start|>developer<|message|>Later note."
+    assert generation == "<|start|>assistant"
+
+
+@pytest.mark.parametrize("hidden", ["none", "absent"])
+def test_developer_scope_without_active_tools(hidden):
+    template = _bundled_template(
+        system_profile={
+            "tool_schema_role": "developer",
+            "tool_use_instruction": "Use the listed tools.",
+        }
+    )
+    client, serving = client_for(" to=user<|message|>Done", template=template)
+    body = request({})
+    if hidden == "none":
+        body["tool_choice"] = "none"
+    else:
+        del body["tools"]
+    response = client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 200, response.text
+    system, user, generation = serving._runtime.prompts[0].text.split("<|eot|>")
+    assert system.endswith('# Valid recipients: "self", "user".')
+    for marker in (
+        "// Function schemas",
+        "<atem:",
+        "Use the listed tools.",
+        "# Additional valid recipients:",
+    ):
+        assert marker not in system
+    assert user == "<|start|>user<|message|>edit"
+    assert generation == "<|start|>assistant"
+
+
+def test_developer_scope_cannot_be_overridden_or_expand_registered_tools():
+    template = _bundled_template(system_profile={"tool_schema_role": "developer"})
+    client, serving = client_for(_atem("edit.extra", []), template=template)
+    body = request({})
+    response = client.post(
+        "/v1/chat/completions",
+        json={**body, "chat_template_kwargs": {"server_system_profile": {}}},
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_value"
+    assert not serving._runtime.prompts
+
+    response = client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "invalid_tool_output"
+    assert (
+        '# Additional valid recipients: "edit.*".' in serving._runtime.prompts[0].text
+    )
+
+
+def test_developer_scope_http_tool_call_and_replay():
+    template = _bundled_template(system_profile={"tool_schema_role": "developer"})
+    raw = " to=edit.edit<|message|>" + _atem("edit.edit", [("q", "07")])
+    answer = {"text": " to=user<|message|>Done"}
+    ids = [31, 47]
+    serving, runtime = _glimmer_serving(
+        [{"text": raw, "gen_ids": ids}, answer, answer], template=template
+    )
+    serving._tool_detector_cls = AtemToolCallDetector
+    client = TestClient(build_app(serving, "test-model"))
+    body = request({"properties": {"q": {"type": "string"}}})
+    body["tools"].append({"type": "function", "function": {"name": "ink.mix"}})
+
+    def complete(session):
+        response = client.post(
+            "/v1/chat/completions", json={**body, "session_id": session}
+        )
+        assert response.status_code == 200, response.text
+        return response_message(response, False)
+
+    message, finish = complete("warm")
+    assert finish == "tool_calls"
+    (call,) = message["tool_calls"]
+    assert call["function"]["name"] == "edit"
+    assert json.loads(call["function"]["arguments"]) == {"q": "07"}
+    prefix = runtime.prompts[0].text
+    system, owner, user, generation = prefix.split("<|eot|>")
+    assert system.endswith('# Valid recipients: "self", "user".')
+    assert owner.startswith("<|start|>developer<|message|>")
+    schemas = owner.split("// Function schemas\n")[1].split("\n\n")[0]
+    assert [json.loads(line)["name"] for line in schemas.splitlines()] == [
+        "edit.edit",
+        "ink.mix",
+    ]
+    assert user == "<|start|>user<|message|>edit"
+    assert generation == "<|start|>assistant"
+
+    body["messages"].extend(
+        [message, {"role": "tool", "tool_call_id": call["id"], "content": "OK"}]
+    )
+    suffix = '<|eot|><|start|>tool edit.edit<|message|><tool_output name="edit.edit">\nOK\n</tool_output><|eot|><|start|>assistant'
+    for session in ("warm", "cold"):
+        reply, finish = complete(session)
+        assert (reply["content"], finish) == ("Done", "stop")
+    assert runtime.prompts[1].segments == [
+        {"text": prefix},
+        {"ids": ids},
+        {"text": suffix},
+    ]
+    assert runtime.prompts[2].text == prefix + raw + suffix
+
+
 @pytest.mark.parametrize("preserve, wire", [(False, "lookup.lookup"), (True, "lookup")])
 def test_external_template_keeps_muse_tool_naming(monkeypatch, preserve, wire):
     from executorch.examples.llm_server.python.protocol import ChatMessage

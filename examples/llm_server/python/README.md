@@ -273,6 +273,11 @@ launcher's usual template.
 {"model_identity": "You are a museum guide.", "tool_use_instruction": "Use the catalog to look up an exhibit."}
 ```
 
+For templates that support it, an operator can set `tool_schema_role` to
+`"developer"` instead of the default `"system"`. An optional `developer_identity` is valid only with developer
+placement. These are rendering hints for templates that support them; the
+request's tool list and validation are unchanged.
+
 A template can read these strings from `server_system_profile`; it controls
 whether and where they appear. Neither the profile nor the template is chosen
 from `chat_template_kwargs` on a request. This configures prompt text, not tool

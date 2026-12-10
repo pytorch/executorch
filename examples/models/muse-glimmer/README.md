@@ -227,6 +227,23 @@ only when tools are shown. With no configuration the prompt is unchanged.
 An external template keeps the selected tool-name policy and must render the
 model’s ATEM protocol if tool calling is enabled.
 
+To place tool schemas in a distinct developer block, set `tool_schema_role` to
+`"developer"` in the server profile. `model_identity` and the general recipient
+guide stay in system. The developer instructions, optional `developer_identity`,
+tool definitions, tool-use instruction, and tool recipients appear together.
+For example:
+
+```json
+{"model_identity": "You are a museum guide.", "tool_schema_role": "developer", "developer_identity": "Exhibit catalog assistant.", "tool_use_instruction": "Consult the catalog for exhibit dates."}
+```
+
+The template uses the first message if it is developer, or the developer message
+immediately following an initial system message. If neither is present and tools
+are shown, it inserts a developer block at that position; later instructions stay
+in place. `tool_choice: "none"` hides the tool sections. This option only affects
+prompt layout, not which functions can be called. Omitting it preserves the
+existing layout.
+
 ## Off-graph KV cache and batching
 
 The off-graph path keeps KV cache state in the runtime rather than inside the
