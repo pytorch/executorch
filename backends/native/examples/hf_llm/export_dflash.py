@@ -4,15 +4,17 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Export a DFlash draft GGUF to a .ptn that runs beside its target's.
+"""Export a DFlash or DFlash2 draft GGUF to a .ptn that runs beside its target's.
 
 The package's ``draft_forward`` takes a block per owner, ``[anchor, mask, ...]``
 of the trained block size, embeds it with the target's token embeddings, and
 runs the draft layers over the draft's own off-graph KV cache, which holds the
 projected hidden states the target tapped at the base values the metadata's
 ``dflash.target_taps`` names (``blk.{i}.inp``, the input of decoder layer i). It
-returns, for each of the block's first N proposal rows, the target output
-head's most likely token as the row's one candidate, with a score of zero:
+returns the top-k candidates of the block's first N proposal rows under the
+target's output head, with the candidate selector's transition scores, as the
+MLX draft does. A DFlash draft has no selector: its one candidate a row is the
+head's most likely token, with a score of zero.
 
     draft_tokens   [owners, block]           Long
     target_hidden  [1, context, taps * dim]  new context rows, owner by owner
@@ -22,7 +24,7 @@ head's most likely token as the row's one candidate, with a score of zero:
                                               cache: each owner's context rows,
                                               then its block
     proposal_rows  [N]                        only its length is read
-    -> candidate_ids [owners, N, 1] Long, scores [owners, N, 1, 1]
+    -> candidate_ids [owners, N, top_k] Long, scores [owners, N, top_k, top_k]
 
 The cache is a cell cache whose geometry the metadata carries, with a DFlash
 block of ``dflash.block_size``: a runner declares each step's rows in
@@ -49,6 +51,7 @@ from collections import Counter
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from executorch.backends.native.custom_ops import rope_op
 from executorch.backends.native.examples.hf_llm.annotations import LLM_VERSION
 from executorch.backends.native.examples.hf_llm.source_metadata import (
@@ -64,12 +67,16 @@ from executorch.backends.native.serialization.schema import (
     TensorMeta,
 )
 
-# TODO: The DFlash draft model and the GGUF draft loader come from the Muse
-# Glimmer example. Move them into a model-agnostic DFlash module that example
-# also uses, test this exporter on another base's DFlash draft, and accept
-# safetensors drafts as well as GGUF.
+# TODO: The DFlash draft model, its candidate selector and the GGUF draft
+# loader come from the Muse Glimmer example. Move them into a model-agnostic
+# DFlash module that example also uses, test this exporter on another base's
+# DFlash draft, and accept safetensors drafts as well as GGUF.
 from executorch.examples.models.muse_glimmer.loaders.dflash_loader import (
     load_dflash_gguf,
+)
+from executorch.examples.models.muse_glimmer.model.dflash2 import (
+    CandidateSelector,
+    DFlashGroupedConv,
 )
 from executorch.examples.models.muse_glimmer.model.dflash_model import (
     DFlashConfig,
@@ -348,8 +355,70 @@ def load_base_head(
     return module.eval()
 
 
+def _conv_prepare(
+    conv: DFlashGroupedConv, x: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """DFlashGroupedConv.prepare over [owners, block, dim] in tensors of at
+    most four dims, which every engine takes: a side's coefficients are
+    [owners, block, taps, groups]."""
+    width = conv.taps * conv.num_groups
+    projected = conv.kernel_projection(x)
+    sides = [
+        projected[..., side * width : (side + 1) * width].unflatten(
+            -1, (conv.taps, conv.num_groups)
+        )
+        for side in (0, 1)
+    ]
+    return _convolve(conv, x, sides[0], 0), sides[1]
+
+
+def _convolve(
+    conv: DFlashGroupedConv, x: torch.Tensor, delta: torch.Tensor, side: int
+) -> torch.Tensor:
+    """DFlashGroupedConv._convolve, one tap at a time: each tap shifts the
+    block's rows by its index within each owner's block."""
+    blocks = x.float().unflatten(-1, (conv.num_groups, conv.group_size))
+    base = (
+        conv.base_kernel[side].float().view(conv.taps, conv.num_groups, conv.group_size)
+    )
+    output = (base[0] + delta[:, :, 0, :, None].float()) * blocks
+    for tap in range(1, conv.taps):
+        shifted = F.pad(blocks, (0, 0, 0, 0, tap, 0))[:, : x.shape[1]]
+        output = output + (base[tap] + delta[:, :, tap, :, None].float()) * shifted
+    return output.flatten(-2).to(x.dtype)
+
+
 def _feed_forward(layer: DFlashDecoderLayer, x: torch.Tensor) -> torch.Tensor:
-    return layer.mlp(layer.post_attention_layernorm(x))
+    h = layer.post_attention_layernorm(x)
+    if layer.mlp_conv is None:
+        return layer.mlp(h)
+    h, coefficients = _conv_prepare(layer.mlp_conv, h)
+    return _convolve(layer.mlp_conv, layer.mlp(h), coefficients, 1)
+
+
+def _select(
+    selector: CandidateSelector,
+    candidate_ids: torch.Tensor,
+    unary: torch.Tensor,
+    hidden: torch.Tensor,
+    anchors: torch.Tensor,
+) -> torch.Tensor:
+    """CandidateSelector.forward, gathering codebook rows by the candidates and
+    anchors themselves rather than by a concatenation of the two, so that an
+    engine can bound every gather by its source, and shifting the gathered
+    rows without an empty slice when one row proposes."""
+    successors = selector.successor_codebook(candidate_ids)
+    anchor = selector.predecessor_codebook(anchors)[:, None, None]
+    predecessors = torch.cat(
+        (
+            anchor.expand(-1, 1, selector.top_k, -1),
+            selector.predecessor_codebook(candidate_ids),
+        ),
+        dim=1,
+    )[:, : candidate_ids.shape[1]]
+    projected = selector.hidden_projection(hidden)
+    pair_scores = (predecessors * projected[:, :, None]) @ successors.transpose(-1, -2)
+    return unary.float()[:, :, None] + pair_scores.float()
 
 
 class DFlashDraftMethod(nn.Module):
@@ -360,8 +429,6 @@ class DFlashDraftMethod(nn.Module):
     ) -> None:
         super().__init__()
         config = draft.config
-        if config.selector_top_k or config.conv_kernel_size:
-            raise ValueError("only DFlash drafts, without a candidate selector, export")
         # Context K/V live in the off-graph cache, not in these buffers.
         for layer in draft.layers:
             if hasattr(layer.self_attn, "kv_cache"):
@@ -399,24 +466,44 @@ class DFlashDraftMethod(nn.Module):
         ctx = self.draft.hidden_norm(self.draft.fc(target_hidden))
         cache_positions = positions[kv_order][:, None]
         for layer_id, layer in enumerate(self.draft.layers):
+            h = layer.input_layernorm(x)
+            conv = layer.attention_conv
+            if conv is not None:
+                h, coefficients = _conv_prepare(conv, h)
             h = self._attend(
                 layer_id,
                 layer.self_attn,
-                layer.input_layernorm(x).reshape(1, owners * block, -1),
+                h.reshape(1, owners * block, -1),
                 ctx,
                 positions[None],
                 self.inv_freq,
                 kv_order,
                 cache_positions,
             )
-            x = x + h.reshape(owners, block, -1)
+            h = h.reshape(owners, block, -1)
+            if conv is not None:
+                h = _convolve(conv, h, coefficients, 1)
+            x = x + h
             x = x + _feed_forward(layer, x)
 
         hidden = self.draft.norm(x)[:, 1 : 1 + proposal_rows.shape[0]]
-        best, candidate_ids = torch.topk(self.head(hidden), 1, dim=-1)
-        # Zero scores computed from the logits, with no new fill op.
-        best = best.float()
-        return candidate_ids, (best - best)[..., None]
+        if self.draft.candidate_selector is None:
+            best, candidate_ids = torch.topk(self.head(hidden), 1, dim=-1)
+            # Zero scores computed from the logits, with no new fill op.
+            best = best.float()
+            return candidate_ids, (best - best)[..., None]
+        logits = self.head(hidden) * config.output_multiplier
+        softcap = config.final_logit_softcapping
+        if softcap is not None:
+            logits = torch.tanh(logits / softcap) * softcap
+        unary, candidate_ids = torch.topk(logits, config.selector_top_k, dim=-1)
+        return candidate_ids, _select(
+            self.draft.candidate_selector,
+            candidate_ids,
+            unary,
+            hidden,
+            draft_tokens[:, 0],
+        )
 
     @staticmethod
     def _attend(
@@ -477,6 +564,7 @@ def draft_metadata(config: DFlashConfig, max_context: int) -> dict[str, object]:
             TARGET_TAPS_KEY: draft_taps(config),
             MAX_CONTEXT_KEY: max_context,
         }
+        | ({SELECTOR_TOP_K_KEY: config.selector_top_k} if config.selector_top_k else {})
     )
 
 
@@ -622,6 +710,15 @@ def load_draft_method(
     head = load_base_head(base_ptn, base_keys, config)
     # A draft GGUF records no vocabulary; the draft's is its base's.
     vocab_size = head.embed.num_embeddings
+    selector = draft.candidate_selector
+    if selector is not None and (
+        selector.successor_codebook.num_embeddings != vocab_size
+    ):
+        raise ValueError(
+            "the draft's candidate selector covers "
+            f"{selector.successor_codebook.num_embeddings} tokens, its base "
+            f"{vocab_size}"
+        )
     if not 0 <= config.mask_token_id < vocab_size:
         raise ValueError(
             f"the draft's mask token {config.mask_token_id} is outside the "
@@ -689,7 +786,9 @@ def check_imports(draft_ptn: str, base_ptn: str, base_keys: dict[str, str]) -> N
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--draft_gguf", required=True, help="DFlash draft GGUF")
+    parser.add_argument(
+        "--draft_gguf", required=True, help="DFlash or DFlash2 draft GGUF"
+    )
     parser.add_argument(
         "--target_ptn",
         required=True,
