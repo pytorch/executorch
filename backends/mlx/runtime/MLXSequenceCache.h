@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -130,12 +131,17 @@ class AttentionLayer {
       std::optional<detail::CachedMask>& mask) = 0;
 
   // Staging (MLXCacheStaging): update_and_attend(), except that `attention`
-  // may attend over the written storage before it is published; nothing is
-  // published if it throws.
+  // may attend over the written storage, and that the write is published only
+  // by the result's keep(), which does not throw; nothing is published if it
+  // throws.
   virtual bool can_stage() const {
     return false;
   }
-  virtual Tensor attend_staged(
+  struct StagedWrite {
+    Tensor output;
+    std::function<void()> keep;
+  };
+  virtual StagedWrite attend_staged(
       int /*position*/,
       const Tensor& /*q*/,
       const KV& /*incoming*/,
@@ -949,7 +955,7 @@ class KVAttentionLayer final : public AttentionLayer {
   bool can_stage() const override {
     return policy_->stages();
   }
-  Tensor attend_staged(
+  StagedWrite attend_staged(
       int position,
       const Tensor& q,
       const KV& incoming,
@@ -980,21 +986,22 @@ class KVAttentionLayer final : public AttentionLayer {
       const KV& kv = staged.buffers();
       return StagedView{kv.k, kv.v, position, window};
     }();
-    std::optional<Tensor> output = attention(view);
+    std::optional<Tensor> output = attention(view, q);
     if (!output && staged.compressed()) {
       // No chain reads the codes: one over floats may attend the rows they
       // decode to, a full layer's [0, end). MLX is lazy, so the decode costs
       // nothing when no chain takes it.
       const KV kv = *staged.read(0, position + incoming.k.shape(2), s);
-      output = attention(StagedView{kv.k, kv.v, position, window});
+      output = attention(StagedView{kv.k, kv.v, position, window}, q);
     }
     if (!output) {
       output = policy_->attend_stored(
           staged, position, incoming.k.shape(2), q, scale, s, mask);
     }
     static_assert(std::is_nothrow_move_assignable_v<Storage>);
-    storage_ = std::move(staged);
-    return *output;
+    return {*output, [this, staged = std::move(staged)]() mutable noexcept {
+              storage_ = std::move(staged);
+            }};
   }
 
   std::shared_ptr<const KVAttentionPolicy> policy_;
@@ -1228,6 +1235,27 @@ class MLXSequenceCache final : public cache::Cache,
       float scale,
       StreamOrDevice s,
       const StagedAttention& attention) override {
+    auto staged = stage(layer, positions, q, k, v, scale, s, attention);
+    if (!staged) {
+      return std::nullopt;
+    }
+    staged->keep();
+    return std::move(staged->output);
+  }
+
+  // attend_staged() but for publishing the write, which the result's keep()
+  // does, as attend_staged() would have; it does not throw. A batched step
+  // stages each of its sequences before it keeps any.
+  using Staged = sequence::AttentionLayer::StagedWrite;
+  std::optional<Staged> stage(
+      int layer,
+      const std::vector<int32_t>& positions,
+      const Tensor& q,
+      const Tensor& k,
+      const Tensor& v,
+      float scale,
+      StreamOrDevice s,
+      const StagedAttention& attention) {
     const size_t l = checked_layer(layer);
     if (!layers_[l].attention->can_stage()) {
       return std::nullopt;
@@ -1235,7 +1263,7 @@ class MLXSequenceCache final : public cache::Cache,
     const sequence::KV incoming{k, v};
     const auto update = validated(l, positions, q, incoming, scale);
     check_update(l, positions.front(), incoming, update);
-    Tensor output = layers_[l].attention->attend_staged(
+    auto write = layers_[l].attention->attend_staged(
         positions.front(),
         q,
         incoming,
@@ -1244,8 +1272,12 @@ class MLXSequenceCache final : public cache::Cache,
         s,
         cached_mask_,
         attention);
-    advance(l, update);
-    return output;
+    return Staged{
+        std::move(write.output),
+        [this, l, update, keep = std::move(write.keep)]() noexcept {
+          keep();
+          advance(l, update);
+        }};
   }
 
  private:
