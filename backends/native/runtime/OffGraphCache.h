@@ -26,9 +26,13 @@
 
 namespace ptn {
 
+// The package metadata of a DFlash draft's block length.
+inline constexpr const char* kDFlashBlockSizeKey = "dflash.block_size";
+
 // The cache geometry a method's update_and_attend calls need: one layer per
 // cache id, shaped like its K, with the sliding window (or none) the package's
-// metadata gives it. nullopt if the method makes no such calls. Throws
+// metadata gives it, and its DFlash block length if the metadata gives one
+// (kDFlashBlockSizeKey). nullopt if the method makes no such calls. Throws
 // std::runtime_error when the calls or the metadata disagree, or the metadata
 // has no windows.
 inline std::optional<executorch::extension::llm::cache::CacheGeometry>
@@ -128,6 +132,15 @@ offgraph_cache_geometry(const Method& method, const Package& package) {
     if (window > 0) {
       layer.policy = {cache::LayerPolicy::Kind::Ring, static_cast<int>(window)};
     }
+  }
+  if (const std::optional<int64_t> block =
+          package.metadata_int(kDFlashBlockSizeKey)) {
+    if (*block < 0 || *block > std::numeric_limits<int>::max()) {
+      throw std::runtime_error(
+          std::string("package metadata gives an invalid ") +
+          kDFlashBlockSizeKey);
+    }
+    geometry.dflash_block_size = static_cast<int>(*block);
   }
   return geometry;
 }
