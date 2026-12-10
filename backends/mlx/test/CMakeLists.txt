@@ -248,6 +248,42 @@ if(EXECUTORCH_MLX_ENABLE_SANITIZERS)
   )
 endif()
 
+# Generated cache kernel sources to compile into a test of their own, relative
+# to the ExecuTorch root: each must build and register its chains. CI names the
+# checked-in ones, which the backend does not build in.
+set(ET_MLX_TEST_CACHE_KERNEL_SOURCES
+    ""
+    CACHE STRING
+          "Generated cache kernel sources to build into mlx_cache_kernel_sources_test"
+)
+if(ET_MLX_TEST_CACHE_KERNEL_SOURCES)
+  set(_mlx_test_cache_kernel_sources)
+  foreach(_src IN LISTS ET_MLX_TEST_CACHE_KERNEL_SOURCES)
+    get_filename_component(_src "${_src}" ABSOLUTE BASE_DIR "${EXECUTORCH_ROOT}")
+    list(APPEND _mlx_test_cache_kernel_sources "${_src}")
+  endforeach()
+  list(LENGTH _mlx_test_cache_kernel_sources _mlx_test_cache_kernel_source_count)
+  et_cxx_test(
+    mlx_cache_kernel_sources_test
+    SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/mlx_cache_kernel_sources_test.cpp
+    ${_mlx_test_cache_kernel_sources}
+    EXTRA_LIBS
+    mlxdelegate
+    mlx_schema
+    mlx
+    extension_llm_cache
+  )
+  target_include_directories(
+    mlx_cache_kernel_sources_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../runtime
+  )
+  target_compile_definitions(
+    mlx_cache_kernel_sources_test
+    PRIVATE
+      ET_MLX_TEST_CACHE_KERNEL_SOURCE_COUNT=${_mlx_test_cache_kernel_source_count}
+  )
+endif()
+
 et_cxx_test(
   mlx_batch_control_test
   SOURCES
