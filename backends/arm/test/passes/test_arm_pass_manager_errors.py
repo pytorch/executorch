@@ -7,8 +7,8 @@ import pytest
 
 import torch
 
-from executorch.backends.arm._passes.arm_pass_manager import (
-    _ExportedProgramGraphPassAdapter,
+from executorch.backends.transforms.exported_program_graph_pass import (
+    ExportedProgramGraphPassAdapter,
 )
 from executorch.exir.pass_manager import ExportedProgramPassManager, PassType
 from torch.fx import GraphModule
@@ -26,8 +26,8 @@ def test_exported_program_adapter_preserves_pass_names_in_errors() -> None:
 
     exported_program = torch.export.export(torch.nn.ReLU(), (torch.randn(2, 3),))
     passes: list[PassType] = [
-        _ExportedProgramGraphPassAdapter(successful_pass),
-        _ExportedProgramGraphPassAdapter(failing_pass),
+        ExportedProgramGraphPassAdapter(successful_pass),
+        ExportedProgramGraphPassAdapter(failing_pass),
     ]
 
     with pytest.raises(Exception) as error:

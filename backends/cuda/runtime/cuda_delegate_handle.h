@@ -12,6 +12,7 @@
 #include <executorch/backends/aoti/slim/core/slim_tensor.h>
 #include <executorch/extension/cuda/device_guard.h>
 #include <executorch/extension/cuda/runtime_api.h>
+#include <executorch/runtime/core/result.h>
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -65,6 +66,16 @@ using AOTInductorModelContainerGetConstantFromFoldedFunc =
         aoti::AOTInductorModelContainerHandle container_handle,
         size_t idx,
         bool* from_folded);
+// Lists the constants as a C array that the container owns until its next
+// call. Unlike AOTInductorModelContainerExtractConstantsMap, which fills a
+// caller's std::unordered_map, it works when the AOTI library uses another C++
+// standard library, as a MinGW-built library loaded by an MSVC runtime does.
+using AOTInductorModelContainerExtractConstantsMapEntriesFunc =
+    aoti::AOTIRuntimeError (*)(
+        aoti::AOTInductorModelContainerHandle container_handle,
+        const aoti::AOTInductorConstantMapEntry** entries,
+        size_t* num_entries,
+        bool use_inactive);
 struct CudaWeightStorage {
   void* data{nullptr};
   size_t nbytes{0};
@@ -296,11 +307,40 @@ struct CudaGraphState {
 struct CudaDelegateHandle : public aoti::AOTIDelegateHandle {
   // AOTI's run() records a completion event on the stream and queries it at
   // the start of the next run. Captured into a CUDA graph, that record belongs
-  // to the graph, so the first run() after the graph is dropped (to recapture
-  // against moved KV storage) fails the query. The single-threaded entry point
-  // skips the event, and a CUDA-graph method runs single-threaded by design.
-  // Null when the .so does not export it; run() is used then.
+  // to the graph, so every later run() fails the query, whether this backend
+  // captured the graph or a caller recorded the call into one of its own. The
+  // single-threaded entry point skips the event. It cannot follow a run() of
+  // the container's one model, which run() leaves pending, so every call uses
+  // it, as torch's AOTI runner can for CUDA graphs. The container's locking is
+  // not needed: running one method on two threads at once is not supported, as
+  // a Module is not thread-safe. Null when the .so does not export it; run() is
+  // used then, and calls inside a capture the backend did not start are
+  // refused.
   aoti::AOTInductorModelContainerRunFunc run_single_threaded{nullptr};
+
+  // The single-threaded entry point does not wait for the previous run, as
+  // run() does on the host. So each call outside a capture makes its stream
+  // wait for this event, which the previous such call recorded on its stream,
+  // also when that call failed, and calls of a method on different streams
+  // stay in order. Null until the first call records it. A call recorded into
+  // a caller's CUDA graph neither waits for nor records it, so a caller that
+  // replays that graph has to order the replays against other calls of the
+  // method itself.
+  cudaEvent_t last_run_done{nullptr};
+
+  // AOTI folds the program's constants in its first run and waits on an event
+  // there, which a capture does not allow, so calls inside a capture the
+  // backend did not start are refused until a call has succeeded.
+  bool has_run{false};
+
+  // Names a constant of the program in host memory, which a CUDA graph would
+  // fix at its value from the recorded call, or says that the constants could
+  // not be listed. Empty when every constant is on the device.
+  std::string host_constants;
+
+  // The device the method was loaded on, where its AOTI container, event and
+  // memory live. Each call selects it and then restores the caller's device.
+  int run_device{-1};
 
   // Extra AOTI metadata used to validate per-FQN weights before binding.
   AOTInductorModelContainerGetConstantDtypeFunc get_constant_dtype{nullptr};
@@ -313,6 +353,9 @@ struct CudaDelegateHandle : public aoti::AOTIDelegateHandle {
   AOTInductorModelContainerGetConstantTypeFunc get_constant_type{nullptr};
   AOTInductorModelContainerGetConstantFromFoldedFunc get_constant_from_folded{
       nullptr};
+  // Null when the library predates it (torch < 2.13).
+  AOTInductorModelContainerExtractConstantsMapEntriesFunc
+      extract_constants_map_entries{nullptr};
 
   // The per-thread stream. Nothing owns it: the value is a fixed sentinel the
   // driver resolves to a different stream on each host thread, so releasing the
@@ -355,6 +398,77 @@ struct CudaDelegateHandle : public aoti::AOTIDelegateHandle {
   // rounded up to 64, which cannot tell two nearby geometries apart.
   std::unordered_map<std::string, std::vector<int64_t>> offgraph_kv_sizes;
 };
+
+// Whether the program's constants include off-graph KV storage, which only a
+// runtime cache can supply. Read from the program itself, so it holds whether
+// or not the caller passed a cache.
+inline runtime::Result<bool> requires_offgraph_kv_storage(
+    const CudaDelegateHandle& handle) {
+  if (!handle.get_num_constants || !handle.get_constant_original_fqn) {
+    return false;
+  }
+  size_t count = 0;
+  ET_CHECK_OK_OR_RETURN_ERROR(
+      handle.get_num_constants(handle.container_handle, &count));
+  for (size_t index = 0; index < count; ++index) {
+    const char* fqn = nullptr;
+    ET_CHECK_OK_OR_RETURN_ERROR(
+        handle.get_constant_original_fqn(handle.container_handle, index, &fqn));
+    if (fqn != nullptr &&
+        std::string_view(fqn).substr(0, kOffGraphKVFqnPrefix.size()) ==
+            kOffGraphKVFqnPrefix) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Names a constant of the program in host memory, or says that the constants
+// could not be listed, since unknown counts as host memory. Empty when every
+// constant is on the device.
+inline std::string describe_host_constants(const CudaDelegateHandle& handle) {
+  const char* unlisted = "its constants could not be listed";
+  if (handle.extract_constants_map_entries != nullptr) {
+    const aoti::AOTInductorConstantMapEntry* entries = nullptr;
+    size_t count = 0;
+    if (handle.extract_constants_map_entries(
+            handle.container_handle,
+            &entries,
+            &count,
+            /*use_inactive=*/false) != runtime::Error::Ok) {
+      return unlisted;
+    }
+    for (size_t i = 0; i < count; ++i) {
+      if (reinterpret_cast<const aoti::slim::SlimTensor*>(entries[i].handle)
+              ->is_cpu()) {
+        return std::string("constant '") + entries[i].name +
+            "' is in host memory";
+      }
+    }
+    return "";
+  }
+#ifndef _WIN32
+  // A library from torch older than 2.13 has only the map call. On Windows
+  // the MinGW-built library would corrupt the MSVC runtime's map.
+  if (handle.extract_constants_map != nullptr) {
+    std::unordered_map<std::string, aoti::AtenTensorHandle> constants;
+    if (handle.extract_constants_map(
+            handle.container_handle,
+            reinterpret_cast<aoti::AOTInductorConstantMapHandle>(&constants),
+            /*use_inactive=*/false) != runtime::Error::Ok) {
+      return unlisted;
+    }
+    for (const auto& [fqn, tensor] : constants) {
+      if (reinterpret_cast<const aoti::slim::SlimTensor*>(tensor)->is_cpu()) {
+        return "constant '" + fqn + "' is in host memory";
+      }
+    }
+    return "";
+  }
+#endif
+  return "its constants could not be listed (re-export the model with torch "
+         "2.13 or newer)";
+}
 
 } // namespace cuda
 } // namespace backends

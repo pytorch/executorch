@@ -46,9 +46,6 @@
 #include <executorch/extension/module/bundled_module.h>
 #include <executorch/extension/module/module.h>
 #include <executorch/extension/pybindings/pybindings_cuda.h>
-#ifdef EXECUTORCH_PYBINDINGS_CUDA
-#include <executorch/extension/cuda/caller_stream.h>
-#endif
 #include <executorch/extension/pybindings/pybindings_data_loader.h>
 #include <executorch/extension/pybindings/pybindings_dlpack.h>
 #include <executorch/extension/pybindings/pybindings_executorch_result.h>
@@ -728,38 +725,153 @@ struct RuntimeErrorScope final {
   std::unique_ptr<PendingLogs> logs_;
 };
 
+// The Python type of a call's tensor outputs. ATen bindings always return
+// torch tensors.
+enum class PortableTensorOutput { Torch, ExecuTorch };
+
 #ifndef USE_ATEN_LIB
 constexpr char kTensorOutputEnvironmentVariable[] =
     "EXECUTORCH_PYBINDINGS_TENSOR_OUTPUT";
 
-enum class PortableTensorOutput { Torch, ExecuTorch };
+constexpr char kTensorOutputWarning[] =
+    "ExecuTorch returns torch.Tensor outputs for a call whose tensor inputs "
+    "are not torch.Tensor. A future release will return ExecuTorchResult "
+    "outputs for such a call. To keep torch.Tensor outputs, pass torch.Tensor "
+    "inputs. To choose the type for every call, set "
+    "EXECUTORCH_PYBINDINGS_TENSOR_OUTPUT to torch or executorch before "
+    "importing ExecuTorch. With executorch, PyTorch is not loaded.";
 
-PortableTensorOutput& portable_tensor_output() {
-  static PortableTensorOutput output = PortableTensorOutput::Torch;
+// Set from EXECUTORCH_PYBINDINGS_TENSOR_OUTPUT when the extension loads.
+std::optional<PortableTensorOutput>& tensor_output_override() {
+  static std::optional<PortableTensorOutput> output;
   return output;
 }
 
 void configure_portable_tensor_output() {
   const char* value = std::getenv(kTensorOutputEnvironmentVariable);
-  if (value != nullptr && std::strcmp(value, "executorch") == 0) {
-    portable_tensor_output() = PortableTensorOutput::ExecuTorch;
+  if (value == nullptr) {
     return;
   }
-  if (value != nullptr && std::strcmp(value, "torch") != 0) {
+  if (std::strcmp(value, "executorch") == 0) {
+    tensor_output_override() = PortableTensorOutput::ExecuTorch;
+    return;
+  }
+  if (std::strcmp(value, "torch") != 0) {
     throw py::value_error(
         std::string(kTensorOutputEnvironmentVariable) +
         " must be either 'torch' or 'executorch', but was '" + value + "'");
   }
-  try {
-    py::module_::import("torch");
-    (void)loaded_torch_module();
-    portable_tensor_output() = PortableTensorOutput::Torch;
-  } catch (py::error_already_set& error) {
-    if (value != nullptr || !error.matches(PyExc_ImportError)) {
-      throw;
-    }
-    portable_tensor_output() = PortableTensorOutput::ExecuTorch;
+  py::module_::import("torch");
+  tensor_output_override() = PortableTensorOutput::Torch;
+}
+
+// Points a warning at the code that called ExecuTorch rather than at
+// ExecuTorch's own Python wrappers, such as Method.execute.
+int caller_stacklevel() {
+  int level = 1;
+  for (auto frame = py::reinterpret_borrow<py::object>(
+           reinterpret_cast<PyObject*>(PyEval_GetFrame()));
+       frame && !frame.attr("f_back").is_none() &&
+       py::str(frame.attr("f_globals").attr("get")("__name__", ""))
+               .cast<std::string>()
+               .rfind("executorch.", 0) == 0;
+       frame = frame.attr("f_back")) {
+    ++level;
   }
+  return level;
+}
+
+// Whether torch is imported, importing it if it can be.
+bool torch_available() {
+  // Read and written with the GIL held. An import inside a function-local
+  // static's initializer could deadlock, since the import lets other threads
+  // run and one of them could then wait for that static while holding the GIL.
+  static bool torch_missing = false;
+  if (loaded_torch_module() == nullptr) {
+    // Checked only while torch is not loaded, so a torch imported after a call
+    // found it missing is used.
+    if (torch_missing) {
+      return false;
+    }
+    // A None in sys.modules blocks torch only until it is removed.
+    if (PyDict_GetItemString(PyImport_GetModuleDict(), "torch") == Py_None) {
+      return false;
+    }
+    try {
+      // Before Python 3.13, PyImport_ImportModule raises KeyError, not the
+      // ImportError, in a thread that waited for another thread's import.
+      py::module_::import("importlib").attr("import_module")("torch");
+    } catch (py::error_already_set& error) {
+      // As when torch was imported with ExecuTorch, a torch that fails with
+      // an ImportError, such as for a missing library, counts as missing.
+      // Any other error is reported.
+      if (!error.matches(PyExc_ImportError)) {
+        try {
+          error.value().attr("add_note")(
+              "ExecuTorch imports torch here to return torch.Tensor outputs "
+              "or to wait for CUDA work. Set "
+              "EXECUTORCH_PYBINDINGS_TENSOR_OUTPUT=executorch before "
+              "importing ExecuTorch to skip it.");
+        } catch (...) {
+          // add_note is best effort; never hide the original error.
+        }
+        throw;
+      }
+      torch_missing = true;
+      return false;
+    }
+  }
+  return true;
+}
+
+// Picks the type of a call's tensor outputs. A later release will follow the
+// call's tensor inputs, including inputs kept from earlier calls: torch.Tensor
+// if any of them is one, and ExecuTorchResult if all are other tensors. Until
+// then, a call whose type that rule would change keeps torch.Tensor outputs
+// whenever torch can be imported, as before, and warns. A call with no tensor
+// inputs returns torch.Tensor whenever torch can be imported, now and later,
+// so its type never depends on what imported torch first. Picking the type for
+// a call that returns no tensor never imports torch.
+PortableTensorOutput portable_tensor_output(
+    bool returns_tensor,
+    bool torch_input,
+    bool other_tensor_input) {
+  if (const auto& output = tensor_output_override()) {
+    return *output;
+  }
+  if (torch_input) {
+    return PortableTensorOutput::Torch;
+  }
+  if (!returns_tensor || !torch_available()) {
+    return PortableTensorOutput::ExecuTorch;
+  }
+  // Every call whose type will change warns, so Python's warning filters
+  // decide what shows: a warning hidden at one call still shows at a later one.
+  if (other_tensor_input &&
+      PyErr_WarnEx(
+          PyExc_FutureWarning, kTensorOutputWarning, caller_stacklevel()) !=
+          0) {
+    // An error filter made the warning an exception. A call that runs the
+    // method picks the type first, so it raises before the run.
+    throw py::error_already_set();
+  }
+  return PortableTensorOutput::Torch;
+}
+
+// From the declared outputs, so the type is picked before the method runs.
+// An output bound to a caller's tensor comes back as that tensor, so it does
+// not count.
+bool returns_tensor(
+    const MethodMeta& meta,
+    const std::vector<py::object>& bound_outputs = {}) {
+  for (size_t i = 0; i < meta.num_outputs(); ++i) {
+    const auto tag = meta.output_tag(i);
+    const bool bound = i < bound_outputs.size() && bound_outputs[i];
+    if (tag.ok() && tag.get() == Tag::Tensor && !bound) {
+      return true;
+    }
+  }
+  return false;
 }
 #endif
 
@@ -1222,6 +1334,39 @@ class BufferTensor final {
   executorch::aten::ScalarType scalar_type_;
 };
 
+// The dtype of host data that ExecuTorchResult.from_host() is told to read as
+// `dtype`. The data comes the way results of that dtype export it: in the
+// buffer format of that dtype, which int8 shares with qint8, or, for dtypes
+// such as bfloat16 that PEP 3118 cannot describe, as unsigned integers of the
+// same width. Any other mismatch is refused, so data is never reinterpreted
+// by mistake.
+executorch::aten::ScalarType host_data_dtype(
+    executorch::aten::ScalarType buffer_type,
+    const std::string& dtype) {
+  using executorch::aten::ScalarType;
+  const auto named = scalar_type_from_name(dtype);
+  if (!named) {
+    throw py::value_error("Unsupported dtype '" + dtype + "'");
+  }
+  const char* format = python_dtype(*named).buffer_format;
+  const bool readable = format != nullptr
+      ? std::strcmp(format, python_dtype(buffer_type).buffer_format) == 0
+      : runtime::elementSize(buffer_type) == runtime::elementSize(*named) &&
+          (buffer_type == ScalarType::Byte ||
+           buffer_type == ScalarType::UInt16 ||
+           buffer_type == ScalarType::UInt32 ||
+           buffer_type == ScalarType::UInt64);
+  if (!readable) {
+    throw py::value_error(
+        "dtype " + dtype + " cannot read a buffer of " +
+        python_dtype(buffer_type).torch_name +
+        ". Pass data in the buffer format of that dtype or, for a dtype the "
+        "buffer protocol cannot describe, unsigned integers of the same "
+        "width.");
+  }
+  return *named;
+}
+
 bool is_torch_tensor(const py::handle& value) {
   static PyObject* tensor_type = nullptr;
   if (tensor_type == nullptr) {
@@ -1459,9 +1604,15 @@ class TorchTensorView final {
     THROW_IF_ERROR(status, "Invalid dimension order for torch tensor input");
     if (nbytes_ != 0 && !has_layout(sizes_, strides_, dim_order)) {
       // torch copies on its current stream, which may run before a write the
-      // producer queued on another stream, so wait for the device first.
+      // producer queued on another stream, so wait for the device first. The
+      // bindings' wait also frees dropped results, which the copy may need.
       if (device_.type() == executorch::aten::DeviceType::CUDA) {
-        synchronize_torch_cuda_device(device_.index());
+#ifdef EXECUTORCH_PYBINDINGS_CUDA
+        // So a queued host callback that needs Python can run during the
+        // wait.
+        py::gil_scoped_release release;
+#endif
+        synchronize_device(device_.index());
       }
       owner_ = py::reinterpret_borrow<py::object>(loaded_torch_module())
                    .attr("empty_strided")(
@@ -1561,8 +1712,8 @@ class BorrowedInput final {
 };
 
 #ifndef USE_ATEN_LIB
-// Asks for a DLPack 1.0 capsule, which can mark memory read-only, and falls
-// back to a legacy capsule for producers that predate it.
+// Asks for a versioned DLPack capsule, which can mark memory read-only, and
+// falls back to a legacy capsule for producers that predate versioned capsules.
 py::object dlpack_capsule(
     const py::object& producer,
     const py::object& stream) {
@@ -1572,7 +1723,8 @@ py::object dlpack_capsule(
       arguments["stream"] = stream;
     }
     if (versioned) {
-      arguments["max_version"] = py::make_tuple(1, 0);
+      arguments["max_version"] =
+          py::make_tuple(dlpack::kVersion.major, dlpack::kVersion.minor);
     }
     return producer.attr("__dlpack__")(**arguments);
   };
@@ -1591,8 +1743,19 @@ py::object dlpack_capsule(
 // and torch reads that from its own state, so a torch that can use CUDA is
 // asked to switch.
 py::object cuda_dlpack_capsule(const py::object& producer, int index) {
-  const auto request = [&producer] {
-    return dlpack_capsule(producer, py::int_(1));
+  refuse_other_device_during_capture(index);
+  py::object stream = py::int_(1);
+#ifdef EXECUTORCH_PYBINDINGS_CUDA
+  // The producer makes the requested stream wait for its work. During a
+  // capture the call runs on the selected stream, and a wait on the legacy
+  // default stream would end the capture.
+  if (caller_stream_is_capturing()) {
+    stream = py::int_(reinterpret_cast<uintptr_t>(
+        *executorch::extension::cuda::getCallerStream()));
+  }
+#endif
+  const auto request = [&producer, &stream] {
+    return dlpack_capsule(producer, stream);
   };
   PyObject* torch = loaded_torch_module();
   const auto torch_cuda = torch == nullptr
@@ -1640,10 +1803,13 @@ class DLPackTensorView final {
       const auto result = owner_.cast<std::shared_ptr<PyExecuTorchResult>>();
       // A method may write its inputs, so read-only memory is read from a
       // copy.
-      capsule_ = result->read_only()
-          ? result->to_dlpack(
-                py::none(), py::none(), py::none(), py::bool_(true))
-          : result->capsule();
+      capsule_ = result->read_only() ? result->make_dlpack_capsule(
+                                           py::none(),
+                                           py::none(),
+                                           py::none(),
+                                           py::bool_(true),
+                                           /*shared=*/false)
+                                     : result->capsule();
     } else {
       capsule_ = advertised_device_.first == dlpack::CUDA
           ? cuda_dlpack_capsule(owner_, advertised_device_.second)
@@ -1741,7 +1907,7 @@ class DLPackTensorView final {
   }
 
  private:
-  // The tensor in capsule_, legacy or DLPack 1.0. The capsule keeps owning it
+  // The tensor in capsule_, legacy or versioned. The capsule keeps owning it
   // until mark_used(), so a failure before then lets the capsule free it.
   const dlpack::Tensor& take_capsule() {
     if (PyCapsule_IsValid(capsule_.ptr(), "dltensor")) {
@@ -1758,7 +1924,7 @@ class DLPackTensorView final {
       if (versioned == nullptr) {
         throw py::error_already_set();
       }
-      if (versioned->version.major != 1) {
+      if (versioned->version.major != dlpack::kVersion.major) {
         throw py::value_error(
             "DLPack version " + std::to_string(versioned->version.major) +
             " is not supported");
@@ -1841,6 +2007,20 @@ class DLPackTensorView final {
     }
     if (dtype.code == dlpack::DataTypeCode::BFloat && dtype.bits == 16) {
       return ScalarType::BFloat16;
+    }
+    if (dtype.code == dlpack::DataTypeCode::Float8_e4m3fn && dtype.bits == 8) {
+      return ScalarType::Float8_e4m3fn;
+    }
+    if (dtype.code == dlpack::DataTypeCode::Float8_e4m3fnuz &&
+        dtype.bits == 8) {
+      return ScalarType::Float8_e4m3fnuz;
+    }
+    if (dtype.code == dlpack::DataTypeCode::Float8_e5m2 && dtype.bits == 8) {
+      return ScalarType::Float8_e5m2;
+    }
+    if (dtype.code == dlpack::DataTypeCode::Float8_e5m2fnuz &&
+        dtype.bits == 8) {
+      return ScalarType::Float8_e5m2fnuz;
     }
     if (dtype.code == dlpack::DataTypeCode::Complex && dtype.bits == 32) {
       return ScalarType::ComplexHalf;
@@ -2079,9 +2259,9 @@ py::object dlpack_output_owner(
 py::object module_aliased_torch_output(
     const executorch::aten::Tensor& tensor,
     const std::vector<std::shared_ptr<TorchTensorView>>& torch_inputs,
-    const std::string& method_name) {
-  if (torch_inputs.empty() ||
-      portable_tensor_output() != PortableTensorOutput::Torch ||
+    const std::string& method_name,
+    PortableTensorOutput output) {
+  if (torch_inputs.empty() || output != PortableTensorOutput::Torch ||
       tensor.nbytes() == 0) {
     return py::none();
   }
@@ -2209,15 +2389,141 @@ py::sequence normalize_inputs(const py::object& inputs) {
   return py::reinterpret_borrow<py::sequence>(inputs);
 }
 
+// Copying a GPU output waits for the GPU, and a method that ran before hands
+// over the buffer that every replay writes, so neither gives the independent
+// result that clone_outputs=True promises. Refused before the call records
+// anything. Copies of CPU outputs need no GPU, so they stay allowed, and so do
+// outputs that live in a caller's tensor (`caller_backed`), which are never
+// copied.
+void refuse_clone_outputs_during_capture(
+    bool clone_outputs,
+    const MethodMeta& method_meta,
+    const std::vector<py::object>& caller_backed = {}) {
+  if (!clone_outputs || !caller_stream_is_capturing()) {
+    return;
+  }
+  for (size_t i = 0; i < method_meta.num_outputs(); ++i) {
+    if (i < caller_backed.size() && caller_backed[i]) {
+      continue;
+    }
+    const auto tag = method_meta.output_tag(i);
+    if (!tag.ok() || tag.get() != Tag::Tensor) {
+      continue;
+    }
+    const auto output = method_meta.output_tensor_meta(i);
+    if (output.ok() && !output->device().is_cpu()) {
+      throw std::runtime_error(
+          "clone_outputs=True is not supported for a method with GPU outputs "
+          "while the selected stream captures a CUDA graph. Call the method "
+          "with clone_outputs=False");
+    }
+  }
+}
+
+// Loading can allocate GPU memory, which ends a capture in the global and
+// thread_local modes. Loads are refused in every mode, so the rule does not
+// depend on the mode.
+void refuse_method_load_during_capture(const std::string& method_name) {
+  if (caller_stream_is_capturing()) {
+    throw std::runtime_error(
+        "Method '" + method_name +
+        "' cannot be loaded during a CUDA graph capture on the selected "
+        "stream, since loading can allocate GPU memory, which ends a capture "
+        "in the default global mode. Call the method, or load it with "
+        "load_method(), before the capture");
+  }
+}
+
+// Checked before a call installs its inputs or touches its outputs, so a
+// refused call leaves the method as it was. Each input has to be on the device
+// the program places it on, so the program's devices cover every input. Once
+// the capture has failed, every GPU tensor is refused, as the device wait for
+// it would be.
+void refuse_tensors_on_other_devices_during_capture(
+    const MethodMeta& method_meta) {
+  if (!caller_stream_is_capturing()) {
+    return;
+  }
+  const bool failed = !caller_stream_capture_is_active();
+  const auto refuse = [failed](const auto& tensor) {
+    if (tensor.ok() && !tensor->device().is_cpu()) {
+      if (failed) {
+        refuse_device_wait_during_capture();
+      }
+      refuse_other_device_during_capture(tensor->device().index());
+    }
+  };
+  for (size_t i = 0; i < method_meta.num_inputs(); ++i) {
+    const auto tag = method_meta.input_tag(i);
+    if (tag.ok() && tag.get() == Tag::Tensor) {
+      refuse(method_meta.input_tensor_meta(i));
+    }
+  }
+  for (size_t i = 0; i < method_meta.num_outputs(); ++i) {
+    const auto tag = method_meta.output_tag(i);
+    if (tag.ok() && tag.get() == Tag::Tensor) {
+      refuse(method_meta.output_tensor_meta(i));
+    }
+  }
+}
+
 #ifndef USE_ATEN_LIB
+// A relaxed capture lets cudaMalloc through, and the graph would keep writing
+// the block after the output's owner frees it.
+void refuse_device_output_during_capture(size_t index) {
+  if (caller_stream_is_capturing()) {
+    throw std::runtime_error(
+        "Output " + std::to_string(index) +
+        " needs new GPU memory during a CUDA graph capture on the selected "
+        "stream, and the graph would keep writing that memory after the "
+        "output is freed. Export the method with memory-planned outputs, or "
+        "capture a method from load_method(): run it once before the capture "
+        "and let go of the results it returned, so this call reuses that "
+        "memory, or bind the output with set_output()");
+  }
+}
+
 std::shared_ptr<DeviceMemoryBuffer> allocate_device_output(
     size_t index,
     size_t nbytes,
     executorch::aten::Device device) {
+  refuse_device_output_during_capture(index);
   auto buffer =
       DeviceMemoryBuffer::create(nbytes, device.type(), device.index());
   THROW_IF_ERROR(buffer.error(), "Failed to allocate device output %zu", index);
-  return std::make_shared<DeviceMemoryBuffer>(std::move(buffer.get()));
+  return std::shared_ptr<DeviceMemoryBuffer>(
+      new DeviceMemoryBuffer(std::move(buffer.get())),
+      [index = static_cast<int>(device.index())](DeviceMemoryBuffer* kept) {
+        // As in release_cuda_result, the graph may still use the memory, and
+        // cudaFree can end the capture.
+        if (caller_stream_is_capturing()) {
+#if defined(EXECUTORCH_PYBINDINGS_CUDA) && !defined(EXECUTORCH_USE_HIP)
+          keep_cuda_memory_during_capture(kept, index, [](void* buffer) {
+            delete static_cast<DeviceMemoryBuffer*>(buffer);
+          });
+#else
+          (void)index;
+          ET_LOG(
+              Error,
+              "A method output was dropped during a CUDA graph capture; its "
+              "memory is not freed");
+#endif
+          return;
+        }
+        delete kept;
+      });
+}
+
+// Bindings built without CUDA support wait for CUDA work through torch, which
+// used to be imported with ExecuTorch. So a wait imports it, unless the
+// setting keeps torch out.
+void synchronize_device_for_call(int index) {
+#ifndef EXECUTORCH_PYBINDINGS_CUDA
+  if (tensor_output_override() != PortableTensorOutput::ExecuTorch) {
+    torch_available();
+  }
+#endif
+  synchronize_device(index);
 }
 
 // The Python boundary is synchronous, and each wait is for the whole device,
@@ -2228,6 +2534,12 @@ std::shared_ptr<DeviceMemoryBuffer> allocate_device_output(
 // output from an earlier run, such as a dropped result's buffer or a
 // memory-planned output, which this run writes again. After the run, its
 // outputs, and any input it updated in place, are ready on every stream.
+// While the selected stream captures a CUDA graph, the capture orders the run
+// instead; see caller_stream_is_capturing(). The call has already refused
+// tensors on other devices then, in
+// refuse_tensors_on_other_devices_during_capture(). A capture that has failed
+// orders nothing, and the wait is refused then, so the call fails rather than
+// returning while GPU work it depends on may still run.
 void synchronize_tensor_devices(const Method& method) {
   std::vector<int> devices;
   const auto add = [&devices](const EValue& value) {
@@ -2247,8 +2559,29 @@ void synchronize_tensor_devices(const Method& method) {
   for (size_t i = 0; i < method.outputs_size(); ++i) {
     add(method.get_output(i));
   }
+  if (devices.empty() || caller_stream_capture_is_active()) {
+    return;
+  }
   for (const auto index : devices) {
-    synchronize_device(index);
+    synchronize_device_for_call(index);
+  }
+}
+
+// Also after a run that failed: it can leave work queued on its inputs, and a
+// drop can free their memory at once. A run that failed with a CUDA error
+// usually fails the wait too. Its own error is the one to raise then, so the
+// wait's error is logged, which adds it to that exception.
+void synchronize_after_run(const Method& method, Error status) {
+  if (status == Error::Ok) {
+    synchronize_tensor_devices(method);
+    return;
+  }
+  try {
+    synchronize_tensor_devices(method);
+  } catch (const std::exception& error) {
+    // Not only std::runtime_error: a wait through torch raises
+    // py::error_already_set.
+    ET_LOG(Error, "%s", error.what());
   }
 }
 
@@ -2513,11 +2846,28 @@ class PyCallerStreamScope final {
 };
 #endif
 
+void mark_owned_results_shared(const py::handle& owner) {
+  if (py::isinstance<PyExecuTorchResult>(owner)) {
+    owner.cast<PyExecuTorchResult&>().mark_shared();
+  } else if (PyList_CheckExact(owner.ptr())) {
+    for (const auto item : py::reinterpret_borrow<py::list>(owner)) {
+      mark_owned_results_shared(item);
+    }
+  }
+}
+
 py::object portable_tensor_result(
     const executorch::aten::Tensor& tensor,
+    PortableTensorOutput output,
     bool clone = true,
     py::object owner = py::none()) {
-  if (portable_tensor_output() == PortableTensorOutput::ExecuTorch) {
+  if (!clone) {
+    // An output returned without a copy can be the memory of a result, such as
+    // an input the method returns, and the caller may hand it to another
+    // library, as with __dlpack__.
+    mark_owned_results_shared(owner);
+  }
+  if (output == PortableTensorOutput::ExecuTorch) {
     return py::cast(std::make_shared<PyExecuTorchResult>(
         tensor, clone, clone ? py::none() : std::move(owner)));
   }
@@ -2759,6 +3109,7 @@ inline std::unique_ptr<Module> load_module_from_data_loader(
 
 inline py::list get_outputs_as_py_list(
     const std::vector<EValue>& outputs,
+    PortableTensorOutput output,
     bool clone_outputs = true,
     py::object owner = py::none(),
     const std::vector<py::object>& output_owners = {},
@@ -2791,9 +3142,10 @@ inline py::list get_outputs_as_py_list(
           i < handed_over.size() && handed_over[i];
       list[i] = returns_without_copy
           ? portable_tensor_result(
-                v.toTensor(), /*clone=*/false, handed_over[i])
+                v.toTensor(), output, /*clone=*/false, handed_over[i])
           : portable_tensor_result(
                 v.toTensor(),
+                output,
                 clone_outputs,
                 output_owners.empty() ? owner : output_owners[i]);
 #endif
@@ -2805,6 +3157,74 @@ inline py::list get_outputs_as_py_list(
 }
 
 static constexpr size_t kDEFAULT_BUNDLED_INPUT_POOL_SIZE = 16 * 1024U;
+
+// The method-scoped kernels Python passes to load_method: the address of an
+// array of `num_kernels` Kernels, which must outlive the method.
+Span<const Kernel> kernels_at(uintptr_t kernels, size_t num_kernels) {
+  if (kernels == 0 && num_kernels != 0) {
+    throw std::invalid_argument("kernels is 0, but num_kernels is not");
+  }
+  return Span<const Kernel>(
+      reinterpret_cast<const Kernel*>(kernels), num_kernels);
+}
+
+// The method-scoped kernels that the shared library at `path` exports as
+// `extern "C" const Kernel* symbol(size_t* num_kernels)`. The library is
+// loaded with ctypes, and stays loaded while this object exists.
+class KernelLibrary final {
+ public:
+  KernelLibrary(const std::string& path, const std::string& symbol)
+      : library_(py::module_::import("ctypes").attr("CDLL")(path)),
+        kernels_(exported_kernels(library_, symbol)) {}
+
+  Span<const Kernel> kernels() const {
+    return kernels_;
+  }
+
+ private:
+  static Span<const Kernel> exported_kernels(
+      const py::object& library,
+      const std::string& symbol) {
+    const py::object ctypes = py::module_::import("ctypes");
+    const auto address =
+        ctypes.attr("cast")(library[py::str(symbol)], ctypes.attr("c_void_p"))
+            .attr("value")
+            .cast<uintptr_t>();
+    size_t num_kernels = 0;
+    const Kernel* const kernels =
+        reinterpret_cast<const Kernel* (*)(size_t*)>(address)(&num_kernels);
+    return kernels_at(reinterpret_cast<uintptr_t>(kernels), num_kernels);
+  }
+
+  py::object library_;
+  Span<const Kernel> kernels_;
+};
+
+void load_method_with_kernels(
+    Module& module,
+    const std::string& method_name,
+    Span<const Kernel> kernels) {
+  if (!module.is_method_loaded(method_name)) {
+    refuse_method_load_during_capture(method_name);
+  }
+  // Module::load_method would ignore them for a method it has loaded.
+  if (!kernels.empty() && module.is_method_loaded(method_name)) {
+    throw std::runtime_error(
+        "Method '" + method_name +
+        "' is already loaded, and kernels only apply to its first load.");
+  }
+  const Error status = module.load_method(
+      method_name,
+      nullptr,
+      nullptr,
+      nullptr,
+      std::vector<Kernel>(kernels.begin(), kernels.end()));
+  THROW_IF_ERROR(
+      status,
+      "Failed to load method %s, error: 0x%" PRIx32,
+      method_name.c_str(),
+      static_cast<uint32_t>(status));
+}
 
 struct PyBundledModule : public BundledModule {
   explicit PyBundledModule(
@@ -2849,6 +3269,28 @@ struct PyBundledModule : public BundledModule {
       size_t testset_idx,
       double rtol = 1e-5,
       double atol = 1e-8) {
+    if (caller_stream_is_capturing()) {
+      throw std::runtime_error(
+          "verify_result_with_bundled_expected_output() can load the method, "
+          "installs the bundled inputs and compares the outputs on the host, "
+          "which the CUDA graph capture on the selected stream does not "
+          "allow. Verify outside the capture");
+    }
+    auto tensor_output = PortableTensorOutput::Torch;
+#ifndef USE_ATEN_LIB
+    {
+      const auto meta = this->method_meta(method_name);
+      THROW_IF_ERROR(
+          meta.error(),
+          "Failed to get metadata for method %s",
+          method_name.c_str());
+      // The inputs come from the bundled program, so Python passed no tensors.
+      tensor_output = portable_tensor_output(
+          returns_tensor(meta.get()),
+          /*torch_input=*/false,
+          /*other_tensor_input=*/false);
+    }
+#endif
     // Execute the method
     auto result = BundledModule::execute(method_name, testset_idx);
     if (!result.ok()) {
@@ -2857,6 +3299,7 @@ struct PyBundledModule : public BundledModule {
           "Method execution failed with status 0x%" PRIx32,
           static_cast<uint32_t>(result.error()));
     }
+    const auto& outputs = result.get();
 #ifndef USE_ATEN_LIB
     {
       const auto method = this->method(method_name);
@@ -2869,8 +3312,7 @@ struct PyBundledModule : public BundledModule {
 #endif
 
     // Convert outputs to py::list
-    const auto& outputs = result.get();
-    py::list py_outputs = get_outputs_as_py_list(outputs);
+    py::list py_outputs = get_outputs_as_py_list(outputs, tensor_output);
 
     Error status = BundledModule::verify_method_outputs(
         method_name, testset_idx, rtol, atol);
@@ -3310,6 +3752,11 @@ struct PyModule final {
         "Failed to get metadata for method %s",
         method_name.c_str());
     const auto method_meta = method_meta_result.get();
+    refuse_clone_outputs_during_capture(clone_outputs, method_meta);
+    if (!module_->is_method_loaded(method_name)) {
+      refuse_method_load_during_capture(method_name);
+    }
+    refuse_tensors_on_other_devices_during_capture(method_meta);
     // Checked before anything is installed: an extra input would otherwise
     // install every real one and then fail, blocking later partial calls.
     if (inputs_size > method_meta.num_inputs()) {
@@ -3593,9 +4040,11 @@ struct PyModule final {
     for (size_t i = 0; i < inputs_size; ++i) {
       retained[i] = std::move(new_input_owners[i]);
     }
+    auto tensor_output = PortableTensorOutput::Torch;
 #ifndef USE_ATEN_LIB
-    // The run reads inputs kept from earlier calls too, so the wait and the
-    // output owners below cover every installed input, not only this call's.
+    // The run reads inputs kept from earlier calls too, so the output type,
+    // the wait and the output owners below cover every installed input, not
+    // only this call's.
     buffer_inputs.clear();
     torch_inputs.clear();
     dlpack_inputs.clear();
@@ -3610,17 +4059,21 @@ struct PyModule final {
         dlpack_inputs.push_back(owner.dlpack);
       }
     }
+    tensor_output = portable_tensor_output(
+        returns_tensor(method_meta),
+        !torch_inputs.empty(),
+        !buffer_inputs.empty() || !dlpack_inputs.empty());
     synchronize_tensor_devices(method);
 #endif
     auto outputs = module_->execute(method_name);
+#ifndef USE_ATEN_LIB
+    synchronize_after_run(method, outputs.error());
+#endif
     THROW_IF_ERROR(
         outputs.error(),
         "Failed to execute method %s, error: 0x%" PRIx32,
         method_name.c_str(),
         static_cast<uint32_t>(outputs.error()));
-#ifndef USE_ATEN_LIB
-    synchronize_tensor_devices(method);
-#endif
     // DLPack producers may supply storage returned directly by the graph.
     // Keep each output's allocation alive after local adapters go out of scope.
     py::object output_owner = native_output_owner();
@@ -3641,6 +4094,7 @@ struct PyModule final {
 #endif
     auto result = get_outputs_as_py_list(
         outputs.get(),
+        tensor_output,
         clone_outputs,
         std::move(output_owner),
         output_owners,
@@ -3652,7 +4106,7 @@ struct PyModule final {
         const auto& output = (*outputs)[i];
         if (output.isTensor()) {
           auto alias = module_aliased_torch_output(
-              output.toTensor(), torch_inputs, method_name);
+              output.toTensor(), torch_inputs, method_name, tensor_output);
           if (!alias.is_none()) {
             result[i] = std::move(alias);
           }
@@ -3732,6 +4186,12 @@ struct PyModule final {
     return std::vector<std::string>(method_set.begin(), method_set.end());
   }
 
+  // Methods otherwise load when they first run, without kernels.
+  void load_method(const std::string& method_name, Span<const Kernel> kernels) {
+    ObjectLock lock(mutex_);
+    load_method_with_kernels(*module_, method_name, kernels);
+  }
+
  private:
   std::recursive_mutex mutex_;
   // Hold onto the debug_buffer_ for the event_tracer.
@@ -3801,18 +4261,24 @@ struct PyModule final {
 
     auto method_meta = method_meta_result.get();
     const auto num_outputs = method_meta.num_outputs();
-
     // Create a buffer for each output tensor. Memory planned outputs and non
     // tensor outputs get an empty buffer in this list which is ignored later.
-    output_tensors_.clear();
-    output_tensors_.reserve(num_outputs);
+    // Outside a CUDA graph capture the previous outputs go first, so their
+    // memory can serve the new ones. During a capture they stay until every
+    // output has its buffer, so a refused allocation leaves them in place:
+    // dropped during a capture, they would keep their memory.
+    if (!caller_stream_is_capturing()) {
+      output_tensors_.clear();
+    }
+    std::vector<std::optional<TensorPtr>> new_output_tensors;
+    new_output_tensors.reserve(num_outputs);
     for (size_t i = 0; i < num_outputs; ++i) {
       auto output_type = method_meta.output_tag(i);
       THROW_IF_ERROR(
           output_type.error(), "Failed to get output type for output %zu", i);
       if (output_type.get() != Tag::Tensor) {
         // Skip allocating storage for non-tensor outputs.
-        output_tensors_.emplace_back(std::nullopt);
+        new_output_tensors.emplace_back(std::nullopt);
         continue;
       }
       const auto& output_tensor_meta = method_meta.output_tensor_meta(i);
@@ -3822,7 +4288,7 @@ struct PyModule final {
           i);
       if (output_tensor_meta.get().is_memory_planned()) {
         // Skip allocating storage for planned memory outputs.
-        output_tensors_.emplace_back(std::nullopt);
+        new_output_tensors.emplace_back(std::nullopt);
         continue;
       }
       const auto method = module_->method(method_name);
@@ -3838,7 +4304,7 @@ struct PyModule final {
       }
       if (is_input) {
         // The shared value receives its storage from set_inputs().
-        output_tensors_.emplace_back(std::nullopt);
+        new_output_tensors.emplace_back(std::nullopt);
         continue;
       }
 #ifndef USE_ATEN_LIB
@@ -3863,7 +4329,7 @@ struct PyModule final {
                           .device(device)
                           .deleter([allocation](void*) {})
                           .make_tensor_ptr();
-        output_tensors_.emplace_back(std::move(tensor));
+        new_output_tensors.emplace_back(std::move(tensor));
         continue;
       }
 #endif
@@ -3873,8 +4339,10 @@ struct PyModule final {
               output_tensor_meta->sizes().end()),
           std::vector<uint8_t>(output_tensor_meta->nbytes()),
           output_tensor_meta->scalar_type());
-      output_tensors_.emplace_back(std::move(tensor_ptr));
+      new_output_tensors.emplace_back(std::move(tensor_ptr));
     }
+
+    output_tensors_ = std::move(new_output_tensors);
 
     for (size_t i = 0; i < output_tensors_.size(); ++i) {
       if (output_tensors_[i].has_value()) {
@@ -4033,6 +4501,24 @@ class ProgramMemory {
   ProgramMemory& operator=(const ProgramMemory&) = delete;
 
  private:
+  // One planned host buffer. Pinned when the program also has device
+  // buffers, so the boundary copies between the planned host buffers and
+  // the device buffers transfer at pinned rather than pageable speed;
+  // ordinary zero-filled memory otherwise, and when pinning fails.
+  struct HostBuffer {
+    std::shared_ptr<void> pinned;
+    std::vector<uint8_t> pageable;
+    size_t nbytes = 0;
+
+    uint8_t* data() {
+      return pinned != nullptr ? static_cast<uint8_t*>(pinned.get())
+                               : pageable.data();
+    }
+    size_t size() const {
+      return nbytes;
+    }
+  };
+
   MemoryAllocator const_allocator_{MemoryAllocator(0, nullptr)};
 
   MallocMemoryAllocator runtime_allocator_;
@@ -4049,7 +4535,7 @@ class ProgramMemory {
   std::vector<DeviceMemoryBuffer> device_buffers_;
 
   // Backs CPU-tagged buffers; the entry is empty for a device-tagged buffer.
-  std::vector<std::vector<uint8_t>> non_const_buffers_;
+  std::vector<HostBuffer> non_const_buffers_;
 
   std::vector<Span<uint8_t>> non_const_spans_;
 
@@ -4061,15 +4547,30 @@ class ProgramMemory {
     return index < planned_devices_.size() && !planned_devices_[index].is_cpu();
   }
 
-  std::vector<std::vector<uint8_t>> allocate_host_buffers() {
-    std::vector<std::vector<uint8_t>> result;
+  std::vector<HostBuffer> allocate_host_buffers() {
+    bool has_device_buffer = false;
+    for (size_t i = 0; i < planned_sizes_.size(); ++i) {
+      has_device_buffer = has_device_buffer || is_device_buffer(i);
+    }
+    std::vector<HostBuffer> result;
     result.reserve(planned_sizes_.size());
     for (size_t i = 0; i < planned_sizes_.size(); ++i) {
       if (is_device_buffer(i)) {
         result.emplace_back();
-      } else {
-        result.emplace_back(planned_sizes_[i]);
+        continue;
       }
+      HostBuffer buffer;
+      buffer.nbytes = static_cast<size_t>(planned_sizes_[i]);
+      if (has_device_buffer && buffer.nbytes > 0) {
+        buffer.pinned = allocate_pinned_host_buffer(buffer.nbytes);
+      }
+      if (buffer.pinned != nullptr) {
+        // Planned buffers start zeroed, as the pageable ones below do.
+        std::memset(buffer.data(), 0, buffer.nbytes);
+      } else {
+        buffer.pageable.resize(buffer.nbytes);
+      }
+      result.push_back(std::move(buffer));
     }
     return result;
   }
@@ -4547,6 +5048,9 @@ struct PyMethod final {
           "old inputs. Call set_inputs() again with every input before "
           "executing.");
     }
+    refuse_tensors_on_other_devices_during_capture(
+        storage_->method->method_meta());
+    refuse_new_device_outputs_during_capture();
     outputs_valid_ = false;
     handed_outputs_.clear();
     for (const auto& input : borrowed_inputs_) {
@@ -4614,25 +5118,50 @@ struct PyMethod final {
 #ifndef USE_ATEN_LIB
     synchronize_tensor_devices(*storage_->method);
 #endif
+    const auto graph_nodes = caller_capture_node_count();
     Error execute_status = storage_->method->execute();
+    // Even a run that failed partway may have recorded work into the graph, but
+    // a call that a delegate refused before it recorded anything has not.
+    recorded_in_graph_ |= caller_stream_capture_is_active() &&
+        (execute_status == Error::Ok || !graph_nodes.has_value() ||
+         caller_capture_node_count() != graph_nodes);
+#ifndef USE_ATEN_LIB
+    synchronize_after_run(*storage_->method, execute_status);
+#endif
     THROW_IF_ERROR(
         execute_status,
         "method->execute() failed with error 0x%" PRIx32,
         static_cast<uint32_t>(execute_status));
-#ifndef USE_ATEN_LIB
-    synchronize_tensor_devices(*storage_->method);
-#endif
     outputs_valid_ = true;
   }
 
   py::list get_outputs(bool clone_outputs = true) {
     ObjectLock lock(mutex_);
+    refuse_clone_outputs_during_capture(
+        clone_outputs, storage_->method->method_meta(), caller_outputs_);
     if (!outputs_valid_) {
       throw std::runtime_error(
           "Method '" + std::string(storage_->method->method_meta().name()) +
           "' has no outputs to return: it has not executed since its last "
           "set_inputs(), or that execution failed. Call execute() first.");
     }
+    return read_outputs(tensor_output(caller_outputs_), clone_outputs);
+  }
+
+  py::list call(const py::object& inputs, bool clone_outputs = true) {
+    ObjectLock lock(mutex_);
+    refuse_clone_outputs_during_capture(
+        clone_outputs, storage_->method->method_meta(), bound_outputs_);
+    refuse_tensors_on_other_devices_during_capture(
+        storage_->method->method_meta());
+    refuse_new_device_outputs_during_capture();
+    set_inputs(inputs);
+    const auto output = tensor_output(bound_outputs_);
+    execute_installed(/*inputs_just_installed=*/true);
+    return read_outputs(output, clone_outputs);
+  }
+
+  py::list read_outputs(PortableTensorOutput output, bool clone_outputs) {
     std::vector<EValue> result(storage_->method->outputs_size());
 
     Error get_outputs_status = storage_->method->get_outputs(
@@ -4669,20 +5198,13 @@ struct PyMethod final {
     }
 
     // Retrieve outputs
-    py::list outputs = get_outputs_as_py_list(result, clone_outputs);
+    py::list outputs = get_outputs_as_py_list(result, output, clone_outputs);
     for (size_t i = 0; i < caller_backed.size(); ++i) {
       if (caller_backed[i]) {
         outputs[i] = caller_backed[i];
       }
     }
     return outputs;
-  }
-
-  py::list call(const py::object& inputs, bool clone_outputs = true) {
-    ObjectLock lock(mutex_);
-    set_inputs(inputs);
-    execute_installed(/*inputs_just_installed=*/true);
-    return get_outputs(clone_outputs);
   }
 
   py::object get_attribute(const std::string& name) {
@@ -4700,18 +5222,24 @@ struct PyMethod final {
 #else
     // No execute() in this call has waited for the work that last wrote it.
     if (!attr->device().is_cpu() && attr->nbytes() != 0) {
-      synchronize_device(attr->device().index());
+      synchronize_device_for_call(attr->device().index());
     }
     // Mutable state lives in the method's planned memory. Anything else is a
     // constant, which can sit in read-only pages, so it is never returned as
     // writable: a torch tensor cannot be read-only, so torch gets a copy.
     const bool constant = attr->nbytes() != 0 &&
         !storage_->memory->owns_data(attr->const_data_ptr());
-    if (constant && portable_tensor_output() == PortableTensorOutput::Torch) {
-      return portable_tensor_result(attr.get(), /*clone=*/true);
+    // An attribute does not come from the inputs of set_inputs().
+    const auto output = portable_tensor_output(
+        /*returns_tensor=*/true,
+        /*torch_input=*/false,
+        /*other_tensor_input=*/false);
+    if (constant && output == PortableTensorOutput::Torch) {
+      return portable_tensor_result(attr.get(), output, /*clone=*/true);
     }
     auto result = portable_tensor_result(
         attr.get(),
+        output,
         /*clone=*/false,
         borrowed_output_owner(attr.get()));
     if (constant) {
@@ -4738,6 +5266,9 @@ struct PyMethod final {
   // True if any input is memory planned, so its planned memory holds a copy
   // that each run installs again from inputs_.
   bool has_planned_inputs_ = false;
+  // True once a run was recorded into a CUDA graph, whose replays keep writing
+  // the output buffers of that run.
+  bool recorded_in_graph_ = false;
   // What the last successful set_inputs() installed. The tensors point at
   // memory the members below keep alive.
   std::vector<EValue> inputs_;
@@ -4774,6 +5305,20 @@ struct PyMethod final {
 
   bool is_bound_output(size_t index) const {
     return index < bound_outputs_.size() && bool(bound_outputs_[index]);
+  }
+
+  // Uses the inputs of the last successful set_inputs(), and the outputs bound
+  // for the run that the outputs come from.
+  PortableTensorOutput tensor_output(
+      const std::vector<py::object>& bound_outputs) {
+#ifdef USE_ATEN_LIB
+    return PortableTensorOutput::Torch;
+#else
+    return portable_tensor_output(
+        returns_tensor(storage_->method->method_meta(), bound_outputs),
+        !torch_inputs_.empty(),
+        !buffer_inputs_.empty() || !dlpack_inputs_.empty());
+#endif
   }
 
   std::optional<size_t> aliased_input(size_t index) const {
@@ -4855,9 +5400,10 @@ struct PyMethod final {
     std::vector<std::shared_ptr<DLPackTensorView>> dlpack_inputs;
   };
 
-  py::object aliased_torch_output(const executorch::aten::Tensor& tensor) {
-    if (torch_inputs_.empty() ||
-        portable_tensor_output() != PortableTensorOutput::Torch ||
+  py::object aliased_torch_output(
+      const executorch::aten::Tensor& tensor,
+      PortableTensorOutput output) {
+    if (torch_inputs_.empty() || output != PortableTensorOutput::Torch ||
         tensor.nbytes() == 0) {
       return py::none();
     }
@@ -4906,12 +5452,14 @@ struct PyMethod final {
   // copying it, and the next execution writes into a new buffer while the
   // result is alive. A buffer that another result already uses, a borrowed
   // one or an earlier output of the same read, is copied instead, so every
-  // result stays independent.
+  // result stays independent. So is every buffer once a run was recorded into
+  // a CUDA graph, since a replay can write it.
   std::optional<py::object> hand_over_device_output(
       size_t index,
-      const executorch::aten::Tensor& tensor) {
+      const executorch::aten::Tensor& tensor,
+      PortableTensorOutput output) {
     const auto slot = device_buffer_slot(tensor);
-    if (!slot) {
+    if (!slot || recorded_in_graph_) {
       return std::nullopt;
     }
     auto& buffer = storage_->device_output_storages[*slot];
@@ -4925,10 +5473,11 @@ struct PyMethod final {
         std::make_shared<std::shared_ptr<DeviceMemoryBuffer>>(buffer);
     const std::shared_ptr<void> memory(holder, buffer->data());
     py::object result;
-    if (portable_tensor_output() == PortableTensorOutput::Torch) {
+    if (output == PortableTensorOutput::Torch) {
       auto* retained = new std::shared_ptr<void>(memory);
       result = portable_tensor_result(
           tensor,
+          output,
           /*clone=*/false,
           py::capsule(retained, [](void* pointer) {
             delete static_cast<std::shared_ptr<void>*>(pointer);
@@ -5016,6 +5565,48 @@ struct PyMethod final {
   }
 #endif
 
+  // replace_held_device_outputs() refuses new GPU memory during a capture only
+  // after the call has installed its inputs and dropped its outputs, so a call
+  // that would need it is refused here first. A refused call changes nothing
+  // but the results kept for get_outputs(), which it lets go of. A method's
+  // first call has no outputs yet, and its inputs decide which outputs need
+  // memory, so allocate_output_storages() refuses that one itself, after the
+  // call has installed its inputs.
+  void refuse_new_device_outputs_during_capture() {
+#ifndef USE_ATEN_LIB
+    if (!caller_stream_is_capturing() ||
+        storage_->output_storages.size() != storage_->method->outputs_size()) {
+      return;
+    }
+    // A result kept only for get_outputs() must not count as held, so even a
+    // refused call lets go of them, and get_outputs() then returns new
+    // results. That frees nothing, since each slot keeps its buffer. A buffer
+    // that a result still holds after that needs a new one, unless its spare
+    // is free.
+    handed_outputs_.clear();
+    for (size_t i = 0; i < storage_->device_output_storages.size(); ++i) {
+      if (device_output_is_held(i) && !spare_device_output_is_free(i)) {
+        refuse_device_output_during_capture(i);
+      }
+    }
+#endif
+  }
+
+#ifndef USE_ATEN_LIB
+  // Whether a handed-over result still uses the buffer of output `index`, so
+  // the next run writes into its spare, or into a new buffer. A bound output
+  // is written into the caller's tensor, not this buffer.
+  bool device_output_is_held(size_t index) const {
+    return storage_->device_output_storages[index] && !is_bound_output(index) &&
+        !handed_buffers_[index].expired();
+  }
+
+  bool spare_device_output_is_free(size_t index) const {
+    const auto& spare = spare_device_outputs_[index];
+    return spare.buffer && spare.handed.expired();
+  }
+#endif
+
   void allocate_output_storages() {
     const auto num_outputs = storage_->method->outputs_size();
     if (storage_->output_storages.size() == num_outputs) {
@@ -5086,13 +5677,13 @@ struct PyMethod final {
   void replace_held_device_outputs() {
 #ifndef USE_ATEN_LIB
     for (size_t i = 0; i < storage_->device_output_storages.size(); ++i) {
-      auto& buffer = storage_->device_output_storages[i];
-      if (!buffer || handed_buffers_[i].expired()) {
+      if (!device_output_is_held(i)) {
         continue;
       }
+      auto& buffer = storage_->device_output_storages[i];
       const auto device = storage_->method->get_output(i).toTensor().device();
       auto& spare = spare_device_outputs_[i];
-      if (spare.buffer && spare.handed.expired()) {
+      if (spare_device_output_is_free(i)) {
         std::swap(buffer, spare.buffer);
         std::swap(handed_buffers_[i], spare.handed);
       } else {
@@ -5109,6 +5700,7 @@ struct PyMethod final {
 
   py::list get_outputs_as_py_list(
       const std::vector<EValue>& outputs,
+      PortableTensorOutput output,
       bool clone_outputs = true) {
     const auto outputs_size = outputs.size();
     py::list list(outputs_size);
@@ -5143,13 +5735,14 @@ struct PyMethod final {
           continue;
         }
         if (clone_outputs) {
-          if (const auto handed = hand_over_device_output(i, v.toTensor())) {
+          if (const auto handed =
+                  hand_over_device_output(i, v.toTensor(), output)) {
             list[i] = *handed;
             continue;
           }
         }
         if (!clone_outputs) {
-          auto alias = aliased_torch_output(v.toTensor());
+          auto alias = aliased_torch_output(v.toTensor(), output);
           if (!alias.is_none()) {
             list[i] = std::move(alias);
             continue;
@@ -5157,6 +5750,7 @@ struct PyMethod final {
         }
         list[i] = portable_tensor_result(
             v.toTensor(),
+            output,
             clone_outputs,
             clone_outputs && v.toTensor().device().is_cpu()
                 ? py::none()
@@ -5290,7 +5884,10 @@ struct PyProgram final {
     return std::string(res.get());
   }
 
-  std::unique_ptr<PyMethod> load_method(const std::string& method_name) {
+  std::unique_ptr<PyMethod> load_method(
+      const std::string& method_name,
+      Span<const Kernel> kernels) {
+    refuse_method_load_during_capture(method_name);
     Result<MethodMeta> meta =
         state_->program_->method_meta(method_name.c_str());
     THROW_IF_ERROR(
@@ -5309,7 +5906,8 @@ struct PyProgram final {
         memory->mem_manager(),
         state_->event_tracer_.get(),
         state_->data_map_.get(),
-        &state_->backend_options_);
+        &state_->backend_options_,
+        kernels);
     THROW_IF_ERROR(
         res.error(),
         "Failed to load method %s, error: 0x%" PRIx32,
@@ -5447,6 +6045,15 @@ py::dict get_option(const std::string& backend_name, const py::dict& options) {
   return result;
 }
 
+auto refuse_scalar_conversion(const char* problem) {
+  return [problem](const PyExecuTorchResult&) -> py::object {
+    throw py::type_error(
+        std::string("ExecuTorchResult ") + problem +
+        ". Convert it first, for example with numpy.asarray(result) or "
+        "torch.from_dlpack(result).");
+  };
+}
+
 } // namespace
 
 PYBIND11_MODULE(EXECUTORCH_PYTHON_MODULE_NAME, m) {
@@ -5484,6 +6091,15 @@ PYBIND11_MODULE(EXECUTORCH_PYTHON_MODULE_NAME, m) {
              const py::object&,
              const py::object&,
              const py::object&) { scope.exit(); });
+  m.def(
+      "_empty_cache",
+      [] {
+        // As torch.cuda.empty_cache() does, so a queued host callback that
+        // needs Python can run during the waits.
+        py::gil_scoped_release release;
+        empty_cuda_cache();
+      },
+      call_guard);
 #endif
 
 #ifdef USE_ATEN_LIB
@@ -5491,9 +6107,12 @@ PYBIND11_MODULE(EXECUTORCH_PYTHON_MODULE_NAME, m) {
 #else
   configure_portable_tensor_output();
   m.attr("_uses_aten") = false;
-  m.attr("_tensor_output") =
-      portable_tensor_output() == PortableTensorOutput::Torch ? "torch"
-                                                              : "executorch";
+  const auto& tensor_output = tensor_output_override();
+  m.attr("_tensor_output") = !tensor_output
+      ? py::object(py::none())
+      : py::str(
+            *tensor_output == PortableTensorOutput::Torch ? "torch"
+                                                          : "executorch");
 #endif
   py::class_<PyExecuTorchResult, std::shared_ptr<PyExecuTorchResult>>(
       m,
@@ -5559,10 +6178,18 @@ PYBIND11_MODULE(EXECUTORCH_PYTHON_MODULE_NAME, m) {
           "Return a copy of this result in CPU memory.")
       .def_static(
           "from_host",
-          [](const py::object& source, int device_index) {
+          [](const py::object& source,
+             int device_index,
+             const std::optional<std::string>& dtype) {
             if (py::isinstance<PyExecuTorchResult>(source)) {
-              return source.cast<std::shared_ptr<PyExecuTorchResult>>()
-                  ->to_device(device_index);
+              const auto result =
+                  source.cast<std::shared_ptr<PyExecuTorchResult>>();
+              if (dtype && *dtype != result->dtype()) {
+                throw py::value_error(
+                    "dtype " + *dtype + " does not match the result's dtype " +
+                    result->dtype());
+              }
+              return result->to_device(device_index);
             }
             const BufferTensor host(source);
             return PyExecuTorchResult::from_host(
@@ -5571,14 +6198,26 @@ PYBIND11_MODULE(EXECUTORCH_PYTHON_MODULE_NAME, m) {
                     host.sizes().begin(), host.sizes().end()),
                 std::vector<executorch::aten::StridesType>(
                     host.strides().begin(), host.strides().end()),
-                host.scalar_type(),
+                dtype ? host_data_dtype(host.scalar_type(), *dtype)
+                      : host.scalar_type(),
                 device_index);
           },
           py::arg("source"),
           py::arg("device_index") = 0,
+          py::kw_only(),
+          py::arg("dtype") = py::none(),
           "Copy a dense CPU buffer, or a CPU ExecuTorchResult, to a CUDA "
-          "device, for use as a method input. Requires bindings built with "
-          "CUDA support.")
+          "device, for use as a method input. dtype, such as \"bfloat16\", "
+          "is the dtype of the copy, for data that comes the way results of "
+          "that dtype export it: for dtypes the buffer protocol cannot "
+          "describe, as unsigned integers of the same width. Requires "
+          "bindings built with CUDA support.")
+      // Python would otherwise treat a result as always true, and int() and
+      // float() would parse its bytes as text.
+      .def("__bool__", refuse_scalar_conversion("has no truth value"))
+      .def("__int__", refuse_scalar_conversion("cannot be converted to int"))
+      .def(
+          "__float__", refuse_scalar_conversion("cannot be converted to float"))
       .def("__repr__", &PyExecuTorchResult::repr);
 #ifndef USE_ATEN_LIB
   py::class_<
@@ -5722,6 +6361,13 @@ PYBIND11_MODULE(EXECUTORCH_PYTHON_MODULE_NAME, m) {
       },
       call_guard);
 
+  py::class_<KernelLibrary>(m, "KernelLibrary", py::module_local())
+      .def(
+          py::init<const std::string&, const std::string&>(),
+          py::arg("path"),
+          py::arg("symbol"),
+          call_guard);
+
   py::class_<PyModule>(m, "ExecuTorchModule", py::module_local())
       .def(
           "plan_execute",
@@ -5735,6 +6381,29 @@ PYBIND11_MODULE(EXECUTORCH_PYTHON_MODULE_NAME, m) {
           py::arg("method_name"),
           call_guard)
       .def("method_names", &PyModule::method_names, call_guard)
+      .def(
+          "load_method",
+          [](PyModule& self,
+             const std::string& method_name,
+             const KernelLibrary& kernels) {
+            self.load_method(method_name, kernels.kernels());
+          },
+          py::arg("method_name"),
+          py::arg("kernels"),
+          py::keep_alive<1, 3>(),
+          call_guard)
+      .def(
+          "load_method",
+          [](PyModule& self,
+             const std::string& method_name,
+             uintptr_t kernels,
+             size_t num_kernels) {
+            self.load_method(method_name, kernels_at(kernels, num_kernels));
+          },
+          py::arg("method_name"),
+          py::arg("kernels") = 0,
+          py::arg("num_kernels") = 0,
+          call_guard)
       .def(
           "run_method",
           &PyModule::run_method,
@@ -5763,6 +6432,30 @@ PYBIND11_MODULE(EXECUTORCH_PYTHON_MODULE_NAME, m) {
           call_guard);
 
   py::class_<PyBundledModule>(m, "BundledModule", py::module_local())
+      .def(
+          "load_method",
+          [](PyBundledModule& self,
+             const std::string& method_name,
+             const KernelLibrary& kernels) {
+            load_method_with_kernels(self, method_name, kernels.kernels());
+          },
+          py::arg("method_name"),
+          py::arg("kernels"),
+          py::keep_alive<1, 3>(),
+          call_guard)
+      .def(
+          "load_method",
+          [](PyBundledModule& self,
+             const std::string& method_name,
+             uintptr_t kernels,
+             size_t num_kernels) {
+            load_method_with_kernels(
+                self, method_name, kernels_at(kernels, num_kernels));
+          },
+          py::arg("method_name"),
+          py::arg("kernels") = 0,
+          py::arg("num_kernels") = 0,
+          call_guard)
       .def(
           "verify_result_with_bundled_expected_output",
           &PyBundledModule::verify_result_with_bundled_expected_output,
@@ -5831,8 +6524,27 @@ PYBIND11_MODULE(EXECUTORCH_PYTHON_MODULE_NAME, m) {
           call_guard)
       .def(
           "load_method",
-          &PyProgram::load_method,
+          [](PyProgram& self,
+             const std::string& method_name,
+             const KernelLibrary& kernels) {
+            return self.load_method(method_name, kernels.kernels());
+          },
           py::arg("method_name"),
+          py::arg("kernels"),
+          py::keep_alive<0, 3>(),
+          call_guard)
+      .def(
+          "load_method",
+          [](PyProgram& self,
+             const std::string& method_name,
+             uintptr_t kernels,
+             size_t num_kernels) {
+            return self.load_method(
+                method_name, kernels_at(kernels, num_kernels));
+          },
+          py::arg("method_name"),
+          py::arg("kernels") = 0,
+          py::arg("num_kernels") = 0,
           call_guard)
       .def(
           "method_meta",
