@@ -6,6 +6,7 @@
 
 import inspect
 import itertools
+import logging
 import math
 import random
 from functools import partial, reduce
@@ -15,6 +16,11 @@ import torch
 
 # Also registers torch.ops.qnn_custom.hadamard_transform (asserted in Hadamard.test).
 from executorch.backends.qualcomm.builders.custom_ops import _hadamard_matrix
+from executorch.backends.qualcomm.export_utils import (
+    make_quantizer,
+    prepare_pt2e,
+    QuantDtype,
+)
 
 from executorch.backends.qualcomm.tests.rework.conftest import (
     export_and_verify,
@@ -854,6 +860,25 @@ class BatchNorm2d(torch.nn.Module):
                         metrics=metrics,
                     )
 
+        with subtests.test(msg="near_zero_running_var"):
+            # Channel 0's variance is far below eps, so its scale depends on
+            # the op's eps (1e-5 here). The small weight keeps both channels in
+            # the same output range for the quantized configs.
+            module = __class__(n_features=2, affine=True).eval()
+            with torch.no_grad():
+                module.batchnorm.eps = 1e-5
+                module.batchnorm.running_var[0] = 1e-8
+                module.batchnorm.weight[0] = 1e-2
+            with expected as metrics:
+                export_and_verify(
+                    module=module,
+                    inputs=inputs,
+                    qnn_config=qnn_config,
+                    quantizer=quantizer,
+                    compile_specs=compile_spec,
+                    metrics=metrics,
+                )
+
 
 class BitwiseOp(torch.nn.Module):
     def __init__(self, op):
@@ -962,10 +987,11 @@ class Cast(torch.nn.Module):
         inputs = [
             (torch.randn(1, 2, 3, 4),),
             (torch.randint(-10, 10, (1, 2, 3, 4)),),
+            (torch.randint(0, 100, (1, 2, 3, 4), dtype=torch.uint8),),
         ]
-        dtypes = [torch.long, torch.float]
+        dtypes = [torch.long, torch.float, torch.float]
         for input, dtype in zip(inputs, dtypes):
-            with subtests.test(msg=f"to dtype:{dtype}"):
+            with subtests.test(msg=f"{input[0].dtype} to dtype:{dtype}"):
                 with expected as metrics:
                     export_and_verify(
                         module=__class__(dtype=dtype),
@@ -1369,6 +1395,52 @@ class Conv(torch.nn.Module):
             variant=2,
             transpose=True,
         )
+
+    @staticmethod
+    def test_2d_16a16w_default(subtests, caplog):
+        warning = "use_16a16w with per-channel conv weights"
+
+        def weight_qscheme(**make_quantizer_kwargs):
+            module = __class__(
+                in_channels=4,
+                out_channels=8,
+                kernel_size=3,
+                stride=1,
+                padding=1,
+                dilation=1,
+                groups=1,
+                bias=True,
+                variant=2,
+                transpose=False,
+            ).eval()
+            inputs = (torch.randn(1, 4, 8, 8),)
+            quantizer = make_quantizer(
+                quant_dtype=QuantDtype.use_16a16w,
+                **make_quantizer_kwargs,
+            )
+            exported = torch.export.export(module, inputs, strict=True).module()
+            prepared = prepare_pt2e(exported, quantizer)
+            [conv] = [
+                n
+                for n in prepared.graph.nodes
+                if n.target == torch.ops.aten.conv2d.default
+            ]
+            # prepare_pt2e inserts the weight observer between weight and conv.
+            return prepared.get_submodule(conv.args[1].target).qscheme
+
+        with subtests.test(msg="default_is_per_tensor"):
+            with caplog.at_level(logging.WARNING):
+                caplog.clear()
+                qscheme = weight_qscheme()
+            assert qscheme == torch.per_tensor_symmetric, qscheme
+            assert warning not in caplog.text
+
+        with subtests.test(msg="explicit_per_channel_is_respected_and_warns"):
+            with caplog.at_level(logging.WARNING):
+                caplog.clear()
+                qscheme = weight_qscheme(per_channel_conv=True)
+            assert qscheme == torch.per_channel_symmetric, qscheme
+            assert warning in caplog.text
 
     @staticmethod
     @unpack_fixtures
@@ -3921,19 +3993,21 @@ class PowScalar(torch.nn.Module):
     @staticmethod
     @unpack_fixtures
     def test(subtests, qnn_config, quantizer, compile_spec, expected):
-        inputs = (torch.rand(10, 10) + 0.1,)
         bases = [2.0, 3.0, 9, 0.5]
-        for base in bases:
-            with subtests.test(msg=f"base:{base}"):
-                with expected as metrics:
-                    export_and_verify(
-                        module=__class__(base=base),
-                        inputs=inputs,
-                        qnn_config=qnn_config,
-                        quantizer=quantizer,
-                        compile_specs=compile_spec,
-                        metrics=metrics,
-                    )
+        shapes = [(10, 10), (1, 4, 8, 8)]
+        for shape in shapes:
+            inputs = (torch.rand(shape) + 0.1,)
+            for base in bases:
+                with subtests.test(msg=f"shape:{shape}, base:{base}"):
+                    with expected as metrics:
+                        export_and_verify(
+                            module=__class__(base=base),
+                            inputs=inputs,
+                            qnn_config=qnn_config,
+                            quantizer=quantizer,
+                            compile_specs=compile_spec,
+                            metrics=metrics,
+                        )
 
 
 class PowTensorScalar(torch.nn.Module):

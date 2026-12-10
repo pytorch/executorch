@@ -32,11 +32,13 @@ def define_common_targets():
             "//executorch/kernels/portable/cpu/util:select_copy_util",
             "//executorch/kernels/portable/cpu/util:advanced_index_util",
             "//executorch/kernels/portable/cpu/util:slice_util",
+            "//executorch/kernels/portable/cpu/util:sort_util",
             "//executorch/kernels/portable/cpu/util:stack_util",
             "//executorch/kernels/portable/cpu/util:elementwise_util",
             "//executorch/kernels/portable/cpu/util:upsample_util",
             "//executorch/kernels/portable/cpu/util:vectorized_math",
             "//executorch/kernels/portable/cpu/util:grid_sampler_2d_util",
+            "//executorch/kernels/portable/cpu/util:embedding_bag_util",
         ],
         visibility = ["PUBLIC"],
     )
@@ -363,6 +365,17 @@ def define_common_targets():
     )
 
     runtime.cxx_library(
+        name = "sort_util",
+        exported_headers = ["sort_util.h"],
+        exported_deps = [
+            ":math_util",
+            "//executorch/extension/threadpool:threadpool",
+            "//executorch/runtime/kernel:kernel_includes",
+        ],
+        visibility = ["//executorch/kernels/portable/cpu/...", "//executorch/kernels/optimized/cpu/..."],
+    )
+
+    runtime.cxx_library(
         name = "stack_util",
         srcs = ["stack_util.cpp"],
         exported_headers = ["stack_util.h"],
@@ -410,6 +423,20 @@ def define_common_targets():
         srcs = ["grid_sampler_2d_util.cpp"],
         exported_headers = ["grid_sampler_2d_util.h"],
         deps = [
+            "//executorch/runtime/kernel:kernel_includes",
+        ],
+        visibility = ["//executorch/kernels/portable/cpu/...", "//executorch/kernels/optimized/cpu/..."],
+    )
+
+    runtime.cxx_library(
+        name = "embedding_bag_util",
+        srcs = ["embedding_bag_util.cpp"],
+        exported_headers = ["embedding_bag_util.h"],
+        deps = [
+            "//executorch/runtime/core/exec_aten/util:scalar_type_util",
+            "//executorch/runtime/core/exec_aten/util:tensor_util",
+        ],
+        exported_deps = [
             "//executorch/runtime/kernel:kernel_includes",
         ],
         visibility = ["//executorch/kernels/portable/cpu/...", "//executorch/kernels/optimized/cpu/..."],
