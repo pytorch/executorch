@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -19,6 +20,7 @@
 #include <executorch/backends/native/runtime/engine/Engine.h>
 #include <executorch/backends/native/runtime/engine/ggml/GgmlCache.h>
 #include <executorch/backends/native/runtime/engine/ggml/GgmlEngine.h>
+#include <executorch/backends/native/runtime/graph/TensorMeta.h>
 
 namespace ptn {
 
@@ -45,10 +47,17 @@ struct GraphInstance;
 // compile that binds each key, so releasing executables keeps its value; a
 // constant lives while an executable holds it.
 struct GgmlContextState {
+  // The GgmlEngineHost that created the context, whose rows buffers its
+  // executables bind.
+  const void* host = nullptr;
   struct Constant {
     std::weak_ptr<ggml_tensor> tensor;
     // How the tensor was loaded, which every later binder must match.
     std::shared_ptr<const GgmlLoadPlan> plan;
+    // The metadata of the binding that loaded it, and whether its device
+    // values depend on other constants (row scales, a folded scale).
+    TensorMeta meta;
+    bool derived = false;
   };
 
   std::unordered_set<std::string> keys;
@@ -56,6 +65,34 @@ struct GgmlContextState {
   // Every method of the program, which a key's storage type must suit.
   std::vector<const Method*> methods;
   std::unordered_map<std::string, Constant> constants;
+  // A constant another context loaded and lends: its device tensor, how it
+  // was loaded, and its metadata.
+  struct Lent {
+    std::shared_ptr<ggml_tensor> tensor;
+    std::shared_ptr<const GgmlLoadPlan> plan;
+    TensorMeta meta;
+  };
+  // Constants proven identical, in metadata and package bytes, to a constant
+  // another context lends, by the owner key of the data key they replace. A
+  // binding uses the lent tensor only if it would load exactly what its plan
+  // recorded; otherwise it loads its own, or throws when `share_required`.
+  // The context holds the tensor until a compile that loads it another way
+  // succeeds, then only watches it: a later binding that matches still uses
+  // it while its source holds it.
+  struct Borrowed {
+    std::shared_ptr<ggml_tensor> held;
+    std::weak_ptr<ggml_tensor> tensor;
+    std::shared_ptr<const GgmlLoadPlan> plan;
+  };
+  std::unordered_map<std::string, Borrowed> borrowed;
+  bool share_required = false;
+  // The data keys bound to lent tensors, and the distinct bytes they reuse,
+  // since the context was created.
+  std::set<std::string> shared_keys;
+  std::unordered_set<const ggml_tensor*> deduped;
+  size_t deduped_bytes = 0;
+  // Bytes of the constants compiles bound in place in a mapped package.
+  size_t in_place_bytes = 0;
 
   // The backends every executable of the context runs on, and the one
   // scheduler whose compute buffers all their graphs allocate from. Each
@@ -72,6 +109,63 @@ struct GgmlContextState {
   size_t compute_buffer_bytes = 0;
   size_t compute_buffer_allocations = 0;
 };
+
+// Rows a GgmlEngineHost keeps in its device's memory, as one [row_elements,
+// rows] tensor.
+struct GgmlRowsBuffer final : RowsBuffer {
+  explicit GgmlRowsBuffer(const void* host) : RowsBuffer(host) {}
+
+  ggml_context_ptr context;
+  ggml_backend_buffer_ptr buffer;
+  ggml_tensor* tensor = nullptr;
+  int64_t rows = 0;
+  int64_t row_elements = 0;
+};
+
+// Throws std::invalid_argument for a dtype other than Float, a nonpositive
+// extent or more rows than int32 indices reach.
+std::shared_ptr<GgmlRowsBuffer> make_ggml_rows_buffer(
+    const void* host,
+    ggml_backend_dev_t device,
+    ScalarType dtype,
+    int64_t rows,
+    int64_t row_elements);
+
+// Constants a context lends, by the data key the exporter named, and the
+// package they loaded from, whose bytes a borrower's must equal; `host`
+// identifies the GgmlEngineHost whose contexts may share them.
+struct GgmlSharedConstants final : SharedConstants {
+  explicit GgmlSharedConstants(const void* host) : SharedConstants(host) {}
+
+  std::shared_ptr<const Package> package;
+  std::unordered_map<std::string, GgmlContextState::Lent> constants;
+};
+
+// The constants of `state` that `data_keys` of `package` name, as live
+// executables loaded them, with the metadata of the binding that loaded each,
+// lent under the identity of `state`'s host.
+// Throws std::invalid_argument for a key the package lacks, one no live
+// executable of `state` loaded (unread, released, or used from another
+// context's storage, which only that context lends), one loaded more than one
+// way, or one whose device values depend on other constants, such as an
+// AffineGroup weight and its scales or a weight a batch norm scales.
+std::shared_ptr<const GgmlSharedConstants> export_ggml_constants(
+    const GgmlContextState& state,
+    std::shared_ptr<const Package> package,
+    const std::vector<std::string>& data_keys);
+
+// Why the constant `local_key` of `package` cannot use the lent `source_key`:
+// it is not lent, absent, written or unread by every method of `methods` (a
+// binding no node uses is never loaded), of other metadata in one, or of
+// other bytes. Empty when it is identical. Bytes are compared in place where
+// both packages map them; a package read through file I/O copies each tensor
+// whole first.
+std::string unshareable_constant(
+    const GgmlSharedConstants& shared,
+    const std::string& source_key,
+    const Package& package,
+    const std::vector<const Method*>& methods,
+    const std::string& local_key);
 
 // `kv_cache`, which must outlive the executable, serves the method's
 // kvcache::update_and_attend calls; a method with such calls and no cache

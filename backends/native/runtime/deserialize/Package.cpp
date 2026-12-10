@@ -284,6 +284,43 @@ std::optional<std::vector<int64_t>> Package::metadata_ints(
   return found->get<std::vector<int64_t>>();
 }
 
+std::optional<std::string> Package::metadata_string(
+    const std::string& name) const {
+  if (metadata_.empty()) {
+    return std::nullopt;
+  }
+  const Json doc = parse_metadata(metadata_);
+  const auto found = doc.find(name);
+  if (found == doc.end()) {
+    return std::nullopt;
+  }
+  if (!found->is_string()) {
+    throw std::runtime_error(
+        "package: metadata '" + name + "' is not a string");
+  }
+  return found->get<std::string>();
+}
+
+std::optional<std::vector<std::string>> Package::metadata_strings(
+    const std::string& name) const {
+  if (metadata_.empty()) {
+    return std::nullopt;
+  }
+  const Json doc = parse_metadata(metadata_);
+  const auto found = doc.find(name);
+  if (found == doc.end()) {
+    return std::nullopt;
+  }
+  if (!found->is_array() ||
+      !std::all_of(found->begin(), found->end(), [](const Json& item) {
+        return item.is_string();
+      })) {
+    throw std::runtime_error(
+        "package: metadata '" + name + "' is not a list of strings");
+  }
+  return found->get<std::vector<std::string>>();
+}
+
 std::optional<ConstantInfo> Package::constant_info(
     const std::string& key) const {
   if (!tensors_) {
