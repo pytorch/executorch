@@ -615,12 +615,29 @@ def _bundled_template(*, preserve_tool_names=False):
 def test_preserved_tool_name_cannot_be_a_reserved_recipient(name):
     from executorch.examples.llm_server.python.errors import APIError
     from executorch.examples.llm_server.python.protocol import ChatMessage
+    from executorch.examples.llm_server.python.server import build_app
+    from fastapi.testclient import TestClient
 
     template = _bundled_template(preserve_tool_names=True)
     tools = [{"type": "function", "function": {"name": name, "parameters": {}}}]
     with pytest.raises(APIError, match="reserved Muse recipient") as error:
         template.render([ChatMessage(role="user", content="Hello")], tools=tools)
     assert error.value.status == 400
+
+    serving, runtime = _glimmer_serving([{"text": "never"}], template=template)
+    serving._tool_detector_cls = AtemToolCallDetector
+    client = TestClient(build_app(serving, serving._model_id))
+    response = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": serving._model_id,
+            "messages": [{"role": "user", "content": "Hello"}],
+            "tools": tools,
+        },
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_value"
+    assert not runtime.prompts
 
 
 def test_mixed_tool_names_remain_distinct_in_preserve_mode():
@@ -639,6 +656,12 @@ def test_mixed_tool_names_remain_distinct_in_preserve_mode():
     first = [ChatMessage(role="user", content="lookup is also plain text")]
     prompt = template.render(first, tools=tools)
     assert '# Valid recipients: "self", "lookup", "lookup.*", "user".' in prompt
+    assert (
+        "to=example_tool_name.example_function_name\n\n"
+        '<atem:function_calls>\n<atem:invoke name="example_tool_name.example_function_name">'
+        in prompt
+    )
+    assert "If the tool namespace is not specified" in prompt
     assert '"name": "lookup", "description":' in prompt
     assert '"name": "lookup.lookup", "description":' in prompt
     with pytest.raises(APIError, match="Ambiguous tool names"):

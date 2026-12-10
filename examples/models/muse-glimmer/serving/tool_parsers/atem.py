@@ -262,6 +262,8 @@ class AtemToolCallDetector:
             cursor = invocation.end
             name = invocation.name
             if name not in tools:
+                # Retain the name.name -> name fallback even under --preserve-tool-names
+                # so Muse Glimmer 1.0's qualified-name prior still resolves when unambiguous.
                 matches = [key for key in tools if wire_tool_name(key) == name]
                 if len(matches) == 1:
                     name = matches[0]

@@ -161,7 +161,9 @@ tool parsing is enabled with `--tool-parser atem`. Reasoning preceding tool call
 streams incrementally; complete calls are buffered and validated before delivery.
 Tool names normally use Muse's qualified spelling (`lookup.lookup` for `lookup`).
 `--preserve-tool-names` keeps the client's spelling in the prompt instead, including
-bare names such as `lookup` and qualified names such as `catalog.lookup`.
+bare names such as `lookup` and qualified names such as `catalog.lookup`; ATEM
+parsing still maps an unambiguous `lookup.lookup` call back to `lookup` when only
+the bare name is declared.
 Malformed parameter bodies, duplicate parameters, undefined calls, and arguments
 that violate their JSON Schema produce `invalid_tool_output` errors, with no tool
 calls emitted. Parameters support union schemas and local JSON pointer references;

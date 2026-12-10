@@ -95,14 +95,17 @@
     {%- if tools -%}
         {%- for tool in tools -%}
             {%- set fn = tool.function if tool.function is defined else tool -%}
-            {%- set name = fn.name.split('.')[0] ~ '.*' if '.' in fn.name else fn.name -%}
+            {%- set ns_part = fn.name.split('.')[0] if '.' in fn.name else '' -%}
+            {%- set name = ns_part ~ '.*' if ns_part else fn.name -%}
             {%- set recipient = name | tojson -%}
             {%- if recipient not in rns.recipients -%}
                 {%- set rns.recipients = rns.recipients + [recipient] -%}
             {%- endif -%}
         {%- endfor -%}
     {%- endif -%}
-    {%- set rns.recipients = rns.recipients + ['"user"'] -%}
+    {%- if '"user"' not in rns.recipients -%}
+        {%- set rns.recipients = rns.recipients + ['"user"'] -%}
+    {%- endif -%}
     {{- '# Valid recipients: ' + rns.recipients | join(', ') + '.' -}}
 {%- endmacro -%}
 {{- bos_token -}}
