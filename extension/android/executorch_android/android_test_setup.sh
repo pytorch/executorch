@@ -31,7 +31,7 @@ prepare_tinyllama() {
 prepare_golden() {
   # _test_backend.yml uploads these with retention-days: 90, so this pin has to
   # be refreshed from a newer hourly key before it ages out.
-  local url="https://gha-artifacts.s3.amazonaws.com/pytorch/executorch/test-backend-artifacts/golden-artifacts-xnnpack/golden_artifacts_26082700.zip"
+  local url="https://gha-artifacts.s3.amazonaws.com/pytorch/executorch/test-backend-artifacts/golden-artifacts-xnnpack/golden_artifacts_26113002.zip"
   curl -fsSL -o /tmp/golden.zip "$url"
   unzip -o /tmp/golden.zip -d /tmp/golden/
   for model in mobilenet_v2 vit_b_16; do

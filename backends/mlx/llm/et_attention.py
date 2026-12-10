@@ -75,6 +75,15 @@ class MLXAttentionMHA(Attention):
         self.use_qk_norm = args.use_qk_norm
         self.qk_norm_before_rope = args.qk_norm_before_rope
         self.enable_dynamic_shape = args.enable_dynamic_shape
+        self.headwise_attn_output_gate = args.headwise_attn_output_gate
+        self.is_sliding = (
+            args.layer_types is not None
+            and layer_id < len(args.layer_types)
+            and args.layer_types[layer_id] == "sliding_attention"
+        )
+        self.window_size = args.sliding_window if self.is_sliding else None
+        if self.headwise_attn_output_gate:
+            self.og = nn.Linear(self.dim, self.n_local_heads, bias=False)
 
         if self.use_qk_norm:
             self.q_norm_fn = RMSNorm(self.head_dim, eps=args.norm_eps)
@@ -144,6 +153,13 @@ class MLXAttentionMHA(Attention):
         instance.use_qk_norm = other.use_qk_norm
         instance.qk_norm_before_rope = other.qk_norm_before_rope
         instance.enable_dynamic_shape = other.enable_dynamic_shape
+        instance.headwise_attn_output_gate = other.headwise_attn_output_gate
+        instance.is_sliding = other.is_sliding
+        instance.window_size = (
+            other.rope.params.sliding_window if other.is_sliding else None
+        )
+        if instance.headwise_attn_output_gate:
+            instance.og = other.og
 
         # Share weight references
         instance.wq = other.wq
@@ -203,6 +219,9 @@ class MLXAttentionMHA(Attention):
         else:
             start_pos = input_pos[0].item()
 
+        torch._check_is_size(start_pos)
+        torch._check(start_pos + seqlen <= self.max_context_len)
+
         if self.use_fused_rope:
             # Transpose to BHSD first (mlx::rope expects BHSD)
             q = q.transpose(1, 2)
@@ -239,14 +258,29 @@ class MLXAttentionMHA(Attention):
             k = self.k_norm_fn(k)
         k, v = self.kv_cache.update(start_pos, k, v)
 
+        attn_mask = None
+        if self.window_size:
+            query_pos = (start_pos + torch.arange(seqlen, device=q.device)).unsqueeze(
+                -1
+            )
+            key_pos = torch.arange(self.max_context_len, device=q.device)
+            visible = (key_pos <= query_pos) & (key_pos > query_pos - self.window_size)
+            attn_mask = torch.where(visible, 0.0, float("-inf")).to(q.dtype)
+            attn_mask = attn_mask[:, : start_pos + seqlen]
+
         output = torch.ops.mlx.custom_sdpa(
             q,
             k,
             v,
             start_pos=start_pos,
-            is_causal=True,
+            attn_mask=attn_mask,
+            is_causal=attn_mask is None,
             scale=self.head_dim**-0.5,
         )
 
-        output = output.transpose(1, 2).contiguous().view(bsz, seqlen, -1)
+        output = output.transpose(1, 2)
+        if self.headwise_attn_output_gate:
+            gate = torch.sigmoid(self.og(x).unsqueeze(-1).to(output.dtype))
+            output = output * gate
+        output = output.contiguous().view(bsz, seqlen, -1)
         return self.wo(output), None

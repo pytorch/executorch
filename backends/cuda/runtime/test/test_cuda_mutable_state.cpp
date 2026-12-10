@@ -355,6 +355,53 @@ TEST(CudaMutableStateTest, RebindRejectsCudaGraphHandle) {
   EXPECT_EQ(cudaFree(source_ptr), cudaSuccess);
 }
 
+// A capture would record this session's buffers into every replay, and
+// creating them allocates and copies synchronously.
+TEST(CudaMutableStateTest, RebindRejectsCapture) {
+  if (!cuda_device_available()) {
+    GTEST_SKIP() << "CUDA device unavailable";
+  }
+
+  void* source_ptr = nullptr;
+  auto source_tensor = make_device_tensor({1.0f}, &source_ptr);
+  ASSERT_NE(source_tensor, nullptr);
+  ASSERT_NE(source_ptr, nullptr);
+
+  FakeContainer container;
+  container.internal_names = {"internal_state"};
+  container.fqns = {"model.state"};
+  container.extracted["model.state"] =
+      reinterpret_cast<aoti::AtenTensorHandle>(source_tensor.get());
+  cu::MutableStateContextOwner c;
+  cu::CudaDelegateHandle handle = fake_container_handle(&container);
+
+  c.register_fqns({"model.state"});
+  c.with_load_scope([&] { cu::mutable_state_note_handle(&handle); });
+  ASSERT_TRUE(c.available());
+  ASSERT_EQ(c.validate_coverage(), Error::Ok);
+
+  auto token = c.create_session();
+  ASSERT_TRUE(token.ok());
+
+  // With no stream selected, the backend runs on the per-thread stream.
+  ASSERT_EQ(
+      cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeRelaxed),
+      cudaSuccess);
+  const Error status = c.with_active_session(token.get(), [&] {
+    return cu::mutable_state_rebind_for_execute(&handle);
+  });
+  cudaGraph_t graph = nullptr;
+  EXPECT_EQ(cudaStreamEndCapture(cudaStreamPerThread, &graph), cudaSuccess);
+  if (graph != nullptr) {
+    EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  }
+  EXPECT_EQ(status, Error::NotSupported);
+  EXPECT_EQ(container.update_calls, 0u);
+
+  c.destroy_session(token.get());
+  EXPECT_EQ(cudaFree(source_ptr), cudaSuccess);
+}
+
 TEST(CudaMutableStateTest, CapturesClonesAndRebindsDeviceBuffer) {
   if (!cuda_device_available()) {
     GTEST_SKIP() << "CUDA device unavailable";
