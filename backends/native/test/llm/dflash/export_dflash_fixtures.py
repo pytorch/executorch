@@ -14,6 +14,7 @@ cannot import, for the Native speculative decoding tests:
 
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 import torch
@@ -93,6 +94,20 @@ def export_unlendable_counting_target(root: Path) -> None:
     )
 
 
+def write_draft_missing_weight(draft: Path, out: Path) -> None:
+    """Copies `draft` with one of its own weights stored under another name:
+    it pairs by its metadata, and only loading it on the engine finds the
+    weight missing."""
+    old, new = b"draft_forward/draft.fc.weight", b"draft_forward/draft.fc.missin"
+    with zipfile.ZipFile(draft) as src, zipfile.ZipFile(out, "w") as dst:
+        for info in src.infolist():
+            data = src.read(info)
+            if info.filename == "program.safetensors":
+                assert data.count(old) == 1
+                data = data.replace(old, new)
+            dst.writestr(info, data)
+
+
 def main() -> None:
     root = Path(sys.argv[1])
     root.mkdir(parents=True, exist_ok=True)
@@ -116,6 +131,8 @@ def main() -> None:
                 metadata | {BLOCK_SIZE_KEY: 2**63 - 1},
                 str(root / f"{name}_huge_block.ptn"),
             )
+
+    write_draft_missing_weight(root / "draft.ptn", root / "draft_missing_weight.ptn")
     export_counting_drafts(root)
     export_mispaired_counting_drafts(root)
     export_unlendable_counting_target(root)
