@@ -8,6 +8,7 @@
 
 import asyncio
 import sys
+from unittest.mock import Mock
 
 import pytest
 
@@ -56,6 +57,18 @@ def test_http_queue_bound_is_not_a_worker_flag(arguments, options, expected):
     args = serve_batching._parse_args(arguments + options)
     assert args.max_queued_requests == expected
     assert not any("queued" in flag for flag in serve_batching._worker_command(args))
+
+
+@pytest.mark.parametrize("preserve", [False, True])
+def test_tool_name_policy_reaches_template(arguments, monkeypatch, preserve):
+    template = Mock(return_value=_StubTemplate())
+    monkeypatch.setattr(serve_batching, "ChatTemplate", template)
+    monkeypatch.setattr(serve_batching, "build_app", Mock())
+    args = serve_batching._parse_args(
+        arguments + (["--preserve-tool-names"] if preserve else [])
+    )
+    serve_batching.build_app_from_args(args)
+    assert template.call_args.kwargs["preserve_tool_names"] is preserve
 
 
 @pytest.mark.parametrize("captures", [0, 1, 8])
