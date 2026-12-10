@@ -204,7 +204,9 @@
         {%- if message.get('reasoning_content') -%}
             {{- '<|start|>assistant to=self<|message|>' + message['reasoning_content'] + '<|eom|>' -}}
         {%- endif -%}
-        {%- if message.get('tool_calls') -%}
+        {%- if message.get('replay_tool_call') is sameas true -%}
+            {{- '<|start|>assistant' ~ message.content ~ end_token -}}
+        {%- elif message.get('tool_calls') -%}
             {#- Commentary and tools can share one assistant message. Keep the
                 text first and continue the same turn into its tool blocks. -#}
             {%- if message.get('content') -%}
