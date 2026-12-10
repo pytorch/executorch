@@ -386,6 +386,10 @@ std::optional<std::string> NativeExecutor::annotated_weight(
   return std::nullopt;
 }
 
+ImportBase NativeExecutor::import_base() const {
+  return {state_->package, state_->program, state_->method};
+}
+
 SharedConstantCandidates NativeExecutor::export_constants(
     std::vector<ShareCandidate> keys) const {
   SharedConstantCandidates candidates{
