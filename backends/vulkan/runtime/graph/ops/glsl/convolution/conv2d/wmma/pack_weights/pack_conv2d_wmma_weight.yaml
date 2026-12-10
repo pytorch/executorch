@@ -1,0 +1,16 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+# fp16 only: the cooperative-matrix conv2d path requires 16-bit storage
+# buffers, so the weight is staged as fp16 too.
+pack_conv2d_wmma_weight:
+  parameter_names_with_default_values:
+    DTYPE: half
+  generate_variant_forall:
+    DTYPE:
+      - VALUE: half
+  shader_variants:
+    - NAME: pack_conv2d_wmma_weight

@@ -1,0 +1,50 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+# Variants of the architecture-family FP16 cooperative-matrix conv2d. Each one
+# is described by a row in impl/convolution/conv2d/wmma/Conv2dWmmaFamily.cpp,
+# which also carries its tile geometry; the two must stay in sync.
+#
+# Name:
+# t<WG_TILE_M>x<WG_TILE_N>k<WG_TILE_K>g<SG_GRID_X><SG_GRID_Y>s<SUBGROUP_SIZE>
+# followed by m8 (MMA_M = 8), fl (FRAG_LAYOUT), f32a (fp32 accumulators, input
+# zeroing by mask: every variant) and u (TAP_UNIFORM). The dtype suffix comes
+# from generate_variant_forall.
+
+conv2d_wmma:
+  parameter_names_with_default_values:
+    DTYPE: half
+    MMA_M: 16
+    MMA_N: 16
+    MMA_K: 16
+    WG_TILE_M: 32
+    WG_TILE_N: 64
+    WG_TILE_K: 16
+    SG_GRID_X: 2
+    SG_GRID_Y: 1
+    SUBGROUP_SIZE: 32
+    FRAG_LAYOUT: false
+    TAP_UNIFORM: false
+  # The kernels are fp16 only, with texture3d input and output.
+  generate_variant_forall:
+    DTYPE:
+      - VALUE: half
+  shader_variants:
+    # MMA 16x16x16, subgroup size 32, K step 32: the AMD and NVIDIA families.
+    - NAME: conv2d_wmma_t32x64k32g21s32f32a
+      WG_TILE_K: 32
+    - NAME: conv2d_wmma_t32x64k32g21s32f32au
+      WG_TILE_K: 32
+      TAP_UNIFORM: true
+    # MMA 8x16x16 (the only fp16 shape Intel Xe2 exposes), subgroup size 16,
+    # fragment-contiguous shared memory.
+    - NAME: conv2d_wmma_t32x64k16g42s16m8flf32au
+      MMA_M: 8
+      SG_GRID_X: 4
+      SG_GRID_Y: 2
+      SUBGROUP_SIZE: 16
+      FRAG_LAYOUT: true
+      TAP_UNIFORM: true

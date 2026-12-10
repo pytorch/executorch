@@ -56,3 +56,20 @@ target_compile_options(
 )
 target_link_libraries(vulkan_coopmat_family_test PRIVATE GTest::gtest_main)
 add_test(vulkan_coopmat_family_test vulkan_coopmat_family_test)
+
+add_executable(
+  vulkan_conv2d_wmma_family_test
+  ${CMAKE_CURRENT_SOURCE_DIR}/conv2d_wmma_family_test.cpp
+  ${VULKAN_OPS_PATH}/impl/convolution/conv2d/wmma/Conv2dWmmaFamily.cpp
+)
+target_include_directories(
+  vulkan_conv2d_wmma_family_test PRIVATE ${EXECUTORCH_ROOT}/..
+)
+target_compile_definitions(
+  vulkan_conv2d_wmma_family_test
+  PRIVATE CONV2D_WMMA_FAMILY_TEST_GLSL_DIR="${VULKAN_OPS_PATH}/glsl"
+)
+target_link_libraries(
+  vulkan_conv2d_wmma_family_test PRIVATE GTest::gtest_main
+)
+add_test(vulkan_conv2d_wmma_family_test vulkan_conv2d_wmma_family_test)
