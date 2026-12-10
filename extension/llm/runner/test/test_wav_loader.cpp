@@ -20,11 +20,15 @@
 
 using executorch::extension::llm::kOneOverIntMax;
 using executorch::extension::llm::kOneOverShortMax;
+using executorch::extension::llm::kWavFormatExtensible;
 using executorch::extension::llm::kWavFormatIeeeFloat;
+using executorch::extension::llm::kWavFormatPcm;
+using executorch::extension::llm::load_wav_audio;
 using executorch::extension::llm::load_wav_audio_data;
 using executorch::extension::llm::load_wav_header;
 using executorch::extension::llm::WavHeader;
 using executorch::extension::testing::TempFile;
+using executorch::runtime::Error;
 
 namespace {
 
@@ -515,4 +519,129 @@ TEST_F(WavLoaderTest, LoadAudioData32BitPcmBoundaryValues) {
     EXPECT_NEAR(audio[i], expected, 1e-6f)
         << "Mismatch at sample " << i << " (value=" << samples[i] << ")";
   }
+}
+
+TEST_F(WavLoaderTest, LoadAudioReturnsErrorsInsteadOfAborting) {
+  const std::vector<uint8_t> unsupported =
+      make_wav_bytes_with_format(0x0006, 16, {0, 0, 0, 0});
+  TempFile unsupported_file(unsupported.data(), unsupported.size());
+  EXPECT_EQ(
+      load_wav_audio(unsupported_file.path()).error(), Error::NotSupported);
+
+  const std::vector<uint8_t> inflated =
+      make_malformed_wav_with_inflated_size(1024 * 1024, 4);
+  TempFile inflated_file(inflated.data(), inflated.size());
+  EXPECT_EQ(
+      load_wav_audio(inflated_file.path()).error(), Error::InvalidArgument);
+
+  TempFile bogus_file(std::string("not a wav file"));
+  EXPECT_EQ(load_wav_audio(bogus_file.path()).error(), Error::InvalidArgument);
+
+  EXPECT_EQ(
+      load_wav_audio(std::string("/nonexistent/audio.wav")).error(),
+      Error::AccessFailed);
+}
+
+TEST_F(WavLoaderTest, LoadAudioReportsChannelsAndRate) {
+  const std::vector<uint8_t> wav_bytes =
+      make_pcm_wav_bytes(16, {1000, -1000, 500, -500}, 2, 44100);
+  TempFile file(wav_bytes.data(), wav_bytes.size());
+
+  auto audio = load_wav_audio(file.path());
+  ASSERT_TRUE(audio.ok());
+  EXPECT_EQ(audio->num_channels, 2);
+  EXPECT_EQ(audio->sample_rate, 44100);
+  ASSERT_EQ(audio->samples.size(), 4);
+  EXPECT_NEAR(audio->samples[1], -1000.0f * kOneOverShortMax, 1e-6f);
+}
+
+TEST_F(WavLoaderTest, LoadAudio24BitPcm) {
+  const std::vector<int32_t> samples = {0, 8388607, -8388608, 4194304};
+  const std::vector<uint8_t> wav_bytes = make_pcm_wav_bytes(24, samples);
+  TempFile file(wav_bytes.data(), wav_bytes.size());
+
+  auto audio = load_wav_audio(file.path());
+  ASSERT_TRUE(audio.ok());
+  ASSERT_EQ(audio->samples.size(), samples.size());
+  EXPECT_NEAR(audio->samples[0], 0.0f, 1e-7f);
+  EXPECT_NEAR(audio->samples[1], 1.0f, 1e-6f);
+  EXPECT_NEAR(audio->samples[2], -8388608.0f / 8388607.0f, 1e-6f);
+  EXPECT_NEAR(audio->samples[3], 4194304.0f / 8388607.0f, 1e-6f);
+}
+
+TEST_F(WavLoaderTest, LoadAudio8BitPcm) {
+  const std::vector<int32_t> samples = {128, 255, 0};
+  const std::vector<uint8_t> wav_bytes = make_pcm_wav_bytes(8, samples);
+  TempFile file(wav_bytes.data(), wav_bytes.size());
+
+  auto audio = load_wav_audio(file.path());
+  ASSERT_TRUE(audio.ok());
+  ASSERT_EQ(audio->samples.size(), samples.size());
+  EXPECT_NEAR(audio->samples[0], 0.0f, 1e-7f);
+  EXPECT_NEAR(audio->samples[1], 1.0f, 1e-6f);
+  EXPECT_NEAR(audio->samples[2], -128.0f / 127.0f, 1e-6f);
+}
+
+TEST_F(WavLoaderTest, LoadAudioExtensibleFormat) {
+  std::vector<uint8_t> bytes;
+  append_bytes(bytes, "RIFF");
+  append_le32(bytes, 4 + 8 + 40 + 8 + 4);
+  append_bytes(bytes, "WAVE");
+  append_bytes(bytes, "fmt ");
+  append_le32(bytes, 40);
+  append_le16(bytes, kWavFormatExtensible);
+  append_le16(bytes, 1); // channels
+  append_le32(bytes, 16000);
+  append_le32(bytes, 32000);
+  append_le16(bytes, 2); // block align
+  append_le16(bytes, 16); // bits per sample
+  append_le16(bytes, 22); // cbSize
+  append_le16(bytes, 16); // valid bits
+  append_le32(bytes, 0x4); // channel mask
+  append_le16(bytes, kWavFormatPcm); // sub-format GUID, first two bytes
+  for (int i = 0; i < 14; ++i) {
+    bytes.push_back(0);
+  }
+  append_bytes(bytes, "data");
+  append_le32(bytes, 4);
+  append_le16(bytes, 1000);
+  append_le16(bytes, static_cast<uint16_t>(-1000));
+  TempFile file(bytes.data(), bytes.size());
+
+  auto audio = load_wav_audio(file.path());
+  ASSERT_TRUE(audio.ok());
+  ASSERT_EQ(audio->samples.size(), 2);
+  EXPECT_NEAR(audio->samples[0], 1000.0f * kOneOverShortMax, 1e-6f);
+}
+
+TEST_F(WavLoaderTest, LoadHeaderWithChunkBeforeFmt) {
+  const std::vector<uint8_t> plain = make_pcm_wav_bytes(16, {1000, -1000});
+  std::vector<uint8_t> bytes(plain.begin(), plain.begin() + 12);
+  append_bytes(bytes, "JUNK");
+  append_le32(bytes, 3); // odd size: one pad byte follows
+  bytes.insert(bytes.end(), {1, 2, 3, 0});
+  bytes.insert(bytes.end(), plain.begin() + 12, plain.end());
+  TempFile file(bytes.data(), bytes.size());
+
+  std::unique_ptr<WavHeader> header = load_wav_header(file.path());
+  ASSERT_NE(header, nullptr);
+  EXPECT_EQ(header->AudioFormat, 1);
+  EXPECT_EQ(header->SamplesPerSec, 16000);
+  EXPECT_EQ(header->dataOffset, 56);
+  auto audio = load_wav_audio(file.path());
+  ASSERT_TRUE(audio.ok());
+  EXPECT_NEAR(audio->samples[1], -1000.0f * kOneOverShortMax, 1e-6f);
+}
+
+TEST_F(WavLoaderTest, LoadHeaderRejectsChunkPastEndOfFile) {
+  // A chunk size near 4 GiB must not wrap the chunk offset back into the file.
+  const std::vector<uint8_t> plain = make_pcm_wav_bytes(16, {1000});
+  std::vector<uint8_t> bytes(plain.begin(), plain.begin() + 12);
+  append_bytes(bytes, "JUNK");
+  append_le32(bytes, 0xFFFFFFF8);
+  bytes.insert(bytes.end(), plain.begin() + 12, plain.end());
+  TempFile file(bytes.data(), bytes.size());
+
+  EXPECT_EQ(load_wav_header(file.path()), nullptr);
+  EXPECT_EQ(load_wav_audio(file.path()).error(), Error::InvalidArgument);
 }

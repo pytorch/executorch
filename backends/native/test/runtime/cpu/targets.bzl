@@ -38,6 +38,13 @@ def define_common_targets():
     # CPU-engine gap; remove it once the engine runs it. test/CMakeLists.txt
     # keeps the same list.
     cpu_engine_gaps = [
+        # No linked CPU provider accepts aten.matmul.default with these batch shapes.
+        "matmul_float.filterbank_singleton_batch_bf16",
+        "matmul_float.filterbank_singleton_batch_f16",
+        "matmul_float.filterbank_singleton_batch_f32",
+        "matmul_float.matmul_leading_singletons_bf16",
+        "matmul_float.matmul_leading_singletons_f16",
+        "matmul_float.matmul_leading_singletons_f32",
         # CPU engine: topk runtime error 33.
         "topk_float.all_bf16",
         "topk_float.all_f16",
@@ -65,12 +72,63 @@ def define_common_targets():
         # CPU engine: functionalize_aliases rejects the select.int view.
         "gdn_float.recurrent_qwen35_f32",
         "gdn_float.recurrent_small_f32",
+        # CPU engine has no provider for aten.silu.default.
+        "silu_float.activation_bf16",
+        "silu_float.activation_f16",
+        "silu_float.activation_f32",
+        "moe_float.quantized_experts_top2_f32",
+        "moe_float.quantized_experts_top8_f32",
         # CPU engine: functionalize_aliases rejects the expand view.
         "moe_float.quantized_experts_top1_f32",
         # CPU engine: provider selection fails (error 16).
         "moe_float.quantized_gemma4_block_f32",
         # CPU engine: execution fails (error 33).
         "moe_float.quantized_qwen35_block_f32",
+        # CPU engine: provider selection fails (error 16).
+        "gdn_float.native_rule_qwen35_1_f32",
+        "gdn_float.native_rule_qwen35_64_f32",
+        "gdn_float.native_rule_small_1_f32",
+        "gdn_float.native_rule_small_8_f32",
+        "gdn_float.native_rule_small_100_f32",
+        "gdn_float.native_rule_snapshots_2_of_4_f32",
+        "gdn_float.native_rule_snapshots_4_of_4_f32",
+        "gdn_float.native_rule_snapshots_9_of_4_f32",
+        # CPU engine: mutable buffers are not supported.
+        "gdn_float.quantized_layer_native_decode_restart_f32",
+        "gdn_float.quantized_layer_native_decode_wide_f32",
+        "gdn_float.quantized_layer_native_prefill_8_f32",
+        # CPU engine: mutable buffers are not supported.
+        "index_put_float.last_rows_f32",
+        "index_put_float.one_row_at_offset_f32",
+        "index_put_float.rows_at_offset_f32",
+        # CPU engine: functionalize_aliases rejects the unsqueeze view.
+        "sdpa_float.causal_decode_d128_f32",
+        "sdpa_float.causal_decode_d256_f32",
+        "sdpa_float.causal_decode_d512_f32",
+        "sdpa_float.causal_decode_d64_f32",
+        "sdpa_float.causal_decode_gqa8_f32",
+        "sdpa_float.causal_prefill_d128_f32",
+        "sdpa_float.causal_prefill_d256_f32",
+        "sdpa_float.causal_prefill_d512_f32",
+        "sdpa_float.causal_prefill_d64_f32",
+        "sdpa_float.causal_prefill_gqa1_f32",
+        "sdpa_float.causal_prefill_gqa4_f32",
+        "sdpa_float.causal_prefill_repeat_kv_f32",
+        "sdpa_float.gemma_global_decode_256_keys_f32",
+        "sdpa_float.gemma_global_decode_f32",
+        "sdpa_float.gemma_global_prefill_f32",
+        "sdpa_float.gemma_sliding_decode_f32",
+        "sdpa_float.shared_masks_decode_f32",
+        "sdpa_float.shared_masks_prefill_f32",
+        "sdpa_float.sliding_decode_f32",
+        "sdpa_float.sliding_prefill_f32",
+        "sdpa_grouped_float.gqa6_d256_decode_f16",
+        "sdpa_grouped_float.gqa6_d256_decode_f32",
+        "sdpa_grouped_float.gqa6_d256_prefill_f16",
+        "sdpa_grouped_float.gqa6_d256_prefill_f32",
+        # CPU engine: provider selection fails (error 16).
+        "rms_norm_float.hidden_5120_f32",
+        "rms_norm_float.hidden_5120_weight_f32",
     ]
     static_float = ":".join(["*_float.*:-*.dynamic_*"] + cpu_engine_gaps)
     for name, flags, labels in [

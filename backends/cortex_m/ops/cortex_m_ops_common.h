@@ -17,6 +17,7 @@
 #include <executorch/runtime/core/exec_aten/util/dim_order_util.h>
 #include <executorch/runtime/platform/assert.h>
 
+#include <array>
 #include <cinttypes>
 #include <limits>
 #include <optional>
@@ -395,18 +396,19 @@ inline bool validate_per_channel_quant_params(
   return true;
 }
 
+inline constexpr size_t kMaxBroadcastRank = 4;
+
 inline Error resize_to_broadcast_target_size(
     const Tensor& input1,
     const Tensor& input2,
     Tensor& output) {
-  static constexpr int kTensorDimensionLimit = 5;
-  Tensor::SizesType expected_output_size[kTensorDimensionLimit];
+  Tensor::SizesType expected_output_size[kMaxBroadcastRank];
   size_t expected_output_dim = 0;
   auto err = torch::executor::get_broadcast_target_size(
       input1,
       input2,
       expected_output_size,
-      kTensorDimensionLimit,
+      kMaxBroadcastRank,
       &expected_output_dim);
 
   if (err != Error::Ok)
@@ -414,4 +416,33 @@ inline Error resize_to_broadcast_target_size(
 
   return executorch::runtime::resize_tensor(
       output, {expected_output_size, expected_output_dim});
+}
+
+// Create a cmsis_nn_dims struct from an input and an output ET Tensor, where
+// the dimensions are computed from the tensors' physical shape rather than
+// logical shape. Verifies that input and output are packed in the same way and
+// returns nullopt if not.
+inline std::optional<cmsis_nn_dims> create_physical_cmsis_dims(
+    const Tensor& input,
+    const Tensor& out) {
+  std::array<int32_t, kMaxBroadcastRank> dims{1, 1, 1, 1};
+  const auto out_order = out.dim_order();
+  const auto input_strides = input.strides();
+  const auto leading = out.dim() - input.dim();
+  ssize_t expected_stride = 1;
+
+  for (ssize_t i = out.dim(); i-- > 0;) {
+    const auto axis = out_order.empty() ? i : out_order[i];
+    if (axis < leading) {
+      continue;
+    }
+    const auto input_axis = axis - leading;
+    const auto size = input.size(input_axis);
+    if (size > 1 && input_strides[input_axis] != expected_stride) {
+      return std::nullopt;
+    }
+    dims[kMaxBroadcastRank - out.dim() + i] = size;
+    expected_stride *= size;
+  }
+  return cmsis_nn_dims{dims[0], dims[1], dims[2], dims[3]};
 }

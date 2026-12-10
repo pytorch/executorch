@@ -1,0 +1,22 @@
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
+load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
+
+oncall("executorch")
+
+fbcode_target(_kind = runtime.python_library,
+    name = "llm_attention",
+    srcs = [
+        "custom_ops.py",
+        "llm/cache.py",
+        "llm/et_attention.py",
+        "llm/source_transformation.py",
+    ],
+    _is_external_target = True,
+    base_module = "executorch.backends.mlx",
+    visibility = ["//executorch/..."],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/examples/models/llama:transformer_modules",
+        "fbsource//third-party/pypi/transformers:transformers",
+    ],
+)
