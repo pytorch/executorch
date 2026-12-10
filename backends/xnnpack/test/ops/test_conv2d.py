@@ -37,6 +37,7 @@ from executorch.backends.xnnpack.test.tester.tester import (
     xnnpack_node_types,
 )
 from executorch.exir.dialects._ops import ops as exir_ops
+from executorch.export.utils import is_fbcode
 from executorch.runtime import Runtime
 
 
@@ -226,6 +227,7 @@ class TestConv2d(unittest.TestCase):
     def setUp(self):
         torch._dynamo.reset()
 
+    @unittest.skipIf(is_fbcode(), "requires the XNNPACK BF16 convolution kernels")
     def test_bf16_conv2d(self):
         for groups, out_channels, bias in (
             (1, 4, True),
@@ -266,6 +268,7 @@ class TestConv2d(unittest.TestCase):
                     (result,) = method.execute((x,))
                     torch.testing.assert_close(result, model(x), atol=0.01, rtol=0.01)
 
+    @unittest.skipIf(is_fbcode(), "requires the XNNPACK BF16 convolution kernels")
     def test_bf16_conv2d_fused_relu_then_fp32(self):
         class ConvReluFloat(torch.nn.Conv2d):
             def forward(self, x):
@@ -307,6 +310,8 @@ class TestConv2d(unittest.TestCase):
     def test_conv2d_static_bias_with_non_static_linear_weights(self):
         for dtype in (torch.float32, torch.bfloat16):
             with self.subTest(dtype=dtype):
+                if dtype == torch.bfloat16 and is_fbcode():
+                    self.skipTest("requires the XNNPACK BF16 convolution kernels")
                 model = torch.nn.Conv2d(3, 4, 3).eval().to(dtype)
                 tester = (
                     Tester(model, (torch.randn(2, 3, 5, 7, dtype=dtype),))
@@ -346,6 +351,8 @@ class TestConv2d(unittest.TestCase):
 
         for dtype in (torch.float16, torch.bfloat16):
             with self.subTest(dtype=dtype):
+                if dtype == torch.bfloat16 and is_fbcode():
+                    self.skipTest("requires the XNNPACK BF16 convolution kernels")
                 model = ConvSharedBias().eval().to(dtype)
                 inputs = (torch.randn(2, 4, 7, 9, dtype=dtype),)
                 tester = (
@@ -392,6 +399,8 @@ class TestConv2d(unittest.TestCase):
 
         for dtype in (torch.float32, torch.bfloat16):
             with self.subTest(dtype=dtype):
+                if dtype == torch.bfloat16 and is_fbcode():
+                    self.skipTest("requires the XNNPACK BF16 convolution kernels")
                 # OIHW and OHWI have identical dimensions here but different bytes.
                 model = SharedFilter(3, 4, 3).eval().to(dtype)
                 inputs = (torch.randn(1, 3, 5, 11, dtype=dtype),)

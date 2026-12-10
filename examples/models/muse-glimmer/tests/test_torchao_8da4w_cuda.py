@@ -49,6 +49,8 @@ from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference impor
 from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (
     replace_8da4w_weights,
 )
+from executorch.exir import EdgeCompileConfig, to_edge
+from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.extension.llm.cache.reference_cache import (
     CacheConfig,
     LayerPolicy,
@@ -396,6 +398,56 @@ class Cuda8da4wTest(unittest.TestCase):
             ).module()
         self.check_logits(self.run_offgraph(model, others, decode), expected)
 
+    def test_q4_gs32_zpf16_store_takes_over_the_global_layers_k_norm(self):
+        """With 8da4w weights, each global (NoPE) layer still computes the K
+        norm, head transposes and projection columns the q4_gs32_zpf16 off-graph store
+        takes over, in the edge program the CUDA partitioner keeps whole."""
+        from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
+        from executorch.backends.cuda.passes.lower_offgraph_kv import _store_prologue
+        from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
+            enable_offgraph_kv_cache,
+        )
+
+        model = self.cuda_model()
+        enable_offgraph_kv_cache(model, MAX_STEP)
+        with (
+            common.BoundMethodForward(model, types.MethodType(step_forward, model)),
+            torch.no_grad(),
+        ):
+            program = torch.export.export(
+                model,
+                (
+                    torch.zeros((1, 4), dtype=torch.long, device="cuda"),
+                    torch.arange(4, device="cuda"),
+                    torch.zeros(4, dtype=torch.long, device="cuda"),
+                ),
+                strict=True,
+            )
+        preserved, _ = CudaPartitioner([]).ops_to_not_decompose(program)
+        edge = to_edge(
+            program,
+            compile_config=EdgeCompileConfig(
+                _check_ir_validity=False, preserve_ops=preserved
+            ),
+        ).exported_program()
+        target = exir_ops.edge.kvcache.update_and_attend.default
+        prologues = [_store_prologue(n) for n in edge.graph.nodes if n.target == target]
+        self.assertEqual(CONFIG.n_layers, len(prologues))
+        self.assertTrue(any(p is not None for p in prologues))
+        for layer, prologue in zip(model.layers, prologues):
+            attn = layer.self_attn
+            if attn.use_rope:
+                self.assertIsNone(prologue)
+                continue
+            self.assertEqual(CONFIG.norm_eps, prologue.k_norm_eps)
+            # K and V are read in place from the fused [q; k; v; og] projection.
+            self.assertTrue(attn.fuse_qkv and not attn.fuse_qko)
+            k_end = attn.q_dim + attn.kv_dim
+            self.assertEqual((attn.q_dim, k_end, attn.n_kv_heads), prologue.k_cols)
+            self.assertEqual(
+                (k_end, k_end + attn.kv_dim, attn.n_kv_heads), prologue.v_cols
+            )
+
 
 @requires_cuda_and_triton
 class Cuda8da4wExportTest(unittest.TestCase):
@@ -457,6 +509,64 @@ class Cuda8da4wExportTest(unittest.TestCase):
             }
             self.assertEqual(len(norms), 4 * CONFIG.n_layers + 1, name)
             self.assertTrue(all(v.dtype == torch.float32 for v in norms.values()))
+
+    def test_single_sequence_q4_gs32_zpf16_kv_export(self):
+        """With 8da4w weights the full-attention layers store q4_gs32_zpf16 K/V: every
+        forward's manifest names them, and the program publishes them."""
+        from executorch.backends.cuda.passes.lower_offgraph_kv import (
+            OFFGRAPH_KV_COMPILE_SPEC,
+        )
+        from executorch.exir.lowered_backend_module import get_lowered_submodules
+        from executorch.extension.llm.export.model_metadata import (
+            OFFGRAPH_KV_FORMATS,
+            OFFGRAPH_KV_FORMATS_METHOD,
+        )
+        from executorch.runtime import Runtime, Verification
+
+        with (
+            tempfile.TemporaryDirectory() as ckpt,
+            tempfile.TemporaryDirectory() as out,
+        ):
+            write_checkpoint(ckpt)
+            model, config = load_torchao_model(ckpt, max_seq_len=CONFIG.max_seq_len)
+            kv_dtypes = [
+                "bf16" if CONFIG.layer_window_size(i) else "q4_gs32_zpf16"
+                for i in range(CONFIG.n_layers)
+            ]
+            self.assertEqual({"bf16", "q4_gs32_zpf16"}, set(kv_dtypes))
+            program = export_cuda_batching(
+                model,
+                config,
+                out,
+                max_step_tokens=MAX_STEP,
+                max_cells=MAX_STEP + 1,
+                forward_sizes=(1, 4),
+                device_sampling=False,
+                kv_layout="sequence",
+                max_kv_seqs=1,
+                kv_cache_dtype="q4_gs32_zpf16",
+            )
+            for name in ("forward_1", "forward_4", "forward_others"):
+                (lowered,) = get_lowered_submodules(
+                    program.exported_program(name).graph_module
+                )
+                specs = {spec.key: spec.value for spec in lowered[1].compile_specs}
+                manifest = json.loads(specs[OFFGRAPH_KV_COMPILE_SPEC])
+                self.assertEqual(
+                    kv_dtypes, [layer["kv_dtype"] for layer in manifest["layers"]]
+                )
+                # Exactly the layers whose cache keeps the whole history.
+                self.assertEqual(
+                    [dtype == "q4_gs32_zpf16" for dtype in kv_dtypes],
+                    [layer["policy"] == "flat" for layer in manifest["layers"]],
+                )
+            loaded = Runtime.get().load_program(
+                os.path.join(out, "model.pte"), verification=Verification.Minimal
+            )
+            formats = loaded.load_method(OFFGRAPH_KV_FORMATS_METHOD).execute([])[0]
+            self.assertEqual(
+                formats.tolist(), [OFFGRAPH_KV_FORMATS[d] for d in kv_dtypes]
+            )
 
 
 class Cuda8da4wValidationTest(unittest.TestCase):

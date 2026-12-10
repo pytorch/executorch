@@ -17,6 +17,7 @@ from executorch.backends.xnnpack.test.test_xnnpack_utils import randomize_bn
 from executorch.backends.xnnpack.test.tester import Quantize, RunPasses, Tester
 from executorch.backends.xnnpack.test.tester.tester import ToEdgeTransformAndLower
 from executorch.exir.passes.constant_prop_pass import constant_prop_pass
+from executorch.export.utils import is_fbcode
 
 
 class TestConv1d(unittest.TestCase):
@@ -56,6 +57,7 @@ class TestConv1d(unittest.TestCase):
                     )
                     tester.run_method_and_compare_outputs(inputs=(inputs,))
 
+    @unittest.skipIf(is_fbcode(), "requires the XNNPACK BF16 convolution kernels")
     def test_bf16_conv1d(self):
         for groups, out_channels, bias in (
             (1, 6, True),

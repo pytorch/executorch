@@ -152,6 +152,7 @@ class GgmlEngineHost final : public EngineHost {
 
   const std::string& name() const override;
   const std::string& device_name() const override;
+  ScalarType default_kv_dtype() const override;
 
   std::unique_ptr<EngineContext> create_context(
       std::shared_ptr<const Program> program,
@@ -164,12 +165,27 @@ class GgmlEngineHost final : public EngineHost {
       std::shared_ptr<const Package> package,
       const EngineContextOptions& options) override;
 
+  void validate_execution_policy(
+      const EngineExecutionPolicy& policy,
+      std::optional<ScalarType> offgraph_kv_dtype) const override;
+  std::unique_ptr<EngineContext> create_context_with_policy(
+      std::shared_ptr<const Program> program,
+      std::shared_ptr<const Package> package,
+      const EngineContextOptions& bindings,
+      const EngineExecutionPolicy& policy) override;
+
   std::unique_ptr<GgmlEngineContext> create_ggml_context(
       std::shared_ptr<const Program> program,
       std::shared_ptr<const Package> package,
       const EngineContextOptions& options = {});
 
  private:
+  std::unique_ptr<GgmlEngineContext> create_ggml_context_impl(
+      std::shared_ptr<const Program> program,
+      std::shared_ptr<const Package> package,
+      const EngineContextOptions& bindings,
+      const EngineExecutionPolicy& policy);
+
   struct Impl;
 
   explicit GgmlEngineHost(std::unique_ptr<Impl> impl);

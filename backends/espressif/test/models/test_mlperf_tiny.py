@@ -4,27 +4,26 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-import json
 import os
-from collections import Counter
 from dataclasses import dataclass
 
 import pytest
 import torch
-from executorch.backends.espressif.lowering import get_operator_library_report
 from executorch.backends.espressif.scratch import get_scratch_queries
+from executorch.backends.espressif.test.models.utils import check_model_coverage
 from executorch.backends.espressif.test.tester import EspTester
 from executorch.examples.models.mlperf_tiny.deep_autoencoder import DeepAutoEncoderModel
 from executorch.examples.models.mlperf_tiny.ds_cnn import DSCNNKWSModel
 from executorch.examples.models.mlperf_tiny.mobilenet_v1_025 import MobileNetV1025Model
 from executorch.examples.models.mlperf_tiny.resnet8 import ResNet8Model
 from executorch.examples.models.model_base import EagerModelBase
-from executorch.exir._serialize._program import deserialize_pte_binary
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
 
 _FQ = exir_ops.edge.fused_quant
 _ESP = exir_ops.edge.esp_nn
+_ATEN = exir_ops.edge.aten
+_QD = exir_ops.edge.quantized_decomposed
 
 
 @dataclass
@@ -32,9 +31,6 @@ class ModelCase:
     model_factory: type[EagerModelBase]
     ops_before_transforms: dict[EdgeOpOverload, int]
     ops_after_transforms: dict[EdgeOpOverload, int]
-    portable_ops: dict[str, int]
-    quantization_ops: dict[str, int]
-    layout_ops: dict[str, int]
     qtol: int = 0
     atol: float = 1e-3
 
@@ -43,13 +39,11 @@ test_cases = {
     "deep_autoencoder": ModelCase(
         DeepAutoEncoderModel,
         {_FQ.linear.default: 10, _FQ.relu.default: 9},
-        {_ESP.quantized_linear_int8.default: 10},
-        {},
-        quantization_ops={
-            "quantized_decomposed::quantize_per_tensor": 1,
-            "quantized_decomposed::dequantize_per_tensor": 1,
+        {
+            _ESP.quantized_linear_int8.default: 10,
+            _QD.quantize_per_tensor.default: 1,
+            _QD.dequantize_per_tensor.default: 1,
         },
-        layout_ops={},
     ),
     "ds_cnn": ModelCase(
         DSCNNKWSModel,
@@ -64,18 +58,13 @@ test_cases = {
         {
             _ESP.quantized_conv2d_int8.default: 5,
             _ESP.quantized_depthwise_conv2d_int8.default: 4,
+            _ESP.quantized_avg_pool2d_int8.default: 1,
             _ESP.quantized_linear_int8.default: 1,
             _ESP.quantized_softmax_int8.default: 1,
+            _QD.quantize_per_tensor.default: 1,
+            _QD.dequantize_per_tensor.default: 1,
+            _ATEN.view_copy.default: 2,
         },
-        {
-            "aten::avg_pool2d": 1,
-            "aten::constant_pad_nd": 1,
-        },
-        quantization_ops={
-            "quantized_decomposed::quantize_per_tensor": 2,
-            "quantized_decomposed::dequantize_per_tensor": 2,
-        },
-        layout_ops={"aten::view_copy": 2, "aten::permute_copy": 2},
     ),
     "resnet8": ModelCase(
         ResNet8Model,
@@ -94,15 +83,11 @@ test_cases = {
             _ESP.quantized_linear_int8.default: 1,
             _ESP.quantized_mean_int8.default: 1,
             _ESP.quantized_softmax_int8.default: 1,
+            _QD.quantize_per_tensor.default: 1,
+            _QD.dequantize_per_tensor.default: 1,
+            _ATEN.view_copy.default: 2,
+            _ATEN.permute_copy.default: 4,
         },
-        {
-            "aten::constant_pad_nd": 2,
-        },
-        quantization_ops={
-            "quantized_decomposed::quantize_per_tensor": 1,
-            "quantized_decomposed::dequantize_per_tensor": 1,
-        },
-        layout_ops={"aten::view_copy": 2, "aten::permute_copy": 4},
     ),
     "mobilenet_v1_025": ModelCase(
         MobileNetV1025Model,
@@ -120,15 +105,11 @@ test_cases = {
             _ESP.quantized_linear_int8.default: 1,
             _ESP.quantized_mean_int8.default: 1,
             _ESP.quantized_softmax_int8.default: 1,
+            _QD.quantize_per_tensor.default: 1,
+            _QD.dequantize_per_tensor.default: 1,
+            _ATEN.view_copy.default: 2,
+            _ATEN.permute_copy.default: 1,
         },
-        {
-            "aten::constant_pad_nd": 5,
-        },
-        quantization_ops={
-            "quantized_decomposed::quantize_per_tensor": 1,
-            "quantized_decomposed::dequantize_per_tensor": 1,
-        },
-        layout_ops={"aten::view_copy": 2, "aten::permute_copy": 1},
     ),
 }
 
@@ -161,35 +142,7 @@ def test_dialect_mlperf_tiny(model_case):
         atol=case.atol,
         rtol=torch.finfo(torch.float32).eps,
     )
-    edge = tester.get_artifact()
-    report = get_operator_library_report(edge)
-    counts = {
-        group: Counter(op["target"] for op in report[group])
-        for group in ("cpu_ops", "quantization_ops", "layout_ops")
-    }
-    esp_ops = Counter(
-        node.target.name()
-        for node in edge.exported_program().graph.nodes
-        if node.op == "call_function"
-        and isinstance(node.target, EdgeOpOverload)
-        and node.target.namespace == "esp_nn"
-    )
-    assert esp_ops == {
-        op.name(): count for op, count in case.ops_after_transforms.items()
-    }
-    assert counts["cpu_ops"] == case.portable_ops
-    assert counts["quantization_ops"] == case.quantization_ops
-    assert counts["layout_ops"] == case.layout_ops
-    for pad in edge.exported_program().graph.find_nodes(
-        op="call_function", target=exir_ops.edge.aten.constant_pad_nd.default
-    ):
-        assert pad.args[0].meta["val"].dtype == pad.meta["val"].dtype == torch.int8
-    tester.to_executorch().serialize()
-    program = deserialize_pte_binary(tester.get_artifact()).program
-    plan = program.execution_plan[0]
-    assert not plan.delegates
-    assert all(not op.name.startswith("fused_quant::") for op in plan.operators)
-    print(json.dumps({"model": name, "esp_nn_ops": esp_ops, **counts}, indent=2))
+    check_model_coverage(tester, name, case.ops_after_transforms)
 
 
 @pytest.mark.skipif(

@@ -265,7 +265,7 @@ class XNNPartitionerConfig(PartitionerConfig):
         if node_val is None:
             return True
 
-        if not isinstance(node_val, tuple):
+        if not isinstance(node_val, (list, tuple)):
             node_val = (node_val,)
 
         for val in node_val:

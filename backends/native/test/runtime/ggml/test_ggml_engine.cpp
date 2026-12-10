@@ -2710,6 +2710,74 @@ TEST(GgmlEngineTest, OffGraphAttentionCastsF32KeysAndValuesToF16ByDefault) {
   }
 }
 
+TEST(GgmlEngineTest, OffGraphAttentionPolicyDoesNotChangeTheSharedHost) {
+  const auto bytes = make_update_and_attend_program(3);
+  auto program = std::make_shared<const Program>(
+      Program::load(bytes.data(), bytes.size()));
+  auto package = std::make_shared<const Package>(Package::load(
+      OwnedBytes::from_vector(testing::make_zip({{kProgramEntry, bytes}}))));
+  auto host = GgmlEngineHost::create({.cpu_threads = 1});
+  auto f32_cache = install_cache(64, 4);
+  auto inherited_cache = install_cache(64, 4);
+  const EngineExecutionPolicy requested{
+      .cpu_threads = 2, .f32_attention_kv_for_testing = true};
+  auto f32 = host->create_context_with_policy(
+      program, package, f32_cache.options, requested);
+  auto inherited = host->create_context_with_options(
+      program, package, inherited_cache.options);
+  auto f32_forward = f32->compile("forward");
+  auto inherited_forward = inherited->compile("forward");
+  EXPECT_LT(OffGraphReference().step(*f32_forward, 0, 3), 1e-4f);
+  EXPECT_GT(OffGraphReference().step(*inherited_forward, 0, 3), 1e-4f);
+
+  auto half_cache = install_cache(64, 4, ScalarType::Half);
+  EXPECT_THROW(
+      host->create_context_with_policy(
+          program, package, half_cache.options, requested),
+      std::runtime_error);
+  EXPECT_THROW(
+      host->create_context_with_policy(program, package, {}, requested),
+      std::runtime_error);
+}
+
+TEST(GgmlEngineTest, OffGraphF32PolicyChecksEveryLayerStorageType) {
+  constexpr int kDim = 32;
+  const auto bytes = make_update_and_attend_program(3, 0, false, kDim);
+  auto program = std::make_shared<const Program>(
+      Program::load(bytes.data(), bytes.size()));
+  auto package = std::make_shared<const Package>(Package::load(
+      OwnedBytes::from_vector(testing::make_zip({{kProgramEntry, bytes}}))));
+  auto host = GgmlEngineHost::create();
+  const EngineExecutionPolicy policy{.f32_attention_kv_for_testing = true};
+  auto mixed_cache = install_cache(
+      64,
+      4,
+      ScalarType::Float,
+      kDim,
+      {0, 0},
+      std::nullopt,
+      kv::kind::kSingle,
+      {kv::KVStorage::FP32, kv::KVStorage::Q4_1});
+  EXPECT_THROW(
+      host->create_context_with_policy(
+          program, package, mixed_cache.options, policy),
+      std::runtime_error);
+
+  // Emulation rounds rows on write, but their physical inputs remain F32.
+  auto emulated_cache = install_cache(
+      64,
+      4,
+      ScalarType::Float,
+      kDim,
+      {0, 0},
+      std::nullopt,
+      kv::kind::kSingle,
+      {kv::KVStorage::FP32, kv::KVStorage::Q4_1},
+      kv::KVQuantImpl::Emulated);
+  EXPECT_NO_THROW(host->create_context_with_policy(
+      program, package, emulated_cache.options, policy));
+}
+
 // After a clear, the old rows are masked out, including in an executable
 // whose storage binding went stale when another regrew the cache.
 TEST(GgmlEngineTest, OffGraphAttentionReplaysFromEmptyAfterClear) {
