@@ -16,6 +16,10 @@ import os
 import uuid
 from pathlib import Path
 
+from executorch.examples.llm_server.python.chat_template import (
+    add_template_config_arguments,
+    template_config_kwargs,
+)
 from executorch.examples.llm_server.python.errors import APIError, ContextLengthExceeded
 from executorch.examples.llm_server.python.hud.metrics import Turn
 from executorch.examples.llm_server.python.protocol import ChatCompletionRequest
@@ -36,6 +40,7 @@ from executorch.examples.models.muse_glimmer.serving.framing import (
     body_spans,
     clean_body,
     CONTROLS,
+    HEADER_RE,
     recipient_bodies,
     wire_tool_name,
 )
@@ -228,6 +233,14 @@ class MuseGlimmerServingChat(ServingChat):
             else wire_tool_name
         )
 
+    def _preamble_for_parser(self, preamble: str | None) -> str:
+        # When an external template already opened a Harmony channel (such as
+        # ` to=self<|message|>`), prime buffered and streaming parsers with that
+        # exact header so reasoning is not misclassified as visible content.
+        if preamble and HEADER_RE.fullmatch(preamble):
+            return preamble
+        return ""
+
     def _visible_content(self, text: str) -> str:
         # The recipient-aware extractor already removed framing. Parsing the
         # resulting bodies again would reinterpret a quoted header at offset 0.
@@ -385,8 +398,8 @@ class MuseGlimmerServingChat(ServingChat):
 
         gen_stops = self._generation_stops(req)
         options = self._options(req, gen_stops)
-        preamble = self._template.generation_preamble(
-            template_kwargs, tools=template_tools
+        preamble = self._resolve_preamble(
+            prompt, req.messages, template_kwargs, template_tools
         )
         return await self._create_response(
             history_req,
@@ -465,7 +478,9 @@ def build_app_from_args(args):
         preserve_tool_names=args.preserve_tool_names,
         strip_rendered_bos=True,
         append_generation_prompt_after_tool_response=True,
+        **template_config_kwargs(args),
     )
+    template.generation_preamble()
     worker = _spawn(args)
     runtime = SessionRuntime(worker)
     from .stream_parser import MuseGlimmerToolReasoningParser
@@ -551,6 +566,7 @@ def main() -> None:
         help="Warm append-only resume for named sessions when available.",
     )
     _add_tool_name_argument(p)
+    add_template_config_arguments(p)
     p.add_argument(
         "--tool-parser",
         choices=("atem", "none"),

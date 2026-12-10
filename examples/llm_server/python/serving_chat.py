@@ -17,7 +17,7 @@ from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from typing import AsyncIterator, Callable, Iterable, Optional, Protocol
 
-from .chat_template import ChatTemplate
+from .chat_template import ChatTemplate, validate_request_template_kwargs
 from .errors import (
     APIError,
     ContextLengthExceeded,
@@ -476,6 +476,11 @@ class ServingChat:
     ):
         return self._tool_detector_cls().detect_and_parse(text, self._tool_schemas(req))
 
+    def _preamble_for_parser(self, preamble: Optional[str]) -> str:
+        """Return any prompt-prefilled channel framing that response parsers
+        should consume before newly generated text."""
+        return ""
+
     def _extract_response(
         self,
         req: ChatCompletionRequest,
@@ -485,6 +490,7 @@ class ServingChat:
         context=None,
         stopped=False,
         matched_stop=None,
+        preamble: Optional[str] = None,
     ):
         """Return tool calls, optional reasoning, and user-visible content."""
         # Generic detectors see visible text; recipient-aware adapters also need
@@ -506,6 +512,9 @@ class ServingChat:
             )
         )
         raw_text = self._truncate_raw(text, req, stopped, matched_stop)
+        prefix = self._preamble_for_parser(preamble)
+        if prefix:
+            raw_text = prefix + raw_text
         reasoning, text = self._split_reasoning(raw_text)
         tool_calls = None
         if self._tools_active(req):
@@ -778,6 +787,7 @@ class ServingChat:
     def _reject_invalid_values(req: ChatCompletionRequest) -> None:
         """Reject invalid types/ranges (invalid_value); these take precedence over
         the unsupported-parameter error."""
+        validate_request_template_kwargs(req.chat_template_kwargs)
         ServingChat._reject_invalid_visibility(req)
         if req.temperature is not None and (
             not math.isfinite(req.temperature)
@@ -1072,12 +1082,10 @@ class ServingChat:
         gen_stops = self._generation_stops(req)
         options = self._options(req, gen_stops)
         # The generation scaffold the worker will prefill ahead of this turn's
-        # tokens (e.g. Qwen3 <think> block), resolved with the same per-request
-        # mode AND tools as the render; recorded per turn so warm-resume splicing
-        # reproduces the exact resident scaffold even if the mode changes between
-        # requests.
-        preamble = self._template.generation_preamble(
-            template_kwargs, tools=template_tools
+        # tokens (e.g. Qwen3 <think> block), verified against the actual rendered
+        # prompt; None disables ID replay for this turn so history falls back to text.
+        preamble = self._resolve_preamble(
+            prompt, req.messages, template_kwargs, template_tools
         )
         return await self._create_response(
             req,
@@ -1089,6 +1097,26 @@ class ServingChat:
             admission,
             observer=observer,
         )
+
+    def _resolve_preamble(
+        self,
+        rendered_prompt: str,
+        messages: list,
+        template_kwargs: dict,
+        template_tools,
+    ) -> Optional[str]:
+        probe = self._template.generation_preamble(
+            template_kwargs, tools=template_tools
+        )
+        if isinstance(self._template, ChatTemplate):
+            return self._template.generation_preamble_for_prompt(
+                rendered_prompt,
+                messages,
+                tools=template_tools,
+                template_kwargs=template_kwargs,
+                probe=probe,
+            )
+        return probe
 
     async def _retry_admission(
         self, error, admission, *, generation=None, started=False
@@ -1236,6 +1264,7 @@ class ServingChat:
                 stopped=stopped,
                 worker_finish=stats.finish_reason,
             ),
+            preamble=preamble,
         )
         # Compare future echoes against the finalized client-visible response.
         self._transcript.record_assistant_turn(
@@ -1244,14 +1273,20 @@ class ServingChat:
             content=content,
             tool_calls=tool_calls,
             reasoning_content=reasoning,
-            # Hidden post-EOS tokens must not be spliced into a later echo.
+            # Hidden post-EOS tokens or an unverified generation prefix must not
+            # be spliced into a later echo.
             generated_token_ids=(
                 None
-                if req.ignore_eos or tool_context.incomplete or tool_context.skip_replay
+                if (
+                    req.ignore_eos
+                    or tool_context.incomplete
+                    or tool_context.skip_replay
+                    or preamble is None
+                )
                 else stats.generated_token_ids
             ),
             prior_turns=sum(1 for m in req.messages if m.role == "assistant"),
-            preamble=preamble,
+            preamble=preamble or "",
         )
         finish = self._finish_reason(
             req, stats.completion_tokens, tool_calls, stopped, stats.finish_reason
@@ -1345,6 +1380,7 @@ class ServingChat:
         stops: list[str],
         stop_hit: list[bool],
         stats: GenStats,
+        preamble: Optional[str] = None,
     ) -> AsyncIterator[DeltaMessage]:
         if req.ignore_eos:
             generation = self._clean_ignored_eos(req, generation, stop_hit, stats)
@@ -1354,6 +1390,9 @@ class ServingChat:
                 yield DeltaMessage(content=text)
             return
         parser = self._streaming_parser_factory()
+        prefix = self._preamble_for_parser(preamble)
+        if prefix:
+            parser.feed(prefix)
         return_reasoning = self._return_reasoning(req)
 
         def on_stop():
@@ -1435,7 +1474,15 @@ class ServingChat:
             yield delta
 
     async def _stream_tool_response(
-        self, req, generation, stops, stop_hit, stats, response, tool_context
+        self,
+        req,
+        generation,
+        stops,
+        stop_hit,
+        stats,
+        response,
+        tool_context,
+        preamble: Optional[str] = None,
     ):
         parts, reasoning_parts = [], []
         parser = (
@@ -1443,6 +1490,10 @@ class ServingChat:
             if self._tool_reasoning_parser_factory and self._return_reasoning(req)
             else None
         )
+        if parser is not None:
+            prefix = self._preamble_for_parser(preamble)
+            if prefix:
+                parser.feed(prefix)
 
         async for delta in self._stream_tool_output(
             generation, stops, stop_hit, parts, parser
@@ -1463,6 +1514,7 @@ class ServingChat:
                     stopped=stop_hit[0],
                     worker_finish=stats.finish_reason,
                 ),
+                preamble=preamble,
             )
         )
         response.remaining_reasoning = response.reasoning
@@ -1522,7 +1574,14 @@ class ServingChat:
                 # Stream safe reasoning, then validate complete tool calls.
                 response = _ToolResponse()
                 async for delta in self._stream_tool_response(
-                    req, generation, stops, stop_hit, stats, response, tool_context
+                    req,
+                    generation,
+                    stops,
+                    stop_hit,
+                    stats,
+                    response,
+                    tool_context,
+                    preamble=preamble,
                 ):
                     yield chunk(delta)
                 tool_calls = response.tool_calls
@@ -1543,6 +1602,7 @@ class ServingChat:
                     context=tool_context,
                     matched_stop=stats.matched_stop,
                     stopped=stop_hit[0] or stats.finish_reason == "stop",
+                    preamble=preamble,
                 )
                 if reasoning:
                     yield chunk(DeltaMessage(reasoning_content=reasoning))
@@ -1551,7 +1611,7 @@ class ServingChat:
             else:
                 content_parts, reasoning_parts = [], []
                 async for delta in self._stream_content_deltas(
-                    req, generation, stops, stop_hit, stats
+                    req, generation, stops, stop_hit, stats, preamble=preamble
                 ):
                     content_parts.append(delta.content or "")
                     reasoning_parts.append(delta.reasoning_content or "")
@@ -1578,14 +1638,20 @@ class ServingChat:
             content=content,
             tool_calls=tool_calls,
             reasoning_content=reasoning or None,
-            # Hidden post-EOS tokens must not be spliced into a later echo.
+            # Hidden post-EOS tokens or an unverified generation prefix must not
+            # be spliced into a later echo.
             generated_token_ids=(
                 None
-                if req.ignore_eos or tool_context.incomplete or tool_context.skip_replay
+                if (
+                    req.ignore_eos
+                    or tool_context.incomplete
+                    or tool_context.skip_replay
+                    or preamble is None
+                )
                 else stats.generated_token_ids
             ),
             prior_turns=sum(1 for m in req.messages if m.role == "assistant"),
-            preamble=preamble,
+            preamble=preamble or "",
         )
 
         async for final_chunk in self._stream_final_chunks(

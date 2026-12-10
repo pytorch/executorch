@@ -100,7 +100,9 @@ class MuseGlimmerChatTemplate(ChatTemplate):
     def __init__(self, *args, preserve_tool_names: bool = False, **kwargs):
         if preserve_tool_names:
             self.format_tool_name = _preserved_tool_name
-        kwargs["chat_template"] = Path(__file__).with_suffix(".jinja").read_text()
+        hf_tokenizer_path = args[0] if args else kwargs.get("hf_tokenizer_path")
+        if "chat_template" not in kwargs and hf_tokenizer_path:
+            kwargs["chat_template"] = Path(__file__).with_suffix(".jinja").read_text()
         super().__init__(*args, **kwargs)
 
     @cached_property
@@ -163,8 +165,5 @@ class MuseGlimmerChatTemplate(ChatTemplate):
                 count += boundaries[stop] - boundaries[begin]
         return count
 
-    def render(self, messages, tools=None, template_kwargs=None):
-        messages, tools = format_tool_names(
-            messages, tools, format_name=self.format_tool_name
-        )
-        return super().render(messages, tools=tools, template_kwargs=template_kwargs)
+    def _prepare_inputs(self, messages, tools):
+        return format_tool_names(messages, tools, format_name=self.format_tool_name)

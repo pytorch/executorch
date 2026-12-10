@@ -267,6 +267,137 @@ def test_bundled_template_accepts_tokenizer_without_embedded_template(monkeypatc
     assert "<atem:function_calls>" in tokenizer.chat_template
 
 
+@pytest.mark.parametrize("role", [None, "system", "developer"])
+@pytest.mark.parametrize("with_tools", [False, True])
+def test_server_profile_in_first_system_block_only(role, with_tools):
+    from executorch.examples.llm_server.python.protocol import ChatMessage
+
+    profile = {
+        "model_identity": "You are a museum guide.",
+        "tool_use_instruction": "Check the exhibit catalog.",
+    }
+    template = _bundled_template(system_profile=profile, preserve_tool_names=True)
+    messages = [ChatMessage(role="user", content="What is on display?")]
+    if role:
+        messages[:0] = [
+            ChatMessage(role=role, content="Use short sentences."),
+            ChatMessage(role="developer", content="Keep dates."),
+        ]
+    tools = (
+        [{"type": "function", "function": {"name": "lookup", "parameters": {}}}]
+        if with_tools
+        else []
+    )
+    text = template.render(messages, tools=tools)
+    first, rest = text.split("<|eot|>", 1)
+    assert first.startswith("<|start|>system<|message|>You are a museum guide.")
+    assert "You are a helpful AI assistant." not in first
+    if role:
+        assert "You are a museum guide.\n\nUse short sentences." in first
+        assert "Keep dates." in rest
+    if with_tools:
+        assert first.index(
+            "</atem:function_calls>\n\nCheck the exhibit catalog."
+        ) < first.index("# Valid recipients:")
+    assert text.count(profile["model_identity"]) == 1
+    assert text.count(profile["tool_use_instruction"]) == int(with_tools)
+
+
+@pytest.mark.parametrize("preserve, wire", [(False, "lookup.lookup"), (True, "lookup")])
+def test_external_template_keeps_muse_tool_naming(monkeypatch, preserve, wire):
+    from executorch.examples.llm_server.python.protocol import ChatMessage
+    from executorch.examples.models.muse_glimmer.serving.chat_template import (
+        MuseGlimmerChatTemplate,
+    )
+    from jinja2 import Environment
+    from transformers import AutoTokenizer
+
+    class Tokenizer:
+        chat_template = "from tokenizer"
+
+        def apply_chat_template(self, messages, **kwargs):
+            return (
+                Environment()
+                .from_string(self.chat_template)
+                .render(messages=messages, **kwargs)
+            )
+
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda _: Tokenizer())
+    text = "{{ server_system_profile.model_identity }}:{{ tools[0].function.name }}:{{ messages[-1].content }}"
+    template = MuseGlimmerChatTemplate(
+        "unused",
+        chat_template=text,
+        preserve_tool_names=preserve,
+        system_profile={"model_identity": "Catalog"},
+    )
+    tools = [{"type": "function", "function": {"name": "lookup", "parameters": {}}}]
+    assert (
+        template.render([ChatMessage(role="user", content="Hello")], tools=tools)
+        == f"Catalog:{wire}:Hello"
+    )
+    assert (
+        MuseGlimmerChatTemplate("unused", chat_template=None)._hf.chat_template
+        == "from tokenizer"
+    )
+
+
+def test_server_profile_identity_with_empty_stripped_system_body():
+    from executorch.examples.llm_server.python.protocol import ChatMessage
+
+    template = _bundled_template(system_profile={"model_identity": "Museum guide."})
+    rendered = template.render(
+        [
+            ChatMessage(role="system", content="Reasoning strength: high."),
+            ChatMessage(role="user", content="Hi"),
+        ],
+        template_kwargs={"reasoning_strength": "low"},
+    )
+    first = rendered.split("<|eot|>", 1)[0]
+    assert first.startswith(
+        "<|start|>system<|message|>Museum guide.\n\nReasoning strength: low."
+    )
+
+
+def test_external_template_missing_bos_fails_preflight(monkeypatch):
+    from executorch.examples.models.muse_glimmer.serving.chat_template import (
+        MuseGlimmerChatTemplate,
+    )
+    from jinja2 import Environment
+    from transformers import AutoTokenizer
+
+    class Tokenizer:
+        bos_token = "<|begin_of_text|>"
+
+        def apply_chat_template(self, messages, **kwargs):
+            return (
+                Environment()
+                .from_string(self.chat_template)
+                .render(messages=messages, **kwargs)
+            )
+
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda _: Tokenizer())
+    template = MuseGlimmerChatTemplate(
+        "unused",
+        chat_template="no-bos:{{ messages[-1].content }}",
+        strip_rendered_bos=True,
+    )
+    with pytest.raises(ValueError, match="strip prefix"):
+        template.generation_preamble()
+
+
+def test_muse_chat_template_allow_fallback_without_tokenizer():
+    from executorch.examples.llm_server.python.protocol import ChatMessage
+    from executorch.examples.models.muse_glimmer.serving.chat_template import (
+        MuseGlimmerChatTemplate,
+    )
+
+    fallback = MuseGlimmerChatTemplate(allow_fallback=True)
+    rendered = fallback.render([ChatMessage(role="user", content="hello")])
+    assert "hello" in rendered
+    with pytest.raises(ValueError, match="chat_template requires an HF tokenizer"):
+        MuseGlimmerChatTemplate(allow_fallback=True, chat_template="custom")
+
+
 def test_bundled_prompt_golden_without_hf_tokenizer():
     from pathlib import Path
 
@@ -639,8 +770,9 @@ def test_tool_alias_fallback_skips_token_replay_for_consistent_names(stream, pre
     asyncio.run(scenario())
 
 
-def _bundled_template(*, preserve_tool_names=False):
+def _bundled_template(*, preserve_tool_names=False, **kwargs):
     from pathlib import Path
+    from unittest.mock import patch
 
     from executorch.examples.models.muse_glimmer.serving import chat_template
     from jinja2 import Environment
@@ -659,13 +791,13 @@ def _bundled_template(*, preserve_tool_names=False):
         def apply_chat_template(self, messages, **kwargs):
             return jinja.render(messages=messages, bos_token="", **kwargs)
 
-    template = chat_template.MuseGlimmerChatTemplate(
-        preserve_tool_names=preserve_tool_names,
-        allow_fallback=True,
-        assistant_header="<|start|>assistant",
-    )
-    template._hf = Tokenizer()
-    return template
+    with patch("transformers.AutoTokenizer.from_pretrained", return_value=Tokenizer()):
+        return chat_template.MuseGlimmerChatTemplate(
+            "fixture",
+            preserve_tool_names=preserve_tool_names,
+            assistant_header="<|start|>assistant",
+            **kwargs,
+        )
 
 
 @pytest.mark.parametrize("name", ["self", "user", "commentary"])
