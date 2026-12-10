@@ -196,9 +196,13 @@ class SharedConstants {
 
 // A constant of the new context, `local_key`, that may use the storage
 // `source_key` names in a SharedConstants instead of loading its own copy.
+// An `imported` one is a bound import (Package::import_source) of that very
+// constant of the source context's package, so the engine proves it identical
+// from metadata alone and refuses it if it is not such an import.
 struct ShareCandidate {
   std::string local_key;
   std::string source_key;
+  bool imported = false;
 };
 
 enum class SharePolicy {

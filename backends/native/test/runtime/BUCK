@@ -47,3 +47,14 @@ fbcode_target(
         "//executorch/backends/native/runtime/deserialize:package_test_data",
     ],
 )
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "imports_test",
+    srcs = ["test_imports.cpp"],
+    deps = [
+        ":test_program",
+        "//executorch/backends/native/runtime:imports",
+        "//executorch/backends/native/runtime:validation",
+    ],
+)
