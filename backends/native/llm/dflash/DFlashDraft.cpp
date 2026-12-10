@@ -33,13 +33,6 @@ namespace {
 
 constexpr const char* kMethod = "draft_forward";
 
-// The package's metadata, by name (export_dflash.py); the block size is
-// kDFlashBlockSizeKey.
-constexpr const char* kSelectorTopKKey = "dflash.selector_top_k";
-constexpr const char* kMaskTokenIdKey = "tokenizer.ggml.mask_token_id";
-constexpr const char* kTargetTapsKey = "dflash.target_taps";
-constexpr const char* kMaxContextKey = "dflash.max_context_rows";
-
 // Bounds on what block-proportional buffers a crafted package can ask for.
 constexpr int64_t kMaxBlockSize = 1024;
 constexpr int64_t kMaxTopK = 256;
@@ -77,13 +70,14 @@ std::vector<int64_t> long_values(const SampleTensor& tensor) {
 DFlashMetadata read_dflash_metadata(const Package& package) {
   DFlashMetadata metadata;
   metadata.block_size = required_metadata(package, kDFlashBlockSizeKey);
-  const std::optional<int64_t> top_k = package.metadata_int(kSelectorTopKKey);
+  const std::optional<int64_t> top_k =
+      package.metadata_int(kDFlashSelectorTopKKey);
   metadata.selector = top_k.has_value();
   metadata.top_k = top_k.value_or(1);
   metadata.mask_token =
-      static_cast<uint64_t>(required_metadata(package, kMaskTokenIdKey));
-  metadata.max_context = required_metadata(package, kMaxContextKey);
-  metadata.target_taps = package.metadata_strings(kTargetTapsKey)
+      static_cast<uint64_t>(required_metadata(package, kDFlashMaskTokenIdKey));
+  metadata.max_context = required_metadata(package, kDFlashMaxContextKey);
+  metadata.target_taps = package.metadata_strings(kDFlashTargetTapsKey)
                              .value_or(std::vector<std::string>{});
   check_metadata(
       metadata.block_size >= 2 && metadata.block_size <= kMaxBlockSize,
@@ -92,19 +86,19 @@ DFlashMetadata read_dflash_metadata(const Package& package) {
       kMaxBlockSize);
   check_metadata(
       metadata.top_k >= 1 && metadata.top_k <= kMaxTopK,
-      kSelectorTopKKey,
+      kDFlashSelectorTopKKey,
       1,
       kMaxTopK);
   constexpr int64_t kMaxInt = std::numeric_limits<int>::max();
   check_metadata(
       metadata.max_context >= 1 && metadata.max_context <= kMaxInt,
-      kMaxContextKey,
+      kDFlashMaxContextKey,
       1,
       kMaxInt);
   if (metadata.target_taps.empty()) {
     throw std::runtime_error(
-        std::string("the draft package's DFlash metadata ") + kTargetTapsKey +
-        " lists no taps");
+        std::string("the draft package's DFlash metadata ") +
+        kDFlashTargetTapsKey + " lists no taps");
   }
   return metadata;
 }
@@ -120,6 +114,7 @@ std::vector<int64_t> DFlashProposal::greedy_path() const {
   return path;
 }
 
+// cppcheck-suppress unusedFunction
 size_t greedy_accepts(
     const std::vector<int64_t>& path,
     const std::vector<int64_t>& choices) {
@@ -204,7 +199,8 @@ std::unique_ptr<DFlashDraft> DFlashDraft::load(
     int capacity,
     bool half,
     const ImportBase& base,
-    SharedConstantCandidates candidates) {
+    SharedConstantCandidates candidates,
+    const EngineExecutionPolicy& policy) {
   auto state = std::make_unique<State>();
   state->path = path;
   Package loaded = Package::load(path);
@@ -251,11 +247,12 @@ std::unique_ptr<DFlashDraft> DFlashDraft::load(
           executorch::runtime::Error::Ok) {
     throw std::runtime_error("failed to publish the draft's cache key");
   }
-  state->context = host.create_context_sharing_constants(
+  state->context = host.create_context_sharing_constants_with_policy(
       state->program,
       state->package,
       EngineContextOptions{{cache::kCacheKeyOption, key}},
-      std::move(candidates));
+      std::move(candidates),
+      policy);
   state->executable = state->context->compile(kMethod);
   if (state->executable->num_inputs() != 5 ||
       state->executable->num_outputs() != 2) {
@@ -332,6 +329,9 @@ DFlashTargetRequirements DFlashDraft::target_requirements(
   Package package = Package::load(path);
   DFlashTargetRequirements requirements;
   requirements.taps = read_dflash_metadata(package).target_taps;
+  if (base.package == nullptr) {
+    return requirements;
+  }
   const ByteSpan bytes = package.program_bytes();
   bind_imports(package, Program::load(bytes.data(), bytes.size()), base);
   for (const ConstantImport& import : package.imports()) {
@@ -345,6 +345,10 @@ DFlashTargetRequirements DFlashDraft::target_requirements(
 
 std::vector<std::string> DFlashDraft::shared_constant_keys() const {
   return state_->context->shared_constant_keys();
+}
+
+const EngineContext& DFlashDraft::context() const {
+  return *state_->context;
 }
 
 int DFlashDraft::max_seqs() const {
@@ -373,6 +377,26 @@ bool DFlashDraft::can_draft(const std::vector<Owner>& owners, int proposals)
   }
   return context >= 1 && context <= s.max_context &&
       cells <= s.batch->capacity();
+}
+
+int DFlashDraft::max_owners() const {
+  return state_->max_owners;
+}
+
+std::optional<int32_t> DFlashDraft::seq_clone(int32_t seq, int upto) {
+  if (!state_->seqs.contains(seq)) {
+    return std::nullopt;
+  }
+  const std::optional<int32_t> clone = state_->batch->seq_clone(seq, upto);
+  if (clone) {
+    state_->seqs.insert(*clone);
+  }
+  return clone;
+}
+
+void DFlashDraft::clear() {
+  state_->batch->clear();
+  state_->seqs.clear();
 }
 
 int32_t DFlashDraft::seq_new() {

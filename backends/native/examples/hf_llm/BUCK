@@ -168,15 +168,18 @@ fbcode_target(
     name = "dflash_testing",
     srcs = ["dflash_testing.py"],
     deps = [
+        ":export_dflash_lib",
         ":export_hf_llm_lib",
         "//caffe2:torch",
         "//executorch/examples/models/muse-glimmer/model:dflash_model",
         "//executorch/exir/native:native",
         "//executorch/extension/llm/cache:cache",
+        "//executorch/extension/llm/cache:hf_attention",
         "//executorch/extension/llm/export:load",
         "//executorch/extension/llm/export:model_metadata",
         "fbsource//third-party/pypi/gguf:gguf",
         "fbsource//third-party/pypi/numpy:numpy",
+        "fbsource//third-party/pypi/transformers:transformers",
     ],
 )
 

@@ -23,6 +23,7 @@
 #include <string>
 #include <vector>
 
+#include <executorch/backends/native/runtime/Imports.h>
 #include <executorch/backends/native/runtime/engine/Engine.h>
 #include <executorch/backends/native/runtime/graph/ScalarType.h>
 #include <executorch/extension/llm/batching/executor.h>
@@ -154,6 +155,8 @@ class NativeExecutor final
   // config's taps_on_host.
   bool taps_on_host() const;
   std::optional<std::string> annotated_weight(const std::string& name) const;
+  // The base package and method a draft imports constants from.
+  ImportBase import_base() const;
   SharedConstantCandidates export_constants(
       std::vector<ShareCandidate> keys) const;
 
