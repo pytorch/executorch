@@ -92,6 +92,54 @@ struct PreparedExecutable {
   PreparedSignature signature;
 };
 
+// Immutable constants one context lends to other contexts of its host, by
+// data key. Holding it, or a context using one of them, keeps their device
+// storage alive, whichever context goes first; an engine may keep more of the
+// source's storage alive with them, such as the buffer they were loaded into.
+// Engine-specific; see EngineContext::export_constants.
+class SharedConstants {
+ public:
+  SharedConstants(const SharedConstants&) = delete;
+  SharedConstants& operator=(const SharedConstants&) = delete;
+  SharedConstants(SharedConstants&&) = delete;
+  SharedConstants& operator=(SharedConstants&&) = delete;
+  virtual ~SharedConstants();
+
+  // The engine host that lent them. An engine reads only constants its own
+  // host lent, which identifies their type in builds without RTTI.
+  const void* host() const {
+    return host_;
+  }
+
+ protected:
+  explicit SharedConstants(const void* host) : host_(host) {}
+
+ private:
+  const void* host_;
+};
+
+// A constant of the new context, `local_key`, that may use the storage
+// `source_key` names in a SharedConstants instead of loading its own copy.
+struct ShareCandidate {
+  std::string local_key;
+  std::string source_key;
+};
+
+enum class SharePolicy {
+  // Share each candidate the engine proves identical, in content, metadata
+  // and how it loads; load the others from the context's own package.
+  kIfIdentical,
+  // Share every candidate, or throw std::invalid_argument: when the context
+  // is created, or from the compile whose method would load one another way.
+  kRequired,
+};
+
+struct SharedConstantCandidates {
+  std::shared_ptr<const SharedConstants> source;
+  std::vector<ShareCandidate> keys;
+  SharePolicy policy = SharePolicy::kIfIdentical;
+};
+
 // Engine-owned state for one loaded Program. Matching non-empty DataBinding
 // keys share storage within a context; contexts never share mutable buffers.
 //
@@ -119,7 +167,9 @@ class EngineContext {
   virtual ~EngineContext();
 
   // Compile the named Method and prepack its constants. Returns non-null or
-  // throws std::runtime_error for an absent, invalid, or unsupported method.
+  // throws std::runtime_error for an absent, invalid, or unsupported method,
+  // and std::invalid_argument for a method that would load another way a
+  // constant this context must share (SharePolicy::kRequired).
   // A method is unsupported if the engine cannot honor all of its semantics,
   // including remaining assert ops, mutation writeback, and the dim_order of
   // graph inputs and user outputs; engines reject rather than approximate.
@@ -132,6 +182,19 @@ class EngineContext {
   PreparedExecutable prepare(
       const std::string& method_name,
       const MethodRewrite& rewrite);
+
+  // Lend the device storage of these immutable constants, which an executable
+  // of this context has loaded, to other contexts of the same host, as loaded:
+  // no copy, no conversion. Throws std::invalid_argument for a key that no
+  // live executable of this context holds as a constant. The default throws
+  // std::runtime_error, for engines that cannot share storage in place.
+  virtual std::shared_ptr<const SharedConstants> export_constants(
+      const std::vector<std::string>& data_keys) const;
+
+  // The local keys of the constants this context's executables have used
+  // another context's storage for, since the context was created. The default
+  // shares none.
+  virtual std::vector<std::string> shared_constant_keys() const;
 
  private:
   std::unique_ptr<EngineExecutable> compile_checked(const Method& method);
@@ -209,6 +272,18 @@ class EngineHost {
       std::shared_ptr<const Package> package,
       const EngineContextOptions& bindings,
       const EngineExecutionPolicy& policy);
+
+  // create_context_with_options whose executables use the source's storage
+  // for each candidate the engine proves identical to what loading it would
+  // give, before loading anything, and load the rest; never copies. Under
+  // SharePolicy::kRequired, a candidate it cannot share throws
+  // std::invalid_argument, here or from a later compile (see SharePolicy).
+  // The default shares nothing.
+  virtual std::unique_ptr<EngineContext> create_context_sharing_constants(
+      std::shared_ptr<const Program> program,
+      std::shared_ptr<const Package> package,
+      const EngineContextOptions& options,
+      SharedConstantCandidates candidates);
 };
 
 } // namespace ptn
