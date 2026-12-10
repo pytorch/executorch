@@ -62,6 +62,14 @@ DEFINE_bool(
     "Default: nodes that read only unquantized constants are computed once, "
     "at compile, and every call reads their results. False (testing only): "
     "they are computed on every call.");
+DEFINE_bool(
+    prefault_mapped_constants,
+    true,
+    "Default: compile reads every page of the constants a CPU device reads in "
+    "place from a mapped package, so calls do not fault them in from disk. "
+    "False: their pages are read on first use, which compiles faster and "
+    "slows the first calls on a cold page cache. Affects only those "
+    "constants.");
 DEFINE_string(
     flash_attention,
     "auto",
@@ -100,6 +108,7 @@ GgmlEngineOptions ggml_engine_options_from_flags() {
   options.cuda_f32_accumulation_for_testing =
       FLAGS_cuda_f32_accumulation_for_testing;
   options.fold_constants = FLAGS_fold_constants;
+  options.prefault_mapped_constants = FLAGS_prefault_mapped_constants;
   options.print_memory = FLAGS_print_memory;
   if (FLAGS_flash_attention == "auto") {
     options.flash_attention = GgmlFlashAttention::Auto;
