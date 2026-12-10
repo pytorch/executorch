@@ -208,7 +208,7 @@ class SpeculativeExecutor final : public Executor {
       if (!refresh_draft(session)) {
         continue;
       }
-      if (!attempt([&] {
+      if (!attempt([&, position = position] {
             const auto held = drafter_->pos(*session.draft);
             return held &&
                 drafter_->rewind(*session.draft, std::min(position, *held));

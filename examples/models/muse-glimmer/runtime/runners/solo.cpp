@@ -722,6 +722,10 @@ int main(int argc, char** argv) {
         FLAGS_tokenizer_path.c_str());
     return 1;
   }
+  if (!FLAGS_image_path.empty() &&
+      llm::validate_muse_glimmer_image_tokens(*tokenizer) != Error::Ok) {
+    return 1;
+  }
 
   // Get metadata
   auto metadata_result = llm::get_llm_metadata(tokenizer.get(), module.get());
