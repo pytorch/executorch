@@ -16,6 +16,7 @@ fbcode_target(
     visibility = ["//executorch/backends/native/test/..."],
     exported_deps = ["//executorch/backends/native/runtime/engine:engine"],
     deps = [
+        "//executorch/backends/native/runtime:imports",
         "//executorch/backends/native/runtime/deserialize:owned_bytes",
         "//executorch/backends/native/runtime/deserialize:package",
         "//executorch/backends/native/runtime/deserialize:package_test_data",

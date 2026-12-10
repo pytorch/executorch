@@ -236,8 +236,9 @@ class GgmlEngineContext final : public EngineContext {
   // Constant bytes copied onto the heap on their way into ggml buffers, rather
   // than read in place from the package.
   size_t heap_copied_constant_bytes() const;
-  // Bytes of constants a CPU context binds in place in a mapped package, where
-  // its tensors read them, rather than loads into its own buffers;
+  // Bytes of constants a CPU context binds in place in a mapped package, its
+  // own or the base an import reads, where its tensors read them, rather than
+  // loads into its own buffers;
   // materialized_constant_bytes() excludes them.
   size_t in_place_constant_bytes() const;
   // Bytes of F32 KV caches stored in F16 (see f32_gpu_kv_cache_for_testing).

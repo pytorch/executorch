@@ -112,6 +112,39 @@ bool is_metadata_int(const Json& value) {
            static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
 }
 
+// The imports metadata lists, one `import.<data key>` name per import whose
+// value names the base constant; base names may repeat.
+std::vector<ConstantImport> parse_imports(
+    const Json& doc,
+    const Package& package) {
+  std::vector<ConstantImport> imports;
+  for (auto entry = doc.begin(); entry != doc.end(); ++entry) {
+    const std::string& name = entry.key();
+    if (!name.starts_with(kImportMetadataPrefix)) {
+      continue;
+    }
+    std::string key = name.substr(kImportMetadataPrefix.size());
+    if (key.empty() || !entry.value().is_string() ||
+        entry.value().get_ref<const std::string&>().empty()) {
+      throw std::runtime_error(
+          "package: metadata '" + name +
+          "' must import a key from a non-empty base name");
+    }
+    if (key == kMetadataKey ||
+        key.starts_with(SafeTensorsReader::kPaddingPrefix)) {
+      throw std::runtime_error(
+          "package: imported key '" + key + "' is reserved by PTN");
+    }
+    if (package.constant_info(key)) {
+      throw std::runtime_error(
+          "package: '" + key + "' is both imported and stored");
+    }
+    imports.push_back(
+        {std::move(key), entry.value().get_ref<const std::string&>()});
+  }
+  return imports;
+}
+
 } // namespace
 
 void check_little_endian_host(std::endian host) {
@@ -177,6 +210,9 @@ Package& Package::operator=(Package&& other) noexcept {
     metadata_ = std::move(other.metadata_);
     annotations_ = std::move(other.annotations_);
     annotations_size_ = other.annotations_size_;
+    imports_ = std::move(other.imports_);
+    import_index_ = std::move(other.import_index_);
+    bound_imports_ = std::move(other.bound_imports_);
   }
   return *this;
 }
@@ -240,7 +276,10 @@ void Package::load_metadata() {
     }
     const std::vector<uint8_t> metadata = zip_->read(kMetadataEntry);
     metadata_.assign(metadata.begin(), metadata.end());
-    parse_metadata(metadata_);
+    imports_ = parse_imports(parse_metadata(metadata_), *this);
+    for (size_t i = 0; i < imports_.size(); ++i) {
+      import_index_.emplace(imports_[i].data_key, i);
+    }
   }
 
   annotations_size_ = zip_->member_size(kAnnotationsEntry);
@@ -321,8 +360,63 @@ std::optional<std::vector<std::string>> Package::metadata_strings(
   return found->get<std::vector<std::string>>();
 }
 
+const Package::BoundImport* Package::bound_import(
+    const std::string& key) const {
+  const auto found = bound_imports_.find(key);
+  return found == bound_imports_.end() ? nullptr : &found->second;
+}
+
+const ConstantImport* Package::find_import(const std::string& key) const {
+  const auto found = import_index_.find(key);
+  return found == import_index_.end() ? nullptr : &imports_[found->second];
+}
+
+std::optional<Package::ImportSource> Package::import_source(
+    const std::string& key) const {
+  const BoundImport* bound = bound_import(key);
+  if (bound == nullptr) {
+    return std::nullopt;
+  }
+  return ImportSource{bound->base.get(), bound->key};
+}
+
+void Package::bind_import(
+    const std::string& key,
+    std::shared_ptr<const Package> base,
+    const std::string& base_key) {
+  const std::string what = "package: cannot bind import '" + key + "': ";
+  if (find_import(key) == nullptr) {
+    throw std::invalid_argument(what + "it is not an import");
+  }
+  if (bound_imports_.contains(key)) {
+    throw std::invalid_argument(what + "it is already bound");
+  }
+  if (base == nullptr || base.get() == this) {
+    throw std::invalid_argument(what + "it needs another package as its base");
+  }
+  if (base->find_import(base_key) != nullptr) {
+    throw std::invalid_argument(
+        what + "the base imports '" + base_key + "' too");
+  }
+  if (!base->constant_info(base_key)) {
+    throw std::invalid_argument(
+        what + "the base has no constant '" + base_key + "'");
+  }
+  bound_imports_.emplace(key, BoundImport{std::move(base), base_key});
+}
+
 std::optional<ConstantInfo> Package::constant_info(
     const std::string& key) const {
+  if (const BoundImport* bound = bound_import(key)) {
+    std::optional<ConstantInfo> out = bound->base->constant_info(bound->key);
+    if (!out) {
+      throw std::logic_error(
+          "package: imported '" + key + "' lost its base constant '" +
+          bound->key + "'");
+    }
+    out->owner = key;
+    return out;
+  }
   if (!tensors_) {
     return std::nullopt;
   }
@@ -355,6 +449,9 @@ std::optional<OwnedBytes> Package::acquire_constant(
 }
 
 std::optional<OwnedBytes> Package::view_constant(const std::string& key) const {
+  if (const BoundImport* bound = bound_import(key)) {
+    return bound->base->view_constant(bound->key);
+  }
   const std::optional<ConstantInfo> info = constant_info(key);
   if (!info) {
     return std::nullopt;
@@ -373,6 +470,9 @@ std::optional<OwnedBytes> Package::view_constant(const std::string& key) const {
 bool Package::load_constant_into(
     const std::string& key,
     MutableByteSpan destination) const {
+  if (const BoundImport* bound = bound_import(key)) {
+    return bound->base->load_constant_into(bound->key, destination);
+  }
   const std::optional<ConstantInfo> info = constant_info(key);
   if (!info) {
     return false;
@@ -409,6 +509,9 @@ std::vector<std::string> Package::keys() const {
   }
   for (const auto& alias : aliases_) {
     out.push_back(alias.first);
+  }
+  for (const auto& bound : bound_imports_) {
+    out.push_back(bound.first);
   }
   std::ranges::sort(out);
   return out;

@@ -159,13 +159,15 @@ std::shared_ptr<const GgmlSharedConstants> export_ggml_constants(
 // binding no node uses is never loaded), of other metadata in one, or of
 // other bytes. Empty when it is identical. Bytes are compared in place where
 // both packages map them; a package read through file I/O copies each tensor
-// whole first.
+// whole first. An `imported` candidate compares no bytes: it must be a bound
+// import of the source's own constant.
 std::string unshareable_constant(
     const GgmlSharedConstants& shared,
     const std::string& source_key,
     const Package& package,
     const std::vector<const Method*>& methods,
-    const std::string& local_key);
+    const std::string& local_key,
+    bool imported);
 
 // `kv_cache`, which must outlive the executable, serves the method's
 // kvcache::update_and_attend calls; a method with such calls and no cache
