@@ -138,8 +138,14 @@ void replace_image_segment_with_ids(
     Json& request,
     const ImageAttachment& attachment,
     int64_t num_soft_tokens) {
-  const std::vector<uint64_t> image_ids(
-      static_cast<size_t>(num_soft_tokens), llm::kMuseGlimmerImagePatchTokenId);
+  std::vector<uint64_t> image_ids;
+  image_ids.reserve(static_cast<size_t>(num_soft_tokens) + 2);
+  image_ids.push_back(llm::kMuseGlimmerImageStartTokenId);
+  image_ids.insert(
+      image_ids.end(),
+      static_cast<size_t>(num_soft_tokens),
+      llm::kMuseGlimmerImagePatchTokenId);
+  image_ids.push_back(llm::kMuseGlimmerImageEndTokenId);
   request["prompt_segments"][attachment.segment_index] = {{"ids", image_ids}};
 }
 
