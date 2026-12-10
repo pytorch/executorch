@@ -8,10 +8,14 @@
 
 #pragma once
 
+#include <cstdlib>
+
 #include <webgpu/webgpu.h>
 
 #include <cstdint>
 #include <functional>
+#include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -73,6 +77,8 @@ struct WebGPUDispatch {
   WGPUBuffer copy_src = nullptr;
   WGPUBuffer copy_dst = nullptr;
   size_t copy_nbytes = 0;
+  // Replaced by a fused dispatch (passes/OpFusion): skipped whatever its grid.
+  bool suppressed = false;
 };
 
 struct WebGPUBufferBinding {
@@ -143,6 +149,9 @@ struct WebGPUGraphConfig {
   bool f16_accumulate_gemm = false;
   int sdpa_query_tile = 0;
   bool record_q4gsw_decode_route = false;
+  // webgpu_token_pipeline compile spec: input 0 holds token ids, the last
+  // input samp[8], output 0 the token sampled on the GPU (lfm3.sample).
+  bool token_pipeline = false;
 };
 
 class WebGPUGraph {
@@ -256,8 +265,49 @@ class WebGPUGraph {
     return dynamic_tensor_ids_.count(tensor_id) != 0;
   }
 
+  // Write a CPU-only params/uniform buffer (resize hooks). Skipped when the
+  // bytes equal the last write; batched into one upload per execute.
+  void write_params(
+      WGPUBuffer buffer,
+      uint64_t offset,
+      const void* data,
+      size_t nbytes) {
+    queue_write(buffer, offset, data, nbytes, true);
+  }
+  // Token pipeline: encode + submit one step without waiting. With feedback,
+  // the token sampled by the previous step (output 0) is copied on the GPU
+  // into input 0 first. The sampled token goes to a readback ring slot.
+  bool token_pipeline() const {
+    return config_.token_pipeline;
+  }
+  void execute_token_step(const WebGPUExecutionPlan& plan, bool feedback);
+  size_t tokens_in_flight() const {
+    return token_inflight_.size();
+  }
+  // For a synchronous execute() of a token-pipeline graph: copy the previous
+  // step's token (output 0) into input 0 first.
+  void set_token_feedback(bool on) {
+    token_feedback_ = on;
+  }
+  // Waits for the oldest in-flight step and returns its token.
+  int32_t pop_token();
+  struct WriteStats {
+    size_t queue_writes = 0;
+    size_t staged_copies = 0;
+    size_t skipped = 0;
+    size_t passes = 0;
+    size_t graph_copies = 0;
+  };
+  const WriteStats& last_write_stats() const {
+    return last_stats_;
+  }
+  // Queue a tensor's resize hooks for the tensor pass of propagate_resize.
+  void mark_tensor_dirty(int tensor_id) {
+    dirty_tensors_.insert(tensor_id);
+  }
+
   bool has_dynamic_shapes() const {
-    return !dynamic_tensor_ids_.empty();
+    return !dynamic_tensor_ids_.empty() || has_symint_input_;
   }
 
   // Execute-time select_as_symint read; mirrors Vulkan select_as_symint_impl.
@@ -402,6 +452,10 @@ class WebGPUGraph {
   // transfer. Build-time only (the .pte bytes are freed after build()).
   // Mirrors Vulkan prepack_standard.
   void materialize_constant(int const_value_id, WGPUBuffer dst);
+  // Re-plan shared buffers so flat-copy view ops alias their input (no copy).
+  void replan_shared_buffers_with_views(const void* vk_graph);
+  void throttle_constant_upload(size_t nbytes);
+  size_t constant_upload_pending_ = 0;
 
   void add_uniform_buffer_bytes(size_t bytes) {
     uniform_buffer_bytes_ += bytes;
@@ -564,12 +618,30 @@ class WebGPUGraph {
     return config_;
   }
 
+  // Elementwise output gate for the next sdpa_with_kv_cache op that is built,
+  // set by a fusion pass: on the single-token FlashDecoding route that op
+  // writes out[h, d] = attn[h, d] * sigmoid(gate[h]) to `out_id` instead of
+  // attn to its own output. The op takes (and clears) it.
+  struct SdpaOutputGate {
+    int gate_id = -1;
+    int out_id = -1;
+  };
+  void set_sdpa_output_gate(const SdpaOutputGate& gate) {
+    sdpa_output_gate_ = gate;
+  }
+  SdpaOutputGate take_sdpa_output_gate() {
+    const SdpaOutputGate gate = sdpa_output_gate_;
+    sdpa_output_gate_ = {};
+    return gate;
+  }
+
  private:
 #ifdef WGPU_BACKEND_ENABLE_PROFILING
   void record_active_route(const std::string& kernel_name);
 #endif // WGPU_BACKEND_ENABLE_PROFILING
 
   bool kv_f16_ = false;
+  SdpaOutputGate sdpa_output_gate_;
   std::unordered_set<int> kv_cache_ids_;
   WebGPUGraphConfig config_;
 
@@ -598,6 +670,46 @@ class WebGPUGraph {
   std::vector<SymIntSource> symint_sources_;
   std::vector<SymIntDimSource> symint_dim_sources_;
   std::unordered_set<int> dynamic_tensor_ids_;
+  bool has_symint_input_ = false;
+  WriteStats stats_;
+  WriteStats last_stats_;
+  bool pass_per_dispatch_ = std::getenv("WEBGPU_PASS_PER_DISPATCH") != nullptr;
+  // CPU->GPU writes after build() (resize-hook params, SymInts, inputs) are
+  // staged and flushed at the next execute as ONE queue write into
+  // upload_buffer_ plus buffer copies encoded ahead of the compute pass.
+  // Unchanged params are skipped. WEBGPU_DIRECT_WRITES restores per-call
+  // wgpuQueueWriteBuffer.
+  struct PendingWrite {
+    WGPUBuffer buffer;
+    uint64_t dst_offset;
+    size_t src_offset;
+    size_t nbytes;
+  };
+  void queue_write(
+      WGPUBuffer buffer,
+      uint64_t offset,
+      const void* data,
+      size_t nbytes,
+      bool skip_unchanged);
+  void encode_pending_writes(WGPUCommandEncoder encoder);
+  bool defer_writes_ = false;
+  const bool direct_writes_ = std::getenv("WEBGPU_DIRECT_WRITES") != nullptr;
+  std::vector<uint8_t> pending_bytes_;
+  std::vector<PendingWrite> pending_writes_;
+  std::map<std::pair<WGPUBuffer, uint64_t>, size_t> pending_index_;
+  std::map<std::pair<WGPUBuffer, uint64_t>, std::vector<uint8_t>> param_shadow_;
+  bool token_feedback_ = false;
+  int token_ring_slot_ = -1;
+  std::vector<WGPUBuffer> token_ring_;
+  std::vector<int> token_inflight_; // ring slots, oldest first
+  // Per ring slot: the readback map requested right after the step's submit,
+  // so it resolves while later steps run (a map requested only at pop time
+  // exposes the whole map round trip, per token, in a browser).
+  std::vector<WGPUFuture> token_futures_;
+  std::vector<std::shared_ptr<void>> token_map_state_;
+  size_t token_ring_next_ = 0;
+  WGPUBuffer upload_buffer_ = nullptr;
+  size_t upload_capacity_ = 0;
 
   // Resize hooks + the set of SymInts changed since the last propagate_resize.
   struct ResizeHook {

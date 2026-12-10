@@ -1,0 +1,7 @@
+sdpa_fd_reduce:
+  parameter_names_with_default_values:
+    HAS_GATE: false
+  shader_variants:
+    - NAME: sdpa_fd_reduce
+    - NAME: sdpa_fd_reduce_gate
+      HAS_GATE: true

@@ -60,6 +60,10 @@ TextLLMRunner::TextLLMRunner(
     std::unique_ptr<TextDecoderRunner> decode_text_decoder_runner)
     : tokenizer_(std::move(tokenizer)),
       metadata_(std::move(metadata)),
+      is_ring_only_(
+          metadata_.count(kIsRingOnly)
+              ? metadata_.at(kIsRingOnly) != 0
+              : metadata_.at(kMaxSeqLen) < metadata_.at(kMaxContextLen)),
       module_(std::move(module)),
       text_decoder_runner_(std::move(text_decoder_runner)),
       decode_text_decoder_runner_(std::move(decode_text_decoder_runner)),
@@ -68,7 +72,16 @@ TextLLMRunner::TextLLMRunner(
       text_token_generator_(std::move(text_token_generator)),
       stats_(std::move(stats)),
       temperature_(temperature),
-      pos_(0) {}
+      pos_(0) {
+  if (!metadata_.count(kIsRingOnly)) {
+    ET_LOG(
+        Info,
+        "Metadata %s absent; inferring ring-only = %d from "
+        "max_seq_len < max_context_len for this runner load",
+        kIsRingOnly,
+        is_ring_only_);
+  }
+}
 
 bool TextLLMRunner::is_loaded() const {
   return text_prefiller_->is_loaded() && text_token_generator_->is_loaded();
@@ -139,9 +152,7 @@ Error TextLLMRunner::generate(
   stats_->model_execution_start_ms = 0;
   stats_->model_execution_end_ms = 0;
 
-  // Get max_seq_len for single prefill chunk limit
-  int64_t max_seq_len = metadata_.at(kMaxSeqLen);
-  int64_t max_context_len = metadata_.at(kMaxContextLen);
+  const int64_t max_context_len = metadata_.at(kMaxContextLen);
 
   uint64_t cur_token = 0;
   int num_prompt_tokens = 0;
@@ -174,11 +185,9 @@ Error TextLLMRunner::generate(
     // chunks and prefills them sequentially. Models that were exported with
     // max_seq_len < max_context_len (e.g. a 1024 prefill chunk over a 4096 KV
     // cache) rely on this behavior.
-    // Ensure the prompt fits within total KV cache capacity. For
-    // sliding-window models (where max_seq_len < max_context_len) the model
-    // handles position wrapping internally, so pos_ doesn't represent
-    // consumed capacity and we only need a per-call bound.
-    if (max_seq_len >= max_context_len) {
+    // Only ring-only caches recycle all occupied positions. Hybrid models
+    // retain full-attention caches whose capacity includes prior turns.
+    if (!is_ring_only_) {
       ET_CHECK_OR_RETURN_ERROR(
           pos_ + num_prompt_tokens < max_context_len,
           InvalidArgument,
@@ -221,9 +230,8 @@ Error TextLLMRunner::generate(
     prefill_next_token_.reset();
   }
 
-  // For sliding window models, the ring buffer recycles space — pos_ doesn't
-  // represent consumed capacity, so pass 0 to get the full budget.
-  int64_t effective_pos = (max_seq_len < max_context_len) ? 0 : pos_;
+  // Only ring-only caches recycle space occupied by prior tokens.
+  const int64_t effective_pos = is_ring_only_ ? 0 : pos_;
   int max_new_tokens =
       config.resolve_max_new_tokens(max_context_len, effective_pos);
 

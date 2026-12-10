@@ -207,6 +207,84 @@ def test_cuda_worker_takes_the_vision_table(arguments, tmp_path):
     assert flags["--pos_embed_path"] == str(table)
 
 
+def test_native_worker_takes_its_engine_options(arguments):
+    args = serve_batching._parse_args(
+        arguments
+        + ["--backend", "native", "--prefix-cache-entries", "2"]
+        + ["--native-device", "gpu"]
+    )
+    flags = dict(arg.split("=", 1) for arg in serve_batching._worker_command(args)[1:])
+    assert (flags["--backend"], flags["--prefix_cache_entries"]) == ("native", "2")
+    assert flags["--native_device"] == "gpu"
+    assert "--native_kv_dtype" not in flags
+
+
+def test_native_worker_takes_the_auto_kv_dtype(arguments):
+    args = serve_batching._parse_args(
+        arguments + ["--backend", "native", "--native-kv-dtype", "auto"]
+    )
+    flags = dict(arg.split("=", 1) for arg in serve_batching._worker_command(args)[1:])
+    assert flags["--native_kv_dtype"] == "auto"
+
+
+def test_native_worker_takes_its_cpu_threads(arguments):
+    args = serve_batching._parse_args(
+        arguments + ["--backend", "native", "--native-cpu-threads", "8"]
+    )
+    flags = dict(arg.split("=", 1) for arg in serve_batching._worker_command(args)[1:])
+    assert flags["--native_cpu_threads"] == "8"
+
+
+def test_native_launcher_rejects_negative_cpu_threads(arguments, capsys):
+    with pytest.raises(SystemExit) as error:
+        serve_batching._parse_args(
+            arguments + ["--backend", "native", "--native-cpu-threads", "-1"]
+        )
+    assert error.value.code == 2
+    assert "must be nonnegative" in capsys.readouterr().err
+
+
+def test_native_worker_keeps_its_default_engine_options(arguments):
+    args = serve_batching._parse_args(arguments + ["--backend", "native"])
+    flags = serve_batching._worker_command(args)
+    assert not any(flag.startswith("--native_") for flag in flags)
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (["--native-device", "gpu"], "need --backend native"),
+        (["--native-kv-dtype", "fp16"], "need --backend native"),
+        (["--native-cpu-threads", "8"], "need --backend native"),
+    ],
+)
+def test_other_backends_reject_native_options(arguments, capsys, extra, message):
+    with pytest.raises(SystemExit) as error:
+        serve_batching._parse_args(arguments + extra)
+    assert error.value.code == 2
+    assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (["--dflash"], "does not support --dflash"),
+        (["--pos-embed-path", "FILE"], "omit --pos-embed-path"),
+        (["--data-path", "FILE"], "omit --data-path"),
+    ],
+)
+def test_native_launcher_rejects_dflash_vision_and_data(
+    arguments, capsys, tmp_path, extra, message
+):
+    path = tmp_path / "file.bin"
+    path.touch()
+    extra = [str(path) if value == "FILE" else value for value in extra]
+    with pytest.raises(SystemExit) as error:
+        serve_batching._parse_args(arguments + ["--backend", "native"] + extra)
+    assert error.value.code == 2
+    assert message in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("shortfall", [0, 1])
 def test_image_frame_capacity(arguments, shortfall):
     # Four image bytes need eight base64 bytes plus 1024 bytes of JSON framing.
@@ -288,6 +366,7 @@ def test_chat_factory_closes_worker(
             )
             assert chat._prompt_token_offset == 1
             assert chat._max_image_bytes == args.max_image_bytes
+            assert chat._max_images == 8
             assert not worker.closed
 
     if constructor_failure:
