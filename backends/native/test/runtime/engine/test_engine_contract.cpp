@@ -43,7 +43,10 @@ namespace fbs = ::native_backend;
 
 using testing::ContractEngine;
 using testing::EngineFeatures;
+using testing::FloatConstant;
+using testing::iota_floats;
 using testing::load_program;
+using testing::make_float_constant_package;
 using testing::TestProgram;
 
 // A linear's input features: one Q4_K block per weight row.
@@ -248,6 +251,38 @@ void add_linear(
       {rows, 8});
 }
 
+// out = factor * x over a float input of `shape`, without weights.
+std::vector<uint8_t> make_scale_program(
+    const std::vector<int64_t>& shape,
+    double factor) {
+  TestProgram program;
+  program.input("x", fbs::ScalarType::FLOAT, shape);
+  program.call(
+      "out",
+      kMul,
+      {{"self", std::string("x")}, {"other", factor}},
+      fbs::ScalarType::FLOAT,
+      shape);
+  return program.finish("out");
+}
+
+// out = linear(x, weight) over x of [1, rows, 256]: `columns` weight rows.
+std::vector<uint8_t> make_projection_program(
+    const WeightSet& weights,
+    int64_t rows,
+    int64_t columns) {
+  TestProgram program;
+  program.input("x", fbs::ScalarType::FLOAT, {1, rows, kFeatures});
+  weights.bind(program, "weight", columns);
+  program.call(
+      "out",
+      kLinear,
+      {{"input", std::string("x")}, {"weight", std::string("weight")}},
+      fbs::ScalarType::FLOAT,
+      {1, rows, columns});
+  return program.finish("out");
+}
+
 class EngineContractTest : public ::testing::TestWithParam<Weights> {
  protected:
   static void SetUpTestSuite() {
@@ -289,6 +324,21 @@ class EngineContractTest : public ::testing::TestWithParam<Weights> {
     return host_->create_context(
         load_program(program_bytes),
         make_contract_package(program_bytes, constants, aliases));
+  }
+
+  // A context of a projection program of `rows` x `columns` whose weight
+  // multiplies by `factor`.
+  std::unique_ptr<EngineContext>
+  make_projection(int64_t rows, int64_t columns, int factor) {
+    return make_context(
+        make_projection_program(weights(), rows, columns),
+        {weight(columns, factor)});
+  }
+
+  std::unique_ptr<EngineContext> make_scale(
+      const std::vector<int64_t>& shape,
+      double factor) {
+    return make_context(make_scale_program(shape, factor), {});
   }
 
   std::unique_ptr<EngineHost> host_;
@@ -879,6 +929,428 @@ TEST_P(EngineSharingContract, SharedConstantsNeverReplaceState) {
 // engine validates as create_context_with_policy does: it still shares, and
 // a malformed policy is refused. An engine without its own CPU thread counts
 // accepts only the inherited policy.
+// Rows buffers: EngineHost::create_rows_buffer and copy_rows, and
+// EngineExecutable::write_output_rows and read_input_rows.
+
+class EngineRowsContract : public EngineContractTest {
+ protected:
+  // On an engine without rows buffers, asserts its documented refusal and
+  // returns true: callers copy rows through get_output and set_input.
+  bool refuses_rows_buffers() {
+    if (features().rows_buffers) {
+      return false;
+    }
+    auto context = make_projection(4, 8, 2);
+    auto executable = context->compile("forward");
+    EXPECT_THROW(
+        host_->create_rows_buffer(ScalarType::Float, 4, 8), std::runtime_error);
+    EXPECT_THROW(
+        executable->write_output_rows(0, nullptr, 0, 0), std::runtime_error);
+    EXPECT_THROW(
+        executable->read_input_rows(0, nullptr, {}), std::runtime_error);
+    return true;
+  }
+};
+INSTANTIATE_ENGINE_CONTRACT(EngineRowsContract);
+
+// One executable writes its output's rows into a rows buffer at a given row,
+// and another gathers its input's rows from ranges of it, within the engine;
+// neither goes through get_output or set_input, and unbinding restores them.
+TEST_P(EngineRowsContract, RowsBuffersPassRowsBetweenExecutables) {
+  if (refuses_rows_buffers()) {
+    return;
+  }
+  auto producer_context = make_projection(4, 8, 2);
+  auto consumer_context = make_scale({1, 3, 8}, 3);
+  auto producer = producer_context->compile("forward");
+  auto consumer = consumer_context->compile("forward");
+  std::shared_ptr<RowsBuffer> rows =
+      host_->create_rows_buffer(ScalarType::Float, 10, 8);
+  for (const int64_t first_row : {int64_t{2}, int64_t{6}}) {
+    SCOPED_TRACE(first_row);
+    const std::vector<float> x =
+        small_ints(4 * kFeatures, static_cast<int>(first_row));
+    const std::vector<float> produced = leading_columns(x, 8, 6.0f);
+    producer->write_output_rows(0, rows, first_row, 0);
+    set_floats(*producer, 0, x);
+    producer->execute();
+    float unused = 0.0f;
+    EXPECT_THROW(
+        producer->get_output(0, &unused, 32, ScalarType::Float),
+        std::logic_error);
+    // The consumer reads the producer's rows 1 to 3, then rows 3 and 0 to 1.
+    const std::vector<std::pair<std::vector<RowRange>, std::vector<int64_t>>>
+        reads = {
+            {{{first_row + 1, 3}}, {1, 2, 3}},
+            {{{first_row + 3, 1}, {first_row, 2}}, {3, 0, 1}},
+        };
+    for (const auto& [ranges, source_rows] : reads) {
+      consumer->read_input_rows(0, rows, ranges);
+      consumer->execute();
+      std::vector<float> want;
+      for (const int64_t row : source_rows) {
+        want.insert(
+            want.end(),
+            produced.begin() + row * 8,
+            produced.begin() + row * 8 + 8);
+      }
+      EXPECT_EQ(read_output(*consumer, 0), want);
+    }
+  }
+  producer->write_output_rows(0, nullptr, 0, 0);
+  const std::vector<float> x = small_ints(4 * kFeatures, 9);
+  EXPECT_EQ(run(*producer, {x}), leading_columns(x, 8, 2.0f));
+  // Rows past the buffer's end, or ranges that do not cover the input, are
+  // refused when the executable runs.
+  producer->write_output_rows(0, rows, 7, 0);
+  EXPECT_THROW(producer->execute(), std::out_of_range);
+  consumer->read_input_rows(0, rows, {{0, 2}});
+  EXPECT_THROW(consumer->execute(), std::out_of_range);
+
+  // Two producers fill the left and right halves of 16-wide rows, which a
+  // consumer reads whole.
+  auto tripler_context = make_projection(4, 8, 3);
+  auto tripler = tripler_context->compile("forward");
+  auto wide_context = make_scale({1, 4, 16}, 1);
+  auto wide = wide_context->compile("forward");
+  std::shared_ptr<RowsBuffer> pairs =
+      host_->create_rows_buffer(ScalarType::Float, 4, 16);
+  const std::vector<float> halves = small_ints(4 * kFeatures, 1);
+  producer->write_output_rows(0, pairs, 0, 0);
+  tripler->write_output_rows(0, pairs, 0, 8);
+  for (EngineExecutable* half : {producer.get(), tripler.get()}) {
+    set_floats(*half, 0, halves);
+    half->execute();
+  }
+  wide->read_input_rows(0, pairs, {{0, 4}});
+  wide->execute();
+  std::vector<float> want;
+  for (size_t row = 0; row < 4; ++row) {
+    for (const float factor : {2.0f, 3.0f}) {
+      for (size_t c = 0; c < 8; ++c) {
+        want.push_back(factor * halves[row * kFeatures + c]);
+      }
+    }
+  }
+  EXPECT_EQ(read_output(*wide, 0), want);
+}
+
+// An input bound to a rows buffer that the graph never reads is left alone.
+TEST_P(EngineRowsContract, RowsBuffersMayBindAnInputNothingReads) {
+  if (refuses_rows_buffers()) {
+    return;
+  }
+  TestProgram program;
+  program.input("x", fbs::ScalarType::FLOAT, {1, 4, kFeatures});
+  program.input("unused", fbs::ScalarType::FLOAT, {1, 4, 8});
+  weights().bind(program, "weight", 8);
+  program.call(
+      "out",
+      kLinear,
+      {{"input", std::string("x")}, {"weight", std::string("weight")}},
+      fbs::ScalarType::FLOAT,
+      {1, 4, 8});
+  auto context = make_context(program.finish("out"), {weight(8, 2)});
+  auto executable = context->compile("forward");
+  executable->read_input_rows(
+      1, host_->create_rows_buffer(ScalarType::Float, 4, 8), {{0, 4}});
+  const std::vector<float> x = small_ints(4 * kFeatures);
+  set_floats(*executable, 0, x);
+  executable->execute();
+  EXPECT_EQ(read_output(*executable, 0), leading_columns(x, 8, 2.0f));
+}
+
+// set_input, or binding a null buffer, unbinds an input from a rows buffer:
+// the next run needs host values and reads them. A null buffer leaves an
+// input that is not bound as it was.
+TEST_P(EngineRowsContract, RowsBufferInputsUnbindOnSetInputOrANullBuffer) {
+  if (refuses_rows_buffers()) {
+    return;
+  }
+  auto producer_context = make_projection(4, 8, 2);
+  auto consumer_context = make_scale({1, 4, 8}, 3);
+  auto producer = producer_context->compile("forward");
+  auto consumer = consumer_context->compile("forward");
+  const std::shared_ptr<RowsBuffer> rows =
+      host_->create_rows_buffer(ScalarType::Float, 4, 8);
+  const std::vector<float> x = small_ints(4 * kFeatures);
+  const std::vector<float> ones(32, 1.0f);
+  producer->write_output_rows(0, rows, 0, 0);
+  set_floats(*producer, 0, x);
+  producer->execute();
+  const std::vector<float> from_rows = leading_columns(x, 8, 6.0f);
+  const auto rerun = [&] {
+    consumer->execute();
+    return read_output(*consumer, 0);
+  };
+  consumer->read_input_rows(0, rows, {{0, 4}});
+  EXPECT_EQ(rerun(), from_rows);
+  set_floats(*consumer, 0, ones);
+  EXPECT_EQ(rerun(), std::vector<float>(32, 3.0f));
+  consumer->read_input_rows(0, rows, {{0, 4}});
+  EXPECT_EQ(rerun(), from_rows);
+  consumer->read_input_rows(0, nullptr, {{0, 4}});
+  EXPECT_THROW(consumer->execute(), std::logic_error);
+  set_floats(*consumer, 0, ones);
+  EXPECT_EQ(rerun(), std::vector<float>(32, 3.0f));
+  consumer->read_input_rows(0, nullptr, {{0, 4}});
+  EXPECT_EQ(rerun(), std::vector<float>(32, 3.0f));
+}
+
+// An executable that reads an input from a rows buffer and writes an output
+// into the same rows reads the rows as they were before the run, whatever the
+// order of its outputs.
+TEST_P(EngineRowsContract, RowsBufferInputsReadRowsFromBeforeTheRun) {
+  if (refuses_rows_buffers()) {
+    return;
+  }
+  TestProgram program;
+  program.input("a", fbs::ScalarType::FLOAT, {1, 4, 8});
+  program.input("b", fbs::ScalarType::FLOAT, {1, 4, kFeatures});
+  weights().bind(program, "weight", 8);
+  program.call(
+      "doubled",
+      kMul,
+      {{"self", std::string("a")}, {"other", 2.0}},
+      fbs::ScalarType::FLOAT,
+      {1, 4, 8});
+  program.call(
+      "copied",
+      kLinear,
+      {{"input", std::string("b")}, {"weight", std::string("weight")}},
+      fbs::ScalarType::FLOAT,
+      {1, 4, 8});
+  auto filler_context = make_scale({1, 4, 8}, 1);
+  auto context = make_context(program.finish("copied"), {weight(8, 1)});
+  auto filler = filler_context->compile("forward");
+  PreparedExecutable both =
+      context->prepare("forward", MethodRewrite{.taps = {"doubled"}});
+  const std::shared_ptr<RowsBuffer> rows =
+      host_->create_rows_buffer(ScalarType::Float, 4, 8);
+  const std::vector<float> x = iota_floats(32, 1.0f);
+  const std::vector<float> b = small_ints(4 * kFeatures, 5);
+  filler->write_output_rows(0, rows, 0, 0);
+  set_floats(*filler, 0, x);
+  filler->execute();
+  both.executable->read_input_rows(0, rows, {{0, 4}});
+  both.executable->write_output_rows(0, rows, 0, 0);
+  set_floats(*both.executable, 1, b);
+  for (const std::vector<float>& before : {x, leading_columns(b, 8, 1.0f)}) {
+    both.executable->execute();
+    EXPECT_EQ(read_output(*both.executable, 1), scaled(before, 2.0f));
+  }
+}
+
+// A dynamic input reads rows as wide as it is now, and refuses to run once
+// resized to another width. An engine without dynamic shapes refuses the
+// resize.
+TEST_P(EngineRowsContract, RowsBufferInputsFollowTheirCurrentWidth) {
+  if (refuses_rows_buffers()) {
+    return;
+  }
+  TestProgram program;
+  program.dynamic_input("x", {1, 4, 1}, {1, 4, 8});
+  program.dynamic_call(
+      "out",
+      kMul,
+      {{"self", std::string("x")}, {"other", 2.0}},
+      {1, 4, 1},
+      {1, 4, 8});
+  auto producer_context = make_projection(4, 4, 1);
+  auto consumer_context = make_context(program.finish("out"), {});
+  auto producer = producer_context->compile("forward");
+  auto consumer = consumer_context->compile("forward");
+  if (!features().dynamic_shapes) {
+    EXPECT_THROW(consumer->resize_input(0, {1, 4, 4}), std::runtime_error);
+    return;
+  }
+  const std::shared_ptr<RowsBuffer> narrow =
+      host_->create_rows_buffer(ScalarType::Float, 4, 4);
+  const std::vector<float> x = small_ints(4 * kFeatures);
+  producer->write_output_rows(0, narrow, 0, 0);
+  set_floats(*producer, 0, x);
+  producer->execute();
+  consumer->resize_input(0, {1, 4, 4});
+  EXPECT_THROW(
+      consumer->read_input_rows(
+          0, host_->create_rows_buffer(ScalarType::Float, 4, 8), {{0, 4}}),
+      std::invalid_argument);
+  consumer->read_input_rows(0, narrow, {{0, 4}});
+  consumer->execute();
+  EXPECT_EQ(read_output(*consumer, 0), leading_columns(x, 4, 2.0f));
+  consumer->resize_input(0, {1, 4, 8});
+  EXPECT_THROW(consumer->execute(), std::invalid_argument);
+}
+
+// An output computing fewer columns than it declares writes only those
+// columns of its rows; the rest keep their values.
+TEST_P(EngineRowsContract, NarrowerOutputsWriteOnlyTheirColumns) {
+  if (refuses_rows_buffers() || !features().dynamic_shapes) {
+    return;
+  }
+  TestProgram program;
+  program.dynamic_input("x", {1, 4, 1}, {1, 4, 8});
+  program.dynamic_call(
+      "out",
+      kMul,
+      {{"self", std::string("x")}, {"other", 2.0}},
+      {1, 4, 1},
+      {1, 4, 8});
+  auto context = make_context(program.finish("out"), {});
+  auto copy_context = make_scale({1, 4, 8}, 1);
+  auto narrow = context->compile("forward");
+  auto fill = copy_context->compile("forward");
+  auto read = copy_context->compile("forward");
+  const std::shared_ptr<RowsBuffer> rows =
+      host_->create_rows_buffer(ScalarType::Float, 4, 8);
+  const std::vector<float> before = iota_floats(32, 1.0f);
+  fill->write_output_rows(0, rows, 0, 0);
+  set_floats(*fill, 0, before);
+  fill->execute();
+  narrow->resize_input(0, {1, 4, 4});
+  narrow->write_output_rows(0, rows, 0, 0);
+  const std::vector<float> x = iota_floats(16, 100.0f);
+  set_floats(*narrow, 0, x);
+  narrow->execute();
+  read->read_input_rows(0, rows, {{0, 4}});
+  read->execute();
+  std::vector<float> expected = before;
+  for (size_t row = 0; row < 4; ++row) {
+    for (size_t column = 0; column < 4; ++column) {
+      expected[row * 8 + column] = 2.0f * x[row * 4 + column];
+    }
+  }
+  EXPECT_EQ(read_output(*read, 0), expected);
+}
+
+// One producer writing the left and then the right half of 16-wide rows
+// lands each run where it was bound.
+TEST_P(EngineRowsContract, RowsBufferOutputsMoveBetweenColumns) {
+  if (refuses_rows_buffers()) {
+    return;
+  }
+  auto producer_context = make_projection(4, 8, 2);
+  auto wide_context = make_scale({1, 4, 16}, 1);
+  auto producer = producer_context->compile("forward");
+  auto wide = wide_context->compile("forward");
+  const std::shared_ptr<RowsBuffer> pairs =
+      host_->create_rows_buffer(ScalarType::Float, 4, 16);
+  const std::vector<float> left = small_ints(4 * kFeatures, 1);
+  const std::vector<float> right = small_ints(4 * kFeatures, 4);
+  for (const auto& [column, x] :
+       {std::pair<int64_t, const std::vector<float>*>{0, &left},
+        std::pair<int64_t, const std::vector<float>*>{8, &right}}) {
+    producer->write_output_rows(0, pairs, 0, column);
+    set_floats(*producer, 0, *x);
+    producer->execute();
+  }
+  wide->read_input_rows(0, pairs, {{0, 4}});
+  wide->execute();
+  std::vector<float> want;
+  for (size_t row = 0; row < 4; ++row) {
+    for (const std::vector<float>* half : {&left, &right}) {
+      for (size_t c = 0; c < 8; ++c) {
+        want.push_back(2.0f * (*half)[row * kFeatures + c]);
+      }
+    }
+  }
+  EXPECT_EQ(read_output(*wide, 0), want);
+}
+
+// A rows buffer must hold Float rows of positive extents whose bytes fit in
+// size_t, come from the executable's host, and fit the tensor it is bound
+// to: wide enough from an output's first column and as wide as an input's
+// rows, with row ranges inside it.
+TEST_P(EngineRowsContract, RowsBuffersMustHoldRowsOfTheirTensor) {
+  if (refuses_rows_buffers()) {
+    return;
+  }
+  for (const ScalarType dtype : {ScalarType::Long, ScalarType::Half}) {
+    EXPECT_THROW(host_->create_rows_buffer(dtype, 4, 8), std::invalid_argument);
+  }
+  for (const auto& [rows, width] :
+       {std::pair{int64_t{1} << 31, int64_t{8}},
+        std::pair{int64_t{0}, int64_t{8}},
+        std::pair{int64_t{4}, int64_t{0}},
+        std::pair{int64_t{4}, int64_t{-8}},
+        std::pair{int64_t{4}, int64_t{1} << 62}}) {
+    SCOPED_TRACE(width);
+    EXPECT_THROW(
+        host_->create_rows_buffer(ScalarType::Float, rows, width),
+        std::invalid_argument);
+  }
+  auto context = make_scale({1, 4, 8}, 2);
+  auto executable = context->compile("forward");
+  const auto refused = [&](std::shared_ptr<RowsBuffer> rows, int64_t first) {
+    SCOPED_TRACE(first);
+    EXPECT_THROW(
+        executable->write_output_rows(0, rows, first, 0),
+        std::invalid_argument);
+    EXPECT_THROW(
+        executable->read_input_rows(0, rows, {{first, 4}}),
+        std::invalid_argument);
+  };
+  refused(host_->create_rows_buffer(ScalarType::Float, 8, 4), 0);
+  std::unique_ptr<EngineHost> other_host = engine().make_host();
+  refused(other_host->create_rows_buffer(ScalarType::Float, 8, 8), 0);
+  const std::shared_ptr<RowsBuffer> rows =
+      host_->create_rows_buffer(ScalarType::Float, 8, 8);
+  for (const int64_t first :
+       {int64_t{-1},
+        int64_t{9},
+        std::numeric_limits<int64_t>::max() - 1,
+        std::numeric_limits<int64_t>::max()}) {
+    refused(rows, first);
+  }
+  // An output's columns must fit the rows; an input reads whole rows.
+  const std::shared_ptr<RowsBuffer> wide =
+      host_->create_rows_buffer(ScalarType::Float, 8, 16);
+  for (const int64_t column :
+       {int64_t{-1},
+        int64_t{9},
+        int64_t{17},
+        std::numeric_limits<int64_t>::max()}) {
+    SCOPED_TRACE(column);
+    EXPECT_THROW(
+        executable->write_output_rows(0, wide, 0, column),
+        std::invalid_argument);
+  }
+  executable->write_output_rows(0, wide, 0, 8);
+  executable->write_output_rows(0, nullptr, 0, 0);
+  EXPECT_THROW(
+      executable->read_input_rows(0, wide, {{0, 4}}), std::invalid_argument);
+  EXPECT_THROW(
+      executable->read_input_rows(0, rows, {{6, 4}}), std::invalid_argument);
+  EXPECT_THROW(
+      executable->read_input_rows(
+          0, rows, {{0, std::numeric_limits<int64_t>::max()}}),
+      std::invalid_argument);
+  EXPECT_THROW(executable->read_input_rows(0, rows, {}), std::invalid_argument);
+  // Only an output's one range runs for the tensor's row count.
+  EXPECT_THROW(
+      executable->read_input_rows(0, rows, {{0, -1}, {0, 5}}),
+      std::invalid_argument);
+  // An input of token ids is not rows of floats.
+  TestProgram ids;
+  ids.input("tokens", fbs::ScalarType::LONG, {1, 3});
+  ids.float_constant("table", {5, 4});
+  ids.call(
+      "embedded",
+      "torch.ops.aten.embedding.default",
+      {{"weight", std::string("table")}, {"indices", std::string("tokens")}},
+      fbs::ScalarType::FLOAT,
+      {1, 3, 4});
+  const std::vector<uint8_t> ids_program = ids.finish("embedded");
+  auto ids_context = host_->create_context(
+      load_program(ids_program),
+      make_float_constant_package(
+          ids_program, {FloatConstant{"table", "5,4", iota_floats(20, 0)}}));
+  auto embedding = ids_context->compile("forward");
+  EXPECT_THROW(
+      embedding->read_input_rows(
+          0, host_->create_rows_buffer(ScalarType::Float, 8, 3), {{0, 1}}),
+      std::invalid_argument);
+}
 
 } // namespace
 } // namespace ptn
