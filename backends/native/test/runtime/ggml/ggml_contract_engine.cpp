@@ -42,7 +42,7 @@ bool has_device() {
 ContractEngine contract_engine() {
   return {
       .name = kDevice == GgmlDevice::Gpu ? "ggml-gpu" : "ggml-cpu",
-      .features = {.loads_gguf = true},
+      .features = {.shares_constants = false, .loads_gguf = true},
       .make_host = []() -> std::unique_ptr<EngineHost> {
         if (!has_device()) {
           return nullptr;
