@@ -119,6 +119,11 @@ DEFINE_bool(
     cuda_graph,
     true,
     "Enable CUDA graph capture for the decode method. CUDA only; default on.");
+DEFINE_bool(
+    pipelined_decode,
+    true,
+    "With --cuda_graph, enqueue each decode step before reading the previous "
+    "token back. CUDA only; default on.");
 DEFINE_int64(
     offgraph_initial_capacity,
     512,
@@ -204,26 +209,32 @@ static const char* method_for(int64_t chunk_len) {
   return (chunk_len == 1) ? "decode" : "prefill";
 }
 
-// Read a sampled token ID from a scalar float output (on-device sampling).
-// Used by the CUDA sampling export (sample=True), whose methods return one
-// Gumbel-max token id as a float scalar instead of full logits.
+// Read a sampled token ID from a scalar output (on-device sampling). Used by
+// the CUDA sampling export (sample=True), whose methods return one Gumbel-max
+// token id instead of full logits: int64 from decode, float from prefill.
 [[maybe_unused]] static uint64_t read_token(
     const executorch::aten::Tensor& output) {
   const void* ptr = output.const_data_ptr();
-  float val = 0.0f;
+  const bool is_long =
+      output.scalar_type() == executorch::aten::ScalarType::Long;
+  const size_t nbytes = is_long ? sizeof(int64_t) : sizeof(float);
+  int64_t long_val = 0;
+  float float_val = 0.0f;
+  void* dst = is_long ? static_cast<void*>(&long_val) : &float_val;
 #ifdef EXECUTORCH_BUILD_CUDA
   cudaPointerAttributes attrs{};
   bool on_device = cudaPointerGetAttributes(&attrs, ptr) == cudaSuccess &&
       attrs.type == cudaMemoryTypeDevice;
   if (on_device) {
-    cudaMemcpy(&val, ptr, sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(dst, ptr, nbytes, cudaMemcpyDeviceToHost);
   } else {
-    memcpy(&val, ptr, sizeof(float));
+    memcpy(dst, ptr, nbytes);
   }
 #else
-  memcpy(&val, ptr, sizeof(float));
+  memcpy(dst, ptr, nbytes);
 #endif
-  return static_cast<uint64_t>(llrintf(val));
+  return is_long ? static_cast<uint64_t>(long_val)
+                 : static_cast<uint64_t>(llrintf(float_val));
 }
 
 // Copy CUDA or MLX tensor storage to the host for embedding splices.
@@ -429,6 +440,7 @@ static int run_engine_generation(llm::Stats& stats) {
   config.max_sessions = 1;
   config.eos_id = FLAGS_eos_id;
   config.enable_cuda_graph = FLAGS_cuda_graph;
+  config.pipelined_decode = FLAGS_pipelined_decode;
   config.offgraph_initial_capacity = FLAGS_offgraph_initial_capacity;
   config.artifact_mode = llm::MuseGlimmerArtifactMode::Auto;
 

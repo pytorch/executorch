@@ -717,7 +717,40 @@ class ET_EXPERIMENTAL CudaBackend final
       }
     }
 
-    mutable_state_note_handle(handle);
+    const bool rebinds_mutable_state = mutable_state_note_handle(handle);
+
+    // A replay that returns early leaves the caller to order every host read
+    // of the method's outputs, and to see the replay's errors at its own
+    // synchronization. The off-graph KV cache commits each step on the host
+    // after the replay, and per-session rebinding swaps the buffers a replay
+    // reads, so their methods wait.
+    const auto async_methods =
+        context.get_runtime_spec<const char*>(kAsyncReplayForMethod);
+    handle->async_replay =
+        handle->cuda_graph_state.phase != CudaGraphPhase::Disabled &&
+        async_methods.ok() && async_methods.get() != nullptr &&
+        method_in_csv(method_name, async_methods.get()) &&
+        !rebinds_mutable_state;
+#if defined(EXECUTORCH_BUILD_EXTENSION_LLM)
+    handle->async_replay = handle->async_replay && handle->kv_cache == nullptr;
+#endif
+    if (handle->async_replay &&
+        cudaEventCreateWithFlags(
+            &handle->async_replay_done, cudaEventDisableTiming) !=
+            cudaSuccess) {
+      ET_LOG(
+          Error,
+          "No event to order replays of method '%s'; they will wait",
+          method_name.c_str());
+      handle->async_replay = false;
+      handle->async_replay_done = nullptr;
+    }
+    if (handle->async_replay) {
+      ET_LOG(
+          Info,
+          "CUDA graph replays of method '%s' return without waiting",
+          method_name.c_str());
+    }
 
     live_handles_.fetch_add(1, std::memory_order_acq_rel);
 
@@ -1021,6 +1054,10 @@ class ET_EXPERIMENTAL CudaBackend final
       Result<cudaStream_t> csr = getCurrentCUDAStream(handle->run_device);
       ET_CHECK_OK_OR_RETURN_ERROR(csr.error());
       cudaStream_t cs = csr.get();
+      if (handle->async_replay) {
+        ET_CUDA_CHECK_OR_RETURN_ERROR(
+            cudaStreamWaitEvent(cs, handle->async_replay_done, 0));
+      }
 
       // Copy new input data (GPU-resident) into static input buffers (D2D)
       for (size_t i = 0; i < n_inputs; i++) {
@@ -1072,7 +1109,12 @@ class ET_EXPERIMENTAL CudaBackend final
             cudaMemcpyDeviceToDevice,
             cs));
       }
-      ET_CUDA_CHECK_OR_RETURN_ERROR(cudaStreamSynchronize(cs));
+      if (handle->async_replay) {
+        ET_CUDA_CHECK_OR_RETURN_ERROR(
+            cudaEventRecord(handle->async_replay_done, cs));
+      } else {
+        ET_CUDA_CHECK_OR_RETURN_ERROR(cudaStreamSynchronize(cs));
+      }
 
       return commit_offgraph_kv_step(handle, kv_step_width);
     }
@@ -1120,6 +1162,10 @@ class ET_EXPERIMENTAL CudaBackend final
       handle->kv_cache->forget_handle(handle);
     }
 #endif
+    if (handle->async_replay_done != nullptr &&
+        cudaEventDestroy(handle->async_replay_done) != cudaSuccess) {
+      ET_LOG(Error, "Failed to destroy the async replay event");
+    }
 
     // NOTE: AOTInductorModelContainerDelete does not work correctly with
     // multiple .so files. Deleting one container frees shared resources,
