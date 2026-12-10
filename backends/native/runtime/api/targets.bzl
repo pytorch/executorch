@@ -35,6 +35,8 @@ def define_common_targets():
         deps = [
             ":api",
             "//executorch/backends/native/runtime:native_graph_schema",
+            "//executorch/backends/native/runtime:runtime",
+            "//executorch/backends/native/runtime/deserialize:owned_bytes",
             "//executorch/backends/native/runtime/deserialize:package",
             "//executorch/backends/native/runtime/deserialize:package_test_data",
             "//executorch/backends/native/runtime/engine:engine",

@@ -131,6 +131,17 @@ std::shared_ptr<GgmlRowsBuffer> make_ggml_rows_buffer(
     int64_t rows,
     int64_t row_elements);
 
+// Copies `rows` of `from` into `to` from row `first_row`, buffer to buffer on
+// their device. Throws std::invalid_argument for buffers of another host or
+// width, or overlapping rows of one buffer, and std::out_of_range for rows
+// outside either.
+void copy_ggml_rows(
+    const void* host,
+    const RowsBuffer& from,
+    RowRange rows,
+    RowsBuffer& to,
+    int64_t first_row);
+
 // Constants a context lends, by the data key the exporter named, and the
 // package they loaded from, whose bytes a borrower's must equal; `host`
 // identifies the GgmlEngineHost whose contexts may share them.

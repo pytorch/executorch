@@ -21,9 +21,11 @@ struct EngineFeatures {
   // EngineContext::export_constants and
   // EngineHost::create_context_sharing_constants.
   bool shares_constants = false;
-  // EngineHost::create_rows_buffer, and
+  // EngineHost::create_rows_buffer and copy_rows, and
   // EngineExecutable::write_output_rows and read_input_rows.
   bool rows_buffers = false;
+  // A context's own CPU thread count (EngineExecutionPolicy::cpu_threads).
+  bool cpu_thread_policy = false;
   // EngineExecutable::resize_input.
   bool dynamic_shapes = false;
   // Packages whose constants are GGUF blocks (PackedQuant "gguf:*"). Not part
