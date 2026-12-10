@@ -76,9 +76,26 @@ target_compile_options(
   extension_llm_batching_module PUBLIC ${_common_compile_options}
 )
 
+# extension_llm_batching_speculative is an Executor built from a target and a
+# drafter, with no engine of its own.
+add_library(
+  extension_llm_batching_speculative speculative/speculative_executor.cpp
+)
+target_link_libraries(
+  extension_llm_batching_speculative PUBLIC extension_llm_batching
+                                            executorch_core
+)
+target_include_directories(
+  extension_llm_batching_speculative PUBLIC ${_common_include_directories}
+)
+target_compile_options(
+  extension_llm_batching_speculative PUBLIC ${_common_compile_options}
+)
+
 install(
   TARGETS extension_llm_batching extension_llm_batching_util
           extension_llm_batching_module extension_llm_batching_executor_utils
+          extension_llm_batching_speculative
   EXPORT ExecuTorchTargets
   DESTINATION ${CMAKE_INSTALL_LIBDIR}
   INCLUDES
@@ -94,4 +111,5 @@ install(
 
 if(BUILD_TESTING)
   add_subdirectory(test)
+  add_subdirectory(speculative/test)
 endif()
