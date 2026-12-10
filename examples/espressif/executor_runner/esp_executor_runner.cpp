@@ -840,6 +840,12 @@ void print_outputs(RunnerContext& ctx) {
               i,
               j,
               tensor.const_data_ptr<int>()[j]);
+        } else if (tensor.scalar_type() == ScalarType::Long) {
+          printf(
+              "Output[%d][%d]: (int64) %" PRId64 "\n",
+              i,
+              j,
+              tensor.const_data_ptr<int64_t>()[j]);
         } else if (tensor.scalar_type() == ScalarType::Float) {
           printf(
               "Output[%d][%d]: (float) %f\n",
