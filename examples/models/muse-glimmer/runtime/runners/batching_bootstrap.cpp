@@ -12,6 +12,7 @@
 #endif
 #include <pytorch/tokenizers/hf_tokenizer.h>
 #include <algorithm>
+#include <initializer_list>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -194,10 +195,15 @@ create_muse_glimmer_batching_runtime() {
   if (result->tokenizer->load(FLAGS_tokenizer) != tokenizers::Error::Ok) {
     throw std::runtime_error("could not load Hugging Face tokenizer");
   }
-  auto patch = result->tokenizer->encode("<|patch|>", 0, 0);
-  if (!patch.ok() || patch->size() != 1 || (*patch)[0] != 200092) {
-    throw std::runtime_error("tokenizer must map <|patch|> to 200092");
-  }
+  auto check_special_token = [&](const char* name, batching::Token expected) {
+    auto token_id = result->tokenizer->piece_to_id(name);
+    if (!token_id.ok() || *token_id != expected) {
+      throw std::runtime_error(
+          std::string("tokenizer must map ") + name + " to " +
+          std::to_string(expected));
+    }
+  };
+  check_special_token("<|patch|>", kMuseGlimmerImagePatchTokenId);
   MuseGlimmerBackendConfig backend;
   backend.backend = FLAGS_backend;
   backend.model_path = FLAGS_pte;
@@ -228,6 +234,16 @@ create_muse_glimmer_batching_runtime() {
         "could not create batching Muse Glimmer executor: error " +
         std::to_string(static_cast<int>(created.error())));
   result->backend = std::move(*created);
+  if (result->backend.preparation->has_vision) {
+    for (const auto& [name, expected] :
+         std::initializer_list<std::pair<const char*, batching::Token>>{
+             {"<|patch|>", result->backend.preparation->patch_id},
+             {"<|image_start|>", result->backend.preparation->image_start_id},
+             {"<|image_end|>", result->backend.preparation->image_end_id},
+         }) {
+      check_special_token(name, expected);
+    }
+  }
   const size_t width = result->backend.executor->preferred_batch_tokens();
   // A width-one artifact still works: the core physically splits the batch.
   const size_t budget =
