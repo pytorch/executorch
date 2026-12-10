@@ -253,15 +253,106 @@ class TestConv3d(unittest.TestCase):
         self.assertEqual(xnode["xnode_union_type"], "XNNFullyConnected")
         self.assertEqual(xnode["debug_handle"], 73557)
 
+    def test_depth_covering_kernels_lower(self):
+        class OneValueArgs(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = torch.nn.Parameter(torch.randn(6, 4, 1, 3, 3))
+
+            def forward(self, x):
+                return torch.ops.aten.convolution.default(
+                    x, self.w, None, [2], [0], [2], False, [0], 1
+                )
+
+        x = torch.randn(2, 4, 3, 7, 9)
+        # Conv2d runs in NHWC between layout transposes.
+        conv = ["XNNStaticTranspose", "XNNConv2d", "XNNStaticTranspose"]
+        for model, sample, dtype, xnodes in (
+            (
+                torch.nn.Conv3d(
+                    4, 6, 3, stride=(2, 2, 1), padding=(0, 1, 2), dilation=(1, 2, 1)
+                ),
+                x,
+                torch.float32,
+                conv,
+            ),
+            (torch.nn.Conv3d(4, 6, 3, padding=(0, 1, 1)), x, torch.bfloat16, conv),
+            (
+                torch.nn.Sequential(
+                    torch.nn.Conv3d(4, 6, (3, 2, 2), groups=2), torch.nn.ReLU()
+                ),
+                x,
+                torch.float16,
+                conv,
+            ),
+            (torch.nn.Conv3d(4, 6, (3, 7, 9), groups=2), x, torch.float32, conv),
+            (
+                torch.nn.Conv3d(4, 6, (3, 7, 9), padding=(0, 1, 1)),
+                x,
+                torch.float32,
+                conv,
+            ),
+            (
+                torch.nn.Conv3d(4, 6, (1, 7, 9), dilation=(2, 1, 1)),
+                x[:, :, :1].contiguous(),
+                torch.float32,
+                ["XNNFullyConnected"],
+            ),
+            (
+                torch.nn.Conv3d(4, 4, (1, 3, 3), groups=4, dilation=(2, 1, 1)),
+                x[:, :, :1].contiguous(),
+                torch.float32,
+                ["XNNStaticTranspose", "XNNDepthwiseConv2d", "XNNStaticTranspose"],
+            ),
+            (OneValueArgs(), x[:, :, :1].contiguous(), torch.float32, conv),
+        ):
+            with self.subTest(model=model, dtype=dtype):
+                if dtype == torch.bfloat16 and is_fbcode():
+                    self.skipTest("requires the updated XNNPACK BF16 kernels")
+                model = model.to(dtype)
+                inputs = (sample.to(dtype),)
+                edge = self.lower(
+                    torch.export.export(model, inputs),
+                    enable_bf16=dtype == torch.bfloat16,
+                )
+                (graph,) = xnnpack_graphs(edge.exported_program().graph_module)
+                self.assertEqual(
+                    [node["xnode_union_type"] for node in graph["xnodes"]],
+                    ["XNNStaticReshape", *xnodes, "XNNStaticReshape"],
+                )
+                program = edge.to_executorch()
+                self.assertFalse(program.executorch_program.execution_plan[0].operators)
+                (actual,) = Tester.execute_from_file(program.buffer, inputs)
+                tol = 1e-5 if dtype == torch.float32 else 0.01
+                torch.testing.assert_close(actual, model(*inputs), atol=tol, rtol=tol)
+
+    def test_filter_shared_by_linear_and_conv2d(self):
+        class TwoSizes(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv = torch.nn.Conv3d(4, 6, (2, 3, 3))
+
+            def forward(self, x, y):
+                return self.conv(x), self.conv(y)
+
+        model = TwoSizes()
+        inputs = (torch.randn(2, 4, 2, 3, 3), torch.randn(2, 4, 2, 7, 7))
+        edge = self.lower(torch.export.export(model, inputs))
+        types = xnnpack_node_types(edge.exported_program().graph_module)
+        self.assertEqual((types["XNNFullyConnected"], types["XNNConv2d"]), (1, 1))
+        program = edge.to_executorch()
+        self.assertFalse(program.executorch_program.execution_plan[0].operators)
+        actual = Tester.execute_from_file(program.buffer, inputs)
+        torch.testing.assert_close(tuple(actual), model(*inputs))
+
     def test_unsupported_projections(self):
         x = torch.randn(3, 2, 2, 3, 4)
         for model, sample in (
-            (torch.nn.Conv3d(2, 6, (1, 3, 4)), x),  # Partial volume.
-            (torch.nn.Conv3d(2, 6, (2, 3, 4), groups=2), x),
-            (torch.nn.Conv3d(2, 6, (2, 3, 4), padding=1), x),
+            (torch.nn.Conv3d(2, 6, (1, 3, 4)), x),  # Partial depth.
+            (torch.nn.Conv3d(2, 6, (2, 3, 4), padding=(1, 0, 0)), x),
             (
-                torch.nn.Conv3d(2, 6, (1, 3, 4), dilation=(2, 1, 1)),
-                x[:, :, :1].contiguous(),
+                torch.nn.Conv3d(2, 6, (2, 1, 1)),
+                x.to(memory_format=torch.channels_last_3d),
             ),
             (torch.nn.ConvTranspose3d(2, 2, (2, 3, 4)), x),
             (
