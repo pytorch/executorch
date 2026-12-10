@@ -16,6 +16,8 @@ so it must be a deliberate choice rather than a silent default.
 
 import json
 import logging
+from collections.abc import Callable
+from copy import deepcopy
 from typing import Any, Optional
 
 from .errors import APIError
@@ -91,6 +93,40 @@ def _decode_tool_call_arguments(messages: list[dict[str, Any]]) -> None:
                     fn["arguments"] = json.loads(args)
                 except (ValueError, TypeError):
                     pass
+
+
+def format_tool_names(
+    messages: list[ChatMessage],
+    tools: Optional[list[dict[str, Any]]],
+    *,
+    format_name: Callable[[str], str],
+) -> tuple[list[ChatMessage], Optional[list[dict[str, Any]]]]:
+    """Apply a model's naming convention to validated function tools and history.
+
+    Work on copies: the API, output parser and transcript still use the client's names.
+    """
+    tools = deepcopy(tools)
+    seen = set()
+    for tool in tools or ():
+        fn = tool["function"]
+        name = format_name(fn["name"])
+        if name in seen:
+            raise APIError(
+                400,
+                "Ambiguous tool names after formatting",
+                "invalid_request_error",
+                "invalid_value",
+            )
+        seen.add(name)
+        fn["name"] = name
+    messages = [m.model_copy(deep=True) for m in messages]
+    for message in messages:
+        if message.role == "tool" and message.name:
+            message.name = format_name(message.name)
+        for call in message.tool_calls or ():
+            if call.function.name:
+                call.function.name = format_name(call.function.name)
+    return messages, tools
 
 
 class ChatTemplate:

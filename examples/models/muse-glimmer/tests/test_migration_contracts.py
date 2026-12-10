@@ -513,7 +513,8 @@ def test_composed_and_map_schemas_preserve_strings(schema):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_tool_result_names_survive_token_replay(stream):
+@pytest.mark.parametrize("preserve", [False, True])
+def test_tool_result_names_survive_token_replay(stream, preserve):
     import asyncio
 
     from executorch.examples.llm_server.python.protocol import (
@@ -522,12 +523,13 @@ def test_tool_result_names_survive_token_replay(stream):
     )
     from executorch.examples.models.muse_glimmer.tests.test_serve import _create_message
 
+    wire = "read_file" if preserve else "read_file.read_file"
     serving, runtime = _glimmer_serving(
         [
-            {"text": _atem("read_file.read_file", []), "gen_ids": [777]},
+            {"text": _atem(wire, []), "gen_ids": [777]},
             {"text": " to=user<|message|>Done"},
         ],
-        template=_bundled_template(),
+        template=_bundled_template(preserve_tool_names=preserve),
     )
     serving._tool_detector_cls = AtemToolCallDetector
     tools = [{"type": "function", "function": {"name": "read_file", "parameters": {}}}]
@@ -540,6 +542,21 @@ def test_tool_result_names_survive_token_replay(stream):
                 messages=[user], tools=tools, session_id="s", stream=stream
             ),
         )
+        assert first["tool_calls"][0]["function"]["name"] == "read_file"
+        prompt_text = runtime.prompts[0].text
+        example = (
+            "example_function_name"
+            if preserve
+            else "example_tool_name.example_function_name"
+        )
+        assert (
+            f'to={example}\n\n<atem:function_calls>\n<atem:invoke name="{example}">'
+            in prompt_text
+        )
+        assert ("If the tool namespace" in prompt_text) is not preserve
+        assert f'"name": "{wire}", "description":' in prompt_text
+        recipients = '"read_file"' if preserve else '"read_file.*"'
+        assert f'# Valid recipients: "self", {recipients}, "user".' in prompt_text
         call_id = first["tool_calls"][0]["id"]
         await _create_message(
             serving,
@@ -559,22 +576,22 @@ def test_tool_result_names_survive_token_replay(stream):
         prompt = runtime.prompts[1]
         assert any(segment.get("ids") == [777] for segment in prompt.segments or [])
         text = "".join(segment.get("text", "") for segment in prompt.segments)
-        assert (
-            '<|start|>tool read_file.read_file<|message|><tool_output name="read_file.read_file">'
-            in text
-        )
+        assert f'<|start|>tool {wire}<|message|><tool_output name="{wire}">' in text
         assert f"<|start|>tool {call_id}" not in text
 
     asyncio.run(scenario())
 
 
-def _bundled_template():
+def _bundled_template(*, preserve_tool_names=False):
     from pathlib import Path
 
     from executorch.examples.models.muse_glimmer.serving import chat_template
     from jinja2 import Environment
 
-    jinja = Environment().from_string(
+    env = Environment()
+    # Transformers' tojson filter returns JSON text, not HTML-safe Markup.
+    env.filters["tojson"] = json.dumps
+    jinja = env.from_string(
         Path(chat_template.__file__).with_suffix(".jinja").read_text()
     )
 
@@ -586,10 +603,58 @@ def _bundled_template():
             return jinja.render(messages=messages, bos_token="", **kwargs)
 
     template = chat_template.MuseGlimmerChatTemplate(
-        allow_fallback=True, assistant_header="<|start|>assistant"
+        preserve_tool_names=preserve_tool_names,
+        allow_fallback=True,
+        assistant_header="<|start|>assistant",
     )
     template._hf = Tokenizer()
     return template
+
+
+@pytest.mark.parametrize("name", ["self", "user", "commentary"])
+def test_preserved_tool_name_cannot_be_a_reserved_recipient(name):
+    from executorch.examples.llm_server.python.errors import APIError
+    from executorch.examples.llm_server.python.protocol import ChatMessage
+
+    template = _bundled_template(preserve_tool_names=True)
+    tools = [{"type": "function", "function": {"name": name, "parameters": {}}}]
+    with pytest.raises(APIError, match="reserved Muse recipient") as error:
+        template.render([ChatMessage(role="user", content="Hello")], tools=tools)
+    assert error.value.status == 400
+
+
+def test_mixed_tool_names_remain_distinct_in_preserve_mode():
+    from executorch.examples.llm_server.python.errors import APIError
+    from executorch.examples.llm_server.python.protocol import ChatMessage
+    from executorch.examples.models.muse_glimmer.serving.chat_template import (
+        order_repeated_tool_results,
+        resolve_tool_result_names,
+    )
+
+    template = _bundled_template(preserve_tool_names=True)
+    tools = [
+        {"type": "function", "function": {"name": n, "parameters": {}}}
+        for n in ("lookup", "lookup.lookup")
+    ]
+    first = [ChatMessage(role="user", content="lookup is also plain text")]
+    prompt = template.render(first, tools=tools)
+    assert '# Valid recipients: "self", "lookup", "lookup.*", "user".' in prompt
+    assert '"name": "lookup", "description":' in prompt
+    assert '"name": "lookup.lookup", "description":' in prompt
+    with pytest.raises(APIError, match="Ambiguous tool names"):
+        _bundled_template().render(first, tools=tools)
+    messages = resolve_tool_result_names(
+        _tool_history(
+            [("a", "lookup"), ("b", "lookup.lookup")], [("b", "B"), ("a", "A")]
+        )
+    )
+    order_repeated_tool_results(messages, format_name=template.format_tool_name)
+    assert [m.content for m in messages if m.role == "tool"] == ["B", "A"]
+    text = template.render(messages, tools=tools)
+    assert '<atem:invoke name="lookup">' in text
+    assert '<atem:invoke name="lookup.lookup">' in text
+    assert '<tool_output name="lookup.lookup">\nB\n</tool_output>' in text
+    assert '<tool_output name="lookup">\nA\n</tool_output>' in text
 
 
 def _tool_history(calls, results, between=(), split_calls=False):

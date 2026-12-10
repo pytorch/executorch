@@ -37,6 +37,7 @@ from executorch.examples.models.muse_glimmer.serving.framing import (
     clean_body,
     CONTROLS,
     recipient_bodies,
+    wire_tool_name,
 )
 from executorch.examples.models.muse_glimmer.serving.tool_parsers import (
     AtemToolCallDetector,
@@ -221,6 +222,11 @@ class MuseGlimmerServingChat(ServingChat):
         super().__init__(*args, **kwargs)
         self._max_image_bytes = max_image_bytes
         self._max_images = max_images
+        self._format_tool_name = (
+            self._template.format_tool_name
+            if isinstance(self._template, ChatTemplate)
+            else wire_tool_name
+        )
 
     def _visible_content(self, text: str) -> str:
         # The recipient-aware extractor already removed framing. Parsing the
@@ -345,7 +351,7 @@ class MuseGlimmerServingChat(ServingChat):
         )
         messages = resolve_tool_result_names(req.messages)
         # Keep non-tool indices fixed and reorder before build_prompt_input's sentinel render.
-        order_repeated_tool_results(messages)
+        order_repeated_tool_results(messages, format_name=self._format_tool_name)
         req = req.model_copy(update={"messages": messages})
         template_tools = None if req.tool_choice == "none" else req.tools
         template_kwargs = dict(req.chat_template_kwargs or {})
@@ -438,10 +444,19 @@ def _tool_detector(name: str):
     raise ValueError(f"unknown tool parser: {name}")
 
 
+def _add_tool_name_argument(parser):
+    parser.add_argument(
+        "--preserve-tool-names",
+        action="store_true",
+        help="Use API tool names verbatim instead of qualifying bare names as name.name.",
+    )
+
+
 def build_app_from_args(args):
     template = ChatTemplate(
         args.hf_tokenizer,
         assistant_header=_ASSISTANT_HEADER,
+        preserve_tool_names=args.preserve_tool_names,
         strip_rendered_bos=True,
         append_generation_prompt_after_tool_response=True,
     )
@@ -529,6 +544,7 @@ def main() -> None:
         default=True,
         help="Warm append-only resume for named sessions when available.",
     )
+    _add_tool_name_argument(p)
     p.add_argument(
         "--tool-parser",
         choices=("atem", "none"),

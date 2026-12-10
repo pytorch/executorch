@@ -210,7 +210,10 @@ def test_spawn_defaults_worker_bin_and_omits_empty_data_path(monkeypatch):
     assert "--warm_resume=false" in cmd
 
 
-def test_build_app_uses_muse_glimmer_options(monkeypatch):
+@pytest.mark.parametrize("preserve", [False, True])
+def test_build_app_uses_muse_glimmer_options(monkeypatch, preserve):
+    import sys
+
     assert issubclass(serve.MuseGlimmerServingChat, serve.ServingChat)
     captured = {}
 
@@ -240,17 +243,29 @@ def test_build_app_uses_muse_glimmer_options(monkeypatch):
 
     monkeypatch.setattr(serve, "MuseGlimmerServingChat", fake_serving)
     monkeypatch.setattr(serve, "build_app", lambda serving, model_id: _FakeApp())
-    serve.build_app_from_args(
-        SimpleNamespace(
-            hf_tokenizer="hf",
-            model_id="muse_glimmer",
-            max_context=10,
-            max_image_bytes=1234,
-            tool_parser="none",
-        )
+    monkeypatch.setitem(
+        sys.modules, "uvicorn", SimpleNamespace(run=lambda *args, **kwargs: None)
     )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "serve.py",
+            "--model-path",
+            "m.pte",
+            "--tokenizer-path",
+            "t.json",
+            "--hf-tokenizer",
+            "hf",
+            "--max-image-bytes",
+            "1234",
+        ]
+        + (["--preserve-tool-names"] if preserve else []),
+    )
+    serve.main()
 
     assert captured["template_kwargs"] == {
+        "preserve_tool_names": preserve,
         "assistant_header": "<|start|>assistant",
         "strip_rendered_bos": True,
         "append_generation_prompt_after_tool_response": True,
