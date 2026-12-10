@@ -4,7 +4,7 @@
 // This source code is licensed under the BSD-style license found in the
 // LICENSE file in the root directory of this source tree.
 
-#include <executorch/backends/native/examples/hf_llm/runtime/DFlashDraft.h>
+#include <executorch/backends/native/llm/dflash/DFlashDraft.h>
 
 #include <algorithm>
 #include <cmath>
@@ -33,12 +33,24 @@ namespace {
 
 constexpr const char* kMethod = "draft_forward";
 
-// The package's metadata, by name (export_dflash.py); offgraph_cache_geometry
-// reads the block size.
+// The package's metadata, by name (export_dflash.py); the block size is
+// kDFlashBlockSizeKey.
 constexpr const char* kSelectorTopKKey = "dflash.selector_top_k";
 constexpr const char* kMaskTokenIdKey = "tokenizer.ggml.mask_token_id";
 constexpr const char* kTargetTapsKey = "dflash.target_taps";
 constexpr const char* kMaxContextKey = "dflash.max_context_rows";
+
+// Bounds on what block-proportional buffers a crafted package can ask for.
+constexpr int64_t kMaxBlockSize = 1024;
+constexpr int64_t kMaxTopK = 256;
+
+void check_metadata(bool valid, const char* key, int64_t low, int64_t high) {
+  if (!valid) {
+    throw std::runtime_error(
+        std::string("the draft package's DFlash metadata ") + key +
+        " must be " + std::to_string(low) + " to " + std::to_string(high));
+  }
+}
 
 int64_t required_metadata(const Package& package, const char* name) {
   const std::optional<int64_t> value = package.metadata_int(name);
@@ -61,6 +73,41 @@ std::vector<int64_t> long_values(const SampleTensor& tensor) {
 }
 
 } // namespace
+
+DFlashMetadata read_dflash_metadata(const Package& package) {
+  DFlashMetadata metadata;
+  metadata.block_size = required_metadata(package, kDFlashBlockSizeKey);
+  const std::optional<int64_t> top_k = package.metadata_int(kSelectorTopKKey);
+  metadata.selector = top_k.has_value();
+  metadata.top_k = top_k.value_or(1);
+  metadata.mask_token =
+      static_cast<uint64_t>(required_metadata(package, kMaskTokenIdKey));
+  metadata.max_context = required_metadata(package, kMaxContextKey);
+  metadata.target_taps = package.metadata_strings(kTargetTapsKey)
+                             .value_or(std::vector<std::string>{});
+  check_metadata(
+      metadata.block_size >= 2 && metadata.block_size <= kMaxBlockSize,
+      kDFlashBlockSizeKey,
+      2,
+      kMaxBlockSize);
+  check_metadata(
+      metadata.top_k >= 1 && metadata.top_k <= kMaxTopK,
+      kSelectorTopKKey,
+      1,
+      kMaxTopK);
+  constexpr int64_t kMaxInt = std::numeric_limits<int>::max();
+  check_metadata(
+      metadata.max_context >= 1 && metadata.max_context <= kMaxInt,
+      kMaxContextKey,
+      1,
+      kMaxInt);
+  if (metadata.target_taps.empty()) {
+    throw std::runtime_error(
+        std::string("the draft package's DFlash metadata ") + kTargetTapsKey +
+        " lists no taps");
+  }
+  return metadata;
+}
 
 std::vector<int64_t> DFlashProposal::greedy_path() const {
   std::vector<int64_t> path;
@@ -174,20 +221,12 @@ std::unique_ptr<DFlashDraft> DFlashDraft::load(
         "draft_forward attends no DFlash cell cache; export it with "
         "export_dflash.py");
   }
-  const Package& package = *state->package;
-  state->block = *geometry->dflash_block_size;
-  // A draft without a candidate selector proposes one candidate a row.
-  state->top_k = package.metadata_int(kSelectorTopKKey).value_or(1);
-  state->mask =
-      static_cast<uint64_t>(required_metadata(package, kMaskTokenIdKey));
-  state->max_context = required_metadata(package, kMaxContextKey);
-  state->target_taps = package.metadata_strings(kTargetTapsKey)
-                           .value_or(std::vector<std::string>{});
-  if (state->block < 2 || state->top_k < 1 || state->target_taps.empty() ||
-      state->max_context < 1 ||
-      state->max_context > std::numeric_limits<int>::max()) {
-    throw std::runtime_error("the draft package's DFlash metadata is invalid");
-  }
+  DFlashMetadata metadata = read_dflash_metadata(*state->package);
+  state->block = metadata.block_size;
+  state->top_k = metadata.top_k;
+  state->mask = metadata.mask_token;
+  state->max_context = metadata.max_context;
+  state->target_taps = std::move(metadata.target_taps);
 
   cache::CacheConfig cfg;
   cfg.capacity = capacity;
@@ -252,6 +291,12 @@ std::unique_ptr<DFlashDraft> DFlashDraft::load(
         "the draft's scores are not top_k by top_k a row, for a top_k of " +
         std::to_string(state->top_k));
   }
+  if (state->max_context > context_sizes[1]) {
+    throw std::runtime_error(
+        "the draft's metadata takes " + std::to_string(state->max_context) +
+        " context rows a call; draft_forward takes " +
+        std::to_string(context_sizes[1]));
+  }
   state->width = context_sizes.back();
   state->max_owners = static_cast<int>(token_sizes.front());
   return std::unique_ptr<DFlashDraft>(new DFlashDraft(std::move(state)));
@@ -286,8 +331,7 @@ DFlashTargetRequirements DFlashDraft::target_requirements(
     const ImportBase& base) {
   Package package = Package::load(path);
   DFlashTargetRequirements requirements;
-  requirements.taps = package.metadata_strings(kTargetTapsKey)
-                          .value_or(std::vector<std::string>{});
+  requirements.taps = read_dflash_metadata(package).target_taps;
   const ByteSpan bytes = package.program_bytes();
   bind_imports(package, Program::load(bytes.data(), bytes.size()), base);
   for (const ConstantImport& import : package.imports()) {

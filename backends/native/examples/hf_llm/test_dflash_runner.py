@@ -485,6 +485,16 @@ class DFlashRunnerTest(unittest.TestCase):
                 method, program, metadata | {BLOCK_SIZE_KEY: block}, cls.blocks[block]
             )
             write_samples(cls.blocks[block], "golden", golden)
+        # The same draft with metadata out of range, or claiming more context
+        # rows a call than draft_forward takes.
+        cls.bad_metadata = {}
+        for key, value in (
+            (BLOCK_SIZE_KEY, 2048),
+            (SELECTOR_TOP_K_KEY, 2**20),
+            (MAX_CONTEXT_KEY, 128),
+        ):
+            cls.bad_metadata[key] = str(root / f"bad_{len(cls.bad_metadata)}.ptn")
+            save_draft(method, program, metadata | {key: value}, cls.bad_metadata[key])
         # A draft whose scores output is shorter than its candidates.
         short = _ShortScoresDraft(method.draft, method.embed, method.head).eval()
         cls.short_scores = str(root / "short_scores.ptn")
@@ -564,6 +574,19 @@ class DFlashRunnerTest(unittest.TestCase):
             )
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertIn(message, result.stderr)
+
+    def test_refuses_metadata_out_of_range_at_load(self) -> None:
+        for key, message in (
+            (BLOCK_SIZE_KEY, f"{BLOCK_SIZE_KEY} must be 2 to 1024"),
+            (SELECTOR_TOP_K_KEY, f"{SELECTOR_TOP_K_KEY} must be 1 to 256"),
+            (MAX_CONTEXT_KEY, "takes 128 context rows a call; draft_forward takes 32"),
+        ):
+            with self.subTest(key=key):
+                result = self._run(
+                    "--verify_draft_samples=golden", draft=self.bad_metadata[key]
+                )
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(message, result.stderr)
 
     def test_refuses_outputs_shorter_than_the_call(self) -> None:
         # Scores for one of 15 proposal rows are refused, not read past.
