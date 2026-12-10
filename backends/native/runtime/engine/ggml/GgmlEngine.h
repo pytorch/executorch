@@ -116,7 +116,8 @@ struct GgmlEngineOptions {
   // RMS from eager; CUDA and HIP flash attention reads F16 keys and values
   // either way. Set: the CPU's flash attention reads F32 keys and values as
   // they are. Ops: scaled_dot_product_attention, the custom SDPA and
-  // update_and_attend; all backends.
+  // update_and_attend; all backends. Quantized off-graph K/V are converted to
+  // F32 before attention.
   bool f32_attention_kv_for_testing = false;
   // Testing only. Default (false): on CUDA and HIP, a mutable F32 buffer that
   // starts zeroed, that only row writes update and that only attention reads
@@ -125,7 +126,8 @@ struct GgmlEngineOptions {
   // F16 rows written once round them, so results match while decoding moves
   // half the cache bytes; a cache an attention without a GPU kernel reads
   // stays F32. Set: KV caches stay F32. In-graph caches only: an off-graph
-  // cache takes its storage from CacheConfig::kv_dtype. Ops: KV-cache buffers
+  // cache takes its storage from CacheConfig::kv_dtype and
+  // CacheConfig::layer_storage. Ops: KV-cache buffers
   // read by scaled_dot_product_attention and the custom SDPA; CUDA and HIP
   // only.
   bool f32_gpu_kv_cache_for_testing = false;
@@ -134,7 +136,8 @@ struct GgmlEngineOptions {
   // results. False (testing only): they are computed on every call.
   bool fold_constants = true;
   // Ops: scaled_dot_product_attention, the custom SDPA and
-  // kvcache.update_and_attend.
+  // kvcache.update_and_attend. Off: quantized off-graph K/V are converted to
+  // F32 before attention.
   GgmlFlashAttention flash_attention = GgmlFlashAttention::Auto;
 };
 
@@ -149,6 +152,7 @@ class GgmlEngineHost final : public EngineHost {
 
   const std::string& name() const override;
   const std::string& device_name() const override;
+  ScalarType default_kv_dtype() const override;
 
   std::unique_ptr<EngineContext> create_context(
       std::shared_ptr<const Program> program,
@@ -161,12 +165,27 @@ class GgmlEngineHost final : public EngineHost {
       std::shared_ptr<const Package> package,
       const EngineContextOptions& options) override;
 
+  void validate_execution_policy(
+      const EngineExecutionPolicy& policy,
+      std::optional<ScalarType> offgraph_kv_dtype) const override;
+  std::unique_ptr<EngineContext> create_context_with_policy(
+      std::shared_ptr<const Program> program,
+      std::shared_ptr<const Package> package,
+      const EngineContextOptions& bindings,
+      const EngineExecutionPolicy& policy) override;
+
   std::unique_ptr<GgmlEngineContext> create_ggml_context(
       std::shared_ptr<const Program> program,
       std::shared_ptr<const Package> package,
       const EngineContextOptions& options = {});
 
  private:
+  std::unique_ptr<GgmlEngineContext> create_ggml_context_impl(
+      std::shared_ptr<const Program> program,
+      std::shared_ptr<const Package> package,
+      const EngineContextOptions& bindings,
+      const EngineExecutionPolicy& policy);
+
   struct Impl;
 
   explicit GgmlEngineHost(std::unique_ptr<Impl> impl);
@@ -184,6 +203,9 @@ class GgmlEngineContext final : public EngineContext {
   size_t heap_copied_constant_bytes() const;
   // Bytes of F32 KV caches stored in F16 (see f32_gpu_kv_cache_for_testing).
   size_t f16_kv_cache_bytes() const;
+  // Bytes of the off-graph KV cache storage the context binds, as allocated
+  // so far; 0 when it binds none.
+  size_t offgraph_kv_cache_bytes() const;
   // Bytes of the compute buffers every executable of the context shares, and
   // how often they grew: once per method whose worst case needs more room.
   size_t compute_buffer_bytes() const;
