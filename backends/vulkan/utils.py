@@ -111,6 +111,15 @@ class DtypeSetList:
 MaybeNodeList = Union[torch.fx.Node, List[torch.fx.Node], Tuple[torch.fx.Node]]
 
 
+def llm_sdpa_arguments_supported(arguments: dict[str, Any]) -> bool:
+    has_mask = arguments["attn_mask"] is not None
+    return (
+        arguments["drpout_p"] == 0.0
+        and isinstance(arguments["is_causal"], bool)
+        and has_mask != arguments["is_causal"]
+    )
+
+
 def is_torch_op_node(node: torch.fx.Node) -> bool:
     if node.op != "call_function":
         return False

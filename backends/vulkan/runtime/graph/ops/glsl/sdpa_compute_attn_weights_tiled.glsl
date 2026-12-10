@@ -66,6 +66,8 @@ $if HAS_BIAS:
 layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;
 
 ${layout_declare_spec_const(C, "float", "inv_scale", "1.0")}
+$if MODE == "llm":
+  ${layout_declare_spec_const(C, "int", "is_causal", "1")}
 
 #include "sdpa_fp_q_projected_tile_load.glslh"
 #include "sdpa_fp_k_cache_tile_load.glslh"
@@ -126,7 +128,7 @@ void main() {
 
 #ifdef HAS_INPUT_POS
   // current context length for LLM decode/prefill
-  const int context_len = input_pos + S;
+  const int context_len = is_causal != 0 ? input_pos + S : C;
 #else
   // fused: full key sequence length from k_sizes
   const int context_len = k_sizes.y;
@@ -167,7 +169,8 @@ void main() {
   // If the tile is completely inside the mask region, then there is no need to
   // compute the output tile. All the elements in the output tile can be set to
   // negative infinity.
-  bool tile_in_mask_region = c > (input_pos + s + (TILE_M - 1));
+  bool tile_in_mask_region =
+      is_causal != 0 && c > (input_pos + s + (TILE_M - 1));
   if (tile_in_mask_region) {
     const VEC4_T negative_infinity_vec = VEC4_T(negative_infinity_val);
     set_out_tile_to_vec(out_tile, negative_infinity_vec);
@@ -209,14 +212,19 @@ void main() {
     }
 
 #ifdef HAS_INPUT_POS
-    // LLM: combined scale + causal mask
-    VEC4_T inv_scale_vec = VEC4_T(inv_scale);
-    apply_scale_and_mask(
-      out_tile,
-      inv_scale_vec,
-      input_pos,
-      c,
-      s);
+    if (is_causal != 0) {
+      apply_scale_and_mask(
+        out_tile,
+        VEC4_T(inv_scale),
+        input_pos,
+        c,
+        s);
+    } else {
+      apply_scale(out_tile, inv_scale);
+    }
+  #ifdef HAS_BIAS
+    apply_bias(out_tile, c4, s, 0, 1, context_texel_len, S);
+  #endif
 #else
     // Fused: scalar scale, optional bias
     apply_scale(out_tile, inv_scale);
