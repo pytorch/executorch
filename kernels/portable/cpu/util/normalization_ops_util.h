@@ -21,6 +21,9 @@ namespace executor {
 /**
  * Scalar layer_norm computation over M rows of N elements each.
  * Uses corrected two-pass moments in float (double for Double inputs).
+ * Callers can process disjoint row ranges concurrently. Offset input, output,
+ * mean, and rstd to the first row of each range. Weight and bias are shared
+ * across rows and start at column zero for every range.
  * Caller must handle M==0 and N==0 edge cases before calling.
  */
 template <typename CTYPE>

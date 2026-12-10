@@ -10,10 +10,12 @@
  * appropriate vulkan structures.
  */
 
+#include <executorch/backends/arm/runtime/VGFCommandStream.h>
 #include <executorch/backends/arm/runtime/VGFExecutionStats.h>
 #include <executorch/backends/arm/runtime/VGFMutableAlias.h>
 #include <executorch/backends/arm/runtime/VGFSetup.h>
 #include <executorch/backends/arm/runtime/VGFShapeUtils.h>
+#include <executorch/backends/arm/runtime/VGFValidation.h>
 
 #include <executorch/runtime/platform/log.h>
 
@@ -526,7 +528,7 @@ static bool is_tensor_like_descriptor_type(VkDescriptorType descriptor_type) {
 
 static VkResult submit_and_wait_with_fence(
     VkDevice device,
-    VkQueue queue,
+    VgfRepr& repr,
     const VkSubmitInfo* submit_info) {
   VkFence fence = VK_NULL_HANDLE;
 
@@ -542,7 +544,7 @@ static VkResult submit_and_wait_with_fence(
     return result;
   }
 
-  result = vkQueueSubmit(queue, 1, submit_info, fence);
+  result = repr.submit_to_queue(submit_info, fence);
   if (result != VK_SUCCESS) {
     ET_LOG(Error, "Vulkan queue submit failed, error %d", result);
     vkDestroyFence(device, fence, nullptr);
@@ -1581,7 +1583,7 @@ static bool allocate_resource_sampler(
 VkResult transition_image_layout(
     VkDevice device,
     VkCommandPool command_pool,
-    VkQueue queue,
+    VgfRepr& repr,
     VkImage image,
     VkImageLayout old_layout,
     VkImageLayout new_layout) {
@@ -1679,7 +1681,7 @@ VkResult transition_image_layout(
 
   // creates a temporary one-time command buffer, submits it once, waits, and
   // frees it immediately.
-  result = submit_and_wait_with_fence(device, queue, &submit_info);
+  result = submit_and_wait_with_fence(device, repr, &submit_info);
 
   vkFreeCommandBuffers(device, command_pool, 1, &command_buffer);
   return result;
@@ -1893,17 +1895,22 @@ bool VgfRepr::process_vgf(
     }
   }
 
+  const int segment_count = sequence_decoder->modelSequenceTableSize();
+  if (segment_count <= 0) {
+    ET_LOG(Error, "Expected at least one segment");
+    return false;
+  }
+  if (!validate_vgf_cross_table_references(
+          *sequence_decoder, *resource_decoder, *constant_decoder)) {
+    return false;
+  }
+
   // Parse the sequences in the VGF (there can be multiple segments).
   // Do not even walk decoder metadata unless Debug logging is compiled in.
   if constexpr (vgf_debug_logging_enabled()) {
     VGF_PROFILE_SCOPE(event_tracer, "VGF_INIT_DEBUG_PRINT_SEQUENCE");
 
     debug_print_sequence(sequence_decoder);
-  }
-  const int segment_count = sequence_decoder->modelSequenceTableSize();
-  if (segment_count <= 0) {
-    ET_LOG(Error, "Expected at least one segment");
-    return false;
   }
 
   // Extract modules
@@ -2111,10 +2118,10 @@ bool VgfRepr::process_vgf(
       const auto format =
           vgflib::ToVkFormat(resource_decoder->getVkFormat(mrt));
       if (!is_tensor_like_descriptor_type(descriptor_type) ||
-          format != VK_FORMAT_R8_SINT) {
+          (format != VK_FORMAT_R8_SINT && format != VK_FORMAT_R32_SFLOAT)) {
         ET_LOG(
             Error,
-            "Mutable buffer %u must use a signed INT8 tensor-like resource",
+            "Mutable buffer %u must use an INT8 or FP32 tensor-like resource",
             id);
         return false;
       }
@@ -2894,7 +2901,7 @@ bool VgfRepr::process_vgf(
               result = transition_image_layout(
                   vk_device,
                   vk_command_pool,
-                  vk_queue,
+                  *this,
                   image,
                   VK_IMAGE_LAYOUT_UNDEFINED,
                   initial_layout);
@@ -3337,7 +3344,7 @@ bool VgfRepr::process_vgf(
               result = transition_image_layout(
                   vk_device,
                   vk_command_pool,
-                  vk_queue,
+                  *this,
                   image,
                   VK_IMAGE_LAYOUT_UNDEFINED,
                   initial_layout);
@@ -3544,10 +3551,6 @@ bool VgfRepr::process_vgf(
       vector<VkDataGraphPipelineConstantARM> constants;
       auto constant_indexes =
           sequence_decoder->getSegmentConstantIndexes(segment_id);
-      if (!segment.use_data_graph_pipeline && !constant_indexes.empty()) {
-        ET_LOG(Error, "Constants are not supported with compute segments");
-        return false;
-      }
       if (segment.use_data_graph_pipeline) {
         for (uint32_t i : constant_indexes) {
           auto mrt_i = constant_decoder->getConstantMrtIndex(i);
@@ -4733,7 +4736,7 @@ bool VgfRepr::release_execution_zero_copy_imports() {
   // reference imported EValue storage. execute_vgf() normally waits on its
   // fence, but a failed wait can leave a submission outstanding.
   if (execute_submission_pending_) {
-    const VkResult wait_result = vkQueueWaitIdle(vk_queue);
+    const VkResult wait_result = wait_for_queue_idle();
 
     // Device loss is terminal for this representation, but Vulkan permits its
     // child objects to be destroyed. free_vgf() synchronously ends every
@@ -5241,6 +5244,30 @@ bool VgfRepr::record_execute_command_buffer(VkCommandBuffer command_buffer) {
   return true;
 }
 
+// VGF_FUSED_MAIN_BEGIN (opt-in real producer/consumer commands)
+namespace {
+thread_local VgfFusedCommandStreamRequest* active_vgf_fused_stream = nullptr;
+} // namespace
+
+// cppcheck-suppress unusedFunction
+bool vgf_try_register_fused_command_stream(
+    VgfFusedCommandStreamRequest* request) noexcept {
+  if (request == nullptr || active_vgf_fused_stream != nullptr ||
+      request->attempted || request->submitted || request->completed) {
+    return false;
+  }
+  active_vgf_fused_stream = request;
+  return true;
+}
+
+// cppcheck-suppress unusedFunction
+void vgf_unregister_fused_command_stream(
+    const VgfFusedCommandStreamRequest* request) noexcept {
+  if (active_vgf_fused_stream == request) {
+    active_vgf_fused_stream = nullptr;
+  }
+}
+
 bool VgfRepr::execute_vgf(executorch::runtime::EventTracer* event_tracer) {
   if (!execution_valid_) {
     ET_LOG(
@@ -5256,14 +5283,84 @@ bool VgfRepr::execute_vgf(executorch::runtime::EventTracer* event_tracer) {
     return false;
   }
 
+  // Optional application command stream. The callback sees this VGF
+  // representation's actual VkDevice and family so it can record its own
+  // commands even when the generic shared-Vulkan-context bridge is absent.
+  // It is called under VGFBackend's mutex, and MUST NOT re-enter ExecuTorch.
+  VgfFusedCommandStreamRequest* fused = active_vgf_fused_stream;
+  std::array<VkCommandBuffer, 3> fused_commands{};
+  if (fused != nullptr) {
+    if (fused->attempted || fused->submitted || fused->completed ||
+        (fused->expected_device != VK_NULL_HANDLE &&
+         fused->expected_device != vk_device) ||
+        (fused->expected_queue_family_index != UINT32_MAX &&
+         fused->expected_queue_family_index != vk_queue_family_index) ||
+        (fused->prepare == nullptr &&
+         (fused->expected_device == VK_NULL_HANDLE ||
+          fused->expected_queue_family_index == UINT32_MAX))) {
+      ET_LOG(Error, "Invalid or reused VGF fused command-stream request");
+      return false;
+    }
+    // Fail closed even if the main-branch queue picker has moved into another
+    // translation unit and could not be changed by the installer.
+    // This check is active only when the strict graphics queue mode is set.
+    const char* graphics_required =
+        std::getenv("EXECUTORCH_VGF_FUSED_REQUIRE_GRAPHICS_QUEUE");
+    if (graphics_required != nullptr && graphics_required[0] == '1' &&
+        graphics_required[1] == '\0') {
+      uint32_t family_count = 0;
+      vkGetPhysicalDeviceQueueFamilyProperties(
+          vk_physical, &family_count, nullptr);
+      if (vk_queue_family_index >= family_count) {
+        ET_LOG(Error, "Invalid VGF fused graphics queue family index");
+        return false;
+      }
+      std::vector<VkQueueFamilyProperties> families(family_count);
+      vkGetPhysicalDeviceQueueFamilyProperties(
+          vk_physical, &family_count, families.data());
+      constexpr VkQueueFlags required = VK_QUEUE_GRAPHICS_BIT |
+          VK_QUEUE_COMPUTE_BIT | VK_QUEUE_DATA_GRAPH_BIT_ARM;
+      if ((families[vk_queue_family_index].queueFlags & required) != required) {
+        ET_LOG(
+            Error,
+            "VGF fused stream needs graphics+compute+data graph queue; "
+            "selected family %u cannot run the requested commands",
+            vk_queue_family_index);
+        return false;
+      }
+    }
+    fused->attempted = true;
+    if (fused->prepare != nullptr) {
+      const VgfFusedDeviceContext context{
+          vk_physical, vk_device, vk_queue_family_index};
+      if (!fused->prepare(
+              fused->user_data, context, &fused->producer, &fused->consumer)) {
+        ET_LOG(Error, "VGF fused command recording callback failed");
+        return false;
+      }
+    }
+    if (fused->producer == VK_NULL_HANDLE ||
+        fused->consumer == VK_NULL_HANDLE ||
+        fused->producer == fused->consumer ||
+        fused->producer == vk_execute_cmd ||
+        fused->consumer == vk_execute_cmd) {
+      ET_LOG(Error, "VGF fused stream requires two distinct primary commands");
+      return false;
+    }
+    // The caller guarantees both commands were recorded on vk_device for
+    // vk_queue_family_index, and supplies Vulkan memory/layout barriers.
+    fused_commands = {fused->producer, vk_execute_cmd, fused->consumer};
+  }
+
   VkSubmitInfo submit{
       .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
       .pNext = nullptr,
       .waitSemaphoreCount = 0,
       .pWaitSemaphores = nullptr,
       .pWaitDstStageMask = nullptr,
-      .commandBufferCount = 1,
-      .pCommandBuffers = &vk_execute_cmd,
+      .commandBufferCount = fused != nullptr ? 3u : 1u,
+      .pCommandBuffers =
+          fused != nullptr ? fused_commands.data() : &vk_execute_cmd,
       .signalSemaphoreCount = 0,
       .pSignalSemaphores = nullptr,
   };
@@ -5286,7 +5383,11 @@ bool VgfRepr::execute_vgf(executorch::runtime::EventTracer* event_tracer) {
 
     // Submit + fence wait only; reset is above.
     VGF_STATS_TIME(submit_wait_ns);
-    result = vkQueueSubmit(vk_queue, 1, &submit, vk_execute_fence);
+    result = submit_to_queue(&submit, vk_execute_fence);
+    if (fused != nullptr) {
+      fused->submit_result = result;
+      fused->submitted = result == VK_SUCCESS;
+    }
     if (result != VK_SUCCESS) {
       ET_LOG(Error, "VGF/VkFence wait failed, error %d", result);
       return false;
@@ -5299,6 +5400,10 @@ bool VgfRepr::execute_vgf(executorch::runtime::EventTracer* event_tracer) {
         &vk_execute_fence,
         VK_TRUE,
         std::numeric_limits<uint64_t>::max());
+    if (fused != nullptr) {
+      fused->wait_result = result;
+      fused->completed = result == VK_SUCCESS;
+    }
     if (result == VK_SUCCESS) {
       execute_submission_pending_ = false;
     }
@@ -5375,6 +5480,16 @@ void VgfRepr::invalidate_execution_state() {
   // execute is allowed to observe or reuse this torn-down representation.
   execution_valid_ = false;
   free_vgf();
+}
+
+VgfRepr::~VgfRepr() {
+  wait_for_device_idle_locked();
+  free_vgf();
+  if (vk_pipeline_cache != VK_NULL_HANDLE) {
+    // This cache is private to the representation.
+    vkDestroyPipelineCache(vk_device, vk_pipeline_cache, nullptr);
+    vk_pipeline_cache = VK_NULL_HANDLE;
+  }
 }
 
 void VgfRepr::free_vgf() {

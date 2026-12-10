@@ -103,33 +103,35 @@ def quantize_per_tensor_cmsis(
 
 def requantize_cmsis(
     tensor: torch.Tensor,
-    multiplier: int,
-    shift: int,
+    multiplier: int | torch.Tensor,
+    shift: int | torch.Tensor,
 ) -> torch.Tensor:
-    """Simulate CMSIS-NN's arm_nn_requantize helper."""
+    """Simulate CMSIS-NN's arm_nn_requantize helper.
+
+    Tensor `multiplier` and `shift` broadcast against `tensor`, e.g. one per
+    channel of its last dimension.
+    """
 
     tensor_64 = tensor.to(torch.int64)
-    left_shift = max(shift, 0)
-    right_shift = max(-shift, 0)
+    multiplier_64 = torch.as_tensor(multiplier, dtype=torch.int64)
+    shift_64 = torch.as_tensor(shift, dtype=torch.int64)
+    left_shift = shift_64.clamp(min=0)
+    right_shift = (-shift_64).clamp(min=0)
 
     # Equivalent to val * (1 << LEFT_SHIFT(shift))
     value = tensor_64 << left_shift
 
     # arm_nn_doubling_high_mult_no_sat(value, multiplier)
-    product = value * int(multiplier)
+    product = value * multiplier_64
     product = product + (1 << 30)
     result = product >> 31
 
-    if right_shift:
-        remainder_mask = (1 << right_shift) - 1
-        remainder = torch.bitwise_and(result, remainder_mask)
-        result = result >> right_shift
-        threshold = remainder_mask >> 1
-        threshold_tensor = torch.full_like(result, threshold, dtype=torch.int64)
-        threshold_tensor = torch.where(
-            result < 0, threshold_tensor + 1, threshold_tensor
-        )
-        result = result + torch.where(remainder > threshold_tensor, 1, 0)
+    # Rounding right shift; a no-op where right_shift is 0.
+    remainder_mask = (torch.ones_like(right_shift) << right_shift) - 1
+    remainder = torch.bitwise_and(result, remainder_mask)
+    result = result >> right_shift
+    threshold = (remainder_mask >> 1) + (result < 0)
+    result = result + (remainder > threshold)
 
     return result.to(torch.int32)
 
@@ -384,6 +386,55 @@ def cleanup_nodes(nodes_to_erase, graph):
         print(f"Warning: {len(failed_nodes)} nodes could not be erased")
 
     return failed_nodes
+
+
+def minimum_maximum_meta_kernel(
+    lhs: torch.Tensor, rhs: torch.Tensor
+) -> torch.Tensor | None:
+    """Match the output shape and layout of the Cortex-M min/max kernel.
+
+    Args:
+        lhs (torch.Tensor): Left broadcast operand.
+        rhs (torch.Tensor): Right broadcast operand.
+
+    Returns:
+        torch.Tensor | None: Output metadata if one CMSIS-NN call can
+            broadcast the inputs, or None for unsupported ranks or layouts.
+    """
+    # Cortex_M kernels support rank <= 4.
+    if max(lhs.ndim, rhs.ndim) > 4:
+        return None
+
+    shape = torch.broadcast_shapes(lhs.shape, rhs.shape)
+    layout_tensor = rhs if lhs.numel() == 1 else lhs
+    out = torch.empty_like(layout_tensor.expand(shape))
+    if out.numel() == 0:
+        return out
+
+    out_order = out.dim_order()
+
+    # Check that the kernel can handle the layout combination of (lhs, rhs, out).
+    for operand in (lhs, rhs):
+        num_implicit_singleton_dims = out.ndim - operand.ndim
+        # Calculate operand dim_order as if it matches output dim_order but skip implicit singleton dims.
+        # This is what the kernel needs. Let's call it physical dim_order.
+        # Operand shape (2, 3, 1) with output order (0, 3, 1, 2) maps to
+        # physical dim_order (2, 0, 1), giving physical shape (1, 2, 3).
+        physical_dim_order = [
+            axis - num_implicit_singleton_dims
+            for axis in out_order
+            if axis >= num_implicit_singleton_dims
+        ]
+        expected_stride = 1
+
+        # Verify operand is packed in physical_dim_order. Size-one axes can can have any stride, since
+        # their index is always zero.
+        for axis in reversed(physical_dim_order):
+            size = operand.size(axis)
+            if size > 1 and operand.stride(axis) != expected_stride:
+                return None
+            expected_stride *= size
+    return out
 
 
 def is_channels_last(tensor: torch.Tensor) -> bool:

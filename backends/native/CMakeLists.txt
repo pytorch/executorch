@@ -35,6 +35,11 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
   add_subdirectory(runtime/engine/ggml)
 endif()
 
+# The batching executor implements extension/llm/batching's executor seam.
+if(EXECUTORCH_BUILD_NATIVE AND TARGET extension_llm_batching_util)
+  add_subdirectory(llm/batching)
+endif()
+
 install(
   DIRECTORY runtime/
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/executorch/backends/native/runtime
@@ -46,7 +51,10 @@ install(
   PATTERN "ggml" EXCLUDE
 )
 
-if(EXECUTORCH_BUILD_NATIVE_VISION_RUNNER OR EXECUTORCH_BUILD_NATIVE_LLM_RUNNER)
+if(EXECUTORCH_BUILD_NATIVE_VISION_RUNNER
+   OR EXECUTORCH_BUILD_NATIVE_AUDIO_RUNNER
+   OR EXECUTORCH_BUILD_NATIVE_LLM_RUNNER
+)
   add_subdirectory(examples)
 endif()
 

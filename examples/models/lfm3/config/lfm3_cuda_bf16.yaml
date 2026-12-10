@@ -1,0 +1,20 @@
+# Generic LFM3 CUDA export. Override base.checkpoint with converted weights.
+base:
+  model_class: lfm3_1_7b
+  params: examples/models/lfm3/config/1_7b_config.json
+  metadata: '{"get_bos_id":124894,"get_eos_ids":[124900]}'
+model:
+  dtype_override: bf16
+  use_kv_cache: true
+  enable_dynamic_shape: true
+  use_sdpa_with_kv_cache: false
+export:
+  max_seq_length: 256
+  max_context_length: 768
+  output_name: lfm3_cuda_bf16
+backend:
+  cuda:
+    enabled: true
+    max_autotune: true
+    autotune_at_compile_time: false
+    cuda_graph_autotune_timing: false
