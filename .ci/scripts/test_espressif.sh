@@ -51,6 +51,7 @@ collect_artifacts() {
             artifact_dir="${RUNNER_ARTIFACT_DIR}/${target}/${operator_dir##*/}"
             mkdir -p "${artifact_dir}"
             for file in "${operator_dir}"/*.log "${operator_dir}"/*.bpte \
+                "${operator_dir}"/*.pte \
                 "${operator_dir}/sdkconfig" "${operator_dir}"/*.elf \
                 "${operator_dir}/merged-binary.bin"; do
                 if [[ -f "${file}" ]]; then
@@ -72,16 +73,12 @@ python examples/espressif/export_smoke_model.py \
 python examples/espressif/export_espnn_test_programs.py \
     --output-dir "${build_dir}/espnn-tests" 2>&1 | tee "${build_dir}/espnn-export.log"
 
-# One runtime serves the smoke test and the ESP-NN programs. quantized_ops_lib
-# registers kernels outside the selected list, so the registry is sized
+# One runtime serves the smoke, delegate and operator-library tests.
+# quantized_ops_lib registers kernels outside the selected list, so the registry is sized
 # explicitly instead of from the list. The quantized kernels' parallel_for
 # runs inline without pthreadpool, which needs POSIX calls ESP-IDF lacks.
 espnn_ops=$(tr -d '\n' < "${build_dir}/espnn-tests/operators.txt" \
     | tr ',' '\n' | grep -v '^quantized_decomposed::' | paste -sd, -)
-if [[ "${espnn_kernels}" == optimized ]]; then
-    espnn_ops="${espnn_ops},aten::sin.out,aten::relu.out,aten::max_pool2d_with_indices.out,aten::avg_pool2d.out,aten::permute_copy.out,aten::convolution.out,aten::addmm.out,aten::mm.out,aten::mul.Scalar_out"
-    espnn_ops="${espnn_ops},aten::clone.out"
-fi
 
 toolchain_file="${IDF_PATH}/tools/cmake/toolchain-${target}.cmake"
 if [[ "${target}" != esp32s3 ]]; then
@@ -142,12 +139,14 @@ printf '%s=y\n' "${espnn_config}" > "${espnn_defaults}"
 # Runs a command with its output in a log, and shows the log's tail on failure.
 logged() {
     local log="${build_dir}/$1"
+    local start="${SECONDS}"
     shift
     if ! "$@" > "${log}" 2>&1; then
         tail -n 60 "${log}"
         echo "FAIL: see ${log}" >&2
         return 1
     fi
+    echo "${log##*/}: $((SECONDS - start))s"
 }
 while read -r -u 3 name atol rtol; do
     espnn_log_prefix="espnn-${espnn_kernels}-${name}"
@@ -182,6 +181,9 @@ for entry in json.load(open(sys.argv[1])):
 ' "${build_dir}/espnn-tests/manifest.json")
 
 if [[ "${espnn_kernels}" == optimized ]]; then
+    # Cap pytest-xdist's -n auto to the container's CPU quota below: xdist
+    # counts the whole node. Sourced once for every pytest call in this block.
+    source .ci/scripts/pytest-parallelism.sh
     esp_python_dir=$(python -c 'import executorch.backends.espressif as esp; print(next(iter(esp.__path__)))')
     logged "scratch-configure.log" cmake -S . \
         -B "${build_dir}/scratch-sizing" -DCMAKE_BUILD_TYPE=Release \
@@ -192,11 +194,23 @@ if [[ "${espnn_kernels}" == optimized ]]; then
         --target _esp_nn_scratch
     logged "scratch-tests.log" env EXECUTORCH_REQUIRE_ESP_NN_SCRATCH=1 \
         python -m pytest -q backends/espressif/test/test_scratch.py
-    logged "operator-library-host-tests.log" python -m pytest -q \
+    # Pure host exports with no firmware directory, emulator, or other
+    # shared writable state, so run them in parallel like the cases below.
+    logged "operator-library-host-tests.log" env OMP_NUM_THREADS=1 \
+        python -m pytest -n auto -q --durations=10 \
+        backends/espressif/test/test_pass_manager.py \
         backends/espressif/test/ops -k 'not implementation'
+    logged "model-coverage-tests.log" python -m pytest -q -s \
+        backends/espressif/test/models -k 'not implementation'
     # Stop on failure so later cases cannot overwrite its firmware and logs.
-    ESPRESSIF_BUILD_DIR="${build_dir}" python -m pytest \
-        -x -v --tb=short backends/espressif/test/ops -k implementation \
+    # Each case builds firmware and runs the emulator in its own per-worker
+    # directory (see EspTester.test_implementation), so run the cases in
+    # parallel. Workers are capped to the container's CPU quota above. One
+    # torch thread per worker: a thread per core in every worker
+    # oversubscribes the machine, as in test_backend.sh's Cadence suite.
+    ESPRESSIF_BUILD_DIR="${build_dir}" OMP_NUM_THREADS=1 python -m pytest \
+        -n auto -x -v --tb=short --durations=10 backends/espressif/test/ops \
+        backends/espressif/test/models -k implementation \
         2>&1 | tee "${build_dir}/operator-library-tests.log"
     for sdkconfig in "${build_dir}"/operator-library-*/sdkconfig; do
         expected_config=CONFIG_NN_OPTIMIZED

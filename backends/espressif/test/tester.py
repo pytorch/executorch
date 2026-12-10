@@ -4,10 +4,12 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import copy
 import math
 import os
 import subprocess
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -24,6 +26,7 @@ from executorch.backends.test.harness.stages import (
     StageType,
     ToEdge,
     ToEdgeTransformAndLower,
+    ToExecutorch,
 )
 from executorch.backends.transforms.fused_quant.graph_utils import (
     get_qparams_from_node,
@@ -37,6 +40,7 @@ from executorch.devtools.bundled_program.serialize import (
 from executorch.exir import (
     EdgeCompileConfig,
     EdgeProgramManager,
+    ExecutorchBackendConfig,
     to_edge_transform_and_lower,
 )
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
@@ -108,6 +112,7 @@ class EspTester(Tester):
         *,
         target: EspTarget | None = None,
         kernel_mode: EspKernelMode = EspKernelMode.OPTIMIZED,
+        executorch_backend_config: ExecutorchBackendConfig | None = None,
     ):
         target = EspTarget(
             target
@@ -121,6 +126,10 @@ class EspTester(Tester):
         stages[StageType.TO_EDGE_TRANSFORM_AND_LOWER] = partial(
             EspToEdgeTransformAndLower, target=target, kernel_mode=kernel_mode
         )
+        if executorch_backend_config is not None:
+            stages[StageType.TO_EXECUTORCH] = partial(
+                ToExecutorch, config=executorch_backend_config
+            )
         super().__init__(module, example_inputs, stages)
         self.calibration_samples = calibration_samples
         self.target = target
@@ -148,10 +157,10 @@ class EspTester(Tester):
         qtol=0,
         atol=1e-3,
         rtol=1e-3,
+        inputs: Sequence[tuple] | None = None,
     ):
         self.export_fused_quant().to_edge().check_node_count(ops_before_transforms)
-        reference = self.get_artifact().exported_program()
-        expected = reference.module()(*self.example_inputs)
+        reference = copy.deepcopy(self.get_artifact().exported_program())
         if qtol:
             scales = [
                 get_scale(reference, params)
@@ -162,48 +171,79 @@ class EspTester(Tester):
             ]
             atol += qtol * max(scales, default=0)
         self.run_passes().check_node_count(ops_after_transforms)
-        actual = self.get_artifact().exported_program().module()(*self.example_inputs)
-        torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
+        reference_module = reference.module()
+        lowered_module = copy.deepcopy(self.get_artifact().exported_program()).module()
+        inputs = [self.example_inputs] if inputs is None else inputs
+        assert inputs, "At least one inference input is required"
+        for sample in inputs:
+            expected = reference_module(*sample)
+            actual = lowered_module(*sample)
+            torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
         return self
 
-    def test_implementation(self, repo: Path, *, atol=0, rtol=0, num_inferences=1):
+    def test_implementation(
+        self,
+        repo: Path,
+        *,
+        atol=0,
+        rtol=0,
+        num_inferences: int | None = None,
+        select_ops=True,
+        partition_table: str | None = None,
+        inputs: Sequence[tuple] | None = None,
+    ):
+        """Run ordered inputs, or repeat the example inputs num_inferences times."""
+        if inputs is not None and num_inferences is not None:
+            raise ValueError("Specify either inputs or num_inferences, not both")
         build_path = os.environ.get("ESPRESSIF_BUILD_DIR")
         if not build_path:
             pytest.skip("Set ESPRESSIF_BUILD_DIR to the ESP32 build directory")
 
         build_dir = Path(build_path).resolve()
         worker = os.environ.get("PYTEST_XDIST_WORKER", "main")
+        partition_config = f"-{Path(partition_table).stem}" if partition_table else ""
         firmware_dir = (
             build_dir
-            / f"operator-library-{worker}-{self.target.value}-{self.kernel_mode.value}"
+            / f"operator-library-{worker}{partition_config}-{self.target.value}-{self.kernel_mode.value}"
         )
         (firmware_dir / "emulator.log").unlink(missing_ok=True)
 
         if self.cur is None:
             self.export_fused_quant().to_edge().run_passes()
         assert self.cur == StageType.RUN_PASSES
-        expected, _ = tree_flatten(
-            self.get_artifact().exported_program().module()(*self.example_inputs)
-        )
-        expected = [output.detach() for output in expected]
+        reference = copy.deepcopy(self.get_artifact().exported_program()).module()
+        sequence = inputs is not None
+        inputs = [self.example_inputs] if inputs is None else inputs
+        assert inputs, "At least one inference input is required"
+        if sequence:
+            num_inferences = len(inputs)
+        elif num_inferences is None:
+            num_inferences = 1
+        cases = []
+        for sample in inputs:
+            expected, _ = tree_flatten(reference(*sample))
+            cases.append(
+                MethodTestCase(sample, [output.detach().clone() for output in expected])
+            )
         self.to_executorch().serialize()
         bundle = BundledProgram(
             self.get_artifact(StageType.TO_EXECUTORCH),
-            [
-                MethodTestSuite(
-                    "forward", [MethodTestCase(self.example_inputs, expected)]
-                )
-            ],
+            [MethodTestSuite("forward", cases)],
         )
 
         firmware_dir.mkdir(parents=True, exist_ok=True)
         defaults = firmware_dir / "kernel.defaults"
-        defaults.write_text(
+        config = (
             f"CONFIG_NN_OPTIMIZED={'y' if self.kernel_mode == EspKernelMode.OPTIMIZED else 'n'}\n"
             f"CONFIG_NN_ANSI_C={'y' if self.kernel_mode == EspKernelMode.ANSI else 'n'}\n"
         )
+        if partition_table is not None:
+            config += f'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="{partition_table}"\n'
+        defaults.write_text(config)
         model_path = firmware_dir / "test.bpte"
         model_path.write_bytes(serialize_from_bundled_program_to_flatbuffer(bundle))
+        program_path = firmware_dir / "test.pte"
+        program_path.write_bytes(self.get_artifact(StageType.SERIALIZE))
         commands = [
             (
                 "build.log",
@@ -218,8 +258,10 @@ class EspTester(Tester):
                     "-DET_ESPRESSIF_OPS=ON",
                     "-DET_ESPNN_BACKEND=OFF",
                     f"-DET_BUILD_DIR_PATH={build_dir / 'runtime'}",
+                    f"-DEXECUTORCH_SELECT_OPS_MODEL={program_path if select_ops else ''}",
                     f"-DET_PTE_FILE_PATH={model_path}",
                     "-DET_BUNDLE_IO=ON",
+                    f"-DET_BUNDLE_SEQUENCE={'ON' if sequence else 'OFF'}",
                     f"-DET_NUM_INFERENCES={num_inferences}",
                     f"-DET_ATOL={atol}",
                     f"-DET_RTOL={rtol}",
@@ -248,6 +290,7 @@ class EspTester(Tester):
                     sys.executable,
                     str(repo / "examples/espressif/test_emulator.py"),
                     str(firmware_dir / "emulator.log"),
+                    f"--num-test-cases={len(cases)}",
                 ],
             ),
         ]

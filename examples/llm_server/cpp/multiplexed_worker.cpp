@@ -8,6 +8,7 @@
 
 #include <executorch/examples/llm_server/cpp/multiplexed_worker.h>
 #include <executorch/examples/llm_server/cpp/multiplexed_worker_test.h>
+#include <executorch/runtime/platform/log.h>
 
 #include <fcntl.h>
 #include <poll.h>
@@ -279,10 +280,20 @@ class Worker {
 
   int run() {
     const auto deadline = Clock::now() + config_.startup_timeout;
-    while (!runtime_.info().ready && Clock::now() < deadline) {
+    serving::ServingInfo startup = runtime_.info();
+    while (!startup.ready && !startup.failed && Clock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      startup = runtime_.info();
     }
-    if (!runtime_.info().ready) {
+    if (!startup.ready) {
+      if (startup.failed) {
+        ET_LOG(Error, "multiplexed worker: the runtime failed to initialize");
+      } else {
+        ET_LOG(
+            Error,
+            "multiplexed worker: the runtime was not ready within %lld ms",
+            static_cast<long long>(config_.startup_timeout.count()));
+      }
       runtime_.shutdown();
       return 1;
     }

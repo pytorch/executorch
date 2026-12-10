@@ -23,13 +23,16 @@ DEFINE_int32(
 DEFINE_bool(
     print_graph_ops,
     false,
-    "Print each built graph's node count per ggml op to stderr.");
+    "Print each built graph's node count per ggml op, each expert matmul's "
+    "experts and tokens, its key extents, its widest input-dependent dim and "
+    "its matmuls of quantized weights to stderr.");
 DEFINE_bool(
     exact_topk_for_testing,
     false,
     "Testing only. Default: topk is one argsort, as in llama.cpp, which leaves "
     "a row holding NaN unordered. Set: NaN ranks above every value as eager "
-    "does, at a NaN key map and a second argsort. Ops: topk.");
+    "does, at a NaN key map and a second argsort. Ops: topk, including the "
+    "softmax router pattern.");
 DEFINE_bool(
     exact_gelu_for_testing,
     false,
@@ -37,6 +40,15 @@ DEFINE_bool(
     "ggml-cpu reads from an F16 table. Set: the CPU builds it from exact ops "
     "as eager does, at five more kernels. Ops: gelu with approximate=tanh; "
     "CPU only.");
+DEFINE_bool(
+    f32_attention_kv_for_testing,
+    false,
+    "Testing only. Default: F32 keys and values are cast to F16 right before "
+    "flash attention, as the reference GGUF runtime does, a few 1e-4 RMS from "
+    "eager; CUDA and HIP flash attention reads F16 keys and values either "
+    "way. Set: the CPU's flash attention reads F32 keys and values as they "
+    "are. Ops: scaled_dot_product_attention, the custom SDPA, "
+    "update_and_attend; all backends.");
 DEFINE_bool(
     cuda_f32_accumulation_for_testing,
     false,
@@ -50,6 +62,14 @@ DEFINE_bool(
     "Default: nodes that read only unquantized constants are computed once, "
     "at compile, and every call reads their results. False (testing only): "
     "they are computed on every call.");
+DEFINE_string(
+    flash_attention,
+    "auto",
+    "Attention lowering, as the reference GGUF runtime's -fa: on, or off for "
+    "its attention without flash attention (mul_mat, soft_max_ext, mul_mat). "
+    "auto is on: one device runs the context. Ops: "
+    "scaled_dot_product_attention, the custom SDPA and "
+    "kvcache.update_and_attend.");
 DEFINE_bool(
     print_memory,
     false,
@@ -76,10 +96,20 @@ GgmlEngineOptions ggml_engine_options_from_flags() {
   options.print_graph_ops = FLAGS_print_graph_ops;
   options.exact_topk_for_testing = FLAGS_exact_topk_for_testing;
   options.exact_gelu_for_testing = FLAGS_exact_gelu_for_testing;
+  options.f32_attention_kv_for_testing = FLAGS_f32_attention_kv_for_testing;
   options.cuda_f32_accumulation_for_testing =
       FLAGS_cuda_f32_accumulation_for_testing;
   options.fold_constants = FLAGS_fold_constants;
   options.print_memory = FLAGS_print_memory;
+  if (FLAGS_flash_attention == "auto") {
+    options.flash_attention = GgmlFlashAttention::Auto;
+  } else if (FLAGS_flash_attention == "on") {
+    options.flash_attention = GgmlFlashAttention::On;
+  } else if (FLAGS_flash_attention == "off") {
+    options.flash_attention = GgmlFlashAttention::Off;
+  } else {
+    throw std::invalid_argument("--flash_attention must be auto, on or off");
+  }
   return options;
 }
 

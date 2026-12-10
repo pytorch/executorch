@@ -22,7 +22,7 @@ from executorch.backends.transforms.fused_quant.test.helpers import (
 )
 from executorch.backends.transforms.permute_pass_utils import get_arg
 from executorch.exir.dialects._ops import ops as exir_ops
-from executorch.frontends.fused_quant.colorer import CLAIM_KEY
+from executorch.frontends.fused_quant.colorer import claim
 from parameterized import parameterized
 from torch.export import ExportedProgram
 
@@ -677,7 +677,7 @@ class ToChannelsLastTest(unittest.TestCase):
         claimed, _ = program.graph.find_nodes(
             op="call_function", target=exir_ops.edge.fused_quant.avg_pool2d.default
         )
-        claimed.meta[CLAIM_KEY] = "test_backend"
+        claim(claimed, "test_backend")
         before = program.module()(inp)
 
         result = ToChannelsLast().call(program.graph_module)
