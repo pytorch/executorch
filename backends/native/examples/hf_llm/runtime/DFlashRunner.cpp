@@ -22,8 +22,8 @@
 #include <utility>
 #include <vector>
 
-#include <executorch/backends/native/examples/hf_llm/runtime/DFlashDraft.h>
 #include <executorch/backends/native/examples/hf_llm/runtime/LlmRunnerUtils.h>
+#include <executorch/backends/native/llm/dflash/DFlashDraft.h>
 #include <executorch/backends/native/runtime/Annotations.h>
 #include <executorch/backends/native/runtime/OffGraphCache.h>
 #include <executorch/backends/native/runtime/Program.h>
