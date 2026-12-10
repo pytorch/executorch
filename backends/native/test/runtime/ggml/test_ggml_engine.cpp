@@ -4539,6 +4539,64 @@ TEST(GgmlEngineTest, SharedConstantsServeAliasedKeys) {
   EXPECT_EQ(sharing.deduped_constant_bytes(), kQ4KBlockBytes);
 }
 
+// A context sharing constants runs on the CPU threads its policy names, F32
+// attention inputs change its attention as they do a context's without
+// sharing, and that policy is refused over an F16 cache or none (the engine
+// contract checks that it still shares and computes alike).
+TEST(GgmlEngineTest, SharingContextsRunUnderAnExecutionPolicy) {
+  auto host = GgmlEngineHost::create(kAllowActivationQuant);
+  const std::vector<uint8_t> linear_program = make_linear_program();
+  auto source = make_context(*host, linear_program);
+  auto source_linear = source->compile("forward");
+  std::unique_ptr<EngineContext> context =
+      host->create_context_sharing_constants_with_policy(
+          load_program(linear_program),
+          make_package(linear_program),
+          {},
+          share_weight(
+              source->export_constants({"weight"}), SharePolicy::kRequired),
+          {.cpu_threads = 2});
+  auto& sharing = dynamic_cast<GgmlEngineContext&>(*context);
+  auto linear = sharing.compile("forward");
+  EXPECT_EQ(sharing.materialized_constant_bytes(), 0);
+  EXPECT_EQ(sharing.cpu_threads(), 2);
+  EXPECT_EQ(source->cpu_threads(), 0);
+
+  const auto bytes = make_update_and_attend_program(3);
+  auto program = std::make_shared<const Program>(
+      Program::load(bytes.data(), bytes.size()));
+  auto package = std::make_shared<const Package>(Package::load(
+      OwnedBytes::from_vector(testing::make_zip({{kProgramEntry, bytes}}))));
+  const EngineExecutionPolicy f32{.f32_attention_kv_for_testing = true};
+  auto f32_cache = install_cache(64, 4);
+  auto inherited_cache = install_cache(64, 4);
+  auto f32_context = host->create_context_sharing_constants_with_policy(
+      program, package, f32_cache.options, {}, f32);
+  auto inherited = host->create_context_sharing_constants(
+      program, package, inherited_cache.options, {});
+  auto f32_forward = f32_context->compile("forward");
+  auto inherited_forward = inherited->compile("forward");
+  EXPECT_LT(OffGraphReference().step(*f32_forward, 0, 3), 1e-4f);
+  EXPECT_GT(OffGraphReference().step(*inherited_forward, 0, 3), 1e-4f);
+
+  auto half_cache = install_cache(64, 4, ScalarType::Half);
+  for (const EngineContextOptions& options :
+       {half_cache.options, EngineContextOptions{}}) {
+    try {
+      host->create_context_sharing_constants_with_policy(
+          program, package, options, {}, f32);
+      ADD_FAILURE() << "F32 attention inputs ran without an FP32 cache";
+    } catch (const std::runtime_error& error) {
+      EXPECT_NE(
+          std::string(error.what())
+              .find("F32 attention inputs require CPU and an off-graph "
+                    "FP32 KV cache"),
+          std::string::npos)
+          << error.what();
+    }
+  }
+}
+
 // A weight of another checkpoint, with the same metadata and other bytes,
 // loads its own storage (the engine contract checks what it computes and
 // that required sharing refuses it).

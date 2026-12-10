@@ -363,6 +363,20 @@ class EngineHost {
   virtual std::shared_ptr<RowsBuffer>
   create_rows_buffer(ScalarType dtype, int64_t rows, int64_t row_elements);
 
+  // Copy `rows` of `from` into `to` from row `first_row`, in the memory that
+  // holds them, and return once it is done. Both come from this host's
+  // create_rows_buffer, with one dtype and row width; rows of one buffer must
+  // not overlap. The caller serializes it with the executables bound to
+  // either buffer. Throws std::invalid_argument for overlapping rows of one
+  // buffer, buffers of another width or host, and std::out_of_range for rows
+  // past either buffer's end. The default throws std::runtime_error, for
+  // engines without rows buffers.
+  virtual void copy_rows(
+      const RowsBuffer& from,
+      RowRange rows,
+      RowsBuffer& to,
+      int64_t first_row);
+
   // create_context_with_options whose executables use the source's storage
   // for each candidate the engine proves identical to what loading it would
   // give, before loading anything, and load the rest; never copies. Under
@@ -374,6 +388,18 @@ class EngineHost {
       std::shared_ptr<const Package> package,
       const EngineContextOptions& options,
       SharedConstantCandidates candidates);
+
+  // create_context_sharing_constants under `policy`, which the engine
+  // validates against the resources `options` bind, as
+  // create_context_with_policy does. The default only accepts the inherited
+  // policy.
+  virtual std::unique_ptr<EngineContext>
+  create_context_sharing_constants_with_policy(
+      std::shared_ptr<const Program> program,
+      std::shared_ptr<const Package> package,
+      const EngineContextOptions& options,
+      SharedConstantCandidates candidates,
+      const EngineExecutionPolicy& policy);
 };
 
 } // namespace ptn
