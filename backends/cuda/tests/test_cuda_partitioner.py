@@ -17,6 +17,7 @@ import torch
 from executorch.backends.cuda.cuda_backend import (
     _aoti_device_type_for_weight,
     _moved_program_tensors,
+    _SetOffGraphKVFakeStorageSize,
     CudaBackend,
 )
 from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
@@ -31,6 +32,7 @@ from executorch.backends.cuda.cuda_weight_collector import (
 )
 from executorch.backends.cuda.passes.lower_offgraph_kv import (
     LowerOffGraphKVPass,
+    OFFGRAPH_KV_FQN_PREFIX,
     parse_offgraph_kv_manifest,
     ring_physical_capacity,
 )
@@ -43,8 +45,10 @@ from executorch.exir.backend.partitioner import PartitionResult
 from executorch.exir.delegate import executorch_call_delegate
 from torch._export.utils import is_buffer, is_lifted_tensor_constant, is_param
 from torch._inductor.compile_fx import clone_preserve_strides
+from torch._inductor.fx_passes.reinplace import reinplace_inplaceable_ops_core
 from torch.export import export
 from torch.export.pt2_archive._package_weights import TensorProperties, Weights
+from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.passes.utils.fuser_utils import validate_partition
 
 
@@ -222,6 +226,66 @@ class TestCudaLowMemoryExport(unittest.TestCase):
 
         self.assertEqual(storage.numel(), 1024)
         self.assertEqual(storage.untyped_storage().nbytes(), 0)
+
+    def test_offgraph_kv_write_reuses_partially_backed_storage(self) -> None:
+        aten = torch.ops.aten
+
+        def step(kv, slot, update):
+            updated = aten.index_put.default(kv, [None, slot], update)
+            out = updated.select(1, 1).transpose(1, 2).clone()
+            kv.copy_(updated)
+            return out
+
+        shape = (1, 64, 2, 4)
+        empty = LowerOffGraphKVPass._compile_storage(
+            shape, torch.bfloat16, torch.device("cpu")
+        )
+        slot = torch.tensor([1])
+        update = torch.arange(8, dtype=empty.dtype).view(1, 1, 2, 4)
+        gm = make_fx(step, tracing_mode="fake")(empty, slot, update)
+        graph = gm.graph
+        kv = graph.find_nodes(op="placeholder")[0]
+        fqn = OFFGRAPH_KV_FQN_PREFIX + "layer_0_k"
+        gm.register_buffer(fqn, empty, persistent=False)
+        with graph.inserting_before(kv):
+            storage = graph.get_attr(fqn)
+        storage.meta = kv.meta.copy()
+        kv.replace_all_uses_with(storage)
+        graph.erase_node(kv)
+
+        target = storage.meta["val"]
+        fake_storage = target.untyped_storage()
+        self.assertEqual(fake_storage.nbytes(), 0)
+        other = LowerOffGraphKVPass._compile_storage(shape, empty.dtype, empty.device)
+        gm.register_buffer("unrelated", other, persistent=False)
+        with graph.inserting_before(storage):
+            unrelated = graph.get_attr("unrelated")
+        unrelated.meta["val"] = target.fake_mode.from_tensor(other)
+
+        _SetOffGraphKVFakeStorageSize()(graph)
+        self.assertIs(target.untyped_storage(), fake_storage)
+        self.assertEqual(fake_storage.nbytes(), empty.numel() * empty.element_size())
+        self.assertEqual(unrelated.meta["val"].untyped_storage().nbytes(), 0)
+        graph.erase_node(unrelated)
+        reinplace_inplaceable_ops_core(graph)
+        graph.lint()
+        gm.recompile()
+
+        writes = graph.find_nodes(op="call_function", target=aten.index_put_.default)
+        self.assertEqual(len(writes), 1)
+        self.assertIs(writes[0].args[0], storage)
+        self.assertFalse(
+            graph.find_nodes(op="call_function", target=aten.copy_.default)
+        )
+        self.assertEqual(empty.untyped_storage().nbytes(), 0)
+
+        eager_storage = torch.zeros(shape, dtype=empty.dtype)
+        expected = step(eager_storage, slot, update)
+        stripe = torch.zeros((1, 3, 2, 4), dtype=empty.dtype)
+        logical = aten._reshape_alias(stripe, shape, empty.stride()).detach()
+        setattr(gm, fqn, logical)
+        torch.testing.assert_close(gm(slot, update), expected)
+        torch.testing.assert_close(stripe, eager_storage[:, :3])
 
     @patch(
         "executorch.backends.cuda.cuda_backend._is_cpu_clone_active",
