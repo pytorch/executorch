@@ -10,10 +10,10 @@ from executorch.backends.nxp.backend.edge_helper import (
 from executorch.backends.nxp.backend.graph_utils import is_batch_norm
 from executorch.backends.nxp.backend.neutron_target_spec import NeutronTargetSpec
 from torch._subclasses import FakeTensor, FakeTensorMode
-from torch.ao.quantization.fx.utils import get_new_attr_name_with_prefix
 from torch.export.unflatten import _assign_attr, _AttrKind
 from torch.fx import GraphModule, Node
 from torch.fx.passes.infra.pass_base import PassBase, PassResult
+from torchao.quantization.pt2e.utils import get_new_attr_name_with_prefix
 
 # aten.conv1d args: (input_node, weight_node, bias_node, stride, padding, dilation, groups)
 Conv1dArgs = tuple[Node, Node, (Node | None), list[int], list[int], list[int], int]

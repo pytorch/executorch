@@ -331,6 +331,14 @@ fbcode_target(_kind = runtime.python_library,
 )
 
 fbcode_target(_kind = runtime.python_library,
+    name = "_quantized_decomposed",
+    srcs = ["_quantized_decomposed.py"],
+    deps = [
+        "//caffe2:torch",
+    ],
+)
+
+fbcode_target(_kind = runtime.python_library,
     name = "_warnings",
     srcs = ["_warnings.py"],
     deps = [

@@ -61,7 +61,7 @@ QAT quantization is NOT supported in the automated ExecuTorch export pipeline. A
 The standard ExecuTorch quantization flow uses PyTorch's PT2E quantization:
 
 ```python
-from torch.ao.quantization.quantize_pt2e import prepare_pt2e, convert_pt2e
+from torchao.quantization.pt2e.quantize_pt2e import prepare_pt2e, convert_pt2e
 
 # 1. Export the model
 exported_program = torch.export.export(model, example_inputs)

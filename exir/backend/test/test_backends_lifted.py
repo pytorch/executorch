@@ -10,6 +10,10 @@ from typing import Dict, List
 
 import executorch.exir as exir
 import torch
+from executorch.backends.xnnpack.quantizer.xnnpack_quantizer import (
+    get_symmetric_quantization_config,
+    XNNPACKQuantizer,
+)
 from executorch.exir import to_edge
 from executorch.exir.backend.backend_api import LoweredBackendModule, to_backend
 from executorch.exir.backend.backend_details import BackendDetails, PreprocessResult
@@ -59,16 +63,9 @@ from executorch.extension.pybindings.portable_lib import (  # @manual
 from executorch.extension.pytree import tree_flatten
 
 from functorch.experimental import control_flow
-from torch.ao.quantization import get_default_qconfig_mapping  # @manual
-from torch.ao.quantization.backend_config.executorch import (
-    get_executorch_backend_config,
-)
-from torch.ao.quantization.quantize_fx import (
-    _convert_to_reference_decomposed_fx,
-    prepare_fx,
-)
 from torch.export import export, ExportedProgram
 from torch.testing import FileCheck
+from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e
 
 
 def vary_segments(test_method):
@@ -1016,21 +1013,19 @@ class TestBackends(unittest.TestCase):
         torch.ops.load_library(
             "//executorch/kernels/quantized:custom_ops_generated_lib"
         )
-        qconfig_mapping = get_default_qconfig_mapping("qnnpack")
+        quantizer = XNNPACKQuantizer().set_global(
+            get_symmetric_quantization_config(is_per_channel=False)
+        )
         in_size = 2
         input_size = 3
         output_size = 4
         linear = torch.nn.Linear(input_size, output_size).eval()
         example_inputs = (torch.ones(in_size, input_size),)
-        prepared_linear = prepare_fx(
-            linear,
-            qconfig_mapping,
-            example_inputs,
-            backend_config=get_executorch_backend_config(),
+        prepared_linear = prepare_pt2e(
+            export(linear, example_inputs, strict=True).module(), quantizer
         )
-        converted_linear: torch.nn.Module = _convert_to_reference_decomposed_fx(
-            prepared_linear,
-        )
+        prepared_linear(*example_inputs)
+        converted_linear = convert_pt2e(prepared_linear, fold_quantize=False)
 
         # fails to trace here
         converted_linear_gm = to_edge(

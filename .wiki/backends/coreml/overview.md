@@ -132,7 +132,7 @@ All kernel libraries (`kernels_optimized`, `kernels_quantized`, `kernels_custom`
 
 ## Multi-Entry Point Models
 
-Multi-entry point export with shared mutable state is not fully supported with delegates (including CoreML). Current workarounds involve overriding `forward()` which is fragile. A better approach uses `torch.ao.quantization.pt2e.export_utils` wrapper functions, but this is still not great. [Source: #11738]
+Multi-entry point export with shared mutable state is not fully supported with delegates (including CoreML). Current workarounds involve overriding `forward()` which is fragile. A better approach uses `torchao.quantization.pt2e.export_utils` wrapper functions, but this is still not great. [Source: #11738]
 
 XNNPACK handles constant weight sharing across methods via a weight cache, but mutable state sharing across entry points is an active area of development. [Source: #11738]
 

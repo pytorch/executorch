@@ -204,6 +204,7 @@ def define_arm_tests():
                 "//executorch/backends/test:graph_builder",
                 "//executorch/backends/test:program_builder",
                 "//executorch/extension/export_util:export_util",
+                "//executorch/exir:_quantized_decomposed",
                 "//executorch/exir:lib",
                 "fbsource//third-party/pypi/pytest:pytest",
                 "fbsource//third-party/pypi/parameterized:parameterized",

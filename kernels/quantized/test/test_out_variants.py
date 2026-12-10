@@ -9,8 +9,6 @@ import unittest
 
 import executorch.kernels.quantized  # noqa[F401] 'executorch.kernels.quantized' imported but unused
 
-import torch
-import torch.ao.quantization.fx._decomposed  # noqa[F401] 'torch.ao.quantization.fx._decomposed' imported but unused
 from executorch.exir.dialects._ops import ops
 from executorch.exir.passes._quant_patterns_and_replacements import (  # noqa
     quantized_decomposed_lib,  # noqa

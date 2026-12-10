@@ -70,6 +70,7 @@ fbcode_target(
         "//caffe2:torch",
         "//executorch/exir:lib",
         "//executorch/runtime:runtime",
+        "//pytorch/ao:torchao",
         ":reducers",
         ":selectors",
         ":spec",

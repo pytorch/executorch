@@ -523,7 +523,7 @@ class CoreMLQuantizer(_TorchQuantizer):
     """
     Annotates all recognized patterns using ``config``.
 
-    Extends py:class:`torch.ao.quantization.quantizer.quantizer.Quantizer` to
+    Extends py:class:`torchao.quantization.pt2e.quantizer.Quantizer` to
     add support for quantization patterns supported by Core ML.
 
     Use it in conjunction with PyTorch 2.0 ``prepare_pt2e`` and ``prepare_qat_pt2e`` APIs

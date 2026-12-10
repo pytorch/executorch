@@ -536,9 +536,7 @@ class QuantizeStage(Stage):
         if torch_ao_quantizers and torchao_pt2e_quantizers:
             raise ValueError("Mixed quantizer types are not supported")
         if len(torch_ao_quantizers) > 1:
-            raise ValueError(
-                "Multiple quantizers of torch.ao.quantization.quantizer not supported"
-            )
+            raise ValueError("Multiple torch.ao quantizers not supported")
 
         if torch_ao_quantizers:
             # prepare_pt2e has backward compat with torch.ao quantizer
