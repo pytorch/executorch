@@ -206,6 +206,14 @@ class ET_EXPERIMENTAL TextTokenGenerator {
   }
 
   /**
+   * Whether stop() was called since the stop was last cleared, by
+   * reset_stop() or by generate() with clear_pending_stop.
+   */
+  inline bool stop_requested() const {
+    return should_stop_.load(std::memory_order_relaxed);
+  }
+
+  /**
    * Load the necessary resources for TextTokenGenerator.
    * This method should be called before using the generate() method.
    */

@@ -79,7 +79,10 @@ def define_common_targets():
 
         runtime.cxx_library(
             name = "text_token_generator" + aten_suffix,
-            exported_headers = ["text_token_generator.h"],
+            exported_headers = [
+                "stop_control.h",
+                "text_token_generator.h",
+            ],
             visibility = ["PUBLIC"],
             exported_deps = [
                 ":text_decoder_runner" + aten_suffix,

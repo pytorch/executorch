@@ -17,13 +17,38 @@ def define_common_targets():
         ],
     )
 
+    runtime.cxx_library(
+        name = "runner_test_helpers",
+        exported_headers = ["runner_test_helpers.h"],
+        visibility = ["PUBLIC"],
+        exported_deps = [
+            "//executorch/extension/llm/runner:runner_lib",
+            "//executorch/runtime/core/exec_aten/testing_util:tensor_util",
+        ],
+        exported_external_deps = [
+            "gtest",
+            "gmock",
+        ],
+    )
+
     runtime.cxx_test(
         name = "test_text_llm_runner",
         srcs = ["test_text_llm_runner.cpp"],
         deps = [
+            ":runner_test_helpers",
             "//executorch/extension/llm/runner:irunner",
             "//executorch/extension/llm/runner:runner_lib",
             "//executorch/runtime/core/exec_aten/testing_util:tensor_util",
+        ],
+    )
+
+    runtime.cxx_test(
+        name = "test_multimodal_runner",
+        srcs = ["test_multimodal_runner.cpp"],
+        deps = [
+            ":runner_test_helpers",
+            "//executorch/extension/llm/runner:multimodal_runner_lib",
+            "//executorch/extension/llm/runner:runner_lib",
         ],
     )
 
