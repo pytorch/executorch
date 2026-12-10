@@ -280,7 +280,8 @@ def test_execution_slot_covers_cleanup_after_final_body_is_sent():
         cleanup = asyncio.Event()
 
         async def app(scope, receive, send):
-            await receive()
+            frame = await receive()
+            assert frame["more_body"] is False
             await send({"type": "http.response.start", "status": 200, "headers": []})
             await send({"type": "http.response.body", "body": b"done"})
             await cleanup.wait()
@@ -327,15 +328,22 @@ def test_session_control_shares_native_capacity_with_chat():
     ("field", "value"),
     [
         ("active", 0),
+        ("active", 1.5),
+        ("active", True),
         ("queued", -1),
+        ("queued", 0.5),
+        ("queued", False),
         ("max_bytes", 0),
+        ("max_bytes", 1.5),
+        ("max_bytes", True),
         ("upload_timeout", 0),
+        ("upload_timeout", True),
         ("upload_timeout", float("inf")),
         ("upload_timeout", float("nan")),
     ],
 )
 def test_invalid_admission_limits(field, value):
-    limits = dict(active=1, queued=0, max_bytes=1024, upload_timeout=1.0)
+    limits = {"active": 1, "queued": 0, "max_bytes": 1024, "upload_timeout": 1.0}
     limits[field] = value
     with pytest.raises(ValueError, match=field):
         ChatAdmission(FastAPI(), **limits)

@@ -55,7 +55,7 @@ async def _buffer_upload(
         nonlocal body
         if body is not None:
             chunk, body = body, None
-            return {"type": "http.request", "body": chunk}
+            return {"type": "http.request", "body": chunk, "more_body": False}
         return await receive()
 
     return replay
@@ -99,11 +99,17 @@ class ChatAdmission:
         max_bytes: int,
         upload_timeout: float,
     ):
-        if active < 1 or queued < 0 or max_bytes < 1:
-            raise ValueError(
-                "active and max_bytes must be positive and queued must be nonnegative"
-            )
-        if not math.isfinite(upload_timeout) or upload_timeout <= 0:
+        if type(active) is not int or active < 1:
+            raise ValueError("active must be a positive integer")
+        if type(queued) is not int or queued < 0:
+            raise ValueError("queued must be a nonnegative integer")
+        if type(max_bytes) is not int or max_bytes < 1:
+            raise ValueError("max_bytes must be a positive integer")
+        if (
+            isinstance(upload_timeout, bool)
+            or not math.isfinite(upload_timeout)
+            or upload_timeout <= 0
+        ):
             raise ValueError("upload_timeout must be finite and positive")
         self.app = app
         self.active = active

@@ -139,7 +139,8 @@ def _parse_args(argv=None):
         "--max-request-bytes",
         type=int,
         default=_MAX_REQUEST_BYTES,
-        help="Input JSONL frame limit, including base64 image data and newline.",
+        help="Maximum bytes per HTTP chat body (413 if exceeded) and per worker "
+        "input JSONL frame (including base64 image data and the trailing newline).",
     )
     parser.add_argument("--bos-id", type=int, default=200000)
     parser.add_argument("--eos-id", type=int, default=200001)
