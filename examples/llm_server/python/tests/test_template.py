@@ -169,6 +169,9 @@ def test_native_template_selection_and_profile_isolation(tokenizer_dir):
         {"unknown": "x"},
         {"model_identity": None},
         {"tool_use_instruction": " \t"},
+        {"tool_schema_role": "assistant"},
+        {"developer_identity": "Catalog assistant."},
+        {"tool_schema_role": "system", "developer_identity": "Catalog assistant."},
     ],
 )
 def test_constructor_validates_system_profile(profile):

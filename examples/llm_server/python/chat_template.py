@@ -58,10 +58,24 @@ def _validated_system_profile(profile: Any) -> dict[str, str]:
     if not isinstance(profile, dict):
         raise ValueError("system profile must be a JSON object")
     for key, value in profile.items():
-        if key not in ("model_identity", "tool_use_instruction"):
+        if key not in (
+            "model_identity",
+            "tool_use_instruction",
+            "tool_schema_role",
+            "developer_identity",
+        ):
             raise ValueError(f"unknown system profile field: {key!r}")
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"system profile field {key!r} must be a nonempty string")
+    role = profile.get("tool_schema_role", "system")
+    if role not in ("system", "developer"):
+        raise ValueError(
+            "system profile tool_schema_role must be 'system' or 'developer'"
+        )
+    if "developer_identity" in profile and role != "developer":
+        raise ValueError(
+            "system profile developer_identity requires tool_schema_role='developer'"
+        )
     return dict(profile)
 
 
@@ -94,7 +108,7 @@ def add_template_config_arguments(parser: argparse.ArgumentParser) -> None:
         "--system-profile",
         type=_read_system_profile,
         metavar="PATH",
-        help="UTF-8 JSON object with optional model_identity and tool_use_instruction strings.",
+        help="Trusted UTF-8 JSON system profile (identity, tool instructions, and schema placement).",
     )
 
 

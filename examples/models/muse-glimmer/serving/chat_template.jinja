@@ -94,8 +94,8 @@
     {%- set rs = reasoning_strength if reasoning_strength is defined and reasoning_strength else 'high' -%}
     {{- 'Reasoning strength: ' + rs + '.' -}}
 {%- endmacro -%}
-{%- macro render_system_meta(tools) -%}
-    {%- set rns = namespace(recipients=['"self"']) -%}
+{%- macro render_system_meta(tools, additional_only=false) -%}
+    {%- set rns = namespace(recipients=[] if additional_only else ['"self"']) -%}
     {%- if tools -%}
         {%- for tool in tools -%}
             {%- set fn = tool.function if tool.function is defined else tool -%}
@@ -106,12 +106,24 @@
             {%- endif -%}
         {%- endfor -%}
     {%- endif -%}
-    {%- set rns.recipients = rns.recipients + ['"user"'] -%}
-    {{- '# Valid recipients: ' + rns.recipients | join(', ') + '.' -}}
+    {%- if additional_only -%}
+        {{- '# Additional valid recipients: ' ~ rns.recipients | join(', ') ~ '.' -}}
+    {%- else -%}
+        {%- set rns.recipients = rns.recipients + ['"user"'] -%}
+        {{- '# Valid recipients: ' ~ rns.recipients | join(', ') ~ '.' -}}
+    {%- endif -%}
 {%- endmacro -%}
+{%- set developer_scope = profile.tool_schema_role | default('system') == 'developer' -%}
+{%- set system_tools = none if developer_scope else tools -%}
+{%- set developer_slot = 1 if messages and messages[0].role == 'system' else 0 -%}
+{#- Insert a render-only tool host when no leading developer is present. Never
+    move a later developer message ahead of earlier conversation history. -#}
+{%- if developer_scope and tools and (messages | length <= developer_slot or messages[developer_slot].role != 'developer') -%}
+    {%- set messages = messages[:developer_slot] + [{'role':'developer', 'content':''}] + messages[developer_slot:] -%}
+{%- endif -%}
 {{- bos_token -}}
 {%- set ns = namespace(has_system=false, metadata_rendered=false) -%}
-{%- if messages and messages[0]['role'] in ('system', 'developer') -%}
+{%- if messages and (messages[0].role == 'system' or (not developer_scope and messages[0].role == 'developer')) -%}
     {%- set ns.has_system = true -%}
 {%- endif -%}
 {%- if not ns.has_system -%}
@@ -125,21 +137,33 @@
     {%- endif -%}
     {{- '\n\n' -}}
     {{- render_reasoning() -}}
-    {%- if tools -%}
+    {%- if system_tools -%}
         {{- '\n\n' -}}
-        {{- render_tool_defs(tools) -}}
+        {{- render_tool_defs(system_tools) -}}
     {%- endif -%}
     {{- '\n\n' -}}
-    {{- render_system_meta(tools) -}}
+    {{- render_system_meta(system_tools) -}}
     {%- set ns.metadata_rendered = true -%}
     {{- '<|eot|>' -}}
 {%- endif -%}
 {%- for message in messages -%}
     {%- set role = message['role'] -%}
     {%- set end_token = '<|eom|>' if (not loop.last and messages[loop.index0 + 1]['role'] == role) else '<|eot|>' -%}
-    {%- if role == 'system' or role == 'developer' -%}
-        {#- ATEM uses system blocks for developer instructions. Preserve their
-            position and content; tool definitions belong in the first block. -#}
+    {%- if developer_scope and role == 'developer' -%}
+        {%- set sections = namespace(parts=[]) -%}
+        {%- if loop.index0 == developer_slot and profile.developer_identity is defined -%}
+            {%- set sections.parts = [profile.developer_identity] -%}
+        {%- endif -%}
+        {%- set body = render_content(message.content) -%}
+        {%- if body -%}
+            {%- set sections.parts = sections.parts + [body] -%}
+        {%- endif -%}
+        {%- if loop.index0 == developer_slot and tools -%}
+            {%- set sections.parts = sections.parts + [render_tool_defs(tools), render_system_meta(tools, additional_only=true)] -%}
+        {%- endif -%}
+        {{- '<|start|>developer<|message|>' ~ sections.parts | join('\n\n') ~ '<|eot|>' -}}
+    {%- elif role == 'system' or role == 'developer' -%}
+        {#- In the default layout, render developer instructions as system blocks. -#}
         {%- set sys_text = render_content(message['content']) -%}
         {%- set reasoning_meta = namespace(declared=false, changed=false, lines=[]) -%}
         {%- for line in sys_text.splitlines() -%}
@@ -165,12 +189,12 @@
                 {{- '\n\n' -}}
                 {{- render_reasoning() -}}
             {%- endif -%}
-            {%- if tools -%}
+            {%- if system_tools -%}
                 {{- '\n\n' -}}
-                {{- render_tool_defs(tools) -}}
+                {{- render_tool_defs(system_tools) -}}
             {%- endif -%}
             {{- '\n\n' -}}
-            {{- render_system_meta(tools) -}}
+            {{- render_system_meta(system_tools) -}}
             {%- set ns.metadata_rendered = true -%}
         {%- endif -%}
         {{- '<|eot|>' -}}
