@@ -31,6 +31,7 @@ from executorch.extension.llm.cache.hf_attention import register_offgraph_attent
 from executorch.extension.llm.cache.update_and_attend import update_and_attend
 from executorch.extension.llm.export.load import assign_one, iter_checkpoint
 from executorch.extension.llm.export.model_metadata import (
+    VOCAB_SIZE_METHOD,
     write_cache_geometry,
     write_logits_to_keep_mode,
     write_max_context_len,
@@ -298,7 +299,7 @@ def _attend_nothing(
     return y.sum() * 0.0
 
 
-class _CountingTarget(nn.Module):
+class CountingTarget(nn.Module):
     """Predicts token t + 1 after token t; a draft taps its token
     embeddings."""
 
@@ -321,7 +322,7 @@ class _CountingTarget(nn.Module):
         return logits[:, logits_to_keep] + zero
 
 
-class _SpareTableTarget(_CountingTarget):
+class _SpareTableTarget(CountingTarget):
     """The counting target with a second table of its embeddings' shape, in
     int4 with a scale per group, whose rows it gathers to no effect."""
 
@@ -344,7 +345,7 @@ class _SpareTableTarget(_CountingTarget):
         return logits + self.spare(input_ids).sum() * 0.0
 
 
-class _PooledTapTarget(_CountingTarget):
+class _PooledTapTarget(CountingTarget):
     """The counting target tapping, as blk.0.inp, the mean of its embeddings
     over the call's tokens: one row a call."""
 
@@ -427,7 +428,12 @@ class _CountingDraft(nn.Module):
         return candidates, scores + zero
 
 
-def _export_counting_draft(draft: nn.Module, path: str, imports: bool = True) -> None:
+def _export_counting_draft(
+    draft: nn.Module,
+    path: str,
+    imports: bool = True,
+    metadata: dict[str, object] | None = None,
+) -> None:
     draft_rows = 3 + 2 * _TOY_BLOCK
     with torch.no_grad():
         program = torch.export.export(
@@ -449,9 +455,9 @@ def _export_counting_draft(draft: nn.Module, path: str, imports: bool = True) ->
             strict=True,
         )
     names = {"token_embd.weight": "draft_forward/embed.weight"}
-    to_native(
-        {"draft_forward": program},
-        metadata=toy_geometry()
+    # `metadata` overrides these; a None value drops the key.
+    merged = (
+        toy_geometry()
         | write_vocab_size(_TOY_VOCAB)
         | {
             BLOCK_SIZE_KEY: _TOY_BLOCK,
@@ -459,7 +465,12 @@ def _export_counting_draft(draft: nn.Module, path: str, imports: bool = True) ->
             TARGET_TAPS_KEY: ["blk.0.inp"],
             SELECTOR_TOP_K_KEY: _TOY_TOP_K,
             MAX_CONTEXT_KEY: 32,
-        },
+        }
+        | (metadata or {})
+    )
+    to_native(
+        {"draft_forward": program},
+        metadata={name: value for name, value in merged.items() if value is not None},
     ).save(
         path,
         annotations=(
@@ -480,7 +491,7 @@ def export_counting_drafts(root: Path) -> None:
     embeddings, which the draft cannot import; and a draft that stores its
     own copy of the embeddings instead."""
     torch.manual_seed(5)
-    counting_target = _CountingTarget().eval()
+    counting_target = CountingTarget().eval()
     spare_target = _SpareTableTarget().eval()
     spare_target.load_state_dict(counting_target.state_dict(), strict=False)
     programs = {}
@@ -568,3 +579,17 @@ def export_counting_drafts(root: Path) -> None:
     draft.embed.weight = counting_target.embed.weight
     _export_counting_draft(draft, str(root / "counting_draft.ptn"))
     _export_counting_draft(draft, str(root / "counting_draft_plain.ptn"), False)
+
+
+def export_mispaired_counting_drafts(root: Path) -> None:
+    """Exports to `root` counting drafts whose metadata no counting target
+    pairs with: another vocabulary or none recorded, a mask token outside it,
+    and a block other than draft_forward's."""
+    draft = _CountingDraft().eval()
+    for name, metadata in (
+        ("counting_draft_vocab", write_vocab_size(2 * _TOY_VOCAB)),
+        ("counting_draft_novocab", {VOCAB_SIZE_METHOD: None}),
+        ("counting_draft_mask", {MASK_TOKEN_ID_KEY: _TOY_VOCAB + 88}),
+        ("counting_draft_block", {BLOCK_SIZE_KEY: _TOY_BLOCK // 2}),
+    ):
+        _export_counting_draft(draft, str(root / f"{name}.ptn"), metadata=metadata)

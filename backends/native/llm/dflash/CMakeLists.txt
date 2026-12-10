@@ -43,6 +43,38 @@ if(TARGET native_batching)
     PUBLIC native_dflash native_engine
     PRIVATE native_batching native_package
   )
+  # The speculative executor pairing a NativeExecutor with that drafter.
+  if(TARGET extension_llm_batching_speculative)
+    add_library(native_dflash_executor NativeDFlashExecutor.cpp)
+    target_include_directories(
+      native_dflash_executor
+      PUBLIC $<BUILD_INTERFACE:${EXECUTORCH_ROOT}/..>
+             $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    )
+    target_compile_options(
+      native_dflash_executor
+      PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
+              $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
+    )
+    target_link_libraries(
+      native_dflash_executor
+      PUBLIC native_dflash_drafter native_batching
+             extension_llm_batching_speculative
+      PRIVATE native_package native_runtime
+    )
+    install(
+      TARGETS native_dflash_executor
+      EXPORT ExecuTorchTargets
+      DESTINATION ${CMAKE_INSTALL_LIBDIR}
+      INCLUDES
+      DESTINATION ${_common_include_directories}
+    )
+    install(
+      FILES NativeDFlashExecutor.h
+      DESTINATION
+        ${CMAKE_INSTALL_INCLUDEDIR}/executorch/backends/native/llm/dflash
+    )
+  endif()
   install(
     TARGETS native_dflash_drafter
     EXPORT ExecuTorchTargets
