@@ -262,11 +262,17 @@ def test_device_code_covers_the_row() -> None:
     # Read compiled targets even on the ARM64 runner, which has no GPU.
     flags = torch._C._cuda_getArchFlags() or ""
     torch_architectures = set(re.findall(r"sm_\d+", flags))
-    assert set(expected) <= torch_architectures, (
-        f"the CUDA wheel claims {expected}, but PyTorch {torch.__version__} "
-        f"was built for {sorted(torch_architectures)}"
+    required = {arch for arch in torch_architectures if int(arch[3:]) >= 80}
+    assert (
+        required
+    ), f"PyTorch {torch.__version__} has no CUDA targets at or above sm_80"
+    # PyTorch can run on newer minor targets through an earlier target's cubin;
+    # ExecuTorch may also compile those newer targets explicitly.
+    assert required <= set(expected), (
+        f"the CUDA wheel claims {expected}, but omits targets required by "
+        f"PyTorch {torch.__version__}: {sorted(required - set(expected))}"
     )
-    print(f"✓ row architectures are covered by PyTorch: {flags}")
+    print(f"✓ row covers PyTorch's compiled CUDA architectures: {flags}")
 
     cuobjdump = test_shared_libraries._tool("cuobjdump")
     if cuobjdump is None:

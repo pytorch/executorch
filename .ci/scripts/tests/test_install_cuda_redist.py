@@ -20,11 +20,12 @@ SPEC = importlib.util.spec_from_file_location(
 )
 REDIST = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(REDIST)
+TEST_URL = "https://example.com/cuda.tar.xz"  # @lint-ignore: mocked download URL
 
 
 class TestCudaRedistributableDownloads(unittest.TestCase):
     def test_retries_transient_connection_and_http_failures(self):
-        url = "https://example.com/cuda.tar.xz"
+        url = TEST_URL
         for failure in (
             urllib.error.URLError(ConnectionResetError("reset")),
             ConnectionResetError("reset"),
@@ -54,7 +55,7 @@ class TestCudaRedistributableDownloads(unittest.TestCase):
                 sleep.assert_called_once_with(1)
 
     def test_does_not_retry_permanent_http_errors(self):
-        url = "https://example.com/missing"
+        url = TEST_URL
         for code in (403, 404):
             failure = urllib.error.HTTPError(url, code, "permanent", {}, None)
             with self.subTest(status=code), tempfile.TemporaryDirectory() as directory:
@@ -80,7 +81,7 @@ class TestCudaRedistributableDownloads(unittest.TestCase):
                 patch.object(REDIST.time, "sleep") as sleep,
                 self.assertRaises(urllib.error.URLError) as raised,
             ):
-                REDIST._fetch("https://example.com/cuda", Path(directory) / "archive")
+                REDIST._fetch(TEST_URL, Path(directory) / "archive")
             self.assertIs(raised.exception, failure)
             self.assertEqual(fetch.call_count, 4)
             self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2, 4])
