@@ -139,6 +139,7 @@ runtime.cxx_library(
     ],
     deps = [
         ":llm_runner_utils",
+        "//executorch/backends/native/runtime:annotations",
         "//executorch/backends/native/runtime:imports",
         "//executorch/backends/native/runtime:offgraph_cache",
         "//executorch/backends/native/runtime:runtime",
