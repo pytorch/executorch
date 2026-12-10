@@ -13,7 +13,7 @@ During lowering, the MLX partitioner prints a summary of supported and unsupport
 
 Eager PyTorch raises an error when an index op gets an index outside the tensor. The MLX backend does not, because a check would have to wait for the GPU in the middle of the graph. Instead, it clamps each index to `[-size, size - 1]` on the GPU, where `size` is the length of the indexed axis. This covers `gather`, `index_put`, `embedding`, `index_select`, `scatter_add`, and reading `x[idx]` or `x[i, j]` with index tensors:
 
-- A negative index counts from the end, so `-1` is the last position. Eager `index_put`, `x[idx]` and `x[i, j]` do the same, but many other eager index ops, such as `gather`, `index_add_`, `index_copy_`, `embedding`, `index_select` and `scatter_add`, raise an error on a negative index. On MLX, `-1` there reads or writes the last position, except for the `index_copy_` case below that raises.
+- A negative index counts from the end, so `-1` is the last position. Eager `index_put`, `x[idx]` and `x[i, j]` do the same, but many other eager index ops, such as `gather`, `index_add_`, `embedding`, `index_select` and `scatter_add`, raise an error on a negative index. On MLX, `-1` there reads or writes the last position.
 - An index past either end reads or writes the first or last position.
 
 For example:
@@ -25,13 +25,13 @@ torch.gather(x, 1, torch.tensor([[9, -1, -7]]))
 # MLX:   reads positions 3, 3 and 0, so returns [[3., 3., 0.]]
 ```
 
-So a bad index never reads or writes memory outside the tensor, but it is still a bug in the model:
+So for these ops a bad index never reads or writes memory outside the tensor. The exception is the fused Q5_K and Q6_K GGUF embedding kernels in a model exported with an older ExecuTorch, as described below. A bad index is still a bug in the model:
 
 - `gather` returns values from the wrong place.
 - `index_put` overwrites real data at the first or last position, or adds to it with `accumulate=True`. For example, if an 8-slot cache is written as `cache[:, pos] = v` with `pos = torch.tensor([8])`, the write goes to slot 7.
 - `index_add_` lowers to `index_put` with `accumulate=True`, so it treats a bad index the same way, but adds instead of overwriting.
-- `index_copy` and `index_copy_` also lower to `index_put` and overwrite the first or last position. The exception is a method where every `index_copy` or `index_copy_` is the last write to a mutable buffer or input. There they raise an error on an index outside `[0, size - 1]`, as in eager.
-- `embedding`, `index_select`, `x[idx]` and `x[i, j]` read the first or last position. For `embedding`, a bad token id returns a real row of the table, so the model keeps running on the wrong token. This includes GGUF-quantized embeddings on their fused Q4_K, Q5_K and Q6_K kernels.
+- `index_copy` and `index_copy_` raise an error on an index outside `[0, size - 1]`, as in eager. The exception is a method with an `index_copy` call that the MLX backend does not take, for example one with a 0-d source. Then every `index_copy` in that method lowers to `index_put` and overwrites the first or last position.
+- `embedding`, `index_select`, `x[idx]` and `x[i, j]` read the first or last position. For `embedding`, a bad token id returns a real row of the table, so the model keeps running on the wrong token. This includes GGUF-quantized embeddings on their fused Q4_K, Q5_K and Q6_K kernels. The code of these kernels is saved in the exported `.pte` file, so a model exported with an older ExecuTorch keeps the old kernels. Export it again to get the clamp.
 - `scatter_add` adds into the first or last position.
 
 Reading `x[i]` with a Python int behaves differently: it raises an error on an index outside `[-size, size - 1]`. The `gather_mm` and `gather_qmm` custom ops, used for mixture-of-experts layers, do not clamp their indices yet, so keep those in range.
@@ -40,4 +40,4 @@ When the tensor that `index_put` or `scatter_add` writes has an 8-byte dtype, su
 
 To find bad indices, run the model in eager PyTorch on the CPU first, where they raise. Keep run-time indices in range too, for example by stopping generation before a cache position reaches the cache size.
 
-On an empty axis there is nothing to clamp to: `gather`, `embedding`, `index_select`, `x[idx]` and `x[i, j]` with a non-empty index raise, and `index_put` and `scatter_add` return the input unchanged.
+On an empty axis there is nothing to clamp to. `gather`, `embedding`, `index_select`, `x[idx]` and `x[i, j]` raise when they would read something. An `x[i, j]` where one index is empty reads nothing, so it does not raise, as in eager. On MLX, `x[i, j]` also raises whenever a dimension that is not indexed has size 0, where eager returns an empty result. Export refuses a GGUF-quantized embedding whose table has no rows. On MLX, `index_put` and `scatter_add` return the input unchanged.
