@@ -313,11 +313,18 @@ def linear_q4gsw(
     out_channels = weights.shape[0]
     weight_scales = weight_scales.transpose(0, 1)[:out_channels]
     if bias is not None:
-        bias = bias[:out_channels]
+        bias = bias[:out_channels].to(x.dtype)
     weight_zeros = torch.zeros_like(weight_scales, dtype=torch.int32)
 
     weights = torch.ops.torchao.dequantize_affine(
-        weights, [1, group_size], weight_scales, weight_zeros, torch.int8, -8, 7
+        weights,
+        [1, group_size],
+        weight_scales,
+        weight_zeros,
+        torch.int8,
+        -8,
+        7,
+        output_dtype=x.dtype,
     )
 
     out = torch.nn.functional.linear(x, weights, bias)
@@ -452,12 +459,13 @@ def linear_q8ta_q8csw(
         -127,
         127,
         torch.int8,
+        out_dtype=x.dtype,
     )
 
     # Perform linear operation
     out = torch.nn.functional.linear(x, weights)
     if bias is not None:
-        out = out + bias
+        out = out + bias.to(x.dtype)
 
     return out
 
@@ -1187,7 +1195,9 @@ def embedding_q4gsw_impl(
 
     unpacked_groups = unpacked.reshape(weight.shape[0], num_groups, group_size)
     dequantized = unpacked_groups.float() * scales.float()
-    dequantized = dequantized.reshape(weight.shape[0], -1)
+    # Output in the scales' dtype; the fusion pattern casts to the model dtype
+    # when they differ.
+    dequantized = dequantized.reshape(weight.shape[0], -1).to(weight_scales.dtype)
     return torch.nn.functional.embedding(indices, dequantized)
 
 
