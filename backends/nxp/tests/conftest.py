@@ -10,6 +10,19 @@ import shutil
 
 from executorch.backends.nxp.tests.outputs_dir_importer import outputs_dir
 
+from executorch.backends.nxp.tests.target_selection import (  # noqa: F401
+    add_neutron_target_option,
+    configure_neutron_target,
+    select_tests_for_neutron_target,
+    target,
+)
+
+# Marker used in the `.outputs` directory.
+_MARKER_NAME = ".created-by-nxp-tests"
+
+# Files which appear alongside directories in the `.outputs` directory.
+_KNOWN_TOP_LEVEL_FILES = {"test_name_mapping.yaml", "test_name_mapping.yaml.lock"}
+
 
 def pytest_addoption(parser):
     parser.addoption(
@@ -18,6 +31,7 @@ def pytest_addoption(parser):
         default=None,
         help="Path to the nxp_executor_runner executable",
     )
+    add_neutron_target_option(parser)
 
 
 def pytest_configure(config):
@@ -26,6 +40,14 @@ def pytest_configure(config):
         os.environ["NXP_RUNNER_PATH"] = nxp_runner_path
 
     os.environ["PROJECT_DIR"] = str(pathlib.Path(__file__).parent.parent.parent.parent)
+
+    configure_neutron_target(config)
+
+
+def pytest_collection_modifyitems(config, items):
+    # Runs next to the `requires_tflite` hook in `generic_tests/conftest.py`. Both only deselect,
+    # so their order does not matter.
+    select_tests_for_neutron_target(config, items)
 
 
 # noinspection SpellCheckingInspection
@@ -59,9 +81,6 @@ def pytest_sessionstart(session):
     (outputs / _MARKER_NAME).touch(exist_ok=True)
 
 
-_MARKER_NAME = ".created-by-nxp-tests"
-
-
 def _is_created_by_these_tests(directory: pathlib.Path) -> bool:
     """Whether this directory is one these tests made, or does not exist yet.
 
@@ -69,13 +88,14 @@ def _is_created_by_these_tests(directory: pathlib.Path) -> bool:
 
     - the marker file, written by every run since this check was added
     - empty, which is what a run producing no artifacts leaves
-    - nothing in it but directories, which is the only shape these tests write: one
-      subdirectory per test name, and never a file at the top level
+    - nothing in it but directories and the known top-level files, which is the only shape
+      these tests write: one subdirectory per test name, plus the test name mapping file and
+      its lock
 
     The third case exists so that a directory left by a run from before the marker, or by a
     checkout that does not write one, is still recognised rather than stopping the session. A
-    directory holding a file at the top level is not something these tests produce, so it is
-    left alone.
+    directory holding any other file at the top level is not something these tests produce, so
+    it is left alone.
     """
     if not directory.is_dir():
         return True
@@ -84,4 +104,6 @@ def _is_created_by_these_tests(directory: pathlib.Path) -> bool:
     entries = list(directory.iterdir())
     if not entries:
         return True
-    return all(entry.is_dir() for entry in entries)
+    return all(
+        entry.is_dir() or entry.name in _KNOWN_TOP_LEVEL_FILES for entry in entries
+    )

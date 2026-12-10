@@ -8,7 +8,9 @@
 
 Requires an off-graph batching export: export_solo.py --use-offgraph-kv-cache
 for MLX; add --backend cuda for CUDA. Both serve text and images when exported
-with --mmproj. DFlash is opt-in and requires a matching export; the legacy
+with --mmproj. --backend native serves a .ptn from backends/native's
+export_hf_llm.py --offgraph_cache --logits_to_keep selected on the ggml engine
+(text only). DFlash is opt-in and requires a matching export; the legacy
 launcher and runners remain separate.
 """
 
@@ -54,7 +56,24 @@ def _parse_args(argv=None):
     parser.add_argument("--tokenizer-path", required=True)
     parser.add_argument("--hf-tokenizer", required=True)
     parser.add_argument("--pos-embed-path")
-    parser.add_argument("--backend", choices=("mlx", "cuda"), default="mlx")
+    parser.add_argument("--backend", choices=("mlx", "cuda", "native"), default="mlx")
+    parser.add_argument(
+        "--native-device",
+        choices=("cpu", "gpu"),
+        help="--backend native: the ggml device, cpu by default; gpu needs a "
+        "ggml GPU backend (Metal on Apple, or one enabled in the build).",
+    )
+    parser.add_argument(
+        "--native-kv-dtype",
+        choices=("auto", "fp32", "fp16"),
+        help="--backend native: the KV cache storage; auto, the default, is "
+        "fp16 on a GPU and fp32 on the CPU.",
+    )
+    parser.add_argument(
+        "--native-cpu-threads",
+        type=int,
+        help="--backend native: ggml CPU threads; 0 keeps ggml's default.",
+    )
     parser.add_argument("--dflash", action="store_true")
     parser.add_argument(
         "--dflash-n-draft",
@@ -157,6 +176,24 @@ def _parse_args(argv=None):
 
 
 def _validate_backend(parser, args):
+    native_options = (args.native_device, args.native_kv_dtype, args.native_cpu_threads)
+    if args.backend != "native" and any(o is not None for o in native_options):
+        parser.error(
+            "--native-device, --native-kv-dtype and --native-cpu-threads need "
+            "--backend native"
+        )
+    if args.backend == "native":
+        if args.native_cpu_threads is not None and args.native_cpu_threads < 0:
+            parser.error("--native-cpu-threads must be nonnegative")
+        if args.dflash:
+            parser.error("--backend native does not support --dflash")
+        if args.pos_embed_path is not None:
+            parser.error("--backend native serves text only; omit --pos-embed-path")
+        if args.data_path is not None:
+            parser.error(
+                "--backend native reads its weights from the .ptn; omit --data-path"
+            )
+        return
     if args.backend != "cuda":
         return
     if args.data_path is None:
@@ -217,6 +254,9 @@ def _worker_command(args):
         ("eos_id", args.eos_id),
         ("data_path", args.data_path),
         ("pos_embed_path", args.pos_embed_path),
+        ("native_device", args.native_device),
+        ("native_kv_dtype", args.native_kv_dtype),
+        ("native_cpu_threads", args.native_cpu_threads),
     ):
         if value is not None:
             # gflags requires '=' to pass false for boolean flags.
@@ -254,6 +294,7 @@ def build_app_from_args(args):
                     streaming_preflight_timeout=args.streaming_preflight_timeout,
                     api_dialect=args.api_dialect,
                     max_image_bytes=args.max_image_bytes,
+                    max_images=8,
                     tool_detector_cls=legacy._tool_detector(args.tool_parser),
                     prompt_token_offset=1,
                     content_filter_specials=legacy._MUSE_GLIMMER_HEADER_SPECIALS,

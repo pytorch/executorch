@@ -1,0 +1,107 @@
+# Copyright 2026 Arm Limited and/or its affiliates.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+source "Kconfig.zephyr"
+
+menu "Bundled program sample"
+choice
+	prompt "Bundle source"
+	default SAMPLE_BUNDLE_EMBEDDED
+config SAMPLE_BUNDLE_EMBEDDED
+	bool "Embed a bundle at build time"
+config SAMPLE_BUNDLE_PRELOADED
+	bool "Run a bundle preloaded into RAM at startup"
+	help
+	  Load a trusted .pte or .bpte into the bundle_memory devicetree region before
+	  starting the CPU, for example with the FVP --data option. The entire
+	  region must be accessible; the bundle must fit within it.
+config SAMPLE_BUNDLE_EXTERNAL
+	bool "Wait for a debugger to stage a bundle in RAM"
+endchoice
+
+config SAMPLE_BUNDLE_SEMIHOST
+	bool "Read run options and capture results through semihosted files"
+	depends on SAMPLE_BUNDLE_PRELOADED && SEMIHOST
+	help
+	  The host helper supplies options.bin and preloads the model. Write the
+	  output descriptors, tensor data and completion status to host files.
+
+config SAMPLE_BUNDLE_ETDUMP
+	bool "Capture an ExecuTorch profiling trace"
+	select EXECUTORCH_ENABLE_EVENT_TRACER
+	select CORTEX_M_SYSTICK_64BIT_CYCLE_COUNTER if CORTEX_M_SYSTICK
+	help
+	  Save timing events to run.etdump when using the host helper.
+	  Profiling reserves a trace buffer and adds tracing overhead.
+
+config SAMPLE_BUNDLE_ETDUMP_SIZE
+	int "ETDump buffer size in bytes"
+	depends on SAMPLE_BUNDLE_ETDUMP
+	range 262144 16777216
+	default 262144
+
+config SAMPLE_BUNDLE_COPY_TO_RAM
+	bool "Copy an embedded bundle to bundle_memory before execution"
+	default n
+	help
+	  Keep the bundle in firmware storage and copy it to NPU-accessible
+	  RAM on each boot. This setting only applies to embedded mode.
+
+config SAMPLE_ETHOS_U_SRAM_PORT
+	bool "Use SRAM AXI port for Ethos-U commands and weights"
+	default n
+	help
+	  Select the SRAM memory attributes when the bundle resides in SRAM
+	  behind this port, as on the Alif Ensemble E8 U85.
+
+config SAMPLE_BUNDLE_METHOD
+	string "Method to execute"
+	default "forward"
+config SAMPLE_BUNDLE_VERIFY
+	bool "Verify bundled expected outputs"
+	default y
+config SAMPLE_BUNDLE_RTOL
+	string "Relative verification tolerance"
+	default "0.001"
+config SAMPLE_BUNDLE_ATOL
+	string "Absolute verification tolerance"
+	default "0.001"
+config SAMPLE_BUNDLE_ARENA_SIZE
+	int "Method and planned tensor memory in bytes"
+	default 262144
+	help
+	  Used when SAMPLE_BUNDLE_REUSE_MEMORY is disabled. Otherwise, the arena
+	  uses the unused space after the staged model.
+config SAMPLE_BUNDLE_SCRATCH_SIZE
+	int "Temporary allocator size in bytes"
+	default 65536
+	help
+	  Used when the board has no scratch_memory devicetree region. Otherwise,
+	  that region supplies the temporary allocator's address and size.
+config SAMPLE_BUNDLE_OUTPUT_SIZE
+	int "Maximum captured output bytes"
+	default 65536
+
+DT_CHOSEN_SAMPLE_DTCM := zephyr,dtcm
+
+config SAMPLE_BUNDLE_OUTPUT_DTCM
+	bool "Place output capture in DTCM"
+	depends on ARM && $(dt_chosen_enabled,$(DT_CHOSEN_SAMPLE_DTCM))
+	help
+	  Keep CPU-only output copies in the region selected by zephyr,dtcm,
+	  leaving shared SRAM available for the model and NPU buffers.
+
+DT_SAMPLE_MEMORY_REGION := zephyr,memory-region
+
+config SAMPLE_BUNDLE_REUSE_MEMORY
+	bool "Reuse model staging and temporary memory"
+	depends on SAMPLE_BUNDLE_EXTERNAL || (SAMPLE_BUNDLE_EMBEDDED && SAMPLE_BUNDLE_COPY_TO_RAM)
+	depends on !SAMPLE_BUNDLE_OUTPUT_DTCM
+	depends on $(dt_nodelabel_enabled,bundle_memory)
+	depends on $(dt_nodelabel_has_prop,scratch_memory,$(DT_SAMPLE_MEMORY_REGION))
+	help
+	  Place the method arena after the model in bundle_memory. Reuse
+	  scratch_memory for output capture after synchronous execution finishes.
+	  The scratch node must define a zephyr,memory-region linker section.
+endmenu

@@ -8,6 +8,7 @@
 __pycache__/
 
 # Build and tool-generated files
+out/
 arm_test/
 riscv_test/
 buck-out/

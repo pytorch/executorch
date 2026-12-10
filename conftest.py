@@ -4,6 +4,8 @@ import sys
 
 import torch
 
+from tools.pytest_torchci import pytest_configure  # noqa: F401
+
 collect_ignore_glob: list[str] = []
 
 # Skip Apple tests on Windows. Note that some Core ML tests can run on Linux, as the AOT flow

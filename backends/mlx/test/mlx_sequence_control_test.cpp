@@ -7,12 +7,14 @@
  */
 
 // Direct, op-level SequenceControl tests; requires Apple Silicon / Metal.
+#include "MLXBatchedCache.h"
 #include "MLXCellCache.h"
 #include "MLXSequenceCache.h"
 #include "backend_options.h"
 #include "utils.h"
 
 #include <executorch/extension/llm/cache/cache_registry.h>
+#include <executorch/extension/llm/cache/kv_codec.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -20,6 +22,7 @@
 #include <cstdint>
 #include <memory>
 #include <numeric>
+#include <random>
 #include <stdexcept>
 #include <vector>
 
@@ -28,6 +31,71 @@ namespace cache = ::executorch::extension::llm::cache;
 using ::mlx::core::array;
 
 namespace {
+
+std::vector<float> random_rows(size_t n, uint32_t seed) {
+  std::mt19937 gen(seed);
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  std::vector<float> rows(n);
+  for (float& x : rows) {
+    x = dist(gen);
+  }
+  return rows;
+}
+
+// Rows of `dim` values rounded through kv_codec.h's reference for `storage`.
+std::vector<float> codec_reference(
+    cache::KVStorage storage,
+    const std::vector<float>& rows,
+    int dim) {
+  std::vector<float> out(rows.size());
+  std::vector<uint8_t> bytes(cache::encoded_row_bytes(storage, dim).value());
+  for (size_t r = 0; r < rows.size() / dim; ++r) {
+    cache::encode_row(storage, rows.data() + r * dim, bytes.data(), dim);
+    cache::decode_row(storage, bytes.data(), out.data() + r * dim, dim);
+  }
+  return out;
+}
+
+// Causal attention of [H, T, D] rows starting at position 0, computed in
+// double: what a cache holding exactly `k` and `v` must return.
+std::vector<float> reference_attention(
+    const std::vector<float>& q,
+    const std::vector<float>& k,
+    const std::vector<float>& v,
+    int heads,
+    int tokens,
+    int dim,
+    float scale) {
+  std::vector<float> out(q.size());
+  for (int h = 0; h < heads; ++h) {
+    for (int t = 0; t < tokens; ++t) {
+      std::vector<double> scores(t + 1);
+      double top = -INFINITY;
+      for (int u = 0; u <= t; ++u) {
+        double dot = 0.0;
+        for (int d = 0; d < dim; ++d) {
+          dot += double{q[(h * tokens + t) * dim + d]} *
+              k[(h * tokens + u) * dim + d];
+        }
+        scores[u] = dot * scale;
+        top = std::max(top, scores[u]);
+      }
+      double total = 0.0;
+      for (double& x : scores) {
+        x = std::exp(x - top);
+        total += x;
+      }
+      for (int d = 0; d < dim; ++d) {
+        double acc = 0.0;
+        for (int u = 0; u <= t; ++u) {
+          acc += scores[u] * v[(h * tokens + u) * dim + d];
+        }
+        out[(h * tokens + t) * dim + d] = static_cast<float>(acc / total);
+      }
+    }
+  }
+  return out;
+}
 
 // Explicitly test-only: cell caches expose BatchControl in production. Owning
 // the whole cache and exactly one live id makes free cells its extension
@@ -350,6 +418,113 @@ TEST_P(MLXSequenceControlTest, HalfAndBFloat16StorageCastsBeforeAttention) {
   }
 }
 
+// A quantized layer stores each K/V row rounded through its codec (MLX has no
+// packed path, so Auto and Emulated agree): attention matches the reference
+// over the codec's K and V.
+TEST_P(MLXSequenceControlTest, EmulatedQuantizedStorageHoldsTheCodecValues) {
+  using namespace ::mlx::core;
+  constexpr int kDimQ = 32;
+  constexpr int kTokens = 3;
+  constexpr float kScale = 0.25f;
+  const size_t n = kHeads * kTokens * kDimQ;
+  const std::vector<float> q = random_rows(n, 5);
+  const std::vector<float> k = random_rows(n, 7);
+  const std::vector<float> v = random_rows(n, 11);
+  for (const auto storage :
+       {cache::KVStorage::Q4_1, cache::KVStorage::Q4_GS32_ZPF16}) {
+    SCOPED_TRACE(static_cast<int>(storage));
+    const std::vector<float> want = reference_attention(
+        q,
+        codec_reference(storage, k, kDimQ),
+        codec_reference(storage, v, kDimQ),
+        kHeads,
+        kTokens,
+        kDimQ,
+        kScale);
+    for (const auto impl :
+         {cache::KVQuantImpl::Auto, cache::KVQuantImpl::Emulated}) {
+      SCOPED_TRACE(static_cast<int>(impl));
+      auto args = flat_config(16, 1, kHeads, kDimQ, kFloat, 2);
+      args.config.max_write = kTokens;
+      args.config.layer_storage = {storage};
+      args.config.kv_quant_impl = impl;
+      create(args);
+      if (cell_) {
+        ASSERT_TRUE(
+            cell_->cell.declare_step(std::vector<int32_t>(kTokens, cell_->id)));
+      }
+      const Shape shape{1, kHeads, kTokens, kDimQ};
+      // A malformed V is refused before the step takes any cell, so the same
+      // step still runs afterwards.
+      EXPECT_ANY_THROW(attention_->attend(
+          0,
+          {0, 1, 2},
+          zeros(shape, float32),
+          zeros(shape, float32),
+          zeros({kHeads, kTokens, kDimQ}, float32),
+          kScale,
+          {}));
+      const auto out = attention_->attend(
+          0,
+          {0, 1, 2},
+          array(q.data(), shape),
+          array(k.data(), shape),
+          array(v.data(), shape),
+          kScale,
+          {});
+      EXPECT_TRUE(allclose(out, array(want.data(), shape), 1e-4f));
+    }
+  }
+}
+
+// A fork keeps its parent's storage: a token appended to the fork is rounded
+// like the parent's.
+TEST(MLXSequenceCacheStorageTest, ForkKeepsQuantizedStorage) {
+  using namespace ::mlx::core;
+  constexpr int kHeads = 2;
+  constexpr int kDimQ = 32;
+  constexpr int kTokens = 4;
+  constexpr float kScale = 0.25f;
+  const size_t n = kHeads * kTokens * kDimQ;
+  const std::vector<float> q = random_rows(n, 13);
+  const std::vector<float> k = random_rows(n, 17);
+  const std::vector<float> v = random_rows(n, 19);
+  const cache::KVStorage storage = cache::KVStorage::Q4_1;
+  const std::vector<float> want = reference_attention(
+      q,
+      codec_reference(storage, k, kDimQ),
+      codec_reference(storage, v, kDimQ),
+      kHeads,
+      kTokens,
+      kDimQ,
+      kScale);
+  auto args =
+      flat_config(16, 1, kHeads, kDimQ, static_cast<int>(ScalarType::Float), 2);
+  args.config.max_write = kTokens;
+  args.config.layer_storage = {storage};
+  MLXSequenceCache parent(args.geometry, args.config);
+  const auto rows = [&](const std::vector<float>& x, int t0, int len) {
+    std::vector<float> out;
+    for (int h = 0; h < kHeads; ++h) {
+      const auto at = x.begin() + (h * kTokens + t0) * kDimQ;
+      out.insert(out.end(), at, at + len * kDimQ);
+    }
+    return array(out.data(), Shape{1, kHeads, len, kDimQ});
+  };
+  (void)parent.attend(
+      0, {0, 1, 2}, rows(q, 0, 3), rows(k, 0, 3), rows(v, 0, 3), kScale, {});
+  MLXSequenceCache fork(parent, 3);
+  const auto out = fork.attend(
+      0, {3}, rows(q, 3, 1), rows(k, 3, 1), rows(v, 3, 1), kScale, {});
+  std::vector<float> last;
+  for (int h = 0; h < kHeads; ++h) {
+    const auto at = want.begin() + (h * kTokens + 3) * kDimQ;
+    last.insert(last.end(), at, at + kDimQ);
+  }
+  EXPECT_TRUE(
+      allclose(out, array(last.data(), Shape{1, kHeads, 1, kDimQ}), 1e-4f));
+}
+
 TEST_P(MLXSequenceControlTest, RewindAppendAndClearReuse) {
   create(config(true));
   ASSERT_NO_FATAL_FAILURE(forward(0, {1, 2, 3}, {{1, 1.5f, 2}, {1, 1.5f, 2}}));
@@ -449,7 +624,7 @@ TEST_P(MLXSequenceControlTest, DFlashRejectsCellOrPersistsOnlyContext) {
                     std::vector<float> context,
                     float temporary,
                     float flat_mean,
-                    float swa_mean) {
+                    std::vector<float> swa_means) {
       if (block > 0) {
         context.insert(context.end(), {temporary, temporary + 100});
       }
@@ -457,22 +632,34 @@ TEST_P(MLXSequenceControlTest, DFlashRejectsCellOrPersistsOnlyContext) {
           position,
           context,
           {std::vector<float>(static_cast<size_t>(queries), flat_mean),
-           std::vector<float>(static_cast<size_t>(queries), swa_mean)},
+           std::move(swa_means)},
           queries);
     };
-    ASSERT_NO_FATAL_FAILURE(
-        step(0, {1, 3}, 100, block ? 76 : 2, block ? 76 : 2));
+    ASSERT_NO_FATAL_FAILURE(step(
+        0,
+        {1, 3},
+        100,
+        block ? 76 : 2,
+        block ? std::vector<float>{101, 150} : std::vector<float>{2}));
     EXPECT_EQ(length(), 2);
-    ASSERT_NO_FATAL_FAILURE(
-        step(2, {5, 7}, 300, block ? 716.0f / 6 : 4, block ? 178 : 6));
+    ASSERT_NO_FATAL_FAILURE(step(
+        2,
+        {5, 7},
+        300,
+        block ? 716.0f / 6 : 4,
+        block ? std::vector<float>{707.0f / 3, 350} : std::vector<float>{6}));
     EXPECT_EQ(length(), 4); // temporary tokens never consume capacity
     EXPECT_FALSE(control_->can_extend());
     EXPECT_FALSE(sequence_->can_admit(block + 1));
     control_->clear();
     EXPECT_EQ(length(), 0);
     EXPECT_TRUE(control_->can_extend(4));
-    ASSERT_NO_FATAL_FAILURE(
-        step(0, {9, 11}, 500, block ? 280 : 10, block ? 280 : 10));
+    ASSERT_NO_FATAL_FAILURE(step(
+        0,
+        {9, 11},
+        500,
+        block ? 280 : 10,
+        block ? std::vector<float>{1111.0f / 3, 550} : std::vector<float>{10}));
     EXPECT_EQ(length(), 2);
   }
 }
@@ -796,6 +983,274 @@ TEST_F(
   ASSERT_TRUE(untouched);
   EXPECT_TRUE(allclose(untouched->k, all, 1e-5f));
   EXPECT_TRUE(allclose(untouched->v, negative(all), 1e-5f));
+}
+
+// The MLX emulation against kv_codec.h's reference, value for value, on random
+// rows and on rows whose Q4_GS32_ZPF16 codes fall on exact ties. The delegate
+// builds MLX without its CPU backend, so this runs on the GPU.
+TEST(MLXKVCodecTest, EmulatedStorageMatchesTheCodecReference) {
+  using namespace ::mlx::core;
+  constexpr int kDim = 64;
+  const Device gpu(Device::gpu);
+  std::vector<float> rows = random_rows(2 * 5 * kDim, 7);
+  for (size_t i = 0; i < rows.size(); ++i) {
+    // BF16 inputs, as the caches receive them.
+    rows[i] =
+        static_cast<float>(executorch::runtime::etensor::BFloat16(rows[i]));
+  }
+  for (int j = 0; j < kDim; ++j) {
+    // Row 0: 0..15 then halves, so x / scale - zp hits .5 ties.
+    rows[j] = j < 32 ? static_cast<float>(j % 16) : 0.5f * (j % 31);
+  }
+  for (int j = 0; j < 32; ++j) {
+    // Row 1 opens with an F32 group far from 0 with a tiny span, whose zero
+    // point needs the larger scale to fit FP16.
+    rows[kDim + j] = 1.0f + 3e-6f * static_cast<float>(j);
+  }
+  for (const auto storage :
+       {cache::KVStorage::Q4_1, cache::KVStorage::Q4_GS32_ZPF16}) {
+    SCOPED_TRACE(static_cast<int>(storage));
+    const std::vector<float> want = codec_reference(storage, rows, kDim);
+    const array x(rows.data(), Shape{1, 2, 5, kDim});
+    array y = contiguous(emulate_kv_storage(x, storage, gpu), false, gpu);
+    eval(y);
+    ASSERT_EQ(y.dtype(), float32);
+    const float* got = y.data<float>();
+    size_t mismatches = 0;
+    size_t non_finite = 0;
+    for (size_t i = 0; i < want.size(); ++i) {
+      mismatches += got[i] != want[i];
+      non_finite += !std::isfinite(got[i]);
+    }
+    EXPECT_EQ(mismatches, 0u);
+    EXPECT_EQ(non_finite, 0u);
+  }
+  const array x(rows.data(), Shape{1, 2, 5, kDim});
+  EXPECT_EQ(emulate_kv_storage(x, cache::KVStorage::FP32, gpu).id(), x.id());
+  EXPECT_THROW(
+      emulate_kv_storage(x, static_cast<cache::KVStorage>(99), gpu),
+      std::runtime_error);
+}
+
+// NaN inputs follow the reference too: Q4_1's extrema skip them, so a group
+// of ones holding a NaN stays ones, while Q4_GS32_ZPF16 turns the group into
+// NaNs; an all-NaN group decodes to NaNs in both.
+TEST(MLXKVCodecTest, EmulatedStorageTreatsNaNLikeTheCodecReference) {
+  using namespace ::mlx::core;
+  constexpr int kDim = 64;
+  const Device gpu(Device::gpu);
+  std::vector<float> rows(2 * kDim, 1.0f);
+  rows[7] = NAN;
+  for (int j = 32; j < 64; ++j) {
+    rows[j] = NAN;
+  }
+  for (int j = 0; j < kDim; ++j) {
+    rows[kDim + j] = 0.25f * static_cast<float>(j % 17) - 1.0f;
+  }
+  rows[kDim] = NAN;
+  for (const auto storage :
+       {cache::KVStorage::Q4_1, cache::KVStorage::Q4_GS32_ZPF16}) {
+    SCOPED_TRACE(static_cast<int>(storage));
+    const std::vector<float> want = codec_reference(storage, rows, kDim);
+    const array x(rows.data(), Shape{1, 1, 2, kDim});
+    array y = contiguous(emulate_kv_storage(x, storage, gpu), false, gpu);
+    eval(y);
+    const float* got = y.data<float>();
+    size_t mismatches = 0;
+    for (size_t i = 0; i < want.size(); ++i) {
+      const bool both_nan = std::isnan(got[i]) && std::isnan(want[i]);
+      mismatches += !both_nan && got[i] != want[i];
+    }
+    EXPECT_EQ(mismatches, 0u);
+  }
+}
+
+TEST(MLXSequenceControlFactoryTest, QuantizedStorageRefusesWhatItCannotStore) {
+  // Quantized storage needs whole 32-value groups along head_dim.
+  auto args = flat_config(8, 1, 2, 48, static_cast<int>(ScalarType::Float));
+  for (const auto storage :
+       {cache::KVStorage::Q4_1, cache::KVStorage::Q4_GS32_ZPF16}) {
+    args.config.layer_storage = {storage};
+    EXPECT_ANY_THROW(MLXSequenceCache(args.geometry, args.config));
+    EXPECT_ANY_THROW(MLXCellCache(args.geometry, args.config));
+  }
+  args = flat_config(8, 1, 2, 32, static_cast<int>(ScalarType::Float));
+  // A DFlash cache stays floating.
+  args.geometry.dflash_block_size = 2;
+  args.config.max_write = 4;
+  args.config.layer_storage = {};
+  EXPECT_NO_THROW(MLXSequenceCache(args.geometry, args.config));
+  args.config.layer_storage = {cache::KVStorage::Q4_1};
+  EXPECT_ANY_THROW(MLXSequenceCache(args.geometry, args.config));
+}
+
+TEST(MLXSequenceControlFactoryTest, StorageListNeedsOneEntryPerLayer) {
+  auto args = flat_config(8, 1, 2, 32, static_cast<int>(ScalarType::Float));
+  for (const auto& storage :
+       {std::vector<cache::KVStorage>(2, cache::KVStorage::FP32),
+        std::vector<cache::KVStorage>(2, cache::KVStorage::Q4_1)}) {
+    args.config.layer_storage = storage;
+    EXPECT_ANY_THROW(MLXSequenceCache(args.geometry, args.config));
+    EXPECT_ANY_THROW(MLXCellCache(args.geometry, args.config));
+    EXPECT_ANY_THROW(MLXBatchedCache(args.geometry, args.config));
+  }
+  args.config.layer_storage = {cache::KVStorage::FP32};
+  EXPECT_NO_THROW(MLXSequenceCache(args.geometry, args.config));
+  EXPECT_NO_THROW(MLXBatchedCache(args.geometry, args.config));
+}
+
+namespace {
+
+// A StagedAttention that leaves the call to the cache's own attention.
+std::optional<array> own_attention(const StagedView&) {
+  return std::nullopt;
+}
+
+} // namespace
+
+// The staged path attends as attend() does and publishes the same write, for
+// one to three rows on full and ring layers (three rows wrap a five-slot ring
+// within a call), and its view keeps position p in slot p % slots of a ring,
+// slot p of a full layer.
+TEST(MLXSequenceStagingTest, StagedAttentionMatchesAttend) {
+  using namespace ::mlx::core;
+  const int kFloat = static_cast<int>(ScalarType::Float);
+  for (int window : {0, 3}) {
+    for (int rows : {1, 2, 3}) {
+      SCOPED_TRACE(window);
+      SCOPED_TRACE(rows);
+      auto args = window ? ring_config(32, window, 3, 1, 4, kFloat)
+                         : flat_config(32, 1, 1, 4, kFloat, 4);
+      MLXSequenceCache plain(args.geometry, args.config);
+      MLXSequenceCache staged(args.geometry, args.config);
+      for (int p = 0; p + rows <= 12; p += rows) {
+        SCOPED_TRACE(p);
+        std::vector<int32_t> positions(rows);
+        std::iota(positions.begin(), positions.end(), p);
+        const auto q = full({1, 1, rows, 4}, 0.1f * p, float32);
+        const auto k = broadcast_to(
+            reshape(arange(p, p + rows, float32), {1, 1, rows, 1}),
+            {1, 1, rows, 4});
+        const auto v = subtract(negative(k), array(1.0f));
+        const auto expected = plain.attend(0, positions, q, k, v, 0.5f, {});
+        std::optional<StagedView> seen;
+        const auto out = staged.attend_staged(
+            0, positions, q, k, v, 0.5f, {}, [&](const StagedView& view) {
+              seen = view;
+              return std::optional<array>();
+            });
+        ASSERT_TRUE(out && seen);
+        EXPECT_EQ(seen->start, p);
+        EXPECT_EQ(seen->window, window);
+        EXPECT_EQ(seen->v.shape(), seen->k.shape());
+        for (int r = 0; r < rows; ++r) {
+          const int slot = window ? (p + r) % seen->k.shape(2) : p + r;
+          EXPECT_TRUE(allclose(
+              slice(seen->k, {0, 0, slot, 0}, {1, 1, slot + 1, 4}),
+              full({1, 1, 1, 4}, static_cast<float>(p + r), float32),
+              0.0f));
+        }
+        EXPECT_TRUE(allclose(*out, expected, 1e-5f));
+        EXPECT_EQ(staged.length(), plain.length());
+      }
+    }
+  }
+}
+
+// What a staged attention returns is the call's result, and the write is
+// published as the cache's own attention would publish it.
+TEST(MLXSequenceStagingTest, StagedAttentionResultIsTheCalls) {
+  using namespace ::mlx::core;
+  auto args = flat_config(16, 1, 1, 8, static_cast<int>(ScalarType::Float), 4);
+  MLXSequenceCache plain(args.geometry, args.config);
+  MLXSequenceCache staged(args.geometry, args.config);
+  const auto x = ones({1, 1, 1, 8}, float32);
+  const auto y = full({1, 1, 1, 8}, 3.0f, float32);
+  const auto out =
+      staged.attend_staged(0, {0}, x, x, x, 1.0f, {}, [&](const StagedView&) {
+        return std::optional<array>(full({1, 1, 1, 8}, 42.0f, float32));
+      });
+  ASSERT_TRUE(out);
+  EXPECT_TRUE(allclose(*out, full({1, 1, 1, 8}, 42.0f, float32), 0.0f));
+  EXPECT_EQ(staged.length(), 1);
+  plain.attend(0, {0}, x, x, x, 1.0f, {});
+  EXPECT_TRUE(allclose(
+      staged.attend(0, {1}, y, y, y, 1.0f, {}),
+      plain.attend(0, {1}, y, y, y, 1.0f, {}),
+      1e-5f));
+}
+
+// A staged attention that throws publishes nothing, so the call can be made
+// again, and a layer that cannot stage declines without changing anything.
+TEST(MLXSequenceStagingTest, FailedOrDeclinedStagingChangesNothing) {
+  using namespace ::mlx::core;
+  const int kFloat = static_cast<int>(ScalarType::Float);
+  const auto x = ones({1, 1, 1, 8}, float32);
+  auto args = flat_config(16, 2, 1, 8, kFloat, 4);
+  MLXSequenceCache c(args.geometry, args.config);
+  EXPECT_EQ(static_cast<cache::Cache&>(c).as<MLXCacheStaging>(), &c);
+  EXPECT_THROW(
+      c.attend_staged(
+          0,
+          {0},
+          x,
+          x,
+          x,
+          1.0f,
+          {},
+          [](const StagedView&) -> std::optional<array> {
+            throw std::runtime_error("chain failed");
+          }),
+      std::runtime_error);
+  EXPECT_EQ(c.reserved_length(), 0);
+  for (int layer : {0, 1}) {
+    ASSERT_TRUE(c.attend_staged(layer, {0}, x, x, x, 1.0f, {}, own_attention));
+  }
+  EXPECT_EQ(c.length(), 1);
+
+  auto dflash_args = flat_config(16, 1, 1, 8, kFloat, 4);
+  dflash_args.geometry.dflash_block_size = 2;
+  dflash_args.config.max_write = 4;
+  MLXSequenceCache dflash(dflash_args.geometry, dflash_args.config);
+  EXPECT_FALSE(dflash.attend_staged(0, {0}, x, x, x, 1.0f, {}, own_attention));
+  EXPECT_EQ(dflash.reserved_length(), 0);
+}
+
+// With quantized storage, the staged view holds the rows attend() stores,
+// rounded by the codec, so a chain attends over the cache's own K/V.
+TEST(MLXSequenceStagingTest, StagedViewHoldsEmulatedStorage) {
+  using namespace ::mlx::core;
+  const int kFloat = static_cast<int>(ScalarType::Float);
+  constexpr int kDimQ = 32;
+  constexpr int kTokens = 3;
+  const std::vector<float> rows = random_rows(kTokens * kDimQ, 13);
+  const Shape shape{1, 1, kTokens, kDimQ};
+  const array k(rows.data(), shape);
+  const auto v = negative(k);
+  const auto q = full(shape, 0.25f, float32);
+  for (const auto storage :
+       {cache::KVStorage::Q4_1, cache::KVStorage::Q4_GS32_ZPF16}) {
+    SCOPED_TRACE(static_cast<int>(storage));
+    auto args = flat_config(16, 1, 1, kDimQ, kFloat, 4);
+    args.config.max_write = kTokens;
+    args.config.layer_storage = {storage};
+    MLXSequenceCache plain(args.geometry, args.config);
+    MLXSequenceCache staged(args.geometry, args.config);
+    const auto expected = plain.attend(0, {0, 1, 2}, q, k, v, 0.5f, {});
+    std::optional<StagedView> seen;
+    const auto out = staged.attend_staged(
+        0, {0, 1, 2}, q, k, v, 0.5f, {}, [&](const StagedView& view) {
+          seen = view;
+          return std::optional<array>();
+        });
+    ASSERT_TRUE(out && seen);
+    const std::vector<float> want = codec_reference(storage, rows, kDimQ);
+    EXPECT_TRUE(allclose(
+        slice(seen->k, {0, 0, 0, 0}, {1, 1, kTokens, kDimQ}),
+        array(want.data(), shape),
+        0.0f));
+    EXPECT_TRUE(allclose(*out, expected, 1e-5f));
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(
