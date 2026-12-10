@@ -28,6 +28,7 @@
 #include <utility>
 #include <vector>
 
+#include <executorch/backends/native/runtime/Imports.h>
 #include <executorch/backends/native/runtime/deserialize/OwnedBytes.h>
 #include <executorch/backends/native/runtime/deserialize/Package.h>
 #include <executorch/backends/native/runtime/deserialize/test/PackageTestData.h>
@@ -81,11 +82,14 @@ std::string json_list(const std::vector<int64_t>& values) {
   return list;
 }
 
-// A package of `program_bytes`, `constants` back to back and `aliases`.
-std::shared_ptr<const Package> make_contract_package(
+// A package of `program_bytes`, `constants` back to back, `aliases` and
+// `annotations`.
+Package contract_package(
     const std::vector<uint8_t>& program_bytes,
     const std::vector<StoredConstant>& constants,
-    const std::string& aliases = "") {
+    const std::string& aliases = "",
+    const std::string& annotations = "",
+    const std::string& metadata = "") {
   std::vector<testing::StoredMember> entries = {{kProgramEntry, program_bytes}};
   if (!constants.empty()) {
     std::string header = "{";
@@ -108,8 +112,22 @@ std::shared_ptr<const Package> make_contract_package(
     entries.push_back(
         {kAliasesEntry, std::vector<uint8_t>(aliases.begin(), aliases.end())});
   }
+  for (const auto& [name, text] :
+       {std::pair{kMetadataEntry, metadata},
+        std::pair{kAnnotationsEntry, annotations}}) {
+    if (!text.empty()) {
+      entries.push_back({name, std::vector<uint8_t>(text.begin(), text.end())});
+    }
+  }
+  return Package::load(OwnedBytes::from_vector(testing::make_zip(entries)));
+}
+
+std::shared_ptr<const Package> make_contract_package(
+    const std::vector<uint8_t>& program_bytes,
+    const std::vector<StoredConstant>& constants,
+    const std::string& aliases = "") {
   return std::make_shared<const Package>(
-      Package::load(OwnedBytes::from_vector(testing::make_zip(entries))));
+      contract_package(program_bytes, constants, aliases));
 }
 
 // `rows` block_q4_K rows of W: d = 1, dmin = 0, every sub-block scale 1 and
@@ -929,6 +947,109 @@ TEST_P(EngineSharingContract, SharedConstantsNeverReplaceState) {
 // engine validates as create_context_with_policy does: it still shares, and
 // a malformed policy is refused. An engine without its own CPU thread counts
 // accepts only the inherited policy.
+// Imported constants: a package's Package::imports, bound to a base with
+// bind_imports. Every engine loads them, as it loads constants, through the
+// package.
+
+class EngineImportsContract : public EngineContractTest {
+ protected:
+  // The base: y = linear(x, weight), twice x's first 8 columns, its weight
+  // annotated token_embd.weight.
+  struct Base {
+    std::shared_ptr<const Package> package;
+    std::shared_ptr<const Program> program;
+  };
+
+  Base make_base() const {
+    TestProgram program;
+    add_linear(program, weights(), "weight", 1);
+    const std::vector<uint8_t> bytes = program.finish("y");
+    return {
+        std::make_shared<const Package>(contract_package(
+            bytes,
+            {weight(8, 2)},
+            "",
+            R"({"llm":{"version":"0.1","methods":{"forward":{)"
+            R"("token_embd.weight":"weight"}}}})")),
+        load_program(bytes)};
+  }
+
+  // The same linear over `embed`, which it imports from the base's
+  // token_embd.weight rather than stores.
+  static std::vector<uint8_t> importing_program(const WeightSet& weights) {
+    TestProgram program;
+    add_linear(program, weights, "embed", 1);
+    return program.finish("y");
+  }
+
+  static Package importing_package(const std::vector<uint8_t>& bytes) {
+    return contract_package(
+        bytes, {}, "", "", R"({"import.embed":"token_embd.weight"})");
+  }
+};
+INSTANTIATE_ENGINE_CONTRACT(EngineImportsContract);
+
+// An imported constant loads from the base and computes what the base's own
+// copy does; unbound, compiling refuses, naming the base it needs.
+TEST_P(EngineImportsContract, ImportedConstantsLoadFromTheBase) {
+  const Base base = make_base();
+  const std::vector<uint8_t> bytes = importing_program(weights());
+  const std::shared_ptr<const Program> program = load_program(bytes);
+  auto unbound = host_->create_context(
+      program, std::make_shared<const Package>(importing_package(bytes)));
+  try {
+    unbound->compile("forward");
+    ADD_FAILURE() << "compiled an unbound import";
+  } catch (const std::runtime_error& error) {
+    EXPECT_NE(
+        std::string(error.what()).find("no base supplied"), std::string::npos)
+        << error.what();
+  }
+  Package package = importing_package(bytes);
+  bind_imports(package, *program, {base.package, base.program, "forward"});
+  auto context = host_->create_context(
+      program, std::make_shared<const Package>(std::move(package)));
+  auto executable = context->compile("forward");
+  const std::vector<float> x = small_ints(kFeatures);
+  EXPECT_EQ(run(*executable, {x}), leading_columns(x, 8, 2.0f));
+  EXPECT_TRUE(context->shared_constant_keys().empty());
+}
+
+// Sharing the base context's loaded copy of an import is an option over
+// loading it: an imported candidate uses the base's storage, proven
+// identical by the import, and only a bound import of the lent constant is
+// one.
+TEST_P(EngineImportsContract, ImportsMayShareTheBaseContextsCopy) {
+  if (!features().shares_constants) {
+    GTEST_SKIP() << engine().name << " shares no constants";
+  }
+  const Base base = make_base();
+  auto base_context = host_->create_context(base.program, base.package);
+  auto base_executable = base_context->compile("forward");
+  const std::vector<uint8_t> bytes = importing_program(weights());
+  const std::shared_ptr<const Program> program = load_program(bytes);
+  const auto share = [&](const Base& bound_to) {
+    Package package = importing_package(bytes);
+    bind_imports(
+        package, *program, {bound_to.package, bound_to.program, "forward"});
+    return host_->create_context_sharing_constants(
+        program,
+        std::make_shared<const Package>(std::move(package)),
+        {},
+        {.source = base_context->export_constants({"weight"}),
+         .keys = {{"embed", "weight", /*imported=*/true}},
+         .policy = SharePolicy::kRequired});
+  };
+  auto context = share(base);
+  auto executable = context->compile("forward");
+  EXPECT_EQ(context->shared_constant_keys(), std::vector<std::string>{"embed"});
+  const std::vector<float> x = small_ints(kFeatures, 5);
+  EXPECT_EQ(run(*executable, {x}), leading_columns(x, 8, 2.0f));
+  EXPECT_EQ(run(*base_executable, {x}), leading_columns(x, 8, 2.0f));
+  // Another package with the same bytes is not the base the import reads.
+  EXPECT_THROW(share(make_base())->compile("forward"), std::invalid_argument);
+}
+
 // Rows buffers: EngineHost::create_rows_buffer and copy_rows, and
 // EngineExecutable::write_output_rows and read_input_rows.
 
