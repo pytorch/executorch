@@ -34,6 +34,15 @@ TARGETS = tuple(
     (m, HELION_KERNELS / (m.__name__.rsplit(".", 1)[1] + "_kernels.cpp"), d)
     for m, d in ((m5_max_offgraph_bf16, torch.bfloat16),)
 )
+
+
+def this_gpu() -> str:
+    """The Metal device name of the GPU running the tests."""
+    import mlx.core as mx
+
+    return str(mx.device_info(mx.Device(mx.gpu)).get("device_name", ""))
+
+
 CAPTURE = (
     importlib.util.find_spec("helion") is not None and torch.backends.mps.is_available()
 )
@@ -131,7 +140,10 @@ class TestM5MaxTarget(unittest.TestCase):
                     "generate it again (generate_cache_kernels.py)",
                 )
 
-    @unittest.skipUnless(CAPTURE, "needs Helion and an MPS device")
+    @unittest.skipUnless(
+        CAPTURE and importlib.util.find_spec("mlx") is not None,
+        "needs Helion, MLX and an MPS device",
+    )
     def test_generated_source_is_current(self) -> None:
         """At the Helion commit a source records, the generator writes it."""
         from executorch.backends.mlx.helion.tools import generate_cache_kernels as gen
@@ -143,6 +155,8 @@ class TestM5MaxTarget(unittest.TestCase):
             self.assertIsNotNone(recorded, f"{source.name} records no provenance")
             if recorded.helion != installed:
                 continue
+            if helion_target(module.TARGET.name).chip != this_gpu():
+                continue
             checked += 1
             with self.subTest(module=module.__name__):
                 self.assertEqual(
@@ -153,6 +167,21 @@ class TestM5MaxTarget(unittest.TestCase):
                 )
         if not checked:
             self.skipTest(f"no source was generated with Helion {installed}")
+
+    def test_source_records_its_target_chip(self) -> None:
+        """A source is captured on the chip its target pins: Helion writes a
+        register operand's element indices from the layout it probes on the
+        capture GPU, and the chips differ, so a source captured on another
+        chip computes other values on this one."""
+        from executorch.backends.mlx.helion.tools import generate_cache_kernels as gen
+
+        for module, source, _ in TARGETS:
+            with self.subTest(source=source.name):
+                recorded = gen.Provenance.of(source.read_text())
+                self.assertIsNotNone(recorded, f"{source.name} records no provenance")
+                if not recorded.gpu:
+                    self.skipTest(f"{source.name} predates the recorded capture GPU")
+                self.assertEqual(recorded.gpu, helion_target(module.TARGET.name).chip)
 
     @unittest.skipUnless(
         CAPTURE and importlib.util.find_spec("mlx") is not None,
@@ -167,6 +196,8 @@ class TestM5MaxTarget(unittest.TestCase):
         rng = torch.Generator().manual_seed(0)
         for module, _, dtype in TARGETS:
             target = helion_target(module.TARGET.name)
+            if target.chip != this_gpu():
+                continue
             mx_dtype = getattr(mx, str(dtype).removeprefix("torch."))
             for variant in target.variants_for(CACHE_ATTENTION):
                 c = gen.chain(target, variant)
