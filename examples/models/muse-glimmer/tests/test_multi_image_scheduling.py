@@ -24,7 +24,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 MODEL = "examples/models/muse-glimmer/runtime/mlx_executor.cpp"
@@ -725,7 +724,8 @@ class TestMultiImageScheduling(unittest.TestCase):
             await worker.close("vision")
         _observations(directory)
         assert reused["cold"] == 0
-        assert reused["change_second"] - reused["change_first"] == 64
+        # 64 patch rows of the first image + its <|image_end|> + second's <|image_start|>.
+        assert reused["change_second"] - reused["change_first"] == 66
 
     def test_encoder_calls(self):
         """Count successful PTE vision_encoder calls, not inferred cache hits."""
