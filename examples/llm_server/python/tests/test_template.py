@@ -215,7 +215,17 @@ def test_profile_mapping_not_shared_with_renderer(monkeypatch):
     assert fake.seen_kwargs["server_system_profile"] == {"model_identity": "Guide"}
 
 
-@pytest.mark.parametrize("key", ["chat_template", "server_system_profile"])
+@pytest.mark.parametrize(
+    "key",
+    [
+        "chat_template",
+        "server_system_profile",
+        "conversation",
+        "tools",
+        "add_generation_prompt",
+        "tokenize",
+    ],
+)
 def test_reserved_kwargs_rejected_for_render_and_cached_preamble(tokenizer_dir, key):
     # A trusted HF named-template default makes the equivalent client override
     # hit the *same* preamble cache key if validation happens too late.

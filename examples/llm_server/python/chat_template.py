@@ -116,7 +116,14 @@ def template_config_kwargs(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def validate_request_template_kwargs(kwargs: Optional[dict[str, Any]]) -> None:
-    for key in ("chat_template", "server_system_profile"):
+    for key in (
+        "chat_template",
+        "server_system_profile",
+        "conversation",
+        "tools",
+        "add_generation_prompt",
+        "tokenize",
+    ):
         if kwargs and key in kwargs:
             raise APIError(
                 400,
