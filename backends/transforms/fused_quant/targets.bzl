@@ -10,10 +10,12 @@ def define_common_targets():
         srcs = ["graph_utils.py"],
         visibility = _VISIBILITY,
         deps = [
+            "//executorch/frontends/fused_quant:colorer",
             "//executorch/exir/dialects/fused_quant:ops",
             "//caffe2:torch",
             "//executorch/backends/transforms:permute_pass_utils",
             "//executorch/backends/transforms:utils",
+            "//executorch/exir/dialects:lib",
             "//executorch/exir/dialects/edge:lib",
         ],
     )
@@ -162,7 +164,6 @@ def define_common_targets():
             "//executorch/frontends/fused_quant:colorer",
             ":graph_utils",
             "//executorch/exir/dialects/fused_quant:ops",
-            "//executorch/exir/dialects/fused_quant:ops_utils",
             "//caffe2:torch",
             "//executorch/backends/transforms:permute_pass_utils",
             "//executorch/exir:pass_base",
@@ -180,7 +181,6 @@ def define_common_targets():
             "//executorch/exir/dialects/fused_quant:ops",
             "//caffe2:torch",
             "//executorch/backends/transforms:permute_pass_utils",
-            "//executorch/backends/transforms:utils",
             "//executorch/exir/dialects:lib",
         ],
     )

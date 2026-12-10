@@ -74,7 +74,9 @@ Helion and torch used. With the recorded Helion and an MPS device,
 python -m executorch.backends.mlx.helion.tools.generate_cache_kernels --check <generated>.cpp
 ```
 
-also checks that capturing again writes the same bytes.
+also checks that capturing again writes the same bytes. The MLX workflow's
+`test-mlx-helion` job runs it on an Apple GPU, with each recorded Helion
+installed, for the sources a pull request changes.
 
 ## Tests
 
