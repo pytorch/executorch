@@ -213,7 +213,19 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 Tool calling is supported with `--tool-parser atem`. The canonical Hugging Face
 template renders tool definitions, and the server converts Muse Glimmer 30B ATEM
-output into OpenAI-compatible `tool_calls`.
+output into OpenAI-compatible `tool_calls`. By default an unqualified client
+name like `lookup` is rendered as `lookup.lookup`. Start either HTTP launcher
+with `--preserve-tool-names` to render `lookup` as `lookup` instead; explicitly
+qualified names such as `catalog.lookup` stay qualified. The ATEM example and
+recipient list follow the names shown to the model. Client-facing tool names
+do not change.
+
+Both HTTP launchers accept [`--chat-template-file` and `--system-profile`](../../llm_server/python/README.md#startup-template-configuration).
+The bundled template renders the configured identity once at the start of the
+first system block and the tool-use instruction after the tool definitions,
+only when tools are shown. With no configuration the prompt is unchanged.
+An external template keeps the selected tool-name policy and must render the
+model’s ATEM protocol if tool calling is enabled.
 
 ## Off-graph KV cache and batching
 
