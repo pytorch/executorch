@@ -35,10 +35,11 @@ void add_conv2d_wmma_node(
     const Conv2dEpilogue& epilogue,
     const Conv2dWmmaVariant& variant);
 
-// If the device belongs to a family and one of its rules selects a usable
-// variant for the convolution's build-time shape, adds its nodes and returns
-// true; otherwise adds nothing and returns false, and the caller builds its
-// usual nodes.
+// If the device belongs to a family, one of its rules selects a usable variant
+// for the convolution's build-time shape and pick_conv2d_winograd_config()
+// does not take the convolution, adds the variant's nodes and returns true;
+// otherwise adds nothing and returns false, and the caller builds its usual
+// nodes.
 bool try_add_conv2d_wmma_node(
     ComputeGraph& graph,
     const std::vector<ValueRef>& args,

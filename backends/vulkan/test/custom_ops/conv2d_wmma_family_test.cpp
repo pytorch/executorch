@@ -44,7 +44,6 @@ constexpr uint32_t kDriverMesaNvk = 24;
 constexpr int64_t kAny = kConv2dWmmaNoMax;
 constexpr Conv2dWmmaKind kPw = Conv2dWmmaKind::kPointwise;
 constexpr Conv2dWmmaKind kOther = Conv2dWmmaKind::kOther;
-constexpr Conv2dWmmaKind kOther1x1 = Conv2dWmmaKind::kOtherKernel1x1;
 
 CoopmatDeviceKey base_key(const uint32_t sg_min, const uint32_t sg_max) {
   CoopmatDeviceKey d;
@@ -397,9 +396,8 @@ TEST(Conv2dWmmaFamilyTest, VariantFitsLimits) {
     const Conv2dWmmaShape shape = probe_shape();
     ASSERT_TRUE(fits(key, v));
 
-    // The cooperative-matrix shape with the accumulator's result type; the
-    // other result type is not needed.
-    const T result = v.acc_fp32 ? T::kFp32 : T::kFp16;
+    // The cooperative-matrix shape with an fp32 result; the one with an fp16
+    // result is not needed.
     for (const T removed : {T::kFp16, T::kFp32}) {
       CoopmatDeviceKey d = key;
       d.coopmat_shapes.erase(
@@ -410,7 +408,7 @@ TEST(Conv2dWmmaFamilyTest, VariantFitsLimits) {
                 return s.ab == T::kFp16 && s.result == removed;
               }),
           d.coopmat_shapes.end());
-      EXPECT_EQ(fits(d, v), removed != result);
+      EXPECT_EQ(fits(d, v), removed != T::kFp32);
     }
 
     // The required subgroup size.
@@ -549,28 +547,12 @@ TEST(Conv2dWmmaFamilyTest, FirstMatchingRuleSelects) {
     EXPECT_EQ(select({rule(kPw, fit)}, c), c.fit);
     // A rule of another kind is not a match.
     EXPECT_EQ(select({rule(kOther, fit)}, c), nullptr);
-    EXPECT_EQ(select({rule(kOther, nullptr), rule(kPw, fit)}, c), c.fit);
+    EXPECT_EQ(select({rule(kOther, fit), rule(kPw, fit)}, c), c.fit);
     if (c.other_fit != nullptr) {
       const char* other = c.other_fit->kernel_base;
       EXPECT_EQ(select({rule(kPw, fit), rule(kPw, other)}, c), c.fit);
       EXPECT_EQ(select({rule(kPw, other), rule(kPw, fit)}, c), c.other_fit);
     }
-  }
-}
-
-// A matching rule without a variant ends the search: the shape keeps the
-// existing routing even where a later rule matches it.
-TEST(Conv2dWmmaFamilyTest, RuleWithoutVariantKeepsExistingRouting) {
-  for (const SelectionCase& c : selection_cases()) {
-    const char* fit = c.fit->kernel_base;
-    EXPECT_EQ(select({rule(kPw, nullptr), rule(kPw, fit)}, c), nullptr);
-    EXPECT_EQ(select({rule(kPw, fit), rule(kPw, nullptr)}, c), c.fit);
-    // Only where it matches.
-    Conv2dWmmaRule narrow = rule(kPw, nullptr);
-    narrow.n_max = 128;
-    const std::vector<Conv2dWmmaRule> rules = {narrow, rule(kPw, fit)};
-    EXPECT_EQ(select(rules, c, conv_shape(64, 127, 1, 4096)), nullptr);
-    EXPECT_EQ(select(rules, c, conv_shape(64, 128, 1, 4096)), c.fit);
   }
 }
 
@@ -582,9 +564,6 @@ TEST(Conv2dWmmaFamilyTest, RuleWhoseVariantDoesNotFitFallsThrough) {
     const char* unfit = c.unfit->kernel_base;
     EXPECT_EQ(select({rule(kPw, unfit)}, c), nullptr);
     EXPECT_EQ(select({rule(kPw, unfit), rule(kPw, fit)}, c), c.fit);
-    EXPECT_EQ(
-        select({rule(kPw, unfit), rule(kPw, nullptr), rule(kPw, fit)}, c),
-        nullptr);
     // A name that is no variant.
     EXPECT_EQ(select({rule(kPw, "conv2d_wmma"), rule(kPw, fit)}, c), c.fit);
 
@@ -596,8 +575,7 @@ TEST(Conv2dWmmaFamilyTest, RuleWhoseVariantDoesNotFitFallsThrough) {
       if (!v.tap_uniform || !fits(c.key, v)) {
         continue;
       }
-      const std::vector<Conv2dWmmaRule> rules = {
-          rule(kOther, v.kernel_base), rule(kOther, nullptr)};
+      const std::vector<Conv2dWmmaRule> rules = {rule(kOther, v.kernel_base)};
       EXPECT_EQ(select(rules, c, conv_shape(v.tile_k, 64, 3, 4096)), &v);
       EXPECT_EQ(
           select(rules, c, conv_shape(v.tile_k + 4, 64, 3, 4096)), nullptr);
@@ -657,10 +635,6 @@ TEST(Conv2dWmmaFamilyTest, RuleKinds) {
   EXPECT_TRUE(selects(kOther, strided_1x1));
   EXPECT_TRUE(selects(kOther, spatial));
   EXPECT_TRUE(selects(kOther, spatial_valid));
-
-  EXPECT_FALSE(selects(kOther1x1, pointwise));
-  EXPECT_TRUE(selects(kOther1x1, strided_1x1));
-  EXPECT_FALSE(selects(kOther1x1, spatial));
 }
 
 TEST(Conv2dWmmaFamilyTest, RuleChannelDivisorAndDilation) {
@@ -694,7 +668,6 @@ TEST(Conv2dWmmaFamilyTest, FamilyRulesNameVariantsOfTheFamily) {
     const std::string name = conv2d_wmma_family_name(family);
     const std::vector<Conv2dWmmaRule>& rules = conv2d_wmma_rules(family);
     EXPECT_FALSE(rules.empty()) << name;
-    size_t with_variant = 0;
     for (size_t i = 0; i < rules.size(); ++i) {
       const Conv2dWmmaRule& r = rules[i];
       SCOPED_TRACE(name + " rule " + std::to_string(i));
@@ -705,18 +678,21 @@ TEST(Conv2dWmmaFamilyTest, FamilyRulesNameVariantsOfTheFamily) {
       EXPECT_LE(0, r.m_min);
       EXPECT_LT(r.m_min, r.m_max);
       EXPECT_GE(r.in_channels_divisor, 1);
-      if (r.kernel_base == nullptr) {
-        continue;
-      }
-      ++with_variant;
+      ASSERT_NE(r.kernel_base, nullptr);
       const Conv2dWmmaVariant* v = conv2d_wmma_variant(r.kernel_base);
       ASSERT_NE(v, nullptr) << r.kernel_base;
-      // The family key promises the fp32 result shape only, and the variant
-      // must run on the family's devices.
-      EXPECT_TRUE(v->acc_fp32) << r.kernel_base;
+      // The variant runs on the family's devices, with no cooperative-matrix
+      // shape but the one of the family's key.
       EXPECT_TRUE(fits(key, *v)) << r.kernel_base;
+      CoopmatDeviceKey d = key;
+      d.coopmat_shapes.erase(
+          std::remove_if(
+              d.coopmat_shapes.begin(),
+              d.coopmat_shapes.end(),
+              [](const CoopmatShape& s) { return s.result != T::kFp32; }),
+          d.coopmat_shapes.end());
+      EXPECT_TRUE(fits(d, *v)) << r.kernel_base;
     }
-    EXPECT_GT(with_variant, 0u) << name;
   }
 }
 
@@ -854,7 +830,6 @@ TEST(Conv2dWmmaFamilyTest, VariantsMatchShaderYaml) {
     EXPECT_EQ(u32(p, "SG_GRID_X"), v.sg_grid_x);
     EXPECT_EQ(u32(p, "SG_GRID_Y"), v.sg_grid_y);
     EXPECT_EQ(u32(p, "SUBGROUP_SIZE"), v.subgroup_size);
-    EXPECT_EQ(flag(p, "ACC_FP32"), v.acc_fp32);
     EXPECT_EQ(flag(p, "FRAG_LAYOUT"), v.frag_layout);
     EXPECT_EQ(flag(p, "TAP_UNIFORM"), v.tap_uniform);
 
@@ -864,8 +839,7 @@ TEST(Conv2dWmmaFamilyTest, VariantsMatchShaderYaml) {
         p.at("SG_GRID_Y") + "s" + p.at("SUBGROUP_SIZE");
     name += u32(p, "MMA_M") == 8 ? "m8" : "";
     name += flag(p, "FRAG_LAYOUT") ? "fl" : "";
-    name += flag(p, "ACC_FP32") ? "f32" : "";
-    name += flag(p, "ASYNC_A") ? "a" : "";
+    name += "f32a";
     name += flag(p, "TAP_UNIFORM") ? "u" : "";
     EXPECT_EQ(name, v.kernel_base);
   }

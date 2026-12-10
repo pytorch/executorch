@@ -43,100 +43,60 @@ bool subgroup_size_available(
 
 //
 // Variants. Columns: name, MMA m/n/k, tile m/n/k, subgroup grid x/y, subgroup
-// size, fp32 accumulator, FRAG_LAYOUT, TAP_UNIFORM.
+// size, FRAG_LAYOUT, TAP_UNIFORM.
 //
 
-constexpr const char* kAmd = "conv2d_wmma_t32x64k32g21s32f32a";
-constexpr const char* kAmdU = "conv2d_wmma_t32x64k32g21s32f32au";
-constexpr const char* kXe2U = "conv2d_wmma_t32x64k16g42s16m8flf32au";
-constexpr const char* kNv = "conv2d_wmma_t16x32k16g11s32f32";
-// Selected by no rule: these run only where a caller names them.
-constexpr const char* kXe2 = "conv2d_wmma_t32x64k16g42s16m8flf32a";
-constexpr const char* kXe2F16U = "conv2d_wmma_t32x64k16g42s16m8flau";
-constexpr const char* kNvA = "conv2d_wmma_t16x32k16g11s32f32a";
-constexpr const char* kNvF16 = "conv2d_wmma_t16x32k16g11s32";
-constexpr const char* kNvF16A = "conv2d_wmma_t16x32k16g11s32a";
+constexpr const char* kSg32 = "conv2d_wmma_t32x64k32g21s32f32a";
+constexpr const char* kSg32U = "conv2d_wmma_t32x64k32g21s32f32au";
+constexpr const char* kSg16U = "conv2d_wmma_t32x64k16g42s16m8flf32au";
 
 const std::vector<Conv2dWmmaVariant>& variants() {
   static const std::vector<Conv2dWmmaVariant> rows = {
-      {kAmd, 16, 16, 16, 32, 64, 32, 2, 1, 32, true, false, false},
-      {kAmdU, 16, 16, 16, 32, 64, 32, 2, 1, 32, true, false, true},
-      {kXe2U, 8, 16, 16, 32, 64, 16, 4, 2, 16, true, true, true},
-      {kXe2, 8, 16, 16, 32, 64, 16, 4, 2, 16, true, true, false},
-      {kXe2F16U, 8, 16, 16, 32, 64, 16, 4, 2, 16, false, true, true},
-      {kNv, 16, 16, 16, 16, 32, 16, 1, 1, 32, true, false, false},
-      {kNvA, 16, 16, 16, 16, 32, 16, 1, 1, 32, true, false, false},
-      {kNvF16, 16, 16, 16, 16, 32, 16, 1, 1, 32, false, false, false},
-      {kNvF16A, 16, 16, 16, 16, 32, 16, 1, 1, 32, false, false, false},
+      {kSg32, 16, 16, 16, 32, 64, 32, 2, 1, 32, false, false},
+      {kSg32U, 16, 16, 16, 32, 64, 32, 2, 1, 32, false, true},
+      {kSg16U, 8, 16, 16, 32, 64, 16, 4, 2, 16, true, true},
   };
   return rows;
 }
 
 //
 // Rules. Columns: kind, K range, N range, M range, divisor of in_channels,
-// dilation 1 only, variant (null: the existing routing). Ranges are
-// [min, max).
+// dilation 1 only, variant. Ranges are [min, max).
 //
 
-constexpr int64_t kAny = kConv2dWmmaNoMax;
 constexpr Conv2dWmmaKind kPw = Conv2dWmmaKind::kPointwise;
 constexpr Conv2dWmmaKind kOther = Conv2dWmmaKind::kOther;
-constexpr Conv2dWmmaKind kOther1x1 = Conv2dWmmaKind::kOtherKernel1x1;
 
 const std::vector<Conv2dWmmaRule>& amd_rules() {
   static const std::vector<Conv2dWmmaRule> rules = {
-      // The tap-uniform variant was not measured on strided or padded 1x1
-      // kernels.
-      {kOther1x1, 0, kAny, 0, kAny, 0, kAny, 1, false, nullptr},
-      {kPw, 128, kAny, 128, 768, 0, kAny, 32, false, kAmd},
-      {kPw, 192, kAny, 128, 1536, 24, kAny, 1, false, kAmd},
-      {kOther, 192, 16384, 48, kAny, 0, kAny, 32, false, kAmdU},
-      {kOther, 384, kAny, 0, kAny, 0, 4096, 1, true, kAmd},
+      {kPw, 32, 3072, 24, 1536, 0, 1536, 32, false, kSg32U},
+      {kPw, 32, 3072, 24, 768, 0, 1024, 1, false, kSg32},
+      {kOther, 128, 12288, 48, 1536, 24, 65536, 32, false, kSg32U},
+      {kOther, 128, 1536, 64, 256, 512, 16384, 1, false, kSg32},
   };
   return rules;
 }
 
 const std::vector<Conv2dWmmaRule>& xe2_rules() {
   static const std::vector<Conv2dWmmaRule> rules = {
-      {kOther, 0, 512, 0, kAny, 0, kAny, 16, false, kXe2U},
-      {kPw, 24, 512, 24, kAny, 0, kAny, 16, false, kXe2U},
-      {kOther, 384, kAny, 0, kAny, 0, 65536, 16, false, kXe2U},
-      {kPw, 256, kAny, 0, kAny, 0, 1536, 16, false, kXe2U},
+      {kOther, 64, 24576, 32, 3072, 24, 65536, 16, false, kSg16U},
+      {kPw, 32, 3072, 24, 3072, 0, 6144, 16, false, kSg16U},
   };
   return rules;
 }
 
 const std::vector<Conv2dWmmaRule>& nvidia_rules() {
   static const std::vector<Conv2dWmmaRule> rules = {
-      {kPw, 192, kAny, 192, kAny, 0, 96, 1, false, kNv},
-      {kOther, 0, 1024, 24, kAny, 1024, kAny, 1, false, kNv},
-      {kPw, 96, kAny, 128, 768, 256, kAny, 1, false, kNv},
-      {kPw, 768, kAny, 0, 256, 0, kAny, 1, false, kNv},
-      {kOther, 192, kAny, 0, kAny, 0, 1024, 1, false, kNv},
+      {kOther, 64, 12288, 48, 3072, 24, 1024, 32, false, kSg32U},
+      {kPw, 128, 3072, 48, 3072, 0, 6144, 1, false, kSg32},
+      {kOther, 24, 1536, 32, 384, 512, 65536, 1, false, kSg32},
   };
   return rules;
 }
 
 bool rule_matches(const Conv2dWmmaRule& rule, const Conv2dWmmaShape& shape) {
-  const bool kernel_1x1 = shape.kernel_h == 1 && shape.kernel_w == 1;
-  switch (rule.kind) {
-    case Conv2dWmmaKind::kPointwise:
-      if (!shape.pointwise()) {
-        return false;
-      }
-      break;
-    case Conv2dWmmaKind::kOther:
-      if (shape.pointwise()) {
-        return false;
-      }
-      break;
-    case Conv2dWmmaKind::kOtherKernel1x1:
-      if (shape.pointwise() || !kernel_1x1) {
-        return false;
-      }
-      break;
-  }
-  return shape.K() >= rule.k_min && shape.K() < rule.k_max &&
+  return (rule.kind == Conv2dWmmaKind::kPointwise) == shape.pointwise() &&
+      shape.K() >= rule.k_min && shape.K() < rule.k_max &&
       shape.N() >= rule.n_min && shape.N() < rule.n_max &&
       shape.M() >= rule.m_min && shape.M() < rule.m_max &&
       shape.in_channels % rule.in_channels_divisor == 0 &&
@@ -183,13 +143,13 @@ const char* conv2d_wmma_family_name(const Conv2dWmmaFamily family) {
 
 uint32_t Conv2dWmmaVariant::shared_bytes() const {
   // conv2d_wmma.glsl: one pool of uvec4 (8 fp16) holding two A and two B
-  // tiles, then the result tile in the accumulator type.
+  // tiles, then the fp32 result tile.
   const uint32_t a_slice =
       frag_layout ? tile_m * (tile_k / 8) : tile_m * ((tile_k + 8) / 8);
   const uint32_t b_slice =
       frag_layout ? tile_k * (tile_n / 8) : tile_k * ((tile_n + 8) / 8);
   const uint32_t pool_ab = 2 * a_slice + 2 * b_slice;
-  const uint32_t pool_c = tile_m * tile_n / (acc_fp32 ? 4 : 8);
+  const uint32_t pool_c = tile_m * tile_n / 4;
   return 16 * std::max(pool_ab, pool_c);
 }
 
@@ -237,11 +197,12 @@ bool conv2d_wmma_variant_fits(
     const Conv2dWmmaLimits& limits,
     const Conv2dWmmaShape& shape,
     const Conv2dWmmaVariant& variant) {
-  const CoopmatComponentType result = variant.acc_fp32
-      ? CoopmatComponentType::kFp32
-      : CoopmatComponentType::kFp16;
   if (!has_fp16_shape(
-          device, variant.mma_m, variant.mma_n, variant.mma_k, result) ||
+          device,
+          variant.mma_m,
+          variant.mma_n,
+          variant.mma_k,
+          CoopmatComponentType::kFp32) ||
       !subgroup_size_available(device, variant.subgroup_size)) {
     return false;
   }
@@ -300,9 +261,6 @@ const Conv2dWmmaVariant* select_conv2d_wmma_variant(
   for (const Conv2dWmmaRule& rule : rules) {
     if (!rule_matches(rule, shape)) {
       continue;
-    }
-    if (rule.kernel_base == nullptr) {
-      return nullptr;
     }
     const Conv2dWmmaVariant* variant = conv2d_wmma_variant(rule.kernel_base);
     if (variant != nullptr &&

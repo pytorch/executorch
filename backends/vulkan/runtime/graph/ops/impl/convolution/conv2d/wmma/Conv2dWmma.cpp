@@ -11,6 +11,7 @@
 #include <executorch/backends/vulkan/runtime/graph/ops/DynamicDispatchNode.h>
 #include <executorch/backends/vulkan/runtime/graph/ops/impl/Common.h>
 #include <executorch/backends/vulkan/runtime/graph/ops/impl/convolution/Convolution.h>
+#include <executorch/backends/vulkan/runtime/graph/ops/impl/convolution/conv2d/winograd/Conv2dWinograd.h>
 #include <executorch/backends/vulkan/runtime/graph/ops/impl/gemm/linear/qw/wmma/WmmaLinear.h>
 #include <executorch/backends/vulkan/runtime/graph/ops/impl/utils/KernelUtils.h>
 #include <executorch/backends/vulkan/runtime/graph/ops/utils/ShaderNameUtils.h>
@@ -375,6 +376,24 @@ bool try_add_conv2d_wmma_node(
   const Conv2dWmmaVariant* variant =
       select_conv2d_wmma_variant(device, conv2d_wmma_limits(graph), *shape);
   if (variant == nullptr) {
+    return false;
+  }
+  // A convolution the existing routing gives to Winograd keeps it.
+  const Kernel2dParams kernel_params = create_kernel2d_params(
+      graph,
+      args.at(1),
+      /*kernel_size_only = */ false,
+      args.at(3),
+      args.at(4),
+      args.at(5));
+  if (pick_conv2d_winograd_config(
+          graph,
+          args.at(0),
+          args.at(1),
+          args.back(),
+          kernel_params,
+          graph.get_bool(args.at(6)),
+          graph.get_int(args.at(8)))) {
     return false;
   }
   add_conv2d_wmma_node(graph, args, epilogue, *variant);

@@ -21,8 +21,11 @@
  *   (oy * stride_h - padding_h + ty * dilation_h,
  *    ox * stride_w - padding_w + tx * dilation_w)
  * with zeros outside the input, in channels at or above in_channels and past
- * the last tap. B is the weight prepacked by pack_conv2d_wmma_weight in whole
- * K steps of that order, zero past the last tap.
+ * the last tap. No branch or select tests a loaded input texel: the zeroing is
+ * a mask computed from coordinates and applied when the texel is stored to
+ * shared memory, so the matrix step does not wait for the fetch. B is the
+ * weight prepacked by pack_conv2d_wmma_weight in whole K steps of that order,
+ * zero past the last tap.
  *
  * Each work group computes a WG_TILE_M (pixels) x WG_TILE_N (channels) output
  * tile. gl_WorkGroupID.x is the channel tile; the pixel tile is
@@ -31,29 +34,23 @@
  *
  * Loop structure: double-buffered, prefetch-peeled. The prologue stages K step
  * 0 in shared memory; each iteration does barrier -> fetch(next) -> MMA(cur)
- * -> store(next). After the last MMA the accumulators are stored to shared
- * memory in their own type, and the work group reads them back to add the
- * bias, apply the epilogue and store the texels inside the output. The
- * epilogue computes in f16 on the f16 value of the convolution plus its bias,
- * as in the other fp16 conv2d shaders, so a fused residual or activation sees
- * what the output tensor of the unfused convolution holds.
+ * -> store(next). The accumulators are fp32. After the last MMA they are
+ * stored to shared memory, and the work group reads them back to add the bias
+ * in fp32, round the sum to f16 once, apply the epilogue and store the texels
+ * inside the output. The epilogue computes in f16 on that f16 value, as in
+ * the other fp16 conv2d shaders, so a fused residual or activation sees what
+ * the output tensor of the unfused convolution holds.
  *
  * Rows past the last pixel read the last pixel, and weight texels past the
  * last output-channel texel read the last one, so the K loop has no bounds
  * test on M or N; the output stage does not store those rows and columns.
  *
- * Feature defines (yaml parameters, all default off):
- *   ACC_FP32     fp32 accumulator; the bias is added in fp32 too, and the sum
- *                is rounded to f16 once
- *   ASYNC_A      no branch or select on a loaded input texel: the zeroing of a
- *                gathered texel is a mask computed from coordinates and
- *                applied when the texel is stored to shared memory, so the
- *                matrix step does not wait for the fetch
+ * Feature defines (yaml parameters, both default off):
  *   FRAG_LAYOUT  fragment-contiguous shared memory without padding, for
  *                MMA_M = 8 devices; requires MMA_K == MMA_N == 16
- *   TAP_UNIFORM  with ASYNC_A, in_channels % WG_TILE_K == 0: every K step lies
- *                in one kernel tap and every channel is live, so the tap
- *                offset and validity are computed once per K step
+ *   TAP_UNIFORM  in_channels % WG_TILE_K == 0: every K step lies in one kernel
+ *                tap and every channel is live, so the tap offset and validity
+ *                are computed once per K step
  *
  * Preconditions (not checked in the shader), enforced by Conv2dWmma.cpp: batch
  * 1, groups 1, channels-packed texture3d input and output with the standard
@@ -73,17 +70,8 @@
 // mediump): the kernels are validated at highp.
 #define PRECISION highp
 
-// ACC_T is the type of the matrix accumulators and of the bias add; VEC4_T is
-// the texel type of conv2d_epilogue.glslh.
+// The texel type of conv2d_epilogue.glslh.
 #define VEC4_T f16vec4
-$if ACC_FP32:
-  #define ACC_FP32
-  #define ACC_T float
-$else:
-  #define ACC_T float16_t
-
-$if ASYNC_A:
-  #define ASYNC_A
 
 $if FRAG_LAYOUT:
   #define FRAG_LAYOUT
@@ -189,11 +177,7 @@ const uint BSH_SLICE = WG_TILE_K * B_STRIDE_VEC4;
 // (g * SG_GRID_Y + sg.y) * MMA_M + r holding row r of accumulator block g of
 // the subgroups in grid row sg.y. Conv2dWmmaVariant::shared_bytes() mirrors
 // its size.
-#ifdef ACC_FP32
 const uint ACC_PER_VEC4 = 4u;
-#else
-const uint ACC_PER_VEC4 = 8u;
-#endif
 const uint BAND_ROWS = SG_GRID_Y * MMA_M;
 const uint C_ROW_VEC4 = WG_TILE_N / ACC_PER_VEC4;
 const uint BSH_BASE = 2u * ASH_SLICE;
@@ -213,20 +197,11 @@ const uint B_COLS = WG_TILE_N / FP16_PER_VEC4;
 const uint B_ITEMS = WG_TILE_K * B_COLS;
 const uint B_PASSES = (B_ITEMS + WG_SIZE - 1u) / WG_SIZE;
 
-coopmat<ACC_T, gl_ScopeSubgroup, MMA_M, MMA_N, gl_MatrixUseAccumulator>
+coopmat<float, gl_ScopeSubgroup, MMA_M, MMA_N, gl_MatrixUseAccumulator>
     result[MMAS_PER_SG_M][MMAS_PER_SG_N];
 
-#ifdef ASYNC_A
 // The zeroing of each fetched A item's four packed words, applied by store_ab.
 uvec4 g_a_mask[A_PASSES];
-#define A_STAGED(p) (temp_a[p] & g_a_mask[p])
-#else
-#define A_STAGED(p) (temp_a[p])
-#endif
-
-#if defined(TAP_UNIFORM) && !defined(ASYNC_A)
-#error "TAP_UNIFORM requires ASYNC_A"
-#endif
 
 uvec4 pack_f16x8(const f16vec4 lo, const f16vec4 hi) {
   return uvec4(
@@ -237,7 +212,8 @@ uvec4 pack_f16x8(const f16vec4 lo, const f16vec4 hi) {
 }
 
 // Fixed per invocation and pass: the A item's pixel (as the input position of
-// its tap 0) and column, and the B item's tile-local K entry and column.
+// its tap 0) and column, whether the pass has an A item for the invocation,
+// and the B item's tile-local K entry and column.
 struct StagingMap {
   ivec2 a_pos[A_PASSES];
   bool a_row_ok[A_PASSES];
@@ -273,12 +249,12 @@ void make_staging_map(
   }
 }
 
-#ifdef ASYNC_A
+#ifndef TAP_UNIFORM
 // Texel k4 of the gathered row whose tap 0 reads `origin`, fetched at a
 // clamped position without a select on the loaded value; `mask` zeroes its two
 // packed words outside the input, past the last tap and in channels at or
 // above in_channels.
-f16vec4 fetch_in_async(const ivec2 origin, const uint k4, out uvec2 mask) {
+f16vec4 fetch_in(const ivec2 origin, const uint k4, out uvec2 mask) {
   const uint tap = k4 / C4;
   const uint c4 = k4 - tap * C4;
   const uint ty = tap / kernel_w;
@@ -293,23 +269,6 @@ f16vec4 fetch_in_async(const ivec2 origin, const uint k4, out uvec2 mask) {
   mask = uvec2(m.x | (m.y << 16u), m.z | (m.w << 16u));
   return f16vec4(
       texelFetch(t_in, ivec3(inside ? pos : ivec2(0), inside ? int(c4) : 0), 0));
-}
-#else
-// Texel k4 of the gathered row whose tap 0 reads `origin`: zero outside the
-// input, past the last tap and in channels at or above in_channels.
-f16vec4 fetch_in(const ivec2 origin, const uint k4) {
-  const uint tap = k4 / C4;
-  const uint c4 = k4 - tap * C4;
-  const uint ty = tap / kernel_w;
-  const ivec2 pos =
-      origin + ivec2((tap - ty * kernel_w) * dilation_w, ty * dilation_h);
-  const bool inside = tap < TAPS && uint(pos.x) < uint(in_sizes.x) &&
-      uint(pos.y) < uint(in_sizes.y);
-  const f16vec4 v = f16vec4(
-      texelFetch(t_in, ivec3(inside ? pos : ivec2(0), inside ? int(c4) : 0), 0));
-  const bvec4 lanes =
-      lessThan(uvec4(4u * c4) + uvec4(0u, 1u, 2u, 3u), uvec4(in_channels));
-  return inside ? mix(f16vec4(0), v, lanes) : f16vec4(0);
 }
 #endif
 
@@ -335,7 +294,7 @@ void load_a(
   const bool tu_live = tu_tap < TAPS;
 #endif
   [[unroll]] for (uint p = 0; p < A_PASSES; ++p) {
-#if defined(TAP_UNIFORM)
+#ifdef TAP_UNIFORM
     const ivec2 pos = map.a_pos[p] + tu_off;
     const bool inside =
         tu_live && all(lessThan(uvec2(pos), uvec2(in_sizes.xy)));
@@ -345,21 +304,13 @@ void load_a(
         f16vec4(texelFetch(t_in, ivec3(q, c4), 0)),
         f16vec4(texelFetch(t_in, ivec3(q, c4 + 1), 0)));
     g_a_mask[p] = uvec4(inside ? 0xFFFFFFFFu : 0u);
-#elif defined(ASYNC_A)
+#else
     const uint k4 = k_start / 4u + 2u * map.a_col[p];
     uvec2 mask0, mask1;
-    const f16vec4 v0 = fetch_in_async(map.a_pos[p], k4, mask0);
-    const f16vec4 v1 = fetch_in_async(map.a_pos[p], k4 + 1u, mask1);
+    const f16vec4 v0 = fetch_in(map.a_pos[p], k4, mask0);
+    const f16vec4 v1 = fetch_in(map.a_pos[p], k4 + 1u, mask1);
     temp[p] = pack_f16x8(v0, v1);
     g_a_mask[p] = uvec4(mask0, mask1);
-#else
-    if (map.a_row_ok[p]) {
-      const uint k4 = k_start / 4u + 2u * map.a_col[p];
-      temp[p] = pack_f16x8(
-          fetch_in(map.a_pos[p], k4), fetch_in(map.a_pos[p], k4 + 1u));
-    } else {
-      temp[p] = uvec4(0);
-    }
 #endif
   }
 }
@@ -384,8 +335,9 @@ void store_ab(
     const StagingMap map) {
   const uint tid = gl_LocalInvocationID.x;
   [[unroll]] for (uint p = 0; p < A_PASSES; ++p) {
-    if (A_ITEMS % WG_SIZE == 0u || p * WG_SIZE + tid < A_ITEMS) {
-      sh[slice * ASH_SLICE + A_SH_IDX(map.a_m[p], map.a_col[p])] = A_STAGED(p);
+    if (A_ITEMS % WG_SIZE == 0u || map.a_row_ok[p]) {
+      sh[slice * ASH_SLICE + A_SH_IDX(map.a_m[p], map.a_col[p])] =
+          temp_a[p] & g_a_mask[p];
     }
   }
   [[unroll]] for (uint p = 0; p < B_PASSES; ++p) {
@@ -469,20 +421,12 @@ void drain(
     const uint n4 = n4_start + lc4;
     if (m < M && n4 < N4) {
       const uint h = cr * WG_TILE_N + lc4 * 4u;
-#ifdef ACC_FP32
       // round_to_f16 (defined with t_out) rounds to the nearest f16, ties to
       // even, whatever the device does in an f32 to f16 conversion, which is
       // then exact.
       const VEC4_T v = VEC4_T(round_to_f16(
           uintBitsToFloat(sh[h / ACC_PER_VEC4]) +
           texelFetch(t_bias, ivec2(n4, 0), 0)));
-#else
-      const uvec4 q = sh[h / ACC_PER_VEC4];
-      const bool hi = (h % ACC_PER_VEC4) != 0u;
-      VEC4_T v = VEC4_T(
-          unpackFloat2x16(hi ? q.z : q.x), unpackFloat2x16(hi ? q.w : q.y));
-      v += VEC4_T(texelFetch(t_bias, ivec2(n4, 0), 0));
-#endif
       const vec4 scale =
           has_scale ? texelFetch(t_scale, ivec2(n4, 0), 0) : vec4(1);
       const ivec3 pos = ivec3(m % W_out, m / W_out, n4);
@@ -512,7 +456,7 @@ void main() {
   [[unroll]] for (uint i = 0; i < MMAS_PER_SG_M; ++i) {
     [[unroll]] for (uint j = 0; j < MMAS_PER_SG_N; ++j) {
       result[i][j] = coopmat<
-          ACC_T,
+          float,
           gl_ScopeSubgroup,
           MMA_M,
           MMA_N,

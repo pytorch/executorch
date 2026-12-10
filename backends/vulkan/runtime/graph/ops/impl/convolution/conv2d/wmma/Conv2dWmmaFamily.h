@@ -36,10 +36,9 @@ constexpr uint32_t kVendorIdAmd = 0x1002;
 constexpr uint32_t kDriverIdMesaRadv = 3;
 
 // All three families need fp16 A and B with an fp32 result at subgroup scope
-// (the rules select fp32-accumulator variants only), and the logical-device
-// state the linear families need. The keys do not separate the generation a
-// family was developed on from other generations of the vendor with the same
-// signature.
+// (every variant accumulates in fp32), and the logical-device state the linear
+// families need. The keys do not separate the generation a family was
+// developed on from other generations of the vendor with the same signature.
 enum class Conv2dWmmaFamily {
   kNone,
   // AMD on RADV: 16x16x16, subgroup size 32 can be required. Developed on the
@@ -70,7 +69,6 @@ struct Conv2dWmmaVariant {
   uint32_t sg_grid_x;
   uint32_t sg_grid_y;
   uint32_t subgroup_size;
-  bool acc_fp32; // ACC_FP32
   bool frag_layout; // FRAG_LAYOUT
   bool tap_uniform; // TAP_UNIFORM: in_channels % tile_k == 0
 
@@ -145,15 +143,13 @@ bool conv2d_wmma_variant_fits(
     const Conv2dWmmaVariant& variant);
 
 // Which convolutions a rule covers. kPointwise: 1x1 kernel, stride 1, padding
-// 0. kOther: every other one. kOtherKernel1x1: those of kOther with a 1x1
-// kernel (strided or padded).
-enum class Conv2dWmmaKind { kPointwise, kOther, kOtherKernel1x1 };
+// 0. kOther: every other one.
+enum class Conv2dWmmaKind { kPointwise, kOther };
 
 constexpr int64_t kConv2dWmmaNoMax = INT64_MAX;
 
 // One rule: the shapes with min <= value < max for K, N and M (see
-// Conv2dWmmaShape) select `kernel_base`, or the existing routing where it is
-// null.
+// Conv2dWmmaShape) select `kernel_base`.
 struct Conv2dWmmaRule {
   Conv2dWmmaKind kind;
   int64_t k_min;
@@ -171,8 +167,7 @@ struct Conv2dWmmaRule {
 const std::vector<Conv2dWmmaRule>& conv2d_wmma_rules(Conv2dWmmaFamily family);
 
 // The variant of the first rule of `rules` that matches `shape` and whose
-// variant fits, or nullptr for the existing routing (a matching rule without a
-// variant, or no rule).
+// variant fits, or nullptr for the existing routing.
 const Conv2dWmmaVariant* select_conv2d_wmma_variant(
     const std::vector<Conv2dWmmaRule>& rules,
     const CoopmatDeviceKey& device,

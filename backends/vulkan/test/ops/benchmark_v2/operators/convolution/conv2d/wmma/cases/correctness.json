@@ -13,13 +13,7 @@
         "auto",
         {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32a"}},
         {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32au"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flau"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32au"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32a"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32a"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32a"}}
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32au"}}
       ]
     },
     "args_sweep": [
@@ -350,7 +344,7 @@
     ]
   },
   {
-    "name": "conv2d wmma correctness fp32 accumulator, fractional data",
+    "name": "conv2d wmma correctness fractional data",
     "operator": "aten.convolution.default",
     "target_ms": 100,
     "warmup_runs": 5,
@@ -362,10 +356,7 @@
       "v_ROUTE": [
         {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32a"}},
         {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32au"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32au"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32a"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32a"}}
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32au"}}
       ]
     },
     "args_sweep": [
@@ -432,7 +423,7 @@
     ]
   },
   {
-    "name": "conv2d wmma correctness fp32 accumulator, large magnitudes",
+    "name": "conv2d wmma correctness large magnitudes",
     "operator": "aten.convolution.default",
     "target_ms": 100,
     "warmup_runs": 5,
@@ -444,10 +435,7 @@
       "v_ROUTE": [
         {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32a"}},
         {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32au"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32au"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32a"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32a"}}
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32au"}}
       ]
     },
     "args_sweep": [
@@ -490,7 +478,7 @@
     ]
   },
   {
-    "name": "conv2d wmma correctness fp32 accumulator, cancellation",
+    "name": "conv2d wmma correctness cancellation",
     "operator": "aten.convolution.default",
     "target_ms": 100,
     "warmup_runs": 5,
@@ -502,10 +490,7 @@
       "v_ROUTE": [
         {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32a"}},
         {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32au"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32au"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32a"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32a"}}
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32au"}}
       ]
     },
     "args_sweep": [
@@ -561,13 +546,7 @@
         "auto",
         {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32a"}},
         {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32au"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flau"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32au"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32a"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32a"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32a"}}
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32au"}}
       ]
     },
     "args_sweep": [
@@ -615,13 +594,7 @@
         "auto",
         {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32a"}},
         {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32au"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flau"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32au"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32a"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32a"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32a"}}
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32au"}}
       ]
     },
     "args_sweep": [
@@ -790,13 +763,7 @@
       "v_ROUTE": [
         {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32a"}},
         {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32au"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flau"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32au"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32a"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32a"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32"}},
-        {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32a"}}
+        {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32au"}}
       ]
     },
     "args_sweep": [
@@ -887,42 +854,6 @@
     ]
   },
   {
-    "name": "conv2d wmma dynamic_resize across the y work group limit conv2d_wmma_t16x32k16g11s32f32",
-    "check": "operator_dynamic_resize",
-    "parameters": {
-      "operator_case": {
-        "name": "conv2d wmma dynamic_resize across the y work group limit conv2d_wmma_t16x32k16g11s32f32 operator",
-        "operator": "aten.convolution.default",
-        "target_ms": 100,
-        "warmup_runs": 1,
-        "benchmark_runs": 1,
-        "max_dispatches": 200,
-        "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
-        "route": {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32"}},
-        "args_sweep": [
-          [
-            {"tensor": {"name": "input", "sizes": [1, 16, 1449, 1448], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
-            {"tensor": {"name": "weight", "sizes": [8, 16, 1, 1], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
-            {"tensor": {"name": "bias", "sizes": [8], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
-            {"int_list": [1, 1]},
-            {"int_list": [0, 0]},
-            {"int_list": [1, 1]},
-            {"bool": false},
-            {"int_list": [0, 0]},
-            {"int": 1},
-            {"tensor": {"name": "output", "sizes": [1, 8, 1449, 1448], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"fill": 0}}}
-          ]
-        ]
-      },
-      "output_name": "output"
-    },
-    "validation_steps": [
-      {"tensor_sizes": {"input": [1, 16, 1449, 1448]}, "expected_output_sizes": [1, 8, 1449, 1448]},
-      {"tensor_sizes": {"input": [1, 16, 64, 64]}, "expected_output_sizes": [1, 8, 64, 64]},
-      {"tensor_sizes": {"input": [1, 16, 1449, 1448]}, "expected_output_sizes": [1, 8, 1449, 1448]}
-    ]
-  },
-  {
     "name": "conv2d wmma family route pointwise 256 to 256",
     "check": "conv2d_wmma_family_route",
     "parameters": {
@@ -951,7 +882,7 @@
         ]
       },
       "output_name": "output",
-      "expected_kernels": {"amd": "conv2d_wmma_", "xe2": "conv2d_wmma_", "nvidia": "conv2d_wmma_"}
+      "expected_kernels": {"amd": "conv2d_wmma_t32x64k32g21s32f32au_half", "xe2": "conv2d_wmma_t32x64k16g42s16m8flf32au_half", "nvidia": "conv2d_wmma_t32x64k32g21s32f32a_half"}
     },
     "validation_steps": [
       {"tensor_sizes": {"input": [1, 256, 8, 8]}, "expected_output_sizes": [1, 256, 8, 8]},
@@ -989,7 +920,7 @@
         ]
       },
       "output_name": "output",
-      "expected_kernels": {"amd": "conv2d_wmma_", "xe2": "conv2d_wmma_", "nvidia": "conv2d_wmma_"}
+      "expected_kernels": {"amd": "conv2d_wmma_t32x64k32g21s32f32au_half", "xe2": "conv2d_wmma_t32x64k16g42s16m8flf32au_half", "nvidia": "conv2d_wmma_t32x64k32g21s32f32au_half"}
     },
     "validation_steps": [
       {"tensor_sizes": {"input": [1, 64, 16, 16]}, "expected_output_sizes": [1, 64, 16, 16]},
@@ -1035,7 +966,7 @@
         ]
       },
       "output_name": "output",
-      "expected_kernels": {"amd": "conv2d_wmma_", "xe2": "conv2d_wmma_", "nvidia": "conv2d_wmma_"}
+      "expected_kernels": {"amd": "conv2d_wmma_t32x64k32g21s32f32au_half", "xe2": "conv2d_wmma_t32x64k16g42s16m8flf32au_half", "nvidia": "conv2d_wmma_t32x64k32g21s32f32au_half"}
     },
     "validation_steps": [
       {"tensor_sizes": {"input": [1, 64, 16, 16], "residual": [1, 64, 16, 16]}, "expected_output_sizes": [1, 64, 16, 16]},
@@ -1073,9 +1004,174 @@
         ]
       },
       "output_name": "output",
-      "expected_kernels": {"xe2": "conv2d_wmma_"}
+      "expected_kernels": {"xe2": "conv2d_wmma_t32x64k16g42s16m8flf32au_half", "nvidia": "conv2d_wmma_t32x64k32g21s32f32au_half"}
     },
     "validation_steps": [{"tensor_sizes": {"input": [1, 64, 16, 16]}, "expected_output_sizes": [1, 64, 8, 8]}]
+  },
+  {
+    "name": "conv2d wmma family route pointwise 48 to 64",
+    "check": "conv2d_wmma_family_route",
+    "parameters": {
+      "operator_case": {
+        "name": "conv2d wmma family route pointwise 48 to 64 operator",
+        "operator": "aten.convolution.default",
+        "target_ms": 100,
+        "warmup_runs": 1,
+        "benchmark_runs": 1,
+        "max_dispatches": 200,
+        "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+        "route": "auto",
+        "args_sweep": [
+          [
+            {"tensor": {"name": "input", "sizes": [1, 48, 8, 8], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+            {"tensor": {"name": "weight", "sizes": [64, 48, 1, 1], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+            {"tensor": {"name": "bias", "sizes": [64], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+            {"int_list": [1, 1]},
+            {"int_list": [0, 0]},
+            {"int_list": [1, 1]},
+            {"bool": false},
+            {"int_list": [0, 0]},
+            {"int": 1},
+            {"tensor": {"name": "output", "sizes": [1, 64, 8, 8], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"fill": 0}}}
+          ]
+        ]
+      },
+      "output_name": "output",
+      "expected_kernels": {"amd": "conv2d_wmma_t32x64k32g21s32f32a_half", "xe2": "conv2d_wmma_t32x64k16g42s16m8flf32au_half"}
+    },
+    "validation_steps": [{"tensor_sizes": {"input": [1, 48, 8, 8]}, "expected_output_sizes": [1, 64, 8, 8]}]
+  },
+  {
+    "name": "conv2d wmma family route 3x3 24 to 64",
+    "check": "conv2d_wmma_family_route",
+    "parameters": {
+      "operator_case": {
+        "name": "conv2d wmma family route 3x3 24 to 64 operator",
+        "operator": "aten.convolution.default",
+        "target_ms": 100,
+        "warmup_runs": 1,
+        "benchmark_runs": 1,
+        "max_dispatches": 200,
+        "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+        "route": "auto",
+        "args_sweep": [
+          [
+            {"tensor": {"name": "input", "sizes": [1, 24, 24, 24], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+            {"tensor": {"name": "weight", "sizes": [64, 24, 3, 3], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+            {"tensor": {"name": "bias", "sizes": [64], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+            {"int_list": [1, 1]},
+            {"int_list": [1, 1]},
+            {"int_list": [1, 1]},
+            {"bool": false},
+            {"int_list": [0, 0]},
+            {"int": 1},
+            {"tensor": {"name": "output", "sizes": [1, 64, 24, 24], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"fill": 0}}}
+          ]
+        ]
+      },
+      "output_name": "output",
+      "expected_kernels": {"amd": "conv2d_wmma_t32x64k32g21s32f32a_half", "nvidia": "conv2d_wmma_t32x64k32g21s32f32a_half"}
+    },
+    "validation_steps": [{"tensor_sizes": {"input": [1, 24, 24, 24]}, "expected_output_sizes": [1, 64, 24, 24]}]
+  },
+  {
+    "name": "conv2d wmma family route 3x3 192 to 224 at 35x35 keeps winograd",
+    "check": "conv2d_wmma_family_route",
+    "parameters": {
+      "operator_case": {
+        "name": "conv2d wmma family route 3x3 192 to 224 at 35x35 keeps winograd operator",
+        "operator": "aten.convolution.default",
+        "target_ms": 100,
+        "warmup_runs": 1,
+        "benchmark_runs": 1,
+        "max_dispatches": 200,
+        "validation_method": {"function": "is_close", "atol": 0.1, "rtol": 0.02},
+        "route": "auto",
+        "args_sweep": [
+          [
+            {"tensor": {"name": "input", "sizes": [1, 192, 35, 35], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"rand_uniform_float": [-1, 1]}}},
+            {"tensor": {"name": "weight", "sizes": [224, 192, 3, 3], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_float": [-0.03, 0.03]}}},
+            {"tensor": {"name": "bias", "sizes": [224], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_float": [-1, 1]}}},
+            {"int_list": [1, 1]},
+            {"int_list": [1, 1]},
+            {"int_list": [1, 1]},
+            {"bool": false},
+            {"int_list": [0, 0]},
+            {"int": 1},
+            {"tensor": {"name": "output", "sizes": [1, 224, 35, 35], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"fill": 0}}}
+          ]
+        ]
+      },
+      "output_name": "output",
+      "expected_kernels": {"amd": "conv2d_winograd_", "xe2": "conv2d_winograd_", "nvidia": "conv2d_winograd_"}
+    },
+    "validation_steps": [{"tensor_sizes": {"input": [1, 192, 35, 35]}, "expected_output_sizes": [1, 224, 35, 35]}]
+  },
+  {
+    "name": "conv2d wmma family route 3x3 128 to 128 at 32x32 keeps winograd",
+    "check": "conv2d_wmma_family_route",
+    "parameters": {
+      "operator_case": {
+        "name": "conv2d wmma family route 3x3 128 to 128 at 32x32 keeps winograd operator",
+        "operator": "aten.convolution.default",
+        "target_ms": 100,
+        "warmup_runs": 1,
+        "benchmark_runs": 1,
+        "max_dispatches": 200,
+        "validation_method": {"function": "is_close", "atol": 0.1, "rtol": 0.02},
+        "route": "auto",
+        "args_sweep": [
+          [
+            {"tensor": {"name": "input", "sizes": [1, 128, 32, 32], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"rand_uniform_float": [-1, 1]}}},
+            {"tensor": {"name": "weight", "sizes": [128, 128, 3, 3], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_float": [-0.03, 0.03]}}},
+            {"tensor": {"name": "bias", "sizes": [128], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_float": [-1, 1]}}},
+            {"int_list": [1, 1]},
+            {"int_list": [1, 1]},
+            {"int_list": [1, 1]},
+            {"bool": false},
+            {"int_list": [0, 0]},
+            {"int": 1},
+            {"tensor": {"name": "output", "sizes": [1, 128, 32, 32], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"fill": 0}}}
+          ]
+        ]
+      },
+      "output_name": "output",
+      "expected_kernels": {"amd": "conv2d_winograd_", "xe2": "conv2d_winograd_", "nvidia": "conv2d_winograd_"}
+    },
+    "validation_steps": [{"tensor_sizes": {"input": [1, 128, 32, 32]}, "expected_output_sizes": [1, 128, 32, 32]}]
+  },
+  {
+    "name": "conv2d wmma family route 3x3 128 to 128 at 31x31",
+    "check": "conv2d_wmma_family_route",
+    "parameters": {
+      "operator_case": {
+        "name": "conv2d wmma family route 3x3 128 to 128 at 31x31 operator",
+        "operator": "aten.convolution.default",
+        "target_ms": 100,
+        "warmup_runs": 1,
+        "benchmark_runs": 1,
+        "max_dispatches": 200,
+        "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+        "route": "auto",
+        "args_sweep": [
+          [
+            {"tensor": {"name": "input", "sizes": [1, 128, 31, 31], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+            {"tensor": {"name": "weight", "sizes": [128, 128, 3, 3], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+            {"tensor": {"name": "bias", "sizes": [128], "dtype": "float16", "storage": "constant", "layout": "channels", "data": {"rand_uniform_int": [-1, 1]}}},
+            {"int_list": [1, 1]},
+            {"int_list": [1, 1]},
+            {"int_list": [1, 1]},
+            {"bool": false},
+            {"int_list": [0, 0]},
+            {"int": 1},
+            {"tensor": {"name": "output", "sizes": [1, 128, 31, 31], "dtype": "float16", "storage": "texture3d", "layout": "channels", "data": {"fill": 0}}}
+          ]
+        ]
+      },
+      "output_name": "output",
+      "expected_kernels": {"amd": "conv2d_wmma_t32x64k32g21s32f32au_half", "xe2": "conv2d_wmma_t32x64k16g42s16m8flf32au_half", "nvidia": "conv2d_wmma_t32x64k32g21s32f32au_half"}
+    },
+    "validation_steps": [{"tensor_sizes": {"input": [1, 128, 31, 31]}, "expected_output_sizes": [1, 128, 31, 31]}]
   },
   {
     "name": "conv2d wmma family route single-channel weight is depthwise",
@@ -1194,13 +1290,7 @@
             "auto",
             {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32a"}},
             {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32au"}},
-            {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flau"}},
-            {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32au"}},
-            {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32a"}},
-            {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32"}},
-            {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32a"}},
-            {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32"}},
-            {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32a"}}
+            {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32au"}}
           ]
         },
         "args_sweep": [
@@ -1256,13 +1346,7 @@
             "auto",
             {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32a"}},
             {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32au"}},
-            {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flau"}},
-            {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32au"}},
-            {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32a"}},
-            {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32"}},
-            {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32a"}},
-            {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32"}},
-            {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32a"}}
+            {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32au"}}
           ]
         },
         "args_sweep": [
@@ -1309,13 +1393,7 @@
             "auto",
             {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32a"}},
             {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32au"}},
-            {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flau"}},
-            {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32au"}},
-            {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32a"}},
-            {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32"}},
-            {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32a"}},
-            {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32"}},
-            {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32a"}}
+            {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32au"}}
           ]
         },
         "args_sweep": [
@@ -1362,13 +1440,7 @@
             "auto",
             {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32a"}},
             {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k32g21s32f32au"}},
-            {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flau"}},
-            {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32au"}},
-            {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32a"}},
-            {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32"}},
-            {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32a"}},
-            {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32"}},
-            {"name": "wmma", "options": {"variant": "conv2d_wmma_t16x32k16g11s32f32a"}}
+            {"name": "wmma", "options": {"variant": "conv2d_wmma_t32x64k16g42s16m8flf32au"}}
           ]
         },
         "args_sweep": [

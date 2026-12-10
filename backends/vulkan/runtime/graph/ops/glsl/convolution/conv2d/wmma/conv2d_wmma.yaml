@@ -10,8 +10,9 @@
 #
 # Name:
 # t<WG_TILE_M>x<WG_TILE_N>k<WG_TILE_K>g<SG_GRID_X><SG_GRID_Y>s<SUBGROUP_SIZE>
-# followed by m8 (MMA_M = 8), fl (FRAG_LAYOUT), f32 (ACC_FP32), a (ASYNC_A) and
-# u (TAP_UNIFORM). The dtype suffix comes from generate_variant_forall.
+# followed by m8 (MMA_M = 8), fl (FRAG_LAYOUT), f32a (fp32 accumulators, input
+# zeroing by mask: every variant) and u (TAP_UNIFORM). The dtype suffix comes
+# from generate_variant_forall.
 
 conv2d_wmma:
   parameter_names_with_default_values:
@@ -25,8 +26,6 @@ conv2d_wmma:
     SG_GRID_X: 2
     SG_GRID_Y: 1
     SUBGROUP_SIZE: 32
-    ACC_FP32: false
-    ASYNC_A: false
     FRAG_LAYOUT: false
     TAP_UNIFORM: false
   # The kernels are fp16 only, with texture3d input and output.
@@ -34,62 +33,18 @@ conv2d_wmma:
     DTYPE:
       - VALUE: half
   shader_variants:
-    # AMD on RADV: subgroup 32 (the default is 64), MMA 16x16x16, K step 32.
+    # MMA 16x16x16, subgroup size 32, K step 32: the AMD and NVIDIA families.
     - NAME: conv2d_wmma_t32x64k32g21s32f32a
       WG_TILE_K: 32
-      ACC_FP32: true
-      ASYNC_A: true
     - NAME: conv2d_wmma_t32x64k32g21s32f32au
       WG_TILE_K: 32
-      ACC_FP32: true
-      ASYNC_A: true
       TAP_UNIFORM: true
-    # Intel Xe2: subgroup 16, MMA 8x16x16 (the only fp16 shape Xe2 exposes),
+    # MMA 8x16x16 (the only fp16 shape Intel Xe2 exposes), subgroup size 16,
     # fragment-contiguous shared memory.
-    - NAME: conv2d_wmma_t32x64k16g42s16m8flau
-      MMA_M: 8
-      SG_GRID_X: 4
-      SG_GRID_Y: 2
-      SUBGROUP_SIZE: 16
-      ASYNC_A: true
-      FRAG_LAYOUT: true
-      TAP_UNIFORM: true
     - NAME: conv2d_wmma_t32x64k16g42s16m8flf32au
       MMA_M: 8
       SG_GRID_X: 4
       SG_GRID_Y: 2
       SUBGROUP_SIZE: 16
-      ACC_FP32: true
-      ASYNC_A: true
       FRAG_LAYOUT: true
       TAP_UNIFORM: true
-    - NAME: conv2d_wmma_t32x64k16g42s16m8flf32a
-      MMA_M: 8
-      SG_GRID_X: 4
-      SG_GRID_Y: 2
-      SUBGROUP_SIZE: 16
-      ACC_FP32: true
-      ASYNC_A: true
-      FRAG_LAYOUT: true
-    # NVIDIA: subgroup 32, MMA 16x16x16, K step 16, one subgroup per work
-    # group.
-    - NAME: conv2d_wmma_t16x32k16g11s32
-      WG_TILE_M: 16
-      WG_TILE_N: 32
-      SG_GRID_X: 1
-    - NAME: conv2d_wmma_t16x32k16g11s32a
-      WG_TILE_M: 16
-      WG_TILE_N: 32
-      SG_GRID_X: 1
-      ASYNC_A: true
-    - NAME: conv2d_wmma_t16x32k16g11s32f32
-      WG_TILE_M: 16
-      WG_TILE_N: 32
-      SG_GRID_X: 1
-      ACC_FP32: true
-    - NAME: conv2d_wmma_t16x32k16g11s32f32a
-      WG_TILE_M: 16
-      WG_TILE_N: 32
-      SG_GRID_X: 1
-      ACC_FP32: true
-      ASYNC_A: true
