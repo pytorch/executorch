@@ -122,6 +122,9 @@ class Package {
   std::optional<int64_t> metadata_int(const std::string& name) const;
   std::optional<std::vector<int64_t>> metadata_ints(
       const std::string& name) const;
+  std::optional<std::string> metadata_string(const std::string& name) const;
+  std::optional<std::vector<std::string>> metadata_strings(
+      const std::string& name) const;
 
   // The annotations.json member's size in bytes; nullopt when the package has
   // none, so a feature can tell an older package from a broken one.
