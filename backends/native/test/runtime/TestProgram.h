@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <utility>
@@ -138,6 +139,19 @@ using TestArg = std::variant<
 // A one-method program assembled value by value; every node's output value
 // carries the node's name.
 class TestProgram {
+ private:
+  flatbuffers::Offset<fbs::TensorMeta> create_range_meta(
+      const std::vector<int64_t>& min,
+      const std::vector<int64_t>& max) {
+    std::vector<flatbuffers::Offset<fbs::Dim>> sizes;
+    sizes.reserve(min.size());
+    for (size_t i = 0; i < min.size(); ++i) {
+      sizes.push_back(fbs::CreateDim(builder_, min[i], max[i]));
+    }
+    return fbs::CreateTensorMeta(
+        builder_, fbs::ScalarType::FLOAT, builder_.CreateVector(sizes));
+  }
+
  public:
   void input(
       const std::string& name,
@@ -152,6 +166,41 @@ class TestProgram {
               fbs::CreatePackedQuantDirect(builder_, packed_codec).Union());
     placeholder(name, create_tensor_meta(builder_, dtype, shape, quant));
     inputs_.push_back(name);
+  }
+
+  // An F32 input whose dim i ranges from min[i] to max[i].
+  void dynamic_input(
+      const std::string& name,
+      const std::vector<int64_t>& min,
+      const std::vector<int64_t>& max) {
+    placeholder(name, create_range_meta(min, max));
+    inputs_.push_back(name);
+  }
+
+  // A call with an F32 output whose dim i ranges from min[i] to max[i].
+  void dynamic_call(
+      const std::string& name,
+      const char* target,
+      const std::vector<std::pair<std::string, TestArg>>& args,
+      const std::vector<int64_t>& min,
+      const std::vector<int64_t>& max) {
+    std::vector<flatbuffers::Offset<fbs::NamedArgument>> named;
+    named.reserve(args.size());
+    for (const auto& [arg_name, arg] : args) {
+      named.push_back(fbs::CreateNamedArgumentDirect(
+          builder_, arg_name.c_str(), create_arg(arg)));
+    }
+    values_.push_back(fbs::CreateTensorValueDirect(
+        builder_, name.c_str(), create_range_meta(min, max)));
+    const std::vector<flatbuffers::Offset<fbs::Output>> outputs = {
+        fbs::CreateOutputDirect(builder_, name.c_str())};
+    nodes_.push_back(fbs::CreateNodeDirect(
+        builder_,
+        name.c_str(),
+        fbs::OpKind::CALL_FUNCTION,
+        target,
+        &named,
+        &outputs));
   }
 
   void buffer(
@@ -541,6 +590,12 @@ inline std::shared_ptr<const Package> make_float_constant_package(
           {kProgramEntry, program_bytes},
           {kSafeTensorsEntry, std::move(safetensors)},
       }))));
+}
+
+inline std::vector<float> iota_floats(size_t count, float start) {
+  std::vector<float> values(count);
+  std::iota(values.begin(), values.end(), start);
+  return values;
 }
 
 } // namespace ptn::testing

@@ -21,6 +21,11 @@ struct EngineFeatures {
   // EngineContext::export_constants and
   // EngineHost::create_context_sharing_constants.
   bool shares_constants = false;
+  // EngineHost::create_rows_buffer, and
+  // EngineExecutable::write_output_rows and read_input_rows.
+  bool rows_buffers = false;
+  // EngineExecutable::resize_input.
+  bool dynamic_shapes = false;
   // Packages whose constants are GGUF blocks (PackedQuant "gguf:*"). Not part
   // of any feature's contract: the contract runs every case with float
   // weights, and again with GGUF Q4_K weights on an engine that loads them.
