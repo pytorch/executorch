@@ -702,6 +702,7 @@ def export_dynamic_shape_cases(out_dir: str) -> None:
         k=LIN_ALT_K,
         group=LIN_ALT_GROUP,
     )
+    export_dynamic_linear_routes(out_dir)
     _export_static_linear(out_dir, 1, "static_linear_m1")
     _export_static_linear(out_dir, 32, "static_linear_m32")
     _export_dynamic_bk64_linear_cases(out_dir)
@@ -974,6 +975,51 @@ def _export_dynamic_linear(
         print(f"  golden {prefix} M={m}")
 
 
+# K = 1024 gives split-K four 256-deep K slices (it needs at least two).
+LIN_ROUTES_K = 1024
+LIN_ROUTES_N = 512
+LIN_ROUTES_MAXM = 300
+# M on both sides of each prefill route boundary: small-M GEMV (2..8), the
+# short-M split-K GEMM (9..64), split-K (65..256), the tiled GEMM above that,
+# and the M = 1 decode GEMV.
+LIN_ROUTES_M = (300, 256, 200, 65, 64, 25, 24, 20, 9, 8, 7, 2, 1)
+
+
+def export_dynamic_linear_routes(out_dir: str) -> None:
+    from executorch.backends.webgpu.test.ops.test_quantized_linear import (
+        _fp64_golden,
+        _make_quantized_model,
+    )
+
+    prefix = "dyn_linear_routes"
+    model = _make_quantized_model(LIN_ROUTES_K, LIN_ROUTES_N, LIN_GROUP)
+    m_dim = torch.export.Dim("m", min=1, max=LIN_ROUTES_MAXM)
+    ep = torch.export.export(
+        model,
+        (_ramp((LIN_ROUTES_MAXM, LIN_ROUTES_K)),),
+        dynamic_shapes=({0: m_dim},),
+    )
+    # A plain linear has no SymInt, so the graph only records the extra
+    # routes when asked to.
+    et = _lower_fully_delegated(
+        ep,
+        prefix,
+        compile_options={_Q4_DECODE_ROUTE_SPEC: True},
+        expect_q4_decode_route=True,
+    )
+    with open(os.path.join(out_dir, f"{prefix}.pte"), "wb") as f:
+        f.write(et.buffer)
+    for m in LIN_ROUTES_M:
+        xm = _ramp((m, LIN_ROUTES_K))
+        _fp64_golden(model, xm).astype("<f4").tofile(
+            os.path.join(out_dir, f"{prefix}.S{m}.golden.bin")
+        )
+        xm.numpy().astype("<f4").tofile(
+            os.path.join(out_dir, f"{prefix}.S{m}.input.bin")
+        )
+    print(f"Exported {prefix}.pte")
+
+
 def _export_dynamic_fp32_linear_case(
     out_dir: str,
     *,
@@ -1172,11 +1218,12 @@ def _export_dynamic_bk64_qkv_case(
     prefix: str,
     model: Bk64Qkv,
     live_m,
+    max_m: int = BK64_MAXM,
 ) -> None:
-    inputs = (_bk64_input(BK64_MAXM, BK64_K),)
+    inputs = (_bk64_input(max_m, BK64_K),)
     if model.separate_v_input:
         inputs += (torch.flip(inputs[0], dims=[-1]).contiguous(),)
-    m_dim = torch.export.Dim("m", min=1, max=BK64_MAXM)
+    m_dim = torch.export.Dim("m", min=1, max=max_m)
     dynamic_shapes = tuple({0: m_dim} for _ in inputs)
     ep = torch.export.export(model.eval(), inputs, dynamic_shapes=dynamic_shapes)
     if not any(node.target == torch.ops.aten.sym_size.int for node in ep.graph.nodes):
@@ -1210,6 +1257,15 @@ def _export_dynamic_bk64_qkv_cases(out_dir: str) -> None:
         "dyn_qkv_bk64",
         Bk64Qkv(),
         BK64_QKV_LIVE_M,
+    )
+    # A max M the fused kernel doesn't cover: the fusion starts inactive and its
+    # resize hook takes the fallback branch while the model loads.
+    _export_dynamic_bk64_qkv_case(
+        out_dir,
+        "dyn_qkv_bk64_maxm511",
+        Bk64Qkv(),
+        [511, 1],
+        max_m=511,
     )
     for prefix, model in (
         ("dyn_qkv_bk64_group32", Bk64Qkv(group=32)),
@@ -2124,6 +2180,9 @@ class TestDynamicShapeExport(unittest.TestCase):
                 "dyn_qkv_bk64_bias.pte",
                 "dyn_qkv_bk64_wrong_width.pte",
                 "dyn_qkv_bk64_different_input.pte",
+                "dyn_qkv_bk64_maxm511.pte",
+                "dyn_qkv_bk64_maxm511.S511.input.bin",
+                "dyn_qkv_bk64_maxm511.S1.q.bin",
                 "sdpa_k16_bad_cache_heads.pte",
                 "sdpa_k16_qwen3.pte",
                 "sdpa_k16_qwen3_near_scale.pte",

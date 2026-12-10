@@ -1,0 +1,11 @@
+base:
+  metadata: '{"get_bos_id": 124894, "get_eos_ids": [124900]}'
+
+model:
+  use_kv_cache: true
+  use_sdpa_with_kv_cache: false
+  dtype_override: bf16
+
+backend:
+  mlx:
+    enabled: true

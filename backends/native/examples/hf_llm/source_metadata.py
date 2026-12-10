@@ -15,9 +15,13 @@ import struct
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
-from httpx import TransportError
 from huggingface_hub import hf_hub_download, ModelInfo, ResolvedRevision
-from huggingface_hub.utils import HfHubHTTPError, HFValidationError, validate_repo_id
+from huggingface_hub.utils import (
+    HfHubHTTPError,
+    HFValidationError,
+    httpx,  # The Hub's transport: httpx on Hub 1.x, httpx2 on Hub 2.x.
+    validate_repo_id,
+)
 from transformers.utils.hub import extract_commit_hash, hf_api, resolve_revision
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -35,7 +39,7 @@ def resolve_hf_source(path: str) -> tuple[str | None, dict[str, str]]:
     if commit is None or not re.fullmatch(r"[0-9a-f]{40}", commit):
         try:
             config_path = hf_hub_download(path, "config.json", revision=revision)
-        except (HfHubHTTPError, OSError, TransportError):
+        except (HfHubHTTPError, OSError, httpx.TransportError):
             config_path = None
         commit = extract_commit_hash(config_path, None)
         if commit is not None:
