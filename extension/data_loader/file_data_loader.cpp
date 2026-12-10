@@ -44,6 +44,13 @@ namespace executorch {
 namespace extension {
 
 namespace {
+/**
+ * Returns true if the value is an integer power of 2.
+ */
+static bool is_power_of_2(size_t value) {
+  return value > 0 && (value & ~(value - 1)) == value;
+}
+
 inline void* et_aligned_alloc(size_t size, std::align_val_t alignment) {
   // Use the nothrow form so allocation failure returns nullptr instead of
   // throwing std::bad_alloc. ExecuTorch is built exception-free and callers
@@ -54,6 +61,11 @@ inline void* et_aligned_alloc(size_t size, std::align_val_t alignment) {
 }
 
 inline void et_aligned_free(void* ptr, std::align_val_t alignment) {
+  // The aligned delete needs a power of 2 alignment, even for a null pointer.
+  ET_DCHECK_MSG(
+      is_power_of_2(static_cast<size_t>(alignment)),
+      "Alignment %zu is not a power of 2",
+      static_cast<size_t>(alignment));
   return ::operator delete(ptr, alignment);
 }
 
@@ -69,12 +81,6 @@ void FreeSegment(void* context, void* data, ET_UNUSED size_t size) {
   et_aligned_free(
       data,
       static_cast<std::align_val_t>(reinterpret_cast<uintptr_t>(context)));
-}
-/**
- * Returns true if the value is an integer power of 2.
- */
-static bool is_power_of_2(size_t value) {
-  return value > 0 && (value & ~(value - 1)) == value;
 }
 
 // Keeps the descriptor out of programs that the process starts.
