@@ -101,13 +101,15 @@ def update_and_attend(
 
     Raises:
         ValueError: q's rows differ from the query rows the cache answers. A
-            cache whose ``query_count`` knows the rows is asked before
-            anything is written, so a refused step leaves no K/V behind. The cache's
+            cache whose class defines ``query_count`` is asked for the rows
+            before anything is written, so a refused step leaves no K/V behind. The cache's
             ``abandon_step`` runs first, if it has one (see ``ReferenceCache``).
     """
     cache = REGISTRY.current()
     count = (
-        cache.query_count(layer_id, position) if hasattr(cache, "query_count") else None
+        cache.query_count(layer_id, position)
+        if callable(getattr(type(cache), "query_count", None))
+        else None
     )
     if count is not None:
         _refuse_unless_answered(cache, count, q)
