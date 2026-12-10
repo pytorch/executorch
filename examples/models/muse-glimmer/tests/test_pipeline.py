@@ -148,11 +148,7 @@ class MockTokenizer:
         return "<tokens:" + ",".join(str(i) for i in ids) + ">"
 
     def token_to_id(self, token: str) -> int | None:
-        return {
-            "<|image_start|>": 200080,
-            "<|image_end|>": 200081,
-            "<|patch|>": 200092,
-        }.get(token)
+        return {"<|patch|>": 200092}.get(token)
 
 
 def build_random_tiny_model() -> MuseGlimmerModel:

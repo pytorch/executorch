@@ -281,7 +281,7 @@ void multi_image_slices() {
               10 &&
           batch::common_prefix(*prefix, *prepare_pair(3)->prefix_identity()) ==
               6,
-      "adjacent A+B must frame both images and match A+C through A and B's image_start");
+      "adjacent A+B must frame both images and match A+C through B start");
   auto inside = ab->suffix(3);
   auto nested = inside->suffix(4);
   const auto middle = inside->prefix_identity();
@@ -296,6 +296,7 @@ void multi_image_slices() {
 
   llm::MuseGlimmerMaterializer materializer(identity);
   std::vector<uint8_t> calls;
+  std::vector<std::vector<int64_t>> embedded_ids;
   auto encode = [&](const llm::MuseGlimmerRGBImage& rgb)
       -> Result<llm::PreparedMuseGlimmerImage> {
     const uint8_t pixel = rgb.rgb.front();
@@ -305,7 +306,8 @@ void multi_image_slices() {
       data[i] = 100 * pixel + i;
     return llm::PreparedMuseGlimmerImage{std::move(data), 2, 2, 0};
   };
-  auto embed = [](const std::vector<int64_t>& ids) -> Result<ext::TensorPtr> {
+  auto embed = [&](const std::vector<int64_t>& ids) -> Result<ext::TensorPtr> {
+    embedded_ids.push_back(ids);
     return ext::zeros(
         {1, static_cast<int32_t>(ids.size()), 2}, ScalarType::Half);
   };
@@ -328,8 +330,11 @@ void multi_image_slices() {
   ab.reset();
   check(inside, 0, {102, 103, 0, 0, 0, 0, 200, 201});
   require(
-      calls == std::vector<uint8_t>({2, 1}),
-      "replayed slice re-encoded an image");
+      calls == std::vector<uint8_t>({2, 1}) &&
+          embedded_ids ==
+              std::vector<std::vector<int64_t>>(
+                  {{200081, 19}, {200081, 200080}}),
+      "replayed slice re-encoded an image or embedded wrong boundary IDs");
 }
 
 // Uppercase letters denote solid-color images; lowercase letters are text.
@@ -893,7 +898,7 @@ void serving_reuse(bool change_second_image) {
         ab.prompt_tokens == 11 && ab.reused_prompt_tokens == 0 &&
             ac.reused_prompt_tokens == 7 && ac.prefilled_prompt_tokens == 4 &&
             executor.last_size == 4,
-        "A+B snapshot must reuse through A + B's image_start and replay C + image_end + text");
+        "A+B snapshot must reuse through A + B start and replay C tail");
     return;
   }
   auto first = generate("named", prompt);

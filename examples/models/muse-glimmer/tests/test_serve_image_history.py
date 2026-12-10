@@ -237,10 +237,6 @@ def test_marker_identity_is_request_local_and_exactly_once():
         {"ids": [42]},
         images[a],
     ]
-    with pytest.raises(ValueError, match="non-empty"):
-        serve.MuseGlimmerServingChat._with_images(
-            PromptInput(text="x"), {"": images[a]}
-        )
     for bad in (
         PromptInput(text=b),
         PromptInput(segments=[{"text": a + b}, {"ids": [3]}, {"text": b}]),

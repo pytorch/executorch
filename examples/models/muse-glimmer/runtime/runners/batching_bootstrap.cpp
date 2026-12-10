@@ -195,9 +195,18 @@ create_muse_glimmer_batching_runtime() {
   if (result->tokenizer->load(FLAGS_tokenizer) != tokenizers::Error::Ok) {
     throw std::runtime_error("could not load Hugging Face tokenizer");
   }
-  auto patch = result->tokenizer->encode("<|patch|>", 0, 0);
-  if (!patch.ok() || patch->size() != 1 || (*patch)[0] != 200092) {
-    throw std::runtime_error("tokenizer must map <|patch|> to 200092");
+  auto check_special_token = [&](const char* name, batching::Token expected) {
+    auto token_id = result->tokenizer->piece_to_id(name);
+    if (!token_id.ok() || *token_id != expected) {
+      throw std::runtime_error(
+          std::string("tokenizer must map ") + name + " to " +
+          std::to_string(expected));
+    }
+  };
+  check_special_token("<|patch|>", kMuseGlimmerImagePatchTokenId);
+  if (!FLAGS_pos_embed_path.empty()) {
+    check_special_token("<|image_start|>", kMuseGlimmerImageStartTokenId);
+    check_special_token("<|image_end|>", kMuseGlimmerImageEndTokenId);
   }
   MuseGlimmerBackendConfig backend;
   backend.backend = FLAGS_backend;
@@ -232,15 +241,11 @@ create_muse_glimmer_batching_runtime() {
   if (result->backend.preparation->has_vision) {
     for (const auto& [name, expected] :
          std::initializer_list<std::pair<const char*, batching::Token>>{
+             {"<|patch|>", result->backend.preparation->patch_id},
              {"<|image_start|>", result->backend.preparation->image_start_id},
              {"<|image_end|>", result->backend.preparation->image_end_id},
          }) {
-      auto encoded = result->tokenizer->encode(name, 0, 0);
-      if (!encoded.ok() || encoded->size() != 1 || (*encoded)[0] != expected) {
-        throw std::runtime_error(
-            std::string("tokenizer must map ") + name + " to " +
-            std::to_string(expected));
-      }
+      check_special_token(name, expected);
     }
   }
   const size_t width = result->backend.executor->preferred_batch_tokens();

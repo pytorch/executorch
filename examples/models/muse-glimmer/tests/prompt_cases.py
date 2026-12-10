@@ -94,7 +94,8 @@ def text_only_len(golden_case, case):
 
 
 def build_prompt_ids(encode, case):
-    """Prompt contract: BOS, with the image patch run replacing ``<img>``.
+    """Prompt contract: BOS, with <|image_start|>, the patch run, and
+    <|image_end|> replacing ``<img>``.
 
     ``encode`` takes text and returns ids without special-token insertion.
     """

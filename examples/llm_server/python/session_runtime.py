@@ -83,7 +83,7 @@ class PromptInput:
             for match in pattern.finditer(text):
                 marker = match.group()
                 if marker in seen:
-                    raise ValueError("Chat template duplicated an image marker.")
+                    raise ValueError("Prompt duplicated an image marker.")
                 seen.add(marker)
                 if start < match.start():
                     output.append({"text": text[start : match.start()]})
@@ -94,7 +94,7 @@ class PromptInput:
             elif start < len(text):
                 output.append({"text": text[start:]})
         if len(seen) != len(images):
-            raise ValueError("Chat template omitted an image marker.")
+            raise ValueError("Prompt omitted an image marker.")
         return PromptInput(segments=output)
 
 

@@ -76,6 +76,8 @@ def test_prompt_bind_images_replaces_markers_and_validates():
 
 
 def test_serving_chat_count_prompt_tokens_returns_none_for_image_segments():
+    calls = []
+
     class _Template:
         def turn_stop_sequences(self):
             return []
@@ -84,6 +86,7 @@ def test_serving_chat_count_prompt_tokens_returns_none_for_image_segments():
             return []
 
         def count_tokens(self, text):
+            calls.append(text)
             return len(text.split())
 
     chat = ServingChat(object(), _Template(), "test-model")
@@ -93,6 +96,7 @@ def test_serving_chat_count_prompt_tokens_returns_none_for_image_segments():
         )
         == 4
     )
+    calls.clear()
     assert (
         chat._count_prompt_tokens(
             PromptInput(
@@ -105,6 +109,7 @@ def test_serving_chat_count_prompt_tokens_returns_none_for_image_segments():
         )
         is None
     )
+    assert calls == []
 
 
 class _Worker:

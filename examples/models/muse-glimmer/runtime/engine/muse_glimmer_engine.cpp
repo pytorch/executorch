@@ -49,6 +49,31 @@ using ::executorch::runtime::EValue;
 using ::executorch::runtime::Result;
 using SizesType = executorch::aten::SizesType;
 
+Error validate_muse_glimmer_image_tokens(
+    const ::tokenizers::Tokenizer& tokenizer) {
+  for (const auto& [piece, expected] :
+       std::initializer_list<std::pair<const char*, uint64_t>>{
+           {"<|patch|>", kMuseGlimmerImagePatchTokenId},
+           {"<|image_start|>", kMuseGlimmerImageStartTokenId},
+           {"<|image_end|>", kMuseGlimmerImageEndTokenId},
+       }) {
+    auto token_id = tokenizer.piece_to_id(piece);
+    ET_CHECK_OR_RETURN_ERROR(
+        token_id.ok(),
+        InvalidArgument,
+        "Vision artifact needs a tokenizer with a %s token",
+        piece);
+    ET_CHECK_OR_RETURN_ERROR(
+        *token_id == expected,
+        InvalidArgument,
+        "Tokenizer maps %s to %" PRIu64 ", expected %" PRIu64,
+        piece,
+        static_cast<uint64_t>(*token_id),
+        expected);
+  }
+  return Error::Ok;
+}
+
 ::tokenizers::Result<std::vector<uint64_t>> tokenize_muse_glimmer_prompt(
     const ::tokenizers::Tokenizer& tokenizer,
     const std::string& prompt,
@@ -1311,26 +1336,7 @@ Result<std::unique_ptr<MuseGlimmerEngine>> MuseGlimmerEngine::create(
   // Validate image tokens only for vision artifacts; text-only tokenizers
   // may omit them.
   if (has_vision) {
-    for (const auto& [piece, expected] :
-         std::initializer_list<std::pair<const char*, uint64_t>>{
-             {"<|patch|>", kMuseGlimmerImagePatchTokenId},
-             {"<|image_start|>", kMuseGlimmerImageStartTokenId},
-             {"<|image_end|>", kMuseGlimmerImageEndTokenId},
-         }) {
-      auto token_id = tokenizer->piece_to_id(piece);
-      ET_CHECK_OR_RETURN_ERROR(
-          token_id.ok(),
-          InvalidArgument,
-          "Vision artifact needs a tokenizer with a %s token",
-          piece);
-      ET_CHECK_OR_RETURN_ERROR(
-          *token_id == expected,
-          InvalidArgument,
-          "Tokenizer maps %s to %" PRIu64 ", expected %" PRIu64,
-          piece,
-          static_cast<uint64_t>(*token_id),
-          expected);
-    }
+    ET_CHECK_OK_OR_RETURN_ERROR(validate_muse_glimmer_image_tokens(*tokenizer));
   }
 
   auto eos_ids = get_eos_ids(tokenizer.get(), meta_module.get());

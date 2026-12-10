@@ -237,8 +237,6 @@ class MuseGlimmerServingChat(ServingChat):
 
     @staticmethod
     def _with_images(prompt: PromptInput, images: dict[str, dict]) -> PromptInput:
-        if "" in images:
-            raise ValueError("Image markers must be non-empty.")
         try:
             return prompt.bind_images(images)
         except ValueError as exc:

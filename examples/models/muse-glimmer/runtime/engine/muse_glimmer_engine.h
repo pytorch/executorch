@@ -42,15 +42,10 @@
 
 namespace executorch::extension::llm {
 
-// <|patch|>. One row of image soft tokens is spliced over each occurrence.
-// <|image_start|> and <|image_end|> frame each image's patch run as ordinary
-// text tokens, matching the Hugging Face processor. MuseGlimmerEngine::create
-// checks all three against the loaded tokenizer, so a model whose vocabulary
-// disagrees fails at load rather than generating nonsense.
-inline constexpr uint64_t kMuseGlimmerImageStartTokenId = 200080;
-inline constexpr uint64_t kMuseGlimmerImageEndTokenId = 200081;
-inline constexpr uint64_t kMuseGlimmerImagePatchTokenId = 200092;
 inline constexpr char kMuseGlimmerImagePlaceholder[] = "<img>";
+
+::executorch::runtime::Error validate_muse_glimmer_image_tokens(
+    const ::tokenizers::Tokenizer& tokenizer);
 
 ::tokenizers::Result<std::vector<uint64_t>> tokenize_muse_glimmer_prompt(
     const ::tokenizers::Tokenizer& tokenizer,
