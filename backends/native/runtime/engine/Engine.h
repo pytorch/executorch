@@ -69,6 +69,29 @@ class EngineExecutable {
   get_output(size_t i, void* data, size_t numel, ScalarType dst_dtype) = 0;
 };
 
+// Edits applied to a private copy of a Method before it compiles, naming SSA
+// values of its top-level graph.
+struct MethodRewrite {
+  // Values returned as extra user outputs, after the method's own and in this
+  // order, with every row. A tap of one of the method's own outputs returns
+  // it again.
+  std::vector<std::string> taps;
+};
+
+// The SSA names of an executable's inputs and user outputs, in the order its
+// set_input and get_output index them.
+struct PreparedSignature {
+  std::vector<std::string> inputs;
+  std::vector<std::string> outputs;
+};
+
+// What prepare() returns: the rewritten Method's executable and the names its
+// inputs and outputs are indexed by.
+struct PreparedExecutable {
+  std::unique_ptr<EngineExecutable> executable;
+  PreparedSignature signature;
+};
+
 // Engine-owned state for one loaded Program. Matching non-empty DataBinding
 // keys share storage within a context; contexts never share mutable buffers.
 //
@@ -102,9 +125,20 @@ class EngineContext {
   // graph inputs and user outputs; engines reject rather than approximate.
   std::unique_ptr<EngineExecutable> compile(const std::string& method_name);
 
+  // Compile a private copy of the named Method with `rewrite` applied, which
+  // the context keeps until it is destroyed; the Method, and what compile()
+  // returns for it, stay unchanged. Throws std::invalid_argument for a rewrite
+  // the method cannot take, and otherwise as compile().
+  PreparedExecutable prepare(
+      const std::string& method_name,
+      const MethodRewrite& rewrite);
+
  private:
+  std::unique_ptr<EngineExecutable> compile_checked(const Method& method);
+
   std::shared_ptr<const Program> program_;
   std::shared_ptr<const Package> package_;
+  std::vector<std::unique_ptr<const Method>> prepared_;
 };
 
 // Named resource bindings for one context, such as the registry key of an

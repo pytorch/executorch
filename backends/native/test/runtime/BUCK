@@ -33,3 +33,16 @@ fbcode_target(
     ],
     external_deps = ["gflags"],
 )
+
+# TestProgram.h: programs and packages that engine tests assemble value by
+# value.
+fbcode_target(
+    _kind = runtime.cxx_library,
+    name = "test_program",
+    exported_headers = ["TestProgram.h"],
+    visibility = ["//executorch/backends/native/test/..."],
+    exported_deps = [
+        "//executorch/backends/native/runtime:native_graph_schema",
+        "//executorch/backends/native/runtime:runtime",
+    ],
+)
