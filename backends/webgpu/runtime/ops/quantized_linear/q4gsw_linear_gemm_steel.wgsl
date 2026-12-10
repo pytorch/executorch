@@ -14,7 +14,10 @@ struct Params {
   group_size: u32,
   padded_N: u32,
   has_bias: u32,
-  _pad: u32,
+  $if SPLITK:
+    k_chunk: u32,
+  $else:
+    _pad: u32,
 }
 @group(0) @binding(5) var<uniform> params: Params;
 
@@ -32,6 +35,8 @@ struct Params {
 //     -- LOSSY, perplexity-gated, opt-in via a runtime spec. ACC=float is f32
 //     accumulate -- BIT-EXACT to the per-nibble half kernel.
 //   BK=64 (PWDQ + ACC=half only) stages a full quantization group at once.
+//   SPLITK (BK=16 only)   workgroup row y covers K in [y * k_chunk, (y + 1) * k_chunk) and
+//     writes its partial tile to t_out[y][M][N] (no bias); a reduce pass sums the slices.
 const BM: u32 = 64u; const BN: u32 = 64u; const BK: u32 = ${BK}u;
 var<workgroup> As: array<${buffer_scalar_type(DTYPE)}, ${64 * BK}>;   // BM*BK
 var<workgroup> Bs: array<${buffer_scalar_type(DTYPE)}, ${BK * 64}>;   // BK*BN
@@ -57,9 +62,14 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>,
     let br = tid / 16u;         // 0..15 (K within BK)
     let bc = (tid % 16u) * 4u;  // 0,4,..60 (N offset, 4 contiguous)
 
-  var k0: u32 = 0u;
+  $if SPLITK:
+    var k0: u32 = wid.y * params.k_chunk;
+    let k_end = min(params.K, k0 + params.k_chunk);
+  $else:
+    var k0: u32 = 0u;
+    let k_end = params.K;
   loop {
-    if (k0 >= params.K) { break; }
+    if (k0 >= k_end) { break; }
     // stage activations (edge-masked on M; K is a multiple of BK for our shapes)
     let arow = row0 + ar;
     if (arow < params.M) {
@@ -189,9 +199,12 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>,
         let r = row0 + lid.y * 4u + m;
         let c = col0 + lid.x * 4u + n;
         if (r < params.M && c < params.N) {
-          var v = ${"f32(acc[m][n])" if ACC == "half" else "acc[m][n]"};
-          if (params.has_bias != 0u) { v = v + t_bias[c]; }
-          t_out[r * params.N + c] = v;
+          $if SPLITK:
+            t_out[(wid.y * params.M + r) * params.N + c] = acc[m][n];
+          $else:
+            var v = ${"f32(acc[m][n])" if ACC == "half" else "acc[m][n]"};
+            if (params.has_bias != 0u) { v = v + t_bias[c]; }
+            t_out[r * params.N + c] = v;
         }
       }
     }

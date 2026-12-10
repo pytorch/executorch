@@ -70,7 +70,10 @@ from executorch.exir.passes.remove_graph_asserts_pass import (
     RemoveGraphAssertsPass,
     RemoveNonCoreAtenOpGraphAssertsPass,
 )
-from executorch.exir.passes.remove_mixed_type_operators import RemoveMixedTypeOperators
+from executorch.exir.passes.remove_mixed_type_operators import (
+    PromoteMixedLayerNormPass,
+    RemoveMixedTypeOperators,
+)
 from executorch.exir.passes.replace_aten_with_edge_pass import aten_to_edge
 from executorch.exir.passes.replace_complex_with_real_pass import (
     ReplaceComplexWithRealPass,
@@ -247,6 +250,73 @@ def _create_empty_etrecord():
     return ETRecord()
 
 
+def _find_first_user_input_placeholder(ep) -> Optional[torch.fx.Node]:
+    input_specs_iter = iter(ep.graph_signature.input_specs)
+    for node in ep.graph.nodes:
+        if node.op != "placeholder":
+            continue
+        input_spec = next(input_specs_iter, None)
+        if input_spec is None:
+            break
+        if input_spec.kind == InputKind.USER_INPUT:
+            return node
+    return None
+
+
+def _lift_constant_get_attr_node(
+    ep,
+    node: torch.fx.Node,
+    first_user_input: Optional[torch.fx.Node],
+    fake_mode,
+    buffers: list[str],
+) -> Optional[InputSpec]:
+    constant_tensor = getattr(ep.graph_module, node.target)
+    if not isinstance(constant_tensor, torch.Tensor):
+        return None
+
+    constant_tensor_fqn = f"_lifted_tensor_constant{len(buffers)}"
+    with ep.graph.inserting_before(first_user_input):
+        const_placeholder_node = ep.graph.placeholder(constant_tensor_fqn)
+        for k, v in node.meta.items():
+            const_placeholder_node.meta[k] = v
+        if fake_mode is not None:
+            const_placeholder_node.meta["val"] = fake_mode.from_tensor(
+                constant_tensor, static_shapes=True
+            )
+        else:
+            const_placeholder_node.meta["val"] = constant_tensor
+        const_placeholder_node.meta["val"].constant = constant_tensor
+        node.replace_all_uses_with(const_placeholder_node)
+        ep.graph.erase_node(node)
+
+    buffers.append(constant_tensor_fqn)
+    ep.state_dict[constant_tensor_fqn] = constant_tensor
+    return InputSpec(
+        kind=InputKind.BUFFER,
+        arg=TensorArgument(name=const_placeholder_node.name),
+        target=constant_tensor_fqn,
+        persistent=True,
+    )
+
+
+def _prepend_lifted_constants_to_input_specs(
+    input_specs: list[InputSpec], lifted_constants: list[InputSpec]
+) -> list[InputSpec]:
+    if not lifted_constants:
+        return list(input_specs)
+
+    new_input_specs = []
+    pending_constants = list(lifted_constants)
+    for input_spec in input_specs:
+        if input_spec.kind == InputKind.USER_INPUT and pending_constants:
+            new_input_specs.extend(pending_constants)
+            pending_constants.clear()
+        new_input_specs.append(input_spec)
+    if pending_constants:
+        new_input_specs = pending_constants + new_input_specs
+    return new_input_specs
+
+
 def lift_constant_tensor_pass(ep):
     """
     Takes an ExportedProgram and returns the ExportedProgram modified in-place,
@@ -260,57 +330,23 @@ def lift_constant_tensor_pass(ep):
 
     fake_mode = _detect_fake_mode_from_gm(ep.graph_module)
 
-    first_user_input = None
+    # Scalar user_inputs can store literal values instead of placeholder names,
+    # so use input_specs to find the first user-input placeholder in graph order.
+    first_user_input = _find_first_user_input_placeholder(ep)
     lifted_constants = []
-    for node in ep.graph.nodes:
-        if node.op == "placeholder" and node.name in graph_signature.user_inputs:
-            first_user_input = node
-            break
 
     for node in ep.graph.nodes:
-        if node.op == "get_attr":
-            constant_tensor = getattr(ep.graph_module, node.target)
-            if not isinstance(constant_tensor, torch.Tensor):
-                continue
+        if node.op != "get_attr":
+            continue
+        lifted_input_spec = _lift_constant_get_attr_node(
+            ep, node, first_user_input, fake_mode, buffers
+        )
+        if lifted_input_spec is not None:
+            lifted_constants.append(lifted_input_spec)
 
-            constant_tensor_fqn = f"_lifted_tensor_constant{len(buffers)}"
-
-            with ep.graph.inserting_before(first_user_input):
-                # Insert the constant node before the first user input
-                const_placeholder_node = ep.graph.placeholder(constant_tensor_fqn)
-                for k, v in node.meta.items():
-                    const_placeholder_node.meta[k] = v
-                if fake_mode is not None:
-                    const_placeholder_node.meta["val"] = fake_mode.from_tensor(
-                        constant_tensor, static_shapes=True
-                    )
-                else:
-                    const_placeholder_node.meta["val"] = constant_tensor
-                const_placeholder_node.meta["val"].constant = constant_tensor
-                node.replace_all_uses_with(const_placeholder_node)
-                ep.graph.erase_node(node)
-
-                # Add the constant as a buffer to the graph signature
-                lifted_constants.append(
-                    InputSpec(
-                        kind=InputKind.BUFFER,
-                        arg=TensorArgument(name=const_placeholder_node.name),
-                        target=constant_tensor_fqn,
-                        persistent=True,
-                    )
-                )
-                buffers.append(constant_tensor_fqn)
-                ep.state_dict[constant_tensor_fqn] = constant_tensor
-
-    new_input_specs = []
-    for s in graph_signature.input_specs:
-        if s.kind == InputKind.USER_INPUT and len(lifted_constants) > 0:
-            new_input_specs.extend(lifted_constants)
-            lifted_constants.clear()
-        new_input_specs.append(s)
-    if len(lifted_constants) > 0:
-        new_input_specs = lifted_constants + new_input_specs
-    ep.graph_signature.input_specs = new_input_specs
+    ep.graph_signature.input_specs = _prepend_lifted_constants_to_input_specs(
+        graph_signature.input_specs, lifted_constants
+    )
     ep.graph_module.recompile()
     return ep
 
@@ -839,6 +875,7 @@ def _generate_edge_program(
     passes = [
         # Remove invalid assert ops, such as _assert_tensor_metadata
         RemoveNonCoreAtenOpGraphAssertsPass(),
+        PromoteMixedLayerNormPass(),
         # TODO move inside aten_to_edge passes after all users are migrated off v1 capture
         ReplaceViewOpsWithViewCopyOpsPass(),
     ]
