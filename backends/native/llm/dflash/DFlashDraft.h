@@ -37,6 +37,25 @@ size_t greedy_accepts(
     const std::vector<int64_t>& path,
     const std::vector<int64_t>& choices);
 
+class Package;
+
+// A draft package's DFlash metadata (examples/hf_llm/export_dflash.py). The
+// block size, mask token, target taps and most context rows a call are
+// required; a draft without a candidate selector (DFlash, not DFlash2)
+// proposes one candidate a row.
+struct DFlashMetadata {
+  int64_t block_size = 0;
+  bool selector = false;
+  int64_t top_k = 1;
+  uint64_t mask_token = 0;
+  int64_t max_context = 0;
+  std::vector<std::string> target_taps;
+};
+
+// Throws std::runtime_error naming the key that is missing or out of range:
+// blocks of 2 to 1024 rows, 1 to 256 candidates a row.
+DFlashMetadata read_dflash_metadata(const Package& package);
+
 // What a draft needs from its target's context: the values it taps, by name,
 // in the order its context rows concatenate them, and the constants it
 // imports from the target, as imported candidates whose source keys are the
@@ -136,9 +155,9 @@ class DFlashDraft {
       std::shared_ptr<const RowsBuffer> context_rows = nullptr);
 
   // Replays the package's sample set `set`, each call from an empty cache,
-  // and reports to `report` each call whose candidates differ or whose scores
-  // of matching candidates leave the sample's tolerance. Returns the number
-  // of such calls.
+  // and reports to `report` how each call's candidates and scores compare
+  // with the sample's. Returns the number of calls whose candidates differ
+  // or whose scores of matching candidates leave the sample's tolerance.
   size_t verify_samples(const std::string& set, std::FILE* report);
 
  private:
