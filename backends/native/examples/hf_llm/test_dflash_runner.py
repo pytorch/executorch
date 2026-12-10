@@ -80,6 +80,18 @@ class _ShortScoresDraft(DFlashDraftMethod):
         return ids, scores[:, :1]
 
 
+class _TiedHead(torch.nn.Linear):
+    """`head`, its weight shared, scoring every token of the vocabulary
+    equally."""
+
+    def __init__(self, head: torch.nn.Linear) -> None:
+        super().__init__(head.in_features, head.out_features, bias=False)
+        self.weight = head.weight
+
+    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+        return super().forward(hidden) * 0.0
+
+
 class DFlashRunnerTest(unittest.TestCase):
     """Runs DFlash and DFlash2 draft packages, exported from synthetic GGUFs,
     and a counting toy, through the C++ runner on the ggml engine of the test
@@ -131,6 +143,16 @@ class DFlashRunnerTest(unittest.TestCase):
         ):
             cls.bad_metadata[key] = str(root / f"bad_{len(cls.bad_metadata)}.ptn")
             save_draft(method, program, metadata | {key: value}, cls.bad_metadata[key])
+        # A draft whose proposal rows tie every token.
+        tied = DFlashDraftMethod(method.draft, method.embed, _TiedHead(method.head))
+        cls.tied = str(root / "tied.ptn")
+        save_draft(
+            tied,
+            export_draft(tied.eval(), max_context=32, max_owners=4),
+            metadata,
+            cls.tied,
+        )
+        write_samples(cls.tied, "golden", golden_samples(tied, [[(0, 4)]]))
         # A draft whose scores output is shorter than its candidates.
         short = _ShortScoresDraft(method.draft, method.embed, method.head).eval()
         cls.short_scores = str(root / "short_scores.ptn")
@@ -223,6 +245,13 @@ class DFlashRunnerTest(unittest.TestCase):
                 )
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn(message, result.stderr)
+
+    def test_verifies_tied_rows_as_eager_breaks_ties(self) -> None:
+        # Every proposal row scores all tokens equally: eager records the
+        # first maximum, and the fast argmax may pick another; replaying the
+        # samples breaks ties as eager does.
+        result = self._run("--verify_draft_samples=golden", draft=self.tied)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_refuses_outputs_shorter_than_the_call(self) -> None:
         # Scores for one of 15 proposal rows are refused, not read past.

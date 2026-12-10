@@ -274,6 +274,9 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
   # runtime/ggml/BUCK).
   set(_native_exact_only
       topk_*.nan_and_inf_*
+      topk_float.top1_ties*
+      topk_float.top1_vocab_ties_*
+      topk_float.dynamic_top1_*_ties_*
       gelu_float.dynamic_tokens_tanh_f32
       gelu_float.gelu_f32_tanh_approximation_0_f32
       gelu_float.gelu_f32_tanh_boundary_values_0_f32
@@ -418,6 +421,18 @@ if(EXECUTORCH_BUILD_NATIVE_CPU)
       topk_float.smallest_bf16
       topk_float.smallest_f16
       topk_float.smallest_f32
+      topk_float.top1_ties_bf16
+      topk_float.top1_ties_f16
+      topk_float.top1_ties_f32
+      topk_float.top1_ties_width_64_bf16
+      topk_float.top1_ties_width_64_f16
+      topk_float.top1_ties_width_64_f32
+      topk_float.top1_vocab_bf16
+      topk_float.top1_vocab_f16
+      topk_float.top1_vocab_f32
+      topk_float.top1_vocab_ties_bf16
+      topk_float.top1_vocab_ties_f16
+      topk_float.top1_vocab_ties_f32
       # CPU engine: mutable buffers are not supported.
       gdn_float.quantized_layer_decode_f32
       gdn_float.quantized_layer_decode_restart_f32

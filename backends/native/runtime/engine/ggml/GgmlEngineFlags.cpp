@@ -32,7 +32,9 @@ DEFINE_bool(
     "Testing only. Default: topk is one argsort, as in llama.cpp, which leaves "
     "a row holding NaN unordered. Set: NaN ranks above every value as eager "
     "does, at a NaN key map and a second argsort. Ops: topk, including the "
-    "softmax router pattern.");
+    "softmax router pattern; a largest top 1 of rows of 64 to 2^24 values is "
+    "ggml_argmax by default (the last tied maximum on the CPU, an unspecified "
+    "one on GPUs) and eager's first maximum or first NaN when set.");
 DEFINE_bool(
     exact_gelu_for_testing,
     false,
