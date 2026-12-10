@@ -192,3 +192,18 @@ fbcode_target(
         "fbsource//third-party/pypi/huggingface-hub:huggingface-hub",
     ],
 )
+
+fbcode_target(
+    _kind = runtime.python_test,
+    name = "test_dflash_runner",
+    srcs = ["test_dflash_runner.py"],
+    env = {
+        "RUN_DFLASH": "$(location //executorch/backends/native/examples/hf_llm/runtime:run_dflash_ggml_cpu)",
+    },
+    deps = [
+        ":dflash_testing",
+        ":export_dflash_lib",
+        "//caffe2:torch",
+        "//executorch/exir/native:native",
+    ],
+)
