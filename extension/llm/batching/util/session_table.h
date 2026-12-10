@@ -17,6 +17,7 @@
 #include <memory>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <executorch/extension/llm/batching/types.h>
@@ -46,6 +47,30 @@ struct ET_EXPERIMENTAL PackedStep {
   // Some input is a PreparedInput: its rows hold placeholder tokens, so the
   // step must run from the executor's materialized embeddings.
   bool prepared = false;
+};
+
+// The logical prefix truncations planned for a batch. Physical sequence IDs
+// are resolved inside SessionTable, so plans never expose or retain them.
+struct ET_EXPERIMENTAL SessionPlan {
+  std::vector<std::pair<SessionId, Position>> rewinds;
+  // Each input session appears once, even when no rewind is needed.
+  std::vector<std::pair<SessionId, Position>> expected_positions;
+};
+
+struct ET_EXPERIMENTAL VerifySequence {
+  SessionId sid;
+  std::vector<Token> tokens;
+};
+
+struct ET_EXPERIMENTAL VerifyRange {
+  SessionId sid;
+  Position start;
+  int rows;
+};
+
+struct ET_EXPERIMENTAL VerifyStep {
+  PackedStep packed;
+  std::vector<VerifyRange> ranges;
 };
 
 // The logits rows a forward over tokens [offset, offset + length) must select:
@@ -102,6 +127,27 @@ class ET_EXPERIMENTAL SessionTable {
   // untouched. Declaring each forward's tokens is the caller's, per forward.
   ::executorch::runtime::Result<PackedStep> pack(const BatchInput& batch);
 
+  // Read-only packing. On success, replaces the plan. Apply refuses a
+  // plan whose input sessions' positions have changed, before any rewind.
+  ::executorch::runtime::Result<PackedStep> check(
+      const BatchInput& batch,
+      SessionPlan& plan) const;
+  bool apply(const SessionPlan& plan);
+  std::optional<Position> frontier(SessionId session) const;
+
+  // Pack one contiguous append per owner, selecting every row in owner
+  // order. Begin before dispatch; a successful forward is finish-ed and
+  // then committed or abandoned. A failed forward must be abandoned. Until
+  // then, frontier() is the original committed length, not the placed rows.
+  ::executorch::runtime::Result<VerifyStep> pack_verify(
+      const std::vector<VerifySequence>& owners) const;
+  bool begin_verify(const VerifyStep& step);
+  bool finish_verify(const VerifyStep& step);
+  bool commit_verify(SessionId session, const std::vector<int32_t>& path);
+  // Drop the tentative rows. If the backing cache cannot rewind, leave
+  // the session pending and refuse further work on it until close.
+  bool abandon_verify(SessionId session);
+
   // Draws the session's token from `row` of `logits`, [rows, vocab], which
   // the sampler reduces in place.
   std::optional<Token>
@@ -125,6 +171,8 @@ class ET_EXPERIMENTAL SessionTable {
     SamplingParams params;
     // The device path's generator: Sampler's xorshift state, seeded alike.
     std::uint64_t rng_state = 0;
+    std::optional<VerifyRange> pending_verify = std::nullopt;
+    bool verify_finished = false;
   };
 
   std::optional<SessionId> publish(std::int32_t seq_id, Position position);
