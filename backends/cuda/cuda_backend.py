@@ -854,6 +854,38 @@ def _bounded_example_size(size, stride, offset, itemsize, storage) -> list[int]:
     return [min(s, fit) if d == outer else s for d, s in enumerate(size)]
 
 
+def _reject_offgraph_kv_storage_copy(node, bounded_storages) -> None:
+    from torch._inductor import ir
+    from torch._inductor.virtualized import V
+
+    while isinstance(node, (ir.MutableBox, ir.BaseView)):
+        node = node.data
+    if not isinstance(node, ir.Buffer) or isinstance(node, ir.ConstantBuffer):
+        return
+    graph = V.graph
+    cached = bounded_storages.get(id(graph))
+    if cached is None or cached[0] is not graph:
+        fqns = {}
+        for name, value in graph.constants.items():
+            fqn = graph.allocated_constant_name.get(name, "")
+            if (
+                fqn.startswith(OFFGRAPH_KV_FQN_PREFIX)
+                and value.untyped_storage().nbytes() == 0
+                and value.dim() > 1
+                and value.shape[1] > AUTOTUNE_MAX_KV_LEN
+            ):
+                fqns[value.numel() * value.element_size()] = fqn
+        cached = bounded_storages[id(graph)] = (graph, fqns)
+    numel = graph.sizevars.optimization_hint(node.get_numel())
+    fqn = cached[1].get(numel * node.get_dtype().itemsize)
+    if fqn is not None:
+        raise RuntimeError(
+            f"Inductor copies the off-graph KV storage {fqn} into "
+            f"{node.get_name()}. The runtime binds only the rows written so "
+            "far, so the program must write the storage in place."
+        )
+
+
 @contextlib.contextmanager
 def _bounded_offgraph_kv_autotune_storage():
     """Autotune over the first rows of the off-graph KV storage, not all of it.
@@ -883,34 +915,6 @@ def _bounded_offgraph_kv_autotune_storage():
     orig_example = codegen.generate_example_arg_value
     bounded_storages = {}
 
-    def reject_storage_copy(node) -> None:
-        while isinstance(node, (ir.MutableBox, ir.BaseView)):
-            node = node.data
-        if not isinstance(node, ir.Buffer) or isinstance(node, ir.ConstantBuffer):
-            return
-        graph = V.graph
-        cached = bounded_storages.get(id(graph))
-        if cached is None or cached[0] is not graph:
-            fqns = {}
-            for name, value in graph.constants.items():
-                fqn = graph.allocated_constant_name.get(name, "")
-                if (
-                    fqn.startswith(OFFGRAPH_KV_FQN_PREFIX)
-                    and value.untyped_storage().nbytes() == 0
-                    and value.dim() > 1
-                    and value.shape[1] > AUTOTUNE_MAX_KV_LEN
-                ):
-                    fqns[value.numel() * value.element_size()] = fqn
-            cached = bounded_storages[id(graph)] = (graph, fqns)
-        numel = graph.sizevars.optimization_hint(node.get_numel())
-        fqn = cached[1].get(numel * node.get_dtype().itemsize)
-        if fqn is not None:
-            raise RuntimeError(
-                f"Inductor copies the off-graph KV storage {fqn} into "
-                f"{node.get_name()}. The runtime binds only the rows written so "
-                "far, so the program must write the storage in place."
-            )
-
     def storage_arg(buf, raw_arg):
         # A view of the storage gets its own bounded tensor below rather than
         # an as_strided view of a fabricated full-size one.
@@ -927,7 +931,7 @@ def _bounded_offgraph_kv_autotune_storage():
         storage = None if node is None else _offgraph_kv_storage(node)
         if storage is None:
             if node is not None:
-                reject_storage_copy(node)
+                _reject_offgraph_kv_storage_copy(node, bounded_storages)
             return orig_example(self, arg, arg_type, raw_arg, **kwargs)
         if self.args_to_buffers.get(arg):
             name = arg
@@ -2079,9 +2083,7 @@ class CudaBackend(AotiBackend, BackendDetails):
                     stack.enter_context(
                         cuda_graph_timing(offload=_moved_program_tensors)
                     )
-                if any(
-                    spec.key == OFFGRAPH_KV_COMPILE_SPEC for spec in compile_specs or ()
-                ):
+                if layouts:
                     config = torch._inductor.config
                     pre_passes = get_custom_graph_passes(
                         config.post_grad_custom_pre_pass
@@ -2094,7 +2096,6 @@ class CudaBackend(AotiBackend, BackendDetails):
                             )
                         )
                     )
-                if layouts:
                     stack.enter_context(_bounded_offgraph_kv_autotune_storage())
                 if packed_layout:
                     # A packed layout's step buffers are constants the graph

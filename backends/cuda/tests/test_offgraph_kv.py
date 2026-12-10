@@ -33,9 +33,7 @@ from executorch.backends.cuda.passes.lower_offgraph_kv import (
     ring_attention_mask,
     ring_physical_capacity,
 )
-from executorch.backends.cuda.triton.kernels.quant_kv import (
-    q4_gs32_zpf16_kv_packed_dim,
-)
+from executorch.backends.cuda.triton.kernels.quant_kv import q4_gs32_zpf16_kv_packed_dim
 from executorch.exir import EdgeCompileConfig, to_edge, to_edge_transform_and_lower
 from executorch.exir.backend.compile_spec_schema import CompileSpec
 from executorch.exir.dialects._ops import ops as exir_ops
