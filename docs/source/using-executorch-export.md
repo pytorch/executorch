@@ -4,7 +4,7 @@ The section describes the process of taking a PyTorch model and converting to th
 
 ## Prerequisites
 
-Exporting requires the ExecuTorch python libraries to be installed, typically by running `pip install executorch`. See [Installation](getting-started.md#installation) for more information. This process assumes you have a PyTorch model, can instantiate it from Python, and can provide example input tensors to run the model.
+To export a model, [install ExecuTorch and the matching PyTorch package](getting-started.md#installation). This process assumes you have a PyTorch model, can instantiate it from Python, and can provide example input tensors to run the model.
 
 ## The Export and Lowering Process
 

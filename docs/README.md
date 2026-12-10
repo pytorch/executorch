@@ -33,14 +33,14 @@ We support both `.rst` and `.md` files but prefer the content to be authored in
 ## Building Locally
 
 Documentation dependencies are stored in
-[.ci/docker/requirements-ci.txt](https://github.com/pytorch/executorch/blob/main/.ci/docker/requirements-ci.txt).
+[.ci/docker/requirements-ci.txt](../.ci/docker/requirements-ci.txt).
 
 To build the documentation locally:
 
 1. Clone the ExecuTorch repo to your machine.
 
    ```bash
-   git clone -b viable/strict https://github.com/pytorch/executorch.git && cd executorch
+   git clone -b release/1.7 https://github.com/pytorch/executorch.git && cd executorch
    ```
 
 1. If you don't have it already, start either a Python virtual environment:

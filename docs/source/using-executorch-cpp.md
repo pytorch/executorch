@@ -40,14 +40,14 @@ Running a model using the low-level runtime APIs allows for a high-degree of con
 
 ## Building with CMake
 
-There are two ways to get the C++ runtime. Current main/nightly wheels include
+There are two ways to get the C++ runtime. ExecuTorch 1.7 wheels include
 prebuilt libraries and need no source checkout. Building from source gives you
 every option the project has and is required for a platform the wheel does not
 cover.
 
 ### Using the prebuilt libraries from the pip package
 
-On Linux, macOS and Windows, current main/nightly wheels ship the runtime as prebuilt
+On Linux, macOS and Windows, ExecuTorch 1.7 wheels ship the runtime as prebuilt
 shared libraries together with the headers and a CMake package. Stable releases
 from before this packaging was introduced do not contain the namespaced CMake
 targets used below; use the documentation for your installed release.
@@ -59,12 +59,13 @@ Copy these three files into an empty folder and follow along. No prior CMake kno
 **1. Install, and make a model file.**
 
 ```
-pip install --upgrade --pre executorch torch --extra-index-url https://download.pytorch.org/whl/nightly/cpu
+pip install executorch==1.7.0 torch==2.16.0 \
+  --index-url https://download.pytorch.org/whl/cpu \
+  --extra-index-url https://pypi.org/simple
 ```
 
-`torch` is installed explicitly because nightly ExecuTorch wheels do not declare
-it as a dependency. Python and PyTorch are needed to create the model file in
-step 1, but not to run the compiled C++ program.
+Python and PyTorch are needed to export the model in step 1. The compiled
+C++ program loads the exported file directly.
 
 A C++ program loads a `.pte` file, which is a model that has already been exported. C++ cannot
 create one, so make it in Python first:
@@ -258,14 +259,14 @@ model is loaded. Python callers get that path set for them on import; a standalo
 not, so install the runtime and point the program at it:
 
 ```bash
-pip install "executorch[openvino]"
+pip install "executorch[openvino]==1.7.0"
 export OPENVINO_LIB_PATH="$(python -c 'import glob, openvino, os; print(sorted(glob.glob(os.path.join(os.path.dirname(openvino.__file__), "libs", "libopenvino_c.so*")))[0])')"
 ```
 
 On Windows, in PowerShell:
 
 ```powershell
-pip install "executorch[openvino]"
+pip install "executorch[openvino]==1.7.0"
 $env:OPENVINO_LIB_PATH = python -c "import openvino, os; print(os.path.join(os.path.dirname(openvino.__file__), 'libs', 'openvino_c.dll'))"
 ```
 
@@ -275,7 +276,7 @@ when the model is loaded.
 For now the openvino extra installs no runtime on Python 3.15, where OpenVINO publishes no
 build. On Linux aarch64, OpenVINO needs glibc 2.35 or newer, as on Ubuntu 22.04 or Raspberry
 Pi OS Bookworm and later. On an older aarch64 system, such as RHEL 9 or Amazon Linux 2023,
-`pip install executorch[openvino]` does not fail but installs an older ExecuTorch release; see
+the OpenVINO extra for ExecuTorch 1.7.0 cannot be installed. See
 [OpenVINO Backend](build-run-openvino.md) for what to do there.
 
 The MLX delegate has a similar requirement. Its Metal kernels live in a separate `mlx.metallib`
@@ -444,7 +445,7 @@ there. Releases also cover CUDA 13.2 and 13.4 on their own indexes, so you can p
 matching the CUDA version you have (`cu132` or `cu134`). For CUDA 13.2:
 
 ```
-pip install executorch torch \
+pip install executorch==1.7.0 torch==2.16.0 \
   --index-url https://download.pytorch.org/whl/cu132 \
   --extra-index-url https://pypi.org/simple
 ```

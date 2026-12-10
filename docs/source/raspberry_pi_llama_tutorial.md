@@ -48,6 +48,7 @@ python3 --version  # Should be 3.11-3.15
 hash cmake git md5sum 2>/dev/null || echo "Missing required tools"
 
 cmake --version  # Should be 3.26+ at minimum
+```
 
 ## Development Environment Setup
 
@@ -57,7 +58,8 @@ First, clone the ExecuTorch repository with the Raspberry Pi support:
 
 ```bash
 # Create project directory
-mkdir ~/executorch-rpi && cd ~/executorch-rpi &&  git clone -b release/1.0 https://github.com/pytorch/executorch.git &&
+mkdir -p ~/executorch-rpi && cd ~/executorch-rpi
+git clone -b release/1.7 --recurse-submodules https://github.com/pytorch/executorch.git
 cd executorch
 ```
 
