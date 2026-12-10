@@ -99,7 +99,8 @@ class Program final {
    *     than its header or than the sizes its header states, when the
    *     DataLoader reports its size.
    * @returns Other errors, for example the DataLoader's error when a read
-   *     fails.
+   *     fails, or when a check needs the data size and the loader cannot
+   *     report it.
    */
   ET_NODISCARD static Result<Program> load(
       DataLoader* loader,

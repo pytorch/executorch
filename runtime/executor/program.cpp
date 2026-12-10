@@ -130,6 +130,12 @@ Result<executorch_flatbuffer::ExecutionPlan*> get_execution_plan(
             segment_base_offset,
             segment_data_size);
         size_t expected = segment_base_offset + segment_data_size;
+        if (!data_size.ok()) {
+          ET_LOG(
+              Error,
+              "Checking the end of the segments needs the data size, which the loader cannot report");
+          return data_size.error();
+        }
         size_t actual = data_size.get();
         ET_CHECK_OR_RETURN_ERROR(
             expected <= actual,
@@ -142,6 +148,9 @@ Result<executorch_flatbuffer::ExecutionPlan*> get_execution_plan(
       // No header; the program consumes the whole file, and there are no
       // segments.
       if (!data_size.ok()) {
+        ET_LOG(
+            Error,
+            "A program without a header needs the data size, which the loader cannot report");
         return data_size.error();
       }
       program_size = data_size.get();

@@ -726,6 +726,13 @@ TEST_F(ProgramTest, LoadLegacyHeaderWithoutDataSize) {
   EXPECT_EQ(Program::load(&loader).error(), Error::Ok);
 }
 
+TEST_F(ProgramTest, LoadFromLoaderOfUnknownSizeReturnsItsError) {
+  // The header states segment_data_size, so checking it needs the data size.
+  std::vector<uint8_t> data = read_program(*multi_loader_);
+  UnknownSizeLoader loader(data.data(), data.size());
+  EXPECT_EQ(Program::load(&loader).error(), Error::NotSupported);
+}
+
 TEST_F(ProgramTest, LoadFromLoaderThatReportsItsSizeAfterItsFirstRead) {
   // Both need the size: ModuleAdd has no header, and ModuleMultipleEntry has
   // segments.
