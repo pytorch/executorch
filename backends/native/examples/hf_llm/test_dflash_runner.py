@@ -46,6 +46,8 @@ from executorch.extension.llm.export.model_metadata import (
 )
 from torch import nn
 from torch.export import Dim
+from torchao.quantization import IntxWeightOnlyConfig, quantize_
+from torchao.quantization.granularity import PerGroup
 from transformers import AutoModelForCausalLM, LlamaConfig
 
 # The synthetic draft's target layers, hidden size and vocabulary.
@@ -167,6 +169,74 @@ class _CountingTarget(nn.Module):
         return logits[:, logits_to_keep] + zero
 
 
+class _PooledTapTarget(_CountingTarget):
+    """The counting target tapping, as blk.0.inp, the mean of its embeddings
+    over the call's tokens: one row a call."""
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        cache_position: torch.Tensor,
+        logits_to_keep: torch.Tensor,
+    ) -> torch.Tensor:
+        logits = super().forward(input_ids, cache_position, logits_to_keep)
+        return logits + self.embed(input_ids).mean(1, keepdim=True).sum() * 0.0
+
+
+def _export_pooled_tap_target(path: str) -> None:
+    seq = Dim("seq", min=1, max=_MAX_TOKENS)
+    rows = Dim("rows", min=1, max=_MAX_TOKENS)
+    with torch.no_grad():
+        program = torch.export.export(
+            _PooledTapTarget().eval(),
+            (
+                torch.zeros((1, 6), dtype=torch.long),
+                torch.arange(6),
+                torch.tensor([0, 5]),
+            ),
+            dynamic_shapes=({1: seq}, {0: seq}, {0: rows}),
+            strict=True,
+        )
+    package = to_native(
+        program, metadata=_toy_geometry() | write_logits_to_keep_mode("selected")
+    )
+    (method,) = package.program.methods
+    # The tap is the mean that the method's last sum reduces.
+    tap = [
+        node.inputs[0].arg.value.name
+        for node in method.graph.nodes
+        if node.target == "torch.ops.aten.sum.dim_IntList"
+    ][-1]
+    names = {"token_embd.weight": "forward/embed.weight", "blk.0.inp": tap}
+    package.save(
+        path,
+        annotations={"llm": {"version": LLM_VERSION, "methods": {"forward": names}}},
+    )
+
+
+class _SpareTableTarget(_CountingTarget):
+    """The counting target with a second table of its embeddings' shape, in
+    int4 with a scale per group, whose rows it gathers to no effect."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.spare = nn.Embedding(_TOY_VOCAB, _TOY_WIDTH)
+        quantize_(
+            self,
+            IntxWeightOnlyConfig(weight_dtype=torch.int4, granularity=PerGroup(32)),
+            filter_fn=lambda module, fqn: fqn == "spare",
+        )
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        cache_position: torch.Tensor,
+        logits_to_keep: torch.Tensor,
+    ) -> torch.Tensor:
+        logits = super().forward(input_ids, cache_position, logits_to_keep)
+        return logits + self.spare(input_ids).sum() * 0.0
+
+
 class _CountingDraft(nn.Module):
     """Proposes anchor + 1, anchor + 2, ... as each row's best candidate,
     except at row _TOY_MISS, which proposes a token the target rejects."""
@@ -204,7 +274,7 @@ class _CountingDraft(nn.Module):
         return candidates, scores + zero
 
 
-def _export_counting_draft(draft: nn.Module, path: str) -> None:
+def _export_counting_draft(draft: nn.Module, path: str, imports: bool = True) -> None:
     draft_rows = 3 + 2 * _TOY_BLOCK
     with torch.no_grad():
         program = torch.export.export(
@@ -225,6 +295,7 @@ def _export_counting_draft(draft: nn.Module, path: str) -> None:
             ),
             strict=True,
         )
+    names = {"token_embd.weight": "draft_forward/embed.weight"}
     to_native(
         {"draft_forward": program},
         metadata=_toy_geometry()
@@ -236,24 +307,40 @@ def _export_counting_draft(draft: nn.Module, path: str) -> None:
             SELECTOR_TOP_K_KEY: _TOY_TOP_K,
             MAX_CONTEXT_KEY: 32,
         },
-    ).save(path)
+    ).save(
+        path,
+        annotations=(
+            {"llm": {"version": LLM_VERSION, "methods": {"draft_forward": names}}}
+            if imports
+            else None
+        ),
+        imports=({key: name for name, key in names.items()} if imports else None),
+    )
 
 
 def export_counting_drafts(root: Path) -> None:
     """Exports to `root` the counting target, whose llm annotations name its
-    token embeddings and their output, blk.0.inp, and a counting draft with
-    the target's embeddings; the target without annotations and with only its
-    last row's logits, which pair with no draft; and the target taking at
-    most 7 tokens a call."""
+    token embeddings and their output, blk.0.inp, and a counting draft that
+    imports the target's embeddings; the target without annotations and with
+    only its last row's logits, which pair with no draft; the target taking
+    at most 7 tokens a call; the target annotated with an int4 table as its
+    embeddings, which the draft cannot import; and a draft that stores its
+    own copy of the embeddings instead."""
     torch.manual_seed(5)
     counting_target = _CountingTarget().eval()
+    spare_target = _SpareTableTarget().eval()
+    spare_target.load_state_dict(counting_target.state_dict(), strict=False)
     programs = {}
-    for max_tokens in (_MAX_TOKENS, 7):
+    for module, max_tokens in (
+        (counting_target, _MAX_TOKENS),
+        (counting_target, 7),
+        (spare_target, _MAX_TOKENS),
+    ):
         seq = Dim("seq", min=1, max=max_tokens)
         rows = Dim("rows", min=1, max=max_tokens)
         with torch.no_grad():
-            programs[max_tokens] = torch.export.export(
-                counting_target,
+            programs[module, max_tokens] = torch.export.export(
+                module,
                 (
                     torch.zeros((1, 6), dtype=torch.long),
                     torch.arange(6),
@@ -262,14 +349,50 @@ def export_counting_drafts(root: Path) -> None:
                 dynamic_shapes=({1: seq}, {0: seq}, {0: rows}),
                 strict=True,
             )
-    for name, max_tokens, logits_to_keep, annotate in (
-        ("counting_target", _MAX_TOKENS, "selected", True),
-        ("counting_target_plain", _MAX_TOKENS, "selected", False),
-        ("counting_target_last", _MAX_TOKENS, "last", True),
-        ("counting_target_narrow", 7, "selected", True),
+    for name, module, max_tokens, embeddings, logits_to_keep, annotate in (
+        (
+            "counting_target",
+            counting_target,
+            _MAX_TOKENS,
+            "embed.weight",
+            "selected",
+            True,
+        ),
+        (
+            "counting_target_plain",
+            counting_target,
+            _MAX_TOKENS,
+            "embed.weight",
+            "selected",
+            False,
+        ),
+        (
+            "counting_target_last",
+            counting_target,
+            _MAX_TOKENS,
+            "embed.weight",
+            "last",
+            True,
+        ),
+        (
+            "counting_target_narrow",
+            counting_target,
+            7,
+            "embed.weight",
+            "selected",
+            True,
+        ),
+        (
+            "counting_target_spare",
+            spare_target,
+            _MAX_TOKENS,
+            "spare.parametrizations.weight.original0",
+            "selected",
+            True,
+        ),
     ):
         package = to_native(
-            programs[max_tokens],
+            programs[module, max_tokens],
             metadata=_toy_geometry() | write_logits_to_keep_mode(logits_to_keep),
         )
         (method,) = package.program.methods
@@ -279,7 +402,7 @@ def export_counting_drafts(root: Path) -> None:
             if node.target == "torch.ops.aten.embedding.default"
             and node.inputs[0].arg.value.name.startswith("p_embed")
         )
-        names = {"token_embd.weight": "forward/embed.weight", "blk.0.inp": tap}
+        names = {"token_embd.weight": f"forward/{embeddings}", "blk.0.inp": tap}
         package.save(
             str(root / f"{name}.ptn"),
             annotations=(
@@ -291,6 +414,7 @@ def export_counting_drafts(root: Path) -> None:
     draft = _CountingDraft().eval()
     draft.embed.weight = counting_target.embed.weight
     _export_counting_draft(draft, str(root / "counting_draft.ptn"))
+    _export_counting_draft(draft, str(root / "counting_draft_plain.ptn"), False)
 
 
 class _ShortScoresDraft(DFlashDraftMethod):
@@ -464,6 +588,7 @@ class DFlashRunnerTest(unittest.TestCase):
     def _tokens(self, *flags: str) -> tuple[list[int], list[str]]:
         lines = self._decode(
             f"--target={self.target}",
+            "--require_shared_constants",
             "--print_margins",
             *flags,
         )
@@ -491,13 +616,28 @@ class DFlashRunnerTest(unittest.TestCase):
         # A prompt longer than the draft's 32 context rows a call, then
         # verify steps whose rejections rewind the target: greedy speculative
         # decoding over the base target's tapped layer inputs produces the
-        # target's own tokens.
+        # target's own tokens, with the taps on the device or through the host.
+        # The draft's embeddings and tied head are the target's, byte for
+        # byte, and use its storage.
         prompt = "--prompt_tokens=" + ",".join(str(7 * i + 3) for i in range(40))
         want, target_lines = self._tokens(prompt, "--target_only")
         self.assertEqual(len(want), 20)
-        for proposals in ("15", "3"):
-            _, lines = self._tokens(prompt, f"--draft_proposals={proposals}")
-            self._assert_target_tokens(lines, target_lines, proposals)
+        for handoff, line in (
+            ("auto", "handoff:   taps in a rows buffer on the engine's device"),
+            ("host", "handoff:   taps copied through host memory"),
+        ):
+            for proposals in ("15", "3"):
+                _, lines = self._tokens(
+                    prompt, f"--draft_proposals={proposals}", f"--tap_handoff={handoff}"
+                )
+                self._assert_target_tokens(
+                    lines, target_lines, f"{handoff} {proposals}"
+                )
+                self.assertTrue(any(row.startswith(line) for row in lines), lines)
+                self.assertIn(
+                    "shared:    2 of 2 candidate draft constants use the target's",
+                    lines,
+                )
 
     def _count(self, draft: str, *flags: str, target: str | None = None) -> list[str]:
         return self._decode(
@@ -510,7 +650,8 @@ class DFlashRunnerTest(unittest.TestCase):
     def test_speculative_decoding_keeps_the_accepted_proposals(self) -> None:
         # The counting draft's first _TOY_MISS proposals are what the counting
         # target predicts, so each step keeps them and the target's next token:
-        # fewer when fewer are proposed. 0, the default, proposes the most.
+        # fewer when fewer are proposed; 0, the default, proposes the most. Its
+        # embeddings are the target's, and use the target's storage.
         for proposals, accepted in (
             ("7", _TOY_MISS),
             ("2", 2),
@@ -518,6 +659,9 @@ class DFlashRunnerTest(unittest.TestCase):
             ("0", _TOY_MISS),
         ):
             lines = self._count(self.counting_draft, f"--draft_proposals={proposals}")
+            self.assertIn(
+                "shared:    1 of 1 candidate draft constants use the target's", lines
+            )
             tokens = next(row for row in lines if row.startswith("tokens:"))
             self.assertEqual(
                 [int(t) for t in tokens.split()[1:]], list(range(8, 28)), proposals
@@ -637,6 +781,72 @@ class DFlashRunnerTest(unittest.TestCase):
             self.assertEqual(
                 [int(t) for t in _row(lines, "tokens:")], list(range(8, 28)), name
             )
+
+    def _fail(self, *flags: str) -> str:
+        result = subprocess.run(
+            _runner(*flags), capture_output=True, text=True, timeout=600
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        return result.stderr
+
+    def test_refuses_a_tap_without_one_row_per_token(self) -> None:
+        # A tap of one row for a call of 3 tokens is refused after the call,
+        # whether its rows go to a rows buffer or through host memory.
+        target = str(Path(self.counting_target).parent / "pooled_tap_target.ptn")
+        _export_pooled_tap_target(target)
+        for handoff in ("auto", "host"):
+            stderr = self._fail(
+                f"--draft={self.counting_draft}",
+                f"--target={target}",
+                "--prompt_tokens=5,6,7",
+                f"--tap_handoff={handoff}",
+            )
+            self.assertIn(
+                "the target's tap 0 returned [1, 1, 64] for a call of 3 tokens",
+                stderr,
+                handoff,
+            )
+
+    def test_refuses_a_target_whose_import_differs(self) -> None:
+        # The target annotates an int4 table as its token embeddings: the
+        # draft, which imports F32 embeddings by that name, is refused by
+        # name before anything loads.
+        target = str(Path(self.counting_target).parent / "counting_target_spare.ptn")
+        error = self._fail(
+            f"--draft={self.counting_draft}",
+            f"--target={target}",
+            "--prompt_tokens=5,6,7",
+        )
+        self.assertIn(
+            "imported from base 'token_embd.weight', the base constant's dtype, "
+            "sizes or quantization differ",
+            error,
+        )
+
+    def test_shares_only_constants_the_draft_imports(self) -> None:
+        # A draft that stores its own embeddings, or a run that loads the
+        # imported ones again from the target's package, shares nothing and
+        # decodes the same; requiring sharing of a draft that imports nothing
+        # fails.
+        plain = str(Path(self.counting_draft).parent / "counting_draft_plain.ptn")
+        for draft, flags in (
+            (plain, ()),
+            (self.counting_draft, ("--noshare_target_constants",)),
+        ):
+            lines = self._count(draft, "--draft_proposals=7", *flags)
+            self.assertIn(
+                "shared:    0 of 0 candidate draft constants use the target's", lines
+            )
+            self.assertEqual(
+                [int(t) for t in _row(lines, "tokens:")], list(range(8, 28))
+            )
+        error = self._fail(
+            f"--draft={plain}",
+            f"--target={self.counting_target}",
+            "--require_shared_constants",
+            "--prompt_tokens=5,6,7",
+        )
+        self.assertIn("the draft imports no constant to share with the target", error)
 
     def test_refuses_a_draft_without_its_base(self) -> None:
         # The draft imports its token embeddings and output head: without the
