@@ -50,11 +50,19 @@ from torch.fx import Node
 from torch.library import triton_op, wrap_triton
 
 
+# Longest KV length the autotune scenarios time: a cache declared longer (an
+# off-graph capacity of a million rows) is tuned as if it held this many, and
+# its compile-time example storage holds only this many rows (CudaBackend's
+# _bounded_offgraph_kv_autotune_storage). A multiple of every KV block size.
+AUTOTUNE_MAX_KV_LEN = 131072
+
+
 def _kv_len_scenarios(args) -> list[int]:
     """KV lengths to autotune the kernels that read KV_LEN_ptr at: a short, a
-    middle and a full cache, never fewer than the queries. Autotuning would
-    otherwise see a zero-filled length and time empty sweeps."""
-    lk = int(args["Lk"])
+    middle and a full cache (up to AUTOTUNE_MAX_KV_LEN), never fewer than the
+    queries. Autotuning would otherwise see a zero-filled length and time empty
+    sweeps."""
+    lk = min(int(args["Lk"]), AUTOTUNE_MAX_KV_LEN)
     lq = int(args.get("Lq", args.get("LQ", 1)))
     return sorted({min(lk, max(lq, length)) for length in (1024, lk // 8, lk)})
 
