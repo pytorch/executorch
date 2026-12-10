@@ -179,6 +179,7 @@ def _minimal_cmake_flags() -> List[str]:
         "-DEXECUTORCH_BUILD_VULKAN=OFF",
         "-DEXECUTORCH_BUILD_XNNPACK=OFF",
         "-DEXECUTORCH_BUILD_CMSIS_NN_PYBINDS=OFF",
+        "-DEXECUTORCH_BUILD_ESP_NN_PYBINDS=OFF",
     ]
 
 
@@ -2912,12 +2913,14 @@ class CustomBuild(build):
 
             if cmake_cache.is_enabled("EXECUTORCH_BUILD_VULKAN"):
                 cmake_build_args += ["--target", "vulkan_backend"]
-                # VGF can configure the registry target without linking it.
-                # Only Vulkan requires this DSO in the Python wheel today.
+            if cmake_cache.is_enabled("EXECUTORCH_VULKAN_SHARED_RUNTIME_REQUIRED"):
                 cmake_build_args += ["--target", "executorch_vulkan_shared_runtime"]
 
             if cmake_cache.is_enabled("EXECUTORCH_BUILD_CMSIS_NN_PYBINDS"):
                 cmake_build_args += ["--target", "cmsis_nn"]
+
+            if cmake_cache.is_enabled("EXECUTORCH_BUILD_ESP_NN_PYBINDS"):
+                cmake_build_args += ["--target", "_esp_nn_scratch"]
 
             if cmake_cache.is_enabled("EXECUTORCH_BUILD_CUDA"):
                 # The stream helper is not named here: the delegate links it PUBLIC, so
@@ -3254,14 +3257,12 @@ setup(
                         "EXECUTORCH_COREML_DELEGATE_LIBRARY_BUILT",
                     ],
                 ),
-                # The Vulkan delegate requires one shared registry DSO even
-                # when its own library is static. VGF currently configures this
-                # target but does not use it, so do not ship it for VGF-only wheels.
+                # Both delegates need one registry DSO.
                 BuiltFile(
                     src_dir="%CMAKE_CACHE_DIR%/backends/vulkan_shared/%BUILD_TYPE%/",
                     src_name=get_dynamic_lib_name("executorch_vulkan_shared_runtime"),
                     dst="executorch/lib/",
-                    dependent_cmake_flags=["EXECUTORCH_BUILD_VULKAN"],
+                    dependent_cmake_flags=["EXECUTORCH_VULKAN_SHARED_RUNTIME_REQUIRED"],
                 ),
                 BuiltFile(
                     src_dir="%CMAKE_CACHE_DIR%/backends/apple/coreai/",
@@ -3331,6 +3332,19 @@ setup(
                         "EXECUTORCH_BUILD_CMSIS_NN_PYBINDS",
                     ],
                 ),
+                *[
+                    BuiltExtension(
+                        src=(
+                            f"_esp_nn_scratch_{profile}.cp*"
+                            if _is_windows()
+                            else f"_esp_nn_scratch_{profile}.*"
+                        ),
+                        src_dir="backends/espressif/scratch/%BUILD_TYPE%/",
+                        modpath=f"executorch.backends.espressif._esp_nn_scratch_{profile}",
+                        dependent_cmake_flags=["EXECUTORCH_BUILD_ESP_NN_PYBINDS"],
+                    )
+                    for profile in ("esp32s3", "riscv_pie", "generic", "ansi")
+                ],
                 BuiltExtension(
                     src="extension/llm/runner/_llm_runner.*",  # @lint-ignore https://github.com/pytorch/executorch/blob/cb3eba0d7f630bc8cec0a9cc1df8ae2f17af3f7a/scripts/lint_xrefs.sh
                     modpath="executorch.extension.llm.runner._llm_runner",
