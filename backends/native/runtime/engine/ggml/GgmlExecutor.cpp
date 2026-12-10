@@ -2761,6 +2761,8 @@ class GgmlExecutable final : public EngineExecutable {
     }
     cached_graphs_.clear();
     offgraph_storage_ = kv_cache_.pool().storage();
+    offgraph_cache_.block_queries =
+        kv_cache_.cells != nullptr && kv_cache_.cells->block_queries();
     offgraph_cache_.layers.clear();
     for (const GgmlKvPool::Layer& layer : offgraph_storage_->layers) {
       offgraph_cache_.layers.push_back(
@@ -2939,12 +2941,14 @@ class GgmlExecutable final : public EngineExecutable {
   }
 
   // Fills each window's cache rows and mask from the placed cell step, which
-  // every layer of the forward shares.
+  // every layer of the forward shares. Under block_queries the mask's rows
+  // are the step's query rows.
   void prepare_cell_step(GraphInstance& instance) {
     const OffGraphUploads& slots = *instance.offgraph;
     const ggml_fp16_t attend = ggml_fp32_to_fp16(0.0f);
     const ggml_fp16_t masked =
         ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
+    const bool block_queries = offgraph_cache_.block_queries;
     for (const OffGraphUploads::Group& group : slots.groups) {
       const cache::CellStep* step = kv_cache_.cells->place_step(
           group.layer,
@@ -2954,15 +2958,25 @@ class GgmlExecutable final : public EngineExecutable {
           static_cast<int64_t>(step->cells.size()) != slots.tokens) {
         throw std::logic_error("ggml: the cell step does not fit the graph");
       }
+      if (block_queries &&
+          static_cast<int64_t>(step->query_rows.size()) != slots.queries) {
+        throw std::invalid_argument(
+            "ggml: update_and_attend has " + std::to_string(slots.queries) +
+            " query rows, but the declared DFlash step queries " +
+            std::to_string(step->query_rows.size()));
+      }
       std::vector<uint8_t>& rows = instance.uploads[group.rows].bytes;
       rows.resize(step->cells.size() * sizeof(int32_t));
       std::memcpy(rows.data(), step->cells.data(), rows.size());
       std::vector<uint8_t>& mask = instance.uploads[group.mask].bytes;
       mask.resize(
-          static_cast<size_t>(slots.tokens * group.keys) * sizeof(ggml_fp16_t));
+          static_cast<size_t>(slots.queries * group.keys) *
+          sizeof(ggml_fp16_t));
       auto* bias = reinterpret_cast<ggml_fp16_t*>(mask.data());
-      for (int64_t i = 0; i < slots.tokens; ++i) {
-        const uint8_t* bits = step->mask_bits.data() + i * step->read_len;
+      for (int64_t i = 0; i < slots.queries; ++i) {
+        const int64_t row =
+            block_queries && !step->query_rows_only ? step->query_rows[i] : i;
+        const uint8_t* bits = step->mask_bits.data() + row * step->read_len;
         for (int64_t j = 0; j < group.keys; ++j) {
           bias[i * group.keys + j] =
               j < step->read_len && bits[j] != 0 ? attend : masked;
@@ -3011,7 +3025,7 @@ class GgmlExecutable final : public EngineExecutable {
         "ggml: " + check.what +
         " must be an integer F32 holds exactly: a graph input, a small "
         "constant or an arange, through integer casts, views or repeats, "
-        "adds or subtracts");
+        "adds, subtracts or gathers");
   }
 
   static std::out_of_range inexact_host_integer(const HostIntegerCheck& check) {
