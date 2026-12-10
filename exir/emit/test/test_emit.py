@@ -580,6 +580,42 @@ class TestEmit(unittest.TestCase):
             program.execution_plan[0].chains[0].stacktrace[2].items[-2].name, "forward"
         )
 
+    def test_stacktrace_for_dynamic_view(self) -> None:
+        class Views(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x.view(-1).sin()
+
+        for emit_stacktrace in (False, True):
+            with self.subTest(emit_stacktrace=emit_stacktrace):
+                program = to_edge(
+                    export(
+                        Views(),
+                        (torch.randn(2, 3),),
+                        dynamic_shapes={"x": {0: Dim("batch", min=1, max=4)}},
+                        strict=True,
+                    ),
+                    compile_config=self.compile_config,
+                ).to_executorch(
+                    ExecutorchBackendConfig(emit_stacktrace=emit_stacktrace)
+                )
+                plan = program.executorch_program.execution_plan[0]
+                chain = plan.chains[0]
+                views = [
+                    i
+                    for i, instruction in enumerate(chain.instructions)
+                    if isinstance(instruction.instr_args, KernelCall)
+                    and plan.operators[instruction.instr_args.op_index].name
+                    == "executorch_prim::et_view"
+                ]
+                self.assertEqual(len(views), 1)
+                if emit_stacktrace:
+                    self.assertEqual(len(chain.stacktrace), len(chain.instructions))
+                    self.assertIn(
+                        "view(-1)", chain.stacktrace[views[0]].items[-1].context
+                    )
+                else:
+                    self.assertIsNone(chain.stacktrace)
+
     def test_stacktrace_off(self) -> None:
         class Foo(torch.nn.Module):
             def forward(self, x: torch.Tensor) -> torch.Tensor:

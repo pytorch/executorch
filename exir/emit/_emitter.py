@@ -1343,6 +1343,12 @@ class _Emitter(torch.fx.Interpreter):
             )
         )
         self.chain.instructions.append(kernel)
+        if self.emitter_state.emit_stacktrace:
+            chain_stacktrace = self.chain.stacktrace or []
+            chain_stacktrace.append(
+                _stacktrace_to_framelist(self.node.meta["stack_trace"])
+            )
+            self.chain.stacktrace = chain_stacktrace
         return out_arg
 
     def _add_debug_handle(
