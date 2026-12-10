@@ -65,6 +65,14 @@ NUMERIC_SLOTS = 1 << 17
 #: other at the test's lengths by more than the tolerance resolves.
 PLANTED_LOGIT = 32.0
 
+
+def this_gpu() -> str:
+    """The Metal device name of the GPU running the tests."""
+    import mlx.core as mx
+
+    return str(mx.device_info(mx.Device(mx.gpu)).get("device_name", ""))
+
+
 CAPTURE = (
     importlib.util.find_spec("helion") is not None and torch.backends.mps.is_available()
 )
@@ -186,17 +194,22 @@ class TestTargets(unittest.TestCase):
                     "generate it again (generate_cache_kernels.py)",
                 )
 
-    @unittest.skipUnless(CAPTURE, "needs Helion and an MPS device")
+    @unittest.skipUnless(
+        CAPTURE and importlib.util.find_spec("mlx") is not None,
+        "needs Helion, MLX and an MPS device",
+    )
     def test_generated_source_is_current(self) -> None:
         """At the Helion commit a source records, the generator writes it."""
         from executorch.backends.mlx.helion.tools import generate_cache_kernels as gen
 
         installed = gen.helion_commit()
         checked = 0
-        for module, source, _, _ in TARGETS:
+        for module, source, _, chip in TARGETS:
             recorded = gen.Provenance.of(source.read_text())
             self.assertIsNotNone(recorded, f"{source.name} records no provenance")
             if recorded.helion != installed:
+                continue
+            if chip != this_gpu():
                 continue
             checked += 1
             with self.subTest(module=module.__name__):
@@ -208,6 +221,21 @@ class TestTargets(unittest.TestCase):
                 )
         if not checked:
             self.skipTest(f"no source was generated with Helion {installed}")
+
+    def test_source_records_its_target_chip(self) -> None:
+        """A source is captured on the chip its target pins: Helion writes a
+        register operand's element indices from the layout it probes on the
+        capture GPU, and the chips differ, so a source captured on another
+        chip computes other values on this one."""
+        from executorch.backends.mlx.helion.tools import generate_cache_kernels as gen
+
+        for _, source, _, chip in TARGETS:
+            with self.subTest(source=source.name):
+                recorded = gen.Provenance.of(source.read_text())
+                self.assertIsNotNone(recorded, f"{source.name} records no provenance")
+                if not recorded.gpu:
+                    self.skipTest(f"{source.name} predates the recorded capture GPU")
+                self.assertEqual(recorded.gpu, chip)
 
     @unittest.skipUnless(
         CAPTURE and importlib.util.find_spec("mlx") is not None,
@@ -226,10 +254,12 @@ class TestTargets(unittest.TestCase):
         rng = torch.Generator().manual_seed(0)
         installed = gen.helion_commit()
         checked = 0
-        for module, source, dtype, _ in TARGETS:
+        for module, source, dtype, chip in TARGETS:
             if gen.Provenance.of(source.read_text()).helion != installed:
                 continue
             checked += 1
+            if chip != this_gpu():
+                continue
             target = helion_target(module.TARGET.name)
             mx_dtype = getattr(mx, str(dtype).removeprefix("torch."))
             for variant in target.variants_for(CACHE_ATTENTION):
@@ -357,8 +387,10 @@ class TestTargets(unittest.TestCase):
         rng = torch.Generator().manual_seed(0)
         installed = gen.helion_commit()
         checked = 0
-        for module, source, dtype, _ in TARGETS:
+        for module, source, dtype, chip in TARGETS:
             if gen.Provenance.of(source.read_text()).helion != installed:
+                continue
+            if chip != this_gpu():
                 continue
             target = helion_target(module.TARGET.name)
             mx_dtype = getattr(mx, str(dtype).removeprefix("torch."))
@@ -412,9 +444,7 @@ class TestTargets(unittest.TestCase):
                         out = outputs[c.result_launch][c.result_index].reshape(q.shape)
                         got = torch.from_numpy(np.array(out.astype(mx.float32)))
                         self.assertTrue(
-                            torch.equal(
-                                got[0, :, 0], value.repeat_interleave(hpg, 0)
-                            )
+                            torch.equal(got[0, :, 0], value.repeat_interleave(hpg, 0))
                         )
                         # [chunks, G, R], row j * rows + t of head g * hpg + j.
                         lse = torch.from_numpy(
@@ -461,21 +491,23 @@ class TestTargets(unittest.TestCase):
                     continue
                 checked += 1
                 planted = (0, start // 2, start)
-                codes = (
-                    torch.randint(
-                        256,
-                        (len(planted) + 1, c.groups, d // 2),
-                        dtype=torch.uint8,
-                        generator=rng,
-                    )
+                codes = torch.randint(
+                    256,
+                    (len(planted) + 1, c.groups, d // 2),
+                    dtype=torch.uint8,
+                    generator=rng,
                 )
                 params = (
                     torch.stack(
                         (
-                            torch.rand(len(planted) + 1, c.groups, d // 32, generator=rng)
+                            torch.rand(
+                                len(planted) + 1, c.groups, d // 32, generator=rng
+                            )
                             * 0.05
                             + 0.01,
-                            -torch.rand(len(planted) + 1, c.groups, d // 32, generator=rng)
+                            -torch.rand(
+                                len(planted) + 1, c.groups, d // 32, generator=rng
+                            )
                             * 15,
                         ),
                         -1,
