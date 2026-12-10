@@ -290,6 +290,30 @@ from `chat_template_kwargs` on a request. This configures prompt text, not tool
 permissions or model behavior guarantees. Keep templates and profiles in trusted
 operator-controlled files.
 
+## Independently tokenized user turns
+
+A trusted Python adapter can mark a user turn that was tokenized as its own
+sequence, rather than jointly with the surrounding conversation:
+
+```python
+from executorch.examples.llm_server.python.protocol import (
+    ChatMessage,
+    StandaloneUserMessage,
+)
+
+messages = [
+    ChatMessage(role="user", content="Check the exhibit catalog."),
+    ChatMessage(role="assistant", content="Which exhibit?"),
+    StandaloneUserMessage(content="The observatory."),
+]
+```
+
+The bundled Muse Glimmer template emits the tokenizer's beginning-of-sequence
+(BOS) token before the marked turn's user header. Other templates must support
+`starts_new_sequence` to honor it. The OpenAI HTTP schema is unchanged: a user
+role alone does not imply standalone tokenization. Use the existing operator
+profile or external template for task instructions.
+
 ## Architecture
 
 Control plane (this dir, Python): an OpenAI adapter (`serving_chat`) over a

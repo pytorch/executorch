@@ -29,7 +29,7 @@ import uuid
 from typing import Optional
 
 from .chat_template import ChatTemplate
-from .protocol import ChatMessage
+from .protocol import ChatMessage, StandaloneUserMessage
 from .session_runtime import PromptInput
 
 # The assistant header that precedes a turn's generation scaffold + content.
@@ -166,6 +166,7 @@ class OpenAITranscriptState:
             entry = json.dumps(
                 [
                     m.role,
+                    isinstance(m, StandaloneUserMessage),
                     m.name,
                     m.tool_call_id,
                     cls._assistant_fingerprint(m.content, m.tool_calls),

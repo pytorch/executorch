@@ -201,6 +201,12 @@
         {%- endif -%}
         {{- '<|eot|>' -}}
     {%- elif role == 'user' -%}
+        {%- if message.get('starts_new_sequence') is sameas true -%}
+            {%- if not bos_token -%}
+                {{- raise_exception('A standalone user message requires a tokenizer BOS token.') -}}
+            {%- endif -%}
+            {{- bos_token -}}
+        {%- endif -%}
         {{- '<|start|>user<|message|>' -}}
         {{- render_content(message['content']) -}}
         {{- '<|eot|>' -}}

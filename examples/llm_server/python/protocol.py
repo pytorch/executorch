@@ -49,6 +49,17 @@ class ChatMessage(BaseModel):
     tool_call_id: Optional[str] = None
 
 
+class StandaloneUserMessage(ChatMessage):
+    """A user turn a Python adapter knows was tokenized as a separate sequence.
+
+    Supporting templates preserve its beginning-of-sequence token. HTTP requests
+    parse messages as ChatMessage, so a client cannot opt into this framing.
+    """
+
+    role: Literal["user"] = "user"
+    starts_new_sequence: Literal[True] = True
+
+
 class StreamOptions(BaseModel):
     include_usage: bool = False
 
