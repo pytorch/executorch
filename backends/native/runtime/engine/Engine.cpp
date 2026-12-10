@@ -131,6 +131,18 @@ std::unique_ptr<EngineExecutable> EngineContext::compile_checked(
   return executable;
 }
 
+SharedConstants::~SharedConstants() = default;
+
+// NOLINTNEXTLINE(clang-diagnostic-missing-noreturn): overrides may return.
+std::shared_ptr<const SharedConstants> EngineContext::export_constants(
+    const std::vector<std::string>&) const {
+  throw std::runtime_error("engine cannot share constants between contexts");
+}
+
+std::vector<std::string> EngineContext::shared_constant_keys() const {
+  return {};
+}
+
 EngineHost::~EngineHost() = default;
 
 void EngineHost::validate_execution_policy(
@@ -155,6 +167,18 @@ std::unique_ptr<EngineContext> EngineHost::create_context_with_policy(
   EngineHost::validate_execution_policy(policy, std::nullopt);
   return create_context_with_options(
       std::move(program), std::move(package), bindings);
+}
+
+std::unique_ptr<EngineContext> EngineHost::create_context_sharing_constants(
+    std::shared_ptr<const Program> program,
+    std::shared_ptr<const Package> package,
+    const EngineContextOptions& options,
+    SharedConstantCandidates candidates) {
+  if (candidates.policy == SharePolicy::kRequired && !candidates.keys.empty()) {
+    throw std::invalid_argument(name() + ": cannot share constants");
+  }
+  return create_context_with_options(
+      std::move(program), std::move(package), options);
 }
 
 std::unique_ptr<EngineContext> EngineHost::create_context_with_options(
