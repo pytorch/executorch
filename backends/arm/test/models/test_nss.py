@@ -190,6 +190,23 @@ def _set_nss_calibration_samples(pipeline):
     )
 
 
+def _set_nss_fp64_quantized_reference(pipeline):
+    quantize_stage = pipeline._stages[pipeline.find_pos("quantize")].args[0]
+    pipeline.change_args(
+        "quantize",
+        _NssFp64ReferenceQuantize(
+            quantizer=quantize_stage.quantizer,
+            quantization_config=quantize_stage.quantization_config,
+            calibrate=quantize_stage.calibrate,
+            calibration_samples=quantize_stage.calibration_samples,
+            is_qat=quantize_stage.is_qat,
+            set_global=False,
+            fold_quantize=quantize_stage.fold_quantize,
+            dynamic_shapes=quantize_stage.dynamic_shapes,
+        ),
+    )
+
+
 @common.parametrize("use_real_data", input_test_data)
 def test_nss_tosa_FP(use_real_data):
     pipeline = TosaPipelineFP[input_t](
@@ -229,21 +246,8 @@ def test_nss_tosa_INT(use_real_data, is_qat):
     )
     if use_real_data:
         _set_nss_calibration_samples(pipeline)
-    elif not is_qat:
-        quantize_stage = pipeline._stages[pipeline.find_pos("quantize")].args[0]
-        pipeline.change_args(
-            "quantize",
-            _NssFp64ReferenceQuantize(
-                quantizer=quantize_stage.quantizer,
-                quantization_config=quantize_stage.quantization_config,
-                calibrate=quantize_stage.calibrate,
-                calibration_samples=quantize_stage.calibration_samples,
-                is_qat=quantize_stage.is_qat,
-                set_global=False,
-                fold_quantize=quantize_stage.fold_quantize,
-                dynamic_shapes=quantize_stage.dynamic_shapes,
-            ),
-        )
+    if use_real_data == is_qat:
+        _set_nss_fp64_quantized_reference(pipeline)
     pipeline.run()
 
 
@@ -338,6 +342,8 @@ def test_nss_vgf_INT(use_real_data, is_qat):
     )
     if use_real_data:
         _set_nss_calibration_samples(pipeline)
+        if is_qat:
+            _set_nss_fp64_quantized_reference(pipeline)
     pipeline.run()
 
 
