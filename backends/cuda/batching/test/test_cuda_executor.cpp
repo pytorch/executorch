@@ -593,6 +593,43 @@ TEST_P(CudaExecutorTest, ConfigRefusesOvercommitAndLegacyZeroBudget) {
       Error::InvalidArgument);
 }
 
+TEST_P(CudaExecutorTest, KVStorageMustMatchTheProgram) {
+  using ::executorch::extension::llm::cache::KVQuantImpl;
+  using ::executorch::extension::llm::cache::KVStorage;
+  cb::CudaExecutorConfig config;
+  config.model_path = dir_ + "/model.pte";
+  config.data_files = {dir_ + "/aoti_cuda_blob.ptd"};
+  config.load_mode = Module::LoadMode::File;
+  config.max_sessions = 4;
+  config.initial_capacity = 16;
+  config.options.cuda_graph_for_static_methods = false;
+  // The toy stores floating K/V on its full-history and its windowed layer.
+  EXPECT_EQ(cb::CudaExecutor::create(config).error(), Error::Ok);
+  config.kv_storage = KVStorage::FP32;
+  EXPECT_EQ(cb::CudaExecutor::create(config).error(), Error::Ok);
+  const std::pair<KVStorage, const char*> refused[] = {
+      {KVStorage::Q4_GS32_ZPF16,
+       "asks layer 0 for q4_gs32_zpf16 storage, but the program stores fp32"},
+      {KVStorage::Q4_1,
+       "asks layer 0 for q4_1 storage, but the program stores fp32"},
+  };
+  for (const auto& [storage, message] : refused) {
+    SCOPED_TRACE(message);
+    config.kv_storage = storage;
+    ::testing::internal::CaptureStderr();
+    const Error error = cb::CudaExecutor::create(config).error();
+    const std::string log = ::testing::internal::GetCapturedStderr();
+    EXPECT_EQ(error, Error::InvalidArgument);
+#if ET_LOG_ENABLED
+    EXPECT_NE(log.find(message), std::string::npos) << log;
+#endif
+  }
+  // FP32 layers ignore kv_quant_impl.
+  config.kv_storage.reset();
+  config.kv_quant_impl = KVQuantImpl::Emulated;
+  EXPECT_EQ(cb::CudaExecutor::create(config).error(), Error::Ok);
+}
+
 INSTANTIATE_TEST_SUITE_P(
     Toy,
     CudaExecutorTest,

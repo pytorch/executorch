@@ -41,13 +41,25 @@
 #include <executorch/backends/native/runtime/engine/Engine.h>
 #include <executorch/backends/native/runtime/native_graph_generated.h>
 #include <executorch/extension/llm/cache/cache_registry.h>
+#include <executorch/extension/llm/cache/kv_codec.h>
 #include <executorch/runtime/backend/options.h>
+#include <executorch/runtime/platform/runtime.h>
 #include <flatbuffers/flatbuffers.h>
 #include <ggml.h>
 #include <gtest/gtest.h>
 
 namespace ptn {
 namespace {
+
+class RuntimeEnvironment final : public ::testing::Environment {
+ public:
+  void SetUp() override {
+    executorch::runtime::runtime_init();
+  }
+};
+
+[[maybe_unused]] auto* const runtime_environment =
+    ::testing::AddGlobalTestEnvironment(new RuntimeEnvironment);
 
 namespace fbs = ::native_backend;
 
@@ -255,12 +267,15 @@ std::vector<uint8_t> make_linear_program(
 
 // For tests of quantized linears whose activation numerics aren't under test.
 constexpr GgmlEngineOptions kAllowActivationQuant{
-    .allow_activation_quant_for_weight_only = true};
+    .dequantize_weight_only_for_testing = false};
 
+// `weight_key` names the packaged block; `aliases` maps other keys to it.
 std::unique_ptr<GgmlEngineContext> make_context(
     GgmlEngineHost& host,
     const std::vector<uint8_t>& program_bytes,
-    const EngineContextOptions& options = {}) {
+    const EngineContextOptions& options = {},
+    const std::string& weight_key = "weight",
+    const std::string& aliases = "") {
   // One block_q4_K: d = 1.0 (fp16), dmin = 0, every sub-block scale 1 and
   // min 0, and nibbles 1 (low) / 2 (high), so half the weights are 1 and
   // half are 2.
@@ -270,17 +285,23 @@ std::unique_ptr<GgmlEngineContext> make_context(
   std::fill_n(packed_weight.begin() + 4, 4, uint8_t{1});
   std::fill_n(packed_weight.begin() + 12, 4, uint8_t{1});
   std::vector<uint8_t> safetensors = testing::make_safetensors(
-      R"({"weight":{"dtype":"U8","shape":[144],"data_offsets":[0,144]}})",
+      "{\"" + weight_key +
+          R"(":{"dtype":"U8","shape":[144],"data_offsets":[0,144]}})",
       packed_weight.size());
   std::copy(
       packed_weight.begin(),
       packed_weight.end(),
       safetensors.end() - packed_weight.size());
+  std::vector<testing::StoredMember> entries = {
+      {kProgramEntry, program_bytes},
+      {kSafeTensorsEntry, std::move(safetensors)},
+  };
+  if (!aliases.empty()) {
+    entries.push_back(
+        {kAliasesEntry, std::vector<uint8_t>(aliases.begin(), aliases.end())});
+  }
   auto package = std::make_shared<const Package>(
-      Package::load(OwnedBytes::from_vector(testing::make_zip({
-          {kProgramEntry, program_bytes},
-          {kSafeTensorsEntry, std::move(safetensors)},
-      }))));
+      Package::load(OwnedBytes::from_vector(testing::make_zip(entries))));
   auto program = std::make_shared<const Program>(
       Program::load(program_bytes.data(), program_bytes.size()));
   return host.create_ggml_context(
@@ -334,6 +355,54 @@ class TestProgram {
         builder_, name.c_str(), name.c_str()));
   }
 
+  // A buffer whose initial value is the package's constant `name`, written by
+  // this method if `mutated`.
+  void persistent_buffer(
+      const std::string& name,
+      const std::vector<int64_t>& shape,
+      bool mutated) {
+    const auto meta =
+        create_tensor_meta(builder_, fbs::ScalarType::FLOAT, shape);
+    placeholder(name, meta);
+    bindings_.push_back(fbs::CreateNamedTensorRefDirect(
+        builder_,
+        name.c_str(),
+        name.c_str(),
+        meta,
+        fbs::InputKind::BUFFER,
+        mutated));
+  }
+
+  // A float constant whose bytes are the package's `name`.
+  void float_constant(
+      const std::string& name,
+      const std::vector<int64_t>& shape) {
+    const auto meta =
+        create_tensor_meta(builder_, fbs::ScalarType::FLOAT, shape);
+    placeholder(name, meta);
+    bindings_.push_back(fbs::CreateNamedTensorRefDirect(
+        builder_,
+        name.c_str(),
+        name.c_str(),
+        meta,
+        fbs::InputKind::CONSTANT_TENSOR));
+  }
+
+  // An int64 constant whose bytes are the package's `name`.
+  void long_constant(
+      const std::string& name,
+      const std::vector<int64_t>& shape) {
+    const auto meta =
+        create_tensor_meta(builder_, fbs::ScalarType::LONG, shape);
+    placeholder(name, meta);
+    bindings_.push_back(fbs::CreateNamedTensorRefDirect(
+        builder_,
+        name.c_str(),
+        name.c_str(),
+        meta,
+        fbs::InputKind::CONSTANT_TENSOR));
+  }
+
   // Each execution ends by writing value `value` to buffer `name`.
   void mutate(const std::string& name, const std::string& value) {
     mutations_.emplace_back(name, value);
@@ -344,7 +413,8 @@ class TestProgram {
   void q4_k_weight(
       const std::string& name,
       const std::vector<int64_t>& shape = {1, 256},
-      const char* codec = "gguf:q4_k") {
+      const char* codec = "gguf:q4_k",
+      const char* data_key = "weight") {
     const auto quant = fbs::CreateQuantSpec(
         builder_,
         fbs::QuantScheme::PackedQuant,
@@ -353,16 +423,17 @@ class TestProgram {
         create_tensor_meta(builder_, fbs::ScalarType::BYTE, shape, quant);
     placeholder(name, meta);
     bindings_.push_back(fbs::CreateNamedTensorRefDirect(
-        builder_, name.c_str(), "weight", meta, fbs::InputKind::PARAMETER));
+        builder_, name.c_str(), data_key, meta, fbs::InputKind::PARAMETER));
   }
 
   // A parameter whose data is the package's constant `name`, packed with
-  // `packed_codec` if given.
+  // `packed_codec` if given; a buffer the graph writes if `mutated`.
   void constant(
       const std::string& name,
       fbs::ScalarType dtype,
       const std::vector<int64_t>& shape,
-      const char* packed_codec = nullptr) {
+      const char* packed_codec = nullptr,
+      bool mutated = false) {
     const auto quant = packed_codec == nullptr
         ? flatbuffers::Offset<fbs::QuantSpec>()
         : fbs::CreateQuantSpec(
@@ -372,7 +443,12 @@ class TestProgram {
     const auto meta = create_tensor_meta(builder_, dtype, shape, quant);
     placeholder(name, meta);
     bindings_.push_back(fbs::CreateNamedTensorRefDirect(
-        builder_, name.c_str(), name.c_str(), meta, fbs::InputKind::PARAMETER));
+        builder_,
+        name.c_str(),
+        name.c_str(),
+        meta,
+        mutated ? fbs::InputKind::BUFFER : fbs::InputKind::PARAMETER,
+        mutated));
   }
 
   // Symmetric int4 AffineGroup weights `weight` with float scales
@@ -472,6 +548,17 @@ class TestProgram {
       const std::string& output,
       fbs::OutputKind kind = fbs::OutputKind::USER_OUTPUT,
       const char* target = "") {
+    end_method("forward", output, kind, target);
+    return finish_program();
+  }
+
+  // Ends the method built so far as `name`; later calls build the program's
+  // next method.
+  void end_method(
+      const std::string& method_name,
+      const std::string& output,
+      fbs::OutputKind kind = fbs::OutputKind::USER_OUTPUT,
+      const char* target = "") {
     const std::vector<flatbuffers::Offset<fbs::NamedArgument>> output_inputs = {
         fbs::CreateNamedArgumentDirect(
             builder_, "", create_tensor_arg(builder_, output.c_str()))};
@@ -493,18 +580,26 @@ class TestProgram {
         builder_.CreateVector(values_));
     const auto output_spec =
         fbs::CreateOutputSpecDirect(builder_, output.c_str(), kind, target);
-    const auto method = fbs::CreateMethod(
+    methods_.push_back(fbs::CreateMethod(
         builder_,
-        builder_.CreateString("forward"),
+        builder_.CreateString(method_name),
         graph,
         builder_.CreateVector(bindings_),
         builder_.CreateVector(output_specs(output_spec)),
-        builder_.CreateVector(buffers_));
+        builder_.CreateVector(buffers_)));
+    inputs_.clear();
+    nodes_.clear();
+    values_.clear();
+    bindings_.clear();
+    buffers_.clear();
+    mutations_.clear();
+  }
+
+  std::vector<uint8_t> finish_program() {
     const auto program = fbs::CreateProgram(
         builder_,
         builder_.CreateString("1.0"),
-        builder_.CreateVector(
-            std::vector<flatbuffers::Offset<fbs::Method>>{method}));
+        builder_.CreateVector(methods_));
     fbs::FinishProgramBuffer(builder_, program);
     return {
         builder_.GetBufferPointer(),
@@ -596,6 +691,7 @@ class TestProgram {
   std::vector<flatbuffers::Offset<fbs::NamedTensorRef>> bindings_;
   std::vector<flatbuffers::Offset<fbs::MutableBufferSpec>> buffers_;
   std::vector<std::pair<std::string, std::string>> mutations_;
+  std::vector<flatbuffers::Offset<fbs::Method>> methods_;
 };
 
 // old = cache * 1.0 (or a same-shape view_copy of cache if `view`), then rows
@@ -647,7 +743,7 @@ TEST(GgmlEngineTest, RepeatedExecutionsReadFreshInputs) {
     SCOPED_TRACE(max_cached_graphs);
     auto host = GgmlEngineHost::create(GgmlEngineOptions{
         .max_cached_graphs = max_cached_graphs,
-        .allow_activation_quant_for_weight_only = true});
+        .dequantize_weight_only_for_testing = false});
     auto context = make_context(*host, make_linear_program());
     auto executable = context->compile("forward");
     for (const float value : {1.0f, 2.0f, -1.0f}) {
@@ -734,14 +830,169 @@ TEST(GgmlEngineTest, RejectsUnsupportedOpAtCompile) {
   EXPECT_THROW(context->compile("forward"), std::runtime_error);
 }
 
-TEST(GgmlEngineTest, RejectsSecondExecutableBindingMutableBuffer) {
-  auto host = GgmlEngineHost::create(kAllowActivationQuant);
-  auto context = make_context(
-      *host,
-      make_linear_program(
-          "torch.ops.aten.linear.default", /*with_cache=*/true));
-  auto executable = context->compile("forward");
-  EXPECT_THROW(context->compile("forward"), std::runtime_error);
+// Method "add" adds x to buffer `state` and returns the sum; method "read"
+// returns state * 1. "read" binds `state` with `read_shape`.
+std::vector<uint8_t> make_counter_program(
+    const std::vector<int64_t>& read_shape = {4}) {
+  TestProgram program;
+  program.input("x", fbs::ScalarType::FLOAT, {4});
+  program.buffer("state", {4});
+  program.call(
+      "sum",
+      "torch.ops.aten.add.Tensor",
+      {{"self", std::string("state")}, {"other", std::string("x")}},
+      fbs::ScalarType::FLOAT,
+      {4});
+  program.mutate("state", "sum");
+  program.end_method("add", "sum");
+  program.buffer("state", read_shape);
+  program.call(
+      "value",
+      "torch.ops.aten.mul.Tensor",
+      {{"self", std::string("state")}, {"other", 1.0}},
+      fbs::ScalarType::FLOAT,
+      read_shape);
+  program.end_method("read", "value");
+  return program.finish_program();
+}
+
+std::vector<float> run_add(EngineExecutable& executable, float x) {
+  const std::vector<float> input(4, x);
+  executable.set_input(0, input.data(), input.size(), ScalarType::Float);
+  executable.execute();
+  std::vector<float> sum(4);
+  executable.get_output(0, sum.data(), sum.size(), ScalarType::Float);
+  return sum;
+}
+
+std::vector<float> run_read(EngineExecutable& executable) {
+  executable.execute();
+  std::vector<float> value(4);
+  executable.get_output(0, value.data(), value.size(), ScalarType::Float);
+  return value;
+}
+
+std::vector<float> filled(float value) {
+  return std::vector<float>(4, value);
+}
+
+// Every call after the first of each method replays a cached graph unless
+// max_cached_graphs is 0.
+TEST(GgmlEngineTest, MethodsShareMutableBuffersByKey) {
+  for (const size_t max_cached_graphs : {size_t{0}, size_t{1}, size_t{2}}) {
+    SCOPED_TRACE(max_cached_graphs);
+    auto host = GgmlEngineHost::create(
+        GgmlEngineOptions{.max_cached_graphs = max_cached_graphs});
+    auto context = make_context(*host, make_counter_program());
+    auto reader = context->compile("read");
+    auto adder = context->compile("add");
+    EXPECT_EQ(run_read(*reader), filled(0.0f));
+    EXPECT_EQ(run_add(*adder, 1.0f), filled(1.0f));
+    EXPECT_EQ(run_read(*reader), filled(1.0f));
+    EXPECT_EQ(run_add(*adder, 2.0f), filled(3.0f));
+    EXPECT_EQ(run_add(*adder, 3.0f), filled(6.0f));
+    EXPECT_EQ(run_read(*reader), filled(6.0f));
+  }
+}
+
+TEST(GgmlEngineTest, ExecutablesOfOneMethodShareItsBuffers) {
+  auto host = GgmlEngineHost::create();
+  auto context = make_context(*host, make_counter_program());
+  auto first = context->compile("add");
+  auto second = context->compile("add");
+  EXPECT_EQ(run_add(*first, 1.0f), filled(1.0f));
+  EXPECT_EQ(run_add(*second, 1.0f), filled(2.0f));
+}
+
+// Storage lives with the context, so releasing every executable that binds it
+// keeps its value.
+TEST(GgmlEngineTest, SharedBufferLivesWithItsContext) {
+  auto host = GgmlEngineHost::create();
+  auto context = make_context(*host, make_counter_program());
+  auto adder = context->compile("add");
+  auto reader = context->compile("read");
+  EXPECT_EQ(run_add(*adder, 5.0f), filled(5.0f));
+  adder.reset();
+  EXPECT_EQ(run_read(*reader), filled(5.0f));
+  adder = context->compile("add");
+  EXPECT_EQ(run_add(*adder, 1.0f), filled(6.0f));
+  adder.reset();
+  reader.reset();
+  reader = context->compile("read");
+  EXPECT_EQ(run_read(*reader), filled(6.0f));
+}
+
+TEST(GgmlEngineTest, ContextsDoNotShareMutableBuffers) {
+  auto host = GgmlEngineHost::create();
+  const std::vector<uint8_t> program = make_counter_program();
+  auto first = make_context(*host, program);
+  auto second = make_context(*host, program);
+  auto adder = first->compile("add");
+  auto reader = second->compile("read");
+  EXPECT_EQ(run_add(*adder, 1.0f), filled(1.0f));
+  EXPECT_EQ(run_read(*reader), filled(0.0f));
+}
+
+// "read" binds `state` as an unmutated constant, but "add" writes it, so
+// "read" must see the shared storage, which loads its initial value once.
+TEST(GgmlEngineTest, MethodReadingABufferAnotherWritesSharesIt) {
+  TestProgram program;
+  program.input("x", fbs::ScalarType::FLOAT, {4});
+  program.persistent_buffer("state", {4}, /*mutated=*/true);
+  program.call(
+      "sum",
+      "torch.ops.aten.add.Tensor",
+      {{"self", std::string("state")}, {"other", std::string("x")}},
+      fbs::ScalarType::FLOAT,
+      {4});
+  program.mutate("state", "sum");
+  program.end_method("add", "sum");
+  program.persistent_buffer("state", {4}, /*mutated=*/false);
+  program.call(
+      "value",
+      "torch.ops.aten.mul.Tensor",
+      {{"self", std::string("state")}, {"other", 1.0}},
+      fbs::ScalarType::FLOAT,
+      {4});
+  program.end_method("read", "value");
+  const std::vector<uint8_t> program_bytes = program.finish_program();
+  const std::string header =
+      R"({"state":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}})";
+  std::vector<uint8_t> safetensors = testing::make_safetensors(header, 16);
+  const std::vector<float> initial = {1.0f, 2.0f, 3.0f, 4.0f};
+  std::memcpy(safetensors.data() + safetensors.size() - 16, initial.data(), 16);
+  auto host = GgmlEngineHost::create();
+  auto context = host->create_ggml_context(
+      std::make_shared<const Program>(
+          Program::load(program_bytes.data(), program_bytes.size())),
+      std::make_shared<const Package>(
+          Package::load(OwnedBytes::from_vector(testing::make_zip({
+              {kProgramEntry, program_bytes},
+              {kSafeTensorsEntry, std::move(safetensors)},
+          })))));
+  auto adder = context->compile("add");
+  const std::vector<float> once = {2.0f, 3.0f, 4.0f, 5.0f};
+  EXPECT_EQ(run_add(*adder, 1.0f), once);
+  auto reader = context->compile("read");
+  EXPECT_EQ(run_read(*reader), once);
+  const std::vector<float> twice = {3.0f, 4.0f, 5.0f, 6.0f};
+  EXPECT_EQ(run_add(*adder, 1.0f), twice);
+  EXPECT_EQ(run_read(*reader), twice);
+}
+
+// Engine-neutral program validation refuses this when the context loads.
+TEST(GgmlEngineTest, RejectsMethodsBindingABufferWithDifferentShapes) {
+  auto host = GgmlEngineHost::create();
+  try {
+    make_context(*host, make_counter_program({2, 2}));
+    FAIL() << "the context accepted the program";
+  } catch (const std::runtime_error& error) {
+    EXPECT_NE(
+        std::string(error.what())
+            .find("state 'state' has inconsistent definitions across methods"),
+        std::string::npos)
+        << error.what();
+  }
 }
 
 void expect_compile_error(
@@ -761,6 +1012,31 @@ void expect_compile_error(
     const std::string& message) {
   auto host = GgmlEngineHost::create();
   expect_compile_error(*make_context(*host, program), message);
+}
+
+struct InvalidDimOpInput {
+  std::vector<int64_t> sizes;
+  fbs::ScalarType dtype;
+  std::optional<int64_t> dim;
+  const char* error;
+};
+
+void expect_dim_op_rejections(
+    const char* target,
+    fbs::ScalarType output_dtype,
+    const std::vector<InvalidDimOpInput>& cases) {
+  for (const auto& input : cases) {
+    SCOPED_TRACE(input.error);
+    TestProgram program;
+    program.input("x", input.dtype, input.sizes);
+    std::vector<std::pair<std::string, TestArg>> args{
+        {"self", std::string("x")}};
+    if (input.dim) {
+      args.emplace_back("dim", *input.dim);
+    }
+    program.call("y", target, args, output_dtype, {1});
+    expect_compile_error(program.finish("y"), input.error);
+  }
 }
 
 // Without activation quantization, a weight-only quantized linear runs on its
@@ -808,7 +1084,7 @@ TEST(GgmlEngineTest, WeightOnlyQuantizedLinearsRunInF32WithoutActivationQuant) {
     std::vector<float> outputs;
     for (const bool allow : {true, false}) {
       auto host = GgmlEngineHost::create(
-          GgmlEngineOptions{.allow_activation_quant_for_weight_only = allow});
+          GgmlEngineOptions{.dequantize_weight_only_for_testing = !allow});
       auto context = gguf ? make_context(*host, make_linear_program())
                           : int4_context(*host);
       auto executable = context->compile("forward");
@@ -1087,6 +1363,18 @@ TEST(GgmlEngineTest, RejectsIntegerGelu) {
   expect_compile_error(program.finish("y"), "floating-point");
 }
 
+TEST(GgmlEngineTest, RejectsUnsupportedGluBeforeExecution) {
+  constexpr auto kFloat = fbs::ScalarType::FLOAT;
+  expect_dim_op_rejections(
+      "torch.ops.aten.glu.default",
+      kFloat,
+      {{{3, 5}, kFloat, std::nullopt, "even size"},
+       {{}, kFloat, std::nullopt, "scalars"},
+       {{2, 4}, fbs::ScalarType::HALF, std::nullopt, "float32"},
+       {{0, 4}, kFloat, std::nullopt, "empty"},
+       {{2, 4}, kFloat, 2, "out of range"}});
+}
+
 // exp of x [4, 3], or of its transpose.
 std::vector<uint8_t> make_exp_program(
     bool transposed,
@@ -1363,19 +1651,24 @@ TEST(GgmlEngineTest, RejectsMalformedConvolutionAndBatchNorm) {
   expect_compile_error(norm.finish("y"), "one value per channel");
 }
 
-// m = 2 * x is a reusable attention mask; an in-place write to head 1 of m
-// between two attention ops must reach the second one.
-TEST(GgmlEngineTest, WriteToCachedMaskReachesLaterAttention) {
+// m = 2 * x, or x times a tensor of twos, is a reusable attention mask; an
+// in-place write to head 1 of m between two attention ops must reach the
+// second one.
+void expect_write_to_cached_mask_reaches_later_attention(bool tensor_factor) {
   TestProgram program;
   program.input("q", fbs::ScalarType::FLOAT, {1, 2, 3, 8});
   program.input("k", fbs::ScalarType::FLOAT, {1, 2, 8, 8});
   program.input("v", fbs::ScalarType::FLOAT, {1, 2, 8, 8});
   program.input("x", fbs::ScalarType::FLOAT, {1, 2, 3, 8});
   program.input("row", fbs::ScalarType::FLOAT, {1, 1, 3, 8});
+  if (tensor_factor) {
+    program.input("twos", fbs::ScalarType::FLOAT, {1, 2, 3, 8});
+  }
   program.call(
       "m",
       "torch.ops.aten.mul.Tensor",
-      {{"self", std::string("x")}, {"other", 2.0}},
+      {{"self", std::string("x")},
+       {"other", tensor_factor ? TestArg(std::string("twos")) : TestArg(2.0)}},
       fbs::ScalarType::FLOAT,
       {1, 2, 3, 8});
   const std::vector<std::pair<std::string, TestArg>> attention = {
@@ -1427,6 +1720,10 @@ TEST(GgmlEngineTest, WriteToCachedMaskReachesLaterAttention) {
   executable->set_input(2, kv.data(), kv.size(), ScalarType::Float);
   executable->set_input(3, x.data(), x.size(), ScalarType::Float);
   executable->set_input(4, row.data(), row.size(), ScalarType::Float);
+  const std::vector<float> twos(48, 2.0f);
+  if (tensor_factor) {
+    executable->set_input(5, twos.data(), twos.size(), ScalarType::Float);
+  }
   executable->execute();
   std::vector<float> difference(48);
   executable->get_output(
@@ -1440,6 +1737,14 @@ TEST(GgmlEngineTest, WriteToCachedMaskReachesLaterAttention) {
   };
   EXPECT_EQ(max_abs(0), 0.0f);
   EXPECT_GT(max_abs(1), 1e-2f);
+}
+
+TEST(GgmlEngineTest, WriteToCachedMaskReachesLaterAttention) {
+  expect_write_to_cached_mask_reaches_later_attention(/*tensor_factor=*/false);
+}
+
+TEST(GgmlEngineTest, WriteToCachedProductMaskReachesLaterAttention) {
+  expect_write_to_cached_mask_reaches_later_attention(/*tensor_factor=*/true);
 }
 
 TEST(GgmlEngineTest, ReleasesMutableBufferWithItsExecutable) {
@@ -1623,6 +1928,65 @@ TEST(GgmlEngineTest, Fp16CacheUpdateSkipsCastOfFreshSource) {
     EXPECT_EQ(cache[i], i / 8 == 3 ? 1365.0f / 2048 : 0.0f);
   }
   EXPECT_EQ(run("state", cache), fresh_copies + 1);
+}
+
+// --flash_attention: auto and on lower attention to one flash_attn_ext; off to
+// the attention without it (two mul_mats around a masked soft_max).
+TEST(GgmlEngineTest, FlashAttentionOptionSelectsTheAttentionLowering) {
+  const auto run = [](GgmlFlashAttention mode, std::vector<float>& out) {
+    TestProgram program;
+    program.input("q", fbs::ScalarType::FLOAT, {1, 2, 3, 8});
+    program.input("k", fbs::ScalarType::FLOAT, {1, 2, 5, 8});
+    program.input("v", fbs::ScalarType::FLOAT, {1, 2, 5, 8});
+    program.call(
+        "attended",
+        "torch.ops.aten.scaled_dot_product_attention.default",
+        {{"query", std::string("q")},
+         {"key", std::string("k")},
+         {"value", std::string("v")},
+         {"is_causal", BoolValue{true}}},
+        fbs::ScalarType::FLOAT,
+        {1, 2, 3, 8});
+    // F32 keys and values reach flash attention, so both lowerings attend in
+    // F32.
+    auto host = GgmlEngineHost::create(GgmlEngineOptions{
+        .print_graph_ops = true,
+        .f32_attention_kv_for_testing = true,
+        .flash_attention = mode});
+    auto context = make_context(*host, program.finish("attended"));
+    auto executable = context->compile("forward");
+    for (size_t input = 0; input < 3; ++input) {
+      const size_t n = input == 0 ? 48 : 80;
+      std::vector<float> x(n);
+      for (size_t i = 0; i < n; ++i) {
+        x[i] = static_cast<float>((i * 7 + input * 3) % 11) / 8.0f - 0.6f;
+      }
+      executable->set_input(input, x.data(), x.size(), ScalarType::Float);
+    }
+    ::testing::internal::CaptureStderr();
+    executable->execute();
+    const std::string ops = ::testing::internal::GetCapturedStderr();
+    out.resize(48);
+    executable->get_output(0, out.data(), out.size(), ScalarType::Float);
+    const auto count = [&](const std::string& op) {
+      const size_t at = ops.find(" " + op + "=");
+      return at == std::string::npos
+          ? 0
+          : std::stoi(ops.substr(at + op.size() + 2));
+    };
+    return std::array<int, 3>{
+        count("FLASH_ATTN_EXT"), count("SOFT_MAX"), count("MUL_MAT")};
+  };
+  std::vector<float> automatic, on, off;
+  const auto automatic_ops = run(GgmlFlashAttention::Auto, automatic);
+  EXPECT_EQ(automatic_ops, (std::array<int, 3>{1, 0, 0}));
+  EXPECT_EQ(run(GgmlFlashAttention::On, on), automatic_ops);
+  EXPECT_EQ(on, automatic);
+  EXPECT_EQ(run(GgmlFlashAttention::Off, off), (std::array<int, 3>{0, 1, 2}));
+  for (size_t i = 0; i < off.size(); ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_NEAR(off[i], on[i], 1e-5f);
+  }
 }
 
 TEST(GgmlEngineTest, RejectsDtypesGgmlCannotConvert) {
@@ -2007,21 +2371,22 @@ constexpr int64_t kOffGraphDim = 8;
 const double kOffGraphScale =
     1.0 / std::sqrt(static_cast<double>(kOffGraphDim));
 
-// One kvcache::update_and_attend over q [1, 4, T, 8] and k, v [1, 2, T, 8] at
-// positions [T, 1], addressing cache layer `layer`. With `gather_row`, the
-// program returns the row of the output, viewed as [4 * T, 8], that a fifth
-// input [1] names; the engine checks it on the host while building the graph.
+// One kvcache::update_and_attend over q [1, 4, T, D] and k, v [1, 2, T, D] at
+// positions [T, 1], addressing cache layer `layer`, with D = `dim`. With
+// `gather_row`, the program returns the row of the output, viewed as
+// [4 * T, D], that a fifth input [1] names; the engine checks it on the host
+// while building the graph.
 std::vector<uint8_t> make_update_and_attend_program(
     int64_t tokens,
     int64_t layer = 0,
-    bool gather_row = false) {
+    bool gather_row = false,
+    int64_t dim = kOffGraphDim) {
   TestProgram program;
+  program.input("q", fbs::ScalarType::FLOAT, {1, kOffGraphHeads, tokens, dim});
   program.input(
-      "q", fbs::ScalarType::FLOAT, {1, kOffGraphHeads, tokens, kOffGraphDim});
+      "k", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, dim});
   program.input(
-      "k", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, kOffGraphDim});
-  program.input(
-      "v", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, kOffGraphDim});
+      "v", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, dim});
   program.input("position", fbs::ScalarType::LONG, {tokens, 1});
   if (gather_row) {
     program.input("row", fbs::ScalarType::LONG, {1});
@@ -2036,7 +2401,7 @@ std::vector<uint8_t> make_update_and_attend_program(
        {"layer_id", layer},
        {"scale", kOffGraphScale}},
       fbs::ScalarType::FLOAT,
-      {1, kOffGraphHeads, tokens, kOffGraphDim});
+      {1, kOffGraphHeads, tokens, dim});
   if (!gather_row) {
     return program.finish("attention");
   }
@@ -2044,15 +2409,15 @@ std::vector<uint8_t> make_update_and_attend_program(
       "rows",
       "torch.ops.aten.view_copy.default",
       {{"self", std::string("attention")},
-       {"size", std::vector<int64_t>{kOffGraphHeads * tokens, kOffGraphDim}}},
+       {"size", std::vector<int64_t>{kOffGraphHeads * tokens, dim}}},
       fbs::ScalarType::FLOAT,
-      {kOffGraphHeads * tokens, kOffGraphDim});
+      {kOffGraphHeads * tokens, dim});
   program.call(
       "selected",
       "torch.ops.aten.embedding.default",
       {{"weight", std::string("rows")}, {"indices", std::string("row")}},
       fbs::ScalarType::FLOAT,
-      {1, kOffGraphDim});
+      {1, dim});
   return program.finish("selected");
 }
 
@@ -2122,7 +2487,9 @@ InstalledCache install_cache(
     int head_dim = static_cast<int>(kOffGraphDim),
     const std::vector<int>& windows = {0},
     std::optional<int> max_write = std::nullopt,
-    const char* kind = kv::kind::kSingle) {
+    const char* kind = kv::kind::kSingle,
+    std::vector<kv::KVStorage> layer_storage = {},
+    kv::KVQuantImpl kv_quant_impl = kv::KVQuantImpl::Auto) {
   register_ggml_cache_builders();
   kv::CacheGeometry geometry;
   for (const int window : windows) {
@@ -2137,7 +2504,9 @@ InstalledCache install_cache(
       .capacity = capacity,
       .kv_dtype = static_cast<int>(kv_dtype),
       .initial_capacity = initial_capacity,
-      .max_write = max_write};
+      .max_write = max_write,
+      .layer_storage = std::move(layer_storage),
+      .kv_quant_impl = kv_quant_impl};
   auto built = kv::CacheFactory::global().build(
       kGgmlCacheBackendId, kind, geometry, cfg);
   if (!built.ok()) {
@@ -2157,13 +2526,27 @@ InstalledCache install_cache(
   return out;
 }
 
+// A host whose flash attention reads F32 keys and values as they are, so that
+// KV-cache tests match their F32 references at 1e-4.
+std::unique_ptr<GgmlEngineHost> f32_attention_host(
+    size_t max_cached_graphs = 1) {
+  return GgmlEngineHost::create(
+      {.max_cached_graphs = max_cached_graphs,
+       .f32_attention_kv_for_testing = true});
+}
+
 // What the cache should hold: K and V [Hkv, D] per position, written by each
 // step, attended causally by naive softmax attention once per entry of
 // `windows`, over the last `window` positions when it is nonzero, and summed.
 class OffGraphReference {
  public:
-  explicit OffGraphReference(std::vector<int> windows = {0})
-      : windows_(std::move(windows)) {}
+  // With `codec`, the cache holds each K/V row rounded through that storage's
+  // quantize and dequantize, as emulated quantized storage writes it.
+  explicit OffGraphReference(
+      std::vector<int> windows = {0},
+      int64_t dim = kOffGraphDim,
+      std::optional<kv::KVStorage> codec = std::nullopt)
+      : windows_(std::move(windows)), dim_(dim), codec_(codec) {}
 
   // Runs `tokens` tokens from `start` through `executable`, with inputs that
   // depend on the position and `seed`, and returns the largest difference
@@ -2173,9 +2556,9 @@ class OffGraphReference {
       int64_t start,
       int64_t tokens,
       int seed = 0) {
-    const int64_t kv_row = kOffGraphKvHeads * kOffGraphDim;
-    std::vector<float> q(kOffGraphHeads * tokens * kOffGraphDim);
-    std::vector<float> k(kOffGraphKvHeads * tokens * kOffGraphDim);
+    const int64_t kv_row = kOffGraphKvHeads * dim_;
+    std::vector<float> q(kOffGraphHeads * tokens * dim_);
+    std::vector<float> k(kOffGraphKvHeads * tokens * dim_);
     std::vector<float> v(k.size());
     std::vector<int64_t> positions(tokens);
     for (int64_t t = 0; t < tokens; ++t) {
@@ -2186,21 +2569,30 @@ class OffGraphReference {
         v_.resize(pos + 1, std::vector<float>(kv_row));
       }
       for (int64_t h = 0; h < kOffGraphHeads; ++h) {
-        for (int64_t d = 0; d < kOffGraphDim; ++d) {
-          q[(h * tokens + t) * kOffGraphDim + d] = static_cast<float>(
+        for (int64_t d = 0; d < dim_; ++d) {
+          q[(h * tokens + t) * dim_ + d] = static_cast<float>(
               std::sin(0.17 * pos + 0.9 * h - 0.21 * d + seed));
         }
       }
       for (int64_t h = 0; h < kOffGraphKvHeads; ++h) {
-        for (int64_t d = 0; d < kOffGraphDim; ++d) {
+        for (int64_t d = 0; d < dim_; ++d) {
           const auto key = static_cast<float>(
               std::sin(0.3 * pos + 0.7 * h + 0.13 * d + 2 * seed));
           const auto value = static_cast<float>(
               std::cos(0.2 * pos - 0.5 * h + 0.31 * d + seed) * (1 + pos % 3));
-          k[(h * tokens + t) * kOffGraphDim + d] = key;
-          v[(h * tokens + t) * kOffGraphDim + d] = value;
-          k_[pos][h * kOffGraphDim + d] = key;
-          v_[pos][h * kOffGraphDim + d] = value;
+          k[(h * tokens + t) * dim_ + d] = key;
+          v[(h * tokens + t) * dim_ + d] = value;
+          k_[pos][h * dim_ + d] = key;
+          v_[pos][h * dim_ + d] = value;
+        }
+      }
+      for (int64_t h = 0; codec_ && h < kOffGraphKvHeads; ++h) {
+        std::vector<uint8_t> bytes(
+            kv::encoded_row_bytes(*codec_, dim_).value());
+        for (std::vector<float>* row : {&k_[pos], &v_[pos]}) {
+          float* head = row->data() + h * dim_;
+          kv::encode_row(*codec_, head, bytes.data(), static_cast<int>(dim_));
+          kv::decode_row(*codec_, bytes.data(), head, static_cast<int>(dim_));
         }
       }
     }
@@ -2217,9 +2609,9 @@ class OffGraphReference {
     for (int64_t h = 0; h < kOffGraphHeads; ++h) {
       const int64_t kv_head = h / (kOffGraphHeads / kOffGraphKvHeads);
       for (int64_t t = 0; t < tokens; ++t) {
-        const float* query = &q[(h * tokens + t) * kOffGraphDim];
+        const float* query = &q[(h * tokens + t) * dim_];
         const int64_t keys = start + t + 1;
-        std::vector<double> want(kOffGraphDim, 0.0);
+        std::vector<double> want(dim_, 0.0);
         for (const int window : windows_) {
           const int64_t first =
               window > 0 ? std::max<int64_t>(0, keys - window) : 0;
@@ -2227,27 +2619,24 @@ class OffGraphReference {
           for (int64_t s = first; s < keys; ++s) {
             weights[s] = std::exp(
                 std::inner_product(
-                    query,
-                    query + kOffGraphDim,
-                    &k_[s][kv_head * kOffGraphDim],
-                    0.0) *
+                    query, query + dim_, &k_[s][kv_head * dim_], 0.0) *
                 kOffGraphScale);
           }
           const double total =
               std::accumulate(weights.begin() + first, weights.end(), 0.0);
-          for (int64_t d = 0; d < kOffGraphDim; ++d) {
+          for (int64_t d = 0; d < dim_; ++d) {
             double sum = 0.0;
             for (int64_t s = first; s < keys; ++s) {
-              sum += weights[s] * v_[s][kv_head * kOffGraphDim + d];
+              sum += weights[s] * v_[s][kv_head * dim_ + d];
             }
             want[d] += sum / total;
           }
         }
-        for (int64_t d = 0; d < kOffGraphDim; ++d) {
+        for (int64_t d = 0; d < dim_; ++d) {
           worst = std::max(
               worst,
               std::abs(
-                  out[(h * tokens + t) * kOffGraphDim + d] -
+                  out[(h * tokens + t) * dim_ + d] -
                   static_cast<float>(want[d])));
         }
       }
@@ -2257,6 +2646,8 @@ class OffGraphReference {
 
  private:
   std::vector<int> windows_;
+  int64_t dim_;
+  std::optional<kv::KVStorage> codec_;
   std::vector<std::vector<float>> k_;
   std::vector<std::vector<float>> v_;
 };
@@ -2273,7 +2664,7 @@ TEST(GgmlEngineTest, OffGraphAttentionMatchesReferenceAsTheCacheGrows) {
           "graphs " + std::to_string(graphs) + ", " +
           std::string(scalar_type_name(dtype)));
       InstalledCache cache = install_cache(64, 1, dtype);
-      auto host = GgmlEngineHost::create({.max_cached_graphs = graphs});
+      auto host = f32_attention_host(graphs);
       auto prefill_context =
           make_context(*host, make_update_and_attend_program(3), cache.options);
       auto decode_context =
@@ -2290,11 +2681,108 @@ TEST(GgmlEngineTest, OffGraphAttentionMatchesReferenceAsTheCacheGrows) {
   }
 }
 
+// By default an F32 cache's keys and values reach flash attention cast to F16,
+// as the reference GGUF runtime does, a few 1e-4 from F32 attention;
+// f32_attention_kv_for_testing feeds them as they are.
+TEST(GgmlEngineTest, OffGraphAttentionCastsF32KeysAndValuesToF16ByDefault) {
+  for (const bool f32 : {false, true}) {
+    SCOPED_TRACE(f32 ? "f32_attention_kv_for_testing" : "default");
+    InstalledCache cache = install_cache(64, 4);
+    auto host = GgmlEngineHost::create({.f32_attention_kv_for_testing = f32});
+    auto prefill_context =
+        make_context(*host, make_update_and_attend_program(3), cache.options);
+    auto decode_context =
+        make_context(*host, make_update_and_attend_program(1), cache.options);
+    auto prefill = prefill_context->compile("forward");
+    auto decode = decode_context->compile("forward");
+    OffGraphReference reference;
+    std::vector<float> errors{reference.step(*prefill, 0, 3)};
+    for (int64_t pos = 3; pos < 8; ++pos) {
+      errors.push_back(reference.step(*decode, pos, 1));
+    }
+    const float worst = *std::max_element(errors.begin(), errors.end());
+    if (f32) {
+      EXPECT_LT(worst, 1e-4f);
+    } else {
+      EXPECT_GT(worst, 1e-4f);
+      EXPECT_LT(worst, 2e-3f);
+    }
+  }
+}
+
+TEST(GgmlEngineTest, OffGraphAttentionPolicyDoesNotChangeTheSharedHost) {
+  const auto bytes = make_update_and_attend_program(3);
+  auto program = std::make_shared<const Program>(
+      Program::load(bytes.data(), bytes.size()));
+  auto package = std::make_shared<const Package>(Package::load(
+      OwnedBytes::from_vector(testing::make_zip({{kProgramEntry, bytes}}))));
+  auto host = GgmlEngineHost::create({.cpu_threads = 1});
+  auto f32_cache = install_cache(64, 4);
+  auto inherited_cache = install_cache(64, 4);
+  const EngineExecutionPolicy requested{
+      .cpu_threads = 2, .f32_attention_kv_for_testing = true};
+  auto f32 = host->create_context_with_policy(
+      program, package, f32_cache.options, requested);
+  auto inherited = host->create_context_with_options(
+      program, package, inherited_cache.options);
+  auto f32_forward = f32->compile("forward");
+  auto inherited_forward = inherited->compile("forward");
+  EXPECT_LT(OffGraphReference().step(*f32_forward, 0, 3), 1e-4f);
+  EXPECT_GT(OffGraphReference().step(*inherited_forward, 0, 3), 1e-4f);
+
+  auto half_cache = install_cache(64, 4, ScalarType::Half);
+  EXPECT_THROW(
+      host->create_context_with_policy(
+          program, package, half_cache.options, requested),
+      std::runtime_error);
+  EXPECT_THROW(
+      host->create_context_with_policy(program, package, {}, requested),
+      std::runtime_error);
+}
+
+TEST(GgmlEngineTest, OffGraphF32PolicyChecksEveryLayerStorageType) {
+  constexpr int kDim = 32;
+  const auto bytes = make_update_and_attend_program(3, 0, false, kDim);
+  auto program = std::make_shared<const Program>(
+      Program::load(bytes.data(), bytes.size()));
+  auto package = std::make_shared<const Package>(Package::load(
+      OwnedBytes::from_vector(testing::make_zip({{kProgramEntry, bytes}}))));
+  auto host = GgmlEngineHost::create();
+  const EngineExecutionPolicy policy{.f32_attention_kv_for_testing = true};
+  auto mixed_cache = install_cache(
+      64,
+      4,
+      ScalarType::Float,
+      kDim,
+      {0, 0},
+      std::nullopt,
+      kv::kind::kSingle,
+      {kv::KVStorage::FP32, kv::KVStorage::Q4_1});
+  EXPECT_THROW(
+      host->create_context_with_policy(
+          program, package, mixed_cache.options, policy),
+      std::runtime_error);
+
+  // Emulation rounds rows on write, but their physical inputs remain F32.
+  auto emulated_cache = install_cache(
+      64,
+      4,
+      ScalarType::Float,
+      kDim,
+      {0, 0},
+      std::nullopt,
+      kv::kind::kSingle,
+      {kv::KVStorage::FP32, kv::KVStorage::Q4_1},
+      kv::KVQuantImpl::Emulated);
+  EXPECT_NO_THROW(host->create_context_with_policy(
+      program, package, emulated_cache.options, policy));
+}
+
 // After a clear, the old rows are masked out, including in an executable
 // whose storage binding went stale when another regrew the cache.
 TEST(GgmlEngineTest, OffGraphAttentionReplaysFromEmptyAfterClear) {
   InstalledCache cache = install_cache(64, 2);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_update_and_attend_program(3), cache.options);
   auto decode_context =
@@ -2318,7 +2806,7 @@ TEST(GgmlEngineTest, OffGraphAttentionReplaysFromEmptyAfterClear) {
 // nothing past them.
 TEST(GgmlEngineTest, OffGraphAttentionContinuesFromARewind) {
   InstalledCache cache = install_cache(64, 4);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_update_and_attend_program(3), cache.options);
   auto decode_context =
@@ -2339,7 +2827,7 @@ TEST(GgmlEngineTest, OffGraphAttentionContinuesFromARewind) {
 // nothing wrote, and running earlier positions again takes an explicit rewind.
 TEST(GgmlEngineTest, OffGraphStepsStartAtTheLength) {
   InstalledCache cache = install_cache(64, 4);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_update_and_attend_program(3), cache.options);
   auto decode_context =
@@ -2362,7 +2850,7 @@ TEST(GgmlEngineTest, OffGraphStepsStartAtTheLength) {
 // length where it was.
 TEST(GgmlEngineTest, FailedOffGraphStepLeavesTheSequence) {
   InstalledCache cache = install_cache(64, 4);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_update_and_attend_program(3), cache.options);
   auto decode_context =
@@ -2392,7 +2880,7 @@ TEST(GgmlEngineTest, FailedOffGraphStepLeavesTheSequence) {
 
 TEST(GgmlEngineTest, RejectsOffGraphStepsPastCapacityOrNotConsecutive) {
   InstalledCache cache = install_cache(4, 4);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_update_and_attend_program(3), cache.options);
   auto decode_context =
@@ -2430,7 +2918,7 @@ TEST(GgmlEngineTest, OffGraphRingAttentionMatchesReference) {
             std::string(scalar_type_name(dtype)));
         InstalledCache cache = install_cache(
             64, 1, dtype, static_cast<int>(kOffGraphDim), {window}, 3);
-        auto host = GgmlEngineHost::create({.max_cached_graphs = graphs});
+        auto host = f32_attention_host(graphs);
         auto prefill_context = make_context(
             *host, make_update_and_attend_program(3), cache.options);
         auto decode_context = make_context(
@@ -2453,7 +2941,7 @@ TEST(GgmlEngineTest, OffGraphRingAttentionMatchesReference) {
 TEST(GgmlEngineTest, OffGraphFlatAndRingLayersShareASequence) {
   InstalledCache cache = install_cache(
       64, 1, ScalarType::Float, static_cast<int>(kOffGraphDim), {0, 3}, 3);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_layered_attention_program(3, 2), cache.options);
   auto decode_context =
@@ -2472,7 +2960,7 @@ TEST(GgmlEngineTest, OffGraphFlatAndRingLayersShareASequence) {
 TEST(GgmlEngineTest, OffGraphRingRewindsWithinTheRowsItHolds) {
   InstalledCache cache = install_cache(
       64, 1, ScalarType::Float, static_cast<int>(kOffGraphDim), {4}, 3);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_update_and_attend_program(3), cache.options);
   auto decode_context =
@@ -2497,8 +2985,13 @@ TEST(GgmlEngineTest, OffGraphRingRewindsWithinTheRowsItHolds) {
 // last `window` positions when it is nonzero, and summed.
 class CellReference {
  public:
-  explicit CellReference(std::vector<int> windows = {0})
-      : windows_(std::move(windows)) {}
+  // With `codec`, the cache holds each K/V row rounded through that storage's
+  // quantize and dequantize, as emulated quantized storage writes it.
+  explicit CellReference(
+      std::vector<int> windows = {0},
+      int64_t dim = kOffGraphDim,
+      std::optional<kv::KVStorage> codec = std::nullopt)
+      : windows_(std::move(windows)), dim_(dim), codec_(codec) {}
 
   void clone(int32_t source, int32_t target, int upto) {
     history_[target].assign(
@@ -2517,9 +3010,9 @@ class CellReference {
       const std::vector<std::pair<int32_t, int64_t>>& tokens,
       int seed = 0) {
     const auto n = static_cast<int64_t>(tokens.size());
-    const int64_t kv_row = kOffGraphKvHeads * kOffGraphDim;
-    std::vector<float> q(kOffGraphHeads * n * kOffGraphDim);
-    std::vector<float> k(kOffGraphKvHeads * n * kOffGraphDim);
+    const int64_t kv_row = kOffGraphKvHeads * dim_;
+    std::vector<float> q(kOffGraphHeads * n * dim_);
+    std::vector<float> k(kOffGraphKvHeads * n * dim_);
     std::vector<float> v(k.size());
     std::vector<int64_t> positions;
     std::vector<int32_t> seq_ids;
@@ -2534,21 +3027,30 @@ class CellReference {
       }
       history.emplace_back(2 * kv_row);
       for (int64_t h = 0; h < kOffGraphHeads; ++h) {
-        for (int64_t d = 0; d < kOffGraphDim; ++d) {
-          q[(h * n + t) * kOffGraphDim + d] = static_cast<float>(
+        for (int64_t d = 0; d < dim_; ++d) {
+          q[(h * n + t) * dim_ + d] = static_cast<float>(
               std::sin(0.17 * pos + 0.9 * h - 0.21 * d + salt));
         }
       }
       for (int64_t h = 0; h < kOffGraphKvHeads; ++h) {
-        for (int64_t d = 0; d < kOffGraphDim; ++d) {
+        for (int64_t d = 0; d < dim_; ++d) {
           const auto key = static_cast<float>(
               std::sin(0.3 * pos + 0.7 * h + 0.13 * d + 2 * salt));
           const auto value = static_cast<float>(
               std::cos(0.2 * pos - 0.5 * h + 0.31 * d + salt) * (1 + pos % 3));
-          k[(h * n + t) * kOffGraphDim + d] = key;
-          v[(h * n + t) * kOffGraphDim + d] = value;
-          history.back()[h * kOffGraphDim + d] = key;
-          history.back()[kv_row + h * kOffGraphDim + d] = value;
+          k[(h * n + t) * dim_ + d] = key;
+          v[(h * n + t) * dim_ + d] = value;
+          history.back()[h * dim_ + d] = key;
+          history.back()[kv_row + h * dim_ + d] = value;
+        }
+      }
+      if (codec_) {
+        std::vector<uint8_t> bytes(
+            kv::encoded_row_bytes(*codec_, dim_).value());
+        for (int64_t row = 0; row < 2 * kOffGraphKvHeads; ++row) {
+          float* head = history.back().data() + row * dim_;
+          kv::encode_row(*codec_, head, bytes.data(), static_cast<int>(dim_));
+          kv::decode_row(*codec_, bytes.data(), head, static_cast<int>(dim_));
         }
       }
     }
@@ -2570,8 +3072,8 @@ class CellReference {
       const std::vector<std::vector<float>>& history = history_[seq];
       for (int64_t h = 0; h < kOffGraphHeads; ++h) {
         const int64_t kv_head = h / (kOffGraphHeads / kOffGraphKvHeads);
-        const float* query = &q[(h * n + t) * kOffGraphDim];
-        std::vector<double> want(kOffGraphDim, 0.0);
+        const float* query = &q[(h * n + t) * dim_];
+        std::vector<double> want(dim_, 0.0);
         for (const int window : windows_) {
           const int64_t first =
               window > 0 ? std::max<int64_t>(0, pos + 1 - window) : 0;
@@ -2580,28 +3082,23 @@ class CellReference {
           for (int64_t s = first; s <= pos; ++s) {
             weights[s] = std::exp(
                 std::inner_product(
-                    query,
-                    query + kOffGraphDim,
-                    &history[s][kv_head * kOffGraphDim],
-                    0.0) *
+                    query, query + dim_, &history[s][kv_head * dim_], 0.0) *
                 kOffGraphScale);
             total += weights[s];
           }
-          for (int64_t d = 0; d < kOffGraphDim; ++d) {
+          for (int64_t d = 0; d < dim_; ++d) {
             double sum = 0.0;
             for (int64_t s = first; s <= pos; ++s) {
-              sum +=
-                  weights[s] * history[s][kv_row + kv_head * kOffGraphDim + d];
+              sum += weights[s] * history[s][kv_row + kv_head * dim_ + d];
             }
             want[d] += sum / total;
           }
         }
-        for (int64_t d = 0; d < kOffGraphDim; ++d) {
+        for (int64_t d = 0; d < dim_; ++d) {
           worst = std::max(
               worst,
               std::abs(
-                  out[(h * n + t) * kOffGraphDim + d] -
-                  static_cast<float>(want[d])));
+                  out[(h * n + t) * dim_ + d] - static_cast<float>(want[d])));
         }
       }
     }
@@ -2610,6 +3107,8 @@ class CellReference {
 
  private:
   std::vector<int> windows_;
+  int64_t dim_;
+  std::optional<kv::KVStorage> codec_;
   std::map<int32_t, std::vector<std::vector<float>>> history_;
 };
 
@@ -2640,7 +3139,7 @@ TEST(GgmlEngineTest, CellCacheServesInterleavedSequences) {
           "graphs " + std::to_string(graphs) + ", " +
           std::string(scalar_type_name(dtype)));
       InstalledCache cache = install_cell_cache(64, 1, dtype);
-      auto host = GgmlEngineHost::create({.max_cached_graphs = graphs});
+      auto host = f32_attention_host(graphs);
       auto prefill_context =
           make_context(*host, make_update_and_attend_program(3), cache.options);
       auto decode_context =
@@ -2671,7 +3170,7 @@ TEST(GgmlEngineTest, CellCacheServesInterleavedSequences) {
 // own; a rewind drops the positions it passes.
 TEST(GgmlEngineTest, CellCacheClonesAndRewindsSequences) {
   InstalledCache cache = install_cell_cache(64, 4);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_update_and_attend_program(3), cache.options);
   auto decode_context =
@@ -2718,7 +3217,7 @@ TEST(GgmlEngineTest, CellCacheMasksSlidingWindows) {
     SCOPED_TRACE(window);
     InstalledCache cache =
         install_cell_cache(64, 2, ScalarType::Float, {window});
-    auto host = GgmlEngineHost::create();
+    auto host = f32_attention_host();
     auto prefill_context =
         make_context(*host, make_update_and_attend_program(3), cache.options);
     auto decode_context =
@@ -2746,7 +3245,7 @@ TEST(GgmlEngineTest, CellCacheMasksSlidingWindows) {
 // sequence.
 TEST(GgmlEngineTest, CellCacheRefusesUndeclaredSteps) {
   InstalledCache cache = install_cell_cache(64, 4);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto context =
       make_context(*host, make_update_and_attend_program(1), cache.options);
   auto executable = context->compile("forward");
@@ -2770,7 +3269,7 @@ TEST(GgmlEngineTest, CellCacheRefusesUndeclaredSteps) {
 // One forward serves a sliding and a full layer from the same cells.
 TEST(GgmlEngineTest, CellCacheServesSlidingAndFullLayersInOneForward) {
   InstalledCache cache = install_cell_cache(64, 2, ScalarType::Float, {3, 0});
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_layered_attention_program(3, 2), cache.options);
   auto decode_context =
@@ -2794,7 +3293,7 @@ TEST(GgmlEngineTest, CellCacheServesSlidingAndFullLayersInOneForward) {
 // A full pool refuses a step until a rewind frees cells.
 TEST(GgmlEngineTest, CellCacheRefusesStepsPastAFullPool) {
   InstalledCache cache = install_cell_cache(4, 1);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_update_and_attend_program(3), cache.options);
   auto decode_context =
@@ -2827,7 +3326,7 @@ TEST(GgmlEngineTest, CellCacheRefusesStepsPastAFullPool) {
 // output, gives its cells back, so the sequences continue where they were.
 TEST(GgmlEngineTest, FailedCellStepGivesBackItsCells) {
   InstalledCache cache = install_cell_cache(64, 4);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_update_and_attend_program(3), cache.options);
   auto gather_context = make_context(
@@ -2913,6 +3412,261 @@ TEST(GgmlEngineTest, OffGraphAttentionNeedsAMatchingCache) {
       make_context(*host, make_update_and_attend_program(1), narrow.options)
           ->compile("forward"),
       std::runtime_error);
+}
+
+// The largest difference from the Q4_1 codec reference over steps that keep
+// regrowing a Q4_1 off-graph cache that already holds rows: a 3-token prefill
+// and decode to position 12 (from 1 row it grows at 4 and 8), a 72-token
+// chunk (to 128 rows), then decode.
+float q4_1_cache_error(
+    const GgmlEngineOptions& options,
+    ScalarType kv_dtype,
+    kv::KVQuantImpl impl,
+    const char* kind,
+    int64_t dim = 32) {
+  constexpr int64_t kChunk = 72;
+  InstalledCache cache = install_cache(
+      128,
+      1,
+      kv_dtype,
+      dim,
+      {0},
+      std::nullopt,
+      kind,
+      {kv::KVStorage::Q4_1},
+      impl);
+  auto host = GgmlEngineHost::create(options);
+  const int64_t sizes[] = {3, 1, kChunk};
+  std::vector<std::unique_ptr<GgmlEngineContext>> contexts;
+  std::vector<std::unique_ptr<EngineExecutable>> executables;
+  for (const int64_t tokens : sizes) {
+    contexts.push_back(make_context(
+        *host,
+        make_update_and_attend_program(tokens, 0, false, dim),
+        cache.options));
+    executables.push_back(contexts.back()->compile("forward"));
+  }
+  const auto executable = [&](int64_t tokens) -> EngineExecutable& {
+    return *executables
+        [std::find(std::begin(sizes), std::end(sizes), tokens) -
+         std::begin(sizes)];
+  };
+  std::vector<std::pair<int64_t, int64_t>> steps = {{0, 3}};
+  for (int64_t pos = 3; pos < 12; ++pos) {
+    steps.emplace_back(pos, 1);
+  }
+  steps.emplace_back(12, kChunk);
+  for (int64_t pos = 12 + kChunk; pos < 16 + kChunk; ++pos) {
+    steps.emplace_back(pos, 1);
+  }
+  float worst = 0.0f;
+  if (std::string_view(kind) == kv::kind::kSingle) {
+    OffGraphReference reference({0}, dim, kv::KVStorage::Q4_1);
+    for (const auto& [start, tokens] : steps) {
+      worst =
+          std::max(worst, reference.step(executable(tokens), start, tokens));
+    }
+    return worst;
+  }
+  const int32_t seq = *cache.batch().seq_new();
+  CellReference reference({0}, dim, kv::KVStorage::Q4_1);
+  for (const auto& [start, tokens] : steps) {
+    std::vector<std::pair<int32_t, int64_t>> cells;
+    for (int64_t t = 0; t < tokens; ++t) {
+      cells.emplace_back(seq, start + t);
+    }
+    worst = std::max(
+        worst, reference.step(executable(tokens), cache.batch(), cells));
+  }
+  return worst;
+}
+
+// Q4_1 storage matches attention over K/V rounded through the Q4_1 codec, in
+// a single-sequence and a cell cache, while the cache regrows around stored
+// rows. Emulated rows are dequantized into a floating cache: F32 attention
+// over an F32 cache matches at 1e-4, and an F16 cache adds F16 rounding of the
+// stored values. Auto stores the blocks: the 72-token chunk converts them to
+// F32 for the tiled kernels, which then round them to F16 by default, and
+// decode reads them directly, which also rounds Q to 8 bits (measured error
+// about 1.3e-3; storing the unrounded values would miss by 0.17). With flash
+// attention off or the F32 attention knob set, blocks are converted to F32
+// and match like emulated rows.
+TEST(GgmlEngineTest, OffGraphQ4_1StorageMatchesTheCodecReference) {
+  const GgmlEngineOptions f32_attention{.f32_attention_kv_for_testing = true};
+  const GgmlEngineOptions no_flash{.flash_attention = GgmlFlashAttention::Off};
+  struct Case {
+    const char* name;
+    kv::KVQuantImpl impl;
+    ScalarType kv_dtype;
+    GgmlEngineOptions options;
+    float tol;
+  };
+  const Case cases[] = {
+      {"emulated",
+       kv::KVQuantImpl::Emulated,
+       ScalarType::Float,
+       f32_attention,
+       1e-4f},
+      {"emulated F16",
+       kv::KVQuantImpl::Emulated,
+       ScalarType::Half,
+       f32_attention,
+       5e-3f},
+      {"auto, F32 attention",
+       kv::KVQuantImpl::Auto,
+       ScalarType::Float,
+       f32_attention,
+       1e-4f},
+      {"auto, no flash",
+       kv::KVQuantImpl::Auto,
+       ScalarType::Float,
+       no_flash,
+       1e-4f},
+      {"auto, packed",
+       kv::KVQuantImpl::Auto,
+       ScalarType::Float,
+       GgmlEngineOptions{},
+       5e-3f},
+  };
+  for (const Case& c : cases) {
+    for (const char* kind : {kv::kind::kSingle, kv::kind::kBatchedCell}) {
+      SCOPED_TRACE(std::string(c.name) + ", " + kind);
+      EXPECT_LT(q4_1_cache_error(c.options, c.kv_dtype, c.impl, kind), c.tol);
+    }
+  }
+}
+
+// Auto stores Q4_1 blocks, 20 bytes per 32 values against F32's 128;
+// emulated stores the rounded rows as kv_dtype values, as floating storage
+// does.
+TEST(GgmlEngineTest, OffGraphQ4_1AutoStoresBlocks) {
+  constexpr int64_t kDim = 32;
+  const auto bytes = [&](std::vector<kv::KVStorage> storage,
+                         kv::KVQuantImpl impl) {
+    std::optional<kv::KVStorage> codec;
+    if (!storage.empty()) {
+      codec = storage.front();
+    }
+    InstalledCache cache = install_cache(
+        64,
+        64,
+        ScalarType::Float,
+        kDim,
+        {0},
+        std::nullopt,
+        kv::kind::kSingle,
+        std::move(storage),
+        impl);
+    auto host = GgmlEngineHost::create({});
+    auto context = make_context(
+        *host,
+        make_update_and_attend_program(3, 0, false, kDim),
+        cache.options);
+    OffGraphReference reference({0}, kDim, codec);
+    EXPECT_LT(reference.step(*context->compile("forward"), 0, 3), 5e-3f);
+    return context->offgraph_kv_cache_bytes();
+  };
+  const size_t floating = bytes({}, kv::KVQuantImpl::Auto);
+  ASSERT_GT(floating, 0u);
+  EXPECT_EQ(bytes({kv::KVStorage::Q4_1}, kv::KVQuantImpl::Emulated), floating);
+  EXPECT_EQ(
+      bytes({kv::KVStorage::Q4_1}, kv::KVQuantImpl::Auto) * 128, floating * 20);
+}
+
+// kv_codec.h's Q4_1 is ggml's block_q4_1 byte for byte, ties included, and
+// decodes like ggml's dequantizer.
+TEST(GgmlEngineTest, Q4_1CodecMatchesGgmlByteForByte) {
+  constexpr int kDim = 256;
+  const ggml_type_traits* traits = ggml_get_type_traits(GGML_TYPE_Q4_1);
+  std::mt19937 gen(3);
+  std::normal_distribution<float> normal(0.0f, 2.0f);
+  for (int row = 0; row < 64; ++row) {
+    SCOPED_TRACE(row);
+    std::vector<float> x(kDim);
+    for (int j = 0; j < kDim; ++j) {
+      // Every fourth row sits on halves of a 0..15 grid, so codes hit ties.
+      x[j] = row % 4 == 0 ? 0.5f * static_cast<float>(j % 31) : normal(gen);
+    }
+    const size_t bytes =
+        kv::encoded_row_bytes(kv::KVStorage::Q4_1, kDim).value();
+    ASSERT_EQ(bytes, ggml_row_size(GGML_TYPE_Q4_1, kDim));
+    std::vector<uint8_t> ours(bytes);
+    std::vector<uint8_t> theirs(bytes);
+    ASSERT_TRUE(
+        kv::encode_row(kv::KVStorage::Q4_1, x.data(), ours.data(), kDim));
+    traits->from_float_ref(x.data(), theirs.data(), kDim);
+    EXPECT_EQ(ours, theirs);
+    std::vector<float> ours_back(kDim);
+    std::vector<float> theirs_back(kDim);
+    ASSERT_TRUE(kv::decode_row(
+        kv::KVStorage::Q4_1, ours.data(), ours_back.data(), kDim));
+    traits->to_float(theirs.data(), theirs_back.data(), kDim);
+    // ggml's q * d + m may be contracted to a fused multiply-add.
+    for (int j = 0; j < kDim; ++j) {
+      EXPECT_NEAR(
+          ours_back[j],
+          theirs_back[j],
+          std::abs(theirs_back[j]) * 0x1p-23f + 0x1p-126f)
+          << j;
+    }
+  }
+}
+
+// One packed Q4_1 cache serves contexts with every attention mode: each
+// reads the blocks the first one wrote, directly or converted to F32.
+TEST(GgmlEngineTest, OffGraphPackedQ4_1ServesEveryAttentionMode) {
+  constexpr int64_t kDim = 32;
+  InstalledCache packed = install_cache(
+      16,
+      16,
+      ScalarType::Float,
+      kDim,
+      {0},
+      std::nullopt,
+      kv::kind::kSingle,
+      {kv::KVStorage::Q4_1});
+  OffGraphReference reference({0}, kDim, kv::KVStorage::Q4_1);
+  auto first = GgmlEngineHost::create({});
+  auto prefill = make_context(
+      *first,
+      make_update_and_attend_program(3, 0, false, kDim),
+      packed.options);
+  EXPECT_LT(reference.step(*prefill->compile("forward"), 0, 3), 5e-3f);
+  int64_t pos = 3;
+  for (const GgmlEngineOptions& options :
+       {GgmlEngineOptions{.f32_attention_kv_for_testing = true},
+        GgmlEngineOptions{.flash_attention = GgmlFlashAttention::Off}}) {
+    auto host = GgmlEngineHost::create(options);
+    auto decode = make_context(
+        *host,
+        make_update_and_attend_program(1, 0, false, kDim),
+        packed.options);
+    EXPECT_LT(reference.step(*decode->compile("forward"), pos++, 1), 1e-4f);
+  }
+}
+
+// The ggml engine stores no Q4_GS32_ZPF16 layer, packed or emulated: the cache
+// refuses it at creation rather than storing floats.
+TEST(GgmlEngineTest, OffGraphCacheRefusesQ4Gs32Zpf16Storage) {
+  register_ggml_cache_builders();
+  kv::CacheGeometry geometry;
+  geometry.layers.push_back(kv::LayerGeometry{
+      .n_kv_heads = static_cast<int>(kOffGraphKvHeads), .head_dim = 32});
+  for (const kv::KVQuantImpl impl :
+       {kv::KVQuantImpl::Auto, kv::KVQuantImpl::Emulated}) {
+    for (const char* kind :
+         {kv::kind::kSingle, kv::kind::kBatched, kv::kind::kBatchedCell}) {
+      const kv::CacheConfig cfg{
+          .capacity = 8,
+          .kv_dtype = static_cast<int>(ScalarType::Float),
+          .layer_storage = {kv::KVStorage::Q4_GS32_ZPF16},
+          .kv_quant_impl = impl};
+      EXPECT_FALSE(kv::CacheFactory::global()
+                       .build(kGgmlCacheBackendId, kind, geometry, cfg)
+                       .ok())
+          << kind;
+    }
+  }
 }
 
 // x[:, rows] of a [1, T, D] x, as Hugging Face selects logits_to_keep rows.
@@ -3166,6 +3920,478 @@ TEST(GgmlEngineTest, NarrowsScalesOfInt4EmbeddingsSharedWithLinear) {
   for (size_t i = 0; i < rows.size(); ++i) {
     const int64_t id = ids[i / 32];
     EXPECT_EQ(rows[i], static_cast<float>(id + 1) * narrowed[id]) << i;
+  }
+}
+
+// Each (method, data key) runs make_context's q4_k linear over an input whose
+// row count is the method's position plus one.
+std::vector<uint8_t> make_q4k_linear_methods(
+    const std::vector<std::pair<std::string, std::string>>& methods) {
+  TestProgram program;
+  int64_t rows = 1;
+  for (const auto& [name, key] : methods) {
+    program.input("x", fbs::ScalarType::FLOAT, {rows, 256});
+    program.q4_k_weight("w", {1, 256}, "gguf:q4_k", key.c_str());
+    program.call(
+        "y",
+        "torch.ops.aten.linear.default",
+        {{"input", std::string("x")}, {"weight", std::string("w")}},
+        fbs::ScalarType::FLOAT,
+        {rows, 1});
+    program.end_method(name, "y");
+    ++rows;
+  }
+  return program.finish_program();
+}
+
+std::vector<float> run_linear(EngineExecutable& executable) {
+  const std::vector<float> input(executable.input_sizes(0).at(0) * 256, 1.0f);
+  executable.set_input(0, input.data(), input.size(), ScalarType::Float);
+  executable.execute();
+  std::vector<float> output(executable.output_sizes(0).at(0));
+  executable.get_output(0, output.data(), output.size(), ScalarType::Float);
+  return output;
+}
+
+TEST(GgmlEngineTest, MethodsShareConstantStorage) {
+  const std::vector<uint8_t> program = make_q4k_linear_methods(
+      {{"a", "weight"}, {"b", "weight"}, {"c", "weight"}});
+  auto host = GgmlEngineHost::create(kAllowActivationQuant);
+  auto shared = make_context(*host, program);
+  std::vector<std::unique_ptr<EngineExecutable>> executables;
+  for (const char* method : {"a", "b", "c"}) {
+    executables.push_back(shared->compile(method));
+    EXPECT_EQ(shared->materialized_constant_bytes(), kQ4KBlockBytes) << method;
+  }
+  for (size_t i = 0; i < executables.size(); ++i) {
+    auto alone = make_context(*host, program);
+    auto reference = alone->compile(std::string(1, static_cast<char>('a' + i)));
+    EXPECT_EQ(run_linear(*executables[i]), run_linear(*reference));
+  }
+}
+
+// The methods share one compute buffer, reserved at compile for the largest
+// worst case; running them in turn, cached or not, allocates nothing more.
+// Method "a" doubles x; method "b" adds x to itself `adds` times, so its
+// graph has more nodes.
+std::vector<uint8_t> make_short_and_long_methods(int adds) {
+  TestProgram program;
+  program.input("x", fbs::ScalarType::FLOAT, {4});
+  program.call(
+      "y",
+      "torch.ops.aten.mul.Tensor",
+      {{"self", std::string("x")}, {"other", 2.0}},
+      fbs::ScalarType::FLOAT,
+      {4});
+  program.end_method("a", "y");
+  program.input("x", fbs::ScalarType::FLOAT, {4});
+  std::string sum = "x";
+  for (int i = 0; i < adds; ++i) {
+    const std::string next = "s" + std::to_string(i);
+    program.call(
+        next,
+        "torch.ops.aten.add.Tensor",
+        {{"self", sum}, {"other", std::string("x")}},
+        fbs::ScalarType::FLOAT,
+        {4});
+    sum = next;
+  }
+  program.end_method("b", sum);
+  return program.finish_program();
+}
+
+std::vector<float> run_on(EngineExecutable& executable, float x) {
+  const std::vector<float> input(4, x);
+  executable.set_input(0, input.data(), input.size(), ScalarType::Float);
+  executable.execute();
+  std::vector<float> output(4);
+  executable.get_output(0, output.data(), output.size(), ScalarType::Float);
+  return output;
+}
+
+// Compiling "b" after "a" ran frees the compute buffers "a"'s cached graph
+// was laid out in: they grow for "b"'s larger worst case, or, with no minimum
+// graph size, a larger scheduler replaces them. "a" must replay from its
+// built state, not those buffers.
+TEST(GgmlEngineTest, CachedGraphReplaysAfterItsComputeBuffersAreFreed) {
+  for (const size_t graph_size : {size_t{1}, size_t{4096}}) {
+    SCOPED_TRACE(graph_size);
+    auto host = GgmlEngineHost::create(
+        GgmlEngineOptions{.graph_size = graph_size, .max_cached_graphs = 2});
+    auto context = make_context(*host, make_short_and_long_methods(64));
+    auto a = context->compile("a");
+    EXPECT_EQ(run_on(*a, 1.0f), std::vector<float>(4, 2.0f));
+    auto b = context->compile("b");
+    EXPECT_EQ(run_on(*a, 2.0f), std::vector<float>(4, 4.0f));
+    EXPECT_EQ(run_on(*b, 1.0f), std::vector<float>(4, 65.0f));
+    EXPECT_EQ(run_on(*a, 3.0f), std::vector<float>(4, 6.0f));
+  }
+}
+
+// Two methods whose graphs have as many nodes and leafs, of equal sizes, but
+// whose results live differently: "chain" consumes each result in the next
+// node, "fan" adds two results computed from x.
+std::vector<uint8_t> make_chain_and_fan_methods() {
+  TestProgram program;
+  const auto call = [&program](
+                        const std::string& name,
+                        const char* op,
+                        const std::string& self,
+                        const std::string& other) {
+    program.call(
+        name,
+        op,
+        {{"self", self}, {"other", other}},
+        fbs::ScalarType::FLOAT,
+        {4});
+  };
+  program.input("x", fbs::ScalarType::FLOAT, {4});
+  call("y1", "torch.ops.aten.add.Tensor", "x", "x");
+  call("y2", "torch.ops.aten.mul.Tensor", "y1", "x");
+  call("y3", "torch.ops.aten.add.Tensor", "y2", "x");
+  program.end_method("chain", "y3");
+  program.input("x", fbs::ScalarType::FLOAT, {4});
+  call("y1", "torch.ops.aten.add.Tensor", "x", "x");
+  call("y2", "torch.ops.aten.mul.Tensor", "x", "x");
+  call("y3", "torch.ops.aten.add.Tensor", "y1", "y2");
+  program.end_method("fan", "y3");
+  return program.finish_program();
+}
+
+// ggml's allocator lays a graph out from the plan it made last when the two
+// graphs' node and leaf counts match and every tensor fits. Laid out from
+// "chain"'s plan, "fan" would overwrite x + x with x * x before adding them.
+TEST(GgmlEngineTest, EachGraphIsLaidOutFromItsOwnPlan) {
+  for (const size_t max_cached_graphs : {size_t{0}, size_t{1}, size_t{2}}) {
+    SCOPED_TRACE(max_cached_graphs);
+    auto host = GgmlEngineHost::create(
+        GgmlEngineOptions{.max_cached_graphs = max_cached_graphs});
+    auto context = make_context(*host, make_chain_and_fan_methods());
+    auto fan = context->compile("fan");
+    auto chain = context->compile("chain");
+    EXPECT_EQ(run_on(*fan, 3.0f), std::vector<float>(4, 15.0f));
+    EXPECT_EQ(run_on(*chain, 3.0f), std::vector<float>(4, 21.0f));
+    EXPECT_EQ(run_on(*fan, 2.0f), std::vector<float>(4, 8.0f));
+  }
+}
+
+TEST(GgmlEngineTest, MethodsShareOneComputeBuffer) {
+  const std::vector<std::string> methods = {"a", "b", "c"};
+  const std::vector<uint8_t> program = make_q4k_linear_methods(
+      {{"a", "weight"}, {"b", "weight"}, {"c", "weight"}});
+  for (const size_t max_cached_graphs : {size_t{0}, size_t{1}, size_t{2}}) {
+    SCOPED_TRACE(max_cached_graphs);
+    auto host = GgmlEngineHost::create(GgmlEngineOptions{
+        .max_cached_graphs = max_cached_graphs,
+        .dequantize_weight_only_for_testing = false});
+    size_t largest = 0;
+    std::vector<std::vector<float>> expected;
+    for (const std::string& method : methods) {
+      auto alone = make_context(*host, program);
+      auto executable = alone->compile(method);
+      largest = std::max(largest, alone->compute_buffer_bytes());
+      expected.push_back(run_linear(*executable));
+    }
+    auto shared = make_context(*host, program);
+    std::vector<std::unique_ptr<EngineExecutable>> executables;
+    executables.reserve(methods.size());
+    for (const std::string& method : methods) {
+      executables.push_back(shared->compile(method));
+    }
+    EXPECT_EQ(shared->compute_buffer_bytes(), largest);
+    const size_t allocations = shared->compute_buffer_allocations();
+    for (int round = 0; round < 3; ++round) {
+      for (size_t i = 0; i < methods.size(); ++i) {
+        EXPECT_EQ(run_linear(*executables[i]), expected[i]);
+      }
+    }
+    EXPECT_EQ(shared->compute_buffer_allocations(), allocations);
+    EXPECT_EQ(shared->compute_buffer_bytes(), largest);
+  }
+}
+
+// to_native names a method's constants by method, and the package dedupes
+// equal bytes to one owner.
+TEST(GgmlEngineTest, MethodsShareConstantsTheirKeysAlias) {
+  auto host = GgmlEngineHost::create(kAllowActivationQuant);
+  auto context = make_context(
+      *host,
+      make_q4k_linear_methods({{"a", "a/weight"}, {"b", "b/weight"}}),
+      {},
+      "a/weight",
+      R"({"b/weight":"a/weight"})");
+  auto a = context->compile("a");
+  auto b = context->compile("b");
+  EXPECT_EQ(context->materialized_constant_bytes(), kQ4KBlockBytes);
+  EXPECT_EQ(run_linear(*b), std::vector<float>(2, 384.0f));
+}
+
+// A shared constant is loaded again once no executable holds it.
+TEST(GgmlEngineTest, SharedConstantLivesWithItsLastExecutable) {
+  auto host = GgmlEngineHost::create(kAllowActivationQuant);
+  auto context = make_context(
+      *host, make_q4k_linear_methods({{"a", "weight"}, {"b", "weight"}}));
+  auto a = context->compile("a");
+  auto b = context->compile("b");
+  a.reset();
+  EXPECT_EQ(run_linear(*b), std::vector<float>(2, 384.0f));
+  EXPECT_EQ(context->materialized_constant_bytes(), kQ4KBlockBytes);
+  b.reset();
+  b = context->compile("b");
+  EXPECT_EQ(context->materialized_constant_bytes(), 2 * kQ4KBlockBytes);
+}
+
+// An embedding-only weight loads as unit-scale blocks with float row scales,
+// a linear's as blocks holding the scales, so each method keeps its own copy.
+TEST(GgmlEngineTest, MethodsTransformingAConstantDifferentlyKeepCopies) {
+  TestProgram program;
+  program.affine_weight("weight", {2, 32});
+  program.input("ids", fbs::ScalarType::LONG, {3});
+  program.call(
+      "rows",
+      "torch.ops.aten.embedding.default",
+      {{"weight", std::string("weight")}, {"indices", std::string("ids")}},
+      fbs::ScalarType::FLOAT,
+      {3, 32});
+  program.end_method("rows", "rows");
+  program.affine_weight("weight", {2, 32});
+  program.input("x", fbs::ScalarType::FLOAT, {1, 32});
+  program.call(
+      "y",
+      "torch.ops.aten.linear.default",
+      {{"input", std::string("x")}, {"weight", std::string("weight")}},
+      fbs::ScalarType::FLOAT,
+      {1, 2});
+  program.end_method("project", "y");
+  const std::vector<uint8_t> bytes = program.finish_program();
+  auto host = GgmlEngineHost::create(kAllowActivationQuant);
+  const auto alone = [&](const char* method) {
+    auto context = make_int4_context(*host, bytes, 2, {0.1f, 0.3f});
+    context->compile(method);
+    return context->materialized_constant_bytes();
+  };
+  auto shared = make_int4_context(*host, bytes, 2, {0.1f, 0.3f});
+  auto rows = shared->compile("rows");
+  auto project = shared->compile("project");
+  EXPECT_EQ(
+      shared->materialized_constant_bytes(), alone("rows") + alone("project"));
+  const std::vector<int64_t> ids = {1, 0, 1};
+  rows->set_input(0, ids.data(), ids.size(), ScalarType::Long);
+  rows->execute();
+  std::vector<float> gathered(3 * 32);
+  rows->get_output(0, gathered.data(), gathered.size(), ScalarType::Float);
+  // Row r holds q = r + 1 at scale 0.1 or 0.3, exact in the float row scales.
+  for (size_t i = 0; i < gathered.size(); ++i) {
+    const int64_t id = ids[i / 32];
+    EXPECT_EQ(gathered[i], static_cast<float>(id + 1) * (id == 0 ? 0.1f : 0.3f))
+        << i;
+  }
+}
+
+// Two embedding-only methods load the weight as unit-scale blocks plus float
+// row scales once, and both gather the exact rows.
+TEST(GgmlEngineTest, MethodsShareSplitInt4RowScales) {
+  TestProgram program;
+  for (const char* method : {"a", "b"}) {
+    program.affine_weight("weight", {2, 32});
+    program.input("ids", fbs::ScalarType::LONG, {2});
+    program.call(
+        "rows",
+        "torch.ops.aten.embedding.default",
+        {{"weight", std::string("weight")}, {"indices", std::string("ids")}},
+        fbs::ScalarType::FLOAT,
+        {2, 32});
+    program.end_method(method, "rows");
+  }
+  const std::vector<uint8_t> bytes = program.finish_program();
+  auto host = GgmlEngineHost::create();
+  auto alone = make_int4_context(*host, bytes, 2, {0.1f, 0.3f});
+  alone->compile("a");
+  auto shared = make_int4_context(*host, bytes, 2, {0.1f, 0.3f});
+  auto a = shared->compile("a");
+  auto b = shared->compile("b");
+  EXPECT_EQ(
+      shared->materialized_constant_bytes(),
+      alone->materialized_constant_bytes());
+  const std::vector<int64_t> ids = {1, 0};
+  std::vector<float> expected(32, 2.0f * 0.3f);
+  expected.insert(expected.end(), 32, 1.0f * 0.1f);
+  for (EngineExecutable* executable : {a.get(), b.get()}) {
+    executable->set_input(0, ids.data(), ids.size(), ScalarType::Long);
+    executable->execute();
+    std::vector<float> rows(64);
+    executable->get_output(0, rows.data(), rows.size(), ScalarType::Float);
+    EXPECT_EQ(rows, expected);
+  }
+}
+
+// An int64 constant loads narrowed to int32 once for both methods.
+TEST(GgmlEngineTest, MethodsShareNarrowedInt64Constants) {
+  TestProgram program;
+  for (const char* method : {"a", "b"}) {
+    program.input("x", fbs::ScalarType::LONG, {3});
+    program.long_constant("offsets", {3});
+    program.call(
+        "y",
+        "torch.ops.aten.add.Tensor",
+        {{"self", std::string("x")}, {"other", std::string("offsets")}},
+        fbs::ScalarType::LONG,
+        {3});
+    program.end_method(method, "y");
+  }
+  const std::vector<uint8_t> bytes = program.finish_program();
+  const std::vector<int64_t> offsets = {10, 20, 30};
+  std::vector<uint8_t> safetensors = testing::make_safetensors(
+      R"({"offsets":{"dtype":"I64","shape":[3],"data_offsets":[0,24]}})", 24);
+  std::memcpy(safetensors.data() + safetensors.size() - 24, offsets.data(), 24);
+  auto host = GgmlEngineHost::create();
+  auto context = host->create_ggml_context(
+      std::make_shared<const Program>(
+          Program::load(bytes.data(), bytes.size())),
+      std::make_shared<const Package>(
+          Package::load(OwnedBytes::from_vector(testing::make_zip({
+              {kProgramEntry, bytes},
+              {kSafeTensorsEntry, std::move(safetensors)},
+          })))));
+  auto a = context->compile("a");
+  auto b = context->compile("b");
+  EXPECT_EQ(context->materialized_constant_bytes(), 3 * sizeof(int32_t));
+  const std::vector<int64_t> x = {1, 2, 3};
+  for (EngineExecutable* executable : {a.get(), b.get()}) {
+    executable->set_input(0, x.data(), x.size(), ScalarType::Long);
+    executable->execute();
+    std::vector<int64_t> y(3);
+    executable->get_output(0, y.data(), y.size(), ScalarType::Long);
+    EXPECT_EQ(y, (std::vector<int64_t>{11, 22, 33}));
+  }
+}
+
+struct FloatConstant {
+  std::string name;
+  std::string shape;
+  std::vector<float> values;
+};
+
+// A context for `program_bytes` whose package holds float `constants`.
+std::unique_ptr<GgmlEngineContext> make_float_constant_context(
+    GgmlEngineHost& host,
+    const std::vector<uint8_t>& program_bytes,
+    const std::vector<FloatConstant>& constants) {
+  std::string header = "{";
+  size_t offset = 0;
+  for (const auto& [name, shape, values] : constants) {
+    const size_t end = offset + values.size() * sizeof(float);
+    header += offset == 0 ? "\"" : ",\"";
+    header += name;
+    header += R"(":{"dtype":"F32","shape":[)";
+    header += shape;
+    header += R"(],"data_offsets":[)";
+    header += std::to_string(offset);
+    header += ',';
+    header += std::to_string(end);
+    header += "]}";
+    offset = end;
+  }
+  header += "}";
+  std::vector<uint8_t> safetensors = testing::make_safetensors(header, offset);
+  uint8_t* payload = safetensors.data() + safetensors.size() - offset;
+  for (const auto& [name, shape, values] : constants) {
+    std::memcpy(payload, values.data(), values.size() * sizeof(float));
+    payload += values.size() * sizeof(float);
+  }
+  return host.create_ggml_context(
+      std::make_shared<const Program>(
+          Program::load(program_bytes.data(), program_bytes.size())),
+      std::make_shared<const Package>(
+          Package::load(OwnedBytes::from_vector(testing::make_zip({
+              {kProgramEntry, program_bytes},
+              {kSafeTensorsEntry, std::move(safetensors)},
+          })))));
+}
+
+// Each (method, variance key) runs a 1x1 convolution with weight `w`, then a
+// batch norm with statistics `mean` and that variance, which the loader folds
+// into `w`.
+std::vector<uint8_t> make_conv_batch_norm_methods(
+    const std::vector<std::pair<std::string, std::string>>& methods) {
+  TestProgram program;
+  for (const auto& [name, var] : methods) {
+    program.input("x", fbs::ScalarType::FLOAT, {1, 2, 2, 2});
+    program.float_constant("w", {2, 2, 1, 1});
+    program.float_constant("mean", {2});
+    program.float_constant(var, {2});
+    program.call(
+        "c",
+        "torch.ops.aten.convolution.default",
+        {{"input", std::string("x")},
+         {"weight", std::string("w")},
+         {"bias", std::monostate{}},
+         {"stride", std::vector<int64_t>{1, 1}},
+         {"padding", std::vector<int64_t>{0, 0}},
+         {"dilation", std::vector<int64_t>{1, 1}},
+         {"transposed", BoolValue{false}},
+         {"output_padding", std::vector<int64_t>{0, 0}},
+         {"groups", int64_t{1}}},
+        fbs::ScalarType::FLOAT,
+        {1, 2, 2, 2});
+    program.call(
+        "y",
+        "torch.ops.aten._native_batch_norm_legit_no_training.default",
+        {{"input", std::string("c")},
+         {"weight", std::monostate{}},
+         {"bias", std::monostate{}},
+         {"running_mean", std::string("mean")},
+         {"running_var", var},
+         {"momentum", 0.1},
+         {"eps", 0.0}},
+        fbs::ScalarType::FLOAT,
+        {1, 2, 2, 2});
+    program.end_method(name, "y");
+  }
+  return program.finish_program();
+}
+
+// Methods whose batch norms scale the convolution weight alike share the
+// scaled weight; one whose variance differs loads its own.
+TEST(GgmlEngineTest, MethodsShareBatchNormScaledWeightsOnlyWhenScaledAlike) {
+  const std::vector<FloatConstant> constants = {
+      {"w", "2,2,1,1", {1.0f, 2.0f, 3.0f, 4.0f}},
+      {"mean", "2", {0.5f, -0.5f}},
+      {"var", "2", {4.0f, 0.25f}},
+      {"unit_var", "2", {1.0f, 1.0f}},
+  };
+  const std::vector<uint8_t> program = make_conv_batch_norm_methods(
+      {{"a", "var"}, {"b", "var"}, {"c", "unit_var"}});
+  auto host = GgmlEngineHost::create();
+  auto context = make_float_constant_context(*host, program, constants);
+  auto a = context->compile("a");
+  const size_t one = context->materialized_constant_bytes();
+  auto b = context->compile("b");
+  EXPECT_EQ(context->materialized_constant_bytes(), one);
+  auto c = context->compile("c");
+  // c adds its variance and its own scaled weight.
+  EXPECT_EQ(
+      context->materialized_constant_bytes(), one + (2 + 4) * sizeof(float));
+  // y = (conv(x) - mean) / sqrt(var) at x0 = 1, x1 = 2: conv gives 5 and 11.
+  std::vector<float> x(8);
+  std::fill_n(x.begin(), 4, 1.0f);
+  std::fill_n(x.begin() + 4, 4, 2.0f);
+  const auto channels = [](float first, float second) {
+    std::vector<float> y(4, first);
+    y.insert(y.end(), 4, second);
+    return y;
+  };
+  const std::vector<std::pair<EngineExecutable*, std::vector<float>>> runs = {
+      {a.get(), channels(2.25f, 23.0f)},
+      {b.get(), channels(2.25f, 23.0f)},
+      {c.get(), channels(4.5f, 11.5f)},
+  };
+  for (const auto& [executable, expected] : runs) {
+    executable->set_input(0, x.data(), x.size(), ScalarType::Float);
+    executable->execute();
+    std::vector<float> y(8);
+    executable->get_output(0, y.data(), y.size(), ScalarType::Float);
+    EXPECT_EQ(y, expected);
   }
 }
 
@@ -3548,6 +4774,18 @@ TEST(GgmlEngineTest, RejectsSumOverARepeatedDim) {
   expect_compile_error(program.finish("y"), "sum repeats a dimension");
 }
 
+TEST(GgmlEngineTest, RejectsUnsupportedArgmaxBeforeExecution) {
+  constexpr auto kFloat = fbs::ScalarType::FLOAT;
+  constexpr auto kLong = fbs::ScalarType::LONG;
+  expect_dim_op_rejections(
+      "torch.ops.aten.argmax.default",
+      kLong,
+      {{{0, 3}, kFloat, 1, "empty"},
+       {{2, 4}, kLong, std::nullopt, "floating-point"},
+       {{2, 4}, kFloat, 2, "out of range"},
+       {{}, kFloat, 1, "out of range"}});
+}
+
 TEST(GgmlEngineTest, AmaxOverTrailingDims) {
   const std::vector<int64_t> shape = {2, 3, 4, 5};
   struct Case {
@@ -3597,6 +4835,128 @@ TEST(GgmlEngineTest, AmaxOverTrailingDims) {
       }
     }
   }
+}
+
+// where(condition, self, other) over [4] F32 inputs self and other.
+TestProgram where_program(fbs::ScalarType condition_dtype) {
+  TestProgram program;
+  program.input("condition", condition_dtype, {4});
+  program.input("self", fbs::ScalarType::FLOAT, {4});
+  program.input("other", fbs::ScalarType::FLOAT, {4});
+  return program;
+}
+
+TEST(GgmlEngineTest, WhereRejectsAConditionThatIsNotBool) {
+  TestProgram program = where_program(fbs::ScalarType::FLOAT);
+  program.call(
+      "y",
+      "torch.ops.aten.where.self",
+      {{"condition", std::string("condition")},
+       {"self", std::string("self")},
+       {"other", std::string("other")}},
+      fbs::ScalarType::FLOAT,
+      {4});
+  expect_compile_error(program.finish("y"), "condition must be a bool");
+}
+
+// A package can declare a bool that holds other values: 2 * (x < 0) here.
+TEST(GgmlEngineTest, WhereKeepsItsGatherInsideTheCandidates) {
+  TestProgram program = where_program(fbs::ScalarType::FLOAT);
+  program.call(
+      "negative",
+      "torch.ops.aten.lt.Scalar",
+      {{"self", std::string("condition")}, {"other", 0.0}},
+      fbs::ScalarType::BOOL,
+      {4});
+  program.call(
+      "two",
+      "torch.ops.aten.mul.Tensor",
+      {{"self", std::string("negative")}, {"other", 2.0}},
+      fbs::ScalarType::BOOL,
+      {4});
+  program.call(
+      "y",
+      "torch.ops.aten.where.self",
+      {{"condition", std::string("two")},
+       {"self", std::string("self")},
+       {"other", std::string("other")}},
+      fbs::ScalarType::FLOAT,
+      {4});
+  auto host = GgmlEngineHost::create();
+  auto context = make_context(*host, program.finish("y"));
+  auto executable = context->compile("forward");
+  const std::vector<float> condition{1.0f, -1.0f, 3.0f, 0.0f};
+  const std::vector<float> self{10.0f, 11.0f, 12.0f, 13.0f};
+  const std::vector<float> other{20.0f, 21.0f, 22.0f, 23.0f};
+  executable->set_input(0, condition.data(), 4, ScalarType::Float);
+  executable->set_input(1, self.data(), 4, ScalarType::Float);
+  executable->set_input(2, other.data(), 4, ScalarType::Float);
+  executable->execute();
+  std::vector<float> y(4);
+  executable->get_output(0, y.data(), y.size(), ScalarType::Float);
+  EXPECT_EQ(y, (std::vector<float>{20.0f, 11.0f, 22.0f, 23.0f}));
+}
+
+// full(size) declared as a [2, 3] F32 output.
+std::vector<uint8_t> make_full_program(const std::vector<int64_t>& size) {
+  TestProgram program;
+  program.input("x", fbs::ScalarType::FLOAT, {2, 3});
+  program.call(
+      "filled",
+      "torch.ops.aten.full.default",
+      {{"size", size}, {"fill_value", 0.5}},
+      fbs::ScalarType::FLOAT,
+      {2, 3});
+  program.call(
+      "y",
+      "torch.ops.aten.add.Tensor",
+      {{"self", std::string("x")}, {"other", std::string("filled")}},
+      fbs::ScalarType::FLOAT,
+      {2, 3});
+  return program.finish("y");
+}
+
+TEST(GgmlEngineTest, FullRefusesASizeItsOutputDoesNotDeclare) {
+  for (const std::vector<int64_t>& size :
+       {std::vector<int64_t>{65536, 65536, 16},
+        std::vector<int64_t>{
+            int64_t{1} << 20, int64_t{1} << 20, 1 << 20, 1 << 20},
+        std::vector<int64_t>{3, 2}}) {
+    SCOPED_TRACE(size.size());
+    expect_compile_error(make_full_program(size), "does not fit its output");
+  }
+  auto host = GgmlEngineHost::create();
+  auto context = make_context(*host, make_full_program({2, 3}));
+  auto executable = context->compile("forward");
+  const std::vector<float> x{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+  executable->set_input(0, x.data(), x.size(), ScalarType::Float);
+  executable->execute();
+  std::vector<float> y(6);
+  executable->get_output(0, y.data(), y.size(), ScalarType::Float);
+  EXPECT_EQ(y, (std::vector<float>{1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f}));
+}
+
+TEST(GgmlEngineTest, FullFillsF16OutputsDirectly) {
+  // An F16 full is one F16 fill; it holds 0.3 rounded to F16.
+  TestProgram program;
+  program.call(
+      "filled",
+      "torch.ops.aten.full.default",
+      {{"size", std::vector<int64_t>{2, 3}}, {"fill_value", 0.3}},
+      fbs::ScalarType::HALF,
+      {2, 3});
+  auto host =
+      GgmlEngineHost::create(GgmlEngineOptions{.print_graph_ops = true});
+  auto context = make_context(*host, program.finish("filled"));
+  auto executable = context->compile("forward");
+  ::testing::internal::CaptureStderr();
+  executable->execute();
+  const std::string ops = ::testing::internal::GetCapturedStderr();
+  EXPECT_NE(ops.find(" FILL=1"), std::string::npos) << ops;
+  EXPECT_EQ(ops.find(" CPY="), std::string::npos) << ops;
+  std::vector<float> y(6);
+  executable->get_output(0, y.data(), y.size(), ScalarType::Float);
+  EXPECT_EQ(y, std::vector<float>(6, 1229.0f / 4096));
 }
 
 // A split of an [extent] F32 input into `pieces` declared [1] outputs, with
@@ -4139,7 +5499,7 @@ TEST(GgmlEngineTest, PackedExpertsRunInF32WithoutActivationQuant) {
   std::vector<double> errors;
   for (const bool allow : {true, false}) {
     auto host = GgmlEngineHost::create(
-        GgmlEngineOptions{.allow_activation_quant_for_weight_only = allow});
+        GgmlEngineOptions{.dequantize_weight_only_for_testing = !allow});
     auto context = make_constants_context(
         *host,
         make_expert_matmul_program(
@@ -4225,6 +5585,136 @@ TEST(GgmlEngineTest, IndexRefusesInnerDimsAndSeveralIndexTensors) {
               .dtype = "F32",
               .shape = {4, 2, 32}}}),
         message);
+  }
+}
+
+// exp(bias) reads only a constant and is computed once; exp(state) reads a
+// buffer each call writes, so it sees each call's state.
+TEST(GgmlEngineTest, FoldsConstantsButNotWrittenBuffers) {
+  TestProgram program;
+  program.input("x", fbs::ScalarType::FLOAT, {4});
+  program.constant(
+      "state", fbs::ScalarType::FLOAT, {4}, nullptr, /*mutated=*/true);
+  program.constant("bias", fbs::ScalarType::FLOAT, {4});
+  const auto exp = [&](const char* name, const char* source) {
+    program.call(
+        name,
+        "torch.ops.aten.exp.default",
+        {{"self", std::string(source)}},
+        fbs::ScalarType::FLOAT,
+        {4});
+  };
+  const auto add = [&](const char* name, const char* left, const char* right) {
+    program.call(
+        name,
+        "torch.ops.aten.add.Tensor",
+        {{"self", std::string(left)}, {"other", std::string(right)}},
+        fbs::ScalarType::FLOAT,
+        {4});
+  };
+  exp("decay", "state");
+  exp("scale", "bias");
+  add("sum", "decay", "scale");
+  add("y", "sum", "x");
+  add("next", "state", "x");
+  program.mutate("state", "next");
+  const std::vector<uint8_t> bytes = program.finish("y");
+  const std::vector<PackagedConstant> constants = {
+      {.key = "state",
+       .bytes = std::vector<uint8_t>(4 * sizeof(float)),
+       .dtype = "F32",
+       .shape = {4}},
+      {.key = "bias",
+       .bytes = std::vector<uint8_t>(4 * sizeof(float)),
+       .dtype = "F32",
+       .shape = {4}}};
+  for (const bool fold : {true, false}) {
+    SCOPED_TRACE(fold);
+    auto host =
+        GgmlEngineHost::create(GgmlEngineOptions{.fold_constants = fold});
+    auto context = make_constants_context(*host, bytes, constants);
+    auto executable = context->compile("forward");
+    // exp(bias) is held beside the two constants when folded.
+    EXPECT_EQ(
+        context->materialized_constant_bytes(),
+        (fold ? 3 : 2) * 4 * sizeof(float));
+    const std::vector<float> x(4, 1.0f);
+    for (const float expected : {3.0f, (std::exp(1.0f) + 1.0f) + 1.0f}) {
+      executable->set_input(0, x.data(), x.size(), ScalarType::Float);
+      executable->execute();
+      std::vector<float> y(4);
+      executable->get_output(0, y.data(), y.size(), ScalarType::Float);
+      EXPECT_EQ(y, std::vector<float>(4, expected));
+    }
+  }
+}
+
+// Methods a and b compute exp(bias) + x and c computes -bias + x, each over
+// the package's one `bias`.
+std::vector<uint8_t> make_folding_methods() {
+  TestProgram program;
+  for (const char* method : {"a", "b", "c"}) {
+    const bool negate = std::string_view(method) == "c";
+    program.input("x", fbs::ScalarType::FLOAT, {4});
+    program.constant("bias", fbs::ScalarType::FLOAT, {4});
+    program.call(
+        "folded",
+        negate ? "torch.ops.aten.neg.default" : "torch.ops.aten.exp.default",
+        {{"self", std::string("bias")}},
+        fbs::ScalarType::FLOAT,
+        {4});
+    program.call(
+        "y",
+        "torch.ops.aten.add.Tensor",
+        {{"self", std::string("folded")}, {"other", std::string("x")}},
+        fbs::ScalarType::FLOAT,
+        {4});
+    program.end_method(method, "y");
+  }
+  return program.finish_program();
+}
+
+std::vector<float> run_folding_method(EngineExecutable& executable) {
+  const std::vector<float> x = {1.0f, 2.0f, 3.0f, 4.0f};
+  executable.set_input(0, x.data(), x.size(), ScalarType::Float);
+  executable.execute();
+  std::vector<float> y(4);
+  executable.get_output(0, y.data(), y.size(), ScalarType::Float);
+  return y;
+}
+
+// A result computed once from constants is held once per context: a and b
+// share exp(bias), while c's -bias is a different op chain with its own.
+TEST(GgmlEngineTest, MethodsShareResultsComputedFromConstants) {
+  const std::vector<float> bias = {0.5f, -1.0f, 2.0f, 0.25f};
+  const std::vector<uint8_t> bias_bytes(
+      reinterpret_cast<const uint8_t*>(bias.data()),
+      reinterpret_cast<const uint8_t*>(bias.data() + bias.size()));
+  const std::vector<PackagedConstant> constants = {
+      {.key = "bias", .bytes = bias_bytes, .dtype = "F32", .shape = {4}}};
+  const std::vector<uint8_t> program = make_folding_methods();
+  constexpr size_t kTensorBytes = 4 * sizeof(float);
+  auto host = GgmlEngineHost::create();
+  auto context = make_constants_context(*host, program, constants);
+  std::vector<std::unique_ptr<EngineExecutable>> executables;
+  for (const auto& [method, bytes] :
+       std::vector<std::pair<std::string, size_t>>{
+           {"a", 2 * kTensorBytes},
+           {"b", 2 * kTensorBytes},
+           {"c", 3 * kTensorBytes}}) {
+    executables.push_back(context->compile(method));
+    EXPECT_EQ(context->materialized_constant_bytes(), bytes) << method;
+  }
+  auto unfolded_host =
+      GgmlEngineHost::create(GgmlEngineOptions{.fold_constants = false});
+  auto unfolded = make_constants_context(*unfolded_host, program, constants);
+  for (size_t i = 0; i < executables.size(); ++i) {
+    const std::string method(1, static_cast<char>('a' + i));
+    SCOPED_TRACE(method);
+    auto reference = unfolded->compile(method);
+    const std::vector<float> y = run_folding_method(*executables[i]);
+    EXPECT_EQ(y, run_folding_method(*reference));
+    EXPECT_EQ(y[1], (i == 2 ? 1.0f : std::exp(-1.0f)) + 2.0f);
   }
 }
 
@@ -4331,6 +5821,58 @@ TEST(GgmlEngineTest, AttentionOnlyKvCachesAreF16WhereTheGpuRunsAttention) {
   }
 }
 
+// "prefill" over 4 queries and "decode" over 1, each attending the same
+// zero-initialized [1, 8, 2, 64] key and value caches through custom_sdpa.
+std::vector<uint8_t> make_methods_sharing_kv_caches_program() {
+  TestProgram program;
+  for (const auto& [name, queries] :
+       {std::pair{"prefill", int64_t{4}}, std::pair{"decode", int64_t{1}}}) {
+    program.input("q", fbs::ScalarType::FLOAT, {1, queries, 2, 64});
+    program.buffer("k_cache", {1, 8, 2, 64});
+    program.buffer("v_cache", {1, 8, 2, 64});
+    program.call(
+        "attended",
+        "torch.ops.llama.custom_sdpa.default",
+        {{"query", std::string("q")},
+         {"key", std::string("k_cache")},
+         {"value", std::string("v_cache")},
+         {"start_pos", int64_t{0}}},
+        fbs::ScalarType::FLOAT,
+        {1, queries, 2, 64});
+    program.end_method(name, "attended");
+  }
+  return program.finish_program();
+}
+
+bool gpu_runs_only_the_first_attention_asked_about() {
+  return gpu_attention_asked++ == 0;
+}
+
+// Methods share their caches' storage, so where the GPU runs only one
+// method's attention over F16 keys and values, both store the caches in F32,
+// whichever compiles first.
+TEST(GgmlEngineTest, MethodsSharingKvCachesStoreThemInOneType) {
+  for (const auto& [first, second] :
+       {std::pair{"prefill", "decode"}, std::pair{"decode", "prefill"}}) {
+    SCOPED_TRACE(first);
+    gpu_attention_asked = 0;
+    auto host = GgmlEngineHost::create(GgmlEngineOptions{
+        .gpu_runs_f16_attention_for_testing =
+            gpu_runs_only_the_first_attention_asked_about});
+    auto context =
+        make_context(*host, make_methods_sharing_kv_caches_program());
+    auto compiled = context->compile(first);
+    EXPECT_NO_THROW(context->compile(second));
+    EXPECT_EQ(context->f16_kv_cache_bytes(), 0);
+  }
+  auto host = GgmlEngineHost::create(GgmlEngineOptions{
+      .gpu_runs_f16_attention_for_testing = gpu_runs_attention});
+  auto context = make_context(*host, make_methods_sharing_kv_caches_program());
+  auto prefill = context->compile("prefill");
+  auto decode = context->compile("decode");
+  EXPECT_EQ(context->f16_kv_cache_bytes(), 2 * 8 * 2 * 64 * 2);
+}
+
 // Attention over caches in shapes the SDPA lowerings refuse.
 std::vector<std::vector<uint8_t>> refused_cache_attention_programs() {
   return {
@@ -4360,6 +5902,47 @@ TEST(GgmlEngineTest, KvCachesOfRefusedAttentionShapesKeepF32) {
 }
 
 #ifdef PTN_GGML_TEST_DEVICE_GPU
+TEST(GgmlEngineGpuTest, ArgmaxReturnsFirstMaximumOrNaNInWideRows) {
+  constexpr int64_t kWidth = 1025;
+  constexpr int64_t kRows = 9;
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
+  TestProgram program;
+  program.input("x", fbs::ScalarType::FLOAT, {kRows, kWidth});
+  program.call(
+      "y",
+      "torch.ops.aten.argmax.default",
+      {{"self", std::string("x")}, {"dim", int64_t{-1}}},
+      fbs::ScalarType::LONG,
+      {kRows});
+  auto host =
+      GgmlEngineHost::create(GgmlEngineOptions{.device = GgmlDevice::Gpu});
+  auto context = make_context(*host, program.finish("y"));
+  auto executable = context->compile("forward");
+
+  std::vector<float> x(kRows * kWidth, -kInf);
+  x[65] = x[1024] = kInf;
+  x[kWidth] = kInf;
+  x[kWidth + 63] = x[kWidth + 1024] = kNaN;
+  x[2 * kWidth + 67] = std::numeric_limits<float>::lowest();
+  x[3 * kWidth + 17] = -0.0f;
+  x[3 * kWidth + 32] = 0.0f;
+  x[5 * kWidth] = std::numeric_limits<float>::min();
+  x[5 * kWidth + 1] = std::nextafter(x[5 * kWidth], kInf);
+  constexpr float kTiny = std::numeric_limits<float>::denorm_min();
+  x[6 * kWidth] = -2 * kTiny;
+  x[6 * kWidth + 1] = -kTiny;
+  x[7 * kWidth] = 0.0f;
+  x[7 * kWidth + 1] = kTiny;
+  x[8 * kWidth] = -kTiny;
+  x[8 * kWidth + 1] = -0.0f;
+  executable->set_input(0, x.data(), x.size(), ScalarType::Float);
+  executable->execute();
+  std::vector<int64_t> indices(kRows);
+  executable->get_output(0, indices.data(), indices.size(), ScalarType::Long);
+  EXPECT_EQ(indices, (std::vector<int64_t>{65, 63, 67, 17, 0, 1, 1, 1, 1}));
+}
+
 // CUDA and HIP store caches that only attention reads in F16 by default.
 TEST(GgmlEngineGpuTest, AttentionOnlyKvCachesAreF16) {
   auto host =
@@ -4368,6 +5951,25 @@ TEST(GgmlEngineGpuTest, AttentionOnlyKvCachesAreF16) {
       *host, make_cache_attention_program(true, {1, 1, 2, 64}, {1, 8, 2, 64}));
   run_with_zero_inputs(*context);
   EXPECT_EQ(context->f16_kv_cache_bytes(), 2 * 8 * 2 * 64 * 2);
+}
+
+// On a GPU, flash attention reads packed Q4_1 blocks (ggml converts them to
+// F16 itself unless a kernel for the pair is compiled in) and emulated rows
+// cast to F16; both match the codec reference within F16 attention's error
+// (measured about 2e-3) while the cache regrows around stored rows. Head 64:
+// ggml-cuda has no flash-attention kernels for head 32.
+TEST(GgmlEngineGpuTest, OffGraphQ4_1StorageMatchesTheCodecReference) {
+  const GgmlEngineOptions gpu{.device = GgmlDevice::Gpu};
+  for (const auto impl : {kv::KVQuantImpl::Auto, kv::KVQuantImpl::Emulated}) {
+    for (const ScalarType kv_dtype : {ScalarType::Float, ScalarType::Half}) {
+      for (const char* kind : {kv::kind::kSingle, kv::kind::kBatchedCell}) {
+        SCOPED_TRACE(
+            std::to_string(static_cast<int>(impl)) + ", " +
+            std::to_string(static_cast<int>(kv_dtype)) + ", " + kind);
+        EXPECT_LT(q4_1_cache_error(gpu, kv_dtype, impl, kind, 64), 5e-3f);
+      }
+    }
+  }
 }
 
 // Attention shapes the lowering refuses fail to load with its error, rather
@@ -4381,11 +5983,10 @@ TEST(GgmlEngineGpuTest, RefusedAttentionShapesFailToLoad) {
   }
 }
 
-// ggml-cuda's flash attention takes one mask plane: the caches of an attention
-// with a per-head mask, which ggml runs on the CPU, keep F32, while a mask
-// shared by the heads leaves them F16.
-TEST(GgmlEngineGpuTest, KvCachesOfPerHeadMaskedAttentionKeepF32) {
+// CUDA and HIP flash attention support both shared and per-head masks.
+TEST(GgmlEngineGpuTest, KvCachesOfMaskedAttentionAreF16) {
   for (const int64_t mask_heads : {1, 2}) {
+    SCOPED_TRACE(mask_heads);
     auto host =
         GgmlEngineHost::create(GgmlEngineOptions{.device = GgmlDevice::Gpu});
     auto context = make_context(
@@ -4393,9 +5994,7 @@ TEST(GgmlEngineGpuTest, KvCachesOfPerHeadMaskedAttentionKeepF32) {
         make_cache_attention_program(
             false, {1, 2, 1, 64}, {1, 2, 8, 64}, {1, mask_heads, 1, 8}));
     run_with_zero_inputs(*context);
-    EXPECT_EQ(
-        context->f16_kv_cache_bytes(),
-        mask_heads == 1 ? 2 * 8 * 2 * 64 * 2 : 0);
+    EXPECT_EQ(context->f16_kv_cache_bytes(), 2 * 8 * 2 * 64 * 2);
   }
 }
 #endif

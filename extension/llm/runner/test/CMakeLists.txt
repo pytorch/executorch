@@ -35,21 +35,33 @@ if(APPLE)
   list(APPEND _test_srcs lsan_stub.cpp)
 endif()
 
-set(_metadata_pte_files
-    "${CMAKE_CURRENT_BINARY_DIR}/ModelMetadata_full.pte"
-    "${CMAKE_CURRENT_BINARY_DIR}/ModelMetadata_last.pte"
-    "${CMAKE_CURRENT_BINARY_DIR}/ModelMetadata_selected.pte"
-    "${CMAKE_CURRENT_BINARY_DIR}/ModelMetadata_invalid_context.pte"
-    "${CMAKE_CURRENT_BINARY_DIR}/ModelMetadata_invalid_prefill.pte"
-    "${CMAKE_CURRENT_BINARY_DIR}/ModelMetadata_invalid_vocab.pte"
-    "${CMAKE_CURRENT_BINARY_DIR}/ModelMetadata_missing.pte"
-    "${CMAKE_CURRENT_BINARY_DIR}/ModelMetadata_geometry_wrong_type.pte"
-    "${CMAKE_CURRENT_BINARY_DIR}/ModelMetadata_geometry_mismatched.pte"
-    "${CMAKE_CURRENT_BINARY_DIR}/ModelMetadata_geometry_invalid_heads.pte"
-    "${CMAKE_CURRENT_BINARY_DIR}/ModelMetadata_geometry_invalid_dims.pte"
-    "${CMAKE_CURRENT_BINARY_DIR}/ModelMetadata_geometry_invalid_windows.pte"
-    "${CMAKE_CURRENT_BINARY_DIR}/ModelMetadata_geometry_empty.pte"
+# Each fixture's path reaches the test as ET_MODEL_METADATA_<NAME>_PATH.
+set(_metadata_fixtures
+    full
+    last
+    selected
+    invalid_context
+    invalid_prefill
+    invalid_vocab
+    missing
+    geometry_wrong_type
+    geometry_mismatched
+    geometry_invalid_heads
+    geometry_invalid_dims
+    geometry_invalid_windows
+    geometry_empty
+    offgraph_kv_formats
+    offgraph_kv_formats_empty
+    offgraph_kv_formats_unknown
 )
+set(_metadata_pte_files)
+set(_metadata_environment)
+foreach(_fixture ${_metadata_fixtures})
+  set(_pte "${CMAKE_CURRENT_BINARY_DIR}/ModelMetadata_${_fixture}.pte")
+  string(TOUPPER ${_fixture} _name)
+  list(APPEND _metadata_pte_files ${_pte})
+  list(APPEND _metadata_environment "ET_MODEL_METADATA_${_name}_PATH=${_pte}")
+endforeach()
 add_custom_command(
   OUTPUT ${_metadata_pte_files}
   # Run against the installed executorch (which stages exir/_serialize/*.fbs at
@@ -71,12 +83,7 @@ et_cxx_test(
   test_runner SOURCES ${_test_srcs} EXTRA_LIBS executorch extension_llm_runner
 )
 add_dependencies(test_runner generated_model_metadata_test_files)
-set_property(
-  TEST test_runner
-  PROPERTY
-    ENVIRONMENT
-    "ET_MODEL_METADATA_FULL_PATH=${CMAKE_CURRENT_BINARY_DIR}/ModelMetadata_full.pte;ET_MODEL_METADATA_LAST_PATH=${CMAKE_CURRENT_BINARY_DIR}/ModelMetadata_last.pte;ET_MODEL_METADATA_SELECTED_PATH=${CMAKE_CURRENT_BINARY_DIR}/ModelMetadata_selected.pte;ET_MODEL_METADATA_INVALID_CONTEXT_PATH=${CMAKE_CURRENT_BINARY_DIR}/ModelMetadata_invalid_context.pte;ET_MODEL_METADATA_INVALID_PREFILL_PATH=${CMAKE_CURRENT_BINARY_DIR}/ModelMetadata_invalid_prefill.pte;ET_MODEL_METADATA_INVALID_VOCAB_PATH=${CMAKE_CURRENT_BINARY_DIR}/ModelMetadata_invalid_vocab.pte;ET_MODEL_METADATA_MISSING_PATH=${CMAKE_CURRENT_BINARY_DIR}/ModelMetadata_missing.pte;ET_MODEL_METADATA_GEOMETRY_WRONG_TYPE_PATH=${CMAKE_CURRENT_BINARY_DIR}/ModelMetadata_geometry_wrong_type.pte;ET_MODEL_METADATA_GEOMETRY_MISMATCHED_PATH=${CMAKE_CURRENT_BINARY_DIR}/ModelMetadata_geometry_mismatched.pte;ET_MODEL_METADATA_GEOMETRY_INVALID_HEADS_PATH=${CMAKE_CURRENT_BINARY_DIR}/ModelMetadata_geometry_invalid_heads.pte;ET_MODEL_METADATA_GEOMETRY_INVALID_DIMS_PATH=${CMAKE_CURRENT_BINARY_DIR}/ModelMetadata_geometry_invalid_dims.pte;ET_MODEL_METADATA_GEOMETRY_INVALID_WINDOWS_PATH=${CMAKE_CURRENT_BINARY_DIR}/ModelMetadata_geometry_invalid_windows.pte;ET_MODEL_METADATA_GEOMETRY_EMPTY_PATH=${CMAKE_CURRENT_BINARY_DIR}/ModelMetadata_geometry_empty.pte"
-)
+set_property(TEST test_runner PROPERTY ENVIRONMENT ${_metadata_environment})
 
 # Override sanitizer to this issue:
 # https://github.com/abseil/abseil-cpp/issues/841 Root issue:

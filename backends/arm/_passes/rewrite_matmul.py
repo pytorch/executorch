@@ -17,6 +17,7 @@ from executorch.backends.arm._passes.fold_qdq_with_annotated_qparams_pass import
 )
 from executorch.backends.arm._passes.tosa_lowering_utils import (
     create_rescale_node,
+    get_zero_points,
     set_rescale_args,
 )
 from executorch.backends.arm.tosa.mapping import TosaSpecialDtype
@@ -78,10 +79,11 @@ class RewriteMatmulPass(ArmPass):
             x1, x2 = node.args
             tosa_matmul_target = exir_ops.backend.tosa.MATMUL.default
             with graph_module.graph.inserting_before(node):
+                input1_zp, input2_zp = get_zero_points(node, (x1, x2))
                 tosa_matmul_node = create_node(
                     graph_module.graph,
                     op_target=tosa_matmul_target,
-                    args=(x1, x2),
+                    args=(x1, x2, input1_zp, input2_zp),
                     kwargs={},
                     from_node=node,
                     inherit_qparams=True,
@@ -94,6 +96,8 @@ class RewriteMatmulPass(ArmPass):
             output_fake_tensor = tosa_matmul_target(
                 x1_fake_tensor,
                 x2_fake_tensor,
+                input1_zp,
+                input2_zp,
             )
             node_output_fake_tensor = get_first_fake_tensor(node)
             tosa_matmul_node.meta["val"] = output_fake_tensor
