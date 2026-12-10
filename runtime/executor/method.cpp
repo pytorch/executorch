@@ -1732,6 +1732,8 @@ Error Method::execute_instruction() {
         // checked at init time.
         auto op_index = instruction->instr_args_as_KernelCall()->op_index();
         ET_UNUSED auto op = serialization_plan_->operators()->Get(op_index);
+        ET_UNUSED const bool has_overload =
+            op->overload() != nullptr && op->overload()->size() > 0;
         ET_LOG(
             Error,
             "KernelCall failed at instruction %" ET_PRIsize_t ":%" ET_PRIsize_t
@@ -1739,11 +1741,8 @@ Error Method::execute_instruction() {
             step_state_.chain_idx,
             step_state_.instr_idx,
             op->name()->c_str(),
-            (op->overload() != nullptr && op->overload()->size() > 0) ? "."
-                                                                      : "",
-            (op->overload() != nullptr && op->overload()->size() > 0)
-                ? op->overload()->c_str()
-                : "",
+            has_overload ? "." : "",
+            has_overload ? op->overload()->c_str() : "",
             (unsigned int)err);
         for (size_t i = 0; i < args.size(); ++i) {
           ET_LOG(

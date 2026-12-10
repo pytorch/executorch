@@ -64,12 +64,6 @@ Result<const flat_tensor_flatbuffer::NamedData*> get_named_data(
   }
   for (flatbuffers::uoffset_t i = 0; i < named_data->size(); ++i) {
     const auto* entry = named_data->Get(i);
-    ET_CHECK_OR_RETURN_ERROR(
-        entry != nullptr && entry->key() != nullptr,
-        InvalidExternalData,
-        "Named data entry or key at index %" PRIu32
-        " is null. Malformed PTD file.",
-        i);
     if (key.size() == entry->key()->size() &&
         std::strncmp(entry->key()->c_str(), key.data(), entry->key()->size()) ==
             0) {
@@ -265,14 +259,7 @@ ET_NODISCARD Result<const char*> FlatTensorDataMap::get_key(
       "Index %" PRIu32 " out of range of size %" PRIu32,
       index,
       named_data->size());
-  const auto* entry = named_data->Get(index);
-  ET_CHECK_OR_RETURN_ERROR(
-      entry != nullptr && entry->key() != nullptr,
-      InvalidExternalData,
-      "Named data entry or key at index %" PRIu32
-      " is null. Malformed PTD file.",
-      index);
-  return entry->key()->c_str();
+  return named_data->Get(index)->key()->c_str();
 }
 
 /* static */ Result<FlatTensorDataMap> FlatTensorDataMap::load(
@@ -403,10 +390,18 @@ ET_NODISCARD Result<const char*> FlatTensorDataMap::get_key(
       kMaxSupportedSchemaVersion);
 
   // Validate flat_tensor.
+  const auto* named_data = flat_tensor->named_data();
   ET_CHECK_OR_RETURN_ERROR(
-      flat_tensor->named_data() != nullptr,
+      named_data != nullptr,
       InvalidExternalData,
       "FlatTensor named_data is nullptr, malformed PTD file.");
+  for (flatbuffers::uoffset_t i = 0; i < named_data->size(); ++i) {
+    ET_CHECK_OR_RETURN_ERROR(
+        named_data->Get(i)->key() != nullptr,
+        InvalidExternalData,
+        "Named data key at index %" PRIu32 " is null. Malformed PTD file.",
+        i);
+  }
 
   ET_CHECK_OR_RETURN_ERROR(
       flat_tensor->segments() != nullptr,
