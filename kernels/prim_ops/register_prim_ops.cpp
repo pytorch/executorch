@@ -140,36 +140,22 @@ void python_mod(
 
 #if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
     defined(INCLUDE_EXECUTORCH_PRIM_POW_SCALAR)
-bool mul_overflows_i64(int64_t x, int64_t y, int64_t* out) {
-  if (x == 0 || y == 0) {
-    *out = 0;
-    return false;
-  }
-  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
-  constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
-  if (x > 0) {
-    if (y > 0) {
-      if (x > kMax / y) {
-        return true;
-      }
-    } else {
-      if (y < kMin / x) {
-        return true;
-      }
+bool checked_mul_int64(int64_t a, int64_t b, int64_t* out) {
+  constexpr auto min = std::numeric_limits<int64_t>::min();
+  constexpr auto max = std::numeric_limits<int64_t>::max();
+  // Check before multiplying: some embedded toolchains lower checked
+  // multiplication to a compiler runtime helper that is not available.
+  if (b > 0) {
+    if (a > max / b || a < min / b) {
+      return false;
     }
-  } else {
-    if (y > 0) {
-      if (x < kMin / y) {
-        return true;
-      }
-    } else {
-      if (x < kMax / y) {
-        return true;
-      }
+  } else if (b < 0) {
+    if ((a > 0 && b < min / a) || (a < 0 && a < max / b)) {
+      return false;
     }
   }
-  *out = x * y;
-  return false;
+  *out = a * b;
+  return true;
 }
 
 bool pow_int64(int64_t base, int64_t exp, int64_t* out) {
@@ -177,16 +163,12 @@ bool pow_int64(int64_t base, int64_t exp, int64_t* out) {
   int64_t cur = base;
   uint64_t e = static_cast<uint64_t>(exp);
   while (e > 0) {
-    if (e & 1) {
-      if (mul_overflows_i64(result, cur, &result)) {
-        return false;
-      }
+    if ((e & 1) && !checked_mul_int64(result, cur, &result)) {
+      return false;
     }
     e >>= 1;
-    if (e > 0) {
-      if (mul_overflows_i64(cur, cur, &cur)) {
-        return false;
-      }
+    if (e > 0 && !checked_mul_int64(cur, cur, &cur)) {
+      return false;
     }
   }
   *out = result;
@@ -380,16 +362,9 @@ static Kernel prim_ops[] = {
           EValue& b = *stack[1];
           EValue& out = *stack[2];
 
-          auto is_int_or_bool = [](const EValue& v) {
-            return v.isInt() || v.isBool();
-          };
-          auto to_int64 = [](const EValue& v) -> int64_t {
-            return v.isBool() ? static_cast<int64_t>(v.toBool()) : v.toInt();
-          };
-
-          if (is_int_or_bool(a) && is_int_or_bool(b)) {
-            int64_t base = to_int64(a);
-            int64_t exp = to_int64(b);
+          if (a.isInt() && b.isInt()) {
+            int64_t base = a.toInt();
+            int64_t exp = b.toInt();
             if (exp >= 0) {
               int64_t result = 0;
               ET_KERNEL_CHECK_MSG(
@@ -406,35 +381,31 @@ static Kernel prim_ops[] = {
                   InvalidArgument,
                   /* void */,
                   "Zero cannot be raised to a negative power");
-              out = EValue(
-                  std::pow(static_cast<double>(base), static_cast<double>(exp)));
+              out = EValue(std::pow(
+                  static_cast<double>(base), static_cast<double>(exp)));
             }
           } else if (
-              (is_int_or_bool(a) || a.isDouble()) &&
-              (is_int_or_bool(b) || b.isDouble())) {
-            double base = is_int_or_bool(a)
-                ? static_cast<double>(to_int64(a))
-                : a.toDouble();
-            double exp = is_int_or_bool(b)
-                ? static_cast<double>(to_int64(b))
-                : b.toDouble();
+              (a.isInt() || a.isDouble()) && (b.isInt() || b.isDouble())) {
+            double base =
+                a.isInt() ? static_cast<double>(a.toInt()) : a.toDouble();
+            double exp =
+                b.isInt() ? static_cast<double>(b.toInt()) : b.toDouble();
             ET_KERNEL_CHECK_MSG(
                 context,
                 !(base == 0.0 && exp < 0.0),
                 InvalidArgument,
                 /* void */,
                 "Zero cannot be raised to a negative power");
-            out = EValue(std::pow(base, exp));
-          } else {
+            double result = std::pow(base, exp);
             ET_KERNEL_CHECK_MSG(
                 context,
-                false,
-                InvalidType,
+                std::isfinite(result),
+                InvalidArgument,
                 /* void */,
-                "%zu, %zu",
-                (size_t)a.tag,
-                (size_t)b.tag);
+                "pow.Scalar result is not finite");
+            out = EValue(result);
           }
+          __ET_PRIM_OP_ERROR_IMPL(a, b, context)
         }),
 #endif
 

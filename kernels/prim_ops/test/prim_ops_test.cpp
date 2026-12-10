@@ -925,7 +925,9 @@ TEST_F(RegisterPrimOpsTest, TestPow) {
       {-2, 63, std::numeric_limits<int64_t>::min()},
       {3, 34, int64_t(16677181699666569LL)},
       {std::numeric_limits<int64_t>::min(), 0, 1},
-      {std::numeric_limits<int64_t>::min(), 1, std::numeric_limits<int64_t>::min()},
+      {std::numeric_limits<int64_t>::min(),
+       1,
+       std::numeric_limits<int64_t>::min()},
   };
   for (const auto& c : int_cases) {
     EValue values[3] = {EValue(c.base), EValue(c.exp), EValue(int64_t(-999))};
@@ -936,32 +938,6 @@ TEST_F(RegisterPrimOpsTest, TestPow) {
     EXPECT_TRUE(stack[2]->isInt()) << "base=" << c.base << " exp=" << c.exp;
     EXPECT_EQ(stack[2]->toInt(), c.expected)
         << "base=" << c.base << " exp=" << c.exp;
-  }
-
-  // Bool on either side of integer pow.
-  {
-    EValue values[3] = {EValue(int64_t(5)), EValue(true), EValue()};
-    EValue* stack[3] = {&values[0], &values[1], &values[2]};
-    getOpsFn("executorch_prim::pow.Scalar")(context_, Span<EValue*>(stack));
-    EXPECT_EQ(context_.failure_state(), Error::Ok);
-    EXPECT_TRUE(stack[2]->isInt());
-    EXPECT_EQ(stack[2]->toInt(), 5);
-  }
-  {
-    EValue values[3] = {EValue(true), EValue(int64_t(4)), EValue()};
-    EValue* stack[3] = {&values[0], &values[1], &values[2]};
-    getOpsFn("executorch_prim::pow.Scalar")(context_, Span<EValue*>(stack));
-    EXPECT_EQ(context_.failure_state(), Error::Ok);
-    EXPECT_TRUE(stack[2]->isInt());
-    EXPECT_EQ(stack[2]->toInt(), 1);
-  }
-  {
-    EValue values[3] = {EValue(false), EValue(false), EValue()};
-    EValue* stack[3] = {&values[0], &values[1], &values[2]};
-    getOpsFn("executorch_prim::pow.Scalar")(context_, Span<EValue*>(stack));
-    EXPECT_EQ(context_.failure_state(), Error::Ok);
-    EXPECT_TRUE(stack[2]->isInt());
-    EXPECT_EQ(stack[2]->toInt(), 1);
   }
 
   // Negative integer exponent and double operands return Double.
@@ -997,14 +973,6 @@ TEST_F(RegisterPrimOpsTest, TestPow) {
     EXPECT_TRUE(stack[2]->isDouble());
     EXPECT_DOUBLE_EQ(stack[2]->toDouble(), 6.25);
   }
-  {
-    EValue values[3] = {EValue(2.5), EValue(true), EValue()};
-    EValue* stack[3] = {&values[0], &values[1], &values[2]};
-    getOpsFn("executorch_prim::pow.Scalar")(context_, Span<EValue*>(stack));
-    EXPECT_EQ(context_.failure_state(), Error::Ok);
-    EXPECT_TRUE(stack[2]->isDouble());
-    EXPECT_DOUBLE_EQ(stack[2]->toDouble(), 2.5);
-  }
 }
 
 TEST_F(RegisterPrimOpsTest, TestPowInvalidInputs) {
@@ -1032,12 +1000,10 @@ TEST_F(RegisterPrimOpsTest, TestPowInvalidInputs) {
   // Zero raised to negative power in both int and float paths.
   const std::pair<EValue, EValue> zero_neg_cases[] = {
       {EValue(int64_t(0)), EValue(int64_t(-1))},
-      {EValue(false), EValue(int64_t(-2))},
       {EValue(0.0), EValue(-1.0)},
       {EValue(-0.0), EValue(-0.5)},
       {EValue(0.0), EValue(int64_t(-1))},
       {EValue(int64_t(0)), EValue(-1.0)},
-      {EValue(false), EValue(-1.0)},
   };
   for (const auto& [base_val, exp_val] : zero_neg_cases) {
     context_ = KernelRuntimeContext();
@@ -1050,12 +1016,33 @@ TEST_F(RegisterPrimOpsTest, TestPowInvalidInputs) {
     EXPECT_EQ(context_.failure_state(), Error::InvalidArgument);
   }
 
-  // Unsupported operand tags return InvalidType without aborting.
+  // Non-finite double results return InvalidArgument.
+  const std::pair<EValue, EValue> non_finite_cases[] = {
+      {EValue(1e200), EValue(2.0)},
+      {EValue(-1.0), EValue(0.5)},
+  };
+  for (const auto& [base_val, exp_val] : non_finite_cases) {
+    context_ = KernelRuntimeContext();
+    EValue values[3] = {base_val, exp_val, EValue()};
+    EValue* stack[3] = {&values[0], &values[1], &values[2]};
+    ET_EXPECT_KERNEL_FAILURE(
+        context_,
+        getOpsFn("executorch_prim::pow.Scalar")(
+            context_, Span<EValue*>(stack)));
+    EXPECT_EQ(context_.failure_state(), Error::InvalidArgument);
+  }
+
+  // Unsupported operand tags (including bool) return InvalidType without
+  // aborting.
   const std::pair<EValue, EValue> bad_type_cases[] = {
       {EValue(), EValue(int64_t(2))},
       {EValue(int64_t(2)), EValue()},
       {EValue(), EValue(2.0)},
       {EValue(2.0), EValue()},
+      {EValue(true), EValue(int64_t(2))},
+      {EValue(int64_t(2)), EValue(false)},
+      {EValue(true), EValue(2.0)},
+      {EValue(2.0), EValue(false)},
   };
   for (const auto& [base_val, exp_val] : bad_type_cases) {
     context_ = KernelRuntimeContext();

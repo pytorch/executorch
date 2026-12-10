@@ -3085,13 +3085,18 @@ class TestEmit(unittest.TestCase):
 
     def test_emit_sym_pow(self) -> None:
         """Verify symbolic pow emission and dynamic runtime execution."""
+
         class SymPowModel(nn.Module):
+            def forward(self, x):
+                return x + (x.shape[0] ** 2)
+
+        class SymPowShapeModel(nn.Module):
             def forward(self, x):
                 return x.new_zeros(x.shape[0] ** 2)
 
         class SymPowVariableExpModel(nn.Module):
             def forward(self, x):
-                return x.new_zeros(2 ** x.shape[0])
+                return x + (2 ** x.shape[0])
 
         class SymPowNegExpModel(nn.Module):
             def forward(self, x):
@@ -3101,6 +3106,7 @@ class TestEmit(unittest.TestCase):
         test_inputs = [torch.randn(n, 4) for n in (4, 3, 1, 5)]
         for label, model in [
             ("const_exp", SymPowModel()),
+            ("shape_exp", SymPowShapeModel()),
             ("sym_exp", SymPowVariableExpModel()),
             ("neg_exp", SymPowNegExpModel()),
         ]:
@@ -3140,12 +3146,16 @@ class TestEmit(unittest.TestCase):
             dynamic_shapes={"x": {0: zero_neg_dim}},
         )
         et_zero_neg = to_edge(exported_zero_neg).to_executorch()
+        zero_neg_ops = [
+            op.name for op in et_zero_neg.executorch_program.execution_plan[0].operators
+        ]
+        self.assertIn("executorch_prim::pow", zero_neg_ops)
         et_zero_neg_module = _load_for_executorch_from_buffer(et_zero_neg.buffer)
         ok_inp = torch.randn(5, 4)
         self.assertTrue(
             torch.allclose(neg_model(ok_inp), et_zero_neg_module.forward([ok_inp])[0])
         )
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "Failed to execute"):
             et_zero_neg_module.forward([torch.randn(3, 4)])
 
     def test_emit_channels_last_constant(self) -> None:

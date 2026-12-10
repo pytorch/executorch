@@ -705,8 +705,8 @@ jobs:
         output=$(ls -la cmake-out/test/size_test)
         arr=($output)
         size=${arr[4]}
-        # Current CI size: 52200 (gcc9-nopytorch, 2026-12-02)
-        threshold="52200"
+        # Current CI size: 52232 (gcc9-nopytorch, 2026-12-08, +pow.Scalar)
+        threshold="52500"
         if [[ "$size" -le "$threshold" ]]; then
           echo "Success $size <= $threshold"
         else
@@ -750,8 +750,8 @@ jobs:
         output=$(ls -la cmake-out/test/size_test)
         arr=($output)
         size=${arr[4]}
-        # Current CI size: 44160 (clang12, 2026-03-06)
-        threshold="45000"
+        # Current CI size: 48392 (clang12, 2026-12-08, +pow.Scalar)
+        threshold="49000"
         if [[ "$size" -le "$threshold" ]]; then
           echo "Success $size <= $threshold"
         else
@@ -787,12 +787,12 @@ jobs:
         if [[ ${{ matrix.os}} == "bare_metal" ]]; then
           setup_script_args="--fvp corstone300"
           toolchain_prefix=arm-none-eabi-
-          threshold="35000" # GCC 15.2, minimal PAL + nano baseline: 32180 bytes, 2026-10-28
+          threshold="42500" # GCC 15.2, minimal PAL + nano baseline: 41796 bytes, 2026-12-08 (+pow.Scalar)
           toolchain_cmake=examples/arm/ethos-u-setup/arm-none-eabi-gcc.cmake
         elif [[ ${{ matrix.os}} == "zephyr-preset" ]]; then
           setup_script_args="--target-toolchain zephyr --disable-fvps"
           toolchain_prefix=arm-zephyr-eabi-
-          threshold="50000" # Zephyr SDK 1.0.1, minimal PAL baseline: 46112 bytes, 2026-10-28
+          threshold="51500" # Zephyr SDK 1.0.1, minimal PAL baseline: 50552 bytes, 2026-12-08 (+pow.Scalar)
           toolchain_cmake=examples/zephyr/x86_64-linux-arm-zephyr-eabi-gcc.cmake
         else
           echo "Unsupported OS selection: ${{ matrix.os }}"
