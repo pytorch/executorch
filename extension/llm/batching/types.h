@@ -154,6 +154,8 @@ class ET_EXPERIMENTAL PreparedInput {
  public:
   // The last owner may release on any thread, after the executor is gone.
   // Destruction must be thread-safe and independent of the executor's lifetime.
+  // A Runner may release it on its engine thread before its generation
+  // publishes the outcome, so destruction must not wait for Runner work.
   virtual ~PreparedInput() = default;
   // Stable, process-local identity for the concrete backing type. Use the
   // address of one canonical non-const object with static storage per type
