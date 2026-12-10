@@ -270,6 +270,41 @@ For MLX, off-graph exports use the checkpoint's native context limit rather than
 `--max-seq-len`, and KV storage grows as needed instead of allocating the full
 context up front.
 
+### Helion attention kernels on Apple M5 Max
+
+`helion_kernels/m5_max_offgraph_bf16.py` pins Helion kernels for the off-graph
+cache's attention on an Apple M5 Max, over the BF16 Q/K/V of exports whose
+activations are BF16 such as the TorchAO 8da4w checkpoint's, and
+`helion_kernels/m5_max_offgraph_bf16_kernels.cpp` is the source generated from
+it. Each of its chains serves a range of row counts at starts in a band, over
+any buffer size of a full-attention layer (up to MLX's 32-bit limit) or the
+sliding window's ring, where it measured faster than MLX's attention (a full
+layer's starts end near 185K, past the sweep's 128K); the module's docstring
+says how they were chosen. Building the source into the MLX runtime runs those
+kernels in place of the cache's own attention for those calls, on that chip
+and dtype only; exports are unchanged:
+
+```bash
+cmake --preset mlx-release \
+  -DET_MLX_CACHE_KERNEL_SOURCES=examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_bf16_kernels.cpp
+cmake --build --preset mlx-release-install
+```
+
+The runtime runs the chains only when `ET_MLX_ENABLE_HELION_CACHE_KERNELS=1` is
+set as it loads the program; without it, every call attends with the cache's own
+attention, from the same `.pte`:
+
+```bash
+ET_MLX_ENABLE_HELION_CACHE_KERNELS=1 <runner, worker or serve_batching command>
+```
+
+The source records the Helion commit and torch version it was generated with
+(Helion `b36ebfa3d`, on main) and a digest of each input. After editing the
+target or a kernel it launches, `tests/test_helion_kernels.py` fails until the
+source is generated again with `backends/mlx/helion/tools/generate_cache_kernels.py`
+(see its docstring); a Helion update for other kernels leaves the source as
+it is.
+
 ### Set up the batching runtime
 
 After the general [environment setup](#supported-backends), use the Make target
@@ -335,8 +370,8 @@ For a vision-enabled export, add
 `--pos-embed-path /path/to/exports/mg-offgraph/pos_embed.bin` to the server command,
 using the matching export directory. Send images as OpenAI `image_url` content
 parts containing inline base64 JPEG or PNG data URLs. The batching server accepts
-one image across each submitted conversation; remote image URLs and local image
-paths are not supported.
+up to eight ordered images across each submitted conversation; use the complete
+history on follow-up turns. Remote image URLs and local image paths are not supported.
 
 The endpoint is `http://127.0.0.1:8000/v1/chat/completions`; the smoke request in
 [Serve](#serve) and the [Pi configuration](#use-from-pi) below work with this
