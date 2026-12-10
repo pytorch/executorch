@@ -4,7 +4,10 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import hashlib
+import math
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -35,6 +38,9 @@ from executorch.backends.native.examples.hf_llm.export_dflash import (
     TARGET_TAPS_KEY,
 )
 from executorch.backends.native.examples.hf_llm.export_hf_llm import OffGraphLastTokenLM
+from executorch.examples.models.muse_glimmer.tests.generate_dflash_gguf_fixture import (
+    write_dflash_gguf,
+)
 from executorch.exir.native import to_native, write_samples
 from executorch.extension.llm.cache.hf_attention import register_offgraph_attention
 from executorch.extension.llm.cache.update_and_attend import update_and_attend
@@ -61,6 +67,10 @@ _MAX_TOKENS = 31
 # may part from the target alone only at a step whose top two logits are this
 # close.
 _NEAR_TIE = 0.5
+
+# On a GPU, the most the DFlash2 golden samples' scores may leave their
+# tolerance by: above the 0.23 measured.
+_GPU_SCORE_EXCESS = 0.5
 
 
 def _on_gpu() -> bool:
@@ -435,8 +445,8 @@ class _ShortScoresDraft(DFlashDraftMethod):
 
 
 class DFlashRunnerTest(unittest.TestCase):
-    """Runs DFlash draft packages, exported from a synthetic DFlash GGUF or a
-    counting toy, through the C++ runner on the ggml engine of the test
+    """Runs DFlash and DFlash2 draft packages, exported from synthetic GGUFs,
+    and a counting toy, through the C++ runner on the ggml engine of the test
     target: the CPU, or a GPU where DFLASH_DEVICE says so."""
 
     @classmethod
@@ -485,6 +495,21 @@ class DFlashRunnerTest(unittest.TestCase):
             cls.short_scores,
         )
         write_samples(cls.short_scores, "golden", golden_samples(short, [[(0, 4)]]))
+        # A DFlash2 draft for the same target, with its candidate selector.
+        write_dflash_gguf(root / "draft2.gguf")
+        method, _ = load_draft_method(str(root / "draft2.gguf"), cls.target)
+        cls.draft2 = str(root / "draft2.ptn")
+        save_draft(
+            method,
+            export_draft(method, max_context=32, max_owners=4),
+            draft_metadata(method.draft.config, 32),
+            cls.draft2,
+        )
+        write_samples(
+            cls.draft2,
+            "golden",
+            golden_samples(method, [[(0, 24)], [(0, 3), (0, 21)], [(0, 1)]]),
+        )
         export_counting_drafts(root)
         cls.counting_target = str(root / "counting_target.ptn")
         cls.counting_draft = str(root / "counting_draft.ptn")
@@ -493,9 +518,11 @@ class DFlashRunnerTest(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls._dir.cleanup()
 
-    def _run(self, *flags: str) -> subprocess.CompletedProcess:
+    def _run(
+        self, *flags: str, draft: str | None = None
+    ) -> subprocess.CompletedProcess:
         return subprocess.run(
-            _runner(f"--draft={self.draft}", f"--target={self.base}", *flags),
+            _runner(f"--draft={draft or self.draft}", f"--target={self.base}", *flags),
             capture_output=True,
             text=True,
             timeout=600,
@@ -554,21 +581,49 @@ class DFlashRunnerTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("15 candidates and 1 scores for 1 owners' 15 rows", result.stderr)
 
-    def _assert_golden(self, result: subprocess.CompletedProcess) -> None:
-        # Exact on the CPU and on GPUs alike.
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(result.stdout.count(": ok"), 3, result.stdout)
+    def _assert_golden(
+        self, result: subprocess.CompletedProcess, exact: bool = True
+    ) -> None:
+        if exact or not _on_gpu():
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(result.stdout.count(": ok"), 3, result.stdout)
+            return
+        # The DFlash2 draft is not exact on a GPU even so (CUDA multiplies F32
+        # matrices in TF32; the ROCm cause is not yet known): report how far
+        # the candidates agree, failing below a loose floor or on a score that
+        # is not finite.
+        self.assertIn(result.returncode, (0, 1), result.stderr)
+        samples = re.findall(
+            r"draft sample \d+: .*?\(([\d.]+)% of eager candidates kept.*?"
+            r"over tolerance (\S+) of scores up to (\S+):",
+            result.stdout,
+        )
+        self.assertEqual(len(samples), 3, result.stdout)
+        for kept, excess, scale in samples:
+            self.assertGreaterEqual(float(kept), 95.0, result.stdout)
+            self.assertTrue(math.isfinite(float(scale)), result.stdout)
+            self.assertLessEqual(float(excess), _GPU_SCORE_EXCESS, result.stdout)
+        print(
+            "DFlash2 golden samples on a GPU: "
+            + ", ".join(
+                f"{kept}% of eager candidates kept, scores {excess} over tolerance"
+                for kept, excess, _ in samples
+            )
+        )
 
     def test_draft_matches_eager_at_eager_level_numerics(self) -> None:
         # With weights dequantized to F32 and attention over F32 keys and
         # values, the engine ranks every candidate as eager does, for one
-        # owner, two owners and a single context row.
-        result = self._run(
-            "--verify_draft_samples=golden",
-            "--dequantize_weight_only_for_testing",
-            "--f32_attention_kv_for_testing",
-        )
-        self._assert_golden(result)
+        # owner, two owners and a single context row, for either draft: the
+        # DFlash draft exactly on GPUs too.
+        for draft in (self.draft, self.draft2):
+            result = self._run(
+                "--verify_draft_samples=golden",
+                "--dequantize_weight_only_for_testing",
+                "--f32_attention_kv_for_testing",
+                draft=draft,
+            )
+            self._assert_golden(result, exact=draft == self.draft)
 
     def _decode(self, *flags: str, draft: str | None = None) -> list[str]:
         result = subprocess.run(
@@ -585,12 +640,15 @@ class DFlashRunnerTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout.splitlines()
 
-    def _tokens(self, *flags: str) -> tuple[list[int], list[str]]:
+    def _tokens(
+        self, *flags: str, dflash2: bool = False
+    ) -> tuple[list[int], list[str]]:
         lines = self._decode(
             f"--target={self.target}",
             "--require_shared_constants",
             "--print_margins",
             *flags,
+            draft=self.draft2 if dflash2 else self.draft,
         )
         return [int(t) for t in _row(lines, "tokens:")], lines
 
@@ -638,6 +696,30 @@ class DFlashRunnerTest(unittest.TestCase):
                     "shared:    2 of 2 candidate draft constants use the target's",
                     lines,
                 )
+
+    def test_drafts_swap_over_one_unchanged_target(self) -> None:
+        # The same target package, untouched, decodes as it does alone with
+        # the DFlash draft and then the DFlash2 draft, each sharing the
+        # target's embeddings and tied head.
+        with open(self.target, "rb") as file:
+            before = hashlib.sha256(file.read()).hexdigest()
+        prompt = "--prompt_tokens=" + ",".join(str(7 * i + 3) for i in range(40))
+        _, target_lines = self._tokens(prompt, "--target_only")
+        for dflash2, top_k in ((False, 1), (True, 16)):
+            for proposals in ("15", "3"):
+                _, lines = self._tokens(
+                    prompt, f"--draft_proposals={proposals}", dflash2=dflash2
+                )
+                self._assert_target_tokens(
+                    lines, target_lines, f"dflash2={dflash2} {proposals}"
+                )
+                self.assertTrue(any(f"top-k {top_k}," in row for row in lines), lines)
+                self.assertIn(
+                    "shared:    2 of 2 candidate draft constants use the target's",
+                    lines,
+                )
+        with open(self.target, "rb") as file:
+            self.assertEqual(hashlib.sha256(file.read()).hexdigest(), before)
 
     def _count(self, draft: str, *flags: str, target: str | None = None) -> list[str]:
         return self._decode(

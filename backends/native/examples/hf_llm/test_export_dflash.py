@@ -62,6 +62,9 @@ from executorch.examples.models.muse_glimmer.loaders.dflash_loader import (
 from executorch.examples.models.muse_glimmer.model.dflash_model import (
     MuseGlimmerWithDFlash,
 )
+from executorch.examples.models.muse_glimmer.tests.generate_dflash_gguf_fixture import (
+    write_dflash_gguf,
+)
 from executorch.exir._serialize._ptn import read_imports, read_ptn, SAFETENSORS_ENTRY
 from executorch.exir.native import (
     NativeProgramManager,
@@ -145,7 +148,7 @@ class ExportDFlashTest(unittest.TestCase):
         self.cache.declare_step(seq_ids)
         with REGISTRY.active(self.key), torch.no_grad():
             ids, scores = self.method(*inputs)
-        self.assertEqual(ids.shape, (len(owners), proposals, 1))
+        self.assertEqual(ids.shape, (len(owners), proposals, self._candidates()))
         offset = 0
         for owner, (start, rows) in enumerate(owners):
             with torch.no_grad():
@@ -155,9 +158,12 @@ class ExportDFlashTest(unittest.TestCase):
                     torch.tensor([start]),
                     proposal_rows=inputs[4],
                 )
-            # The eager DFlash draft returns the whole block's logits.
-            want_ids = want[:, 1 : 1 + proposals].argmax(-1, keepdim=True)
-            want_scores = torch.zeros(want_ids.shape + (1,))
+            if self.config.selector_top_k:
+                want_ids, want_scores = want
+            else:
+                # The eager DFlash draft returns the whole block's logits.
+                want_ids = want[:, 1 : 1 + proposals].argmax(-1, keepdim=True)
+                want_scores = torch.zeros(want_ids.shape + (1,))
             torch.testing.assert_close(ids[owner : owner + 1], want_ids)
             torch.testing.assert_close(
                 scores[owner : owner + 1], want_scores, atol=1e-4, rtol=1e-4
@@ -165,9 +171,14 @@ class ExportDFlashTest(unittest.TestCase):
             self.cache.rewind(owner, start + rows)
             offset += rows
 
+    def _candidates(self) -> int:
+        return self.config.selector_top_k or 1
+
     def test_matches_the_eager_draft_across_rounds_and_owners(self) -> None:
-        # Owner 0 seeds a context, drafts again, then drafts beside a new
-        # owner 1 in one call, and both propose a single row.
+        # Owner 0 seeds a context, drafts again (past the window of 16 for a
+        # DFlash2 draft), then drafts beside a new owner 1 in one call, and
+        # both propose a single row. An eager ring takes at most a window of
+        # rows a call.
         self._round([(0, 12)], proposals=15)
         self._round([(12, 9)], proposals=7)
         self._round([(21, 2), (0, 5)], proposals=15)
@@ -244,9 +255,12 @@ class ExportDFlashTest(unittest.TestCase):
             [f"blk.{layer}.inp" for layer in self.config.target_layers],
         )
         self.assertEqual(metadata["get_windows"], self.windows)
-        self.assertNotIn(SELECTOR_TOP_K_KEY, metadata)
         self.assertEqual(
-            [tuple(c.outputs[0].shape) for c in calls], [(1, 15, 1), (2, 15, 1)]
+            SELECTOR_TOP_K_KEY in metadata, bool(self.config.selector_top_k)
+        )
+        k = self._candidates()
+        self.assertEqual(
+            [tuple(c.outputs[0].shape) for c in calls], [(1, 15, k), (2, 15, k)]
         )
 
     def test_refuses_a_base_it_cannot_pair_with(self) -> None:
@@ -511,3 +525,25 @@ class ExportDFlashTest(unittest.TestCase):
                     draft_metadata(self.config, 8) | want,
                 )
                 self.assertIn("llm", read_annotations(path))
+
+
+class ExportDFlash2Test(ExportDFlashTest):
+    """A DFlash2 draft, with its candidate selector, convolutions and sliding
+    windows."""
+
+    write_gguf = staticmethod(write_dflash_gguf)
+    windows = [16, 16]
+
+    def test_refuses_a_base_of_another_vocabulary(self) -> None:
+        # The candidate selector proposes from the vocabulary it was trained
+        # on, which the base must share.
+        with tempfile.TemporaryDirectory() as root:
+            base = str(Path(root) / "base.ptn")
+            package, names = export_head_base(
+                base, Path(root) / "head.gguf", vocab=1024
+            )
+            annotate_head_base(package, base, names)
+            with self.assertRaisesRegex(
+                ValueError, "candidate selector covers 202048 tokens, its base 1024"
+            ):
+                load_draft_method(self.draft_gguf, base)
