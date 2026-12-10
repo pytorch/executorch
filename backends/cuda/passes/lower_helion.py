@@ -30,11 +30,14 @@ import importlib.metadata
 import inspect
 import operator
 import warnings
-from collections.abc import Callable, Mapping
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from types import ModuleType
-from typing import Any, cast, NamedTuple
+from typing import Any, cast, NamedTuple, NoReturn
 
+import sympy
 import torch
+import triton.language as tl
 
 from executorch.backends.cuda.passes import helion_cute
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
@@ -46,9 +49,11 @@ from torch.export import ExportedProgram
 from torch.export.graph_signature import ExportGraphSignature, InputKind
 from torch.fx import Graph, GraphModule, Node
 from torch.fx.experimental.proxy_tensor import make_fx
+from torch.fx.experimental.symbolic_shapes import ShapeEnv, statically_known_true
 from torch.fx.node import map_arg
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.utils import _pytree as pytree
+from torch.utils._sympy.value_ranges import ValueRanges
 from triton.runtime.jit import JITFunction
 
 # Launch options AOTI reproduces; anything else would be silently dropped.
@@ -276,8 +281,12 @@ def _parse_helion_call(captured: _CapturedHelionCall) -> _HelionCall:
             "Helion lowering supports only the Triton and CuTe backends; this "
             f"kernel uses {kernel.settings.backend!r}"
         )
-    if not kernel.settings.static_shapes:
-        raise NotImplementedError("Helion lowering requires static_shapes=True")
+    if kernel.settings.backend == _CUTE_BACKEND and not kernel.settings.static_shapes:
+        raise NotImplementedError(
+            "Helion CuTe lowering requires a kernel defined with "
+            "static_shapes=True; the CuTe DSL compiles one kernel for "
+            "the exported sizes"
+        )
     if len(kernel.configs) != 1:
         raise ValueError(
             "Select one Helion config offline with @helion.kernel(config=...) before CUDA lowering"
@@ -301,22 +310,45 @@ def _parse_helion_call(captured: _CapturedHelionCall) -> _HelionCall:
         )
     nodes = tuple(captured.tensor_args[name] for name in names)
     call = _HelionCall(captured, names, nodes, tuple(n.meta["val"] for n in nodes))
-    _check_static_arguments(call)
+    _check_arguments(call)
     return call
 
 
-def _check_static_arguments(call: _HelionCall) -> None:
-    for name, value in zip(call.argument_names, call.fake_arguments):
+def _has_symbolic_sizes(value: torch.Tensor) -> bool:
+    return any(not isinstance(size, int) for size in (*value.shape, *value.stride()))
+
+
+def _check_arguments(call: _HelionCall) -> None:
+    for value in call.fake_arguments:
         if not isinstance(value, torch.Tensor) or value.layout != torch.strided:
             raise NotImplementedError("Helion lowering requires strided tensor inputs")
-        if any(not isinstance(size, int) for size in (*value.shape, *value.stride())):
+    kernel = call.captured.kernel
+
+    if any(_has_symbolic_sizes(fake) for fake in call.fake_arguments):
+        if kernel.settings.backend == _CUTE_BACKEND:
             raise NotImplementedError(
-                "Helion lowering does not yet preserve dynamic specialization guards"
+                "Helion CuTe lowering does not support dynamic shapes; "
+                "the CuTe DSL compiles one kernel for the exported sizes"
             )
+        written = [
+            fake
+            for name, fake in zip(call.argument_names, call.fake_arguments)
+            if name in call.captured.tensors_to_clone
+        ]
+        if any(_has_symbolic_sizes(fake) for fake in written):
+            raise NotImplementedError(
+                "Helion lowering does not support dynamic shapes for "
+                "written arguments"
+            )
+        if kernel.settings.static_shapes:
+            raise NotImplementedError(
+                "Helion lowering of dynamic shapes needs a kernel defined "
+                "with static_shapes=False, so its sizes stay runtime arguments"
+            )
+    for name, value in zip(call.argument_names, call.fake_arguments):
         # The kernel is specialized to the strides of the uncloned argument.
-        if (
-            name in call.captured.tensors_to_clone
-            and value.clone().stride() != value.stride()
+        if name in call.captured.tensors_to_clone and (
+            value.clone().stride() != value.stride()
         ):
             raise NotImplementedError(
                 "Helion lowering does not support mutation clones that change strides"
@@ -390,7 +422,26 @@ def _render_entrypoint(call: _HelionCall) -> tuple[Callable[..., Any], str]:
         raise NotImplementedError(
             "Helion lowering does not support host tensor descriptors"
         )
-    bound = kernel.bind(call.fake_arguments)
+    dynamic = any(_has_symbolic_sizes(fake) for fake in call.fake_arguments)
+    try:
+        bound = kernel.bind(call.fake_arguments)
+    except Exception as error:
+        if not dynamic:
+            raise
+        # Helion cannot bind a kernel that specializes a symbolic size:
+        # the specialized value would be baked into the compiled kernel
+        # for the example size. Kernels that specialize only static
+        # sizes bind fine, so keep Helion's error and name that cause.
+        try:
+            host_source = inspect.getsource(kernel.fn)
+        except (OSError, TypeError):
+            host_source = ""
+        if "specialize(" in host_source:
+            error.add_note(
+                "this can happen when the kernel specializes a dynamic "
+                "size with hl.specialize"
+            )
+        raise
     _check_capture_semantics(bound, call.captured)
     # The default output keeps Helion's runtime imports; with
     # allow_helion_deps=False Helion drops the import of its in-kernel helpers
@@ -684,6 +735,7 @@ def _trace_helion_call(
             "kernel for Windows"
         )
     entrypoint, source = _render_entrypoint(call)
+    triton_launches: list[tuple[JITFunction, Any, tuple[Any, ...], dict[str, Any]]] = []
     if call.captured.kernel.settings.backend == _CUTE_BACKEND:
         mutated = frozenset(
             i
@@ -703,7 +755,12 @@ def _trace_helion_call(
             return n.target is launch_op
 
     else:
-        launcher = _launch_through_wrap_triton
+
+        def launch_triton(kernel, grid, *args, **kwargs):
+            triton_launches.append((kernel, grid, args, kwargs))
+            return _launch_through_wrap_triton(kernel, grid, *args, **kwargs)
+
+        launcher = launch_triton
 
         def is_launch(n: Node) -> bool:
             return "triton_kernel_wrapper" in str(n.target)
@@ -720,7 +777,515 @@ def _trace_helion_call(
         raise RuntimeError("Helion lowering lost the kernel launch during capture")
     _check_no_placeholder_mutation(traced, captured.kernel.name)
     _check_outputs_do_not_alias_inputs(traced)
+    if call.captured.kernel.settings.backend == _TRITON_BACKEND:
+        _check_triton_launch_indices(call, traced, is_launch, triton_launches)
     return traced, call.argument_nodes
+
+
+def _check_triton_launch_indices(
+    call: _HelionCall,
+    traced: GraphModule,
+    is_launch: Callable[[Node], bool],
+    triton_launches: list[tuple[JITFunction, Any, tuple[Any, ...], dict[str, Any]]],
+) -> None:
+    launch_tensors = [
+        leaf.meta["val"]
+        for n in traced.graph.nodes
+        if is_launch(n)
+        for leaf in pytree.tree_leaves((n.args, n.kwargs))
+        if isinstance(leaf, Node) and isinstance(leaf.meta.get("val"), torch.Tensor)
+    ]
+    if not any(_has_symbolic_sizes(t) for t in (*call.fake_arguments, *launch_tensors)):
+        return
+
+    kernel = call.captured.kernel
+    _check_index_range(kernel, launch_tensors)
+    if kernel.settings.index_dtype is torch.int64:
+        return
+    if not triton_launches:
+        raise NotImplementedError(
+            "Helion lowering cannot prove int32 Triton indexing "
+            "without the generated launch; set index_dtype=torch.int64"
+        )
+    for launch in triton_launches:
+        _check_triton_index_arithmetic(*launch)
+
+
+class _ShapeGuardSnapshot(NamedTuple):
+    shape_env: ShapeEnv
+    guard_count: int
+    ranges: dict[sympy.Symbol, ValueRanges | None]
+    deferred_assert_count: int
+
+
+def _record_shape_guards(
+    fake_arguments: tuple[torch.Tensor, ...],
+) -> list[_ShapeGuardSnapshot]:
+    # Binding can replace a symbol with a constant, so collect the symbols first.
+    symbols_by_env: dict[ShapeEnv, set[sympy.Symbol]] = {}
+    for fake in fake_arguments:
+        if not isinstance(fake, torch.Tensor) or fake.layout != torch.strided:
+            continue
+        for value in (*fake.shape, *fake.stride(), fake.storage_offset()):
+            if isinstance(value, torch.SymInt):
+                shape_env = value.node.shape_env
+                if shape_env is None:
+                    raise NotImplementedError(
+                        "Helion lowering cannot track guards for a symbolic "
+                        "tensor layout without a shape environment"
+                    )
+                symbols_by_env.setdefault(shape_env, set()).update(
+                    symbol
+                    for symbol in value.node.expr.free_symbols
+                    if isinstance(symbol, sympy.Symbol)
+                )
+    return [
+        _ShapeGuardSnapshot(
+            shape_env,
+            len(shape_env.guards),
+            {sym: shape_env.var_to_range.get(sym) for sym in symbols},
+            shape_env.num_deferred_runtime_asserts,
+        )
+        for shape_env, symbols in symbols_by_env.items()
+    ]
+
+
+def _check_no_new_shape_guards(
+    snapshots: list[_ShapeGuardSnapshot], *, replay: str | None = None
+) -> None:
+    """Reject shape assumptions that were not exported."""
+    phase = replay or "Helion lowering"
+    for shape_env, guard_count, ranges, deferred_assert_count in snapshots:
+        for guard in shape_env.guards[guard_count:]:
+            if replay is not None or any(
+                isinstance(symbol, sympy.Symbol) and symbol in ranges
+                for symbol in guard.expr.free_symbols
+            ):
+                raise NotImplementedError(
+                    f"{phase} assumes {guard.expr}, which is not exported"
+                )
+        if shape_env.num_deferred_runtime_asserts != deferred_assert_count:
+            raise NotImplementedError(
+                f"{phase} added a deferred runtime assert that is not exported"
+            )
+        for sym, old_range in ranges.items():
+            new_range = shape_env.var_to_range.get(sym)
+            if new_range != old_range:
+                raise NotImplementedError(
+                    f"{phase} changed the range of {sym} from {old_range} to {new_range}"
+                )
+
+
+def _fake_shape_envs(nodes: Iterable[Node]) -> set[ShapeEnv]:
+    envs = set()
+    for node in nodes:
+        for value in pytree.tree_leaves(node.meta.get("val")):
+            if isinstance(value, FakeTensor) and value.fake_mode.shape_env is not None:
+                envs.add(value.fake_mode.shape_env)
+            elif isinstance(value, torch.SymInt):
+                shape_env = value.node.shape_env
+                if shape_env is not None:
+                    envs.add(shape_env)
+    return envs
+
+
+@contextlib.contextmanager
+def _check_fake_replay(shape_envs: set[ShapeEnv], phase: str) -> Iterator[None]:
+    # Replay can affect any existing symbol in a shared environment, including
+    # one first used by a later Helion call.
+    snapshots = [
+        _ShapeGuardSnapshot(
+            env,
+            len(env.guards),
+            dict(env.var_to_range),
+            env.num_deferred_runtime_asserts,
+        )
+        for env in shape_envs
+    ]
+    yield
+    _check_no_new_shape_guards(snapshots, replay=phase)
+
+
+def _check_triton_index_arithmetic(  # noqa: C901
+    kernel: JITFunction, grid: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> None:
+    """Prove int32 arithmetic on the generated address and mask paths."""
+    launch_args = dict(zip(kernel.arg_names, args)) | kwargs
+    scope = kernel.get_capture_scope()
+    tree = kernel.parse()
+    nodes = list(ast.walk(tree))
+    annotations = {
+        node.arg: node.annotation
+        for node in nodes
+        if isinstance(node, ast.arg) and node.annotation is not None
+    }
+    defs: dict[str, list[ast.expr]] = {}
+    for node in nodes:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    defs.setdefault(target.id, []).append(node.value)
+        elif isinstance(node, ast.For) and isinstance(node.target, ast.Name):
+            defs.setdefault(node.target.id, []).append(node.iter)
+    writes = Counter(
+        node.id
+        for node in nodes
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+    )
+    pointers = {
+        name for name, val in launch_args.items() if isinstance(val, torch.Tensor)
+    }
+
+    def fail(reason: str) -> NoReturn:
+        raise NotImplementedError(
+            f"Helion lowering cannot prove int32 Triton indexing: {reason}; "
+            "set index_dtype=torch.int64"
+        )
+
+    def checked(lo: int, hi: int, node: ast.AST) -> tuple[int, int]:
+        if lo < -(2**31) or hi > 2**31 - 1:
+            fail(f"{ast.unparse(node)} exceeds signed int32 (up to 2**31 - 1)")
+        return lo, hi
+
+    def scalar(value: Any, node: ast.AST) -> tuple[int, int]:
+        if isinstance(value, tl.constexpr):
+            value = value.value
+        if type(value) is int:
+            return checked(value, value, node)
+        if isinstance(value, torch.SymInt):
+            shape_env = value.node.shape_env
+            if shape_env is None:
+                fail(f"no shape environment for scalar {ast.unparse(node)}")
+            expr = value.node.expr
+            if not isinstance(expr, sympy.Expr):
+                fail(f"unsupported symbolic scalar {ast.unparse(node)}")
+            limits = shape_env.bound_sympy(expr)
+            if isinstance(limits.lower, sympy.Integer) and isinstance(
+                limits.upper, sympy.Integer
+            ):
+                return checked(int(limits.lower), int(limits.upper), node)
+        fail(f"unbounded or unsupported scalar {ast.unparse(node)}")
+
+    def triton_op(node: ast.expr) -> str | None:
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            if node.value.id == "tl":
+                return node.attr
+        return None
+
+    active: set[str] = set()
+
+    def definition(name: str) -> ast.expr:
+        if writes[name] != 1 or name not in defs or name in active:
+            fail(f"ambiguous definition of {name}")
+        return defs[name][0]
+
+    def broadcast_index(index: ast.expr) -> bool:
+        indices = index.elts if isinstance(index, ast.Tuple) else [index]
+        return all(
+            (isinstance(i, ast.Constant) and i.value is None)
+            or (isinstance(i, ast.Slice) and i.lower is i.upper is i.step is None)
+            for i in indices
+        )
+
+    signed_dtypes = ("int32", "int64")
+
+    @functools.cache
+    def bounds(node: ast.expr) -> tuple[int, int]:
+        # A final cast cannot make earlier floating-point or wrapping
+        # arithmetic equivalent to signed 32/64-bit integer arithmetic.
+        match node:
+            case ast.Constant(value=value):
+                return scalar(value, node)
+            case ast.Name(id=name):
+                if writes[name]:
+                    value = definition(name)
+                    active.add(name)
+                    result = bounds(value)
+                    active.remove(name)
+                    return result
+                if name in pointers:
+                    return 0, 0  # A base pointer contributes no element offset.
+                annotation = annotations.get(name)
+                if annotation is not None and triton_op(annotation) not in (
+                    "constexpr",
+                    *signed_dtypes,
+                ):
+                    fail(
+                        f"unsupported scalar type for {name}: {ast.unparse(annotation)}"
+                    )
+                return scalar(launch_args.get(name, scope.get(name)), node)
+            case ast.UnaryOp(op=ast.USub(), operand=operand):
+                lo, hi = bounds(operand)
+                return checked(-hi, -lo, node)
+            case ast.BinOp(
+                left=ast.BinOp(
+                    left=ast.Name() as extent,
+                    op=ast.FloorDiv(),
+                    right=ast.Name() as block,
+                ),
+                op=ast.Add(),
+                right=ast.Compare(
+                    left=ast.BinOp(
+                        left=ast.Name(id=rem_extent),
+                        op=ast.Mod(),
+                        right=ast.Name(id=rem_block),
+                    ),
+                    ops=[ast.NotEq()],
+                    comparators=[ast.Constant(value=zero)],
+                ),
+            ) if (
+                (extent.id, block.id) == (rem_extent, rem_block)
+                and type(zero) is int
+                and zero == 0
+            ):
+                if (
+                    scope.get("tl") is not tl
+                    or "tl" in kernel.arg_names
+                    or writes["tl"]
+                ):
+                    fail("unsupported Triton language binding")
+                extent_value = launch_args.get(extent.id)
+                if (
+                    extent.id not in kernel.arg_names
+                    or writes[extent.id]
+                    or (
+                        extent.id in kwargs
+                        and extent.id in kernel.arg_names[: len(args)]
+                    )
+                    or not (
+                        type(extent_value) is int
+                        or isinstance(extent_value, torch.SymInt)
+                    )
+                ):
+                    fail(
+                        f"expected an unassigned integer launch argument for {extent.id}"
+                    )
+                annotation = annotations.get(extent.id)
+                if (
+                    annotation is not None
+                    and triton_op(annotation) not in signed_dtypes
+                ):
+                    fail(
+                        f"unsupported scalar type for {extent.id}: {ast.unparse(annotation)}"
+                    )
+                block_value = scope.get(block.id)
+                if (
+                    block.id in kernel.arg_names
+                    or block.id in launch_args
+                    or writes[block.id]
+                    or not isinstance(block_value, tl.constexpr)
+                    or type(block_value.value) is not int
+                ):
+                    fail(
+                        "expected an unassigned integer constexpr capture "
+                        f"for {block.id}"
+                    )
+                nlo, nhi = scalar(extent_value, extent)
+                divisor, _ = scalar(block_value, block)
+                if nlo < 0 or divisor <= 0:
+                    fail(
+                        "expected a nonnegative extent and positive divisor in "
+                        f"{ast.unparse(node)}"
+                    )
+                # Triton zero-extends the int1 correction to the signed quotient's
+                # type. Keeping them correlated proves the PID divisor is nonzero
+                # when the extent is positive, even for an extent below one block.
+                return checked(-(-nlo // divisor), -(-nhi // divisor), node)
+            case ast.BinOp(left=left, op=op, right=right):
+                lo, hi = bounds(left)
+                rlo, rhi = bounds(right)
+                match op:
+                    case ast.Add():
+                        return checked(lo + rlo, hi + rhi, node)
+                    case ast.Sub():
+                        return checked(lo - rhi, hi - rlo, node)
+                    case ast.Mult():
+                        products = (lo * rlo, lo * rhi, hi * rlo, hi * rhi)
+                        return checked(min(products), max(products), node)
+                    case ast.FloorDiv() if lo >= 0 and rlo > 0:
+                        return lo // rhi, hi // rlo
+                    case ast.Mod() if lo >= 0 and rlo > 0:
+                        return 0, min(hi, rhi - 1)
+            case ast.Subscript(value=value, slice=index) if broadcast_index(index):
+                return bounds(value)
+            case ast.Call(func=func, args=operands, keywords=keywords):
+                op = triton_op(func)
+                if keywords and (
+                    op != "range"
+                    or any(kw.arg in (None, "arg1", "arg2", "step") for kw in keywords)
+                ):
+                    fail(f"unsupported indexing expression {ast.unparse(node)}")
+                if op == "arange" and len(operands) == 2:
+                    start, _ = bounds(operands[0])
+                    _, stop = bounds(operands[1])
+                    return checked(start, max(start, stop - 1), node)
+                if (
+                    op == "program_id"
+                    and len(operands) == 1
+                    and isinstance(grid, (tuple, list))
+                ):
+                    axis, upper_axis = bounds(operands[0])
+                    if axis == upper_axis and 0 <= axis < len(grid):
+                        _, extent = scalar(grid[axis], node)
+                        return 0, max(0, extent - 1)
+                if (
+                    op == "range" or isinstance(func, ast.Name) and func.id == "range"
+                ) and 1 <= len(operands) <= 3:
+                    low, first = bounds(operands[0]) if len(operands) > 1 else (0, 0)
+                    end = operands[1] if len(operands) > 1 else operands[0]
+                    _, stop = bounds(end)
+                    step = bounds(operands[2])[0] if len(operands) == 3 else 1
+                    if step > 0:
+                        return low, max(first, stop - 1)
+                if op == "cdiv" and len(operands) == 2:
+                    lo, hi = bounds(operands[0])
+                    rlo, rhi = bounds(operands[1])
+                    if lo >= 0 and rlo > 0:
+                        checked(lo, hi + rhi - 1, node)
+                        return (lo + rhi - 1) // rhi, (hi + rlo - 1) // rlo
+                if (
+                    op == "zeros"
+                    and len(operands) == 2
+                    and triton_op(operands[1]) in signed_dtypes
+                ):
+                    return 0, 0
+                if (
+                    op == "full"
+                    and len(operands) == 3
+                    and triton_op(operands[2]) in signed_dtypes
+                ):
+                    return bounds(operands[1])
+                if (
+                    op in ("reshape", "broadcast_to", "expand_dims", "permute")
+                    and operands
+                ):
+                    return bounds(operands[0])
+                if (
+                    op == "cast"
+                    and len(operands) == 2
+                    and triton_op(operands[1]) in signed_dtypes
+                ):
+                    return bounds(operands[0])
+                if (
+                    isinstance(func, ast.Attribute)
+                    and func.attr == "to"
+                    and len(operands) == 1
+                    and triton_op(operands[0]) in signed_dtypes
+                ):
+                    return bounds(func.value)
+        fail(f"unsupported indexing expression {ast.unparse(node)}")
+
+    @functools.cache
+    def check_mask(node: ast.expr) -> None:
+        match node:
+            case ast.Constant(value=True | False):
+                return
+            case ast.Name(id=name):
+                value = definition(name)
+                active.add(name)
+                check_mask(value)
+                active.remove(name)
+            case ast.Compare(left=left, comparators=comparators):
+                for expr in (left, *comparators):
+                    bounds(expr)
+            case ast.BinOp(left=left, op=ast.BitAnd() | ast.BitOr(), right=right):
+                check_mask(left)
+                check_mask(right)
+            case ast.Subscript(value=value, slice=index) if broadcast_index(index):
+                check_mask(value)
+            case _:
+                fail(f"unsupported mask expression {ast.unparse(node)}")
+
+    address_names: set[ast.AST] = set()
+    for node in nodes:
+        if not isinstance(node, ast.Call):
+            continue
+        op = triton_op(node.func)
+        if op not in ("load", "store") or not node.args:
+            continue
+        address = node.args[0]
+        names = {
+            name
+            for name in ast.walk(address)
+            if isinstance(name, ast.Name) and name.id in pointers
+        }
+        if len(names) != 1:
+            fail(f"unsupported memory address {ast.unparse(address)}")
+        # The only pointer operation proven here is base +/- an integer offset.
+        # Parsing the address also checks all integer intermediates before the mask.
+        expr = address
+        while isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Sub)):
+            expr = expr.left
+        if expr not in names:
+            fail(f"unsupported memory address {ast.unparse(address)}")
+        address_names.update(names)
+        bounds(address)
+        mask_index = 1 if op == "load" else 2
+        mask = (
+            node.args[mask_index]
+            if len(node.args) > mask_index
+            else next((kw.value for kw in node.keywords if kw.arg == "mask"), None)
+        )
+        if mask is not None and not (
+            isinstance(mask, ast.Constant) and mask.value is None
+        ):
+            check_mask(mask)
+    if not address_names or any(
+        isinstance(node, ast.Name)
+        and isinstance(node.ctx, ast.Load)
+        and node.id in pointers
+        and node not in address_names
+        for node in nodes
+    ):
+        fail("an unrecognized memory operation or pointer use")
+
+
+def _check_index_range(kernel: Any, tensors: list[torch.Tensor]) -> None:
+    """Check the exported range of each dynamic launch operand."""
+    if kernel.settings.backend != _TRITON_BACKEND:
+        return
+    measures = []
+    for fake in tensors:
+        offset: Any = 0
+        for size, stride in zip(fake.shape, fake.stride(), strict=True):
+            offset = offset + (size - 1) * stride
+        measures.append((offset, "largest element offset"))
+        measures.append((fake.numel(), "element count"))
+    # An unbounded dimension is planned at the example size whatever
+    # the index dtype, so it is rejected before the int64 exemption.
+    bounds = []
+    for measure, what in measures:
+        if isinstance(measure, torch.SymInt):
+            shape_env = measure.node.shape_env
+            if shape_env is None:
+                raise NotImplementedError(
+                    f"Helion lowering cannot bound the {what} without a shape environment"
+                )
+            expr = measure.node.expr
+            if not isinstance(expr, sympy.Expr):
+                raise NotImplementedError(
+                    f"Helion lowering cannot bound the {what}: expected a numeric expression"
+                )
+            upper = shape_env.bound_sympy(expr).upper
+            if not upper <= 2**63:
+                raise NotImplementedError(
+                    "Helion lowering does not support dynamic shapes "
+                    f"whose {what} is unbounded; give every dynamic "
+                    "dimension a max="
+                )
+        else:
+            upper = measure
+        bounds.append((upper, what))
+    if kernel.settings.index_dtype is torch.int64:
+        return
+    for upper, what in bounds:
+        if upper > 2**31 - 1:
+            raise NotImplementedError(
+                "Helion lowering does not support dynamic shapes "
+                f"whose {what} exceeds 2**31 - 1 without "
+                "index_dtype=torch.int64; for bounded ranges that "
+                "still exceed it, set index_dtype=torch.int64"
+            )
 
 
 def _check_outputs_do_not_alias_inputs(traced: GraphModule) -> None:
@@ -799,7 +1364,14 @@ def _check_same_tensor_layout(original: Node, replacement: Node) -> None:
             "value is missing or not a tensor, with a tensor; the captured "
             "output structure does not match what the pass expected"
         )
-    if tuple(expected.shape) != tuple(actual.shape) or expected.dtype != actual.dtype:
+    if (
+        expected.dim() != actual.dim()
+        or expected.dtype != actual.dtype
+        or not all(
+            statically_known_true(recorded == produced)
+            for recorded, produced in zip(expected.shape, actual.shape)
+        )
+    ):
         raise NotImplementedError(
             f"Helion lowering produced {tuple(actual.shape)}/{actual.stride()}/{actual.dtype} for an output "
             f"recorded for the call as {tuple(expected.shape)}/{expected.stride()}/{expected.dtype}"
@@ -948,12 +1520,20 @@ def _layout_differs(value: Any, current: Any) -> bool:
         matches = len(values) == len(currents) and all(
             isinstance(v, torch.Tensor)
             and isinstance(c, torch.Tensor)
-            and tuple(v.shape) == tuple(c.shape)
+            and v.dim() == c.dim()
+            and all(
+                statically_known_true(recorded == refreshed)
+                for recorded, refreshed in zip(v.shape, c.shape)
+            )
             and v.dtype == c.dtype
             for v, c in zip(values, currents)
         )
         return matches and any(
-            v.stride() != c.stride() or v.storage_offset() != c.storage_offset()
+            not statically_known_true(v.storage_offset() == c.storage_offset())
+            or any(
+                not statically_known_true(a == b)
+                for a, b in zip(v.stride(), c.stride())
+            )
             for v, c in zip(values, currents)
         )
     except Exception:
@@ -1049,8 +1629,14 @@ def _refresh_cond(
             isinstance(a, torch.Tensor)
             and isinstance(b, torch.Tensor)
             and (
-                tuple(a.shape) != tuple(b.shape)
-                or a.stride() != b.stride()
+                a.dim() != b.dim()
+                or not all(
+                    statically_known_true(x == y) for x, y in zip(a.shape, b.shape)
+                )
+                or not all(
+                    statically_known_true(x == y)
+                    for x, y in zip(a.stride(), b.stride())
+                )
                 or a.dtype != b.dtype
             )
             for a, b in zip(first, second)
@@ -1072,7 +1658,12 @@ def _refresh_cond(
     changed = any(
         isinstance(v, torch.Tensor)
         and isinstance(c, torch.Tensor)
-        and (v.stride() != c.stride() or v.storage_offset() != c.storage_offset())
+        and (
+            not all(
+                statically_known_true(a == b) for a, b in zip(v.stride(), c.stride())
+            )
+            or not statically_known_true(v.storage_offset() == c.storage_offset())
+        )
         for v, c in zip(converted_values, currents)
     )
     node.meta["val"] = converted
@@ -1215,7 +1806,7 @@ def _pin_cond_operands(graph: Graph, node: Node) -> bool:
 
 def _refresh_program_fakes(
     root: GraphModule, modules: list[GraphModule]
-) -> tuple[set[Node], dict[Node, str], set[int]]:
+) -> tuple[set[Node], dict[Node, str], set[int], set[ShapeEnv]]:
     """Refresh view fakes for the Helion calls in one program.
 
     Rejects Helion calls in control flow the cond walk does not reach
@@ -1231,18 +1822,27 @@ def _refresh_program_fakes(
         )
     ]
     if not helion_modules:
-        return set(), {}, set()
+        return set(), {}, set(), set()
     reasons: dict[Node, str] = {}
-    stale, reached = _refresh_view_fakes(root, reasons=reasons)
+    replay_envs = _fake_shape_envs(n for module in modules for n in module.graph.nodes)
+    with _check_fake_replay(replay_envs, "Initial fake layout replay"):
+        stale, reached = _refresh_view_fakes(root, reasons=reasons)
     _reject_stale_helion_calls(helion_modules, reached, stale, reasons)
-    return stale, reasons, {id(module) for module in helion_modules}
+    return stale, reasons, {id(module) for module in helion_modules}, replay_envs
 
 
 class LowerHelionPass:
     """Replace native Helion calls with launches of their selected config.
 
-    Supported: Triton and CuTe kernels with one explicit config, static strided
-    tensor arguments, multiple tensor outputs and functionalized input mutation.
+    Supported: Triton and CuTe kernels with one explicit config, strided
+    tensor arguments (dynamic shapes on the Triton backend for kernels
+    defined with static_shapes=False, except for written arguments and
+    kernels that specialize a dynamic size with hl.specialize, ranges
+    whose largest element offset or element count can exceed 2**31 - 1
+    or whose generated address and mask arithmetic cannot be proven safe
+    without index_dtype=torch.int64, and kernels that add unexported shape
+    assumptions; CuTe kernels must be defined with
+    static_shapes=True), multiple tensor outputs and functionalized input mutation.
     Any number of distinct launches may be lowered: each distinct CuTe
     launch is exported under its own prefix and linked from its own
     archive, and calls with the same config and argument layouts share
@@ -1262,7 +1862,9 @@ class LowerHelionPass:
         helion_cute.begin_program()
         root = exported_program.graph_module
         modules = [m for m in root.modules() if isinstance(m, GraphModule)]
-        stale, reasons, helion_module_ids = _refresh_program_fakes(root, modules)
+        stale, reasons, helion_module_ids, replay_envs = _refresh_program_fakes(
+            root, modules
+        )
         # A program an earlier pass run already lowered contains helion_cute
         # ops but no Helion calls; their archives still have to link.
         helion_cute.note_existing_launches(modules)
@@ -1309,11 +1911,31 @@ class LowerHelionPass:
                     continue
                 try:
                     _reject_if_stale(node, stale, reasons)
+                    guard_fakes = tuple(
+                        arg.meta["val"]
+                        for arg in _read_captured_call(node).tensor_args.values()
+                        if isinstance(arg, Node) and "val" in arg.meta
+                    )
+                    shape_guards = _record_shape_guards(guard_fakes)
                     traced, inputs = _trace_helion_call(
                         node,
                         self.target_platform,
                         weakest.get(node, frozenset()),
                     )
+                    _check_no_new_shape_guards(shape_guards)
+                except Exception as error:
+                    kernel_name = "unknown"
+                    try:
+                        kernel_name = _read_captured_call(node).kernel.name
+                    except Exception:
+                        pass
+                    error.add_note(
+                        f"while lowering Helion kernel {kernel_name!r} "
+                        f"(node {node.name})"
+                    )
+                    raise
+                replay_envs.update(_fake_shape_envs(traced.graph.nodes))
+                with _check_fake_replay(replay_envs, "Downstream fake layout replay"):
                     replacement = _splice_traced_graph(
                         module.graph, node, traced, inputs
                     )
@@ -1335,17 +1957,6 @@ class LowerHelionPass:
                         module, seeds=seeds, replay_views=False
                     )
                     stale |= new_stale
-                except Exception as error:
-                    kernel_name = "unknown"
-                    try:
-                        kernel_name = _read_captured_call(node).kernel.name
-                    except Exception:
-                        pass
-                    error.add_note(
-                        f"while lowering Helion kernel {kernel_name!r} "
-                        f"(node {node.name})"
-                    )
-                    raise
                 modified = True
             for node in conds:
                 modified |= _pin_cond_operands(module.graph, node)

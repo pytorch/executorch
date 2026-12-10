@@ -18,6 +18,8 @@ from unittest import mock
 
 import numpy as np
 import torch
+import triton
+import triton.language as tl
 from executorch.backends.aoti import aoti_backend
 from executorch.backends.cuda import cuda_backend
 from executorch.backends.cuda.cuda_backend import CudaBackend
@@ -51,9 +53,18 @@ from helion.runtime.kernel import BoundKernel
 
 
 def _run_twice(
-    program, inputs: torch.Tensor, *, method_name: str = "forward"
+    program,
+    inputs: torch.Tensor,
+    second_inputs: torch.Tensor | None = None,
+    *,
+    method_name: str = "forward",
 ) -> list[list[np.ndarray]]:
-    """Run a method twice; each run returns all of the method's outputs."""
+    """Run a method twice; each run returns all of the method's outputs.
+
+    The second run uses `second_inputs` when given (for dynamic shapes),
+    otherwise it repeats `inputs`, which also catches state leaking
+    between runs for stateful models.
+    """
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         (root / "model.pte").write_bytes(program.buffer)
@@ -68,14 +79,16 @@ def _run_twice(
                 .load_program(root / "model.pte", data_path=root / "aoti_cuda_blob.ptd")
                 .load_method(method_name)
             )
+            runs = [inputs, second_inputs if second_inputs is not None else inputs]
             return [
-                [output.cpu().numpy() for output in method.execute([inputs.cpu()])]
-                for _ in range(2)
+                [output.cpu().numpy() for output in method.execute([run.cpu()])]
+                for run in runs
             ]
         # In Buck, LibTorch and the CUDA shims define the same aoti_torch_*
         # symbols, so the program runs in a LibTorch-free process.
+        second = second_inputs if second_inputs is not None else inputs
         np.save(root / "input.npy", inputs.cpu().numpy())
-        np.save(root / "input2.npy", inputs.cpu().numpy())
+        np.save(root / "input2.npy", second.cpu().numpy())
         subprocess.run([runner, directory, method_name], check=True, timeout=120)
 
         def load_outputs(prefix: str) -> list[np.ndarray]:
@@ -115,10 +128,41 @@ def _increment_and_return(x: torch.Tensor) -> torch.Tensor:
     return x
 
 
+def _fill_from(cache: torch.Tensor, x: torch.Tensor) -> None:
+    for tile_m, tile_n in hl.tile([x.size(0), x.size(1)]):
+        cache[tile_m, tile_n] = x[tile_m, tile_n] + 1
+
+
+def _add_specialized_m(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    result = torch.empty_like(x)
+    m = hl.specialize(x.size(0))
+    for tile in hl.tile(m):
+        result[tile] = x[tile] + y[tile]
+    return result
+
+
 def _add_2d(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     result = torch.empty_like(x)
     for tile_m, tile_n in hl.tile([x.size(0), x.size(1)]):
         result[tile_m, tile_n] = x[tile_m, tile_n] + y[tile_m, tile_n]
+    return result
+
+
+def _scaled_tile_index(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    result = torch.empty_like(y)
+    for tile in hl.tile(y.size(0)):
+        index = 3 * tile.index
+        result[tile] = hl.load(x, [index], extra_mask=index < x.size(0))
+    return result
+
+
+def _shifted_tile_index(x: torch.Tensor) -> torch.Tensor:
+    result = torch.empty_like(x)
+    for tile in hl.tile(129, x.size(0) + 129):
+        index = tile.index - 129
+        valid = index < x.size(0)
+        values = hl.load(x, [index], extra_mask=valid)
+        hl.store(result, [index], values, extra_mask=valid)
     return result
 
 
@@ -213,6 +257,268 @@ class HelionLaunchContractTest(unittest.TestCase):
                     lower_helion._check_single_launch_site(
                         f"def add(x):\n    _launcher(k, (1,), x, {option})\n", "add"
                     )
+
+    def test_index_range_bounds_offsets(self) -> None:
+        # The bound measures both the largest element offset and the
+        # element count of the tensors a launch indexes.
+        def kernel_with(index_dtype):
+            return SimpleNamespace(
+                settings=SimpleNamespace(backend="triton", index_dtype=index_dtype)
+            )
+
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        with FakeTensorMode(shape_env=shape_env):
+
+            def bounded_sym(compiler_max):
+                sym = shape_env.create_unbacked_symint()
+                shape_env.constrain_symbol_range(
+                    sym.node.expr, compiler_min=1, compiler_max=compiler_max
+                )
+                return sym
+
+            bounded = torch.empty(bounded_sym(256), 64, device="cuda")
+            unbounded = torch.empty(
+                shape_env.create_unbacked_symint(), 64, device="cuda"
+            )
+            strided = torch.empty_strided(
+                (bounded_sym(256), 2), (2**24, 1), device="cuda"
+            )
+            edge = torch.empty_strided((bounded_sym(128), 2), (2**24, 1), device="cuda")
+            past_edge = torch.empty_strided(
+                (bounded_sym(129), 2), (2**24, 1), device="cuda"
+            )
+            many = torch.empty(bounded_sym(2**25), 64, device="cuda")
+            for tensors in ([strided], [past_edge], [many]):
+                with self.subTest(tensors=[tuple(t.shape) for t in tensors]):
+                    with self.assertRaisesRegex(NotImplementedError, r"2\*\*31 - 1"):
+                        lower_helion._check_index_range(kernel_with(None), tensors)
+            for tensors in ([unbounded], [bounded, unbounded]):
+                with self.subTest(tensors=[tuple(t.shape) for t in tensors]):
+                    with self.assertRaisesRegex(NotImplementedError, "unbounded"):
+                        lower_helion._check_index_range(kernel_with(None), tensors)
+            lower_helion._check_index_range(kernel_with(None), [bounded, edge])
+            lower_helion._check_index_range(
+                kernel_with(torch.int64), [strided, past_edge, many]
+            )
+            with self.assertRaisesRegex(NotImplementedError, "unbounded"):
+                lower_helion._check_index_range(kernel_with(torch.int64), [unbounded])
+
+    def test_index_range_rejects_unproven_index_expression(self) -> None:
+        @triton.jit
+        def device_kernel(x, result):
+            data_dependent = tl.load(x)
+            tl.store(result + data_dependent, 1)
+
+        with self.assertRaisesRegex(
+            NotImplementedError, "unsupported indexing expression"
+        ):
+            lower_helion._check_triton_index_arithmetic(
+                device_kernel, (1,), (torch.empty(1), torch.empty(1)), {}
+            )
+
+    def test_index_arithmetic_accepts_short_triton_ranges(self) -> None:
+        @triton.jit
+        def flattened_inner_tile(x, n):
+            for block in tl.range(tl.cdiv(n, 128), num_stages=2):
+                index = block * 128 + tl.arange(0, 128)
+                tl.store(x + index, 1, index < n)
+
+        @triton.jit
+        def nonzero_start(x, n):
+            for index in tl.range(1, n):
+                tl.store(x + index, 1)
+
+        for kernel in (flattened_inner_tile, nonzero_start):
+            with self.subTest(kernel=kernel.__name__):
+                lower_helion._check_triton_index_arithmetic(
+                    kernel, (1,), (torch.empty(257), 257), {}
+                )
+
+    def test_index_arithmetic_rejects_non_signed_index_paths(self) -> None:
+        @triton.jit
+        def signed_index(x, n):
+            index = (tl.zeros((1,), tl.int32) + tl.full((1,), n - 1, tl.int32)).to(
+                tl.int32
+            )
+            tl.store(x + index, 1)
+
+        @triton.jit
+        def float_index(x, n):
+            index = (tl.zeros((1,), tl.float32) + tl.full((1,), n - 1, tl.int32)).to(
+                tl.int32
+            )
+            tl.store(x + index, 1)
+
+        @triton.jit
+        def narrow_index(x, n):
+            index = tl.arange(0, 128).to(tl.int16).to(tl.int32)
+            tl.store(x + index, 1, index < n)
+
+        @triton.jit
+        def unsigned_arg(x, n: tl.uint32):
+            tl.store(x + (n - 1), 1)
+
+        n = 16777220
+        self.assertEqual(int(torch.tensor(n - 1, dtype=torch.float32)), n)
+        args = (torch.empty(n, device="meta"), n)
+        lower_helion._check_triton_index_arithmetic(signed_index, (1,), args, {})
+        for kernel, dtype in (
+            (float_index, "float32"),
+            (narrow_index, "int16"),
+            (unsigned_arg, "uint32"),
+        ):
+            with (
+                self.subTest(dtype=dtype),
+                self.assertRaisesRegex(NotImplementedError, dtype),
+            ):
+                lower_helion._check_triton_index_arithmetic(kernel, (1,), args, {})
+
+    def test_index_arithmetic_accepts_generated_dynamic_pid_ceildiv(self) -> None:
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        _BLOCK_SIZE_0 = tl.constexpr(16)
+
+        @triton.jit
+        def flattened_grid(x, x_size_0):
+            # The dynamic-M Helion grid uses this result as a divisor.
+            num_blocks_0 = x_size_0 // _BLOCK_SIZE_0 + (x_size_0 % _BLOCK_SIZE_0 != 0)
+            pid_0 = tl.program_id(0) % num_blocks_0
+            pid_1 = tl.program_id(0) // num_blocks_0
+            indices_0 = (pid_0 * _BLOCK_SIZE_0 + tl.arange(0, _BLOCK_SIZE_0)).to(
+                tl.int32
+            )
+            tl.store(x + (indices_0 * 256 + pid_1 * 64), 1, indices_0 < x_size_0)
+
+        x = torch.empty(64)
+        env = ShapeEnv()
+        mode = FakeTensorMode(shape_env=env, static_shapes=False)
+        x_size_0 = mode.from_tensor(x).shape[0]
+        env.constrain_symbol_range(x_size_0.node.expr, compiler_min=2, compiler_max=256)
+        self.assertIsNone(
+            lower_helion._check_triton_index_arithmetic(
+                flattened_grid, (64,), (x, x_size_0), {}
+            )
+        )
+
+    def test_index_arithmetic_rejects_unproven_pid_ceildiv(self) -> None:
+        block = tl.constexpr(16)
+        zero_block = tl.constexpr(0)
+        other_block = tl.constexpr(32)
+
+        @triton.jit
+        def ceildiv(x, n):
+            tl.store(x + (n // block + (n % block != 0)), 1)
+
+        @triton.jit
+        def unsigned_extent(x, n: tl.uint32):
+            tl.store(x + (n // block + (n % block != 0)), 1)
+
+        @triton.jit
+        def float_extent(x, n: tl.float32):
+            tl.store(x + (n // block + (n % block != 0)), 1)
+
+        @triton.jit
+        def zero_divisor(x, n):
+            tl.store(x + (n // zero_block + (n % zero_block != 0)), 1)
+
+        @triton.jit
+        def mismatched_divisor(x, n):
+            tl.store(x + (n // block + (n % other_block != 0)), 1)
+
+        @triton.jit
+        def cast_remainder_operand(x, n):
+            tl.store(x + (n // block + (n.to(tl.int16) % block != 0)), 1)
+
+        @triton.jit
+        def pointer_alias(x, other):
+            n = other
+            tl.store(x + (n // block + (n % block != 0)), 1)
+
+        @triton.jit
+        def block_argument(x, n, block: tl.constexpr):
+            tl.store(x + (n // block + (n % block != 0)), 1)
+
+        x = torch.empty(1)
+        for kernel, args, diagnostic in (
+            (ceildiv, (-1,), "nonnegative extent"),
+            (ceildiv, (2**31,), "exceeds signed int32"),
+            (unsigned_extent, (1,), "uint32"),
+            (float_extent, (1,), "float32"),
+            (zero_divisor, (1,), "positive divisor"),
+            (mismatched_divisor, (1,), "unsupported indexing expression"),
+            (cast_remainder_operand, (1,), "unsupported indexing expression"),
+            (pointer_alias, (x,), "unassigned integer launch argument"),
+            (block_argument, (1, 16), "integer constexpr capture"),
+        ):
+            with (
+                self.subTest(kernel=kernel.__name__, args=args),
+                self.assertRaisesRegex(NotImplementedError, diagnostic),
+            ):
+                lower_helion._check_triton_index_arithmetic(
+                    kernel, (1,), (x, *args), {}
+                )
+
+    def test_new_shape_guard_on_exported_size_is_rejected(self) -> None:
+        # int() on a backed size records an equality guard and replaces
+        # the symbol; the check must use the symbols recorded before.
+        from torch.export import Dim
+
+        class Model(torch.nn.Module):
+            def forward(self, x, y):
+                return x + 1, y + 1
+
+        program = torch.export.export(
+            Model(),
+            (torch.randn(64), torch.randn(32)),
+            dynamic_shapes={
+                "x": {0: Dim("m", min=1, max=256)},
+                "y": {0: Dim("n", min=1, max=256)},
+            },
+            strict=True,
+        )
+        placeholders = [
+            n for n in program.graph_module.graph.nodes if n.op == "placeholder"
+        ]
+        fake_x, fake_y = (n.meta["val"] for n in placeholders[:2])
+        snapshot = lower_helion._record_shape_guards((fake_x,))
+        int(fake_y.shape[0])
+        lower_helion._check_no_new_shape_guards(snapshot)
+        int(fake_x.shape[0])
+        with self.assertRaisesRegex(NotImplementedError, "assumes"):
+            lower_helion._check_no_new_shape_guards(snapshot)
+
+    def test_changed_symbol_range_without_guard_is_rejected(self) -> None:
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        size = shape_env.create_unbacked_symint()
+        with FakeTensorMode(shape_env=shape_env):
+            fake = torch.empty(size)
+        snapshot = lower_helion._record_shape_guards((fake,))
+        shape_env.constrain_symbol_range(
+            size.node.expr, compiler_min=2, compiler_max=64
+        )
+        self.assertEqual(len(shape_env.guards), snapshot[0].guard_count)
+        self.assertEqual(
+            shape_env.num_deferred_runtime_asserts, snapshot[0].deferred_assert_count
+        )
+        with self.assertRaisesRegex(NotImplementedError, "changed the range"):
+            lower_helion._check_no_new_shape_guards(snapshot)
+
+    def test_deferred_runtime_assert_without_guard_is_rejected(self) -> None:
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        size = shape_env.create_unbacked_symint()
+        with FakeTensorMode(shape_env=shape_env):
+            fake = torch.empty(size)
+        snapshot = lower_helion._record_shape_guards((fake,))
+        torch._check(size % 2 == 0)
+        self.assertEqual(len(shape_env.guards), snapshot[0].guard_count)
+        with self.assertRaisesRegex(NotImplementedError, "deferred runtime assert"):
+            lower_helion._check_no_new_shape_guards(snapshot)
 
     def test_rejects_missing_or_multiple_launches(self) -> None:
         for body in ("return x", "_launcher(k, (1,), x)\n    _launcher(k, (1,), x)"):
@@ -990,6 +1296,16 @@ class HelionCuteContractTest(unittest.TestCase):
             (
                 fake_modules(
                     SimpleNamespace(
+                        schema=(("tensor", 0, 0, 0),),
+                        owned_tensors=[],
+                        launch_args=valid.launch_args,
+                    )
+                ),
+                "static tensor arguments only",
+            ),
+            (
+                fake_modules(
+                    SimpleNamespace(
                         schema=valid.schema,
                         owned_tensors=[],
                         launch_args=(tensor,),
@@ -1045,9 +1361,12 @@ class LowerHelionTest(unittest.TestCase):
         # recorded CuTe launches into later fallback-kernel assertions.
         self.addCleanup(helion_cute.begin_program)
 
-    def _kernel(self, fn, config, static_shapes=True):
+    def _kernel(self, fn, config, static_shapes=True, index_dtype=None):
         return helion.kernel(
-            backend=self.BACKEND, config=config, static_shapes=static_shapes
+            backend=self.BACKEND,
+            config=config,
+            static_shapes=static_shapes,
+            index_dtype=index_dtype,
         )(fn)
 
     def _has_launch(self, graph) -> bool:
@@ -1060,9 +1379,19 @@ class LowerHelionTest(unittest.TestCase):
         )
 
     def _export_and_run(
-        self, model, inputs, expected, expected_second=None, rtol=1e-5, atol=1e-6
+        self,
+        model,
+        inputs,
+        expected,
+        expected_second=None,
+        rtol=1e-5,
+        atol=1e-6,
+        dynamic_shapes=None,
+        second_inputs=None,
     ):
-        exported = torch.export.export(model, (inputs,), strict=True)
+        exported = torch.export.export(
+            model, (inputs,), dynamic_shapes=dynamic_shapes, strict=True
+        )
         self.assertTrue(
             any(
                 "helion_kernel_wrapper" in str(n.target)
@@ -1090,7 +1419,7 @@ class LowerHelionTest(unittest.TestCase):
         self.assertIn(
             "executorch_call_delegate", edge.exported_program().graph_module.code
         )
-        first, second = _run_twice(edge.to_executorch(), inputs)
+        first, second = _run_twice(edge.to_executorch(), inputs, second_inputs)
         second_expected = expected if expected_second is None else expected_second
         for actual_outputs, values in ((first, expected), (second, second_expected)):
             expected_outputs = (
@@ -1744,6 +2073,7 @@ class LowerHelionTest(unittest.TestCase):
         self._export_and_run(Model(), x, expected)
 
     def test_transposed_view_mutation_export_and_cpp_runtime(self) -> None:
+
         # A dense but non-contiguous written view: the copy made for the
         # write must preserve its layout and read its elements.
         kernel = self._kernel(
@@ -2142,17 +2472,22 @@ class LowerHelionTest(unittest.TestCase):
         for node in program.graph.nodes:
             if "helion_kernel_wrapper" in str(node.target):
                 node.meta["stack_trace"] = "probe-stack-trace"
-        with mock.patch.object(
-            BoundKernel, "autotune", side_effect=AssertionError("unexpected tuning")
-        ), mock.patch.object(
-            BoundKernel,
-            "__call__",
-            side_effect=AssertionError("unexpected Helion launch"),
-        ), mock.patch.object(
-            JITFunction, "run", side_effect=AssertionError("unexpected launch")
-        ), mock.patch.object(
-            helion_cute, "_capture_launch", wraps=helion_cute._capture_launch
-        ) as capture:
+        with (
+            mock.patch.object(
+                BoundKernel, "autotune", side_effect=AssertionError("unexpected tuning")
+            ),
+            mock.patch.object(
+                BoundKernel,
+                "__call__",
+                side_effect=AssertionError("unexpected Helion launch"),
+            ),
+            mock.patch.object(
+                JITFunction, "run", side_effect=AssertionError("unexpected launch")
+            ),
+            mock.patch.object(
+                helion_cute, "_capture_launch", wraps=helion_cute._capture_launch
+            ) as capture,
+        ):
             LowerHelionPass()(program)
         # A CuTe launch never goes through JITFunction.run; capturing the
         # launch (instead of calling the entrypoint with Helion's launcher)
@@ -2181,7 +2516,11 @@ class LowerHelionTest(unittest.TestCase):
         )
         torch.testing.assert_close(program.module()(x), x * 2)
 
-    def test_rejects_dynamic_kernel(self) -> None:
+    def test_dynamic_kernel_static_export(self) -> None:
+        # A kernel defined with static_shapes=False also lowers when the
+        # exported shapes happen to be static. CuTe kernels are compiled
+        # for one set of sizes, so the CuTe backend keeps requiring
+        # static_shapes=True.
         kernel = self._kernel(
             _add, helion.Config(block_sizes=[256]), static_shapes=False
         )
@@ -2192,7 +2531,467 @@ class LowerHelionTest(unittest.TestCase):
                 return kernel(x, x)
 
         program = torch.export.export(Model(), (x,), strict=True)
-        with self.assertRaisesRegex(NotImplementedError, "static_shapes=True"):
+        if self.BACKEND != "triton":
+            with self.assertRaisesRegex(NotImplementedError, "static_shapes=True"):
+                LowerHelionPass()(program)
+            return
+        LowerHelionPass()(program)
+        self.assertTrue(self._has_launch(program.graph))
+        self.assertFalse(
+            any("helion_kernel_wrapper" in str(n.target) for n in program.graph.nodes)
+        )
+        torch.testing.assert_close(program.module()(x), x * 2)
+
+    def test_dynamic_m_export_and_cpp_runtime(self) -> None:
+        # Prefill-style dynamic sequence length: one .pte, several
+        # values of M, checked against eager in the C++ runtime.
+        if self.BACKEND != "triton":
+            self.skipTest("dynamic shapes are supported on the Triton backend only")
+        from torch.export import Dim
+
+        kernel = self._kernel(
+            _add_2d, helion.Config(block_sizes=[16, 64]), static_shapes=False
+        )
+        x = torch.randn(64, 256, device="cuda")
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return kernel(x, x)
+
+        dynamic = {"x": {0: Dim("m", min=1, max=256)}}
+        largest = torch.randn(256, 256, device="cuda")
+        self._export_and_run(
+            Model(),
+            x,
+            x * 2,
+            expected_second=largest * 2,
+            dynamic_shapes=dynamic,
+            second_inputs=largest,
+        )
+        smallest = torch.randn(1, 256, device="cuda")
+        self._export_and_run(
+            Model(),
+            x,
+            x * 2,
+            expected_second=smallest * 2,
+            dynamic_shapes=dynamic,
+            second_inputs=smallest,
+        )
+
+    def test_attention_dynamic_m_export_and_cpp_runtime(self) -> None:
+        # _attention specializes only the static head_dim, so a dynamic
+        # sequence length lowers.
+        if self.BACKEND != "triton":
+            self.skipTest("dynamic shapes are supported on the Triton backend only")
+        from torch.export import Dim
+
+        kernel = self._kernel(
+            _attention,
+            helion.Config(block_sizes=[1, 64, 32], num_warps=4, num_stages=2),
+            static_shapes=False,
+        )
+        qkv = torch.randn(3, 2, 4, 256, 64, device="cuda", dtype=torch.float16)
+
+        class Model(torch.nn.Module):
+            def forward(self, qkv):
+                return kernel(qkv[0], qkv[1], qkv[2])
+
+        def expected(tensor):
+            return torch.nn.functional.scaled_dot_product_attention(
+                tensor[0].float(), tensor[1].float(), tensor[2].float()
+            )
+
+        larger = torch.randn(3, 2, 4, 300, 64, device="cuda", dtype=torch.float16)
+        self._export_and_run(
+            Model(),
+            qkv,
+            expected(qkv),
+            expected_second=expected(larger),
+            rtol=2e-2,
+            atol=2e-2,
+            dynamic_shapes={"qkv": {3: Dim("m", min=1, max=512)}},
+            second_inputs=larger,
+        )
+
+    def test_dynamic_inner_dim_export_and_cpp_runtime(self) -> None:
+        if self.BACKEND != "triton":
+            self.skipTest("dynamic shapes are supported on the Triton backend only")
+        from torch.export import Dim
+
+        kernel = self._kernel(
+            _add_2d, helion.Config(block_sizes=[16, 64]), static_shapes=False
+        )
+        x = torch.randn(64, 256, device="cuda")
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return kernel(x, x)
+
+        other = torch.randn(64, 499, device="cuda")
+        self._export_and_run(
+            Model(),
+            x,
+            x * 2,
+            expected_second=other * 2,
+            dynamic_shapes={"x": {1: Dim("n", min=1, max=512)}},
+            second_inputs=other,
+        )
+
+    def test_dynamic_read_static_write_export_and_cpp_runtime(self) -> None:
+        # Prefill writes a statically shaped KV cache from dynamic-M
+        # inputs: only written arguments must stay static.
+        if self.BACKEND != "triton":
+            self.skipTest("dynamic shapes are supported on the Triton backend only")
+        from torch.export import Dim
+
+        kernel = self._kernel(
+            _fill_from, helion.Config(block_sizes=[16, 64]), static_shapes=False
+        )
+        x = torch.randn(64, 64, device="cuda")
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("cache", torch.zeros(256, 64, device="cuda"))
+
+            def forward(self, x):
+                kernel(self.cache, x)
+                return self.cache
+
+        def filled(rows, total=256):
+            return torch.cat(
+                [rows, torch.zeros(total - rows.shape[0], 64, device="cuda")]
+            )
+
+        other = torch.randn(100, 64, device="cuda")
+        self._export_and_run(
+            Model(),
+            x,
+            filled(x + 1),
+            expected_second=filled(other + 1),
+            dynamic_shapes={"x": {0: Dim("m", min=1, max=256)}},
+            second_inputs=other,
+        )
+
+    def test_rejects_dynamic_written_argument(self) -> None:
+        if self.BACKEND != "triton":
+            self.skipTest("dynamic shapes are supported on the Triton backend only")
+        from torch.export import Dim
+
+        kernel = self._kernel(
+            _increment_2d, helion.Config(block_sizes=[16, 64]), static_shapes=False
+        )
+        x = torch.randn(64, 64, device="cuda")
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                y = x * 1
+                kernel(y)
+                return y
+
+        program = torch.export.export(
+            Model(),
+            (x,),
+            dynamic_shapes={"x": {0: Dim("m", min=1, max=256)}},
+            strict=True,
+        )
+        with self.assertRaisesRegex(
+            NotImplementedError, "dynamic shapes for written arguments"
+        ):
+            to_edge_transform_and_lower(
+                program,
+                partitioner=[
+                    CudaPartitioner(
+                        [CudaBackend.generate_method_name_compile_spec("forward")]
+                    )
+                ],
+            )
+
+    def test_guard_added_after_trace_is_rejected_before_splicing(self) -> None:
+        if self.BACKEND != "triton":
+            self.skipTest("dynamic shapes are supported on the Triton backend only")
+        from torch.export import Dim
+
+        kernel = self._kernel(
+            _add, helion.Config(block_sizes=[256]), static_shapes=False
+        )
+        x = torch.randn(64, device="cuda")
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return kernel(x, x)
+
+        program = torch.export.export(
+            Model(),
+            (x,),
+            dynamic_shapes={"x": {0: Dim("m", min=1, max=256)}},
+            strict=True,
+        )
+        real_trace = lower_helion._trace_helion_call
+
+        def trace_then_guard(node, *args, **kwargs):
+            result = real_trace(node, *args, **kwargs)
+            captured = lower_helion._read_captured_call(node)
+            fake = next(iter(captured.tensor_args.values())).meta["val"]
+            int(fake.shape[0])
+            return result
+
+        with (
+            mock.patch.object(
+                lower_helion, "_trace_helion_call", side_effect=trace_then_guard
+            ),
+            mock.patch.object(lower_helion, "_splice_traced_graph") as splice,
+        ):
+            with self.assertRaisesRegex(NotImplementedError, "assumes"):
+                LowerHelionPass()(program)
+        splice.assert_not_called()
+
+    def test_downstream_refresh_assumptions_stop_before_second_kernel(self) -> None:
+        if self.BACKEND != "triton":
+            self.skipTest("dynamic shapes are supported on the Triton backend only")
+        from torch.export import Dim
+
+        kernel = self._kernel(
+            _add, helion.Config(block_sizes=[256]), static_shapes=False
+        )
+
+        class Model(torch.nn.Module):
+            def forward(self, x, y):
+                return kernel(x, x) + 1, kernel(y, y)
+
+        for change, diagnostic in (
+            ("guard", "assumes"),
+            ("range", "changed the range"),
+        ):
+            with self.subTest(change=change):
+                program = torch.export.export(
+                    Model(),
+                    (torch.randn(64, device="cuda"), torch.randn(32, device="cuda")),
+                    dynamic_shapes={
+                        "x": {0: Dim("m", min=2, max=256)},
+                        "y": {0: Dim("n", min=2, max=256)},
+                    },
+                    strict=True,
+                )
+                size = (
+                    next(n for n in program.graph.nodes if n.name == "y")
+                    .meta["val"]
+                    .shape[0]
+                )
+                env = size.node.shape_env
+                real_refresh = lower_helion._refresh_view_fakes
+
+                def refresh_then_specialize(
+                    *args,
+                    real_refresh=real_refresh,
+                    change=change,
+                    size=size,
+                    env=env,
+                    **kwargs,
+                ):
+                    result = real_refresh(*args, **kwargs)
+                    if kwargs.get("seeds"):
+                        if change == "guard":
+                            int(size)
+                        else:
+                            env.constrain_symbol_range(
+                                size.node.expr, compiler_min=2, compiler_max=64
+                            )
+                    return result
+
+                with (
+                    mock.patch.object(
+                        lower_helion,
+                        "_refresh_view_fakes",
+                        side_effect=refresh_then_specialize,
+                    ),
+                    mock.patch.object(
+                        lower_helion,
+                        "_trace_helion_call",
+                        wraps=lower_helion._trace_helion_call,
+                    ) as trace,
+                    self.assertRaisesRegex(
+                        NotImplementedError,
+                        f"Downstream fake layout replay {diagnostic}",
+                    ) as failed,
+                ):
+                    LowerHelionPass()(program)
+                trace.assert_called_once()
+                self.assertFalse(getattr(failed.exception, "__notes__", ()))
+
+    def test_generated_scaled_index_near_int32_boundary(self) -> None:
+        n_max = (2**31 - 1) // 3 + 1 - 86
+        # The old widest-block margin fits, but the indirectly scaled tail does not.
+        self.assertLess(3 * (n_max - 1) + 1 + 255, 2**31)
+        self.assertGreaterEqual(3 * (math.ceil(n_max / 256) * 256 - 1), 2**31)
+        self._check_generated_int32_boundary(_scaled_tile_index, n_max, scaled=True)
+
+    def test_generated_shifted_index_near_int32_boundary(self) -> None:
+        n_max = 2**31 - 130
+        # The origin + lane wraps before the user index subtracts the origin.
+        self.assertEqual(129 + math.ceil(n_max / 128) * 128 - 1, 2**31)
+        self._check_generated_int32_boundary(_shifted_tile_index, n_max, scaled=False)
+
+    def _check_generated_int32_boundary(self, fn, n_max, *, scaled) -> None:
+        if self.BACKEND != "triton":
+            self.skipTest("dynamic shapes are supported on the Triton backend only")
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        def make_launch_recorder(launches):
+            def capture_launch(device, grid, *args, **kwargs):
+                launches.append((device, grid, args, kwargs))
+
+            return capture_launch
+
+        block_size = 256 if scaled else 128
+        for bound in (n_max - block_size, n_max):
+            with self.subTest(bound=bound):
+                env = ShapeEnv()
+                mode = FakeTensorMode(shape_env=env, static_shapes=False)
+                size = mode.from_tensor(torch.empty(257)).shape[0]
+                env.constrain_symbol_range(
+                    size.node.expr, compiler_min=2, compiler_max=bound
+                )
+                with mode:
+                    x = torch.empty(3 * size - 2 if scaled else size, device="cuda")
+                    args = (x, torch.empty(size, device="cuda")) if scaled else (x,)
+                config = helion.Config(block_sizes=[block_size])
+                kernel = self._kernel(fn, config, static_shapes=False)
+                source = kernel.bind(args).to_code(config)
+                lower_helion._check_index_range(kernel, list(args))
+                entry = getattr(lower_helion.PyCodeCache.load(source), kernel.name)
+                launches = []
+                capture_launch = make_launch_recorder(launches)
+
+                with mode:
+                    entry(*args, _launcher=capture_launch)
+                self.assertEqual(len(launches), 1)
+                if bound < n_max:
+                    lower_helion._check_triton_index_arithmetic(*launches[0])
+                else:
+                    with self.assertRaisesRegex(
+                        NotImplementedError, "exceeds signed int32"
+                    ):
+                        lower_helion._check_triton_index_arithmetic(*launches[0])
+
+    def test_index_range_check_receives_launch_operands(self) -> None:
+        if self.BACKEND != "triton":
+            self.skipTest("dynamic shapes are supported on the Triton backend only")
+        from torch.export import Dim
+
+        kernel = self._kernel(
+            _add_2d,
+            helion.Config(block_sizes=[16, 64], flatten_loops=[True]),
+            static_shapes=False,
+        )
+        x = torch.randn(64, 256, device="cuda")
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return kernel(x, x)
+
+        program = torch.export.export(
+            Model(),
+            (x,),
+            dynamic_shapes={"x": {0: Dim("m", min=1, max=256)}},
+            strict=True,
+        )
+        with mock.patch.object(
+            lower_helion,
+            "_check_index_range",
+            wraps=lower_helion._check_index_range,
+        ) as check:
+            LowerHelionPass()(program)
+        self.assertTrue(check.called)
+        for call in check.call_args_list:
+            tensors = call.args[1]
+            self.assertTrue(tensors)
+            self.assertTrue(
+                any(
+                    not isinstance(size, int)
+                    for tensor in tensors
+                    for size in tensor.shape
+                )
+            )
+
+    def test_dynamic_int64_kernel_lowers_and_runs(self) -> None:
+        if self.BACKEND != "triton":
+            self.skipTest("dynamic shapes are supported on the Triton backend only")
+        from torch.export import Dim
+
+        kernel = self._kernel(
+            _add_2d,
+            helion.Config(block_sizes=[16, 64]),
+            static_shapes=False,
+            index_dtype=torch.int64,
+        )
+        x = torch.randn(64, 256, device="cuda")
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return kernel(x, x)
+
+        program = torch.export.export(
+            Model(),
+            (x,),
+            dynamic_shapes={"x": {0: Dim("m", min=1, max=256)}},
+            strict=True,
+        )
+        LowerHelionPass()(program)
+        torch.testing.assert_close(program.module()(x), x * 2)
+        larger = torch.randn(256, 256, device="cuda")
+        torch.testing.assert_close(program.module()(larger), larger * 2)
+
+    def test_rejects_specialized_dynamic_size(self) -> None:
+        if self.BACKEND != "triton":
+            self.skipTest("dynamic shapes are supported on the Triton backend only")
+        from torch.export import Dim
+
+        kernel = self._kernel(
+            _add_specialized_m, helion.Config(block_sizes=[256]), static_shapes=False
+        )
+        x = torch.randn(64, device="cuda")
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return kernel(x, x)
+
+        program = torch.export.export(
+            Model(),
+            (x,),
+            dynamic_shapes={"x": {0: Dim("m", min=1, max=256)}},
+            strict=True,
+        )
+        with self.assertRaises(TypeError) as caught:
+            LowerHelionPass()(program)
+        self.assertTrue(
+            any(
+                "hl.specialize" in note
+                for note in getattr(caught.exception, "__notes__", [])
+            )
+        )
+
+    def test_rejects_dynamic_shapes_for_static_kernel(self) -> None:
+        if self.BACKEND != "triton":
+            self.skipTest("dynamic shapes are supported on the Triton backend only")
+        from torch.export import Dim
+
+        kernel = self._kernel(
+            _add, helion.Config(block_sizes=[256]), static_shapes=True
+        )
+        x = torch.randn(64, device="cuda")
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return kernel(x, x)
+
+        program = torch.export.export(
+            Model(),
+            (x,),
+            dynamic_shapes={"x": {0: Dim("m", min=1, max=256)}},
+            strict=True,
+        )
+        with self.assertRaisesRegex(NotImplementedError, "static_shapes=False"):
             LowerHelionPass()(program)
 
     def test_rejects_mutation_clone_layout_change(self) -> None:

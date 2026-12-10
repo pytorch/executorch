@@ -180,6 +180,7 @@ fbcode_target(
     deps = [
         "//caffe2:torch",
         "//executorch/exir/dialects:lib",
+        "fbsource//third-party/pypi/sympy:sympy",
     ],
 )
 
