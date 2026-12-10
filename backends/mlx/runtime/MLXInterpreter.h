@@ -1130,11 +1130,15 @@ exec_gather(const GatherNode& n, ExecutionState& st, StreamOrDevice s) {
   Shape slice_sizes(n.slice_sizes.begin(), n.slice_sizes.end());
   check_allocation_bounded(slice_sizes, x.dtype(), "gather");
 
-  // Clamped like ScatterNode: mlx::gather checks neither the index values nor
-  // where a slice ends, and either one out of range would read outside x. The
-  // handler always emits a slice of size 1 on each indexed axis.
+  // Clamped like ScatterNode: mlx::gather checks each slice size against its
+  // axis, but not the index values, so a bad index would read outside x. The
+  // clamp only keeps the start of a slice inside x, so a slice on an indexed
+  // axis must have size 1, which the handler always emits.
   std::vector<array> indices;
   indices.reserve(n.indices.size());
+  // The index tensors broadcast together, so one empty index means nothing is
+  // read. It is found before the loop below, so that an empty axis before the
+  // empty index does not throw.
   bool reads_nothing = false;
   for (auto tid : n.indices) {
     reads_nothing = reads_nothing || st.const_tensor_ref(tid).size() == 0;
