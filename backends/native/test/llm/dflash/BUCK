@@ -1,5 +1,7 @@
 load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
-load("@fbsource//xplat/executorch/backends/native/runtime/engine:targets.bzl", "CPU_COMPAT")
+load("@fbcode_macros//build_defs/lib:re_test_utils.bzl", "re_test_utils")
+load("@fbsource//third-party/llama.cpp:ggml_ci.bzl", "ggml_ci_labels")
+load("@fbsource//xplat/executorch/backends/native/runtime/engine:targets.bzl", "CPU_COMPAT", "HIP_COMPAT")
 load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 
 oncall("executorch")
@@ -23,16 +25,48 @@ fbcode_target(
     visibility = ["PUBLIC"],
 )
 
+_SRCS = [
+    "test_native_dflash_drafter.cpp",
+    "test_native_dflash_executor.cpp",
+]
+
+[
+    runtime.export_file(
+        name = src,
+        src = src,
+        visibility = ["PUBLIC"],
+    )
+    for src in _SRCS
+]
+
+_DEPS = [
+    "//executorch/backends/native/llm/batching:native_executor",
+    "//executorch/backends/native/llm/dflash:native_dflash_drafter",
+    "//executorch/backends/native/llm/dflash:native_dflash_executor",
+    "//executorch/backends/native/runtime/deserialize:package",
+    "//executorch/runtime/platform:platform",
+]
+
 fbcode_target(
     _kind = runtime.cxx_test,
     name = "native_dflash_test",
-    srcs = ["test_native_dflash_drafter.cpp"],
+    srcs = _SRCS,
     env = {"ET_NATIVE_DFLASH_FIXTURES": "$(location :dflash_fixtures)"},
-    deps = [
-        "//executorch/backends/native/llm/batching:native_executor",
-        "//executorch/backends/native/llm/dflash:native_dflash_drafter",
-        "//executorch/backends/native/runtime/engine:ggml_engine_cpu",
-        "//executorch/runtime/platform:platform",
-    ],
+    deps = _DEPS + ["//executorch/backends/native/runtime/engine:ggml_engine_cpu"],
     **CPU_COMPAT
+)
+
+# The same tests on the ggml HIP engine.
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "native_dflash_test_hip",
+    srcs = _SRCS,
+    env = {
+        "ET_NATIVE_DFLASH_DEVICE": "gpu",
+        "ET_NATIVE_DFLASH_FIXTURES": "$(location :dflash_fixtures)",
+    },
+    labels = ggml_ci_labels("hip"),
+    remote_execution = re_test_utils.remote_execution(platform = "amd-gpu", subplatform = "MI300"),
+    deps = _DEPS + ["//executorch/backends/native/runtime/engine:ggml_engine_hip"],
+    **HIP_COMPAT
 )
