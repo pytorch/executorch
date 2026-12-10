@@ -121,7 +121,6 @@ def _run_delegated_executorch_program(
 ) -> tuple[ExportedProgram, str, list[InputQuantizationSpec] | None]:
     input_quant_spec = None
     try:
-        # The partitioned graph is saved by the `NeutronPartitioner` itself, because `intermediates_dir` is set.
         delegated_program = to_quantized_executorch_program(
             model,
             input_spec,

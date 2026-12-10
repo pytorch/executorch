@@ -403,7 +403,7 @@ class NeutronPartitioner(Partitioner):
         json_file = os.path.join(
             intermediates_dir, f"model_partitioned_{self._partition_call_count}.json"
         )
-        visualize_with_clusters(exported_program, json_file, reuse_server=False)
+        visualize_with_clusters(exported_program, json_file)
         logger.info(f"The partitioned graph was saved to `{json_file}`.")
 
     @staticmethod

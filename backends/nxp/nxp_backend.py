@@ -224,11 +224,16 @@ def get_compile_spec_bool_value(
 
     :param compile_specs: Compile specs to search through.
     :param key: Key of the compile spec to look for.
-    :param default: Value to use when the compile spec is not present.
+    :param default: Value to use when the compile spec is not present or does not hold a boolean.
     :return: The boolean value of the compile spec.
     """
-    value = get_compile_spec_value(compile_specs, key)
-    return default if value is None else value == "True"
+    match get_compile_spec_value(compile_specs, key):
+        case "True":
+            return True
+        case "False":
+            return False
+        case _:
+            return default
 
 
 @contextmanager
@@ -302,7 +307,12 @@ class NeutronBackend(BackendDetails):
         if intermediates_dir is not None:
             # The directory should already exist, because `NeutronPartitioner.partition()` runs first and creates it.
             # Defensive measure: Created here as well.
-            os.makedirs(intermediates_dir, exist_ok=True)
+            try:
+                os.makedirs(intermediates_dir, exist_ok=True)
+            except OSError as e:
+                raise type(e)(
+                    f"{e} `intermediates_dir` is not a directory path."
+                ) from e
 
         for node in edge_program.graph.nodes:
             if node.op == "call_function":
