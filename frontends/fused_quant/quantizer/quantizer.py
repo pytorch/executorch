@@ -354,17 +354,27 @@ class ScalarBinaryQuantizer(OpQuantizer):
             activation_names=("input",),
             node_filter=node_filter,
         )
-        self.tensor_op: OpOverload = scalar_op.overloadpacket.Tensor
 
     def transform_for_annotation(self, model: fx.GraphModule) -> fx.GraphModule:
-        modified = False
-        for node in model.graph.find_nodes(op="call_function", target=self.tensor_op):
+        return rewrite_scalar_binary_ops(model, (self.op,))
+
+
+def rewrite_scalar_binary_ops(
+    model: fx.GraphModule, scalar_ops: Iterable[OpOverload]
+) -> fx.GraphModule:
+    """Retarget each binary ``.Tensor`` node whose ``other`` is a Python scalar
+    to the ``.Scalar`` overload of its op in ``scalar_ops``."""
+    modified = False
+    for scalar_op in scalar_ops:
+        for node in model.graph.find_nodes(
+            op="call_function", target=scalar_op.overloadpacket.Tensor
+        ):
             if arg1_is_scalar(node):
-                node.target = self.op
+                node.target = scalar_op
                 modified = True
-        if modified:
-            model.recompile()
-        return model
+    if modified:
+        model.recompile()
+    return model
 
 
 _PER_CHANNEL_QSCHEMES = (torch.per_channel_affine, torch.per_channel_symmetric)
