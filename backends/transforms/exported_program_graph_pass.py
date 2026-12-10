@@ -4,7 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 
 from collections.abc import Callable
-from typing import cast, Protocol, runtime_checkable
+from typing import cast, Protocol
 
 from executorch.exir import ExportedProgram
 from executorch.exir._program_utils import _get_updated_graph_signature
@@ -17,7 +17,6 @@ from torch.fx import GraphModule
 from torch.fx.passes.infra.pass_base import PassResult
 
 
-@runtime_checkable
 class _ProgramOwningGraphPass(Protocol):
     exported_program: ExportedProgram
 
@@ -42,12 +41,16 @@ class ExportedProgramGraphPassAdapter(ExportedProgramPassBase):
         self.__name__ = graph_pass_name(graph_pass)
 
     def call(self, exported_program: ExportedProgram) -> ExportedProgramPassResult:
+        # Runtime protocol checks use static lookup and miss attributes
+        # forwarded by graph-pass proxies.
         program_owner = (
-            self.graph_pass
-            if isinstance(self.graph_pass, _ProgramOwningGraphPass)
+            cast(_ProgramOwningGraphPass, self.graph_pass)
+            if hasattr(self.graph_pass, "exported_program")
             else None
         )
-        previous_program = program_owner.exported_program if program_owner else None
+        previous_program = (
+            program_owner.exported_program if program_owner is not None else None
+        )
         if program_owner is not None:
             program_owner.exported_program = exported_program
         try:
