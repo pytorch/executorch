@@ -7,6 +7,7 @@
 # pyre-unsafe
 
 import copy
+import operator
 import unittest
 from typing import Any, Dict
 from unittest.mock import patch
@@ -482,6 +483,22 @@ class TestProgramManagers(unittest.TestCase):
             to_edge(
                 export(Cond(), (torch.tensor(True), torch.ones(1), torch.tensor(1.25)))
             )
+
+    def test_int_sym_and_or_rejected(self):
+        # The runtime's sym_and and sym_or kernels only take bools.
+        def model(sym_op):
+            class M(torch.nn.Module):
+                def forward(self, x):
+                    return x + torch.sym_float(sym_op(x.shape[0], 6))
+
+            return M()
+
+        for sym_op in (operator.and_, operator.or_):
+            ep = export(
+                model(sym_op), (torch.ones(4),), dynamic_shapes=({0: Dim("n")},)
+            )
+            with self.assertRaisesRegex(SpecViolationError, "only supports bool"):
+                to_edge(ep)
 
     def test_data_dependent(self):
         with torch.library._scoped_library("mylib", "FRAGMENT") as lib:

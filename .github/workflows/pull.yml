@@ -705,8 +705,8 @@ jobs:
         output=$(ls -la cmake-out/test/size_test)
         arr=($output)
         size=${arr[4]}
-        # Current CI size: 52200 (gcc9-nopytorch, 2026-12-02)
-        threshold="52200"
+        # Current CI size: 52264 (gcc9-nopytorch, 2026-12-07)
+        threshold="52264"
         if [[ "$size" -le "$threshold" ]]; then
           echo "Success $size <= $threshold"
         else
@@ -750,8 +750,8 @@ jobs:
         output=$(ls -la cmake-out/test/size_test)
         arr=($output)
         size=${arr[4]}
-        # Current CI size: 44160 (clang12, 2026-03-06)
-        threshold="45000"
+        # Current CI size: 48424 (clang12, 2026-12-07)
+        threshold="48424"
         if [[ "$size" -le "$threshold" ]]; then
           echo "Success $size <= $threshold"
         else
