@@ -58,7 +58,7 @@
     {%- set nsns = namespace(seen=[]) -%}
     {%- for tool in tools -%}
         {%- set fn = tool.function if tool.function is defined else tool -%}
-        {%- set tns = fn.name.split('.')[0] -%}
+        {%- set tns = fn.name.split('.')[0] if '.' in fn.name else '' -%}
         {%- if tns not in nsns.seen -%}
             {%- set nsns.seen = nsns.seen + [tns] -%}
         {%- endif -%}
@@ -73,9 +73,15 @@
         {{- '\n{"name": ' + (fn.name | tojson) + ', "description": ' + (fn.description | default('') | tojson) + ', "parameters": ' + (fn.parameters | default({'type': 'object', 'properties': {}}) | tojson) + '}' -}}
     {%- endfor -%}
     {{- '\n\nHere\'s an example of how to call a function in the tool set:\n' -}}
-    {{- '(If the tool namespace is not specified, invoke the function directly as `example_function_name` rather than `example_tool_name.example_function_name`)\n\n' -}}
-    {{- 'to=example_tool_name.example_function_name\n\n' -}}
-    {{- '<atem:function_calls>\n<atem:invoke name="example_tool_name.example_function_name">\n' -}}
+    {%- set example = 'example_function_name' -%}
+    {%- if nsns.seen != [''] -%}
+        {%- set example = 'example_tool_name.example_function_name' -%}
+        {{- '(If the tool namespace is not specified, invoke the function directly as `example_function_name` rather than `example_tool_name.example_function_name`)\n\n' -}}
+    {%- else -%}
+        {{- '\n' -}}
+    {%- endif -%}
+    {{- 'to=' ~ example ~ '\n\n' -}}
+    {{- '<atem:function_calls>\n<atem:invoke name="' ~ example ~ '">\n' -}}
     {{- '<atem:parameter name="example_parameter_1">value_1</atem:parameter>\n' -}}
     {{- '<atem:parameter name="example_parameter_2">This is the value for the second parameter\nthat can span\n"multiple" lines\n</atem:parameter>\n' -}}
     {{- '</atem:invoke>\n</atem:function_calls>' -}}
@@ -85,17 +91,15 @@
     {{- 'Reasoning strength: ' + rs + '.' -}}
 {%- endmacro -%}
 {%- macro render_system_meta(tools) -%}
-    {%- set rns = namespace(recipients=['"self"'], nslist=[]) -%}
+    {%- set rns = namespace(recipients=['"self"']) -%}
     {%- if tools -%}
         {%- for tool in tools -%}
             {%- set fn = tool.function if tool.function is defined else tool -%}
-            {%- set tns = fn.name.split('.')[0] -%}
-            {%- if tns not in rns.nslist -%}
-                {%- set rns.nslist = rns.nslist + [tns] -%}
+            {%- set name = fn.name.split('.')[0] ~ '.*' if '.' in fn.name else fn.name -%}
+            {%- set recipient = name | tojson -%}
+            {%- if recipient not in rns.recipients -%}
+                {%- set rns.recipients = rns.recipients + [recipient] -%}
             {%- endif -%}
-        {%- endfor -%}
-        {%- for tns in rns.nslist -%}
-            {%- set rns.recipients = rns.recipients + ['"' + tns + '.*"'] -%}
         {%- endfor -%}
     {%- endif -%}
     {%- set rns.recipients = rns.recipients + ['"user"'] -%}

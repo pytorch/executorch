@@ -272,6 +272,12 @@ model, or runtime pybind. Data plane (C++): a worker process that owns all model
 all token stepping and KV mutation; it speaks one JSON object per line on
 stdin/stdout.
 
+Model adapters that use a different tool spelling in prompts can call
+`chat_template.format_tool_names(messages, tools, format_name=...)`. It applies
+one mapping to declarations, assistant calls, and named tool results, rejects
+collisions, and leaves the client’s messages and schemas untouched. The generic
+server does not impose a naming convention.
+
 The legacy JSONL protocol — `generate` / `open` / `close` / `reset` ops, the `prompt` /
 `prompt_segments` prompt forms, warm-resume stats, and `generated_token_ids` — is
 defined in `cpp/worker_loop.h` (the worker side, the canonical reference) and

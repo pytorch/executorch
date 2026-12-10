@@ -13,6 +13,9 @@ it once into complete OpenAI tool_calls; parse failures degrade to visible text.
 import json
 
 import pytest
+from executorch.examples.llm_server.python.chat_template import format_tool_names
+from executorch.examples.llm_server.python.errors import APIError
+from executorch.examples.llm_server.python.protocol import ChatMessage
 
 WEATHER_TOOLS = [
     {
@@ -20,6 +23,47 @@ WEATHER_TOOLS = [
         "function": {"name": "get_weather", "parameters": {"type": "object"}},
     }
 ]
+
+
+def test_format_tool_names_updates_only_structural_fields():
+    name = "get_weather"
+    arguments = '{"city":"get_weather"}'
+    messages = [
+        ChatMessage(
+            role="assistant",
+            content=name,
+            tool_calls=[
+                {
+                    "id": "call1",
+                    "type": "function",
+                    "function": {"name": name, "arguments": arguments},
+                }
+            ],
+        ),
+        ChatMessage(role="tool", name=name, tool_call_id="call1", content=name),
+    ]
+    original = [m.model_dump() for m in messages]
+    history, tools = format_tool_names(messages, WEATHER_TOOLS, format_name=str.upper)
+    assert (
+        tools[0]["function"]["name"]
+        == history[0].tool_calls[0].function.name
+        == history[1].name
+        == name.upper()
+    )
+    assert history[1].tool_call_id == "call1"
+    assert history[0].tool_calls[0].function.arguments == arguments
+    assert history[0].content == history[1].content == name
+    assert original == [m.model_dump() for m in messages]
+    assert WEATHER_TOOLS[0]["function"]["name"] == name
+
+
+def test_format_tool_names_rejects_collisions():
+    tools = [
+        {"type": "function", "function": {"name": name}}
+        for name in ("temperature", "Temperature")
+    ]
+    with pytest.raises(APIError, match="Ambiguous tool names"):
+        format_tool_names([], tools, format_name=str.lower)
 
 
 def _call_text(name, args):
