@@ -1115,21 +1115,19 @@ jobs:
     # Changes outside Arm can remove providers or dependencies used by Arm tests.
     name: test-arm-backend-buck-declarations
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 2
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Test Buck CI scripts
-        run: python -m unittest discover -s .ci/scripts/tests -p 'test_arm_buck_*.py'
       - name: Check changed Arm Python declarations
         env:
-          BASE_REVISION: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE_REVISION: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
         run: backends/arm/test/test_arm_backend.sh test_buck_declarations
 
   test-arm-backend-no-driver:

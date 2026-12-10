@@ -14,8 +14,10 @@ def define_vela_tests():
     if runtime.is_oss:
         runtime.cxx_test(
             name = "vela_external_blocks_test",
-            srcs = ["vela_external_blocks_test.cpp"],
-            compiler_flags = ["-DEXECUTORCH_ARM_VELA_TEST_NO_GLOBAL_INIT"],
+            srcs = [
+                "vela_external_blocks_test.cpp",
+                "vela_test_main.cpp",
+            ],
             deps = [
                 "//executorch/backends/arm/runtime:vela_bin_stream",
                 "//executorch/runtime/core:core",

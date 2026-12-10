@@ -8,6 +8,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,9 @@ TARGET = "//backends/arm/test/vela:vela_external_blocks_test"
 CASES = ["VelaTests.First", "VelaTests.Second", "OtherTests.Third"]
 
 
+@unittest.skipUnless(
+    sys.platform != "win32" and shutil.which("bash"), "requires POSIX Bash"
+)
 class ArmBuckRunnerTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

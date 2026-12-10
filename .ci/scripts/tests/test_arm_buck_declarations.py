@@ -186,17 +186,17 @@ class DeclarationTests(unittest.TestCase):
             )
         )
 
-    def test_internal_branch_is_not_union_of_incompatible_deps(self):
+    def test_oss_branch_is_not_union_of_incompatible_deps(self):
         files = fixture()
         files[BUCK] = library(
             "arm_tester_lib",
             'glob(["tester/*.py"])',
-            '["//executorch/exir:umbrella"] if runtime.is_oss else []',
+            '["//executorch/exir:umbrella"] if not runtime.is_oss else []',
         )
         issues = analyze(Snapshot(files))
         self.assertTrue(any(i.kind == "missing dependency" for i in issues))
         files[BUCK] = files[BUCK].replace(
-            "if runtime.is_oss else", "if not runtime.is_oss else"
+            "if not runtime.is_oss else", "if runtime.is_oss else"
         )
         self.assertEqual(set(), analyze(Snapshot(files)))
 
@@ -395,7 +395,7 @@ class DeclarationTests(unittest.TestCase):
     def test_short_circuit_condition_does_not_reject_valid_declarations(self):
         files = fixture()
         files[BUCK] = (
-            'if not runtime.is_oss or native.read_config("mode", "value"):\n'
+            'if runtime.is_oss or native.read_config("mode", "value"):\n'
             + "    "
             + files[BUCK]
         )
@@ -404,8 +404,8 @@ class DeclarationTests(unittest.TestCase):
     def test_only_active_local_or_imported_helpers_create_providers(self):
         for imported in (False, True):
             for condition, active in (
-                ("runtime.is_oss", False),
-                ("not runtime.is_oss", True),
+                ("runtime.is_oss", True),
+                ("not runtime.is_oss", False),
             ):
                 with self.subTest(imported=imported, condition=condition):
                     files = fixture()
@@ -425,7 +425,7 @@ class DeclarationTests(unittest.TestCase):
                         library("umbrella", "[]", '[":schema"]')
                         + f"if {condition}:\n    {call}\n"
                     )
-                    declarations = Declarations(Snapshot(files))
+                    declarations = Declarations(Snapshot(files), is_oss=True)
                     self.assertEqual(
                         active, declarations.get("//executorch/exir:schema") is not None
                     )
@@ -452,26 +452,26 @@ class DeclarationTests(unittest.TestCase):
                     files[SCOPE + "/helpers.bzl"] = helper
                 else:
                     files[BUCK] += helper
-                files[BUCK] += "if runtime.is_oss:\n    define_oss()\n"
+                files[BUCK] += "if not runtime.is_oss:\n    define_oss()\n"
                 self.assertEqual(set(), analyze(Snapshot(files)))
 
-    def test_nested_local_helper_calls_preserve_internal_branch(self):
+    def test_nested_local_helper_calls_preserve_oss_branch(self):
         files = fixture()
         files["exir/BUCK"] = (
             "def define_schema():\n    "
             + library("schema", '["schema.py"]')
             + "def define_all():\n    "
             + library("umbrella", "[]", '[":schema"]')
-            + "    if not runtime.is_oss:\n        define_schema()\n"
+            + "    if runtime.is_oss:\n        define_schema()\n"
             + "fbcode_target(_kind=define_all)\n"
         )
         self.assertEqual(set(), analyze(Snapshot(files)))
 
-    def test_parameterized_helpers_fail_clearly_only_when_called(self):
+    def test_parameterized_helpers_warn_clearly_only_when_called(self):
         for imported in (False, True):
             for condition, active in (
-                ("runtime.is_oss", False),
-                ("not runtime.is_oss", True),
+                ("runtime.is_oss", True),
+                ("not runtime.is_oss", False),
             ):
                 with self.subTest(imported=imported, condition=condition):
                     before = fixture()
@@ -496,6 +496,7 @@ class DeclarationTests(unittest.TestCase):
                         self.assertTrue(
                             any(
                                 issue.kind == "cannot validate"
+                                and issue.severity == "warning"
                                 and "parameterized declaration helper: declare"
                                 in issue.detail
                                 for issue in issues
@@ -683,9 +684,9 @@ class DeclarationTests(unittest.TestCase):
         self.assertEqual(1, len(issues))
         self.assertEqual(helper, next(iter(issues)).source)
 
-    def test_similar_sibling_package_is_outside_arm_test_scope(self):
+    def test_similar_sibling_package_is_outside_arm_scope(self):
         files = fixture()
-        package = SCOPE + "_other"
+        package = "backends/arm_other"
         files[package + "/BUCK"] = library("lib", "choose_sources()")
         files[package + "/module.py"] = "from executorch.missing import value\n"
         self.assertEqual(set(), analyze(Snapshot(files)))
@@ -732,7 +733,8 @@ class DeclarationTests(unittest.TestCase):
         self.assertTrue(
             any(
                 i.kind == "cannot validate"
-                and "unsupported declaration loop" in i.detail
+                and i.subject == "executorch.missing"
+                and i.source == SCOPE + "/extra.py"
                 for i in issues
             )
         )
@@ -811,7 +813,7 @@ class DeclarationTests(unittest.TestCase):
             (issue.kind, issue.source, issue.severity),
         )
 
-    def test_nested_oss_test_registration_does_not_check_oss_dependencies(self):
+    def test_nested_oss_test_registration_also_checks_oss_dependencies(self):
         before = fixture()
         source = SCOPE + "/unit/test_oss.py"
         build_file = SCOPE + "/unit/BUCK"
@@ -822,7 +824,12 @@ class DeclarationTests(unittest.TestCase):
             "if runtime.is_oss:\n"
             '    runtime.python_test(name="oss", srcs=["test_oss.py"], deps=choose_deps())\n'
         )
-        self.assertEqual(set(), analyze(Snapshot(before)))
+        baseline = analyze(Snapshot(before))
+        self.assertEqual(1, len(baseline))
+        issue = next(iter(baseline))
+        self.assertEqual("warning", issue.severity)
+        self.assertEqual(build_file, issue.source)
+        self.assertIn("choose_deps()", issue.detail)
         after = dict(before)
         after[build_file] = ""
         issues = regressions(before, after)
@@ -967,7 +974,7 @@ class DeclarationTests(unittest.TestCase):
     def test_lazy_external_package_errors_keep_the_original_cause(self):
         declarations = (
             (
-                'for name in ["schema"]:\n'
+                "for name in choose_names():\n"
                 '    runtime.python_library(name=name, srcs=["schema.py"])\n',
                 "unsupported declaration loop",
             ),
@@ -1066,7 +1073,7 @@ class DeclarationTests(unittest.TestCase):
         files = fixture()
         files[BUCK] = library("arm_tester_lib", '["tester/runner.py"]')
         files["exir/BUCK"] += (
-            'for name in ["other"]:\n'
+            "for name in choose_names():\n"
             "    runtime.python_library(name=name, srcs=[])\n"
         )
         issues = analyze(Snapshot(files))
@@ -1079,7 +1086,7 @@ class DeclarationTests(unittest.TestCase):
             any(i.source == "exir/BUCK" and i.severity == "warning" for i in issues)
         )
 
-    def test_unsupported_arm_provider_outside_test_scope_still_fails(self):
+    def test_unsupported_arm_provider_outside_test_scope_warns(self):
         files = fixture()
         files[TESTER] = "from executorch.backends.arm.provider import value\n"
         files["backends/arm/BUCK"] = library("provider", "choose_sources()")
@@ -1089,7 +1096,7 @@ class DeclarationTests(unittest.TestCase):
             any(
                 i.source == "backends/arm/BUCK"
                 and "choose_sources()" in i.detail
-                and i.severity == "error"
+                and i.severity == "warning"
                 for i in issues
             )
         )
@@ -1111,7 +1118,7 @@ class DeclarationTests(unittest.TestCase):
         self.assertEqual(set(), new)
         self.assertGreater(unchanged, 0)
 
-    def test_warning_becoming_proven_missing_dependency_is_new_error(self):
+    def test_warning_becoming_proven_missing_dependency_stays_baselined(self):
         before = fixture()
         before["exir/BUCK"] = library("umbrella", "[]", "choose_deps()") + library(
             "schema", '["schema.py"]'
@@ -1121,11 +1128,15 @@ class DeclarationTests(unittest.TestCase):
             "schema", '["schema.py"]'
         )
         issues = regressions(before, after)
-        self.assertEqual(1, len(issues))
-        issue = next(iter(issues))
-        self.assertEqual("missing dependency", issue.kind)
-        self.assertEqual("error", issue.severity)
-        self.assertEqual("executorch.exir.schema", issue.subject)
+        self.assertEqual(set(), issues)
+        self.assertTrue(
+            any(
+                issue.kind == "missing dependency"
+                and issue.severity == "error"
+                and issue.subject == "executorch.exir.schema"
+                for issue in analyze(Snapshot(after))
+            )
+        )
 
     def test_cli_reports_warnings_without_failing_and_still_fails_errors(self):
         before = fixture()
@@ -1328,7 +1339,7 @@ class DeclarationTests(unittest.TestCase):
                 self.assertTrue(
                     any(
                         i.kind == "cannot validate"
-                        and i.severity == "error"
+                        and i.severity == "warning"
                         and i.source == BUCK
                         and "values += choose_values()" in i.detail
                         for i in analyze(Snapshot(files))
@@ -1499,7 +1510,7 @@ class DeclarationTests(unittest.TestCase):
                 self.assertEqual(1, len(declarations))
                 issue = declarations[0]
                 self.assertEqual("cannot validate", issue.kind)
-                self.assertEqual("error", issue.severity)
+                self.assertEqual("warning", issue.severity)
                 self.assertEqual(attribute + ": choose_new()", issue.subject)
 
     def test_unsupported_expression_identity_ignores_lines_and_spacing(self):
@@ -1539,7 +1550,7 @@ class DeclarationTests(unittest.TestCase):
                     self.assertEqual(1, len(issues))
                     issue = next(iter(issues))
                     self.assertEqual("cannot validate", issue.kind)
-                    self.assertEqual("error", issue.severity)
+                    self.assertEqual("warning", issue.severity)
                     self.assertIn("conditional declaration", issue.detail)
                     self.assertIn(
                         f"{attribute} {operator} "
@@ -1737,7 +1748,7 @@ class MutationProvenanceTests(unittest.TestCase):
                 self.assertTrue(
                     any(
                         issue.kind == "cannot validate"
-                        and issue.severity == "error"
+                        and issue.severity == "warning"
                         and "unsupported nested mutation: print(srcs." in issue.detail
                         for issue in issues
                     )
@@ -1779,7 +1790,7 @@ class MutationProvenanceTests(unittest.TestCase):
                 self.assertTrue(
                     any(
                         issue.kind == "cannot validate"
-                        and issue.severity == "error"
+                        and issue.severity == "warning"
                         and "select({'DEFAULT': []})" in issue.subject
                         for issue in issues
                     )
@@ -1815,7 +1826,7 @@ class MutationProvenanceTests(unittest.TestCase):
                 self.assertTrue(
                     any(
                         issue.kind == "cannot validate"
-                        and issue.severity == "error"
+                        and issue.severity == "warning"
                         and "select({'DEFAULT': []})" in issue.subject
                         for issue in regressions(before, after)
                     )
@@ -1840,7 +1851,7 @@ class MutationProvenanceTests(unittest.TestCase):
                 self.assertTrue(
                     any(
                         issue.kind == "cannot validate"
-                        and issue.severity == "error"
+                        and issue.severity == "warning"
                         and statement.split("(")[0] in issue.subject
                         for issue in regressions(before, after)
                     )
@@ -1868,7 +1879,7 @@ class MutationProvenanceTests(unittest.TestCase):
         self.assertTrue(
             any(
                 issue.kind == "cannot validate"
-                and issue.severity == "error"
+                and issue.severity == "warning"
                 and "select({'DEFAULT': []})" in issue.subject
                 for issue in regressions(before, after)
             )

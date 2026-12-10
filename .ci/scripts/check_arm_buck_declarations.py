@@ -3,14 +3,14 @@
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
-"""Check regressions in Arm test-library Buck declarations, without executing Buck.
+"""Check regressions in Arm Python Buck declarations, without executing Buck.
 
-This is a static declaration lint, not a replacement for Meta's packaged tests.
-It models supported Python library and test declarations. Dependencies use internal
-(is_oss=False) branches; registration counts emitted tests in either runtime branch.
-Unsupported declarations under backends/arm fail as 'cannot validate'; limitations
-elsewhere are warnings. Existing findings are compared by identity and severity,
-not line number, against an explicit base.
+This static lint models public OSS dependency declarations throughout backends/arm
+and test registration in either runtime branch. Unsupported syntax is a warning
+unless it makes Arm test registration uncertain. Arm dependency gaps and lost test
+registrations fail; unrelated unresolved packages cannot mask an Arm dependency.
+Existing findings are compared by identity and severity, not line number, after
+loading the same reachable packages in both snapshots.
 """
 from __future__ import annotations
 
@@ -24,7 +24,8 @@ import textwrap
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 
-SCOPE = "backends/arm/test"
+SCOPE = "backends/arm"
+TEST_SCOPE = SCOPE + "/test"
 PYTHON_TEST_KINDS = {"python_test", "python_pytest", "python_unittest"}
 
 
@@ -35,6 +36,7 @@ class Unsupported(ValueError):
 @dataclass(frozen=True)
 class UnsupportedValue:
     expression: str
+    known_strings: tuple[str, ...] = ()
 
 
 class Snapshot:
@@ -109,8 +111,8 @@ def label_for(package: str, name: str) -> str:
     return "//executorch/" + package + ":" + name
 
 
-def is_scoped_label(label: str) -> bool:
-    return label.startswith((label_for(SCOPE, ""), "//executorch/" + SCOPE + "/"))
+def is_scoped_label(label: str, scope: str = SCOPE) -> bool:
+    return label.startswith((label_for(scope, ""), "//executorch/" + scope + "/"))
 
 
 def normalize(label: str, package: str) -> str | None:
@@ -181,7 +183,6 @@ class Declarations:
         )
 
     def load_scope(self) -> None:
-        self.load_package(SCOPE)
         for filename in sorted(self.snapshot.paths):
             package, _, name = filename.rpartition("/")
             if name in {"BUCK", "TARGETS"} and (
@@ -237,11 +238,14 @@ class Declarations:
                 node.right, env, package
             )
         if isinstance(node, ast.Compare) and len(node.ops) == 1:
-            if isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
-                equal = self.value(node.left, env, package) == self.value(
-                    node.comparators[0], env, package
-                )
-                return equal if isinstance(node.ops[0], ast.Eq) else not equal
+            if isinstance(node.ops[0], (ast.Eq, ast.NotEq, ast.In, ast.NotIn)):
+                left = self.value(node.left, env, package)
+                right = self.value(node.comparators[0], env, package)
+                if isinstance(node.ops[0], (ast.In, ast.NotIn)):
+                    result = left in right
+                    return result if isinstance(node.ops[0], ast.In) else not result
+                result = left == right
+                return result if isinstance(node.ops[0], ast.Eq) else not result
         if isinstance(node, ast.Call) and not node.keywords:
             if dotted(node.func) == "paths.basename" and len(node.args) == 1:
                 path = self.value(node.args[0], env, package)
@@ -273,11 +277,57 @@ class Declarations:
             ]
         raise Unsupported(ast.unparse(node))
 
+    def expression(self, node: ast.AST, env: dict[str, object]) -> str:
+        text = ast.unparse(node)
+        bindings = []
+        names = {
+            child.id
+            for child in ast.walk(node)
+            if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load)
+        }
+        for name in sorted(names & env.keys()):
+            value = env[name]
+            bindings.append(
+                f"{name} = "
+                + (
+                    value.expression
+                    if isinstance(value, UnsupportedValue)
+                    else repr(value)
+                )
+            )
+        return text + ("; bindings: " + "; ".join(bindings) if bindings else "")
+
     def strings(self, node: ast.AST, env: dict[str, object], package: str) -> list[str]:
         value = self.value(node, env, package)
         if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
             raise Unsupported("expected a static list of strings: " + ast.unparse(node))
         return value
+
+    def partial_strings(
+        self, node: ast.AST, env: dict[str, object], package: str
+    ) -> list[str]:
+        if isinstance(node, ast.Name) and isinstance(
+            env.get(node.id), UnsupportedValue
+        ):
+            return list(env[node.id].known_strings)
+        try:
+            return self.strings(node, env, package)
+        except (Unsupported, TypeError):
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+                return self.partial_strings(
+                    node.left, env, package
+                ) + self.partial_strings(node.right, env, package)
+            if isinstance(node, ast.IfExp):
+                try:
+                    branch = (
+                        node.body
+                        if self.value(node.test, env, package)
+                        else node.orelse
+                    )
+                except (Unsupported, TypeError):
+                    return []
+                return self.partial_strings(branch, env, package)
+            return []
 
     def parse_rule(  # noqa: C901
         self, call: ast.Call, env: dict[str, object], package: str, filename: str
@@ -315,25 +365,35 @@ class Declarations:
         for attribute in ("srcs", "deps", "exported_deps", "fbcode_deps"):
             if attribute not in kwargs:
                 continue
+            expression = kwargs[attribute]
             try:
-                values = self.strings(kwargs[attribute], env, package)
-                if attribute == "srcs":
-                    for source in values:
-                        if source.startswith((":", "//", "@")):
-                            if kind in {"python_library", *PYTHON_TEST_KINDS}:
-                                raise Unsupported("source target reference " + source)
-                        elif source.endswith(".py"):
-                            rule.sources.add(package + "/" + source)
-                else:
-                    rule.deps.update(
-                        target
-                        for value in values
-                        if (target := normalize(value, package)) is not None
-                    )
-            except Unsupported as error:
-                rule.errors.append(f"{attribute}: {error}")
+                values = self.strings(expression, env, package)
+            except (Unsupported, TypeError) as error:
+                reason = self.expression(expression, env)
+                if str(error) not in reason:
+                    reason += f" ({error})"
+                rule.errors.append(f"{attribute}: {reason}")
                 if kind in PYTHON_TEST_KINDS and attribute == "srcs":
-                    self.registration_error(filename, f"{rule.label} srcs: {error}")
+                    self.registration_error(filename, f"{rule.label} srcs: {reason}")
+                values = self.partial_strings(expression, env, package)
+            if attribute == "srcs":
+                for source in values:
+                    if source.startswith((":", "//", "@")):
+                        if kind in {"python_library", *PYTHON_TEST_KINDS}:
+                            reason = "source target reference " + source
+                            rule.errors.append(f"srcs: {reason}")
+                            if kind in PYTHON_TEST_KINDS:
+                                self.registration_error(
+                                    filename, f"{rule.label} srcs: {reason}"
+                                )
+                    elif source.endswith(".py"):
+                        rule.sources.add(package + "/" + source)
+            else:
+                rule.deps.update(
+                    target
+                    for value in values
+                    if (target := normalize(value, package)) is not None
+                )
         if rule.label in self.rules:
             rule.errors.append("multiple declarations for the same target")
         self.rules[rule.label] = rule
@@ -426,13 +486,15 @@ class Declarations:
                 or args.vararg
                 or args.kwarg
             ):
-                self.package_error(
-                    package, filename, "parameterized declaration helper: " + name
-                )
+                reason = "parameterized declaration helper: " + name
+                self.package_error(package, filename, reason)
+                if declares_tests(function):
+                    self.registration_error(filename, reason)
             elif name in visiting:
-                self.package_error(
-                    package, filename, "recursive declaration helper: " + name
-                )
+                reason = "recursive declaration helper: " + name
+                self.package_error(package, filename, reason)
+                if declares_tests(function):
+                    self.registration_error(filename, reason)
             else:
                 visiting.add(name)
                 visit(function.body, dict(env))
@@ -468,20 +530,48 @@ class Declarations:
                     yield from mutation_calls(child, local_env)
 
         def mutation_target(call: ast.Call, local_env: dict[str, object]):
-            if not isinstance(call.func, ast.Attribute):
-                return None
-            target = call.func.value
-            while isinstance(target, (ast.Attribute, ast.Subscript)):
-                target = target.value
-            if isinstance(target, ast.Name) and isinstance(
-                local_env.get(target.id), (list, UnsupportedValue)
+            def mutable_receiver(target: ast.AST) -> bool:
+                while isinstance(target, (ast.Attribute, ast.Subscript)):
+                    target = target.value
+                if isinstance(target, ast.IfExp):
+                    try:
+                        branch = (
+                            target.body
+                            if self.value(target.test, local_env, package)
+                            else target.orelse
+                        )
+                    except (Unsupported, TypeError):
+                        return mutable_receiver(target.body) or mutable_receiver(
+                            target.orelse
+                        )
+                    return mutable_receiver(branch)
+                return isinstance(target, ast.Name) and isinstance(
+                    local_env.get(target.id), (list, UnsupportedValue)
+                )
+
+            if isinstance(call.func, ast.Attribute) and mutable_receiver(
+                call.func.value
             ):
-                return target
+                return call.func.value
             return None
 
         def invalidate(target: ast.AST, local_env: dict[str, object], reason: str):
             while isinstance(target, (ast.Attribute, ast.Subscript)):
                 target = target.value
+            if isinstance(target, ast.IfExp):
+                try:
+                    branches = [
+                        (
+                            target.body
+                            if self.value(target.test, local_env, package)
+                            else target.orelse
+                        )
+                    ]
+                except (Unsupported, TypeError):
+                    branches = [target.body, target.orelse]
+                for branch in branches:
+                    invalidate(branch, local_env, reason)
+                return
             if not isinstance(target, ast.Name):
                 return
             old = local_env.get(target.id)
@@ -496,7 +586,189 @@ class Declarations:
             for name in aliases:
                 local_env[name] = unsupported
 
-        def visit(statements: list[ast.stmt], local_env: dict[str, object]) -> None:
+        def declares_tests(node: ast.AST, seen_helpers: set[str] | None = None) -> bool:
+            seen_helpers = set() if seen_helpers is None else seen_helpers
+            for child in ast.walk(node):
+                if not isinstance(child, ast.Call):
+                    continue
+                name = call_name(child)
+                if name.split(".")[-1] in PYTHON_TEST_KINDS:
+                    return True
+                if name in functions and name not in seen_helpers:
+                    if declares_tests(functions[name], seen_helpers | {name}):
+                        return True
+                if name in imports and name not in seen_helpers:
+                    helper, original = imports[name]
+                    try:
+                        tree = ast.parse(self.snapshot.read(helper))
+                    except (KeyError, SyntaxError):
+                        continue
+                    for function in tree.body:
+                        if (
+                            isinstance(function, ast.FunctionDef)
+                            and function.name == original
+                        ):
+                            if declares_tests(function, seen_helpers | {name}):
+                                return True
+            return False
+
+        def invalidate_effects(
+            node: ast.AST, local_env: dict[str, object], reason: str
+        ):
+            # An unevaluated block can create aliases before mutating a list.
+            aliases = {
+                name: {name}
+                for name, value in local_env.items()
+                if isinstance(value, (list, UnsupportedValue))
+            }
+            condition_env = dict(local_env)
+            for child in ast.walk(node):
+                if isinstance(child, ast.Name) and isinstance(
+                    child.ctx, (ast.Store, ast.Del)
+                ):
+                    condition_env[child.id] = UnsupportedValue(reason)
+
+            def possible_roots(target: ast.AST) -> set[str]:
+                if isinstance(target, ast.Name):
+                    return aliases.get(target.id, set())
+                if isinstance(target, (ast.Attribute, ast.Subscript)):
+                    return possible_roots(target.value)
+                if isinstance(target, ast.IfExp):
+                    try:
+                        branch = (
+                            target.body
+                            if self.value(target.test, condition_env, package)
+                            else target.orelse
+                        )
+                    except (Unsupported, TypeError):
+                        return possible_roots(target.body) | possible_roots(
+                            target.orelse
+                        )
+                    return possible_roots(branch)
+                return set()
+
+            def active_nodes(current: ast.AST):
+                yield current
+                if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    return
+                if isinstance(current, (ast.If, ast.IfExp)):
+                    yield from active_nodes(current.test)
+                    try:
+                        selected = (
+                            current.body
+                            if self.value(current.test, condition_env, package)
+                            else current.orelse
+                        )
+                    except (Unsupported, TypeError):
+                        selected = (
+                            [current.body, current.orelse]
+                            if isinstance(current, ast.IfExp)
+                            else current.body + current.orelse
+                        )
+                    if isinstance(selected, ast.AST):
+                        selected = [selected]
+                    for child in selected:
+                        yield from active_nodes(child)
+                elif isinstance(current, ast.BoolOp):
+                    for operand in current.values:
+                        yield from active_nodes(operand)
+                        try:
+                            value = self.value(operand, condition_env, package)
+                        except (Unsupported, TypeError):
+                            continue
+                        if bool(value) == isinstance(current.op, ast.Or):
+                            break
+                else:
+                    for child in ast.iter_child_nodes(current):
+                        yield from active_nodes(child)
+
+            nodes = list(active_nodes(node))
+            assignments = [
+                child
+                for child in nodes
+                if isinstance(
+                    child, (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.Delete)
+                )
+            ]
+            bindings = []
+            for assignment in assignments:
+                if (
+                    isinstance(assignment, (ast.Assign, ast.AnnAssign))
+                    and assignment.value is not None
+                ):
+                    targets = (
+                        assignment.targets
+                        if isinstance(assignment, ast.Assign)
+                        else [assignment.target]
+                    )
+                    pending = [(target, assignment.value) for target in targets]
+                    while pending:
+                        target, value = pending.pop()
+                        if isinstance(target, ast.Name):
+                            bindings.append((target.id, value))
+                        elif isinstance(target, (ast.Tuple, ast.List)) and isinstance(
+                            value, (ast.Tuple, ast.List)
+                        ):
+                            pending.extend(zip(target.elts, value.elts))
+            changed = True
+            while changed:
+                changed = False
+                for name, value in bindings:
+                    roots = possible_roots(value)
+                    old = aliases.setdefault(name, set())
+                    if not roots <= old:
+                        old.update(roots)
+                        changed = True
+            mutations = set()
+            for child in nodes:
+                if isinstance(child, ast.Call) and isinstance(
+                    child.func, ast.Attribute
+                ):
+                    mutations.update(possible_roots(child.func.value))
+            for assignment in assignments:
+                targets = (
+                    list(assignment.targets)
+                    if isinstance(assignment, (ast.Assign, ast.Delete))
+                    else [assignment.target]
+                )
+                while targets:
+                    target = targets.pop()
+                    if isinstance(target, (ast.Tuple, ast.List)):
+                        targets.extend(target.elts)
+                    elif isinstance(
+                        target, (ast.Attribute, ast.Subscript)
+                    ) or isinstance(assignment, ast.AugAssign):
+                        mutations.update(possible_roots(target))
+            list_mutations = any(
+                isinstance(local_env.get(name), list) for name in mutations
+            )
+            for name in mutations:
+                invalidate(ast.Name(id=name), local_env, reason)
+            for assignment in assignments:
+                targets = (
+                    list(assignment.targets)
+                    if isinstance(assignment, (ast.Assign, ast.Delete))
+                    else [assignment.target]
+                )
+                while targets:
+                    target = targets.pop()
+                    if isinstance(target, ast.Name):
+                        if isinstance(assignment, ast.AugAssign):
+                            invalidate(target, local_env, reason)
+                        else:
+                            local_env[target.id] = UnsupportedValue(reason)
+                    elif isinstance(target, (ast.Tuple, ast.List)):
+                        targets.extend(target.elts)
+            return bool(assignments or list_mutations)
+
+        def visit(
+            statements: list[ast.stmt],
+            local_env: dict[str, object],
+            registration_context: bool = False,
+        ) -> str | None:
+            registration_context = registration_context or any(
+                declares_tests(node) for node in statements
+            )
             for node in statements:
                 if (
                     isinstance(node, ast.Assign)
@@ -515,14 +787,24 @@ class Declarations:
                             else self.value(node.value, local_env, package)
                         )
                     except (Unsupported, TypeError) as error:
-                        expression = ast.unparse(node.value)
-                        if str(error) != expression:
+                        expression = self.expression(node.value, local_env)
+                        if str(error) not in expression:
                             expression += f" ({error})"
                         for call in mutation_calls(node.value, local_env):
                             target = mutation_target(call, local_env)
                             if target is not None:
                                 invalidate(target, local_env, expression)
-                        local_env[node.targets[0].id] = UnsupportedValue(expression)
+                        known = tuple(
+                            self.partial_strings(node.value, local_env, package)
+                        )
+                        local_env[node.targets[0].id] = UnsupportedValue(
+                            expression, known
+                        )
+                        if declares_tests(node.value):
+                            self.registration_error(
+                                filename,
+                                "unsupported declaration expression: " + expression,
+                            )
                 elif isinstance(node, ast.AugAssign):
                     target = node.target
                     try:
@@ -539,11 +821,12 @@ class Declarations:
                         else:
                             local_env[target.id] = value
                     except (Unsupported, TypeError) as error:
-                        invalidate(target, local_env, f"{ast.unparse(node)} ({error})")
+                        reason = f"{self.expression(node, local_env)} ({error})"
+                        invalidate(target, local_env, reason)
                         self.package_error(
                             package,
                             filename,
-                            f"unsupported augmented assignment: {ast.unparse(node)} ({error})",
+                            "unsupported augmented assignment: " + reason,
                         )
                 elif isinstance(node, ast.If):
                     try:
@@ -552,102 +835,57 @@ class Declarations:
                             if self.value(node.test, local_env, package)
                             else node.orelse
                         )
-                        visit(branch, local_env)
-                    except Unsupported as error:
-                        reason = f"{ast.unparse(node)}; cannot evaluate {error}"
-                        referenced = {
-                            child.id
+                    except (Unsupported, TypeError) as error:
+                        reason = f"{self.expression(node, local_env)}; cannot evaluate {error}"
+                        effects = invalidate_effects(node, local_env, reason)
+                        transfers = any(
+                            isinstance(child, (ast.Continue, ast.Break, ast.Return))
                             for child in ast.walk(node)
-                            if isinstance(child, ast.Name)
-                            and isinstance(child.ctx, ast.Load)
-                        }
-                        referenced.update(
-                            child.target.id
-                            for child in ast.walk(node)
-                            if isinstance(child, ast.AugAssign)
-                            and isinstance(child.target, ast.Name)
                         )
-                        provenance = [
-                            f"{name} = {local_env[name].expression}"
-                            for name in sorted(referenced)
-                            if isinstance(local_env.get(name), UnsupportedValue)
-                        ]
-                        if provenance:
-                            reason += "; unsupported values: " + "; ".join(provenance)
-                        mutations = [
-                            target
-                            for child in mutation_calls(node, local_env)
-                            if (target := mutation_target(child, local_env)) is not None
-                        ]
-                        list_mutations = any(
-                            isinstance(local_env[target.id], list)
-                            for target in mutations
-                        )
-                        for target in mutations:
-                            invalidate(target, local_env, reason)
-                        assignments = [
-                            child
+                        declarations = any(
+                            isinstance(child, ast.Call)
+                            and dotted(child.func) != "non_fbcode_target"
+                            and (
+                                call_name(child) in functions
+                                or call_name(child) in imports
+                                or call_name(child).split(".")[-1]
+                                in {"python_library", *PYTHON_TEST_KINDS}
+                            )
                             for child in ast.walk(node)
-                            if isinstance(child, (ast.Assign, ast.AugAssign))
-                        ]
-                        for assignment in assignments:
-                            targets = (
-                                list(assignment.targets)
-                                if isinstance(assignment, ast.Assign)
-                                else [assignment.target]
-                            )
-                            while targets:
-                                target = targets.pop()
-                                if isinstance(target, ast.Name):
-                                    if isinstance(assignment, ast.AugAssign):
-                                        invalidate(target, local_env, reason)
-                                    else:
-                                        local_env[target.id] = UnsupportedValue(reason)
-                                elif isinstance(target, (ast.Tuple, ast.List)):
-                                    targets.extend(target.elts)
-                                elif isinstance(target, (ast.Attribute, ast.Subscript)):
-                                    invalidate(target, local_env, reason)
-                        if (
-                            assignments
-                            or list_mutations
-                            or any(
-                                isinstance(x, ast.Call)
-                                and dotted(x.func) != "non_fbcode_target"
-                                and (
-                                    call_name(x) in functions
-                                    or call_name(x) in imports
-                                    or call_name(x).split(".")[-1]
-                                    in {"python_library", *PYTHON_TEST_KINDS}
-                                )
-                                for x in ast.walk(node)
-                            )
-                        ):
+                        )
+                        if effects or declarations or transfers:
                             self.package_error(
-                                package,
-                                filename,
-                                "conditional declaration: " + reason,
+                                package, filename, "conditional declaration: " + reason
                             )
-                            if any(
-                                isinstance(x, ast.Call)
-                                and call_name(x).split(".")[-1] in PYTHON_TEST_KINDS
-                                for x in ast.walk(node)
-                            ):
-                                self.registration_error(
-                                    filename,
-                                    "conditional declaration: " + reason,
-                                )
+                        if declares_tests(node) or (transfers and registration_context):
+                            self.registration_error(
+                                filename, "conditional declaration: " + reason
+                            )
+                        if transfers:
+                            return "unknown"
+                    else:
+                        flow = visit(branch, local_env, registration_context)
+                        if flow:
+                            return flow
                 elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
                     call = node.value
                     if dotted(call.func) == "non_fbcode_target":
                         continue
                     for nested in mutation_calls(call, local_env):
                         if nested is not call:
+                            if declares_tests(nested):
+                                self.registration_error(
+                                    filename,
+                                    "unsupported nested declaration: "
+                                    + self.expression(call, local_env),
+                                )
                             target = mutation_target(nested, local_env)
                             if target is not None:
                                 invalidate(
                                     target,
                                     local_env,
-                                    "unsupported nested mutation: " + ast.unparse(call),
+                                    "unsupported nested mutation: "
+                                    + self.expression(call, local_env),
                                 )
                     target = mutation_target(call, local_env)
                     if target is not None:
@@ -668,19 +906,18 @@ class Declarations:
                             else:
                                 raise Unsupported("extend requires a static list")
                         except (Unsupported, TypeError) as error:
-                            expression = ast.unparse(call)
-                            if str(error) != expression:
+                            expression = self.expression(call, local_env)
+                            if str(error) not in expression:
                                 expression += f" ({error})"
                             invalidate(target, local_env, expression)
                         continue
                     name = call_name(call)
                     if name in functions or name in imports:
                         if call.args or any(k.arg != "_kind" for k in call.keywords):
-                            self.package_error(
-                                package,
-                                filename,
-                                "parameterized declaration helper: " + name,
-                            )
+                            reason = "parameterized declaration helper: " + name
+                            self.package_error(package, filename, reason)
+                            if declares_tests(call):
+                                self.registration_error(filename, reason)
                         elif name in functions:
                             visit_helper(name)
                         else:
@@ -688,54 +925,68 @@ class Declarations:
                     else:
                         self.parse_rule(call, local_env, package, filename)
                 elif isinstance(node, ast.For):
-                    kinds = {
-                        dotted(
-                            next(
-                                (k.value for k in call.keywords if k.arg == "_kind"),
-                                call.func,
-                            )
-                        ).split(".")[-1]
-                        for call in ast.walk(node)
-                        if isinstance(call, ast.Call)
-                    }
-                    known_test_loop = (
-                        isinstance(node.target, ast.Name)
-                        and node.target.id == "test_file"
-                        and isinstance(node.iter, ast.Name)
-                        and node.iter.id == "test_files"
-                        and "python_pytest" in kinds
-                        and "python_library" not in kinds
-                    )
-                    if not known_test_loop:
-                        self.package_error(
-                            package,
-                            filename,
-                            "unsupported declaration loop: "
-                            + ast.unparse(node.target)
-                            + " in "
-                            + ast.unparse(node.iter),
+                    try:
+                        if not isinstance(node.target, ast.Name):
+                            raise Unsupported("non-name loop target")
+                        items = self.strings(node.iter, local_env, package)
+                    except (Unsupported, TypeError) as error:
+                        reason = "unsupported declaration loop: " + self.expression(
+                            node, local_env
                         )
-                        if kinds & PYTHON_TEST_KINDS:
-                            self.registration_error(
-                                filename,
-                                "unsupported test declaration loop: "
-                                + ast.unparse(node),
-                            )
+                        if str(error) not in reason:
+                            reason += f" ({error})"
+                        self.package_error(package, filename, reason)
+                        invalidate_effects(node, local_env, reason)
+                        invalidate(node.target, local_env, reason)
+                        if declares_tests(node):
+                            self.registration_error(filename, reason)
+                        if any(
+                            isinstance(child, ast.Return) for child in ast.walk(node)
+                        ):
+                            if registration_context:
+                                self.registration_error(filename, reason)
+                            return "unknown"
+                        continue
+                    for item in items:
+                        local_env[node.target.id] = item
+                        flow = visit(node.body, local_env, registration_context)
+                        if flow == "break":
+                            break
+                        if flow in {"return", "unknown"}:
+                            return flow
                     else:
+                        flow = visit(node.orelse, local_env, registration_context)
+                        if flow:
+                            return flow
+                elif isinstance(node, (ast.Continue, ast.Break)):
+                    return "continue" if isinstance(node, ast.Continue) else "break"
+                elif isinstance(node, ast.Return):
+                    if node.value is not None:
+                        visit(
+                            [ast.Expr(value=node.value)],
+                            local_env,
+                            registration_context,
+                        )
+                    return "return"
+                elif isinstance(node, (ast.FunctionDef, ast.Pass)) or (
+                    isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
+                ):
+                    continue
+                else:
+                    if isinstance(node, ast.Expr):
                         try:
-                            test_files = self.strings(node.iter, local_env, package)
-                        except Unsupported as error:
-                            self.package_error(
-                                package, filename, f"test declaration loop: {error}"
-                            )
-                            self.registration_error(
-                                filename, f"test declaration loop: {error}"
-                            )
+                            self.value(node.value, local_env, package)
                             continue
-                        for test_file in test_files:
-                            local_env[node.target.id] = test_file
-                            visit(node.body, local_env)
-                        visit(node.orelse, local_env)
+                        except (Unsupported, TypeError):
+                            pass
+                    reason = "unsupported statement: " + self.expression(
+                        node, local_env
+                    )
+                    invalidate_effects(node, local_env, reason)
+                    self.package_error(package, filename, reason)
+                    if declares_tests(node):
+                        self.registration_error(filename, reason)
+            return None
 
         visit(tree.body, env)
         for name in sorted(selected or set()):
@@ -752,22 +1003,37 @@ class Declarations:
         self.load_package(package)
         return self.rules.get(label)
 
-    def owners(self, source: str) -> set[str]:
+    def source_package(self, source: str) -> str | None:
         for parent in PurePosixPath(source).parents:
             package = str(parent)
-            if package == ".":
-                continue
-            if any(
+            if package != "." and any(
                 package + "/" + name in self.snapshot.paths
                 for name in ("BUCK", "TARGETS")
             ):
-                self.load_package(package)
-                return {
-                    r.label
-                    for r in self.rules.values()
-                    if r.kind == "python_library" and source in r.sources
-                }
-        return set()
+                return package
+        return None
+
+    def uncertain_sources(self, source: str) -> bool:
+        package = self.source_package(source)
+        if package is None:
+            return False
+        self.load_package(package)
+        return bool(self.package_errors.get(package)) or any(
+            rule.label.startswith(label_for(package, ""))
+            and any(error.startswith("srcs:") for error in rule.errors)
+            for rule in self.rules.values()
+        )
+
+    def owners(self, source: str) -> set[str]:
+        package = self.source_package(source)
+        if package is None:
+            return set()
+        self.load_package(package)
+        return {
+            rule.label
+            for rule in self.rules.values()
+            if rule.kind == "python_library" and source in rule.sources
+        }
 
     def reachable(self, start: Rule) -> tuple[set[str], set[Issue]]:
         visited, pending, errors = set(), [start.label], set()
@@ -791,7 +1057,14 @@ class Declarations:
                             else "no supported declaration for " + label
                         ),
                         label,
-                        severity=validation_severity(source),
+                        severity=(
+                            "warning"
+                            if any(
+                                error != "no in-repo build file"
+                                for _, error in self.package_errors.get(package, [])
+                            )
+                            else validation_severity(source)
+                        ),
                     )
                 )
                 continue
@@ -804,7 +1077,7 @@ class Declarations:
                     rule.declaration_file,
                     error,
                     error,
-                    severity=validation_severity(rule.declaration_file),
+                    severity="warning",
                 )
                 for error in rule.errors
             )
@@ -889,22 +1162,27 @@ def is_test_file(source: str, filename: str) -> bool:
 
 
 def registered_tests(declarations: Declarations) -> tuple[set[str], set[Issue]]:
-    # Either environment may emit a test; dependency checks use internal rules.
-    oss = Declarations(declarations.snapshot, is_oss=True)
-    oss.load_scope()
+    alternate = Declarations(declarations.snapshot, is_oss=not declarations.is_oss)
+    alternate.load_scope()
     registrations = {
         source
-        for environment in (declarations, oss)
+        for environment in (declarations, alternate)
         for rule in environment.rules.values()
-        if rule.kind in PYTHON_TEST_KINDS and is_scoped_label(rule.label)
+        if rule.kind in PYTHON_TEST_KINDS and is_scoped_label(rule.label, TEST_SCOPE)
         for source in rule.sources
     }
-    return registrations, oss.registration_errors - declarations.registration_errors
+    return (
+        registrations,
+        declarations.registration_errors | alternate.registration_errors,
+    )
 
 
 # pylint: disable-next=too-many-locals
-def analyze(snapshot: Snapshot) -> set[Issue]:  # noqa: C901
-    declarations = Declarations(snapshot)
+def analyze(  # noqa: C901
+    snapshot: Snapshot, declarations: Declarations | None = None
+) -> set[Issue]:
+    if declarations is None:
+        declarations = Declarations(snapshot, is_oss=True)
     declarations.load_scope()
     issues: set[Issue] = set()
     libraries = [
@@ -916,6 +1194,12 @@ def analyze(snapshot: Snapshot) -> set[Issue]:  # noqa: C901
     for library in libraries:
         reachable, incomplete = declarations.reachable(library)
         issues.update(incomplete)
+        # Unknown local dependency expressions cannot prove a missing edge.
+        if any(
+            error.startswith(("deps:", "exported_deps:", "fbcode_deps:"))
+            for error in library.errors
+        ):
+            continue
         for filename in sorted(library.sources):
             try:
                 imports = python_imports(snapshot.read(filename), filename, snapshot)
@@ -954,7 +1238,11 @@ def analyze(snapshot: Snapshot) -> set[Issue]:  # noqa: C901
                             "no supported python_library provider for " + module,
                             module,
                             "dependency",
-                            validation_severity(imported_file),
+                            (
+                                "warning"
+                                if declarations.uncertain_sources(imported_file)
+                                else "error"
+                            ),
                         )
                     )
                     continue
@@ -966,8 +1254,7 @@ def analyze(snapshot: Snapshot) -> set[Issue]:  # noqa: C901
                         for issue in sorted(incomplete)
                     )
                     kind = "cannot validate"
-                    if all(issue.severity == "warning" for issue in incomplete):
-                        severity = "warning"
+                    severity = validation_severity(imported_file)
                 else:
                     kind = "missing dependency"
                 issues.add(
@@ -984,7 +1271,7 @@ def analyze(snapshot: Snapshot) -> set[Issue]:  # noqa: C901
     registrations, registration_errors = registered_tests(declarations)
     issues.update(registration_errors)
     for filename in sorted(snapshot.paths):
-        if filename.startswith(SCOPE + "/") and filename.endswith(".py"):
+        if filename.startswith(TEST_SCOPE + "/") and filename.endswith(".py"):
             try:
                 actual_test = is_test_file(snapshot.read(filename), filename)
             except SyntaxError as error:
@@ -1014,7 +1301,7 @@ def analyze(snapshot: Snapshot) -> set[Issue]:  # noqa: C901
             filename,
             error,
             error,
-            severity=validation_severity(filename),
+            severity="warning",
         )
         for package, errors in declarations.package_errors.items()
         for filename, error in errors
@@ -1026,7 +1313,7 @@ def analyze(snapshot: Snapshot) -> set[Issue]:  # noqa: C901
             rule.declaration_file,
             error,
             error,
-            severity=validation_severity(rule.declaration_file),
+            severity="warning",
         )
         for rule in declarations.rules.values()
         if rule.kind in {"python_library", *PYTHON_TEST_KINDS}
@@ -1035,10 +1322,23 @@ def analyze(snapshot: Snapshot) -> set[Issue]:  # noqa: C901
     return issues
 
 
-def compare(base: Snapshot, head: Snapshot) -> tuple[set[Issue], int]:
-    baseline, current = analyze(base), analyze(head)
-    previous = Declarations(base)
+def compare(base: Snapshot, head: Snapshot) -> tuple[set[Issue], int]:  # noqa: C901
+    previous = Declarations(base, is_oss=True)
+    present = Declarations(head, is_oss=True)
     previous.load_scope()
+    present.load_scope()
+    while True:
+        packages = previous.loaded | present.loaded
+        for declarations in (previous, present):
+            for package in sorted(packages):
+                if any(
+                    package + "/" + name in declarations.snapshot.paths
+                    for name in ("BUCK", "TARGETS")
+                ):
+                    declarations.load_package(package)
+        baseline, current = analyze(base, previous), analyze(head, present)
+        if previous.loaded | present.loaded == packages:
+            break
     previous_registrations, _ = registered_tests(previous)
     for issue in tuple(current):
         if (
@@ -1060,13 +1360,13 @@ def compare(base: Snapshot, head: Snapshot) -> tuple[set[Issue], int]:
                 severity="error",
             )
         )
-    present = Declarations(head)
-    present.load_scope()
     for rule in previous.rules.values():
         if rule.kind != "python_library" or not is_scoped_label(rule.label):
             continue
         for source in rule.sources & head.paths:
             present.owners(source)
+            if present.uncertain_sources(source):
+                continue
             if not any(
                 source in target.sources
                 and target.kind
@@ -1083,6 +1383,13 @@ def compare(base: Snapshot, head: Snapshot) -> tuple[set[Issue], int]:
                         "ownership",
                     )
                 )
+    # Resolving an opaque dependency must not turn an existing gap into a new
+    # failure for an unrelated change. New imports/owners retain distinct keys.
+    baseline.update(
+        replace(issue, severity="error")
+        for issue in tuple(baseline)
+        if issue.category == "dependency" and issue.severity == "warning"
+    )
     return current - baseline, len(current & baseline)
 
 

@@ -21,6 +21,9 @@ ENTRYPOINT = (
 )
 
 
+@unittest.skipUnless(
+    sys.platform != "win32" and shutil.which("bash"), "requires POSIX Bash"
+)
 class ArmBuckEntrypointTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -37,15 +40,8 @@ class ArmBuckEntrypointTest(unittest.TestCase):
         self.script.parent.mkdir(parents=True)
         shutil.copyfile(ENTRYPOINT, self.script)
         self.checker_dir = self.repo / ".ci/scripts"
-        tests = self.checker_dir / "tests"
-        tests.mkdir(parents=True)
+        self.checker_dir.mkdir(parents=True)
         (self.checker_dir / "pytest-parallelism.sh").write_text("")
-        (tests / "test_arm_buck_declarations.py").write_text(
-            "import os, unittest\n"
-            "class CheckerTest(unittest.TestCase):\n"
-            "    def test_checker(self):\n"
-            "        self.assertNotIn('FAIL_CHECKER_SELF_TEST', os.environ)\n"
-        )
         (self.checker_dir / "check_arm_buck_declarations.py").write_text(
             "import json, os, pathlib, sys\n"
             "pathlib.Path(os.environ['ENTRYPOINT_RESULT']).write_text(json.dumps({\n"
@@ -117,12 +113,16 @@ class ArmBuckEntrypointTest(unittest.TestCase):
             self.initial, GITHUB_EVENT_NAME="push", BASE_REVISION=self.initial
         )
 
-    def test_pull_request_uses_merge_base(self):
-        self.git("checkout", "-qb", "target", self.base)
-        target = self.commit("target-only")
-        self.git("checkout", "-q", self.head)
+    def test_pull_request_uses_target_parent_of_merge_checkout(self):
+        target = self.git(
+            "commit-tree", "HEAD^{tree}", "-p", self.base, "-m", "target-only"
+        )
+        merged = self.git(
+            "commit-tree", "HEAD^{tree}", "-p", target, "-p", self.head, "-m", "merge"
+        )
+        self.git("checkout", "-q", merged)
         self.assert_base(
-            self.base, GITHUB_EVENT_NAME="pull_request", BASE_REVISION=target
+            target, GITHUB_EVENT_NAME="pull_request", BASE_REVISION="HEAD^1"
         )
 
     def test_fetches_missing_base_commit(self):
@@ -147,9 +147,7 @@ class ArmBuckEntrypointTest(unittest.TestCase):
             ["git", "-C", str(remote), "rev-parse", "HEAD"], text=True
         ).strip()
         self.git("remote", "add", "origin", str(remote))
-        self.assert_base(
-            self.base, GITHUB_EVENT_NAME="pull_request", BASE_REVISION=target
-        )
+        self.assert_base(target, GITHUB_EVENT_NAME="push", BASE_REVISION=target)
         self.git("cat-file", "-e", target)
 
     def shallow_clone(self, branch):
@@ -173,18 +171,20 @@ class ArmBuckEntrypointTest(unittest.TestCase):
         self.script = self.repo / "backends/arm/test/test_arm_backend.sh"
         self.assertEqual(self.git("rev-parse", "--is-shallow-repository"), "true")
 
-    def test_pull_request_deepens_shallow_history_to_find_merge_base(self):
-        self.git("checkout", "-qb", "target", self.base)
-        target = self.commit("target-only")
-        self.git("checkout", "-qb", "pr-head", self.head)
-        for index in range(4):
-            self.commit(f"pr-{index}")
-        head = self.git("rev-parse", "HEAD")
-        self.shallow_clone("pr-head")
-        self.assert_base(
-            self.base, GITHUB_EVENT_NAME="pull_request", BASE_REVISION=target
+    def test_shallow_pull_request_uses_first_parent_without_fetching(self):
+        target = self.git(
+            "commit-tree", "HEAD^{tree}", "-p", self.base, "-m", "target-only"
         )
-        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        merged = self.git(
+            "commit-tree", "HEAD^{tree}", "-p", target, "-p", self.head, "-m", "merge"
+        )
+        self.git("branch", "pr-merge", merged)
+        self.shallow_clone("pr-merge")
+        self.git("remote", "remove", "origin")
+        self.assert_base(
+            target, GITHUB_EVENT_NAME="pull_request", BASE_REVISION="HEAD^1"
+        )
+        self.assertEqual(self.git("rev-parse", "HEAD"), merged)
 
     def test_push_fetches_previous_revision_from_shallow_checkout(self):
         self.git("branch", "push-head", self.head)
@@ -193,46 +193,56 @@ class ArmBuckEntrypointTest(unittest.TestCase):
             self.initial, GITHUB_EVENT_NAME="push", BASE_REVISION=self.initial
         )
 
-    def test_shallow_merge_does_not_accept_older_visible_common_ancestor(self):
-        tree = self.git("rev-parse", "HEAD^{tree}")
-        target = self.git("commit-tree", tree, "-p", self.base, "-m", "target-only")
-        self.git("branch", "target", target)
-        long_side = self.head
-        for index in range(80):
-            long_side = self.git(
-                "commit-tree", tree, "-p", long_side, "-m", f"long-side-{index}"
-            )
-        short_side = self.git(
-            "commit-tree", tree, "-p", self.initial, "-m", "old-side-branch"
+    def test_merged_tree_catches_provider_removed_from_target_branch(self):
+        shutil.copyfile(
+            ENTRYPOINT.parents[3] / ".ci/scripts/check_arm_buck_declarations.py",
+            self.checker_dir / "check_arm_buck_declarations.py",
         )
-        head = self.git(
-            "commit-tree", tree, "-p", long_side, "-p", short_side, "-m", "merge"
+        arm = self.repo / "backends/arm"
+        (arm / "provider.py").write_text("value = 1\n")
+        (arm / "BUCK").write_text(
+            'python_library(name="provider", srcs=["provider.py"])\n'
         )
-        self.git("branch", "pr-head", head)
-        self.assertEqual(self.git("merge-base", head, target), self.base)
-        self.shallow_clone("pr-head")
-        self.assert_base(
-            self.base, GITHUB_EVENT_NAME="pull_request", BASE_REVISION=target
+        (arm / "test/support.py").write_text("")
+        (arm / "test/BUCK").write_text(
+            'python_library(name="support", srcs=["support.py"])\n'
         )
-        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        self.git("add", ".")
+        self.git("commit", "-qm", "provider available")
+        common = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-qb", "pr-head")
+        (arm / "test/support.py").write_text(
+            "from executorch.backends.arm.provider import value\n"
+        )
+        (arm / "test/BUCK").write_text(
+            'python_library(name="support", srcs=["support.py"], '
+            'deps=["//executorch/backends/arm:provider"])\n'
+        )
+        self.git("add", ".")
+        self.git("commit", "-qm", "use provider")
+        isolated = self.run_suite("test_buck_declarations", BASE_REVISION=common)
+        self.assertEqual(isolated.returncode, 0, isolated.stdout)
+
+        self.git("checkout", "-qb", "target", common)
+        (arm / "BUCK").write_text("")
+        self.git("add", ".")
+        self.git("commit", "-qm", "remove provider")
+        self.git("checkout", "-qb", "pr-merge")
+        self.git("merge", "--no-ff", "-qm", "merge PR", "pr-head")
+        self.shallow_clone("pr-merge")
+        result = self.run_suite(
+            "test_buck_declarations",
+            GITHUB_EVENT_NAME="pull_request",
+            BASE_REVISION="HEAD^1",
+        )
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("ERROR", result.stdout)
+        self.assertIn("executorch.backends.arm.provider", result.stdout)
 
     def test_shallow_manual_checkout_has_previous_commit(self):
         self.git("branch", "manual-head", self.head)
         self.shallow_clone("manual-head")
         self.assert_base(self.base, GITHUB_EVENT_NAME="workflow_dispatch")
-
-    def test_unrelated_pull_request_base_stops_checker(self):
-        self.git("checkout", "--orphan", "unrelated")
-        unrelated = self.commit("unrelated")
-        self.git("checkout", "-q", self.head)
-        result = self.run_suite(
-            "test_buck_declarations",
-            GITHUB_EVENT_NAME="pull_request",
-            BASE_REVISION=unrelated,
-        )
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn("No common ancestor", result.stdout)
-        self.assertFalse(self.result_file.exists())
 
     def test_declaration_suite_skips_arm_and_pytest_setup(self):
         setup = self.repo / "examples/arm/arm-scratch/setup_path.sh"
@@ -278,11 +288,6 @@ class ArmBuckEntrypointTest(unittest.TestCase):
     def test_checker_failure_reaches_caller(self):
         result = self.run_suite("test_buck_declarations", CHECKER_EXIT_CODE="7")
         self.assertEqual(result.returncode, 7, result.stdout)
-
-    def test_self_test_failure_stops_checker(self):
-        result = self.run_suite("test_buck_declarations", FAIL_CHECKER_SELF_TEST="1")
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertFalse(self.result_file.exists())
 
     def test_invalid_base_stops_checker(self):
         result = self.run_suite("test_buck_declarations", BASE_REVISION="missing-base")
