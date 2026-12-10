@@ -889,6 +889,154 @@ TEST_F(CudaKVCacheTest, SupportedDenseDtypesControlStorageAndBindings) {
   }
 }
 
+TEST_F(CudaKVCacheTest, LayersStoreTheirOwnFormat) {
+  // A q4_gs32_zpf16 flat layer (40 bytes per 64-wide head) beside a BF16 ring.
+  constexpr int kHeadDim = 64;
+  constexpr int kRing = 4 + 4 - 1;
+  constexpr int kRingRow = kHeads * kHeadDim * 2;
+  constexpr int kPacked = 40;
+  constexpr int kFlatRow = kHeads * kPacked;
+  auto cfg = config(16, 4, 4);
+  cfg.layer_storage = {cache::KVStorage::Q4_GS32_ZPF16, cache::KVStorage::FP32};
+  cache::CacheGeometry geometry;
+  geometry.layers = {
+      {{cache::LayerPolicy::Kind::Flat, 0}, kHeads, kHeadDim},
+      {{cache::LayerPolicy::Kind::Ring, 4}, kHeads, kHeadDim},
+  };
+  const auto program = [&](bool swapped) {
+    auto container = flat_and_ring_container();
+    for (int layer = 0; layer < 2; ++layer) {
+      const bool is_packed = (layer == 0) != swapped;
+      for (const char* suffix : {"k", "v"}) {
+        declare(
+            container,
+            cu::offgraph_kv_layer_fqn(layer, suffix),
+            is_packed ? slimc10::ScalarType::Byte
+                      : slimc10::ScalarType::BFloat16,
+            {1,
+             layer == 0 ? 16 : kRing,
+             kHeads,
+             is_packed ? kPacked : kHeadDim});
+      }
+    }
+    return container;
+  };
+  {
+    // A program storing the layers the other way round is not this cache's.
+    auto cache_ptr = cu::make_cuda_sequence_kv_cache(geometry, cfg);
+    ASSERT_NE(cache_ptr, nullptr);
+    auto container = program(/*swapped=*/true);
+    auto handle = make_handle(container);
+    EXPECT_FALSE(cache_ptr->as<cu::CudaKVCache>()->note_handle(&handle).ok());
+  }
+  {
+    // The floating layer stores kv_dtype, so FP16 is not the BF16 program's.
+    auto half = cfg;
+    half.kv_dtype = static_cast<int>(slimc10::ScalarType::Half);
+    auto cache_ptr = cu::make_cuda_sequence_kv_cache(geometry, half);
+    ASSERT_NE(cache_ptr, nullptr);
+    auto container = program(/*swapped=*/false);
+    auto handle = make_handle(container);
+    EXPECT_FALSE(cache_ptr->as<cu::CudaKVCache>()->note_handle(&handle).ok());
+  }
+  auto cache_ptr = cu::make_cuda_sequence_kv_cache(geometry, cfg);
+  ASSERT_NE(cache_ptr, nullptr);
+  auto& kv = *cache_ptr->as<cu::CudaKVCache>();
+  auto container = program(/*swapped=*/false);
+  auto handle = make_handle(container);
+  ASSERT_TRUE(kv.note_handle(&handle).get());
+  ASSERT_EQ(kv.prepare_step(4, cudaStreamPerThread), Error::Ok);
+  ASSERT_EQ(kv.rebind_for_execute(&handle), Error::Ok);
+  EXPECT_EQ(container.bound["flat_k"].dtype, slimc10::ScalarType::Byte);
+  EXPECT_EQ(
+      container.bound["flat_k"].sizes,
+      (std::vector<int64_t>{1, 16, kHeads, kPacked}));
+  EXPECT_EQ(container.bound["ring_v"].dtype, slimc10::ScalarType::BFloat16);
+  EXPECT_EQ(
+      container.bound["ring_v"].sizes,
+      (std::vector<int64_t>{1, kRing, kHeads, kHeadDim}));
+  EXPECT_EQ(kv.metrics().allocated_bytes, 2 * 4 * (kFlatRow + kRingRow));
+
+  // Growth carries each layer's live rows at its own width.
+  std::vector<std::vector<uint8_t>> written;
+  for (const auto& [name, row] :
+       {std::pair{"flat_k", kFlatRow}, std::pair{"ring_k", kRingRow}}) {
+    std::vector<uint8_t> bytes(4 * row);
+    for (size_t index = 0; index < bytes.size(); ++index) {
+      bytes[index] = static_cast<uint8_t>(index * 7 + row);
+    }
+    ASSERT_EQ(
+        cudaMemcpy(
+            container.bound[name].data,
+            bytes.data(),
+            bytes.size(),
+            cudaMemcpyHostToDevice),
+        cudaSuccess);
+    written.push_back(std::move(bytes));
+  }
+  ASSERT_EQ(kv.commit_step(4), Error::Ok);
+  ASSERT_EQ(kv.prepare_step(4, cudaStreamPerThread), Error::Ok);
+  ASSERT_EQ(kv.rebind_for_execute(&handle), Error::Ok);
+  EXPECT_EQ(kv.metrics().growth_count, 1);
+  EXPECT_EQ(
+      kv.metrics().allocated_bytes, 2 * (8 * kFlatRow + kRing * kRingRow));
+  size_t layer = 0;
+  for (const char* name : {"flat_k", "ring_k"}) {
+    std::vector<uint8_t> held(written[layer].size());
+    ASSERT_EQ(
+        cudaMemcpy(
+            held.data(),
+            container.bound[name].data,
+            held.size(),
+            cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    EXPECT_EQ(held, written[layer++]) << name;
+  }
+  kv.forget_handle(&handle);
+
+  // Each layer's storage must fit its head: a floating layer takes any width,
+  // a q4_gs32_zpf16 one only a power of two of at least 32. The list names
+  // every layer, each known. Q4_1 storage and emulated quantization are
+  // refused; FP32 layers ignore kv_quant_impl.
+  cfg.max_seqs = 2;
+  geometry.layers[1].head_dim = 48;
+  auto fp32_emulated = cfg;
+  fp32_emulated.layer_storage.clear();
+  fp32_emulated.kv_quant_impl = cache::KVQuantImpl::Emulated;
+  for (const auto& good : {cfg, fp32_emulated}) {
+    EXPECT_NE(cu::make_cuda_sequence_kv_cache(geometry, good), nullptr);
+    EXPECT_NE(cu::make_cuda_cell_kv_cache(geometry, good), nullptr);
+    EXPECT_NE(cu::make_cuda_batched_sequence_kv_cache(geometry, good), nullptr);
+  }
+  auto narrow = geometry;
+  narrow.layers[0].head_dim = 16;
+  auto uneven = geometry;
+  uneven.layers[0].head_dim = 48;
+  auto swapped = cfg;
+  std::swap(swapped.layer_storage[0], swapped.layer_storage[1]);
+  auto short_list = cfg;
+  short_list.layer_storage.pop_back();
+  auto unknown = cfg;
+  unknown.layer_storage[1] = static_cast<cache::KVStorage>(7);
+  auto q4_1 = cfg;
+  q4_1.layer_storage[0] = cache::KVStorage::Q4_1;
+  auto emulated = cfg;
+  emulated.kv_quant_impl = cache::KVQuantImpl::Emulated;
+  for (const auto& [bad_geometry, bad] :
+       {std::pair{narrow, cfg},
+        std::pair{uneven, cfg},
+        std::pair{geometry, swapped},
+        std::pair{geometry, short_list},
+        std::pair{geometry, unknown},
+        std::pair{geometry, q4_1},
+        std::pair{geometry, emulated}}) {
+    EXPECT_EQ(cu::make_cuda_sequence_kv_cache(bad_geometry, bad), nullptr);
+    EXPECT_EQ(cu::make_cuda_cell_kv_cache(bad_geometry, bad), nullptr);
+    EXPECT_EQ(
+        cu::make_cuda_batched_sequence_kv_cache(bad_geometry, bad), nullptr);
+  }
+}
+
 TEST(OffGraphKVStepWidthTest, ParsesInputIndexAndDim) {
   const auto parsed = cu::parse_offgraph_kv_step_width("12:3");
   ASSERT_EQ(parsed.error(), Error::Ok);
@@ -1155,7 +1303,6 @@ class CudaKVPoolTest : public CudaKVCacheTest {
              slimc10::ScalarType::Bool,
              {1, 1, 16, kDeclaredRows}},
         },
-        slimc10::ScalarType::BFloat16,
         initial_rows);
   }
 
@@ -1276,6 +1423,60 @@ TEST_F(CudaKVPoolTest, GrowthCarriesLiveRowsAndCapsAtDeclaredRows) {
   pool->forget_handle(&handle);
 }
 
+TEST_F(CudaKVPoolTest, EachLayerHasItsOwnDtypeAndRowBytes) {
+  constexpr int kPacked = 40;
+  const std::vector<cu::CudaKVPool::Layer> layers{
+      {kHeads,
+       kPacked,
+       kDeclaredRows,
+       /*growable=*/true,
+       slimc10::ScalarType::Byte},
+      {kHeads, kDim, kDeclaredRows, /*growable=*/true},
+  };
+  cu::CudaKVPool pool(layers, {}, 4);
+  EXPECT_EQ(pool.layer_row_bytes(0), size_t{kHeads * kPacked});
+  EXPECT_EQ(pool.layer_row_bytes(1), kRow * sizeof(uint16_t));
+  const auto program = [&](slimc10::ScalarType packed_dtype) {
+    FakeContainer container{
+        {"q_k", "q_v", "b_k", "b_v"},
+        {"__et_offgraph_kv_layer_0_k",
+         "__et_offgraph_kv_layer_0_v",
+         "__et_offgraph_kv_layer_1_k",
+         "__et_offgraph_kv_layer_1_v"},
+        {},
+        0};
+    for (const char* suffix : {"k", "v"}) {
+      declare(
+          container,
+          cu::offgraph_kv_layer_fqn(0, suffix),
+          packed_dtype,
+          {1, kDeclaredRows, kHeads, kPacked});
+      declare(
+          container,
+          cu::offgraph_kv_layer_fqn(1, suffix),
+          slimc10::ScalarType::BFloat16,
+          {1, kDeclaredRows, kHeads, kDim});
+    }
+    return container;
+  };
+  // The compiled dtype is checked per layer.
+  auto mismatched = program(slimc10::ScalarType::Char);
+  auto mismatched_handle = make_handle(mismatched);
+  EXPECT_FALSE(pool.note_handle(&mismatched_handle).ok());
+  auto container = program(slimc10::ScalarType::Byte);
+  auto handle = make_handle(container);
+  ASSERT_TRUE(pool.note_handle(&handle).get());
+  ASSERT_EQ(pool.prepare(4, 0, cudaStreamPerThread), Error::Ok);
+  ASSERT_EQ(pool.bind(&handle), Error::Ok);
+  EXPECT_EQ(container.bound["q_k"].dtype, slimc10::ScalarType::Byte);
+  EXPECT_EQ(container.bound["b_v"].dtype, slimc10::ScalarType::BFloat16);
+  EXPECT_EQ(
+      pool.allocated_bytes(),
+      static_cast<int64_t>(
+          2 * 4 * (pool.layer_row_bytes(0) + pool.layer_row_bytes(1))));
+  pool.forget_handle(&handle);
+}
+
 TEST_F(CudaKVPoolTest, CompiledSizeRoundedUpBy64IsAccepted) {
   // AOTI reports constant bytes rounded up to 64 when the program also holds
   // CPU constants: a 16-byte read_len buffer reads as 64. Its serialized
@@ -1283,7 +1484,6 @@ TEST_F(CudaKVPoolTest, CompiledSizeRoundedUpBy64IsAccepted) {
   cu::CudaKVPool pool(
       {{kHeads, kDim, kDeclaredRows, /*growable=*/true}},
       {{"__et_offgraph_kv_read_len", slimc10::ScalarType::Long, {2}}},
-      slimc10::ScalarType::BFloat16,
       4);
   FakeContainer container{
       {"k", "v", "read_len"},
@@ -1319,7 +1519,6 @@ TEST_F(CudaKVPoolTest, ShapeHiddenByPaddingIsRejected) {
   cu::CudaKVPool pool(
       {{kHeads, kDim, kDeclaredRows, /*growable=*/true}},
       {{"__et_offgraph_kv_read_len", slimc10::ScalarType::Long, {2}}},
-      slimc10::ScalarType::BFloat16,
       4);
   FakeContainer container{
       {"k", "v", "read_len"},
@@ -1404,7 +1603,6 @@ TEST_F(CudaKVPoolTest, FailedSideBufferAllocationLeavesThePoolRetryable) {
       {{"__et_offgraph_kv_huge",
         slimc10::ScalarType::Byte,
         {int64_t{1} << 50}}},
-      slimc10::ScalarType::BFloat16,
       4);
   FakeContainer container{
       {"k", "v", "huge"},
@@ -1930,10 +2128,10 @@ TEST_F(CudaCellCacheTest, DFlashUploadsKVWideCellsAndQueryWideOwnerMasks) {
   EXPECT_EQ(
       read_mask(fake.bound["mask2"].data, 4, 8),
       Mask(
-          {{0, 1, 1, 1, 1, 0, 0, 0},
-           {0, 1, 1, 1, 1, 0, 0, 0},
+          {{0, 0, 1, 1, 1, 0, 0, 0},
+           {0, 0, 0, 1, 1, 0, 0, 0},
            {0, 0, 0, 0, 0, 1, 1, 1},
-           {0, 0, 0, 0, 0, 1, 1, 1}}));
+           {0, 0, 0, 0, 0, 0, 1, 1}}));
   EXPECT_EQ(control->pos(b), 3);
   EXPECT_EQ(control->pos(a), 1);
   // Block removal leaves holes; the next owner order is reversed.
@@ -1950,6 +2148,13 @@ TEST_F(CudaCellCacheTest, DFlashUploadsKVWideCellsAndQueryWideOwnerMasks) {
            {0, 0, 0, 1, 1, 1, 0, 0},
            {1, 1, 1, 0, 0, 0, 1, 1},
            {1, 1, 1, 0, 0, 0, 1, 1}}));
+  EXPECT_EQ(
+      read_mask(fake.bound["mask2"].data, 4, 8),
+      Mask(
+          {{0, 0, 0, 1, 1, 1, 0, 0},
+           {0, 0, 0, 1, 1, 0, 0, 0},
+           {0, 0, 1, 0, 0, 0, 1, 1},
+           {0, 0, 0, 0, 0, 0, 1, 1}}));
   EXPECT_EQ(handle.cuda_graph_state.phase, cu::CudaGraphPhase::Replay);
   EXPECT_EQ(fake.bound["cells"].data, cells);
   EXPECT_EQ(control->pos(b), 3);
@@ -2401,6 +2606,105 @@ TEST_F(CudaBatchedSequenceCacheTest, CloneCopiesThePrefixIntoAFreeColumn) {
   ASSERT_EQ(step(*cache_ptr, handle, {*c}), Error::Ok);
   EXPECT_EQ(read_info(fake.bound["seq_info"].data, 1), Info({{0, 1, *c, 4}}));
   EXPECT_FALSE(control->seq_clone(99, std::nullopt).has_value());
+  kv->forget_handle(&handle);
+}
+
+TEST_F(CudaBatchedSequenceCacheTest, CloneCopiesEachLayerAtItsOwnWidth) {
+  // A q4_gs32_zpf16 layer (40 bytes per 64-wide head) beside a BF16 one: the
+  // clone copies whole slots of each.
+  constexpr int kPacked = 40;
+  cache::CacheGeometry geometry;
+  geometry.layers = {
+      {{cache::LayerPolicy::Kind::Flat, 0}, kHeads, 64},
+      {{cache::LayerPolicy::Kind::Flat, 0}, kHeads, 64},
+  };
+  auto cfg = sequence_config(8);
+  cfg.layer_storage = {cache::KVStorage::Q4_GS32_ZPF16, cache::KVStorage::FP32};
+  auto cache_ptr = cu::make_cuda_batched_sequence_kv_cache(geometry, cfg);
+  ASSERT_NE(cache_ptr, nullptr);
+  auto* control = cache_ptr->as<cache::BatchControl>();
+  auto* kv = cache_ptr->as<cu::CudaKVCache>();
+  FakeContainer fake{
+      {"q_k", "q_v", "b_k", "b_v", "seq_cols", "seq_info"},
+      {"__et_offgraph_kv_layer_0_k",
+       "__et_offgraph_kv_layer_0_v",
+       "__et_offgraph_kv_layer_1_k",
+       "__et_offgraph_kv_layer_1_v",
+       "__et_offgraph_kv_seq_cols",
+       "__et_offgraph_kv_seq_info"},
+      {},
+      0};
+  for (size_t index = 0; index < 4; ++index) {
+    const bool packed = index < 2;
+    declare(
+        fake,
+        fake.fqns[index],
+        packed ? slimc10::ScalarType::Byte : slimc10::ScalarType::BFloat16,
+        {1, kCapacity * kColumns, kHeads, packed ? kPacked : 64});
+  }
+  declare(
+      fake,
+      "__et_offgraph_kv_seq_cols",
+      slimc10::ScalarType::Long,
+      {kMaxWrite});
+  declare(
+      fake,
+      "__et_offgraph_kv_seq_info",
+      slimc10::ScalarType::Int,
+      {kSegments, 4});
+  auto handle = make_handle(fake);
+  ASSERT_TRUE(kv->note_handle(&handle).get());
+  const int32_t a = *control->seq_new();
+  ASSERT_EQ(step(*cache_ptr, handle, {a, a, a, a}), Error::Ok);
+  EXPECT_EQ(fake.bound["q_k"].dtype, slimc10::ScalarType::Byte);
+  EXPECT_EQ(fake.bound["b_k"].dtype, slimc10::ScalarType::BFloat16);
+
+  for (const auto& [name, slot] :
+       {std::pair{"q_v", size_t{kHeads * kPacked}},
+        std::pair{"b_v", size_t{kHeads * 64 * 2}}}) {
+    SCOPED_TRACE(name);
+    const size_t pitch = slot * kColumns;
+    std::vector<uint8_t> rows(pitch * 8, 0);
+    for (int r = 0; r < 4; ++r) {
+      std::fill_n(
+          rows.begin() + r * pitch + a * slot,
+          slot,
+          static_cast<uint8_t>(r + 1));
+    }
+    ASSERT_EQ(
+        cudaMemcpy(
+            fake.bound[name].data,
+            rows.data(),
+            rows.size(),
+            cudaMemcpyHostToDevice),
+        cudaSuccess);
+  }
+  const auto c = control->seq_clone(a, 3);
+  ASSERT_TRUE(c.has_value());
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  for (const auto& [name, slot] :
+       {std::pair{"q_v", size_t{kHeads * kPacked}},
+        std::pair{"b_v", size_t{kHeads * 64 * 2}}}) {
+    SCOPED_TRACE(name);
+    const size_t pitch = slot * kColumns;
+    std::vector<uint8_t> after(pitch * 8);
+    ASSERT_EQ(
+        cudaMemcpy(
+            after.data(),
+            fake.bound[name].data,
+            after.size(),
+            cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    for (int r = 0; r < 4; ++r) {
+      for (const size_t byte : {size_t{0}, slot - 1}) {
+        EXPECT_EQ(after[r * pitch + *c * slot + byte], r < 3 ? r + 1 : 0) << r;
+      }
+      // Nothing reaches past the slot into the next column.
+      if (*c + 1 < kColumns && *c + 1 != a) {
+        EXPECT_EQ(after[r * pitch + (*c + 1) * slot], 0) << r;
+      }
+    }
+  }
   kv->forget_handle(&handle);
 }
 
