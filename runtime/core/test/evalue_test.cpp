@@ -584,3 +584,37 @@ TEST_F(EValueTest, TryToListOptionalTensor) {
   EValue e(static_cast<int64_t>(42));
   EXPECT_EQ(e.tryToListOptionalTensor().error(), Error::InvalidType);
 }
+
+TEST_F(EValueTest, InternalBoxedEvalueListElements) {
+  TensorFactory<ScalarType::Float> tf;
+  executorch::aten::Tensor tensor = tf.ones({2});
+  EValue tensor_eval(tensor);
+
+  EValue* wrapped_tensors[1] = {&tensor_eval};
+  executorch::aten::Tensor unwrapped_tensors[1] = {tf.zeros({2})};
+  executorch::runtime::BoxedEvalueList<executorch::aten::Tensor> boxed_tensors(
+      wrapped_tensors, unwrapped_tensors, 1);
+  auto tensor_elems =
+      executorch::runtime::internal::boxed_evalue_list_elements(boxed_tensors);
+  ASSERT_EQ(tensor_elems.size(), 1U);
+  EXPECT_EQ(tensor_elems[0], &tensor_eval);
+
+  EValue* wrapped_opt[2] = {nullptr, &tensor_eval};
+  std::optional<executorch::aten::Tensor> unwrapped_opt[2];
+  executorch::runtime::BoxedEvalueList<std::optional<executorch::aten::Tensor>>
+      boxed_opt(wrapped_opt, unwrapped_opt, 2);
+  auto opt_elems =
+      executorch::runtime::internal::boxed_evalue_list_elements(boxed_opt);
+  ASSERT_EQ(opt_elems.size(), 2U);
+  EXPECT_EQ(opt_elems[0], nullptr);
+  EXPECT_EQ(opt_elems[1], &tensor_eval);
+  // Inspecting elements must not materialize unwrapped_opt.
+  EXPECT_FALSE(unwrapped_opt[0].has_value());
+  EXPECT_FALSE(unwrapped_opt[1].has_value());
+
+  executorch::runtime::BoxedEvalueList<executorch::aten::Tensor> empty_boxed(
+      wrapped_tensors, unwrapped_tensors, 0);
+  EXPECT_TRUE(
+      executorch::runtime::internal::boxed_evalue_list_elements(empty_boxed)
+          .empty());
+}
