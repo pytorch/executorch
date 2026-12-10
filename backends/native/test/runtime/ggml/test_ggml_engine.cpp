@@ -41,6 +41,7 @@
 #include <executorch/backends/native/runtime/engine/Engine.h>
 #include <executorch/backends/native/runtime/engine/ggml/GgmlCache.h>
 #include <executorch/backends/native/runtime/engine/ggml/GgmlExecutor.h>
+#include <executorch/backends/native/runtime/engine/ggml/GgmlTypes.h>
 #include <executorch/backends/native/runtime/native_graph_generated.h>
 #include <executorch/backends/native/test/runtime/TestProgram.h>
 #include <executorch/extension/llm/cache/cache_registry.h>
@@ -72,6 +73,7 @@ using testing::create_strings;
 using testing::create_tensor_arg;
 using testing::create_tensor_meta;
 using testing::FloatConstant;
+using testing::iota_floats;
 using testing::kQ4KBlockBytes;
 using testing::load_program;
 using testing::make_float_constant_package;
@@ -467,6 +469,39 @@ TEST(GgmlEngineTest, ExecutablesOfOneMethodShareItsBuffers) {
 
 // Storage lives with the context, so releasing every executable that binds it
 // keeps its value.
+// A rows-buffer write of more values than the CUDA and HIP kernels index in
+// 32 bits is refused by name, on every device; one up to the limit builds.
+TEST(GgmlEngineTest, RowWritesRefuseMoreValuesThanTheKernelsIndex) {
+  const ggml_init_params params{
+      .mem_size = 8 * ggml_tensor_overhead(),
+      .mem_buffer = nullptr,
+      .no_alloc = true};
+  ggml_context* ctx = ggml_init(params);
+  ASSERT_NE(ctx, nullptr);
+  constexpr int64_t kWidth = 64;
+  constexpr int64_t kRows = int64_t{UINT32_MAX} / kWidth;
+  ggml_tensor* dst = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kWidth, 4);
+  const auto write = [&](int64_t rows) {
+    return ggml_detail::set_rows_checked(
+        ctx,
+        dst,
+        ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kWidth, rows),
+        ggml_new_tensor_1d(ctx, GGML_TYPE_I32, rows),
+        "output 0");
+  };
+  EXPECT_NE(write(kRows), nullptr);
+  try {
+    write(kRows + 1);
+    ADD_FAILURE() << "a write past the kernels' 32-bit index was accepted";
+  } catch (const std::runtime_error& error) {
+    EXPECT_STREQ(
+        error.what(),
+        "ggml: output 0 writes 4294967296 values into a rows buffer, more "
+        "than one row write supports (4294967295)");
+  }
+  ggml_free(ctx);
+}
+
 TEST(GgmlEngineTest, SharedBufferLivesWithItsContext) {
   auto host = GgmlEngineHost::create();
   auto context = make_context(*host, make_counter_program());
@@ -4690,6 +4725,162 @@ std::unique_ptr<GgmlEngineContext> make_float_constant_context(
       make_float_constant_package(program_bytes, constants));
 }
 
+// out = factor * x over a float input of `shape`.
+std::vector<uint8_t> make_scale_program(
+    const std::vector<int64_t>& shape,
+    double factor) {
+  TestProgram program;
+  program.input("x", fbs::ScalarType::FLOAT, shape);
+  program.call(
+      "out",
+      "torch.ops.aten.mul.Tensor",
+      {{"self", std::string("x")}, {"other", factor}},
+      fbs::ScalarType::FLOAT,
+      shape);
+  return program.finish("out");
+}
+
+// An output that computes more columns than it declares cannot write past
+// its rows, drop its column, or write over the columns of the output beside
+// it, even inside the buffer: execute throws instead.
+TEST(GgmlEngineTest, RowsBufferOutputsRefuseColumnsPastTheRow) {
+  const auto declares_4_columns = [](int64_t computed) {
+    TestProgram program;
+    program.input("x", fbs::ScalarType::FLOAT, {2, computed});
+    program.call(
+        "out",
+        "torch.ops.aten.mul.Tensor",
+        {{"self", std::string("x")}, {"other", 2.0}},
+        fbs::ScalarType::FLOAT,
+        {2, 4});
+    return program.finish("out");
+  };
+  for (const auto& [computed, column] :
+       {std::pair<int64_t, int64_t>{8, 2},
+        std::pair<int64_t, int64_t>{6, 3},
+        std::pair<int64_t, int64_t>{6, 0}}) {
+    SCOPED_TRACE(computed);
+    auto host = GgmlEngineHost::create();
+    const std::shared_ptr<RowsBuffer> rows =
+        host->create_rows_buffer(ScalarType::Float, 2, 8);
+    auto neighbour_context = make_context(*host, make_scale_program({2, 4}, 1));
+    auto neighbour = neighbour_context->compile("forward");
+    neighbour->write_output_rows(0, rows, 0, 4);
+    const std::vector<float> theirs = iota_floats(8, 100.0f);
+    neighbour->set_input(0, theirs.data(), theirs.size(), ScalarType::Float);
+    neighbour->execute();
+    auto context = make_context(*host, declares_4_columns(computed));
+    auto executable = context->compile("forward");
+    executable->write_output_rows(0, rows, 0, column);
+    const std::vector<float> x(2 * computed, 1.0f);
+    executable->set_input(0, x.data(), x.size(), ScalarType::Float);
+    EXPECT_THROW(executable->execute(), std::runtime_error);
+    auto reader_context = make_context(*host, make_scale_program({2, 8}, 1));
+    auto reader = reader_context->compile("forward");
+    reader->read_input_rows(0, rows, {{0, 2}});
+    reader->execute();
+    std::vector<float> out(16), kept;
+    reader->get_output(0, out.data(), out.size(), ScalarType::Float);
+    for (size_t row = 0; row < 2; ++row) {
+      const auto first = out.begin() + static_cast<std::ptrdiff_t>(row * 8);
+      kept.insert(kept.end(), first + 4, first + 8);
+    }
+    EXPECT_EQ(kept, theirs);
+  }
+}
+
+// An output whose dynamic last dim is 0 at run time cannot write a rows
+// buffer: execute throws rather than dividing by its width.
+TEST(GgmlEngineTest, RowsBufferOutputsRefuseRunsOfNoColumns) {
+  TestProgram program;
+  program.dynamic_input("x", {1, 4, 0}, {1, 4, 8});
+  program.dynamic_call(
+      "out",
+      "torch.ops.aten.mul.Tensor",
+      {{"self", std::string("x")}, {"other", 2.0}},
+      {1, 4, 0},
+      {1, 4, 8});
+  auto host = GgmlEngineHost::create();
+  auto context = make_context(*host, program.finish("out"));
+  auto executable = context->compile("forward");
+  executable->write_output_rows(
+      0, host->create_rows_buffer(ScalarType::Float, 8, 8), 0, 0);
+  executable->resize_input(0, {1, 4, 0});
+  executable->set_input(0, nullptr, 0, ScalarType::Float);
+  EXPECT_THROW(executable->execute(), std::runtime_error);
+}
+
+// forward: off-graph attention over 4 tokens; wide: 64 muls of a 64 x 64
+// input, a larger graph than forward's.
+std::vector<uint8_t> make_attention_and_wide_program() {
+  TestProgram program;
+  program.input(
+      "q", fbs::ScalarType::FLOAT, {1, kOffGraphHeads, 4, kOffGraphDim});
+  program.input(
+      "k", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, 4, kOffGraphDim});
+  program.input(
+      "v", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, 4, kOffGraphDim});
+  program.input("position", fbs::ScalarType::LONG, {4, 1});
+  program.call(
+      "attention",
+      "torch.ops.kvcache.update_and_attend.default",
+      {{"q", std::string("q")},
+       {"k", std::string("k")},
+       {"v", std::string("v")},
+       {"position", std::string("position")},
+       {"layer_id", int64_t{0}},
+       {"scale", kOffGraphScale}},
+      fbs::ScalarType::FLOAT,
+      {1, kOffGraphHeads, 4, kOffGraphDim});
+  program.end_method("forward", "attention");
+  program.input("x", fbs::ScalarType::FLOAT, {64, 64});
+  std::string last = "x";
+  for (int i = 0; i < 64; ++i) {
+    const std::string name = "m" + std::to_string(i);
+    program.call(
+        name,
+        "torch.ops.aten.mul.Tensor",
+        {{"self", last}, {"other", 2.0}},
+        fbs::ScalarType::FLOAT,
+        {64, 64});
+    last = name;
+  }
+  program.end_method("wide", last);
+  return program.finish_program();
+}
+
+// A rows buffer bound while the off-graph cache grows, then unbound and freed:
+// growing the context's scheduler later reserves no graph that writes it.
+TEST(GgmlEngineTest, RowsBuffersFreedAfterTheCacheGrewAreNotReservedAgain) {
+  InstalledCache cache = install_cache(16, 2);
+  GgmlEngineOptions options;
+  options.graph_size = 1;
+  auto host = GgmlEngineHost::create(options);
+  auto context =
+      make_context(*host, make_attention_and_wide_program(), cache.options);
+  auto attention = context->compile("forward");
+  const std::vector<float> q(kOffGraphHeads * 4 * kOffGraphDim, 0.5f);
+  const std::vector<float> kv(kOffGraphKvHeads * 4 * kOffGraphDim, 0.25f);
+  const std::vector<int64_t> positions = {0, 1, 2, 3};
+  attention->set_input(0, q.data(), q.size(), ScalarType::Float);
+  attention->set_input(1, kv.data(), kv.size(), ScalarType::Float);
+  attention->set_input(2, kv.data(), kv.size(), ScalarType::Float);
+  attention->set_input(3, positions.data(), 4, ScalarType::Long);
+  std::shared_ptr<RowsBuffer> rows = host->create_rows_buffer(
+      ScalarType::Float, kOffGraphHeads * 4, kOffGraphDim);
+  attention->write_output_rows(0, rows, 0, 0);
+  attention->execute();
+  attention->write_output_rows(0, nullptr, 0, 0);
+  rows.reset();
+  auto wide = context->compile("wide");
+  const std::vector<float> x(64 * 64, 1.0f);
+  wide->set_input(0, x.data(), x.size(), ScalarType::Float);
+  wide->execute();
+  std::vector<float> out(64 * 64);
+  wide->get_output(0, out.data(), out.size(), ScalarType::Float);
+  EXPECT_EQ(out, std::vector<float>(64 * 64, std::ldexp(1.0f, 64)));
+}
+
 // Each (method, variance key) runs a 1x1 convolution with weight `w`, then a
 // batch norm with statistics `mean` and that variance, which the loader folds
 // into `w`.
@@ -6794,6 +6985,20 @@ TEST(GgmlEngineGpuTest, SharedConstantsReuseIdenticalStorage) {
   source_linear.reset();
   source.reset();
   EXPECT_EQ(run_linear(*linear), want);
+}
+
+// A GPU executable refuses a CPU host's rows buffer (the engine contract
+// passes rows between GPU executables).
+TEST(GgmlEngineGpuTest, RowsBuffersPassRowsBetweenExecutables) {
+  auto host =
+      GgmlEngineHost::create(GgmlEngineOptions{.device = GgmlDevice::Gpu});
+  auto context = make_context(*host, make_scale_program({1, 4, 8}, 2));
+  auto executable = context->compile("forward");
+  auto cpu_host = GgmlEngineHost::create();
+  EXPECT_THROW(
+      executable->write_output_rows(
+          0, cpu_host->create_rows_buffer(ScalarType::Float, 8, 8), 0, 0),
+      std::invalid_argument);
 }
 
 // DFlash blocks on the GPU attend their owner's context and whole block within

@@ -47,6 +47,9 @@ struct GraphInstance;
 // compile that binds each key, so releasing executables keeps its value; a
 // constant lives while an executable holds it.
 struct GgmlContextState {
+  // The GgmlEngineHost that created the context, whose rows buffers its
+  // executables bind.
+  const void* host = nullptr;
   struct Constant {
     std::weak_ptr<ggml_tensor> tensor;
     // How the tensor was loaded, which every later binder must match.
@@ -105,6 +108,27 @@ struct GgmlContextState {
   size_t compute_buffer_allocations = 0;
 };
 
+// Rows a GgmlEngineHost keeps in its device's memory, as one [row_elements,
+// rows] tensor.
+struct GgmlRowsBuffer final : RowsBuffer {
+  explicit GgmlRowsBuffer(const void* host) : RowsBuffer(host) {}
+
+  ggml_context_ptr context;
+  ggml_backend_buffer_ptr buffer;
+  ggml_tensor* tensor = nullptr;
+  int64_t rows = 0;
+  int64_t row_elements = 0;
+};
+
+// Throws std::invalid_argument for a dtype other than Float, a nonpositive
+// extent or more rows than int32 indices reach.
+std::shared_ptr<GgmlRowsBuffer> make_ggml_rows_buffer(
+    const void* host,
+    ggml_backend_dev_t device,
+    ScalarType dtype,
+    int64_t rows,
+    int64_t row_elements);
+
 // Constants a context lends, by the data key the exporter named, and the
 // package they loaded from, whose bytes a borrower's must equal; `host`
 // identifies the GgmlEngineHost whose contexts may share them.
@@ -116,7 +140,8 @@ struct GgmlSharedConstants final : SharedConstants {
 };
 
 // The constants of `state` that `data_keys` of `package` name, as live
-// executables loaded them, with the metadata of the binding that loaded each.
+// executables loaded them, with the metadata of the binding that loaded each,
+// lent under the identity of `state`'s host.
 // Throws std::invalid_argument for a key the package lacks, one no live
 // executable of `state` loaded (unread, released, or used from another
 // context's storage, which only that context lends), one loaded more than one
@@ -125,7 +150,6 @@ struct GgmlSharedConstants final : SharedConstants {
 std::shared_ptr<const GgmlSharedConstants> export_ggml_constants(
     const GgmlContextState& state,
     std::shared_ptr<const Package> package,
-    const void* host,
     const std::vector<std::string>& data_keys);
 
 // Why the constant `local_key` of `package` cannot use the lent `source_key`:

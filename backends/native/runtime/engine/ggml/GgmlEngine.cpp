@@ -175,6 +175,16 @@ std::unique_ptr<GgmlEngineContext> GgmlEngineHost::create_ggml_context_impl(
       impl_.get()));
 }
 
+std::shared_ptr<RowsBuffer> GgmlEngineHost::create_rows_buffer(
+    ScalarType dtype,
+    int64_t rows,
+    int64_t row_elements) {
+  ggml_backend_dev_t device = impl_->options.device == GgmlDevice::Gpu
+      ? select_ggml_gpu_device(impl_->options)
+      : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+  return make_ggml_rows_buffer(impl_.get(), device, dtype, rows, row_elements);
+}
+
 std::unique_ptr<EngineContext> GgmlEngineHost::create_context_sharing_constants(
     std::shared_ptr<const Program> program,
     std::shared_ptr<const Package> package,
@@ -212,7 +222,6 @@ struct GgmlEngineContext::Impl {
   // Keeps the cache kv_cache points into alive.
   std::shared_ptr<executorch::extension::llm::cache::Cache> cache;
   GgmlKvCache kv_cache;
-  const void* host = nullptr;
   // The package export_constants lends, which the context also holds.
   std::shared_ptr<const Package> package;
   size_t materialized_constant_bytes = 0;
@@ -233,7 +242,7 @@ GgmlEngineContext::GgmlEngineContext(
           std::move(options),
           std::move(cache),
           kv_cache)) {
-  impl_->host = host;
+  impl_->state.host = host;
   impl_->package = std::move(package);
   // A method that only reads a key another method writes still binds the
   // shared storage.
@@ -340,8 +349,7 @@ std::vector<std::string> GgmlEngineContext::shared_constant_keys() const {
 
 std::shared_ptr<const SharedConstants> GgmlEngineContext::export_constants(
     const std::vector<std::string>& data_keys) const {
-  return export_ggml_constants(
-      impl_->state, impl_->package, impl_->host, data_keys);
+  return export_ggml_constants(impl_->state, impl_->package, data_keys);
 }
 
 size_t GgmlEngineContext::heap_copied_constant_bytes() const {
