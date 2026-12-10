@@ -14,13 +14,13 @@
 namespace ptn::testing {
 
 // cppcheck-suppress unusedFunction
-std::unique_ptr<EngineHost> make_engine_host(const HostOptions& options) {
-  if (options.allow_activation_quant_for_weight_only) {
-    throw std::invalid_argument(
-        "vulkan: never quantizes activations, so it rejects "
-        "allow_activation_quant_for_weight_only");
-  }
+std::unique_ptr<EngineHost> make_engine_host(const HostOptions& /*options*/) {
   return VulkanEngineHost::create();
+}
+
+// cppcheck-suppress unusedFunction
+bool quantizes_weight_only_activations(const HostOptions& /*options*/) {
+  return false;
 }
 
 } // namespace ptn::testing
