@@ -8,6 +8,7 @@
   the indentation below is purely for readability and contributes nothing to
   the rendered output.
 #}
+{%- set profile = server_system_profile | default({}) -%}
 {%- macro render_content(content) -%}
     {%- if content is string -%}
         {{- content -}}
@@ -85,6 +86,9 @@
     {{- '<atem:parameter name="example_parameter_1">value_1</atem:parameter>\n' -}}
     {{- '<atem:parameter name="example_parameter_2">This is the value for the second parameter\nthat can span\n"multiple" lines\n</atem:parameter>\n' -}}
     {{- '</atem:invoke>\n</atem:function_calls>' -}}
+    {%- if profile.tool_use_instruction is defined -%}
+        {{- '\n\n' ~ profile.tool_use_instruction -}}
+    {%- endif -%}
 {%- endmacro -%}
 {%- macro render_reasoning() -%}
     {%- set rs = reasoning_strength if reasoning_strength is defined and reasoning_strength else 'high' -%}
@@ -111,7 +115,7 @@
     {%- set ns.has_system = true -%}
 {%- endif -%}
 {%- if not ns.has_system -%}
-    {{- '<|start|>system<|message|>You are a helpful AI assistant.' -}}
+    {{- '<|start|>system<|message|>' ~ profile.model_identity | default('You are a helpful AI assistant.') -}}
     {%- set kc = knowledge_cutoff if knowledge_cutoff is defined and knowledge_cutoff else '2026-01-04' -%}
     {{- '\nKnowledge cutoff: ' + kc + '.' -}}
     {%- if current_date is defined and current_date -%}
@@ -151,7 +155,11 @@
             {%- endif -%}
         {%- endfor -%}
         {{- '<|start|>system<|message|>' -}}
-        {{- (reasoning_meta.lines | join('\n')) if reasoning_meta.changed else sys_text -}}
+        {%- set body = (reasoning_meta.lines | join('\n')) if reasoning_meta.changed else sys_text -%}
+        {%- if not ns.metadata_rendered and profile.model_identity is defined -%}
+            {{- profile.model_identity ~ ('\n\n' if body else '') -}}
+        {%- endif -%}
+        {{- body -}}
         {%- if not ns.metadata_rendered -%}
             {%- if not reasoning_meta.declared -%}
                 {{- '\n\n' -}}

@@ -17,6 +17,10 @@ import re
 import uuid
 from pathlib import Path
 
+from executorch.examples.llm_server.python.chat_template import (
+    add_template_config_arguments,
+    template_config_kwargs,
+)
 from executorch.examples.llm_server.python.errors import APIError, ContextLengthExceeded
 from executorch.examples.llm_server.python.hud.metrics import Turn
 from executorch.examples.llm_server.python.protocol import ChatCompletionRequest
@@ -498,7 +502,10 @@ def build_app_from_args(args):
         preserve_tool_names=args.preserve_tool_names,
         strip_rendered_bos=True,
         append_generation_prompt_after_tool_response=True,
+        **template_config_kwargs(args),
     )
+    if args.chat_template_file is not None:
+        template.generation_preamble()
     worker = _spawn(args)
     runtime = SessionRuntime(worker)
     from .stream_parser import MuseGlimmerToolReasoningParser
@@ -584,6 +591,7 @@ def main() -> None:
         help="Warm append-only resume for named sessions when available.",
     )
     _add_tool_name_argument(p)
+    add_template_config_arguments(p)
     p.add_argument(
         "--tool-parser",
         choices=("atem", "none"),

@@ -210,6 +210,49 @@ def test_spawn_defaults_worker_bin_and_omits_empty_data_path(monkeypatch):
     assert "--warm_resume=false" in cmd
 
 
+def test_legacy_invalid_external_template_does_not_spawn_worker(tmp_path, monkeypatch):
+    import sys
+
+    from jinja2 import Environment
+    from transformers import AutoTokenizer
+
+    class Tokenizer:
+        bos_token = "<s>"
+
+        def apply_chat_template(self, messages, **kwargs):
+            return (
+                Environment()
+                .from_string(self.chat_template)
+                .render(messages=messages, **kwargs)
+            )
+
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda _: Tokenizer())
+    monkeypatch.setattr(
+        serve,
+        "_spawn",
+        lambda _: pytest.fail("worker started before template validation"),
+    )
+    path = tmp_path / "unfinished.jinja"
+    path.write_text("{% if tools %}", encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "serve.py",
+            "--model-path",
+            "unused.pte",
+            "--tokenizer-path",
+            "unused.json",
+            "--hf-tokenizer",
+            "fixture",
+            "--chat-template-file",
+            str(path),
+        ],
+    )
+    with pytest.raises(APIError, match="Invalid chat template input"):
+        serve.main()
+
+
 @pytest.mark.parametrize("preserve", [False, True])
 def test_build_app_uses_muse_glimmer_options(monkeypatch, preserve):
     import sys

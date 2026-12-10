@@ -100,7 +100,8 @@ class MuseGlimmerChatTemplate(ChatTemplate):
     def __init__(self, *args, preserve_tool_names: bool = False, **kwargs):
         if preserve_tool_names:
             self.format_tool_name = _preserved_tool_name
-        kwargs["chat_template"] = Path(__file__).with_suffix(".jinja").read_text()
+        if "chat_template" not in kwargs:
+            kwargs["chat_template"] = Path(__file__).with_suffix(".jinja").read_text()
         super().__init__(*args, **kwargs)
 
     @cached_property

@@ -17,7 +17,7 @@ from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from typing import AsyncIterator, Callable, Iterable, Optional, Protocol
 
-from .chat_template import ChatTemplate
+from .chat_template import ChatTemplate, validate_request_template_kwargs
 from .errors import (
     APIError,
     ContextLengthExceeded,
@@ -777,6 +777,7 @@ class ServingChat:
     def _reject_invalid_values(req: ChatCompletionRequest) -> None:
         """Reject invalid types/ranges (invalid_value); these take precedence over
         the unsupported-parameter error."""
+        validate_request_template_kwargs(req.chat_template_kwargs)
         ServingChat._reject_invalid_visibility(req)
         if req.temperature is not None and (
             not math.isfinite(req.temperature)

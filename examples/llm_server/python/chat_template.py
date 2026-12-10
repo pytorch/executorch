@@ -7,17 +7,19 @@
 """Render OpenAI chat messages into a single prompt string.
 
 The ExecuTorch runner tokenizes a plain prompt; chat formatting is the server's
-job (control plane). We require the model's own Hugging Face ``chat_template``
-(via ``--hf-tokenizer``) for correct, tool-aware, reasoning-aware formatting.
+job (control plane). We use the Hugging Face tokenizer's ``chat_template``
+(via ``--hf-tokenizer``) unless a trusted template is supplied at startup.
 The generic ChatML fallback is opt-in only (``allow_fallback``): it is
 approximate and cannot reproduce model-specific controls (e.g. enable_thinking),
 so it must be a deliberate choice rather than a silent default.
 """
 
+import argparse
 import json
 import logging
 from collections.abc import Callable
 from copy import deepcopy
+from pathlib import Path
 from typing import Any, Optional
 
 from .errors import APIError
@@ -50,6 +52,70 @@ _TOOL_RESPONSE_GENERATION_PROMPT_MARKERS = (
     "<tool_response|>\n",
     "<turn|>\n",
 )
+
+
+def _validated_system_profile(profile: Any) -> dict[str, str]:
+    if not isinstance(profile, dict):
+        raise ValueError("system profile must be a JSON object")
+    for key, value in profile.items():
+        if key not in ("model_identity", "tool_use_instruction"):
+            raise ValueError(f"unknown system profile field: {key!r}")
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"system profile field {key!r} must be a nonempty string")
+    return dict(profile)
+
+
+def _read_chat_template(path: str) -> str:
+    try:
+        template = Path(path).expanduser().read_text(encoding="utf-8")
+        if not template.strip():
+            raise ValueError("template must not be blank")
+        return template
+    except (OSError, ValueError) as error:
+        raise argparse.ArgumentTypeError(f"{path}: {error}") from error
+
+
+def _read_system_profile(path: str) -> dict[str, str]:
+    try:
+        text = Path(path).expanduser().read_text(encoding="utf-8")
+        return _validated_system_profile(json.loads(text))
+    except (OSError, ValueError) as error:
+        raise argparse.ArgumentTypeError(f"{path}: {error}") from error
+
+
+def add_template_config_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--chat-template-file",
+        type=_read_chat_template,
+        metavar="PATH",
+        help="Use this trusted UTF-8 Jinja file instead of the model's chat template.",
+    )
+    parser.add_argument(
+        "--system-profile",
+        type=_read_system_profile,
+        metavar="PATH",
+        help="UTF-8 JSON object with optional model_identity and tool_use_instruction strings.",
+    )
+
+
+def template_config_kwargs(args: argparse.Namespace) -> dict[str, Any]:
+    """Forward only explicit startup options, leaving model defaults intact."""
+    config = {
+        "chat_template": args.chat_template_file,
+        "system_profile": args.system_profile,
+    }
+    return {key: value for key, value in config.items() if value is not None}
+
+
+def validate_request_template_kwargs(kwargs: Optional[dict[str, Any]]) -> None:
+    for key in ("chat_template", "server_system_profile"):
+        if kwargs and key in kwargs:
+            raise APIError(
+                400,
+                f"chat_template_kwargs.{key} is reserved for server configuration.",
+                "invalid_request_error",
+                "invalid_value",
+            )
 
 
 def _content_text(content) -> str:
@@ -141,12 +207,10 @@ class ChatTemplate:
         append_generation_prompt_after_tool_response: bool = False,
         tool_response_generation_prompt_markers: Optional[tuple[str, ...]] = None,
         chat_template: Optional[str] = None,
+        system_profile: Optional[dict[str, str]] = None,
     ):
         if strip_rendered_prefix and strip_rendered_bos:
             raise ValueError("use either strip_rendered_prefix or strip_rendered_bos")
-        # Server-level defaults (e.g. {"enable_thinking": False}); per-request
-        # chat_template_kwargs override these.
-        self._defaults = default_template_kwargs or {}
         self._assistant_header = assistant_header
         self._warned_assistant_header = False
         self._strip_rendered_prefix = strip_rendered_prefix
@@ -196,6 +260,28 @@ class ChatTemplate:
             logger.warning(
                 "No --hf-tokenizer; using approximate ChatML (no thinking control)."
             )
+        self._configure_render_options(
+            default_template_kwargs, chat_template, system_profile
+        )
+
+    def _configure_render_options(self, defaults, chat_template, system_profile):
+        self._defaults = dict(defaults or {})
+        if chat_template is not None:
+            # HF consults the render kwarg before the tokenizer's template.
+            self._defaults.pop("chat_template", None)
+        if "server_system_profile" in self._defaults:
+            raise ValueError(
+                "pass system_profile directly, not in default_template_kwargs"
+            )
+        self._system_profile = (
+            _validated_system_profile(system_profile)
+            if system_profile is not None
+            else None
+        )
+        if self._hf is None and self._system_profile is not None:
+            raise ValueError(
+                "system_profile requires an HF chat template; ChatML fallback cannot render it"
+            )
 
     def render(
         self,
@@ -203,8 +289,11 @@ class ChatTemplate:
         tools: Optional[list[dict[str, Any]]] = None,
         template_kwargs: Optional[dict[str, Any]] = None,
     ) -> str:
-        kwargs = {**self._defaults, **(template_kwargs or {})}
+        validate_request_template_kwargs(template_kwargs)
         if self._hf is not None:
+            kwargs = {**self._defaults, **(template_kwargs or {})}
+            if self._system_profile is not None:
+                kwargs["server_system_profile"] = self._system_profile.copy()
             dumped = [m.model_dump(exclude_none=True) for m in messages]
             _decode_tool_call_arguments(dumped)
             from jinja2 import TemplateError
@@ -234,7 +323,7 @@ class ChatTemplate:
                     f"{self._strip_rendered_prefix!r}"
                 )
             return self._maybe_append_tool_response_generation_prompt(
-                rendered, messages, tools, kwargs
+                rendered, messages, tools, template_kwargs
             )
         return self._fallback(messages)
 
@@ -243,7 +332,7 @@ class ChatTemplate:
         rendered: str,
         messages: list[ChatMessage],
         tools: Optional[list[dict[str, Any]]],
-        template_kwargs: dict[str, Any],
+        template_kwargs: Optional[dict[str, Any]],
     ) -> str:
         if (
             not self._append_generation_prompt_after_tool_response
@@ -284,6 +373,7 @@ class ChatTemplate:
         the resident one (for Qwen3 the scaffold is tool-independent -> same key).
         Returns ``""`` for the fallback / no-scaffold templates (fix is a no-op).
         """
+        validate_request_template_kwargs(template_kwargs)
         merged = {**self._defaults, **(template_kwargs or {})}
         if tools:
             try:
