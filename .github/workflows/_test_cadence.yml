@@ -28,7 +28,7 @@ on:
 
 jobs:
   test-aot:
-    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
+    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@release/2.16
     permissions:
       contents: read
     with:
@@ -50,7 +50,7 @@ jobs:
         python -m pytest backends/cadence/aot/tests/ backends/cadence/test/ backends/cadence/runtime/tests/ -v -n auto
 
   test-ops:
-    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
+    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@release/2.16
     permissions:
       contents: read
     with:

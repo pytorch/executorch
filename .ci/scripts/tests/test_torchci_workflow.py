@@ -107,7 +107,7 @@ class TorchciWorkflowTest(unittest.TestCase):
         self.assertNotIn("permissions", workflow["jobs"]["linux"])
         self.assertEqual(
             workflow["jobs"]["linux"]["uses"],
-            "pytorch/test-infra/.github/workflows/linux_job_v3.yml@main",
+            "pytorch/test-infra/.github/workflows/linux_job_v3.yml@release/2.16",
         )
 
     def test_all_four_callers_have_the_intended_opt_in_and_permission(self):
