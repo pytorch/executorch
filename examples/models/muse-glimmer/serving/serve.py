@@ -40,6 +40,7 @@ from executorch.examples.models.muse_glimmer.serving.framing import (
     body_spans,
     clean_body,
     CONTROLS,
+    HEADER_RE,
     recipient_bodies,
     wire_tool_name,
 )
@@ -231,6 +232,14 @@ class MuseGlimmerServingChat(ServingChat):
             if isinstance(self._template, ChatTemplate)
             else wire_tool_name
         )
+
+    def _preamble_for_parser(self, preamble: str | None) -> str:
+        # When an external template already opened a Harmony channel (such as
+        # ` to=self<|message|>`), prime buffered and streaming parsers with that
+        # exact header so reasoning is not misclassified as visible content.
+        if preamble and HEADER_RE.fullmatch(preamble):
+            return preamble
+        return ""
 
     def _visible_content(self, text: str) -> str:
         # The recipient-aware extractor already removed framing. Parsing the

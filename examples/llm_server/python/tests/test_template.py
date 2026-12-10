@@ -367,6 +367,41 @@ def test_message_dependent_generation_prefix_preserved_or_skipped_on_replay(
     rendered_nh = no_header.render(turn1)
     assert no_header.generation_preamble_for_prompt(rendered_nh, turn1) is None
 
+    # Multi-header generation prefix returns None so replay never drops prefilled text.
+    multi_header = ChatTemplate(
+        tokenizer_dir,
+        chat_template=(
+            "{% for m in messages %}<|start|>{{ m.role }}<|message|>{{ m.content }}<|eot|>{% endfor %}"
+            "{% if add_generation_prompt %}<|start|>assistant to=user<|message|>I will check.<|eom|><|start|>assistant{% endif %}"
+        ),
+        assistant_header="<|start|>assistant",
+    )
+    rendered_mh = multi_header.render(turn1)
+    assert rendered_mh.endswith("<|start|>assistant")
+    assert multi_header.generation_preamble_for_prompt(rendered_mh, turn1) is None
+
+
+def test_tool_turn_explicit_bare_header_preserves_template_choice(tokenizer_dir):
+    template = ChatTemplate(
+        tokenizer_dir,
+        chat_template=(
+            "{% for m in messages %}<|start|>{{ m.role }}<|message|>{{ m.content }}<|eot|>{% endfor %}"
+            "{% if add_generation_prompt %}<|start|>assistant"
+            "{% if messages[-1].role != 'tool' %} to=user<|message|>{% endif %}{% endif %}"
+        ),
+        assistant_header="<|start|>assistant",
+        append_generation_prompt_after_tool_response=True,
+    )
+    user_turn = [ChatMessage(role="user", content="hi")]
+    tool_turn = user_turn + [
+        ChatMessage(role="assistant", content="calling"),
+        ChatMessage(role="tool", tool_call_id="c1", content="ok"),
+    ]
+    assert template.render(user_turn).endswith("<|start|>assistant to=user<|message|>")
+    rendered_tool = template.render(tool_turn)
+    assert rendered_tool.endswith("<|eot|><|start|>assistant")
+    assert not rendered_tool.endswith(" to=user<|message|>")
+
 
 def test_strip_rendered_prefix_before_worker_tokenization():
     t = ChatTemplate(

@@ -476,6 +476,11 @@ class ServingChat:
     ):
         return self._tool_detector_cls().detect_and_parse(text, self._tool_schemas(req))
 
+    def _preamble_for_parser(self, preamble: Optional[str]) -> str:
+        """Return any prompt-prefilled channel framing that response parsers
+        should consume before newly generated text."""
+        return ""
+
     def _extract_response(
         self,
         req: ChatCompletionRequest,
@@ -485,6 +490,7 @@ class ServingChat:
         context=None,
         stopped=False,
         matched_stop=None,
+        preamble: Optional[str] = None,
     ):
         """Return tool calls, optional reasoning, and user-visible content."""
         # Generic detectors see visible text; recipient-aware adapters also need
@@ -506,6 +512,9 @@ class ServingChat:
             )
         )
         raw_text = self._truncate_raw(text, req, stopped, matched_stop)
+        prefix = self._preamble_for_parser(preamble)
+        if prefix:
+            raw_text = prefix + raw_text
         reasoning, text = self._split_reasoning(raw_text)
         tool_calls = None
         if self._tools_active(req):
@@ -1255,6 +1264,7 @@ class ServingChat:
                 stopped=stopped,
                 worker_finish=stats.finish_reason,
             ),
+            preamble=preamble,
         )
         # Compare future echoes against the finalized client-visible response.
         self._transcript.record_assistant_turn(
@@ -1370,6 +1380,7 @@ class ServingChat:
         stops: list[str],
         stop_hit: list[bool],
         stats: GenStats,
+        preamble: Optional[str] = None,
     ) -> AsyncIterator[DeltaMessage]:
         if req.ignore_eos:
             generation = self._clean_ignored_eos(req, generation, stop_hit, stats)
@@ -1379,6 +1390,9 @@ class ServingChat:
                 yield DeltaMessage(content=text)
             return
         parser = self._streaming_parser_factory()
+        prefix = self._preamble_for_parser(preamble)
+        if prefix:
+            parser.feed(prefix)
         return_reasoning = self._return_reasoning(req)
 
         def on_stop():
@@ -1460,7 +1474,15 @@ class ServingChat:
             yield delta
 
     async def _stream_tool_response(
-        self, req, generation, stops, stop_hit, stats, response, tool_context
+        self,
+        req,
+        generation,
+        stops,
+        stop_hit,
+        stats,
+        response,
+        tool_context,
+        preamble: Optional[str] = None,
     ):
         parts, reasoning_parts = [], []
         parser = (
@@ -1468,6 +1490,10 @@ class ServingChat:
             if self._tool_reasoning_parser_factory and self._return_reasoning(req)
             else None
         )
+        if parser is not None:
+            prefix = self._preamble_for_parser(preamble)
+            if prefix:
+                parser.feed(prefix)
 
         async for delta in self._stream_tool_output(
             generation, stops, stop_hit, parts, parser
@@ -1488,6 +1514,7 @@ class ServingChat:
                     stopped=stop_hit[0],
                     worker_finish=stats.finish_reason,
                 ),
+                preamble=preamble,
             )
         )
         response.remaining_reasoning = response.reasoning
@@ -1547,7 +1574,14 @@ class ServingChat:
                 # Stream safe reasoning, then validate complete tool calls.
                 response = _ToolResponse()
                 async for delta in self._stream_tool_response(
-                    req, generation, stops, stop_hit, stats, response, tool_context
+                    req,
+                    generation,
+                    stops,
+                    stop_hit,
+                    stats,
+                    response,
+                    tool_context,
+                    preamble=preamble,
                 ):
                     yield chunk(delta)
                 tool_calls = response.tool_calls
@@ -1568,6 +1602,7 @@ class ServingChat:
                     context=tool_context,
                     matched_stop=stats.matched_stop,
                     stopped=stop_hit[0] or stats.finish_reason == "stop",
+                    preamble=preamble,
                 )
                 if reasoning:
                     yield chunk(DeltaMessage(reasoning_content=reasoning))
@@ -1576,7 +1611,7 @@ class ServingChat:
             else:
                 content_parts, reasoning_parts = [], []
                 async for delta in self._stream_content_deltas(
-                    req, generation, stops, stop_hit, stats
+                    req, generation, stops, stop_hit, stats, preamble=preamble
                 ):
                     content_parts.append(delta.content or "")
                     reasoning_parts.append(delta.reasoning_content or "")

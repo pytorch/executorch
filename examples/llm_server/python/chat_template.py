@@ -384,7 +384,15 @@ class ChatTemplate:
             rendered.endswith(marker)
             for marker in self._tool_response_generation_prompt_markers
         )
-        if not has_prompt_marker and not rendered.endswith(self._assistant_header):
+        header_after_marker = (
+            bool(self._assistant_header)
+            and rendered.endswith(self._assistant_header)
+            and any(
+                rendered[: -len(self._assistant_header)].endswith(marker)
+                for marker in self._tool_response_generation_prompt_markers
+            )
+        )
+        if not has_prompt_marker and not header_after_marker:
             return rendered
 
         prompt = self._assistant_header + self.generation_preamble(
@@ -392,7 +400,7 @@ class ChatTemplate:
         )
         if not prompt or rendered.endswith(prompt):
             return rendered
-        if rendered.endswith(self._assistant_header):
+        if header_after_marker:
             return rendered + prompt[len(self._assistant_header) :]
         return rendered + prompt
 
@@ -474,19 +482,17 @@ class ChatTemplate:
         """Recover the actual generation prefix emitted after ``assistant_header``
         for ``rendered_prompt``.
 
-        Uses the cached empty-user probe on the fast path when ``rendered_prompt``
-        ends with ``assistant_header + probe``. When a template varies its
-        generation prefix by message content (or rejects the empty probe), diffs
-        against an ``add_generation_prompt=False`` render of ``messages``.
-        Returns ``None`` if the prefix cannot be verified, signaling the caller
-        to skip stored-token replay for this turn rather than corrupting history.
+        Diffs ``rendered_prompt`` against an ``add_generation_prompt=False``
+        render of ``messages`` so multi-header or message-dependent prefixes
+        cannot masquerade as a shorter suffix. Returns ``None`` if the boundary
+        cannot be verified or contains multiple assistant headers, signaling the
+        caller to skip stored-token replay for this turn rather than corrupting
+        history.
         """
         if probe is None:
             probe = self.generation_preamble(template_kwargs, tools=tools)
         marker = self._assistant_header
         if self._hf is None or not marker:
-            return probe
-        if rendered_prompt.endswith(marker + probe):
             return probe
         try:
             without_gen = self._render_hf(
@@ -502,7 +508,10 @@ class ChatTemplate:
         gen_prompt = rendered_prompt[len(without_gen) :]
         if not gen_prompt.startswith(marker):
             return None
-        return gen_prompt[len(marker) :]
+        preamble = gen_prompt[len(marker) :]
+        if marker in preamble:
+            return None
+        return preamble
 
     def assistant_header(self) -> str:
         return self._assistant_header

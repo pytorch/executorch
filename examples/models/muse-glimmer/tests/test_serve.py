@@ -319,11 +319,16 @@ def test_muse_glimmer_replays_message_dependent_generation_prefix(monkeypatch, s
             {"text": " to=user<|message|>Done.<|eot|>", "gen_ids": [888]},
         ]
     )
+    from executorch.examples.models.muse_glimmer.serving.stream_parser import (
+        MuseGlimmerStreamParser,
+    )
+
     chat = serve.MuseGlimmerServingChat(
         runtime,
         template,
         "muse_glimmer",
         reasoning_extractor=serve._extract_muse_glimmer_reasoning,
+        streaming_parser_factory=MuseGlimmerStreamParser,
     )
     client = TestClient(build_app(chat, "muse_glimmer"))
     messages = [{"role": "user", "content": "Why?"}]
@@ -337,8 +342,32 @@ def test_muse_glimmer_replays_message_dependent_generation_prefix(monkeypatch, s
         },
     )
     assert r1.status_code == 200, r1.text
+    if stream:
+        import json
+
+        chunks = [
+            json.loads(line[6:])
+            for line in r1.text.splitlines()
+            if line.startswith("data: {")
+        ]
+        reasoning = "".join(
+            c["choices"][0]["delta"].get("reasoning_content") or ""
+            for c in chunks
+            if c["choices"]
+        )
+        content = "".join(
+            c["choices"][0]["delta"].get("content") or ""
+            for c in chunks
+            if c["choices"]
+        )
+        assert reasoning == "Think."
+        assert content == "42."
+    else:
+        msg = r1.json()["choices"][0]["message"]
+        assert msg["reasoning_content"] == "Think."
+        assert msg["content"] == "42."
     messages += [
-        {"role": "assistant", "content": "Think.\n\n42."},
+        {"role": "assistant", "content": "42."},
         {"role": "user", "content": "Next"},
     ]
     r2 = client.post(
