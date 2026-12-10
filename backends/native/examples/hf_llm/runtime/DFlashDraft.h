@@ -38,9 +38,12 @@ size_t greedy_accepts(
     const std::vector<int64_t>& choices);
 
 // What a draft needs from its target's context: the values it taps, by name,
-// in the order its context rows concatenate them.
+// in the order its context rows concatenate them, and the constants it
+// imports from the target, as imported candidates whose source keys are the
+// target's keys that own their bytes.
 struct DFlashTargetRequirements {
   std::vector<std::string> taps;
+  std::vector<ShareCandidate> shared;
 };
 
 // A DFlash or DFlash2 draft package (examples/hf_llm/export_dflash.py) on one
@@ -51,12 +54,15 @@ class DFlashDraft {
  public:
   // One owner of a call: the new context rows it adds to its sequence, then
   // the block [anchor, mask, ...] that proposes. The rows are [context_count,
-  // context_width()] target hidden states at `context` in host memory.
+  // context_width()] target hidden states: at `context` in host memory, or
+  // from row `context_row` of the rows buffer the call reads. A step given
+  // `context_rows` reads only `context_row`, any other only `context`.
   struct Owner {
     int32_t seq = 0;
     const float* context = nullptr;
     int64_t context_count = 0;
     uint64_t anchor = 0;
+    int64_t context_row = 0;
   };
 
   using Proposal = DFlashProposal;
@@ -64,18 +70,26 @@ class DFlashDraft {
   // Loads `path` into a context of `host` whose cache, of `capacity` cells,
   // the CacheFactory backend `cache_backend_id` builds, in F16 when `half`,
   // binding the constants the draft imports to `base`, its target
-  // (bind_imports).
+  // (bind_imports), and sharing the target's storage for `candidates`, the
+  // imported ones on their binding alone and the others when the engine
+  // proves them identical to the draft's own copies.
   static std::unique_ptr<DFlashDraft> load(
       EngineHost& host,
       const std::string& path,
       const char* cache_backend_id,
       int capacity,
       bool half,
-      const ImportBase& base = {});
+      const ImportBase& base = {},
+      SharedConstantCandidates candidates = {});
 
-  // The tap names of the draft package at `path`, by role: `blk.{i}.inp` for
-  // each target layer i. Reads the package's metadata only.
-  static DFlashTargetRequirements target_requirements(const std::string& path);
+  // The tap names and share candidates of the draft package at `path`, from
+  // its metadata: `blk.{i}.inp` for each target layer i, and each constant it
+  // imports, such as the target's `token_embd.weight` and `output.weight`,
+  // once bound to `base`, the target (bind_imports throws for one that does
+  // not bind).
+  static DFlashTargetRequirements target_requirements(
+      const std::string& path,
+      const ImportBase& base);
 
   ~DFlashDraft();
   DFlashDraft(const DFlashDraft&) = delete;
@@ -97,6 +111,8 @@ class DFlashDraft {
 
   // How many sequences may be live at once.
   int max_seqs() const;
+  // The draft's constants that use the target's storage.
+  std::vector<std::string> shared_constant_keys() const;
   // Whether step(owners, proposals) fits: owners within max_seqs() and the
   // owners draft_forward was compiled for, 1 to max_context() new rows, 1 to
   // block_size() - 1 proposals, and cells for every owner's rows and block
@@ -112,8 +128,12 @@ class DFlashDraft {
 
   // One draft_forward over `owners`, each extending its sequence by its
   // context rows and proposing `proposals` rows from its block, which is then
-  // rewound so that only context stays in the cache.
-  std::vector<Proposal> step(const std::vector<Owner>& owners, int proposals);
+  // rewound so that only context stays in the cache. With `context_rows`,
+  // owners' rows come from it in place; otherwise from host memory.
+  std::vector<Proposal> step(
+      const std::vector<Owner>& owners,
+      int proposals,
+      std::shared_ptr<const RowsBuffer> context_rows = nullptr);
 
   // Replays the package's sample set `set`, each call from an empty cache,
   // and reports to `report` each call whose candidates differ or whose scores
