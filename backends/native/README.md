@@ -398,11 +398,16 @@ installed by the `Test Native Engines` workflow, including
 `run_classification` and `run_hf_llm_vulkan`; its tests do not require a GPU.
 
 The `Test Native GGML GPU` workflow builds `run_hf_llm_ggml` with GGML's CUDA
-backend (`bash .ci/scripts/test-native.sh ggml-cuda`) and HIP backend
-(`ggml-rocm`), and runs `.ci/scripts/test_native_muse_glimmer.py` with
-`--device gpu`; the GGML job runs the same script on the CPU. The script exports
-a tiny seeded Muse Glimmer and its generated token IDs must match eager PyTorch.
-On a GPU, the script also fails if ggml schedules any graph node on the CPU.
+backend (`bash .ci/scripts/test-native.sh ggml-cuda`), HIP backend
+(`ggml-rocm`) and Metal backend (`ggml-metal`), and runs
+`.ci/scripts/test_native_muse_glimmer.py` with `--device gpu`; the GGML job runs
+the same script on the CPU. The script exports a tiny seeded Muse Glimmer from
+its Hugging Face weights and from a Q8_0 GGUF of them, and its generated token
+IDs must match eager PyTorch. For the GGUF package eager runs the Q8_0-rounded
+weights: ggml's F32 testing option must match its tokens, and each token of
+ggml's default quantized path must be within 0.05 of eager's best logit, eager
+following those tokens. On a GPU, the script also fails if ggml schedules any
+graph node on the CPU.
 The CUDA and HIP architectures default to the CI runners'
 (`NATIVE_CUDA_ARCHITECTURES=86`, `NATIVE_HIP_ARCHITECTURES=gfx950`); set them
 for other GPUs, for example `80` for an A100 or `gfx942` for an MI300X.
