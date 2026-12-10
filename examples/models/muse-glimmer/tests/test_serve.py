@@ -210,13 +210,199 @@ def test_spawn_defaults_worker_bin_and_omits_empty_data_path(monkeypatch):
     assert "--warm_resume=false" in cmd
 
 
-def test_build_app_uses_muse_glimmer_options(monkeypatch):
+def test_legacy_invalid_external_template_does_not_spawn_worker(tmp_path, monkeypatch):
+    import sys
+
+    from jinja2 import Environment
+    from transformers import AutoTokenizer
+
+    class Tokenizer:
+        bos_token = "<s>"
+
+        def apply_chat_template(self, messages, **kwargs):
+            return (
+                Environment()
+                .from_string(self.chat_template)
+                .render(messages=messages, **kwargs)
+            )
+
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda _: Tokenizer())
+    monkeypatch.setattr(
+        serve,
+        "_spawn",
+        lambda _: pytest.fail("worker started before template validation"),
+    )
+    path = tmp_path / "unfinished.jinja"
+    path.write_text("{% if tools %}", encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "serve.py",
+            "--model-path",
+            "unused.pte",
+            "--tokenizer-path",
+            "unused.json",
+            "--hf-tokenizer",
+            "fixture",
+            "--chat-template-file",
+            str(path),
+        ],
+    )
+    with pytest.raises(ValueError, match="Invalid chat template"):
+        serve.main()
+
+
+@pytest.mark.parametrize("key", ["chat_template", "server_system_profile"])
+def test_muse_glimmer_rejects_reserved_chat_template_kwargs(key):
+    from executorch.examples.llm_server.python.server import build_app
+    from fastapi.testclient import TestClient
+
+    runtime = _FakeRuntime([{"text": "never"}])
+    chat = serve.MuseGlimmerServingChat(runtime, _StubTemplate(), "muse_glimmer")
+    client = TestClient(build_app(chat, "muse_glimmer"))
+    response = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "muse_glimmer",
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {key: "override"},
+        },
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_value"
+    assert not runtime.prompts
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_muse_glimmer_replays_message_dependent_generation_prefix(monkeypatch, stream):
+    from executorch.examples.llm_server.python.server import build_app
+    from executorch.examples.models.muse_glimmer.serving.chat_template import (
+        MuseGlimmerChatTemplate,
+    )
+    from fastapi.testclient import TestClient
+    from jinja2 import Environment
+    from transformers import AutoTokenizer
+
+    class Tokenizer:
+        bos_token = "<s>"
+        all_special_tokens = []
+
+        def apply_chat_template(self, messages, **kwargs):
+            return (
+                Environment()
+                .from_string(self.chat_template)
+                .render(messages=messages, bos_token=self.bos_token, **kwargs)
+            )
+
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda _: Tokenizer())
+    question_template = (
+        "{{ bos_token }}"
+        "{% for m in messages %}"
+        "<|start|>{{ m.role }}{% if m.role == 'assistant' %} to=user{% endif %}<|message|>{{ m.content }}<|eot|>"
+        "{% endfor %}"
+        "{% if add_generation_prompt %}<|start|>assistant"
+        "{% if messages[-1].content.endswith('?') %} to=self<|message|>{% endif %}{% endif %}"
+    )
+    template = MuseGlimmerChatTemplate(
+        "fixture",
+        chat_template=question_template,
+        assistant_header="<|start|>assistant",
+        strip_rendered_bos=True,
+    )
+    runtime = _FakeRuntime(
+        [
+            {
+                "text": "Think.<|eom|><|start|>assistant to=user<|message|>42.<|eot|>",
+                "gen_ids": [777],
+            },
+            {"text": " to=user<|message|>Done.<|eot|>", "gen_ids": [888]},
+        ]
+    )
+    from executorch.examples.models.muse_glimmer.serving.stream_parser import (
+        MuseGlimmerStreamParser,
+    )
+
+    chat = serve.MuseGlimmerServingChat(
+        runtime,
+        template,
+        "muse_glimmer",
+        reasoning_extractor=serve._extract_muse_glimmer_reasoning,
+        streaming_parser_factory=MuseGlimmerStreamParser,
+    )
+    client = TestClient(build_app(chat, "muse_glimmer"))
+    messages = [{"role": "user", "content": "Why?"}]
+    r1 = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "muse_glimmer",
+            "messages": messages,
+            "session_id": "s",
+            "stream": stream,
+        },
+    )
+    assert r1.status_code == 200, r1.text
+    if stream:
+        import json
+
+        chunks = [
+            json.loads(line[6:])
+            for line in r1.text.splitlines()
+            if line.startswith("data: {")
+        ]
+        reasoning = "".join(
+            c["choices"][0]["delta"].get("reasoning_content") or ""
+            for c in chunks
+            if c["choices"]
+        )
+        content = "".join(
+            c["choices"][0]["delta"].get("content") or ""
+            for c in chunks
+            if c["choices"]
+        )
+        assert reasoning == "Think."
+        assert content == "42."
+    else:
+        msg = r1.json()["choices"][0]["message"]
+        assert msg["reasoning_content"] == "Think."
+        assert msg["content"] == "42."
+    messages += [
+        {"role": "assistant", "content": "42."},
+        {"role": "user", "content": "Next"},
+    ]
+    r2 = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "muse_glimmer",
+            "messages": messages,
+            "session_id": "s",
+            "stream": stream,
+        },
+    )
+    assert r2.status_code == 200, r2.text
+    assert runtime.prompts[1].segments == [
+        {
+            "text": "<|start|>user<|message|>Why?<|eot|><|start|>assistant to=self<|message|>"
+        },
+        {"ids": [777]},
+        {"text": "<|eot|><|start|>user<|message|>Next<|eot|><|start|>assistant"},
+    ]
+
+
+@pytest.mark.parametrize("preserve", [False, True])
+def test_build_app_uses_muse_glimmer_options(monkeypatch, preserve):
+    import sys
+
     assert issubclass(serve.MuseGlimmerServingChat, serve.ServingChat)
     captured = {}
 
     class _FakeTemplate:
         def __init__(self, *args, **kwargs):
             captured["template_kwargs"] = kwargs
+
+        def generation_preamble(self):
+            captured["preflight"] = True
+            return ""
 
         def count_reasoning_tokens(self, ids):
             return None
@@ -240,17 +426,29 @@ def test_build_app_uses_muse_glimmer_options(monkeypatch):
 
     monkeypatch.setattr(serve, "MuseGlimmerServingChat", fake_serving)
     monkeypatch.setattr(serve, "build_app", lambda serving, model_id: _FakeApp())
-    serve.build_app_from_args(
-        SimpleNamespace(
-            hf_tokenizer="hf",
-            model_id="muse_glimmer",
-            max_context=10,
-            max_image_bytes=1234,
-            tool_parser="none",
-        )
+    monkeypatch.setitem(
+        sys.modules, "uvicorn", SimpleNamespace(run=lambda *args, **kwargs: None)
     )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "serve.py",
+            "--model-path",
+            "m.pte",
+            "--tokenizer-path",
+            "t.json",
+            "--hf-tokenizer",
+            "hf",
+            "--max-image-bytes",
+            "1234",
+        ]
+        + (["--preserve-tool-names"] if preserve else []),
+    )
+    serve.main()
 
     assert captured["template_kwargs"] == {
+        "preserve_tool_names": preserve,
         "assistant_header": "<|start|>assistant",
         "strip_rendered_bos": True,
         "append_generation_prompt_after_tool_response": True,
