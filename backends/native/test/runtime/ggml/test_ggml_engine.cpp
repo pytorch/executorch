@@ -39,6 +39,7 @@
 #include <executorch/backends/native/runtime/deserialize/Package.h>
 #include <executorch/backends/native/runtime/deserialize/test/PackageTestData.h>
 #include <executorch/backends/native/runtime/engine/Engine.h>
+#include <executorch/backends/native/runtime/engine/ggml/GgmlCache.h>
 #include <executorch/backends/native/runtime/native_graph_generated.h>
 #include <executorch/extension/llm/cache/cache_registry.h>
 #include <executorch/extension/llm/cache/kv_codec.h>
@@ -2464,6 +2465,33 @@ std::vector<uint8_t> make_layered_attention_program(
   return program.finish(sum);
 }
 
+// One kvcache::update_and_attend whose q [1, 4, Q, 8] holds only the query
+// rows of k, v [1, 2, T, 8] at positions [T, 1], as a DFlash draft's does.
+std::vector<uint8_t> make_dflash_attention_program(
+    int64_t queries,
+    int64_t tokens) {
+  TestProgram program;
+  program.input(
+      "q", fbs::ScalarType::FLOAT, {1, kOffGraphHeads, queries, kOffGraphDim});
+  program.input(
+      "k", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, kOffGraphDim});
+  program.input(
+      "v", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, kOffGraphDim});
+  program.input("position", fbs::ScalarType::LONG, {tokens, 1});
+  program.call(
+      "attention",
+      "torch.ops.kvcache.update_and_attend.default",
+      {{"q", std::string("q")},
+       {"k", std::string("k")},
+       {"v", std::string("v")},
+       {"position", std::string("position")},
+       {"layer_id", int64_t{0}},
+       {"scale", kOffGraphScale}},
+      fbs::ScalarType::FLOAT,
+      {1, kOffGraphHeads, queries, kOffGraphDim});
+  return program.finish("attention");
+}
+
 // A ggml cache built through the factory and published under a registry key,
 // with the context option that names it.
 struct InstalledCache {
@@ -2489,9 +2517,11 @@ InstalledCache install_cache(
     std::optional<int> max_write = std::nullopt,
     const char* kind = kv::kind::kSingle,
     std::vector<kv::KVStorage> layer_storage = {},
-    kv::KVQuantImpl kv_quant_impl = kv::KVQuantImpl::Auto) {
+    kv::KVQuantImpl kv_quant_impl = kv::KVQuantImpl::Auto,
+    std::optional<int> dflash_block_size = std::nullopt) {
   register_ggml_cache_builders();
   kv::CacheGeometry geometry;
+  geometry.dflash_block_size = dflash_block_size;
   for (const int window : windows) {
     geometry.layers.push_back(kv::LayerGeometry{
         .policy = window > 0
@@ -3382,6 +3412,411 @@ TEST(GgmlEngineTest, CellStepEndsWithItsForward) {
   EXPECT_THROW(gather->execute(), std::invalid_argument);
   EXPECT_EQ(cache.batch().pos(a), 1);
 }
+
+// The DFlash cell cache tests use the experimental cache API, as
+// cache_test.cpp does.
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+
+// What a DFlash cell cache should hold and attend: per sequence, the K/V of
+// the positions it keeps. A step appends each owner's rows, its context then
+// its block, at the positions continuing the owner's history. Its queries are
+// the owner's last `block` rows (the last row when `block` is 0), and each
+// attends every kept row of its owner, or on a windowed layer the rows
+// strictly within `window` positions of it either way, by naive softmax
+// attention.
+class DFlashReference {
+ public:
+  struct Run {
+    int32_t seq;
+    int64_t rows;
+  };
+
+  DFlashReference(int block, int window) : block_(block), window_(window) {}
+
+  void rewind(int32_t seq, int position) {
+    history_[seq].resize(static_cast<size_t>(position));
+  }
+
+  // `target` keeps `source`'s first `upto` rows, and its later rows are the
+  // ones `source` would write, so the two draft alike.
+  void clone(int32_t source, int32_t target, int upto) {
+    history_[target].assign(
+        history_[source].begin(), history_[source].begin() + upto);
+    salt_seq_[target] = salt_seq(source);
+  }
+
+  // Runs `runs` through `executable` after `batch` declares them, and returns
+  // the largest difference from the reference.
+  float step(
+      EngineExecutable& executable,
+      kv::BatchControl& batch,
+      const std::vector<Run>& runs,
+      int seed = 0) {
+    const int64_t per_owner = std::max(block_, 1);
+    int64_t n = 0;
+    for (const Run& run : runs) {
+      n += run.rows;
+    }
+    const auto queries = static_cast<int64_t>(runs.size()) * per_owner;
+    const int64_t kv_row = kOffGraphKvHeads * kOffGraphDim;
+    std::vector<float> q(kOffGraphHeads * queries * kOffGraphDim);
+    std::vector<float> k(kOffGraphKvHeads * n * kOffGraphDim);
+    std::vector<float> v(k.size());
+    std::vector<int64_t> positions;
+    std::vector<int32_t> seq_ids;
+    // Per query, its sequence and position.
+    std::vector<std::pair<int32_t, int64_t>> asked;
+    for (const Run& run : runs) {
+      std::vector<std::vector<float>>& history = history_[run.seq];
+      for (int64_t r = 0; r < run.rows; ++r) {
+        const auto t = static_cast<int64_t>(positions.size());
+        const auto pos = static_cast<int64_t>(history.size());
+        const double salt = 1.3 * salt_seq(run.seq) + seed;
+        positions.push_back(pos);
+        seq_ids.push_back(run.seq);
+        history.emplace_back(2 * kv_row);
+        for (int64_t h = 0; h < kOffGraphKvHeads; ++h) {
+          for (int64_t d = 0; d < kOffGraphDim; ++d) {
+            const auto key = static_cast<float>(
+                std::sin(0.3 * pos + 0.7 * h + 0.13 * d + 2 * salt));
+            const auto value = static_cast<float>(
+                std::cos(0.2 * pos - 0.5 * h + 0.31 * d + salt) *
+                (1 + pos % 3));
+            k[(h * n + t) * kOffGraphDim + d] = key;
+            v[(h * n + t) * kOffGraphDim + d] = value;
+            history.back()[h * kOffGraphDim + d] = key;
+            history.back()[kv_row + h * kOffGraphDim + d] = value;
+          }
+        }
+        if (r < run.rows - per_owner) {
+          continue;
+        }
+        const auto i = static_cast<int64_t>(asked.size());
+        asked.emplace_back(run.seq, pos);
+        for (int64_t h = 0; h < kOffGraphHeads; ++h) {
+          for (int64_t d = 0; d < kOffGraphDim; ++d) {
+            q[(h * queries + i) * kOffGraphDim + d] = static_cast<float>(
+                std::sin(0.17 * pos + 0.9 * h - 0.21 * d + salt));
+          }
+        }
+      }
+    }
+    if (!batch.declare_step(seq_ids)) {
+      throw std::runtime_error("reference: the cache refused the step");
+    }
+    executable.set_input(0, q.data(), q.size(), ScalarType::Float);
+    executable.set_input(1, k.data(), k.size(), ScalarType::Float);
+    executable.set_input(2, v.data(), v.size(), ScalarType::Float);
+    executable.set_input(
+        3, positions.data(), positions.size(), ScalarType::Long);
+    executable.execute();
+    std::vector<float> out(q.size());
+    executable.get_output(0, out.data(), out.size(), ScalarType::Float);
+
+    float worst = 0.0f;
+    for (int64_t i = 0; i < queries; ++i) {
+      const auto [seq, pos] = asked[i];
+      const std::vector<std::vector<float>>& history = history_[seq];
+      for (int64_t h = 0; h < kOffGraphHeads; ++h) {
+        const int64_t kv_head = h / (kOffGraphHeads / kOffGraphKvHeads);
+        const float* query = &q[(h * queries + i) * kOffGraphDim];
+        std::vector<double> weights(history.size(), 0.0);
+        double total = 0.0;
+        for (size_t s = 0; s < history.size(); ++s) {
+          if (window_ > 0 &&
+              std::abs(static_cast<int64_t>(s) - pos) >= window_) {
+            continue;
+          }
+          weights[s] = std::exp(
+              std::inner_product(
+                  query,
+                  query + kOffGraphDim,
+                  &history[s][kv_head * kOffGraphDim],
+                  0.0) *
+              kOffGraphScale);
+          total += weights[s];
+        }
+        for (int64_t d = 0; d < kOffGraphDim; ++d) {
+          double sum = 0.0;
+          for (size_t s = 0; s < history.size(); ++s) {
+            sum += weights[s] * history[s][kv_row + kv_head * kOffGraphDim + d];
+          }
+          worst = std::max(
+              worst,
+              std::abs(
+                  out[(h * queries + i) * kOffGraphDim + d] -
+                  static_cast<float>(sum / total)));
+        }
+      }
+    }
+    return worst;
+  }
+
+ private:
+  int32_t salt_seq(int32_t seq) const {
+    const auto it = salt_seq_.find(seq);
+    return it == salt_seq_.end() ? seq : it->second;
+  }
+
+  int block_;
+  int window_;
+  std::map<int32_t, std::vector<std::vector<float>>> history_;
+  std::map<int32_t, int32_t> salt_seq_;
+};
+
+InstalledCache install_dflash_cache(
+    int block,
+    int window = 0,
+    ScalarType kv_dtype = ScalarType::Float) {
+  return install_cache(
+      64,
+      1,
+      kv_dtype,
+      static_cast<int>(kOffGraphDim),
+      {window},
+      std::nullopt,
+      kv::kind::kBatchedCell,
+      {},
+      kv::KVQuantImpl::Auto,
+      block);
+}
+
+// Owners of unequal contexts, the larger id first, draft their blocks in one
+// forward: each block attends its owner's context and whole block, including
+// later rows, and nothing of the other owner. Rewinding the blocks keeps the
+// context for the next round, across graph caching modes and both storage
+// types.
+TEST(GgmlEngineTest, DFlashCellCacheAttendsContextAndBlocksNonCausally) {
+  for (const size_t graphs : {size_t{0}, size_t{4}}) {
+    for (const auto& [dtype, tol] :
+         {std::pair{ScalarType::Float, 1e-4f},
+          std::pair{ScalarType::Half, 2e-2f}}) {
+      SCOPED_TRACE(
+          "graphs " + std::to_string(graphs) + ", " +
+          std::string(scalar_type_name(dtype)));
+      InstalledCache cache = install_dflash_cache(2, 0, dtype);
+      auto host = f32_attention_host(graphs);
+      auto context = make_context(
+          *host, make_dflash_attention_program(4, 8), cache.options);
+      auto draft = context->compile("forward");
+      const int32_t a = *cache.batch().seq_new();
+      const int32_t b = *cache.batch().seq_new();
+      DFlashReference reference(2, 0);
+      for (int round = 0; round < 3; ++round) {
+        SCOPED_TRACE(round);
+        // Contexts of 3 and 1 rows on the first round, 1 and 3 after.
+        const int64_t b_rows = round == 0 ? 5 : 3;
+        EXPECT_LT(
+            reference.step(
+                *draft, cache.batch(), {{b, b_rows}, {a, 8 - b_rows}}, round),
+            tol);
+        for (const int32_t seq : {a, b}) {
+          const int kept = cache.batch().pos(seq) - 2;
+          ASSERT_TRUE(cache.batch().rewind(seq, kept));
+          reference.rewind(seq, kept);
+        }
+      }
+      EXPECT_EQ(cache.batch().pos(b), 3 + 1 + 1);
+      EXPECT_EQ(cache.batch().pos(a), 1 + 3 + 3);
+    }
+  }
+}
+
+// On a windowed layer a query attends the rows strictly within the window on
+// either side, so a block's first query sees later block rows and the newest
+// context, and not the oldest.
+TEST(GgmlEngineTest, DFlashCellCacheWindowsAreSymmetric) {
+  InstalledCache cache = install_dflash_cache(4, 3);
+  auto host = f32_attention_host();
+  auto first_context =
+      make_context(*host, make_dflash_attention_program(4, 10), cache.options);
+  auto next_context =
+      make_context(*host, make_dflash_attention_program(4, 6), cache.options);
+  auto first = first_context->compile("forward");
+  auto next = next_context->compile("forward");
+  const int32_t a = *cache.batch().seq_new();
+  DFlashReference reference(4, 3);
+  EXPECT_LT(reference.step(*first, cache.batch(), {{a, 10}}), 1e-4f);
+  ASSERT_TRUE(cache.batch().rewind(a, 6));
+  reference.rewind(a, 6);
+  EXPECT_LT(reference.step(*next, cache.batch(), {{a, 6}}, 3), 1e-4f);
+}
+
+// A clone of a drafting sequence keeps its context and never its block, cloned
+// while the block is in the cache or after the block's rewind, and then drafts
+// as its source does.
+TEST(GgmlEngineTest, DFlashCellCacheClonesContextWithoutTheBlock) {
+  InstalledCache cache = install_dflash_cache(2);
+  auto host = f32_attention_host();
+  auto first_context =
+      make_context(*host, make_dflash_attention_program(2, 5), cache.options);
+  auto next_context =
+      make_context(*host, make_dflash_attention_program(2, 3), cache.options);
+  auto first = first_context->compile("forward");
+  auto next = next_context->compile("forward");
+  const int32_t a = *cache.batch().seq_new();
+  DFlashReference reference(2, 0);
+  EXPECT_LT(reference.step(*first, cache.batch(), {{a, 5}}), 1e-4f);
+  const std::optional<int32_t> during = cache.batch().seq_clone(a, 3);
+  ASSERT_TRUE(cache.batch().rewind(a, 3));
+  reference.rewind(a, 3);
+  const std::optional<int32_t> after = cache.batch().seq_clone(a, std::nullopt);
+  ASSERT_TRUE(during.has_value());
+  ASSERT_TRUE(after.has_value());
+  std::vector<float> drafted;
+  for (const int32_t seq : {a, *during, *after}) {
+    SCOPED_TRACE(seq);
+    EXPECT_EQ(cache.batch().pos(seq), 3);
+    if (seq != a) {
+      reference.clone(a, seq, 3);
+    }
+    EXPECT_LT(reference.step(*next, cache.batch(), {{seq, 3}}, 1), 1e-4f);
+    std::vector<float> out(kOffGraphHeads * 2 * kOffGraphDim);
+    next->get_output(0, out.data(), out.size(), ScalarType::Float);
+    if (seq == a) {
+      drafted = out;
+    } else {
+      EXPECT_EQ(out, drafted);
+    }
+    ASSERT_TRUE(cache.batch().rewind(seq, 4));
+    reference.rewind(seq, 4);
+  }
+}
+
+// A zero block keeps every row it writes and queries each owner's last row.
+TEST(GgmlEngineTest, DFlashCellCacheZeroBlockKeepsItsRows) {
+  InstalledCache cache = install_dflash_cache(0);
+  auto host = f32_attention_host();
+  auto prefill_context =
+      make_context(*host, make_dflash_attention_program(2, 5), cache.options);
+  auto step_context =
+      make_context(*host, make_dflash_attention_program(2, 2), cache.options);
+  auto prefill = prefill_context->compile("forward");
+  auto step = step_context->compile("forward");
+  const int32_t a = *cache.batch().seq_new();
+  const int32_t b = *cache.batch().seq_new();
+  DFlashReference reference(0, 0);
+  EXPECT_LT(reference.step(*prefill, cache.batch(), {{a, 3}, {b, 2}}), 1e-4f);
+  EXPECT_LT(reference.step(*step, cache.batch(), {{b, 1}, {a, 1}}), 1e-4f);
+  EXPECT_EQ(cache.batch().pos(a), 4);
+  EXPECT_EQ(cache.batch().pos(b), 3);
+}
+
+// A step whose declared owners query more rows than q holds is refused, and
+// gives back its cells: both owners then fill the whole cache.
+TEST(GgmlEngineTest, DFlashCellCacheRefusesAQShortOfTheDeclaredQueries) {
+  InstalledCache cache = install_dflash_cache(2);
+  auto host = f32_attention_host();
+  auto context =
+      make_context(*host, make_dflash_attention_program(2, 4), cache.options);
+  auto draft = context->compile("forward");
+  const int32_t a = *cache.batch().seq_new();
+  const int32_t b = *cache.batch().seq_new();
+  const std::vector<float> q(kOffGraphHeads * 2 * kOffGraphDim);
+  const std::vector<float> kv_rows(kOffGraphKvHeads * 4 * kOffGraphDim);
+  const std::vector<int64_t> positions = {0, 1, 0, 1};
+  ASSERT_TRUE(cache.batch().declare_step({a, a, b, b}));
+  draft->set_input(0, q.data(), q.size(), ScalarType::Float);
+  draft->set_input(1, kv_rows.data(), kv_rows.size(), ScalarType::Float);
+  draft->set_input(2, kv_rows.data(), kv_rows.size(), ScalarType::Float);
+  draft->set_input(3, positions.data(), positions.size(), ScalarType::Long);
+  EXPECT_THROW(draft->execute(), std::invalid_argument);
+  EXPECT_EQ(cache.batch().pos(a), 0);
+  EXPECT_EQ(cache.batch().pos(b), 0);
+  auto fill_context =
+      make_context(*host, make_dflash_attention_program(4, 64), cache.options);
+  auto fill = fill_context->compile("forward");
+  DFlashReference reference(2, 0);
+  EXPECT_LT(reference.step(*fill, cache.batch(), {{a, 32}, {b, 32}}), 1e-4f);
+}
+
+// A single-sequence cache cannot hold a DFlash geometry, and a method whose q
+// holds fewer rows than its K/V needs one: it compiles over a DFlash cell
+// cache only.
+TEST(GgmlEngineTest, DFlashAttentionNeedsADFlashCellCache) {
+  kv::CacheGeometry geometry;
+  geometry.layers.push_back(kv::LayerGeometry{
+      .n_kv_heads = static_cast<int>(kOffGraphKvHeads),
+      .head_dim = static_cast<int>(kOffGraphDim)});
+  geometry.dflash_block_size = 2;
+  const kv::CacheConfig cfg{
+      .capacity = 16, .kv_dtype = static_cast<int>(ScalarType::Float)};
+  EXPECT_THROW(GgmlSequenceCache(geometry, cfg), std::invalid_argument);
+  InstalledCache cells = install_cell_cache(16, 4);
+  auto host = GgmlEngineHost::create();
+  EXPECT_THROW(
+      make_context(*host, make_dflash_attention_program(2, 4), cells.options)
+          ->compile("forward"),
+      std::runtime_error);
+  InstalledCache dflash = install_dflash_cache(2);
+  EXPECT_NO_THROW(
+      make_context(*host, make_dflash_attention_program(2, 4), dflash.options)
+          ->compile("forward"));
+}
+
+// Every update_and_attend of a DFlash method must query the same rows.
+TEST(GgmlEngineTest, DFlashAttentionsOfAMethodQueryTheSameRows) {
+  InstalledCache cache = install_cache(
+      64,
+      1,
+      ScalarType::Float,
+      kOffGraphDim,
+      {0, 0},
+      std::nullopt,
+      kv::kind::kBatchedCell,
+      {},
+      kv::KVQuantImpl::Auto,
+      2);
+  TestProgram program;
+  program.input(
+      "q2", fbs::ScalarType::FLOAT, {1, kOffGraphHeads, 2, kOffGraphDim});
+  program.input(
+      "q4", fbs::ScalarType::FLOAT, {1, kOffGraphHeads, 4, kOffGraphDim});
+  program.input(
+      "k", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, 4, kOffGraphDim});
+  program.input(
+      "v", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, 4, kOffGraphDim});
+  program.input("position", fbs::ScalarType::LONG, {4, 1});
+  for (const int64_t layer : {0, 1}) {
+    program.call(
+        "attention" + std::to_string(layer),
+        "torch.ops.kvcache.update_and_attend.default",
+        {{"q", std::string(layer == 0 ? "q2" : "q4")},
+         {"k", std::string("k")},
+         {"v", std::string("v")},
+         {"position", std::string("position")},
+         {"layer_id", layer},
+         {"scale", kOffGraphScale}},
+        fbs::ScalarType::FLOAT,
+        {1, kOffGraphHeads, layer == 0 ? 2 : 4, kOffGraphDim});
+  }
+  for (const int64_t layer : {0, 1}) {
+    program.call(
+        "rows" + std::to_string(layer),
+        "torch.ops.aten.sum.dim_IntList",
+        {{"self", "attention" + std::to_string(layer)},
+         {"dim", std::vector<int64_t>{2}},
+         {"keepdim", BoolValue{true}}},
+        fbs::ScalarType::FLOAT,
+        {1, kOffGraphHeads, 1, kOffGraphDim});
+  }
+  program.call(
+      "sum",
+      "torch.ops.aten.add.Tensor",
+      {{"self", std::string("rows0")}, {"other", std::string("rows1")}},
+      fbs::ScalarType::FLOAT,
+      {1, kOffGraphHeads, 1, kOffGraphDim});
+  auto host = GgmlEngineHost::create();
+  auto context = make_context(*host, program.finish("sum"), cache.options);
+  expect_compile_error(*context, "must see the same tokens and query rows");
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 TEST(GgmlEngineTest, OffGraphAttentionNeedsAMatchingCache) {
   auto host = GgmlEngineHost::create();
@@ -5995,6 +6430,50 @@ TEST(GgmlEngineGpuTest, KvCachesOfMaskedAttentionAreF16) {
             false, {1, 2, 1, 64}, {1, 2, 8, 64}, {1, mask_heads, 1, 8}));
     run_with_zero_inputs(*context);
     EXPECT_EQ(context->f16_kv_cache_bytes(), 2 * 8 * 2 * 64 * 2);
+  }
+}
+
+// DFlash blocks on the GPU attend their owner's context and whole block within
+// a symmetric window, over both cell storage types. Flash attention reads K
+// and V as F16 either way; without it, over F32 cells and with F32
+// accumulation, the GPU matches the F32 reference.
+TEST(GgmlEngineGpuTest, DFlashCellCacheAttendsContextAndBlocksNonCausally) {
+  struct Setting {
+    std::string name;
+    ScalarType dtype;
+    GgmlEngineOptions options;
+    float tol;
+  };
+  const std::vector<Setting> settings = {
+      {"flash F16", ScalarType::Half, {.device = GgmlDevice::Gpu}, 2e-2f},
+      {"flash F32", ScalarType::Float, {.device = GgmlDevice::Gpu}, 2e-2f},
+      {"no flash F32",
+       ScalarType::Float,
+       {.device = GgmlDevice::Gpu,
+        .cuda_f32_accumulation_for_testing = true,
+        .flash_attention = GgmlFlashAttention::Off},
+       1e-4f},
+  };
+  for (const auto& [name, dtype, options, tol] : settings) {
+    SCOPED_TRACE(name);
+    InstalledCache cache = install_dflash_cache(4, 3, dtype);
+    auto host = GgmlEngineHost::create(options);
+    auto context = make_context(
+        *host, make_dflash_attention_program(8, 16), cache.options);
+    auto draft = context->compile("forward");
+    const int32_t a = *cache.batch().seq_new();
+    const int32_t b = *cache.batch().seq_new();
+    DFlashReference reference(4, 3);
+    for (int round = 0; round < 2; ++round) {
+      SCOPED_TRACE(round);
+      EXPECT_LT(
+          reference.step(*draft, cache.batch(), {{b, 9}, {a, 7}}, round), tol);
+      for (const int32_t seq : {a, b}) {
+        const int kept = cache.batch().pos(seq) - 4;
+        ASSERT_TRUE(cache.batch().rewind(seq, kept));
+        reference.rewind(seq, kept);
+      }
+    }
   }
 }
 #endif
