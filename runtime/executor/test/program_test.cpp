@@ -752,6 +752,26 @@ TEST_F(ProgramTest, LoadHeaderWithoutSegmentsFromLoaderOfUnknownSize) {
   EXPECT_EQ(Program::load(&loader).error(), Error::Ok);
 }
 
+#if SIZE_MAX < UINT64_MAX
+TEST_F(ProgramTest, LoadHeaderSizeThatDoesNotFitInSizeTIsInvalidProgram) {
+  const std::vector<uint8_t> program =
+      with_header_without_segments(read_program(*add_loader_));
+  // Offsets 16, 24 and 32 hold program_size, segment_base_offset and
+  // segment_data_size. Adding SIZE_MAX + 1 leaves each field unchanged once
+  // narrowed to size_t, and a loader of unknown size skips the comparison with
+  // the data size, so only the range check can reject it.
+  for (const size_t offset : {16, 24, 32}) {
+    std::vector<uint8_t> data = program;
+    uint64_t value;
+    std::memcpy(&value, data.data() + offset, sizeof(value));
+    value += uint64_t{SIZE_MAX} + 1;
+    std::memcpy(data.data() + offset, &value, sizeof(value));
+    UnknownSizeLoader loader(data.data(), data.size());
+    EXPECT_EQ(Program::load(&loader).error(), Error::InvalidProgram) << offset;
+  }
+}
+#endif
+
 TEST_F(ProgramTest, LoadProgramShorterThanItsHeaderSaysIsInvalidProgram) {
   std::vector<uint8_t> data = read_with_legacy_header(*multi_loader_);
   // Keep the header, but less than the program size it states.

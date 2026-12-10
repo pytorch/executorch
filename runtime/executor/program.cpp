@@ -113,6 +113,19 @@ Result<executorch_flatbuffer::ExecutionPlan*> get_execution_plan(
           " from the header is larger than the %zu bytes of data",
           eh->program_size,
           data_size.get());
+#if SIZE_MAX < UINT64_MAX
+      // Narrowed to size_t below. Only program_size is compared with the data
+      // size above, and only when the loader reports it.
+      ET_CHECK_OR_RETURN_ERROR(
+          eh->program_size <= SIZE_MAX && eh->segment_base_offset <= SIZE_MAX &&
+              eh->segment_data_size <= SIZE_MAX,
+          InvalidProgram,
+          "Header program_size %" PRIu64 ", segment_base_offset %" PRIu64
+          " or segment_data_size %" PRIu64 " does not fit in size_t",
+          eh->program_size,
+          eh->segment_base_offset,
+          eh->segment_data_size);
+#endif
       // The header has the program size.
       program_size = eh->program_size;
       segment_base_offset = eh->segment_base_offset;
