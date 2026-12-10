@@ -334,12 +334,15 @@ class ConvertInt64OutputOpsToInt32Pass(ArmPass):
         for user in remaining_users:
             with graph.inserting_before(user):
                 int64_indices = create_node(
-                    graph,
-                    to_copy_op,
-                    (int32_indices,),
-                    {"dtype": torch.int64},
-                    # For a graph return, attribute the cast to the returned tuple slot.
-                    from_node=indices if user.op == "output" else user,
+                    graph, to_copy_op, (int32_indices,), {"dtype": torch.int64}
+                )
+            # Copy only provenance. A scalar consumer owns its unbacked bindings.
+            origin = indices if user.op == "output" else user
+            if "debug_handle" in origin.meta:
+                int64_indices.meta["debug_handle"] = origin.meta["debug_handle"]
+            if trace := origin.meta.get("stack_trace"):
+                int64_indices.meta["stack_trace"] = (
+                    trace + int64_indices.meta["stack_trace"]
                 )
             user.replace_input_with(indices, int64_indices)
         return True

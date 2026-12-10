@@ -1404,6 +1404,38 @@ def test_topk_index_cast_provenance(edge):
     torch.testing.assert_close(result.graph_module(scores), model(scores))
 
 
+@pytest.mark.parametrize("edge", [False, True], ids=["aten", "edge"])
+def test_topk_item_cast_does_not_inherit_scalar_bindings(edge):
+    class TopKItem(torch.nn.Module):
+        def forward(self, scores):
+            return scores.topk(1).indices.item()
+
+    model = TopKItem()
+    scores = torch.tensor([[1.0, 7.0, 2.0, 3.0]])
+    ep = torch.export.export(model, (scores,))
+    if edge:
+        ep = to_edge(
+            ep, compile_config=EdgeCompileConfig(_check_ir_validity=False)
+        ).exported_program()
+    gm = ep.graph_module
+    (item,) = gm.graph.output_node().args[0]
+    assert item.meta.get("unbacked_bindings")
+    _mark_provenance(item)
+
+    spec = TosaSpecification.create_from_string("TOSA-1.0+FP+INT")
+    result = ConvertInt64OutputOpsToInt32Pass(convert_cast_ops=False, tosa_spec=spec)(
+        gm
+    )
+    (new_item,) = result.graph_module.graph.output_node().args[0]
+    boundary = new_item.args[0]
+    assert is_topk_indices_int32_cast(boundary.args[0])
+    _assert_index_cast(boundary, torch.int64, item)
+    assert boundary.meta["val"].shape == (1, 1)
+    assert "unbacked_bindings" not in boundary.meta
+    assert new_item.meta.get("unbacked_bindings")
+    assert result.graph_module(scores)[0] == model(scores)
+
+
 @pytest.mark.parametrize(
     "tosa_spec,convert_cast_ops",
     [(None, False), ("TOSA-1.0+FP", False), (None, True)],
