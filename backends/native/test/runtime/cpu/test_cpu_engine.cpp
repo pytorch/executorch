@@ -459,6 +459,20 @@ TEST(CPUEngineTest, RefusesToShareConstantsBetweenContexts) {
   EXPECT_NE(context->compile("forward"), nullptr);
 }
 
+// An engine without rows buffers refuses them, and its callers copy rows
+// through get_output and set_input instead.
+TEST(CPUEngineTest, RefusesRowsBuffers) {
+  auto compiled = compile(add_program());
+  EXPECT_THROW(
+      compiled.host->create_rows_buffer(ScalarType::Float, 4, 4),
+      std::runtime_error);
+  EXPECT_THROW(
+      compiled.executable->write_output_rows(0, nullptr, 0, 0),
+      std::runtime_error);
+  EXPECT_THROW(
+      compiled.executable->read_input_rows(0, nullptr, {}), std::runtime_error);
+}
+
 TEST(CPUEngineTest, ValidatesHostIoAndRequiresSuccessfulExecution) {
   auto compiled = compile(add_program());
   auto& executable = *compiled.executable;
