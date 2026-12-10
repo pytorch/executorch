@@ -1,21 +1,36 @@
-# Match trunk.yml so Dr. CI can compare these jobs with main.
-name: trunk
-run-name: Arm trunk (${{ github.ref_name }})
+name: TOSA native abort diagnostic
+run-name: TOSA Llama diagnostic at 6df5dc509a76
 
 on:
-  push:
-    tags:
-      - ciflow/trunk-arm/*
   workflow_dispatch:
 
-concurrency:
-  group: arm-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id }}
-  cancel-in-progress: true
+permissions:
+  contents: read
+  id-token: write
 
 jobs:
-  arm:
-    name: Arm suite
-    uses: ./.github/workflows/_arm-trunk.yml
-    permissions:
-      contents: read
-      id-token: write
+  tosa-llama:
+    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@2b24bd3b81934436d84e3780d673aef213df9f86
+    with:
+      job-name: TOSA Llama native abort diagnostic
+      runner: mt-l-x86iavx512-8-64
+      docker-image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/executorch/ci-image:executorch-ubuntu-22.04-arm-sdk-f218143e219acda42563d7613699c04f7a9cea02
+      repository: pytorch/executorch
+      ref: 6df5dc509a761247df7efac0533c4f8c1b9fd705
+      submodules: recursive
+      timeout: 120
+      script: |
+        CONDA_ENV=$(conda env list --json | jq -r ".envs | .[-1]")
+        conda activate "${CONDA_ENV}"
+
+        source .ci/scripts/utils.sh
+        install_executorch "--use-pt-pinned-commit"
+        .ci/scripts/setup-arm-baremetal-tools.sh
+        sudo sysctl fs.inotify.max_user_watches=1048576 2>/dev/null || true
+
+        ARM_TEST=test_smaller_stories_llama_tosa
+        export PYTEST_ADDOPTS="${PYTEST_ADDOPTS:-} --capture=no"
+        if [[ -n "${RUNNER_TEST_RESULTS_DIR:-}" ]]; then
+          export PYTEST_ADDOPTS="--junit-xml=${RUNNER_TEST_RESULTS_DIR}/${ARM_TEST}.xml ${PYTEST_ADDOPTS}"
+        fi
+        backends/arm/test/test_arm_backend.sh "${ARM_TEST}"
