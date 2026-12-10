@@ -9,6 +9,7 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
+from unittest.mock import patch
 
 import pytest
 
@@ -18,7 +19,9 @@ pytest.importorskip("jsonschema")
 pytest.importorskip("regex")
 
 from executorch.examples.llm_server.python.chat_admission import ChatAdmission
+from executorch.examples.llm_server.python.chat_template import ChatTemplate
 from executorch.examples.llm_server.python.server import build_app
+from executorch.examples.llm_server.python.serving_chat import ServingChat
 from executorch.examples.llm_server.python.session_runtime import SessionRuntime
 from executorch.examples.llm_server.python.tests.test_concurrent_serving import (
     _call,
@@ -26,6 +29,11 @@ from executorch.examples.llm_server.python.tests.test_concurrent_serving import 
     _NativeWorker,
     _request,
 )
+
+from executorch.examples.llm_server.python.tests.test_openrouter_recovery import (
+    CapacityWorker,
+)
+from fastapi import FastAPI
 
 _CHAT = "/v1/chat/completions"
 
@@ -52,7 +60,7 @@ async def _server(
 
 
 class _Exchange:
-    def __init__(self, app, *, path=_CHAT, method="POST", hold_end=False):
+    def __init__(self, app, *, path=_CHAT, method="POST", hold_end=False, headers=()):
         self.inbox = asyncio.Queue()
         self.read = asyncio.Event()
         self.started = asyncio.Event()
@@ -65,7 +73,7 @@ class _Exchange:
             "method": method,
             "path": path,
             "query_string": b"",
-            "headers": [(b"content-type", b"application/json")],
+            "headers": [(b"content-type", b"application/json"), *headers],
         }
 
         async def receive():
@@ -135,7 +143,7 @@ def test_one_extra_wave_waits_fifo_for_streaming_and_normal_requests():
                 await chats[-1].read.wait()
                 if i < 4:
                     generations.append((await _call(worker))[1])
-            excess = _Exchange(app)
+            excess = _Exchange(app, headers=[(b"content-length", b"1025")])
             await excess.assert_overloaded()
             assert not excess.read.is_set() and worker.calls.empty()
             health = _Exchange(app, path="/health", method="GET")
@@ -311,5 +319,163 @@ def test_session_control_shares_native_capacity_with_chat():
             worker.finish(generation)
             await active.task
             assert active.status == 200
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("active", 0),
+        ("queued", -1),
+        ("max_bytes", 0),
+        ("upload_timeout", 0),
+        ("upload_timeout", float("inf")),
+        ("upload_timeout", float("nan")),
+    ],
+)
+def test_invalid_admission_limits(field, value):
+    limits = dict(active=1, queued=0, max_bytes=1024, upload_timeout=1.0)
+    limits[field] = value
+    with pytest.raises(ValueError, match=field):
+        ChatAdmission(FastAPI(), **limits)
+
+
+@pytest.mark.parametrize("root_path", ["/", "/llm"])
+def test_admission_matches_chat_route_under_root_path(root_path):
+    async def scenario():
+        app = FastAPI()
+        app.add_middleware(
+            ChatAdmission, active=1, queued=0, max_bytes=1024, upload_timeout=5
+        )
+
+        @app.post(_CHAT)
+        async def chat():
+            return {"ok": True}
+
+        if root_path == "/":
+            app.root_path = root_path
+            path = _CHAT
+        else:
+            parent = FastAPI()
+            parent.mount(root_path, app)
+            app = parent
+            path = root_path + _CHAT
+
+        first = _Exchange.chat(app, "first", path=path, hold_end=True)
+        await first.end.wait()
+        try:
+            second = _Exchange.chat(app, "second", path=path)
+            # Older Starlette versions also strip the leading slash from this route.
+            if root_path == "/" and first.status == 404:
+                await second.task
+                assert second.status == 404
+            else:
+                assert first.status == 200
+                await second.assert_overloaded()
+        finally:
+            first.resume.set()
+            await first.task
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
+def test_chat_waiters_across_app_lifespans():
+    @asynccontextmanager
+    async def factory():
+        runtime = SessionRuntime(_NativeWorker(max_inflight_requests=1))
+        try:
+            yield _chat(runtime)
+        finally:
+            await runtime.aclose_worker()
+
+    app = build_app(None, "test-model", serving_factory=factory)
+    app.add_middleware(
+        ChatAdmission, active=1, queued=1, max_bytes=1024, upload_timeout=5
+    )
+
+    async def burst():
+        async with app.router.lifespan_context(app):
+            worker = app.state.serving._runtime._worker
+            first = _Exchange.chat(app, "first")
+            generation = (await _call(worker))[1]
+            second = _Exchange.chat(app, "second")
+            await second.read.wait()
+            await _Exchange(app).assert_overloaded()
+            worker.finish(generation)
+            await first.task
+            worker.finish((await _call(worker))[1])
+            await second.task
+            assert first.status == second.status == 200
+
+    for _ in range(2):
+        asyncio.run(asyncio.wait_for(burst(), 5))
+
+
+def test_declared_and_received_body_sizes():
+    async def scenario():
+        async with _server() as (app, worker):
+            oversized = _Exchange(app, headers=[(b"content-length", b"001025")])
+            await oversized.task
+            assert oversized.status == 413 and not oversized.read.is_set()
+
+            understated = _Exchange(app, headers=[(b"content-length", b"1")])
+            understated.chunk(b"x" * 1025)
+            await understated.task
+            assert understated.status == 413 and understated.read.is_set()
+
+            exact = _Exchange(app, headers=[(b"content-length", b"1024")])
+            exact.chunk(
+                _request("exact")
+                .model_dump_json(exclude_none=True)
+                .encode()
+                .ljust(1024)
+            )
+            worker.finish((await _call(worker))[1])
+            await exact.task
+            assert exact.status == 200
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
+def test_followup_replays_history_if_session_is_evicted_in_http_queue():
+    async def scenario():
+        worker = CapacityWorker(late=False)
+        runtime = SessionRuntime(worker, max_concurrent_requests=1)
+        template = ChatTemplate(allow_fallback=True)
+        serving = ServingChat(runtime, template, "test-model", evict_idle_sessions=True)
+        app = build_app(serving, "test-model")
+        app.add_middleware(
+            ChatAdmission, active=1, queued=2, max_bytes=4096, upload_timeout=5
+        )
+        try:
+            first = _Exchange.chat(app, "a")
+            await first.task
+            assert first.status == 200
+            busy = _Exchange.chat(app, "b", hold_end=True)
+            await busy.end.wait()
+            new = _Exchange.chat(app, "c", hold_end=True)
+            await new.read.wait()
+
+            req = _request("a", continuation=True)
+            req.messages[1].content = json.loads(first.body)["choices"][0]["message"][
+                "content"
+            ]
+            followup = _Exchange(app)
+            followup.chunk(req.model_dump_json(exclude_none=True).encode())
+            await followup.read.wait()
+            busy.resume.set()
+            await busy.task
+            await new.end.wait()
+            assert worker.closed_sessions == ["a"]
+
+            with patch.object(worker, "generate", wraps=worker.generate) as generate:
+                new.resume.set()
+                await asyncio.gather(new.task, followup.task)
+                assert generate.call_args.args[0] == template.render(req.messages)
+            assert busy.status == new.status == followup.status == 200
+            assert worker.sessions == {"a", "c"}
+        finally:
+            await runtime.aclose_worker()
 
     asyncio.run(asyncio.wait_for(scenario(), 5))

@@ -335,8 +335,10 @@ only when clients trust each other.
 
 - Named sessions persist by default. `--evict-idle-sessions` allows the server to
   close the least recently used idle session when logical session slots are exhausted, clearing
-  its transcript cache as well. Active requests and queued users of a session are
-  protected. Resubmitting an evicted session with full history recreates it.
+  its transcript cache as well. A session is protected once a request holds or
+  waits for its session lock. While a follow-up is in the HTTP admission queue,
+  its idle session can still be evicted. The server recreates it from the full
+  history supplied by the client.
   This opt-in policy also allows anonymous requests to evict named idle sessions;
   the anonymous request releases its temporary slot when it finishes. If all
   slots are active, capacity errors still apply. Request/queue overload does not
