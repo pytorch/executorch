@@ -26,3 +26,25 @@ def define_common_targets():
             "//executorch/runtime/backend:interface",
         ],
     )
+
+    runtime.cxx_library(
+        name = "native_dflash_drafter",
+        srcs = [
+            "NativeDFlashDrafter.cpp",
+        ],
+        exported_headers = [
+            "NativeDFlashDrafter.h",
+        ],
+        visibility = ["PUBLIC"],
+        exported_deps = [
+            ":dflash_draft",
+            "//executorch/backends/native/runtime/engine:engine",
+            "//executorch/extension/llm/batching/speculative:speculative_interface",
+        ],
+        deps = [
+            "//executorch/backends/native/llm/batching:native_executor",
+            "//executorch/backends/native/runtime:offgraph_cache",
+            "//executorch/backends/native/runtime/deserialize:package",
+            "//executorch/runtime/platform:platform",
+        ],
+    )

@@ -10,25 +10,46 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from executorch.backends.native.examples.hf_llm.annotations import LLM_VERSION
+from executorch.backends.native.examples.hf_llm.annotations import (
+    llm_annotations,
+    LLM_VERSION,
+)
+from executorch.backends.native.examples.hf_llm.export_dflash import (
+    BLOCK_SIZE_KEY,
+    MASK_TOKEN_ID_KEY,
+    MAX_CONTEXT_KEY,
+    SELECTOR_TOP_K_KEY,
+    TARGET_TAPS_KEY,
+)
+from executorch.backends.native.examples.hf_llm.export_hf_llm import OffGraphLastTokenLM
 from executorch.examples.models.muse_glimmer.model.dflash_model import (
     DFlashConfig,
     DFlashDraftModel,
 )
 from executorch.exir.native import NativeProgramManager, to_native
+from executorch.extension.llm.cache.hf_attention import register_offgraph_attention
 from executorch.extension.llm.cache.update_and_attend import update_and_attend
 from executorch.extension.llm.export.load import assign_one, iter_checkpoint
 from executorch.extension.llm.export.model_metadata import (
     write_cache_geometry,
     write_logits_to_keep_mode,
     write_max_context_len,
+    write_vocab_size,
 )
 from gguf import GGMLQuantizationType, GGUFWriter
 from torch import nn
+from torch.export import Dim
+from torchao.quantization import IntxWeightOnlyConfig, quantize_
+from torchao.quantization.granularity import PerGroup
+from transformers import AutoModelForCausalLM, LlamaConfig
 
 _VOCAB = 202048
 _DIM = 256
 _MASK_TOKEN_ID = 201818
+# The target layers the synthetic drafts tap, and the most tokens a target
+# call takes.
+_TAPS = (0, 1)
+MAX_TOKENS = 31
 
 
 def write_target_head_gguf(path: Path, vocab: int = _VOCAB) -> None:
@@ -205,3 +226,345 @@ def write_dflash_v1_gguf(path: Path, mask_token_id: int = _MASK_TOKEN_ID) -> Non
     writer.write_kv_data_to_file()
     writer.write_tensors_to_file()
     writer.close()
+
+
+def export_target(path: str) -> None:
+    """A random two-layer Llama of the draft's width and vocabulary, exported
+    as any base model is, with its llm annotations."""
+    register_offgraph_attention("offgraph")
+    torch.manual_seed(3)
+    config = LlamaConfig(
+        vocab_size=_VOCAB,
+        hidden_size=_DIM,
+        intermediate_size=512,
+        num_hidden_layers=len(_TAPS),
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        max_position_embeddings=256,
+        tie_word_embeddings=True,
+    )
+    model = AutoModelForCausalLM.from_config(
+        config, attn_implementation="offgraph", dtype=torch.float32
+    ).eval()
+    wrapper = OffGraphLastTokenLM(model, 128, selected=True).eval()
+    seq = torch.export.Dim("seq", min=1, max=MAX_TOKENS)
+    rows = torch.export.Dim("rows", min=1, max=MAX_TOKENS)
+    with torch.no_grad():
+        program = torch.export.export(
+            wrapper,
+            (
+                torch.zeros((1, 6), dtype=torch.long),
+                torch.arange(6),
+                torch.tensor([0, 5]),
+            ),
+            dynamic_shapes={
+                "input_ids": {1: seq},
+                "cache_position": {0: seq},
+                "logits_to_keep": {0: rows},
+            },
+        )
+    package = to_native(program, metadata=wrapper.metadata())
+    package.save(path, annotations=llm_annotations(wrapper, model, package))
+
+
+# A counting target and a draft that proposes what it predicts but for one row,
+# so that every speculative step accepts a known number of proposals.
+_TOY_VOCAB = 512
+_TOY_WIDTH = 64
+_TOY_BLOCK = 8
+_TOY_TOP_K = 4
+TOY_MISS = 2
+
+
+def toy_geometry() -> dict[str, object]:
+    geometry = write_cache_geometry([1], [_TOY_WIDTH], [0])
+    return {
+        name: value.tolist() if isinstance(value, torch.Tensor) else value
+        for name, value in geometry.items()
+    } | write_max_context_len(256)
+
+
+def _attend_nothing(
+    q: torch.Tensor, kv: torch.Tensor, positions: torch.Tensor
+) -> torch.Tensor:
+    """Runs the off-graph cache over one head of `kv` [1, rows, W] and returns
+    a zero that depends on it, so that the cache is part of the method."""
+    heads = kv.view(1, kv.shape[1], 1, _TOY_WIDTH).transpose(1, 2)
+    queries = q.view(1, q.shape[1], 1, _TOY_WIDTH).transpose(1, 2)
+    y = update_and_attend(
+        queries, heads, heads, positions, 0, _TOY_WIDTH**-0.5, torch.float32
+    )
+    return y.sum() * 0.0
+
+
+class _CountingTarget(nn.Module):
+    """Predicts token t + 1 after token t; a draft taps its token
+    embeddings."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        logits = torch.full((_TOY_VOCAB, _TOY_VOCAB), -10.0)
+        logits[torch.arange(_TOY_VOCAB - 1), torch.arange(1, _TOY_VOCAB)] = 10.0
+        self.register_buffer("next_logits", logits)
+        self.embed = nn.Embedding(_TOY_VOCAB, _TOY_WIDTH)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        cache_position: torch.Tensor,
+        logits_to_keep: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        hidden = self.embed(input_ids)
+        zero = _attend_nothing(hidden, hidden, cache_position[:, None])
+        logits = nn.functional.embedding(input_ids, self.next_logits)
+        return logits[:, logits_to_keep] + zero
+
+
+class _SpareTableTarget(_CountingTarget):
+    """The counting target with a second table of its embeddings' shape, in
+    int4 with a scale per group, whose rows it gathers to no effect."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.spare = nn.Embedding(_TOY_VOCAB, _TOY_WIDTH)
+        quantize_(
+            self,
+            IntxWeightOnlyConfig(weight_dtype=torch.int4, granularity=PerGroup(32)),
+            filter_fn=lambda module, fqn: fqn == "spare",
+        )
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        cache_position: torch.Tensor,
+        logits_to_keep: torch.Tensor,
+    ) -> torch.Tensor:
+        logits = super().forward(input_ids, cache_position, logits_to_keep)
+        return logits + self.spare(input_ids).sum() * 0.0
+
+
+class _PooledTapTarget(_CountingTarget):
+    """The counting target tapping, as blk.0.inp, the mean of its embeddings
+    over the call's tokens: one row a call."""
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        cache_position: torch.Tensor,
+        logits_to_keep: torch.Tensor,
+    ) -> torch.Tensor:
+        logits = super().forward(input_ids, cache_position, logits_to_keep)
+        return logits + self.embed(input_ids).mean(1, keepdim=True).sum() * 0.0
+
+
+def export_pooled_tap_target(path: str) -> None:
+    """Exports the counting target whose blk.0.inp has one row a call."""
+    seq = Dim("seq", min=1, max=MAX_TOKENS)
+    rows = Dim("rows", min=1, max=MAX_TOKENS)
+    with torch.no_grad():
+        program = torch.export.export(
+            _PooledTapTarget().eval(),
+            (
+                torch.zeros((1, 6), dtype=torch.long),
+                torch.arange(6),
+                torch.tensor([0, 5]),
+            ),
+            dynamic_shapes=({1: seq}, {0: seq}, {0: rows}),
+            strict=True,
+        )
+    package = to_native(
+        program, metadata=toy_geometry() | write_logits_to_keep_mode("selected")
+    )
+    (method,) = package.program.methods
+    # The tap is the mean that the method's last sum reduces.
+    tap = [
+        node.inputs[0].arg.value.name
+        for node in method.graph.nodes
+        if node.target == "torch.ops.aten.sum.dim_IntList"
+    ][-1]
+    names = {"token_embd.weight": "forward/embed.weight", "blk.0.inp": tap}
+    package.save(
+        path,
+        annotations={"llm": {"version": LLM_VERSION, "methods": {"forward": names}}},
+    )
+
+
+class _CountingDraft(nn.Module):
+    """Proposes anchor + 1, anchor + 2, ... as each row's best candidate,
+    except at row TOY_MISS, which proposes a token the target rejects."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        offsets = torch.arange(1, _TOY_BLOCK)
+        offsets[TOY_MISS] += 100
+        self.register_buffer("offsets", offsets)
+        self.register_buffer("spread", torch.arange(_TOY_TOP_K) * 7)
+        # The walk takes the highest score: candidate 0 after any predecessor.
+        self.register_buffer("scores", -torch.arange(_TOY_TOP_K, dtype=torch.float))
+        self.embed = nn.Embedding(_TOY_VOCAB, _TOY_WIDTH)
+
+    def forward(
+        self,
+        draft_tokens: torch.Tensor,
+        target_hidden: torch.Tensor,
+        positions: torch.Tensor,
+        kv_order: torch.Tensor,
+        proposal_rows: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        owners, block = draft_tokens.shape
+        rows = target_hidden.shape[1] + owners * block
+        torch._check(positions.shape[0] == rows)
+        torch._check(kv_order.shape[0] == rows)
+        blocks = self.embed(draft_tokens).reshape(1, owners * block, _TOY_WIDTH)
+        kv = torch.cat([target_hidden, blocks], dim=1)
+        kv = kv.reshape(rows, _TOY_WIDTH)[kv_order][None]
+        zero = _attend_nothing(blocks, kv, positions[kv_order][:, None])
+        proposals = proposal_rows.shape[0]
+        ids = draft_tokens[:, :1] + self.offsets[:proposals]
+        candidates = ids[:, :, None] + self.spread
+        scores = self.scores.expand(owners, proposals, _TOY_TOP_K, _TOY_TOP_K)
+        return candidates, scores + zero
+
+
+def _export_counting_draft(draft: nn.Module, path: str, imports: bool = True) -> None:
+    draft_rows = 3 + 2 * _TOY_BLOCK
+    with torch.no_grad():
+        program = torch.export.export(
+            draft,
+            (
+                torch.zeros((2, _TOY_BLOCK), dtype=torch.long),
+                torch.zeros((1, 3, _TOY_WIDTH)),
+                torch.arange(draft_rows),
+                torch.arange(draft_rows),
+                torch.arange(1, _TOY_BLOCK),
+            ),
+            dynamic_shapes=(
+                {0: Dim("draft_owners", min=1, max=4)},
+                {1: Dim("draft_context", min=1, max=32)},
+                {0: Dim.AUTO},
+                {0: Dim.AUTO},
+                {0: Dim("draft_proposals", min=1, max=_TOY_BLOCK - 1)},
+            ),
+            strict=True,
+        )
+    names = {"token_embd.weight": "draft_forward/embed.weight"}
+    to_native(
+        {"draft_forward": program},
+        metadata=toy_geometry()
+        | write_vocab_size(_TOY_VOCAB)
+        | {
+            BLOCK_SIZE_KEY: _TOY_BLOCK,
+            MASK_TOKEN_ID_KEY: _TOY_VOCAB - 1,
+            TARGET_TAPS_KEY: ["blk.0.inp"],
+            SELECTOR_TOP_K_KEY: _TOY_TOP_K,
+            MAX_CONTEXT_KEY: 32,
+        },
+    ).save(
+        path,
+        annotations=(
+            {"llm": {"version": LLM_VERSION, "methods": {"draft_forward": names}}}
+            if imports
+            else None
+        ),
+        imports=({key: name for name, key in names.items()} if imports else None),
+    )
+
+
+def export_counting_drafts(root: Path) -> None:
+    """Exports to `root` the counting target, whose llm annotations name its
+    token embeddings and their output, blk.0.inp, and a counting draft that
+    imports the target's embeddings; the target without annotations and with
+    only its last row's logits, which pair with no draft; the target taking
+    at most 7 tokens a call; the target annotated with an int4 table as its
+    embeddings, which the draft cannot import; and a draft that stores its
+    own copy of the embeddings instead."""
+    torch.manual_seed(5)
+    counting_target = _CountingTarget().eval()
+    spare_target = _SpareTableTarget().eval()
+    spare_target.load_state_dict(counting_target.state_dict(), strict=False)
+    programs = {}
+    for module, max_tokens in (
+        (counting_target, MAX_TOKENS),
+        (counting_target, 7),
+        (spare_target, MAX_TOKENS),
+    ):
+        seq = Dim("seq", min=1, max=max_tokens)
+        rows = Dim("rows", min=1, max=max_tokens)
+        with torch.no_grad():
+            programs[module, max_tokens] = torch.export.export(
+                module,
+                (
+                    torch.zeros((1, 6), dtype=torch.long),
+                    torch.arange(6),
+                    torch.tensor([0, 5]),
+                ),
+                dynamic_shapes=({1: seq}, {0: seq}, {0: rows}),
+                strict=True,
+            )
+    for name, module, max_tokens, embeddings, logits_to_keep, annotate in (
+        (
+            "counting_target",
+            counting_target,
+            MAX_TOKENS,
+            "embed.weight",
+            "selected",
+            True,
+        ),
+        (
+            "counting_target_plain",
+            counting_target,
+            MAX_TOKENS,
+            "embed.weight",
+            "selected",
+            False,
+        ),
+        (
+            "counting_target_last",
+            counting_target,
+            MAX_TOKENS,
+            "embed.weight",
+            "last",
+            True,
+        ),
+        (
+            "counting_target_narrow",
+            counting_target,
+            7,
+            "embed.weight",
+            "selected",
+            True,
+        ),
+        (
+            "counting_target_spare",
+            spare_target,
+            MAX_TOKENS,
+            "spare.parametrizations.weight.original0",
+            "selected",
+            True,
+        ),
+    ):
+        package = to_native(
+            programs[module, max_tokens],
+            metadata=toy_geometry() | write_logits_to_keep_mode(logits_to_keep),
+        )
+        (method,) = package.program.methods
+        tap = next(
+            node.outputs[0].name
+            for node in method.graph.nodes
+            if node.target == "torch.ops.aten.embedding.default"
+            and node.inputs[0].arg.value.name.startswith("p_embed")
+        )
+        names = {"token_embd.weight": f"forward/{embeddings}", "blk.0.inp": tap}
+        package.save(
+            str(root / f"{name}.ptn"),
+            annotations=(
+                {"llm": {"version": LLM_VERSION, "methods": {"forward": names}}}
+                if annotate
+                else None
+            ),
+        )
+    draft = _CountingDraft().eval()
+    draft.embed.weight = counting_target.embed.weight
+    _export_counting_draft(draft, str(root / "counting_draft.ptn"))
+    _export_counting_draft(draft, str(root / "counting_draft_plain.ptn"), False)
