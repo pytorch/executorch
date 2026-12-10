@@ -389,8 +389,8 @@ class MuseGlimmerServingChat(ServingChat):
 
         gen_stops = self._generation_stops(req)
         options = self._options(req, gen_stops)
-        preamble = self._template.generation_preamble(
-            template_kwargs, tools=template_tools
+        preamble = self._resolve_preamble(
+            prompt, req.messages, template_kwargs, template_tools
         )
         return await self._create_response(
             history_req,

@@ -1073,12 +1073,10 @@ class ServingChat:
         gen_stops = self._generation_stops(req)
         options = self._options(req, gen_stops)
         # The generation scaffold the worker will prefill ahead of this turn's
-        # tokens (e.g. Qwen3 <think> block), resolved with the same per-request
-        # mode AND tools as the render; recorded per turn so warm-resume splicing
-        # reproduces the exact resident scaffold even if the mode changes between
-        # requests.
-        preamble = self._template.generation_preamble(
-            template_kwargs, tools=template_tools
+        # tokens (e.g. Qwen3 <think> block), verified against the actual rendered
+        # prompt; None disables ID replay for this turn so history falls back to text.
+        preamble = self._resolve_preamble(
+            prompt, req.messages, template_kwargs, template_tools
         )
         return await self._create_response(
             req,
@@ -1090,6 +1088,26 @@ class ServingChat:
             admission,
             observer=observer,
         )
+
+    def _resolve_preamble(
+        self,
+        rendered_prompt: str,
+        messages: list,
+        template_kwargs: dict,
+        template_tools,
+    ) -> Optional[str]:
+        probe = self._template.generation_preamble(
+            template_kwargs, tools=template_tools
+        )
+        if isinstance(self._template, ChatTemplate):
+            return self._template.generation_preamble_for_prompt(
+                rendered_prompt,
+                messages,
+                tools=template_tools,
+                template_kwargs=template_kwargs,
+                probe=probe,
+            )
+        return probe
 
     async def _retry_admission(
         self, error, admission, *, generation=None, started=False
@@ -1245,14 +1263,20 @@ class ServingChat:
             content=content,
             tool_calls=tool_calls,
             reasoning_content=reasoning,
-            # Hidden post-EOS tokens must not be spliced into a later echo.
+            # Hidden post-EOS tokens or an unverified generation prefix must not
+            # be spliced into a later echo.
             generated_token_ids=(
                 None
-                if req.ignore_eos or tool_context.incomplete or tool_context.skip_replay
+                if (
+                    req.ignore_eos
+                    or tool_context.incomplete
+                    or tool_context.skip_replay
+                    or preamble is None
+                )
                 else stats.generated_token_ids
             ),
             prior_turns=sum(1 for m in req.messages if m.role == "assistant"),
-            preamble=preamble,
+            preamble=preamble or "",
         )
         finish = self._finish_reason(
             req, stats.completion_tokens, tool_calls, stopped, stats.finish_reason
@@ -1579,14 +1603,20 @@ class ServingChat:
             content=content,
             tool_calls=tool_calls,
             reasoning_content=reasoning or None,
-            # Hidden post-EOS tokens must not be spliced into a later echo.
+            # Hidden post-EOS tokens or an unverified generation prefix must not
+            # be spliced into a later echo.
             generated_token_ids=(
                 None
-                if req.ignore_eos or tool_context.incomplete or tool_context.skip_replay
+                if (
+                    req.ignore_eos
+                    or tool_context.incomplete
+                    or tool_context.skip_replay
+                    or preamble is None
+                )
                 else stats.generated_token_ids
             ),
             prior_turns=sum(1 for m in req.messages if m.role == "assistant"),
-            preamble=preamble,
+            preamble=preamble or "",
         )
 
         async for final_chunk in self._stream_final_chunks(

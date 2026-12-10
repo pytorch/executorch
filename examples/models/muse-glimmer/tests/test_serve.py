@@ -274,6 +274,92 @@ def test_muse_glimmer_rejects_reserved_chat_template_kwargs(key):
     assert not runtime.prompts
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_muse_glimmer_replays_message_dependent_generation_prefix(monkeypatch, stream):
+    from executorch.examples.llm_server.python.server import build_app
+    from executorch.examples.models.muse_glimmer.serving.chat_template import (
+        MuseGlimmerChatTemplate,
+    )
+    from fastapi.testclient import TestClient
+    from jinja2 import Environment
+    from transformers import AutoTokenizer
+
+    class Tokenizer:
+        bos_token = "<s>"
+        all_special_tokens = []
+
+        def apply_chat_template(self, messages, **kwargs):
+            return (
+                Environment()
+                .from_string(self.chat_template)
+                .render(messages=messages, bos_token=self.bos_token, **kwargs)
+            )
+
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda _: Tokenizer())
+    question_template = (
+        "{{ bos_token }}"
+        "{% for m in messages %}"
+        "<|start|>{{ m.role }}{% if m.role == 'assistant' %} to=user{% endif %}<|message|>{{ m.content }}<|eot|>"
+        "{% endfor %}"
+        "{% if add_generation_prompt %}<|start|>assistant"
+        "{% if messages[-1].content.endswith('?') %} to=self<|message|>{% endif %}{% endif %}"
+    )
+    template = MuseGlimmerChatTemplate(
+        "fixture",
+        chat_template=question_template,
+        assistant_header="<|start|>assistant",
+        strip_rendered_bos=True,
+    )
+    runtime = _FakeRuntime(
+        [
+            {
+                "text": "Think.<|eom|><|start|>assistant to=user<|message|>42.<|eot|>",
+                "gen_ids": [777],
+            },
+            {"text": " to=user<|message|>Done.<|eot|>", "gen_ids": [888]},
+        ]
+    )
+    chat = serve.MuseGlimmerServingChat(
+        runtime,
+        template,
+        "muse_glimmer",
+        reasoning_extractor=serve._extract_muse_glimmer_reasoning,
+    )
+    client = TestClient(build_app(chat, "muse_glimmer"))
+    messages = [{"role": "user", "content": "Why?"}]
+    r1 = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "muse_glimmer",
+            "messages": messages,
+            "session_id": "s",
+            "stream": stream,
+        },
+    )
+    assert r1.status_code == 200, r1.text
+    messages += [
+        {"role": "assistant", "content": "Think.\n\n42."},
+        {"role": "user", "content": "Next"},
+    ]
+    r2 = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "muse_glimmer",
+            "messages": messages,
+            "session_id": "s",
+            "stream": stream,
+        },
+    )
+    assert r2.status_code == 200, r2.text
+    assert runtime.prompts[1].segments == [
+        {
+            "text": "<|start|>user<|message|>Why?<|eot|><|start|>assistant to=self<|message|>"
+        },
+        {"ids": [777]},
+        {"text": "<|eot|><|start|>user<|message|>Next<|eot|><|start|>assistant"},
+    ]
+
+
 @pytest.mark.parametrize("preserve", [False, True])
 def test_build_app_uses_muse_glimmer_options(monkeypatch, preserve):
     import sys

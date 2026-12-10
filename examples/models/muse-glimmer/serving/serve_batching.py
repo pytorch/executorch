@@ -28,7 +28,6 @@ from executorch.examples.llm_server.python.chat_template import (
     add_template_config_arguments,
     template_config_kwargs,
 )
-
 from executorch.examples.llm_server.python.hud.worker_logs import capture_worker_logs
 from executorch.examples.llm_server.python.multiplexed_worker_client import (
     spawn_multiplexed_worker,

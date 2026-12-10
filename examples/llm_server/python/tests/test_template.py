@@ -287,6 +287,87 @@ def test_profile_used_for_tool_suffix_and_transcript_replay(tokenizer_dir):
         assert (error.value.status, error.value.code) == (400, "invalid_value")
 
 
+def test_strict_template_rejecting_empty_user_does_not_fail_startup(
+    tokenizer_dir, caplog
+):
+    strict = (
+        "{% if not messages[-1].content %}{{ raise_exception('User content required') }}{% endif %}"
+        "{% for m in messages %}{{ m.role }}:{{ m.content }};{% endfor %}"
+        "{% if add_generation_prompt %}assistant:{% endif %}"
+    )
+    template = ChatTemplate(
+        tokenizer_dir, chat_template=strict, assistant_header="assistant:"
+    )
+    assert template.generation_preamble() == ""
+    assert any("User content required" in rec.message for rec in caplog.records)
+    messages = [ChatMessage(role="user", content="Hello")]
+    rendered = template.render(messages)
+    assert rendered == "user:Hello;assistant:"
+    assert template.generation_preamble_for_prompt(rendered, messages) == ""
+
+
+def test_message_dependent_generation_prefix_preserved_or_skipped_on_replay(
+    tokenizer_dir,
+):
+    question_reasoning = (
+        "{% for m in messages %}"
+        "<|start|>{{ m.role }}{% if m.role == 'assistant' %} to=user{% endif %}<|message|>{{ m.content }}<|eot|>"
+        "{% endfor %}"
+        "{% if add_generation_prompt %}<|start|>assistant"
+        "{% if messages[-1].content.endswith('?') %} to=self<|message|>{% endif %}{% endif %}"
+    )
+    template = ChatTemplate(
+        tokenizer_dir,
+        chat_template=question_reasoning,
+        assistant_header="<|start|>assistant",
+    )
+    assert template.generation_preamble() == ""
+    turn1 = [ChatMessage(role="user", content="Why?")]
+    rendered1 = template.render(turn1)
+    assert rendered1.endswith("<|start|>assistant to=self<|message|>")
+    preamble1 = template.generation_preamble_for_prompt(rendered1, turn1)
+    assert preamble1 == " to=self<|message|>"
+
+    transcript = OpenAITranscriptState(template)
+    transcript.record_assistant_turn(
+        session_id="q",
+        request_messages=turn1,
+        prior_turns=0,
+        content="Because.",
+        tool_calls=None,
+        generated_token_ids=[99],
+        preamble=preamble1,
+    )
+    turn2 = turn1 + [
+        ChatMessage(role="assistant", content="Because."),
+        ChatMessage(role="user", content="Thanks"),
+    ]
+    rendered2 = template.render(turn2)
+    segments = transcript.build_prompt_input(
+        session_id="q",
+        messages=turn2,
+        rendered_prompt=rendered2,
+        tools=None,
+        template_kwargs={},
+    ).segments
+    assert segments == [
+        {
+            "text": "<|start|>user<|message|>Why?<|eot|><|start|>assistant to=self<|message|>"
+        },
+        {"ids": [99]},
+        {"text": "<|eot|><|start|>user<|message|>Thanks<|eot|><|start|>assistant"},
+    ]
+
+    # Unverifiable header returns None so callers skip ID replay safely.
+    no_header = ChatTemplate(
+        tokenizer_dir,
+        chat_template="{% for m in messages %}{{ m.content }}{% endfor %}{% if add_generation_prompt %}>>{% endif %}",
+        assistant_header="<|start|>assistant",
+    )
+    rendered_nh = no_header.render(turn1)
+    assert no_header.generation_preamble_for_prompt(rendered_nh, turn1) is None
+
+
 def test_strip_rendered_prefix_before_worker_tokenization():
     t = ChatTemplate(
         hf_tokenizer_path=None, allow_fallback=True, strip_rendered_prefix="PRO"

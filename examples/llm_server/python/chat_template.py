@@ -297,6 +297,57 @@ class ChatTemplate:
                 "system_profile requires an HF chat template; ChatML fallback cannot render it"
             )
 
+    def _prepare_inputs(
+        self,
+        messages: list[ChatMessage],
+        tools: Optional[list[dict[str, Any]]],
+    ) -> tuple[list[ChatMessage], Optional[list[dict[str, Any]]]]:
+        return messages, tools
+
+    def _render_hf(
+        self,
+        messages: list[ChatMessage],
+        tools: Optional[list[dict[str, Any]]] = None,
+        template_kwargs: Optional[dict[str, Any]] = None,
+        *,
+        add_generation_prompt: bool = True,
+    ) -> str:
+        messages, tools = self._prepare_inputs(messages, tools)
+        kwargs = {**self._defaults, **(template_kwargs or {})}
+        if self._system_profile is not None:
+            kwargs["server_system_profile"] = self._system_profile.copy()
+        dumped = [m.model_dump(exclude_none=True) for m in messages]
+        _decode_tool_call_arguments(dumped)
+        from jinja2 import TemplateError, TemplateSyntaxError
+
+        try:
+            rendered = self._hf.apply_chat_template(
+                dumped,
+                tools=tools,
+                add_generation_prompt=add_generation_prompt,
+                tokenize=False,
+                **kwargs,
+            )
+        except TemplateSyntaxError as error:
+            raise ValueError(f"Invalid chat template: {error}") from error
+        except TemplateError as error:
+            raise APIError(
+                400,
+                f"Invalid chat template input: {error}",
+                "invalid_request_error",
+                "invalid_value",
+            ) from error
+        if self._strip_rendered_prefix and rendered.startswith(
+            self._strip_rendered_prefix
+        ):
+            rendered = rendered[len(self._strip_rendered_prefix) :]
+        elif self._strip_rendered_prefix:
+            raise ValueError(
+                "rendered prompt did not start with configured strip prefix "
+                f"{self._strip_rendered_prefix!r}"
+            )
+        return rendered
+
     def render(
         self,
         messages: list[ChatMessage],
@@ -305,39 +356,12 @@ class ChatTemplate:
     ) -> str:
         validate_request_template_kwargs(template_kwargs)
         if self._hf is not None:
-            kwargs = {**self._defaults, **(template_kwargs or {})}
-            if self._system_profile is not None:
-                kwargs["server_system_profile"] = self._system_profile.copy()
-            dumped = [m.model_dump(exclude_none=True) for m in messages]
-            _decode_tool_call_arguments(dumped)
-            from jinja2 import TemplateError, TemplateSyntaxError
-
-            try:
-                rendered = self._hf.apply_chat_template(
-                    dumped,
-                    tools=tools,
-                    add_generation_prompt=True,
-                    tokenize=False,
-                    **kwargs,
-                )
-            except TemplateSyntaxError as error:
-                raise ValueError(f"Invalid chat template: {error}") from error
-            except TemplateError as error:
-                raise APIError(
-                    400,
-                    f"Invalid chat template input: {error}",
-                    "invalid_request_error",
-                    "invalid_value",
-                ) from error
-            if self._strip_rendered_prefix and rendered.startswith(
-                self._strip_rendered_prefix
-            ):
-                rendered = rendered[len(self._strip_rendered_prefix) :]
-            elif self._strip_rendered_prefix:
-                raise ValueError(
-                    "rendered prompt did not start with configured strip prefix "
-                    f"{self._strip_rendered_prefix!r}"
-                )
+            rendered = self._render_hf(
+                messages,
+                tools=tools,
+                template_kwargs=template_kwargs,
+                add_generation_prompt=True,
+            )
             return self._maybe_append_tool_response_generation_prompt(
                 rendered, messages, tools, template_kwargs
             )
@@ -404,11 +428,26 @@ class ChatTemplate:
         cached = self._preamble_cache.get(key)
         if cached is not None:
             return cached
-        rendered = self.render(
-            [ChatMessage(role="user", content="")],
-            tools=tools,
-            template_kwargs=template_kwargs,
-        )
+        try:
+            rendered = self.render(
+                [ChatMessage(role="user", content="")],
+                tools=tools,
+                template_kwargs=template_kwargs,
+            )
+        except APIError as error:
+            # Template syntax errors raise ValueError above; a runtime APIError
+            # here means a valid template rejected the synthetic empty-user
+            # probe (e.g., via raise_exception). Warn instead of failing startup;
+            # generation_preamble_for_prompt still recovers the actual prefix.
+            if not self._warned_assistant_header:
+                logger.warning(
+                    "Chat template rejected the empty-user generation-preamble "
+                    "probe (%s); preamble recovery will inspect each rendered prompt.",
+                    error.message,
+                )
+                self._warned_assistant_header = True
+            self._preamble_cache[key] = ""
+            return ""
         marker = self._assistant_header
         idx = rendered.rfind(marker) if marker else -1
         if idx == -1 and not self._warned_assistant_header:
@@ -422,6 +461,48 @@ class ChatTemplate:
         preamble = rendered[idx + len(marker) :] if idx != -1 else ""
         self._preamble_cache[key] = preamble
         return preamble
+
+    def generation_preamble_for_prompt(
+        self,
+        rendered_prompt: str,
+        messages: list[ChatMessage],
+        *,
+        tools: Optional[list[dict[str, Any]]] = None,
+        template_kwargs: Optional[dict[str, Any]] = None,
+        probe: Optional[str] = None,
+    ) -> Optional[str]:
+        """Recover the actual generation prefix emitted after ``assistant_header``
+        for ``rendered_prompt``.
+
+        Uses the cached empty-user probe on the fast path when ``rendered_prompt``
+        ends with ``assistant_header + probe``. When a template varies its
+        generation prefix by message content (or rejects the empty probe), diffs
+        against an ``add_generation_prompt=False`` render of ``messages``.
+        Returns ``None`` if the prefix cannot be verified, signaling the caller
+        to skip stored-token replay for this turn rather than corrupting history.
+        """
+        if probe is None:
+            probe = self.generation_preamble(template_kwargs, tools=tools)
+        marker = self._assistant_header
+        if self._hf is None or not marker:
+            return probe
+        if rendered_prompt.endswith(marker + probe):
+            return probe
+        try:
+            without_gen = self._render_hf(
+                messages,
+                tools=tools,
+                template_kwargs=template_kwargs,
+                add_generation_prompt=False,
+            )
+        except (APIError, ValueError):
+            return None
+        if not rendered_prompt.startswith(without_gen):
+            return None
+        gen_prompt = rendered_prompt[len(without_gen) :]
+        if not gen_prompt.startswith(marker):
+            return None
+        return gen_prompt[len(marker) :]
 
     def assistant_header(self) -> str:
         return self._assistant_header

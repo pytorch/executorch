@@ -385,6 +385,19 @@ def test_external_template_missing_bos_fails_preflight(monkeypatch):
         template.generation_preamble()
 
 
+def test_muse_chat_template_allow_fallback_without_tokenizer():
+    from executorch.examples.llm_server.python.protocol import ChatMessage
+    from executorch.examples.models.muse_glimmer.serving.chat_template import (
+        MuseGlimmerChatTemplate,
+    )
+
+    fallback = MuseGlimmerChatTemplate(allow_fallback=True)
+    rendered = fallback.render([ChatMessage(role="user", content="hello")])
+    assert "hello" in rendered
+    with pytest.raises(ValueError, match="chat_template requires an HF tokenizer"):
+        MuseGlimmerChatTemplate(allow_fallback=True, chat_template="custom")
+
+
 def test_bundled_prompt_golden_without_hf_tokenizer():
     from pathlib import Path
 
