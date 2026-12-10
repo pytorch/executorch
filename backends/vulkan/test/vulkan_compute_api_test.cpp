@@ -3037,7 +3037,7 @@ TEST(VulkanComputeGraphTest, execute_advances_value_update_generation) {
   EXPECT_FALSE(graph.was_value_updated(values));
 }
 
-TEST(VulkanComputeGraphTest, choose_qparams_handles_dynamic_row_counts) {
+void test_choose_qparams_dynamic_rows(const bool for_linear) {
   constexpr int64_t kMaxM = 8;
   constexpr int64_t kK = 128;
 
@@ -3055,8 +3055,23 @@ TEST(VulkanComputeGraphTest, choose_qparams_handles_dynamic_row_counts) {
   const ValueRef zero_points = graph.add_tensor(
       {kMaxM}, vkapi::kChar, utils::kTexture3D, utils::kWidthPacked);
 
-  VK_GET_OP_FN("etvk.choose_qparams_per_row.default")
-  (graph, {input.value, quant_min, quant_max, scales, zero_points});
+  if (for_linear) {
+    VK_GET_OP_FN("et_vk.choose_qparams_affine_for_linear.default")
+    (graph,
+     {input.value,
+      graph.add_none(),
+      graph.add_scalar_list<int64_t>({1, kK}),
+      graph.add_none(),
+      quant_min,
+      quant_max,
+      graph.add_none(),
+      graph.add_none(),
+      graph.add_none(),
+      graph.add_value_list({scales, zero_points})});
+  } else {
+    VK_GET_OP_FN("etvk.choose_qparams_per_row.default")
+    (graph, {input.value, quant_min, quant_max, scales, zero_points});
+  }
 
   const ValueRef scales_staging = graph.set_output_tensor(scales);
   const ValueRef zero_points_staging = graph.set_output_tensor(zero_points);
@@ -3079,6 +3094,22 @@ TEST(VulkanComputeGraphTest, choose_qparams_handles_dynamic_row_counts) {
         input.staging, input_data.data(), input_data.size(), vkapi::kFloat);
 
     graph.execute();
+
+    if (for_linear && M == 1) {
+      graph.context()->querypool().extract_results();
+      const auto shader_results =
+          graph.context()->querypool().get_shader_timestamp_data();
+      EXPECT_EQ(
+          std::count_if(
+              shader_results.begin(),
+              shader_results.end(),
+              [](const auto& result) {
+                return result.kernel_name.find("choose_qparams_per_row") !=
+                    std::string::npos;
+              }),
+          0);
+      continue;
+    }
 
     std::vector<float> scale_data(M);
     std::vector<int8_t> zero_point_data(M);
@@ -3191,6 +3222,14 @@ TEST(VulkanComputeGraphTest, quantize_and_pack_accepts_1d_input) {
       zero_points,
       packed_input,
       graph.add_scalar<int64_t>(kK)));
+}
+
+TEST(VulkanComputeGraphTest, choose_qparams_handles_dynamic_row_counts) {
+  test_choose_qparams_dynamic_rows(false);
+}
+
+TEST(VulkanComputeGraphTest, choose_qparams_for_linear_skips_only_single_row) {
+  test_choose_qparams_dynamic_rows(true);
 }
 
 void test_quantize_and_pack_handles_dynamic_row_counts(
@@ -3583,7 +3622,8 @@ template <typename T>
 void test_dq8ca_q4gsw_decode_dispatch(
     const vkapi::ScalarType dtype,
     const bool dynamic_quant = true,
-    const std::optional<bool> adreno_override = std::nullopt) {
+    const std::optional<bool> adreno_override = std::nullopt,
+    const bool skip_decode_qparams = false) {
   constexpr int64_t max_m = 8;
   constexpr int64_t K = 768;
   for (const auto storage : {utils::kBuffer, utils::kTexture3D}) {
@@ -3635,7 +3675,10 @@ void test_dq8ca_q4gsw_decode_dispatch(
               utils::kTexture3D,
               utils::kWidthPacked);
           if (dynamic_quant) {
-            VK_GET_OP_FN("torchao.choose_qparams_affine.default")
+            VK_GET_OP_FN(
+                skip_decode_qparams
+                    ? "et_vk.choose_qparams_affine_for_linear.default"
+                    : "torchao.choose_qparams_affine.default")
             (graph,
              {input.value,
               graph.add_none(),
@@ -3733,7 +3776,8 @@ void test_dq8ca_q4gsw_decode_dispatch(
                       (graph.can_use_int8_dot_product() ||
                        adreno_override.has_value()));
             }
-            EXPECT_EQ(has_choose, dynamic_quant);
+            EXPECT_EQ(
+                has_choose, dynamic_quant && (!skip_decode_qparams || M != 1));
             EXPECT_EQ(has_gemv, M == 1);
             std::vector<T> actual(M * N);
             graph.maybe_cast_and_copy_from_staging(
@@ -3853,6 +3897,28 @@ TEST(VulkanComputeGraphTest, dq8ca_q4gsw_decode_dispatch_adreno_half) {
   }
   test_dq8ca_q4gsw_decode_dispatch<executorch::aten::Half>(
       vkapi::kHalf, true, true);
+}
+
+TEST(VulkanComputeGraphTest, dq8ca_q4gsw_decode_dispatch_skip_qparams_float) {
+  test_dq8ca_q4gsw_decode_dispatch<float>(
+      vkapi::kFloat, true, std::nullopt, true);
+}
+
+TEST(
+    VulkanComputeGraphTest,
+    dq8ca_q4gsw_decode_dispatch_adreno_skip_qparams_float) {
+  test_dq8ca_q4gsw_decode_dispatch<float>(vkapi::kFloat, true, true, true);
+}
+
+TEST(
+    VulkanComputeGraphTest,
+    dq8ca_q4gsw_decode_dispatch_adreno_skip_qparams_half) {
+  if (!api::context()->adapter_ptr()->supports_16bit_storage_buffers() ||
+      !api::context()->adapter_ptr()->supports_float16_shader_types()) {
+    GTEST_SKIP();
+  }
+  test_dq8ca_q4gsw_decode_dispatch<executorch::aten::Half>(
+      vkapi::kHalf, true, true, true);
 }
 
 TEST(VulkanComputeGraphTest, dq8ca_q4gsw_decode_dispatch_float) {
