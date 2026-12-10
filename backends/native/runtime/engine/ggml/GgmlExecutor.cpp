@@ -232,6 +232,40 @@ struct StateBlock {
   ggml_backend_buffer_ptr buffer;
 };
 
+// Whether a node of `method` reads value `id`, or the method returns it.
+// Quantization parameters are bound but only read through their weight.
+bool graph_uses(const Method& method, ValueId id) {
+  const std::vector<ValueId>& outputs = method.graph.output_ids;
+  return !method.graph.value(id).consumer_ids.empty() ||
+      std::find(outputs.begin(), outputs.end(), id) != outputs.end();
+}
+
+// Whether `method` writes what `binding` binds: as a mutated binding, through
+// an output that writes back to it, or by a node that mutates it in place.
+bool writes_binding(const Method& method, const DataBinding& binding) {
+  const ValueId id = binding.value_id;
+  if (binding.mutated) {
+    return true;
+  }
+  if (!valid(id)) {
+    return false;
+  }
+  if (std::ranges::any_of(method.output_specs, [id](const OutputSpec& spec) {
+        return spec.kind == OutputKind::BufferMutation && spec.target_id == id;
+      })) {
+    return true;
+  }
+  const auto mutates_id = [id](const NamedArgument& input) {
+    return input.mutated && input.arg.kind() == ArgKind::Tensor &&
+        input.arg.as_tensor().id == id;
+  };
+  return std::ranges::any_of(
+      method.graph.value(id).consumer_ids, [&](NodeId consumer) {
+        return std::ranges::any_of(
+            method.graph.node(consumer).inputs, mutates_id);
+      });
+}
+
 class GgmlExecutable final : public EngineExecutable {
  public:
   GgmlExecutable(
@@ -268,11 +302,13 @@ class GgmlExecutable final : public EngineExecutable {
     state_.reserved.push_back(worst_case_);
     check_host_integers_boundable(*worst_case_);
     reserve(*worst_case_);
-    // Only a compiled executable has initialized its fresh storage.
+    // Only a compiled executable has initialized its fresh storage, or uses
+    // lent constants.
     for (auto& [key, storage] : fresh_state_) {
       state_.storage.emplace(key, std::move(storage));
     }
     fresh_state_.clear();
+    commit_borrowed();
   }
 
   ~GgmlExecutable() override {
@@ -763,15 +799,8 @@ class GgmlExecutable final : public EngineExecutable {
     return scheduler;
   }
 
-  // Quantization parameters are bound but only read through their weight.
   bool is_used(ValueId id) const {
-    return is_used(method_, id);
-  }
-
-  static bool is_used(const Method& method, ValueId id) {
-    const std::vector<ValueId>& outputs = method.graph.output_ids;
-    return !method.graph.value(id).consumer_ids.empty() ||
-        std::find(outputs.begin(), outputs.end(), id) != outputs.end();
+    return graph_uses(method_, id);
   }
 
   bool is_persistent(const DataBinding& binding) const {
@@ -823,7 +852,7 @@ class GgmlExecutable final : public EngineExecutable {
       for (const DataBinding& other : method->data_bindings) {
         if (other.key == binding.key && valid(other.value_id) &&
             method->graph.value(other.value_id).is_tensor() &&
-            is_used(*method, other.value_id) &&
+            graph_uses(*method, other.value_id) &&
             !stores_f16_kv_cache(*method, other)) {
           return false;
         }
@@ -1261,21 +1290,7 @@ class GgmlExecutable final : public EngineExecutable {
           return candidate.value_id == id && candidate.has_data;
         });
     if (binding == method_.data_bindings.end() || is_state(*binding) ||
-        std::ranges::any_of(method_.output_specs, [id](const OutputSpec& spec) {
-          return spec.kind == OutputKind::BufferMutation &&
-              spec.target_id == id;
-        })) {
-      return nullptr;
-    }
-    const auto mutates_id = [id](const NamedArgument& input) {
-      return input.mutated && input.arg.kind() == ArgKind::Tensor &&
-          input.arg.as_tensor().id == id;
-    };
-    if (std::ranges::any_of(
-            method_.graph.value(id).consumer_ids, [&](NodeId consumer) {
-              return std::ranges::any_of(
-                  method_.graph.node(consumer).inputs, mutates_id);
-            })) {
+        writes_binding(method_, *binding)) {
       return nullptr;
     }
     return &*binding;
@@ -1558,6 +1573,50 @@ class GgmlExecutable final : public EngineExecutable {
     }
   }
 
+  // Binds a constant to the storage another context lent for it if that
+  // holds exactly what loading it here would. Returns false, for the caller
+  // to load it, when it would not, unless sharing is required.
+  bool bind_borrowed(
+      const DataBinding& binding,
+      const LoadPlan& plan,
+      std::shared_ptr<ggml_tensor> lent,
+      const LoadPlan& lent_plan) {
+    LoadPlan as_source = plan;
+    as_source.source = lent_plan.source;
+    if (!(as_source == lent_plan) || plan.row_scales ||
+        plan.scales != nullptr) {
+      if (!state_.share_required) {
+        return false;
+      }
+      throw std::invalid_argument(
+          "ggml: constant '" + binding.key +
+          "' would load other bytes than the shared '" + lent_plan.source +
+          "' holds");
+    }
+    check_shared_constant(lent.get(), lent_plan, as_source);
+    persistent_.emplace(binding.value_id, lent.get());
+    borrowed_.emplace_back(binding.key, lent.get());
+    state_storage_.push_back(std::move(lent));
+    return true;
+  }
+
+  // Counts the lent constants this executable uses as the context's, and
+  // stops holding those it loads another way, once it has compiled.
+  void commit_borrowed() {
+    for (const std::string& owner : released_) {
+      if (const auto lent = state_.borrowed.find(owner);
+          lent != state_.borrowed.end()) {
+        lent->second.held.reset();
+      }
+    }
+    for (const auto& [key, tensor] : borrowed_) {
+      state_.shared_keys.insert(key);
+      if (state_.deduped.insert(tensor).second) {
+        state_.deduped_bytes += ggml_nbytes(tensor);
+      }
+    }
+  }
+
   // Binds each constant to the device tensor the context holds for its plan,
   // allocating tensors, still to be loaded, for plans no live executable
   // holds. Returns the values bound to loaded tensors.
@@ -1572,6 +1631,20 @@ class GgmlExecutable final : public EngineExecutable {
         continue;
       }
       const LoadPlan& plan = plans.at(binding.value_id);
+      if (const auto lent = state_.borrowed.find(plan.source);
+          lent != state_.borrowed.end()) {
+        GgmlContextState::Borrowed& borrowed = lent->second;
+        std::shared_ptr<ggml_tensor> tensor = borrowed.tensor.lock();
+        if (tensor == nullptr) {
+          state_.borrowed.erase(lent);
+        } else if (bind_borrowed(
+                       binding, plan, std::move(tensor), *borrowed.plan)) {
+          loaded.insert(binding.value_id);
+          continue;
+        } else {
+          released_.push_back(plan.source);
+        }
+      }
       const std::string key = plan.key();
       const std::string scales_key = key + std::string(kRowScales);
       GgmlContextState::Constant& shared = state_.constants[key];
@@ -1619,6 +1692,8 @@ class GgmlExecutable final : public EngineExecutable {
       recorded->row_scales.reset();
       recorded->scales = nullptr;
       shared.plan = std::move(recorded);
+      shared.meta = method_.graph.value(binding.value_id).tensor_meta();
+      shared.derived = plan.row_scales || plan.scales != nullptr;
       if (plan.row_scales) {
         const AffineGroupQuant& quant =
             q4_affine(method_.graph.value(binding.value_id).tensor_meta());
@@ -3102,6 +3177,10 @@ class GgmlExecutable final : public EngineExecutable {
   GgmlContextState& state_;
   // Declared before every graph and scheduler that reads it.
   std::vector<std::shared_ptr<ggml_tensor>> state_storage_;
+  // The data keys this executable binds to lent tensors, and those tensors.
+  std::vector<std::pair<std::string, const ggml_tensor*>> borrowed_;
+  // Owner keys of lent constants this executable loads another way.
+  std::vector<std::string> released_;
   // Storage bind_state allocated, handed to the context once compiled.
   std::vector<std::pair<std::string, std::shared_ptr<ggml_tensor>>>
       fresh_state_;
@@ -3352,6 +3431,127 @@ std::unique_ptr<EngineExecutable> make_ggml_executable(
       f16_kv_cache_bytes,
       state,
       kv_cache);
+}
+
+// cppcheck-suppress unusedFunction
+std::shared_ptr<const GgmlSharedConstants> export_ggml_constants(
+    const GgmlContextState& state,
+    std::shared_ptr<const Package> package_owner,
+    const void* host,
+    const std::vector<std::string>& data_keys) {
+  const Package& package = *package_owner;
+  auto shared = std::make_shared<GgmlSharedConstants>(host);
+  shared->package = std::move(package_owner);
+  for (const std::string& key : data_keys) {
+    const auto refusal = [&key](const std::string& why) {
+      return std::invalid_argument("ggml: cannot export '" + key + "': " + why);
+    };
+    const std::optional<ConstantInfo> info = package.constant_info(key);
+    if (!info) {
+      throw refusal("no such constant");
+    }
+    std::vector<const GgmlContextState::Constant*> live;
+    for (const auto& [loaded_key, constant] : state.constants) {
+      if (constant.plan != nullptr && constant.plan->source == info->owner &&
+          !constant.tensor.expired()) {
+        live.push_back(&constant);
+      }
+    }
+    if (live.empty()) {
+      const auto borrowed = state.borrowed.find(info->owner);
+      throw refusal(
+          borrowed != state.borrowed.end() && !borrowed->second.tensor.expired()
+              ? "it is another context's storage, which only that context "
+                "lends"
+              : "no live executable holds it");
+    }
+    if (live.size() > 1) {
+      throw refusal("it is loaded more than one way");
+    }
+    const GgmlContextState::Constant& constant = *live.front();
+    if (constant.derived ||
+        (constant.meta.quant && packed_quant(constant.meta) == nullptr)) {
+      throw refusal("its device values depend on other constants");
+    }
+    shared->constants[key] = GgmlContextState::Lent{
+        .tensor = constant.tensor.lock(),
+        .plan = constant.plan,
+        .meta = constant.meta};
+  }
+  return shared;
+}
+
+namespace {
+
+// One constant's bytes in the package's memory, or in a copy where the
+// package cannot lend them in place.
+std::optional<OwnedBytes> constant_bytes(
+    const Package& package,
+    const std::string& key) {
+  std::optional<OwnedBytes> bytes = package.view_constant(key);
+  return bytes ? std::move(bytes) : package.acquire_constant(key);
+}
+
+} // namespace
+
+// cppcheck-suppress unusedFunction
+std::string unshareable_constant(
+    const GgmlSharedConstants& shared,
+    const std::string& source_key,
+    const Package& package,
+    const std::vector<const Method*>& methods,
+    const std::string& local_key) {
+  const auto source = shared.constants.find(source_key);
+  const std::optional<ConstantInfo> local = package.constant_info(local_key);
+  if (source == shared.constants.end()) {
+    return "it was not exported";
+  }
+  if (!local) {
+    return "no such local constant";
+  }
+  // Only an immutable constant some method reads can share: a key any method
+  // writes is state, and an unread one would be shared by nothing.
+  size_t reads = 0;
+  for (const Method* method : methods) {
+    for (const DataBinding& binding : method->data_bindings) {
+      const std::optional<ConstantInfo> bound =
+          binding.has_data ? package.constant_info(binding.key) : std::nullopt;
+      if (!bound || bound->owner != local->owner) {
+        continue;
+      }
+      if (writes_binding(*method, binding)) {
+        return "it is mutable state";
+      }
+      if (!valid(binding.value_id) || !graph_uses(*method, binding.value_id)) {
+        continue;
+      }
+      if (method->graph.value(binding.value_id).tensor_meta() !=
+          source->second.meta) {
+        return "their tensor metadata differ";
+      }
+      ++reads;
+    }
+  }
+  if (reads == 0) {
+    return "no method reads it";
+  }
+  // Equal metadata is not equal weights: another checkpoint has the same.
+  const std::optional<ConstantInfo> lent =
+      shared.package->constant_info(source_key);
+  if (!lent || lent->nbytes != local->nbytes) {
+    return "their bytes differ";
+  }
+  const std::optional<OwnedBytes> ours = constant_bytes(package, local_key);
+  const std::optional<OwnedBytes> theirs =
+      constant_bytes(*shared.package, source_key);
+  if (!ours || !theirs) {
+    return "their bytes cannot be read";
+  }
+  const ByteSpan a = ours->span();
+  const ByteSpan b = theirs->span();
+  return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size()) == 0
+      ? ""
+      : "their bytes differ";
 }
 
 } // namespace ptn
