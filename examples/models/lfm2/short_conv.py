@@ -9,6 +9,12 @@ from torch import nn
 
 
 class ShortConv(nn.Module):
+    """Causal depthwise convolution with a (batch, time, channel) history.
+
+    Position-based sequence reset assumes finite cached activations: multiplying
+    by zero does not clear NaN/Inf. Use reset_cache() to recover nonfinite state.
+    """
+
     def __init__(
         self,
         dim: int,
@@ -35,8 +41,8 @@ class ShortConv(nn.Module):
 
         conv_state = torch.zeros(
             1,  ## batch size is assumed to be 1 for now
-            dim,
             L_cache - 1,
+            dim,
             device="cpu",
         )
         self.register_buffer("conv_state", conv_state)
@@ -56,34 +62,18 @@ class ShortConv(nn.Module):
 
         self._maybe_reset_state(input_pos)
 
-        B = self.B_proj(x).transpose(-1, -2)  # (batch_size, dim, seq_len)
-        C = self.C_proj(x).transpose(-1, -2)  # (batch_size, dim, seq_len)
-        x = self.x_proj(x).transpose(-1, -2)  # (batch_size, dim, seq_len)
+        B = self.B_proj(x)  # (batch_size, seq_len, dim)
+        C = self.C_proj(x)
+        x = self.x_proj(x)
 
-        Bx = B * x  # (batch_size, dim, seq_len)
-
-        ## This is where we handle padding
-        ## conv_state is zero at the start of a sequence (_maybe_reset_state), so for prefill, concatenating it to the
-        ## beginning of the sequence provides L_cache-1 zeros of causal left padding.
-        ## During decode it holds the previous inputs instead, which plain padding could not provide.
-        Bx = torch.cat(
-            [self.conv_state, Bx], dim=-1
-        )  # (batch_size, dim, seq_len + L_cache - 1)
-
-        ## Update the conv_state
-        new_conv_state = Bx[
-            ..., -(self.L_cache - 1) :
-        ]  # (batch_size, dim, L_cache - 1)
+        # The history supplies causal left padding and survives chunk boundaries.
+        Bx = torch.cat([self.conv_state, B * x], dim=1)
+        new_conv_state = Bx[:, seqlen:, :]  # (batch_size, L_cache - 1, dim)
         with torch.no_grad():
             self.conv_state.copy_(new_conv_state)
 
-        conv_out = self.conv(Bx)[..., : x.size(-1)]  # (batch_size, dim, seq_len)
-        y = C * conv_out  # (batch_size, dim, seq_len)
-
-        y = y.transpose(-1, -2)  # (batch_size, seq_len, dim)
-        y = y.contiguous()  # (batch_size, seq_len, dim)
-        y = self.out_proj(y)  # (batch_size, seq_len, dim)
-        return y
+        conv_out = self.conv(Bx.transpose(-1, -2)).transpose(-1, -2)
+        return self.out_proj((C * conv_out).contiguous())
 
     def _maybe_reset_state(self, input_pos: Optional[torch.Tensor]) -> None:
         # Without input_pos every call is a whole sequence.
