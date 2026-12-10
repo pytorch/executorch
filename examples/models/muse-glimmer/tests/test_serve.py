@@ -1161,6 +1161,37 @@ def test_openrouter_reasoning_effort_reaches_template(control):
     assert template.seen["reasoning_strength"] == "low"
 
 
+def test_standalone_user_matches_separately_encoded_frame():
+    import os
+
+    hf = os.environ.get("MUSE_GLIMMER_HF_DIR")
+    if not hf:
+        pytest.skip("set MUSE_GLIMMER_HF_DIR to a local Muse tokenizer")
+    from executorch.examples.llm_server.python.protocol import StandaloneUserMessage
+    from executorch.examples.models.muse_glimmer.serving.chat_template import (
+        MuseGlimmerChatTemplate,
+    )
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(hf, local_files_only=True)
+    template = MuseGlimmerChatTemplate(hf, strip_rendered_bos=True)
+    initial = [
+        ChatMessage(role="user", content="Open the catalog."),
+        ChatMessage(role="assistant", content="Which exhibit?"),
+    ]
+    ordinary = template.render([*initial, ChatMessage(role="user", content="Atrium.")])
+    prefix, frame, suffix = ordinary.partition("<|start|>user<|message|>Atrium.<|eot|>")
+    assert frame and suffix == "<|start|>assistant"
+    marked = template.render([*initial, StandaloneUserMessage(content="Atrium.")])
+    expected = (
+        tokenizer.encode(prefix, add_special_tokens=False)
+        + [tokenizer.bos_token_id]
+        + tokenizer.encode(frame, add_special_tokens=False)
+        + tokenizer.encode(suffix, add_special_tokens=False)
+    )
+    assert tokenizer.encode(marked, add_special_tokens=False) == expected
+
+
 def test_bundled_template_preserves_developer_and_canonical_tool_history():
     import os
 

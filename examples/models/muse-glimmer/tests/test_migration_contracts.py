@@ -570,6 +570,133 @@ def test_bundled_prompt_golden_without_hf_tokenizer():
     )
 
 
+@pytest.mark.parametrize("standalone_count", [0, 1, 2])
+def test_standalone_user_turns_match_independently_encoded_frames(standalone_count):
+    from executorch.examples.llm_server.python.protocol import (
+        ChatMessage,
+        StandaloneUserMessage,
+    )
+    from tokenizers import models, processors, Tokenizer
+
+    bos = "<seq>"
+    template = _bundled_template(bos=bos, strip_rendered_bos=True)
+    seed_user, call, result = _tool_history([("x", "tag")], [("x", "OK")])
+    standalone = StandaloneUserMessage(content=seed_user.content)
+    messages = [
+        ChatMessage(role="system", content="Seed."),
+        seed_user,
+        call,
+        result,
+        standalone if standalone_count >= 1 else seed_user,
+        ChatMessage(role="assistant", content="Ack"),
+        standalone if standalone_count == 2 else seed_user,
+    ]
+    user = "<|start|>user<|message|>Run the jobs<|eot|>"
+    assistant = "<|start|>assistant"
+    seed = (
+        '<|start|>system<|message|>Seed.\n\nReasoning strength: high.\n\n# Valid recipients: "self", "user".<|eot|>'
+        + user
+        + assistant
+        + " to=tag.tag<|message|>"
+        + _atem("tag.tag", [])
+        + '<|eot|><|start|>tool tag.tag<|message|><tool_output name="tag.tag">\nOK\n</tool_output><|eot|>'
+    )
+    # Encode the literal frames separately. Only a new sequence gets the
+    # tokenizer's automatic BOS, including the worker's one initial BOS.
+    vocab = {chr(i): i for i in range(128)}
+    codec = Tokenizer(models.BPE(vocab, []))
+    codec.add_special_tokens([bos])
+    codec.post_processor = processors.TemplateProcessing(
+        single=f"{bos} $A", special_tokens=[(bos, codec.token_to_id(bos))]
+    )
+    middle = user + assistant + " to=user<|message|>Ack<|eot|>"
+    expected = (
+        codec.encode(seed).ids
+        + codec.encode(middle, add_special_tokens=standalone_count >= 1).ids
+        + codec.encode(user + assistant, add_special_tokens=standalone_count == 2).ids
+    )
+    assert codec.encode(template.render(messages)).ids == expected
+
+
+def test_standalone_user_marker_is_not_an_http_message_field():
+    from executorch.examples.llm_server.python.protocol import (
+        ChatMessage,
+        StandaloneUserMessage,
+    )
+    from pydantic import ValidationError
+
+    marked = StandaloneUserMessage(content="Note")
+    assert marked.role == "user" and marked.starts_new_sequence is True
+    with pytest.raises(ValidationError):
+        StandaloneUserMessage(role="assistant", content="Note")
+    wire = {"role": "user", "content": "Note", "starts_new_sequence": True}
+    template = _bundled_template(bos="<seq>", strip_rendered_bos=True)
+    ordinary = template.render([ChatMessage(**wire)])
+    assert "<seq>" not in ordinary
+    client, serving = client_for(" to=user<|message|>OK", template=template)
+    response = client.post(
+        "/v1/chat/completions", json={"model": "test-model", "messages": [wire]}
+    )
+    assert response.status_code == 200, response.text
+    assert serving._runtime.prompts[0].text == ordinary
+
+
+@pytest.mark.parametrize("edit_boundary", [False, True])
+def test_standalone_user_boundary_controls_exact_replay(edit_boundary):
+    import asyncio
+
+    from executorch.examples.llm_server.python.protocol import (
+        ChatCompletionRequest,
+        ChatMessage,
+        StandaloneUserMessage,
+    )
+    from executorch.examples.models.muse_glimmer.tests.test_serve import _create_message
+
+    marked = StandaloneUserMessage(content="Note")
+    raw = " to=user<|message|>Ack"
+    ids = [41, 43]
+    serving, runtime = _glimmer_serving(
+        [{"text": raw, "gen_ids": ids}, {"text": " to=user<|message|>Done"}],
+        template=_bundled_template(bos="<seq>", strip_rendered_bos=True),
+    )
+
+    async def scenario():
+        first = await _create_message(
+            serving, ChatCompletionRequest(messages=[marked], session_id="s")
+        )
+        assert first["content"] == "Ack"
+        prior = (
+            ChatMessage(role="user", content=marked.content)
+            if edit_boundary
+            else marked
+        )
+        await _create_message(
+            serving,
+            ChatCompletionRequest(
+                messages=[
+                    prior,
+                    ChatMessage(**first),
+                    StandaloneUserMessage(content="Next"),
+                ],
+                session_id="s",
+            ),
+        )
+
+    asyncio.run(scenario())
+    prefix, replay = runtime.prompts
+    assert prefix.text.count("<seq>") == 1
+    suffix = "<|eot|><seq><|start|>user<|message|>Next<|eot|><|start|>assistant"
+    if edit_boundary:
+        assert replay.segments is None
+        assert replay.text == prefix.text.replace("<seq>", "") + raw + suffix
+    else:
+        assert replay.segments == [
+            {"text": prefix.text},
+            {"ids": ids},
+            {"text": suffix},
+        ]
+
+
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("split", [1, 7, 10000])
 def test_harmony_literals_survive_complete_tool_response(stream, split):
@@ -845,7 +972,7 @@ def test_tool_result_names_survive_token_replay(stream, preserve):
     asyncio.run(scenario())
 
 
-def _bundled_template(*, preserve_tool_names=False, **kwargs):
+def _bundled_template(*, preserve_tool_names=False, bos="", **kwargs):
     from pathlib import Path
     from unittest.mock import patch
 
@@ -862,9 +989,10 @@ def _bundled_template(*, preserve_tool_names=False, **kwargs):
     class Tokenizer:
         all_special_tokens = []
         eos_token = None
+        bos_token = bos
 
         def apply_chat_template(self, messages, **kwargs):
-            return jinja.render(messages=messages, bos_token="", **kwargs)
+            return jinja.render(messages=messages, bos_token=self.bos_token, **kwargs)
 
     with patch("transformers.AutoTokenizer.from_pretrained", return_value=Tokenizer()):
         return chat_template.MuseGlimmerChatTemplate(
