@@ -11,7 +11,6 @@
 from unittest import TestCase
 
 import torch
-
 from executorch import exir
 from executorch.exir import to_edge
 from executorch.exir.passes import (
@@ -172,3 +171,37 @@ class TestSymIntViewArgs(TestCase):
         out_spec = speclist[0]
         self.assertTrue(out_spec.is_upper_bound_tensor)
         self.assertEqual(out_spec.shape, [1, 1, 98])
+
+    def test_masked_select_broadcast_upper_bound(self):
+        class MaskedSelectAddModel(torch.nn.Module):
+            def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+                return torch.masked_select(x, mask) + 1.0
+
+        cases = (
+            (
+                torch.tensor([1.0, 2.0, 3.0]),
+                torch.tensor([[True, False, True], [False, True, False]]),
+                [6],
+            ),
+            (
+                torch.tensor([[1.0], [2.0]]),
+                torch.tensor([[True, False, True]]),
+                [6],
+            ),
+            (torch.tensor([1.0]), torch.tensor([True]), [1]),
+            (torch.tensor([1.0, 2.0]), torch.tensor([True, False]), [2]),
+        )
+        for x, mask, expected_shape in cases:
+            ep = export(MaskedSelectAddModel(), (x, mask), strict=True)
+            prog = to_edge(
+                ep,
+                compile_config=exir.EdgeCompileConfig(_check_ir_validity=False),
+            )
+            new_prog = prog.transform(
+                [SpecPropPass(), ConstraintBasedSymShapeEvalPass()]
+            )
+            gm = new_prog.exported_program().graph_module
+            *_, return_node = gm.graph.nodes
+            speclist = return_node.meta["spec"]
+            self.assertEqual(len(speclist), 1)
+            self.assertEqual(speclist[0].shape, expected_shape)

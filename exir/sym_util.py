@@ -8,10 +8,9 @@
 
 import functools
 import itertools
-from typing import Dict, Iterable, List, Optional, Set, Tuple, Union
+from typing import Dict, Iterable, List, Mapping, Optional, Set, Tuple, Union
 
 import sympy
-
 import torch
 from torch.utils._sympy.value_ranges import bound_sympy, ValueRanges
 
@@ -175,6 +174,7 @@ def _enumerated_upper_bound(
 def eval_upper_bound(
     maybe_symint: Union[int, torch.SymInt],
     budget: Optional[EnumerationBudget] = None,
+    var_to_range: Optional[Mapping[sympy.Symbol, ValueRanges]] = None,
 ) -> int:
     """
     Evaluate a symint to its uppper bound value. Returns None if symint's symoblic expr's
@@ -187,9 +187,12 @@ def eval_upper_bound(
     node = maybe_symint.node
     shape_env = node.shape_env
     expr = node.expr
-    var_range: ValueRanges = bound_sympy(  # pyre-ignore[24]
-        expr, shape_env.var_to_range
+    ranges = (
+        shape_env.var_to_range
+        if not var_to_range
+        else {**shape_env.var_to_range, **var_to_range}
     )
+    var_range: ValueRanges = bound_sympy(expr, ranges)  # pyre-ignore[24]
     upper_bound = var_range.upper
     # This import is needed temporarily until we update the pinned torch version.
 
@@ -206,9 +209,7 @@ def eval_upper_bound(
         enumerated_upper = (
             None
             if budget is None
-            else _enumerated_upper_bound(
-                expr, shape_env.var_to_range, concrete_upper, budget
-            )
+            else _enumerated_upper_bound(expr, ranges, concrete_upper, budget)
         )
         if enumerated_upper is not None:
             concrete_upper = min(concrete_upper, enumerated_upper)
@@ -224,9 +225,7 @@ def eval_upper_bound(
         # minimum push the size over the cap or fail, it is tried with fewer of them.
         if budget is not None:
             for below_minimum in (2, 1, 0):
-                enumeration = _enumeration_ranges(
-                    expr, shape_env.var_to_range, below_minimum
-                )
+                enumeration = _enumeration_ranges(expr, ranges, below_minimum)
                 if enumeration is not None:
                     largest, _ = _max_over_points(expr, enumeration[0], None)
                     if largest is not None:

@@ -32,7 +32,6 @@ from executorch.exir.program._program import (
 )
 from executorch.exir.tracer import _default_decomposition_table
 from executorch.exir.verification.verifier import EXIREdgeDialectVerifier
-
 from executorch.extension.pybindings.portable_lib import (
     _load_for_executorch_from_buffer,
 )
@@ -40,7 +39,6 @@ from torch._export.verifier import SpecViolationError, Verifier
 from torch.export import Dim, export, ExportedProgram
 from torch.export._trace import _export
 from torch.fx.passes.infra.pass_manager import PassManager
-
 from torch.library import impl, Library
 from torch.nn import functional as F
 
@@ -1060,7 +1058,6 @@ class TestProgramManagers(unittest.TestCase):
             program.forward(inputs)[0], MaskedSelectModel()(*inputs)
         )
 
-        # Test varying number of selected elements (all-true and all-false)
         for mask in (
             torch.tensor([True, True, True, True]),
             torch.tensor([False, False, False, False]),
@@ -1070,24 +1067,52 @@ class TestProgramManagers(unittest.TestCase):
                 program.forward(test_inputs)[0], MaskedSelectModel()(*test_inputs)
             )
 
-        # Test broadcast case where mask broadcasts x to a larger shape
-        x_broadcast = torch.tensor([1.0, 2.0, 3.0])
-        mask_broadcast = torch.tensor([[True, False, True], [False, True, False]])
-        ep_broadcast = export(
-            MaskedSelectModel(), (x_broadcast, mask_broadcast), strict=True
+    def test_edge_dialect_masked_select_broadcast(self):
+        class MaskedSelectModel(torch.nn.Module):
+            def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+                return torch.masked_select(x, mask)
+
+        cases = (
+            (
+                torch.tensor([1.0, 2.0, 3.0]),
+                torch.tensor([[True, False, True], [False, True, False]]),
+                torch.ones((2, 3), dtype=torch.bool),
+            ),
+            (
+                torch.tensor([[1.0], [2.0]]),
+                torch.tensor([[True, False, True]]),
+                torch.ones((1, 3), dtype=torch.bool),
+            ),
         )
-        edge_broadcast = to_edge(
-            ep_broadcast,
-            compile_config=EdgeCompileConfig(_check_ir_validity=True),
+        for x, mask_export, mask_all_true in cases:
+            ep = export(MaskedSelectModel(), (x, mask_export), strict=True)
+            edge = to_edge(
+                ep, compile_config=EdgeCompileConfig(_check_ir_validity=True)
+            )
+            program = _load_for_executorch_from_buffer(edge.to_executorch().buffer)
+            torch.testing.assert_close(
+                program.forward((x, mask_all_true))[0],
+                MaskedSelectModel()(x, mask_all_true),
+            )
+
+    def test_edge_dialect_masked_select_small_inputs(self):
+        class MaskedSelectModel(torch.nn.Module):
+            def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+                return torch.masked_select(x, mask)
+
+        cases = (
+            (torch.tensor([1.0]), torch.tensor([True])),
+            (torch.tensor([1.0, 2.0]), torch.tensor([True, False])),
         )
-        program_broadcast = _load_for_executorch_from_buffer(
-            edge_broadcast.to_executorch().buffer
-        )
-        mask_all_true = torch.tensor([[True, True, True], [True, True, True]])
-        torch.testing.assert_close(
-            program_broadcast.forward((x_broadcast, mask_all_true))[0],
-            MaskedSelectModel()(x_broadcast, mask_all_true),
-        )
+        for x, mask in cases:
+            ep = export(MaskedSelectModel(), (x, mask), strict=True)
+            edge = to_edge(
+                ep, compile_config=EdgeCompileConfig(_check_ir_validity=True)
+            )
+            program = _load_for_executorch_from_buffer(edge.to_executorch().buffer)
+            torch.testing.assert_close(
+                program.forward((x, mask))[0], MaskedSelectModel()(x, mask)
+            )
 
     @staticmethod
     def _count_nodes(graph_module, targets):
