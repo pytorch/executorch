@@ -39,7 +39,7 @@ jobs:
     if: |
       github.event_name == 'pull_request' ||
       needs.run-decision.outputs.is-full-run == 'true'
-    uses: pytorch/test-infra/.github/workflows/macos_job.yml@main
+    uses: pytorch/test-infra/.github/workflows/macos_job.yml@release/2.16
     with:
       default-packages: ""
       job-name: test-coreai
@@ -118,7 +118,7 @@ jobs:
       matrix:
         suite: [models, operators]
         flow: [coreai_fp32, coreai_fp16, coreai_w8a8, coreai_w8]
-    uses: pytorch/test-infra/.github/workflows/macos_job.yml@main
+    uses: pytorch/test-infra/.github/workflows/macos_job.yml@release/2.16
     with:
       default-packages: ""
       job-name: test-${{ matrix.flow }}-${{ matrix.suite }}

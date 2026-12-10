@@ -128,7 +128,7 @@ jobs:
   package:
     name: Generate and pack the component
     needs: [plan, docker-image]
-    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
+    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@release/2.16
     permissions:
       id-token: write
       contents: read
@@ -212,7 +212,7 @@ jobs:
   keep-archive:
     name: Keep the tested archive for the approvals
     needs: [docker-image, record-archive]
-    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
+    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@release/2.16
     permissions:
       id-token: write
       contents: read
@@ -246,7 +246,7 @@ jobs:
       fail-fast: false
       matrix:
         registry: [https://components-staging.espressif.com, https://components.espressif.com]
-    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
+    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@release/2.16
     permissions:
       id-token: write
       contents: read
@@ -274,7 +274,7 @@ jobs:
       matrix:
         idf-version: [v6.0.1, v6.1]
         shard: [1, 2, 3, 4]
-    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
+    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@release/2.16
     permissions:
       id-token: write
       contents: read
@@ -334,7 +334,7 @@ jobs:
     name: Build the consumer from the staging registry
     needs: [plan, docker-image, record-archive, upload-staging]
     if: needs.plan.outputs.staging == 'true'
-    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
+    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@release/2.16
     permissions:
       id-token: write
       contents: read
@@ -386,7 +386,7 @@ jobs:
     name: Build the consumer from the production registry
     needs: [plan, docker-image, record-archive, upload-production]
     if: needs.plan.outputs.production == 'true'
-    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
+    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@release/2.16
     permissions:
       id-token: write
       contents: read
