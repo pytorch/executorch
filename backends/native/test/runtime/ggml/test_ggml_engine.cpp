@@ -6,6 +6,8 @@
 
 #include <executorch/backends/native/runtime/engine/ggml/GgmlEngine.h>
 
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -72,6 +74,7 @@ using testing::create_none_arg;
 using testing::create_strings;
 using testing::create_tensor_arg;
 using testing::create_tensor_meta;
+using testing::float_constants_header;
 using testing::FloatConstant;
 using testing::iota_floats;
 using testing::kQ4KBlockBytes;
@@ -4715,6 +4718,51 @@ TEST(GgmlEngineTest, MethodsShareNarrowedInt64Constants) {
   }
 }
 
+// A file removed when it goes out of scope.
+struct TempPath {
+  std::filesystem::path path;
+  ~TempPath() {
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+  }
+};
+
+// A package of `program_bytes` and a safetensors member of `header` and
+// `payload`, written to `path` and mapped, its payload starting
+// `misalignment` bytes past a multiple of 64 in the file, and so in the
+// page-aligned mapping.
+std::shared_ptr<const Package> make_mapped_package(
+    const std::filesystem::path& path,
+    const std::vector<uint8_t>& program_bytes,
+    std::string header,
+    ByteSpan payload,
+    size_t misalignment) {
+  // The safetensors member comes first, so its payload starts right after the
+  // local header, name, size prefix and JSON header.
+  const size_t payload_offset =
+      30 + std::strlen(kSafeTensorsEntry) + sizeof(uint64_t) + header.size();
+  header.append((64 + misalignment - payload_offset % 64) % 64, ' ');
+  std::vector<uint8_t> safetensors =
+      testing::make_safetensors(header, payload.size());
+  std::ranges::copy(payload, safetensors.end() - payload.size());
+  const std::vector<uint8_t> zip = testing::make_zip({
+      {kSafeTensorsEntry, std::move(safetensors)},
+      {kProgramEntry, program_bytes},
+  });
+  std::ofstream(path, std::ios::binary)
+      .write(
+          reinterpret_cast<const char*>(zip.data()),
+          static_cast<std::streamsize>(zip.size()));
+  return std::make_shared<const Package>(Package::load(path.string()));
+}
+
+template <typename T>
+ByteSpan bytes_of(const std::vector<T>& values) {
+  return ByteSpan(
+      reinterpret_cast<const uint8_t*>(values.data()),
+      values.size() * sizeof(T));
+}
+
 // A context for `program_bytes` whose package holds float `constants`.
 std::unique_ptr<GgmlEngineContext> make_float_constant_context(
     GgmlEngineHost& host,
@@ -4723,6 +4771,41 @@ std::unique_ptr<GgmlEngineContext> make_float_constant_context(
   return host.create_ggml_context(
       load_program(program_bytes),
       make_float_constant_package(program_bytes, constants));
+}
+
+// scaled = 2 * table[tokens] over [1, 3, 4], hidden = scaled + bias, and
+// out = 3 * hidden: an embedding a prepared method may take as an input.
+std::vector<uint8_t> make_embedding_program() {
+  TestProgram program;
+  program.input("tokens", fbs::ScalarType::LONG, {1, 3});
+  program.input("bias", fbs::ScalarType::FLOAT, {1, 3, 4});
+  program.float_constant("table", {5, 4});
+  const std::vector<int64_t> rows = {1, 3, 4};
+  program.call(
+      "embedded",
+      "torch.ops.aten.embedding.default",
+      {{"weight", std::string("table")}, {"indices", std::string("tokens")}},
+      fbs::ScalarType::FLOAT,
+      rows);
+  program.call(
+      "scaled",
+      "torch.ops.aten.mul.Tensor",
+      {{"self", std::string("embedded")}, {"other", 2.0}},
+      fbs::ScalarType::FLOAT,
+      rows);
+  program.call(
+      "hidden",
+      "torch.ops.aten.add.Tensor",
+      {{"self", std::string("scaled")}, {"other", std::string("bias")}},
+      fbs::ScalarType::FLOAT,
+      rows);
+  program.call(
+      "out",
+      "torch.ops.aten.mul.Tensor",
+      {{"self", std::string("hidden")}, {"other", 3.0}},
+      fbs::ScalarType::FLOAT,
+      rows);
+  return program.finish("out");
 }
 
 // out = factor * x over a float input of `shape`.
@@ -5649,6 +5732,276 @@ TEST(GgmlEngineTest, ViewsQ4_0ScalesOfMappedPackage) {
     EXPECT_EQ(
         context->heap_copied_constant_bytes(), misaligned ? kScaleBytes : 0);
   }
+}
+
+constexpr size_t kTableBytes = 20 * sizeof(float);
+
+std::vector<float> run_prepared(
+    EngineExecutable& executable,
+    const std::vector<int64_t>& longs,
+    const std::vector<float>& floats,
+    const std::vector<float>& embeds) {
+  if (!longs.empty()) {
+    executable.set_input(0, longs.data(), longs.size(), ScalarType::Long);
+  } else {
+    executable.set_input(0, floats.data(), floats.size(), ScalarType::Float);
+  }
+  executable.set_input(1, embeds.data(), embeds.size(), ScalarType::Float);
+  executable.execute();
+  std::vector<float> out(embeds.size());
+  executable.get_output(0, out.data(), out.size(), ScalarType::Float);
+  return out;
+}
+
+std::vector<float> run_embedding(EngineExecutable& executable) {
+  return run_prepared(executable, {4, 0, 2}, {}, iota_floats(12, -3.0f));
+}
+
+// On the CPU, an unconverted constant of a mapped package at an address
+// ggml's buffers can hold stays in the mapping: the context loads none of
+// it, every executable reads it there, and they compute what a package in
+// memory computes. Any other address loads it as before.
+TEST(GgmlEngineTest, CpuConstantsStayInPlaceInAMappedPackage) {
+  const std::vector<uint8_t> program = make_embedding_program();
+  const std::vector<float> table = iota_floats(20, 0.5f);
+  auto host = GgmlEngineHost::create();
+  auto in_memory =
+      make_float_constant_context(*host, program, {{"table", "5,4", table}});
+  const std::vector<float> want = run_embedding(*in_memory->compile("forward"));
+  EXPECT_EQ(in_memory->in_place_constant_bytes(), 0);
+  for (const size_t misalignment : {size_t{0}, size_t{16}}) {
+    SCOPED_TRACE(misalignment);
+    const TempPath file{
+        ::testing::TempDir() + "mapped_table_" + std::to_string(::getpid()) +
+        "_" + std::to_string(misalignment) + ".ptn"};
+    auto package = make_mapped_package(
+        file.path,
+        program,
+        float_constants_header({{"table", "5,4", table}}),
+        bytes_of(table),
+        misalignment);
+    ASSERT_EQ(
+        reinterpret_cast<uintptr_t>(
+            package->view_constant("table")->span().data()) %
+            32,
+        misalignment % 32);
+    auto context =
+        host->create_ggml_context(load_program(program), std::move(package));
+    auto first = context->compile("forward");
+    auto second = context->compile("forward");
+    EXPECT_EQ(run_embedding(*first), want);
+    EXPECT_EQ(run_embedding(*second), want);
+    EXPECT_EQ(
+        context->in_place_constant_bytes(),
+        misalignment == 0 ? kTableBytes : 0);
+    EXPECT_EQ(
+        context->materialized_constant_bytes(),
+        misalignment == 0 ? 0 : kTableBytes);
+    EXPECT_EQ(context->heap_copied_constant_bytes(), 0);
+  }
+}
+
+// A buffer a method writes back loads into the context's own memory even when
+// its binding does not mark it mutated, rather than staying read-only in the
+// mapping, and each call reads what the last one wrote.
+TEST(GgmlEngineTest, WrittenBuffersOfAMappedPackageLoad) {
+  TestProgram program;
+  program.input("x", fbs::ScalarType::FLOAT, {16});
+  program.persistent_buffer("state", {16}, /*mutated=*/false);
+  program.call(
+      "sum",
+      "torch.ops.aten.add.Tensor",
+      {{"self", std::string("state")}, {"other", std::string("x")}},
+      fbs::ScalarType::FLOAT,
+      {16});
+  program.mutate("state", "sum");
+  const std::vector<uint8_t> bytes = program.finish("sum");
+  const std::vector<float> initial = iota_floats(16, 1.0f);
+  const TempPath file{
+      ::testing::TempDir() + "mapped_state_" + std::to_string(::getpid()) +
+      ".ptn"};
+  auto host = GgmlEngineHost::create();
+  auto context = host->create_ggml_context(
+      load_program(bytes),
+      make_mapped_package(
+          file.path,
+          bytes,
+          float_constants_header({{"state", "16", initial}}),
+          bytes_of(initial),
+          0));
+  auto forward = context->compile("forward");
+  ASSERT_EQ(context->in_place_constant_bytes(), 0);
+  const std::vector<float> x(16, 1.0f);
+  for (const float calls : {1.0f, 2.0f}) {
+    forward->set_input(0, x.data(), x.size(), ScalarType::Float);
+    forward->execute();
+    std::vector<float> got(16), want(16);
+    forward->get_output(0, got.data(), got.size(), ScalarType::Float);
+    std::ranges::transform(
+        initial, want.begin(), [calls](float value) { return value + calls; });
+    EXPECT_EQ(got, want);
+  }
+}
+
+#if defined(__linux__)
+// Pages of `bytes` the page cache does not hold.
+size_t pages_out_of_memory(ByteSpan bytes) {
+  const auto page = static_cast<uintptr_t>(::sysconf(_SC_PAGESIZE));
+  const uintptr_t offset =
+      reinterpret_cast<uintptr_t>(bytes.data()) & (page - 1);
+  void* const first = const_cast<uint8_t*>(bytes.data() - offset);
+  const size_t length = bytes.size() + offset;
+  std::vector<unsigned char> resident((length + page - 1) / page);
+  if (::mincore(first, length, resident.data()) != 0) {
+    throw std::runtime_error("mincore failed");
+  }
+  return std::ranges::count_if(
+      resident, [](unsigned char flags) { return (flags & 1) == 0; });
+}
+
+// Drops the clean pages of `path` no process maps from the page cache.
+void evict(const std::filesystem::path& path) {
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  ASSERT_GE(fd, 0);
+  ::fdatasync(fd);
+  ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+  ::close(fd);
+}
+
+// Compile reads in the pages of a constant it binds in place, unless told
+// not to, when calls fault them in instead. Results are the same either way.
+TEST(GgmlEngineTest, CompilePrefaultsConstantsReadInPlace) {
+  constexpr int64_t kCount = 64 * 1024;
+  TestProgram program;
+  program.input("x", fbs::ScalarType::FLOAT, {kCount});
+  program.float_constant("table", {kCount});
+  program.call(
+      "y",
+      "torch.ops.aten.add.Tensor",
+      {{"self", std::string("x")}, {"other", std::string("table")}},
+      fbs::ScalarType::FLOAT,
+      {kCount});
+  program.end_method("forward", "y");
+  const std::vector<uint8_t> bytes = program.finish_program();
+  const std::vector<float> table = iota_floats(kCount, 0.5f);
+  const std::vector<float> x = iota_floats(kCount, -1.0f);
+  std::vector<float> want(kCount);
+  std::ranges::transform(x, table, want.begin(), std::plus<>());
+  for (const bool prefault : {true, false}) {
+    SCOPED_TRACE(prefault);
+    const TempPath file{
+        ::testing::TempDir() + "prefault_" + std::to_string(::getpid()) + "_" +
+        std::to_string(prefault) + ".ptn"};
+    auto package = make_mapped_package(
+        file.path,
+        bytes,
+        float_constants_header({{"table", std::to_string(kCount), table}}),
+        bytes_of(table),
+        0);
+    const ByteSpan mapped = package->view_constant("table")->span();
+    evict(file.path);
+    // The page holding the safetensors header stays, as loading read it.
+    if (pages_out_of_memory(mapped) == 0) {
+      GTEST_SKIP() << "the page cache keeps this file system's pages";
+    }
+    auto host = GgmlEngineHost::create(
+        GgmlEngineOptions{.prefault_mapped_constants = prefault});
+    auto context =
+        host->create_ggml_context(load_program(bytes), std::move(package));
+    auto forward = context->compile("forward");
+    ASSERT_EQ(context->in_place_constant_bytes(), mapped.size());
+    EXPECT_EQ(pages_out_of_memory(mapped) == 0, prefault);
+    forward->set_input(0, x.data(), x.size(), ScalarType::Float);
+    forward->execute();
+    std::vector<float> got(kCount);
+    forward->get_output(0, got.data(), got.size(), ScalarType::Float);
+    EXPECT_EQ(got, want);
+  }
+}
+#endif
+
+// A constant loading converted, such as an int64 narrowed to int32, loads as
+// before however its mapped bytes are aligned.
+TEST(GgmlEngineTest, ConvertedConstantsOfAMappedPackageLoad) {
+  TestProgram program;
+  program.input("x", fbs::ScalarType::LONG, {3});
+  program.long_constant("offsets", {3});
+  program.call(
+      "y",
+      "torch.ops.aten.add.Tensor",
+      {{"self", std::string("x")}, {"other", std::string("offsets")}},
+      fbs::ScalarType::LONG,
+      {3});
+  const std::vector<uint8_t> bytes = program.finish("y");
+  const std::vector<int64_t> offsets = {10, 20, 30};
+  const TempPath file{
+      ::testing::TempDir() + "mapped_offsets_" + std::to_string(::getpid()) +
+      ".ptn"};
+  auto package = make_mapped_package(
+      file.path,
+      bytes,
+      R"({"offsets":{"dtype":"I64","shape":[3],"data_offsets":[0,24]}})",
+      bytes_of(offsets),
+      0);
+  ASSERT_EQ(
+      reinterpret_cast<uintptr_t>(
+          package->view_constant("offsets")->span().data()) %
+          32,
+      0);
+  auto host = GgmlEngineHost::create();
+  auto context =
+      host->create_ggml_context(load_program(bytes), std::move(package));
+  auto executable = context->compile("forward");
+  const std::vector<int64_t> x = {1, 2, 3};
+  executable->set_input(0, x.data(), x.size(), ScalarType::Long);
+  executable->execute();
+  std::vector<int64_t> y(3);
+  executable->get_output(0, y.data(), y.size(), ScalarType::Long);
+  EXPECT_EQ(y, (std::vector<int64_t>{11, 22, 33}));
+  EXPECT_EQ(context->in_place_constant_bytes(), 0);
+  EXPECT_EQ(context->materialized_constant_bytes(), 3 * sizeof(int32_t));
+}
+
+// A context sharing a constant another binds in place keeps the mapped bytes
+// alive, and computes with them, after the source context, its executable,
+// its package and the file are gone.
+TEST(GgmlEngineTest, ConstantsSharedInPlaceOutliveTheirPackage) {
+  const std::vector<uint8_t> program = make_embedding_program();
+  const std::vector<float> table = iota_floats(20, 0.5f);
+  auto host = GgmlEngineHost::create();
+  const TempPath file{
+      ::testing::TempDir() + "mapped_source_" + std::to_string(::getpid()) +
+      ".ptn"};
+  auto source = host->create_ggml_context(
+      load_program(program),
+      make_mapped_package(
+          file.path,
+          program,
+          float_constants_header({{"table", "5,4", table}}),
+          bytes_of(table),
+          0));
+  auto source_forward = source->compile("forward");
+  ASSERT_EQ(source->in_place_constant_bytes(), kTableBytes);
+  std::shared_ptr<const SharedConstants> shared =
+      source->export_constants({"table"});
+  std::unique_ptr<EngineContext> context =
+      host->create_context_sharing_constants(
+          load_program(program),
+          make_float_constant_package(program, {{"table", "5,4", table}}),
+          {},
+          {.source = shared,
+           .keys = {{"table", "table"}},
+           .policy = SharePolicy::kRequired});
+  auto& sharing = dynamic_cast<GgmlEngineContext&>(*context);
+  auto forward = sharing.compile("forward");
+  EXPECT_EQ(sharing.materialized_constant_bytes(), 0);
+  EXPECT_EQ(sharing.deduped_constant_bytes(), kTableBytes);
+  const std::vector<float> want = run_embedding(*source_forward);
+  shared.reset();
+  source_forward.reset();
+  source.reset();
+  std::filesystem::remove(file.path);
+  EXPECT_EQ(run_embedding(*forward), want);
 }
 
 TEST(GgmlEngineTest, CastsInt64ToHalfAndBFloat16) {
@@ -6985,6 +7338,33 @@ TEST(GgmlEngineGpuTest, SharedConstantsReuseIdenticalStorage) {
   source_linear.reset();
   source.reset();
   EXPECT_EQ(run_linear(*linear), want);
+}
+
+// A GPU context loads the constants of a mapped package into device memory:
+// it binds none in place, however their bytes are aligned.
+TEST(GgmlEngineGpuTest, MappedConstantsLoadOntoTheDevice) {
+  const std::vector<uint8_t> program = make_embedding_program();
+  const std::vector<float> table = iota_floats(20, 0.5f);
+  auto host =
+      GgmlEngineHost::create(GgmlEngineOptions{.device = GgmlDevice::Gpu});
+  auto in_memory =
+      make_float_constant_context(*host, program, {{"table", "5,4", table}});
+  const std::vector<float> want = run_embedding(*in_memory->compile("forward"));
+  const TempPath file{
+      ::testing::TempDir() + "mapped_gpu_table_" + std::to_string(::getpid()) +
+      ".ptn"};
+  auto context = host->create_ggml_context(
+      load_program(program),
+      make_mapped_package(
+          file.path,
+          program,
+          float_constants_header({{"table", "5,4", table}}),
+          bytes_of(table),
+          0));
+  auto forward = context->compile("forward");
+  EXPECT_EQ(context->in_place_constant_bytes(), 0);
+  EXPECT_EQ(context->materialized_constant_bytes(), kTableBytes);
+  EXPECT_EQ(run_embedding(*forward), want);
 }
 
 // A GPU executable refuses a CPU host's rows buffer (the engine contract

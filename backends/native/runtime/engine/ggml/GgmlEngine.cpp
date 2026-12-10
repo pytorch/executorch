@@ -356,6 +356,10 @@ size_t GgmlEngineContext::heap_copied_constant_bytes() const {
   return impl_->heap_copied_constant_bytes;
 }
 
+size_t GgmlEngineContext::in_place_constant_bytes() const {
+  return impl_->state.in_place_bytes;
+}
+
 size_t GgmlEngineContext::f16_kv_cache_bytes() const {
   return impl_->f16_kv_cache_bytes;
 }

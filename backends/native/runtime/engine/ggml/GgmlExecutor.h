@@ -91,6 +91,8 @@ struct GgmlContextState {
   std::set<std::string> shared_keys;
   std::unordered_set<const ggml_tensor*> deduped;
   size_t deduped_bytes = 0;
+  // Bytes of the constants compiles bound in place in a mapped package.
+  size_t in_place_bytes = 0;
 
   // The backends every executable of the context runs on, and the one
   // scheduler whose compute buffers all their graphs allocate from. Each

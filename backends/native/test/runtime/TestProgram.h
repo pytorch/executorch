@@ -559,9 +559,8 @@ struct FloatConstant {
   std::vector<float> values;
 };
 
-// A package of `program_bytes` holding float `constants`.
-inline std::shared_ptr<const Package> make_float_constant_package(
-    const std::vector<uint8_t>& program_bytes,
+// The safetensors JSON header of float `constants`, laid out back to back.
+inline std::string float_constants_header(
     const std::vector<FloatConstant>& constants) {
   std::string header = "{";
   size_t offset = 0;
@@ -578,17 +577,34 @@ inline std::shared_ptr<const Package> make_float_constant_package(
     header += "]}";
     offset = end;
   }
-  header += "}";
-  std::vector<uint8_t> safetensors = testing::make_safetensors(header, offset);
-  uint8_t* payload = safetensors.data() + safetensors.size() - offset;
+  return header + "}";
+}
+
+// program.safetensors of float `constants` under their header.
+inline std::vector<uint8_t> float_constants_safetensors(
+    const std::vector<FloatConstant>& constants) {
+  size_t payload_bytes = 0;
+  for (const FloatConstant& constant : constants) {
+    payload_bytes += constant.values.size() * sizeof(float);
+  }
+  std::vector<uint8_t> safetensors = testing::make_safetensors(
+      float_constants_header(constants), payload_bytes);
+  uint8_t* payload = safetensors.data() + safetensors.size() - payload_bytes;
   for (const auto& [name, shape, values] : constants) {
     std::memcpy(payload, values.data(), values.size() * sizeof(float));
     payload += values.size() * sizeof(float);
   }
+  return safetensors;
+}
+
+// A package of `program_bytes` holding float `constants`.
+inline std::shared_ptr<const Package> make_float_constant_package(
+    const std::vector<uint8_t>& program_bytes,
+    const std::vector<FloatConstant>& constants) {
   return std::make_shared<const Package>(
       Package::load(OwnedBytes::from_vector(testing::make_zip({
           {kProgramEntry, program_bytes},
-          {kSafeTensorsEntry, std::move(safetensors)},
+          {kSafeTensorsEntry, float_constants_safetensors(constants)},
       }))));
 }
 
