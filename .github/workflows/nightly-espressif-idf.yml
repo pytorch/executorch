@@ -107,7 +107,7 @@ jobs:
       timeout: 120
       download-artifact: esp-idf-nightly-inputs
       upload-artifact: esp-idf-nightly-logs-${{ matrix.idf-version }}-${{ matrix.shard }}
-      upload-artifact-to-s3: true
+      upload-artifact-to-s3: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
       script: |
         set -euo pipefail
         CONDA_ENV=$(conda env list --json | jq -r '.envs | .[-1]')
@@ -118,9 +118,7 @@ jobs:
         work="${RUNNER_TEMP}/esp-idf-nightly"
         mkdir -p "${inputs}"
         mv "${RUNNER_ARTIFACT_DIR}"/* "${inputs}/"
-        # Every job's logs go to the run's one S3 prefix, which keeps them 14
-        # days rather than GitHub's 2. An upload to S3 fails on a name already
-        # taken, so each log is named for its matrix entry and attempt.
+        # S3 shares a prefix across shards and attempts. Fork PRs keep their logs on GitHub.
         entry="${{ matrix.idf-version }}-${{ matrix.shard }}-attempt${{ github.run_attempt }}"
         trap 'for log in "${work}"/*.log; do cp "${log}" "${RUNNER_ARTIFACT_DIR}/${entry}-${log##*/}"; done 2> /dev/null || true' EXIT
         ESPRESSIF_IDF_VERSION="${{ matrix.idf-version }}" ESPRESSIF_BUILD_DIR="${work}" \
