@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import unittest
+from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
@@ -330,6 +331,34 @@ class UpdateAndAttendTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "answered 2 of 3 query tokens"):
             with REGISTRY.active(self.cache_key):
                 update_and_attend(q, kv, kv, _positions(0, 3), 0, 0.125, torch.float32)
+
+    def test_a_mock_cache_is_checked_after_the_write(self):
+        # A test double standing in for the registry's cache, as export tests
+        # patch it, has no query_count of its own: the op checks the rows its
+        # specs answer after the write, and never asks the mock for a count.
+        q = torch.randn(1, self.n_heads, 3, self.head_dim)
+        kv = torch.randn(1, self.n_kv_heads, 3, self.head_dim)
+        for answered in (3, 2):
+            with self.subTest(answered=answered):
+                with patch.object(REGISTRY, "current") as cache:
+                    cache.return_value.update_and_fetch.side_effect = (
+                        lambda layer, k, v, pos, answered=answered: [
+                            AttendSpec(k, v, MaskKind.NONE, answered)
+                        ]
+                    )
+                    if answered == 3:
+                        out = update_and_attend(
+                            q, kv, kv, _positions(0, 3), 0, 0.125, torch.float32
+                        )
+                        self.assertEqual(tuple(out.shape), tuple(q.shape))
+                    else:
+                        with self.assertRaisesRegex(
+                            ValueError, "answered 2 of 3 query tokens"
+                        ):
+                            update_and_attend(
+                                q, kv, kv, _positions(0, 3), 0, 0.125, torch.float32
+                            )
+                    cache.return_value.query_count.assert_not_called()
 
     def test_output_shape_uses_value_head_dim(self):
         # The output's last dim comes from v, which may differ from q's head dim
