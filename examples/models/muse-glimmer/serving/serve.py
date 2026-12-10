@@ -55,8 +55,6 @@ logger = logging.getLogger(__name__)
 # delimiter.
 _DEFAULT_MAX_IMAGE_BYTES = 20 * 1024 * 1024
 _IMAGE_ERROR_CODE = "invalid_image"
-_IMAGE_START_ID = 200080
-_IMAGE_END_ID = 200081
 
 # Harmony messages may recur within one assistant turn. The framing parser
 # handles their delimiters without interpreting quoted headers inside a body.
@@ -239,20 +237,12 @@ class MuseGlimmerServingChat(ServingChat):
 
     @staticmethod
     def _with_images(prompt: PromptInput, images: dict[str, dict]) -> PromptInput:
+        if "" in images:
+            raise ValueError("Image markers must be non-empty.")
         try:
-            return prompt.bind_images(
-                images, boundary_token_ids=(_IMAGE_START_ID, _IMAGE_END_ID)
-            )
+            return prompt.bind_images(images)
         except ValueError as exc:
             raise _invalid_image(str(exc)) from exc
-
-    def _count_prompt_tokens(self, prompt: PromptInput) -> int | None:
-        if prompt.text is not None:
-            return super()._count_prompt_tokens(prompt)
-        if any("image" in segment for segment in prompt.segments or []):
-            # Only native preparation knows the image-expanded decoder positions.
-            return None
-        return super()._count_prompt_tokens(prompt)
 
     def _parse_tools(
         self, req, text, finish_reason, raw_text, context, request_stopped

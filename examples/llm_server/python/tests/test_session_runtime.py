@@ -41,26 +41,70 @@ def _text(s="hi") -> PromptInput:
     return PromptInput(text=s)
 
 
-def test_prompt_image_boundaries_are_opt_in():
-    image = {"image": {"data": "payload"}}
+def test_prompt_bind_images_replaces_markers_and_validates():
+    image_a = {"image": {"data": "a"}}
+    image_b = {"image": {"data": "b"}}
     ids = {"ids": [11, 12]}
-    prompt = PromptInput(segments=[{"text": "left @image@ right"}, ids])
-    images = {"@image@": image}
+
+    # Empty image map is a no-op.
+    prompt = PromptInput(segments=[{"text": "left @img@ right"}, ids])
     assert prompt.bind_images({}) is prompt
-    assert prompt.bind_images(images).segments == [
+
+    # Segment input preserves non-text segments and empty text segments.
+    assert prompt.bind_images({"@img@": image_a}).segments == [
         {"text": "left "},
-        image,
+        image_a,
         {"text": " right"},
         ids,
     ]
-    assert prompt.bind_images(images, boundary_token_ids=(41, 42)).segments == [
-        {"text": "left "},
-        {"ids": [41]},
-        image,
-        {"ids": [42]},
-        {"text": " right"},
-        ids,
-    ]
+    assert PromptInput(segments=[{"text": ""}, {"text": "@img@"}]).bind_images(
+        {"@img@": image_a}
+    ).segments == [{"text": ""}, image_a]
+
+    # Text input, adjacent markers, and prefix-overlapping markers (longest-first).
+    assert PromptInput(text="@img@@img_long@").bind_images(
+        {"@img@": image_a, "@img_long@": image_b}
+    ).segments == [image_a, image_b]
+
+    # Error cases: empty marker, duplicate marker, omitted marker.
+    with pytest.raises(ValueError, match="non-empty"):
+        PromptInput(text="x").bind_images({"": image_a})
+    with pytest.raises(ValueError, match="duplicated"):
+        PromptInput(text="@img@ @img@").bind_images({"@img@": image_a})
+    with pytest.raises(ValueError, match="omitted"):
+        PromptInput(text="no marker").bind_images({"@img@": image_a})
+
+
+def test_serving_chat_count_prompt_tokens_returns_none_for_image_segments():
+    class _Template:
+        def turn_stop_sequences(self):
+            return []
+
+        def special_tokens(self):
+            return []
+
+        def count_tokens(self, text):
+            return len(text.split())
+
+    chat = ServingChat(object(), _Template(), "test-model")
+    assert (
+        chat._count_prompt_tokens(
+            PromptInput(segments=[{"text": "one two"}, {"ids": [1, 2]}])
+        )
+        == 4
+    )
+    assert (
+        chat._count_prompt_tokens(
+            PromptInput(
+                segments=[
+                    {"text": "before"},
+                    {"image": {"data": "payload"}},
+                    {"ids": [1, 2]},
+                ]
+            )
+        )
+        is None
+    )
 
 
 class _Worker:

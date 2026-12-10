@@ -12,6 +12,7 @@
 #endif
 #include <pytorch/tokenizers/hf_tokenizer.h>
 #include <algorithm>
+#include <initializer_list>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -228,6 +229,20 @@ create_muse_glimmer_batching_runtime() {
         "could not create batching Muse Glimmer executor: error " +
         std::to_string(static_cast<int>(created.error())));
   result->backend = std::move(*created);
+  if (result->backend.preparation->has_vision) {
+    for (const auto& [name, expected] :
+         std::initializer_list<std::pair<const char*, batching::Token>>{
+             {"<|image_start|>", result->backend.preparation->image_start_id},
+             {"<|image_end|>", result->backend.preparation->image_end_id},
+         }) {
+      auto encoded = result->tokenizer->encode(name, 0, 0);
+      if (!encoded.ok() || encoded->size() != 1 || (*encoded)[0] != expected) {
+        throw std::runtime_error(
+            std::string("tokenizer must map ") + name + " to " +
+            std::to_string(expected));
+      }
+    }
+  }
   const size_t width = result->backend.executor->preferred_batch_tokens();
   // A width-one artifact still works: the core physically splits the batch.
   const size_t budget =

@@ -127,9 +127,8 @@ def test_reordered_tool_images_remain_bound_to_calls_through_replay(change):
     first = post(client, messages, session_id="replay")
     assert first.status_code == 200, first.text
     assert image_data(prompts[0]) == [b"A", b"B"]
-    chunks = [s["text"] for s in prompts[0].segments if "text" in s]
-    assert chunks[0].endswith("output A:")
-    assert chunks[1].endswith("output B:")
+    assert prompts[0].segments[0]["text"].endswith("output A:")
+    assert prompts[0].segments[2]["text"].endswith("output B:")
 
     if change == "image":
         messages[2]["content"][-1] = image(b"changed")
@@ -146,11 +145,16 @@ def test_reordered_tool_images_remain_bound_to_calls_through_replay(change):
         b"changed" if change == "image" else b"B",
         b"C",
     ]
-    framed = [[200080], "image", [200081]]
-    replay = [[777]] if change is None else []
-    assert [s.get("ids", "image") for s in prompts[1].segments if "text" not in s] == (
-        framed + framed + replay + framed
+    assert [s["ids"] for s in prompts[1].segments if "ids" in s] == (
+        [[777]] if change is None else []
     )
+    if change is None:
+        assert [next(iter(s)) for s in prompts[1].segments if "text" not in s] == [
+            "image",
+            "image",
+            "ids",
+            "image",
+        ]
 
 
 @pytest.mark.parametrize(
@@ -188,22 +192,13 @@ def test_default_legacy_limit_and_http_validation():
     assert not prompts
 
 
-def test_image_boundaries_survive_adjacent_images_and_exact_id_replay():
+def test_adjacent_images_stay_contiguous_through_exact_id_replay():
     client, prompts = client_for(
         {"text": "Compared", "gen_ids": [777]},
         {"text": "OK"},
         max_images=2,
     )
-    # Two tiny synthetic PNGs with different dimensions (1x1 and 2x1).
-    left, right = map(
-        base64.b64decode,
-        (
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4"
-            "z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
-            "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGNg"
-            "YPjP8J8BAAYBAf+qUgdpAAAAAElFTkSuQmCC",
-        ),
-    )
+    left, right = b"left-png", b"right-png"
     messages = [user([text("Compare:"), image(left), image(right)])]
     first = post(client, messages, session_id="pair")
     assert first.status_code == 200, first.text
@@ -211,18 +206,18 @@ def test_image_boundaries_survive_adjacent_images_and_exact_id_replay():
     second = post(client, messages, session_id="pair")
     assert second.status_code == 200, second.text
 
-    # Inspect what the runtime receives, not a decoded rendering of the prompt.
-    for prompt, replay in zip(prompts, [[], [[777]]], strict=True):
+    for prompt, replay in zip(prompts, [[], ["ids", "text"]], strict=True):
         assert image_data(prompt) == [left, right]
-        assert [s.get("ids", "image") for s in prompt.segments if "text" not in s] == [
-            [200080],
+        assert [next(iter(s)) for s in prompt.segments] == [
+            "text",
             "image",
-            [200081],
-            [200080],
             "image",
-            [200081],
+            "text",
             *replay,
         ]
+        assert prompt.segments[0]["text"].endswith("Compare:")
+        if replay:
+            assert prompt.segments[4] == {"ids": [777]}
 
 
 def test_marker_identity_is_request_local_and_exactly_once():
@@ -238,14 +233,14 @@ def test_marker_identity_is_request_local_and_exactly_once():
     prompt = PromptInput(segments=[{"text": foreign + b}, {"ids": [42]}, {"text": a}])
     assert serve.MuseGlimmerServingChat._with_images(prompt, images).segments == [
         {"text": foreign},
-        {"ids": [200080]},
         images[b],
-        {"ids": [200081]},
         {"ids": [42]},
-        {"ids": [200080]},
         images[a],
-        {"ids": [200081]},
     ]
+    with pytest.raises(ValueError, match="non-empty"):
+        serve.MuseGlimmerServingChat._with_images(
+            PromptInput(text="x"), {"": images[a]}
+        )
     for bad in (
         PromptInput(text=b),
         PromptInput(segments=[{"text": a + b}, {"ids": [3]}, {"text": b}]),

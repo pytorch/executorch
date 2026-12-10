@@ -87,34 +87,44 @@ class PromptStructure(unittest.TestCase):
                     self.assertNotIn(tok, ids)
 
     def test_image_span_shape(self):
-        """Standalone runner contract: one bare patch run replacing ``<img>``."""
+        """Canonical contract: <|image_start|>, patch run, <|image_end|> replacing ``<img>``."""
         for case in (c for c in pc.CASES if c.num_soft_tokens):
             with self.subTest(case=case.name):
                 ids = self.ids(case)
                 n = case.num_soft_tokens
+                self.assertEqual(ids.count(pc.IMAGE_START_ID), 1)
                 self.assertEqual(ids.count(pc.PATCH_ID), n)
-                for wrapper in (pc.IMAGE_START_ID, pc.IMAGE_END_ID):
-                    self.assertNotIn(wrapper, ids)
+                self.assertEqual(ids.count(pc.IMAGE_END_ID), 1)
+                start = ids.index(pc.IMAGE_START_ID)
+                self.assertEqual(
+                    ids[start : start + n + 2],
+                    [pc.IMAGE_START_ID] + [pc.PATCH_ID] * n + [pc.IMAGE_END_ID],
+                )
 
     def test_image_span_replaces_marker_in_place(self):
         case = next(c for c in pc.CASES if c.num_soft_tokens)
         ids = self.ids(case)
         before, after = case.prompt.split(pc.IMAGE_MARKER)
-        patch_start = 1 + len(pc.stub_encode(before))
+        span_start = 1 + len(pc.stub_encode(before))
+        patch_start = span_start + 1
         patch_end = patch_start + case.num_soft_tokens
         self.assertEqual(
             ids,
             [pc.BOS_ID]
             + pc.stub_encode(before)
+            + [pc.IMAGE_START_ID]
             + [pc.PATCH_ID] * case.num_soft_tokens
+            + [pc.IMAGE_END_ID]
             + pc.stub_encode(after),
         )
+        self.assertEqual(ids[span_start], pc.IMAGE_START_ID)
         self.assertEqual(
             ids[patch_start:patch_end], [pc.PATCH_ID] * case.num_soft_tokens
         )
+        self.assertEqual(ids[patch_end], pc.IMAGE_END_ID)
 
     def test_image_costs_exactly_its_patches(self):
-        """No wrapper: an image costs its patch run and nothing else."""
+        """An image costs its patch run plus <|image_start|> and <|image_end|>."""
         for with_image in (c for c in pc.CASES if c.num_soft_tokens):
             with self.subTest(case=with_image.name):
                 text_only = pc.Case(

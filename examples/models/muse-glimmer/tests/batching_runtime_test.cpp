@@ -264,17 +264,29 @@ void multi_image_slices() {
   auto ab = prepare_pair(2);
   auto prefix = ab->prefix_identity();
   require(
-      prefix && prefix->spans.size() == 4 && prefix->size() == 6 &&
+      prefix && prefix->spans.size() == 5 && prefix->size() == 10 &&
+          *std::get<batch::TokenSpan>(prefix->spans[0]).tokens ==
+              std::vector<batch::Token>(
+                  {200000,
+                   200080,
+                   200092,
+                   200092,
+                   200081,
+                   200080,
+                   200092,
+                   200092,
+                   200081,
+                   19}) &&
           batch::common_prefix(*prefix, *prepare_pair(2)->prefix_identity()) ==
-              6 &&
+              10 &&
           batch::common_prefix(*prefix, *prepare_pair(3)->prefix_identity()) ==
-              3,
-      "adjacent A+B must match A+C only through BOS and A");
-  auto inside = ab->suffix(2);
-  auto nested = inside->suffix(2);
+              6,
+      "adjacent A+B must frame both images and match A+C through A and B's image_start");
+  auto inside = ab->suffix(3);
+  auto nested = inside->suffix(4);
   const auto middle = inside->prefix_identity();
   const auto& a = std::get<batch::OpaqueSpan>(middle->spans[0]);
-  const auto& b = std::get<batch::OpaqueSpan>(middle->spans[1]);
+  const auto& b = std::get<batch::OpaqueSpan>(middle->spans[2]);
   require(
       a.offset == 1 && a.size == 1 && b.offset == 0 && b.size == 2 &&
           a.key != b.key &&
@@ -294,8 +306,8 @@ void multi_image_slices() {
     return llm::PreparedMuseGlimmerImage{std::move(data), 2, 2, 0};
   };
   auto embed = [](const std::vector<int64_t>& ids) -> Result<ext::TensorPtr> {
-    require(ids == std::vector<int64_t>{19}, "expected only text tail");
-    return ext::zeros({1, 1, 2}, ScalarType::Half);
+    return ext::zeros(
+        {1, static_cast<int32_t>(ids.size()), 2}, ScalarType::Half);
   };
   auto check = [&](const batch::PreparedInputPtr& view,
                    size_t offset,
@@ -310,11 +322,11 @@ void multi_image_slices() {
                 static_cast<const uint16_t*>((*tensor)->const_data_ptr())),
         "multi-image slice selected wrong embedding rows");
   };
-  check(nested, 0, {202, 203, 0, 0});
+  check(nested, 0, {202, 203, 0, 0, 0, 0});
   require(calls == std::vector<uint8_t>{2}, "suffix encoded skipped image A");
-  check(ab, 1, {100, 101});
+  check(ab, 2, {100, 101});
   ab.reset();
-  check(inside, 0, {102, 103, 200, 201, 202, 203, 0, 0});
+  check(inside, 0, {102, 103, 0, 0, 0, 0, 200, 201});
   require(
       calls == std::vector<uint8_t>({2, 1}),
       "replayed slice re-encoded an image");
@@ -343,8 +355,10 @@ MatrixPrompt check_matrix_prompt(
       const int width = 28 * count;
       input.segments.push_back(llm::make_image_input(
           llm::Image(std::vector<uint8_t>(width * 28 * 3, c), width, 28, 3)));
+      prompt.rows.emplace_back(static_cast<int>(identity->image_start_id), 0);
       for (int row = 1; row <= count; ++row)
         prompt.rows.emplace_back(c, row);
+      prompt.rows.emplace_back(static_cast<int>(identity->image_end_id), 0);
     }
   }
   const size_t size = prompt.rows.size();
@@ -501,26 +515,32 @@ void preparation() {
   const auto tail =
       std::get<batch::TokenSpan>(opaque->prefix_identity()->spans.back());
   require(
-      opaque->size() == 4 && tail.size == 1 &&
-          (*tail.tokens)[tail.offset] == 98,
+      opaque->size() == 6 && tail.size == 2 &&
+          (*tail.tokens)[tail.offset] == 200081 &&
+          (*tail.tokens)[tail.offset + 1] == 98,
       "decoder layout/text tail incorrect");
   auto end_image =
       prepare({{"prompt", "a<img>"}, {"image", image}}, context, identity);
   const auto image_tail = std::get<batch::PreparedInputPtr>(end_image);
+  const auto end_spans = image_tail->prefix_identity()->spans;
   require(
-      image_tail->size() == 3 &&
-          std::holds_alternative<batch::OpaqueSpan>(
-              image_tail->prefix_identity()->spans.back()),
-      "image tail must remain an opaque position");
-  context.max_prompt_positions = 3;
+      image_tail->size() == 5 && end_spans.size() == 3 &&
+          std::holds_alternative<batch::OpaqueSpan>(end_spans[1]) &&
+          std::get<batch::TokenSpan>(end_spans[2]).size == 1 &&
+          (*std::get<batch::TokenSpan>(end_spans[2])
+                .tokens)[std::get<batch::TokenSpan>(end_spans[2]).offset] ==
+              200081,
+      "image tail must end with opaque patch span followed by image_end");
+  context.max_prompt_positions = 5;
   const auto overflow = std::get<serving::ServingError>(
       prepare({{"prompt", "a<img>b"}, {"image", image}}, context, identity));
   require(
       overflow.code == serving::ErrorCode::ContextLengthExceeded &&
           overflow.context_overflow &&
-          overflow.context_overflow->prompt_tokens == 4 &&
-          overflow.context_overflow->context_length == 3,
+          overflow.context_overflow->prompt_tokens == 6 &&
+          overflow.context_overflow->context_length == 5,
       "image overflow lost exact BOS/image/text-tail counts");
+  context.max_prompt_positions = 3;
   const auto token_overflow = std::get<serving::ServingError>(prepare(
       {{"prompt_segments", {{{"ids", {200000, 1, 2, 3}}}, {{"text", "tail"}}}}},
       context,
@@ -542,8 +562,8 @@ void preparation() {
       std::get<batch::PreparedInputPtr>(prepare(pair, context, at_limit));
   const auto layout = two->prefix_identity();
   require(
-      layout->size() == 4 && layout->spans.size() == 4 &&
-          std::get<batch::TokenSpan>(layout->spans[2]).size == 1 &&
+      layout->size() == 8 && layout->spans.size() == 5 &&
+          std::get<batch::TokenSpan>(layout->spans[2]).size == 3 &&
           std::get<batch::OpaqueSpan>(layout->spans[1]).key ==
               std::get<batch::OpaqueSpan>(layout->spans[3]).key,
       "two PNGs at exact aggregate limits lost order/identity");
@@ -565,12 +585,12 @@ void preparation() {
               typed,
               spec(ScalarType::Half, true, {pair_bytes, 128, 1}))),
       "typed input bypassed aggregate pixel budget");
-  context.max_prompt_positions = 4;
+  context.max_prompt_positions = 8;
   auto pair_overflow =
       std::get<serving::ServingError>(prepare(pair, context, at_limit));
   require(
       pair_overflow.context_overflow &&
-          pair_overflow.context_overflow->prompt_tokens == 4,
+          pair_overflow.context_overflow->prompt_tokens == 8,
       "multi-image context limit did not include all positions");
   context.max_prompt_positions = 99;
   nlohmann::json many{{"prompt_segments", nlohmann::json::array()}};
@@ -578,7 +598,7 @@ void preparation() {
     many["prompt_segments"].push_back({{"image", image}});
   require(
       std::get<batch::PreparedInputPtr>(prepare(many, context, identity))
-              ->size() == 9,
+              ->size() == 25,
       "eight adjacent images should fit");
   many["prompt_segments"].push_back({{"image", image}});
   require(
@@ -707,7 +727,7 @@ void source_and_model_preparation() {
         "PNG and direct CHW disagree on identity");
     previous = prefix;
     auto encoded = llm::MuseGlimmerMaterializer(identity).materialize(
-        {{1, false, 2, 1, prepared, 0}},
+        {{1, false, 3, 1, prepared, 0}},
         [&](const llm::MuseGlimmerRGBImage& rgb)
             -> Result<llm::PreparedMuseGlimmerImage> {
           ++encodes;
@@ -775,7 +795,7 @@ void source_and_model_preparation() {
           std::holds_alternative<serving::ServingError>(
               llm::prepare_muse_glimmer_input(context, direct, text_only)),
       "vision-disabled source/model accepted image");
-  context.max_prompt_positions = 3;
+  context.max_prompt_positions = 5;
   require(rejects(direct), "direct expanded context limit ignored");
   context.max_prompt_positions = 99;
   context.cancelled = [] { return true; };
@@ -870,15 +890,15 @@ void serving_reuse(bool change_second_image) {
     prompt.segments[2] = two_row_image(3);
     auto ac = generate("AC", std::move(prompt));
     require(
-        ab.prompt_tokens == 7 && ab.reused_prompt_tokens == 0 &&
-            ac.reused_prompt_tokens == 4 && ac.prefilled_prompt_tokens == 3 &&
-            executor.last_size == 3,
-        "A+B snapshot must reuse through A and replay C plus text");
+        ab.prompt_tokens == 11 && ab.reused_prompt_tokens == 0 &&
+            ac.reused_prompt_tokens == 7 && ac.prefilled_prompt_tokens == 4 &&
+            executor.last_size == 4,
+        "A+B snapshot must reuse through A + B's image_start and replay C + image_end + text");
     return;
   }
   auto first = generate("named", prompt);
   require(
-      first.prompt_tokens == 5 && first.reused_prompt_tokens == 0 &&
+      first.prompt_tokens == 7 && first.reused_prompt_tokens == 0 &&
           first.generated_token_ids && first.generated_token_ids->size() == 1,
       "initial mixed generation failed");
   auto continued = prompt;
@@ -887,14 +907,14 @@ void serving_reuse(bool change_second_image) {
   continued.segments.push_back(llm::make_text_input("c"));
   auto next = generate("named", std::move(continued));
   require(
-      next.reused_prompt_tokens == 5 && next.prefilled_prompt_tokens == 2 &&
+      next.reused_prompt_tokens == 7 && next.prefilled_prompt_tokens == 2 &&
           next.session_reset_reason == "exact_prefix" && executor.clones == 1 &&
           executor.last_size == 1 && executor.last_text_token == 99,
       "named mixed continuation did not execute MG suffix");
   // The retained prompt end is cloned for the lookup, not captured again.
   auto hit = generate("snapshot", prompt);
   require(
-      hit.reused_prompt_tokens == 4 && hit.prefilled_prompt_tokens == 1 &&
+      hit.reused_prompt_tokens == 6 && hit.prefilled_prompt_tokens == 1 &&
           executor.clones == 2 && executor.last_size == 1 &&
           executor.last_text_token == 98,
       "mixed snapshot did not reuse image identity and execute MG suffix");

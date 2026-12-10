@@ -433,7 +433,6 @@ def test_muse_glimmer_serving_injects_image_segment_into_runtime(stream):
     assert runtime.prompt == PromptInput(
         segments=[
             {"text": "<|start|>user<|message|>before"},
-            {"ids": [200080]},
             {
                 "image": {
                     "encoding": "base64",
@@ -441,7 +440,6 @@ def test_muse_glimmer_serving_injects_image_segment_into_runtime(stream):
                     "data": data,
                 }
             },
-            {"ids": [200081]},
             {"text": "after<|eot|>"},
         ]
     )

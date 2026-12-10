@@ -248,7 +248,10 @@ Image requests use the OpenAI `image_url` content part with an inline base64 JPE
 or PNG data URL. The batching server accepts up to eight images across the full
 submitted history, not eight new images per turn. For example, keep the original
 image in the first user message and include the two tool-produced crops in the
-follow-up history. Each image is encoded independently at its own position.
+follow-up history. Each image is encoded independently at its own position;
+native prompt preparation frames each image's patch run with `<|image_start|>`
+and `<|image_end|>` across both HTTP and native runner entry points, matching
+the Hugging Face processor (only the patch positions receive vision embeddings).
 Resubmit all images inline; a session ID is not a reference to omitted images.
 Remote URLs, file paths, and `detail` are not supported. The legacy non-batching
 server remains single-image.
@@ -262,9 +265,6 @@ server remains single-image.
   build-time concurrency ceiling. The worker advertises its capacity to the client.
 - `--max-context` must be greater than 1, fit a signed 32-bit integer, and be
   supported by the exported model.
-- Each inline image is framed with `<|image_start|>` and `<|image_end|>`,
-  matching the Hugging Face processor. These two ordinary token positions count
-  toward the context limit; only the patch positions receive vision embeddings.
 - `--max-vision-patches` defaults to 4096, versus the export CLI default of 16384.
   It accepts 4 through 2147483647; the worker clips to the artifact's capacity and
   complete four-patch groups. Higher caps can improve image detail at the cost of

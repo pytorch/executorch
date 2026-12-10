@@ -912,6 +912,9 @@ class ServingChat:
             return None if count is None else count + self._prompt_token_offset
         total = self._prompt_token_offset
         for seg in prompt.segments:
+            if "image" in seg:
+                # Only native preparation knows the image-expanded decoder positions.
+                return None
             if "ids" in seg:
                 total += len(seg["ids"])
             else:

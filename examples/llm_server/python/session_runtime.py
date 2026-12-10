@@ -42,10 +42,9 @@ _DEFAULT_ABORT_TIMEOUT_SECONDS = 12.0
 
 @dataclass
 class PromptInput:
-    """A prompt as either a single rendered string or token-ID segments. Exactly
+    """A prompt as either a single rendered string or ordered segments. Exactly
     one of `text` / `segments` is set. Segments can carry text, exact prior-turn
-    token IDs (see openai_transcript), or validated image payloads for a worker
-    with vision support."""
+    token IDs (see openai_transcript), or image payloads for a vision worker."""
 
     text: Optional[str] = None
     segments: Optional[list] = None
@@ -56,25 +55,20 @@ class PromptInput:
         if self.segments is not None and not self.segments:
             raise ValueError("PromptInput.segments must be non-empty")
 
-    def bind_images(
-        self,
-        images: dict[str, dict],
-        *,
-        boundary_token_ids: Optional[tuple[int, int]] = None,
-    ) -> "PromptInput":
-        """Replace request-local text markers with validated worker image segments.
+    def bind_images(self, images: dict[str, dict]) -> "PromptInput":
+        """Replace request-local text markers with worker image segments.
 
-        Each marker must occur exactly once. Existing token segments (such as
-        replayed assistant turns) pass through unchanged. Boundaries are model
-        policy: by default only the image segment is inserted.
+        Each marker must occur exactly once. Existing non-text segments (such as
+        replayed assistant token IDs) pass through unchanged. Any model-specific
+        image framing belongs in native prompt preparation.
         """
         if not images:
             return self
         if "" in images:
             raise ValueError("Image markers must be non-empty.")
-        segments = (
-            [{"text": self.text}] if self.text is not None else self.segments or []
-        )
+        segments = [{"text": self.text}] if self.text is not None else self.segments
+        # Search only for this request's exact markers in rendered text, never in
+        # base64 data. A marker-like literal can end right where a real one starts.
         pattern = re.compile(
             "|".join(re.escape(k) for k in sorted(images, key=len, reverse=True))
         )
@@ -93,18 +87,11 @@ class PromptInput:
                 seen.add(marker)
                 if start < match.start():
                     output.append({"text": text[start : match.start()]})
-                image = images[marker]
-                output.extend(
-                    (image,)
-                    if boundary_token_ids is None
-                    else (
-                        {"ids": [boundary_token_ids[0]]},
-                        image,
-                        {"ids": [boundary_token_ids[1]]},
-                    )
-                )
+                output.append(images[marker])
                 start = match.end()
-            if start < len(text) or not text:
+            if start == 0:
+                output.append(segment)
+            elif start < len(text):
                 output.append({"text": text[start:]})
         if len(seen) != len(images):
             raise ValueError("Chat template omitted an image marker.")
