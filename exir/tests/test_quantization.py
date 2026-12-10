@@ -18,19 +18,11 @@ from executorch.backends.xnnpack.quantizer.xnnpack_quantizer import (
 from executorch.exir import EdgeCompileConfig, to_edge
 from executorch.exir.passes.quant_fusion_pass import QuantFusionPass
 from executorch.exir.passes.spec_prop_pass import SpecPropPass
-from torch.ao.ns.fx.utils import compute_sqnr
-from torch.ao.quantization import QConfigMapping  # @manual
-from torch.ao.quantization.backend_config import get_executorch_backend_config
-from torch.ao.quantization.qconfig import default_per_channel_symmetric_qnnpack_qconfig
-from torch.ao.quantization.quantize_fx import prepare_fx
 from torch.export import export
 from torch.testing import FileCheck
 from torch.testing._internal.common_quantized import override_quantized_engine
-from torchao.quantization.pt2e.quantize_pt2e import (
-    _convert_to_reference_decomposed_fx,
-    convert_pt2e,
-    prepare_pt2e,
-)
+from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e
+from torchao.quantization.utils import compute_error
 
 # load executorch out variant ops
 torch.ops.load_library("//executorch/kernels/quantized:custom_ops_generated_lib")
@@ -49,7 +41,6 @@ class TestQuantization(unittest.TestCase):
             torch.backends.quantized.engine = "qnnpack"
             example_inputs = (torch.randn(1, 3, 224, 224),)
             m = torchvision.models.resnet18().eval()
-            m_copy = copy.deepcopy(m)
             # program capture
             m = torch.export.export(
                 m, copy.deepcopy(example_inputs), strict=True
@@ -62,8 +53,9 @@ class TestQuantization(unittest.TestCase):
             self.assertEqual(
                 id(m.activation_post_process_3), id(m.activation_post_process_2)
             )
-            after_prepare_result = m(*example_inputs)[0]
+            m(*example_inputs)
             m = convert_pt2e(m)
+            after_convert_result = m(*example_inputs)[0]
 
             # TODO: conv, conv_relu, linear delegation
             # quantized ops to implement: add_relu
@@ -92,29 +84,9 @@ class TestQuantization(unittest.TestCase):
             # self.assertTrue(torch.equal(after_quant_fusion_result, after_to_executorch))
             # self.assertEqual(compute_sqnr(after_quant_fusion_result, after_to_executorch), torch.tensor(float("inf")))
 
-            # comparing with existing fx graph mode quantization reference flow
-            qconfig = default_per_channel_symmetric_qnnpack_qconfig
-            qconfig_mapping = QConfigMapping().set_global(qconfig)
-            backend_config = get_executorch_backend_config()
-            m_fx = prepare_fx(
-                m_copy, qconfig_mapping, example_inputs, backend_config=backend_config
-            )
-            after_prepare_result_fx = m_fx(*example_inputs)
-            m_fx = _convert_to_reference_decomposed_fx(
-                m_fx, backend_config=backend_config
-            )
-            after_quant_result_fx = m_fx(*example_inputs)
-
-            # the result matches exactly after prepare
+            # there are slight differences after QuantFusionPass due to different
+            # implementations of the quantized ops
+            self.assertTrue(torch.max(after_quant_result - after_convert_result) < 1e-1)
             self.assertTrue(
-                torch.allclose(after_prepare_result, after_prepare_result_fx, atol=1e-6)
-            )
-
-            # there are slight differences after convert due to different implementations
-            # of quant/dequant
-            self.assertTrue(
-                torch.max(after_quant_result - after_quant_result_fx) < 1e-1
-            )
-            self.assertTrue(
-                compute_sqnr(after_quant_result, after_quant_result_fx) > 35
+                compute_error(after_quant_result, after_convert_result) > 35
             )

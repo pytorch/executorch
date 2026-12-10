@@ -6,11 +6,11 @@
 import operator
 from pathlib import Path
 
+import executorch.exir._quantized_decomposed  # noqa: F401
+
 import numpy as np
 import pytest
 import torch
-import torch.ao.quantization.fx._decomposed  # noqa: F401
-
 from executorch.backends.arm.quantizer.arm_quantizer_utils import mark_node_as_annotated
 from executorch.backends.arm.tosa.compile_spec import TosaCompileSpec
 from executorch.backends.arm.tosa.partitioner import TOSAPartitioner

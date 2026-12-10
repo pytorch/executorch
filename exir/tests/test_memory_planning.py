@@ -70,45 +70,14 @@ from functorch.experimental.control_flow import map as torch_map
 from parameterized import parameterized
 from torch import nn
 from torch._dynamo.source import ConstantSource
-from torch.ao.quantization import (  # @manual=//caffe2:torch
-    float_qparams_weight_only_qconfig,
-)
-from torch.ao.quantization.backend_config.executorch import (
-    get_executorch_backend_config,
-)
-from torch.ao.quantization.observer import (
-    default_dynamic_quant_observer,
-    default_per_channel_weight_observer,
-)
-from torch.ao.quantization.qconfig_mapping import QConfig, QConfigMapping
-from torch.ao.quantization.quantize_fx import (
-    _convert_to_reference_decomposed_fx,
-    prepare_fx,
-)
 from torch.export import export
 from torch.export.experimental import _export_forward_backward
 from torch.export.exported_program import ExportGraphSignature
 from torch.fx import Graph, GraphModule, Node
 from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
-from torch.nn import functional as F
 from torch.utils import _pytree as pytree
 from torch.utils._sympy.numbers import int_oo
 from torch.utils._sympy.value_ranges import bound_sympy
-
-
-def swap_modules(
-    module: torch.nn.Module,
-    condition: Callable[[torch.nn.Module], bool],
-    convert_func: Callable[[torch.nn.Module], torch.nn.Module],
-) -> None:
-    reassign = {}
-    for name, mod in module.named_children():
-        swap_modules(mod, condition, convert_func)
-        if condition(mod):
-            out = convert_func(mod)
-            reassign[name] = out
-    for key, value in reassign.items():
-        module._modules[key] = value
 
 
 class ToyModelForMemPlanning(torch.nn.Module):
@@ -572,48 +541,6 @@ class TestMisc(unittest.TestCase):
         self.assertEqual(len(actual_list), len(expected_list))
         for act, exp in zip(actual_list, expected_list):
             self.assertEqual(id(act), id(exp))
-
-    def quantize(self, eager_model: nn.Module) -> nn.Module:
-        quantized_model = eager_model
-        linear_qconfig_mapping = QConfigMapping().set_object_type(
-            F.linear,
-            QConfig(
-                activation=default_dynamic_quant_observer,
-                weight=default_per_channel_weight_observer,
-            ),
-        )
-        embedding_qconfig_mapping = QConfigMapping().set_object_type(
-            F.embedding,
-            float_qparams_weight_only_qconfig,
-        )
-        # quantize module
-        swap_modules(
-            quantized_model,
-            lambda mod: isinstance(mod, torch.nn.Linear),
-            lambda mod: _convert_to_reference_decomposed_fx(
-                prepare_fx(
-                    mod,
-                    linear_qconfig_mapping,
-                    (torch.rand(1, mod.in_features),),
-                    backend_config=get_executorch_backend_config(),
-                ),
-                backend_config=get_executorch_backend_config(),
-            ),
-        )
-        swap_modules(
-            quantized_model,
-            lambda mod: isinstance(mod, torch.nn.Embedding),
-            lambda mod: _convert_to_reference_decomposed_fx(
-                prepare_fx(
-                    mod,
-                    embedding_qconfig_mapping,
-                    (torch.ones(1, 1),),
-                    backend_config=get_executorch_backend_config(),
-                ),
-                backend_config=get_executorch_backend_config(),
-            ),
-        )
-        return quantized_model
 
     @parameterized.expand(
         [

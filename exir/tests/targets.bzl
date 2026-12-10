@@ -339,6 +339,8 @@ def define_common_targets(is_fbcode = False):
         deps = [
             ":lib",
             "//caffe2:torch",
+            "//executorch/backends/xnnpack/quantizer:xnnpack_quantizer",
+            "//executorch/backends/xnnpack/quantizer:xnnpack_quantizer_utils",
             "//executorch/exir:lib",
             "//executorch/exir/passes:quant_fusion_pass",
             "//pytorch/ao:torchao",

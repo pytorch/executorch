@@ -1,7 +1,5 @@
 # Owner(s): ["oncall: mobile"]
-import copy
 import itertools
-import operator
 
 import torch
 import torch._dynamo as torchdynamo
@@ -10,25 +8,6 @@ from executorch.backends.xnnpack.quantizer.xnnpack_quantizer import (
     XNNPACKQuantizer,
 )
 from parameterized import parameterized
-from torch.ao.ns.fx.utils import compute_sqnr
-from torch.ao.quantization import (
-    default_dynamic_fake_quant,
-    default_dynamic_qconfig,
-    QConfig,
-    QConfigMapping,
-)
-from torch.ao.quantization.backend_config import get_qnnpack_backend_config
-from torch.ao.quantization.qconfig import (
-    default_per_channel_symmetric_qnnpack_qconfig,
-    default_symmetric_qnnpack_qconfig,
-    per_channel_weight_observer_range_neg_127_to_127,
-    weight_observer_range_neg_127_to_127,
-)
-from torch.ao.quantization.quantize_fx import (
-    _convert_to_reference_decomposed_fx,
-    convert_to_reference_fx,
-    prepare_fx,
-)
 from torch.export import export
 from torch.testing._internal.common_quantization import (
     NodeSpec as ns,
@@ -250,8 +229,6 @@ class TestXNNPACKQuantizer(PT2EQuantizationTestCase):
             torch.ops.quantized_decomposed.quantize_per_channel.default: 0,
             torch.ops.quantized_decomposed.dequantize_per_channel.default: 2,
         }
-        qconfig = default_per_channel_symmetric_qnnpack_qconfig
-        qconfig_mapping = QConfigMapping().set_global(qconfig)
         for example_inputs in [example_inputs_2d, example_inputs_3d, example_inputs_4d]:
             self._test_quantizer(
                 m_eager,
@@ -259,8 +236,6 @@ class TestXNNPACKQuantizer(PT2EQuantizationTestCase):
                 quantizer,
                 node_occurrence,
                 [],
-                True,
-                qconfig_mapping,
             )
 
     def test_linear_relu(self):
@@ -283,8 +258,6 @@ class TestXNNPACKQuantizer(PT2EQuantizationTestCase):
             torch.ops.quantized_decomposed.quantize_per_channel.default: 0,
             torch.ops.quantized_decomposed.dequantize_per_channel.default: 1,
         }
-        qconfig = default_per_channel_symmetric_qnnpack_qconfig
-        qconfig_mapping = QConfigMapping().set_global(qconfig)
         for example_inputs in [example_inputs_2d, example_inputs_3d, example_inputs_4d]:
             self._test_quantizer(
                 m_eager,
@@ -292,8 +265,6 @@ class TestXNNPACKQuantizer(PT2EQuantizationTestCase):
                 quantizer,
                 node_occurrence,
                 [],  # node_list
-                False,  # executorch_backend_config() does not fuse linear-relu
-                qconfig_mapping,
             )
 
     def test_conv_linear_no_permute(self):
@@ -308,8 +279,6 @@ class TestXNNPACKQuantizer(PT2EQuantizationTestCase):
             torch.ops.quantized_decomposed.quantize_per_channel.default: 0,
             torch.ops.quantized_decomposed.dequantize_per_channel.default: 3,
         }
-        qconfig = default_per_channel_symmetric_qnnpack_qconfig
-        qconfig_mapping = QConfigMapping().set_global(qconfig)
         # Test with 2d inputs
         example_inputs = (torch.randn(2, 3, 4, 4),)
         self._test_quantizer(
@@ -318,8 +287,6 @@ class TestXNNPACKQuantizer(PT2EQuantizationTestCase):
             quantizer,
             node_occurrence,
             [],
-            True,
-            qconfig_mapping,
         )
 
     def test_conv_linear(self):
@@ -336,16 +303,12 @@ class TestXNNPACKQuantizer(PT2EQuantizationTestCase):
             torch.ops.quantized_decomposed.quantize_per_channel.default: 0,
             torch.ops.quantized_decomposed.dequantize_per_channel.default: 3,
         }
-        qconfig = default_per_channel_symmetric_qnnpack_qconfig
-        qconfig_mapping = QConfigMapping().set_global(qconfig)
         self._test_quantizer(
             TestHelperModules.Conv2dWithTwoLinearPermute(),
             example_inputs,
             quantizer,
             node_occurrence,
             [],
-            True,
-            qconfig_mapping,
         )
 
     def test_linear_with_dynamic_shape(self):
@@ -364,16 +327,12 @@ class TestXNNPACKQuantizer(PT2EQuantizationTestCase):
             torch.ops.quantized_decomposed.quantize_per_channel.default: 0,
             torch.ops.quantized_decomposed.dequantize_per_channel.default: 2,
         }
-        qconfig = default_per_channel_symmetric_qnnpack_qconfig
-        qconfig_mapping = QConfigMapping().set_global(qconfig)
         self._test_quantizer(
             m_eager,
             example_inputs_3d,
             quantizer,
             node_occurrence,
             [],
-            True,
-            qconfig_mapping,
             export_with_dynamic_shape=True,
         )
 
@@ -863,19 +822,6 @@ class TestXNNPACKQuantizer(PT2EQuantizationTestCase):
             torch.ops.quantized_decomposed.quantize_per_channel.default: 0,
             torch.ops.quantized_decomposed.dequantize_per_channel.default: 2,
         }
-        act_affine_quant_obs = torch.ao.quantization.PlaceholderObserver.with_args(
-            dtype=torch.qint8,
-            qscheme=torch.per_tensor_affine,
-            quant_min=-128,
-            quant_max=127,
-            eps=2**-12,
-            is_dynamic=True,
-        )
-        qconfig = QConfig(
-            activation=act_affine_quant_obs,
-            weight=per_channel_weight_observer_range_neg_127_to_127,
-        )
-        qconfig_mapping = QConfigMapping().set_global(qconfig)
         # Test with 2d inputs
         example_inputs_2d = (torch.randn(9, 8),)
         example_inputs_4d = (torch.randn(9, 10, 11, 8),)
@@ -886,8 +832,6 @@ class TestXNNPACKQuantizer(PT2EQuantizationTestCase):
                 quantizer,
                 node_occurrence,
                 [],
-                True,
-                qconfig_mapping,
             )
 
     def test_bf16_is_not_quantized(self):
@@ -958,21 +902,6 @@ class TestXNNPACKQuantizer(PT2EQuantizationTestCase):
             torch.ops.quantized_decomposed.quantize_per_channel.default: 0,
             torch.ops.quantized_decomposed.dequantize_per_channel.default: 2,
         }
-        act_affine_quant_obs = torch.ao.quantization.PlaceholderObserver.with_args(
-            dtype=torch.qint8,
-            qscheme=torch.per_tensor_affine,
-            quant_min=-128,
-            quant_max=127,
-            eps=2**-12,
-            is_dynamic=True,
-        )
-        qconfig = QConfig(
-            activation=act_affine_quant_obs,
-            weight=per_channel_weight_observer_range_neg_127_to_127.with_args(
-                quant_min=0, quant_max=15
-            ),
-        )
-        qconfig_mapping = QConfigMapping().set_global(qconfig)
         # Test with 2d inputs
         example_inputs_2d = (torch.randn(9, 8),)
         example_inputs_4d = (torch.randn(9, 10, 11, 8),)
@@ -983,8 +912,6 @@ class TestXNNPACKQuantizer(PT2EQuantizationTestCase):
                 quantizer,
                 node_occurrence,
                 [],
-                True,
-                qconfig_mapping,
             )
 
     def test_qat_dynamic_linear(self):
@@ -1006,12 +933,6 @@ class TestXNNPACKQuantizer(PT2EQuantizationTestCase):
             torch.ops.quantized_decomposed.quantize_per_channel.default: 0,
             torch.ops.quantized_decomposed.dequantize_per_channel.default: 2,
         }
-        act_affine_quant_obs = default_dynamic_fake_quant
-        qconfig = QConfig(
-            activation=act_affine_quant_obs,
-            weight=per_channel_weight_observer_range_neg_127_to_127,
-        )
-        qconfig_mapping = QConfigMapping().set_global(qconfig)
         # Test with 2d inputs
         example_inputs_2d = (torch.randn(9, 8),)
         example_inputs_4d = (torch.randn(9, 10, 11, 8),)
@@ -1022,8 +943,6 @@ class TestXNNPACKQuantizer(PT2EQuantizationTestCase):
                 quantizer,
                 node_occurrence,
                 [],
-                True,
-                qconfig_mapping,
                 is_qat=True,
             )
 
@@ -1044,42 +963,25 @@ class TestXNNPACKQuantizer(PT2EQuantizationTestCase):
             torch.ops.quantized_decomposed.dequantize_per_tensor.default: 1,
         }
 
-        training_ir_node_occurrence = {
-            # input and output are using quantize_per_tensor and weight is using quantize_per_channel
-            # In training IR, the decomposition is different.
-            # `torch.ops.quantized_decomposed.quantize_per_tensor.default` nodes becomes
-            # `torch.ops.quantized_decomposed.quantize_per_tensor.tensor` nodes.
-            torch.ops.quantized_decomposed.quantize_per_tensor.tensor: 2,
-            torch.ops.quantized_decomposed.dequantize_per_tensor.tensor: 2,
-            # note: quantize op for weights are const propagated
-            torch.ops.quantized_decomposed.quantize_per_tensor.default: 0,
-            torch.ops.quantized_decomposed.dequantize_per_tensor.default: 0,
-        }
-        act_affine_quant_obs = torch.ao.quantization.PlaceholderObserver.with_args(
-            dtype=torch.qint8,
-            qscheme=torch.per_tensor_affine,
-            quant_min=-128,
-            quant_max=127,
-            eps=2**-12,
-            is_dynamic=True,
-        )
-        qconfig = QConfig(
-            activation=act_affine_quant_obs,
-            weight=weight_observer_range_neg_127_to_127,
-        )
         # Test with 2d inputs
         example_inputs = (torch.randn(2, 3, 4, 4),)
-        qconfig_mapping = QConfigMapping().set_global(qconfig)
         self._test_quantizer(
             m_eager,
             example_inputs,
             quantizer,
             node_occurrence,
             [],
-            True,
-            qconfig_mapping,
-            training_ir_node_occurrence=training_ir_node_occurrence,
         )
+
+    def _assert_gru_io_quantized(self, model: torch.fx.GraphModule) -> None:
+        dq = torch.ops.quantized_decomposed.dequantize_per_tensor.default
+        q = torch.ops.quantized_decomposed.quantize_per_tensor.default
+        (gru,) = [n for n in model.graph.nodes if n.target == torch.ops.aten.gru.input]
+        for arg in gru.args[:2]:
+            self.assertEqual(arg.target, dq)
+        self.assertEqual(len(gru.users), 2)
+        for getitem in gru.users:
+            self.assertEqual([u.target for u in getitem.users], [q])
 
     def test_gru(self):
         """this is a test for annotating fp32 GRU so that it produces
@@ -1090,7 +992,6 @@ class TestXNNPACKQuantizer(PT2EQuantizationTestCase):
         class RNNDynamicModel(torch.nn.Module):
             def __init__(self, mod_type):
                 super().__init__()
-                self.qconfig = default_dynamic_qconfig
                 if mod_type == "GRU":
                     self.mod = torch.nn.GRU(2, 2).to(dtype=torch.float)
                 if mod_type == "LSTM":
@@ -1103,7 +1004,7 @@ class TestXNNPACKQuantizer(PT2EQuantizationTestCase):
                 return 1 * output_tensor, 1 * hidden_out
 
         with override_quantized_engine("qnnpack"):
-            model_fx = RNNDynamicModel("GRU")
+            model_graph = RNNDynamicModel("GRU")
             niter = 10
             example_inputs = (
                 # input_tensor
@@ -1114,19 +1015,6 @@ class TestXNNPACKQuantizer(PT2EQuantizationTestCase):
                 # (D * num_layers, N, H_out)
                 torch.tensor([[[100, -155]]], dtype=torch.float).repeat(1, 3, 1),
             )
-            model_graph = copy.deepcopy(model_fx)
-
-            qconfig_mapping = QConfigMapping().set_object_type(
-                operator.mul, default_symmetric_qnnpack_qconfig
-            )
-            model_fx = prepare_fx(
-                model_fx,
-                qconfig_mapping,
-                example_inputs,
-                backend_config=get_qnnpack_backend_config(),
-            )
-            model_fx(*example_inputs)
-            model_fx = _convert_to_reference_decomposed_fx(model_fx)
 
             with torchdynamo.config.patch(allow_rnn=True):
                 model_graph = export(model_graph, example_inputs, strict=True).module()
@@ -1138,7 +1026,7 @@ class TestXNNPACKQuantizer(PT2EQuantizationTestCase):
             model_graph = prepare_pt2e(model_graph, quantizer)
             model_graph(*example_inputs)
             model_graph = convert_pt2e(model_graph)
-            self.assertEqual(model_fx(*example_inputs), model_graph(*example_inputs))
+            self._assert_gru_io_quantized(model_graph)
 
     def test_linear_gru(self):
         """this test is to make sure GRU annotation does not interfere with linear annotation"""
@@ -1146,7 +1034,6 @@ class TestXNNPACKQuantizer(PT2EQuantizationTestCase):
         class RNNDynamicModel(torch.nn.Module):
             def __init__(self, mod_type):
                 super().__init__()
-                self.qconfig = default_dynamic_qconfig
                 self.linear = torch.nn.Linear(2, 2)
                 if mod_type == "GRU":
                     self.mod = torch.nn.GRU(2, 2).to(dtype=torch.float)
@@ -1161,7 +1048,7 @@ class TestXNNPACKQuantizer(PT2EQuantizationTestCase):
                 return 1 * output_tensor, 1 * hidden_out
 
         with override_quantized_engine("qnnpack"):
-            model_fx = RNNDynamicModel("GRU")
+            model_graph = RNNDynamicModel("GRU")
             niter = 10
             example_inputs = (
                 # input_tensor
@@ -1172,21 +1059,6 @@ class TestXNNPACKQuantizer(PT2EQuantizationTestCase):
                 # (D * num_layers, N, H_out)
                 torch.tensor([[[100, -155]]], dtype=torch.float).repeat(1, 3, 1),
             )
-            model_graph = copy.deepcopy(model_fx)
-
-            qconfig_mapping = (
-                QConfigMapping()
-                .set_object_type(operator.mul, default_symmetric_qnnpack_qconfig)
-                .set_object_type(torch.nn.Linear, default_symmetric_qnnpack_qconfig)
-            )
-            model_fx = prepare_fx(
-                model_fx,
-                qconfig_mapping,
-                example_inputs,
-                backend_config=get_qnnpack_backend_config(),
-            )
-            model_fx(*example_inputs)
-            model_fx = _convert_to_reference_decomposed_fx(model_fx)
 
             with torchdynamo.config.patch(allow_rnn=True):
                 model_graph = export(model_graph, example_inputs, strict=True).module()
@@ -1198,7 +1070,16 @@ class TestXNNPACKQuantizer(PT2EQuantizationTestCase):
             model_graph = prepare_pt2e(model_graph, quantizer)
             model_graph(*example_inputs)
             model_graph = convert_pt2e(model_graph)
-            self.assertEqual(model_fx(*example_inputs), model_graph(*example_inputs))
+            self._assert_gru_io_quantized(model_graph)
+            (linear,) = [
+                n
+                for n in model_graph.graph.nodes
+                if n.target == torch.ops.aten.linear.default
+            ]
+            dq = torch.ops.quantized_decomposed.dequantize_per_tensor.default
+            q = torch.ops.quantized_decomposed.quantize_per_tensor.default
+            self.assertEqual([a.target for a in linear.args[:2]], [dq, dq])
+            self.assertEqual([u.target for u in linear.users], [q])
 
     def test_add_and_inplace_add(self):
         quantizer = XNNPACKQuantizer()
@@ -1460,7 +1341,6 @@ class TestXNNPACKQuantizerModels(PT2EQuantizationTestCase):
         with override_quantized_engine("qnnpack"):
             example_inputs = (torch.randn(1, 3, 224, 224),)
             m = torchvision.models.resnet18().eval()
-            m_copy = copy.deepcopy(m)
             # program capture
             m = export(m, example_inputs, strict=True).module()
 
@@ -1473,38 +1353,5 @@ class TestXNNPACKQuantizerModels(PT2EQuantizationTestCase):
             self.assertEqual(
                 id(m.activation_post_process_3), id(m.activation_post_process_2)
             )
-            after_prepare_result = m(*example_inputs)
+            m(*example_inputs)
             m = convert_pt2e(m)
-
-            after_quant_result = m(*example_inputs)
-
-            # comparing with existing fx graph mode quantization reference flow
-            qconfig = default_per_channel_symmetric_qnnpack_qconfig
-            qconfig_mapping = QConfigMapping().set_global(qconfig)
-            backend_config = get_qnnpack_backend_config()
-            m_fx = prepare_fx(
-                m_copy, qconfig_mapping, example_inputs, backend_config=backend_config
-            )
-            after_prepare_result_fx = m_fx(*example_inputs)
-            m_fx = convert_to_reference_fx(m_fx, backend_config=backend_config)
-
-            after_quant_result_fx = m_fx(*example_inputs)
-
-            # the result matches exactly after prepare
-            # Note: this currently will always be true since we are inserting observers
-            # the check becomes useful when we add qat examples
-            # but we can still manully inspect the printed observers to make sure
-            # it matches
-            self.assertEqual(after_prepare_result, after_prepare_result_fx)
-            self.assertEqual(
-                compute_sqnr(after_prepare_result, after_prepare_result_fx),
-                torch.tensor(float("inf")),
-            )
-            # there are slight differences after convert due to different implementations
-            # of quant/dequant
-            self.assertTrue(
-                torch.max(after_quant_result - after_quant_result_fx) < 1e-1
-            )
-            self.assertTrue(
-                compute_sqnr(after_quant_result, after_quant_result_fx) > 35
-            )

@@ -10,6 +10,7 @@ import math
 from enum import Enum
 from typing import Optional, Tuple
 
+import executorch.exir._quantized_decomposed  # noqa: F401
 import torch
 import torch.nn as nn
 from executorch.examples.models.llama.attention import (
@@ -18,8 +19,6 @@ from executorch.examples.models.llama.attention import (
     KVCache,
     RingKVCache,
 )
-
-from torch.ao.quantization.fx._decomposed import quantized_decomposed_lib  # noqa: F401
 
 
 """

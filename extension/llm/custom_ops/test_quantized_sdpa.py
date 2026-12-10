@@ -26,9 +26,7 @@ class SDPATestForCustomQuantizedSDPA(unittest.TestCase):
     """
 
     def setUp(self):
-        from torch.ao.quantization.fx._decomposed import (  # noqa: F401
-            quantized_decomposed_lib,
-        )
+        import executorch.exir._quantized_decomposed  # noqa: F401
 
         torch.manual_seed(42)
         self.n_batch = 1

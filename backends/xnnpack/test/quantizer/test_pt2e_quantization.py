@@ -14,14 +14,6 @@ from executorch.backends.xnnpack.quantizer.xnnpack_quantizer import (
     get_symmetric_quantization_config,
     XNNPACKQuantizer,
 )
-from torch.ao.quantization import default_per_channel_symmetric_qnnpack_qconfig
-from torch.ao.quantization.qconfig import (
-    float_qparams_weight_only_qconfig,
-    per_channel_weight_observer_range_neg_127_to_127,
-    QConfig,
-    weight_observer_range_neg_127_to_127,
-)
-from torch.ao.quantization.qconfig_mapping import QConfigMapping
 from torch.export import export
 from torch.testing._internal.common_quantization import (
     NodeSpec as ns,
@@ -212,37 +204,14 @@ class TestQuantizePT2E(PT2EQuantizationTestCase):
             torch.ops.quantized_decomposed.quantize_per_channel.default: 0,
             torch.ops.quantized_decomposed.dequantize_per_channel.default: 1,
         }
-        act_affine_quant_obs = (
-            torch.ao.quantization.observer.PlaceholderObserver.with_args(
-                dtype=torch.qint8,
-                qscheme=torch.per_tensor_affine,
-                quant_min=-128,
-                quant_max=127,
-                eps=2**-12,
-                is_dynamic=True,
-            )
-        )
-        dynamic_qconfig = QConfig(
-            activation=act_affine_quant_obs,
-            weight=weight_observer_range_neg_127_to_127,
-        )
         # Test with 2d inputs
         example_inputs = (torch.randn(2, 3, 4, 4),)
-        qconfig = default_per_channel_symmetric_qnnpack_qconfig
-        qconfig_mapping = QConfigMapping().set_global(qconfig)
-        qconfig_mapping.set_object_type(torch.nn.Linear, dynamic_qconfig)
-        # Had to turn off check against fx because fx quant workflow does not seem
-        # to propagate observers for permute node for this model.
-        # Suprisingly it does propagate it for EmbeddingConvLinearModule
-        # TODO: Figure out the right behavior for propagation
         self._test_quantizer(
             m_eager,
             example_inputs,
             composable_quantizer,
             node_occurrence,
             [],
-            False,
-            qconfig_mapping,
         )
 
     def test_embedding_conv_linear_quantization(self) -> None:
@@ -303,27 +272,6 @@ class TestQuantizePT2E(PT2EQuantizationTestCase):
             [embedding_quantizer, dynamic_quantizer, static_quantizer]
         )
 
-        act_affine_quant_obs = (
-            torch.ao.quantization.observer.PlaceholderObserver.with_args(
-                dtype=torch.qint8,
-                qscheme=torch.per_tensor_affine,
-                quant_min=-128,
-                quant_max=127,
-                eps=2**-12,
-                is_dynamic=True,
-            )
-        )
-        dynamic_qconfig = QConfig(
-            activation=act_affine_quant_obs,
-            weight=per_channel_weight_observer_range_neg_127_to_127,
-        )
-        qconfig = default_per_channel_symmetric_qnnpack_qconfig
-        qconfig_mapping = QConfigMapping().set_global(qconfig)
-        qconfig_mapping.set_object_type(torch.nn.Linear, dynamic_qconfig)
-        qconfig_mapping = qconfig_mapping.set_object_type(
-            torch.nn.Embedding, float_qparams_weight_only_qconfig
-        )
-
         node_occurrence = {
             torch.ops.quantized_decomposed.quantize_per_tensor.default: 4,
             torch.ops.quantized_decomposed.dequantize_per_tensor.default: 4,
@@ -339,8 +287,6 @@ class TestQuantizePT2E(PT2EQuantizationTestCase):
             composed_quantizer,
             node_occurrence,
             [],
-            True,
-            qconfig_mapping,
         )
 
     def test_disallow_eval_train(self) -> None:

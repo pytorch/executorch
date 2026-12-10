@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 
 import torch
-from torch.ao.ns.fx.utils import compute_sqnr
+from torchao.quantization.utils import compute_error
 
 
 @dataclass
@@ -94,6 +94,7 @@ class ErrorStatistics:
             error_mae=torch.mean(torch.abs(flat_error)).item(),
             error_max=torch.max(torch.abs(flat_error)).item(),
             error_msd=torch.mean(flat_error).item(),
-            # Torch sqnr implementation requires float32 due to decorator logic
-            sqnr=compute_sqnr(actual.to(torch.float), reference.to(torch.float)).item(),
+            sqnr=compute_error(
+                actual.to(torch.float), reference.to(torch.float)
+            ).item(),
         )

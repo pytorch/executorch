@@ -55,5 +55,6 @@ fbcode_target(_kind = python_unittest,
     ],
     deps = [
         "//caffe2:torch",
+        "//executorch/exir:_quantized_decomposed",
     ],
 )

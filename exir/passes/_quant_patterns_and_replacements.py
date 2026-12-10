@@ -7,6 +7,7 @@
 import copy
 from typing import Callable, List, Optional, Tuple
 
+import executorch.exir._quantized_decomposed  # noqa: F401
 import torch
 from executorch.exir.dialects._ops import bind_pattern_to_op, ops as exir_ops
 from executorch.exir.passes.replace_aten_with_edge_pass import (
@@ -14,8 +15,7 @@ from executorch.exir.passes.replace_aten_with_edge_pass import (
     should_lower_to_edge,
 )
 from torch import fx
-from torch.ao.quantization.fx._decomposed import quantized_decomposed_lib
-from torch.library import impl, register_fake
+from torch.library import impl, Library, register_fake
 
 
 __all__ = [
@@ -72,8 +72,8 @@ def _(weight, bit_width):
     )
 
 
-# TODO: extending an existing library that is defined in OSS might be a bit
-# confusing, we can investigate if it is possible to define a new library
+# The ops below extend the quantized_decomposed namespace that PyTorch defines.
+quantized_decomposed_lib = Library("quantized_decomposed", "FRAGMENT")
 
 quantized_decomposed_lib.define(
     "embedding_byte(Tensor weight, Tensor weight_scales, Tensor? weight_zero_points, "

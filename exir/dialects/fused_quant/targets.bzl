@@ -21,6 +21,7 @@ def define_common_targets():
         deps = [
             ":ops_utils",
             "//caffe2:torch",
+            "//executorch/exir:_quantized_decomposed",
             "//executorch/exir:pass_base",
             "//pytorch/ao:torchao",
         ],

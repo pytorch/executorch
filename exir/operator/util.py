@@ -6,8 +6,8 @@
 
 # pyre-strict
 
+import executorch.exir._quantized_decomposed  # noqa: F401
 import torch
-from torch.ao.quantization.fx._decomposed import quantized_decomposed_lib  # noqa: F401
 from torchgen.model import FunctionSchema, SchemaKind
 from torchgen.native_function_generation import (
     functional_to_out_signature,
