@@ -36,7 +36,10 @@ from executorch.backends.mlx.helion import (
     TensorSpec,
     Variant,
 )
-from executorch.backends.mlx.helion.interfaces import CACHE_ATTENTION
+from executorch.backends.mlx.helion.interfaces import (
+    CACHE_ATTENTION,
+    CACHE_ATTENTION_COMPRESSED,
+)
 from executorch.backends.mlx.helion.registry import IntRange, Output, Positions, View
 from executorch.backends.mlx.helion.tools import generate_cache_kernels as gen
 
@@ -44,6 +47,7 @@ G, HPG, HEAD_DIM = 2, 4, 64
 #: A flat buffer of 64 slots, or a ring of 16 + 8 - 1.
 SLOTS, WINDOW, RING, CHUNKS = 64, 16, 23, 4
 FLAT, RING_PARTIAL = "cache_flat_attention_partial", "cache_ring_attention_partial"
+COMPRESSED = "q4kv_partial"
 RUNTIME = Path(__file__).resolve().parents[2] / "runtime"
 
 #: Each kernel's parameters.
@@ -51,6 +55,7 @@ PARAMS = {
     FLAT: ("q", "k", "v", "pos", "scale", "chunks"),
     RING_PARTIAL: ("q", "k", "v", "pos", "scale", "chunks", "window"),
     "attention_combine": ("o", "lse", "out"),
+    COMPRESSED: ("q", "kc", "kp", "vc", "vp", "pos", "scale", "chunks"),
 }
 
 
@@ -122,6 +127,21 @@ def fake_capture(launch: PinnedLaunch) -> gen.Captured:
     if fn == "attention_combine":
         inputs = (("lse4", "lse"), ("o5", "o"))
         outputs = {"out": args["out"]}
+    elif fn == COMPRESSED:
+        g, r, d = args["q"].shape
+        chunks = args["chunks"]
+        inputs = (
+            ("pos", "pos"),
+            ("q", "q"),
+            ("kc", "kc"),
+            ("kp", "kp"),
+            ("vc", "vc"),
+            ("vp", "vp"),
+        )
+        outputs = {
+            "o": TensorSpec((chunks, g, r, d), "float32"),
+            "lse": TensorSpec((chunks, g, r), "float32"),
+        }
     else:
         g, r, d = args["q"].shape
         chunks = args["chunks"]
@@ -153,10 +173,66 @@ def fake_capture(launch: PinnedLaunch) -> gen.Captured:
     )
 
 
-def target(name: str, *variants: Variant) -> HelionTarget:
-    register_helion_target(
-        HelionTarget(name, "test-chip", (HelionOp(CACHE_ATTENTION, variants),))
+def compressed_variant(storage=1, rows=1, slots=None) -> Variant:
+    """A variant over a compressed full layer: the partials read the codes
+    as int32 words beside their parameters, then the combine."""
+    slots = slots or SLOTS
+    qv = (G, HPG * rows, HEAD_DIM)
+    words, params = (G, slots, HEAD_DIM // 8), (G, slots, HEAD_DIM // 16)
+    f16, f32 = "float16", "float32"
+    partial = PinnedLaunch(
+        KernelRef("test", COMPRESSED),
+        {},
+        (
+            TensorSpec(qv, f16),
+            TensorSpec(words, "int32"),
+            TensorSpec(params, f16),
+            TensorSpec(words, "int32"),
+            TensorSpec(params, f16),
+            TensorSpec((rows,), "int64"),
+            HEAD_DIM**-0.5,
+            CHUNKS,
+        ),
+        (
+            ("q", View("q", qv, f16)),
+            ("kc", View("k", words, "int32")),
+            ("kp", View("k_params", params, f16)),
+            ("vc", View("v", words, "int32")),
+            ("vp", View("v_params", params, f16)),
+            ("pos", Positions("start", rows)),
+        ),
     )
+    combine = PinnedLaunch(
+        KernelRef("test", "attention_combine"),
+        {},
+        (
+            TensorSpec((CHUNKS, G, HPG * rows, HEAD_DIM), f32),
+            TensorSpec((CHUNKS, G, HPG * rows), f32),
+            TensorSpec((G, HPG, rows, HEAD_DIM), f16),
+        ),
+        (("o", Output(0, "o")), ("lse", Output(0, "lse"))),
+    )
+    codes = TensorSpec((1, G, slots, HEAD_DIM // 2), "uint8")
+    scales = TensorSpec((1, G, slots, HEAD_DIM // 16), f16)
+    call = (
+        ("q", TensorSpec((1, G * HPG, rows, HEAD_DIM), f16)),
+        ("k", codes),
+        ("k_params", scales),
+        ("v", codes),
+        ("v_params", scales),
+        ("start", IntRange(0, 2**31 - 1)),
+        ("window", 0),
+        ("scale", HEAD_DIM**-0.5),
+        ("storage", storage),
+    )
+    return Variant(call, (partial, combine), (Output(1, "out"),))
+
+
+def target(name: str, *variants: Variant, compressed=()) -> HelionTarget:
+    ops = (HelionOp(CACHE_ATTENTION, variants),)
+    if compressed:
+        ops += (HelionOp(CACHE_ATTENTION_COMPRESSED, tuple(compressed)),)
+    register_helion_target(HelionTarget(name, "test-chip", ops))
     return helion_target(name)
 
 
@@ -209,6 +285,45 @@ class TestChains(unittest.TestCase):
                 gen.Input("Output", gen.shape_of((CHUNKS, G, HPG, HEAD_DIM)), 0, 0),
             ),
         )
+
+    def test_compressed_chain(self) -> None:
+        t = target("test-gen-compressed", compressed=(compressed_variant(),))
+        (v,) = t.variants_for(CACHE_ATTENTION_COMPRESSED)
+        c = gen.chain(t, v)
+        self.assertEqual((c.kv_storage, c.head_dim, c.window), (1, HEAD_DIM, 0))
+        partial, _ = c.launches
+        words, params = (G, SLOTS, HEAD_DIM // 8), (G, SLOTS, HEAD_DIM // 16)
+        self.assertEqual(
+            partial.inputs,
+            (
+                gen.Input("Positions", gen.shape_of((1,))),
+                gen.Input("Q", gen.shape_of((G, HPG, HEAD_DIM))),
+                gen.Input("K", gen.shape_of(words), view_dtype="int32"),
+                gen.Input("KParams", gen.shape_of(params)),
+                gen.Input("V", gen.shape_of(words), view_dtype="int32"),
+                gen.Input("VParams", gen.shape_of(params)),
+            ),
+        )
+        source = gen.emit(t, [c], "test")
+        self.assertIn("/*kv_storage=*/1}", source)
+        self.assertIn("CacheKernelSource::KParams", source)
+        # The codes' bytes are read as int32 (ScalarType Int) words.
+        self.assertIn("0, 0, 3}", source)
+
+    def test_compressed_calls_the_cache_cannot_run_rejected(self) -> None:
+        v = compressed_variant()
+        call = dict(v.call)
+        for i, bad in enumerate(
+            (
+                with_call(v, storage=0),
+                with_call(v, window=WINDOW),
+                with_call(v, k_params=TensorSpec(call["k_params"].shape, "float32")),
+            )
+        ):
+            with self.subTest(i):
+                t = target(f"test-gen-compressed-bad-{i}", compressed=(bad,))
+                with self.assertRaises(ValueError):
+                    gen.chain(t, t.variants_for(CACHE_ATTENTION_COMPRESSED)[0])
 
     def test_ring_chain_of_several_rows(self) -> None:
         t = target("test-gen-ring", cache_variant(WINDOW, rows=4))
@@ -363,6 +478,51 @@ class TestProvenance(unittest.TestCase):
                     )
             finally:
                 sys.path.remove(tmp)
+
+    def test_inputs_cover_a_compressed_only_target(self) -> None:
+        """A target of compressed variants only records its variants and its
+        kernels' code, as one of floats does: a change to either makes its
+        source stale."""
+        module = "kernels_inputs_compressed"
+
+        def target_inputs(text: str, chunks: int) -> dict:
+            v = with_arg(compressed_variant(), 0, 7, chunks)
+            partial, combine = v.launches
+            v = dataclasses.replace(
+                v,
+                launches=(
+                    dataclasses.replace(partial, kernel=KernelRef(module, "kernel")),
+                    dataclasses.replace(combine, kernel=KernelRef(module, "other")),
+                ),
+            )
+            ops = (HelionOp(CACHE_ATTENTION_COMPRESSED, (v,)),)
+            t = HelionTarget("test-gen-inputs-compressed", "test-chip", ops)
+            with tempfile.TemporaryDirectory() as tmp:
+                Path(tmp, f"{module}.py").write_text(textwrap.dedent(text))
+                sys.path.insert(0, tmp)
+                sys.modules.pop(module, None)
+                importlib.invalidate_caches()
+                try:
+                    return gen.inputs(t)
+                finally:
+                    sys.path.remove(tmp)
+                    sys.modules.pop(module, None)
+
+        base = target_inputs(KERNEL_MODULE, CHUNKS)
+        chunks = target_inputs(KERNEL_MODULE, 2 * CHUNKS)
+        code = target_inputs(
+            KERNEL_MODULE.replace("x * SCALE", "x * SCALE + 1"), CHUNKS
+        )
+
+        def changed(other: dict) -> list:
+            return sorted(
+                k for k in base.keys() | other.keys() if base.get(k) != other.get(k)
+            )
+
+        self.assertIn("kernel kernel", base)
+        self.assertIn("kernel other", base)
+        self.assertEqual(changed(chunks), ["target"])
+        self.assertEqual(changed(code), ["kernel kernel"])
 
 
 @mock.patch.object(gen, "capture", fake_capture)

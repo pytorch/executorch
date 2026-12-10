@@ -229,8 +229,11 @@ class MLXBatchedCache : public cache::Cache,
                             : ::mlx::core::concatenate(outs, 2, s);
   }
 
-  // Staging (MLXCacheStaging): a step of one owner whose K/V and queries are
-  // one span stages its sequence's write; any other step is not staged.
+  // Staging (MLXCacheStaging): a step whose owners each have one span, whose
+  // queries are its K/V rows, stages each owner's write. Every owner's
+  // attention, the step's output and its placement come before any write is
+  // published, and publishing cannot throw, so a throw leaves the step as
+  // declared. Any other step is not staged.
   std::optional<Tensor> attend_staged(
       int layer,
       const std::vector<int32_t>& positions,
@@ -240,21 +243,48 @@ class MLXBatchedCache : public cache::Cache,
       float scale,
       StreamOrDevice s,
       const StagedAttention& attention) override {
-    if (groups_.size() != 1 || spans_.size() != 1) {
+    if (groups_.size() != spans_.size()) {
       return std::nullopt;
     }
     validate_step(positions, q, k, v);
-    const Span& span = spans_.front();
-    if (span.at != 0 || span.q_len != k.shape(2) || q.shape(2) != k.shape(2)) {
+    if (q.shape(2) != k.shape(2) ||
+        !make_query_spans(layer, q.shape(2)).empty()) {
       return std::nullopt;
     }
-    auto output =
-        rows_.at(span.seq_id)
-            .attend_staged(layer, positions, q, k, v, scale, s, attention);
-    if (output) {
-      place_step(positions);
+    std::vector<MLXSequenceCache::Staged> staged;
+    staged.reserve(groups_.size());
+    for (const auto& group : groups_) {
+      const Span& span = spans_[group.front()];
+      // Every row stages a layer alike, so only the first can decline.
+      auto write = rows_.at(span.seq_id)
+                       .stage(
+                           layer,
+                           std::vector<int32_t>(
+                               positions.begin() + span.at,
+                               positions.begin() + span.at + span.q_len),
+                           gather(q, group, spans_, s),
+                           gather(k, group, spans_, s),
+                           gather(v, group, spans_, s),
+                           scale,
+                           s,
+                           attention);
+      if (!write) {
+        return std::nullopt;
+      }
+      staged.push_back(std::move(*write));
     }
-    return output;
+    std::vector<Tensor> outs;
+    outs.reserve(staged.size());
+    for (auto& write : staged) {
+      outs.push_back(std::move(write.output));
+    }
+    Tensor out = outs.size() == 1 ? std::move(outs.front())
+                                  : ::mlx::core::concatenate(outs, 2, s);
+    place_step(positions);
+    for (auto& write : staged) {
+      write.keep();
+    }
+    return out;
   }
 
  protected:

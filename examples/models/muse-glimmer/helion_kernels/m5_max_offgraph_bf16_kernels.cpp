@@ -7,7 +7,7 @@
 // Captured with Helion b36ebfa3d5b7e820f45daad682e0827cd96807a5 and torch 2.15.0,
 // from these inputs (generate_cache_kernels.inputs):
 //   capture d16be90def3a4d12
-//   generator ad86a7ae6337696c
+//   generator 0a6480e6d1271185
 //   kernel attention_combine 76372b1426c5454d
 //   kernel cache_flat_attention_partial 69aa15f83829f35f
 //   kernel cache_ring_attention_partial 0993e6e82524be96
