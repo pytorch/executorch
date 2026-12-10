@@ -1141,6 +1141,55 @@ TEST_P(EngineRowsContract, RowsBufferInputsReadRowsFromBeforeTheRun) {
   }
 }
 
+// So does an input that only a buffer's write-back reads: one run swaps the
+// rows with the buffer.
+TEST_P(
+    EngineRowsContract,
+    RowsBufferInputsWrittenBackReadRowsFromBeforeTheRun) {
+  if (refuses_rows_buffers()) {
+    return;
+  }
+  TestProgram program;
+  program.input("a", fbs::ScalarType::FLOAT, {1, 4, 8});
+  program.persistent_buffer("state", {1, 4, 8}, /*mutated=*/true);
+  program.call(
+      "old",
+      kMul,
+      {{"self", std::string("state")}, {"other", 1.0}},
+      fbs::ScalarType::FLOAT,
+      {1, 4, 8});
+  program.mutate("state", "a");
+  program.end_method("forward", "old");
+  program.persistent_buffer("state", {1, 4, 8}, /*mutated=*/false);
+  program.call(
+      "value",
+      kMul,
+      {{"self", std::string("state")}, {"other", 1.0}},
+      fbs::ScalarType::FLOAT,
+      {1, 4, 8});
+  program.end_method("read", "value");
+  const std::vector<float> x = iota_floats(32, 1.0f);
+  const std::vector<float> y = scaled(x, 10.0f);
+  auto filler_context = make_scale({1, 4, 8}, 1);
+  auto context = make_context(
+      program.finish_program(), {{"state", "F32", {1, 4, 8}, bytes_of(y)}});
+  auto filler = filler_context->compile("forward");
+  auto swap = context->compile("forward");
+  auto read = context->compile("read");
+  const std::shared_ptr<RowsBuffer> rows =
+      host_->create_rows_buffer(ScalarType::Float, 4, 8);
+  filler->write_output_rows(0, rows, 0, 0);
+  set_floats(*filler, 0, x);
+  filler->execute();
+  swap->read_input_rows(0, rows, {{0, 4}});
+  swap->write_output_rows(0, rows, 0, 0);
+  for (const std::vector<float>& before : {x, y}) {
+    swap->execute();
+    read->execute();
+    EXPECT_EQ(read_output(*read, 0), before);
+  }
+}
+
 // A dynamic input reads rows as wide as it is now, and refuses to run once
 // resized to another width. An engine without dynamic shapes refuses the
 // resize.

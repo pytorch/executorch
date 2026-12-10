@@ -44,7 +44,7 @@ ContractEngine contract_engine() {
       .name = kDevice == GgmlDevice::Gpu ? "ggml-gpu" : "ggml-cpu",
       .features =
           {.shares_constants = true,
-           .rows_buffers = false,
+           .rows_buffers = true,
            .dynamic_shapes = true,
            .loads_gguf = true},
       .make_host = []() -> std::unique_ptr<EngineHost> {

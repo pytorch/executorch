@@ -174,6 +174,13 @@ class GgmlEngineHost final : public EngineHost {
       const EngineContextOptions& bindings,
       const EngineExecutionPolicy& policy) override;
 
+  // Rows in the memory of the device this host's contexts run on. An output
+  // writes at most 2^32 - 1 values into one per execute, on every device.
+  std::shared_ptr<RowsBuffer> create_rows_buffer(
+      ScalarType dtype,
+      int64_t rows,
+      int64_t row_elements) override;
+
   // Shares constants another context of this host exported: a candidate whose
   // local constant has the source's metadata and package bytes, and whose
   // bindings would load exactly what the source holds (not, for example,

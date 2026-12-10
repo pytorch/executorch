@@ -353,7 +353,8 @@ class EngineHost {
       const EngineExecutionPolicy& policy);
 
   // `rows` rows of `row_elements` elements of `dtype` for the executables of
-  // this host's contexts to write and read in place. The default throws
+  // this host's contexts to write and read in place. Float only: another
+  // `dtype` throws std::invalid_argument. The default throws
   // std::runtime_error, for engines without rows buffers.
   virtual std::shared_ptr<RowsBuffer>
   create_rows_buffer(ScalarType dtype, int64_t rows, int64_t row_elements);
