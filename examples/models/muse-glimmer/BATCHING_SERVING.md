@@ -262,6 +262,10 @@ server remains single-image.
   build-time concurrency ceiling. The worker advertises its capacity to the client.
 - `--max-context` must be greater than 1, fit a signed 32-bit integer, and be
   supported by the exported model.
+- If a model expects boundary tokens around image embeddings, pass
+  `--image-boundary-token-ids START END` using IDs from its vocabulary. Each image
+  adds two ordinary token positions outside the patch span. Leave this unset for
+  models that expect only the patch span (the default).
 - `--max-vision-patches` defaults to 4096, versus the export CLI default of 16384.
   It accepts 4 through 2147483647; the worker clips to the artifact's capacity and
   complete four-patch groups. Higher caps can improve image detail at the cost of

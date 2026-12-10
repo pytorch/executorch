@@ -107,6 +107,13 @@ def _parse_args(argv=None):
     )
     parser.add_argument("--max-vision-patches", type=int, default=4096)
     parser.add_argument(
+        "--image-boundary-token-ids",
+        nargs=2,
+        type=int,
+        metavar=("START", "END"),
+        help="Optional model vocabulary IDs to insert before and after each image.",
+    )
+    parser.add_argument(
         "--prefix-checkpoint-prompt-end",
         choices=("initial", "every"),
         default="initial",
@@ -166,6 +173,10 @@ def _parse_args(argv=None):
     ):
         if not 1 <= getattr(args, name) <= maximum:
             parser.error(f"--{name.replace('_', '-')} must be between 1 and {maximum}")
+    if args.image_boundary_token_ids is not None and not all(
+        0 <= token <= _INT32_MAX for token in args.image_boundary_token_ids
+    ):
+        parser.error("--image-boundary-token-ids must be nonnegative int32 values")
     if not (0 <= args.bos_id <= _UINT64_MAX and 0 <= args.eos_id <= _UINT64_MAX):
         parser.error("BOS and EOS IDs must be uint64 values")
     if 4 * ((args.max_image_bytes + 2) // 3) + 1024 > args.max_request_bytes:
@@ -295,6 +306,11 @@ def build_app_from_args(args):
                     api_dialect=args.api_dialect,
                     max_image_bytes=args.max_image_bytes,
                     max_images=8,
+                    image_boundary_token_ids=(
+                        tuple(args.image_boundary_token_ids)
+                        if args.image_boundary_token_ids is not None
+                        else None
+                    ),
                     tool_detector_cls=legacy._tool_detector(args.tool_parser),
                     prompt_token_offset=1,
                     content_filter_specials=legacy._MUSE_GLIMMER_HEADER_SPECIALS,

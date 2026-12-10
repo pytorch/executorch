@@ -217,11 +217,13 @@ class MuseGlimmerServingChat(ServingChat):
         *args,
         max_image_bytes: int = _DEFAULT_MAX_IMAGE_BYTES,
         max_images: int = 1,
+        image_boundary_token_ids: tuple[int, int] | None = None,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
         self._max_image_bytes = max_image_bytes
         self._max_images = max_images
+        self._image_boundary_token_ids = image_boundary_token_ids
 
     def _visible_content(self, text: str) -> str:
         # The recipient-aware extractor already removed framing. Parsing the
@@ -237,7 +239,11 @@ class MuseGlimmerServingChat(ServingChat):
         return text[:cut].strip()
 
     @staticmethod
-    def _with_images(prompt: PromptInput, images: dict[str, dict]) -> PromptInput:
+    def _with_images(
+        prompt: PromptInput,
+        images: dict[str, dict],
+        boundary_ids: tuple[int, int] | None = None,
+    ) -> PromptInput:
         if not images:
             return prompt
         segments = (
@@ -263,7 +269,11 @@ class MuseGlimmerServingChat(ServingChat):
                 seen.add(marker)
                 if start < match.start():
                     output.append({"text": text[start : match.start()]})
+                if boundary_ids is not None:
+                    output.append({"ids": [boundary_ids[0]]})
                 output.append(images[marker])
+                if boundary_ids is not None:
+                    output.append({"ids": [boundary_ids[1]]})
                 start = match.end()
             if start == 0:
                 output.append(segment)
@@ -400,7 +410,9 @@ class MuseGlimmerServingChat(ServingChat):
             template_kwargs=template_kwargs,
             history_messages=history_req.messages,
         )
-        prompt_input = self._with_images(prompt_input, images)
+        prompt_input = self._with_images(
+            prompt_input, images, self._image_boundary_token_ids
+        )
         if self._max_context:
             count = self._count_prompt_tokens(prompt_input)
             if count is not None:

@@ -192,6 +192,44 @@ def test_default_legacy_limit_and_http_validation():
     assert not prompts
 
 
+def test_image_boundaries_survive_adjacent_images_and_exact_id_replay():
+    client, prompts = client_for(
+        {"text": "Compared", "gen_ids": [777]},
+        {"text": "OK"},
+        max_images=2,
+        image_boundary_token_ids=(41, 42),
+    )
+    # Two tiny synthetic PNGs with different dimensions (1x1 and 2x1).
+    left, right = map(
+        base64.b64decode,
+        (
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4"
+            "z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+            "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGNg"
+            "YPjP8J8BAAYBAf+qUgdpAAAAAElFTkSuQmCC",
+        ),
+    )
+    messages = [user([text("Compare:"), image(left), image(right)])]
+    first = post(client, messages, session_id="pair")
+    assert first.status_code == 200, first.text
+    messages.extend([first.json()["choices"][0]["message"], user("Which one?")])
+    second = post(client, messages, session_id="pair")
+    assert second.status_code == 200, second.text
+
+    # Inspect what the runtime receives, not a decoded rendering of the prompt.
+    for prompt, replay in zip(prompts, [[], [[777]]], strict=True):
+        assert image_data(prompt) == [left, right]
+        assert [s.get("ids", "image") for s in prompt.segments if "text" not in s] == [
+            [41],
+            "image",
+            [42],
+            [41],
+            "image",
+            [42],
+            *replay,
+        ]
+
+
 def test_marker_identity_is_request_local_and_exactly_once():
     request = ChatCompletionRequest(messages=[user([image(b"A"), image(b"B")])])
     _, old = serve._normalize_image_request(request, 2, 2)

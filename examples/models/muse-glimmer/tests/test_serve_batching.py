@@ -87,6 +87,12 @@ def test_prompt_end_capture_is_opt_in_and_reaches_worker(arguments, capsys):
     assert "cannot be combined" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("ids", [["41"], ["-1", "42"], ["41", str(1 << 31)]])
+def test_invalid_image_boundary_token_ids(arguments, ids):
+    with pytest.raises(SystemExit):
+        serve_batching._parse_args(arguments + ["--image-boundary-token-ids", *ids])
+
+
 def test_worker_forwards_mg_options(arguments):
     args = serve_batching._parse_args(
         arguments
@@ -310,7 +316,15 @@ def test_chat_factory_closes_worker(
     arguments, monkeypatch, constructor_failure, bounded
 ):
     arguments = arguments + (
-        ["--api-dialect", "openrouter", "--streaming-preflight-timeout", "0.25"]
+        [
+            "--api-dialect",
+            "openrouter",
+            "--streaming-preflight-timeout",
+            "0.25",
+            "--image-boundary-token-ids",
+            "41",
+            "42",
+        ]
         if bounded
         else []
     )
@@ -367,6 +381,7 @@ def test_chat_factory_closes_worker(
             assert chat._prompt_token_offset == 1
             assert chat._max_image_bytes == args.max_image_bytes
             assert chat._max_images == 8
+            assert chat._image_boundary_token_ids == ((41, 42) if bounded else None)
             assert not worker.closed
 
     if constructor_failure:
