@@ -557,6 +557,8 @@ jobs:
           backends/cuda/tests/test_conv_binding.py
           backends/cuda/tests/test_conv_depthwise.py
           backends/cuda/tests/test_conv_implicit_gemm.py
+          backends/cuda/tests/test_q4_zpf16_embedding.py
+          backends/cuda/tests/test_q4_gs32_zpf16_kv.py
         )
         # These run in unittest-cuda-quantized-gemm.
         QUANTIZED_GEMM_TESTS=(
@@ -567,6 +569,12 @@ jobs:
           backends/cuda/tests/test_int6_large_quantized_gemm.py
           backends/cuda/tests/test_int8_quantized_gemm.py
           backends/cuda/tests/test_cuda_graph_timing.py
+          backends/cuda/tests/test_int8_act_quant.py
+          backends/cuda/tests/test_q4_zpf16_a8_gemv.py
+          backends/cuda/tests/test_q4_zpf16_a8_small_m_gemm.py
+          backends/cuda/tests/test_q4_zpf16_a8_prefill_gemm.py
+          backends/cuda/tests/test_q4_zpf16_a8_gate_up.py
+          backends/cuda/tests/test_q4_zpf16_a8_linear.py
         )
 
         # Install executorch in editable mode so custom op libs land in-tree
@@ -764,6 +772,17 @@ jobs:
               backends/cuda/tests/test_int6_large_quantized_gemm.py
               backends/cuda/tests/test_int8_quantized_gemm.py
               backends/cuda/tests/test_cuda_graph_timing.py
+          # Activation quantization and the q4_zpf16 W4A8 GEMMs, apart from
+          # KERNEL_TESTS: their AOTInductor round trips crash in a process that
+          # has run an ExecuTorch CUDA program, as some KERNEL_TESTS do.
+          - shard: q4-zpf16-a8
+            tests: >-
+              backends/cuda/tests/test_int8_act_quant.py
+              backends/cuda/tests/test_q4_zpf16_a8_gemv.py
+              backends/cuda/tests/test_q4_zpf16_a8_small_m_gemm.py
+              backends/cuda/tests/test_q4_zpf16_a8_prefill_gemm.py
+              backends/cuda/tests/test_q4_zpf16_a8_gate_up.py
+              backends/cuda/tests/test_q4_zpf16_a8_linear.py
     uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
     permissions:
       id-token: write
