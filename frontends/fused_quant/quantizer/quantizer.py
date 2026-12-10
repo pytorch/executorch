@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import copy
 import dataclasses
 import re
 from abc import ABC, abstractmethod
@@ -566,6 +567,50 @@ def get_core_aten_quantizers(
             config,
         ),
     ]
+
+
+def _op_quantizers(quantizers: Iterable[QuantizerBase]) -> list[OpQuantizer]:
+    op_quantizers = list(quantizers)
+    for quantizer in op_quantizers:
+        if not isinstance(quantizer, OpQuantizer):
+            raise TypeError(f"{type(quantizer).__name__} is not an OpQuantizer")
+    return cast(list[OpQuantizer], op_quantizers)
+
+
+def with_node_filter(
+    quantizers: Iterable[QuantizerBase], node_filter: Callable[[fx.Node], bool]
+) -> list[OpQuantizer]:
+    """Shallow copies of quantizers that own only the nodes node_filter accepts.
+
+    A quantizer's own node_filter still applies: its copy owns a node only if
+    both accept it. The inputs are left as they are, so one list of quantizers
+    can give both a scoped override and the defaults it overrides.
+    """
+    scoped = []
+    for quantizer in _op_quantizers(quantizers):
+        own_filter = quantizer.node_filter
+        copied = copy.copy(quantizer)
+        copied.node_filter = (
+            node_filter
+            if own_filter is None
+            else lambda node, own_filter=own_filter: own_filter(node)
+            and node_filter(node)
+        )
+        scoped.append(copied)
+    return scoped
+
+
+def keep_in_float(
+    quantizers: Iterable[QuantizerBase], node_filter: Callable[[fx.Node], bool]
+) -> list[NoopQuantizer]:
+    """One NoopQuantizer per op of quantizers, claiming the nodes node_filter
+    accepts so that they stay in float.
+
+    Meant as overrides, listed before the quantizers they suppress. Like any
+    NoopQuantizer, it only suppresses quantizers that annotate their own op.
+    """
+    ops = dict.fromkeys(q.op for q in _op_quantizers(quantizers))
+    return [NoopQuantizer(op, node_filter) for op in ops]
 
 
 # =============================================================================
