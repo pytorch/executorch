@@ -185,13 +185,36 @@ std::shared_ptr<RowsBuffer> GgmlEngineHost::create_rows_buffer(
   return make_ggml_rows_buffer(impl_.get(), device, dtype, rows, row_elements);
 }
 
+void GgmlEngineHost::copy_rows(
+    const RowsBuffer& from,
+    RowRange rows,
+    RowsBuffer& to,
+    int64_t first_row) {
+  copy_ggml_rows(impl_.get(), from, rows, to, first_row);
+}
+
 std::unique_ptr<EngineContext> GgmlEngineHost::create_context_sharing_constants(
     std::shared_ptr<const Program> program,
     std::shared_ptr<const Package> package,
     const EngineContextOptions& options,
     SharedConstantCandidates candidates) {
-  std::unique_ptr<GgmlEngineContext> context =
-      create_ggml_context(std::move(program), std::move(package), options);
+  return create_context_sharing_constants_with_policy(
+      std::move(program),
+      std::move(package),
+      options,
+      std::move(candidates),
+      {});
+}
+
+std::unique_ptr<EngineContext>
+GgmlEngineHost::create_context_sharing_constants_with_policy(
+    std::shared_ptr<const Program> program,
+    std::shared_ptr<const Package> package,
+    const EngineContextOptions& options,
+    SharedConstantCandidates candidates,
+    const EngineExecutionPolicy& policy) {
+  std::unique_ptr<GgmlEngineContext> context = create_ggml_context_impl(
+      std::move(program), std::move(package), options, policy);
   if (candidates.keys.empty()) {
     return context;
   }
@@ -338,6 +361,10 @@ size_t GgmlEngineContext::compute_buffer_bytes() const {
 
 size_t GgmlEngineContext::compute_buffer_allocations() const {
   return impl_->state.compute_buffer_allocations;
+}
+
+int GgmlEngineContext::cpu_threads() const {
+  return impl_->options.cpu_threads;
 }
 
 size_t GgmlEngineContext::materialized_constant_bytes() const {

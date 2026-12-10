@@ -3879,6 +3879,64 @@ std::shared_ptr<GgmlRowsBuffer> make_ggml_rows_buffer(
 }
 
 // cppcheck-suppress unusedFunction
+void copy_ggml_rows(
+    const void* host,
+    const RowsBuffer& from,
+    RowRange rows,
+    RowsBuffer& to,
+    int64_t first_row) {
+  if (from.host() != host || to.host() != host) {
+    throw std::invalid_argument(
+        "ggml: rows buffers of another engine host cannot be copied");
+  }
+  // Only this host creates GgmlRowsBuffers with its identity.
+  const auto& source = static_cast<const GgmlRowsBuffer&>(from);
+  auto& target = static_cast<GgmlRowsBuffer&>(to);
+  if (source.row_elements != target.row_elements) {
+    throw std::invalid_argument(
+        "ggml: rows of " + std::to_string(source.row_elements) +
+        " elements do not fit rows of " + std::to_string(target.row_elements));
+  }
+  if (rows.rows < 0 || rows.first_row < 0 || first_row < 0 ||
+      rows.first_row > source.rows - rows.rows ||
+      first_row > target.rows - rows.rows) {
+    throw std::out_of_range(
+        "ggml: " + std::to_string(rows.rows) + " rows from row " +
+        std::to_string(rows.first_row) + " to row " +
+        std::to_string(first_row) + " leave a rows buffer");
+  }
+  if (&from == &to && rows.first_row < first_row + rows.rows &&
+      first_row < rows.first_row + rows.rows) {
+    throw std::invalid_argument("ggml: copied rows overlap their copy");
+  }
+  if (rows.rows == 0) {
+    return;
+  }
+  const ggml_init_params params{
+      .mem_size = 2 * ggml_tensor_overhead(),
+      .mem_buffer = nullptr,
+      .no_alloc = true,
+  };
+  const ggml_context_ptr context(ggml_init(params));
+  const size_t row_bytes = source.tensor->nb[1];
+  const auto view = [&](ggml_tensor* tensor, int64_t first) {
+    ggml_tensor* rows_view = ggml_view_2d(
+        context.get(),
+        tensor,
+        tensor->ne[0],
+        rows.rows,
+        row_bytes,
+        static_cast<size_t>(first) * row_bytes);
+    if (ggml_backend_view_init(rows_view) != GGML_STATUS_SUCCESS) {
+      throw std::runtime_error("ggml: failed to view a rows buffer");
+    }
+    return rows_view;
+  };
+  ggml_backend_tensor_copy(
+      view(source.tensor, rows.first_row), view(target.tensor, first_row));
+}
+
+// cppcheck-suppress unusedFunction
 std::shared_ptr<const GgmlSharedConstants> export_ggml_constants(
     const GgmlContextState& state,
     std::shared_ptr<const Package> package_owner,

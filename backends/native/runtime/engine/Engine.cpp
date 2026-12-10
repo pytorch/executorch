@@ -195,6 +195,11 @@ EngineHost::create_rows_buffer(ScalarType, int64_t, int64_t) {
 }
 // NOLINTEND(clang-diagnostic-missing-noreturn)
 
+// NOLINTNEXTLINE(clang-diagnostic-missing-noreturn): overrides may return.
+void EngineHost::copy_rows(const RowsBuffer&, RowRange, RowsBuffer&, int64_t) {
+  throw std::runtime_error(name() + ": engine has no rows buffers");
+}
+
 std::unique_ptr<EngineContext> EngineHost::create_context_sharing_constants(
     std::shared_ptr<const Program> program,
     std::shared_ptr<const Package> package,
@@ -205,6 +210,18 @@ std::unique_ptr<EngineContext> EngineHost::create_context_sharing_constants(
   }
   return create_context_with_options(
       std::move(program), std::move(package), options);
+}
+
+std::unique_ptr<EngineContext>
+EngineHost::create_context_sharing_constants_with_policy(
+    std::shared_ptr<const Program> program,
+    std::shared_ptr<const Package> package,
+    const EngineContextOptions& options,
+    SharedConstantCandidates candidates,
+    const EngineExecutionPolicy& policy) {
+  EngineHost::validate_execution_policy(policy, std::nullopt);
+  return create_context_sharing_constants(
+      std::move(program), std::move(package), options, std::move(candidates));
 }
 
 std::unique_ptr<EngineContext> EngineHost::create_context_with_options(

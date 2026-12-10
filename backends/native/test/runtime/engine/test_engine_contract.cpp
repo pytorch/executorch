@@ -947,6 +947,38 @@ TEST_P(EngineSharingContract, SharedConstantsNeverReplaceState) {
 // engine validates as create_context_with_policy does: it still shares, and
 // a malformed policy is refused. An engine without its own CPU thread counts
 // accepts only the inherited policy.
+TEST_P(EngineSharingContract, SharingContextsRunUnderAnExecutionPolicy) {
+  if (refuses_sharing()) {
+    return;
+  }
+  Source source = make_source();
+  std::shared_ptr<const SharedConstants> shared =
+      source.context->export_constants({"weight"});
+  const std::vector<uint8_t> bytes = linear_program(weights());
+  const auto create = [&](const EngineExecutionPolicy& policy) {
+    return host_->create_context_sharing_constants_with_policy(
+        load_program(bytes),
+        make_contract_package(bytes, {weight(8, 1)}),
+        {},
+        candidates(shared, SharePolicy::kRequired),
+        policy);
+  };
+  const std::vector<float> x = small_ints(kFeatures);
+  auto inherited = create({});
+  EXPECT_EQ(
+      run(*inherited->compile("forward"), {x}), leading_columns(x, 8, 1.0f));
+  if (!features().cpu_thread_policy) {
+    EXPECT_THROW(create({.cpu_threads = 2}), std::runtime_error);
+    return;
+  }
+  auto threaded = create({.cpu_threads = 2});
+  auto linear = threaded->compile("forward");
+  EXPECT_EQ(
+      threaded->shared_constant_keys(), std::vector<std::string>{"weight"});
+  EXPECT_EQ(run(*linear, {x}), leading_columns(x, 8, 1.0f));
+  EXPECT_THROW(create({.cpu_threads = -1}), std::invalid_argument);
+}
+
 // Imported constants: a package's Package::imports, bound to a base with
 // bind_imports. Every engine loads them, as it loads constants, through the
 // package.
@@ -1519,6 +1551,62 @@ TEST_P(EngineRowsContract, RowsBuffersMustHoldRowsOfTheirTensor) {
   EXPECT_THROW(
       embedding->read_input_rows(
           0, host_->create_rows_buffer(ScalarType::Float, 8, 3), {{0, 1}}),
+      std::invalid_argument);
+}
+
+// Rows copied into another rows buffer, or into other rows of the same one,
+// are what an executable then reads there; a copy over its own rows, past a
+// buffer's end, into rows of another width or from another host is refused.
+TEST_P(EngineRowsContract, RowsBuffersCopyRowsBetweenThem) {
+  if (refuses_rows_buffers()) {
+    return;
+  }
+  auto producer_context = make_projection(4, 8, 2);
+  auto consumer_context = make_scale({1, 3, 8}, 3);
+  auto producer = producer_context->compile("forward");
+  auto consumer = consumer_context->compile("forward");
+  std::shared_ptr<RowsBuffer> written =
+      host_->create_rows_buffer(ScalarType::Float, 4, 8);
+  std::shared_ptr<RowsBuffer> copied =
+      host_->create_rows_buffer(ScalarType::Float, 8, 8);
+  const std::vector<float> x = small_ints(4 * kFeatures);
+  producer->write_output_rows(0, written, 0, 0);
+  set_floats(*producer, 0, x);
+  producer->execute();
+  // Rows 5 to 7 of `copied` take the producer's rows 1 to 3, and its row 0
+  // its row 6, the producer's row 2.
+  host_->copy_rows(*written, {1, 3}, *copied, 5);
+  host_->copy_rows(*copied, {6, 1}, *copied, 0);
+  consumer->read_input_rows(0, copied, {{0, 1}, {5, 2}});
+  consumer->execute();
+  const std::vector<float> produced = leading_columns(x, 8, 6.0f);
+  std::vector<float> want;
+  for (const int64_t row : {2, 1, 2}) {
+    want.insert(
+        want.end(), produced.begin() + row * 8, produced.begin() + row * 8 + 8);
+  }
+  EXPECT_EQ(read_output(*consumer, 0), want);
+
+  EXPECT_THROW(
+      host_->copy_rows(*copied, {4, 2}, *copied, 5), std::invalid_argument);
+  EXPECT_THROW(
+      host_->copy_rows(*written, {2, 3}, *copied, 0), std::out_of_range);
+  EXPECT_THROW(
+      host_->copy_rows(*written, {0, 1}, *copied, 8), std::out_of_range);
+  EXPECT_THROW(
+      host_->copy_rows(
+          *written,
+          {0, 1},
+          *host_->create_rows_buffer(ScalarType::Float, 4, 16),
+          0),
+      std::invalid_argument);
+  std::unique_ptr<EngineHost> other_host = engine().make_host();
+  EXPECT_THROW(
+      host_->copy_rows(
+          *other_host->create_rows_buffer(ScalarType::Float, 4, 8),
+          {0, 1},
+          *copied,
+          0),
       std::invalid_argument);
 }
 
