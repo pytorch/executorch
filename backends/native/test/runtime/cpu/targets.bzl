@@ -38,6 +38,13 @@ def define_common_targets():
     # CPU-engine gap; remove it once the engine runs it. test/CMakeLists.txt
     # keeps the same list.
     cpu_engine_gaps = [
+        # No linked CPU provider accepts aten.matmul.default with these batch shapes.
+        "matmul_float.filterbank_singleton_batch_bf16",
+        "matmul_float.filterbank_singleton_batch_f16",
+        "matmul_float.filterbank_singleton_batch_f32",
+        "matmul_float.matmul_leading_singletons_bf16",
+        "matmul_float.matmul_leading_singletons_f16",
+        "matmul_float.matmul_leading_singletons_f32",
         # CPU engine: topk runtime error 33.
         "topk_float.all_bf16",
         "topk_float.all_f16",
@@ -65,6 +72,12 @@ def define_common_targets():
         # CPU engine: functionalize_aliases rejects the select.int view.
         "gdn_float.recurrent_qwen35_f32",
         "gdn_float.recurrent_small_f32",
+        # CPU engine has no provider for aten.silu.default.
+        "silu_float.activation_bf16",
+        "silu_float.activation_f16",
+        "silu_float.activation_f32",
+        "moe_float.quantized_experts_top2_f32",
+        "moe_float.quantized_experts_top8_f32",
         # CPU engine: functionalize_aliases rejects the expand view.
         "moe_float.quantized_experts_top1_f32",
         # CPU engine: provider selection fails (error 16).

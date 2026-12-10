@@ -1,10 +1,16 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import os
+import shutil
+import subprocess
+import tempfile
 import unittest
+from itertools import product
 from pathlib import Path
 
 import yaml
@@ -13,10 +19,20 @@ import yaml
 ROOT = Path(__file__).resolve().parents[3]
 WORKFLOWS = ROOT / ".github/workflows"
 REUSABLE = "./.github/workflows/_unittest.yml"
+REPORTING_UNITTESTS = {
+    ("pull.yml", "unittest"),
+    ("pull.yml", "unittest-editable"),
+    ("trunk.yml", "unittest-release"),
+}
 BACKEND = "./.github/workflows/_test_backend.yml"
 CLANG12 = "ci-image:executorch-ubuntu-22.04-clang12"
 # Images whose torch carries the reporter (TORCHCI_REPORTS in .ci/docker/build.sh).
-TORCHCI_IMAGES = {CLANG12, "ci-image:executorch-ubuntu-22.04-gcc11"}
+TORCHCI_IMAGES = {
+    CLANG12,
+    "ci-image:executorch-ubuntu-22.04-gcc11",
+    "ci-image:executorch-ubuntu-22.04-arm-sdk",
+    "ci-image:executorch-ubuntu-24.04-arm-sdk",
+}
 
 
 def load_workflow(name):
@@ -33,8 +49,7 @@ class TorchciWorkflowTest(unittest.TestCase):
         jobs = workflow["jobs"]
         self.assertEqual(
             jobs["linux"]["with"]["upload-test-run-reports"],
-            "${{ inputs.upload-test-run-reports && inputs.build-tool == 'cmake' "
-            "&& inputs.editable != 'true' }}",
+            "${{ inputs.upload-test-run-reports && inputs.build-tool == 'cmake' }}",
         )
         for platform in ("macos", "windows"):
             self.assertNotIn("upload-test-run-reports", jobs[platform]["with"])
@@ -58,6 +73,9 @@ class TorchciWorkflowTest(unittest.TestCase):
     def test_only_backend_suites_on_torchci_images_opt_in(self):
         opted = {
             ("test-backend-cpu.yml", "test-cpu"),
+            ("test-backend-arm.yml", "test-arm"),
+            ("test-backend-arm.yml", "test-arm-vgf"),
+            ("test-backend-cortex-m.yml", "test-cortex-m"),
             ("test-backend-xnnpack.yml", "test-xnnpack"),
             ("test-backend-vulkan.yml", "test-vulkan"),
             ("test-backend-webgpu.yml", "test-webgpu"),
@@ -98,30 +116,34 @@ class TorchciWorkflowTest(unittest.TestCase):
             for name, job in load_workflow(path.name).get("jobs", {}).items():
                 if job.get("uses") == REUSABLE:
                     callers[(path.name, name)] = job
-        selected = {("pull.yml", "unittest"), ("trunk.yml", "unittest-release")}
         self.assertEqual(
-            set(callers),
-            selected
-            | {("pull.yml", "unittest-editable"), ("pull.yml", "unittest-buck")},
+            set(callers), REPORTING_UNITTESTS | {("pull.yml", "unittest-buck")}
         )
         for key, job in callers.items():
             with self.subTest(caller=key):
-                opted_in = key in selected
+                opted_in = key in REPORTING_UNITTESTS
                 self.assertEqual(
                     job["with"].get("upload-test-run-reports", False), opted_in
                 )
                 permissions = {"id-token": "write", "contents": "read"}
                 if opted_in:
-                    permissions["actions"] = "read"
+                    if key != ("pull.yml", "unittest-editable"):
+                        permissions["actions"] = "read"
                     self.assertEqual(job["with"]["build-tool"], "cmake")
-                    self.assertNotIn("editable", job["with"])
+                    self.assertEqual(job["with"]["docker-image"], CLANG12)
+                    self.assertEqual(
+                        str(job["with"].get("editable", "false")).lower(),
+                        "true" if key == ("pull.yml", "unittest-editable") else "false",
+                    )
                 self.assertEqual(job["permissions"], permissions)
 
-    def test_no_other_job_gains_actions_read(self):
-        selected = {("pull.yml", "unittest"), ("trunk.yml", "unittest-release")}
+    def test_repository_permissions_for_unittest_callers(self):
+        actions_read = {("pull.yml", "unittest"), ("trunk.yml", "unittest-release")}
         for name in ("pull.yml", "trunk.yml"):
             for key, job in load_workflow(name)["jobs"].items():
-                if (name, key) not in selected:
+                if (name, key) in actions_read:
+                    self.assertEqual(job["permissions"]["actions"], "read")
+                else:
                     self.assertNotIn("actions", job.get("permissions", {}))
 
     def test_image_resolution_and_linux_entrypoint_are_preserved(self):
@@ -135,23 +157,50 @@ class TorchciWorkflowTest(unittest.TestCase):
         self.assertIn(' --build-mode "${{ inputs.build-mode }}"', script)
         self.assertIn(' --editable "${{ inputs.editable }}"', script)
 
-    def test_editable_and_buck_cannot_opt_in_even_with_a_true_input(self):
-        expression = load_workflow("_unittest.yml")["jobs"]["linux"]["with"][
-            "upload-test-run-reports"
-        ][3:-2].strip()
-        for enabled in (False, True):
-            for tool in ("cmake", "buck2"):
-                for editable in ("false", "true"):
-                    with self.subTest(enabled=enabled, tool=tool, editable=editable):
-                        evaluated = (
-                            expression.replace(
-                                "inputs.upload-test-run-reports", repr(enabled)
-                            )
-                            .replace("inputs.build-tool", repr(tool))
-                            .replace("inputs.editable", repr(editable))
-                            .replace("&&", "and")
-                        )
-                        self.assertEqual(
-                            eval(evaluated, {"__builtins__": {}}, {}),
-                            enabled and tool == "cmake" and editable == "false",
-                        )
+    @unittest.skipUnless(
+        os.name != "nt" and shutil.which("bash"), "requires POSIX Bash"
+    )
+    def test_only_reporting_editable_jobs_set_the_test_config(self):
+        script = load_workflow("_unittest.yml")["jobs"]["linux"]["with"]["script"]
+        guard = (
+            "${{ inputs.upload-test-run-reports && inputs.build-tool == 'cmake' "
+            "&& inputs.editable == 'true' }}"
+        )
+        self.assertIn(guard, script)
+        with tempfile.TemporaryDirectory() as directory:
+            stub = Path(directory) / ".ci/scripts/unittest-linux.sh"
+            stub.parent.mkdir(parents=True)
+            stub.write_text(
+                '#!/bin/bash\nprintf "%s\\n%s\\n" "${TEST_CONFIG-unset}" "$*"\nexit 7\n',
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            env = dict(os.environ)
+            env.pop("TEST_CONFIG", None)
+            for enabled, tool, editable in product(
+                (False, True), ("cmake", "buck2"), ("true", "false")
+            ):
+                with self.subTest(enabled=enabled, tool=tool, editable=editable):
+                    tagged = enabled and tool == "cmake" and editable == "true"
+                    rendered = (
+                        script.replace(guard, str(tagged).lower())
+                        .replace("${{ inputs.build-tool }}", tool)
+                        .replace("${{ inputs.build-mode }}", "Debug")
+                        .replace("${{ inputs.editable }}", editable)
+                    )
+                    result = subprocess.run(
+                        ["bash", "-c", rendered],
+                        cwd=directory,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 7, result.stderr)
+                    self.assertEqual(
+                        result.stdout.splitlines(),
+                        [
+                            "editable" if tagged else "unset",
+                            f"--build-tool {tool} --build-mode Debug --editable {editable}",
+                        ],
+                    )

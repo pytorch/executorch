@@ -9,6 +9,9 @@
 
 #include <executorch/examples/models/muse-glimmer/runtime/prompt_preparation.h>
 #include <executorch/extension/llm/batching/executor.h>
+#include <executorch/extension/llm/cache/cache.h>
+
+#include <optional>
 
 namespace executorch::extension::llm {
 
@@ -24,6 +27,18 @@ struct MuseGlimmerBackendConfig {
   batching::Token bos_id = 200000;
   bool use_dflash = false;
   int dflash_n_draft = 0; // zero uses the exported maximum minus one
+  std::string native_device = "cpu"; // native: ggml "cpu" or "gpu"
+  std::string native_kv_dtype = "fp32"; // native: "fp32" or "fp16"
+  // CUDA: the KV storage expected on the full-attention layers, unset for the
+  // program's (CudaExecutorConfig::kv_storage), and how quantized layers are
+  // stored (CudaExecutorConfig::kv_quant_impl).
+  std::optional<cache::KVStorage> kv_storage;
+  cache::KVQuantImpl kv_quant_impl = cache::KVQuantImpl::Auto;
+  int native_cpu_threads = 0; // native: ggml CPU threads; 0 is ggml's default
+  // ggml diagnostic: dequantize weight-only kernels' weights to F32.
+  bool native_dequantize_weight_only_for_testing = false;
+  // Require F32 keys and values at off-graph attention, with storage unchanged.
+  bool native_f32_attention_kv_for_testing = false;
 };
 
 struct MuseGlimmerBackend {
