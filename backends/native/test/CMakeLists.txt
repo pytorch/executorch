@@ -160,6 +160,25 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
             $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
   )
 
+  # The engine contract (runtime/engine) on ggml's CPU backend.
+  add_executable(
+    native_ggml_engine_contract_test runtime/engine/test_engine_contract.cpp
+                                     runtime/ggml/ggml_contract_engine.cpp
+  )
+  target_link_libraries(
+    native_ggml_engine_contract_test
+    PRIVATE native_ggml_engine native_graph_schema ggml GTest::gtest_main
+  )
+  add_dependencies(native_ggml_engine_contract_test native_graph_schema_gen)
+  add_test(NAME native_ggml_engine_contract_test
+           COMMAND native_ggml_engine_contract_test
+  )
+  target_compile_options(
+    native_ggml_engine_contract_test
+    PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
+            $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
+  )
+
   if(TARGET native_batching)
     # Skips unless ET_NATIVE_BATCHING_PTN names the output of
     # llm/batching/export_toy_llm.py.
