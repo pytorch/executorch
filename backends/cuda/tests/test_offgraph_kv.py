@@ -11,7 +11,6 @@ import unittest
 import unittest.mock
 
 import torch
-from torch._inductor import compile_fx
 
 # The very functions the lowering pass traces and splices into the graph, so a
 # passing test cannot agree with a decomposition the pass does not emit.
@@ -33,9 +32,7 @@ from executorch.backends.cuda.passes.lower_offgraph_kv import (
     ring_attention_mask,
     ring_physical_capacity,
 )
-from executorch.backends.cuda.triton.kernels.quant_kv import (
-    q4_gs32_zpf16_kv_packed_dim,
-)
+from executorch.backends.cuda.triton.kernels.quant_kv import q4_gs32_zpf16_kv_packed_dim
 from executorch.exir import EdgeCompileConfig, to_edge, to_edge_transform_and_lower
 from executorch.exir.backend.compile_spec_schema import CompileSpec
 from executorch.exir.dialects._ops import ops as exir_ops
@@ -49,6 +46,7 @@ from executorch.extension.llm.cache.reference_cache import (
 # Importing the op module registers kvcache::update_and_attend and exposes the
 # registry the eager implementation reads its cache from.
 from executorch.extension.llm.cache.update_and_attend import REGISTRY
+from torch._inductor import compile_fx
 
 # The module, not the op the package re-exports under the same name: the tests
 # spy on which kernel its dispatch launches.
