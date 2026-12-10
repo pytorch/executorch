@@ -32,6 +32,9 @@ $if WEIGHT_STORAGE == "buffer":
 
 #define WGS ${WGS}
 
+$if ADRENO_GEMV:
+  #define ADRENO_GEMV
+
 layout(std430) buffer;
 
 $if DYNAMIC_QUANT_VARIANT:
@@ -71,6 +74,88 @@ ${layout_declare_spec_const(C, "int", "K4_per_group", "0")}
 #include "tile_utils/linear_fp_output_tile_store.glslh"
 #include "tile_utils/linear_fp_bias_load.glslh"
 
+#ifdef ADRENO_GEMV
+shared vec4 partial_sums[WGS][TILE_N4];
+
+void main() {
+  const int lid = int(gl_LocalInvocationID.x);
+  const int n8_start = int(linear_idx_from_gid() / gl_WorkGroupSize.x) * TILE_N8;
+  const int n4_start = mul_2(n8_start);
+  const int K4 = div_up_4(input_sizes.x);
+  const int N4 = div_up_4(output_sizes.x);
+  const int N8 = div_up_8(output_sizes.x);
+
+  if (mul_8(n8_start) >= output_sizes.x) {
+    return;
+  }
+
+  vec4 acc[TILE_N4];
+  vec4 scales[TILE_N4];
+  [[unroll]] for (int i = 0; i < TILE_N4; ++i) {
+    acc[i] = vec4(0.0);
+    scales[i] = vec4(0.0);
+  }
+
+  int cur_group_idx = -1;
+  for (int k4 = lid; k4 < K4; k4 += WGS) {
+    const int group_idx = k4 / K4_per_group;
+    if (group_idx != cur_group_idx) {
+      [[unroll]] for (int i = 0; i < TILE_N4; ++i) {
+        scales[i] = vec4(
+            t_weight_scales[group_idx * N4 + min(n4_start + i, N4 - 1)]);
+      }
+      cur_group_idx = group_idx;
+    }
+
+    const vec4 x = vec4(load_input_x4(k4, 0, K4));
+    // Packed weights contain q + 8; share the offset term across outputs.
+    const float x_sum8 = 8.0 * (x.x + x.y + x.z + x.w);
+    [[unroll]] for (int n8 = 0; n8 < TILE_N8; ++n8) {
+      const ivec4 w = load_int4_weight_block(
+          k4, min(n8_start + n8, N8 - 1), K4);
+      vec4 dot_lo = vec4(0.0);
+      vec4 dot_hi = vec4(0.0);
+      [[unroll]] for (int k4i = 0; k4i < 4; ++k4i) {
+        dot_lo = fma(vec4((w >> (8 * k4i)) & 0xF), vec4(x[k4i]), dot_lo);
+        dot_hi = fma(vec4((w >> (8 * k4i + 4)) & 0xF), vec4(x[k4i]), dot_hi);
+      }
+      acc[mul_2(n8)] =
+          fma(scales[mul_2(n8)], dot_lo - x_sum8, acc[mul_2(n8)]);
+      acc[mul_2(n8) + 1] =
+          fma(scales[mul_2(n8) + 1], dot_hi - x_sum8, acc[mul_2(n8) + 1]);
+    }
+  }
+
+  [[unroll]] for (int i = 0; i < TILE_N4; ++i) {
+    partial_sums[lid][i] = acc[i];
+  }
+  memoryBarrierShared();
+  barrier();
+  for (int stride = WGS / 2; stride > 0; stride /= 2) {
+    if (lid < stride) {
+      [[unroll]] for (int i = 0; i < TILE_N4; ++i) {
+        partial_sums[lid][i] += partial_sums[lid + stride][i];
+      }
+    }
+    memoryBarrierShared();
+    barrier();
+  }
+  if (lid != 0) {
+    return;
+  }
+
+  FPOutTile out_tile;
+  [[unroll]] for (int i = 0; i < TILE_N4; ++i) {
+    out_tile.data[0][i] = VEC4_T(partial_sums[0][i]);
+  }
+  if (apply_bias > 0) {
+    FPPerOutChannelParams bias_tile;
+    load_bias_tile(bias_tile, n4_start);
+    add_bias_to_out_tile(out_tile, bias_tile);
+  }
+  write_output_tile_with_checks(out_tile, n4_start, 0, N4, 1);
+}
+#else
 shared FPOutTile partial_sums[WGS];
 
 void main() {
@@ -152,3 +237,4 @@ void main() {
     write_output_tile_with_checks(out_tile, n4, 0, N4, 1);
   }
 }
+#endif // ADRENO_GEMV

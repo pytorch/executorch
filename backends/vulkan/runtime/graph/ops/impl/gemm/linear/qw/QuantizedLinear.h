@@ -40,6 +40,15 @@ void resize_linear_qw_node(
     const std::vector<ArgGroup>& args,
     const std::vector<ValueRef>& extra_args);
 
+constexpr int64_t kAdrenoQ4gswGemvMinNHalf = 2048;
+
+bool can_use_adreno_q4gsw_gemv(ComputeGraph* graph, const ValueRef out);
+
+vkapi::ShaderInfo pick_linear_qw_shader(
+    ComputeGraph* graph,
+    const std::vector<ArgGroup>& args,
+    const std::vector<ValueRef>& resize_args);
+
 GlobalWorkGrid quantized_linear_gwg(
     ComputeGraph* graph,
     const vkapi::ShaderInfo& shader,
