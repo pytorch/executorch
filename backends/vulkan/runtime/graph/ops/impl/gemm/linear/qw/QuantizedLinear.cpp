@@ -63,6 +63,19 @@ static CoopmatTileDims coopmat_tile_dims(const std::string& kernel_name) {
   return {kCoopmatTileM, kCoopmatTileN, kCoopmatTileK, kCoopmatInvocations};
 }
 
+bool can_use_adreno_q4gsw_gemv(ComputeGraph* graph, const ValueRef out) {
+  const auto* adapter = graph->context()->adapter_ptr();
+  const bool limits_ok = adapter->max_compute_workgroup_size()[0] >= 128u &&
+      adapter->max_compute_workgroup_invocations() >= 128u;
+  const auto& forced = graph->graphconfig().adreno_q4gsw_gemv_override;
+  if (forced.has_value()) {
+    return *forced && limits_ok;
+  }
+  return graph->device_is_adreno() && limits_ok &&
+      (graph->dtype_of(out) != vkapi::kHalf ||
+       graph->size_at<int64_t>(-1, out) >= kAdrenoQ4gswGemvMinNHalf);
+}
+
 GlobalWorkGrid quantized_linear_gwg(
     ComputeGraph* graph,
     const vkapi::ShaderInfo& shader,
@@ -116,6 +129,12 @@ GlobalWorkGrid quantized_linear_gwg(
   const uint32_t num_N_tiles = utils::div_up(N, N_per_tile);
   const uint32_t num_M_tiles = utils::div_up(M, M_per_tile);
 
+  if (shader.kernel_name.find("q4gsw_coop_adreno") != std::string::npos) {
+    return GlobalWorkGrid(
+        {num_N_tiles * 128u, num_M_tiles, 1u},
+        kTiledWorkGrid,
+        LocalWorkGroup(128u, 1u, 1u));
+  }
   // Otherwise, each output tile contains 4 columns and 4 rows
   if (shader.kernel_name.find("_coop") != std::string::npos) {
     return GlobalWorkGrid(
@@ -250,7 +269,8 @@ vkapi::ShaderInfo pick_linear_qw_shader(
   }
 
   if (weight_is_4bit && is_gemv_case) {
-    kernel_name += "_coop";
+    kernel_name +=
+        can_use_adreno_q4gsw_gemv(graph, output) ? "_coop_adreno" : "_coop";
   } else if (
       weight_is_4bit &&
       (graph->device_is_mali() ||
@@ -558,7 +578,10 @@ void quantized_linear_impl(
   // Use weight only quantized linear if at least one is true:
   // 1. Device does not support int8 dot product
   // 2. Input is not quantized
-  if (!graph.can_use_int8_dot_product() ||
+  const bool force_dqa_gemv = input_quant_config.is_dynamic &&
+      is_gemv(&graph, fp_input) &&
+      graph.graphconfig().adreno_q4gsw_gemv_override.has_value();
+  if ((!graph.can_use_int8_dot_product() && !force_dqa_gemv) ||
       graph.graphconfig().force_narrow_int4_tile ||
       input_quant_config.granularity == kNoQuantization) {
     add_linear_qw_node(
