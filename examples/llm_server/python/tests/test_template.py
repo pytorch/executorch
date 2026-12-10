@@ -170,6 +170,8 @@ def test_native_template_selection_and_profile_isolation(tokenizer_dir):
         {"model_identity": None},
         {"tool_use_instruction": " \t"},
         {"tool_schema_role": "assistant"},
+        {"tool_preamble": " \n"},
+        {"tool_recipient_order": "descending"},
         {"developer_identity": "Catalog assistant."},
         {"tool_schema_role": "system", "developer_identity": "Catalog assistant."},
     ],

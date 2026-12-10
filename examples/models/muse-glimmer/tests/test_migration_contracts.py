@@ -350,11 +350,51 @@ def test_developer_scope_has_one_tool_owner(start):
     assert generation == "<|start|>assistant"
 
 
+@pytest.mark.parametrize("role", ["system", "developer"])
+@pytest.mark.parametrize("sorted_guide", [False, True])
+def test_tool_profile_preamble_and_order(role, sorted_guide):
+    from executorch.examples.llm_server.python.protocol import ChatMessage
+
+    profile = {
+        "tool_preamble": "Catalog {{ label }}.",
+        "tool_use_instruction": "Check before citing.",
+        "tool_schema_role": role,
+    }
+    if sorted_guide:
+        profile["tool_recipient_order"] = "sorted"
+    template = _bundled_template(system_profile=profile, preserve_tool_names=True)
+    names = ["zoo.one", "alpha", "Bee.find", "zoo.two"]
+    tools = [
+        {"type": "function", "function": {"name": name, "parameters": {}}}
+        for name in names
+    ]
+    messages = [ChatMessage(role="user", content="Which exhibit?")]
+    prompt = template.render(messages, tools=tools)
+    frames = prompt.split("<|eot|>")
+    owner = frames[0 if role == "system" else 1]
+    assert owner.startswith(f"<|start|>{role}<|message|>")
+    assert prompt.count(profile["tool_preamble"]) == 1
+    assert profile["tool_preamble"] + "\n\nIn this environment" in owner
+    assert "</atem:function_calls>\n\n" + profile["tool_use_instruction"] in owner
+    schemas = owner.split("// Function schemas\n")[1].split("\n\n")[0]
+    assert [json.loads(line)["name"] for line in schemas.splitlines()] == names
+    recipients = (
+        ['"Bee.*"', '"alpha"', '"zoo.*"']
+        if sorted_guide
+        else ['"zoo.*"', '"alpha"', '"Bee.*"']
+    )
+    if role == "system":
+        recipients = ['"self"', *recipients, '"user"']
+    assert owner.endswith(", ".join(recipients) + ".")
+    assert profile["tool_preamble"] not in template.render(messages)
+
+
 @pytest.mark.parametrize("hidden", ["none", "absent"])
 def test_developer_scope_without_active_tools(hidden):
     template = _bundled_template(
         system_profile={
             "tool_schema_role": "developer",
+            "tool_preamble": "Start the catalog workflow.",
             "tool_use_instruction": "Use the listed tools.",
         }
     )
@@ -371,6 +411,7 @@ def test_developer_scope_without_active_tools(hidden):
     for marker in (
         "// Function schemas",
         "<atem:",
+        "Start the catalog workflow.",
         "Use the listed tools.",
         "# Additional valid recipients:",
     ):

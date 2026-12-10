@@ -50,6 +50,9 @@
     {{- '</atem:invoke>\n</atem:function_calls>' -}}
 {%- endmacro -%}
 {%- macro render_tool_defs(tools) -%}
+    {%- if profile.tool_preamble is defined -%}
+        {{- profile.tool_preamble ~ '\n\n' -}}
+    {%- endif -%}
     {{- 'In this environment you have access to a set of tools you can use to answer the user\'s question.\n\n' -}}
     {{- 'You can invoke a function by writing a "<atem:function_calls>" block like the following:\n' -}}
     {{- '<atem:function_calls>\n<atem:invoke name="$FUNCTION_NAME">\n<atem:parameter name="$PARAMETER_NAME">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\n' -}}
@@ -95,22 +98,21 @@
     {{- 'Reasoning strength: ' + rs + '.' -}}
 {%- endmacro -%}
 {%- macro render_system_meta(tools, additional_only=false) -%}
-    {%- set rns = namespace(recipients=[] if additional_only else ['"self"']) -%}
-    {%- if tools -%}
-        {%- for tool in tools -%}
-            {%- set fn = tool.function if tool.function is defined else tool -%}
-            {%- set name = fn.name.split('.')[0] ~ '.*' if '.' in fn.name else fn.name -%}
-            {%- set recipient = name | tojson -%}
-            {%- if recipient not in rns.recipients -%}
-                {%- set rns.recipients = rns.recipients + [recipient] -%}
-            {%- endif -%}
-        {%- endfor -%}
+    {%- set rns = namespace(names=[]) -%}
+    {%- for tool in tools or [] -%}
+        {%- set fn = tool.function if tool.function is defined else tool -%}
+        {%- set name = fn.name.split('.')[0] ~ '.*' if '.' in fn.name else fn.name -%}
+        {%- if name not in rns.names -%}
+            {%- set rns.names = rns.names + [name] -%}
+        {%- endif -%}
+    {%- endfor -%}
+    {%- if profile.tool_recipient_order | default('declaration') == 'sorted' -%}
+        {%- set rns.names = rns.names | sort(case_sensitive=true) -%}
     {%- endif -%}
     {%- if additional_only -%}
-        {{- '# Additional valid recipients: ' ~ rns.recipients | join(', ') ~ '.' -}}
+        {{- '# Additional valid recipients: ' ~ rns.names | map('tojson') | join(', ') ~ '.' -}}
     {%- else -%}
-        {%- set rns.recipients = rns.recipients + ['"user"'] -%}
-        {{- '# Valid recipients: ' ~ rns.recipients | join(', ') ~ '.' -}}
+        {{- '# Valid recipients: ' ~ (['self'] + rns.names + ['user']) | map('tojson') | join(', ') ~ '.' -}}
     {%- endif -%}
 {%- endmacro -%}
 {%- set developer_scope = profile.tool_schema_role | default('system') == 'developer' -%}

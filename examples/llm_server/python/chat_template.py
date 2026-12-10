@@ -63,6 +63,8 @@ def _validated_system_profile(profile: Any) -> dict[str, str]:
             "tool_use_instruction",
             "tool_schema_role",
             "developer_identity",
+            "tool_preamble",
+            "tool_recipient_order",
         ):
             raise ValueError(f"unknown system profile field: {key!r}")
         if not isinstance(value, str) or not value.strip():
@@ -75,6 +77,13 @@ def _validated_system_profile(profile: Any) -> dict[str, str]:
     if "developer_identity" in profile and role != "developer":
         raise ValueError(
             "system profile developer_identity requires tool_schema_role='developer'"
+        )
+    if profile.get("tool_recipient_order", "declaration") not in (
+        "declaration",
+        "sorted",
+    ):
+        raise ValueError(
+            "system profile tool_recipient_order must be 'declaration' or 'sorted'"
         )
     return dict(profile)
 

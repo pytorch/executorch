@@ -278,6 +278,12 @@ For templates that support it, an operator can set `tool_schema_role` to
 placement. These are rendering hints for templates that support them; the
 request's tool list and validation are unchanged.
 
+`tool_preamble` supplies literal text before the tool definitions, distinct from
+`tool_use_instruction` after them. `tool_recipient_order` may be `"declaration"`
+(the default) or `"sorted"` (case-sensitive). This orders the tool names in the
+recipient guide, not the schemas, tool calls, or tool results. The bundled Muse
+Glimmer template supports both fields in either role.
+
 A template can read these strings from `server_system_profile`; it controls
 whether and where they appear. Neither the profile nor the template is chosen
 from `chat_template_kwargs` on a request. This configures prompt text, not tool
