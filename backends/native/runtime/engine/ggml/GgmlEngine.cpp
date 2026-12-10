@@ -171,7 +171,34 @@ std::unique_ptr<GgmlEngineContext> GgmlEngineHost::create_ggml_context_impl(
       std::move(package),
       std::move(effective),
       std::move(installed),
-      kv_cache));
+      kv_cache,
+      impl_.get()));
+}
+
+std::unique_ptr<EngineContext> GgmlEngineHost::create_context_sharing_constants(
+    std::shared_ptr<const Program> program,
+    std::shared_ptr<const Package> package,
+    const EngineContextOptions& options,
+    SharedConstantCandidates candidates) {
+  std::unique_ptr<GgmlEngineContext> context =
+      create_ggml_context(std::move(program), std::move(package), options);
+  if (candidates.keys.empty()) {
+    return context;
+  }
+  // Only this host lends GgmlSharedConstants with its identity.
+  if (candidates.source == nullptr ||
+      candidates.source->host() != impl_.get()) {
+    if (candidates.policy == SharePolicy::kRequired) {
+      throw std::invalid_argument(
+          impl_->name +
+          (candidates.source == nullptr
+               ? ": the shared constants name no source"
+               : ": shared constants come from another engine host"));
+    }
+    return context;
+  }
+  context->share_constants(candidates);
+  return context;
 }
 
 struct GgmlEngineContext::Impl {
@@ -185,6 +212,9 @@ struct GgmlEngineContext::Impl {
   // Keeps the cache kv_cache points into alive.
   std::shared_ptr<executorch::extension::llm::cache::Cache> cache;
   GgmlKvCache kv_cache;
+  const void* host = nullptr;
+  // The package export_constants lends, which the context also holds.
+  std::shared_ptr<const Package> package;
   size_t materialized_constant_bytes = 0;
   size_t heap_copied_constant_bytes = 0;
   size_t f16_kv_cache_bytes = 0;
@@ -196,12 +226,15 @@ GgmlEngineContext::GgmlEngineContext(
     std::shared_ptr<const Package> package,
     GgmlEngineOptions options,
     std::shared_ptr<executorch::extension::llm::cache::Cache> cache,
-    GgmlKvCache kv_cache)
-    : EngineContext(std::move(program), std::move(package)),
+    GgmlKvCache kv_cache,
+    const void* host)
+    : EngineContext(std::move(program), package),
       impl_(std::make_unique<Impl>(
           std::move(options),
           std::move(cache),
           kv_cache)) {
+  impl_->host = host;
+  impl_->package = std::move(package);
   // A method that only reads a key another method writes still binds the
   // shared storage.
   for (const std::string& name : this->program().method_names()) {
@@ -211,6 +244,34 @@ GgmlEngineContext::GgmlEngineContext(
       if (binding.mutated && !binding.key.empty()) {
         impl_->state.keys.insert(binding.key);
       }
+    }
+  }
+}
+
+void GgmlEngineContext::share_constants(
+    const SharedConstantCandidates& candidates) {
+  const auto& shared =
+      static_cast<const GgmlSharedConstants&>(*candidates.source);
+  const bool required = candidates.policy == SharePolicy::kRequired;
+  impl_->state.share_required = required;
+  for (const auto& [local_key, source_key] : candidates.keys) {
+    std::string refusal = unshareable_constant(
+        shared, source_key, package(), impl_->state.methods, local_key);
+    // Keys aliasing one stored constant may each name the same source.
+    if (refusal.empty()) {
+      const GgmlContextState::Lent& lent = shared.constants.at(source_key);
+      const auto [borrowed, added] = impl_->state.borrowed.emplace(
+          package().constant_info(local_key)->owner,
+          GgmlContextState::Borrowed{
+              .held = lent.tensor, .tensor = lent.tensor, .plan = lent.plan});
+      if (!added && borrowed->second.held != lent.tensor) {
+        refusal = "its stored constant is a candidate for another";
+      }
+    }
+    if (!refusal.empty() && required) {
+      throw std::invalid_argument(
+          "ggml: cannot share '" + source_key + "' as '" + local_key +
+          "': " + refusal);
     }
   }
 }
@@ -267,6 +328,20 @@ size_t GgmlEngineContext::compute_buffer_allocations() const {
 
 size_t GgmlEngineContext::materialized_constant_bytes() const {
   return impl_->materialized_constant_bytes;
+}
+
+size_t GgmlEngineContext::deduped_constant_bytes() const {
+  return impl_->state.deduped_bytes;
+}
+
+std::vector<std::string> GgmlEngineContext::shared_constant_keys() const {
+  return {impl_->state.shared_keys.begin(), impl_->state.shared_keys.end()};
+}
+
+std::shared_ptr<const SharedConstants> GgmlEngineContext::export_constants(
+    const std::vector<std::string>& data_keys) const {
+  return export_ggml_constants(
+      impl_->state, impl_->package, impl_->host, data_keys);
 }
 
 size_t GgmlEngineContext::heap_copied_constant_bytes() const {

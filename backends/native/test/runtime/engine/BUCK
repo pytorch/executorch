@@ -1,0 +1,26 @@
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
+load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
+
+oncall("executorch")
+
+# The engine contract: the cases every engine meets for each optional engine
+# API feature it declares, or refuses as documented. Each engine's contract
+# test adds the library that defines contract_engine().
+fbcode_target(
+    _kind = runtime.cxx_library,
+    name = "engine_contract",
+    srcs = ["test_engine_contract.cpp"],
+    exported_headers = ["EngineContract.h"],
+    link_whole = True,
+    undefined_symbols = True,
+    visibility = ["//executorch/backends/native/test/..."],
+    exported_deps = ["//executorch/backends/native/runtime/engine:engine"],
+    deps = [
+        "//executorch/backends/native/runtime/deserialize:owned_bytes",
+        "//executorch/backends/native/runtime/deserialize:package",
+        "//executorch/backends/native/runtime/deserialize:package_test_data",
+        "//executorch/backends/native/test/runtime:test_program",
+        "//executorch/runtime/platform:platform",
+    ],
+    external_deps = ["gtest"],
+)
