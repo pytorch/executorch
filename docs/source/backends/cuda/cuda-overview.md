@@ -18,7 +18,7 @@ Below are the requirements for running a CUDA-delegated ExecuTorch model:
 - **Hardware**: NVIDIA GPU with compute capability 8.0 (Ampere) or newer. This is the floor the
   prebuilt packages are built for.
 - **CUDA**: 13 for the prebuilt packages. On Linux they bring the CUDA runtime with them. On
-  Windows it comes from a CUDA 13 toolkit install. A build from source needs CUDA 13.2 or 13.4.
+  Windows it comes from a CUDA 13 toolkit install. A build from source needs CUDA 13.2, 13.4, or 13.5.
 - **Operating System**: Linux, or Windows from C++ for programs exported on Linux (see
   [CUDA on Windows](../../using-executorch-cpp.md#cuda-on-windows))
 - **Drivers**: An NVIDIA driver that supports the CUDA version you use: CUDA 13 for the prebuilt
