@@ -10,6 +10,8 @@
 
 #include <executorch/backends/vulkan/runtime/api/api.h>
 
+#include <optional>
+
 namespace vkcompute {
 
 struct GraphConfig final {
@@ -43,6 +45,11 @@ struct GraphConfig final {
   // output tile that is otherwise chosen only on Mali, so the variant can be
   // exercised on any GPU.
   bool force_narrow_int4_tile = false;
+
+  // Testing/debugging only: force the Adreno (true) or legacy (false) GEMV
+  // shader, bypassing the fp16 shape gate but not hardware workgroup limits.
+  // Forced dynamic-activation routing is decode-only without int8 dot product.
+  std::optional<bool> adreno_q4gsw_gemv_override = std::nullopt;
 
   // Execution properties that determine specifics re: how command buffer
   // submission is handled, etc. 0 means this field is not set.

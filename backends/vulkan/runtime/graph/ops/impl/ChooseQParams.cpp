@@ -50,13 +50,27 @@ GlobalWorkGrid pick_choose_qparams_per_row_gwg(
       LocalWorkGroup(64u, 1u, 1u));
 }
 
+GlobalWorkGrid pick_choose_qparams_for_linear_gwg(
+    ComputeGraph* graph,
+    const vkapi::ShaderInfo& shader,
+    const std::vector<ArgGroup>& args,
+    const std::vector<ValueRef>& resize_args) {
+  const ValueRef input = args.at(1).refs.at(0);
+  if (graph->dim_of(input) == 2 && graph->size_at<uint32_t>(-2, input) == 1u) {
+    return GlobalWorkGrid(
+        {0u, 0u, 0u}, kTiledWorkGrid, LocalWorkGroup(64u, 1u, 1u));
+  }
+  return pick_choose_qparams_per_row_gwg(graph, shader, args, resize_args);
+}
+
 void add_choose_qparams_per_row_node(
     ComputeGraph& graph,
     const ValueRef& input,
     const ValueRef& quant_min,
     const ValueRef& quant_max,
     const ValueRef& input_scales,
-    const ValueRef& input_zps) {
+    const ValueRef& input_zps,
+    const bool skip_gemv = false) {
   int32_t quant_min_val = -128;
   int32_t quant_max_val = 127;
 
@@ -89,7 +103,8 @@ void add_choose_qparams_per_row_node(
   graph.execute_nodes().emplace_back(new DynamicDispatchNode(
       graph,
       VK_KERNEL_FROM_STR(kernel_name),
-      pick_choose_qparams_per_row_gwg,
+      skip_gemv ? pick_choose_qparams_for_linear_gwg
+                : pick_choose_qparams_per_row_gwg,
       pick_required_lwg,
       // Inputs and Outputs
       {{{input_scales, input_zps}, vkapi::kWrite}, {input, vkapi::kRead}},
@@ -131,9 +146,10 @@ bool can_use_choose_qparams_per_row(
   return true;
 }
 
-void choose_qparams_affine_impl(
+void add_choose_qparams_affine_node(
     ComputeGraph& graph,
-    const std::vector<ValueRef>& args) {
+    const std::vector<ValueRef>& args,
+    const bool skip_gemv) {
   size_t arg_idx = 0;
   size_t last_arg_idx = args.size() - 1;
   const ValueRef input = args[arg_idx++];
@@ -168,10 +184,28 @@ void choose_qparams_affine_impl(
   if (can_use_choose_qparams_per_row(
           graph, input, block_size, zero_point_out)) {
     return add_choose_qparams_per_row_node(
-        graph, input, quant_min, quant_max, scale_out, zero_point_out);
+        graph,
+        input,
+        quant_min,
+        quant_max,
+        scale_out,
+        zero_point_out,
+        skip_gemv);
   }
 
   VK_THROW("Unsupported input case for choose_qparams_affine");
+}
+
+void choose_qparams_affine_impl(
+    ComputeGraph& graph,
+    const std::vector<ValueRef>& args) {
+  add_choose_qparams_affine_node(graph, args, false);
+}
+
+void choose_qparams_affine_for_linear(
+    ComputeGraph& graph,
+    const std::vector<ValueRef>& args) {
+  add_choose_qparams_affine_node(graph, args, true);
 }
 
 void choose_qparams_per_row(
@@ -195,6 +229,9 @@ REGISTER_OPERATORS {
   // TorchAO affine choose_qparams operators
   VK_REGISTER_OP(
       torchao.choose_qparams_affine.default, choose_qparams_affine_impl);
+  VK_REGISTER_OP(
+      et_vk.choose_qparams_affine_for_linear.default,
+      choose_qparams_affine_for_linear);
 }
 
 } // namespace vkcompute

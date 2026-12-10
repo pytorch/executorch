@@ -1571,7 +1571,8 @@ void cpu_flash_attention(
       // dst <- dst / sum[row]
       // reorder MHA output with strides
       for (int64_t row = 0; row < qBlockSize; ++row) {
-        accum_t sum_reciprocal = 1 / qk_sum_data[row];
+        const accum_t sum_reciprocal =
+            qk_sum_data[row] == 0 ? accum_t(0) : accum_t(1) / qk_sum_data[row];
         scalar_t* out_row = out_data + i * oStrideB + j * oStrideH +
             m * oStrideM + row * oStrideM;
         const accum_t* dst_row = dst_data + row * headSize;
