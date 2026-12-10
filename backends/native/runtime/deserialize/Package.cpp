@@ -54,6 +54,9 @@ std::unordered_map<std::string, std::string> parse_aliases(
       throw std::runtime_error(
           "package: alias key is reserved by safetensors: " + key);
     }
+    if (key.starts_with(SafeTensorsReader::kPaddingPrefix)) {
+      throw std::runtime_error("package: alias key names padding: " + key);
+    }
     // An owner is always a real safetensors entry and an alias is never one, so
     // resolution stays a single lookup. Enforce both rather than trusting it.
     if (tensors.find(owner) == nullptr) {
@@ -111,6 +114,14 @@ bool is_metadata_int(const Json& value) {
 
 } // namespace
 
+void check_little_endian_host(std::endian host) {
+  if (host != std::endian::little) {
+    throw std::runtime_error(
+        "package: PTN data is little-endian; big-endian hosts are not "
+        "supported yet");
+  }
+}
+
 bool Package::looks_like_package(ByteSpan bytes) {
   // Every zip record signature begins "PK"; a bare .ptg starts with a
   // flatbuffer root offset followed by "NPTG" at offset 4, so this cannot
@@ -122,6 +133,7 @@ Package::Package()
     : id_(next_package_id.fetch_add(1, std::memory_order_relaxed)) {}
 
 Package Package::load(OwnedBytes bytes) {
+  check_little_endian_host();
   Package out;
   out.archive_bytes_ = std::make_shared<const OwnedBytes>(std::move(bytes));
   if (out.archive_bytes_->span().size() > detail::kMaxPackageBytes) {
@@ -133,6 +145,7 @@ Package Package::load(OwnedBytes bytes) {
 }
 
 Package Package::load(const std::string& path) {
+  check_little_endian_host();
   std::optional<OwnedBytes> mapped;
   try {
     mapped = OwnedBytes::from_file(path, true, detail::kMaxPackageBytes);
@@ -162,6 +175,8 @@ Package& Package::operator=(Package&& other) noexcept {
     tensor_data_offset_ = other.tensor_data_offset_;
     aliases_ = std::move(other.aliases_);
     metadata_ = std::move(other.metadata_);
+    annotations_ = std::move(other.annotations_);
+    annotations_size_ = other.annotations_size_;
   }
   return *this;
 }
@@ -226,6 +241,12 @@ void Package::load_metadata() {
     const std::vector<uint8_t> metadata = zip_->read(kMetadataEntry);
     metadata_.assign(metadata.begin(), metadata.end());
     parse_metadata(metadata_);
+  }
+
+  annotations_size_ = zip_->member_size(kAnnotationsEntry);
+  if (annotations_size_ && *annotations_size_ <= detail::kMaxJsonBytes) {
+    const std::vector<uint8_t> annotations = zip_->read(kAnnotationsEntry);
+    annotations_.assign(annotations.begin(), annotations.end());
   }
 }
 
@@ -336,7 +357,8 @@ void Package::verify() const {
   if (tensors_) {
     zip_->verify(kSafeTensorsEntry);
   }
-  for (const char* member : {kAliasesEntry, kMetadataEntry}) {
+  for (const char* member :
+       {kAliasesEntry, kMetadataEntry, kAnnotationsEntry}) {
     if (zip_->member_size(member)) {
       zip_->verify(member);
     }

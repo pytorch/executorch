@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from typing import Optional, Tuple
+from typing import Mapping, Optional, Sequence
 
 import torch
 from executorch.examples.qualcomm.oss_scripts.llama.inference.decoder import (
@@ -35,21 +35,19 @@ class ModelInference:
         decoder_module: torch.nn.Module,
         input_ids: torch.Tensor,
         attn_mask: Optional[AttentionMask] = None,
-        hidden_states: Tuple[torch.Tensor, ...] = (),
+        hidden_states: Mapping[str, Sequence[torch.Tensor]] | None = None,
         tok_embedding: Optional[torch.nn.Module] = None,
-        encoder_module: Optional[torch.nn.Module] = None,
-        encoder_inputs: Optional[torch.Tensor] = None,
+        encoder_modules: Mapping[str, torch.nn.Module] | None = None,
+        encoder_inputs: Mapping[str, Sequence[torch.Tensor]] | None = None,
     ) -> torch.Tensor:
-        # If pre-computed hidden_states are not provided but an encoder is available, run it.
-        if (
-            not hidden_states
-            and self.encoder is not None
-            and encoder_module is not None
-        ):
-            outputs = []
-            for data in encoder_inputs:
-                outputs.append(self.encoder.predict_step(encoder_module, data))
-            hidden_states = tuple(outputs)
+        if not hidden_states and self.encoder is not None and encoder_modules:
+            hidden_states = {
+                modality: tuple(
+                    self.encoder.predict_step(module, data)
+                    for data in (encoder_inputs or {}).get(modality, ())
+                )
+                for modality, module in encoder_modules.items()
+            }
         return self.decoder.predict_step(
             decoder_module,
             input_ids,

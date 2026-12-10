@@ -912,6 +912,33 @@ class EthosUPipelineINTBase(BasePipeline, Generic[T]):
                 inputs=self.test_data,
             )
 
+    def expect_portable_ops(self, ops: Sequence[str], n_expected_delegates: int):
+        """Check a mixed graph and execute it with the portable-kernel runner.
+
+        Args:
+            ops (Sequence[str]): Edge operators expected outside delegates.
+            n_expected_delegates (int): Expected number of delegate calls.
+
+        """
+        self.tester.use_portable_ops = True
+        if self.has_stage("check_not.exir"):
+            self.change_args(
+                "check_not.exir", [op for op in self.exir_ops if op not in ops]
+            )
+        self.change_args(
+            "check_count.exir",
+            {"torch.ops.higher_order.executorch_call_delegate": n_expected_delegates},
+        )
+        self.add_stage_after(
+            "to_edge_transform_and_lower",
+            self.tester.check,
+            list(ops),
+            suffix="portable",
+        )
+        # Portable operators retain quantize/dequantize boundaries.
+        if self.has_stage("check_not.quant_nodes"):
+            self.pop_stage("check_not.quant_nodes")
+
 
 class EthosU55PipelineINT(EthosUPipelineINTBase, Generic[T]):
     """Lowers a graph to u55 INT TOSA spec and tests it on the Corstone300 FVP,

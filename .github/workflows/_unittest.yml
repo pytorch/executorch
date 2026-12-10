@@ -48,9 +48,13 @@ jobs:
       submodules: 'recursive'
       ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       timeout: ${{ inputs.linux-timeout }}
-      upload-test-run-reports: ${{ inputs.upload-test-run-reports && inputs.build-tool == 'cmake' && inputs.editable != 'true' }}
+      upload-test-run-reports: ${{ inputs.upload-test-run-reports && inputs.build-tool == 'cmake' }}
       script: |
         set -eux
+        # Keep editable installs separate from other runs of the same tests in HUD.
+        if [[ "${{ inputs.upload-test-run-reports && inputs.build-tool == 'cmake' && inputs.editable == 'true' }}" == 'true' ]]; then
+          export TEST_CONFIG=editable
+        fi
         .ci/scripts/unittest-linux.sh --build-tool "${{ inputs.build-tool }}" --build-mode "${{ inputs.build-mode }}" --editable "${{ inputs.editable }}"
 
   macos:

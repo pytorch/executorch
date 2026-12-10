@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import copy
+import math
 
 import pytest
 import torch
@@ -15,6 +16,8 @@ from executorch.backends.espressif import (
     to_espnn_edge,
 )
 from executorch.backends.espressif.passes import EspPassManager
+from executorch.backends.espressif.scratch import get_scratch_queries
+from executorch.backends.espressif.target import EspKernelMode, EspTarget
 from executorch.backends.espressif.test.tester import EspRunPasses, EspTester
 from executorch.backends.test.harness.stages import Quantize
 from executorch.backends.transforms.fused_quant.graph_utils import (
@@ -23,6 +26,7 @@ from executorch.backends.transforms.fused_quant.graph_utils import (
 )
 from executorch.exir import to_edge, to_edge_transform_and_lower
 from executorch.exir._serialize._program import deserialize_pte_binary
+from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.export import export
 
 
@@ -50,6 +54,17 @@ class MultiplyWithConstants(torch.nn.Module):
 
     def forward(self, input, y):
         return input * y, torch.sin(input * self.scale), torch.cos(input + self.offset)
+
+
+class SpatialAndFloatUsers(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(4, 4, 3, groups=2)
+        self.pool = torch.nn.MaxPool2d(2)
+
+    def forward(self, x):
+        y = self.conv(x)
+        return self.pool(y), torch.sin(y)
 
 
 def _output_scale(program):
@@ -105,10 +120,13 @@ def test_public_entry_points_keep_delegate_and_operator_library_separate():
         export_recipe=get_esp_fused_quant_recipe(allow_cpu_fallback=False),
     )
     edge = session.get_edge_program_manager()
-    assert get_operator_library_report(edge) == {
-        "esp_nn_ops": 1,
-        "cpu_ops": [],
-        "layout_ops": [],
+    report = get_operator_library_report(edge)
+    assert report["esp_nn_ops"] == 1
+    assert report["cpu_ops"] == []
+    assert report["layout_ops"] == []
+    assert {op["target"] for op in report["quantization_ops"]} == {
+        "quantized_decomposed::quantize_per_tensor.out",
+        "quantized_decomposed::dequantize_per_tensor.out",
     }
     assert edge.compile_config._check_ir_validity
     serialized = deserialize_pte_binary(
@@ -189,6 +207,7 @@ def test_operator_library_strict_mode_accepts_no_compute():
         "esp_nn_ops": 0,
         "cpu_ops": [],
         "layout_ops": [],
+        "quantization_ops": [],
     }
 
 
@@ -260,11 +279,11 @@ def test_operator_library_reports_all_methods():
         constant_methods={"version": 1},
     )
     edge = session.get_edge_program_manager()
-    assert get_operator_library_report(edge) == {
-        "esp_nn_ops": 2,
-        "cpu_ops": [],
-        "layout_ops": [],
-    }
+    report = get_operator_library_report(edge)
+    assert report["esp_nn_ops"] == 2
+    assert report["cpu_ops"] == []
+    assert report["layout_ops"] == []
+    assert {op["method"] for op in report["quantization_ops"]} == {"forward", "other"}
     serialized = deserialize_pte_binary(
         session.get_executorch_program_manager().buffer
     ).program
@@ -276,9 +295,17 @@ def test_operator_library_reports_all_methods():
     assert all(not plan.delegates for plan in serialized.execution_plan)
 
 
-@pytest.mark.parametrize("model", [MultiplyAndFloatUsers(), MultiplyWithConstants()])
-def test_lowering_is_isolated_and_idempotent(model):
-    inputs = (torch.linspace(-1, 1, 6), torch.linspace(-2, 2, 6))
+@pytest.mark.parametrize(
+    "model, inputs",
+    [
+        (MultiplyAndFloatUsers(), (torch.linspace(-1, 1, 6), torch.linspace(-2, 2, 6))),
+        (MultiplyWithConstants(), (torch.linspace(-1, 1, 6), torch.linspace(-2, 2, 6))),
+        (torch.nn.MaxPool2d(2), (torch.linspace(-1, 1, 140).reshape(1, 4, 5, 7),)),
+        (torch.nn.AvgPool2d(2), (torch.linspace(-1, 1, 100).reshape(1, 4, 5, 5),)),
+    ],
+    ids=["multiply", "constants", "maxpool", "avgpool"],
+)
+def test_lowering_is_isolated_and_idempotent(model, inputs):
     tester = EspTester(model, inputs).export_fused_quant().to_edge()
     reference = tester.get_artifact().exported_program()
     reference_before = copy.deepcopy(reference)
@@ -303,4 +330,242 @@ def test_lowering_is_isolated_and_idempotent(model):
         )
         program.validate()
     torch.testing.assert_close(reference.module()(*inputs), expected, atol=0, rtol=0)
+    tester.to_executorch().serialize()
+
+
+@pytest.mark.parametrize(
+    "model, channels, pools, permutes",
+    [
+        (torch.nn.Conv2d(4, 4, 3, groups=2), 4, 0, 0),
+        (torch.nn.AvgPool2d(2, divisor_override=3), 4, 0, 0),
+        (torch.nn.MaxPool2d(2), 5, 0, 0),
+        (
+            torch.nn.Sequential(
+                torch.nn.Conv2d(4, 4, 3, groups=2),
+                torch.nn.Conv2d(4, 4, 3, groups=2),
+            ),
+            4,
+            0,
+            0,
+        ),
+        (
+            torch.nn.Sequential(
+                torch.nn.Conv2d(4, 4, 3, groups=2), torch.nn.MaxPool2d(2)
+            ),
+            4,
+            1,
+            2,
+        ),
+        (
+            torch.nn.Sequential(
+                torch.nn.MaxPool2d(2), torch.nn.Conv2d(4, 4, 3, groups=2)
+            ),
+            4,
+            1,
+            2,
+        ),
+        (SpatialAndFloatUsers(), 4, 1, 2),
+        (torch.nn.Sequential(torch.nn.MaxPool2d(2), torch.nn.MaxPool2d(2)), 4, 2, 2),
+    ],
+    ids=[
+        "portable_conv",
+        "portable_avgpool",
+        "portable_maxpool",
+        "portable_conv_chain",
+        "portable_conv_to_esp_pool",
+        "esp_pool_to_portable_conv",
+        "float_users",
+        "esp_pool_chain",
+    ],
+)
+def test_spatial_fallback_removes_redundant_layout_copies(
+    model, channels, pools, permutes
+):
+    inputs = (torch.linspace(-1, 1, channels * 9 * 11).reshape(1, channels, 9, 11),)
+    tester = EspTester(model, inputs).export_fused_quant().to_edge()
+    expected = tester.get_artifact().exported_program().module()(*inputs)
+    tester.run_passes().check_node_count(
+        {
+            exir_ops.edge.aten.permute_copy.default: permutes,
+            exir_ops.edge.aten.view_copy.default: 0,
+            exir_ops.edge.esp_nn.quantized_max_pool2d_int8.default: pools,
+        }
+    )
+    torch.testing.assert_close(
+        tester.get_artifact().exported_program().module()(*inputs),
+        expected,
+        atol=0,
+        rtol=0,
+    )
+    tester.to_executorch().serialize()
+
+
+@pytest.mark.parametrize(
+    "model, shape",
+    [
+        (torch.nn.MaxPool2d(2), (1, 4, 5, 7)),
+        (torch.nn.MaxPool2d(2), (4, 7, 9)),
+        (torch.nn.MaxPool2d((5, 7)), (1, 4, 5, 7)),
+        (torch.nn.AvgPool2d(2), (1, 4, 5, 5)),
+    ],
+    ids=["batched", "unbatched", "global", "avgpool"],
+)
+def test_strict_export_accepts_required_layout_copies(model, shape):
+    inputs = (torch.linspace(-1, 1, math.prod(shape)).reshape(shape),)
+    session = export(
+        model,
+        example_inputs=[inputs],
+        export_recipe=get_esp_fused_quant_recipe(allow_cpu_fallback=False),
+    )
+    report = get_operator_library_report(session.get_edge_program_manager())
+    assert report["esp_nn_ops"] == 1
+    assert report["cpu_ops"] == []
+    assert "aten::permute_copy.out" in {op["target"] for op in report["layout_ops"]}
+    assert session.get_executorch_program_manager().buffer
+
+
+def test_strict_export_accepts_user_permute():
+    class PermuteAndPool(torch.nn.Module):
+        def forward(self, x):
+            return torch.nn.functional.max_pool2d(x.permute(0, 1, 3, 2), 2)
+
+    session = export(
+        PermuteAndPool(),
+        example_inputs=[(torch.linspace(-1, 1, 140).reshape(1, 4, 5, 7),)],
+        export_recipe=get_esp_fused_quant_recipe(allow_cpu_fallback=False),
+    )
+    report = get_operator_library_report(session.get_edge_program_manager())
+    assert report["esp_nn_ops"] == 1
+    assert report["cpu_ops"] == []
+    assert len(report["layout_ops"]) == 2
+    assert session.get_executorch_program_manager().buffer
+
+
+def test_strict_export_accepts_user_permute_between_esp_operators():
+    class PoolPermuteAndPool(torch.nn.Module):
+        def forward(self, x):
+            pooled = torch.nn.functional.max_pool2d(x, 2)
+            return torch.nn.functional.max_pool2d(pooled.permute(0, 2, 3, 1), 2)
+
+    inputs = (
+        torch.linspace(-1, 1, 4).reshape(1, 4, 1, 1).expand(1, 4, 16, 16).contiguous(),
+    )
+    model = PoolPermuteAndPool()
+    session = export(
+        model,
+        example_inputs=[inputs],
+        export_recipe=get_esp_fused_quant_recipe(allow_cpu_fallback=False),
+    )
+    report = get_operator_library_report(session.get_edge_program_manager())
+    assert report["esp_nn_ops"] == 2
+    assert report["cpu_ops"] == []
+    assert "aten::permute_copy.out" in {op["target"] for op in report["layout_ops"]}
+    assert session.get_executorch_program_manager().buffer
+
+
+def test_strict_export_rejects_portable_pool():
+    with pytest.raises(RuntimeError, match="aten::max_pool2d_with_indices"):
+        export(
+            torch.nn.MaxPool2d(2),
+            example_inputs=[(torch.ones(1, 5, 5, 7),)],
+            export_recipe=get_esp_fused_quant_recipe(allow_cpu_fallback=False),
+        )
+
+
+def test_strict_export_accepts_layout_without_accelerated_compute():
+    class PermuteAndReshape(torch.nn.Module):
+        def forward(self, x):
+            return x.permute(1, 0).reshape(-1)
+
+    inputs = (torch.arange(12, dtype=torch.float32).reshape(3, 4),)
+    model = PermuteAndReshape()
+    session = export(
+        model,
+        example_inputs=[inputs],
+        export_recipe=get_esp_fused_quant_recipe(allow_cpu_fallback=False),
+    )
+    edge = session.get_edge_program_manager()
+    report = get_operator_library_report(edge)
+    assert report["esp_nn_ops"] == 0
+    assert report["cpu_ops"] == []
+    assert report["quantization_ops"] == []
+    assert {op["target"] for op in report["layout_ops"]} == {
+        "aten::permute_copy.out",
+        "aten::view_copy.out",
+    }
+    torch.testing.assert_close(
+        edge.exported_program().module()(*inputs), model(*inputs)
+    )
+    assert session.get_executorch_program_manager().buffer
+
+
+@pytest.mark.parametrize(
+    "spatial",
+    [
+        torch.nn.Conv2d(4, 8, 3),
+        torch.nn.Conv2d(4, 4, 3, groups=4),
+        torch.nn.MaxPool2d(2),
+        torch.nn.AvgPool2d(2),
+    ],
+    ids=["conv2d", "depthwise", "maxpool", "avgpool"],
+)
+def test_strict_export_accepts_layout_after_hoisted_activation(spatial):
+    if (
+        isinstance(spatial, torch.nn.Conv2d)
+        and get_scratch_queries(EspTarget.ESP32S3, EspKernelMode.OPTIMIZED) is None
+    ):
+        pytest.skip("Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON")
+    model = torch.nn.Sequential(spatial, torch.nn.Sigmoid())
+    inputs = (torch.linspace(-1, 1, 140).reshape(1, 4, 5, 7),)
+    session = export(
+        model,
+        example_inputs=[inputs],
+        export_recipe=get_esp_fused_quant_recipe(allow_cpu_fallback=False),
+    )
+    report = get_operator_library_report(session.get_edge_program_manager())
+    assert report["esp_nn_ops"] == 2
+    assert report["cpu_ops"] == []
+    assert len(report["layout_ops"]) == 2
+    assert all(op["target"] == "aten::permute_copy.out" for op in report["layout_ops"])
+    assert {op["target"] for op in report["quantization_ops"]} == {
+        "quantized_decomposed::quantize_per_tensor.out",
+        "quantized_decomposed::dequantize_per_tensor.out",
+    }
+    assert session.get_executorch_program_manager().buffer
+
+
+def test_strict_export_rejects_compute_after_layout():
+    class PermuteAndSin(torch.nn.Module):
+        def forward(self, x):
+            return torch.sin(x.permute(1, 0))
+
+    with pytest.raises(RuntimeError, match=r"forward\.\w+ \(aten::sin\)") as error:
+        export(
+            PermuteAndSin(),
+            example_inputs=[(torch.ones(3, 4),)],
+            export_recipe=get_esp_fused_quant_recipe(allow_cpu_fallback=False),
+        )
+    assert "aten::permute_copy" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "model, shape",
+    [
+        (torch.nn.Conv1d(4, 8, 3), (1, 4, 9)),
+        (torch.nn.Conv2d(4, 8, 3, groups=2), (1, 4, 7, 9)),
+    ],
+    ids=["conv1d", "grouped_conv2d"],
+)
+def test_other_spatial_operators_remain_portable(model, shape):
+    inputs = (torch.linspace(-1, 1, math.prod(shape)).reshape(shape),)
+    tester = EspTester(model, inputs).export_fused_quant().to_edge()
+    expected = tester.get_artifact().exported_program().module()(*inputs)
+    tester.run_passes()
+    assert get_operator_library_report(tester.get_artifact())["esp_nn_ops"] == 0
+    torch.testing.assert_close(
+        tester.get_artifact().exported_program().module()(*inputs),
+        expected,
+        atol=0,
+        rtol=0,
+    )
     tester.to_executorch().serialize()

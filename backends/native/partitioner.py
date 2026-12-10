@@ -21,7 +21,7 @@ from typing import Callable, final, List, Mapping, Optional, Tuple
 import executorch.extension.llm.cache.update_and_attend  # noqa: F401
 import executorch.extension.llm.export.gguf  # noqa: F401
 import torch
-from executorch.backends.native.custom_ops import rope_op
+from executorch.backends.native.custom_ops import gated_delta_rule_op, rope_op
 from executorch.backends.native.passes import backend_inplace_aten_variants
 
 from executorch.exir.backend.compile_spec_schema import CompileSpec
@@ -38,7 +38,13 @@ from torch.fx import GraphModule, Node
 from torch.fx.passes.infra.partitioner import CapabilityBasedPartitioner
 from torch.fx.passes.operator_support import OperatorSupportBase
 
-# Non-core ops the native backend supports. Also preserved (not decomposed).
+_REFLECTION_PAD_OPS = {
+    2: torch.ops.aten.reflection_pad1d.default,
+    4: torch.ops.aten.reflection_pad2d.default,
+    6: torch.ops.aten.reflection_pad3d.default,
+}
+
+# Ops kept intact for native fusion or direct lowering.
 _SUPPORTED_NON_CORE_OPS = [
     torch.ops.aten.matmul.default,
     torch.ops.aten.linear.default,
@@ -51,9 +57,16 @@ _SUPPORTED_NON_CORE_OPS = [
     torch.ops.torchao.quantize_affine.default,
     torch.ops.torchao.dequantize_affine.default,
     rope_op,
+    gated_delta_rule_op,
     torch.ops.aten.rms_norm.default,
     # Attention over a runtime-owned KV cache; engines bind the cache at load.
     torch.ops.kvcache.update_and_attend.default,
+    torch.ops.aten.softplus.default,
+    torch.ops.aten.silu.default,
+    torch.ops.aten.glu.default,
+    *_REFLECTION_PAD_OPS.values(),
+    torch.ops.aten.log10.default,
+    torch.ops.aten.max.default,
 ]
 
 # A SymInt, and any op arg that references one, is an execution-time value. An
@@ -239,9 +252,15 @@ class NativePartitioner(Partitioner):
                 continue
             if not isinstance(node.target, torch._ops.OpOverload):
                 continue
-            if node.target in _SUPPORTED_NON_CORE_OPS and node.target not in seen:
-                present.append(node.target)
-                seen.add(node.target)
+            target = node.target
+            if target is torch.ops.aten.pad.default:
+                padding = node.args[1] if len(node.args) > 1 else node.kwargs.get("pad")
+                mode = node.args[2] if len(node.args) > 2 else node.kwargs.get("mode")
+                if mode == "reflect" and isinstance(padding, (list, tuple)):
+                    target = _REFLECTION_PAD_OPS.get(len(padding), target)
+            if target in _SUPPORTED_NON_CORE_OPS and target not in seen:
+                present.append(target)
+                seen.add(target)
 
         return (present, None)
 

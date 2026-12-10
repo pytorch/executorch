@@ -29,7 +29,7 @@ TORCH_VERSION = runpy.run_path(
 TORCH_URL_BASE = "https://download.pytorch.org/whl/test"
 TORCHAO_URL_BASE = "https://download.pytorch.org/whl/nightly"
 TORCHAO_STABLE_VERSION = "0.18.0"
-TORCHAO_NIGHTLY_VERSION = "0.19.0.dev20261118"
+TORCHAO_NIGHTLY_VERSION = "0.19.0.dev20261129"
 # Newest rocm7.2 TorchAO nightly with compiled kernels (cp310-abi3); later ROCm nightlies
 # are py3-none-any only, and none are published after 0.19.0.dev20260831.
 ROCM_TORCHAO_NIGHTLY_VERSION = "0.19.0.dev20260805"
@@ -49,10 +49,8 @@ def torchao_from_source():
 
 
 def get_torchao_version(torch_url):
-    if (
-        os.environ.get("EXECUTORCH_USE_RELEASE_CPU_DEPS") == "1"
-        and torch_url.endswith("/cpu")
-        and not torchao_from_source()
+    if os.environ.get("EXECUTORCH_USE_RELEASE_CPU_DEPS") == "1" and torch_url.endswith(
+        "/cpu"
     ):
         return TORCHAO_STABLE_VERSION
     return TORCHAO_NIGHTLY_VERSION
@@ -111,8 +109,9 @@ def install_requirements(use_pytorch_nightly):
         # that we don't need to set any version number there because they have already
         # been installed on CI before this step, so pip won't reinstall them
         (f"torch=={TORCH_VERSION}" if use_pytorch_nightly else "torch"),
-        f"torchao=={torchao_version}",
     ]
+    if not torchao_from_source():
+        TORCH_PACKAGE.append(f"torchao=={torchao_version}")
 
     # Install the requirements for core ExecuTorch package.
     # `--extra-index-url` tells pip to look for package
