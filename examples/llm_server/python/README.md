@@ -260,6 +260,34 @@ The BPE splice tests use an in-memory tokenizer with no model downloads. Optiona
 integration tests use local tokenizer directories set with `QWEN_HF_DIR`,
 `GEMMA_HF_DIR`, or `MUSE_GLIMMER_HF_DIR` and require `transformers`.
 
+## Optional chat admission
+
+`build_app()` does not install a request queue. A launcher can opt in with
+`app.add_middleware(ChatAdmission, active=4, queued=4, max_bytes=32 * 1024**2, upload_timeout=60.0)`,
+using `ChatAdmission` from `executorch.examples.llm_server.python.chat_admission`.
+The launcher chooses those limits; keep `active` consistent with worker capacity.
+The middleware applies only to `POST /v1/chat/completions`. Uploads count toward
+`active + queued`, but do not take an execution slot until the body is complete.
+
+## Startup template configuration
+
+`--chat-template-file PATH` selects a trusted UTF-8 Jinja file while retaining the
+model adapter's tool-name formatting and parsing. The template must produce the
+model's expected prompt and generation header. Omit the flag to keep the
+launcher's usual template.
+
+`--system-profile PATH` loads an optional JSON object at startup, for example:
+
+```json
+{"model_identity": "You are a museum guide.", "tool_use_instruction": "Use the catalog to look up an exhibit."}
+```
+
+A template can read these strings from `server_system_profile`; it controls
+whether and where they appear. Neither the profile nor the template is chosen
+from `chat_template_kwargs` on a request. This configures prompt text, not tool
+permissions or model behavior guarantees. Keep templates and profiles in trusted
+operator-controlled files.
+
 ## Architecture
 
 Control plane (this dir, Python): an OpenAI adapter (`serving_chat`) over a
@@ -271,6 +299,12 @@ model, or runtime pybind. Data plane (C++): a worker process that owns all model
 (many isolated sessions on one weight load, warm-resume prefix logic) and does
 all token stepping and KV mutation; it speaks one JSON object per line on
 stdin/stdout.
+
+Model adapters that use a different tool spelling in prompts can call
+`chat_template.format_tool_names(messages, tools, format_name=...)`. It applies
+one mapping to declarations, assistant calls, and named tool results, rejects
+collisions, and leaves the client’s messages and schemas untouched. The generic
+server does not impose a naming convention.
 
 The legacy JSONL protocol — `generate` / `open` / `close` / `reset` ops, the `prompt` /
 `prompt_segments` prompt forms, warm-resume stats, and `generated_token_ids` — is
