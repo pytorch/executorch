@@ -45,14 +45,15 @@ class MLXBatchedCache : public cache::Cache,
   MLXBatchedCache(
       const cache::CacheGeometry& geometry,
       const cache::CacheConfig& cfg)
-      : geometry_(geometry), cfg_(cfg) {
-    // Validate creation parameters at the sequence boundary.
-    (void)MLXSequenceCache(geometry_, cfg_);
+      : geometry_(geometry), capacity_(cfg.capacity), row_cfg_(cfg) {
+    row_cfg_.capacity =
+        std::min(capacity_, cfg.max_sequence_tokens.value_or(capacity_));
+    (void)MLXSequenceCache(geometry_, row_cfg_);
   }
 
   // Total persistent logical tokens across all sequences, including forks.
   int capacity() const override {
-    return cfg_.capacity;
+    return capacity_;
   }
 
   void clear() override {
@@ -101,7 +102,7 @@ class MLXBatchedCache : public cache::Cache,
       const Span& last = spans[group.back()];
       const auto growth =
           rows_.at(last.seq_id).admission_growth(last.group_at + last.q_len);
-      if (!growth || (required += *growth) > cfg_.capacity) {
+      if (!growth || (required += *growth) > capacity_) {
         return false;
       }
     }
@@ -119,7 +120,7 @@ class MLXBatchedCache : public cache::Cache,
   std::optional<int32_t> seq_new() override {
     const auto id = free_id();
     if (id) {
-      rows_.try_emplace(*id, geometry_, cfg_);
+      rows_.try_emplace(*id, geometry_, row_cfg_);
     }
     return id;
   }
@@ -135,7 +136,7 @@ class MLXBatchedCache : public cache::Cache,
         upto ? std::min(*upto, it->second.length()) : it->second.length();
     // Checked here so the constructor is only given a position it can honour.
     if (keep <= 0 || !it->second.can_fork(keep) ||
-        reserved_tokens() + keep > cfg_.capacity) {
+        reserved_tokens() + keep > capacity_) {
       return std::nullopt;
     }
 
@@ -438,7 +439,8 @@ class MLXBatchedCache : public cache::Cache,
   }
 
   cache::CacheGeometry geometry_;
-  cache::CacheConfig cfg_;
+  const int capacity_;
+  cache::CacheConfig row_cfg_;
   std::map<int32_t, MLXSequenceCache> rows_;
   std::vector<Span> spans_;
   std::vector<std::vector<size_t>> groups_;

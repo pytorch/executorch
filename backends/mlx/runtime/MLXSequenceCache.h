@@ -199,7 +199,7 @@ class Storage {
     detail::require(
         slots > 0 && slots <= std::numeric_limits<int>::max(),
         "storage: physical storage exceeds integer bounds");
-    slots_ = static_cast<int>(slots);
+    slots_ = std::min(capacity_, static_cast<int>(slots));
     initial_slots_ = ring_ ? slots_ : std::min(cfg.initial_capacity, slots_);
     check_allocation_bounded(
         {1, heads_, slots_, head_dim_}, dtype_, "sequence storage");

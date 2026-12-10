@@ -941,6 +941,22 @@ TEST_F(
   EXPECT_EQ(continued->v.buffer_size(), 2 * values.nbytes());
 }
 
+TEST(MLXSequenceStorageTest, ShortHistoryBoundsRingAllocation) {
+  // At 512 bytes per token, a window this wide would need more than 4 GiB.
+  constexpr int kWindow = (1 << 23) + 1;
+  auto args =
+      ring_config(3, kWindow, 2, 1, 128, static_cast<int>(ScalarType::Float));
+  const auto& layer = args.geometry.layers[0];
+  sequence::detail::Storage storage(layer, args.config);
+  const auto input = ::mlx::core::ones({1, 1, 1, 128});
+  storage.update(0, sequence::KV{input, input}, {});
+  EXPECT_EQ(storage.buffer_slots(), 3);
+
+  args.config.capacity = kWindow;
+  EXPECT_THROW(
+      (sequence::detail::Storage{layer, args.config}), std::runtime_error);
+}
+
 TEST_F(
     MLXSequenceStorageCloneTest,
     PreservesWrappedMappingAndEvictionBoundary) {
