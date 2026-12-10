@@ -4,10 +4,14 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
 import torch
 from executorch.examples.models.lfm3.convert_weights import lfm_3_to_meta
+from executorch.examples.models.lfm3.prepare_mlx_checkpoint import quantize_mlx_weights
 from executorch.examples.models.lfm3.test_utils import (
     DIM,
     FULL_THETA,
@@ -25,9 +29,120 @@ from executorch.examples.models.lfm3.test_utils import (
 from executorch.examples.models.llama.llama_transformer import construct_transformer
 from executorch.examples.models.llama.model_args import ModelArgs
 from executorch.extension.llm.export.builder import LLMEdgeManager
+from torchao.utils import TorchAOBaseTensor
 
 
 class Lfm3GenericTest(unittest.TestCase):
+    @torch.no_grad()
+    def test_mlx_prequantized_checkpoint_roundtrip(self) -> None:
+        config = tiny_meta_config()
+        config.update(
+            use_kv_cache=False,
+            max_seq_len=WINDOW,
+            max_context_len=32,
+            generate_full_logits=True,
+        )
+        args = ModelArgs(**config)
+        raw = lfm_3_to_meta(random_hf_state_dict(), tiny_hf_config())
+        weights = quantize_mlx_weights(raw, args)
+        self.assertEqual(set(weights), set(raw))
+        for name in (
+            "tok_embeddings.weight",
+            "output.weight",
+            "layers.2.attention.og.weight",
+        ):
+            self.assertIsInstance(weights[name], TorchAOBaseTensor)
+            self.assertEqual(weights[name].dtype, torch.bfloat16)
+        with tempfile.NamedTemporaryFile(suffix=".pth") as checkpoint:
+            torch.save(weights, checkpoint.name)
+            loaded = torch.load(checkpoint.name, weights_only=True, mmap=True)
+        before = construct_transformer(args).eval().to(torch.bfloat16)
+        after = construct_transformer(args).eval().to(torch.bfloat16)
+        before.load_state_dict(weights, strict=False, assign=True)
+        after.load_state_dict(loaded, strict=False, assign=True)
+        tokens = torch.randint(
+            3, VOCAB, (1, 20), generator=torch.Generator().manual_seed(3)
+        )
+        expected = before(tokens)
+        actual = after(tokens)
+        self.assertTrue(torch.isfinite(actual).all())
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    @torch.no_grad()
+    def test_standard_loader_preserves_mlx_prequantized_weights(self) -> None:
+        from executorch.examples.models.llama.export_llama_lib import (
+            _prepare_for_llama_export,
+        )
+        from executorch.extension.llm.export.config.llm_config import (
+            BaseConfig,
+            DtypeOverride,
+            LlmConfig,
+            ModelType,
+        )
+
+        params = tiny_meta_config()
+        args = ModelArgs(
+            **params, use_kv_cache=False, max_seq_len=WINDOW, max_context_len=32
+        )
+        weights = quantize_mlx_weights(
+            lfm_3_to_meta(random_hf_state_dict(), tiny_hf_config()), args
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint = Path(directory) / "model.pth"
+            config_path = Path(directory) / "config.json"
+            torch.save(weights, checkpoint)
+            config_path.write_text(json.dumps(params))
+            config = LlmConfig(
+                base=BaseConfig(
+                    model_class=ModelType.lfm3_1_7b,
+                    checkpoint=str(checkpoint),
+                    params=str(config_path),
+                )
+            )
+            config.model.use_kv_cache = True
+            config.model.dtype_override = DtypeOverride.bf16
+            config.export.max_seq_length = WINDOW
+            config.export.max_context_length = 32
+            config.debug.generate_full_logits = True
+            manager = _prepare_for_llama_export(config)
+            loaded = dict(manager.model.named_parameters())
+            self.assertEqual(set(loaded), set(weights))
+            for name in (
+                "tok_embeddings.weight",
+                "output.weight",
+                "layers.2.attention.og.weight",
+            ):
+                self.assertIsInstance(loaded[name], TorchAOBaseTensor)
+                self.assertEqual(loaded[name].block_size, (1, 64))
+                torch.testing.assert_close(
+                    loaded[name].dequantize(),
+                    weights[name].dequantize(),
+                    atol=0,
+                    rtol=0,
+                )
+            cache = manager.model.layers[2].attention.kv_cache.k_cache
+            self.assertEqual(cache.dtype, torch.bfloat16)
+            self.assertEqual(torch.count_nonzero(cache).item(), 0)
+            targets = [
+                str(node.target)
+                for node in manager._export().graph.nodes
+                if node.op == "call_function"
+            ]
+            self.assertTrue(any("dequantize_affine" in target for target in targets))
+            self.assertTrue(any("aten.embedding" in target for target in targets))
+            self.assertFalse(
+                any(
+                    "_embedding_4bit" in target or "embedding_4bit" in target
+                    for target in targets
+                )
+            )
+
+    def test_mlx_prequantization_rejects_missing_weights(self) -> None:
+        config = tiny_meta_config()
+        config.update(use_kv_cache=False, max_seq_len=WINDOW, max_context_len=32)
+        with self.assertRaisesRegex(ValueError, "Checkpoint does not match"):
+            quantize_mlx_weights({}, ModelArgs(**config))
+
     def test_dynamic_prefill_metadata_preserves_context_contract(self) -> None:
         class WithPosition(torch.nn.Module):
             def forward(self, tokens, args):

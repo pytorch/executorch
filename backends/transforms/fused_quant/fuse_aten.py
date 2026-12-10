@@ -381,12 +381,6 @@ def fuse_aten(
         if quant is not None:
             quant_outputs[output_index] = quant
 
-    if not dequant_inputs and not quant_outputs:
-        raise ValueError(
-            f"fuse_aten: {node.target} node {node.name!r} has no quantized input "
-            "or output to fuse (expected a surrounding dequantize/quantize)."
-        )
-
     graph = node.graph
     fused_meta = _fused_meta(node, quant_outputs)
     multi_output = isinstance(node.meta["val"], (tuple, list))

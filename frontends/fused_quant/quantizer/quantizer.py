@@ -131,7 +131,8 @@ class OpQuantizer(QuantizerBase):
     def matches(self, node: fx.Node) -> bool:
         """Whether this quantizer handles node, the shared gate for annotate and fuse.
 
-        Requires node to pass node_filter and every quantized edge to be a float tensor.
+        Requires node to pass node_filter, every quantized edge to be a float tensor,
+        and every other tensor input to be absent or a float tensor.
         """
         if self.node_filter is not None and not self.node_filter(node):
             return False
@@ -147,9 +148,15 @@ class OpQuantizer(QuantizerBase):
             )
 
         for name in (*self.activation_names, *self.weight_names):
-            # get_arg is not necessarily Node type, e.g. aten.add with scalar rhs.
+            # get_arg is not necessarily Node type, e.g. aten.sub(1, x) or aten.div(x, 2.0).
             arg = get_arg(node, name)
             if not isinstance(arg, fx.Node) or not is_float_tensor(arg):
+                return False
+        for name in self.other_names:
+            arg = get_arg(node, name)
+            if arg is not None and (
+                not isinstance(arg, fx.Node) or not is_float_tensor(arg)
+            ):
                 return False
         if self.config_for(node).output_activation is not None:
             for output_index in self.output_indices:
@@ -182,9 +189,11 @@ class OpQuantizer(QuantizerBase):
                 out = output_node(node, output_index)
                 if out is not None:
                     annotate_output_qspec(out, config.output_activation)
+        node.meta.setdefault(Q_ANNOTATION_KEY, QuantizationAnnotation(_annotated=True))
+        node.meta.setdefault("custom", {})[QUANTIZED_KEY] = True
 
     def fuse(self, exported_program: ExportedProgram) -> bool:
-        """Fold each owned node annotated with a live qspec into fused_op.
+        """Fold each owned node into fused_op.
 
         A node claimed by a no-op annotation, or one merely sandwiched between its
         neighbors' dq/q, carries no mark and is left alone.
@@ -260,7 +269,7 @@ class MaxPoolQuantizer(OpQuantizer):
         """Annotate as usual, then re-point output 0 to share input 0's observer."""
         super().annotate_node(node)
         out = output_node(node)
-        if out is not None:
+        if out is not None and self.config.output_activation is not None:
             annotate_output_qspec(
                 out,
                 SharedQuantizationSpec((cast(fx.Node, node.args[0]), node)),
@@ -294,9 +303,11 @@ class FusedQuantQuantizer(ComposableQuantizer, QuantizerBase):
         ``exported_program`` is the program exported from the output of
         ``convert_pt2e``. Its affine q/dq must be canonical (see
         ``verify_canonical_affine_qdq``); that is checked before anything fuses.
+        Each claimed node then gets a private copy of every shared dequantize it
+        reads, since fusion only absorbs a dequantize with a single user.
         """
         verify_canonical_affine_qdq(exported_program.graph)
-        modified = False
+        modified = _duplicate_shared_dequantize(exported_program.graph)
         for q in self.child_quantizers:
             modified |= q.fuse(exported_program)
         if modified:
@@ -307,8 +318,13 @@ class FusedQuantQuantizer(ComposableQuantizer, QuantizerBase):
         return modified
 
     def preserved_ops(self) -> list[OpOverload]:
-        """The union of every child quantizer's preserved ops."""
-        return [op for q in self.child_quantizers for op in q.preserved_ops()]
+        """The union of every child quantizer's preserved ops, plus torchao's
+        affine quantize/dequantize so QAT models keep their q/dq intact."""
+        return [
+            *(op for q in self.child_quantizers for op in q.preserved_ops()),
+            torch.ops.torchao.quantize_affine.default,
+            torch.ops.torchao.dequantize_affine.default,
+        ]
 
 
 class ScalarBinaryQuantizer(OpQuantizer):
@@ -565,3 +581,25 @@ def arg1_is_scalar(node: fx.Node) -> bool:
     """A node_filter for the .Scalar binary variants: True when the second
     operand is a Python scalar (e.g. x + eps) rather than a tensor."""
     return not isinstance(node.args[1], fx.Node)
+
+
+def _duplicate_shared_dequantize(graph: fx.Graph) -> bool:
+    """Give every claimed node a private copy of each shared dequantize it reads.
+
+    ``DuplicateDQPass`` in ``convert_pt2e`` skips affine dequantize and users whose
+    annotation observes nothing.
+    """
+    modified = False
+    for node in list(graph.nodes):
+        if node.op != "call_function" or not node.meta.get("custom", {}).get(
+            QUANTIZED_KEY
+        ):
+            continue
+        for dq in node.all_input_nodes:
+            if not is_dequantize_node(dq) or len(dq.users) <= 1:
+                continue
+            with graph.inserting_after(dq):
+                dq_copy = graph.node_copy(dq)
+            node.replace_input_with(dq, dq_copy)
+            modified = True
+    return modified

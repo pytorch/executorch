@@ -48,6 +48,7 @@ jobs:
           examples/llm_server/python/tests \
           examples/models/muse-glimmer/tests/test_serve.py \
           examples/models/muse-glimmer/tests/test_serve_batching.py \
+          examples/models/muse-glimmer/tests/test_serve_image_history.py \
           examples/models/muse-glimmer/tests/test_stream_parser.py \
           examples/models/muse-glimmer/tests/test_migration_contracts.py \
           examples/models/muse-glimmer/tests/test_atem_tool_parser.py \
