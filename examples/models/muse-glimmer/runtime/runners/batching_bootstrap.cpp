@@ -204,10 +204,6 @@ create_muse_glimmer_batching_runtime() {
     }
   };
   check_special_token("<|patch|>", kMuseGlimmerImagePatchTokenId);
-  if (!FLAGS_pos_embed_path.empty()) {
-    check_special_token("<|image_start|>", kMuseGlimmerImageStartTokenId);
-    check_special_token("<|image_end|>", kMuseGlimmerImageEndTokenId);
-  }
   MuseGlimmerBackendConfig backend;
   backend.backend = FLAGS_backend;
   backend.model_path = FLAGS_pte;
