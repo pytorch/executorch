@@ -21,9 +21,8 @@ IMAGE_END_ID = 200081
 PATCH_ID = 200092
 IMAGE_MARKER = "<img>"
 
-# Tokens the image span costs beyond the patches themselves. Zero: the canonical
-# format is a bare <|patch|> run, which is what the Muse Glimmer processor's
-# replace_image_token method emits and what meta_reference_implementation splices on.
+# These fixtures exercise the standalone native runner's raw <img> splice.
+# Unlike the chat processor, that path currently emits patch positions only.
 IMAGE_WRAPPER_TOKENS = 0
 
 HF_DIR_ENV = "MUSE_GLIMMER_HF_DIR"

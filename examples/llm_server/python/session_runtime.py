@@ -21,6 +21,7 @@ Named-session operations remain ordered. Multi-worker scheduling is out of scope
 
 import asyncio
 import logging
+import re
 import threading
 import time
 from collections import deque
@@ -42,9 +43,9 @@ _DEFAULT_ABORT_TIMEOUT_SECONDS = 12.0
 @dataclass
 class PromptInput:
     """A prompt as either a single rendered string or token-ID segments. Exactly
-    one of `text` / `segments` is set. Segments ([{"text": str} | {"ids": [int]}])
-    let an adapter splice exact prior-turn token ids in place of a lossy
-    re-render (see openai_transcript)."""
+    one of `text` / `segments` is set. Segments can carry text, exact prior-turn
+    token IDs (see openai_transcript), or validated image payloads for a worker
+    with vision support."""
 
     text: Optional[str] = None
     segments: Optional[list] = None
@@ -54,6 +55,60 @@ class PromptInput:
             raise ValueError("exactly one of PromptInput.text / .segments must be set")
         if self.segments is not None and not self.segments:
             raise ValueError("PromptInput.segments must be non-empty")
+
+    def bind_images(
+        self,
+        images: dict[str, dict],
+        *,
+        boundary_token_ids: Optional[tuple[int, int]] = None,
+    ) -> "PromptInput":
+        """Replace request-local text markers with validated worker image segments.
+
+        Each marker must occur exactly once. Existing token segments (such as
+        replayed assistant turns) pass through unchanged. Boundaries are model
+        policy: by default only the image segment is inserted.
+        """
+        if not images:
+            return self
+        if "" in images:
+            raise ValueError("Image markers must be non-empty.")
+        segments = (
+            [{"text": self.text}] if self.text is not None else self.segments or []
+        )
+        pattern = re.compile(
+            "|".join(re.escape(k) for k in sorted(images, key=len, reverse=True))
+        )
+        output = []
+        seen = set()
+        for segment in segments:
+            text = segment.get("text")
+            if not isinstance(text, str):
+                output.append(segment)
+                continue
+            start = 0
+            for match in pattern.finditer(text):
+                marker = match.group()
+                if marker in seen:
+                    raise ValueError("Chat template duplicated an image marker.")
+                seen.add(marker)
+                if start < match.start():
+                    output.append({"text": text[start : match.start()]})
+                image = images[marker]
+                output.extend(
+                    (image,)
+                    if boundary_token_ids is None
+                    else (
+                        {"ids": [boundary_token_ids[0]]},
+                        image,
+                        {"ids": [boundary_token_ids[1]]},
+                    )
+                )
+                start = match.end()
+            if start < len(text) or not text:
+                output.append({"text": text[start:]})
+        if len(seen) != len(images):
+            raise ValueError("Chat template omitted an image marker.")
+        return PromptInput(segments=output)
 
 
 @dataclass

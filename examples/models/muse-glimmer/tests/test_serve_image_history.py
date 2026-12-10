@@ -127,8 +127,9 @@ def test_reordered_tool_images_remain_bound_to_calls_through_replay(change):
     first = post(client, messages, session_id="replay")
     assert first.status_code == 200, first.text
     assert image_data(prompts[0]) == [b"A", b"B"]
-    assert prompts[0].segments[0]["text"].endswith("output A:")
-    assert prompts[0].segments[2]["text"].endswith("output B:")
+    chunks = [s["text"] for s in prompts[0].segments if "text" in s]
+    assert chunks[0].endswith("output A:")
+    assert chunks[1].endswith("output B:")
 
     if change == "image":
         messages[2]["content"][-1] = image(b"changed")
@@ -145,16 +146,11 @@ def test_reordered_tool_images_remain_bound_to_calls_through_replay(change):
         b"changed" if change == "image" else b"B",
         b"C",
     ]
-    assert [s["ids"] for s in prompts[1].segments if "ids" in s] == (
-        [[777]] if change is None else []
+    framed = [[200080], "image", [200081]]
+    replay = [[777]] if change is None else []
+    assert [s.get("ids", "image") for s in prompts[1].segments if "text" not in s] == (
+        framed + framed + replay + framed
     )
-    if change is None:
-        assert [next(iter(s)) for s in prompts[1].segments if "text" not in s] == [
-            "image",
-            "image",
-            "ids",
-            "image",
-        ]
 
 
 @pytest.mark.parametrize(
@@ -197,7 +193,6 @@ def test_image_boundaries_survive_adjacent_images_and_exact_id_replay():
         {"text": "Compared", "gen_ids": [777]},
         {"text": "OK"},
         max_images=2,
-        image_boundary_token_ids=(41, 42),
     )
     # Two tiny synthetic PNGs with different dimensions (1x1 and 2x1).
     left, right = map(
@@ -220,12 +215,12 @@ def test_image_boundaries_survive_adjacent_images_and_exact_id_replay():
     for prompt, replay in zip(prompts, [[], [[777]]], strict=True):
         assert image_data(prompt) == [left, right]
         assert [s.get("ids", "image") for s in prompt.segments if "text" not in s] == [
-            [41],
+            [200080],
             "image",
-            [42],
-            [41],
+            [200081],
+            [200080],
             "image",
-            [42],
+            [200081],
             *replay,
         ]
 
@@ -243,9 +238,13 @@ def test_marker_identity_is_request_local_and_exactly_once():
     prompt = PromptInput(segments=[{"text": foreign + b}, {"ids": [42]}, {"text": a}])
     assert serve.MuseGlimmerServingChat._with_images(prompt, images).segments == [
         {"text": foreign},
+        {"ids": [200080]},
         images[b],
+        {"ids": [200081]},
         {"ids": [42]},
+        {"ids": [200080]},
         images[a],
+        {"ids": [200081]},
     ]
     for bad in (
         PromptInput(text=b),

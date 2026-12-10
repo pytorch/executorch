@@ -87,7 +87,7 @@ class PromptStructure(unittest.TestCase):
                     self.assertNotIn(tok, ids)
 
     def test_image_span_shape(self):
-        """Canonical contract: one bare patch run replacing ``<img>``."""
+        """Standalone runner contract: one bare patch run replacing ``<img>``."""
         for case in (c for c in pc.CASES if c.num_soft_tokens):
             with self.subTest(case=case.name):
                 ids = self.ids(case)

@@ -41,6 +41,28 @@ def _text(s="hi") -> PromptInput:
     return PromptInput(text=s)
 
 
+def test_prompt_image_boundaries_are_opt_in():
+    image = {"image": {"data": "payload"}}
+    ids = {"ids": [11, 12]}
+    prompt = PromptInput(segments=[{"text": "left @image@ right"}, ids])
+    images = {"@image@": image}
+    assert prompt.bind_images({}) is prompt
+    assert prompt.bind_images(images).segments == [
+        {"text": "left "},
+        image,
+        {"text": " right"},
+        ids,
+    ]
+    assert prompt.bind_images(images, boundary_token_ids=(41, 42)).segments == [
+        {"text": "left "},
+        {"ids": [41]},
+        image,
+        {"ids": [42]},
+        {"text": " right"},
+        ids,
+    ]
+
+
 class _Worker:
     """Records session ops + process close; emits nothing on generate."""
 

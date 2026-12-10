@@ -13,7 +13,6 @@ import argparse
 import base64
 import logging
 import os
-import re
 import uuid
 from pathlib import Path
 
@@ -56,6 +55,8 @@ logger = logging.getLogger(__name__)
 # delimiter.
 _DEFAULT_MAX_IMAGE_BYTES = 20 * 1024 * 1024
 _IMAGE_ERROR_CODE = "invalid_image"
+_IMAGE_START_ID = 200080
+_IMAGE_END_ID = 200081
 
 # Harmony messages may recur within one assistant turn. The framing parser
 # handles their delimiters without interpreting quoted headers inside a body.
@@ -217,13 +218,11 @@ class MuseGlimmerServingChat(ServingChat):
         *args,
         max_image_bytes: int = _DEFAULT_MAX_IMAGE_BYTES,
         max_images: int = 1,
-        image_boundary_token_ids: tuple[int, int] | None = None,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
         self._max_image_bytes = max_image_bytes
         self._max_images = max_images
-        self._image_boundary_token_ids = image_boundary_token_ids
 
     def _visible_content(self, text: str) -> str:
         # The recipient-aware extractor already removed framing. Parsing the
@@ -239,49 +238,13 @@ class MuseGlimmerServingChat(ServingChat):
         return text[:cut].strip()
 
     @staticmethod
-    def _with_images(
-        prompt: PromptInput,
-        images: dict[str, dict],
-        boundary_ids: tuple[int, int] | None = None,
-    ) -> PromptInput:
-        if not images:
-            return prompt
-        segments = (
-            [{"text": prompt.text}]
-            if prompt.text is not None
-            else prompt.segments or []
-        )
-        # Search only for this request's exact markers in rendered text, never in
-        # base64 data. A marker-like literal can end right where a real one starts.
-        pattern = re.compile("|".join(re.escape(marker) for marker in images))
-        output = []
-        seen = set()
-        for segment in segments:
-            text = segment.get("text")
-            if not isinstance(text, str):
-                output.append(segment)  # Replayed assistant token IDs.
-                continue
-            start = 0
-            for match in pattern.finditer(text):
-                marker = match.group()
-                if marker in seen:
-                    raise _invalid_image("Chat template duplicated an image marker.")
-                seen.add(marker)
-                if start < match.start():
-                    output.append({"text": text[start : match.start()]})
-                if boundary_ids is not None:
-                    output.append({"ids": [boundary_ids[0]]})
-                output.append(images[marker])
-                if boundary_ids is not None:
-                    output.append({"ids": [boundary_ids[1]]})
-                start = match.end()
-            if start == 0:
-                output.append(segment)
-            elif start < len(text):
-                output.append({"text": text[start:]})
-        if len(seen) != len(images):
-            raise _invalid_image("Chat template omitted an image marker.")
-        return PromptInput(segments=output)
+    def _with_images(prompt: PromptInput, images: dict[str, dict]) -> PromptInput:
+        try:
+            return prompt.bind_images(
+                images, boundary_token_ids=(_IMAGE_START_ID, _IMAGE_END_ID)
+            )
+        except ValueError as exc:
+            raise _invalid_image(str(exc)) from exc
 
     def _count_prompt_tokens(self, prompt: PromptInput) -> int | None:
         if prompt.text is not None:
@@ -410,9 +373,7 @@ class MuseGlimmerServingChat(ServingChat):
             template_kwargs=template_kwargs,
             history_messages=history_req.messages,
         )
-        prompt_input = self._with_images(
-            prompt_input, images, self._image_boundary_token_ids
-        )
+        prompt_input = self._with_images(prompt_input, images)
         if self._max_context:
             count = self._count_prompt_tokens(prompt_input)
             if count is not None:
