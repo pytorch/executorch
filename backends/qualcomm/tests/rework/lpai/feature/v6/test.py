@@ -85,3 +85,15 @@ def test_tensor_dump(request, kwargs):
 )
 def test_multi_graph_weight_sharing(request, kwargs):
     MultiGraph.test_weight_sharing(request, kwargs)  # noqa: F405
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"priority": 100, "valid": True}, id="normal_100"),
+        pytest.param({"priority": 200, "valid": True}, id="high_200"),
+        pytest.param({"priority": 125, "valid": False}, id="invalid_125"),
+    ],
+)
+def test_runtime_priority(request, kwargs):
+    RuntimePriority.test(request, kwargs)  # noqa: F405
