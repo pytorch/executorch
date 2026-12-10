@@ -13,7 +13,9 @@ namespace qnn {
 
 using executorch::runtime::Error;
 
-Error HtpGraph::MakeConfig(std::vector<const QnnGraph_Config_t*>& config) {
+Error HtpGraph::MakeConfig(
+    const std::string& graph_name,
+    std::vector<const QnnGraph_Config_t*>& config) {
   const std::vector<QnnGraph_CustomConfig_t>& graph_custom_config =
       htp_graph_custom_config_->CreateGraphCustomConfig(qcom_target_soc_info_);
 

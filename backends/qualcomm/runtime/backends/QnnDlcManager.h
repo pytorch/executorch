@@ -44,7 +44,8 @@ class QnnDlcManager {
 
   Error SetUpDlcEnvironment(
       const Qnn_Version_t& coreApiVersion,
-      const std::vector<std::string>& graph_names);
+      const std::vector<std::string>& graph_names,
+      uint32_t partition_index);
 
   Error RegisterGraphsFromDLC(
       QnnImplementation* implementation,
@@ -118,7 +119,7 @@ class QnnDlcManager {
 
   Error LoadQnnIrLibrary();
 
-  Error Create();
+  Error Create(uint32_t partition_index);
 
   Error Configure(const std::vector<std::string>& graph_names);
 };

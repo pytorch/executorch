@@ -18,7 +18,7 @@ Error QnnGraph::Configure(const std::string& graph_name) {
   Qnn_ErrorHandle_t error = QNN_SUCCESS;
   std::vector<const QnnGraph_Config_t*> temp_graph_config;
   ET_CHECK_OR_RETURN_ERROR(
-      MakeConfig(temp_graph_config) == Error::Ok,
+      MakeConfig(graph_name, temp_graph_config) == Error::Ok,
       Internal,
       "Fail to make graph config.");
 

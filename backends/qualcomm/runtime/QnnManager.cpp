@@ -17,7 +17,6 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <string>
 #include <unordered_map>
 
@@ -339,7 +338,9 @@ Error QnnManager::InitBackend() {
 
 Error QnnManager::InitContext(
     const std::optional<std::vector<std::string>>& graph_names,
-    Qnn_ContextHandle_t spill_fill_handle) {
+    Qnn_ContextHandle_t spill_fill_handle,
+    std::optional<uint32_t> partition_index) {
+  const uint32_t partition_index_value = partition_index.value_or(0);
   if (backend_params_ptr_->backend_init_state_ ==
       BackendInitializeState::UNINITIALIZED) {
     QNN_EXECUTORCH_LOG_INFO(
@@ -383,7 +384,7 @@ Error QnnManager::InitContext(
         BackendInitializeState::INITIALIZED;
   }
 
-  if (IsOnlinePrepare() &&
+  if ((IsOnlinePrepare() || IsDumpQnnGraph()) &&
       backend_params_ptr_->qnn_backend_cache_ptr_->GetCacheState() ==
           QnnBackendCache::SERIALIZE) {
     // Set up DLC environment at AOT time
@@ -392,12 +393,20 @@ Error QnnManager::InitContext(
     backend_bundle_ptr_->implementation->GetQnnInterface()
         .qnn_backend_get_api_version(&qnn_version);
 
-    ET_CHECK_OR_RETURN_ERROR(
-        qnn_dlc_manager_->SetUpDlcEnvironment(
-            qnn_version.coreApiVersion,
-            graph_names.value_or(std::vector<std::string>{})) == Error::Ok,
-        Internal,
-        "Fail to setup Dlc environment");
+    Error dlc_env_err = qnn_dlc_manager_->SetUpDlcEnvironment(
+        qnn_version.coreApiVersion,
+        graph_names.value_or(std::vector<std::string>{}),
+        partition_index_value);
+    if (dlc_env_err != Error::Ok) {
+      // online_prepare's correctness depends on the Ir context;
+      // dump_qnn_graph_path is a debugging aid and must never fail the real
+      // compile.
+      ET_CHECK_OR_RETURN_ERROR(
+          !IsOnlinePrepare(), Internal, "Fail to setup Dlc environment");
+      QNN_EXECUTORCH_LOG_WARN(
+          "Fail to setup the Ir Dlc environment for dump_qnn_graph_path; "
+          "the graph dump will be skipped for this compile.");
+    }
   }
   return Error::Ok;
 }
@@ -625,23 +634,31 @@ bool QnnManager::IsNodeSupportedByBackend(
 
 Error QnnManager::GetContextBinary(
     QnnExecuTorchContextBinary& qnn_executorch_context_binary) {
-  if (IsOnlinePrepare() &&
-      qnn_dlc_manager_->backend_params_ptr_->qnn_context_ptr_.get() !=
-          nullptr) {
-    ET_CHECK_OR_RETURN_ERROR(
-        qnn_dlc_manager_->backend_params_ptr_->qnn_context_ptr_
-                ->GetContextBinary(qnn_executorch_context_binary) == Error::Ok,
-        Internal,
-        "Fail to get context binary.");
-  }
+  ET_CHECK_OR_RETURN_ERROR(
+      !IsOnlinePrepare(),
+      Internal,
+      "GetContextBinary() does not support online_prepare; use "
+      "GetIrContextBinary() instead.");
+  ET_CHECK_OR_RETURN_ERROR(
+      backend_params_ptr_->qnn_context_ptr_->GetContextBinary(
+          qnn_executorch_context_binary) == Error::Ok,
+      Internal,
+      "Fail to get context binary.");
+  return Error::Ok;
+}
 
-  else {
-    ET_CHECK_OR_RETURN_ERROR(
-        backend_params_ptr_->qnn_context_ptr_->GetContextBinary(
-            qnn_executorch_context_binary) == Error::Ok,
-        Internal,
-        "Fail to get context binary.");
-  }
+Error QnnManager::GetIrContextBinary(
+    QnnExecuTorchContextBinary& qnn_executorch_context_binary) {
+  ET_CHECK_OR_RETURN_ERROR(
+      qnn_dlc_manager_->backend_params_ptr_->qnn_context_ptr_.get() != nullptr,
+      Internal,
+      "Ir DLC environment isn't set up; InitContext must run with "
+      "online_prepare or dump_qnn_graph enabled.");
+  ET_CHECK_OR_RETURN_ERROR(
+      qnn_dlc_manager_->backend_params_ptr_->qnn_context_ptr_->GetContextBinary(
+          qnn_executorch_context_binary) == Error::Ok,
+      Internal,
+      "Fail to get Ir context binary.");
   return Error::Ok;
 }
 
@@ -720,19 +737,42 @@ Error QnnManager::CompileDlc() {
 Error QnnManager::Compile(
     const std::string& graph_name,
     std::vector<std::shared_ptr<OpWrapper>>& op_wrappers) {
+  ET_CHECK_OR_RETURN_ERROR(
+      !IsOnlinePrepare(),
+      Internal,
+      "Compile() does not support online_prepare; use CompileIrGraph() "
+      "instead.");
   // TODO decouple QNN tensor ID from op_wrappers into graph-level
   // so that the compile function doesn't modify op_wrapper
   // the type can be changed to const std::vector<std::shared_ptr<const
   // OpWrapper>>& op_wrappers this also resolve race condition if we compile
   // same wrapper in multiple thread.
   OpWrapperGraphStateGuard reset_graph_state(op_wrappers);
-  Qnn_ErrorHandle_t error = QNN_SUCCESS;
-  QnnGraph* qnn_graph_ptr = backend_params_ptr_->qnn_graph_ptr_.get();
+  return BuildGraph(
+      backend_params_ptr_->qnn_graph_ptr_.get(), graph_name, op_wrappers);
+}
 
-  if (IsOnlinePrepare() &&
-      qnn_dlc_manager_->backend_params_ptr_->qnn_graph_ptr_.get() != nullptr) {
-    qnn_graph_ptr = qnn_dlc_manager_->backend_params_ptr_->qnn_graph_ptr_.get();
-  }
+Error QnnManager::CompileIrGraph(
+    const std::string& graph_name,
+    std::vector<std::shared_ptr<OpWrapper>>& op_wrappers) {
+  OpWrapperGraphStateGuard reset_graph_state(op_wrappers);
+  ET_CHECK_OR_RETURN_ERROR(
+      qnn_dlc_manager_->backend_params_ptr_->qnn_graph_ptr_.get() != nullptr,
+      Internal,
+      "Ir DLC environment isn't set up; InitContext must run with "
+      "online_prepare or dump_qnn_graph enabled.");
+
+  return BuildGraph(
+      qnn_dlc_manager_->backend_params_ptr_->qnn_graph_ptr_.get(),
+      graph_name,
+      op_wrappers);
+}
+
+Error QnnManager::BuildGraph(
+    QnnGraph* qnn_graph_ptr,
+    const std::string& graph_name,
+    std::vector<std::shared_ptr<OpWrapper>>& op_wrappers) {
+  Qnn_ErrorHandle_t error = QNN_SUCCESS;
   for (std::shared_ptr<OpWrapper>& op_wrapper : op_wrappers) {
     for (const auto& tensor_wrapper : op_wrapper->GetInputTensors()) {
       ET_CHECK_OR_RETURN_ERROR(
