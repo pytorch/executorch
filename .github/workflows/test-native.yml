@@ -8,6 +8,7 @@ on:
       - .ci/docker/**
       - .ci/scripts/test-native.sh
       - .ci/scripts/test_native_llm_runner.py
+      - .ci/scripts/test_native_muse_glimmer.py
       - .gitmodules
       - CMakeLists.txt
       - install_requirements.py
@@ -45,6 +46,7 @@ on:
       - examples/models/llama/tokenizer/**
       - extension/llm/tokenizers
       - extension/llm/export/**
+      - extension/llm/runner/**
       - extension/llm/batching/**
       - extension/llm/cache/**
       - extension/llm/sampler/**
@@ -88,7 +90,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        component: [runtime, cpu, ggml, vulkan]
+        component: [runtime, cpu, ggml-cpu, vulkan]
     defaults:
       run:
         shell: bash
@@ -123,7 +125,7 @@ jobs:
           export CMAKE_PREFIX_PATH="/tmp/native-deps:${CMAKE_PREFIX_PATH:-}"
           export PATH="/tmp/native-deps/bin:${PATH}"
 
-          if [[ "${NATIVE_COMPONENT}" == "ggml" || "${NATIVE_COMPONENT}" == "cpu" ]]; then
+          if [[ "${NATIVE_COMPONENT}" == "ggml-cpu" || "${NATIVE_COMPONENT}" == "cpu" ]]; then
             ./install_requirements.sh --use-pt-pinned-commit
             # The LLM runner test and the op sample generator import executorch from
             # src/ without installing the wheel, so install their export-time
