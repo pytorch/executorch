@@ -29,7 +29,9 @@ struct MuseGlimmerPreparationSpec final {
   const int64_t max_soft_tokens;
   const MuseGlimmerImageLimits image_limits;
   const batching::Token bos_id = 200000;
-  const batching::Token patch_id = 200092;
+  const batching::Token patch_id = kMuseGlimmerImagePatchTokenId;
+  const batching::Token image_start_id = kMuseGlimmerImageStartTokenId;
+  const batching::Token image_end_id = kMuseGlimmerImageEndTokenId;
 };
 
 struct MuseGlimmerImageSpan {

@@ -6,11 +6,13 @@
 """Muse's template, tool-name translation, and tool-result ordering."""
 
 from collections import Counter
-from copy import deepcopy
 from functools import cached_property
 from pathlib import Path
 
-from executorch.examples.llm_server.python.chat_template import ChatTemplate
+from executorch.examples.llm_server.python.chat_template import (
+    ChatTemplate,
+    format_tool_names,
+)
 from executorch.examples.llm_server.python.errors import APIError
 
 from .framing import body_spans, CONTROLS, recipient_bodies, wire_tool_name
@@ -33,7 +35,18 @@ def resolve_tool_result_names(messages):
     return result
 
 
-def order_repeated_tool_results(messages):
+def _preserved_tool_name(name: str) -> str:
+    if name in ("self", "user", "commentary"):
+        raise APIError(
+            400,
+            f"Tool name {name!r} is a reserved Muse recipient",
+            "invalid_request_error",
+            "invalid_value",
+        )
+    return name
+
+
+def order_repeated_tool_results(messages, *, format_name=wire_tool_name):
     """Put results with the same rendered name in call order, in place.
 
     The template labels a result only with its function name, so the model can
@@ -59,7 +72,7 @@ def order_repeated_tool_results(messages):
             end += 1
         call_ids = Counter(call.id for call in calls)
         call_order = {
-            call.id: (index, wire_tool_name(call.function.name))
+            call.id: (index, format_name(call.function.name))
             for index, call in enumerate(calls)
             if call_ids[call.id] == 1 and call.function.name
         }
@@ -71,7 +84,7 @@ def order_repeated_tool_results(messages):
             if call is None or not message.name or ids[message.tool_call_id] != 1:
                 continue
             index, name = call
-            if name == wire_tool_name(message.name):
+            if name == format_name(message.name):
                 groups.setdefault(name, []).append((index, position))
         for positions in groups.values():
             ordered = [messages[position] for _, position in sorted(positions)]
@@ -82,8 +95,14 @@ def order_repeated_tool_results(messages):
 
 
 class MuseGlimmerChatTemplate(ChatTemplate):
-    def __init__(self, *args, **kwargs):
-        kwargs["chat_template"] = Path(__file__).with_suffix(".jinja").read_text()
+    format_tool_name = staticmethod(wire_tool_name)
+
+    def __init__(self, *args, preserve_tool_names: bool = False, **kwargs):
+        if preserve_tool_names:
+            self.format_tool_name = _preserved_tool_name
+        hf_tokenizer_path = args[0] if args else kwargs.get("hf_tokenizer_path")
+        if "chat_template" not in kwargs and hf_tokenizer_path:
+            kwargs["chat_template"] = Path(__file__).with_suffix(".jinja").read_text()
         super().__init__(*args, **kwargs)
 
     @cached_property
@@ -146,27 +165,5 @@ class MuseGlimmerChatTemplate(ChatTemplate):
                 count += boundaries[stop] - boundaries[begin]
         return count
 
-    def render(self, messages, tools=None, template_kwargs=None):
-        tools = deepcopy(tools)
-        names = {}
-        for tool in tools or []:
-            fn = tool["function"]
-            original = fn["name"]
-            wire = wire_tool_name(original)
-            if wire in names:
-                raise APIError(
-                    400,
-                    "Ambiguous Muse tool names",
-                    "invalid_request_error",
-                    "invalid_value",
-                )
-            names[wire] = original
-            fn["name"] = wire
-        messages = [m.model_copy(deep=True) for m in messages]
-        for message in messages:
-            if message.role == "tool" and message.name:
-                message.name = wire_tool_name(message.name)
-            for call in message.tool_calls or []:
-                if call.function.name:
-                    call.function.name = wire_tool_name(call.function.name)
-        return super().render(messages, tools=tools, template_kwargs=template_kwargs)
+    def _prepare_inputs(self, messages, tools):
+        return format_tool_names(messages, tools, format_name=self.format_tool_name)

@@ -1282,10 +1282,14 @@ TEST_F(CacheTest, DFlashDefaultMaskHasARowPerToken) {
   forward(flatten_step({{b, 0, 5}, {a, 0, 3}}));
   EXPECT_TRUE(cache.rewind(b, 3));
   EXPECT_TRUE(cache.rewind(a, 1));
-  std::erase_if(held, [&](const auto& entry) {
-    const auto& [seq, pos] = entry.second;
-    return (seq == b && pos >= 3) || (seq == a && pos >= 1);
-  });
+  for (auto it = held.begin(); it != held.end();) {
+    const auto& [seq, pos] = it->second;
+    if ((seq == b && pos >= 3) || (seq == a && pos >= 1)) {
+      it = held.erase(it);
+    } else {
+      ++it;
+    }
+  }
   forward(flatten_step({{a, 1, 3}, {b, 3, 4}}));
 }
 
