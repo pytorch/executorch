@@ -663,7 +663,7 @@ class QuantizeStage(Stage):
                 prepared_model, recipe.pre_convert_passes
             )
 
-            quantized_model = convert_pt2e(prepared_model)
+            quantized_model = convert_pt2e(prepared_model, **recipe.convert_kwargs)
 
             # Pass 4: post-convert passes.
             quantized_model = self._apply_passes(

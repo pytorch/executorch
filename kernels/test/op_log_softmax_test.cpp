@@ -125,6 +125,25 @@ class OpLogSoftmaxOutTest : public OperatorTest {
       EXPECT_TENSOR_CLOSE(out, expected);
     }
   }
+
+  template <class CTYPE, executorch::aten::ScalarType DTYPE>
+  void test_empty_input() {
+    TensorFactory<DTYPE> tf;
+    // Zero-size reduced dim (last and not last), zero-size inner dim, and
+    // zero-size outer dim only.
+    const std::vector<std::pair<std::vector<int32_t>, int64_t>> cases = {
+        {{0}, 0},
+        {{3, 0}, 1},
+        {{3, 0, 4}, 1},
+        {{3, 4, 0}, 1},
+        {{0, 4}, 0},
+        {{0, 3, 4}, 1}};
+    for (const auto& [sizes, dim] : cases) {
+      Tensor out = tf.zeros(sizes);
+      op_log_softmax_out(tf.zeros(sizes), dim, /*half_to_float=*/false, out);
+      EXPECT_TENSOR_EQ(out, tf.zeros(sizes));
+    }
+  }
 };
 
 TEST_F(OpLogSoftmaxOutTest, Smoke) {
@@ -527,4 +546,14 @@ TEST_F(OpLogSoftmaxOutTest, DoubleCase) {
           << ", channel=" << channel;
     }
   }
+}
+
+TEST_F(OpLogSoftmaxOutTest, EmptyInput) {
+  ET_SKIP_IF(
+      !SupportedFeatures::get()->op_log_softmax_dtype_double,
+      "This kernel does not support dtype double");
+
+#define TEST_ENTRY(ctype, dtype) test_empty_input<ctype, ScalarType::dtype>();
+  ET_FORALL_FLOATHBF16_TYPES(TEST_ENTRY)
+#undef TEST_ENTRY
 }

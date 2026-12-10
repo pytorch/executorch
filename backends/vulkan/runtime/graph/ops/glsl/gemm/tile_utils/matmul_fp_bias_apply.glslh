@@ -45,7 +45,7 @@ void apply_bias_vec(
 #ifdef BIAS_BUFFER
         bias_val = t_bias[bias_row * b_N4 + bias_n4];
 #else
-        bias_val = texelFetch(t_bias, ivec3(bias_n4, bias_row, 0), 0);
+        bias_val = VEC4_T(texelFetch(t_bias, ivec3(bias_n4, bias_row, 0), 0));
 #endif
         if (b_N == 1) {
           bias_val = VEC4_T(bias_val.x);

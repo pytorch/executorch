@@ -36,6 +36,36 @@ from torch.export import export
 from torch.export.graph_signature import InputKind, InputSpec, TensorArgument
 
 
+class TestPackedInt4SupportCheck(unittest.TestCase):
+    def test_check_only_does_not_repack_constant_weights(self):
+        from executorch.backends.mlx.custom_kernel_ops.packed_int4_linear import (
+            packed_8da4w_linear,
+        )
+
+        class Packed(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("codes", torch.zeros(64, 128, dtype=torch.uint8))
+                self.register_buffer("scale", torch.ones(64, 1, dtype=torch.float16))
+                self.register_buffer("offset", torch.zeros_like(self.scale))
+
+            def forward(self, x):
+                return packed_8da4w_linear(x, self.codes, self.scale, self.offset)
+
+        ep = export(
+            Packed(), (torch.ones(17, 256, dtype=torch.bfloat16),), strict=False
+        )
+        op = next(
+            n
+            for n in ep.graph.nodes
+            if n.target == torch.ops.mlx.packed_8da4w_linear.default
+        )
+        builder = MLXProgramBuilder(ep)
+        builder.check_support_only()
+        self.assertTrue(builder.node_info[op].supported)
+        self.assertFalse(builder.extra_constants)
+
+
 class TestMLXPartitionerRejectsToEdge(unittest.TestCase):
     """MLXPartitioner must only be used via to_edge_transform_and_lower."""
 
