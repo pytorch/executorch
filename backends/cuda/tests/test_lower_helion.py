@@ -456,7 +456,9 @@ class HelionLaunchContractTest(unittest.TestCase):
                 self.subTest(kernel=kernel.__name__, args=args),
                 self.assertRaisesRegex(NotImplementedError, diagnostic),
             ):
-                lower_helion._check_triton_index_arithmetic(kernel, (1,), (x, *args), {})
+                lower_helion._check_triton_index_arithmetic(
+                    kernel, (1,), (x, *args), {}
+                )
 
     def test_new_shape_guard_on_exported_size_is_rejected(self) -> None:
         # int() on a backed size records an equality guard and replaces
@@ -2470,17 +2472,22 @@ class LowerHelionTest(unittest.TestCase):
         for node in program.graph.nodes:
             if "helion_kernel_wrapper" in str(node.target):
                 node.meta["stack_trace"] = "probe-stack-trace"
-        with mock.patch.object(
-            BoundKernel, "autotune", side_effect=AssertionError("unexpected tuning")
-        ), mock.patch.object(
-            BoundKernel,
-            "__call__",
-            side_effect=AssertionError("unexpected Helion launch"),
-        ), mock.patch.object(
-            JITFunction, "run", side_effect=AssertionError("unexpected launch")
-        ), mock.patch.object(
-            helion_cute, "_capture_launch", wraps=helion_cute._capture_launch
-        ) as capture:
+        with (
+            mock.patch.object(
+                BoundKernel, "autotune", side_effect=AssertionError("unexpected tuning")
+            ),
+            mock.patch.object(
+                BoundKernel,
+                "__call__",
+                side_effect=AssertionError("unexpected Helion launch"),
+            ),
+            mock.patch.object(
+                JITFunction, "run", side_effect=AssertionError("unexpected launch")
+            ),
+            mock.patch.object(
+                helion_cute, "_capture_launch", wraps=helion_cute._capture_launch
+            ) as capture,
+        ):
             LowerHelionPass()(program)
         # A CuTe launch never goes through JITFunction.run; capturing the
         # launch (instead of calling the entrypoint with Helion's launcher)
@@ -2774,7 +2781,14 @@ class LowerHelionTest(unittest.TestCase):
                 env = size.node.shape_env
                 real_refresh = lower_helion._refresh_view_fakes
 
-                def refresh_then_specialize(*args, **kwargs):
+                def refresh_then_specialize(
+                    *args,
+                    real_refresh=real_refresh,
+                    change=change,
+                    size=size,
+                    env=env,
+                    **kwargs,
+                ):
                     result = real_refresh(*args, **kwargs)
                     if kwargs.get("seeds"):
                         if change == "guard":
@@ -2823,6 +2837,12 @@ class LowerHelionTest(unittest.TestCase):
             self.skipTest("dynamic shapes are supported on the Triton backend only")
         from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
+        def make_launch_recorder(launches):
+            def capture_launch(device, grid, *args, **kwargs):
+                launches.append((device, grid, args, kwargs))
+
+            return capture_launch
+
         block_size = 256 if scaled else 128
         for bound in (n_max - block_size, n_max):
             with self.subTest(bound=bound):
@@ -2841,9 +2861,7 @@ class LowerHelionTest(unittest.TestCase):
                 lower_helion._check_index_range(kernel, list(args))
                 entry = getattr(lower_helion.PyCodeCache.load(source), kernel.name)
                 launches = []
-
-                def capture_launch(device, grid, *args, **kwargs):
-                    launches.append((device, grid, args, kwargs))
+                capture_launch = make_launch_recorder(launches)
 
                 with mode:
                     entry(*args, _launcher=capture_launch)

@@ -547,10 +547,22 @@ class _CuteOperandFacts(NamedTuple):
     stable_layouts: set[Node]
 
 
-def _cute_operand_facts(
-    root: GraphModule, aligned_roots: set[Node], stale: set[Node]
-) -> _CuteOperandFacts:
-    """Find stable layouts and 16-byte aligned operands in the root graph."""
+def _cute_getitem_alias_source(node: Node) -> tuple[Node, object] | None:
+    if len(node.args) != 2:
+        return None
+    source, index = node.args
+    if not isinstance(source, Node) or type(index) is not int:
+        return None
+    values = source.meta.get("val")
+    if not isinstance(values, (list, tuple)) or not -len(values) <= index < len(values):
+        return None
+    return source, values[index]
+
+
+def _cute_storage_alignment_checker(
+    aligned_roots: set[Node], stale: set[Node]
+) -> Callable[[Node, FakeTensor], bool]:
+    """Trace operands back to storage known to be aligned."""
     aten = torch.ops.aten
     allocating_ops = {
         aten.empty.memory_format,
@@ -581,17 +593,10 @@ def _cute_operand_facts(
         if isinstance(target, EdgeOpOverload):
             target = target._op
         if target is operator.getitem:
-            if len(node.args) != 2:
+            alias = _cute_getitem_alias_source(node)
+            if alias is None:
                 return False
-            source, index = node.args
-            if not isinstance(source, Node) or type(index) is not int:
-                return False
-            values = source.meta.get("val")
-            if not isinstance(values, (list, tuple)) or not -len(values) <= index < len(
-                values
-            ):
-                return False
-            value = values[index]
+            source, value = alias
         elif isinstance(target, torch._ops.OpOverload) and target.namespace == "aten":
             if target.is_view:
                 source = node.args[0] if node.args else node.kwargs.get("self")
@@ -624,6 +629,14 @@ def _cute_operand_facts(
             and has_aligned_storage(source, value)
         )
 
+    return has_aligned_storage
+
+
+def _cute_operand_facts(
+    root: GraphModule, aligned_roots: set[Node], stale: set[Node]
+) -> _CuteOperandFacts:
+    """Find stable layouts and 16-byte aligned operands in the root graph."""
+    has_aligned_storage = _cute_storage_alignment_checker(aligned_roots, stale)
     aligned = set()
     stable_layouts = set()
     unstable: set[Node] = set(stale)
@@ -764,26 +777,38 @@ def _trace_helion_call(
         raise RuntimeError("Helion lowering lost the kernel launch during capture")
     _check_no_placeholder_mutation(traced, captured.kernel.name)
     _check_outputs_do_not_alias_inputs(traced)
-    kernel = call.captured.kernel
-    if kernel.settings.backend == _TRITON_BACKEND:
-        launch_tensors = [
-            leaf.meta["val"]
-            for n in traced.graph.nodes
-            if is_launch(n)
-            for leaf in pytree.tree_leaves((n.args, n.kwargs))
-            if isinstance(leaf, Node) and isinstance(leaf.meta.get("val"), torch.Tensor)
-        ]
-        if any(_has_symbolic_sizes(t) for t in (*call.fake_arguments, *launch_tensors)):
-            _check_index_range(kernel, launch_tensors)
-            if kernel.settings.index_dtype is not torch.int64:
-                if not triton_launches:
-                    raise NotImplementedError(
-                        "Helion lowering cannot prove int32 Triton indexing "
-                        "without the generated launch; set index_dtype=torch.int64"
-                    )
-                for launch in triton_launches:
-                    _check_triton_index_arithmetic(*launch)
+    if call.captured.kernel.settings.backend == _TRITON_BACKEND:
+        _check_triton_launch_indices(call, traced, is_launch, triton_launches)
     return traced, call.argument_nodes
+
+
+def _check_triton_launch_indices(
+    call: _HelionCall,
+    traced: GraphModule,
+    is_launch: Callable[[Node], bool],
+    triton_launches: list[tuple[JITFunction, Any, tuple[Any, ...], dict[str, Any]]],
+) -> None:
+    launch_tensors = [
+        leaf.meta["val"]
+        for n in traced.graph.nodes
+        if is_launch(n)
+        for leaf in pytree.tree_leaves((n.args, n.kwargs))
+        if isinstance(leaf, Node) and isinstance(leaf.meta.get("val"), torch.Tensor)
+    ]
+    if not any(_has_symbolic_sizes(t) for t in (*call.fake_arguments, *launch_tensors)):
+        return
+
+    kernel = call.captured.kernel
+    _check_index_range(kernel, launch_tensors)
+    if kernel.settings.index_dtype is torch.int64:
+        return
+    if not triton_launches:
+        raise NotImplementedError(
+            "Helion lowering cannot prove int32 Triton indexing "
+            "without the generated launch; set index_dtype=torch.int64"
+        )
+    for launch in triton_launches:
+        _check_triton_index_arithmetic(*launch)
 
 
 class _ShapeGuardSnapshot(NamedTuple):
@@ -881,7 +906,7 @@ def _check_fake_replay(shape_envs: set[ShapeEnv], phase: str) -> Iterator[None]:
     _check_no_new_shape_guards(snapshots, replay=phase)
 
 
-def _check_triton_index_arithmetic(
+def _check_triton_index_arithmetic(  # noqa: C901
     kernel: JITFunction, grid: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> None:
     """Prove int32 arithmetic on the generated address and mask paths."""
@@ -1013,14 +1038,19 @@ def _check_triton_index_arithmetic(
                 and type(zero) is int
                 and zero == 0
             ):
-                if scope.get("tl") is not tl or "tl" in kernel.arg_names or writes["tl"]:
+                if (
+                    scope.get("tl") is not tl
+                    or "tl" in kernel.arg_names
+                    or writes["tl"]
+                ):
                     fail("unsupported Triton language binding")
                 extent_value = launch_args.get(extent.id)
                 if (
                     extent.id not in kernel.arg_names
                     or writes[extent.id]
                     or (
-                        extent.id in kwargs and extent.id in kernel.arg_names[: len(args)]
+                        extent.id in kwargs
+                        and extent.id in kernel.arg_names[: len(args)]
                     )
                     or not (
                         type(extent_value) is int
@@ -1031,7 +1061,10 @@ def _check_triton_index_arithmetic(
                         f"expected an unassigned integer launch argument for {extent.id}"
                     )
                 annotation = annotations.get(extent.id)
-                if annotation is not None and triton_op(annotation) not in signed_dtypes:
+                if (
+                    annotation is not None
+                    and triton_op(annotation) not in signed_dtypes
+                ):
                     fail(
                         f"unsupported scalar type for {extent.id}: {ast.unparse(annotation)}"
                     )
