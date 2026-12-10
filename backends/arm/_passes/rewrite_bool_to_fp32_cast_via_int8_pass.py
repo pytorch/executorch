@@ -65,6 +65,7 @@ class RewriteBoolToFp32CastViaInt8Pass(ArmPass):
                     kwargs={
                         "dtype": torch.float32,
                     },
+                    from_node=node,
                 )
                 for user in users:
                     user.replace_input_with(node, cast_after)

@@ -1,6 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
-# Copyright 2025 Arm Limited and/or its affiliates.
+# Copyright 2025-2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -166,7 +166,9 @@ class FunctionDtypeConstraint:
 
 def _load_edge_dialect_info() -> Dict[str, Dict[str, Any]]:
     yaml = YAML(typ="safe")
-    edge_yaml = resources.read_text(edge_package, "edge.yaml", encoding="utf-8")
+    edge_yaml = (
+        resources.files(edge_package).joinpath("edge.yaml").read_text(encoding="utf-8")
+    )
     edge_dialect_yaml_info = yaml.load(edge_yaml)
     if edge_dialect_yaml_info:
         return {

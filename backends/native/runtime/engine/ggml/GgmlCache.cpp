@@ -144,6 +144,12 @@ GgmlSequenceCache::GgmlSequenceCache(
           cfg.capacity,
           ring_rows(geometry, cfg)) {}
 
+bool GgmlKvPool::stores_f32() const {
+  return std::all_of(types_.begin(), types_.end(), [](const LayerType& layer) {
+    return layer.storage == GGML_TYPE_F32;
+  });
+}
+
 void GgmlKvPool::reserve(ggml_backend_t backend, int rows) {
   ggml_backend_buffer_type_t buffer_type =
       ggml_backend_get_default_buffer_type(backend);

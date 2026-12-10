@@ -52,6 +52,7 @@ def define_common_targets(is_fbcode=False):
                 name = "bundled_test" + aten_suffix,
                 srcs = [
                     "bundled_module_test.cpp",
+                    "bundled_program_error_stats_test.cpp",
                 ],
                 deps = [
                     "//executorch/devtools/bundled_program:runtime" + aten_suffix,
@@ -59,6 +60,7 @@ def define_common_targets(is_fbcode=False):
                     "//executorch/extension/module:bundled_module" + aten_suffix,
                     "//executorch/extension/tensor:tensor" + aten_suffix,
                     "//executorch/runtime/core/exec_aten/testing_util:tensor_util" + aten_suffix,
+                    "//executorch/runtime/platform:platform",
                 ],
                 env = {
                     "RESOURCES_PATH": "$(location :resources)/resources",
