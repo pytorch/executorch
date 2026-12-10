@@ -391,7 +391,10 @@ inline const CacheAttentionKernel* match_cache_kernel(
       view.k.shape(0) != 1 || view.v.shape() != view.k.shape()) {
     return nullptr;
   }
-  // Compressed storage holds codes, two to a byte.
+  // Compressed storage holds codes, two to a byte. A chain over them
+  // decodes K/V to q's dtype (cache_attention_compressed's reference) where
+  // the cache's own attention decodes them to the cache's, so it serves only
+  // a cache of q's dtype.
   const bool compressed = view.storage != 0;
   const int64_t head_dim = view.k.shape(3) * (compressed ? 2 : 1);
   for (const auto* k : kernels) {
@@ -402,7 +405,8 @@ inline const CacheAttentionKernel* match_cache_kernel(
         k->window == view.window && view.k.shape(2) >= k->slots_lo &&
         view.k.shape(2) <= k->slots_hi && view.start >= k->start_lo &&
         view.start <= k->start_hi && k->kv_storage == view.storage &&
-        (compressed || view.k.dtype() == resolve_dtype(k->kv_dtype)) &&
+        (compressed ? view.rows_dtype == q.dtype()
+                    : view.k.dtype() == resolve_dtype(k->kv_dtype)) &&
         view.v.dtype() == view.k.dtype()) {
       return k;
     }
@@ -481,15 +485,29 @@ inline array run_cache_kernel(
     }
     std::vector<array> inputs;
     for (const auto& in : l.inputs) {
+      const auto stored = [&](const array& a) {
+        return reshape(
+            in.view_dtype < 0
+                ? a
+                : ::mlx::core::view(a, resolve_dtype(in.view_dtype), s),
+            as(in.shape),
+            s);
+      };
       switch (in.source) {
         case CacheKernelSource::Q:
           inputs.push_back(reshape(q, as(in.shape), s));
           break;
         case CacheKernelSource::K:
-          inputs.push_back(reshape(view.k, as(in.shape), s));
+          inputs.push_back(stored(view.k));
           break;
         case CacheKernelSource::V:
-          inputs.push_back(reshape(view.v, as(in.shape), s));
+          inputs.push_back(stored(view.v));
+          break;
+        case CacheKernelSource::KParams:
+          inputs.push_back(stored(view.k_params.value()));
+          break;
+        case CacheKernelSource::VParams:
+          inputs.push_back(stored(view.v_params.value()));
           break;
         case CacheKernelSource::Positions:
           inputs.push_back(reshape(

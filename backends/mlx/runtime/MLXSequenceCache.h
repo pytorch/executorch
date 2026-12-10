@@ -263,6 +263,10 @@ class Storage {
   bool compressed() const {
     return compressed_;
   }
+  // The dtype rows are stored in, or, compressed, decode to.
+  ::mlx::core::Dtype dtype() const {
+    return dtype_;
+  }
 
   bool retains(int begin, int end) const {
     const int oldest = ring_ ? std::max(0, highwater_ - slots_) : 0;
@@ -970,7 +974,8 @@ class KVAttentionLayer final : public AttentionLayer {
             window,
             static_cast<int8_t>(staged.format()),
             p.params.k,
-            p.params.v};
+            p.params.v,
+            staged.dtype()};
       }
       const KV& kv = staged.buffers();
       return StagedView{kv.k, kv.v, position, window};
