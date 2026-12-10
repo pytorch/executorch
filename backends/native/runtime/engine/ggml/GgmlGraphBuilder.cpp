@@ -346,6 +346,13 @@ void GraphBuilder::begin() {
   }
 }
 
+void GraphBuilder::bind_rows(
+    std::vector<ggml_tensor*> input_rows,
+    std::vector<RowsColumns> output_rows) {
+  input_rows_ = std::move(input_rows);
+  output_rows_ = std::move(output_rows);
+}
+
 GraphInstance GraphBuilder::build() {
   begin();
   seed_values();
@@ -357,14 +364,58 @@ GraphInstance GraphBuilder::build() {
       lower(node);
     }
   }
-  // In-place writes are already in the graph (expand_write); write-backs run
-  // after every output.
-  for (const OutputSlot& output : outputs_) {
+  // In-place writes are already in the graph (expand_write); rows-buffer
+  // writes and write-backs run after every output, so that no output reads
+  // rows or a buffer this run already overwrote.
+  std::vector<ggml_tensor*> row_writes;
+  for (size_t i = 0; i < outputs_.size(); ++i) {
+    const OutputSlot& output = outputs_[i];
     TensorRef value = tensor(output.id);
     value.tensor = as_output(value.tensor, output.meta);
     ggml_set_output(value.tensor);
     ggml_build_forward_expand(instance_.graph, value.tensor);
     instance_.outputs.push_back(value);
+    if (i < output_rows_.size() && output_rows_[i].rows != nullptr) {
+      ggml_context* ctx = instance_.context.get();
+      ggml_tensor* rows = output_rows_[i].rows;
+      const int64_t width = value.tensor->ne[0];
+      if (width == 0) {
+        throw std::runtime_error(
+            "ggml: an output of no columns cannot write rows of a rows buffer");
+      }
+      // The binding fit the declared width in the buffer; more computed
+      // columns would write over a neighbouring output's.
+      const int64_t column = output_rows_[i].first_column;
+      const int64_t declared =
+          output.meta.sizes.empty() ? 0 : output.meta.sizes.back();
+      if (width > declared) {
+        throw std::runtime_error(
+            "ggml: output " + std::to_string(i) + " computes " +
+            std::to_string(width) + " columns, more than the " +
+            std::to_string(declared) + " it declares");
+      }
+      if (width != rows->ne[0]) {
+        rows = ggml_view_2d(
+            ctx,
+            rows,
+            width,
+            rows->ne[1],
+            rows->nb[1],
+            static_cast<size_t>(column) * ggml_element_size(rows));
+      }
+      const int64_t count = ggml_nelements(value.tensor) / width;
+      ggml_tensor* index = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, count);
+      ggml_set_input(index);
+      ggml_tensor* written = set_rows_checked(
+          ctx,
+          rows,
+          ggml_reshape_2d(ctx, value.tensor, width, count),
+          index,
+          "output " + std::to_string(i));
+      row_writes.push_back(written);
+      instance_.rows_indices.push_back(
+          {.index = index, .op = written, .output = true, .slot = i});
+    }
   }
   std::vector<ggml_tensor*> copies;
   for (size_t i = 0; i < method_.output_specs.size(); ++i) {
@@ -374,6 +425,9 @@ GraphInstance GraphBuilder::build() {
         copies.push_back(copy);
       }
     }
+  }
+  for (ggml_tensor* written : row_writes) {
+    ggml_build_forward_expand(instance_.graph, written);
   }
   for (ggml_tensor* copy : copies) {
     ggml_build_forward_expand(instance_.graph, copy);
@@ -516,9 +570,32 @@ std::vector<uint8_t> InputSlot::upload_bytes() const {
   return packed;
 }
 
+// The input gathers its rows from `rows` at indices filled on every run.
+void GraphBuilder::seed_from_rows(size_t i, ggml_tensor* rows) {
+  const InputSlot& input = inputs_[i];
+  ggml_context* ctx = instance_.context.get();
+  const int64_t count =
+      static_cast<int64_t>(checked_numel(input.sizes)) / rows->ne[0];
+  ggml_tensor* index = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, count);
+  ggml_set_name(index, method_.graph.value(input.id).name.c_str());
+  ggml_set_input(index);
+  ggml_tensor* gathered = ggml_get_rows(ctx, rows, index);
+  const auto ne = reversed_extents(input.sizes);
+  set(input.id,
+      TensorRef{
+          ggml_reshape_4d(ctx, gathered, ne[0], ne[1], ne[2], ne[3]),
+          input.sizes});
+  instance_.rows_indices.push_back(
+      {.index = index, .op = gathered, .output = false, .slot = i});
+}
+
 void GraphBuilder::seed_values() {
   for (size_t i = 0; i < inputs_.size(); ++i) {
     const InputSlot& input = inputs_[i];
+    if (i < input_rows_.size() && input_rows_[i] != nullptr) {
+      seed_from_rows(i, input_rows_[i]);
+      continue;
+    }
     const ggml_type type = input.meta.dtype == ScalarType::Bool
         ? GGML_TYPE_F32
         : compute_type(input.meta);

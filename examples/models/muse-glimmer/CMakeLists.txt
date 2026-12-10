@@ -268,7 +268,9 @@ if(MUSE_GLIMMER_BUILD_BATCHING OR MUSE_GLIMMER_BUILD_BATCHING_TESTS)
     endif()
     # The factory offers the native engine wherever it is installed.
     if(_native_ggml)
-      list(APPEND _batching_backend_library native_batching native_ggml_engine)
+      list(APPEND _batching_backend_library native_batching
+           native_dflash_executor native_ggml_engine
+      )
     endif()
     set(_batching_dependencies
         extension_llm_batching

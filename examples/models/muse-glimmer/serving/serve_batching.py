@@ -10,8 +10,9 @@ Requires an off-graph batching export: export_solo.py --use-offgraph-kv-cache
 for MLX; add --backend cuda for CUDA. Both serve text and images when exported
 with --mmproj. --backend native serves a .ptn from backends/native's
 export_hf_llm.py --offgraph_cache --logits_to_keep selected on the ggml engine
-(text only). DFlash is opt-in and requires a matching export; the legacy
-launcher and runners remain separate.
+(text only). DFlash is opt-in and requires a matching export; on --backend
+native it pairs the .ptn with a DFlash or DFlash2 draft .ptn (--dflash-draft).
+The legacy launcher and runners remain separate.
 """
 
 import argparse
@@ -79,7 +80,27 @@ def _parse_args(argv=None):
         "--dflash-n-draft",
         type=int,
         default=0,
-        help="Draft proposals per round; 0 uses the exported maximum minus one.",
+        help="Draft proposals per round; 0 uses the exported maximum minus one, "
+        "or a native draft's block size minus one.",
+    )
+    parser.add_argument(
+        "--dflash-draft",
+        metavar="PATH",
+        help="--backend native: the DFlash or DFlash2 draft .ptn exported for "
+        "--model-path; required with --dflash.",
+    )
+    parser.add_argument(
+        "--dflash-on-cpu",
+        action="store_true",
+        help="--backend native: allow --dflash on the CPU device, where "
+        "drafting can be slower than decoding alone.",
+    )
+    parser.add_argument(
+        "--dflash-max-verify-rows",
+        type=int,
+        metavar="ROWS",
+        help="--backend native: rows every DFlash session of a step verifies "
+        "together, each drafting at most its share less one; 0: no limit.",
     )
     parser.add_argument("--model-id", default="muse_glimmer")
     parser.add_argument("--max-context", type=int, required=True)
@@ -156,6 +177,21 @@ def _parse_args(argv=None):
         parser.error("--dflash-n-draft must be nonnegative and below INT32_MAX")
     if args.dflash_n_draft and not args.dflash:
         parser.error("--dflash-n-draft requires --dflash")
+    native_dflash = (
+        args.dflash_draft is not None
+        or args.dflash_on_cpu
+        or args.dflash_max_verify_rows is not None
+    )
+    if native_dflash and not args.dflash:
+        parser.error(
+            "--dflash-draft, --dflash-on-cpu and --dflash-max-verify-rows "
+            "require --dflash"
+        )
+    if (
+        args.dflash_max_verify_rows is not None
+        and not 0 <= args.dflash_max_verify_rows < _INT32_MAX
+    ):
+        parser.error("--dflash-max-verify-rows must be nonnegative and below INT32_MAX")
     if not 4 <= args.max_vision_patches <= _INT32_MAX:
         parser.error(f"--max-vision-patches must be between 4 and {_INT32_MAX}")
     if args.max_context <= 1:
@@ -182,11 +218,20 @@ def _validate_backend(parser, args):
             "--native-device, --native-kv-dtype and --native-cpu-threads need "
             "--backend native"
         )
+    if args.backend != "native" and (
+        args.dflash_draft is not None
+        or args.dflash_on_cpu
+        or args.dflash_max_verify_rows is not None
+    ):
+        parser.error(
+            "--dflash-draft, --dflash-on-cpu and --dflash-max-verify-rows need "
+            f"--backend native; the {args.backend} program carries its own draft"
+        )
     if args.backend == "native":
         if args.native_cpu_threads is not None and args.native_cpu_threads < 0:
             parser.error("--native-cpu-threads must be nonnegative")
-        if args.dflash:
-            parser.error("--backend native does not support --dflash")
+        if args.dflash and args.dflash_draft is None:
+            parser.error("--backend native --dflash requires --dflash-draft")
         if args.pos_embed_path is not None:
             parser.error("--backend native serves text only; omit --pos-embed-path")
         if args.data_path is not None:
@@ -204,7 +249,13 @@ def _validate_paths(parser, args):
     args.worker_bin = os.path.expanduser(args.worker_bin)
     if shutil.which(args.worker_bin) is None:
         parser.error("--worker-bin must name an executable file or command on PATH")
-    for name in ("model_path", "data_path", "tokenizer_path", "pos_embed_path"):
+    for name in (
+        "model_path",
+        "data_path",
+        "tokenizer_path",
+        "pos_embed_path",
+        "dflash_draft",
+    ):
         value = getattr(args, name)
         if value is None:
             continue
@@ -257,6 +308,9 @@ def _worker_command(args):
         ("native_device", args.native_device),
         ("native_kv_dtype", args.native_kv_dtype),
         ("native_cpu_threads", args.native_cpu_threads),
+        ("dflash_draft", args.dflash_draft),
+        ("dflash_on_cpu", "true" if args.dflash_on_cpu else None),
+        ("dflash_max_verify_rows", args.dflash_max_verify_rows),
     ):
         if value is not None:
             # gflags requires '=' to pass false for boolean flags.

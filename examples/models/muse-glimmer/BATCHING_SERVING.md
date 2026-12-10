@@ -5,7 +5,8 @@ generation with text only or with ordered images in the submitted
 conversation, and text-only generation on the native ggml engine. They are
 opt-in entry points; the
 legacy runners and export defaults remain unchanged. DFlash batching runs on MLX
-(text only) and CUDA, which also serves images when exported with `--mmproj`.
+(text only), native (text only, with a draft package) and CUDA, which also
+serves images when exported with `--mmproj`.
 CUDA specifics are in [CUDA](#cuda) below, native ones in [Native](#native).
 
 ## Export
@@ -526,8 +527,8 @@ The pool holds `--max-context` cells for every resident session
 (`--max-sessions`, `--prefix-cache-entries` snapshots and capture slots), and
 its storage grows with the cells in use. `--max-context` must fit the context
 length the package was exported with. The native worker serves text only and
-reads its weights from the `.ptn`: `--dflash`, `--pos-embed-path` and
-`--data-path` are rejected. `--native-device` picks `cpu` (default) or
+reads its weights from the `.ptn`: `--pos-embed-path` and `--data-path` are
+rejected. `--native-device` picks `cpu` (default) or
 `gpu`, and `--native-kv-dtype` stores the cache as `fp16` on a GPU and
 `fp32` on the CPU (`auto`, the default), or as `fp32` or `fp16`.
 `--native-cpu-threads` sets the Native context's CPU thread count (0 keeps
@@ -536,3 +537,22 @@ the engine default). For testing, the worker's
 attention. ggml supports this on CPU with an FP32 cache; it rejects a
 request on GPU or with an FP16 cache. It changes neither cache storage nor
 accumulation precision.
+
+`--dflash` speculates greedily with a DFlash or DFlash2 draft, which the
+native backend loads from its own package, exported for this `.ptn`:
+
+```sh
+python -m executorch.backends.native.examples.hf_llm.export_dflash \
+  --draft_gguf /path/to/models/mg-dflash/draft.gguf \
+  --target_ptn /path/to/models/mg-native/model.ptn \
+  --output /path/to/models/mg-native/draft.ptn
+```
+
+Serve it by adding `--dflash --dflash-draft /path/to/models/mg-native/draft.ptn`.
+The draft package sets the block size, candidates, taps and mask token, and
+`--dflash-n-draft` 0 (the default) drafts a block less one token. Greedy
+requests produce the tokens the `.ptn` produces alone, except for rare flips
+where two tokens nearly tie; others decode plainly.
+Drafting on the CPU can be slower than decoding alone, so the CPU device also
+needs `--dflash-on-cpu`. The worker exits at startup, naming the check, for a
+draft that is missing or does not pair with the `.ptn`.
