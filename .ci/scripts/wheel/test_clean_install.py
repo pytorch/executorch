@@ -43,13 +43,6 @@ REQUIRED_IMPORTS: List[str] = [
     "executorch.backends.xnnpack.partition.xnnpack_partitioner",
 ]
 
-# Distributions that are legitimately present without being declared.
-#
-# torch, because the wheel deliberately does not declare it: a consumer brings the build
-# matching their platform and accelerator. The rest are what torch itself requires, so they are
-# guaranteed alongside it.
-ASSUMED_PRESENT: Set[str] = {"torch", "executorch"}
-
 
 def _normalise(name: str) -> str:
     return name.lower().replace("-", "_").replace(".", "_")
@@ -77,18 +70,9 @@ def _requirements_of(distribution: str) -> Set[str]:
 
 
 def _allowed_distributions() -> Set[str]:
-    """Every distribution a clean install is entitled to import.
-
-    The wheel's own declared requirements and torch, then the full transitive closure of both,
-    because pip installs a dependency's dependencies too. Computed to a fixed point rather than
-    a fixed depth: `six` arrives three levels down, through pandas and python-dateutil, and a
-    depth limited walk reported it as undeclared.
-    """
-    allowed = {_normalise(name) for name in ASSUMED_PRESENT}
-    allowed |= _requirements_of("executorch")
-    allowed |= _requirements_of("torch")
-
-    pending = set(allowed)
+    """The wheel and the transitive closure of its declared requirements."""
+    allowed: Set[str] = set()
+    pending = {"executorch"}
     while pending:
         allowed |= pending
         discovered = set()

@@ -64,10 +64,7 @@ conda activate et
 # For the smoke test's C++ consumer builds.
 & "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64
 
-# The torch, torchao nightly and torchvision the smoke test needs: CPU torch, since the
-# Python side of this wheel carries no CUDA; the torchao the wheel declares, which PyPI does
-# not carry; and with --example the torchvision the model run needs, as the release build's
-# pre-build hook does.
+# The Windows exporter uses CPU PyTorch and TorchAO. The model smoke test also needs torchvision.
 Invoke-Native { python install_requirements.py --example }
 # With its declared dependencies, as a user installs it: the smoke test's clean-install
 # check fails on any module the wheel needs and does not declare.
