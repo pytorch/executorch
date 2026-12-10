@@ -3413,6 +3413,294 @@ TEST(GgmlEngineTest, CellStepEndsWithItsForward) {
   EXPECT_EQ(cache.batch().pos(a), 1);
 }
 
+// positions = raw[order] of a [1, tokens] raw: each of the tokens rows is all
+// of raw, so the gather holds tokens * tokens values.
+std::vector<uint8_t> make_square_gathered_position_program(int64_t tokens) {
+  TestProgram program;
+  program.input(
+      "q", fbs::ScalarType::FLOAT, {1, kOffGraphHeads, tokens, kOffGraphDim});
+  program.input(
+      "k", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, kOffGraphDim});
+  program.input(
+      "v", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, kOffGraphDim});
+  program.input("raw", fbs::ScalarType::LONG, {1, tokens});
+  program.input("order", fbs::ScalarType::LONG, {tokens});
+  program.call(
+      "position",
+      "torch.ops.aten.index.Tensor",
+      {{"self", std::string("raw")}, {"indices", TestOptionalTensors{"order"}}},
+      fbs::ScalarType::LONG,
+      {tokens, tokens});
+  program.call(
+      "attention",
+      "torch.ops.kvcache.update_and_attend.default",
+      {{"q", std::string("q")},
+       {"k", std::string("k")},
+       {"v", std::string("v")},
+       {"position", std::string("position")},
+       {"layer_id", int64_t{0}},
+       {"scale", kOffGraphScale}},
+      fbs::ScalarType::FLOAT,
+      {1, kOffGraphHeads, tokens, kOffGraphDim});
+  return program.finish("attention");
+}
+
+// make_update_and_attend_program whose positions [T, 1] gather a [T] input
+// by a second [T] input, as a draft reorders its K/V rows.
+std::vector<uint8_t> make_gathered_position_attention_program(int64_t tokens) {
+  TestProgram program;
+  program.input(
+      "q", fbs::ScalarType::FLOAT, {1, kOffGraphHeads, tokens, kOffGraphDim});
+  program.input(
+      "k", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, kOffGraphDim});
+  program.input(
+      "v", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, kOffGraphDim});
+  program.input("raw", fbs::ScalarType::LONG, {tokens});
+  program.input("order", fbs::ScalarType::LONG, {tokens});
+  program.call(
+      "gathered",
+      "torch.ops.aten.index.Tensor",
+      {{"self", std::string("raw")}, {"indices", TestOptionalTensors{"order"}}},
+      fbs::ScalarType::LONG,
+      {tokens});
+  program.call(
+      "position",
+      "torch.ops.aten.unsqueeze.default",
+      {{"self", std::string("gathered")}, {"dim", int64_t{-1}}},
+      fbs::ScalarType::LONG,
+      {tokens, 1});
+  program.call(
+      "attention",
+      "torch.ops.kvcache.update_and_attend.default",
+      {{"q", std::string("q")},
+       {"k", std::string("k")},
+       {"v", std::string("v")},
+       {"position", std::string("position")},
+       {"layer_id", int64_t{0}},
+       {"scale", kOffGraphScale}},
+      fbs::ScalarType::FLOAT,
+      {1, kOffGraphHeads, tokens, kOffGraphDim});
+  return program.finish("attention");
+}
+
+// The host reads off-graph positions through a gather of inputs, attending as
+// if they were given directly, and refuses a gather outside its source,
+// negative rows included.
+TEST(GgmlEngineTest, OffGraphPositionsMayGatherInputs) {
+  InstalledCache direct_cache = install_cache(16, 16);
+  InstalledCache gathered_cache = install_cache(16, 16);
+  auto host = GgmlEngineHost::create();
+  auto direct_context = make_context(
+      *host, make_update_and_attend_program(3), direct_cache.options);
+  auto gathered_context = make_context(
+      *host,
+      make_gathered_position_attention_program(3),
+      gathered_cache.options);
+  auto direct = direct_context->compile("forward");
+  auto gathered = gathered_context->compile("forward");
+  std::vector<float> q(kOffGraphHeads * 3 * kOffGraphDim);
+  std::vector<float> kv(kOffGraphKvHeads * 3 * kOffGraphDim);
+  const std::vector<int64_t> order = {1, 2, 0};
+  for (const int64_t start : {0, 3}) {
+    for (size_t i = 0; i < q.size(); ++i) {
+      q[i] = static_cast<float>(std::sin(0.37 * i + start));
+    }
+    for (size_t i = 0; i < kv.size(); ++i) {
+      kv[i] = static_cast<float>(std::cos(0.23 * i - start));
+    }
+    const std::vector<int64_t> positions = {start, start + 1, start + 2};
+    // raw[order] is positions.
+    const std::vector<int64_t> raw = {start + 2, start, start + 1};
+    std::vector<float> want(q.size());
+    std::vector<float> got(q.size());
+    for (EngineExecutable* run : {direct.get(), gathered.get()}) {
+      run->set_input(0, q.data(), q.size(), ScalarType::Float);
+      run->set_input(1, kv.data(), kv.size(), ScalarType::Float);
+      run->set_input(2, kv.data(), kv.size(), ScalarType::Float);
+    }
+    direct->set_input(3, positions.data(), 3, ScalarType::Long);
+    gathered->set_input(3, raw.data(), 3, ScalarType::Long);
+    gathered->set_input(4, order.data(), 3, ScalarType::Long);
+    direct->execute();
+    gathered->execute();
+    direct->get_output(0, want.data(), want.size(), ScalarType::Float);
+    gathered->get_output(0, got.data(), got.size(), ScalarType::Float);
+    EXPECT_EQ(got, want);
+  }
+  for (const std::vector<int64_t>& outside :
+       {std::vector<int64_t>{0, 1, 3}, std::vector<int64_t>{0, 1, -1}}) {
+    gathered->set_input(4, outside.data(), 3, ScalarType::Long);
+    EXPECT_THROW(gathered->execute(), std::runtime_error);
+  }
+}
+
+// The peak resident set in KiB: Linux reports ru_maxrss in KiB, macOS in
+// bytes.
+int64_t peak_rss_kib() {
+  rusage usage{};
+  if (getrusage(RUSAGE_SELF, &usage) != 0) {
+    return -1;
+  }
+#ifdef __APPLE__
+  return usage.ru_maxrss / 1024;
+#else
+  return usage.ru_maxrss;
+#endif
+}
+
+// Runs make_square_gathered_position_program(4096) once and exits 0 if execute
+// threw while the peak resident set grew by less than 64 MiB.
+[[noreturn]] void run_gather_over_the_budget() {
+  constexpr int64_t kTokens = 4096;
+  InstalledCache cache = install_cache(kTokens, kTokens);
+  auto host = GgmlEngineHost::create();
+  auto context = make_context(
+      *host, make_square_gathered_position_program(kTokens), cache.options);
+  auto executable = context->compile("forward");
+  const std::vector<float> q(kOffGraphHeads * kTokens * kOffGraphDim);
+  const std::vector<float> kv(kOffGraphKvHeads * kTokens * kOffGraphDim);
+  std::vector<int64_t> raw(kTokens);
+  std::iota(raw.begin(), raw.end(), 0);
+  const std::vector<int64_t> order(kTokens, 0);
+  executable->set_input(0, q.data(), q.size(), ScalarType::Float);
+  executable->set_input(1, kv.data(), kv.size(), ScalarType::Float);
+  executable->set_input(2, kv.data(), kv.size(), ScalarType::Float);
+  executable->set_input(3, raw.data(), raw.size(), ScalarType::Long);
+  executable->set_input(4, order.data(), order.size(), ScalarType::Long);
+  const int64_t before = peak_rss_kib();
+  bool threw = false;
+  try {
+    executable->execute();
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  const int64_t after = peak_rss_kib();
+  std::exit(threw && before >= 0 && after - before < 64 * 1024 ? 0 : 1);
+}
+
+// A gather of inputs within the host budget whose result is not (4096 x 4096
+// values) is refused before it is built: execute throws without the 128 MiB
+// the result would take. It runs in a fresh child process, whose peak
+// resident set no earlier test has raised.
+TEST(GgmlEngineTest, OffGraphPositionsRefuseAGatherOverTheBudget) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(run_gather_over_the_budget(), ::testing::ExitedWithCode(0), "");
+}
+
+// A gather of exactly the host budget (256 x 256 values) is evaluated, and so
+// refused as positions of the wrong shape; one more row is over the budget
+// and refused as not computable.
+TEST(GgmlEngineTest, OffGraphPositionsGatherUpToTheBudget) {
+  for (const int tokens : {256, 257}) {
+    SCOPED_TRACE(tokens);
+    InstalledCache cache = install_cache(tokens, tokens);
+    auto host = GgmlEngineHost::create();
+    auto context = make_context(
+        *host, make_square_gathered_position_program(tokens), cache.options);
+    auto executable = context->compile("forward");
+    const std::vector<float> q(kOffGraphHeads * tokens * kOffGraphDim);
+    const std::vector<float> kv(kOffGraphKvHeads * tokens * kOffGraphDim);
+    std::vector<int64_t> raw(tokens);
+    std::iota(raw.begin(), raw.end(), 0);
+    const std::vector<int64_t> order(tokens, 0);
+    executable->set_input(0, q.data(), q.size(), ScalarType::Float);
+    executable->set_input(1, kv.data(), kv.size(), ScalarType::Float);
+    executable->set_input(2, kv.data(), kv.size(), ScalarType::Float);
+    executable->set_input(3, raw.data(), raw.size(), ScalarType::Long);
+    executable->set_input(4, order.data(), order.size(), ScalarType::Long);
+    try {
+      executable->execute();
+      ADD_FAILURE() << "execute accepted [T, T] positions";
+    } catch (const std::exception& error) {
+      EXPECT_NE(
+          std::string(error.what())
+              .find(
+                  tokens == 256 ? "must be [T] or [T, 1]"
+                                : "computable on the host"),
+          std::string::npos)
+          << error.what();
+    }
+  }
+}
+
+// where(raw[order] < 2, a, b): the comparison needs the gathered integers
+// exact in F32, which the host bounds by the values of raw.
+std::vector<uint8_t> make_gathered_comparison_program(int64_t raw_rows = 4) {
+  TestProgram program;
+  program.input("raw", fbs::ScalarType::LONG, {raw_rows});
+  program.input("order", fbs::ScalarType::LONG, {4});
+  program.input("a", fbs::ScalarType::FLOAT, {4});
+  program.input("b", fbs::ScalarType::FLOAT, {4});
+  program.call(
+      "gathered",
+      "torch.ops.aten.index.Tensor",
+      {{"self", std::string("raw")}, {"indices", TestOptionalTensors{"order"}}},
+      fbs::ScalarType::LONG,
+      {4});
+  program.call(
+      "small",
+      "torch.ops.aten.lt.Scalar",
+      {{"self", std::string("gathered")}, {"other", int64_t{2}}},
+      fbs::ScalarType::BOOL,
+      {4});
+  program.call(
+      "y",
+      "torch.ops.aten.where.self",
+      {{"condition", std::string("small")},
+       {"self", std::string("a")},
+       {"other", std::string("b")}},
+      fbs::ScalarType::FLOAT,
+      {4});
+  return program.finish("y");
+}
+
+TEST(GgmlEngineTest, GatheredIntegersAreBoundedByTheirSource) {
+  auto host = GgmlEngineHost::create();
+  auto context = make_context(*host, make_gathered_comparison_program());
+  auto executable = context->compile("forward");
+  const std::vector<int64_t> order = {3, 0, 2, 1};
+  const std::vector<float> a(4, 1.0f);
+  const std::vector<float> b(4, 0.0f);
+  executable->set_input(1, order.data(), order.size(), ScalarType::Long);
+  executable->set_input(2, a.data(), a.size(), ScalarType::Float);
+  executable->set_input(3, b.data(), b.size(), ScalarType::Float);
+  const std::vector<int64_t> raw = {0, 1, 2, 3};
+  executable->set_input(0, raw.data(), raw.size(), ScalarType::Long);
+  executable->execute();
+  std::vector<float> y(4);
+  executable->get_output(0, y.data(), y.size(), ScalarType::Float);
+  EXPECT_EQ(y, (std::vector<float>{0.0f, 1.0f, 0.0f, 1.0f}));
+  // 2^24 + 1 is not an F32 integer.
+  const std::vector<int64_t> wide = {0, 1, 2, (int64_t{1} << 24) + 1};
+  executable->set_input(0, wide.data(), wide.size(), ScalarType::Long);
+  EXPECT_THROW(executable->execute(), std::out_of_range);
+}
+
+// A source over the host budget is not evaluated, so the gather is bounded by
+// every value of its source: one the order never reads still counts.
+TEST(GgmlEngineTest, GatheredIntegersOfALargeSourceAreBoundedByIt) {
+  constexpr int64_t kRows = int64_t{1} << 16 | 1;
+  auto host = GgmlEngineHost::create();
+  auto context = make_context(*host, make_gathered_comparison_program(kRows));
+  auto executable = context->compile("forward");
+  const std::vector<int64_t> order = {3, 0, 2, 1};
+  const std::vector<float> a(4, 1.0f);
+  const std::vector<float> b(4, 0.0f);
+  executable->set_input(1, order.data(), order.size(), ScalarType::Long);
+  executable->set_input(2, a.data(), a.size(), ScalarType::Float);
+  executable->set_input(3, b.data(), b.size(), ScalarType::Float);
+  std::vector<int64_t> raw(kRows, 0);
+  std::iota(raw.begin(), raw.begin() + 4, 0);
+  executable->set_input(0, raw.data(), raw.size(), ScalarType::Long);
+  executable->execute();
+  std::vector<float> y(4);
+  executable->get_output(0, y.data(), y.size(), ScalarType::Float);
+  EXPECT_EQ(y, (std::vector<float>{0.0f, 1.0f, 0.0f, 1.0f}));
+  raw.back() = (int64_t{1} << 24) + 1;
+  executable->set_input(0, raw.data(), raw.size(), ScalarType::Long);
+  EXPECT_THROW(executable->execute(), std::out_of_range);
+}
+
 // The DFlash cell cache tests use the experimental cache API, as
 // cache_test.cpp does.
 #if defined(__GNUC__) || defined(__clang__)
