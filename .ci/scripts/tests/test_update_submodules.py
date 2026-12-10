@@ -20,7 +20,7 @@ class TestSubmoduleRetries(unittest.TestCase):
             work = Path(directory)
             git = work / "git"
             git.write_text(
-                """#!/usr/bin/env python3
+                """#!/usr/bin/env python
 import os
 import sys
 from pathlib import Path
@@ -33,6 +33,10 @@ if sys.argv[1:3] == ['submodule', 'update']:
 """
             )
             git.chmod(0o755)
+            # Windows CI has python.exe but no python3 command.
+            python3 = work / "python3"
+            python3.write_text("#!/bin/sh\nexit 127\n")
+            python3.chmod(0o755)
             sleep = work / "sleep"
             sleep.write_text('#!/bin/sh\nprintf "sleep %s\\n" "$1"\n')
             sleep.chmod(0o755)
@@ -40,7 +44,7 @@ if sys.argv[1:3] == ['submodule', 'update']:
                 ["bash", str(ROOT / ".ci/scripts/update_submodules.sh")],
                 env={
                     **os.environ,
-                    "PATH": f"{work}:{os.environ['PATH']}",
+                    "PATH": f"{work}{os.pathsep}{os.environ['PATH']}",
                     "SUBMODULE_TEST_STATE": str(work / "attempts"),
                     "SUBMODULE_TEST_FAILURES": str(failures),
                 },

@@ -48,7 +48,7 @@ DISABLED_PYTHON_VERSIONS: List[str] = ["3.13t", "3.14t", "3.15t"]
 #
 #   cu132   the floor, the generator's stable choice, the default for accelerator consumers,
 #           and a current TensorRT build target
-#   cu134   a current CUDA build target
+#   cu134   consumers pinned to the CUDA 13.4 PyTorch variant
 #   cu135   the newest, which consumers building against the latest CUDA need
 #
 # Skip wholly absent trains so an upstream removal cannot block the remaining releases.
