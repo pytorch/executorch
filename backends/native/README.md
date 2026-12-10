@@ -52,7 +52,7 @@ A `.ptn` is an uncompressed zip with fixed entry names:
 | `program.ptg` | Methods as graphs; FlatBuffer defined by `serialization/native_graph.fbs`. |
 | `program.safetensors` | Constants. Byte-identical immutable tensors are stored once. |
 | `aliases.json` | Deduplicated key to owner key; present only when needed. |
-| `metadata.json` | Producer-defined values by name; present only when given. |
+| `metadata.json` | Producer-defined values by name; present only when given. `import.<data key>` names belong to the format: only `write_ptn(imports=)` writes them, each naming the base `llm` name whose bytes the key reads. |
 | `annotations.json` | Optional names for model boundaries; see [Annotations](#annotations-optional). |
 
 Each constant's data starts 64-byte aligned in the file, so a runtime that
