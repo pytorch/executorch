@@ -7,12 +7,20 @@
 # pyre-unsafe
 
 import copy
+import os
+import tempfile
 import unittest
 from typing import Any, Dict
 from unittest.mock import patch
 
 import torch
-from executorch.exir import EdgeCompileConfig, ExecutorchBackendConfig
+from executorch.exir import (
+    capture,
+    EdgeCompileConfig,
+    ExecutorchBackendConfig,
+    ExecutorchProgram,
+)
+from executorch.exir._serialize._cord import Cord
 from executorch.exir.backend.test.op_partitioner_demo import (
     AddMulPartitionerDemo,
     AllNodesPartitionerDemo,
@@ -33,6 +41,7 @@ from executorch.exir.program._program import (
 from executorch.exir.tracer import _default_decomposition_table
 from executorch.exir.verification.verifier import EXIREdgeDialectVerifier
 
+from executorch.extension.export_util.utils import save_pte_program
 from executorch.extension.pybindings.portable_lib import (
     _load_for_executorch_from_buffer,
 )
@@ -1321,6 +1330,65 @@ class TestProgramManagers(unittest.TestCase):
         et = edge.to_executorch()
         with self.assertRaises(ValueError):
             _ = et.save("/tmp/test_save.pt")
+
+    def test_save_raises_when_the_write_fails(self):
+        model = TestLinear()
+        et = to_edge(
+            torch.export.export(model, model._get_random_inputs(), strict=True)
+        ).to_executorch()
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(Cord, "write_to_file", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    et.save(os.path.join(directory, "model.pte"))
+
+    def test_save_pte_program_still_writes_a_legacy_program(self):
+        model = TestLinear()
+        # The deprecated ExecutorchProgram, which has no save.
+        legacy = capture(model, model._get_random_inputs()).to_edge().to_executorch()
+        with tempfile.TemporaryDirectory() as directory:
+            path = save_pte_program(legacy, "model", directory)
+            with open(path, "rb") as f:
+                self.assertEqual(legacy.buffer, f.read())
+            with patch.object(
+                ExecutorchProgram, "write_to_file", side_effect=OSError("disk full")
+            ), self.assertRaises(OSError):
+                save_pte_program(legacy, "model", directory)
+
+    def test_save_pte_program_writes_the_data_files_and_raises_on_failure(self):
+        model = TestLinear()
+        et = to_edge(
+            torch.export.export(model, model._get_random_inputs(), strict=True)
+        ).to_executorch(ExecutorchBackendConfig(external_constants=True))
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "model.pte")
+            # An old file at the path must be replaced, not appended to.
+            with open(path, "wb") as f:
+                f.write(b"old")
+            self.assertEqual(path, save_pte_program(et, path, directory))
+            written = {}
+            for name in os.listdir(directory):
+                with open(os.path.join(directory, name), "rb") as f:
+                    written[name] = f.read()
+            self.assertEqual(
+                {
+                    "model.pte": et.buffer,
+                    **{
+                        f"{name}.ptd": bytes(cord)
+                        for name, cord in et._tensor_data.items()
+                    },
+                },
+                written,
+            )
+            failures = {
+                "pte": (ExecutorchProgramManager, "save"),
+                "ptd": (ExecutorchProgramManager, "write_tensor_data_to_file"),
+            }
+            for name, (owner, method) in failures.items():
+                with self.subTest(write=name), patch.object(
+                    owner, method, side_effect=OSError("disk full")
+                ):
+                    with self.assertRaises(OSError):
+                        save_pte_program(et, path, directory)
 
     def test__transform_override_verifiers(self):
         """Test that _transform can override verifiers in the exported program."""
