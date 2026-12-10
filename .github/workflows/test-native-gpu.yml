@@ -1,9 +1,9 @@
 name: Test Native GGML GPU
 
 on:
-  # Push and ciflow tags as in cuda.yml and rocm.yml: pushes run when the
-  # changed files match the paths below or the commit is sampled, and a
-  # ciflow/<backend> tag runs only that backend's job.
+  # Push and ciflow tags as in cuda.yml, rocm.yml and metal.yml: pushes run
+  # when the changed files match the paths below or the commit is sampled,
+  # and a ciflow/<backend> tag runs only that backend's job.
   push:
     branches:
       - main
@@ -11,6 +11,7 @@ on:
     tags:
       - ciflow/cuda/*
       - ciflow/rocm/*
+      - ciflow/metal/*
   pull_request:
     paths:
       - .github/workflows/test-native-gpu.yml
@@ -18,6 +19,8 @@ on:
       - .github/workflows/_get-changed-files.yml
       - .ci/scripts/test-native.sh
       - .ci/scripts/test_native_muse_glimmer.py
+      - .ci/scripts/setup-conda.sh
+      - .ci/docker/conda-env-ci.txt
       - install_requirements.py
       - install_requirements.sh
       - install_utils.py
@@ -77,6 +80,8 @@ jobs:
               .github/workflows/_get-changed-files.yml | \
               .ci/scripts/test-native.sh | \
               .ci/scripts/test_native_muse_glimmer.py | \
+              .ci/scripts/setup-conda.sh | \
+              .ci/docker/conda-env-ci.txt | \
               install_requirements.py | \
               install_requirements.sh | \
               install_utils.py | \
@@ -159,3 +164,29 @@ jobs:
         pip install cmake ninja flatbuffers ruamel.yaml tabulate \
           -r backends/native/requirements.txt
         NATIVE_HIP_ARCHITECTURES=gfx950 bash .ci/scripts/test-native.sh ggml-rocm
+
+  native-ggml-metal:
+    name: native-ggml-metal
+    needs: native-run-decision
+    if: |
+      needs.native-run-decision.outputs.run-native == 'true' && (
+        !startsWith(github.ref, 'refs/tags/ciflow/') ||
+        startsWith(github.ref, 'refs/tags/ciflow/metal/')
+      )
+    uses: pytorch/test-infra/.github/workflows/macos_job.yml@main
+    with:
+      default-packages: ""
+      runner: macos-m2-stable
+      python-version: "3.11"
+      submodules: recursive
+      ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      timeout: 90
+      script: |
+        set -eux
+        .ci/scripts/setup-conda.sh
+        ${CONDA_INSTALL} -c conda-forge -y libzip
+        ${CONDA_RUN} --no-capture-output ./install_requirements.sh
+        ${CONDA_RUN} pip install flatbuffers ruamel.yaml tabulate \
+          -r backends/native/requirements.txt
+        ${CONDA_RUN} --no-capture-output bash -c \
+          'CMAKE_PREFIX_PATH="${CONDA_PREFIX}" bash .ci/scripts/test-native.sh ggml-metal'
