@@ -78,6 +78,10 @@ _DATA_ALIGNMENT = 64
 # Names of the zero-filled entries that pad constants to _DATA_ALIGNMENT, since
 # safetensors forbids holes. Readers skip them.
 _PADDING_PREFIX = "__padding__"
+# metadata.json names written only through write_ptn's imports:
+# import.<data key> names the base llm name of a constant the package imports
+# from a base package.
+_IMPORT_PREFIX = "import."
 # Zip extra-field id for padding, as used by Android's zipalign: a u16 alignment
 # followed by zeros.
 _ALIGNMENT_EXTRA_ID = 0xD935
@@ -333,10 +337,13 @@ def _write_safetensors(
 MetadataValue = bool | int | float | str | list[bool | int | float | str]
 
 
-def _check_metadata(metadata: dict[str, MetadataValue], where: str) -> None:
+def _check_metadata(
+    metadata: dict[str, MetadataValue], where: str, allow_imports: bool = False
+) -> None:
     """Names are non-empty strings; values are JSON scalars or flat lists of them.
 
-    Floats must be finite: JSON has no infinity or NaN.
+    Floats must be finite: JSON has no infinity or NaN. Names under import.
+    are write_ptn's own unless `allow_imports`.
     """
     if not isinstance(metadata, dict):
         raise TypeError(f"{where}: metadata must be a dict.")
@@ -353,6 +360,11 @@ def _check_metadata(metadata: dict[str, MetadataValue], where: str) -> None:
     for name, value in metadata.items():
         if not isinstance(name, str) or not name:
             raise TypeError(f"{where}: metadata names must be non-empty strings.")
+        if not allow_imports and name.startswith(_IMPORT_PREFIX):
+            raise ValueError(
+                f"{where}: metadata {name!r} is reserved; declare imports "
+                "through write_ptn's imports."
+            )
         for item in value if isinstance(value, list) else [value]:
             check_scalar(name, item)
 
@@ -436,6 +448,46 @@ def _encode_annotations(annotations: object, where: str) -> str | None:
     return encoded
 
 
+def _check_import_key(key: object, where: str) -> None:
+    if not isinstance(key, str) or not key:
+        raise TypeError(f"{where}: imported data keys must be non-empty strings.")
+    if key == _SAFETENSORS_METADATA_KEY or key.startswith(_PADDING_PREFIX):
+        raise ValueError(f"{where}: imported data key {key!r} is reserved.")
+
+
+def _encode_imports(
+    imports: dict[str, str], constants: dict[str, torch.Tensor], where: str
+) -> dict[str, MetadataValue]:
+    """The metadata entries listing `imports`, data key -> base llm name, which
+    the package binds but does not store."""
+    if not isinstance(imports, dict):
+        raise TypeError(f"{where}: imports must be a dict.")
+    for key, name in imports.items():
+        _check_import_key(key, where)
+        if not isinstance(name, str) or not name:
+            raise TypeError(f"{where}: import base names must be non-empty strings.")
+        if key in constants:
+            raise ValueError(f"{where}: {key!r} is both imported and stored.")
+    return {_IMPORT_PREFIX + key: name for key, name in imports.items()}
+
+
+def _decode_imports(metadata: dict[str, MetadataValue], where: str) -> dict[str, str]:
+    """The imports metadata names, data key -> base llm name."""
+    imports: dict[str, str] = {}
+    for name, value in metadata.items():
+        if not name.startswith(_IMPORT_PREFIX):
+            continue
+        key = name[len(_IMPORT_PREFIX) :]
+        if not key or not isinstance(value, str) or not value:
+            raise ValueError(
+                f"{where}: metadata {name!r} must import a key from a non-empty "
+                "base name."
+            )
+        _check_import_key(key, where)
+        imports[key] = value
+    return imports
+
+
 def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     obj = dict(pairs)
     if len(obj) != len(pairs):
@@ -450,6 +502,7 @@ def write_ptn(
     mutable_keys: frozenset[str] = frozenset(),
     metadata: dict[str, MetadataValue] | None = None,
     annotations: dict[str, dict[str, object]] | None = None,
+    imports: dict[str, str] | None = None,
 ) -> None:
     """Write a .ptn package, streaming the constants a tensor at a time.
 
@@ -466,22 +519,30 @@ def write_ptn(
             LLM's cache geometry; written as metadata.json when non-empty.
         annotations: Names of the program's model boundaries by namespace,
             written as annotations.json, the last member, when non-empty.
+        imports: Data keys the program binds but whose bytes the package
+            leaves to a base package, each mapped to the base's llm name of
+            that constant. Listed in metadata.json; never in ``constants``.
 
     Raises:
         KeyError: If a constant has a dtype safetensors cannot represent.
         TypeError: If a data key is not a string, a value is not a tensor,
-            metadata is not a name -> scalar-or-list dict, or annotations are
-            not namespace -> dicts of string maps.
+            metadata is not a name -> scalar-or-list dict, annotations are
+            not namespace -> dicts of string maps, or imports are not a
+            non-empty-string -> non-empty-string dict.
         ValueError: If mutable-key policy is inconsistent, a data key is reserved,
-            a metadata float is not finite, or an annotations namespace has an
-            unknown field or no MAJOR.MINOR version, or exceeds the runtime's
-            JSON limits.
+            a metadata float is not finite or its name is under import.,
+            an annotations namespace has an unknown field or no MAJOR.MINOR
+            version, or exceeds the runtime's JSON limits, or an imported key
+            is reserved or also a constant.
     """
     # TODO: save atomically. This opens the destination directly, so a failure
     # part way through truncates an existing valid package. Write to a temporary
     # file beside the destination and os.replace it once complete.
     metadata = metadata or {}
     _check_metadata(metadata, "write_ptn")
+    if imports is None:
+        imports = {}
+    metadata = {**metadata, **_encode_imports(imports, constants, "write_ptn")}
     encoded_annotations = (
         None if annotations is None else _encode_annotations(annotations, "write_ptn")
     )
@@ -515,14 +576,25 @@ def read_metadata(path: str) -> dict[str, MetadataValue]:
 
     Raises:
         TypeError: If metadata.json is not a name -> scalar-or-list object.
-        ValueError: If metadata.json is not valid JSON.
+        ValueError: If metadata.json is not valid JSON or repeats a name.
     """
     with zipfile.ZipFile(path) as pkg:
         if METADATA_ENTRY not in pkg.namelist():
             return {}
-        metadata = json.loads(pkg.read(METADATA_ENTRY))
-    _check_metadata(metadata, "read_metadata")
+        metadata = json.loads(pkg.read(METADATA_ENTRY), object_pairs_hook=_unique_keys)
+    _check_metadata(metadata, "read_metadata", allow_imports=True)
+    _decode_imports(metadata, "read_metadata")
     return metadata
+
+
+def read_imports(path: str) -> dict[str, str]:
+    """The constants the package imports from a base package, data key -> the
+    base's llm name; empty when it imports none.
+
+    Raises:
+        ValueError: As read_metadata, or if an import is malformed.
+    """
+    return _decode_imports(read_metadata(path), "read_imports")
 
 
 def read_annotations(path: str) -> dict[str, object]:
@@ -558,17 +630,34 @@ def read_annotations(path: str) -> dict[str, object]:
     return annotations
 
 
-def read_ptn(path: str) -> tuple[bytes, dict[str, torch.Tensor]]:
+def _imports_read_ptn_allows(path: str, allow_imports: bool) -> dict[str, str]:
+    imports = read_imports(path)
+    if imports and not allow_imports:
+        raise ValueError(
+            f"read_ptn: the package imports {sorted(imports)} from a base "
+            "package; pass allow_imports=True and name them with read_imports."
+        )
+    return imports
+
+
+def read_ptn(
+    path: str, allow_imports: bool = False
+) -> tuple[bytes, dict[str, torch.Tensor]]:
     """Inverse of write_ptn, with aliases resolved back to their owner's tensor.
 
-    Returns every data key the program references, owners and aliases alike,
+    Returns every data key the package stores, owners and aliases alike,
     without padding entries. Used by the tests to verify the round-trip; the
-    lowering path only ever writes.
+    lowering path only ever writes. A package that imports constants is
+    refused unless `allow_imports`, so they are never silently missing: then
+    the result lacks them, and read_imports names them.
 
     Raises:
         ValueError: If an alias names a key with no safetensors entry, a key is
-            both an owner and an alias, or an alias key is reserved.
+            both an owner and an alias, or an alias key is reserved, or the
+            package imports constants and `allow_imports` is false, or one of
+            them is also stored.
     """
+    imports = _imports_read_ptn_allows(path, allow_imports)
     from safetensors.torch import load as safetensors_load
 
     with zipfile.ZipFile(path) as pkg:
@@ -618,6 +707,8 @@ def read_ptn(path: str) -> tuple[bytes, dict[str, torch.Tensor]]:
                 f"read_ptn: {key!r} is both a safetensors owner and an alias."
             )
         constants[key] = owners[owner]
+    if stored_imports := sorted(constants.keys() & imports.keys()):
+        raise ValueError(f"read_ptn: {stored_imports} are both imported and stored.")
     return ptg, constants
 
 
@@ -628,6 +719,7 @@ __all__ = [
     "PTG_ENTRY",
     "SAFETENSORS_ENTRY",
     "read_annotations",
+    "read_imports",
     "read_metadata",
     "read_ptn",
     "write_ptn",

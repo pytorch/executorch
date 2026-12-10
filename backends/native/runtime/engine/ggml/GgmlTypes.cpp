@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -340,6 +341,22 @@ std::vector<uint8_t> narrow_to_int32(ByteSpan bytes) {
     dst[i] = static_cast<int32_t>(src[i]);
   }
   return out;
+}
+
+ggml_tensor* set_rows_checked(
+    ggml_context* ctx,
+    ggml_tensor* dst,
+    ggml_tensor* values,
+    ggml_tensor* index,
+    const std::string& what) {
+  const int64_t count = ggml_nelements(values);
+  if (count > static_cast<int64_t>(UINT32_MAX)) {
+    throw std::runtime_error(
+        "ggml: " + what + " writes " + std::to_string(count) +
+        " values into a rows buffer, more than one row write supports (" +
+        std::to_string(UINT32_MAX) + ")");
+  }
+  return ggml_set_rows(ctx, dst, values, index);
 }
 
 } // namespace ptn::ggml_detail
