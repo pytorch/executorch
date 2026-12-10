@@ -92,6 +92,8 @@
 
 - op: avg_pool2d.out
 
+- op: avg_pool3d.out
+
 - op: baddbmm.out
 
 - op: bitwise_and.Tensor_out
@@ -390,6 +392,8 @@
 - op: softplus.out
 
 - op: sort.values
+
+- op: sort.values_stable
 
 - op: split_copy.Tensor_out
 

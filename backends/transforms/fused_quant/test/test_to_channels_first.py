@@ -21,7 +21,7 @@ from executorch.backends.transforms.fused_quant.test.helpers import (
 )
 from executorch.backends.transforms.permute_pass_utils import get_arg
 from executorch.exir.dialects._ops import ops as exir_ops
-from executorch.frontends.fused_quant.colorer import CLAIM_KEY
+from executorch.frontends.fused_quant.colorer import claim
 
 
 class ToChannelsFirstTest(unittest.TestCase):
@@ -190,7 +190,7 @@ class ToChannelsFirstTest(unittest.TestCase):
             op="call_function",
             target=exir_ops.edge.fused_quant.avg_pool2d_channels_last.default,
         )
-        claimed.meta[CLAIM_KEY] = "test_backend"
+        claim(claimed, "test_backend")
         expected = program.module()(inp)
 
         result = ToChannelsFirst().call(program.graph_module)
