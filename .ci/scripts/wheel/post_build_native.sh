@@ -17,11 +17,10 @@ wheels=(dist/executorch_native-*.whl)
 [[ ${#wheels[@]} == 1 && -f "${wheels[0]}" ]]
 
 # Only the export environment needs PyTorch and the source checkout.
-torchao_version=$(cd "${NATIVE_WHEEL_ROOT}" && python -c \
-    'from install_requirements import TORCHAO_NIGHTLY_VERSION; print(TORCHAO_NIGHTLY_VERSION)')
-python -m pip install torch "torchao==${torchao_version}" numpy flatbuffers packaging pyyaml ruamel.yaml tabulate \
-    --index-url https://download.pytorch.org/whl/test/cpu \
-    --extra-index-url https://download.pytorch.org/whl/nightly/cpu \
+read -r torch_version torchao_version < <(cd "${NATIVE_WHEEL_ROOT}" && python -c \
+    'from install_requirements import TORCH_VERSION, TORCHAO_STABLE_VERSION; print(TORCH_VERSION, TORCHAO_STABLE_VERSION)')
+python -m pip install "torch==${torch_version}+cpu" "torchao==${torchao_version}+cpu" numpy flatbuffers packaging pyyaml ruamel.yaml tabulate \
+    --index-url https://download.pytorch.org/whl/cpu \
     --extra-index-url https://pypi.org/simple
 mkdir -p "${NATIVE_WHEEL_DEPS}/export-source"
 ln -s "${NATIVE_WHEEL_ROOT}" "${NATIVE_WHEEL_DEPS}/export-source/executorch"
