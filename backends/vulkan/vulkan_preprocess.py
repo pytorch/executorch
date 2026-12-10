@@ -32,6 +32,7 @@ from executorch.backends.vulkan._passes.remove_asserts import RemoveAssertsTrans
 from executorch.backends.vulkan._passes.replace_instance_norm import (
     ReplaceInstanceNormPass,
 )
+from executorch.backends.vulkan.op_registry import check_llm_sdpa_inputs
 from executorch.backends.vulkan.serialization.vulkan_graph_builder import VkGraphBuilder
 from executorch.backends.vulkan.serialization.vulkan_graph_schema import (
     VkMemoryLayout,
@@ -137,6 +138,9 @@ def parse_compile_spec(  # noqa: C901
         if spec.key == "skip_memory_planning":
             options[spec.key] = bool.from_bytes(spec.value, byteorder="little")
 
+        if spec.key == "skip_decode_activation_qparams":
+            options[spec.key] = bool.from_bytes(spec.value, byteorder="little")
+
         if spec.key == "alias_buffer_mutations":
             options[spec.key] = bool.from_bytes(spec.value, byteorder="little")
 
@@ -188,6 +192,15 @@ class VulkanBackend(BackendDetails):
         alias_buffer_mutations = compile_options.get("alias_buffer_mutations", False)
 
         program = unsafe_remove_auto_functionalized_pass(program)
+        for node in program.graph_module.graph.nodes:
+            if (
+                utils.node_has_target(node, "llama::custom_sdpa")
+                or utils.node_has_target(node, "llama::sdpa_with_kv_cache")
+            ) and not check_llm_sdpa_inputs(node):
+                raise ValueError(
+                    "Vulkan LLM SDPA requires is_causal=True without a mask or "
+                    "is_causal=False with an additive mask, and dropout_p=0"
+                )
 
         # First, apply passes that fuse/remove operators to consolidate the graph
         # structure but still preserve an "ATen-compliant" graph structure (i.e. all
@@ -199,7 +212,12 @@ class VulkanBackend(BackendDetails):
                 FuseBatchNormPass(program),
                 AddmmToLinearTransform(),
                 InsertDtypePromotionPass(),
-                FusePatternsPass(compile_options.get("skip_fusion_patterns", ())),
+                FusePatternsPass(
+                    skip_patterns=compile_options.get("skip_fusion_patterns", ()),
+                    skip_decode_activation_qparams=compile_options.get(
+                        "skip_decode_activation_qparams", False
+                    ),
+                ),
                 Conv1dAsConv2dPass(),
                 # Fuses activations into the convolutions FusePatternsPass left
                 # unfused, such as conv1d.

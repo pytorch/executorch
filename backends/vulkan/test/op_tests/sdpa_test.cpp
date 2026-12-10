@@ -13,6 +13,7 @@
 #include <executorch/backends/vulkan/runtime/api/api.h>
 #include <executorch/backends/vulkan/runtime/graph/ComputeGraph.h>
 #include <executorch/backends/vulkan/runtime/graph/ops/OperatorRegistry.h>
+#include <executorch/backends/vulkan/runtime/graph/ops/impl/Staging.h>
 
 #include <executorch/extension/aten_util/make_aten_functor_from_et_functor.h>
 #include <executorch/extension/kernel_util/make_boxed_from_unboxed_functor.h>
@@ -30,15 +31,15 @@
 // SDPA Mode Enum
 //
 
-enum class SDPAMode { DECOMPOSED, FUSED, ATTN_WEIGHT_ONLY };
+enum class SDPATestMode { DECOMPOSED, WITH_KV_CACHE, ATTN_WEIGHT_ONLY };
 
-std::ostream& operator<<(std::ostream& os, const SDPAMode& mode) {
+std::ostream& operator<<(std::ostream& os, const SDPATestMode& mode) {
   switch (mode) {
-    case SDPAMode::DECOMPOSED:
+    case SDPATestMode::DECOMPOSED:
       return os << "DECOMPOSED";
-    case SDPAMode::FUSED:
-      return os << "FUSED";
-    case SDPAMode::ATTN_WEIGHT_ONLY:
+    case SDPATestMode::WITH_KV_CACHE:
+      return os << "WITH_KV_CACHE";
+    case SDPATestMode::ATTN_WEIGHT_ONLY:
       return os << "ATTN_WEIGHT_ONLY";
   }
   return os;
@@ -172,6 +173,25 @@ at::Tensor construct_attention_mask(
 }
 
 /*
+ * Additive [seq_len, cache_len] mask that keeps, for each query at position
+ * q = start_pos + row, the keys in (q - window, q]: a causal sliding window.
+ */
+at::Tensor construct_sliding_window_mask(
+    const int start_pos,
+    const int seq_len,
+    const int cache_len,
+    const int window,
+    const at::ScalarType dtype) {
+  const auto options = at::device(at::kCPU).dtype(at::kLong);
+  at::Tensor q_pos =
+      at::arange(start_pos, start_pos + seq_len, options).unsqueeze(1);
+  at::Tensor kv_pos = at::arange(cache_len, options).unsqueeze(0);
+  at::Tensor keep = (kv_pos <= q_pos).logical_and(kv_pos > q_pos - window);
+  return convert_boolean_attn_mask(
+      keep, caffe2::TypeMeta::fromScalarType(dtype));
+}
+
+/*
  * Reference implementation of SDPA
  */
 at::Tensor sdpa_reference_impl(
@@ -182,13 +202,20 @@ at::Tensor sdpa_reference_impl(
     at::Tensor& value_cache,
     const int64_t start_pos,
     const int64_t seq_len,
-    const std::optional<at::Tensor>& __attn_mask_ignored,
+    const std::optional<at::Tensor>& extra_attn_mask,
     const double dropout_p,
     const bool is_causal,
     const std::optional<double> scale,
-    SDPAMode mode = SDPAMode::DECOMPOSED) {
-  at::Tensor attn_mask =
-      construct_attention_mask(q_projected, key_cache, start_pos);
+    SDPATestMode mode = SDPATestMode::DECOMPOSED) {
+  const int64_t context_len =
+      is_causal ? start_pos + seq_len : key_cache.size(1);
+  at::Tensor attn_mask = is_causal
+      ? construct_attention_mask(q_projected, key_cache, start_pos)
+      : at::zeros({seq_len, context_len}, q_projected.options());
+  if (extra_attn_mask.has_value()) {
+    attn_mask =
+        attn_mask + at::slice(extra_attn_mask.value(), 1, 0, context_len);
+  }
 
   // Cache update
   at::Tensor key_cache_updated = at::slice_scatter(
@@ -200,11 +227,10 @@ at::Tensor sdpa_reference_impl(
   key_cache = key_cache_updated;
   value_cache = value_cache_updated;
 
-  at::Tensor key_cache_sliced =
-      at::slice(key_cache_updated, 1, 0, start_pos + q_projected.size(1));
+  at::Tensor key_cache_sliced = at::slice(key_cache_updated, 1, 0, context_len);
 
   at::Tensor value_cache_sliced =
-      at::slice(value_cache_updated, 1, 0, start_pos + q_projected.size(1));
+      at::slice(value_cache_updated, 1, 0, context_len);
 
   // Since n_heads may not be the same as n_kv_heads, the sliced k and v cache
   // matrices need to be "expanded" to match
@@ -224,11 +250,14 @@ at::Tensor sdpa_reference_impl(
   float scale_factor = 1.0 / sqrt(q_transposed.size(-1));
   at::Tensor attn_weight = attn_weight_prescale * scale_factor + attn_mask;
 
-  if (mode == SDPAMode::ATTN_WEIGHT_ONLY) {
+  if (mode == SDPATestMode::ATTN_WEIGHT_ONLY) {
     return attn_weight;
   }
 
-  at::Tensor attn_weight_softmax = at::softmax(attn_weight, -1);
+  at::Tensor attn_weight_softmax = at::where(
+      at::isneginf(attn_weight).all(-1, true),
+      at::zeros_like(attn_weight),
+      at::softmax(attn_weight, -1));
   at::Tensor out = at::matmul(attn_weight_softmax, v_transposed);
 
   return out.transpose(1, 2);
@@ -295,7 +324,11 @@ void test_vulkan_sdpa(
     const int batch_size,
     vkcompute::utils::StorageType storage_type,
     at::ScalarType dtype = at::kFloat,
-    SDPAMode mode = SDPAMode::DECOMPOSED) {
+    SDPATestMode mode = SDPATestMode::DECOMPOSED,
+    const int sliding_window = 0,
+    const bool populated_future_cache = false,
+    const std::optional<bool> mask_is_causal = false,
+    const bool fully_masked_row = false) {
   // compute the max sequence length
   int max_seq_len = start_input_pos;
   for (int i = 0; i < sequence_lens.size(); ++i) {
@@ -311,6 +344,9 @@ void test_vulkan_sdpa(
       at::device(at::kCPU).dtype(dtype));
 
   at::Tensor v_cache = at::zeros_like(k_cache);
+  if (populated_future_cache) {
+    v_cache.fill_(2.0);
+  }
 
   // Reference input data
   at::Tensor q = at::empty(
@@ -323,7 +359,7 @@ void test_vulkan_sdpa(
 
   // Get reference output
   at::Tensor out = at::empty_like(q);
-  if (mode == SDPAMode::ATTN_WEIGHT_ONLY) {
+  if (mode == SDPATestMode::ATTN_WEIGHT_ONLY) {
     out = at::empty(
         {batch_size, num_heads, init_seq_len, init_seq_len},
         at::device(at::kCPU).dtype(dtype));
@@ -337,8 +373,8 @@ void test_vulkan_sdpa(
 
   // "Data" variant for vulkan initialization
 
-  at::Tensor k_cache_data = at::zeros_like(k_cache);
-  at::Tensor v_cache_data = at::zeros_like(v_cache);
+  at::Tensor k_cache_data = k_cache.clone();
+  at::Tensor v_cache_data = v_cache.clone();
 
 #define MAKE_TENSORREF_FOR(x)              \
   ValueRef r_##x = graph.add_tensorref(    \
@@ -358,20 +394,32 @@ void test_vulkan_sdpa(
   MAKE_INPUT_FOR(v);
 #undef MAKE_INPUT_FOR
 
+  // Optional additive [seq_len, max_seq_len] attention mask
+  const bool has_mask =
+      sliding_window > 0 || populated_future_cache || fully_masked_row;
+  const bool use_causal_mask = !has_mask || mask_is_causal.value_or(true);
+  IOValueRef r_mask{kDummyValueRef, kDummyValueRef};
+  if (has_mask) {
+    r_mask = graph.add_input_tensor(
+        {init_seq_len, max_seq_len},
+        from_at_scalartype(dtype),
+        storage_type,
+        utils::kWidthPacked);
+  }
+
   const ValueRef r_input_pos_symint = graph.add_symint(start_input_pos);
+  const ValueRef r_is_causal = has_mask && mask_is_causal.has_value()
+      ? graph.add_scalar<bool>(mask_is_causal.value())
+      : graph.add_none();
   const ValueRef r_out = graph.add_tensor(
       out.sizes().vec(), from_at_scalartype(out.scalar_type()), storage_type);
 
   switch (mode) {
-    case SDPAMode::DECOMPOSED: {
-      const ValueRef r_k_cache = graph.add_tensor(
-          k_cache_data.sizes().vec(),
-          from_at_scalartype(k_cache_data.scalar_type()),
-          storage_type);
-      const ValueRef r_v_cache = graph.add_tensor(
-          v_cache_data.sizes().vec(),
-          from_at_scalartype(v_cache_data.scalar_type()),
-          storage_type);
+    case SDPATestMode::DECOMPOSED: {
+      const ValueRef r_k_cache = prepack_standard(
+          graph, r_k_cache_data, storage_type, utils::kWidthPacked);
+      const ValueRef r_v_cache = prepack_standard(
+          graph, r_v_cache_data, storage_type, utils::kWidthPacked);
       const ValueRef r_dummy_out = graph.add_tensor(
           {1}, from_at_scalartype(out.scalar_type()), utils::kBuffer);
       VK_GET_OP_FN("update_cache.default")
@@ -397,14 +445,14 @@ void test_vulkan_sdpa(
            r_k_cache,
            r_v_cache,
            r_input_pos_symint,
-           kDummyValueRef, // attn_mask
+           r_mask.value, // attn_mask
            kDummyValueRef, // dropout_p
-           kDummyValueRef, // is_causal
+           r_is_causal,
            kDummyValueRef, // scale
            r_out,
        });
     } break;
-    case SDPAMode::FUSED:
+    case SDPATestMode::WITH_KV_CACHE:
       VK_GET_OP_FN("sdpa_with_kv_cache.default")
       (graph,
        {
@@ -415,14 +463,14 @@ void test_vulkan_sdpa(
            r_v_cache_data,
            r_input_pos_symint,
            kDummyValueRef, // sequence_len
-           kDummyValueRef, // attn_mask
+           r_mask.value, // attn_mask
            kDummyValueRef, // dropout_p
-           kDummyValueRef, // is_causal
+           r_is_causal,
            kDummyValueRef, // scale
            r_out,
        });
       break;
-    case SDPAMode::ATTN_WEIGHT_ONLY:
+    case SDPATestMode::ATTN_WEIGHT_ONLY:
       VK_GET_OP_FN("testing.compute_attn_weight_with_kv_cache.default")
       (graph,
        {
@@ -481,23 +529,98 @@ void test_vulkan_sdpa(
         at::device(at::kCPU).dtype(dtype));
     v = at::rand_like(k);
 
+    std::optional<at::Tensor> mask;
+    if (fully_masked_row) {
+      mask = at::zeros({seq_len, max_seq_len}, q.options());
+      mask->select(0, 0).fill_(-INFINITY);
+    } else if (sliding_window > 0) {
+      mask = construct_sliding_window_mask(
+          input_pos, seq_len, max_seq_len, sliding_window, dtype);
+    } else if (populated_future_cache) {
+      q.zero_();
+      k.zero_();
+      v.fill_(1.0);
+      mask = at::full({seq_len, max_seq_len}, -INFINITY, q.options());
+      // Both later in-chunk keys and a key past input_pos + S are visible.
+      mask->slice(1, input_pos, input_pos + seq_len).fill_(0.0);
+      mask->select(1, max_seq_len - 1).fill_(0.0);
+    }
+
+    at::Tensor k_cache_cpu = k_cache.clone();
+    at::Tensor v_cache_cpu = v_cache.clone();
     at::Tensor reference_out = sdpa_reference_impl(
-        q, k, v, k_cache, v_cache, input_pos, seq_len, {}, 0.0, true, {}, mode);
+        q,
+        k,
+        v,
+        k_cache,
+        v_cache,
+        input_pos,
+        seq_len,
+        mask,
+        0.0,
+        use_causal_mask,
+        {},
+        mode);
+    // The CPU op leaves fully masked rows as NaN, so it is not a reference
+    // for them.
+    if (has_mask && !use_causal_mask && dtype == at::kFloat &&
+        !fully_masked_row) {
+      const at::Tensor cpu_out =
+          torch::executor::native::sdpa_with_kv_cache_aten(
+              q,
+              k,
+              v,
+              k_cache_cpu,
+              v_cache_cpu,
+              input_pos,
+              seq_len,
+              mask,
+              0.0,
+              false,
+              {});
+      ASSERT_TRUE(at::allclose(reference_out, cpu_out));
+    }
+    if (fully_masked_row) {
+      ASSERT_TRUE(at::equal(
+          reference_out.select(1, 0),
+          at::zeros_like(reference_out.select(1, 0))));
+    }
+    if (populated_future_cache) {
+      const double expected_value = use_causal_mask
+          ? 1.0
+          : static_cast<double>(seq_len + 2) / (seq_len + 1);
+      const double tolerance = dtype == at::kHalf ? 1e-2 : 1e-5;
+      ASSERT_TRUE(at::allclose(
+          reference_out,
+          at::full_like(q, expected_value),
+          tolerance,
+          tolerance));
+    }
 
     graph.set_symint(r_input_pos_symint, input_pos);
     graph.resize_input(0, q.sizes().vec());
     graph.resize_input(1, k.sizes().vec());
     graph.resize_input(2, v.sizes().vec());
+    if (mask.has_value()) {
+      graph.resize_input(3, mask->sizes().vec());
+    }
     graph.propagate_resize();
 
     // Run Vulkan SDPA
     COPY_INPUT(q);
     COPY_INPUT(k);
     COPY_INPUT(v);
+    if (mask.has_value()) {
+      graph.maybe_cast_and_copy_into_staging(
+          r_mask.staging,
+          mask->const_data_ptr(),
+          mask->numel(),
+          from_at_scalartype(mask->scalar_type()));
+    }
 
     graph.execute();
 
-    if (mode == SDPAMode::ATTN_WEIGHT_ONLY) {
+    if (mode == SDPATestMode::ATTN_WEIGHT_ONLY) {
       const int context_len = input_pos + seq_len;
       const int context_len_align_up4 = (context_len + 3) & ~3;
       const int seq_len_align_up4 = (seq_len + 3) & ~3;
@@ -510,7 +633,7 @@ void test_vulkan_sdpa(
     }
     EXTRACT_TENSOR(out);
 
-    if (mode == SDPAMode::ATTN_WEIGHT_ONLY) {
+    if (mode == SDPATestMode::ATTN_WEIGHT_ONLY) {
       // Index vk_out to only include the relevant seq_len and context_len
       // dimensions
       int context_len = input_pos + seq_len;
@@ -521,13 +644,18 @@ void test_vulkan_sdpa(
            at::indexing::Slice(0, context_len)});
     }
 
-    if (mode == SDPAMode::ATTN_WEIGHT_ONLY && dtype == at::kHalf) {
+    if (mode == SDPATestMode::ATTN_WEIGHT_ONLY && dtype == at::kHalf) {
       // Masked weights are -inf, which fp16 shader math need not preserve on
       // GPUs without shaderSignedZeroInfNanPreserveFloat16. DECOMPOSED and
-      // FUSED still check the mask end to end through the softmax.
+      // WITH_KV_CACHE still check the mask end to end through the softmax.
       vk_out = at::where(at::isneginf(reference_out), reference_out, vk_out);
     }
 
+    if (fully_masked_row) {
+      EXPECT_TRUE(at::isfinite(vk_out).all().item<bool>());
+      EXPECT_TRUE(
+          at::equal(vk_out.select(1, 0), at::zeros_like(vk_out.select(1, 0))));
+    }
     const double rtol = dtype == at::kHalf ? 1e-2 : 1e-5;
     const double atol = dtype == at::kHalf ? 1e-2 : 1e-8;
     const bool output_correct = at::allclose(reference_out, vk_out, rtol, atol);
@@ -602,8 +730,10 @@ void test_vulkan_sdpa(
     const int num_kv_heads,
     const int batch_size,
     at::ScalarType dtype = at::kFloat) {
-  for (SDPAMode mode :
-       {SDPAMode::ATTN_WEIGHT_ONLY, SDPAMode::DECOMPOSED, SDPAMode::FUSED}) {
+  for (SDPATestMode mode :
+       {SDPATestMode::ATTN_WEIGHT_ONLY,
+        SDPATestMode::DECOMPOSED,
+        SDPATestMode::WITH_KV_CACHE}) {
     // Test texture
     test_vulkan_sdpa(
         start_input_pos,
@@ -627,6 +757,33 @@ void test_vulkan_sdpa(
         vkcompute::utils::kBuffer,
         dtype,
         mode);
+  }
+}
+
+// Sliding-window masks supply causality explicitly with is_causal=False.
+void test_vulkan_sdpa_sliding_window(
+    const std::vector<int>& sequence_lens,
+    const int head_dim,
+    const int num_heads,
+    const int num_kv_heads,
+    const int sliding_window,
+    at::ScalarType dtype = at::kFloat) {
+  for (SDPATestMode mode :
+       {SDPATestMode::DECOMPOSED, SDPATestMode::WITH_KV_CACHE}) {
+    for (auto storage_type :
+         {vkcompute::utils::kTexture3D, vkcompute::utils::kBuffer}) {
+      test_vulkan_sdpa(
+          0,
+          sequence_lens,
+          head_dim,
+          num_heads,
+          num_kv_heads,
+          1,
+          storage_type,
+          dtype,
+          mode,
+          sliding_window);
+    }
   }
 }
 
@@ -1173,6 +1330,387 @@ TEST(VulkanSDPATest, test_sdpa_op_short_decode_head_dim_256) {
 
 TEST(VulkanSDPATest, test_sdpa_op_short_decode_head_dim_256_fp16) {
   test_vulkan_sdpa(0, kShortDecode, 256, 8, 1, 1, at::kHalf);
+}
+
+// Window smaller than the context, so both prefill chunks and single-token
+// decode steps attend to a strict suffix of the cache.
+TEST(VulkanSDPATest, test_sdpa_op_sliding_window_small) {
+  test_vulkan_sdpa_sliding_window(
+      {3, 1, 1, 5, 1, 1, 2},
+      /*head_dim=*/4,
+      /*num_heads=*/8,
+      /*num_kv_heads=*/4,
+      /*sliding_window=*/4);
+}
+
+// GQA 16/4, head_dim 128: prefill chunks crossing the window boundary followed
+// by decode.
+TEST(VulkanSDPATest, test_sdpa_op_sliding_window_gqa) {
+  test_vulkan_sdpa_sliding_window(
+      {70, 1, 1, 33, 1, 1},
+      /*head_dim=*/128,
+      /*num_heads=*/16,
+      /*num_kv_heads=*/4,
+      /*sliding_window=*/64);
+}
+
+TEST(VulkanSDPATest, test_sdpa_op_sliding_window_fp16) {
+  test_vulkan_sdpa_sliding_window(
+      {9, 1, 1, 6, 1},
+      /*head_dim=*/64,
+      /*num_heads=*/8,
+      /*num_kv_heads=*/2,
+      /*sliding_window=*/8,
+      at::kHalf);
+}
+
+TEST(VulkanSDPATest, test_sdpa_op_noncausal_mask) {
+  for (const auto mode :
+       {SDPATestMode::DECOMPOSED, SDPATestMode::WITH_KV_CACHE}) {
+    for (const auto storage :
+         {vkcompute::utils::kTexture3D, vkcompute::utils::kBuffer}) {
+      for (const auto dtype : {at::kFloat, at::kHalf}) {
+        SCOPED_TRACE(
+            ::testing::Message() << mode << " " << storage << " " << dtype);
+        test_vulkan_sdpa(
+            0,
+            {9, 1, 1, 6, 1},
+            8,
+            4,
+            2,
+            1,
+            storage,
+            dtype,
+            mode,
+            /*sliding_window=*/0,
+            /*populated_future_cache=*/true);
+      }
+    }
+  }
+}
+
+TEST(VulkanSDPATest, test_sdpa_op_fully_masked_row) {
+  for (const auto mode :
+       {SDPATestMode::DECOMPOSED, SDPATestMode::WITH_KV_CACHE}) {
+    for (const auto storage :
+         {vkcompute::utils::kTexture3D, vkcompute::utils::kBuffer}) {
+      for (const auto dtype : {at::kFloat, at::kHalf}) {
+        SCOPED_TRACE(
+            ::testing::Message() << mode << " " << storage << " " << dtype);
+        test_vulkan_sdpa(
+            512,
+            {3, 1, 5, 1},
+            8,
+            4,
+            2,
+            1,
+            storage,
+            dtype,
+            mode,
+            /*sliding_window=*/0,
+            /*populated_future_cache=*/false,
+            /*mask_is_causal=*/false,
+            /*fully_masked_row=*/true);
+      }
+    }
+  }
+}
+
+void test_sdpa_preserves_future_cache(
+    const SDPATestMode mode,
+    const vkcompute::utils::StorageType storage,
+    const at::ScalarType dtype,
+    const int start_pos) {
+  using namespace vkcompute;
+  constexpr int seq_len = 3;
+  const auto options = at::device(at::kCPU).dtype(dtype);
+  const at::Tensor q = at::zeros({1, seq_len, 4, 8}, options);
+  const at::Tensor k = at::zeros({1, seq_len, 2, 8}, options);
+  const at::Tensor v = at::ones_like(k);
+  const at::Tensor k_cache_data = at::full({1, 16, 2, 8}, 3.0, options);
+  const at::Tensor v_cache_data = at::full_like(k_cache_data, 3.0);
+  v_cache_data.select(1, start_pos + seq_len).fill_(2.0);
+  const at::Tensor mask = at::full({seq_len, 16}, -INFINITY, options);
+  mask.select(1, start_pos + seq_len).fill_(0.0);
+
+  at::Tensor k_cache_ref = k_cache_data.clone();
+  at::Tensor v_cache_ref = v_cache_data.clone();
+  const at::Tensor reference_out = sdpa_reference_impl(
+      q,
+      k,
+      v,
+      k_cache_ref,
+      v_cache_ref,
+      start_pos,
+      seq_len,
+      mask,
+      0.0,
+      false,
+      {});
+  ASSERT_TRUE(at::allclose(reference_out, at::full_like(q, 2.0)));
+
+  ComputeGraph graph(GraphConfig{});
+  const auto scalar_type = from_at_scalartype(dtype);
+  const auto r_q =
+      graph.add_input_tensor(q.sizes().vec(), scalar_type, storage);
+  const auto r_k =
+      graph.add_input_tensor(k.sizes().vec(), scalar_type, storage);
+  const auto r_v =
+      graph.add_input_tensor(v.sizes().vec(), scalar_type, storage);
+  const auto r_mask =
+      graph.add_input_tensor(mask.sizes().vec(), scalar_type, storage);
+  const auto add_cache = [&](const at::Tensor& data) {
+    const ValueRef ref = graph.add_tensorref(
+        data.sizes().vec(), scalar_type, data.const_data_ptr());
+    return prepack_standard(graph, ref, storage, utils::kWidthPacked);
+  };
+  const ValueRef r_k_cache = add_cache(k_cache_data);
+  const ValueRef r_v_cache = add_cache(v_cache_data);
+  const ValueRef r_pos = graph.add_symint(start_pos);
+  const ValueRef r_false = graph.add_scalar<bool>(false);
+  const ValueRef r_out =
+      graph.add_tensor(q.sizes().vec(), scalar_type, storage);
+
+  const auto update_lwg =
+      graph.create_lwg(GlobalWorkGrid({2u, seq_len, 2u}, kTiledWorkGrid));
+  ASSERT_GT(
+      utils::div_up(uint32_t(seq_len), update_lwg.y()) * update_lwg.y(),
+      uint32_t(seq_len));
+  if (mode == SDPATestMode::WITH_KV_CACHE) {
+    VK_GET_OP_FN("sdpa_with_kv_cache.default")
+    (graph,
+     {r_q.value,
+      r_k.value,
+      r_v.value,
+      r_k_cache,
+      r_v_cache,
+      r_pos,
+      kDummyValueRef,
+      r_mask.value,
+      kDummyValueRef,
+      r_false,
+      kDummyValueRef,
+      r_out});
+  } else {
+    VK_GET_OP_FN("update_cache.default")
+    (graph, {r_k.value, r_k_cache, r_pos, kDummyValueRef});
+    VK_GET_OP_FN("update_cache.default")
+    (graph, {r_v.value, r_v_cache, r_pos, kDummyValueRef});
+    VK_GET_OP_FN("llama.custom_sdpa.default")
+    (graph,
+     {r_q.value,
+      r_k_cache,
+      r_v_cache,
+      r_pos,
+      r_mask.value,
+      kDummyValueRef,
+      r_false,
+      kDummyValueRef,
+      r_out});
+  }
+  const ValueRef staging_out = graph.set_output_tensor(r_out);
+  const ValueRef staging_k_cache = graph.set_output_tensor(r_k_cache);
+  const ValueRef staging_v_cache = graph.set_output_tensor(r_v_cache);
+  graph.prepare();
+  graph.prepack();
+  const auto copy_input = [&](const IOValueRef& ref, const at::Tensor& data) {
+    graph.maybe_cast_and_copy_into_staging(
+        ref.staging, data.const_data_ptr(), data.numel(), scalar_type);
+  };
+  copy_input(r_q, q);
+  copy_input(r_k, k);
+  copy_input(r_v, v);
+  copy_input(r_mask, mask);
+  graph.execute();
+
+  const auto extract = [&](const ValueRef staging, const at::Tensor& ref) {
+    at::Tensor result = at::empty_like(ref);
+    graph.maybe_cast_and_copy_from_staging(
+        staging, result.mutable_data_ptr(), result.numel(), scalar_type);
+    return result;
+  };
+  const double rtol = dtype == at::kHalf ? 1e-2 : 1e-5;
+  const double atol = dtype == at::kHalf ? 1e-2 : 1e-8;
+  EXPECT_TRUE(at::allclose(reference_out, extract(staging_out, q), rtol, atol));
+  EXPECT_TRUE(at::equal(k_cache_ref, extract(staging_k_cache, k_cache_ref)));
+  EXPECT_TRUE(at::equal(v_cache_ref, extract(staging_v_cache, v_cache_ref)));
+}
+
+TEST(VulkanSDPATest, test_sdpa_op_preserves_immediate_future_cache) {
+  for (const auto mode :
+       {SDPATestMode::DECOMPOSED, SDPATestMode::WITH_KV_CACHE}) {
+    for (const auto storage :
+         {vkcompute::utils::kTexture3D, vkcompute::utils::kBuffer}) {
+      for (const auto dtype : {at::kFloat, at::kHalf}) {
+        for (const int start_pos : {0, 4}) {
+          SCOPED_TRACE(
+              ::testing::Message() << mode << " " << storage << " " << dtype
+                                   << " start_pos=" << start_pos);
+          test_sdpa_preserves_future_cache(mode, storage, dtype, start_pos);
+        }
+      }
+    }
+  }
+}
+
+void add_sdpa_mask_test_node(
+    vkcompute::ComputeGraph& graph,
+    const vkcompute::ValueRef q,
+    const vkcompute::ValueRef mask,
+    const SDPATestMode mode,
+    const vkcompute::ValueRef is_causal) {
+  using namespace vkcompute;
+  const auto storage = graph.storage_type_of(q);
+  const ValueRef k_cache =
+      graph.add_tensor({1, 16, 1, 8}, vkapi::kFloat, storage);
+  const ValueRef v_cache =
+      graph.add_tensor({1, 16, 1, 8}, vkapi::kFloat, storage);
+  const ValueRef input_pos = graph.add_symint(0);
+  const ValueRef out =
+      graph.add_tensor(graph.sizes_of(q), vkapi::kFloat, storage);
+  if (mode == SDPATestMode::DECOMPOSED) {
+    VK_GET_OP_FN("llama.custom_sdpa.default")
+    (graph,
+     {q,
+      k_cache,
+      v_cache,
+      input_pos,
+      mask,
+      kDummyValueRef,
+      is_causal,
+      kDummyValueRef,
+      out});
+  } else {
+    const ValueRef k = graph.add_tensor({1, 4, 1, 8}, vkapi::kFloat, storage);
+    const ValueRef v = graph.add_tensor({1, 4, 1, 8}, vkapi::kFloat, storage);
+    VK_GET_OP_FN("sdpa_with_kv_cache.default")
+    (graph,
+     {q,
+      k,
+      v,
+      k_cache,
+      v_cache,
+      input_pos,
+      kDummyValueRef,
+      mask,
+      kDummyValueRef,
+      is_causal,
+      kDummyValueRef,
+      out});
+  }
+}
+
+TEST(VulkanSDPATest, test_sdpa_op_invalid_mask) {
+  using namespace vkcompute;
+  for (const auto mode :
+       {SDPATestMode::DECOMPOSED, SDPATestMode::WITH_KV_CACHE}) {
+    for (const auto storage : {utils::kTexture3D, utils::kBuffer}) {
+      struct MaskCase {
+        std::vector<int64_t> sizes;
+        utils::StorageType storage;
+        vkapi::ScalarType dtype;
+        utils::GPUMemoryLayout layout;
+      };
+      const auto other_storage =
+          storage == utils::kBuffer ? utils::kTexture3D : utils::kBuffer;
+      const std::vector<MaskCase> cases = {
+          {{16}, storage, vkapi::kFloat, utils::kWidthPacked},
+          {{1, 4, 16}, storage, vkapi::kFloat, utils::kWidthPacked},
+          {{1, 16}, storage, vkapi::kFloat, utils::kWidthPacked},
+          {{5, 16}, storage, vkapi::kFloat, utils::kWidthPacked},
+          {{4, 15}, storage, vkapi::kFloat, utils::kWidthPacked},
+          {{4, 17}, storage, vkapi::kFloat, utils::kWidthPacked},
+          {{4, 16}, other_storage, vkapi::kFloat, utils::kWidthPacked},
+          {{4, 16}, storage, vkapi::ScalarType::Int, utils::kWidthPacked},
+          {{4, 16}, storage, vkapi::kFloat, utils::kHeightPacked},
+      };
+      for (size_t i = 0; i < cases.size(); ++i) {
+        SCOPED_TRACE(
+            ::testing::Message() << mode << " " << storage << " case=" << i);
+        ComputeGraph graph(GraphConfig{});
+        const auto q =
+            graph.add_input_tensor({1, 4, 2, 8}, vkapi::kFloat, storage);
+        const auto& c = cases[i];
+        const ValueRef mask =
+            graph.add_tensor(c.sizes, c.dtype, c.storage, c.layout);
+        const ValueRef is_causal = graph.add_scalar<bool>(false);
+        EXPECT_THROW(
+            add_sdpa_mask_test_node(graph, q.value, mask, mode, is_causal),
+            vkapi::Error);
+      }
+    }
+  }
+}
+
+TEST(VulkanSDPATest, test_sdpa_op_rejects_noncontiguous_mask_view) {
+  using namespace vkcompute;
+  for (const auto mode :
+       {SDPATestMode::DECOMPOSED, SDPATestMode::WITH_KV_CACHE}) {
+    SCOPED_TRACE(mode);
+    ComputeGraph graph(GraphConfig{});
+    const ValueRef q =
+        graph.add_tensor({1, 4, 2, 8}, vkapi::kFloat, utils::kBuffer);
+    const ValueRef base = graph.add_tensor(
+        {4, 16}, vkapi::kFloat, utils::kBuffer, utils::kWidthPacked);
+    const ValueRef mask = graph.add_tensor_view(base, {4, 16}, {1, 0});
+    ASSERT_EQ(graph.packed_dim_of(mask), WHCN::kWidthDim);
+    ASSERT_FALSE(graph.is_contiguous_buffer_tensor(mask));
+    EXPECT_THROW(
+        add_sdpa_mask_test_node(
+            graph, q, mask, mode, graph.add_scalar<bool>(false)),
+        vkapi::Error);
+  }
+}
+
+TEST(VulkanSDPATest, test_sdpa_op_invalid_mask_resize) {
+  using namespace vkcompute;
+  for (const auto mode :
+       {SDPATestMode::DECOMPOSED, SDPATestMode::WITH_KV_CACHE}) {
+    for (const auto storage : {utils::kTexture3D, utils::kBuffer}) {
+      SCOPED_TRACE(::testing::Message() << mode << " " << storage);
+      ComputeGraph graph(GraphConfig{});
+      const auto q =
+          graph.add_input_tensor({1, 4, 2, 8}, vkapi::kFloat, storage);
+      const auto mask = graph.add_input_tensor({4, 16}, vkapi::kFloat, storage);
+      add_sdpa_mask_test_node(
+          graph, q.value, mask.value, mode, graph.add_scalar<bool>(false));
+      graph.resize_input(0, {1, 2, 2, 8});
+      EXPECT_THROW(graph.propagate_resize(), vkapi::Error);
+      graph.resize_input(1, {2, 16});
+      EXPECT_NO_THROW(graph.propagate_resize());
+      graph.resize_input(1, {2, 15});
+      EXPECT_THROW(graph.propagate_resize(), vkapi::Error);
+      graph.resize_input(1, {2, 16});
+      EXPECT_NO_THROW(graph.propagate_resize());
+      graph.resize_input(1, {1, 16});
+      EXPECT_THROW(graph.propagate_resize(), vkapi::Error);
+    }
+  }
+}
+
+TEST(VulkanSDPATest, test_sdpa_op_causal_defaults) {
+  using namespace vkcompute;
+  for (const auto mode :
+       {SDPATestMode::DECOMPOSED, SDPATestMode::WITH_KV_CACHE}) {
+    ComputeGraph graph(GraphConfig{});
+    const ValueRef q =
+        graph.add_tensor({1, 4, 2, 8}, vkapi::kFloat, utils::kBuffer);
+    const ValueRef mask =
+        graph.add_tensor({4, 16}, vkapi::kFloat, utils::kBuffer);
+    EXPECT_NO_THROW(add_sdpa_mask_test_node(
+        graph, q, graph.add_none(), mode, graph.add_none()));
+    EXPECT_THROW(
+        add_sdpa_mask_test_node(graph, q, mask, mode, graph.add_none()),
+        vkapi::Error);
+    EXPECT_THROW(
+        add_sdpa_mask_test_node(
+            graph, q, mask, mode, graph.add_scalar<bool>(true)),
+        vkapi::Error);
+    EXPECT_THROW(
+        add_sdpa_mask_test_node(
+            graph, q, graph.add_none(), mode, graph.add_scalar<bool>(false)),
+        vkapi::Error);
+  }
 }
 
 // q, k and v arrive with NaN in their head_dim padding, as when the ops that
