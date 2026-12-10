@@ -241,6 +241,7 @@ class CudaWorkflowTest(unittest.TestCase):
     def test_cuda_runtime_update_precedes_build_and_propagates_failure(self):
         script = WORKFLOW["jobs"]["test-cuda-builds"]["with"]["script"]
         stubs = """
+bash() { printf 'SUBMODULES %s\n' "$*"; }
 conda() { printf 'CONDA %s\n' "$*"; return "$CONDA_STATUS"; }
 source() { printf 'BUILD %s\n' "$*"; printf 'LIBRARY PATH %s\n' "$LD_LIBRARY_PATH"; }
 """
@@ -266,8 +267,9 @@ source() { printf 'BUILD %s\n' "$*"; printf 'LIBRARY PATH %s\n' "$LD_LIBRARY_PAT
                 )
                 self.assertEqual(result.returncode, conda_status, result.stderr)
                 expected = [
+                    "SUBMODULES .ci/scripts/update_submodules.sh",
                     "CONDA install -y -n base -c conda-forge "
-                    "libstdcxx-ng=16.2.0 libgcc-ng=16.2.0"
+                    "libstdcxx-ng=16.2.0 libgcc-ng=16.2.0",
                 ]
                 if conda_status == 0:
                     expected.extend(
@@ -277,6 +279,17 @@ source() { printf 'BUILD %s\n' "$*"; printf 'LIBRARY PATH %s\n' "$LD_LIBRARY_PAT
                         )
                     )
                 self.assertEqual(result.stdout.splitlines(), expected)
+
+    def test_cuda_build_and_model_jobs_retry_submodule_checkout(self):
+        for name in ("test-cuda-builds", "test-model-cuda-e2e"):
+            with self.subTest(job=name):
+                job = WORKFLOW["jobs"][name]["with"]
+                self.assertIs(job["submodules"], False)
+                self.assertTrue(
+                    job["script"]
+                    .lstrip()
+                    .startswith("set -eux\n\nbash .ci/scripts/update_submodules.sh")
+                )
 
     def test_cuda_probe_checks_the_result_and_torch_train(self):
         script = (ROOT / ".ci/scripts/test-cuda-build.sh").read_text()
