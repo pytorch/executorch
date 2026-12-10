@@ -20,6 +20,7 @@ from executorch.extension.llm.cache.reference_cache import (
     LayerPolicy,
     MaskKind,
     MAX_SEQS,
+    ReferenceCache,
     SequenceReferenceCache,
 )
 from executorch.extension.llm.cache.update_and_attend import REGISTRY, update_and_attend
@@ -248,23 +249,87 @@ class UpdateAndAttendTest(unittest.TestCase):
         # Each spec's queries are placed by the running total of the ones
         # before it, so a cache that miscounts would attend the wrong slice
         # rather than fail. Only this check separates the two.
-        class Miscounting:
+        class Miscounting(ReferenceCache):
             def __init__(self, q_len):
                 self.q_len = q_len
+                self.abandoned = 0
 
             def update_and_fetch(self, layer_id, k, v, position):
                 return [AttendSpec(k=k, v=v, kind=MaskKind.NONE, q_len=self.q_len)]
+
+            def abandon_step(self):
+                self.abandoned += 1
 
         q = torch.randn(1, self.n_heads, 3, self.head_dim)
         kv = torch.randn(1, self.n_kv_heads, 3, self.head_dim)
         for q_len in (2, 4):  # answering too few, and claiming too many
             with self.subTest(q_len=q_len):
-                REGISTRY.install(self.cache_key, Miscounting(q_len))
+                cache = Miscounting(q_len)
+                REGISTRY.install(self.cache_key, cache)
                 with self.assertRaisesRegex(ValueError, "of 3 query tokens"):
                     with REGISTRY.active(self.cache_key):
                         update_and_attend(
                             q, kv, kv, _positions(0, 3), 0, 0.125, torch.float32
                         )
+                # Any cache, not only the cell cache, may undo the refused step.
+                self.assertEqual(cache.abandoned, 1)
+
+    def test_a_cache_answering_only_block_rows_attends(self):
+        # A grouped cache that answers only each owner's block rows, over
+        # uneven contexts, and does not count its rows ahead: the op checks
+        # the rows its specs answer, after the write, and attends each group.
+        contexts, block = (3, 1), 2
+
+        class BlockRowsOnly(ReferenceCache):
+            def update_and_fetch(self, layer_id, k, v, position):
+                specs, at = [], 0
+                for context in contexts:
+                    end = at + context + block
+                    specs.append(
+                        AttendSpec(
+                            k=k[:, :, at:end],
+                            v=v[:, :, at:end],
+                            kind=MaskKind.NONE,
+                            q_len=block,
+                        )
+                    )
+                    at = end
+                return specs
+
+        tokens = sum(contexts) + block * len(contexts)
+        q = torch.randn(1, self.n_heads, block * len(contexts), self.head_dim)
+        kv = torch.randn(1, self.n_kv_heads, tokens, self.head_dim)
+        REGISTRY.install(self.cache_key, BlockRowsOnly())
+        with REGISTRY.active(self.cache_key):
+            out = update_and_attend(
+                q, kv, kv, _positions(0, tokens), 0, 0.5, torch.float32
+            )
+        full = kv.repeat_interleave(self.n_heads // self.n_kv_heads, dim=1)
+        expected, at = [], 0
+        for owner, context in enumerate(contexts):
+            end = at + context + block
+            rows = q[:, :, owner * block : (owner + 1) * block]
+            expected.append(
+                F.scaled_dot_product_attention(
+                    rows, full[:, :, at:end], full[:, :, at:end], scale=0.5
+                )
+            )
+            at = end
+        torch.testing.assert_close(out, torch.cat(expected, dim=2))
+
+    def test_a_cache_without_abandon_step_still_refuses(self):
+        # Registry caches are duck-typed: one that does not subclass
+        # ReferenceCache and has no abandon_step gets the refusal itself.
+        class DuckTyped:
+            def update_and_fetch(self, layer_id, k, v, position):
+                return [AttendSpec(k=k, v=v, kind=MaskKind.NONE, q_len=2)]
+
+        q = torch.randn(1, self.n_heads, 3, self.head_dim)
+        kv = torch.randn(1, self.n_kv_heads, 3, self.head_dim)
+        REGISTRY.install(self.cache_key, DuckTyped())
+        with self.assertRaisesRegex(ValueError, "answered 2 of 3 query tokens"):
+            with REGISTRY.active(self.cache_key):
+                update_and_attend(q, kv, kv, _positions(0, 3), 0, 0.125, torch.float32)
 
     def test_output_shape_uses_value_head_dim(self):
         # The output's last dim comes from v, which may differ from q's head dim
@@ -601,6 +666,7 @@ class CellCacheTest(unittest.TestCase):
         sizing=CacheSizing.DYNAMIC,
         layers=None,
         n_layers=None,
+        dflash_block_size=None,
     ):
         cache = CellReferenceCache(
             CacheConfig(
@@ -610,6 +676,7 @@ class CellCacheTest(unittest.TestCase):
                 capacity=capacity,
                 sizing=sizing,
                 layers=[LayerPolicy.flat()] if layers is None else layers,
+                dflash_block_size=dflash_block_size,
             )
         )
         REGISTRY.install(self.cache_key, cache)
@@ -840,6 +907,269 @@ class CellCacheTest(unittest.TestCase):
         expected = torch.zeros(2, 6, dtype=torch.bool)
         expected[0, 4] = expected[1, 4] = expected[1, 5] = True
         torch.testing.assert_close(spec.mask, expected)
+
+    def test_dflash_blocks_query_their_owner_on_both_sides(self):
+        # Owner 1 (5 rows) before owner 0 (3 rows), blocks of 2: only the
+        # blocks query, each attends every row of its owner, later ones
+        # included, and a window of 2 keeps keys strictly within 2 positions.
+        cache = self._cache(
+            layers=[LayerPolicy.flat(), LayerPolicy.ring(2)],
+            dflash_block_size=2,
+        )
+        cache.declare_step([1] * 5 + [0] * 3)
+        kv = torch.randn(1, self.n_kv_heads, 8, self.head_dim)
+        positions = torch.tensor([0, 1, 2, 3, 4, 0, 1, 2]).unsqueeze(-1)
+        flat = cache.update_and_fetch(0, kv, kv, positions)[0]
+        windowed = cache.update_and_fetch(1, kv, kv, positions)[0]
+
+        def rows(*patterns):
+            return torch.tensor([[c == "1" for c in p] for p in patterns])
+
+        self.assertEqual(flat.q_len, 4)
+        torch.testing.assert_close(
+            flat.mask, rows("11111...", "11111...", ".....111", ".....111")
+        )
+        torch.testing.assert_close(
+            windowed.mask, rows("..111...", "...11...", ".....111", "......11")
+        )
+
+    def test_dflash_attention_matches_masked_sdpa(self):
+        # Through the op: q holds the two block rows of a 3-row context, and
+        # each attends all five rows.
+        self._cache(n_layers=1, dflash_block_size=2).declare_step([0] * 5)
+        q = torch.randn(1, self.n_heads, 2, self.head_dim)
+        kv = torch.randn(1, self.n_kv_heads, 5, self.head_dim)
+        with REGISTRY.active(self.cache_key):
+            out = update_and_attend(q, kv, kv, _positions(0, 5), 0, 0.5, torch.float32)
+        heads = self.n_heads // self.n_kv_heads
+        full = kv.repeat_interleave(heads, dim=1)
+        torch.testing.assert_close(
+            out, F.scaled_dot_product_attention(q, full, full, scale=0.5)
+        )
+
+    def test_dflash_window_bounds_later_block_rows(self):
+        # A block of 3 on a window of 2: the first block row sees the next one,
+        # but not the one two positions on.
+        cache = self._cache(
+            layers=[LayerPolicy.ring(2)], n_layers=1, dflash_block_size=3
+        )
+        cache.declare_step([0] * 5)
+        kv = torch.randn(1, self.n_kv_heads, 5, self.head_dim)
+        spec = cache.update_and_fetch(0, kv, kv, _positions(0, 5))[0]
+        expected = torch.tensor(
+            [[c == "1" for c in row] for row in (".111.", "..111", "...11")]
+        )
+        torch.testing.assert_close(spec.mask, expected)
+
+    def test_dflash_steps_again_after_rewinding_its_block(self):
+        # A draft rewinds each block after its step: the next step continues at
+        # the context's end, and its block attends the kept context, the new
+        # context and itself, not the rewound block.
+        cache = self._cache(n_layers=1, dflash_block_size=2)
+        first = torch.randn(1, self.n_kv_heads, 5, self.head_dim)
+        second = torch.randn(1, self.n_kv_heads, 4, self.head_dim)
+        q = torch.randn(1, self.n_heads, 2, self.head_dim)
+        with REGISTRY.active(self.cache_key):
+            cache.declare_step([0] * 5)
+            update_and_attend(q, first, first, _positions(0, 5), 0, 0.5, torch.float32)
+            cache.rewind(0, 3)
+            cache.declare_step([0] * 4)
+            out = update_and_attend(
+                q, second, second, _positions(3, 4), 0, 0.5, torch.float32
+            )
+        kept = torch.cat([first[:, :, :3], second], dim=2)
+        full = kept.repeat_interleave(self.n_heads // self.n_kv_heads, dim=1)
+        torch.testing.assert_close(
+            out, F.scaled_dot_product_attention(q, full, full, scale=0.5)
+        )
+
+    def test_a_refused_dflash_step_gives_back_its_cells(self):
+        # Owner 0 holds a context; a step extending it and starting owner 1
+        # answers 4 query rows. q with 5, then 3, is refused and leaves each
+        # sequence where it was, so the corrected step computes as if the
+        # refused ones never ran.
+        kv_a = torch.randn(1, self.n_kv_heads, 3, self.head_dim)
+        kv_b = torch.randn(1, self.n_kv_heads, 5, self.head_dim)
+        q_a = torch.randn(1, self.n_heads, 2, self.head_dim)
+        q_b = torch.randn(1, self.n_heads, 4, self.head_dim)
+        seqs, pos = [0] * 3 + [1] * 2, torch.tensor([3, 4, 5, 0, 1]).unsqueeze(-1)
+
+        def run(refused_rows):
+            cache = self._cache(n_layers=1, dflash_block_size=2)
+            with REGISTRY.active(self.cache_key):
+                cache.declare_step([0] * 3)
+                update_and_attend(
+                    q_a, kv_a, kv_a, _positions(0, 3), 0, 0.5, torch.float32
+                )
+                for rows in refused_rows:
+                    cache.declare_step(seqs)
+                    q = torch.randn(1, self.n_heads, rows, self.head_dim)
+                    with self.assertRaisesRegex(ValueError, f"answered 4 of {rows}"):
+                        update_and_attend(q, kv_b, kv_b, pos, 0, 0.5, torch.float32)
+                    self.assertEqual(
+                        (cache.pos(0), cache.pos(1), cache.free_cells()),
+                        (3, 0, self.CAPACITY - 3),
+                    )
+                cache.declare_step(seqs)
+                return update_and_attend(q_b, kv_b, kv_b, pos, 0, 0.5, torch.float32)
+
+        torch.testing.assert_close(run((5, 3)), run(()), rtol=0, atol=0)
+
+    def test_a_refused_step_writes_no_kv(self):
+        # Owner 0 rewinds into a hole below owner 1's cells; a refused step
+        # for owner 0 carries NaN K/V into that hole. Owner 1's next token
+        # takes one of the hole's cells and attends the whole read extent with
+        # the other masked off, so a NaN left there would reach its output.
+        cache = self._cache(n_layers=1, dflash_block_size=0)
+        q = torch.randn(1, self.n_heads, 1, self.head_dim)
+        kv_a, kv_b, kv_c = (
+            torch.randn(1, self.n_kv_heads, n, self.head_dim) for n in (4, 4, 1)
+        )
+        nan = torch.full((1, self.n_kv_heads, 2, self.head_dim), float("nan"))
+        with REGISTRY.active(self.cache_key):
+            cache.declare_step([0] * 4)
+            update_and_attend(q, kv_a, kv_a, _positions(0, 4), 0, 0.5, torch.float32)
+            cache.declare_step([1] * 4)
+            update_and_attend(q, kv_b, kv_b, _positions(0, 4), 0, 0.5, torch.float32)
+            cache.rewind(0, 2)
+            cache.declare_step([0] * 2)
+            two_rows = torch.randn(1, self.n_heads, 2, self.head_dim)
+            with self.assertRaisesRegex(ValueError, "answered 1 of 2"):
+                update_and_attend(
+                    two_rows, nan, nan, _positions(2, 2), 0, 0.5, torch.float32
+                )
+            cache.declare_step([1])
+            out = update_and_attend(
+                q, kv_c, kv_c, _positions(4, 1), 0, 0.5, torch.float32
+            )
+        seen = torch.cat([kv_b, kv_c], dim=2)
+        full = seen.repeat_interleave(self.n_heads // self.n_kv_heads, dim=1)
+        torch.testing.assert_close(
+            out, F.scaled_dot_product_attention(q, full, full, scale=0.5)
+        )
+
+    def test_a_layer_served_twice_leaves_the_step_it_served(self):
+        # Session 0 then session 1 each run a step; calling the layer session
+        # 1's step already served again, with a q of other rows, is refused as
+        # served twice and keeps that step's cells, so session 1's next token
+        # attends exactly as in a run without the duplicate.
+        q4, q1 = (torch.randn(1, self.n_heads, n, self.head_dim) for n in (4, 1))
+        q3 = torch.randn(1, self.n_heads, 3, self.head_dim)
+        kv_a, kv_b, kv_c = (
+            torch.randn(1, self.n_kv_heads, n, self.head_dim) for n in (4, 4, 1)
+        )
+
+        def run(duplicate):
+            cache = self._cache(n_layers=1)
+            with REGISTRY.active(self.cache_key):
+                cache.declare_step([0] * 4)
+                update_and_attend(
+                    q4, kv_a, kv_a, _positions(0, 4), 0, 0.5, torch.float32
+                )
+                cache.declare_step([1] * 4)
+                update_and_attend(
+                    q4, kv_b, kv_b, _positions(0, 4), 0, 0.5, torch.float32
+                )
+                if duplicate:
+                    with self.assertRaisesRegex(RuntimeError, "served twice"):
+                        update_and_attend(
+                            q3, kv_b, kv_b, _positions(0, 4), 0, 0.5, torch.float32
+                        )
+                cache.declare_step([1])
+                return update_and_attend(
+                    q1, kv_c, kv_c, _positions(4, 1), 0, 0.5, torch.float32
+                )
+
+        torch.testing.assert_close(run(True), run(False))
+
+    def test_dflash_masks_hold_only_the_query_rows(self):
+        # Owner 1 forks owner 0's first 4 positions, then a step carries 3
+        # rows of owner 1 and 2 of owner 0 with blocks of 2. Each window's
+        # mask is built for the 4 query rows alone, equals the definition
+        # evaluated at those rows, and is one tensor for every layer sharing
+        # the window.
+        cache = self._cache(
+            layers=[LayerPolicy.ring(3), LayerPolicy.flat(), LayerPolicy.ring(3)],
+            n_layers=3,
+            dflash_block_size=2,
+        )
+        cache.declare_step([0] * 6)
+        kv = torch.randn(1, self.n_kv_heads, 6, self.head_dim)
+        for layer in range(3):
+            cache.update_and_fetch(layer, kv, kv, _positions(0, 6))
+        cache.rewind(0, 5)
+        cache.seq_cp(0, 1, upto=4)
+        seqs = [1] * 3 + [0] * 2
+        positions = torch.tensor([4, 5, 6, 5, 6]).unsqueeze(-1)
+        cache.declare_step(seqs)
+        kv = torch.randn(1, self.n_kv_heads, 5, self.head_dim)
+        specs = [
+            cache.update_and_fetch(layer, kv, kv, positions)[0] for layer in range(3)
+        ]
+        self.assertEqual(tuple(cache._plan.base.shape), (4, cache._used_end))
+        for spec, window in zip(specs, (3, 0, 3)):
+            expected = torch.zeros(4, cache._used_end, dtype=torch.bool)
+            for i, row in enumerate((1, 2, 3, 4)):
+                seq, pos = seqs[row], int(positions[row])
+                for j in range(cache._used_end):
+                    p = cache._pos[j]
+                    expected[i, j] = (
+                        p >= 0
+                        and bool(cache._owners[j] >> seq & 1)
+                        and (window == 0 or abs(p - pos) < window)
+                    )
+            torch.testing.assert_close(spec.mask, expected)
+        self.assertIs(specs[0].mask, specs[2].mask)
+
+    def test_sequence_caches_refuse_a_dflash_geometry(self):
+        config = CacheConfig(
+            n_layers=1, n_kv_heads=1, head_dim=8, capacity=4, dflash_block_size=2
+        )
+        for cache in (SequenceReferenceCache, BatchedSequenceReferenceCache):
+            with self.assertRaisesRegex(ValueError, "CellReferenceCache"):
+                cache(config)
+
+    def test_dflash_zero_block_queries_each_owners_last_row(self):
+        # A window of 2 tells the rows apart: owner 1's last row (position 2)
+        # sees positions 1 and 2, where its first would see 0 and 1.
+        cache = self._cache(
+            layers=[LayerPolicy.flat(), LayerPolicy.ring(2)], dflash_block_size=0
+        )
+        cache.declare_step([1] * 3 + [0])
+        kv = torch.randn(1, self.n_kv_heads, 4, self.head_dim)
+        positions = torch.tensor([0, 1, 2, 0]).unsqueeze(-1)
+        flat = cache.update_and_fetch(0, kv, kv, positions)[0]
+        windowed = cache.update_and_fetch(1, kv, kv, positions)[0]
+        self.assertEqual(flat.q_len, 2)
+        torch.testing.assert_close(
+            flat.mask, torch.tensor([[1, 1, 1, 0], [0, 0, 0, 1]], dtype=torch.bool)
+        )
+        torch.testing.assert_close(
+            windowed.mask,
+            torch.tensor([[0, 1, 1, 0], [0, 0, 0, 1]], dtype=torch.bool),
+        )
+
+    def test_dflash_step_after_a_missed_rewind_is_refused(self):
+        # Without the rewind, the block's rows still stand: a step that starts
+        # at the context's end does not continue the sequence.
+        cache = self._cache(n_layers=1, dflash_block_size=2)
+        kv = torch.randn(1, self.n_kv_heads, 5, self.head_dim)
+        cache.declare_step([0] * 5)
+        cache.update_and_fetch(0, kv, kv, _positions(0, 5))
+        cache.declare_step([0] * 4)
+        with self.assertRaisesRegex(ValueError, "sequence 0 continues at 5"):
+            cache.update_and_fetch(0, kv[:, :, :4], kv[:, :, :4], _positions(3, 4))
+
+    def test_dflash_step_carries_each_owner_once_with_a_whole_block(self):
+        cache = self._cache(dflash_block_size=2)
+        for seq_ids in ([0, 0, 1, 1, 0, 0], [0, 0, 1]):
+            with self.assertRaises(ValueError):
+                cache.declare_step(seq_ids)
+        cache.declare_step([1, 1, 0, 0])
+        with self.assertRaises(ValueError):
+            CacheConfig(
+                n_layers=1, n_kv_heads=1, head_dim=8, capacity=4, dflash_block_size=-1
+            )
 
     def test_layers_can_window_independently(self):
         # One cell table, but layers may disagree about the window: the mask is
