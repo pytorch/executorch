@@ -42,6 +42,7 @@ from executorch.backends.cuda.passes.lower_offgraph_kv import (
     CheckOffGraphKVStepWidthPass,
     LowerOffGraphKVPass,
     OFFGRAPH_KV_COMPILE_SPEC,
+    OFFGRAPH_KV_FQN_PREFIX,
     OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC,
     PACKED_LAYOUTS,
     parse_offgraph_kv_manifest,
@@ -77,8 +78,14 @@ from executorch.exir.passes.replace_complex_with_real_pass import (
     ReplaceComplexWithRealPass,
 )
 from torch._decomp import decomposition_table
+from torch._inductor.custom_graph_pass import (
+    CustomGraphPass,
+    get_custom_graph_passes,
+    get_hash_for_files,
+)
 from torch._inductor.decomposition import conv1d_to_conv2d
 from torch._prims_common import suggest_memory_format
+from torch._subclasses.fake_tensor import FakeTensor
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.nn.attention import SDPBackend
@@ -676,13 +683,22 @@ def _compile_time_cpu_clones(target_device: torch.device):  # noqa: C901
         # `triton_heuristics.py` (clones for benchmark — must stay on GPU for
         # Triton). Discriminate by caller frame so we only force CPU clones for
         # the buffer-lifting path.
-        caller = sys._getframe(1).f_code.co_name
-        if caller == "_unlift_graph":
+        caller = sys._getframe(1)
+        if caller.f_code.co_name == "_unlift_graph":
             # KV-cache buffers are emptied (storage resize_(0)) by the low-memory
             # device move so they never occupy GPU memory during compile. Their
             # content is all zeros, so re-synthesize zeros (on CPU, strides
-            # preserved) instead of cloning the now-empty storage.
+            # preserved) instead of cloning the now-empty storage. Off-graph
+            # KV storage is the runtime's: never serialized nor read, only its
+            # size, which the program records. So it gets an allocation that
+            # is never touched, which costs no memory at its declared capacity.
             if _is_emptied(x):
+                if caller.f_locals.get("buffer_name", "").startswith(
+                    OFFGRAPH_KV_FQN_PREFIX
+                ):
+                    return torch.empty_strided(
+                        x.shape, x.stride(), dtype=x.dtype, device="cpu"
+                    )
                 return _full_zeros_preserving_strides(x, "cpu")
             return orig_clone(x).cpu()
         return orig_clone(x)
@@ -747,6 +763,38 @@ def _compile_time_cpu_clones(target_device: torch.device):  # noqa: C901
         _codecache.TensorProperties = orig_tensor_properties
         _codecache.determine_aoti_mmap_flags = orig_determine_aoti_mmap_flags
         _Autotuner.run = orig_autotuner_run
+
+
+class _SetOffGraphKVFakeStorageSize(CustomGraphPass):
+    def __call__(self, graph: torch.fx.Graph) -> None:
+        for node in graph.find_nodes(op="get_attr"):
+            if not isinstance(node.target, str) or not node.target.startswith(
+                OFFGRAPH_KV_FQN_PREFIX
+            ):
+                continue
+            value = node.meta.get("val")
+            if not (
+                isinstance(value, FakeTensor)
+                and value.layout == torch.strided
+                and value.is_contiguous()
+                and value.storage_offset() == 0
+            ):
+                continue
+            storage = value.untyped_storage()
+            nbytes = value.numel() * value.element_size()
+            if (
+                storage.device.type == "meta"
+                and storage.nbytes() == 0
+                and isinstance(nbytes, int)
+                and nbytes > 0
+            ):
+                # Reinplacing compares the storage spans of the input and its
+                # functional result. Declare the logical span on meta storage
+                # only, preserving alias identity without allocating KV bytes.
+                storage.resize_(nbytes)
+
+    def uuid(self) -> bytes:
+        return get_hash_for_files((__file__,))
 
 
 def _is_kv_buffer(name, v) -> bool:
@@ -1865,6 +1913,21 @@ class CudaBackend(AotiBackend, BackendDetails):
                     # pick. See autotune/cuda_graph_timing.py.
                     stack.enter_context(
                         cuda_graph_timing(offload=_moved_program_tensors)
+                    )
+                if any(
+                    spec.key == OFFGRAPH_KV_COMPILE_SPEC for spec in compile_specs or ()
+                ):
+                    config = torch._inductor.config
+                    pre_passes = get_custom_graph_passes(
+                        config.post_grad_custom_pre_pass
+                    )
+                    stack.enter_context(
+                        config.patch(
+                            post_grad_custom_pre_pass=(
+                                _SetOffGraphKVFakeStorageSize(),
+                                *pre_passes,
+                            )
+                        )
                     )
                 if packed_layout:
                     # A packed layout's step buffers are constants the graph
