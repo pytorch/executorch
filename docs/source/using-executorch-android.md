@@ -49,13 +49,12 @@ packages may support fewer ABIs; for example, the QNN release AAR is
 
 ✅ Recommended for most developers
 ExecuTorch is available on Maven Central.
-Add `org.pytorch:executorch-android` to your app's Gradle dependencies. Replace
-`X.Y.Z` with a version from Maven Central that matches the ExecuTorch release
-used to export the model:
+For a model exported with ExecuTorch 1.7.0, add the matching Android runtime
+to your app's Gradle dependencies:
 
 ```kotlin
 // app/build.gradle.kts
-val executorchVersion = "X.Y.Z"
+val executorchVersion = "1.7.0"
 
 dependencies {
     implementation("org.pytorch:executorch-android:$executorchVersion")
@@ -76,11 +75,13 @@ and `FLAVOR` is `xnnpack`, `qnn`, or `vulkan`. Match the version and backend to
 the model export. The QNN flavor also needs the separate
 [Qualcomm runtime dependency](#qualcomm-qnn-dependency).
 
-For example, download the XNNPACK 1.4.1 artifact and verify its checksum:
+For example, download the XNNPACK 1.7.0 artifact and verify its checksum:
 
 ```sh
-curl -fLO https://ossci-android.s3.amazonaws.com/executorch/release/1.4.1-xnnpack/executorch.aar
-curl -fLO https://ossci-android.s3.amazonaws.com/executorch/release/1.4.1-xnnpack/executorch.aar.sha256sums
+version=1.7.0
+aar_url="https://ossci-android.s3.amazonaws.com/executorch/release/${version}-xnnpack/executorch.aar"
+curl -fLO "${aar_url}"
+curl -fLO "${aar_url}.sha256sums"
 shasum -a 256 -c executorch.aar.sha256sums
 ```
 
@@ -153,10 +154,10 @@ Now you can compile your app with the ExecuTorch Android library.
 
 ### Qualcomm QNN dependency
 
-The `1.4.1-qnn` AAR contains the ExecuTorch runtime and QNN backend, but not
+The `1.7.0-qnn` AAR contains the ExecuTorch runtime and QNN backend, but not
 Qualcomm's runtime libraries. In addition to the dependencies above, add the
 QNN runtime version used by the
-[1.4.1 release workflow](https://github.com/pytorch/executorch/blob/v1.4.1/.github/workflows/android-release-artifacts.yml):
+[1.7 release workflow](https://github.com/pytorch/executorch/blob/release/1.7/.github/workflows/android-release-artifacts.yml):
 
 ```kotlin
 dependencies {
