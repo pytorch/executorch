@@ -9,6 +9,8 @@
 #include <executorch/backends/native/runtime/engine/ggml/GgmlEngineFlags.h>
 #include <gflags/gflags.h>
 
+DECLARE_string(verify_draft_samples);
+
 DEFINE_bool(
     dequantize_weight_only_for_testing,
     false,
@@ -27,6 +29,11 @@ int main(int argc, char** argv) {
   ptn::GgmlEngineOptions options = ptn::ggml_engine_options_from_flags();
   options.dequantize_weight_only_for_testing =
       FLAGS_dequantize_weight_only_for_testing;
+  // Golden samples hold eager's picks, which break ties toward the first
+  // maximum; serving keeps the fast default.
+  if (!FLAGS_verify_draft_samples.empty()) {
+    options.exact_topk_for_testing = true;
+  }
   return ptn::run_dflash(
       [options] { return ptn::GgmlEngineHost::create(options); },
       ptn::kGgmlCacheBackendId,
