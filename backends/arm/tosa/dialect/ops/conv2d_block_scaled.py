@@ -166,7 +166,7 @@ def _validate_conv2d_block_scaled_params(
 @register_fake_tosa_op(
     "CONV2D_BLOCK_SCALED("
     "Tensor input_data, Tensor input_scale, Tensor weight_data, Tensor weight_scale, "
-    "Tensor bias, int[2] stride, int[4] pad, int[2] dilation, SymInt block_size, "
+    "Tensor bias, int[4] pad, int[2] stride, int[2] dilation, SymInt block_size, "
     "str payload_dtype=''"
     ") -> Tensor",
     TosaSpecification.all_versions_for_profile("FP"),
@@ -177,8 +177,8 @@ def CONV2D_BLOCK_SCALED(
     weight_data: torch.Tensor,
     weight_scale: torch.Tensor,
     bias: torch.Tensor,
-    stride: list[IntLikeType],
     pad: list[IntLikeType],
+    stride: list[IntLikeType],
     dilation: list[IntLikeType],
     block_size: int,
     payload_dtype: str = "",
