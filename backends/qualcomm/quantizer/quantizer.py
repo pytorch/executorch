@@ -587,6 +587,7 @@ class QnnQuantizer(Quantizer):
             model,
             convert_linear_to_conv2d=self._convert_linear_to_conv2d,
             linear_node_names=set(per_block_linears) if route_to_conv else None,
+            per_block_linear_names=set(per_block_linears),
         )
 
         self._converted_block_sizes = {}

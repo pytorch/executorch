@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from typing import List, Optional, Tuple
+from typing import List, Optional, Set, Tuple
 
 import torch
 
@@ -19,20 +19,22 @@ class FoldZeroPadIntoLinear(ExportPass):
     """
     Fold a zero constant pad of the last dim into the linears that read it:
     linear(pad(x, (left, right)), W, b) becomes linear(x, W[:, left:left + n], b),
-    n being x's last dim. The padded zeros add nothing to the products.
+    n being x's last dim.
 
-    On quantized HTP, a Pad of 0 that feeds a FullyConnected pads with the
-    quantized 0 rather than with 0.0 when the padded tensor has a nonzero zero
-    point, which dequantizes to -zero_point * scale. For example, a 16-bit
-    Linear(32, 64)(F.pad(x[1, 8], (0, 24))) of a randn input comes out of the
-    QNN x86 HTP simulator with a cosine similarity of 0.27 to its QDQ graph.
-    Folding the pad before annotation leaves no such Pad to lower.
+    QNN HTP computes a zero Pad feeding a FullyConnected wrongly when the padded
+    tensor has a nonzero zero point: it pads with -zero_point * scale. A Pad
+    alone or followed by another op is right. Per-block linears are skipped
+    since slicing may break their block size.
     """
 
     _PAD_TARGETS = {
         torch.ops.aten.pad.default,
         torch.ops.aten.constant_pad_nd.default,
     }
+
+    def __init__(self, per_block_linear_names: Optional[Set[str]] = None) -> None:
+        super().__init__()
+        self.per_block_linear_names = per_block_linear_names or set()
 
     def _last_dim_zero_pad(
         self,
@@ -95,25 +97,21 @@ class FoldZeroPadIntoLinear(ExportPass):
         return left, right
 
     def _can_fold_pad_into_linear(
-        self,
-        linear: torch.fx.Node,
-        padded_last_dim_size: int,
+        self, linear: torch.fx.Node, padded_last_dim_size: int
     ) -> bool:
-        if linear.target != torch.ops.aten.linear.default:
+        if (
+            linear.target != torch.ops.aten.linear.default
+            or linear.name in self.per_block_linear_names
+        ):
             return False
 
         weight = linear.args[1]
-
-        if not isinstance(weight, torch.fx.Node):
-            return False
-
-        if weight.op != "get_attr":
-            return False
-
-        if weight.meta["val"].dim() != 2:
-            return False
-
-        return weight.meta["val"].shape[1] == padded_last_dim_size
+        return (
+            isinstance(weight, torch.fx.Node)
+            and weight.op == "get_attr"
+            and weight.meta["val"].dim() == 2
+            and weight.meta["val"].shape[1] == padded_last_dim_size
+        )
 
     def _register_weight(
         self,
@@ -122,8 +120,15 @@ class FoldZeroPadIntoLinear(ExportPass):
         value: torch.Tensor,
     ) -> torch.fx.Node:
         name = get_new_attr_name_with_prefix(f"{weight.name}_unpadded")(graph_module)
-
-        graph_module.register_buffer(name, value)
+        original = get_attr_from_target(graph_module, weight.target)
+        # Keep a parameter trainable so QAT still updates the folded weight.
+        if isinstance(original, torch.nn.Parameter):
+            graph_module.register_parameter(
+                name,
+                torch.nn.Parameter(value, requires_grad=original.requires_grad),
+            )
+        else:
+            graph_module.register_buffer(name, value)
 
         with graph_module.graph.inserting_after(weight):
             node = graph_module.graph.get_attr(name)
@@ -135,10 +140,7 @@ class FoldZeroPadIntoLinear(ExportPass):
             lambda m: {
                 **m,
                 "val": (
-                    fake_mode.fake_tensor_converter.from_real_tensor(
-                        fake_mode,
-                        value,
-                    )
+                    fake_mode.fake_tensor_converter.from_real_tensor(fake_mode, value)
                     if fake_mode
                     else value
                 ),
@@ -146,6 +148,18 @@ class FoldZeroPadIntoLinear(ExportPass):
         )
 
         return node
+
+    def _erase_weight(
+        self, graph_module: torch.fx.GraphModule, weight: torch.fx.Node
+    ) -> None:
+        graph_module.graph.erase_node(weight)
+        if any(
+            n.op == "get_attr" and n.target == weight.target
+            for n in graph_module.graph.nodes
+        ):
+            return
+        owner_path, _, attr = weight.target.rpartition(".")
+        delattr(graph_module.get_submodule(owner_path), attr)
 
     def call(self, graph_module: torch.fx.GraphModule):
         graph = graph_module.graph
@@ -161,8 +175,7 @@ class FoldZeroPadIntoLinear(ExportPass):
             pad_input_last_dim_size = input_node.meta["val"].shape[-1]
             if not node.users or not all(
                 self._can_fold_pad_into_linear(
-                    user,
-                    left + pad_input_last_dim_size + right,
+                    user, left + pad_input_last_dim_size + right
                 )
                 for user in node.users
             ):
@@ -172,21 +185,15 @@ class FoldZeroPadIntoLinear(ExportPass):
                 weight = linear.args[1]
 
                 value = get_attr_from_target(graph_module, weight.target)
-
                 unpadded = value.detach()[
                     :, left : left + pad_input_last_dim_size
-                ].contiguous()
-
+                ].clone()
                 linear.replace_input_with(node, input_node)
-
                 linear.replace_input_with(
-                    weight,
-                    self._register_weight(
-                        graph_module,
-                        weight,
-                        unpadded,
-                    ),
+                    weight, self._register_weight(graph_module, weight, unpadded)
                 )
+                if not weight.users:
+                    self._erase_weight(graph_module, weight)
 
             graph.erase_node(node)
             modified = True

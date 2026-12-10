@@ -4455,18 +4455,15 @@ class FoldZeroPadIntoLinear:
                 1,
             )
 
-            linear_nodes = [
+            (linear,) = [
                 node
                 for node in gm.graph.nodes
                 if node.target == torch.ops.aten.linear.default
             ]
+            assert linear.args[1].meta["val"].shape == (64, 8)
 
-            assert len(linear_nodes) == 1
-
-            weight = linear_nodes[0].args[1]
-
-            assert isinstance(weight, torch.fx.Node)
-            assert weight.meta["val"].shape == (64, 8)
+            with torch.no_grad():
+                torch.testing.assert_close(gm(*inputs), module(*inputs))
 
 
 class FuseBatchNormWithConv:
