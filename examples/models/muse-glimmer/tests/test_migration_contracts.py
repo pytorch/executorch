@@ -341,6 +341,50 @@ def test_external_template_keeps_muse_tool_naming(monkeypatch, preserve, wire):
     )
 
 
+def test_server_profile_identity_with_empty_stripped_system_body():
+    from executorch.examples.llm_server.python.protocol import ChatMessage
+
+    template = _bundled_template(system_profile={"model_identity": "Museum guide."})
+    rendered = template.render(
+        [
+            ChatMessage(role="system", content="Reasoning strength: high."),
+            ChatMessage(role="user", content="Hi"),
+        ],
+        template_kwargs={"reasoning_strength": "low"},
+    )
+    first = rendered.split("<|eot|>", 1)[0]
+    assert first.startswith(
+        "<|start|>system<|message|>Museum guide.\n\nReasoning strength: low."
+    )
+
+
+def test_external_template_missing_bos_fails_preflight(monkeypatch):
+    from executorch.examples.models.muse_glimmer.serving.chat_template import (
+        MuseGlimmerChatTemplate,
+    )
+    from jinja2 import Environment
+    from transformers import AutoTokenizer
+
+    class Tokenizer:
+        bos_token = "<|begin_of_text|>"
+
+        def apply_chat_template(self, messages, **kwargs):
+            return (
+                Environment()
+                .from_string(self.chat_template)
+                .render(messages=messages, **kwargs)
+            )
+
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda _: Tokenizer())
+    template = MuseGlimmerChatTemplate(
+        "unused",
+        chat_template="no-bos:{{ messages[-1].content }}",
+        strip_rendered_bos=True,
+    )
+    with pytest.raises(ValueError, match="strip prefix"):
+        template.generation_preamble()
+
+
 def test_bundled_prompt_golden_without_hf_tokenizer():
     from pathlib import Path
 

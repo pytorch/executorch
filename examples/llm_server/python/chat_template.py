@@ -54,9 +54,17 @@ _TOOL_RESPONSE_GENERATION_PROMPT_MARKERS = (
 )
 
 
+def _validated_chat_template(template: Any) -> str:
+    if not isinstance(template, str) or not template.strip():
+        raise ValueError("chat_template must be a nonempty string")
+    return template
+
+
 def _validated_system_profile(profile: Any) -> dict[str, str]:
     if not isinstance(profile, dict):
         raise ValueError("system profile must be a JSON object")
+    if not profile:
+        raise ValueError("system profile must define at least one field")
     for key, value in profile.items():
         if key not in ("model_identity", "tool_use_instruction"):
             raise ValueError(f"unknown system profile field: {key!r}")
@@ -67,10 +75,9 @@ def _validated_system_profile(profile: Any) -> dict[str, str]:
 
 def _read_chat_template(path: str) -> str:
     try:
-        template = Path(path).expanduser().read_text(encoding="utf-8")
-        if not template.strip():
-            raise ValueError("template must not be blank")
-        return template
+        return _validated_chat_template(
+            Path(path).expanduser().read_text(encoding="utf-8")
+        )
     except (OSError, ValueError) as error:
         raise argparse.ArgumentTypeError(f"{path}: {error}") from error
 
@@ -86,6 +93,7 @@ def _read_system_profile(path: str) -> dict[str, str]:
 def add_template_config_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--chat-template-file",
+        dest="chat_template",
         type=_read_chat_template,
         metavar="PATH",
         help="Use this trusted UTF-8 Jinja file instead of the model's chat template.",
@@ -101,7 +109,7 @@ def add_template_config_arguments(parser: argparse.ArgumentParser) -> None:
 def template_config_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     """Forward only explicit startup options, leaving model defaults intact."""
     config = {
-        "chat_template": args.chat_template_file,
+        "chat_template": args.chat_template,
         "system_profile": args.system_profile,
     }
     return {key: value for key, value in config.items() if value is not None}
@@ -211,6 +219,8 @@ class ChatTemplate:
     ):
         if strip_rendered_prefix and strip_rendered_bos:
             raise ValueError("use either strip_rendered_prefix or strip_rendered_bos")
+        if chat_template is not None:
+            chat_template = _validated_chat_template(chat_template)
         self._assistant_header = assistant_header
         self._warned_assistant_header = False
         self._strip_rendered_prefix = strip_rendered_prefix
@@ -278,6 +288,10 @@ class ChatTemplate:
             if system_profile is not None
             else None
         )
+        if self._hf is None and chat_template is not None:
+            raise ValueError(
+                "chat_template requires an HF tokenizer; ChatML fallback cannot render it"
+            )
         if self._hf is None and self._system_profile is not None:
             raise ValueError(
                 "system_profile requires an HF chat template; ChatML fallback cannot render it"
@@ -296,7 +310,7 @@ class ChatTemplate:
                 kwargs["server_system_profile"] = self._system_profile.copy()
             dumped = [m.model_dump(exclude_none=True) for m in messages]
             _decode_tool_call_arguments(dumped)
-            from jinja2 import TemplateError
+            from jinja2 import TemplateError, TemplateSyntaxError
 
             try:
                 rendered = self._hf.apply_chat_template(
@@ -306,6 +320,8 @@ class ChatTemplate:
                     tokenize=False,
                     **kwargs,
                 )
+            except TemplateSyntaxError as error:
+                raise ValueError(f"Invalid chat template: {error}") from error
             except TemplateError as error:
                 raise APIError(
                     400,

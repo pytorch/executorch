@@ -471,8 +471,7 @@ def build_app_from_args(args):
         append_generation_prompt_after_tool_response=True,
         **template_config_kwargs(args),
     )
-    if args.chat_template_file is not None:
-        template.generation_preamble()
+    template.generation_preamble()
     worker = _spawn(args)
     runtime = SessionRuntime(worker)
     from .stream_parser import MuseGlimmerToolReasoningParser

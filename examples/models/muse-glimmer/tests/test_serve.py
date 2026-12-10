@@ -249,8 +249,29 @@ def test_legacy_invalid_external_template_does_not_spawn_worker(tmp_path, monkey
             str(path),
         ],
     )
-    with pytest.raises(APIError, match="Invalid chat template input"):
+    with pytest.raises(ValueError, match="Invalid chat template"):
         serve.main()
+
+
+@pytest.mark.parametrize("key", ["chat_template", "server_system_profile"])
+def test_muse_glimmer_rejects_reserved_chat_template_kwargs(key):
+    from executorch.examples.llm_server.python.server import build_app
+    from fastapi.testclient import TestClient
+
+    runtime = _FakeRuntime([{"text": "never"}])
+    chat = serve.MuseGlimmerServingChat(runtime, _StubTemplate(), "muse_glimmer")
+    client = TestClient(build_app(chat, "muse_glimmer"))
+    response = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "muse_glimmer",
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {key: "override"},
+        },
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_value"
+    assert not runtime.prompts
 
 
 @pytest.mark.parametrize("preserve", [False, True])
@@ -263,6 +284,10 @@ def test_build_app_uses_muse_glimmer_options(monkeypatch, preserve):
     class _FakeTemplate:
         def __init__(self, *args, **kwargs):
             captured["template_kwargs"] = kwargs
+
+        def generation_preamble(self):
+            captured["preflight"] = True
+            return ""
 
         def count_reasoning_tokens(self, ids):
             return None

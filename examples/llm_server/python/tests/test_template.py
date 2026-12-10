@@ -7,7 +7,6 @@
 """Contract tests for chat-template kwargs (e.g. enable_thinking) passthrough."""
 
 import pytest
-
 from executorch.examples.llm_server.python.chat_template import ChatTemplate
 from executorch.examples.llm_server.python.errors import APIError
 from executorch.examples.llm_server.python.openai_transcript import (
@@ -166,6 +165,7 @@ def test_native_template_selection_and_profile_isolation(tokenizer_dir):
     [
         [],
         "bad",
+        {},
         {"unknown": "x"},
         {"model_identity": None},
         {"tool_use_instruction": " \t"},
@@ -174,6 +174,17 @@ def test_native_template_selection_and_profile_isolation(tokenizer_dir):
 def test_constructor_validates_system_profile(profile):
     with pytest.raises(ValueError, match="system profile"):
         ChatTemplate(allow_fallback=True, system_profile=profile)
+
+
+@pytest.mark.parametrize("bad_template", ["", " \n\t", 123])
+def test_constructor_validates_chat_template(tokenizer_dir, bad_template):
+    with pytest.raises(ValueError, match="chat_template must be a nonempty string"):
+        ChatTemplate(tokenizer_dir, chat_template=bad_template)
+
+
+def test_chat_template_requires_hf_tokenizer():
+    with pytest.raises(ValueError, match="chat_template requires an HF tokenizer"):
+        ChatTemplate(allow_fallback=True, chat_template="custom")
 
 
 @pytest.mark.parametrize("path", [None, "tokenizer-without-template"])
@@ -186,20 +197,22 @@ def test_profile_requires_hf_template(monkeypatch, path):
             transformers.AutoTokenizer, "from_pretrained", lambda _: fake
         )
     with pytest.raises(ValueError, match="system_profile requires an HF chat template"):
-        ChatTemplate(path, allow_fallback=True, system_profile={})
+        ChatTemplate(
+            path, allow_fallback=True, system_profile={"model_identity": "Guide"}
+        )
 
 
 def test_profile_mapping_not_shared_with_renderer(monkeypatch):
     transformers = pytest.importorskip("transformers")
     fake = _FakeHF()
     monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda _: fake)
-    template = ChatTemplate("unused", system_profile={})
+    template = ChatTemplate("unused", system_profile={"model_identity": "Guide"})
     messages = [ChatMessage(role="user", content="hi")]
     template.render(messages)
-    assert fake.seen_kwargs["server_system_profile"] == {}
+    assert fake.seen_kwargs["server_system_profile"] == {"model_identity": "Guide"}
     fake.seen_kwargs["server_system_profile"]["model_identity"] = "modified"
     template.render(messages)
-    assert fake.seen_kwargs["server_system_profile"] == {}
+    assert fake.seen_kwargs["server_system_profile"] == {"model_identity": "Guide"}
 
 
 @pytest.mark.parametrize("key", ["chat_template", "server_system_profile"])
