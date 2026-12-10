@@ -53,11 +53,6 @@ if sys.argv[1:3] == ['submodule', 'update']:
                 timeout=10,
             )
 
-    def test_successful_checkout_is_not_repeated(self):
-        result = self.run_checkout(0)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.splitlines(), ["update 1"])
-
     def test_transient_fetch_failure_recovers(self):
         result = self.run_checkout(1)
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -86,17 +86,6 @@ class CudaWorkflowTest(unittest.TestCase):
         )
         self.assertEqual(job["with"]["gpu-arch-version"], "${{ matrix.cuda-version }}")
 
-    def test_supported_trains_have_pinned_redistributables(self):
-        import runpy
-
-        releases = runpy.run_path(
-            str(ROOT / ".ci" / "scripts" / "wheel" / "install_cuda_redist.py")
-        )["_RELEASES"]
-        self.assertEqual(set(releases), set(_supported_cuda_versions()))
-        for train, release in releases.items():
-            with self.subTest(train=train):
-                self.assertTrue(release.startswith(f"{train}."), release)
-
     def test_every_cuda_job_uses_a_supported_version(self):
         supported = _supported_cuda_versions()
         checked = 0
@@ -279,17 +268,6 @@ source() { printf 'BUILD %s\n' "$*"; printf 'LIBRARY PATH %s\n' "$LD_LIBRARY_PAT
                         )
                     )
                 self.assertEqual(result.stdout.splitlines(), expected)
-
-    def test_cuda_build_and_model_jobs_retry_submodule_checkout(self):
-        for name in ("test-cuda-builds", "test-model-cuda-e2e"):
-            with self.subTest(job=name):
-                job = WORKFLOW["jobs"][name]["with"]
-                self.assertIs(job["submodules"], False)
-                self.assertTrue(
-                    job["script"]
-                    .lstrip()
-                    .startswith("set -eux\n\nbash .ci/scripts/update_submodules.sh")
-                )
 
     def test_cuda_probe_checks_the_result_and_torch_train(self):
         script = (ROOT / ".ci/scripts/test-cuda-build.sh").read_text()

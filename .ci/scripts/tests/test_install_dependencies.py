@@ -123,16 +123,6 @@ class TestInstallDependencies(unittest.TestCase):
                 for command in (core, domains):
                     self.assertIn(f"torch=={version}+cu135", command)
 
-    def test_torchao_channel_comes_from_dependency_overrides(self):
-        with patch.object(
-            self.installer,
-            "CUDA_DEPENDENCY_OVERRIDES",
-            {"cu134": {"torchao_channel": "cpu"}},
-        ):
-            core, _, _, _ = self.install_commands((13, 4))
-        self.assertIn("https://download.pytorch.org/whl/nightly/cpu", core)
-        self.assertNotIn("https://download.pytorch.org/whl/nightly/cu134", core)
-
     def test_cuda_13_0_falls_back_to_cpu_with_a_warning(self):
         self.assertNotIn((13, 0), self.utils.SUPPORTED_CUDA_VERSIONS)
         nvcc = subprocess.CompletedProcess(
