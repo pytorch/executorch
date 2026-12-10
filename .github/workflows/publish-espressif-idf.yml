@@ -201,12 +201,16 @@ jobs:
           name: esp-idf-release
           path: ${{ runner.temp }}/esp-idf-release
       - id: record
+        env:
+          USE_S3: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
           set -euo pipefail
           sha256=$(sha256sum "${RUNNER_TEMP}/esp-idf-release/release.tar" | cut -d' ' -f1)
           {
             echo "sha256=${sha256}"
-            echo "url=https://gha-artifacts.s3.amazonaws.com/${{ github.repository }}/${{ github.run_id }}/artifacts/esp-idf-release-${sha256}.tar"
+            if [[ "${USE_S3}" == true ]]; then
+              echo "url=https://gha-artifacts.s3.amazonaws.com/${{ github.repository }}/${{ github.run_id }}/artifacts/esp-idf-release-${sha256}.tar"
+            fi
           } | tee -a "${GITHUB_OUTPUT}"
 
   keep-archive:
@@ -223,12 +227,16 @@ jobs:
       timeout: 15
       download-artifact: esp-idf-release
       upload-artifact: esp-idf-release-archive
-      upload-artifact-to-s3: true
+      upload-artifact-to-s3: ${{ needs.record-archive.outputs.url != '' }}
       script: |
         set -euo pipefail
         url="${{ needs.record-archive.outputs.url }}"
         mkdir "${RUNNER_TEMP}/esp-idf-release"
         mv "${RUNNER_ARTIFACT_DIR}"/* "${RUNNER_TEMP}/esp-idf-release/"
+        if [[ -z "${url}" ]]; then
+          mv "${RUNNER_TEMP}/esp-idf-release/release.tar" "${RUNNER_ARTIFACT_DIR}/"
+          exit 0
+        fi
         # The upload fails on a name already taken, as by an earlier attempt.
         # The bucket answers 403 for a missing name, since it does not let
         # anyone list it.
@@ -285,7 +293,7 @@ jobs:
       timeout: 120
       download-artifact: esp-idf-release
       upload-artifact: esp-idf-release-logs-${{ matrix.idf-version }}-${{ matrix.shard }}
-      upload-artifact-to-s3: true
+      upload-artifact-to-s3: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
       script: |
         set -euo pipefail
         CONDA_ENV=$(conda env list --json | jq -r '.envs | .[-1]')
@@ -317,14 +325,20 @@ jobs:
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.record-archive.outputs.url == ''
+        with:
+          name: esp-idf-release-archive
+          path: ${{ runner.temp }}/esp-idf-archive
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.11'
       - run: |
           set -euo pipefail
           release="${RUNNER_TEMP}/esp-idf-release"
+          url="${{ needs.record-archive.outputs.url }}"
           bash .ci/scripts/test_espressif_idf_nightly.sh fetch "${release}" \
-            "${{ needs.record-archive.outputs.url }}" "${{ needs.record-archive.outputs.sha256 }}"
+            "${url:-file://${RUNNER_TEMP}/esp-idf-archive/release.tar}" "${{ needs.record-archive.outputs.sha256 }}"
           dry_run=()
           [[ "${{ needs.plan.outputs.staging }}" == true ]] || dry_run=(--dry-run)
           bash .ci/scripts/upload_espressif_idf_component.sh "${release}" \
