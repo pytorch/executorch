@@ -1,5 +1,5 @@
 name: TOSA native abort diagnostic
-run-name: TOSA Llama diagnostic at 6df5dc509a76
+run-name: TOSA OpenMP runtime paths at 6df5dc509a76
 
 on:
   workflow_dispatch:
@@ -12,7 +12,8 @@ jobs:
   tosa-llama:
     uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@2b24bd3b81934436d84e3780d673aef213df9f86
     with:
-      job-name: TOSA Llama native abort diagnostic
+      job-name: TOSA OpenMP runtime paths
+      upload-artifact: tosa-openmp-loader
       runner: mt-l-x86iavx512-8-64
       docker-image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/executorch/ci-image:executorch-ubuntu-22.04-arm-sdk-f218143e219acda42563d7613699c04f7a9cea02
       repository: pytorch/executorch
@@ -33,4 +34,27 @@ jobs:
         if [[ -n "${RUNNER_TEST_RESULTS_DIR:-}" ]]; then
           export PYTEST_ADDOPTS="--junit-xml=${RUNNER_TEST_RESULTS_DIR}/${ARM_TEST}.xml ${PYTEST_ADDOPTS}"
         fi
-        backends/arm/test/test_arm_backend.sh "${ARM_TEST}"
+        pytest() {
+          LD_DEBUG=files LD_DEBUG_OUTPUT="${RUNNER_ARTIFACT_DIR}/openmp-loader" command pytest "$@"
+        }
+        export -f pytest
+
+        test_status=0
+        backends/arm/test/test_arm_backend.sh "${ARM_TEST}" || test_status=$?
+        python - <<'PY_REPORT'
+        import json
+        import os
+        from pathlib import Path
+
+        artifact_dir = Path(os.environ["RUNNER_ARTIFACT_DIR"])
+        for trace in sorted(artifact_dir.iterdir()):
+            if not trace.name.startswith("openmp-loader."):
+                continue
+            for line in trace.read_text(errors="replace").splitlines():
+                if any(name in line for name in ("libomp", "libiomp", "libgomp")):
+                    print(f"{trace.name}: {line}", flush=True)
+                    if "calling init:" in line:
+                        path = Path(line.split("calling init:", 1)[1].strip())
+                        print("OPENMP_PATH " + json.dumps({"loaded": str(path), "resolved": str(path.resolve())}), flush=True)
+        PY_REPORT
+        exit "${test_status}"
