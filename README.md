@@ -24,12 +24,9 @@ and Messenger**, serving billions of people. It also runs AI features on
 [See where ExecuTorch is shipping.](https://docs.pytorch.org/executorch/main/success-stories.html)
 
 > [!IMPORTANT]
-> **Release channels:** use the
-> [latest release](https://github.com/pytorch/executorch/releases/latest) with
-> the [stable documentation](https://docs.pytorch.org/executorch/stable/).
-> This README tracks `main`; features labeled **Main / nightly** may change
-> before release. Use the [main documentation](https://docs.pytorch.org/executorch/main/)
-> with a source checkout or nightly package.
+> This branch contains ExecuTorch 1.7. Follow the [1.7 installation guide](docs/source/getting-started.md#installation)
+> for this release. See the [latest stable release](https://github.com/pytorch/executorch/releases/latest)
+> for published packages and the [main documentation](https://docs.pytorch.org/executorch/main/) for nightlies.
 
 ## Built for current edge workloads
 
@@ -77,47 +74,35 @@ new language-model architecture, see the
 
 ## Install
 
-Install the latest stable Python package in a Python 3.11–3.15 environment:
+Install ExecuTorch 1.7.0 with PyTorch 2.16.0 in a Python 3.11–3.15 environment:
 
 ```bash
-pip install executorch
+pip install executorch==1.7.0 torch==2.16.0
 ```
 
 On Linux this is the CUDA build, matching the `torch` package on PyPI. On macOS
 and Windows it is the CPU build. For the CPU-only Linux build or another CUDA
 version, see
-[Getting Started](https://docs.pytorch.org/executorch/main/getting-started.html).
+[Getting Started](docs/source/getting-started.md).
 
-Install a nightly built from `main` to use the newest features:
-
-```bash
-pip install --upgrade --pre executorch torch --extra-index-url https://download.pytorch.org/whl/nightly/cpu
-```
-
-`torch` is explicit because nightly ExecuTorch wheels do not declare it as a
-dependency. This command installs a CPU-only PyTorch nightly. On Linux with an
-NVIDIA GPU, select the nightly command matching your CUDA version in the
-[PyTorch installation selector](https://pytorch.org/get-started/locally/) and
-use its `nightly/cu*` index instead; otherwise, pip can replace a CUDA-enabled
-PyTorch installation with the CPU build. ExecuTorch CUDA wheels are published
-for Linux only.
+For nightly builds, see the [nightly installation instructions](docs/source/getting-started.md#nightly-builds).
 
 Backend export tools can require optional dependencies. For example, use
-`pip install 'executorch[ethos_u]'` for Ethos-U AOT export. Embedded
+`pip install 'executorch[ethos_u]==1.7.0'` for Ethos-U AOT export. Embedded
 toolchains, simulators, and target runtimes are installed separately.
 
 For platform-specific setup (Android, iOS, embedded systems), see the
-[Quick Start](https://docs.pytorch.org/executorch/main/quick-start-section.html)
+[Quick Start](docs/source/quick-start-section.md)
 documentation for additional information.
 
 The prebuilt Python wheel is published for Linux x86-64, Linux AArch64, macOS
 arm64, and Windows x86-64. Build from source for other hosts or custom
 configurations. Native integration is also available through:
 
-- [Prebuilt C++ libraries, headers, and CMake package in current main/nightly Linux and macOS wheels](https://docs.pytorch.org/executorch/main/using-executorch-cpp.html#using-the-prebuilt-libraries-from-the-pip-package)
-- [Android AAR from Maven Central](https://docs.pytorch.org/executorch/main/using-executorch-android.html)
-- [Apple frameworks through Swift Package Manager](https://docs.pytorch.org/executorch/main/using-executorch-ios.html)
-- [Source builds and cross-compilation](https://docs.pytorch.org/executorch/main/using-executorch-building-from-source.html)
+- [Prebuilt C++ libraries, headers, and CMake package in 1.7 wheels for Linux, macOS, and Windows](docs/source/using-executorch-cpp.md#using-the-prebuilt-libraries-from-the-pip-package)
+- [Android AAR from Maven Central](docs/source/using-executorch-android.md)
+- [Apple frameworks through Swift Package Manager](docs/source/using-executorch-ios.md)
+- [Source builds and cross-compilation](docs/source/using-executorch-building-from-source.md)
 
 ## Five-minute export and run
 
