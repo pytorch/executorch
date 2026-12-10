@@ -106,25 +106,31 @@ bool ThreadPool::_unsafe_reset_threadpool(uint32_t new_thread_count) {
     }
     return false;
   }
-
-  std::lock_guard<std::mutex> lock{mutex_};
-  std::lock_guard<std::mutex> threadpool_lock{threadpool_mutex_};
-
-  if (threadpool_.use_count() > 1) {
+  std::shared_ptr<pthreadpool> old_threadpool;
+  ET_UNUSED size_t old_thread_count = 0;
+  {
+    std::lock_guard<std::mutex> lock{mutex_};
+    std::lock_guard<std::mutex> threadpool_lock{threadpool_mutex_};
+    old_threadpool = std::move(threadpool_);
+    old_thread_count = thread_count_;
+    threadpool_ = std::move(new_threadpool);
+    thread_count_ = pthreadpool_get_threads_count(threadpool_.get());
+  }
+  // Logs after the locks are released, so that a log callback that queries
+  // this threadpool does not deadlock the reset.
+  if (old_threadpool.use_count() > 1) {
     ET_LOG(
         Info,
         "Methods loaded before this reset keep the old threadpool of %zu threads until they are destroyed.",
-        thread_count_);
+        old_thread_count);
   }
-  threadpool_ = std::move(new_threadpool);
-  thread_count_ = pthreadpool_get_threads_count(threadpool_.get());
   return true;
 }
 
 void ThreadPool::_unsafe_destroy_threadpool() {
+  ET_LOG(Info, "Destroying threadpool.");
   std::lock_guard<std::mutex> lock{mutex_};
   std::lock_guard<std::mutex> threadpool_lock{threadpool_mutex_};
-  ET_LOG(Info, "Destroying threadpool.");
   threadpool_.reset();
   thread_count_ = 0;
 }
