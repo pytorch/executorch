@@ -182,6 +182,18 @@ def _normalize_image_request(
             continue
         text_parts = []
         for part in message.content:
+            if (
+                part.get("type") in ("video", "video_url", "input_video")
+                or "video" in part
+                or "video_url" in part
+                or "input_video" in part
+            ):
+                raise APIError(
+                    400,
+                    "Video input is not supported.",
+                    "invalid_request_error",
+                    "invalid_value",
+                )
             if part.get("type") == "image_url" or "image_url" in part:
                 if len(images) >= max_images:
                     if max_images == 1:
