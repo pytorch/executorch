@@ -139,7 +139,7 @@ void q8ta_relu_impl(WebGPUGraph& graph, const std::vector<int>& args) {
         }
         Q8taReluParams p = base;
         p.numel = static_cast<uint32_t>(n);
-        wgpuQueueWriteBuffer(g.queue(), p_buf, 0, &p, sizeof(p));
+        g.write_params(p_buf, 0, &p, sizeof(p));
         const utils::WgCount wgc = utils::compute_2d_workgroup_count(
             g.device(),
             static_cast<uint32_t>(n / 4),

@@ -61,6 +61,17 @@ require_arg(const Node& node, std::string_view name, size_t positional) {
   return *arg;
 }
 
+// cppcheck-suppress unusedFunction
+std::optional<FillParameter> fill_parameter(std::string_view op) {
+  if (op == "aten.scalar_tensor.default") {
+    return FillParameter{"s", 0};
+  }
+  if (op == "aten.full.default" || op == "aten.full_like.default") {
+    return FillParameter{"fill_value", 1};
+  }
+  return std::nullopt;
+}
+
 std::vector<ValueId> output_ids(const Node& node) {
   std::vector<ValueId> ids;
   for (const Output& output : node.outputs) {
@@ -76,7 +87,7 @@ std::vector<ValueId> output_ids(const Node& node) {
   return ids;
 }
 
-static std::vector<int64_t> broadcast_shape(
+std::vector<int64_t> broadcast_shape(
     const std::vector<int64_t>& a,
     const std::vector<int64_t>& b) {
   const size_t rank = std::max(a.size(), b.size());
@@ -237,28 +248,36 @@ GraphBuilder::GraphBuilder(
     const std::vector<OutputSlot>& outputs,
     const std::unordered_map<ValueId, ggml_tensor*>& persistent,
     const std::unordered_map<ValueId, ggml_tensor*>& row_scales,
-    const std::unordered_map<ValueId, std::vector<uint8_t>>& rope_factor_bytes,
+    const std::unordered_map<ValueId, ggml_tensor*>& rope_factors,
     const FoldedBatchNorms& batch_norms,
     std::unordered_map<ValueId, int64_t> key_extents,
+    std::unordered_map<ValueId, int64_t> key_starts,
+    std::unordered_map<ValueId, int64_t> host_flags,
     size_t graph_size,
     bool gpu,
     bool exact_topk,
     bool exact_gelu,
     bool f32_accumulation,
+    bool flash_attention,
+    bool f32_attention_kv,
     const OffGraphCacheBinding* offgraph_cache)
     : method_(method),
       inputs_(inputs),
       outputs_(outputs),
       persistent_(persistent),
       row_scales_(row_scales),
-      rope_factor_bytes_(rope_factor_bytes),
+      rope_factors_(rope_factors),
       batch_norms_(batch_norms),
       key_extents_(std::move(key_extents)),
+      key_starts_(std::move(key_starts)),
+      host_flags_(std::move(host_flags)),
       graph_size_(graph_size),
       gpu_(gpu),
       exact_topk_(exact_topk),
       exact_gelu_(exact_gelu),
       f32_accumulation_(f32_accumulation),
+      flash_attention_(flash_attention),
+      f32_attention_kv_(f32_attention_kv),
       offgraph_cache_(offgraph_cache),
       values_(method.graph.values.size()) {
   for (const auto& [id, tensor] : persistent) {
@@ -482,19 +501,34 @@ ggml_tensor* GraphBuilder::snapshot(ggml_tensor* tensor) {
   return tensor;
 }
 
+std::vector<uint8_t> InputSlot::upload_bytes() const {
+  if (meta.dtype == ScalarType::Long) {
+    return narrow_to_int32(bytes);
+  }
+  if (meta.dtype != ScalarType::Bool || bytes.empty()) {
+    return bytes;
+  }
+  std::vector<uint8_t> packed(checked_nbytes(sizes, ScalarType::Float));
+  for (size_t i = 0; i < bytes.size(); ++i) {
+    const float truth = bytes[i] != 0 ? 1.0f : 0.0f;
+    std::memcpy(packed.data() + i * sizeof(truth), &truth, sizeof(truth));
+  }
+  return packed;
+}
+
 void GraphBuilder::seed_values() {
   for (size_t i = 0; i < inputs_.size(); ++i) {
     const InputSlot& input = inputs_[i];
-    const bool narrow = input.meta.dtype == ScalarType::Long;
-    ggml_tensor* tensor = new_tensor(
-        instance_.context.get(), compute_type(input.meta), input.sizes);
+    const ggml_type type = input.meta.dtype == ScalarType::Bool
+        ? GGML_TYPE_F32
+        : compute_type(input.meta);
+    ggml_tensor* tensor =
+        new_tensor(instance_.context.get(), type, input.sizes);
     ggml_set_name(tensor, method_.graph.value(input.id).name.c_str());
     ggml_set_input(tensor);
     set(input.id, TensorRef{tensor, input.sizes});
-    instance_.uploads.push_back(Upload{
-        .tensor = tensor,
-        .bytes = narrow ? narrow_to_int32(input.bytes) : input.bytes,
-        .input = i});
+    instance_.uploads.push_back(
+        Upload{.tensor = tensor, .bytes = input.upload_bytes(), .input = i});
   }
   for (const auto& [id, tensor] : persistent_) {
     set(id, TensorRef{tensor, method_.graph.value(id).tensor_meta().sizes});
@@ -846,10 +880,20 @@ void GraphBuilder::lower(const Node& node) {
     lower_softplus(node);
   } else if (key == "aten.gelu.default" || key == "aten.gelu_.default") {
     lower_gelu(node);
+  } else if (key == "aten.glu.default") {
+    lower_glu(node);
   } else if (key == "aten.native_layer_norm.default") {
     lower_layer_norm(node);
   } else if (key == "aten.constant_pad_nd.default") {
     lower_constant_pad(node);
+  } else if (key == "aten.reflection_pad1d.default") {
+    lower_reflection_pad(node, 1);
+  } else if (key == "aten.reflection_pad2d.default") {
+    lower_reflection_pad(node, 2);
+  } else if (key == "aten.reflection_pad3d.default") {
+    lower_reflection_pad(node, 3);
+  } else if (key == "aten.log10.default") {
+    lower_log10(node);
   } else if (key == "aten.log.default") {
     lower_unary(node, ggml_log);
   } else if (key == "aten.exp.default") {
@@ -877,7 +921,7 @@ void GraphBuilder::lower(const Node& node) {
     lower_mean(node);
   } else if (key == "aten.sum.dim_IntList") {
     lower_sum(node);
-  } else if (key == "aten.amax.default") {
+  } else if (key == "aten.amax.default" || key == "aten.max.default") {
     lower_amax(node);
   } else if (key == "aten._softmax.default") {
     lower_softmax(node);
@@ -888,6 +932,8 @@ void GraphBuilder::lower(const Node& node) {
     lower_split(node, key);
   } else if (key == "aten.topk.default") {
     lower_topk(node);
+  } else if (key == "aten.argmax.default") {
+    lower_argmax(node);
   } else if (key == "aten.slice_copy.Tensor" || key == "aten.slice.Tensor") {
     lower_slice(node, key == "aten.slice_copy.Tensor");
   } else if (key == "aten.select_copy.int" || key == "aten.select.int") {
@@ -921,8 +967,16 @@ void GraphBuilder::lower(const Node& node) {
     lower_compare(node, Comparison::Le);
   } else if (key == "aten.lt.Tensor" || key == "aten.lt.Scalar") {
     lower_compare(node, Comparison::Lt);
+  } else if (key == "aten.ge.Tensor" || key == "aten.ge.Scalar") {
+    lower_compare(node, Comparison::Ge);
   } else if (key == "aten.ne.Tensor" || key == "aten.ne.Scalar") {
     lower_compare(node, Comparison::Ne);
+  } else if (key == "aten.where.self") {
+    lower_where(node);
+  } else if (key == "aten.scalar_tensor.default") {
+    lower_full(node, {});
+  } else if (key == "aten.full.default") {
+    lower_full(node, int_list(require_arg(node, "size", 0).arg));
   } else if (key == "aten.arange.start_step") {
     lower_arange(node);
   } else if (key == "torchao.choose_qparams_affine.default") {
@@ -1057,6 +1111,10 @@ void GraphBuilder::require_exact_integers(
     const Node& node = method_.graph.node(producer);
     if (!node.is_call()) {
       break;
+    }
+    // lower_where checks both candidates, including on cached graph replays.
+    if (op_key(node.target) == "aten.where.self") {
+      return;
     }
     if (op_key(node.target) == "aten.arange.start_step") {
       const int64_t start = int_arg(node, "start", 0, 0);

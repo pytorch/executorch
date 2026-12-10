@@ -29,7 +29,7 @@ endif()
 
 target_link_libraries(
   op_test_runner PRIVATE extension_module extension_tensor executorch
-                         mlxdelegate extension_llm_cache
+                         mlxdelegate mlx extension_llm_cache
 )
 
 # --------------------------------------------------------------------------
@@ -220,6 +220,31 @@ if(EXECUTORCH_MLX_ENABLE_SANITIZERS)
   )
   target_link_options(
     mlx_metal_kernel_reuse_test PRIVATE ${_mlx_sanitizer_link_options}
+  )
+endif()
+
+# Built-in cache kernel chains: registration and binding, matching, and a chain
+# run over a staged write by the interpreter.
+et_cxx_test(
+  mlx_cache_kernel_test
+  SOURCES
+  ${CMAKE_CURRENT_LIST_DIR}/mlx_cache_kernel_test.cpp
+  EXTRA_LIBS
+  mlxdelegate
+  mlx_schema
+  mlx
+  extension_llm_cache
+)
+target_include_directories(
+  mlx_cache_kernel_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../runtime
+)
+if(EXECUTORCH_MLX_ENABLE_SANITIZERS)
+  target_compile_options(
+    mlx_cache_kernel_test PRIVATE -fsanitize=address,undefined
+                                  -fno-omit-frame-pointer
+  )
+  target_link_options(
+    mlx_cache_kernel_test PRIVATE ${_mlx_sanitizer_link_options}
   )
 endif()
 

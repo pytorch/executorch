@@ -34,12 +34,14 @@ Tensor& quantized_conv2d_int8_out(
     const Tensor& output_shift,
     int64_t input_offset,
     int64_t output_offset,
+    int64_t activation_min,
+    int64_t activation_max,
     const Tensor& scratch,
     Tensor& out) {
   ET_KERNEL_CHECK(
       ctx,
       input.dim() == 4 && weight.dim() == 4 && out.dim() == 4 &&
-          stride.size() == 2 && padding.size() == 2,
+          stride.size() == 2 && (padding.size() == 2 || padding.size() == 4),
       InvalidArgument,
       out);
   const auto batches = input.size(0);
@@ -69,21 +71,23 @@ Tensor& quantized_conv2d_int8_out(
         InvalidArgument,
         out);
   }
-  for (const auto value : padding) {
+  for (const auto value : padding.slice(0, 2)) {
     ET_KERNEL_CHECK(
         ctx,
         value >= 0 && value <= std::numeric_limits<uint16_t>::max(),
         InvalidArgument,
         out);
   }
+  const auto top = padding[0];
+  const auto left = padding[1];
   const uint64_t input_bytes = uint64_t(height) * width * channels;
   const uint64_t output_bytes = uint64_t(output_h) * output_w * outputs;
   const uint64_t filter_bytes =
       uint64_t(kernel_h) * kernel_w * channels * outputs;
-  const uint64_t padded_h = std::max<int64_t>(
-      height + padding[0], (output_h - 1) * stride[0] + kernel_h);
-  const uint64_t padded_w = std::max<int64_t>(
-      width + padding[1], (output_w - 1) * stride[1] + kernel_w);
+  const uint64_t padded_h =
+      std::max<int64_t>(height + top, (output_h - 1) * stride[0] + kernel_h);
+  const uint64_t padded_w =
+      std::max<int64_t>(width + left, (output_w - 1) * stride[1] + kernel_w);
   const uint64_t aligned_channels = (uint64_t(channels) + 15) & ~uint64_t(15);
   const uint64_t aligned_filter_bytes =
       (uint64_t(kernel_w) * aligned_channels + 15) * kernel_h * outputs;
@@ -121,9 +125,9 @@ Tensor& quantized_conv2d_int8_out(
       int32_t(input_offset),
       int32_t(output_offset),
       {int32_t(stride[1]), int32_t(stride[0])},
-      {int32_t(padding[1]), int32_t(padding[0])},
+      {int32_t(left), int32_t(top)},
       {1, 1},
-      {-128, 127}};
+      {int32_t(activation_min), int32_t(activation_max)}};
   const quant_data_t quant{
       const_cast<int32_t*>(output_shift.const_data_ptr<int32_t>()),
       const_cast<int32_t*>(output_multiplier.const_data_ptr<int32_t>())};

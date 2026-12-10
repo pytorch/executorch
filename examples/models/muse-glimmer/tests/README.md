@@ -1,4 +1,6 @@
-# Muse Glimmer MLX DFlash tests
+# Muse Glimmer DFlash tests
+
+## MLX
 
 The native suite loads serialized PTEs through `MuseGlimmerMLXExecutor::create`.
 Controlled fixtures use small hidden dimensions and a 200,096-token vocabulary;
@@ -36,3 +38,65 @@ including sliding-window boundaries. Native sampling checks target-only,
 original DFlash, and DFlash2 at temperature 0.8 with top-k/top-p filtering;
 a separate temperature control detects ignored settings. The MLX CI job runs
 these fixtures; backend cache and primitive suites cover window semantics and TF32.
+
+### Multi-image serving integration tests (opt-in)
+
+`test_multi_image_scheduling.py` uses the released Muse-Glimmer 1.0 vision model
+on Apple Silicon. It checks three behaviors that a text-only smoke test cannot:
+
+- Concurrent image and text requests share an actual MLX decoder forward without
+  changing a session's answer. With matching batch geometry, each selected logit
+  row must be unchanged when both peer requests change.
+- Cancellation between native forwards, inside an image span, preserves only
+  the committed matching prefix on retry. Another session can finish normally.
+- Exact replay and a differently encoded PNG with identical pixels require no
+  new vision forwards. Replacing only the second image encodes it once.
+
+Use a **Unix Makefiles** MLX build of `muse_glimmer_batching_worker` configured
+with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`. The test builds a separate observer
+binary under `GLIMMER_TEST_OUTPUT`; it does not replace the normal worker.
+Install NumPy, Pillow and `tokenizers` in the test interpreter. Then run:
+
+```sh
+export GLIMMER_SCHEDULING_TEST=1
+export GLIMMER_BUILD=/path/to/cmake-build
+export GLIMMER_PTE=/path/to/text-image-metal.pte
+export GLIMMER_POSITION_TABLE=/path/to/pos_embed.bin
+export GLIMMER_TOKENIZER=/path/to/tokenizer.json
+export GLIMMER_TEST_OUTPUT="$(mktemp -d)"
+export GLIMMER_GPU_LOCK="${TMPDIR:-/tmp}/executorch-mlx-test.lock"
+python examples/models/muse-glimmer/tests/test_multi_image_scheduling.py -v
+```
+
+Use the matching position table and tokenizer. The generated PNGs are synthetic;
+there are no downloads. The observer records the batch layout, sampled logits
+and successful vision-encoder calls in the scratch directory. The three cases
+are skipped unless explicitly enabled; they are not part of the default CPU CI.
+
+## CUDA off-graph batching
+
+Buck checks exact CUDA top-k ordering, compares the DFlash2 proposal path to
+the reference, and exports one controlled fixture for `cuda_dflash_native_test`.
+The native smoke test opens the PTE through the production factory and checks
+two sessions' tokens and cache positions across two decode rounds. A skipped
+case fails the target. The full Python suites are available with `--extended-tests`.
+
+The CUDA CI job exports the original tiny fixture and a DFlash2 fixture with
+the same synthetic Q4_K/Q6_K GGUF used by the MLX tests. From the checkout:
+
+```sh
+export ET_MUSE_DFLASH_TINY_DIR=/tmp/muse-glimmer-dflash
+export ET_MUSE_DFLASH2_TINY_DIR=/tmp/muse-glimmer-dflash2
+python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py --output-dir "$ET_MUSE_DFLASH_TINY_DIR"
+python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py --dflash2 --output-dir "$ET_MUSE_DFLASH2_TINY_DIR"
+ctest --test-dir cmake-out/examples/models/muse-glimmer-batching -R '^muse_glimmer_cuda_dflash$' --output-on-failure --no-tests=error
+```
+
+CUDA loads the quantized DFlash2 export through the production backend factory
+and compares two sessions' greedy continuations with target-only execution across
+a sliding-window boundary. A second fixture in `controlled/` forces one session
+to accept all three proposals and the other to accept one. Only the selected
+predecessor's row favors the expected next proposal. The native test checks the
+emitted tokens and cache positions, then reverses the packed order for the next
+round. A CUDA numerical test compares the lowered draft's tiled top-k IDs and
+all conditional scores with eager execution across one to four sessions.

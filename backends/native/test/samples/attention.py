@@ -14,6 +14,11 @@ from collections.abc import Callable
 import torch
 import torch.nn.functional as F
 from executorch.backends.native.test.samples.cases import Case, Inputs
+from executorch.backends.native.test.samples.core_ops import (
+    _NAN,
+    _special_pairs,
+    _specials,
+)
 from torch.export import Dim
 
 
@@ -383,6 +388,18 @@ def _comparison(
                 _Fn(lambda x, y: op(x, y).to(x.dtype)),
                 generator_ties(),
             ),
+            # NaN, both infinities and both zeros, as ne's samples pin them.
+            Case(
+                "special_pairs",
+                _Fn(lambda x, y: op(x, y).to(x.dtype)),
+                _special_pairs(),
+            ),
+            Case("nan_scalar", _Fn(lambda x: op(x, _NAN).to(x.dtype)), _specials()),
+            Case(
+                "inf_scalar",
+                _Fn(lambda x: op(x, float("inf")).to(x.dtype)),
+                _specials(),
+            ),
             Case(
                 "dynamic_tokens",
                 _Fn(lambda x, p: select(x, op(torch.arange(32), p.view(-1, 1)))),
@@ -403,4 +420,9 @@ def lt_cases() -> list[Case]:
 
 
 def ge_cases() -> list[Case]:
-    return _comparison(torch.ge)()
+    values = torch.tensor(
+        [[-float("inf"), -1.0, -0.0, 0.0, 0.25, 1.0, float("inf"), float("nan")]]
+    )
+    return _comparison(torch.ge)() + [
+        Case("scalar", _Fn(lambda x: (x >= 0.25).to(x.dtype)), [(values,)]),
+    ]

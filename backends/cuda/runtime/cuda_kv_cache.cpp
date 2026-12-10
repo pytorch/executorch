@@ -42,10 +42,17 @@ bool is_ring(const cache::LayerGeometry& layer) {
   return layer.policy.kind == cache::LayerPolicy::Kind::Ring;
 }
 
+// One token-head row of a layer's storage: `width` elements of `dtype`,
+// which the program declares in place of head_dim.
+struct RowStorage {
+  slimc10::ScalarType dtype;
+  int width;
+};
+
 // The slim enum shares ExecuTorch's ScalarType numbering. The storage layer
 // accepts these dense scalar types; which one a program can use is decided
 // by its compiled constants, which note_handle() checks the dtype against.
-bool storage_dtype_of(int kv_dtype, slimc10::ScalarType& out) {
+std::optional<RowStorage> dtype_row(int kv_dtype, int head_dim) {
   switch (static_cast<slimc10::ScalarType>(kv_dtype)) {
     case slimc10::ScalarType::Byte:
     case slimc10::ScalarType::Char:
@@ -56,12 +63,85 @@ bool storage_dtype_of(int kv_dtype, slimc10::ScalarType& out) {
     case slimc10::ScalarType::Float:
     case slimc10::ScalarType::Bool:
     case slimc10::ScalarType::BFloat16:
-      out = static_cast<slimc10::ScalarType>(kv_dtype);
-      return true;
+      return RowStorage{static_cast<slimc10::ScalarType>(kv_dtype), head_dim};
     case slimc10::ScalarType::Undefined:
     default:
-      return false;
+      return std::nullopt;
   }
+}
+
+// Each layer's row as cfg.storage_for() names it. Storage the CUDA caches
+// cannot provide is refused by name rather than as an invalid config:
+// quantized layers are stored packed, read by the CUDA attention kernels, so
+// Q4_1 and kv_quant_impl Emulated are refused.
+std::optional<std::vector<RowStorage>> storage_rows(
+    const cache::CacheGeometry& geometry,
+    const cache::CacheConfig& cfg) {
+  if (cfg.uses_quantized_storage() &&
+      cfg.kv_quant_impl == cache::KVQuantImpl::Emulated) {
+    ET_LOG(
+        Error,
+        "offgraph_kv: CUDA has no emulated KV quantization; it stores "
+        "quantized layers packed (kv_quant_impl Auto)");
+    return std::nullopt;
+  }
+  if (!cfg.layer_storage.empty() &&
+      cfg.layer_storage.size() != geometry.layers.size()) {
+    ET_LOG(
+        Error,
+        "offgraph_kv: %zu storage entries for %zu layers",
+        cfg.layer_storage.size(),
+        geometry.layers.size());
+    return std::nullopt;
+  }
+  std::vector<RowStorage> rows;
+  rows.reserve(geometry.layers.size());
+  for (size_t index = 0; index < geometry.layers.size(); ++index) {
+    const int head_dim = geometry.layers[index].head_dim;
+    const cache::KVStorage kind = cfg.storage_for(index);
+    switch (kind) {
+      case cache::KVStorage::FP32: {
+        const auto row = dtype_row(cfg.kv_dtype, head_dim);
+        if (!row) {
+          ET_LOG(
+              Error,
+              "offgraph_kv: kv_dtype %d is not a storage dtype",
+              cfg.kv_dtype);
+          return std::nullopt;
+        }
+        rows.push_back(*row);
+        break;
+      }
+      case cache::KVStorage::Q4_GS32_ZPF16:
+        // A power of two of at least 32, as the lowering requires.
+        if (head_dim < 32 || (head_dim & (head_dim - 1)) != 0) {
+          ET_LOG(
+              Error,
+              "offgraph_kv: layer %zu: q4_gs32_zpf16 KV storage needs a "
+              "power-of-two head_dim of at least 32, not %d",
+              index,
+              head_dim);
+          return std::nullopt;
+        }
+        rows.push_back(
+            RowStorage{slimc10::ScalarType::Byte, head_dim / 2 + head_dim / 8});
+        break;
+      case cache::KVStorage::Q4_1:
+        ET_LOG(
+            Error,
+            "offgraph_kv: layer %zu: CUDA does not store q4_1 KV",
+            index);
+        return std::nullopt;
+      default:
+        ET_LOG(
+            Error,
+            "offgraph_kv: layer %zu: unknown KV storage %d",
+            index,
+            static_cast<int>(kind));
+        return std::nullopt;
+    }
+  }
+  return rows;
 }
 
 // Slots a ring layer needs to serve one step of up to max_write tokens: the
@@ -71,20 +151,23 @@ bool storage_dtype_of(int kv_dtype, slimc10::ScalarType& out) {
 // make_cuda_sequence_kv_cache() refuses ring layers without max_write.
 std::vector<CudaKVPool::Layer> sequence_pool_layers(
     const cache::CacheGeometry& geometry,
-    const cache::CacheConfig& cfg) {
+    const cache::CacheConfig& cfg,
+    const std::vector<RowStorage>& rows) {
   std::vector<CudaKVPool::Layer> layers;
   layers.reserve(geometry.layers.size());
-  for (const cache::LayerGeometry& layer : geometry.layers) {
+  for (size_t index = 0; index < geometry.layers.size(); ++index) {
+    const cache::LayerGeometry& layer = geometry.layers[index];
     const bool ring = is_ring(layer);
     layers.push_back(CudaKVPool::Layer{
         layer.n_kv_heads,
-        layer.head_dim,
+        rows[index].width,
         ring ? static_cast<int64_t>(layer.policy.window) +
                 cfg.max_write.value_or(1) - 1
              : static_cast<int64_t>(cfg.capacity),
         // A ring cannot wrap before it holds all its slots, so until then it
         // grows as a flat layer does, and a growth copies a plain prefix.
-        /*growable=*/true});
+        /*growable=*/true,
+        rows[index].dtype});
   }
   return layers;
 }
@@ -102,13 +185,12 @@ class CudaSequenceKVCache final : public cache::SequenceCache,
   CudaSequenceKVCache(
       const cache::CacheGeometry& geometry,
       const cache::CacheConfig& cfg,
-      slimc10::ScalarType storage_dtype)
+      const std::vector<RowStorage>& rows)
       : cache::SequenceCache(geometry, cfg),
         geometry_(geometry),
         pool_(
-            sequence_pool_layers(geometry, cfg),
+            sequence_pool_layers(geometry, cfg, rows),
             /*side_buffers=*/{},
-            storage_dtype,
             cfg.initial_capacity) {}
 
   CudaSequenceKVCache(const CudaSequenceKVCache&) = delete;
@@ -290,7 +372,7 @@ class CudaCellCache final : public cache::CellCache, public CudaKVCache {
   CudaCellCache(
       const cache::CacheGeometry& geometry,
       const cache::CacheConfig& cfg,
-      slimc10::ScalarType storage_dtype,
+      const std::vector<RowStorage>& rows,
       std::vector<int> windows)
       : cache::CellCache(geometry, table_config(cfg)),
         pool_cells_(cfg.capacity),
@@ -298,9 +380,8 @@ class CudaCellCache final : public cache::CellCache, public CudaKVCache {
         dflash_block_size_(geometry.dflash_block_size),
         windows_(std::move(windows)),
         pool_(
-            pool_layers(geometry, cfg),
+            pool_layers(geometry, cfg, rows),
             side_buffers(cfg, windows_),
-            storage_dtype,
             cfg.initial_capacity) {
     // The first layer of each window: placing through it memoizes that
     // window's step for the forward.
@@ -585,15 +666,17 @@ class CudaCellCache final : public cache::CellCache, public CudaKVCache {
 
   static std::vector<CudaKVPool::Layer> pool_layers(
       const cache::CacheGeometry& geometry,
-      const cache::CacheConfig& cfg) {
+      const cache::CacheConfig& cfg,
+      const std::vector<RowStorage>& rows) {
     std::vector<CudaKVPool::Layer> layers;
     layers.reserve(geometry.layers.size());
-    for (const cache::LayerGeometry& layer : geometry.layers) {
+    for (size_t index = 0; index < geometry.layers.size(); ++index) {
       layers.push_back(CudaKVPool::Layer{
-          layer.n_kv_heads,
-          layer.head_dim,
+          geometry.layers[index].n_kv_heads,
+          rows[index].width,
           static_cast<int64_t>(cfg.capacity),
-          /*growable=*/true});
+          /*growable=*/true,
+          rows[index].dtype});
     }
     return layers;
   }
@@ -829,7 +912,7 @@ class CudaBatchedSequenceCache final : public cache::Cache,
   CudaBatchedSequenceCache(
       const cache::CacheGeometry& geometry,
       const cache::CacheConfig& cfg,
-      slimc10::ScalarType storage_dtype)
+      const std::vector<RowStorage>& rows)
       : geometry_(geometry),
         cfg_(cfg),
         max_seqs_(*cfg.max_seqs),
@@ -838,12 +921,11 @@ class CudaBatchedSequenceCache final : public cache::Cache,
         max_segments_(batched_sequence_max_segments(*cfg.max_seqs)),
         dflash_block_size_(geometry.dflash_block_size),
         pool_(
-            pool_layers(geometry, cfg),
+            pool_layers(geometry, cfg, rows),
             {{kSeqColsFqn, slimc10::ScalarType::Long, {*cfg.max_write}},
              {kSeqInfoFqn,
               slimc10::ScalarType::Int,
               {batched_sequence_max_segments(*cfg.max_seqs), 4}}},
-            storage_dtype,
             static_cast<int64_t>(cfg.initial_capacity) * (*cfg.max_seqs + 1)) {
     for (const cache::LayerGeometry& layer : geometry.layers) {
       layer_rows_.push_back(rows_of(layer, cfg));
@@ -1179,16 +1261,19 @@ class CudaBatchedSequenceCache final : public cache::Cache,
 
   static std::vector<CudaKVPool::Layer> pool_layers(
       const cache::CacheGeometry& geometry,
-      const cache::CacheConfig& cfg) {
+      const cache::CacheConfig& cfg,
+      const std::vector<RowStorage>& rows) {
     std::vector<CudaKVPool::Layer> layers;
-    for (const cache::LayerGeometry& layer : geometry.layers) {
+    for (size_t index = 0; index < geometry.layers.size(); ++index) {
+      const cache::LayerGeometry& layer = geometry.layers[index];
       layers.push_back(CudaKVPool::Layer{
           layer.n_kv_heads,
-          layer.head_dim,
+          rows[index].width,
           rows_of(layer, cfg) * (*cfg.max_seqs + 1),
           // A ring cannot wrap before it holds all its rows, so until then it
           // grows with the flat layers.
-          /*growable=*/true});
+          /*growable=*/true,
+          rows[index].dtype});
     }
     return layers;
   }
@@ -1210,8 +1295,7 @@ class CudaBatchedSequenceCache final : public cache::Cache,
     ET_CHECK_OK_OR_RETURN_ERROR(pool_.follow_previous_step(pool_.stream()));
     for (size_t index = 0; index < geometry_.layers.size(); ++index) {
       const cache::LayerGeometry& layer = geometry_.layers[index];
-      const size_t slot = static_cast<size_t>(layer.n_kv_heads) *
-          layer.head_dim * slimc10::elementSize(storage_dtype());
+      const size_t slot = pool_.layer_row_bytes(index);
       const size_t pitch = slot * columns_;
       const int64_t held =
           std::min(layer_rows_[index], pool_.rows() / columns_);
@@ -1242,12 +1326,6 @@ class CudaBatchedSequenceCache final : public cache::Cache,
       }
     }
     return Error::Ok;
-  }
-
-  slimc10::ScalarType storage_dtype() const {
-    slimc10::ScalarType dtype = slimc10::ScalarType::BFloat16;
-    (void)storage_dtype_of(cfg_.kv_dtype, dtype);
-    return dtype;
   }
 
   Error upload(size_t width, cudaStream_t stream) {
@@ -1359,12 +1437,14 @@ std::shared_ptr<cache::Cache> make_cuda_sequence_kv_cache(
     ET_LOG(Error, "offgraph_kv: DFlash is unsupported on CUDA");
     return nullptr;
   }
-  slimc10::ScalarType storage_dtype = slimc10::ScalarType::BFloat16;
+  const auto rows = storage_rows(geometry, cfg);
+  if (!rows) {
+    return nullptr;
+  }
   // Checked before constructing: SequenceCache asserts on an invalid geometry,
   // and returning null lets CacheFactory report the failure instead.
   if (!cache::valid(geometry, cfg) || geometry.dflash_block_size ||
-      cfg.initial_capacity <= 0 || cfg.initial_capacity > cfg.capacity ||
-      !storage_dtype_of(cfg.kv_dtype, storage_dtype)) {
+      cfg.initial_capacity <= 0 || cfg.initial_capacity > cfg.capacity) {
     ET_LOG(Error, "offgraph_kv: invalid cache geometry or config");
     return nullptr;
   }
@@ -1379,16 +1459,18 @@ std::shared_ptr<cache::Cache> make_cuda_sequence_kv_cache(
       }
     }
   }
-  return std::make_shared<CudaSequenceKVCache>(geometry, cfg, storage_dtype);
+  return std::make_shared<CudaSequenceKVCache>(geometry, cfg, *rows);
 }
 
 std::shared_ptr<cache::Cache> make_cuda_cell_kv_cache(
     const cache::CacheGeometry& geometry,
     const cache::CacheConfig& cfg) {
-  slimc10::ScalarType storage_dtype = slimc10::ScalarType::BFloat16;
+  const auto rows = storage_rows(geometry, cfg);
+  if (!rows) {
+    return nullptr;
+  }
   if (!cache::valid(geometry, cfg) || cfg.initial_capacity <= 0 ||
-      cfg.initial_capacity > cfg.capacity ||
-      !storage_dtype_of(cfg.kv_dtype, storage_dtype)) {
+      cfg.initial_capacity > cfg.capacity) {
     ET_LOG(Error, "offgraph_kv: invalid cache geometry or config");
     return nullptr;
   }
@@ -1411,19 +1493,18 @@ std::shared_ptr<cache::Cache> make_cuda_cell_kv_cache(
     windows.insert(layer_window(layer));
   }
   return std::make_shared<CudaCellCache>(
-      geometry,
-      cfg,
-      storage_dtype,
-      std::vector<int>(windows.begin(), windows.end()));
+      geometry, cfg, *rows, std::vector<int>(windows.begin(), windows.end()));
 }
 
 std::shared_ptr<cache::Cache> make_cuda_batched_sequence_kv_cache(
     const cache::CacheGeometry& geometry,
     const cache::CacheConfig& cfg) {
-  slimc10::ScalarType storage_dtype = slimc10::ScalarType::BFloat16;
+  const auto rows = storage_rows(geometry, cfg);
+  if (!rows) {
+    return nullptr;
+  }
   if (!cache::valid(geometry, cfg) || cfg.initial_capacity <= 0 ||
-      cfg.initial_capacity > cfg.capacity ||
-      !storage_dtype_of(cfg.kv_dtype, storage_dtype)) {
+      cfg.initial_capacity > cfg.capacity) {
     ET_LOG(Error, "offgraph_kv: invalid cache geometry or config");
     return nullptr;
   }
@@ -1439,8 +1520,7 @@ std::shared_ptr<cache::Cache> make_cuda_batched_sequence_kv_cache(
         "max_write");
     return nullptr;
   }
-  return std::make_shared<CudaBatchedSequenceCache>(
-      geometry, cfg, storage_dtype);
+  return std::make_shared<CudaBatchedSequenceCache>(geometry, cfg, *rows);
 }
 
 runtime::Error attach_offgraph_kv_cache(

@@ -1,11 +1,12 @@
 # Muse Glimmer Batching Serving
 
 The batching runner and multiplexed worker support MLX and CUDA autoregressive
-generation with text only or text plus one image across the submitted
-conversation. They are opt-in entry points; the
+generation with text only or with ordered images in the submitted
+conversation, and text-only generation on the native ggml engine. They are
+opt-in entry points; the
 legacy runners and export defaults remain unchanged. DFlash batching runs on MLX
 (text only) and CUDA, which also serves images when exported with `--mmproj`.
-CUDA specifics are in [CUDA](#cuda) below.
+CUDA specifics are in [CUDA](#cuda) below, native ones in [Native](#native).
 
 ## Export
 
@@ -53,7 +54,7 @@ to the exported maximum.
 Both draft formats use a per-query sliding window with the official PyTorch
 DFlash rule `abs(query - key) < window`, including within the draft block.
 
-### DFlash2 on Apple Silicon
+### DFlash2 on MLX and CUDA
 
 DFlash2 GGUF drafts use the same exporter and serving flags. For example:
 
@@ -67,8 +68,9 @@ python -m executorch.examples.models.muse_glimmer.export.export_dflash \
 ```
 
 Serve the resulting artifact with the batching worker and `--dflash`. DFlash2
-requires the MLX off-graph path; legacy runners and CUDA export are not yet
-supported. Its GGUF must explicitly set `dflash.attention.causal` to false.
+requires off-graph export on both backends. For CUDA, use `--backend cuda` and
+`--activation-dtype bfloat16` and pass the exported `aoti_cuda_blob.ptd` to the
+worker. The GGUF must explicitly set `dflash.attention.causal` to false.
 Existing DFlash artifacts keep their logits ABI.
 
 DFlash2 runs its full trained block (16 positions for this checkpoint), even
@@ -88,13 +90,17 @@ The shared PyTorch model computes convolution, top-k candidates, and conditional
 candidate scores. DFlash2's `draft_forward` has a fifth, length-N selector input;
 only its length is used to select the first N proposals. Its values are ignored.
 It returns token IDs `[owners, N, K]` and float scores `[owners, N, K, K]`.
-The host walks the candidates conditioned
-on the previously selected token. MLX keeps greedy draft proposals and the
-existing target acceptance and residual sampling rules, including for nonzero
-target temperature.
-
-CUDA DFlash2 is future work. Its backend transformations must preserve the
-shared model's convolutions and candidate selector before export is enabled.
+Each proposal is conditioned on the previously selected candidate. MLX walks
+these rows on the host. CUDA keeps both outputs on device and passes them to
+the exported `dflash2_sample_argmax` method. Only the selected token IDs return
+to the host to construct the target verification step. Both backends use greedy
+draft proposals and apply the request's sampling policy during verification.
+CUDA follows the pinned PyTorch CUDA reference's unsorted top-k order. Candidates
+above the unary cutoff appear in token-ID order, followed by candidates at the
+cutoff in token-ID order. A conditional-score tie selects the first maximum in
+that shortlist. Re-export earlier CUDA DFlash2 artifacts to use this ordering.
+If the selected DFlash2 score row contains a NaN or infinity, both backends
+fail the requests in that execution batch. Other sessions can continue.
 
 ## Build
 
@@ -239,9 +245,13 @@ unless a complete addressed header resolves them. Streaming also removes known
 control tokens inside reasoning and omits separators for control-only bodies.
 
 Image requests use the OpenAI `image_url` content part with an inline base64 JPEG
-or PNG data URL. Remote URLs, file paths, `detail`, and more than one image across
-the entire history are rejected. Resubmit the image inline when it is part of the
-submitted history; server-side image references are not supported.
+or PNG data URL. The batching server accepts up to eight images across the full
+submitted history, not eight new images per turn. For example, keep the original
+image in the first user message and include the two tool-produced crops in the
+follow-up history. Each image is encoded independently at its own position.
+Resubmit all images inline; a session ID is not a reference to omitted images.
+Remote URLs, file paths, and `detail` are not supported. The legacy non-batching
+server remains single-image.
 
 ### Limits
 
@@ -256,8 +266,10 @@ submitted history; server-side image references are not supported.
   It accepts 4 through 2147483647; the worker clips to the artifact's capacity and
   complete four-patch groups. Higher caps can improve image detail at the cost of
   more vision compute and memory; lower caps can reduce image quality.
-- `--max-image-bytes` is 1 byte through 20 MiB (default 20 MiB), measured on the
-  compressed image after base64 decoding, not on decoded pixels.
+- `--max-image-bytes` is 1 byte through 20 MiB (default 20 MiB). For an image
+  history, this budget applies to the sum of compressed JPEG/PNG file sizes after
+  base64 decoding. The worker also bounds total decoded pixels; all image and
+  text positions together must fit the model context.
 - `--max-request-bytes` is positive and at most 32 MiB (default 32 MiB), including
   JSONL framing and the newline. It must be at least
   `4 * ceil(max_image_bytes / 3) + 1024`; lower both limits together when needed.
@@ -411,12 +423,12 @@ reduce the context or slot counts if they do not fit.
 The cell pool tracks at most 64 resident sessions. Unlike on MLX, prefix snapshots
 clone a session's cells by reference, sharing the prompt's KV rather than copying it.
 
-For DFlash, export the tapped target and packed draft with
+For DFlash or DFlash2, export the tapped target and packed draft with
 `export_dflash --backend cuda --use-offgraph-kv-cache` (add `--draft-max-cells`
 and `--max-draft-owners`), then add `--dflash` to the serve command above. The
-draft ABI and `--dflash-n-draft` behave as on MLX. Drafts are greedy; the target
-accepts or resamples them on the device under each request's sampling. Decode
-drafts of up to four owners run in CUDA graphs.
+CUDA verifier accepts 2 to D - 1 proposals for a trained block of size D.
+Original DFlash can run static decode drafts in CUDA graphs. DFlash2 uses the
+dynamic draft method so the output projection can select the requested prefix.
 
 ATEM tool intent must start a line outside Markdown code or immediately follow a
 tool recipient header. User-directed examples and quoted markers remain content.
@@ -473,3 +485,54 @@ ATEM opening tag are emitted as ordinary text.
 With `ignore_eos`, reasoning-token details are omitted
 because the generated IDs can contain hidden post-EOS text; total completion
 usage still includes all generated tokens.
+
+## Native
+
+The native worker serves a `.ptn` on the native backend's ggml engine, on the
+CPU or a GPU backend ggml was built with, under the same serving
+runtime, prefix cache, scheduler and launcher. Export the Hugging Face model
+from its GGUF with the off-graph cache and selected logits; the package
+carries the sliding windows and context length:
+
+```sh
+python -m executorch.backends.native.examples.hf_llm.export_hf_llm \
+  --model /path/to/models/mg-hf \
+  --gguf /path/to/models/mg/model.gguf \
+  --offgraph_cache --logits_to_keep selected \
+  --output /path/to/models/mg-native/model.ptn
+```
+
+`--model` names the Hugging Face `meta-models/Muse-Glimmer-30B` directory for
+its config and tokenizer, which needs a transformers release with Muse Glimmer.
+The native engine needs the `backends/native/third-party/llama.cpp` submodule,
+and libzip and nlohmann_json installed (`brew install libzip nlohmann-json` on
+macOS). Build with `make muse-glimmer-batching-native`, which builds ggml's CPU
+backend and, on Apple, Metal. Then serve, adding `--native-device gpu` for
+Metal:
+
+```sh
+python -m executorch.examples.models.muse_glimmer.serving.serve_batching \
+  --backend native \
+  --worker-bin /path/to/executorch/cmake-out/examples/models/muse-glimmer-batching/muse_glimmer_batching_worker \
+  --model-path /path/to/models/mg-native/model.ptn \
+  --tokenizer-path /path/to/models/mg-hf/tokenizer.json \
+  --hf-tokenizer /path/to/models/mg-hf \
+  --max-context 8192
+```
+
+Sessions are sequences of the engine's cell cache: a batch puts several in one
+forward, and prefix snapshots clone a session's cells rather than copy them.
+The pool holds `--max-context` cells for every resident session
+(`--max-sessions`, `--prefix-cache-entries` snapshots and capture slots), and
+its storage grows with the cells in use. `--max-context` must fit the context
+length the package was exported with. The native worker serves text only and
+reads its weights from the `.ptn`: `--dflash`, `--pos-embed-path` and
+`--data-path` are rejected. `--native-device` picks `cpu` (default) or
+`gpu`, and `--native-kv-dtype` stores the cache as `fp16` on a GPU and
+`fp32` on the CPU (`auto`, the default), or as `fp32` or `fp16`.
+`--native-cpu-threads` sets the Native context's CPU thread count (0 keeps
+the engine default). For testing, the worker's
+`--native_f32_attention_kv_for_testing` requires F32 inputs to off-graph
+attention. ggml supports this on CPU with an FP32 cache; it rejects a
+request on GPU or with an FP16 cache. It changes neither cache storage nor
+accumulation precision.
