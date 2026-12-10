@@ -19,6 +19,7 @@
 #include <executorch/runtime/platform/log.h>
 #include <executorch/runtime/platform/platform.h>
 #include <executorch/runtime/platform/runtime.h>
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <iostream>
@@ -336,6 +337,29 @@ class ExecuTorchJni : public facebook::jni::HybridClass<ExecuTorchJni> {
         optionValues);
   }
 
+  static facebook::jni::local_ref<jhybriddata> initHybridWithTypedOptions(
+      facebook::jni::alias_ref<jclass>,
+      facebook::jni::alias_ref<jstring> modelPath,
+      jint loadMode,
+      jint numThreads,
+      facebook::jni::alias_ref<facebook::jni::JArrayClass<jstring>>
+          backendNames,
+      facebook::jni::alias_ref<facebook::jni::JArrayClass<jstring>> optionKeys,
+      facebook::jni::alias_ref<facebook::jni::JArrayInt> optionTypes,
+      facebook::jni::alias_ref<facebook::jni::JArrayInt> optionIntValues,
+      facebook::jni::alias_ref<facebook::jni::JArrayClass<jstring>>
+          optionStringValues) {
+    return makeCxxInstance(
+        modelPath,
+        loadMode,
+        numThreads,
+        backendNames,
+        optionKeys,
+        optionTypes,
+        optionIntValues,
+        optionStringValues);
+  }
+
   ExecuTorchJni(
       facebook::jni::alias_ref<jstring> modelPath,
       jint loadMode,
@@ -403,10 +427,6 @@ class ExecuTorchJni : public facebook::jni::HybridClass<ExecuTorchJni> {
       facebook::jni::alias_ref<facebook::jni::JArrayClass<jstring>> optionKeys,
       facebook::jni::alias_ref<facebook::jni::JArrayInt> optionValues)
       : ExecuTorchJni(modelPath, loadMode, numThreads) {
-    // Group entries by backend; the grouped vectors back the map's Spans, so
-    // they must outlive the load() call (which deep-copies).
-    std::map<std::string, std::vector<executorch::runtime::BackendOption>>
-        grouped;
     const size_t count = backendNames->size();
     if (optionKeys->size() != count || optionValues->size() != count) {
       executorch::jni_helper::throwExecutorchException(
@@ -415,6 +435,92 @@ class ExecuTorchJni : public facebook::jni::HybridClass<ExecuTorchJni> {
       return;
     }
     auto values = optionValues->pin();
+    load_with_backend_options(
+        backendNames,
+        optionKeys,
+        [&](size_t i, executorch::runtime::BackendOption& option) {
+          option.value = static_cast<int>(values[i]);
+          return true;
+        });
+  }
+
+  ExecuTorchJni(
+      facebook::jni::alias_ref<jstring> modelPath,
+      jint loadMode,
+      jint numThreads,
+      facebook::jni::alias_ref<facebook::jni::JArrayClass<jstring>>
+          backendNames,
+      facebook::jni::alias_ref<facebook::jni::JArrayClass<jstring>> optionKeys,
+      facebook::jni::alias_ref<facebook::jni::JArrayInt> optionTypes,
+      facebook::jni::alias_ref<facebook::jni::JArrayInt> optionIntValues,
+      facebook::jni::alias_ref<facebook::jni::JArrayClass<jstring>>
+          optionStringValues)
+      : ExecuTorchJni(modelPath, loadMode, numThreads) {
+    const size_t count = backendNames->size();
+    if (optionKeys->size() != count || optionTypes->size() != count ||
+        optionIntValues->size() != count ||
+        optionStringValues->size() != count) {
+      executorch::jni_helper::throwExecutorchException(
+          static_cast<uint32_t>(Error::InvalidArgument),
+          "backend option arrays must have equal length");
+      return;
+    }
+    auto types = optionTypes->pin();
+    auto int_values = optionIntValues->pin();
+    load_with_backend_options(
+        backendNames,
+        optionKeys,
+        [&](size_t i, executorch::runtime::BackendOption& option) {
+          switch (types[i]) {
+            case kBackendOptionTypeInt:
+              option.value = static_cast<int>(int_values[i]);
+              return true;
+            case kBackendOptionTypeBool:
+              option.value = int_values[i] != 0;
+              return true;
+            case kBackendOptionTypeString: {
+              const std::string value =
+                  optionStringValues->getElement(i)->toStdString();
+              if (value.size() >= executorch::runtime::kMaxOptionValueLength) {
+                executorch::jni_helper::throwExecutorchException(
+                    static_cast<uint32_t>(Error::InvalidArgument),
+                    std::string("backend option value too long for key: ") +
+                        option.key);
+                return false;
+              }
+              std::array<char, executorch::runtime::kMaxOptionValueLength>
+                  chars{};
+              value.copy(chars.data(), value.size());
+              option.value = chars;
+              return true;
+            }
+            default:
+              executorch::jni_helper::throwExecutorchException(
+                  static_cast<uint32_t>(Error::InvalidArgument),
+                  std::string("unknown backend option type for key: ") +
+                      option.key);
+              return false;
+          }
+        });
+  }
+
+ private:
+  // Must match the type tags in BackendOptionsMap.kt.
+  static constexpr jint kBackendOptionTypeInt = 0;
+  static constexpr jint kBackendOptionTypeBool = 1;
+  static constexpr jint kBackendOptionTypeString = 2;
+
+  template <typename SetValue>
+  void load_with_backend_options(
+      facebook::jni::alias_ref<facebook::jni::JArrayClass<jstring>>
+          backendNames,
+      facebook::jni::alias_ref<facebook::jni::JArrayClass<jstring>> optionKeys,
+      SetValue set_value) {
+    // Group entries by backend; the grouped vectors back the map's Spans, so
+    // they must outlive the load() call (which deep-copies).
+    std::map<std::string, std::vector<executorch::runtime::BackendOption>>
+        grouped;
+    const size_t count = backendNames->size();
     for (size_t i = 0; i < count; ++i) {
       executorch::runtime::BackendOption option{};
       const std::string key = optionKeys->getElement(i)->toStdString();
@@ -429,7 +535,9 @@ class ExecuTorchJni : public facebook::jni::HybridClass<ExecuTorchJni> {
           key.c_str(),
           executorch::runtime::kMaxOptionKeyLength - 1);
       option.key[executorch::runtime::kMaxOptionKeyLength - 1] = '\0';
-      option.value = static_cast<int>(values[i]);
+      if (!set_value(i, option)) {
+        return;
+      }
       grouped[backendNames->getElement(i)->toStdString()].push_back(option);
     }
 
@@ -455,6 +563,7 @@ class ExecuTorchJni : public facebook::jni::HybridClass<ExecuTorchJni> {
     }
   }
 
+ public:
   facebook::jni::local_ref<facebook::jni::JArrayClass<JEValue>> execute(
       facebook::jni::alias_ref<jstring> methodName,
       facebook::jni::alias_ref<
@@ -638,7 +747,7 @@ class ExecuTorchJni : public facebook::jni::HybridClass<ExecuTorchJni> {
          << "]";
 
       jni_helper::throwExecutorchException(
-          static_cast<uint32_t>(Error::InvalidArgument), ss.str());
+          static_cast<uint32_t>(names_result.error()), ss.str());
       return {};
     }
     const auto& methods = names_result.get();
@@ -693,6 +802,9 @@ class ExecuTorchJni : public facebook::jni::HybridClass<ExecuTorchJni> {
         makeNativeMethod("initHybrid", ExecuTorchJni::initHybrid),
         makeNativeMethod(
             "initHybridWithOptions", ExecuTorchJni::initHybridWithOptions),
+        makeNativeMethod(
+            "initHybridWithTypedOptions",
+            ExecuTorchJni::initHybridWithTypedOptions),
         makeNativeMethod("executeNative", ExecuTorchJni::execute),
         makeNativeMethod("loadMethodNative", ExecuTorchJni::load_method),
         makeNativeMethod("readLogBufferNative", ExecuTorchJni::readLogBuffer),

@@ -236,7 +236,7 @@ AOTITorchError aoti_torch_cuda_rand(
   }
 
   // Get the current CUDA stream.
-  auto stream_result = getCurrentCUDAStream(0);
+  auto stream_result = getCurrentCUDAStream(device_index_);
   ET_CHECK_OR_RETURN_ERROR(
       stream_result.ok(),
       Internal,
@@ -299,7 +299,7 @@ AOTITorchError aoti_torch_cuda_randint_low_out(
   }
 
   // Get the current CUDA stream.
-  auto stream_result = getCurrentCUDAStream(0);
+  auto stream_result = getCurrentCUDAStream(out->device_index());
   ET_CHECK_OR_RETURN_ERROR(
       stream_result.ok(),
       Internal,

@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -27,6 +28,14 @@ namespace ptn {
 constexpr const char* kProgramEntry = "program.ptg";
 constexpr const char* kSafeTensorsEntry = "program.safetensors";
 constexpr const char* kAliasesEntry = "aliases.json";
+constexpr const char* kMetadataEntry = "metadata.json";
+constexpr const char* kAnnotationsEntry = "annotations.json";
+
+// A .ptn is little-endian throughout: the program FlatBuffer, the safetensors
+// header and payloads, and packed codec bytes. Throws unless `host`, the byte
+// order of the machine reading the package, is little-endian. Package::load
+// checks it before reading anything.
+void check_little_endian_host(std::endian host = std::endian::native);
 
 // Metadata for one constant resolved out of a package. `sizes` is borrowed from
 // the Package and must not outlive it.
@@ -58,6 +67,13 @@ class Package {
   std::optional<SafeTensorsReader> tensors_;
   size_t tensor_data_offset_ = 0;
   std::unordered_map<std::string, std::string> aliases_;
+  // The metadata.json object, validated at load; empty when absent.
+  std::string metadata_;
+  // The annotations.json member as stored, never parsed at load; empty when
+  // absent or over the JSON size limit.
+  std::string annotations_;
+  // The annotations.json member's size; nullopt when absent.
+  std::optional<size_t> annotations_size_;
 
   Package();
 
@@ -101,6 +117,25 @@ class Package {
   // Metadata for `key`, resolving an alias to its owner. nullopt when absent.
   std::optional<ConstantInfo> constant_info(const std::string& key) const;
 
+  // Producer-defined metadata (the metadata.json member) by name. nullopt when
+  // absent; throws std::runtime_error when the value has another type.
+  std::optional<int64_t> metadata_int(const std::string& name) const;
+  std::optional<std::vector<int64_t>> metadata_ints(
+      const std::string& name) const;
+
+  // The annotations.json member's size in bytes; nullopt when the package has
+  // none, so a feature can tell an older package from a broken one.
+  std::optional<size_t> annotations_size() const {
+    return annotations_size_;
+  }
+
+  // The annotations.json member, unparsed; empty when absent or over the JSON
+  // size limit. Loading never reads it as JSON, so a malformed one cannot fail
+  // the package: features that need names read them through Annotations.
+  const std::string& annotations_json() const {
+    return annotations_;
+  }
+
   // Load one constant into a new owning buffer. nullopt when absent.
   std::optional<OwnedBytes> acquire_constant(const std::string& key) const;
 
@@ -116,7 +151,9 @@ class Package {
   bool load_constant_into(const std::string& key, MutableByteSpan destination)
       const;
 
-  // Stream every recognized member once to verify its zip checksum.
+  // Stream every recognized member once to verify its zip checksum,
+  // annotations.json included: a bad checksum is a storage error, while
+  // malformed annotations only turn off the features that read them.
   void verify() const;
 
   // Every key the package resolves, owners and aliases alike, sorted.

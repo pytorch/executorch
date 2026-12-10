@@ -151,9 +151,9 @@ void add_binary_broadcast_op(
     fill_tensor_meta_broadcast(to, out_ndim, &om);
     fill_tensor_meta_broadcast(ta, out_ndim, &am);
     fill_tensor_meta_broadcast(tb, out_ndim, &bm);
-    wgpuQueueWriteBuffer(g.queue(), o_buf, 0, &om, sizeof(om));
-    wgpuQueueWriteBuffer(g.queue(), a_buf, 0, &am, sizeof(am));
-    wgpuQueueWriteBuffer(g.queue(), b_buf, 0, &bm, sizeof(bm));
+    g.write_params(o_buf, 0, &om, sizeof(om));
+    g.write_params(a_buf, 0, &am, sizeof(am));
+    g.write_params(b_buf, 0, &bm, sizeof(bm));
     const std::string resize_label = name + "(resize)";
     const utils::WgCount wgc = utils::compute_2d_workgroup_count(
         g.device(), om.numel, wg_size, resize_label.c_str());
