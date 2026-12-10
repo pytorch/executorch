@@ -4,21 +4,29 @@
 # LICENSE file in the root directory of this source tree.
 
 import torch
+from executorch.backends.arm.constants import MAX_RANK
 from executorch.backends.arm.tosa.dialect.lib import TosaValueError
-from executorch.backends.arm.tosa.dialect.ops_registration import register_tosa_op
+from executorch.backends.arm.tosa.dialect.ops._common import validate_mx_operand
+from executorch.backends.arm.tosa.dialect.ops_registration import (
+    register_fake_tosa_op,
+    register_tosa_op,
+)
 
 from executorch.backends.arm.tosa.specification import (
     get_context_spec,
     TosaSpecification,
 )
+from executorch.backends.arm.tosa.tosa_mx_tensor import TosaMxTensor
 from executorch.exir.dialects._ops import ops as exir_ops
 
 
 @register_tosa_op(
-    "MATMUL(Tensor input1, Tensor input2) -> Tensor",  # schema
+    "MATMUL(Tensor input1, Tensor input2, Scalar input1_zp, Scalar input2_zp) -> Tensor",
     TosaSpecification.all_versions_and_profiles(),
 )
-def MATMUL(x1: torch.Tensor, x2: torch.Tensor) -> torch.Tensor:
+def MATMUL(
+    x1: torch.Tensor, x2: torch.Tensor, input1_zp: int | float, input2_zp: int | float
+) -> torch.Tensor:
     tosa_spec = get_context_spec()
     """Performs matrix multiplication on two input tensors.
 
@@ -74,3 +82,45 @@ def MATMUL(x1: torch.Tensor, x2: torch.Tensor) -> torch.Tensor:
     aten_fake_tensor = exir_ops.edge.aten.bmm.default(x1, x2)
 
     return torch.empty_like(aten_fake_tensor, dtype=dtype)
+
+
+@register_fake_tosa_op(
+    "MATMUL_T(Tensor A, Tensor B) -> Tensor",
+    [TosaSpecification.create_from_string("TOSA-1.1+FP")],
+)
+def MATMUL_T(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
+    """Describe FP32 output from composite matmul with transposed B.
+
+    This initial implementation requires two composite operands and returns
+    FP32. TOSA also supports ordinary and mixed ordinary/composite operands;
+    those combinations are not implemented here yet.
+
+    Args:
+        A (torch.Tensor): Composite tensor with shape [..., H, C].
+        B (torch.Tensor): Composite tensor with shape [..., W, C].
+
+    Returns:
+        torch.Tensor: Fake FP32 result with broadcast batch dimensions.
+
+    """
+    a = validate_mx_operand(A, "MATMUL_T")
+    b = validate_mx_operand(B, "MATMUL_T")
+    if not get_context_spec().support_extension("matmul_t"):
+        raise TosaValueError("MATMUL_T requires the +matmul_t extension", op="MATMUL_T")
+    if (
+        not (2 <= a.ndim <= MAX_RANK and 2 <= b.ndim <= MAX_RANK)
+        or a.shape[-1] != b.shape[-1]
+    ):
+        raise TosaValueError("MATMUL_T has incompatible logical shapes", op="MATMUL_T")
+    try:
+        batch = torch.broadcast_shapes(a.shape[:-2], b.shape[:-2])
+    except RuntimeError as error:
+        raise TosaValueError(
+            "MATMUL_T has incompatible batch dimensions", op="MATMUL_T"
+        ) from error
+    return a.payload.new_empty((*batch, a.shape[-2], b.shape[-2]), dtype=torch.float32)
+
+
+@TosaMxTensor.implements(torch.ops.tosa.MATMUL_T.default)
+def _mx_matmul_t_dispatch(func, types, args, kwargs):
+    return MATMUL_T(*args, **kwargs)

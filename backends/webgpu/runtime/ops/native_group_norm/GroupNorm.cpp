@@ -248,7 +248,7 @@ void native_group_norm_impl(WebGPUGraph& graph, const std::vector<int>& args) {
         p.mean_numel = nb * num_groups;
         p.group_size = static_cast<uint32_t>(group_size64);
         p.eps = eps;
-        wgpuQueueWriteBuffer(g.queue(), p_buf, 0, &p, sizeof(p));
+        g.write_params(p_buf, 0, &p, sizeof(p));
         const utils::WgCount rwgc = utils::compute_2d_workgroup_count(
             g.device(), p.mean_numel, 1, "gn_reduce(resize)");
         g.dispatch_at(reduce_idx).workgroup_count_x = rwgc.x;

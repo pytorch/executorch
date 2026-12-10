@@ -293,6 +293,105 @@ def ne_cases() -> list[Case]:
     return _equality(torch.ne)()
 
 
+def where_cases() -> list[Case]:
+    tokens = Dim("tokens", min=1, max=64)
+    return [
+        Case(
+            "max",
+            _Fn(lambda x, y: torch.where(y < x, x, y)),
+            draws(4, (4, 256), (4, 256)),
+        ),
+        Case(
+            "broadcast",
+            _Fn(lambda c, a, b: torch.where(c <= 0, b, a)),
+            draws(2, (2, 1, 64), (8, 1), ()),
+        ),
+        # The branch not taken holds -inf and NaN.
+        Case(
+            "log_of_positive",
+            _Fn(lambda x: torch.where(x <= 0, x, torch.log(x))),
+            draws(4, (4, 256)),
+        ),
+        chain(
+            "dynamic_tokens",
+            _Fn(lambda x, y: torch.where(y < x, x, y)),
+            (tokens, 64),
+            (tokens, 64),
+        ),
+        _quantized("leaky", lambda s: torch.where(s <= 0, 0.125 * s, s)),
+    ]
+
+
+class _ScalarTensor(torch.nn.Module):
+    def __init__(self, value: float | int | bool, dtype: torch.dtype | None = None):
+        super().__init__()
+        self.value = value
+        self.dtype = dtype
+
+    def forward(self, x):
+        scalar = torch.scalar_tensor(
+            self.value, dtype=self.dtype or x.dtype, device=x.device
+        ).to(x.dtype)
+        return scalar, x + scalar
+
+
+def scalar_tensor_cases() -> list[Case]:
+    return [
+        Case("broadcast", _ScalarTensor(0.75), draws(2, (4, 64))),
+        Case("scalar_output", _ScalarTensor(0.75), draws(1, (1,))),
+        Case(
+            "mask_score",
+            _Fn(
+                lambda x: torch.where(
+                    x < 0, torch.scalar_tensor(-32768.0, dtype=x.dtype), x
+                )
+            ),
+            draws(2, (4, 64)),
+        ),
+        Case("nan", _ScalarTensor(float("nan")), draws(1, (1,))),
+        Case("infinity", _ScalarTensor(float("inf")), draws(1, (1,))),
+        Case("negative_infinity", _ScalarTensor(-float("inf")), draws(1, (1,))),
+    ]
+
+
+def full_cases() -> list[Case]:
+    return [
+        Case("add", _Fn(lambda x: x + torch.full((4, 256), 0.75)), draws(2, (4, 256))),
+        Case(
+            "bool_mask",
+            _Fn(lambda x: x + torch.full((4, 256), True).to(x.dtype)),
+            draws(2, (4, 256)),
+        ),
+        # full(..., 2, dtype=bool) is true.
+        Case(
+            "bool_of_two",
+            _Fn(
+                lambda x: torch.full((4, 256), 2, dtype=torch.bool).to(x.dtype)
+                + torch.where(torch.full((4, 256), 2, dtype=torch.bool), x, -x)
+            ),
+            draws(2, (4, 256)),
+        ),
+        # An integer full truncates its fill value.
+        Case(
+            "integer_truncation",
+            _Fn(
+                lambda x: torch.cat(
+                    [
+                        x + torch.full((4, 256), v, dtype=torch.long)
+                        for v in (1.99999999, -1.99999999, 2.7, -2.7)
+                    ]
+                )
+            ),
+            draws(2, (4, 256)),
+        ),
+        chain(
+            "dynamic_tokens",
+            _Fn(lambda x: x + torch.full((x.shape[0], 64), 0.75)),
+            (_tokens(), 64),
+        ),
+    ]
+
+
 def repeat_interleave_cases() -> list[Case]:
     # repeat_interleave decomposes to unsqueeze, expand and reshape through a
     # rank-5 tensor with a leading 1.
@@ -342,4 +441,20 @@ def softplus_cases() -> list[Case]:
         ),
         chain("dynamic_tokens", _Fn(F.softplus), (_tokens(), 64)),
         _quantized("gate", F.softplus),
+    ]
+
+
+def rms_norm_cases() -> list[Case]:
+    # Qwen3.8 27B's hidden size, one token's row, with and without a weight.
+    weighted = torch.nn.RMSNorm(5120, eps=1e-6)
+    with torch.no_grad(), torch.random.fork_rng():
+        torch.manual_seed(0)
+        weighted.weight.normal_(1.0, 0.1)
+    return [
+        Case(
+            "hidden_5120",
+            _Fn(lambda x: F.rms_norm(x, (5120,), eps=1e-6)),
+            draws(2, (1, 5120)),
+        ),
+        Case("hidden_5120_weight", weighted, draws(2, (1, 5120))),
     ]

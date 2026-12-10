@@ -7,7 +7,7 @@
 import functools
 import inspect
 from collections import OrderedDict
-from typing import Dict, Optional, Set
+from typing import Callable, Dict, List, Optional, Set
 
 from executorch.backends.qualcomm._passes import (
     AnnotateAvgPool1D,
@@ -19,6 +19,7 @@ from executorch.backends.qualcomm._passes import (
     ConstantFolding,
     ConvertBmmToMatmul,
     ConvertComplexStft,
+    ConvertFullLikeToFull,
     ConvertLinearToConv2d,
     ConvertMhaToSha,
     ConvertSquareToPow,
@@ -56,6 +57,7 @@ from executorch.backends.qualcomm._passes import (
     DecomposeWrapWithAutocast,
     ExpandBroadcastTensorShape,
     FixedLinearKeepDim,
+    FoldParameterSplits,
     FoldQDQ,
     FuseBatchNormWithConv,
     FuseConsecutiveCast,
@@ -95,7 +97,6 @@ from executorch.exir.program._program import (
     lift_constant_tensor_pass,
 )
 from torch.fx import GraphModule
-from torch.fx.passes.infra.pass_manager import this_before_that_pass_constraint
 
 
 class QnnPassManager(PassManager):
@@ -136,6 +137,7 @@ class QnnPassManager(PassManager):
             (CanonicalizeConv, True),
             (ConstantFolding, True),
             (ConvertBmmToMatmul, False),
+            (ConvertFullLikeToFull, True),
             (ConvertLinearToConv2d, False),
             (DecomposeAcos, True),
             (DecomposeAddmm, True),
@@ -175,6 +177,7 @@ class QnnPassManager(PassManager):
         """Return annotation pipeline pass classes. Override in subclasses to add backend-specific passes."""
         passes = [
             RemoveRedundancy,
+            FoldParameterSplits,
             # Retraced autocast regions may emit ops that the passes below decompose.
             DecomposeWrapWithAutocast,
             RecomposePixelUnshuffle,
@@ -349,12 +352,31 @@ class QnnPassManager(PassManager):
     def _get_terminal_passes(cls):
         return [ResolveDebugHandle]
 
+    @staticmethod
+    def _pass_class(p):
+        return p.func if isinstance(p, functools.partial) else p
+
+    @classmethod
+    def _before(cls, this, that):
+        # torch's this_before_that_pass_constraint compares passes with !=,
+        # which a functools.partial key never matches.
+        this, that = cls._pass_class(this), cls._pass_class(that)
+        return lambda a, b: (
+            cls._pass_class(a) is not that or cls._pass_class(b) is not this
+        )
+
+    @classmethod
+    def _move_to_end(cls, passes, classes):
+        last = [p for c in classes for p in passes if cls._pass_class(p) is c]
+        return [p for p in passes if p not in last] + last
+
     @classmethod
     def _move_terminal_passes_to_end(cls, passes):
-        for p in cls._get_terminal_passes():
-            passes.remove(p)
-            passes.append(p)
-        return passes
+        return cls._move_to_end(passes, cls._get_terminal_passes())
+
+    def _check_dep_table(self, dep_table: Dict, passes_job: OrderedDict) -> None:
+        """Lets a subclass reject a dep_table that orders an active pass of
+        passes_job in a way the manager overrides."""
 
     @classmethod
     def get_capture_program_passes(cls):
@@ -405,26 +427,26 @@ class QnnPassManager(PassManager):
         passes_job = (
             passes_job if passes_job is not None else self.get_capture_program_passes()
         )
-        if ConvertLinearToConv2d in passes_job and convert_linear_to_conv2d:
+        if convert_linear_to_conv2d and isinstance(
+            passes_job.get(ConvertLinearToConv2d), dict
+        ):
             passes_job[ConvertLinearToConv2d][QCOM_PASS_ACTIVATE_KEY] = True
         dep_table = (
             dep_table
             if dep_table is not None
             else self.get_passes_dependency_for_capture_program()
         )
+        self._check_dep_table(dep_table, passes_job)
         for that, these in dep_table.items():
             for this in these:
-                self.add_constraint(this_before_that_pass_constraint(this, that))
+                self.add_constraint(self._before(this, that))
         for p in passes_job:
             self.add_pass(p)
         self.solve_constraints()
 
-        sorted_passes = self._move_terminal_passes_to_end(self.passes)
+        active_passes = self._get_active_edge_passes(passes_job)
         self._reset()
-        for p in sorted_passes:
-            if not passes_job[p][QCOM_PASS_ACTIVATE_KEY]:
-                continue
-
+        for p in active_passes:
             kwargs = passes_job[p][QCOM_PASS_ARGS_KWARGS_DEFAULTS_KEY]
             if "edge_program" in kwargs:
                 kwargs["edge_program"] = exported_program
@@ -438,13 +460,50 @@ class QnnPassManager(PassManager):
             if "skip_node_op_set" in kwargs:
                 kwargs["skip_node_op_set"] = skip_node_op_set
             self.add_pass(p(**kwargs))
-        self._validate_edge_passes()
         return self.passes
 
-    def _validate_edge_passes(self) -> None:
-        assert isinstance(
-            self.passes[-1], ResolveDebugHandle
-        ), "Please ensure ResolveDebugHandle is the last executed edge pass."
+    def _invalid_passes_job(self, problem: str) -> ValueError:
+        # Only the active passes listed in passes_job run, so this is most
+        # often a job that lists only the passes to change.
+        return ValueError(
+            f"{problem} Start passes_job from "
+            f"{type(self).__name__}.get_capture_program_passes() and edit it "
+            "in place."
+        )
+
+    def _get_active_edge_passes(self, passes_job: OrderedDict) -> List[Callable]:
+        # Check the job before building any pass, since building reads the
+        # rest of each active entry.
+        for p in self.passes:
+            if not isinstance(self._pass_class(p), type):
+                raise self._invalid_passes_job(
+                    "passes_job is keyed by pass class, or a functools.partial of "
+                    f"one, not by {p!r}."
+                )
+            if (
+                not isinstance(passes_job[p], dict)
+                or QCOM_PASS_ACTIVATE_KEY not in passes_job[p]
+            ):
+                raise self._invalid_passes_job(
+                    f"The entry of {getattr(p, '__name__', p)} is not a dict with the "
+                    f"{QCOM_PASS_ACTIVATE_KEY} key."
+                )
+        passes = [p for p in self.passes if passes_job[p][QCOM_PASS_ACTIVATE_KEY]]
+        active = {self._pass_class(p) for p in passes}
+        missing = [p.__name__ for p in self._get_terminal_passes() if p not in active]
+        if missing:
+            raise self._invalid_passes_job(
+                f"passes_job must turn on {' and '.join(missing)}."
+            )
+        for p in passes:
+            if not isinstance(
+                passes_job[p].get(QCOM_PASS_ARGS_KWARGS_DEFAULTS_KEY), dict
+            ):
+                raise self._invalid_passes_job(
+                    f"The entry of {getattr(p, '__name__', p)} has no "
+                    f"{QCOM_PASS_ARGS_KWARGS_DEFAULTS_KEY} to build it from."
+                )
+        return self._move_terminal_passes_to_end(passes)
 
     def _instantiate_passes(self, pass_classes, **available_kwargs):
         """Instantiate pass classes, injecting only kwargs each __init__ accepts."""
@@ -492,11 +551,17 @@ class QnnPassManager(PassManager):
         passes_job: OrderedDict = None,
         dep_table: Dict = None,
         convert_linear_to_conv2d: bool = False,
+        compiler_specs=None,
+        skip_node_id_set: set = None,
+        skip_node_op_set: set = None,
     ):
         transform_passes = self.get_to_edge_transform_passes(
             exported_program,
             passes_job=passes_job,
             dep_table=dep_table,
+            compiler_specs=compiler_specs,
+            skip_node_id_set=skip_node_id_set,
+            skip_node_op_set=skip_node_op_set,
             convert_linear_to_conv2d=convert_linear_to_conv2d,
         )
         for p in transform_passes:
