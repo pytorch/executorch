@@ -118,6 +118,9 @@ struct OffGraphCacheBinding {
   std::vector<Layer> layers;
   // Rows a non-ring layer's attention reads, a prefix of its storage.
   int64_t keys = 0;
+  // A DFlash cell cache: q holds only the step's query_rows, at most the K/V
+  // rows it writes.
+  bool block_queries = false;
 };
 
 // Uploads of a graph's off-graph attention, which the executor fills from the
@@ -129,11 +132,14 @@ struct OffGraphUploads {
     int layer = 0;
     // I32 [tokens]: the cache row each token writes.
     size_t rows = 0;
-    // F16 [tokens, keys]: additive mask of the rows each token attends.
+    // F16 [queries, keys]: additive mask of the rows each query attends.
     size_t mask = 0;
     int64_t keys = 0;
   };
+  // K/V rows the step writes.
   int64_t tokens = 0;
+  // Query rows; equal to tokens unless the cache's block_queries.
+  int64_t queries = 0;
   std::vector<Group> groups;
 };
 
@@ -145,11 +151,27 @@ struct HostIntegerCheck {
   std::string what;
 };
 
+// The row indices a graph reads an input from, or writes an output to, in a
+// rows buffer: an I32 input filled on every run, and the op that uses it.
+struct RowsIndex {
+  ggml_tensor* index = nullptr;
+  ggml_tensor* op = nullptr;
+  bool output = false;
+  size_t slot = 0;
+};
+
+// A rows buffer's tensor, and the column an output's rows start at in it.
+struct RowsColumns {
+  ggml_tensor* rows = nullptr;
+  int64_t first_column = 0;
+};
+
 struct GraphInstance {
   ggml_context_ptr context;
   ggml_cgraph* graph = nullptr;
   std::vector<Upload> uploads;
   std::vector<TensorRef> outputs;
+  std::vector<RowsIndex> rows_indices;
   // Input-driven row indices, rechecked on every replay.
   std::vector<RowIndexCheck> row_index_checks;
   std::optional<OffGraphUploads> offgraph;
@@ -262,6 +284,12 @@ class GraphBuilder {
 
   GraphInstance build();
 
+  // Inputs that gather their rows from, and outputs that set their rows in,
+  // the [row width, rows] tensor at their position; null for the others.
+  void bind_rows(
+      std::vector<ggml_tensor*> input_rows,
+      std::vector<RowsColumns> output_rows);
+
   // A graph of `nodes` alone, which read only persistent tensors, whose
   // outputs are those of `values` that compute something; a value that only
   // views a persistent tensor costs nothing per call and is left out.
@@ -277,6 +305,7 @@ class GraphBuilder {
   ggml_tensor* write_back(ValueId value_id, ValueId target_id);
   ggml_tensor* snapshot(ggml_tensor* tensor);
   void seed_values();
+  void seed_from_rows(size_t i, ggml_tensor* rows);
   void set(ValueId id, RuntimeValue value);
   ggml_tensor* narrowed_to_declared(ValueId id, ggml_tensor* tensor);
   const RuntimeValue& value(ValueId id) const;
@@ -503,6 +532,8 @@ class GraphBuilder {
   std::unordered_set<ValueId> deferred_;
   mutable std::unordered_map<ValueId, ggml_tensor*> deferred_copies_;
   GraphInstance instance_;
+  std::vector<ggml_tensor*> input_rows_;
+  std::vector<RowsColumns> output_rows_;
 };
 
 } // namespace ggml_detail

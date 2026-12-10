@@ -201,6 +201,33 @@ TEST(PackageTest, ReadsMetadataByName) {
   const TempPackage none;
   EXPECT_EQ(
       Package::load(none.path()).metadata_int("get_n_caches"), std::nullopt);
+  EXPECT_EQ(Package::load(none.path()).metadata_string("arch"), std::nullopt);
+  EXPECT_EQ(Package::load(none.path()).metadata_strings("taps"), std::nullopt);
+}
+
+// Strings and lists of strings read back as written, in order; empty ones
+// are values too, and nothing converts to a string.
+TEST(PackageTest, ReadsStringMetadata) {
+  const TempPackage file(
+      {},
+      {{kMetadataEntry,
+        R"({"arch":"llama","none":"","taps":["blk.2.inp","blk.14.inp"],)"
+        R"("empty":[],"mixed":["a",1],"n":2,"tied":true})"}});
+  const Package package = Package::load(file.path());
+
+  EXPECT_EQ(package.metadata_string("arch"), "llama");
+  EXPECT_EQ(package.metadata_string("none"), "");
+  EXPECT_EQ(
+      package.metadata_strings("taps"),
+      (std::vector<std::string>{"blk.2.inp", "blk.14.inp"}));
+  EXPECT_EQ(package.metadata_strings("empty"), std::vector<std::string>{});
+  EXPECT_EQ(package.metadata_string("missing"), std::nullopt);
+  EXPECT_EQ(package.metadata_strings("missing"), std::nullopt);
+  EXPECT_THROW(package.metadata_string("n"), std::runtime_error);
+  EXPECT_THROW(package.metadata_string("tied"), std::runtime_error);
+  EXPECT_THROW(package.metadata_string("taps"), std::runtime_error);
+  EXPECT_THROW(package.metadata_strings("arch"), std::runtime_error);
+  EXPECT_THROW(package.metadata_strings("mixed"), std::runtime_error);
 }
 
 TEST(PackageTest, RejectsMalformedMetadata) {
