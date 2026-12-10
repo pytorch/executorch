@@ -13,7 +13,6 @@ import argparse
 import base64
 import logging
 import os
-import re
 import uuid
 from pathlib import Path
 
@@ -238,48 +237,10 @@ class MuseGlimmerServingChat(ServingChat):
 
     @staticmethod
     def _with_images(prompt: PromptInput, images: dict[str, dict]) -> PromptInput:
-        if not images:
-            return prompt
-        segments = (
-            [{"text": prompt.text}]
-            if prompt.text is not None
-            else prompt.segments or []
-        )
-        # Search only for this request's exact markers in rendered text, never in
-        # base64 data. A marker-like literal can end right where a real one starts.
-        pattern = re.compile("|".join(re.escape(marker) for marker in images))
-        output = []
-        seen = set()
-        for segment in segments:
-            text = segment.get("text")
-            if not isinstance(text, str):
-                output.append(segment)  # Replayed assistant token IDs.
-                continue
-            start = 0
-            for match in pattern.finditer(text):
-                marker = match.group()
-                if marker in seen:
-                    raise _invalid_image("Chat template duplicated an image marker.")
-                seen.add(marker)
-                if start < match.start():
-                    output.append({"text": text[start : match.start()]})
-                output.append(images[marker])
-                start = match.end()
-            if start == 0:
-                output.append(segment)
-            elif start < len(text):
-                output.append({"text": text[start:]})
-        if len(seen) != len(images):
-            raise _invalid_image("Chat template omitted an image marker.")
-        return PromptInput(segments=output)
-
-    def _count_prompt_tokens(self, prompt: PromptInput) -> int | None:
-        if prompt.text is not None:
-            return super()._count_prompt_tokens(prompt)
-        if any("image" in segment for segment in prompt.segments or []):
-            # Only native preparation knows the image-expanded decoder positions.
-            return None
-        return super()._count_prompt_tokens(prompt)
+        try:
+            return prompt.bind_images(images)
+        except ValueError as exc:
+            raise _invalid_image(str(exc)) from exc
 
     def _parse_tools(
         self, req, text, finish_reason, raw_text, context, request_stopped

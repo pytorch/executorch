@@ -248,7 +248,10 @@ Image requests use the OpenAI `image_url` content part with an inline base64 JPE
 or PNG data URL. The batching server accepts up to eight images across the full
 submitted history, not eight new images per turn. For example, keep the original
 image in the first user message and include the two tool-produced crops in the
-follow-up history. Each image is encoded independently at its own position.
+follow-up history. Each image is encoded independently at its own position;
+native prompt preparation frames each image's patch run with `<|image_start|>`
+and `<|image_end|>` across both HTTP and native runner entry points, matching
+the Hugging Face processor (only the patch positions receive vision embeddings).
 Resubmit all images inline; a session ID is not a reference to omitted images.
 Remote URLs, file paths, and `detail` are not supported. The legacy non-batching
 server remains single-image.

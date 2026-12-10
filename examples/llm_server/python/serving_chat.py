@@ -904,12 +904,16 @@ class ServingChat:
 
     def _count_prompt_tokens(self, prompt: PromptInput) -> Optional[int]:
         """Token count of what the worker will actually assemble: the rendered
-        text, or for token-ID segments sum(len(ids)) for {ids} runs + the
-        tokenized length of {text} chunks. None when no tokenizer is available to
-        count text (the worker still enforces the real context limit)."""
+        text, or for segments sum(len(ids)) for {ids} runs + the tokenized
+        length of {text} chunks. None when no tokenizer is available to count
+        text or when any segment carries an image (the worker expands images
+        and enforces the real context limit)."""
         if prompt.text is not None:
             count = self._template.count_tokens(prompt.text)
             return None if count is None else count + self._prompt_token_offset
+        if any("image" in seg for seg in prompt.segments):
+            # Only the worker knows the image-expanded decoder positions.
+            return None
         total = self._prompt_token_offset
         for seg in prompt.segments:
             if "ids" in seg:
