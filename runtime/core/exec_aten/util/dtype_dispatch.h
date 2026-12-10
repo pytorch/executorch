@@ -203,11 +203,7 @@ constexpr uint64_t dtype_bit(::executorch::aten::ScalarType dtype) {
         CASES(ET_INTERNAL_SELECTIVE_CASE, CTYPE_ALIAS, __VA_ARGS__)           \
         default:                                                              \
           CONTEXT.fail(torch::executor::Error::InvalidArgument);              \
-          ET_LOG(                                                             \
-              Error,                                                          \
-              "Unhandled dtype %s for %s",                                    \
-              ::executorch::runtime::toString(_st),                           \
-              et_switch_name);                                                \
+          ET_INTERNAL_LOG_UNHANDLED_DTYPE(_st, et_switch_name);               \
       }                                                                       \
       C10_DIAGNOSTIC_POP()                                                    \
     } else {                                                                  \

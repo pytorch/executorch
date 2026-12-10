@@ -97,11 +97,8 @@ load_to_compute_fn<CTYPE_COMPUTE> get_load_to_compute_fn_bool(
   CTYPE_COMPUTE (*result)(const void*) = nullptr;
   if (t.scalar_type() != ScalarType::Bool) {
     context.fail(torch::executor::Error::InvalidArgument);
-    ET_LOG(
-        Error,
-        "Unhandled dtype %s for %s",
-        ::executorch::runtime::toString(t.scalar_type()),
-        static_cast<const char*>(op_name));
+    ET_INTERNAL_LOG_UNHANDLED_DTYPE(
+        t.scalar_type(), static_cast<const char*>(op_name));
   } else {
     result = internal::load_and_convert<CTYPE_COMPUTE, bool>;
   }
@@ -134,11 +131,8 @@ load_to_compute_fn<CTYPE_COMPUTE> get_load_to_compute_fn_same_as_compute(
   constexpr auto common_scalar_type = CppTypeToScalarType<CTYPE_COMPUTE>::value;
   if (t.scalar_type() != common_scalar_type) {
     context.fail(torch::executor::Error::InvalidArgument);
-    ET_LOG(
-        Error,
-        "Unhandled dtype %s for %s",
-        ::executorch::runtime::toString(t.scalar_type()),
-        static_cast<const char*>(op_name));
+    ET_INTERNAL_LOG_UNHANDLED_DTYPE(
+        t.scalar_type(), static_cast<const char*>(op_name));
   } else {
     result = internal::load_and_convert<CTYPE_COMPUTE, CTYPE_COMPUTE>;
   }
@@ -237,11 +231,8 @@ store_compute_to_tensor_fn<CTYPE_COMPUTE> get_store_compute_to_tensor_fn_bool(
   void (*result)(CTYPE_COMPUTE, void*) = nullptr;
   if (t.scalar_type() != ScalarType::Bool) {
     context.fail(torch::executor::Error::InvalidArgument);
-    ET_LOG(
-        Error,
-        "Unhandled dtype %s for %s",
-        ::executorch::runtime::toString(t.scalar_type()),
-        static_cast<const char*>(op_name));
+    ET_INTERNAL_LOG_UNHANDLED_DTYPE(
+        t.scalar_type(), static_cast<const char*>(op_name));
   } else {
     result = internal::convert_and_store<bool, CTYPE_COMPUTE>;
   }
@@ -276,11 +267,8 @@ get_store_compute_to_tensor_fn_same_as_compute(
   constexpr auto common_scalar_type = CppTypeToScalarType<CTYPE_COMPUTE>::value;
   if (t.scalar_type() != common_scalar_type) {
     context.fail(torch::executor::Error::InvalidArgument);
-    ET_LOG(
-        Error,
-        "Unhandled dtype %s for %s",
-        ::executorch::runtime::toString(t.scalar_type()),
-        static_cast<const char*>(op_name));
+    ET_INTERNAL_LOG_UNHANDLED_DTYPE(
+        t.scalar_type(), static_cast<const char*>(op_name));
   } else {
     result = internal::convert_and_store<CTYPE_COMPUTE, CTYPE_COMPUTE>;
   }
@@ -527,7 +515,7 @@ auto get_selected_conversion_fn(
     KernelRuntimeContext& ctx,
     const Tensor& tensor,
     SelectedDtypes<group, mask>,
-    const char* name)
+    [[maybe_unused]] const char* name)
     -> std::conditional_t<
         store,
         store_compute_to_tensor_fn<Compute>,
@@ -577,11 +565,7 @@ auto get_selected_conversion_fn(
     constexpr auto fixed_type = CppTypeToScalarType<Stored>::value;
     if (tensor.scalar_type() != fixed_type) {
       ctx.fail(Error::InvalidArgument);
-      ET_LOG(
-          Error,
-          "Unhandled dtype %s for %s",
-          ::executorch::runtime::toString(tensor.scalar_type()),
-          name);
+      ET_INTERNAL_LOG_UNHANDLED_DTYPE(tensor.scalar_type(), name);
     } else if constexpr (
         (dtypes & executorch::runtime::dtype_bit(fixed_type)) != 0) {
       if constexpr (store) {
