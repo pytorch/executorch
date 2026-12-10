@@ -236,7 +236,12 @@ def define_arm_tests():
             ] if test_file == "misc/test_diff_pte.py" else []) + ([
                 "//executorch/backends/transforms:fuse_identical_input_transforms_pass",
                 "//executorch/backends/transforms:utils",
-            ] if test_file == "passes/test_propagate_permutes_views_pass.py" else []),
+            ] if test_file == "passes/test_propagate_permutes_views_pass.py" else []) + ([
+                "//executorch/backends/transforms:exported_program_graph_pass",
+            ] if test_file in [
+                "passes/test_arm_pass_manager_errors.py",
+                "passes/test_fold_scalar_mul_into_conv_pass.py",
+            ] else []),
         )
 
     runtime.cxx_test(
