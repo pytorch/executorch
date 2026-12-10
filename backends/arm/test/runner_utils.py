@@ -1321,25 +1321,50 @@ def run_tosa_graph(
     # Convert tensors to numpy arrays with correct dim_order
     inputs_np = [torch_tensor_to_numpy(input_tensor) for input_tensor in inputs]
 
-    if isinstance(tosa_version, Tosa_1_00):
-        import tosa_reference_model as reference_model  # type: ignore[import-untyped]
-
-        debug_mode = "ALL" if logger.getEffectiveLevel() <= logging.DEBUG else None
-        outputs_np, status = reference_model.run(
-            graph,
-            inputs_np,
-            verbosity=_tosa_refmodel_loglevel(logger.getEffectiveLevel()),
-            initialize_variable_tensor_from_numpy=True,
-            debug_mode=debug_mode,
-        )
-    else:
+    if not isinstance(tosa_version, Tosa_1_00):
         raise ValueError(
             f"Unknown TOSA specification: {tosa_version}. No refererence model available to run for this specification version"
         )
 
-    assert (
-        status == reference_model.GraphStatus.TOSA_VALID
-    ), "Non-valid TOSA given to reference model."
+    if os.environ.get("EXECUTORCH_TOSA_REF_MODEL_SUBPROCESS") == "1":
+        # Keep the reference model's OpenMP runtime separate from PyTorch's.
+        worker = _resources.files(arm_test_package).joinpath(
+            "tosa_reference_model_runner.py"
+        )
+        with tempfile.TemporaryDirectory() as directory, _resources.as_file(
+            worker
+        ) as script:
+            path = Path(directory)
+            (path / "graph.tosa").write_bytes(graph)
+            np.savez(path / "inputs.npz", *inputs_np)
+            completed = _run_cmd(
+                [
+                    sys.executable,
+                    str(script),
+                    directory,
+                    _tosa_refmodel_loglevel(logger.getEffectiveLevel()),
+                    "ALL" if logger.getEffectiveLevel() <= logging.DEBUG else "",
+                ],
+                env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+            )
+            sys.stdout.write(completed.stdout.decode(errors="replace"))
+            sys.stderr.write(completed.stderr.decode(errors="replace"))
+            with np.load(path / "outputs.npz", allow_pickle=False) as outputs:
+                outputs_np = [outputs[name] for name in outputs.files]
+    else:
+        from tosa_tools import tosa_reference_model as reference_model
+
+        outputs_np, status = reference_model.run(
+            graph,
+            inputs_np,
+            verbosity=_tosa_refmodel_loglevel(logger.getEffectiveLevel()),
+            debug_mode="ALL" if logger.getEffectiveLevel() <= logging.DEBUG else None,
+            initialize_variable_tensor_from_numpy=False,
+            is_unbuffered=True,
+        )
+        assert (
+            status == reference_model.GraphStatus.TOSA_VALID
+        ), "Non-valid TOSA given to reference model."
 
     # Convert output numpy arrays to tensors with same dim_order as the output nodes
     result = [

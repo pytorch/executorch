@@ -3,6 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import copy
 import json
 import os
 from pathlib import Path
@@ -421,3 +422,76 @@ def test_raw_output_preserves_dtype_bytes_and_shape(
     assert tuple(result.shape) == shape
     assert result.is_contiguous()
     torch.testing.assert_close(result.view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.float16, torch.bfloat16, torch.int32]
+)
+@pytest.mark.parametrize("channels_last", [False, True])
+@pytest.mark.parametrize("subprocess", [False, True])
+def test_tosa_reference_outputs(monkeypatch, dtype, channels_last, subprocess):
+    if subprocess:
+        monkeypatch.setenv("EXECUTORCH_TOSA_REF_MODEL_SUBPROCESS", "1")
+    elif os.environ.get("EXECUTORCH_TOSA_REF_MODEL_SUBPROCESS") == "1":
+        pytest.skip("Reference-model subprocess isolation was explicitly requested")
+
+    from executorch.backends.arm.tosa.backend import TOSABackend
+    from executorch.backends.arm.tosa.compile_spec import TosaCompileSpec
+    from executorch.exir import to_edge
+
+    class Model(torch.nn.Module):
+        def forward(self, x):
+            return x + x, x - x, x > 0
+
+    value = torch.arange(24).reshape(1, 3, 2, 4).to(dtype)
+    if channels_last:
+        value = value.contiguous(memory_format=torch.channels_last)
+    program = to_edge(torch.export.export(Model(), (value,))).exported_program()
+    output_node = copy.deepcopy(program.graph).output_node()
+    spec = TosaCompileSpec("TOSA-1.0+FP+INT+bf16")
+    result = TOSABackend.preprocess(program, spec._to_list())
+    outputs = runner_utils.run_tosa_graph(
+        result.processed_bytes, spec.tosa_spec, [value], output_node
+    )
+    for actual, expected in zip(outputs, Model()(value), strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("subprocess", [False, True])
+def test_tosa_reference_embedded_variable_initialization(monkeypatch, subprocess):
+    if subprocess:
+        monkeypatch.setenv("EXECUTORCH_TOSA_REF_MODEL_SUBPROCESS", "1")
+    elif os.environ.get("EXECUTORCH_TOSA_REF_MODEL_SUBPROCESS") == "1":
+        pytest.skip("Reference-model subprocess isolation was explicitly requested")
+
+    from executorch.backends.arm.tosa.specification import TosaSpecification
+    from tosa_tools import tosa_serializer as ts
+
+    initial = torch.tensor([1.0, -2.0, 3.5, -4.5])
+    graph = ts.TosaSerializer(
+        "", targetMajor=1, targetMinor=0, targetPatch=0, targetDraft=False
+    )
+    block = graph.currRegion.currBasicBlock
+    block.addTensor(
+        "state",
+        [4],
+        ts.DType.FP32,
+        data=initial.numpy(),
+        variable=True,
+        variable_name="state",
+    )
+    block.addTensor("output", [4], ts.DType.FP32)
+    block.addOutput("output")
+    attribute = ts.TosaSerializerAttribute()
+    attribute.setAttribute(ts.Op.IDENTITY)
+    graph.addOperator(ts.Op.IDENTITY, ["state"], ["output"], attribute)
+    output_node = torch.export.export(
+        torch.nn.Identity(), (initial,)
+    ).graph.output_node()
+    outputs = runner_utils.run_tosa_graph(
+        bytes(graph.serialize()),
+        TosaSpecification.create_from_string("TOSA-1.0+FP+var"),
+        [],
+        output_node,
+    )
+    torch.testing.assert_close(outputs[0], initial, rtol=0, atol=0)

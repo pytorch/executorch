@@ -24,6 +24,7 @@ fbcode_target(_kind = runtime.python_library,
     name = "runner_utils",
     srcs = ["runner_utils.py"],
     resources = {
+        "tosa_reference_model_runner.py": "tosa_reference_model_runner.py",
         "fbsource//third-party/flatbuffers:flatc-host": "flatbuffers-flatc",
     },
     deps = [
