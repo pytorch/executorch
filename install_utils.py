@@ -24,6 +24,11 @@ SUPPORTED_CUDA_VERSIONS = (
     (13, 5),
 )
 
+# CUDA 13.5 starts with PyTorch 2.16 and has no x86_64 TorchAO wheel.
+CUDA_DEPENDENCY_OVERRIDES = {
+    "cu135": {"min_torch_version": "2.16.0", "torchao_channel": "cpu"},
+}
+
 
 def ensure_pip() -> None:
     """Bootstrap pip with uv when it is missing from the running Python."""

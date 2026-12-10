@@ -23,9 +23,11 @@ def load_updater():
 class TestUpdatePytorchPin(unittest.TestCase):
     def test_torchao_channels_follow_installed_wheel_variants(self):
         updater = load_updater()
-        self.assertEqual(
-            updater.get_supported_torchao_channels(), ["cpu", "cu132", "cu134"]
-        )
+        utils = updater.runpy.run_path(str(ROOT / "install_utils.py"))
+        utils["CUDA_DEPENDENCY_OVERRIDES"] = {"cu134": {"torchao_channel": "cpu"}}
+        with patch.object(updater.runpy, "run_path", return_value=utils):
+            channels = updater.get_supported_torchao_channels()
+        self.assertEqual(channels, ["cpu", "cu132", "cu135"])
 
     def test_torchao_pin_covers_supported_nightly_channels(self):
         updater = load_updater()

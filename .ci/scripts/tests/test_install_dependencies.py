@@ -85,15 +85,19 @@ class TestInstallDependencies(unittest.TestCase):
                     commands = self.install_commands(cuda, machine)
                     self.assertEqual(len(commands), 4)
                     core, local, domains, examples = commands
+                    train = f"cu{cuda[0]}{cuda[1]}"
+                    override = self.utils.CUDA_DEPENDENCY_OVERRIDES.get(train, {})
+                    torch_version = override.get("min_torch_version")
                     self.assert_pins(
                         core,
                         domains,
-                        torch_version="2.16.0" if cuda == (13, 5) else None,
+                        torch_version=(
+                            f"{torch_version}+{train}" if torch_version else None
+                        ),
                     )
                     self.assertIn(
                         f"torchao=={self.installer.TORCHAO_NIGHTLY_VERSION}", core
                     )
-                    train = f"cu{cuda[0]}{cuda[1]}"
                     self.assertIn(
                         f"https://download.pytorch.org/whl/test/{train}", core
                     )
@@ -109,6 +113,25 @@ class TestInstallDependencies(unittest.TestCase):
                     )
                     self.assertFalse(any("==" in arg for arg in local))
                     self.assertFalse(any("==" in arg for arg in examples))
+
+    def test_cuda_135_pin_advances_with_torch_pin(self):
+        for version in ("2.16.0", "2.17.0"):
+            with self.subTest(torch=version), patch.object(
+                self.installer, "TORCH_VERSION", version
+            ):
+                core, _, domains, _ = self.install_commands((13, 5))
+                for command in (core, domains):
+                    self.assertIn(f"torch=={version}+cu135", command)
+
+    def test_torchao_channel_comes_from_dependency_overrides(self):
+        with patch.object(
+            self.installer,
+            "CUDA_DEPENDENCY_OVERRIDES",
+            {"cu134": {"torchao_channel": "cpu"}},
+        ):
+            core, _, _, _ = self.install_commands((13, 4))
+        self.assertIn("https://download.pytorch.org/whl/nightly/cpu", core)
+        self.assertNotIn("https://download.pytorch.org/whl/nightly/cu134", core)
 
     def test_cuda_13_0_falls_back_to_cpu_with_a_warning(self):
         self.assertNotIn((13, 0), self.utils.SUPPORTED_CUDA_VERSIONS)

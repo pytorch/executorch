@@ -245,7 +245,9 @@ conda() { printf 'CONDA %s\n' "$*"; return "$CONDA_STATUS"; }
 source() { printf 'BUILD %s\n' "$*"; printf 'LIBRARY PATH %s\n' "$LD_LIBRARY_PATH"; }
 """
         for version, conda_status in (
-            (version, status) for version in ("13.2", "13.4") for status in (0, 1)
+            (version, status)
+            for version in _supported_cuda_versions()
+            for status in (0, 1)
         ):
             with self.subTest(version=version, conda_status=conda_status):
                 result = subprocess.run(

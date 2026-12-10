@@ -257,6 +257,17 @@ def test_device_code_covers_the_row() -> None:
         print("- this row claims no GPU architectures, nothing to check")
         return
 
+    import torch
+
+    # Read compiled targets even on the ARM64 runner, which has no GPU.
+    flags = torch._C._cuda_getArchFlags() or ""
+    torch_architectures = set(re.findall(r"sm_\d+", flags))
+    assert set(expected) <= torch_architectures, (
+        f"the CUDA wheel claims {expected}, but PyTorch {torch.__version__} "
+        f"was built for {sorted(torch_architectures)}"
+    )
+    print(f"✓ row architectures are covered by PyTorch: {flags}")
+
     cuobjdump = test_shared_libraries._tool("cuobjdump")
     if cuobjdump is None:
         raise AssertionError(
