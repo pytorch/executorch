@@ -24,9 +24,7 @@ TORCH_VERSION = runpy.run_path(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "torch_pin.py")
 )["TORCH_VERSION"]
 
-# The pip repository that hosts nightly torch packages.
-# This will be dynamically set based on CUDA availability and CUDA backend enabled/disabled.
-TORCH_URL_BASE = "https://download.pytorch.org/whl/test"
+TORCH_URL_BASE = "https://download.pytorch.org/whl"
 TORCHAO_URL_BASE = "https://download.pytorch.org/whl/nightly"
 TORCHAO_STABLE_VERSION = "0.18.0"
 TORCHAO_NIGHTLY_VERSION = "0.19.0.dev20261129"
@@ -36,7 +34,7 @@ ROCM_TORCHAO_NIGHTLY_VERSION = "0.19.0.dev20260805"
 # The rocm7.2 index publishes no torch release newer than 2.14.0.
 ROCM_TORCH_VERSION = "2.14.0"
 
-# The domain releases that go with torch_pin.py's TORCH_VERSION; bump them with it.
+# PyTorch 2.16 reuses the existing TorchVision and TorchAudio releases.
 TORCHVISION_VERSION = "0.29.2"
 TORCHAUDIO_VERSION = "2.11.1"
 
@@ -48,39 +46,18 @@ def torchao_from_source():
     )
 
 
-def get_torchao_version(torch_url):
-    if os.environ.get("EXECUTORCH_USE_RELEASE_CPU_DEPS") == "1" and torch_url.endswith(
-        "/cpu"
-    ):
-        return TORCHAO_STABLE_VERSION
-    return TORCHAO_NIGHTLY_VERSION
+def torch_requirement(name, version, variant, use_release_wheels):
+    if not use_release_wheels:
+        return name
+    # macOS wheels have no local version label. On Linux and Windows the label
+    # selects the requested build when pip also searches PyPI.
+    suffix = "" if platform.system() == "Darwin" else f"+{variant}"
+    return f"{name}=={version}{suffix}"
 
 
-def get_torch_url():
-    torch_url = determine_torch_url(TORCH_URL_BASE)
-    if get_torchao_version(torch_url) == TORCHAO_STABLE_VERSION:
-        return "https://download.pytorch.org/whl/cpu"
-    return torch_url
-
-
-# Since ExecuTorch often uses main-branch features of pytorch, only the nightly
-# pip versions will have the required features.
-#
-# NOTE: If a newly-fetched version of the executorch repo changes the value of
-# NIGHTLY_VERSION, you should re-run this script to install the necessary
-# package versions.
-#
-# NOTE: If you're changing, make the corresponding change in .ci/docker/ci_commit_pins/pytorch.txt
-# by picking the hash from the same date in
-# https://hud.pytorch.org/hud/pytorch/pytorch/nightly/ @lint-ignore
-#
-# NOTE: If you're changing, make the corresponding supported CUDA versions in
-# SUPPORTED_CUDA_VERSIONS in install_utils.py if needed.
-
-
-def install_requirements(use_pytorch_nightly):
-    # Skip pip install on Intel macOS if using nightly.
-    if use_pytorch_nightly and is_intel_mac_os():
+def install_requirements(use_release_wheels):
+    # Intel macOS requires a source build of PyTorch.
+    if use_release_wheels and is_intel_mac_os():
         print(
             "ERROR: Prebuilt PyTorch wheels are no longer available for Intel-based macOS.\n"
             "Please build from source by following https://docs.pytorch.org/executorch/main/using-executorch-building-from-source.html",
@@ -88,30 +65,28 @@ def install_requirements(use_pytorch_nightly):
         )
         sys.exit(1)
 
-    # Determine the appropriate PyTorch URL based on CUDA delegate status
-    torch_url = get_torch_url()
-    torchao_version = get_torchao_version(torch_url)
-    if torchao_version == TORCHAO_STABLE_VERSION:
-        torchao_url = "https://download.pytorch.org/whl/cpu"
-    # CUDA TorchAO wheels cover x86_64 only; use CPU wheels on aarch64.
-    elif platform.machine().lower() in ("aarch64", "arm64"):
-        # The cpu channel specifically, not the index root. The root carries every variant, and a
-        # pin without a local segment admits all of them while ordering a local segment highest,
-        # so the xpu channel's pure python wheel would win on version before pip compares wheel
-        # tags, silently replacing the compiled aarch64 build.
-        torchao_url = f"{TORCHAO_URL_BASE}/cpu"
-    else:
-        torchao_url = determine_torch_url(TORCHAO_URL_BASE)
-
-    # pip packages needed by exir.
-    TORCH_PACKAGE = [
-        # Setting use_pytorch_nightly to false to test the pinned PyTorch commit. Note
-        # that we don't need to set any version number there because they have already
-        # been installed on CI before this step, so pip won't reinstall them
-        (f"torch=={TORCH_VERSION}" if use_pytorch_nightly else "torch"),
+    torch_url = determine_torch_url(TORCH_URL_BASE)
+    variant = torch_url.rsplit("/", 1)[-1]
+    torch_packages = [
+        torch_requirement("torch", TORCH_VERSION, variant, use_release_wheels)
     ]
+    torchao_index = []
     if not torchao_from_source():
-        TORCH_PACKAGE.append(f"torchao=={torchao_version}")
+        # Use the CPU channel on Arm to keep its compiled TorchAO kernels.
+        ao_variant = (
+            "cpu" if platform.machine().lower() in ("aarch64", "arm64") else variant
+        )
+        if ao_variant == "cu134":
+            # The 0.18.0 release has no cu134 build.
+            ao_version = TORCHAO_NIGHTLY_VERSION
+            ao_base = TORCHAO_URL_BASE
+        else:
+            ao_version = TORCHAO_STABLE_VERSION
+            ao_base = TORCH_URL_BASE
+        torch_packages.append(f"torchao=={ao_version}+{ao_variant}")
+        ao_url = f"{ao_base}/{ao_variant}"
+        if ao_url != torch_url:
+            torchao_index = ["--extra-index-url", ao_url]
 
     # Install the requirements for core ExecuTorch package.
     # `--extra-index-url` tells pip to look for package
@@ -124,11 +99,10 @@ def install_requirements(use_pytorch_nightly):
             "install",
             "-r",
             "requirements-dev.txt",
-            *TORCH_PACKAGE,
+            *torch_packages,
             "--extra-index-url",
             torch_url,
-            "--extra-index-url",
-            torchao_url,
+            *torchao_index,
         ],
         check=True,
     )
@@ -187,18 +161,19 @@ def install_requirements(use_pytorch_nightly):
         )
 
 
-def install_optional_example_requirements(use_pytorch_nightly):
+def install_optional_example_requirements(use_release_wheels):
     # Determine the appropriate PyTorch URL based on CUDA delegate status
-    torch_url = get_torch_url()
+    torch_url = determine_torch_url(TORCH_URL_BASE)
+    variant = torch_url.rsplit("/", 1)[-1]
 
     print("Installing torch domain libraries")
     DOMAIN_LIBRARIES = [
-        (
-            f"torchvision=={TORCHVISION_VERSION}"
-            if use_pytorch_nightly
-            else "torchvision"
+        torch_requirement(
+            "torchvision", TORCHVISION_VERSION, variant, use_release_wheels
         ),
-        (f"torchaudio=={TORCHAUDIO_VERSION}" if use_pytorch_nightly else "torchaudio"),
+        torch_requirement(
+            "torchaudio", TORCHAUDIO_VERSION, variant, use_release_wheels
+        ),
     ]
     # Then install domain libraries
     subprocess.run(
@@ -237,7 +212,7 @@ def main(args):
     parser.add_argument(
         "--use-pt-pinned-commit",
         action="store_true",
-        help="build from the pinned PyTorch commit instead of nightly",
+        help="use the already installed PyTorch build from the pinned commit",
     )
     parser.add_argument(
         "--example",
@@ -245,10 +220,10 @@ def main(args):
         help="Also installs required packages for running example scripts.",
     )
     args = parser.parse_args(args)
-    use_pytorch_nightly = not bool(args.use_pt_pinned_commit)
-    install_requirements(use_pytorch_nightly)
+    use_release_wheels = not bool(args.use_pt_pinned_commit)
+    install_requirements(use_release_wheels)
     if args.example:
-        install_optional_example_requirements(use_pytorch_nightly)
+        install_optional_example_requirements(use_release_wheels)
 
 
 if __name__ == "__main__":
