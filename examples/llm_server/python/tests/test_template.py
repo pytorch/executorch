@@ -9,6 +9,10 @@
 import pytest
 
 from executorch.examples.llm_server.python.chat_template import ChatTemplate
+from executorch.examples.llm_server.python.errors import APIError
+from executorch.examples.llm_server.python.openai_transcript import (
+    OpenAITranscriptState,
+)
 from executorch.examples.llm_server.python.protocol import (
     ChatMessage,
     FunctionCall,
@@ -113,6 +117,161 @@ def test_no_kwargs_when_none():
     t, fake = _template_with_fake(defaults=None)
     t.render([ChatMessage(role="user", content="hi")])
     assert fake.seen_kwargs == {}
+
+
+@pytest.fixture
+def tokenizer_dir(tmp_path):
+    transformers = pytest.importorskip("transformers")
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+
+    tokenizer = transformers.PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(WordLevel({"UNK": 0}, unk_token="UNK")),
+        chat_template={"default": "plain", "tool_use": "tools"},
+    )
+    tokenizer.save_pretrained(tmp_path)
+    return str(tmp_path)
+
+
+def test_native_template_selection_and_profile_isolation(tokenizer_dir):
+    messages = [ChatMessage(role="user", content="hi")]
+    tools = [{"type": "function", "function": {"name": "lookup"}}]
+    source = (
+        "{{ server_system_profile.model_identity if server_system_profile is defined else 'unset' }}"
+        "|{{ mode }}"
+    )
+    profile = {"model_identity": "first"}
+    first = ChatTemplate(
+        tokenizer_dir,
+        chat_template=source,
+        system_profile=profile,
+        default_template_kwargs={"chat_template": "tool_use"},
+    )
+    profile["model_identity"] = "second"
+    second = ChatTemplate(tokenizer_dir, chat_template=source, system_profile=profile)
+    unconfigured = ChatTemplate(tokenizer_dir, chat_template=source)
+    native = ChatTemplate(tokenizer_dir)
+    assert native.render(messages) == "plain"
+    assert native.render(messages, tools=tools) == "tools"
+    assert (
+        first.render(messages, tools=tools, template_kwargs={"mode": "a"}) == "first|a"
+    )
+    assert second.render(messages) == "second|"
+    assert unconfigured.render(messages) == "unset|"
+    assert first.render(messages) == "first|"
+
+
+@pytest.mark.parametrize(
+    "profile",
+    [
+        [],
+        "bad",
+        {"unknown": "x"},
+        {"model_identity": None},
+        {"tool_use_instruction": " \t"},
+    ],
+)
+def test_constructor_validates_system_profile(profile):
+    with pytest.raises(ValueError, match="system profile"):
+        ChatTemplate(allow_fallback=True, system_profile=profile)
+
+
+@pytest.mark.parametrize("path", [None, "tokenizer-without-template"])
+def test_profile_requires_hf_template(monkeypatch, path):
+    if path:
+        transformers = pytest.importorskip("transformers")
+        fake = _FakeHF()
+        fake.chat_template = None
+        monkeypatch.setattr(
+            transformers.AutoTokenizer, "from_pretrained", lambda _: fake
+        )
+    with pytest.raises(ValueError, match="system_profile requires an HF chat template"):
+        ChatTemplate(path, allow_fallback=True, system_profile={})
+
+
+def test_profile_mapping_not_shared_with_renderer(monkeypatch):
+    transformers = pytest.importorskip("transformers")
+    fake = _FakeHF()
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda _: fake)
+    template = ChatTemplate("unused", system_profile={})
+    messages = [ChatMessage(role="user", content="hi")]
+    template.render(messages)
+    assert fake.seen_kwargs["server_system_profile"] == {}
+    fake.seen_kwargs["server_system_profile"]["model_identity"] = "modified"
+    template.render(messages)
+    assert fake.seen_kwargs["server_system_profile"] == {}
+
+
+@pytest.mark.parametrize("key", ["chat_template", "server_system_profile"])
+def test_reserved_kwargs_rejected_for_render_and_cached_preamble(tokenizer_dir, key):
+    # A trusted HF named-template default makes the equivalent client override
+    # hit the *same* preamble cache key if validation happens too late.
+    template = ChatTemplate(
+        tokenizer_dir,
+        assistant_header="",
+        default_template_kwargs={"chat_template": "tool_use"},
+    )
+    messages = [ChatMessage(role="user", content="hi")]
+    assert template.render(messages) == "tools"
+    assert template.generation_preamble() == ""
+    for render in (
+        lambda **kw: template.render(messages, **kw),
+        template.generation_preamble,
+    ):
+        with pytest.raises(APIError, match=key) as error:
+            render(template_kwargs={key: "tool_use"})
+        assert (error.value.status, error.value.code) == (400, "invalid_value")
+
+
+def test_profile_used_for_tool_suffix_and_transcript_replay(tokenizer_dir):
+    template = ChatTemplate(
+        tokenizer_dir,
+        chat_template=(
+            "{{ server_system_profile.model_identity }}|"
+            "{% for m in messages %}{{ m.role }}:{{ m.content }};{% endfor %}"
+            "{% if messages[-1].role == 'tool' %}END"
+            "{% else %}assistant:{{ server_system_profile.tool_use_instruction }}{{ mode }}{% endif %}"
+        ),
+        assistant_header="assistant:",
+        append_generation_prompt_after_tool_response=True,
+        tool_response_generation_prompt_markers=("END",),
+        system_profile={"model_identity": "A", "tool_use_instruction": "pick"},
+    )
+    request = [ChatMessage(role="user", content="hi")]
+    kwargs = {"mode": "!"}
+    history = request + [
+        ChatMessage(role="assistant", content="answer"),
+        ChatMessage(role="tool", content="result", tool_call_id="lookup"),
+    ]
+    rendered = template.render(history, template_kwargs=kwargs)
+    assert rendered.endswith("ENDassistant:pick!")
+    transcript = OpenAITranscriptState(template)
+    transcript.record_assistant_turn(
+        session_id="s",
+        request_messages=request,
+        prior_turns=0,
+        content="answer",
+        tool_calls=None,
+        generated_token_ids=[42],
+        preamble=template.generation_preamble(kwargs),
+    )
+    replay = {
+        "session_id": "s",
+        "messages": history,
+        "rendered_prompt": rendered,
+        "tools": None,
+    }
+    assert transcript.build_prompt_input(**replay, template_kwargs=kwargs).segments == [
+        {"text": "A|user:hi;assistant:pick!"},
+        {"ids": [42]},
+        {"text": ";tool:result;ENDassistant:pick!"},
+    ]
+    for key in ("chat_template", "server_system_profile"):
+        with pytest.raises(APIError, match=key) as error:
+            transcript.build_prompt_input(
+                **replay, template_kwargs={key: "replacement"}
+            )
+        assert (error.value.status, error.value.code) == (400, "invalid_value")
 
 
 def test_strip_rendered_prefix_before_worker_tokenization():

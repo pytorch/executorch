@@ -514,6 +514,62 @@ def test_overrides_and_capability_based_concurrency(argv, native_launch):
     assert launch.proc.reaped
 
 
+@pytest.mark.parametrize(
+    "use_template,use_profile", [(True, False), (False, True), (True, True)]
+)
+def test_template_configuration_reaches_renderer(
+    argv, launch, tmp_path, use_template, use_profile
+):
+    expected = {
+        "hf_tokenizer_path": serve._parse_args(argv).hf_tokenizer,
+        "assistant_header": "<|im_start|>assistant\n",
+    }
+    if use_template:
+        path = tmp_path / "template.jinja"
+        text = " {{ messages[0].content }} — ✓\n"
+        path.write_text(text, encoding="utf-8")
+        argv += ["--chat-template-file", str(path)]
+        expected["chat_template"] = text
+    if use_profile:
+        path = tmp_path / "profile.json"
+        profile = {"model_identity": "Test α", "tool_use_instruction": "Pick a tool."}
+        path.write_text(json.dumps(profile, ensure_ascii=False), encoding="utf-8")
+        argv += ["--system-profile", str(path)]
+        expected["system_profile"] = profile
+    serve.main(argv)
+    launch.stages["template"].assert_called_once_with(**expected)
+
+
+@pytest.mark.parametrize(
+    "flag,contents,reason",
+    [
+        ("--chat-template-file", None, "No such file"),
+        ("--chat-template-file", b" \n\t", "blank"),
+        ("--chat-template-file", b"\xff", "utf-8"),
+        ("--system-profile", None, "No such file"),
+        ("--system-profile", b"\xff", "utf-8"),
+        ("--system-profile", b"{", "line 1"),
+        ("--system-profile", b"null", "JSON object"),
+        ("--system-profile", b'{"unknown": "x"}', "unknown"),
+        ("--system-profile", b'{"model_identity": 2}', "nonempty string"),
+    ],
+)
+def test_invalid_template_configuration_fails_before_startup(
+    argv, launch, tmp_path, capsys, flag, contents, reason
+):
+    path = tmp_path / "config"
+    if contents is not None:
+        path.write_bytes(contents)
+    with pytest.raises(SystemExit) as error:
+        serve.main(argv + [flag, str(path)])
+    assert error.value.code == 2
+    message = capsys.readouterr().err
+    assert f"{flag}: {path}:" in message
+    assert reason in message
+    launch.stages["template"].assert_not_called()
+    launch.stages["spawn"].assert_not_called()
+
+
 def test_json_file_uses_sibling_config_and_directory(argv, launch):
     directory = serve._parse_args(argv).tokenizer_path
     serve.main(argv + ["--tokenizer-path", directory + "/tokenizer.json"])

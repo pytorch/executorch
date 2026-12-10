@@ -114,6 +114,32 @@ def test_prompt_end_capture_is_opt_in_and_reaches_worker(arguments, capsys):
     assert "cannot be combined" in capsys.readouterr().err
 
 
+def test_startup_template_files_reach_muse_template(arguments, tmp_path, monkeypatch):
+    jinja = tmp_path / "prompt.jinja"
+    jinja.write_text("Example: {{ messages[-1].content }}")
+    profile = tmp_path / "profile.json"
+    profile.write_text('{"model_identity":"Museum guide"}')
+    template = Mock(return_value=_StubTemplate())
+    monkeypatch.setattr(serve_batching, "ChatTemplate", template)
+    monkeypatch.setattr(serve_batching, "build_app", Mock())
+    args = serve_batching._parse_args(
+        arguments
+        + [
+            "--chat-template-file",
+            str(jinja),
+            "--system-profile",
+            str(profile),
+            "--preserve-tool-names",
+        ]
+    )
+    serve_batching.build_app_from_args(args)
+    assert template.call_args.kwargs["chat_template"] == jinja.read_text()
+    assert template.call_args.kwargs["system_profile"] == {
+        "model_identity": "Museum guide"
+    }
+    assert template.call_args.kwargs["preserve_tool_names"] is True
+
+
 def test_worker_forwards_mg_options(arguments):
     args = serve_batching._parse_args(
         arguments

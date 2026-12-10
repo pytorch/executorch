@@ -24,6 +24,10 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from executorch.examples.llm_server.python.chat_admission import ChatAdmission
+from executorch.examples.llm_server.python.chat_template import (
+    add_template_config_arguments,
+    template_config_kwargs,
+)
 
 from executorch.examples.llm_server.python.hud.worker_logs import capture_worker_logs
 from executorch.examples.llm_server.python.multiplexed_worker_client import (
@@ -146,6 +150,7 @@ def _parse_args(argv=None):
     parser.add_argument("--eos-id", type=int, default=200001)
     parser.add_argument("--tool-parser", choices=("atem", "none"), default="none")
     legacy._add_tool_name_argument(parser)
+    add_template_config_arguments(parser)
     parser.add_argument(
         "--streaming-preflight-timeout",
         type=_parse_preflight_timeout,
@@ -295,6 +300,7 @@ def build_app_from_args(args):
         preserve_tool_names=args.preserve_tool_names,
         strip_rendered_bos=True,
         append_generation_prompt_after_tool_response=True,
+        **template_config_kwargs(args),
     )
     template.generation_preamble()
 
