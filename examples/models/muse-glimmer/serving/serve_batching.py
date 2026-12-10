@@ -18,11 +18,17 @@ The legacy launcher and runners remain separate.
 import argparse
 import asyncio
 import logging
+import math
 import os
 import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+from executorch.examples.llm_server.python.chat_admission import ChatAdmission
+from executorch.examples.llm_server.python.chat_template import (
+    add_template_config_arguments,
+    template_config_kwargs,
+)
 from executorch.examples.llm_server.python.hud.worker_logs import capture_worker_logs
 from executorch.examples.llm_server.python.multiplexed_worker_client import (
     spawn_multiplexed_worker,
@@ -114,6 +120,12 @@ def _parse_args(argv=None):
     parser.add_argument("--max-decode-sequences", type=int, default=4)
     parser.add_argument("--max-inflight-requests", type=int, default=4)
     parser.add_argument(
+        "--max-queued-requests",
+        type=int,
+        help="Waiting HTTP chat requests; defaults to --max-inflight-requests. "
+        "Use 0 to reject excess requests immediately.",
+    )
+    parser.add_argument(
         "--prefix-cache-entries",
         type=int,
         default=0,
@@ -139,16 +151,26 @@ def _parse_args(argv=None):
         default=0,
         help="Periodic checkpoint interval in tokens; 0 disables periodic capture.",
     )
+    parser.add_argument(
+        "--upload-timeout",
+        type=float,
+        default=60.0,
+        help="Seconds to receive a complete HTTP chat body (default: 60). "
+        "Does not limit queue wait or generation.",
+    )
     parser.add_argument("--max-image-bytes", type=int, default=_MAX_IMAGE_BYTES)
     parser.add_argument(
         "--max-request-bytes",
         type=int,
         default=_MAX_REQUEST_BYTES,
-        help="Input JSONL frame limit, including base64 image data and newline.",
+        help="Maximum bytes per HTTP chat body (413 if exceeded) and per worker "
+        "input JSONL frame (including base64 image data and the trailing newline).",
     )
     parser.add_argument("--bos-id", type=int, default=200000)
     parser.add_argument("--eos-id", type=int, default=200001)
     parser.add_argument("--tool-parser", choices=("atem", "none"), default="none")
+    legacy._add_tool_name_argument(parser)
+    add_template_config_arguments(parser)
     parser.add_argument(
         "--streaming-preflight-timeout",
         type=_parse_preflight_timeout,
@@ -173,25 +195,17 @@ def _parse_args(argv=None):
         prefix_capture_slots=args.prefix_capture_slots,
         prefix_checkpoint_prompt_end=args.prefix_checkpoint_prompt_end,
     )
+    if not math.isfinite(args.upload_timeout) or args.upload_timeout <= 0:
+        parser.error("--upload-timeout must be finite and positive")
+    if args.max_queued_requests is None:
+        args.max_queued_requests = args.max_inflight_requests
+    elif not 0 <= args.max_queued_requests <= _INT32_MAX:
+        parser.error(f"--max-queued-requests must be between 0 and {_INT32_MAX}")
     if not 0 <= args.dflash_n_draft < _INT32_MAX:
         parser.error("--dflash-n-draft must be nonnegative and below INT32_MAX")
     if args.dflash_n_draft and not args.dflash:
         parser.error("--dflash-n-draft requires --dflash")
-    native_dflash = (
-        args.dflash_draft is not None
-        or args.dflash_on_cpu
-        or args.dflash_max_verify_rows is not None
-    )
-    if native_dflash and not args.dflash:
-        parser.error(
-            "--dflash-draft, --dflash-on-cpu and --dflash-max-verify-rows "
-            "require --dflash"
-        )
-    if (
-        args.dflash_max_verify_rows is not None
-        and not 0 <= args.dflash_max_verify_rows < _INT32_MAX
-    ):
-        parser.error("--dflash-max-verify-rows must be nonnegative and below INT32_MAX")
+    _validate_native_dflash(parser, args)
     if not 4 <= args.max_vision_patches <= _INT32_MAX:
         parser.error(f"--max-vision-patches must be between 4 and {_INT32_MAX}")
     if args.max_context <= 1:
@@ -209,6 +223,24 @@ def _parse_args(argv=None):
     _validate_backend(parser, args)
     _validate_paths(parser, args)
     return args
+
+
+def _validate_native_dflash(parser, args):
+    native_dflash = (
+        args.dflash_draft is not None
+        or args.dflash_on_cpu
+        or args.dflash_max_verify_rows is not None
+    )
+    if native_dflash and not args.dflash:
+        parser.error(
+            "--dflash-draft, --dflash-on-cpu and --dflash-max-verify-rows "
+            "require --dflash"
+        )
+    if (
+        args.dflash_max_verify_rows is not None
+        and not 0 <= args.dflash_max_verify_rows < _INT32_MAX
+    ):
+        parser.error("--dflash-max-verify-rows must be nonnegative and below INT32_MAX")
 
 
 def _validate_backend(parser, args):
@@ -322,8 +354,10 @@ def build_app_from_args(args):
     template = ChatTemplate(
         args.hf_tokenizer,
         assistant_header=legacy._ASSISTANT_HEADER,
+        preserve_tool_names=args.preserve_tool_names,
         strip_rendered_bos=True,
         append_generation_prompt_after_tool_response=True,
+        **template_config_kwargs(args),
     )
     template.generation_preamble()
 
@@ -366,7 +400,7 @@ def build_app_from_args(args):
                     await runtime.aclose_worker()
 
     host = f"[{args.host}]" if ":" in args.host else args.host
-    return build_app(
+    app = build_app(
         None,
         args.model_id,
         serving_factory=serving_factory,
@@ -376,6 +410,14 @@ def build_app_from_args(args):
         hud=True,
         listen_address=f"http://{host}:{args.port}",
     )
+    app.add_middleware(
+        ChatAdmission,
+        active=args.max_inflight_requests,
+        queued=args.max_queued_requests,
+        max_bytes=args.max_request_bytes,
+        upload_timeout=args.upload_timeout,
+    )
+    return app
 
 
 def main(argv=None):

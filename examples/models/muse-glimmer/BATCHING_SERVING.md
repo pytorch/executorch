@@ -160,6 +160,11 @@ Send `"stream": true` for streaming responses. The MG parser removes model
 framing and emits `reasoning_content` and `content` incrementally. Optional ATEM
 tool parsing is enabled with `--tool-parser atem`. Reasoning preceding tool calls
 streams incrementally; complete calls are buffered and validated before delivery.
+Tool names normally use Muse's qualified spelling (`lookup.lookup` for `lookup`).
+`--preserve-tool-names` keeps the client's spelling in the prompt instead, including
+bare names such as `lookup` and qualified names such as `catalog.lookup`; ATEM
+parsing still maps an unambiguous `lookup.lookup` call back to `lookup` when only
+the bare name is declared.
 Malformed parameter bodies, duplicate parameters, undefined calls, and arguments
 that violate their JSON Schema produce `invalid_tool_output` errors, with no tool
 calls emitted. Parameters support union schemas and local JSON pointer references;
@@ -249,7 +254,10 @@ Image requests use the OpenAI `image_url` content part with an inline base64 JPE
 or PNG data URL. The batching server accepts up to eight images across the full
 submitted history, not eight new images per turn. For example, keep the original
 image in the first user message and include the two tool-produced crops in the
-follow-up history. Each image is encoded independently at its own position.
+follow-up history. Each image is encoded independently at its own position;
+native prompt preparation frames each image's patch run with `<|image_start|>`
+and `<|image_end|>` across both HTTP and native runner entry points, matching
+the Hugging Face processor (only the patch positions receive vision embeddings).
 Resubmit all images inline; a session ID is not a reference to omitted images.
 Remote URLs, file paths, and `detail` are not supported. The legacy non-batching
 server remains single-image.
@@ -261,6 +269,22 @@ server remains single-image.
   separately. Set all three according to available memory and desired concurrency.
 - `--max-inflight-requests` accepts positive signed-32-bit integers without a
   build-time concurrency ceiling. The worker advertises its capacity to the client.
+- The batching HTTP launcher accepts up to `--max-inflight-requests` plus
+  `--max-queued-requests` outstanding chat requests, including incomplete uploads.
+  The queue bound defaults to the in-flight limit. With defaults, four complete
+  requests can run and four more can wait. Further arrivals receive HTTP 429
+  (`capacity_exhausted`, `Retry-After: 1`) before the server reads their bodies.
+  Set `--max-queued-requests 0` for no extra waiting capacity.
+- Uploads do not reserve execution slots. Each chat body must fit
+  `--max-request-bytes` (413 otherwise) and finish uploading within
+  `--upload-timeout` seconds (default 60; 408 otherwise). Completed uploads
+  compete FIFO for execution. The upload deadline does not limit queue wait,
+  generation, or streaming. A slot stays occupied through response cleanup.
+- The queue is per server process, has no wait timeout, and applies only to
+  `POST /v1/chat/completions`. It does not add native slots. Session operations
+  bypass the queue but share native capacity; those operations, unsettled
+  cancellations, or exhausted named sessions can still cause a chat request to
+  receive 429 after admission.
 - `--max-context` must be greater than 1, fit a signed 32-bit integer, and be
   supported by the exported model.
 - `--max-vision-patches` defaults to 4096, versus the export CLI default of 16384.
@@ -320,8 +344,10 @@ only when clients trust each other.
 
 - Named sessions persist by default. `--evict-idle-sessions` allows the server to
   close the least recently used idle session when logical session slots are exhausted, clearing
-  its transcript cache as well. Active requests and queued users of a session are
-  protected. Resubmitting an evicted session with full history recreates it.
+  its transcript cache as well. A session is protected once a request holds or
+  waits for its session lock. While a follow-up is in the HTTP admission queue,
+  its idle session can still be evicted. The server recreates it from the full
+  history supplied by the client.
   This opt-in policy also allows anonymous requests to evict named idle sessions;
   the anonymous request releases its temporary slot when it finishes. If all
   slots are active, capacity errors still apply. Request/queue overload does not
