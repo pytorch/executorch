@@ -1,4 +1,7 @@
 load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
+load("@fbcode_macros//build_defs/lib:re_test_utils.bzl", "re_test_utils")
+load("@fbsource//third-party/llama.cpp:ggml_ci.bzl", "ggml_ci_labels")
+load("@fbsource//xplat/executorch/backends/native/runtime/engine:targets.bzl", "HIP_COMPAT")
 load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 
 oncall("executorch")
@@ -194,16 +197,51 @@ fbcode_target(
 )
 
 fbcode_target(
+    _kind = runtime.python_library,
+    name = "dflash_runner_test_deps",
+    visibility = ["PUBLIC"],
+    deps = [
+        ":dflash_testing",
+        ":export_dflash_lib",
+        ":export_hf_llm_lib",
+        "//caffe2:torch",
+        "//executorch/backends/native:lib",
+        "//executorch/exir/_serialize:ptn",
+        "//executorch/exir/native:native",
+        "//executorch/extension/llm/cache:cache",
+        "//executorch/extension/llm/cache:hf_attention",
+        "//executorch/extension/llm/export:model_metadata",
+        "fbsource//third-party/pypi/transformers:transformers",
+    ],
+)
+
+runtime.export_file(
+    name = "test_dflash_runner_src",
+    src = "test_dflash_runner.py",
+    visibility = ["PUBLIC"],
+)
+
+fbcode_target(
     _kind = runtime.python_test,
     name = "test_dflash_runner",
     srcs = ["test_dflash_runner.py"],
     env = {
         "RUN_DFLASH": "$(location //executorch/backends/native/examples/hf_llm/runtime:run_dflash_ggml_cpu)",
     },
-    deps = [
-        ":dflash_testing",
-        ":export_dflash_lib",
-        "//caffe2:torch",
-        "//executorch/exir/native:native",
-    ],
+    deps = [":dflash_runner_test_deps"],
+)
+
+# The same test through the ggml HIP runner.
+fbcode_target(
+    _kind = runtime.python_test,
+    name = "test_dflash_runner_hip",
+    srcs = ["test_dflash_runner.py"],
+    env = {
+        "DFLASH_DEVICE": "gpu",
+        "RUN_DFLASH": "$(location //executorch/backends/native/examples/hf_llm/runtime:run_dflash_ggml_hip)",
+    },
+    labels = ggml_ci_labels("hip"),
+    remote_execution = re_test_utils.remote_execution(platform = "amd-gpu", subplatform = "MI300"),
+    deps = [":dflash_runner_test_deps"],
+    **HIP_COMPAT
 )

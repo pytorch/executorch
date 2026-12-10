@@ -13,6 +13,7 @@
 #include <numeric>
 #include <optional>
 #include <stdexcept>
+#include <unordered_set>
 #include <utility>
 
 #include <executorch/backends/native/runtime/OffGraphCache.h>
@@ -61,6 +62,28 @@ std::vector<int64_t> long_values(const SampleTensor& tensor) {
 
 } // namespace
 
+std::vector<int64_t> DFlashProposal::greedy_path() const {
+  std::vector<int64_t> path;
+  int64_t previous = 0;
+  for (int64_t row = 0; row < length; ++row) {
+    const float* row_scores = scores.data() + (row * top_k + previous) * top_k;
+    previous = std::max_element(row_scores, row_scores + top_k) - row_scores;
+    path.push_back(candidate_ids[row * top_k + previous]);
+  }
+  return path;
+}
+
+size_t greedy_accepts(
+    const std::vector<int64_t>& path,
+    const std::vector<int64_t>& choices) {
+  size_t accepted = 0;
+  while (accepted < path.size() && accepted < choices.size() &&
+         choices[accepted] == path[accepted]) {
+    ++accepted;
+  }
+  return accepted;
+}
+
 struct DFlashDraft::State {
   std::string path;
   std::shared_ptr<const Package> package;
@@ -75,7 +98,9 @@ struct DFlashDraft::State {
   uint64_t mask = 0;
   int64_t width = 0;
   int64_t max_context = 0;
+  int max_owners = 0;
   std::vector<std::string> target_taps;
+  std::unordered_set<int32_t> seqs;
 
   // Runs the call whose inputs are set, after declaring its rows, and reads
   // its outputs: `proposals` rows of top_k candidates and their top_k scores
@@ -226,6 +251,7 @@ std::unique_ptr<DFlashDraft> DFlashDraft::load(
         std::to_string(state->top_k));
   }
   state->width = context_sizes.back();
+  state->max_owners = static_cast<int>(token_sizes.front());
   return std::unique_ptr<DFlashDraft>(new DFlashDraft(std::move(state)));
 }
 
@@ -253,15 +279,54 @@ const std::vector<std::string>& DFlashDraft::target_taps() const {
   return state_->target_taps;
 }
 
+DFlashTargetRequirements DFlashDraft::target_requirements(
+    const std::string& path) {
+  const Package package = Package::load(path);
+  DFlashTargetRequirements requirements;
+  requirements.taps = package.metadata_strings(kTargetTapsKey)
+                          .value_or(std::vector<std::string>{});
+  return requirements;
+}
+
+int DFlashDraft::max_seqs() const {
+  return state_->batch->max_seqs().value_or(state_->batch->capacity());
+}
+
+bool DFlashDraft::can_draft(const std::vector<Owner>& owners, int proposals)
+    const {
+  const State& s = *state_;
+  if (owners.empty() || static_cast<int>(owners.size()) > max_seqs() ||
+      static_cast<int>(owners.size()) > s.max_owners || proposals < 1 ||
+      proposals >= s.block) {
+    return false;
+  }
+  int64_t context = 0;
+  int64_t cells = 0;
+  for (const int32_t seq : s.seqs) {
+    cells += s.batch->pos(seq);
+  }
+  for (const Owner& owner : owners) {
+    if (owner.context_count < 0 || !s.seqs.contains(owner.seq)) {
+      return false;
+    }
+    context += owner.context_count;
+    cells += owner.context_count + s.block;
+  }
+  return context >= 1 && context <= s.max_context &&
+      cells <= s.batch->capacity();
+}
+
 int32_t DFlashDraft::seq_new() {
   const std::optional<int32_t> seq = state_->batch->seq_new();
   if (!seq) {
     throw std::runtime_error("the draft cache has no free sequence");
   }
+  state_->seqs.insert(*seq);
   return *seq;
 }
 
 bool DFlashDraft::seq_rm(int32_t seq) {
+  state_->seqs.erase(seq);
   return state_->batch->seq_rm(seq);
 }
 
@@ -360,6 +425,8 @@ std::vector<DFlashDraft::Proposal> DFlashDraft::step(
   const int64_t score_row = id_row * s.top_k;
   std::vector<Proposal> out(static_cast<size_t>(n));
   for (int64_t i = 0; i < n; ++i) {
+    out[i].length = proposals;
+    out[i].top_k = s.top_k;
     out[i].candidate_ids.assign(
         ids.begin() + i * id_row, ids.begin() + (i + 1) * id_row);
     out[i].scores.assign(
@@ -381,6 +448,7 @@ size_t DFlashDraft::verify_samples(const std::string& set, std::FILE* report) {
             "record both outputs");
       }
       s.batch->clear();
+      s.seqs.clear();
       // The cache takes each owner's context rows and then its block: its
       // run ends with the block's rows, which follow every context row.
       const int64_t context = call.inputs[1].sizes.at(1);
@@ -470,6 +538,7 @@ size_t DFlashDraft::verify_samples(const std::string& set, std::FILE* report) {
     }
   }
   s.batch->clear();
+  s.seqs.clear();
   return failed;
 }
 

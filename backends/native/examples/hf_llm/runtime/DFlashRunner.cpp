@@ -6,23 +6,36 @@
 
 #include <executorch/backends/native/examples/hf_llm/runtime/DFlashRunner.h>
 
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <limits>
 #include <memory>
+#include <numeric>
+#include <optional>
+#include <stdexcept>
 #include <string>
+#include <unordered_set>
+#include <vector>
 
 #include <executorch/backends/native/examples/hf_llm/runtime/DFlashDraft.h>
 #include <executorch/backends/native/examples/hf_llm/runtime/LlmRunnerUtils.h>
+#include <executorch/backends/native/runtime/Annotations.h>
+#include <executorch/backends/native/runtime/OffGraphCache.h>
 #include <executorch/backends/native/runtime/Program.h>
 #include <executorch/backends/native/runtime/deserialize/Package.h>
+#include <executorch/backends/native/runtime/graph/ScalarType.h>
+#include <executorch/extension/llm/cache/cache_registry.h>
+#include <executorch/runtime/backend/options.h>
 #include <gflags/gflags.h>
 
-DEFINE_string(draft, "", "Path to a DFlash or DFlash2 draft .ptn. Required.");
 DEFINE_string(
-    target,
+    draft,
     "",
-    "Path to the base .ptn the draft imports its token embeddings and output "
-    "head from; required for a draft that imports them.");
+    "Path to a DFlash or DFlash2 draft .ptn; required unless --target_only.");
 DEFINE_string(
     verify_draft_samples,
     "",
@@ -36,52 +49,672 @@ DEFINE_string(
     draft_kv_dtype,
     "auto",
     "Draft cache storage: auto, fp32 or fp16; auto takes the engine's.");
+DEFINE_string(
+    target,
+    "",
+    "Path to the target .ptn: an export with an off-graph KV cache; to pair "
+    "with a draft, also with selected logits and llm annotations naming the "
+    "values the draft taps and the tensors it imports, which a draft that "
+    "imports them needs even to verify its samples.");
+DEFINE_string(target_method, "forward", "The target method to run.");
+DEFINE_string(
+    target_kv_dtype,
+    "auto",
+    "Target cache storage: auto, fp32 or fp16; auto takes the engine's.");
+DEFINE_int32(
+    max_seq_length,
+    2048,
+    "Prompt plus generated tokens, the target cache's capacity.");
+DEFINE_string(
+    prompt_tokens,
+    "",
+    "Comma-separated prompt token IDs, BOS included if the model wants one.");
+DEFINE_int32(
+    max_new_tokens,
+    32,
+    "Maximum generated token count, at least 0; 0 generates none.");
+DEFINE_string(eos_ids, "", "Comma-separated EOS token IDs; empty for none.");
+DEFINE_int32(
+    draft_proposals,
+    0,
+    "Draft tokens proposed per step, 1 to the block size - 1; 0 takes the "
+    "most. The draft always runs its whole trained block.");
+DEFINE_bool(
+    print_margins,
+    false,
+    "Print each generated token's margin, its logit minus the runner-up's; "
+    "diagnostic only.");
+DEFINE_bool(
+    target_only,
+    false,
+    "Decode greedily with the target alone, one token per call, to compare "
+    "tokens and speed with speculative decoding.");
 
 namespace ptn {
+namespace {
+
+namespace cache = executorch::extension::llm::cache;
+
+using Clock = std::chrono::steady_clock;
+
+// get_logits_to_keep_mode's value for selected logits.
+constexpr const char* kLogitsToKeepModeKey = "get_logits_to_keep_mode";
+constexpr int64_t kSelectedLogits = 2;
+// The target's outputs: its logits, then its taps.
+constexpr size_t kFirstTap = 1;
+
+// kv_cache_in_half, naming `flag` when `value` is none of its choices.
+bool kv_half(const char* flag, const std::string& value, bool default_half) {
+  if (value != "auto" && value != "fp32" && value != "fp16") {
+    throw std::invalid_argument(
+        std::string(flag) + " must be auto, fp32 or fp16");
+  }
+  return kv_cache_in_half(value, default_half);
+}
+
+double elapsed_ms(Clock::time_point start) {
+  return std::chrono::duration<double, std::milli>(Clock::now() - start)
+      .count();
+}
+
+size_t argmax(const float* row, int64_t n) {
+  return static_cast<size_t>(std::max_element(row, row + n) - row);
+}
+
+// The top logit minus the runner-up.
+double margin(const float* row, int64_t n) {
+  float first = -std::numeric_limits<float>::infinity();
+  float second = first;
+  for (int64_t i = 0; i < n; ++i) {
+    if (row[i] > first) {
+      second = first;
+      first = row[i];
+    } else if (row[i] > second) {
+      second = row[i];
+    }
+  }
+  return static_cast<double>(first) - static_cast<double>(second);
+}
+
+// The target package on one engine, over its single-sequence off-graph cache.
+class Target {
+ public:
+  Target(EngineHost& host, const char* cache_backend_id, bool half_default)
+      : package_{std::make_shared<const Package>(Package::load(FLAGS_target))} {
+    const ByteSpan bytes = package_->program_bytes();
+    program_ = std::make_shared<const Program>(
+        Program::load(bytes.data(), bytes.size()));
+    const Method& method = program_->get_method(FLAGS_target_method);
+    const std::optional<cache::CacheGeometry> geometry =
+        offgraph_cache_geometry(method, *package_);
+    if (!geometry) {
+      throw std::runtime_error(
+          "the target attends no off-graph cache; export it with one");
+    }
+    max_chunk_ = max_step_tokens(method);
+    cache::CacheConfig cfg;
+    cfg.capacity = FLAGS_max_seq_length;
+    cfg.kv_dtype = static_cast<int>(
+        kv_half("--target_kv_dtype", FLAGS_target_kv_dtype, half_default)
+            ? ScalarType::Half
+            : ScalarType::Float);
+    cfg.max_write = max_chunk_;
+    auto built = cache::CacheFactory::global().build(
+        cache_backend_id, cache::kind::kSingle, *geometry, cfg);
+    if (!built.ok()) {
+      throw std::runtime_error("failed to build the target's KV cache");
+    }
+    kv_ = built.get();
+    control_ = kv_->as<cache::SequenceControl>();
+    guard_ = std::make_unique<cache::InstallGuard>(kv_);
+    executorch::runtime::BackendOptions<1> options;
+    const char* key = nullptr;
+    if (control_ == nullptr ||
+        guard_->set_option(options) != executorch::runtime::Error::Ok ||
+        options.get_option(cache::kCacheKeyOption, key) !=
+            executorch::runtime::Error::Ok) {
+      throw std::runtime_error("failed to publish the target's KV cache");
+    }
+    context_ = host.create_context_with_options(
+        program_,
+        package_,
+        EngineContextOptions{{cache::kCacheKeyOption, key}});
+  }
+
+  // The values the target's llm annotations name `names` in its method.
+  // Throws when the target cannot pair with a draft: without selected logits,
+  // or without llm annotations naming each of them as a value.
+  std::vector<std::string> annotated_values(
+      const std::vector<std::string>& names) const {
+    if (package_->metadata_int(kLogitsToKeepModeKey) != kSelectedLogits) {
+      throw std::runtime_error(
+          "the target pairs with no draft: it returns no selected logits");
+    }
+    const Method& method = program_->get_method(FLAGS_target_method);
+    std::vector<std::string> values;
+    try {
+      const Annotations annotations(*package_, "llm", kLlmAnnotationsVersion);
+      for (const std::string& name : names) {
+        const AnnotatedValue value = annotations.resolve(method, name);
+        if (!value.data_key.empty()) {
+          throw std::runtime_error(name + " names a weight");
+        }
+        values.push_back(method.graph.value(value.value_id).name);
+      }
+    } catch (const std::runtime_error& error) {
+      throw std::runtime_error(
+          std::string("the target pairs with no draft: ") + error.what());
+    }
+    return values;
+  }
+
+  // The target as the base a draft imports constants from.
+  ImportBase import_base() const {
+    return {package_, program_, FLAGS_target_method};
+  }
+
+  // Compiles the method alone, or with `taps` as extra outputs.
+  void compile(const std::vector<std::string>& taps) {
+    if (taps.empty()) {
+      executable_ = context_->compile(FLAGS_target_method);
+    } else {
+      MethodRewrite rewrite;
+      rewrite.taps = taps;
+      PreparedExecutable prepared =
+          context_->prepare(FLAGS_target_method, rewrite);
+      executable_ = std::move(prepared.executable);
+    }
+    if (executable_->num_inputs() != 3 ||
+        executable_->num_outputs() != 1 + taps.size()) {
+      throw std::runtime_error(
+          "the target method must take tokens, positions and the rows whose "
+          "logits to return, and return the logits");
+    }
+    tap_count_ = taps.size();
+    // Before any resize, output sizes are the serialized upper bounds.
+    if (!taps.empty()) {
+      const std::vector<int64_t> tap_sizes =
+          executable_->output_sizes(kFirstTap);
+      if (tap_sizes.empty()) {
+        throw std::runtime_error("the target's taps must be tensors of rows");
+      }
+      tap_width_ = tap_sizes.back();
+    }
+  }
+
+  EngineExecutable& executable() {
+    return *executable_;
+  }
+  size_t tap_count() const {
+    return tap_count_;
+  }
+  int64_t tap_width() const {
+    return tap_width_;
+  }
+
+  int64_t max_chunk() const {
+    return max_chunk_;
+  }
+  int64_t vocab() const {
+    return vocab_;
+  }
+  int capacity() const {
+    return control_->capacity();
+  }
+  void rewind(int position) {
+    if (!control_->rewind(position)) {
+      throw std::runtime_error("failed to rewind the target's KV cache");
+    }
+  }
+
+  // Runs `tokens` from `start`, leaving the logits of `rows` in `logits`
+  // ([rows, vocab]); the taps stay with the executable.
+  void run(
+      const std::vector<int64_t>& tokens,
+      int64_t start,
+      const std::vector<int64_t>& rows,
+      std::vector<float>& logits) {
+    const auto n = static_cast<int64_t>(tokens.size());
+    std::vector<int64_t> positions(static_cast<size_t>(n));
+    std::iota(positions.begin(), positions.end(), start);
+    executable_->resize_input(0, {1, n});
+    executable_->set_input(0, tokens.data(), tokens.size(), kLong);
+    executable_->resize_input(1, {n});
+    executable_->set_input(1, positions.data(), positions.size(), kLong);
+    executable_->resize_input(2, {static_cast<int64_t>(rows.size())});
+    executable_->set_input(2, rows.data(), rows.size(), kLong);
+    executable_->execute();
+    const std::vector<int64_t> logit_sizes = executable_->output_sizes(0);
+    if (logit_sizes.empty()) {
+      throw std::runtime_error("the target's logits must be rows");
+    }
+    vocab_ = logit_sizes.back();
+    logits.resize(rows.size() * static_cast<size_t>(vocab_));
+    executable_->get_output(0, logits.data(), logits.size(), kFloat);
+  }
+
+ private:
+  std::shared_ptr<const Package> package_;
+  std::shared_ptr<const Program> program_;
+  std::shared_ptr<cache::Cache> kv_;
+  cache::SequenceControl* control_ = nullptr;
+  std::unique_ptr<cache::InstallGuard> guard_;
+  std::unique_ptr<EngineContext> context_;
+  std::unique_ptr<EngineExecutable> executable_;
+  int max_chunk_ = 0;
+  int64_t vocab_ = 0;
+  size_t tap_count_ = 0;
+  int64_t tap_width_ = 0;
+};
+
+// The target's taps of its latest call as the draft's context rows, copied
+// through host memory, each tap in its columns of a row.
+class Taps {
+ public:
+  explicit Taps(Target& target) : target_{target} {}
+
+  // Reads the latest call's taps into host memory.
+  void collect() {
+    const int64_t tap_width = target_.tap_width();
+    const auto taps = static_cast<int64_t>(target_.tap_count());
+    const std::vector<int64_t> sizes =
+        target_.executable().output_sizes(kFirstTap);
+    const int64_t count =
+        std::accumulate(
+            sizes.begin(), sizes.end(), int64_t{1}, std::multiplies<>()) /
+        tap_width;
+    std::vector<float> tap(static_cast<size_t>(count * tap_width));
+    host_.resize(static_cast<size_t>(count * tap_width * taps));
+    for (int64_t t = 0; t < taps; ++t) {
+      target_.executable().get_output(
+          kFirstTap + t, tap.data(), tap.size(), kFloat);
+      for (int64_t row = 0; row < count; ++row) {
+        std::copy_n(
+            tap.data() + row * tap_width,
+            tap_width,
+            host_.data() + (row * taps + t) * tap_width);
+      }
+    }
+  }
+
+  // An owner whose context is rows [first, first + count) of the latest call.
+  DFlashDraft::Owner
+  owner(int32_t seq, int64_t first, int64_t count, uint64_t anchor) const {
+    const int64_t width =
+        target_.tap_width() * static_cast<int64_t>(target_.tap_count());
+    return {
+        .seq = seq,
+        .context = host_.data() + first * width,
+        .context_count = count,
+        .anchor = anchor};
+  }
+
+ private:
+  Target& target_;
+  std::vector<float> host_;
+};
+
+struct Stats {
+  // Each generated token's margin.
+  std::vector<double> margins;
+  double prompt_ms = 0.0;
+  double draft_ms = 0.0;
+  double verify_ms = 0.0;
+  size_t steps = 0;
+  size_t accepted = 0;
+  // Calls of the target alone in speculative decoding, without a draft step:
+  // where the draft cannot hold the context, or the target cannot verify a
+  // whole draft.
+  size_t alone = 0;
+  double alone_ms = 0.0;
+};
+
+// Runs `prompt` through the target in chunks and returns its first token.
+// After each chunk, `on_chunk` gets the chunk's token count and whether it is
+// the last.
+uint64_t prefill(
+    Target& target,
+    const std::vector<int64_t>& prompt,
+    const std::function<void(int64_t, bool)>& on_chunk,
+    Stats& stats) {
+  std::vector<float> logits;
+  for (size_t offset = 0; offset < prompt.size();
+       offset += static_cast<size_t>(target.max_chunk())) {
+    const size_t end = std::min(
+        prompt.size(), offset + static_cast<size_t>(target.max_chunk()));
+    const std::vector<int64_t> chunk(
+        prompt.begin() + static_cast<std::ptrdiff_t>(offset),
+        prompt.begin() + static_cast<std::ptrdiff_t>(end));
+    target.run(
+        chunk,
+        static_cast<int64_t>(offset),
+        {static_cast<int64_t>(chunk.size()) - 1},
+        logits);
+    if (on_chunk) {
+      on_chunk(static_cast<int64_t>(chunk.size()), end == prompt.size());
+    }
+  }
+  stats.margins.push_back(margin(logits.data(), target.vocab()));
+  return argmax(logits.data(), target.vocab());
+}
+
+std::vector<uint64_t> decode_target_only(
+    Target& target,
+    const std::vector<int64_t>& prompt,
+    const std::unordered_set<uint64_t>& eos,
+    Stats& stats) {
+  const Clock::time_point start = Clock::now();
+  std::vector<uint64_t> out = {prefill(target, prompt, nullptr, stats)};
+  stats.prompt_ms = elapsed_ms(start);
+  if (FLAGS_max_new_tokens == 0) {
+    return {};
+  }
+  std::vector<float> logits;
+  auto position = static_cast<int64_t>(prompt.size());
+  const Clock::time_point decode = Clock::now();
+  while (out.size() < static_cast<size_t>(FLAGS_max_new_tokens) &&
+         !eos.contains(out.back()) && position < target.capacity()) {
+    target.run({static_cast<int64_t>(out.back())}, position++, {0}, logits);
+    out.push_back(argmax(logits.data(), target.vocab()));
+    stats.margins.push_back(margin(logits.data(), target.vocab()));
+    ++stats.steps;
+  }
+  stats.verify_ms = elapsed_ms(decode);
+  return out;
+}
+
+std::vector<uint64_t> decode_speculative(
+    Target& target,
+    Taps& taps,
+    DFlashDraft& draft,
+    const std::vector<int64_t>& prompt,
+    const std::unordered_set<uint64_t>& eos,
+    Stats& stats) {
+  const int64_t block = draft.block_size();
+  const int64_t proposals =
+      FLAGS_draft_proposals > 0 ? FLAGS_draft_proposals : block - 1;
+  if (FLAGS_draft_proposals < 0 || proposals >= block) {
+    throw std::invalid_argument(
+        "--draft_proposals must be 0 to the draft's block size - 1, for a "
+        "block of " +
+        std::to_string(block));
+  }
+  // A verify writes the anchor and every proposal in one target call, which
+  // the target's widest call, the write window of its cache, must hold.
+  if (1 + proposals > target.max_chunk()) {
+    throw std::invalid_argument(
+        std::to_string(proposals) + " proposals need target calls of " +
+        std::to_string(1 + proposals) +
+        " tokens; the target's widest call, its cache's write window, is " +
+        std::to_string(target.max_chunk()) + ": lower --draft_proposals");
+  }
+  const int32_t seq = draft.seq_new();
+  // The rows of the target's latest call the draft has yet to read.
+  int64_t fresh_first = 0;
+  int64_t fresh_rows = 0;
+  // Once the draft misses a row of context, it drafts no more.
+  bool drafting = true;
+  // Feeds the draft rows of a prefill chunk through calls whose proposals
+  // are dropped: all of a chunk but the last, and of the last chunk all but
+  // the final max_context() rows, which the first draft step reads.
+  const auto feed = [&](int64_t rows, bool last) {
+    taps.collect();
+    int64_t first = 0;
+    const int64_t keep = last ? std::min(rows, draft.max_context()) : 0;
+    while (drafting && rows - first > keep) {
+      const int64_t count = std::min(rows - first - keep, draft.max_context());
+      const DFlashDraft::Owner owner =
+          taps.owner(seq, first, count, draft.mask_token());
+      drafting = draft.can_draft({owner}, 1);
+      if (drafting) {
+        draft.step({owner}, 1);
+      }
+      first += count;
+    }
+    fresh_first = first;
+    fresh_rows = rows - first;
+  };
+  const Clock::time_point start = Clock::now();
+  std::vector<uint64_t> out = {prefill(target, prompt, feed, stats)};
+  stats.prompt_ms = elapsed_ms(start);
+  if (FLAGS_max_new_tokens == 0) {
+    return {};
+  }
+  auto position = static_cast<int64_t>(prompt.size());
+  const auto limit = static_cast<size_t>(FLAGS_max_new_tokens);
+  std::vector<float> logits;
+  const auto done = [&] {
+    return out.size() >= limit || eos.contains(out.back());
+  };
+  while (!done()) {
+    const uint64_t anchor = out.back();
+    const DFlashDraft::Owner owner =
+        taps.owner(seq, fresh_first, fresh_rows, anchor);
+    drafting =
+        drafting && draft.can_draft({owner}, static_cast<int>(proposals));
+    if (!drafting || position + 1 + proposals > target.capacity()) {
+      // The draft cannot hold the context, or there is no room to verify a
+      // whole draft: the target goes on alone.
+      if (position >= target.capacity()) {
+        break;
+      }
+      const Clock::time_point call = Clock::now();
+      target.run({static_cast<int64_t>(anchor)}, position++, {0}, logits);
+      out.push_back(argmax(logits.data(), target.vocab()));
+      stats.margins.push_back(margin(logits.data(), target.vocab()));
+      stats.alone_ms += elapsed_ms(call);
+      ++stats.alone;
+      drafting = false;
+      continue;
+    }
+    Clock::time_point phase = Clock::now();
+    const DFlashDraft::Proposal proposal =
+        draft.step({owner}, static_cast<int>(proposals)).front();
+    const std::vector<int64_t> path = proposal.greedy_path();
+    stats.draft_ms += elapsed_ms(phase);
+
+    phase = Clock::now();
+    std::vector<int64_t> tokens = {static_cast<int64_t>(anchor)};
+    tokens.insert(tokens.end(), path.begin(), path.end());
+    std::vector<int64_t> verify_rows(tokens.size());
+    std::iota(verify_rows.begin(), verify_rows.end(), 0);
+    target.run(tokens, position, verify_rows, logits);
+    // Row i holds the target's token after tokens[0, i].
+    std::vector<int64_t> choices;
+    choices.reserve(tokens.size());
+    for (size_t row = 0; row < tokens.size(); ++row) {
+      choices.push_back(static_cast<int64_t>(argmax(
+          logits.data() + row * static_cast<size_t>(target.vocab()),
+          target.vocab())));
+    }
+    const size_t accepted = greedy_accepts(path, choices);
+    // Keep the anchor and the accepted tokens; drop the rejected ones.
+    const auto kept = static_cast<int64_t>(accepted) + 1;
+    target.rewind(static_cast<int>(position + kept));
+    taps.collect();
+    fresh_first = 0;
+    fresh_rows = kept;
+    position += kept;
+    stats.verify_ms += elapsed_ms(phase);
+    ++stats.steps;
+    stats.accepted += accepted;
+    const auto row_margin = [&](size_t row) {
+      return margin(
+          logits.data() + row * static_cast<size_t>(target.vocab()),
+          target.vocab());
+    };
+    for (size_t i = 0; i < accepted && !done(); ++i) {
+      out.push_back(static_cast<uint64_t>(path[i]));
+      stats.margins.push_back(row_margin(i));
+    }
+    if (!done()) {
+      out.push_back(static_cast<uint64_t>(choices.at(accepted)));
+      stats.margins.push_back(row_margin(accepted));
+    }
+  }
+  return out;
+}
+
+// Comma-separated token IDs, in order, each digits only as parse_token_ids
+// takes them.
+std::vector<int64_t> parse_ids(const std::string& text) {
+  std::vector<int64_t> ids;
+  size_t begin = 0;
+  while (begin <= text.size()) {
+    const size_t end = std::min(text.find(',', begin), text.size());
+    const std::string item = text.substr(begin, end - begin);
+    if (item.empty() || !std::isdigit(static_cast<unsigned char>(item[0]))) {
+      throw std::invalid_argument("invalid token ID: " + item);
+    }
+    size_t parsed = 0;
+    const long long id = std::stoll(item, &parsed);
+    if (parsed != item.size()) {
+      throw std::invalid_argument("invalid token ID: " + item);
+    }
+    ids.push_back(id);
+    begin = end + 1;
+  }
+  return ids;
+}
+
+} // namespace
 
 // cppcheck-suppress unusedFunction
 int run_dflash(
     const std::function<std::unique_ptr<EngineHost>()>& make_host,
     const char* cache_backend_id,
     bool half_kv_cache) {
-  if (FLAGS_draft.empty()) {
+  if (FLAGS_draft.empty() && !FLAGS_target_only) {
     std::fprintf(stderr, "error: --draft is required\n");
     return 1;
   }
   try {
     const std::unique_ptr<EngineHost> host = make_host();
-    ImportBase base;
-    if (!FLAGS_target.empty()) {
-      base.package =
-          std::make_shared<const Package>(Package::load(FLAGS_target));
-      const ByteSpan bytes = base.package->program_bytes();
-      base.program = std::make_shared<const Program>(
-          Program::load(bytes.data(), bytes.size()));
-      base.method = "forward";
-    }
-    const std::unique_ptr<DFlashDraft> draft = DFlashDraft::load(
-        *host,
-        FLAGS_draft,
-        cache_backend_id,
-        FLAGS_draft_kv_capacity,
-        kv_cache_in_half(FLAGS_draft_kv_dtype, half_kv_cache),
-        base);
     std::printf(
         "engine:    %s on %s\n",
         host->name().c_str(),
         host->device_name().c_str());
-    std::printf(
-        "draft:     block %lld, top-k %lld, %zu target taps\n",
-        static_cast<long long>(draft->block_size()),
-        static_cast<long long>(draft->top_k()),
-        draft->target_taps().size());
+    if (FLAGS_max_new_tokens < 0) {
+      throw std::invalid_argument("--max_new_tokens must not be negative");
+    }
+    const bool draft_half =
+        kv_half("--draft_kv_dtype", FLAGS_draft_kv_dtype, half_kv_cache);
     if (!FLAGS_verify_draft_samples.empty()) {
+      if (FLAGS_draft.empty()) {
+        throw std::invalid_argument("--verify_draft_samples needs --draft");
+      }
+      ImportBase base;
+      if (!FLAGS_target.empty()) {
+        base.package =
+            std::make_shared<const Package>(Package::load(FLAGS_target));
+        const ByteSpan bytes = base.package->program_bytes();
+        base.program = std::make_shared<const Program>(
+            Program::load(bytes.data(), bytes.size()));
+        base.method = FLAGS_target_method;
+      }
+      const std::unique_ptr<DFlashDraft> draft = DFlashDraft::load(
+          *host,
+          FLAGS_draft,
+          cache_backend_id,
+          FLAGS_draft_kv_capacity,
+          draft_half,
+          base);
       const size_t failed =
           draft->verify_samples(FLAGS_verify_draft_samples, stdout);
       return failed == 0 ? 0 : 1;
     }
-    std::fprintf(stderr, "error: nothing to do: pass --verify_draft_samples\n");
-    return 1;
+    if (FLAGS_target.empty() || FLAGS_prompt_tokens.empty()) {
+      std::fprintf(
+          stderr,
+          "error: pass --target and --prompt_tokens, or --verify_draft_samples\n");
+      return 1;
+    }
+    Target target(*host, cache_backend_id, half_kv_cache);
+    std::unique_ptr<DFlashDraft> draft;
+    std::unique_ptr<Taps> taps;
+    if (!FLAGS_target_only) {
+      const DFlashTargetRequirements requirements =
+          DFlashDraft::target_requirements(FLAGS_draft);
+      target.compile(target.annotated_values(requirements.taps));
+      draft = DFlashDraft::load(
+          *host,
+          FLAGS_draft,
+          cache_backend_id,
+          FLAGS_draft_kv_capacity,
+          draft_half,
+          target.import_base());
+      if (target.tap_width() * static_cast<int64_t>(target.tap_count()) !=
+          draft->context_width()) {
+        throw std::runtime_error(
+            "the target taps " + std::to_string(target.tap_count()) + " x " +
+            std::to_string(target.tap_width()) +
+            " values a token; the draft reads " +
+            std::to_string(draft->context_width()));
+      }
+      taps = std::make_unique<Taps>(target);
+      std::printf(
+          "draft:     block %lld, top-k %lld, %zu target taps\n",
+          static_cast<long long>(draft->block_size()),
+          static_cast<long long>(draft->top_k()),
+          draft->target_taps().size());
+    } else {
+      target.compile({});
+    }
+    const std::vector<int64_t> prompt = parse_ids(FLAGS_prompt_tokens);
+    if (prompt.empty() ||
+        static_cast<int>(prompt.size()) >= FLAGS_max_seq_length) {
+      throw std::invalid_argument("the prompt must fit --max_seq_length");
+    }
+    const std::unordered_set<uint64_t> eos = FLAGS_eos_ids.empty()
+        ? std::unordered_set<uint64_t>{}
+        : parse_token_ids(FLAGS_eos_ids);
+    Stats stats;
+    const std::vector<uint64_t> tokens = FLAGS_target_only
+        ? decode_target_only(target, prompt, eos, stats)
+        : decode_speculative(target, *taps, *draft, prompt, eos, stats);
+    std::printf("tokens:   ");
+    for (const uint64_t token : tokens) {
+      std::printf(" %llu", static_cast<unsigned long long>(token));
+    }
+    std::printf("\n");
+    if (FLAGS_print_margins) {
+      std::printf("margins:  ");
+      for (const double m : stats.margins) {
+        std::printf(" %.4f", m);
+      }
+      std::printf("\n");
+    }
+    const double decode_ms = stats.draft_ms + stats.verify_ms + stats.alone_ms;
+    // The first token comes from the prompt.
+    const size_t decoded = tokens.empty() ? 0 : tokens.size() - 1;
+    const size_t target_calls = stats.steps + stats.alone;
+    std::printf(
+        "prompt:    %zu tokens in %.3f ms\n", prompt.size(), stats.prompt_ms);
+    std::printf(
+        "decode:    %zu tokens in %.3f ms (%.2f tokens/s) over %zu target "
+        "calls\n",
+        decoded,
+        decode_ms,
+        decode_ms > 0 ? 1000.0 * static_cast<double>(decoded) / decode_ms : 0.0,
+        target_calls);
+    if (!FLAGS_target_only) {
+      std::printf(
+          "dflash:    %.2f draft tokens accepted per step (%.2f tokens a "
+          "target call), draft %.3f ms, verify %.3f ms\n",
+          stats.steps ? static_cast<double>(stats.accepted) /
+                  static_cast<double>(stats.steps)
+                      : 0.0,
+          target_calls
+              ? static_cast<double>(decoded) / static_cast<double>(target_calls)
+              : 0.0,
+          stats.draft_ms,
+          stats.verify_ms);
+      std::printf(
+          "alone:     %zu target calls without a draft step in %.3f ms\n",
+          stats.alone,
+          stats.alone_ms);
+    }
+    return 0;
   } catch (const std::exception& error) {
     std::fprintf(stderr, "error: %s\n", error.what());
     return 2;
