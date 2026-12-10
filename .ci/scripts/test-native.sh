@@ -7,10 +7,11 @@
 
 set -euxo pipefail
 
-component="${1:?Usage: test-native.sh <runtime|cpu|ggml-cpu|ggml-cuda|ggml-rocm|vulkan> [cmake options]}"
+component="${1:?Usage: test-native.sh <runtime|cpu|ggml-cpu|ggml-cuda|ggml-rocm|ggml-metal|vulkan> [cmake options]}"
 shift
 build_dir="cmake-out/native-${component}"
-build_jobs="${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}"
+# macOS has no nproc.
+build_jobs="${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc 2>/dev/null || sysctl -n hw.ncpu)}"
 cmake_args=()
 targets=()
 test_regex=""
@@ -75,6 +76,16 @@ case "${component}" in
       -DCMAKE_C_COMPILER="${rocm_llvm}/clang"
       -DCMAKE_CXX_COMPILER="${rocm_llvm}/clang++"
       -DCMAKE_HIP_COMPILER="${rocm_llvm}/clang++"
+    )
+    targets+=(run_hf_llm_ggml)
+    ;;
+  ggml-metal)
+    cmake_args+=(
+      -DEXECUTORCH_BUILD_NATIVE_GGML=ON
+      -DEXECUTORCH_BUILD_NATIVE_LLM_RUNNER=ON
+      -DGGML_NATIVE=OFF
+      -DGGML_METAL=ON
+      -DGGML_METAL_EMBED_LIBRARY=ON
     )
     targets+=(run_hf_llm_ggml)
     ;;
