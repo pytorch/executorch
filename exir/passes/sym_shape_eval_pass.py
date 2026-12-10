@@ -6,11 +6,11 @@
 
 # pyre-unsafe
 
-from typing import Callable, List, Optional
+import math
+from typing import Any, Callable, Dict, List, Optional
 
 import torch
 import torch.utils._pytree as pytree
-
 from executorch.exir._warnings import deprecated
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import PassBase, PassResult
@@ -21,7 +21,8 @@ from executorch.exir.sym_util import (
     eval_upper_bound,
 )
 from executorch.exir.tensor import TensorSpec
-from torch.fx import GraphModule
+from torch.fx import GraphModule, Node
+from torch.utils._sympy.value_ranges import ValueRanges
 
 upper_bound_shape_inference_table = {}
 
@@ -38,6 +39,12 @@ def register_upper_bound_inference(fn):
 @register_upper_bound_inference(torch.ops.aten.nonzero.default)
 def nonzero(args, kwargs) -> List[Optional[int]]:
     return [eval_expr(args[0].numel()), len(args[0].shape)]
+
+
+@register_upper_bound_inference(exir_ops.edge.aten.masked_select.default)
+@register_upper_bound_inference(torch.ops.aten.masked_select.default)
+def masked_select(args, kwargs) -> List[Optional[int]]:
+    return [math.prod(torch.broadcast_shapes(args[0].shape, args[1].shape))]
 
 
 @register_upper_bound_inference(exir_ops.edge.aten.index.Tensor)
@@ -259,6 +266,39 @@ class HintBasedSymShapeEvalPass(PassBase):
         return PassResult(graph_module, True)
 
 
+_MASKED_SELECT_OPS = (
+    exir_ops.edge.aten.masked_select.default,
+    torch.ops.aten.masked_select.default,
+    torch.ops.aten.masked_select.out,
+)
+
+
+def _masked_select_upper_bound(
+    node: Node,
+    budget: EnumerationBudget,
+    var_to_range: Dict[Any, ValueRanges],
+) -> Optional[int]:
+    """Compute the broadcast-aware element upper bound for aten.masked_select."""
+    if len(node.args) < 2:
+        return None
+    self_arg, mask_arg = node.args[0], node.args[1]
+    if not isinstance(self_arg, Node) or not isinstance(mask_arg, Node):
+        return None
+    self_spec = self_arg.meta.get("spec")
+    mask_spec = mask_arg.meta.get("spec")
+    if not isinstance(self_spec, TensorSpec) or not isinstance(mask_spec, TensorSpec):
+        return None
+    self_shape = [
+        eval_upper_bound(s, budget=budget, var_to_range=var_to_range)
+        for s in self_spec.shape
+    ]
+    mask_shape = [
+        eval_upper_bound(s, budget=budget, var_to_range=var_to_range)
+        for s in mask_spec.shape
+    ]
+    return math.prod(torch.broadcast_shapes(self_shape, mask_shape))
+
+
 class ConstraintBasedSymShapeEvalPass(PassBase):
     """
     If we enable dynamic shape tracing, a tensor's shape may become a symbolic
@@ -283,20 +323,44 @@ class ConstraintBasedSymShapeEvalPass(PassBase):
 
     def call(self, graph_module: GraphModule):
         budget = EnumerationBudget(self.enumeration_budget)
+        var_to_range_overrides: Dict[Any, ValueRanges] = {}
         for subgm in graph_module.modules():
             if not isinstance(subgm, GraphModule):
                 continue
             for node in subgm.graph.nodes:
+                if node.op == "call_function" and node.target in _MASKED_SELECT_OPS:
+                    out_spec = node.meta.get("spec")
+                    if isinstance(out_spec, TensorSpec) and len(out_spec.shape) == 1:
+                        out_bound = _masked_select_upper_bound(
+                            node, budget, var_to_range_overrides
+                        )
+                        sym = out_spec.shape[0]
+                        if (
+                            out_bound is not None
+                            and isinstance(sym, torch.SymInt)
+                            and sym.node.expr.is_Symbol
+                        ):
+                            # PyTorch's fake masked_select bounds by x.numel() (and falls back to
+                            # sys.maxsize - 1 when numel <= 2); override with broadcast numel.
+                            var_to_range_overrides[sym.node.expr] = ValueRanges(
+                                0, out_bound
+                            )
                 for spec in pytree.tree_flatten(node.meta.get("spec", []))[0]:
                     # Node for function like aten.sym_size does not have spec
                     if isinstance(spec, TensorSpec):
                         concrete_shape = [
-                            eval_upper_bound(s, budget=budget) for s in spec.shape
+                            eval_upper_bound(
+                                s, budget=budget, var_to_range=var_to_range_overrides
+                            )
+                            for s in spec.shape
                         ]
                         # Only shapes feed memory planning and serialization, and
                         # strides would take most of the enumeration time, so strides
                         # get no budget and are never enumerated.
-                        concrete_stride = [eval_upper_bound(s) for s in spec.stride]
+                        concrete_stride = [
+                            eval_upper_bound(s, var_to_range=var_to_range_overrides)
+                            for s in spec.stride
+                        ]
                         if any(not isinstance(s, int) for s in concrete_shape) or any(
                             not isinstance(s, int) for s in concrete_stride
                         ):

@@ -32,7 +32,6 @@ from executorch.exir.program._program import (
 )
 from executorch.exir.tracer import _default_decomposition_table
 from executorch.exir.verification.verifier import EXIREdgeDialectVerifier
-
 from executorch.extension.pybindings.portable_lib import (
     _load_for_executorch_from_buffer,
 )
@@ -40,7 +39,6 @@ from torch._export.verifier import SpecViolationError, Verifier
 from torch.export import Dim, export, ExportedProgram
 from torch.export._trace import _export
 from torch.fx.passes.infra.pass_manager import PassManager
-
 from torch.library import impl, Library
 from torch.nn import functional as F
 
@@ -1036,6 +1034,85 @@ class TestProgramManagers(unittest.TestCase):
             )
         except SpecViolationError:
             self.fail("Should not error out on linalg_vector_norm op")
+
+    def test_edge_dialect_masked_select(self):
+        class MaskedSelectModel(torch.nn.Module):
+            def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+                return torch.masked_select(x, mask)
+
+        inputs = (
+            torch.tensor([1.0, -1.0, 2.0, -3.0]),
+            torch.tensor([True, False, True, False]),
+        )
+        ep = export(MaskedSelectModel(), inputs, strict=True)
+        edge = to_edge(ep, compile_config=EdgeCompileConfig(_check_ir_validity=True))
+        self.assertEqual(
+            self._count_nodes(
+                edge.exported_program().graph_module,
+                [exir_ops.edge.aten.masked_select.default],
+            ),
+            1,
+        )
+        program = _load_for_executorch_from_buffer(edge.to_executorch().buffer)
+        torch.testing.assert_close(
+            program.forward(inputs)[0], MaskedSelectModel()(*inputs)
+        )
+
+        for mask in (
+            torch.tensor([True, True, True, True]),
+            torch.tensor([False, False, False, False]),
+        ):
+            test_inputs = (inputs[0], mask)
+            torch.testing.assert_close(
+                program.forward(test_inputs)[0], MaskedSelectModel()(*test_inputs)
+            )
+
+    def test_edge_dialect_masked_select_broadcast(self):
+        class MaskedSelectModel(torch.nn.Module):
+            def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+                return torch.masked_select(x, mask)
+
+        cases = (
+            (
+                torch.tensor([1.0, 2.0, 3.0]),
+                torch.tensor([[True, False, True], [False, True, False]]),
+                torch.ones((2, 3), dtype=torch.bool),
+            ),
+            (
+                torch.tensor([[1.0], [2.0]]),
+                torch.tensor([[True, False, True]]),
+                torch.ones((1, 3), dtype=torch.bool),
+            ),
+        )
+        for x, mask_export, mask_all_true in cases:
+            ep = export(MaskedSelectModel(), (x, mask_export), strict=True)
+            edge = to_edge(
+                ep, compile_config=EdgeCompileConfig(_check_ir_validity=True)
+            )
+            program = _load_for_executorch_from_buffer(edge.to_executorch().buffer)
+            torch.testing.assert_close(
+                program.forward((x, mask_all_true))[0],
+                MaskedSelectModel()(x, mask_all_true),
+            )
+
+    def test_edge_dialect_masked_select_small_inputs(self):
+        class MaskedSelectModel(torch.nn.Module):
+            def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+                return torch.masked_select(x, mask)
+
+        cases = (
+            (torch.tensor([1.0]), torch.tensor([True])),
+            (torch.tensor([1.0, 2.0]), torch.tensor([True, False])),
+        )
+        for x, mask in cases:
+            ep = export(MaskedSelectModel(), (x, mask), strict=True)
+            edge = to_edge(
+                ep, compile_config=EdgeCompileConfig(_check_ir_validity=True)
+            )
+            program = _load_for_executorch_from_buffer(edge.to_executorch().buffer)
+            torch.testing.assert_close(
+                program.forward((x, mask))[0], MaskedSelectModel()(x, mask)
+            )
 
     @staticmethod
     def _count_nodes(graph_module, targets):
