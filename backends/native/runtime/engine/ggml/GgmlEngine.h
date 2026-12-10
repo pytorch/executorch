@@ -174,6 +174,17 @@ class GgmlEngineHost final : public EngineHost {
       const EngineContextOptions& bindings,
       const EngineExecutionPolicy& policy) override;
 
+  // Shares constants another context of this host exported: a candidate whose
+  // local constant has the source's metadata and package bytes, and whose
+  // bindings would load exactly what the source holds (not, for example,
+  // under another dequantization option), uses the source's tensor; the
+  // others load from `package`, or throw under SharePolicy::kRequired.
+  std::unique_ptr<EngineContext> create_context_sharing_constants(
+      std::shared_ptr<const Program> program,
+      std::shared_ptr<const Package> package,
+      const EngineContextOptions& options,
+      SharedConstantCandidates candidates) override;
+
   std::unique_ptr<GgmlEngineContext> create_ggml_context(
       std::shared_ptr<const Program> program,
       std::shared_ptr<const Package> package,
@@ -197,7 +208,18 @@ class GgmlEngineContext final : public EngineContext {
  public:
   ~GgmlEngineContext() override;
 
+  // Lends constants that are self-contained, a plain or packed (GGUF) tensor,
+  // and that this context loaded itself; one whose values depend on other
+  // constants, such as an AffineGroup weight and its scales, is refused, and
+  // one used from another context's storage is lent only by that context.
+  std::shared_ptr<const SharedConstants> export_constants(
+      const std::vector<std::string>& data_keys) const override;
+  std::vector<std::string> shared_constant_keys() const override;
+
   size_t materialized_constant_bytes() const;
+  // Bytes of the distinct constants bound to another context's storage
+  // rather than loaded; materialized_constant_bytes() excludes them.
+  size_t deduped_constant_bytes() const;
   // Constant bytes copied onto the heap on their way into ggml buffers, rather
   // than read in place from the package.
   size_t heap_copied_constant_bytes() const;
@@ -221,7 +243,9 @@ class GgmlEngineContext final : public EngineContext {
       std::shared_ptr<const Package> package,
       GgmlEngineOptions options,
       std::shared_ptr<executorch::extension::llm::cache::Cache> cache,
-      GgmlKvCache kv_cache);
+      GgmlKvCache kv_cache,
+      const void* host);
+  void share_constants(const SharedConstantCandidates& candidates);
 
   std::unique_ptr<EngineExecutable> compile_method(
       const Method& method) override;

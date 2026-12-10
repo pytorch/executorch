@@ -22,10 +22,50 @@ struct Method;
 class Package;
 class Program;
 
+// Rows of one dtype that executables of an engine host write outputs into and
+// read inputs from inside the engine, without copies through the caller.
+// Mutable state shared by every executable bound to it: the caller serializes
+// those executables, whatever their contexts, as if they shared one context,
+// and an execute sees the writes of every execute run before it. Within one
+// execute every input reads the rows as they were before it, and outputs
+// write after all reads; outputs of one execute must write disjoint rows or
+// columns, or the overlap holds unspecified values. Must not outlive the
+// EngineHost that created it. Engine-specific; see
+// EngineHost::create_rows_buffer.
+class RowsBuffer {
+ public:
+  RowsBuffer(const RowsBuffer&) = delete;
+  RowsBuffer& operator=(const RowsBuffer&) = delete;
+  RowsBuffer(RowsBuffer&&) = delete;
+  RowsBuffer& operator=(RowsBuffer&&) = delete;
+  virtual ~RowsBuffer();
+
+  // The engine host that created it. An engine binds only rows buffers its
+  // own host created, which identifies their type in builds without RTTI.
+  const void* host() const {
+    return host_;
+  }
+
+ protected:
+  explicit RowsBuffer(const void* host) : host_(host) {}
+
+ private:
+  const void* host_;
+};
+
+// Rows `first_row` to `first_row + rows` of a RowsBuffer, where `rows` is a
+// non-negative count.
+struct RowRange {
+  int64_t first_row = 0;
+  int64_t rows = 0;
+};
+
 // A backend-compiled region of a Method. Full delegation produces one per
 // Method; partitioning may produce several. Not thread-safe or re-entrant.
 // Executables from the same context may alias mutable state and must be
-// serialized; executables from different contexts may run concurrently.
+// serialized; executables from different contexts may run concurrently,
+// unless bound to the same caller-owned state, such as a KV cache option or a
+// RowsBuffer.
 class EngineExecutable {
  protected:
   EngineExecutable() = default;
@@ -67,10 +107,119 @@ class EngineExecutable {
   // zero. Only meaningful after an execute().
   virtual void
   get_output(size_t i, void* data, size_t numel, ScalarType dst_dtype) = 0;
+
+  // Each later execute writes output i, as rows of its last dimension, into
+  // `buffer` from row `first_row` and column `first_column` instead of
+  // returning it through get_output, so outputs may fill one buffer's rows
+  // side by side; a null buffer restores get_output. An execute writes the
+  // columns the output computes from `first_column`: one computing fewer than
+  // its declared width leaves the rest of the rows unchanged, and one
+  // computing more throws std::runtime_error. The call itself throws
+  // std::invalid_argument for a buffer of another host or not of Float rows,
+  // a first row outside the buffer, or a first column from which the output's
+  // rows do not fit. While output i is bound, get_output(i) throws
+  // std::logic_error, and an execute that would write past the buffer's last
+  // row throws std::out_of_range. The default throws std::runtime_error, for
+  // engines without rows buffers: copy through get_output instead.
+  virtual void write_output_rows(
+      size_t i,
+      std::shared_ptr<RowsBuffer> buffer,
+      int64_t first_row,
+      int64_t first_column);
+
+  // Each later execute reads input i, at its current shape, from `ranges` of
+  // `buffer` in order, whose rows add up to the input's, until set_input or
+  // another call; a null buffer unbinds. Rows are those of the last
+  // dimension. The call itself throws std::invalid_argument for a buffer of
+  // another host, not of Float rows or of another width than the input's
+  // rows, an input that is not Float, and no ranges or one with a negative
+  // first row or row count or outside the buffer. An execute throws
+  // std::invalid_argument once the input is resized to another width,
+  // std::out_of_range when the ranges pass the buffer's end or their rows do
+  // not add up to the input's, and std::logic_error when a null buffer
+  // unbound the input and no set_input has given it values since. The default
+  // throws std::runtime_error: copy through set_input instead.
+  virtual void read_input_rows(
+      size_t i,
+      std::shared_ptr<const RowsBuffer> buffer,
+      std::vector<RowRange> ranges);
+};
+
+// Edits applied to a private copy of a Method before it compiles, naming SSA
+// values of its top-level graph.
+struct MethodRewrite {
+  // Values returned as extra user outputs, after the method's own and in this
+  // order, with every row. A tap of one of the method's own outputs returns
+  // it again.
+  std::vector<std::string> taps;
+};
+
+// The SSA names of an executable's inputs and user outputs, in the order its
+// set_input and get_output index them.
+struct PreparedSignature {
+  std::vector<std::string> inputs;
+  std::vector<std::string> outputs;
+};
+
+// What prepare() returns: the rewritten Method's executable and the names its
+// inputs and outputs are indexed by.
+struct PreparedExecutable {
+  std::unique_ptr<EngineExecutable> executable;
+  PreparedSignature signature;
+};
+
+// Immutable constants one context lends to other contexts of its host, by
+// data key. Holding it, or a context using one of them, keeps their device
+// storage alive, whichever context goes first; an engine may keep more of the
+// source's storage alive with them, such as the buffer they were loaded into.
+// Engine-specific; see EngineContext::export_constants.
+class SharedConstants {
+ public:
+  SharedConstants(const SharedConstants&) = delete;
+  SharedConstants& operator=(const SharedConstants&) = delete;
+  SharedConstants(SharedConstants&&) = delete;
+  SharedConstants& operator=(SharedConstants&&) = delete;
+  virtual ~SharedConstants();
+
+  // The engine host that lent them. An engine reads only constants its own
+  // host lent, which identifies their type in builds without RTTI.
+  const void* host() const {
+    return host_;
+  }
+
+ protected:
+  explicit SharedConstants(const void* host) : host_(host) {}
+
+ private:
+  const void* host_;
+};
+
+// A constant of the new context, `local_key`, that may use the storage
+// `source_key` names in a SharedConstants instead of loading its own copy.
+struct ShareCandidate {
+  std::string local_key;
+  std::string source_key;
+};
+
+enum class SharePolicy {
+  // Share each candidate the engine proves identical, in content, metadata
+  // and how it loads; load the others from the context's own package.
+  kIfIdentical,
+  // Share every candidate, or throw std::invalid_argument: when the context
+  // is created, or from the compile whose method would load one another way.
+  kRequired,
+};
+
+struct SharedConstantCandidates {
+  std::shared_ptr<const SharedConstants> source;
+  std::vector<ShareCandidate> keys;
+  SharePolicy policy = SharePolicy::kIfIdentical;
 };
 
 // Engine-owned state for one loaded Program. Matching non-empty DataBinding
-// keys share storage within a context; contexts never share mutable buffers.
+// keys share storage within a context; contexts never share mutable buffers
+// of their own, only caller-owned state bound into them (a KV cache option, a
+// RowsBuffer).
 //
 // Owns its Program and Package and must outlive its executables. Compilation
 // and execution through one context are not thread-safe.
@@ -96,15 +245,41 @@ class EngineContext {
   virtual ~EngineContext();
 
   // Compile the named Method and prepack its constants. Returns non-null or
-  // throws std::runtime_error for an absent, invalid, or unsupported method.
+  // throws std::runtime_error for an absent, invalid, or unsupported method,
+  // and std::invalid_argument for a method that would load another way a
+  // constant this context must share (SharePolicy::kRequired).
   // A method is unsupported if the engine cannot honor all of its semantics,
   // including remaining assert ops, mutation writeback, and the dim_order of
   // graph inputs and user outputs; engines reject rather than approximate.
   std::unique_ptr<EngineExecutable> compile(const std::string& method_name);
 
+  // Compile a private copy of the named Method with `rewrite` applied, which
+  // the context keeps until it is destroyed; the Method, and what compile()
+  // returns for it, stay unchanged. Throws std::invalid_argument for a rewrite
+  // the method cannot take, and otherwise as compile().
+  PreparedExecutable prepare(
+      const std::string& method_name,
+      const MethodRewrite& rewrite);
+
+  // Lend the device storage of these immutable constants, which an executable
+  // of this context has loaded, to other contexts of the same host, as loaded:
+  // no copy, no conversion. Throws std::invalid_argument for a key that no
+  // live executable of this context holds as a constant. The default throws
+  // std::runtime_error, for engines that cannot share storage in place.
+  virtual std::shared_ptr<const SharedConstants> export_constants(
+      const std::vector<std::string>& data_keys) const;
+
+  // The local keys of the constants this context's executables have used
+  // another context's storage for, since the context was created. The default
+  // shares none.
+  virtual std::vector<std::string> shared_constant_keys() const;
+
  private:
+  std::unique_ptr<EngineExecutable> compile_checked(const Method& method);
+
   std::shared_ptr<const Program> program_;
   std::shared_ptr<const Package> package_;
+  std::vector<std::unique_ptr<const Method>> prepared_;
 };
 
 // Named resource bindings for one context, such as the registry key of an
@@ -120,9 +295,10 @@ struct EngineExecutionPolicy {
 };
 
 // Process-wide backend and device resources shared by its contexts. Must
-// outlive every context and executable it creates.
+// outlive every context, executable and rows buffer it creates.
 // Callers serialize create_context(); distinct contexts may execute
-// concurrently, so process-wide resources must support that concurrency.
+// concurrently, unless bound to the same caller-owned state, so process-wide
+// resources must support that concurrency.
 class EngineHost {
  protected:
   EngineHost() = default;
@@ -175,6 +351,24 @@ class EngineHost {
       std::shared_ptr<const Package> package,
       const EngineContextOptions& bindings,
       const EngineExecutionPolicy& policy);
+
+  // `rows` rows of `row_elements` elements of `dtype` for the executables of
+  // this host's contexts to write and read in place. The default throws
+  // std::runtime_error, for engines without rows buffers.
+  virtual std::shared_ptr<RowsBuffer>
+  create_rows_buffer(ScalarType dtype, int64_t rows, int64_t row_elements);
+
+  // create_context_with_options whose executables use the source's storage
+  // for each candidate the engine proves identical to what loading it would
+  // give, before loading anything, and load the rest; never copies. Under
+  // SharePolicy::kRequired, a candidate it cannot share throws
+  // std::invalid_argument, here or from a later compile (see SharePolicy).
+  // The default shares nothing.
+  virtual std::unique_ptr<EngineContext> create_context_sharing_constants(
+      std::shared_ptr<const Program> program,
+      std::shared_ptr<const Package> package,
+      const EngineContextOptions& options,
+      SharedConstantCandidates candidates);
 };
 
 } // namespace ptn
