@@ -253,16 +253,21 @@ endif()
 # checked-in ones, which the backend does not build in.
 set(ET_MLX_TEST_CACHE_KERNEL_SOURCES
     ""
-    CACHE STRING
-          "Generated cache kernel sources to build into mlx_cache_kernel_sources_test"
+    CACHE
+      STRING
+      "Generated cache kernel sources to build into mlx_cache_kernel_sources_test"
 )
 if(ET_MLX_TEST_CACHE_KERNEL_SOURCES)
   set(_mlx_test_cache_kernel_sources)
   foreach(_src IN LISTS ET_MLX_TEST_CACHE_KERNEL_SOURCES)
-    get_filename_component(_src "${_src}" ABSOLUTE BASE_DIR "${EXECUTORCH_ROOT}")
+    get_filename_component(
+      _src "${_src}" ABSOLUTE BASE_DIR "${EXECUTORCH_ROOT}"
+    )
     list(APPEND _mlx_test_cache_kernel_sources "${_src}")
   endforeach()
-  list(LENGTH _mlx_test_cache_kernel_sources _mlx_test_cache_kernel_source_count)
+  list(LENGTH _mlx_test_cache_kernel_sources
+       _mlx_test_cache_kernel_source_count
+  )
   et_cxx_test(
     mlx_cache_kernel_sources_test
     SOURCES
@@ -275,7 +280,8 @@ if(ET_MLX_TEST_CACHE_KERNEL_SOURCES)
     extension_llm_cache
   )
   target_include_directories(
-    mlx_cache_kernel_sources_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../runtime
+    mlx_cache_kernel_sources_test
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../runtime
   )
   target_compile_definitions(
     mlx_cache_kernel_sources_test
