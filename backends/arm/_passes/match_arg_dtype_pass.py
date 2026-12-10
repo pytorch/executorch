@@ -29,6 +29,7 @@ class MatchArgDtypePass(ArmOpTargetedPass):
 
     target_ops = {
         exir_ops.edge.aten.maximum.default,
+        exir_ops.edge.aten.minimum.default,
         exir_ops.edge.aten.pow.Tensor_Tensor,
         exir_ops.edge.aten.sub.Tensor,
         exir_ops.edge.aten.add.Tensor,
@@ -74,6 +75,7 @@ class MatchArgDtypePass(ArmOpTargetedPass):
                             replace_node_int8 = create_node(
                                 graph,
                                 exir_ops.edge.dim_order_ops._to_dim_order_copy.default,
+                                from_node=node,
                             )
                             replace_node_int8.args = (arg,)
                             replace_node_int8.kwargs = {"dtype": torch.int8}
@@ -82,6 +84,7 @@ class MatchArgDtypePass(ArmOpTargetedPass):
                             replace_node_target = create_node(
                                 graph,
                                 exir_ops.edge.dim_order_ops._to_dim_order_copy.default,
+                                from_node=node,
                             )
                             replace_node_target.args = (replace_node_int8,)
                             replace_node_target.kwargs = {"dtype": target_dtype}
@@ -91,6 +94,7 @@ class MatchArgDtypePass(ArmOpTargetedPass):
                             replace_node = create_node(
                                 graph,
                                 exir_ops.edge.dim_order_ops._to_dim_order_copy.default,
+                                from_node=node,
                             )
                             replace_node.args = (arg,)
                             replace_node.kwargs = {"dtype": target_dtype}

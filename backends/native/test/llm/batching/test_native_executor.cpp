@@ -8,16 +8,22 @@
 
 #include <cstdlib>
 #include <memory>
+#include <optional>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <executorch/backends/native/runtime/engine/ggml/GgmlEngine.h>
+#include <executorch/extension/llm/cache/cache_registry.h>
+#include <executorch/extension/llm/cache/cell_cache.h>
 #include <executorch/runtime/platform/runtime.h>
 #include <gtest/gtest.h>
 
 namespace {
 
 namespace batching = executorch::extension::llm::batching;
+namespace cache = executorch::extension::llm::cache;
 using batching::Token;
 
 class NativeExecutorTest : public ::testing::Test {
@@ -126,9 +132,177 @@ class PreparedStub final : public batching::PreparedInput {
   size_t size_;
 };
 
+class DtypeRecordingCache final : public cache::CellCache {
+ public:
+  DtypeRecordingCache(
+      const cache::CacheGeometry& geometry,
+      const cache::CacheConfig& config)
+      : CellCache(geometry, config), dtype(config.kv_dtype) {}
+
+  const int dtype;
+};
+
+class DtypeTestContext final : public ptn::EngineContext {
+ public:
+  DtypeTestContext(
+      std::shared_ptr<const ptn::Program> program,
+      std::shared_ptr<const ptn::Package> package)
+      : EngineContext(std::move(program), std::move(package)) {}
+
+ protected:
+  std::unique_ptr<ptn::EngineExecutable> compile_method(
+      const ptn::Method&) override {
+    throw std::logic_error("dtype test only creates the context");
+  }
+};
+
+class DtypeTestHost final : public ptn::EngineHost {
+ public:
+  DtypeTestHost(int& default_queries, int& resolved_dtype)
+      : default_queries_(default_queries), resolved_dtype_(resolved_dtype) {}
+
+  const std::string& name() const override {
+    static const std::string name = "dtype-test";
+    return name;
+  }
+  const std::string& device_name() const override {
+    return name();
+  }
+  ptn::ScalarType default_kv_dtype() const override {
+    ++default_queries_;
+    return ptn::ScalarType::BFloat16;
+  }
+
+  std::unique_ptr<ptn::EngineContext> create_context(
+      std::shared_ptr<const ptn::Program> program,
+      std::shared_ptr<const ptn::Package> package) override {
+    return std::make_unique<DtypeTestContext>(
+        std::move(program), std::move(package));
+  }
+  std::unique_ptr<ptn::EngineContext> create_context_with_options(
+      std::shared_ptr<const ptn::Program> program,
+      std::shared_ptr<const ptn::Package> package,
+      const ptn::EngineContextOptions& options) override {
+    const auto installed =
+        cache::CacheRegistry::global().get(options.at(cache::kCacheKeyOption));
+    if (!installed) {
+      throw std::logic_error("dtype test expected an installed cache");
+    }
+    resolved_dtype_ = static_cast<const DtypeRecordingCache&>(*installed).dtype;
+    return create_context(std::move(program), std::move(package));
+  }
+
+ private:
+  int& default_queries_;
+  int& resolved_dtype_;
+};
+
 } // namespace
 
+TEST(NativeExecutorCreateTest, UsesEngineKvDefaultOnlyForAuto) {
+  const char* path = std::getenv("ET_NATIVE_BATCHING_PTN");
+  if (path == nullptr) {
+    GTEST_SKIP() << "ET_NATIVE_BATCHING_PTN names no package";
+  }
+  executorch::runtime::runtime_init();
+  static const auto registered = cache::CacheFactory::global().register_builder(
+      "dtype-test",
+      cache::kind::kBatched,
+      [](const cache::CacheGeometry& geometry, const cache::CacheConfig& cfg) {
+        return std::make_shared<DtypeRecordingCache>(geometry, cfg);
+      });
+  ASSERT_EQ(registered, executorch::runtime::Error::Ok);
+  int default_queries = 0;
+  int resolved_dtype = -1;
+  const ptn::NativeExecutorConfig legacy{
+      .model_path = path,
+      .make_host =
+          [&] {
+            return std::make_unique<DtypeTestHost>(
+                default_queries, resolved_dtype);
+          },
+      .cache_backend_id = "dtype-test"};
+  const auto check = [&](const ptn::NativeExecutorConfig& config,
+                         ptn::ScalarType expected,
+                         int queries) {
+    default_queries = 0;
+    resolved_dtype = -1;
+    ASSERT_TRUE(ptn::NativeExecutor::create(config).ok());
+    EXPECT_EQ(resolved_dtype, static_cast<int>(expected));
+    EXPECT_EQ(default_queries, queries);
+  };
+  using ptn::ScalarType;
+  check(legacy, ScalarType::Float, 0);
+  auto config = legacy;
+  config.kv_dtype = std::nullopt;
+  check(config, ScalarType::BFloat16, 1);
+  config.kv_dtype = ScalarType::Half;
+  check(config, ScalarType::Half, 0);
+  config.kv_dtype = ScalarType::Float;
+  check(config, ScalarType::Float, 0);
+}
+
+TEST(NativeExecutorCreateTest, RefusesUnsupportedExecutionPolicy) {
+  const char* path = std::getenv("ET_NATIVE_BATCHING_PTN");
+  if (path == nullptr) {
+    GTEST_SKIP() << "ET_NATIVE_BATCHING_PTN names no package";
+  }
+  executorch::runtime::runtime_init();
+  int default_queries = 0;
+  int resolved_dtype = -1;
+  for (const auto& options :
+       {ptn::EngineExecutionPolicy{.cpu_threads = 2},
+        ptn::EngineExecutionPolicy{.f32_attention_kv_for_testing = true}}) {
+    // The fake host inherits the base refusal policy. Even an unregistered
+    // cache backend must get the option error first.
+    auto result = ptn::NativeExecutor::create(
+        {.model_path = path,
+         .make_host =
+             [&] {
+               return std::make_unique<DtypeTestHost>(
+                   default_queries, resolved_dtype);
+             },
+         .cache_backend_id = "no-cache",
+         .execution_policy = options});
+    EXPECT_EQ(result.error(), executorch::runtime::Error::NotSupported);
+  }
+}
+
+TEST(NativeExecutorCreateTest, RefusesF32AttentionWithAHalfCache) {
+  const char* path = std::getenv("ET_NATIVE_BATCHING_PTN");
+  if (path == nullptr) {
+    GTEST_SKIP() << "ET_NATIVE_BATCHING_PTN names no package";
+  }
+  executorch::runtime::runtime_init();
+  ptn::register_ggml_cache_builders();
+  auto result = ptn::NativeExecutor::create(
+      {.model_path = path,
+       .make_host = [] { return ptn::GgmlEngineHost::create(); },
+       .cache_backend_id = ptn::kGgmlCacheBackendId,
+       .kv_dtype = ptn::ScalarType::Half,
+       .execution_policy = {.f32_attention_kv_for_testing = true}});
+  EXPECT_EQ(result.error(), executorch::runtime::Error::NotSupported);
+}
+
+TEST(NativeExecutorCreateTest, GgmlRefusesUnsupportedExplicitKvDtype) {
+  const char* path = std::getenv("ET_NATIVE_BATCHING_PTN");
+  if (path == nullptr) {
+    GTEST_SKIP() << "ET_NATIVE_BATCHING_PTN names no package";
+  }
+  executorch::runtime::runtime_init();
+  ptn::register_ggml_cache_builders();
+  auto host = ptn::GgmlEngineHost::create();
+  EXPECT_EQ(host->default_kv_dtype(), ptn::ScalarType::Float);
+  auto result = ptn::NativeExecutor::create(
+      {.model_path = path,
+       .make_host = [] { return ptn::GgmlEngineHost::create(); },
+       .cache_backend_id = ptn::kGgmlCacheBackendId,
+       .kv_dtype = ptn::ScalarType::BFloat16});
+  EXPECT_FALSE(result.ok());
+}
+
 TEST(NativeExecutorCreateTest, RefusesAMissingEngine) {
+  executorch::runtime::runtime_init();
   EXPECT_EQ(
       ptn::NativeExecutor::create({.model_path = "unused.ptn"}).error(),
       executorch::runtime::Error::InvalidArgument);

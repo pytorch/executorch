@@ -129,6 +129,28 @@ class TestInstallDependencies(unittest.TestCase):
                 core, _, domains, _ = self.install_commands(cuda, nightly=False)
                 self.assert_pins(core, domains, nightly=False)
 
+    def test_sentencepiece_pin_only_applies_to_linux_arm64(self):
+        text = (ROOT / "requirements-dev.txt").read_text()
+        requirement = Requirement(
+            next(line for line in text.splitlines() if line.startswith("sentencepiece"))
+        )
+        self.assertIn("0.2.2", requirement.specifier)
+        self.assertNotIn("0.2.3", requirement.specifier)
+        for system, machine, applies in (
+            ("Linux", "aarch64", True),
+            ("Linux", "arm64", True),
+            ("Linux", "x86_64", False),
+            ("Darwin", "arm64", False),
+            ("Windows", "ARM64", False),
+        ):
+            with self.subTest(system=system, machine=machine):
+                self.assertEqual(
+                    requirement.marker.evaluate(
+                        {"platform_system": system, "platform_machine": machine}
+                    ),
+                    applies,
+                )
+
     def test_no_cuda_keeps_default_pins(self):
         core, _, domains, _ = self.install_commands(None)
         self.assert_pins(core, domains)
@@ -407,6 +429,18 @@ class TestInstallDependencies(unittest.TestCase):
                 self.assertIn(
                     f"{source_version}+git{source_commit[:7]}", metadata.specifier
                 )
+
+    def test_timm_pins_match_the_jit_compatible_release(self):
+        pins = []
+        for relative in ("requirements-examples.txt", ".ci/docker/requirements-ci.txt"):
+            text = (ROOT / relative).read_text()
+            requirement = Requirement(
+                next(line for line in text.splitlines() if line.startswith("timm"))
+            )
+            self.assertIn("1.0.31", requirement.specifier)
+            self.assertNotIn("1.0.7", requirement.specifier)
+            pins.append(str(requirement.specifier))
+        self.assertEqual(pins[0], pins[1])
 
     def test_wheel_torchao_bound_is_the_same_for_every_train(self):
         version = self.installer.TORCHAO_NIGHTLY_VERSION
