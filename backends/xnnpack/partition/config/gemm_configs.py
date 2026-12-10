@@ -28,6 +28,7 @@ from executorch.backends.xnnpack.utils.quant_utils import (
 )
 from executorch.backends.xnnpack.utils.utils import (
     COMPUTED_PARAM_TAG,
+    conv3d_to_linear_rejection_reason,
     get_input_node,
     is_depthwise_conv,
     is_getitem,
@@ -536,9 +537,6 @@ class ConvolutionConfig(GEMMConfig):
     def _check_gemm(
         self, node: torch.fx.Node, ep: ExportedProgram
     ) -> Optional[List[torch.fx.Node]]:
-        """
-        Currently we have no support for convolution 3d
-        """
         deps = super()._check_gemm(node, ep)
         if deps is None:
             return None
@@ -549,9 +547,9 @@ class ConvolutionConfig(GEMMConfig):
         # stride, padding and dilation may each be a single value that ATen
         # broadcasts over every spatial dim.
         conv_dim = len(kernel_shape) - 2
-        if conv_dim > 2:
-            why(node, "Only support 1D + 2D Conv")
-            return None  # Only support 1D + 2D Conv
+        if conv_dim > 3:
+            why(node, "Only 1D, 2D and full-volume 3D convolutions are supported")
+            return None
 
         # Conv1d lowering inserts reshapes with at most one inferred dimension.
         if (
@@ -603,6 +601,29 @@ class ConvolutionConfig(GEMMConfig):
             )
             return None
         return deps
+
+    def get_deps(
+        self, node: torch.fx.Node, ep: ExportedProgram
+    ) -> Tuple[bool, List[torch.fx.Node]]:
+        weight, bias = node.args[1:3]
+        if weight.meta["val"].dim() != 5:
+            return super().get_deps(node, ep)
+
+        if ConfigPrecisionType.FP32 not in self.enabled_precision_types:
+            why(node, "Conv3d requires the unquantized partition precision")
+            return False, []
+        reason = conv3d_to_linear_rejection_reason(node, ep)
+        if reason is not None:
+            why(node, reason)
+            return False, []
+        _, deps = self._get_output_deps(node, ep, ConfigPrecisionType.FP32)
+        for param in (weight, bias):
+            if param is not None:
+                static_deps = get_static_param_deps(ep, param, node)
+                if static_deps is None:
+                    return False, []
+                deps.extend(static_deps)
+        return True, deps
 
     def _get_act_deps(
         self, node: torch.fx.Node, ep: ExportedProgram, precision: ConfigPrecisionType

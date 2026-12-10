@@ -57,6 +57,30 @@ std::unique_ptr<EngineExecutable> EngineContext::compile(
 
 EngineHost::~EngineHost() = default;
 
+void EngineHost::validate_execution_policy(
+    const EngineExecutionPolicy& policy,
+    std::optional<ScalarType> /*offgraph_kv_dtype*/) const {
+  if (policy.cpu_threads < 0) {
+    throw std::invalid_argument("CPU thread count must be non-negative");
+  }
+  if (policy.cpu_threads != 0) {
+    throw std::runtime_error(name() + ": CPU thread selection is unsupported");
+  }
+  if (policy.f32_attention_kv_for_testing) {
+    throw std::runtime_error(name() + ": F32 attention inputs are unsupported");
+  }
+}
+
+std::unique_ptr<EngineContext> EngineHost::create_context_with_policy(
+    std::shared_ptr<const Program> program,
+    std::shared_ptr<const Package> package,
+    const EngineContextOptions& bindings,
+    const EngineExecutionPolicy& policy) {
+  EngineHost::validate_execution_policy(policy, std::nullopt);
+  return create_context_with_options(
+      std::move(program), std::move(package), bindings);
+}
+
 std::unique_ptr<EngineContext> EngineHost::create_context_with_options(
     std::shared_ptr<const Program> program,
     std::shared_ptr<const Package> package,

@@ -7,9 +7,11 @@
 #include <executorch/backends/native/llm/batching/native_executor.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <exception>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -60,6 +62,10 @@ NativeExecutor::~NativeExecutor() = default;
 
 Result<std::unique_ptr<NativeExecutor>> NativeExecutor::create(
     NativeExecutorConfig config) {
+  if (config.execution_policy.cpu_threads < 0) {
+    ET_LOG(Error, "NativeExecutor: CPU thread count must be non-negative");
+    return Error::InvalidArgument;
+  }
   if (!config.make_host || config.max_sessions <= 0 ||
       config.max_session_tokens < 0) {
     ET_LOG(Error, "NativeExecutor: invalid engine or session limits");
@@ -131,6 +137,23 @@ Result<std::unique_ptr<NativeExecutor>> NativeExecutor::create(
       return Error::InvalidProgram;
     }
 
+    state->host = config.make_host();
+    if (state->host == nullptr) {
+      ET_LOG(Error, "NativeExecutor: the host factory returned no engine");
+      return Error::InvalidArgument;
+    }
+    const auto kv_dtype =
+        config.kv_dtype ? *config.kv_dtype : state->host->default_kv_dtype();
+    try {
+      state->host->validate_execution_policy(config.execution_policy, kv_dtype);
+    } catch (const std::invalid_argument& error) {
+      std::fprintf(stderr, "NativeExecutor: %s\n", error.what());
+      return Error::InvalidArgument;
+    } catch (const std::runtime_error& error) {
+      std::fprintf(stderr, "NativeExecutor: %s\n", error.what());
+      return Error::NotSupported;
+    }
+
     // Every resident session may fill its context, so the pool holds them
     // all; storage grows with the cells in use.
     auto built = cache::CacheFactory::global().build(
@@ -139,7 +162,7 @@ Result<std::unique_ptr<NativeExecutor>> NativeExecutor::create(
         *geometry,
         cache::CacheConfig{
             .capacity = config.max_sessions * state->max_session_tokens,
-            .kv_dtype = static_cast<int>(config.kv_dtype)});
+            .kv_dtype = static_cast<int>(kv_dtype)});
     if (!built.ok()) {
       ET_LOG(
           Error,
@@ -175,13 +198,11 @@ Result<std::unique_ptr<NativeExecutor>> NativeExecutor::create(
         options.get_option(cache::kCacheKeyOption, key) != Error::Ok) {
       return Error::Internal;
     }
-    state->host = config.make_host();
-    if (state->host == nullptr) {
-      ET_LOG(Error, "NativeExecutor: the host factory returned no engine");
-      return Error::InvalidArgument;
-    }
-    state->context = state->host->create_context_with_options(
-        state->program, state->package, {{cache::kCacheKeyOption, key}});
+    state->context = state->host->create_context_with_policy(
+        state->program,
+        state->package,
+        {{cache::kCacheKeyOption, key}},
+        config.execution_policy);
     return std::unique_ptr<NativeExecutor>(
         new NativeExecutor(std::move(state)));
   } catch (const std::exception& error) {

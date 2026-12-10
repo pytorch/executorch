@@ -9,7 +9,11 @@ import unittest
 from enum import Enum
 
 import torch
-from executorch.examples.models.llama.attention import AttentionMHA, RingKVCache
+from executorch.examples.models.llama.attention import (
+    AttentionMHA,
+    compute_shared_ring_buffer_states,
+    RingKVCache,
+)
 from executorch.examples.models.llama.model_args import ModelArgs
 from executorch.examples.models.llama.rope import Rope
 from executorch.examples.models.llama.source_transformation.custom_kv_cache import (
@@ -27,6 +31,12 @@ class KVCacheType(Enum):
     REGULAR = "regular"
     QUANTIZED = "quantized"
     CUSTOM = "custom"
+
+
+class _AttentionHolder(torch.nn.Module):
+    def __init__(self, attention: AttentionMHA) -> None:
+        super().__init__()
+        self.attention = attention
 
 
 class TestRingAttention(unittest.TestCase):
@@ -357,3 +367,46 @@ class TestRingAttention(unittest.TestCase):
         self._run_test_with_kv_cache_type(
             self.test_large_context_with_sliding_window, KVCacheType.CUSTOM
         )
+
+    def test_shared_ring_buffer_states_match_per_layer(self):
+        """Ring states computed once per forward match per-layer computation."""
+        self.sliding_window = 3
+        self.max_context_len = 15
+        for kv_cache_type in (KVCacheType.REGULAR, KVCacheType.CUSTOM):
+            with self.subTest(kv_cache_type=kv_cache_type.value):
+                torch.manual_seed(0)
+                baseline_attn = self._create_baseline_attention(
+                    self.max_context_len, kv_cache_type
+                )
+                per_layer = torch.nn.ModuleList(
+                    [
+                        _AttentionHolder(
+                            self._create_ring_attention(baseline_attn, kv_cache_type)
+                        )
+                        for _ in range(2)
+                    ]
+                )
+                shared = copy.deepcopy(per_layer)
+                with torch.no_grad():
+                    # 8 single-token steps wrap the 6-slot ring.
+                    for pos in range(8):
+                        x = torch.randn(
+                            (self.batch_size, 1, self.dim), dtype=self.dtype
+                        )
+                        input_pos = torch.tensor([pos], dtype=torch.long)
+                        freqs_cos, freqs_sin = self.rope.get_freqs(input_pos, 1)
+                        states = compute_shared_ring_buffer_states(shared, input_pos, 1)
+                        self.assertEqual(len(states), 1)
+                        expected, actual = x, x
+                        for ref_layer, layer in zip(per_layer, shared):
+                            expected, _ = ref_layer.attention(
+                                expected, freqs_cos, freqs_sin, input_pos=input_pos
+                            )
+                            actual, _ = layer.attention(
+                                actual,
+                                freqs_cos,
+                                freqs_sin,
+                                input_pos=input_pos,
+                                ring_buffer_states=states,
+                            )
+                        torch.testing.assert_close(actual, expected, rtol=0, atol=0)

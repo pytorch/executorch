@@ -23,6 +23,7 @@ from executorch.backends.cuda.autotune.launch_params import (
 from torch._subclasses.fake_tensor import FakeTensorMode, is_fake
 from torch._subclasses.functional_tensor import FunctionalTensorMode
 from torch.library import triton_op, wrap_triton
+from triton.runtime.errors import OutOfResources
 
 # Matmul repetitions per candidate: split_k=4 is clearly the fastest.
 _COST = {1: 12, 2: 6, 4: 1, 8: 3, 16: 24}
@@ -89,6 +90,154 @@ class AutotuneLaunchParamTest(unittest.TestCase):
         self.assertEqual(set(pick.rejected), {4, 8, 16})
         self.assertEqual(pick.choice, 2)
 
+    def test_candidates_beyond_the_device_resources_are_skipped(self) -> None:
+        @autotune_launch_param(
+            "split_k", (1, 2, 4), candidate_prepass=contextlib.nullcontext
+        )
+        def launch(x, *, split_k):
+            if split_k == 4:
+                raise OutOfResources(106496, 101376, "shared memory")
+            return _toy_launch.__wrapped__(x, 16, split_k=split_k)
+
+        with autotune_launch_params() as stats:
+            launch(self.x)
+        pick = stats.picks[0]
+        self.assertEqual(set(pick.times_us), {1, 2})
+        self.assertIn("shared memory", pick.rejected[4])
+        self.assertEqual(pick.choice, 2)
+
+    def test_timing_inputs_replace_the_arguments_they_supply(self) -> None:
+        lengths = torch.full((4,), 7, dtype=torch.int32, device="cuda")
+        named: list[set[str]] = []
+        timed: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+        def timing_inputs(args):
+            named.append(set(args))
+            return {"lengths": lengths}
+
+        @autotune_launch_param("split_k", (1, 2), timing_inputs=timing_inputs)
+        def launch(x, lengths, *, split_k):
+            if not is_fake(x):
+                timed.append((x, lengths))
+            return x @ x
+
+        zeros = torch.zeros_like(lengths)
+        with FakeTensorMode() as mode:
+            fake_x, fake_lengths = mode.from_tensor(self.x), mode.from_tensor(zeros)
+            with autotune_launch_params() as stats:
+                launch(fake_x, fake_lengths)
+        self.assertEqual((stats.measured, named), (1, [{"x", "lengths"}]))
+        self.assertTrue(timed)
+        for x, given in timed:
+            self.assertIs(given, lengths)
+            self.assertEqual(tuple(x.shape), tuple(self.x.shape))
+
+    def test_timing_inputs_name_parameters(self) -> None:
+        @autotune_launch_param(
+            "split_k", (1, 2), timing_inputs=lambda args: {"lengths": None}
+        )
+        def launch(x, *, split_k):
+            return x @ x
+
+        with autotune_launch_params(), self.assertRaisesRegex(
+            TypeError, r"unknown arguments \['lengths'\]"
+        ):
+            launch(self.x)
+
+    def test_candidates_are_timed_in_cuda_graphs(self) -> None:
+        with mock.patch.object(
+            launch_params,
+            "_time_with_events_us",
+            side_effect=AssertionError("event timing used"),
+        ), autotune_launch_params() as stats:
+            _toy_launch(self.x, 16)
+        self.assertEqual((stats.picks[0].choice, stats.untimed), (4, 0))
+
+    def test_a_failed_capture_falls_back_to_event_timing(self) -> None:
+        # As a capture fails when the caching allocator is off
+        # (PYTORCH_NO_CUDA_MEMORY_CACHING=1) and a candidate allocates.
+        capture = torch.AcceleratorError(
+            "CUDA error: operation not permitted when stream is capturing"
+        )
+        with mock.patch.object(
+            launch_params, "time_with_cuda_graph_us", side_effect=capture
+        ) as graph_timing, autotune_launch_params() as stats:
+            _toy_launch(self.x, 16)
+        self.assertEqual(graph_timing.call_count, 1)
+        pick = stats.picks[0]
+        self.assertEqual(set(pick.times_us), {1, 2, 4, 8, 16})
+        self.assertEqual((pick.choice, stats.untimed), (4, 0))
+
+    def test_candidates_that_cannot_be_timed_use_the_first(self) -> None:
+        failure = torch.AcceleratorError("CUDA error")
+        with mock.patch.object(
+            launch_params, "time_with_cuda_graph_us", side_effect=failure
+        ), mock.patch.object(
+            launch_params, "_time_with_events_us", side_effect=failure
+        ), autotune_launch_params() as stats:
+            _toy_launch(self.x, 16)
+        self.assertEqual((stats.untimed, stats.measured, _CALLS[-1]), (1, 0, 1))
+
+    def test_candidates_that_cannot_be_timed_skip_the_rejected_ones(self) -> None:
+        @autotune_launch_param("split_k", (4, 1, 2))
+        def launch(x, *, split_k):
+            if split_k == 4:
+                raise OutOfResources(106496, 101376, "shared memory")
+            return _toy_launch.__wrapped__(x, 16, split_k=split_k)
+
+        failure = torch.AcceleratorError("CUDA error")
+        with mock.patch.object(
+            launch_params, "time_with_cuda_graph_us", side_effect=failure
+        ), mock.patch.object(
+            launch_params, "_time_with_events_us", side_effect=failure
+        ), autotune_launch_params() as stats:
+            launch(self.x)
+        self.assertEqual((stats.untimed, _CALLS[-1]), (1, 1))
+
+    def test_a_timing_failure_that_breaks_the_device_stops_the_compile(self) -> None:
+        # As a candidate's illegal memory access surfaces in its timing.
+        fault = torch.AcceleratorError(
+            "CUDA error: an illegal memory access was encountered"
+        )
+        with mock.patch.object(
+            launch_params, "time_with_cuda_graph_us", side_effect=fault
+        ), mock.patch.object(
+            torch.cuda, "synchronize", side_effect=fault
+        ), autotune_launch_params(), self.assertRaisesRegex(
+            torch.AcceleratorError, "illegal memory access"
+        ):
+            _toy_launch(self.x, 16)
+
+    def test_out_of_memory_while_timing_is_not_a_timing_failure(self) -> None:
+        with mock.patch.object(
+            launch_params,
+            "time_with_cuda_graph_us",
+            side_effect=torch.OutOfMemoryError("oom"),
+        ), mock.patch.object(
+            launch_params,
+            "_time_with_events_us",
+            side_effect=AssertionError("event timing used"),
+        ), autotune_launch_params() as stats:
+            _toy_launch(self.x, 16)
+        self.assertEqual((stats.out_of_memory, stats.untimed, _CALLS[-1]), (1, 0, 1))
+
+    def test_out_of_memory_falls_back_past_the_rejected_candidates(self) -> None:
+        @autotune_launch_param("split_k", (4, 1, 2))
+        def launch(x, *, split_k):
+            if split_k == 4:
+                raise OutOfResources(106496, 101376, "shared memory")
+            return _toy_launch.__wrapped__(x, 16, split_k=split_k)
+
+        with mock.patch.object(
+            launch_params,
+            "time_with_cuda_graph_us",
+            side_effect=torch.OutOfMemoryError("oom"),
+        ) as graph_timing, autotune_launch_params() as stats:
+            launch(self.x)
+        # Both attempts run out of memory after rejecting split_k=4.
+        self.assertEqual(graph_timing.call_count, 2)
+        self.assertEqual((stats.out_of_memory, stats.untimed, _CALLS[-1]), (1, 0, 1))
+
     def test_no_legal_candidate_raises(self) -> None:
         with autotune_launch_params(), self.assertRaisesRegex(
             ValueError, "no legal split_k"
@@ -96,7 +245,10 @@ class AutotuneLaunchParamTest(unittest.TestCase):
             _toy_launch(self.x, 0)
 
     def test_ties_go_to_the_smallest_candidate(self) -> None:
-        with autotune_launch_params() as stats:
+        # Identical candidates, timed equal: measured, they differ by noise.
+        with mock.patch.object(
+            launch_params, "time_with_cuda_graph_us", return_value=100.0
+        ), autotune_launch_params() as stats:
             _toy_tie(self.x)
         self.assertEqual(stats.picks[0].choice, 2)
 
@@ -148,6 +300,34 @@ class AutotuneLaunchParamTest(unittest.TestCase):
             _toy_launch(self.x, 16)
         self.assertEqual(timing.call_count, 2)
         self.assertEqual((stats.offloads, stats.out_of_memory), (0, 1))
+
+    def test_custom_timing_survives_oom_retries(self) -> None:
+        timer = mock.Mock(return_value=3.0)
+        launch = autotune_launch_param("split_k", (1, 2), do_bench=timer)(
+            _toy_tie.__wrapped__
+        )
+        real = launch_params._time_candidates
+        attempts = []
+
+        def timing(*args, **kwargs):
+            attempts.append(kwargs["do_bench"])
+            if len(attempts) == 1:
+                raise torch.OutOfMemoryError("simulated")
+            return real(*args, **kwargs)
+
+        with (
+            mock.patch.object(launch_params, "_time_candidates", side_effect=timing),
+            mock.patch.object(
+                launch_params,
+                "time_with_cuda_graph_us",
+                side_effect=AssertionError("default timing used"),
+            ),
+            autotune_launch_params() as stats,
+        ):
+            launch(self.x)
+        self.assertEqual(attempts, [timer, timer])
+        self.assertEqual(timer.call_count, 2 * launch_params._ROUNDS)
+        self.assertEqual(stats.picks[0].choice, 1)
 
     def test_offload_restores_real_weights_during_fake_functional_export(self) -> None:
         weight = torch.arange(1024, dtype=torch.float32, device="cuda")
