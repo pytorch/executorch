@@ -103,6 +103,7 @@ def define_common_targets():
                 ":add_float_lib",
                 ":add_float_lib_headers",
                 "//executorch/kernels/portable/cpu:scalar_utils",
+                "//executorch/kernels/portable/cpu/util:dtype_util",
                 "//executorch/runtime/core/exec_aten/testing_util:tensor_util",
                 "//executorch/runtime/kernel:kernel_includes",
             ],

@@ -7,8 +7,8 @@
  */
 #include <c10/util/irange.h>
 
+#include <executorch/kernels/portable/cpu/util/dtype_util.h>
 #include <executorch/kernels/portable/cpu/util/reduce_util.h>
-#include <executorch/runtime/core/exec_aten/util/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 #include <executorch/runtime/platform/assert.h>
 
@@ -68,12 +68,11 @@ Tensor& flip_out(
   ArrayRef<bool> flip_dim(flip_dim_data, flip_dim_length);
 
   // @lint-ignore CLANGTIDY facebook-hte-CArray
-  static constexpr const char op_name[] = "flip.out";
-  static constexpr auto dtypes =
-      executorch::kernels::selected_tensor_dtypes(op_name);
+  ET_DEFINE_OPERATOR_NAME(op_name, "flip.out");
+  using SelectedDtypes = utils::DtypeSelection<op_name>;
 
-  ET_SELECTIVE_SWITCH(
-      REALHBBF16, dtypes, in.scalar_type(), ctx, op_name, CTYPE, [&] {
+  ET_SWITCH_TENSOR_DTYPE(
+      REALHBBF16, SelectedDtypes, in.scalar_type(), ctx, op_name, CTYPE, [&] {
         const CTYPE* in_data = in.const_data_ptr<CTYPE>();
         CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
 

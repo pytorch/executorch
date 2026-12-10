@@ -11,7 +11,7 @@
 // Exercise policy lookup after the core switch macros have been included.
 #include <executorch/runtime/kernel/kernel_includes.h>
 
-#include <executorch/runtime/core/exec_aten/util/dtype_selection.h>
+#include <executorch/kernels/portable/cpu/util/dtype_util.h>
 
 #ifdef ET_INTERNAL_CHECK_SELECTIVE_BUILD
 #error "dtype_selection.h must not install the legacy selection hook"
@@ -24,19 +24,26 @@
 #include <gtest/gtest.h>
 
 using executorch::aten::ScalarType;
-using executorch::kernels::selected_tensor_dtypes;
 using executorch::runtime::dtype_bit;
 using executorch::runtime::Error;
 using executorch::runtime::KernelRuntimeContext;
 using executorch::runtime::testing::TensorFactory;
+namespace utils = torch::executor::native::utils;
 
 TEST(DtypeSelectionTest, UsesGeneratedPolicyWithDiagnosticName) {
-  constexpr auto dtypes = selected_tensor_dtypes("flip.out");
-  static_assert(dtypes == dtype_bit(ScalarType::Half));
+  ET_DEFINE_OPERATOR_NAME(op_name, "flip.out");
+  using SelectedDtypes = utils::DtypeSelection<op_name>;
+  static_assert(SelectedDtypes::mask == dtype_bit(ScalarType::Half));
   KernelRuntimeContext ctx;
   bool called = false;
-  ET_SELECTIVE_SWITCH(
-      REALHBBF16, dtypes, ScalarType::Half, ctx, "diagnostic only", T, [&] {
+  ET_SWITCH_TENSOR_DTYPE(
+      REALHBBF16,
+      SelectedDtypes,
+      ScalarType::Half,
+      ctx,
+      "diagnostic only",
+      T,
+      [&] {
         static_assert(std::is_same_v<T, executorch::aten::Half>);
         called = true;
       });
@@ -45,12 +52,19 @@ TEST(DtypeSelectionTest, UsesGeneratedPolicyWithDiagnosticName) {
 }
 
 TEST(DtypeSelectionTest, UnknownOperatorHasNoSelectedTypes) {
-  constexpr auto dtypes = selected_tensor_dtypes("unknown.out");
-  static_assert(dtypes == 0);
+  ET_DEFINE_OPERATOR_NAME(op_name, "unknown.out");
+  using SelectedDtypes = utils::DtypeSelection<op_name>;
+  static_assert(SelectedDtypes::mask == 0);
   KernelRuntimeContext ctx;
   ET_EXPECT_DEATH(
-      ET_SELECTIVE_SWITCH(
-          REALHBBF16, dtypes, ScalarType::Half, ctx, "unknown.out", T, [&] {}),
+      ET_SWITCH_TENSOR_DTYPE(
+          REALHBBF16,
+          SelectedDtypes,
+          ScalarType::Half,
+          ctx,
+          "unknown.out",
+          T,
+          [&] {}),
       "");
 }
 

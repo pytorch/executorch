@@ -45,7 +45,7 @@ template <typename Function>
 ET_INLINE auto invoke_void(Function&& function) -> decltype(function()) {
   static_assert(
       std::is_same_v<decltype(function()), void>,
-      "ET_SELECTIVE_SWITCH requires a body returning void");
+      "Dtype switch requires a body returning void");
   return function();
 }
 
@@ -59,7 +59,7 @@ void dispatch_dtype([[maybe_unused]] const char* name, Body& body) {
   if constexpr ((dtypes & dtype_bit(dtype)) != 0) {
     static_assert(
         std::is_same_v<decltype(body(DtypeTag<dtype>{})), void>,
-        "ET_SELECTIVE_SWITCH requires a body returning void");
+        "Dtype switch requires a body returning void");
     body(DtypeTag<dtype>{});
   } else {
     ET_LOG(
@@ -73,13 +73,13 @@ void dispatch_dtype([[maybe_unused]] const char* name, Body& body) {
 
 } // namespace internal
 
-/** EXPERIMENTAL: Compile-time dtype policies for ET_SELECTIVE_SWITCH. */
+/** Compile-time mask of tensor dtypes. */
 using DtypeMask = uint64_t;
 
-/** EXPERIMENTAL: An unrestricted dtype policy. */
+/** An unrestricted dtype mask. */
 constexpr uint64_t kAllDtypes = internal::kAllDtypes;
 
-/** EXPERIMENTAL: Returns zero for Undefined and invalid scalar types. */
+/** Returns zero for Undefined and invalid scalar types. */
 constexpr uint64_t dtype_bit(::executorch::aten::ScalarType dtype) {
   return internal::dtype_bit(dtype);
 }
@@ -254,16 +254,9 @@ constexpr uint64_t dtype_bit(::executorch::aten::ScalarType dtype) {
 #define ET_INTERNAL_SELECTIVE_GROUP_ALL \
   unused, ET_INTERNAL_STANDARD_SELECTIVE_SWITCH
 
-/**
- * EXPERIMENTAL: Dispatch a void body using a constexpr dtype policy.
- * GROUP names an ET_FORALL_<GROUP>_TYPES inventory. NAME is diagnostic only.
- * A dtype in GROUP but excluded by DTYPES aborts. One outside GROUP fails
- * CONTEXT with InvalidArgument. Tensor size does not affect selection.
- * Use static constexpr policy locals to avoid captures in nested dispatch.
- */
 #if defined(_MSVC_TRADITIONAL) && _MSVC_TRADITIONAL
 // The traditional preprocessor does not unpack variadic group selection.
-#define ET_SELECTIVE_SWITCH(                              \
+#define ET_INTERNAL_DTYPE_SWITCH(                         \
     GROUP, DTYPES, TYPE, CONTEXT, NAME, CTYPE_ALIAS, ...) \
   ET_INTERNAL_CUSTOM_SELECTIVE_SWITCH(                    \
       ET_FORALL_##GROUP##_TYPES,                          \
@@ -275,7 +268,7 @@ constexpr uint64_t dtype_bit(::executorch::aten::ScalarType dtype) {
       CTYPE_ALIAS,                                        \
       __VA_ARGS__)
 #else
-#define ET_SELECTIVE_SWITCH(                                      \
+#define ET_INTERNAL_DTYPE_SWITCH(                                 \
     GROUP, DTYPES, TYPE, CONTEXT, NAME, CTYPE_ALIAS, ...)         \
   ET_INTERNAL_SELECTIVE_PICK(ET_INTERNAL_SELECTIVE_GROUP_##GROUP) \
   (ET_FORALL_##GROUP##_TYPES,                                     \
@@ -287,3 +280,16 @@ constexpr uint64_t dtype_bit(::executorch::aten::ScalarType dtype) {
    CTYPE_ALIAS,                                                   \
    __VA_ARGS__)
 #endif
+
+/**
+ * Dispatch a void body for a selected tensor dtype.
+ * Use when CTYPE_ALIAS accesses tensor elements, even if also used for math.
+ * GROUP names an ET_FORALL_<GROUP>_TYPES inventory. NAME is diagnostic only.
+ * DTYPES is a selection type with a constexpr mask member.
+ * A dtype in GROUP but excluded by DTYPES aborts. One outside GROUP fails
+ * CONTEXT with InvalidArgument. Tensor size does not affect selection.
+ */
+#define ET_SWITCH_TENSOR_DTYPE(                           \
+    GROUP, DTYPES, TYPE, CONTEXT, NAME, CTYPE_ALIAS, ...) \
+  ET_INTERNAL_DTYPE_SWITCH(                               \
+      GROUP, DTYPES::mask, TYPE, CONTEXT, NAME, CTYPE_ALIAS, __VA_ARGS__)

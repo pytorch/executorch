@@ -28,7 +28,7 @@ inline constexpr bool should_include_kernel_dtype(
 namespace executorch {
 namespace kernels {
 
-/** EXPERIMENTAL: Tensor dtype policy derived from this library's selection. */
+/** Tensor dtype policy derived from this library's selection. */
 static constexpr uint64_t selected_tensor_dtypes(const char* operator_name) {
 #ifdef EXECUTORCH_SELECTIVE_BUILD_DTYPE
   uint64_t dtypes = 0;

@@ -9,7 +9,7 @@
 #include <cstring>
 
 #include <executorch/kernels/portable/cpu/util/copy_ops_util.h>
-#include <executorch/runtime/core/exec_aten/util/dtype_selection.h>
+#include <executorch/kernels/portable/cpu/util/dtype_util.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 
 namespace torch {
@@ -71,8 +71,7 @@ Tensor& cat_out(
 
   // @lint-ignore CLANGTIDY facebook-hte-CArray
   ET_DEFINE_OPERATOR_NAME(op_name, "cat.out");
-  static constexpr auto dtypes =
-      executorch::kernels::selected_tensor_dtypes(op_name);
+  using SelectedDtypes = utils::DtypeSelection<op_name>;
 
   if (out_is_complex) {
     // TODO: The current support for complex dtype enforces that input and
@@ -81,30 +80,37 @@ Tensor& cat_out(
       const auto in_type = tensors[i].scalar_type();
       ET_KERNEL_CHECK(ctx, out_type == in_type, InvalidArgument, out);
     }
-    ET_SELECTIVE_SWITCH(COMPLEXH, dtypes, out_type, ctx, op_name, CTYPE, [&] {
-      CTYPE* out_ptr = out.mutable_data_ptr<CTYPE>();
-      for (size_t i = 0; i < outer; ++i) {
-        for (size_t j = 0; j < ninputs; ++j) {
-          if (tensors[j].numel() == 0) {
-            continue;
+    ET_SWITCH_TENSOR_DTYPE(
+        COMPLEXH, SelectedDtypes, out_type, ctx, op_name, CTYPE, [&] {
+          CTYPE* out_ptr = out.mutable_data_ptr<CTYPE>();
+          for (size_t i = 0; i < outer; ++i) {
+            for (size_t j = 0; j < ninputs; ++j) {
+              if (tensors[j].numel() == 0) {
+                continue;
+              }
+              size_t inner = tensors[j].size(dim) * dim_stride;
+              const CTYPE* const in_ptr =
+                  tensors[j].const_data_ptr<CTYPE>() + i * inner;
+              memcpy(out_ptr, in_ptr, inner * sizeof(CTYPE));
+              out_ptr += inner;
+            }
           }
-          size_t inner = tensors[j].size(dim) * dim_stride;
-          const CTYPE* const in_ptr =
-              tensors[j].const_data_ptr<CTYPE>() + i * inner;
-          memcpy(out_ptr, in_ptr, inner * sizeof(CTYPE));
-          out_ptr += inner;
-        }
-      }
-    });
+        });
   } else {
-    ET_SELECTIVE_SWITCH(
-        REALHBBF16, dtypes, out_type, ctx, op_name, CTYPE_OUT, [&] {
+    ET_SWITCH_TENSOR_DTYPE(
+        REALHBBF16, SelectedDtypes, out_type, ctx, op_name, CTYPE_OUT, [&] {
           CTYPE_OUT* out_ptr = out.mutable_data_ptr<CTYPE_OUT>();
           for (size_t i = 0; i < outer; ++i) {
             for (size_t j = 0; j < ninputs; ++j) {
               const auto in_type = tensors[j].scalar_type();
-              ET_SELECTIVE_SWITCH(
-                  REALHBBF16, dtypes, in_type, ctx, op_name, CTYPE_IN, [&] {
+              ET_SWITCH_TENSOR_DTYPE(
+                  REALHBBF16,
+                  SelectedDtypes,
+                  in_type,
+                  ctx,
+                  op_name,
+                  CTYPE_IN,
+                  [&] {
                     if (tensors[j].numel() == 0) {
                       return;
                     }

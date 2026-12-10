@@ -358,14 +358,60 @@ ET_FORALL_SCALAR_TYPES(SPECIALIZE_CppTypeToScalarType)
 
 // In this context, "COMPLEX" means complex types based on primitive C types,
 // which is why ComplexHalf is not included.
-#define ET_FORALL_COMPLEX_TYPES(_)                    \
-  _(::executorch::aten::complex<float>, ComplexFloat) \
-  _(::executorch::aten::complex<double>, ComplexDouble)
+#define ET_FORALL_COMPLEX_TYPES(_)                            \
+  _(::executorch::runtime::ScalarTypeToCppType<               \
+        ::executorch::aten::ScalarType::ComplexFloat>::type,  \
+    ComplexFloat)                                             \
+  _(::executorch::runtime::ScalarTypeToCppType<               \
+        ::executorch::aten::ScalarType::ComplexDouble>::type, \
+    ComplexDouble)
 
-#define ET_FORALL_COMPLEXH_TYPES(_)                                     \
-  _(::executorch::aten::complex<::executorch::aten::Half>, ComplexHalf) \
-  _(::executorch::aten::complex<float>, ComplexFloat)                   \
-  _(::executorch::aten::complex<double>, ComplexDouble)
+// Keep this independent so callbacks can expand ET_FORALL_COMPLEX_TYPES.
+#define ET_FORALL_COMPLEXH_TYPES(_)                           \
+  _(::executorch::runtime::ScalarTypeToCppType<               \
+        ::executorch::aten::ScalarType::ComplexHalf>::type,   \
+    ComplexHalf)                                              \
+  _(::executorch::runtime::ScalarTypeToCppType<               \
+        ::executorch::aten::ScalarType::ComplexFloat>::type,  \
+    ComplexFloat)                                             \
+  _(::executorch::runtime::ScalarTypeToCppType<               \
+        ::executorch::aten::ScalarType::ComplexDouble>::type, \
+    ComplexDouble)
+
+/** The supported set of ET_SWITCH_ALL_TYPES, not every enum. */
+#define ET_FORALL_ALL_TYPES(_)                           \
+  ET_FORALL_REALHBBF16_TYPES(_)                          \
+  ET_FORALL_COMPLEXH_TYPES(_)                            \
+  _(::executorch::runtime::ScalarTypeToCppType<          \
+        ::executorch::aten::ScalarType::QInt8>::type,    \
+    QInt8)                                               \
+  _(::executorch::runtime::ScalarTypeToCppType<          \
+        ::executorch::aten::ScalarType::QUInt8>::type,   \
+    QUInt8)                                              \
+  _(::executorch::runtime::ScalarTypeToCppType<          \
+        ::executorch::aten::ScalarType::QInt32>::type,   \
+    QInt32)                                              \
+  _(::executorch::runtime::ScalarTypeToCppType<          \
+        ::executorch::aten::ScalarType::QUInt4x2>::type, \
+    QUInt4x2)                                            \
+  _(::executorch::runtime::ScalarTypeToCppType<          \
+        ::executorch::aten::ScalarType::QUInt2x4>::type, \
+    QUInt2x4)                                            \
+  _(::executorch::runtime::ScalarTypeToCppType<          \
+        ::executorch::aten::ScalarType::Bits1x8>::type,  \
+    Bits1x8)                                             \
+  _(::executorch::runtime::ScalarTypeToCppType<          \
+        ::executorch::aten::ScalarType::Bits2x4>::type,  \
+    Bits2x4)                                             \
+  _(::executorch::runtime::ScalarTypeToCppType<          \
+        ::executorch::aten::ScalarType::Bits4x2>::type,  \
+    Bits4x2)                                             \
+  _(::executorch::runtime::ScalarTypeToCppType<          \
+        ::executorch::aten::ScalarType::Bits8>::type,    \
+    Bits8)                                               \
+  _(::executorch::runtime::ScalarTypeToCppType<          \
+        ::executorch::aten::ScalarType::Bits16>::type,   \
+    Bits16)
 
 //
 // Utility functions to retrieve metadata for a given ScalarType
