@@ -12,6 +12,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 #include <executorch/backends/native/runtime/deserialize/DeserializeError.h>
 #include <executorch/backends/native/runtime/deserialize/Json.h>
@@ -110,6 +111,20 @@ bool is_metadata_int(const Json& value) {
       (!value.is_number_unsigned() ||
        value.get<uint64_t>() <=
            static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
+}
+
+std::optional<Json> find_metadata(
+    const std::string& metadata,
+    const std::string& name) {
+  if (metadata.empty()) {
+    return std::nullopt;
+  }
+  Json doc = parse_metadata(metadata);
+  const auto found = doc.find(name);
+  if (found == doc.end()) {
+    return std::nullopt;
+  }
+  return std::move(*found);
 }
 
 } // namespace
@@ -251,37 +266,70 @@ void Package::load_metadata() {
 }
 
 std::optional<int64_t> Package::metadata_int(const std::string& name) const {
-  if (metadata_.empty()) {
+  const auto value = find_metadata(metadata_, name);
+  if (!value) {
     return std::nullopt;
   }
-  const Json doc = parse_metadata(metadata_);
-  const auto found = doc.find(name);
-  if (found == doc.end()) {
-    return std::nullopt;
-  }
-  if (!is_metadata_int(*found)) {
+  if (!is_metadata_int(*value)) {
     throw std::runtime_error(
         "package: metadata '" + name + "' is not an integer");
   }
-  return found->get<int64_t>();
+  return value->get<int64_t>();
 }
 
 std::optional<std::vector<int64_t>> Package::metadata_ints(
     const std::string& name) const {
-  if (metadata_.empty()) {
+  const auto value = find_metadata(metadata_, name);
+  if (!value) {
     return std::nullopt;
   }
-  const Json doc = parse_metadata(metadata_);
-  const auto found = doc.find(name);
-  if (found == doc.end()) {
-    return std::nullopt;
-  }
-  if (!found->is_array() ||
-      !std::all_of(found->begin(), found->end(), is_metadata_int)) {
+  if (!value->is_array() ||
+      !std::all_of(value->begin(), value->end(), is_metadata_int)) {
     throw std::runtime_error(
         "package: metadata '" + name + "' is not a list of integers");
   }
-  return found->get<std::vector<int64_t>>();
+  return value->get<std::vector<int64_t>>();
+}
+
+std::optional<std::string> Package::metadata_string(
+    const std::string& name) const {
+  const auto value = find_metadata(metadata_, name);
+  if (!value) {
+    return std::nullopt;
+  }
+  if (!value->is_string()) {
+    throw std::runtime_error(
+        "package: metadata '" + name + "' is not a string");
+  }
+  return value->get<std::string>();
+}
+
+std::optional<std::vector<std::string>> Package::metadata_strings(
+    const std::string& name) const {
+  const auto value = find_metadata(metadata_, name);
+  if (!value) {
+    return std::nullopt;
+  }
+  if (!value->is_array() ||
+      !std::all_of(value->begin(), value->end(), [](const Json& item) {
+        return item.is_string();
+      })) {
+    throw std::runtime_error(
+        "package: metadata '" + name + "' is not a list of strings");
+  }
+  return value->get<std::vector<std::string>>();
+}
+
+std::optional<double> Package::metadata_double(const std::string& name) const {
+  const auto value = find_metadata(metadata_, name);
+  if (!value) {
+    return std::nullopt;
+  }
+  if (!value->is_number()) {
+    throw std::runtime_error(
+        "package: metadata '" + name + "' is not a number");
+  }
+  return value->get<double>();
 }
 
 std::optional<ConstantInfo> Package::constant_info(

@@ -20,7 +20,6 @@ def define_common_targets():
         deps = [
             "//executorch/backends/native/runtime:runtime",
             "//executorch/backends/native/runtime:validation",
-            "//executorch/backends/native/runtime/deserialize:checked_math",
             "//executorch/backends/native/runtime/deserialize:limits",
             "//executorch/backends/native/runtime/deserialize:owned_bytes",
             "//executorch/backends/native/runtime/deserialize:package",
