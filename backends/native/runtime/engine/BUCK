@@ -1,12 +1,10 @@
-load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target", "non_fbcode_target")
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "non_fbcode_target")
 load(":targets.bzl", "define_common_targets")
 
 oncall("executorch")
 
 # Any targets that should be shared between fbcode and xplat must be defined in
 # targets.bzl. This file can contain cell-only targets.
-
-non_fbcode_target(_kind = define_common_targets)
 
 # Platforms a ggml GPU backend set builds on: its accelerator plus the x86_64
 # Linux CPU backend it also links. See CUDA_COMPAT and HIP_COMPAT in
@@ -33,4 +31,4 @@ non_fbcode_target(
     visibility = ["PUBLIC"],
 )
 
-fbcode_target(_kind = define_common_targets)
+define_common_targets()
