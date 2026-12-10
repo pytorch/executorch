@@ -494,10 +494,22 @@ class _CuteOperandFacts(NamedTuple):
     stable_layouts: set[Node]
 
 
-def _cute_operand_facts(
-    root: GraphModule, aligned_roots: set[Node], stale: set[Node]
-) -> _CuteOperandFacts:
-    """Find stable layouts and 16-byte aligned operands in the root graph."""
+def _cute_getitem_alias_source(node: Node) -> tuple[Node, object] | None:
+    if len(node.args) != 2:
+        return None
+    source, index = node.args
+    if not isinstance(source, Node) or type(index) is not int:
+        return None
+    values = source.meta.get("val")
+    if not isinstance(values, (list, tuple)) or not -len(values) <= index < len(values):
+        return None
+    return source, values[index]
+
+
+def _cute_storage_alignment_checker(
+    aligned_roots: set[Node], stale: set[Node]
+) -> Callable[[Node, FakeTensor], bool]:
+    """Trace operands back to storage known to be aligned."""
     aten = torch.ops.aten
     allocating_ops = {
         aten.empty.memory_format,
@@ -528,17 +540,10 @@ def _cute_operand_facts(
         if isinstance(target, EdgeOpOverload):
             target = target._op
         if target is operator.getitem:
-            if len(node.args) != 2:
+            alias = _cute_getitem_alias_source(node)
+            if alias is None:
                 return False
-            source, index = node.args
-            if not isinstance(source, Node) or type(index) is not int:
-                return False
-            values = source.meta.get("val")
-            if not isinstance(values, (list, tuple)) or not -len(values) <= index < len(
-                values
-            ):
-                return False
-            value = values[index]
+            source, value = alias
         elif isinstance(target, torch._ops.OpOverload) and target.namespace == "aten":
             if target.is_view:
                 source = node.args[0] if node.args else node.kwargs.get("self")
@@ -571,6 +576,14 @@ def _cute_operand_facts(
             and has_aligned_storage(source, value)
         )
 
+    return has_aligned_storage
+
+
+def _cute_operand_facts(
+    root: GraphModule, aligned_roots: set[Node], stale: set[Node]
+) -> _CuteOperandFacts:
+    """Find stable layouts and 16-byte aligned operands in the root graph."""
+    has_aligned_storage = _cute_storage_alignment_checker(aligned_roots, stale)
     aligned = set()
     stable_layouts = set()
     unstable: set[Node] = set(stale)

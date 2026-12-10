@@ -31,6 +31,7 @@ import cutlass.cute as cute
 
 # Outside any guard on purpose: a moved private module must fail, not skip.
 from helion._compiler.cute.cutedsl_compat import check_cute_backend_requirements
+from helion.exc import CuteBackendUnavailable
 
 
 def _cute_unavailable_reason() -> str | None:
@@ -38,9 +39,17 @@ def _cute_unavailable_reason() -> str | None:
         return "CUDA required"
     if torch.cuda.get_device_capability() < (10, 0):
         return "Helion's CuTe backend targets Blackwell (SM100) GPUs"
-    # On a GPU new enough for CuTe, a requirements failure is a broken DSL
-    # install: fail loudly instead of skipping the whole suite.
-    check_cute_backend_requirements()
+    try:
+        check_cute_backend_requirements()
+    except CuteBackendUnavailable as error:
+        # The Buck wheel pin can lag Helion's minimum supported version.
+        reason = str(error).split("\n", 1)[0]
+        if not reason.startswith(
+            "The 'cute' backend cannot run in this environment: "
+            "the installed CuTe DSL is too old ("
+        ):
+            raise
+        return reason
     return None
 
 
