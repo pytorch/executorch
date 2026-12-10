@@ -169,6 +169,8 @@ def test_native_template_selection_and_profile_isolation(tokenizer_dir):
         {"unknown": "x"},
         {"model_identity": None},
         {"tool_use_instruction": " \t"},
+        {"tool_preamble": " \n"},
+        {"tool_recipient_order": "descending"},
     ],
 )
 def test_constructor_validates_system_profile(profile):
