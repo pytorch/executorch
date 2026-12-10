@@ -582,6 +582,63 @@ def test_tool_result_names_survive_token_replay(stream, preserve):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("preserve", [False, True])
+def test_tool_alias_fallback_skips_token_replay_for_consistent_names(stream, preserve):
+    import asyncio
+
+    from executorch.examples.llm_server.python.protocol import (
+        ChatCompletionRequest,
+        ChatMessage,
+    )
+    from executorch.examples.models.muse_glimmer.tests.test_serve import _create_message
+
+    emitted = "lookup.lookup" if preserve else "lookup"
+    expected = "lookup" if preserve else "lookup.lookup"
+    serving, runtime = _glimmer_serving(
+        [
+            {"text": _atem(emitted, []), "gen_ids": [777]},
+            {"text": " to=user<|message|>Done"},
+        ],
+        template=_bundled_template(preserve_tool_names=preserve),
+    )
+    serving._tool_detector_cls = AtemToolCallDetector
+    tools = [{"type": "function", "function": {"name": "lookup", "parameters": {}}}]
+    user = ChatMessage(role="user", content="Find it")
+
+    async def scenario():
+        first = await _create_message(
+            serving,
+            ChatCompletionRequest(
+                messages=[user], tools=tools, session_id="s", stream=stream
+            ),
+        )
+        assert first["tool_calls"][0]["function"]["name"] == "lookup"
+        call_id = first["tool_calls"][0]["id"]
+        await _create_message(
+            serving,
+            ChatCompletionRequest(
+                messages=[
+                    user,
+                    ChatMessage(**first),
+                    ChatMessage(role="tool", tool_call_id=call_id, content="FOUND"),
+                ],
+                tools=tools,
+                session_id="s",
+                stream=stream,
+            ),
+        )
+        prompt = runtime.prompts[1]
+        assert prompt.segments is None
+        assert f'<atem:invoke name="{expected}">' in prompt.text
+        assert (
+            f'<|start|>tool {expected}<|message|><tool_output name="{expected}">'
+            in prompt.text
+        )
+
+    asyncio.run(scenario())
+
+
 def _bundled_template(*, preserve_tool_names=False):
     from pathlib import Path
 

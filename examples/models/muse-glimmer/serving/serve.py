@@ -254,12 +254,18 @@ class MuseGlimmerServingChat(ServingChat):
         if self._tool_detector_cls is not None and issubclass(
             self._tool_detector_cls, AtemToolCallDetector
         ):
-            parsed = self._tool_detector_cls().detect_and_parse(
+            detector = self._tool_detector_cls()
+            parsed = detector.detect_and_parse(
                 raw_text,
                 context.schemas,
                 finish_reason=finish_reason,
                 truncated=request_stopped,
             )
+            if any(
+                emitted != self._format_tool_name(resolved)
+                for emitted, resolved in getattr(detector, "emitted_names", ())
+            ):
+                context.skip_replay = True
             parsed.normal_text = self._split_reasoning(parsed.normal_text)[1]
             return parsed
         return super()._parse_tools(

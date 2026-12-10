@@ -231,6 +231,7 @@ class _AdmissionRetryStream:
 class ToolContext:
     schemas: dict = field(default_factory=dict)
     incomplete: bool = False
+    skip_replay: bool = False
 
 
 @dataclass
@@ -1246,7 +1247,7 @@ class ServingChat:
             # Hidden post-EOS tokens must not be spliced into a later echo.
             generated_token_ids=(
                 None
-                if req.ignore_eos or tool_context.incomplete
+                if req.ignore_eos or tool_context.incomplete or tool_context.skip_replay
                 else stats.generated_token_ids
             ),
             prior_turns=sum(1 for m in req.messages if m.role == "assistant"),
@@ -1580,7 +1581,7 @@ class ServingChat:
             # Hidden post-EOS tokens must not be spliced into a later echo.
             generated_token_ids=(
                 None
-                if req.ignore_eos or tool_context.incomplete
+                if req.ignore_eos or tool_context.incomplete or tool_context.skip_replay
                 else stats.generated_token_ids
             ),
             prior_turns=sum(1 for m in req.messages if m.role == "assistant"),
