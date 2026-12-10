@@ -135,6 +135,12 @@ struct GgmlEngineOptions {
   // once, when the executable is compiled, and every call reads their
   // results. False (testing only): they are computed on every call.
   bool fold_constants = true;
+  // Default (true): compile reads every page of the constants a CPU device
+  // reads in place from a mapped package (in_place_constant_bytes), so calls
+  // do not fault them in from disk. False: their pages are read on first use,
+  // which compiles faster and slows the first calls on a cold page cache.
+  // Affects only those constants.
+  bool prefault_mapped_constants = true;
   // Ops: scaled_dot_product_attention, the custom SDPA and
   // kvcache.update_and_attend. Off: quantized off-graph K/V are converted to
   // F32 before attention.
@@ -174,6 +180,24 @@ class GgmlEngineHost final : public EngineHost {
       const EngineContextOptions& bindings,
       const EngineExecutionPolicy& policy) override;
 
+  // Rows in the memory of the device this host's contexts run on. An output
+  // writes at most 2^32 - 1 values into one per execute, on every device.
+  std::shared_ptr<RowsBuffer> create_rows_buffer(
+      ScalarType dtype,
+      int64_t rows,
+      int64_t row_elements) override;
+
+  // Shares constants another context of this host exported: a candidate whose
+  // local constant has the source's metadata and package bytes, and whose
+  // bindings would load exactly what the source holds (not, for example,
+  // under another dequantization option), uses the source's tensor; the
+  // others load from `package`, or throw under SharePolicy::kRequired.
+  std::unique_ptr<EngineContext> create_context_sharing_constants(
+      std::shared_ptr<const Program> program,
+      std::shared_ptr<const Package> package,
+      const EngineContextOptions& options,
+      SharedConstantCandidates candidates) override;
+
   std::unique_ptr<GgmlEngineContext> create_ggml_context(
       std::shared_ptr<const Program> program,
       std::shared_ptr<const Package> package,
@@ -197,10 +221,26 @@ class GgmlEngineContext final : public EngineContext {
  public:
   ~GgmlEngineContext() override;
 
+  // Lends constants that are self-contained, a plain or packed (GGUF) tensor,
+  // and that this context loaded itself; one whose values depend on other
+  // constants, such as an AffineGroup weight and its scales, is refused, and
+  // one used from another context's storage is lent only by that context.
+  std::shared_ptr<const SharedConstants> export_constants(
+      const std::vector<std::string>& data_keys) const override;
+  std::vector<std::string> shared_constant_keys() const override;
+
   size_t materialized_constant_bytes() const;
+  // Bytes of the distinct constants bound to another context's storage
+  // rather than loaded; materialized_constant_bytes() excludes them.
+  size_t deduped_constant_bytes() const;
   // Constant bytes copied onto the heap on their way into ggml buffers, rather
   // than read in place from the package.
   size_t heap_copied_constant_bytes() const;
+  // Bytes of constants a CPU context binds in place in a mapped package, its
+  // own or the base an import reads, where its tensors read them, rather than
+  // loads into its own buffers;
+  // materialized_constant_bytes() excludes them.
+  size_t in_place_constant_bytes() const;
   // Bytes of F32 KV caches stored in F16 (see f32_gpu_kv_cache_for_testing).
   size_t f16_kv_cache_bytes() const;
   // Bytes of the off-graph KV cache storage the context binds, as allocated
@@ -221,7 +261,9 @@ class GgmlEngineContext final : public EngineContext {
       std::shared_ptr<const Package> package,
       GgmlEngineOptions options,
       std::shared_ptr<executorch::extension::llm::cache::Cache> cache,
-      GgmlKvCache kv_cache);
+      GgmlKvCache kv_cache,
+      const void* host);
+  void share_constants(const SharedConstantCandidates& candidates);
 
   std::unique_ptr<EngineExecutable> compile_method(
       const Method& method) override;
