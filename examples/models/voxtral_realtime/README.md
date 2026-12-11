@@ -42,7 +42,7 @@ Export a preprocessor `.pte` to convert raw audio into the format the
 model expects:
 
 ```bash
-python -m executorch.extension.audio.mel_spectrogram \
+python -m executorch.extension.audio.frontend.whisper_log_mel \
     --feature_size 128 \
     --streaming \
     --output_file ./voxtral_rt_exports/preprocessor.pte
@@ -51,7 +51,7 @@ python -m executorch.extension.audio.mel_spectrogram \
 For offline mode:
 
 ```bash
-python -m executorch.extension.audio.mel_spectrogram \
+python -m executorch.extension.audio.frontend.whisper_log_mel \
     --feature_size 128 \
     --max_audio_len 300 \
     --output_file ./voxtral_rt_exports/preprocessor.pte
@@ -60,7 +60,7 @@ python -m executorch.extension.audio.mel_spectrogram \
 For MLX backend, use `--backend mlx`:
 
 ```bash
-python -m executorch.extension.audio.mel_spectrogram \
+python -m executorch.extension.audio.frontend.whisper_log_mel \
     --feature_size 128 \
     --max_audio_len 300 \
     --backend mlx \
@@ -71,7 +71,7 @@ For streaming, use a separate preprocessor with `--streaming` (no audio
 length limit):
 
 ```bash
-python -m executorch.extension.audio.mel_spectrogram \
+python -m executorch.extension.audio.frontend.whisper_log_mel \
     --feature_size 128 \
     --streaming \
     --output_file ./voxtral_streaming_exports/preprocessor.pte
@@ -80,7 +80,7 @@ python -m executorch.extension.audio.mel_spectrogram \
 For streaming with MLX backend:
 
 ```bash
-python -m executorch.extension.audio.mel_spectrogram \
+python -m executorch.extension.audio.frontend.whisper_log_mel \
     --feature_size 128 \
     --streaming \
     --backend mlx \
