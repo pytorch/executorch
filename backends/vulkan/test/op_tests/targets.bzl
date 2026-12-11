@@ -176,6 +176,8 @@ def define_common_targets(is_fbcode = False):
         src_file=":generated_op_correctness_tests_cpp[op_tests.cpp]"
     )
 
+    define_test_targets("cat_test")
+
     define_test_targets(
         "sdpa_av_test",
         extra_deps = [
