@@ -1,0 +1,289 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Lowering of mlx::packed_8da4w_linear_helion over stand-in kernels: no Helion
+or GPU needed. The kernels' numerics are checked where they are generated."""
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import torch
+from executorch.backends.mlx import MLXPartitioner
+from executorch.backends.mlx.custom_kernel_ops import packed_int4_linear_helion as h
+from executorch.backends.mlx.custom_kernel_ops.packed_int4_linear import (
+    packed_8da4w_linear,
+)
+from executorch.backends.mlx.test.test_utils import (
+    get_mlx_node_counts,
+    inspect_pte_file,
+)
+from executorch.exir import EdgeCompileConfig, to_edge_transform_and_lower
+from torch import nn
+
+N, K, GROUP = 64, 512, 256
+
+
+def _launch(name, inputs, outputs):
+    """A stand-in launch: ``inputs`` (name, source), ``outputs`` (name, shape,
+    dtype)."""
+    return {
+        "name": name,
+        "source": "",
+        "header": "",
+        "input_names": [n for n, _ in inputs],
+        "inputs_from": [s for _, s in inputs],
+        "output_names": [n for n, _, _ in outputs],
+        "output_shapes": [s for _, s, _ in outputs],
+        "output_dtypes": [d for _, _, d in outputs],
+        "threadgroup": [32, 1, 1],
+        "grid": [512, 1, 1],
+    }
+
+
+def _kernel(name, rows):
+    """A stand-in one-launch pipeline on the operator's activation codes."""
+    inputs = [
+        ("w", "codes"),
+        ("scale", "scale"),
+        ("xq", "xq"),
+        ("offset", "offset"),
+        ("s", "s"),
+    ]
+    return {
+        "rows": rows,
+        "launches": [_launch(name, inputs, [("out", [rows, N], "bfloat16")])],
+        "output": [0, "out"],
+    }
+
+
+EXACT = [_kernel("exact1", 1), _kernel("exact16", 16)]
+KERNELS = {f"{N},{K},{GROUP}": {"exact": EXACT, "nax": True}}
+KERNEL_NAMES = {"exact1", "exact16"}
+
+
+#: A two-launch pipeline at 2 rows: a quantizer, then a kernel reading its
+#: codes and scales, the weight codes and the group-major coefficients.
+PIPELINE2 = {
+    "rows": 2,
+    "launches": [
+        _launch(
+            "pipe2_l0",
+            [("x", "x")],
+            [("xq", [2, K], "int8"), ("sx", [2], "float16")],
+        ),
+        _launch(
+            "pipe2_l1",
+            [
+                ("xq", "launch0.xq"),
+                ("w", "codes"),
+                ("sc", "scale"),
+                ("off", "offset"),
+                ("s", "launch0.sx"),
+            ],
+            [("out", [2, N], "bfloat16")],
+        ),
+    ],
+    "output": [1, "out"],
+}
+PIPELINE_NAMES = {"pipe2_l0", "pipe2_l1"}
+
+
+class Linear(nn.Module):
+    def __init__(self, n=N, k=K):
+        super().__init__()
+        # The same weights for every instance of a shape: the operator's
+        # lowering depends on their range.
+        g = torch.Generator().manual_seed(0)
+        self.register_buffer(
+            "codes", torch.randint(256, (n, k // 2), dtype=torch.uint8, generator=g)
+        )
+        self.register_buffer("scale", torch.rand(n, k // GROUP, generator=g).half())
+        self.register_buffer("offset", -torch.rand(n, k // GROUP, generator=g).half())
+
+    def forward(self, x):
+        return h.packed_8da4w_linear_helion(x, self.codes, self.scale, self.offset)
+
+
+class OperatorLinear(Linear):
+    def forward(self, x):
+        return packed_8da4w_linear(x, self.codes, self.scale, self.offset)
+
+
+def lowered_graph(module, k=K):
+    x = torch.randn(1, 5, k).bfloat16()
+    seq = torch.export.Dim("seq", min=1, max=64)
+    ep = torch.export.export(module, (x,), dynamic_shapes=({1: seq},), strict=False)
+    lowered = to_edge_transform_and_lower(
+        ep,
+        partitioner=[MLXPartitioner()],
+        compile_config=EdgeCompileConfig(
+            _check_ir_validity=False, _skip_dim_order=True
+        ),
+    )
+    with tempfile.TemporaryDirectory() as d:
+        pte = Path(d) / "model.pte"
+        pte.write_bytes(lowered.to_executorch().buffer)
+        return get_mlx_node_counts(pte), inspect_pte_file(pte)["graph"]
+
+
+def node_counts(module, k=K):
+    return lowered_graph(module, k)[0]
+
+
+def kernels_reached(graph, chain):
+    """The MetalKernelNode names a chain runs, following its IfNodes."""
+    chains, seen, names, todo = graph["instruction_chains"], set(), set(), [chain]
+    while todo:
+        c = todo.pop()
+        if c in seen:
+            continue
+        seen.add(c)
+        for node in chains[c]["instructions"]:
+            if node.get("op_name") == "MetalKernelNode":
+                names.add(node["name"])
+            elif node.get("op_name") == "IfNode":
+                todo += [node["then_chain_idx"], node["else_chain_idx"]]
+    return names
+
+
+def device_gate(graph):
+    """The main chain's IfNode on the runtime's NAX check."""
+    main = graph["instruction_chains"][graph.get("main_chain_idx", 0)]["instructions"]
+    nax = [n["out"] for n in main if n.get("op_name") == "DeviceHasNaxNode"]
+    (gate,) = (n for n in main if n.get("op_name") == "IfNode" and n["cond"] in nax)
+    return gate
+
+
+class PackedInt4LinearHelionTest(unittest.TestCase):
+    def load(self, kernels):
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump(kernels, f)
+        h.load_kernels(f.name)
+        self.addCleanup(h._KERNELS.clear)
+
+    def test_eager_matches_operator(self):
+        self.load(KERNELS)
+        m = Linear()
+        x = torch.randn(3, K).bfloat16()
+        torch.testing.assert_close(
+            m(x), packed_8da4w_linear(x, m.codes, m.scale, m.offset), rtol=0, atol=0
+        )
+
+    def test_rows_branch_to_exact_and_operator_kernels(self):
+        # Each Helion branch runs the operator's activation codes, then its
+        # kernel, behind the rows check and an exact check per row count.
+        # Every other row count jumps to the operator's own lowering of the
+        # same linear, emitted once, which the device branch also selects. At
+        # load, on GPUs with NAX, the operator's group-major coefficients.
+        operator = node_counts(OperatorLinear())
+        self.load(KERNELS)
+        counts = node_counts(Linear())
+        self.assertEqual(
+            counts.get("MetalKernelNode"), 2 * 2 + operator["MetalKernelNode"]
+        )
+        self.assertEqual(counts.get("IfNode"), 1 + 2 + 1 + 1 + 1 + operator["IfNode"])
+
+    def test_kernels_and_operator_read_one_copy_of_the_codes(self):
+        _, operator_graph = lowered_graph(OperatorLinear())
+        self.load(KERNELS)
+        _, graph = lowered_graph(Linear())
+
+        def names(g):
+            # Every named slot but the output, which is named for the op.
+            names = (s["name"].rsplit("/", 1)[-1] for s in g["named_slots"])
+            return sorted(n for n in names if not n.startswith("mlx_packed_8da4w"))
+
+        self.assertEqual(names(graph), names(operator_graph))
+        self.assertEqual(names(graph).count("codes.unsigned_int4"), 1)
+
+    def test_helion_kernels_run_only_where_the_runtime_finds_nax(self):
+        # The main chain ends in a branch on the runtime's NAX check: Helion's
+        # kernels on NAX, else the operator's lowering.
+        _, operator_graph = lowered_graph(OperatorLinear())
+        self.load(KERNELS)
+        _, graph = lowered_graph(Linear())
+        gate = device_gate(graph)
+        operator_kernels = kernels_reached(graph, gate["else_chain_idx"])
+        self.assertEqual(
+            operator_kernels,
+            kernels_reached(operator_graph, operator_graph.get("main_chain_idx", 0)),
+        )
+        self.assertFalse(operator_kernels & KERNEL_NAMES)
+        helion_kernels = kernels_reached(graph, gate["then_chain_idx"])
+        self.assertEqual(helion_kernels & KERNEL_NAMES, KERNEL_NAMES)
+        # Nothing reaches a Helion kernel except through the gate's NAX side.
+        main = graph.get("main_chain_idx", 0)
+        self.assertEqual(
+            kernels_reached(graph, main) - operator_kernels,
+            helion_kernels - operator_kernels,
+        )
+
+    def test_pipeline_launches_read_earlier_launches(self):
+        # An exact row count may hold a pipeline: its launches in order, each
+        # reading the activation, a weight plane or an earlier launch's
+        # outputs, and the last writing the linear's output; no quantizer of
+        # the operator's.
+        self.load({f"{N},{K},{GROUP}": {"exact": [*EXACT, PIPELINE2], "nax": True}})
+        counts, graph = lowered_graph(Linear())
+        self.load(KERNELS)
+        without = node_counts(Linear())
+        self.assertEqual(counts["MetalKernelNode"], without["MetalKernelNode"] + 2)
+        gate = device_gate(graph)
+        self.assertLessEqual(
+            PIPELINE_NAMES, kernels_reached(graph, gate["then_chain_idx"])
+        )
+        launches = {
+            n["name"]: n
+            for c in graph["instruction_chains"]
+            for n in c["instructions"]
+            if n.get("name") in PIPELINE_NAMES
+        }
+        first, second = launches["pipe2_l0"], launches["pipe2_l1"]
+        self.assertEqual(second["inputs"][0], first["outputs"][0])
+        self.assertEqual(second["inputs"][4], first["outputs"][1])
+
+    def test_kernels_without_nax_run_where_the_runtime_finds_none(self):
+        # Kernels for GPUs without NAX ("nax": false) take the gate's other
+        # side, and read group-major coefficients transposed at load there.
+        _, operator_graph = lowered_graph(OperatorLinear())
+        self.load({f"{N},{K},{GROUP}": {"exact": [PIPELINE2], "nax": False}})
+        counts, graph = lowered_graph(Linear())
+        gate = device_gate(graph)
+        self.assertEqual(
+            kernels_reached(graph, gate["then_chain_idx"]),
+            kernels_reached(operator_graph, operator_graph.get("main_chain_idx", 0)),
+        )
+        self.assertLessEqual(
+            PIPELINE_NAMES, kernels_reached(graph, gate["else_chain_idx"])
+        )
+        operator = node_counts(OperatorLinear())
+        self.assertEqual(
+            counts.get("TransposeNode", 0), operator.get("TransposeNode", 0) + 2
+        )
+
+    def test_weights_without_kernels_lower_as_operator(self):
+        self.load(KERNELS)
+        self.assertEqual(node_counts(Linear(n=128)), node_counts(OperatorLinear(n=128)))
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Test the lowering of mlx::packed_8da4w_linear_helion"
+    )
+    parser.add_argument("action", choices=["run", "list"])
+    parser.add_argument("-v", "--verbose", action="store_true")
+    args = parser.parse_args()
+
+    tests = unittest.defaultTestLoader.loadTestsFromTestCase(PackedInt4LinearHelionTest)
+    if args.action == "list":
+        print(*(test.id() for test in tests), sep="\n")
+    else:
+        runner = unittest.TextTestRunner(verbosity=2 if args.verbose else 1)
+        raise SystemExit(not runner.run(tests).wasSuccessful())
