@@ -3,7 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from typing import Literal
+from typing import cast, Literal
 
 import torch
 from executorch.backends.arm.tosa.dialect.lib import TosaValueError
@@ -18,6 +18,7 @@ from executorch.backends.arm.tosa.specification import (
     get_context_spec,
     TosaSpecification,
 )
+from executorch.backends.arm.tosa.tosa_mx_tensor import TosaMxTensor
 
 
 def _validate_resize_mode(resize_mode: str) -> None:
@@ -87,7 +88,10 @@ def RESIZE(
             f"Input tensor must be 4D, but got {x.dim()}D", op="RESIZE"
         )
     _validate_resize_mode(resize_mode)
-    output_dtype = _get_output_dtype(x.dtype, tosa_spec, resize_mode)
+    if isinstance(x, TosaMxTensor):
+        x.mx_type.validate_spec(tosa_spec)
+        if resize_mode != "nearest":
+            raise ValueError("Composite RESIZE only supports nearest-neighbor")
 
     input_shape = x.shape
     H, W = input_shape[1], input_shape[2]
@@ -111,8 +115,43 @@ def RESIZE(
     else:
         OH, OW = output_hw
 
+    if isinstance(x, TosaMxTensor):
+        # Integer coordinates implement TOSA's nearest selection, including ties.
+        indices = []
+        for length, output_length, numerator, denominator, displacement in (
+            (H, OH, scale[0], scale[1], offset[0]),
+            (W, OW, scale[2], scale[3], offset[1]),
+        ):
+            positions = (
+                torch.arange(output_length, device=x.device) * denominator
+                + displacement
+            )
+            selected = cast(
+                torch.Tensor, (positions * 2 + numerator) // (2 * numerator)
+            )
+            indices.append(selected.clamp(0, length - 1))
+        payload = (
+            x.payload.view(torch.uint8)
+            .index_select(1, indices[0])
+            .index_select(2, indices[1])
+            .view(x.payload.dtype)
+        )
+        scales = (
+            x.scales.view(torch.uint8)
+            .index_select(1, indices[0])
+            .index_select(2, indices[1])
+            .view(x.scales.dtype)
+        )
+        return TosaMxTensor(payload.contiguous(), scales.contiguous(), x.mx_type)
+
+    output_dtype = _get_output_dtype(x.dtype, tosa_spec, resize_mode)
     fake_aten_tensor = torch.empty(
         size=(input_shape[0], OH, OW, input_shape[3]), dtype=output_dtype
     )
 
     return fake_aten_tensor
+
+
+@TosaMxTensor.implements(torch.ops.tosa.RESIZE.default)
+def _mx_resize_dispatch(func, types, args, kwargs):
+    return RESIZE(*args, **kwargs)
