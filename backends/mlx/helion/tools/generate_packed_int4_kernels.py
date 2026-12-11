@@ -10,7 +10,9 @@
         executorch.examples.models.muse_glimmer.helion_kernels.m5_max_8da4w \\
         /tmp/m5_max_8da4w_kernels.json
 
-Imports the target module: its ``GROUP``, ``REQUIRES_NAX`` and ``KERNELS``,
+Imports the target module: its ``HELION`` and ``GPU``, the Helion commit and
+the GPU (Metal device name) it must be captured with, and its ``GROUP``,
+``REQUIRES_NAX`` and ``KERNELS``,
 per weight shape (N, K) a pipeline per row count. A pipeline is its launches
 in order, each a Helion kernel (``module:function``, such as those of
 ``codegen/packed_8da4w_kernels.py``) at a config, with its arguments' shapes,
@@ -36,6 +38,10 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 from executorch.backends.mlx.helion.registry import dtype_name
+from executorch.backends.mlx.helion.tools.generate_cache_kernels import (
+    capture_gpu,
+    helion_commit,
+)
 
 #: Where a launch reads a tensor from: the activation ``x``, its FP16 codes
 #: ``xq`` and their FP32 scales ``s`` (the operator's
@@ -113,6 +119,27 @@ def pipeline_spec(name: str, pipeline: Dict[str, Any]) -> Dict[str, Any]:
     return {"launches": launches, "output": [last, out_name]}
 
 
+def check_capture(target, gpu: str) -> None:
+    """Refuse to capture ``target`` on any GPU but the one it is pinned for
+    (``GPU``, a Metal device name: Helion writes a kernel for the GPU that
+    captures it) or with any Helion but the commit it pins (``HELION``: its
+    pipelines are checked against the formula with that commit's kernels, and
+    another commit may write them differently). Both pins are read from the
+    imported module, whatever name it was imported by."""
+    if gpu != target.GPU:
+        raise RuntimeError(
+            f"{target.__name__} is pinned for {target.GPU}; capture it there, "
+            f"not on {gpu or 'this GPU'}"
+        )
+    installed = helion_commit()
+    if installed != target.HELION:
+        raise RuntimeError(
+            f"{target.__name__} pins Helion {target.HELION}, not the installed "
+            f"{installed}: pip install --no-deps "
+            f"'helion @ git+https://github.com/pytorch/helion.git@{target.HELION}'"
+        )
+
+
 def generate(target) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     for (n, k), pipelines in target.KERNELS.items():
@@ -132,7 +159,9 @@ def main(argv: Optional[Tuple[str, ...]] = None) -> None:
     ap.add_argument("target", help="module with GROUP, REQUIRES_NAX and KERNELS")
     ap.add_argument("out", type=Path, help="kernels JSON to write")
     a = ap.parse_args(argv)
-    kernels = generate(importlib.import_module(a.target))
+    target = importlib.import_module(a.target)
+    check_capture(target, capture_gpu())
+    kernels = generate(target)
     a.out.write_text(json.dumps(kernels, sort_keys=True))
     count = sum(len(v["exact"]) for v in kernels.values())
     print(f"wrote {count} pipelines for {len(kernels)} weight shapes to {a.out}")
