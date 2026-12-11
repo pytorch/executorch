@@ -19,6 +19,7 @@ from executorch.backends.arm._passes import (
 )
 from executorch.backends.arm._passes.arm_pass_manager import ArmPassManager
 from executorch.backends.arm._passes.tosa_lowering_utils import create_const
+from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
 from executorch.backends.arm.tosa.compile_spec import TosaCompileSpec
 from executorch.backends.arm.tosa.dialect.lib import TosaValueError
 from executorch.backends.arm.tosa.specification import (
@@ -796,3 +797,18 @@ def test_rewrite_slice_keeps_symbolic_bound():
     )
 
     assert isinstance(slice_node.args[3], Node)
+
+
+def test_remove_broadcast_copy_pipeline() -> None:
+    class Model(torch.nn.Module):
+        def forward(self, x, y):
+            return torch.ops.aten.copy.default(x, y)
+
+    copy = "executorch_exir_dialects_edge__ops_aten_copy_default"
+    PassPipeline(
+        Model(),
+        (torch.zeros(2), torch.ones(1)),
+        ops_before_pass={copy: 1},
+        ops_not_after_pass=[copy],
+        pass_list=[RemoveNoopPass],
+    ).run()

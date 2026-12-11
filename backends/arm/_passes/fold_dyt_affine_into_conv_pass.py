@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -15,6 +16,7 @@ from typing import cast, Set, Type
 import torch
 from executorch.backends.arm._passes.arm_pass import ArmPass
 from executorch.backends.arm._passes.arm_pass_utils import (
+    create_constant_placeholder_from_node,
     get_constant_placeholder_kind,
     get_param_tensor,
     is_persistent_buffer,
@@ -24,10 +26,7 @@ from executorch.backends.arm._passes.fold_dyt_alpha_into_lut_pass import (
     _RescaleParams,
 )
 from executorch.backends.arm._passes.quant_args import QuantArgs
-from executorch.backends.transforms.utils import (
-    create_constant_placeholder,
-    delete_constant_placeholder,
-)
+from executorch.backends.transforms.utils import delete_constant_placeholder
 from executorch.exir import ExportedProgram
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
@@ -600,13 +599,14 @@ class FoldDyTAffineIntoConvPass(ArmPass):
         kind = get_constant_placeholder_kind(self.exported_program, original)
         persistent_buffer = is_persistent_buffer(self.exported_program, original)
         with graph.inserting_before(original):
-            return create_constant_placeholder(
+            return create_constant_placeholder_from_node(
                 self.exported_program,
                 graph=graph,
                 name=name,
                 kind=kind,
                 data=data,
                 persistent_buffer=persistent_buffer,
+                from_node=original,
             )
 
     def _conv_operands(self, match: _DyTAffineMatch) -> _ConvOperands | None:

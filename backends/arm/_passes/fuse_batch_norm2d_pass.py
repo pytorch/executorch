@@ -9,6 +9,7 @@ from typing import Set, Type
 import torch
 from executorch.backends.arm._passes import ArmPass
 from executorch.backends.arm._passes.arm_pass_utils import (
+    create_constant_placeholder_from_node,
     create_node,
     get_first_fake_tensor,
 )
@@ -289,16 +290,17 @@ class FuseBatchNorm2dPass(ArmPass):
             # batch norms, so the names must include the batch norm.
             fused_suffix = f"_{node.name}_fused_bn"
             with graph_module.graph.inserting_before(input_weight_node):
-                fused_conv_weight_node = create_constant_placeholder(
+                fused_conv_weight_node = create_constant_placeholder_from_node(
                     exp_program=self.exported_program,
                     graph=graph_module.graph,
                     kind=InputKind.PARAMETER,
                     name=input_weight_node.name + fused_suffix,
                     data=fused_weight,
+                    from_node=node,
                 )
 
                 if fused_bias is not None:
-                    fused_input_bias_node = create_constant_placeholder(
+                    fused_input_bias_node = create_constant_placeholder_from_node(
                         exp_program=self.exported_program,
                         graph=graph_module.graph,
                         kind=InputKind.PARAMETER,
@@ -306,6 +308,7 @@ class FuseBatchNorm2dPass(ArmPass):
                             input_weight_node, input_bias_node, fused_suffix
                         ),
                         data=fused_bias,
+                        from_node=node,
                     )
                 else:
                     fused_input_bias_node = None

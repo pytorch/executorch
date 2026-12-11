@@ -1211,6 +1211,32 @@ class ArmTester(tester.Tester):
 
             raise NotImplementedError(f"Cannot check dtypes for stage {self.cur}")
 
+    def _verify_metadata_propagation_pre(self):
+        if self.cur is None:
+            raise ValueError("self.cur is None")
+        graph_module = cast(
+            torch.fx.GraphModule | None, self.stages[self.cur].graph_module
+        )
+        if graph_module is None:
+            raise ValueError("graph_module is None")
+        for i, node in enumerate(graph_module.graph.nodes):
+            node.meta["test_id"] = f"test_id_{i}"
+
+    def _verify_metadata_propagation_post(self):
+        if self.cur is None:
+            raise ValueError("self.cur is None")
+        graph_module = cast(
+            torch.fx.GraphModule | None, self.stages[self.cur].graph_module
+        )
+        if graph_module is None:
+            raise ValueError("graph_module is None")
+        no_id = [
+            node for node in graph_module.graph.nodes if "test_id" not in node.meta
+        ]
+        assert (
+            len(no_id) == 0
+        ), f"{len(no_id)} nodes did not have metadata correctly propagated: {no_id}"
+
 
 def _get_dtype_distribution(
     graph: Graph, tosa_spec: TosaSpecification

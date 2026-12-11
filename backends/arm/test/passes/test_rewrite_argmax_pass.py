@@ -6,6 +6,7 @@
 import pytest
 import torch
 from executorch.backends.arm._passes.rewrite_argmax_pass import RewriteArgmaxPass
+from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
 from executorch.backends.arm.tosa.specification import (
     TosaLoweringContext,
     TosaSpecification,
@@ -156,3 +157,17 @@ def test_rewrite_argmin_preserves_provenance():
         assert "originating ArgMin stack trace" in generated[0].meta.get(
             "stack_trace", ""
         )
+
+
+def test_rewrite_argmax_pipeline() -> None:
+    argmax = "executorch_exir_dialects_edge__ops_aten_argmax_default"
+    pipeline = PassPipeline(
+        ArgmaxBoundary(torch.int32, False),
+        (torch.tensor([[1.0, 2.0]]),),
+        ops_before_pass={argmax: 1},
+        ops_not_after_pass=[argmax],
+        pass_list=[RewriteArgmaxPass],
+    )
+    # The TOSA dialect has no CPU kernel for argmax.
+    pipeline.pop_stage("run_method_and_compare_outputs")
+    pipeline.run()

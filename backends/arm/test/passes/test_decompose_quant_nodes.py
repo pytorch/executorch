@@ -6,9 +6,17 @@
 from typing import Tuple
 
 import torch
-from executorch.backends.arm._passes import DecomposeQuantNodesPass
+from executorch.backends.arm._passes import (
+    DecomposeChooseQParamsSymmetricPass,
+    DecomposeQuantNodesPass,
+)
 from executorch.backends.arm.constants import DEQUANT_PER_TENSOR_OP, QUANT_PER_TENSOR_OP
+from executorch.backends.arm.quantizer.arm_quantizer import (
+    get_symmetric_quantization_config,
+    TOSAQuantizer,
+)
 from executorch.backends.arm.test.common import parametrize
+from executorch.backends.arm.test.tester.quantize import ArmQuantize
 from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
 from executorch.exir import to_edge
 from executorch.exir.dialects._ops import ops as exir_ops
@@ -98,3 +106,34 @@ def test_scalar_qdq_constants_preserve_provenance(quantize: bool) -> None:
 
     (actual,) = result.graph_module(x)
     torch.testing.assert_close(actual, model(x))
+
+
+def test_decompose_choose_qparams_symmetric() -> None:
+    choose_qparams = (
+        "executorch_exir_dialects_edge__ops_quantized_decomposed_"
+        "choose_qparams_symmetric_tensor"
+    )
+    pipeline = PassPipeline(
+        torch.nn.Linear(2, 1),
+        (torch.tensor([[-1.0, 2.0]]),),
+        quantize=True,
+        ops_before_pass={choose_qparams: 2},
+        ops_not_after_pass=[choose_qparams],
+        pass_list=[DecomposeChooseQParamsSymmetricPass],
+        tosa_extensions=["FP"],
+    )
+    config = get_symmetric_quantization_config(
+        is_per_channel=True,
+        is_dynamic=True,
+        act_qmin=-127,
+        act_qmax=127,
+    )
+    pipeline.change_args(
+        "quantize",
+        ArmQuantize(
+            TOSAQuantizer(pipeline.tester.compile_spec),
+            config,
+            fold_quantize=True,
+        ),
+    )
+    pipeline.run()

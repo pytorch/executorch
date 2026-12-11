@@ -8,13 +8,11 @@ from typing import Optional, Set, Type
 import torch
 from executorch.backends.arm._passes import ArmPass
 from executorch.backends.arm._passes.arm_pass_utils import (
+    create_constant_placeholder_from_node,
     get_constant_placeholder_kind,
     get_param_tensor,
 )
-from executorch.backends.transforms.utils import (
-    create_constant_placeholder,
-    delete_constant_placeholder,
-)
+from executorch.backends.transforms.utils import delete_constant_placeholder
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 from torch.export.graph_signature import InputKind
@@ -253,23 +251,25 @@ class FoldScalarMulIntoConvPass(ArmPass):
             # scales, so the names must include the multiplication.
             folded_suffix = f"_{mul_node.name}_folded_mul"
             with graph.inserting_before(weight_node):
-                scaled_weight_node = create_constant_placeholder(
+                scaled_weight_node = create_constant_placeholder_from_node(
                     exp_program=self.exported_program,
                     graph=graph,
                     kind=weight_kind,
                     name=weight_node.name + folded_suffix,
                     data=scaled_weight,
+                    from_node=weight_node,
                 )
                 scaled_bias_node = None
                 if scaled_bias is not None:
                     assert isinstance(bias_node, Node)
                     with graph.inserting_before(bias_node):
-                        scaled_bias_node = create_constant_placeholder(
+                        scaled_bias_node = create_constant_placeholder_from_node(
                             exp_program=self.exported_program,
                             graph=graph,
                             kind=bias_kind,
                             name=bias_node.name + folded_suffix,
                             data=scaled_bias,
+                            from_node=bias_node,
                         )
 
             folded_placeholders = {weight_node}

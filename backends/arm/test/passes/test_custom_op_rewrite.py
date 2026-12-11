@@ -11,6 +11,7 @@ import executorch.backends.arm.tosa.dialect  # noqa: F401
 import pytest
 import torch
 from executorch.backends.arm._passes.arm_pass import ArmPass
+from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
 from executorch.backends.arm.tosa.dialect.ops.custom import (
     has_fake_tosa_impl,
     register_fake_tosa,
@@ -255,3 +256,23 @@ def test_custom_op_rewrite_preserves_single_output_getitem_meta():
     assert tuple(output_node.meta["val"].shape) == tuple(
         custom_node.meta["val"][0].shape
     )
+
+
+def test_replace_existing_aten_add_pipeline() -> None:
+    _register_test_ops()
+    add = "executorch_exir_dialects_edge__ops_aten_add_Tensor"
+    pipeline = PassPipeline(
+        _AddModule(),
+        (torch.ones(1), torch.ones(1)),
+        ops_before_pass={add: 1},
+        ops_not_after_pass=[add],
+        pass_list=[
+            _EncodeWrappedOpToTosaCustomPass(  # type: ignore[list-item]
+                "mylibrary.add_replacement",
+                lambda target: target == exir_ops.edge.aten.add.Tensor,
+            )
+        ],
+    )
+    # This CUSTOM op has only a fake implementation.
+    pipeline.pop_stage("run_method_and_compare_outputs")
+    pipeline.run()
