@@ -1262,6 +1262,7 @@ TEST(MLXSequenceStagingTest, StagedViewHoldsTheStoredRows) {
         ASSERT_TRUE(seen->k_params && seen->v_params);
         ASSERT_EQ(seen->k_params->dtype(), float16);
         ASSERT_EQ(seen->k_params->shape(3), kDimQ / 16);
+        EXPECT_TRUE(seen->rows_dtype == float32);
         stored = decompress_kv_storage(
             seen->k, *seen->k_params, storage, float32, Device::gpu);
       } else {
