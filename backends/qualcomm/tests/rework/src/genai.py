@@ -39,10 +39,12 @@ _HF_CAUSAL_LM_GOLDEN = {
 }
 
 
-def _require_static_llm(request):
+def _require_model(request, models, family: str):
     root, artifact, model_name, qnn_config = require_options(request, ["model_name"])
-    if model_name not in LLM_MODELS:
-        pytest.skip(f"{model_name} is not a static LLM model")
+    if model_name not in {*LLM_MODELS, *ALM_SPECS, *VLM_SPECS, *_HF_CAUSAL_LM_GOLDEN}:
+        pytest.fail(f"Unknown --model_name {model_name}.")
+    if model_name not in models:
+        pytest.skip(f"{model_name} is not {family}")
     return root, artifact, model_name, qnn_config
 
 
@@ -112,7 +114,9 @@ VLM_SPECS = {
 class StaticLLM:
     @staticmethod
     def test(request):  # noqa: C901
-        root, artifact, model_name, qnn_config = _require_static_llm(request)
+        root, artifact, model_name, qnn_config = _require_model(
+            request, LLM_MODELS, "a static LLM model"
+        )
         static_llm_eval_method = request.config.getoption("static_llm_eval_method")
         llama_cmds = _llama_checkpoint_cmds(request, model_name)
 
@@ -232,7 +236,9 @@ class StaticLLMEvalLimit:
     # calib, then eval the same pte with different eval limit.
     @staticmethod
     def test(request):
-        root, artifact, model_name, qnn_config = _require_static_llm(request)
+        root, artifact, model_name, qnn_config = _require_model(
+            request, LLM_MODELS, "a static LLM model"
+        )
         llama_cmds = _llama_checkpoint_cmds(request, model_name)
 
         def run_llama(extra_cmds: List[str]):
@@ -286,6 +292,8 @@ class StaticLLMEvalLimit:
             ]
             if qnn_config.device:
                 eval_cmds.extend(["--device", qnn_config.device])
+                if qnn_config.host:
+                    eval_cmds.extend(["--host", qnn_config.host])
             return run_llama(eval_cmds)["wiki_ppl"]
 
         ppl_1 = eval_ppl(1)
@@ -534,11 +542,9 @@ class HFCausalLM:
     # This is the Hugging Face transformers flow, not the static llm flow.
     @staticmethod
     def test(request):
-        root, artifact, model_name, qnn_config = require_options(
-            request, ["model_name"]
+        root, artifact, model_name, qnn_config = _require_model(
+            request, _HF_CAUSAL_LM_GOLDEN, "supported by hf_causal_lm"
         )
-        if model_name not in _HF_CAUSAL_LM_GOLDEN:
-            pytest.skip(f"{model_name} is not supported by hf_causal_lm")
         prompt = "Simply put, the theory of relativity states that"
         cmds = [
             "python",
@@ -634,11 +640,9 @@ class StaticLLMQAT:
 class StaticASR:
     @staticmethod
     def test(request):
-        root, artifact, model_name, qnn_config = require_options(
-            request, ["model_name"]
+        root, artifact, model_name, qnn_config = _require_model(
+            request, ALM_SPECS, "an ASR model"
         )
-        if model_name not in ALM_SPECS:
-            pytest.skip(f"{model_name} is not an ASR model")
         if qnn_config.enable_x86_64:
             pytest.skip(
                 "Skipping the check for the static ASR model on x86 due to long execution time."
@@ -706,11 +710,9 @@ class StaticASR:
 class StaticVLM:
     @staticmethod
     def test(request):
-        root, artifact, model_name, qnn_config = require_options(
-            request, ["model_name"]
+        root, artifact, model_name, qnn_config = _require_model(
+            request, VLM_SPECS, "a VLM model"
         )
-        if model_name not in VLM_SPECS:
-            pytest.skip(f"{model_name} is not a VLM model")
 
         vlm_specs: VLMSpecs = VLM_SPECS[model_name]
         prompt = "Can you describe this image?"

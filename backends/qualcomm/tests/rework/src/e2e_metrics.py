@@ -187,6 +187,7 @@ _LLM_METRICS = {
         20, 22, 1_600_000_000, hellaswag_acc_norm=0.2
     ),
     "phi_4_mini": LlmMetricValues(14, 19, 4_000_000_000, wiki_ppl=14, sqnr=20),
+    "lfm3-1_7b": LlmMetricValues(33, 38, 1_700_000_000, wiki_ppl=15, sqnr=10),
     "llama3_2-1b_instruct": LlmMetricValues(
         37, 45, 1_500_000_000, wiki_ppl=18, sqnr=15
     ),

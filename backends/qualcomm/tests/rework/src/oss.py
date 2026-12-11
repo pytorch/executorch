@@ -502,11 +502,14 @@ class EfficientNet:
 class EfficientSAM:
     @staticmethod
     def test(request):
+        if (
+            request.getfixturevalue("qnn_config").backend
+            == QnnExecuTorchBackendType.kHtpBackend
+        ):
+            pytest.skip("Bad accuracy, need investigation")
         root, artifact, image_dataset, pretrained_weight, oss_repo, qnn_config = (
             require_options(request, ["image_dataset", "pretrained_weight", "oss_repo"])
         )
-        if qnn_config.backend == QnnExecuTorchBackendType.kHtpBackend:
-            pytest.skip("Bad accuracy, need investigation")
         cmds = [
             "python",
             f"{root}/examples/qualcomm/oss_scripts/efficientSAM/efficientSAM.py",

@@ -62,6 +62,8 @@ EXPECT_NOT_FULLY_DELEGATED = "expect to be fully delegated"
 EXPECT_OUTPUT_CLOSE = "expect outputs to be closed\n"
 EXPECT_OUTPUT_MATCH = "expect number of outputs to be matched"
 TOTAL_TEST_COUNT = "total_test_count"
+TARGET_SOC_MODEL = "target_soc_model"
+TARGET_BACKEND = "target_backend"
 
 # et framework messages
 EXCEPTION_EXIR_PROGRAM = "exir/program"
@@ -590,10 +592,11 @@ def _get_htp_arch_from_path(path: Path) -> HtpArch | None:
     if path.parts[rework_index + 1 : rework_index + 3] not in (
         ("htp", "e2e"),
         ("htp", "feature"),
+        ("htp", "op"),
     ):
         return None
 
-    for part in path.parts[rework_index + 3 : -1]:
+    for part in path.parts[rework_index + 3 :]:
         match = re.fullmatch(r"v(\d+)", part)
         if match is None:
             continue
@@ -617,10 +620,11 @@ def _get_lpai_hardware_version_from_path(
     if path.parts[rework_index + 1 : rework_index + 3] not in (
         ("lpai", "e2e"),
         ("lpai", "feature"),
+        ("lpai", "op"),
     ):
         return None
 
-    for part in path.parts[rework_index + 3 : -1]:
+    for part in path.parts[rework_index + 3 :]:
         match = re.fullmatch(r"v(\d+)", part)
         if match is None:
             continue
@@ -687,28 +691,45 @@ def _validate_lpai_test_path(path: Path, soc_model: str | None) -> None:
         )
 
 
-def _get_target_soc_model(config) -> str | None:
+def _get_target(config) -> Tuple[str | None, str]:
     if config_file := config.getoption("config_file"):
         with open(config_file) as f:
-            return json.load(f).get("soc_model")
-    return config.getoption("soc_model")
+            target = json.load(f)
+        return target.get("soc_model"), target.get("backend", "htp")
+    return config.getoption("soc_model"), config.getoption("backend")
+
+
+def _is_htp_path(path: Path) -> bool:
+    parts = path.parts
+    return "rework" in parts and parts[parts.index("rework") + 1 :][:1] == ("htp",)
+
+
+def _validate_test_path(path: Path, config) -> None:
+    if _is_htp_path(path) and config.stash[TARGET_BACKEND] != "htp":
+        raise pytest.UsageError(
+            f"{path} is HTP specific, but --backend is {config.stash[TARGET_BACKEND]}."
+        )
+    if (soc_model := config.stash[TARGET_SOC_MODEL]) is not None:
+        _validate_htp_test_path(path, soc_model)
+        _validate_lpai_test_path(path, soc_model)
 
 
 # Tests are laid out as <backend>/<suite>/vNN so CI can shard one job per
-# backend and hardware version and run them in parallel. A session must target
-# a single vNN directory matching the SoC; collecting from a parent directory
-# would pull in other hardware versions and is rejected here.
+# backend and hardware version. Directories reached while recursing from a
+# parent are ignored if they don't match --backend / --soc_model; explicitly
+# targeted paths are rejected (pytest never consults ignore_collect for them).
+def pytest_ignore_collect(collection_path, config):
+    if not collection_path.is_dir():
+        return None
+    try:
+        _validate_test_path(collection_path, config)
+    except pytest.UsageError:
+        return True
+    return None
+
+
 def pytest_collect_file(file_path, parent):
-    path = Path(file_path)
-    soc_model = _get_target_soc_model(parent.config)
-    if soc_model is None and (
-        _get_htp_arch_from_path(path) or _get_lpai_hardware_version_from_path(path)
-    ):
-        raise pytest.UsageError(
-            f"{path} is hardware-version specific; pass --soc_model or --config_file."
-        )
-    _validate_htp_test_path(path, soc_model)
-    _validate_lpai_test_path(path, soc_model)
+    _validate_test_path(Path(file_path), parent.config)
 
 
 def get_backend_str(qnn_config) -> str:
@@ -716,7 +737,7 @@ def get_backend_str(qnn_config) -> str:
         QnnExecuTorchBackendType.kHtpBackend: "htp",
         QnnExecuTorchBackendType.kGpuBackend: "gpu",
         QnnExecuTorchBackendType.kLpaiBackend: "lpai",
-    }.get(qnn_config.backend)
+    }[qnn_config.backend]
 
 
 def get_ipc(qnn_config):
@@ -949,6 +970,11 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
 
 def pytest_configure(config):
     config.stash[TOTAL_TEST_COUNT] = defaultdict(int)
+    soc_model, backend = _get_target(config)
+    if soc_model is not None and soc_model not in QcomChipset.__members__:
+        raise pytest.UsageError(f"Unknown --soc_model {soc_model}.")
+    config.stash[TARGET_SOC_MODEL] = soc_model
+    config.stash[TARGET_BACKEND] = backend
 
 
 @pytest.hookimpl(hookwrapper=True)
