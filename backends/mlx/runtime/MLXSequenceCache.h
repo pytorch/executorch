@@ -103,6 +103,15 @@ class AttentionLayer {
   virtual void rewind(int position) = 0;
   virtual void clear() = 0;
   virtual std::unique_ptr<AttentionLayer> clone(int keep) const = 0;
+  // The K/V format of this new, empty layer (CacheConfig::layer_storage) and
+  // whether a quantized one may be kept compressed (kv_quant_impl = auto). A
+  // layer that stores no K/V takes FP32 only.
+  virtual void set_storage(cache::KVStorage format, bool compress) {
+    (void)compress;
+    detail::require(
+        format == cache::KVStorage::FP32,
+        "sequence: layer stores floating K/V only");
+  }
   virtual UpdateInfo validate(
       int position,
       int complete_prefix,
@@ -222,13 +231,41 @@ class Storage {
   }
   // Addressable slots in the current view, not the backing allocation size.
   int buffer_slots() const {
-    return buffers_ ? buffers_->k.shape(2) : 0;
+    return buffers_ ? buffers_->k.shape(2)
+        : planes_   ? planes_->codes.k.shape(2)
+                    : 0;
   }
   int heads() const {
     return heads_;
   }
   int head_dim() const {
     return head_dim_;
+  }
+
+  // Selects the K/V format of this empty storage: a quantized one rounds every
+  // written row through it, and a full-attention layer allowed to (`compress`)
+  // keeps the rows compressed, its codes and parameters (compressed()), and
+  // decodes them where it reads them.
+  void set_format(cache::KVStorage format, bool compress) {
+    detail::require(
+        !buffers_ && !planes_ && length_ == 0,
+        "storage: format set after a write");
+    detail::require(
+        format == cache::KVStorage::FP32 ||
+            cache::fills_storage_groups(format, head_dim_),
+        "storage: head_dim does not fill the format's groups");
+    format_ = format;
+    compressed_ = compress && format != cache::KVStorage::FP32 && !ring_;
+  }
+  cache::KVStorage format() const {
+    return format_;
+  }
+  bool compressed() const {
+    return compressed_;
+  }
+  // The dtype rows are stored in, or, compressed, decode to.
+  ::mlx::core::Dtype dtype() const {
+    return dtype_;
   }
 
   bool retains(int begin, int end) const {
@@ -254,6 +291,7 @@ class Storage {
 
   void clear() {
     buffers_.reset();
+    planes_.reset();
     length_ = highwater_ = 0;
   }
 
@@ -273,17 +311,24 @@ class Storage {
       return result;
     }
     // Keep existing slack unless the next append needs a smaller buffer.
-    // The first check also bounds keep + 1 by slots_.
-    if (keep >= buffer_slots() ||
+    // The first checks also bound keep + 1 by slots_.
+    if (keep >= buffer_slots() || keep >= slots_ ||
         growth_target(keep, keep + 1) >= buffer_slots()) {
       return result;
     }
     const int target = growth_target(keep, keep);
     // Share the source allocation. The smaller view bounds future copies
     // without materializing an intermediate compact buffer.
-    result.buffers_ =
-        KV{detail::tokens(buffers_->k, 0, target, s),
-           detail::tokens(buffers_->v, 0, target, s)};
+    const auto view = [&](const KV& kv) {
+      return KV{
+          detail::tokens(kv.k, 0, target, s),
+          detail::tokens(kv.v, 0, target, s)};
+    };
+    if (planes_) {
+      result.planes_ = Planes{view(planes_->codes), view(planes_->params)};
+    } else {
+      result.buffers_ = view(*buffers_);
+    }
     return result;
   }
 
@@ -305,16 +350,37 @@ class Storage {
     const int end = position + n;
     grow(ring_ ? slots_ : end, s);
     const int offset = ring_ ? position % slots_ : position;
-    write(buffers_->k, kv->k, offset, s);
-    write(buffers_->v, kv->v, offset, s);
+    if (compressed_) {
+      const CompressedKV k = compress_kv_storage(kv->k, format_, s);
+      const CompressedKV v = compress_kv_storage(kv->v, format_, s);
+      write(planes_->codes.k, k.codes, offset, s);
+      write(planes_->params.k, k.params, offset, s);
+      write(planes_->codes.v, v.codes, offset, s);
+      write(planes_->params.v, v.params, offset, s);
+    } else {
+      write(buffers_->k, emulate_kv_storage(kv->k, format_, s), offset, s);
+      write(buffers_->v, emulate_kv_storage(kv->v, format_, s), offset, s);
+    }
     length_ = std::max(length_, end);
     highwater_ = std::max(highwater_, length_);
   }
 
-  // The physical K/V buffers, [1, heads, buffer_slots, head_dim].
+  // The physical K/V buffers, [1, heads, buffer_slots, head_dim], of storage
+  // that is not compressed.
   const KV& buffers() const {
     detail::require(buffers_.has_value(), "storage: no buffers yet");
     return *buffers_;
+  }
+
+  // Compressed storage's physical planes, [1, heads, buffer_slots, ...]: the
+  // codes, [..., head_dim / 2] uint8, and the parameters, [..., head_dim / 16]
+  // float16, of K and V (compress_kv_storage's layout).
+  struct Planes {
+    KV codes, params;
+  };
+  const Planes& planes() const {
+    detail::require(planes_.has_value(), "storage: no planes yet");
+    return *planes_;
   }
 
   // Slice views in logical order, without joining a wrapped interval.
@@ -327,6 +393,21 @@ class Storage {
     const int offset = ring_ ? begin % slots_ : begin;
     const int n = end - begin;
     const int first = std::min(n, slots_ - offset);
+    // Compressed storage is flat, so it never wraps.
+    if (planes_) {
+      const auto decoded = [&](const Tensor& codes, const Tensor& params) {
+        return decompress_kv_storage(
+            detail::tokens(codes, offset, n, s),
+            detail::tokens(params, offset, n, s),
+            format_,
+            dtype_,
+            s);
+      };
+      return {
+          KV{decoded(planes_->codes.k, planes_->params.k),
+             decoded(planes_->codes.v, planes_->params.v)},
+          std::nullopt};
+    }
     detail::Segments segments{
         KV{detail::tokens(buffers_->k, offset, first, s),
            detail::tokens(buffers_->v, offset, first, s)},
@@ -369,17 +450,29 @@ class Storage {
     if (needed <= current) {
       return;
     }
-    const ::mlx::core::Shape shape{1, heads_, target - current, head_dim_};
-    if (!buffers_) {
-      // Separate bases permit independent donation on the initial write.
-      buffers_ =
-          KV{::mlx::core::zeros(shape, dtype_, s),
-             ::mlx::core::zeros(shape, dtype_, s)};
+    // Separate bases permit independent donation on the initial write.
+    const auto grown =
+        [&](std::optional<KV> kv, int width, ::mlx::core::Dtype dtype) {
+          const ::mlx::core::Shape shape{1, heads_, target - current, width};
+          if (!kv) {
+            return KV{
+                ::mlx::core::zeros(shape, dtype, s),
+                ::mlx::core::zeros(shape, dtype, s)};
+          }
+          const Tensor pad = ::mlx::core::zeros(shape, dtype, s);
+          return KV{
+              ::mlx::core::concatenate({kv->k, pad}, 2, s),
+              ::mlx::core::concatenate({kv->v, pad}, 2, s)};
+        };
+    if (compressed_) {
+      const auto at = [&](KV Planes::*plane) {
+        return planes_ ? std::optional<KV>((*planes_).*plane) : std::nullopt;
+      };
+      planes_ = Planes{
+          grown(at(&Planes::codes), head_dim_ / 2, ::mlx::core::uint8),
+          grown(at(&Planes::params), head_dim_ / 16, ::mlx::core::float16)};
     } else {
-      const Tensor pad = ::mlx::core::zeros(shape, dtype_, s);
-      buffers_ =
-          KV{::mlx::core::concatenate({buffers_->k, pad}, 2, s),
-             ::mlx::core::concatenate({buffers_->v, pad}, 2, s)};
+      buffers_ = grown(buffers_, head_dim_, dtype_);
     }
   }
 
@@ -391,13 +484,14 @@ class Storage {
       const {
     using namespace ::mlx::core;
     const int n = input.shape(2);
+    const int width = buffer.shape(3);
     const int first = std::min(n, slots_ - offset);
-    const Tensor stored = detail::cast_if_needed(input, dtype_, s);
+    const Tensor stored = detail::cast_if_needed(input, buffer.dtype(), s);
     buffer = slice_update(
         buffer,
         detail::tokens(stored, 0, first, s),
         {0, 0, offset, 0},
-        {1, heads_, offset + first, head_dim_},
+        {1, heads_, offset + first, width},
         s);
     const int rest = n - first;
     if (rest > 0) {
@@ -405,7 +499,7 @@ class Storage {
           buffer,
           detail::tokens(stored, first, rest, s),
           {0, 0, 0, 0},
-          {1, heads_, rest, head_dim_},
+          {1, heads_, rest, width},
           s);
     }
   }
@@ -414,7 +508,10 @@ class Storage {
   bool ring_;
   int initial_slots_, heads_, head_dim_;
   ::mlx::core::Dtype dtype_;
+  cache::KVStorage format_ = cache::KVStorage::FP32;
+  bool compressed_ = false;
   std::optional<KV> buffers_;
+  std::optional<Planes> planes_;
   int length_ = 0, highwater_ = 0;
 };
 
@@ -806,6 +903,9 @@ class KVAttentionLayer final : public AttentionLayer {
   void clear() override {
     storage_.clear();
   }
+  void set_storage(cache::KVStorage format, bool compress) override {
+    storage_.set_format(format, compress);
+  }
   std::unique_ptr<AttentionLayer> clone(int keep) const override {
     auto result = std::make_unique<KVAttentionLayer>(*this);
     result->storage_ = storage_.clone(
@@ -863,9 +963,31 @@ class KVAttentionLayer final : public AttentionLayer {
     require(
         staged.length() == std::max(length(), update.end),
         "sequence: policy changed persistent growth");
-    const KV& kv = staged.buffers();
-    std::optional<Tensor> output =
-        attention(StagedView{kv.k, kv.v, position, policy_->staged_window()});
+    const int window = policy_->staged_window();
+    const StagedView view = [&] {
+      if (staged.compressed()) {
+        const Storage::Planes& p = staged.planes();
+        return StagedView{
+            p.codes.k,
+            p.codes.v,
+            position,
+            window,
+            static_cast<int8_t>(staged.format()),
+            p.params.k,
+            p.params.v,
+            staged.dtype()};
+      }
+      const KV& kv = staged.buffers();
+      return StagedView{kv.k, kv.v, position, window};
+    }();
+    std::optional<Tensor> output = attention(view);
+    if (!output && staged.compressed()) {
+      // No chain reads the codes: one over floats may attend the rows they
+      // decode to, a full layer's [0, end). MLX is lazy, so the decode costs
+      // nothing when no chain takes it.
+      const KV kv = *staged.read(0, position + incoming.k.shape(2), s);
+      output = attention(StagedView{kv.k, kv.v, position, window});
+    }
     if (!output) {
       output = policy_->attend_stored(
           staged, position, incoming.k.shape(2), q, scale, s, mask);
@@ -881,8 +1003,6 @@ class KVAttentionLayer final : public AttentionLayer {
 
 struct LayerEntry {
   std::unique_ptr<AttentionLayer> attention;
-  // Quantized storage is emulated: incoming K/V are rounded before writing.
-  cache::KVStorage storage = cache::KVStorage::FP32;
   bool visited = false;
 };
 
@@ -947,7 +1067,7 @@ class MLXSequenceCache final : public cache::Cache,
         !cfg.uses_quantized_storage() || !geometry.dflash_block_size,
         "sequence: a DFlash cache stores floating K/V only");
     require(!geometry.layers.empty(), "sequence: no layers");
-    note_emulated_kv_storage(cfg);
+    note_kv_storage(cfg, /*compresses_full_attention=*/true);
     require(
         factories.size() == geometry.layers.size(), "sequence: factory count");
     layers_.reserve(geometry.layers.size());
@@ -961,7 +1081,9 @@ class MLXSequenceCache final : public cache::Cache,
           "sequence: a DFlash cache stores floating K/V only");
       auto attention = sequence::AttentionLayerFactory::create(
           std::move(factories[l]), geometry.layers[l], cfg);
-      layers_.push_back({std::move(attention), cfg.storage_for(l)});
+      attention->set_storage(
+          cfg.storage_for(l), cfg.kv_quant_impl == cache::KVQuantImpl::Auto);
+      layers_.push_back({std::move(attention)});
     }
   }
 
@@ -977,7 +1099,7 @@ class MLXSequenceCache final : public cache::Cache,
       require(
           attention != nullptr && attention->length() == keep,
           "sequence: invalid cloned layer");
-      layers_.push_back({std::move(attention), layer.storage});
+      layers_.push_back({std::move(attention)});
     }
     reset_forward(keep);
   }
@@ -1116,7 +1238,7 @@ class MLXSequenceCache final : public cache::Cache,
     Tensor output = layers_[l].attention->attend_staged(
         positions.front(),
         q,
-        stored(l, incoming, s),
+        incoming,
         scale,
         update,
         s,
@@ -1202,7 +1324,7 @@ class MLXSequenceCache final : public cache::Cache,
       StreamOrDevice s) {
     check_update(l, position, incoming, update);
     Tensor output = layers_[l].attention->update_and_attend(
-        position, q, stored(l, incoming, s), scale, update, s, cached_mask_);
+        position, q, incoming, scale, update, s, cached_mask_);
     advance(l, update);
     return output;
   }
@@ -1231,17 +1353,6 @@ class MLXSequenceCache final : public cache::Cache,
 
   // The K/V a layer stores: quantized storage is emulated by rounding the
   // incoming rows before they are written or attended over.
-  sequence::KV stored(size_t l, const sequence::KV& incoming, StreamOrDevice s)
-      const {
-    const auto storage = layers_[l].storage;
-    if (storage == cache::KVStorage::FP32) {
-      return incoming;
-    }
-    return sequence::KV{
-        emulate_kv_storage(incoming.k, storage, s),
-        emulate_kv_storage(incoming.v, storage, s)};
-  }
-
   // The forward's bookkeeping after layer l's update is published.
   void advance(size_t l, const sequence::AttentionLayer::UpdateInfo& update) {
     if (!update.overwrite) {
