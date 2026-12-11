@@ -38,9 +38,7 @@ from executorch.exir import EdgeCompileConfig, to_edge_transform_and_lower
 from executorch.exir.lowered_backend_module import LoweredBackendModule
 from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e
 from torchao.quantization.pt2e.quantizer import DerivedQuantizationSpec
-from tosa.DType import DType  # type: ignore[import-untyped]
-from tosa.Op import Op  # type: ignore[import-untyped]
-from tosa.TosaGraph import TosaGraph  # type: ignore[import-untyped]
+from tosa_tools import tosa_serializer as ts
 
 
 class AttentionAndMatmul(torch.nn.Module):
@@ -315,33 +313,31 @@ def test_native_a8_attention_masked_softmax_tosa_INT():
     ]
     assert len(delegates) == 1
     assert delegates[0].backend_id == "TOSABackend"
-    block = TosaGraph.GetRootAs(delegates[0].processed_bytes, 0).Regions(0).Blocks(0)
-    tensors = {
-        block.Tensors(i).Name(): block.Tensors(i) for i in range(block.TensorsLength())
-    }
-    operators = [block.Operators(i) for i in range(block.OperatorsLength())]
-    matmuls = [op for op in operators if op.Op() == Op.MATMUL]
+    graph = ts.TosaSerializer()
+    assert graph.deserializeFlatbuffer(bytes(delegates[0].processed_bytes))
+    block = graph.regions[0].basicBlocks[0]
+    tensors = block.tensors
+    operators = block.operators
+    matmuls = [op for op in operators if op.op == ts.Op.MATMUL]
     assert len(matmuls) == 2
-    producers = {
-        op.Outputs(i): op for op in operators for i in range(op.OutputsLength())
-    }
+    producers = {name: op for op in operators for name in op.outputs}
     qk_rescales = []
     for op in operators:
         if (
-            op.Op() != Op.RESCALE
-            or tensors[op.Inputs(0)].Type() != DType.INT32
-            or tensors[op.Outputs(0)].Type() != DType.INT16
+            op.op != ts.Op.RESCALE
+            or tensors[op.inputs[0]].dtype != ts.DType.INT32
+            or tensors[op.outputs[0]].dtype != ts.DType.INT16
         ):
             continue
-        producer = producers.get(op.Inputs(0))
-        while producer is not None and producer.Op() in (Op.RESHAPE, Op.TRANSPOSE):
-            producer = producers.get(producer.Inputs(0))
+        producer = producers.get(op.inputs[0])
+        while producer is not None and producer.op in (ts.Op.RESHAPE, ts.Op.TRANSPOSE):
+            producer = producers.get(producer.inputs[0])
         if producer in matmuls:
             qk_rescales.append((producer, op))
     assert len(qk_rescales) == 1
     qk, _ = qk_rescales[0]
-    assert [tensors[qk.Inputs(i)].Type() for i in range(2)] == [DType.INT8] * 2
-    assert tensors[qk.Outputs(0)].Type() == DType.INT32
+    assert [tensors[qk.inputs[i]].dtype for i in range(2)] == [ts.DType.INT8] * 2
+    assert tensors[qk.outputs[0]].dtype == ts.DType.INT32
     pipeline.tester.run_method_and_compare_outputs(
         stage=StageType.TO_EXECUTORCH,
         inputs=inputs,
@@ -490,31 +486,30 @@ def test_attention_quantization_preserves_delegated_variable_cache(
     matmul_types = []
     reads = writes = 0
     for data in captured:
-        block = TosaGraph.GetRootAs(data, 0).Regions(0).Blocks(0)
-        tensors = {
-            block.Tensors(i).Name(): block.Tensors(i)
-            for i in range(block.TensorsLength())
-        }
+        graph = ts.TosaSerializer()
+        assert graph.deserializeFlatbuffer(bytes(data))
+        block = graph.regions[0].basicBlocks[0]
+        tensors = block.tensors
         variable_types.extend(
-            tensor.Type() for tensor in tensors.values() if tensor.Variable()
+            tensors[name].dtype for name in tensors if tensors[name].is_variable
         )
-        operators = [block.Operators(i) for i in range(block.OperatorsLength())]
-        reads += sum(op.Op() == Op.VARIABLE_READ for op in operators)
-        writes += sum(op.Op() == Op.VARIABLE_WRITE for op in operators)
+        operators = block.operators
+        reads += sum(op.op == ts.Op.VARIABLE_READ for op in operators)
+        writes += sum(op.op == ts.Op.VARIABLE_WRITE for op in operators)
         matmul_types.extend(
             (
-                tensors[op.Inputs(0)].Type(),
-                tensors[op.Inputs(1)].Type(),
-                tensors[op.Outputs(0)].Type(),
+                tensors[op.inputs[0]].dtype,
+                tensors[op.inputs[1]].dtype,
+                tensors[op.outputs[0]].dtype,
             )
             for op in operators
-            if op.Op() == Op.MATMUL
+            if op.op == ts.Op.MATMUL
         )
-    variable_type = DType.INT16 if cache_dtype == torch.int16 else DType.INT8
+    variable_type = ts.DType.INT16 if cache_dtype == torch.int16 else ts.DType.INT8
     assert variable_types == [variable_type, variable_type]
     assert reads == 2 and writes == 2
-    operand_type = DType.INT16 if policy == "native_a16" else DType.INT8
-    accumulator_type = DType.INT48 if policy == "native_a16" else DType.INT32
+    operand_type = ts.DType.INT16 if policy == "native_a16" else ts.DType.INT8
+    accumulator_type = ts.DType.INT48 if policy == "native_a16" else ts.DType.INT32
     assert matmul_types == [(operand_type, operand_type, accumulator_type)] * 2
     assert not any(
         "aten.copy" in str(node.target) for node in edge.exported_program().graph.nodes
