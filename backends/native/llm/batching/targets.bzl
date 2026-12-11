@@ -14,9 +14,11 @@ def define_common_targets():
             "//executorch/backends/native/runtime/engine:engine",
             "//executorch/backends/native/runtime/graph:scalar_type",
             "//executorch/extension/llm/batching:batching",
+            "//executorch/extension/llm/batching/speculative:speculative_interface",
             "//executorch/runtime/core:core",
         ],
         deps = [
+            "//executorch/backends/native/runtime:annotations",
             "//executorch/backends/native/runtime:offgraph_cache",
             "//executorch/backends/native/runtime:runtime",
             "//executorch/backends/native/runtime/deserialize:package",
