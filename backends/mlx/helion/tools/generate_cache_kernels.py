@@ -38,7 +38,9 @@ source must be generated again. ::
         --check <generated>.cpp ...
 
 checks a source: its inputs are current, the installed Helion is the one it
-records, and capturing again writes the same bytes.
+records, and capturing again writes the same bytes. Only the GPU a source
+records can capture it again (``Provenance``), so on another GPU the bytes go
+unchecked.
 """
 
 from __future__ import annotations
@@ -649,6 +651,15 @@ def inputs(target: HelionTarget) -> Dict[str, str]:
     return dict(sorted(out.items()))
 
 
+def capture_gpu() -> str:
+    """The Metal device name of the GPU this capture runs on, which a target's
+    source must match: see :class:`Provenance`."""
+    import mlx.core as mx
+
+    info = mx.device_info(mx.Device(mx.gpu))
+    return str(info.get("device_name", ""))
+
+
 def helion_commit() -> str:
     """The installed Helion's commit, from its git checkout (``-dirty`` with
     local changes to the package) or from pip's record of a git install."""
@@ -685,16 +696,24 @@ def helion_commit() -> str:
 @dataclass(frozen=True)
 class Provenance:
     """What a source was generated from: its target's module, the Helion
-    commit and torch version that captured it, and its ``inputs``."""
+    commit, torch version and GPU that captured it, and its ``inputs``.
+
+    The GPU matters: Helion writes a register operand's element indices from
+    the cooperative-tensor layout it probes on the capture GPU, and the chips
+    lay them out differently, so a source captured on another chip computes
+    other values on this target's chip. ``gpu`` is empty in a source generated
+    before this was recorded."""
 
     module: str
     helion: str
     torch: str
     inputs: Dict[str, str]
+    gpu: str = ""
 
     def lines(self) -> List[str]:
+        on = f" on {self.gpu}" if self.gpu else ""
         return [
-            f"// Captured with Helion {self.helion} and torch {self.torch},",
+            f"// Captured with Helion {self.helion} and torch {self.torch}{on},",
             "// from these inputs (generate_cache_kernels.inputs):",
             *(f"//   {name} {digest}" for name, digest in self.inputs.items()),
         ]
@@ -704,13 +723,19 @@ class Provenance:
         """The provenance ``source`` records, or None."""
         module = re.search(r"^// (\S+); regenerate rather than edit\.$", source, re.M)
         captured = re.search(
-            r"^// Captured with Helion (\S+) and torch (\S+),$", source, re.M
+            r"^// Captured with Helion (\S+) and torch (\S+)(?: on (.+))?,$",
+            source,
+            re.M,
         )
         if not module or not captured:
             return None
         found = re.findall(r"^//   (\S+(?: \S+)?) ([0-9a-f]{16})$", source, re.M)
         return Provenance(
-            module.group(1), captured.group(1), captured.group(2), dict(found)
+            module.group(1),
+            captured.group(1),
+            captured.group(2),
+            dict(found),
+            captured.group(3) or "",
         )
 
 
@@ -828,7 +853,9 @@ def generate(module: str) -> str:
     variants = target.variants_for(CACHE_ATTENTION)
     if not variants:
         raise ValueError(f"{target.name} pins no cache_attention variant")
-    provenance = Provenance(module, helion_commit(), torch.__version__, inputs(target))
+    provenance = Provenance(
+        module, helion_commit(), torch.__version__, inputs(target), capture_gpu()
+    )
     return emit(
         target, [chain(target, v, _signature(v)) for v in variants], module, provenance
     )
@@ -837,7 +864,8 @@ def generate(module: str) -> str:
 def check(path: Path) -> List[str]:
     """What is wrong with generated source ``path``: inputs changed since it
     was generated, a Helion other than the one it records, or other bytes
-    when captured again."""
+    when captured again on the GPU it records (on another GPU it is not
+    captured again)."""
     source = path.read_text()
     recorded = Provenance.of(source)
     if recorded is None:
@@ -850,6 +878,12 @@ def check(path: Path) -> List[str]:
     if installed != recorded.helion:
         problems.append(
             f"{path}: generated with Helion {recorded.helion}; {installed} is installed"
+        )
+    elif recorded.gpu != capture_gpu():
+        print(
+            f"{path}: not captured again: it was captured on "
+            f"{recorded.gpu or 'an unrecorded GPU'}, and this is {capture_gpu()}",
+            file=sys.stderr,
         )
     elif generate(recorded.module) != source:
         problems.append(
@@ -871,7 +905,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         type=Path,
         metavar="SOURCE",
         help="check generated sources instead: their inputs are current, the "
-        "installed Helion is the one they record, and they capture the same again",
+        "installed Helion is the one they record, and, on the GPU they record, "
+        "they capture the same again",
     )
     args = parser.parse_args(argv)
     if args.check:
