@@ -101,6 +101,7 @@ def define_arm_tests():
         "misc/test_generate_ethosu_linux_pmu_events.py",
         "misc/test_vela_persistent_region.py",
         "misc/test_delegated_state_partitioning.py",
+        "misc/test_multi_window_weight_sharing.py",
         # "misc/test_evaluate_model.py",
         "misc/test_pass_pipeline_config.py",
         "misc/test_pool_padding_lowering.py",
