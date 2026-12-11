@@ -30,17 +30,17 @@ size_t packed_nbytes(const TensorMeta& meta);
 
 const AffineGroupQuant* affine_quant(const TensorMeta& meta);
 
-const AffineGroupQuant& q4_affine(const TensorMeta& meta);
+const AffineGroupQuant& checked_affine(const TensorMeta& meta);
 
 std::vector<float> to_float_vector(ByteSpan bytes, ScalarType dtype);
 
-std::vector<uint8_t> affine_int4_to_q4_0(
+std::vector<uint8_t> affine_to_ggml_blocks(
     const TensorMeta& meta,
     ByteSpan packed,
     const std::vector<float>& scales);
 
-// The F32 bytes of a symmetric int4 weight: q * scale of its group.
-std::vector<uint8_t> affine_int4_to_f32(
+// The F32 bytes of a symmetric affine weight: q * scale of its group.
+std::vector<uint8_t> affine_to_f32(
     const TensorMeta& meta,
     ByteSpan packed,
     const std::vector<float>& scales);

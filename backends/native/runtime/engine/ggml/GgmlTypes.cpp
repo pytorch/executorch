@@ -144,17 +144,17 @@ const AffineGroupQuant* affine_quant(const TensorMeta& meta) {
   return std::get_if<AffineGroupQuant>(&*meta.quant);
 }
 
-// Symmetric int4 groups that are whole multiples of 32 map onto Q4_0 blocks.
-// Q4_0 stores the scale as fp16, so scales are narrowed at load unless the
-// executor keeps them as row scales.
-const AffineGroupQuant& q4_affine(const TensorMeta& meta) {
+// Q4_0 and Q8_0 store an fp16 scale for every 32 weights.
+const AffineGroupQuant& checked_affine(const TensorMeta& meta) {
   const AffineGroupQuant* quant = affine_quant(meta);
-  if (quant == nullptr || quant->quant_min != -8 || quant->quant_max != 7 ||
+  if (quant == nullptr ||
+      !((quant->quant_min == -8 && quant->quant_max == 7) ||
+        (quant->quant_min == -128 && quant->quant_max == 127)) ||
       quant->group_size <= 0 || quant->group_size % kQ40BlockElements != 0 ||
       meta.sizes.size() != 2 || meta.sizes[0] <= 0 || meta.sizes[1] <= 0 ||
       meta.sizes[1] % quant->group_size != 0) {
     throw std::runtime_error(
-        "ggml: affine weights must be int4 [N, K] with groups divisible by 32");
+        "ggml: affine weights must be int4 or int8 [N, K] with groups divisible by 32");
   }
   return *quant;
 }
@@ -187,7 +187,7 @@ std::vector<float> to_float_vector(ByteSpan bytes, ScalarType dtype) {
 }
 
 // cppcheck-suppress unusedFunction
-std::vector<uint8_t> affine_int4_to_q4_0(
+std::vector<uint8_t> affine_to_ggml_blocks(
     const TensorMeta& meta,
     ByteSpan packed,
     const std::vector<float>& scales) {
@@ -197,10 +197,28 @@ std::vector<uint8_t> affine_int4_to_q4_0(
       ggml_blck_size(GGML_TYPE_Q4_0) != kQ40BlockElements) {
     throw std::runtime_error("ggml: unexpected Q4_0 block layout");
   }
-  const AffineGroupQuant& quant = q4_affine(meta);
+  const AffineGroupQuant& quant = checked_affine(meta);
   const size_t rows = static_cast<size_t>(meta.sizes[0]);
   const size_t cols = static_cast<size_t>(meta.sizes[1]);
   const size_t groups = cols / static_cast<size_t>(quant.group_size);
+  if (quant.quant_min == -128) {
+    constexpr size_t block_elements = 32;
+    constexpr size_t block_bytes = sizeof(ggml_fp16_t) + block_elements;
+    if (ggml_type_size(GGML_TYPE_Q8_0) != block_bytes ||
+        ggml_blck_size(GGML_TYPE_Q8_0) != block_elements ||
+        packed.size() != checked_numel(meta.sizes) || scales.size() != rows * groups ||
+        packed.size() / block_elements > SIZE_MAX / block_bytes) {
+      throw std::runtime_error("ggml: invalid Q8_0 weight or scale size");
+    }
+    std::vector<uint8_t> out(packed.size() / block_elements * block_bytes);
+    for (size_t offset = 0; offset < packed.size(); offset += block_elements) {
+      const auto scale = ggml_fp32_to_fp16(scales[offset / quant.group_size]);
+      auto* block = out.data() + offset / block_elements * block_bytes;
+      std::memcpy(block, &scale, sizeof(scale));
+      std::memcpy(block + sizeof(scale), packed.data() + offset, block_elements);
+    }
+    return out;
+  }
   if (packed.size() != rows * cols / 2 || scales.size() != rows * groups) {
     throw std::runtime_error("ggml: int4 weight or scale size mismatch");
   }
@@ -227,27 +245,29 @@ std::vector<uint8_t> affine_int4_to_q4_0(
 }
 
 // cppcheck-suppress unusedFunction
-std::vector<uint8_t> affine_int4_to_f32(
+std::vector<uint8_t> affine_to_f32(
     const TensorMeta& meta,
     ByteSpan packed,
     const std::vector<float>& scales) {
-  const AffineGroupQuant& quant = q4_affine(meta);
+  const AffineGroupQuant& quant = checked_affine(meta);
   const size_t rows = static_cast<size_t>(meta.sizes[0]);
   const size_t cols = static_cast<size_t>(meta.sizes[1]);
   const size_t group = static_cast<size_t>(quant.group_size);
-  if (packed.size() != rows * cols / 2 ||
+  const size_t values_per_byte = quant.quant_min == -8 ? 2 : 1;
+  if (packed.size() != checked_numel(meta.sizes) / values_per_byte ||
       scales.size() != rows * cols / group) {
     throw std::runtime_error("ggml: int4 weight or scale size mismatch");
   }
-  std::vector<uint8_t> out(rows * cols * sizeof(float));
+  std::vector<uint8_t> out(checked_nbytes(meta.sizes, ScalarType::Float));
   // cppcheck-suppress invalidPointerCast ; the byte buffer is sized for floats
   // and only accessed as float
   auto* values = reinterpret_cast<float*>(out.data());
   // Column c sits in the low nibble when c is even, stored as q + 8.
   for (size_t r = 0; r < rows; ++r) {
-    const uint8_t* row = packed.data() + r * cols / 2;
+    const uint8_t* row = packed.data() + r * cols / values_per_byte;
     for (size_t c = 0; c < cols; ++c) {
-      const int q = ((row[c / 2] >> (4 * (c & 1))) & 0xF) - 8;
+      const int q = values_per_byte == 1 ? static_cast<int8_t>(row[c])
+                                         : ((row[c / 2] >> (4 * (c & 1))) & 0xF) - 8;
       values[r * cols + c] =
           static_cast<float>(q) * scales[r * (cols / group) + c / group];
     }
@@ -257,8 +277,7 @@ std::vector<uint8_t> affine_int4_to_f32(
 
 static ggml_type to_ggml_type(const TensorMeta& meta) {
   if (affine_quant(meta) != nullptr) {
-    q4_affine(meta);
-    return GGML_TYPE_Q4_0;
+    return checked_affine(meta).quant_min == -8 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0;
   }
   if (const PackedQuant* packed = packed_quant(meta)) {
     packed_nbytes(meta);

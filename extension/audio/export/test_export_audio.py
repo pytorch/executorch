@@ -40,6 +40,7 @@ from executorch.extension.audio.export.quantization import (
     ModuleKind,
     QuantPlan,
     QuantScheme,
+    QuantScheme4w,
     QuantScheme8a4w,
     QuantScheme8da4w,
     QuantScheme8w,
@@ -427,6 +428,50 @@ class AudioExportTest(unittest.TestCase):
                 rtol=0,
                 atol=0,
             )
+
+    def test_whisper_cli_quantization_scope(self):
+        from executorch.backends.native.serialization import deserialize_program
+
+        with tempfile.TemporaryDirectory() as temp:
+            checkpoint = Path(temp)
+            _tiny_whisper_config().save_pretrained(checkpoint)
+            (checkpoint / "tokenizer.json").write_text("{}")
+            path = checkpoint / "export" / "whisper.ptn"
+            main(
+                [
+                    "--model",
+                    temp,
+                    "--out-dir",
+                    str(path.parent),
+                    "--random-weights",
+                    "--quantize",
+                    "8w",
+                    "--qembedding",
+                    "4w",
+                    "--quant-scope",
+                    "encoder",
+                    "--quant-scope",
+                    "decoder=embedding",
+                ]
+            )
+            graph = deserialize_program(read_ptn(str(path))[0])
+        quantized = {
+            m.name: {
+                c.data_key: c.meta.quant.scheme.quant_min
+                for c in m.constants
+                if c.meta.quant is not None
+            }
+            for m in graph.methods
+        }
+        encoder = quantized["encoder"]
+        self.assertEqual(set(encoder.values()), {-128, -8})
+        for name, quant_min in encoder.items():
+            self.assertEqual(quant_min, -8 if "embed_positions" in name else -128, name)
+        self.assertEqual(quantized["cross_kv"], {})
+        self.assertEqual(set(quantized["decoder"].values()), {-8})
+        self.assertTrue(any("embed_tokens" in key for key in quantized["decoder"]))
+        self.assertTrue(any("embed_positions" in key for key in quantized["decoder"]))
+        self.assertTrue(all("embed" in key for key in quantized["decoder"]))
 
     def test_whisper_bundled_decoder_prefill_and_decode(self):
         from executorch.extension.pybindings.portable_lib import (
@@ -1270,6 +1315,54 @@ class QuantizationTest(unittest.TestCase):
         self.assertEqual(type(shared.weight), torch.nn.Parameter)
         self.assertEqual(set(transformed.method_quant), {"first"})
 
+    def test_mixed_stream_preserves_eager_and_reference(self):
+        eager = torch.nn.Sequential(
+            torch.nn.Embedding(32, 64), torch.nn.Linear(64, 64)
+        ).eval()
+        inputs = (torch.tensor([0, 5]),)
+        reference = eager(*inputs).detach()
+        weights = [layer.weight for layer in eager]
+        snapshots = [
+            (w.untyped_storage().data_ptr(), w.detach().clone()) for w in weights
+        ]
+        bundle = AudioExportBundle(
+            "mixed",
+            TargetProfile.for_backend("native"),
+            {
+                "stream": PreparedMethod(eager, inputs, None, {}),
+                "reference": PreparedMethod(eager, inputs, None, {}),
+            },
+            {},
+        )
+        transformed = quantize(
+            bundle,
+            QuantPlan(
+                methods={"stream"}, linear=QuantScheme8w(), embedding=QuantScheme4w()
+            ),
+        )
+        self.assertIs(transformed.bundle.modules["reference"], eager)
+        for layer, original, (ptr, value) in zip(eager, weights, snapshots):
+            self.assertIs(layer.weight, original)
+            self.assertEqual(layer.weight.untyped_storage().data_ptr(), ptr)
+            torch.testing.assert_close(layer.weight, value, atol=0, rtol=0)
+        torch.testing.assert_close(eager(*inputs), reference, atol=0, rtol=0)
+        stream = transformed.bundle.modules["stream"]
+        self.assertEqual(
+            [weight_info(layer.weight).scheme for layer in stream], ["4w", "8w"]
+        )
+        self.assertEqual(set(transformed.method_quant), {"stream"})
+        program = lower(transformed).program.program
+        methods = {m.name: m for m in program.methods}
+        self.assertEqual(
+            {
+                c.meta.quant.scheme.quant_min
+                for c in methods["stream"].constants
+                if c.meta.quant
+            },
+            {-8, -128},
+        )
+        self.assertFalse(any(c.meta.quant for c in methods["reference"].constants))
+
     def test_storage_is_private_even_for_a_single_method_and_failed_conversion(self):
         from executorch.extension.audio.export.weight_producers import WeightProducer
 
@@ -1400,7 +1493,7 @@ class QuantizationTest(unittest.TestCase):
                         )
 
     def test_cpu_exportable_producers(self):
-        for backend in ("xnnpack", "vulkan", "webgpu", "mlx"):
+        for backend in ("native", "xnnpack", "vulkan", "webgpu", "mlx"):
             self._check_producers(backend)
 
     @unittest.skipUnless(
