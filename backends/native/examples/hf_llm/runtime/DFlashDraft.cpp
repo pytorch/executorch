@@ -156,7 +156,8 @@ std::unique_ptr<DFlashDraft> DFlashDraft::load(
     const char* cache_backend_id,
     int capacity,
     bool half,
-    const ImportBase& base) {
+    const ImportBase& base,
+    SharedConstantCandidates candidates) {
   auto state = std::make_unique<State>();
   state->path = path;
   Package loaded = Package::load(path);
@@ -211,10 +212,11 @@ std::unique_ptr<DFlashDraft> DFlashDraft::load(
           executorch::runtime::Error::Ok) {
     throw std::runtime_error("failed to publish the draft's cache key");
   }
-  state->context = host.create_context_with_options(
+  state->context = host.create_context_sharing_constants(
       state->program,
       state->package,
-      EngineContextOptions{{cache::kCacheKeyOption, key}});
+      EngineContextOptions{{cache::kCacheKeyOption, key}},
+      std::move(candidates));
   state->executable = state->context->compile(kMethod);
   if (state->executable->num_inputs() != 5 ||
       state->executable->num_outputs() != 2) {
@@ -280,12 +282,25 @@ const std::vector<std::string>& DFlashDraft::target_taps() const {
 }
 
 DFlashTargetRequirements DFlashDraft::target_requirements(
-    const std::string& path) {
-  const Package package = Package::load(path);
+    const std::string& path,
+    const ImportBase& base) {
+  Package package = Package::load(path);
   DFlashTargetRequirements requirements;
   requirements.taps = package.metadata_strings(kTargetTapsKey)
                           .value_or(std::vector<std::string>{});
+  const ByteSpan bytes = package.program_bytes();
+  bind_imports(package, Program::load(bytes.data(), bytes.size()), base);
+  for (const ConstantImport& import : package.imports()) {
+    requirements.shared.push_back(
+        {import.data_key,
+         package.import_source(import.data_key)->key,
+         /*imported=*/true});
+  }
   return requirements;
+}
+
+std::vector<std::string> DFlashDraft::shared_constant_keys() const {
+  return state_->context->shared_constant_keys();
 }
 
 int DFlashDraft::max_seqs() const {
@@ -340,7 +355,8 @@ int DFlashDraft::pos(int32_t seq) const {
 
 std::vector<DFlashDraft::Proposal> DFlashDraft::step(
     const std::vector<Owner>& owners,
-    int proposals) {
+    int proposals,
+    std::shared_ptr<const RowsBuffer> context_rows) {
   State& s = *state_;
   const auto n = static_cast<int64_t>(owners.size());
   if (n == 0 || proposals < 1 || proposals >= s.block) {
@@ -350,7 +366,8 @@ std::vector<DFlashDraft::Proposal> DFlashDraft::step(
   int64_t context = 0;
   for (const Owner& owner : owners) {
     if (owner.context_count < 0 ||
-        (owner.context_count > 0 && owner.context == nullptr)) {
+        (owner.context_count > 0 && context_rows == nullptr &&
+         owner.context == nullptr)) {
       throw std::invalid_argument("an owner's context rows are missing");
     }
     context += owner.context_count;
@@ -362,7 +379,7 @@ std::vector<DFlashDraft::Proposal> DFlashDraft::step(
   }
   std::vector<int64_t> tokens(static_cast<size_t>(n * s.block), s.mask);
   std::vector<float> hidden;
-  hidden.reserve(static_cast<size_t>(context * s.width));
+  std::vector<RowRange> ranges;
   std::vector<int64_t> positions;
   std::vector<int64_t> kv_order;
   std::vector<int32_t> seq_ids;
@@ -370,10 +387,16 @@ std::vector<DFlashDraft::Proposal> DFlashDraft::step(
   for (int64_t i = 0; i < n; ++i) {
     const Owner& owner = owners[i];
     tokens[i * s.block] = static_cast<int64_t>(owner.anchor);
-    hidden.insert(
-        hidden.end(),
-        owner.context,
-        owner.context + owner.context_count * s.width);
+    if (context_rows != nullptr) {
+      if (owner.context_count > 0) {
+        ranges.push_back({owner.context_row, owner.context_count});
+      }
+    } else {
+      hidden.insert(
+          hidden.end(),
+          owner.context,
+          owner.context + owner.context_count * s.width);
+    }
     starts.push_back(s.batch->pos(owner.seq));
     for (int64_t r = 0; r < owner.context_count; ++r) {
       positions.push_back(starts.back() + r);
@@ -398,7 +421,12 @@ std::vector<DFlashDraft::Proposal> DFlashDraft::step(
   std::iota(proposal_rows.begin(), proposal_rows.end(), 1);
   const auto rows = static_cast<int64_t>(positions.size());
   s.set_input(0, {n, s.block}, tokens.data(), tokens.size(), kLong);
-  s.set_input(1, {1, context, s.width}, hidden.data(), hidden.size(), kFloat);
+  if (context_rows != nullptr) {
+    s.executable->resize_input(1, {1, context, s.width});
+    s.executable->read_input_rows(1, std::move(context_rows), ranges);
+  } else {
+    s.set_input(1, {1, context, s.width}, hidden.data(), hidden.size(), kFloat);
+  }
   s.set_input(2, {rows}, positions.data(), positions.size(), kLong);
   s.set_input(3, {rows}, kv_order.data(), kv_order.size(), kLong);
   s.set_input(

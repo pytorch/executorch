@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <executorch/backends/native/examples/hf_llm/runtime/DFlashDraft.h>
@@ -56,6 +57,24 @@ DEFINE_string(
     "with a draft, also with selected logits and llm annotations naming the "
     "values the draft taps and the tensors it imports, which a draft that "
     "imports them needs even to verify its samples.");
+DEFINE_bool(
+    share_target_constants,
+    true,
+    "Each constant the draft imports from the target (token_embd.weight, "
+    "output.weight) uses the target's loaded storage, which the engine must "
+    "lend; false loads it again from the target's package.");
+DEFINE_bool(
+    require_shared_constants,
+    false,
+    "Fail unless the draft imports constants for the target to lend and "
+    "every one is shared.");
+DEFINE_string(
+    tap_handoff,
+    "auto",
+    "auto: the draft reads the target's taps from a rows buffer the target "
+    "writes on the engine's device, where the engine has rows buffers and "
+    "takes the taps' binding; host: copy them through host memory. A device "
+    "without the row ops fails at the target's first call instead.");
 DEFINE_string(target_method, "forward", "The target method to run.");
 DEFINE_string(
     target_kv_dtype,
@@ -92,6 +111,33 @@ DEFINE_bool(
 
 namespace ptn {
 namespace {
+
+std::string shape_string(const std::vector<int64_t>& sizes) {
+  std::string out = "[";
+  for (size_t i = 0; i < sizes.size(); ++i) {
+    out += (i == 0 ? "" : ", ") + std::to_string(sizes[i]);
+  }
+  return out + "]";
+}
+
+// The rows of a tap output of `sizes` whose rows are `width` values: the
+// product of its leading dims, or -1 when its last dim is not `width`, a dim
+// is negative or the product overflows.
+int64_t tap_rows(const std::vector<int64_t>& sizes, int64_t width) {
+  if (sizes.empty() || sizes.back() != width) {
+    return -1;
+  }
+  int64_t rows = 1;
+  for (size_t d = 0; d + 1 < sizes.size(); ++d) {
+    if (sizes[d] < 0 ||
+        (sizes[d] > 0 &&
+         rows > std::numeric_limits<int64_t>::max() / sizes[d])) {
+      return -1;
+    }
+    rows *= sizes[d];
+  }
+  return rows;
+}
 
 namespace cache = executorch::extension::llm::cache;
 
@@ -238,10 +284,16 @@ class Target {
       if (tap_sizes.empty()) {
         throw std::runtime_error("the target's taps must be tensors of rows");
       }
+      if (tap_sizes.back() < 1) {
+        throw std::runtime_error("the target's taps must have a nonzero width");
+      }
       tap_width_ = tap_sizes.back();
     }
   }
 
+  EngineContext& context() {
+    return *context_;
+  }
   EngineExecutable& executable() {
     return *executable_;
   }
@@ -284,6 +336,17 @@ class Target {
     executable_->resize_input(2, {static_cast<int64_t>(rows.size())});
     executable_->set_input(2, rows.data(), rows.size(), kLong);
     executable_->execute();
+    for (size_t t = 0; t < tap_count_; ++t) {
+      const std::vector<int64_t> sizes =
+          executable_->output_sizes(kFirstTap + t);
+      if (tap_rows(sizes, tap_width_) != n) {
+        throw std::runtime_error(
+            "the target's tap " + std::to_string(t) + " returned " +
+            shape_string(sizes) + " for a call of " + std::to_string(n) +
+            " tokens, not a row of " + std::to_string(tap_width_) +
+            " for each");
+      }
+    }
     const std::vector<int64_t> logit_sizes = executable_->output_sizes(0);
     if (logit_sizes.empty()) {
       throw std::runtime_error("the target's logits must be rows");
@@ -307,22 +370,55 @@ class Target {
   int64_t tap_width_ = 0;
 };
 
-// The target's taps of its latest call as the draft's context rows, copied
-// through host memory, each tap in its columns of a row.
+// The target's taps of its latest call as the draft's context rows: in a
+// rows buffer the target writes on the engine's device, each tap in its
+// columns of a row, or copied through host memory, where the engine has no
+// rows buffers or --tap_handoff=host asks for it.
 class Taps {
  public:
-  explicit Taps(Target& target) : target_{target} {}
+  Taps(EngineHost& host, Target& target, int64_t rows) : target_{target} {
+    const int64_t width =
+        target.tap_width() * static_cast<int64_t>(target.tap_count());
+    if (FLAGS_tap_handoff != "host") {
+      if (FLAGS_tap_handoff != "auto") {
+        throw std::invalid_argument("--tap_handoff must be auto or host");
+      }
+      size_t bound = 0;
+      try {
+        rows_ = host.create_rows_buffer(kFloat, rows, width);
+        for (; bound < target.tap_count(); ++bound) {
+          target.executable().write_output_rows(
+              kFirstTap + bound,
+              rows_,
+              0,
+              static_cast<int64_t>(bound) * target.tap_width());
+        }
+      } catch (const std::runtime_error&) {
+        copy_through_host(bound);
+      } catch (const std::invalid_argument&) {
+        copy_through_host(bound);
+      }
+    }
+  }
 
-  // Reads the latest call's taps into host memory.
+  bool on_device() const {
+    return rows_ != nullptr;
+  }
+  std::shared_ptr<const RowsBuffer> rows() const {
+    return rows_;
+  }
+
+  // Reads the latest call's taps into host memory, unless they are on the
+  // device already.
   void collect() {
+    if (on_device()) {
+      return;
+    }
     const int64_t tap_width = target_.tap_width();
     const auto taps = static_cast<int64_t>(target_.tap_count());
     const std::vector<int64_t> sizes =
         target_.executable().output_sizes(kFirstTap);
-    const int64_t count =
-        std::accumulate(
-            sizes.begin(), sizes.end(), int64_t{1}, std::multiplies<>()) /
-        tap_width;
+    const int64_t count = tap_rows(sizes, tap_width);
     std::vector<float> tap(static_cast<size_t>(count * tap_width));
     host_.resize(static_cast<size_t>(count * tap_width * taps));
     for (int64_t t = 0; t < taps; ++t) {
@@ -344,13 +440,23 @@ class Taps {
         target_.tap_width() * static_cast<int64_t>(target_.tap_count());
     return {
         .seq = seq,
-        .context = host_.data() + first * width,
+        .context = on_device() ? nullptr : host_.data() + first * width,
         .context_count = count,
-        .anchor = anchor};
+        .anchor = anchor,
+        .context_row = first};
   }
 
  private:
+  // Unbinds the first `bound` taps from the rows buffer, which is dropped.
+  void copy_through_host(size_t bound) {
+    for (size_t t = 0; t < bound; ++t) {
+      target_.executable().write_output_rows(kFirstTap + t, nullptr, 0, 0);
+    }
+    rows_ = nullptr;
+  }
+
   Target& target_;
+  std::shared_ptr<RowsBuffer> rows_;
   std::vector<float> host_;
 };
 
@@ -467,7 +573,7 @@ std::vector<uint64_t> decode_speculative(
           taps.owner(seq, first, count, draft.mask_token());
       drafting = draft.can_draft({owner}, 1);
       if (drafting) {
-        draft.step({owner}, 1);
+        draft.step({owner}, 1, taps.rows());
       }
       first += count;
     }
@@ -509,7 +615,7 @@ std::vector<uint64_t> decode_speculative(
     }
     Clock::time_point phase = Clock::now();
     const DFlashDraft::Proposal proposal =
-        draft.step({owner}, static_cast<int>(proposals)).front();
+        draft.step({owner}, static_cast<int>(proposals), taps.rows()).front();
     const std::vector<int64_t> path = proposal.greedy_path();
     stats.draft_ms += elapsed_ms(phase);
 
@@ -633,16 +739,52 @@ int run_dflash(
     std::unique_ptr<DFlashDraft> draft;
     std::unique_ptr<Taps> taps;
     if (!FLAGS_target_only) {
-      const DFlashTargetRequirements requirements =
-          DFlashDraft::target_requirements(FLAGS_draft);
+      DFlashTargetRequirements requirements;
+      try {
+        requirements =
+            DFlashDraft::target_requirements(FLAGS_draft, target.import_base());
+      } catch (const std::runtime_error& error) {
+        throw std::runtime_error(
+            std::string("the target pairs with no draft: ") + error.what());
+      }
       target.compile(target.annotated_values(requirements.taps));
+      const std::vector<ShareCandidate> wanted = FLAGS_share_target_constants
+          ? requirements.shared
+          : std::vector<ShareCandidate>{};
+      if (FLAGS_require_shared_constants && wanted.empty()) {
+        throw std::runtime_error(
+            "the draft imports no constant to share with the target");
+      }
+      // An imported constant is the target's own: the target must lend it.
+      SharedConstantCandidates candidates{
+          .source = nullptr, .keys = wanted, .policy = SharePolicy::kRequired};
+      const size_t offered = candidates.keys.size();
+      if (!candidates.keys.empty()) {
+        std::vector<std::string> keys(candidates.keys.size());
+        std::ranges::transform(
+            candidates.keys, keys.begin(), &ShareCandidate::source_key);
+        candidates.source = target.context().export_constants(keys);
+      }
       draft = DFlashDraft::load(
           *host,
           FLAGS_draft,
           cache_backend_id,
           FLAGS_draft_kv_capacity,
           draft_half,
-          target.import_base());
+          target.import_base(),
+          std::move(candidates));
+      const std::vector<std::string> shared_keys =
+          draft->shared_constant_keys();
+      const auto shared = static_cast<size_t>(
+          std::ranges::count_if(wanted, [&](const ShareCandidate& candidate) {
+            return std::ranges::find(shared_keys, candidate.local_key) !=
+                shared_keys.end();
+          }));
+      if (FLAGS_require_shared_constants && shared != offered) {
+        throw std::runtime_error(
+            "the draft shares " + std::to_string(shared) + " of the " +
+            std::to_string(offered) + " constants it must share");
+      }
       if (target.tap_width() * static_cast<int64_t>(target.tap_count()) !=
           draft->context_width()) {
         throw std::runtime_error(
@@ -651,12 +793,24 @@ int run_dflash(
             " values a token; the draft reads " +
             std::to_string(draft->context_width()));
       }
-      taps = std::make_unique<Taps>(target);
+      taps = std::make_unique<Taps>(
+          *host,
+          target,
+          std::max<int64_t>(target.max_chunk(), draft->block_size()));
       std::printf(
           "draft:     block %lld, top-k %lld, %zu target taps\n",
           static_cast<long long>(draft->block_size()),
           static_cast<long long>(draft->top_k()),
           draft->target_taps().size());
+      std::printf(
+          "handoff:   %s\n",
+          taps->on_device()
+              ? "taps in a rows buffer on the engine's device"
+              : "taps copied through host memory, not the device path");
+      std::printf(
+          "shared:    %zu of %zu candidate draft constants use the target's\n",
+          shared,
+          offered);
     } else {
       target.compile({});
     }
