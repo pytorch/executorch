@@ -178,12 +178,14 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
     )
   endif()
   add_executable(
-    native_ggml_engine_test runtime/ggml/test_ggml_engine.cpp
-                            runtime/ggml/test_ggml_precision.cpp
+    native_ggml_engine_test
+    runtime/ggml/test_ggml_engine.cpp runtime/ggml/test_ggml_precision.cpp
+    ${EXECUTORCH_ROOT}/backends/native/runtime/engine/ggml/GgmlEngineFlags.cpp
   )
   target_link_libraries(
-    native_ggml_engine_test PRIVATE native_ggml_engine native_graph_schema ggml
-                                    extension_llm_cache GTest::gtest_main
+    native_ggml_engine_test
+    PRIVATE native_ggml_engine native_graph_schema ggml extension_llm_cache
+            ${_native_test_gflags} GTest::gtest_main
   )
   add_dependencies(native_ggml_engine_test native_graph_schema_gen)
   add_test(NAME native_ggml_engine_test COMMAND native_ggml_engine_test)

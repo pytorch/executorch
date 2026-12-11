@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -494,6 +495,49 @@ std::string ggml_executable_path() {
 }
 
 // cppcheck-suppress unusedFunction
+bool set_ggml_device(GgmlEngineOptions& options, std::string_view name) {
+  const size_t colon = name.find(':');
+  const bool indexed = colon != std::string_view::npos;
+  const std::string_view backend = name.substr(0, colon);
+  const auto refuse = [&] {
+    return std::invalid_argument(
+        "ggml: device \"" + std::string(name) +
+        "\" is not cpu, gpu[:<n>] or <backend>[:<n>]");
+  };
+  if (backend.empty()) {
+    throw refuse();
+  }
+  int index = 0;
+  if (indexed) {
+    const std::string_view digits = name.substr(colon + 1);
+    const char* end = digits.data() + digits.size();
+    // from_chars reads a sign, so "-0" would pass as 0.
+    if (digits.empty() ||
+        !std::isdigit(static_cast<unsigned char>(digits.front()))) {
+      throw refuse();
+    }
+    const auto [last, error] = std::from_chars(digits.data(), end, index);
+    if (error != std::errc{} || last != end) {
+      throw refuse();
+    }
+  }
+  const std::string lowered = ascii_lowercase(backend);
+  if (lowered == "cpu") {
+    if (indexed) {
+      throw refuse();
+    }
+    options.device = GgmlDevice::Cpu;
+    options.device_index = 0;
+    options.gpu_backend.clear();
+    return false;
+  }
+  options.device = GgmlDevice::Gpu;
+  options.device_index = index;
+  options.gpu_backend = lowered == "gpu" ? "" : std::string(backend);
+  return indexed;
+}
+
+// cppcheck-suppress unusedFunction
 GgmlBackendReport ggml_backend_report(std::string_view backend_dir) {
   // One critical section loads and lists the devices, so a concurrent load
   // cannot register devices between the two or grow the registry mid-list.
@@ -506,20 +550,27 @@ GgmlBackendReport ggml_backend_report(std::string_view backend_dir) {
 #ifdef GGML_BACKEND_DL
   report.dynamic = true;
 #endif
-  int gpu_index = 0;
-  for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+  const std::vector<GgmlRegistryDevice> registry = ggml_registry_devices();
+  const std::vector<GgmlGpuNumber> gpus = number_ggml_gpus(registry);
+  const std::vector<std::string> ids = ggml_device_ids(registry);
+  for (size_t i = 0; i < registry.size(); ++i) {
     ggml_backend_dev_t device = ggml_backend_dev_get(i);
     const std::optional<GgmlDeviceType> type =
         device_type(ggml_backend_dev_type(device));
     if (!type) {
       continue;
     }
+    const auto gpu = std::ranges::find(gpus, i, &GgmlGpuNumber::registry_index);
+    ggml_backend_dev_props props{};
+    ggml_backend_dev_get_props(device, &props);
     GgmlDeviceInfo info{
         .name = ggml_backend_dev_name(device),
         .description = ggml_backend_dev_description(device),
         .backend = ggml_backend_reg_name(ggml_backend_dev_backend_reg(device)),
         .type = *type,
-        .gpu_index = is_ggml_gpu_device(device) ? gpu_index++ : -1};
+        .gpu_index = gpu == gpus.end() ? -1 : gpu->gpu_index,
+        .id = ids[i],
+        .device_id = props.device_id == nullptr ? "" : props.device_id};
     ggml_backend_dev_memory(device, &info.memory_free, &info.memory_total);
     report.devices.push_back(std::move(info));
   }
@@ -532,6 +583,10 @@ struct GgmlEngineHost::Impl {
   explicit Impl(GgmlEngineOptions value) : options(std::move(value)) {
     if (options.device_index < 0) {
       throw std::invalid_argument("ggml: device index must be non-negative");
+    }
+    if (!options.gpu_backend.empty() && options.device != GgmlDevice::Gpu) {
+      throw std::invalid_argument(
+          "ggml: GPU backend " + options.gpu_backend + " needs the GPU device");
     }
     if (options.cpu_threads < 0) {
       throw std::invalid_argument(
@@ -558,11 +613,9 @@ struct GgmlEngineHost::Impl {
 #endif
     if (options.device == GgmlDevice::Gpu) {
       ggml_backend_dev_t device = select_ggml_gpu_device(options);
-      name = std::string("ggml-") +
-          ggml_backend_reg_name(ggml_backend_dev_backend_reg(device));
-      std::transform(name.begin(), name.end(), name.begin(), [](char c) {
-        return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-      });
+      name = "ggml-" +
+          ascii_lowercase(
+                 ggml_backend_reg_name(ggml_backend_dev_backend_reg(device)));
       device_name = std::string(ggml_backend_dev_description(device)) + " (" +
           ggml_backend_dev_name(device) + ")";
     } else {

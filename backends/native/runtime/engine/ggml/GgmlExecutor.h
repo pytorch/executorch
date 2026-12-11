@@ -8,8 +8,10 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -31,8 +33,60 @@ class Package;
 bool is_ggml_gpu_device(ggml_backend_dev_t device);
 
 // Returns the options.device_index-th device in ggml's registry that a GPU host
-// can take. Throws if ggml's backends register no such device.
+// can take, counting only options.gpu_backend's devices when it names one.
+// Throws if ggml's backends register no such device.
 ggml_backend_dev_t select_ggml_gpu_device(const GgmlEngineOptions& options);
+
+// `text` with ASCII letters lowercased, as device ids spell backend names.
+std::string ascii_lowercase(std::string_view text);
+
+// A device in ggml's registry, as device numbering sees it.
+struct GgmlRegistryDevice {
+  // Its backend's registry name; empty unless `gpu`.
+  std::string backend;
+  // Whether a GPU host can take it.
+  bool gpu = false;
+  // Whether it is a CPU device; a CPU host takes the first.
+  bool cpu = false;
+};
+
+// A device a GPU host can take, numbered as hosts and the backend report
+// number it.
+struct GgmlGpuNumber {
+  // Its position in ggml's registry.
+  size_t registry_index = 0;
+  // Its backend's registry name.
+  std::string backend;
+  // Among every backend's GPU devices: GgmlDeviceInfo::gpu_index.
+  int gpu_index = 0;
+  // Among its backend's GPU devices.
+  int backend_index = 0;
+  // GgmlDeviceInfo::id: "<backend lowercased>:<backend_index>".
+  std::string id;
+};
+
+// Numbers the GPU devices among `devices`, given in registry order.
+std::vector<GgmlGpuNumber> number_ggml_gpus(
+    const std::vector<GgmlRegistryDevice>& devices);
+
+// The devices of ggml's registry, in order.
+std::vector<GgmlRegistryDevice> ggml_registry_devices();
+
+// The GPU devices of ggml's registry, numbered.
+std::vector<GgmlGpuNumber> ggml_gpu_numbers();
+
+// GgmlDeviceInfo::id of each of `devices`, given in registry order: a GPU's
+// id, "cpu" for the first CPU device, the one a CPU host opens, and empty for
+// the rest.
+std::vector<std::string> ggml_device_ids(
+    const std::vector<GgmlRegistryDevice>& devices);
+
+// The device_index-th of `gpus` that `gpu_backend` (in any case) registered,
+// or of all of them when it is empty; none when there is none.
+std::optional<GgmlGpuNumber> find_ggml_gpu(
+    const std::vector<GgmlGpuNumber>& gpus,
+    std::string_view gpu_backend,
+    int device_index);
 
 // Why ggml's backends registered no device, "module: reason" joined by "; ",
 // then what ggml logged while registering them; empty when nothing failed.
