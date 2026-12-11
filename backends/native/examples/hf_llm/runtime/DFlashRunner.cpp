@@ -41,7 +41,8 @@ DEFINE_string(
     verify_draft_samples,
     "",
     "Replay this sample set of the draft package, each call from an empty "
-    "cache, comparing its candidates and scores; exits 1 on mismatch.");
+    "cache, comparing its candidates and scores; exits 1 on mismatch. Sets "
+    "--exact_topk_for_testing, so a tied row picks eager's first maximum.");
 DEFINE_int32(
     draft_kv_capacity,
     4096,
