@@ -419,6 +419,6 @@ class TOSABackend(BackendDetails):
             tosa_compile_spec.dump_intermediate_artifacts_to(
                 compile_spec._get_intermediate_path()
             )
-            .dump_debug_info(compile_spec.tosa_debug_mode)
+            .dump_debug_info(list(compile_spec.debug_modes))
             ._set_tosa_dev_mode(compile_spec.tosa_dev_mode)
         )
