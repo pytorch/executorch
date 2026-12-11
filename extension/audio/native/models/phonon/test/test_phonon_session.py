@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 import sentencepiece
 import torch
-from executorch.extension.audio.fb.native.models.components.test import (
+from executorch.extension.audio.native.models.components.test import (
     flow_tts_fixture as fixture,
 )
 from safetensors.torch import save_file

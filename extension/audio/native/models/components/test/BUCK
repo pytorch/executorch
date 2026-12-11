@@ -7,7 +7,7 @@ fbcode_target(
     _kind = runtime.python_library,
     name = "flow_tts_fixture",
     srcs = ["flow_tts_fixture.py"],
-    base_module = "executorch.extension.audio.fb.native.models.components.test",
+    base_module = "executorch.extension.audio.native.models.components.test",
     deps = [
         "//caffe2:torch",
         "//executorch/exir:lib",

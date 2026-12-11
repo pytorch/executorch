@@ -20,6 +20,16 @@ endif()
 if(EXECUTORCH_BUILD_NATIVE_AUDIO_RUNNER)
   add_subdirectory(audio)
 endif()
+if(EXECUTORCH_BUILD_NATIVE_TTS_RUNNER)
+  add_subdirectory(
+    ${EXECUTORCH_ROOT}/extension/audio/native
+    ${CMAKE_CURRENT_BINARY_DIR}/extension_audio_native
+  )
+  add_subdirectory(
+    ${EXECUTORCH_ROOT}/examples/audio/native
+    ${CMAKE_CURRENT_BINARY_DIR}/tts
+  )
+endif()
 if(EXECUTORCH_BUILD_NATIVE_LLM_RUNNER)
   add_subdirectory(hf_llm/runtime)
 endif()
