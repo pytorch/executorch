@@ -5,7 +5,7 @@
 // LICENSE file in the root directory of this source tree.
 
 // Run a Whisper PTN (encoder + cross_kv + decoder methods, see
-// export_hf_whisper) on a native engine: encode a raw fp32 log-mel
+// export_audio) on a native engine: encode a raw fp32 log-mel
 // window once, project cross-attention K/V once, prefill the forced
 // decoder prefix into the static KV cache, then greedily decode one token
 // per call, advancing cache_position. Cross K/V are set as decoder inputs

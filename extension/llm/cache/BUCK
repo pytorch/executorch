@@ -51,3 +51,14 @@ fbcode_target(_kind = runtime.python_test,
         "//caffe2:torch",
     ],
 )
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "positioned_static_layer",
+    srcs = ["positioned_static_layer.py"],
+    visibility = ["PUBLIC"],
+    deps = [
+        "//caffe2:torch",
+        "fbsource//third-party/pypi/transformers:transformers",
+    ],
+)

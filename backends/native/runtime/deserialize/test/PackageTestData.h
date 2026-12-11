@@ -13,6 +13,10 @@
 #include <type_traits>
 #include <vector>
 
+#include <flatbuffers/flatbuffers.h>
+
+#include <executorch/backends/native/runtime/native_graph_generated.h>
+
 namespace ptn::testing {
 
 template <typename T>
@@ -121,6 +125,18 @@ inline std::vector<uint8_t> make_zip(const std::vector<StoredMember>& members) {
   write_le<uint32_t>(bytes, eocd + 12, static_cast<uint32_t>(central_size));
   write_le<uint32_t>(bytes, eocd + 16, static_cast<uint32_t>(central_offset));
   return bytes;
+}
+
+inline std::vector<uint8_t> make_empty_program() {
+  flatbuffers::FlatBufferBuilder builder;
+  const auto version = builder.CreateString("1.0");
+  const auto methods = builder.CreateVector(
+      std::vector<flatbuffers::Offset<native_backend::Method>>{});
+  native_backend::FinishProgramBuffer(
+      builder, native_backend::CreateProgram(builder, version, methods));
+  return {
+      builder.GetBufferPointer(),
+      builder.GetBufferPointer() + builder.GetSize()};
 }
 
 } // namespace ptn::testing

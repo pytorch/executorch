@@ -39,6 +39,10 @@ case "${component}" in
     cmake_args+=(
       -DEXECUTORCH_BUILD_NATIVE_GGML=ON
       -DEXECUTORCH_BUILD_NATIVE_AUDIO_RUNNER=ON
+      -DEXECUTORCH_BUILD_NATIVE_TTS_RUNNER=ON
+      -DEXECUTORCH_BUILD_XNNPACK=ON
+      -DEXECUTORCH_BUILD_KERNELS_OPTIMIZED=ON
+      -DEXECUTORCH_BUILD_KERNELS_LLM=ON
       -DEXECUTORCH_BUILD_NATIVE_LLM_RUNNER=ON
       -DEXECUTORCH_BUILD_NATIVE_VISION_RUNNER=ON
       -DGGML_NATIVE=OFF
@@ -50,8 +54,8 @@ case "${component}" in
       -DEXECUTORCH_BUILD_EXTENSION_TENSOR=ON
     )
     # TODO: run the other sample tests once they pass.
-    targets+=(run_hf_llm_ggml run_whisper_ggml_cpu native_ggml_engine_test native_llm_runner_utils_test run_classification_ggml_cpu native_output_check_test native_ggml_sample_test native_batching_test run_dflash_ggml)
-    test_regex='^native_(ggml_engine|llm_runner_utils|output_check)_test$|^native_ggml_sample_test_(act_quant|no_linear)$'
+    targets+=(run_hf_llm_ggml run_whisper_ggml_cpu et_audio audio_worker extension_audio_native_test test_audio_worker_loop native_ggml_engine_test native_llm_runner_utils_test run_classification_ggml_cpu native_output_check_test native_ggml_sample_test native_batching_test run_dflash_ggml)
+    test_regex='^native_(ggml_engine|llm_runner_utils|output_check)_test$|^extension_audio_native_test$|^test_audio_worker_loop$|^native_ggml_sample_test_(act_quant|no_linear)$'
     ;;
   ggml-cuda)
     cmake_args+=(
@@ -146,6 +150,9 @@ if [[ "${component}" == ggml* ]]; then
   device=gpu
   if [[ "${component}" == "ggml-cpu" ]]; then
     device=cpu
+    ET_AUDIO="${PWD}/${build_dir}/backends/native/examples/tts/et_audio" \
+      TOKENIZER_RESOURCES="${PWD}/extension/llm/tokenizers/test/resources" \
+      python -m unittest discover -s extension/audio/native/models/phonon/test -p test_phonon_session.py
     python .ci/scripts/test_native_llm_runner.py --runner "${llm_runner}"
     # native_batching_test skips without a package, so export one and fail if any
     # case still skips.

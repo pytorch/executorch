@@ -96,7 +96,12 @@ def define_common_targets():
             visibility = [
                 "//executorch/backends/native/...",
                 "//executorch/examples/models/muse-glimmer/...",
-            ],
+            ] + (
+                [
+                    "//executorch/examples/audio/native/...",
+                    "//executorch/examples/audio_server/cpp/...",
+                ] if variant == "cpu" else []
+            ),
             **compat
         )
 

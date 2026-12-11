@@ -1,0 +1,407 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Model-free unit tests for the ExecuTorch audio server control plane."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import socket
+import struct
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import wave
+from pathlib import Path
+
+import httpx
+import uvicorn
+from executorch.examples.audio_server.python.server import build_app
+from executorch.examples.audio_server.python.worker_client import spawn_audio_worker
+from fastapi.testclient import TestClient
+
+
+def _mock_worker_cmd(*extra_args: str) -> list[str]:
+    binary = os.environ.get("MOCK_AUDIO_WORKER")
+    if binary:
+        return [binary, *extra_args]
+    script = Path(__file__).with_name("mock_worker.py")
+    return [sys.executable, "-u", str(script), *extra_args]
+
+
+def _wait_until(predicate, timeout_s: float = 10.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+class AudioServerContractTest(unittest.TestCase):
+    def _make_client(
+        self,
+        *,
+        supports_temperature: bool = True,
+        allow_openai_voice_aliases: bool = False,
+        max_input_chars: int = 4096,
+    ) -> tuple[TestClient, object]:
+        extra = ["--supports-temperature"] if supports_temperature else []
+        worker = spawn_audio_worker(_mock_worker_cmd(*extra))
+        self.addCleanup(worker.close)
+        app = build_app(
+            worker,
+            model_id="phonon-test",
+            max_input_chars=max_input_chars,
+            allow_openai_voice_aliases=allow_openai_voice_aliases,
+        )
+        return TestClient(app), worker
+
+    def test_health_and_models(self) -> None:
+        client, worker = self._make_client()
+
+        health = client.get("/health")
+        self.assertEqual(health.status_code, 200)
+        self.assertEqual(health.json(), {"status": "ok"})
+
+        models = client.get("/v1/models")
+        self.assertEqual(models.status_code, 200)
+        body = models.json()
+        self.assertEqual(body["object"], "list")
+        self.assertEqual(len(body["data"]), 1)
+        card = body["data"][0]
+        self.assertEqual(card["id"], "phonon-test")
+        self.assertEqual(card["task"], "tts")
+        self.assertEqual(card["sample_rate"], 24000)
+        self.assertEqual(card["voices"], ["default"])
+
+        worker.close()
+        down = client.get("/health")
+        self.assertEqual(down.status_code, 503)
+        self.assertEqual(down.json(), {"status": "unavailable"})
+
+    def test_wav_default_and_exact_samples_and_truncated_status(self) -> None:
+        client, _ = self._make_client()
+
+        resp = client.post(
+            "/v1/audio/speech",
+            json={
+                "model": "phonon-test",
+                "input": "Hello.",
+                "voice": "default",
+                "user": "tester",
+                "metadata": {"trace": "1"},
+            },
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.headers["content-type"], "audio/wav")
+        self.assertEqual(resp.headers["x-sample-rate"], "24000")
+        self.assertEqual(resp.headers["x-executorch-tts-status"], "complete")
+
+        wav_bytes = resp.content
+        self.assertEqual(wav_bytes[:4], b"RIFF")
+        self.assertEqual(wav_bytes[8:16], b"WAVEfmt ")
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            self.assertEqual(wf.getnchannels(), 1)
+            self.assertEqual(wf.getsampwidth(), 2)
+            self.assertEqual(wf.getframerate(), 24000)
+            pcm = wf.readframes(wf.getnframes())
+        self.assertEqual(len(wav_bytes) - len(pcm), 44)
+        samples = list(struct.unpack(f"<{len(pcm) // 2}h", pcm))
+        self.assertEqual(samples, [0, 16384, 32767, -32767, -16384])
+
+        trunc = client.post(
+            "/v1/audio/speech",
+            json={
+                "model": "phonon-test",
+                "input": "TRUNCATE",
+                "voice": "default",
+                "response_format": "wav",
+            },
+        )
+        self.assertEqual(trunc.status_code, 200)
+        self.assertEqual(trunc.headers["x-executorch-tts-status"], "truncated")
+
+    def test_pcm_streaming_and_early_error(self) -> None:
+        client, _ = self._make_client()
+
+        resp = client.post(
+            "/v1/audio/speech",
+            json={
+                "model": "phonon-test",
+                "input": "Stream me.",
+                "voice": "default",
+                "response_format": "pcm",
+                "temperature": 0.25,
+                "seed": 7,
+            },
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.headers["content-type"], "audio/pcm")
+        self.assertEqual(resp.headers["x-sample-rate"], "24000")
+        samples = list(struct.unpack(f"<{len(resp.content) // 2}h", resp.content))
+        self.assertEqual(samples, [0, 16384, 32767, -32767, -16384])
+
+        err = client.post(
+            "/v1/audio/speech",
+            json={
+                "model": "phonon-test",
+                "input": "EARLY_ERROR",
+                "voice": "default",
+                "response_format": "pcm",
+            },
+        )
+        self.assertEqual(err.status_code, 500)
+        self.assertEqual(err.json()["error"]["type"], "server_error")
+        self.assertEqual(err.json()["error"]["code"], "non_finite_output")
+
+    def test_strict_validation_422_and_404_and_400(self) -> None:
+        client, _ = self._make_client(supports_temperature=False, max_input_chars=16)
+
+        bad_422 = [
+            {"model": "phonon-test", "input": "", "voice": "default"},
+            {"model": "phonon-test", "input": "hi", "voice": "default", "seed": 1.5},
+            {"model": "phonon-test", "input": "hi", "voice": "default", "seed": True},
+            {
+                "model": "phonon-test",
+                "input": "hi",
+                "voice": "default",
+                "temperature": True,
+            },
+            {
+                "model": "phonon-test",
+                "input": "hi",
+                "voice": "default",
+                "unknown_field": 1,
+            },
+        ]
+        for payload in bad_422:
+            with self.subTest(payload=payload):
+                resp = client.post("/v1/audio/speech", json=payload)
+                self.assertEqual(resp.status_code, 422)
+                err = resp.json()["error"]
+                self.assertEqual(err["type"], "invalid_request_error")
+                self.assertEqual(err["code"], "invalid_value")
+
+        missing = client.post(
+            "/v1/audio/speech",
+            json={"model": "other", "input": "hi", "voice": "default"},
+        )
+        self.assertEqual(missing.status_code, 404)
+        self.assertEqual(missing.json()["error"]["code"], "model_not_found")
+
+        too_long = client.post(
+            "/v1/audio/speech",
+            json={"model": "phonon-test", "input": "x" * 17, "voice": "default"},
+        )
+        self.assertEqual(too_long.status_code, 400)
+        self.assertEqual(too_long.json()["error"]["code"], "input_too_long")
+
+        unsupported = [
+            {"response_format": "mp3"},
+            {"response_format": "opus"},
+            {"response_format": "aac"},
+            {"response_format": "flac"},
+            {"stream_format": "sse"},
+            {"speed": 1.25},
+            {"instructions": "speak softly"},
+            {"temperature": 0.5},
+        ]
+        for extra in unsupported:
+            with self.subTest(extra=extra):
+                resp = client.post(
+                    "/v1/audio/speech",
+                    json={"model": "phonon-test", "input": "hi", "voice": "default", **extra},
+                )
+                self.assertEqual(resp.status_code, 400)
+                self.assertEqual(resp.json()["error"]["code"], "unsupported_parameter")
+
+        invalid_400 = [
+            {"voice": "alloy"},
+            {"response_format": "ogg"},
+            {"seed": -1},
+        ]
+        for extra in invalid_400:
+            with self.subTest(extra=extra):
+                resp = client.post(
+                    "/v1/audio/speech",
+                    json={"model": "phonon-test", "input": "hi", "voice": "default", **extra},
+                )
+                self.assertEqual(resp.status_code, 400)
+                self.assertEqual(resp.json()["error"]["code"], "invalid_value")
+
+    def test_voice_aliases_opt_in_and_negative_temperature(self) -> None:
+        client, _ = self._make_client(
+            supports_temperature=True, allow_openai_voice_aliases=True
+        )
+        ok = client.post(
+            "/v1/audio/speech",
+            json={"model": "phonon-test", "input": "hi", "voice": "alloy"},
+        )
+        self.assertEqual(ok.status_code, 200)
+
+        neg_temp = client.post(
+            "/v1/audio/speech",
+            json={
+                "model": "phonon-test",
+                "input": "hi",
+                "voice": "default",
+                "temperature": -0.1,
+            },
+        )
+        self.assertEqual(neg_temp.status_code, 400)
+        self.assertEqual(neg_temp.json()["error"]["code"], "invalid_value")
+
+    def test_phoneme_chunks_fails_startup_preflight(self) -> None:
+        worker = spawn_audio_worker(
+            _mock_worker_cmd("--input-kind=phoneme_chunks")
+        )
+        self.addCleanup(worker.close)
+        with self.assertRaisesRegex(RuntimeError, "phoneme_chunks"):
+            build_app(worker, model_id="kokoro-test")
+
+
+@unittest.skipIf(os.name != "posix", "POSIX control FIFO required")
+class AudioStreamDisconnectTest(unittest.TestCase):
+    def _run_loopback_server(self, app):
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        server = uvicorn.Server(
+            uvicorn.Config(app, log_level="error", lifespan="off", access_log=False)
+        )
+        thread = threading.Thread(
+            target=server.run, kwargs={"sockets": [listener]}, daemon=True
+        )
+        thread.start()
+        self.assertTrue(_wait_until(lambda: server.started), "uvicorn failed to start")
+
+        def shutdown() -> None:
+            server.should_exit = True
+            thread.join(timeout=5)
+            listener.close()
+
+        self.addCleanup(shutdown)
+        return port
+
+    def test_tcp_disconnect_triggers_posix_fifo_cancel_and_stays_healthy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "cancel.json"
+            worker = spawn_audio_worker(
+                _mock_worker_cmd(f"--marker={marker}"), cancel_grace_s=2.0
+            )
+            self.addCleanup(worker.close)
+            app = build_app(worker, model_id="phonon-test")
+            port = self._run_loopback_server(app)
+
+            body = json.dumps(
+                {
+                    "model": "phonon-test",
+                    "input": "WAIT_CANCEL",
+                    "voice": "default",
+                    "response_format": "pcm",
+                }
+            ).encode()
+            raw_req = (
+                f"POST /v1/audio/speech HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                "Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode() + body
+
+            sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+            try:
+                sock.sendall(raw_req)
+                received = b""
+                while b"\r\n\r\n" not in received or len(received.split(b"\r\n\r\n", 1)[1]) < 4:
+                    chunk = sock.recv(4096)
+                    self.assertTrue(chunk, "stream closed before first PCM chunk")
+                    received += chunk
+                sock.shutdown(socket.SHUT_RDWR)
+            finally:
+                sock.close()
+
+            observed: dict[str, int] = {}
+
+            def marker_ready() -> bool:
+                if not marker.exists():
+                    return False
+                try:
+                    data = json.loads(marker.read_text())
+                except json.JSONDecodeError:
+                    return False
+                if data.get("cancel_id") is not None:
+                    observed.update(data)
+                    return True
+                return False
+
+            self.assertTrue(_wait_until(marker_ready), "worker did not receive cancel ID")
+            self.assertEqual(observed["cancel_id"], observed["request_id"])
+            self.assertGreater(observed["request_id"], 0)
+
+            health = httpx.get(f"http://127.0.0.1:{port}/health", timeout=5)
+            self.assertEqual(health.status_code, 200)
+
+            follow_up = httpx.post(
+                f"http://127.0.0.1:{port}/v1/audio/speech",
+                json={
+                    "model": "phonon-test",
+                    "input": "After cancel.",
+                    "voice": "default",
+                    "response_format": "pcm",
+                },
+                timeout=5,
+            )
+            self.assertEqual(follow_up.status_code, 200)
+            self.assertEqual(len(follow_up.content), 10)
+
+    def test_unresponsive_worker_terminated_after_cancel_grace(self) -> None:
+        worker = spawn_audio_worker(_mock_worker_cmd(), cancel_grace_s=0.2)
+        self.addCleanup(worker.close)
+        app = build_app(worker, model_id="phonon-test")
+        port = self._run_loopback_server(app)
+
+        body = json.dumps(
+            {
+                "model": "phonon-test",
+                "input": "IGNORE_CANCEL",
+                "voice": "default",
+                "response_format": "pcm",
+            }
+        ).encode()
+        raw_req = (
+            f"POST /v1/audio/speech HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode() + body
+
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        try:
+            sock.sendall(raw_req)
+            received = b""
+            while b"\r\n\r\n" not in received or len(received.split(b"\r\n\r\n", 1)[1]) < 4:
+                chunk = sock.recv(4096)
+                self.assertTrue(chunk)
+                received += chunk
+            sock.shutdown(socket.SHUT_RDWR)
+        finally:
+            sock.close()
+
+        self.assertTrue(
+            _wait_until(lambda: not worker.healthy, timeout_s=5.0),
+            "unresponsive worker was not terminated",
+        )
+        health = httpx.get(f"http://127.0.0.1:{port}/health", timeout=5)
+        self.assertEqual(health.status_code, 503)

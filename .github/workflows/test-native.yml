@@ -54,6 +54,8 @@ on:
       - backends/xnnpack/third-party/cpuinfo
       - backends/xnnpack/third-party/pthreadpool
       - examples/models/llama/tokenizer/**
+      - examples/audio/native/**
+      - extension/audio/native/**
       - extension/llm/tokenizers
       - extension/llm/export/**
       - extension/llm/runner/**
@@ -144,4 +146,7 @@ jobs:
             pip install flatbuffers ruamel.yaml tabulate -r backends/native/requirements.txt
           fi
 
+          if [[ "${NATIVE_COMPONENT}" == ggml-cpu ]]; then
+            pip install sentencepiece safetensors
+          fi
           CMAKE_BUILD_PARALLEL_LEVEL=8 bash .ci/scripts/test-native.sh "${NATIVE_COMPONENT}"

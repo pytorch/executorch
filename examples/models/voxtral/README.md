@@ -202,7 +202,7 @@ We provide a simple way to transform raw audio data into a mel spectrogram by ex
 ```
 # Export a preprocessor that can handle audio up to 5 mins (300s).
 
-python -m executorch.extension.audio.mel_spectrogram \
+python -m executorch.extension.audio.frontend.whisper_log_mel \
   --feature_size 128 \
   --stack_output \
   --max_audio_len 300 \

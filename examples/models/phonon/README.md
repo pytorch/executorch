@@ -10,15 +10,15 @@ codec. The weights, tokenizer and voices are Apache-2.0.
 # ExecuTorch from this checkout; it also builds CUDA if nvcc is on PATH,
 # Vulkan if glslc is on PATH, and MLX if `xcrun --find metal` succeeds.
 ./install_executorch.sh
-python -m pip install safetensors tokenizers huggingface_hub
+python -m pip install safetensors tokenizers huggingface_hub "transformers>=5.26"
 
 # Choose xnnpack (CPU), cuda (NVIDIA GPU), mlx (Apple Silicon), or vulkan (GPU).
 # For webgpu (the browser), see WebGPU below.
 BACKEND=xnnpack
 # Export: FP32 for every backend. Add --dtype bf16 for BF16 on CUDA or MLX.
-python -m executorch.examples.models.phonon.export_phonon \
+python -m executorch.extension.audio.export --model gradium/phonon-31m-en \
   --backend "$BACKEND" \
-  --output-dir "phonon_exports/$BACKEND"
+  --out-dir "phonon_exports/$BACKEND"
 
 # Build the matching runner (Vulkan requires the Vulkan SDK and glslc).
 # Remove cmake-out before building for another backend.
@@ -38,7 +38,7 @@ cmake-out/examples/models/phonon/phonon_runner \
 ```
 
 Export downloads `gradium/phonon-31m-en` at a pinned revision (or reads
-`--checkpoint-dir`) and writes `phonon.pte`, `phonon.json` (the inputs and
+a local directory supplied to `--model`) and writes `phonon.pte`, `phonon.json` (the inputs and
 outputs of its four methods), the tokenizer and the default voice.
 `--voice_path` takes another voice from
 [gradium/phonon-voices](https://huggingface.co/gradium/phonon-voices);
@@ -77,20 +77,20 @@ For CUDA, the Mimi decoder also keeps its streaming state on the GPU between
 frames: its `mimi_decode` takes `(latent, reset)` instead of the latent and
 the state (see `phonon.json`).
 
-`--quantize 4bit` or `--quantize 8bit` quantizes the linear layers of the flow
-LM's transformer and flow net with the scheme of the backend; the codec stays in
-the export dtype. Without `--quantize`, the export is full precision.
+`--quantize` applies to compatible linear layers across all methods. Add
+`--quant-scope flow_lm=linear` to leave the codec in the export dtype.
+The sizes and timing below were measured with only the FlowLM transformer and
+flow net quantized.
 
-| Backend | `--quantize 4bit` | `--quantize 8bit` | Size of phonon.pte (FP32: about 155 MiB) |
-|---------|-------------------|-------------------|------------------------------------------|
-| XNNPACK | 8-bit dynamic activations, 4-bit weights | 8-bit dynamic activations, 8-bit weights | 64, 75 MiB |
-| CUDA    | 4-bit weights, BF16 | 8-bit weights | 64, 62 MiB with BF16 |
-| Vulkan, WebGPU | 4-bit weights | not available | 66 MiB |
-| MLX     | asymmetric 4-bit weights | 8-bit weights | 68, 76 MiB; 41, 51 MiB with BF16 |
+| Backend | Four-bit scheme | Eight-bit scheme | Size of phonon.pte (FP32 is about 155 MiB) |
+| --- | --- | --- | --- |
+| XNNPACK | `8da4w` | `8da8w` | 64, 75 MiB |
+| CUDA | `4w` with BF16 | `8w` | 64, 62 MiB with BF16 |
+| Vulkan, WebGPU | `4w` | unavailable | 66 MiB |
+| MLX | asymmetric `4w` | `8w` | 68, 76 MiB (41, 51 MiB with BF16) |
 
-`--backend cuda --quantize 4bit` exports with `--dtype bf16`, which the int4
-kernel needs. A level without a kernel on the backend fails before the download
-and names the options that work. 8-bit and the asymmetric 4-bit of CUDA and MLX
+`--backend cuda --quantize 4w` selects the BF16 input required by the packed kernel.
+8-bit and the asymmetric 4-bit of CUDA and MLX
 keep the timing of FP32. The symmetric 4-bit of XNNPACK, Vulkan and WebGPU
 keeps the words but can hold the silence at the end of a sentence for up to two
 seconds.
@@ -118,15 +118,33 @@ sample for sample.
 WebGPU runs Phonon in the browser on the ExecuTorch Wasm runtime; try it in
 the Text to Speech demo of the
 [ExecuTorch WebGPU Playground](https://executorch.ai/playground/). Export with
-`--backend webgpu --webgpu-compat-ops --output-dir phonon_exports/webgpu`.
+`--backend webgpu --webgpu-compat-ops --out-dir phonon_exports/webgpu`.
 The WebGPU backend does not delegate `aten.elu` or 1-D transposed convolution
 yet; `--webgpu-compat-ops` replaces them (and `native_layer_norm` and
 `aten.silu`) with equivalent ops, so every method but the text embedding runs
 on the GPU. Without it, those ops run on the CPU.
 
-Phonon reads English only; spell out numbers and symbols. The tests
-(`python -m pytest examples/models/phonon/tests -q`) compare the exported
-programs of a small random model with a reference implementation of the
-official runtime (see [NOTICE](NOTICE)). To check your own export, synthesize
+`export_audio` writes `phonon.ptn` for
+[ExecuTorch Native](../../../backends/native/README.md).
+
+```bash
+python -m executorch.extension.audio.export \
+  --model gradium/phonon-31m-en --out-dir phonon_exports/native
+```
+
+The Transformers release loads the FlowLM weights through
+`GradiumPhononTTSForConditionalGeneration`. Both checkpoint layouts use the
+streaming Mimi decoder from the bundled codec weights. Older checkpoints with
+a `flow_lm` and `mimi` config also support the original loader.
+
+Phonon reads English only. Spell out numbers and symbols. The export tests compare
+a small random model with a reference implementation of the official runtime.
+The runner tests exercise its text handling, noise and streaming state.
+
+```bash
+python -m pytest extension/audio/export/tests/test_phonon.py examples/models/phonon/test_run_phonon.py -q
+```
+
+See [NOTICE](NOTICE) for upstream attribution. To check your own export, synthesize
 "The quick brown fox jumps over the lazy dog." with `--temperature=0`: every
 FP32 backend gives 37 frames (2.96 s), as the official runtime does.

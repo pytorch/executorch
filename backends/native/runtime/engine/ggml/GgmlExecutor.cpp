@@ -65,7 +65,7 @@ struct GgmlLoadPlan {
   std::string buffer_type;
   ggml_type type = GGML_TYPE_F32;
   std::vector<int64_t> sizes;
-  bool q4 = false;
+  bool affine = false;
   std::optional<std::vector<float>> row_scales;
   bool narrow = false;
   // Weight-only quantized weights dequantized to F32, with activation
@@ -1243,12 +1243,12 @@ class GgmlExecutable final : public EngineExecutable {
       return packed_nbytes(meta);
     }
     if (affine_quant(meta) != nullptr) {
-      return checked_numel(meta.sizes) / 2;
+      return checked_numel(meta.sizes) / (checked_affine(meta).quant_min == -8 ? 2 : 1);
     }
     return checked_nbytes(meta.sizes, meta.dtype);
   }
 
-  void check_q4_consumers(ValueId id, const std::string& key) const {
+  void check_quantized_consumers(ValueId id, const std::string& key) const {
     if (method_.graph.value(id).tensor_meta().ndim() == 3) {
       check_expert_consumers(id, key);
       return;
@@ -1359,8 +1359,8 @@ class GgmlExecutable final : public EngineExecutable {
     return bytes;
   }
 
-  // Scales that fp16 would round, of an int4 constant only embeddings read.
-  // Q4_0 blocks hold fp16 scales, and a linear's mul_mat reads them there, so
+  // Scales that fp16 would round, of an affine constant only embeddings read.
+  // Quantized blocks hold fp16 scales, and a linear's mul_mat reads them there, so
   // only such a weight loads as unit-scale blocks whose gathered rows are
   // multiplied by these scales.
   std::optional<std::vector<float>> exact_row_scales(ValueId id) const {
@@ -1375,7 +1375,7 @@ class GgmlExecutable final : public EngineExecutable {
             })) {
       return std::nullopt;
     }
-    std::vector<float> scales = load_q4_scales(meta);
+    std::vector<float> scales = load_affine_scales(meta);
     if (std::ranges::all_of(scales, [](float scale) {
           return ggml_fp16_to_fp32(ggml_fp32_to_fp16(scale)) == scale;
         })) {
@@ -1384,8 +1384,8 @@ class GgmlExecutable final : public EngineExecutable {
     return scales;
   }
 
-  std::vector<float> load_q4_scales(const TensorMeta& meta) const {
-    const AffineGroupQuant& quant = q4_affine(meta);
+  std::vector<float> load_affine_scales(const TensorMeta& meta) const {
+    const AffineGroupQuant& quant = checked_affine(meta);
     const std::optional<OwnedBytes> scales =
         read_constant(quant.scale_data_key);
     if (!scales) {
@@ -1399,7 +1399,7 @@ class GgmlExecutable final : public EngineExecutable {
             return byte != 0;
           })) {
         throw std::runtime_error(
-            "ggml: Q4_0 needs zero points of zero, see '" +
+            "ggml: symmetric ggml weights need zero points of zero, see '" +
             quant.zero_point_data_key + "'");
       }
     }
@@ -1646,7 +1646,7 @@ class GgmlExecutable final : public EngineExecutable {
     const AffineGroupQuant* quant = affine_quant(meta);
     if (quant != nullptr) {
       record(
-          "int4:" + owner_key(quant->scale_data_key) + ',' +
+          std::to_string(quant->quant_min) + ":" + owner_key(quant->scale_data_key) + ',' +
           owner_key(quant->zero_point_data_key) + ',' +
           std::to_string(quant->group_size));
     }
@@ -1655,8 +1655,8 @@ class GgmlExecutable final : public EngineExecutable {
       plan.dequant = true;
       record("dequant_f32");
     } else if (quant != nullptr) {
-      plan.q4 = true;
-      record("q4_0");
+      plan.affine = true;
+      record(ggml_type_name(plan.type));
       if (row_scales) {
         plan.row_scales = std::move(row_scales);
         record("row_scales");
@@ -1774,7 +1774,7 @@ class GgmlExecutable final : public EngineExecutable {
       const DataBinding& binding,
       const LoadPlan& plan) const {
     if (!binding.has_data || binding.mutated ||
-        constant_binding(binding.value_id) == nullptr || plan.q4 ||
+        constant_binding(binding.value_id) == nullptr || plan.affine ||
         plan.narrow || plan.dequant || plan.row_scales ||
         plan.scales != nullptr ||
         ggml_backend_dev_type(ggml_backend_get_device(primary_backend_)) !=
@@ -1934,7 +1934,7 @@ class GgmlExecutable final : public EngineExecutable {
       fresh.emplace(key, tensor);
       if (plan.row_scales) {
         const AffineGroupQuant& quant =
-            q4_affine(method_.graph.value(binding.value_id).tensor_meta());
+            checked_affine(method_.graph.value(binding.value_id).tensor_meta());
         ggml_tensor* scales = new_tensor(
             block->context.get(),
             GGML_TYPE_F32,
@@ -2050,7 +2050,7 @@ class GgmlExecutable final : public EngineExecutable {
       const TensorMeta& meta =
           method_.graph.value(binding.value_id).tensor_meta();
       if (affine_quant(meta) != nullptr || packed_quant(meta) != nullptr) {
-        check_q4_consumers(binding.value_id, binding.key);
+        check_quantized_consumers(binding.value_id, binding.key);
       }
       LoadPlan plan = plan_load(binding, exact_row_scales(binding.value_id));
       constant_keys_.emplace(binding.value_id, plan.key());
@@ -2087,7 +2087,7 @@ class GgmlExecutable final : public EngineExecutable {
             binding.key + "'");
       }
       const LoadPlan& plan = plans.at(binding.value_id);
-      if (!plan.q4 && !plan.narrow && !plan.dequant && host_buffer) {
+      if (!plan.affine && !plan.narrow && !plan.dequant && host_buffer) {
         if (ggml_nbytes(tensor) != expected) {
           throw std::runtime_error(
               "ggml: stored byte count disagrees with ggml tensor '" +
@@ -2103,7 +2103,7 @@ class GgmlExecutable final : public EngineExecutable {
         continue;
       }
       const std::optional<OwnedBytes> bytes =
-          plan.q4 || plan.narrow || plan.dequant
+          plan.affine || plan.narrow || plan.dequant
           ? read_constant(binding.key)
           // Device uploads go through a heap copy: ROCm fails to pin a
           // file-backed mapping, and ggml_backend_tensor_set from one is
@@ -2115,11 +2115,11 @@ class GgmlExecutable final : public EngineExecutable {
       }
       ByteSpan span = bytes->span();
       std::vector<uint8_t> converted;
-      if (plan.q4) {
+      if (plan.affine) {
         if (!plan.row_scales) {
-          converted = affine_int4_to_q4_0(meta, span, load_q4_scales(meta));
+          converted = affine_to_ggml_blocks(meta, span, load_affine_scales(meta));
         } else {
-          converted = affine_int4_to_q4_0(
+          converted = affine_to_ggml_blocks(
               meta, span, std::vector<float>(plan.row_scales->size(), 1.0f));
           ggml_tensor* row_scales = row_scales_.at(binding.value_id);
           ggml_backend_tensor_set(
@@ -2131,7 +2131,7 @@ class GgmlExecutable final : public EngineExecutable {
         converted = narrow_to_int32(span);
         span = converted;
       } else if (plan.dequant && affine_quant(meta) != nullptr) {
-        converted = affine_int4_to_f32(meta, span, load_q4_scales(meta));
+        converted = affine_to_f32(meta, span, load_affine_scales(meta));
         span = converted;
       } else if (plan.dequant) {
         const int64_t numel = ggml_nelements(tensor);
@@ -3605,7 +3605,7 @@ class GgmlExecutable final : public EngineExecutable {
   std::unordered_map<ValueId, ggml_tensor*> persistent_;
   // Each persistent tensor's load-plan key, which folded results' keys name.
   std::unordered_map<ValueId, std::string> constant_keys_;
-  // Float scales of the Q4_0 weights with unit block scales, by weight.
+  // Float scales of the affine weights with unit block scales, by weight.
   std::unordered_map<ValueId, ggml_tensor*> row_scales_;
   bool executed_ = false;
   std::unordered_map<ValueId, ggml_tensor*> rope_factors_;

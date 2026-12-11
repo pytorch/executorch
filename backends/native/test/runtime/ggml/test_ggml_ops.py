@@ -2168,6 +2168,29 @@ class GgmlOpsTest(unittest.TestCase):
             (torch.randn(4, 1, 3),),
         )
 
+    def test_affine_q8_linear_and_embedding(self):
+        linear = torch.nn.Linear(64, 16).eval()
+        embedding = torch.nn.Embedding(13, 64).eval()
+        for model, inputs in (
+            (linear, (torch.randn(2, 64),)),
+            (embedding, (torch.tensor([1, 7]),)),
+        ):
+            quantize_(
+                model,
+                IntxWeightOnlyConfig(weight_dtype=torch.int8, granularity=PerGroup(32)),
+                filter_fn=lambda m, _: isinstance(
+                    m, (torch.nn.Linear, torch.nn.Embedding)
+                ),
+            )
+            self._check(
+                model,
+                inputs,
+                atol=0.025,
+                rtol=0.025,
+                dequantize_weight_only_for_testing=False,
+            )
+            self._check(model, inputs)
+
     def test_linear_8da4w(self):
         model = torch.nn.Linear(128, 16)
         _quantize_8da4w(model, group_size=64)
