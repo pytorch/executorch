@@ -7,7 +7,7 @@ import operator
 import warnings
 from collections import defaultdict, OrderedDict
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
 
 import executorch.backends.qualcomm.python.PyQnnManagerAdaptor as PyQnnManagerAdaptor
 import executorch.exir as exir
@@ -359,7 +359,7 @@ def to_edge_transform_and_lower_to_qnn(
         Dict[str, torch.fx.GraphModule],
         Dict[str, ExportedProgram],
     ],
-    inputs: Optional[Union[Tuple[torch.Tensor], Dict[str, Tuple[torch.Tensor]]]],
+    inputs: tuple[torch.Tensor, ...] | Mapping[str, tuple[torch.Tensor, ...]] | None,
     compiler_specs: Union[List[Any], Dict[str, List[Any]]],
     constant_methods: Optional[Dict[str, Any]] = None,
     dynamic_shapes: Optional[Dict] = None,
@@ -378,7 +378,7 @@ def to_edge_transform_and_lower_to_qnn(
         module (Union[torch.nn.Module, torch.fx.GraphModule, ExportedProgram, Dict[str, torch.nn.Module], Dict[str, torch.fx.GraphModule], Dict[str, ExportedProgram]]):
             The PyTorch module or fx.GraphModule to be transformed, or an already captured
             ExportedProgram to lower as-is.
-        inputs (Optional[Union[Tuple[torch.Tensor], Dict[str, Tuple[torch.Tensor]]]]):
+        inputs (tuple[torch.Tensor, ...] | Mapping[str, tuple[torch.Tensor, ...]] | None):
             The input tensors for the module. Ignored, and may be None, for graphs supplied
             as an ExportedProgram: the program already carries its own example inputs.
         compiler_specs (Union[List[Any], Dict[str, List[Any]]]):
