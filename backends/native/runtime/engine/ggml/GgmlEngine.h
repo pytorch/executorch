@@ -135,6 +135,12 @@ struct GgmlEngineOptions {
   // once, when the executable is compiled, and every call reads their
   // results. False (testing only): they are computed on every call.
   bool fold_constants = true;
+  // Default (true): compile reads every page of the constants a CPU device
+  // reads in place from a mapped package (in_place_constant_bytes), so calls
+  // do not fault them in from disk. False: their pages are read on first use,
+  // which compiles faster and slows the first calls on a cold page cache.
+  // Affects only those constants.
+  bool prefault_mapped_constants = true;
   // Ops: scaled_dot_product_attention, the custom SDPA and
   // kvcache.update_and_attend. Off: quantized off-graph K/V are converted to
   // F32 before attention.
@@ -230,6 +236,10 @@ class GgmlEngineContext final : public EngineContext {
   // Constant bytes copied onto the heap on their way into ggml buffers, rather
   // than read in place from the package.
   size_t heap_copied_constant_bytes() const;
+  // Bytes of constants a CPU context binds in place in a mapped package, where
+  // its tensors read them, rather than loads into its own buffers;
+  // materialized_constant_bytes() excludes them.
+  size_t in_place_constant_bytes() const;
   // Bytes of F32 KV caches stored in F16 (see f32_gpu_kv_cache_for_testing).
   size_t f16_kv_cache_bytes() const;
   // Bytes of the off-graph KV cache storage the context binds, as allocated

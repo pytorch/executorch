@@ -26,6 +26,11 @@
 #include <utility>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #include <ggml-alloc.h>
 #include <ggml-backend.h>
 #include <ggml-cpp.h>
@@ -226,8 +231,10 @@ KeyRange attended_keys(
 }
 
 // Storage of the mutable buffers or constants one compile introduced to its
-// context.
+// context. `mapped` keeps alive the package bytes a buffer over them reads in
+// place, as long as the buffer.
 struct StateBlock {
+  std::vector<OwnedBytes> mapped;
   ggml_context_ptr context;
   ggml_backend_buffer_ptr buffer;
 };
@@ -264,6 +271,47 @@ bool writes_binding(const Method& method, const DataBinding& binding) {
         return std::ranges::any_of(
             method.graph.node(consumer).inputs, mutates_id);
       });
+}
+
+// The type of every buffer ggml_backend_cpu_buffer_from_ptr makes over memory
+// ggml does not own, as constants bound in place use.
+ggml_backend_buffer_type_t cpu_from_ptr_buffer_type() {
+  static const ggml_backend_buffer_type_t type = [] {
+    alignas(64) static std::array<uint8_t, 64> probe;
+    const ggml_backend_buffer_ptr buffer(
+        ggml_backend_cpu_buffer_from_ptr(probe.data(), probe.size()));
+    return ggml_backend_buffer_get_type(buffer.get());
+  }();
+  return type;
+}
+
+// Reads every page of `bytes` into memory, as mapping the package with
+// MAP_POPULATE would, so that calls do not fault the pages in one at a time.
+void prefault(ByteSpan bytes) {
+  if (bytes.empty()) {
+    return;
+  }
+  const uint8_t* begin = bytes.data();
+  const uint8_t* end = begin + bytes.size();
+#if !defined(_WIN32)
+  const auto page = static_cast<uintptr_t>(::sysconf(_SC_PAGESIZE));
+  // Rounds down to the page within the mapping, by pointer arithmetic.
+  const uintptr_t offset = reinterpret_cast<uintptr_t>(begin) & (page - 1);
+  void* const start = const_cast<uint8_t*>(begin - offset);
+  const auto length = static_cast<size_t>(end - begin) + offset;
+#if defined(MADV_POPULATE_READ)
+  if (::madvise(start, length, MADV_POPULATE_READ) == 0) {
+    return;
+  }
+#endif
+  ::posix_madvise(start, length, POSIX_MADV_WILLNEED);
+#endif
+  constexpr size_t kPageBytes = 4096;
+  const volatile uint8_t* const last = end - 1;
+  for (const volatile uint8_t* p = begin; p < last; p += kPageBytes) {
+    static_cast<void>(*p);
+  }
+  static_cast<void>(*last);
 }
 
 class GgmlExecutable final : public EngineExecutable {
@@ -309,6 +357,7 @@ class GgmlExecutable final : public EngineExecutable {
     }
     fresh_state_.clear();
     commit_borrowed();
+    state_.in_place_bytes += in_place_bytes_;
   }
 
   ~GgmlExecutable() override {
@@ -1627,6 +1676,18 @@ class GgmlExecutable final : public EngineExecutable {
     return plan;
   }
 
+  // Whether `live` sits in the buffer type `plan` names. A constant bound in
+  // place sits in a CPU buffer over the package, which stands for the CPU
+  // buffer type.
+  static bool in_plan_buffer(const ggml_tensor* live, const LoadPlan& plan) {
+    const ggml_backend_buffer_type_t type =
+        ggml_backend_buffer_get_type(live->buffer);
+    return plan.buffer_type == ggml_backend_buft_name(type) ||
+        (type == cpu_from_ptr_buffer_type() &&
+         plan.buffer_type ==
+             ggml_backend_buft_name(ggml_backend_cpu_buffer_type()));
+  }
+
   // A tensor bound by key must be the one this plan would have created.
   static void check_shared_constant(
       const ggml_tensor* live,
@@ -1638,9 +1699,7 @@ class GgmlExecutable final : public EngineExecutable {
     if (!(recorded == plan) || live->type != plan.type ||
         !std::equal(ne.begin(), ne.end(), live->ne) ||
         !ggml_is_contiguous(live) || ggml_nbytes(live) != nbytes ||
-        plan.buffer_type !=
-            ggml_backend_buft_name(
-                ggml_backend_buffer_get_type(live->buffer))) {
+        !in_plan_buffer(live, plan)) {
       throw std::logic_error(
           "ggml: shared constant '" + plan.source +
           "' does not match the tensor its key names");
@@ -1691,15 +1750,105 @@ class GgmlExecutable final : public EngineExecutable {
     }
   }
 
+  std::shared_ptr<StateBlock> new_constant_block() const {
+    auto block = std::make_shared<StateBlock>();
+    ggml_init_params params{
+        .mem_size =
+            ggml_tensor_overhead() * (2 * method_.data_bindings.size() + 1),
+        .mem_buffer = nullptr,
+        .no_alloc = true,
+    };
+    block->context.reset(ggml_init(params));
+    if (!block->context) {
+      throw std::runtime_error(
+          "ggml: failed to create persistent tensor context");
+    }
+    return block;
+  }
+
+  // On a CPU device, the package bytes a constant no method writes can stay in
+  // instead of being loaded: a view into a mapped package of exactly the bytes
+  // it would load, unconverted and unscaled, at an address ggml's CPU buffers
+  // can hold.
+  std::optional<OwnedBytes> in_place_view(
+      const DataBinding& binding,
+      const LoadPlan& plan) const {
+    if (!binding.has_data || binding.mutated ||
+        constant_binding(binding.value_id) == nullptr || plan.q4 ||
+        plan.narrow || plan.dequant || plan.row_scales ||
+        plan.scales != nullptr ||
+        ggml_backend_dev_type(ggml_backend_get_device(primary_backend_)) !=
+            GGML_BACKEND_DEVICE_TYPE_CPU) {
+      return std::nullopt;
+    }
+    const std::array<int64_t, GGML_MAX_DIMS> ne = reversed_extents(plan.sizes);
+    const size_t nbytes = ggml_row_size(plan.type, ne[0]) *
+        static_cast<size_t>(ne[1] * ne[2] * ne[3]);
+    const size_t alignment = ggml_backend_buft_get_alignment(
+        ggml_backend_get_default_buffer_type(primary_backend_));
+    std::optional<OwnedBytes> view = package_.view_constant(binding.key);
+    if (!view || !view->is_mapped() || nbytes == 0 ||
+        view->span().size() != nbytes ||
+        nbytes !=
+            stored_nbytes(
+                method_.graph.value(binding.value_id).tensor_meta()) ||
+        reinterpret_cast<uintptr_t>(view->span().data()) % alignment != 0) {
+      return std::nullopt;
+    }
+    return view;
+  }
+
+  // Binds each tensor to its constant's bytes in a mapped package through one
+  // CPU buffer over the span they cover, so ggml reads them in place.
+  void place_in_package(
+      StateBlock& block,
+      const std::vector<std::pair<ggml_tensor*, ByteSpan>>& placements) {
+    const uint8_t* begin = placements.front().second.data();
+    const uint8_t* end = begin;
+    for (const auto& [tensor, bytes] : placements) {
+      begin = std::min(begin, bytes.data());
+      end = std::max(end, bytes.data() + bytes.size());
+    }
+    // The buffer only names package memory, which ggml neither writes nor
+    // frees.
+    block.buffer.reset(ggml_backend_cpu_buffer_from_ptr(
+        const_cast<uint8_t*>(begin), static_cast<size_t>(end - begin)));
+    if (!block.buffer) {
+      throw std::runtime_error("ggml: failed to bind constants in place");
+    }
+    ggml_backend_buffer_set_usage(
+        block.buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    for (const auto& [tensor, bytes] : placements) {
+      if (ggml_backend_tensor_alloc(
+              block.buffer.get(), tensor, const_cast<uint8_t*>(bytes.data())) !=
+          GGML_STATUS_SUCCESS) {
+        throw std::runtime_error(
+            std::string("ggml: failed to bind constant '") +
+            ggml_get_name(tensor) + "' in place");
+      }
+      in_place_bytes_ += bytes.size();
+    }
+    if (options_.prefault_mapped_constants) {
+      for (const auto& [tensor, bytes] : placements) {
+        prefault(bytes);
+      }
+    }
+  }
+
   // Binds each constant to the device tensor the context holds for its plan,
   // allocating tensors, still to be loaded, for plans no live executable
-  // holds. Returns the values bound to loaded tensors.
+  // holds, or binding them in place in a mapped package. Returns the values
+  // bound to loaded tensors.
   std::unordered_set<ValueId> bind_constants(
       const std::unordered_map<ValueId, LoadPlan>& plans) {
     static constexpr std::string_view kRowScales = "|row_scales";
     std::unordered_set<ValueId> loaded;
     std::unordered_map<std::string, ggml_tensor*> fresh;
     std::shared_ptr<StateBlock> block;
+    // Constants bound in place in the package, which need no loading.
+    std::unordered_map<std::string, ggml_tensor*> placed;
+    std::vector<std::pair<ggml_tensor*, ByteSpan>> placements;
+    std::shared_ptr<StateBlock> mapped;
     for (const DataBinding& binding : method_.data_bindings) {
       if (!is_persistent(binding) || is_state(binding)) {
         continue;
@@ -1743,31 +1892,39 @@ class GgmlExecutable final : public EngineExecutable {
         loaded.insert(binding.value_id);
         continue;
       }
-      if (!block) {
-        block = std::make_shared<StateBlock>();
-        ggml_init_params params{
-            .mem_size =
-                ggml_tensor_overhead() * (2 * method_.data_bindings.size() + 1),
-            .mem_buffer = nullptr,
-            .no_alloc = true,
-        };
-        block->context.reset(ggml_init(params));
-        if (!block->context) {
-          throw std::runtime_error(
-              "ggml: failed to create persistent tensor context");
-        }
+      if (const auto created = placed.find(key); created != placed.end()) {
+        persistent_.emplace(binding.value_id, created->second);
+        loaded.insert(binding.value_id);
+        continue;
       }
-      ggml_tensor* tensor =
-          new_tensor(block->context.get(), plan.type, plan.sizes);
-      ggml_set_name(tensor, binding.key.c_str());
-      persistent_.emplace(binding.value_id, tensor);
-      fresh.emplace(key, tensor);
       auto recorded = std::make_shared<LoadPlan>(plan);
       recorded->row_scales.reset();
       recorded->scales = nullptr;
       shared.plan = std::move(recorded);
       shared.meta = method_.graph.value(binding.value_id).tensor_meta();
       shared.derived = plan.row_scales || plan.scales != nullptr;
+      if (std::optional<OwnedBytes> view = in_place_view(binding, plan)) {
+        if (!mapped) {
+          mapped = new_constant_block();
+        }
+        ggml_tensor* tensor =
+            new_tensor(mapped->context.get(), plan.type, plan.sizes);
+        ggml_set_name(tensor, binding.key.c_str());
+        persistent_.emplace(binding.value_id, tensor);
+        placed.emplace(key, tensor);
+        placements.emplace_back(tensor, view->span());
+        mapped->mapped.push_back(std::move(*view));
+        loaded.insert(binding.value_id);
+        continue;
+      }
+      if (!block) {
+        block = new_constant_block();
+      }
+      ggml_tensor* tensor =
+          new_tensor(block->context.get(), plan.type, plan.sizes);
+      ggml_set_name(tensor, binding.key.c_str());
+      persistent_.emplace(binding.value_id, tensor);
+      fresh.emplace(key, tensor);
       if (plan.row_scales) {
         const AffineGroupQuant& quant =
             q4_affine(method_.graph.value(binding.value_id).tensor_meta());
@@ -1778,6 +1935,14 @@ class GgmlExecutable final : public EngineExecutable {
         ggml_set_name(scales, quant.scale_data_key.c_str());
         row_scales_.emplace(binding.value_id, scales);
         fresh.emplace(scales_key, scales);
+      }
+    }
+    if (mapped) {
+      place_in_package(*mapped, placements);
+      for (const auto& [key, tensor] : placed) {
+        std::shared_ptr<ggml_tensor> storage(mapped, tensor);
+        state_.constants[key].tensor = storage;
+        state_storage_.push_back(std::move(storage));
       }
     }
     if (!block) {
@@ -3397,6 +3562,7 @@ class GgmlExecutable final : public EngineExecutable {
       fresh_state_;
   // Accumulated while compiling, reported to the context at the end.
   mutable size_t heap_copied_constant_bytes_ = 0;
+  size_t in_place_bytes_ = 0;
   const Method& method_;
   const Package& package_;
   GgmlEngineOptions options_;
