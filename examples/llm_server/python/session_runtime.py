@@ -21,6 +21,7 @@ Named-session operations remain ordered. Multi-worker scheduling is out of scope
 
 import asyncio
 import logging
+import re
 import threading
 import time
 from collections import deque
@@ -41,10 +42,9 @@ _DEFAULT_ABORT_TIMEOUT_SECONDS = 12.0
 
 @dataclass
 class PromptInput:
-    """A prompt as either a single rendered string or token-ID segments. Exactly
-    one of `text` / `segments` is set. Segments ([{"text": str} | {"ids": [int]}])
-    let an adapter splice exact prior-turn token ids in place of a lossy
-    re-render (see openai_transcript)."""
+    """A prompt as either a single rendered string or ordered segments. Exactly
+    one of `text` / `segments` is set. Segments can carry text, exact prior-turn
+    token IDs (see openai_transcript), or image payloads for a vision worker."""
 
     text: Optional[str] = None
     segments: Optional[list] = None
@@ -54,6 +54,48 @@ class PromptInput:
             raise ValueError("exactly one of PromptInput.text / .segments must be set")
         if self.segments is not None and not self.segments:
             raise ValueError("PromptInput.segments must be non-empty")
+
+    def bind_images(self, images: dict[str, dict]) -> "PromptInput":
+        """Replace request-local text markers with worker image segments.
+
+        Each marker must occur exactly once. Existing non-text segments (such as
+        replayed assistant token IDs) pass through unchanged. Any model-specific
+        image framing belongs in native prompt preparation.
+        """
+        if not images:
+            return self
+        if "" in images:
+            raise ValueError("Image markers must be non-empty.")
+        segments = [{"text": self.text}] if self.text is not None else self.segments
+        # Search only for this request's exact markers in rendered text, never in
+        # base64 data. A marker-like literal can end right where a real one starts.
+        pattern = re.compile(
+            "|".join(re.escape(k) for k in sorted(images, key=len, reverse=True))
+        )
+        output = []
+        seen = set()
+        for segment in segments:
+            text = segment.get("text")
+            if not isinstance(text, str):
+                output.append(segment)
+                continue
+            start = 0
+            for match in pattern.finditer(text):
+                marker = match.group()
+                if marker in seen:
+                    raise ValueError("Prompt duplicated an image marker.")
+                seen.add(marker)
+                if start < match.start():
+                    output.append({"text": text[start : match.start()]})
+                output.append(images[marker])
+                start = match.end()
+            if start == 0:
+                output.append(segment)
+            elif start < len(text):
+                output.append({"text": text[start:]})
+        if len(seen) != len(images):
+            raise ValueError("Prompt omitted an image marker.")
+        return PromptInput(segments=output)
 
 
 @dataclass
@@ -77,6 +119,7 @@ class GenStats:
     completion_tokens: int = 0
     # Worker-reported stop reason ("stop" | "length"), or None if not reported.
     finish_reason: Optional[str] = None
+    # None is reserved for an unknown string-stop cause from a worker message.
     matched_stop: Optional[str] = ""
     # Warm-resume accounting: tokens served from the session's resident
     # state vs prefilled this request, and why.

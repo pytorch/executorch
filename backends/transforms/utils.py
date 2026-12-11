@@ -81,6 +81,14 @@ def reserve_node_names(graph_module: torch.fx.GraphModule) -> None:
         namespace._used_names.add(node.name)
 
 
+def would_alias_graph_io(node: torch.fx.Node, replacement: torch.fx.Node) -> bool:
+    """Whether folding node would make its output reuse a graph input or another output."""
+    output = node.graph.output_node()
+    return output in node.users and (
+        replacement.op == "placeholder" or output in replacement.users
+    )
+
+
 def is_get_attr_node(node: torch.fx.Node) -> bool:
     """
     Returns true if the given node is a get attr node for a tensor of the model
@@ -347,10 +355,12 @@ def add_constant(
     ``name`` must be a logical (unprefixed) base -- add_constant owns the
     prefixing. The node name is the export-style ``<prefix><fqn>`` (``c_``
     constant, ``b_`` buffer, ``p_`` parameter) and the fqn is that node name with
-    the prefix stripped, so fx's node-name uniquification also uniquifies the fqn
-    within a kind. The assert guards a cross-kind fqn clash (the same fqn backing
-    both ep.constants and ep.state_dict), which would otherwise surface later as a
-    KeyError in constant_prop's get_lifted_tensor_constant.
+    the prefix stripped. The fqn is ``name``, suffixed if needed so that it backs
+    nothing yet and no placeholder already has its node name: export renames
+    placeholders without registering the names with fx, so fx's node-name
+    uniquification alone can hand out an existing one. The assert guards a clash
+    that would otherwise surface later as a KeyError in constant_prop's
+    get_lifted_tensor_constant.
 
     ``before_node`` supplies the fake mode for the new placeholder's meta['val'].
     """
@@ -380,6 +390,17 @@ def add_constant(
         prefix
     ), f"add_constant expects a logical (unprefixed) name for {kind}, got {name!r}"
 
+    taken = {
+        *ep.constants,
+        *ep.state_dict,
+        *(p.name[len(prefix) :] for p in placeholders if p.name.startswith(prefix)),
+    }
+    fqn = name
+    suffix = 0
+    while fqn in taken:
+        suffix += 1
+        fqn = f"{name}_{suffix}"
+
     if anchor is not None:
         position = graph.inserting_before(anchor)
     elif placeholders:
@@ -387,7 +408,7 @@ def add_constant(
     else:
         position = graph.inserting_before(next(iter(graph.nodes)))
     with position:
-        placeholder = graph.placeholder(prefix + name)
+        placeholder = graph.placeholder(prefix + fqn)
         placeholder.target = placeholder.name
         fake_mode = _fake_mode_from_node(before_node)
         placeholder.meta["val"] = fake_mode.from_tensor(tensor, static_shapes=True)

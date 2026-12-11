@@ -203,6 +203,64 @@ class TestSerialization(unittest.TestCase):
                             [builder.node_to_value_ids[mutation]] * expected_slots,
                         )
 
+    def test_in_place_buffer_mutation_keeps_its_placeholder(self) -> None:
+        # An in-place mutation (e.g. llama.update_cache) leaves the buffer
+        # placeholder itself as the mutation output; with aliasing on, the
+        # placeholder must still get its own value instead of aliasing itself.
+        for prepack in (False, True):
+            with self.subTest(prepack=prepack):
+                graph = torch.fx.Graph()
+                state = graph.placeholder("state")
+                user_input = graph.placeholder("user_input")
+                for node, value in (
+                    (state, torch.zeros(4)),
+                    (user_input, torch.ones(4)),
+                ):
+                    node.meta["spec"] = graph_builder_module.TensorSpec.from_tensor(
+                        value
+                    )
+                state_value = state
+                if prepack:
+                    state_value = graph.call_function(
+                        graph_builder_module.exir_ops.edge.et_vk.prepack.default,
+                        (state,),
+                    )
+                    state_value.meta["spec"] = (
+                        graph_builder_module.TensorSpec.from_tensor(torch.zeros(4))
+                    )
+                user_output = graph.call_function(
+                    torch.ops.aten.add.Tensor, (state_value, user_input)
+                )
+                user_output.meta["spec"] = graph_builder_module.TensorSpec.from_tensor(
+                    torch.ones(4)
+                )
+                graph.output((state, user_output))
+                program = SimpleNamespace(
+                    constants={},
+                    graph_module=torch.fx.GraphModule({}, graph),
+                    graph_signature=SimpleNamespace(
+                        buffers_to_mutate={state.name: "state"},
+                        inputs_to_buffers={state.name: "state"},
+                        inputs_to_lifted_tensor_constants={},
+                        inputs_to_parameters={},
+                        non_persistent_buffers=set(),
+                        user_outputs=(user_output.name,),
+                    ),
+                    state_dict={"state": torch.zeros(4)},
+                )
+                builder = graph_builder_module.VkGraphBuilder(
+                    program,
+                    graph_builder_module.DelegateMappingBuilder(
+                        generated_identifiers=True
+                    ),
+                    alias_buffer_mutations=True,
+                )
+                vk_graph = builder.build_graph()
+                self.assertIn(state, builder.node_to_value_ids)
+                self.assertEqual(
+                    vk_graph.output_ids, [builder.node_to_value_ids[user_output]]
+                )
+
     def test_duplicate_user_outputs_get_two_slots(self) -> None:
         # `Node.all_input_nodes` de-duplicates, so a graph returning the same
         # value twice must still serialize one output id per output, or the

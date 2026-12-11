@@ -18,6 +18,9 @@ from torchao.quantization.pt2e.quantizer import Quantizer
 
 
 class ArmQuantize(Quantize):
+    def supports_dynamic_shapes(self) -> bool:
+        return True
+
     def __init__(
         self,
         quantizer: Optional[Quantizer] = None,
@@ -41,13 +44,18 @@ class ArmQuantize(Quantize):
         self.dynamic_shapes = dynamic_shapes
 
     def run(
-        self, artifact: torch.nn.Module, inputs: Optional[Tuple[torch.Tensor]]
+        self,
+        artifact: torch.nn.Module,
+        inputs: Optional[Tuple[torch.Tensor, ...]],
+        dynamic_shapes: dict[str, Any] | tuple[Any, ...] | list[Any] | None = None,
     ) -> None:
         assert inputs is not None
+        if dynamic_shapes is None:
+            dynamic_shapes = self.dynamic_shapes
         if self.is_qat:
             artifact.train()
         captured_graph = export(
-            artifact, inputs, dynamic_shapes=self.dynamic_shapes, strict=True
+            artifact, inputs, dynamic_shapes=dynamic_shapes, strict=True
         ).module()
 
         if not isinstance(self.quantizer, TOSAQuantizer):

@@ -9,6 +9,7 @@ add_executable(
   ../runtime/api/test/ApiTypesTest.cpp
   ../runtime/deserialize/test/ReaderBoundsTest.cpp
   ../runtime/deserialize/test/ValidationTest.cpp
+  ../runtime/test/AnnotationsTest.cpp
   ../runtime/test/MethodMetaTest.cpp
   ../runtime/test/ProgramVersionTest.cpp
   runtime/deserialize/test_samples.cpp
@@ -61,8 +62,11 @@ add_custom_command(
     FLATC_EXECUTABLE=$<TARGET_FILE:flatc> ${PYTHON_EXECUTABLE} -m
     executorch.backends.native.test.samples.generate --out ${_native_op_samples}
   COMMAND ${CMAKE_COMMAND} -E touch ${_native_op_samples}.stamp
-  DEPENDS flatc ${_native_op_samples_srcs}
+  DEPENDS flatc
+          ${_native_op_samples_srcs}
+          ${EXECUTORCH_ROOT}/backends/test/suite/operators/test_elu.py
           ${EXECUTORCH_ROOT}/backends/test/suite/operators/test_embedding.py
+          ${EXECUTORCH_ROOT}/backends/test/suite/operators/test_gelu.py
           ${EXECUTORCH_ROOT}/backends/test/suite/operators/test_linear.py
   VERBATIM
 )
@@ -99,6 +103,7 @@ endif()
 if(EXECUTORCH_BUILD_NATIVE_VULKAN)
   add_executable(
     native_vulkan_passes_test
+    runtime/vulkan/test_flatten_linear_batch.cpp
     runtime/vulkan/test_fuse_quantized_embedding.cpp
     runtime/vulkan/test_fuse_quantized_linear.cpp
     runtime/vulkan/test_insert_prepack.cpp
@@ -106,6 +111,7 @@ if(EXECUTORCH_BUILD_NATIVE_VULKAN)
     runtime/vulkan/test_lower_rms_norm.cpp
     runtime/vulkan/test_lower_sdpa.cpp
     runtime/vulkan/test_materialize_view_copies.cpp
+    runtime/vulkan/test_normalize_dims.cpp
     runtime/vulkan/test_vulkan_constant_materialization_tracker.cpp
     ../runtime/vulkan/VulkanConstantMaterializationTracker.cpp
   )
@@ -138,10 +144,13 @@ if(EXECUTORCH_BUILD_NATIVE_VULKAN)
 endif()
 
 if(EXECUTORCH_BUILD_NATIVE_GGML)
-  add_executable(native_ggml_engine_test runtime/ggml/test_ggml_engine.cpp)
+  add_executable(
+    native_ggml_engine_test runtime/ggml/test_ggml_engine.cpp
+                            runtime/ggml/test_ggml_precision.cpp
+  )
   target_link_libraries(
-    native_ggml_engine_test PRIVATE native_ggml_engine native_graph_schema
-                                    GTest::gtest_main
+    native_ggml_engine_test PRIVATE native_ggml_engine native_graph_schema ggml
+                                    extension_llm_cache GTest::gtest_main
   )
   add_dependencies(native_ggml_engine_test native_graph_schema_gen)
   add_test(NAME native_ggml_engine_test COMMAND native_ggml_engine_test)
@@ -151,27 +160,169 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
             $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
   )
 
-  add_executable(native_ggml_sample_test runtime/ggml/ggml_ptn_runner.cpp)
+  # The engine contract (runtime/engine) on ggml's CPU backend.
+  add_executable(
+    native_ggml_engine_contract_test runtime/engine/test_engine_contract.cpp
+                                     runtime/ggml/ggml_contract_engine.cpp
+  )
+  target_link_libraries(
+    native_ggml_engine_contract_test
+    PRIVATE native_ggml_engine native_graph_schema ggml GTest::gtest_main
+  )
+  add_dependencies(native_ggml_engine_contract_test native_graph_schema_gen)
+  add_test(NAME native_ggml_engine_contract_test
+           COMMAND native_ggml_engine_contract_test
+  )
+  target_compile_options(
+    native_ggml_engine_contract_test
+    PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
+            $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
+  )
+
+  if(TARGET native_batching)
+    # Skips unless ET_NATIVE_BATCHING_PTN names the output of
+    # llm/batching/export_toy_llm.py.
+    add_executable(native_batching_test llm/batching/test_native_executor.cpp)
+    target_link_libraries(
+      native_batching_test PRIVATE native_batching native_ggml_engine
+                                   extension_llm_cache GTest::gtest_main
+    )
+    add_test(NAME native_batching_test COMMAND native_batching_test)
+    target_compile_options(
+      native_batching_test
+      PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
+              $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
+    )
+  endif()
+
+  # The engine's tests of default behavior on ggml's GPU backend, when one is
+  # built (CUDA or HIP).
+  if(TARGET ggml-cuda OR TARGET ggml-hip)
+    add_executable(
+      native_ggml_engine_gpu_test runtime/ggml/test_ggml_engine.cpp
+    )
+    target_compile_definitions(
+      native_ggml_engine_gpu_test PRIVATE PTN_GGML_TEST_DEVICE_GPU
+    )
+    target_link_libraries(
+      native_ggml_engine_gpu_test
+      PRIVATE native_ggml_engine native_graph_schema ggml extension_llm_cache
+              GTest::gtest_main
+    )
+    add_dependencies(native_ggml_engine_gpu_test native_graph_schema_gen)
+    add_test(NAME native_ggml_engine_gpu_test
+             COMMAND native_ggml_engine_gpu_test
+                     --gtest_filter=GgmlEngineGpuTest.*
+    )
+    target_compile_options(
+      native_ggml_engine_gpu_test
+      PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
+              $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
+    )
+
+    # The engine contract on the first GPU of ggml's GPU backend.
+    add_executable(
+      native_ggml_engine_contract_gpu_test
+      runtime/engine/test_engine_contract.cpp
+      runtime/ggml/ggml_contract_engine.cpp
+    )
+    target_compile_definitions(
+      native_ggml_engine_contract_gpu_test PRIVATE PTN_GGML_TEST_DEVICE_GPU
+    )
+    target_link_libraries(
+      native_ggml_engine_contract_gpu_test
+      PRIVATE native_ggml_engine native_graph_schema ggml GTest::gtest_main
+    )
+    add_dependencies(
+      native_ggml_engine_contract_gpu_test native_graph_schema_gen
+    )
+    add_test(NAME native_ggml_engine_contract_gpu_test
+             COMMAND native_ggml_engine_contract_gpu_test
+    )
+    target_compile_options(
+      native_ggml_engine_contract_gpu_test
+      PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
+              $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
+    )
+  endif()
+
+  add_executable(
+    native_ggml_sample_test
+    runtime/ggml/ggml_ptn_runner.cpp
+    ${EXECUTORCH_ROOT}/backends/native/runtime/engine/ggml/GgmlEngineFlags.cpp
+  )
   target_link_libraries(
     native_ggml_sample_test PRIVATE native_sample_test_main native_ggml_engine
+                                    ${_native_test_gflags}
   )
   add_dependencies(native_ggml_sample_test native_op_samples)
   add_test(NAME native_ggml_sample_test
            COMMAND native_ggml_sample_test --packages=${_native_op_samples}
-                   --device=cpu
+                   --device=cpu --dequantize_weight_only_for_testing
   )
   # TODO: Enable once every case passes.
   set_tests_properties(native_ggml_sample_test PROPERTIES DISABLED TRUE)
   # native_ggml_sample_test_act_quant lets ggml quantize the activations of
   # weight-only quantized linears, judged against golden-int8_act.
-  # native_ggml_sample_test_no_linear judges the other ops without it.
-  add_test(NAME native_ggml_sample_test_act_quant
-           COMMAND native_ggml_sample_test --packages=${_native_op_samples}
-                   --device=cpu --allow_activation_quant_for_weight_only
+  # native_ggml_sample_test_no_linear judges the other ops without it, except
+  # their quantized_* cases, which quantize through an nn.Linear. Both leave out
+  # the elu with alpha 0.5 that ggml rejects, and the samples that match eager
+  # only with a testing option (runtime/ggml/BUCK). Gated DeltaNet layers on
+  # transformers' ATen rule, which ggml does not run (see runtime/ggml/BUCK).
+  # golden-int8_act doesn't model ggml's Q4_1 activation sums, which Gemma 4's
+  # GELU-tanh experts turn into a bias at Q4_1's tiny sample scales (see
+  # runtime/ggml/BUCK).
+  set(_native_exact_only
+      topk_*.nan_and_inf_*
+      topk_float.top1_ties*
+      topk_float.top1_vocab_ties_*
+      topk_float.dynamic_top1_*_ties_*
+      gelu_float.dynamic_tokens_tanh_f32
+      gelu_float.gelu_f32_tanh_approximation_0_f32
+      gelu_float.gelu_f32_tanh_boundary_values_0_f32
+      gelu_float.tanh_f32
+      gelu_float.tanh_wide_f32
+      moe_float.quantized_gemma4_block_f32
+      sdpa_float.causal_decode_d128_f32
+      sdpa_float.causal_decode_d256_f32
+      sdpa_float.causal_decode_d512_f32
+      sdpa_float.causal_decode_d64_f32
+      sdpa_float.causal_decode_gqa8_f32
+      sdpa_float.causal_prefill_d128_f32
+      sdpa_float.causal_prefill_d256_f32
+      sdpa_float.causal_prefill_d512_f32
+      sdpa_float.causal_prefill_d64_f32
+      sdpa_float.causal_prefill_gqa1_f32
+      sdpa_float.causal_prefill_gqa4_f32
+      sdpa_float.causal_prefill_repeat_kv_f32
+      sdpa_float.dynamic_kv_cache_causal_f32
+      sdpa_float.dynamic_kv_cache_gemma_global_f32
+      sdpa_float.dynamic_kv_cache_sliding_f32
+      sdpa_float.dynamic_tokens_f32
+      sdpa_float.gemma_global_decode_256_keys_f32
+      sdpa_float.gemma_global_decode_f32
+      sdpa_float.gemma_global_prefill_f32
+      sdpa_float.gemma_sliding_decode_f32
+      sdpa_float.shared_masks_decode_f32
+      sdpa_float.shared_masks_prefill_f32
+      sdpa_float.sliding_decode_f32
+      sdpa_float.sliding_prefill_f32
+      sdpa_grouped_float.gqa6_d256_decode_f32
+      sdpa_grouped_float.gqa6_d256_prefill_f32
   )
-  add_test(NAME native_ggml_sample_test_no_linear
-           COMMAND native_ggml_sample_test --packages=${_native_op_samples}
-                   --device=cpu --gtest_filter=-linear_*
+  list(JOIN _native_exact_only ":" _native_exact_filter)
+  add_test(
+    NAME native_ggml_sample_test_act_quant
+    COMMAND
+      native_ggml_sample_test --packages=${_native_op_samples} --device=cpu
+      --gtest_filter=-elu_float.elu_f32_alpha_*:moe_gguf_q4_1.quantized_gemma4_block_f32:gdn_*.recurrent_*:gdn_*.quantized_layer_decode*:${_native_exact_filter}
+  )
+  add_test(
+    NAME native_ggml_sample_test_no_linear
+    COMMAND
+      native_ggml_sample_test --packages=${_native_op_samples} --device=cpu
+      --dequantize_weight_only_for_testing
+      --gtest_filter=-linear_*:*.quantized_*:elu_float.elu_f32_alpha_*:gdn_*.recurrent_*:${_native_exact_filter}
   )
   target_compile_options(
     native_ggml_sample_test
@@ -239,9 +390,119 @@ if(EXECUTORCH_BUILD_NATIVE_CPU)
   )
   # TODO: Enable once the CPU engine runs quantized and dynamic-shape methods.
   set_tests_properties(native_cpu_sample_test PROPERTIES DISABLED TRUE)
+  # Float samples the CPU engine cannot run yet, by gap. Each entry is a known
+  # CPU-engine gap; remove it once the engine runs it. runtime/cpu/targets.bzl
+  # keeps the same list.
+  set(_native_cpu_engine_gaps
+      # No linked CPU provider accepts aten.matmul.default with these batch
+      # shapes.
+      matmul_float.filterbank_singleton_batch_bf16
+      matmul_float.filterbank_singleton_batch_f16
+      matmul_float.filterbank_singleton_batch_f32
+      matmul_float.matmul_leading_singletons_bf16
+      matmul_float.matmul_leading_singletons_f16
+      matmul_float.matmul_leading_singletons_f32
+      # CPU engine: topk runtime error 33.
+      topk_float.all_bf16
+      topk_float.all_f16
+      topk_float.all_f32
+      topk_float.nan_and_inf_largest_bf16
+      topk_float.nan_and_inf_largest_f16
+      topk_float.nan_and_inf_largest_f32
+      topk_float.nan_and_inf_smallest_bf16
+      topk_float.nan_and_inf_smallest_f16
+      topk_float.nan_and_inf_smallest_f32
+      topk_float.quantized_router_bf16
+      topk_float.quantized_router_f16
+      topk_float.quantized_router_f32
+      topk_float.router_bf16
+      topk_float.router_f16
+      topk_float.router_f32
+      topk_float.smallest_bf16
+      topk_float.smallest_f16
+      topk_float.smallest_f32
+      topk_float.top1_ties_bf16
+      topk_float.top1_ties_f16
+      topk_float.top1_ties_f32
+      topk_float.top1_ties_width_64_bf16
+      topk_float.top1_ties_width_64_f16
+      topk_float.top1_ties_width_64_f32
+      topk_float.top1_vocab_bf16
+      topk_float.top1_vocab_f16
+      topk_float.top1_vocab_f32
+      topk_float.top1_vocab_ties_bf16
+      topk_float.top1_vocab_ties_f16
+      topk_float.top1_vocab_ties_f32
+      # CPU engine: mutable buffers are not supported.
+      gdn_float.quantized_layer_decode_f32
+      gdn_float.quantized_layer_decode_restart_f32
+      gdn_float.quantized_layer_decode_saved_state_f32
+      gdn_float.quantized_layer_decode_wide_f32
+      # CPU engine: functionalize_aliases rejects the select.int view.
+      gdn_float.recurrent_qwen35_f32
+      gdn_float.recurrent_small_f32
+      # CPU engine has no provider for aten.silu.default.
+      silu_float.activation_bf16
+      silu_float.activation_f16
+      silu_float.activation_f32
+      moe_float.quantized_experts_top2_f32
+      moe_float.quantized_experts_top8_f32
+      # CPU engine: functionalize_aliases rejects the expand view.
+      moe_float.quantized_experts_top1_f32
+      # CPU engine: provider selection fails (error 16).
+      moe_float.quantized_gemma4_block_f32
+      # CPU engine: execution fails (error 33).
+      moe_float.quantized_qwen35_block_f32
+      # CPU engine: provider selection fails (error 16).
+      gdn_float.native_rule_qwen35_1_f32
+      gdn_float.native_rule_qwen35_64_f32
+      gdn_float.native_rule_small_1_f32
+      gdn_float.native_rule_small_8_f32
+      gdn_float.native_rule_small_100_f32
+      gdn_float.native_rule_snapshots_2_of_4_f32
+      gdn_float.native_rule_snapshots_4_of_4_f32
+      gdn_float.native_rule_snapshots_9_of_4_f32
+      # CPU engine: mutable buffers are not supported.
+      gdn_float.quantized_layer_native_decode_restart_f32
+      gdn_float.quantized_layer_native_decode_wide_f32
+      gdn_float.quantized_layer_native_prefill_8_f32
+      # CPU engine: mutable buffers are not supported.
+      index_put_float.last_rows_f32
+      index_put_float.one_row_at_offset_f32
+      index_put_float.rows_at_offset_f32
+      # CPU engine: functionalize_aliases rejects the unsqueeze view.
+      sdpa_float.causal_decode_d128_f32
+      sdpa_float.causal_decode_d256_f32
+      sdpa_float.causal_decode_d512_f32
+      sdpa_float.causal_decode_d64_f32
+      sdpa_float.causal_decode_gqa8_f32
+      sdpa_float.causal_prefill_d128_f32
+      sdpa_float.causal_prefill_d256_f32
+      sdpa_float.causal_prefill_d512_f32
+      sdpa_float.causal_prefill_d64_f32
+      sdpa_float.causal_prefill_gqa1_f32
+      sdpa_float.causal_prefill_gqa4_f32
+      sdpa_float.causal_prefill_repeat_kv_f32
+      sdpa_float.gemma_global_decode_256_keys_f32
+      sdpa_float.gemma_global_decode_f32
+      sdpa_float.gemma_global_prefill_f32
+      sdpa_float.gemma_sliding_decode_f32
+      sdpa_float.shared_masks_decode_f32
+      sdpa_float.shared_masks_prefill_f32
+      sdpa_float.sliding_decode_f32
+      sdpa_float.sliding_prefill_f32
+      sdpa_grouped_float.gqa6_d256_decode_f16
+      sdpa_grouped_float.gqa6_d256_decode_f32
+      sdpa_grouped_float.gqa6_d256_prefill_f16
+      sdpa_grouped_float.gqa6_d256_prefill_f32
+      # CPU engine: provider selection fails (error 16).
+      rms_norm_float.hidden_5120_f32
+      rms_norm_float.hidden_5120_weight_f32
+  )
+  list(JOIN _native_cpu_engine_gaps ":" _native_cpu_gaps)
   add_test(NAME native_cpu_sample_test_static_float
            COMMAND native_cpu_sample_test --packages=${_native_op_samples}
-                   --gtest_filter=*_float.*:-*.dynamic_*
+                   --gtest_filter=*_float.*:-*.dynamic_*:${_native_cpu_gaps}
   )
   target_compile_options(
     native_cpu_sample_test

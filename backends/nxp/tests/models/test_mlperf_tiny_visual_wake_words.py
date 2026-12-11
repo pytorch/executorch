@@ -38,7 +38,7 @@ def reseed_model_per_test_run():
 
 
 @pytest.mark.parametrize("channels_last", [False, True])
-def test_mlperf_tiny_vww_mse_cpu_vs_npu(mocker, request, channels_last, use_qat):
+def test_mlperf_tiny_vww_mse_cpu_vs_npu(request, channels_last, use_qat):
     num_samples = 1
 
     visual_wake_words = MLPerfTinyVisualWakeWords(
@@ -81,7 +81,6 @@ def test_mlperf_tiny_vww_mse_cpu_vs_npu(mocker, request, channels_last, use_qat)
         dataset_creator=dataset_creator,
         output_comparator=comparator,
         reference_input_spec=[ref_input_spec],
-        mocker=mocker,
         use_qat=use_qat,
         train_fn=train_fn,
     )

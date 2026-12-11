@@ -34,7 +34,7 @@ signature = "EthosUCompileSpec.__repr__(self)"
 
 [python.EthosUCompileSpec.dump_debug_info]
 kind = "function"
-signature = "EthosUCompileSpec.dump_debug_info(self, debug_mode: executorch.backends.arm.common.arm_compile_spec.ArmCompileSpec.DebugMode | None)"
+signature = "EthosUCompileSpec.dump_debug_info(self, debug_mode: executorch.backends.arm.common.arm_compile_spec.ArmCompileSpec.DebugMode | list[executorch.backends.arm.common.arm_compile_spec.ArmCompileSpec.DebugMode] | None)"
 
 [python.EthosUCompileSpec.dump_intermediate_artifacts_to]
 kind = "function"
@@ -154,7 +154,7 @@ signature = "VgfCompileSpec.__repr__(self)"
 
 [python.VgfCompileSpec.dump_debug_info]
 kind = "function"
-signature = "VgfCompileSpec.dump_debug_info(self, debug_mode: executorch.backends.arm.common.arm_compile_spec.ArmCompileSpec.DebugMode | None)"
+signature = "VgfCompileSpec.dump_debug_info(self, debug_mode: executorch.backends.arm.common.arm_compile_spec.ArmCompileSpec.DebugMode | list[executorch.backends.arm.common.arm_compile_spec.ArmCompileSpec.DebugMode] | None)"
 
 [python.VgfCompileSpec.dump_intermediate_artifacts_to]
 kind = "function"
@@ -170,7 +170,7 @@ signature = "VgfCompileSpec.validate_environment(self, build_dir: str | None = N
 
 [python.VgfPartitioner]
 kind = "class"
-signature = "VgfPartitioner(compile_spec: executorch.backends.arm.vgf.compile_spec.VgfCompileSpec, additional_checks: Optional[Sequence[torch.fx.passes.operator_support.OperatorSupportBase]] = None) -> None"
+signature = "VgfPartitioner(compile_spec: executorch.backends.arm.vgf.compile_spec.VgfCompileSpec, additional_checks: Optional[Sequence[torch.fx.passes.operator_support.OperatorSupportBase]] = None, mutable_buffer_names: Optional[set[str]] = None) -> None"
 
 [python.VgfPartitioner.ops_to_not_decompose]
 kind = "function"

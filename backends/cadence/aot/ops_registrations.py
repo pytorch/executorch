@@ -539,6 +539,12 @@ lib.define(
 lib.define(
     "sdpa_bitwise_causal_mask_gen.out(Tensor positions, int key_length, *, Tensor(a!) out) -> Tensor(a!)"
 )
+lib.define(
+    "sdpa_bitwise_causal_mask_gen_bounded(Tensor positions, int key_length, int block) -> (Tensor out)"
+)
+lib.define(
+    "sdpa_bitwise_causal_mask_gen_bounded.out(Tensor positions, int key_length, int block, *, Tensor(a!) out) -> Tensor(a!)"
+)
 
 lib.define(
     "sdpa_bitwise_ring_mask_gen(Tensor positions, int sliding_window, int cache_length) -> Tensor"
@@ -735,6 +741,22 @@ lib.define(
 
 lib.define(
     "quantized_w8a32_gru.out(Tensor inputs, Tensor hidden, Tensor weights_inputs, float w_i_scale, Tensor weights_hidden, float w_h_scale, Tensor bias_inputs, float b_scale, Tensor bias_hidden, *, Tensor(a!) out) -> Tensor(a!)"
+)
+
+lib.define(
+    "quantized_w8a32_transpose_conv2d(Tensor input, Tensor weight, float w_scale, Tensor bias, float b_scale, int stride_w) -> Tensor"
+)
+
+lib.define(
+    "quantized_w8a32_transpose_conv2d.out(Tensor input, Tensor weight, float w_scale, Tensor bias, float b_scale, int stride_w, *, Tensor(a!) out) -> Tensor(a!)"
+)
+
+lib.define(
+    "quantized_w8a32_conv2d(Tensor input, Tensor weight, float w_scale, Tensor bias, float b_scale, int stride_w) -> Tensor"
+)
+
+lib.define(
+    "quantized_w8a32_conv2d.out(Tensor input, Tensor weight, float w_scale, Tensor bias, float b_scale, int stride_w, *, Tensor(a!) out) -> Tensor(a!)"
 )
 
 lib.define(
@@ -3353,6 +3375,17 @@ def sdpa_bitwise_causal_mask_gen_meta(
     return positions.new_empty((positions.numel(), key_length // 8), dtype=torch.uint8)
 
 
+@register_fake("cadence::sdpa_bitwise_causal_mask_gen_bounded")
+def sdpa_bitwise_causal_mask_gen_bounded_meta(
+    positions: torch.Tensor,
+    key_length: int,
+    block: int,
+) -> torch.Tensor:
+    torch._check(block > 0, lambda: "block must be positive")
+    torch._check(block % 8 == 0, lambda: "block must be a multiple of 8")
+    return sdpa_bitwise_causal_mask_gen_meta(positions, key_length)
+
+
 @register_fake("cadence::sdpa_bitwise_ring_mask_gen")
 def sdpa_bitwise_ring_mask_gen_meta(
     positions: torch.Tensor, sliding_window: int, cache_length: int
@@ -3450,6 +3483,64 @@ def quantized_w8a32_gru_meta(
     return hidden.new_empty(
         (2, inputs.shape[0], inputs.shape[1], hidden.shape[-1]), dtype=torch.float32
     )
+
+
+@register_fake("cadence::quantized_w8a32_transpose_conv2d")
+def quantized_w8a32_transpose_conv2d_meta(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    w_scale: float,
+    bias: torch.Tensor,
+    b_scale: float,
+    stride_w: int,
+) -> torch.Tensor:
+    # input: [N, H=1, W, IC] (NHWC format)
+    # weight: [OC, kH=1, kW, IC] (OHWI format)
+    # output: [N, H=1, W_out, OC] (NHWC format)
+    assert len(input.shape) == 4
+    assert len(weight.shape) == 4
+    assert input.dtype == torch.float32
+    assert weight.dtype == torch.int8
+
+    batch_size = input.shape[0]
+    H = input.shape[1]
+    W = input.shape[2]
+
+    out_channels = weight.shape[0]
+    kW = weight.shape[2]
+
+    # conv_transpose output: W_out = (W - 1) * stride + kW
+    W_out = (W - 1) * stride_w + kW
+
+    output_shape = (batch_size, H, W_out, out_channels)
+    return input.new_empty(output_shape, dtype=input.dtype)
+
+
+@register_fake("cadence::quantized_w8a32_conv2d")
+def quantized_w8a32_conv2d_meta(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    w_scale: float,
+    bias: torch.Tensor,
+    b_scale: float,
+    stride_w: int,
+) -> torch.Tensor:
+    # input: [N, H=1, W, IC] (NHWC format)
+    # weight: [OC, kH=1, kW, IC] (OHWI format)
+    # output: [N, H=1, W_out, OC] (NHWC format)
+    assert len(input.shape) == 4
+    assert len(weight.shape) == 4
+    assert input.dtype == torch.float32
+    assert weight.dtype == torch.int8
+    batch_size = input.shape[0]
+    input_length = input.shape[2]
+    in_channels = input.shape[3]
+    out_channels = weight.shape[0]
+    kernel_size = weight.shape[2]
+    assert in_channels == weight.shape[3]
+    output_length = (input_length - kernel_size) // stride_w + 1
+    output_shape = (batch_size, 1, output_length, out_channels)
+    return input.new_empty(output_shape, dtype=input.dtype)
 
 
 @register_fake("cadence::slice_scatter_")

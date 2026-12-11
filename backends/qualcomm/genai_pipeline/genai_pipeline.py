@@ -268,18 +268,21 @@ class GenAIPipeline:
         if self._compilation_stage is not None:
             logger.info("[GenAIPipeline] CompilationStage started")
             start = time.monotonic()
-            # Fall back to the prepared module when quantization was skipped
-            # (FP16 / GPU flows), so the model isn't silently dropped.
-            model = quant_output.graphs or model_prep_output.model_module
             input_config = CompilationInputConfig(
                 # Note: context.soc_model is str; str→QcomChipset conversion is
                 # deferred to the strategy/adapter layer (see PR5).
                 soc_model=context.soc_model,
                 backend_type=self._engine_proxy.backend_type,
-                model=model,
+                model=model_prep_output.model_module,
                 # Export inputs come from the model, not from calibration_data.
                 example_inputs=model_prep_output.example_inputs,
                 artifact_dir=Path(context.artifact_dir),
+                # The per-component graph map, when quantization produced one.
+                # A strategy prefers it over ``model``.
+                graphs=quant_output.graphs,
+                num_sharding=model_prep_output.num_shardings or 1,
+                meta=model_prep_output.meta,
+                model_layout=model_prep_output.model_layout,
             )
             output = self._compilation_stage.invoke(context, input_config)
             elapsed = time.monotonic() - start
@@ -297,8 +300,13 @@ class GenAIPipeline:
             logger.info("[GenAIPipeline] InferenceStage started")
             start = time.monotonic()
             input_config = InferenceInputConfig(
-                artifact_paths=compile_output.artifact_paths,
+                artifact_dir=Path(context.artifact_dir),
+                # None when compilation was skipped; the strategy then resolves
+                # the PTEs from --pre-gen-pte.
+                pte_paths=compile_output.artifact_paths,
                 tokenizer=model_prep_output.tokenizer,
+                model_module=model_prep_output.model_module,
+                example_inputs=model_prep_output.example_inputs,
                 runtime_tokenizer_path=model_prep_output.runtime_tokenizer_path,
                 prompt=context.prompt,
                 soc_model=context.soc_model,

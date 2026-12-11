@@ -13,9 +13,11 @@
 
 #include <algorithm>
 #include <limits>
+#include <string_view>
 #include <vector>
 
 #include <mlx/array.h>
+#include <mlx/backend/metal/metal.h>
 #include <mlx/fast.h>
 #include <mlx/mlx.h>
 #include <mlx/ops.h>
@@ -311,6 +313,7 @@ inline void exec_sdpa(const SdpaNode& n, ExecutionState& st, StreamOrDevice s) {
       K,
       V,
       static_cast<float>(n.scale),
+      -1,
       mask_mode,
       mask_arr,
       sinks,
@@ -356,6 +359,199 @@ read_host_indices(array a, const char* op, StreamOrDevice s) {
   return values;
 }
 
+// The built-in chains for a GPU named `chip`: those of the sets pinned for
+// it. Binds them, and the cache's staging face `staging` they need: none
+// without the face.
+inline void bind_cache_kernels(
+    ExecutionState& st,
+    MLXCacheStaging* staging,
+    const std::vector<CacheKernelSet>& sets,
+    const std::string& chip) {
+  st.staging = staging;
+  st.cache_kernels.clear();
+  if (!staging || chip.empty()) {
+    return;
+  }
+  for (const auto& set : sets) {
+    if (set.chip == chip) {
+      for (const auto& k : set.chains) {
+        st.cache_kernels.push_back(&k);
+      }
+    }
+  }
+}
+
+// The chain of `kernels` that serves a staged call of q at `scale`, or null.
+inline const CacheAttentionKernel* match_cache_kernel(
+    const std::vector<const CacheAttentionKernel*>& kernels,
+    const StagedView& view,
+    const array& q,
+    float scale) {
+  if (q.ndim() != 4 || q.shape(0) != 1 || view.k.ndim() != 4 ||
+      view.k.shape(0) != 1 || view.v.shape() != view.k.shape()) {
+    return nullptr;
+  }
+  // Compressed storage holds codes, two to a byte. A chain over them
+  // decodes K/V to q's dtype (cache_attention_compressed's reference) where
+  // the cache's own attention decodes them to the cache's, so it serves only
+  // a cache of q's dtype.
+  const bool compressed = view.storage != 0;
+  const int64_t head_dim = view.k.shape(3) * (compressed ? 2 : 1);
+  for (const auto* k : kernels) {
+    if (k->heads == q.shape(1) && q.shape(2) >= k->rows_lo &&
+        q.shape(2) <= k->rows_hi && k->head_dim == q.shape(3) &&
+        q.dtype() == resolve_dtype(k->q_dtype) && k->scale == scale &&
+        k->groups == view.k.shape(1) && k->head_dim == head_dim &&
+        k->window == view.window && view.k.shape(2) >= k->slots_lo &&
+        view.k.shape(2) <= k->slots_hi && view.start >= k->start_lo &&
+        view.start <= k->start_hi && k->kv_storage == view.storage &&
+        (compressed ? view.rows_dtype == q.dtype()
+                    : view.k.dtype() == resolve_dtype(k->kv_dtype)) &&
+        view.v.dtype() == view.k.dtype()) {
+      return k;
+    }
+  }
+  return nullptr;
+}
+
+// The op log's line for a staged call: the call as a target's variant pins
+// it, which is what the pin tool selects variants for, and the chain of
+// `kernels` that serves it, if any.
+inline void log_staged_call(
+    const StagedView& view,
+    const array& q,
+    const CacheAttentionKernel* chain,
+    const std::vector<const CacheAttentionKernel*>& kernels) {
+  auto dims = [](const ::mlx::core::Shape& shape) {
+    std::string out;
+    for (size_t i = 0; i < shape.size(); ++i) {
+      out += (i ? "x" : "") + std::to_string(shape[i]);
+    }
+    return out;
+  };
+  std::cout << "  cache call: q " << dims(q.shape()) << " "
+            << ExecutionState::dtype_str(q.dtype()) << ", kv "
+            << dims(view.k.shape()) << " "
+            << ExecutionState::dtype_str(view.k.dtype()) << ", window "
+            << view.window << ", start " << view.start;
+  if (chain) {
+    std::cout << " -> chain "
+              << (std::find(kernels.begin(), kernels.end(), chain) -
+                  kernels.begin())
+              << " (rows " << chain->rows_lo << "-" << chain->rows_hi
+              << ", slots " << chain->slots_lo << "-" << chain->slots_hi
+              << ", start " << chain->start_lo << "-" << chain->start_hi
+              << ")\n";
+  } else {
+    std::cout << " -> no chain matches; the cache's own attention\n";
+  }
+}
+
+// Runs a built-in attention chain over a staged layer; the result viewed as q.
+inline array run_cache_kernel(
+    const CacheAttentionKernel& chain,
+    const StagedView& view,
+    const array& q,
+    ExecutionState& st,
+    StreamOrDevice s) {
+  const int64_t rows = q.shape(2);
+  const int64_t slots = view.k.shape(2);
+  auto as = [rows, slots](const CacheKernelShape& shape) {
+    const std::vector<int32_t> dims = shape(rows, slots);
+    return ::mlx::core::Shape(dims.begin(), dims.end());
+  };
+  std::vector<std::vector<array>> outputs;
+  outputs.reserve(chain.launches.size());
+  for (const auto& l : chain.launches) {
+    auto fn = st.cache_kernel_functions.find(&l);
+    if (fn == st.cache_kernel_functions.end()) {
+      std::string header;
+      for (size_t i = 0; i < l.header.size(); ++i) {
+        header += i ? "\n\n" : "";
+        header += l.header[i];
+      }
+      fn = st.cache_kernel_functions
+               .emplace(
+                   &l,
+                   ::mlx::core::fast::metal_kernel(
+                       std::string(l.name),
+                       l.input_names,
+                       l.output_names,
+                       std::string(l.source),
+                       header,
+                       /*ensure_row_contiguous=*/true,
+                       /*atomic_outputs=*/false))
+               .first;
+    }
+    std::vector<array> inputs;
+    for (const auto& in : l.inputs) {
+      const auto stored = [&](const array& a) {
+        return reshape(
+            in.view_dtype < 0
+                ? a
+                : ::mlx::core::view(a, resolve_dtype(in.view_dtype), s),
+            as(in.shape),
+            s);
+      };
+      switch (in.source) {
+        case CacheKernelSource::Q:
+          inputs.push_back(reshape(q, as(in.shape), s));
+          break;
+        case CacheKernelSource::K:
+          inputs.push_back(stored(view.k));
+          break;
+        case CacheKernelSource::V:
+          inputs.push_back(stored(view.v));
+          break;
+        case CacheKernelSource::KParams:
+          inputs.push_back(stored(view.k_params.value()));
+          break;
+        case CacheKernelSource::VParams:
+          inputs.push_back(stored(view.v_params.value()));
+          break;
+        case CacheKernelSource::Positions:
+          inputs.push_back(reshape(
+              arange(
+                  view.start, view.start + q.shape(2), ::mlx::core::int64, s),
+              as(in.shape),
+              s));
+          break;
+        case CacheKernelSource::Output:
+          inputs.push_back(reshape(
+              outputs.at(static_cast<size_t>(in.launch))
+                  .at(static_cast<size_t>(in.index)),
+              as(in.shape),
+              s));
+          break;
+      }
+    }
+    std::vector<::mlx::core::Shape> out_shapes;
+    for (const auto& shape : l.output_shapes) {
+      out_shapes.push_back(as(shape));
+    }
+    std::vector<::mlx::core::Dtype> out_dtypes;
+    for (int8_t d : l.output_dtypes) {
+      out_dtypes.push_back(resolve_dtype(d));
+    }
+    const std::array<int32_t, 3> grid = l.grid(rows, slots);
+    outputs.push_back(fn->second(
+        inputs,
+        out_shapes,
+        out_dtypes,
+        {grid[0], grid[1], grid[2]},
+        {l.threadgroup[0], l.threadgroup[1], l.threadgroup[2]},
+        {},
+        std::nullopt,
+        /*verbose=*/false,
+        s));
+  }
+  return reshape(
+      outputs.at(static_cast<size_t>(chain.result_launch))
+          .at(static_cast<size_t>(chain.result_index)),
+      q.shape(),
+      s);
+}
+
 inline void exec_update_and_attend(
     const UpdateAndAttendNode& n,
     ExecutionState& st,
@@ -384,14 +580,38 @@ inline void exec_update_and_attend(
       host_positions.end(),
       positions.begin(),
       [](int64_t p) { return static_cast<int32_t>(p); });
-  array out = st.cache->attend(
-      *n.layer_id,
-      positions,
-      q,
-      st.const_tensor_ref(n.k),
-      st.const_tensor_ref(n.v),
-      static_cast<float>(*n.scale),
-      s);
+  const array& k = st.const_tensor_ref(n.k);
+  const array& v = st.const_tensor_ref(n.v);
+  const float scale = static_cast<float>(*n.scale);
+  array out = [&] {
+    // With built-in chains, the cache stages the write, the chain matching
+    // the staged call runs over its storage (else the cache's own attention
+    // over it), and the cache publishes the write, or nothing if the chain
+    // throws. A cache that cannot stage the call attends as without chains.
+    if (!st.cache_kernels.empty() && st.staging) {
+      auto chain_attention = [&](const StagedView& view,
+                                 const array& q) -> std::optional<array> {
+        const CacheAttentionKernel* chain =
+            match_cache_kernel(st.cache_kernels, view, q, scale);
+        if (isOpLoggingEnabled()) {
+          log_staged_call(view, q, chain, st.cache_kernels);
+        }
+        if (!chain) {
+          return std::nullopt;
+        }
+        return run_cache_kernel(*chain, view, q, st, s);
+      };
+      if (auto out = st.staging->attend_staged(
+              *n.layer_id, positions, q, k, v, scale, s, chain_attention)) {
+        return *out;
+      }
+      if (isOpLoggingEnabled()) {
+        std::cout << "  cache call: the cache cannot stage it; its own "
+                     "attention\n";
+      }
+    }
+    return st.cache->attend(*n.layer_id, positions, q, k, v, scale, s);
+  }();
   // Honor the op's output-dtype contract (unset -> SDPA's native output).
   if (n.out_dtype) {
     out = astype(out, resolve_dtype(*n.out_dtype), s);
@@ -642,6 +862,13 @@ exec_arange(const ARangeNode& n, ExecutionState& st, StreamOrDevice s) {
 
 inline void exec_silu(const SiluNode& n, ExecutionState& st, StreamOrDevice s) {
   const auto& x = st.const_tensor_ref(n.x);
+  if (x.dtype() == float16 || x.dtype() == bfloat16) {
+    // Match eager SiLU: compute in FP32 and round once at the output.
+    const auto xf = astype(x, float32, s);
+    const auto denominator = add(array(1.0f), exp(negative(xf, s), s), s);
+    st.set_tensor(n.out, astype(divide(xf, denominator, s), x.dtype(), s));
+    return;
+  }
   st.set_tensor(n.out, multiply(x, sigmoid(x, s), s));
 }
 
@@ -1083,9 +1310,35 @@ exec_gather_qmm(const GatherQmmNode& n, ExecutionState& st, StreamOrDevice s) {
       n.group_size,
       n.bits,
       n.mode,
+      std::nullopt,
       sorted,
       s);
   st.set_tensor(n.out, std::move(Y));
+}
+
+// What metal_kernel() reads from a node, plus the ordered template argument
+// names.
+inline std::string metal_kernel_key(const MetalKernelNode& n) {
+  std::string key;
+  auto add = [&key](std::string_view s) {
+    key += std::to_string(s.size());
+    key += ':';
+    key += s;
+  };
+  add(n.name);
+  for (const auto* names :
+       {&n.input_names, &n.output_names, &n.template_arg_names}) {
+    key += std::to_string(names->size());
+    key += ';';
+    for (const auto& name : *names) {
+      add(name);
+    }
+  }
+  add(n.source ? std::string_view(*n.source) : std::string_view());
+  add(n.header ? std::string_view(*n.header) : std::string_view());
+  key += n.ensure_row_contiguous ? '1' : '0';
+  key += n.atomic_outputs ? '1' : '0';
+  return key;
 }
 
 inline void exec_metal_kernel(
@@ -1162,15 +1415,27 @@ inline void exec_metal_kernel(
         std::to_string(n.template_arg_values.size()) + ")");
   }
 
-  // Build the kernel function (cached internally by MLX based on name+source)
-  auto kernel_fn = ::mlx::core::fast::metal_kernel(
-      n.name,
-      n.input_names,
-      n.output_names,
-      n.source ? *n.source : std::string{},
-      n.header ? *n.header : std::string{},
-      n.ensure_row_contiguous,
-      n.atomic_outputs);
+  auto node_it = st.metal_kernel_of_node.find(&n);
+  if (node_it == st.metal_kernel_of_node.end()) {
+    auto key = metal_kernel_key(n);
+    auto it = st.metal_kernels.find(key);
+    if (it == st.metal_kernels.end()) {
+      it = st.metal_kernels
+               .emplace(
+                   std::move(key),
+                   ::mlx::core::fast::metal_kernel(
+                       n.name,
+                       n.input_names,
+                       n.output_names,
+                       n.source ? *n.source : std::string{},
+                       n.header ? *n.header : std::string{},
+                       n.ensure_row_contiguous,
+                       n.atomic_outputs))
+               .first;
+    }
+    node_it = st.metal_kernel_of_node.emplace(&n, &it->second).first;
+  }
+  const auto& kernel_fn = *node_it->second;
 
   // Resolve inputs
   std::vector<array> inputs;
@@ -2295,6 +2560,12 @@ class Interpreter {
       case OpCode::ADDMM:
         ops::exec_addmm(std::get<AddmmNode>(instr.node), st, s);
         break;
+      case OpCode::DEVICE_HAS_NAX: {
+        // Resolve against the executing GPU once. This is a host scalar.
+        static const int32_t has_nax = ::mlx::core::metal::is_nax_available();
+        st.set_value(std::get<DeviceHasNaxNode>(instr.node).out, has_nax);
+        break;
+      }
       case OpCode::ITEM_INT:
         ops::exec_item_int(std::get<ItemIntNode>(instr.node), st, s);
         break;

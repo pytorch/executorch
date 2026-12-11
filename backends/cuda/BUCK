@@ -5,6 +5,18 @@ oncall("executorch")
 
 fbcode_target(
     _kind = runtime.python_library,
+    name = "cpu_count",
+    srcs = [
+        "utils/__init__.py",
+        "utils/cpu_count.py",
+    ],
+    visibility = [
+        "//executorch/backends/cuda/...",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
     name = "coalesced_int4_tensor",
     srcs = [
         "coalesced_int4_tensor.py",
@@ -74,6 +86,21 @@ fbcode_target(
 
 fbcode_target(
     _kind = runtime.python_library,
+    name = "q4_zpf16_a8_linear",
+    srcs = [
+        "q4_zpf16_a8_linear.py",
+    ],
+    visibility = [
+        "//executorch/...",
+    ],
+    deps = [
+        ":triton_kernels",
+        "//caffe2:torch",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
     name = "cuda_passes",
     srcs = [
         "passes/__init__.py",
@@ -86,6 +113,8 @@ fbcode_target(
     ],
     visibility = [
         "//executorch/backends/cuda/...",
+        "//executorch/examples/models/muse-glimmer:cuda_export",
+        "//executorch/examples/models/muse-glimmer/tests/...",
     ],
     deps = [
         ":triton_kernels",
@@ -124,6 +153,8 @@ fbcode_target(
     deps = [
         ":autotune",
         ":cuda_passes",
+        ":lower_helion",
+        ":triton_measured_routing",
         ":triton_replacement_pass",
         "//caffe2:torch",
         "//executorch/backends/aoti/passes:passes",
@@ -132,6 +163,24 @@ fbcode_target(
         "//executorch/exir/backend:compile_spec_schema",
         "//executorch/exir/passes:replace_complex_with_real_pass",
         "//executorch/backends/aoti:aoti_backend",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "lower_helion",
+    typing = True,
+    srcs = [
+        "passes/helion_cute.py",
+        "passes/lower_helion.py",
+    ],
+    visibility = [
+        "//executorch/backends/cuda/...",
+    ],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/exir/dialects:lib",
+        "fbsource//third-party/pypi/sympy:sympy",
     ],
 )
 
@@ -148,6 +197,34 @@ fbcode_target(
         "//executorch/exir/_serialize:lib",
         "//executorch/exir:schema",
         "//executorch/extension/flat_tensor/serialize:serialize",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "scripts_atomic_output",
+    srcs = [
+        "scripts/__init__.py",
+        "scripts/_atomic_output.py",
+    ],
+    visibility = [
+        "//executorch/backends/cuda/...",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "remap_pte_devices",
+    srcs = [
+        "scripts/remap_pte_devices.py",
+    ],
+    visibility = ["PUBLIC"],
+    deps = [
+        ":scripts_atomic_output",
+        "//executorch/exir/_serialize:lib",
+        "//executorch/exir/backend:compile_spec_schema",
+        "//executorch/exir/passes:propagate_device_pass",
+        "//executorch/exir:schema",
     ],
 )
 
@@ -175,14 +252,30 @@ fbcode_target(
         "triton/kernels/conv/core/common.py",
         "triton/kernels/conv/core/direct.py",
         "triton/kernels/conv/core/implicit_gemm.py",
+        "triton/kernels/conv/core/weight_stream.py",
+        "triton/kernels/conv/core/winograd.py",
         "triton/kernels/conv/routing.py",
         "triton/kernels/fused_moe.py",
+        "triton/kernels/gemm/__init__.py",
+        "triton/kernels/gemm/gemv.py",
+        "triton/kernels/gemm/linear.py",
+        "triton/kernels/gemm/routing.py",
+        "triton/kernels/gemm/tile.py",
         "triton/kernels/int4_quantized_gemm.py",
         "triton/kernels/int5_quantized_gemm.py",
         "triton/kernels/int6_quantized_gemm.py",
+        "triton/kernels/int8_act_quant.py",
         "triton/kernels/int8_quantized_gemm.py",
         "triton/kernels/int4_matmul.py",
+        "triton/kernels/q4_zpf16_a8_gated_gemm.py",
+        "triton/kernels/q4_zpf16_a8_prefill_gemm.py",
+        "triton/kernels/q4_zpf16_a8_quantized_gemm.py",
+        "triton/kernels/q4_zpf16_embedding.py",
+        "triton/kernels/q4_zpf16_a8_small_m_gemm.py",
+        "triton/kernels/q4_zpf16_a8_gemv.py",
+        "triton/kernels/quant_kv.py",
         "triton/kernels/quantized_gemm_family.py",
+        "triton/kernels/quantized_gemm_tuning.py",
         "triton/kernels/quantized_gemm_utils.py",
         "triton/kernels/sdpa.py",
         "triton/kernels/sdpa_varlen.py",
@@ -192,11 +285,15 @@ fbcode_target(
     ],
     visibility = [
         "//executorch/backends/cuda/...",
+        "//executorch/examples/models/muse-glimmer/source_transformations:cuda",
+        "//executorch/examples/models/muse-glimmer/tests/...",
     ],
     deps = [
         ":autotune",
+        ":cpu_count",
         ":triton_routing",
         "//caffe2:torch",
+        "//executorch/exir/dialects:lib",
     ],
 )
 
@@ -216,6 +313,22 @@ fbcode_target(
 
 fbcode_target(
     _kind = runtime.python_library,
+    name = "triton_measured_routing",
+    srcs = [
+        "triton/measured_routing.py",
+    ],
+    visibility = [
+        "//executorch/backends/cuda/...",
+    ],
+    deps = [
+        ":autotune",
+        ":triton_routing",
+        "//caffe2:torch",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
     name = "triton_replacement_pass",
     srcs = [
         "triton/__init__.py",
@@ -226,6 +339,7 @@ fbcode_target(
     ],
     deps = [
         ":triton_kernels",
+        ":triton_measured_routing",
         ":triton_routing",
         "//caffe2:torch",
         "//executorch/exir/dialects:lib",
