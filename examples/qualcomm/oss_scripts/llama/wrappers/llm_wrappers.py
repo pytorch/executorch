@@ -5,17 +5,16 @@
 # LICENSE file in the root directory of this source tree.
 import argparse
 import copy
+import dataclasses
 import gc
 import inspect
 import json
 import logging
 import re
-
 from functools import partial
 from typing import Dict, List
 
 import torch
-
 from executorch.backends.qualcomm._passes import FoldQDQ, I64toI32, TagQuantIO
 from executorch.backends.qualcomm._passes.build_quant_io import BuildQuantIo
 from executorch.backends.qualcomm._passes.qnn_pass_manager import (
@@ -28,7 +27,6 @@ from executorch.backends.qualcomm.builders.utils import (
 )
 from executorch.backends.qualcomm.export_utils import make_quantizer
 from executorch.backends.qualcomm.quantizer.quantizer import QuantDtype
-
 from executorch.backends.qualcomm.utils.constants import (
     QCOM_PASS_ACTIVATE_KEY,
     QCOM_PASS_ARGS_KWARGS_DEFAULTS_KEY,
@@ -58,6 +56,7 @@ from executorch.examples.qualcomm.oss_scripts.llama.decoder_constants import (
     AUDIO_ENCODER,
     DECODE_QDQ_FILENAME,
     DECODER_GRAPH_NAMES,
+    LFM3_DECODER_MODELS,
     TEXT_DECODER,
     TEXT_ENCODER,
     TOK_EMBEDDING,
@@ -65,6 +64,7 @@ from executorch.examples.qualcomm.oss_scripts.llama.decoder_constants import (
     VISION_ENCODER,
 )
 from executorch.examples.qualcomm.oss_scripts.llama.encoder.encoder_config import (
+    AudioModalityConfig,
     GraniteSpeechEncoder,
 )
 from executorch.examples.qualcomm.oss_scripts.llama.encoder.encoder_quant_recipe import (
@@ -157,7 +157,6 @@ def is_node_src_start_with_name(node: torch.fx.Node, kv_cache_prefix: str) -> bo
 
 
 class TextDecoder(Component):
-
     def __init__(
         self,
         control_args: argparse.Namespace,
@@ -257,8 +256,7 @@ class TextDecoder(Component):
         self._decoder_inference = (
             DecoderInference(
                 get_example_inputs=self.get_example_inputs,
-                audio_token_id=self.meta.get("audio_token_id", None),
-                image_token_id=self.meta.get("image_token_id", None),
+                modality_token_ids=self.modality_token_ids,
                 max_context_len=self.meta["get_max_context_len"],
                 max_batch_size=self.meta["get_max_batch_size"],
                 use_i64_token=self.control_args.embedding_quantize is not None,
@@ -378,7 +376,9 @@ class TextDecoder(Component):
 
         # perform model transformation
         for layer in decoder.layers:
-            if getattr(layer.attention, "prepare_attention_conv", None):
+            if hasattr(layer, "attention") and getattr(
+                layer.attention, "prepare_attention_conv", None
+            ):
                 layer.attention.prepare_attention_conv()
             if getattr(layer.feed_forward, "prepare_feedforward_conv", None):
                 layer.feed_forward.prepare_feedforward_conv()
@@ -412,12 +412,15 @@ class TextDecoder(Component):
 
         # get embedding model
         tok_embedding = None
-        if self.apply_embedding:
-            if hasattr(self.config, AUDIO_ENCODER):
+        if (
+            self.apply_embedding
+            and self.control_args.decoder_model not in LFM3_DECODER_MODELS
+        ):
+            if AUDIO_ENCODER in self.config.modality_encoders:
                 auto_model = AutoModelForSpeechSeq2Seq.from_pretrained(
                     self.config.repo_id, _attn_implementation="eager"
                 )
-            elif hasattr(self.config, VISION_ENCODER):
+            elif VISION_ENCODER in self.config.modality_encoders:
                 auto_model = AutoModel.from_pretrained(
                     self.config.repo_id, _attn_implementation="eager"
                 )
@@ -475,8 +478,28 @@ class TextDecoder(Component):
                 use_i64_token=use_i64_token,
                 **get_model_specific_kwargs(self.control_args, self.config),
             )
+            if (
+                self.apply_embedding
+                and self.control_args.decoder_model in LFM3_DECODER_MODELS
+            ):
+                tok_embedding = TokenEmbedding(
+                    decoder.tok_embeddings,
+                    decoder.max_batch_size,
+                    decoder.ar_len,
+                    decoder.vocab_size,
+                    decoder.dim,
+                    use_i64_token,
+                )
 
         self.meta = decoder.get_metadata()
+        self.modality_token_ids = {
+            modality: self.meta[key]
+            for modality, key in (
+                (AUDIO_ENCODER, "audio_token_id"),
+                (VISION_ENCODER, "image_token_id"),
+            )
+            if modality in self.config.modality_encoders and key in self.meta
+        }
         # get example input
         self.example_input = decoder.get_example_inputs()
         self.get_example_inputs = decoder.get_example_inputs
@@ -544,6 +567,41 @@ class TextDecoder(Component):
                             self.meta["get_logits_zero_point"] = output_node.args[2]
                             break
 
+    def _calibrate_with_embeddings(self):
+        """Extra calibration on precomputed input-embedding sequences
+        (--calib_embeddings), e.g. speech frames fed back to an embedding-input
+        decoder."""
+        path = self.control_args.calib_embeddings
+        if not path:
+            return
+        for embeds in torch.load(path, weights_only=True):
+            inputs = self._decoder_inference.get_inputs(
+                torch.zeros(1, self.export_input[0].shape[1], dtype=torch.int32),
+                tok_embedding=self.tok_embedding,
+            )
+            padded = torch.zeros_like(inputs.inputs_embeds)
+            n = min(embeds.shape[1], padded.shape[1])
+            padded[:, :n] = embeds[:, :n]
+            self.decoder(*dataclasses.replace(inputs, inputs_embeds=padded))
+        logging.info(f"Calibrated on precomputed embeddings from {path}")
+
+    def _save_hidden_quant_attrs(self):
+        """Decoders with a hidden-state output return it right after the logits."""
+        if not self.meta.get("get_output_hidden"):
+            return
+        output = next(n for n in self.decoder.graph.nodes if n.op == "output")
+        hidden = output.args[0][1] if len(output.args[0]) > 1 else None
+        if (
+            not isinstance(hidden, torch.fx.Node)
+            or hidden.target
+            != torch.ops.quantized_decomposed.dequantize_per_tensor.default
+        ):
+            raise RuntimeError(
+                "Hidden-state output 1 must have per-tensor dequantization attributes"
+            )
+        self.meta["get_hidden_scale"] = hidden.args[1]
+        self.meta["get_hidden_zero_point"] = hidden.args[2]
+
     def _save_output_kv_cache_quant_attrs(self):
         kv_idx = 0
         for node in self.decoder.graph.nodes:
@@ -562,7 +620,29 @@ class TextDecoder(Component):
                 ]
                 kv_idx += 1
 
-    def _tag_ios(self, node, fixed_point_type):  # noqa: C901
+    def _tag_conv_state_ios(self, node, fixed_point_type):
+        n_attn = self.meta["get_n_self_layers"]
+        n_conv = self.meta["get_n_conv_layers"]
+        if node.op == "placeholder" and node.name.startswith("args_"):
+            argument = int(node.name.removeprefix("args_"))
+            if 2 * n_attn <= argument < 2 * n_attn + n_conv:
+                return fixed_point_type["io_type"]
+        if not is_graph_output(node):
+            return None
+        first_state = 1 + int(self.meta.get("get_output_hidden", 0)) + 2 * n_attn
+        output = next(n for n in node.graph.nodes if n.op == "output")
+        outputs = torch.utils._pytree.tree_leaves(output.args[0])
+        for index in range(first_state, min(first_state + n_conv, len(outputs))):
+            source = outputs[index]
+            while isinstance(source, torch.fx.Node):
+                if source is node:
+                    return fixed_point_type["io_type"]
+                if getattr(source.target, "__name__", "") != "getitem":
+                    break
+                source = source.args[0]
+        return None
+
+    def _tag_ios(self, node, fixed_point_type, is_tok_embedding=False):  # noqa: C901
         atten_mask_shape = {
             (
                 self.meta["get_max_batch_size"],
@@ -594,6 +674,23 @@ class TextDecoder(Component):
                 quant_io_type = fixed_point_type["io_type"]
             elif node.meta["val"].size() in atten_mask_shape:
                 quant_io_type = fixed_point_type["io_type"]
+
+        if not is_tok_embedding and self.meta.get("get_output_hidden"):
+            if any(
+                user.op == "output"
+                and len(user.args[0]) > 1
+                and user.args[0][1] is node
+                for user in node.users
+            ):
+                return fixed_point_type["io_type"]
+
+        if (
+            self.control_args.decoder_model in LFM3_DECODER_MODELS
+            and not is_tok_embedding
+        ):
+            conv_type = self._tag_conv_state_ios(node, fixed_point_type)
+            if conv_type is not None:
+                return conv_type
 
         if is_graph_output(node):
             if node.meta["val"].size()[-2:] in self.kv_cache_shape:
@@ -771,14 +868,14 @@ class TextDecoder(Component):
 
             if self.mode == Mode.CALIBRATE:
                 calibration_dataloaders = {
-                    AUDIO_ENCODER: request.method_data[
-                        AUDIO_ENCODER
-                    ].quantization_data.intermediate_outputs,
-                    VISION_ENCODER: request.method_data[
-                        VISION_ENCODER
-                    ].quantization_data.intermediate_outputs,
-                    TEXT_DECODER: data.quantization_data.calib_loader,
+                    modality: request.method_data[
+                        modality
+                    ].quantization_data.intermediate_outputs
+                    for modality in self.config.modality_encoders
                 }
+                calibration_dataloaders[TEXT_DECODER] = (
+                    data.quantization_data.calib_loader
+                )
 
                 if use_qat:
                     training_args = TrainingArgs.from_yaml(
@@ -813,6 +910,7 @@ class TextDecoder(Component):
                         tok_embedding=self.tok_embedding,
                         seq_mse_candidates=self.config.seq_mse_candidates,
                     ).quantize(calib_loader=calibration_dataloaders)
+                    self._calibrate_with_embeddings()
                     logging.info("Calibration complete")
             else:
                 # one dummy inference to remove affine observer
@@ -867,7 +965,7 @@ class TextDecoder(Component):
             self.tok_embedding_passes_job[TagQuantIO][
                 QCOM_PASS_ARGS_KWARGS_DEFAULTS_KEY
             ]["get_quant_io_dtype_fn"] = partial(
-                self._tag_ios, fixed_point_type=fixed_point_type
+                self._tag_ios, fixed_point_type=fixed_point_type, is_tok_embedding=True
             )
 
 
@@ -915,6 +1013,8 @@ class HybridTextDecoder(Component):
         pbq_target = {
             torch.ops.torchao.dequantize_affine,
             torch.ops.torchao.quantize_affine,
+            torch.ops.torchao.dequantize_affine.default,
+            torch.ops.torchao.quantize_affine.default,
         }
         pcq_target = {
             torch.ops.quantized_decomposed.dequantize_per_channel.default,
@@ -1017,8 +1117,12 @@ class HybridTextDecoder(Component):
                     n_cache_layers = (
                         self.decode.meta["get_n_self_layers"]
                         if self.control_args.decoder_model == "gemma4-e2b"
+                        or self.control_args.decoder_model in LFM3_DECODER_MODELS
                         else self.decode.meta["get_n_layers"]
                     )
+                    if args_idx >= 2 * n_cache_layers:
+                        # Extra recurrent state (e.g. conv state), not a KV cache.
+                        continue
                     if args_idx >= n_cache_layers:
                         v_input_cache_nodes.append(node)
                     else:
@@ -1085,6 +1189,7 @@ class HybridTextDecoder(Component):
 
             # save logit's quantization attributes to meta
             self.decode._save_logits_quant_attrs()
+            self.decode._save_hidden_quant_attrs()
 
             # save output KV cache's quantization attributes to meta for attention sink
             self.decode._save_output_kv_cache_quant_attrs()
@@ -1248,7 +1353,16 @@ class Modality(Component):
         self.modality = modality
         repo_id = config.repo_id
 
-        if config := getattr(config, modality, None):
+        config = config.modality_encoders.get(modality)
+        if config is not None and config.loads_own_weights:
+            # Weights come from the checkpoint inside create_encoder; no HF modeling code.
+            self.model = config().create_encoder(None).eval()
+            self.meta = self.model.get_metadata()
+            self.example_input = self.model.get_example_inputs()
+            self.quant_recipe = None
+            self.config = config
+            self._encoder_inference = EncoderInference()
+        elif config:
             if modality == AUDIO_ENCODER:
                 auto_model = AutoModelForSpeechSeq2Seq.from_pretrained(repo_id)
             elif modality == TEXT_ENCODER:
@@ -1388,19 +1502,18 @@ class Modality(Component):
             exec_prog_mgr.write_to_file(file)
 
     def _calibrate(self, model, calibration_datasets):
+        if calibration_datasets is None:
+            return None
         outputs = []
         for batch in calibration_datasets:
-            outputs_each_batch = [
-                self._encoder_inference.predict_step(model, data)
-                for data in batch["inputs"]
-            ]
-            outputs.append(outputs_each_batch)
-        return DataLoader(
-            ModalityEncoderDataset(outputs),
-            batch_size=self.control_args.batch_size,
-            shuffle=False,
-            drop_last=self.control_args.batch_size > 1,
-        )
+            outputs_each_sample = []
+            for data in batch["inputs"]:
+                embeddings = self._encoder_inference.predict_step(model, data)
+                if issubclass(self.config, AudioModalityConfig):
+                    embeddings = embeddings[:, : self.config.output_token_count(data)]
+                outputs_each_sample.append(embeddings)
+            outputs.append(outputs_each_sample)
+        return DataLoader(ModalityEncoderDataset(outputs), batch_size=None)
 
     def quantize(self, request: Request):
         if self.model is None:
@@ -1461,10 +1574,16 @@ class MultiModalManager(Component):
             config,
             VISION_ENCODER,
         )
+        self.encoders = {
+            modality: component.model
+            for modality, component in (
+                (AUDIO_ENCODER, self.audio_encoder),
+                (VISION_ENCODER, self.vision_encoder),
+            )
+            if component.model is not None
+        }
         self.text_decoder = HybridTextDecoder(
-            control_args,
-            config,
-            apply_embedding=self.audio_encoder.model or self.vision_encoder.model,
+            control_args, config, apply_embedding=bool(self.encoders)
         )
         self._modalities = [
             AUDIO_ENCODER,

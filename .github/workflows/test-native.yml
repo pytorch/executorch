@@ -8,9 +8,21 @@ on:
       - .ci/docker/**
       - .ci/scripts/test-native.sh
       - .ci/scripts/test_native_llm_runner.py
+      - .ci/scripts/test_native_muse_glimmer.py
+      - .ci/scripts/ggml_gpu_only.py
+      - examples/models/muse-glimmer/__init__.py
+      - examples/models/muse-glimmer/loaders/__init__.py
+      - examples/models/muse-glimmer/loaders/dflash_loader.py
+      - examples/models/muse-glimmer/model/__init__.py
+      - examples/models/muse-glimmer/model/dflash2.py
+      - examples/models/muse-glimmer/model/dflash_model.py
+      - examples/models/muse-glimmer/model/model.py
+      - examples/models/muse-glimmer/tests/__init__.py
+      - examples/models/muse-glimmer/tests/generate_dflash_gguf_fixture.py
       - .gitmodules
       - CMakeLists.txt
       - install_requirements.py
+      - torch_pin.py
       - install_requirements.sh
       - requirements-dev.txt
       - requirements-examples.txt
@@ -18,6 +30,9 @@ on:
       - backends/cpu/runtime/**
       - backends/native/**
       - backends/cadence/utils/FACTO
+      - backends/test/suite/operators/test_elu.py
+      - backends/test/suite/operators/test_embedding.py
+      - backends/test/suite/operators/test_gelu.py
       - backends/test/suite/operators/test_linear.py
       - backends/vulkan/CMakeLists.txt
       - backends/vulkan/cmake/**
@@ -41,6 +56,11 @@ on:
       - examples/models/llama/tokenizer/**
       - extension/llm/tokenizers
       - extension/llm/export/**
+      - extension/llm/runner/**
+      - extension/llm/batching/**
+      - extension/llm/cache/**
+      - extension/llm/sampler/**
+      - extension/tensor/**
       - devtools/etdump/**
       - exir/**
       - configurations/**
@@ -80,7 +100,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        component: [runtime, cpu, ggml, vulkan]
+        component: [runtime, cpu, ggml-cpu, vulkan]
     defaults:
       run:
         shell: bash
@@ -115,13 +135,13 @@ jobs:
           export CMAKE_PREFIX_PATH="/tmp/native-deps:${CMAKE_PREFIX_PATH:-}"
           export PATH="/tmp/native-deps/bin:${PATH}"
 
-          if [[ "${NATIVE_COMPONENT}" == "ggml" ]]; then
+          if [[ "${NATIVE_COMPONENT}" == "ggml-cpu" || "${NATIVE_COMPONENT}" == "cpu" ]]; then
             ./install_requirements.sh --use-pt-pinned-commit
             # The LLM runner test and the op sample generator import executorch from
             # src/ without installing the wheel, so install their export-time
-            # dependencies directly.
-            pip install flatbuffers gguf ruamel.yaml tabulate \
-              "$(grep -E '^transformers\b' requirements-examples.txt)"
+            # dependencies directly, with Native's requirements, which pin a newer
+            # transformers than the examples' requirements.
+            pip install flatbuffers ruamel.yaml tabulate -r backends/native/requirements.txt
           fi
 
           CMAKE_BUILD_PARALLEL_LEVEL=8 bash .ci/scripts/test-native.sh "${NATIVE_COMPONENT}"

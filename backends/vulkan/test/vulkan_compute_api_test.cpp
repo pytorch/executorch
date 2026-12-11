@@ -107,6 +107,130 @@ std::vector<std::vector<int64_t>> standard_sizes_to_test = {
 // Compute API Tests
 //
 
+class VulkanSDPAD8Test
+    : public ::testing::TestWithParam<std::tuple<int64_t, bool, bool, bool>> {};
+
+TEST_P(VulkanSDPAD8Test, matches_cpu_reference) {
+  const auto [length, dynamic_shapes, explicit_scale, masked] = GetParam();
+  GraphConfig config;
+  config.expect_dynamic_shapes = dynamic_shapes;
+  ComputeGraph graph(config);
+
+  constexpr int64_t heads = 6;
+  constexpr int64_t queries = 65;
+  constexpr int64_t width = 8;
+  const std::vector<int64_t> q_sizes = {2, 3, queries, width};
+  const std::vector<int64_t> kv_sizes = {2, 3, length, width};
+  const auto q = graph.add_input_tensor(
+      q_sizes, vkapi::kHalf, utils::kTexture3D, utils::kWidthPacked);
+  const auto k = graph.add_input_tensor(
+      kv_sizes, vkapi::kHalf, utils::kTexture3D, utils::kWidthPacked);
+  const auto v = graph.add_input_tensor(
+      kv_sizes, vkapi::kHalf, utils::kTexture3D, utils::kWidthPacked);
+  const auto out = graph.add_tensor(
+      q_sizes, vkapi::kHalf, utils::kTexture3D, utils::kWidthPacked);
+  IOValueRef mask{graph.add_none(), kDummyValueRef};
+  std::vector<executorch::aten::Half> mask_data;
+  if (masked) {
+    mask = graph.add_input_tensor(
+        {2, 3, queries, length},
+        vkapi::kHalf,
+        utils::kTexture3D,
+        utils::kWidthPacked);
+    mask_data.resize(heads * queries * length);
+    for (size_t i = 0; i < mask_data.size(); ++i) {
+      mask_data[i] = i % 3 == 0 ? -8.0f : 0.0f;
+    }
+    if (graph.dtype_of(q) != vkapi::kHalf) {
+      GTEST_SKIP() << "Masked FP16 fallback requires FP16 tensors";
+    }
+  }
+  const double scale = explicit_scale ? 0.125 : 1.0 / std::sqrt(double(width));
+  const size_t staging_nodes = graph.execute_nodes().size();
+  VK_GET_OP_FN("et_vk.sdpa.default")
+  (graph,
+   {q.value,
+    k.value,
+    v.value,
+    mask.value,
+    explicit_scale ? graph.add_scalar<double>(scale) : graph.add_none(),
+    out});
+  const size_t dispatches = graph.execute_nodes().size() - staging_nodes;
+  ASSERT_EQ(
+      dispatches,
+      !masked && !dynamic_shapes && length <= 256 &&
+              graph.dtype_of(out) == vkapi::kHalf
+          ? 1u
+          : 3u);
+  const auto staging_out = graph.set_output_tensor(out);
+  graph.prepare();
+  graph.prepack();
+
+  std::vector<executorch::aten::Half> q_data(heads * queries * width);
+  std::vector<executorch::aten::Half> k_data(heads * length * width);
+  std::vector<executorch::aten::Half> v_data(k_data.size());
+  for (size_t i = 0; i < q_data.size(); ++i) {
+    q_data[i] = float(int(i % 17) - 8) * 0.25f;
+  }
+  for (size_t i = 0; i < k_data.size(); ++i) {
+    k_data[i] = float(int((i * 3) % 19) - 9) * 0.125f;
+    v_data[i] = float(int((i * 7) % 23) - 11) * 0.125f;
+  }
+  graph.maybe_cast_and_copy_into_staging(
+      q.staging, q_data.data(), q_data.size(), vkapi::kHalf);
+  graph.maybe_cast_and_copy_into_staging(
+      k.staging, k_data.data(), k_data.size(), vkapi::kHalf);
+  graph.maybe_cast_and_copy_into_staging(
+      v.staging, v_data.data(), v_data.size(), vkapi::kHalf);
+  if (masked) {
+    graph.maybe_cast_and_copy_into_staging(
+        mask.staging, mask_data.data(), mask_data.size(), vkapi::kHalf);
+  }
+  graph.execute();
+  std::vector<executorch::aten::Half> actual(q_data.size());
+  graph.maybe_cast_and_copy_from_staging(
+      staging_out, actual.data(), actual.size(), vkapi::kHalf);
+
+  for (int64_t h = 0; h < heads; ++h) {
+    for (int64_t s = 0; s < queries; ++s) {
+      std::vector<double> weights(length);
+      for (int64_t l = 0; l < length; ++l) {
+        const auto q_row = q_data.begin() + (h * queries + s) * width;
+        const auto k_row = k_data.begin() + (h * length + l) * width;
+        const double bias =
+            masked ? double(mask_data[(h * queries + s) * length + l]) : 0.0;
+        const double score =
+            std::inner_product(q_row, q_row + width, k_row, 0.0);
+        weights[l] = std::exp(score * scale + bias);
+      }
+      const double denominator =
+          std::accumulate(weights.begin(), weights.end(), 0.0);
+      for (int64_t d = 0; d < width; ++d) {
+        double expected = 0.0;
+        for (int64_t l = 0; l < length; ++l) {
+          expected += weights[l] * double(v_data[(h * length + l) * width + d]);
+        }
+        expected /= denominator;
+        const double value = double(actual[(h * queries + s) * width + d]);
+        ASSERT_NEAR(value, expected, 2e-3 + 2e-3 * std::abs(expected))
+            << "head=" << h << " query=" << s << " component=" << d;
+      }
+    }
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    FastPathAndFallback,
+    VulkanSDPAD8Test,
+    ::testing::Values(
+        std::make_tuple(int64_t(1), false, false, false),
+        std::make_tuple(int64_t(127), false, false, false),
+        std::make_tuple(int64_t(256), false, false, false),
+        std::make_tuple(int64_t(256), false, true, false),
+        std::make_tuple(int64_t(257), false, false, false),
+        std::make_tuple(int64_t(127), true, false, false),
+        std::make_tuple(int64_t(127), false, false, true)));
+
 class VulkanComputeAPITest : public ::testing::Test {
  public:
   void SetUp() override {
@@ -1219,6 +1343,9 @@ TEST_F(VulkanComputeAPITest, spec_var_shader_test) {
 }
 
 TEST_F(VulkanComputeAPITest, half_texture_store_rounds_to_nearest_even) {
+  if (!context()->adapter_ptr()->has_full_float16_buffers_support()) {
+    GTEST_SKIP() << "kHalf tensors are stored as float32 on this device";
+  }
   // Ties, their neighbors, f16 subnormals and values at and past the largest
   // f16, where rounding toward zero differs from rounding to nearest even.
   const std::vector<float> values = {
@@ -1277,8 +1404,14 @@ TEST_F(VulkanComputeAPITest, half_texture_store_rounds_to_nearest_even) {
 
     const std::vector<float> out = extract_vtensor(a);
     for (size_t j = 0; j < 4; ++j) {
-      EXPECT_EQ(out[j], float(executorch::aten::Half(values[i + j])))
-          << "input " << values[i + j];
+      const float expected = float(executorch::aten::Half(values[i + j]));
+      // Some devices (Adreno 740 and 750) flush f16 subnormals to zero in the
+      // image store's format conversion, after the shader has rounded.
+      const bool flushed = expected != 0.0f && std::abs(expected) < 0x1p-14f &&
+          out[j] == 0.0f && std::signbit(out[j]) == std::signbit(expected);
+      if (!flushed) {
+        EXPECT_EQ(out[j], expected) << "input " << values[i + j];
+      }
     }
   }
 }
@@ -4229,6 +4362,14 @@ TEST(VulkanComputeGraphTest, buffer_view_preserves_highdim_outer_order) {
 }
 
 TEST(VulkanComputeGraphTest, unary_preserves_shape_after_resize) {
+  // Vulkan bounds sin and cos to 2^-11 absolute error and derives tan's
+  // precision from sin(x) / cos(x); this is that quotient's worst-case error.
+  const auto tan_tolerance = [](float x) {
+    constexpr float sin_cos_error = 1.0f / 2048.0f;
+    const float c = std::abs(std::cos(x));
+    return sin_cos_error * (c + std::abs(std::sin(x))) /
+        (c * (c - sin_cos_error));
+  };
   for (const auto storage : {utils::kBuffer, utils::kTexture3D}) {
     for (const auto layout :
          {utils::kWidthPacked, utils::kHeightPacked, utils::kChannelsPacked}) {
@@ -4263,7 +4404,9 @@ TEST(VulkanComputeGraphTest, unary_preserves_shape_after_resize) {
               staging, output.data(), output.size(), vkapi::kFloat);
           for (size_t i = 0; i < data.size(); ++i) {
             EXPECT_NEAR(
-                output[i], use_tan ? std::tan(data[i]) : -data[i], 1e-5);
+                output[i],
+                use_tan ? std::tan(data[i]) : -data[i],
+                use_tan ? tan_tolerance(data[i]) : 1e-5);
           }
         }
       }

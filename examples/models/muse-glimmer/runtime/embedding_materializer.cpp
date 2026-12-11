@@ -7,6 +7,7 @@
  */
 #include <executorch/examples/models/muse-glimmer/runtime/embedding_materializer.h>
 #include <executorch/extension/tensor/tensor_ptr_maker.h>
+#include <algorithm>
 #include <cstring>
 
 namespace executorch::extension::llm {
@@ -74,35 +75,44 @@ runtime::Result<TensorPtr> MuseGlimmerMaterializer::materialize(
         : static_cast<const MuseGlimmerPreparedInput*>(
               std::get<batching::PreparedInputPtr>(input.payload).get());
     const auto* backing = prepared ? prepared->backing_.get() : nullptr;
-    for (size_t offset = input.offset; offset < input.offset + input.size;
-         ++offset, ++row) {
-      const size_t index = prepared ? prepared->start_ + offset : offset;
-      const bool image_row = backing && index >= backing->image_span_.offset &&
-          index - backing->image_span_.offset < backing->image_span_.size;
-      if (image_row) {
-        if (backing->image_embeddings_.empty()) {
-          if (!backing->image_)
-            return Error::InvalidProgram;
-          ET_ASSIGN_OR_RETURN(image, encode_image(*backing->image_));
+    size_t index = input.offset + (prepared ? prepared->start_ : 0);
+    const size_t end = index + input.size;
+    size_t image_index = 0;
+    while (index < end) {
+      while (backing && image_index < backing->images_.size()) {
+        const auto span = backing->images_[image_index].span;
+        if (index < span.offset + span.size)
+          break;
+        ++image_index;
+      }
+      const auto* slot = backing && image_index < backing->images_.size()
+          ? &backing->images_[image_index]
+          : nullptr;
+      if (slot && index >= slot->span.offset) {
+        if (auto* rgb = std::get_if<MuseGlimmerRGBImage>(&slot->data)) {
+          ET_ASSIGN_OR_RETURN(image, encode_image(*rgb));
           if (image.hidden_dim != spec_->hidden_dim ||
-              image.num_soft_tokens != backing->grid_.soft_tokens ||
-              image.embeddings.size() != backing->image_span_.size * hidden) {
+              image.num_soft_tokens != slot->grid.soft_tokens ||
+              image.embeddings.size() != slot->span.size * hidden) {
             return Error::InvalidProgram;
           }
-          backing->image_embeddings_ = std::move(image.embeddings);
-          backing->image_.reset();
+          slot->data = std::move(image.embeddings);
         }
-        const size_t source_row = index - backing->image_span_.offset;
+        const auto& embeddings = std::get<std::vector<uint16_t>>(slot->data);
+        const size_t source_row = index - slot->span.offset;
+        const size_t count =
+            std::min(end - index, slot->span.size - source_row);
         std::memcpy(
             destination + row * hidden,
-            backing->image_embeddings_.data() + source_row * hidden,
-            hidden * sizeof(uint16_t));
+            embeddings.data() + source_row * hidden,
+            count * hidden * sizeof(uint16_t));
+        index += count;
+        row += count;
       } else {
         const auto token = raw ? (**raw)[index] : (*backing->tokens_)[index];
-        if (token >= static_cast<uint64_t>(spec_->vocab_size))
-          return Error::InvalidArgument;
         text_tokens.push_back(static_cast<int64_t>(token));
-        text_rows.push_back(row);
+        text_rows.push_back(row++);
+        ++index;
       }
     }
   }

@@ -44,6 +44,13 @@ namespace executorch {
 namespace extension {
 
 namespace {
+/**
+ * Returns true if the value is an integer power of 2.
+ */
+static bool is_power_of_2(size_t value) {
+  return value > 0 && (value & ~(value - 1)) == value;
+}
+
 inline void* et_aligned_alloc(size_t size, std::align_val_t alignment) {
   // Use the nothrow form so allocation failure returns nullptr instead of
   // throwing std::bad_alloc. ExecuTorch is built exception-free and callers
@@ -54,6 +61,11 @@ inline void* et_aligned_alloc(size_t size, std::align_val_t alignment) {
 }
 
 inline void et_aligned_free(void* ptr, std::align_val_t alignment) {
+  // The aligned delete needs a power of 2 alignment, even for a null pointer.
+  ET_DCHECK_MSG(
+      is_power_of_2(static_cast<size_t>(alignment)),
+      "Alignment %zu is not a power of 2",
+      static_cast<size_t>(alignment));
   return ::operator delete(ptr, alignment);
 }
 
@@ -70,18 +82,22 @@ void FreeSegment(void* context, void* data, ET_UNUSED size_t size) {
       data,
       static_cast<std::align_val_t>(reinterpret_cast<uintptr_t>(context)));
 }
-/**
- * Returns true if the value is an integer power of 2.
- */
-static bool is_power_of_2(size_t value) {
-  return value > 0 && (value & ~(value - 1)) == value;
-}
+
+// Keeps the descriptor out of programs that the process starts.
+#if defined(O_CLOEXEC)
+constexpr int kCloseOnExec = O_CLOEXEC;
+#else
+constexpr int kCloseOnExec = 0;
+#endif
+constexpr int kOpenFlags = O_RDONLY | kCloseOnExec;
 } // namespace
 
 FileDataLoader::~FileDataLoader() {
-  // file_name_ can be nullptr if this instance was moved from, but freeing a
-  // null pointer is safe.
-  et_aligned_free(const_cast<char*>(file_name_), alignment_);
+  // A moved-from instance has no name and a zero alignment, which the aligned
+  // delete does not accept even for a null pointer.
+  if (file_name_ != nullptr) {
+    et_aligned_free(const_cast<char*>(file_name_), alignment_);
+  }
   // fd_ can be -1 if this instance was moved from, but closing a negative fd is
   // safe (though it will return an error).
   if (fd_ == -1) {
@@ -105,7 +121,7 @@ Result<FileDataLoader> FileDataLoader::from(
   // Use open() instead of fopen() to avoid the layer of buffering that
   // fopen() does. We will be reading large portions of the file in one shot,
   // so buffering does not help.
-  int fd = ::open(file_name, O_RDONLY);
+  int fd = ::open(file_name, kOpenFlags);
   if (fd < 0) {
     ET_LOG(
         Error, "Failed to open %s: %s (%d)", file_name, strerror(errno), errno);
@@ -234,7 +250,7 @@ ET_NODISCARD Error FileDataLoader::load_into(
   // Cannot use the standard dup() or fcntl() calls because the returned
   // duplicate will share the underlying file record and affect the original fd
   // when seeking on multiple threads simultaneously.
-  const auto dup_fd = ET_HAVE_PREAD ? fd_ : ::open(file_name_, O_RDONLY);
+  const auto dup_fd = ET_HAVE_PREAD ? fd_ : ::open(file_name_, kOpenFlags);
 
   while (needed > 0) {
     // Reads on macOS will fail with EINVAL if size > INT32_MAX.

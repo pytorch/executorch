@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <future>
 #include <limits>
 #include <thread>
 #include <type_traits>
@@ -724,6 +725,353 @@ TEST_F(CudaAllocatorNoPoolTest, CudaGraphStaysOffWithoutMemoryPools) {
   CudaGraphState state;
   EXPECT_FALSE(state.start_warmup());
   EXPECT_EQ(state.phase, CudaGraphPhase::Disabled);
+}
+
+namespace {
+// Takes nearly all free memory on the current device while it lives, so an
+// allocation can only succeed with memory given back.
+class FreeMemoryTaken {
+ public:
+  FreeMemoryTaken() {
+    size_t free = 0;
+    size_t total = 0;
+    EXPECT_EQ(cudaMemGetInfo(&free, &total), cudaSuccess);
+    for (size_t size = free; size >= (1u << 20);) {
+      void* block = nullptr;
+      if (cudaMalloc(&block, size) == cudaSuccess) {
+        blocks_.push_back(block);
+      } else {
+        (void)cudaGetLastError();
+        size /= 2;
+      }
+    }
+  }
+  ~FreeMemoryTaken() {
+    for (void* block : blocks_) {
+      EXPECT_EQ(cudaFree(block), cudaSuccess);
+    }
+  }
+
+ private:
+  std::vector<void*> blocks_;
+};
+
+void CUDART_CB wait_for_release(void* released) {
+  static_cast<std::shared_future<void>*>(released)->wait();
+}
+
+void CUDART_CB sleep_a_while(void*) {
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+}
+
+void CUDART_CB set_flag(void* flag) {
+  static_cast<std::atomic<bool>*>(flag)->store(true);
+}
+
+// Writes `ptr` on `stream` a while from now and then sets `done`, so only a
+// wait for the device makes the memory safe to hand out again.
+void write_later(
+    void* ptr,
+    size_t nbytes,
+    cudaStream_t stream,
+    std::atomic<bool>& done) {
+  EXPECT_EQ(cudaLaunchHostFunc(stream, sleep_a_while, nullptr), cudaSuccess);
+  EXPECT_EQ(cudaMemsetAsync(ptr, 0, nbytes, stream), cudaSuccess);
+  EXPECT_EQ(cudaLaunchHostFunc(stream, set_flag, &done), cudaSuccess);
+}
+} // namespace
+
+// Memory queued by deallocate_after_device_wait() may be all that is left. An
+// allocation that runs out waits for the device, frees it and tries once more,
+// on every allocation path.
+TEST_F(CudaAllocatorTest, FullDeviceTakesBackMemoryAfterDeviceWait) {
+  constexpr size_t kBytes = 64u << 20;
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(
+      cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+  for (const char* path :
+       {"allocate_async", "allocate_stream_ordered", "allocate"}) {
+    const std::string name = path;
+    auto queued = CudaAllocator::allocate_async(kBytes, 0, nullptr);
+    ASSERT_TRUE(queued.ok());
+    // Static, as write_later() may still set it after a failed check.
+    static std::atomic<bool> done;
+    done = false;
+    bool waited = false;
+    auto again = [&] {
+      const FreeMemoryTaken taken;
+      write_later(queued.get(), kBytes, stream, done);
+      CudaAllocator::deallocate_after_device_wait(queued.get(), 0);
+      auto allocation = name == "allocate_async"
+          ? CudaAllocator::allocate_async(kBytes, 0, nullptr)
+          : name == "allocate_stream_ordered"
+          ? CudaAllocator::allocate_stream_ordered(kBytes, 0, nullptr)
+          : CudaAllocator::instance().allocate(kBytes, 0);
+      // Read before `taken` frees its memory, which waits for the device.
+      waited = done.load();
+      return allocation;
+    }();
+    ASSERT_TRUE(again.ok()) << name << " did not take back the queued memory";
+    EXPECT_TRUE(waited) << name
+                        << " took back the memory before the work on it ended";
+    EXPECT_FALSE(CudaAllocator::has_memory_after_device_wait(0));
+    if (name == "allocate") {
+      CudaAllocator::instance().deallocate(again.get(), 0);
+    } else {
+      CudaAllocator::deallocate_async(again.get(), 0, nullptr);
+    }
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    CudaAllocator::release_cached_memory(-1);
+  }
+  ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+// A free pass takes the queued memory off the list before it waits for the
+// device, and frees it after. An allocation that runs out in between waits for
+// that pass instead of failing.
+TEST_F(CudaAllocatorTest, AllocationWaitsForAFreePassInProgress) {
+  constexpr size_t kBytes = 64u << 20;
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(
+      cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+  auto queued = CudaAllocator::allocate_async(kBytes, 0, nullptr);
+  ASSERT_TRUE(queued.ok());
+  auto again = [&] {
+    const FreeMemoryTaken taken;
+    CudaAllocator::deallocate_after_device_wait(queued.get(), 0);
+    std::promise<void> release;
+    std::shared_future<void> released = release.get_future().share();
+    // Keeps the pass in its device wait until released.
+    EXPECT_EQ(
+        cudaLaunchHostFunc(stream, wait_for_release, &released), cudaSuccess);
+    std::thread pass([] { (void)CudaAllocator::synchronize_device(0); });
+    while (CudaAllocator::has_memory_after_device_wait(0)) {
+      std::this_thread::yield();
+    }
+    std::thread releaser([&release] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(300));
+      release.set_value();
+    });
+    auto allocation = CudaAllocator::allocate_async(kBytes, 0, nullptr);
+    releaser.join();
+    pass.join();
+    return allocation;
+  }();
+  EXPECT_TRUE(again.ok()) << "the allocation did not wait for the free pass";
+  if (again.ok()) {
+    CudaAllocator::deallocate_async(again.get(), 0, nullptr);
+  }
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+// Each device has its own queue and free pass. A wait for device 1, and an
+// allocation there that runs out with nothing queued for it, do not wait for a
+// pass on device 0.
+TEST_F(CudaAllocatorTest, DeviceWaitDoesNotWaitForAPassOnAnotherDevice) {
+  if (device_count_ < 2) {
+    GTEST_SKIP() << "needs two CUDA devices";
+  }
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(
+      cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+  auto queued = CudaAllocator::allocate_async(1u << 20, 0, nullptr);
+  ASSERT_TRUE(queued.ok());
+  CudaAllocator::deallocate_after_device_wait(queued.get(), 0);
+  std::promise<void> release;
+  std::shared_future<void> released = release.get_future().share();
+  // Keeps the pass on device 0 in its device wait until released.
+  ASSERT_EQ(
+      cudaLaunchHostFunc(stream, wait_for_release, &released), cudaSuccess);
+  std::thread pass([] { (void)CudaAllocator::synchronize_device(0); });
+  while (CudaAllocator::has_memory_after_device_wait(0)) {
+    std::this_thread::yield();
+  }
+  auto on_device_1 = std::async(std::launch::async, [] {
+    const cudaError_t waited = CudaAllocator::synchronize_device(1);
+    EXPECT_EQ(cudaSetDevice(1), cudaSuccess);
+    auto too_big = CudaAllocator::allocate_async(size_t{1} << 40, 1, nullptr);
+    return waited == cudaSuccess && !too_big.ok();
+  });
+  const bool returned = on_device_1.wait_for(std::chrono::seconds(5)) ==
+      std::future_status::ready;
+  release.set_value();
+  pass.join();
+  EXPECT_TRUE(returned) << "device 1 waited for the pass on device 0";
+  EXPECT_TRUE(on_device_1.get());
+  ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+// A free pass with nothing queued frees nothing, so an allocation that runs out
+// meanwhile fails at once instead of waiting for that pass.
+TEST_F(CudaAllocatorTest, AllocationDoesNotWaitForAnEmptyFreePass) {
+  ASSERT_EQ(CudaAllocator::synchronize_device(0), cudaSuccess);
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(
+      cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+  std::promise<void> release;
+  std::shared_future<void> released = release.get_future().share();
+  // Keeps the pass in its device wait until released.
+  ASSERT_EQ(
+      cudaLaunchHostFunc(stream, wait_for_release, &released), cudaSuccess);
+  std::thread pass([] { (void)CudaAllocator::synchronize_device(0); });
+  // Nothing shows when the pass has begun its wait, so it gets time to.
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  auto too_big = std::async(std::launch::async, [] {
+    return CudaAllocator::instance().allocate(size_t{1} << 40, 0).ok();
+  });
+  const bool returned =
+      too_big.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+  release.set_value();
+  pass.join();
+  EXPECT_TRUE(returned)
+      << "the allocation waited for a pass that frees nothing";
+  EXPECT_FALSE(too_big.get());
+  ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+// While the allocating stream captures, an allocation that runs out does not
+// wait for the device, which would end the capture. A device wait that fails,
+// here because of the capture, keeps the queued memory queued.
+TEST_F(CudaAllocatorTest, CaptureKeepsQueuedMemoryQueued) {
+  ASSERT_EQ(CudaAllocator::synchronize_device(0), cudaSuccess);
+  auto queued = CudaAllocator::allocate_async(1u << 20, 0, nullptr);
+  ASSERT_TRUE(queued.ok());
+  CudaAllocator::deallocate_after_device_wait(queued.get(), 0);
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(
+      cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+  cudaGraph_t graph = nullptr;
+  {
+    executorch::extension::cuda::CallerStreamGuard caller(stream);
+    // Relaxed, so the cudaMalloc in allocate() may run during the capture.
+    ASSERT_EQ(
+        cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed),
+        cudaSuccess);
+    EXPECT_FALSE(CudaAllocator::instance().allocate(size_t{1} << 40, 0).ok());
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    EXPECT_EQ(cudaStreamIsCapturing(stream, &status), cudaSuccess);
+    EXPECT_EQ(status, cudaStreamCaptureStatusActive)
+        << "the allocation waited for the device during the capture";
+    EXPECT_NE(CudaAllocator::synchronize_device(0), cudaSuccess);
+    EXPECT_TRUE(CudaAllocator::has_memory_after_device_wait(0))
+        << "the failed device wait did not keep the queued memory";
+    (void)cudaStreamEndCapture(stream, &graph);
+  }
+  if (graph != nullptr) {
+    EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  }
+  (void)cudaGetLastError();
+  ASSERT_EQ(CudaAllocator::synchronize_device(0), cudaSuccess);
+  EXPECT_FALSE(CudaAllocator::has_memory_after_device_wait(0));
+  ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+// A pool free that fails after the device wait, here because a capture on a
+// blocking stream began meanwhile, keeps its memory queued for the next wait.
+// The wait itself succeeded, so it reports success.
+TEST_F(CudaAllocatorTest, RejectedFreeKeepsItsMemoryQueued) {
+  ASSERT_EQ(CudaAllocator::synchronize_device(0), cudaSuccess);
+  auto queued = CudaAllocator::allocate_async(1u << 20, 0, nullptr);
+  ASSERT_TRUE(queued.ok());
+  static cudaStream_t blocking = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&blocking), cudaSuccess);
+  // Freed in order, so the capture spans only the pool free.
+  static int begin = 0;
+  static int end = 0;
+  CudaAllocator::deallocate_after_device_wait(&begin, 0, [](void*) {
+    (void)cudaStreamBeginCapture(blocking, cudaStreamCaptureModeGlobal);
+  });
+  CudaAllocator::deallocate_after_device_wait(queued.get(), 0);
+  CudaAllocator::deallocate_after_device_wait(&end, 0, [](void*) {
+    cudaGraph_t graph = nullptr;
+    (void)cudaStreamEndCapture(blocking, &graph);
+    if (graph != nullptr) {
+      (void)cudaGraphDestroy(graph);
+    }
+  });
+  EXPECT_EQ(CudaAllocator::synchronize_device(0), cudaSuccess);
+  // Without memory pools the free is a cudaFree, which relaxed mode lets run
+  // during the capture, so there the block is released instead of queued.
+  cudaPointerAttributes attributes{};
+  ASSERT_EQ(cudaPointerGetAttributes(&attributes, queued.get()), cudaSuccess);
+  const bool rejected = attributes.type == cudaMemoryTypeDevice;
+  if (CudaAllocator::memory_pools_supported(0)) {
+    EXPECT_TRUE(rejected) << "the capture did not refuse the pool free";
+  }
+  EXPECT_EQ(CudaAllocator::has_memory_after_device_wait(0), rejected)
+      << (rejected ? "the rejected free lost its memory"
+                   : "the released block stayed queued");
+  ASSERT_EQ(CudaAllocator::synchronize_device(0), cudaSuccess);
+  EXPECT_FALSE(CudaAllocator::has_memory_after_device_wait(0));
+  ASSERT_EQ(cudaStreamDestroy(blocking), cudaSuccess);
+}
+
+// The frees run in relaxed capture mode, so a capture in global mode that
+// begins after the device wait, here from the first free, neither refuses a
+// free function nor ends because of it.
+TEST_F(CudaAllocatorTest, CaptureBegunAfterTheWaitLetsAFreeRun) {
+  ASSERT_EQ(CudaAllocator::synchronize_device(0), cudaSuccess);
+  static cudaStream_t stream = nullptr;
+  ASSERT_EQ(
+      cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+  void* block = nullptr;
+  ASSERT_EQ(cudaMalloc(&block, 1u << 20), cudaSuccess);
+  static int begin = 0;
+  static int end = 0;
+  static cudaError_t freed = cudaErrorUnknown;
+  static cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+  CudaAllocator::deallocate_after_device_wait(&begin, 0, [](void*) {
+    (void)cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
+  });
+  CudaAllocator::deallocate_after_device_wait(
+      block, 0, [](void* ptr) { freed = cudaFree(ptr); });
+  CudaAllocator::deallocate_after_device_wait(&end, 0, [](void*) {
+    (void)cudaStreamIsCapturing(stream, &status);
+    cudaGraph_t graph = nullptr;
+    (void)cudaStreamEndCapture(stream, &graph);
+    if (graph != nullptr) {
+      (void)cudaGraphDestroy(graph);
+    }
+  });
+  EXPECT_EQ(CudaAllocator::synchronize_device(0), cudaSuccess);
+  EXPECT_EQ(freed, cudaSuccess) << "the capture refused the free";
+  EXPECT_EQ(status, cudaStreamCaptureStatusActive)
+      << "the free ended the capture";
+  ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+// allocate_async() and allocate_stream_ordered() do not switch devices. With
+// device 0 current, one that runs out on device 1 waits for device 1, whose
+// queue holds the memory it can get back.
+TEST_F(CudaAllocatorTest, RetryWaitsForTheDeviceOfTheAllocation) {
+  if (device_count_ < 2) {
+    GTEST_SKIP() << "needs two CUDA devices";
+  }
+  ASSERT_EQ(cudaSetDevice(1), cudaSuccess);
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(
+      cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+  for (const bool stream_ordered : {false, true}) {
+    ASSERT_EQ(cudaSetDevice(1), cudaSuccess);
+    auto queued = CudaAllocator::allocate_async(1u << 20, 1, stream);
+    ASSERT_TRUE(queued.ok());
+    static std::atomic<bool> done;
+    done = false;
+    write_later(queued.get(), 1u << 20, stream, done);
+    CudaAllocator::deallocate_after_device_wait(queued.get(), 1);
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    const auto too_big = stream_ordered
+        ? CudaAllocator::allocate_stream_ordered(size_t{1} << 40, 1, stream)
+        : CudaAllocator::allocate_async(size_t{1} << 40, 1, stream);
+    EXPECT_FALSE(too_big.ok());
+    EXPECT_TRUE(done.load() && !CudaAllocator::has_memory_after_device_wait(1))
+        << (stream_ordered ? "allocate_stream_ordered" : "allocate_async")
+        << " did not wait for device 1";
+  }
+  ASSERT_EQ(cudaSetDevice(1), cudaSuccess);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+  ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
 }
 
 // The scratch path keeps working outside a capture on every device.

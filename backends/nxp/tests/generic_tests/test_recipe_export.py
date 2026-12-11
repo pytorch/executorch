@@ -201,6 +201,27 @@ class TestNeutronRecipeConfigFlags:
             tmp_path.iterdir()
         ), "No intermediate files written to intermediates_dir."
 
+        try:
+            from executorch.devtools.visualization.visualization_utils import (  # noqa F401
+                visualize_with_clusters,
+            )
+        except ImportError:
+            pytest.skip("The `model_explorer` package is required to dump the graph.")
+
+        assert (
+            tmp_path / "model_partitioned_0.json"
+        ).is_file(), "The partitioned graph was not written to intermediates_dir."
+
+    def test_no_intermediates_dir(self, tmp_path, monkeypatch):
+        """Without intermediates_dir, the partitioned graph is not written anywhere."""
+        monkeypatch.chdir(tmp_path)
+        model = SimpleCNN()
+        rc = NeutronRecipeConfig(INPUT_SHAPE)
+        _run_export(model, rc)
+        assert not list(
+            tmp_path.rglob("model_partitioned*.json")
+        ), "The partitioned graph was dumped even though intermediates_dir is not set."
+
     def test_fetch_constants_to_sram_flag(self, mocker):
         """fetch_constants_to_sram=True reaches the NeutronPartitioner used during export."""
         model = SimpleCNN()
@@ -221,6 +242,27 @@ class TestNeutronRecipeConfigFlags:
         ), "Expected exactly one NeutronPartitioner to be created."
         spec_map = {s.key: s.value.decode() for s in captured[0].delegation_spec[1]}
         assert spec_map["fetch_constants_to_sram"] == "True"
+
+    def test_use_sequencer_flag(self, mocker):
+        """use_sequencer=True reaches the NeutronPartitioner used during export."""
+        model = SimpleCNN()
+        rc = NeutronRecipeConfig(INPUT_SHAPE, use_sequencer=True)
+
+        captured = []
+        original_init = NeutronPartitioner.__init__
+
+        def capturing_init(self_, *args, **kwargs):
+            original_init(self_, *args, **kwargs)
+            captured.append(self_)
+
+        mocker.patch.object(NeutronPartitioner, "__init__", capturing_init)
+        _run_export(model, rc)
+
+        assert (
+            len(captured) == 1
+        ), "Expected exactly one NeutronPartitioner to be created."
+        spec_map = {s.key: s.value.decode() for s in captured[0].delegation_spec[1]}
+        assert spec_map["use_sequencer"] == "True"
 
     def test_use_profiling_flag(self, mocker):
         """use_profiling=True reaches the NeutronPartitioner used during export."""
@@ -480,15 +522,15 @@ def _run_qat_export(model, train_fn=None, recipe_type=NXPRecipeType.INT8_QAT_NEU
 # ---------------------------------------------------------------------------
 
 
-# Both QAT recipe types must reject a missing train_fn.
+# Both QAT recipe types must reject missing train_fn and missing calibration_inputs_fn.
 @pytest.mark.parametrize(
     "recipe_type",
     [NXPRecipeType.INT8_QAT_NEUTRON, NXPRecipeType.INT8_QAT_NO_DELEGATE],
     ids=lambda r: r.value,
 )
 def test__qat_requires_train_fn(recipe_type):
-    """Any QAT recipe raises ValueError when train_fn is absent from NeutronRecipeConfig."""
-    rc = NeutronRecipeConfig(INPUT_SHAPE)  # train_fn=None (default)
+    """Any QAT recipe raises ValueError when both train_fn and calibration_inputs_fn are absent."""
+    rc = NeutronRecipeConfig(INPUT_SHAPE)  # train_fn=None, calibration_inputs_fn=None
     with pytest.raises(ValueError, match="train_fn"):
         NXPRecipeProvider().create_recipe(recipe_type, neutron_recipe_config=rc)
 
@@ -548,6 +590,7 @@ class TestInt8QATNeutron:
         assert qr is not None
         assert qr.is_qat is True
         assert qr.train_fn is _noop_train_fn
+        assert qr.qat_export_in_eval_mode is True
         assert len(qr.quantizers) == 1
         assert recipe.lowering_recipe.partitioners is not None
         assert len(recipe.lowering_recipe.partitioners) == 1
