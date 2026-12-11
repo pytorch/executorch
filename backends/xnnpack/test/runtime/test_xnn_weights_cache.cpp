@@ -801,6 +801,75 @@ TEST_F(XNNWeightsCacheTest, MismatchedPackingNameStaysOutOfCacheFile) {
   ::unlink(cache_path.c_str());
 }
 
+TEST_F(XNNWeightsCacheTest, ConvertedCopyIsPackedUnderItsOwnName) {
+  // XNNPACK converts a weight it has no kernel for (a bf16 weight on a CPU
+  // without bf16 instructions, for example), reports the copy through
+  // alias_data, and packs the copy instead of the original.
+  XNNWeightsCache weight_cache;
+  xnn_weights_cache_t provider = weight_cache.get();
+  ASSERT_NE(provider->alias_data, nullptr);
+  weight_cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+  Result<const uint8_t*> weight = weight_cache.load_unpacked_data("weight");
+  ASSERT_EQ(weight.error(), Error::Ok);
+  std::vector<uint8_t> converted(2 * kSegmentSizes[0]);
+  ASSERT_EQ(
+      provider->alias_data(
+          provider->context,
+          converted.data(),
+          const_cast<uint8_t*>(weight.get())),
+      xnn_status_success);
+
+  xnn_weights_cache_look_up_key key{};
+  key.kernel = converted.data();
+  void* packed = provider->reserve_space(provider->context, converted.size());
+  ASSERT_NE(packed, nullptr);
+  ASSERT_NE(
+      provider->look_up_or_insert(
+          provider->context, &key, packed, converted.size()),
+      SIZE_MAX);
+  Result<std::vector<std::string>> names = weight_cache.finalize_for_runtime();
+  ASSERT_EQ(names.error(), Error::Ok);
+  EXPECT_EQ(names.get(), std::vector<std::string>{"weight.fp32"});
+}
+
+TEST_F(XNNWeightsCacheTest, UnnamedEntryOutlivesReleaseOfNamedEntries) {
+  XNNWeightsCache weight_cache;
+  xnn_weights_cache_t provider = weight_cache.get();
+  auto pack = [&](const void* kernel) {
+    xnn_weights_cache_look_up_key key{};
+    key.kernel = kernel;
+    void* packed = provider->reserve_space(provider->context, 64);
+    size_t offset =
+        provider->look_up_or_insert(provider->context, &key, packed, 64);
+    return std::make_pair(packed, offset);
+  };
+  auto pack_named_weight = [&]() {
+    weight_cache.initialize_for_runtime(
+        memory_allocator_.get(), data_map_.get());
+    Result<const uint8_t*> weight = weight_cache.load_unpacked_data("weight");
+    ASSERT_EQ(weight.error(), Error::Ok);
+    pack(weight.get());
+  };
+
+  // A runtime that packs a constant the cache has no name for.
+  weight_cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+  std::vector<uint8_t> unnamed_constant(64);
+  auto [unnamed, unnamed_offset] = pack(unnamed_constant.data());
+  ASSERT_EQ(weight_cache.finalize_for_runtime().error(), Error::Ok);
+
+  // Another runtime packs a named weight and is destroyed.
+  pack_named_weight();
+  Result<std::vector<std::string>> names = weight_cache.finalize_for_runtime();
+  ASSERT_EQ(names.error(), Error::Ok);
+  ASSERT_EQ(weight_cache.delete_packed_data(names.get()), Error::Ok);
+
+  // A third runtime must not take the slot the first one still reads.
+  pack_named_weight();
+  ASSERT_EQ(weight_cache.finalize_for_runtime().error(), Error::Ok);
+  EXPECT_EQ(
+      provider->offset_to_addr(provider->context, unnamed_offset), unnamed);
+}
+
 TEST_F(XNNWeightsCacheTest, TakenUnpackedDataSurvivesFinalize) {
   // XNNPACK does not pack every constant it is given: PReLU slopes, for one,
   // stay as the unpacked buffer the subgraph points at. Those buffers are taken

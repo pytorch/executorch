@@ -35,6 +35,16 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
   add_subdirectory(runtime/engine/ggml)
 endif()
 
+# The batching executor implements extension/llm/batching's executor seam.
+if(EXECUTORCH_BUILD_NATIVE AND TARGET extension_llm_batching_util)
+  add_subdirectory(llm/batching)
+endif()
+
+# The DFlash drafter, shared by the DFlash runner and speculative serving.
+if(EXECUTORCH_BUILD_NATIVE AND TARGET extension_llm_cache)
+  add_subdirectory(llm/dflash)
+endif()
+
 install(
   DIRECTORY runtime/
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/executorch/backends/native/runtime

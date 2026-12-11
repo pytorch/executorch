@@ -69,10 +69,45 @@ class OpNativeDropoutTest : public OperatorTest {
       mask_data[ii] = 0;
     }
   }
+
+  template <typename CTYPE, ScalarType DTYPE>
+  void test_dropout_scaling() {
+    TensorFactory<DTYPE> tf;
+    TensorFactory<ScalarType::Bool> tf_bool;
+    const std::vector<int32_t> sizes = {4, 6};
+    std::vector<CTYPE> in_data;
+    for (const auto ii : c10::irange(24)) {
+      in_data.push_back(CTYPE(4 * (ii + 1)));
+    }
+    Tensor in = tf.make(sizes, in_data);
+    Tensor out = tf.zeros(sizes);
+    Tensor mask = tf_bool.zeros(sizes);
+
+    for (const double prob : {0.2, 0.25, 0.5}) {
+      op_native_dropout_out(in, prob, true, out, mask);
+      const bool* const mask_data = mask.const_data_ptr<bool>();
+      // As in ATen, the scale is rounded to the dtype before the multiply;
+      // for 0.25 this changes some Half and BFloat16 results.
+      const CTYPE scale = CTYPE(1 / (1 - prob));
+      std::vector<CTYPE> expected_data;
+      for (const auto ii : c10::irange(in.numel())) {
+        expected_data.push_back(
+            mask_data[ii] ? CTYPE(in_data[ii] * scale) : CTYPE(0));
+      }
+      EXPECT_TENSOR_EQ(out, tf.make(sizes, expected_data));
+    }
+  }
 };
 
 TEST_F(OpNativeDropoutTest, Basic) {
 #define TEST_ENTRY(ctype, dtype) test_dropout<ctype, ScalarType::dtype>();
+  ET_FORALL_FLOATHBF16_TYPES(TEST_ENTRY);
+#undef TEST_ENTRY
+}
+
+TEST_F(OpNativeDropoutTest, KeptElementsAreScaled) {
+#define TEST_ENTRY(ctype, dtype) \
+  test_dropout_scaling<ctype, ScalarType::dtype>();
   ET_FORALL_FLOATHBF16_TYPES(TEST_ENTRY);
 #undef TEST_ENTRY
 }

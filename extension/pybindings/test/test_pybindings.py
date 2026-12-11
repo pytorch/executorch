@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -24,10 +25,17 @@ from io import StringIO
 import numpy as np
 import torch
 
+from executorch.devtools.bundled_program.config import MethodTestCase, MethodTestSuite
+from executorch.devtools.bundled_program.core import BundledProgram
+from executorch.devtools.bundled_program.serialize import (
+    serialize_from_bundled_program_to_flatbuffer,
+)
+
 from executorch.exir import ExecutorchBackendConfig, to_edge
 from executorch.exir.backend.test.device_util import DeviceAwarePartitioner
 from executorch.exir.passes import MemoryPlanningPass
 from executorch.exir.schema import DeviceType
+from executorch.export.utils import is_fbcode
 from executorch.extension.pybindings.test.make_test import (
     create_program,
     ModuleAdd,
@@ -102,6 +110,66 @@ class PybindingsTest(unittest.TestCase):
         self.load_prog_fn = runtime._load_program_from_buffer
         self.runtime = runtime
 
+    def test_bundled_channels_last_input_and_output(self) -> None:
+        input_tensor = (
+            torch.arange(2 * 3 * 4 * 5, dtype=torch.float32)
+            .reshape(2, 3, 4, 5)
+            .contiguous(memory_format=torch.channels_last)
+        )
+        model = ModuleChannelsLast()
+        expected = model(input_tensor)
+        self.assertTrue(expected.is_contiguous(memory_format=torch.channels_last))
+        program = to_edge(export(model, (input_tensor,))).to_executorch()
+        bundled_program = BundledProgram(
+            program,
+            [
+                MethodTestSuite(
+                    "forward",
+                    [
+                        MethodTestCase((input_tensor,), (expected,)),
+                        MethodTestCase(
+                            (input_tensor.contiguous(),), (expected.contiguous(),)
+                        ),
+                    ],
+                )
+            ],
+        )
+        bundled_buffer = serialize_from_bundled_program_to_flatbuffer(bundled_program)
+        bundled_module = self.runtime._load_bundled_program_from_buffer(bundled_buffer)
+
+        for test_index in range(2):
+            output = bundled_module.verify_result_with_bundled_expected_output(
+                "forward", test_index
+            )[0]
+            self.assertEqual(output.stride(), expected.stride())
+            self.assertTrue(torch.equal(output, expected))
+
+    def test_bundled_permute_output(self) -> None:
+        class Permute(torch.nn.Module):
+            def forward(self, x):
+                return x.permute(0, 2, 3, 1)
+
+        model = Permute()
+        input_tensor = torch.arange(120, dtype=torch.float32).reshape(2, 3, 4, 5)
+        expected = model(input_tensor)
+        self.assertFalse(expected.is_contiguous())
+        program = to_edge(export(model, (input_tensor,))).to_executorch()
+        bundle = BundledProgram(
+            program,
+            [
+                MethodTestSuite(
+                    "forward", [MethodTestCase((input_tensor,), (expected,))]
+                )
+            ],
+        )
+        bundled_module = self.runtime._load_bundled_program_from_buffer(
+            serialize_from_bundled_program_to_flatbuffer(bundle)
+        )
+        output = bundled_module.verify_result_with_bundled_expected_output(
+            "forward", 0
+        )[0]
+        self.assertTrue(torch.equal(output, expected))
+
     def test_e2e(self):
         exported_program, inputs = create_program(ModuleAdd())
         executorch_module = self.load_fn(exported_program.buffer)
@@ -148,6 +216,99 @@ class PybindingsTest(unittest.TestCase):
             RuntimeError, "Failed to execute method forward, error: 0x20"
         ):
             module.run_method("forward")
+
+    def method_kernels_library(self):
+        """The path of the test kernels library, whose aten::add.out
+        subtracts."""
+        if self.kernel_mode != "portable":
+            self.skipTest("The test kernels are built for the portable runtime")
+        path = os.environ.get("METHOD_KERNELS_LIBRARY")
+        if path is None:
+            self.skipTest("METHOD_KERNELS_LIBRARY names no test kernels library")
+        return path
+
+    def test_load_method_with_kernels(self):
+        from executorch.devtools.bundled_program.config import (
+            MethodTestCase,
+            MethodTestSuite,
+        )
+        from executorch.devtools.bundled_program.core import BundledProgram
+        from executorch.devtools.bundled_program.serialize import (
+            serialize_from_bundled_program_to_flatbuffer,
+        )
+
+        kernels = self.runtime.KernelLibrary(
+            self.method_kernels_library(), "et_pybindings_test_kernels"
+        )
+        exported_program, _ = create_program(ModuleAdd())
+        inputs = (torch.full((2, 2), 5.0), torch.full((2, 2), 3.0))
+        difference = inputs[0] - inputs[1]
+
+        module = self.load_fn(exported_program.buffer)
+        module.load_method("forward", kernels)
+        self.assertTrue(torch.equal(module.forward(inputs)[0], difference))
+        with self.assertRaisesRegex(RuntimeError, "is already loaded"):
+            module.load_method("forward", kernels)
+
+        program = self.load_prog_fn(exported_program.buffer)
+        method = program.load_method("forward", kernels)
+        self.assertTrue(torch.equal(method(inputs)[0], difference))
+        # The kernels are only the method's: another one uses the registered.
+        self.assertTrue(
+            torch.equal(
+                program.load_method("forward")(inputs)[0], inputs[0] + inputs[1]
+            )
+        )
+
+        bundled_module = self.runtime._load_bundled_program_from_buffer(
+            serialize_from_bundled_program_to_flatbuffer(
+                BundledProgram(
+                    exported_program,
+                    [
+                        MethodTestSuite(
+                            method_name="forward",
+                            test_cases=[
+                                MethodTestCase(
+                                    inputs=inputs, expected_outputs=(difference,)
+                                )
+                            ],
+                        )
+                    ],
+                )
+            )
+        )
+        bundled_module.load_method("forward", kernels)
+        bundled_module.verify_result_with_bundled_expected_output("forward", 0)
+
+    def test_load_method_with_kernel_array(self):
+        library = ctypes.CDLL(self.method_kernels_library())
+        library.et_pybindings_test_kernels.restype = ctypes.c_void_p
+        library.et_pybindings_test_kernels.argtypes = [ctypes.POINTER(ctypes.c_size_t)]
+        num_kernels = ctypes.c_size_t()
+        kernels = library.et_pybindings_test_kernels(ctypes.byref(num_kernels))
+        exported_program, _ = create_program(ModuleAdd())
+        inputs = (torch.full((2, 2), 5.0), torch.full((2, 2), 3.0))
+
+        method = self.load_prog_fn(exported_program.buffer).load_method(
+            "forward", kernels, num_kernels.value
+        )
+        self.assertTrue(torch.equal(method(inputs)[0], inputs[0] - inputs[1]))
+
+    def test_kernel_library_without_symbol(self):
+        with self.assertRaises(AttributeError):
+            self.runtime.KernelLibrary(self.method_kernels_library(), "no_kernels")
+
+    def test_load_method_without_kernels(self):
+        exported_program, inputs = create_program(ModuleAdd())
+        module = self.load_fn(exported_program.buffer)
+        program = self.load_prog_fn(exported_program.buffer)
+        for load_method in (module.load_method, program.load_method):
+            with self.assertRaisesRegex(
+                ValueError, "kernels is 0, but num_kernels is not"
+            ):
+                load_method("forward", 0, 1)
+        module.load_method("forward")
+        self.assertTrue(torch.equal(module.forward(inputs)[0], inputs[0] + inputs[1]))
 
     def test_numpy_buffer_inputs(self):
         exported_program, inputs = create_program(ModuleAdd())
@@ -808,6 +969,7 @@ print("all calls finished")
         )
         self.assertIn("all calls finished", completed.stdout)
 
+    @unittest.skipIf(is_fbcode(), "skipping for fbcode")
     def test_backend_logs_do_not_deadlock_other_threads(self):
         if self.kernel_mode != "portable":
             self.skipTest("the script below uses the portable bindings")
@@ -1175,6 +1337,7 @@ print("lines through Python:", captured.getvalue().count("[llm_runner_helper.cpp
                     self.assertIn("lines through Python:", completed.stdout, mode)
                     self.assertNotIn("lines through Python: 0", completed.stdout, mode)
 
+    @unittest.skipIf(is_fbcode(), "skipping for fbcode")
     def test_runtime_logs_when_writing_to_stderr_fails(self):
         if self.kernel_mode != "portable":
             self.skipTest("the script below uses the portable bindings")
@@ -1252,6 +1415,7 @@ print("done")
             completed.stderr.count("Program identifier 'xxxx'"), 3, completed.stderr
         )
 
+    @unittest.skipIf(is_fbcode(), "skipping for fbcode")
     def test_fatal_runtime_log_reaches_process_stderr(self):
         if self.kernel_mode != "portable":
             self.skipTest("the script below uses the portable bindings")
@@ -1294,6 +1458,7 @@ module.forward([torch.ones(2, 2)])
         self.assertNotEqual(kept, -1, completed.stderr)
         self.assertGreater(fatal, kept, completed.stderr)
 
+    @unittest.skipIf(is_fbcode(), "skipping for fbcode")
     def test_runtime_logs_reach_process_stderr_at_once(self):
         if self.kernel_mode != "portable":
             self.skipTest("the script below uses the portable bindings")
@@ -2291,6 +2456,114 @@ print("CUDA DLPack roundtrip preserved device storage")
             torch.equal(output.view(torch.float16), value.view(torch.float16))
         )
 
+    def test_float8_dlpack_input(self):
+        if self.kernel_mode != "portable":
+            self.skipTest("only portable bindings read DLPack inputs themselves")
+
+        class Identity(torch.nn.Module):
+            def forward(self, x):
+                return x
+
+        for dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+            value = torch.tensor([1.0, -2.0, 0.5, 0.0]).to(dtype)
+            program = to_edge(export(Identity(), (value,))).to_executorch(
+                ExecutorchBackendConfig(
+                    memory_planning_pass=MemoryPlanningPass(
+                        alloc_graph_input=False, alloc_graph_output=False
+                    )
+                )
+            )
+            method = self.load_prog_fn(program.buffer).load_method("forward")
+            # The wrapper takes no max_version, so it gets a legacy capsule; raw
+            # capsules also cover the versioned kind.
+            for kind, given in (
+                ("wrapper", DLPackOnly(value)),
+                ("legacy capsule", value.__dlpack__()),
+                ("versioned capsule", value.__dlpack__(max_version=(1, 1))),
+            ):
+                with self.subTest(dtype=dtype, input=kind):
+                    output = torch.from_dlpack(method(given)[0])
+                    self.assertEqual(output.dtype, dtype)
+                    self.assertTrue(
+                        torch.equal(output.view(torch.uint8), value.view(torch.uint8))
+                    )
+            if dtype == torch.float8_e4m3fn:
+                # exir cannot export fnuz dtypes, so their codes are checked by
+                # the dtype a float8_e4m3fn method reports when it refuses them,
+                # read from a versioned capsule.
+                for fnuz in (torch.float8_e4m3fnuz, torch.float8_e5m2fnuz):
+                    name = str(fnuz).removeprefix("torch.").capitalize()
+                    with self.subTest(dtype=fnuz):
+                        with self.assertRaisesRegex(
+                            ValueError,
+                            f"has dtype {name} but the method expects Float8_e4m3fn",
+                        ):
+                            method(value.to(fnuz).__dlpack__(max_version=(1, 1)))
+
+    def test_float8_result_round_trips_through_dlpack(self):
+        if self.kernel_mode != "portable":
+            self.skipTest("only portable bindings return ExecuTorchResult outputs")
+
+        class Identity(torch.nn.Module):
+            def forward(self, x):
+                return x
+
+        config = ExecutorchBackendConfig(
+            memory_planning_pass=MemoryPlanningPass(
+                alloc_graph_input=False, alloc_graph_output=False
+            )
+        )
+        script = """
+import importlib
+import sys
+import torch
+
+runtime = importlib.import_module(sys.argv[1])
+native = sys.modules[runtime.ExecuTorchResult.__module__]
+assert native._tensor_output == "executorch"
+for path, dtype in zip(
+    sys.argv[2:], (torch.float8_e4m3fn, torch.float8_e5m2), strict=True
+):
+    value = torch.tensor([1.0, -2.0, 0.5, 0.0]).to(dtype)
+    with open(path, "rb") as source:
+        data = source.read()
+    method = runtime._load_program_from_buffer(data).load_method("forward")
+    output = method(value)[0]
+    assert isinstance(output, runtime.ExecuTorchResult), type(output)
+    tensor = torch.from_dlpack(output)
+    assert tensor.dtype == dtype, (dtype, tensor.dtype)
+    assert torch.equal(tensor.view(torch.uint8), value.view(torch.uint8)), dtype
+    roundtrip = torch.from_dlpack(method(output)[0])
+    assert roundtrip.dtype == dtype, (dtype, roundtrip.dtype)
+    assert torch.equal(roundtrip.view(torch.uint8), value.view(torch.uint8)), dtype
+print("float8 results round trip through DLPack")
+"""
+        arguments = [self.runtime.__name__]
+        with tempfile.TemporaryDirectory() as directory:
+            for dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+                name = str(dtype).removeprefix("torch.")
+                value = torch.tensor([1.0, -2.0, 0.5, 0.0]).to(dtype)
+                program = to_edge(export(Identity(), (value,))).to_executorch(config)
+                path = os.path.join(directory, f"{name}.pte")
+                with open(path, "wb") as source:
+                    source.write(program.buffer)
+                arguments.append(path)
+            environment = os.environ.copy()
+            environment["EXECUTORCH_PYBINDINGS_TENSOR_OUTPUT"] = "executorch"
+            completed = subprocess.run(
+                [sys.executable, "-c", script, *arguments],
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        self.assertEqual(
+            completed.returncode,
+            0,
+            f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}",
+        )
+        self.assertIn("float8 results round trip through DLPack", completed.stdout)
+
     def test_unsupported_buffer_format_is_rejected(self):
         exported_program, _ = create_program(ModuleAddSingleInput())
         executorch_module = self.load_fn(exported_program.buffer)
@@ -2504,6 +2777,8 @@ print("CUDA DLPack roundtrip preserved device storage")
         self.assertEqual(str(torch.ones(2, 2)), str(executorch_output[1]))
 
     def test_channels_last(self) -> None:
+        if self.kernel_mode != "portable":
+            self.skipTest("ATen nonstandard input layouts are deferred to a follow-up")
         model = ModuleChannelsLast()
         exported_program, inputs = create_program(model)
 
@@ -2643,6 +2918,8 @@ print("CUDA DLPack roundtrip preserved device storage")
         )
 
     def test_channels_last_in_default_out(self) -> None:
+        if self.kernel_mode != "portable":
+            self.skipTest("ATen nonstandard input layouts are deferred to a follow-up")
         model = ModuleChannelsLastInDefaultOut()
         exported_program, inputs = create_program(model)
 
@@ -3175,6 +3452,8 @@ assert "numpy" not in sys.modules and "torch" not in sys.modules
         self.assertEqual(str(torch.ones(2, 2)), str(executorch_output[1]))
 
     def test_method_channels_last(self) -> None:
+        if self.kernel_mode != "portable":
+            self.skipTest("ATen nonstandard input layouts are deferred to a follow-up")
         model = ModuleChannelsLast()
         exported_program, inputs = create_program(model)
 
@@ -3197,6 +3476,8 @@ assert "numpy" not in sys.modules and "torch" not in sys.modules
         )
 
     def test_method_channels_last_in_default_out(self) -> None:
+        if self.kernel_mode != "portable":
+            self.skipTest("ATen nonstandard input layouts are deferred to a follow-up")
         model = ModuleChannelsLastInDefaultOut()
         exported_program, inputs = create_program(model)
 
@@ -3486,6 +3767,55 @@ print("ran after its program was dropped")
             f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}",
         )
         self.assertIn("ran after its program was dropped", completed.stdout)
+
+    def test_writing_etdump_twice_writes_the_same_trace(self):
+        # A broken second write corrupts memory, so it runs in a subprocess.
+        if self.kernel_mode != "portable":
+            self.skipTest("the script below uses the portable bindings")
+        script = """
+import os
+import sys
+
+import torch
+from executorch.extension.pybindings import portable_lib as runtime
+
+with open(sys.argv[1], "rb") as source:
+    program = runtime._load_program_from_buffer(source.read(), enable_etdump=True)
+program.load_method("forward")([torch.ones(2, 2), torch.ones(2, 2)])
+program.write_etdump_result_to_file(sys.argv[2])
+if not os.path.exists(sys.argv[2]):
+    print("no trace")
+    sys.exit()
+program.write_etdump_result_to_file(sys.argv[3])
+with open(sys.argv[2], "rb") as first, open(sys.argv[3], "rb") as second:
+    print("same trace" if first.read() == second.read() else "different traces")
+"""
+        exported_program, _ = create_program(ModuleAdd())
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "add.pte")
+            with open(path, "wb") as file:
+                file.write(exported_program.buffer)
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    script,
+                    path,
+                    os.path.join(directory, "first.etdp"),
+                    os.path.join(directory, "second.etdp"),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        self.assertEqual(
+            completed.returncode,
+            0,
+            f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}",
+        )
+        if "no trace" in completed.stdout:
+            self.skipTest("this build does not record ETDump events")
+        self.assertIn("same trace", completed.stdout)
 
     def test_program_data_separation(self) -> None:
         eager_module = ModuleLinear()

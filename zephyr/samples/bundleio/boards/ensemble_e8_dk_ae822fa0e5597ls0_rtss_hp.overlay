@@ -1,0 +1,37 @@
+/* Copyright 2026 Arm Limited and/or its affiliates.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+#include <zephyr/dt-bindings/memory-attr/memory-attr-arm.h>
+&soc {
+	ethosu0: ethosu55@400e1000 {
+		compatible = "arm,ethos-u";
+		reg = <0x400e1000 0x1000>;
+		interrupts = <55 0>;
+		interrupt-parent = <&nvic>;
+		secure-enable;
+		privilege-enable;
+		status = "okay";
+	};
+};
+/* These banks alias the striped SRAM partitions below. */
+&sram0 { status = "disabled"; };
+&sram1 { status = "disabled"; };
+/ {
+	chosen {
+		zephyr,sram = &dtcm;
+	};
+	scratch_memory: memory@3600000 {
+		compatible = "zephyr,memory-region", "mmio-sram";
+		zephyr,memory-region = "SAMPLE_SCRATCH";
+		zephyr,memory-attr = <DT_MEM_ARM_MPU_RAM>;
+		reg = <0x03600000 DT_SIZE_M(2)>;
+	};
+	bundle_memory: memory@3000000 {
+		compatible = "zephyr,memory-region", "mmio-sram";
+		zephyr,memory-region = "SAMPLE_BUNDLE_RAM";
+		zephyr,memory-attr = <DT_MEM_ARM_MPU_RAM>;
+		reg = <0x03000000 DT_SIZE_M(6)>;
+	};
+};

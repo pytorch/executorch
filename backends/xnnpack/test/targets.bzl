@@ -22,9 +22,6 @@ def define_common_targets():
     runtime.cxx_test(
         name = "xnnexecutor_test",
         srcs = ["runtime/test_xnnexecutor.cpp"],
-        fbcode_deps = [
-            third_party_dep("XNNPACK").replace(":XNNPACK", ":public-headers"),
-        ],
         deps = [
             third_party_dep("XNNPACK"),
             third_party_dep("FP16"),

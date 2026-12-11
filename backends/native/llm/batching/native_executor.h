@@ -1,0 +1,185 @@
+// Copyright (c) Meta Platforms, Inc. and affiliates.
+// All rights reserved.
+//
+// This source code is licensed under the BSD-style license found in the
+// LICENSE file in the root directory of this source tree.
+
+#pragma once
+
+// A batching Executor for a native-backend .ptn: the native counterpart of
+// extension/llm/batching's ModuleExecutor. The package must be exported with
+// an off-graph KV cache and selected logits (export_hf_llm.py --offgraph_cache
+// --logits_to_keep selected), so its method takes tokens [1, T], positions [T]
+// and the token indices [K] whose logits [1, K, vocab] it returns. A session is
+// one sequence of the engine's batched KV cache, a batch is one or more
+// forwards carrying every input's tokens on a single axis, and a clone shares
+// its source's cells.
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include <executorch/backends/native/runtime/Imports.h>
+#include <executorch/backends/native/runtime/engine/Engine.h>
+#include <executorch/backends/native/runtime/graph/ScalarType.h>
+#include <executorch/extension/llm/batching/executor.h>
+#include <executorch/extension/llm/batching/speculative/speculative.h>
+#include <executorch/extension/llm/cache/cache.h>
+#include <executorch/runtime/core/result.h>
+
+namespace ptn {
+
+// The rows of a tap output of `sizes` whose rows are `width` values: the
+// product of its leading dims, or -1 when its last dim is not `width`, a dim
+// is negative or the product overflows.
+int64_t tap_output_rows(const std::vector<int64_t>& sizes, int64_t width);
+
+class NativeTapRows final
+    : public executorch::extension::llm::batching::speculative::TapRows {
+ public:
+  size_t rows() const override {
+    return rows_;
+  }
+  size_t row_elements() const {
+    return row_elements_;
+  }
+  std::shared_ptr<const RowsBuffer> buffer() const {
+    return buffer_;
+  }
+  const std::vector<float>& host_rows() const {
+    return host_rows_;
+  }
+
+ private:
+  friend class NativeExecutor;
+  size_t rows_ = 0;
+  size_t row_elements_ = 0;
+  std::shared_ptr<RowsBuffer> buffer_;
+  std::vector<float> host_rows_;
+};
+
+struct NativeExecutorConfig {
+  std::string model_path;
+  // Creates the engine host that runs the method.
+  std::function<std::unique_ptr<EngineHost>()> make_host;
+  // CacheFactory backend id of that engine's caches, whose kind::kBatched
+  // builder must be registered, e.g. kGgmlCacheBackendId.
+  std::string cache_backend_id;
+  int max_sessions = 1;
+  // Zero uses the package's context length.
+  int max_session_tokens = 0;
+  // nullopt uses the engine host's default; omitted keeps the caller's
+  // historical FP32 storage.
+  std::optional<ScalarType> kv_dtype = ScalarType::Float;
+  std::string method = "forward";
+  EngineExecutionPolicy execution_policy = {};
+  // Optional llm annotation names in concatenation order, not SSA names.
+  std::vector<std::string> tap_names;
+  // Test override to exercise host copies; ggml uses RowsBuffer by default.
+  bool taps_on_host = false;
+  // Empty keeps every layer in kv_dtype; otherwise one format per layer.
+  std::vector<executorch::extension::llm::cache::KVStorage> layer_storage;
+  executorch::extension::llm::cache::KVQuantImpl kv_quant_impl =
+      executorch::extension::llm::cache::KVQuantImpl::Auto;
+};
+
+class NativeExecutor final
+    : public executorch::extension::llm::batching::Executor,
+      public executorch::extension::llm::batching::speculative::
+          SpeculativeTarget {
+ public:
+  // Loads the package and builds a cache holding every session's context;
+  // its storage grows with the cells in use. Returns an error for a package
+  // without an off-graph cache or selected logits, unusable limits, or a
+  // cache backend without a batched builder.
+  static executorch::runtime::Result<std::unique_ptr<NativeExecutor>> create(
+      NativeExecutorConfig config);
+  ~NativeExecutor() override;
+
+  int32_t vocab_size() const override;
+  executorch::extension::llm::batching::Position max_session_tokens()
+      const override;
+
+  // Compiles the method once, with serialized access. Later calls return the
+  // first result, including failure, without recompiling.
+  bool initialize() override;
+  // The widest forward the method takes; a wider batch runs as several.
+  size_t preferred_batch_tokens() const override;
+  std::optional<executorch::extension::llm::batching::SessionId> open_session()
+      override;
+  void close_session(
+      executorch::extension::llm::batching::SessionId session) override;
+  std::optional<executorch::extension::llm::batching::SessionId> clone(
+      executorch::extension::llm::batching::SessionId source,
+      executorch::extension::llm::batching::Position upto) override;
+  void set_sampling(
+      executorch::extension::llm::batching::SessionId session,
+      const executorch::extension::llm::batching::SamplingParams& params,
+      std::optional<uint64_t> seed) override;
+  bool execute(
+      const executorch::extension::llm::batching::BatchInput& batch,
+      executorch::extension::llm::batching::BatchOutput& out) override;
+
+  // SpeculativeTarget keeps physical cache IDs and engine handles private.
+  executorch::extension::llm::batching::Executor& executor() override;
+  bool check(
+      const executorch::extension::llm::batching::BatchInput& batch,
+      executorch::extension::llm::batching::speculative::TargetPlan& plan)
+      const override;
+  bool apply(
+      const executorch::extension::llm::batching::speculative::TargetPlan& plan)
+      override;
+  bool run(
+      const executorch::extension::llm::batching::BatchInput& batch,
+      executorch::extension::llm::batching::BatchOutput& out,
+      executorch::extension::llm::batching::speculative::TapLease& lease)
+      override;
+  bool verify(
+      const std::vector<
+          executorch::extension::llm::batching::speculative::VerifyOwner>&
+          owners,
+      executorch::extension::llm::batching::speculative::VerifyResult& out)
+      override;
+  bool commit(
+      executorch::extension::llm::batching::SessionId sid,
+      const std::vector<int32_t>& path) override;
+  executorch::extension::llm::batching::Position frontier(
+      executorch::extension::llm::batching::SessionId sid) const override;
+  size_t max_step_rows() const override;
+
+  // Native pairing API: create the drafter on the same host, using only
+  // those loaded constants the engine proves identical to the draft's.
+  EngineHost& engine_host() const;
+  // Whether tap rows come back in host memory rather than in a rows buffer
+  // on the engine's device. initialize() decides it once, from the config's
+  // taps_on_host and whether the engine has rows buffers; before that, the
+  // config's taps_on_host.
+  bool taps_on_host() const;
+  std::optional<std::string> annotated_weight(const std::string& name) const;
+  // The base package and method a draft imports constants from.
+  ImportBase import_base() const;
+  SharedConstantCandidates export_constants(
+      std::vector<ShareCandidate> keys) const;
+
+ private:
+  bool verify_impl(
+      const std::vector<
+          executorch::extension::llm::batching::speculative::VerifyOwner>&
+          owners,
+      std::vector<float>& logits,
+      executorch::extension::llm::batching::speculative::VerifyResult& out);
+  bool run_impl(
+      const executorch::extension::llm::batching::BatchInput& batch,
+      executorch::extension::llm::batching::BatchOutput& out,
+      executorch::extension::llm::batching::speculative::TapLease* lease);
+  struct State;
+  explicit NativeExecutor(std::unique_ptr<State> state);
+
+  std::unique_ptr<State> state_;
+};
+
+} // namespace ptn

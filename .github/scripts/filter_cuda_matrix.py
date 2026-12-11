@@ -48,20 +48,15 @@ DISABLED_PYTHON_VERSIONS: List[str] = ["3.13t", "3.14t", "3.15t"]
 #
 #   cu132   the floor, the generator's stable choice, the default for accelerator consumers,
 #           and a current TensorRT build target
-#   cu134   the newest, which consumers building against the latest CUDA need
+#   cu134   consumers pinned to the CUDA 13.4 PyTorch variant
+#   cu135   the newest, which consumers building against the latest CUDA need
 #
 # Skip wholly absent trains so an upstream removal cannot block the remaining releases.
 # Offered trains must still cover every supported Python version.
 #
-# cu130 is not published. PyTorch keeps it on its nightly builds only as a temporary hold for
-# other projects, and its release-candidate builds do not carry it, so a release would have
-# no cu130 train even while nightlies do.
-#
 # cu132 is included because omitting it would leave a published consumer row with no
-# ExecuTorch wheel to pair with. It is executable on a device one minor behind, since CUDA
-# minor versions are compatible, so a cu132 wheel has been run end to end on a CUDA 13.0
-# device. The packaging properties are checked on every row regardless.
-SUPPORTED_CUDA_VERSIONS: List[str] = ["cu132", "cu134"]
+# ExecuTorch wheel to pair with. The packaging properties are checked on every row regardless.
+SUPPORTED_CUDA_VERSIONS: List[str] = ["cu132", "cu134", "cu135"]
 
 # Python versions to publish, stated rather than derived for the same reason the CUDA
 # versions are. Deriving them from the rows that survived the filter made the release

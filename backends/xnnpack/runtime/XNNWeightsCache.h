@@ -287,10 +287,10 @@ class XNNWeightsCache {
   void full_unload();
   size_t insert_unnamed(size_t offset, size_t size, uint32_t seed);
   // Runtime Allocator used to reserve memory for packed weights
-  MemoryAllocator* runtime_allocator_;
+  MemoryAllocator* runtime_allocator_{nullptr};
 
   // Named Data Map used to load named data
-  const NamedDataMap* named_data_map_;
+  const NamedDataMap* named_data_map_{nullptr};
 
   // Map of unpacked pointers to the data name
   std::unordered_map<const void*, std::string> unpacked_data_to_name_;
@@ -312,10 +312,11 @@ class XNNWeightsCache {
       packed_pointer_to_container_;
   // Vector hodling list of unpacked freeable buffers
   std::vector<FreeableBuffer> unpacked_data_;
-  // xnnpack's weight cache provider
-  xnn_weights_cache_provider weights_cache_;
+  // xnnpack's weight cache provider. Value-initialized so that a callback
+  // added to it in a newer XNNPACK stays null until this class sets it.
+  xnn_weights_cache_provider weights_cache_{};
   // whether or not the weight cache is finalized
-  bool is_finalized_;
+  bool is_finalized_{false};
 
   // File-backed mmap for packed weights. When packed_cache_path_ is set,
   // reserve_space() allocates from this mmap'd file instead of heap.
@@ -399,6 +400,9 @@ class XNNWeightsCache {
   static void* offset_to_addr(XNNWeightsCache* context, size_t offset);
 
   static enum xnn_status delete_cache(XNNWeightsCache* context);
+
+  static enum xnn_status
+  alias_data(XNNWeightsCache* context, void* alias, void* original);
 };
 
 } // namespace delegate
