@@ -2168,7 +2168,8 @@ jobs:
         ctest --test-dir cmake-out/backends/vulkan/test/custom_ops --output-on-failure
 
         # "Classic" Operator tests
-        PYTHON_EXECUTABLE=python bash backends/vulkan/test/scripts/test_op.sh --build
+        PYTHON_EXECUTABLE=python bash backends/vulkan/test/scripts/test_op.sh --build vulkan_cat_test
+        bash backends/vulkan/test/scripts/test_op.sh vulkan_cat_storage_test
         # TODO(ssjia): figure out how to run custom op tests in CI. Currently, they are
         # failing due to to the libstdc++.so.6 installed with conda not supporting
         # GLIBCXX_3.4.30. These tests are still run in Meta internal CI.
@@ -2176,6 +2177,7 @@ jobs:
 
         # Run e2e testing for selected operators. More operators will be tested via this
         # route in the future.
+        python -m unittest backends/vulkan/test/test_vulkan_delegate.py -k "*backend_cat*"
         python -m unittest backends/vulkan/test/test_vulkan_delegate.py -k "*pt2e*"
         python -m unittest backends/vulkan/test/test_vulkan_delegate.py -k "*torchao*"
         python -m unittest backends/vulkan/test/test_vulkan_graph_builder.py
