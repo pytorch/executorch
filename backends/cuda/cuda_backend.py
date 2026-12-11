@@ -42,6 +42,7 @@ from executorch.backends.cuda.passes.lower_offgraph_kv import (
     CheckOffGraphKVStepWidthPass,
     LowerOffGraphKVPass,
     OFFGRAPH_KV_COMPILE_SPEC,
+    OFFGRAPH_KV_FQN_PREFIX,
     OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC,
     PACKED_LAYOUTS,
     parse_offgraph_kv_manifest,
@@ -61,6 +62,7 @@ from executorch.backends.cuda.passes.replace_masked_copy_with_where import (
 )
 from executorch.backends.cuda.target_smem import target_smem_context
 from executorch.backends.cuda.triton.kernels import triton_mutation_cache
+from executorch.backends.cuda.triton.kernels.sdpa import AUTOTUNE_MAX_KV_LEN
 from executorch.backends.cuda.triton.measured_routing import (
     ApplyChoicesPass,
     MeasureChoicesPass,
@@ -77,8 +79,14 @@ from executorch.exir.passes.replace_complex_with_real_pass import (
     ReplaceComplexWithRealPass,
 )
 from torch._decomp import decomposition_table
+from torch._inductor.custom_graph_pass import (
+    CustomGraphPass,
+    get_custom_graph_passes,
+    get_hash_for_files,
+)
 from torch._inductor.decomposition import conv1d_to_conv2d
 from torch._prims_common import suggest_memory_format
+from torch._subclasses.fake_tensor import FakeTensor
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.nn.attention import SDPBackend
@@ -676,13 +684,22 @@ def _compile_time_cpu_clones(target_device: torch.device):  # noqa: C901
         # `triton_heuristics.py` (clones for benchmark — must stay on GPU for
         # Triton). Discriminate by caller frame so we only force CPU clones for
         # the buffer-lifting path.
-        caller = sys._getframe(1).f_code.co_name
-        if caller == "_unlift_graph":
+        caller = sys._getframe(1)
+        if caller.f_code.co_name == "_unlift_graph":
             # KV-cache buffers are emptied (storage resize_(0)) by the low-memory
             # device move so they never occupy GPU memory during compile. Their
             # content is all zeros, so re-synthesize zeros (on CPU, strides
-            # preserved) instead of cloning the now-empty storage.
+            # preserved) instead of cloning the now-empty storage. Off-graph
+            # KV storage is the runtime's: never serialized nor read, only its
+            # size, which the program records. So it gets an allocation that
+            # is never touched, which costs no memory at its declared capacity.
             if _is_emptied(x):
+                if caller.f_locals.get("buffer_name", "").startswith(
+                    OFFGRAPH_KV_FQN_PREFIX
+                ):
+                    return torch.empty_strided(
+                        x.shape, x.stride(), dtype=x.dtype, device="cpu"
+                    )
                 return _full_zeros_preserving_strides(x, "cpu")
             return orig_clone(x).cpu()
         return orig_clone(x)
@@ -747,6 +764,205 @@ def _compile_time_cpu_clones(target_device: torch.device):  # noqa: C901
         _codecache.TensorProperties = orig_tensor_properties
         _codecache.determine_aoti_mmap_flags = orig_determine_aoti_mmap_flags
         _Autotuner.run = orig_autotuner_run
+
+
+class _SetOffGraphKVFakeStorageSize(CustomGraphPass):
+    def __call__(self, graph: torch.fx.Graph) -> None:
+        for node in graph.find_nodes(op="get_attr"):
+            if not isinstance(node.target, str) or not node.target.startswith(
+                OFFGRAPH_KV_FQN_PREFIX
+            ):
+                continue
+            value = node.meta.get("val")
+            if not (
+                isinstance(value, FakeTensor)
+                and value.layout == torch.strided
+                and value.is_contiguous()
+                and value.storage_offset() == 0
+            ):
+                continue
+            storage = value.untyped_storage()
+            nbytes = value.numel() * value.element_size()
+            if (
+                storage.device.type == "meta"
+                and storage.nbytes() == 0
+                and isinstance(nbytes, int)
+                and nbytes > 0
+            ):
+                # Reinplacing compares the storage spans of the input and its
+                # functional result. Declare the logical span on meta storage
+                # only, preserving alias identity without allocating KV bytes.
+                storage.resize_(nbytes)
+
+    def uuid(self) -> bytes:
+        return get_hash_for_files((__file__,))
+
+
+def _offgraph_kv_storage(node) -> Optional[torch.Tensor]:
+    """The runtime-owned off-graph KV storage a kernel argument views, if any:
+    a [1, rows, ...] constant ``LowerOffGraphKVPass`` declared without bytes."""
+    from torch._inductor import ir
+    from torch._inductor.virtualized import V
+
+    while True:
+        if isinstance(node, (ir.MutableBox, ir.BaseView)):
+            node = node.data
+        elif isinstance(node, ir.Buffer) and isinstance(
+            node.layout, ir.MutationLayoutSHOULDREMOVE
+        ):
+            node = node.layout.target
+        elif isinstance(node, ir.Buffer) and isinstance(
+            node.layout, ir.NonOwningLayout
+        ):
+            node = node.layout.view
+        else:
+            break
+    if not isinstance(node, ir.ConstantBuffer):
+        return None
+    name = node.get_name()
+    value = V.graph.constants.get(name)
+    fqn = V.graph.allocated_constant_name.get(name, "")
+    if (
+        value is None
+        or not fqn.startswith(OFFGRAPH_KV_FQN_PREFIX)
+        or value.untyped_storage().nbytes() != 0
+        or value.shape[0] != 1
+    ):
+        return None
+    return value
+
+
+def _bounded_example_size(size, stride, offset, itemsize, storage) -> list[int]:
+    """``size`` with the outermost (largest-stride) dimension cut so the view
+    stays within the first AUTOTUNE_MAX_KV_LEN rows of ``storage``. The rows are
+    storage rows: in the batched-sequence layout those are slots (positions x
+    columns), so each column's view holds fewer positions. Batched-sequence
+    attention (``triton::sdpa_varlen``) never reads such a view at a KV length
+    from the scenarios below: it times its tiles on tensors of its own
+    (``_timing_step`` in sdpa_varlen.py) and otherwise runs on zero-length
+    segments."""
+    rows = min(storage.shape[1], AUTOTUNE_MAX_KV_LEN)
+    elements = rows * storage.stride(1) * storage.element_size() // itemsize
+    dims = [d for d, s in enumerate(size) if s > 1 and stride[d] > 0]
+    if not dims:
+        return list(size)
+    outer = max(dims, key=lambda d: stride[d])
+    inner_extent = offset + sum(
+        (s - 1) * t for d, (s, t) in enumerate(zip(size, stride)) if d != outer
+    )
+    fit = max(1, (elements - 1 - inner_extent) // stride[outer] + 1)
+    return [min(s, fit) if d == outer else s for d, s in enumerate(size)]
+
+
+def _reject_offgraph_kv_storage_copy(node, bounded_storages) -> None:
+    from torch._inductor import ir
+    from torch._inductor.virtualized import V
+
+    while isinstance(node, (ir.MutableBox, ir.BaseView)):
+        node = node.data
+    if not isinstance(node, ir.Buffer) or isinstance(node, ir.ConstantBuffer):
+        return
+    graph = V.graph
+    cached = bounded_storages.get(id(graph))
+    if cached is None or cached[0] is not graph:
+        fqns = {}
+        for name, value in graph.constants.items():
+            fqn = graph.allocated_constant_name.get(name, "")
+            if (
+                fqn.startswith(OFFGRAPH_KV_FQN_PREFIX)
+                and value.untyped_storage().nbytes() == 0
+                and value.dim() > 1
+                and value.shape[1] > AUTOTUNE_MAX_KV_LEN
+            ):
+                fqns[value.numel() * value.element_size()] = fqn
+        cached = bounded_storages[id(graph)] = (graph, fqns)
+    numel = graph.sizevars.optimization_hint(node.get_numel())
+    fqn = cached[1].get(numel * node.get_dtype().itemsize)
+    if fqn is not None:
+        raise RuntimeError(
+            f"Inductor copies the off-graph KV storage {fqn} into "
+            f"{node.get_name()}. The runtime binds only the rows written so "
+            "far, so the program must write the storage in place."
+        )
+
+
+@contextlib.contextmanager
+def _bounded_offgraph_kv_autotune_storage():
+    """Autotune over the first rows of the off-graph KV storage, not all of it.
+
+    ``LowerOffGraphKVPass`` declares each layer's storage at its maximum
+    capacity (up to a million rows) and the runtime backs it with only the rows
+    written so far. AOTI's compile-time autotune fabricates a random tensor of
+    the declared size for every kernel argument viewing a constant (and copies
+    of the ones a kernel writes), so the compile's memory grew with the declared
+    capacity. No kernel reads past the KV length it is given, the autotune
+    scenarios stop that length at AUTOTUNE_MAX_KV_LEN (sdpa.py), and
+    autotuning's integer inputs are zeros, so every write lands in the first
+    rows. The example tensors of the storage therefore keep its strides and
+    stop at AUTOTUNE_MAX_KV_LEN rows; the generated program is unchanged.
+
+    That holds only while the program writes the storage in place, which the
+    runtime requires anyway. A buffer of the storage's declared byte size is a
+    copy of it, which would read past the bounded example (an illegal memory
+    access), so it is rejected with an error instead.
+    """
+    from torch._inductor import ir
+    from torch._inductor.codegen import wrapper
+    from torch._inductor.virtualized import V
+
+    codegen = wrapper.PythonWrapperCodegen
+    orig_storage_arg = codegen._get_autotune_storage_arg
+    orig_example = codegen.generate_example_arg_value
+    bounded_storages = {}
+
+    def storage_arg(buf, raw_arg):
+        # A view of the storage gets its own bounded tensor below rather than
+        # an as_strided view of a fabricated full-size one.
+        if _offgraph_kv_storage(buf) is not None:
+            return None
+        return orig_storage_arg(buf, raw_arg)
+
+    def example_arg_value(self, arg, arg_type, raw_arg=None, **kwargs):
+        node = None
+        if isinstance(arg_type, torch.dtype) and not isinstance(
+            raw_arg, ir.TMADescriptor
+        ):
+            node = self._get_tensor_arg_ir_node(arg, raw_arg)
+        storage = None if node is None else _offgraph_kv_storage(node)
+        if storage is None:
+            if node is not None:
+                _reject_offgraph_kv_storage_copy(node, bounded_storages)
+            return orig_example(self, arg, arg_type, raw_arg, **kwargs)
+        if self.args_to_buffers.get(arg):
+            name = arg
+        else:
+            name = f"tmp_arg_{self.kernel_autotune_tmp_arg_idx}"
+            self.kernel_autotune_tmp_arg_idx += 1
+        sizevars = V.graph.sizevars
+        stride = sizevars.optimization_hints(node.get_stride())
+        offset = sizevars.optimization_hint(node.get_layout().offset)
+        dtype = node.get_dtype()
+        size = _bounded_example_size(
+            sizevars.optimization_hints(node.get_size()),
+            stride,
+            offset,
+            dtype.itemsize,
+            storage,
+        )
+        device = wrapper.coor_device_str(node.get_device())
+        self.kernel_autotune_calls.writeline(
+            f"{name} = generate_example_value({size}, {list(stride)}, "
+            f"'{device}', {dtype}, {offset})"
+        )
+        return name
+
+    codegen._get_autotune_storage_arg = staticmethod(storage_arg)
+    codegen.generate_example_arg_value = example_arg_value
+    try:
+        yield
+    finally:
+        codegen._get_autotune_storage_arg = staticmethod(orig_storage_arg)
+        codegen.generate_example_arg_value = orig_example
 
 
 def _is_kv_buffer(name, v) -> bool:
@@ -1798,11 +2014,12 @@ class CudaBackend(AotiBackend, BackendDetails):
                 low_memory_mode = mode
             elif spec.key == CUDA_GRAPH_AUTOTUNE_TIMING_COMPILE_SPEC:
                 cuda_graph_autotune_timing = _on_off_compile_spec_value(spec)
-        packed_layout = any(
-            spec.key == OFFGRAPH_KV_COMPILE_SPEC
-            and parse_offgraph_kv_manifest(spec.value)["layout"] in PACKED_LAYOUTS
+        layouts = [
+            parse_offgraph_kv_manifest(spec.value)["layout"]
             for spec in compile_specs or []
-        )
+            if spec.key == OFFGRAPH_KV_COMPILE_SPEC
+        ]
+        packed_layout = any(layout in PACKED_LAYOUTS for layout in layouts)
 
         @contextlib.contextmanager
         def _combined():
@@ -1866,6 +2083,20 @@ class CudaBackend(AotiBackend, BackendDetails):
                     stack.enter_context(
                         cuda_graph_timing(offload=_moved_program_tensors)
                     )
+                if layouts:
+                    config = torch._inductor.config
+                    pre_passes = get_custom_graph_passes(
+                        config.post_grad_custom_pre_pass
+                    )
+                    stack.enter_context(
+                        config.patch(
+                            post_grad_custom_pre_pass=(
+                                _SetOffGraphKVFakeStorageSize(),
+                                *pre_passes,
+                            )
+                        )
+                    )
+                    stack.enter_context(_bounded_offgraph_kv_autotune_storage())
                 if packed_layout:
                     # A packed layout's step buffers are constants the graph
                     # only reads, while the runtime rewrites them before every

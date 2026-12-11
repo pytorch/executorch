@@ -9,6 +9,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include <ggml.h>
@@ -57,5 +58,15 @@ ggml_tensor* new_tensor(
     const std::vector<int64_t>& sizes);
 
 std::vector<uint8_t> narrow_to_int32(ByteSpan bytes);
+
+// ggml_set_rows of `values` into `dst` at `index`. More than 2^32 - 1 values
+// throw std::runtime_error naming `what`: the CUDA and HIP kernels index the
+// values in 32 bits, and every device refuses alike.
+ggml_tensor* set_rows_checked(
+    ggml_context* ctx,
+    ggml_tensor* dst,
+    ggml_tensor* values,
+    ggml_tensor* index,
+    const std::string& what);
 
 } // namespace ptn::ggml_detail

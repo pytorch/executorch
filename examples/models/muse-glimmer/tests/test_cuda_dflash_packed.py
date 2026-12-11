@@ -36,7 +36,11 @@ from executorch.examples.models.muse_glimmer.source_transformations.cuda import 
     enable_dflash_offgraph_kv_cache,
 )
 from executorch.examples.models.muse_glimmer.tests.test_pipeline import TINY_CONFIG
-from executorch.extension.llm.cache.reference_cache import AttendSpec, MaskKind
+from executorch.extension.llm.cache.reference_cache import (
+    AttendSpec,
+    MaskKind,
+    ReferenceCache,
+)
 from executorch.extension.llm.cache.update_and_attend import REGISTRY
 
 
@@ -70,7 +74,7 @@ def models(block=4, head_dim=8, vocab_size=256, **draft_options):
     return target, draft
 
 
-class PackedOracleCache:
+class PackedOracleCache(ReferenceCache):
     """Test-only grouped noncausal cache: retain context, discard every block."""
 
     def __init__(self, contexts, block):
