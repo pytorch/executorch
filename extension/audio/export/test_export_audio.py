@@ -54,6 +54,7 @@ from torchao.quantization.granularity import (
     PerTensor,
     PerToken,
 )
+from executorch.extension.audio.export.registry import model_family
 
 
 class AudioExportTest(unittest.TestCase):
@@ -298,6 +299,33 @@ class AudioExportTest(unittest.TestCase):
                 self.assertEqual(old_asset.read_bytes(), b"old asset")
 
 
+class PhononCheckpointTest(unittest.TestCase):
+    def test_original_and_transformers_configs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            config = Path(temp) / "config.json"
+            for fields in (
+                {"flow_lm": {}, "mimi": {}},
+                {"model_type": "gradium_phonon_tts"},
+            ):
+                with self.subTest(config=fields):
+                    config.write_text(json.dumps(fields))
+                    self.assertEqual(model_family(temp), "phonon")
+
+    def test_unsupported_target_and_missing_sidecars(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "config.json").write_text('{"model_type":"gradium_phonon_tts"}')
+            with self.assertRaisesRegex(ValueError, "supports these backends"):
+                export_audio(temp, out_dir=root / "output", backend="unknown")
+            for backend in ("native", "xnnpack"):
+                with (
+                    self.subTest(backend=backend),
+                    self.assertRaisesRegex(FileNotFoundError, "tokenizer.model"),
+                ):
+                    export_audio(temp, out_dir=root / "output", backend=backend)
+            self.assertFalse((root / "output").exists())
+
+
 class ManifestTest(unittest.TestCase):
     def test_reexport_accepts_reordered_manifest_and_rejects_changed_values(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -481,6 +509,41 @@ class AudioContractTest(unittest.TestCase):
                         rtol=call["rtol"],
                         atol=call["atol"],
                     )
+
+    def test_generated_assets_do_not_require_checkpoint_files(self):
+        from dataclasses import replace
+        from executorch.extension.audio.export.export import _check_assets
+        from executorch.extension.audio.export.phonon.spec import SPEC
+        from executorch.extension.audio.export.spec import Asset
+
+        generated = Asset("generated.json", content=b"{}")
+        spec = replace(SPEC, assets=lambda runtime: (generated,))
+        _check_assets(spec.assets("pte"), None)
+        self.assertNotIn(
+            generated.filename,
+            spec.download_patterns(set(), "pte", weights=False),
+        )
+
+    def test_local_and_offline_nested_checkpoint_markers(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+        from executorch.extension.audio.export.phonon.spec import SPEC
+        from executorch.extension.audio.export.source import inspect_checkpoint
+
+        spec = replace(SPEC, detect=lambda config, files: "onnx/tts.json" in files)
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / "onnx").mkdir()
+            (directory / "onnx/tts.json").touch()
+            self.assertIs(inspect_checkpoint(directory, (spec,)).spec, spec)
+            with (
+                patch("executorch.extension.audio.export.source.HF_HUB_OFFLINE", True),
+                patch(
+                    "executorch.extension.audio.export.source.snapshot_download",
+                    return_value=tmp,
+                ),
+            ):
+                self.assertIs(inspect_checkpoint("org/model", (spec,)).spec, spec)
 
 
 class QuantizationTest(unittest.TestCase):

@@ -112,8 +112,29 @@ fbcode_target(
 
 fbcode_target(
     _kind = runtime.python_library,
+    name = "phonon",
+    srcs = [
+        "phonon/adapter.py",
+        "phonon/checkpoint.py",
+        "phonon/model.py",
+        "phonon/spec.py",
+    ],
+    visibility = ["PUBLIC"],
+    deps = [
+        ":audio_components",
+        ":export_core",
+        ":flow_lm",
+        "//caffe2:torch",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+        "fbsource//third-party/pypi/transformers:transformers",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
     name = "export_audio_lib",
     srcs = [
+        "__main__.py",
         "checkpoint.py",
         "export.py",
         "registry.py",
@@ -123,6 +144,7 @@ fbcode_target(
         ":export_core",
         ":export_lowering",
         ":export_quantization",
+        ":phonon",
         "//caffe2:torch",
         "//executorch/backends/cuda:cuda_backend",
         "//executorch/backends/cuda:cuda_partitioner",
@@ -137,6 +159,15 @@ fbcode_target(
 )
 
 fbcode_target(
+    _kind = runtime.python_binary,
+    name = "export_audio",
+    main_function = "executorch.extension.audio.export.export.main",
+    par_style = "xar",
+    preload_deps = ["//executorch/extension/llm/custom_ops:custom_ops_aot_lib"],
+    deps = [":export_audio_lib"],
+)
+
+fbcode_target(
     _kind = runtime.python_test,
     name = "test_export_audio",
     srcs = ["test_export_audio.py"],
@@ -146,5 +177,23 @@ fbcode_target(
         "//executorch/extension/pybindings:portable_lib",
         "//executorch/exir/native:native",
         "fbsource//third-party/pypi/huggingface-hub:huggingface-hub",
+        "fbsource//third-party/pypi/transformers:transformers",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_test,
+    name = "test_flow_lm",
+    srcs = ["test_flow_lm.py"],
+    preload_deps = ["//executorch/extension/llm/custom_ops:custom_ops_aot_lib"],
+    deps = [
+        ":audio_components",
+        ":export_audio_lib",
+        ":flow_lm",
+        ":mimi",
+        "//caffe2:torch",
+        "//executorch/backends/native:lib",
+        "//executorch/exir/native:native",
+        "//executorch/exir:lib",
     ],
 )
