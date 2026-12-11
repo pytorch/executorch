@@ -1484,6 +1484,62 @@ TEST(MLXBatchedCacheStagingTest, StagedStepsMatchAttend) {
   EXPECT_EQ(staged.pos(b[0]), 3);
 }
 
+// A step of one row per sequence hands each sequence a row-contiguous query,
+// which MLX's attention and the chains' kernels read without a copy, and each
+// sequence attends as it would alone, bit for bit.
+TEST(MLXBatchedCacheStagingTest, DecodeRowsReachEachSequenceRowContiguous) {
+  using namespace ::mlx::core;
+  auto args = flat_config(16, 1, 2, 8, static_cast<int>(ScalarType::Float), 4);
+  args.config.max_write = 4;
+  MLXBatchedCache staged(args.geometry, args.config),
+      plain(args.geometry, args.config);
+  std::vector<int32_t> staged_ids, plain_ids;
+  std::vector<std::unique_ptr<MLXSequenceCache>> alone;
+  for (int i = 0; i < 3; ++i) {
+    staged_ids.push_back(staged.seq_new().value());
+    plain_ids.push_back(plain.seq_new().value());
+    alone.push_back(
+        std::make_unique<MLXSequenceCache>(args.geometry, args.config));
+  }
+  uint32_t seed = 1;
+  for (int32_t position : {0, 1}) {
+    const auto rows = [&] {
+      return random::normal(
+          {1, 2, 3, 8}, float32, 0.0f, 1.0f, random::key(seed++));
+    };
+    const array q = rows(), k = rows(), v = rows();
+    const std::vector<int32_t> positions(3, position);
+    ASSERT_TRUE(staged.declare_step(staged_ids));
+    ASSERT_TRUE(plain.declare_step(plain_ids));
+    std::vector<bool> row_contiguous;
+    const auto got = staged.attend_staged(
+        0,
+        positions,
+        q,
+        k,
+        v,
+        0.5f,
+        {},
+        [&](const StagedView&, const array& row) -> std::optional<array> {
+          eval(row);
+          row_contiguous.push_back(row.flags().row_contiguous);
+          return std::nullopt;
+        });
+    const array attended = plain.attend(0, positions, q, k, v, 0.5f, {});
+    ASSERT_TRUE(got);
+    EXPECT_EQ(row_contiguous, std::vector<bool>(3, true));
+    for (int i = 0; i < 3; ++i) {
+      const auto row = [i](const array& t) {
+        return contiguous(slice(t, {0, 0, i, 0}, {1, 2, i + 1, 8}));
+      };
+      const array want = alone[static_cast<size_t>(i)]->attend(
+          0, {position}, row(q), row(k), row(v), 0.5f, {});
+      EXPECT_TRUE(array_equal(row(*got), want).item<bool>());
+      EXPECT_TRUE(array_equal(row(attended), want).item<bool>());
+    }
+  }
+}
+
 // Each layer of a one-sequence step stages in turn: later layers check their
 // positions against the placed step, and the last layer completes it.
 TEST(MLXBatchedCacheStagingTest, LayersOfAStepStageInTurn) {

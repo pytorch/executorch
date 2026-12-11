@@ -186,6 +186,7 @@ class MLXBatchedCache : public cache::Cache,
     validate_step(positions, q, k, v);
     const auto query_spans = make_query_spans(layer, q.shape(2));
     const auto& queries = query_spans.empty() ? spans_ : query_spans;
+    const Tensor split_q = splittable_queries(q, s);
 
     place_step(positions);
 
@@ -207,7 +208,7 @@ class MLXBatchedCache : public cache::Cache,
                          .attend(
                              layer,
                              span_positions,
-                             gather(q, group, queries, s),
+                             gather(split_q, group, queries, s),
                              gather(k, group, spans_, s),
                              gather(v, group, spans_, s),
                              scale,
@@ -251,6 +252,7 @@ class MLXBatchedCache : public cache::Cache,
         !make_query_spans(layer, q.shape(2)).empty()) {
       return std::nullopt;
     }
+    const Tensor split_q = splittable_queries(q, s);
     std::vector<MLXSequenceCache::Staged> staged;
     staged.reserve(groups_.size());
     for (const auto& group : groups_) {
@@ -262,7 +264,7 @@ class MLXBatchedCache : public cache::Cache,
                            std::vector<int32_t>(
                                positions.begin() + span.at,
                                positions.begin() + span.at + span.q_len),
-                           gather(q, group, spans_, s),
+                           gather(split_q, group, spans_, s),
                            gather(k, group, spans_, s),
                            gather(v, group, spans_, s),
                            scale,
@@ -300,6 +302,20 @@ class MLXBatchedCache : public cache::Cache,
     size_t group;
     int group_at;
   };
+
+  // One query row per sequence, sliced from [1, heads, rows, head_dim], is not
+  // row-contiguous, and MLX's attention and the chains' kernels copy it; sliced
+  // from a token-major copy of the step's queries, it is.
+  Tensor splittable_queries(const Tensor& q, StreamOrDevice s) const {
+    if (groups_.size() < 2 || q.shape(2) != static_cast<int>(groups_.size())) {
+      return q;
+    }
+    const std::vector<int> swap{0, 2, 1, 3};
+    return ::mlx::core::transpose(
+        ::mlx::core::contiguous(::mlx::core::transpose(q, swap, s), false, s),
+        swap,
+        s);
+  }
 
   static Tensor tokens(const Tensor& t, int off, int len, StreamOrDevice s) {
     if (off == 0 && len == t.shape(2)) {
