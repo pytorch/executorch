@@ -31,6 +31,7 @@ from executorch.backends.arm.constants import (
     NNHWC_ORDER,
 )
 from executorch.backends.arm.ethosu import EthosUCompileSpec
+from executorch.backends.arm.test.fvp_diagnostics import filter_fvp_diagnostics
 from executorch.backends.arm.tosa.compile_spec import TosaCompileSpec
 from executorch.backends.arm.tosa.specification import Tosa_1_00, TosaSpecification
 from executorch.backends.arm.vgf import VgfCompileSpec
@@ -712,15 +713,20 @@ def run_corstone(
 
     result = _run_cmd(command_args)
 
-    # Regex to check for error or fault messages in stdout from FVP
-    result_stdout = result.stdout.decode()
-    error_regex = r"(^[EF][: ].*$)|(^.*Hard fault.*$)|(^.*Assertion.*$)"
+    # FVP can report critical errors while returning a successful exit code.
+    log = "\n".join(
+        filter_fvp_diagnostics(stream.decode(errors="replace"), target_board)
+        for stream in (result.stdout, result.stderr)
+    )
+    error_regex = (
+        r"(^[EF][: ].*$)|(^\[critical\].*$)|(^.*Hard fault.*$)|(^.*Assertion.*$)"
+    )
     pattern = re.compile(error_regex, re.MULTILINE)
-    regex_matches = [m.group(0) for m in pattern.finditer(result_stdout)]
+    regex_matches = [m.group(0) for m in pattern.finditer(log)]
 
     if regex_matches:
         logger.error(
-            f"Corstone simulation failed:\ncmd: {' '.join(command_args)}\nlog: \n {result_stdout}\n{result.stderr.decode()}"
+            f"Corstone simulation failed:\ncmd: {' '.join(command_args)}\nlog: \n {log}"
         )
         # Pretty-print regex matches
         pretty_matches = "\n".join(f"{m.strip()}" for i, m in enumerate(regex_matches))
@@ -732,7 +738,7 @@ def run_corstone(
         )
     else:
         logger.info(
-            f"Corstone simulation:\ncmd: {' '.join(command_args)}\nlog: \n {result_stdout}\n{result.stderr.decode()}"
+            f"Corstone simulation:\ncmd: {' '.join(command_args)}\nlog: \n {log}"
         )
 
     return get_output_from_file(exported_program, intermediate_path, output_base_name)
