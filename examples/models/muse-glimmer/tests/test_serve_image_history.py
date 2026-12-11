@@ -75,6 +75,27 @@ def image_data(prompt):
     ]
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "video",
+    [
+        {"type": "video", "video": "data:video/mp4;base64,eA=="},
+        {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,eA=="}},
+        {"type": "input_video", "input_video": {"data": "eA==", "format": "mp4"}},
+        {"type": "text", "text": "Describe this video", "video": ""},
+        {"type": "text", "text": "Describe this video", "video_url": {}},
+        {"type": "text", "text": "Describe this video", "input_video": {}},
+    ],
+)
+def test_video_input_is_rejected_before_inference(stream, video):
+    client, prompts = client_for()
+    response = post(client, [user([text("Describe this"), video])], stream=stream)
+
+    assert response.status_code == 400
+    assert response.json()["error"]["message"] == "Video input is not supported."
+    assert not prompts
+
+
 def test_pi_read_tool_history_and_adjacent_user_images():
     client, prompts = client_for(max_images=8)
     # Pi openai-completions emits a text tool result followed by a synthetic
