@@ -25,5 +25,16 @@ et_program = to_edge_transform_and_lower(
 ).to_executorch()
 ```
 
-At the moment, only `"E9955"` and `"E9965"` are supported as a valid chipset name, which corresponds to
-the Exynos 2500 and Exynos 2600 SoC. Support for additional chipsets will be added in the future.
+Chipset names are case-insensitive. `"E9955"` and `"E9965"` select Exynos 2500 and
+Exynos 2600. `"E9945"` selects Exynos 2400 for experimental, best-effort use; it is
+not qualified or supported by LiteCore SDK, and LiteCore support is not planned.
+Accepting E9945 in a compile spec does not establish device compatibility. The
+Samsung LLM example rejects `--genai_mode` for E9945; that mode is available only
+for E9955 and E9965.
+
+Importing `EnnPartitioner` and lowering a model require the native
+`PyEnnWrapperAdaptor` and `PyGraphWrapperAdaptor` bindings and matching LiteCore
+SDK libraries. The Buck `aot_sdk_unbound` target supplies only Python sources;
+the consuming environment must provide these bindings. Generating and
+round-tripping compile specs through the `compile_options` library does not
+require native Samsung bindings.

@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess  # nosec B404 - invoked only for trusted toolchain binaries
 import sys
+import sysconfig
 import tempfile
 from collections.abc import Iterable
 from pathlib import Path
@@ -30,6 +31,7 @@ from executorch.backends.arm.constants import (
     NNHWC_ORDER,
 )
 from executorch.backends.arm.ethosu import EthosUCompileSpec
+from executorch.backends.arm.test.fvp_diagnostics import filter_fvp_diagnostics
 from executorch.backends.arm.tosa.compile_spec import TosaCompileSpec
 from executorch.backends.arm.tosa.specification import Tosa_1_00, TosaSpecification
 from executorch.backends.arm.vgf import VgfCompileSpec
@@ -78,6 +80,16 @@ def _get_qdq_memory_format_ops() -> tuple[object, ...]:
 
 
 _QDQ_MEMORY_FORMAT_OPS = _get_qdq_memory_format_ops()
+_QDQ_MEMORY_FORMAT_OP_NAMES = frozenset(
+    f"quantized_decomposed.{op_name}.{overload_name}"
+    for op_name, overload_names in _QDQ_TORCH_OVERLOADS
+    for overload_name in overload_names + dict(_QDQ_BACKWARD_COMPAT_OVERLOADS)[op_name]
+)
+
+
+def _is_qdq_memory_format_op(func: object) -> bool:
+    return func in _QDQ_MEMORY_FORMAT_OPS or str(func) in _QDQ_MEMORY_FORMAT_OP_NAMES
+
 
 # Copied from PyTorch.
 # From torch/testing/_internal/common_utils.py:torch_to_numpy_dtype_dict
@@ -133,6 +145,22 @@ KNOWN_VKML_VALIDATION_VUIDS = (
     "VUID-VkComputePipelineCreateInfo-layout-07988",
     "VUID-vkCmdDispatch-None-08114",
 )
+
+
+def _find_infer_shapes_binary() -> str:
+    if path := shutil.which(INFER_SHAPES_PATH):
+        return path
+
+    purelib_path = sysconfig.get_path("purelib")
+    if purelib_path is not None:
+        package_bin = Path(purelib_path) / "bin"
+        if package_binary := shutil.which(INFER_SHAPES_PATH, path=str(package_bin)):
+            return package_binary
+
+    raise FileNotFoundError(
+        "Could not find infer_shapes. Install tosa-tools and ensure its binary is "
+        "on PATH or in the active Python environment site-packages/bin."
+    )
 
 
 class QuantizationParams:
@@ -367,6 +395,9 @@ class TosaReferenceModelDispatch(TorchFunctionMode):
         self._generate_shape_inference_json(
             tosa_buffer, tosa_sym_int_model, test_case_file, input_names, inputs
         )
+        if infer_shapes_path == INFER_SHAPES_PATH:
+            infer_shapes_path = _find_infer_shapes_binary()
+
         subprocess.run(
             [
                 infer_shapes_path,
@@ -420,8 +451,7 @@ class TosaReferenceModelDispatch(TorchFunctionMode):
 
         # This is a hack since Q/DQ ops does not handle channels last input correctly: the simplest and most robust
         # workaround is to simply run them in channels first format and then convert back to channels last.
-        if func in _QDQ_MEMORY_FORMAT_OPS:
-
+        if _is_qdq_memory_format_op(func):
             input_dim_order = args[0].dim_order()
             if input_dim_order in (NHWC_ORDER, NNHWC_ORDER):
                 args = [args[0].to(memory_format=torch.contiguous_format), *args[1:]]
@@ -683,15 +713,20 @@ def run_corstone(
 
     result = _run_cmd(command_args)
 
-    # Regex to check for error or fault messages in stdout from FVP
-    result_stdout = result.stdout.decode()
-    error_regex = r"(^[EF][: ].*$)|(^.*Hard fault.*$)|(^.*Assertion.*$)"
+    # FVP can report critical errors while returning a successful exit code.
+    log = "\n".join(
+        filter_fvp_diagnostics(stream.decode(errors="replace"), target_board)
+        for stream in (result.stdout, result.stderr)
+    )
+    error_regex = (
+        r"(^[EF][: ].*$)|(^\[critical\].*$)|(^.*Hard fault.*$)|(^.*Assertion.*$)"
+    )
     pattern = re.compile(error_regex, re.MULTILINE)
-    regex_matches = [m.group(0) for m in pattern.finditer(result_stdout)]
+    regex_matches = [m.group(0) for m in pattern.finditer(log)]
 
     if regex_matches:
         logger.error(
-            f"Corstone simulation failed:\ncmd: {' '.join(command_args)}\nlog: \n {result_stdout}\n{result.stderr.decode()}"
+            f"Corstone simulation failed:\ncmd: {' '.join(command_args)}\nlog: \n {log}"
         )
         # Pretty-print regex matches
         pretty_matches = "\n".join(f"{m.strip()}" for i, m in enumerate(regex_matches))
@@ -703,7 +738,7 @@ def run_corstone(
         )
     else:
         logger.info(
-            f"Corstone simulation:\ncmd: {' '.join(command_args)}\nlog: \n {result_stdout}\n{result.stderr.decode()}"
+            f"Corstone simulation:\ncmd: {' '.join(command_args)}\nlog: \n {log}"
         )
 
     return get_output_from_file(exported_program, intermediate_path, output_base_name)

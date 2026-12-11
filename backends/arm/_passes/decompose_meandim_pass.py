@@ -3,7 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from copy import copy
+from collections.abc import Sequence
 from math import prod
 from typing import Set, Type
 
@@ -15,7 +15,7 @@ from executorch.backends.arm._passes.fuse_constant_ops_pass import (
     ComputeConstantOpsAOTPass,
 )
 from executorch.backends.arm._passes.size_adjust_input_pass import SizeAdjustInputPass
-from executorch.backends.arm.constants import DQ_OPS, Q_OPS
+from executorch.backends.arm.constants import DQ_OPS, MEAN_RECIPROCAL_META_KEY, Q_OPS
 from executorch.backends.transforms.symbolic_shape_utils import materialize_symints
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, ProxyValue
@@ -70,6 +70,63 @@ def get_quantization(op):
     return None
 
 
+def fold_channels_into_height_if_reduced(
+    x: torch.Tensor,
+    dims_to_reduce: int | Sequence[int] | None,
+) -> tuple[torch.Tensor, tuple[int, ...]]:
+    """Folds C into H if both are being reduced or H is 1.
+
+    Examples:
+        C,H,W -> 1,H*C,W
+        C,1,W -> 1,C,W
+        C,H,1 -> 1,C*H,1
+        A,B,C,H,W -> A,B,1,C*H,W
+
+    """
+    rank = x.ndim
+
+    if dims_to_reduce is None:
+        dims_to_reduce = tuple(range(rank))
+    elif isinstance(dims_to_reduce, int):
+        dims_to_reduce = (dims_to_reduce,)
+    else:
+        dims_to_reduce = tuple(dims_to_reduce)
+        if not dims_to_reduce:
+            dims_to_reduce = tuple(range(rank))
+
+    if any(dim < -rank or dim >= rank for dim in dims_to_reduce):
+        raise ValueError(
+            f"Invalid reduction dimensions {dims_to_reduce} for rank {rank}"
+        )
+
+    dims_to_reduce = tuple(dim % rank for dim in dims_to_reduce)
+    if len(set(dims_to_reduce)) != len(dims_to_reduce):
+        raise ValueError(f"Duplicate reduction dimensions: {dims_to_reduce}")
+
+    if rank < 3:
+        return x, dims_to_reduce
+
+    channel_dim, height_dim = rank - 3, rank - 2
+    channels, height = x.shape[channel_dim], x.shape[height_dim]
+    # If channels is not being reduce or any of height and channel are symbolic then nothing to do
+    if channel_dim not in dims_to_reduce or any(
+        isinstance(size, torch.SymInt) for size in (channels, height)
+    ):
+        return x, dims_to_reduce
+
+    # If we can't fold C into H then nothing to do
+    if height_dim not in dims_to_reduce and height != 1:
+        return x, dims_to_reduce
+
+    shape = list(x.shape)
+    shape[channel_dim] = 1
+    shape[height_dim] = channels * height
+    reduced = set(dims_to_reduce)
+    reduced.remove(channel_dim)
+    reduced.add(height_dim)
+    return x.reshape(shape), tuple(sorted(reduced))
+
+
 class DecomposeMeanDimPass(ArmOpTargetedPass):
     """Decomposes a meandim into sum + mul (1/N).
 
@@ -77,8 +134,7 @@ class DecomposeMeanDimPass(ArmOpTargetedPass):
     multiplication by 1/N, which works on any axis without layout
     constraints (unlike AVG_POOL2D which only pools over spatial H×W).
 
-    For rank > 4, the input is flattened down to 4D. Rank four and below is
-    left as it is.
+    Adjacent channel and height reductions are merged without changing rank.
 
     Example:
         x = mean_dim(x, (0,2), keepdim=False) # x = (c,h,w)
@@ -128,7 +184,7 @@ class DecomposeMeanDimPass(ArmOpTargetedPass):
         output_shape = list(meta["val"].shape)
 
         dims_to_reduce = get_node_arg(args, 1, range(len(input_shape)))
-        if dims_to_reduce is None:
+        if not input_shape or not dims_to_reduce:
             dims_to_reduce = range(len(input_shape))
 
         dims_to_reduce = [dim % len(input_shape) for dim in dims_to_reduce]
@@ -147,32 +203,18 @@ class DecomposeMeanDimPass(ArmOpTargetedPass):
             # for static shapes we should ensure that we only keep non 1 dimensions.
             dims_to_reduce = [dim for dim in dims_to_reduce if input_shape[dim] != 1]
 
-        # Flatten anything above 4D down to 4D. Ranks at or below four are left
-        # alone: REDUCE_SUM reduces any axis at any rank, so padding up to 4D
-        # only introduced a rank-four island around the reduction -- a rank
-        # change is opaque to pattern matching, and here it wrapped every mean
-        # in a promote/demote pair. The normalisation is a leftover from the
-        # AVG_POOL2D lowering, which did require NHWC.
-        if len(input_shape) > 4:
-            new_shape = copy(input_shape)
-
-            while len(new_shape) > 4:
-                i = new_shape.pop(0)
-                new_shape[0] = new_shape[0] * i
-                dims_to_reduce = [dim - 1 for dim in dims_to_reduce]
-
-            x = self._call_view_with_materialized_shape(view_op, x, new_shape, meta)
-            x = self._maybe_insert_q_dq_after(x, meta)
-
-        # Reshape back to 5D if necessary
-        if len(input_shape) > 4:
-            original_dims = input_shape[:-3]
-            temp_shape = list(x.data.shape)[1:]
-            temp_shape = original_dims + temp_shape
-            dims_to_reduce = [dim + len(original_dims) - 1 for dim in dims_to_reduce]
-
-            x = self._call_view_with_materialized_shape(view_op, x, temp_shape, meta)
-            x = self._maybe_insert_q_dq_after(x, meta)
+        # Folding channels into height (if possible) improves performance for both
+        # reduce_sum and avgpool.
+        if not has_symbolic_reduce_dim and dims_to_reduce:
+            folded, folded_dims = fold_channels_into_height_if_reduced(
+                x.data, dims_to_reduce
+            )
+            if list(folded.shape) != list(x.data.shape):
+                x = self._call_view_with_materialized_shape(
+                    view_op, x, list(folded.shape), meta
+                )
+                x = self._maybe_insert_q_dq_after(x, meta)
+            dims_to_reduce = list(folded_dims)
 
         if has_symbolic_reduce_dim:
             x = self._reduce_by_sum_symbolic(op, x, dims_to_reduce, meta)
@@ -246,7 +288,13 @@ class DecomposeMeanDimPass(ArmOpTargetedPass):
                 dq_op, dq_args, kwargs={}, meta=meta, updated=True
             )
 
-        return super().call_operator(mul_op, (sum, divisor), {}, meta, True)
+        result = super().call_operator(mul_op, (sum, divisor), {}, meta, True)
+        if self.is_tfa_pass:
+            # Annotation sees an ordinary mul once mean has been decomposed.
+            # Mark this use of 1/N so the quantizer can give just this operand
+            # a fixed scale. N counts only the elements reduced by this sum.
+            result.node.meta[MEAN_RECIPROCAL_META_KEY] = divisor
+        return result
 
     def _maybe_insert_q_dq_after(self, op, meta):
         """If the input node of op is a dequant node, insert a q-dq pair after

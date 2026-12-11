@@ -9,20 +9,223 @@
 #if defined(EXECUTORCH_BUILD_MLX)
 #include <executorch/examples/models/muse-glimmer/runtime/mlx_executor.h>
 #endif
+#if defined(EXECUTORCH_BUILD_NATIVE)
+#include <executorch/backends/native/llm/batching/native_executor.h>
+#include <executorch/backends/native/llm/dflash/NativeDFlashExecutor.h>
+#include <executorch/backends/native/runtime/Program.h>
+#include <executorch/backends/native/runtime/deserialize/Package.h>
+#include <executorch/backends/native/runtime/engine/ggml/GgmlEngine.h>
+#include <cstdio>
+#include <exception>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <system_error>
+#endif
 #if defined(EXECUTORCH_BUILD_CUDA)
 #include <executorch/backends/cuda/batching/cuda_executor.h>
 #include <executorch/examples/models/muse-glimmer/runtime/cuda_dflash_executor.h>
 #endif
 
 #include <memory>
+#include <optional>
 #include <utility>
 
 namespace executorch::extension::llm {
+#if defined(EXECUTORCH_BUILD_NATIVE)
+namespace {
+
+// Prints a refusal in every build, where ET_LOG may be compiled out.
+runtime::Error refuse_dflash(
+    const std::string& reason,
+    runtime::Error error = runtime::Error::InvalidArgument) {
+  std::fprintf(stderr, "Muse Glimmer native: %s\n", reason.c_str());
+  return error;
+}
+
+// The base and draft pair, checked from their packages; a draft that does
+// not pair or cannot be read is refused by name.
+runtime::Result<std::unique_ptr<ptn::NativeDFlashExecutor>>
+create_native_dflash(
+    const MuseGlimmerBackendConfig& config,
+    ptn::NativeExecutorConfig target) {
+  if (config.dflash_draft_path.empty()) {
+    return refuse_dflash(
+        "dflash: draft: --dflash needs --dflash_draft, the draft .ptn "
+        "exported for this model");
+  }
+  if (config.native_device == "cpu" && !config.dflash_on_cpu) {
+    return refuse_dflash(
+        "dflash: device: drafting on the CPU can be slower than decoding "
+        "alone; pass --dflash_on_cpu to opt in");
+  }
+  std::error_code unreadable;
+  if (!std::filesystem::is_regular_file(config.dflash_draft_path, unreadable) ||
+      !std::ifstream(config.dflash_draft_path).good()) {
+    return refuse_dflash(
+        "dflash: draft: cannot read " + config.dflash_draft_path);
+  }
+  try {
+    auto executor = ptn::create_native_dflash_executor(
+        {.target = std::move(target),
+         .draft_path = config.dflash_draft_path,
+         .speculative =
+             {.n_draft = config.dflash_n_draft,
+              .max_verify_rows = config.dflash_max_verify_rows},
+         .on_initialized =
+             [](const ptn::DFlashConstantSharing& sharing) {
+               std::fprintf(
+                   stderr,
+                   "Muse Glimmer native: dflash: the draft shares %zu/%zu "
+                   "constants (%.1f MB as its own copies)\n",
+                   sharing.shared,
+                   sharing.paired,
+                   static_cast<double>(sharing.own_bytes) / 1e6);
+             },
+         // The runner reports only that initialization failed.
+         .on_initialize_failed =
+             [](const std::string& reason) {
+               std::fprintf(
+                   stderr,
+                   "Muse Glimmer native: dflash: initialization failed: %s\n",
+                   reason.c_str());
+             }});
+    std::fprintf(
+        stderr,
+        "Muse Glimmer native: %s drafts %d tokens a step",
+        executor->algorithm().c_str(),
+        executor->n_draft());
+    if (config.dflash_max_verify_rows > 0) {
+      std::fprintf(
+          stderr,
+          ", within %d verify rows a step",
+          config.dflash_max_verify_rows);
+    }
+    std::fprintf(stderr, "\n");
+    return executor;
+  } catch (const ptn::NativeDFlashPairingError& error) {
+    return refuse_dflash(error.what());
+  } catch (const std::exception& error) {
+    return refuse_dflash(std::string("dflash: ") + error.what());
+  }
+}
+
+// Needs a package exported with export_hf_llm.py --offgraph_cache
+// --logits_to_keep selected; text only. DFlash pairs it with a draft package.
+runtime::Result<MuseGlimmerBackend> create_native_backend(
+    const MuseGlimmerBackendConfig& config) {
+  if (!config.use_dflash &&
+      (config.dflash_n_draft != 0 || !config.dflash_draft_path.empty() ||
+       config.dflash_on_cpu || config.dflash_max_verify_rows != 0)) {
+    return refuse_dflash(
+        "--dflash_n_draft, --dflash_draft, --dflash_on_cpu and "
+        "--dflash_max_verify_rows require --dflash");
+  }
+  if (config.dflash_max_verify_rows < 0) {
+    return refuse_dflash("--dflash_max_verify_rows must be nonnegative");
+  }
+  if (!(config.native_device == "cpu" || config.native_device == "gpu") ||
+      !(config.native_kv_dtype == "auto" || config.native_kv_dtype == "fp32" ||
+        config.native_kv_dtype == "fp16")) {
+    return refuse_dflash(
+        "--native_device must be cpu or gpu and --native_kv_dtype auto, fp32 "
+        "or fp16");
+  }
+  if (config.native_cpu_threads < 0) {
+    return refuse_dflash("--native_cpu_threads must be nonnegative");
+  }
+  if (!config.data_path.empty() || !config.pos_embed_path.empty()) {
+    return refuse_dflash(
+        "the .ptn holds the weights and serves text only; omit --data_path "
+        "and --pos_embed_path");
+  }
+  // A package without the method the executor serves, such as a draft, is
+  // refused by name in every build.
+  try {
+    const ptn::Package package = ptn::Package::load(config.model_path);
+    const ptn::ByteSpan bytes = package.program_bytes();
+    ptn::Program::load(bytes.data(), bytes.size()).get_method("forward");
+  } catch (const std::exception& error) {
+    return refuse_dflash(config.model_path + ": " + error.what());
+  }
+  ptn::register_ggml_cache_builders();
+  const ptn::GgmlDevice device = config.native_device == "cpu"
+      ? ptn::GgmlDevice::Cpu
+      : ptn::GgmlDevice::Gpu;
+  std::optional<ptn::ScalarType> kv_dtype;
+  if (config.native_kv_dtype != "auto") {
+    kv_dtype = config.native_kv_dtype == "fp16" ? ptn::ScalarType::Half
+                                                : ptn::ScalarType::Float;
+  }
+  const ptn::GgmlEngineOptions options{
+      .device = device,
+      .dequantize_weight_only_for_testing =
+          config.native_dequantize_weight_only_for_testing};
+  ptn::NativeExecutorConfig target{
+      .model_path = config.model_path,
+      .make_host = [options] { return ptn::GgmlEngineHost::create(options); },
+      .cache_backend_id = ptn::kGgmlCacheBackendId,
+      .max_sessions = config.max_sessions,
+      .max_session_tokens = config.max_session_tokens,
+      .kv_dtype = kv_dtype,
+      .execution_policy = {
+          .cpu_threads = config.native_cpu_threads,
+          .f32_attention_kv_for_testing =
+              config.native_f32_attention_kv_for_testing}};
+  std::unique_ptr<batching::Executor> executor;
+  int32_t vocab = 0;
+  batching::Position session_tokens = 0;
+  size_t step_tokens = 0;
+  if (config.use_dflash) {
+    ET_ASSIGN_OR_RETURN(
+        dflash, create_native_dflash(config, std::move(target)));
+    vocab = dflash->vocab_size();
+    session_tokens = dflash->max_session_tokens();
+    step_tokens = dflash->preferred_batch_tokens();
+    executor = std::move(dflash);
+  } else {
+    ET_ASSIGN_OR_RETURN(plain, ptn::NativeExecutor::create(std::move(target)));
+    vocab = plain->vocab_size();
+    session_tokens = plain->max_session_tokens();
+    step_tokens = plain->preferred_batch_tokens();
+    executor = std::move(plain);
+  }
+  if (vocab <= 200092 || config.bos_id >= static_cast<uint64_t>(vocab)) {
+    return refuse_dflash(
+        "vocabulary " + std::to_string(vocab) +
+            " cannot hold its special tokens",
+        runtime::Error::InvalidProgram);
+  }
+  if (session_tokens <= 1) {
+    return refuse_dflash("sessions need room for a prompt and prediction");
+  }
+  auto spec = std::make_shared<const MuseGlimmerPreparationSpec>(
+      MuseGlimmerPreparationSpec{
+          aten::ScalarType::Float,
+          /*hidden_dim=*/0,
+          session_tokens,
+          static_cast<int32_t>(step_tokens),
+          vocab,
+          /*has_vision=*/false,
+          /*max_soft_tokens=*/0,
+          config.image_limits,
+          config.bos_id});
+  return MuseGlimmerBackend{std::move(executor), std::move(spec)};
+}
+
+} // namespace
+#endif
+
 runtime::Result<MuseGlimmerBackend> create_muse_glimmer_backend(
     const MuseGlimmerBackendConfig& config) {
 #if defined(EXECUTORCH_BUILD_MLX)
   if (config.backend == "mlx") {
     return MuseGlimmerMLXExecutor::create(config);
+  }
+#endif
+#if defined(EXECUTORCH_BUILD_NATIVE)
+  if (config.backend == "native") {
+    return create_native_backend(config);
   }
 #endif
 #if defined(EXECUTORCH_BUILD_CUDA)
@@ -46,6 +249,8 @@ runtime::Result<MuseGlimmerBackend> create_muse_glimmer_backend(
     }
     executor_config.max_sessions = config.max_sessions;
     executor_config.max_session_tokens = config.max_session_tokens;
+    executor_config.kv_storage = config.kv_storage;
+    executor_config.kv_quant_impl = config.kv_quant_impl;
     ET_ASSIGN_OR_RETURN(executor, cb::CudaExecutor::create(executor_config));
     const auto vocab = executor->vocab_size();
     const auto session_tokens = executor->max_session_tokens();
