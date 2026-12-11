@@ -9,9 +9,12 @@
 
 #include "HAP_farf.h"
 
+#include <executorch/backends/qualcomm/runtime/QnnExecuTorch.h>
 #include <executorch/backends/qualcomm/runtime/backends/QnnCustomProtocol.h>
 #include <executorch/devtools/etdump/etdump_flatcc.h>
 #include <executorch/extension/data_loader/file_data_loader.h>
+#include <executorch/runtime/backend/backend_options_map.h>
+#include <executorch/runtime/backend/options.h>
 #include <executorch/runtime/core/memory_allocator.h>
 #include <executorch/runtime/executor/method.h>
 #include <executorch/runtime/executor/program.h>
@@ -25,7 +28,10 @@ namespace qnn {
 
 class QnnExecuTorchIdlWrapper {
  public:
-  QnnExecuTorchIdlWrapper(const char* pte_path, const int method_index);
+  QnnExecuTorchIdlWrapper(
+      const char* pte_path,
+      const int method_index,
+      const int load_flags = 0);
   executorch::runtime::Error execute_all(
       const char* input_list_path,
       const char* output_folder_path,
@@ -54,6 +60,10 @@ class QnnExecuTorchIdlWrapper {
   std::unique_ptr<executorch::runtime::MemoryAllocator> memory_allocator_;
   std::unique_ptr<executorch::runtime::HierarchicalAllocator> planned_memory_;
   std::unique_ptr<executorch::runtime::MemoryManager> memory_manager_;
+  // LoadBackendOptionsMap only references the options, so both are declared
+  // before method_ to outlive it.
+  executorch::runtime::BackendOptions<1> qnn_backend_options_;
+  executorch::runtime::LoadBackendOptionsMap backend_options_map_;
   std::unique_ptr<executorch::runtime::Method> method_;
 
   std::vector<std::unique_ptr<uint8_t[]>> planned_buffers_;

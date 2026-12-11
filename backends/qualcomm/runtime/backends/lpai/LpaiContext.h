@@ -23,13 +23,17 @@ class LpaiContext : public QnnContext {
       QnnBackend* backend,
       QnnDevice* device,
       QnnBackendCache* cache,
-      QnnDlcManager* qnn_dlc_manager);
+      QnnDlcManager* qnn_dlc_manager,
+      bool enable_island = false);
 
  protected:
   executorch::runtime::Error MakeConfig(
       std::vector<const QnnContext_Config_t*>& config) override;
 
  private:
+#ifdef __hexagon__
+  bool RequirePersistentBinary() const;
+#endif
   std::vector<QnnContext_Config_t> context_config_;
   std::unique_ptr<LpaiContextCustomConfig> lpai_context_custom_config_;
 };

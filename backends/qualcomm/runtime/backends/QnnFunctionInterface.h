@@ -43,6 +43,9 @@ class QnnInterface {
       backend_validate_op_config,
       backendValidateOpConfig);
   DEFINE_SHIM_FUNCTION_INTERFACE(backend_get_api_version, backendGetApiVersion);
+#if QNN_EXECUTORCH_SUPPORTS_BACKEND_GET_PROPERTY
+  DEFINE_SHIM_FUNCTION_INTERFACE(backend_get_property, backendGetProperty);
+#endif
   // --------- QnnDevice ---------
   DEFINE_SHIM_FUNCTION_INTERFACE(device_create, deviceCreate);
   DEFINE_SHIM_FUNCTION_INTERFACE(device_free, deviceFree);

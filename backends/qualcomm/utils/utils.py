@@ -1473,6 +1473,7 @@ def get_soc_to_lpai_hw_ver_map():
     return {
         "SM8850": LpaiHardwareVersion.V6,
         "SAR2230P": LpaiHardwareVersion.V6,
+        "SW6100": LpaiHardwareVersion.V6,
     }
 
 
