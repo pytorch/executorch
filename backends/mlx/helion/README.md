@@ -14,8 +14,9 @@ place of the ops they replace.
 |---|---|
 | `registry.py` | The target model: `HelionTarget(name, chip, ops)`, each `HelionOp(op, variants)`; a `Variant` pins the call it serves (`call`: tensor shapes, each size exact or a `Dim` range such as `Dim("rows", 4, 16)`; an int argument possibly an `IntRange`), its `PinnedLaunch`es (kernel, config, arguments, and input wiring: `Arg`, `View`, `Positions`, `Output`), and its `results`. Registration checks every variant's wiring and `Dim`s, and that no two variants of an op can serve the same call. |
 | `interfaces.py` | The ops variants pin calls of, each with a reference implementation: `mlx_helion::cache_attention`, the off-graph KV cache's attention over a staged layer. |
-| `codegen/` | The capture of a pinned launch (`capture.py`) and the Helion kernels (`kernels.py`): the off-graph cache's split-K attention partials over its flat buffer or ring, and their combine. |
+| `codegen/` | The capture of a pinned launch (`capture.py`) and the Helion kernels: the off-graph cache's split-K attention partials over its flat buffer or ring, and their combine (`kernels.py`); the TorchAO 8da4w packed INT4 linear at a few rows, as matvecs and FP16 fragment GEMMs over its activation codes, and a per-token quantizer (`packed_8da4w_kernels.py`). |
 | `tools/generate_cache_kernels.py` | A target's `cache_attention` variants as C++ the runtime builds in (`runtime/MLXCacheKernels.h`). |
+| `tools/generate_packed_int4_kernels.py` | The packed INT4 linear's pinned kernels as the JSON `mlx::packed_8da4w_linear_helion` lowers to. |
 
 ## Built-in cache kernels
 
@@ -78,6 +79,33 @@ also checks that capturing again writes the same bytes. The MLX workflow's
 `test-mlx-helion` job runs it on an Apple GPU, with each recorded Helion
 installed, for the sources a pull request changes.
 
+## Packed INT4 linears
+
+`mlx::packed_8da4w_linear` (`custom_kernel_ops/packed_int4_linear.py`) is the
+TorchAO 8da4w decoder's linear: it takes the raw BF16 activations and
+quantizes them per token to INT8 itself. `mlx::packed_8da4w_linear_helion`
+takes the same arguments and lowers, per weight shape, to Helion kernels
+pinned for one chip, branching on the call's rows: the launches compiled for
+exactly those rows (Helion's Metal kernels keep their tuned tiling only with
+every size known), or else the operator's own lowering. A Helion branch reads
+what the operator's NAX decode reads (its FP16 activation codes and their
+scales, and its unsigned INT4 codes, one copy for both lowerings) or quantizes
+the activation itself (`w4a8_quant`), at the row counts it has kernels for.
+The kernels go into the .pte as `MetalKernelNode`s, so export needs them
+(`export_solo`'s `--torchao-helion-kernels`, and `export_dflash`'s for its
+`--target-torchao` target) and the runtime does not:
+
+```
+python -m executorch.backends.mlx.helion.tools.generate_packed_int4_kernels \
+    executorch.examples.models.muse_glimmer.helion_kernels.m5_max_8da4w /tmp/m5_max_8da4w_kernels.json
+python -m executorch.examples.models.muse_glimmer.export.export_solo --torchao assets/8da4w-g256 \
+    --backend mlx --activation-dtype bfloat16 --use-offgraph-kv-cache --max-prefill-chunk 512 \
+    --torchao-helion-kernels /tmp/m5_max_8da4w_kernels.json --output-dir exports/solo-8da4w-helion
+```
+
+Helion at `90bede6d5` on main captures the kernels the target pins. Other
+Helion revisions may capture different code.
+
 ## Tests
 
 `test/test_helion.py` covers the registry with stub kernels and the reference
@@ -85,4 +113,11 @@ attention, `test/test_generate.py` the generator with faked captures,
 `test/test_cache_kernels.py` the real kernels (a small target's chains, captured
 with Helion and run on Metal against the reference attention, where an MPS
 device and Helion are present), and `backends/mlx/test/mlx_cache_kernel_test.cpp`
-the runtime: registration, matching, and chains run over staged writes.
+the runtime: registration, matching, and chains run over staged writes. For the
+packed INT4 linears, `test/test_generate_packed_int4.py` covers their generator
+with faked captures, `custom_kernel_ops/test/test_packed_int4_linear_helion.py`
+the lowering over stand-in kernels, `test/test_packed_8da4w_kernels.py`
+each kernel of `codegen/packed_8da4w_kernels.py`, captured and, where MLX can
+compile Metal, run against the 8da4w formula, and
+`examples/models/muse-glimmer/tests/test_helion_8da4w_kernels.py` the M5 Max
+target's pipelines.
