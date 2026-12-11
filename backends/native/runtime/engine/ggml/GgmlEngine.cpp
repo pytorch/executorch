@@ -95,6 +95,8 @@ class LogCapture {
   }
   LogCapture(const LogCapture&) = delete;
   LogCapture& operator=(const LogCapture&) = delete;
+  LogCapture(LogCapture&&) = delete;
+  LogCapture& operator=(LogCapture&&) = delete;
 
   static std::string lines() {
     State& state = shared();
@@ -417,7 +419,8 @@ BackendLoad load_ggml_backends(const std::string& dir) {
   return load;
 }
 
-std::optional<GgmlDeviceType> device_type(enum ggml_backend_dev_type type) {
+constexpr std::optional<GgmlDeviceType> device_type(
+    enum ggml_backend_dev_type type) {
   switch (type) {
     case GGML_BACKEND_DEVICE_TYPE_CPU:
       return GgmlDeviceType::Cpu;
@@ -427,18 +430,27 @@ std::optional<GgmlDeviceType> device_type(enum ggml_backend_dev_type type) {
       return GgmlDeviceType::IntegratedGpu;
     case GGML_BACKEND_DEVICE_TYPE_ACCEL:
       return GgmlDeviceType::Accelerator;
-    default:
+    case GGML_BACKEND_DEVICE_TYPE_META:
       // A meta device wraps devices that are listed on their own.
       return std::nullopt;
   }
+  return std::nullopt;
 }
+static_assert(
+    device_type(GGML_BACKEND_DEVICE_TYPE_CPU) == GgmlDeviceType::Cpu &&
+    device_type(GGML_BACKEND_DEVICE_TYPE_GPU) == GgmlDeviceType::Gpu &&
+    device_type(GGML_BACKEND_DEVICE_TYPE_IGPU) ==
+        GgmlDeviceType::IntegratedGpu &&
+    device_type(GGML_BACKEND_DEVICE_TYPE_ACCEL) ==
+        GgmlDeviceType::Accelerator &&
+    !device_type(GGML_BACKEND_DEVICE_TYPE_META).has_value());
 
 } // namespace
 
 std::string ggml_backend_issue_summary() {
   BackendState& state = backend_state();
   const std::lock_guard<std::mutex> lock(state.mutex);
-  const std::string issues = join_issues(state.load.issues);
+  std::string issues = join_issues(state.load.issues);
   if (state.load.log.empty()) {
     return issues;
   }
