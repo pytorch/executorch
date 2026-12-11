@@ -19,7 +19,6 @@
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -72,43 +71,40 @@ std::string join_issues(const std::vector<GgmlBackendIssue>& issues) {
 }
 
 // ggml's warnings and errors from the thread that loads its backends, one
-// string of lines joined by "; ". Every message still reaches the logger that
-// was set. ggml keeps that logger in a process-wide global without a lock, so
-// the capture's state lives for the whole process, the logger keeps the
-// previous user data, and other threads' lines only pass through.
+// string of lines joined by "; ". The first capture installs a logger that
+// passes every message on to the logger set before it, and leaves it
+// installed: ggml keeps its logger in a process-wide global without a lock,
+// so swapping it for each load would race with other threads' logging. Only
+// that one install can still race with a thread logging at the same moment.
+// An embedding that sets its own logger later replaces this one; loads after
+// that record no lines.
 class LogCapture {
  public:
   LogCapture() {
-    State& state = shared();
-    const std::lock_guard<std::mutex> lock(state.mutex);
-    ggml_log_get(&state.previous, &state.previous_data);
-    state.owner = std::this_thread::get_id();
-    state.capturing = false;
-    state.text.clear();
-    ggml_log_set(&LogCapture::log, state.previous_data);
+    static std::once_flag installed;
+    std::call_once(installed, [] {
+      Previous& previous = previous_logger();
+      ggml_log_get(&previous.callback, &previous.user_data);
+      ggml_log_set(&LogCapture::log, nullptr);
+    });
+    active_ = this;
   }
   ~LogCapture() {
-    State& state = shared();
-    const std::lock_guard<std::mutex> lock(state.mutex);
-    ggml_log_set(state.previous, state.previous_data);
-    state.owner = std::thread::id();
+    active_ = nullptr;
   }
   LogCapture(const LogCapture&) = delete;
   LogCapture& operator=(const LogCapture&) = delete;
   LogCapture(LogCapture&&) = delete;
   LogCapture& operator=(LogCapture&&) = delete;
 
-  static std::string lines() {
-    State& state = shared();
-    const std::lock_guard<std::mutex> lock(state.mutex);
+  std::string lines() const {
     std::string out;
     size_t start = 0;
-    while (start < state.text.size()) {
-      size_t end = state.text.find('\n', start);
-      end = end == std::string::npos ? state.text.size() : end;
+    while (start < text_.size()) {
+      size_t end = text_.find('\n', start);
+      end = end == std::string::npos ? text_.size() : end;
       if (end > start) {
-        out +=
-            (out.empty() ? "" : "; ") + state.text.substr(start, end - start);
+        out += (out.empty() ? "" : "; ") + text_.substr(start, end - start);
       }
       start = end + 1;
     }
@@ -116,42 +112,39 @@ class LogCapture {
   }
 
  private:
-  struct State {
-    std::mutex mutex;
-    ggml_log_callback previous = nullptr;
-    void* previous_data = nullptr;
-    std::thread::id owner;
-    bool capturing = false;
-    std::string text;
+  struct Previous {
+    ggml_log_callback callback = nullptr;
+    void* user_data = nullptr;
   };
 
-  // Never destroyed, so a thread still holding the callback can call it.
-  static State& shared() {
-    static State* state = new State();
-    return *state;
+  // Written once, before the logger that reads it is installed.
+  static Previous& previous_logger() {
+    static Previous previous;
+    return previous;
   }
 
-  static void log(ggml_log_level level, const char* text, void* user_data) {
-    State& state = shared();
-    ggml_log_callback previous = nullptr;
-    {
-      const std::lock_guard<std::mutex> lock(state.mutex);
-      if (std::this_thread::get_id() == state.owner) {
-        if (level != GGML_LOG_LEVEL_CONT) {
-          state.capturing =
-              level == GGML_LOG_LEVEL_WARN || level == GGML_LOG_LEVEL_ERROR;
-        }
-        if (state.capturing) {
-          state.text += text;
-        }
+  static void log(ggml_log_level level, const char* text, void* /*unused*/) {
+    if (LogCapture* capture = active_) {
+      if (level != GGML_LOG_LEVEL_CONT) {
+        capture->capturing_ =
+            level == GGML_LOG_LEVEL_WARN || level == GGML_LOG_LEVEL_ERROR;
       }
-      previous = state.previous;
+      if (capture->capturing_) {
+        capture->text_ += text;
+      }
     }
-    if (previous != nullptr) {
-      previous(level, text, user_data);
+    const Previous& previous = previous_logger();
+    if (previous.callback != nullptr) {
+      previous.callback(level, text, previous.user_data);
     }
   }
+
+  static thread_local LogCapture* active_;
+  bool capturing_ = false;
+  std::string text_;
 };
+
+thread_local LogCapture* LogCapture::active_ = nullptr;
 
 void add_backends_without_devices(std::vector<GgmlBackendIssue>& issues) {
   for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
@@ -162,6 +155,7 @@ void add_backends_without_devices(std::vector<GgmlBackendIssue>& issues) {
   }
 }
 
+#ifdef GGML_BACKEND_DL
 // One spelling per directory: absolute, without a trailing separator, with
 // the symbolic links of its existing part resolved.
 std::string canonical_dir(const std::string& dir) {
@@ -176,6 +170,7 @@ std::string canonical_dir(const std::string& dir) {
   }
   return path.string();
 }
+#endif
 
 #if defined(GGML_BACKEND_DL) && !defined(_WIN32)
 // The backends ggml_backend_load_all_from_path() looks for, as of ggml 1.1.
@@ -369,21 +364,24 @@ std::string default_module_dir() {
 // backend contributes no device. Once a load registered a backend, later calls
 // reuse it, as loading another directory would register that backend a second
 // time; a load that registered none is tried again.
-BackendLoad load_ggml_backends(const std::string& dir) {
+// The caller holds state.mutex.
+BackendLoad load_ggml_backends_locked(
+    BackendState& state,
+    const std::string& dir) {
 #ifndef GGML_BACKEND_DL
   if (!dir.empty()) {
     throw std::invalid_argument(
         "ggml: backend_dir needs ggml built with GGML_BACKEND_DL");
   }
 #endif
-  BackendState& state = backend_state();
-  const std::lock_guard<std::mutex> lock(state.mutex);
   if (state.pinned) {
+#ifdef GGML_BACKEND_DL
     if (!dir.empty() && canonical_dir(dir) != state.canonical_dir) {
       throw std::invalid_argument(
           "ggml: backend modules were loaded from '" + state.load.dir +
           "', not '" + dir + "'");
     }
+#endif
     return state.load;
   }
 #ifdef GGML_BACKEND_DL
@@ -391,9 +389,11 @@ BackendLoad load_ggml_backends(const std::string& dir) {
 #else
   BackendLoad load;
 #endif
+  [[maybe_unused]] size_t registered = 0;
   {
     LogCapture capture;
 #ifdef GGML_BACKEND_DL
+    registered = ggml_backend_reg_count();
     ggml_backend_load_all_from_path(load.dir.c_str());
 #endif
     // The first registry access registers the backends a static ggml links,
@@ -413,10 +413,20 @@ BackendLoad load_ggml_backends(const std::string& dir) {
     load.issues.push_back({"CPU", missing});
   }
   state.canonical_dir = canonical_dir(load.dir);
+  // Backends an embedding registered before do not make this load one that
+  // worked.
+  state.pinned = ggml_backend_reg_count() > registered;
+#else
+  state.pinned = true;
 #endif
-  state.pinned = ggml_backend_reg_count() > 0;
   state.load = load;
   return load;
+}
+
+BackendLoad load_ggml_backends(const std::string& dir) {
+  BackendState& state = backend_state();
+  const std::lock_guard<std::mutex> lock(state.mutex);
+  return load_ggml_backends_locked(state, dir);
 }
 
 constexpr std::optional<GgmlDeviceType> device_type(
@@ -485,7 +495,12 @@ std::string ggml_executable_path() {
 
 // cppcheck-suppress unusedFunction
 GgmlBackendReport ggml_backend_report(std::string_view backend_dir) {
-  const BackendLoad load = load_ggml_backends(std::string(backend_dir));
+  // One critical section loads and lists the devices, so a concurrent load
+  // cannot register devices between the two or grow the registry mid-list.
+  BackendState& state = backend_state();
+  const std::lock_guard<std::mutex> lock(state.mutex);
+  const BackendLoad load =
+      load_ggml_backends_locked(state, std::string(backend_dir));
   GgmlBackendReport report;
   report.backend_dir = load.dir;
 #ifdef GGML_BACKEND_DL

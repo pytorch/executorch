@@ -461,9 +461,12 @@ class ServingChat:
         queued before the runtime observed stop() pushed the count to max_tokens."""
         text = ""
         stopped = False
+        overlap = max((len(stop) - 1 for stop in stops if stop), default=0)
         async for tok in stream:
+            # Only a match ending in the new chunk can be new.
+            start = max(0, len(text) - overlap)
             text += tok
-            if stops and _earliest_stop(text, stops) is not None:
+            if stops and _earliest_stop(text[start:], stops) is not None:
                 stopped = True
                 self._cancel_generation(stream)
                 async for _ in stream:  # drain so stats_cb fires

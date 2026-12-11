@@ -19,40 +19,38 @@ endif()
 if(NOT DEFINED BUILD_SHARED_LIBS)
   set(BUILD_SHARED_LIBS OFF)
 endif()
-# ggml builds backend modules only as shared libraries; they and ggml's own
-# libraries stay shared in this scope while ExecuTorch's stay as configured. The
-# modules are collected in one directory, also under multi-config generators,
-# which the tests run in; other binaries take its path as --backend_dir.
 if(GGML_BACKEND_DL)
-  set(_native_shared_libs ${BUILD_SHARED_LIBS})
-  set(_native_runtime_output_dir ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
-  set(BUILD_SHARED_LIBS ON)
   set(NATIVE_GGML_BACKEND_DIR
       ${CMAKE_CURRENT_BINARY_DIR}/ggml/backends
       CACHE INTERNAL "Directory of the ggml backend modules"
   )
-  set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${NATIVE_GGML_BACKEND_DIR})
-  foreach(_config ${CMAKE_CONFIGURATION_TYPES})
-    string(TOUPPER ${_config} _config)
-    set(CMAKE_LIBRARY_OUTPUT_DIRECTORY_${_config} ${NATIVE_GGML_BACKEND_DIR})
-    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_${_config} ${NATIVE_GGML_BACKEND_DIR})
-  endforeach()
 endif()
 # ggml defaults CUDA graphs off unless built by llama.cpp; decode replays one
 # graph per token, and launching its kernels one by one costs ~2 ms per step.
 if(NOT DEFINED GGML_CUDA_GRAPHS)
   set(GGML_CUDA_GRAPHS_DEFAULT ON)
 endif()
-add_subdirectory(${_native_llama_cpp_dir}/ggml ${CMAKE_CURRENT_BINARY_DIR}/ggml)
-if(GGML_BACKEND_DL)
-  set(BUILD_SHARED_LIBS ${_native_shared_libs})
-  set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${_native_runtime_output_dir})
-  foreach(_config ${CMAKE_CONFIGURATION_TYPES})
-    string(TOUPPER ${_config} _config)
-    unset(CMAKE_LIBRARY_OUTPUT_DIRECTORY_${_config})
-    unset(CMAKE_RUNTIME_OUTPUT_DIRECTORY_${_config})
-  endforeach()
-endif()
+# ggml builds backend modules only as shared libraries; they and ggml's own
+# libraries are shared, and the modules are collected in one directory, also
+# under multi-config generators, which the tests run in; other binaries take its
+# path as --backend_dir. The function's scope keeps those settings to ggml's
+# directory, so ExecuTorch's libraries and the caller's output directories stay
+# as configured.
+function(native_add_ggml)
+  if(GGML_BACKEND_DL)
+    set(BUILD_SHARED_LIBS ON)
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${NATIVE_GGML_BACKEND_DIR})
+    foreach(_config ${CMAKE_CONFIGURATION_TYPES})
+      string(TOUPPER ${_config} _config)
+      set(CMAKE_LIBRARY_OUTPUT_DIRECTORY_${_config} ${NATIVE_GGML_BACKEND_DIR})
+      set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_${_config} ${NATIVE_GGML_BACKEND_DIR})
+    endforeach()
+  endif()
+  add_subdirectory(
+    ${_native_llama_cpp_dir}/ggml ${CMAKE_CURRENT_BINARY_DIR}/ggml
+  )
+endfunction()
+native_add_ggml()
 if(NOT GGML_CPU)
   message(FATAL_ERROR "The native GGML engine requires GGML_CPU=ON")
 endif()

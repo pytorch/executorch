@@ -144,6 +144,30 @@ if(EXECUTORCH_BUILD_NATIVE_VULKAN)
 endif()
 
 if(EXECUTORCH_BUILD_NATIVE_GGML)
+  # ggml's output directories stay in its own scope: a target the engine's
+  # directory defines after ggml keeps the per-configuration output directories
+  # its caller set.
+  foreach(_config ${CMAKE_CONFIGURATION_TYPES})
+    string(TOUPPER ${_config} _config)
+    foreach(_kind LIBRARY RUNTIME)
+      get_target_property(
+        _native_dir native_ggml_engine ${_kind}_OUTPUT_DIRECTORY_${_config}
+      )
+      if(NOT _native_dir)
+        set(_native_dir "")
+      endif()
+      if(NOT _native_dir STREQUAL
+         "${CMAKE_${_kind}_OUTPUT_DIRECTORY_${_config}}"
+      )
+        message(
+          FATAL_ERROR
+            "native_ggml_engine's ${_kind}_OUTPUT_DIRECTORY_${_config} is "
+            "'${_native_dir}', not the configured "
+            "'${CMAKE_${_kind}_OUTPUT_DIRECTORY_${_config}}'"
+        )
+      endif()
+    endforeach()
+  endforeach()
   # With GGML_BACKEND_DIR, an empty backend_dir loads the modules installed
   # there instead of those built beside the tests.
   if(GGML_BACKEND_DIR)

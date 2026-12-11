@@ -18,6 +18,7 @@ from executorch.backends.arm.vgf.backend import VgfBackend
 from executorch.backends.arm.vgf.partitioner import VgfPartitioner
 from executorch.exir import EdgeCompileConfig, to_edge
 from executorch.exir.dialects._ops import ops as exir_ops
+from tosa_tools import tosa_serializer as ts
 
 
 class _Conv1d(torch.nn.Module):
@@ -88,9 +89,6 @@ def test_other_convolutions_unchanged(module_cls, args, kwargs, shape):
 
 
 def test_rewrite_is_scoped_to_vgf_preprocess(monkeypatch):
-    from tosa.Op import Op  # type: ignore[import-untyped]
-    from tosa.TosaGraph import TosaGraph  # type: ignore[import-untyped]
-
     monkeypatch.setattr(
         VgfBackend,
         "_compile_tosa_flatbuffer",
@@ -105,9 +103,10 @@ def test_rewrite_is_scoped_to_vgf_preprocess(monkeypatch):
     ]:
         program = _export(module, inputs).exported_program()
         result = backend.preprocess(program, spec._to_list())
-        block = TosaGraph.GetRootAs(result.processed_bytes, 0).Regions(0).Blocks(0)
-        operators = [block.Operators(i).Op() for i in range(block.OperatorsLength())]
-        assert (Op.DEPTHWISE_CONV2D in operators) == expected_depthwise
+        graph = ts.TosaSerializer()
+        assert graph.deserializeFlatbuffer(bytes(result.processed_bytes))
+        operators = [op.op for op in graph.regions[0].basicBlocks[0].operators]
+        assert (ts.Op.DEPTHWISE_CONV2D in operators) == expected_depthwise
 
 
 @pytest.mark.parametrize(

@@ -216,9 +216,11 @@ struct GgmlBackendReport {
 // host never registers the backends ggml links, but the report does, so it
 // starts a linked GPU runtime. Needs no host, and still reports when no CPU
 // backend loaded; `log` misses what linked backends logged if something used
-// ggml's registry first. A call or host that loads swaps ggml's process-wide
-// logger meanwhile; ggml keeps that logger without a lock, so no other thread
-// should run ggml then.
+// ggml's registry first. The first call or host that loads installs a logger
+// that passes every line on to the logger set before it and stays installed;
+// ggml keeps its logger without a lock, so no other thread should log through
+// ggml during that first load. A logger an embedding sets later replaces it,
+// and later loads then record no `log`.
 GgmlBackendReport ggml_backend_report(std::string_view backend_dir);
 
 // The running executable, absolute, whose directory an empty backend_dir

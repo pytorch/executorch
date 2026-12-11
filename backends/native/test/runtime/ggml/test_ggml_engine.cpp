@@ -25,6 +25,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <latch>
 #include <limits>
 #include <map>
 #include <memory>
@@ -607,6 +608,66 @@ TEST(GgmlEngineTest, RetriesALoadThatRegisteredNothing) {
       "");
 }
 
+// Exits 0 if, while another thread loads from `dir`, the report from `empty`,
+// if this thread got one, and the other thread's each agree with themselves: a
+// report lists the CPU or names it missing, never both. The last thread to
+// reach the latch usually takes the lock first, so this thread's load of
+// nothing usually runs first and its device list overlaps the other's load.
+[[noreturn]] void report_during_another_load(
+    const std::filesystem::path& empty,
+    const std::filesystem::path& dir) {
+  unsetenv("GGML_BACKEND_PATH");
+  const auto agrees = [](const GgmlBackendReport& report) {
+    const bool has_cpu =
+        std::ranges::any_of(report.devices, [](const GgmlDeviceInfo& device) {
+          return device.type == GgmlDeviceType::Cpu;
+        });
+    const bool no_cpu = std::ranges::any_of(
+        report.issues,
+        [](const GgmlBackendIssue& issue) { return issue.module == "CPU"; });
+    return has_cpu != no_cpu;
+  };
+  std::latch start(2);
+  GgmlBackendReport dir_report;
+  std::thread other([&] {
+    start.arrive_and_wait();
+    dir_report = ggml_backend_report(dir.string());
+  });
+  start.arrive_and_wait();
+  std::optional<GgmlBackendReport> empty_report;
+  try {
+    empty_report = ggml_backend_report(empty.string());
+  } catch (const std::invalid_argument&) {
+    // The load from `dir` came first and stays.
+  }
+  other.join();
+  std::filesystem::remove_all(empty);
+  exit_removing(
+      dir, agrees(dir_report) && (!empty_report || agrees(*empty_report)));
+}
+
+// A smoke test of concurrent first loads: it does not force the interleaving
+// that races, so a thread sanitizer run, not a pass here, shows the race is
+// gone. Loads race only until one registers a backend, so each try runs in a
+// new child.
+TEST(GgmlEngineTest, ConcurrentLoadsGiveConsistentReports) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    EXPECT_EXIT(
+        {
+          const std::filesystem::path empty = linked_module_dir(
+              "ptn_ggml_race_empty", [](const std::string&) { return false; });
+          report_during_another_load(
+              empty,
+              linked_module_dir("ptn_ggml_race", [](const std::string& file) {
+                return file.starts_with("libggml-cpu");
+              }));
+        },
+        ::testing::ExitedWithCode(0),
+        "");
+  }
+}
+
 // Exits 0 if the report from `dir` lists the CPU and names only the GPU
 // module that does not load, not the CPU variants ggml did not choose, a
 // report with no directory reuses that load, and a GPU host's error names the
@@ -705,6 +766,110 @@ TEST(GgmlEngineTest, BackendReportNamesABackendWithoutDevices) {
           "ptn_ggml_no_device",
           PTN_GGML_TEST_MODULE_NO_DEVICE,
           "libggml-cuda.so")),
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+// A backend the embedding registered before the first load does not make an
+// empty directory's load one that worked.
+TEST(GgmlEngineTest, RetriesAfterAnEmbeddingRegisteredABackend) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      {
+        ggml_backend_load(PTN_GGML_TEST_MODULE_NO_DEVICE);
+        const std::filesystem::path empty = linked_module_dir(
+            "ptn_ggml_embedded_empty",
+            [](const std::string&) { return false; });
+        retry_after_an_empty_load(
+            empty,
+            linked_module_dir(
+                "ptn_ggml_embedded_retry", [](const std::string& file) {
+                  return file.starts_with("libggml-cpu");
+                }));
+      },
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+// Exits 0 if, with an app logger set before the first load, the report keeps
+// the stand-in's line and the app logger receives it, and a line logged after
+// the load.
+[[noreturn]] void report_with_an_app_logger(const std::filesystem::path& dir) {
+  unsetenv("GGML_BACKEND_PATH");
+  static std::string received;
+  ggml_log_set(
+      [](ggml_log_level, const char* text, void*) { received += text; },
+      nullptr);
+  const GgmlBackendReport report = ggml_backend_report(dir.string());
+  ggml_log_callback callback = nullptr;
+  void* user_data = nullptr;
+  ggml_log_get(&callback, &user_data);
+  callback(GGML_LOG_LEVEL_WARN, "after the load\n", user_data);
+  const bool kept =
+      report.log.find("nodevice: no device found") != std::string::npos;
+  const bool passed_on =
+      received.find("nodevice: no device found\n") != std::string::npos &&
+      received.find("after the load\n") != std::string::npos;
+  exit_removing(dir, kept && passed_on);
+}
+
+TEST(GgmlEngineTest, BackendReportPassesLinesToTheAppLogger) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      report_with_an_app_logger(cpu_modules_and(
+          "ptn_ggml_app_logger",
+          PTN_GGML_TEST_MODULE_NO_DEVICE,
+          "libggml-cuda.so")),
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+int g_app_logger_calls = 0;
+bool g_app_logger_replaced = false;
+
+// Counts its calls and notes any made while another logger was installed.
+void counting_app_logger(ggml_log_level, const char*, void*) {
+  ggml_log_callback current = nullptr;
+  void* user_data = nullptr;
+  ggml_log_get(&current, &user_data);
+  ++g_app_logger_calls;
+  g_app_logger_replaced =
+      g_app_logger_replaced || current != &counting_app_logger;
+}
+
+// Exits 0 if an app logger set after the first load stays the process's
+// logger through a second load, which runs because the first, from `empty`,
+// registered nothing.
+[[noreturn]] void reload_after_an_app_logger(
+    const std::filesystem::path& empty,
+    const std::filesystem::path& dir) {
+  unsetenv("GGML_BACKEND_PATH");
+  ggml_backend_report(empty.string());
+  ggml_log_set(&counting_app_logger, nullptr);
+  const GgmlBackendReport report = ggml_backend_report(dir.string());
+  ggml_log_callback current = nullptr;
+  void* user_data = nullptr;
+  ggml_log_get(&current, &user_data);
+  std::filesystem::remove_all(empty);
+  exit_removing(
+      dir,
+      !report.devices.empty() && g_app_logger_calls > 0 &&
+          !g_app_logger_replaced && current == &counting_app_logger);
+}
+
+TEST(GgmlEngineTest, LaterLoadsLeaveTheLoggerAlone) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      {
+        const std::filesystem::path empty = linked_module_dir(
+            "ptn_ggml_logger_empty", [](const std::string&) { return false; });
+        reload_after_an_app_logger(
+            empty,
+            cpu_modules_and(
+                "ptn_ggml_logger_reload",
+                PTN_GGML_TEST_MODULE_NO_DEVICE,
+                "libggml-cuda.so"));
+      },
       ::testing::ExitedWithCode(0),
       "");
 }
@@ -832,13 +997,13 @@ TEST(GgmlEngineTest, BackendReportNamesTheCpuVariantGgmlTried) {
 
 // ggml's logger is one process-wide global, so another thread that logs while
 // the backends load calls the capture. The first load runs in a re-executed
-// child. The other thread races ggml's unlocked logger global, formally
-// undefined behavior; it stays as the one check that the capture keeps only
-// the loading thread's lines.
+// child. The other thread races the capture logger's one-time install into
+// ggml's unlocked global, formally undefined behavior; it stays as the one
+// check that the capture keeps only the loading thread's lines.
 TEST(GgmlEngineTest, BackendReportKeepsOtherThreadsLinesOut) {
 #ifdef PTN_TEST_THREAD_SANITIZED
-  GTEST_SKIP() << "the other thread races ggml's unlocked logger global, "
-                  "which ggml_backend_report() tells callers not to do";
+  GTEST_SKIP() << "the other thread races the capture logger's one-time "
+                  "install into ggml's unlocked logger global";
 #endif
   ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
   EXPECT_EXIT(
