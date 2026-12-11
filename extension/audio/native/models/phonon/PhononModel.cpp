@@ -3,6 +3,7 @@
 #include <executorch/extension/audio/native/models/phonon/PhononModel.h>
 
 #include <cmath>
+#include <optional>
 #include <span>
 #include <stdexcept>
 
@@ -96,20 +97,26 @@ struct Chunk {
 
 class PhononModel final : public TtsModel {
  public:
-  explicit PhononModel(const AudioModelDir& model_dir)
-      : model_(model_dir.model),
-        flow_lm_(flow_lm::Config::load(model_)),
-        mimi_(mimi::Config::load(model_)),
-        tokenizer_(load_sentencepiece(model_dir)) {
+  // `ptn_model` is the package of a ptn model, which creates sessions on an
+  // engine; a program on another runtime needs none.
+  PhononModel(
+      const AudioModelFiles& files,
+      ProgramRef program,
+      std::optional<ptn::Model> ptn_model)
+      : ptn_model_(std::move(ptn_model)),
+        flow_lm_(flow_lm::Config::load(program)),
+        mimi_(mimi::Config::load(program)),
+        tokenizer_(load_sentencepiece(files)) {
     const int64_t d = flow_lm_.dim, p = flow_lm_.max_prefill;
     require_signature(
-        model_,
+        program,
         "voice_embed",
         {{ptn::kFloat, {1, p, d}, {1, 1, d}}},
         {{ptn::kFloat, {1, p, d}, {1, 1, d}}});
-    const auto voice = model_dir.asset("default-voice.safetensors");
+    const auto voice = files.asset("default-voice.safetensors");
     require(
-        voice.has_value(), "Needs default-voice.safetensors in the model directory");
+        voice.has_value(),
+        "Needs default-voice.safetensors in the model directory");
     voice_ = load_voice(voice->string(), d, p);
   }
 
@@ -120,9 +127,9 @@ class PhononModel final : public TtsModel {
   std::unique_ptr<TtsSession> create_session(
       ptn::EngineHost& host) const override;
 
-  const ptn::Model& model() const {
-    return model_;
-  }
+  std::unique_ptr<TtsSession> create_program_session(
+      Program& program) const override;
+
   const flow_lm::Config& flow_lm() const {
     return flow_lm_;
   }
@@ -149,7 +156,7 @@ class PhononModel final : public TtsModel {
   }
 
  private:
-  ptn::Model model_;
+  std::optional<ptn::Model> ptn_model_;
   flow_lm::Config flow_lm_;
   mimi::Config mimi_;
   std::unique_ptr<tokenizers::SPTokenizer> tokenizer_;
@@ -158,11 +165,16 @@ class PhononModel final : public TtsModel {
 
 class PhononSession final : public TtsSession {
  public:
-  PhononSession(const PhononModel& model, ptn::EngineHost& host)
+  // `owned` is the session `runner` runs on, if the session owns it.
+  PhononSession(
+      const PhononModel& model,
+      RunnerRef runner,
+      std::unique_ptr<ptn::Session> owned = nullptr)
       : model_(model),
-        session_(model.model().create_session(host)),
-        flow_lm_(session_, model.flow_lm()),
-        mimi_(session_, model.mimi()) {}
+        owned_(std::move(owned)),
+        runner_(runner),
+        flow_lm_(runner_, model.flow_lm()),
+        mimi_(runner_, model.mimi()) {}
 
   TtsStatus synthesize(const TtsInput& input, const AudioCallback& on_audio)
       override {
@@ -173,7 +185,8 @@ class PhononSession final : public TtsSession {
     const int64_t voice_end = flow_lm_.prefill(embed_voice(), 0);
     mimi_.reset();
     TtsStatus status = TtsStatus::kComplete;
-    for (const Chunk& chunk : model_.chunks(std::get<std::string>(input.text))) {
+    for (const Chunk& chunk :
+         model_.chunks(std::get<std::string>(input.text))) {
       const int64_t pos = flow_lm_.prefill_text(chunk.tokens, voice_end);
       const flow_lm::Stop stop = flow_lm_.generate(
           pos, chunk.limits, noise, stddev, [&](std::span<const float> latent) {
@@ -194,7 +207,7 @@ class PhononSession final : public TtsSession {
     const Voice& voice = model_.voice();
     const int64_t dim = model_.flow_lm().dim;
     std::vector<float> embeds(voice.latents.size());
-    run(session_,
+    run(runner_,
         "voice_embed",
         {{ptn::kFloat,
           {1, voice.frames, dim},
@@ -204,20 +217,39 @@ class PhononSession final : public TtsSession {
   }
 
   const PhononModel& model_;
-  ptn::Session session_;
+  std::unique_ptr<ptn::Session> owned_;
+  RunnerRef runner_;
   flow_lm::FlowLm flow_lm_;
   mimi::Decoder mimi_;
 };
 
 std::unique_ptr<TtsSession> PhononModel::create_session(
     ptn::EngineHost& host) const {
-  return std::make_unique<PhononSession>(*this, host);
+  if (!ptn_model_) {
+    throw std::invalid_argument("This Phonon runs on a program, not an engine");
+  }
+  auto session =
+      std::make_unique<ptn::Session>(ptn_model_->create_session(host));
+  const RunnerRef runner(*session);
+  return std::make_unique<PhononSession>(*this, runner, std::move(session));
+}
+
+std::unique_ptr<TtsSession> PhononModel::create_program_session(
+    Program& program) const {
+  return std::make_unique<PhononSession>(*this, program);
 }
 
 } // namespace
 
 std::unique_ptr<TtsModel> create_model(const AudioModelDir& model_dir) {
-  return std::make_unique<PhononModel>(model_dir);
+  return std::make_unique<PhononModel>(
+      model_dir, model_dir.model, model_dir.model);
+}
+
+std::unique_ptr<TtsModel> create_program_model(
+    const AudioModelFiles& files,
+    const Program& program) {
+  return std::make_unique<PhononModel>(files, program, std::nullopt);
 }
 
 std::pair<std::string, int> prepare_text(const std::string& text) {

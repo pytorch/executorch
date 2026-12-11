@@ -1,9 +1,9 @@
 # (c) Meta Platforms, Inc. and affiliates. Confidential and proprietary.
 
 """Tiny packages with Phonon's text_embed, flow_lm and mimi_decode methods,
-whose PCM shows what the host did. Each PCM frame is [Mimi frames since the
-last reset, cache position of the latent, first value of the embedding that
-produced it plus noise]."""
+whose PCM shows what the host did, as ExecuTorch Native packages or as .pte
+programs. Each PCM frame is [Mimi frames since the last reset, cache position
+of the latent, first value of the embedding that produced it plus noise]."""
 
 import os
 import shutil
@@ -12,6 +12,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from executorch.exir import EdgeCompileConfig, to_edge
 from executorch.exir.native import to_native
 
 DIM, LATENT_DIM, FRAME_SAMPLES = 4, 2, 3
@@ -35,6 +36,14 @@ class FlowLm(torch.nn.Module):
         return latent, position - self.eos_position, (last + 1).unsqueeze(1)
 
 
+class FlowLmFromPosition(FlowLm):
+    """flow_lm as the .pte export writes it: the position of the first row."""
+
+    def forward(self, embeds, input_pos, noise):
+        positions = input_pos + torch.arange(embeds.shape[1])
+        return super().forward(embeds, positions, noise)
+
+
 class Mimi(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -46,9 +55,41 @@ class Mimi(torch.nn.Module):
         return torch.cat([frames.view(1, 1, 1), latent], dim=2)
 
 
-def export_programs(eos_position, extra=None):
+class MimiWithState(torch.nn.Module):
+    """mimi_decode as the .pte export writes it for most backends: the frames
+    since the reset are an input and an output."""
+
+    def forward(self, latent, frames):
+        frames = frames + 1
+        return torch.cat([frames.view(1, 1, 1), latent], dim=2), frames
+
+
+def flow_lm_program(eos_position, seq, pte):
+    noise = torch.zeros(1, LATENT_DIM)
+    if pte:
+        return (
+            FlowLmFromPosition(eos_position),
+            (torch.zeros(1, 2, DIM), torch.zeros(1, dtype=torch.long), noise),
+            ({1: seq}, None, None),
+        )
+    return (
+        FlowLm(eos_position),
+        (torch.zeros(1, 2, DIM), torch.arange(2), noise),
+        ({1: seq}, {0: seq}, None),
+    )
+
+
+def mimi_program(pte):
+    latent = torch.zeros(1, 1, LATENT_DIM)
+    if pte:
+        return MimiWithState(), (latent, torch.zeros(1)), None
+    return Mimi(), (latent, torch.ones(1)), None
+
+
+def export_programs(eos_position, extra=None, pte=False):
     """text_embed, flow_lm and mimi_decode, plus `extra` {name: (module,
-    example inputs, dynamic shapes)}."""
+    example inputs, dynamic shapes)}. `pte` writes flow_lm and mimi_decode as
+    the .pte export does."""
     seq = torch.export.Dim("seq", min=1, max=MAX_PREFILL)
     weights = torch.zeros(AUDIO_BOS_ID + 1, DIM)
     weights[:, 0] = torch.arange(AUDIO_BOS_ID + 1)
@@ -59,16 +100,8 @@ def export_programs(eos_position, extra=None):
             (torch.zeros(1, 2, dtype=torch.long),),
             ({1: seq},),
         ),
-        "flow_lm": (
-            FlowLm(eos_position),
-            (torch.zeros(1, 2, DIM), torch.arange(2), torch.zeros(1, LATENT_DIM)),
-            ({1: seq}, {0: seq}, None),
-        ),
-        "mimi_decode": (
-            Mimi(),
-            (torch.zeros(1, 1, LATENT_DIM), torch.ones(1)),
-            None,
-        ),
+        "flow_lm": flow_lm_program(eos_position, seq, pte),
+        "mimi_decode": mimi_program(pte),
     } | (extra or {})
     return {
         name: torch.export.export(module, inputs, dynamic_shapes=shapes)
@@ -99,6 +132,35 @@ def save_package(directory, model, programs, frame_rate, temperature=0.5, **meta
         }
         | metadata,
     ).save(str(directory / "model.ptn"))
+    shutil.copyfile(TOKENIZER, directory / "tokenizer.model")
+
+
+def save_pte_package(
+    directory, model, programs, frame_rate, temperature=0.5, **metadata
+):
+    """Writes the .pte and tokenizer.model. `metadata` overrides the constant methods."""
+    directory = Path(directory)
+    program = to_edge(
+        programs,
+        constant_methods={
+            "format_version": 2,
+            "sample_rate": 24000,
+            "mimi_state_in_program": 0,
+            "dim": DIM,
+            "latent_dim": LATENT_DIM,
+            "frame_samples": FRAME_SAMPLES,
+            "frame_rate": float(frame_rate),
+            "max_context": MAX_CONTEXT,
+            "max_prefill": MAX_PREFILL,
+            "eos_threshold": 0.0,
+            "temperature": float(temperature),
+            "bos_embeds": torch.full((1, 1, DIM), BOS),
+        }
+        | metadata,
+        compile_config=EdgeCompileConfig(_check_ir_validity=False),
+    ).to_executorch()
+    with (directory / f"{model}.pte").open("wb") as file:
+        program.write_to_file(file)
     shutil.copyfile(TOKENIZER, directory / "tokenizer.model")
 
 

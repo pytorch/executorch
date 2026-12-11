@@ -18,4 +18,8 @@ void check_input(const TtsInput& input, const TtsCapabilities& capabilities) {
   }
 }
 
+std::unique_ptr<TtsSession> TtsModel::create_program_session(Program&) const {
+  throw std::invalid_argument("This model has no .pte pathway");
+}
+
 } // namespace executorch::extension::audio

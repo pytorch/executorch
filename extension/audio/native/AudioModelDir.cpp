@@ -5,8 +5,8 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
-#include <vector>
 #include <utility>
+#include <vector>
 
 namespace executorch::extension::audio {
 namespace {
@@ -25,11 +25,12 @@ auto require(const std::string& key, Read read) {
   throw std::runtime_error("Package lacks metadata " + key);
 }
 
-// The one .ptn package in dir.
-fs::path find_package(const fs::path& dir) {
+} // namespace
+
+fs::path find_package(const fs::path& dir, std::string_view extension) {
   std::vector<std::string> names;
   for (const fs::directory_entry& entry : fs::directory_iterator(dir)) {
-    if (entry.is_regular_file() && entry.path().extension() == ".ptn") {
+    if (entry.is_regular_file() && entry.path().extension() == extension) {
       names.push_back(entry.path().filename().string());
     }
   }
@@ -40,15 +41,14 @@ fs::path find_package(const fs::path& dir) {
       listed += (listed.empty() ? " (" : ", ") + name;
     }
     throw std::runtime_error(
-        dir.string() + " must hold exactly one .ptn package, not " +
-        std::to_string(names.size()) + (listed.empty() ? "" : listed + ")"));
+        dir.string() + " must hold exactly one " + std::string(extension) +
+        " package, not " + std::to_string(names.size()) +
+        (listed.empty() ? "" : listed + ")"));
   }
   return dir / names.front();
 }
 
-} // namespace
-
-std::optional<fs::path> AudioModelDir::asset(std::string_view name) const {
+std::optional<fs::path> AudioModelFiles::asset(std::string_view name) const {
   fs::path path = dir / name;
   if (fs::is_regular_file(path)) {
     return path;
@@ -57,7 +57,7 @@ std::optional<fs::path> AudioModelDir::asset(std::string_view name) const {
 }
 
 AudioModelDir AudioModelDir::load(const std::string& dir) {
-  ptn::Model model = ptn::Model::load_file(find_package(dir).string());
+  ptn::Model model = ptn::Model::load_file(find_package(dir, ".ptn").string());
   AudioContract contract{
       require(
           "model",
@@ -66,7 +66,7 @@ AudioModelDir AudioModelDir::load(const std::string& dir) {
           "sample_rate",
           [&](const std::string& key) { return model.metadata_int(key); }),
   };
-  return {std::move(model), std::move(contract), dir};
+  return {{std::move(contract), dir}, std::move(model)};
 }
 
 } // namespace executorch::extension::audio

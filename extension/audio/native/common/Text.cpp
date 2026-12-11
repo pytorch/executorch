@@ -96,7 +96,7 @@ bool is_ascii_alnum(char c) {
 }
 
 std::unique_ptr<tokenizers::SPTokenizer> load_sentencepiece(
-    const AudioModelDir& model_dir) {
+    const AudioModelFiles& model_dir) {
   const auto path = model_dir.asset("tokenizer.model");
   if (!path) {
     throw std::runtime_error(

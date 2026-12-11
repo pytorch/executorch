@@ -12,6 +12,20 @@ fbcode_target(
     visibility = ["PUBLIC"],
 )
 
+# A model directory with a .pte program.
+fbcode_target(
+    _kind = runtime.cxx_library,
+    name = "pte_model_dir",
+    srcs = ["PteModelDir.cpp"],
+    exported_headers = ["PteModelDir.h"],
+    exported_deps = [
+        ":audio_model_dir",
+        "//executorch/extension/audio/native/common:common",
+    ],
+    deps = ["//executorch/extension/audio/native/common:pte_program"],
+    visibility = ["PUBLIC"],
+)
+
 fbcode_target(
     _kind = runtime.cxx_test,
     name = "audio_model_dir_test",

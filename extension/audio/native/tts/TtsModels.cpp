@@ -15,25 +15,49 @@ namespace {
 struct ModelEntry {
   std::string_view name;
   std::unique_ptr<TtsModel> (*create)(const AudioModelDir&);
+  // Null for a model without a .pte pathway.
+  std::unique_ptr<TtsModel> (
+      *create_for_program)(const AudioModelFiles&, const Program&) = nullptr;
 };
 
 constexpr std::array kModels{
-    ModelEntry{"phonon", &phonon::create_model},
+    ModelEntry{"phonon", &phonon::create_model, &phonon::create_program_model},
 };
+
+const ModelEntry& find_model(const std::string& name) {
+  for (const ModelEntry& entry : kModels) {
+    if (entry.name == name) {
+      return entry;
+    }
+  }
+  throw std::runtime_error("No TTS model named " + name);
+}
+
+template <typename Create>
+std::unique_ptr<TtsModel> create_named(const ModelEntry& entry, Create create) {
+  try {
+    return create();
+  } catch (const std::runtime_error& error) {
+    throw std::runtime_error(std::string(entry.name) + ": " + error.what());
+  }
+}
 
 } // namespace
 
 std::unique_ptr<TtsModel> create_tts_model(const AudioModelDir& model_dir) {
-  for (const ModelEntry& entry : kModels) {
-    if (entry.name == model_dir.contract.model) {
-      try {
-        return entry.create(model_dir);
-      } catch (const std::runtime_error& error) {
-        throw std::runtime_error(std::string(entry.name) + ": " + error.what());
-      }
-    }
+  const ModelEntry& entry = find_model(model_dir.contract.model);
+  return create_named(entry, [&] { return entry.create(model_dir); });
+}
+
+std::unique_ptr<TtsModel> create_tts_model(
+    const AudioModelFiles& files,
+    const Program& program) {
+  const ModelEntry& entry = find_model(files.contract.model);
+  if (!entry.create_for_program) {
+    throw std::runtime_error(std::string(entry.name) + ": no .pte pathway");
   }
-  throw std::runtime_error("No TTS model named " + model_dir.contract.model);
+  return create_named(
+      entry, [&] { return entry.create_for_program(files, program); });
 }
 
 } // namespace executorch::extension::audio

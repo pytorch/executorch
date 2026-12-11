@@ -8,7 +8,9 @@ fbcode_target(
     name = "mimi",
     srcs = ["Mimi.cpp"],
     exported_headers = ["Mimi.h"],
-    exported_deps = ["//executorch/backends/native/runtime/api:api"],
-    deps = ["//executorch/extension/audio/native/common:common"],
+    exported_deps = [
+        "//executorch/backends/native/runtime/api:api",
+        "//executorch/extension/audio/native/common:common",
+    ],
     visibility = ["//executorch/extension/audio/native/..."],
 )

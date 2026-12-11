@@ -29,7 +29,7 @@ bool is_ascii_alnum(char c);
 // The model directory's SentencePiece tokenizer.model. Throws
 // std::runtime_error if it has none or it does not load.
 std::unique_ptr<tokenizers::SPTokenizer> load_sentencepiece(
-    const AudioModelDir& model_dir);
+    const AudioModelFiles& model_dir);
 
 // Tokens of text, without BOS or EOS.
 std::vector<int64_t> encode(

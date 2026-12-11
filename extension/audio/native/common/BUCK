@@ -10,12 +10,14 @@ fbcode_target(
     srcs = [
         "ModelIo.cpp",
         "NoiseGenerator.cpp",
+        "Program.cpp",
         "Tensors.cpp",
         "Text.cpp",
     ],
     exported_headers = [
         "ModelIo.h",
         "NoiseGenerator.h",
+        "Program.h",
         "Tensors.h",
         "Text.h",
     ],
@@ -25,6 +27,20 @@ fbcode_target(
         "//pytorch/tokenizers:sentencepiece",
     ],
     visibility = ["//executorch/extension/audio/native/..."],
+)
+
+# Program on ExecuTorch's runtime, for a .pte.
+fbcode_target(
+    _kind = runtime.cxx_library,
+    name = "pte_program",
+    srcs = ["PteProgram.cpp"],
+    exported_headers = ["PteProgram.h"],
+    exported_deps = [
+        ":common",
+        "//executorch/extension/module:module",
+        "//executorch/extension/tensor:tensor",
+    ],
+    visibility = ["//executorch/..."],
 )
 
 fbcode_target(

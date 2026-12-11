@@ -19,6 +19,13 @@ namespace executorch::extension::audio::phonon {
 // std::runtime_error if the package is incompatible.
 std::unique_ptr<TtsModel> create_model(const AudioModelDir& model_dir);
 
+// Loads the Phonon .pte, tokenizer and voice written by export_audio.
+// Sessions come from create_program_session. Throws
+// std::runtime_error if the program is incompatible.
+std::unique_ptr<TtsModel> create_program_model(
+    const AudioModelFiles& files,
+    const Program& program);
+
 // Collapses whitespace, capitalizes the first letter and ends the text with a
 // period if it ends with a letter or digit. Returns the text and the number of
 // frames to generate after the end-of-speech logit fires: 3 for texts of up to

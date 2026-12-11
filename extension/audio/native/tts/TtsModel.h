@@ -19,6 +19,8 @@ class EngineHost;
 
 namespace executorch::extension::audio {
 
+class Program;
+
 struct TtsInput {
   // Pronunciation chunks prepared by the application's text frontend.
   using PhonemeChunks = std::vector<std::string>;
@@ -80,11 +82,26 @@ class TtsModel {
   // The model and `host` must outlive the session.
   virtual std::unique_ptr<TtsSession> create_session(
       ptn::EngineHost& host) const = 0;
+
+  // A session that runs the model's methods on `program`, for a model loaded
+  // with create_tts_model(files, program). The model and `program` must
+  // outlive the session, and `program` holds the state of one session at a
+  // time. Throws std::invalid_argument if the model has no such pathway.
+  virtual std::unique_ptr<TtsSession> create_program_session(
+      Program& program) const;
 };
 
 // The model `model_dir.contract.model` names, from the table in TtsModels.cpp.
 // Throws std::runtime_error when no model has that name, or when the package
 // does not match what it expects; the message starts with the model's name.
 std::unique_ptr<TtsModel> create_tts_model(const AudioModelDir& model_dir);
+
+// The model `files.contract.model` names, for the same package as a program on
+// another runtime, such as a .pte. Throws std::runtime_error when no model has
+// that name or the model has no such pathway, or when the program does not
+// match what the model expects; the message starts with the model's name.
+std::unique_ptr<TtsModel> create_tts_model(
+    const AudioModelFiles& files,
+    const Program& program);
 
 } // namespace executorch::extension::audio

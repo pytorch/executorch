@@ -3,8 +3,8 @@
 #include <executorch/extension/audio/native/models/components/flow_lm/FlowLm.h>
 
 #include <algorithm>
-#include <limits>
 #include <cmath>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -21,10 +21,11 @@ constexpr int64_t kFormatVersion = 2;
 
 } // namespace
 
-Config Config::load(const ptn::Model& model) {
+Config Config::load(ProgramRef model) {
   require(
       model.metadata_int("format_version") == kFormatVersion,
       "Unsupported format_version; re-export the model");
+  const bool has_bos_method = model.signature("bos_embeds").has_value();
   const int64_t max_context = require_int(model, "max_context", 1, 1 << 20);
   Config config{
       require_int(model, "dim", 1, 1 << 16),
@@ -37,21 +38,31 @@ Config Config::load(const ptn::Model& model) {
           std::numeric_limits<double>::lowest(),
           std::numeric_limits<double>::max()),
       require_double(model, "temperature", 0.0, 100.0),
-      require_int(model, "audio_bos_id", 0, std::numeric_limits<int64_t>::max()),
+      has_bos_method
+          ? std::nullopt
+          : std::optional(require_int(
+                model, "audio_bos_id", 0, std::numeric_limits<int64_t>::max())),
+      !has_bos_method,
   };
   const int64_t d = config.dim, p = config.max_prefill;
-  // A dynamic sequence of up to max_prefill rows, and every cache position as
-  // --backend native exports it.
+  // A dynamic sequence of up to max_prefill rows, and the cache positions as
+  // the export writes them.
   require_signature(
       model,
       "text_embed",
       {{kLong, {1, p}, {1, 1}}},
       {{kFloat, {1, p, d}, {1, 1, d}}});
+  if (has_bos_method) {
+    require_signature(model, "bos_embeds", {}, {{kFloat, {1, 1, d}}});
+  }
+  const TensorSpec positions = config.position_per_row
+      ? TensorSpec{kLong, {p}, {1}}
+      : TensorSpec{kLong, {1}};
   require_signature(
       model,
       "flow_lm",
       {{kFloat, {1, p, d}, {1, 1, d}},
-       {kLong, {p}, {1}},
+       positions,
        {kFloat, {1, config.latent_dim}}},
       {{kFloat, {1, config.latent_dim}},
        {kFloat, {1, 1}},
@@ -59,10 +70,10 @@ Config Config::load(const ptn::Model& model) {
   return config;
 }
 
-FlowLm::FlowLm(ptn::Session& session, const Config& config)
+FlowLm::FlowLm(RunnerRef session, const Config& config)
     : session_(session),
       config_(config),
-      bos_embeds_(embed_tokens({&config.audio_bos_id, 1})),
+      bos_embeds_(bos_embeds()),
       noise_(config.latent_dim),
       latent_(config.latent_dim),
       next_embeds_(config.dim) {}
@@ -88,6 +99,18 @@ std::vector<float> FlowLm::embed_tokens(std::span<const int64_t> tokens) const {
       "text_embed",
       {{kLong, {1, seq}, const_cast<int64_t*>(tokens.data())}},
       {{kFloat, {1, seq, config_.dim}, embeds.data()}});
+  return embeds;
+}
+
+std::vector<float> FlowLm::bos_embeds() const {
+  if (config_.audio_bos_id) {
+    return embed_tokens({&*config_.audio_bos_id, 1});
+  }
+  std::vector<float> embeds(config_.dim);
+  run(session_,
+      "bos_embeds",
+      {},
+      {{kFloat, {1, 1, config_.dim}, embeds.data()}});
   return embeds;
 }
 
@@ -137,13 +160,13 @@ Stop FlowLm::generate(
 // of the [seq, dim] embeds, into latent_ and next_embeds_. Returns the
 // end-of-speech logit.
 float FlowLm::step(const float* embeds, int64_t seq, int64_t pos) {
-  std::vector<int64_t> positions(seq);
+  std::vector<int64_t> positions(config_.position_per_row ? seq : 1);
   std::iota(positions.begin(), positions.end(), pos);
   float eos_logit = 0.0f;
   run(session_,
       "flow_lm",
       {{kFloat, {1, seq, config_.dim}, const_cast<float*>(embeds)},
-       {kLong, {seq}, positions.data()},
+       {kLong, {static_cast<int64_t>(positions.size())}, positions.data()},
        {kFloat, {1, config_.latent_dim}, noise_.data()}},
       {{kFloat, {1, config_.latent_dim}, latent_.data()},
        {kFloat, {1, 1}, &eos_logit},

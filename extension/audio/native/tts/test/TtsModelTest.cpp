@@ -15,11 +15,10 @@ namespace {
 
 TEST(TtsModelTest, RejectsAnUnknownModel) {
   const AudioModelDir model_dir{
+      {{"unknown", 24000}, {}},
       ptn::Model::load_bytes(
           ptn::testing::make_zip(
-              {{ptn::kProgramEntry, ptn::testing::make_empty_program()}})),
-      {"unknown", 24000},
-      {}};
+              {{ptn::kProgramEntry, ptn::testing::make_empty_program()}}))};
 
   try {
     create_tts_model(model_dir);
@@ -35,7 +34,8 @@ TEST(TtsModelTest, ChecksInputAgainstCapabilities) {
   const TtsCapabilities chunks{.input = TtsCapabilities::Input::kPhonemeChunks};
 
   EXPECT_NO_THROW(check_input({.text = "Hi.", .temperature = 0.5F}, text));
-  EXPECT_NO_THROW(check_input({.text = TtsInput::PhonemeChunks{"hˈaɪ"}}, chunks));
+  EXPECT_NO_THROW(
+      check_input({.text = TtsInput::PhonemeChunks{"hˈaɪ"}}, chunks));
   EXPECT_THROW(
       check_input({.text = TtsInput::PhonemeChunks{"hˈaɪ"}}, text),
       std::invalid_argument);
