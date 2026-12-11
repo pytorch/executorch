@@ -59,9 +59,22 @@ endif()
 # Required to enable linking with --whole-archive
 include(${EXECUTORCH_ROOT}/tools/cmake/Utils.cmake)
 
+# gen_vulkan_shader_lib_cpp(<shaders_path> [OUTPUT_DIR <dir>] [HEADER_PATHS
+# <path>...])
+#
+# HEADER_PATHS contribute only .glslh and .h files. Shader and header files in
+# shaders_path and all HEADER_PATHS roots share a namespace keyed by relative
+# path without the filename extension.
 function(gen_vulkan_shader_lib_cpp shaders_path)
+  cmake_parse_arguments(ARG "" "OUTPUT_DIR" "HEADER_PATHS" ${ARGN})
+  if(ARG_UNPARSED_ARGUMENTS OR ARG_KEYWORDS_MISSING_VALUES)
+    message(FATAL_ERROR "Invalid gen_vulkan_shader_lib_cpp arguments: ${ARGN}")
+  endif()
   set(VULKAN_SHADERGEN_ENV "")
   set(VULKAN_SHADERGEN_OUT_PATH ${CMAKE_BINARY_DIR}/vulkan_compute_shaders)
+  if(ARG_OUTPUT_DIR)
+    set(VULKAN_SHADERGEN_OUT_PATH ${ARG_OUTPUT_DIR})
+  endif()
 
   set(GEN_SPV_ARGS "--optimize")
   if(DEFINED ENV{ETVK_USING_SWIFTSHADER})
@@ -82,28 +95,36 @@ function(gen_vulkan_shader_lib_cpp shaders_path)
     )
   endif()
 
+  if(ARG_HEADER_PATHS)
+    list(APPEND GEN_SPV_ARGS --glsl-header-paths ${ARG_HEADER_PATHS})
+  endif()
+
   # Ninja cannot expand wildcards (*) in DEPENDS lists.
   file(
     GLOB_RECURSE
-    VULKAN_SHADERS
+    shader_deps
     CONFIGURE_DEPENDS
     "${shaders_path}/*.glsl"
     "${shaders_path}/*.glslh"
     "${shaders_path}/*.yaml"
     "${shaders_path}/*.h"
   )
+  foreach(path IN LISTS ARG_HEADER_PATHS)
+    file(GLOB_RECURSE headers CONFIGURE_DEPENDS "${path}/*.glslh" "${path}/*.h")
+    list(APPEND shader_deps ${headers})
+  endforeach()
 
   add_custom_command(
     COMMENT "Generating Vulkan Compute Shaders"
     OUTPUT ${VULKAN_SHADERGEN_OUT_PATH}/spv.cpp
     COMMAND
       "${PYTHON_EXECUTABLE}"
-      ${EXECUTORCH_ROOT}/backends/vulkan/runtime/gen_vulkan_spv.py --glsl-path
+      ${EXECUTORCH_ROOT}/backends/vulkan/runtime/gen_vulkan_spv.py --glsl-paths
       ${shaders_path} --output-path ${VULKAN_SHADERGEN_OUT_PATH}
       --glslc-path=${GLSLC_PATH}
       --tmp-dir-path=${VULKAN_SHADERGEN_OUT_PATH}/shader_cache/ --env
       ${VULKAN_GEN_ARG_ENV} ${GEN_SPV_ARGS}
-    DEPENDS ${VULKAN_SHADERS}
+    DEPENDS ${shader_deps}
             ${EXECUTORCH_ROOT}/backends/vulkan/runtime/gen_vulkan_spv.py
   )
 
