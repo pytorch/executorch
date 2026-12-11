@@ -22,9 +22,11 @@ from executorch.backends.transforms.fused_quant.test.helpers import (
 )
 from executorch.backends.transforms.permute_pass_utils import get_arg
 from executorch.exir.dialects._ops import ops as exir_ops
-from executorch.frontends.fused_quant.colorer import CLAIM_KEY
+from executorch.frontends.fused_quant.colorer import claim, CLAIM_KEY
 from parameterized import parameterized
 from torch.export import ExportedProgram
+from torch.fx.passes.shape_prop import ShapeProp
+from torch.utils._pytree import tree_leaves
 
 # These follow aten.convolution's argument order.
 _CONVOLUTION1D_ARGS: tuple[Any, ...] = ([1], [0], [1], False, [0], 1)
@@ -146,12 +148,13 @@ def _build_fused_quant_max_pool2d_with_indices_graph(
     inp = torch.randn(*input_shape).to(torch.int8)
     builder = ProgramBuilder()
     inp_placeholder = builder.placeholder("inp", inp)
+    channel_axis = len(input_shape) - 3
     inp_qparams = (
         create_per_axis_qparams(
             builder,
-            input_shape[1],
+            input_shape[channel_axis],
             len(input_shape),
-            axis=1,
+            axis=channel_axis,
             dtype=torch.float32,
             vary_values=True,
         )
@@ -161,9 +164,9 @@ def _build_fused_quant_max_pool2d_with_indices_graph(
     out_qparams = (
         create_per_axis_qparams(
             builder,
-            input_shape[1],
+            input_shape[channel_axis],
             len(input_shape),
-            axis=1,
+            axis=channel_axis,
             vary_values=True,
         )
         if per_channel_qparams
@@ -193,12 +196,13 @@ def _build_fused_quant_avg_pool2d_graph(
     inp = torch.randn(*input_shape).to(torch.int8)
     builder = ProgramBuilder()
     inp_placeholder = builder.placeholder("inp", inp)
+    channel_axis = len(input_shape) - 3
     inp_qparams = (
         create_per_axis_qparams(
             builder,
-            input_shape[1],
+            input_shape[channel_axis],
             len(input_shape),
-            axis=1,
+            axis=channel_axis,
             dtype=torch.float32,
             vary_values=True,
         )
@@ -208,9 +212,9 @@ def _build_fused_quant_avg_pool2d_graph(
     out_qparams = (
         create_per_axis_qparams(
             builder,
-            input_shape[1],
+            input_shape[channel_axis],
             len(input_shape),
-            axis=1,
+            axis=channel_axis,
             vary_values=True,
         )
         if per_channel_qparams
@@ -396,6 +400,10 @@ class ToChannelsLastTest(unittest.TestCase):
             1,
             "Expected 1 convolution_channels_last node",
         )
+        inp = example_inputs[0]
+        copied = torch.ops.aten.permute_copy.default(inp, (0, *range(2, inp.ndim), 1))
+        conv_input = get_arg(conv_channels_last_nodes[0], "inp", torch.fx.Node)
+        self.assertEqual(conv_input.meta["val"].stride(), copied.stride())
 
         # Verify no original convolution nodes remain
         conv_nodes = graph.find_nodes(
@@ -467,6 +475,10 @@ class ToChannelsLastTest(unittest.TestCase):
         program, inp = _build_fused_quant_max_pool2d_with_indices_graph(
             (1, 4, 8, 8), pool_args
         )
+        for user in program.graph.find_nodes(
+            op="call_function", target=operator.getitem
+        ):
+            claim(user, "test_backend")
         before = program.module()(inp)
 
         result = ToChannelsLast().call(program.graph_module)
@@ -478,6 +490,8 @@ class ToChannelsLastTest(unittest.TestCase):
             op="call_function", target=exir_ops.edge.aten.permute_copy.default
         )
         self.assertEqual(len(permute_nodes), 3)
+        for permute in permute_nodes:
+            self.assertNotIn(CLAIM_KEY, permute.meta)
         self.assertEqual(permute_nodes[0].args[1], [0, 2, 3, 1])
         self.assertEqual(permute_nodes[1].args[1], [0, 3, 1, 2])
         self.assertEqual(permute_nodes[2].args[1], [0, 3, 1, 2])
@@ -499,6 +513,8 @@ class ToChannelsLastTest(unittest.TestCase):
         )
         getitems = graph.find_nodes(op="call_function", target=operator.getitem)
         self.assertEqual({node.args[1] for node in getitems}, {0, 1})
+        for node in getitems:
+            self.assertEqual(node.meta[CLAIM_KEY], "test_backend")
 
         self.assertEqual(
             len(
@@ -533,6 +549,55 @@ class ToChannelsLastTest(unittest.TestCase):
             tuple(get_arg(pool, "out_scale", torch.fx.Node).meta["val"].shape),
             (1, 1, 1, 4),
         )
+
+    @parameterized.expand([("per_tensor", False), ("per_channel", True)])
+    def test_unbatched_max_pool2d_with_indices_to_channels_last(
+        self, _name: str, per_channel_qparams: bool
+    ) -> None:
+        program, inp = _build_fused_quant_max_pool2d_with_indices_graph(
+            (4, 8, 8),
+            ([3, 3], [2, 2], [1, 1], [1, 1], True),
+            per_channel_qparams=per_channel_qparams,
+        )
+        before = program.module()(inp)
+
+        result = ToChannelsLast().call(program.graph_module)
+        self.assertTrue(result.modified)
+        self.assert_bit_exact(before, program.module()(inp))
+        [pool] = result.graph_module.graph.find_nodes(
+            op="call_function",
+            target=exir_ops.edge.fused_quant.max_pool2d_with_indices_channels_last.default,
+        )
+        self.assertEqual(
+            tuple(get_arg(pool, "inp", torch.fx.Node).meta["val"].shape), (1, 8, 8, 4)
+        )
+        self.assertEqual(
+            [tuple(value.shape) for value in pool.meta["val"]],
+            [(1, 5, 5, 4), (1, 5, 5, 4)],
+        )
+
+    @parameterized.expand([("per_tensor", False), ("per_channel", True)])
+    def test_unbatched_avg_pool2d_to_channels_last(
+        self, _name: str, per_channel_qparams: bool
+    ) -> None:
+        program, inp = _build_fused_quant_avg_pool2d_graph(
+            (4, 8, 8),
+            ([3, 3], [2, 2], [1, 1], False, True, None),
+            per_channel_qparams=per_channel_qparams,
+        )
+        before = program.module()(inp)
+
+        result = ToChannelsLast().call(program.graph_module)
+        self.assertTrue(result.modified)
+        self.assert_bit_exact(before, program.module()(inp))
+        [pool] = result.graph_module.graph.find_nodes(
+            op="call_function",
+            target=exir_ops.edge.fused_quant.avg_pool2d_channels_last.default,
+        )
+        self.assertEqual(
+            tuple(get_arg(pool, "inp", torch.fx.Node).meta["val"].shape), (1, 8, 8, 4)
+        )
+        self.assertEqual(tuple(pool.meta["val"].shape), (1, 4, 4, 4))
 
     def test_avg_pool2d_to_channels_last(self) -> None:
         pool_args: tuple[Any, ...] = (
@@ -599,16 +664,96 @@ class ToChannelsLastTest(unittest.TestCase):
             (1, 1, 1, 4),
         )
 
+    def test_convolution_metadata(self) -> None:
+        program, _ = _build_fused_quant_conv_graph(
+            (1, 4, 8, 8),
+            (6, 4, 3, 3),
+            None,
+            _CONVOLUTION2D_ARGS,
+            per_channel_activations=True,
+        )
+        self.assert_channels_last_metadata(program, "convolution")
+
+    @parameterized.expand([(1,), (8,)])
+    def test_max_pool2d_with_indices_metadata(self, size: int) -> None:
+        program, _ = _build_fused_quant_max_pool2d_with_indices_graph(
+            (1, 4, size, size),
+            ([3, 3], [2, 2], [1, 1], [1, 1], True),
+            per_channel_qparams=True,
+        )
+        self.assert_channels_last_metadata(program, "max_pool2d_with_indices")
+
+    @parameterized.expand([(1,), (8,)])
+    def test_unbatched_avg_pool2d_metadata(self, size: int) -> None:
+        program, _ = _build_fused_quant_avg_pool2d_graph(
+            (4, size, size),
+            ([3, 3], [2, 2], [1, 1], False, True, None),
+            per_channel_qparams=True,
+        )
+        self.assert_channels_last_metadata(program, "avg_pool2d")
+
+    def assert_channels_last_metadata(self, program: ExportedProgram, op: str) -> None:
+        inputs = [n.meta["val"] for n in program.graph.nodes if n.op == "placeholder"]
+        ShapeProp(program.graph_module).propagate(*inputs)
+        target = getattr(exir_ops.edge.fused_quant, op).default
+        [source] = program.graph.find_nodes(op="call_function", target=target)
+        source.meta["stack_trace"] = "source"
+        source.meta["debug_handle"] = 42
+        existing = set(program.graph.nodes)
+
+        ToChannelsLast().call(program.graph_module)
+
+        inserted = [node for node in program.graph.nodes if node not in existing]
+        layout_meta = {
+            node: (node.meta["tensor_meta"], node.meta["type"]) for node in inserted
+        }
+        ShapeProp(program.graph_module).propagate(*inputs)
+        for node in inserted:
+            with self.subTest(node=node.name):
+                self.assertEqual(
+                    layout_meta[node], (node.meta["tensor_meta"], node.meta["type"])
+                )
+                if node.target in (
+                    exir_ops.edge.aten.permute_copy.default,
+                    exir_ops.edge.aten.view_copy.default,
+                ):
+                    self.assertEqual(node.meta.get("stack_trace"), "source")
+                    self.assertNotIn("debug_handle", node.meta)
+                self.assertTrue(
+                    all(
+                        value.is_contiguous() for value in tree_leaves(node.meta["val"])
+                    )
+                )
+        channels_last_target = getattr(
+            exir_ops.edge.fused_quant, f"{op}_channels_last"
+        ).default
+        [channels_last] = program.graph.find_nodes(
+            op="call_function", target=channels_last_target
+        )
+        self.assertEqual(channels_last.meta.get("stack_trace"), "source")
+        self.assertEqual(channels_last.meta["debug_handle"], 42)
+        for original, converted in zip(
+            tree_leaves(source.meta["val"]),
+            tree_leaves(channels_last.meta["val"]),
+            strict=True,
+        ):
+            if original.ndim == 3:
+                original = original.unsqueeze(0)
+            expected = torch.permute_copy(original, (0, 2, 3, 1))
+            self.assertEqual(converted.shape, expected.shape)
+            self.assertEqual(converted.stride(), expected.stride())
+
     def test_leaves_claimed_node_alone(self) -> None:
-        """Of two identical pools, only the unclaimed one is relaid out."""
+        """An unclaimed pool can be relaid out downstream of a claimed pool."""
         inp = torch.randn(1, 4, 8, 8).to(torch.int8)
         builder = ProgramBuilder()
-        inp_node = builder.placeholder("inp", inp)
-        pools = [
-            builder.call_operator(
+        value = builder.placeholder("inp", inp)
+        pools = []
+        for _ in range(2):
+            value = builder.call_operator(
                 op=exir_ops.edge.fused_quant.avg_pool2d.default,
                 args=(
-                    inp_node,
+                    value,
                     *create_per_tensor_qparams(builder, dtype=torch.float32),
                     *create_per_tensor_qparams(builder),
                     [3, 3],
@@ -619,14 +764,13 @@ class ToChannelsLastTest(unittest.TestCase):
                     None,
                 ),
             )
-            for _ in range(2)
-        ]
+            pools.append(value)
         builder.output(pools)
         program = builder.get_program()
         claimed, _ = program.graph.find_nodes(
             op="call_function", target=exir_ops.edge.fused_quant.avg_pool2d.default
         )
-        claimed.meta[CLAIM_KEY] = "test_backend"
+        claim(claimed, "test_backend")
         before = program.module()(inp)
 
         result = ToChannelsLast().call(program.graph_module)
@@ -643,6 +787,10 @@ class ToChannelsLastTest(unittest.TestCase):
         )
         self.assertEqual(get_arg(claimed, "inp", torch.fx.Node).op, "placeholder")
         self.assertEqual(tuple(claimed.meta["val"].shape), (1, 4, 4, 4))
+        self.assertEqual(
+            {n: n.meta[CLAIM_KEY] for n in graph.nodes if CLAIM_KEY in n.meta},
+            {claimed: "test_backend"},
+        )
         self.assertEqual(
             len(
                 graph.find_nodes(

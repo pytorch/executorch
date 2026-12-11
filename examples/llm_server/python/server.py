@@ -37,7 +37,11 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.requests import ClientDisconnect
 
-from .chat_template import ChatTemplate
+from .chat_template import (
+    add_template_config_arguments,
+    ChatTemplate,
+    template_config_kwargs,
+)
 from .errors import APIError
 from .hud import install as install_hud
 from .hud.metrics import record_error, Turn
@@ -435,6 +439,7 @@ def main() -> None:
         help="HF tokenizer id/dir for model-correct chat templating (required unless "
         "--allow-chatml-fallback).",
     )
+    add_template_config_arguments(p)
     p.add_argument(
         "--allow-chatml-fallback",
         action="store_true",
@@ -495,6 +500,7 @@ def main() -> None:
         default_template_kwargs=default_template_kwargs,
         allow_fallback=args.allow_chatml_fallback,
         assistant_header=args.assistant_header,
+        **template_config_kwargs(args),
     )
     template.generation_preamble()
     worker = _spawn(args)  # one worker hosting many isolated sessions

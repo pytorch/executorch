@@ -220,6 +220,21 @@ def test_topk_dynamic_shapes_not_delegated_tosa_FP(axis):
     )
 
 
+def test_topk_indices_item_tosa_FP():
+    class TopKItem(torch.nn.Module):
+        def forward(self, scores):
+            return scores.topk(1).indices.item()
+
+    scores = torch.tensor([[1.0, 7.0, 2.0, 3.0]])
+    manager = _lower(TopKItem(), (scores,))
+    assert any(n.target == _DELEGATE for n in manager.exported_program().graph.nodes)
+    assert all(
+        n.target != exir_ops.edge.aten.topk.default for n in _residual_ops(manager)
+    )
+    assert _execute(manager, (scores,)) == 1
+    assert _execute(manager, (scores.flip(1),)) == 2
+
+
 class TopKGather(torch.nn.Module):
     def forward(self, scores, features):
         values, indices = torch.topk(scores, 3)

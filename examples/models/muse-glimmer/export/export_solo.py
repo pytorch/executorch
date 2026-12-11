@@ -6,7 +6,7 @@
 
 """Export a Muse Glimmer target checkpoint to ExecuTorch.
 
-Supports GGUF, consolidated BF16, prequantized, and MLX-affine inputs. Vision
+Supports GGUF, consolidated BF16, atomic safetensors, TorchAO 8da4w, and MLX-affine inputs. Vision
 exports add ``vision_encoder`` and write ``pos_embed.bin``.
 
 ``--use-offgraph-kv-cache`` keeps the KV cache out of the program and exports
@@ -126,9 +126,18 @@ def export_and_lower(
     max_cells: int = 65536,
     kv_layout: str = "cell",
     max_kv_seqs: int = 4,
+    kv_cache_dtype: str = "bf16",
 ) -> None:
     if use_offgraph_kv_cache and use_turboquant:
         raise ValueError("off-graph KV cache and TurboQuant are mutually exclusive")
+    if kv_cache_dtype not in KV_CACHE_DTYPES:
+        raise ValueError(
+            f"kv_cache_dtype must be one of {KV_CACHE_DTYPES}, got {kv_cache_dtype!r}"
+        )
+    if kv_cache_dtype != "bf16" and not (backend == "cuda" and use_offgraph_kv_cache):
+        raise ValueError(
+            f"the {kv_cache_dtype} KV cache requires the CUDA off-graph KV cache"
+        )
     if backend == "mlx" and use_offgraph_kv_cache:
         if activation_dtype not in (torch.float16, torch.bfloat16):
             raise ValueError(
@@ -136,6 +145,14 @@ def export_and_lower(
             )
         if not 1 <= max_prefill_chunk <= config.max_seq_len:
             raise ValueError("max_prefill_chunk must be within [1, max_seq_len]")
+    torchao_checkpoint = common.has_torchao_8da4w_weights(model)
+    if torchao_checkpoint:
+        common.validate_torchao_export(
+            backend,
+            activation_dtype,
+            use_offgraph_kv_cache=use_offgraph_kv_cache,
+            vision=vision_model is not None,
+        )
     if backend == "cuda" and use_offgraph_kv_cache:
         if vision_fp32_mm != "none":
             raise ValueError("CUDA batching does not support vision_fp32_mm")
@@ -149,6 +166,7 @@ def export_and_lower(
             device_sampling=sample,
             kv_layout=kv_layout,
             max_kv_seqs=max_kv_seqs,
+            kv_cache_dtype=kv_cache_dtype,
             vision_model=vision_model,
             pos_embed_table=pos_embed_table,
             max_vision_patches=max_vision_patches,
@@ -176,6 +194,7 @@ def export_and_lower(
             vision_model=vision_model,
             pos_embed_table=pos_embed_table,
             max_vision_patches=max_vision_patches,
+            torchao_checkpoint=torchao_checkpoint,
         )
     else:
         raise ValueError(
@@ -254,6 +273,8 @@ MAX_KV_SEQS_METHOD = "get_offgraph_kv_max_seqs"
 # mirroring kMaxSeqs in runtime/cuda_dflash_executor.h.
 DRAFT_MAX_KV_SEQS_METHOD = "get_draft_offgraph_kv_max_seqs"
 KV_LAYOUTS = ("cell", "sequence")
+# Off-graph KV storage: BF16 everywhere, or q4_gs32_zpf16 on the full-attention layers.
+KV_CACHE_DTYPES = ("bf16", "q4_gs32_zpf16")
 # Static methods by default: powers of two up to the widest GEMM bucket.
 DEFAULT_FORWARD_SIZES = (1, 2, 4, 8, 16, 32, 64)
 # The device samplers' widest call: one row per resident session, and the cell
@@ -338,6 +359,7 @@ def batched_sequence_manifest(
     max_seqs: int,
     causal: bool = True,
     context_window: bool = False,
+    symmetric_window: bool = False,
 ) -> str:
     """The batched-sequence lowering manifest: one column per sequence."""
     from executorch.backends.cuda.passes.lower_offgraph_kv import (
@@ -351,6 +373,8 @@ def batched_sequence_manifest(
     manifest["causal"] = causal
     if context_window:
         manifest["context_window"] = True
+    if symmetric_window:
+        manifest["symmetric_window"] = True
     return json.dumps(manifest, sort_keys=True, separators=(",", ":"))
 
 
@@ -423,12 +447,16 @@ def export_cuda_batching(  # noqa: C901
     max_vision_patches: int = 16384,
     kv_layout: str = "cell",
     max_kv_seqs: int = 4,
+    kv_cache_dtype: str = "bf16",
 ):
     """Exports the forward methods and writes the artifact.
 
     ``kv_layout`` picks the KV cache the program addresses: ``cell`` shares
     one pool of ``max_cells`` cells among every sequence, ``sequence`` keeps
     ``max_kv_seqs`` private histories of up to ``config.max_seq_len`` each.
+    ``kv_cache_dtype="q4_gs32_zpf16"`` stores the full-attention layers' K/V as
+    q4_gs32_zpf16 rows (the sliding-window layers keep BF16), in the sequence
+    layout only.
 
     With ``vision_model`` the token forwards are unchanged, and image prompts run
     through three more methods: ``vision_encoder``, ``embed_text`` and a dynamic
@@ -442,11 +470,15 @@ def export_cuda_batching(  # noqa: C901
     from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
     from executorch.backends.cuda.passes.lower_offgraph_kv import (
         OFFGRAPH_KV_COMPILE_SPEC,
+        offgraph_kv_layer_dtypes,
         OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC,
+        parse_offgraph_kv_manifest,
     )
     from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
         enable_offgraph_kv_cache,
         offgraph_kv_cache_geometry,
+        q4_gs32_zpf16_kv_layer_dtypes,
+        replace_8da4w_weights_for_cuda,
     )
     from executorch.exir import (
         EdgeCompileConfig,
@@ -458,6 +490,7 @@ def export_cuda_batching(  # noqa: C901
     from executorch.extension.llm.export.model_metadata import (
         write_logits_to_keep_mode,
         write_max_context_len,
+        write_offgraph_kv_formats,
     )
     from torch.export import Dim, export
 
@@ -466,9 +499,34 @@ def export_cuda_batching(  # noqa: C901
     sequence_layout = kv_layout == "sequence"
     if sequence_layout and max_kv_seqs <= 0:
         raise ValueError("the sequence layout needs max_kv_seqs > 0")
+    if kv_cache_dtype not in KV_CACHE_DTYPES:
+        raise ValueError(
+            f"kv_cache_dtype must be one of {KV_CACHE_DTYPES}, got {kv_cache_dtype!r}"
+        )
+    layer_kv_dtypes = None
+    if kv_cache_dtype == "q4_gs32_zpf16":
+        if dflash_draft is not None:
+            raise ValueError("the q4_gs32_zpf16 KV cache does not support DFlash")
+        if not sequence_layout:
+            # The cell layout gives every layer the whole pool, so the BF16
+            # sliding-window layers would keep every token too.
+            raise ValueError(
+                "the q4_gs32_zpf16 KV cache needs kv_layout='sequence': the cell "
+                "layout keeps the full history of the BF16 sliding-window layers too"
+            )
+        layer_kv_dtypes = q4_gs32_zpf16_kv_layer_dtypes(model)
     has_vision = vision_model is not None and pos_embed_table is not None
     if (vision_model is None) != (pos_embed_table is None):
         raise ValueError("vision_model and pos_embed_table must be given together")
+    torchao_checkpoint = common.has_torchao_8da4w_weights(model)
+    if torchao_checkpoint:
+        common.validate_torchao_export(
+            "cuda",
+            torch.bfloat16,
+            use_offgraph_kv_cache=True,
+            dflash=dflash_draft is not None,
+            vision=has_vision,
+        )
     if dflash_draft is not None:
         from executorch.examples.models.muse_glimmer.export.export_dflash import (
             prepare_cuda_packed_draft,
@@ -516,7 +574,9 @@ def export_cuda_batching(  # noqa: C901
     if hasattr(inductor_config, "cpp_cache_precompile_headers"):
         inductor_config.cpp_cache_precompile_headers = False
 
-    single_manifest = enable_offgraph_kv_cache(model, max_step_tokens)
+    if torchao_checkpoint:
+        replace_8da4w_weights_for_cuda(model)
+    single_manifest = enable_offgraph_kv_cache(model, max_step_tokens, layer_kv_dtypes)
     manifest = (
         batched_sequence_manifest(single_manifest, max_kv_seqs)
         if sequence_layout
@@ -618,22 +678,24 @@ def export_cuda_batching(  # noqa: C901
         del draft_programs, dflash_draft
     draft_methods = [name for name in programs if name.startswith("draft_forward")]
     cache_methods = forward_methods + draft_methods
-    verifiers = {}
+    speculative_methods = {}
     if device_sampling:
         print(f"Exporting {SAMPLE_METHOD} and {ARGMAX_METHOD}...")
         programs.update(sampler_programs(config.vocab_size))
         if "draft_forward" in programs:
             from executorch.examples.models.muse_glimmer.export.export_dflash import (
                 cuda_owner_verifier_programs,
+                SELECTOR_TOP_K_METHOD,
             )
 
-            verifiers = cuda_owner_verifier_programs(
+            speculative_methods = cuda_owner_verifier_programs(
                 config.vocab_size,
                 max_draft_owners,
                 draft_metadata["get_block_size"],
+                draft_metadata.get(SELECTOR_TOP_K_METHOD, 0),
             )
-            print(f"Exporting {', '.join(verifiers)}...")
-            programs.update(verifiers)
+            print(f"Exporting {', '.join(speculative_methods)}...")
+            programs.update(speculative_methods)
 
     def partitioner(name: str) -> CudaPartitioner:
         if name not in cache_methods:
@@ -673,6 +735,11 @@ def export_cuda_batching(  # noqa: C901
     constant_methods.update(geometry)
     constant_methods.update(write_max_context_len(config.max_seq_len))
     constant_methods.update(write_logits_to_keep_mode("selected"))
+    constant_methods.update(
+        write_offgraph_kv_formats(
+            offgraph_kv_layer_dtypes(parse_offgraph_kv_manifest(manifest.encode()))
+        )
+    )
     constant_methods["get_min_prefill_chunk"] = _CUDA_MIN_PREFILL_CHUNK
     constant_methods["use_sampling"] = False
     if sequence_layout:
@@ -702,7 +769,7 @@ def export_cuda_batching(  # noqa: C901
             do_quant_fusion_and_const_prop=True,
             memory_planning_pass=MemoryPlanningPass(alloc_graph_input=False),
             propagate_device_config=device_residency(
-                cache_methods, device_sampling, tuple(verifiers)
+                cache_methods, device_sampling, tuple(speculative_methods)
             ),
             emit_mutable_buffer_names=True,
         ),
@@ -769,6 +836,7 @@ def _export_cuda(
     # the global KV caches for TurboQuant TQ4.
 
     max_prefill = min(config.max_seq_len - 1, model._sliding_window * 2)
+    model.set_max_prefill_chunk(max_prefill)
     cuda_source_transformations(model, use_turboquant=use_turboquant)
 
     has_vision = vision_model is not None
@@ -917,6 +985,8 @@ def _export_mlx(
     pos_embed_table: torch.Tensor | None = None,
     max_vision_patches: int = 4096,
     use_offgraph_kv_cache: bool = False,
+    *,
+    torchao_checkpoint: bool = False,
 ) -> None:
     """Export to .pte via torch.export + MLX backend.
 
@@ -970,8 +1040,10 @@ def _export_mlx(
     from executorch.exir.passes import MemoryPlanningPass
     from torch.export import Dim, export
 
-    has_vision = vision_model is not None
+    if torchao_checkpoint:
+        common.transform_torchao_model_for_mlx(model)
 
+    has_vision = vision_model is not None
     max_prefill = max_prefill_chunk
     # Trace dynamic axes with an example >= 2 to avoid specializing them to 1.
     # min=1 still admits decode; a width-one artifact is deliberately static.
@@ -988,15 +1060,11 @@ def _export_mlx(
     )
     materialize_runtime_buffers(model, dtype=activation_dtype)
 
-    # Convert everything to the activation dtype: unquantized floating params +
-    # buffers (norms, RoPE, softcap) AND the quantized-weight scales. GGUF
-    # weights are packed with float16 scales; ``model.to`` downcasts them (and
-    # everything else) to the target dtype. torchao intx tensors convert their
-    # scale/zero_point while preserving the integer qdata. Keeping scales in the
-    # activation dtype avoids MLX promoting (e.g. float16 ⊕ bfloat16 → float32)
-    # in quantized_matmul, which would otherwise feed float32 into the fused
-    # q5_k/q6_k kernels that are templated on the activation dtype.
-    model.to(activation_dtype)
+    # The TorchAO target keeps its checkpoint metadata, FP32 norm gains and
+    # FP32 runtime constants (including RoPE and logit scaling). Other formats
+    # need matching activation and weight-scale dtypes for MLX matmul and SDPA.
+    if not torchao_checkpoint:
+        model.to(activation_dtype)
     mutable_buffer_metadata = (
         None if use_offgraph_kv_cache else common.mutable_buffer_metadata(model)
     )
@@ -1076,7 +1144,9 @@ def _export_mlx(
     )
     et_prog = to_edge_transform_and_lower(
         programs,
-        transform_passes=get_default_passes(),
+        transform_passes=get_default_passes(
+            allow_lossy_rms_norm_weight_casts=not torchao_checkpoint
+        ),
         partitioner={name: [MLXPartitioner()] for name in programs},
         compile_config=EdgeCompileConfig(
             _check_ir_validity=False,
@@ -1103,6 +1173,22 @@ def _export_mlx(
 
     common.save_pte(et_program, output_dir, pos_embed_table if has_vision else None)
     print("Done.")
+
+
+def _validate_kv_cache_dtype(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> None:
+    if args.kv_cache_dtype == "bf16":
+        return
+    if args.backend != "cuda" or not args.use_offgraph_kv_cache:
+        parser.error(
+            f"--kv-cache-dtype {args.kv_cache_dtype} requires --backend cuda and "
+            "--use-offgraph-kv-cache."
+        )
+    if args.kv_layout != "sequence":
+        parser.error(
+            f"--kv-cache-dtype {args.kv_cache_dtype} requires --kv-layout sequence."
+        )
 
 
 def _validate_offgraph_prefill(
@@ -1136,7 +1222,14 @@ def main() -> None:
     src.add_argument(
         "--prequantized",
         default=None,
-        help="Path to a quantized checkpoint directory. Skips quantization.",
+        help="Path to an atomic quantized safetensors checkpoint directory.",
+    )
+    src.add_argument(
+        "--torchao",
+        metavar="DIR",
+        help="8da4w directory as written by _quantize_ptq.py (model.pt and "
+        "params.json). Requires --use-offgraph-kv-cache; with --backend cuda, "
+        "text only.",
     )
     src.add_argument(
         "--gguf",
@@ -1218,12 +1311,21 @@ def main() -> None:
     )
     add_kv_layout_arguments(parser)
     parser.add_argument(
+        "--kv-cache-dtype",
+        choices=KV_CACHE_DTYPES,
+        default="bf16",
+        help="CUDA with --use-offgraph-kv-cache --kv-layout sequence: q4_gs32_zpf16 "
+        "stores the full-attention layers' K (after its norm) and V as unsigned "
+        "4-bit codes with an fp16 scale and offset per 32 head_dim elements, 80 "
+        "bytes per token-head at head_dim 128 against 256; the sliding-window "
+        "layers keep BF16.",
+    )
+    parser.add_argument(
         "--activation-dtype",
         default=None,
         choices=list(common.ACTIVATION_DTYPES),
-        help="Activation compute dtype (MLX backend only). Defaults to 'float16' "
-        "for --backend mlx and 'bfloat16' otherwise. For 'float16' the KV cache "
-        "and all unquantized weights/buffers are converted to fp16 too.",
+        help="Activation compute dtype. TorchAO 8da4w requires bfloat16. Other MLX "
+        "inputs default to float16; CUDA uses bfloat16.",
     )
     parser.add_argument(
         "--max-prefill-chunk",
@@ -1258,16 +1360,20 @@ def main() -> None:
         help="Optional FP32-output linear implementation for vision blocks "
         "0-34. The default preserves the original all-BF16 encoder.",
     )
+    common.add_torchao_helion_argument(parser, "--torchao")
     args = parser.parse_args()
 
+    _validate_kv_cache_dtype(parser, args)
     _validate_offgraph_prefill(parser, args)
 
+    activation_dtype = common.activation_dtype_for_cli(
+        parser,
+        args,
+        torchao_flag="--torchao" if args.torchao else None,
+    )
+    common.load_torchao_helion_kernels(parser, args, args.torchao)
     if args.backend == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA is required for the cuda backend.")
-
-    if args.activation_dtype is None:
-        args.activation_dtype = "float16" if args.backend == "mlx" else "bfloat16"
-    activation_dtype = common.ACTIVATION_DTYPES[args.activation_dtype]
     if args.backend != "mlx" and activation_dtype != torch.bfloat16:
         parser.error("--activation-dtype is only supported with --backend mlx.")
     if args.backend != "mlx" and args.max_prefill_chunk != 512:
@@ -1303,6 +1409,17 @@ def main() -> None:
         model, config = load_mlx_model(
             args.mlx,
             backend=args.backend,
+            max_seq_len=max_seq_len,
+            activation_dtype=activation_dtype,
+            **loader_kwargs,
+        )
+    elif args.torchao:
+        from executorch.examples.models.muse_glimmer.loaders.checkpoint_loader import (
+            load_torchao_model,
+        )
+
+        model, config = load_torchao_model(
+            args.torchao,
             max_seq_len=max_seq_len,
             activation_dtype=activation_dtype,
             **loader_kwargs,
@@ -1357,6 +1474,7 @@ def main() -> None:
         max_cells=args.max_cells,
         kv_layout=args.kv_layout,
         max_kv_seqs=args.max_kv_seqs,
+        kv_cache_dtype=args.kv_cache_dtype,
     )
 
 

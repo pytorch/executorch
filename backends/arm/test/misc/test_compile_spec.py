@@ -4,6 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import warnings
+from enum import Enum
 
 import torch
 
@@ -31,7 +32,72 @@ from executorch.exir.backend.backend_api import to_backend
 from executorch.exir.backend.backend_details import PreprocessResult
 from executorch.exir.backend.compile_spec_schema import CompileSpec
 from executorch.exir.backend.partitioner import PartitionResult
-from pytest import mark, raises, warns
+from pytest import fixture, mark, raises, warns
+
+
+def test_vgf_selective_aliasing_preserves_other_mutable_state(monkeypatch):
+    class MixedState(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("cache", torch.zeros(4, dtype=torch.int8))
+            self.register_buffer("recurrent", torch.zeros(4))
+
+        def forward(self, x, y):
+            self.cache.add_(x)
+            self.recurrent.add_(y)
+            return self.cache.to(torch.float32) + self.recurrent
+
+    partitioner = VgfPartitioner(
+        VgfCompileSpec(alias_buffer_mutations=True), mutable_buffer_names={"cache"}
+    )
+
+    def tag_every_op(_self, program):
+        for node in program.graph.nodes:
+            if node.op == "call_function":
+                node.meta["delegation_tag"] = "tag0"
+        return PartitionResult(program, {"tag0": partitioner.delegation_spec})
+
+    monkeypatch.setattr(TOSAPartitioner, "partition", tag_every_op)
+    monkeypatch.setattr(
+        TOSABackend,
+        "_preprocess",
+        staticmethod(lambda *args: PreprocessResult(processed_bytes=b"tosa")),
+    )
+    monkeypatch.setattr(
+        VgfBackend, "_compile_tosa_flatbuffer", staticmethod(lambda *args: b"vgf")
+    )
+    monkeypatch.setattr(vgf_backend, "arm_get_first_delegation_tag", lambda _: "tag0")
+    program = torch.export.export(
+        MixedState(), (torch.ones(4, dtype=torch.int8), torch.ones(4))
+    ).run_decompositions()
+    lowered = to_backend(program, partitioner)
+    assert set(lowered.graph_signature.buffers_to_mutate.values()) == {"recurrent"}
+    delegates = [
+        m for m in lowered.graph_module.modules() if hasattr(m, "compile_specs")
+    ]
+    assert len(delegates) == 1
+    specs = {s.key: s.value for s in delegates[0].compile_specs}
+    assert specs["mutable_buffer_pairs"]
+    assert not any(key.startswith("vgf_shared_") for key in specs)
+
+
+@mark.parametrize("dtype", [torch.int16, torch.float16, torch.int32])
+def test_vgf_mutable_aliasing_rejects_unsupported_dtype(dtype):
+    class State(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("state", torch.zeros(4, dtype=dtype))
+
+        def forward(self, value):
+            self.state.add_(value)
+            return self.state * 2
+
+    program = torch.export.export(
+        State(), (torch.ones(4, dtype=dtype),)
+    ).run_decompositions()
+    partitioner = VgfPartitioner(VgfCompileSpec(alias_buffer_mutations=True))
+    with raises(ValueError, match="must use torch.int8 or torch.float32"):
+        partitioner._validate_mutable_buffers(program)
 
 
 def test_compile_spec_u55_INT():
@@ -408,3 +474,168 @@ def test_ethosu_planned_scratch_roundtrip(plan_delegate_scratch):
 def test_ethosu_planned_scratch_rejects_invalid_values(plan_delegate_scratch):
     with raises(ValueError, match="plan_delegate_scratch must be a boolean"):
         EthosUCompileSpec("ethos-u55-128", plan_delegate_scratch=plan_delegate_scratch)
+
+
+@fixture(params=[EthosUCompileSpec, VgfCompileSpec], ids=["ethosu", "vgf"])
+def debug_compile_spec(request):
+    if request.param is EthosUCompileSpec:
+        return EthosUCompileSpec("ethos-u55")
+    return VgfCompileSpec()
+
+
+@mark.parametrize("mode_name", [None, "JSON", "TOSA"])
+def test_dump_debug_info_keyword_and_chaining(debug_compile_spec, mode_name):
+    spec = debug_compile_spec
+    mode = spec.DebugMode[mode_name] if mode_name else None
+    assert spec.tosa_debug_mode is None
+
+    spec.dump_debug_info(debug_mode=mode)
+    assert spec.tosa_debug_mode == mode
+
+
+@mark.parametrize("mode_name", [None, "JSON", "TOSA"])
+def test_tosa_debug_mode_serialization(debug_compile_spec, mode_name):
+    spec = debug_compile_spec.dump_intermediate_artifacts_to("debug")
+    mode = spec.DebugMode[mode_name] if mode_name else None
+    spec.dump_debug_info(mode)
+
+    serialized = spec._to_list()
+    entries = {entry.key: entry.value for entry in serialized}
+    assert entries.get("dump_debug_info") == (mode_name.encode() if mode_name else None)
+    assert entries.get("debug_modes") == entries.get("dump_debug_info")
+    for omitted_key in ("debug_modes", "dump_debug_info", None):
+        restored = type(spec)._from_list(
+            [entry for entry in serialized if entry.key != omitted_key]
+        )
+        assert restored.tosa_debug_mode == mode
+        assert restored.debug_modes == ({mode} if mode is not None else set())
+
+
+@mark.parametrize("mode_name", [None, "JSON", "TOSA"])
+def test_tosa_debug_mode_filtering(debug_compile_spec, mode_name):
+    spec = debug_compile_spec
+    mode = spec.DebugMode[mode_name] if mode_name else None
+    spec.dump_debug_info(mode)
+
+    filtered = TOSABackend.filter_tosa_compile_specs(spec)
+    assert filtered.tosa_debug_mode == mode
+    assert filtered.debug_modes == spec.debug_modes
+
+
+@mark.parametrize("mode_name", [None, "JSON", "TOSA"])
+def test_tosa_debug_mode_direct_assignment(debug_compile_spec, mode_name):
+    spec = debug_compile_spec.dump_intermediate_artifacts_to("debug")
+    mode = spec.DebugMode[mode_name] if mode_name else None
+    spec.tosa_debug_mode = mode
+
+    assert type(spec)._from_list(spec._to_list()).tosa_debug_mode == mode
+
+
+def test_debug_modes_reject_conflicting_formats(debug_compile_spec):
+    spec = debug_compile_spec.dump_debug_info(debug_compile_spec.DebugMode.JSON)
+
+    with raises(ValueError, match="either JSON or TOSA"):
+        spec.dump_debug_info([spec.DebugMode.JSON, spec.DebugMode.TOSA])
+    assert spec.tosa_debug_mode == spec.DebugMode.JSON
+
+
+@mark.parametrize("invalid_mode", ["JSON", ["JSON"]])
+def test_debug_modes_reject_invalid_type(debug_compile_spec, invalid_mode):
+    spec = debug_compile_spec.dump_debug_info(debug_compile_spec.DebugMode.JSON)
+
+    with raises(TypeError, match="DebugMode"):
+        spec.dump_debug_info(invalid_mode)
+    assert spec.tosa_debug_mode == spec.DebugMode.JSON
+
+
+class _ExtendedDebugCompileSpec(TosaCompileSpec):
+    class DebugMode(Enum):
+        JSON = 1
+        TOSA = 2
+        EXTRA = 3
+        OTHER = 4
+
+
+@fixture
+def extended_debug_spec():
+    return _ExtendedDebugCompileSpec("TOSA-1.0+INT")
+
+
+@mark.parametrize("mode_name", [None, "JSON", "TOSA"])
+def test_debug_modes_roundtrip(extended_debug_spec, mode_name):
+    spec = extended_debug_spec.dump_intermediate_artifacts_to("debug")
+    modes = spec.DebugMode
+    mode = modes[mode_name] if mode_name else None
+    selected_modes = [modes.EXTRA, modes.OTHER]
+    if mode is not None:
+        selected_modes.append(mode)
+    spec.dump_debug_info(selected_modes)
+
+    restored = type(spec)._from_list(spec._to_list())
+    assert restored.tosa_debug_mode == mode
+    assert restored.debug_modes == set(selected_modes)
+
+
+def test_debug_modes_serialize_sorted_and_unique(extended_debug_spec):
+    spec = extended_debug_spec.dump_intermediate_artifacts_to("debug")
+    modes = spec.DebugMode
+    spec.dump_debug_info([modes.OTHER, modes.EXTRA, modes.JSON, modes.EXTRA])
+
+    entries = {entry.key: entry.value for entry in spec._to_list()}
+    assert entries["debug_modes"] == b"JSON,EXTRA,OTHER"
+
+
+@mark.parametrize(
+    "mode_names",
+    [
+        ("JSON", "EXTRA", "OTHER"),
+        ("EXTRA", "JSON", "OTHER"),
+        ("EXTRA", "OTHER", "JSON"),
+    ],
+)
+def test_debug_modes_accept_any_order(extended_debug_spec, mode_names):
+    spec = extended_debug_spec
+    spec.dump_debug_info(debug_mode=[spec.DebugMode[name] for name in mode_names])
+
+    assert spec.tosa_debug_mode == spec.DebugMode.JSON
+    assert spec.debug_modes == {spec.DebugMode[name] for name in mode_names}
+
+
+@mark.parametrize("mode_name", [None, "JSON", "TOSA"])
+def test_tosa_assignment_preserves_additional_modes(extended_debug_spec, mode_name):
+    spec = extended_debug_spec
+    spec.dump_debug_info([spec.DebugMode.JSON, spec.DebugMode.EXTRA])
+
+    spec.tosa_debug_mode = spec.DebugMode[mode_name] if mode_name else None
+    expected = {spec.DebugMode.EXTRA}
+    if mode_name:
+        expected.add(spec.DebugMode[mode_name])
+    assert spec.debug_modes == expected
+
+
+@mark.parametrize("mode_name", [None, "JSON"])
+def test_dump_debug_info_replaces_selection(extended_debug_spec, mode_name):
+    spec = extended_debug_spec
+    spec.dump_debug_info([spec.DebugMode.TOSA, spec.DebugMode.EXTRA])
+    mode = spec.DebugMode[mode_name] if mode_name else None
+
+    assert spec.dump_debug_info(mode) is spec
+    assert spec.tosa_debug_mode == mode
+    assert spec.debug_modes == ({mode} if mode is not None else set())
+
+
+def test_dump_debug_info_empty_list_clears_selection(extended_debug_spec):
+    spec = extended_debug_spec
+    spec.dump_debug_info([spec.DebugMode.TOSA, spec.DebugMode.EXTRA])
+
+    assert spec.dump_debug_info([]) is spec
+    assert spec.tosa_debug_mode is None
+    assert not spec.debug_modes
+
+
+def test_debug_modes_require_artifact_path(extended_debug_spec):
+    spec = extended_debug_spec
+    spec.dump_debug_info(spec.DebugMode.EXTRA)
+
+    with raises(ValueError, match="dump_intermediate_artifacts_to"):
+        spec._to_list()

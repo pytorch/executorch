@@ -642,6 +642,82 @@ class TestCombineRecipesQuantization(unittest.TestCase):
         result = ExportRecipe.combine([r1, r2])
         self.assertTrue(result.quantization_recipe.is_qat)
 
+    def test_convert_kwargs_merged(self) -> None:
+        kwargs = [
+            {},
+            {"fold_quantize": False},
+            {"fold_quantize": False, "use_reference_representation": True},
+        ]
+        recipes = [
+            ExportRecipe(
+                quantization_recipe=QuantizationRecipe(
+                    quantizers=[Mock()], convert_kwargs=options
+                )
+            )
+            for options in kwargs
+        ]
+        combined = ExportRecipe.combine(recipes)
+        self.assertEqual(
+            combined.quantization_recipe.convert_kwargs,
+            {"fold_quantize": False, "use_reference_representation": True},
+        )
+        combined.quantization_recipe.convert_kwargs["fold_quantize"] = True
+        self.assertEqual(kwargs[0], {})
+        self.assertFalse(kwargs[1]["fold_quantize"])
+        self.assertFalse(kwargs[2]["fold_quantize"])
+
+    def test_conflicting_convert_kwargs_raises(self) -> None:
+        recipes = [
+            ExportRecipe(
+                name=name,
+                quantization_recipe=QuantizationRecipe(
+                    quantizers=[Mock()], convert_kwargs={"fold_quantize": enabled}
+                ),
+            )
+            for name, enabled in (("a", False), ("b", True))
+        ]
+        with self.assertRaisesRegex(ValueError, "convert_kwargs.*fold_quantize"):
+            ExportRecipe.combine(recipes)
+
+    def test_convert_kwargs_only_recipe_preserved(self) -> None:
+        recipe = ExportRecipe(
+            quantization_recipe=QuantizationRecipe(
+                convert_kwargs={"fold_quantize": False}
+            )
+        )
+        combined = ExportRecipe.combine([recipe, ExportRecipe()])
+        self.assertEqual(
+            combined.quantization_recipe.convert_kwargs, {"fold_quantize": False}
+        )
+
+    def test_convert_kwargs_only_recipe_requires_matching_qat_settings(self) -> None:
+        quantization = QuantizationRecipe(
+            quantizers=[Mock()],
+            is_qat=True,
+            qat_export_in_eval_mode=True,
+            train_fn=Mock(),
+        )
+        options = QuantizationRecipe(convert_kwargs={"fold_quantize": False})
+        recipes = [
+            ExportRecipe(quantization_recipe=quantization),
+            ExportRecipe(quantization_recipe=options),
+        ]
+
+        with self.assertRaisesRegex(ValueError, "'is_qat'"):
+            ExportRecipe.combine(recipes)
+
+        options.is_qat = True
+        with self.assertRaisesRegex(ValueError, "'qat_export_in_eval_mode'"):
+            ExportRecipe.combine(recipes)
+
+        options.qat_export_in_eval_mode = True
+        combined = ExportRecipe.combine(recipes).quantization_recipe
+        self.assertTrue(combined.is_qat)
+        self.assertTrue(combined.qat_export_in_eval_mode)
+        self.assertEqual(combined.quantizers, quantization.quantizers)
+        self.assertIs(combined.train_fn, quantization.train_fn)
+        self.assertEqual(combined.convert_kwargs, {"fold_quantize": False})
+
     def test_two_train_fns_raises(self) -> None:
         fn1 = Mock()
         fn2 = Mock()
@@ -675,6 +751,47 @@ class TestCombineRecipesQuantization(unittest.TestCase):
         )
         result = ExportRecipe.combine([r1, r2])
         self.assertIs(result.quantization_recipe.train_fn, fn)
+
+    def test_preserve_ops_are_combined(self) -> None:
+        linear = torch.ops.aten.linear.default
+        convolution = torch.ops.aten.convolution.default
+        r1 = ExportRecipe(
+            name="a",
+            quantization_recipe=QuantizationRecipe(
+                quantizers=[Mock()], preserve_ops=[linear]
+            ),
+        )
+        r2 = ExportRecipe(
+            name="b",
+            quantization_recipe=QuantizationRecipe(
+                quantizers=[Mock()], preserve_ops=[convolution, linear]
+            ),
+        )
+        result = ExportRecipe.combine([r1, r2])
+        self.assertEqual(result.quantization_recipe.preserve_ops, [linear, convolution])
+
+    def test_preserve_ops_from_one_recipe_decomposes(self) -> None:
+        r1 = ExportRecipe(
+            name="a",
+            quantization_recipe=QuantizationRecipe(
+                quantizers=[Mock()], preserve_ops=[]
+            ),
+        )
+        r2 = ExportRecipe(
+            name="b", quantization_recipe=QuantizationRecipe(quantizers=[Mock()])
+        )
+        result = ExportRecipe.combine([r1, r2])
+        self.assertEqual(result.quantization_recipe.preserve_ops, [])
+
+    def test_preserve_ops_unset_does_not_decompose(self) -> None:
+        r1 = ExportRecipe(
+            name="a", quantization_recipe=QuantizationRecipe(quantizers=[Mock()])
+        )
+        r2 = ExportRecipe(
+            name="b", quantization_recipe=QuantizationRecipe(quantizers=[Mock()])
+        )
+        result = ExportRecipe.combine([r1, r2])
+        self.assertIsNone(result.quantization_recipe.preserve_ops)
 
     def test_single_calibration_inputs_fn_preserved(self) -> None:
         fn = Mock(return_value=[(1,), (2,)])
