@@ -7,7 +7,7 @@
 import argparse
 import os
 
-from typing import Dict
+from typing import Dict, Optional
 
 from executorch.backends.vulkan.test.op_tests.cases import test_suites
 from executorch.backends.vulkan.test.op_tests.utils.gen_computegraph import (
@@ -56,7 +56,10 @@ def process_test_suites(
     use_const_ref_for_mutable_tensors=False, use_ilistref_for_tensor_lists=False
 )
 def generate_cpp(
-    native_functions_yaml_path: str, tags_path: str, output_dir: str
+    native_functions_yaml_path: str,
+    tags_path: str,
+    output_dir: str,
+    op: Optional[str] = None,
 ) -> None:
     if not os.path.exists(output_dir):
         os.makedirs(output_dir)
@@ -69,7 +72,8 @@ def generate_cpp(
 
     ComputeGraphGen.backend_key = parsed_yaml.backend_indices[DispatchKey.CPU]
 
-    process_test_suites(cpp_generator, f_map, test_suites)
+    suites = {op: test_suites[op]} if op else test_suites
+    process_test_suites(cpp_generator, f_map, suites)
 
     with open(output_file, "w") as file:
         file.write(cpp_generator.generate_cpp())
@@ -86,5 +90,8 @@ if __name__ == "__main__":
         help="Path to tags.yaml. Required by yaml parsing in gen_correctness_vk system.",
     )
     parser.add_argument("-o", "--output", help="Output directory", required=True)
+    parser.add_argument(
+        "--op", choices=test_suites, help="Generate tests for one operator"
+    )
     args = parser.parse_args()
-    generate_cpp(args.aten_yaml_path, args.tags_path, args.output)
+    generate_cpp(args.aten_yaml_path, args.tags_path, args.output, args.op)

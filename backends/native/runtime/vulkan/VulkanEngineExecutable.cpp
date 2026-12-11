@@ -16,6 +16,7 @@
 #include <deque>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
@@ -38,6 +39,7 @@
 #include <executorch/backends/native/runtime/graph/ScalarType.h>
 #include <executorch/backends/native/runtime/graph/TensorMeta.h>
 #include <executorch/backends/native/runtime/graph/Value.h>
+#include <executorch/backends/native/runtime/graph/utils/Aliases.h>
 #include <executorch/backends/native/runtime/graph/utils/GraphUtils.h>
 #include <executorch/backends/native/runtime/utils/ReferenceGgufQuant.h>
 #include <executorch/backends/native/runtime/vulkan/VulkanConstantMaterializationTracker.h>
@@ -56,6 +58,7 @@
 #include <executorch/backends/vulkan/runtime/api/api.h>
 #include <executorch/backends/vulkan/runtime/graph/ComputeGraph.h>
 #include <executorch/backends/vulkan/runtime/graph/ops/OperatorRegistry.h>
+#include <executorch/backends/vulkan/runtime/graph/ops/impl/Staging.h>
 
 namespace ptn {
 namespace {
@@ -244,20 +247,23 @@ bool is_activation_input(std::string_view key, std::string_view input) {
 
 // Ops whose ET-VK kernels bind every tensor input, constants and state
 // included, in the output's storage, so dispatch converts any input whose
-// storage differs. The binary ops all run through add_binary_op_node, which
+// storage differs. TensorList entries also take the output's layout. When
+// consumers agree, constants in those lists are prepacked in the output's
+// storage and layout. The binary ops all run through add_binary_op_node, which
 // also prepacks tensor references like its output.
 bool binds_output_storage(std::string_view key) {
-  constexpr std::array<std::string_view, 20> kOps{
-      "aten.add.Tensor",         "aten.bitwise_and.Tensor",
-      "aten.bitwise_or.Tensor",  "aten.div.Tensor",
-      "aten.div.Tensor_mode",    "aten.eq.Tensor",
-      "aten.ge.Tensor",          "aten.gt.Tensor",
-      "aten.le.Tensor",          "aten.logical_and.default",
-      "aten.logical_or.default", "aten.lt.Tensor",
-      "aten.minimum.default",    "aten.mul.Tensor",
-      "aten.pow.Tensor_Tensor",  "aten.sub.Tensor",
-      "aten.view_copy.default",  "aten.where.self",
-      "et_vk.sdpa.default",      "et_vk.swiglu.default"};
+  constexpr std::array<std::string_view, 21> kOps{
+      "aten.add.Tensor",          "aten.bitwise_and.Tensor",
+      "aten.bitwise_or.Tensor",   "aten.cat.default",
+      "aten.div.Tensor",          "aten.div.Tensor_mode",
+      "aten.eq.Tensor",           "aten.ge.Tensor",
+      "aten.gt.Tensor",           "aten.le.Tensor",
+      "aten.logical_and.default", "aten.logical_or.default",
+      "aten.lt.Tensor",           "aten.minimum.default",
+      "aten.mul.Tensor",          "aten.pow.Tensor_Tensor",
+      "aten.sub.Tensor",          "aten.view_copy.default",
+      "aten.where.self",          "et_vk.sdpa.default",
+      "et_vk.swiglu.default"};
   return std::ranges::find(kOps, key) != kOps.end();
 }
 
@@ -265,7 +271,8 @@ bool binds_output_storage(std::string_view key) {
 // later layout steps can leave unlike the input's.
 bool reads_self_as_output(std::string_view key) {
   return key == "aten.constant_pad_nd.default" ||
-      key == "aten.permute_copy.default" || key == "aten.repeat.default";
+      key == "aten.permute_copy.default" || key == "aten.repeat.default" ||
+      vulkan::uses_unary_kernel(key);
 }
 
 // Texture texels address [C * N, H, W] with W or H packed, and
@@ -300,7 +307,7 @@ size_t dynamic_dims(const TensorMeta& meta) {
 // convert it, ops whose dispatch repacks their own inputs, and fused ops with
 // layouts of their own.
 bool reads_any_input_layout(std::string_view key) {
-  constexpr std::array<std::string_view, 9> kOps{
+  constexpr std::array<std::string_view, 10> kOps{
       "aten.clone.default",
       "aten.view_copy.default",
       "aten.convolution.default",
@@ -308,6 +315,7 @@ bool reads_any_input_layout(std::string_view key) {
       "aten.index.Tensor",
       "aten.constant_pad_nd.default",
       "llama.custom_sdpa.default",
+      "native.rope.default",
       "update_cache.default",
       "et_vk.prepack.default",
   };
@@ -315,14 +323,29 @@ bool reads_any_input_layout(std::string_view key) {
       std::ranges::find(kOps, key) != kOps.end();
 }
 
+bool matches_input_layout_to_output(std::string_view key) {
+  return !is_width_packed_op(key) && !reads_any_input_layout(key) &&
+      !reads_self_as_output(key);
+}
+
+const TensorListArg* tensor_list_using_output_layout(
+    std::string_view key,
+    const Argument& arg) {
+  return arg.kind() == ArgKind::TensorList &&
+          (binds_output_storage(key) || matches_input_layout_to_output(key))
+      ? &arg.as_tensor_list()
+      : nullptr;
+}
+
 bool preserves_packed_layout(std::string_view key) {
-  constexpr std::array<std::string_view, 7> kOps{
+  constexpr std::array<std::string_view, 8> kOps{
       "aten._to_copy.default",
       "aten.add.Tensor",
       "aten.constant_pad_nd.default",
       "aten.mul.Tensor",
       "aten.native_layer_norm.default",
       "aten.sigmoid.default",
+      "aten.silu.default",
       "aten.sub.Tensor"};
   return std::ranges::find(kOps, key) != kOps.end();
 }
@@ -446,6 +469,16 @@ bool is_metadata_only_view(std::string_view key) {
       std::ranges::find(kOps, key) != kOps.end();
 }
 
+bool same_element_order(const TensorMeta& a, const TensorMeta& b) {
+  return a.dim_order_hint == b.dim_order_hint ||
+      (a.is_contiguous() && b.is_contiguous());
+}
+
+bool same_static_indexing(const TensorMeta& view, const TensorMeta& source) {
+  return view.lower_bounds.empty() && source.lower_bounds.empty() &&
+      view.sizes == source.sizes && same_element_order(view, source);
+}
+
 void resize_to_input_sizes(
     ComputeGraph* graph,
     const std::vector<vkcompute::ArgGroup>& /*args*/,
@@ -511,7 +544,9 @@ void for_each_output_value(const Node& node, Fn&& fn) {
 }
 
 // cppcheck-suppress-begin useStlAlgorithm
-void validate_user_io(const Method& method) {
+void validate_user_io(
+    const Method& method,
+    const std::vector<size_t>& user_output_positions) {
   for (const ValueId id : method.graph.input_ids) {
     if (!method.graph.value(id).is_tensor()) {
       throw std::runtime_error("vulkan: user inputs must be tensors");
@@ -535,9 +570,11 @@ void validate_user_io(const Method& method) {
     return method.graph.value(id).tensor_meta().is_contiguous();
   };
   if (!std::ranges::all_of(method.graph.input_ids, is_contiguous) ||
-      !std::ranges::all_of(method.graph.output_ids, is_contiguous)) {
+      !std::ranges::all_of(user_output_positions, [&](size_t i) {
+        return is_contiguous(method.graph.output_ids.at(i));
+      })) {
     throw std::runtime_error(
-        "vulkan: graph inputs and outputs must be contiguous");
+        "vulkan: user inputs and user outputs must be contiguous");
   }
 }
 // cppcheck-suppress-end useStlAlgorithm
@@ -738,7 +775,6 @@ class VulkanEngineExecutable final : public EngineExecutable {
     // After the fusions, which match dims as exported.
     vulkan::make_dims_non_negative(method_.graph);
     validate_graph(method_.graph);
-    validate_user_io(method_);
     nodes_ = method_.graph.schedule;
     inputs_ = method_.graph.input_ids;
     outputs_ = method_.graph.output_ids;
@@ -768,6 +804,7 @@ class VulkanEngineExecutable final : public EngineExecutable {
         user_output_positions_.push_back(i);
       }
     }
+    validate_user_io(method_, user_output_positions_);
     build(package);
   }
 
@@ -826,6 +863,8 @@ class VulkanEngineExecutable final : public EngineExecutable {
       check_cache_position_input(data, numel, src_dtype, *bound, rows_written);
       pending_cache_rows_written_.at(i) = rows_written;
     }
+    // With FP16 buffers, uploading FP32 data to a half input rounds to nearest
+    // even on the host. Devices without FP16 buffers use FP32 staging.
     graph_->maybe_cast_and_copy_into_staging(
         input_staging_.at(i), data, numel, to_vk_dtype(src_dtype));
   }
@@ -937,6 +976,17 @@ class VulkanEngineExecutable final : public EngineExecutable {
       });
       return output_is_width;
     };
+
+    // A strided mutation view describes offsets from a logically contiguous
+    // allocation. Width packing preserves that element order in buffer storage.
+    for (size_t i = 0; i < method_.output_specs.size(); ++i) {
+      const ValueId output = outputs_.at(i);
+      if (method_.output_specs[i].kind == OutputKind::BufferMutation &&
+          valid(g().value(output).alias_id) &&
+          !meta_of(output).is_contiguous()) {
+        mark_width(output);
+      }
+    }
 
     for (const NodeId nid : nodes_) {
       const Node& n = g().node(nid);
@@ -1106,6 +1156,15 @@ class VulkanEngineExecutable final : public EngineExecutable {
         return std::nullopt;
       }
       if (binds_output_storage(key)) {
+        for (const NamedArgument& input : consumer.inputs) {
+          if (input.arg.kind() != ArgKind::TensorList) {
+            continue;
+          }
+          const auto& ids = input.arg.as_tensor_list().ids;
+          if (std::ranges::find(ids, constant_id) != ids.end()) {
+            return Representation{storage_at(out_id), layout_at(out_id)};
+          }
+        }
         return Representation{storage_at(out_id), layout_at(constant_id)};
       }
       const Argument* self = find_input(consumer, "self");
@@ -1161,12 +1220,23 @@ class VulkanEngineExecutable final : public EngineExecutable {
     if (layout_at(id) != layout_at(source_id)) {
       return true;
     }
-    if (storage_at(id) == utils::kBuffer) {
-      return buffer_padding_possible(source_id) || buffer_padding_possible(id);
-    }
-    // Texture views ignore dim order, so they cannot permute their source.
     const TensorMeta& meta = meta_of(id);
     const TensorMeta& source = meta_of(source_id);
+    if (storage_at(id) == utils::kBuffer) {
+      if (same_static_indexing(meta, source)) {
+        return false;
+      }
+      if (buffer_padding_possible(source_id) || buffer_padding_possible(id)) {
+        return true;
+      }
+      // Packing puts the packed axis innermost. A view with different indexing
+      // can use its exported strides only if that preserves element order.
+      return std::any_of(
+          source.sizes.end() - packed_dim(layout_at(source_id)),
+          source.sizes.end(),
+          [](int64_t size) { return size > 1; });
+    }
+    // Texture views ignore dim order, so they cannot permute their source.
     if (!meta.is_contiguous() ||
         remaps_texels(meta.sizes, source.sizes, layout_at(id))) {
       return true;
@@ -1212,7 +1282,7 @@ class VulkanEngineExecutable final : public EngineExecutable {
         throw std::runtime_error(
             storage_at(id) == utils::kBuffer
                 ? "vulkan: buffer view '" + view.name +
-                    "' of a mutated tensor cannot alias its padded source"
+                    "' of a mutated tensor cannot alias its packed source"
                 : "vulkan: texture view '" + view.name +
                     "' of a mutated tensor would read the wrong texels");
       }
@@ -1707,6 +1777,11 @@ class VulkanEngineExecutable final : public EngineExecutable {
             throw std::runtime_error(
                 "vulkan: alias must match its source dtype and fit within it");
           }
+          if (storage_at(native_id) == utils::kBuffer &&
+              same_static_indexing(m, source_meta)) {
+            return graph_->add_tensor_view(
+                source, sizes, graph_->dim_order_of(source));
+          }
           std::vector<int64_t> dim_order(
               m.dim_order_hint.begin(), m.dim_order_hint.end());
           if (dim_order.empty()) {
@@ -1824,28 +1899,34 @@ class VulkanEngineExecutable final : public EngineExecutable {
     throw std::runtime_error("vulkan: unhandled argument kind");
   }
 
-  // `ref`, the value of `id`, repacked to `layout` unless it is prepacked or
-  // already in `layout`.
-  VkRef in_layout(ValueId id, VkRef ref, utils::GPUMemoryLayout layout) {
+  // TensorRefs are prepacked by their consumer. Only materialized tensors need
+  // a clone.
+  VkRef in_layout(
+      ValueId id,
+      VkRef ref,
+      utils::GPUMemoryLayout layout,
+      std::optional<utils::StorageType> storage = std::nullopt) {
     if (!valid(id) || graph_->val_is_tref(ref) || !g().value(id).is_tensor() ||
-        layout_at(id) == layout) {
+        (layout_at(id) == layout && (!storage || storage_at(id) == *storage))) {
       return ref;
     }
-    return repack(ref, g().value(id), storage_at(id), layout);
+    return repack(ref, g().value(id), storage.value_or(storage_at(id)), layout);
   }
 
   VkRef tensor_list_in_layout(
       const TensorListArg& list,
-      utils::GPUMemoryLayout layout) {
+      utils::GPUMemoryLayout layout,
+      std::optional<utils::StorageType> storage) {
     std::vector<VkRef> refs;
     refs.reserve(list.ids.size());
-    std::transform(
-        list.ids.begin(),
-        list.ids.end(),
-        std::back_inserter(refs),
-        [&](const ValueId id) {
-          return valid(id) ? in_layout(id, vref_at(id), layout) : none_ref_;
-        });
+    std::unordered_map<ValueId, VkRef> converted;
+    for (const ValueId id : list.ids) {
+      auto [it, inserted] = converted.try_emplace(id, none_ref_);
+      if (inserted && valid(id)) {
+        it->second = in_layout(id, vref_at(id), layout, storage);
+      }
+      refs.push_back(it->second);
+    }
     return graph_->add_value_list(std::move(refs));
   }
 
@@ -2230,6 +2311,8 @@ class VulkanEngineExecutable final : public EngineExecutable {
 
     std::vector<VkRef> args;
     args.reserve(n.inputs.size() + 1);
+    const bool tensors_in_output_layout =
+        output_layout && !binds_output && matches_input_layout_to_output(key);
     for (const NamedArgument& na : n.inputs) {
       if (na.name == "bias" && na.arg.kind() == ArgKind::None &&
           requires_bias_tensor(key)) {
@@ -2239,14 +2322,13 @@ class VulkanEngineExecutable final : public EngineExecutable {
       // Layout assignment packs a width-packed op's neighbors along width,
       // which leaves an op that reads and writes one packing, such as a
       // reduction, expand or cat, with inputs in another packing. Ops that
-      // read `self` or bind inputs as their output are converted below.
-      const bool in_output_layout = !width && output_layout.has_value() &&
-          !reads_any_input_layout(key) && !reads_self_as_output(key) &&
-          !binds_output;
-      VkRef a = in_output_layout && na.arg.kind() == ArgKind::TensorList
-          ? tensor_list_in_layout(na.arg.as_tensor_list(), *output_layout)
+      // read `self` or bind tensor inputs in the output's storage convert them
+      // below.
+      const auto* list = tensor_list_using_output_layout(key, na.arg);
+      VkRef a = output_layout && list
+          ? tensor_list_in_layout(*list, *output_layout, output_storage)
           : resolve_arg(na.arg);
-      if (in_output_layout && na.arg.kind() == ArgKind::Tensor) {
+      if (tensors_in_output_layout && na.arg.kind() == ArgKind::Tensor) {
         a = in_layout(na.arg.as_tensor().id, a, *output_layout);
       }
       if (width && na.arg.kind() == ArgKind::Tensor) {
@@ -2483,10 +2565,73 @@ class VulkanEngineExecutable final : public EngineExecutable {
     memory_plan_ = plan_memory(g(), requests);
   }
 
-  // execute() never copies a mutation output into its target, so the output
-  // must already be the target's storage: the buffer itself or an alias chain
-  // ending at it. Writes to a user input never reach the caller's host copy.
-  void check_mutation_outputs() const {
+  struct StateWriteback {
+    ValueId output;
+    ValueId source_root;
+    VkRef src;
+  };
+
+  void emit_state_writebacks(std::map<ValueId, StateWriteback>& pending) {
+    std::unordered_map<ValueId, size_t> readers;
+    std::string buffer_names;
+    for (const auto& [target, copy] : pending) {
+      ++readers[copy.source_root];
+      buffer_names +=
+          (buffer_names.empty() ? "" : ", ") + binding_at(target)->key;
+    }
+    std::vector<ValueId> ready;
+    for (const auto& [target, copy] : pending) {
+      if (!readers.contains(target)) {
+        ready.push_back(target);
+      }
+    }
+    size_t snapshots = 0;
+    size_t copy_bytes = 0;
+    while (!pending.empty()) {
+      if (ready.empty()) {
+        // Every remaining target has a reader. With one source per copy,
+        // these are disjoint cycles. Snapshot one source before overwriting it.
+        auto& [target, copy] = *pending.begin();
+        copy.src = repack(
+            copy.src,
+            g().value(copy.output),
+            storage_at(target),
+            layout_at(target));
+        ++snapshots;
+        copy_bytes += logical_nbytes(device_meta(copy.output));
+        ready.push_back(copy.source_root);
+      }
+      const ValueId target = ready.back();
+      ready.pop_back();
+      const StateWriteback copy = pending.at(target);
+      pending.erase(target);
+      copy_bytes += logical_nbytes(device_meta(copy.output));
+      VK_GET_OP_FN("aten.clone.default")
+      (*graph_, {copy.src, none_ref_, vref_at(target)});
+      if (--readers.at(copy.source_root) == 0 &&
+          pending.contains(copy.source_root)) {
+        ready.push_back(copy.source_root);
+      }
+    }
+    const std::string snapshot_count = snapshots == 0
+        ? ""
+        : " (cycle snapshots: " + std::to_string(snapshots) + ")";
+    std::fprintf(
+        stderr,
+        "warning: vulkan: method '%s' copies up to %zu logical bytes per execute for mutation writeback to %s%s\n",
+        method_.name.c_str(),
+        copy_bytes,
+        buffer_names.c_str(),
+        snapshot_count.c_str());
+  }
+
+  std::string state_shape_error(ValueId output, ValueId target) {
+    return "vulkan: mutation output '" + g().value(output).name +
+        "' must match the shape and dtype of buffer '" +
+        binding_at(target)->key + "'";
+  }
+
+  void validate_state_mutations() {
     for (size_t i = 0; i < method_.output_specs.size(); ++i) {
       const OutputSpec& spec = method_.output_specs[i];
       if (spec.kind == OutputKind::UserOutput) {
@@ -2498,16 +2643,63 @@ class VulkanEngineExecutable final : public EngineExecutable {
             g().value(spec.target_id).name +
             "' is not supported; results are not copied back to the caller");
       }
-      ValueId id = outputs_.at(i);
-      while (id != spec.target_id && valid(g().value(id).alias_id)) {
-        id = g().value(id).alias_id;
-      }
-      if (id != spec.target_id) {
+      const ValueId output = outputs_.at(i);
+      const ValueId target = spec.target_id;
+      const DataBinding& binding = *binding_at(target);
+      if (!binding.mutated) {
         throw std::runtime_error(
-            "vulkan: mutation output '" + g().value(outputs_.at(i)).name +
-            "' is not written in place to '" + g().value(spec.target_id).name +
-            "'; copying mutation results back is not implemented");
+            "vulkan: mutation target '" + binding.key + "' is bound read-only");
       }
+      const TensorMeta& meta = meta_of(output);
+      if (meta.dtype != meta_of(target).dtype ||
+          meta.sizes != meta_of(target).sizes) {
+        throw std::runtime_error(state_shape_error(output, target));
+      }
+      const ValueId root = alias_root(g(), output);
+      if (root != output && !meta_of(root).is_contiguous() &&
+          !same_static_indexing(meta, meta_of(root))) {
+        throw std::runtime_error(
+            "vulkan: mutation view '" + g().value(output).name +
+            "' has incompatible strides for non-contiguous root '" +
+            g().value(root).name + "'");
+      }
+    }
+  }
+
+  void add_state_writebacks() {
+    std::map<ValueId, StateWriteback> pending;
+    for (size_t i = 0; i < method_.output_specs.size(); ++i) {
+      const OutputSpec& spec = method_.output_specs[i];
+      if (spec.kind != OutputKind::BufferMutation) {
+        continue;
+      }
+      const ValueId output = outputs_.at(i);
+      const ValueId target = spec.target_id;
+      if (output == target || logical_numel(meta_of(output)) == 0) {
+        continue;
+      }
+      const VkRef dst = vref_at(target);
+      const VkRef src = vkcompute::prepack_standard_like(
+          *graph_, vref_at(output), dst, /*passthrough=*/true);
+      if (is_dynamic(output) || is_dynamic(target)) {
+        graph_->execute_nodes().emplace_back(new vkcompute::ExecuteNode(
+            [mismatch = state_shape_error(output, target)](
+                ComputeGraph* graph, const auto&, const auto& refs) {
+              if (graph->sizes_of(refs.at(0)) != graph->sizes_of(refs.at(1))) {
+                throw std::runtime_error(mismatch);
+              }
+            },
+            {src, dst}));
+      }
+      const ValueId root = alias_root(g(), output);
+      if (root == target &&
+          same_element_order(meta_of(output), meta_of(target))) {
+        continue;
+      }
+      pending.emplace(target, StateWriteback{output, root, src});
+    }
+    if (!pending.empty()) {
+      emit_state_writebacks(pending);
     }
   }
 
@@ -2599,7 +2791,8 @@ class VulkanEngineExecutable final : public EngineExecutable {
   }
 
   void build(const Package& package) {
-    check_mutation_outputs();
+    index_bindings();
+    validate_state_mutations();
     // Unmarking first lets views that feed a functional in-place op become
     // copies too; layout assignment then sees the final aliases.
     unmark_functional_in_place_mutations();
@@ -2611,7 +2804,6 @@ class VulkanEngineExecutable final : public EngineExecutable {
     materialize_packed_views();
     detach_in_place_outputs();
     index_output_kinds();
-    index_bindings();
     validate_marked_zero_constants(package);
     plan_allocations();
 
@@ -2684,7 +2876,16 @@ class VulkanEngineExecutable final : public EngineExecutable {
       }
     }
 
-    // 5. Finalize and upload constants. TensorRef owns the remaining shared
+    // 5. Write back only after staging user outputs that may alias the old
+    // state.
+    add_state_writebacks();
+    for (const DataBinding& binding : method_.data_bindings) {
+      if (binding.mutated && logical_numel(meta_of(binding.value_id)) != 0) {
+        graph_->mark_persistent(vref_at(binding.value_id));
+      }
+    }
+
+    // 6. Finalize and upload constants. TensorRef owns the remaining shared
     // references and releases each source after its final prepack consumer.
     source_constants_.clear();
     derived_constants_.clear();

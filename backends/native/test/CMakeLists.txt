@@ -102,6 +102,47 @@ endif()
 
 if(EXECUTORCH_BUILD_NATIVE_VULKAN)
   add_executable(
+    native_vulkan_engine_test runtime/vulkan/test_vulkan_engine.cpp
+  )
+  target_link_libraries(
+    native_vulkan_engine_test PRIVATE native_vulkan_engine native_graph_schema
+                                      vulkan_graph_runtime GTest::gtest_main
+  )
+  add_test(NAME native_vulkan_engine_test_stored_views
+           COMMAND native_vulkan_engine_test
+                   --gtest_filter=VulkanStoredConstantViewTest.*
+  )
+  add_test(NAME native_vulkan_engine_test_cat
+           COMMAND native_vulkan_engine_test
+                   --gtest_filter=VulkanEngineTest.Concatenates*
+  )
+  add_test(
+    NAME native_vulkan_engine_test_unary
+    COMMAND native_vulkan_engine_test
+            --gtest_filter=VulkanEngineTest.Silu*:VulkanEngineTest.Sigmoid*
+  )
+  string(
+    CONCAT
+      writeback_tests
+      "VulkanStateWritebackTest.*:VulkanEngineTest.*BufferView*:"
+      "VulkanEngineTest.*State*:VulkanEngineTest.*Cache*:"
+      "VulkanEngineTest.Executes*AttentionAcrossCalls:"
+      "VulkanEngineTest.ExposesOnlyUserOutputsWhenMutationOutputsArePresent"
+  )
+  add_test(NAME native_vulkan_engine_test_writeback
+           COMMAND native_vulkan_engine_test --gtest_filter=${writeback_tests}
+  )
+  add_test(NAME native_vulkan_engine_test_rope
+           COMMAND native_vulkan_engine_test
+                   --gtest_filter=VulkanEngineTest.StandaloneRope*
+  )
+  target_compile_options(
+    native_vulkan_engine_test
+    PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
+            $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
+  )
+
+  add_executable(
     native_vulkan_passes_test
     runtime/vulkan/test_flatten_linear_batch.cpp
     runtime/vulkan/test_fuse_quantized_embedding.cpp

@@ -1794,6 +1794,23 @@ class TestVulkanBackend(unittest.TestCase):
             sample_inputs,
         )
 
+    def test_vulkan_backend_cat_highdim(self):
+        class OuterCat(torch.nn.Module):
+            def forward(self, x, y):
+                return torch.cat([x, y, x, y], dim=0)
+
+        self.lower_module_and_test_output(
+            OuterCat(), (torch.randn(2, 3, 4, 2, 5), torch.randn(1, 3, 4, 2, 5))
+        )
+        self.lower_module_and_test_output(
+            OuterCat(), (torch.empty(0), torch.randn(1, 3, 4, 2, 5))
+        )
+        self.lower_module_and_test_output(
+            OuterCat(),
+            (torch.randn((2,) * 9), torch.randn((2,) * 9)),
+            expect_no_delegates=True,
+        )
+
     def test_vulkan_backend_cat_with_zero_size(self):
         class TestModule(torch.nn.Module):
             def __init__(self):
