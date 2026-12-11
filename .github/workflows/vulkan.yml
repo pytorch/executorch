@@ -157,6 +157,7 @@ jobs:
         cmake --build cmake-out --parallel "$(nproc)" --target vulkan_fp16_staging_test native_vulkan_engine_test
         # Require native FP16 buffers so the staging and SiLU tests exercise FP32-to-FP16 uploads.
         ETVK_REQUIRE_FP16_BUFFERS=1 ctest --test-dir cmake-out --output-on-failure --no-tests=error -R '^vulkan_fp16_staging_test$'
+        ctest --test-dir cmake-out --output-on-failure --no-tests=error -R '^native_vulkan_engine_test_stored_views$'
         ctest --test-dir cmake-out --output-on-failure --no-tests=error -R '^native_vulkan_engine_test_cat$'
         ctest --test-dir cmake-out --output-on-failure --no-tests=error -R '^native_vulkan_engine_test_rope$'
         cmake-out/backends/native/test/native_vulkan_engine_test
