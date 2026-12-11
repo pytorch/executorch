@@ -104,6 +104,12 @@ class HiddenSnapshot {
   bool stream_set_ = false;
 };
 
+cache::CacheConfig draft_cache_config(
+    int declared_capacity,
+    int max_write,
+    std::optional<int> max_seqs,
+    int max_session_tokens);
+
 struct DraftContext {
   std::int32_t id;
   int position;

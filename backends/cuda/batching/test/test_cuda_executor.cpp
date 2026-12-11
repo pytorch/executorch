@@ -519,6 +519,113 @@ TEST(CudaExecutorConfigTest, InvalidConfigIsRejectedBeforeLoading) {
   EXPECT_EQ(cb::CudaExecutor::create(config).error(), Error::InvalidArgument);
 }
 
+TEST(CudaExecutorConfigTest, SequenceBudgetAboveExportIsRejectedBeforeInit) {
+  const char* dir = std::getenv("ET_CUDA_BATCHING_TOY_DIR");
+  if (dir == nullptr || *dir == '\0') {
+    GTEST_SKIP() << "ET_CUDA_BATCHING_TOY_DIR is not set";
+  }
+  cb::CudaExecutorConfig config;
+  config.model_path = std::string(dir) + "/sequence/model.pte";
+  config.load_mode = Module::LoadMode::File;
+  config.max_session_tokens = kMaxContext + 1;
+  // No CUDA device or external weights are needed to reject a metadata limit.
+  EXPECT_EQ(cb::CudaExecutor::create(config).error(), Error::InvalidArgument);
+}
+
+namespace {
+class CudaExecutorSequenceTest : public CudaExecutorTest {};
+} // namespace
+
+TEST_P(CudaExecutorSequenceTest, SequenceBudgetCapsBackingRows) {
+  // The sequence toy has four resident columns plus scratch. K and V each
+  // use two 16-wide BF16 heads; the windowed layer has 4 + max_step - 1 rows.
+  constexpr int kRowBytes = 5 * 2 * 2 * 16 * sizeof(uint16_t);
+  constexpr int kRingRows = 4 + kMaxStep - 1;
+  constexpr int kRuntimeCap = 47;
+  ASSERT_GE(cases_.size(), 2u);
+  const Case& short_case = cases_[1];
+  ASSERT_EQ(short_case.prompt.size(), 3u);
+  ASSERT_FALSE(short_case.expected.empty());
+  std::vector<std::vector<float>> reference_logits;
+  for (const int token_budget : {0, kMaxContext, kRuntimeCap, 3}) {
+    SCOPED_TRACE(token_budget);
+    cb::CudaExecutorConfig config;
+    config.model_path = dir_ + "/model.pte";
+    config.data_files = {dir_ + "/aoti_cuda_blob.ptd"};
+    config.load_mode = Module::LoadMode::File;
+    config.max_session_tokens = token_budget;
+    config.initial_capacity = token_budget == 3 ? -1 : 16;
+    config.options.cuda_graph_for_static_methods = false;
+    auto created = cb::CudaExecutor::create(config);
+    ASSERT_EQ(created.error(), Error::Ok);
+    auto& exec = *created.get();
+    ASSERT_TRUE(exec.initialize());
+    const auto seq = exec.cache_control().seq_new();
+    ASSERT_TRUE(seq.has_value());
+    EXPECT_EQ(
+        exec.max_session_tokens(),
+        token_budget == 0 ? kMaxContext : token_budget);
+    EXPECT_EQ(exec.preferred_batch_tokens(), static_cast<size_t>(kMaxStep));
+    size_t logits_index = 0;
+    auto compare_logits = [&](const cb::RawTargetOutput& out) {
+      if (out.logits.scalar_type() != executorch::aten::ScalarType::Float ||
+          out.logits.device_type() != executorch::aten::DeviceType::CPU) {
+        return false;
+      }
+      const auto* logits = out.logits.const_data_ptr<float>();
+      std::vector<float> row(logits, logits + exec.vocab_size());
+      if (token_budget == 0) {
+        reference_logits.push_back(std::move(row));
+      } else {
+        EXPECT_EQ(row, reference_logits.at(logits_index));
+      }
+      ++logits_index;
+      return true;
+    };
+
+    // The three-token prompt must run in forward_4 with padding, even when
+    // one session has room for only three positions.
+    cb::RawTargetStep step;
+    step.tokens.assign(short_case.prompt.begin(), short_case.prompt.end());
+    step.positions = {0, 1, 2};
+    step.seq_ids = {*seq, *seq, *seq};
+    step.logit_indices = {2};
+    ASSERT_TRUE(exec.execute_raw(step, [&](const cb::RawTargetOutput& out) {
+      const auto tokens = exec.argmax_rows(out.logits, 1);
+      return tokens && tokens->front() == short_case.expected.front() &&
+          compare_logits(out);
+    }));
+    int position = 3;
+    if (token_budget != 3) {
+      // Force the same 16 -> 32 -> 64 growth on the default and equal budgets,
+      // while the smaller limit stops the last allocation at 47. The last
+      // step also crosses the windowed layer's ring boundary.
+      for (const int width : {13, 16, 15}) {
+        step.tokens.assign(width, 1);
+        step.positions.resize(width);
+        std::iota(step.positions.begin(), step.positions.end(), position);
+        step.seq_ids.assign(width, *seq);
+        step.logit_indices = {width - 1};
+        ASSERT_TRUE(exec.execute_raw(step, compare_logits));
+        position += width;
+      }
+    }
+    const auto kv = exec.kv_metrics();
+    const int allocated = token_budget == 0 ? kMaxContext : token_budget;
+    EXPECT_EQ(kv.logical_length, position);
+    EXPECT_EQ(kv.flat_capacity, allocated);
+    EXPECT_EQ(
+        kv.allocated_bytes,
+        kRowBytes * (allocated + std::min(allocated, kRingRows)));
+    EXPECT_EQ(kv.growth_count, token_budget == 3 ? 0 : 2);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Toy,
+    CudaExecutorSequenceTest,
+    ::testing::Values("sequence"));
+
 TEST_P(CudaExecutorTest, ConfigAutoBudgetRespectsContextAndPaddingCell) {
   const std::vector<std::pair<int, int>> limits = {
       {1, kMaxContext}, {4, 63}, {8, 31}};

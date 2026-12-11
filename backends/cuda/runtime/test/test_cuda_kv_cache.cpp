@@ -2530,6 +2530,77 @@ TEST_F(CudaBatchedSequenceCacheTest, EachSequenceWritesItsOwnColumn) {
   kv->forget_handle(&handle);
 }
 
+TEST_F(CudaBatchedSequenceCacheTest, RuntimeCapKeepsCompiledGeometry) {
+  constexpr int kCap = 5; // Below both the compiled step width and ring size.
+  auto cfg = sequence_config();
+  cfg.capacity = kCap;
+  cfg.declared_capacity = kCapacity;
+  auto cache_ptr =
+      cu::make_cuda_batched_sequence_kv_cache(flat_and_ring(kWindow), cfg);
+  ASSERT_NE(cache_ptr, nullptr);
+  auto* control = cache_ptr->as<cache::BatchControl>();
+  auto* kv = cache_ptr->as<cu::CudaKVCache>();
+  auto fake = container();
+  auto handle = make_handle(fake);
+  ASSERT_TRUE(kv->note_handle(&handle).get());
+  const int32_t a = *control->seq_new();
+  const int32_t b = *control->seq_new();
+  // A compiled step can be wider than one sequence's cap.
+  ASSERT_EQ(step(*cache_ptr, handle, {a, a, a, a, b, b}, kMaxWrite), Error::Ok);
+  EXPECT_EQ(kv->metrics().flat_capacity, 4);
+  EXPECT_EQ(
+      read_cols(fake.bound["seq_cols"].data, kMaxWrite),
+      std::vector<int64_t>({a, a, a, a, b, b, kMaxSeqs, kMaxSeqs}));
+
+  // Doubling would allocate eight rows for each layer, but both stop at five.
+  ASSERT_EQ(step(*cache_ptr, handle, {a}), Error::Ok);
+  EXPECT_EQ(control->pos(a), kCap);
+  EXPECT_FALSE(control->declare_step({a}));
+  EXPECT_TRUE(control->declare_step({b}));
+  const auto metrics = kv->metrics();
+  EXPECT_EQ(metrics.flat_capacity, kCap);
+  EXPECT_EQ(metrics.growth_count, 1);
+  EXPECT_EQ(
+      metrics.allocated_bytes,
+      4 * kCap * kColumns * kHeads * kDim * sizeof(uint16_t));
+  EXPECT_EQ(fake.bound["f_k"].sizes[1], kCapacity * kColumns);
+  EXPECT_EQ(fake.bound["r_k"].sizes[1], kRingRows * kColumns);
+  kv->forget_handle(&handle);
+}
+
+TEST_F(CudaBatchedSequenceCacheTest, RuntimeCapIncludesTemporaryDraftBlock) {
+  constexpr int kCap = 5;
+  auto cfg = sequence_config();
+  cfg.declared_capacity = kCapacity;
+  cfg.capacity = kCap;
+  auto geometry = flat_and_ring(kWindow);
+  geometry.dflash_block_size = 2;
+  auto cache_ptr = cu::make_cuda_batched_sequence_kv_cache(geometry, cfg);
+  ASSERT_NE(cache_ptr, nullptr);
+  auto* control = cache_ptr->as<cache::BatchControl>();
+  auto* kv = cache_ptr->as<cu::CudaKVCache>();
+  auto fake = container();
+  auto handle = make_handle(fake);
+  ASSERT_TRUE(kv->note_handle(&handle).get());
+  const auto owner = control->seq_new();
+  ASSERT_TRUE(owner.has_value());
+  const int32_t a = *owner;
+
+  ASSERT_EQ(step(*cache_ptr, handle, {a, a, a, a}, kMaxWrite), Error::Ok);
+  EXPECT_EQ(control->pos(a), 2); // The temporary block is rewound.
+  ASSERT_EQ(step(*cache_ptr, handle, {a, a, a}, kMaxWrite), Error::Ok);
+  EXPECT_EQ(control->pos(a), 3);
+  const auto metrics = kv->metrics();
+  EXPECT_EQ(metrics.flat_capacity, kCap);
+  EXPECT_EQ(metrics.growth_count, 1);
+  EXPECT_EQ(
+      metrics.allocated_bytes,
+      4 * kCap * kColumns * kHeads * kDim * sizeof(uint16_t));
+  EXPECT_FALSE(control->declare_step({a, a, a})); // 4 context + 2 block.
+  EXPECT_TRUE(control->declare_step({a, a})); // 3 context + 2 block.
+  kv->forget_handle(&handle);
+}
+
 TEST_F(CudaBatchedSequenceCacheTest, AdmissionIsPerSequenceAndBounded) {
   auto cache_ptr = make(/*initial=*/kCapacity);
   auto* control = cache_ptr->as<cache::BatchControl>();

@@ -386,12 +386,6 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
     if (max_session_tokens == 0) {
       max_session_tokens = static_cast<int>(max_context_length);
     }
-    ET_CHECK_OR_RETURN_ERROR(
-        max_session_tokens <= max_context_length,
-        InvalidArgument,
-        "CudaExecutor: %d session tokens exceed the sequence capacity %" PRId64,
-        max_session_tokens,
-        max_context_length);
   } else {
     ET_ASSIGN_OR_RETURN(
         cells,
@@ -524,13 +518,11 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
       max_session_tokens,
       max_cells);
 
-  // The pool is the program's: its size and widest step fix the shapes the
-  // program declared for the step buffers.
-  // A sequence's columns hold the program's context; every sequence has its
-  // own.
+  // Cell layout uses the program's shared pool size. Sequence layout can
+  // bound its backing rows per session without changing the declared shape.
   llm_cache::CacheConfig cfg{};
   cfg.capacity =
-      static_cast<int>(sequence_layout ? max_context_length : max_cells);
+      sequence_layout ? max_session_tokens : static_cast<int>(max_cells);
   cfg.kv_dtype = kv_dtype;
   // A program whose layers store K/V differently names each layer's storage;
   // its compiled kernels take no other.
@@ -541,9 +533,12 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
   cfg.max_write = max_step_tokens;
   if (sequence_layout) {
     cfg.max_seqs = static_cast<int>(*declared_seqs);
+    cfg.declared_capacity = static_cast<int>(max_context_length);
   }
-  if (initial_capacity >= 0) {
-    cfg.initial_capacity = std::min(initial_capacity, cfg.capacity);
+  if (sequence_layout || initial_capacity >= 0) {
+    cfg.initial_capacity = std::min(
+        initial_capacity >= 0 ? initial_capacity : cfg.initial_capacity,
+        cfg.capacity);
   }
   ET_CHECK_OR_RETURN_ERROR(
       llm_cache::valid(geometry, cfg),

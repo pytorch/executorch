@@ -258,6 +258,9 @@ struct ET_EXPERIMENTAL CacheConfig {
   // layers.
   std::vector<KVStorage> layer_storage;
   KVQuantImpl kv_quant_impl = KVQuantImpl::Auto;
+  // CUDA batched-sequence only: the exported per-sequence capacity, when it
+  // differs from the logical capacity above. Unset uses capacity for both.
+  std::optional<int> declared_capacity = std::nullopt;
 
   KVStorage storage_for(size_t layer) const {
     return layer_storage.empty() ? KVStorage::FP32 : layer_storage.at(layer);
