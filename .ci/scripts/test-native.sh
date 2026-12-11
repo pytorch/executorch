@@ -50,7 +50,7 @@ case "${component}" in
       -DEXECUTORCH_BUILD_EXTENSION_TENSOR=ON
     )
     # TODO: run the other sample tests once they pass.
-    targets+=(run_hf_llm_ggml run_whisper_ggml_cpu native_ggml_engine_test native_llm_runner_utils_test run_classification_ggml_cpu native_output_check_test native_ggml_sample_test native_batching_test)
+    targets+=(run_hf_llm_ggml run_whisper_ggml_cpu native_ggml_engine_test native_llm_runner_utils_test run_classification_ggml_cpu native_output_check_test native_ggml_sample_test native_batching_test run_dflash_ggml)
     test_regex='^native_(ggml_engine|llm_runner_utils|output_check)_test$|^native_ggml_sample_test_(act_quant|no_linear)$'
     ;;
   ggml-cuda)
@@ -61,7 +61,8 @@ case "${component}" in
       -DGGML_CUDA=ON
       -DCMAKE_CUDA_ARCHITECTURES="${NATIVE_CUDA_ARCHITECTURES:-86}"
     )
-    targets+=(run_hf_llm_ggml)
+    targets+=(run_hf_llm_ggml run_dflash_ggml native_ggml_engine_gpu_test)
+    test_regex='^native_ggml_engine_gpu_test$'
     ;;
   ggml-rocm)
     rocm_llvm="${ROCM_PATH:-/opt/rocm}/lib/llvm/bin"
@@ -77,7 +78,8 @@ case "${component}" in
       -DCMAKE_CXX_COMPILER="${rocm_llvm}/clang++"
       -DCMAKE_HIP_COMPILER="${rocm_llvm}/clang++"
     )
-    targets+=(run_hf_llm_ggml)
+    targets+=(run_hf_llm_ggml run_dflash_ggml native_ggml_engine_gpu_test)
+    test_regex='^native_ggml_engine_gpu_test$'
     ;;
   ggml-metal)
     cmake_args+=(
@@ -118,8 +120,23 @@ cmake --build "${build_dir}" \
   --parallel "${build_jobs}" \
   --target "${targets[@]}"
 if [[ -n "${test_regex}" ]]; then
-  ctest --test-dir "${build_dir}" \
-    -R "${test_regex}" --output-on-failure --no-tests=error --timeout 120
+  ctest --test-dir "${build_dir}" --verbose \
+    -R "${test_regex}" --output-on-failure --no-tests=error --timeout 120 \
+    | tee "${build_dir}/ctest.log"
+  # ctest passes a GoogleTest case that skips. These skip for a reason of the
+  # host, not of the code.
+  host_skips=(
+    # CI's file system keeps the pages the test needs evicted.
+    GgmlEngineTest.CompilePrefaultsConstantsReadInPlace
+  )
+  skipped="$(grep -oE '\[  SKIPPED \] [A-Za-z0-9_/]+\.[A-Za-z0-9_/]+' \
+    "${build_dir}/ctest.log" | awk '{print $NF}' | sort -u || true)"
+  unexpected="$(grep -vxF -f <(printf '%s\n' "${host_skips[@]}") \
+    <<<"${skipped}" || true)"
+  if [[ "${component}" != "vulkan" && -n "${unexpected}" ]]; then
+    echo "ctest skipped GoogleTest cases: ${unexpected//$'\n'/ }" >&2
+    exit 1
+  fi
 fi
 
 if [[ "${component}" == ggml* ]]; then
@@ -147,4 +164,37 @@ if [[ "${component}" == ggml* ]]; then
   fi
   python .ci/scripts/test_native_muse_glimmer.py \
     --runner "${llm_runner}" --device "${device}"
+  case "${component}" in
+    ggml-cpu | ggml-cuda | ggml-rocm)
+      dflash_runner="${PWD}/${build_dir}/backends/native/examples/hf_llm/runtime/run_dflash_ggml"
+      dflash_env=(DFLASH_DEVICE="${device}")
+      dflash_tests=(backends/native/examples/hf_llm/test_dflash_runner.py)
+      if [[ "${device}" == "gpu" ]]; then
+        dflash_env+=(GGML_GPU_ONLY_RUNNER="${dflash_runner}")
+        dflash_runner="${PWD}/.ci/scripts/ggml_gpu_only.py"
+      else
+        dflash_tests+=(backends/native/examples/hf_llm/test_export_dflash.py)
+      fi
+      if [[ "${component}" == "ggml-rocm" ]]; then
+        # Until HIP runs DFlash2's top-k selector on the device, its ARGSORT
+        # may run on the CPU, only in runs that report a top-k above 1.
+        dflash_env+=(
+          GGML_GPU_ONLY_TOP_K_CPU_OPS=ARGSORT
+          "GGML_GPU_ONLY_TOP_K_CPU_OPS_NOTE=DFlash2's top-k selector has no HIP kernel for its row size yet"
+        )
+      fi
+      allowed_log="${PWD}/${build_dir}/ggml_gpu_only_allowed.log"
+      rm -f "${allowed_log}"
+      dflash_rc=0
+      env "${dflash_env[@]}" GGML_GPU_ONLY_ALLOWED_LOG="${allowed_log}" \
+        RUN_DFLASH="${dflash_runner}" python -m pytest "${dflash_tests[@]}" ||
+        dflash_rc=$?
+      if [[ -s "${allowed_log}" ]]; then
+        sort "${allowed_log}" | uniq -c
+      fi
+      if [[ "${dflash_rc}" -ne 0 ]]; then
+        exit "${dflash_rc}"
+      fi
+      ;;
+  esac
 fi

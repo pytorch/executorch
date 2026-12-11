@@ -80,11 +80,15 @@ def update_and_attend(
 
     Args:
         q: ``[B, H_q, q_len, head_dim]`` -- queries for this step's tokens.
-        k: ``[B, H_kv, q_len, head_dim]`` -- new keys; ``H_kv <= H_q`` (GQA),
+            ``q_len`` equals the step's token count ``T``, except under a
+            DFlash cell cache (``dflash_block_size`` set), where q holds only
+            the step's query rows, each owner's last block rows (its last row
+            for a block size of 0), so ``q_len <= T``.
+        k: ``[B, H_kv, T, head_dim]`` -- new keys; ``H_kv <= H_q`` (GQA),
             same ``head_dim`` as q.
-        v: ``[B, H_kv, q_len, v_head_dim]`` -- new values; ``v_head_dim`` may
+        v: ``[B, H_kv, T, v_head_dim]`` -- new values; ``v_head_dim`` may
             differ from ``head_dim`` (e.g. MLA).
-        position: ``[q_len, n_dims]`` int -- per-query-token positions for cache
+        position: ``[T, n_dims]`` int -- per-token positions for cache
             placement + masking; ``n_dims`` = position components per token (1
             for standard sequence positions).
         layer_id: which layer's cache to use (node constant).
@@ -94,17 +98,37 @@ def update_and_attend(
 
     Returns:
         ``[B, H_q, q_len, v_head_dim]`` attention output, in ``out_dtype``.
+
+    Raises:
+        ValueError: q's rows differ from the query rows the cache answers. A
+            cache whose class defines ``query_count`` is asked for the rows
+            before anything is written, so a refused step leaves no K/V behind. The cache's
+            ``abandon_step`` runs first, if it has one (see ``ReferenceCache``).
     """
-    specs = REGISTRY.current().update_and_fetch(layer_id, k, v, position)
+    cache = REGISTRY.current()
+    count = (
+        cache.query_count(layer_id, position)
+        if callable(getattr(type(cache), "query_count", None))
+        else None
+    )
+    if count is not None:
+        _refuse_unless_answered(cache, count, q)
+    specs = cache.update_and_fetch(layer_id, k, v, position)
+    _refuse_unless_answered(cache, sum(spec.q_len for spec in specs), q)
     outputs = []
     start = 0
     for spec in specs:
         end = start + spec.q_len
         outputs.append(attend(q[:, :, start:end, :], spec, scale, out_dtype))
         start = end
-    if start != q.shape[-2]:
-        raise ValueError(f"the cache answered {start} of {q.shape[-2]} query tokens")
     return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=2)
+
+
+def _refuse_unless_answered(cache: object, answered: int, q: torch.Tensor) -> None:
+    if answered != q.shape[-2]:
+        if hasattr(cache, "abandon_step"):
+            cache.abandon_step()
+        raise ValueError(f"the cache answered {answered} of {q.shape[-2]} query tokens")
 
 
 @update_and_attend.register_fake
