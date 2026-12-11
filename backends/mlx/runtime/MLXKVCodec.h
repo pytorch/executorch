@@ -292,6 +292,40 @@ inline constexpr const char* kQ4Gs32Zpf16WriteSource = R"(
     }
 )";
 
+// decompress_kv_storage's Q4_GS32_ZPF16 in one launch over K and V: a thread
+// decodes 8 consecutive values of a row, reading the planes through their
+// strides, each value bf16((code + zero point) * scale) in float32.
+inline constexpr const char* kQ4Gs32Zpf16ReadSource = R"(
+    uint e = thread_position_in_grid.x;
+    uint heads = kc_shape[1], d = 2 * kc_shape[3], words = d / 8;
+    uint offset = uint(range[0]), n = uint(range[1]);
+    uint per = heads * n * words;
+    bool second = e >= per;
+    uint w = second ? e - per : e;
+    uint j = (w % words) * 8;
+    uint t = offset + (w / words) % n, h = w / words / n;
+    const device uint8_t* codes = second ? vc : kc;
+    const device half* params = second ? vp : kp;
+    const constant int64_t* cs = second ? vc_strides : kc_strides;
+    const constant int64_t* ps = second ? vp_strides : kp_strides;
+    int64_t crow = h * cs[1] + t * cs[2];
+    int64_t prow = h * ps[1] + t * ps[2];
+    float scale = float(params[prow + 2 * (j / 32) * ps[3]]);
+    float zp = float(params[prow + (2 * (j / 32) + 1) * ps[3]]);
+    vec<T, 4> out[2];
+    for (int c = 0; c < 4; ++c) {
+      uint byte = codes[crow + (j / 2 + c) * cs[3]];
+      float lo = float(bfloat16_t((float(byte & 15) + zp) * scale));
+      float hi = float(bfloat16_t((float(byte >> 4) + zp) * scale));
+      out[c / 2][(c % 2) * 2] = static_cast<T>(lo);
+      out[c / 2][(c % 2) * 2 + 1] = static_cast<T>(hi);
+    }
+    device vec<T, 4>* dst =
+        (device vec<T, 4>*)((second ? vo : ko) + (w / words) * d + j);
+    dst[0] = out[0];
+    dst[1] = out[1];
+)";
+
 } // namespace kvq
 } // namespace detail
 
@@ -375,6 +409,69 @@ inline ::mlx::core::array decompress_kv_storage(
           kvq::dequantize({q, param(0), param(1)}, storage, s), shape, s),
       dtype,
       s);
+}
+
+// decompress_kv_storage of tokens [offset, offset + n) of K's and V's planes,
+// [1, H, slots, D / 2] codes and [1, H, slots, D / 16] parameters. Under
+// Q4_GS32_ZPF16 on the GPU one Metal launch decodes both, value for value;
+// anything else slices the planes and takes the MLX ops.
+inline std::pair<::mlx::core::array, ::mlx::core::array> decompress_kv_pair(
+    const CompressedKV& k,
+    const CompressedKV& v,
+    int offset,
+    int n,
+    ::executorch::extension::llm::cache::KVStorage storage,
+    ::mlx::core::Dtype dtype,
+    ::mlx::core::StreamOrDevice s) {
+  namespace mx = ::mlx::core;
+  namespace kvq = detail::kvq;
+  const auto dtype_ok = [](mx::Dtype d) {
+    return d == mx::float32 || d == mx::float16 || d == mx::bfloat16;
+  };
+  const mx::Shape& shape = k.codes.shape();
+  const bool planes_ok = k.codes.ndim() == 4 && shape[0] == 1 &&
+      v.codes.shape() == shape && k.params.shape() == v.params.shape() &&
+      k.params.ndim() == 4 && k.params.shape(0) == shape[0] &&
+      k.params.shape(1) == shape[1] && k.params.shape(2) == shape[2] &&
+      k.params.shape(3) * 8 == shape[3] && shape[3] % 16 == 0 &&
+      k.codes.dtype() == mx::uint8 && v.codes.dtype() == mx::uint8 &&
+      k.params.dtype() == mx::float16 && v.params.dtype() == mx::float16;
+  if (storage != kvq::KVStorage::Q4_GS32_ZPF16 || !planes_ok ||
+      !dtype_ok(dtype) || n <= 0 || offset < 0 || offset + n > shape[2] ||
+      static_cast<int64_t>(shape[1]) * n * shape[3] > (int64_t{1} << 30) ||
+      mx::to_stream(s).device.type != mx::Device::gpu) {
+    const auto tokens = [&](const mx::array& a) {
+      mx::Shape start(a.ndim(), 0), stop = a.shape();
+      start[2] = offset;
+      stop[2] = offset + n;
+      return mx::slice(a, start, stop, s);
+    };
+    return {
+        decompress_kv_storage(
+            tokens(k.codes), tokens(k.params), storage, dtype, s),
+        decompress_kv_storage(
+            tokens(v.codes), tokens(v.params), storage, dtype, s)};
+  }
+  static const mx::fast::CustomKernelFunction kernel = mx::fast::metal_kernel(
+      "q4_gs32_zpf16_kv_read",
+      {"kc", "kp", "vc", "vp", "range"},
+      {"ko", "vo"},
+      kvq::kQ4Gs32Zpf16ReadSource,
+      "",
+      /*ensure_row_contiguous=*/false);
+  const mx::Shape out{1, shape[1], n, 2 * shape[3]};
+  const int threads = 2 * shape[1] * n * (shape[3] / 4);
+  const std::vector<mx::array> decoded = kernel(
+      {k.codes, k.params, v.codes, v.params, mx::array({offset, n})},
+      {out, out},
+      {dtype, dtype},
+      {threads, 1, 1},
+      {std::min(threads, 256), 1, 1},
+      {{"T", dtype}},
+      std::nullopt,
+      false,
+      s);
+  return {decoded[0], decoded[1]};
 }
 
 } // namespace mlx
