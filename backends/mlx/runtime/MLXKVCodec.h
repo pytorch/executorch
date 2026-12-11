@@ -8,10 +8,13 @@
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cfloat>
 #include <stdexcept>
+#include <utility>
 
+#include <mlx/fast.h>
 #include <mlx/mlx.h>
 
 #include <executorch/extension/llm/cache/cache.h>
@@ -240,6 +243,100 @@ inline CompressedKV compress_kv_storage(
           mx::astype(mx::concatenate({c.p0, c.p1}, -1, s), mx::float16, s),
           params,
           s)};
+}
+
+namespace detail {
+namespace kvq {
+
+// compress_kv_storage's Q4_GS32_ZPF16 in one launch over K and V: a SIMD group
+// per group of 32 values runs quantize's arithmetic in the same order (MLX
+// compiles it in safe math mode, as it builds its own kernels).
+inline constexpr const char* kQ4Gs32Zpf16WriteSource = R"(
+    uint e = thread_position_in_grid.x;
+    uint n = uint(k_shape[0] * k_shape[1] * k_shape[2] * k_shape[3]);
+    bool second = e >= n;
+    uint i = second ? e - n : e;
+    float x = float(second ? v[i] : k[i]);
+    // MLX's min and max reductions return NaN for a group holding one.
+    bool nan_group = simd_any(x != x);
+    float lo = nan_group ? NAN : simd_min(x);
+    float hi = nan_group ? NAN : simd_max(x);
+    lo = lo + 0.0f;
+    float span = hi - lo;
+    span = span > 0.0f ? span : metal::abs(hi);
+    float t = span * 0x1.111112p-4f;
+    float scale = float(half(isnan(t) ? t : (t > 0x1p-24f ? t : 0x1p-24f)));
+    float alo = metal::abs(lo);
+    half fit = half(alo / 65504.0f);
+    if (float(fit) * 65504.0f < alo) {
+      fit = as_type<half>(ushort(as_type<ushort>(fit) + 1));
+    }
+    if (isinf(half(lo / scale))) {
+      scale = float(fit);
+    }
+    float zp = float(half(lo / scale));
+    float q = metal::rint(x / scale - zp);
+    q = isnan(q) ? q : (q > 0.0f ? q : 0.0f);
+    q = isnan(q) ? 0.0f : (q < 15.0f ? q : 15.0f);
+    uint code = uint(q);
+    uint odd = simd_shuffle_down(code, 1);
+    uint lane = thread_index_in_simdgroup;
+    device uchar* codes = second ? vc : kc;
+    device half* params = second ? vp : kp;
+    if ((lane & 1) == 0) {
+      codes[i / 2] = uchar(code | (odd << 4));
+    }
+    if (lane == 0) {
+      params[i / 16] = half(scale);
+      params[i / 16 + 1] = half(zp);
+    }
+)";
+
+} // namespace kvq
+} // namespace detail
+
+// compress_kv_storage of `k` and of `v`. Q4_GS32_ZPF16 rows of the same shape
+// and floating dtype on the GPU take one Metal launch for both, byte for byte
+// the same codes and parameters; anything else takes the MLX ops.
+inline std::pair<CompressedKV, CompressedKV> compress_kv_pair(
+    const ::mlx::core::array& k,
+    const ::mlx::core::array& v,
+    ::executorch::extension::llm::cache::KVStorage storage,
+    ::mlx::core::StreamOrDevice s) {
+  namespace mx = ::mlx::core;
+  namespace kvq = detail::kvq;
+  const auto dtype_ok = [](mx::Dtype d) {
+    return d == mx::float32 || d == mx::float16 || d == mx::bfloat16;
+  };
+  if (storage != kvq::KVStorage::Q4_GS32_ZPF16 || k.ndim() != 4 ||
+      k.shape() != v.shape() || k.dtype() != v.dtype() ||
+      !dtype_ok(k.dtype()) || k.shape(3) % 32 != 0 || k.size() == 0 ||
+      k.size() >= (size_t{1} << 30) ||
+      mx::to_stream(s).device.type != mx::Device::gpu) {
+    return {
+        compress_kv_storage(k, storage, s), compress_kv_storage(v, storage, s)};
+  }
+  static const mx::fast::CustomKernelFunction kernel = mx::fast::metal_kernel(
+      "q4_gs32_zpf16_kv_write",
+      {"k", "v"},
+      {"kc", "kp", "vc", "vp"},
+      kvq::kQ4Gs32Zpf16WriteSource);
+  mx::Shape codes = k.shape();
+  codes.back() /= 2;
+  mx::Shape params = k.shape();
+  params.back() /= 16;
+  const int threads = 2 * static_cast<int>(k.size());
+  const std::vector<mx::array> out = kernel(
+      {k, v},
+      {codes, params, codes, params},
+      {mx::uint8, mx::float16, mx::uint8, mx::float16},
+      {threads, 1, 1},
+      {std::min(threads, 256), 1, 1},
+      {},
+      std::nullopt,
+      false,
+      s);
+  return {CompressedKV{out[0], out[1]}, CompressedKV{out[2], out[3]}};
 }
 
 // The rows' values in `dtype`, [B, H, T, D]: emulate_kv_storage of the rows
