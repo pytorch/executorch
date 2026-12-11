@@ -14,6 +14,7 @@
 #include <executorch/backends/native/llm/dflash/NativeDFlashExecutor.h>
 #include <executorch/backends/native/runtime/Program.h>
 #include <executorch/backends/native/runtime/deserialize/Package.h>
+#include <executorch/backends/native/runtime/engine/ggml/GgmlBackendReportJson.h>
 #include <executorch/backends/native/runtime/engine/ggml/GgmlEngine.h>
 #include <cstdio>
 #include <exception>
@@ -29,11 +30,30 @@
 
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <utility>
 
 namespace executorch::extension::llm {
 #if defined(EXECUTORCH_BUILD_NATIVE)
 namespace {
+
+// For the installed worker, even a ggml built with a configured module path
+// defaults to the real executable's directory, never the working directory.
+std::string native_backend_dir(const std::string& requested) {
+#if defined(GGML_BACKEND_DL)
+  if (requested.empty()) {
+    const std::filesystem::path exe = ptn::ggml_executable_path();
+    if (exe.empty() || !exe.is_absolute()) {
+      throw std::runtime_error(
+          "cannot find the executable directory; pass --backend_dir");
+    }
+    std::error_code ec;
+    const auto real = std::filesystem::canonical(exe, ec);
+    return (ec ? exe : real).parent_path().string();
+  }
+#endif
+  return requested;
+}
 
 // Prints a refusal in every build, where ET_LOG may be compiled out.
 runtime::Error refuse_dflash(
@@ -48,13 +68,14 @@ runtime::Error refuse_dflash(
 runtime::Result<std::unique_ptr<ptn::NativeDFlashExecutor>>
 create_native_dflash(
     const MuseGlimmerBackendConfig& config,
-    ptn::NativeExecutorConfig target) {
+    ptn::NativeExecutorConfig target,
+    ptn::GgmlDevice device) {
   if (config.dflash_draft_path.empty()) {
     return refuse_dflash(
         "dflash: draft: --dflash needs --dflash_draft, the draft .ptn "
         "exported for this model");
   }
-  if (config.native_device == "cpu" && !config.dflash_on_cpu) {
+  if (device == ptn::GgmlDevice::Cpu && !config.dflash_on_cpu) {
     return refuse_dflash(
         "dflash: device: drafting on the CPU can be slower than decoding "
         "alone; pass --dflash_on_cpu to opt in");
@@ -124,12 +145,17 @@ runtime::Result<MuseGlimmerBackend> create_native_backend(
   if (config.dflash_max_verify_rows < 0) {
     return refuse_dflash("--dflash_max_verify_rows must be nonnegative");
   }
-  if (!(config.native_device == "cpu" || config.native_device == "gpu") ||
-      !(config.native_kv_dtype == "auto" || config.native_kv_dtype == "fp32" ||
+  if (!(config.native_kv_dtype == "auto" || config.native_kv_dtype == "fp32" ||
         config.native_kv_dtype == "fp16")) {
+    return refuse_dflash("--native_kv_dtype must be auto, fp32 or fp16");
+  }
+  ptn::GgmlEngineOptions options;
+  try {
+    ptn::set_ggml_device(options, config.native_device);
+    options.backend_dir = native_backend_dir(config.native_backend_dir);
+  } catch (const std::exception& error) {
     return refuse_dflash(
-        "--native_device must be cpu or gpu and --native_kv_dtype auto, fp32 "
-        "or fp16");
+        std::string("--native_device/--backend_dir: ") + error.what());
   }
   if (config.native_cpu_threads < 0) {
     return refuse_dflash("--native_cpu_threads must be nonnegative");
@@ -149,21 +175,24 @@ runtime::Result<MuseGlimmerBackend> create_native_backend(
     return refuse_dflash(config.model_path + ": " + error.what());
   }
   ptn::register_ggml_cache_builders();
-  const ptn::GgmlDevice device = config.native_device == "cpu"
-      ? ptn::GgmlDevice::Cpu
-      : ptn::GgmlDevice::Gpu;
   std::optional<ptn::ScalarType> kv_dtype;
   if (config.native_kv_dtype != "auto") {
     kv_dtype = config.native_kv_dtype == "fp16" ? ptn::ScalarType::Half
                                                 : ptn::ScalarType::Float;
   }
-  const ptn::GgmlEngineOptions options{
-      .device = device,
-      .dequantize_weight_only_for_testing =
-          config.native_dequantize_weight_only_for_testing};
+  options.dequantize_weight_only_for_testing =
+      config.native_dequantize_weight_only_for_testing;
   ptn::NativeExecutorConfig target{
       .model_path = config.model_path,
-      .make_host = [options] { return ptn::GgmlEngineHost::create(options); },
+      .make_host =
+          [options] {
+            try {
+              return ptn::GgmlEngineHost::create(options);
+            } catch (const std::exception& error) {
+              std::fprintf(stderr, "Muse Glimmer native: %s\n", error.what());
+              throw;
+            }
+          },
       .cache_backend_id = ptn::kGgmlCacheBackendId,
       .max_sessions = config.max_sessions,
       .max_session_tokens = config.max_session_tokens,
@@ -178,7 +207,8 @@ runtime::Result<MuseGlimmerBackend> create_native_backend(
   size_t step_tokens = 0;
   if (config.use_dflash) {
     ET_ASSIGN_OR_RETURN(
-        dflash, create_native_dflash(config, std::move(target)));
+        dflash,
+        create_native_dflash(config, std::move(target), options.device));
     vocab = dflash->vocab_size();
     session_tokens = dflash->max_session_tokens();
     step_tokens = dflash->preferred_batch_tokens();
@@ -215,6 +245,21 @@ runtime::Result<MuseGlimmerBackend> create_native_backend(
 
 } // namespace
 #endif
+
+MuseGlimmerDeviceReport muse_glimmer_native_device_report(
+    const std::string& backend_dir) {
+#if defined(EXECUTORCH_BUILD_NATIVE)
+  const auto report = ptn::ggml_backend_report(native_backend_dir(backend_dir));
+  MuseGlimmerDeviceReport result{ptn::ggml_backend_report_json(report)};
+  for (const auto& device : report.devices) {
+    result.has_cpu |= device.type == ptn::GgmlDeviceType::Cpu;
+  }
+  return result;
+#else
+  (void)backend_dir;
+  throw std::runtime_error("this build has no native backend");
+#endif
+}
 
 runtime::Result<MuseGlimmerBackend> create_muse_glimmer_backend(
     const MuseGlimmerBackendConfig& config) {

@@ -564,6 +564,18 @@ attention. ggml supports this on CPU with an FP32 cache; it rejects a
 request on GPU or with an FP16 cache. It changes neither cache storage nor
 accumulation precision.
 
+When ggml is built to load its backends at runtime (`GGML_BACKEND_DL`), the
+worker loads them from its own directory, never the working directory.
+ExecuTorch's install puts the modules in `bin/`, and this project's
+`cmake --install` installs the worker there too. Install ExecuTorch into the
+same prefix first. A direct worker run can override the directory with
+`--backend_dir`. With `--backend=native --native_list_devices`, the worker
+prints one schema-1 JSON line and exits nonzero if no CPU device loaded.
+`devices` lists the ggml devices. Each reports its `gpu_index` (`-1` if not
+selectable as a GPU), its selector `id` (for example `cpu` or `cuda:0`), and
+its backend-reported `device_id` (empty if unavailable). Pass a selector
+`id`, not `device_id`, to the worker's `--native_device`.
+
 `--dflash` speculates greedily with a DFlash or DFlash2 draft, which the
 native backend loads from its own package, exported for this `.ptn`:
 
