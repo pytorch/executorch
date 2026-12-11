@@ -44,7 +44,7 @@ class MLXCellCache : public cache::CellCache, public MLXCache {
     kpool_.reserve(geometry.layers.size());
     vpool_.reserve(geometry.layers.size());
     storage_.reserve(geometry.layers.size());
-    note_emulated_kv_storage(cfg);
+    note_kv_storage(cfg, /*compresses_full_attention=*/false);
     for (size_t l = 0; l < geometry.layers.size(); ++l) {
       const cache::LayerGeometry& lc = geometry.layers[l];
       storage_.push_back(cfg.storage_for(l));

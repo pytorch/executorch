@@ -317,6 +317,17 @@ source is generated again with `backends/mlx/helion/tools/generate_cache_kernels
 (see its docstring); a Helion update for other kernels leaves the source as
 it is.
 
+### 4-bit KV cache (MLX)
+
+The MLX runner's `--kv_storage=q4_gs32_zpf16` stores the full-attention
+layers' K/V in that 4-bit format (`--kv_storage=q4_1` in ggml's Q4_1); the
+sliding-window layers stay BF16. With `--kv_quant_impl=auto` (the default)
+the MLX cache keeps those layers compressed, their codes and per-group FP16
+parameters (about a third of BF16's bytes), and attends over the BF16 values
+they decode to; `--kv_quant_impl=emulated` stores the format's values as
+BF16 instead, the values the eager reference with 4-bit KV computes with.
+The DFlash draft's cache stays BF16.
+
 ### Set up the batching runtime
 
 After the general [environment setup](#supported-backends), use the Make target
