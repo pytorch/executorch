@@ -8,11 +8,14 @@
 
 #include <executorch/backends/native/runtime/api/MethodInfo.h>
 #include <executorch/backends/native/runtime/api/Model.h>
+#include <executorch/backends/native/runtime/api/SafeTensors.h>
 #include <executorch/backends/native/runtime/api/Session.h>
 #include <executorch/backends/native/runtime/api/Tensor.h>
 
 #include <array>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <optional>
 #include <stdexcept>
@@ -25,14 +28,19 @@
 #include <gtest/gtest.h>
 
 #include <executorch/backends/native/runtime/Program.h>
+#include <executorch/backends/native/runtime/deserialize/DeserializeError.h>
+#include <executorch/backends/native/runtime/deserialize/Limits.h>
 #include <executorch/backends/native/runtime/deserialize/OwnedBytes.h>
 #include <executorch/backends/native/runtime/deserialize/Package.h>
 #include <executorch/backends/native/runtime/deserialize/test/PackageTestData.h>
 #include <executorch/backends/native/runtime/engine/Engine.h>
 #include <executorch/backends/native/runtime/native_graph_generated.h>
+#include <executorch/extension/testing_util/temp_file.h>
 
 namespace ptn {
 namespace {
+
+using executorch::extension::testing::TempFile;
 
 // The API budget: a Model is a shareable handle, a Session is an exclusive
 // state domain. Copying a Session would duplicate a KV-cache owner.
@@ -377,6 +385,76 @@ TEST(ModelTest, ReadsMetadataByName) {
 
   Model moved = std::move(model);
   EXPECT_THROW(model.metadata_string("model"), std::logic_error); // NOLINT
+}
+
+TEST(LoadSafetensorTest, ReadsNamedTensorIntoOwnedStorage) {
+  const std::string header =
+      R"({"__metadata__":{"format":"pt"},)"
+      R"("fp8":{"dtype":"F8_E4M3","shape":[1],"data_offsets":[0,1]},)"
+      R"("__padding__.voice":{"dtype":"U8","shape":[1,2],"data_offsets":[1,3]},)"
+      R"("empty":{"dtype":"F32","shape":[0],"data_offsets":[3,3]}})";
+  auto bytes = testing::make_safetensors(header, 3);
+  bytes[bytes.size() - 2] = 5;
+  bytes.back() = 7;
+  const auto path = std::filesystem::temp_directory_path() /
+      ("ptn_voice_" +
+       std::to_string(reinterpret_cast<uintptr_t>(bytes.data())) +
+       ".safetensors");
+  ASSERT_TRUE(
+      std::ofstream(path, std::ios::binary)
+          .write(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+  const OwnedTensor voice = load_safetensor(path.string(), "__padding__.voice");
+  EXPECT_TRUE(load_safetensor(path.string(), "empty").data.empty());
+  EXPECT_THROW(load_safetensor(path.string(), "fp8"), std::runtime_error);
+  EXPECT_THROW(load_safetensor(path.string(), "missing"), std::runtime_error);
+
+  ASSERT_TRUE(std::ofstream(path, std::ios::binary).write("bad", 3));
+  EXPECT_THROW(
+      load_safetensor(path.string(), "__padding__.voice"), std::runtime_error);
+  std::filesystem::remove(path);
+  EXPECT_THROW(
+      load_safetensor(path.string(), "__padding__.voice"), std::runtime_error);
+
+  EXPECT_EQ(voice.dtype, kByte);
+  EXPECT_EQ(voice.sizes, (std::vector<int64_t>{1, 2}));
+  EXPECT_EQ(voice.data, (std::vector<uint8_t>{5, 7}));
+}
+
+TEST(LoadSafetensorTest, RejectsNullByteInPath) {
+  EXPECT_THROW(
+      load_safetensor(std::string_view("a\0b", 3), "voice"),
+      std::invalid_argument);
+}
+
+TEST(LoadSafetensorTest, RejectsHeaderPastEndOfFile) {
+  const auto bytes = testing::make_safetensors("{}");
+  const TempFile file(bytes.data(), bytes.size() - 1);
+
+  try {
+    load_safetensor(file.path(), "x");
+    FAIL() << "expected a truncated header error";
+  } catch (const std::runtime_error& error) {
+    EXPECT_STREQ(error.what(), "safetensors: header length exceeds the file");
+  }
+}
+
+TEST(LoadSafetensorTest, RejectsHeaderOverJsonLimit) {
+  std::vector<uint8_t> prefix(sizeof(uint64_t));
+  testing::write_le<uint64_t>(prefix, 0, detail::kMaxJsonBytes + 1);
+  const TempFile file(prefix.data(), prefix.size());
+
+  EXPECT_THROW(load_safetensor(file.path(), "x"), ResourceLimitError);
+}
+
+TEST(LoadSafetensorTest, RejectsFileOverPackageLimit) {
+#ifdef _WIN32
+  GTEST_SKIP() << "This test requires sparse file extension";
+#else
+  const TempFile file("");
+  std::filesystem::resize_file(file.path(), detail::kMaxPackageBytes + 1);
+
+  EXPECT_THROW(load_safetensor(file.path(), "x"), ResourceLimitError);
+#endif
 }
 
 TEST(ModelTest, RejectsMalformedBytes) {
