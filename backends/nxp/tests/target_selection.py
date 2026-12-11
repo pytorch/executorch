@@ -70,15 +70,19 @@ def _usage() -> str:
 
 
 def add_neutron_target_option(parser):
-    parser.addoption(
-        NEUTRON_TARGET_OPTION,
-        action="store",
-        # An empty env variable counts as unset.
-        default=os.environ.get(NEUTRON_TARGET_ENV_VAR) or DEFAULT_NEUTRON_TARGET,
-        choices=list(TARGET_TO_MARKER),
-        help=f"Neutron target to run the tests for. Defaults to the `{NEUTRON_TARGET_ENV_VAR}` "
-        f"env variable, or `{DEFAULT_NEUTRON_TARGET}` if it is not set.",
-    )
+    try:
+        parser.addoption(
+            NEUTRON_TARGET_OPTION,
+            action="store",
+            # An empty env variable counts as unset.
+            default=os.environ.get(NEUTRON_TARGET_ENV_VAR) or DEFAULT_NEUTRON_TARGET,
+            choices=list(TARGET_TO_MARKER),
+            help=f"Neutron target to run the tests for. Defaults to the `{NEUTRON_TARGET_ENV_VAR}` "
+            f"env variable, or `{DEFAULT_NEUTRON_TARGET}` if it is not set.",
+        )
+    except ValueError:
+        # Already added by a conftest in a parent directory, which uses this same function.
+        pass
 
 
 def configure_neutron_target(config):

@@ -449,7 +449,7 @@ class NeutronSerialize(Serialize):
             raise RuntimeError(
                 "nxp_executor_runner not found. "
                 "Either set NXP_RUNNER_PATH to the compiled binary path, "
-                "or build it at examples/nxp/executor_runner/build/nxp_executor_runner."
+                "or build it at examples/nxp/executor_runner/build/nxp_executor_runner_<target>."
             )
 
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -492,7 +492,7 @@ class NeutronSerialize(Serialize):
                 f"--output {output_dir} "
                 f"--firmware {firmware_path} "
                 f"--nsys {nsys_path} "
-                f"--nsys_config {nsys_config_path}"
+                + (f"--nsys_config {nsys_config_path}" if nsys_config_path else "")
             )
             try:
                 execute_cmd(cmd)

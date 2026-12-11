@@ -356,7 +356,7 @@ int main(int argc, char* argv[]) {
   }
 
 #ifdef NEUTRON_CMODEL
-#if defined(NXP_RUNNER_NSYS_NC)
+#if defined(NXP_RUNNER_NSYS_CONFIG_FILE)
   // This target needs an nsys config file.
   if (!FLAGS_nsys_config.empty()) {
     storeNsysConfigPath(FLAGS_nsys_config.c_str());
@@ -366,7 +366,7 @@ int main(int argc, char* argv[]) {
     fprintf(stderr, "ERROR: missing --nsys_config argument.\n");
     exit(-1);
   }
-#elif defined(NXP_RUNNER_NSYS_SOC)
+#elif defined(NXP_RUNNER_NSYS_SOC_NAME)
   // The driver selects the SoC itself, no config file is needed.
 #endif
 
