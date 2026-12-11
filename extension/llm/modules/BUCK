@@ -1,4 +1,4 @@
-load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target", "non_fbcode_target")
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
 load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 
 oncall("executorch")
@@ -59,4 +59,12 @@ fbcode_target(_kind = runtime.python_library,
         ":attention",
         ":kv_cache",
     ]
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "rope",
+    srcs = ["rope.py"],
+    visibility = ["PUBLIC"],
+    deps = ["//caffe2:torch"],
 )

@@ -1,12 +1,12 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
 import ctypes
-import typing
-from typing import Dict, List, Optional, Sequence, Type, Union
+from typing import Dict, List, Optional, Sequence, Union
 
 import executorch.devtools.bundled_program.schema as bp_schema
 
@@ -19,14 +19,15 @@ from executorch.devtools.bundled_program.config import ConfigValue, MethodTestSu
 from executorch.devtools.bundled_program.version import BUNDLED_PROGRAM_SCHEMA_VERSION
 
 from executorch.exir import ExecutorchProgram, ExecutorchProgramManager
-from executorch.exir.tensor import get_scalar_type, scalar_type_enum, TensorSpec
+from executorch.exir._serialize import deserialize_program_method_io, ProgramMethodIO
+from executorch.exir.tensor import get_scalar_type, scalar_type_enum
 
-# pyre-ignore
-supported_program_type_table: Dict[Type[core_schema.KernelTypes], ConfigValue] = {
+supported_program_type_table: Dict[type, type] = {
     core_schema.Tensor: torch.Tensor,
     core_schema.Int: int,
     core_schema.Double: float,
     core_schema.Bool: bool,
+    core_schema.Null: type(None),
 }
 
 
@@ -70,7 +71,10 @@ class BundledProgram:
 
         method_test_suites = sorted(method_test_suites, key=lambda x: x.method_name)
         if executorch_program:
-            self._assert_valid_bundle(executorch_program, method_test_suites)
+            self._assert_valid_bundle(
+                self._get_method_io(self._extract_program(executorch_program)),
+                method_test_suites,
+            )
         self.executorch_program: Optional[
             Union[
                 ExecutorchProgram,
@@ -91,26 +95,34 @@ class BundledProgram:
         if self._bundled_program_in_schema is not None:
             return self._bundled_program_in_schema
 
+        if self.executorch_program:
+            program = self._extract_program(self.executorch_program)
+            program_bytes = self.executorch_program.buffer
+        else:
+            assert self._pte_file_path is not None
+            with open(self._pte_file_path, "rb") as f:
+                program_bytes = f.read()
+            program = program_bytes
+        method_io = self._get_method_io(program)
+        self._assert_valid_bundle(method_io, self.method_test_suites)
+
         bundled_method_test_suites: List[bp_schema.BundledMethodTestSuite] = []
 
         # Emit data and metadata of bundled tensor
         for method_test_suite in self.method_test_suites:
+            plan = method_io[method_test_suite.method_name]
             bundled_test_cases: List[bp_schema.BundledMethodTestCase] = []
 
             # emit I/O sets for each method test case
-            for i in range(len(method_test_suite.test_cases)):
+            for test_case in method_test_suite.test_cases:
                 inputs: List[bp_schema.Value] = []
                 expected_outputs: List[bp_schema.Value] = []
 
-                cur_plan_test_inputs = method_test_suite.test_cases[i].inputs
-                cur_plan_test_expected_outputs = method_test_suite.test_cases[
-                    i
-                ].expected_outputs
-
-                for input_val in cur_plan_test_inputs:
+                for input_idx, input_val in enumerate(test_case.inputs):
                     if type(input_val) is torch.Tensor:
                         self._emit_bundled_tensor(
-                            TensorSpec.from_tensor(input_val, const=True),
+                            input_val,
+                            plan.inputs[input_idx].dim_order,
                             inputs,
                         )
                     else:
@@ -118,12 +130,15 @@ class BundledProgram:
                             input_val,
                             inputs,
                         )
-                for expected_output_tensor in cur_plan_test_expected_outputs:
+                for output_idx, expected_output_tensor in enumerate(
+                    test_case.expected_outputs
+                ):
                     assert (
                         type(expected_output_tensor) is torch.Tensor
                     ), "Only tensor outputs are currently supported."
                     self._emit_bundled_tensor(
-                        TensorSpec.from_tensor(expected_output_tensor, const=True),
+                        expected_output_tensor,
+                        plan.outputs[output_idx].dim_order,
                         expected_outputs,
                     )
                 bundled_test_cases.append(
@@ -140,13 +155,6 @@ class BundledProgram:
                 )
             )
 
-        if self.executorch_program:
-            program_bytes = self.executorch_program.buffer
-        else:
-            assert self._pte_file_path is not None
-            with open(self._pte_file_path, "rb") as f:
-                program_bytes = f.read()
-
         self._bundled_program_in_schema = bp_schema.BundledProgram(
             version=BUNDLED_PROGRAM_SCHEMA_VERSION,
             method_test_suites=bundled_method_test_suites,
@@ -154,31 +162,28 @@ class BundledProgram:
         )
         return self._bundled_program_in_schema
 
+    @staticmethod
     def _emit_bundled_tensor(
-        self, spec: TensorSpec, bundled_values: List[bp_schema.Value]
+        tensor: torch.Tensor,
+        dim_order: Optional[List[int]],
+        bundled_values: List[bp_schema.Value],
     ) -> None:
-        # QuantizedSchema in tensor has deprecated and may not be used anymore.
-        # So here we don't emit it.
-
-        if spec.allocated_memory == 0:
-            tensor_data: bytes = b""
-        else:
-            array_type = (
-                ctypes.c_char * typing.cast(torch.UntypedStorage, spec.storage).nbytes()
-            )
-            spec_array = ctypes.cast(
-                typing.cast(torch.UntypedStorage, spec.storage).data_ptr(),
-                ctypes.POINTER(array_type),
-            ).contents
-            tensor_data: bytes = bytes(spec_array)
-
+        assert (
+            dim_order is not None
+        ), "Program I/O tensor is missing its dimension order"
+        sizes = list(tensor.shape)
+        # Store bytes in the physical order declared by the method's I/O tensor.
+        tensor = tensor.permute(dim_order).contiguous().resolve_conj().resolve_neg()
+        tensor_data = (
+            ctypes.string_at(tensor.data_ptr(), tensor.nbytes) if tensor.nbytes else b""
+        )
         bundled_values.append(
             bp_schema.Value(
                 val=bp_schema.Tensor(
-                    scalar_type=scalar_type_enum(spec.dtype),
-                    sizes=spec.shape,
+                    scalar_type=scalar_type_enum(tensor.dtype),
+                    sizes=sizes,
                     data=tensor_data,
-                    dim_order=list(spec.dim_order),
+                    dim_order=list(dim_order),
                 ),
             )
         )
@@ -190,8 +195,24 @@ class BundledProgram:
             bundled_values.append(bp_schema.Value(val=bp_schema.Bool(bool_val=val)))
         elif type(val) is float:
             bundled_values.append(bp_schema.Value(val=bp_schema.Double(double_val=val)))
+        elif val is None:
+            bundled_values.append(bp_schema.Value(val=None))
         else:
             assert 0, "Unsupported primitive type received."
+
+    def _get_method_io(
+        self, program: Union[core_schema.Program, bytes]
+    ) -> Dict[str, ProgramMethodIO]:
+        if isinstance(program, core_schema.Program):
+            return {
+                plan.name: ProgramMethodIO(
+                    inputs=[plan.values[index].val for index in plan.inputs],
+                    outputs=[plan.values[index].val for index in plan.outputs],
+                )
+                for plan in program.execution_plan
+            }
+
+        return deserialize_program_method_io(program)
 
     def _get_program_input(
         self, program: core_schema.Program, plan_idx: int, input_idx: int
@@ -226,6 +247,7 @@ class BundledProgram:
             core_schema.Int: int,
             core_schema.Bool: bool,
             core_schema.Double: float,
+            core_schema.Null: type(None),
         }
         # pyre-fixme[6]: Incompatible parameter type [6]: In call `dict.__getitem__`, for 1st positional only parameter
         # expected `Type[Union[core_schema.Bool, core_schema.Double, core_schema.Int]]` but got `Type[Union[core_schema.Bool, core_schema.Double, core_schema.Int, core_schema.Tensor, BoolList, DoubleList,
@@ -242,143 +264,56 @@ class BundledProgram:
 
     def _assert_valid_bundle(
         self,
-        executorch_program: Union[
-            ExecutorchProgram,
-            ExecutorchProgramManager,
-        ],
+        method_io: Dict[str, ProgramMethodIO],
         method_test_suites: Sequence[MethodTestSuite],
     ) -> None:
-        """Check if the program and method_test_suites matches each other.
-
-        Other checks not related to correspondence are done in config.py
-
-        Args:
-            executorch_program: The program to be bundled.
-            method_test_suites: The testcases for specific methods to be bundled.
-        """
-
-        program = self._extract_program(executorch_program)
-
-        method_name_of_program = {e.name for e in program.execution_plan}
-        method_name_of_test_suites = {t.method_name for t in method_test_suites}
-
-        assert method_name_of_test_suites.issubset(
-            method_name_of_program
-        ), f"All method names in bundled config should be found in program.execution_plan, \
-            but {str(method_name_of_test_suites - method_name_of_program)} does not include."
-
-        # check if method_test_suites has been sorted in ascending alphabetical order of method name.
-        for test_suite_id in range(1, len(method_test_suites)):
+        """Check that test cases match the program's method I/O metadata."""
+        for suite in method_test_suites:
             assert (
-                method_test_suites[test_suite_id - 1].method_name
-                <= method_test_suites[test_suite_id].method_name
-            ), f"The method name of test suite should be sorted in ascending alphabetical \
-                order of method name, but {test_suite_id-1}-th and {test_suite_id}-th method_test_suite aren't."
+                suite.method_name in method_io
+            ), f"Bundled method {suite.method_name!r} was not found in the program."
+            plan = method_io[suite.method_name]
+            assert all(
+                type(value) in supported_program_type_table for value in plan.inputs
+            ), "The type of program's input isn't supported."
+            assert all(
+                type(value) is core_schema.Tensor for value in plan.outputs
+            ), "Only supports program with output in Tensor type."
 
-        # Check if the inputs' type meet Program's requirement
-        for method_test_suite in method_test_suites:
-
-            # Get the method with same method name as method_test_suite
-            program_plan_id = -1
-            for plan in program.execution_plan:
-                if plan.name == method_test_suite.method_name:
-                    program_plan_id = program.execution_plan.index(plan)
-                    break
-
-            # Raise Assertion Error if can not find the method with same method_name as method_test_suite in program.
-            assert (
-                program_plan_id != -1
-            ), f"method_test_suites has testcases for method {method_test_suite.method_name}, but can not find it in the given program. All method names in the program are {', '.join([p.name for p in program.execution_plan])}."
-
-            plan = program.execution_plan[program_plan_id]
-
-            # Check if the type of Program's input is supported
-            for index in range(len(plan.inputs)):
-                assert (
-                    type(self._get_program_input(program, program_plan_id, index))
-                    in supported_program_type_table
-                ), "The type of program's input isn't supported."
-
-            # Check if the type of Program's output is supported
-            for index in range(len(plan.outputs)):
-                assert (
-                    type(self._get_program_output(program, program_plan_id, index))
-                    == core_schema.Tensor
-                ), "Only supports program with output in Tensor type."
-
-            # Check if the I/O sets of each execution plan test match program's requirement.
-            for i in range(len(method_test_suite.test_cases)):
-                cur_plan_test_inputs = method_test_suite.test_cases[i].inputs
-                cur_plan_test_expected_outputs = method_test_suite.test_cases[
-                    i
-                ].expected_outputs
-
-                assert len(plan.inputs) == len(
-                    cur_plan_test_inputs
-                ), "The number of input in each bundled set and Program shall equal, but get {} and {}".format(
-                    len(plan.inputs),
-                    len(cur_plan_test_inputs),
+            for test_case in suite.test_cases:
+                assert len(test_case.inputs) == len(plan.inputs), (
+                    f"The number of bundled inputs shall be {len(plan.inputs)}, "
+                    f"but got {len(test_case.inputs)}."
                 )
-
-                # Check if bundled input in the current exeution plan test share same type as input in Program
-                for j in range(len(cur_plan_test_inputs)):
-                    assert (
-                        type(cur_plan_test_inputs[j])
-                        is supported_program_type_table[
-                            type(self._get_program_input(program, program_plan_id, j))
-                        ]
-                    ), "The type {}-th input in {}-th test set of {}-th execution plan does not meet Program's requirement: expected {} but get {}".format(
-                        j,
-                        i,
-                        program_plan_id,
-                        supported_program_type_table[
-                            type(self._get_program_input(program, program_plan_id, j))
-                        ],
-                        type(cur_plan_test_inputs[j]),
+                # Verification indexes one expected value per method output.
+                # An empty list allows profiling without verification.
+                if test_case.expected_outputs:
+                    assert len(test_case.expected_outputs) == len(plan.outputs), (
+                        f"The number of bundled expected outputs shall be "
+                        f"{len(plan.outputs)}, but got {len(test_case.expected_outputs)}."
                     )
-
-                    # type of tensor input should match execution plan
-                    if type(cur_plan_test_inputs[j]) is torch.Tensor:
-                        # pyre-fixme[16]: Undefined attribute [16]: Item `bool` of `typing.Union[bool, float, int, torch._tensor.Tensor]`
-                        # has no attribute `dtype`.
-                        assert cur_plan_test_inputs[j].dtype == self._get_input_dtype(
-                            program, program_plan_id, j
-                        ), "The input tensor {} dtype shall be {}, but now is {}".format(
-                            cur_plan_test_inputs[j],
-                            self._get_input_dtype(program, program_plan_id, j),
-                            cur_plan_test_inputs[j].dtype,
+                for name, values, specs in (
+                    ("input", test_case.inputs, plan.inputs),
+                    ("output", test_case.expected_outputs, plan.outputs),
+                ):
+                    for index, (value, spec) in enumerate(zip(values, specs)):
+                        expected_type = supported_program_type_table[type(spec)]
+                        assert type(value) is expected_type, (
+                            f"The type of {name} {index} in method "
+                            f"{suite.method_name!r} shall be {expected_type}, "
+                            f"but got {type(value)}."
                         )
-                    elif type(cur_plan_test_inputs[j]) in (
-                        int,
-                        bool,
-                        float,
-                    ):
-                        assert type(cur_plan_test_inputs[j]) is self._get_input_type(
-                            program, program_plan_id, j
-                        ), "The input primitive dtype shall be {}, but now is {}".format(
-                            self._get_input_type(program, program_plan_id, j),
-                            type(cur_plan_test_inputs[j]),
-                        )
-
-                # Check if bundled expected output in the current exeution plan test share same type as output in Program
-                for j in range(len(cur_plan_test_expected_outputs)):
-                    assert (
-                        type(cur_plan_test_expected_outputs[j]) is torch.Tensor
-                    ), "The {}-th expected output shall be a tensor, but now is {}".format(
-                        j, type(cur_plan_test_expected_outputs[j])
-                    )
-
-                    # pyre-fixme[16]: Undefined attribute [16]: Item `bool` of `typing.Union[bool, float, int, torch._tensor.Tensor]`
-                    # has no attribute `dtype`.
-                    assert cur_plan_test_expected_outputs[
-                        j
-                    ].dtype == self._get_output_dtype(
-                        program, program_plan_id, j
-                    ), "The label tensor {} dtype shall be {}, but now is {}".format(
-                        cur_plan_test_expected_outputs[j],
-                        self._get_output_dtype(program, program_plan_id, j),
-                        cur_plan_test_expected_outputs[j].dtype,
-                    )
+                        if isinstance(spec, core_schema.Tensor):
+                            expected_dtype = get_scalar_type(spec.scalar_type)
+                            assert value.dtype == expected_dtype, (
+                                f"The {name} tensor {index} dtype shall be "
+                                f"{expected_dtype}, "
+                                f"but got {value.dtype}."
+                            )
+                            assert value.dim() == len(spec.sizes), (
+                                f"The {name} tensor {index} rank shall be "
+                                f"{len(spec.sizes)}, but got {value.dim()}."
+                            )
 
     def _extract_program(
         self,

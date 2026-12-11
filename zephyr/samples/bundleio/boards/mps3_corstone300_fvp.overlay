@@ -1,0 +1,31 @@
+/* Copyright 2026 Arm Limited and/or its affiliates.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+/ {
+	chosen {
+		zephyr,sram = &sample_ram;
+		zephyr,flash = &sample_code;
+	};
+	sample_code: memory@70000000 {
+		compatible = "zephyr,memory-region", "mmio-sram";
+		reg = <0x70000000 DT_SIZE_M(16)>;
+		zephyr,memory-region = "SAMPLE_CODE";
+	};
+	bundle_memory: memory@71000000 {
+		compatible = "zephyr,memory-region", "mmio-sram";
+		reg = <0x71000000 DT_SIZE_M(16)>;
+		zephyr,memory-region = "SAMPLE_BUNDLE";
+	};
+	sample_ram: memory@72000000 {
+		compatible = "zephyr,memory-region", "mmio-sram";
+		reg = <0x72000000 DT_SIZE_M(64)>;
+		zephyr,memory-region = "SAMPLE_RAM";
+	};
+	/* Shared_Sram NPU scratch stays in ISRAM; runtime pools use DDR. */
+	scratch_memory: memory@31000000 {
+		compatible = "mmio-sram";
+		reg = <0x31000000 DT_SIZE_M(2)>;
+	};
+};

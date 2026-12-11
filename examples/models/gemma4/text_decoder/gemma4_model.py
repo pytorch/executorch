@@ -1,9 +1,11 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
-# pyre-unsafe
 # LICENSE file in the root directory of this source tree.
+
+# pyre-unsafe
 
 """
 Gemma 4 Model wrapper for ExecuTorch export.
@@ -15,12 +17,31 @@ import logging
 from typing import Any, Dict, Optional, Tuple
 
 import torch
+from executorch.examples.models.checkpoint import get_checkpoint_dtype
+from executorch.extension.llm.export.config.llm_config import LlmConfig
 from torch import nn
 
 from .gemma4_config import Gemma4Config
 from .gemma4_transformer import Gemma4ForCausalLM
 
 logger = logging.getLogger(__name__)
+
+
+class Gemma4TextDecoder(torch.nn.Module):
+    """Accept the text runner's start position while preserving Gemma caches."""
+
+    def __init__(self, model: Gemma4ForCausalLM, config: Gemma4Config):
+        super().__init__()
+        self.model = model
+        self.max_seq_len = config.max_seq_len
+        self.max_context_len = config.context_length
+        self.n_layers = config.num_hidden_layers
+        self.vocab_size = config.vocab_size
+        self.num_kv_shared_layers = config.num_kv_shared_layers
+
+    def forward(self, tokens: torch.Tensor, input_pos: torch.Tensor):
+        positions = input_pos + torch.arange(tokens.shape[1], device=tokens.device)
+        return self.model(tokens, input_pos=positions)
 
 
 class Gemma4Model:
@@ -36,6 +57,7 @@ class Gemma4Model:
         checkpoint_path: Optional path to checkpoint.
         dtype: Data type for model weights.
         use_kv_cache: Whether to use KV cache for generation.
+        llm_config: Optional configuration for the shared text export pipeline.
     """
 
     def __init__(
@@ -44,7 +66,27 @@ class Gemma4Model:
         checkpoint_path: Optional[str] = None,
         dtype: torch.dtype = torch.bfloat16,
         use_kv_cache: bool = True,
+        llm_config: Optional[LlmConfig] = None,
     ):
+        self.use_llm_export = llm_config is not None
+        if llm_config is not None:
+            config = Gemma4Config.from_json(llm_config.base.params)
+            config.max_seq_len = llm_config.export.max_seq_length
+            config.max_context_len = llm_config.export.max_context_length
+            config.enable_dynamic_shape = llm_config.model.enable_dynamic_shape
+            config.use_custom_sdpa = llm_config.model.use_sdpa_with_kv_cache
+            config.generate_full_logits = llm_config.debug.generate_full_logits
+            use_kv_cache = llm_config.model.use_kv_cache
+            checkpoint_path = llm_config.base.checkpoint
+            if not use_kv_cache:
+                raise ValueError("Gemma text runner export requires a KV cache")
+            # The shared runner assumes unequal lengths mean the cache wraps.
+            if config.context_length != config.max_seq_len:
+                raise ValueError(
+                    "Gemma 4 export requires max_context_length == max_seq_length."
+                )
+            if config.enable_dynamic_shape and config.max_seq_len < 3:
+                raise ValueError("Dynamic Gemma 4 export requires max_seq_length >= 3.")
         if config is None:
             config = Gemma4Config.from_e2b_config()
 
@@ -56,12 +98,30 @@ class Gemma4Model:
 
         self.model_ = Gemma4ForCausalLM(config)
 
-        if checkpoint_path is not None:
+        if self.use_llm_export:
+            self._load_converted_checkpoint(checkpoint_path)
+            self.model_ = Gemma4TextDecoder(self.model_.eval(), config)
+            self.model_.checkpoint_dtype = self.dtype
+        elif checkpoint_path is not None:
             self._load_checkpoint(checkpoint_path)
         else:
             self._init_random_weights()
 
-        self.model_ = self.model_.to(dtype=dtype)
+        if not self.use_llm_export:
+            self.model_ = self.model_.to(dtype=dtype)
+
+    def _load_converted_checkpoint(self, checkpoint_path: str) -> None:
+        """Load validated text weights while preserving checkpoint dtype."""
+        checkpoint = torch.load(
+            checkpoint_path, map_location="cpu", mmap=True, weights_only=True
+        )
+        self.dtype = get_checkpoint_dtype(checkpoint)
+        missing = set(dict(self.model_.named_parameters())) - checkpoint.keys()
+        if missing:
+            raise ValueError(f"Missing Gemma text weights: {sorted(missing)}")
+        result = self.model_.load_state_dict(checkpoint, strict=False, assign=True)
+        if result.unexpected_keys:
+            raise ValueError(f"Unexpected Gemma text weights: {result.unexpected_keys}")
 
     def _load_checkpoint(self, checkpoint_path: str) -> None:
         """Load checkpoint with weight conversion."""
@@ -111,6 +171,13 @@ class Gemma4Model:
 
     def get_example_inputs(self) -> Tuple[torch.Tensor, ...]:
         """Get example inputs for model tracing/export (single token decode)."""
+        if self.use_llm_export:
+            length = (
+                min(3, self.config.max_seq_len - 1)
+                if self.config.enable_dynamic_shape
+                else 1
+            )
+            return torch.ones(1, length, dtype=torch.long), torch.tensor([0])
         input_ids = torch.tensor([[1]], dtype=torch.long)
         inputs_embeds = None
 
@@ -154,7 +221,7 @@ class Gemma4Model:
 
     def get_dynamic_shapes(
         self, with_audio_embeds: bool = False
-    ) -> Optional[Dict[str, Any]]:
+    ) -> Optional[Dict[str, Any] | Tuple[Dict[int, Any], Dict[int, Any]]]:
         """Get dynamic shape specifications for export."""
         if not self.config.enable_dynamic_shape:
             return None
@@ -162,6 +229,8 @@ class Gemma4Model:
         from torch.export import Dim
 
         seq_len = Dim("seq_len", min=1, max=self.config.max_seq_len - 1)
+        if self.use_llm_export:
+            return ({1: seq_len}, {})
 
         if self.config.use_kv_cache:
             if with_audio_embeds:
