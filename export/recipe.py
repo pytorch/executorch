@@ -127,6 +127,7 @@ class AOQuantizationConfig:
 
     ao_base_config: AOBaseConfig
     filter_fn: Optional[Callable[[torch.nn.Module, str], bool]] = None
+    method_names: frozenset[str] | None = None
 
 
 @dataclass
@@ -146,6 +147,7 @@ class QuantizationRecipe:
         dynamic_batch_size: If True, dimension 0 (batch) of the calibration/QAT
                             training inputs may vary. Otherwise it is fixed to the
                             example inputs' batch size.
+        method_names: Restrict quantization to these named entry points.
         calibration_inputs_fn: Optional callable returning an iterable of input tuples used for
                                PTQ calibration. When None (default), the example inputs are used.
                                Ignored when is_qat=True.
@@ -205,6 +207,8 @@ class QuantizationRecipe:
     ] = None
     preserve_ops: Optional[List[torch._ops.OpOverload]] = None
     convert_kwargs: Dict[str, Any] = field(default_factory=dict)
+
+    method_names: frozenset[str] | None = None
 
     def get_quantizers(self) -> Optional[List[Quantizer]]:
         """
@@ -738,6 +742,16 @@ class ExportRecipe:
             qat_export_in_eval_mode_values=acc.qat_export_in_eval_mode_values,
             convert_kwargs=acc.convert_kwargs,
         )
+
+        if combined_quantization_recipe is not None:
+            active = [
+                r.quantization_recipe
+                for r in backend_recipes
+                if r.quantization_recipe is not None
+            ]
+            scopes = [r.method_names for r in active]
+            cls._assert_scalar_fields_agree("method_names", scopes)
+            combined_quantization_recipe.method_names = scopes[0]
 
         combined_lowering_recipe = cls._combine_lowering_recipe(
             backend_recipes=backend_recipes,
