@@ -2,6 +2,8 @@
 
 #include <executorch/extension/audio/native/tts/TtsModel.h>
 
+#include <executorch/extension/audio/native/models/phonon/PhononModel.h>
+
 #include <array>
 #include <stdexcept>
 #include <string>
@@ -15,7 +17,9 @@ struct ModelEntry {
   std::unique_ptr<TtsModel> (*create)(const AudioModelDir&);
 };
 
-constexpr std::array<ModelEntry, 0> kModels{};
+constexpr std::array kModels{
+    ModelEntry{"phonon", &phonon::create_model},
+};
 
 } // namespace
 

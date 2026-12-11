@@ -19,6 +19,7 @@ fbcode_target(
     name = "tts_models",
     srcs = ["TtsModels.cpp"],
     exported_deps = [":tts_model"],
+    deps = ["//executorch/extension/audio/native/models/phonon:phonon"],
     visibility = ["PUBLIC"],
 )
 
