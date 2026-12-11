@@ -391,15 +391,18 @@ inline const CacheAttentionKernel* match_cache_kernel(
       view.k.shape(0) != 1 || view.v.shape() != view.k.shape()) {
     return nullptr;
   }
+  // Compressed storage holds codes, two to a byte.
+  const bool compressed = view.storage != 0;
+  const int64_t head_dim = view.k.shape(3) * (compressed ? 2 : 1);
   for (const auto* k : kernels) {
     if (k->heads == q.shape(1) && q.shape(2) >= k->rows_lo &&
         q.shape(2) <= k->rows_hi && k->head_dim == q.shape(3) &&
         q.dtype() == resolve_dtype(k->q_dtype) && k->scale == scale &&
-        k->groups == view.k.shape(1) && k->head_dim == view.k.shape(3) &&
+        k->groups == view.k.shape(1) && k->head_dim == head_dim &&
         k->window == view.window && view.k.shape(2) >= k->slots_lo &&
         view.k.shape(2) <= k->slots_hi && view.start >= k->start_lo &&
-        view.start <= k->start_hi &&
-        view.k.dtype() == resolve_dtype(k->kv_dtype) &&
+        view.start <= k->start_hi && k->kv_storage == view.storage &&
+        (compressed || view.k.dtype() == resolve_dtype(k->kv_dtype)) &&
         view.v.dtype() == view.k.dtype()) {
       return k;
     }
