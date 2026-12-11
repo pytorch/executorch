@@ -125,7 +125,9 @@ class XNNPACKRecipeProvider(BackendRecipeProvider):
         )
         quantizer.set_global(operator_config)
 
-        quant_recipe = QuantizationRecipe(quantizers=[quantizer])
+        quant_recipe = QuantizationRecipe(
+            quantizers=[quantizer], requires_calibration=not is_dynamic
+        )
 
         precision_type = (
             ConfigPrecisionType.DYNAMIC_QUANT
