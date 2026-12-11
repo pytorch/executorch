@@ -9,9 +9,13 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <filesystem>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 
 #include <executorch/backends/native/runtime/Method.h>
@@ -22,6 +26,68 @@
 #include <executorch/extension/llm/cache/cache_registry.h>
 
 namespace ptn {
+namespace {
+
+#ifdef GGML_BACKEND_DL
+struct BackendState {
+  std::mutex mutex;
+  // The first caller's directory as given, and its canonical form.
+  std::optional<std::string> loaded_from;
+  std::string canonical_dir;
+  // Why host creation fails; empty when a CPU backend loaded.
+  std::string no_cpu_error;
+};
+
+// One spelling per directory: absolute, without a trailing separator, with
+// the symbolic links of its existing part resolved.
+std::string canonical_dir(const std::string& dir) {
+  std::error_code ec;
+  std::filesystem::path path =
+      std::filesystem::weakly_canonical(std::filesystem::absolute(dir, ec), ec);
+  if (ec) {
+    return dir;
+  }
+  if (path.has_relative_path() && !path.has_filename()) {
+    path = path.parent_path();
+  }
+  return path.string();
+}
+
+std::string describe_dir(const std::string& dir) {
+  return dir.empty() ? "ggml's default directories" : "'" + dir + "'";
+}
+
+// ggml registers each module it loads, so the modules load once per process,
+// from the first caller's directory, which is recorded even when no CPU
+// backend loads: loading another directory then would register the modules
+// that did load a second time.
+const BackendState& load_ggml_backends(const std::string& dir) {
+  static BackendState state;
+  const std::lock_guard<std::mutex> lock(state.mutex);
+  if (state.loaded_from) {
+    if (!dir.empty() && canonical_dir(dir) != state.canonical_dir) {
+      throw std::invalid_argument(
+          "ggml: backend modules were loaded from " +
+          describe_dir(*state.loaded_from) + ", not '" + dir + "'");
+    }
+    return state;
+  }
+  if (dir.empty()) {
+    ggml_backend_load_all();
+  } else {
+    ggml_backend_load_all_from_path(dir.c_str());
+  }
+  state.loaded_from = dir;
+  state.canonical_dir = dir.empty() ? std::string() : canonical_dir(dir);
+  if (ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) == nullptr) {
+    state.no_cpu_error =
+        "ggml: no CPU backend module loaded from " + describe_dir(dir);
+  }
+  return state;
+}
+#endif
+
+} // namespace
 
 struct GgmlEngineHost::Impl {
   explicit Impl(GgmlEngineOptions value) : options(std::move(value)) {
@@ -39,6 +105,17 @@ struct GgmlEngineHost::Impl {
       throw std::invalid_argument(
           "ggml: at most 16 cached graphs per method are supported");
     }
+#ifdef GGML_BACKEND_DL
+    const BackendState& backends = load_ggml_backends(options.backend_dir);
+    if (!backends.no_cpu_error.empty()) {
+      throw std::runtime_error(backends.no_cpu_error);
+    }
+#else
+    if (!options.backend_dir.empty()) {
+      throw std::invalid_argument(
+          "ggml: backend_dir needs ggml built with GGML_BACKEND_DL");
+    }
+#endif
     if (options.device == GgmlDevice::Gpu) {
       ggml_backend_dev_t device = select_ggml_gpu_device(options);
       name = std::string("ggml-") +

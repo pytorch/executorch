@@ -51,6 +51,7 @@
 #include <executorch/runtime/backend/options.h>
 #include <executorch/runtime/platform/runtime.h>
 #include <flatbuffers/flatbuffers.h>
+#include <ggml-backend.h>
 #include <ggml.h>
 #include <gtest/gtest.h>
 
@@ -245,7 +246,7 @@ std::vector<uint8_t> make_linear_program(
 }
 
 // For tests of quantized linears whose activation numerics aren't under test.
-constexpr GgmlEngineOptions kAllowActivationQuant{
+const GgmlEngineOptions kAllowActivationQuant{
     .dequantize_weight_only_for_testing = false};
 
 std::unique_ptr<GgmlEngineContext> make_context(
@@ -388,6 +389,95 @@ TEST(GgmlEngineTest, RejectsMoreThan16CachedGraphs) {
   options.max_cached_graphs = 17;
   EXPECT_THROW(GgmlEngineHost::create(options), std::invalid_argument);
 }
+
+// New options go last, so an initializer that lists the earlier ones by
+// position still compiles and means what it did.
+TEST(GgmlEngineTest, KeepsPositionalOptionsInitializers) {
+  const GgmlEngineOptions options{GgmlDevice::Cpu, 0, 0, 4096};
+  EXPECT_EQ(options.cpu_threads, 0);
+  EXPECT_EQ(options.graph_size, 4096u);
+  EXPECT_TRUE(options.backend_dir.empty());
+  EXPECT_NE(GgmlEngineHost::create(options), nullptr);
+}
+
+#ifdef GGML_BACKEND_DL
+// A new directory under the test's temporary directory, named `name` plus a
+// unique suffix, with links to the backend modules in the working directory
+// that `keep` accepts. A death test makes it in its statement, so only the
+// child does, and the child removes it with exit_removing().
+std::filesystem::path linked_module_dir(
+    const std::string& name,
+    const std::function<bool(const std::string&)>& keep) {
+  namespace fs = std::filesystem;
+  std::string dir =
+      (fs::path(::testing::TempDir()) / (name + ".XXXXXX")).string();
+  if (mkdtemp(dir.data()) == nullptr) {
+    throw std::runtime_error("mkdtemp failed for " + dir);
+  }
+  try {
+    for (const fs::directory_entry& entry :
+         fs::directory_iterator(fs::current_path())) {
+      const std::string file = entry.path().filename().string();
+      if (file.starts_with("libggml-") && keep(file)) {
+        fs::create_symlink(entry.path(), fs::path(dir) / file);
+      }
+    }
+  } catch (...) {
+    fs::remove_all(dir);
+    throw;
+  }
+  return dir;
+}
+
+// Removes `dir`, then exits 0 if `ok`, else 1.
+[[noreturn]] void exit_removing(const std::filesystem::path& dir, bool ok) {
+  std::filesystem::remove_all(dir);
+  std::exit(ok ? 0 : 1);
+}
+
+// Exits 0 if hosts load the backend modules from `dir`, a host naming it
+// another way or not at all uses that load, and one naming another directory
+// throws.
+[[noreturn]] void load_backends_from(const std::filesystem::path& dir) {
+  GgmlEngineHost::create(GgmlEngineOptions{.backend_dir = dir.string()});
+  GgmlEngineHost::create(GgmlEngineOptions{.backend_dir = dir.string() + "/"});
+  GgmlEngineHost::create();
+  bool pinned = false;
+  try {
+    GgmlEngineHost::create(
+        GgmlEngineOptions{.backend_dir = dir.string() + "/other"});
+  } catch (const std::invalid_argument&) {
+    pinned = true;
+  }
+  exit_removing(dir, pinned);
+}
+
+// Modules load once per process, so a re-executed child loads them, from
+// links to the CPU modules.
+TEST(GgmlEngineTest, LoadsBackendModulesFromADirectory) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      load_backends_from(linked_module_dir(
+          "ptn_ggml_modules",
+          [](const std::string& file) {
+            return file.starts_with("libggml-cpu");
+          })),
+      ::testing::ExitedWithCode(0),
+      "loaded CPU backend from .*ptn_ggml_modules[.][^/]*/libggml-cpu");
+}
+#else
+TEST(GgmlEngineTest, RejectsBackendDirWhenBackendsAreLinked) {
+  try {
+    GgmlEngineHost::create(GgmlEngineOptions{.backend_dir = "backends"});
+    FAIL() << "a ggml that links its backends took a backend directory";
+  } catch (const std::invalid_argument& error) {
+    EXPECT_NE(
+        std::string_view(error.what()).find("GGML_BACKEND_DL"),
+        std::string_view::npos)
+        << error.what();
+  }
+}
+#endif
 
 TEST(GgmlEngineTest, RejectsUnsupportedOpAtCompile) {
   auto host = GgmlEngineHost::create();
@@ -7173,9 +7263,45 @@ TEST(GgmlEngineTest, MethodsShareResultsComputedFromConstants) {
   }
 }
 
+#ifdef GGML_BACKEND_DL
+// The first GPU device of the backend modules a CPU host loads, or null.
+ggml_backend_dev_t loaded_gpu_device() {
+  GgmlEngineHost::create();
+  for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+    ggml_backend_dev_t device = ggml_backend_dev_get(i);
+    const enum ggml_backend_dev_type type = ggml_backend_dev_type(device);
+    if (type == GGML_BACKEND_DEVICE_TYPE_GPU ||
+        type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+      return device;
+    }
+  }
+  return nullptr;
+}
+
+// A GPU module in the module directory gives this CPU build a GPU, which a GPU
+// host then uses.
+TEST(GgmlEngineTest, UsesAGpuModuleOnCpuVariant) {
+  ggml_backend_dev_t device = loaded_gpu_device();
+  if (device == nullptr) {
+    GTEST_SKIP() << "no GPU module in the module directory";
+  }
+  const std::string name =
+      GgmlEngineHost::create(GgmlEngineOptions{.device = GgmlDevice::Gpu})
+          ->device_name();
+  EXPECT_NE(name.find(ggml_backend_dev_name(device)), std::string::npos)
+      << name;
+}
+#endif
+
 TEST(GgmlEngineTest, GpuUnavailableOnCpuVariant) {
   GgmlEngineOptions options;
   options.device = GgmlDevice::Gpu;
+#ifdef GGML_BACKEND_DL
+  if (loaded_gpu_device() != nullptr) {
+    GTEST_SKIP() << "a GPU module in the module directory gives this CPU "
+                    "build a GPU; UsesAGpuModuleOnCpuVariant covers it";
+  }
+#endif
   EXPECT_THROW(GgmlEngineHost::create(options), std::runtime_error);
 }
 

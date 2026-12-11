@@ -427,8 +427,27 @@ for other GPUs, for example `80` for an A100 or `gfx942` for an MI300X.
 Native GGML builds the GGML subtree of the llama.cpp submodule at
 `backends/native/third-party/llama.cpp`, pinned to
 `171527522610996f5f0acf12334e185156ca8f44`. This matches the Buck dependency
-used to validate this CMake integration. The build requires `GGML_CPU=ON`
-and `GGML_BACKEND_DL=OFF`, which are the defaults.
+used to validate this CMake integration. The build requires `GGML_CPU=ON`,
+the default.
+
+With `GGML_BACKEND_DL=ON`, ggml builds each backend as a module that the
+engine loads when the first `GgmlEngineHost` is created. On x86 it also needs
+`GGML_NATIVE=OFF` or `GGML_CPU_ALL_VARIANTS=ON`, which builds one CPU module
+per instruction set level and loads the best one the host supports. On ARM,
+`GGML_CPU_ALL_VARIANTS=ON` needs `GGML_NATIVE=OFF` too: otherwise ggml builds
+the variants without the score it picks one by, and none loads. The build
+collects the modules in one directory, which the tests run in, and installs
+them next to the binaries, with ggml's shared libraries in the library
+directory; on Windows, their DLLs go next to the binaries too, and the library
+directory holds their import libraries. A multi-config generator puts every
+configuration's modules in that one directory, so build one configuration per
+build directory. Modules load once per process, from the directory the first
+host's `GgmlEngineOptions::backend_dir` names (`--backend_dir` in the runners);
+later hosts name the same directory or none. Without one, ggml searches the
+executable's and the working directory, so a program that may run in a
+directory it does not trust names its own. Every host, a CPU host too, loads
+and initializes every module in that directory, so a GPU module there starts
+its GPU runtime even in a program that uses only the CPU.
 
 ```sh
 git submodule update --init backends/native/third-party/llama.cpp

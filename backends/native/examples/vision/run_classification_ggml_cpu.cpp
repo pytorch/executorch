@@ -13,6 +13,12 @@ DEFINE_int32(
     0,
     "ggml CPU threads; zero keeps the backend default.");
 
+DEFINE_string(
+    backend_dir,
+    "",
+    "Directory a ggml built with GGML_BACKEND_DL loads its backend modules "
+    "from; empty searches ggml's defaults.");
+
 int main(int argc, char** argv) {
   gflags::SetUsageMessage(
       "Run an image-classification .ptn with the native ggml CPU engine.");
@@ -20,6 +26,7 @@ int main(int argc, char** argv) {
   return ptn::run_classification(
       [] {
         ptn::GgmlEngineOptions options;
+        options.backend_dir = FLAGS_backend_dir;
         options.cpu_threads = FLAGS_cpu_threads;
         return ptn::GgmlEngineHost::create(options);
       },
