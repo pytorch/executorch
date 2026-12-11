@@ -104,7 +104,7 @@ class PadRifeBlock0ConcatPass(ArmPass):
         users = list(concat.users)
         if (
             len(users) != 1
-            or not _is_op(users[0], TOSA.CONV2D.default, 6)
+            or not _is_op(users[0], TOSA.CONV2D.default, 8)
             or users[0].args[0] is not concat
         ):
             raise ValueError("Expected one convolution consuming the block0 concat.")
