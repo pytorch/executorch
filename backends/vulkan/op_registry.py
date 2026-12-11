@@ -1457,12 +1457,21 @@ def register_expand_copy():
 # =============================================================================
 
 
+def _cat_inputs_supported(node: torch.fx.Node) -> bool:
+    rank = node.meta["val"].dim()
+    # BufferMetadata holds eight dimensions. The resize kernel expects every
+    # input to have the output rank, including empty inputs.
+    return 0 < rank <= 8 and all(t.meta["val"].dim() == rank for t in node.args[0])
+
+
 @update_features(exir_ops.edge.aten.cat.default)
 def register_cat():
     return OpFeatures(
         inputs_storage=utils.ANY_STORAGE,
         inputs_dtypes=utils.FP_INT_T,
         supports_resize=True,
+        supports_highdim=True,
+        are_node_inputs_supported_fn=_cat_inputs_supported,
     )
 
 

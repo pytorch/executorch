@@ -147,6 +147,8 @@ jobs:
           --config=backends/vulkan/test/ops/benchmark_v2/operators/gemm/linear/qw/wmma/cases/correctness.json
 
         PYTHON_EXECUTABLE=python bash backends/vulkan/test/scripts/test_op.sh --build vulkan_sdpa_av_test
+        bash backends/vulkan/test/scripts/test_op.sh vulkan_cat_test
+        bash backends/vulkan/test/scripts/test_op.sh vulkan_cat_storage_test
 
         conda create -y -p /tmp/native-deps -c conda-forge libzip vulkan-validation-layers
         CMAKE_PREFIX_PATH="/tmp/native-deps:${CMAKE_PREFIX_PATH:-}" cmake -S . -B cmake-out \
@@ -155,6 +157,7 @@ jobs:
         cmake --build cmake-out --parallel "$(nproc)" --target vulkan_fp16_staging_test native_vulkan_engine_test
         # Require native FP16 buffers so the staging and SiLU tests exercise FP32-to-FP16 uploads.
         ETVK_REQUIRE_FP16_BUFFERS=1 ctest --test-dir cmake-out --output-on-failure --no-tests=error -R '^vulkan_fp16_staging_test$'
+        ctest --test-dir cmake-out --output-on-failure --no-tests=error -R '^native_vulkan_engine_test_cat$'
         cmake-out/backends/native/test/native_vulkan_engine_test
 
         # GoogleTest can pass even when validation reports a replay hazard.
@@ -171,6 +174,7 @@ jobs:
         if grep -E 'Validation Error|SYNC-HAZARD' "$validation_log"; then exit 1; fi
 
         # Run e2e testing for selected operators.
+        python -m unittest backends/vulkan/test/test_vulkan_delegate.py -k "*backend_cat*"
         python -m unittest backends/vulkan/test/test_vulkan_delegate.py -k "*pt2e*"
         python -m unittest backends/vulkan/test/test_vulkan_delegate.py -k "*torchao*"
 

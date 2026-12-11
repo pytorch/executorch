@@ -247,20 +247,23 @@ bool is_activation_input(std::string_view key, std::string_view input) {
 
 // Ops whose ET-VK kernels bind every tensor input, constants and state
 // included, in the output's storage, so dispatch converts any input whose
-// storage differs. The binary ops all run through add_binary_op_node, which
+// storage differs. TensorList entries also take the output's layout. When
+// consumers agree, constants in those lists are prepacked in the output's
+// storage and layout. The binary ops all run through add_binary_op_node, which
 // also prepacks tensor references like its output.
 bool binds_output_storage(std::string_view key) {
-  constexpr std::array<std::string_view, 20> kOps{
-      "aten.add.Tensor",         "aten.bitwise_and.Tensor",
-      "aten.bitwise_or.Tensor",  "aten.div.Tensor",
-      "aten.div.Tensor_mode",    "aten.eq.Tensor",
-      "aten.ge.Tensor",          "aten.gt.Tensor",
-      "aten.le.Tensor",          "aten.logical_and.default",
-      "aten.logical_or.default", "aten.lt.Tensor",
-      "aten.minimum.default",    "aten.mul.Tensor",
-      "aten.pow.Tensor_Tensor",  "aten.sub.Tensor",
-      "aten.view_copy.default",  "aten.where.self",
-      "et_vk.sdpa.default",      "et_vk.swiglu.default"};
+  constexpr std::array<std::string_view, 21> kOps{
+      "aten.add.Tensor",          "aten.bitwise_and.Tensor",
+      "aten.bitwise_or.Tensor",   "aten.cat.default",
+      "aten.div.Tensor",          "aten.div.Tensor_mode",
+      "aten.eq.Tensor",           "aten.ge.Tensor",
+      "aten.gt.Tensor",           "aten.le.Tensor",
+      "aten.logical_and.default", "aten.logical_or.default",
+      "aten.lt.Tensor",           "aten.minimum.default",
+      "aten.mul.Tensor",          "aten.pow.Tensor_Tensor",
+      "aten.sub.Tensor",          "aten.view_copy.default",
+      "aten.where.self",          "et_vk.sdpa.default",
+      "et_vk.swiglu.default"};
   return std::ranges::find(kOps, key) != kOps.end();
 }
 
@@ -317,6 +320,20 @@ bool reads_any_input_layout(std::string_view key) {
   };
   return key.starts_with("et_vk.") ||
       std::ranges::find(kOps, key) != kOps.end();
+}
+
+bool matches_input_layout_to_output(std::string_view key) {
+  return !is_width_packed_op(key) && !reads_any_input_layout(key) &&
+      !reads_self_as_output(key);
+}
+
+const TensorListArg* tensor_list_using_output_layout(
+    std::string_view key,
+    const Argument& arg) {
+  return arg.kind() == ArgKind::TensorList &&
+          (binds_output_storage(key) || matches_input_layout_to_output(key))
+      ? &arg.as_tensor_list()
+      : nullptr;
 }
 
 bool preserves_packed_layout(std::string_view key) {
@@ -1138,6 +1155,15 @@ class VulkanEngineExecutable final : public EngineExecutable {
         return std::nullopt;
       }
       if (binds_output_storage(key)) {
+        for (const NamedArgument& input : consumer.inputs) {
+          if (input.arg.kind() != ArgKind::TensorList) {
+            continue;
+          }
+          const auto& ids = input.arg.as_tensor_list().ids;
+          if (std::ranges::find(ids, constant_id) != ids.end()) {
+            return Representation{storage_at(out_id), layout_at(out_id)};
+          }
+        }
         return Representation{storage_at(out_id), layout_at(constant_id)};
       }
       const Argument* self = find_input(consumer, "self");
@@ -1872,28 +1898,34 @@ class VulkanEngineExecutable final : public EngineExecutable {
     throw std::runtime_error("vulkan: unhandled argument kind");
   }
 
-  // `ref`, the value of `id`, repacked to `layout` unless it is prepacked or
-  // already in `layout`.
-  VkRef in_layout(ValueId id, VkRef ref, utils::GPUMemoryLayout layout) {
+  // TensorRefs are prepacked by their consumer. Only materialized tensors need
+  // a clone.
+  VkRef in_layout(
+      ValueId id,
+      VkRef ref,
+      utils::GPUMemoryLayout layout,
+      std::optional<utils::StorageType> storage = std::nullopt) {
     if (!valid(id) || graph_->val_is_tref(ref) || !g().value(id).is_tensor() ||
-        layout_at(id) == layout) {
+        (layout_at(id) == layout && (!storage || storage_at(id) == *storage))) {
       return ref;
     }
-    return repack(ref, g().value(id), storage_at(id), layout);
+    return repack(ref, g().value(id), storage.value_or(storage_at(id)), layout);
   }
 
   VkRef tensor_list_in_layout(
       const TensorListArg& list,
-      utils::GPUMemoryLayout layout) {
+      utils::GPUMemoryLayout layout,
+      std::optional<utils::StorageType> storage) {
     std::vector<VkRef> refs;
     refs.reserve(list.ids.size());
-    std::transform(
-        list.ids.begin(),
-        list.ids.end(),
-        std::back_inserter(refs),
-        [&](const ValueId id) {
-          return valid(id) ? in_layout(id, vref_at(id), layout) : none_ref_;
-        });
+    std::unordered_map<ValueId, VkRef> converted;
+    for (const ValueId id : list.ids) {
+      auto [it, inserted] = converted.try_emplace(id, none_ref_);
+      if (inserted && valid(id)) {
+        it->second = in_layout(id, vref_at(id), layout, storage);
+      }
+      refs.push_back(it->second);
+    }
     return graph_->add_value_list(std::move(refs));
   }
 
@@ -2278,6 +2310,8 @@ class VulkanEngineExecutable final : public EngineExecutable {
 
     std::vector<VkRef> args;
     args.reserve(n.inputs.size() + 1);
+    const bool tensors_in_output_layout =
+        output_layout && !binds_output && matches_input_layout_to_output(key);
     for (const NamedArgument& na : n.inputs) {
       if (na.name == "bias" && na.arg.kind() == ArgKind::None &&
           requires_bias_tensor(key)) {
@@ -2287,14 +2321,13 @@ class VulkanEngineExecutable final : public EngineExecutable {
       // Layout assignment packs a width-packed op's neighbors along width,
       // which leaves an op that reads and writes one packing, such as a
       // reduction, expand or cat, with inputs in another packing. Ops that
-      // read `self` or bind inputs as their output are converted below.
-      const bool in_output_layout = !width && output_layout.has_value() &&
-          !reads_any_input_layout(key) && !reads_self_as_output(key) &&
-          !binds_output;
-      VkRef a = in_output_layout && na.arg.kind() == ArgKind::TensorList
-          ? tensor_list_in_layout(na.arg.as_tensor_list(), *output_layout)
+      // read `self` or bind tensor inputs in the output's storage convert them
+      // below.
+      const auto* list = tensor_list_using_output_layout(key, na.arg);
+      VkRef a = output_layout && list
+          ? tensor_list_in_layout(*list, *output_layout, output_storage)
           : resolve_arg(na.arg);
-      if (in_output_layout && na.arg.kind() == ArgKind::Tensor) {
+      if (tensors_in_output_layout && na.arg.kind() == ArgKind::Tensor) {
         a = in_layout(na.arg.as_tensor().id, a, *output_layout);
       }
       if (width && na.arg.kind() == ArgKind::Tensor) {
