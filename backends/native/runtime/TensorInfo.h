@@ -21,13 +21,19 @@ class TensorInfo final {
   TensorInfo(
       ScalarType dtype,
       std::vector<int64_t> sizes,
-      std::vector<uint8_t> dim_order = {});
+      std::vector<uint8_t> dim_order = {},
+      std::vector<int64_t> lower_bounds = {});
 
   ScalarType dtype() const {
     return dtype_;
   }
+  // Upper bounds for a dynamic tensor.
   std::span<const int64_t> sizes() const {
     return sizes_;
+  }
+  // Empty for a static tensor; otherwise one lower bound per dimension.
+  std::span<const int64_t> lower_bounds() const {
+    return lower_bounds_;
   }
   std::span<const uint8_t> dim_order() const {
     return dim_order_;
@@ -46,6 +52,7 @@ class TensorInfo final {
   ScalarType dtype_;
   std::vector<int64_t> sizes_;
   std::vector<uint8_t> dim_order_;
+  std::vector<int64_t> lower_bounds_;
   std::vector<int64_t> strides_;
   size_t numel_{0};
   size_t nbytes_{0};
