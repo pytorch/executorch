@@ -6,9 +6,14 @@
 
 # pyre-unsafe
 
+import contextlib
 import copy
+import errno
+import io
 import os
+import sys
 import tempfile
+import threading
 import unittest
 from typing import Any, Dict
 from unittest.mock import patch
@@ -20,7 +25,14 @@ from executorch.exir import (
     ExecutorchBackendConfig,
     ExecutorchProgram,
 )
-from executorch.exir._serialize._cord import Cord
+from executorch.exir._serialize import _cord
+from executorch.exir._serialize._cord import Cord, FileBackedData
+from executorch.exir._serialize._named_data_store import NamedDataStore
+from executorch.exir.backend.backend_details import PreprocessResult
+from executorch.exir.backend.test.backend_with_named_data_map import (
+    BackendWithNamedDataMap,
+    BackendWithNDMPartitioner,
+)
 from executorch.exir.backend.test.op_partitioner_demo import (
     AddMulPartitionerDemo,
     AllNodesPartitionerDemo,
@@ -52,6 +64,41 @@ from torch.fx.passes.infra.pass_manager import PassManager
 
 from torch.library import impl, Library
 from torch.nn import functional as F
+
+_linux_only = unittest.skipIf(sys.platform != "linux", "data moves only on Linux")
+_HEADER = b"header" * 3
+
+
+def _fail_move(failing, error):
+    """Make the move of `failing` raise `error`."""
+    move_to = FileBackedData._move_to
+
+    def move(data, *args):
+        if data is failing:
+            raise error
+        return move_to(data, *args)
+
+    return patch.object(FileBackedData, "_move_to", move)
+
+
+def _holes_stay_free(directory, size):
+    """Whether the file system leaves the part of a file that a write skips
+    unallocated and gives back the blocks that a truncate cuts off at once, as
+    st_blocks shows. A move saves disk only where both hold."""
+    path = os.path.join(directory, "probe")
+    with open(path, "wb") as f:
+        f.seek(size)
+        f.write(b"x")
+        f.flush()
+        # As a move syncs its output before the first cut.
+        os.fsync(f.fileno())
+        if os.fstat(f.fileno()).st_blocks * 512 >= size // 2:
+            return False
+    with open(path, "r+b") as f:
+        f.write(os.urandom(size))
+        f.flush()
+        f.truncate(0)
+        return os.fstat(f.fileno()).st_blocks == 0
 
 
 class TestLinear(torch.nn.Module):
@@ -1353,6 +1400,14 @@ class TestProgramManagers(unittest.TestCase):
                 ExecutorchProgram, "write_to_file", side_effect=OSError("disk full")
             ), self.assertRaises(OSError):
                 save_pte_program(legacy, "model", directory)
+            with patch.object(
+                ExecutorchProgram,
+                "write_tensor_data_to_file",
+                side_effect=OSError("disk full"),
+            ), self.assertRaises(OSError):
+                save_pte_program(legacy, "model", directory)
+            with self.assertRaisesRegex(TypeError, "consume needs"):
+                save_pte_program(legacy, "model", directory, consume=True)
 
     def test_save_pte_program_writes_the_data_files_and_raises_on_failure(self):
         model = TestLinear()
@@ -1389,6 +1444,661 @@ class TestProgramManagers(unittest.TestCase):
                 ):
                     with self.assertRaises(OSError):
                         save_pte_program(et, path, directory)
+
+    def _owned(self, directory, name="data", content=None):
+        path = os.path.join(directory, name)
+        with open(path, "wb") as f:
+            f.write(name.encode() * 1024 if content is None else content)
+        return FileBackedData.move_from(path)
+
+    def _program(self, *pte_buffers, **ptd_buffers):
+        """A program whose .pte holds `pte_buffers` and whose data files hold
+        `ptd_buffers`, each after `_HEADER`, which stands in for the file identifier."""
+        if not hasattr(TestProgramManagers, "_exported"):
+            model = TestLinear()
+            TestProgramManagers._exported = to_edge(
+                torch.export.export(model, model._get_random_inputs(), strict=True)
+            ).to_executorch()
+        et = copy.copy(TestProgramManagers._exported)
+
+        def cord(*buffers):
+            result = Cord(_HEADER)
+            for buffer in buffers:
+                result.append(buffer)
+            return result
+
+        et._pte_data = cord(*pte_buffers)
+        et._tensor_data = {name: cord(data) for name, data in ptd_buffers.items()}
+        return et
+
+    def _read(self, path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    def _lower_with_owned_data(
+        self, directory, payload, external_tag, generate_etrecord=False
+    ):
+        class Sin(torch.nn.Module):
+            def forward(self, x):
+                return torch.sin(x)
+
+        owned = []
+
+        def preprocess(edge_program, compile_specs):
+            path = os.path.join(directory, "payload.bin")
+            with open(path, "wb") as f:
+                f.write(payload)
+            owned.append(FileBackedData.move_from(path))
+            store = NamedDataStore()
+            store.add_named_data("payload", owned[-1], external_tag=external_tag)
+            return PreprocessResult(
+                processed_bytes=b"",
+                debug_handle_map={},
+                data_store_output=store.get_named_data_store_output(),
+            )
+
+        with patch.object(
+            BackendWithNamedDataMap, "preprocess", staticmethod(preprocess)
+        ):
+            edge = to_edge_transform_and_lower(
+                torch.export.export(Sin(), (torch.randn(4),), strict=True),
+                partitioner=[BackendWithNDMPartitioner()],
+                generate_etrecord=generate_etrecord,
+            )
+        return edge, owned
+
+    @_linux_only
+    def test_consume_moves_backend_data_through_real_lowering(self):
+        payload = bytes(range(256)) * 64
+        for external_tag in (None, "model"):
+            for deep_copy in (False, True):
+                with self.subTest(
+                    external_tag=external_tag, deep_copy=deep_copy
+                ), tempfile.TemporaryDirectory() as directory:
+                    edge, owned = self._lower_with_owned_data(
+                        directory, payload, external_tag
+                    )
+                    # A program made from a deep copy must still move the data.
+                    et = (copy.deepcopy(edge) if deep_copy else edge).to_executorch()
+                    outputs = {}
+                    for consume in (False, True):
+                        out = os.path.join(directory, str(consume))
+                        os.mkdir(out)
+                        # Not a divisor of the payload size, so the last chunk moved,
+                        # from the start of the file, is a short one.
+                        with patch.object(FileBackedData, "_COPY_CHUNK_SIZE", 5000):
+                            save_pte_program(et, "model", out, consume=consume)
+                        outputs[consume] = {
+                            name: self._read(os.path.join(out, name))
+                            for name in os.listdir(out)
+                        }
+                    self.assertEqual(outputs[False], outputs[True])
+                    self.assertIn(payload, b"".join(outputs[False].values()))
+                    self.assertEqual([0], [os.path.getsize(d.path) for d in owned])
+
+    @_linux_only
+    def test_consume_copies_only_data_that_the_etrecord_of_the_program_holds(self):
+        payload = bytes(range(256)) * 16
+
+        def as_extra_module(edge):
+            edge._etrecord.add_extra_export_modules({"lowered": edge})
+
+        def as_extra_module_through_another_path(edge):
+            other = copy.deepcopy(edge)
+            ((_, lowered, _),) = get_lowered_submodules(
+                other.exported_program().graph_module
+            )
+            buffers = lowered.named_data_store_output.buffers
+            (data,) = buffers
+            directory, name = os.path.split(data.path)
+            buffers[0] = FileBackedData(os.path.join(directory, ".", name))
+            edge._etrecord.add_extra_export_modules({"lowered": other})
+
+        def as_edge_program_of_a_method(edge):
+            edge._etrecord.edge_dialect_program = {"forward": edge.exported_program()}
+
+        def as_edge_program(edge):
+            edge._etrecord.edge_dialect_program = edge.exported_program()
+
+        def as_exported_program(edge):
+            edge._etrecord.exported_program = edge.exported_program()
+
+        # The ETRecord of generate_etrecord=True holds programs from before lowering.
+        cases = {
+            "nothing": None,
+            "extra module": as_extra_module,
+            "extra module through another path": as_extra_module_through_another_path,
+            "edge program of a method": as_edge_program_of_a_method,
+            "edge program": as_edge_program,
+            "exported program": as_exported_program,
+        }
+        for name, add_lowered_program in cases.items():
+            holds = add_lowered_program is not None
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                edge, owned = self._lower_with_owned_data(
+                    directory, payload, None, generate_etrecord=True
+                )
+                if holds:
+                    add_lowered_program(edge)
+                et = edge.to_executorch()
+                path = os.path.join(directory, "model.pte")
+                if holds:
+                    with self.assertLogs(level="WARNING") as logs:
+                        et.save(path, consume=True)
+                    self.assertIn(f"Copying {owned[0].path} into", logs.output[0])
+                else:
+                    et.save(path, consume=True)
+                self.assertIn(payload, self._read(path))
+                self.assertEqual(holds, not owned[0].moved)
+                et.get_etrecord().save(os.path.join(directory, "etrecord.bin"))
+
+    @_linux_only
+    def test_consume_moves_what_it_can_and_copies_the_rest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            owned = self._owned(directory, "owned")
+            shared = self._owned(directory, "shared")
+            twice = self._owned(directory, "twice")
+            path = os.path.join(directory, "plain")
+            with open(path, "wb") as f:
+                f.write(b"plain" * 1024)
+            plain = FileBackedData(path)
+            # The data file reads the shared file through another path.
+            alias = FileBackedData(
+                os.path.join(directory, ".", os.path.basename(shared.path))
+            )
+            et = self._program(
+                owned, b"middle", shared, twice, twice, plain, data=alias
+            )
+            pte = os.path.join(directory, "model.pte")
+            with self.assertLogs(level="WARNING") as logs:
+                et.save(pte, data_dir=directory, consume=True)
+            copied = sorted([shared.path, twice.path, plain.path])
+            self.assertIn(f"Copying {', '.join(copied)} into", logs.output[0])
+            self.assertIn(f"Copying {alias.path} into", logs.output[1])
+            self.assertEqual(
+                _HEADER
+                + b"owned" * 1024
+                + b"middle"
+                + b"shared" * 1024
+                + b"twice" * 2048
+                + b"plain" * 1024,
+                self._read(pte),
+            )
+            self.assertEqual(0, os.path.getsize(owned.path))
+            self.assertEqual(b"shared" * 1024, shared.to_bytes())
+            self.assertEqual(b"twice" * 1024, twice.to_bytes())
+            self.assertEqual(b"plain" * 1024, plain.to_bytes())
+
+    def test_consume_copies_data_that_cannot_move(self):
+        def another_name(stack, directory, data, et):
+            os.link(data.path, os.path.join(directory, "other"))
+
+        def a_link(stack, directory, data, et):
+            target = os.path.join(directory, "target")
+            os.replace(data.path, target)
+            os.symlink(target, data.path)
+
+        def a_move_that_stopped_at_its_first_cut(stack, directory, data, et):
+            # The flag is set just before the first cut, so the file is still whole.
+            data._moved = True
+
+        def another_file_system(stack, directory, data, et):
+            real = os.fstat
+
+            # The device of the output comes from fstat, that of the data from stat.
+            def elsewhere(fd):
+                result = real(fd)
+                return os.stat_result((*result[:2], result.st_dev + 1, *result[3:]))
+
+            stack.enter_context(patch.object(os, "fstat", elsewhere))
+
+        def a_file_system_without_locks(stack, directory, data, et):
+            error = OSError(errno.ENOLCK, "No locks available")
+            stack.enter_context(patch("fcntl.flock", side_effect=error))
+
+        def no_file_identifier_first(stack, directory, data, et):
+            et._pte_data = Cord(b"short")
+            et._pte_data.append(data)
+
+        def macos(stack, directory, data, et):
+            stack.enter_context(patch.object(sys, "platform", "darwin"))
+
+        def windows(stack, directory, data, et):
+            stack.enter_context(patch.object(sys, "platform", "win32"))
+            # Windows has no fcntl module.
+            stack.enter_context(patch.dict(sys.modules, {"fcntl": None}))
+
+        cases = [another_name, another_file_system, no_file_identifier_first]
+        cases += [a_move_that_stopped_at_its_first_cut, macos, windows]
+        # Windows has no flock, and making a symlink there needs a privilege.
+        if sys.platform != "win32":
+            cases += [a_link, a_file_system_without_locks]
+        for case in cases:
+            with self.subTest(case.__name__), tempfile.TemporaryDirectory() as (
+                directory
+            ), contextlib.ExitStack() as stack:
+                data = self._owned(directory)
+                path = os.path.join(directory, "model.pte")
+                with open(path, "wb") as f:
+                    # Longer than the new output, so old bytes left at its end would show.
+                    f.write(b"old" * 2048)
+                et = self._program(data)
+                case(stack, directory, data, et)
+                expected = bytes(et._pte_data)
+                with self.assertLogs(level="WARNING") as logs:
+                    et.save(path, consume=True)
+                self.assertIn(f"Copying {data.path} into", logs.output[0])
+                self.assertEqual(expected, self._read(path))
+                self.assertEqual(b"data" * 1024, data.to_bytes())
+
+    @_linux_only
+    @unittest.skipIf(
+        hasattr(os, "geteuid") and os.geteuid() == 0,
+        "root can write a read-only file",
+    )
+    def test_consume_copies_data_whose_file_is_read_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data = self._owned(directory)
+            os.chmod(data.path, 0o444)
+            path = os.path.join(directory, "model.pte")
+            with self.assertLogs(level="WARNING") as logs:
+                self._program(data).save(path, consume=True)
+            self.assertIn(f"Copying {data.path} into", logs.output[0])
+            self.assertEqual(_HEADER + b"data" * 1024, self._read(path))
+            self.assertEqual(b"data" * 1024, data.to_bytes())
+
+    @_linux_only
+    def test_consume_copies_into_an_output_that_is_not_a_regular_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data = self._owned(directory)
+            fifo = os.path.join(directory, "fifo")
+            os.mkfifo(fifo)
+            path = os.path.join(directory, "model.pte")
+            os.symlink(fifo, path)
+            output = []
+            # A daemon, so a save that never opens the pipe can't hang the run.
+            reader = threading.Thread(
+                target=lambda: output.append(self._read(fifo)), daemon=True
+            )
+            reader.start()
+            with self.assertLogs(level="WARNING") as logs:
+                self._program(data).save(path, consume=True)
+            reader.join(timeout=60)
+            self.assertIn(f"Copying {data.path} into", logs.output[0])
+            self.assertEqual([_HEADER + b"data" * 1024], output)
+            self.assertEqual(b"data" * 1024, data.to_bytes())
+
+    @_linux_only
+    def test_a_failed_consuming_save_says_if_the_outputs_hold_moved_data(self):
+        cases = {
+            "second move fails": (OSError(errno.EIO, ""), True),
+            # The note is added to any exception, not only to an Exception.
+            "second move stopped": (KeyboardInterrupt(), True),
+            "first sync fails": (OSError(errno.EIO, ""), False),
+        }
+        for name, (error, moved) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                first = self._owned(directory, "first")
+                second = self._owned(directory, "second")
+                # The .pte moves its data, then the data file fails.
+                et = self._program(first, b=second)
+                pte = os.path.join(directory, "model.pte")
+                stub = (
+                    _fail_move(second, error)
+                    if moved
+                    else patch.object(os, "fsync", side_effect=error)
+                )
+                with stub, self.assertRaises(type(error)) as raised:
+                    et.save(pte, data_dir=directory, consume=True)
+                if moved:
+                    (note,) = raised.exception.__notes__
+                    ptd = os.path.join(directory, "b.ptd")
+                    self.assertIn(f"must not be used: {ptd}.", note)
+                    self.assertIn("export it again", note)
+                    self.assertEqual(0, os.path.getsize(first.path))
+                    self.assertEqual(bytes(4), self._read(ptd)[_cord._IDENTIFIER])
+                else:
+                    self.assertFalse(hasattr(raised.exception, "__notes__"))
+                    # Nothing moved, so the save can be retried.
+                    et.save(pte, data_dir=directory, consume=True)
+                    self.assertEqual(_HEADER + b"first" * 1024, self._read(pte))
+                self.assertEqual(not moved, second.moved)
+
+    def test_an_output_that_cannot_be_written_fails_before_any_data_moves(self):
+        def a_directory(stack, directory, data):
+            os.mkdir(os.path.join(directory, "b.ptd"))
+            return directory
+
+        def a_missing_directory(stack, directory, data):
+            return os.path.join(directory, "missing")
+
+        def a_full_disk(stack, directory, data):
+            error = OSError(errno.ENOSPC, "")
+            stack.enter_context(patch.object(data, "write_to_file", side_effect=error))
+            return directory
+
+        for case in (a_directory, a_missing_directory, a_full_disk):
+            with self.subTest(case.__name__), tempfile.TemporaryDirectory() as (
+                directory
+            ), contextlib.ExitStack() as stack:
+                a = self._owned(directory, "a")
+                pte = os.path.join(directory, "model.pte")
+                with open(pte, "wb") as f:
+                    f.write(b"old")
+                path = os.path.join(directory, "b")
+                with open(path, "wb") as f:
+                    f.write(b"b" * 1024)
+                # Not owned, so it is copied before the data of the .pte would move.
+                b = FileBackedData(path)
+                data_dir = case(stack, directory, b)
+                with self.assertRaises(OSError) as raised:
+                    self._program(a, b=b).save(pte, data_dir=data_dir, consume=True)
+                stack.close()
+                self.assertFalse(hasattr(raised.exception, "__notes__"))
+                self.assertFalse(a.moved)
+                self.assertEqual(b"a" * 1024, a.to_bytes())
+                # An output that can't be opened fails before any output is emptied.
+                if case in (a_directory, a_missing_directory):
+                    self.assertEqual(b"old", self._read(pte))
+
+    @_linux_only
+    def test_a_file_size_limit_fails_before_any_data_moves(self):
+        import resource
+        import signal
+
+        with tempfile.TemporaryDirectory() as directory:
+            a = self._owned(directory, "a")
+            # The data file is over the limit only once its data is in it, and that
+            # data moves after the data of the .pte.
+            b = self._owned(directory, "b", b"b" * 4096)
+            et = self._program(a, b=b)
+            limit = resource.getrlimit(resource.RLIMIT_FSIZE)
+            handler = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            # Only the soft limit, so it can be raised back.
+            resource.setrlimit(resource.RLIMIT_FSIZE, (2000, limit[1]))
+            try:
+                with self.assertRaises(OSError) as raised:
+                    et.save(
+                        os.path.join(directory, "model.pte"),
+                        data_dir=directory,
+                        consume=True,
+                    )
+            finally:
+                resource.setrlimit(resource.RLIMIT_FSIZE, limit)
+                signal.signal(signal.SIGXFSZ, handler)
+            self.assertEqual(errno.EFBIG, raised.exception.errno)
+            self.assertFalse(hasattr(raised.exception, "__notes__"))
+            self.assertEqual(b"a" * 1024, a.to_bytes())
+            self.assertEqual(b"b" * 4096, b.to_bytes())
+
+    @_linux_only
+    def test_consume_writes_into_an_existing_output_as_a_plain_save_does(self):
+        def private(directory, path):
+            os.chmod(path, 0o600)
+
+        def symlink(directory, path):
+            os.mkdir(os.path.join(directory, "real"))
+            target = os.path.join(directory, "real", "target.pte")
+            os.replace(path, target)
+            os.symlink(target, path)
+
+        def another_name(directory, path):
+            os.link(path, os.path.join(directory, "other.pte"))
+
+        for case in (private, symlink, another_name):
+            with self.subTest(case.__name__), tempfile.TemporaryDirectory() as (
+                directory
+            ):
+                data = self._owned(directory)
+                path = os.path.join(directory, "model.pte")
+                with open(path, "wb") as f:
+                    f.write(b"old")
+                case(directory, path)
+                before = os.stat(path)
+                names = sorted(os.listdir(directory))
+                program = self._program(data)
+                with self.assertNoLogs(level="WARNING"):
+                    program.save(path, consume=True)
+                after = os.stat(path)
+                self.assertTrue(os.path.samestat(before, after))
+                self.assertEqual(before.st_mode, after.st_mode)
+                self.assertEqual(names, sorted(os.listdir(directory)))
+                self.assertEqual(_HEADER + b"data" * 1024, self._read(path))
+                self.assertEqual(0, os.path.getsize(data.path))
+
+    @_linux_only
+    def test_a_save_into_an_output_that_another_save_writes_raises_and_keeps_it(self):
+        fsync = os.fsync
+        with tempfile.TemporaryDirectory() as directory:
+            data, other = self._owned(directory), self._owned(directory, "other")
+            path = os.path.join(directory, "model.pte")
+            saved_again = []
+
+            # Once the data is in the output and before it is cut from its file.
+            def save_again(fd):
+                if not saved_again and b"data" * 1024 in self._read(path):
+                    saved_again.append(None)
+                    with self.assertRaisesRegex(
+                        RuntimeError, "Another save is writing"
+                    ):
+                        self._program(other).save(path, consume=True)
+                fsync(fd)
+
+            with patch.object(os, "fsync", save_again):
+                self._program(data).save(path, consume=True)
+            self.assertEqual([None], saved_again)
+            self.assertEqual(_HEADER + b"data" * 1024, self._read(path))
+            self.assertEqual(0, os.path.getsize(data.path))
+            self.assertEqual(b"other" * 1024, other.to_bytes())
+
+    @_linux_only
+    def test_a_save_whose_data_another_save_moves_changes_nothing(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as directory:
+            first = self._owned(directory, "first")
+            second = self._owned(directory, "second")
+            path = os.path.join(directory, "model.pte")
+            with open(path, "wb") as f:
+                f.write(b"old")
+            # As another save holds it while it moves the data.
+            with open(second.path, "rb") as held:
+                fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+                with self.assertRaisesRegex(RuntimeError, "Another save is moving"):
+                    self._program(first, second).save(path, consume=True)
+            self.assertEqual(b"old", self._read(path))
+            self.assertFalse(first.moved)
+            self.assertEqual(b"first" * 1024, first.to_bytes())
+
+    @_linux_only
+    def test_a_consuming_save_over_the_open_file_limit_says_why(self):
+        import resource
+
+        with tempfile.TemporaryDirectory() as directory:
+            owned = [self._owned(directory, f"d{i}") for i in range(32)]
+            et = self._program(*owned)
+            limit = resource.getrlimit(resource.RLIMIT_NOFILE)
+            # Room for the files open now and a few more, but not one per source.
+            room = len(os.listdir("/proc/self/fd")) + 8
+            resource.setrlimit(resource.RLIMIT_NOFILE, (room, limit[1]))
+            try:
+                with self.assertRaises(OSError) as raised:
+                    et.save(os.path.join(directory, "model.pte"), consume=True)
+            finally:
+                resource.setrlimit(resource.RLIMIT_NOFILE, limit)
+            self.assertEqual(errno.EMFILE, raised.exception.errno)
+            self.assertIn("ulimit -n", raised.exception.__notes__[0])
+            self.assertFalse(any(data.moved for data in owned))
+
+    @_linux_only
+    def test_a_plain_save_with_a_data_dir_writes_every_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            et = self._program(b"pte", data=self._owned(directory))
+            pte = os.path.join(directory, "model.pte")
+            et.save(pte, data_dir=directory)
+            self.assertEqual(_HEADER + b"pte", self._read(pte))
+            ptd = os.path.join(directory, "data.ptd")
+            self.assertEqual(_HEADER + b"data" * 1024, self._read(ptd))
+            # Once the data moved, a plain save raises before it writes any output.
+            et.save(pte, data_dir=directory, consume=True)
+            os.remove(pte)
+            with self.assertRaises(RuntimeError):
+                et.save(pte, data_dir=directory)
+            self.assertFalse(os.path.exists(pte))
+
+    @_linux_only
+    def test_writing_again_after_a_consuming_write_keeps_the_first_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pte = os.path.join(directory, "model.pte")
+            ptd = os.path.join(directory, "data.ptd")
+            a, b = self._owned(directory, "a"), self._owned(directory, "b")
+            et = self._program(a, data=b)
+            et.save(pte, data_dir=directory, consume=True)
+            outputs = {pte: self._read(pte), ptd: self._read(ptd)}
+            for consume in (False, True):
+                with self.assertRaises(RuntimeError):
+                    et.save(pte, consume=consume)
+                with self.assertRaises(RuntimeError):
+                    et.save(pte, data_dir=directory, consume=consume)
+            with self.assertRaises(RuntimeError):
+                et.write_tensor_data_to_file(directory)
+            with self.assertRaises(RuntimeError):
+                a.to_bytes()
+            self.assertEqual(outputs, {pte: self._read(pte), ptd: self._read(ptd)})
+
+    @_linux_only
+    def test_outputs_that_are_one_file_raise_before_any_data_moves(self):
+        def same_name(directory, pte, b):
+            return {"weights": b, "./weights": self._owned(directory, "c")}
+
+        def hard_link(directory, pte, b):
+            os.link(pte, os.path.join(directory, "weights.ptd"))
+
+        def symlink(directory, pte, b):
+            os.symlink(pte, os.path.join(directory, "weights.ptd"))
+
+        def a_data_file(directory, pte, b):
+            os.remove(pte)
+            os.link(b.path, pte)
+
+        for case in (same_name, hard_link, symlink, a_data_file):
+            with self.subTest(case.__name__), tempfile.TemporaryDirectory() as (
+                directory
+            ):
+                a, b = self._owned(directory, "a"), self._owned(directory, "b")
+                pte = os.path.join(directory, "model.pte")
+                with open(pte, "wb") as f:
+                    f.write(b"old")
+                tags = case(directory, pte, b) or {"weights": b}
+                et = self._program(a, **tags)
+                old = self._read(pte)
+                with self.assertRaises(ValueError):
+                    save_pte_program(et, pte, directory, consume=True)
+                self.assertEqual(old, self._read(pte))
+                self.assertEqual(b"a" * 1024, a.to_bytes())
+                self.assertEqual(b"b" * 1024, b.to_bytes())
+                # A plain save runs none of these checks, so it writes both outputs
+                # into one file, one after the other.
+                if case is same_name:
+                    save_pte_program(et, pte, directory)
+
+    @_linux_only
+    def test_consume_writes_outputs_whose_names_differ_only_in_case(self):
+        with tempfile.TemporaryDirectory() as directory:
+            probe = os.path.join(directory, "Probe")
+            open(probe, "wb").close()
+            if os.path.exists(probe.lower()):
+                self.skipTest("this file system ignores case")
+            a, b = self._owned(directory, "a"), self._owned(directory, "b")
+            et = self._program(Weights=a, weights=b)
+            et.save(
+                os.path.join(directory, "model.pte"), data_dir=directory, consume=True
+            )
+            for name, content in (("Weights", b"a"), ("weights", b"b")):
+                ptd = os.path.join(directory, f"{name}.ptd")
+                self.assertEqual(_HEADER + content * 1024, self._read(ptd))
+
+    def test_a_save_skips_data_whose_file_is_gone(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pte, ptd = self._owned(directory, "pte"), self._owned(directory, "ptd")
+            et = self._program(pte, data=ptd)
+            ptd.close()
+            path = os.path.join(directory, "model.pte")
+            et.save(path, consume=True)
+            self.assertEqual(_HEADER + b"pte" * 1024, self._read(path))
+
+    @_linux_only
+    def test_a_consuming_save_syncs_every_output_before_the_first_cut(self):
+        with tempfile.TemporaryDirectory() as directory:
+            empty = self._owned(directory, "empty", b"")
+            a, b = self._owned(directory, "a"), self._owned(directory, "b")
+            et = self._program(empty, a, data=b)
+            pte = os.path.join(directory, "model.pte")
+            synced = []
+
+            def sync(fd):
+                name = os.path.basename(os.readlink(f"/proc/self/fd/{fd}"))
+                identifier = self._read(os.path.join(directory, name))[4:8]
+                sizes = [os.path.getsize(data.path) for data in (a, b)]
+                synced.append((name, identifier, sizes))
+
+            with patch.object(os, "fsync", sync):
+                et.save(pte, data_dir=directory, consume=True)
+            full, unset, set_ = len(a), bytes(4), _HEADER[4:8]
+            self.assertEqual(
+                [
+                    # Every output, before any data moves.
+                    ("model.pte", unset, [full, full]),
+                    ("data.ptd", unset, [full, full]),
+                    # Before the first cut, after the moves and after the identifier.
+                    ("model.pte", unset, [full, full]),
+                    ("model.pte", unset, [0, full]),
+                    ("model.pte", set_, [0, full]),
+                    ("data.ptd", unset, [0, full]),
+                    ("data.ptd", unset, [0, 0]),
+                    ("data.ptd", set_, [0, 0]),
+                ],
+                synced,
+            )
+
+    @_linux_only
+    def test_a_move_cuts_each_chunk_once_it_is_in_the_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            # The blocks at the ends of a chunk can add up to 2 blocks, which stay
+            # under the second chunk that the bound allows while a chunk is 16 blocks
+            # or more.
+            chunk = max(1 << 16, 16 * os.statvfs(directory).f_frsize)
+            content = os.urandom(16 * chunk + 100)
+            data = self._owned(directory, content=content)
+            pte = os.path.join(directory, "model.pte")
+            cuts = []
+            read = self._read
+
+            class Source(io.BufferedRandom):
+                def truncate(self, size=None):
+                    moved = read(pte)[len(_HEADER) + size : len(_HEADER) + len(content)]
+                    used = sum(os.stat(p).st_blocks * 512 for p in (pte, data.path))
+                    cuts.append((size, moved == content[size:], used))
+                    return super().truncate(size)
+
+            real_open = open
+
+            def source_open(path, mode="r", *args, opener=None, **kwargs):
+                if mode == "r+b":
+                    return Source(io.FileIO(path, "r+", opener=opener))
+                return real_open(path, mode, *args, opener=opener, **kwargs)
+
+            with patch.object(FileBackedData, "_COPY_CHUNK_SIZE", chunk), patch.object(
+                _cord, "open", source_open, create=True
+            ):
+                self._program(data).save(pte, consume=True)
+            self.assertEqual(_HEADER + content, self._read(pte))
+            sizes = [len(content) - chunk * i for i in range(1, 17)] + [0]
+            self.assertEqual([(size, True) for size in sizes], [c[:2] for c in cuts])
+            if _holes_stay_free(directory, len(content)):
+                # Too much at the first cut means the holes in the output were filled,
+                # and at the last one that the cut blocks were not given back.
+                self.assertLessEqual(max(c[2] for c in cuts), len(content) + 2 * chunk)
 
     def test__transform_override_verifiers(self):
         """Test that _transform can override verifiers in the exported program."""

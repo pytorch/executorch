@@ -6,16 +6,31 @@
 # LICENSE file in the root directory of this source tree.
 
 # pyre-strict
+import contextlib
 import copy
+import errno
 import io
 import logging
 import os
-from collections import defaultdict
-from typing import Any, Dict, List, Optional, Sequence, Set, TextIO, Type, Union
+import stat
+from collections import Counter, defaultdict
+from typing import (
+    Any,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Sequence,
+    Set,
+    TextIO,
+    Tuple,
+    Type,
+    Union,
+)
 
 import torch
 import torch._export
-from executorch.exir._serialize._cord import Cord
+from executorch.exir._serialize._cord import _lock_output, Cord, FileBackedData
 from executorch.exir._serialize._named_data_store import (
     NamedDataStore,
     NamedDataStoreOutput,
@@ -1945,6 +1960,47 @@ class EdgeProgramManager:
         return et_pm
 
 
+def _files_held_by(etrecord: Any) -> Set[Tuple[int, int]]:
+    """The device and inode of each file that saving `etrecord` reads: the files of the
+    named data of the lowered modules in its programs, skipping files that are gone.
+    The programs that `generate_etrecord=True` records are copies made before lowering,
+    so they hold no data from that lowering."""
+    edge = etrecord.edge_dialect_program
+    programs = [
+        etrecord.exported_program,
+        *(edge.values() if isinstance(edge, dict) else [edge]),
+        *(etrecord.graph_map or {}).values(),
+    ]
+    held: Set[Tuple[int, int]] = set()
+    while programs:
+        program = programs.pop()
+        if program is None:
+            continue
+        for module in program.graph_module.modules():
+            if is_lowered_module(module):
+                programs.append(module.original_module)
+                if module.named_data_store_output is not None:
+                    for buffer in module.named_data_store_output.buffers:
+                        if isinstance(buffer, FileBackedData):
+                            with contextlib.suppress(FileNotFoundError):
+                                held_stat = os.stat(buffer.path)
+                                held.add((held_stat.st_dev, held_stat.st_ino))
+    return held
+
+
+def _note_if_data_moved(
+    error: BaseException, cords: Sequence[Cord], unfinished: Sequence[str]
+) -> None:
+    if any(data.moved for cord in cords for data in cord.file_backed_buffers()):
+        note = (
+            "Data may have moved out of its files. If so, the program can't be saved "
+            "again: export it again."
+        )
+        if unfinished:
+            note = f"Not finished, must not be used: {', '.join(unfinished)}. " + note
+        error.add_note(note)
+
+
 class ExecutorchProgramManager:
     """
     Package of one or more `ExportedPrograms` in Execution dialect. Designed to simplify
@@ -2092,6 +2148,9 @@ class ExecutorchProgramManager:
         Note that the call to `buffer` may allocate a very large amount of
         contiguous memory, depending on the model size. If writing to a file,
         use `write_to_file` which won't incur additional copies.
+
+        Raises RuntimeError if a consuming `save` moved the data, unless `buffer` was
+        read before that save.
         """
         # TODO(T181494963): update pybinding to remove buffer cache, which can consume large
         # amounts of memory longer than necessary.
@@ -2119,32 +2178,227 @@ class ExecutorchProgramManager:
         Writes the serialized ExecuTorch binary to the file at `open_file`. Prefer to use this over
         `buffer`, as it writes to file without copying into a contiguous block of memory first,
         reducing the peak memory usage.
+
+        Raises RuntimeError if a consuming `save` moved the data. Don't open the output
+        of a consuming save with "wb" to pass it here: that empties the only copy of the
+        data before this raises.
         """
         self._pte_data.write_to_file(open_file)
 
     def write_tensor_data_to_file(self, outdir) -> None:
         """
         Writes the serialized ExecuTorch data files to the directory at `outdir`.
+        Raises like a plain `save`. To move data into the data files, use `save`
+        with `data_dir` and `consume`.
         """
         assert self._tensor_data is not None
-        for filename, cord in self._tensor_data.items():
-            if not filename.endswith(".ptd"):
-                filename += ".ptd"
-            with open(os.path.join(outdir, f"{filename}"), "wb") as f:
+        _check_sizes(self._tensor_data.values())
+        for filename, cord in self._data_files(outdir):
+            with open(filename, "wb") as f:
                 logging.info(f"Writing data file to {filename}")
                 cord.write_to_file(f)
 
-    def save(self, path: str) -> None:
+    def save(
+        self, path: str, *, data_dir: Optional[str] = None, consume: bool = False
+    ) -> None:
         """
         Saves the serialized ExecuTorch binary to the file at `path`.
 
+        Args:
+            path: The file to write. Must end with ".pte".
+            data_dir: If set, also write the data files of the program into this
+                directory, as `write_tensor_data_to_file` does.
+            consume: Move data that the program keeps in files it owns, such as large
+                delegate payloads, into the outputs instead of copying it, so it is
+                not on disk twice. Data moves only on Linux, and only into a regular
+                file on the same file system. Other data, and data that the ETRecord
+                of this program holds, is copied with a warning.
+
+                Every output is opened and checked, and everything that does not move
+                is written and synced, before any data moves. So an output that can't
+                be opened, a disk that is already full or a file size limit fails
+                before that, and a failed check leaves every existing output as it
+                was. Pass `data_dir` to get this for the data files too.
+
+                Moved data is gone from every program that shares it, such as the
+                `EdgeProgramManager` it was lowered from and its deep copies, so call
+                the `generate_etrecord` function before a consuming save. A save that
+                fails once data may have moved can't be undone: a note on the error
+                names the outputs that must not be used, and the program has to be
+                exported again. A plain save takes no lock, so don't run one alongside
+                a consuming save into the same outputs: it can empty an output that
+                holds the only copy of moved data.
+
         Raises:
-            ValueError: `path` does not end with ".pte".
-            OSError: The write failed.
+            ValueError: `path` does not end with ".pte", or, with `consume`, an
+                output is the same file as another output or as data of the program,
+                or the file of some data to move changed after it was checked.
+            RuntimeError: Data to write changed size, for example because a consuming
+                save moved it, or, with `consume`, another consuming save is writing
+                an output or moving the data.
+            OSError: The write failed, or the file of some data to write is gone.
         """
         if path[-4:] != ".pte":
             logging.error(f"Path {path} does not end with .pte")
             raise ValueError(f"Path {path} does not end with .pte")
-        with open(path, "wb") as file:
-            self.write_to_file(file)
+        if consume:
+            outputs = [(path, self._pte_data)]
+            if data_dir is not None:
+                outputs += self._data_files(data_dir)
+            self._write_consuming(outputs)
+        else:
+            written = [self._pte_data]
+            if data_dir is not None:
+                written += self._tensor_data.values()
+            _check_sizes(written)
+            with open(path, "wb") as file:
+                self.write_to_file(file)
+            if data_dir is not None:
+                self.write_tensor_data_to_file(data_dir)
         logging.info(f"Saved exported program to {path}")
+
+    def _write_consuming(self, outputs: Sequence[Tuple[str, Cord]]) -> None:
+        """Write each Cord to its path, moving the data that can move. Every output
+        and every file to move is opened, locked and checked before any output is
+        emptied."""
+        cords = [cord for _, cord in outputs]
+        _check_sizes(cords)
+        stats = self._data_stats()
+        uses = Counter((s.st_dev, s.st_ino) for s in stats)
+        held = set() if self._etrecord is None else _files_held_by(self._etrecord)
+        unfinished: List[str] = []
+        try:
+            with contextlib.ExitStack() as stack:
+                files = _open_outputs(stack, [path for path, _ in outputs], stats)
+                # Again, since a save that finished after the first check may have
+                # moved this data into an output.
+                _check_sizes(cords)
+                moves = [
+                    self._data_to_move(path, file, cord, uses, held)
+                    for (path, cord), file in zip(outputs, files)
+                ]
+                sources = {
+                    data: stack.enter_context(data._open_source())
+                    for move in moves
+                    for data in move
+                }
+                regular = [stat.S_ISREG(os.fstat(f.fileno()).st_mode) for f in files]
+                for (path, cord), file, move, is_file in zip(
+                    outputs, files, moves, regular
+                ):
+                    if is_file:
+                        file.truncate()
+                    logging.info(f"Writing {path}")
+                    if move:
+                        cord._write_unmoved(file, move)
+                    else:
+                        cord.write_to_file(file)
+                if not sources:
+                    return
+                # So a late write error in any output fails before data moves.
+                for file, is_file in zip(files, regular):
+                    file.flush()
+                    if is_file:
+                        os.fsync(file.fileno())
+                unfinished = [path for (path, _), move in zip(outputs, moves) if move]
+                for (path, cord), file, move in zip(outputs, files, moves):
+                    if move:
+                        cord._move_into(file, {data: sources[data] for data in move})
+                        unfinished.remove(path)
+        except BaseException as e:
+            if isinstance(e, OSError) and e.errno == errno.EMFILE:
+                e.add_note(
+                    "A consuming save keeps each file it moves open until it ends. "
+                    "Raise the limit on open files, for example with `ulimit -n`, or "
+                    "save without consume."
+                )
+            _note_if_data_moved(e, cords, unfinished)
+            raise
+
+    def _data_files(self, outdir: str) -> List[Tuple[str, Cord]]:
+        return [
+            (
+                os.path.join(outdir, name if name.endswith(".ptd") else f"{name}.ptd"),
+                cord,
+            )
+            for name, cord in self._tensor_data.items()
+        ]
+
+    def _data_stats(self) -> List[os.stat_result]:
+        """Stat the file of each use of file-backed data in the program, skipping files
+        that are gone."""
+        stats: List[os.stat_result] = []
+        for cord in [self._pte_data, *self._tensor_data.values()]:
+            for data in cord.file_backed_buffers():
+                with contextlib.suppress(FileNotFoundError):
+                    stats.append(os.stat(data.path))
+        return stats
+
+    def _data_to_move(
+        self,
+        path: str,
+        output: io.BufferedIOBase,
+        cord: Cord,
+        uses: Counter[Tuple[int, int]],
+        held: Set[Tuple[int, int]],
+    ) -> Set[FileBackedData]:
+        """The data in `cord` that can move into `output`, the file at `path`, given how
+        many times the program uses each file and the files its ETRecord holds. Logs a
+        warning that names the data that is copied instead."""
+        buffers = set(cord.file_backed_buffers())
+        move: Set[FileBackedData] = set()
+        output_stat = os.fstat(output.fileno())
+        # A move seeks in the output and writes the file identifier last.
+        if stat.S_ISREG(output_stat.st_mode) and cord._has_identifier():
+            # Across file systems, a move saves no space where the output goes.
+            move = {
+                data
+                for data in buffers
+                if data._can_move()
+                and (source := data._checked_stat()).st_dev == output_stat.st_dev
+                and uses[source.st_dev, source.st_ino] == 1
+                and (source.st_dev, source.st_ino) not in held
+            }
+        if copied := buffers - move:
+            logging.warning(
+                f"Copying {', '.join(sorted(data.path for data in copied))} into "
+                f"{path} instead of moving. Data moves only into a regular file, on "
+                "Linux, and only out of a writable file that the program owns, that "
+                "is not a link, has one name and can be locked, that it uses once, "
+                "that no earlier save started to cut, that its ETRecord does not hold "
+                "and that is on the same file system as the output."
+            )
+        return move
+
+
+def _open_outputs(
+    stack: contextlib.ExitStack, paths: Sequence[str], data: Sequence[os.stat_result]
+) -> List[io.BufferedWriter]:
+    """Open and lock each of `paths` to write, without emptying it, closing it when
+    `stack` exits. Raises ValueError if one is the same file as another, or as the
+    file of some `data`, before it is locked."""
+    files: List[io.BufferedWriter] = []
+    for path in paths:
+        file = stack.enter_context(
+            open(
+                path,
+                "wb",
+                opener=lambda p, flags: os.open(p, flags & ~os.O_TRUNC, 0o666),
+            )
+        )
+        opened = os.fstat(file.fileno())
+        if any(os.path.samestat(opened, other) for other in data):
+            raise ValueError(f"{path} is a file that holds data of the program")
+        if any(os.path.samestat(opened, os.fstat(f.fileno())) for f in files):
+            raise ValueError(f"{path} is the same file as another output")
+        _lock_output(file, path)
+        files.append(file)
+    return files
+
+
+def _check_sizes(cords: Iterable[Cord]) -> None:
+    """Raise if data in `cords` changed size, as it does after a consuming save moved
+    it."""
+    for cord in cords:
+        for data in cord.file_backed_buffers():
+            data._checked_stat()
