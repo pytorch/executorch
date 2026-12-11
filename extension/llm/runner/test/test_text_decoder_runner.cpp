@@ -9,6 +9,7 @@
  */
 
 #include <executorch/extension/llm/runner/io_manager/io_manager.h>
+#include <executorch/extension/llm/runner/multimodal_decoder_runner.h>
 #include <executorch/extension/llm/runner/text_decoder_runner.h>
 #include <executorch/extension/module/module.h>
 #include <executorch/extension/tensor/tensor.h>
@@ -16,6 +17,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <cstdlib>
+#include <limits>
 
 using namespace ::testing;
 using executorch::extension::Module;
@@ -28,6 +30,16 @@ namespace {
 class MockModule : public Module {
  public:
   MockModule() : Module("") {}
+};
+
+class TokenInputModule : public Module {
+ public:
+  explicit TokenInputModule(const std::string& path) : Module(path) {}
+  MOCK_METHOD(
+      executorch::runtime::Result<std::vector<executorch::runtime::EValue>>,
+      execute,
+      (const std::string&, const std::vector<executorch::runtime::EValue>&),
+      (override));
 };
 
 class TextDecoderRunnerTest : public Test {
@@ -48,6 +60,187 @@ class TextDecoderRunnerTest : public Test {
 // Test that method_name defaults to "forward"
 TEST_F(TextDecoderRunnerTest, MethodNameDefaultsToForward) {
   EXPECT_EQ(runner_->method_name(), "forward");
+}
+
+TEST_F(TextDecoderRunnerTest, StaticInt32AcceptsTypedPrefixes) {
+  const char* path = std::getenv("ET_STATIC_INT32_MODEL");
+  if (!path) {
+    GTEST_SKIP() << "Set ET_STATIC_INT32_MODEL to the generated test fixture";
+  }
+  Module module(path);
+  IOManager io(module);
+  TextDecoderRunner runner(&module, &io, "forward", nullptr, nullptr, false);
+  auto dtype = runner.token_input_scalar_type();
+  ASSERT_TRUE(dtype.ok());
+  EXPECT_EQ(dtype.get(), executorch::aten::ScalarType::Int);
+  for (int size : {1, 2, 4}) {
+    auto tokens = executorch::extension::make_tensor_ptr(
+        {1, size}, std::vector<int32_t>(size, 11));
+    auto result = runner.step(tokens, 0);
+    ASSERT_TRUE(result.ok());
+    ASSERT_EQ(result->dim(), 2);
+    ASSERT_EQ(result->size(1), 3);
+    const auto* data = result->const_data_ptr<float>();
+    EXPECT_EQ(data[0], 11.0f);
+    EXPECT_EQ(data[1], 12.0f);
+    EXPECT_EQ(data[2], 13.0f);
+  }
+  auto wrong_type =
+      executorch::extension::make_tensor_ptr({1, 1}, std::vector<int64_t>{11});
+  EXPECT_EQ(runner.step(wrong_type, 0).error(), Error::InvalidArgument);
+  auto too_long = executorch::extension::make_tensor_ptr(
+      {1, 5}, std::vector<int32_t>(5, 11));
+  EXPECT_EQ(runner.step(too_long, 0).error(), Error::InvalidArgument);
+}
+
+TEST_F(TextDecoderRunnerTest, StaticInt64AcceptsTypedPrefixes) {
+  const char* path = std::getenv("ET_STATIC_INT64_MODEL");
+  if (!path) {
+    GTEST_SKIP() << "Set ET_STATIC_INT64_MODEL to the generated test fixture";
+  }
+  Module module(path);
+  IOManager io(module);
+  TextDecoderRunner runner(&module, &io, "forward", nullptr, nullptr, false);
+  auto dtype = runner.token_input_scalar_type();
+  ASSERT_TRUE(dtype.ok());
+  EXPECT_EQ(dtype.get(), executorch::aten::ScalarType::Long);
+  for (int size : {1, 2, 4}) {
+    auto tokens = executorch::extension::make_tensor_ptr(
+        {1, size}, std::vector<int64_t>(size, 11));
+    auto result = runner.step(tokens, 0);
+    ASSERT_TRUE(result.ok());
+    ASSERT_EQ(result->dim(), 2);
+    ASSERT_EQ(result->size(1), 3);
+    const auto* data = result->const_data_ptr<float>();
+    EXPECT_EQ(data[0], 11.0f);
+    EXPECT_EQ(data[1], 12.0f);
+    EXPECT_EQ(data[2], 13.0f);
+  }
+  auto wrong_type =
+      executorch::extension::make_tensor_ptr({1, 1}, std::vector<int32_t>{11});
+  EXPECT_EQ(runner.step(wrong_type, 0).error(), Error::InvalidArgument);
+}
+
+TEST_F(TextDecoderRunnerTest, Int32KvAcceptsTypedTokensAndPositions) {
+  const char* path = std::getenv("ET_KV_INT32_MODEL");
+  if (!path) {
+    GTEST_SKIP() << "Set ET_KV_INT32_MODEL to the generated test fixture";
+  }
+  Module module(path);
+  IOManager io(module);
+  TextDecoderRunner runner(&module, &io);
+  auto tokens =
+      executorch::extension::make_tensor_ptr({1, 1}, std::vector<int32_t>{11});
+  auto result = runner.step(tokens, 3);
+  ASSERT_TRUE(result.ok());
+  const auto* data = result->const_data_ptr<float>();
+  EXPECT_EQ(data[0], 11.0f);
+  EXPECT_EQ(data[1], 3.0f);
+  EXPECT_EQ(data[2], 14.0f);
+  auto int32_tokens =
+      executorch::extension::make_tensor_ptr({1, 1}, std::vector<int32_t>{12});
+  auto int32_result = runner.step(int32_tokens, 4);
+  ASSERT_TRUE(int32_result.ok());
+  data = int32_result->const_data_ptr<float>();
+  EXPECT_EQ(data[0], 12.0f);
+  EXPECT_EQ(data[1], 4.0f);
+  EXPECT_EQ(data[2], 16.0f);
+  EXPECT_EQ(
+      runner
+          .step(
+              tokens,
+              static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 1)
+          .error(),
+      Error::InvalidArgument);
+  tokens = executorch::extension::make_tensor_ptr(
+      {1, 1},
+      std::vector<int64_t>{
+          static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 1});
+  EXPECT_EQ(runner.step(tokens, 0).error(), Error::InvalidArgument);
+}
+
+TEST_F(TextDecoderRunnerTest, Int64KvAcceptsTypedTokensAndPositions) {
+  const char* path = std::getenv("ET_KV_INT64_MODEL");
+  if (!path) {
+    GTEST_SKIP() << "Set ET_KV_INT64_MODEL to the generated test fixture";
+  }
+  Module module(path);
+  IOManager io(module);
+  TextDecoderRunner runner(&module, &io);
+  auto tokens =
+      executorch::extension::make_tensor_ptr({1, 1}, std::vector<int64_t>{11});
+  auto result = runner.step(tokens, 3);
+  ASSERT_TRUE(result.ok());
+  const auto* data = result->const_data_ptr<float>();
+  EXPECT_EQ(data[0], 11.0f);
+  EXPECT_EQ(data[1], 3.0f);
+  EXPECT_EQ(data[2], 14.0f);
+  auto wrong_type =
+      executorch::extension::make_tensor_ptr({1, 1}, std::vector<int32_t>{11});
+  EXPECT_EQ(runner.step(wrong_type, 0).error(), Error::InvalidArgument);
+}
+
+TEST_F(TextDecoderRunnerTest, MultimodalReadsTokenEmbeddingInputType) {
+  for (bool use_int32 : {false, true}) {
+    const char* path = std::getenv(
+        use_int32 ? "ET_MULTIMODAL_INT32_MODEL" : "ET_MULTIMODAL_INT64_MODEL");
+    if (!path) {
+      GTEST_SKIP() << "Generate the multimodal token fixtures";
+    }
+    Module module(path);
+    IOManager io(module);
+    executorch::extension::llm::MultimodalDecoderRunner runner(&module, &io);
+    auto methods = module.method_names();
+    ASSERT_TRUE(methods.ok());
+    EXPECT_EQ(methods->count("forward"), 0);
+    auto dtype = runner.token_input_scalar_type();
+    ASSERT_TRUE(dtype.ok());
+    EXPECT_EQ(
+        dtype.get(),
+        use_int32 ? executorch::aten::ScalarType::Int
+                  : executorch::aten::ScalarType::Long);
+  }
+}
+
+TEST_F(TextDecoderRunnerTest, UnpaddedTokenInputsAreNotCopied) {
+  for (const char* fixture :
+       {"ET_KV_INT32_MODEL",
+        "ET_KV_INT64_MODEL",
+        "ET_STATIC_INT32_MODEL",
+        "ET_STATIC_INT64_MODEL"}) {
+    const char* path = std::getenv(fixture);
+    if (!path) {
+      GTEST_SKIP() << "Generate the typed token fixtures";
+    }
+    for (bool dynamic : {false, true}) {
+      SCOPED_TRACE(fixture);
+      SCOPED_TRACE(dynamic);
+      TokenInputModule module(path);
+      IOManager io(module);
+      TextDecoderRunner runner(
+          &module, &io, "forward", nullptr, nullptr, dynamic);
+      auto meta = module.method_meta("forward");
+      ASSERT_TRUE(meta.ok());
+      auto input = meta->input_tensor_meta(0);
+      ASSERT_TRUE(input.ok());
+      auto length = input->sizes()[1];
+      auto tokens = input->scalar_type() == executorch::aten::ScalarType::Int
+          ? executorch::extension::make_tensor_ptr(
+                {1, length}, std::vector<int32_t>(length, 11))
+          : executorch::extension::make_tensor_ptr(
+                {1, length}, std::vector<int64_t>(length, 11));
+      EXPECT_CALL(module, execute("forward", _))
+          .WillOnce(
+              [&](const std::string& name,
+                  const std::vector<executorch::runtime::EValue>& inputs) {
+                EXPECT_EQ(
+                    inputs[0].toTensor().const_data_ptr(),
+                    tokens->const_data_ptr());
+                return module.Module::execute(name, inputs);
+              });
+      ASSERT_TRUE(runner.step(tokens, 0).ok());
+    }
+  }
 }
 
 // Test that method_name can be set to a custom value
@@ -329,7 +522,7 @@ TEST_F(TextDecoderRunnerTest, StaticNonKVShortPrompt) {
   ASSERT_EQ(runner.load(), Error::Ok);
 
   auto tokens = executorch::extension::make_tensor_ptr(
-      {1, 2}, std::vector<int64_t>{7, 8});
+      {1, 2}, std::vector<int32_t>{7, 8});
   auto result = runner.step(tokens, 0);
   ASSERT_TRUE(result.ok()) << static_cast<int>(result.error());
   ASSERT_EQ(result->dim(), 2);

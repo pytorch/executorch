@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -15,6 +16,7 @@
 #include <time.h>
 #include <algorithm>
 #include <cctype>
+#include <limits>
 #include <string>
 #include <vector>
 #if defined(__linux__) || defined(__ANDROID__) || defined(__unix__)
@@ -292,6 +294,21 @@ inline runtime::Result<TensorPtr> populate_start_pos_or_cache_position(
   auto second_input_info = std::move(*second_input_info_result);
   auto second_input_sizes = second_input_info.sizes();
   auto numel = second_input_sizes[0];
+
+  if (second_input_info.scalar_type() == executorch::aten::ScalarType::Int) {
+    const int count = numel > 1 ? seq_len : 1;
+    ET_CHECK_OR_RETURN_ERROR(
+        count > 0 && start_pos >= 0 &&
+            start_pos <= std::numeric_limits<int32_t>::max() - (count - 1),
+        InvalidArgument,
+        "Cache positions cannot be represented as int32");
+    std::vector<int32_t> positions(count);
+    for (int i = 0; i < count; ++i) {
+      positions[i] = static_cast<int32_t>(start_pos + i);
+    }
+    return ::executorch::extension::make_tensor_ptr(
+        {count}, std::move(positions));
+  }
 
   TensorPtr start_pos_tensor;
   if (numel > 1) {

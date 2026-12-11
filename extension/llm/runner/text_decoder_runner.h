@@ -35,7 +35,7 @@ class ET_EXPERIMENTAL TextDecoderRunner {
 
   /**
    * Run LLM text decoder with inputs to generate next token.
-   * @param input The input to the LLM Module.
+   * @param input Token IDs in the model's INT32 or INT64 input type.
    * @param start_pos The starting position in KV cache of the input in the LLM
    * Module.
    * @return The output of the LLM Module. This will be a tensor of logits.
@@ -43,6 +43,10 @@ class ET_EXPERIMENTAL TextDecoderRunner {
   virtual ::executorch::runtime::Result<executorch::aten::Tensor> step(
       TensorPtr& input,
       int64_t start_pos);
+
+  /// Return the scalar type of the model's token input (input 0).
+  virtual ::executorch::runtime::Result<executorch::aten::ScalarType>
+  token_input_scalar_type() const;
 
   /**
    * Load the Module for text decode purpose.

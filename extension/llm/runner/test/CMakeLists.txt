@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -83,6 +84,38 @@ et_cxx_test(
 )
 add_dependencies(test_runner generated_model_metadata_test_files)
 set_property(TEST test_runner PROPERTY ENVIRONMENT ${_metadata_environment})
+set(_int32_pte_files
+    "${CMAKE_CURRENT_BINARY_DIR}/static_int32.pte"
+    "${CMAKE_CURRENT_BINARY_DIR}/kv_int32.pte"
+    "${CMAKE_CURRENT_BINARY_DIR}/static_int64.pte"
+    "${CMAKE_CURRENT_BINARY_DIR}/kv_int64.pte"
+    "${CMAKE_CURRENT_BINARY_DIR}/multimodal_int32.pte"
+    "${CMAKE_CURRENT_BINARY_DIR}/multimodal_int64.pte"
+)
+add_custom_command(
+  OUTPUT ${_int32_pte_files}
+  COMMAND
+    ${PYTHON_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/export_int32_runner_models.py --outdir
+    ${CMAKE_CURRENT_BINARY_DIR}
+  WORKING_DIRECTORY ${EXECUTORCH_ROOT}
+  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/export_int32_runner_models.py
+)
+add_custom_target(generated_int32_runner_models DEPENDS ${_int32_pte_files})
+add_dependencies(test_runner generated_int32_runner_models)
+
+set_property(
+  TEST test_runner
+  APPEND
+  PROPERTY
+    ENVIRONMENT
+    "ET_STATIC_INT32_MODEL=${CMAKE_CURRENT_BINARY_DIR}/static_int32.pte"
+    "ET_KV_INT32_MODEL=${CMAKE_CURRENT_BINARY_DIR}/kv_int32.pte"
+    "ET_STATIC_INT64_MODEL=${CMAKE_CURRENT_BINARY_DIR}/static_int64.pte"
+    "ET_KV_INT64_MODEL=${CMAKE_CURRENT_BINARY_DIR}/kv_int64.pte"
+    "ET_MULTIMODAL_INT32_MODEL=${CMAKE_CURRENT_BINARY_DIR}/multimodal_int32.pte"
+    "ET_MULTIMODAL_INT64_MODEL=${CMAKE_CURRENT_BINARY_DIR}/multimodal_int64.pte"
+)
 
 # Override sanitizer to this issue:
 # https://github.com/abseil/abseil-cpp/issues/841 Root issue:
