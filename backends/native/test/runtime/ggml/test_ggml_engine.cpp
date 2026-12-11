@@ -4731,12 +4731,13 @@ struct TempPath {
 // `payload`, written to `path` and mapped, its payload starting
 // `misalignment` bytes past a multiple of 64 in the file, and so in the
 // page-aligned mapping.
-std::shared_ptr<const Package> make_mapped_package(
+Package load_mapped_package(
     const std::filesystem::path& path,
     const std::vector<uint8_t>& program_bytes,
     std::string header,
     ByteSpan payload,
-    size_t misalignment) {
+    size_t misalignment,
+    const std::string& metadata = "") {
   // The safetensors member comes first, so its payload starts right after the
   // local header, name, size prefix and JSON header.
   const size_t payload_offset =
@@ -4745,15 +4746,31 @@ std::shared_ptr<const Package> make_mapped_package(
   std::vector<uint8_t> safetensors =
       testing::make_safetensors(header, payload.size());
   std::ranges::copy(payload, safetensors.end() - payload.size());
-  const std::vector<uint8_t> zip = testing::make_zip({
+  std::vector<testing::StoredMember> members = {
       {kSafeTensorsEntry, std::move(safetensors)},
       {kProgramEntry, program_bytes},
-  });
+  };
+  if (!metadata.empty()) {
+    members.push_back(
+        {kMetadataEntry,
+         std::vector<uint8_t>(metadata.begin(), metadata.end())});
+  }
+  const std::vector<uint8_t> zip = testing::make_zip(members);
   std::ofstream(path, std::ios::binary)
       .write(
           reinterpret_cast<const char*>(zip.data()),
           static_cast<std::streamsize>(zip.size()));
-  return std::make_shared<const Package>(Package::load(path.string()));
+  return Package::load(path.string());
+}
+
+std::shared_ptr<const Package> make_mapped_package(
+    const std::filesystem::path& path,
+    const std::vector<uint8_t>& program_bytes,
+    std::string header,
+    ByteSpan payload,
+    size_t misalignment) {
+  return std::make_shared<const Package>(load_mapped_package(
+      path, program_bytes, std::move(header), payload, misalignment));
 }
 
 template <typename T>
@@ -5799,6 +5816,68 @@ TEST(GgmlEngineTest, CpuConstantsStayInPlaceInAMappedPackage) {
         misalignment == 0 ? 0 : kTableBytes);
     EXPECT_EQ(context->heap_copied_constant_bytes(), 0);
   }
+}
+
+// On the CPU, an imported constant stays in place in its base's mapping, and
+// the importing package's own constants in its mapping: the context loads
+// neither and computes what one package storing both computes.
+TEST(GgmlEngineTest, CpuImportsStayInPlaceInTheBasesMapping) {
+  TestProgram builder;
+  builder.input("tokens", fbs::ScalarType::LONG, {1, 3});
+  builder.float_constant("table", {5, 4});
+  builder.float_constant("bias", {1, 3, 4});
+  builder.call(
+      "embedded",
+      "torch.ops.aten.embedding.default",
+      {{"weight", std::string("table")}, {"indices", std::string("tokens")}},
+      fbs::ScalarType::FLOAT,
+      {1, 3, 4});
+  builder.call(
+      "out",
+      "torch.ops.aten.add.Tensor",
+      {{"self", std::string("embedded")}, {"other", std::string("bias")}},
+      fbs::ScalarType::FLOAT,
+      {1, 3, 4});
+  const std::vector<uint8_t> program = builder.finish("out");
+  const std::vector<float> table = iota_floats(20, 0.5f);
+  const std::vector<float> bias = iota_floats(12, -3.0f);
+  const std::vector<int64_t> tokens = {4, 0, 2};
+  const auto run = [&tokens](EngineExecutable& executable) {
+    executable.set_input(0, tokens.data(), tokens.size(), ScalarType::Long);
+    executable.execute();
+    std::vector<float> out(12);
+    executable.get_output(0, out.data(), out.size(), ScalarType::Float);
+    return out;
+  };
+  auto host = GgmlEngineHost::create();
+  auto both = make_float_constant_context(
+      *host, program, {{"table", "5,4", table}, {"bias", "1,3,4", bias}});
+  const std::vector<float> want = run(*both->compile("forward"));
+
+  const std::string stem =
+      ::testing::TempDir() + "import_" + std::to_string(::getpid()) + "_";
+  const TempPath base_file{stem + "base.ptn"};
+  const TempPath draft_file{stem + "draft.ptn"};
+  const auto base = make_mapped_package(
+      base_file.path,
+      program,
+      float_constants_header({{"table", "5,4", table}}),
+      bytes_of(table),
+      0);
+  Package draft = load_mapped_package(
+      draft_file.path,
+      program,
+      float_constants_header({{"bias", "1,3,4", bias}}),
+      bytes_of(bias),
+      0,
+      R"({"import.table":"token_embd.weight"})");
+  draft.bind_import("table", base, "table");
+  auto context = host->create_ggml_context(
+      load_program(program), std::make_shared<const Package>(std::move(draft)));
+  EXPECT_EQ(run(*context->compile("forward")), want);
+  EXPECT_EQ(context->in_place_constant_bytes(), (20 + 12) * sizeof(float));
+  EXPECT_EQ(context->materialized_constant_bytes(), 0);
+  EXPECT_EQ(context->heap_copied_constant_bytes(), 0);
 }
 
 // A buffer a method writes back loads into the context's own memory even when

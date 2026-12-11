@@ -1845,10 +1845,15 @@ class GgmlExecutable final : public EngineExecutable {
     std::unordered_set<ValueId> loaded;
     std::unordered_map<std::string, ggml_tensor*> fresh;
     std::shared_ptr<StateBlock> block;
-    // Constants bound in place in the package, which need no loading.
+    // Constants bound in place in a mapped package, the context's own or the
+    // base of an import, which need no loading: one block per package.
+    struct Placed {
+      std::shared_ptr<StateBlock> block;
+      std::vector<std::pair<ggml_tensor*, ByteSpan>> placements;
+      std::vector<std::pair<std::string, ggml_tensor*>> keys;
+    };
     std::unordered_map<std::string, ggml_tensor*> placed;
-    std::vector<std::pair<ggml_tensor*, ByteSpan>> placements;
-    std::shared_ptr<StateBlock> mapped;
+    std::map<uint64_t, Placed> mapped;
     for (const DataBinding& binding : method_.data_bindings) {
       if (!is_persistent(binding) || is_state(binding)) {
         continue;
@@ -1904,16 +1909,18 @@ class GgmlExecutable final : public EngineExecutable {
       shared.meta = method_.graph.value(binding.value_id).tensor_meta();
       shared.derived = plan.row_scales || plan.scales != nullptr;
       if (std::optional<OwnedBytes> view = in_place_view(binding, plan)) {
-        if (!mapped) {
-          mapped = new_constant_block();
+        Placed& group = mapped[package_.constant_info(binding.key)->package_id];
+        if (!group.block) {
+          group.block = new_constant_block();
         }
         ggml_tensor* tensor =
-            new_tensor(mapped->context.get(), plan.type, plan.sizes);
+            new_tensor(group.block->context.get(), plan.type, plan.sizes);
         ggml_set_name(tensor, binding.key.c_str());
         persistent_.emplace(binding.value_id, tensor);
         placed.emplace(key, tensor);
-        placements.emplace_back(tensor, view->span());
-        mapped->mapped.push_back(std::move(*view));
+        group.placements.emplace_back(tensor, view->span());
+        group.keys.emplace_back(key, tensor);
+        group.block->mapped.push_back(std::move(*view));
         loaded.insert(binding.value_id);
         continue;
       }
@@ -1937,10 +1944,10 @@ class GgmlExecutable final : public EngineExecutable {
         fresh.emplace(scales_key, scales);
       }
     }
-    if (mapped) {
-      place_in_package(*mapped, placements);
-      for (const auto& [key, tensor] : placed) {
-        std::shared_ptr<ggml_tensor> storage(mapped, tensor);
+    for (auto& [package_id, group] : mapped) {
+      place_in_package(*group.block, group.placements);
+      for (const auto& [key, tensor] : group.keys) {
+        std::shared_ptr<ggml_tensor> storage(group.block, tensor);
         state_.constants[key].tensor = storage;
         state_storage_.push_back(std::move(storage));
       }
@@ -3937,7 +3944,8 @@ std::string unshareable_constant(
     const std::string& source_key,
     const Package& package,
     const std::vector<const Method*>& methods,
-    const std::string& local_key) {
+    const std::string& local_key,
+    bool imported) {
   const auto source = shared.constants.find(source_key);
   const std::optional<ConstantInfo> local = package.constant_info(local_key);
   if (source == shared.constants.end()) {
@@ -3972,9 +3980,17 @@ std::string unshareable_constant(
   if (reads == 0) {
     return "no method reads it";
   }
-  // Equal metadata is not equal weights: another checkpoint has the same.
   const std::optional<ConstantInfo> lent =
       shared.package->constant_info(source_key);
+  if (imported) {
+    const std::optional<Package::ImportSource> import =
+        package.import_source(local_key);
+    return import && lent && import->base == shared.package.get() &&
+            import->base->constant_info(import->key)->owner == lent->owner
+        ? ""
+        : "it is not an import of the lent constant";
+  }
+  // Equal metadata is not equal weights: another checkpoint has the same.
   if (!lent || lent->nbytes != local->nbytes) {
     return "their bytes differ";
   }

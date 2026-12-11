@@ -263,9 +263,14 @@ void GgmlEngineContext::share_constants(
       static_cast<const GgmlSharedConstants&>(*candidates.source);
   const bool required = candidates.policy == SharePolicy::kRequired;
   impl_->state.share_required = required;
-  for (const auto& [local_key, source_key] : candidates.keys) {
+  for (const auto& [local_key, source_key, imported] : candidates.keys) {
     std::string refusal = unshareable_constant(
-        shared, source_key, package(), impl_->state.methods, local_key);
+        shared,
+        source_key,
+        package(),
+        impl_->state.methods,
+        local_key,
+        imported);
     // Keys aliasing one stored constant may each name the same source.
     if (refusal.empty()) {
       const GgmlContextState::Lent& lent = shared.constants.at(source_key);
