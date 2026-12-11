@@ -16,6 +16,7 @@ def define_common_targets():
             "//executorch/backends/native/runtime/graph:scalar_type",
             "//executorch/extension/llm/batching:batching",
             "//executorch/extension/llm/batching/speculative:speculative_interface",
+            "//executorch/extension/llm/cache:kv_cache",
             "//executorch/runtime/core:core",
         ],
         deps = [
@@ -24,7 +25,6 @@ def define_common_targets():
             "//executorch/backends/native/runtime:runtime",
             "//executorch/backends/native/runtime/deserialize:package",
             "//executorch/extension/llm/batching:session_table",
-            "//executorch/extension/llm/cache:kv_cache",
             "//executorch/extension/llm/runner:constants",
             "//executorch/extension/tensor:tensor",
             "//executorch/runtime/backend:interface",

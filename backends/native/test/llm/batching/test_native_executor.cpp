@@ -868,8 +868,8 @@ TEST_F(NativeExecutorTest, RepeatedInitializationPreservesTapLayoutAndLogits) {
       static_cast<const ptn::NativeTapRows&>(*before.lease.taps);
   const auto row_elements = layout.row_elements();
   const auto row_count = layout.rows();
-  // The toy model has 64 columns for each of the two requested activations.
-  EXPECT_EQ(row_elements, 128u);
+  // The toy model has 128 columns for each of the two requested activations.
+  EXPECT_EQ(row_elements, 256u);
   ASSERT_TRUE(target.commit(*sid, {}));
   ASSERT_TRUE(target.initialize());
   EXPECT_EQ(target.frontier(*sid), 0);
@@ -987,7 +987,7 @@ TEST_F(NativeExecutorTest, InitializeSettlesWhereTapRowsGo) {
 // map entry belongs to its own input, outputs requested or not.
 TEST_F(NativeExecutorTest, SlicedRowsEachKeepTheirTapRow) {
   namespace spec = batching::speculative;
-  constexpr int64_t kHidden = 64;
+  constexpr int64_t kHidden = 128;
   auto created = ptn::NativeExecutor::create(
       {.model_path = std::getenv("ET_NATIVE_BATCHING_PTN"),
        .make_host = [] { return ptn::GgmlEngineHost::create(); },
@@ -1034,6 +1034,57 @@ TEST_F(NativeExecutorTest, SlicedRowsEachKeepTheirTapRow) {
         row, row + kHidden, [](float x) { return x > 1e-5f || x < -1e-5f; }))
         << "row " << r;
   }
+}
+
+TEST(NativeExecutorCreateTest, ForwardsQuantizedCacheOptions) {
+  namespace cache = executorch::extension::llm::cache;
+  using executorch::runtime::Error;
+  const char* path = std::getenv("ET_NATIVE_BATCHING_PTN");
+  if (path == nullptr) {
+    GTEST_SKIP() << "ET_NATIVE_BATCHING_PTN names no package";
+  }
+  executorch::runtime::runtime_init();
+  ptn::register_ggml_cache_builders();
+  auto& factory = cache::CacheFactory::global();
+  auto received = std::make_shared<std::optional<cache::CacheConfig>>();
+  constexpr char kRecordingBackend[] = "NativeExecutorTestRecordingGgml";
+  ASSERT_EQ(
+      factory.register_builder(
+          kRecordingBackend,
+          cache::kind::kBatched,
+          [received](const auto& geometry, const auto& config) {
+            *received = config;
+            auto built = cache::CacheFactory::global().build(
+                ptn::kGgmlCacheBackendId,
+                cache::kind::kBatched,
+                geometry,
+                config);
+            return built.ok() ? built.get() : nullptr;
+          }),
+      Error::Ok);
+  for (const auto impl :
+       {cache::KVQuantImpl::Auto, cache::KVQuantImpl::Emulated}) {
+    const std::vector layers{cache::KVStorage::FP32, cache::KVStorage::Q4_1};
+    received->reset();
+    auto executor = ptn::NativeExecutor::create(
+        {.model_path = path,
+         .make_host = [] { return ptn::GgmlEngineHost::create(); },
+         .cache_backend_id = kRecordingBackend,
+         .layer_storage = layers,
+         .kv_quant_impl = impl});
+    ASSERT_TRUE(executor.ok()) << static_cast<int>(executor.error());
+    ASSERT_TRUE(received->has_value());
+    EXPECT_EQ(received->value().layer_storage, layers);
+    EXPECT_EQ(received->value().kv_quant_impl, impl);
+    EXPECT_TRUE(executor.get()->initialize());
+  }
+  auto refused = ptn::NativeExecutor::create(
+      {.model_path = path,
+       .make_host = [] { return ptn::GgmlEngineHost::create(); },
+       .cache_backend_id = ptn::kGgmlCacheBackendId,
+       .layer_storage = {
+           cache::KVStorage::FP32, cache::KVStorage::Q4_GS32_ZPF16}});
+  EXPECT_EQ(refused.error(), Error::Internal);
 }
 
 // Two sessions decoded in one batch give each the tokens it gets alone.

@@ -185,7 +185,9 @@ Result<std::unique_ptr<NativeExecutor>> NativeExecutor::create(
         *geometry,
         cache::CacheConfig{
             .capacity = config.max_sessions * state->max_session_tokens,
-            .kv_dtype = static_cast<int>(kv_dtype)});
+            .kv_dtype = static_cast<int>(kv_dtype),
+            .layer_storage = std::move(config.layer_storage),
+            .kv_quant_impl = config.kv_quant_impl});
     if (!built.ok()) {
       ET_LOG(
           Error,

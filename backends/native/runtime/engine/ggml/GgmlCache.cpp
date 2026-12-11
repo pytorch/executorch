@@ -51,7 +51,8 @@ std::vector<GgmlKvPool::LayerType> layer_types(
   std::vector<GgmlKvPool::LayerType> out;
   out.reserve(geometry.layers.size());
   for (size_t i = 0; i < geometry.layers.size(); ++i) {
-    switch (cfg.storage_for(i)) {
+    const auto storage = cfg.storage_for(i);
+    switch (storage) {
       case cache::KVStorage::FP32:
         out.push_back({.storage = floating});
         break;
@@ -63,7 +64,8 @@ std::vector<GgmlKvPool::LayerType> layer_types(
       default:
         throw std::invalid_argument(
             "ggml cache: layer " + std::to_string(i) +
-            " asks for a KV storage the ggml engine cannot store");
+            " requests unsupported KV storage " +
+            cache::kv_storage_traits(storage).value().name);
     }
   }
   const auto packed = std::count_if(out.begin(), out.end(), [](const auto& t) {
