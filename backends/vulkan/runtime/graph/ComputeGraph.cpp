@@ -1293,7 +1293,37 @@ void ComputeGraph::clear_deferred_cmds() {
   deferred_cmd_list_.clear();
 }
 
-void ComputeGraph::prepack() {
+void ComputeGraph::transition_persistent_tensors_to_read() {
+  if (persistent_tensors_.empty()) {
+    return;
+  }
+  auto lock = context_->dispatch_lock();
+  vkapi::PipelineBarrier barrier{};
+  for (const ValueRef ref : persistent_tensors_) {
+    vTensorPtr tensor = get_tensor(ref);
+    if (tensor->has_buffer_storage()) {
+      tensor->buffer(barrier, vkapi::PipelineStage::COMPUTE);
+    } else {
+      tensor->image(barrier, vkapi::PipelineStage::COMPUTE);
+    }
+  }
+  context_->register_barrier(barrier);
+}
+
+void ComputeGraph::prepack(const std::vector<ValueRef>& persistent_tensors) {
+  for (const ValueRef ref : persistent_tensors) {
+    VK_CHECK_COND(val_is_tensor(ref), "Expected a persistent tensor");
+    for (const SharedObject& object : shared_objects_) {
+      for (const ValueRef user : object.users) {
+        VK_CHECK_COND(
+            !val_is_view_of(ref, user),
+            "Persistent tensor ",
+            ref,
+            " uses shared storage");
+      }
+    }
+  }
+  persistent_tensors_ = persistent_tensors;
   int i = 0;
   bool submitted = false;
   const bool reduce_peak_memory = total_constant_nbytes_ > 10 * MB;
@@ -1324,6 +1354,12 @@ void ComputeGraph::prepack() {
     node->encode(this);
     i++;
   }
+  // A texture with no initial data must leave UNDEFINED before recording
+  // reusable commands: replaying that transition can discard earlier writes.
+  for (const ValueRef ref : persistent_tensors_) {
+    create_dedicated_allocation_for(ref);
+  }
+  transition_persistent_tensors_to_read();
   submit_current_cmd_and_wait(/*final_use=*/true);
   context_->flush();
   staging_nbytes_in_cmd_ = 0;
@@ -1384,6 +1420,8 @@ void ComputeGraph::execute() {
         context_->set_cmd(true);
       }
     }
+
+    transition_persistent_tensors_to_read();
 
     // A fence wait alone does not make the GPU's writes visible to the host,
     // which reads output staging once execute() returns.
