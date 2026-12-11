@@ -108,6 +108,10 @@ if(EXECUTORCH_BUILD_NATIVE_VULKAN)
     native_vulkan_engine_test PRIVATE native_vulkan_engine native_graph_schema
                                       vulkan_graph_runtime GTest::gtest_main
   )
+  add_test(NAME native_vulkan_engine_test_cat
+           COMMAND native_vulkan_engine_test
+                   --gtest_filter=VulkanEngineTest.Concatenates*
+  )
   add_test(
     NAME native_vulkan_engine_test_unary
     COMMAND native_vulkan_engine_test

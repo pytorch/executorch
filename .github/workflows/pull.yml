@@ -2168,7 +2168,7 @@ jobs:
         ctest --test-dir cmake-out/backends/vulkan/test/custom_ops --output-on-failure
 
         # "Classic" Operator tests
-        PYTHON_EXECUTABLE=python bash backends/vulkan/test/scripts/test_op.sh --build
+        PYTHON_EXECUTABLE=python bash backends/vulkan/test/scripts/test_op.sh --build vulkan_cat_test
         # TODO(ssjia): figure out how to run custom op tests in CI. Currently, they are
         # failing due to to the libstdc++.so.6 installed with conda not supporting
         # GLIBCXX_3.4.30. These tests are still run in Meta internal CI.

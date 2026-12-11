@@ -2797,6 +2797,15 @@ class CallProgram {
     return fbs::CreateNamedArgumentDirect(
         builder_, param, create_tensor_arg(builder_, value), mutated);
   }
+  Arg tensors_arg(const char* param, const std::vector<std::string>& values) {
+    const auto list =
+        fbs::CreateTensorListArg(builder_, create_strings(builder_, values));
+    return fbs::CreateNamedArgumentDirect(
+        builder_,
+        param,
+        fbs::CreateArgument(
+            builder_, fbs::ArgumentValue::TensorListArg, list.Union()));
+  }
   Arg int_arg(const char* param, int64_t value) {
     return fbs::CreateNamedArgumentDirect(
         builder_, param, create_int_arg(builder_, value));
@@ -4651,6 +4660,173 @@ TEST(VulkanEngineTest, ConvertsStoredLongConstant) {
   compiled.executable->get_output(
       0, output.data(), output.size(), ScalarType::Float);
   EXPECT_EQ(output, (std::vector<float>{3.5f, -0.5f, 9.5f, 103.5f}));
+}
+
+TEST(VulkanEngineTest, ConcatenatesInputAndRepeatedStoredConstant) {
+  const int64_t texture_limit =
+      vkcompute::vkapi::runtime()->get_adapter_p()->max_texture3d_dim();
+  const std::vector<float> suffix = {3.0f, -2.0f, 7.0f};
+  for (const int64_t width : {int64_t{250}, texture_limit}) {
+    SCOPED_TRACE(width);
+    CallProgram program;
+    program.input("input", {1, 1, 1, width});
+    program.constant("suffix", {1, 1, 1, 3});
+    program.call(
+        "cat",
+        "torch.ops.aten.cat.default",
+        {1, 1, 1, width + 9},
+        {program.tensors_arg(
+             "tensors", {"suffix", "input", "suffix", "suffix"}),
+         program.int_arg("dim", 3)});
+    CompiledProgram compiled = compile_program(
+        program.finish({"cat"}),
+        stored_floats({{"suffix", {1, 1, 1, 3}, suffix}}));
+    std::vector<float> input(width);
+    std::iota(input.begin(), input.end(), 1.0f);
+    compiled.executable->set_input(
+        0, input.data(), input.size(), ScalarType::Float);
+    compiled.executable->execute();
+    std::vector<float> expected = suffix;
+    expected.insert(expected.end(), input.begin(), input.end());
+    expected.insert(expected.end(), suffix.begin(), suffix.end());
+    expected.insert(expected.end(), suffix.begin(), suffix.end());
+    std::vector<float> output(expected.size());
+    compiled.executable->get_output(
+        0, output.data(), output.size(), ScalarType::Float);
+    EXPECT_EQ(output, expected);
+  }
+}
+
+TEST(VulkanEngineTest, ConcatenatesRepeatedInputsInOutputLayout) {
+  enum class Weight { Input, Stored, SharedStored };
+  const auto allocations = [](Weight source, bool repeat_weight) {
+    CallProgram program;
+    program.input("input", {2, 2});
+    const std::vector<float> weight = {5, 6, 7, 8};
+    std::vector<uint8_t> tensors;
+    if (source != Weight::Input) {
+      program.constant("weight", {2, 2});
+      tensors = stored_floats({{"weight", {2, 2}, weight}});
+    } else {
+      program.input("weight", {2, 2});
+    }
+    program.call(
+        "cat",
+        "torch.ops.aten.cat.default",
+        {6, 2},
+        {program.tensors_arg(
+             "tensors",
+             {"input", "weight", repeat_weight ? "weight" : "input"}),
+         program.int_arg("dim", 0)});
+    program.call(
+        "product",
+        "torch.ops.aten.mm.default",
+        {6, 2},
+        {program.tensor_arg("self", "cat"),
+         program.tensor_arg("mat2", "input")});
+    std::vector<std::string> outputs = {"product"};
+    if (source == Weight::SharedStored) {
+      // cat needs width packing for mm, while mul keeps the weight's packing.
+      program.call(
+          "square",
+          "torch.ops.aten.mul.Tensor",
+          {2, 2},
+          {program.tensor_arg("self", "weight"),
+           program.tensor_arg("other", "weight")});
+      outputs.emplace_back("square");
+    }
+    const auto& allocator = vkcompute::vkapi::runtime()->get_adapter_p()->vma();
+    const auto before =
+        allocator.get_memory_statistics().total.statistics.allocationCount;
+    const std::vector<float> input = {1, 2, 3, 4};
+    auto compiled =
+        compile_program(program.finish(outputs), std::move(tensors));
+    const auto after =
+        allocator.get_memory_statistics().total.statistics.allocationCount;
+    compiled.executable->set_input(
+        0, input.data(), input.size(), ScalarType::Float);
+    if (source == Weight::Input) {
+      compiled.executable->set_input(
+          1, weight.data(), weight.size(), ScalarType::Float);
+    }
+    compiled.executable->execute();
+    std::vector<float> output(12);
+    compiled.executable->get_output(
+        0, output.data(), output.size(), ScalarType::Float);
+    const std::vector<float> input_product = {7, 10, 15, 22};
+    const std::vector<float> weight_product = {23, 34, 31, 46};
+    std::vector<float> expected = input_product;
+    expected.insert(
+        expected.end(), weight_product.begin(), weight_product.end());
+    const auto& last = repeat_weight ? weight_product : input_product;
+    expected.insert(expected.end(), last.begin(), last.end());
+    EXPECT_EQ(output, expected);
+    return after - before;
+  };
+  for (const auto source :
+       {Weight::Input, Weight::Stored, Weight::SharedStored}) {
+    SCOPED_TRACE(static_cast<int>(source));
+    EXPECT_EQ(allocations(source, true), allocations(source, false));
+  }
+}
+
+TEST(VulkanEngineTest, ConcatenatesRankFiveStoredAndRuntimeInputs) {
+  const std::vector<int64_t> input_shape = {2, 3, 4, 2, 5};
+  for (const int64_t dim : {-1, 0, 2}) {
+    SCOPED_TRACE(dim);
+    const size_t axis = dim == -1 ? input_shape.size() - 1 : dim;
+    auto weight_shape = input_shape;
+    ++weight_shape[axis];
+    auto output_shape = input_shape;
+    output_shape[axis] = 2 * (input_shape[axis] + weight_shape[axis]);
+    const auto outer = std::accumulate(
+        input_shape.begin(),
+        input_shape.begin() + axis,
+        int64_t{1},
+        std::multiplies<>{});
+    const auto inner = std::accumulate(
+        input_shape.begin() + axis + 1,
+        input_shape.end(),
+        int64_t{1},
+        std::multiplies<>{});
+    const auto input_block = input_shape[axis] * inner;
+    const auto weight_block = weight_shape[axis] * inner;
+    std::vector<float> input(outer * input_block), weight(outer * weight_block);
+    std::iota(input.begin(), input.end(), 1.0f);
+    std::iota(weight.begin(), weight.end(), -static_cast<float>(weight.size()));
+
+    CallProgram p;
+    p.input("input", input_shape);
+    p.constant("weight", weight_shape);
+    p.call(
+        "cat",
+        "torch.ops.aten.cat.default",
+        output_shape,
+        {p.tensors_arg("tensors", {"weight", "input", "weight", "input"}),
+         p.int_arg("dim", dim)});
+    auto compiled = compile_program(
+        p.finish({"cat"}), stored_floats({{"weight", weight_shape, weight}}));
+    compiled.executable->set_input(
+        0, input.data(), input.size(), ScalarType::Float);
+    compiled.executable->execute();
+    std::vector<float> expected;
+    for (int64_t row = 0; row < outer; ++row) {
+      for (int repeat = 0; repeat < 2; ++repeat) {
+        expected.insert(
+            expected.end(),
+            weight.begin() + row * weight_block,
+            weight.begin() + (row + 1) * weight_block);
+        expected.insert(
+            expected.end(),
+            input.begin() + row * input_block,
+            input.begin() + (row + 1) * input_block);
+      }
+    }
+    std::vector<float> output(expected.size());
+    compiled.executable->get_output(
+        0, output.data(), output.size(), ScalarType::Float);
+    EXPECT_EQ(output, expected);
+  }
 }
 
 TEST(VulkanEngineTest, ClonesAndClampsStoredConstant) {

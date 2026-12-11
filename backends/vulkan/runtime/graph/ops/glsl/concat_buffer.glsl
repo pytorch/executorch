@@ -39,68 +39,29 @@ layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;
 
 #include "dispatch.glslh"
 
-#define NUM_INPUTS ${NUM_INPUTS}
-
-/*
- * This shader template concatenates up to NUM_INPUT input tensors to the
- * output tensor along the concat_dim. Elements from the input tensor will
- * be inserted along the output's concat_dim starting at concat_offset.
- */
 void main() {
-  const int tid = int(linear_idx_from_gid());
-
-  // The 1-3 input tensors are interpreted as one concatenated tensor ("volume")
-  // along the concat_dim for the purposes of tensor indexing. Each thread is
-  // responsible for reading one item from this volume and writing it to the
-  // appropriate output location.
-
-  // Compute inp_volume_sizes from output sizes, replacing concat_dim with the
-  // sum of all input sizes along that dimension.
-  ivec4 inp_volume_sizes = ivec4(outp.sizes[0]);
-  int total_concat_dim = 0;
+  // Each dispatch covers only the inputs in this batch.
+  BufferMetadata volume = outp;
+  uint batch_extent = 0u;
   $for i in range(NUM_INPUTS):
-    total_concat_dim += int(safe_idx(inp${i}p.sizes[0], concat_dim));
-  safe_set(inp_volume_sizes, concat_dim, total_concat_dim);
-
-  // Account for 0 size input tensors
-  if (any(lessThanEqual(inp_volume_sizes, ivec4(0)))) {
+    batch_extent += size_at(inp${i}p, concat_dim);
+  volume.sizes[div_4(concat_dim)][mod_4(concat_dim)] = batch_extent;
+  if (any(equal(volume.sizes[0], uvec4(0))) ||
+      any(equal(volume.sizes[1], uvec4(0)))) {
     return;
   }
 
-  // Decompose flat index into 4D tensor index (contiguous WHCN layout)
-  TensorIndex4D inp_volume_tidx;
-  {
-    int remaining = tid;
-    const int div_x = remaining / inp_volume_sizes.x;
-    const int div_xy = div_x / inp_volume_sizes.y;
-    inp_volume_tidx.data = ivec4(
-        remaining % inp_volume_sizes.x,
-        div_x % inp_volume_sizes.y,
-        div_xy % inp_volume_sizes.z,
-        div_xy / inp_volume_sizes.z);
-  }
-
-  // bounds check
-  if (any(greaterThanEqual(inp_volume_tidx.data, inp_volume_sizes))) {
+  TensorIndex idx = contiguous_idx_to_tensor_idx(volume, linear_idx_from_gid());
+  if (out_of_bounds(idx, volume)) {
     return;
   }
+  const uint out_bufi = tensor_idx_to_linear_idx(outp, idx) +
+      uint(t_concat_offset[0]) * stride_at(outp, concat_dim);
 
-  int concat_offset = t_concat_offset[0];
-
-  TensorIndex4D out_tidx = inp_volume_tidx;
-  out_tidx.data[concat_dim] += concat_offset;
-
-  const uint out_bufi = tensor4d_idx_to_linear_idx(outp, out_tidx);
-
-  // Go through the list of input tensors, and find which input this output
-  // element should be read from.
   $for i in range(NUM_INPUTS):
-    if (inp_volume_tidx.data[concat_dim] < int(safe_idx(inp${i}p.sizes[0], concat_dim))) {
-      uint inp_bufi = tensor4d_idx_to_linear_idx(inp${i}p, inp_volume_tidx);
-      t_out[out_bufi] = t_inp${i}[inp_bufi];
+    if (idx_at(idx, concat_dim) < size_at(inp${i}p, concat_dim)) {
+      t_out[out_bufi] = t_inp${i}[tensor_idx_to_linear_idx(inp${i}p, idx)];
       return;
     }
-    else {
-      inp_volume_tidx.data[concat_dim] -= int(safe_idx(inp${i}p.sizes[0], concat_dim));
-    }
+    idx.data[div_4(concat_dim)][mod_4(concat_dim)] -= size_at(inp${i}p, concat_dim);
 }
