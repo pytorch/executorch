@@ -76,7 +76,9 @@ struct CacheKernelLaunch {
 // head_dim] of dtype q_dtype at `scale` with rows in [rows_lo, rows_hi], the
 // layer's window is `window` (0: full attention), its staged storage is [1,
 // groups, slots, head_dim] of dtype kv_dtype with slots in [slots_lo,
-// slots_hi], and the call starts in [start_lo, start_hi]. The result is
+// slots_hi], and the call starts in [start_lo, start_hi]. A chain for
+// compressed storage (kv_storage, an ExecuTorch KVStorage other than FP32)
+// reads its codes and parameters instead, whatever kv_dtype. The result is
 // output result_index of launch result_launch, viewed as q.
 struct CacheAttentionKernel {
   int32_t heads;
@@ -95,6 +97,7 @@ struct CacheAttentionKernel {
   std::vector<CacheKernelLaunch> launches;
   int32_t result_launch;
   int32_t result_index;
+  int8_t kv_storage = 0;
 };
 
 // The chains of one Helion target, pinned for the GPU whose Metal device name

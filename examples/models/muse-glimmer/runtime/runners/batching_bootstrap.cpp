@@ -44,15 +44,17 @@ DEFINE_string(
 DEFINE_string(
     kv_storage,
     "",
-    "CUDA: the off-graph KV storage of the full-attention layers, fp32 "
-    "(unquantized), q4_gs32_zpf16 or q4_1 (the windowed layers stay "
-    "unquantized); empty takes the program's. The program fixes its storage "
-    "when it is exported, so other storage is refused");
+    "CUDA and MLX: the off-graph KV storage of the full-attention layers, "
+    "fp32 (unquantized), q4_gs32_zpf16 or q4_1 (the windowed layers stay "
+    "unquantized); empty takes the program's on CUDA and fp32 on MLX. A CUDA "
+    "program fixes its storage when it is exported, so other storage is "
+    "refused");
 DEFINE_string(
     kv_quant_impl,
     "auto",
-    "CUDA: how quantized KV layers are stored, auto or emulated; the CUDA "
-    "cache stores them packed and refuses emulated for them");
+    "CUDA and MLX: how quantized KV layers are stored, auto (compressed) or "
+    "emulated (rounded, stored as floats); the CUDA cache stores them packed "
+    "and refuses emulated for them");
 DEFINE_int32(
     native_cpu_threads,
     0,
@@ -157,9 +159,9 @@ create_muse_glimmer_batching_runtime() {
     throw std::invalid_argument("--kv_quant_impl must be auto or emulated");
   }
   if ((kv_storage || FLAGS_kv_quant_impl != "auto") &&
-      FLAGS_backend != "cuda") {
+      FLAGS_backend != "cuda" && FLAGS_backend != "mlx") {
     throw std::invalid_argument(
-        "--kv_storage and --kv_quant_impl require --backend=cuda");
+        "--kv_storage and --kv_quant_impl require --backend=cuda or mlx");
   }
   if (FLAGS_pte.empty() || FLAGS_tokenizer.empty() || FLAGS_max_sessions <= 0 ||
       FLAGS_max_inflight_requests <= 0 || FLAGS_max_decode_sequences <= 0 ||
