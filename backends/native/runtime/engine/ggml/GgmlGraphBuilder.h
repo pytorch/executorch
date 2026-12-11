@@ -118,6 +118,9 @@ struct OffGraphCacheBinding {
   std::vector<Layer> layers;
   // Rows a non-ring layer's attention reads, a prefix of its storage.
   int64_t keys = 0;
+  // A DFlash cell cache: q holds only the step's query_rows, at most the K/V
+  // rows it writes.
+  bool block_queries = false;
 };
 
 // Uploads of a graph's off-graph attention, which the executor fills from the
@@ -129,11 +132,14 @@ struct OffGraphUploads {
     int layer = 0;
     // I32 [tokens]: the cache row each token writes.
     size_t rows = 0;
-    // F16 [tokens, keys]: additive mask of the rows each token attends.
+    // F16 [queries, keys]: additive mask of the rows each query attends.
     size_t mask = 0;
     int64_t keys = 0;
   };
+  // K/V rows the step writes.
   int64_t tokens = 0;
+  // Query rows; equal to tokens unless the cache's block_queries.
+  int64_t queries = 0;
   std::vector<Group> groups;
 };
 
