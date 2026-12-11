@@ -295,6 +295,8 @@ ET_FORALL_SCALAR_TYPES(SPECIALIZE_CppTypeToScalarType)
 
 #define ET_FORALL_REALH_TYPES(_) ET_FORALL_REAL_TYPES_AND(Half, _)
 
+#define ET_FORALL_REALB_TYPES(_) ET_FORALL_REAL_TYPES_AND(Bool, _)
+
 #define ET_FORALL_REALHBF16_TYPES(_) \
   ET_FORALL_REAL_TYPES_AND2(Half, BFloat16, _)
 
@@ -356,14 +358,60 @@ ET_FORALL_SCALAR_TYPES(SPECIALIZE_CppTypeToScalarType)
 
 // In this context, "COMPLEX" means complex types based on primitive C types,
 // which is why ComplexHalf is not included.
-#define ET_FORALL_COMPLEX_TYPES(_)                    \
-  _(::executorch::aten::complex<float>, ComplexFloat) \
-  _(::executorch::aten::complex<double>, ComplexDouble)
+#define ET_FORALL_COMPLEX_TYPES(_)                            \
+  _(::executorch::runtime::ScalarTypeToCppType<               \
+        ::executorch::aten::ScalarType::ComplexFloat>::type,  \
+    ComplexFloat)                                             \
+  _(::executorch::runtime::ScalarTypeToCppType<               \
+        ::executorch::aten::ScalarType::ComplexDouble>::type, \
+    ComplexDouble)
 
-#define ET_FORALL_COMPLEXH_TYPES(_)                                     \
-  _(::executorch::aten::complex<::executorch::aten::Half>, ComplexHalf) \
-  _(::executorch::aten::complex<float>, ComplexFloat)                   \
-  _(::executorch::aten::complex<double>, ComplexDouble)
+// Keep this independent so callbacks can expand ET_FORALL_COMPLEX_TYPES.
+#define ET_FORALL_COMPLEXH_TYPES(_)                           \
+  _(::executorch::runtime::ScalarTypeToCppType<               \
+        ::executorch::aten::ScalarType::ComplexHalf>::type,   \
+    ComplexHalf)                                              \
+  _(::executorch::runtime::ScalarTypeToCppType<               \
+        ::executorch::aten::ScalarType::ComplexFloat>::type,  \
+    ComplexFloat)                                             \
+  _(::executorch::runtime::ScalarTypeToCppType<               \
+        ::executorch::aten::ScalarType::ComplexDouble>::type, \
+    ComplexDouble)
+
+/** The supported set of ET_SWITCH_ALL_TYPES, not every enum. */
+#define ET_FORALL_ALL_TYPES(_)                           \
+  ET_FORALL_REALHBBF16_TYPES(_)                          \
+  ET_FORALL_COMPLEXH_TYPES(_)                            \
+  _(::executorch::runtime::ScalarTypeToCppType<          \
+        ::executorch::aten::ScalarType::QInt8>::type,    \
+    QInt8)                                               \
+  _(::executorch::runtime::ScalarTypeToCppType<          \
+        ::executorch::aten::ScalarType::QUInt8>::type,   \
+    QUInt8)                                              \
+  _(::executorch::runtime::ScalarTypeToCppType<          \
+        ::executorch::aten::ScalarType::QInt32>::type,   \
+    QInt32)                                              \
+  _(::executorch::runtime::ScalarTypeToCppType<          \
+        ::executorch::aten::ScalarType::QUInt4x2>::type, \
+    QUInt4x2)                                            \
+  _(::executorch::runtime::ScalarTypeToCppType<          \
+        ::executorch::aten::ScalarType::QUInt2x4>::type, \
+    QUInt2x4)                                            \
+  _(::executorch::runtime::ScalarTypeToCppType<          \
+        ::executorch::aten::ScalarType::Bits1x8>::type,  \
+    Bits1x8)                                             \
+  _(::executorch::runtime::ScalarTypeToCppType<          \
+        ::executorch::aten::ScalarType::Bits2x4>::type,  \
+    Bits2x4)                                             \
+  _(::executorch::runtime::ScalarTypeToCppType<          \
+        ::executorch::aten::ScalarType::Bits4x2>::type,  \
+    Bits4x2)                                             \
+  _(::executorch::runtime::ScalarTypeToCppType<          \
+        ::executorch::aten::ScalarType::Bits8>::type,    \
+    Bits8)                                               \
+  _(::executorch::runtime::ScalarTypeToCppType<          \
+        ::executorch::aten::ScalarType::Bits16>::type,   \
+    Bits16)
 
 //
 // Utility functions to retrieve metadata for a given ScalarType
@@ -932,17 +980,15 @@ struct promote_types {
     C10_DIAGNOSTIC_POP()                                        \
   }()
 
-#define ET_INTERNAL_SWITCH_CASE_INT_TYPES(CTYPE_ALIAS, ...)            \
-  ET_INTERNAL_SWITCH_CASE(                                             \
-      ::executorch::aten::ScalarType::Byte, CTYPE_ALIAS, __VA_ARGS__)  \
-  ET_INTERNAL_SWITCH_CASE(                                             \
-      ::executorch::aten::ScalarType::Char, CTYPE_ALIAS, __VA_ARGS__)  \
-  ET_INTERNAL_SWITCH_CASE(                                             \
-      ::executorch::aten::ScalarType::Short, CTYPE_ALIAS, __VA_ARGS__) \
-  ET_INTERNAL_SWITCH_CASE(                                             \
-      ::executorch::aten::ScalarType::Int, CTYPE_ALIAS, __VA_ARGS__)   \
-  ET_INTERNAL_SWITCH_CASE(                                             \
-      ::executorch::aten::ScalarType::Long, CTYPE_ALIAS, __VA_ARGS__)
+#define ET_INTERNAL_APPLY_INT_TYPES(M, CTYPE_ALIAS, ...)             \
+  M(::executorch::aten::ScalarType::Byte, CTYPE_ALIAS, __VA_ARGS__)  \
+  M(::executorch::aten::ScalarType::Char, CTYPE_ALIAS, __VA_ARGS__)  \
+  M(::executorch::aten::ScalarType::Short, CTYPE_ALIAS, __VA_ARGS__) \
+  M(::executorch::aten::ScalarType::Int, CTYPE_ALIAS, __VA_ARGS__)   \
+  M(::executorch::aten::ScalarType::Long, CTYPE_ALIAS, __VA_ARGS__)
+
+#define ET_INTERNAL_SWITCH_CASE_INT_TYPES(CTYPE_ALIAS, ...) \
+  ET_INTERNAL_APPLY_INT_TYPES(ET_INTERNAL_SWITCH_CASE, CTYPE_ALIAS, __VA_ARGS__)
 
 #define ET_INTERNAL_SWITCH_CASE_UINT_TYPES(CTYPE_ALIAS, ...)            \
   ET_INTERNAL_SWITCH_CASE(                                              \
@@ -952,50 +998,52 @@ struct promote_types {
   ET_INTERNAL_SWITCH_CASE(                                              \
       ::executorch::aten::ScalarType::UInt64, CTYPE_ALIAS, __VA_ARGS__)
 
-#define ET_INTERNAL_SWITCH_CASE_FLOAT_TYPES(CTYPE_ALIAS, ...)          \
-  ET_INTERNAL_SWITCH_CASE(                                             \
-      ::executorch::aten::ScalarType::Float, CTYPE_ALIAS, __VA_ARGS__) \
-  ET_INTERNAL_SWITCH_CASE(                                             \
-      ::executorch::aten::ScalarType::Double, CTYPE_ALIAS, __VA_ARGS__)
+#define ET_INTERNAL_APPLY_FLOAT_TYPES(M, CTYPE_ALIAS, ...)           \
+  M(::executorch::aten::ScalarType::Float, CTYPE_ALIAS, __VA_ARGS__) \
+  M(::executorch::aten::ScalarType::Double, CTYPE_ALIAS, __VA_ARGS__)
+
+#define ET_INTERNAL_SWITCH_CASE_FLOAT_TYPES(CTYPE_ALIAS, ...) \
+  ET_INTERNAL_APPLY_FLOAT_TYPES(                              \
+      ET_INTERNAL_SWITCH_CASE, CTYPE_ALIAS, __VA_ARGS__)
 
 #define ET_INTERNAL_SWITCH_CASE_REAL_TYPES(CTYPE_ALIAS, ...)  \
   ET_INTERNAL_SWITCH_CASE_INT_TYPES(CTYPE_ALIAS, __VA_ARGS__) \
   ET_INTERNAL_SWITCH_CASE_FLOAT_TYPES(CTYPE_ALIAS, __VA_ARGS__)
 
-#define ET_INTERNAL_SWITCH_CASE_COMPLEX_TYPES(CTYPE_ALIAS, ...)               \
-  ET_INTERNAL_SWITCH_CASE(                                                    \
-      ::executorch::aten::ScalarType::ComplexFloat, CTYPE_ALIAS, __VA_ARGS__) \
-  ET_INTERNAL_SWITCH_CASE(                                                    \
-      ::executorch::aten::ScalarType::ComplexDouble, CTYPE_ALIAS, __VA_ARGS__)
+#define ET_INTERNAL_APPLY_COMPLEX_TYPES(M, CTYPE_ALIAS, ...)                \
+  M(::executorch::aten::ScalarType::ComplexFloat, CTYPE_ALIAS, __VA_ARGS__) \
+  M(::executorch::aten::ScalarType::ComplexDouble, CTYPE_ALIAS, __VA_ARGS__)
+
+#define ET_INTERNAL_SWITCH_CASE_COMPLEX_TYPES(CTYPE_ALIAS, ...) \
+  ET_INTERNAL_APPLY_COMPLEX_TYPES(                              \
+      ET_INTERNAL_SWITCH_CASE, CTYPE_ALIAS, __VA_ARGS__)
 
 #define ET_INTERNAL_SWITCH_CASE_COMPLEXH_TYPES(CTYPE_ALIAS, ...)  \
   ET_INTERNAL_SWITCH_CASE_COMPLEX_TYPES(CTYPE_ALIAS, __VA_ARGS__) \
   ET_INTERNAL_SWITCH_CASE(                                        \
       ::executorch::aten::ScalarType::ComplexHalf, CTYPE_ALIAS, __VA_ARGS__)
 
-#define ET_INTERNAL_SWITCH_CASE_QINT_TYPES(CTYPE_ALIAS, ...)              \
-  ET_INTERNAL_SWITCH_CASE(                                                \
-      ::executorch::aten::ScalarType::QInt8, CTYPE_ALIAS, __VA_ARGS__)    \
-  ET_INTERNAL_SWITCH_CASE(                                                \
-      ::executorch::aten::ScalarType::QUInt8, CTYPE_ALIAS, __VA_ARGS__)   \
-  ET_INTERNAL_SWITCH_CASE(                                                \
-      ::executorch::aten::ScalarType::QInt32, CTYPE_ALIAS, __VA_ARGS__)   \
-  ET_INTERNAL_SWITCH_CASE(                                                \
-      ::executorch::aten::ScalarType::QUInt4x2, CTYPE_ALIAS, __VA_ARGS__) \
-  ET_INTERNAL_SWITCH_CASE(                                                \
-      ::executorch::aten::ScalarType::QUInt2x4, CTYPE_ALIAS, __VA_ARGS__)
+#define ET_INTERNAL_APPLY_QINT_TYPES(M, CTYPE_ALIAS, ...)               \
+  M(::executorch::aten::ScalarType::QInt8, CTYPE_ALIAS, __VA_ARGS__)    \
+  M(::executorch::aten::ScalarType::QUInt8, CTYPE_ALIAS, __VA_ARGS__)   \
+  M(::executorch::aten::ScalarType::QInt32, CTYPE_ALIAS, __VA_ARGS__)   \
+  M(::executorch::aten::ScalarType::QUInt4x2, CTYPE_ALIAS, __VA_ARGS__) \
+  M(::executorch::aten::ScalarType::QUInt2x4, CTYPE_ALIAS, __VA_ARGS__)
 
-#define ET_INTERNAL_SWITCH_CASE_BITS_TYPES(CTYPE_ALIAS, ...)             \
-  ET_INTERNAL_SWITCH_CASE(                                               \
-      ::executorch::aten::ScalarType::Bits1x8, CTYPE_ALIAS, __VA_ARGS__) \
-  ET_INTERNAL_SWITCH_CASE(                                               \
-      ::executorch::aten::ScalarType::Bits2x4, CTYPE_ALIAS, __VA_ARGS__) \
-  ET_INTERNAL_SWITCH_CASE(                                               \
-      ::executorch::aten::ScalarType::Bits4x2, CTYPE_ALIAS, __VA_ARGS__) \
-  ET_INTERNAL_SWITCH_CASE(                                               \
-      ::executorch::aten::ScalarType::Bits8, CTYPE_ALIAS, __VA_ARGS__)   \
-  ET_INTERNAL_SWITCH_CASE(                                               \
-      ::executorch::aten::ScalarType::Bits16, CTYPE_ALIAS, __VA_ARGS__)
+#define ET_INTERNAL_SWITCH_CASE_QINT_TYPES(CTYPE_ALIAS, ...) \
+  ET_INTERNAL_APPLY_QINT_TYPES(                              \
+      ET_INTERNAL_SWITCH_CASE, CTYPE_ALIAS, __VA_ARGS__)
+
+#define ET_INTERNAL_APPLY_BITS_TYPES(M, CTYPE_ALIAS, ...)              \
+  M(::executorch::aten::ScalarType::Bits1x8, CTYPE_ALIAS, __VA_ARGS__) \
+  M(::executorch::aten::ScalarType::Bits2x4, CTYPE_ALIAS, __VA_ARGS__) \
+  M(::executorch::aten::ScalarType::Bits4x2, CTYPE_ALIAS, __VA_ARGS__) \
+  M(::executorch::aten::ScalarType::Bits8, CTYPE_ALIAS, __VA_ARGS__)   \
+  M(::executorch::aten::ScalarType::Bits16, CTYPE_ALIAS, __VA_ARGS__)
+
+#define ET_INTERNAL_SWITCH_CASE_BITS_TYPES(CTYPE_ALIAS, ...) \
+  ET_INTERNAL_APPLY_BITS_TYPES(                              \
+      ET_INTERNAL_SWITCH_CASE, CTYPE_ALIAS, __VA_ARGS__)
 
 #define ET_INTERNAL_SWITCH_CASE_ALL_TYPES(CTYPE_ALIAS, ...)               \
   ET_INTERNAL_SWITCH_CASE_REAL_TYPES(CTYPE_ALIAS, __VA_ARGS__)            \

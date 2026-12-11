@@ -8,6 +8,15 @@ def define_common_targets():
     """
 
     runtime.cxx_test(
+        name = "dtype_dispatch_test",
+        srcs = ["dtype_dispatch_test.cpp"],
+        deps = [
+            "//executorch/runtime/core/exec_aten/util:scalar_type_util",
+            "//executorch/runtime/kernel:kernel_runtime_context",
+        ],
+    )
+
+    runtime.cxx_test(
         name = "scalar_type_util_test",
         srcs = ["scalar_type_util_test.cpp"],
         deps = [
