@@ -5181,6 +5181,108 @@ TEST(VulkanEngineTest, ConcatenatesRankFiveStoredAndRuntimeInputs) {
   }
 }
 
+TEST(VulkanStoredConstantViewTest, ViewOfStoredConstantFeedsCompute) {
+  const std::vector<float> weight = {1.0f, -2.0f, 3.0f, -4.0f, 5.0f, -6.0f};
+  const std::vector<float> x = {0.5f, 0.25f, -1.0f, 2.0f, 0.0f, 8.0f};
+  for (const std::vector<int64_t>& sizes :
+       {std::vector<int64_t>{6}, std::vector<int64_t>{1, 2, 3}}) {
+    SCOPED_TRACE(sizes.size());
+    CallProgram program;
+    program.input("x", sizes);
+    program.constant("weight", {2, 3});
+    program.call(
+        "reshaped",
+        "torch.ops.aten.view.default",
+        sizes,
+        {program.tensor_arg("self", "weight"), program.ints_arg("size", sizes)},
+        "weight");
+    program.call(
+        "sum",
+        "torch.ops.aten.add.Tensor",
+        sizes,
+        {program.tensor_arg("self", "reshaped"),
+         program.tensor_arg("other", "x"),
+         program.int_arg("alpha", 1)});
+    auto compiled = compile_program(
+        program.finish({"sum"}), stored_floats({{"weight", {2, 3}, weight}}));
+    compiled.executable->set_input(0, x.data(), x.size(), ScalarType::Float);
+    compiled.executable->execute();
+    std::vector<float> out(x.size());
+    compiled.executable->get_output(
+        0, out.data(), out.size(), ScalarType::Float);
+    for (size_t i = 0; i < out.size(); ++i) {
+      EXPECT_EQ(out[i], weight[i] + x[i]);
+    }
+  }
+}
+
+TEST(
+    VulkanStoredConstantViewTest,
+    TransposeAndSelectOfStoredConstantFeedCompute) {
+  CallProgram p;
+  p.constant("weight", {2, 3});
+  p.call(
+      "transposed",
+      "torch.ops.aten.transpose.int",
+      {3, 2},
+      {p.tensor_arg("self", "weight"),
+       p.int_arg("dim0", 0),
+       p.int_arg("dim1", 1)},
+      "weight",
+      {1, 0});
+  p.call(
+      "row",
+      "torch.ops.aten.select.int",
+      {3},
+      {p.tensor_arg("self", "weight"),
+       p.int_arg("dim", 0),
+       p.int_arg("index", 1)},
+      "weight");
+  p.call(
+      "matrix_sum",
+      "torch.ops.aten.add.Tensor",
+      {3, 2},
+      {p.tensor_arg("self", "transposed"),
+       p.tensor_arg("other", "transposed"),
+       p.int_arg("alpha", 1)});
+  p.call(
+      "row_sum",
+      "torch.ops.aten.add.Tensor",
+      {3},
+      {p.tensor_arg("self", "row"),
+       p.tensor_arg("other", "row"),
+       p.int_arg("alpha", 1)});
+  auto compiled = compile_program(
+      p.finish({"matrix_sum", "row_sum"}),
+      stored_floats({{"weight", {2, 3}, {1, 2, 3, 4, 5, 6}}}));
+  compiled.executable->execute();
+  std::vector<float> matrix(6), row(3);
+  compiled.executable->get_output(
+      0, matrix.data(), matrix.size(), ScalarType::Float);
+  compiled.executable->get_output(1, row.data(), row.size(), ScalarType::Float);
+  EXPECT_EQ(matrix, (std::vector<float>{2, 8, 4, 10, 6, 12}));
+  EXPECT_EQ(row, (std::vector<float>{8, 10, 12}));
+}
+
+TEST(VulkanStoredConstantViewTest, ReturnsAliasOfStoredConstant) {
+  CallProgram program;
+  program.constant("weight", {2, 3});
+  program.call(
+      "alias",
+      "torch.ops.aten.alias.default",
+      {2, 3},
+      {program.tensor_arg("self", "weight")},
+      "weight");
+  const std::vector<float> weight = {1.0f, -2.0f, 3.0f, -4.0f, 5.0f, -6.0f};
+  auto compiled = compile_program(
+      program.finish({"alias"}), stored_floats({{"weight", {2, 3}, weight}}));
+  compiled.executable->execute();
+  std::vector<float> output(weight.size());
+  compiled.executable->get_output(
+      0, output.data(), output.size(), ScalarType::Float);
+  EXPECT_EQ(output, weight);
+}
+
 TEST(VulkanEngineTest, ClonesAndClampsStoredConstant) {
   const std::string header =
       R"({"bias":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}})";
