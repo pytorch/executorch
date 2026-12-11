@@ -2955,6 +2955,69 @@ class GgmlOpsTest(unittest.TestCase):
                 self.assertEqual(ops["ARGSORT"], ops["GET_ROWS"])
                 self.assertEqual((ops["CONCAT"], ops["FILL"]), (0, 0))
 
+    def test_top1_of_a_row_of_64_or_more_is_an_argmax(self):
+        # By default ggml_argmax, which agrees with eager on distinct values;
+        # exact_topk_for_testing keeps eager's first of tied maxima.
+        generator = torch.Generator().manual_seed(0)
+        distinct = torch.randperm(3 * 4096, generator=generator).float()
+        ties = torch.randint(-3, 4, (3, 4096), generator=generator).float()
+        for width in (64, 96, 200, 4096):
+            for exact, x in ((False, distinct.reshape(3, 4096)), (True, ties)):
+                with self.subTest(width=width, exact=exact):
+                    ops = collections.Counter()
+                    self._check(
+                        Lambda(lambda x: torch.topk(x, 1)),
+                        (x[:, :width].contiguous(),),
+                        graph_ops=ops,
+                        exact_topk_for_testing=exact,
+                    )
+                    self.assertGreater(ops["ARGMAX"], 0)
+                    self.assertEqual(ops["ARGSORT"], 0)
+
+    def test_top1_of_a_row_of_nan_stays_in_the_row(self):
+        # ggml-cuda's argmax returns -1 for a row of only NaN.
+        x = torch.randperm(256).float().reshape(2, 128)
+        x[0] = float("nan")
+        self._check(Lambda(lambda x: torch.topk(x, 1)), (x,))
+
+    def test_top1_of_a_softmax_is_an_argmax(self):
+        # Not the router pattern's fused sort; with exact_topk_for_testing
+        # tied maxima keep eager's first.
+        generator = torch.Generator().manual_seed(1)
+        ties = torch.randint(-3, 4, (3, 128), generator=generator).float()
+        distinct = torch.randperm(384, generator=generator).float().reshape(3, 128)
+        for exact, x in ((False, distinct / 64), (True, ties)):
+            with self.subTest(exact=exact):
+                ops = collections.Counter()
+                self._check(
+                    Lambda(lambda x: torch.topk(torch.softmax(x, -1), 1)),
+                    (x,),
+                    graph_ops=ops,
+                    exact_topk_for_testing=exact,
+                )
+                self.assertGreater(ops["ARGMAX"], 0)
+                self.assertEqual(ops["ARGSORT"], 0)
+
+    def test_other_topk_still_sorts(self):
+        # A guard: these sorted before the argmax lowering too. Distinct values:
+        # ties may come out in another order.
+        x = torch.randperm(600).float().reshape(3, 200) / 7
+        cases = {
+            "k 2": (lambda x: torch.topk(x, 2), x),
+            "smallest": (lambda x: torch.topk(x, 1, largest=False), x),
+            "row of 63": (lambda x: torch.topk(x, 1), x[:, :63].contiguous()),
+            "softmax k 2": (
+                lambda x: torch.topk(torch.softmax(x, -1), 2),
+                torch.randn(3, 128),
+            ),
+        }
+        for name, (fn, x) in cases.items():
+            with self.subTest(case=name):
+                ops = collections.Counter()
+                self._check(Lambda(fn), (x,), graph_ops=ops)
+                self.assertGreater(ops["ARGSORT"], 0)
+                self.assertEqual(ops["ARGMAX"], 0)
+
     def test_topk_rejects_an_inner_dim(self):
         with self.assertRaisesRegex(AssertionError, "last dimension only"):
             self._check(Lambda(lambda x: torch.topk(x, 2, dim=0)), (torch.randn(4, 3),))

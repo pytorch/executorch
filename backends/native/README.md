@@ -52,7 +52,7 @@ A `.ptn` is an uncompressed zip with fixed entry names:
 | `program.ptg` | Methods as graphs; FlatBuffer defined by `serialization/native_graph.fbs`. |
 | `program.safetensors` | Constants. Byte-identical immutable tensors are stored once. |
 | `aliases.json` | Deduplicated key to owner key; present only when needed. |
-| `metadata.json` | Producer-defined values by name; present only when given. |
+| `metadata.json` | Producer-defined values by name; present only when given. `import.<data key>` names belong to the format: only `write_ptn(imports=)` writes them, each naming the base `llm` name whose bytes the key reads. |
 | `annotations.json` | Optional names for model boundaries; see [Annotations](#annotations-optional). |
 
 Each constant's data starts 64-byte aligned in the file, so a runtime that
@@ -408,6 +408,16 @@ weights: ggml's F32 testing option must match its tokens, and each token of
 ggml's default quantized path must be within 0.05 of eager's best logit, eager
 following those tokens. On a GPU, the script also fails if ggml schedules any
 graph node on the CPU.
+The GGML job also runs the DFlash draft tests: `test_export_dflash.py` and
+`test_dflash_runner.py` in `backends/native/examples/hf_llm`, the second
+driving `run_dflash_ggml` with a tiny synthetic draft. The CUDA and HIP jobs
+run `test_dflash_runner.py` with `DFLASH_DEVICE=gpu`, each runner call through
+`.ci/scripts/ggml_gpu_only.py`, which fails it if ggml schedules a graph node on
+the CPU, and `native_ggml_engine_gpu_test`. On HIP, DFlash2's top-k ARGSORT
+still runs on the CPU, so the HIP job allows that op, by name, in runs that
+report a top-k above 1 or verify draft samples, and prints each node it
+allows. Every job but the Vulkan one also fails if a GoogleTest case skips
+under ctest, other than the host-dependent skips `test-native.sh` lists.
 The CUDA and HIP architectures default to the CI runners'
 (`NATIVE_CUDA_ARCHITECTURES=86`, `NATIVE_HIP_ARCHITECTURES=gfx950`); set them
 for other GPUs, for example `80` for an A100 or `gfx942` for an MI300X.
@@ -445,6 +455,7 @@ numerics default to llama.cpp's behaviour; the testing ones end in
 | --- | --- | --- | --- | --- |
 | `dequantize_weight_only_for_testing` | quantizes the activations of matmuls with weight-only quantized weights in their block format | those weights load dequantized to F32, about 4-12x their packed size by type (q8_0 ~3.8x, q4_k ~7x, q2_k ~12x), and their matmuls run without activation quantization | `linear`, expert gathers | all |
 | `exact_topk_for_testing` | one argsort (`ggml_argsort_top_k`), which leaves a row holding NaN unordered | NaN ranks above every value, +inf included, at a NaN key map and a second argsort | `topk`, the softmax router pattern included | all |
+| `exact_topk_for_testing`, top 1 | a largest top 1 of rows of 64 to 2^24 values is `ggml_argmax`, the reference runtime's greedy pick: the last tied maximum on the CPU, an unspecified tied one on CUDA and HIP; a row holding NaN gets an unspecified index (0 for a row of only NaN). Only in-graph top 1s take it, such as a draft's selection; serving samples on the host, so output tokens do not change | eager's first maximum or first NaN, on every device | `topk` with `k=1` and `largest`, softmax inputs included | all |
 | `exact_gelu_for_testing` | one `ggml_gelu`, which ggml-cpu reads from an F16 table, a few 1e-4 off eager | the CPU builds tanh GELU from exact ops, at five more kernels | `gelu` (`approximate="tanh"`) | CPU |
 | `cuda_f32_accumulation_for_testing` | matrix multiplies with an F16 operand accumulate in F16 | they accumulate in F32, at 2-3x prefill and 4x decode GEMM time | F16 `linear`, `matmul`, `mm`, `bmm`, `convolution` | CUDA |
 | `f32_attention_kv_for_testing` | F32 keys and values are cast to F16 right before flash attention, a few 1e-4 RMS off eager | the CPU's flash attention reads them as F32; CUDA and HIP flash attention reads F16 keys and values either way | `scaled_dot_product_attention`, the custom SDPA, `update_and_attend` | all (numerics change on the CPU) |

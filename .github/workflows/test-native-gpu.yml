@@ -19,6 +19,16 @@ on:
       - .github/workflows/_get-changed-files.yml
       - .ci/scripts/test-native.sh
       - .ci/scripts/test_native_muse_glimmer.py
+      - .ci/scripts/ggml_gpu_only.py
+      - examples/models/muse-glimmer/__init__.py
+      - examples/models/muse-glimmer/loaders/__init__.py
+      - examples/models/muse-glimmer/loaders/dflash_loader.py
+      - examples/models/muse-glimmer/model/__init__.py
+      - examples/models/muse-glimmer/model/dflash2.py
+      - examples/models/muse-glimmer/model/dflash_model.py
+      - examples/models/muse-glimmer/model/model.py
+      - examples/models/muse-glimmer/tests/__init__.py
+      - examples/models/muse-glimmer/tests/generate_dflash_gguf_fixture.py
       - .ci/scripts/setup-conda.sh
       - .ci/docker/conda-env-ci.txt
       - install_requirements.py
@@ -80,6 +90,16 @@ jobs:
               .github/workflows/_get-changed-files.yml | \
               .ci/scripts/test-native.sh | \
               .ci/scripts/test_native_muse_glimmer.py | \
+              .ci/scripts/ggml_gpu_only.py | \
+              examples/models/muse-glimmer/__init__.py | \
+              examples/models/muse-glimmer/loaders/__init__.py | \
+              examples/models/muse-glimmer/loaders/dflash_loader.py | \
+              examples/models/muse-glimmer/model/__init__.py | \
+              examples/models/muse-glimmer/model/dflash2.py | \
+              examples/models/muse-glimmer/model/dflash_model.py | \
+              examples/models/muse-glimmer/model/model.py | \
+              examples/models/muse-glimmer/tests/__init__.py | \
+              examples/models/muse-glimmer/tests/generate_dflash_gguf_fixture.py | \
               .ci/scripts/setup-conda.sh | \
               .ci/docker/conda-env-ci.txt | \
               install_requirements.py | \

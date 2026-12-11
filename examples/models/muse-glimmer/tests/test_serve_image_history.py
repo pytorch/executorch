@@ -75,6 +75,27 @@ def image_data(prompt):
     ]
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "video",
+    [
+        {"type": "video", "video": "data:video/mp4;base64,eA=="},
+        {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,eA=="}},
+        {"type": "input_video", "input_video": {"data": "eA==", "format": "mp4"}},
+        {"type": "text", "text": "Describe this video", "video": ""},
+        {"type": "text", "text": "Describe this video", "video_url": {}},
+        {"type": "text", "text": "Describe this video", "input_video": {}},
+    ],
+)
+def test_video_input_is_rejected_before_inference(stream, video):
+    client, prompts = client_for()
+    response = post(client, [user([text("Describe this"), video])], stream=stream)
+
+    assert response.status_code == 400
+    assert response.json()["error"]["message"] == "Video input is not supported."
+    assert not prompts
+
+
 def test_pi_read_tool_history_and_adjacent_user_images():
     client, prompts = client_for(max_images=8)
     # Pi openai-completions emits a text tool result followed by a synthetic
@@ -190,6 +211,34 @@ def test_default_legacy_limit_and_http_validation():
     )
     assert response.status_code == 400
     assert not prompts
+
+
+def test_adjacent_images_stay_contiguous_through_exact_id_replay():
+    client, prompts = client_for(
+        {"text": "Compared", "gen_ids": [777]},
+        {"text": "OK"},
+        max_images=2,
+    )
+    left, right = b"left-png", b"right-png"
+    messages = [user([text("Compare:"), image(left), image(right)])]
+    first = post(client, messages, session_id="pair")
+    assert first.status_code == 200, first.text
+    messages.extend([first.json()["choices"][0]["message"], user("Which one?")])
+    second = post(client, messages, session_id="pair")
+    assert second.status_code == 200, second.text
+
+    for prompt, replay in zip(prompts, [[], ["ids", "text"]], strict=True):
+        assert image_data(prompt) == [left, right]
+        assert [next(iter(s)) for s in prompt.segments] == [
+            "text",
+            "image",
+            "image",
+            "text",
+            *replay,
+        ]
+        assert prompt.segments[0]["text"].endswith("Compare:")
+        if replay:
+            assert prompt.segments[4] == {"ids": [777]}
 
 
 def test_marker_identity_is_request_local_and_exactly_once():

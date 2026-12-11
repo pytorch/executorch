@@ -82,7 +82,7 @@ class DumpTest: XCTestCase {
     }
   }
 
-  func testSecondTakeReportsNoDataWithoutCrashing() throws {
+  func testSecondTakeReportsNoData() throws {
     let path = try modelPath()
     guard Dump.isAvailable else {
       throw XCTSkip("This runtime was built without event tracing.")
@@ -92,8 +92,8 @@ class DumpTest: XCTestCase {
     XCTAssertNoThrow(try dump.module.forward(inputs))
 
     XCTAssertNoThrow(try dump.takeData())
-    // Taking the trace completes it. A second take must report that there is
-    // nothing new rather than abort the process on a finalized generator.
+    // Taking the trace resets the tracer, so a second take reports that there
+    // is nothing new rather than the same trace again.
     XCTAssertThrowsError(try dump.takeData()) { error in
       XCTAssertEqual(
         (error as NSError).code, DumpError.noData.rawValue)

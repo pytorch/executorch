@@ -213,7 +213,7 @@ class OpenAITranscriptState:
         region = text_chunk[base:]
         if region == preamble:
             return text_chunk
-        if not _THINK_SCAFFOLD_RE.match(region):
+        if not (_THINK_SCAFFOLD_RE.match(region) or self._is_template_framing(region)):
             return None
         return text_chunk[:base] + preamble
 
