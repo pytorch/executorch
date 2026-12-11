@@ -211,12 +211,11 @@ inline int batched_sequence_max_segments(int max_seqs) {
 // private history in its own column, for a program lowered in the
 // batched-sequence layout.
 //
-// cfg.capacity is one sequence's capacity (the program's maximum_capacity),
-// cfg.max_seqs its sequence columns and cfg.max_write its widest step; all
-// fix shapes the program declared, so they must match the export exactly.
-// Every layer starts at cfg.initial_capacity rows and grows geometrically: a
-// flat layer to cfg.capacity, a ring layer to min(capacity, window +
-// max_write - 1).
+// cfg.capacity is one sequence's logical and allocation cap. The program's
+// shape uses cfg.declared_capacity (or cfg.capacity if unset), cfg.max_seqs
+// columns plus scratch, and cfg.max_write for the widest step. Every layer
+// grows geometrically from cfg.initial_capacity: a flat layer to cfg.capacity,
+// a ring layer to min(capacity, window + max_write - 1).
 std::shared_ptr<cache::Cache> make_cuda_batched_sequence_kv_cache(
     const cache::CacheGeometry& geometry,
     const cache::CacheConfig& cfg);

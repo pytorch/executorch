@@ -61,7 +61,7 @@ CudaKVPool::CudaKVPool(
       initial_rows_(initial_rows) {
   for (const Layer& layer : layers_) {
     if (layer.growable) {
-      max_rows_ = std::max(max_rows_, layer.declared_rows);
+      max_rows_ = std::max(max_rows_, layer.max_allocated_rows());
     }
   }
 }
@@ -292,7 +292,7 @@ Error CudaKVPool::allocate_initial(int64_t required_rows, cudaStream_t stream) {
   };
   for (const Layer& layer : layers_) {
     const int64_t rows = layer.growable
-        ? std::min(growable_rows, layer.declared_rows)
+        ? std::min(growable_rows, layer.max_allocated_rows())
         : layer.declared_rows;
     Allocation allocation;
     const Error error = allocate_layer(layer, rows, stream, allocation);
@@ -374,7 +374,7 @@ Error CudaKVPool::grow(
   };
   for (size_t index = 0; index < layers_.size(); ++index) {
     const Layer& layer = layers_[index];
-    const int64_t rows = std::min(new_rows, layer.declared_rows);
+    const int64_t rows = std::min(new_rows, layer.max_allocated_rows());
     if (!layer.growable || rows <= allocations_.at(index).rows) {
       continue;
     }

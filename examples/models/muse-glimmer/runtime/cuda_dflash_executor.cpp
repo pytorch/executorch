@@ -93,6 +93,28 @@ bool trim_hidden(
   return true;
 }
 
+cache::CacheConfig draft_cache_config(
+    int declared_capacity,
+    int max_write,
+    std::optional<int> max_seqs,
+    int max_session_tokens) {
+  cache::CacheConfig config{};
+  config.capacity = declared_capacity;
+  config.kv_dtype = static_cast<int>(aten::ScalarType::BFloat16);
+  config.max_write = max_write;
+  config.max_seqs = max_seqs;
+  if (max_seqs) {
+    if (max_session_tokens > 0) {
+      // pack_draft already fits the temporary block inside max_session_tokens.
+      config.capacity = max_session_tokens;
+      config.declared_capacity = declared_capacity;
+    }
+    config.initial_capacity =
+        std::min(config.initial_capacity, config.capacity);
+  }
+  return config;
+}
+
 std::optional<DraftPlan> pack_draft(
     const std::vector<DraftContext>& owners,
     int block,
@@ -711,17 +733,16 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
            max_context == config.max_session_tokens),
       InvalidArgument,
       "DFlash draft pool cannot hold resident contexts plus temporary owner blocks");
-  cache::CacheConfig cache_config{};
-  cache_config.capacity = max_cells;
-  cache_config.kv_dtype = static_cast<int>(aten::ScalarType::BFloat16);
-  cache_config.max_write = max_write;
+  std::optional<int> max_seqs;
   if (sequence_layout) {
     ET_CHECK_OR_RETURN_ERROR(
         *draft_seqs > 0 && *draft_seqs <= std::numeric_limits<int>::max(),
         InvalidProgram,
         "Invalid DFlash draft sequence count");
-    cache_config.max_seqs = static_cast<int>(*draft_seqs);
+    max_seqs = static_cast<int>(*draft_seqs);
   }
+  const auto cache_config = df::draft_cache_config(
+      max_cells, max_write, max_seqs, config.max_session_tokens);
   ET_ASSIGN_OR_RETURN(
       draft_cache,
       cache::CacheFactory::global().build(

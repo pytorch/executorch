@@ -83,7 +83,9 @@ struct CudaExecutorConfig {
   ::executorch::extension::Module::LoadMode load_mode =
       ::executorch::extension::Module::LoadMode::MmapUseMlockIgnoreErrors;
   int max_sessions = 1;
-  // Zero divides the available cell pool across sessions, capped by context.
+  // Per-session token limit, at most the exported context. Zero uses that
+  // context, or each session's share of the cell pool if smaller. In sequence
+  // layout this also caps the allocated KV rows per column.
   int max_session_tokens = 0;
   // The ET ScalarType the floating layers store K/V in.
   int kv_dtype = static_cast<int>(::executorch::aten::ScalarType::BFloat16);
@@ -157,7 +159,7 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
     return vocab_size_;
   }
 
-  // Builds the cell cache from the layout the program publishes and sets the
+  // Builds the cache from the layout the program publishes and sets the
   // CUDA backend options. The methods load in initialize(); the program must
   // be loaded and its methods must not be, since the delegate resolves the
   // cache while they load. `options` is applied process-wide, as backend

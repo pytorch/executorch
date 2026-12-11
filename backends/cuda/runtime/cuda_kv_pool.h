@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -30,9 +31,9 @@ namespace executorch::backends::cuda {
 // what is the owning cache's business, never this class's.
 //
 // Growable layers share one row count that grows geometrically, each layer
-// holding that many rows up to its declared rows, moving their storage; fixed
-// layers and side buffers are allocated once and never move, so a program may
-// capture their addresses.
+// holding that many rows up to its allocation limit, moving their storage;
+// fixed layers and side buffers are allocated once and never move, so a program
+// may capture their addresses.
 //
 // Not thread-safe: the owning cache serializes every call.
 class CudaKVPool final {
@@ -46,6 +47,12 @@ class CudaKVPool final {
     bool growable{false};
     ::executorch::backends::aoti::slim::c10::ScalarType dtype{
         ::executorch::backends::aoti::slim::c10::ScalarType::BFloat16};
+    // Shrinks the backing allocation, not the compiled shape.
+    std::optional<int64_t> allocation_limit = std::nullopt;
+
+    int64_t max_allocated_rows() const {
+      return allocation_limit.value_or(declared_rows);
+    }
   };
 
   // A constant the program declares by FQN with a fixed, contiguous shape.

@@ -61,6 +61,34 @@ TEST(CudaDFlash, PositionalUniformsAreSeededAndIndependentOfBatching) {
   EXPECT_NE(u, df::positional_uniform(7, 100, 3));
 }
 
+TEST(CudaDFlash, ExplicitSequenceLimitCapsDraftBackingRows) {
+  constexpr int kExported = 1024;
+  constexpr int kMaxWrite = 96;
+  constexpr int kRuntime = 47;
+  const auto limited =
+      df::draft_cache_config(kExported, kMaxWrite, 4, kRuntime);
+  EXPECT_EQ(limited.capacity, kRuntime);
+  EXPECT_EQ(limited.initial_capacity, kRuntime);
+  EXPECT_EQ(limited.declared_capacity, kExported);
+  EXPECT_EQ(limited.max_write, kMaxWrite);
+  EXPECT_EQ(limited.max_seqs, 4);
+
+  const auto automatic = df::draft_cache_config(kExported, kMaxWrite, 4, 0);
+  EXPECT_EQ(automatic.capacity, kExported);
+  EXPECT_EQ(automatic.initial_capacity, 512);
+  EXPECT_FALSE(automatic.declared_capacity);
+  const auto small_export = df::draft_cache_config(128, kMaxWrite, 4, 0);
+  EXPECT_EQ(small_export.capacity, 128);
+  EXPECT_EQ(small_export.initial_capacity, 128);
+  EXPECT_FALSE(small_export.declared_capacity);
+  const auto shared =
+      df::draft_cache_config(kExported, kMaxWrite, std::nullopt, kRuntime);
+  EXPECT_EQ(shared.capacity, kExported);
+  EXPECT_EQ(shared.initial_capacity, 512);
+  EXPECT_FALSE(shared.declared_capacity);
+  EXPECT_FALSE(shared.max_seqs);
+}
+
 TEST(CudaDFlash, StaticPaddingPutsUnusedContextAfterEveryBlock) {
   const std::vector<std::uint8_t> a{1, 1, 2, 2}, b{3, 3};
   auto plan =
