@@ -17,6 +17,32 @@
 
 namespace ptn {
 
+// An owner's candidates for `length` positions: [length, top_k] token ids
+// and the selector's [length, top_k, top_k] scores, position p's [i][j] the
+// score of candidate j after candidate i of position p - 1 (or the anchor).
+struct DFlashProposal {
+  int64_t length = 0;
+  int64_t top_k = 0;
+  std::vector<int64_t> candidate_ids;
+  std::vector<float> scores;
+
+  // The best candidate of each position after the one chosen before it.
+  std::vector<int64_t> greedy_path() const;
+};
+
+// How many tokens of `path` a greedy target accepts, given `choices[i]`, the
+// target's token after the anchor and path[0, i): it keeps path[i] while
+// that is choices[i].
+size_t greedy_accepts(
+    const std::vector<int64_t>& path,
+    const std::vector<int64_t>& choices);
+
+// What a draft needs from its target's context: the values it taps, by name,
+// in the order its context rows concatenate them.
+struct DFlashTargetRequirements {
+  std::vector<std::string> taps;
+};
+
 // A DFlash or DFlash2 draft package (examples/hf_llm/export_dflash.py) on one
 // engine, over the off-graph cell cache its draft_forward attends: per
 // sequence, the draft's K/V of the target's hidden states, which each call
@@ -24,22 +50,16 @@ namespace ptn {
 class DFlashDraft {
  public:
   // One owner of a call: the new context rows it adds to its sequence, then
-  // the block [anchor, mask, ...] that proposes.
+  // the block [anchor, mask, ...] that proposes. The rows are [context_count,
+  // context_width()] target hidden states at `context` in host memory.
   struct Owner {
     int32_t seq = 0;
-    // [context_count, context_width()] target hidden states, row-major.
     const float* context = nullptr;
     int64_t context_count = 0;
     uint64_t anchor = 0;
   };
 
-  // An owner's candidates for `proposals` rows: [proposals, top_k] token ids
-  // and the selector's [proposals, top_k, top_k] scores, row p's [i][j] the
-  // score of candidate j after candidate i of row p - 1 (or the anchor).
-  struct Proposal {
-    std::vector<int64_t> candidate_ids;
-    std::vector<float> scores;
-  };
+  using Proposal = DFlashProposal;
 
   // Loads `path` into a context of `host` whose cache, of `capacity` cells,
   // the CacheFactory backend `cache_backend_id` builds, in F16 when `half`,
@@ -52,6 +72,10 @@ class DFlashDraft {
       int capacity,
       bool half,
       const ImportBase& base = {});
+
+  // The tap names of the draft package at `path`, by role: `blk.{i}.inp` for
+  // each target layer i. Reads the package's metadata only.
+  static DFlashTargetRequirements target_requirements(const std::string& path);
 
   ~DFlashDraft();
   DFlashDraft(const DFlashDraft&) = delete;
@@ -70,6 +94,14 @@ class DFlashDraft {
   // The base values, by llm name (blk.N.inp), whose rows a context row
   // concatenates in order.
   const std::vector<std::string>& target_taps() const;
+
+  // How many sequences may be live at once.
+  int max_seqs() const;
+  // Whether step(owners, proposals) fits: owners within max_seqs() and the
+  // owners draft_forward was compiled for, 1 to max_context() new rows, 1 to
+  // block_size() - 1 proposals, and cells for every owner's rows and block
+  // beside what the sequences hold.
+  bool can_draft(const std::vector<Owner>& owners, int proposals) const;
 
   int32_t seq_new();
   bool seq_rm(int32_t seq);
