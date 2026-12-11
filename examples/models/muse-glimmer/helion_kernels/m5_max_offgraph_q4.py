@@ -7,14 +7,15 @@
 """Pinned Helion chains for Apple M5 Max over compressed 4-bit K/V: target
 ``apple-m5-max-offgraph-q4``.
 
-Decode (one query row) over a full-attention layer the cache keeps compressed
-(``kv_quant_impl = auto``) in Q4_GS32_ZPF16, the BF16 activations' queries
-of the TorchAO 8da4w checkpoint: a 4-bit flash-decoding partial
+Decode (one query row) and the DFlash verify (8 or 16 rows: a draft block and
+its root) over a full-attention layer the cache keeps compressed
+(``kv_quant_impl = auto``) in Q4_GS32_ZPF16, the BF16 activations' queries of
+the TorchAO 8da4w checkpoint: a 4-bit flash-decoding partial
 (``compressed_kv_attention_kernels``, decoding the codes in registers) in the
 chunks an M5 Max sweep of 4-bit storage picks per range of live keys, and the
-combine of ``m5_max_attention_kernels``, at the sweep's configs. Every
-other call over such a layer decodes its codes to BF16 and attends with the
-BF16 chains or the cache's own attention.
+combine of ``m5_max_attention_kernels``, at the sweep's configs. Every other
+call over such a layer decodes its codes to BF16 and attends with the BF16
+chains or the cache's own attention.
 
 Each chain serves planes of any size: the partial specializes every size and
 stride but the slots, and Helion stages its decoded K tile for the matrix
@@ -79,28 +80,49 @@ COMBINE = {
     "num_warps": 4,
     "pid_type": "flat",
 }
+#: The partial with 64-row tiles of 4 warps: decodes each K and V tile for
+#: more rows at long contexts.
+WIDE = {
+    "block_sizes": [64, 32],
+    "loop_orders": [[1, 0, 2]],
+    "metal_matmul": "mpp",
+    "num_warps": 4,
+}
+#: The verify's query rows: for each, per range of live keys (inclusive), the
+#: chunks and the partial's config.
+VERIFY = {
+    8: ((8, 4095, 8, PARTIAL), (4096, 65535, 16, PARTIAL), (65536, 1 << 30, 128, WIDE)),
+    16: (
+        (16, 4095, 8, PARTIAL),
+        (4096, 65535, 16, PARTIAL),
+        (65536, 1 << 30, 64, WIDE),
+    ),
+}
 #: ExecuTorch's KVStorage::Q4_GS32_ZPF16.
 Q4_GS32_ZPF16 = 1
 
 
-def decode_chain(lo: int, hi: int, chunks: int) -> Variant:
-    """The partial in ``chunks`` chunks and the combine, for one query row
-    with ``lo`` to ``hi`` live keys over planes of any size."""
+def decode_chain(
+    lo: int, hi: int, chunks: int, partial=PARTIAL, combine=COMBINE, rows: int = 1
+) -> Variant:
+    """The partial at config ``partial`` in ``chunks`` chunks and the combine
+    at config ``combine``, for ``rows`` query rows with ``lo`` to ``hi`` live
+    keys (the last row's) over planes of any size."""
     bf, f16, f32 = "bfloat16", "float16", "float32"
     slots = Dim("slots", 2, MAX_SLOTS)
-    q_view = (GROUPS, HPG, HEAD_DIM)
+    q_view = (GROUPS, HPG * rows, HEAD_DIM)
     words = (GROUPS, slots, HEAD_DIM // 8)
     params = (GROUPS, slots, HEAD_DIM // 16)
     partial = PinnedLaunch(
         KernelRef(PARTIAL_KERNELS, "q4kv_partial"),
-        PARTIAL,
+        partial,
         (
             TensorSpec(q_view, bf),
             TensorSpec(words, "int32"),
             TensorSpec(params, f16),
             TensorSpec(words, "int32"),
             TensorSpec(params, f16),
-            TensorSpec((1,), "int64"),
+            TensorSpec((rows,), "int64"),
             SCALE,
             chunks,
         ),
@@ -110,15 +132,15 @@ def decode_chain(lo: int, hi: int, chunks: int) -> Variant:
             ("kp", View("k_params", params, f16)),
             ("vc", View("v", words, "int32")),
             ("vp", View("v_params", params, f16)),
-            ("pos", Positions("start", 1)),
+            ("pos", Positions("start", rows)),
         ),
     )
     merge = PinnedLaunch(
         KernelRef(COMBINE_KERNELS, "gqa_attention_combine"),
-        COMBINE,
+        combine,
         (
-            TensorSpec((chunks, GROUPS, HPG, HEAD_DIM), f32),
-            TensorSpec((chunks, GROUPS, HPG), f32),
+            TensorSpec((chunks, GROUPS, HPG * rows, HEAD_DIM), f32),
+            TensorSpec((chunks, GROUPS, HPG * rows), f32),
             TensorSpec(q_view, bf),
         ),
         (("o", Output(0, "o")), ("lse", Output(0, "lse"))),
@@ -126,12 +148,12 @@ def decode_chain(lo: int, hi: int, chunks: int) -> Variant:
     codes = TensorSpec((1, GROUPS, slots, HEAD_DIM // 2), "uint8")
     scales = TensorSpec((1, GROUPS, slots, HEAD_DIM // 16), f16)
     call = (
-        ("q", TensorSpec((1, HEADS, 1, HEAD_DIM), bf)),
+        ("q", TensorSpec((1, HEADS, rows, HEAD_DIM), bf)),
         ("k", codes),
         ("k_params", scales),
         ("v", codes),
         ("v_params", scales),
-        ("start", IntRange(lo - 1, hi - 1)),
+        ("start", IntRange(lo - rows, hi - rows)),
         ("window", 0),
         ("scale", SCALE),
         ("storage", Q4_GS32_ZPF16),
@@ -140,8 +162,13 @@ def decode_chain(lo: int, hi: int, chunks: int) -> Variant:
 
 
 def decode_chains():
-    """A chain per range of live keys."""
-    return tuple(decode_chain(*lives) for lives in LIVES)
+    """A decode chain per range of live keys, then the verify's: for each
+    row count, a chain per range of live keys."""
+    return tuple(decode_chain(*lives) for lives in LIVES) + tuple(
+        decode_chain(lo, hi, chunks, partial, COMBINE, rows)
+        for rows, lives in VERIFY.items()
+        for lo, hi, chunks, partial in lives
+    )
 
 
 TARGET = HelionTarget(
