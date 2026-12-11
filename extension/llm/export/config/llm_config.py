@@ -218,6 +218,7 @@ class ModelConfig:
     output_prune_map: Optional[str] = None
     input_prune_map: Optional[str] = None
     use_kv_cache: bool = False
+    use_ring_kv_cache: bool = False
     quantize_kv_cache: bool = False
     static_quantize_kv_cache: bool = False
     static_quantize_kv_cache_scale: float = 1.0 / 127.0
@@ -812,6 +813,8 @@ class LlmConfig:
             llm_config.model.input_prune_map = args.input_prune_map
         if hasattr(args, "use_kv_cache"):
             llm_config.model.use_kv_cache = args.use_kv_cache
+        if hasattr(args, "use_ring_kv_cache"):
+            llm_config.model.use_ring_kv_cache = args.use_ring_kv_cache
         if hasattr(args, "quantize_kv_cache"):
             llm_config.model.quantize_kv_cache = args.quantize_kv_cache
         if hasattr(args, "static_quantize_kv_cache"):
