@@ -324,6 +324,21 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
       --dequantize_weight_only_for_testing
       --gtest_filter=-linear_*:*.quantized_*:elu_float.elu_f32_alpha_*:gdn_*.recurrent_*:${_native_exact_filter}
   )
+  if(GGML_BACKEND_DL)
+    # ggml searches the working directory for its backend modules.
+    set(_native_ggml_host_tests
+        native_ggml_engine_test native_ggml_engine_contract_test
+        native_ggml_sample_test native_ggml_sample_test_act_quant
+        native_ggml_sample_test_no_linear
+    )
+    if(TARGET native_batching)
+      list(APPEND _native_ggml_host_tests native_batching_test)
+    endif()
+    set_tests_properties(
+      ${_native_ggml_host_tests} PROPERTIES WORKING_DIRECTORY
+                                            ${NATIVE_GGML_BACKEND_DIR}
+    )
+  endif()
   target_compile_options(
     native_ggml_sample_test
     PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
