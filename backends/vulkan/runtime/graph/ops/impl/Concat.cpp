@@ -132,12 +132,16 @@ void add_concat_node(
     const ValueRef tensors_ref,
     const ValueRef dim_ref,
     const ValueRef out) {
+  const auto storage = graph.storage_type_of(out);
   std::vector<ValueRef> in_value_refs;
 
   {
     const ValueListPtr tensors = graph.get_value_list(tensors_ref);
 
     for (const ValueRef in : *tensors) {
+      VK_CHECK_COND(
+          graph.storage_type_of(in) == storage,
+          "cat inputs must have the same storage type as the output");
       in_value_refs.push_back(in);
     }
   }
@@ -220,7 +224,7 @@ void add_concat_node(
       } else if (current_batch_size == 3) {
         kernel_name += "_3";
       }
-      add_storage_type_suffix(kernel_name, graph.storage_type_of(out));
+      add_storage_type_suffix(kernel_name, storage);
       add_dtype_suffix(kernel_name, graph.dtype_of(out));
 
       DispatchNode::ResizeFunction resize_fn = nullptr;
@@ -253,16 +257,13 @@ void add_concat_node(
       vkapi::ParamsBindList param_buffers;
 
       for (const ValueRef in_ref : batch_inputs) {
-        param_buffers.append(graph.sizes_ubo(in_ref));
+        param_buffers.append(graph.meta_ubo(in_ref));
       }
 
-      std::string kernel_name = "update_concat_offset";
-      if (current_batch_size == 1) {
-        kernel_name += "_1";
-      } else if (current_batch_size == 2) {
-        kernel_name += "_2";
-      } else if (current_batch_size == 3) {
-        kernel_name += "_3";
+      std::string kernel_name =
+          "update_concat_offset_" + std::to_string(batch_size);
+      if (graph.is_buffer_storage(out)) {
+        kernel_name += "_buffer";
       }
       add_dtype_suffix(kernel_name, graph.dtype_of(concat_offset));
 
