@@ -3816,23 +3816,26 @@ GraphInstance GgmlExecutable::build_graph(
 
 } // namespace
 
+bool is_ggml_gpu_device(ggml_backend_dev_t device) {
+  const enum ggml_backend_dev_type type = ggml_backend_dev_type(device);
+  return type == GGML_BACKEND_DEVICE_TYPE_GPU ||
+      type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+}
+
 ggml_backend_dev_t select_ggml_gpu_device(const GgmlEngineOptions& options) {
   int remaining = options.device_index;
   for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
     ggml_backend_dev_t device = ggml_backend_dev_get(i);
-    const enum ggml_backend_dev_type type = ggml_backend_dev_type(device);
-    if (type != GGML_BACKEND_DEVICE_TYPE_GPU &&
-        type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
-      continue;
-    }
-    if (remaining-- == 0) {
+    if (is_ggml_gpu_device(device) && remaining-- == 0) {
       return device;
     }
   }
+  const std::string issues = ggml_backend_issue_summary();
   throw std::runtime_error(
       "ggml: GPU device " + std::to_string(options.device_index) +
       " is unavailable (" + std::to_string(options.device_index - remaining) +
-      " GPU devices registered by the linked ggml backends)");
+      " GPU devices registered by ggml's backends)" +
+      (issues.empty() ? "" : ": " + issues));
 }
 
 // cppcheck-suppress unusedFunction
