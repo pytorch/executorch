@@ -71,6 +71,20 @@ def _parse_args(argv=None):
         "ggml GPU backend (Metal on Apple, or one enabled in the build).",
     )
     parser.add_argument(
+        "--kv-storage",
+        choices=("fp32", "q4_gs32_zpf16", "q4_1"),
+        help="--backend mlx or cuda: the off-graph KV storage of the "
+        "full-attention layers (the windowed layers stay unquantized); the "
+        "worker's default otherwise, fp32 on MLX and the program's own on CUDA, "
+        "which refuses any other.",
+    )
+    parser.add_argument(
+        "--kv-quant-impl",
+        choices=("auto", "emulated"),
+        help="--backend mlx or cuda: keep quantized KV layers compressed (auto, "
+        "the worker's default) or store their values unpacked (emulated).",
+    )
+    parser.add_argument(
         "--native-kv-dtype",
         choices=("auto", "fp32", "fp16"),
         help="--backend native: the KV cache storage; auto, the default, is "
@@ -260,6 +274,11 @@ def _validate_backend(parser, args):
             f"--backend native; the {args.backend} program carries its own draft"
         )
     if args.backend == "native":
+        if args.kv_storage is not None or args.kv_quant_impl is not None:
+            parser.error(
+                "--kv-storage and --kv-quant-impl need --backend mlx or cuda; "
+                "use --native-kv-dtype"
+            )
         if args.native_cpu_threads is not None and args.native_cpu_threads < 0:
             parser.error("--native-cpu-threads must be nonnegative")
         if args.dflash and args.dflash_draft is None:
@@ -337,6 +356,8 @@ def _worker_command(args):
         ("eos_id", args.eos_id),
         ("data_path", args.data_path),
         ("pos_embed_path", args.pos_embed_path),
+        ("kv_storage", args.kv_storage),
+        ("kv_quant_impl", args.kv_quant_impl),
         ("native_device", args.native_device),
         ("native_kv_dtype", args.native_kv_dtype),
         ("native_cpu_threads", args.native_cpu_threads),
