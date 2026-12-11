@@ -46,7 +46,7 @@ bool needs_prepack(const Graph& graph, const Node& node, ValueId constant_id) {
   if (key.starts_with(kPrefix)) {
     key.remove_prefix(kPrefix.size());
   }
-  constexpr std::array<std::string_view, 10> kOps{
+  constexpr std::array<std::string_view, 11> kOps{
       "aten._to_copy.default",
       "aten.add.Tensor",
       "aten.cat.default",
@@ -55,6 +55,7 @@ bool needs_prepack(const Graph& graph, const Node& node, ValueId constant_id) {
       "aten.mul.Tensor",
       "aten.repeat.default",
       "aten.slice_copy.Tensor",
+      "aten.view_copy.default",
       "aten.where.self",
       "et_vk.sdpa.default",
   };

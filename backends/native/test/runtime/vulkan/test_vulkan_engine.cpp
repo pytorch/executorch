@@ -5283,6 +5283,29 @@ TEST(VulkanStoredConstantViewTest, ReturnsAliasOfStoredConstant) {
   EXPECT_EQ(output, weight);
 }
 
+TEST(VulkanStoredConstantViewTest, ViewCopyOfStoredConstant) {
+  const std::vector<float> weight = {1.0f, -2.0f, 3.0f, -4.0f, 5.0f, -6.0f};
+  for (const std::vector<int64_t>& sizes :
+       {std::vector<int64_t>{6}, std::vector<int64_t>{3, 2}}) {
+    SCOPED_TRACE(sizes.size());
+    CallProgram program;
+    program.constant("weight", {2, 3});
+    program.call(
+        "copy",
+        "torch.ops.aten.view_copy.default",
+        sizes,
+        {program.tensor_arg("self", "weight"),
+         program.ints_arg("size", sizes)});
+    auto compiled = compile_program(
+        program.finish({"copy"}), stored_floats({{"weight", {2, 3}, weight}}));
+    compiled.executable->execute();
+    std::vector<float> out(weight.size());
+    compiled.executable->get_output(
+        0, out.data(), out.size(), ScalarType::Float);
+    EXPECT_EQ(out, weight);
+  }
+}
+
 TEST(VulkanEngineTest, ClonesAndClampsStoredConstant) {
   const std::string header =
       R"({"bias":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}})";

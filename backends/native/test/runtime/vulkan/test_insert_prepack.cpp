@@ -124,6 +124,22 @@ TEST(InsertPrepackTest, ViewAliasesPrepackedConstant) {
       method.graph.node(3).input_value_ids(), (std::vector<ValueId>{2, 4}));
 }
 
+TEST(InsertPrepackTest, PrepacksConstantViewCopyInput) {
+  Method method = make_method();
+  Node& view = method.graph.node(2);
+  view.target = "torch.ops.aten.view_copy.default";
+  view.inputs = {
+      {.name = "self", .arg = TensorArg{1}},
+      {.name = "size", .arg = IntListArg{.values = {4}}}};
+  method.graph.node(3).target = "torch.ops.aten.linear.default";
+  method.graph.rebuild_def_use();
+
+  ASSERT_EQ(insert_prepack_nodes(method), 1);
+  EXPECT_EQ(method.graph.node(2).input_value_ids(), std::vector<ValueId>({4}));
+  EXPECT_EQ(
+      method.graph.node(3).input_value_ids(), (std::vector<ValueId>{2, 1}));
+}
+
 TEST(InsertPrepackTest, PrepacksConstantSliceInput) {
   Method method = make_method();
   method.graph.node(2).target = "torch.ops.aten.slice_copy.Tensor";
