@@ -655,8 +655,9 @@ class TestMLXPartitionerSharedConstants(unittest.TestCase):
 
             def forward(self, x):
                 y = self.linear(x) + self.linear(x * 2)
-                # elu is not lowered, so the last use lands in a second delegate.
-                return self.linear(torch.nn.functional.elu(y))
+                # MLX has no float64, so this elu stays on the CPU and the last
+                # use lands in a second delegate.
+                return self.linear(torch.nn.functional.elu(y.double()).float())
 
         _, delegates, err = _run(SharedLinear().eval(), (torch.randn(2, 4),))
         self.assertGreater(delegates, 1)
@@ -698,8 +699,10 @@ class TestMLXPartitionerSharedConstants(unittest.TestCase):
                 self.linear = nn.Linear(4, 4)
 
             def forward(self, x):
-                # elu is not lowered, so the second use lands in another delegate.
-                return self.linear(torch.nn.functional.elu(self.linear(x)))
+                # MLX has no float64, so this elu stays on the CPU and the
+                # second use lands in another delegate.
+                hidden = torch.nn.functional.elu(self.linear(x).double())
+                return self.linear(hidden.float())
 
         model = SharedLinear().eval()
         weight = model.linear.weight.detach().clone()
