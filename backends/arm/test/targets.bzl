@@ -107,6 +107,7 @@ def define_arm_tests():
         "misc/test_tosa_constant_pool.py",
         "misc/test_tosa_mx_tensor.py",
         "misc/test_tosa_operator_support.py",
+        "misc/tosa_dialect/test_data_layout_ops.py",
         "misc/tosa_dialect/test_tosa_dialect_cast_to_block_scaled.py",
         "misc/tosa_dialect/test_tosa_dialect_constants.py",
         "misc/tosa_dialect/test_tosa_dialect_conversion_ops.py",
@@ -191,7 +192,10 @@ def define_arm_tests():
                 "//executorch/devtools/etdump:serialize",
             ] if test_name == "etdump_to_chrome_trace" else []) + ([
                 "//executorch/backends/arm/tosa:tosa_mx_tensor",
-            ] if test_file == "misc/test_tosa_mx_tensor.py" else []) + ([
+            ] if test_file in (
+                "misc/test_tosa_mx_tensor.py",
+                "misc/tosa_dialect/test_data_layout_ops.py",
+            ) else []) + ([
                 "//executorch/extension/llm/custom_ops:custom_ops_aot_py",
             ] if preload_custom_sdpa else []) + ([
                 "//executorch/backends/arm/scripts:generate_ethosu_linux_pmu_events",
