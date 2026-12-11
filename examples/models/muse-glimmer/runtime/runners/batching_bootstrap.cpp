@@ -20,8 +20,31 @@
 #include <utility>
 
 DEFINE_string(pte, "", "Muse Glimmer off-graph program");
-DEFINE_bool(dflash, false, "Enable DFlash with an off-graph DFlash program");
-DEFINE_int32(dflash_n_draft, 0, "DFlash proposals; zero uses exported maximum");
+DEFINE_bool(
+    dflash,
+    false,
+    "Enable DFlash with an off-graph DFlash program, or on the native backend "
+    "with --dflash_draft");
+DEFINE_int32(
+    dflash_n_draft,
+    0,
+    "DFlash proposals a step; zero uses the most the draft makes (its block "
+    "size minus one)");
+DEFINE_string(
+    dflash_draft,
+    "",
+    "Native backend: the DFlash or DFlash2 draft .ptn exported for --pte; "
+    "required with --dflash. CUDA and MLX programs carry their own draft");
+DEFINE_bool(
+    dflash_on_cpu,
+    false,
+    "Native backend: allow --dflash on the CPU device, where drafting can be "
+    "slower than decoding alone");
+DEFINE_int32(
+    dflash_max_verify_rows,
+    0,
+    "Native backend: rows every DFlash session of a step verifies together, "
+    "each drafting at most its share less one; zero: no limit");
 DEFINE_string(tokenizer, "", "Matching Hugging Face tokenizer JSON");
 DEFINE_string(data_path, "", "Optional external weights file");
 DEFINE_string(pos_embed_path, "", "Optional vision positional table path");
@@ -118,7 +141,10 @@ create_muse_glimmer_batching_runtime() {
           "native_kv_dtype",
           "native_cpu_threads",
           "native_dequantize_weight_only_for_testing",
-          "native_f32_attention_kv_for_testing"}) {
+          "native_f32_attention_kv_for_testing",
+          "dflash_draft",
+          "dflash_on_cpu",
+          "dflash_max_verify_rows"}) {
       if (!gflags::GetCommandLineFlagInfoOrDie(flag).is_default) {
         throw std::invalid_argument(
             std::string("--") + flag + " requires --backend=native");
@@ -217,6 +243,9 @@ create_muse_glimmer_batching_runtime() {
   backend.bos_id = FLAGS_bos_id;
   backend.use_dflash = FLAGS_dflash;
   backend.dflash_n_draft = FLAGS_dflash_n_draft;
+  backend.dflash_draft_path = FLAGS_dflash_draft;
+  backend.dflash_on_cpu = FLAGS_dflash_on_cpu;
+  backend.dflash_max_verify_rows = FLAGS_dflash_max_verify_rows;
   backend.native_device = FLAGS_native_device;
   backend.native_kv_dtype = FLAGS_native_kv_dtype;
   backend.kv_storage = kv_storage;
