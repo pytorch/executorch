@@ -61,6 +61,11 @@
 #include <ggml.h>
 #include <gtest/gtest.h>
 
+#ifndef PTN_GGML_TEST_DEVICE_GPU
+#include <executorch/backends/native/runtime/engine/ggml/GgmlEngineFlags.h>
+#include <gflags/gflags.h>
+#endif
+
 namespace ptn {
 namespace {
 
@@ -403,6 +408,7 @@ TEST(GgmlEngineTest, KeepsPositionalOptionsInitializers) {
   EXPECT_EQ(options.cpu_threads, 0);
   EXPECT_EQ(options.graph_size, 4096u);
   EXPECT_TRUE(options.backend_dir.empty());
+  EXPECT_TRUE(options.gpu_backend.empty());
   EXPECT_NE(GgmlEngineHost::create(options), nullptr);
 }
 
@@ -1017,6 +1023,12 @@ TEST(GgmlEngineTest, BackendReportListsTheCpuDevice) {
   ASSERT_NE(cpu, report.devices.end());
   EXPECT_EQ(cpu->backend, "CPU");
   EXPECT_EQ(cpu->gpu_index, -1);
+  EXPECT_EQ(cpu->id, "cpu");
+  EXPECT_EQ(
+      cpu->name,
+      ggml_backend_dev_name(
+          ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)));
+  EXPECT_EQ(cpu->device_id, "");
   EXPECT_GT(cpu->memory_total, 0u);
 #ifdef GGML_BACKEND_DL
   EXPECT_TRUE(report.dynamic);
@@ -1037,14 +1049,17 @@ TEST(GgmlEngineTest, BackendReportJsonEscapesStrings) {
             .backend = "CPU",
             .type = GgmlDeviceType::Cpu,
             .memory_free = 1,
-            .memory_total = 2},
+            .memory_total = 2,
+            .id = "cpu"},
            {.name = "CUDA0",
             .description = "GPU \xe2\x82\xac\xe2\x82",
             .backend = "CUDA",
             .type = GgmlDeviceType::Gpu,
             .gpu_index = 0,
             .memory_free = 3,
-            .memory_total = 4}},
+            .memory_total = 4,
+            .id = "cuda:0",
+            .device_id = "0000:c1:00.0"}},
       .issues = {{.module = "libggml-hip.so", .reason = "x\ty\x01\xc0\xaf"}},
       .log = "w\r"};
   EXPECT_EQ(
@@ -1053,13 +1068,219 @@ TEST(GgmlEngineTest, BackendReportJsonEscapesStrings) {
       "\xc3\xa9"
       R"(/caf\ufffd","devices":[)"
       R"({"name":"CPU","description":"a\nb\\","backend":"CPU","type":"cpu",)"
-      R"("gpu_index":-1,"memory_free":1,"memory_total":2},)"
+      R"("gpu_index":-1,"memory_free":1,"memory_total":2,"id":"cpu",)"
+      R"("device_id":""},)"
       R"({"name":"CUDA0","description":"GPU )"
       "\xe2\x82\xac"
       R"(\ufffd\ufffd","backend":"CUDA","type":"gpu",)"
-      R"("gpu_index":0,"memory_free":3,"memory_total":4}],)"
+      R"("gpu_index":0,"memory_free":3,"memory_total":4,"id":"cuda:0",)"
+      R"("device_id":"0000:c1:00.0"}],)"
       R"("issues":[{"module":"libggml-hip.so",)"
       R"("reason":"x\ty\u0001\ufffd\ufffd"}],"log":"w\r"})");
+}
+
+// Device names as the runners' --device and the report's ids spell them; the
+// CPU and any-backend GPU names keep their meaning. ROCm:1 is not spelled as
+// an id: backend names match in any case.
+TEST(GgmlEngineTest, SetsTheDeviceFromItsName) {
+  struct Expected {
+    GgmlDevice device;
+    int device_index;
+    std::string gpu_backend;
+    bool indexed;
+    bool operator==(const Expected&) const = default;
+  };
+  const std::vector<std::pair<std::string, Expected>> cases = {
+      {"cpu", {GgmlDevice::Cpu, 0, "", false}},
+      {"gpu", {GgmlDevice::Gpu, 0, "", false}},
+      {"gpu:2", {GgmlDevice::Gpu, 2, "", true}},
+      {"cuda", {GgmlDevice::Gpu, 0, "cuda", false}},
+      {"rocm:1", {GgmlDevice::Gpu, 1, "rocm", true}},
+      {"ROCm:1", {GgmlDevice::Gpu, 1, "ROCm", true}},
+      {"ggml-virtgpu:0", {GgmlDevice::Gpu, 0, "ggml-virtgpu", true}},
+  };
+  for (const auto& [name, expected] : cases) {
+    SCOPED_TRACE(name);
+    GgmlEngineOptions options{
+        .device = GgmlDevice::Gpu, .device_index = 7, .gpu_backend = "stale"};
+    const bool indexed = set_ggml_device(options, name);
+    EXPECT_EQ(
+        (Expected{
+            options.device,
+            options.device_index,
+            options.gpu_backend,
+            indexed}),
+        expected);
+  }
+}
+
+// The last is a report's device_id, a PCI bus id; the name is its id.
+TEST(GgmlEngineTest, RefusesMalformedDeviceNames) {
+  for (const std::string name :
+       {"",
+        "gpu:",
+        "gpu:-1",
+        "gpu:-0",
+        "cuda:-00",
+        "gpu:+1",
+        "gpu: 1",
+        "gpu:x",
+        "gpu:1x",
+        "gpu:1:2",
+        ":0",
+        "cpu:0",
+        "0000:c1:00.0"}) {
+    SCOPED_TRACE(name);
+    GgmlEngineOptions options;
+    EXPECT_THROW(set_ggml_device(options, name), std::invalid_argument);
+  }
+}
+
+// Every id the report gives is a device name that picks that device.
+TEST(GgmlEngineTest, BackendReportIdsAreDeviceNames) {
+  for (const GgmlDeviceInfo& device : ggml_backend_report("").devices) {
+    if (device.id.empty()) {
+      continue;
+    }
+    SCOPED_TRACE(device.id);
+    GgmlEngineOptions options;
+    set_ggml_device(options, device.id);
+    if (device.type == GgmlDeviceType::Cpu) {
+      EXPECT_EQ(options.device, GgmlDevice::Cpu);
+      continue;
+    }
+    EXPECT_EQ(options.device, GgmlDevice::Gpu);
+    EXPECT_EQ(
+        ascii_lowercase(options.gpu_backend) + ":" +
+            std::to_string(options.device_index),
+        device.id);
+  }
+}
+
+// GPU numbering over two vendors' GPUs: gpu:<n> counts every backend's GPUs, a
+// backend name only its own, so rocm:1 skips the CUDA GPUs, and every id picks
+// the device it was given for.
+TEST(GgmlEngineTest, NumbersGpusPerBackend) {
+  const std::vector<GgmlRegistryDevice> registry = {
+      {.backend = "CPU"},
+      {.backend = "CUDA", .gpu = true},
+      {.backend = "ROCm", .gpu = true},
+      {.backend = "BLAS"},
+      {.backend = "CUDA", .gpu = true},
+      {.backend = "ROCm", .gpu = true},
+      {.backend = "ggml-virtgpu", .gpu = true},
+  };
+  const std::vector<GgmlGpuNumber> gpus = number_ggml_gpus(registry);
+  std::vector<std::tuple<size_t, int, std::string>> numbered;
+  numbered.reserve(gpus.size());
+  for (const GgmlGpuNumber& gpu : gpus) {
+    numbered.emplace_back(gpu.registry_index, gpu.gpu_index, gpu.id);
+  }
+  const std::vector<std::tuple<size_t, int, std::string>> expected = {
+      {1, 0, "cuda:0"},
+      {2, 1, "rocm:0"},
+      {4, 2, "cuda:1"},
+      {5, 3, "rocm:1"},
+      {6, 4, "ggml-virtgpu:0"}};
+  EXPECT_EQ(numbered, expected);
+  constexpr size_t kNone = std::numeric_limits<size_t>::max();
+  const auto pick = [&gpus](const std::string& name) {
+    GgmlEngineOptions options;
+    set_ggml_device(options, name);
+    const std::optional<GgmlGpuNumber> gpu =
+        find_ggml_gpu(gpus, options.gpu_backend, options.device_index);
+    return gpu ? gpu->registry_index : kNone;
+  };
+  EXPECT_EQ(pick("rocm:1"), 5u);
+  EXPECT_EQ(pick("ROCm"), 2u);
+  EXPECT_EQ(pick("gpu:1"), 2u);
+  EXPECT_EQ(pick("rocm:2"), kNone);
+  EXPECT_EQ(pick("gpu:5"), kNone);
+  for (const GgmlGpuNumber& gpu : gpus) {
+    EXPECT_EQ(pick(gpu.id), gpu.registry_index) << gpu.id;
+    EXPECT_EQ(pick("gpu:" + std::to_string(gpu.gpu_index)), gpu.registry_index)
+        << gpu.id;
+  }
+}
+
+// Of two CPU devices, only the first, the one a CPU host opens, is "cpu".
+TEST(GgmlEngineTest, NamesOnlyTheCpuAHostOpens) {
+  const std::vector<GgmlRegistryDevice> registry = {
+      {.backend = "CPU", .cpu = true},
+      {.backend = "CUDA", .gpu = true},
+      {.backend = "CPU", .cpu = true},
+      {.backend = "BLAS"},
+  };
+  const std::vector<std::string> expected = {"cpu", "cuda:0", "", ""};
+  EXPECT_EQ(ggml_device_ids(registry), expected);
+}
+
+#ifndef PTN_GGML_TEST_DEVICE_GPU
+// --device_index applies to a --device without :<n> and conflicts with one.
+TEST(GgmlEngineTest, ReadsTheDeviceFlags) {
+  const gflags::FlagSaver saver;
+  struct Case {
+    std::string device;
+    int device_index;
+    int expected_index;
+    std::string expected_backend;
+  };
+  for (const Case& c :
+       {Case{"gpu:2", 0, 2, ""},
+        Case{"rocm:1", 0, 1, "rocm"},
+        Case{"cuda", 1, 1, "cuda"}}) {
+    SCOPED_TRACE(c.device);
+    gflags::SetCommandLineOption("device", c.device.c_str());
+    gflags::SetCommandLineOption(
+        "device_index", std::to_string(c.device_index).c_str());
+    const GgmlEngineOptions options = ggml_engine_options_from_flags();
+    EXPECT_EQ(options.device, GgmlDevice::Gpu);
+    EXPECT_EQ(options.device_index, c.expected_index);
+    EXPECT_EQ(options.gpu_backend, c.expected_backend);
+  }
+  gflags::SetCommandLineOption("device", "gpu:1");
+  gflags::SetCommandLineOption("device_index", "2");
+  EXPECT_THROW(ggml_engine_options_from_flags(), std::invalid_argument);
+}
+#endif
+
+// A backend that registered no GPU device is refused by name, whatever other
+// backends registered; the CPU name still makes a host.
+TEST(GgmlEngineTest, RefusesAGpuBackendWithoutDevices) {
+  GgmlEngineOptions options;
+  set_ggml_device(options, "nosuch:0");
+  try {
+    GgmlEngineHost::create(options);
+    FAIL() << "made a host on backend nosuch";
+  } catch (const std::runtime_error& error) {
+    EXPECT_NE(
+        std::string(error.what())
+            .find("ggml: nosuch GPU device 0 is unavailable (0 registered "
+                  "by that backend; GPU devices by backend: "),
+        std::string::npos)
+        << error.what();
+  }
+  set_ggml_device(options, "gpu:1000");
+  try {
+    GgmlEngineHost::create(options);
+    FAIL() << "made a host on GPU device 1000";
+  } catch (const std::runtime_error& error) {
+    const std::string message = error.what();
+    EXPECT_TRUE(message.starts_with("ggml: GPU device 1000 is unavailable ("))
+        << message;
+    EXPECT_NE(
+        message.find(" GPU devices registered by ggml's backends)"),
+        std::string::npos)
+        << message;
+  }
+  set_ggml_device(options, "cpu");
+  EXPECT_NE(GgmlEngineHost::create(options), nullptr);
+}
+
+TEST(GgmlEngineTest, RefusesAGpuBackendOnTheCpuDevice) {
+  EXPECT_THROW(
+      GgmlEngineHost::create(GgmlEngineOptions{.gpu_backend = "cuda"}),
+      std::invalid_argument);
 }
 
 #if defined(__linux__) || defined(__APPLE__)
@@ -8178,6 +8399,150 @@ TEST(GgmlEngineGpuTest, BackendReportListsTheGpu) {
   EXPECT_NE(
       ggml_backend_report_json(report).find(R"("type":"gpu","gpu_index":0)"),
       std::string::npos);
+}
+
+// Each GPU's report id, and gpu:<gpu_index>, make a host on that GPU, on any
+// mix of GPUs.
+TEST(GgmlEngineGpuTest, EveryReportIdMakesAHostOnItsGpu) {
+  const GgmlBackendReport report = ggml_backend_report("");
+  for (const GgmlDeviceInfo& device : report.devices) {
+    if (device.gpu_index < 0) {
+      continue;
+    }
+    for (const std::string& name :
+         {device.id, "gpu:" + std::to_string(device.gpu_index)}) {
+      SCOPED_TRACE(name);
+      GgmlEngineOptions options;
+      set_ggml_device(options, name);
+      const std::string host_device =
+          GgmlEngineHost::create(options)->device_name();
+      EXPECT_NE(host_device.find("(" + device.name + ")"), std::string::npos)
+          << host_device;
+    }
+  }
+}
+
+// Exits 0 if, with a meta device grouping the first GPU registered beside it,
+// the report lists what it listed before, and gpu:0 still makes a host on
+// that GPU.
+[[noreturn]] void report_beside_a_meta_device() {
+  const GgmlBackendReport before = ggml_backend_report("");
+  const auto gpu =
+      std::ranges::find(before.devices, 0, &GgmlDeviceInfo::gpu_index);
+  if (gpu == before.devices.end()) {
+    std::exit(1);
+  }
+  ggml_backend_dev_t simple = ggml_backend_dev_get(0);
+  for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+    if (gpu->name == ggml_backend_dev_name(ggml_backend_dev_get(i))) {
+      simple = ggml_backend_dev_get(i);
+    }
+  }
+  ggml_backend_device_register(
+      ggml_backend_meta_device(&simple, 1, nullptr, nullptr));
+  const GgmlBackendReport after = ggml_backend_report("");
+  const auto ids = [](const GgmlBackendReport& report) {
+    std::vector<std::string> out;
+    out.reserve(report.devices.size());
+    for (const GgmlDeviceInfo& device : report.devices) {
+      out.push_back(device.id + " " + device.name);
+    }
+    return out;
+  };
+  GgmlEngineOptions options;
+  set_ggml_device(options, "gpu:0");
+  const std::string host_device =
+      GgmlEngineHost::create(options)->device_name();
+  std::exit(
+      ids(after) == ids(before) &&
+              host_device.find("(" + gpu->name + ")") != std::string::npos
+          ? 0
+          : 1);
+}
+
+// ggml's meta device has no backend registry, so naming its backend would
+// abort; listing and GPU numbering skip it. The registration stays in a
+// re-executed child.
+TEST(GgmlEngineGpuTest, SkipsARegisteredMetaDevice) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(report_beside_a_meta_device(), ::testing::ExitedWithCode(0), "");
+}
+
+// "0000:04:00.0", lowercase hex, optionally with "-v<n>" after it, as CUDA
+// and HIP spell a PCI bus id.
+bool is_pci_bus_id(std::string_view id) {
+  constexpr std::string_view kShape = "xxxx:xx:xx.x";
+  if (id.size() < kShape.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < kShape.size(); ++i) {
+    const char c = id[i];
+    const bool hex =
+        std::isdigit(static_cast<unsigned char>(c)) || (c >= 'a' && c <= 'f');
+    if (kShape[i] == 'x' ? !hex : c != kShape[i]) {
+      return false;
+    }
+  }
+  const std::string_view version = id.substr(kShape.size());
+  return version.empty() ||
+      (version.size() > 2 && version.starts_with("-v") &&
+       std::ranges::all_of(version.substr(2), [](char c) {
+         return std::isdigit(static_cast<unsigned char>(c)) != 0;
+       }));
+}
+
+// A GPU's report id, or its backend's registry name in any case, makes a host
+// on that GPU as gpu:0 does; another vendor's name and a missing index refuse.
+// Runs where the GPUs are one backend's, the first of them discrete, as on CI.
+TEST(GgmlEngineGpuTest, SelectsAGpuByItsBackendName) {
+  const GgmlBackendReport report = ggml_backend_report("");
+  std::vector<GgmlDeviceInfo> gpus;
+  std::ranges::copy_if(
+      report.devices,
+      std::back_inserter(gpus),
+      [](const GgmlDeviceInfo& device) { return device.gpu_index >= 0; });
+  ASSERT_FALSE(gpus.empty());
+  std::string ids;
+  std::set<std::string> backends;
+  for (const GgmlDeviceInfo& device : gpus) {
+    ids += (ids.empty() ? "" : ", ") + device.id +
+        (device.type == GgmlDeviceType::Gpu ? "" : " (integrated)");
+    backends.insert(device.backend);
+  }
+  if (backends.size() != 1 || gpus[0].type != GgmlDeviceType::Gpu) {
+    GTEST_SKIP() << "needs the GPUs of one backend with a discrete GPU first; "
+                    "this host has "
+                 << ids;
+  }
+  const GgmlDeviceInfo& gpu = gpus[0];
+  const std::string lowered = ascii_lowercase(gpu.backend);
+  EXPECT_EQ(gpu.id, lowered + ":0");
+  // CUDA and HIP report the PCI bus id, lowercase, of every GPU, and no two
+  // GPUs share one.
+  std::set<std::string> device_ids;
+  for (const GgmlDeviceInfo& device : gpus) {
+    EXPECT_TRUE(is_pci_bus_id(device.device_id))
+        << device.name << ": " << device.device_id;
+    EXPECT_TRUE(device_ids.insert(device.device_id).second) << device.device_id;
+  }
+  for (const std::string& name :
+       {gpu.id, gpu.backend + ":0", std::string("gpu:0")}) {
+    SCOPED_TRACE(name);
+    GgmlEngineOptions options;
+    set_ggml_device(options, name);
+    const std::string host_device =
+        GgmlEngineHost::create(options)->device_name();
+    EXPECT_NE(host_device.find("(" + gpu.name + ")"), std::string::npos)
+        << host_device;
+  }
+  for (const std::string& name :
+       {std::string(lowered == "cuda" ? "rocm:0" : "cuda:0"),
+        lowered + ":1000"}) {
+    SCOPED_TRACE(name);
+    GgmlEngineOptions options;
+    set_ggml_device(options, name);
+    EXPECT_THROW(GgmlEngineHost::create(options), std::runtime_error);
+  }
 }
 
 // CUDA and HIP flash attention support both shared and per-head masks.
