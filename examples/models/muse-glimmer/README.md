@@ -295,10 +295,10 @@ layer's starts end near 185K, past the sweep's 128K); the module's docstring
 says how they were chosen. Building the source into the MLX runtime runs those
 kernels in place of the cache's own attention for those calls, on that chip
 and dtype only; exports are unchanged. `m5_max_offgraph_q4.py` pins decode
-over a full layer kept compressed in 4 bits (see
-[4-bit KV cache](#4-bit-kv-cache-mlx)), and `m5_max_offgraph_q4_kernels.cpp`
-is generated from it. A chain runs only on its exact dtype and storage; build
-both sources in:
+and the DFlash verify (8 or 16 rows) over a full layer kept compressed in 4
+bits (see [4-bit KV cache](#4-bit-kv-cache-mlx)), and
+`m5_max_offgraph_q4_kernels.cpp` is generated from it. A chain runs only on
+its exact dtype and storage; build both sources in:
 
 ```bash
 cmake --preset mlx-release \
