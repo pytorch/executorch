@@ -24,6 +24,8 @@ DECLARE_bool(dflash);
 DECLARE_int32(max_sessions);
 DECLARE_int32(max_session_tokens);
 DECLARE_uint64(bos_id);
+DECLARE_string(kv_storage);
+DECLARE_string(kv_quant_impl);
 
 DEFINE_string(mode, "requests", "Correctness workload: requests");
 DEFINE_int32(requests, 8, "Number of concurrent requests");
@@ -66,6 +68,24 @@ int main(int argc, char** argv) {
     config.max_session_tokens = FLAGS_max_session_tokens;
     config.bos_id = FLAGS_bos_id;
     config.use_dflash = FLAGS_dflash;
+    for (const auto storage :
+         {llm::cache::KVStorage::FP32,
+          llm::cache::KVStorage::Q4_GS32_ZPF16,
+          llm::cache::KVStorage::Q4_1}) {
+      if (FLAGS_kv_storage == llm::cache::kv_storage_traits(storage)->name) {
+        config.kv_storage = storage;
+      }
+    }
+    if (!config.kv_storage && !FLAGS_kv_storage.empty()) {
+      throw std::invalid_argument(
+          "--kv_storage must be fp32, q4_gs32_zpf16 or q4_1");
+    }
+    if (FLAGS_kv_quant_impl != "auto" && FLAGS_kv_quant_impl != "emulated") {
+      throw std::invalid_argument("--kv_quant_impl must be auto or emulated");
+    }
+    config.kv_quant_impl = FLAGS_kv_quant_impl == "emulated"
+        ? llm::cache::KVQuantImpl::Emulated
+        : llm::cache::KVQuantImpl::Auto;
     auto backend = llm::create_muse_glimmer_backend(config);
     if (!backend.ok()) {
       throw std::runtime_error(

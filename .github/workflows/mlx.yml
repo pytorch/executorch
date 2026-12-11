@@ -68,7 +68,12 @@ jobs:
         ${CONDA_RUN} python install_executorch.py > /dev/null
         # The sanitizers fail on github VM runner, but pass on real device
         # TODO: figure out why
-        ${CONDA_RUN} cmake --preset mlx-release -DEXECUTORCH_BUILD_TESTS=ON -DEXECUTORCH_BUILD_EXTENSION_RUNNER_UTIL=ON -DEXECUTORCH_MLX_ENABLE_SANITIZERS=OFF
+        # The checked-in generated cache kernel sources build into a test of
+        # their own (mlx_cache_kernel_sources_test), not into the backend
+        # whose size is checked below.
+        kernels=examples/models/muse-glimmer/helion_kernels
+        ${CONDA_RUN} cmake --preset mlx-release -DEXECUTORCH_BUILD_TESTS=ON -DEXECUTORCH_BUILD_EXTENSION_RUNNER_UTIL=ON -DEXECUTORCH_MLX_ENABLE_SANITIZERS=OFF \
+          "-DET_MLX_TEST_CACHE_KERNEL_SOURCES=${kernels}/m5_max_offgraph_bf16_kernels.cpp;${kernels}/m5_max_offgraph_q4_kernels.cpp"
         echo "::endgroup::"
 
         ${CONDA_RUN} pip list
