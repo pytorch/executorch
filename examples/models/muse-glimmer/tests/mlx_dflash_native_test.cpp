@@ -47,11 +47,15 @@ b::Input input(b::SessionId sid, int position, Tokens tokens) {
       position};
 }
 
-std::unique_ptr<b::Executor>
-create(const std::string& path, int proposals, bool speculative = true) {
+std::unique_ptr<b::Executor> create(
+    const std::string& path,
+    int proposals,
+    bool speculative = true,
+    int max_session_tokens = 0) {
   llm::MuseGlimmerBackendConfig config;
   config.model_path = path;
   config.max_sessions = 4;
+  config.max_session_tokens = max_session_tokens;
   config.use_dflash = speculative;
   config.dflash_n_draft = speculative ? proposals : 0;
   auto backend = llm::MuseGlimmerMLXExecutor::create(config);
@@ -79,8 +83,73 @@ forward(b::Executor& executor, b::SessionId sid, int position, Tokens tokens) {
   return result;
 }
 
-void check_cycles(const std::string& path, int proposals, int rejected) {
-  auto executor = create(path, proposals);
+void check_extended_context(const std::string& root) {
+  using executorch::runtime::Error;
+  llm::MuseGlimmerBackendConfig config;
+  config.model_path = root + "/extended_context/64/model.pte";
+  config.max_sessions = 1;
+  {
+    auto default_backend = llm::MuseGlimmerMLXExecutor::create(config);
+    require(default_backend.ok(), "context-64 fixture failed to load");
+    require(
+        default_backend->preparation->max_context_length == 64,
+        "zero override did not use the checkpoint context");
+  }
+  config.max_session_tokens = (1 << 24) + 1;
+  require(
+      llm::MuseGlimmerMLXExecutor::create(config).error() ==
+          Error::InvalidArgument,
+      "executor accepted a budget beyond the FP32 position bound");
+
+  const auto predict_at_boundary =
+      [](const llm::MuseGlimmerBackendConfig& cfg) {
+        auto backend = llm::MuseGlimmerMLXExecutor::create(cfg);
+        require(
+            backend.ok(), "boundary-test fixture rejected the runtime budget");
+        auto& executor = *backend->executor;
+        require(executor.initialize(), "boundary-test initialization failed");
+        const auto sid = executor.open_session();
+        require(sid.has_value(), "boundary-test session allocation failed");
+        b::BatchInput batch;
+        b::BatchOutput output;
+        for (int position = 0; position < 64; position += 8) {
+          Tokens tokens(8);
+          std::iota(tokens.begin(), tokens.end(), position + 1);
+          batch.inputs = {input(*sid, position, std::move(tokens))};
+          batch.inputs[0].produce_output = false;
+          require(executor.execute(batch, output), "chunked prefill failed");
+        }
+        executor.set_sampling(*sid, {}, 42);
+        batch.inputs = {input(*sid, 64, {65})};
+        require(
+            executor.execute(batch, output) && output.outputs.size() == 1 &&
+                output.outputs[0] && output.outputs[0]->tokens.size() == 1,
+            "position 64 did not produce a prediction");
+        const auto prediction = output.outputs[0]->tokens.front();
+        batch.inputs = {input(*sid, 65, {prediction})};
+        require(
+            !executor.execute(batch, output),
+            "executor accepted a write beyond the 65-token budget");
+        executor.close_session(*sid);
+        return prediction;
+      };
+  config.max_session_tokens = 65;
+  const auto extended = predict_at_boundary(config);
+  config.model_path = root + "/extended_context/128/model.pte";
+  require(
+      extended == predict_at_boundary(config),
+      "position-64 prediction differs from the 128-context export");
+}
+
+void check_cycles(
+    const std::string& path,
+    int proposals,
+    int rejected,
+    int max_session_tokens = 0) {
+  constexpr int kCheckpointContext = 32;
+  const int session_capacity =
+      max_session_tokens ? max_session_tokens : kCheckpointContext;
+  auto executor = create(path, proposals, true, max_session_tokens);
   const auto sid = executor->open_session();
   require(sid.has_value(), "session allocation failed");
   const int accepted = rejected < 0 ? proposals : std::min(rejected, proposals);
@@ -88,15 +157,18 @@ void check_cycles(const std::string& path, int proposals, int rejected) {
   int position = 0;
   Tokens tokens{1, 2};
   int speculative_cycles = 0, fallback_cycles = 0;
-  while (position + static_cast<int>(tokens.size()) <= 32) {
+  bool speculated_past_checkpoint = false;
+  while (position + static_cast<int>(tokens.size()) <= session_capacity) {
     const int end = position + static_cast<int>(tokens.size());
     auto output = forward(*executor, *sid, position, tokens);
     const bool input_anchor = position > 0 && tokens.size() == 1;
-    if (end - static_cast<int>(input_anchor) <= 28) {
+    if (end - static_cast<int>(input_anchor) <= session_capacity - 4) {
       require(
           output.size() == expected - static_cast<size_t>(input_anchor),
           "wrong accepted prefix/correction count");
       ++speculative_cycles;
+      speculated_past_checkpoint |=
+          position >= kCheckpointContext && output.size() > 1;
     } else {
       require(output.size() == 1, "context-tail fallback did not run");
       ++fallback_cycles;
@@ -109,6 +181,9 @@ void check_cycles(const std::string& path, int proposals, int rejected) {
   require(
       speculative_cycles > 1 && fallback_cycles > 0,
       "missing lifecycle coverage");
+  require(
+      session_capacity <= kCheckpointContext || speculated_past_checkpoint,
+      "no speculative cycle ran past the checkpoint context");
   executor->close_session(*sid);
   const auto fresh = executor->open_session();
   require(fresh.has_value(), "session reuse failed");
@@ -854,8 +929,17 @@ void check_draft_numerics(const std::string& directory, int proposals) {
 int main(int argc, char** argv) {
   executorch::runtime::runtime_init();
   try {
-    require(argc == 2, "usage: muse_glimmer_mlx_dflash_test FIXTURE_DIRECTORY");
+    require(
+        argc == 2 ||
+            (argc == 3 && std::string(argv[2]) == "--only-extended-context"),
+        "usage: muse_glimmer_mlx_dflash_test FIXTURE_DIRECTORY [--only-extended-context]");
     const std::string root = argv[1];
+    if (argc == 3) {
+      check_extended_context(root);
+      check_cycles(root + "/legacy/model.pte", 3, -1, 48);
+      check_cycles(root + "/reject_-1/model.pte", 3, -1, 48);
+      return 0;
+    }
     check_selector_metadata(root + "/nonconstant_selector.pte");
     {
       auto executor = create(root + "/single_proposal/model.pte", 1);

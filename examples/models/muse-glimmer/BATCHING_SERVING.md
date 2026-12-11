@@ -30,16 +30,22 @@ python -m executorch.examples.models.muse_glimmer.export.export_solo \
 This artifact supports packed batching execution and is not interchangeable with
 an artifact exported for the legacy runners.
 
-Off-graph MLX export uses the checkpoint's native context limit and ignores
+Off-graph MLX export uses the checkpoint's native context and ignores
 `--max-seq-len`, which remains a legacy export override. Nondefault values emit a
 warning before checkpoint loading. Missing or invalid native context metadata is
-an error. The three relevant limits are independent:
+an error.
 
-- The checkpoint's native context limit bounds token positions.
-- `--max-prefill-chunk` bounds positions processed per model forward.
-- The server's `--max-context` controls the runtime context/cache budget and may be
-  lower than the exported limit. Exporting the full context does not allocate that
-  full KV capacity at runtime.
+`--max-prefill-chunk` bounds positions processed per model forward. The Python
+server requires an explicit `--max-context` greater than 1 to set the per-session
+runtime context/cache budget. When invoking the native worker directly,
+`--max_session_tokens=0` instead uses the checkpoint context.
+
+For MLX off-graph PTEs, a larger explicit budget can exceed the checkpoint
+context without re-exporting. Per-forward width, cache and overflow checks
+still apply. Extensions are limited to `2^24` tokens so zero-based positions
+survive the FP32 cast used by RoPE exactly. This does not guarantee RoPE phase
+accuracy, model quality, or available KV memory at that bound. Exporting the
+full checkpoint context does not preallocate that KV capacity.
 
 The DFlash exporter accepts `--backend mlx --use-offgraph-kv-cache`.
 Serve that artifact with `--dflash`. Draft proposals are always greedy;

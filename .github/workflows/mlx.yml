@@ -558,7 +558,7 @@ jobs:
         ${CONDA_RUN} ctest --test-dir "${BATCHING_BIN_DIR}" \
           -R '^muse_glimmer_(batching|sampling)$' --output-on-failure --no-tests=error
         ${CONDA_RUN} ctest --test-dir "${BATCHING_BIN_DIR}" \
-          -R '^muse_glimmer_mlx_dflash$' --output-on-failure --no-tests=error
+          -R '^muse_glimmer_mlx_(dflash|extended_context)$' --output-on-failure --no-tests=error
         test -x "${BATCHING_BIN_DIR}/muse_glimmer_batching_runner"
         test -x "${BATCHING_BIN_DIR}/muse_glimmer_batching_worker"
         test -f "${BATCHING_BIN_DIR}/mlx.metallib"
