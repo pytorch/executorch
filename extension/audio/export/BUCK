@@ -150,6 +150,23 @@ fbcode_target(
 
 fbcode_target(
     _kind = runtime.python_library,
+    name = "whisper",
+    srcs = [
+        "whisper/adapter.py",
+        "whisper/spec.py",
+        "whisper/transforms.py",
+    ],
+    visibility = ["PUBLIC"],
+    deps = [
+        ":export_core",
+        "//caffe2:torch",
+        "//executorch/extension/llm/cache:positioned_static_layer",
+        "fbsource//third-party/pypi/transformers:transformers",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
     name = "export_audio_lib",
     srcs = [
         "__main__.py",
@@ -164,6 +181,7 @@ fbcode_target(
         ":export_quantization",
         ":phonon",
         ":pocket_tts",
+        ":whisper",
         "//caffe2:torch",
         "//executorch/backends/cuda:cuda_backend",
         "//executorch/backends/cuda:cuda_partitioner",

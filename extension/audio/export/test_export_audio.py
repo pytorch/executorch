@@ -5,8 +5,10 @@
 # LICENSE file in the root directory of this source tree.
 
 import json
+import stat
 import tempfile
 import unittest
+from contextlib import chdir
 from pathlib import Path
 from types import SimpleNamespace
 from dataclasses import replace
@@ -14,7 +16,7 @@ from unittest.mock import Mock, patch
 
 import torch
 from executorch.exir._serialize._ptn import read_ptn
-from executorch.exir.native import read_annotations, read_samples
+from executorch.exir.native import read_annotations, read_metadata, read_samples
 from executorch.export import ExportRecipe, LoweringRecipe
 from executorch.extension.audio.export.adapter import (
     AudioExportBundle,
@@ -22,7 +24,7 @@ from executorch.extension.audio.export.adapter import (
     TargetProfile,
 )
 from executorch.extension.audio.export.checkpoint import resolve_checkpoint
-from executorch.extension.audio.export.export import export_audio
+from executorch.extension.audio.export.export import export_audio, main
 from executorch.extension.audio.export.lowering import (
     build_audio_recipe,
     capture,
@@ -57,9 +59,51 @@ from torchao.quantization.granularity import (
     PerToken,
 )
 from executorch.extension.audio.export.registry import model_family
+from transformers import WhisperConfig
+
+
+def _tiny_whisper_config() -> WhisperConfig:
+    return WhisperConfig(
+        vocab_size=64,
+        d_model=32,
+        encoder_layers=1,
+        decoder_layers=1,
+        encoder_attention_heads=2,
+        decoder_attention_heads=2,
+        encoder_ffn_dim=64,
+        decoder_ffn_dim=64,
+        max_source_positions=16,
+        max_target_positions=12,
+        decoder_start_token_id=2,
+        pad_token_id=0,
+        eos_token_id=2,
+        bos_token_id=1,
+    )
 
 
 class AudioExportTest(unittest.TestCase):
+    def test_local_family_and_conflicting_layouts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            checkpoint = Path(temp)
+            (checkpoint / "config.json").write_text('{"flow_lm": {}, "mimi": {}}')
+            self.assertEqual(model_family(temp, None), "phonon")
+            with self.assertRaisesRegex(ValueError, "conflicts"):
+                model_family(temp, "whisper")
+            (checkpoint / "tts_b6369a24.safetensors").touch()
+            with self.assertRaisesRegex(ValueError, "--family"):
+                model_family(temp, None)
+            self.assertEqual(model_family(temp, "pocket_tts"), "pocket_tts")
+
+    def test_tts_requires_sidecars(self):
+        with tempfile.TemporaryDirectory() as temp:
+            checkpoint = Path(temp)
+            (checkpoint / "config.json").write_text('{"flow_lm": {}, "mimi": {}}')
+            dest = checkpoint / "out"
+            with self.assertRaisesRegex(ValueError, "--random-weights"):
+                export_audio(temp, out_dir=dest, random_weights=True)
+            with self.assertRaisesRegex(FileNotFoundError, "tokenizer.model"):
+                export_audio(temp, out_dir=dest)
+            self.assertFalse(dest.exists())
 
     def test_resolves_pinned_or_mirrored_checkpoint_once(self):
         for source, official in (
@@ -89,6 +133,40 @@ class AudioExportTest(unittest.TestCase):
                 download.assert_called_once()
                 self.assertEqual(download.call_args.kwargs["revision"], info.sha)
                 self.assertIn(weights, download.call_args.kwargs["allow_patterns"])
+
+    def test_random_weights_fetches_tokenizer_without_weights(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            _tiny_whisper_config().save_pretrained(path)
+            (path / "tokenizer.json").write_text("{}")
+            info = SimpleNamespace(
+                sha="f" * 40, siblings=[SimpleNamespace(rfilename="model.safetensors")]
+            )
+            with (
+                patch(
+                    "executorch.extension.audio.export.source.HfApi.model_info",
+                    return_value=info,
+                ),
+                patch(
+                    "executorch.extension.audio.export.source.snapshot_download",
+                    return_value=temp,
+                ) as download,
+                patch(
+                    "transformers.WhisperForConditionalGeneration.from_pretrained",
+                    side_effect=AssertionError("requested weights"),
+                ),
+            ):
+                out = export_audio(
+                    "example/whisper",
+                    family="whisper",
+                    out_dir=path / "export",
+                    random_weights=True,
+                )
+            self.assertTrue(out.is_file())
+            self.assertEqual(
+                download.call_args.kwargs["allow_patterns"],
+                ["config.json", "generation_config.json", "tokenizer.json"],
+            )
 
     def test_dynamic_method_keeps_shape_contract_and_cache_after_rename(self):
         from executorch.extension.pybindings.portable_lib import (
@@ -328,6 +406,105 @@ class AudioExportTest(unittest.TestCase):
                     publish_directory(package, destination)
                 self.assertEqual(published.read_bytes(), b"old model")
                 self.assertEqual(old_asset.read_bytes(), b"old asset")
+
+    def test_whisper_position_embedding_matches_transformers(self):
+        from executorch.extension.audio.export.whisper.transforms import (
+            WhisperPositionEmbedding,
+        )
+        from transformers import WhisperForConditionalGeneration
+
+        original = (
+            WhisperForConditionalGeneration(_tiny_whisper_config())
+            .get_decoder()
+            .embed_positions
+        )
+        prepared = WhisperPositionEmbedding.from_pretrained(original.weight)
+        ids = torch.tensor([[2, 3]])
+        for positions in (None, torch.tensor([[4, 1]])):
+            torch.testing.assert_close(
+                prepared(ids, 3, position_ids=positions),
+                original(ids, 3, position_ids=positions),
+                rtol=0,
+                atol=0,
+            )
+
+    def test_whisper_bundled_decoder_prefill_and_decode(self):
+        from executorch.extension.pybindings.portable_lib import (
+            _load_bundled_program_from_buffer,
+        )
+
+        with tempfile.TemporaryDirectory() as temp:
+            checkpoint = Path(temp)
+            _tiny_whisper_config().save_pretrained(checkpoint)
+            (checkpoint / "tokenizer.json").write_text("{}")
+            dest = checkpoint / "export"
+            main(
+                [
+                    "--model",
+                    temp,
+                    "--backend",
+                    "xnnpack",
+                    "--out-dir",
+                    str(dest),
+                    "--random-weights",
+                    "--with-test-vectors",
+                ]
+            )
+            manifest = json.loads((dest / "whisper.json").read_text())
+            data = (dest / manifest["files"]["test_vectors"]).read_bytes()
+            sequences = manifest["test_vectors"]["examples"]["sequences"]
+            decoder = next(s for s in sequences if s[0]["method"] == "decoder")
+            self.assertEqual([c["case"] for c in decoder], [0, 1])
+            for sequence in sequences:
+                runtime = _load_bundled_program_from_buffer(data)
+                for call in sequence:
+                    runtime.verify_result_with_bundled_expected_output(
+                        call["method"], call["case"], rtol=1e-4, atol=1e-5
+                    )
+
+    def test_whisper_directory_from_local_config(self):
+        with tempfile.TemporaryDirectory() as temp:
+            checkpoint = Path(temp)
+            config = _tiny_whisper_config()
+            config.save_pretrained(checkpoint)
+            (checkpoint / "tokenizer.json").write_text('{"added_tokens": []}')
+            dest = checkpoint / "export"
+            with self.assertRaisesRegex(ValueError, "--quantize"):
+                export_audio(temp, out_dir=dest, quantize="invalid")
+            main(
+                [
+                    "--model",
+                    temp,
+                    "--out-dir",
+                    str(dest),
+                    "--random-weights",
+                    "--with-test-vectors",
+                ]
+            )
+            examples = read_samples(str(dest / "whisper.ptn"))["examples"]
+            cached = next(
+                s.calls for s in examples.samples if s.calls[0].method == "decoder"
+            )
+            self.assertEqual(len(cached), 2)
+            self.assertEqual(cached[1].inputs[1].item(), cached[0].inputs[0].shape[1])
+            current = checkpoint / "current"
+            current.mkdir()
+            self.assertEqual(
+                stat.S_IMODE(dest.stat().st_mode), stat.S_IMODE(current.stat().st_mode)
+            )
+            with chdir(current):
+                main(["--model", temp, "--out-dir", ".", "--random-weights"])
+                self.assertTrue(Path("whisper.ptn").is_file())
+            self.assertEqual(
+                read_metadata(str(dest / "whisper.ptn")),
+                {"model": "whisper", "sample_rate": 16000, "format_version": 1},
+            )
+            self.assertEqual(
+                (dest / "tokenizer.json").read_bytes(),
+                (checkpoint / "tokenizer.json").read_bytes(),
+            )
+            generation = json.loads((dest / "generation_config.json").read_text())
+            self.assertEqual(generation["decoder_start_token_id"], 2)
 
 
 class PhononCheckpointTest(unittest.TestCase):
@@ -575,6 +752,69 @@ class AudioContractTest(unittest.TestCase):
                 ),
             ):
                 self.assertIs(inspect_checkpoint("org/model", (spec,)).spec, spec)
+
+
+class WhisperOptionsTest(unittest.TestCase):
+    def test_unknown_family_options_fetch_only_pinned_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.json"
+            config.write_text('{"model_type":"whisper"}')
+            info = SimpleNamespace(
+                sha="a" * 40,
+                siblings=[
+                    SimpleNamespace(rfilename=n)
+                    for n in ("config.json", "model.safetensors")
+                ],
+            )
+            with (
+                patch(
+                    "executorch.extension.audio.export.source.HfApi.model_info",
+                    return_value=info,
+                ),
+                patch(
+                    "executorch.extension.audio.export.source.hf_hub_download",
+                    return_value=str(config),
+                ) as fetch,
+                patch(
+                    "executorch.extension.audio.export.source.snapshot_download"
+                ) as snapshot,
+                self.assertRaisesRegex(ValueError, "does not accept"),
+            ):
+                export_audio(
+                    "org/whisper", out_dir=Path(tmp) / "out", webgpu_compat_ops=True
+                )
+            fetch.assert_called_once_with(
+                "org/whisper", "config.json", revision=info.sha
+            )
+            snapshot.assert_not_called()
+
+    def test_model_cli_flags_are_scoped(self):
+        from contextlib import redirect_stdout
+        from dataclasses import replace
+        from io import StringIO
+        from executorch.extension.audio.export.flow_lm.options import FlowLMOptions
+        from executorch.extension.audio.export.phonon.spec import SPEC
+        from executorch.extension.audio.export.whisper.spec import WhisperOptions
+
+        class OtherOptions(FlowLMOptions):
+            pass
+
+        other = replace(SPEC, name="other", options_type=OtherOptions)
+        help_text = StringIO()
+        with (
+            patch(
+                "executorch.extension.audio.export.export.specs",
+                return_value=(SPEC, other),
+            ),
+            redirect_stdout(help_text),
+            self.assertRaises(SystemExit) as result,
+        ):
+            main(["--family", "other", "--help"])
+        self.assertEqual(result.exception.code, 0)
+        self.assertIn("--quantize", help_text.getvalue())
+        for kwargs in ({"encoder_layers": -1}, {"decoder_layers": -1}):
+            with self.assertRaisesRegex(ValueError, "nonnegative"):
+                WhisperOptions(**kwargs)
 
 
 class QuantizationTest(unittest.TestCase):

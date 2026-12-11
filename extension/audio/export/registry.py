@@ -9,7 +9,7 @@ from importlib import import_module
 from .source import inspect_checkpoint
 from .spec import ModelSpec
 
-FAMILIES = ("phonon", "pocket_tts")
+FAMILIES = ("phonon", "pocket_tts", "whisper")
 
 
 def specs() -> tuple[ModelSpec, ...]:
