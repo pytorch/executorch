@@ -22,6 +22,7 @@ from pathlib import Path
 
 import gguf
 import torch
+from ggml_gpu_only import check_gpu_placement, SCHED_LINE
 from transformers import MuseGlimmerConfig, MuseGlimmerForConditionalGeneration
 
 MAX_SEQ_LENGTH = 48
@@ -186,29 +187,6 @@ def eager_deficits(
         deficits.append(float(logits[0, -1].max() - logits[0, -1, token]))
         tokens.append(token)
     return deficits
-
-
-# GGML_SCHED_DEBUG=2 prints each graph split's backend and each node's.
-SCHED_SPLIT = re.compile(r"^## SPLIT #\d+: (\S+) ", re.MULTILINE)
-SCHED_NODE = re.compile(
-    r"^node #\s*\d+ \(\s*([^)]*)\): +(\S+) \([^)]*\) \[\s*(\S+)", re.MULTILINE
-)
-SCHED_LINE = re.compile(r"^(## SPLIT #|node #)")
-
-
-def check_gpu_placement(log: str) -> None:
-    splits = SCHED_SPLIT.findall(log)
-    if not splits:
-        raise AssertionError("The runner printed no ggml scheduler splits")
-    on_cpu = sorted(
-        {
-            f"{op} {name}"
-            for op, name, backend in SCHED_NODE.findall(log)
-            if backend == "CPU"
-        }
-    )
-    if "CPU" in splits or on_cpu:
-        raise AssertionError(f"ggml ran graph nodes on the CPU: {on_cpu}")
 
 
 def run_tokens(

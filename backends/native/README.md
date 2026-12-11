@@ -408,6 +408,16 @@ weights: ggml's F32 testing option must match its tokens, and each token of
 ggml's default quantized path must be within 0.05 of eager's best logit, eager
 following those tokens. On a GPU, the script also fails if ggml schedules any
 graph node on the CPU.
+The GGML job also runs the DFlash draft tests: `test_export_dflash.py` and
+`test_dflash_runner.py` in `backends/native/examples/hf_llm`, the second
+driving `run_dflash_ggml` with a tiny synthetic draft. The CUDA and HIP jobs
+run `test_dflash_runner.py` with `DFLASH_DEVICE=gpu`, each runner call through
+`.ci/scripts/ggml_gpu_only.py`, which fails it if ggml schedules a graph node on
+the CPU, and `native_ggml_engine_gpu_test`. On HIP, DFlash2's top-k ARGSORT
+still runs on the CPU, so the HIP job allows that op, by name, in runs that
+report a top-k above 1 or verify draft samples, and prints each node it
+allows. Every job but the Vulkan one also fails if a GoogleTest case skips
+under ctest, other than the host-dependent skips `test-native.sh` lists.
 The CUDA and HIP architectures default to the CI runners'
 (`NATIVE_CUDA_ARCHITECTURES=86`, `NATIVE_HIP_ARCHITECTURES=gfx950`); set them
 for other GPUs, for example `80` for an A100 or `gfx942` for an MI300X.
