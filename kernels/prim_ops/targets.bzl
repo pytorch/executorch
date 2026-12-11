@@ -74,5 +74,6 @@ def define_common_targets():
                 "//executorch/runtime/core:evalue" + aten_suffix,
                 "//executorch/runtime/kernel:operator_registry" + aten_suffix,
                 "//executorch/runtime/kernel:kernel_includes" + aten_suffix,
+                "//executorch/runtime/platform:compiler",
             ],
         )

@@ -17,6 +17,7 @@
 #include <executorch/runtime/kernel/kernel_runtime_context.h>
 #include <executorch/runtime/kernel/operator_registry.h>
 #include <executorch/runtime/platform/runtime.h>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -284,6 +285,18 @@ TEST_F(RegisterPrimOpsTest, SymIteReturnsCorrectValue) {
   values[3] = EValue(false);
   getOpsFn("executorch_prim::sym_ite.Scalar")(context_, Span<EValue*>(stack));
   EXPECT_EQ(stack[3]->toBool(), false);
+
+  // self-aliasing: output slot aliases selected input slot
+  context_ = KernelRuntimeContext();
+  values[0] = EValue(true);
+  values[1] = EValue(int64_t(17));
+  values[2] = EValue(int64_t(29));
+  EValue* aliased_stack[4] = {&values[0], &values[1], &values[2], &values[1]};
+  getOpsFn("executorch_prim::sym_ite.Scalar")(
+      context_, Span<EValue*>(aliased_stack));
+  ASSERT_EQ(context_.failure_state(), Error::Ok);
+  ASSERT_TRUE(values[1].isInt());
+  EXPECT_EQ(values[1].toInt(), 17);
 }
 
 TEST_F(RegisterPrimOpsTest, TestAlgebraOps) {
@@ -883,7 +896,7 @@ TEST_F(RegisterPrimOpsTest, TestFloorInvalidInputs) {
   };
   for (double bad : bad_doubles) {
     context_ = KernelRuntimeContext();
-    EValue values[2] = {EValue(bad), EValue(int64_t(0))};
+    EValue values[2] = {EValue(bad), EValue(int64_t(42))};
     EValue* stack[2] = {&values[0], &values[1]};
     ET_EXPECT_KERNEL_FAILURE(
         context_,
@@ -891,16 +904,20 @@ TEST_F(RegisterPrimOpsTest, TestFloorInvalidInputs) {
             context_, Span<EValue*>(stack)));
     EXPECT_EQ(context_.failure_state(), Error::InvalidArgument)
         << "input=" << bad;
+    ASSERT_TRUE(values[1].isInt());
+    EXPECT_EQ(values[1].toInt(), 42);
   }
 
   context_ = KernelRuntimeContext();
-  EValue values[2] = {EValue(), EValue(int64_t(0))};
+  EValue values[2] = {EValue(), EValue(int64_t(42))};
   EValue* stack[2] = {&values[0], &values[1]};
   ET_EXPECT_KERNEL_FAILURE(
       context_,
       getOpsFn("executorch_prim::floor.Scalar")(
           context_, Span<EValue*>(stack)));
   EXPECT_EQ(context_.failure_state(), Error::InvalidType);
+  ASSERT_TRUE(values[1].isInt());
+  EXPECT_EQ(values[1].toInt(), 42);
 }
 
 TEST_F(RegisterPrimOpsTest, TestRound) {
@@ -1253,6 +1270,423 @@ TEST_F(RegisterPrimOpsTest, TestInvalidProgramErrorOnShortStack) {
             context_, Span<EValue*>(stack)));
     EXPECT_EQ(context_.failure_state(), Error::InvalidProgram);
   }
+}
+
+TEST_F(RegisterPrimOpsTest, TestBinaryScalarMixedTypesAndErrors) {
+  auto run_bin = [&](const char* op, EValue a, EValue b) {
+    context_ = KernelRuntimeContext();
+    EValue values[3] = {std::move(a), std::move(b), EValue()};
+    EValue* stack[3] = {&values[0], &values[1], &values[2]};
+    getOpsFn(op)(context_, Span<EValue*>(stack));
+    return values[2];
+  };
+
+  // Mixed int/double and double/double arithmetic.
+  struct ArithExpect {
+    const char* op;
+    double dd;
+    double id;
+    double di;
+  };
+  const ArithExpect arith_cases[] = {
+      {"executorch_prim::add.Scalar", 5.5, 5.5, 5.5},
+      {"executorch_prim::sub.Scalar", -0.5, 0.5, -0.5},
+      {"executorch_prim::mul.Scalar", 7.5, 7.5, 7.5},
+      {"executorch_prim::truediv.Scalar", 2.5 / 3.0, 3.0 / 2.5, 2.5 / 3.0},
+  };
+  for (const auto& c : arith_cases) {
+    EValue dd = run_bin(c.op, EValue(2.5), EValue(3.0));
+    ASSERT_EQ(context_.failure_state(), Error::Ok) << c.op;
+    ASSERT_TRUE(dd.isDouble()) << c.op;
+    EXPECT_DOUBLE_EQ(dd.toDouble(), c.dd) << c.op;
+
+    EValue id = run_bin(c.op, EValue(int64_t(3)), EValue(2.5));
+    ASSERT_EQ(context_.failure_state(), Error::Ok) << c.op;
+    ASSERT_TRUE(id.isDouble()) << c.op;
+    EXPECT_DOUBLE_EQ(id.toDouble(), c.id) << c.op;
+
+    EValue di = run_bin(c.op, EValue(2.5), EValue(int64_t(3)));
+    ASSERT_EQ(context_.failure_state(), Error::Ok) << c.op;
+    ASSERT_TRUE(di.isDouble()) << c.op;
+    EXPECT_DOUBLE_EQ(di.toDouble(), c.di) << c.op;
+  }
+
+  // Int (including > 2^53 where double loses precision), mixed int/double,
+  // bool/bool, and NaN comparisons.
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  constexpr int64_t kTwo53 = int64_t(1) << 53;
+  struct CmpCase {
+    const char* op;
+    EValue a;
+    EValue b;
+    bool expected;
+  };
+  const CmpCase cmp_cases[] = {
+      {"executorch_prim::eq.Scalar",
+       EValue(int64_t(2)),
+       EValue(int64_t(5)),
+       false},
+      {"executorch_prim::eq.Scalar",
+       EValue(int64_t(5)),
+       EValue(int64_t(5)),
+       true},
+      {"executorch_prim::eq.Scalar", EValue(kTwo53), EValue(kTwo53 + 1), false},
+      {"executorch_prim::eq.Scalar", EValue(false), EValue(true), false},
+      {"executorch_prim::eq.Scalar", EValue(false), EValue(false), true},
+      {"executorch_prim::eq.Scalar", EValue(int64_t(4)), EValue(4.0), true},
+      {"executorch_prim::eq.Scalar", EValue(3.5), EValue(int64_t(4)), false},
+      {"executorch_prim::eq.Scalar", EValue(qnan), EValue(qnan), false},
+      {"executorch_prim::gt.Scalar",
+       EValue(int64_t(2)),
+       EValue(int64_t(5)),
+       false},
+      {"executorch_prim::gt.Scalar",
+       EValue(int64_t(5)),
+       EValue(int64_t(5)),
+       false},
+      {"executorch_prim::gt.Scalar",
+       EValue(int64_t(5)),
+       EValue(int64_t(2)),
+       true},
+      {"executorch_prim::gt.Scalar", EValue(false), EValue(true), false},
+      {"executorch_prim::gt.Scalar", EValue(true), EValue(false), true},
+      {"executorch_prim::gt.Scalar", EValue(int64_t(4)), EValue(3.5), true},
+      {"executorch_prim::gt.Scalar", EValue(qnan), EValue(qnan), false},
+      {"executorch_prim::lt.Scalar",
+       EValue(int64_t(2)),
+       EValue(int64_t(5)),
+       true},
+      {"executorch_prim::lt.Scalar",
+       EValue(int64_t(5)),
+       EValue(int64_t(5)),
+       false},
+      {"executorch_prim::lt.Scalar", EValue(kTwo53), EValue(kTwo53 + 1), true},
+      {"executorch_prim::lt.Scalar", EValue(false), EValue(true), true},
+      {"executorch_prim::lt.Scalar", EValue(true), EValue(false), false},
+      {"executorch_prim::lt.Scalar", EValue(3.5), EValue(int64_t(4)), true},
+      {"executorch_prim::lt.Scalar", EValue(qnan), EValue(qnan), false},
+      {"executorch_prim::ge.Scalar",
+       EValue(int64_t(2)),
+       EValue(int64_t(5)),
+       false},
+      {"executorch_prim::ge.Scalar",
+       EValue(int64_t(5)),
+       EValue(int64_t(5)),
+       true},
+      {"executorch_prim::ge.Scalar",
+       EValue(int64_t(5)),
+       EValue(int64_t(2)),
+       true},
+      {"executorch_prim::ge.Scalar", EValue(false), EValue(true), false},
+      {"executorch_prim::ge.Scalar", EValue(true), EValue(false), true},
+      {"executorch_prim::ge.Scalar", EValue(int64_t(4)), EValue(4.0), true},
+      {"executorch_prim::ge.Scalar", EValue(int64_t(4)), EValue(3.5), true},
+      {"executorch_prim::ge.Scalar", EValue(qnan), EValue(qnan), false},
+      {"executorch_prim::le.Scalar",
+       EValue(int64_t(2)),
+       EValue(int64_t(5)),
+       true},
+      {"executorch_prim::le.Scalar",
+       EValue(int64_t(5)),
+       EValue(int64_t(5)),
+       true},
+      {"executorch_prim::le.Scalar",
+       EValue(int64_t(5)),
+       EValue(int64_t(2)),
+       false},
+      {"executorch_prim::le.Scalar", EValue(false), EValue(true), true},
+      {"executorch_prim::le.Scalar", EValue(true), EValue(false), false},
+      {"executorch_prim::le.Scalar", EValue(int64_t(4)), EValue(4.0), true},
+      {"executorch_prim::le.Scalar", EValue(3.5), EValue(int64_t(4)), true},
+      {"executorch_prim::le.Scalar", EValue(qnan), EValue(qnan), false},
+  };
+  for (const auto& c : cmp_cases) {
+    EValue res = run_bin(c.op, c.a, c.b);
+    ASSERT_EQ(context_.failure_state(), Error::Ok) << c.op;
+    ASSERT_TRUE(res.isBool()) << c.op;
+    EXPECT_EQ(res.toBool(), c.expected) << c.op;
+  }
+
+  // Invalid type combinations must set Error::InvalidType.
+  const std::pair<EValue, EValue> bad_arith_pairs[] = {
+      {EValue(true), EValue(false)},
+      {EValue(true), EValue(int64_t(1))},
+      {EValue(int64_t(1)), EValue(true)},
+      {EValue(1.5), EValue(true)},
+      {EValue(true), EValue(1.5)},
+      {EValue(), EValue(int64_t(1))},
+      {EValue(int64_t(1)), EValue()},
+  };
+  for (const char* op :
+       {"executorch_prim::add.Scalar",
+        "executorch_prim::sub.Scalar",
+        "executorch_prim::mul.Scalar",
+        "executorch_prim::truediv.Scalar",
+        "executorch_prim::floordiv.Scalar",
+        "executorch_prim::mod.Scalar"}) {
+    for (const auto& [a, b] : bad_arith_pairs) {
+      context_ = KernelRuntimeContext();
+      EValue values[3] = {a, b, EValue()};
+      EValue* stack[3] = {&values[0], &values[1], &values[2]};
+      ET_EXPECT_KERNEL_FAILURE(
+          context_, getOpsFn(op)(context_, Span<EValue*>(stack)));
+      EXPECT_EQ(context_.failure_state(), Error::InvalidType) << op;
+    }
+  }
+  const std::pair<EValue, EValue> bad_cmp_pairs[] = {
+      {EValue(int64_t(1)), EValue(true)},
+      {EValue(true), EValue(int64_t(1))},
+      {EValue(1.5), EValue(true)},
+      {EValue(true), EValue(1.5)},
+      {EValue(), EValue(true)},
+      {EValue(true), EValue()},
+  };
+  for (const char* op :
+       {"executorch_prim::eq.Scalar",
+        "executorch_prim::gt.Scalar",
+        "executorch_prim::lt.Scalar",
+        "executorch_prim::ge.Scalar",
+        "executorch_prim::le.Scalar"}) {
+    for (const auto& [a, b] : bad_cmp_pairs) {
+      context_ = KernelRuntimeContext();
+      EValue values[3] = {a, b, EValue()};
+      EValue* stack[3] = {&values[0], &values[1], &values[2]};
+      ET_EXPECT_KERNEL_FAILURE(
+          context_, getOpsFn(op)(context_, Span<EValue*>(stack)));
+      EXPECT_EQ(context_.failure_state(), Error::InvalidType) << op;
+    }
+  }
+}
+
+TEST_F(RegisterPrimOpsTest, TestFloordivScalarDoubleAndMixed) {
+  auto run_fdiv = [&](EValue a, EValue b) {
+    context_ = KernelRuntimeContext();
+    EValue values[3] = {std::move(a), std::move(b), EValue()};
+    EValue* stack[3] = {&values[0], &values[1], &values[2]};
+    getOpsFn("executorch_prim::floordiv.Scalar")(
+        context_, Span<EValue*>(stack));
+    EXPECT_EQ(context_.failure_state(), Error::Ok);
+    EXPECT_TRUE(values[2].isDouble());
+    if (context_.failure_state() != Error::Ok || !values[2].isDouble()) {
+      return std::numeric_limits<double>::quiet_NaN();
+    }
+    return values[2].toDouble();
+  };
+
+  EXPECT_DOUBLE_EQ(run_fdiv(EValue(7.0), EValue(2.0)), 3.0);
+  EXPECT_DOUBLE_EQ(run_fdiv(EValue(-7.0), EValue(2.0)), -4.0);
+  EXPECT_DOUBLE_EQ(run_fdiv(EValue(int64_t(-7)), EValue(2.0)), -4.0);
+  EXPECT_DOUBLE_EQ(run_fdiv(EValue(7.0), EValue(int64_t(-2))), -4.0);
+  EXPECT_TRUE(std::isinf(run_fdiv(EValue(1.0), EValue(0.0))));
+  EXPECT_GT(run_fdiv(EValue(1.0), EValue(0.0)), 0.0);
+  EXPECT_TRUE(std::isinf(run_fdiv(EValue(-1.0), EValue(0.0))));
+  EXPECT_LT(run_fdiv(EValue(-1.0), EValue(0.0)), 0.0);
+}
+
+TEST_F(RegisterPrimOpsTest, LocalScalarDenseDtypesAndErrors) {
+  {
+    context_ = KernelRuntimeContext();
+    testing::TensorFactory<ScalarType::Bool> tf;
+    Tensor t = tf.make({1}, {true});
+    EValue values[2] = {EValue(t), EValue()};
+    EValue* stack[2] = {&values[0], &values[1]};
+    getOpsFn("aten::_local_scalar_dense")(context_, Span<EValue*>(stack));
+    ASSERT_EQ(context_.failure_state(), Error::Ok);
+    ASSERT_TRUE(values[1].isBool());
+    EXPECT_EQ(values[1].toBool(), true);
+  }
+  {
+    context_ = KernelRuntimeContext();
+    testing::TensorFactory<ScalarType::Float> tf;
+    Tensor t = tf.make({1}, {3.5f});
+    EValue values[2] = {EValue(t), EValue()};
+    EValue* stack[2] = {&values[0], &values[1]};
+    getOpsFn("aten::_local_scalar_dense")(context_, Span<EValue*>(stack));
+    ASSERT_EQ(context_.failure_state(), Error::Ok);
+    ASSERT_TRUE(values[1].isDouble());
+    EXPECT_DOUBLE_EQ(values[1].toDouble(), 3.5);
+  }
+  {
+    context_ = KernelRuntimeContext();
+    testing::TensorFactory<ScalarType::Double> tf;
+    Tensor t = tf.make({1}, {-6.25});
+    EValue values[2] = {EValue(t), EValue()};
+    EValue* stack[2] = {&values[0], &values[1]};
+    getOpsFn("aten::_local_scalar_dense")(context_, Span<EValue*>(stack));
+    ASSERT_EQ(context_.failure_state(), Error::Ok);
+    ASSERT_TRUE(values[1].isDouble());
+    EXPECT_DOUBLE_EQ(values[1].toDouble(), -6.25);
+  }
+  {
+    context_ = KernelRuntimeContext();
+    testing::TensorFactory<ScalarType::Byte> tf;
+    Tensor t = tf.make({1}, {200});
+    EValue values[2] = {EValue(t), EValue()};
+    EValue* stack[2] = {&values[0], &values[1]};
+    getOpsFn("aten::_local_scalar_dense")(context_, Span<EValue*>(stack));
+    ASSERT_EQ(context_.failure_state(), Error::Ok);
+    ASSERT_TRUE(values[1].isInt());
+    EXPECT_EQ(values[1].toInt(), 200);
+  }
+  {
+    context_ = KernelRuntimeContext();
+    testing::TensorFactory<ScalarType::Char> tf;
+    Tensor t = tf.make({1}, {-12});
+    EValue values[2] = {EValue(t), EValue()};
+    EValue* stack[2] = {&values[0], &values[1]};
+    getOpsFn("aten::_local_scalar_dense")(context_, Span<EValue*>(stack));
+    ASSERT_EQ(context_.failure_state(), Error::Ok);
+    ASSERT_TRUE(values[1].isInt());
+    EXPECT_EQ(values[1].toInt(), -12);
+  }
+  {
+    context_ = KernelRuntimeContext();
+    testing::TensorFactory<ScalarType::Short> tf;
+    Tensor t = tf.make({1}, {-1234});
+    EValue values[2] = {EValue(t), EValue()};
+    EValue* stack[2] = {&values[0], &values[1]};
+    getOpsFn("aten::_local_scalar_dense")(context_, Span<EValue*>(stack));
+    ASSERT_EQ(context_.failure_state(), Error::Ok);
+    ASSERT_TRUE(values[1].isInt());
+    EXPECT_EQ(values[1].toInt(), -1234);
+  }
+  {
+    context_ = KernelRuntimeContext();
+    testing::TensorFactory<ScalarType::Long> tf;
+    Tensor t = tf.make({1}, {int64_t(1) << 54});
+    EValue values[2] = {EValue(t), EValue()};
+    EValue* stack[2] = {&values[0], &values[1]};
+    getOpsFn("aten::_local_scalar_dense")(context_, Span<EValue*>(stack));
+    ASSERT_EQ(context_.failure_state(), Error::Ok);
+    ASSERT_TRUE(values[1].isInt());
+    EXPECT_EQ(values[1].toInt(), int64_t(1) << 54);
+  }
+  {
+    // Empty tensor must fail with InvalidArgument without clobbering output.
+    context_ = KernelRuntimeContext();
+    testing::TensorFactory<ScalarType::Int> tf;
+    Tensor t = tf.make({0}, {});
+    EValue values[2] = {EValue(t), EValue(int64_t(42))};
+    EValue* stack[2] = {&values[0], &values[1]};
+    ET_EXPECT_KERNEL_FAILURE(
+        context_,
+        getOpsFn("aten::_local_scalar_dense")(context_, Span<EValue*>(stack)));
+    EXPECT_EQ(context_.failure_state(), Error::InvalidArgument);
+    ASSERT_TRUE(values[1].isInt());
+    EXPECT_EQ(values[1].toInt(), 42);
+  }
+  {
+    // Unhandled dtype (Half) must fail without clobbering output EValue.
+    context_ = KernelRuntimeContext();
+    testing::TensorFactory<ScalarType::Half> tf;
+    Tensor t = tf.ones({1});
+    EValue values[2] = {EValue(t), EValue(int64_t(42))};
+    EValue* stack[2] = {&values[0], &values[1]};
+    ET_EXPECT_KERNEL_FAILURE(
+        context_,
+        getOpsFn("aten::_local_scalar_dense")(context_, Span<EValue*>(stack)));
+    EXPECT_EQ(context_.failure_state(), Error::InvalidArgument);
+    ASSERT_TRUE(values[1].isInt());
+    EXPECT_EQ(values[1].toInt(), 42);
+  }
+}
+
+TEST_F(RegisterPrimOpsTest, TestUnaryAndSymOpInvalidTypes) {
+  for (const char* op :
+       {"executorch_prim::ceil.Scalar",
+        "executorch_prim::round.Scalar",
+        "executorch_prim::trunc.Scalar",
+        "executorch_prim::sym_not.Scalar"}) {
+    context_ = KernelRuntimeContext();
+    EValue values[2] = {EValue(int64_t(1)), EValue(int64_t(42))};
+    EValue* stack[2] = {&values[0], &values[1]};
+    ET_EXPECT_KERNEL_FAILURE(
+        context_, getOpsFn(op)(context_, Span<EValue*>(stack)));
+    EXPECT_EQ(context_.failure_state(), Error::InvalidType) << op;
+    ASSERT_TRUE(values[1].isInt()) << op;
+    EXPECT_EQ(values[1].toInt(), 42) << op;
+  }
+  for (const char* op :
+       {"executorch_prim::sym_float.Scalar",
+        "executorch_prim::sym_int.Scalar"}) {
+    context_ = KernelRuntimeContext();
+    EValue values[2] = {EValue(), EValue(int64_t(42))};
+    EValue* stack[2] = {&values[0], &values[1]};
+    ET_EXPECT_KERNEL_FAILURE(
+        context_, getOpsFn(op)(context_, Span<EValue*>(stack)));
+    EXPECT_EQ(context_.failure_state(), Error::InvalidType) << op;
+    ASSERT_TRUE(values[1].isInt()) << op;
+    EXPECT_EQ(values[1].toInt(), 42) << op;
+  }
+  for (const char* op :
+       {"executorch_prim::sym_max.Scalar", "executorch_prim::sym_min.Scalar"}) {
+    context_ = KernelRuntimeContext();
+    EValue values[3] = {EValue(1.5), EValue(2.5), EValue()};
+    EValue* stack[3] = {&values[0], &values[1], &values[2]};
+    ET_EXPECT_KERNEL_FAILURE(
+        context_, getOpsFn(op)(context_, Span<EValue*>(stack)));
+    EXPECT_EQ(context_.failure_state(), Error::InvalidType) << op;
+  }
+  // sym_ite invalid condition and value types.
+  {
+    context_ = KernelRuntimeContext();
+    EValue values[4] = {
+        EValue(int64_t(1)), EValue(int64_t(2)), EValue(int64_t(3)), EValue()};
+    EValue* stack[4] = {&values[0], &values[1], &values[2], &values[3]};
+    ET_EXPECT_KERNEL_FAILURE(
+        context_,
+        getOpsFn("executorch_prim::sym_ite.Scalar")(
+            context_, Span<EValue*>(stack)));
+    EXPECT_EQ(context_.failure_state(), Error::InvalidType);
+  }
+  {
+    context_ = KernelRuntimeContext();
+    EValue values[4] = {EValue(true), EValue(), EValue(int64_t(3)), EValue()};
+    EValue* stack[4] = {&values[0], &values[1], &values[2], &values[3]};
+    ET_EXPECT_KERNEL_FAILURE(
+        context_,
+        getOpsFn("executorch_prim::sym_ite.Scalar")(
+            context_, Span<EValue*>(stack)));
+    EXPECT_EQ(context_.failure_state(), Error::InvalidType);
+  }
+}
+
+TEST_F(RegisterPrimOpsTest, TestRoundScalarHalfToEvenBoundaries) {
+  constexpr double kTwo52 = 4503599627370496.0; // 2^52
+  const std::pair<double, int64_t> cases[] = {
+      {0.5, 0},
+      {-0.5, 0},
+      {1.5, 2},
+      {-1.5, -2},
+      {2.5, 2},
+      {-2.5, -2},
+      {kTwo52 - 0.5, int64_t(1) << 52},
+      {-(kTwo52 - 0.5), -(int64_t(1) << 52)},
+      {kTwo52 - 1.5, (int64_t(1) << 52) - 2},
+      {-(kTwo52 - 1.5), -((int64_t(1) << 52) - 2)},
+      {kTwo52 + 1.0, (int64_t(1) << 52) + 1},
+      {-(kTwo52 + 1.0), -((int64_t(1) << 52) + 1)},
+  };
+  for (const auto& [input, expected] : cases) {
+    context_ = KernelRuntimeContext();
+    EValue values[2] = {EValue(input), EValue(int64_t(0))};
+    EValue* stack[2] = {&values[0], &values[1]};
+    getOpsFn("executorch_prim::round.Scalar")(context_, Span<EValue*>(stack));
+    ASSERT_EQ(context_.failure_state(), Error::Ok) << input;
+    ASSERT_TRUE(values[1].isInt()) << input;
+    EXPECT_EQ(values[1].toInt(), expected) << input;
+  }
+}
+
+TEST_F(RegisterPrimOpsTest, TestScalarOutputOverwritesTensorSlot) {
+  testing::TensorFactory<ScalarType::Int> tf;
+  Tensor t = tf.ones({2, 2});
+  EValue values[3] = {EValue(int64_t(3)), EValue(int64_t(4)), EValue(t)};
+  EValue* stack[3] = {&values[0], &values[1], &values[2]};
+  getOpsFn("executorch_prim::add.Scalar")(context_, Span<EValue*>(stack));
+  ASSERT_EQ(context_.failure_state(), Error::Ok);
+  ASSERT_TRUE(values[2].isInt());
+  EXPECT_EQ(values[2].toInt(), 7);
 }
 
 } // namespace executor
