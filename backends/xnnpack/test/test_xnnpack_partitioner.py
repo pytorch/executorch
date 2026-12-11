@@ -7,8 +7,8 @@
 import io
 import logging
 import os
-import platform
 import struct
+import sys
 import tempfile
 import unittest
 
@@ -43,6 +43,17 @@ def _saved_cache_entry_names(path):
         names.append(data[cursor + 4 : cursor + 4 + length].decode())
         cursor += 4 + length + 20
     return names
+
+
+def _bf16_gelu_linear():
+    # XNNPACK has no bf16 GELU, so it runs the GELU in fp32. The Linear then
+    # gets an fp32 input and packs an fp32 copy of its bf16 weight, on every
+    # CPU, also on those with bf16 matrix multiply instructions.
+    return (
+        torch.nn.Sequential(torch.nn.GELU(), torch.nn.Linear(256, 256))
+        .eval()
+        .to(torch.bfloat16)
+    )
 
 
 def _ops_outside_delegates(program):
@@ -372,22 +383,21 @@ class TestXnnpackPartitioner(unittest.TestCase):
         """
         With the XNNPACK weights cache on, a bf16 program loads and matches
         eager bf16, also after another program that shared the cache is
-        destroyed and a new one takes its place. XNNPACK packs fp32 copies of
-        the bf16 weights it has no bf16 kernel for, and the cache has to keep
-        those alive for as long as the bf16 program uses them.
+        destroyed and a new one takes its place. For this bf16 program XNNPACK
+        packs fp32 copies of the weights, and the cache has to keep those alive
+        for as long as the bf16 program uses them.
         """
 
         def lower(module, x):
-            return (
-                to_edge_transform_and_lower(
-                    export(module, (x,)),
-                    partitioner=[XnnpackPartitioner(enable_bf16=True)],
-                )
-                .to_executorch()
-                .buffer
+            program = to_edge_transform_and_lower(
+                export(module, (x,)),
+                partitioner=[XnnpackPartitioner(enable_bf16=True)],
             )
+            # A GELU left outside the delegate would let XNNPACK skip the copy.
+            self.assertNotIn("aten.gelu.default", _ops_outside_delegates(program))
+            return program.to_executorch().buffer
 
-        bf16_module = torch.nn.Linear(256, 256).eval().to(torch.bfloat16)
+        bf16_module = _bf16_gelu_linear()
         x_bf16 = torch.randn(4, 256, dtype=torch.bfloat16)
         first = torch.nn.Linear(256, 256).eval()
         second = torch.nn.Linear(256, 256).eval()
@@ -418,13 +428,17 @@ class TestXnnpackPartitioner(unittest.TestCase):
         is_fbcode(),
         "skipping for fbcode",
     )
+    @unittest.skipIf(
+        sys.platform == "win32",
+        "The packed weights cache file is not supported on Windows",
+    )
     def test_enable_bf16_weights_are_saved_to_the_cache_file(self):
         """
-        A file-backed weights cache saves the weights of a bf16 program,
-        including the fp32 copies XNNPACK makes of bf16 weights it has no bf16
-        kernel for, which it names after the original weight plus ".fp32".
+        A file-backed weights cache saves the fp32 copies XNNPACK makes of the
+        weights of a bf16 program, under the original weight's name plus
+        ".fp32".
         """
-        module = torch.nn.Linear(256, 256).eval().to(torch.bfloat16)
+        module = _bf16_gelu_linear()
         x = torch.randn(4, 256, dtype=torch.bfloat16)
         buffer = (
             to_edge_transform_and_lower(
@@ -451,8 +465,5 @@ class TestXnnpackPartitioner(unittest.TestCase):
                 method.execute([x])[0], module(x), atol=1e-2, rtol=1e-2
             )
             names = _saved_cache_entry_names(path)
-        self.assertTrue(names)
-        # XNNPACK has no bf16 linear on Apple platforms, so it makes the copy.
         # A weight packed with its bias is saved under both names joined.
-        if platform.system() == "Darwin":
-            self.assertTrue(any(".fp32" in name for name in names), names)
+        self.assertTrue(any(".fp32" in name for name in names), names)
