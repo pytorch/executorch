@@ -93,7 +93,18 @@ scales, and its unsigned INT4 codes, one copy for both lowerings) or quantizes
 the activation itself (`w4a8_quant`), at the row counts it has kernels for.
 The kernels go into the .pte as `MetalKernelNode`s, so export needs them
 (`export_solo`'s `--torchao-helion-kernels`, and `export_dflash`'s for its
-`--target-torchao` target) and the runtime does not.
+`--target-torchao` target) and the runtime does not:
+
+```
+python -m executorch.backends.mlx.helion.tools.generate_packed_int4_kernels \
+    executorch.examples.models.muse_glimmer.helion_kernels.m5_max_8da4w /tmp/m5_max_8da4w_kernels.json
+python -m executorch.examples.models.muse_glimmer.export.export_solo --torchao assets/8da4w-g256 \
+    --backend mlx --activation-dtype bfloat16 --use-offgraph-kv-cache --max-prefill-chunk 512 \
+    --torchao-helion-kernels /tmp/m5_max_8da4w_kernels.json --output-dir exports/solo-8da4w-helion
+```
+
+Helion at `90bede6d5` on main captures the kernels the target pins. Other
+Helion revisions may capture different code.
 
 ## Tests
 
@@ -105,6 +116,8 @@ device and Helion are present), and `backends/mlx/test/mlx_cache_kernel_test.cpp
 the runtime: registration, matching, and chains run over staged writes. For the
 packed INT4 linears, `test/test_generate_packed_int4.py` covers their generator
 with faked captures, `custom_kernel_ops/test/test_packed_int4_linear_helion.py`
-the lowering over stand-in kernels, and `test/test_packed_8da4w_kernels.py`
+the lowering over stand-in kernels, `test/test_packed_8da4w_kernels.py`
 each kernel of `codegen/packed_8da4w_kernels.py`, captured and, where MLX can
-compile Metal, run against the 8da4w formula.
+compile Metal, run against the 8da4w formula, and
+`examples/models/muse-glimmer/tests/test_helion_8da4w_kernels.py` the M5 Max
+target's pipelines.
