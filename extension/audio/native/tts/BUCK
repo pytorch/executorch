@@ -1,0 +1,34 @@
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
+load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
+
+oncall("executorch")
+
+# The interface models implement.
+fbcode_target(
+    _kind = runtime.cxx_library,
+    name = "tts_model",
+    srcs = ["TtsModel.cpp"],
+    exported_headers = ["TtsModel.h"],
+    exported_deps = ["//executorch/extension/audio/native:audio_model_dir"],
+    visibility = ["PUBLIC"],
+)
+
+# create_tts_model and the table of models it picks from.
+fbcode_target(
+    _kind = runtime.cxx_library,
+    name = "tts_models",
+    srcs = ["TtsModels.cpp"],
+    exported_deps = [":tts_model"],
+    visibility = ["PUBLIC"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "tts_model_test",
+    srcs = ["test/TtsModelTest.cpp"],
+    deps = [
+        ":tts_models",
+        "//executorch/backends/native/runtime/deserialize:package",
+        "//executorch/backends/native/runtime/deserialize:package_test_data",
+    ],
+)
