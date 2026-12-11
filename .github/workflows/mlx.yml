@@ -237,7 +237,15 @@ jobs:
         echo "::endgroup::"
 
         echo "::group::Run the Helion kernel tests"
-        ${CONDA_RUN} python -m pytest backends/mlx/helion/test/test_cache_kernels.py -v -rs
+        ${CONDA_RUN} python -m pytest backends/mlx/helion/test/test_cache_kernels.py \
+          backends/mlx/helion/test/test_packed_8da4w_kernels.py -v -rs
+        echo "::endgroup::"
+
+        # The M5 Max 8da4w target's pipelines are captured with a later Helion
+        # (helion_kernels/m5_max_8da4w.py); check them with that Helion.
+        echo "::group::Run the M5 Max 8da4w target's tests with its Helion"
+        ${CONDA_RUN} pip install --no-deps --force-reinstall "helion @ git+https://github.com/pytorch/helion.git@90bede6d53a68e0d348f56514de0903759748db5"
+        ${CONDA_RUN} python -m pytest examples/models/muse-glimmer/tests/test_helion_8da4w_kernels.py -v -rs
         echo "::endgroup::"
 
         # A generated cache kernel source records the Helion commit that
