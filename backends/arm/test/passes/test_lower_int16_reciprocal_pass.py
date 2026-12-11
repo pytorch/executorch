@@ -169,7 +169,52 @@ def test_lower_int16_reciprocal_tables():
 
     table = LowerInt16ReciprocalPass.generate_reciprocal_table()
     assert table.shape == (513,)
-    assert int(table.max()) == 32767
+    assert int(table.max()) == 32766
+
+
+def test_lower_int16_reciprocal_input_code_15895() -> None:
+    """Input code 15895 with input scale 2**-15 and output scale
+    6.291959289228544e-05 must give 32764.
+
+    With TABLE_NUMERATOR = 2**29 the output was 32766.
+
+    """
+    input_qargs, output_qargs = _qargs(2**-15), _qargs(6.291959289228544e-05)
+    k, _ = LowerInt16ReciprocalPass.lowering_constants(input_qargs, output_qargs)
+    codes = torch.arange(-_QMAX, _QMAX + 1, dtype=torch.int64)
+
+    output = _emulate(codes, input_qargs, output_qargs)
+
+    assert int(output[codes == 15895][0]) == 32764
+    assert int((output - _reference(codes, k)).abs().max()) <= 1
+
+
+def test_lower_int16_reciprocal_error_is_below_one_count_for_any_scale() -> None:
+    """Bound the error before the final rounding for every input code.
+
+    For |q| = n / 2**shift the output before rounding is (K / q) * (1 + r(n))
+    plus the rounding of the int32 RESCALE (0.5 * 2**shift / 2**14), where
+    r(n) is the relative error of the interpolated TABLE. K / q is at most
+    32767 for every input code that does not saturate. If the sum stays
+    below one count, the rounded output is within one count of the expected
+    value for any input and output scale.
+
+    """
+    pass_cls = LowerInt16ReciprocalPass
+    codes = torch.arange(1, _QMAX + 1, dtype=torch.int64)
+    shift = torch.zeros_like(codes)
+    while bool(((codes << shift) < 16384).any()):
+        shift = torch.where((codes << shift) < 16384, shift + 1, shift)
+    normalized = codes << shift
+    table = _table_i16(normalized, pass_cls.generate_reciprocal_table())
+    relative_error = (
+        table.double() * normalized / (2**7 * pass_cls.TABLE_NUMERATOR) - 1.0
+    ).abs()
+    rescale_error = 0.5 * 2.0**shift / 2**pass_cls.INTERMEDIATE_BITS
+    multiplier_error = _QMAX * 2.0**-30
+
+    bound = _QMAX * relative_error + rescale_error + multiplier_error
+    assert float(bound.max()) < 1
 
 
 def _lower(module: torch.nn.Module, input_scale: float, output_scale: float):

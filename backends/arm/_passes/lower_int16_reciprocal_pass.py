@@ -59,7 +59,10 @@ class LowerInt16ReciprocalPass(ArmPass):
     _TABLE = exir_ops.backend.tosa.TABLE.default
 
     # The TABLE holds round(TABLE_NUMERATOR / n) for n in [16384, 32767].
-    TABLE_NUMERATOR = 2**29
+    # 32766 * 2**14 keeps every entry inside int16 (2**29 gives 32768 at
+    # n = 16384) and keeps 32767 times the relative TABLE error below one
+    # count, so the output stays within one count for any scale.
+    TABLE_NUMERATOR = 32766 * 2**14
     # Fractional bits kept between the two RESCALEs. With q >= q_lo the
     # shifted value stays below 2 * qmax * 2**14 < 2**31.
     INTERMEDIATE_BITS = 14
