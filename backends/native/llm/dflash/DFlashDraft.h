@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -16,6 +17,14 @@
 #include <executorch/backends/native/runtime/engine/Engine.h>
 
 namespace ptn {
+
+// A draft package's metadata, by name (examples/hf_llm/export_dflash.py);
+// the block size is OffGraphCache.h's kDFlashBlockSizeKey.
+inline constexpr const char* kDFlashSelectorTopKKey = "dflash.selector_top_k";
+inline constexpr const char* kDFlashMaskTokenIdKey =
+    "tokenizer.ggml.mask_token_id";
+inline constexpr const char* kDFlashTargetTapsKey = "dflash.target_taps";
+inline constexpr const char* kDFlashMaxContextKey = "dflash.max_context_rows";
 
 // An owner's candidates for `length` positions: [length, top_k] token ids
 // and the selector's [length, top_k, top_k] scores, position p's [i][j] the
@@ -91,7 +100,8 @@ class DFlashDraft {
   // binding the constants the draft imports to `base`, its target
   // (bind_imports), and sharing the target's storage for `candidates`, the
   // imported ones on their binding alone and the others when the engine
-  // proves them identical to the draft's own copies.
+  // proves them identical to the draft's own copies, and running under
+  // `policy`, which the engine checks against that cache.
   static std::unique_ptr<DFlashDraft> load(
       EngineHost& host,
       const std::string& path,
@@ -99,16 +109,17 @@ class DFlashDraft {
       int capacity,
       bool half,
       const ImportBase& base = {},
-      SharedConstantCandidates candidates = {});
+      SharedConstantCandidates candidates = {},
+      const EngineExecutionPolicy& policy = {});
 
   // The tap names and share candidates of the draft package at `path`, from
-  // its metadata: `blk.{i}.inp` for each target layer i, and each constant it
-  // imports, such as the target's `token_embd.weight` and `output.weight`,
-  // once bound to `base`, the target (bind_imports throws for one that does
+  // its metadata: `blk.{i}.inp` for each target layer i and, with a `base`,
+  // each constant it imports, such as the target's `token_embd.weight` and
+  // `output.weight`, once bound to it (bind_imports throws for one that does
   // not bind).
   static DFlashTargetRequirements target_requirements(
       const std::string& path,
-      const ImportBase& base);
+      const ImportBase& base = {});
 
   ~DFlashDraft();
   DFlashDraft(const DFlashDraft&) = delete;
@@ -130,8 +141,11 @@ class DFlashDraft {
 
   // How many sequences may be live at once.
   int max_seqs() const;
+  int max_owners() const;
   // The draft's constants that use the target's storage.
   std::vector<std::string> shared_constant_keys() const;
+  // The engine context the draft runs in.
+  const EngineContext& context() const;
   // Whether step(owners, proposals) fits: owners within max_seqs() and the
   // owners draft_forward was compiled for, 1 to max_context() new rows, 1 to
   // block_size() - 1 proposals, and cells for every owner's rows and block
@@ -139,7 +153,11 @@ class DFlashDraft {
   bool can_draft(const std::vector<Owner>& owners, int proposals) const;
 
   int32_t seq_new();
+  // A new sequence holding the first `upto` context rows of `seq`; nullopt
+  // when the cache cannot take it.
+  std::optional<int32_t> seq_clone(int32_t seq, int upto);
   bool seq_rm(int32_t seq);
+  void clear();
   // Keep the sequence's first `position` context rows.
   bool rewind(int32_t seq, int position);
   // The context rows the sequence holds.

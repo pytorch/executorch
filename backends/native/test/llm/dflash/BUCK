@@ -1,0 +1,38 @@
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
+load("@fbsource//xplat/executorch/backends/native/runtime/engine:targets.bzl", "CPU_COMPAT")
+load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
+
+oncall("executorch")
+
+fbcode_target(
+    _kind = runtime.python_binary,
+    name = "export_dflash_fixtures",
+    srcs = ["export_dflash_fixtures.py"],
+    main_function = "executorch.backends.native.test.llm.dflash.export_dflash_fixtures.main",
+    visibility = ["PUBLIC"],
+    deps = [
+        "//executorch/backends/native/examples/hf_llm:dflash_runner_test_deps",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.genrule,
+    name = "dflash_fixtures",
+    out = "fixtures",
+    cmd = "$(exe :export_dflash_fixtures) $OUT",
+    visibility = ["PUBLIC"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "native_dflash_test",
+    srcs = ["test_native_dflash_drafter.cpp"],
+    env = {"ET_NATIVE_DFLASH_FIXTURES": "$(location :dflash_fixtures)"},
+    deps = [
+        "//executorch/backends/native/llm/batching:native_executor",
+        "//executorch/backends/native/llm/dflash:native_dflash_drafter",
+        "//executorch/backends/native/runtime/engine:ggml_engine_cpu",
+        "//executorch/runtime/platform:platform",
+    ],
+    **CPU_COMPAT
+)

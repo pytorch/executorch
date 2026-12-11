@@ -11,6 +11,7 @@ def define_common_targets():
         ],
         visibility = ["PUBLIC"],
         exported_deps = [
+            "//executorch/backends/native/runtime:imports",
             "//executorch/backends/native/runtime/engine:engine",
             "//executorch/backends/native/runtime/graph:scalar_type",
             "//executorch/extension/llm/batching:batching",
