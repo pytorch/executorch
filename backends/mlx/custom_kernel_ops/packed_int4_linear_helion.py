@@ -63,8 +63,13 @@ _FIRST = {1: 0, 16: 1, 511: 2, 512: 3}
 
 def load_kernels(path) -> None:
     """Use the kernels of a ``generate_packed_int4_kernels.py`` JSON."""
+    use_kernels(json.loads(Path(path).read_text()))
+
+
+def use_kernels(kernels: dict) -> None:
+    """Use kernels as ``generate_packed_int4_kernels.generate`` returns them."""
     _KERNELS.clear()
-    _KERNELS.update(json.loads(Path(path).read_text()))
+    _KERNELS.update(kernels)
 
 
 def kernels_loaded() -> bool:
