@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -20,6 +21,7 @@ class ModelFamily(str, Enum):
     qwen2_5 = "qwen2_5"
     qwen3 = "qwen3"
     qwen3_5 = "qwen3_5"
+    gemma4 = "gemma4"
     phi_4_mini = "phi_4_mini"
     smollm2 = "smollm2"
     lfm2 = "lfm2"
@@ -47,6 +49,7 @@ class ModelType(str, Enum):
     qwen3_5_0_8b = "qwen3_5_0_8b"
     qwen3_5_2b = "qwen3_5_2b"
     qwen3_5_4b = "qwen3_5_4b"
+    gemma4_e2b_it = "gemma4_e2b_it"
     phi_4_mini = "phi_4_mini"
     smollm2 = "smollm2"
     smollm2_360m = "smollm2_360m"
@@ -93,6 +96,7 @@ MODEL_SPECS: Dict[str, ModelSpec] = {
     "qwen3_5_0_8b": ModelSpec(ModelFamily.qwen3_5, "Qwen/Qwen3.5-0.8B"),
     "qwen3_5_2b": ModelSpec(ModelFamily.qwen3_5, "Qwen/Qwen3.5-2B"),
     "qwen3_5_4b": ModelSpec(ModelFamily.qwen3_5, "Qwen/Qwen3.5-4B"),
+    "gemma4_e2b_it": ModelSpec(ModelFamily.gemma4),
     "phi_4_mini": ModelSpec(ModelFamily.phi_4_mini, "microsoft/Phi-4-mini-instruct"),
     "smollm2": ModelSpec(ModelFamily.smollm2, "HuggingFaceTB/SmolLM2-135M"),
     "smollm2_360m": ModelSpec(ModelFamily.smollm2, "HuggingFaceTB/SmolLM2-360M"),
