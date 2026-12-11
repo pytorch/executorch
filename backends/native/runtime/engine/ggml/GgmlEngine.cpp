@@ -54,7 +54,7 @@ struct GgmlEngineHost::Impl {
     }
   }
 
-  GgmlEngineOptions options;
+  const GgmlEngineOptions options;
   std::string name;
   std::string device_name;
 };
@@ -78,6 +78,34 @@ const std::string& GgmlEngineHost::device_name() const {
   return impl_->device_name;
 }
 
+ScalarType GgmlEngineHost::default_kv_dtype() const {
+  return impl_->options.device == GgmlDevice::Gpu ? ScalarType::Half
+                                                  : ScalarType::Float;
+}
+
+void GgmlEngineHost::validate_execution_policy(
+    const EngineExecutionPolicy& policy,
+    std::optional<ScalarType> offgraph_kv_dtype) const {
+  if (policy.cpu_threads < 0) {
+    throw std::invalid_argument("ggml: CPU thread count must be non-negative");
+  }
+  if (policy.f32_attention_kv_for_testing &&
+      (impl_->options.device != GgmlDevice::Cpu ||
+       offgraph_kv_dtype != ScalarType::Float)) {
+    throw std::runtime_error(
+        "ggml: F32 attention inputs require CPU and an off-graph FP32 KV cache");
+  }
+}
+
+std::unique_ptr<EngineContext> GgmlEngineHost::create_context_with_policy(
+    std::shared_ptr<const Program> program,
+    std::shared_ptr<const Package> package,
+    const EngineContextOptions& bindings,
+    const EngineExecutionPolicy& policy) {
+  return create_ggml_context_impl(
+      std::move(program), std::move(package), bindings, policy);
+}
+
 std::unique_ptr<EngineContext> GgmlEngineHost::create_context(
     std::shared_ptr<const Program> program,
     std::shared_ptr<const Package> package) {
@@ -95,10 +123,19 @@ std::unique_ptr<GgmlEngineContext> GgmlEngineHost::create_ggml_context(
     std::shared_ptr<const Program> program,
     std::shared_ptr<const Package> package,
     const EngineContextOptions& options) {
+  return create_ggml_context_impl(
+      std::move(program), std::move(package), options, {});
+}
+
+std::unique_ptr<GgmlEngineContext> GgmlEngineHost::create_ggml_context_impl(
+    std::shared_ptr<const Program> program,
+    std::shared_ptr<const Package> package,
+    const EngineContextOptions& bindings,
+    const EngineExecutionPolicy& policy) {
   namespace cache = executorch::extension::llm::cache;
   std::shared_ptr<cache::Cache> installed;
   GgmlKvCache kv_cache;
-  for (const auto& [name, value] : options) {
+  for (const auto& [name, value] : bindings) {
     if (name != cache::kCacheKeyOption) {
       throw std::invalid_argument(
           impl_->name + ": unsupported context option '" + name + "'");
@@ -118,12 +155,83 @@ std::unique_ptr<GgmlEngineContext> GgmlEngineHost::create_ggml_context(
           kGgmlCacheBackendId + "')");
     }
   }
+  std::optional<ScalarType> storage;
+  if (kv_cache) {
+    storage =
+        kv_cache.pool().stores_f32() ? ScalarType::Float : ScalarType::Half;
+  }
+  validate_execution_policy(policy, storage);
+  auto effective = impl_->options;
+  if (policy.cpu_threads > 0) {
+    effective.cpu_threads = policy.cpu_threads;
+  }
+  effective.f32_attention_kv_for_testing |= policy.f32_attention_kv_for_testing;
   return std::unique_ptr<GgmlEngineContext>(new GgmlEngineContext(
       std::move(program),
       std::move(package),
-      impl_->options,
+      std::move(effective),
       std::move(installed),
-      kv_cache));
+      kv_cache,
+      impl_.get()));
+}
+
+std::shared_ptr<RowsBuffer> GgmlEngineHost::create_rows_buffer(
+    ScalarType dtype,
+    int64_t rows,
+    int64_t row_elements) {
+  ggml_backend_dev_t device = impl_->options.device == GgmlDevice::Gpu
+      ? select_ggml_gpu_device(impl_->options)
+      : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+  return make_ggml_rows_buffer(impl_.get(), device, dtype, rows, row_elements);
+}
+
+void GgmlEngineHost::copy_rows(
+    const RowsBuffer& from,
+    RowRange rows,
+    RowsBuffer& to,
+    int64_t first_row) {
+  copy_ggml_rows(impl_.get(), from, rows, to, first_row);
+}
+
+std::unique_ptr<EngineContext> GgmlEngineHost::create_context_sharing_constants(
+    std::shared_ptr<const Program> program,
+    std::shared_ptr<const Package> package,
+    const EngineContextOptions& options,
+    SharedConstantCandidates candidates) {
+  return create_context_sharing_constants_with_policy(
+      std::move(program),
+      std::move(package),
+      options,
+      std::move(candidates),
+      {});
+}
+
+std::unique_ptr<EngineContext>
+GgmlEngineHost::create_context_sharing_constants_with_policy(
+    std::shared_ptr<const Program> program,
+    std::shared_ptr<const Package> package,
+    const EngineContextOptions& options,
+    SharedConstantCandidates candidates,
+    const EngineExecutionPolicy& policy) {
+  std::unique_ptr<GgmlEngineContext> context = create_ggml_context_impl(
+      std::move(program), std::move(package), options, policy);
+  if (candidates.keys.empty()) {
+    return context;
+  }
+  // Only this host lends GgmlSharedConstants with its identity.
+  if (candidates.source == nullptr ||
+      candidates.source->host() != impl_.get()) {
+    if (candidates.policy == SharePolicy::kRequired) {
+      throw std::invalid_argument(
+          impl_->name +
+          (candidates.source == nullptr
+               ? ": the shared constants name no source"
+               : ": shared constants come from another engine host"));
+    }
+    return context;
+  }
+  context->share_constants(candidates);
+  return context;
 }
 
 struct GgmlEngineContext::Impl {
@@ -137,6 +245,8 @@ struct GgmlEngineContext::Impl {
   // Keeps the cache kv_cache points into alive.
   std::shared_ptr<executorch::extension::llm::cache::Cache> cache;
   GgmlKvCache kv_cache;
+  // The package export_constants lends, which the context also holds.
+  std::shared_ptr<const Package> package;
   size_t materialized_constant_bytes = 0;
   size_t heap_copied_constant_bytes = 0;
   size_t f16_kv_cache_bytes = 0;
@@ -148,12 +258,15 @@ GgmlEngineContext::GgmlEngineContext(
     std::shared_ptr<const Package> package,
     GgmlEngineOptions options,
     std::shared_ptr<executorch::extension::llm::cache::Cache> cache,
-    GgmlKvCache kv_cache)
-    : EngineContext(std::move(program), std::move(package)),
+    GgmlKvCache kv_cache,
+    const void* host)
+    : EngineContext(std::move(program), package),
       impl_(std::make_unique<Impl>(
           std::move(options),
           std::move(cache),
           kv_cache)) {
+  impl_->state.host = host;
+  impl_->package = std::move(package);
   // A method that only reads a key another method writes still binds the
   // shared storage.
   for (const std::string& name : this->program().method_names()) {
@@ -163,6 +276,39 @@ GgmlEngineContext::GgmlEngineContext(
       if (binding.mutated && !binding.key.empty()) {
         impl_->state.keys.insert(binding.key);
       }
+    }
+  }
+}
+
+void GgmlEngineContext::share_constants(
+    const SharedConstantCandidates& candidates) {
+  const auto& shared =
+      static_cast<const GgmlSharedConstants&>(*candidates.source);
+  const bool required = candidates.policy == SharePolicy::kRequired;
+  impl_->state.share_required = required;
+  for (const auto& [local_key, source_key, imported] : candidates.keys) {
+    std::string refusal = unshareable_constant(
+        shared,
+        source_key,
+        package(),
+        impl_->state.methods,
+        local_key,
+        imported);
+    // Keys aliasing one stored constant may each name the same source.
+    if (refusal.empty()) {
+      const GgmlContextState::Lent& lent = shared.constants.at(source_key);
+      const auto [borrowed, added] = impl_->state.borrowed.emplace(
+          package().constant_info(local_key)->owner,
+          GgmlContextState::Borrowed{
+              .held = lent.tensor, .tensor = lent.tensor, .plan = lent.plan});
+      if (!added && borrowed->second.held != lent.tensor) {
+        refusal = "its stored constant is a candidate for another";
+      }
+    }
+    if (!refusal.empty() && required) {
+      throw std::invalid_argument(
+          "ggml: cannot share '" + source_key + "' as '" + local_key +
+          "': " + refusal);
     }
   }
 }
@@ -217,12 +363,33 @@ size_t GgmlEngineContext::compute_buffer_allocations() const {
   return impl_->state.compute_buffer_allocations;
 }
 
+int GgmlEngineContext::cpu_threads() const {
+  return impl_->options.cpu_threads;
+}
+
 size_t GgmlEngineContext::materialized_constant_bytes() const {
   return impl_->materialized_constant_bytes;
 }
 
+size_t GgmlEngineContext::deduped_constant_bytes() const {
+  return impl_->state.deduped_bytes;
+}
+
+std::vector<std::string> GgmlEngineContext::shared_constant_keys() const {
+  return {impl_->state.shared_keys.begin(), impl_->state.shared_keys.end()};
+}
+
+std::shared_ptr<const SharedConstants> GgmlEngineContext::export_constants(
+    const std::vector<std::string>& data_keys) const {
+  return export_ggml_constants(impl_->state, impl_->package, data_keys);
+}
+
 size_t GgmlEngineContext::heap_copied_constant_bytes() const {
   return impl_->heap_copied_constant_bytes;
+}
+
+size_t GgmlEngineContext::in_place_constant_bytes() const {
+  return impl_->state.in_place_bytes;
 }
 
 size_t GgmlEngineContext::f16_kv_cache_bytes() const {

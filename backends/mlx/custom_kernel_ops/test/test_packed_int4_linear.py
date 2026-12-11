@@ -119,19 +119,11 @@ class PrefillMatrixTest(OpTestCase):
             self.name += f"_gs{group_size}"
         if force_non_nax:
             self.name += "_no_nax"
-        if self.rows < 5:
-            self.expected_node_counts = {
-                "MetalKernelNode": 2,
-                "IfNode": 0,
-                "DeviceHasNaxNode": 0,
-                "QuantizedMatmulNode": 0,
-            }
-        else:
-            self.expected_node_counts = {
-                "MetalKernelNode": 3 if self.rows >= 16 else 4,
-                "IfNode": 2,
-                "QuantizedMatmulNode": int(self.rows >= 16),
-            }
+        self.expected_node_counts = {
+            "MetalKernelNode": 3,
+            "IfNode": 1 if self.rows < 5 else 2,
+            "QuantizedMatmulNode": 1,
+        }
 
     def generate_test_files(self, verbose=False):
         if not self.force_non_nax:
@@ -187,12 +179,11 @@ class PrefillMatrixTest(OpTestCase):
                 for size in (32, 64, 128)
                 for rows, force in ((1, False), (5, False), (16, True))
             ),
-            QmmDispatchTest(15),
-            QmmDispatchTest(16),
-            *(QmmExactZeroTest(rows) for rows in (15, 16)),
-            *(QmmDotUnderflowTest(rows) for rows in (15, 16)),
-            *(QmmCancellationTest(rows) for rows in (15, 16, 128)),
-            QmmCancellationTest(16, require_fp32=True),
+            *(QmmDispatchTest(rows) for rows in (4, 15, 16)),
+            *(QmmExactZeroTest(rows) for rows in (1, 15, 16)),
+            *(QmmDotUnderflowTest(rows) for rows in (1, 15, 16)),
+            *(QmmCancellationTest(rows) for rows in (1, 15, 16, 128)),
+            *(QmmCancellationTest(rows, require_fp32=True) for rows in (1, 16)),
             ActivationRangeTest(4),
             ActivationRangeTest(16),
             UnscaledOverflowTest(1),
@@ -263,15 +254,15 @@ class PrefillMatrixTest(OpTestCase):
     def compare_with_actual(self, actual_output_path, use_dtype_tolerances=False):
         # Select the golden on the device running the PTE, including when
         # generation and comparison run in different processes or on different Macs.
-        use_affine = (
+        use_nax = (
             not self.force_non_nax
-            and self.rows >= 5
+            and self.rows > 0
             and subprocess.check_output(
                 [find_op_test_runner(), "--has-nax"], text=True
             ).strip()
             == "1"
         )
-        name = "affine_expected.bin" if use_affine else "expected_output.bin"
+        name = "nax_expected.bin" if use_nax else "expected_output.bin"
         expected = load_tensors_from_bin(self.get_test_dir() / name)
         actual = load_tensors_from_bin(actual_output_path)
         rtol, atol = (
@@ -279,8 +270,8 @@ class PrefillMatrixTest(OpTestCase):
             if use_dtype_tolerances
             else (self.rtol, self.atol)
         )
-        public_qmm = self.rows >= 16 and not use_affine
-        if public_qmm:
+        public_matmul = self.rows > 0 and not use_nax
+        if public_matmul:
             # MLX can distribute each affine scale and bias over a block dot or
             # dequantize its individual weights. Compare each output channel.
             expected_shapes = [t.shape for t in expected]
@@ -302,7 +293,7 @@ class PrefillMatrixTest(OpTestCase):
             passed, message = compare_outputs(expected, actual, rtol=rtol, atol=atol)
         if passed:
             witnesses = [(0, 2), (3, 1), (0, 3)]
-            if not public_qmm:
+            if not public_matmul:
                 witnesses.append((0, 0))
             for row, col in witnesses:
                 if row < self.rows:
@@ -331,7 +322,7 @@ class PrefillMatrixTest(OpTestCase):
         if not self.rows:
             return eager
 
-        # Reconstruct the checkpoint levels independently of the signed packing.
+        # Reconstruct the checkpoint levels directly from the stored nibbles.
         q, s = quantize_per_token_int8(x)
         q = q.double()
         target = (q * s).bfloat16().double()
@@ -346,30 +337,29 @@ class PrefillMatrixTest(OpTestCase):
         )
         scale = self.weight.scale.double().unsqueeze(-1)
         w = (u + self.weight.offset.double().unsqueeze(-1)) * scale
-        if self.rows >= 16:
-            bias = scale * self.weight.offset.double().unsqueeze(-1)
-            affine = (u * scale + bias.half().double()).flatten(1)
-            divisor = _qmm_fp16_divisor(p, self.weight.scale, self.weight.offset)
-            if divisor is None:
-                affine = w.flatten(1)
-            factor = divisor or 1
-            dot = (q / factor) @ affine.T
-            stored = dot.float() if divisor is None else dot.half()
-            fp16 = (stored.double() * (factor * s.double())).bfloat16()
-            assert (fp16.reshape_as(eager).float() - eager.float()).norm() <= (
-                0.01 * eager.float().norm()
-            )
-        else:
-            fp16 = (s.double() * (q @ w.half().double().flatten(1).T)).bfloat16()
-        if self.rows < 5 or self.force_non_nax:
+        bias = scale * self.weight.offset.double().unsqueeze(-1)
+        affine = (u * scale + bias.half().double()).flatten(1)
+        divisor = _qmm_fp16_divisor(p, self.weight.scale, self.weight.offset)
+        if divisor is None:
+            affine = w.flatten(1)
+        factor = divisor or 1
+        dot = (q / factor) @ affine.T
+        stored = dot.float() if divisor is None else dot.half()
+        fp16 = (stored.double() * (factor * s.double())).bfloat16()
+        assert (fp16.reshape_as(eager).float() - eager.float()).norm() <= (
+            0.01 * eager.float().norm()
+        )
+        if self.force_non_nax:
             return fp16.reshape_as(eager)
-        expected = (gain * (q @ w.flatten(1).T)).bfloat16()
-        assert expected[0, 0] == 0
-        if self.rows > 3:
+        if self.rows < 5:
+            expected = (s.double() * (q @ w.half().double().flatten(1).T)).bfloat16()
+        else:
+            expected = (gain * (q @ w.flatten(1).T)).bfloat16()
+            assert expected[0, 0] == 0
             assert expected[3, 1] == 0.158203125
         expected = expected.reshape_as(eager)
         assert (expected.float() - eager.float()).norm() <= 0.01 * eager.float().norm()
-        save_tensors_to_bin([expected], self.get_test_dir() / "affine_expected.bin")
+        save_tensors_to_bin([expected], self.get_test_dir() / "nax_expected.bin")
         return fp16.reshape_as(eager)
 
 
@@ -471,7 +461,7 @@ class ExactQmmTest(PrefillMatrixTest):
 
 
 class QmmDispatchTest(ExactQmmTest):
-    """Expose the FP16 dot store on the long-prefill side of the cutoff."""
+    """Expose the public matmul's FP16 dot store on non-NAX GPUs."""
 
     def __init__(self, rows):
         super().__init__(rows, 64, 1, force_non_nax=True)
@@ -482,8 +472,8 @@ class QmmDispatchTest(ExactQmmTest):
         return ({0: torch.export.Dim("rows", min=1, max=65)},)
 
     def create_inputs(self):
-        # QMM rounds the exact dot of 8225 to the BF16 tie at 8224 in its
-        # FP16 store. QMV rounds 8225 directly to BF16.
+        # The public matmul rounds the exact dot of 8225 to the BF16 tie at
+        # 8224 in its FP16 store. The custom QMV rounds 8225 directly to BF16.
         x = torch.zeros(self.rows, self.k, dtype=torch.bfloat16)
         x[:, :64] = 127
         x[:, 64] = 97
@@ -498,25 +488,19 @@ class QmmDispatchTest(ExactQmmTest):
         )
 
     def compute_expected_outputs(self, model, test_inputs):
-        return torch.full(
-            (self.rows, self.channels),
-            8192 if self.rows >= 16 else 8256,
-            dtype=torch.bfloat16,
-        )
+        return torch.full((self.rows, self.channels), 8192, dtype=torch.bfloat16)
 
 
 class QmmExactZeroTest(ExactQmmTest):
+    # The rounded FP16 bias leaves at most 2**-12 per active weight in this
+    # fixture. With 255 activation codes of 127 the BF16 error is 7.90625.
+    atol = 7.90625
+
     def __init__(self, rows):
         super().__init__(rows, groups=2, force_non_nax=True)
         self.name += "_qmm_exact_zero"
-        if rows >= 16:
-            # Only the final BF16 cast. An FP32 QMM adds a scale promotion.
-            self.expected_node_counts["AsTypeNode"] = 1
-            # At nibble 5, rounding -5 * scale to FP16 leaves a nonzero weight.
-            self.skip_comparison = rows == 16
-            self.skip_comparison_reason = (
-                "FP16 affine bias rounding gives 7.90625 for this exact-zero dot on M2"
-            )
+        # Only the final BF16 cast. An FP32 matmul adds a scale promotion.
+        self.expected_node_counts["AsTypeNode"] = 1
 
     def create_model(self):
         codes = torch.zeros(self.channels, self.k // 2, dtype=torch.uint8)
@@ -572,8 +556,7 @@ class QmmCancellationTest(ExactQmmTest):
         self.name += "_qmm_cancellation"
         if require_fp32:
             self.name += "_fp32"
-        if rows >= 16:
-            self.expected_node_counts["AsTypeNode"] = 2 if require_fp32 else 1
+        self.expected_node_counts["AsTypeNode"] = 2 if require_fp32 else 1
 
     def create_model(self):
         codes = torch.zeros(self.channels, self.k // 2, dtype=torch.uint8)

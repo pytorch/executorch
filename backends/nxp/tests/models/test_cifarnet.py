@@ -38,7 +38,7 @@ def cifar_test_files(tmp_path_factory):
 
 @pytest.mark.parametrize("use_sequencer", [False, True])
 @pytest.mark.parametrize("channels_last", [False, True])
-def test_cifarnet(mocker, request, cifar_test_files, channels_last, use_sequencer):
+def test_cifarnet(request, cifar_test_files, channels_last, use_sequencer):
     model = (
         CifarNet(
             pth_file=os.path.join(
@@ -71,7 +71,6 @@ def test_cifarnet(mocker, request, cifar_test_files, channels_last, use_sequence
         request,
         dataset_creator=CopyDatasetCreator(cifar_test_files),
         output_comparator=comparator,
-        mocker=mocker,
         use_sequencer=use_sequencer,
         # Run the channels last reference in PyTorch as the ExecuTorch CPU model contains incorrectly
         #  lowered channels last convolution weights, which cause incorrect inference results. The issue
@@ -85,7 +84,7 @@ def test_cifarnet(mocker, request, cifar_test_files, channels_last, use_sequence
 
 
 @pytest.mark.parametrize("use_sequencer", [False, True])
-def test_cifarnet_qat(mocker, request, cifar_test_files, use_sequencer):
+def test_cifarnet_qat(request, cifar_test_files, use_sequencer):
     model = CifarNet().get_eager_model().eval()
 
     input_shape = (1, 3, 32, 32)
@@ -101,7 +100,6 @@ def test_cifarnet_qat(mocker, request, cifar_test_files, use_sequencer):
         request,
         dataset_creator=CopyDatasetCreator(cifar_test_files),
         output_comparator=comparator,
-        mocker=mocker,
         use_qat=True,
         use_sequencer=use_sequencer,
     )

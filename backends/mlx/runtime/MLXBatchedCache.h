@@ -39,7 +39,8 @@ namespace cache = ::executorch::extension::llm::cache;
 // layer-specific.
 class MLXBatchedCache : public cache::Cache,
                         public cache::BatchControl,
-                        public MLXCache {
+                        public MLXCache,
+                        public MLXCacheStaging {
  public:
   MLXBatchedCache(
       const cache::CacheGeometry& geometry,
@@ -186,11 +187,7 @@ class MLXBatchedCache : public cache::Cache,
     const auto query_spans = make_query_spans(layer, q.shape(2));
     const auto& queries = query_spans.empty() ? spans_ : query_spans;
 
-    if (!placed_) {
-      step_pos_ = positions;
-      declared_ = false;
-      placed_ = true;
-    }
+    place_step(positions);
 
     std::vector<Tensor> outs;
     outs.reserve(groups_.size());
@@ -232,9 +229,68 @@ class MLXBatchedCache : public cache::Cache,
                             : ::mlx::core::concatenate(outs, 2, s);
   }
 
+  // Staging (MLXCacheStaging): a step whose owners each have one span, whose
+  // queries are its K/V rows, stages each owner's write. Every owner's
+  // attention, the step's output and its placement come before any write is
+  // published, and publishing cannot throw, so a throw leaves the step as
+  // declared. Any other step is not staged.
+  std::optional<Tensor> attend_staged(
+      int layer,
+      const std::vector<int32_t>& positions,
+      const Tensor& q,
+      const Tensor& k,
+      const Tensor& v,
+      float scale,
+      StreamOrDevice s,
+      const StagedAttention& attention) override {
+    if (groups_.size() != spans_.size()) {
+      return std::nullopt;
+    }
+    validate_step(positions, q, k, v);
+    if (q.shape(2) != k.shape(2) ||
+        !make_query_spans(layer, q.shape(2)).empty()) {
+      return std::nullopt;
+    }
+    std::vector<MLXSequenceCache::Staged> staged;
+    staged.reserve(groups_.size());
+    for (const auto& group : groups_) {
+      const Span& span = spans_[group.front()];
+      // Every row stages a layer alike, so only the first can decline.
+      auto write = rows_.at(span.seq_id)
+                       .stage(
+                           layer,
+                           std::vector<int32_t>(
+                               positions.begin() + span.at,
+                               positions.begin() + span.at + span.q_len),
+                           gather(q, group, spans_, s),
+                           gather(k, group, spans_, s),
+                           gather(v, group, spans_, s),
+                           scale,
+                           s,
+                           attention);
+      if (!write) {
+        return std::nullopt;
+      }
+      staged.push_back(std::move(*write));
+    }
+    std::vector<Tensor> outs;
+    outs.reserve(staged.size());
+    for (auto& write : staged) {
+      outs.push_back(std::move(write.output));
+    }
+    Tensor out = outs.size() == 1 ? std::move(outs.front())
+                                  : ::mlx::core::concatenate(outs, 2, s);
+    place_step(positions);
+    for (auto& write : staged) {
+      write.keep();
+    }
+    return out;
+  }
+
  protected:
   void* face(cache::FaceId id) override {
-    return cache::expose<cache::BatchControl, MLXCache>(this, id);
+    return cache::expose<cache::BatchControl, MLXCache, MLXCacheStaging>(
+        this, id);
   }
 
  private:
@@ -392,6 +448,15 @@ class MLXBatchedCache : public cache::Cache,
       ++id;
     }
     return id;
+  }
+
+  // The step's first call places it at its positions.
+  void place_step(const std::vector<int32_t>& positions) {
+    if (!placed_) {
+      step_pos_ = positions;
+      declared_ = false;
+      placed_ = true;
+    }
   }
 
   void invalidate_step() {

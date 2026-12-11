@@ -213,7 +213,19 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 Tool calling is supported with `--tool-parser atem`. The canonical Hugging Face
 template renders tool definitions, and the server converts Muse Glimmer 30B ATEM
-output into OpenAI-compatible `tool_calls`.
+output into OpenAI-compatible `tool_calls`. By default an unqualified client
+name like `lookup` is rendered as `lookup.lookup`. Start either HTTP launcher
+with `--preserve-tool-names` to render `lookup` as `lookup` instead; explicitly
+qualified names such as `catalog.lookup` stay qualified. The ATEM example and
+recipient list follow the names shown to the model. Client-facing tool names
+do not change.
+
+Both HTTP launchers accept [`--chat-template-file` and `--system-profile`](../../llm_server/python/README.md#startup-template-configuration).
+The bundled template renders the configured identity once at the start of the
+first system block and the tool-use instruction after the tool definitions,
+only when tools are shown. With no configuration the prompt is unchanged.
+An external template keeps the selected tool-name policy and must render the
+model’s ATEM protocol if tool calling is enabled.
 
 ## Off-graph KV cache and batching
 
@@ -269,6 +281,62 @@ exceed the exported limit. Runtime cache allocation is separate from that limit.
 For MLX, off-graph exports use the checkpoint's native context limit rather than
 `--max-seq-len`, and KV storage grows as needed instead of allocating the full
 context up front.
+
+### Helion attention kernels on Apple M5 Max
+
+`helion_kernels/m5_max_offgraph_bf16.py` pins Helion kernels for the off-graph
+cache's attention on an Apple M5 Max, over the BF16 Q/K/V of exports whose
+activations are BF16 such as the TorchAO 8da4w checkpoint's, and
+`helion_kernels/m5_max_offgraph_bf16_kernels.cpp` is the source generated from
+it. Each of its chains serves a range of row counts at starts in a band, over
+any buffer size of a full-attention layer (up to MLX's 32-bit limit) or the
+sliding window's ring, where it measured faster than MLX's attention (a full
+layer's starts end near 185K, past the sweep's 128K); the module's docstring
+says how they were chosen. Building the source into the MLX runtime runs those
+kernels in place of the cache's own attention for those calls, on that chip
+and dtype only; exports are unchanged. `m5_max_offgraph_q4.py` pins decode
+and the DFlash verify (8 or 16 rows) over a full layer kept compressed in 4
+bits (see [4-bit KV cache](#4-bit-kv-cache-mlx)), and
+`m5_max_offgraph_q4_kernels.cpp` is generated from it. A chain runs only on
+its exact dtype and storage; build both sources in:
+
+```bash
+cmake --preset mlx-release \
+  -DET_MLX_CACHE_KERNEL_SOURCES="examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_bf16_kernels.cpp;examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_q4_kernels.cpp"
+cmake --build --preset mlx-release-install
+```
+
+The runtime runs the chains only when `ET_MLX_ENABLE_HELION_CACHE_KERNELS=1` is
+set as it loads the program; without it, every call attends with the cache's own
+attention, from the same `.pte`:
+
+```bash
+ET_MLX_ENABLE_HELION_CACHE_KERNELS=1 <runner, worker or serve_batching command>
+```
+
+Each source records the Helion commit and torch version it was generated with
+(Helion `b36ebfa3d`, on main; the 4-bit target's `6b842c2cd`, pytorch/helion#5278)
+and a digest of each input. After editing a
+target or a kernel it launches, `tests/test_helion_kernels.py` fails until the
+source is generated again with `backends/mlx/helion/tools/generate_cache_kernels.py`
+(see its docstring); a Helion update for other kernels leaves the sources as
+they are.
+
+### 4-bit KV cache (MLX)
+
+The MLX runner's `--kv_storage=q4_gs32_zpf16` stores the full-attention
+layers' K/V in that 4-bit format (`--kv_storage=q4_1` in ggml's Q4_1); the
+sliding-window layers stay BF16. With `--kv_quant_impl=auto` (the default)
+the MLX cache keeps those layers compressed, their codes and per-group FP16
+parameters (about a third of BF16's bytes), and attends over them with the
+4-bit chains where one matches (when the runtime runs chains, with
+`ET_MLX_ENABLE_HELION_CACHE_KERNELS=1`), else over the BF16 values they
+decode to;
+`--kv_quant_impl=emulated` stores the format's values as BF16 instead, the
+values the eager reference with 4-bit KV computes with. The DFlash draft's
+cache stays BF16.
+`serve_batching` takes the same choices as `--kv-storage` and
+`--kv-quant-impl` and passes them to its worker.
 
 ### Set up the batching runtime
 
@@ -335,8 +403,8 @@ For a vision-enabled export, add
 `--pos-embed-path /path/to/exports/mg-offgraph/pos_embed.bin` to the server command,
 using the matching export directory. Send images as OpenAI `image_url` content
 parts containing inline base64 JPEG or PNG data URLs. The batching server accepts
-one image across each submitted conversation; remote image URLs and local image
-paths are not supported.
+up to eight ordered images across each submitted conversation; use the complete
+history on follow-up turns. Remote image URLs and local image paths are not supported.
 
 The endpoint is `http://127.0.0.1:8000/v1/chat/completions`; the smoke request in
 [Serve](#serve) and the [Pi configuration](#use-from-pi) below work with this

@@ -1,3 +1,8 @@
+# Copyright 2026 Arm Limited and/or its affiliates.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 from typing import Any, Callable, Optional, Sequence, Tuple
 
 import torch
@@ -20,6 +25,9 @@ from torchao.utils import unwrap_tensor_subclass
 
 
 class Quantize(Stage):
+    def supports_dynamic_shapes(self) -> bool:
+        return type(self).run is Quantize.run
+
     def __init__(
         self,
         quantizer: Optional[Quantizer] = None,
@@ -46,12 +54,17 @@ class Quantize(Stage):
         return StageType.QUANTIZE
 
     def run(
-        self, artifact: torch.nn.Module, inputs: Optional[Tuple[torch.Tensor]]
+        self,
+        artifact: torch.nn.Module,
+        inputs: Optional[Tuple[torch.Tensor]],
+        dynamic_shapes: dict[str, Any] | tuple[Any, ...] | list[Any] | None = None,
     ) -> None:
         assert inputs is not None
         if self.is_qat:
             artifact.train()
-        captured_graph = export(artifact, inputs, strict=True).module()
+        captured_graph = export(
+            artifact, inputs, dynamic_shapes=dynamic_shapes, strict=True
+        ).module()
 
         assert isinstance(captured_graph, torch.fx.GraphModule)
 

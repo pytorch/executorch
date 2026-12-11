@@ -160,17 +160,87 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
             $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
   )
 
+  # The engine contract (runtime/engine) on ggml's CPU backend.
+  add_executable(
+    native_ggml_engine_contract_test runtime/engine/test_engine_contract.cpp
+                                     runtime/ggml/ggml_contract_engine.cpp
+  )
+  target_link_libraries(
+    native_ggml_engine_contract_test
+    PRIVATE native_ggml_engine native_graph_schema ggml GTest::gtest_main
+  )
+  add_dependencies(native_ggml_engine_contract_test native_graph_schema_gen)
+  add_test(NAME native_ggml_engine_contract_test
+           COMMAND native_ggml_engine_contract_test
+  )
+  target_compile_options(
+    native_ggml_engine_contract_test
+    PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
+            $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
+  )
+
   if(TARGET native_batching)
     # Skips unless ET_NATIVE_BATCHING_PTN names the output of
     # llm/batching/export_toy_llm.py.
     add_executable(native_batching_test llm/batching/test_native_executor.cpp)
     target_link_libraries(
       native_batching_test PRIVATE native_batching native_ggml_engine
-                                   GTest::gtest_main
+                                   extension_llm_cache GTest::gtest_main
     )
     add_test(NAME native_batching_test COMMAND native_batching_test)
     target_compile_options(
       native_batching_test
+      PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
+              $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
+    )
+  endif()
+
+  # The engine's tests of default behavior on ggml's GPU backend, when one is
+  # built (CUDA or HIP).
+  if(TARGET ggml-cuda OR TARGET ggml-hip)
+    add_executable(
+      native_ggml_engine_gpu_test runtime/ggml/test_ggml_engine.cpp
+    )
+    target_compile_definitions(
+      native_ggml_engine_gpu_test PRIVATE PTN_GGML_TEST_DEVICE_GPU
+    )
+    target_link_libraries(
+      native_ggml_engine_gpu_test
+      PRIVATE native_ggml_engine native_graph_schema ggml extension_llm_cache
+              GTest::gtest_main
+    )
+    add_dependencies(native_ggml_engine_gpu_test native_graph_schema_gen)
+    add_test(NAME native_ggml_engine_gpu_test
+             COMMAND native_ggml_engine_gpu_test
+                     --gtest_filter=GgmlEngineGpuTest.*
+    )
+    target_compile_options(
+      native_ggml_engine_gpu_test
+      PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
+              $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
+    )
+
+    # The engine contract on the first GPU of ggml's GPU backend.
+    add_executable(
+      native_ggml_engine_contract_gpu_test
+      runtime/engine/test_engine_contract.cpp
+      runtime/ggml/ggml_contract_engine.cpp
+    )
+    target_compile_definitions(
+      native_ggml_engine_contract_gpu_test PRIVATE PTN_GGML_TEST_DEVICE_GPU
+    )
+    target_link_libraries(
+      native_ggml_engine_contract_gpu_test
+      PRIVATE native_ggml_engine native_graph_schema ggml GTest::gtest_main
+    )
+    add_dependencies(
+      native_ggml_engine_contract_gpu_test native_graph_schema_gen
+    )
+    add_test(NAME native_ggml_engine_contract_gpu_test
+             COMMAND native_ggml_engine_contract_gpu_test
+    )
+    target_compile_options(
+      native_ggml_engine_contract_gpu_test
       PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
               $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
     )
@@ -204,6 +274,9 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
   # runtime/ggml/BUCK).
   set(_native_exact_only
       topk_*.nan_and_inf_*
+      topk_float.top1_ties*
+      topk_float.top1_vocab_ties_*
+      topk_float.dynamic_top1_*_ties_*
       gelu_float.dynamic_tokens_tanh_f32
       gelu_float.gelu_f32_tanh_approximation_0_f32
       gelu_float.gelu_f32_tanh_boundary_values_0_f32
@@ -348,6 +421,18 @@ if(EXECUTORCH_BUILD_NATIVE_CPU)
       topk_float.smallest_bf16
       topk_float.smallest_f16
       topk_float.smallest_f32
+      topk_float.top1_ties_bf16
+      topk_float.top1_ties_f16
+      topk_float.top1_ties_f32
+      topk_float.top1_ties_width_64_bf16
+      topk_float.top1_ties_width_64_f16
+      topk_float.top1_ties_width_64_f32
+      topk_float.top1_vocab_bf16
+      topk_float.top1_vocab_f16
+      topk_float.top1_vocab_f32
+      topk_float.top1_vocab_ties_bf16
+      topk_float.top1_vocab_ties_f16
+      topk_float.top1_vocab_ties_f32
       # CPU engine: mutable buffers are not supported.
       gdn_float.quantized_layer_decode_f32
       gdn_float.quantized_layer_decode_restart_f32

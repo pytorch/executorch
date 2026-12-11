@@ -315,7 +315,12 @@ def test_collate_tests_tosa_INT(test_data: input_t1):
 
 
 @common.parametrize("test_data", Linear.inputs)
-def test_dump_tosa_debug_json_tosa_INT(test_data: input_t1):
+@pytest.mark.parametrize(
+    "debug_mode",
+    [ArmCompileSpec.DebugMode.JSON, [ArmCompileSpec.DebugMode.JSON]],
+    ids=["single", "list"],
+)
+def test_dump_tosa_debug_json_tosa_INT(test_data: input_t1, debug_mode):
     with tempfile.TemporaryDirectory() as tmpdir:
         aten_ops: list[str] = []
         exir_ops: list[str] = []
@@ -325,8 +330,7 @@ def test_dump_tosa_debug_json_tosa_INT(test_data: input_t1):
             aten_op=aten_ops,
             exir_op=exir_ops,
             custom_path=tmpdir,
-            tosa_debug_mode=ArmCompileSpec.DebugMode.JSON,
-        )
+        ).dump_debug_info(debug_mode)
 
         pipeline.pop_stage("run_method_and_compare_outputs")
         pipeline.run()
@@ -348,7 +352,12 @@ def test_dump_tosa_debug_json_tosa_INT(test_data: input_t1):
 
 
 @common.parametrize("test_data", Linear.inputs)
-def test_dump_tosa_debug_tosa_FP(test_data: input_t1):
+@pytest.mark.parametrize(
+    "debug_mode",
+    [ArmCompileSpec.DebugMode.TOSA, [ArmCompileSpec.DebugMode.TOSA]],
+    ids=["single", "list"],
+)
+def test_dump_tosa_debug_tosa_FP(test_data: input_t1, debug_mode):
     output_dir = "test_dump_tosa_debug"
 
     aten_ops: list[str] = []
@@ -360,8 +369,7 @@ def test_dump_tosa_debug_tosa_FP(test_data: input_t1):
         aten_op=aten_ops,
         exir_op=exir_ops,
         custom_path=output_dir,
-        tosa_debug_mode=ArmCompileSpec.DebugMode.TOSA,
-    )
+    ).dump_debug_info(debug_mode)
 
     pipeline.pop_stage("run_method_and_compare_outputs")
     pipeline.run()
@@ -443,9 +451,8 @@ def test_vgf_rescale_tosa_debug_location_is_not_empty():
             vgf_compiler_flags="--emit-debug-info",
             symmetric_io_quantization=True,
             custom_path=tmpdir,
-            tosa_debug_mode=ArmCompileSpec.DebugMode.TOSA,
             tosa_spec="TOSA-1.0+INT",
-        )
+        ).dump_debug_info([ArmCompileSpec.DebugMode.TOSA])
 
         pipeline.run()
 

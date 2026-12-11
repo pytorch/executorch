@@ -316,6 +316,14 @@ class BasePipeline(Generic[T]):
         self.add_stage(func, *args, **kwargs)
         return self
 
+    def dump_debug_info(
+        self,
+        debug_mode: ArmCompileSpec.DebugMode | list[ArmCompileSpec.DebugMode] | None,
+    ):
+        """Enable debug features to debug info during lowering."""
+        self.tester.dump_debug_info(debug_mode)
+        return self
+
     def dump_artifact(self, stage_id: str, suffix: str | None = None):
         """Adds a dump_artifact stage after the given stage id."""
         self.add_stage_after(stage_id, self.tester.dump_artifact, suffix=suffix)
@@ -597,7 +605,6 @@ class TosaPipelineINT(TOSAPipeline, Generic[T]):
        is_qat: Whether to prepare the model for quantization-aware training instead of PTQ.
        use_to_edge_transform_and_lower: Selects betweeen two possible ways of lowering the module.
        custom_path : Path to dump intermediate artifacts such as tosa and pte to.
-       tosa_debug_mode: Optional debug mode for TOSA compilation.
        atol: Absolute tolerance for output comparison.
        rtol: Relative tolerance for output comparison.
        qtol: Quantization tolerance for output comparison.
@@ -623,7 +630,6 @@ class TosaPipelineINT(TOSAPipeline, Generic[T]):
         per_channel_quantization: bool = True,
         use_to_edge_transform_and_lower: bool = True,
         custom_path: str | None = None,
-        tosa_debug_mode: Optional[ArmCompileSpec.DebugMode] = None,
         atol: float = 1e-03,
         rtol: float = 1e-03,
         qtol: int = 1,
@@ -647,7 +653,6 @@ class TosaPipelineINT(TOSAPipeline, Generic[T]):
         compile_spec = common.get_tosa_compile_spec(
             tosa_spec,
             custom_path=custom_path,
-            tosa_debug_mode=tosa_debug_mode,
         )
         quantizer = TOSAQuantizer(compile_spec)
         # choose 16A8W quantization config when int16 extension is requested
@@ -773,7 +778,6 @@ class TosaPipelineFP(TOSAPipeline, Generic[T]):
         run_on_tosa_ref_model: bool = True,
         use_to_edge_transform_and_lower: bool = True,
         custom_path: str | None = None,
-        tosa_debug_mode: Optional[ArmCompileSpec.DebugMode] = None,
         atol: float = 1e-03,
         rtol: float = 1e-03,
         qtol: int = 0,
@@ -794,7 +798,6 @@ class TosaPipelineFP(TOSAPipeline, Generic[T]):
         compile_spec = common.get_tosa_compile_spec(
             tosa_specification,
             custom_path=custom_path,
-            tosa_debug_mode=tosa_debug_mode,
         )
         super().__init__(
             module,
@@ -969,7 +972,6 @@ class EthosU55PipelineINT(EthosUPipelineINTBase, Generic[T]):
         a16w8_quantization: bool = False,
         use_to_edge_transform_and_lower: bool = True,
         custom_path: str | None = None,
-        tosa_debug_mode: Optional[ArmCompileSpec.DebugMode] = None,
         atol: float = 1e-03,
         rtol: float = 1e-03,
         qtol: int = 1,
@@ -978,7 +980,6 @@ class EthosU55PipelineINT(EthosUPipelineINTBase, Generic[T]):
     ):
         compile_spec = common.get_u55_compile_spec(
             custom_path=custom_path,
-            tosa_debug_mode=tosa_debug_mode,
         )
         super().__init__(
             compile_spec,
@@ -1028,7 +1029,6 @@ class EthosU85PipelineINT(EthosUPipelineINTBase, Generic[T]):
         a16w8_quantization: bool = False,
         use_to_edge_transform_and_lower: bool = True,
         custom_path: str | None = None,
-        tosa_debug_mode: Optional[ArmCompileSpec.DebugMode] = None,
         atol: float = 1e-03,
         rtol: float = 1e-03,
         qtol: int = 1,
@@ -1037,7 +1037,6 @@ class EthosU85PipelineINT(EthosUPipelineINTBase, Generic[T]):
     ):
         compile_spec = common.get_u85_compile_spec(
             custom_path=custom_path,
-            tosa_debug_mode=tosa_debug_mode,
         )
         super().__init__(
             compile_spec,
@@ -1087,7 +1086,6 @@ class EthosU65PipelineINT(EthosUPipelineINTBase, Generic[T]):
         a16w8_quantization: bool = False,
         use_to_edge_transform_and_lower: bool = True,
         custom_path: str | None = None,
-        tosa_debug_mode: Optional[ArmCompileSpec.DebugMode] = None,
         atol: float = 1e-03,
         rtol: float = 1e-03,
         qtol: int = 1,
@@ -1096,7 +1094,6 @@ class EthosU65PipelineINT(EthosUPipelineINTBase, Generic[T]):
     ):
         compile_spec = common.get_u65_compile_spec(
             custom_path=custom_path,
-            tosa_debug_mode=tosa_debug_mode,
         )
         super().__init__(
             compile_spec,
@@ -1442,7 +1439,6 @@ class VgfPipeline(BasePipeline, Generic[T]):
         per_channel_quantization: bool = True,
         use_to_edge_transform_and_lower: bool = True,
         custom_path: str | None = None,
-        tosa_debug_mode: Optional[ArmCompileSpec.DebugMode] = None,
         atol: float = 1e-03,
         rtol: float = 1e-03,
         qtol: int = 1,
@@ -1484,7 +1480,6 @@ class VgfPipeline(BasePipeline, Generic[T]):
             tosa_spec,
             compiler_flags=vgf_compiler_flags,
             custom_path=custom_path,
-            tosa_debug_mode=tosa_debug_mode,
             preserve_io_quantization=preserve_io_quantization,
             alias_buffer_mutations=alias_buffer_mutations,
         )

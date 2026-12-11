@@ -21,6 +21,9 @@ def fvp_test_environment(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
     script = tmp_path / "backends" / "arm" / "scripts" / "run_fvp.sh"
     script.parent.mkdir(parents=True)
     shutil.copy2(_RUN_FVP, script)
+    diagnostics = script.parent.parent / "test" / "fvp_diagnostics.py"
+    diagnostics.parent.mkdir()
+    shutil.copy2(Path(__file__).with_name(diagnostics.name), diagnostics)
 
     setup_path = tmp_path / "examples" / "arm" / "arm-scratch" / "setup_path.sh"
     setup_path.parent.mkdir(parents=True)
@@ -135,7 +138,7 @@ def test_fvp_classic_ml_success_is_reported(
     assert "No problems found!" in result.stdout
 
 
-_U55_REDUCE_SUM_DIAGNOSTIC = (
+_U55_BMM_DIAGNOSTIC = (
     "[critical][u_dut.u_npu.u_npu_cc.u_npu_cc_tsu.proc][10730081 ns] "
     "Op=4: Invalid data type, ifm=5 ofm=1"
 )
@@ -147,13 +150,11 @@ def test_fvp_known_u55_diagnostic_and_banner_are_accepted(
     result = run_fvp(
         fvp_test_environment,
         "Ethos-U rev 136b7d75 --- Apr  8 2024 21:45:17\n"
-        f"{_U55_REDUCE_SUM_DIAGNOSTIC}\nModel run: 1",
+        f"{_U55_BMM_DIAGNOSTIC}\nModel run: 1",
     )
 
     assert result.returncode == 0
-    assert (
-        _U55_REDUCE_SUM_DIAGNOSTIC.replace("[critical]", "[warning]") in result.stdout
-    )
+    assert _U55_BMM_DIAGNOSTIC.replace("[critical]", "[warning]") in result.stdout
 
 
 def test_fvp_known_diagnostic_does_not_hide_other_errors(
@@ -161,10 +162,26 @@ def test_fvp_known_diagnostic_does_not_hide_other_errors(
 ) -> None:
     result = run_fvp(
         fvp_test_environment,
-        f"{_U55_REDUCE_SUM_DIAGNOSTIC}\nE [executorch] Incorrect output\nModel run: 1",
+        f"{_U55_BMM_DIAGNOSTIC}\nE [executorch] Incorrect output\nModel run: 1",
     )
 
     assert result.returncode == 1
+
+
+@pytest.mark.parametrize("closing_dtype", [True, False])
+def test_fvp_requires_complete_u55_reduction_sequence(
+    fvp_test_environment: tuple[Path, Path, dict[str, str]], closing_dtype: bool
+) -> None:
+    tsu = "[critical][u_dut.u_npu.u_npu_cc.u_npu_cc_tsu.proc]"
+    dtype = "Op=4: Invalid data type, ifm=5 ofm=3"
+    activation = "If LUT is not used, activation and OFM type must match"
+    messages = [f"{tsu}[10 ns] {dtype}", f"{tsu}[11 ns] {activation}"]
+    if closing_dtype:
+        messages.append(f"{tsu}[12 ns] {dtype}")
+    result = run_fvp(fvp_test_environment, "\n".join([*messages, "Model run: 1"]))
+    assert result.returncode == (0 if closing_dtype else 1)
+    prefix = tsu.replace("[critical]", "[warning]") if closing_dtype else tsu
+    assert f"{prefix}[11 ns] {activation}" in result.stdout
 
 
 _MONITOR_PREFIX = "I [executorch:arm_perf_monitor.cpp:300 StopMeasurements()] "
