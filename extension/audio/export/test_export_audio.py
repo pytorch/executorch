@@ -1,0 +1,1156 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from dataclasses import replace
+from unittest.mock import Mock, patch
+
+import torch
+from executorch.exir._serialize._ptn import read_ptn
+from executorch.exir.native import read_annotations, read_samples
+from executorch.export import ExportRecipe, LoweringRecipe
+from executorch.extension.audio.export.adapter import (
+    AudioExportBundle,
+    PreparedMethod,
+    TargetProfile,
+)
+from executorch.extension.audio.export.export import export_audio
+from executorch.extension.audio.export.lowering import (
+    build_audio_recipe,
+    capture,
+    lower,
+)
+from executorch.extension.audio.export.package import (
+    publish,
+    publish_directory,
+)
+from executorch.extension.audio.export.quantization import (
+    ActivationMode,
+    ActivationQuant,
+    ModuleKind,
+    QuantPlan,
+    QuantScheme,
+    QuantScheme8a4w,
+    QuantScheme8da4w,
+    QuantScheme8w,
+    RecipeScope,
+    Scheme,
+    QuantScope,
+    quantize,
+    weight_info,
+)
+from executorch.extension.audio.export.verification import record_test_vectors
+from executorch.extension.audio.export.weight_producers import supported_schemes
+from torchao.quantization.granularity import (
+    PerAxis,
+    PerGroup,
+    PerRow,
+    PerTensor,
+    PerToken,
+)
+
+
+class AudioExportTest(unittest.TestCase):
+
+    def test_dynamic_method_keeps_shape_contract_and_cache_after_rename(self):
+        from executorch.extension.pybindings.portable_lib import (
+            _load_bundled_program_from_buffer,
+        )
+
+        class Decoder(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("previous", torch.zeros(1, 2), persistent=False)
+
+            def forward(self, tokens):
+                self.previous.add_(tokens[:1])
+                return tokens + self.previous
+
+        method = PreparedMethod(
+            Decoder(),
+            (torch.ones(3, 2),),
+            ({0: torch.export.Dim("tokens", min=1, max=8)},),
+            {"inputs": ["tokens"], "outputs": ["logits"]},
+            follow_up_calls=((torch.ones(1, 2),),),
+        )
+        for backend in ("portable", "native"):
+            with self.subTest(backend=backend), tempfile.TemporaryDirectory() as tmp:
+                bundle = AudioExportBundle(
+                    "tiny",
+                    TargetProfile.for_backend(backend),
+                    {"renamed": method},
+                    {"format_version": 1},
+                )
+                result = lower(bundle, with_test_vectors=True)
+                self.assertEqual(
+                    result.description["methods"], {"renamed": method.io_contract}
+                )
+                path = publish(result, out_dir=Path(tmp))
+                if backend == "portable":
+                    manifest = json.loads(path.with_suffix(".json").read_text())
+                    runtime = _load_bundled_program_from_buffer(
+                        path.with_suffix(".bpte").read_bytes()
+                    )
+                    [sequence] = manifest["test_vectors"]["examples"]["sequences"]
+                    self.assertEqual(
+                        sequence,
+                        [
+                            {"method": "renamed", "case": 0},
+                            {"method": "renamed", "case": 1},
+                        ],
+                    )
+                    for case in sequence:
+                        runtime.verify_result_with_bundled_expected_output(
+                            case["method"], case["case"]
+                        )
+                else:
+                    [graph] = result.program.program.methods
+                    self.assertEqual(graph.name, "renamed")
+                    self.assertEqual(len(graph.mutable_buffers), 1)
+                    tensor = next(
+                        v.meta
+                        for v in graph.graph.tensor_values
+                        if v.name == graph.graph.inputs[0]
+                    )
+                    self.assertEqual((tensor.sizes[0].min, tensor.sizes[0].max), (1, 8))
+                    [sequence] = read_samples(str(path))["examples"].samples
+                    first, second = sequence.calls
+                    self.assertEqual(
+                        [first.method, second.method], ["renamed", "renamed"]
+                    )
+                    torch.testing.assert_close(
+                        first.outputs[0], torch.full((3, 2), 2.0)
+                    )
+                    torch.testing.assert_close(
+                        second.outputs[0], torch.full((1, 2), 3.0)
+                    )
+                torch.testing.assert_close(method.module.previous, torch.zeros(1, 2))
+
+    def test_publish_float_and_quantized_results_in_reverse_order(self):
+        from executorch.extension.pybindings.portable_lib import (
+            _load_for_executorch_from_buffer,
+        )
+
+        eager = torch.nn.Linear(32, 8).eval()
+        original = eager.weight.detach().clone()
+        args = (torch.ones(1, 32),)
+        method = PreparedMethod(eager, args, None, {"inputs": ["x"], "outputs": ["y"]})
+        bundle = AudioExportBundle(
+            "tiny",
+            TargetProfile.for_backend("portable"),
+            {"forward": method},
+            {"format_version": 1, "labels": ["original"]},
+        )
+        plain = lower(bundle)
+        quantized = quantize(bundle, QuantPlan(linear="8w"))
+        packed = lower(quantized)
+        bundle.metadata["labels"].append("later")
+        method.io_contract["inputs"].append("later")
+        with tempfile.TemporaryDirectory() as tmp:
+            for result, tag, expected in (
+                (packed, "packed", quantized.bundle.methods["forward"].module),
+                (plain, "plain", eager),
+            ):
+                path = publish(result, out_dir=Path(tmp) / tag)
+                manifest = json.loads(path.with_suffix(".json").read_text())
+                self.assertEqual(manifest["constants"]["labels"], ["original"])
+                self.assertEqual(manifest["methods"]["forward"]["inputs"], ["x"])
+                self.assertEqual("method_quant" in manifest, tag == "packed")
+                if tag == "packed":
+                    self.assertEqual(
+                        manifest["method_quant"]["forward"][""]["scheme"], "8w"
+                    )
+                [output] = _load_for_executorch_from_buffer(path.read_bytes()).forward(
+                    args
+                )
+                torch.testing.assert_close(torch.from_dlpack(output), expected(*args))
+        torch.testing.assert_close(eager.weight, original, atol=0, rtol=0)
+
+    def test_custom_recipe_for_unregistered_method(self):
+        bundle = AudioExportBundle(
+            "small",
+            TargetProfile.for_backend("custom"),
+            {
+                "audio": PreparedMethod(
+                    torch.nn.ReLU(), (torch.tensor([-1.0, 2.0]),), None, {}
+                )
+            },
+            {"sample_rate": 16000, "format_version": 1},
+        )
+        session = lower(
+            bundle,
+            ExportRecipe(
+                strict=False, lowering_recipe=LoweringRecipe(partitioners={"audio": []})
+            ),
+        )
+        self.assertEqual(
+            set(session.program.get_edge_program_manager().methods), {"audio"}
+        )
+        torch.testing.assert_close(
+            session.program.get_exported_program("audio").module()(
+                *bundle.methods["audio"].example_inputs
+            ),
+            torch.tensor([0.0, 2.0]),
+        )
+
+    def test_recipes_only_partition_declared_methods(self):
+        for backend in ("portable", "xnnpack", "vulkan", "webgpu", "cuda", "mlx"):
+            with self.subTest(backend=backend):
+                bundle = AudioExportBundle(
+                    "small",
+                    TargetProfile.for_backend(backend),
+                    {
+                        "audio": PreparedMethod(
+                            torch.nn.ReLU(), (torch.ones(2),), None, {}
+                        )
+                    },
+                    {"format_version": 1},
+                )
+                recipe = build_audio_recipe(bundle)
+                self.assertEqual(set(recipe.lowering_recipe.partitioners), {"audio"})
+
+    def test_native_samples_and_annotations_round_trip(self):
+        bundle = AudioExportBundle(
+            "small",
+            TargetProfile.for_backend("native"),
+            {
+                "audio": PreparedMethod(
+                    torch.nn.ReLU(), (torch.tensor([-1.0, 2.0]),), None, {}
+                )
+            },
+            {"format_version": 1, "sample_rate": 8000},
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            path = publish(
+                lower(
+                    capture(bundle),
+                    test_vectors={"examples": record_test_vectors(bundle)},
+                    annotations={
+                        "audio": {
+                            "version": "1.0",
+                            "methods": {"audio": {"source": "eager"}},
+                        }
+                    },
+                ),
+                out_dir=Path(temp) / "export",
+            )
+            self.assertEqual(
+                read_annotations(str(path)),
+                {
+                    "audio": {
+                        "version": "1.0",
+                        "methods": {"audio": {"source": "eager"}},
+                    }
+                },
+            )
+            call = read_samples(str(path))["examples"].samples[0].calls[0]
+            self.assertEqual(call.method, "audio")
+            torch.testing.assert_close(call.outputs[0], torch.tensor([0.0, 2.0]))
+
+    def test_reexport_preserves_existing_model_on_asset_mismatch(self):
+        with tempfile.TemporaryDirectory() as temp:
+            stage = Path(temp) / "stage"
+            destination = Path(temp) / "export"
+            for directory in (stage, destination):
+                directory.mkdir()
+                (directory / "tokenizer.model").write_bytes(b"same tokenizer")
+            package = stage / "pocket_tts.ptn"
+            published = destination / package.name
+            package.write_bytes(b"updated")
+            published.write_bytes(b"original")
+            self.assertEqual(publish_directory(package, destination), published)
+            self.assertEqual(published.read_bytes(), b"updated")
+            package.write_bytes(b"different model")
+            (stage / "tokenizer.model").write_bytes(b"new tokenizer")
+            with self.assertRaisesRegex(ValueError, "tokenizer.model"):
+                publish_directory(package, destination)
+            self.assertEqual(published.read_bytes(), b"updated")
+            self.assertEqual(
+                (destination / "tokenizer.model").read_bytes(), b"same tokenizer"
+            )
+
+    def test_reexport_preserves_existing_model_on_omitted_asset(self):
+        for model, asset in (
+            ("example", "notes.txt"),
+            ("example", "vectors/features.bin"),
+            ("example", "tokenizer.json"),
+        ):
+            with self.subTest(asset=asset), tempfile.TemporaryDirectory() as temp:
+                destination = Path(temp)
+                stage = destination / "stage"
+                stage.mkdir()
+                old_asset = destination / asset
+                old_asset.parent.mkdir(exist_ok=True)
+                old_asset.write_bytes(b"old asset")
+                published = destination / f"{model}.ptn"
+                published.write_bytes(b"old model")
+                package = stage / published.name
+                package.write_bytes(b"new model")
+                with self.assertRaisesRegex(ValueError, asset.split("/")[0]):
+                    publish_directory(package, destination)
+                self.assertEqual(published.read_bytes(), b"old model")
+                self.assertEqual(old_asset.read_bytes(), b"old asset")
+
+
+class ManifestTest(unittest.TestCase):
+    def test_reexport_accepts_reordered_manifest_and_rejects_changed_values(self):
+        with tempfile.TemporaryDirectory() as temp:
+            dest = Path(temp)
+            stage = dest / "stage"
+            stage.mkdir()
+            path = stage / "phonon.pte"
+            path.write_bytes(b"new program")
+            published = dest / path.name
+            published.write_bytes(b"old program")
+            original = '{"backend":"xnnpack","format_version":2}'
+            published.with_suffix(".json").write_text(original)
+            manifest = path.with_suffix(".json")
+            manifest.write_text('{"format_version":2,"backend":"xnnpack"}')
+            self.assertEqual(publish_directory(path, dest), published)
+            self.assertEqual(published.with_suffix(".json").read_text(), original)
+            path.write_bytes(b"incompatible program")
+            manifest.write_text('{"format_version":3,"backend":"xnnpack"}')
+            with self.assertRaisesRegex(ValueError, "phonon.json"):
+                publish_directory(path, dest)
+            self.assertEqual(published.read_bytes(), b"new program")
+            publish_directory(path, dest, overwrite=True)
+            self.assertEqual(published.read_bytes(), b"incompatible program")
+            self.assertEqual(
+                json.loads(published.with_suffix(".json").read_text())[
+                    "format_version"
+                ],
+                3,
+            )
+
+
+class AudioContractTest(unittest.TestCase):
+    def test_recipe_errors_before_checkpoint_access(self):
+        from argparse import ArgumentTypeError
+        from executorch.extension.audio.export.export import _recipe
+
+        with self.assertRaisesRegex(ArgumentTypeError, "Cannot load recipe"):
+            _recipe("executorch.export:DoesNotExist")
+        with self.assertRaisesRegex(ValueError, "PTE target"):
+            export_audio(
+                Path("absent"),
+                out_dir=Path("unused"),
+                backend="native",
+                export_recipe=ExportRecipe(),
+            )
+
+    def test_recipes_preserve_method_contracts_and_validate_quantization(self):
+        from executorch.backends.xnnpack.recipes import XNNPackRecipeType
+        from executorch.extension.audio.export.lowering import _audio_recipe
+
+        bundle = AudioExportBundle(
+            "small",
+            TargetProfile.for_backend("xnnpack"),
+            {
+                "audio": PreparedMethod(
+                    torch.nn.ReLU(), (torch.ones(2),), None, {}, portable=True
+                )
+            },
+            {"format_version": 1},
+            skip_dim_order=True,
+        )
+        original = ExportRecipe.get_recipe(XNNPackRecipeType.FP32)
+        adapted = _audio_recipe(bundle, original)
+        self.assertFalse(adapted.strict)
+        self.assertTrue(adapted.lowering_recipe.edge_compile_config._skip_dim_order)
+        self.assertEqual(adapted.lowering_recipe.partitioners, {"audio": []})
+        self.assertTrue(original.strict)
+        self.assertFalse(original.lowering_recipe.edge_compile_config._skip_dim_order)
+        bundle = replace(
+            bundle,
+            methods={
+                "audio": PreparedMethod(
+                    torch.nn.Linear(32, 32), (torch.ones(1, 32),), None, {}
+                )
+            },
+        )
+        quantized = ExportRecipe.get_recipe(
+            XNNPackRecipeType.TORCHAO_INT8_DYNAMIC_ACT_INT4_WEIGHT_PER_CHANNEL
+        )
+        scoped = _audio_recipe(bundle, quantized, scope={"audio": {"linear"}})
+        [config] = scoped.quantization_recipe.ao_quantization_configs
+        self.assertEqual(config.method_names, {"audio"})
+        self.assertTrue(config.filter_fn(bundle.modules["audio"], ""))
+        self.assertFalse(config.filter_fn(torch.nn.Embedding(4, 32), ""))
+        bundle = quantize(bundle, QuantPlan(linear="8da4w"))
+        with self.assertRaisesRegex(ValueError, "either"):
+            lower(bundle, quantized)
+
+    def test_external_tensor_data_and_symmetric_overwrite(self):
+        from executorch.exir import ExecutorchBackendConfig
+
+        module = torch.nn.Sequential(
+            torch.nn.Linear(8, 4), torch.nn.Linear(4, 2)
+        ).eval()
+        bundle = AudioExportBundle(
+            "test",
+            TargetProfile.for_backend("portable"),
+            {"audio": PreparedMethod(module, (torch.ones(1, 8),), None, {})},
+            {"format_version": 1},
+        )
+        recipe = build_audio_recipe(bundle)
+        recipe.executorch_backend_config = ExecutorchBackendConfig(
+            external_constants=lambda node: node.name
+        )
+        session = lower(bundle, recipe)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = publish(session, out_dir=root / "with_data")
+            data = json.loads(path.with_suffix(".json").read_text())["files"]["data"]
+            self.assertGreater(len(data), 1)
+            self.assertEqual(
+                sorted(data),
+                sorted(f.name for f in path.parent.iterdir() if f.suffix == ".ptd"),
+            )
+            self.assertFalse(path.with_suffix(".bpte").exists())
+            plain = lower(bundle)
+            publish(plain, out_dir=root / "plain")
+            for artifact, dest in ((plain, path.parent), (session, root / "plain")):
+                with self.assertRaisesRegex(ValueError, "different file set"):
+                    publish(artifact, out_dir=dest, overwrite=True)
+
+    def test_bundled_test_vectors_replay_stateful_sequences(self):
+        from executorch.exir.native import Sample, SampleSet
+        from executorch.extension.pybindings.portable_lib import (
+            _load_bundled_program_from_buffer,
+        )
+
+        class Accumulator(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("total", torch.zeros(1))
+
+            def forward(self, value):
+                return self.total.add_(value).clone()
+
+        module = Accumulator()
+        bundle = AudioExportBundle(
+            "small",
+            TargetProfile.for_backend("portable"),
+            {
+                "step": PreparedMethod(
+                    module,
+                    (torch.ones(1),),
+                    None,
+                    {},
+                    follow_up_calls=(
+                        lambda inputs, outputs: (inputs[0] + outputs[0],),
+                    ),
+                ),
+                "relu": PreparedMethod(torch.nn.ReLU(), (torch.ones(1),), None, {}),
+            },
+            {"format_version": 1},
+        )
+        steps, activation = record_test_vectors(bundle).samples
+        self.assertEqual([call.outputs[0].item() for call in steps.calls], [1, 3])
+        self.assertEqual(module.total.item(), 0)
+        first, second = steps.calls
+        cases = SampleSet(
+            [Sample([first, *activation.calls, second]), Sample([first])],
+            tol=(1e-6, 1e-5),
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            path = publish(
+                lower(bundle, test_vectors={"stream": cases}),
+                out_dir=Path(temp),
+            )
+            manifest = json.loads(path.with_suffix(".json").read_text())
+            data = (path.parent / manifest["files"]["test_vectors"]).read_bytes()
+            self.assertIn(path.read_bytes(), data)
+            sequences = manifest["test_vectors"]["stream"]["sequences"]
+            self.assertEqual(
+                [[(c["method"], c["case"]) for c in seq] for seq in sequences],
+                [[("step", 0), ("relu", 0), ("step", 1)], [("step", 2)]],
+            )
+            for sequence in sequences:
+                runtime = _load_bundled_program_from_buffer(data)
+                for call in sequence:
+                    runtime.verify_result_with_bundled_expected_output(
+                        call["method"],
+                        call["case"],
+                        rtol=call["rtol"],
+                        atol=call["atol"],
+                    )
+
+
+class QuantizationTest(unittest.TestCase):
+    def test_whole_method_includes_functional_residual(self):
+        from executorch.backends.xnnpack.recipes import XNNPackRecipeType
+
+        class Residual(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.proj = torch.nn.Linear(32, 32)
+
+            def forward(self, x):
+                return self.proj(x) + x
+
+        eager = Residual().eval()
+        original_weight = eager.proj.weight.detach().clone()
+        modules = dict.fromkeys(("whole", "linear", "skipped"), eager)
+        inputs = (torch.ones(1, 32),)
+        bundle = AudioExportBundle(
+            "residual",
+            TargetProfile.for_backend("xnnpack"),
+            {
+                name: PreparedMethod(module, inputs, None, {})
+                for name, module in modules.items()
+            },
+            {},
+        )
+        recipe = ExportRecipe.get_recipe(XNNPackRecipeType.PT2E_INT8_STATIC_PER_CHANNEL)
+
+        def adjust_weights(graph):
+            with torch.no_grad():
+                for parameter in graph.parameters():
+                    parameter.mul_(0.5)
+            return graph
+
+        recipe.quantization_recipe.pre_prepare_passes = [adjust_weights]
+        calibration = dict.fromkeys(("whole", "linear"), lambda: [inputs])
+        session = lower(
+            bundle,
+            recipe,
+            calibration_inputs=calibration,
+            scope={"whole": RecipeScope.whole_method, "linear": set(ModuleKind)},
+        )
+        torch.testing.assert_close(eager.proj.weight, original_weight, atol=0, rtol=0)
+        quant = torch.ops.quantized_decomposed.quantize_per_tensor.default
+        for method in modules:
+            with self.subTest(method=method):
+                nodes = session.program.get_exported_program(method).graph.nodes
+                add = next(n for n in nodes if n.target == torch.ops.aten.add.Tensor)
+                self.assertEqual(
+                    any(n.target == quant for n in add.users), method == "whole"
+                )
+                self.assertEqual(
+                    any(n.target == quant for n in nodes), method != "skipped"
+                )
+
+    def test_float_replacement_is_not_reported_as_quantized(self):
+        from executorch.extension.audio.export.weight_producers import WeightProducer
+
+        eager = torch.nn.Linear(32, 8)
+        method = PreparedMethod(eager, (torch.ones(1, 32),), None, {})
+        bundle = AudioExportBundle(
+            "unchanged", TargetProfile.for_backend("portable"), {"stream": method}, {}
+        )
+        with patch.object(
+            WeightProducer, "convert", return_value=torch.nn.Linear(32, 8)
+        ), self.assertRaisesRegex(RuntimeError, "did not produce 8w"):
+            quantize(bundle, QuantPlan(linear="8w"))
+        self.assertIsNone(weight_info(eager.weight))
+
+    def test_recipe_does_not_report_a_skipped_weight(self):
+        from executorch.backends.xnnpack.recipes import XNNPackRecipeType
+
+        method = PreparedMethod(
+            torch.nn.Sequential(torch.nn.Linear(32, 4)), (torch.ones(1, 32),), None, {}
+        )
+        bundle = AudioExportBundle(
+            "skipped", TargetProfile.for_backend("xnnpack"), {"stream": method}, {}
+        )
+        recipe = ExportRecipe.get_recipe(
+            XNNPackRecipeType.TORCHAO_INT8_DYNAMIC_ACT_INT4_WEIGHT_PER_CHANNEL
+        )
+        # A producer can accept a filter match but leave the weight in float.
+        with patch("executorch.export.stages.quantize_", return_value=None):
+            result = lower(bundle, recipe)
+        self.assertNotIn("method_quant", result.description)
+
+    def test_in_place_ao_recipe_preserves_eager_weight(self):
+        from executorch.backends.xnnpack.recipes import XNNPackRecipeType
+
+        eager = torch.nn.Linear(32, 32)
+        weight = eager.weight
+        original = weight.detach().clone()
+        bundle = AudioExportBundle(
+            "recipe",
+            TargetProfile.for_backend("xnnpack"),
+            {
+                "stream": PreparedMethod(
+                    torch.nn.Sequential(eager), (torch.ones(1, 32),), None, {}
+                )
+            },
+            {},
+        )
+        recipe = ExportRecipe.get_recipe(
+            XNNPackRecipeType.TORCHAO_INT8_DYNAMIC_ACT_INT4_WEIGHT_PER_CHANNEL
+        )
+        recipe.source_transform_in_place = True
+        session = lower(bundle, recipe, scope={"stream": RecipeScope.whole_method})
+        self.assertGreater(session.description["delegation"]["stream"]["delegates"], 0)
+
+        report = session.description["method_quant"]
+        self.assertEqual(report["stream"]["0"]["granularity"], "per_channel")
+        self.assertEqual(report["stream"]["0"]["block_size"], (1, 32))
+        self.assertIs(eager.weight, weight)
+        torch.testing.assert_close(weight, original, atol=0, rtol=0)
+        self.assertTrue(recipe.source_transform_in_place)
+
+    def test_default_eager_scope_and_invalid_selections(self):
+        modules = {method: torch.nn.Linear(32, 32) for method in ("enc", "dec")}
+        bundle = AudioExportBundle(
+            "audio",
+            TargetProfile.for_backend("native"),
+            {
+                name: PreparedMethod(module, (), None, {})
+                for name, module in modules.items()
+            },
+            {},
+        )
+        for scope in ({"enc": None}, {"missing": QuantScope.all}, {"enc": {"typo"}}):
+            with self.subTest(scope=scope), self.assertRaises(ValueError):
+                quantize(bundle, QuantPlan(linear="4w", scope=scope))
+        transformed = quantize(bundle, QuantPlan(linear="4w"))
+        self.assertEqual(set(transformed.method_quant), {"enc", "dec"})
+
+    def test_method_overrides_and_loaded_weights(self):
+        from executorch.extension.audio.export.lowering import _method_partitioners
+        from executorch.backends.xnnpack.partition.xnnpack_partitioner import (
+            XnnpackDynamicallyQuantizedPartitioner,
+        )
+
+        def block():
+            return torch.nn.Sequential(torch.nn.Linear(64, 64), torch.nn.Linear(64, 64))
+
+        modules = {
+            "enc": block(),
+            "dec": block(),
+            "embed": torch.nn.Embedding(12, 64),
+            "codec": block(),
+        }
+        bundle = AudioExportBundle(
+            "audio",
+            TargetProfile.for_backend("native"),
+            {
+                name: PreparedMethod(module, (), None, {})
+                for name, module in modules.items()
+            },
+            {},
+        )
+        codec_weight = bundle.modules["codec"][0].weight
+        transformed = quantize(
+            bundle,
+            QuantPlan(
+                linear="8w",
+                embedding="4w",
+                overrides={"dec": "8da4w"},
+                scope={
+                    "enc": QuantScope.all,
+                    "dec": {"linear"},
+                    "embed": {"embedding"},
+                },
+            ),
+        )
+        self.assertEqual(set(transformed.method_quant), {"enc", "dec", "embed"})
+        self.assertEqual(set(transformed.method_quant["enc"]), {"0", "1"})
+        self.assertEqual(set(transformed.method_quant["dec"]), {"0", "1"})
+        self.assertEqual(transformed.method_quant["enc"]["0"].scheme, "8w")
+        self.assertEqual(
+            transformed.method_quant["dec"]["1"].activation, "dynamic_int8"
+        )
+        self.assertEqual(transformed.method_quant["embed"][""].scheme, "4w")
+        self.assertIs(transformed.bundle.modules["codec"][0].weight, codec_weight)
+        fresh = transformed.method_quant.copy()
+        transformed = quantize(transformed.bundle, QuantPlan())
+        self.assertEqual(transformed.method_quant, fresh)
+        self.assertEqual(transformed.method_quant["dec"]["1"].scheme, "8da4w")
+        xnnpack = replace(
+            transformed.bundle, target=TargetProfile.for_backend("xnnpack")
+        )
+        parts = _method_partitioners(xnnpack, [], transformed.method_quant)
+        self.assertIsInstance(parts["dec"][0], XnnpackDynamicallyQuantizedPartitioner)
+        self.assertEqual(parts["enc"], [])
+
+    def test_dynamic_int8_int4_preset_and_explicit_scheme(self):
+        eager = torch.nn.Linear(64, 32)
+        explicit = QuantScheme(
+            torch.int4,
+            PerGroup(32),
+            ActivationQuant(torch.int8, ActivationMode.DYNAMIC, PerToken()),
+        )
+        self.assertEqual(QuantScheme8da4w(), explicit)
+        modules = dict.fromkeys(("preset", "explicit", "cli", "channel"), eager)
+        bundle = AudioExportBundle(
+            "audio",
+            TargetProfile.for_backend("xnnpack"),
+            {
+                name: PreparedMethod(module, (), None, {})
+                for name, module in modules.items()
+            },
+            {},
+        )
+        transformed = quantize(
+            bundle,
+            QuantPlan(
+                linear="8da4w",
+                overrides={
+                    "preset": QuantScheme8da4w(),
+                    "explicit": explicit,
+                    "channel": {
+                        "linear": QuantScheme8da4w(weight_granularity=PerAxis(0))
+                    },
+                },
+            ),
+        )
+        inputs = torch.randn(3, 64)
+        for name in ("preset", "explicit", "cli", "channel"):
+            with self.subTest(method=name):
+                info = transformed.method_quant[name][""]
+                self.assertEqual(
+                    (info.scheme, info.activation), ("8da4w", "dynamic_int8")
+                )
+                self.assertEqual(info.block_size, (1, 64 if name == "channel" else 32))
+                if name != "channel":
+                    torch.testing.assert_close(
+                        transformed.bundle.modules[name](inputs),
+                        transformed.bundle.modules["cli"](inputs),
+                        atol=0,
+                        rtol=0,
+                    )
+
+    def test_weight_only_granularity_controls_exported_layout(self):
+        modules = {name: torch.nn.Linear(64, 8) for name in ("tensor", "row", "group")}
+        bundle = AudioExportBundle(
+            "audio",
+            TargetProfile.for_backend("mlx"),
+            {
+                name: PreparedMethod(module, (torch.ones(1, 64),), None, {})
+                for name, module in modules.items()
+            },
+            {"format_version": 1},
+        )
+        transformed = quantize(
+            bundle,
+            QuantPlan(
+                linear=QuantScheme(torch.int8, PerTensor()),
+                overrides={
+                    "row": QuantScheme8w(weight_granularity=PerRow()),
+                    "group": QuantScheme8w(weight_granularity=PerGroup(16)),
+                },
+            ),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            program = publish(lower(transformed), out_dir=Path(directory) / "package")
+            manifest = json.loads(program.with_suffix(".json").read_text())
+        self.assertEqual(manifest["qlinear"], "8w")
+        for method, label, block in (
+            ("tensor", "per_tensor", [8, 64]),
+            ("row", "per_channel", [1, 64]),
+            ("group", "per_group", [1, 16]),
+        ):
+            with self.subTest(method=method):
+                info = manifest["method_quant"][method][""]
+                self.assertEqual(
+                    (
+                        info["scheme"],
+                        info["activation"],
+                        info["granularity"],
+                        info["block_size"],
+                    ),
+                    ("8w", "float", label, block),
+                )
+
+    def test_unsupported_schemes_fail_before_checkpoint_access(self):
+        static = QuantScheme8a4w()
+        self.assertEqual(
+            static,
+            QuantScheme(
+                torch.int4,
+                PerGroup(32),
+                ActivationQuant(torch.int8, ActivationMode.STATIC, PerTensor()),
+            ),
+        )
+        self.assertNotIn("8a4w", supported_schemes("xnnpack", ModuleKind.linear))
+        for plan, backend, message in (
+            (QuantPlan(linear=static), "xnnpack", "Unsupported.*8a4w"),
+            (QuantPlan(linear="8a4w"), "xnnpack", "Unsupported.*8a4w"),
+            (
+                QuantPlan(linear=QuantScheme8da4w(activation_granularity=PerTensor())),
+                "xnnpack",
+                "Unsupported.*PerTensor.*xnnpack",
+            ),
+            (
+                QuantPlan(linear=QuantScheme8w(weight_granularity=PerTensor())),
+                "native",
+                "weight granularity",
+            ),
+            (
+                QuantPlan(linear=QuantScheme8w(), group_size=32),
+                "native",
+                "weight_granularity",
+            ),
+        ):
+            with self.subTest(plan=plan), patch(
+                "executorch.extension.audio.export.export.inspect_checkpoint"
+            ) as inspect, self.assertRaisesRegex(ValueError, message):
+                export_audio(
+                    "unused", out_dir=Path("unused"), backend=backend, quant_plan=plan
+                )
+            inspect.assert_not_called()
+
+    def test_portable_executes_tensorwise_and_channelwise_int8(self):
+        from executorch.extension.pybindings.portable_lib import (
+            _load_for_executorch_from_buffer,
+        )
+
+        inputs = (torch.randn(2, 64),)
+        for scheme, block in (
+            ("8w", (1, 64)),
+            (QuantScheme8w(weight_granularity=PerTensor()), (8, 64)),
+        ):
+            with self.subTest(scheme=scheme):
+                eager = torch.nn.Linear(64, 8)
+                bundle = AudioExportBundle(
+                    "audio",
+                    TargetProfile.for_backend("portable"),
+                    {"forward": PreparedMethod(eager, inputs, None, {})},
+                    {},
+                )
+                transformed = quantize(bundle, QuantPlan(linear=scheme))
+                self.assertEqual(
+                    transformed.method_quant["forward"][""].block_size, block
+                )
+                program = _load_for_executorch_from_buffer(
+                    lower(transformed).program.get_executorch_program_manager().buffer
+                )
+                [output] = program.forward(inputs)
+                torch.testing.assert_close(
+                    torch.from_dlpack(output),
+                    transformed.bundle.modules["forward"](*inputs),
+                )
+
+    def test_checkpoint_weight_granularity_round_trips_to_manifest(self):
+        from torchao.quantization import (
+            Int8WeightOnlyConfig,
+            IntxWeightOnlyConfig,
+            PerGroup,
+            PerRow,
+            PerTensor,
+            quantize_,
+        )
+
+        layouts = {
+            "tensorwise": (
+                Int8WeightOnlyConfig(granularity=PerTensor()),
+                "per_tensor",
+                (8, 64),
+                None,
+            ),
+            "rowwise": (
+                Int8WeightOnlyConfig(granularity=PerRow()),
+                "per_channel",
+                (1, 64),
+                0,
+            ),
+            "groupwise": (
+                IntxWeightOnlyConfig(weight_dtype=torch.int8, granularity=PerGroup(16)),
+                "per_group",
+                (1, 16),
+                16,
+            ),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            layers = torch.nn.ModuleDict(
+                {name: torch.nn.Linear(64, 8) for name in layouts}
+            )
+            for name, (config, *_) in layouts.items():
+                quantize_(layers[name], config)
+            torch.save(layers.state_dict(), root / "weights.pt")
+            loaded = torch.nn.ModuleDict(
+                {name: torch.nn.Linear(64, 8) for name in layouts}
+            ).requires_grad_(False)
+            loaded.load_state_dict(
+                torch.load(root / "weights.pt", weights_only=True), assign=True
+            )
+            bundle = AudioExportBundle(
+                "audio",
+                TargetProfile.for_backend("mlx"),
+                {
+                    name: PreparedMethod(module, (torch.ones(1, 64),), None, {})
+                    for name, module in loaded.items()
+                },
+                {"format_version": 1},
+            )
+            program = publish(lower(bundle), out_dir=root / "package")
+            manifest = json.loads(program.with_suffix(".json").read_text())[
+                "method_quant"
+            ]
+        for name, (_, granularity, block, group) in layouts.items():
+            with self.subTest(name=name):
+                self.assertEqual(manifest[name][""]["scheme"], "8w")
+                self.assertEqual(manifest[name][""]["group_size"], group)
+                self.assertEqual(manifest[name][""]["granularity"], granularity)
+                self.assertEqual(manifest[name][""]["block_size"], list(block))
+
+    def test_intx_reports_all_block_dimensions(self):
+        from torchao.quantization import IntxUnpackedToInt8Tensor
+
+        weight = torch.randn(8, 64, 3, 3)
+        for block, granularity, group_size in (
+            ((1, 16, 1, 1), "per_group", 16),
+            ((4, 32, 1, 1), "per_block", None),
+            ((1, 64, 3, 3), "per_channel", 0),
+            ((8, 64, 3, 3), "per_tensor", None),
+        ):
+            with self.subTest(block=block):
+                packed = IntxUnpackedToInt8Tensor.from_hp(weight, block, torch.int8)
+                info = weight_info(packed)
+                self.assertEqual(
+                    (info.block_size, info.granularity, info.group_size),
+                    (block, granularity, group_size),
+                )
+
+    def test_plan_isolates_shared_child_modules(self):
+        shared = torch.nn.Linear(64, 32)
+        bundle = AudioExportBundle(
+            "audio",
+            TargetProfile.for_backend("native"),
+            {
+                "first": PreparedMethod(torch.nn.Sequential(shared), (), None, {}),
+                "other": PreparedMethod(torch.nn.Sequential(shared), (), None, {}),
+            },
+            {},
+        )
+        transformed = quantize(
+            bundle, QuantPlan(linear="4w", scope={"first": QuantScope.all})
+        )
+        self.assertIs(transformed.bundle.modules["other"][0], shared)
+        self.assertIsNot(transformed.bundle.modules["first"][0], shared)
+        self.assertEqual(type(shared.weight), torch.nn.Parameter)
+        self.assertEqual(set(transformed.method_quant), {"first"})
+
+    def test_storage_is_private_even_for_a_single_method_and_failed_conversion(self):
+        from executorch.extension.audio.export.weight_producers import WeightProducer
+
+        eager = torch.nn.Linear(32, 32)
+        stream = torch.nn.Linear(32, 32)
+        stream.weight = torch.nn.Parameter(eager.weight.detach())
+        original = eager.weight.detach().clone()
+        bundle = AudioExportBundle(
+            "audio",
+            TargetProfile.for_backend("native"),
+            {"stream": PreparedMethod(stream, (), None, {})},
+            {},
+        )
+
+        def write_then_fail(producer, module, group):
+            with torch.no_grad():
+                module.weight.zero_()
+            raise RuntimeError("conversion failed")
+
+        with patch.object(
+            WeightProducer, "convert", write_then_fail
+        ), self.assertRaisesRegex(RuntimeError, "conversion failed"):
+            quantize(bundle, QuantPlan(linear=Scheme.W8, methods={"stream"}))
+        self.assertIs(bundle.modules["stream"], stream)
+        self.assertEqual(stream.weight.data_ptr(), eager.weight.data_ptr())
+        torch.testing.assert_close(eager.weight, original, atol=0, rtol=0)
+        self.assertIsNone(weight_info(stream.weight))
+        transformed = quantize(bundle, QuantPlan(linear=Scheme.W8, methods={"stream"}))
+        self.assertEqual(
+            weight_info(transformed.bundle.modules["stream"].weight).scheme, "8w"
+        )
+        self.assertIsNone(weight_info(stream.weight))
+
+    def test_prepacked_q5_k_is_inspected_without_a_producer(self):
+        from executorch.extension.llm.export.gguf import (
+            ExportableGGUFTensor,
+            validated_quant_types,
+        )
+
+        raw = torch.arange(176, dtype=torch.uint8).repeat(4, 1)
+        weight = ExportableGGUFTensor.from_raw(raw, "q5_k", torch.float32)
+        module = torch.nn.Linear(256, 4, bias=False)
+        module.weight = torch.nn.Parameter(weight, requires_grad=False)
+        bundle = AudioExportBundle(
+            "packed",
+            TargetProfile.for_backend("native"),
+            {"stream": PreparedMethod(module, (torch.ones(1, 256),), None, {})},
+            {},
+        )
+        self.assertIn("q5_k", validated_quant_types())
+        with self.assertRaisesRegex(ValueError, "Unsupported.*gguf:q5_k"):
+            quantize(bundle, QuantPlan(linear="gguf:q5_k"))
+        artifact = lower(bundle)
+        program = artifact.program.program
+        self.assertEqual(
+            artifact.description["method_quant"]["stream"][""]["scheme"], "gguf:q5_k"
+        )
+        [constant] = [c for c in program.methods[0].constants if c.meta.quant]
+        self.assertEqual(constant.meta.quant.scheme.codec, "gguf:q5_k")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "audio.ptn"
+            artifact.program.save(str(path))
+            _, tensors = read_ptn(str(path))
+        torch.testing.assert_close(tensors[constant.data_key].reshape_as(raw), raw)
+
+    def _check_producers(self, backend):
+        from executorch.extension.pybindings.portable_lib import (
+            _load_for_executorch_from_buffer,
+        )
+
+        for kind in ModuleKind:
+            for scheme in supported_schemes(backend, kind):
+                with self.subTest(backend=backend, kind=kind, scheme=scheme):
+                    if kind == ModuleKind.embedding:
+                        eager = torch.nn.Embedding(128, 128)
+                        inputs = (torch.tensor([1, 2]),)
+                    else:
+                        eager = torch.nn.Linear(128, 128, bias=False)
+                        inputs = (torch.ones(2, 128),)
+                    bundle = AudioExportBundle(
+                        "operator",
+                        TargetProfile.for_backend(backend),
+                        {"forward": PreparedMethod(eager, inputs, None, {})},
+                        {},
+                    )
+                    transformed = quantize(
+                        bundle, QuantPlan(overrides={"forward": {kind: scheme}})
+                    )
+                    self.assertEqual(
+                        transformed.method_quant["forward"][""].scheme, scheme.value
+                    )
+                    quantized = transformed.bundle.modules["forward"]
+                    example = transformed.bundle.methods["forward"].example_inputs
+                    # CUDA packs on-device, Metal's replacement packs on CPU and executes on MPS.
+                    if backend == "mps":
+                        quantized.to("mps")
+                        example = tuple(x.to("mps") for x in example)
+                    actual = quantized(*example).cpu()
+                    expected = eager(*inputs)
+                    self.assertLess(
+                        (actual - expected).abs().mean().item(),
+                        expected.abs().mean().item() * 0.3,
+                    )
+                    if backend == "mps":
+                        # MPS uses a caller-supplied lowering recipe.
+                        continue
+                    artifact = lower(transformed)
+                    if backend == "native":
+                        self.assertTrue(
+                            any(
+                                c.meta.quant
+                                for c in artifact.program.program.methods[0].constants
+                            )
+                        )
+                    else:
+                        self.assertGreater(
+                            artifact.description["delegation"]["forward"]["delegates"],
+                            0,
+                        )
+                    if backend == "xnnpack":
+                        program = _load_for_executorch_from_buffer(
+                            artifact.program.get_executorch_program_manager().buffer
+                        )
+                        [result] = program.forward(inputs)
+                        torch.testing.assert_close(
+                            torch.from_dlpack(result), actual, rtol=0.05, atol=0.04
+                        )
+
+    def test_cpu_exportable_producers(self):
+        for backend in ("xnnpack", "vulkan", "webgpu", "mlx"):
+            self._check_producers(backend)
+
+    @unittest.skipUnless(
+        torch.cuda.is_available(), "requires CUDA packing and lowering"
+    )
+    def test_cuda_producers(self):
+        self._check_producers("cuda")
+
+    @unittest.skipUnless(torch.backends.mps.is_available(), "requires Metal")
+    def test_mps_producers(self):
+        self._check_producers("mps")
+
+    def test_cli_help_and_unsupported_producers(self):
+        import io
+        from contextlib import redirect_stdout
+        from executorch.extension.audio.export.export import main
+
+        for backend in ("native", "xnnpack", "portable"):
+            with self.subTest(backend=backend), redirect_stdout(io.StringIO()) as out:
+                with self.assertRaises(SystemExit) as result:
+                    main(["--backend", backend, "--help"])
+                self.assertEqual(result.exception.code, 0)
+                help_text = " ".join(out.getvalue().split())
+                for kind in (ModuleKind.linear, ModuleKind.embedding):
+                    schemes = (
+                        ", ".join(s.value for s in supported_schemes(backend, kind))
+                        or "none"
+                    )
+                    self.assertIn(
+                        f"{kind.value.capitalize()} weight schemes for {backend}: {schemes}",
+                        help_text,
+                    )
+        for plan, backend in (
+            (QuantPlan(embedding=Scheme.W4), "xnnpack"),
+            (QuantPlan(linear=Scheme.W4, group_size=15), "native"),
+        ):
+            with self.subTest(plan=plan), self.assertRaises(ValueError):
+                plan.validate(backend)
+
+    def test_static_recipe_requires_and_uses_calibration(self):
+        from executorch.backends.xnnpack.recipes import XNNPackRecipeType
+        from executorch.extension.audio.export.lowering import _audio_recipe
+
+        example = (torch.ones(2, 32),)
+        bundle = AudioExportBundle(
+            "calibration",
+            TargetProfile.for_backend("xnnpack"),
+            {
+                "audio": PreparedMethod(
+                    torch.nn.Sequential(
+                        torch.nn.Linear(32, 32), torch.nn.Linear(32, 32)
+                    ),
+                    example,
+                    None,
+                    {},
+                ),
+                "codec": PreparedMethod(torch.nn.ReLU(), example, None, {}),
+            },
+            {},
+        )
+        scope = {"audio": {"linear"}}
+        recipe = ExportRecipe.get_recipe(XNNPackRecipeType.PT2E_INT8_STATIC_PER_CHANNEL)
+        with self.assertRaisesRegex(ValueError, "calibration inputs"):
+            lower(bundle, recipe)
+        self.assertEqual(
+            _audio_recipe(bundle, recipe, True).quantization_recipe.method_names,
+            {"audio", "codec"},
+        )
+        default = Mock()
+        recipe.quantization_recipe.calibration_inputs_fn = default
+        scoped = _audio_recipe(bundle, recipe, scope=scope).quantization_recipe
+        self.assertIs(scoped.calibration_factory_for("audio"), default)
+        calls = []
+
+        def calibration():
+            for n in (2, 3):
+                calls.append(n)
+                yield (example[0] * n,)
+
+        session = lower(
+            bundle, recipe, scope=scope, calibration_inputs={"audio": calibration}
+        )
+        self.assertEqual(calls, [2, 3])
+        default.assert_not_called()
+
+        reported = session.description["pt2e_annotations"]
+        self.assertEqual(set(reported), {"audio"})
+        self.assertEqual(set(reported["audio"]), {"0", "1"})
+        self.assertEqual(reported["audio"]["0"]["activation"], "static_int8")
+        self.assertEqual(
+            set(session.program.get_edge_program_manager().methods), {"audio", "codec"}
+        )
