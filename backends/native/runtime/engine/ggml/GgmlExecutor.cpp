@@ -3025,7 +3025,7 @@ class GgmlExecutable final : public EngineExecutable {
         "ggml: " + check.what +
         " must be an integer F32 holds exactly: a graph input, a small "
         "constant or an arange, through integer casts, views or repeats, "
-        "adds or subtracts");
+        "adds, subtracts or gathers");
   }
 
   static std::out_of_range inexact_host_integer(const HostIntegerCheck& check) {
