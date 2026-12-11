@@ -65,6 +65,20 @@ class ConcreteBackendProvider(BackendRecipeProvider):
         return None
 
 
+class QuantizationRecipeTest(unittest.TestCase):
+    def test_calibration_factory_for(self) -> None:
+        decode = Mock()
+        default = Mock()
+        recipe = QuantizationRecipe(calibration_inputs_by_method={"decode": decode})
+        self.assertIsNone(recipe.calibration_factory_for("encode"))
+
+        recipe.calibration_inputs_fn = default
+        self.assertIs(recipe.calibration_factory_for("encode"), default)
+        self.assertIs(recipe.calibration_factory_for("decode"), decode)
+        default.assert_not_called()
+        decode.assert_not_called()
+
+
 class TestExportRecipeGetRecipe(unittest.TestCase):
 
     def setUp(self) -> None:

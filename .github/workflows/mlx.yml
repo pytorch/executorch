@@ -847,7 +847,7 @@ jobs:
         echo "::endgroup::"
 
         echo "::group::Export preprocessor"
-        ${CONDA_RUN} python -m executorch.extension.audio.mel_spectrogram \
+        ${CONDA_RUN} python -m executorch.extension.audio.frontend.whisper_log_mel \
           --feature_size 128 \
           --streaming \
           --backend mlx \
