@@ -502,8 +502,10 @@ class QuantizeStage(Stage):
         self,
         quantization_recipe: Optional[QuantizationRecipe],
         pre_trace_hooks: Optional[List[Callable[[str, nn.Module], None]]] = None,
+        strict: bool = True,
     ) -> None:
         super().__init__()
+        self.strict = strict
         self._quantization_recipe = quantization_recipe
         self._pre_trace_hooks = pre_trace_hooks
 
@@ -590,7 +592,9 @@ class QuantizeStage(Stage):
             # When dynamic_batch_size is requested, mark dimension 0 of every
             # tensor input as dynamic so that a QAT training loop can feed
             # mini-batches of arbitrary size through the prepared graph.
-            export_dynamic_shapes = None
+            export_dynamic_shapes = artifact.get_context("dynamic_shapes", {}).get(
+                method_name
+            )
             if recipe.dynamic_batch_size:
                 from torch.export import Dim
 
@@ -612,7 +616,7 @@ class QuantizeStage(Stage):
                     hook(method_name, model)
 
             program = torch.export.export(
-                model, inputs, dynamic_shapes=export_dynamic_shapes, strict=True
+                model, inputs, dynamic_shapes=export_dynamic_shapes, strict=self.strict
             )
             if recipe.preserve_ops is not None:
                 decomp_table = torch.export.default_decompositions()

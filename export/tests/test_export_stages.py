@@ -623,6 +623,56 @@ class TestQuantizeStage(unittest.TestCase):
 
         return DummyQuantizer()
 
+    def test_pt2e_capture_uses_recipe_strict(self) -> None:
+        for strict in (False, True):
+            with self.subTest(strict=strict):
+                recipe = ExportRecipe(
+                    strict=strict,
+                    quantization_recipe=QuantizationRecipe(
+                        quantizers=[self.create_dummy_quantizer()]
+                    ),
+                    pipeline_stages=[StageType.QUANTIZE],
+                )
+                session = ExportSession(self.model, self.example_inputs, recipe)
+                with patch.object(
+                    torch.export, "export", wraps=torch.export.export
+                ) as capture:
+                    session.export()
+                capture.assert_called_once_with(
+                    self.model,
+                    self.example_inputs[0],
+                    dynamic_shapes=None,
+                    strict=strict,
+                )
+
+    def test_pt2e_capture_preserves_per_method_dynamic_shapes(self) -> None:
+        class NormalizeBySize(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x / x.numel()
+
+        model = NormalizeBySize()
+        inputs = [(torch.ones(2, 3),)]
+        session = ExportSession(
+            model={"rows": model, "columns": model},
+            example_inputs={"rows": inputs, "columns": inputs},
+            dynamic_shapes={
+                "rows": ({0: torch.export.Dim("rows", max=8)},),
+                "columns": ({1: torch.export.Dim("columns", max=8)},),
+            },
+            export_recipe=ExportRecipe(
+                quantization_recipe=QuantizationRecipe(
+                    quantizers=[self.create_dummy_quantizer()]
+                ),
+                pipeline_stages=[StageType.QUANTIZE],
+            ),
+        )
+        session.export()
+        quantized = session.get_stage_artifacts()[StageType.QUANTIZE].data
+        for method, shape in (("rows", (4, 3)), ("columns", (2, 5))):
+            with self.subTest(method=method):
+                x = torch.ones(shape)
+                torch.testing.assert_close(quantized[method](x), model(x))
+
     def test_pre_trace_hooks_configure_methods_without_copying_tensors(self) -> None:
         calls = []
 
@@ -1706,7 +1756,7 @@ class TestQuantizeStageExportDynamicShapes(unittest.TestCase):
     @patch("executorch.export.stages.prepare_pt2e")
     @patch("executorch.export.stages.ComposableQuantizer")
     @patch("torch.export.export")
-    def test_dynamic_batch_size_true_ptq_exports_with_dynamic_shapes(
+    def test_dynamic_batch_size_overrides_method_shapes_for_ptq(
         self,
         mock_torch_export: Mock,
         mock_composable_quantizer: Mock,
@@ -1714,7 +1764,6 @@ class TestQuantizeStageExportDynamicShapes(unittest.TestCase):
         mock_convert_pt2e: Mock,
         mock_move_to_eval: Mock,
     ) -> None:
-        """When dynamic_batch_size=True and is_qat=False, export is called with dynamic shapes."""
         mock_ep = Mock(spec=ExportedProgram)
         mock_ep.module.return_value = Mock()
         mock_torch_export.return_value = mock_ep
@@ -1724,7 +1773,11 @@ class TestQuantizeStageExportDynamicShapes(unittest.TestCase):
 
         recipe = self._make_recipe(is_qat=False, dynamic_batch_size=True)
         stage = QuantizeStage(recipe)
-        stage.run(PipelineArtifact(data=self.models_dict, context=self.context))
+        context = {
+            **self.context,
+            "dynamic_shapes": {"forward": ({1: torch.export.Dim("width")},)},
+        }
+        stage.run(PipelineArtifact(data=self.models_dict, context=context))
 
         call_kwargs = mock_torch_export.call_args
         dynamic_shapes_arg = call_kwargs.kwargs.get(
@@ -1735,7 +1788,7 @@ class TestQuantizeStageExportDynamicShapes(unittest.TestCase):
         self.assertEqual(len(dynamic_shapes_arg), len(self.example_inputs[0]))
         first_entry = dynamic_shapes_arg[0]
         self.assertIsInstance(first_entry, dict)
-        self.assertIn(0, first_entry)
+        self.assertEqual(set(first_entry), {0})
 
     def test_dynamic_batch_size_true_ptq_calibration_with_variable_batch_sizes(
         self,
