@@ -220,11 +220,15 @@ class TestCudaLowMemoryExport(unittest.TestCase):
         )
 
     def test_offgraph_compile_placeholder_has_no_physical_storage(self) -> None:
+        shape = (1, 1 << 20, 2, 64)
         storage = LowerOffGraphKVPass._compile_storage(
-            1024, torch.bfloat16, torch.device("cpu")
+            shape, torch.bfloat16, torch.device("cpu")
         )
 
-        self.assertEqual(storage.numel(), 1024)
+        self.assertEqual(storage.shape, shape)
+        self.assertEqual(storage.stride(), (1 << 27, 128, 64, 1))
+        self.assertEqual(storage.storage_offset(), 0)
+        self.assertIsNone(storage._base)
         self.assertEqual(storage.untyped_storage().nbytes(), 0)
 
     def test_offgraph_kv_write_reuses_partially_backed_storage(self) -> None:

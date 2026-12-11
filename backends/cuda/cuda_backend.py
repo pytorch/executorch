@@ -683,13 +683,22 @@ def _compile_time_cpu_clones(target_device: torch.device):  # noqa: C901
         # `triton_heuristics.py` (clones for benchmark — must stay on GPU for
         # Triton). Discriminate by caller frame so we only force CPU clones for
         # the buffer-lifting path.
-        caller = sys._getframe(1).f_code.co_name
-        if caller == "_unlift_graph":
+        caller = sys._getframe(1)
+        if caller.f_code.co_name == "_unlift_graph":
             # KV-cache buffers are emptied (storage resize_(0)) by the low-memory
             # device move so they never occupy GPU memory during compile. Their
             # content is all zeros, so re-synthesize zeros (on CPU, strides
-            # preserved) instead of cloning the now-empty storage.
+            # preserved) instead of cloning the now-empty storage. Off-graph
+            # KV storage is the runtime's: never serialized nor read, only its
+            # size, which the program records. So it gets an allocation that
+            # is never touched, which costs no memory at its declared capacity.
             if _is_emptied(x):
+                if caller.f_locals.get("buffer_name", "").startswith(
+                    OFFGRAPH_KV_FQN_PREFIX
+                ):
+                    return torch.empty_strided(
+                        x.shape, x.stride(), dtype=x.dtype, device="cpu"
+                    )
                 return _full_zeros_preserving_strides(x, "cpu")
             return orig_clone(x).cpu()
         return orig_clone(x)
