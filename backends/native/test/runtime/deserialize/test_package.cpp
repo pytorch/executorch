@@ -53,13 +53,15 @@ struct ZipDiscard {
 class TempPackage {
  private:
   const std::string program_ = "program";
-  const std::string aliases_ = R"({"tied_weight":"weight"})";
+  std::string aliases_;
   std::filesystem::path path_;
 
  public:
   explicit TempPackage(
       std::vector<uint8_t> tensors = {},
-      const std::vector<std::pair<std::string, std::string>>& extra = {}) {
+      const std::vector<std::pair<std::string, std::string>>& extra = {},
+      std::string aliases = R"({"tied_weight":"weight"})")
+      : aliases_(std::move(aliases)) {
     path_ = std::filesystem::temp_directory_path() /
         ("ptn_package_" + std::to_string(reinterpret_cast<uintptr_t>(this)) +
          ".ptn");
@@ -141,6 +143,25 @@ TEST(PackageTest, LoadsConstantsOnDemand) {
   EXPECT_NO_THROW(package.verify());
 }
 
+TEST(PackageTest, LeavesPaddingOutOfItsConstants) {
+  const TempPackage file(make_safetensors(
+      R"({"weight":{"dtype":"U8","shape":[4],"data_offsets":[0,4]},"__padding__.0":{"dtype":"U8","shape":[4],"data_offsets":[4,8]},"bias":{"dtype":"I16","shape":[1],"data_offsets":[8,10]}})",
+      std::string_view("data\0\0\0\0xy", 10)));
+  const Package package = Package::load(file.path());
+
+  EXPECT_EQ(
+      package.keys(),
+      (std::vector<std::string>{"bias", "tied_weight", "weight"}));
+  EXPECT_EQ(package.owner_keys(), (std::vector<std::string>{"weight", "bias"}));
+  EXPECT_EQ(package.constant_bytes(), 6);
+  EXPECT_FALSE(package.constant_info("__padding__.0"));
+}
+
+TEST(PackageTest, RefusesAnAliasKeyNamingPadding) {
+  const TempPackage file({}, {}, R"({"__padding__.0":"weight"})");
+  EXPECT_THROW(Package::load(file.path()), std::runtime_error);
+}
+
 TEST(PackageTest, IgnoresSampleMembers) {
   const std::string index =
       R"({"version":"1.0","samples":[{"calls":[{"method":"forward","in":["samples[0].calls[0].in[0]"]}]}]})";
@@ -157,6 +178,73 @@ TEST(PackageTest, IgnoresSampleMembers) {
   EXPECT_EQ(package.owner_keys(), (std::vector<std::string>{"weight", "bias"}));
   EXPECT_FALSE(package.constant_info("samples[0].calls[0].in[0]"));
   EXPECT_NO_THROW(package.verify());
+}
+
+TEST(PackageTest, ReadsMetadataByName) {
+  const TempPackage file(
+      {},
+      {{kMetadataEntry,
+        R"({"get_n_caches":2,"get_windows":[0,4096],"arch":"llama","tied":true})"}});
+  const Package package = Package::load(file.path());
+
+  EXPECT_EQ(package.metadata_int("get_n_caches"), 2);
+  EXPECT_EQ(
+      package.metadata_ints("get_windows"), (std::vector<int64_t>{0, 4096}));
+  EXPECT_EQ(package.metadata_int("missing"), std::nullopt);
+  EXPECT_EQ(package.metadata_ints("missing"), std::nullopt);
+  EXPECT_THROW(package.metadata_int("get_windows"), std::runtime_error);
+  EXPECT_THROW(package.metadata_ints("get_n_caches"), std::runtime_error);
+  EXPECT_THROW(package.metadata_int("arch"), std::runtime_error);
+  EXPECT_THROW(package.metadata_int("tied"), std::runtime_error);
+  EXPECT_NO_THROW(package.verify());
+
+  const TempPackage none;
+  EXPECT_EQ(
+      Package::load(none.path()).metadata_int("get_n_caches"), std::nullopt);
+  EXPECT_EQ(Package::load(none.path()).metadata_string("arch"), std::nullopt);
+  EXPECT_EQ(Package::load(none.path()).metadata_strings("taps"), std::nullopt);
+}
+
+// Strings and lists of strings read back as written, in order; empty ones
+// are values too, and nothing converts to a string.
+TEST(PackageTest, ReadsStringMetadata) {
+  const TempPackage file(
+      {},
+      {{kMetadataEntry,
+        R"({"arch":"llama","none":"","taps":["blk.2.inp","blk.14.inp"],)"
+        R"("empty":[],"mixed":["a",1],"n":2,"tied":true})"}});
+  const Package package = Package::load(file.path());
+
+  EXPECT_EQ(package.metadata_string("arch"), "llama");
+  EXPECT_EQ(package.metadata_string("none"), "");
+  EXPECT_EQ(
+      package.metadata_strings("taps"),
+      (std::vector<std::string>{"blk.2.inp", "blk.14.inp"}));
+  EXPECT_EQ(package.metadata_strings("empty"), std::vector<std::string>{});
+  EXPECT_EQ(package.metadata_string("missing"), std::nullopt);
+  EXPECT_EQ(package.metadata_strings("missing"), std::nullopt);
+  EXPECT_THROW(package.metadata_string("n"), std::runtime_error);
+  EXPECT_THROW(package.metadata_string("tied"), std::runtime_error);
+  EXPECT_THROW(package.metadata_string("taps"), std::runtime_error);
+  EXPECT_THROW(package.metadata_strings("arch"), std::runtime_error);
+  EXPECT_THROW(package.metadata_strings("mixed"), std::runtime_error);
+}
+
+TEST(PackageTest, RejectsMalformedMetadata) {
+  for (const std::string metadata :
+       {R"([1])",
+        R"({"nested":[[1]]})",
+        R"({"object":{"a":1}})",
+        R"({"":1})",
+        R"({"null":null})",
+        "{"}) {
+    const TempPackage file({}, {{kMetadataEntry, metadata}});
+    EXPECT_THROW(Package::load(file.path()), std::runtime_error) << metadata;
+  }
+  const TempPackage huge(
+      {}, {{kMetadataEntry, R"({"n":18446744073709551615})"}});
+  EXPECT_THROW(
+      Package::load(huge.path()).metadata_int("n"), std::runtime_error);
 }
 
 TEST(PackageTest, ReportsMissingConstantsAndWrongDestinations) {
@@ -215,6 +303,143 @@ TEST(PackageTest, RejectsOversizedSafeTensorsHeaderBeforeReadingIt) {
   const TempPackage file(std::move(tensors));
 
   EXPECT_THROW(Package::load(file.path()), ResourceLimitError);
+}
+// metadata.json importing each of `keys` from the base name beside it.
+std::string imports_metadata(
+    const std::vector<std::string>& keys,
+    const std::vector<std::string>& names) {
+  std::string out = "{";
+  for (size_t i = 0; i < keys.size(); ++i) {
+    out += (i == 0 ? "\"import." : ",\"import.") + keys[i] + "\":\"" +
+        names[i] + "\"";
+  }
+  return out + "}";
+}
+
+// A package storing "own", aliased as "own2", whose `metadata` lists its
+// imports, by default "embed" of its base's token_embd.weight.
+class DraftPackage {
+ public:
+  explicit DraftPackage(
+      const std::string& metadata =
+          imports_metadata({"embed"}, {"token_embd.weight"}))
+      : file_(
+            make_safetensors(
+                R"({"own":{"dtype":"U8","shape":[2],"data_offsets":[0,2]}})",
+                "zz"),
+            {{kMetadataEntry, metadata}},
+            R"({"own2":"own"})") {}
+
+  Package load() const {
+    return Package::load(file_.path());
+  }
+
+ private:
+  TempPackage file_;
+};
+
+TEST(PackageTest, ReadsBoundImportsFromTheirBase) {
+  const TempPackage base_file;
+  const DraftPackage draft_file;
+  const auto base =
+      std::make_shared<const Package>(Package::load(base_file.path()));
+  Package draft = draft_file.load();
+  ASSERT_EQ(draft.imports().size(), 1);
+  ASSERT_NE(draft.find_import("embed"), nullptr);
+  EXPECT_EQ(draft.find_import("embed")->base_name, "token_embd.weight");
+  EXPECT_EQ(draft.find_import("own"), nullptr);
+  EXPECT_FALSE(draft.import_bound("embed"));
+  EXPECT_EQ(draft.import_source("embed"), std::nullopt);
+  std::array<uint8_t, 4> destination{};
+  EXPECT_EQ(draft.constant_info("embed"), std::nullopt);
+  EXPECT_EQ(draft.acquire_constant("embed"), std::nullopt);
+  EXPECT_EQ(draft.view_constant("embed"), std::nullopt);
+  EXPECT_FALSE(draft.load_constant_into("embed", destination));
+
+  draft.bind_import("embed", base, "tied_weight");
+
+  EXPECT_TRUE(draft.import_bound("embed"));
+  EXPECT_EQ(draft.import_source("embed")->base, base.get());
+  EXPECT_EQ(draft.import_source("embed")->key, "tied_weight");
+  EXPECT_EQ(draft.import_source("own"), std::nullopt);
+  const std::optional<ConstantInfo> info = draft.constant_info("embed");
+  ASSERT_TRUE(info);
+  EXPECT_EQ(info->package_id, base->constant_info("weight")->package_id);
+  EXPECT_EQ(info->dtype, kByte);
+  EXPECT_EQ(*info->sizes, (std::vector<int64_t>{4}));
+  EXPECT_EQ(info->nbytes, 4);
+  EXPECT_EQ(info->owner, "embed");
+  const std::array<uint8_t, 4> data{'d', 'a', 't', 'a'};
+  EXPECT_TRUE(draft.load_constant_into("embed", destination));
+  EXPECT_EQ(destination, data);
+  EXPECT_TRUE(
+      std::ranges::equal(draft.acquire_constant("embed")->span(), data));
+#if !defined(_WIN32)
+  const std::optional<OwnedBytes> view = draft.view_constant("embed");
+  ASSERT_TRUE(view);
+  EXPECT_TRUE(view->is_mapped());
+  EXPECT_EQ(view->span().data(), base->view_constant("weight")->span().data());
+#endif
+  EXPECT_EQ(draft.owner_keys(), std::vector<std::string>{"own"});
+  EXPECT_EQ(draft.constant_info("own2")->owner, "own");
+}
+
+// Two keys may import one base name, as a tied head does; a key is the
+// whole name after the prefix, dots and slashes included.
+TEST(PackageTest, ReadsImportsSharingABaseName) {
+  const DraftPackage draft_file(imports_metadata(
+      {"draft_forward/embed.weight", "head.weight"},
+      {"token_embd.weight", "token_embd.weight"}));
+  const Package draft = draft_file.load();
+  ASSERT_EQ(draft.imports().size(), 2);
+  EXPECT_EQ(draft.imports()[0].data_key, "draft_forward/embed.weight");
+  EXPECT_EQ(draft.imports()[1].data_key, "head.weight");
+  EXPECT_EQ(draft.imports()[1].base_name, "token_embd.weight");
+}
+
+TEST(PackageTest, RefusesMalformedImports) {
+  for (const std::string& metadata : {
+           std::string(R"({"import.":"token_embd.weight"})"),
+           std::string(R"({"import.embed":""})"),
+           std::string(R"({"import.embed":1})"),
+           std::string(R"({"import.embed":true})"),
+           std::string(R"({"import.embed":["token_embd.weight"]})"),
+           std::string(R"({"import.embed":"a","import.embed":"b"})"),
+           imports_metadata({"own"}, {"token_embd.weight"}),
+           imports_metadata({"own2"}, {"token_embd.weight"}),
+           imports_metadata({"__metadata__"}, {"token_embd.weight"}),
+           imports_metadata({"__padding__.0"}, {"token_embd.weight"}),
+       }) {
+    SCOPED_TRACE(metadata);
+    const DraftPackage draft_file(metadata);
+    EXPECT_THROW(draft_file.load(), std::runtime_error);
+  }
+}
+
+TEST(PackageTest, RefusesBindingAnythingButAnImportToAStoredBaseConstant) {
+  const TempPackage base_file;
+  const DraftPackage draft_file;
+  const DraftPackage chained_file(
+      imports_metadata({"own3"}, {"token_embd.weight"}));
+  const auto base =
+      std::make_shared<const Package>(Package::load(base_file.path()));
+  const auto importing = std::make_shared<const Package>(chained_file.load());
+  auto draft = std::make_shared<Package>(draft_file.load());
+
+  EXPECT_THROW(
+      draft->bind_import("own", base, "weight"), std::invalid_argument);
+  EXPECT_THROW(
+      draft->bind_import("embed", nullptr, "weight"), std::invalid_argument);
+  EXPECT_THROW(
+      draft->bind_import("embed", draft, "own"), std::invalid_argument);
+  EXPECT_THROW(
+      draft->bind_import("embed", base, "missing"), std::invalid_argument);
+  EXPECT_THROW(
+      draft->bind_import("embed", importing, "own3"), std::invalid_argument);
+  EXPECT_FALSE(draft->import_bound("embed"));
+  draft->bind_import("embed", base, "weight");
+  EXPECT_THROW(
+      draft->bind_import("embed", base, "weight"), std::invalid_argument);
 }
 // cppcheck-suppress-end syntaxError
 

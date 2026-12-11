@@ -11,8 +11,7 @@
 #include <executorch/extension/data_loader/buffer_data_loader.h>
 #include <executorch/extension/module/module.h>
 #include <executorch/extension/tensor/tensor.h>
-#include <executorch/runtime/core/exec_aten/util/tensor_util.h>
-#include <numeric>
+#include <cstdlib>
 
 #ifdef EXECUTORCH_ENABLE_EVENT_TRACER
 #include <executorch/devtools/etdump/etdump_flatcc.h>
@@ -62,6 +61,7 @@ using ::executorch::extension::BufferDataLoader;
 using ::executorch::runtime::Error;
 using ::executorch::runtime::EValue;
 using ::executorch::runtime::EventTracer;
+using ::executorch::runtime::Result;
 using ::executorch::runtime::Tag;
 using ::executorch::runtime::TensorInfo;
 
@@ -109,7 +109,7 @@ inline void assert_valid_numel(
   THROW_IF_ERROR(
       computed_numel.error(), "Invalid tensor sizes: numel computation failed");
   THROW_IF_FALSE(
-      data.size() >= static_cast<size_t>(computed_numel.get()),
+      data.size() == static_cast<size_t>(computed_numel.get()),
       "Required %ld elements, given %ld",
       computed_numel.get(),
       data.size());
@@ -136,49 +136,15 @@ std::vector<T> convertJSGeneratorToNumberVector(val generator) {
   return data;
 }
 
-// make_tensor_ptr() assertions will abort the program if they fail.
-// These checks will throw a JS error instead.
-void assert_dim_order_and_strides_valid(
+// make_tensor_ptr() aborts the program on an invalid layout. This throws a JS
+// error instead.
+void assert_layout_valid(
     const std::vector<executorch::aten::SizesType>& sizes,
-    std::vector<executorch::aten::DimOrderType>& dim_order,
-    std::vector<executorch::aten::StridesType>& strides) {
-  THROW_IF_FALSE(
-      dim_order.size() == 0 || dim_order.size() == sizes.size(),
-      "dim_order size must match sizes or be empty.");
-  THROW_IF_FALSE(
-      strides.size() == 0 || strides.size() == sizes.size(),
-      "strides size must match sizes or be empty.");
-
-  if (dim_order.empty()) {
-    dim_order.resize(sizes.size());
-    std::iota(dim_order.begin(), dim_order.end(), 0);
-    if (!strides.empty()) {
-      std::sort(dim_order.begin(), dim_order.end(), [&](size_t a, size_t b) {
-        return strides[a] > strides[b];
-      });
-    }
-  }
-  std::vector<executorch::aten::StridesType> computed_strides(sizes.size());
-
-  auto error = runtime::dim_order_to_stride(
-      sizes.data(), dim_order.data(), sizes.size(), computed_strides.data());
-  THROW_IF_ERROR(error, "Failed to compute strides.");
-
-  if (!strides.empty()) {
-    for (size_t i = 0; i < sizes.size(); i++) {
-      THROW_IF_FALSE(
-          strides[i] == computed_strides[i] || sizes[i] == 1,
-          "invalid strides for dim %zu: %" ET_PRI_SIZES_AND_STRIDES
-          "!= %" ET_PRI_SIZES_AND_STRIDES
-          " while its size is %" ET_PRI_SIZES_AND_STRIDES " != 1",
-          i,
-          strides[i],
-          computed_strides[i],
-          sizes[i]);
-    }
-  }
-
-  strides = std::move(computed_strides);
+    const std::vector<executorch::aten::DimOrderType>& dim_order,
+    const std::vector<executorch::aten::StridesType>& strides) {
+  THROW_IF_ERROR(
+      validate_tensor_layout(sizes, dim_order, strides),
+      "Invalid tensor layout.");
 }
 
 /**
@@ -311,7 +277,7 @@ class ET_EXPERIMENTAL JsTensor {
     auto strides_vec =
         convertJSArrayToNumberVector<executorch::aten::StridesType>(strides);
 
-    assert_dim_order_and_strides_valid(sizes_vec, dim_order_vec, strides_vec);
+    assert_layout_valid(sizes_vec, dim_order_vec, strides_vec);
     switch (type) {
 #define JS_CASE_FROM_ARRAY_VECTOR_TYPE(T, NAME)            \
   case ScalarType::NAME: {                                 \
@@ -363,7 +329,7 @@ class ET_EXPERIMENTAL JsTensor {
     auto strides_vec =
         convertJSArrayToNumberVector<executorch::aten::StridesType>(strides);
 
-    assert_dim_order_and_strides_valid(sizes_vec, dim_order_vec, strides_vec);
+    assert_layout_valid(sizes_vec, dim_order_vec, strides_vec);
 
     switch (type) {
 #define JS_CASE_FROM_ITER_VECTOR_TYPE(T, NAME)                 \
@@ -557,6 +523,124 @@ class ET_EXPERIMENTAL JsETDumpResult final {
 };
 #endif
 
+// EM_ASYNC_JS needs Asyncify, which only the WebGPU build links with.
+#ifdef EXECUTORCH_WASM_WEBGPU
+// Reads [offset, offset + size) of the Blob registered as Module.__etBlobs[id]
+// into dst. Suspends the Wasm stack (Asyncify) until the read finishes. Returns
+// 0, or a negative code on failure.
+EM_ASYNC_JS(
+    int,
+    et_blob_read,
+    (int id, double offset, double size, void* dst),
+    {
+      const blob = Module.__etBlobs && Module.__etBlobs[id];
+      if (!blob)
+        return -1;
+      try {
+        const bytes = new Uint8Array(
+            await blob.slice(offset, offset + size).arrayBuffer());
+        if (bytes.byteLength != size)
+          return -2;
+        HEAPU8.set(bytes, dst);
+        return 0;
+      } catch (e) {
+        return -3;
+      }
+    });
+
+// Synchronous fast path: if the registered object has a trySync(start, end)
+// method that returns the bytes already in memory (e.g. prefetched), copy them
+// without suspending. Returns 0 on success, 1 when the caller must make the
+// asynchronous read, or a negative code on failure.
+EM_JS(int, et_blob_read_sync, (int id, double offset, double size, void* dst), {
+  const blob = Module.__etBlobs && Module.__etBlobs[id];
+  if (!blob || typeof blob.trySync != 'function')
+    return 1;
+  const ab = blob.trySync(offset, offset + size);
+  if (!ab)
+    return 1;
+  if (ab.byteLength != size)
+    return -2;
+  HEAPU8.set(new Uint8Array(ab), dst);
+  return 0;
+});
+
+/**
+ * EXPERIMENTAL: a DataLoader over a JavaScript Blob (e.g. an OPFS File), read
+ * segment by segment, so a program never has to be resident in memory as a
+ * whole. Each load() allocates just that segment; constants freed after upload
+ * leave the heap at about the largest segment.
+ */
+class ET_EXPERIMENTAL BlobDataLoader final
+    : public executorch::runtime::DataLoader {
+ public:
+  BlobDataLoader(int id, size_t size) : id_(id), size_(size) {}
+
+  ET_NODISCARD Result<executorch::runtime::FreeableBuffer> load(
+      size_t offset,
+      size_t size,
+      const executorch::runtime::DataLoader::SegmentInfo& segment_info)
+      const override {
+    if (offset > size_ || size > size_ - offset) {
+      return Error::InvalidArgument;
+    }
+    if (size == 0) {
+      return executorch::runtime::FreeableBuffer(nullptr, 0, nullptr);
+    }
+    void* data = std::aligned_alloc(
+        kAlignment, (size + kAlignment - 1) / kAlignment * kAlignment);
+    if (data == nullptr) {
+      return Error::MemoryAllocationFailed;
+    }
+    const Error err = load_into(offset, size, segment_info, data);
+    if (err != Error::Ok) {
+      std::free(data);
+      return err;
+    }
+    return executorch::runtime::FreeableBuffer(
+        data, size, [](void*, void* d, size_t) { std::free(d); });
+  }
+
+  ET_NODISCARD Error load_into(
+      size_t offset,
+      size_t size,
+      const executorch::runtime::DataLoader::SegmentInfo& /*segment_info*/,
+      void* buffer) const override {
+    if (offset > size_ || size > size_ - offset) {
+      return Error::InvalidArgument;
+    }
+    if (size == 0) {
+      return Error::Ok;
+    }
+    int rc = et_blob_read_sync(
+        id_, static_cast<double>(offset), static_cast<double>(size), buffer);
+    if (rc == 1) {
+      rc = et_blob_read(
+          id_, static_cast<double>(offset), static_cast<double>(size), buffer);
+    }
+    if (rc != 0) {
+      ET_LOG(
+          Error,
+          "BlobDataLoader: read of %zu bytes at %zu failed (%d)",
+          size,
+          offset,
+          rc);
+      return Error::AccessFailed;
+    }
+    return Error::Ok;
+  }
+
+  ET_NODISCARD Result<size_t> size() const override {
+    return size_;
+  }
+
+ private:
+  static constexpr size_t kAlignment = 64;
+  int id_;
+  size_t size_;
+};
+#endif
+
 /**
  * EXPERIMENTAL: Wrapper around extension/Module for JavaScript.
  */
@@ -591,6 +675,23 @@ class ET_EXPERIMENTAL JsModule final {
         std::make_unique<Module>(
             std::move(loader), nullptr, nullptr, std::move(etdump_gen)));
   }
+
+#ifdef EXECUTORCH_WASM_WEBGPU
+  // `id`: the key of a Blob in Module.__etBlobs (registered by the caller),
+  // `size`: its byte length.
+  static std::unique_ptr<JsModule> load_from_blob(int id, double size) {
+#ifdef EXECUTORCH_ENABLE_EVENT_TRACER
+    std::unique_ptr<EventTracer> etdump_gen = std::make_unique<ETDumpGen>();
+#else
+    std::unique_ptr<EventTracer> etdump_gen = nullptr;
+#endif
+    return std::make_unique<JsModule>(std::make_unique<Module>(
+        std::make_unique<BlobDataLoader>(id, static_cast<size_t>(size)),
+        nullptr,
+        nullptr,
+        std::move(etdump_gen)));
+  }
+#endif
 
   static std::unique_ptr<JsModule> load(val data) {
     if (data.isNull() || data.isUndefined()) {
@@ -758,6 +859,9 @@ EMSCRIPTEN_BINDINGS(WasmBindings) {
 
   class_<JsModule>("Module")
       .class_function("load", &JsModule::load)
+#ifdef EXECUTORCH_WASM_WEBGPU
+      .class_function("loadFromBlob", &JsModule::load_from_blob)
+#endif
       .function("getMethods", &JsModule::get_methods)
       .function("loadMethod", &JsModule::load_method)
       .function("getMethodMeta", &JsModule::get_method_meta)

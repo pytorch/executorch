@@ -8,6 +8,7 @@ import os
 import shutil
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 from executorch.backends.test.harness import Tester
@@ -208,6 +209,45 @@ def _load_cortex_m() -> list[TestFlow]:
     return [CORTEX_M_TEST_FLOW]
 
 
+def _load_cadence() -> list[TestFlow]:
+    from executorch.backends.cadence.runtime.executor import RUNNER_PATH
+
+    # Every case runs on cadence_runner, so without it the whole flow fails the same way.
+    if not os.path.isfile(RUNNER_PATH):
+        logger.info("Skipping Cadence flow registration: cadence_runner is not built")
+        return []
+
+    from executorch.backends.test.suite.flows.cadence import (
+        CADENCE_GENERIC_INT8_SIZE_TEST_FLOW,
+        CADENCE_GENERIC_INT8_TEST_FLOW,
+        CADENCE_GENERIC_TEST_FLOW,
+    )
+
+    return [
+        CADENCE_GENERIC_TEST_FLOW,
+        CADENCE_GENERIC_INT8_TEST_FLOW,
+        CADENCE_GENERIC_INT8_SIZE_TEST_FLOW,
+    ]
+
+
+def _load_espressif() -> list[TestFlow]:
+    build_dir = os.environ.get("ESPRESSIF_BUILD_DIR")
+    if not build_dir or not os.path.isdir(os.path.join(build_dir, "runtime")):
+        logger.info(
+            "Skipping Espressif flow registration: no ESPRESSIF_BUILD_DIR runtime"
+        )
+        return []
+    if not (shutil.which("idf.py") and shutil.which("esp-emu")):
+        logger.info(
+            "Skipping Espressif flow registration: idf.py or esp-emu not on PATH"
+        )
+        return []
+
+    from executorch.backends.test.suite.flows.espressif import create_espressif_flow
+
+    return [create_espressif_flow(Path.cwd())]
+
+
 def all_flows() -> dict[str, TestFlow]:
     from executorch.backends.test.suite.flows.portable import PORTABLE_TEST_FLOW
 
@@ -223,6 +263,8 @@ def all_flows() -> dict[str, TestFlow]:
         + _register_flow(_load_arm, "ARM")
         + _register_flow(_load_cortex_m, "Cortex-M")
         + _register_flow(_load_nxp, "NXP")
+        + _register_flow(_load_cadence, "Cadence")
+        + _register_flow(_load_espressif, "Espressif")
     )
 
     try:

@@ -1005,8 +1005,8 @@ class WgslTemplateEngineTest(unittest.TestCase):
             self.assertEqual(entries[name].symbol, g.symbol_base(name))
 
         handler_hashes = {
-            "amax": "57f929b9f3087dc32403c3587884ce2ed4be2d03c4e80ff7035428b52e7e0e51",
-            "amin": "5dc947d4781a67df953b9c5970c4ab2119317b29657f983a9d308dfdf123dede",
+            "amax": "5f1fd3e07805ebccea5bf0aabc05b73e36737ed953d30da3bba6de00dc90e3dc",
+            "amin": "f393633cd5ad5ef6f06b3e4449dc55a4093532d7146e6a68571b02464d65b897",
         }
         for name, expected_hash in handler_hashes.items():
             handler = g.BACKEND_ROOT / f"runtime/ops/{name}/Reduce.cpp"
@@ -1054,8 +1054,8 @@ class WgslTemplateEngineTest(unittest.TestCase):
             self.assertEqual(entries[name].symbol, g.symbol_base(name))
 
         handler_hashes = {
-            "logical_and": "eb85a8f97ee7640298a661da49feb08aa79b8c24d3d4458b71d24d3f01bc388d",
-            "logical_or": "bda18617f7077fee5a812c21cdc495c89542a1688f7e1ef6739ed01da343a66b",
+            "logical_and": "a2cc3ee5ce02378738212f53d9ceb37e40428ed3c082e55a1d4df389bdd06ec5",
+            "logical_or": "60d61231a15f5cc4161abb31540e78a738479c3196f3c415b103796701632c2f",
         }
         for name, expected_hash in handler_hashes.items():
             handler = (
