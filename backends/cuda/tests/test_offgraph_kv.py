@@ -7,6 +7,7 @@
 import importlib
 import json
 import os
+import threading
 import unittest
 import unittest.mock
 
@@ -46,7 +47,6 @@ from executorch.extension.llm.cache.reference_cache import (
 # Importing the op module registers kvcache::update_and_attend and exposes the
 # registry the eager implementation reads its cache from.
 from executorch.extension.llm.cache.update_and_attend import REGISTRY
-from torch._inductor import compile_fx
 
 # The module, not the op the package re-exports under the same name: the tests
 # spy on which kernel its dispatch launches.
@@ -1053,47 +1053,35 @@ def _resident_bytes() -> int:
         return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
 
 
-def _peak_device_memory(peaks):
-    """``LowerOffGraphKVPass.__call__``, appending to ``peaks`` the device
-    memory each call allocates at its peak."""
-    call = LowerOffGraphKVPass.__call__
+class _PeakRss:
+    """Samples this process's resident set while the block runs."""
 
-    def measured(self, *args, **kwargs):
-        torch.cuda.synchronize()
-        torch.cuda.reset_peak_memory_stats()
-        base = torch.cuda.memory_allocated()
-        try:
-            return call(self, *args, **kwargs)
-        finally:
-            peaks.append(torch.cuda.max_memory_allocated() - base)
+    def __enter__(self):
+        self._stop = threading.Event()
+        self.start = self.peak = _resident_bytes()
+        self._thread = threading.Thread(target=self._sample, daemon=True)
+        self._thread.start()
+        return self
 
-    return measured
+    def _sample(self) -> None:
+        while not self._stop.wait(0.005):
+            self.peak = max(self.peak, _resident_bytes())
 
-
-def _retained_unlift_host_memory(growth):
-    """``compile_fx._unlift_graph``, appending to ``growth`` the host memory
-    each call retains: the host copies of the lifted buffers it keeps for the
-    rest of the compile."""
-    unlift = compile_fx._unlift_graph
-
-    def measured(*args, **kwargs):
-        before = _resident_bytes()
-        try:
-            return unlift(*args, **kwargs)
-        finally:
-            growth.append(_resident_bytes() - before)
-
-    return measured
+    def __exit__(self, *exc) -> None:
+        self._stop.set()
+        self._thread.join()
+        self.peak = max(self.peak, _resident_bytes())
 
 
 class OffGraphKVCompileMemoryTest(unittest.TestCase):
-    """Compiling storage declared at millions of rows never allocates it.
+    """Compiling storage declared at millions of rows costs memory bounded by
+    the autotune's KV length, not by the declaration.
 
     A flat layer here declares 2 GiB (sequence) or 4 GiB (batched-sequence,
     two columns) of BF16 K and as much V, or 1.25 GiB of q4_gs32_zpf16 K (two
-    columns) and as much V; a decode and a prefill method compile for each.
-    What the lowering pass allocates on the device, and the host memory that
-    Inductor's copies of the lifted buffers hold, stay a small part of it.
+    columns) and as much V; a decode and a prefill method compile for each,
+    while the whole compile allocates a small part of it on the device and on
+    the host.
     """
 
     CAPACITY = 1 << 23
@@ -1151,19 +1139,16 @@ class OffGraphKVCompileMemoryTest(unittest.TestCase):
                 )
                 declared = 2 * self.CAPACITY * columns * N_KV_HEADS * row_bytes
                 programs = self._programs()
-                passes, unlifts = [], []
+                torch.cuda.synchronize()
+                torch.cuda.reset_peak_memory_stats()
+                base = torch.cuda.memory_allocated()
                 with inductor_config.patch(
                     {"aot_inductor.precompile_headers": False}
-                ), unittest.mock.patch.object(
-                    LowerOffGraphKVPass, "__call__", _peak_device_memory(passes)
-                ), unittest.mock.patch.object(
-                    compile_fx, "_unlift_graph", _retained_unlift_host_memory(unlifts)
-                ):
+                ), _PeakRss() as rss:
                     lowered = OffGraphKVCellCompileTest._lower(
                         programs, self._manifest(layout, kv_dtype)
                     )
-                device = max(passes)
-                self.assertEqual(len(unlifts), len(programs))
+                device = torch.cuda.max_memory_allocated() - base
                 for name in programs:
                     self.assertTrue(
                         any(
@@ -1172,5 +1157,32 @@ class OffGraphKVCompileMemoryTest(unittest.TestCase):
                         ),
                         name,
                     )
+                host = rss.peak - rss.start
+                print(
+                    f"{layout} {kv_dtype}: device {device >> 20} MiB, host "
+                    f"{host >> 20} MiB for {declared >> 20} MiB declared"
+                )
                 self.assertLess(device, declared / 4)
-                self.assertLess(max(unlifts), declared / 4)
+                self.assertLess(host, declared / 4)
+
+    def test_a_copy_of_the_storage_is_rejected(self) -> None:
+        """Without reinplacing, Inductor copies the storage, which would read
+        past its bounded autotune examples, so the compile refuses it."""
+        import torch._inductor.config as inductor_config
+        from torch._inductor.fx_passes import post_grad, reinplace
+
+        def no_reinplacing(*args, **kwargs) -> None:
+            return None
+
+        with inductor_config.patch(
+            {"aot_inductor.precompile_headers": False}
+        ), unittest.mock.patch.object(
+            post_grad, "reinplace_inplaceable_ops", no_reinplacing
+        ), unittest.mock.patch.object(
+            reinplace, "reinplace_inplaceable_ops", no_reinplacing
+        ), self.assertRaisesRegex(
+            Exception, "copies the off-graph KV storage __et_offgraph_kv_layer_0_"
+        ):
+            OffGraphKVCellCompileTest._lower(
+                self._programs(), self._manifest("sequence", "bf16")
+            )
